@@ -35,6 +35,7 @@ import type { AnalysisEvidenceDeps } from "./evidence.ts";
 import { type ClaimsPort, claimsHook } from "./claims.ts";
 import type { OverlapAlerts } from "../session-intel/pr-overlap/config.ts";
 import { type DecisionRecordsSink, decisionRecordsHook } from "./decision-records.ts";
+import { type RelayfactsPluginRuntime, relayfactsPluginHook } from "./pipeline-plugins.ts";
 import { type AnalysisJob, type AnalysisJobOutput, runAnalysisJob } from "./processor.ts";
 import { postgresAnalysisJobStore, sweepAnalysisTickets } from "./store.ts";
 import type { PagedEraser } from "../migration/neon-s3-erasure/eraser.ts";
@@ -200,6 +201,11 @@ export function analysisTick(deps: {
    */
   overlap?: OverlapAlerts;
   /**
+   * The default-off pipeline-plugin adapter for relayfacts. When present it owns both writer
+   * deliveries; when absent the legacy decisionRecords/claims path above remains unchanged.
+   */
+  relayfactsPlugin?: RelayfactsPluginRuntime;
+  /**
    * The scheduled-job gate (claims-scheduler.ts scheduledJobGate), wired whenever analysis runs (runtime-deps.ts,
    * whatever the claims flags say): a job the claims scheduler enqueued is failed as `claims_control_off` instead of
    * run while its workspace 'claims' control is off (counted `cancelled` and `scheduled_control_off`). Absent =
@@ -235,7 +241,13 @@ export function analysisTick(deps: {
         onError: () => { counts.sweep_failed = (counts.sweep_failed ?? 0) + 1; },
       });
     const admit = deps.scheduledJobGate?.(deps.db, counts);
-    const relayfacts = deps.decisionRecords ? relayfactsHook(deps.decisionRecords, deps.claims, counts) : null;
+    // The default-off plugin adapter owns both writer deliveries when present; otherwise the legacy
+    // decisionRecords/claims path is unchanged. Either way overlap still runs after it.
+    const relayfacts = deps.relayfactsPlugin
+      ? relayfactsPluginHook(deps.relayfactsPlugin, counts)
+      : deps.decisionRecords
+        ? relayfactsHook(deps.decisionRecords, deps.claims, counts)
+        : null;
     // One overlap deadline for the whole tick (hook.ts TICK_BUDGET_MS), shared by every job's hook.
     const overlapTick = deps.overlap?.forTick(counts) ?? null;
     const overlap = overlapTick ? (job: AnalysisJob, output: AnalysisJobOutput) => overlapTick.session(job, output) : null;
