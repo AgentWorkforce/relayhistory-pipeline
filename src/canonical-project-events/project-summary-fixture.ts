@@ -20,15 +20,19 @@
  *    says nothing about whether the project, row or citation exists.
  *  - Bounds: page limit <= MAX_PAGE_LIMIT, summary text <= MAX_TEXT_CHARS,
  *    citations and edges <= MAX_CITATIONS per item.
- *  - Stable paging and replay: entries carry a monotonic feed sequence. Pages
- *    are `seq > after` in ascending order, so a late update gets a new, higher
- *    sequence and never shifts an earlier page. Replaying a cursor yields the
- *    same sequence numbers and ids; only content the caller can no longer see
- *    is replaced by a content-free tombstone at the same position.
+ *  - Stable paging and replay: entries carry a caller-scoped position (1..n
+ *    over what that caller was delivered), so work a caller cannot see leaves
+ *    no gap, count or high-water change for it. Pages are `position > after`
+ *    in ascending order; a late update gets a new, higher position and never
+ *    shifts an earlier page. Replaying a cursor yields the same positions and
+ *    ids; only content the caller can no longer see is replaced by a
+ *    content-free tombstone at the same position. Each page returns its own
+ *    resume cursor, so a change between pages is never skipped.
  *  - Retraction: a retraction carries ids and a reason only, never text,
  *    citations or edges. Revoking a caller's access to a source after it cached
  *    an upsert gives that caller (and only that caller) a minimal retraction
- *    of the id it already knew, at the cached generation. Later changes to the
+ *    of the id it already knew, at the highest generation written for the row.
+ *    Only callers eligible for the row's full source set are told. Later changes to the
  *    row are absent for it, every later read (including a replay from the
  *    start) yields no content from the revoked source, and a direct citation
  *    lookup refuses exactly as it does for a citation that does not exist. A
@@ -123,13 +127,18 @@ export type FeedEntry =
   /** Minimal retraction for exactly the callers whose access to `ref` was revoked; generation is the row's at revocation. */
   | { seq: number; op: "access_revoked"; summaryId: string; generation: string; mapping: Mapping; ref: string; callerIds: string[]; reason: "access_revoked" | "source_revoked" };
 
-/** What a caller sees: upserts with content, retractions, or tombstones (content withheld at read time). */
+/**
+ * What a caller sees: upserts with content, retractions, or tombstones (content
+ * withheld at read time). `position` is caller-scoped: 1..n over what this
+ * caller was delivered for this project, never the global log sequence.
+ */
 export type PageEntry =
-  | { seq: number; op: "upsert"; summaryId: string; generation: string; projectId: string; content: SummaryContent }
-  | { seq: number; op: "retract"; summaryId: string; generation: string; projectId: string; reason: string }
-  | { seq: number; op: "tombstone"; summaryId: string; generation: string; projectId: string };
+  | { position: number; op: "upsert"; summaryId: string; generation: string; projectId: string; content: SummaryContent }
+  | { position: number; op: "retract"; summaryId: string; generation: string; projectId: string; reason: string }
+  | { position: number; op: "tombstone"; summaryId: string; generation: string; projectId: string };
 
-export interface Page { entries: PageEntry[]; nextCursor: string | null; highWater: number; limit: number }
+/** `highWater` is this caller's own delivered count; `resumeCursor` resumes after this page's last entry. */
+export interface Page { entries: PageEntry[]; nextCursor: string | null; resumeCursor: string; highWater: number; limit: number }
 export type ReadResult = { ok: true; page: Page } | { ok: false; error: "not_found_or_forbidden" | "invalid_cursor" | "invalid_request" };
 
 export const pr17: Citation = { kind: "pr", repo: SYNTHETIC.project.repo, number: 17, ref: "Synthetic/T28#17" };
@@ -186,8 +195,6 @@ export function assertContent(c: SummaryContent): void {
 
 // ── The hosted synthetic feed ──────────────────────────────────────────────
 interface Grant { callerId: string; workspaceId: string; projectId: string }
-/** A caller's access to one source. `until` is the first feed seq the caller may no longer see; null while held. */
-interface SourceAccess { callerId: string; ref: string; until: number | null }
 
 /**
  * Bind a cursor to caller, project and position. The digest is an integrity
@@ -207,99 +214,133 @@ function parseCursor(cursor: string, callerId: string, projectId: string): numbe
 }
 
 export type CitationLookup = { ok: true; citation: Citation; summaryIds: string[] } | { ok: false; error: "not_found_or_forbidden" };
+type Upsert = Extract<FeedEntry, { op: "upsert" }>;
 
 /**
- * Per-caller visibility of one log entry, decided at read time:
- *  - upsert: content while the caller holds every source it came from; a
- *    content-free tombstone if the caller held them when it was written (so it
- *    may have cached it) but no longer does; otherwise absent.
- *  - access_revoked: a minimal retraction, only to the callers it revoked.
- *  - retract: only to a caller who could have seen an earlier upsert of it.
- * A caller who never held a summary's sources never sees its id, position
- * content or citations. Residual signal: feed seqs are global, so a gap tells a
- * caller that some entry it cannot see exists, and nothing else about it.
- * Out of scope: a caller granted a source later, whose cursor is already past
- * that source's earlier entries, must take a fresh snapshot to see them (stale,
- * never a leak); a real host would signal that re-snapshot.
+ * Visibility is decided per caller and recorded as that caller's own delivery
+ * list for each project, so positions are caller-scoped: a caller's positions
+ * are 1..n over exactly what it was delivered, and work it cannot see leaves no
+ * gap, count or high-water change in anything it reads.
+ *  - upsert: delivered to each caller that holds every source the row came
+ *    from when it is written. On read it shows content while the caller still
+ *    holds them all and no retraction at or above its generation exists;
+ *    otherwise a content-free tombstone at the same position.
+ *  - access_revoked: delivered only to the revoked callers that were eligible
+ *    for the row's full source set, at the highest generation ever written for
+ *    the row, so it evicts whatever generation the caller cached.
+ *  - retract: delivered only to callers that were delivered the row before.
+ * A caller granted a source later is delivered the newest generation of each
+ * row it is now eligible for and has never been delivered, at new positions.
+ * Out of scope: re-granting a source after revocation does not redeliver rows
+ * the caller was already delivered; it needs a host-side fresh snapshot
+ * (stale, never a leak).
  */
 export class SyntheticProjectSummaryFeed {
   private readonly log: FeedEntry[] = [];
   private readonly grants: Grant[] = [];
-  private readonly access: SourceAccess[] = [];
+  private readonly held = new Set<string>();
+  /** `${callerId}\n${projectId}` → the log seqs delivered to that caller for that project, in delivery order. */
+  private readonly delivered = new Map<string, number[]>();
+  private readonly callers = new Set<string>();
 
-  grant(callerId: string, workspaceId: string, projectId: string): void { this.grants.push({ callerId, workspaceId, projectId }); }
+  grant(callerId: string, workspaceId: string, projectId: string): void { this.grants.push({ callerId, workspaceId, projectId }); this.callers.add(callerId); }
   /** Revoke a caller's project grant: every read for it is denied from now on. */
   revokeCaller(callerId: string, projectId: string): void {
     for (let i = this.grants.length - 1; i >= 0; i--) if (this.grants[i]!.callerId === callerId && this.grants[i]!.projectId === projectId) this.grants.splice(i, 1);
   }
   grantSource(callerId: string, ref: string): void {
-    if (!this.holds(callerId, ref)) this.access.push({ callerId, ref, until: null });
+    this.callers.add(callerId);
+    if (this.held.has(`${callerId}\n${ref}`)) return;
+    this.held.add(`${callerId}\n${ref}`);
+    // Late grant: deliver the newest generation of each row now eligible and never delivered.
+    for (const u of this.newestUpserts()) {
+      if (u.mapping.status !== "verified" || !u.sourceRefs.includes(ref) || !this.eligible(callerId, u)) continue;
+      if (!this.list(callerId, u.mapping.projectId).some(s => this.log[s - 1]!.summaryId === u.summaryId)) this.deliver(callerId, u);
+    }
   }
 
-  private holds(callerId: string, ref: string): boolean { return this.access.some(a => a.callerId === callerId && a.ref === ref && a.until === null); }
-  /** The caller held `ref` when the entry at `seq` was written (it is entitled to know that id). */
-  private heldAt(callerId: string, ref: string, seq: number): boolean {
-    return this.access.some(a => a.callerId === callerId && a.ref === ref && (a.until === null || a.until > seq));
+  private holds(callerId: string, ref: string): boolean { return this.held.has(`${callerId}\n${ref}`); }
+  private eligible(callerId: string, u: Upsert): boolean { return u.sourceRefs.every(r => this.holds(callerId, r)); }
+  private list(callerId: string, projectId: string): number[] {
+    const k = `${callerId}\n${projectId}`;
+    let l = this.delivered.get(k);
+    if (!l) { l = []; this.delivered.set(k, l); }
+    return l;
+  }
+  private deliver(callerId: string, e: FeedEntry): void { if (e.mapping.status === "verified") this.list(callerId, e.mapping.projectId).push(e.seq); }
+  private wasDelivered(callerId: string, e: FeedEntry): boolean {
+    return e.mapping.status === "verified" && this.list(callerId, e.mapping.projectId).some(s => this.log[s - 1]!.summaryId === e.summaryId);
+  }
+  /** Highest generation per summary (not last arrival). */
+  private newestUpserts(): Upsert[] {
+    const best = new Map<string, Upsert>();
+    for (const e of this.log) if (e.op === "upsert") { const b = best.get(e.summaryId); if (!b || BigInt(e.generation) > BigInt(b.generation)) best.set(e.summaryId, e); }
+    return [...best.values()];
+  }
+  private maxGeneration(summaryId: string): bigint {
+    return this.log.reduce((m, e) => (e.summaryId === summaryId && BigInt(e.generation) > m ? BigInt(e.generation) : m), 0n);
   }
 
   upsert(e: { summaryId: string; generation: string; mapping: Mapping; sourceRefs: string[]; content: SummaryContent }): number {
     if (!generation(e.generation)) refuse("generation");
     if (e.sourceRefs.length === 0) refuse("source_refs");
     assertContent(e.content);
-    const seq = this.log.length + 1;
-    this.log.push({ seq, op: "upsert", ...structuredClone(e) });
-    return seq;
+    const entry: Upsert = { seq: this.log.length + 1, op: "upsert", ...structuredClone(e) };
+    this.log.push(entry);
+    for (const c of this.callers) if (this.eligible(c, entry)) this.deliver(c, entry);
+    return entry.seq;
   }
   retract(e: { summaryId: string; generation: string; mapping: Mapping; reason: "superseded" | "withdrawn" }): number {
     if (!generation(e.generation)) refuse("generation");
-    const seq = this.log.length + 1;
-    this.log.push({ seq, op: "retract", ...e });
-    return seq;
+    const entry: FeedEntry = { seq: this.log.length + 1, op: "retract", ...e };
+    const to = [...this.callers].filter(c => this.wasDelivered(c, entry));
+    this.log.push(entry);
+    for (const c of to) this.deliver(c, entry);
+    return entry.seq;
   }
 
-  private latestUpserts(ref: string): Extract<FeedEntry, { op: "upsert" }>[] {
-    const latest = new Map<string, Extract<FeedEntry, { op: "upsert" }>>();
-    for (const e of this.log) if (e.op === "upsert" && e.sourceRefs.includes(ref)) latest.set(e.summaryId, e);
-    return [...latest.values()];
-  }
   private revoke(callerIds: string[], ref: string, reason: "access_revoked" | "source_revoked"): number[] {
     const affected = callerIds.filter(c => this.holds(c, ref));
     const seqs: number[] = [];
-    // One minimal retraction per summary the revoked callers could hold, at its current generation.
-    for (const e of this.latestUpserts(ref)) {
-      const seq = this.log.length + 1;
-      this.log.push({ seq, op: "access_revoked", summaryId: e.summaryId, generation: e.generation, mapping: e.mapping, ref, callerIds: affected, reason });
-      seqs.push(seq);
+    const rows = new Map<string, Upsert[]>();
+    for (const e of this.log) if (e.op === "upsert" && e.sourceRefs.includes(ref)) rows.set(e.summaryId, [...(rows.get(e.summaryId) ?? []), e]);
+    for (const [summaryId, ups] of rows) {
+      // Only callers eligible for a version's full source set, and delivered the row, are told it is gone.
+      const to = affected.filter(c => ups.some(u => this.eligible(c, u)) && this.wasDelivered(c, ups[0]!));
+      if (to.length === 0) continue;
+      const entry: FeedEntry = { seq: this.log.length + 1, op: "access_revoked", summaryId, generation: this.maxGeneration(summaryId).toString(),
+        mapping: ups[ups.length - 1]!.mapping, ref, callerIds: to, reason };
+      this.log.push(entry);
+      for (const c of to) this.deliver(c, entry);
+      seqs.push(entry.seq);
     }
-    const until = this.log.length + 1;
-    for (const a of this.access) if (a.ref === ref && a.until === null && affected.includes(a.callerId)) a.until = until;
+    for (const c of affected) this.held.delete(`${c}\n${ref}`);
     return seqs;
   }
   /** Revoke one caller's access to one source (row-level), keeping its project grant. */
   revokeAccess(callerId: string, ref: string): number[] { return this.revoke([callerId], ref, "access_revoked"); }
   /** Revoke a source for every caller (e.g. a session's sharing is withdrawn). */
-  revokeSource(ref: string): number[] { return this.revoke([...new Set(this.access.map(a => a.callerId))], ref, "source_revoked"); }
+  revokeSource(ref: string): number[] { return this.revoke([...this.callers], ref, "source_revoked"); }
 
   private authorised(callerId: string, projectId: string): boolean {
     return this.grants.some(g => g.callerId === callerId && g.projectId === projectId && g.workspaceId === SYNTHETIC.workspaceId);
   }
 
-  private view(callerId: string, e: FeedEntry, projectId: string): PageEntry | null {
-    const base = { seq: e.seq, summaryId: e.summaryId, generation: e.generation, projectId };
-    if (e.op === "upsert") {
-      if (e.sourceRefs.every(r => this.holds(callerId, r))) {
-        // Superseded by a later retraction: content withheld, same as a revoked row.
-        const retracted = this.log.some(x => x.seq > e.seq && x.summaryId === e.summaryId && x.op === "retract" && BigInt(x.generation) >= BigInt(e.generation));
-        return retracted ? { ...base, op: "tombstone" } : { ...base, op: "upsert", content: structuredClone(e.content) };
-      }
-      return e.sourceRefs.every(r => this.heldAt(callerId, r, e.seq)) ? { ...base, op: "tombstone" } : null;
-    }
-    if (e.op === "access_revoked") return e.callerIds.includes(callerId) ? { ...base, op: "retract", reason: e.reason } : null;
-    const knew = this.log.some(x => x.op === "upsert" && x.seq < e.seq && x.summaryId === e.summaryId && x.sourceRefs.every(r => this.heldAt(callerId, r, x.seq)));
-    return knew ? { ...base, op: "retract", reason: e.reason } : null;
+  private view(callerId: string, e: FeedEntry, position: number, projectId: string): PageEntry {
+    const base = { position, summaryId: e.summaryId, generation: e.generation, projectId };
+    if (e.op !== "upsert") return { ...base, op: "retract", reason: e.reason };
+    const withdrawn = this.log.some(x => x.seq > e.seq && x.summaryId === e.summaryId && x.op === "retract" && BigInt(x.generation) >= BigInt(e.generation));
+    return this.eligible(callerId, e) && !withdrawn ? { ...base, op: "upsert", content: structuredClone(e.content) } : { ...base, op: "tombstone" };
+  }
+  private visibleTo(callerId: string, projectId: string): PageEntry[] {
+    return this.list(callerId, projectId).map((s, i) => this.view(callerId, this.log[s - 1]!, i + 1, projectId));
   }
 
-  /** Caller-scoped page of one verified workspace project's summaries. */
+  /**
+   * Caller-scoped page of one verified workspace project's summaries. Every
+   * page carries `resumeCursor`, the position after its last entry, computed in
+   * the same read: a consumer that resumes from it never skips a later change.
+   */
   read(req: { callerId: string; projectId: string; cursor?: string | null; limit?: number }): ReadResult {
     if (typeof req.callerId !== "string" || typeof req.projectId !== "string") return { ok: false, error: "invalid_request" };
     const limit = req.limit ?? DEFAULT_PAGE_LIMIT;
@@ -309,35 +350,24 @@ export class SyntheticProjectSummaryFeed {
     const after = req.cursor == null ? 0 : parseCursor(req.cursor, req.callerId, req.projectId);
     if (after === null) return { ok: false, error: "invalid_cursor" };
     const mine = this.visibleTo(req.callerId, req.projectId);
-    const highWater = mine.length ? mine[mine.length - 1]!.seq : 0;
-    const entries = mine.filter(e => e.seq > after).slice(0, limit);
-    const last = entries.length ? entries[entries.length - 1]!.seq : after;
-    return { ok: true, page: { entries, nextCursor: last < highWater ? cursorFor(req.callerId, req.projectId, last) : null, highWater, limit } };
-  }
-  private visibleTo(callerId: string, projectId: string): PageEntry[] {
-    return this.log.filter(e => e.mapping.status === "verified" && e.mapping.projectId === projectId)
-      .map(e => this.view(callerId, e, projectId)).filter((e): e is PageEntry => e !== null);
-  }
-
-  /** Resume cursor at the caller's current end, for a caller that drained the feed. */
-  tailCursor(callerId: string, projectId: string): string | null {
-    if (!this.authorised(callerId, projectId)) return null;
-    const mine = this.visibleTo(callerId, projectId);
-    return cursorFor(callerId, projectId, mine.length ? mine[mine.length - 1]!.seq : 0);
+    if (after > mine.length) return { ok: false, error: "invalid_cursor" };
+    const entries = mine.slice(after, after + limit);
+    const last = after + entries.length;
+    const resumeCursor = cursorFor(req.callerId, req.projectId, last);
+    return { ok: true, page: { entries, nextCursor: last < mine.length ? resumeCursor : null, resumeCursor, highWater: mine.length, limit } };
   }
 
   /**
    * Direct citation lookup. Answers only for a citation the caller can see in a
-   * summary it currently holds every source of; every refusal is identical,
-   * whether the citation is revoked, never visible, or does not exist.
+   * summary whose newest delivered state is visible content; every refusal is
+   * identical, whether the citation is revoked, never visible, or does not exist.
    */
   lookupCitation(callerId: string, projectId: string, ref: string): CitationLookup {
     const refused = { ok: false as const, error: "not_found_or_forbidden" as const };
     if (!this.authorised(callerId, projectId)) return refused;
-    const holding = this.visibleTo(callerId, projectId);
     // The same generation-fenced view the consumer builds: the highest generation wins, and a retraction or tombstone evicts.
     const live = new Map<string, PageEntry>();
-    for (const e of holding) {
+    for (const e of this.visibleTo(callerId, projectId)) {
       const cur = live.get(e.summaryId);
       if (!cur || (e.op === "upsert" ? BigInt(e.generation) > BigInt(cur.generation) : BigInt(e.generation) >= BigInt(cur.generation))) live.set(e.summaryId, e);
     }
@@ -354,8 +384,7 @@ export class SyntheticProjectSummaryFeed {
   /** Summaries whose project mapping is unknown: ids only, never content, never a project, and only from held sources. */
   unmapped(callerId: string): { ok: false; error: "not_found_or_forbidden" } | { ok: true; summaryIds: string[] } {
     if (!this.grants.some(g => g.callerId === callerId && g.workspaceId === SYNTHETIC.workspaceId)) return { ok: false, error: "not_found_or_forbidden" };
-    return { ok: true, summaryIds: [...new Set(this.log.filter(e => e.mapping.status === "unknown" && e.op === "upsert" &&
-      e.sourceRefs.every(r => this.holds(callerId, r))).map(e => e.summaryId))] };
+    return { ok: true, summaryIds: [...new Set(this.newestUpserts().filter(e => e.mapping.status === "unknown" && this.eligible(callerId, e)).map(e => e.summaryId))] };
   }
 
   digest(): string { return sha256(JSON.stringify(this.log)); }
@@ -404,11 +433,9 @@ export function consume(feed: SyntheticProjectSummaryFeed, state: ConsumerState,
     }
     applyPage(state, r.page);
     pages++;
-    if (r.page.nextCursor === null) {
-      state.cursor = feed.tailCursor(state.callerId, state.projectId);
-      return { ok: true, pages };
-    }
-    state.cursor = r.page.nextCursor;
+    // Resume from the cursor returned with this very page, never from a second read.
+    state.cursor = r.page.resumeCursor;
+    if (r.page.nextCursor === null) return { ok: true, pages };
   }
 }
 
@@ -617,13 +644,13 @@ export function runFixture(): Receipt {
   const aCacheBefore = cacheView(aState);
   const aOldCursor = aState.cursor;
   const p1 = feed.read({ callerId: SYNTHETIC.callers.member, projectId: pid, limit: 3 });
-  const before = p1.ok ? p1.page.entries.map(e => `${e.seq}:${e.summaryId}`) : [];
+  const before = p1.ok ? p1.page.entries.map(e => `${e.position}:${e.summaryId}`) : [];
 
   // ── Phase 2: late update, stale generation, revoke A on the row, then change the row.
   const marks = buildPhase2(feed);
   const p1Again = feed.read({ callerId: SYNTHETIC.callers.member, projectId: pid, limit: 3 });
-  const after = p1Again.ok ? p1Again.page.entries.map(e => `${e.seq}:${e.summaryId}`) : [];
-  check("stable_replay_positions", JSON.stringify(before) === JSON.stringify(after), "first page keeps seq and ids after late updates");
+  const after = p1Again.ok ? p1Again.page.entries.map(e => `${e.position}:${e.summaryId}`) : [];
+  check("stable_replay_positions", JSON.stringify(before) === JSON.stringify(after), "first page keeps positions and ids after late updates");
 
   const aOldCursorPoll = feed.read({ callerId: a, projectId: pid, cursor: aOldCursor, limit: MAX_PAGE_LIMIT });
   consume(feed, aState, 3);
@@ -636,7 +663,7 @@ export function runFixture(): Receipt {
   const bLookupPostRevokeCommit = feed.lookupCitation(b, pid, POST_REVOKE.commit.ref);
   const pollEntries = aOldCursorPoll.ok ? aOldCursorPoll.page.entries.filter(e => e.summaryId === SUMMARY.handoff) : [];
   check("a_old_cursor_known_id_retraction", aOldCursorPoll.ok && pollEntries.length === 1 && pollEntries[0]!.op === "retract" &&
-    pollEntries[0]!.generation === "1" && Object.keys(pollEntries[0]!).sort().join() === "generation,op,projectId,reason,seq,summaryId",
+    pollEntries[0]!.generation === "1" && Object.keys(pollEntries[0]!).sort().join() === "generation,op,position,projectId,reason,summaryId",
     `old cursor yields one minimal retraction at seq ${marks.revokeASeqs.join(",")}; post-revoke change at seq ${marks.postRevokeSeq} absent`);
   check("a_cache_evicted", aState.summaries.get(SUMMARY.handoff)?.content === null && aCacheAfter.find(x => x.summaryId === SUMMARY.handoff)?.text === null,
     "A's cached handoff content evicted, other summaries kept");
@@ -700,6 +727,20 @@ export function runFixture(): Receipt {
   const revoked = newConsumer(SYNTHETIC.callers.revokedLater, pid);
   const rv = consume(feed, revoked);
   check("revoked_caller_denied", !rv.ok && revoked.summaries.size === 0, "caller whose project grant was revoked sees nothing");
+  const bFinal = feed.read({ callerId: b, projectId: pid, limit: MAX_PAGE_LIMIT });
+  check("caller_scoped_positions", bFinal.ok && bFinal.page.highWater === bFinal.page.entries.length &&
+    bFinal.page.entries.every((e, i) => e.position === i + 1) && JSON.stringify(bFinal) === JSON.stringify(bSnapshot),
+    "B's positions are dense 1..n and unchanged by work it cannot see");
+  // Highest-generation fencing: PR #17 gen 3 arrived before gen 2; revoking pr17 must still evict gen 3.
+  const fence = new SyntheticProjectSummaryFeed();
+  buildPhase1(fence); buildPhase2(fence);
+  const fenced = newConsumer(SYNTHETIC.callers.member, pid);
+  consume(fence, fenced);
+  fence.revokeAccess(SYNTHETIC.callers.member, pr17.ref);
+  consume(fence, fenced);
+  check("revoke_evicts_highest_generation", fenced.summaries.get(SUMMARY.pr)?.generation === 3n && fenced.summaries.get(SUMMARY.pr)?.content === null &&
+    visible(fenced).every(v => !v.content.citations.some(c => c.ref === pr17.ref) || v.summaryId === SUMMARY.handoff),
+    "retraction at the highest written generation evicts cached gen 3 despite gen 2 arriving last");
   const overLimit = feed.read({ callerId: SYNTHETIC.callers.member, projectId: pid, limit: MAX_PAGE_LIMIT + 1 });
   check("limit_bound_refused", !overLimit.ok && overLimit.error === "invalid_request", `limit > ${MAX_PAGE_LIMIT} refused`);
 

@@ -39,9 +39,9 @@ describe("receipt", () => {
     expect(JSON.stringify(a)).toBe(JSON.stringify(b));
     expect(a.checks.map(c => c.id).sort()).toEqual([
       "a_cache_evicted", "a_fresh_snapshot_no_content", "a_old_cursor_known_id_retraction", "attribution_separate_provenance", "b_never_saw_row",
-      "bounded_paging", "cached_upsert", "citation_lookup_refused", "clocks", "commit_link_matches_producer",
+      "bounded_paging", "cached_upsert", "caller_scoped_positions", "citation_lookup_refused", "clocks", "commit_link_matches_producer",
       "contribution_unknown", "cross_caller_denied", "handoff_replacement_resolves", "late_update_applied", "limit_bound_refused",
-      "member_sees_change", "no_inaccessible_content_on_replay", "no_leak_to_a_or_b", "revoke_after_cached_upsert", "revoked_caller_denied",
+      "member_sees_change", "no_inaccessible_content_on_replay", "no_leak_to_a_or_b", "revoke_after_cached_upsert", "revoke_evicts_highest_generation", "revoked_caller_denied",
       "stable_replay_positions", "stale_generation_ignored", "typed_edges", "unauthorized_present_equals_absent", "unknown_mapping_excluded",
       "unknown_mapping_listed_ids_only", "unsupported_claims_null",
     ]);
@@ -61,24 +61,26 @@ describe("paging and replay", () => {
     const a = allPages(f, member, 3), b = allPages(f, member, 3);
     expect(a).toEqual(b);
     expect(a.every(p => p.length <= 3)).toBe(true);
-    const seqs = a.flat().map(e => e.seq);
-    expect(seqs).toEqual([...seqs].sort((x, y) => x - y));
-    expect(new Set(seqs).size).toBe(seqs.length);
+    // Caller-scoped positions: dense 1..n, ascending, no gaps.
+    expect(a.flat().map(e => e.position)).toEqual(a.flat().map((_, i) => i + 1));
     // Same entries regardless of page size.
     expect(allPages(f, member, 1).flat()).toEqual(allPages(f, member, MAX_PAGE_LIMIT).flat());
   });
   it("late updates append after the high-water mark and never shift an earlier page", () => {
     const f = seeded();
     const first = pageOf(f, member, null, 3);
-    const tail = f.tailCursor(member, pid)!;
+    const tail = pageOf(f, member, null, MAX_PAGE_LIMIT).resumeCursor;
     const marks = buildPhase2(f);
-    expect(pageOf(f, member, null, 3).entries.map(e => [e.seq, e.summaryId])).toEqual(first.entries.map(e => [e.seq, e.summaryId]));
-    const after = pageOf(f, member, tail, MAX_PAGE_LIMIT).entries.map(e => e.seq);
+    expect(pageOf(f, member, null, 3).entries.map(e => [e.position, e.summaryId])).toEqual(first.entries.map(e => [e.position, e.summaryId]));
+    const later = pageOf(f, member, tail, MAX_PAGE_LIMIT);
     // A's row-level retraction is not member's: member sees the late, stale and post-revoke upserts only.
-    expect(after).toEqual([marks.lateUpdateSeq, marks.staleSeq, marks.postRevokeSeq]);
-    const tail2 = f.tailCursor(member, pid)!;
+    expect(later.entries.map(e => [e.op, e.summaryId, e.generation])).toEqual([
+      ["upsert", SUMMARY.pr, "3"], ["upsert", SUMMARY.pr, "2"], ["upsert", SUMMARY.handoff, "2"]]);
+    expect(marks.revokeASeqs).toHaveLength(1);
+    const tail2 = later.resumeCursor;
     const { revokeSourceSeqs } = buildPhase3(f);
-    expect(pageOf(f, member, tail2, MAX_PAGE_LIMIT).entries.map(e => e.seq)).toEqual(revokeSourceSeqs);
+    expect(revokeSourceSeqs).toHaveLength(1);
+    expect(pageOf(f, member, tail2, MAX_PAGE_LIMIT).entries.map(e => [e.op, e.summaryId, e.generation])).toEqual([["retract", SUMMARY.handoff, "2"]]);
   });
   it("refuses limits outside [1, MAX] and tampered or cross-project cursors", () => {
     const f = seeded();
@@ -115,20 +117,20 @@ describe("consumer", () => {
     const entries = allPages(f, member, MAX_PAGE_LIMIT).flat().filter(e => e.summaryId === SUMMARY.handoff);
     expect(entries.map(e => [e.op, e.generation])).toEqual([["tombstone", "1"], ["tombstone", "2"], ["retract", "2"]]);
     for (const e of entries) expect(Object.keys(e).sort()).toEqual(e.op === "retract"
-      ? ["generation", "op", "projectId", "reason", "seq", "summaryId"] : ["generation", "op", "projectId", "seq", "summaryId"]);
+      ? ["generation", "op", "position", "projectId", "reason", "summaryId"] : ["generation", "op", "position", "projectId", "summaryId"]);
     expect(JSON.stringify(allPages(f, member, 1))).not.toContain("codex/handoff-session");
   });
   it("is order-independent on generation: a stale page applied after a newer one changes nothing", () => {
     const s = newConsumer(member, pid);
-    const up = (generation: string, text: string): PageEntry => ({ seq: 1, op: "upsert", summaryId: SUMMARY.pr, generation, projectId: pid, content: { ...goodContent(), text } });
-    applyPage(s, { entries: [up("5", "new")], nextCursor: null, highWater: 1, limit: 1 });
-    applyPage(s, { entries: [up("4", "old")], nextCursor: null, highWater: 1, limit: 1 });
+    const up = (generation: string, text: string): PageEntry => ({ position: 1, op: "upsert", summaryId: SUMMARY.pr, generation, projectId: pid, content: { ...goodContent(), text } });
+    applyPage(s, { entries: [up("5", "new")], nextCursor: null, resumeCursor: "", highWater: 1, limit: 1 });
+    applyPage(s, { entries: [up("4", "old")], nextCursor: null, resumeCursor: "", highWater: 1, limit: 1 });
     expect(s.summaries.get(SUMMARY.pr)?.content?.text).toBe("new");
     expect(s.ignoredStale).toBe(1);
   });
   it("refuses an entry for another project", () => {
     const s = newConsumer(member, pid);
-    expect(() => applyPage(s, { entries: [{ seq: 1, op: "tombstone", summaryId: SUMMARY.pr, generation: "1", projectId: SYNTHETIC.otherWorkspaceId }], nextCursor: null, highWater: 1, limit: 1 }))
+    expect(() => applyPage(s, { entries: [{ position: 1, op: "tombstone", summaryId: SUMMARY.pr, generation: "1", projectId: SYNTHETIC.otherWorkspaceId }], nextCursor: null, resumeCursor: "", highWater: 1, limit: 1 }))
       .toThrow(expect.objectContaining({ code: "project_summary_fixture_invalid" }));
   });
 });
@@ -226,19 +228,21 @@ describe("row-level revocation: A cached, lost access, the row changed; B never 
     expect(cachedText).toContain("Handoff session pushed");
     const poll = f.read({ callerId: a, projectId: pid, cursor: oldCursor, limit: MAX_PAGE_LIMIT });
     if (!poll.ok) throw new Error(poll.error);
+    const p0 = s.summaries.size; // A's delivered count before phase 2 equals its old cursor position
+    expect(marks.postRevokeSeq).toBeGreaterThan(marks.revokeASeqs[0]!);
     expect(poll.page.entries).toEqual([
-      { seq: marks.lateUpdateSeq, op: "upsert", summaryId: SUMMARY.pr, generation: "3", projectId: pid, content: expect.anything() },
-      { seq: marks.staleSeq, op: "upsert", summaryId: SUMMARY.pr, generation: "2", projectId: pid, content: expect.anything() },
-      { seq: marks.revokeASeqs[0]!, op: "retract", summaryId: SUMMARY.handoff, generation: "1", projectId: pid, reason: "access_revoked" },
+      { position: p0 + 1, op: "upsert", summaryId: SUMMARY.pr, generation: "3", projectId: pid, content: expect.anything() },
+      { position: p0 + 2, op: "upsert", summaryId: SUMMARY.pr, generation: "2", projectId: pid, content: expect.anything() },
+      { position: p0 + 3, op: "retract", summaryId: SUMMARY.handoff, generation: "1", projectId: pid, reason: "access_revoked" },
     ]);
-    expect(poll.page.entries.some(e => e.seq === marks.postRevokeSeq)).toBe(false);
+    expect(poll.page.highWater).toBe(p0 + 3);
     expect(leaks(poll)).toEqual([]);
     applyPage(s, poll.page);
     expect(s.summaries.get(SUMMARY.handoff)).toEqual({ generation: 1n, content: null });
     expect(s.summaries.get(SUMMARY.pr)?.generation).toBe(3n);
     // A replayed stale upsert at the evicted generation cannot bring content back.
-    const resurrect = { seq: 1, op: "upsert" as const, summaryId: SUMMARY.handoff, generation: "1", projectId: pid, content: goodContent() };
-    applyPage(s, { entries: [resurrect], nextCursor: null, highWater: 1, limit: 1 });
+    const resurrect = { position: 1, op: "upsert" as const, summaryId: SUMMARY.handoff, generation: "1", projectId: pid, content: goodContent() };
+    applyPage(s, { entries: [resurrect], nextCursor: null, resumeCursor: "", highWater: 1, limit: 1 });
     expect(s.summaries.get(SUMMARY.handoff)?.content).toBeNull();
   });
   it("A's fresh authorised snapshot has a tombstone and the retraction, no content", () => {
@@ -318,5 +322,92 @@ describe("producer attribution cross-check", () => {
     expect(handoff.resolvedCommitLink).toEqual({ ok: true, citation: commit17, summaryIds: [SUMMARY.pr] });
     const refusal = { ok: false, error: "not_found_or_forbidden" };
     expect([handoff.unauthorizedPresent, handoff.unauthorizedAbsent, handoff.outsiderPresent]).toEqual([refusal, refusal, refusal]);
+  });
+});
+
+describe("review regressions (HOLD 251975898514997248)", () => {
+  const verifiedMapping = { status: "verified" as const, projectId: pid };
+  it("revoking a source evicts the highest cached generation, not the last arrival", () => {
+    const f = seeded(); buildPhase2(f);
+    const s = newConsumer(member, pid);
+    expect(consume(f, s).ok).toBe(true);
+    expect(s.summaries.get(SUMMARY.pr)?.generation).toBe(3n); // gen 2 arrived after gen 3
+    const seqs = f.revokeAccess(member, pr17.ref);
+    expect(consume(f, s).ok).toBe(true);
+    // PR #17 and every filler came from pr17; none survives.
+    expect(visible(s).map(v => v.summaryId)).toEqual([SUMMARY.handoff]);
+    expect(s.summaries.get(SUMMARY.pr)).toEqual({ generation: 3n, content: null });
+    expect(seqs).toHaveLength(6);
+    expect(f.lookupCitation(member, pid, commit17.ref)).toEqual({ ok: false, error: "not_found_or_forbidden" });
+  });
+  it("a revocation tells only callers eligible for the row's full source set", () => {
+    const f = new SyntheticProjectSummaryFeed();
+    const extra = "codex/extra-session";
+    const [both, onlyPr] = [SYNTHETIC.callers.member, SYNTHETIC.callers.b];
+    for (const c of [both, onlyPr]) { f.grant(c, SYNTHETIC.workspaceId, pid); f.grantSource(c, pr17.ref); }
+    f.grantSource(both, extra);
+    const multi = SUMMARY.filler(9);
+    const extraCitation = { kind: "session" as const, source: "codex", sessionId: "extra-session", ref: extra };
+    f.upsert({ summaryId: multi, generation: "1", mapping: verifiedMapping, sourceRefs: [pr17.ref, extra],
+      content: { ...goodContent(), text: "MULTISOURCE row", citations: [pr17, extraCitation], edges: [], claims: { commitPushed: null, prOpened: null, prMerged: null, ciPassed: null, contribution: null } } });
+    const raw = () => JSON.stringify(f.read({ callerId: onlyPr, projectId: pid, limit: MAX_PAGE_LIMIT }));
+    const before = raw();
+    f.revokeAccess(onlyPr, pr17.ref);
+    f.revokeAccess(both, pr17.ref);
+    // onlyPr never held `extra`: its raw responses never change and never carry the multi-source id.
+    expect(raw()).toBe(before);
+    expect(raw()).not.toContain(multi);
+    expect(JSON.parse(raw())).toEqual({ ok: true, page: { entries: [], nextCursor: null, resumeCursor: expect.any(String), highWater: 0, limit: MAX_PAGE_LIMIT } });
+    // The caller that held both is told, at the row's generation.
+    const told = pageOf(f, both, null, MAX_PAGE_LIMIT).entries.map(e => [e.op, e.summaryId, e.generation]);
+    expect(told).toEqual([["tombstone", multi, "1"], ["retract", multi, "1"]]);
+  });
+  it("consume resumes from the cursor returned with the terminal page, so an interleaved change is never skipped", () => {
+    const f = seeded();
+    const s = newConsumer(member, pid);
+    let injected = false;
+    const racing = Object.create(f) as SyntheticProjectSummaryFeed;
+    racing.read = (req) => {
+      const r = f.read(req);
+      // A change lands right after the terminal page is served, before the consumer's next action.
+      if (r.ok && r.page.nextCursor === null && !injected) {
+        injected = true;
+        f.upsert({ summaryId: SUMMARY.filler(7), generation: "1", mapping: verifiedMapping, sourceRefs: [pr17.ref],
+          content: { ...goodContent(), text: "INTERLEAVED change", citations: [pr17], edges: [], claims: { commitPushed: null, prOpened: null, prMerged: null, ciPassed: null, contribution: null } } });
+      }
+      return r;
+    };
+    expect(consume(racing, s, 3).ok).toBe(true);
+    expect(injected).toBe(true);
+    expect(s.summaries.has(SUMMARY.filler(7))).toBe(false);
+    expect(consume(f, s, 3).ok).toBe(true);
+    expect(s.summaries.get(SUMMARY.filler(7))?.content?.text).toBe("INTERLEAVED change");
+    expect("tailCursor" in f).toBe(false);
+  });
+  it("hidden work changes nothing in another caller's raw responses: no gap, count or high-water signal", () => {
+    const f = seeded();
+    const { b } = SYNTHETIC.callers;
+    const raw = () => JSON.stringify([f.read({ callerId: b, projectId: pid, limit: 2 }), f.read({ callerId: b, projectId: pid, limit: MAX_PAGE_LIMIT }),
+      f.lookupCitation(b, pid, handoffSession.ref), f.lookupCitation(b, pid, POST_REVOKE.commit.ref), f.unmapped(b)]);
+    const before = raw();
+    // Work B cannot see: a change to the handoff row, a row-level revocation, and a global source revocation.
+    f.upsert({ summaryId: SUMMARY.handoff, generation: "5", mapping: verifiedMapping, sourceRefs: [handoffSession.ref],
+      content: { ...goodContent(), text: POST_REVOKE.text, citations: [handoffSession, POST_REVOKE.commit], edges: [], claims: { commitPushed: null, prOpened: null, prMerged: null, ciPassed: null, contribution: null } } });
+    f.revokeAccess(SYNTHETIC.callers.a, handoffSession.ref);
+    f.revokeSource(handoffSession.ref);
+    expect(raw()).toBe(before);
+    const bPage = pageOf(f, b, null, MAX_PAGE_LIMIT);
+    expect(bPage.highWater).toBe(bPage.entries.length);
+    expect(bPage.entries.map(e => e.position)).toEqual(bPage.entries.map((_, i) => i + 1));
+  });
+  it("a late source grant delivers the newest eligible generation at a new position", () => {
+    const f = seeded(); buildPhase2(f);
+    const { b } = SYNTHETIC.callers;
+    const s = newConsumer(b, pid);
+    expect(consume(f, s).ok).toBe(true);
+    expect(s.summaries.has(SUMMARY.handoff)).toBe(false);
+    f.grantSource(b, handoffSession.ref);
+    expect(consume(f, s).ok).toBe(true);
+    expect(s.summaries.get(SUMMARY.handoff)?.content?.text).toBe(POST_REVOKE.text);
   });
 });
