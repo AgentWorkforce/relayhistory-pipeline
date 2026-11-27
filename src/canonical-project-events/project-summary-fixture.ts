@@ -92,7 +92,9 @@ export type Citation =
   | { kind: "pr"; repo: string; number: number; ref: string }
   | { kind: "commit"; repo: string; sha: string; ref: string }
   | { kind: "session"; source: string; sessionId: string; ref: string }
-  | { kind: "assignment"; receiptId: string; assignee: string; ref: string };
+  | { kind: "assignment"; receiptId: string; assignee: string; ref: string }
+  /** A stored CommitLink evidence record (the producer's session_commit_links row): the only source of a typed link. */
+  | { kind: "commit_link"; source: string; sessionId: string; commitSha: string; matchMethod: string; ref: string };
 
 export interface Edge {
   from: string;
@@ -149,6 +151,9 @@ export type ReadResult = { ok: true; page: Page } | { ok: false; error: "not_fou
 export const pr17: Citation = { kind: "pr", repo: SYNTHETIC.project.repo, number: 17, ref: "Synthetic/T28#17" };
 export const commit17: Citation = { kind: "commit", repo: SYNTHETIC.project.repo, sha: SYNTHETIC.commitSha, ref: `Synthetic/T28@${SYNTHETIC.commitSha}` };
 export const handoffSession: Citation = { kind: "session", source: "codex", sessionId: "handoff-session", ref: "codex/handoff-session" };
+/** The producer's pinned synthetic CommitLink row, stored as evidence. The follow-up commit has no such record. */
+export const commitLink17: Extract<Citation, { kind: "commit_link" }> = { kind: "commit_link", source: "codex", sessionId: "handoff-session",
+  commitSha: SYNTHETIC.commitSha, matchMethod: "explicit_session", ref: `CommitLink/codex/handoff-session@${SYNTHETIC.commitSha}` };
 export const assignment17: Citation = { kind: "assignment", receiptId: "assign-17", assignee: "agent-3", ref: SYNTHETIC.assigner };
 export const unmappedSession: Citation = { kind: "session", source: "codex", sessionId: "unmapped-session", ref: "codex/unmapped-session" };
 
@@ -183,6 +188,12 @@ export function assertContent(c: SummaryContent): void {
   if (c.edges.length > MAX_CITATIONS) refuse("edge_bounds");
   const refs = new Set(c.citations.map(x => x.ref));
   if (refs.size !== c.citations.length) refuse("duplicate_citation");
+  for (const l of c.citations) {
+    if (l.kind !== "commit_link") continue;
+    const ok = c.citations.some(s => s.kind === "session" && s.source === l.source && s.sessionId === l.sessionId) &&
+      c.citations.some(s => s.kind === "commit" && s.sha === l.commitSha);
+    if (!ok || typeof l.matchMethod !== "string" || l.matchMethod.length === 0) refuse("commit_link_uncited");
+  }
   for (const e of c.edges) {
     if (!refs.has(e.from) || !refs.has(e.to)) refuse("edge_uncited");
     if (e.basis === "observed" && e.assignedBy !== null) refuse("observed_edge_assigned_by");
@@ -219,7 +230,7 @@ function parseCursor(cursor: string, callerId: string, projectId: string): numbe
 }
 
 export type CommitLinkLookup =
-  | { ok: true; relation: "CommitLink"; summaryId: string; edge: Edge; commitLink: { source: string; sessionId: string; commitSha: string; matchMethod: "explicit_session" } }
+  | { ok: true; relation: "CommitLink"; summaryId: string; edge: Edge; evidence: string; commitLink: { source: string; sessionId: string; commitSha: string; matchMethod: string } }
   | { ok: false; error: "not_found_or_forbidden" };
 export type CitationLookup = { ok: true; citation: Citation; summaryIds: string[] } | { ok: false; error: "not_found_or_forbidden" };
 type Upsert = Extract<FeedEntry, { op: "upsert" }>;
@@ -397,11 +408,13 @@ export class SyntheticProjectSummaryFeed {
   }
 
   /**
-   * Typed CommitLink lookup: the observed session_to_commit edge, not merely a
-   * visible commit citation. Answers only when a summary whose newest delivered
-   * state is visible content carries that exact edge. Seeing the commit through
-   * another summary (e.g. the PR's) does not make the link available; the
-   * refusal is identical to the one for an absent link.
+   * Typed CommitLink lookup. Answers only when a summary whose newest delivered
+   * state is visible content to this caller carries both the observed
+   * session_to_commit edge and a stored commit_link evidence record matching the
+   * session and commit exactly; the method returned is the stored one, never
+   * constructed. An observed edge without a stored record, or a commit seen only
+   * through another summary, leaves the link unavailable, refused identically
+   * to an absent link.
    */
   lookupCommitLink(callerId: string, projectId: string, sessionRef: string, commitRef: string): CommitLinkLookup {
     const refused = { ok: false as const, error: "not_found_or_forbidden" as const };
@@ -410,9 +423,12 @@ export class SyntheticProjectSummaryFeed {
       const edge = e.content.edges.find(x => x.relation === "session_to_commit" && x.basis === "observed" && x.from === sessionRef && x.to === commitRef);
       const session = e.content.citations.find(c => c.ref === sessionRef);
       const commit = e.content.citations.find(c => c.ref === commitRef);
-      if (edge && session?.kind === "session" && commit?.kind === "commit") {
-        return { ok: true, relation: "CommitLink", summaryId: e.summaryId, edge: structuredClone(edge),
-          commitLink: { source: session.source, sessionId: session.sessionId, commitSha: commit.sha, matchMethod: "explicit_session" } };
+      if (!edge || session?.kind !== "session" || commit?.kind !== "commit") continue;
+      const record = e.content.citations.find((c): c is Extract<Citation, { kind: "commit_link" }> => c.kind === "commit_link" &&
+        c.source === session.source && c.sessionId === session.sessionId && c.commitSha === commit.sha);
+      if (record) {
+        return { ok: true, relation: "CommitLink", summaryId: e.summaryId, edge: structuredClone(edge), evidence: record.ref,
+          commitLink: { source: record.source, sessionId: record.sessionId, commitSha: record.commitSha, matchMethod: record.matchMethod } };
       }
     }
     return refused;
@@ -532,7 +548,7 @@ export function buildPhase1(feed: SyntheticProjectSummaryFeed): { cachedUpsertSe
   feed.grantSource(b, pr17.ref);
   const cachedUpsertSeq = feed.upsert({ summaryId: SUMMARY.handoff, generation: "1", mapping: verified, sourceRefs: [handoffSession.ref],
     content: content("Handoff session pushed a commit for T28#17; the PR has a separate synthetic assignment.",
-      [handoffSession, commit17, pr17, assignment17], [edges.sessionToCommit, edges.commitToPr, edges.assignmentToPr],
+      [handoffSession, commit17, commitLink17, pr17, assignment17], [edges.sessionToCommit, edges.commitToPr, edges.assignmentToPr],
       { eventAt: at(0), observedAt: at(2), projectedAt: at(3) },
       // prMerged/ciPassed are proposed but unsupported: the fixture must null them.
       { commitPushed: true, prOpened: true, prMerged: true, ciPassed: true }) });
@@ -565,7 +581,8 @@ export function buildPhase2(feed: SyntheticProjectSummaryFeed): Phase2Marks {
   // The now-inaccessible row changes: new text and a new commit citation.
   const postRevokeSeq = feed.upsert({ summaryId: SUMMARY.handoff, generation: "2", mapping: verified, sourceRefs: [handoffSession.ref],
     // The follow-up keeps the original CommitLink and adds a second observed commit.
-    content: content(POST_REVOKE.text, [handoffSession, commit17, POST_REVOKE.commit, pr17, assignment17],
+    // c018 gets an observed edge but no stored CommitLink record: its typed link must stay unavailable.
+    content: content(POST_REVOKE.text, [handoffSession, commit17, commitLink17, POST_REVOKE.commit, pr17, assignment17],
       [edges.sessionToCommit, edges.commitToPr, { ...edges.sessionToCommit, to: POST_REVOKE.commit.ref }, { ...edges.commitToPr, from: POST_REVOKE.commit.ref }, edges.assignmentToPr],
       { eventAt: at(34), observedAt: at(35), projectedAt: at(36) }, { commitPushed: true }) });
   return { lateUpdateSeq, staleSeq, revokeASeqs, postRevokeSeq };
@@ -601,7 +618,8 @@ export function attributionRecord() {
     synthetic: true as const,
     producer: PRODUCER,
     /** The exact four CommitLink fields (session_commit_links source, session_id, commit_sha, match_method). */
-    commitLink: { source: "codex", sessionId: "handoff-session", commitSha: SYNTHETIC.commitSha, matchMethod: "explicit_session" },
+    commitLink: { source: commitLink17.source, sessionId: commitLink17.sessionId, commitSha: commitLink17.commitSha, matchMethod: commitLink17.matchMethod },
+    commitLinkEvidence: commitLink17.ref,
     producerCitation: ["CommitLink", "codex", "handoff-session", SYNTHETIC.commitSha, "explicit_session"] as const,
     prMembership: { citation: pr17.ref, provenance: "fixture_pr_head", headRef: "refs/pull/17/head", observedHead: SYNTHETIC.commitSha,
       observedAt, membership: "matches fixture PR head" },
@@ -651,6 +669,8 @@ export interface Receipt {
     resolvedCommitCitation: CitationLookup;
     /** B sees the commit through the PR summary but not the session's CommitLink. */
     commitVisibleLinkUnavailable: { commit: CitationLookup; link: CommitLinkLookup; absentLink: CommitLinkLookup };
+    /** The follow-up commit: an authorised caller sees its observed edge, but with no stored record the typed link is unavailable. */
+    edgeWithoutRecord: { commit: CitationLookup; link: CommitLinkLookup };
     unauthorizedPresent: CitationLookup;
     unauthorizedAbsent: CitationLookup;
     outsiderPresent: CitationLookup;
@@ -741,6 +761,10 @@ export function runFixture(): Receipt {
       link: feed.lookupCommitLink(b, pid, handoffSession.ref, commit17.ref),
       absentLink: feed.lookupCommitLink(b, pid, "codex/absent-session", commit17.ref),
     },
+    edgeWithoutRecord: {
+      commit: feed.lookupCitation(replacement, pid, POST_REVOKE.commit.ref),
+      link: feed.lookupCommitLink(replacement, pid, handoffSession.ref, POST_REVOKE.commit.ref),
+    },
     unauthorizedPresent: feed.lookupCitation(b, pid, handoffSession.ref),
     unauthorizedAbsent: feed.lookupCitation(b, pid, "codex/absent-session"),
     outsiderPresent: feed.lookupCitation(SYNTHETIC.callers.outsider, pid, handoffSession.ref),
@@ -752,6 +776,10 @@ export function runFixture(): Receipt {
   const cv = handoff.commitVisibleLinkUnavailable;
   check("commit_visible_link_unavailable", cv.commit.ok && cv.commit.summaryIds.includes(SUMMARY.pr) && !cv.commit.summaryIds.includes(SUMMARY.handoff) &&
     !cv.link.ok && JSON.stringify(cv.link) === JSON.stringify(cv.absentLink), "B sees the commit via the PR summary; the CommitLink is refused like an absent link");
+  const ewr = handoff.edgeWithoutRecord;
+  check("edge_without_record_no_link", ewr.commit.ok && !ewr.link.ok && JSON.stringify(ewr.link) === JSON.stringify(cv.absentLink) &&
+    handoff.resolvedCommitLink.ok && handoff.resolvedCommitLink.evidence === commitLink17.ref,
+    "follow-up commit has an observed edge but no stored CommitLink record: typed link unavailable; the pinned record resolves");
   check("unauthorized_present_equals_absent", !handoff.unauthorizedPresent.ok &&
     JSON.stringify(handoff.unauthorizedPresent) === JSON.stringify(handoff.unauthorizedAbsent) &&
     JSON.stringify(handoff.outsiderPresent) === JSON.stringify(handoff.unauthorizedAbsent), "present and absent lookups refused identically");

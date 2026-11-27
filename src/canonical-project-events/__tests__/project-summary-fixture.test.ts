@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   CONSUMER_INVOCATION, MAX_CITATIONS, MAX_PAGE_LIMIT, MAX_TEXT_CHARS, RECEIPT_SCHEMA, SUMMARY, SYNTHETIC,
-  POST_REVOKE, SyntheticProjectSummaryFeed, applyPage, assertContent, buildPhase1, buildPhase2, buildPhase3, commit17, consume, handoffSession,
+  POST_REVOKE, SyntheticProjectSummaryFeed, commitLink17, applyPage, assertContent, buildPhase1, buildPhase2, buildPhase3, commit17, consume, handoffSession,
   leaks, newConsumer, pr17, runFixture, supportedClaims, visible, type PageEntry, type SummaryContent,
 } from "../project-summary-fixture.ts";
 
@@ -41,11 +41,11 @@ describe("receipt", () => {
       "a_cache_evicted", "a_fresh_snapshot_no_content", "a_old_cursor_known_id_retraction", "attribution_separate_provenance",
       "b_never_saw_row", "bounded_paging", "cached_upsert", "caller_scoped_positions",
       "citation_lookup_refused", "clocks", "commit_link_matches_producer", "commit_visible_link_unavailable",
-      "contribution_unknown", "cross_caller_denied", "handoff_replacement_resolves", "late_update_applied",
-      "limit_bound_refused", "member_sees_change", "no_inaccessible_content_on_replay", "no_leak_to_a_or_b",
-      "revoke_after_cached_upsert", "revoke_evicts_highest_generation", "revoked_caller_denied", "stable_replay_positions",
-      "stale_generation_ignored", "typed_edges", "unauthorized_present_equals_absent", "unknown_mapping_excluded",
-      "unknown_mapping_listed_ids_only", "unsupported_claims_null",
+      "contribution_unknown", "cross_caller_denied", "edge_without_record_no_link", "handoff_replacement_resolves",
+      "late_update_applied", "limit_bound_refused", "member_sees_change", "no_inaccessible_content_on_replay",
+      "no_leak_to_a_or_b", "revoke_after_cached_upsert", "revoke_evicts_highest_generation", "revoked_caller_denied",
+      "stable_replay_positions", "stale_generation_ignored", "typed_edges", "unauthorized_present_equals_absent",
+      "unknown_mapping_excluded", "unknown_mapping_listed_ids_only", "unsupported_claims_null",
     ]);
     expect(a.consumer.finalVisible.map(v => v.summaryId)).not.toContain(SUMMARY.handoff);
   });
@@ -198,6 +198,9 @@ describe("mapping, edges, clocks and claims", () => {
       ["projected_before_observed", c => { c.clocks.projectedAt = "2026-11-20T10:00:30.000Z"; }],
       ["unsupported_claim:prMerged", c => { c.claims.prMerged = true; }],
       ["unsupported_claim:ciPassed", c => { c.claims.ciPassed = false; }],
+      ["commit_link_uncited", c => { c.citations.push({ ...commitLink17, commitSha: SYNTHETIC.postRevokeCommitSha }); }],
+      ["commit_link_uncited", c => { c.citations.push({ ...commitLink17, sessionId: "other-session" }); }],
+      ["commit_link_uncited", c => { c.citations.push({ ...commitLink17, matchMethod: "" }); }],
       ["unsupported_claim:contribution", c => { (c.claims as unknown as Record<string, unknown>).contribution = "authored"; }],
     ];
     expect(() => assertContent(goodContent())).not.toThrow();
@@ -323,9 +326,12 @@ describe("producer attribution cross-check", () => {
     expect(handoff.resolvedSession).toEqual({ ok: true, citation: handoffSession, summaryIds: [SUMMARY.handoff] });
     expect(handoff.resolvedCommitLink).toEqual({ ok: true, relation: "CommitLink", summaryId: SUMMARY.handoff,
       edge: { from: handoffSession.ref, to: commit17.ref, relation: "session_to_commit", basis: "observed", assignedBy: null },
+      evidence: `CommitLink/codex/handoff-session@${SYNTHETIC.commitSha}`,
       commitLink: { source: "codex", sessionId: "handoff-session", commitSha: SYNTHETIC.commitSha, matchMethod: "explicit_session" } });
     // A commit citation is a different outcome from the typed relation.
     expect(handoff.resolvedCommitCitation).toEqual({ ok: true, citation: commit17, summaryIds: [SUMMARY.handoff, SUMMARY.pr] });
+    expect(handoff.edgeWithoutRecord).toEqual({ commit: { ok: true, citation: POST_REVOKE.commit, summaryIds: [SUMMARY.handoff] },
+      link: { ok: false, error: "not_found_or_forbidden" } });
     expect(handoff.commitVisibleLinkUnavailable).toEqual({
       commit: { ok: true, citation: commit17, summaryIds: [SUMMARY.pr] },
       link: { ok: false, error: "not_found_or_forbidden" }, absentLink: { ok: false, error: "not_found_or_forbidden" } });
@@ -488,5 +494,45 @@ describe("review regressions (HOLD 251979521422340096)", () => {
     f.revokeAccess(SYNTHETIC.callers.a, handoffSession.ref);
     expect(f.lookupCitation(SYNTHETIC.callers.a, pid, commit17.ref)).toEqual({ ok: true, citation: commit17, summaryIds: [SUMMARY.pr] });
     expect(f.lookupCommitLink(SYNTHETIC.callers.a, pid, handoffSession.ref, commit17.ref)).toEqual(refused);
+  });
+});
+
+describe("review regressions (HOLD 251981702511329280): CommitLink provenance", () => {
+  const pidv = { status: "verified" as const, projectId: pid };
+  const noClaims = { commitPushed: null, prOpened: null, prMerged: null, ciPassed: null, contribution: null };
+  const refused = { ok: false, error: "not_found_or_forbidden" };
+  const observed = (to: string) => ({ from: handoffSession.ref, to, relation: "session_to_commit" as const, basis: "observed" as const, assignedBy: null });
+  it("an observed edge to c018 without a stored record leaves the typed link unavailable", () => {
+    const f = seeded(); buildPhase2(f);
+    expect(f.lookupCitation(member, pid, POST_REVOKE.commit.ref)).toMatchObject({ ok: true, summaryIds: [SUMMARY.handoff] });
+    expect(f.lookupCommitLink(member, pid, handoffSession.ref, POST_REVOKE.commit.ref)).toEqual(refused);
+    // The pinned record still resolves, from the same live row.
+    expect(f.lookupCommitLink(member, pid, handoffSession.ref, commit17.ref)).toMatchObject({ ok: true, summaryId: SUMMARY.handoff, evidence: commitLink17.ref,
+      commitLink: { source: "codex", sessionId: "handoff-session", commitSha: SYNTHETIC.commitSha, matchMethod: "explicit_session" } });
+  });
+  it("returns the stored method verbatim, never a constructed one", () => {
+    const f = seeded();
+    const record = { ...commitLink17, matchMethod: "synthetic_stored_method" };
+    f.upsert({ summaryId: SUMMARY.handoff, generation: "4", mapping: pidv, sourceRefs: [handoffSession.ref],
+      content: { ...goodContent(), citations: [handoffSession, commit17, record], edges: [observed(commit17.ref)], claims: { ...noClaims, commitPushed: true } } });
+    const r = f.lookupCommitLink(member, pid, handoffSession.ref, commit17.ref);
+    expect(r).toMatchObject({ ok: true, commitLink: { matchMethod: "synthetic_stored_method" } });
+  });
+  it("a stored record without the observed edge is not a link either", () => {
+    const f = seeded();
+    f.upsert({ summaryId: SUMMARY.handoff, generation: "4", mapping: pidv, sourceRefs: [handoffSession.ref],
+      content: { ...goodContent(), citations: [handoffSession, commit17, commitLink17], edges: [], claims: noClaims } });
+    expect(f.lookupCommitLink(member, pid, handoffSession.ref, commit17.ref)).toEqual(refused);
+  });
+  it("a record the caller is not authorised for is refused like an absent one", () => {
+    const f = seeded();
+    const { b, outsider } = SYNTHETIC.callers;
+    for (const c of [b, outsider]) {
+      expect(f.lookupCommitLink(c, pid, handoffSession.ref, commit17.ref)).toEqual(refused);
+      expect(f.lookupCommitLink(c, pid, handoffSession.ref, commit17.ref)).toEqual(f.lookupCommitLink(c, pid, "codex/absent-session", commit17.ref));
+    }
+    f.revokeAccess(SYNTHETIC.callers.a, handoffSession.ref);
+    expect(f.lookupCommitLink(SYNTHETIC.callers.a, pid, handoffSession.ref, commit17.ref)).toEqual(refused);
+    expect(f.lookupCommitLink(member, pid, handoffSession.ref, commit17.ref)).toMatchObject({ ok: true });
   });
 });
