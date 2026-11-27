@@ -38,11 +38,13 @@ describe("receipt", () => {
     expect(a.citations).toEqual(["Synthetic/T28#17", `Synthetic/T28@${SYNTHETIC.commitSha}`, "codex/handoff-session"]);
     expect(JSON.stringify(a)).toBe(JSON.stringify(b));
     expect(a.checks.map(c => c.id).sort()).toEqual([
-      "a_cache_evicted", "a_fresh_snapshot_no_content", "a_old_cursor_known_id_retraction", "attribution_separate_provenance", "b_never_saw_row",
-      "bounded_paging", "cached_upsert", "caller_scoped_positions", "citation_lookup_refused", "clocks", "commit_link_matches_producer",
-      "contribution_unknown", "cross_caller_denied", "handoff_replacement_resolves", "late_update_applied", "limit_bound_refused",
-      "member_sees_change", "no_inaccessible_content_on_replay", "no_leak_to_a_or_b", "revoke_after_cached_upsert", "revoke_evicts_highest_generation", "revoked_caller_denied",
-      "stable_replay_positions", "stale_generation_ignored", "typed_edges", "unauthorized_present_equals_absent", "unknown_mapping_excluded",
+      "a_cache_evicted", "a_fresh_snapshot_no_content", "a_old_cursor_known_id_retraction", "attribution_separate_provenance",
+      "b_never_saw_row", "bounded_paging", "cached_upsert", "caller_scoped_positions",
+      "citation_lookup_refused", "clocks", "commit_link_matches_producer", "commit_visible_link_unavailable",
+      "contribution_unknown", "cross_caller_denied", "handoff_replacement_resolves", "late_update_applied",
+      "limit_bound_refused", "member_sees_change", "no_inaccessible_content_on_replay", "no_leak_to_a_or_b",
+      "revoke_after_cached_upsert", "revoke_evicts_highest_generation", "revoked_caller_denied", "stable_replay_positions",
+      "stale_generation_ignored", "typed_edges", "unauthorized_present_equals_absent", "unknown_mapping_excluded",
       "unknown_mapping_listed_ids_only", "unsupported_claims_null",
     ]);
     expect(a.consumer.finalVisible.map(v => v.summaryId)).not.toContain(SUMMARY.handoff);
@@ -319,7 +321,14 @@ describe("producer attribution cross-check", () => {
     const { handoff } = runFixture();
     expect(handoff.replacementCaller).toBe(SYNTHETIC.callers.replacement);
     expect(handoff.resolvedSession).toEqual({ ok: true, citation: handoffSession, summaryIds: [SUMMARY.handoff] });
-    expect(handoff.resolvedCommitLink).toEqual({ ok: true, citation: commit17, summaryIds: [SUMMARY.pr] });
+    expect(handoff.resolvedCommitLink).toEqual({ ok: true, relation: "CommitLink", summaryId: SUMMARY.handoff,
+      edge: { from: handoffSession.ref, to: commit17.ref, relation: "session_to_commit", basis: "observed", assignedBy: null },
+      commitLink: { source: "codex", sessionId: "handoff-session", commitSha: SYNTHETIC.commitSha, matchMethod: "explicit_session" } });
+    // A commit citation is a different outcome from the typed relation.
+    expect(handoff.resolvedCommitCitation).toEqual({ ok: true, citation: commit17, summaryIds: [SUMMARY.handoff, SUMMARY.pr] });
+    expect(handoff.commitVisibleLinkUnavailable).toEqual({
+      commit: { ok: true, citation: commit17, summaryIds: [SUMMARY.pr] },
+      link: { ok: false, error: "not_found_or_forbidden" }, absentLink: { ok: false, error: "not_found_or_forbidden" } });
     const refusal = { ok: false, error: "not_found_or_forbidden" };
     expect([handoff.unauthorizedPresent, handoff.unauthorizedAbsent, handoff.outsiderPresent]).toEqual([refusal, refusal, refusal]);
   });
@@ -338,7 +347,9 @@ describe("review regressions (HOLD 251975898514997248)", () => {
     expect(visible(s).map(v => v.summaryId)).toEqual([SUMMARY.handoff]);
     expect(s.summaries.get(SUMMARY.pr)).toEqual({ generation: 3n, content: null });
     expect(seqs).toHaveLength(6);
-    expect(f.lookupCitation(member, pid, commit17.ref)).toEqual({ ok: false, error: "not_found_or_forbidden" });
+    // commit17 stays visible only through the handoff row, which member still fully holds.
+    expect(f.lookupCitation(member, pid, commit17.ref)).toEqual({ ok: true, citation: commit17, summaryIds: [SUMMARY.handoff] });
+    expect(f.lookupCitation(member, pid, pr17.ref)).toEqual({ ok: true, citation: pr17, summaryIds: [SUMMARY.handoff] });
   });
   it("a revocation tells only callers eligible for the row's full source set", () => {
     const f = new SyntheticProjectSummaryFeed();
@@ -409,5 +420,73 @@ describe("review regressions (HOLD 251975898514997248)", () => {
     f.grantSource(b, handoffSession.ref);
     expect(consume(f, s).ok).toBe(true);
     expect(s.summaries.get(SUMMARY.handoff)?.content?.text).toBe(POST_REVOKE.text);
+  });
+});
+
+describe("review regressions (HOLD 251979521422340096)", () => {
+  const pidv = { status: "verified" as const, projectId: pid };
+  const hidden = "codex/hidden-session";
+  const hiddenUpsert = (f: SyntheticProjectSummaryFeed) => {
+    f.grantSource(member, hidden);
+    f.upsert({ summaryId: SUMMARY.pr, generation: "9", mapping: pidv, sourceRefs: [pr17.ref, hidden],
+      content: { ...goodContent(), text: "HIDDEN generation nine", citations: [pr17], edges: [], claims: { commitPushed: null, prOpened: null, prMerged: null, ciPassed: null, contribution: null } } });
+  };
+  const bView = (withHidden: boolean, revoke: (f: SyntheticProjectSummaryFeed) => void) => {
+    const f = seeded();
+    const cursor = pageOf(f, SYNTHETIC.callers.b, null, MAX_PAGE_LIMIT).resumeCursor;
+    if (withHidden) hiddenUpsert(f);
+    revoke(f);
+    const { b } = SYNTHETIC.callers;
+    return JSON.stringify([f.read({ callerId: b, projectId: pid, cursor, limit: MAX_PAGE_LIMIT }), f.read({ callerId: b, projectId: pid, limit: MAX_PAGE_LIMIT }),
+      f.lookupCitation(b, pid, pr17.ref), f.unmapped(b)]);
+  };
+  it("B's entire response is identical with and without a generation B could not see", () => {
+    for (const revoke of [(f: SyntheticProjectSummaryFeed) => f.revokeAccess(SYNTHETIC.callers.b, pr17.ref), (f: SyntheticProjectSummaryFeed) => f.revokeSource(pr17.ref)]) {
+      const plain = bView(false, revoke), withHidden = bView(true, revoke);
+      expect(withHidden).toBe(plain);
+      expect(withHidden).not.toContain('"generation":"9"');
+      expect(withHidden).not.toContain("HIDDEN");
+    }
+  });
+  it("B's retraction fences at the highest generation B was delivered, and still evicts B's cache", () => {
+    const f = seeded();
+    const s = newConsumer(SYNTHETIC.callers.b, pid);
+    expect(consume(f, s).ok).toBe(true);
+    hiddenUpsert(f);
+    f.revokeAccess(SYNTHETIC.callers.b, pr17.ref);
+    const page = pageOf(f, SYNTHETIC.callers.b, s.cursor, MAX_PAGE_LIMIT);
+    expect(page.entries.find(e => e.summaryId === SUMMARY.pr)).toMatchObject({ op: "retract", generation: "1" });
+    applyPage(s, page);
+    expect(visible(s)).toEqual([]);
+  });
+  it("a recipient delivered the higher generation is fenced at it", () => {
+    const f = seeded(); hiddenUpsert(f);
+    const s = newConsumer(member, pid);
+    expect(consume(f, s).ok).toBe(true);
+    expect(s.summaries.get(SUMMARY.pr)?.generation).toBe(9n);
+    f.revokeSource(pr17.ref);
+    expect(consume(f, s).ok).toBe(true);
+    expect(s.summaries.get(SUMMARY.pr)).toEqual({ generation: 9n, content: null });
+  });
+  it("an explicit retraction never reveals a generation above what the recipient saw", () => {
+    const f = seeded(); hiddenUpsert(f);
+    f.retract({ summaryId: SUMMARY.pr, generation: "10", mapping: pidv, reason: "withdrawn" });
+    const gen = (c: string) => pageOf(f, c, null, MAX_PAGE_LIMIT).entries.filter(e => e.summaryId === SUMMARY.pr && e.op === "retract").map(e => e.generation);
+    expect(gen(SYNTHETIC.callers.b)).toEqual(["1"]);
+    expect(gen(member)).toEqual(["9"]);
+  });
+  it("a visible commit is not a CommitLink; the link is refused like an absent one", () => {
+    const f = seeded();
+    const { b } = SYNTHETIC.callers;
+    expect(f.lookupCitation(b, pid, commit17.ref)).toEqual({ ok: true, citation: commit17, summaryIds: [SUMMARY.pr] });
+    const refused = { ok: false, error: "not_found_or_forbidden" };
+    expect(f.lookupCommitLink(b, pid, handoffSession.ref, commit17.ref)).toEqual(refused);
+    expect(f.lookupCommitLink(b, pid, "codex/absent-session", commit17.ref)).toEqual(refused);
+    // The PR summary carries commit_to_pr, never session_to_commit: even a full holder only gets the link from the handoff summary.
+    expect(f.lookupCommitLink(member, pid, handoffSession.ref, commit17.ref)).toMatchObject({ ok: true, summaryId: SUMMARY.handoff });
+    // After A loses the session, the commit stays visible through the PR summary but the link is gone.
+    f.revokeAccess(SYNTHETIC.callers.a, handoffSession.ref);
+    expect(f.lookupCitation(SYNTHETIC.callers.a, pid, commit17.ref)).toEqual({ ok: true, citation: commit17, summaryIds: [SUMMARY.pr] });
+    expect(f.lookupCommitLink(SYNTHETIC.callers.a, pid, handoffSession.ref, commit17.ref)).toEqual(refused);
   });
 });

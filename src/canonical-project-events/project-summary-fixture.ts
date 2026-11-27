@@ -123,9 +123,14 @@ export interface SummaryContent {
 
 export type FeedEntry =
   | { seq: number; op: "upsert"; summaryId: string; generation: string; mapping: Mapping; sourceRefs: string[]; content: SummaryContent }
-  | { seq: number; op: "retract"; summaryId: string; generation: string; mapping: Mapping; reason: "superseded" | "withdrawn" }
-  /** Minimal retraction for exactly the callers whose access to `ref` was revoked; generation is the row's at revocation. */
-  | { seq: number; op: "access_revoked"; summaryId: string; generation: string; mapping: Mapping; ref: string; callerIds: string[]; reason: "access_revoked" | "source_revoked" };
+  /**
+   * Retractions carry a generation per recipient: the highest generation of the
+   * row delivered to that recipient (capped at the producer's generation for an
+   * explicit retraction). A recipient never learns of a generation it was not
+   * delivered. `generation` is the producer-side value and is never shown.
+   */
+  | { seq: number; op: "retract"; summaryId: string; generation: string; generations: Record<string, string>; mapping: Mapping; reason: "superseded" | "withdrawn" }
+  | { seq: number; op: "access_revoked"; summaryId: string; generation: string; generations: Record<string, string>; mapping: Mapping; ref: string; reason: "access_revoked" | "source_revoked" };
 
 /**
  * What a caller sees: upserts with content, retractions, or tombstones (content
@@ -213,6 +218,9 @@ function parseCursor(cursor: string, callerId: string, projectId: string): numbe
   } catch { return null; }
 }
 
+export type CommitLinkLookup =
+  | { ok: true; relation: "CommitLink"; summaryId: string; edge: Edge; commitLink: { source: string; sessionId: string; commitSha: string; matchMethod: "explicit_session" } }
+  | { ok: false; error: "not_found_or_forbidden" };
 export type CitationLookup = { ok: true; citation: Citation; summaryIds: string[] } | { ok: false; error: "not_found_or_forbidden" };
 type Upsert = Extract<FeedEntry, { op: "upsert" }>;
 
@@ -277,8 +285,10 @@ export class SyntheticProjectSummaryFeed {
     for (const e of this.log) if (e.op === "upsert") { const b = best.get(e.summaryId); if (!b || BigInt(e.generation) > BigInt(b.generation)) best.set(e.summaryId, e); }
     return [...best.values()];
   }
-  private maxGeneration(summaryId: string): bigint {
-    return this.log.reduce((m, e) => (e.summaryId === summaryId && BigInt(e.generation) > m ? BigInt(e.generation) : m), 0n);
+  /** Highest generation of a row delivered to this caller as an upsert (0n if none). */
+  private deliveredMax(callerId: string, projectId: string, summaryId: string): bigint {
+    return this.list(callerId, projectId).map(s => this.log[s - 1]!)
+      .reduce((m, e) => (e.op === "upsert" && e.summaryId === summaryId && BigInt(e.generation) > m ? BigInt(e.generation) : m), 0n);
   }
 
   upsert(e: { summaryId: string; generation: string; mapping: Mapping; sourceRefs: string[]; content: SummaryContent }): number {
@@ -292,8 +302,14 @@ export class SyntheticProjectSummaryFeed {
   }
   retract(e: { summaryId: string; generation: string; mapping: Mapping; reason: "superseded" | "withdrawn" }): number {
     if (!generation(e.generation)) refuse("generation");
-    const entry: FeedEntry = { seq: this.log.length + 1, op: "retract", ...e };
-    const to = [...this.callers].filter(c => this.wasDelivered(c, entry));
+    const probe = { ...e, seq: 0, op: "retract" as const, generations: {} };
+    const to = [...this.callers].filter(c => this.wasDelivered(c, probe));
+    const generations: Record<string, string> = {};
+    for (const c of to) {
+      const seen = this.deliveredMax(c, (e.mapping as { projectId: string }).projectId, e.summaryId);
+      generations[c] = (BigInt(e.generation) < seen ? BigInt(e.generation) : seen).toString();
+    }
+    const entry: FeedEntry = { seq: this.log.length + 1, op: "retract", ...e, generations };
     this.log.push(entry);
     for (const c of to) this.deliver(c, entry);
     return entry.seq;
@@ -308,8 +324,12 @@ export class SyntheticProjectSummaryFeed {
       // Only callers eligible for a version's full source set, and delivered the row, are told it is gone.
       const to = affected.filter(c => ups.some(u => this.eligible(c, u)) && this.wasDelivered(c, ups[0]!));
       if (to.length === 0) continue;
-      const entry: FeedEntry = { seq: this.log.length + 1, op: "access_revoked", summaryId, generation: this.maxGeneration(summaryId).toString(),
-        mapping: ups[ups.length - 1]!.mapping, ref, callerIds: to, reason };
+      const mapping = ups[ups.length - 1]!.mapping;
+      // Fence each recipient at the highest generation it was delivered, never at one it could not see.
+      const generations: Record<string, string> = {};
+      for (const c of to) generations[c] = this.deliveredMax(c, (mapping as { projectId: string }).projectId, summaryId).toString();
+      const top = ups.reduce((m, u) => (BigInt(u.generation) > m ? BigInt(u.generation) : m), 0n).toString();
+      const entry: FeedEntry = { seq: this.log.length + 1, op: "access_revoked", summaryId, generation: top, generations, mapping, ref, reason };
       this.log.push(entry);
       for (const c of to) this.deliver(c, entry);
       seqs.push(entry.seq);
@@ -327,8 +347,10 @@ export class SyntheticProjectSummaryFeed {
   }
 
   private view(callerId: string, e: FeedEntry, position: number, projectId: string): PageEntry {
+    if (e.op !== "upsert") {
+      return { position, summaryId: e.summaryId, generation: e.generations[callerId]!, projectId, op: "retract", reason: e.reason };
+    }
     const base = { position, summaryId: e.summaryId, generation: e.generation, projectId };
-    if (e.op !== "upsert") return { ...base, op: "retract", reason: e.reason };
     const withdrawn = this.log.some(x => x.seq > e.seq && x.summaryId === e.summaryId && x.op === "retract" && BigInt(x.generation) >= BigInt(e.generation));
     return this.eligible(callerId, e) && !withdrawn ? { ...base, op: "upsert", content: structuredClone(e.content) } : { ...base, op: "tombstone" };
   }
@@ -365,20 +387,45 @@ export class SyntheticProjectSummaryFeed {
   lookupCitation(callerId: string, projectId: string, ref: string): CitationLookup {
     const refused = { ok: false as const, error: "not_found_or_forbidden" as const };
     if (!this.authorised(callerId, projectId)) return refused;
-    // The same generation-fenced view the consumer builds: the highest generation wins, and a retraction or tombstone evicts.
+    let citation: Citation | undefined;
+    const summaryIds: string[] = [];
+    for (const e of this.liveView(callerId, projectId)) {
+      const c = e.content.citations.find(x => x.ref === ref);
+      if (c) { citation ??= c; summaryIds.push(e.summaryId); }
+    }
+    return citation ? { ok: true, citation: structuredClone(citation), summaryIds: summaryIds.sort() } : refused;
+  }
+
+  /**
+   * Typed CommitLink lookup: the observed session_to_commit edge, not merely a
+   * visible commit citation. Answers only when a summary whose newest delivered
+   * state is visible content carries that exact edge. Seeing the commit through
+   * another summary (e.g. the PR's) does not make the link available; the
+   * refusal is identical to the one for an absent link.
+   */
+  lookupCommitLink(callerId: string, projectId: string, sessionRef: string, commitRef: string): CommitLinkLookup {
+    const refused = { ok: false as const, error: "not_found_or_forbidden" as const };
+    if (!this.authorised(callerId, projectId)) return refused;
+    for (const e of this.liveView(callerId, projectId)) {
+      const edge = e.content.edges.find(x => x.relation === "session_to_commit" && x.basis === "observed" && x.from === sessionRef && x.to === commitRef);
+      const session = e.content.citations.find(c => c.ref === sessionRef);
+      const commit = e.content.citations.find(c => c.ref === commitRef);
+      if (edge && session?.kind === "session" && commit?.kind === "commit") {
+        return { ok: true, relation: "CommitLink", summaryId: e.summaryId, edge: structuredClone(edge),
+          commitLink: { source: session.source, sessionId: session.sessionId, commitSha: commit.sha, matchMethod: "explicit_session" } };
+      }
+    }
+    return refused;
+  }
+
+  /** The caller's generation-fenced live upserts (what the reference consumer would hold). */
+  private liveView(callerId: string, projectId: string): Extract<PageEntry, { op: "upsert" }>[] {
     const live = new Map<string, PageEntry>();
     for (const e of this.visibleTo(callerId, projectId)) {
       const cur = live.get(e.summaryId);
       if (!cur || (e.op === "upsert" ? BigInt(e.generation) > BigInt(cur.generation) : BigInt(e.generation) >= BigInt(cur.generation))) live.set(e.summaryId, e);
     }
-    let citation: Citation | undefined;
-    const summaryIds: string[] = [];
-    for (const e of live.values()) {
-      if (e.op !== "upsert") continue;
-      const c = e.content.citations.find(x => x.ref === ref);
-      if (c) { citation ??= c; summaryIds.push(e.summaryId); }
-    }
-    return citation ? { ok: true, citation: structuredClone(citation), summaryIds: summaryIds.sort() } : refused;
+    return [...live.values()].filter((e): e is Extract<PageEntry, { op: "upsert" }> => e.op === "upsert").sort((x, y) => (x.summaryId < y.summaryId ? -1 : 1));
   }
 
   /** Summaries whose project mapping is unknown: ids only, never content, never a project, and only from held sources. */
@@ -517,8 +564,9 @@ export function buildPhase2(feed: SyntheticProjectSummaryFeed): Phase2Marks {
   const revokeASeqs = feed.revokeAccess(SYNTHETIC.callers.a, handoffSession.ref);
   // The now-inaccessible row changes: new text and a new commit citation.
   const postRevokeSeq = feed.upsert({ summaryId: SUMMARY.handoff, generation: "2", mapping: verified, sourceRefs: [handoffSession.ref],
-    content: content(POST_REVOKE.text, [handoffSession, POST_REVOKE.commit, pr17, assignment17],
-      [{ ...edges.sessionToCommit, to: POST_REVOKE.commit.ref }, { ...edges.commitToPr, from: POST_REVOKE.commit.ref }, edges.assignmentToPr],
+    // The follow-up keeps the original CommitLink and adds a second observed commit.
+    content: content(POST_REVOKE.text, [handoffSession, commit17, POST_REVOKE.commit, pr17, assignment17],
+      [edges.sessionToCommit, edges.commitToPr, { ...edges.sessionToCommit, to: POST_REVOKE.commit.ref }, { ...edges.commitToPr, from: POST_REVOKE.commit.ref }, edges.assignmentToPr],
       { eventAt: at(34), observedAt: at(35), projectedAt: at(36) }, { commitPushed: true }) });
   return { lateUpdateSeq, staleSeq, revokeASeqs, postRevokeSeq };
 }
@@ -599,7 +647,10 @@ export interface Receipt {
   handoff: {
     replacementCaller: string;
     resolvedSession: CitationLookup;
-    resolvedCommitLink: CitationLookup;
+    resolvedCommitLink: CommitLinkLookup;
+    resolvedCommitCitation: CitationLookup;
+    /** B sees the commit through the PR summary but not the session's CommitLink. */
+    commitVisibleLinkUnavailable: { commit: CitationLookup; link: CommitLinkLookup; absentLink: CommitLinkLookup };
     unauthorizedPresent: CitationLookup;
     unauthorizedAbsent: CitationLookup;
     outsiderPresent: CitationLookup;
@@ -683,13 +734,24 @@ export function runFixture(): Receipt {
   const handoff = {
     replacementCaller: replacement,
     resolvedSession: feed.lookupCitation(replacement, pid, handoffSession.ref),
-    resolvedCommitLink: feed.lookupCitation(replacement, pid, commit17.ref),
+    resolvedCommitLink: feed.lookupCommitLink(replacement, pid, handoffSession.ref, commit17.ref),
+    resolvedCommitCitation: feed.lookupCitation(replacement, pid, commit17.ref),
+    commitVisibleLinkUnavailable: {
+      commit: feed.lookupCitation(b, pid, commit17.ref),
+      link: feed.lookupCommitLink(b, pid, handoffSession.ref, commit17.ref),
+      absentLink: feed.lookupCommitLink(b, pid, "codex/absent-session", commit17.ref),
+    },
     unauthorizedPresent: feed.lookupCitation(b, pid, handoffSession.ref),
     unauthorizedAbsent: feed.lookupCitation(b, pid, "codex/absent-session"),
     outsiderPresent: feed.lookupCitation(SYNTHETIC.callers.outsider, pid, handoffSession.ref),
   };
   check("handoff_replacement_resolves", handoff.resolvedSession.ok && handoff.resolvedSession.summaryIds.includes(SUMMARY.handoff) &&
-    handoff.resolvedCommitLink.ok && handoff.resolvedCommitLink.citation.ref === commit17.ref, "replacement caller resolves session and CommitLink commit");
+    handoff.resolvedCommitLink.ok && handoff.resolvedCommitLink.summaryId === SUMMARY.handoff &&
+    JSON.stringify(handoff.resolvedCommitLink.commitLink) === JSON.stringify(attributionRecord().commitLink),
+    "replacement caller resolves the session and the typed CommitLink relation from the handoff summary");
+  const cv = handoff.commitVisibleLinkUnavailable;
+  check("commit_visible_link_unavailable", cv.commit.ok && cv.commit.summaryIds.includes(SUMMARY.pr) && !cv.commit.summaryIds.includes(SUMMARY.handoff) &&
+    !cv.link.ok && JSON.stringify(cv.link) === JSON.stringify(cv.absentLink), "B sees the commit via the PR summary; the CommitLink is refused like an absent link");
   check("unauthorized_present_equals_absent", !handoff.unauthorizedPresent.ok &&
     JSON.stringify(handoff.unauthorizedPresent) === JSON.stringify(handoff.unauthorizedAbsent) &&
     JSON.stringify(handoff.outsiderPresent) === JSON.stringify(handoff.unauthorizedAbsent), "present and absent lookups refused identically");
