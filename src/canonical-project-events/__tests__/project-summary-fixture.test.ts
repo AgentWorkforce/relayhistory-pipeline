@@ -1,0 +1,322 @@
+import { describe, expect, it } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import {
+  CONSUMER_INVOCATION, MAX_CITATIONS, MAX_PAGE_LIMIT, MAX_TEXT_CHARS, RECEIPT_SCHEMA, SUMMARY, SYNTHETIC,
+  POST_REVOKE, SyntheticProjectSummaryFeed, applyPage, assertContent, buildPhase1, buildPhase2, buildPhase3, commit17, consume, handoffSession,
+  leaks, newConsumer, pr17, runFixture, supportedClaims, visible, type PageEntry, type SummaryContent,
+} from "../project-summary-fixture.ts";
+
+const pid = SYNTHETIC.project.projectId;
+const member = SYNTHETIC.callers.member;
+const seeded = () => { const f = new SyntheticProjectSummaryFeed(); buildPhase1(f); return f; };
+const pageOf = (f: SyntheticProjectSummaryFeed, callerId: string, cursor: string | null, limit: number) => {
+  const r = f.read({ callerId, projectId: pid, cursor, limit });
+  if (!r.ok) throw new Error(r.error);
+  return r.page;
+};
+const allPages = (f: SyntheticProjectSummaryFeed, callerId: string, limit: number) => {
+  const out: PageEntry[][] = []; let cursor: string | null = null;
+  do { const p = pageOf(f, callerId, cursor, limit); out.push(p.entries); cursor = p.nextCursor; } while (cursor);
+  return out;
+};
+const goodContent = (): SummaryContent => ({
+  text: "ok", citations: [handoffSession, commit17, pr17],
+  edges: [{ from: handoffSession.ref, to: commit17.ref, relation: "session_to_commit", basis: "observed", assignedBy: null }],
+  clocks: { eventAt: "2026-11-20T10:00:00.000Z", observedAt: "2026-11-20T10:01:00.000Z", projectedAt: "2026-11-20T10:02:00.000Z" },
+  claims: { commitPushed: true, prOpened: null, prMerged: null, ciPassed: null, contribution: null },
+});
+
+describe("receipt", () => {
+  it("passes every check, is synthetic-only, and is deterministic", () => {
+    const a = runFixture(), b = runFixture();
+    expect(a.schema).toBe(RECEIPT_SCHEMA);
+    expect(a.checks.filter(c => !c.pass)).toEqual([]);
+    expect(a.pass).toBe(true);
+    expect([a.synthetic, a.productionReads, a.credentialsUsed, a.network, a.deployOrActivation]).toEqual([true, false, false, false, false]);
+    expect(a.project).toEqual({ projectId: pid, repo: "Synthetic/T28", verified: true });
+    expect(a.citations).toEqual(["Synthetic/T28#17", `Synthetic/T28@${SYNTHETIC.commitSha}`, "codex/handoff-session"]);
+    expect(JSON.stringify(a)).toBe(JSON.stringify(b));
+    expect(a.checks.map(c => c.id).sort()).toEqual([
+      "a_cache_evicted", "a_fresh_snapshot_no_content", "a_old_cursor_known_id_retraction", "attribution_separate_provenance", "b_never_saw_row",
+      "bounded_paging", "cached_upsert", "citation_lookup_refused", "clocks", "commit_link_matches_producer",
+      "contribution_unknown", "cross_caller_denied", "handoff_replacement_resolves", "late_update_applied", "limit_bound_refused",
+      "member_sees_change", "no_inaccessible_content_on_replay", "no_leak_to_a_or_b", "revoke_after_cached_upsert", "revoked_caller_denied",
+      "stable_replay_positions", "stale_generation_ignored", "typed_edges", "unauthorized_present_equals_absent", "unknown_mapping_excluded",
+      "unknown_mapping_listed_ids_only", "unsupported_claims_null",
+    ]);
+    expect(a.consumer.finalVisible.map(v => v.summaryId)).not.toContain(SUMMARY.handoff);
+  });
+  it("the consumer invocation prints the same receipt and exits 0", () => {
+    const root = fileURLToPath(new URL("../../../", import.meta.url));
+    const out = execFileSync(process.execPath, ["run", "src/canonical-project-events/project-summary-fixture-cli.ts"], { cwd: root, env: { PATH: process.env.PATH ?? "" } }).toString();
+    expect(CONSUMER_INVOCATION).toBe("bun run src/canonical-project-events/project-summary-fixture-cli.ts");
+    expect(JSON.parse(out)).toEqual(JSON.parse(JSON.stringify(runFixture())));
+  });
+});
+
+describe("paging and replay", () => {
+  it("pages are bounded, ascending, gap-free and identical on replay", () => {
+    const f = seeded();
+    const a = allPages(f, member, 3), b = allPages(f, member, 3);
+    expect(a).toEqual(b);
+    expect(a.every(p => p.length <= 3)).toBe(true);
+    const seqs = a.flat().map(e => e.seq);
+    expect(seqs).toEqual([...seqs].sort((x, y) => x - y));
+    expect(new Set(seqs).size).toBe(seqs.length);
+    // Same entries regardless of page size.
+    expect(allPages(f, member, 1).flat()).toEqual(allPages(f, member, MAX_PAGE_LIMIT).flat());
+  });
+  it("late updates append after the high-water mark and never shift an earlier page", () => {
+    const f = seeded();
+    const first = pageOf(f, member, null, 3);
+    const tail = f.tailCursor(member, pid)!;
+    const marks = buildPhase2(f);
+    expect(pageOf(f, member, null, 3).entries.map(e => [e.seq, e.summaryId])).toEqual(first.entries.map(e => [e.seq, e.summaryId]));
+    const after = pageOf(f, member, tail, MAX_PAGE_LIMIT).entries.map(e => e.seq);
+    // A's row-level retraction is not member's: member sees the late, stale and post-revoke upserts only.
+    expect(after).toEqual([marks.lateUpdateSeq, marks.staleSeq, marks.postRevokeSeq]);
+    const tail2 = f.tailCursor(member, pid)!;
+    const { revokeSourceSeqs } = buildPhase3(f);
+    expect(pageOf(f, member, tail2, MAX_PAGE_LIMIT).entries.map(e => e.seq)).toEqual(revokeSourceSeqs);
+  });
+  it("refuses limits outside [1, MAX] and tampered or cross-project cursors", () => {
+    const f = seeded();
+    for (const limit of [0, -1, MAX_PAGE_LIMIT + 1, 1.5]) expect(f.read({ callerId: member, projectId: pid, limit })).toEqual({ ok: false, error: "invalid_request" });
+    const c = pageOf(f, member, null, 2).nextCursor!;
+    const forged = Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(c, "base64url").toString()), after: 0 })).toString("base64url");
+    expect(f.read({ callerId: member, projectId: pid, cursor: forged })).toEqual({ ok: false, error: "invalid_cursor" });
+    expect(f.read({ callerId: member, projectId: pid, cursor: "not-a-cursor" })).toEqual({ ok: false, error: "invalid_cursor" });
+    // A cursor issued to another authorised caller does not transfer.
+    const other = pageOf(f, SYNTHETIC.callers.revokedLater, null, 2).nextCursor!;
+    expect(f.read({ callerId: member, projectId: pid, cursor: other })).toEqual({ ok: false, error: "invalid_cursor" });
+  });
+});
+
+describe("consumer", () => {
+  it("applies the late generation, ignores the stale one, and drops the revoked cache", () => {
+    const f = seeded();
+    const s = newConsumer(member, pid);
+    expect(consume(f, s, 2).ok).toBe(true);
+    expect(s.summaries.get(SUMMARY.handoff)?.content?.citations.map(c => c.ref)).toContain("codex/handoff-session");
+    buildPhase2(f);
+    expect(consume(f, s, 2).ok).toBe(true);
+    expect(s.summaries.get(SUMMARY.pr)?.generation).toBe(3n);
+    expect(s.summaries.get(SUMMARY.pr)?.content?.text).toContain("late-arriving");
+    expect(s.ignoredStale).toBe(1);
+    expect(s.summaries.get(SUMMARY.handoff)?.content?.text).toBe(POST_REVOKE.text);
+    buildPhase3(f);
+    expect(consume(f, s, 2).ok).toBe(true);
+    expect(s.summaries.get(SUMMARY.handoff)).toEqual({ generation: 2n, content: null });
+    expect(JSON.stringify(visible(s))).not.toContain("codex/handoff-session");
+  });
+  it("a fresh replay after revocation sees a tombstone and the retraction, never the revoked content", () => {
+    const f = seeded(); buildPhase2(f); buildPhase3(f);
+    const entries = allPages(f, member, MAX_PAGE_LIMIT).flat().filter(e => e.summaryId === SUMMARY.handoff);
+    expect(entries.map(e => [e.op, e.generation])).toEqual([["tombstone", "1"], ["tombstone", "2"], ["retract", "2"]]);
+    for (const e of entries) expect(Object.keys(e).sort()).toEqual(e.op === "retract"
+      ? ["generation", "op", "projectId", "reason", "seq", "summaryId"] : ["generation", "op", "projectId", "seq", "summaryId"]);
+    expect(JSON.stringify(allPages(f, member, 1))).not.toContain("codex/handoff-session");
+  });
+  it("is order-independent on generation: a stale page applied after a newer one changes nothing", () => {
+    const s = newConsumer(member, pid);
+    const up = (generation: string, text: string): PageEntry => ({ seq: 1, op: "upsert", summaryId: SUMMARY.pr, generation, projectId: pid, content: { ...goodContent(), text } });
+    applyPage(s, { entries: [up("5", "new")], nextCursor: null, highWater: 1, limit: 1 });
+    applyPage(s, { entries: [up("4", "old")], nextCursor: null, highWater: 1, limit: 1 });
+    expect(s.summaries.get(SUMMARY.pr)?.content?.text).toBe("new");
+    expect(s.ignoredStale).toBe(1);
+  });
+  it("refuses an entry for another project", () => {
+    const s = newConsumer(member, pid);
+    expect(() => applyPage(s, { entries: [{ seq: 1, op: "tombstone", summaryId: SUMMARY.pr, generation: "1", projectId: SYNTHETIC.otherWorkspaceId }], nextCursor: null, highWater: 1, limit: 1 }))
+      .toThrow(expect.objectContaining({ code: "project_summary_fixture_invalid" }));
+  });
+});
+
+describe("caller scope", () => {
+  it("denies a caller with no grant in this workspace, identically for real and absent projects", () => {
+    const f = seeded();
+    const outsider = SYNTHETIC.callers.outsider;
+    const real = f.read({ callerId: outsider, projectId: pid });
+    const absent = f.read({ callerId: outsider, projectId: "7e500000-0000-4000-8000-0000000000ff" });
+    expect(real).toEqual({ ok: false, error: "not_found_or_forbidden" });
+    expect(absent).toEqual(real);
+    expect(f.unmapped(outsider)).toEqual({ ok: false, error: "not_found_or_forbidden" });
+    // A member's cursor does not let the outsider in.
+    const c = pageOf(f, member, null, 2).nextCursor!;
+    expect(f.read({ callerId: outsider, projectId: pid, cursor: c })).toEqual({ ok: false, error: "not_found_or_forbidden" });
+  });
+  it("a caller revoked after caching loses every cached summary and gets no content", () => {
+    const f = seeded();
+    const s = newConsumer(SYNTHETIC.callers.revokedLater, pid);
+    expect(consume(f, s).ok).toBe(true);
+    expect(s.summaries.size).toBeGreaterThan(0);
+    buildPhase2(f); buildPhase3(f);
+    expect(consume(f, s)).toEqual({ ok: false, error: "not_found_or_forbidden" });
+    expect(s.summaries.size).toBe(0);
+  });
+});
+
+describe("mapping, edges, clocks and claims", () => {
+  it("keeps unknown-mapping summaries out of the project feed and lists them by id only", () => {
+    const f = seeded();
+    expect(allPages(f, member, MAX_PAGE_LIMIT).flat().some(e => e.summaryId === SUMMARY.unmapped)).toBe(false);
+    expect(f.unmapped(member)).toEqual({ ok: true, summaryIds: [SUMMARY.unmapped] });
+  });
+  it("types observed and assigned edges distinctly", () => {
+    const f = seeded();
+    const handoff = allPages(f, member, MAX_PAGE_LIMIT).flat().find(e => e.summaryId === SUMMARY.handoff);
+    if (handoff?.op !== "upsert") throw new Error("expected upsert");
+    expect(handoff.content.edges.map(e => [e.relation, e.basis, e.assignedBy])).toEqual([
+      ["session_to_commit", "observed", null], ["commit_to_pr", "observed", null], ["assignment_to_pr", "assigned", SYNTHETIC.assigner],
+    ]);
+    expect(handoff.content.clocks).toEqual({ eventAt: "2026-09-19T10:00:00.000Z", observedAt: "2026-09-19T10:02:00.000Z", projectedAt: "2026-09-19T10:03:00.000Z" });
+  });
+  it("nulls claims the evidence cannot support", () => {
+    expect(supportedClaims({ commitPushed: true, prOpened: true, prMerged: true, ciPassed: false }, [pr17], []))
+      .toEqual({ commitPushed: null, prOpened: null, prMerged: null, ciPassed: null, contribution: null });
+    // An assigned edge alone is not evidence.
+    expect(supportedClaims({ prOpened: true }, [handoffSession, pr17],
+      [{ from: handoffSession.ref, to: pr17.ref, relation: "session_to_pr", basis: "assigned", assignedBy: SYNTHETIC.assigner }]).prOpened).toBeNull();
+  });
+  it("refuses content that breaks bounds, edge typing, clock order or claim support", () => {
+    const cases: [string, (c: SummaryContent) => void][] = [
+      ["text_bounds", c => { c.text = "x".repeat(MAX_TEXT_CHARS + 1); }],
+      ["text_bounds", c => { c.text = ""; }],
+      ["citation_bounds", c => { c.citations = []; }],
+      ["citation_bounds", c => { c.citations = Array.from({ length: MAX_CITATIONS + 1 }, (_, i) => ({ ...pr17, number: i, ref: `Synthetic/T28#${i}` })); }],
+      ["duplicate_citation", c => { c.citations = [pr17, pr17]; c.edges = []; c.claims.commitPushed = null; }],
+      ["edge_uncited", c => { c.edges[0]!.to = "Synthetic/T28#99"; }],
+      ["observed_edge_assigned_by", c => { c.edges[0]!.assignedBy = SYNTHETIC.assigner; }],
+      ["assigned_edge_without_assigner", c => { c.edges[0]!.basis = "assigned"; c.claims.commitPushed = null; }],
+      ["clock_format", c => { c.clocks.eventAt = "yesterday"; }],
+      ["observed_before_event", c => { c.clocks.observedAt = "2026-11-20T09:00:00.000Z"; }],
+      ["projected_before_observed", c => { c.clocks.projectedAt = "2026-11-20T10:00:30.000Z"; }],
+      ["unsupported_claim:prMerged", c => { c.claims.prMerged = true; }],
+      ["unsupported_claim:ciPassed", c => { c.claims.ciPassed = false; }],
+      ["unsupported_claim:contribution", c => { (c.claims as unknown as Record<string, unknown>).contribution = "authored"; }],
+    ];
+    expect(() => assertContent(goodContent())).not.toThrow();
+    for (const [reason, mutate] of cases) {
+      const c = structuredClone(goodContent()); mutate(c);
+      expect(() => assertContent(c)).toThrow(expect.objectContaining({ reason }));
+    }
+    const f = new SyntheticProjectSummaryFeed();
+    const mapping = { status: "verified" as const, projectId: pid };
+    for (const generation of ["0", "01", "9223372036854775808", "x"])
+      expect(() => f.upsert({ summaryId: SUMMARY.pr, generation, mapping, sourceRefs: [pr17.ref], content: goodContent() })).toThrow(expect.objectContaining({ reason: "generation" }));
+    expect(() => f.upsert({ summaryId: SUMMARY.pr, generation: "1", mapping, sourceRefs: [], content: goodContent() })).toThrow(expect.objectContaining({ reason: "source_refs" }));
+  });
+});
+
+describe("row-level revocation: A cached, lost access, the row changed; B never saw it", () => {
+  const { a, b } = SYNTHETIC.callers;
+  const absent = "Synthetic/T28#404";
+  const setup = () => {
+    const f = seeded();
+    const s = newConsumer(a, pid);
+    expect(consume(f, s, 3).ok).toBe(true);
+    const oldCursor = s.cursor!;
+    const cachedText = s.summaries.get(SUMMARY.handoff)?.content?.text;
+    const marks = buildPhase2(f);
+    return { f, s, oldCursor, cachedText, marks };
+  };
+  it("A's old cursor yields exactly one minimal known-ID retraction at the cached generation, and the cache evicts", () => {
+    const { f, s, oldCursor, cachedText, marks } = setup();
+    expect(cachedText).toContain("Handoff session pushed");
+    const poll = f.read({ callerId: a, projectId: pid, cursor: oldCursor, limit: MAX_PAGE_LIMIT });
+    if (!poll.ok) throw new Error(poll.error);
+    expect(poll.page.entries).toEqual([
+      { seq: marks.lateUpdateSeq, op: "upsert", summaryId: SUMMARY.pr, generation: "3", projectId: pid, content: expect.anything() },
+      { seq: marks.staleSeq, op: "upsert", summaryId: SUMMARY.pr, generation: "2", projectId: pid, content: expect.anything() },
+      { seq: marks.revokeASeqs[0]!, op: "retract", summaryId: SUMMARY.handoff, generation: "1", projectId: pid, reason: "access_revoked" },
+    ]);
+    expect(poll.page.entries.some(e => e.seq === marks.postRevokeSeq)).toBe(false);
+    expect(leaks(poll)).toEqual([]);
+    applyPage(s, poll.page);
+    expect(s.summaries.get(SUMMARY.handoff)).toEqual({ generation: 1n, content: null });
+    expect(s.summaries.get(SUMMARY.pr)?.generation).toBe(3n);
+    // A replayed stale upsert at the evicted generation cannot bring content back.
+    const resurrect = { seq: 1, op: "upsert" as const, summaryId: SUMMARY.handoff, generation: "1", projectId: pid, content: goodContent() };
+    applyPage(s, { entries: [resurrect], nextCursor: null, highWater: 1, limit: 1 });
+    expect(s.summaries.get(SUMMARY.handoff)?.content).toBeNull();
+  });
+  it("A's fresh authorised snapshot has a tombstone and the retraction, no content", () => {
+    const { f } = setup();
+    const fresh = newConsumer(a, pid);
+    expect(consume(f, fresh, 1).ok).toBe(true);
+    expect(fresh.summaries.get(SUMMARY.handoff)).toEqual({ generation: 1n, content: null });
+    const snap = allPages(f, a, MAX_PAGE_LIMIT).flat().filter(e => e.summaryId === SUMMARY.handoff);
+    expect(snap.map(e => e.op)).toEqual(["tombstone", "retract"]);
+    expect(leaks(allPages(f, a, 1))).toEqual([]);
+    expect(leaks(visible(fresh))).toEqual([]);
+  });
+  it("direct citation lookup refuses for A and B exactly as for an absent citation; a holder still resolves it", () => {
+    const { f } = setup();
+    const refusal = f.lookupCitation(a, pid, absent);
+    expect(refusal).toEqual({ ok: false, error: "not_found_or_forbidden" });
+    for (const caller of [a, b]) for (const ref of [handoffSession.ref, POST_REVOKE.commit.ref]) expect(f.lookupCitation(caller, pid, ref)).toEqual(refusal);
+    expect(f.lookupCitation(a, pid, commit17.ref)).toEqual({ ok: true, citation: commit17, summaryIds: [SUMMARY.pr] });
+    expect(f.lookupCitation(member, pid, POST_REVOKE.commit.ref)).toEqual({ ok: true, citation: POST_REVOKE.commit, summaryIds: [SUMMARY.handoff] });
+    expect(f.lookupCitation(SYNTHETIC.callers.outsider, pid, commit17.ref)).toEqual(refusal);
+  });
+  it("B, who never held the session, never sees the row's id, position, content or citations", () => {
+    const { f } = setup();
+    const before = JSON.stringify(allPages(f, b, MAX_PAGE_LIMIT));
+    buildPhase3(f);
+    for (const pages of [allPages(f, b, 1), allPages(f, b, MAX_PAGE_LIMIT)]) {
+      expect(pages.flat().some(e => e.summaryId === SUMMARY.handoff)).toBe(false);
+      expect(leaks(pages, [...[POST_REVOKE.text, SYNTHETIC.postRevokeCommitSha, handoffSession.ref], SUMMARY.handoff])).toEqual([]);
+    }
+    // The global source revocation adds nothing to B's feed.
+    expect(JSON.stringify(allPages(f, b, MAX_PAGE_LIMIT))).toBe(before);
+    expect(f.unmapped(b)).toEqual({ ok: true, summaryIds: [] });
+  });
+  it("an explicit withdrawal reaches only callers who could have seen the row", () => {
+    const f = seeded();
+    f.retract({ summaryId: SUMMARY.handoff, generation: "2", mapping: { status: "verified", projectId: pid }, reason: "withdrawn" });
+    expect(allPages(f, member, MAX_PAGE_LIMIT).flat().filter(e => e.summaryId === SUMMARY.handoff).map(e => e.op)).toEqual(["tombstone", "retract"]);
+    expect(allPages(f, b, MAX_PAGE_LIMIT).flat().some(e => e.summaryId === SUMMARY.handoff)).toBe(false);
+    // A withdrawal below a row's generation does not withhold that row.
+    const g = seeded();
+    g.retract({ summaryId: SUMMARY.pr, generation: "1", mapping: { status: "verified", projectId: pid }, reason: "superseded" });
+    buildPhase2(g);
+    expect(allPages(g, member, MAX_PAGE_LIMIT).flat().filter(e => e.summaryId === SUMMARY.pr).map(e => [e.op, e.generation]))
+      .toEqual([["tombstone", "1"], ["retract", "1"], ["upsert", "3"], ["upsert", "2"]]);
+  });
+  it("the receipt carries A's and B's synthetic responses and cache states", () => {
+    const r = runFixture().revocationProbe;
+    expect(r.aCacheBefore.find(x => x.summaryId === SUMMARY.handoff)?.text).toContain("Handoff session pushed");
+    expect(r.aCacheAfter.find(x => x.summaryId === SUMMARY.handoff)).toEqual({ summaryId: SUMMARY.handoff, generation: "1", text: null });
+    expect(r.memberSeesChange).toBe(true);
+    const { aCacheBefore: _before, ...afterRevoke } = r;
+    expect(leaks(afterRevoke)).toEqual([]);
+  });
+});
+
+describe("producer attribution cross-check", () => {
+  it("pins the producer's exact four CommitLink fields, separately cited facts, and unknown contribution", () => {
+    const r = runFixture();
+    expect(r.attribution.synthetic).toBe(true);
+    expect(r.attribution.producer).toEqual({ repo: "AgentWorkforce/relayhistory", commit: "a02c0f9390f7eb878faac4c2604e3ae90d73589c",
+      fixture: "examples/fixtures/t30_attribution.py", test: "crates/ai-hist/tests/t28_project_evidence.rs::stale_pr_handoff" });
+    expect(r.attribution.commitLink).toEqual({ source: "codex", sessionId: "handoff-session",
+      commitSha: "be3754e505bdeec939aa5f53341db6c576f37b1b", matchMethod: "explicit_session" });
+    expect(r.attribution.prMembership).toEqual({ citation: "Synthetic/T28#17", provenance: "fixture_pr_head", headRef: "refs/pull/17/head",
+      observedHead: "be3754e505bdeec939aa5f53341db6c576f37b1b", observedAt: "2026-09-19T10:00:00.000Z", membership: "matches fixture PR head" });
+    expect(r.attribution.actorRegistration).toEqual({ citation: "synthetic_launch_receipt", context: ["test-reader", "org-A", "workspace-A", "codex", "handoff-session"], actor: "agent-1" });
+    expect(r.attribution.action).toEqual({ citation: `Synthetic/T28@${SYNTHETIC.commitSha}`, kind: "commit", actor: "agent-1", status: "succeeded", at: "2026-09-19T10:00:00.000Z" });
+    expect(r.attribution.assignment).toEqual({ citation: "assignment_receipt/assign-17", provenance: "assignment_receipt", receiptId: "assign-17", target: "Synthetic/T28#17", assignee: "agent-3" });
+    expect(r.attribution.branchHint).toEqual({ branch: "fixture/work", use: "search_context_only" });
+    expect([r.attribution.contribution, r.attribution.contributionStatus]).toEqual([null, "unknown_hosted_lookup_unsupported"]);
+    expect(r.attribution.sdk).toEqual({ assignedOwner: null, relayActor: null, resumeVerified: false, livePresenceChecked: false });
+  });
+  it("the replacement caller resolves the handoff; unauthorized present and absent lookups are identical", () => {
+    const { handoff } = runFixture();
+    expect(handoff.replacementCaller).toBe(SYNTHETIC.callers.replacement);
+    expect(handoff.resolvedSession).toEqual({ ok: true, citation: handoffSession, summaryIds: [SUMMARY.handoff] });
+    expect(handoff.resolvedCommitLink).toEqual({ ok: true, citation: commit17, summaryIds: [SUMMARY.pr] });
+    const refusal = { ok: false, error: "not_found_or_forbidden" };
+    expect([handoff.unauthorizedPresent, handoff.unauthorizedAbsent, handoff.outsiderPresent]).toEqual([refusal, refusal, refusal]);
+  });
+});
