@@ -1,0 +1,89 @@
+/**
+ * Summary-worker liveness (incident 2026-11-28: bob-costas 0/2 READY, liveness-killed with
+ * /healthz loop_stalled while a large read ran): the input read must keep the event loop live
+ * and must finish or fail in-process within BOB_COSTAS_READ_DEADLINE_MS, including for delivery-
+ * envelope sessions, which are always read whole whatever the sampling caps.
+ */
+import { describe, expect, test } from "bun:test";
+import { zstdCompressSync } from "node:zlib";
+import { rawChunkKey } from "../../shared/vendor.ts";
+import { DEFAULT_SUMMARY_INPUT_CAPS, readSessionDigest, type SummaryInputCaps } from "../session-input.ts";
+import { deliveredSession } from "./fixtures/delivery-envelopes.ts";
+
+const loc = { workspaceId: "w", machineId: "m", harness: "claude", sessionId: "s1", startDate: "2026-11-16" };
+const ON: SummaryInputCaps = { ...DEFAULT_SUMMARY_INPUT_CAPS, sampling: true };
+const user = (text: string) => JSON.stringify({ type: "user", message: { role: "user", content: text } });
+
+function session(count: number, body: (i: number) => string) {
+  const chunks = Array.from({ length: count }, (_, i) => ({ seq: i, start_offset: i, sha256_8: i.toString(16).padStart(8, "0"), bytes: Buffer.byteLength(body(i)) }));
+  const seqOf = new Map(chunks.map((c) => [String(rawChunkKey(loc, c.seq, c.start_offset, c.sha256_8, "jsonl")), c.seq]));
+  const fetched: number[] = [];
+  const store = {
+    get: async (key: unknown) => {
+      const i = seqOf.get(String(key))!;
+      fetched.push(i);
+      return new Blob([zstdCompressSync(Buffer.from(body(i)))]).stream();
+    },
+  };
+  const manifest = {
+    session: { harness: "claude", workspace_id: "w", machine_id: "m", session_id: "s1", started_at: "2026-11-16T00:00:00Z" },
+    raw: { format: "jsonl", scrub: { ruleset: "r", version: 1 }, chunks },
+  };
+  return { manifest: manifest as never, store: store as never, fetched };
+}
+
+/** Longest gap between macrotask turns while `work` runs: the longest synchronous block, which starves /healthz. */
+async function longestBlock<T>(work: () => Promise<T>): Promise<{ result: T; maxGapMs: number; totalMs: number }> {
+  let last = performance.now(); let maxGap = 0; let done = false;
+  const tick = () => { if (done) return; const t = performance.now(); maxGap = Math.max(maxGap, t - last); last = t; setImmediate(tick); };
+  setImmediate(tick);
+  const t0 = performance.now();
+  const result = await work();
+  done = true;
+  const t = performance.now(); maxGap = Math.max(maxGap, t - last);
+  return { result, maxGapMs: maxGap, totalMs: t - t0 };
+}
+
+describe("event loop stays live during a large read", () => {
+  test("one 150,000-line chunk: no synchronous block longer than a quarter of the read (it yields every 2,000 lines)", async () => {
+    const lines = Array.from({ length: 150_000 }, (_, i) => user(`turn ${i} ` + "x".repeat(40))).join("\n") + "\n";
+    const s = session(1, () => lines);
+    const { result, maxGapMs, totalMs } = await longestBlock(() => readSessionDigest({ manifest: s.manifest, location: loc, store: s.store }));
+    expect(result.userTurnCount).toBe(150_000);
+    // Without yielding, feeding the chunk is ONE synchronous block of nearly the whole read.
+    expect(maxGapMs).toBeLessThan(totalMs / 4);
+  });
+});
+
+describe("read deadline", () => {
+  const many = () => session(400, (i) => user(`turn ${i}`) + "\n");
+  test("already past on a FIRST delivery: retryable summary_read_deadline before any chunk is fetched", async () => {
+    const s = many();
+    await expect(readSessionDigest({ manifest: s.manifest, location: loc, store: s.store, deadlineAt: 1_000, now: () => 2_000, attempt: 1 }))
+      .rejects.toMatchObject({ code: "summary_read_deadline", retryable: true });
+    expect(s.fetched).toEqual([]);
+  });
+  test("passed mid-read on a REDELIVERY: non-retryable, and the read stops early", async () => {
+    const s = many();
+    let t = 0;
+    await expect(readSessionDigest({ manifest: s.manifest, location: loc, store: s.store, deadlineAt: 50, now: () => t++, attempt: 2 }))
+      .rejects.toMatchObject({ code: "summary_read_deadline", retryable: false });
+    expect(s.fetched.length).toBeGreaterThan(0);
+    expect(s.fetched.length).toBeLessThan(400);
+  });
+  test("within the deadline: the digest is unchanged", async () => {
+    const s = many();
+    const d = await readSessionDigest({ manifest: s.manifest, location: loc, store: s.store, deadlineAt: Date.now() + 60_000, attempt: 3 });
+    expect(d.userTurnCount).toBe(400);
+  });
+  test("DELIVERY-ENVELOPE session, sampling ON (always read whole): the deadline still bounds it", async () => {
+    // Envelope sessions bypass the sampling caps (read whole so no tombstone or later revision is missed),
+    // so BOB_COSTAS_INPUT_SAMPLING cannot bound them; only the deadline does.
+    const s = session(300, () => deliveredSession.join("\n") + "\n");
+    let t = 0;
+    await expect(readSessionDigest({ manifest: s.manifest, location: loc, store: s.store, caps: { ...ON, maxChunks: 2 }, deadlineAt: 40, now: () => t++, attempt: 2 }))
+      .rejects.toMatchObject({ code: "summary_read_deadline", retryable: false });
+    expect(s.fetched.length).toBeGreaterThan(2); // past the 2-chunk sample: read whole
+    expect(s.fetched.length).toBeLessThan(300);  // but stopped by the deadline
+  });
+});

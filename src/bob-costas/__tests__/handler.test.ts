@@ -605,3 +605,36 @@ describe("Bob Costas honours READER_MAX_RULESET only when it is set", () => {
     expect(r.reads).toEqual({ get: 0, getObject: 1 });
   }, 30_000);
 });
+
+describe("Bob Costas read deadline (summary-worker liveness incident 2026-11-28)", () => {
+  it("an envelope session whose whole read passes the deadline: first delivery retries with the summary kept; a redelivery clears it and dead-letters", async () => {
+    const { pg, db } = await setup();
+    const store = createFsStore({ root: mkdtempSync(join(tmpdir(), "bcd-")) });
+    const env = (uid: string, text: string) => JSON.stringify({
+      kind: "session_event", origin_id: "o1", record_id: uid, revision: "1", operation: "upsert",
+      received_at: "2026-11-16T00:00:00Z", payload: { kind: "text", role: "user", text, ts_ms: 1_763_251_200_000 },
+    });
+    const chunks = Array.from({ length: 6 }, (_, i) => ({ seq: i, start_offset: i * 100, sha256_8: `abcd00${i}0` }));
+    for (const c of chunks) await store.put(rawChunkKey(loc, c.seq, c.start_offset, c.sha256_8, "jsonl"), zstdCompressSync(Buffer.from(env(`r${c.seq}`, `prompt ${c.seq}`) + "\n")));
+    const keyring = await masterKeyring(parseMasterKeys(`k1:${"a".repeat(64)}`));
+    const deps = { db, store, summarizer: extractiveSummarizer, directory: noDirectory, keyring };
+    const first = manifest(true, chunks.slice(0, 1));
+    await bobCostasHandler("long", { ...deps, reader: { provider: "fs", read: async () => ({ manifest: first }) } as never })(message, recorder);
+    expect((await pg.query<{ status: string }>(`SELECT status FROM sessions.session_summaries`)).rows[0]!.status).toBe("ready");
+    // Revision 3: six chunks of delivery envelopes (read WHOLE even with sampling on), and a clock that runs
+    // 20 s per reading, so the 10 s deadline passes after the first chunk.
+    const next = { ...manifest(true, chunks), revision: 3 };
+    const slowClock = () => { let t = Date.parse("2026-11-28T12:00:00Z"); return () => new Date((t += 20_000)); };
+    const run = (attempt: number) => (bobCostasHandler("long", {
+      ...deps, reader: { provider: "fs", read: async () => ({ manifest: next }) } as never,
+      inputCaps: { sampling: true, maxChunks: 2, maxInputBytes: 1 << 20, maxChunkBytes: 1 << 20 },
+      readDeadlineMs: 10_000, now: slowClock(),
+    }) as (m: unknown, r: unknown, a?: number) => Promise<unknown>)(message, recorder, attempt);
+    await expect(run(1)).rejects.toMatchObject({ code: "summary_read_deadline", retryable: true });
+    expect((await pg.query<{ status: string }>(`SELECT status FROM sessions.session_summaries`)).rows[0]!.status).toBe("ready");
+    await expect(run(2)).rejects.toMatchObject({ code: "summary_read_deadline", retryable: false });
+    const after = (await pg.query<Record<string, unknown>>(`SELECT status, object_key, revision FROM sessions.session_summaries`)).rows[0]!;
+    expect(after).toMatchObject({ status: "quarantined", object_key: null });
+    expect(Number(after.revision)).toBe(3);
+  });
+});

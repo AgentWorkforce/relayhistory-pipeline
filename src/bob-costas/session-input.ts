@@ -31,7 +31,18 @@
  * claimed delivery in turn), so a summary's peak is one chunk inflated (≤ 32 MiB) and its
  * string, plus the digest's state. Values outside a cap's range fall back to the default.
  */
-import { zstdDecompressSync } from "node:zlib";
+import { zstdDecompress } from "node:zlib";
+import { promisify } from "node:util";
+
+/**
+ * Asynchronous zstd inflate (threadpool): a large chunk never blocks the event loop, so the
+ * worker health server and its progress beat keep answering during a long read.
+ */
+const inflate = promisify(zstdDecompress) as (buf: Uint8Array, opts: { maxOutputLength: number }) => Promise<Buffer>;
+
+/** Lines fed to the digest between event-loop yields (and deadline checks) within one chunk. */
+const LINES_PER_YIELD = 2_000;
+const yieldLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
 import {
   PipelineError,
   rawChunkKey,
@@ -150,6 +161,28 @@ interface ReadArgs {
   store: ObjectStore;
   readerMaxRuleset?: number;
   caps?: SummaryInputCaps;
+  /**
+   * Epoch ms by which the read must finish (BOB_COSTAS_READ_DEADLINE_MS from the handler's
+   * start). Checked before each chunk and between line batches; past it the read throws
+   * `summary_read_deadline`, retryable on a first delivery and non-retryable on a redelivery,
+   * so a read that cannot finish is never re-run until the worker's liveness kills it.
+   */
+  deadlineAt?: number;
+  /** The stage delivery attempt (1 = first). */
+  attempt?: number;
+  now?: () => number;
+}
+
+/** Throws `summary_read_deadline` once `args.deadlineAt` has passed. */
+function checkDeadline(args: ReadArgs): void {
+  if (args.deadlineAt === undefined) return;
+  if ((args.now ?? Date.now)() <= args.deadlineAt) return;
+  const first = (args.attempt ?? 1) <= 1;
+  throw new PipelineError(
+    "summary_read_deadline",
+    first ? "the summary input read passed its deadline; retried once" : "the summary input read passed its deadline on a redelivery",
+    first,
+  );
 }
 
 interface Pass {
@@ -217,6 +250,7 @@ async function readPass(args: ReadArgs, caps: SummaryInputCaps, selected: number
   // Set once a chunk overran what was left of the budget: nothing further is fetched.
   let spent = false;
   for (let index = 0; index < m.raw.chunks.length; index++) {
+    checkDeadline(args);
     if (!whole && builder.hasEnvelopes && pass.chunksSkipped === 0) whole = true;
     const remaining = caps.maxInputBytes - pass.bytesRead;
     const chunk = m.raw.chunks[index]!;
@@ -234,7 +268,7 @@ async function readPass(args: ReadArgs, caps: SummaryInputCaps, selected: number
     }
     pass.chunksRead += 1;
     pass.bytesRead += body.bytes;
-    feedLines(builder, body.text);
+    await feedLines(builder, body.text, args);
   }
   return pass;
 }
@@ -260,7 +294,7 @@ async function inflateChunk(
   }
   let raw: Buffer;
   try {
-    raw = zstdDecompressSync(stored, { maxOutputLength: maxBytes });
+    raw = await inflate(stored, { maxOutputLength: maxBytes });
   } catch (err) {
     if ((err as { code?: string }).code === "ERR_BUFFER_TOO_LARGE") return null;
     throw err;
@@ -268,13 +302,21 @@ async function inflateChunk(
   return { text: raw.toString("utf8"), bytes: raw.length };
 }
 
-/** Feeds each line of `body` to the builder, as the whole-session read split it. */
-function feedLines(builder: DigestBuilder, body: string): void {
+/**
+ * Feeds each line of `body` to the builder, as the whole-session read split it, yielding the
+ * event loop (and checking the deadline) every LINES_PER_YIELD lines.
+ */
+async function feedLines(builder: DigestBuilder, body: string, args: ReadArgs): Promise<void> {
   let start = 0;
+  let lines = 0;
   while (start <= body.length) {
     let end = body.indexOf("\n", start);
     if (end === -1) end = body.length;
     if (end > start) builder.addLine(body.slice(start, end));
     start = end + 1;
+    if (++lines % LINES_PER_YIELD === 0) {
+      await yieldLoop();
+      checkDeadline(args);
+    }
   }
 }
