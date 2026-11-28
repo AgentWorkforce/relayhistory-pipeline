@@ -8,9 +8,12 @@
  * No network, no database. Every run records when it became claimable and when it was claimed.
  */
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { briefConfig } from "../config.ts";
 import {
   armIdentity, BRIEF_TRIGGER_CONTRACT, briefTriggerConfig, briefTriggerId, briefWakeHint, claimAt, claimPlan, failPlan, finishPlan, handoffPlan,
-  briefMiss, hintCovers, parseBriefWakeHint, planArm, planHint, SQS_MAX_DELAY_SECONDS, type BriefPhysicalIncarnation,
+  briefMiss, hintCovers, parseBriefWakeHint, planArm, planHint, SQL_PRODUCER_TIMING, SQS_MAX_DELAY_SECONDS, type BriefPhysicalIncarnation,
   type BriefCommitIdentity, type BriefWakeHint, type BriefWakeKind, type BriefWakeState,
 } from "../trigger.ts";
 
@@ -241,6 +244,10 @@ describe("session-brief trigger: hint contract", () => {
     expect(briefTriggerConfig({ SESSION_BRIEF_SWEEP_SECONDS: "300" }).sweepSeconds).toBe(300); // hosted, explicit
     expect(briefTriggerConfig({ SESSION_BRIEF_QUEUE_URL: "https://sqs.us-east-1.amazonaws.com/111122223333/brief" }).queueUrl).toContain("sqs.");
     expect(() => briefTriggerConfig({ SESSION_BRIEF_QUEUE_URL: "https://example.com/q" })).toThrow(/SQS queue URL/);
+    // The SQL producer's timing is fixed [Pipeline 252491536057233408]: unset or the exact defaults only.
+    expect(briefTriggerConfig({ SESSION_BRIEF_MAX_DELAY_SECONDS: "8", SESSION_BRIEF_IDLE_SECONDS: "600", SESSION_BRIEF_MAX_WAIT_SECONDS: "3600" }).timing).toEqual(SQL_PRODUCER_TIMING);
+    for (const [name, value] of [["SESSION_BRIEF_MAX_DELAY_SECONDS", "5"], ["SESSION_BRIEF_IDLE_SECONDS", "300"], ["SESSION_BRIEF_MAX_WAIT_SECONDS", "7200"], ["SESSION_BRIEF_IDLE_SECONDS", "junk"]])
+      expect(() => briefTriggerConfig({ [name]: value }), name).toThrow(/fixed timing/);
   });
 });
 
@@ -848,5 +855,25 @@ describe("session-brief trigger: durable commit identity (design r2)", () => {
     const refreshEnd = planHint(refresh, hint("end", 2, T0), { nowMs: T0 + 1_000, hasBrief: true, timing: TIMING, armedRefs: new Set([hint("end", 2, T0).trigger_id]), endedRefs: new Set([hint("end", 2, T0).trigger_id]) })!;
     expect(refreshEnd.dueAt).toBe(T0 + 1_000);
     expect(claimAt(refreshEnd, { hasBrief: true, lastAttemptMs: T0 - 30_000, throttleSeconds: THROTTLE_S })).toBe(T0 - 30_000 + THROTTLE_S * 1_000);
+  });
+});
+
+describe("session-brief trigger: the SQL producer's fixed timing contract", () => {
+  test("062520's arm trigger hard-codes exactly SQL_PRODUCER_TIMING, which is planArm's default timing", () => {
+    const sql = readFileSync(join(import.meta.dir, "../../../supabase/migrations/20261105062520_session_brief_trailing.sql"), "utf8");
+    const body = sql.slice(sql.indexOf("CREATE FUNCTION sessions.session_brief_arm_on_index()"), sql.indexOf("$arm_on_index$;"));
+    const intervals = [...body.matchAll(/interval '(\d+) seconds'/g)].map((m) => Number(m[1]));
+    const { maxDelaySeconds: n, idleSeconds: i, maxWaitSeconds: w } = SQL_PRODUCER_TIMING;
+    expect(intervals.sort((a, b) => a - b)).toEqual([n, n, i, i, w].sort((a, b) => a - b));
+    expect(briefTriggerConfig({}).timing).toEqual(SQL_PRODUCER_TIMING);
+    // The consumer's window (worker finishWakeup) agrees by default...
+    const c = briefConfig({ SESSION_BRIEF_TRAILING: "true" });
+    expect([c.idleSeconds, c.maxWaitSeconds]).toEqual([i, w]);
+  });
+
+  test("with the trailing (T144) consumer on, a non-default idle, max wait or max delay is refused; off, unchanged", () => {
+    for (const [name, value] of [["SESSION_BRIEF_IDLE_SECONDS", "300"], ["SESSION_BRIEF_MAX_WAIT_SECONDS", "7200"], ["SESSION_BRIEF_MAX_DELAY_SECONDS", "30"]])
+      expect(() => briefConfig({ SESSION_BRIEF_TRAILING: "true", [name]: value }), name).toThrow(/fixed timing/);
+    expect(briefConfig({ SESSION_BRIEF_IDLE_SECONDS: "300" }).idleSeconds).toBe(300); // the pre-T144 worker keeps its knob
   });
 });

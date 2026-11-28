@@ -57,16 +57,24 @@ async function setup() {
 }
 
 describe("T144 arm trigger through the actual legacy producer (HoopDb indexer)", () => {
-  test("gate off (default, global only, workspace only): the producer indexes and nothing arms", async () => {
+  test("gate off (default, global only, workspace only, both off): each increasing write applies and nothing arms", async () => {
     const s = await setup();
-    await s.upload(1, "e1");
-    for (const [g, w] of [[true, false], [false, true]] as const) {
+    await s.upload(1, "e1"); // default: no control rows
+    expect(await s.stored()).toEqual([{ revision: "1", etag: "e1" }]);
+    // Each gated write RAISES the revision, so the trigger fires and only the gate keeps it from arming.
+    let revision = 1;
+    for (const [g, w] of [[true, false], [false, true], [false, false]] as const) {
       await s.enable(g, w);
-      await s.upload(2 + Number(g), "e" + (2 + Number(g)));
+      revision += 1;
+      await s.upload(revision, `e${revision}`);
+      expect(await s.stored(), `global=${g} workspace=${w}`).toEqual([{ revision: String(revision), etag: `e${revision}` }]);
+      expect(await s.arms(), `global=${g} workspace=${w}`).toEqual([]);
+      expect(await s.wakeup(), `global=${g} workspace=${w}`).toEqual([]);
     }
-    expect((await s.stored()).length).toBe(1);
-    expect(await s.arms()).toEqual([]);
-    expect(await s.wakeup()).toEqual([]);
+    // The same increasing sequence with both on arms: the controls above, not the writes, decided.
+    await s.enable(true, true);
+    await s.upload(revision + 1, `e${revision + 1}`);
+    expect(await s.arms()).toEqual([{ revision: String(revision + 1), key: MANIFEST_KEY, sha_ok: true, etag: `e${revision + 1}`, ended: false }]);
   });
 
   test("first commit arms its identity; first-brief due is pending + 8 s; an equal replay is refused and changes nothing", async () => {
