@@ -1090,7 +1090,7 @@ describe("pull request linking", () => {
 
   test("forge end to end: a branch-linked PR follows git revert -m 1 of its --no-ff merge and the revert of that revert, from any window start", async () => {
     const { execFileSync } = await import("node:child_process");
-    const { forgeFacts } = await import("../backfill/forge.ts");
+    const { forgeFacts, prsUpdatedSince } = await import("../backfill/forge.ts");
     const repo = join(tmp, "prlink-revert-merge");
     mkdirSync(repo);
     const git = (args: string[], date: string) => execFileSync("git", ["-C", repo, ...args], { env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" }, encoding: "utf8" }).trim();
@@ -1116,8 +1116,8 @@ describe("pull request linking", () => {
     git(["revert", "--no-edit", R], "2026-11-07T00:00:00Z");
     git(["branch", "-q", "-D", "fix/r", "fix/s"], "2026-11-07T00:00:00Z"); // head branches deleted on merge
     const listed = [
-      { url: "https://github.com/example/widgets/pull/51", state: "MERGED", createdAt: "2026-11-02T01:00:00Z", updatedAt: "2026-11-07T00:00:00Z", mergedAt: "2026-11-03T00:00:00Z", closedAt: "2026-11-03T00:00:00Z", headRefName: "fix/r", baseRefName: "main", mergeCommit: { oid: M }, headRefOid: null, isCrossRepository: false },
-      { url: "https://github.com/example/widgets/pull/52", state: "MERGED", createdAt: "2026-11-03T07:00:00Z", updatedAt: "2026-11-07T00:00:00Z", mergedAt: "2026-11-03T12:00:00Z", closedAt: "2026-11-03T12:00:00Z", headRefName: "fix/s", baseRefName: "main", mergeCommit: { oid: M2 }, headRefOid: null, isCrossRepository: false },
+      { url: "https://github.com/example/widgets/pull/51", state: "MERGED", createdAt: "2026-11-02T01:00:00Z", updatedAt: "2026-11-03T00:00:00Z", mergedAt: "2026-11-03T00:00:00Z", closedAt: "2026-11-03T00:00:00Z", headRefName: "fix/r", baseRefName: "main", mergeCommit: { oid: M }, headRefOid: null, isCrossRepository: false },
+      { url: "https://github.com/example/widgets/pull/52", state: "MERGED", createdAt: "2026-11-03T07:00:00Z", updatedAt: "2026-11-03T12:00:00Z", mergedAt: "2026-11-03T12:00:00Z", closedAt: "2026-11-03T12:00:00Z", headRefName: "fix/s", baseRefName: "main", mergeCommit: { oid: M2 }, headRefOid: null, isCrossRepository: false },
     ];
     const ask = (id: string) => ({ id: `q-${id}`, text: `fix ${id}`, quotes: [], at: T("02T00:10:00"), session: { source: "claude" as const, sessionId: id }, outcomeId: null, evidence: [] });
     // No session-built commit: each PR links by its same-repository head branch alone.
@@ -1126,7 +1126,8 @@ describe("pull request linking", () => {
     const state = (s: SessionFacts, forge: ForgeFacts, cut: string) => { const out = buildFeatures([s], { asOf: cut, forge }); expect(out).toHaveLength(1); return out[0]!.state; };
     // Windows starting before the merge, after it, and after the revert (only the restoration inside the window).
     for (const since of ["2026-11-01T00:00:00Z", "2026-11-04T00:00:00Z", "2026-11-06T00:00:00Z"]) {
-      const f = forgeFacts("example/widgets", repo, since, "2026-11-30T00:00:00Z", "main", () => listed);
+      // The production listing filter: the PRs were last updated at their merge, before the later windows begin.
+      const f = forgeFacts("example/widgets", repo, since, "2026-11-30T00:00:00Z", "main", (_r, from) => prsUpdatedSince(listed, from));
       // The pre-window state is verified, not assumed: the merge's full dated history is read whatever the start.
       // (Inside the first window the topic commit, the same patch, lands with the merge at the same instant.)
       expect([...new Set(f.commits.find((c) => c.sha === M)!.transitions?.map((t) => `${t.kind} ${t.at}`))].map((x) => x.split(" "))).toEqual([["landed", T("03T00:00:00")], ["reverted", T("05T00:00:00")], ["landed", T("07T00:00:00")]]);
@@ -1144,7 +1145,50 @@ describe("pull request linking", () => {
       expect(state(onR, f, T("07T00:00:00"))).toBe("regressed");
       expect(state(onR, f, after("07"))).toBe("shipped");
       expect(state(onS, f, T("08T00:00:00"))).toBe("shipped");
+      // The state at a cut never depends on how far collection runs: with until before the restoration, Nov 6
+      // noon is regressed as it is above (and the control is shipped).
+      const early = forgeFacts("example/widgets", repo, since, "2026-11-06T18:00:00Z", "main", (_r, from) => prsUpdatedSince(listed, from));
+      expect(state(onR, early, T("06T12:00:00"))).toBe("regressed");
+      expect(state(onR, early, after("05"))).toBe("regressed");
+      expect(state(onR, early, before("05"))).toBe("shipped");
+      expect(state(onS, early, T("06T12:00:00"))).toBe("shipped");
     }
+  });
+
+  test("forge end to end: a live branch name reused weeks later is not the earlier worker's", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { forgeFacts, prsUpdatedSince } = await import("../backfill/forge.ts");
+    const repo = join(tmp, "prlink-reused-branch");
+    mkdirSync(repo);
+    const git = (args: string[], date: string) => execFileSync("git", ["-C", repo, ...args], { env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" }, encoding: "utf8" }).trim();
+    const commit = (file: string, date: string) => { writeFileSync(join(repo, file), file); git(["add", file], date); git(["commit", "-q", "-m", file], date); return git(["rev-parse", "HEAD"], date); };
+    git(["init", "-q", "-b", "main"], "2026-11-01T00:00:00Z");
+    commit("base.txt", "2026-11-01T00:00:00Z");
+    // Valid: fix/v, the worker's own branch, tip Nov 4, merged Nov 5 and kept live.
+    git(["switch", "-q", "-c", "fix/v"], "2026-11-04T00:00:00Z");
+    commit("v.txt", "2026-11-04T00:00:00Z");
+    git(["switch", "-q", "main"], "2026-11-05T00:00:00Z");
+    git(["merge", "-q", "--no-ff", "-m", "Merge pull request #71", "fix/v"], "2026-11-05T00:00:00Z");
+    const MV = git(["rev-parse", "HEAD"], "2026-11-05T00:00:00Z");
+    // Unrelated: fix/r reused by later work, tip Nov 25, merged Nov 26 and kept live.
+    git(["switch", "-q", "-c", "fix/r"], "2026-11-25T00:00:00Z");
+    commit("r.txt", "2026-11-25T00:00:00Z");
+    git(["switch", "-q", "main"], "2026-11-26T00:00:00Z");
+    git(["merge", "-q", "--no-ff", "-m", "Merge pull request #72", "fix/r"], "2026-11-26T00:00:00Z");
+    const MR = git(["rev-parse", "HEAD"], "2026-11-26T00:00:00Z");
+    const listed = [
+      { url: "https://github.com/example/widgets/pull/71", state: "MERGED", createdAt: "2026-11-04T01:00:00Z", updatedAt: "2026-11-05T00:00:00Z", mergedAt: "2026-11-05T00:00:00Z", closedAt: "2026-11-05T00:00:00Z", headRefName: "fix/v", baseRefName: "main", mergeCommit: { oid: MV }, headRefOid: null, isCrossRepository: false },
+      { url: "https://github.com/example/widgets/pull/72", state: "MERGED", createdAt: "2026-11-25T01:00:00Z", updatedAt: "2026-11-26T00:00:00Z", mergedAt: "2026-11-26T00:00:00Z", closedAt: "2026-11-26T00:00:00Z", headRefName: "fix/r", baseRefName: "main", mergeCommit: { oid: MR }, headRefOid: null, isCrossRepository: false },
+    ];
+    const f = forgeFacts("example/widgets", repo, "2026-11-01T00:00:00Z", "2026-11-30T00:00:00Z", "main", (_r, from) => prsUpdatedSince(listed, from));
+    expect(f.branches?.find((b) => b.name === "fix/r")).toMatchObject({ landed: true, tipAt: T("25T00:00:00") });
+    const ask = (id: string) => ({ id: `q-${id}`, text: `fix ${id}`, quotes: [], at: T("02T00:10:00"), session: { source: "claude" as const, sessionId: id }, outcomeId: null, evidence: [] });
+    // Nov 2 workers, each with only its branch name.
+    const onR = sess({ sessionId: "wr", asked: [ask("wr")], keys: keys({ branches: ["fix/r"] }) });
+    const onV = sess({ sessionId: "wv", asked: [ask("wv")], keys: keys({ branches: ["fix/v"] }) });
+    const one = (s: SessionFacts) => { const out = buildFeatures([s], { asOf: T("27T00:00:00"), forge: f }); expect(out).toHaveLength(1); return out[0]!; };
+    expect(one(onR)).toMatchObject({ state: "abandoned", stateBasis: "analysis" });
+    expect(one(onV)).toMatchObject({ state: "shipped", stateBasis: "forge" });
   });
 
   test("a head branch reused after the feature is not its PR: branch-only credit ends seven days after the last working session", () => {

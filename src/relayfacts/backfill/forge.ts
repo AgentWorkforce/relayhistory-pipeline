@@ -82,7 +82,10 @@ const FULL_SHA = /^[0-9a-f]{40}$/u;
 export function prsUpdatedSince<T extends ListedPr>(all: T[], since: string, cap = MAX_LISTED_PRS): T[] {
   if (all.length >= cap) throw new UsageError(`gh pr list hit its ${cap} limit: the listing would be partial`);
   const from = requireUtc(since, "--since");
-  return all.filter((p) => { const u = utc(str(p.updatedAt)); return u !== null && u >= from; });
+  // A merged PR is kept whatever its last update: GitHub deletes its head branch and stops updating it at the
+  // merge, yet a feature in the window can still be that PR's (a later revert or restoration of its merge, or work
+  // whose branch it was). Others are kept when updated within the window.
+  return all.filter((p) => { const u = utc(str(p.updatedAt)); return p.state === "MERGED" || (u !== null && u >= from); });
 }
 
 export function forgeFacts(repo: string, mirror: string, since: string, until: string, defaultBranch = "main", pullRequests: typeof ghPullRequests = ghPullRequests, maxTransitions = MAX_TRANSITIONS): ForgeFacts {
@@ -145,13 +148,44 @@ export function forgeFacts(repo: string, mirror: string, since: string, until: s
   const resolve = (ref: string) => { const full = sh(`git -C "$0" rev-parse --verify --quiet "$1^{commit}"`, mirror, ref); return FULL_SHA.test(full) ? full : null; };
   const wanted = new Set<string>();
   for (const p of listed) { const m = str((p.mergeCommit as { oid?: unknown } | null | undefined)?.oid)?.toLowerCase(); if (m && FULL_SHA.test(m)) wanted.add(m); }
+  const until__ = requireUtc(until, "--until");
+  // Reverts on the default branch from before the window, dated by when they reached it (the oldest first-parent
+  // commit descending from them: themselves, or the merge that brought them in). A target the window needs may
+  // have been reverted before it began; that revert is history as of any cut, whatever comes after `until`.
+  const prior: Array<{ target: string; by: string; rawAt: string }> = [];
+  for (const line of git(mirror, ["log", `--until=${until}`, "--grep=This reverts commit", "--format=%H%x09%cI%x09%B%x1e", mainRef]).split("\x1e")) {
+    const [sha, rawAt, ...body] = line.trim().split("\t");
+    if (!sha || !rawAt || onDefault.has(sha)) continue;
+    const m = /This reverts commit ([0-9a-f]{7,40})/u.exec(body.join("\t"));
+    if (!m) continue;
+    prior.push({ target: m[1]!, by: sha, rawAt });
+  }
+  // Dated only when needed: most reverts in a repository's history are of commits the window never touches.
+  const landedAt = (sha: string, rawAt: string) => {
+    if (firstParent.has(sha)) return gitTime(rawAt);
+    const landing = git(mirror, ["rev-list", "--first-parent", "--ancestry-path", `${sha}..${mainRef}`]).split("\n").filter(Boolean).pop();
+    return landing ? gitTime(git(mirror, ["show", "-s", "--format=%cI", landing]).trim()) : gitTime(rawAt);
+  };
   const extra: string[] = [];
   // A collected pre-window commit that is itself a revert names its own target, which is wanted in turn (a
   // restoration inside the window of a revert from before it needs that revert's edge to the original).
   const pending = [...wanted].filter((sha) => !collected.has(sha));
   for (const r of revertsNamed) if (![...collected].some((c) => c.startsWith(r.target))) pending.push(r.target);
-  const firstParent = pending.length ? new Set(git(mirror, ["rev-list", "--first-parent", mainRef]).split("\n").filter(Boolean)) : new Set<string>();
-  const until__ = requireUtc(until, "--until");
+  const firstParent = pending.length || prior.length ? new Set(git(mirror, ["rev-list", "--first-parent", mainRef]).split("\n").filter(Boolean)) : new Set<string>();
+  // A prior revert counts once its target is collected or wanted; it is then collected itself (a restoration may
+  // name it), and its own prior reverts follow in turn.
+  const takePrior = () => {
+    for (let i = prior.length - 1; i >= 0; i--) {
+      const r = prior[i]!;
+      if (![...collected, ...pending].some((c) => c.startsWith(r.target))) continue;
+      prior.splice(i, 1);
+      const at = landedAt(r.by, r.rawAt);
+      if (at >= until__) continue;
+      revertsNamed.push({ target: r.target, by: r.by, at });
+      pending.push(r.by);
+    }
+  };
+  takePrior();
   while (pending.length) {
     const sha = resolve(pending.shift()!);
     if (!sha || collected.has(sha) || !firstParent.has(sha)) continue;
@@ -164,7 +198,8 @@ export function forgeFacts(repo: string, mirror: string, since: string, until: s
     collected.add(sha);
     extra.push(sha);
     const m = /This reverts commit ([0-9a-f]{7,40})/u.exec(body.join("\t"));
-    if (m) { revertsNamed.push({ target: m[1]!, by: sha, at: defaultAt.get(sha) ?? at }); pending.push(m[1]!); }
+    if (m && !revertsNamed.some((r) => r.by === sha)) { revertsNamed.push({ target: m[1]!, by: sha, at: defaultAt.get(sha) ?? at }); pending.push(m[1]!); }
+    if (!pending.length) takePrior();
   }
   // A branch commit the lander re-cut onto the default branch has a different sha but the same patch: map it
   // by `git patch-id --stable`, and date its landing by the default-branch copy. Its own commit time (`at`) is

@@ -140,7 +140,10 @@ export function deriveState(sessions: readonly SessionFacts[], forgeIn: ForgeFac
   // on the first corpus, nearly all of them real landings; seven days keeps 52).
   const firstStart = sessions.map((s) => s.startedAt).sort(textCompare)[0] ?? asOf;
   const lead = new Date(Date.parse(firstStart) - BRANCH_LEAD_MS).toISOString();
-  const branches = (forge.branches ?? []).filter((b) => branchNames.has(b.name) && b.tipAt < asOf && b.tipAt >= lead);
+  // The same window bounds it after the work: a tip more than the lead after the last working session's end is a
+  // name reused by later work, not this feature's branch.
+  const trail = new Date(Date.parse(lastActivity) + BRANCH_LEAD_MS).toISOString();
+  const branches = (forge.branches ?? []).filter((b) => branchNames.has(b.name) && b.tipAt < asOf && b.tipAt >= lead && b.tipAt <= trail);
   // The feature's pull requests, each opened before the cut: one a session created; one whose head branch is the
   // feature's branch, in this repository (`headSameRepo`: a fork's branch of the same name is someone else's work,
   // and an unknown head gets no branch credit), opened within the same lead of the feature's working sessions: no
@@ -150,7 +153,6 @@ export function deriveState(sessions: readonly SessionFacts[], forgeIn: ForgeFac
   // commit a session made or pushed (prefix of at least 7 characters). A PR's commit list is fixed when it merges, so
   // only a merge known before the cut says it held the commit then. Mentioned PRs alone never count.
   const ownShas = [...shas].filter((s) => s.length >= 7);
-  const trail = new Date(Date.parse(lastActivity) + BRANCH_LEAD_MS).toISOString();
   const defaultBranch = forge.defaultBranch ?? "main";
   const prs = forge.prs.filter((p) => p.at < asOf && (prUrls.has(p.ref.toLowerCase())
     || (p.headSameRepo === true && !!p.branch && branchNames.has(p.branch) && p.at >= lead && p.at <= trail)
