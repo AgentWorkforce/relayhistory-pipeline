@@ -2340,6 +2340,27 @@ export function maskSqlLiterals(sql: string): string {
 }
 
 /**
+ * The text pendingExecuteGrants reads: maskSqlLiterals everywhere, except each top-level DO block's dollar-quoted body,
+ * which is restored with only its comments removed (offsets unchanged). A top-level DO is one the masked text shows,
+ * i.e. not itself inside a literal, a function body or a comment.
+ */
+export function grantVisibleText(sql: string): string {
+  const masked = maskSqlLiterals(sql);
+  const out = masked.split("");
+  const doHead = /\bdo\s+(?:language\s+[a-z_]+\s+)?\$/giu;
+  for (const m of masked.matchAll(doHead)) {
+    const at = m.index! + m[0].length - 1;
+    const tag = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/u.exec(sql.slice(at));
+    if (!tag) continue;
+    const close = sql.indexOf(tag[0], at + tag[0].length);
+    if (close < 0) continue;
+    const body = sql.slice(at + tag[0].length, close).replace(/\/\*[\s\S]*?\*\//g, (c) => c.replace(/[^\n]/g, " ")).replace(/--[^\n]*/g, (c) => " ".repeat(c.length));
+    for (let k = 0; k < body.length; k++) out[at + tag[0].length + k] = body[k]!;
+  }
+  return out.join("");
+}
+
+/**
  * The manifest keys ("sessions.fn(type,...)") of the sessions functions the given SQL
  * creates with a literal `CREATE [OR REPLACE] FUNCTION sessions.fn(args)`. Argument
  * lists are matched with balanced parentheses and normalized like pendingExecuteGrants
@@ -2392,12 +2413,11 @@ export function pendingExecuteGrants(pendingSql: readonly string[]): Set<string>
   const grants = new Set<string>();
   const statement = /\bgrant\s+execute\s+on\s+function\s+([^;]+?)\s+to\s+([^;]+?)\s*;/g;
   for (const sql of pendingSql) {
-    // Not lexically masked, unlike createdSessionsFunctions: migrations issue real grants from dynamic EXECUTE strings
-    // inside DO blocks, and those must stay credited. The quote refusal below keeps any quoted target uncredited.
-    const text = sql
-      .replace(/\/\*[\s\S]*?\*\//g, " ")
-      .replace(/--[^\n]*/g, " ")
-      .toLowerCase();
+    // Lexical context: a GRANT is credited only where the migration runs it, a top-level statement or a statement in a
+    // top-level DO block (the real tree issues 13 of its 232 grants that way). Everything else is masked: a GRANT
+    // written inside a CREATE FUNCTION or PROCEDURE body (runs at call time, if ever) or any other literal or comment
+    // grants nothing. A GRANT inside an EXECUTE string is not parsed (under-credit), as before.
+    const text = grantVisibleText(sql).toLowerCase();
     for (const m of text.matchAll(statement)) {
       if (/\bwith\s+grant\s+option\b/.test(m[2]!) || /\bgranted\s+by\b/.test(m[2]!)) continue;
       const roles = m[2]!.split(",").map((r) => r.trim().replace(/"/g, ""));

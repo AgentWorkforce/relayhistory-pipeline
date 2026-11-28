@@ -150,6 +150,38 @@ describe("createdSessionsFunctions, catalogue-backed", () => {
     expect([...pendingExecuteGrants([grant])].some((g) => g.startsWith("sessions.h(text) "))).toBe(false);
   });
 
+  test("GRANT lexical context: credited only where the migration runs it (top level, a statement in a top-level DO), never from text", async () => {
+    const db = new PGlite();
+    open.push(db);
+    await db.exec(`CREATE SCHEMA sessions; CREATE ROLE gr;
+      CREATE FUNCTION sessions.t1(a text) RETURNS void LANGUAGE sql AS 'SELECT';
+      CREATE FUNCTION sessions.t2(a text) RETURNS void LANGUAGE sql AS 'SELECT';
+      CREATE FUNCTION sessions.t3(a text) RETURNS void LANGUAGE sql AS 'SELECT';
+      CREATE FUNCTION sessions.t4(a text) RETURNS void LANGUAGE sql AS 'SELECT';
+      CREATE FUNCTION sessions.t5(a text) RETURNS void LANGUAGE sql AS 'SELECT';
+      CREATE FUNCTION sessions.t6(a text) RETURNS void LANGUAGE sql AS 'SELECT';`);
+    // d5 (299835d8d97e): a GRANT that appears only as text must not become an expected grant.
+    const migration = `
+      GRANT EXECUTE ON FUNCTION sessions.t1(text) TO gr;
+      DO $g$ BEGIN EXECUTE 'GRANT EXECUTE ON FUNCTION sessions.t2(text) TO gr'; END $g$;
+      DO $g$ BEGIN GRANT EXECUTE ON FUNCTION sessions.t3(text) TO gr; END $g$;
+      CREATE FUNCTION sessions.later() RETURNS void LANGUAGE plpgsql AS $f$ BEGIN GRANT EXECUTE ON FUNCTION sessions.t4(text) TO gr; END $f$;
+      CREATE FUNCTION sessions.later2() RETURNS void LANGUAGE plpgsql AS $f$ BEGIN DO $d$ BEGIN EXECUTE 'GRANT EXECUTE ON FUNCTION sessions.t5(text) TO gr'; END $d$; END $f$;
+      SELECT 'GRANT EXECUTE ON FUNCTION sessions.t6(text) TO gr;';
+      -- GRANT EXECUTE ON FUNCTION sessions.t6(text) TO gr;`;
+    await db.exec(migration);
+    const applied = (await db.query<{ f: string }>(`SELECT p.oid::regprocedure::text f FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+      WHERE n.nspname='sessions' AND EXISTS(SELECT 1 FROM aclexplode(p.proacl) x WHERE x.grantee='gr'::regrole) ORDER BY 1`)).rows.map((r) => `${r.f} gr:EXECUTE`);
+    expect(applied).toEqual(["sessions.t1(text) gr:EXECUTE", "sessions.t2(text) gr:EXECUTE", "sessions.t3(text) gr:EXECUTE"]);
+    // Credited: the top-level GRANT (t1) and the GRANT statement in a top-level DO (t3, the form the real tree uses).
+    // t2, a GRANT inside an EXECUTE string, is applied but not parsed (its role reads "gr'"): an under-credit, the safe
+    // direction, unchanged from before. t4 (a function body), t5 (a DO nested in a function body) and t6 (a literal,
+    // a comment) are text only and never credited.
+    const credited = [...pendingExecuteGrants([migration])].sort();
+    expect(credited).toEqual(["sessions.t1(text) gr:EXECUTE", "sessions.t3(text) gr:EXECUTE"]);
+    for (const g of credited) expect(applied).toContain(g);
+  });
+
   test("the defaults without quotes are credited exactly (the case the DEFAULT strip exists for)", async () => {
     const db = new PGlite();
     open.push(db);
