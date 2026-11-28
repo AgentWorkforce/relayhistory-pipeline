@@ -1,4 +1,5 @@
 /** Trust boundaries of the relayfacts tools: output paths, credentials, corpus refusals, build evidence. */
+import { createHash } from "node:crypto";
 import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,6 +19,7 @@ import { DEFAULT_LINK_PARAMS, linkSessions } from "../features/link.ts";
 import { utc, type SessionFacts } from "../features/types.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "relayfacts-bounds-"));
+const fileNameOf = (harness: string, sessionId: string) => `${createHash("sha256").update(`${harness}\u0000${sessionId}`).digest("hex").slice(0, 32)}.json`;
 chmodSync(tmp, 0o700);
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 
@@ -1021,6 +1023,35 @@ describe("round-5 controls", () => {
     expect(hasRootEvents({ rootEvents: legacy }, since, until)).toBe(false);
     expect(hasRootEvents({ rootEvents: count(ev("2026-11-10T00:00:00Z")) }, "2026-10-01T00:00:00Z", until)).toBe(false);
     expect(hasRootEvents({ rootEvents: count(ev("2026-11-10T00:00:00Z")) }, since, until)).toBe(true);
+  });
+
+  test("analyse decides window membership before --max and before any model call, on both entry paths", async () => {
+    const { analyseCandidates, runAnalyse } = await import("../backfill/cli.ts");
+    const since = "2026-11-01T00:00:00.000Z", until = "2026-12-01T00:00:00.000Z";
+    // Directory order is by created_at: the December-only session first, then a December re-upload whose root holds a
+    // November event (its directory times both moved into December).
+    const dirRow = (sessionId: string, at: string) => ({ harness: "claude", sessionId, createdAt: at, lastActivityAt: at, projectId: null,
+      gitRepo: "https://github.com/example/widgets", gitBranch: null, taskTitle: null, parentSessionIds: [], userIds: [], eventCount: 2 });
+    const directory = [dirRow("dec-only", "2026-12-02T00:00:00.000Z"), dirRow("reupload", "2026-12-03T00:00:00.000Z")];
+    const events: Record<string, string[]> = { "dec-only": ["2026-12-02T00:00:00.000Z"], reupload: ["2026-11-10T00:00:00.000Z", "2026-12-03T00:00:00.000Z"] };
+    for (const fromLocate of [true, false]) {
+      const out = PrivateDir.open(join(tmp, `analyse-gate-${fromLocate}`));
+      const scope = bindScope(out, { orgId: "o", workspaceId: "w", repos: ["example/widgets"], since, until, deleteBy: "2026-12-20T00:00:00.000Z" }, new Date("2026-11-27T00:00:00Z"));
+      if (fromLocate) for (const r of directory) out.append("locate.jsonl", `${JSON.stringify({ scope: scope.id, harness: r.harness, sessionId: r.sessionId, status: "ok", repo: "example/widgets", branch: null })}\n`);
+      const analyzed: string[] = [];
+      const source = {
+        canonical: async (_h: string, id: string) => events[id]!.map((ts, i) => ({ table: "convergence_events", row: { event_id: `${id}-${i}`, ts, session_id: id } })),
+        analyze: async (_h: string, id: string) => { analyzed.push(id); return { snapshot: { evidence: { references: [] } }, inputTokens: 1, outputTokens: 1 }; },
+      };
+      const rows = await analyseCandidates(out, scope, fromLocate, async function* () { yield* directory; });
+      expect(rows.map((r) => r.sessionId)).toEqual(["dec-only", "reupload"]);
+      const res = await runAnalyse(out, scope, source, rows, { max: 1, concurrency: 1 });
+      // Zero provider calls for the December-only session; the re-upload with its November root event takes the slot.
+      expect(analyzed).toEqual(["reupload"]);
+      expect(res).toMatchObject({ done: 1, failed: 0, outsideWindow: { events_outside_window: 1 } });
+      // The count it decided by is the artifacts row seal reads.
+      expect(JSON.parse(out.child("artifacts").read(fileNameOf("claude", "reupload"))).rootEvents).toMatchObject({ inWindow: 1, events: 2 });
+    }
   });
 
   test("artifacts covers both collection paths: located sessions and sessions analysed straight from the directory", async () => {

@@ -166,6 +166,102 @@ async function directoryWindow(source: { run: Parameters<typeof directoryRows>[0
   return out;
 }
 
+/**
+ * The sessions an `analyse` run considers, by entry path: the collection's own located list cut to the scope and the
+ * directory's candidates (`--from-locate`; the attributed repository and branch stand in for the directory's), or the
+ * directory's candidates whose git remote is a scoped repository. Oldest first.
+ */
+export async function analyseCandidates(out: PrivateDir, scope: BoundScope, fromLocate: boolean, listDirectory: () => AsyncIterable<DirectoryRow>): Promise<DirectoryRow[]> {
+  const rows: DirectoryRow[] = [];
+  if (fromLocate) {
+    const directory = new Map<string, string>();
+    for await (const row of listDirectory()) if (!NON_CODING_HARNESSES.has(row.harness)) directory.set(`${row.harness}\u0000${row.sessionId}`, row.lastActivityAt);
+    const listed = scopedSessions(readLines(out, "locate.jsonl"), scope, directory);
+    console.log(JSON.stringify({ event: "listed", kept: listed.rows.length, excluded: listed.excluded }));
+    for (const r of listed.rows) rows.push({
+      harness: r.harness, sessionId: r.sessionId, createdAt: r.lastActivityAt, lastActivityAt: r.lastActivityAt,
+      projectId: null, gitRepo: `https://github.com/${r.repo}`, gitBranch: r.branch,
+      taskTitle: null, parentSessionIds: [], userIds: [], eventCount: 0,
+    });
+  } else {
+    for await (const row of listDirectory())
+      if (!NON_CODING_HARNESSES.has(row.harness) && rowInRepo(row, scope.repos)) rows.push(row);
+  }
+  return rows.sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
+}
+
+type AnalyseSource = {
+  canonical(harness: string, sessionId: string): Promise<Array<{ table: string; row: Record<string, unknown> }>>;
+  analyze(harness: string, sessionId: string, options: { assumeNoLegacyTurns: boolean; requestId: string }): Promise<{ snapshot: unknown; inputTokens: number; outputTokens: number }>;
+};
+
+/**
+ * Why a candidate is not in the window, or null when one of its root events is: from its artifacts row's current
+ * count, else from its canonical events (no model), whose artifacts row (build evidence and count) is then written so
+ * `artifacts` and `seal` read the same count. A canonical read that fails is not in the window (`canonical_unreadable`).
+ */
+async function windowGate(out: PrivateDir, scope: BoundScope, source: AnalyseSource, row: DirectoryRow): Promise<string | null> {
+  const arts = out.child("artifacts"), f = fileName(row);
+  if (arts.has(f)) {
+    const a = JSON.parse(arts.read(f));
+    if (a.scope === scope.id && a.harness === row.harness && a.sessionId === row.sessionId && hasRootEvents(a, scope.since, scope.until)) return outsideWindow(a.rootEvents, scope.since, scope.until);
+  }
+  let rows;
+  try { rows = await source.canonical(row.harness, row.sessionId); } catch (error) {
+    out.append("artifacts-errors.jsonl", `${JSON.stringify({ harness: row.harness, sessionId: row.sessionId, code: errorCode(error) })}\n`);
+    return "canonical_unreadable";
+  }
+  const rootEvents = rootEventCount(rows, row.sessionId, scope.since, scope.until);
+  arts.write(f, JSON.stringify({ scope: scope.id, harness: row.harness, sessionId: row.sessionId, artifacts: extractArtifacts(rows, normalizeRepo(row.gitRepo)), rootEvents }));
+  return outsideWindow(rootEvents, scope.since, scope.until);
+}
+
+/**
+ * Analyse candidates in order: window membership is decided first, from the root session's own canonical events
+ * (windowGate), so a session outside the window never reaches the model and never takes a `--max` slot; the first
+ * `max` sessions inside it that are not yet analysed are sent, `concurrency` at a time.
+ */
+export async function runAnalyse(out: PrivateDir, scope: BoundScope, source: AnalyseSource, candidates: readonly DirectoryRow[], opts: { max?: number; concurrency: number }) {
+  const dir = out.child("sessions");
+  const res = { done: 0, failed: 0, tokensIn: 0, tokensOut: 0, outsideWindow: {} as Record<string, number> };
+  const pending = candidates.filter((r) => !dir.has(fileName(r)));
+  const todo: DirectoryRow[] = [];
+  const cap = opts.max ?? Infinity;
+  for (let i = 0; i < pending.length && todo.length < cap; i += opts.concurrency) {
+    const batch = pending.slice(i, i + opts.concurrency);
+    const why = await Promise.all(batch.map((r) => windowGate(out, scope, source, r)));
+    batch.forEach((r, k) => { const w = why[k]; if (w) res.outsideWindow[w] = (res.outsideWindow[w] ?? 0) + 1; else if (todo.length < cap) todo.push(r); });
+  }
+  console.log(JSON.stringify({ event: "start", matched: candidates.length, todo: todo.length, outsideWindow: res.outsideWindow }));
+  await pool(todo, opts.concurrency, async (row) => {
+    const requestId = randomUUID();
+    for (const assumeNoLegacyTurns of [false, true]) {
+      try {
+        const r = await source.analyze(row.harness, row.sessionId, { assumeNoLegacyTurns, requestId });
+        res.tokensIn += r.inputTokens; res.tokensOut += r.outputTokens;
+        dir.write(fileName(row), JSON.stringify({
+          scope: scope.id, source: row.harness, sessionId: row.sessionId,
+          context: { repo: row.gitRepo, branch: row.gitBranch, taskRef: null, userRole: null, ...(row.parentSessionIds.length ? { parentSessionIds: row.parentSessionIds } : {}) },
+          snapshot: r.snapshot,
+        }));
+        out.append("analysed.jsonl", `${JSON.stringify({ harness: row.harness, sessionId: row.sessionId, assumeNoLegacyTurns, inputTokens: r.inputTokens, outputTokens: r.outputTokens, at: new Date().toISOString() })}\n`);
+        res.done++;
+        return;
+      } catch (error) {
+        const code = errorCode(error);
+        // A missing legacy coverage marker is retried once with the operator switch; anything else fails the row.
+        // The message is only classified here, never stored or printed.
+        const legacy = code === "SessionSourceIncompleteError" || /legacy evidence coverage/iu.test(String((error as Error).message ?? ""));
+        if (!assumeNoLegacyTurns && legacy) continue;
+        res.failed++;
+        out.append("errors.jsonl", `${JSON.stringify({ harness: row.harness, sessionId: row.sessionId, code, assumeNoLegacyTurns })}\n`);
+        return;
+      }
+    }
+  });
+  return res;
+}
+
 async function pool<T>(items: T[], n: number, work: (item: T) => Promise<void>) {
   let next = 0;
   await Promise.all(Array.from({ length: Math.max(1, n) }, async () => {
@@ -367,53 +463,10 @@ export async function main(argv: string[]): Promise<number> {
     const source = backfillSource(process.env);
     try {
       const scope = bind(out, source.cfg);
-      const dir = out.child("sessions");
-      const rows: DirectoryRow[] = [];
-      if (values["from-locate"]) {
-        // A located list, cut to the scope and the directory: the attributed repository and branch stand in for the directory's.
-        const listed = scopedSessions(readLines(out, "locate.jsonl"), scope, await directoryWindow(source, scope));
-        console.log(JSON.stringify({ event: "listed", kept: listed.rows.length, excluded: listed.excluded }));
-        for (const r of listed.rows) rows.push({
-          harness: r.harness, sessionId: r.sessionId, createdAt: r.lastActivityAt, lastActivityAt: r.lastActivityAt,
-          projectId: null, gitRepo: `https://github.com/${r.repo}`, gitBranch: r.branch,
-          taskTitle: null, parentSessionIds: [], userIds: [], eventCount: 0,
-        });
-      } else {
-        for await (const row of directoryRows(source.run, source.cfg, scope.since))
-          if (!NON_CODING_HARNESSES.has(row.harness) && rowInRepo(row, scope.repos)) rows.push(row);
-      }
-      rows.sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
-      const todo = rows.filter((r) => !dir.has(fileName(r))).slice(0, values.max ? Number(values.max) : undefined);
-      let done = 0, failed = 0, tokensIn = 0, tokensOut = 0;
-      console.log(JSON.stringify({ event: "start", matched: rows.length, todo: todo.length }));
-      await pool(todo, Number(values.concurrency ?? 4), async (row) => {
-        const requestId = randomUUID();
-        for (const assumeNoLegacyTurns of [false, true]) {
-          try {
-            const r = await source.analyze(row.harness, row.sessionId, { assumeNoLegacyTurns, requestId });
-            tokensIn += r.inputTokens; tokensOut += r.outputTokens;
-            dir.write(fileName(row), JSON.stringify({
-              scope: scope.id, source: row.harness, sessionId: row.sessionId,
-              context: { repo: row.gitRepo, branch: row.gitBranch, taskRef: null, userRole: null, ...(row.parentSessionIds.length ? { parentSessionIds: row.parentSessionIds } : {}) },
-              snapshot: r.snapshot,
-            }));
-            out.append("analysed.jsonl", `${JSON.stringify({ harness: row.harness, sessionId: row.sessionId, assumeNoLegacyTurns, inputTokens: r.inputTokens, outputTokens: r.outputTokens, at: new Date().toISOString() })}\n`);
-            done++;
-            return;
-          } catch (error) {
-            const code = errorCode(error);
-            // A missing legacy coverage marker is retried once with the operator switch; anything else fails the row.
-            // The message is only classified here, never stored or printed.
-            const legacy = code === "SessionSourceIncompleteError" || /legacy evidence coverage/iu.test(String((error as Error).message ?? ""));
-            if (!assumeNoLegacyTurns && legacy) continue;
-            failed++;
-            out.append("errors.jsonl", `${JSON.stringify({ harness: row.harness, sessionId: row.sessionId, code, assumeNoLegacyTurns })}\n`);
-            return;
-          }
-        }
-      });
-      console.log(JSON.stringify({ event: "done", analysed: done, failed, inputTokens: tokensIn, outputTokens: tokensOut }));
-      return failed ? 3 : 0;
+      const rows = await analyseCandidates(out, scope, !!values["from-locate"], () => directoryRows(source.run, source.cfg, scope.since));
+      const r = await runAnalyse(out, scope, source, rows, { max: values.max ? Number(values.max) : undefined, concurrency: Number(values.concurrency ?? 4) });
+      console.log(JSON.stringify({ event: "done", analysed: r.done, failed: r.failed, outsideWindow: r.outsideWindow, inputTokens: r.tokensIn, outputTokens: r.tokensOut }));
+      return r.failed ? 3 : 0;
     } finally {
       await source.close();
     }
