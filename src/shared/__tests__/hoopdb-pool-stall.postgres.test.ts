@@ -86,6 +86,58 @@ test.skipIf(!url)("established connection, replies black-holed mid-query: bounde
   await p.end();
 });
 
+test.skipIf(!url)("CALLBACK form, replies black-holed: the client is marked suspect BEFORE the callback runs, so a release() inside it destroys the client", async () => {
+  const p = pool();
+  const c = await p.connect();
+  const stalledPid = await pidOf(c);
+  blackhole = true;
+  const t0 = performance.now();
+  const err = await new Promise<Error | undefined>((resolve) => {
+    (c.query as unknown as (t: string, cb: (e?: Error) => void) => void)("SELECT 1", (e) => { c.release(); resolve(e); });
+  });
+  expect(String(err)).toMatch(/timeout/i);
+  expect(performance.now() - t0).toBeLessThan(4_000);
+  blackhole = false;
+  await new Promise((r) => setTimeout(r, 50));
+  for (let i = 0; i < 3; i++) { const n = await p.connect(); expect(await pidOf(n)).not.toBe(stalledPid); n.release(); }
+  await p.end();
+});
+
+test.skipIf(!url)("CALLBACK form control: a SERVER SQL error (22012) in a callback leaves the client aligned and it IS reused", async () => {
+  const p = guardPoolClients(new pg.Pool(hoopDbPoolOptions(dbUrl, { ...WORKER, HOOPDB_POOL_MAX: "1" })));
+  const c = await p.connect();
+  const pid = await pidOf(c);
+  const err = await new Promise<{ code?: string } | undefined>((resolve) => {
+    (c.query as unknown as (t: string, cb: (e?: Error) => void) => void)("SELECT 1/0", (e) => { c.release(); resolve(e as never); });
+  });
+  expect(err).toMatchObject({ code: "22012" });
+  const n = await p.connect();
+  expect(await pidOf(n)).toBe(pid); // max 1: the same backend came back, not a replacement
+  n.release();
+  await p.end();
+});
+
+test.skipIf(!url)("SUBMITTABLE form (pg.Query, no callback), replies black-holed: the read timeout (seen only by handleError) marks the client and release destroys it", async () => {
+  const p = pool();
+  const c = await p.connect();
+  const stalledPid = await pidOf(c);
+  blackhole = true;
+  // pg installs its own no-op callback around a callback-less submittable when query_timeout is set, so the read
+  // timeout reaches only handleError (no 'error' event for the caller). The guard wraps handleError, so it still marks.
+  const q = new pg.Query("SELECT 1");
+  let seen: unknown;
+  const he = (q as unknown as { handleError: (e: unknown, c: unknown) => void }).handleError;
+  (q as unknown as { handleError: unknown }).handleError = function (this: unknown, e: unknown, con: unknown) { seen = e; return he.call(this, e, con); };
+  c.query(q as never);
+  await new Promise((r) => setTimeout(r, 3_000)); // past the 2 s client deadline
+  expect(String(seen)).toMatch(/timeout/i);
+  blackhole = false;
+  c.release();
+  await new Promise((r) => setTimeout(r, 50));
+  for (let i = 0; i < 3; i++) { const n = await p.connect(); expect(await pidOf(n)).not.toBe(stalledPid); n.release(); }
+  await p.end();
+});
+
 test.skipIf(!url)("inTransaction with a stalled statement: bounded exit, ROLLBACK attempted, client destroyed, a later transaction commits", async () => {
   const p = pool(); const db = { pool: p };
   blackhole = false;

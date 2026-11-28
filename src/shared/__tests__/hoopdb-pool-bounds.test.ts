@@ -6,7 +6,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createServer, type Server, type Socket } from "node:net";
 import pg from "pg";
-import { hoopDbPoolBounds, hoopDbPoolOptions } from "../db.ts";
+import { guardPoolClients, hoopDbPoolBounds, hoopDbPoolOptions, isSqlError } from "../db.ts";
 
 describe("hoopDbPoolBounds / hoopDbPoolOptions", () => {
   test("defaults: 1800 s max lifetime and keepalive on (30 s); connect/acquire and query timeouts OFF (opt-in per service)", () => {
@@ -64,4 +64,39 @@ describe("a peer that accepts the connection and then never answers", () => {
     await q;
     await pool.end().catch(() => undefined);
   });
+});
+
+describe("isSqlError / guard error classification (review: EPIPE is five letters too)", () => {
+  const sock = (code: string) => Object.assign(new Error("write " + code), { code });
+  test("Node socket codes that look like a SQLSTATE are NOT SQL errors; a server DatabaseError is", () => {
+    for (const code of ["EPIPE", "EBADF", "ENXIO"]) expect(isSqlError(sock(code))).toBe(false);
+    expect(isSqlError({ code: "57014" })).toBe(false); // a plain object with a code is not a server error
+    expect(isSqlError(Object.assign(new pg.DatabaseError("canceling statement", 1, "error"), { code: "57014" }))).toBe(true);
+  });
+  const fakePool = (fail: unknown) => {
+    const released: unknown[] = [];
+    const client = {
+      query: (_t: unknown, a?: unknown, b?: unknown) => {
+        const cb = typeof a === "function" ? a : typeof b === "function" ? b : undefined;
+        if (cb) { queueMicrotask(() => (cb as (e: unknown) => void)(fail)); return undefined; }
+        return Promise.reject(fail);
+      },
+      release: (e?: unknown) => { released.push(e); },
+    };
+    const pool = { connect: async () => { client.release = (e?: unknown) => { released.push(e); }; return client; } };
+    return { pool: guardPoolClients(pool as never), released };
+  };
+  for (const form of ["promise", "callback"] as const) {
+    test(`${form}: EPIPE marks the client suspect, so release destroys it; a DatabaseError does not`, async () => {
+      for (const [fail, destroyed] of [[sock("EPIPE"), true], [Object.assign(new pg.DatabaseError("x", 1, "error"), { code: "22012" }), false]] as const) {
+        const f = fakePool(fail);
+        const c = await f.pool.connect();
+        if (form === "promise") await c.query("SELECT 1").catch(() => undefined);
+        else await new Promise<void>((r) => (c.query as unknown as (t: string, cb: () => void) => void)("SELECT 1", () => { c.release(); r(); }));
+        if (form === "promise") c.release();
+        expect(f.released.length).toBe(1);
+        expect(f.released[0] instanceof Error).toBe(destroyed);
+      }
+    });
+  }
 });

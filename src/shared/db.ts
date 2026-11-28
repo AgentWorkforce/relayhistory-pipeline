@@ -115,8 +115,12 @@ export function hoopDbPoolOptions(url: string, env: NodeJS.ProcessEnv = process.
   };
 }
 
-/** A server SQL error carries a 5-character SQLSTATE; anything else (timeout, socket) leaves the connection suspect. */
-const isSqlError = (err: unknown) => typeof (err as { code?: unknown })?.code === "string" && /^[0-9A-Z]{5}$/.test((err as { code: string }).code);
+/**
+ * A server SQL error is a pg.DatabaseError (an ErrorResponse from the server, connection still aligned). A
+ * five-letter code alone is not enough: Node socket codes such as EPIPE, EBADF and ENXIO match a SQLSTATE
+ * pattern too. Anything else (client read timeout, socket failure) leaves the connection suspect.
+ */
+export const isSqlError = (err: unknown) => err instanceof pg.DatabaseError && typeof err.code === "string" && err.code.length === 5;
 
 /**
  * Wraps pool.connect so a checked-out client whose query failed with a non-SQL error (a client-side
@@ -125,18 +129,35 @@ const isSqlError = (err: unknown) => typeof (err as { code?: unknown })?.code ==
  */
 export function guardPoolClients(pool: pg.Pool): pg.Pool {
   const state = new WeakMap<pg.PoolClient, { suspect: boolean }>();
+  const submitted = new WeakSet<object>();
   type Cb = (err: Error | undefined, c?: pg.PoolClient, done?: (e?: unknown) => void) => void;
   const connect = pool.connect.bind(pool) as (cb?: Cb) => Promise<pg.PoolClient> | void;
-  /** Once per client: note any non-SQL query failure. */
+  /** Once per client: note any non-SQL query failure, in every query form (promise, callback, config.callback, submittable). */
   const watch = (client: pg.PoolClient) => {
     if (state.has(client)) return state.get(client)!;
     const s = { suspect: false };
     state.set(client, s);
     const query = client.query.bind(client) as (...a: unknown[]) => unknown;
-    (client as unknown as { query: (...a: unknown[]) => unknown }).query = (...args: unknown[]) => {
-      const out = query(...args) as Promise<unknown> | undefined;
-      if (out && typeof (out as Promise<unknown>).catch === "function")
-        void (out as Promise<unknown>).catch((err) => { if (!isSqlError(err)) s.suspect = true; });
+    const mark = (err: unknown) => { if (err && !isSqlError(err)) s.suspect = true; };
+    // Marked BEFORE the caller's callback runs, so a release() inside the callback already sees it.
+    type QCb = (err: unknown, res?: unknown) => unknown;
+    const wrapCb = (cb: QCb): QCb => (err, res) => { mark(err); return cb(err, res); };
+    (client as unknown as { query: (...a: unknown[]) => unknown }).query = (config: unknown, values?: unknown, callback?: unknown) => {
+      const c = config as { submit?: unknown; handleError?: unknown; callback?: unknown } | null;
+      if (c && typeof c.submit === "function") {
+        // Submittable (pg.Query, pg-cursor, pg-query-stream): every error, the read timeout included, reaches handleError.
+        const he = c.handleError;
+        if (typeof he === "function" && !submitted.has(c)) {
+          submitted.add(c);
+          c.handleError = function (this: unknown, err: unknown, ...rest: unknown[]) { mark(err); return (he as (...a: unknown[]) => unknown).call(this, err, ...rest); };
+        }
+        return query(config, values, callback);
+      }
+      if (typeof values === "function") return query(config, wrapCb(values as QCb));
+      if (typeof callback === "function") return query(config, values, wrapCb(callback as QCb));
+      if (c && typeof c === "object" && typeof c.callback === "function") return query({ ...c, callback: wrapCb(c.callback as QCb) }, values);
+      const out = query(config, values, callback) as Promise<unknown> | undefined;
+      if (out && typeof out.catch === "function") void out.catch(mark);
       return out;
     };
     return s;
