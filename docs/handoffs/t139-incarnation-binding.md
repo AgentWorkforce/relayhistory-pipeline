@@ -900,3 +900,9 @@ An op whose response was lost (timeout, reset or crash) stays UNRESOLVED permane
   A session with any unresolved op stays at `verifying` indefinitely. Its physical-deletion claim is EXCLUDED, reported per
   session with the op ids, and never timed out into success.
 - Cryptographic erasure and its latency remain unverified (5.10, 5.11, 5.13).
+
+### 5.15 History's 5.10 verdict: scoped PASS on the recovery criterion, HOLD on completion and worst-case latency
+This is consistent with the 5.11 exclusion. Two further evidence requirements are recorded for the excluded proposal:
+- Copies are tracked through their LAST RECOVERABLE DESCENDANT: a clone of a clone, an export taken from a restore, and a
+  snapshot of a replica.
+- All alternate wraps and KEK replicas are tracked, as are recovery-only live sessions and paused plaintext holders (5.13).
