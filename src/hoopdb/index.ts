@@ -287,6 +287,9 @@ function sessionIndex(deps:IndexDeps,authorized:boolean,managedSearch?:ManagedSe
         deleted_at: null,
         // Read by the T139 prototype upsert's predicate only (jsonb_populate_recordset ignores it): a NEWER incarnation.
         ...(verified ? { reincarnation_verified: true } : {}),
+        // Same incarnation (authority ok, not newer): an equal-revision replacement may refresh a live row (prototype
+        // predicate); the commit-time HEAD below rolls it back unless this object is still the live one.
+        ...(verify && !verified ? { refresh_verified: true } : {}),
       };
       if (opts.rekeyFrom) {
         // The move's delete, in this upsert's transaction; the new row keeps the older first-seen.
