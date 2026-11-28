@@ -204,9 +204,11 @@ must cite evidence ids that the scorer checks.
     without a current count is not. `artifacts` collects every session the collection holds (located, or
     analysed straight from the directory) and collects again any whose count is missing or was made under
     an older rule or another window, so a collection from before the count recovers by re-running it.
-    `analyse` decides the same membership first, on both entry paths, from that count or the session's
-    canonical events (no model): a session outside the window is never sent to the model and never
-    takes a `--max` slot. Without `--from-locate`, `analyse` selects only sessions whose directory git
+    `analyse` decides the same membership first, on both entry paths, on the one canonical snapshot it
+    reads for the session, and analyses exactly that snapshot (the analysis is served nothing else, and
+    the live harness must be the checked one): a session outside the window is never sent to the model
+    and never takes a `--max` slot, and no saved count or second read stands in for what the model
+    receives. A snapshot that cannot be read is a failure (nonzero exit) and is retried on the next run. Without `--from-locate`, `analyse` selects only sessions whose directory git
     remote is exactly a scoped owner/name; a session with no remote is selected only through the
     collection's own attribution. Artifacts rows name their session and must match the row they join.
     A log's torn final fragment is truncated away by the next append; a malformed complete line is

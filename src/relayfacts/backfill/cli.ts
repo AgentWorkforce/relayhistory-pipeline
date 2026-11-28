@@ -33,6 +33,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { parseArgs } from "node:util";
 import { normalizeRepo } from "../features/extract.ts";
 import { requireUtc, utc } from "../features/types.ts";
+import type { CanonicalScopeRows } from "../../session-analysis/evidence.ts";
 import { CORPUS_FORMAT, parseForge, sha256Hex } from "../bench/corpus.ts";
 import { PrivateDir, readPrivateFile } from "../out-path.ts";
 import { errorCode, printable, UsageError } from "../errors.ts";
@@ -191,53 +192,53 @@ export async function analyseCandidates(out: PrivateDir, scope: BoundScope, from
 }
 
 type AnalyseSource = {
-  canonical(harness: string, sessionId: string): Promise<Array<{ table: string; row: Record<string, unknown> }>>;
-  analyze(harness: string, sessionId: string, options: { assumeNoLegacyTurns: boolean; requestId: string }): Promise<{ snapshot: unknown; inputTokens: number; outputTokens: number }>;
+  snapshot(harness: string, sessionId: string): Promise<CanonicalScopeRows>;
+  analyze(harness: string, sessionId: string, options: { assumeNoLegacyTurns: boolean; requestId: string }, pinned: CanonicalScopeRows): Promise<{ snapshot: unknown; inputTokens: number; outputTokens: number }>;
 };
 
-/**
- * Why a candidate is not in the window, or null when one of its root events is: from its artifacts row's current
- * count, else from its canonical events (no model), whose artifacts row (build evidence and count) is then written so
- * `artifacts` and `seal` read the same count. A canonical read that fails is not in the window (`canonical_unreadable`).
- */
-async function windowGate(out: PrivateDir, scope: BoundScope, source: AnalyseSource, row: DirectoryRow): Promise<string | null> {
-  const arts = out.child("artifacts"), f = fileName(row);
-  if (arts.has(f)) {
-    const a = JSON.parse(arts.read(f));
-    if (a.scope === scope.id && a.harness === row.harness && a.sessionId === row.sessionId && hasRootEvents(a, scope.since, scope.until)) return outsideWindow(a.rootEvents, scope.since, scope.until);
-  }
-  let rows;
-  try { rows = await source.canonical(row.harness, row.sessionId); } catch (error) {
-    out.append("artifacts-errors.jsonl", `${JSON.stringify({ harness: row.harness, sessionId: row.sessionId, code: errorCode(error) })}\n`);
-    return "canonical_unreadable";
-  }
-  const rootEvents = rootEventCount(rows, row.sessionId, scope.since, scope.until);
-  arts.write(f, JSON.stringify({ scope: scope.id, harness: row.harness, sessionId: row.sessionId, artifacts: extractArtifacts(rows, normalizeRepo(row.gitRepo)), rootEvents }));
-  return outsideWindow(rootEvents, scope.since, scope.until);
+/** `--concurrency`: a positive integer, refused before any work. */
+export function concurrencyOf(raw: string | undefined, fallback: number): number {
+  if (raw === undefined) return fallback;
+  const n = Number(raw);
+  if (!/^[0-9]+$/u.test(raw) || !Number.isSafeInteger(n) || n < 1) throw new UsageError("--concurrency must be a positive integer");
+  return n;
 }
 
 /**
- * Analyse candidates in order: window membership is decided first, from the root session's own canonical events
- * (windowGate), so a session outside the window never reaches the model and never takes a `--max` slot; the first
- * `max` sessions inside it that are not yet analysed are sent, `concurrency` at a time.
+ * Analyse candidates in order. Each pending candidate's canonical snapshot is read once; window membership is decided
+ * on that snapshot's root events (rootEventCount, recorded in its artifacts row for seal), and only that same snapshot
+ * is analysed (BackfillSource.analyze with it pinned): no cached count and no second read can stand in for what the
+ * model receives. A session outside the window never reaches the model and never takes a `--max` slot. A snapshot that
+ * cannot be read is a failure (errors.jsonl, nonzero exit) and stays pending, so a rerun retries it.
  */
 export async function runAnalyse(out: PrivateDir, scope: BoundScope, source: AnalyseSource, candidates: readonly DirectoryRow[], opts: { max?: number; concurrency: number }) {
-  const dir = out.child("sessions");
+  if (!Number.isSafeInteger(opts.concurrency) || opts.concurrency < 1) throw new UsageError("--concurrency must be a positive integer");
+  if (opts.max !== undefined && (!Number.isSafeInteger(opts.max) || opts.max < 1)) throw new UsageError("--max must be a positive integer");
+  const dir = out.child("sessions"), arts = out.child("artifacts");
   const res = { done: 0, failed: 0, tokensIn: 0, tokensOut: 0, outsideWindow: {} as Record<string, number> };
   const pending = candidates.filter((r) => !dir.has(fileName(r)));
-  const todo: DirectoryRow[] = [];
   const cap = opts.max ?? Infinity;
-  for (let i = 0; i < pending.length && todo.length < cap; i += opts.concurrency) {
-    const batch = pending.slice(i, i + opts.concurrency);
-    const why = await Promise.all(batch.map((r) => windowGate(out, scope, source, r)));
-    batch.forEach((r, k) => { const w = why[k]; if (w) res.outsideWindow[w] = (res.outsideWindow[w] ?? 0) + 1; else if (todo.length < cap) todo.push(r); });
-  }
-  console.log(JSON.stringify({ event: "start", matched: candidates.length, todo: todo.length, outsideWindow: res.outsideWindow }));
-  await pool(todo, opts.concurrency, async (row) => {
+  let slots = 0;
+  console.log(JSON.stringify({ event: "start", matched: candidates.length, pending: pending.length }));
+  await pool(pending, opts.concurrency, async (row) => {
+    if (slots >= cap) return;
+    let snap: CanonicalScopeRows;
+    try { snap = await source.snapshot(row.harness, row.sessionId); } catch (error) {
+      res.failed++;
+      out.append("errors.jsonl", `${JSON.stringify({ harness: row.harness, sessionId: row.sessionId, code: errorCode(error), stage: "snapshot" })}\n`);
+      return;
+    }
+    const rootEvents = rootEventCount(snap.rows, row.sessionId, scope.since, scope.until);
+    arts.write(fileName(row), JSON.stringify({ scope: scope.id, harness: row.harness, sessionId: row.sessionId, artifacts: extractArtifacts(snap.rows, normalizeRepo(row.gitRepo)), rootEvents }));
+    const why = outsideWindow(rootEvents, scope.since, scope.until);
+    if (why) { res.outsideWindow[why] = (res.outsideWindow[why] ?? 0) + 1; return; }
+    // The slot is taken synchronously, after membership and before the model call.
+    if (slots >= cap) return;
+    slots++;
     const requestId = randomUUID();
     for (const assumeNoLegacyTurns of [false, true]) {
       try {
-        const r = await source.analyze(row.harness, row.sessionId, { assumeNoLegacyTurns, requestId });
+        const r = await source.analyze(row.harness, row.sessionId, { assumeNoLegacyTurns, requestId }, snap);
         res.tokensIn += r.inputTokens; res.tokensOut += r.outputTokens;
         dir.write(fileName(row), JSON.stringify({
           scope: scope.id, source: row.harness, sessionId: row.sessionId,
@@ -278,6 +279,8 @@ export async function main(argv: string[]): Promise<number> {
   } });
   const minEvents = Number(values["min-events"] ?? DEFAULT_MIN_EVENTS);
   if (!Number.isInteger(minEvents) || minEvents < 0) throw new UsageError("--min-events must be a whole number");
+  // Refused before any read, write or model call.
+  if (values.concurrency !== undefined) concurrencyOf(values.concurrency, 1);
   const repos = (values.repo ?? "").split(",").map((r) => r.trim().toLowerCase()).filter(Boolean);
   if (!repos.length) throw new UsageError("--repo is required");
   if (!values.since || !values.until) throw new UsageError("--since and --until are required");
@@ -393,7 +396,7 @@ export async function main(argv: string[]): Promise<number> {
       console.log(JSON.stringify({ event: "start", candidates: rows.length, todo: todo.length }));
       const tally: Record<string, number> = {};
       let consecutiveFaults = 0;
-      await pool(todo, Number(values.concurrency ?? 8), async (row) => {
+      await pool(todo, concurrencyOf(values.concurrency, 8), async (row) => {
         let line: Record<string, unknown>;
         try {
           const a = attributeRepo(await source.canonical(row.harness, row.sessionId));
@@ -437,7 +440,7 @@ export async function main(argv: string[]): Promise<number> {
       const todo = all.filter((r) => { const f = fileName(r); return !dir.has(f) || !hasRootEvents(JSON.parse(dir.read(f)), scope.since, scope.until); });
       let done = 0, refused = 0, consecutiveFaults = 0;
       console.log(JSON.stringify({ event: "start", todo: todo.length, targets: all.length, excluded: listed.excluded }));
-      await pool(todo, Number(values.concurrency ?? 8), async (r) => {
+      await pool(todo, concurrencyOf(values.concurrency, 8), async (r) => {
         try {
           const rows = await source.canonical(r.harness, r.sessionId);
           const a = extractArtifacts(rows, r.repo);
@@ -452,19 +455,21 @@ export async function main(argv: string[]): Promise<number> {
         }
       });
       console.log(JSON.stringify({ event: "done", harvested: done, refused }));
-      return 0;
+      // A refused session has no current count, so seal would exclude it: fail, and a rerun collects it again.
+      return refused ? 3 : 0;
     } finally {
       await source.close();
     }
   }
 
   if (command === "analyse") {
+    const concurrency = concurrencyOf(values.concurrency, 4);
     const out = PrivateDir.open(values.out);
     const source = backfillSource(process.env);
     try {
       const scope = bind(out, source.cfg);
       const rows = await analyseCandidates(out, scope, !!values["from-locate"], () => directoryRows(source.run, source.cfg, scope.since));
-      const r = await runAnalyse(out, scope, source, rows, { max: values.max ? Number(values.max) : undefined, concurrency: Number(values.concurrency ?? 4) });
+      const r = await runAnalyse(out, scope, source, rows, { max: values.max ? Number(values.max) : undefined, concurrency });
       console.log(JSON.stringify({ event: "done", analysed: r.done, failed: r.failed, outsideWindow: r.outsideWindow, inputTokens: r.tokensIn, outputTokens: r.tokensOut }));
       return r.failed ? 3 : 0;
     } finally {

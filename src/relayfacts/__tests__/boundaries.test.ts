@@ -1025,33 +1025,102 @@ describe("round-5 controls", () => {
     expect(hasRootEvents({ rootEvents: count(ev("2026-11-10T00:00:00Z")) }, since, until)).toBe(true);
   });
 
-  test("analyse decides window membership before --max and before any model call, on both entry paths", async () => {
-    const { analyseCandidates, runAnalyse } = await import("../backfill/cli.ts");
+  describe("analyse: membership is decided on the exact snapshot the model receives", () => {
     const since = "2026-11-01T00:00:00.000Z", until = "2026-12-01T00:00:00.000Z";
-    // Directory order is by created_at: the December-only session first, then a December re-upload whose root holds a
-    // November event (its directory times both moved into December).
     const dirRow = (sessionId: string, at: string) => ({ harness: "claude", sessionId, createdAt: at, lastActivityAt: at, projectId: null,
       gitRepo: "https://github.com/example/widgets", gitBranch: null, taskTitle: null, parentSessionIds: [], userIds: [], eventCount: 2 });
-    const directory = [dirRow("dec-only", "2026-12-02T00:00:00.000Z"), dirRow("reupload", "2026-12-03T00:00:00.000Z")];
-    const events: Record<string, string[]> = { "dec-only": ["2026-12-02T00:00:00.000Z"], reupload: ["2026-11-10T00:00:00.000Z", "2026-12-03T00:00:00.000Z"] };
-    for (const fromLocate of [true, false]) {
-      const out = PrivateDir.open(join(tmp, `analyse-gate-${fromLocate}`));
+    const snapOf = (id: string, ...ts: string[]) => ({ exists: true, rows: ts.map((t, i) => ({ table: "convergence_events", row: { event_id: `${id}-${i}`, ts: t, session_id: id } })) });
+    let n = 0;
+    const collection = async (locate: string[] = []) => {
+      const out = PrivateDir.open(join(tmp, `analyse-${n++}`));
       const scope = bindScope(out, { orgId: "o", workspaceId: "w", repos: ["example/widgets"], since, until, deleteBy: "2026-12-20T00:00:00.000Z" }, new Date("2026-11-27T00:00:00Z"));
-      if (fromLocate) for (const r of directory) out.append("locate.jsonl", `${JSON.stringify({ scope: scope.id, harness: r.harness, sessionId: r.sessionId, status: "ok", repo: "example/widgets", branch: null })}\n`);
-      const analyzed: string[] = [];
-      const source = {
-        canonical: async (_h: string, id: string) => events[id]!.map((ts, i) => ({ table: "convergence_events", row: { event_id: `${id}-${i}`, ts, session_id: id } })),
-        analyze: async (_h: string, id: string) => { analyzed.push(id); return { snapshot: { evidence: { references: [] } }, inputTokens: 1, outputTokens: 1 }; },
-      };
-      const rows = await analyseCandidates(out, scope, fromLocate, async function* () { yield* directory; });
-      expect(rows.map((r) => r.sessionId)).toEqual(["dec-only", "reupload"]);
-      const res = await runAnalyse(out, scope, source, rows, { max: 1, concurrency: 1 });
-      // Zero provider calls for the December-only session; the re-upload with its November root event takes the slot.
-      expect(analyzed).toEqual(["reupload"]);
-      expect(res).toMatchObject({ done: 1, failed: 0, outsideWindow: { events_outside_window: 1 } });
-      // The count it decided by is the artifacts row seal reads.
-      expect(JSON.parse(out.child("artifacts").read(fileNameOf("claude", "reupload"))).rootEvents).toMatchObject({ inWindow: 1, events: 2 });
-    }
+      for (const id of locate) out.append("locate.jsonl", `${JSON.stringify({ scope: scope.id, harness: "claude", sessionId: id, status: "ok", repo: "example/widgets", branch: null })}\n`);
+      return { out, scope };
+    };
+    // Records every provider call with the snapshot it was given.
+    const fake = (snapshots: (id: string, call: number) => unknown) => {
+      const reads: Record<string, number> = {}, sent: Array<{ id: string; pinned: unknown }> = [];
+      return { reads, sent, source: {
+        snapshot: async (_h: string, id: string) => snapshots(id, (reads[id] = (reads[id] ?? 0) + 1)) as never,
+        analyze: async (_h: string, id: string, _o: unknown, pinned: unknown) => { sent.push({ id, pinned }); return { snapshot: { evidence: { references: [] } }, inputTokens: 1, outputTokens: 1 }; },
+      } };
+    };
+
+    test("--max 1: a December-only session takes no slot and gets no provider call; a re-upload with a November root event takes it (both entry paths)", async () => {
+      const { analyseCandidates, runAnalyse } = await import("../backfill/cli.ts");
+      const directory = [dirRow("dec-only", "2026-12-02T00:00:00.000Z"), dirRow("reupload", "2026-12-03T00:00:00.000Z")];
+      const snaps: Record<string, unknown> = { "dec-only": snapOf("dec-only", "2026-12-02T00:00:00.000Z"), reupload: snapOf("reupload", "2026-11-10T00:00:00.000Z", "2026-12-03T00:00:00.000Z") };
+      for (const fromLocate of [true, false]) {
+        const { out, scope } = await collection(fromLocate ? ["dec-only", "reupload"] : []);
+        const f = fake((id) => snaps[id]);
+        const rows = await analyseCandidates(out, scope, fromLocate, async function* () { yield* directory; });
+        expect(rows.map((r) => r.sessionId)).toEqual(["dec-only", "reupload"]);
+        const res = await runAnalyse(out, scope, f.source, rows, { max: 1, concurrency: 1 });
+        expect(f.sent.map((c) => c.id)).toEqual(["reupload"]);
+        // The provider gets the very snapshot membership was decided on, and seal reads that decision's count.
+        expect(f.sent[0]!.pinned).toBe(snaps.reupload);
+        expect(res).toMatchObject({ done: 1, failed: 0, outsideWindow: { events_outside_window: 1 } });
+        expect(JSON.parse(out.child("artifacts").read(fileNameOf("claude", "reupload"))).rootEvents).toMatchObject({ inWindow: 1, events: 2 });
+      }
+    });
+
+    test("a replacement that loses the November event is never sent: cached count or not", async () => {
+      const { runAnalyse } = await import("../backfill/cli.ts");
+      const { rootEventCount } = await import("../backfill/artifacts.ts");
+      const row = dirRow("s", "2026-12-03T00:00:00.000Z");
+      const before = snapOf("s", "2026-11-10T00:00:00.000Z"), after = snapOf("s", "2026-12-03T00:00:00.000Z");
+      // Cached: an earlier run recorded an in-window count; the session was replaced since. The count is not trusted.
+      const cached = await collection();
+      cached.out.child("artifacts").write(fileNameOf("claude", "s"), JSON.stringify({ scope: cached.scope.id, harness: "claude", sessionId: "s", artifacts: {}, rootEvents: rootEventCount(before.rows, "s", since, until) }));
+      const c = fake(() => after);
+      expect(await runAnalyse(cached.out, cached.scope, c.source, [row], { concurrency: 1 })).toMatchObject({ done: 0, outsideWindow: { events_outside_window: 1 } });
+      expect(c.sent).toEqual([]);
+      // Uncached: the session is replaced right after the read membership was decided on. One read only, and the
+      // provider gets that read (with the November event), never the replacement.
+      const fresh = await collection();
+      const u = fake((_id, call) => (call === 1 ? before : after));
+      await runAnalyse(fresh.out, fresh.scope, u.source, [row], { concurrency: 1 });
+      expect(u.reads).toEqual({ s: 1 });
+      expect(u.sent.map((x) => x.pinned)).toEqual([before]);
+      // And a replacement that is ineligible from the first read is never sent at all.
+      const gone = await collection();
+      const g = fake(() => after);
+      await runAnalyse(gone.out, gone.scope, g.source, [row], { concurrency: 1 });
+      expect(g.sent).toEqual([]);
+    });
+
+    test("the analysis serves only the pinned snapshot, for the checked harness", async () => {
+      const { pinnedEvidence } = await import("../backfill/source.ts");
+      const pinned = snapOf("s", "2026-11-10T00:00:00.000Z") as never;
+      const scope = { orgId: "o", workspaceId: "w", sessionId: "s" } as never;
+      const ev = (live: string[]) => pinnedEvidence({ harnesses: async () => live }, "claude", "s", pinned);
+      expect(await ev(["claude"]).harnesses(scope)).toEqual(["claude"]);
+      expect(await ev(["claude"]).snapshot({ ...(scope as object), source: "claude" } as never)).toBe(pinned);
+      // Another harness, a collision, another identity: refused before any model call.
+      await expect(ev(["codex"]).harnesses(scope)).rejects.toThrow(/not the checked one/);
+      await expect(ev(["claude", "codex"]).harnesses(scope)).rejects.toThrow(/not the checked one/);
+      await expect(ev(["claude"]).snapshot({ ...(scope as object), source: "codex" } as never)).rejects.toThrow(/only the checked snapshot/);
+      await expect(ev(["claude"]).snapshot({ orgId: "o", workspaceId: "w", sessionId: "other", source: "claude" } as never)).rejects.toThrow(/only the checked snapshot/);
+    });
+
+    test("an unreadable snapshot is a failure that stays retryable; invalid concurrency is refused before any work", async () => {
+      const { runAnalyse, main } = await import("../backfill/cli.ts");
+      const { out, scope } = await collection();
+      const row = dirRow("s", "2026-11-10T00:00:00.000Z");
+      const down = { snapshot: async () => { throw new Error("outage"); }, analyze: async () => { throw new Error("never called"); } };
+      const res = await runAnalyse(out, scope, down as never, [row], { concurrency: 1 });
+      // Counted as a failure (the CLI exits nonzero on any failure), with no session row, so a rerun retries it.
+      expect(res).toMatchObject({ done: 0, failed: 1 });
+      expect(out.child("sessions").has(fileNameOf("claude", "s"))).toBe(false);
+      const up = fake(() => snapOf("s", "2026-11-10T00:00:00.000Z"));
+      expect(await runAnalyse(out, scope, up.source, [row], { concurrency: 1 })).toMatchObject({ done: 1, failed: 0 });
+      // Non-positive or non-integral concurrency: refused before any snapshot read.
+      const never = fake(() => { throw new Error("read"); });
+      for (const c of [0, -1, 1.5]) await expect(runAnalyse(out, scope, never.source, [row], { concurrency: c })).rejects.toThrow(/--concurrency/);
+      expect(never.reads).toEqual({});
+      // And by the CLI, before it opens anything or reads its environment.
+      for (const c of ["0", "-1", "1.5", "two"]) await expect(main(["analyse", `--concurrency=${c}`])).rejects.toThrow(/--concurrency must be a positive integer/);
+    });
   });
 
   test("artifacts covers both collection paths: located sessions and sessions analysed straight from the directory", async () => {

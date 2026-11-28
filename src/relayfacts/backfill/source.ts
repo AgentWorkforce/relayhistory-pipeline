@@ -22,7 +22,7 @@ import { postgresTlsOptions } from "../../shared/postgres-tls.ts";
 import { sqlCanonicalPointers } from "../../session-read-api/session-timing-source.ts";
 import { sqlSessionHarnesses } from "../../session-read-api/session-turns-source.ts";
 import { createAnalysisTransport } from "../../session-brief/engine/transport.ts";
-import type { AnalysisEvidenceDeps } from "../../session-analysis/evidence.ts";
+import type { AnalysisEvidenceDeps, CanonicalScopeRows } from "../../session-analysis/evidence.ts";
 import { processSessionAnalysis, type AnalysisJob } from "../../session-analysis/processor.ts";
 import {
   SESSION_ANALYSIS_MODEL_VERSION,
@@ -141,8 +141,14 @@ export async function parentsOf(run: TenantRunner, cfg: BackfillConfig, keys: Re
 export interface BackfillSource {
   run: TenantRunner;
   cfg: BackfillConfig;
-  /** One local analysis of one session; `assumeNoLegacyTurns` analyses a scope without the legacy coverage marker. */
-  analyze(harness: string, sessionId: string, options: { assumeNoLegacyTurns: boolean; requestId: string }): Promise<{ snapshot: SessionAnalysisSnapshot; inputTokens: number; outputTokens: number }>;
+  /**
+   * One local analysis of one session, of exactly `pinned` (a snapshot from `snapshot` for this harness and session,
+   * already checked by the caller): the analysis reads no other copy (pinnedEvidence). `assumeNoLegacyTurns` analyses
+   * a scope without the legacy coverage marker.
+   */
+  analyze(harness: string, sessionId: string, options: { assumeNoLegacyTurns: boolean; requestId: string }, pinned: CanonicalScopeRows): Promise<{ snapshot: SessionAnalysisSnapshot; inputTokens: number; outputTokens: number }>;
+  /** The session's canonical snapshot (no model call). */
+  snapshot(harness: string, sessionId: string): Promise<CanonicalScopeRows>;
   /** The session's canonical rows (no model call). */
   canonical(harness: string, sessionId: string): Promise<Array<{ table: string; row: Record<string, unknown> }>>;
   close(): Promise<void>;
@@ -167,6 +173,25 @@ export function readPool(env: NodeJS.ProcessEnv, max: number): { cfg: BackfillCo
   // An idle client's error (a dropped connection) surfaces on the next query, not as a process crash.
   pool.on("error", () => {});
   return { cfg, pool };
+}
+
+/**
+ * Analysis evidence bound to one checked snapshot: the live harness list must be exactly the checked harness (else the
+ * analysis is refused before any model call), and the only snapshot served is the checked one for that harness and
+ * session; any other identity is refused, never read. So what the model receives is what the caller checked.
+ */
+export function pinnedEvidence(live: Pick<AnalysisEvidenceDeps, "harnesses">, harness: string, sessionId: string, pinned: CanonicalScopeRows): AnalysisEvidenceDeps {
+  return {
+    async harnesses(scope) {
+      const found = [...new Set(await live.harnesses(scope))];
+      if (found.length !== 1 || found[0] !== harness) throw new Error("analysis: the session's live harness is not the checked one");
+      return found;
+    },
+    async snapshot(identity) {
+      if (identity.source !== harness || identity.sessionId !== sessionId) throw new Error("analysis: only the checked snapshot may be analysed");
+      return pinned;
+    },
+  };
 }
 
 export function backfillSource(env: NodeJS.ProcessEnv = process.env): BackfillSource {
@@ -201,7 +226,7 @@ export function backfillSource(env: NodeJS.ProcessEnv = process.env): BackfillSo
   return {
     run,
     cfg,
-    async analyze(harness, sessionId, options) {
+    async analyze(harness, sessionId, options, pinned) {
       const job: AnalysisJob = {
         id: options.requestId,
         orgId: cfg.orgId,
@@ -216,9 +241,12 @@ export function backfillSource(env: NodeJS.ProcessEnv = process.env): BackfillSo
         leaseToken: "local",
         sourceRevision: "local",
       };
-      const out = await processSessionAnalysis(job, { evidence, transport, assumeNoLegacyTurns: options.assumeNoLegacyTurns });
+      const out = await processSessionAnalysis(job, { evidence: pinnedEvidence(evidence, harness, sessionId, pinned), transport, assumeNoLegacyTurns: options.assumeNoLegacyTurns });
       if (out.harness !== harness) throw new Error(`analysis harness ${out.harness} differs from the directory row's ${harness}`);
       return { snapshot: out.result.analysis, inputTokens: out.inputTokens, outputTokens: out.outputTokens };
+    },
+    async snapshot(harness, sessionId) {
+      return canonicalProducerSnapshot(canonicalDeps, { orgId: cfg.orgId, workspaceId: cfg.workspaceId, source: harness, sessionId } as never) as unknown as CanonicalScopeRows;
     },
     async canonical(harness, sessionId) {
       const snap = await canonicalProducerSnapshot(canonicalDeps, { orgId: cfg.orgId, workspaceId: cfg.workspaceId, source: harness, sessionId } as never);
