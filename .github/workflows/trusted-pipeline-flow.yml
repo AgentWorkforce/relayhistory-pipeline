@@ -60,7 +60,7 @@ jobs:
           git config user.name 'Pipeline CI'
           git config user.email 'pipeline-ci@users.noreply.github.com'
           gate="$GITHUB_WORKSPACE/gate/flows"
-          "$gate/node_modules/.bin/flows" run --local-agent "$gate/ci.flow.ts" --input '{"github":true,"e2eTarget":"sandbox","verdict":"full"}'
+          "$gate/node_modules/.bin/flows" run --local-agent "$gate/ci.flow.ts" --input '{"github":true,"e2eTarget":"sandbox"}'
           jq -e --arg head "$CANDIDATE" --arg gate "$GITHUB_SHA" '
             .head == $head and .gate.commit == $gate and .classification.verdict == "full" and
             any(.results[]; .job == "github") and any(.results[]; .job == "e2e") and
