@@ -267,7 +267,6 @@ export function forgeFacts(repo: string, mirror: string, corpusSince: string, un
     copiesOf.set(pid, list);
   }
   for (const list of copiesOf.values()) list.sort(transitionOrder);
-  const landedByPatch = new Map([...copiesOf].map(([pid, list]) => [pid, list[0]!]));
   // Two commits of one integration step that git does not order (neither is the other's ancestor).
   const incomparable = (x: string, y: string) => {
     if (x === y || !stepOf.has(x) || stepOf.get(x) !== stepOf.get(y)) return false;
@@ -360,7 +359,7 @@ export function forgeFacts(repo: string, mirror: string, corpusSince: string, un
   // Branch landing: a branch's work reached the default branch when its tip is an ancestor of it, when any of
   // its own commits has a default-branch copy with the same patch id, or when its combined diff (a squash) does.
   // A patch reached the default branch when its first default-branch copy did (that copy's defaultAt).
-  const mainPatch = landedByPatch;
+  const commitAt = new Map(commits.map((c) => [c.sha, c.at]));
   let docs = "";
   try {
     for (const path of git(mirror, ["ls-tree", "-r", "--name-only", mainRef, "--", "docs"]).split("\n").filter((p) => p.endsWith(".md")))
@@ -387,13 +386,17 @@ export function forgeFacts(repo: string, mirror: string, corpusSince: string, un
     let landedStep: number | undefined = ancestor ? stepOf.get(tip) : undefined;
     let landedBy: string | undefined = ancestor ? tip : undefined;
     const own = git(mirror, ["rev-list", "--max-count=200", `${mainRef}..${ref}`]).split("\n").filter(Boolean);
+    // A default-branch copy lands this branch's work only when it reached the branch at or after the work existed:
+    // an older copy of the same patch (added, reverted, then cherry-picked onto an unmerged branch) is not it.
+    const copyFrom = (pid: string, from: string) => (copiesOf.get(pid) ?? []).find((c) => c.at >= from);
     if (!landedAt) for (const sha of own) {
-      const copy = mainPatch.get(patchOf.get(sha) ?? "");
+      const ownAt = commitAt.get(sha);
+      const copy = ownAt ? copyFrom(patchOf.get(sha) ?? "", ownAt) : undefined;
       if (copy && (!landedAt || transitionOrder(copy, { at: landedAt, ...(landedSeq !== undefined ? { seq: landedSeq } : {}) }) > 0)) { landedAt = copy.at; landedSeq = copy.seq; landedStep = stepOf.get(copy.sha); landedBy = copy.sha; }
     }
     if (!landedAt) {
       const pid = sh(`git -C "$0" diff "$(git -C "$0" merge-base "$2" "$1")" "$1" | git patch-id --stable | cut -d' ' -f1`, mirror, ref, mainRef);
-      const copy = pid ? mainPatch.get(pid) : undefined;
+      const copy = pid ? copyFrom(pid, tipAt) : undefined;
       if (copy) { landedAt = copy.at; landedSeq = copy.seq; landedStep = stepOf.get(copy.sha); landedBy = copy.sha; }
     }
     // Flags the branch introduces: `*_ENABLED` names, and settings the docs give a default, on added lines.

@@ -1337,6 +1337,44 @@ describe("pull request linking", () => {
     expect(result(merged)).toEqual(result(open));
   });
 
+  test("forge end to end: an unmerged branch cherry-picking a patch main added and reverted long ago has not landed", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { forgeFacts } = await import("../backfill/forge.ts");
+    const build = (name: string, restoreOnMain: boolean) => {
+      const repo = join(tmp, name);
+      mkdirSync(repo);
+      const git = (args: string[], date: string) => execFileSync("git", ["-C", repo, ...args], { env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" }, encoding: "utf8" }).trim();
+      const commit = (file: string, date: string) => { writeFileSync(join(repo, file), file); git(["add", file], date); git(["commit", "-q", "-m", file], date); return git(["rev-parse", "HEAD"], date); };
+      git(["init", "-q", "-b", "main"], "2026-09-01T00:00:00Z");
+      commit("base.txt", "2026-09-01T00:00:00Z");
+      const P = commit("retry.txt", "2026-09-02T00:00:00Z"); // main adds the file Sep 2
+      git(["revert", "--no-edit", P], "2026-09-03T00:00:00Z"); // and reverts it Sep 3
+      git(["switch", "-q", "-c", "fix/retry"], "2026-11-05T00:00:00Z");
+      git(["cherry-pick", P], "2026-11-05T00:00:00Z"); // an unmerged branch cherry-picks the same patch Nov 5
+      git(["switch", "-q", "main"], "2026-11-05T00:00:00Z");
+      // Positive control: main itself restores the patch Nov 7, after the branch's work existed.
+      if (restoreOnMain) git(["cherry-pick", P], "2026-11-07T00:00:00Z");
+      return repo;
+    };
+    const ask = { id: "q-t", text: "retry", quotes: [], at: T("05T00:10:00"), session: { source: "claude" as const, sessionId: "t" }, outcomeId: null, evidence: [] };
+    // A November worker with only the branch name.
+    const onT = sess({ sessionId: "t", startedAt: T("05T00:00:00"), endedAt: T("05T01:00:00"), asked: [ask], keys: keys({ branches: ["fix/retry"] }) });
+    const feature = (f: ForgeFacts, cut: string) => { const out = buildFeatures([onT], { asOf: cut, forge: f }); expect(out).toHaveLength(1); return out[0]!; };
+    const stale = build("prlink-old-patch", false), restored = build("prlink-old-patch-restored", true);
+    for (const since of ["2026-09-01T00:00:00Z", "2026-11-01T00:00:00Z"]) {
+      const f = forgeFacts("example/widgets", stale, since, "2026-11-30T00:00:00Z", "main", () => []);
+      // The branch has no effective landing (main still lacks the file), and its worker gets no landing credit.
+      expect(f.branches?.find((b) => b.name === "fix/retry")).toMatchObject({ landed: false, landedAt: null, tipAt: T("05T00:00:00") });
+      expect(feature(f, T("06T00:00:00")).state).toBe("in_progress");
+      expect(feature(f, T("08T00:00:00")).state).toBe("in_progress");
+      // The genuine main restoration lands it Nov 7, at the same cuts and for both starts.
+      const g = forgeFacts("example/widgets", restored, since, "2026-11-30T00:00:00Z", "main", () => []);
+      expect(g.branches?.find((b) => b.name === "fix/retry")).toMatchObject({ landed: true, landedAt: T("07T00:00:00") });
+      expect(feature(g, T("06T00:00:00")).state).toBe("in_progress");
+      expect(feature(g, T("08T00:00:00"))).toMatchObject({ state: "shipped", stateBasis: "forge" });
+    }
+  });
+
   test("forge end to end: a live branch name reused weeks later is not the earlier worker's", async () => {
     const { execFileSync } = await import("node:child_process");
     const { forgeFacts, prsUpdatedSince } = await import("../backfill/forge.ts");
