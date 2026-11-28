@@ -548,3 +548,44 @@ enforcement is OFF per namespace.
 
 **Fixture host:** linuyc (PG17 plus pinned MinIO, via claim-ci-cb3ed2ce) is the identified native host. No window has been
 booked.
+
+### Revision 4: state transitions (pinned; layered-relayhistory accepted the direction at cf875e7e, source-only)
+
+The intent row is `(key_seq, logical key, kind ∈ {write, delete}, object_key, expected_sha256, state, created_at)`, and
+every transition runs under kk (the per-key advisory lock) with a fresh read after the grant.
+
+1. **ALLOCATE** (writer, before any PUT). Insert an `in_flight` intent with a never-reused `object_key` and the
+   `expected_sha256` of the exact bytes it will PUT, then commit. A delete intent has no object.
+2. **PUT** (writer, outside the database). A create-only PUT of `object_key`.
+   - On success, or on `created: false` (the core's collision path), or on retry after an ambiguous outcome: GET
+     `object_key` and VERIFY that its bytes hash to `expected_sha256` before completing. `created: false` alone is never
+     taken as success.
+   - On a definite failure: ABORT (3b).
+3. **COMPLETE / ABORT** (writer or resolver), under kk:
+   a. Complete: `state` goes from in_flight to done ONLY IF the row is still in_flight AND no intent with a HIGHER key_seq
+      is done. A stale completion after a newer write or a TOMBSTONE has completed is REFUSED and becomes `superseded`,
+      so a stale completion can never reverse a delete.
+   b. Abort: `state` goes from in_flight to aborted, by the writer, or by the resolver only after GET `object_key` shows it
+      absent AND the writer's lease has expired. A late PUT of an aborted intent creates an ORPHAN object that no done
+      intent names: never current, never activated.
+4. **TOMBSTONE** (ordinary delete) is a delete intent completed through 3a. It is ordered with writes by key_seq, so a
+   later write's completion supersedes it and an earlier stale write cannot.
+5. **ACTIVATE** (pointer stage), under kk with a fresh read. Upsert into session_index only if the pending row names the
+   object_key of the HIGHEST done write intent, with no done tombstone above it and NO in_flight intent with a higher
+   key_seq (the fresh newer-in-flight check). Otherwise it stays pending and the delivery is retryable.
+
+**Permanent erasure.** An unfenced old PUT can recreate erased bytes in its private orphan key even though it can never be
+republished. Erasure therefore requires an ERASURE DRAIN:
+- set `session_erasure_fences` first;
+- wait until every intent of the session's keys is done, aborted or superseded, with its lease expired;
+- then delete all objects under the session prefix, orphans included;
+- then sweep again for late orphans.
+Until a session's drain completes, its permanent-erase guarantee is EXCLUDED: stated, not assumed.
+
+**Gating.** Per namespace, a single switch covers every AUTHORITATIVE reader (the pointer stage, search source read, read
+API, reconcile legs), every mutator, and the parked and retention sweeps. Until it is on, nothing reads the intent
+authority. The best-effort `manifest.json` copy may lag or regress (it is written after commit, out of order under
+concurrency) and must never be read authoritatively once the namespace is switched.
+
+**Outstanding (none is in this design-only change):** native and backend-specific conformance (create-only on a fresh key
+plus GET-by-key, per adapter); reader coverage; conversion of the legacy relayhistory-cloud Worker; Pipeline's verdict.
