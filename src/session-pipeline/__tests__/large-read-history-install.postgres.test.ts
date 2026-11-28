@@ -74,6 +74,7 @@ async function scope() {
   } finally { c.release(); }
   void shaHex;
   const args = [org, ws, "claude", identity.sessionId];
+  currentOrg = org;
   return { identity, mask, args, anchor: "96bulls/" + org + "/upload-generations/g=12345678-1234-1234-1234-123456789abc/v1/ws=" + ws + "/m=history_scope/h=claude/d=2026/11/01/s=" + identity.sessionId + "/publications/12345678-1234-1234-1234-123456789abc/manifest.json" };
 }
 async function captureBuild(s: Awaited<ReturnType<typeof scope>>) {
@@ -88,8 +89,14 @@ async function captureBuild(s: Awaited<ReturnType<typeof scope>>) {
 const installArgs = (b: any, s: Awaited<ReturnType<typeof scope>>) => ({ generation: gen, buildId: b.buildId, leaseToken: b.leaseToken, maskSha256: s.mask.sha256, recordCount: s.mask.count, derivedAnchorKey: s.anchor, bucket: "lrh-fixture", region: "us-east-1", keyRoot: "96bulls" });
 const capture = async (s: Awaited<ReturnType<typeof scope>>) =>
   (await pool.query("SELECT c->'source' s, (c->>'exists')::boolean ex, (c->>'blocked')::boolean bl, c#>'{snapshot,history}' h FROM sessions.capture_session_replay_pages($1,$2,$3,$4) c", s.args)).rows[0];
-const jobs = async () => (await pool.query("SELECT row_to_json(j)::text r FROM sessions.session_large_read_jobs j")).rows.map((r) => r.r as string);
-const jobRow = async () => (await pool.query("SELECT state, source_epoch::text epoch, source_fingerprint fp, lease_nonce IS NOT NULL leased FROM sessions.session_large_read_jobs")).rows[0];
+// Scoped to the current test's org: earlier tests leave other ready history scopes that the history lane also enqueues.
+let currentOrg = "";
+const jobs = async () => (await pool.query("SELECT row_to_json(j)::text r FROM sessions.session_large_read_jobs j WHERE org_id=$1", [currentOrg])).rows.map((r) => r.r as string);
+const jobRow = async () => {
+  const rows = (await pool.query("SELECT state, source_epoch::text epoch, source_fingerprint fp, lease_nonce IS NOT NULL leased FROM sessions.session_large_read_jobs WHERE org_id=$1", [currentOrg])).rows;
+  if (rows.length > 1) throw Error("more than one job row for the scope");
+  return rows[0];
+};
 const ordinary = async (c: pg.PoolClient | pg.Pool, s: Awaited<ReturnType<typeof scope>>) => (await c.query("SELECT sessions.enqueue_session_large_read($1,$2,$3,$4) r", s.args)).rows[0].r;
 
 describe.skipIf(!url)("ordinary enqueue across a real ingest_history_scope_install (two backends)", () => {
@@ -150,4 +157,75 @@ describe.skipIf(!url)("ordinary enqueue across a real ingest_history_scope_insta
       }
     });
   }
+
+  // The supported history recovery entry point for large reads: sessions.session_history_large_job (026000), actions
+  // 'discover' (scan ready history scopes -> ingest_history_enqueue_graph) and 'claim' (jobs of ready history scopes,
+  // re-validated by session_history_capture). Granted to bulls96_session_ingest; no runtime caller in this repository.
+  const historyJob = async (action: "discover" | "claim") => {
+    const c = await pool.connect();
+    try {
+      const out = await asIngest(c, () => call(c, "session_history_large_job", action === "claim"
+        ? { generation: gen, action, leaseNonce: crypto.randomUUID() } : { generation: gen, action }));
+      // Fixture isolation: discover also enqueues earlier tests' ready history scopes; claim takes one job at a time,
+      // oldest first. Only this test's scope is kept, so each claim is about it.
+      if (action === "discover") await pool.query("DELETE FROM sessions.session_large_read_jobs WHERE org_id<>$1", [currentOrg]);
+      return out;
+    } finally { c.release(); }
+  };
+
+  test("after the install: the history lane reclaims the inert A0 (claim supersedes it; discover re-enqueues the history incarnation; claim runs it)", async () => {
+    await pool.query("DELETE FROM sessions.session_large_read_jobs");
+    const s = await scope();
+    const A0 = (await capture(s)).s;
+    expect(await ordinary(pool, s)).toMatchObject({ enqueued: true, changed: true });
+    const built = await captureBuild(s);
+    const c = await pool.connect();
+    try { await asIngest(c, () => call(c, "ingest_history_scope_install", installArgs(built, s))); } finally { c.release(); }
+    expect(await jobRow()).toMatchObject({ state: "queued", epoch: A0.epoch, fp: A0.fingerprint });
+    // The ordinary lane never takes it (history-live installed scope).
+    expect((await pool.query("SELECT sessions.claim_session_large_read(gen_random_uuid(),120) j")).rows[0].j).toBeNull();
+    expect(await jobRow()).toMatchObject({ state: "queued", epoch: A0.epoch, fp: A0.fingerprint });
+    // History lane claim: the A0 row is re-validated against the history capture and superseded.
+    const firstClaim = await historyJob("claim");
+    expect(await jobRow()).toMatchObject({ state: "superseded", epoch: A0.epoch, fp: A0.fingerprint });
+    // History lane discover: the history incarnation is enqueued over the superseded row.
+    const found = await historyJob("discover");
+    expect(found).toMatchObject({ busy: false });
+    const queued = await jobRow();
+    expect(queued).toMatchObject({ state: "queued", leased: false });
+    expect(queued.fp).not.toBe(A0.fingerprint);
+    // History lane claim now runs it.
+    const second = await historyJob("claim");
+    expect(await jobRow()).toMatchObject({ state: "running", leased: true, fp: queued.fp });
+    expect(second).toBeTruthy();
+    void firstClaim;
+  });
+
+  test("after an invalidation: nothing reclaims A0 until a new install; then the history lane does", async () => {
+    await pool.query("DELETE FROM sessions.session_large_read_jobs");
+    const s = await scope();
+    const A0 = (await capture(s)).s;
+    expect(await ordinary(pool, s)).toMatchObject({ enqueued: true, changed: true });
+    const built1 = await captureBuild(s);
+    let c = await pool.connect();
+    try { await asIngest(c, () => call(c, "ingest_history_scope_install", installArgs(built1, s))); } finally { c.release(); }
+    await pool.query("SELECT sessions.ingest_history_invalidate_scope($1,$2,$3,$4)", s.args);
+    expect((await pool.query("SELECT ready FROM sessions.ingest_history_scope_current WHERE org_id=$1", [s.identity.orgId])).rows[0].ready).toBe(false);
+    // Neither lane takes the A0 row, and history discover enqueues nothing (scope not ready).
+    expect((await pool.query("SELECT sessions.claim_session_large_read(gen_random_uuid(),120) j")).rows[0].j).toBeNull();
+    await historyJob("claim");
+    await historyJob("discover");
+    expect(await jobRow()).toMatchObject({ state: "queued", epoch: A0.epoch, fp: A0.fingerprint }); // still inert
+    expect(await ordinary(pool, s)).toMatchObject({ enqueued: false, reason: "source_unavailable" });
+    // A new install makes the scope ready again; the history lane then supersedes A0 and runs the new incarnation.
+    await pool.query("SELECT pg_sleep(0.01)");
+    const built2 = await captureBuild(s);
+    c = await pool.connect();
+    try { await asIngest(c, () => call(c, "ingest_history_scope_install", installArgs(built2, s))); } finally { c.release(); }
+    await historyJob("claim");
+    expect(await jobRow()).toMatchObject({ state: "superseded", epoch: A0.epoch });
+    await historyJob("discover");
+    await historyJob("claim");
+    expect(await jobRow()).toMatchObject({ state: "running", leased: true });
+  });
 });
