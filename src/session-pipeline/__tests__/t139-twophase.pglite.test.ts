@@ -13,7 +13,7 @@ import { randomUUID } from "node:crypto";
 import { PGlite } from "@electric-sql/pglite";
 import {
   FakeStore, activate, allocateWrite, deliverFifo, deliverStandard, drainStatus, frame, intentState, pointer, putAndComplete,
-  tombstone, verifyAndComplete, write, type Exec,
+  sha256, tombstone, verifyAndComplete, write, type Exec,
 } from "./t139-twophase-harness.ts";
 
 const SQL = readFileSync(join(import.meta.dir, "fixtures/t139-twophase.prototype.sql"), "utf8");
@@ -201,5 +201,35 @@ describe("T139 two-phase logical pointer (PGlite, offline prototype)", () => {
     expect((await db.q("SELECT sessions.t139tp_record_receipt($1,'rejected','{}'::jsonb) s", [w.opId]))[0].s).toBe("already_committed");
     expect((await db.q("SELECT outcome FROM sessions.t139tp_issued_ops WHERE op_id=$1", [w.opId]))[0].outcome).toBe("committed");
     await expect(db.q("SELECT sessions.t139tp_issue_op($1,$2,'put','1 second'::interval)", [randomUUID(), r.intentId])).rejects.toMatchObject({ message: "terminal_intent" });
+  });
+  test("TP9 completion requires a persisted pin AND an issued PUT (Pipeline HOLD at b02006b1): unpinned -> denied_unpinned; pinned but never issued -> denied_unissued; null observed fields -> aborted_mismatch; no pointer in any; a valid write control activates", async () => {
+    const { db, store } = await rig();
+    const cas = async (id: string, seq: number, observed: unknown) =>
+      (await db.q("SELECT sessions.t139tp_complete($1,$2,1,$3,$4::jsonb) r", [id, seq, K, JSON.stringify(observed)]))[0].r as string;
+    const alloc = async () => { const id = randomUUID(); const [{ r }] = await db.q("SELECT sessions.t139tp_allocate($1,$2,$3,'write',1,'60 seconds'::interval) r", [id, S, K]); return { id, seq: Number(r.key_seq) }; };
+    // (a) Pipeline's control: unpinned, no issued op, observed with matching identity but no length or hash
+    const u = await alloc();
+    expect(await cas(u.id, u.seq, { intent_id: u.id, key_seq: u.seq })).toBe("denied_unpinned");
+    expect(await cas(u.id, u.seq, { intent_id: u.id, key_seq: u.seq, length: null, sha256: null })).toBe("denied_unpinned");
+    expect((await intentState(db, u.id)).state).toBe("in_flight");
+    expect(await activate(db, u.id)).toBe("retry_not_done");
+    // (b) pinned, but no PUT was ever issued: refused even with a fully matching observation
+    const p = await alloc();
+    const body = frame(p.id, p.seq, Buffer.from("x"));
+    await db.q("SELECT sessions.t139tp_pin($1,$2,$3)", [p.id, body.length, sha256(body)]);
+    expect(await cas(p.id, p.seq, { intent_id: p.id, key_seq: p.seq, length: body.length, sha256: sha256(body) })).toBe("denied_unissued");
+    expect((await intentState(db, p.id)).state).toBe("in_flight");
+    // (c) pinned and issued, but the observation omits fields: a mismatch (terminal), never done
+    await db.q("SELECT sessions.t139tp_issue_op($1,$2,'put','30 seconds'::interval)", [randomUUID(), p.id]);
+    expect(await cas(p.id, p.seq, { intent_id: p.id, key_seq: p.seq })).toBe("aborted_mismatch");
+    expect(await pointer(db, K)).toBeNull();
+    expect(await db.q("SELECT count(*)::int n FROM sessions.t139tp_intents WHERE state='done'")).toEqual([{ n: 0 }]);
+    // valid-write control: the normal writer path completes and activates
+    const w = await write(db, store, { session: S, key: K, payload: "valid" });
+    expect(w.result).toBe("done");
+    expect(await activate(db, u.id)).toBe("retry_not_done");
+    expect(await activate(db, p.id)).toBe("dropped:aborted");
+    expect(await activate(db, w.intentId)).toBe("activated");
+    expect(await pointer(db, K)).toMatchObject({ intent_id: w.intentId, deleted: false });
   });
 });

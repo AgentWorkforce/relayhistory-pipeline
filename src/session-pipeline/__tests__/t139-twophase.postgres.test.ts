@@ -8,6 +8,7 @@
  *   P3 two completions on one key: the older waits on kk behind the newer, then is refused (superseded).
  *   P4 activation waits on kk behind an UNCOMMITTED newer allocation; after commit it is retryable (the fresh read after the grant); after rollback it activates.
  *   P5 activation waits behind an open tombstone completion; it is then displaced and the pointer is deleted.
+ *   P6 an unpinned, never-issued write cannot complete or activate (Pipeline HOLD at b02006b1); a valid write control activates.
  */
 import { afterAll, afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import pg from "pg";
@@ -120,5 +121,19 @@ describe.skipIf(!url)("T139 two-phase logical pointer (real PostgreSQL, two back
     expect(r.held).toBe("done");
     expect(r.waited).toMatchObject({ ok: true, value: "displaced" });
     expect(await pointer(db, K)).toEqual({ intent_id: t, key_seq: 2, deleted: true });
+  });
+  test("P6 (Pipeline HOLD at b02006b1) on real PostgreSQL: an unpinned, never-issued write with a matching intent_id and key_seq but no length or hash is REFUSED (denied_unpinned), stays non-terminal, never activates and leaves no pointer; a valid write control activates", async () => {
+    const { db, pair, store } = await rig();
+    const id = randomUUID();
+    const seq = Number((await pair.a.query("SELECT sessions.t139tp_allocate($1,$2,$3,'write',1,'60 seconds'::interval) r", [id, S, K])).rows[0].r.key_seq);
+    expect(await one(pair.a, "SELECT sessions.t139tp_complete($1,$2,1,$3,$4::jsonb) r", [id, seq, K, JSON.stringify({ intent_id: id, key_seq: seq })])).toBe("denied_unpinned");
+    expect(await one(pair.b, "SELECT sessions.t139tp_activate($1) r", [id])).toBe("retry_not_done");
+    expect(await intentState(db, id)).toMatchObject({ state: "in_flight" });
+    expect(await pointer(db, K)).toBeNull();
+    expect((await db.q("SELECT count(*)::int n FROM sessions.t139tp_issued_ops")).at(0)).toEqual({ n: 0 });
+    const w = await write(db, store, { session: S, key: K, payload: "valid" });
+    expect(w.result).toBe("done");
+    expect(await one(pair.b, "SELECT sessions.t139tp_activate($1) r", [w.intentId])).toBe("activated");
+    expect(await pointer(db, K)).toEqual({ intent_id: w.intentId, key_seq: 2, deleted: false });
   });
 });

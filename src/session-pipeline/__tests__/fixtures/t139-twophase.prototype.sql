@@ -140,7 +140,8 @@ $$;
 
 -- 5.2 COMPLETION CAS, and 5.3 frame verification (the observed frame is checked against the pinned row HERE, in the
 -- authority, not only by the caller). p_observed = {length, sha256, intent_id, key_seq} from a parsed GET, or NULL for a
--- delete. Returns: done | superseded | denied_terminal:<state> | denied_fenced | aborted_mismatch | denied_identity.
+-- delete. Returns: done | superseded | denied_terminal:<state> | denied_fenced | denied_unpinned | denied_unissued |
+-- aborted_mismatch | denied_identity.
 -- A tombstone's completion moves the pointer to deleted in the SAME transaction (5.12 item 2), never backwards.
 CREATE FUNCTION sessions.t139tp_complete(p_intent uuid, p_seq bigint, p_incarnation bigint, p_key text, p_observed jsonb)
 RETURNS text LANGUAGE plpgsql VOLATILE AS $$
@@ -153,7 +154,14 @@ BEGIN
   IF i.logical_key <> p_key OR i.key_seq <> p_seq OR i.incarnation <> p_incarnation THEN RETURN 'denied_identity'; END IF;
   IF i.state NOT IN ('in_flight', 'unresolved') THEN RETURN 'denied_terminal:' || i.state; END IF;
   IF v_fenced THEN RETURN 'denied_fenced'; END IF;
+  -- A write completes only with a persisted pin AND an issued PUT or COPY (Pipeline HOLD at b02006b1: IS DISTINCT FROM
+  -- accepted NULL against NULL, so an unpinned, never-issued write could complete and activate). The row stays non-terminal.
+  IF i.kind = 'write' AND (i.expected_length IS NULL OR i.expected_sha256 IS NULL) THEN RETURN 'denied_unpinned'; END IF;
+  IF i.kind = 'write' AND NOT EXISTS (SELECT 1 FROM sessions.t139tp_issued_ops o WHERE o.intent_id = i.intent_id AND o.kind IN ('put', 'copy')) THEN
+    RETURN 'denied_unissued';
+  END IF;
   IF i.kind = 'write' AND (p_observed IS NULL
+      OR p_observed->>'length' IS NULL OR p_observed->>'sha256' IS NULL OR p_observed->>'intent_id' IS NULL OR p_observed->>'key_seq' IS NULL
       OR (p_observed->>'length')::bigint IS DISTINCT FROM i.expected_length
       OR p_observed->>'sha256' IS DISTINCT FROM i.expected_sha256
       OR (p_observed->>'intent_id')::uuid IS DISTINCT FROM i.intent_id
