@@ -2432,21 +2432,28 @@ export function createdSessionsFunctions(sql: readonly string[]): Set<string> {
  */
 export function pendingExecuteGrants(pendingSql: readonly string[]): Set<string> {
   const grants = new Set<string>();
-  const statement = /\bgrant\s+execute\s+on\s+function\s+([^;]+?)\s+to\s+([^;]+?)\s*;/g;
+  // Matched on the lexically visible text (case-insensitive, offsets equal to the original), then the target and role
+  // spans are read from the ORIGINAL text at the same offsets: masking blanks quoted identifiers, and the visible text
+  // only decides WHERE a GRANT counts, not how its names are spelled.
+  const statement = /\bgrant\s+execute\s+on\s+function\s+([^;]+?)\s+to\s+([^;]+?)\s*;/dgiu;
   for (const sql of pendingSql) {
     // Lexical context: a GRANT is credited only where the migration runs it, a top-level statement or a statement in a
-    // top-level DO block (the real tree issues 13 of its 232 grants that way). Everything else is masked: a GRANT
-    // written inside a CREATE FUNCTION or PROCEDURE body (runs at call time, if ever) or any other literal or comment
-    // grants nothing. A GRANT inside an EXECUTE string is not parsed (under-credit), as before.
-    const text = grantVisibleText(sql).toLowerCase();
-    for (const m of text.matchAll(statement)) {
-      if (/\bwith\s+grant\s+option\b/.test(m[2]!) || /\bgranted\s+by\b/.test(m[2]!)) continue;
-      const roles = m[2]!.split(",").map((r) => r.trim().replace(/"/g, ""));
+    // top-level DO block of the straight-line form (the real tree issues 13 of its 232 grants that way). Everything
+    // else is masked: a GRANT written inside a CREATE FUNCTION or PROCEDURE body (runs at call time, if ever) or any
+    // other literal or comment grants nothing. A GRANT inside an EXECUTE string is not parsed (under-credit), as before.
+    const visible = grantVisibleText(sql);
+    for (const m of visible.matchAll(statement)) {
+      const [t0, t1] = m.indices![1]!, [r0, r1] = m.indices![2]!;
+      const targets = sql.slice(t0, t1).toLowerCase(), roleText = sql.slice(r0, r1).toLowerCase();
+      if (/\bwith\s+grant\s+option\b/.test(roleText) || /\bgranted\s+by\b/.test(roleText)) continue;
+      const roles = roleText.split(",").map((r) => r.trim().replace(/^"([a-z_][a-z0-9_]*)"$/u, "$1"));
       if (roles.some((r) => !/^[a-z_][a-z0-9_]*$/.test(r))) continue;
-      // Conservative refusal, as createdSessionsFunctions: the target split and normalizeGrantTarget's paren match do
-      // not track quoting, so any quoted identifier or literal in the target list credits nothing (under-credit).
-      if (/["'$]/u.test(m[1]!)) continue;
-      for (const target of splitTopLevel(m[1]!)) {
+      // Conservative refusal: the target split and normalizeGrantTarget's paren match do not track quoting. A quoted
+      // name segment is accepted only as a plain identifier ("sessions"."fn"); any other quote, in particular any quote
+      // in an argument list (a quoted parameter name, a literal), credits nothing for the whole statement.
+      const unquotedNames = targets.replace(/"([a-z_][a-z0-9_$]*)"(?=\s*[.(])/gu, "$1");
+      if (/["'$]/u.test(unquotedNames.replace(/\$(?=[a-z0-9_]*\s*[.(])/gu, "")) || /\([^)]*["'$]/u.test(unquotedNames)) continue;
+      for (const target of splitTopLevel(unquotedNames)) {
         const fn = normalizeGrantTarget(target);
         if (fn) for (const role of roles) grants.add(`${fn} ${role}:EXECUTE`);
       }
