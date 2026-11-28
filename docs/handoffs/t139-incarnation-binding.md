@@ -315,8 +315,15 @@ ordering anchored in the DATABASE, which needs the writer's cooperation.
 
 ### Visibility invariant
 
-An ACTIVE pointer row (sessions.session_index, which every reader uses: the read API liveness, the search snapshot, the
-reconcile legs) never names an object older than the newest write the WRITER has recorded for that key in the database.
+Two properties, kept separate:
+
+- **Activation-time ordering (guaranteed):** at the moment a row is ACTIVATED into sessions.session_index (which every
+  reader uses: the read API liveness, the search snapshot, the reconcile legs), it names the newest write the writer had
+  recorded for that key, with no newer write in flight. A displaced object is never activated.
+- **Continuous freshness (NOT guaranteed):** after activation, a newer write makes the active row one write behind until
+  that write's own pending row is activated. In that interval callers see the previously active object: stale, never
+  displaced and never deleted. Freshness latency is therefore bounded by the newer write's own pickup and activation,
+  plus the reconcile backstop, not by this mechanism.
 
 ### Mechanism
 
