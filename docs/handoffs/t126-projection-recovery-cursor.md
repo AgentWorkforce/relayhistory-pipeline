@@ -99,8 +99,12 @@ Real PG17 two-backend plus both queue paths:
 ## Slot request contents
 
 The table, the namespaces table, two functions, the grants, and the partial expression index.
+- **Cross-namespace denial depends on deployment topology:** it separates namespaces only when each prefix's
+  reconcile runs as a DISTINCT session_user. Deployments where several prefixes share one deployed login get no
+  isolation between those prefixes: they share a trust boundary by construction. The slot request must list which
+  prefixes share the deployed session_user (infra to confirm alongside the role).
 - **Index build locking:** a plain `CREATE INDEX` takes a SHARE lock on session_index, which blocks writes for the build;
-  measured here at 150 ms for 142,800 rows (86,400 live) on local PG17. `CREATE INDEX CONCURRENTLY` cannot run inside the migration
+  measured here at 150 ms for 142,800 rows (86,400 live) on local PG17. That is a SYNTHETIC figure and does not establish the production lock duration, which scales with the real table size and concurrent load. `CREATE INDEX CONCURRENTLY` cannot run inside the migration
   transaction, so its use depends on how the runner handles non-transactional statements. That is Pipeline's call.
 - **Rollback:** drop the functions, then the tables, then the index. Nothing else depends on them; the leg-3 code falls
   back to the best-effort dec72e1d mode when the functions are absent (a feature probe, like Reader v2).
