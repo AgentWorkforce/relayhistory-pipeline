@@ -95,6 +95,7 @@ import { CursorError, decodeBackendCursor, decodeCursor } from "./cursor.ts";
 import { TenantMismatchError, partialSessions, partialSessionsInWorkspace, readBufferedEventPage, readEventPage, type Liveness } from "./page.ts";
 import type { EventQuery } from "./queries.ts";
 import { CanonicalReadError, canonicalReasonCodeFields, type CanonicalIdentity } from "./canonical.ts";
+import { VISIBILITY_REFUSALS } from "./canonical-projection.ts";
 import { classifyPartialCanonical, PARTIAL_CANONICAL_MIN_READ_MS, type PartialCanonicalDeps } from "./partial-canonical-policy.ts";
 import { CANONICAL_CURSOR_PREFIX, canonicalEventPage, type CanonicalEventsDeps } from "./canonical-events.ts";
 import { AnalysisReadError, admitResponse, assembleAnalyses, type AdmitRpc, type ReadRpc } from "../session-analysis/read.ts";
@@ -1175,6 +1176,9 @@ export function createReadApi(deps: ReadApiDeps) {
       // successful one: a fence that committed during the read is the 404, and an outage the terminal
       // 503, never a fallback-eligible refusal (501/409/503 events_canonical_transient).
       if (await fenced()) throw sessionFenced(c, continuing);
+      // W2 closed refusals (canonical.ts CanonicalDeps.visibility), after the fence verdict and before any
+      // classification: none is fallback-eligible, on first and cursor pages alike.
+      if (error instanceof CanonicalReadError && (VISIBILITY_REFUSALS as readonly string[]).includes(error.reason)) throw visibilityRefusal(c, continuing, error.reason);
       if (error instanceof CanonicalReadError && error.status === 400) throw bad("canonical cursor is not valid");
       if (error instanceof HttpError || error instanceof TenantMismatchError) throw error;
       const { class: cls, codes } = classifyPartialCanonical(error);
@@ -1210,6 +1214,19 @@ export function createReadApi(deps: ReadApiDeps) {
   function sessionFenced(c: Context, continuing: boolean): HttpError {
     log({ route: c.req.routePath, reason: "session_fenced", status: 404, kind: continuing ? "cursor_page" : "first_page", correlation_id: c.get("correlationId") });
     return new HttpError(404, "session_fenced", "Session not found", "session_fenced");
+  }
+
+  /**
+   * The W2 visibility refusals on the partial-canonical path. `scope_revoked` (an erased effect) is terminal: 404
+   * `session_revoked`, no content, like `session_fenced`. `scope_not_yet_visible` (pending) and
+   * `visibility_unavailable` (the verdict lookup failed) are 503 `backend_unavailable` with that reason: retry
+   * later, never a fallback to another reader. None is the 501 that sends Cloud to History.
+   */
+  function visibilityRefusal(c: Context, continuing: boolean, reason: string): HttpError {
+    log({ route: c.req.routePath, reason, status: reason === "scope_revoked" ? 404 : 503, kind: continuing ? "cursor_page" : "first_page", correlation_id: c.get("correlationId") });
+    return reason === "scope_revoked"
+      ? new HttpError(404, "session_revoked", "Session not found", "scope_revoked")
+      : new HttpError(503, "backend_unavailable", "read backend unavailable", reason);
   }
 
   /**

@@ -621,6 +621,10 @@ components:
         On the same flagged path, a failed operator-fence lookup answers 503
         `backend_unavailable` with `reason: operator_fence_unavailable` on any
         page (fail closed; not a 501, so do not fall back to another reader).
+        With W2 visibility for an enrolled org on that path, 503
+        `backend_unavailable` with `reason: scope_not_yet_visible` (pending) or
+        `reason: visibility_unavailable` (lookup failed), on any page: retry
+        later, never fall back to another reader.
         That list is not complete.
       headers:
         Retry-After:
@@ -650,7 +654,9 @@ components:
         (restart without a cursor); 404 session_fenced (reason
         `session_fenced`) on that route's partial-canonical path when the
         session is operator-fenced: no content, and do not fall back to another
-        reader; 503 backend_unavailable or
+        reader; 404 session_revoked (reason `scope_revoked`) on the same path
+        when an enrolled org's W2 visibility marks the session's content
+        revoked: terminal, no content, no fallback; 503 backend_unavailable or
         token_store_unavailable (retryable).
       content:
         application/json:

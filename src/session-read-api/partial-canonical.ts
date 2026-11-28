@@ -55,6 +55,7 @@ import { parseDirectoryWorkspaces } from "./config.ts";
 import { sqlOperatorErased, type TenantRunner } from "./liveness.ts";
 import { sqlCanonicalPointers } from "./session-timing-source.ts";
 import { sqlSessionSources } from "./session-sources.ts";
+import type { VisibilityVerdicts } from "./canonical-projection.ts";
 import type { PartialCanonicalDeps } from "./partial-canonical-policy.ts";
 
 export { classifyPartialCanonical, PARTIAL_CANONICAL_MIN_READ_MS, type PartialCanonicalClass, type PartialCanonicalDeps } from "./partial-canonical-policy.ts";
@@ -135,6 +136,13 @@ export interface PartialCanonicalPorts {
   credentials?: () => Promise<{ accessKeyId: string; secretAccessKey: string; sessionToken?: string }>;
   /** Test port: the store builder (default createS3Store). */
   makeStore?: typeof createS3Store;
+  /**
+   * W2 (docs/design/org-bridge-gate.md): the per-chunk visibility verdicts for an enrolled org, passed to
+   * canonicalSnapshot as CanonicalDeps.visibility (checked per manifest before IO and over the whole scope after it).
+   * Absent: ungated, exactly as before. No production authority exists yet, so the Lambda wires none from env;
+   * production integration is held (lander).
+   */
+  visibility?: VisibilityVerdicts;
 }
 
 /** The fallback's deps for the Lambda, or undefined when off. See partialCanonicalConfig for refusals. */
@@ -174,6 +182,7 @@ export function partialCanonicalDeps(env: NodeJS.ProcessEnv, entry: "lambda" | "
     return {
       ...(config.readerMaxRuleset !== undefined ? { readerMaxRuleset: config.readerMaxRuleset } : {}),
       store, provider: "s3", bucket: config.bucket, prefix, pointers, decompress,
+      ...(ports.visibility ? { visibility: ports.visibility } : {}),
     };
   }
   return {
