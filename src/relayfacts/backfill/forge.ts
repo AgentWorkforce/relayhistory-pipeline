@@ -108,6 +108,9 @@ export function forgeFacts(repo: string, mirror: string, since: string, until: s
   const stepOf = new Map<string, number>();
   const fp = git(mirror, ["log", "--first-parent", "--format=%H %P%x09%cI", `--since=${since}`, mainRef]).split("\n").filter(Boolean);
   let seq = 0, step = 0;
+  // First-parent merges of the default branch: their patch is what they brought in (their diff against the first
+  // parent), so a `git revert -m 1` of one and a revert of that revert replay against the merge itself.
+  const fpMerges: string[] = [];
   for (const l of fp.reverse()) {
     const [ids, rawAt] = l.split("\t");
     const [sha, first, ...merged] = ids!.split(" ");
@@ -115,6 +118,7 @@ export function forgeFacts(repo: string, mirror: string, since: string, until: s
     const at = gitTime(rawAt);
     defaultAt.set(sha, at);
     basis.set(sha, "committer");
+    if (merged.length) fpMerges.push(sha);
     if (first && merged.length) for (const m of merged) for (const c of git(mirror, ["rev-list", "--reverse", "--topo-order", `${first}..${m}`]).split("\n").filter(Boolean)) if (!defaultAt.has(c)) { defaultAt.set(c, at); basis.set(c, "merge"); seqOf.set(c, seq++); stepOf.set(c, step); }
     seqOf.set(sha, seq++);
     stepOf.set(sha, step++);
@@ -132,12 +136,41 @@ export function forgeFacts(repo: string, mirror: string, since: string, until: s
     // branch and merged later is dated by the merge), not when it was written.
     if (m && onDefault.has(sha)) revertsNamed.push({ target: m[1]!, by: sha, at: defaultAt.get(sha) ?? at });
   }
+  // Commits from before the window that the window still needs: a listed PR's merge commit and a commit an
+  // in-window revert names. Without them a merge collected only by its PR, or reverted inside the window, has
+  // no history to replay. Only a first-parent commit of the default branch is collected: it reached the branch at
+  // its own committer time (`committer` basis). Any other (a PR into a trunk promoted before the window) has an
+  // undated landing and stays uncollected: unknown, never a guessed time.
+  const collected = new Set(commits.map((c) => c.sha));
+  const resolve = (ref: string) => { const full = sh(`git -C "$0" rev-parse --verify --quiet "$1^{commit}"`, mirror, ref); return FULL_SHA.test(full) ? full : null; };
+  const wanted = new Set<string>();
+  for (const p of listed) { const m = str((p.mergeCommit as { oid?: unknown } | null | undefined)?.oid)?.toLowerCase(); if (m && FULL_SHA.test(m)) wanted.add(m); }
+  for (const r of revertsNamed) { const full = resolve(r.target); if (full) wanted.add(full); }
+  const extra: string[] = [];
+  const pending = [...wanted].filter((sha) => !collected.has(sha));
+  const firstParent = pending.length ? new Set(git(mirror, ["rev-list", "--first-parent", mainRef]).split("\n").filter(Boolean)) : new Set<string>();
+  for (const sha of pending) {
+    if (!firstParent.has(sha)) continue;
+    const rawAt = sh(`git -C "$0" show -s --format=%cI "$1^{commit}"`, mirror, sha);
+    if (!rawAt) continue; // not in the mirror: unknown, never a claimed absence
+    const at = gitTime(rawAt);
+    if (at >= requireUtc(until, "--until")) continue;
+    commits.push({ sha, at, onDefaultBranch: true, defaultAt: defaultAt.get(sha) ?? at, defaultAtBasis: basis.get(sha) ?? "committer" });
+    collected.add(sha);
+    extra.push(sha);
+  }
   // A branch commit the lander re-cut onto the default branch has a different sha but the same patch: map it
   // by `git patch-id --stable`, and date its landing by the default-branch copy. Its own commit time (`at`) is
   // kept: it existed from then, off the default branch, and only `defaultAt` says when it reached it.
   const patchOf = new Map<string, string>();
   const patchIds = execFileSync("sh", ["-c", `git -C "$0" log --all --since="$1" --until="$2" -p --format='commit %H' | git patch-id --stable`, mirror, since, until], { encoding: "utf8", maxBuffer: 512 * 1024 * 1024 });
   for (const line of patchIds.split("\n")) { const [pid, sha] = line.split(" "); if (pid && sha) patchOf.set(sha, pid); }
+  // The pre-window commits, and every default-branch merge by its first-parent diff (git log -p shows a merge no diff).
+  const byFirstParent = [...new Set([...extra, ...fpMerges])];
+  if (byFirstParent.length) {
+    const ids = execFileSync("sh", ["-c", `git -C "$0" log --no-walk=unsorted --stdin --diff-merges=first-parent -p --format='commit %H' | git patch-id --stable`, mirror], { input: byFirstParent.join("\n") + "\n", encoding: "utf8", maxBuffer: 512 * 1024 * 1024 });
+    for (const line of ids.split("\n")) { const [pid, sha] = line.split(" "); if (pid && sha) patchOf.set(sha, pid); }
+  }
   // Every default-branch copy of each patch, oldest first (git log lists newest first).
   const copiesOf = new Map<string, Array<{ sha: string; at: string; seq?: number }>>();
   for (const c of commits) {

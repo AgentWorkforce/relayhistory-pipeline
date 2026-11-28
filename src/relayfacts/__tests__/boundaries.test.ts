@@ -1088,6 +1088,61 @@ describe("pull request linking", () => {
     expect(direct.prs[0]!.landedAt).toBe(T("03T00:00:00"));
   });
 
+  test("forge end to end: a branch-linked PR follows git revert -m 1 of its --no-ff merge and the revert of that revert, from any window start", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { forgeFacts } = await import("../backfill/forge.ts");
+    const repo = join(tmp, "prlink-revert-merge");
+    mkdirSync(repo);
+    const git = (args: string[], date: string) => execFileSync("git", ["-C", repo, ...args], { env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" }, encoding: "utf8" }).trim();
+    const commit = (file: string, date: string) => { writeFileSync(join(repo, file), file); git(["add", file], date); git(["commit", "-q", "-m", file], date); return git(["rev-parse", "HEAD"], date); };
+    const head = (date: string) => git(["rev-parse", "HEAD"], date);
+    git(["init", "-q", "-b", "main"], "2026-11-01T00:00:00Z");
+    commit("base.txt", "2026-11-01T00:00:00Z");
+    git(["switch", "-q", "-c", "fix/r"], "2026-11-02T00:00:00Z");
+    commit("r.txt", "2026-11-02T00:00:00Z");
+    git(["switch", "-q", "main"], "2026-11-03T00:00:00Z");
+    git(["merge", "-q", "--no-ff", "-m", "Merge pull request #51", "fix/r"], "2026-11-03T00:00:00Z");
+    const M = head("2026-11-03T00:00:00Z");
+    // Control: another merged PR, never reverted, and an unrelated direct commit reverted in the same window.
+    git(["switch", "-q", "-c", "fix/s"], "2026-11-03T06:00:00Z");
+    commit("s.txt", "2026-11-03T06:00:00Z");
+    git(["switch", "-q", "main"], "2026-11-03T12:00:00Z");
+    git(["merge", "-q", "--no-ff", "-m", "Merge pull request #52", "fix/s"], "2026-11-03T12:00:00Z");
+    const M2 = head("2026-11-03T12:00:00Z");
+    const U = commit("u.txt", "2026-11-04T00:00:00Z");
+    git(["revert", "--no-edit", "-m", "1", M], "2026-11-05T00:00:00Z");
+    const R = head("2026-11-05T00:00:00Z");
+    git(["revert", "--no-edit", U], "2026-11-06T00:00:00Z");
+    git(["revert", "--no-edit", R], "2026-11-07T00:00:00Z");
+    git(["branch", "-q", "-D", "fix/r", "fix/s"], "2026-11-07T00:00:00Z"); // head branches deleted on merge
+    const listed = [
+      { url: "https://github.com/example/widgets/pull/51", state: "MERGED", createdAt: "2026-11-02T01:00:00Z", updatedAt: "2026-11-07T00:00:00Z", mergedAt: "2026-11-03T00:00:00Z", closedAt: "2026-11-03T00:00:00Z", headRefName: "fix/r", baseRefName: "main", mergeCommit: { oid: M }, headRefOid: null, isCrossRepository: false },
+      { url: "https://github.com/example/widgets/pull/52", state: "MERGED", createdAt: "2026-11-03T07:00:00Z", updatedAt: "2026-11-07T00:00:00Z", mergedAt: "2026-11-03T12:00:00Z", closedAt: "2026-11-03T12:00:00Z", headRefName: "fix/s", baseRefName: "main", mergeCommit: { oid: M2 }, headRefOid: null, isCrossRepository: false },
+    ];
+    const ask = (id: string) => ({ id: `q-${id}`, text: `fix ${id}`, quotes: [], at: T("02T00:10:00"), session: { source: "claude" as const, sessionId: id }, outcomeId: null, evidence: [] });
+    // No session-built commit: each PR links by its same-repository head branch alone.
+    const onR = sess({ sessionId: "r", asked: [ask("r")], keys: keys({ branches: ["fix/r"] }) });
+    const onS = sess({ sessionId: "s2", startedAt: T("03T06:00:00"), endedAt: T("03T07:00:00"), asked: [ask("s2")], keys: keys({ branches: ["fix/s"] }) });
+    const state = (s: SessionFacts, forge: ForgeFacts, cut: string) => { const out = buildFeatures([s], { asOf: cut, forge }); expect(out).toHaveLength(1); return out[0]!.state; };
+    for (const since of ["2026-11-01T00:00:00Z", "2026-11-04T00:00:00Z"]) {
+      const f = forgeFacts("example/widgets", repo, since, "2026-11-30T00:00:00Z", "main", () => listed);
+      expect(f.commits.some((c) => c.sha === M)).toBe(true);
+      // Immediately before, at and after each transition (cuts are strict: a transition at the cut is not yet).
+      const before = (d: string) => new Date(Date.parse(T(`${d}T00:00:00`)) - 1).toISOString();
+      const after = (d: string) => new Date(Date.parse(T(`${d}T00:00:00`)) + 1).toISOString();
+      expect(state(onR, f, before("03"))).toBe("in_progress"); // the merge
+      expect(state(onR, f, T("03T00:00:00"))).toBe("in_progress");
+      expect(state(onR, f, after("03"))).toBe("shipped");
+      expect(state(onR, f, before("05"))).toBe("shipped"); // git revert -m 1 of the merge
+      expect(state(onR, f, T("05T00:00:00"))).toBe("shipped");
+      expect(state(onR, f, after("05"))).toBe("regressed");
+      expect(state(onR, f, before("07"))).toBe("regressed"); // the revert of the revert restores it
+      expect(state(onR, f, T("07T00:00:00"))).toBe("regressed");
+      expect(state(onR, f, after("07"))).toBe("shipped");
+      expect(state(onS, f, T("08T00:00:00"))).toBe("shipped");
+    }
+  });
+
   test("a head branch reused long before the feature is not its PR; a forge without landedAt reads mergedAt", () => {
     const old = { prs: [{ ref: "https://github.com/example/widgets/pull/9", state: "merged" as const, at: "2026-10-01T00:00:00.000Z", mergedAt: "2026-10-02T00:00:00.000Z", branch: "fix/a", headSameRepo: true }], commits: [], flags: [] };
     const onA = sess({ keys: keys({ branches: ["fix/a"] }), built: [{ id: "y", kind: "claim", what: "c", ref: null, at: T("02T00:30:00"), session: { source: "claude", sessionId: "s" }, outcomeId: null, evidence: [] }] });
