@@ -162,17 +162,27 @@ export function forgeFacts(repo: string, mirror: string, since: string, until: s
     prior.push({ target: m[1]!, by: sha, rawAt });
   }
   // Dated only when needed: most reverts in a repository's history are of commits the window never touches.
-  const landedAt = (sha: string, rawAt: string) => {
-    if (firstParent.has(sha)) return gitTime(rawAt);
-    const landing = git(mirror, ["rev-list", "--first-parent", "--ancestry-path", `${sha}..${mainRef}`]).split("\n").filter(Boolean).pop();
-    return landing ? gitTime(git(mirror, ["show", "-s", "--format=%cI", landing]).trim()) : gitTime(rawAt);
+  // `landingOf` records the first-parent commit that integrated each, so its position can be recovered below.
+  const landingOf = new Map<string, string>();
+  const landedAt_ = (sha: string, rawAt: string) => {
+    if (defaultAt.has(sha)) return defaultAt.get(sha)!;
+    if (firstParent.has(sha)) { landingOf.set(sha, sha); return gitTime(rawAt); }
+    // Its descendants on the default branch's first-parent line; the oldest is the merge that integrated it.
+    // (--first-parent with --ancestry-path finds no path from a side-branch commit, so the two are intersected.)
+    let landing: string | undefined, oldest = -1;
+    for (const d of git(mirror, ["rev-list", "--ancestry-path", `${sha}..${mainRef}`]).split("\n")) { const i = fpIndex.get(d); if (i !== undefined && i > oldest) { oldest = i; landing = d; } }
+    if (!landing) return gitTime(rawAt);
+    landingOf.set(sha, landing);
+    return gitTime(git(mirror, ["show", "-s", "--format=%cI", landing]).trim());
   };
   const extra: string[] = [];
   // A collected pre-window commit that is itself a revert names its own target, which is wanted in turn (a
   // restoration inside the window of a revert from before it needs that revert's edge to the original).
   const pending = [...wanted].filter((sha) => !collected.has(sha));
   for (const r of revertsNamed) if (![...collected].some((c) => c.startsWith(r.target))) pending.push(r.target);
-  const firstParent = pending.length || prior.length ? new Set(git(mirror, ["rev-list", "--first-parent", mainRef]).split("\n").filter(Boolean)) : new Set<string>();
+  const firstParentList = git(mirror, ["rev-list", "--first-parent", mainRef]).split("\n").filter(Boolean); // newest first
+  const firstParent = new Set(firstParentList);
+  const fpIndex = new Map(firstParentList.map((s, i) => [s, i]));
   // A prior revert counts once its target is collected or wanted; it is then collected itself (a restoration may
   // name it), and its own prior reverts follow in turn.
   const takePrior = () => {
@@ -180,7 +190,7 @@ export function forgeFacts(repo: string, mirror: string, since: string, until: s
       const r = prior[i]!;
       if (![...collected, ...pending].some((c) => c.startsWith(r.target))) continue;
       prior.splice(i, 1);
-      const at = landedAt(r.by, r.rawAt);
+      const at = landedAt_(r.by, r.rawAt);
       if (at >= until__) continue;
       revertsNamed.push({ target: r.target, by: r.by, at });
       pending.push(r.by);
@@ -196,14 +206,33 @@ export function forgeFacts(repo: string, mirror: string, since: string, until: s
     const at = gitTime(rawAt);
     const fpCommit = firstParent.has(sha);
     if (!fpCommit && sh(`git -C "$0" merge-base --is-ancestor "$1" "$2" && echo yes`, mirror, sha, mainRef) !== "yes") continue;
-    const reached = defaultAt.get(sha) ?? landedAt(sha, rawAt);
+    const reached = landedAt_(sha, rawAt);
     if (at >= until__ || reached >= until__) continue;
     commits.push({ sha, at, onDefaultBranch: true, defaultAt: reached, defaultAtBasis: basis.get(sha) ?? (fpCommit ? "committer" : "merge") });
     collected.add(sha);
     extra.push(sha);
     const m = /This reverts commit ([0-9a-f]{7,40})/u.exec(body.join("\t"));
-    if (m && !revertsNamed.some((r) => r.by === sha)) { revertsNamed.push({ target: m[1]!, by: sha, at: defaultAt.get(sha) ?? at }); pending.push(m[1]!); }
+    // A revert takes effect when it reached the default branch (its integrating merge), never at its own time.
+    if (m && !revertsNamed.some((r) => r.by === sha)) { revertsNamed.push({ target: m[1]!, by: sha, at: reached }); pending.push(m[1]!); }
     if (!pending.length) takePrior();
+  }
+  // Integration positions for what the worklist recovered from before the walk: each pre-window integrating step
+  // (oldest first) takes positions exactly as the walk gives them, ahead of every walked position, so two edges one
+  // merge brought in keep their topological order (a side branch's revert and its restoration in one merge).
+  const preSteps = [...new Set([...landingOf.values()].filter((l) => !seqOf.has(l)))].sort((a, b) => fpIndex.get(b)! - fpIndex.get(a)!);
+  if (preSteps.length) {
+    const preSeq = new Map<string, number>(), preStep = new Map<string, number>();
+    let ps = 0, pst = 0;
+    for (const l of preSteps) {
+      const [, first, ...merged] = git(mirror, ["rev-list", "--parents", "-n", "1", l]).trim().split(" ");
+      if (first) for (const m of merged) for (const c of git(mirror, ["rev-list", "--reverse", "--topo-order", `${first}..${m}`]).split("\n").filter(Boolean)) if (!seqOf.has(c) && !preSeq.has(c)) { preSeq.set(c, ps++); preStep.set(c, pst); }
+      if (!preSeq.has(l)) preSeq.set(l, ps++);
+      preStep.set(l, pst++);
+    }
+    for (const [k, v] of seqOf) seqOf.set(k, v + ps);
+    for (const [k, v] of stepOf) stepOf.set(k, v + pst);
+    for (const [k, v] of preSeq) seqOf.set(k, v);
+    for (const [k, v] of preStep) stepOf.set(k, v);
   }
   // A branch commit the lander re-cut onto the default branch has a different sha but the same patch: map it
   // by `git patch-id --stable`, and date its landing by the default-branch copy. Its own commit time (`at`) is
@@ -334,15 +363,14 @@ export function forgeFacts(repo: string, mirror: string, since: string, until: s
     const rawTip = git(mirror, ["log", "-1", "--format=%cI", ref]).trim();
     if (!rawTip) continue;
     const tipAt = gitTime(rawTip);
-    // A tip from before the window still counts when it landed inside it (an old branch merged later); one that
-    // neither moved nor landed in the window is history the window does not hold.
-    const preWindow = tipAt < requireUtc(since, "--since");
+    // Every live branch is read whatever its tip's age, so a branch's presence never depends on the window's
+    // start or its seal: only a landing time decides a cut, and `deriveState` reads it strictly before the cut.
     const ancestor = sh(`git -C "$0" merge-base --is-ancestor "$1" "$2" && echo yes`, mirror, ref, mainRef) === "yes";
     // An ancestral landing is dated by when the tip first became reachable from the default branch (the merge
-    // that brought it in, or its own time for a fast-forward), never by the tip's commit time. A tip older than
-    // the walk (reachable before `since`) has no known landing time inside the window: its tip time stands.
+    // that brought it in, or its own time for a fast-forward), never by the tip's commit time; a tip the walk did
+    // not reach is dated the same way, by its oldest first-parent descendant.
     const tip = git(mirror, ["rev-parse", "--verify", `${ref}^{commit}`]).trim();
-    let landedAt: string | null = ancestor ? (defaultAt.get(tip) ?? tipAt) : null;
+    let landedAt: string | null = ancestor ? landedAt_(tip, rawTip) : null;
     // The landing's integration position, so a branch landing orders against commit transitions at one instant.
     let landedSeq: number | undefined = ancestor ? seqOf.get(tip) : undefined;
     let landedStep: number | undefined = ancestor ? stepOf.get(tip) : undefined;
@@ -361,7 +389,6 @@ export function forgeFacts(repo: string, mirror: string, since: string, until: s
     const added = sh(`git -C "$0" diff "$(git -C "$0" merge-base "$2" "$1")" "$1" | grep '^+' | grep -oE '[A-Z][A-Z0-9]*(_[A-Z0-9]+)+' | sort -u`, mirror, ref, mainRef);
     const flagsAdded = added.split("\n").filter((f) => f && (f.endsWith("_ENABLED") || known.has(f))).slice(0, 50);
     // The landing commit against the commit transitions of its own step: the same pairwise relation.
-    if (preWindow && !(landedAt && landedAt >= requireUtc(since, "--since"))) continue;
     const landedUnorderedWith = landedBy && landedSeq !== undefined ? [...new Set(positioned.filter((t) => t.seq !== undefined && incomparable(landedBy!, t.by)).map((t) => t.seq!))].sort((a, b) => a - b) : [];
     branches.push({ name, landed: landedAt !== null, landedAt, ...(landedAt !== null && landedUnorderedWith.length ? { landedUnorderedWith } : {}), ...(landedAt !== null && landedSeq !== undefined ? { landedSeq, ...(landedStep !== undefined ? { landedStep } : {}) } : {}), tipAt, ...(flagsAdded.length ? { flagsAdded } : {}), ...(own.length ? { commits: own } : {}) });
   }

@@ -1207,9 +1207,7 @@ describe("pull request linking", () => {
     commit("r.txt", "2026-11-02T00:00:00Z"); // tip Nov 2, kept live
     git(["switch", "-q", "main"], "2026-11-05T00:00:00Z");
     git(["merge", "-q", "--no-ff", "-m", "Merge fix/r", "fix/r"], "2026-11-05T00:00:00Z"); // lands Nov 5
-    // Also an old branch that neither moved nor landed in the window: still not held.
-    git(["switch", "-q", "-c", "old/idle", "main~1"], "2026-11-01T00:00:00Z");
-    git(["switch", "-q", "main"], "2026-11-05T00:00:00Z");
+
     const ask = { id: "q-r", text: "fix r", quotes: [], at: T("02T00:10:00"), session: { source: "claude" as const, sessionId: "r" }, outcomeId: null, evidence: [] };
     // Branch-only session, no PR.
     const onR = sess({ sessionId: "r", asked: [ask], keys: keys({ branches: ["fix/r"] }) });
@@ -1221,8 +1219,73 @@ describe("pull request linking", () => {
       expect(state(f, T("05T00:00:00"))).toBe("in_progress");
       expect(state(f, T("06T00:00:00"))).toBe("shipped");
     }
-    const late = forgeFacts("example/widgets", repo, "2026-11-04T00:00:00Z", "2026-11-30T00:00:00Z", "main", () => []);
-    expect(late.branches?.some((b) => b.name === "old/idle")).toBe(false);
+  });
+
+  test("forge end to end: a live branch's presence and a cut's state never depend on the seal; a later merge changes only later cuts", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { forgeFacts } = await import("../backfill/forge.ts");
+    const repo = join(tmp, "prlink-seal");
+    mkdirSync(repo);
+    const git = (args: string[], date: string) => execFileSync("git", ["-C", repo, ...args], { env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" }, encoding: "utf8" }).trim();
+    const commit = (file: string, date: string) => { writeFileSync(join(repo, file), file); git(["add", file], date); git(["commit", "-q", "-m", file], date); return git(["rev-parse", "HEAD"], date); };
+    git(["init", "-q", "-b", "main"], "2026-11-01T00:00:00Z");
+    commit("base.txt", "2026-11-01T00:00:00Z");
+    git(["switch", "-q", "-c", "fix/r"], "2026-11-02T00:00:00Z");
+    commit("r.txt", "2026-11-02T00:00:00Z"); // tip Nov 2, kept live
+    git(["switch", "-q", "main"], "2026-11-02T00:00:00Z");
+    const ask = { id: "q-r", text: "fix r", quotes: [], at: T("04T00:10:00"), session: { source: "claude" as const, sessionId: "r" }, outcomeId: null, evidence: [] };
+    // A branch-only Nov 4 session, no PR.
+    const onR = sess({ sessionId: "r", startedAt: T("04T00:00:00"), endedAt: T("04T01:00:00"), asked: [ask], keys: keys({ branches: ["fix/r"] }) });
+    const state = (f: ForgeFacts, cut: string) => { const out = buildFeatures([onR], { asOf: cut, forge: f }); expect(out).toHaveLength(1); return out[0]!.state; };
+    const seal = (until: string) => forgeFacts("example/widgets", repo, "2026-11-04T00:00:00Z", until, "main", () => []);
+    const before = state(seal("2026-11-07T00:00:00Z"), T("06T00:00:00"));
+    expect(before).toBe("in_progress");
+    // Append only a Nov 9 merge, then replay the same cut: outside the horizon (until Nov 7) and within it (Nov 30).
+    git(["merge", "-q", "--no-ff", "-m", "Merge fix/r", "fix/r"], "2026-11-09T00:00:00Z");
+    expect(state(seal("2026-11-07T00:00:00Z"), T("06T00:00:00"))).toBe(before);
+    const within = seal("2026-11-30T00:00:00Z");
+    expect(state(within, T("06T00:00:00"))).toBe(before);
+    expect(state(within, T("09T00:00:00"))).toBe("in_progress"); // at the merge
+    expect(state(within, T("10T00:00:00"))).toBe("shipped");
+    // The window's start does not change it either.
+    expect(state(forgeFacts("example/widgets", repo, "2026-11-01T00:00:00Z", "2026-11-30T00:00:00Z", "main", () => []), T("06T00:00:00"))).toBe(before);
+  });
+
+  test("forge end to end: a side branch's revert and restoration integrated by one merge keep that merge's date and order, from any window start", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { forgeFacts, prsUpdatedSince } = await import("../backfill/forge.ts");
+    const repo = join(tmp, "prlink-one-merge");
+    mkdirSync(repo);
+    const git = (args: string[], date: string) => execFileSync("git", ["-C", repo, ...args], { env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" }, encoding: "utf8" }).trim();
+    const commit = (file: string, date: string) => { writeFileSync(join(repo, file), file); git(["add", file], date); git(["commit", "-q", "-m", file], date); return git(["rev-parse", "HEAD"], date); };
+    const head = (date: string) => git(["rev-parse", "HEAD"], date);
+    git(["init", "-q", "-b", "main"], "2026-11-01T00:00:00Z");
+    commit("base.txt", "2026-11-01T00:00:00Z");
+    git(["switch", "-q", "-c", "fix/x"], "2026-11-01T12:00:00Z");
+    commit("x.txt", "2026-11-01T12:00:00Z");
+    git(["switch", "-q", "main"], "2026-11-02T00:00:00Z");
+    git(["merge", "-q", "--no-ff", "-m", "Merge pull request #91", "fix/x"], "2026-11-02T00:00:00Z"); // M lands Nov 2
+    const M = head("2026-11-02T00:00:00Z");
+    git(["switch", "-q", "-c", "side"], "2026-11-03T00:00:00Z");
+    git(["revert", "--no-edit", "-m", "1", M], "2026-11-03T00:00:00Z"); // side branch reverts Nov 3
+    const R = head("2026-11-03T00:00:00Z");
+    git(["revert", "--no-edit", R], "2026-11-04T00:00:00Z"); // and restores Nov 4
+    git(["switch", "-q", "main"], "2026-11-05T00:00:00Z");
+    git(["merge", "-q", "--no-ff", "-m", "Merge side", "side"], "2026-11-05T00:00:00Z"); // both integrate Nov 5
+    git(["branch", "-q", "-D", "fix/x", "side"], "2026-11-05T00:00:00Z");
+    const listed = [{ url: "https://github.com/example/widgets/pull/91", state: "MERGED", createdAt: "2026-11-01T13:00:00Z", updatedAt: "2026-11-02T00:00:00Z", mergedAt: "2026-11-02T00:00:00Z", closedAt: "2026-11-02T00:00:00Z", headRefName: "fix/x", baseRefName: "main", mergeCommit: { oid: M }, headRefOid: null, isCrossRepository: false }];
+    const ask = { id: "q-x", text: "fix x", quotes: [], at: T("01T12:10:00"), session: { source: "claude" as const, sessionId: "x" }, outcomeId: null, evidence: [] };
+    const onX = sess({ sessionId: "x", startedAt: T("01T12:00:00"), endedAt: T("01T13:00:00"), asked: [ask], keys: keys({ branches: ["fix/x"] }) });
+    const state = (f: ForgeFacts, cut: string) => { const out = buildFeatures([onX], { asOf: cut, forge: f }); expect(out).toHaveLength(1); return out[0]!.state; };
+    for (const since of ["2026-11-01T00:00:00Z", "2026-11-06T00:00:00Z"]) for (const until of ["2026-11-07T00:00:00Z", "2026-11-08T00:00:00Z", "2026-11-30T00:00:00Z"]) {
+      const f = forgeFacts("example/widgets", repo, since, until, "main", (_r, from) => prsUpdatedSince(listed, from));
+      // The revert is dated Nov 5 by the merge that integrated it, never Nov 3, whatever the window's start.
+      expect(f.commits.find((c) => c.sha === M)!.transitions?.find((t) => t.kind === "reverted")?.at).toBe(T("05T00:00:00"));
+      expect(state(f, T("04T12:00:00"))).toBe("shipped"); // reverted only on the side branch
+      expect(state(f, T("05T00:00:00"))).toBe("shipped"); // at the merge
+      // After it: the revert and its restoration share the merge's instant, ordered revert first, so shipped.
+      expect(state(f, T("06T00:00:00"))).toBe("shipped");
+    }
   });
 
   test("forge end to end: a live branch name reused weeks later is not the earlier worker's", async () => {
