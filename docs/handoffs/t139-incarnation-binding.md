@@ -879,3 +879,24 @@ evidence requirements that the proposal must meet before it can claim anything:
 - **Recovery exercise:** with an identity that is OTHERWISE AUTHORIZED (live KMS decrypt rights, backup and restore access),
   attempt to recover an erased session from every surviving copy (restore clone, snapshot, PITR, replica, export). It must
   fail under route (A) or route (B) from 5.11. This is run in disposable conformance only, with no live operations.
+
+### 5.14 Correction to 5.12 item 5 (and 5.4): a deadline plus an absent GET does NOT resolve an issued operation
+That rule repeated the 5.9 flaw: a PUT or COPY that was accepted earlier can still commit after the deadline and the
+absent GET. It is replaced as follows.
+
+An `issued_op` is RESOLVED only by one of:
+- **(a) A terminal receipt:** the provider's definitive response to THAT request. A 2xx is followed, for erasure, by a
+  delete whose own terminal receipt is recorded. A definitive non-retryable rejection also counts.
+- **(b) An enforceable fence that rules out late completion:** a store-side mechanism evaluated when the request COMMITS,
+  not when it arrives. No adapter has one yet, so (b) is empty until per-adapter conformance (5.8) shows one exists.
+
+An op whose response was lost (timeout, reset or crash) stays UNRESOLVED permanently. A later GET can only add a
+"present" observation (verify, then delete), never a resolution.
+
+**Consequences:**
+- **5.4 abort:** an `unresolved` intent can still move to `aborted` or `fenced`. That is a logical disposition: the intent
+  is never adopted. But its `issued_op` stays unresolved, so the logical guarantee holds while the physical one does not.
+- **5.6 and 5.12 physical erasure:** `complete` requires every `issued_op` of the session to be resolved under (a) or (b).
+  A session with any unresolved op stays at `verifying` indefinitely. Its physical-deletion claim is EXCLUDED, reported per
+  session with the op ids, and never timed out into success.
+- Cryptographic erasure and its latency remain unverified (5.10, 5.11, 5.13).
