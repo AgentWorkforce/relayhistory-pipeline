@@ -85,7 +85,8 @@ export function parseForge(raw: unknown): ForgeFacts {
     if (p.commits !== undefined && (p.state !== "merged" || !iso(p.mergedAt))) throw new CorpusError("forge.json: only a pr merged at a valid time records commits");
   }
   for (const c of f.commits as Record<string, unknown>[]) {
-    only(c, ["sha", "at", "onDefaultBranch", "defaultAt", "defaultAtBasis", "revertedBy", "revertedAt", "transitions"], "forge.json commit");
+    only(c, ["sha", "at", "onDefaultBranch", "defaultAt", "defaultAtBasis", "revertedBy", "revertedAt", "transitions", "mergedBy"], "forge.json commit");
+    if (c.mergedBy !== undefined && (typeof c.mergedBy !== "string" || !/^[0-9a-f]{40}$/u.test(c.mergedBy))) throw new CorpusError("forge.json: a commit's mergedBy is a full commit id");
     if (c.revertedAt !== undefined && c.revertedAt !== null && !iso(c.revertedAt)) throw new CorpusError("forge.json: bad commit");
     if (c.transitions !== undefined && (!Array.isArray(c.transitions) || c.transitions.length > 200 || c.transitions.some((t: unknown) => {
       const x = t as Record<string, unknown>;

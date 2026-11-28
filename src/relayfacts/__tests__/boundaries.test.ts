@@ -1454,12 +1454,15 @@ describe("pull request linking", () => {
     const ask = { id: "q-two", text: "fix two", quotes: [], at: T("05T00:10:00"), session: { source: "claude" as const, sessionId: "two" }, outcomeId: null, evidence: [] };
     const branchOnly = sess({ sessionId: "two", startedAt: T("04T23:00:00"), endedAt: T("06T01:00:00"), asked: [ask], keys: keys({ branches: ["fix/two"] }) });
     const withTip = sess({ ...branchOnly, built: [{ id: "c", kind: "commit", what: "commit", ref: tip.slice(0, 9), at: T("06T00:00:00"), session: { source: "claude", sessionId: "two" }, outcomeId: null, evidence: [] }] });
+    // The same worker with only the tip's SHA: no branch name, so no branch facts.
+    const tipOnly = sess({ ...withTip, keys: keys({ branches: [] }) });
     const featureOf = (s: SessionFacts, f: ForgeFacts, cut: string) => { const out = buildFeatures([s], { asOf: cut, forge: f }); expect(out).toHaveLength(1); return out[0]!; };
     for (const since of ["2026-11-01T00:00:00Z", "2026-11-08T00:00:00Z"]) {
       const f = forgeFacts("example/widgets", repo, since, "2026-11-30T00:00:00Z", "main", () => []);
       // Both identities: the tip that landed and the merge the reversal names.
       expect(f.branches?.find((b) => b.name === "fix/two")).toMatchObject({ landed: true, landedAt: T("07T00:00:00"), landedBy: tip, landedMerge: M });
-      for (const s of [branchOnly, withTip]) {
+      expect(f.commits.find((c) => c.sha === tip)).toMatchObject({ mergedBy: M });
+      for (const s of [branchOnly, withTip, tipOnly]) {
         expect(featureOf(s, f, T("08T00:00:00"))).toMatchObject({ state: "shipped", stateBasis: "forge" });
         expect(featureOf(s, f, T("09T00:00:00"))).toMatchObject({ state: "shipped", stateBasis: "forge" }); // the exact revert instant
         expect(featureOf(s, f, T("10T00:00:00"))).toMatchObject({ state: "regressed", stateBasis: "forge" });
@@ -1547,6 +1550,14 @@ describe("pull request linking", () => {
     // So does a fork's merged PR holding a commit the session made.
     const committed = sess({ keys: keys({ branches: ["fix/a"] }), built: [{ id: "x", kind: "commit", what: "commit", ref: X.slice(0, 9), at: T("02T00:30:00"), session: { source: "claude", sessionId: "s" }, outcomeId: null, evidence: [] }] });
     expect(deriveState([committed], pr({ headSameRepo: false, mergeCommit: "f".repeat(40), landedAt: T("03T00:00:00"), commits: [X] }), T("10T00:00:00"))).toMatchObject({ state: "shipped", basis: "forge" });
+  });
+
+  test("forge.json: a commit's mergedBy is optional (older files load) and a full id when present", async () => {
+    const { parseForge } = await import("../bench/corpus.ts");
+    const commit = (over: Record<string, unknown>) => ({ prs: [], flags: [], commits: [{ sha: "a".repeat(40), at: "2026-11-01T00:00:00.000Z", onDefaultBranch: true, defaultAt: "2026-11-02T00:00:00.000Z", defaultAtBasis: "merge", ...over }] });
+    expect(parseForge(commit({})).commits[0]!.mergedBy).toBeUndefined();
+    expect(parseForge(commit({ mergedBy: "b".repeat(40) })).commits[0]!.mergedBy).toBe("b".repeat(40));
+    expect(() => parseForge(commit({ mergedBy: "bbbbbbb" }))).toThrow(/mergedBy/u);
   });
 
   test("forge: headSameRepo comes from isCrossRepository and stays absent when gh omits it", async () => {

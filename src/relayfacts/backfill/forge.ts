@@ -125,6 +125,7 @@ export function forgeFacts(repo: string, mirror: string, corpusSince: string, un
   // First-parent merges of the default branch: their patch is what they brought in (their diff against the first
   // parent), so a `git revert -m 1` of one and a revert of that revert replay against the merge itself.
   const fpMerges: string[] = [];
+  const mergeOf = new Map<string, string>();
   for (const l of fp.reverse()) {
     const [ids, rawAt] = l.split("\t");
     const [sha, first, ...merged] = ids!.split(" ");
@@ -133,7 +134,7 @@ export function forgeFacts(repo: string, mirror: string, corpusSince: string, un
     defaultAt.set(sha, at);
     basis.set(sha, "committer");
     if (merged.length && at < requireUtc(until, "--until")) fpMerges.push(sha);
-    if (first && merged.length) for (const m of merged) for (const c of git(mirror, ["rev-list", "--reverse", "--topo-order", `${first}..${m}`]).split("\n").filter(Boolean)) if (!defaultAt.has(c)) { defaultAt.set(c, at); basis.set(c, "merge"); seqOf.set(c, seq++); stepOf.set(c, step); }
+    if (first && merged.length) for (const m of merged) for (const c of git(mirror, ["rev-list", "--reverse", "--topo-order", `${first}..${m}`]).split("\n").filter(Boolean)) if (!defaultAt.has(c)) { defaultAt.set(c, at); basis.set(c, "merge"); mergeOf.set(c, sha); seqOf.set(c, seq++); stepOf.set(c, step); }
     seqOf.set(sha, seq++);
     stepOf.set(sha, step++);
   }
@@ -144,7 +145,7 @@ export function forgeFacts(repo: string, mirror: string, corpusSince: string, un
     const [sha, rawAt, ...body] = line.trim().split("\t");
     if (!sha || !rawAt) continue;
     const at = gitTime(rawAt);
-    commits.push({ sha, at, onDefaultBranch: onDefault.has(sha), ...(defaultAt.has(sha) ? { defaultAt: defaultAt.get(sha)!, defaultAtBasis: basis.get(sha)! } : {}) });
+    commits.push({ sha, at, onDefaultBranch: onDefault.has(sha), ...(defaultAt.has(sha) ? { defaultAt: defaultAt.get(sha)!, defaultAtBasis: basis.get(sha)! } : {}), ...(mergeOf.has(sha) ? { mergedBy: mergeOf.get(sha)! } : {}) });
     const m = /This reverts commit ([0-9a-f]{7,40})/u.exec(body.join("\t"));
     // A revert takes effect when the reverting commit reached the default branch (a revert made on a side
     // branch and merged later is dated by the merge), not when it was written.
@@ -219,7 +220,8 @@ export function forgeFacts(repo: string, mirror: string, corpusSince: string, un
     if (!fpCommit && sh(`git -C "$0" merge-base --is-ancestor "$1" "$2" && echo yes`, mirror, sha, mainRef) !== "yes") continue;
     const reached = landedAt_(sha, rawAt);
     if (at >= until__ || reached >= until__) continue;
-    commits.push({ sha, at, onDefaultBranch: true, defaultAt: reached, defaultAtBasis: basis.get(sha) ?? (fpCommit ? "committer" : "merge") });
+    const via = mergeOf.get(sha) ?? (landingOf.get(sha) !== sha ? landingOf.get(sha) : undefined);
+    commits.push({ sha, at, onDefaultBranch: true, defaultAt: reached, defaultAtBasis: basis.get(sha) ?? (fpCommit ? "committer" : "merge"), ...(via ? { mergedBy: via } : {}) });
     collected.add(sha);
     extra.push(sha);
     const m = /This reverts commit ([0-9a-f]{7,40})/u.exec(body.join("\t"));

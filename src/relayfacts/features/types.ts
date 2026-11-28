@@ -149,6 +149,8 @@ export interface ForgeFacts {
    */
   commits: Array<{
     sha: string; at: string; onDefaultBranch: boolean; defaultAt?: string | null; defaultAtBasis?: "merge" | "patch" | "committer"; revertedBy?: string | null; revertedAt?: string | null;
+    /** The first-parent merge that integrated it (`merge` basis): a `git revert -m 1` of that merge reverts it. Absent in older forge files. */
+    mergedBy?: string;
     /**
      * Its whole effective history on the default branch when there is more than one landing or any revert: each
      * landing of its patch and each revert of a copy, dated by when that commit reached the default branch, oldest

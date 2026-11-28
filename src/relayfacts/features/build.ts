@@ -172,8 +172,10 @@ export function deriveState(sessions: readonly SessionFacts[], forgeIn: ForgeFac
   // Its credited landing commit too: an integrated branch has no commits off the default branch left to name.
   // And the merge that integrated it, for what a revert names. That merge's own unpositioned landing is the branch
   // landing already counted (with its position), so it adds only its recorded history: reverts and restorations.
-  const merged = new Set(branches.flatMap((b) => (b.landedMerge ? [b.landedMerge] : [])));
-  const branchShas = new Set(branches.flatMap((b) => [...(b.commits ?? []), ...(b.landedBy ? [b.landedBy] : []), ...(b.landedMerge ? [b.landedMerge] : [])]));
+  // A commit's own integrating merge (`mergedBy`) is the same identity for direct commit attribution.
+  const merged = new Set([...branches.flatMap((b) => (b.landedMerge ? [b.landedMerge] : [])),
+    ...forge.commits.filter((c) => c.mergedBy && (commits.includes(c) || branches.some((b) => b.landedBy === c.sha || (b.commits ?? []).includes(c.sha)))).map((c) => c.mergedBy!)]);
+  const branchShas = new Set([...branches.flatMap((b) => [...(b.commits ?? []), ...(b.landedBy ? [b.landedBy] : []), ...(b.landedMerge ? [b.landedMerge] : [])]), ...merged]);
   const tracked = [...commits, ...forge.commits.filter((c) => c.at < asOf && (mergeShas.has(c.sha) || branchShas.has(c.sha)) && !commits.includes(c))];
   const merges: Transition[] = [
     ...prs.flatMap((p) => { const at = prLanding(p); return at && at < asOf ? [{ at, what: `merged ${p.ref.replace("https://github.com/", "")}${p.base && p.base !== defaultBranch ? ` into ${p.base}, on ${defaultBranch}` : ""}` }] : []; }),
