@@ -243,6 +243,30 @@ describe("createdSessionsFunctions, catalogue-backed", () => {
     expect(created).toEqual(["sessions.unicode_container()"]);
   });
 
+  test("dollar tags as PostgreSQL lexes them (any non-ASCII character): a CREATE inside never credits a phantom", async () => {
+    const db = new PGlite();
+    open.push(db);
+    await db.exec("CREATE SCHEMA sessions");
+    // hard-delete-owner (aed839b2739a): e + U+0301 and U+1F4A9 tags are valid, and ASCII/letter-only tag rules let
+    // the body through. Code points are built at run time so the test file stays ASCII.
+    const tags = [
+      String.fromCodePoint(0xe9),
+      "e" + String.fromCodePoint(0x301),
+      String.fromCodePoint(0x1f4a9),
+      "a" + String.fromCodePoint(0xa0) + "b",
+      String.fromCodePoint(0xe9) + "1",
+    ];
+    for (const [i, tag] of tags.entries()) {
+      const sql = `CREATE FUNCTION sessions.uc${i}() RETURNS void LANGUAGE plpgsql AS $${tag}$ BEGIN CREATE FUNCTION sessions.up${i}(p text DEFAULT NULL) RETURNS void LANGUAGE sql AS 'SELECT'; END $${tag}$;`;
+      const before = await catalogue(db);
+      await db.exec(sql); // PostgreSQL accepts the tag
+      const created = [...(await catalogue(db))].filter((k) => !before.has(k));
+      const id = [...tag].map((c) => c.codePointAt(0)!.toString(16)).join("+");
+      expect([id, created]).toEqual([id, [`sessions.uc${i}()`]]);
+      expect([id, [...createdSessionsFunctions([sql])]]).toEqual([id, created]);
+    }
+  });
+
   test("the defaults without quotes are credited exactly (the case the DEFAULT strip exists for)", async () => {
     const db = new PGlite();
     open.push(db);

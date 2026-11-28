@@ -2295,8 +2295,9 @@ function normalizeGrantTarget(raw: string): string | null {
 export function maskSqlLiterals(sql: string): string {
   const out: string[] = [];
   const n = sql.length;
-  // PostgreSQL identifiers and dollar-quote tags allow any letter (not only ASCII), digits (not first) and _.
-  const ident = (c: string | undefined) => c !== undefined && /[\p{L}\p{N}_]/u.test(c);
+  // As PostgreSQL's lexer (scan.l: ident_start/dolq_start [A-Za-z\\200-\\377_], ident_cont/dolq_cont adds 0-9): an
+  // ASCII letter, _ or ANY non-ASCII character, then digits too. Combining marks, emoji, NBSP all count.
+  const ident = (c: string | undefined) => c !== undefined && /[A-Za-z0-9_\u{80}-\u{10FFFF}]/u.test(c);
   const blank = (from: number, to: number) => { for (let k = from; k < to; k++) out.push(sql[k] === "\n" ? "\n" : " "); };
   let i = 0;
   while (i < n) {
@@ -2328,7 +2329,7 @@ export function maskSqlLiterals(sql: string): string {
       out.push('"'); blank(i + 1, Math.min(j, n)); if (j < n) out.push('"'); i = j + 1; continue;
     }
     if (c === "$" && !ident(sql[i - 1])) {
-      const tag = /^\$([\p{L}_][\p{L}\p{N}_]*)?\$/u.exec(sql.slice(i));
+      const tag = /^\$([A-Za-z_\u{80}-\u{10FFFF}][A-Za-z0-9_\u{80}-\u{10FFFF}]*)?\$/u.exec(sql.slice(i));
       if (tag) {
         const close = sql.indexOf(tag[0], i + tag[0].length);
         const end = close < 0 ? n : close + tag[0].length;
@@ -2367,7 +2368,7 @@ export function grantVisibleText(sql: string): string {
   const doHead = /\bdo\s+(?:language\s+plpgsql\s+)?\$/giu;
   for (const m of masked.matchAll(doHead)) {
     const at = m.index! + m[0].length - 1;
-    const tag = /^\$([\p{L}_][\p{L}\p{N}_]*)?\$/u.exec(sql.slice(at));
+    const tag = /^\$([A-Za-z_\u{80}-\u{10FFFF}][A-Za-z0-9_\u{80}-\u{10FFFF}]*)?\$/u.exec(sql.slice(at));
     if (!tag) continue;
     const close = sql.indexOf(tag[0], at + tag[0].length);
     if (close < 0) continue;
