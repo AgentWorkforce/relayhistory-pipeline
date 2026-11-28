@@ -88,6 +88,11 @@ Real PG17 two-backend plus both queue paths:
   is retried next lap;
 - a crash after send and before CAS, replayed on standard and on FIFO, before and after the dedup window;
 - monotonic progress across two or more independently capped schedules with repeated interruptions at one boundary;
+- a DEFERRED poison scope is distinguished from a RECOVERED one: the skipped scope is logged and counted as deferred
+  (lap_skipped), never as recovered. After wrap it is retried, and it is recovered only once its own pickup succeeds;
+- repeated crashes BEFORE the first successful CAS: each interruption replays at most K rows (the duplicate-work bound),
+  but no progress is durable until a checkpoint commits. The proof shows N crashes, then one successful link, and progress
+  from that commit only. The guarantee is stated per committed checkpoint, not per link;
 - duplicate and concurrent links: two links from one persisted generation; one CAS wins, the other stops after at most K duplicate hints; and a restart after each;
 - the PG17 plan check (si_canonical_live used; the per-page buffers bound), with skew and tombstones as measured above.
 
