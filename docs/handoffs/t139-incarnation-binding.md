@@ -697,3 +697,40 @@ cannot open for a backend until a separate conformance suite passes on that back
 - a measured `max_put_horizon` and `max_copy_horizon`, meaning the client timeout plus retries plus a provider bound.
 
 **Not booked:** an implementation, the native test slot, or a conformance run.
+
+### 5.9 What actually guarantees erasure against an already-issued PUT or COPY (answers both reviewers)
+**Honest answer: the final empty scan cannot guarantee it, and nothing that works only on the object store can.**
+
+The store checks authorization (signature, presigned expiry, bucket policy) when a request ARRIVES, not when it commits.
+So once a PUT or COPY has been accepted, revoking credentials, denying the prefix by policy, or expiring a presigned URL
+cannot stop it from committing. And no provider documents a bound on how late an accepted request can commit.
+`max_put_horizon` and `max_copy_horizon` are therefore ASSUMPTIONS. They are measured, but they are not proofs. Revision
+5.6 alone leaves a residual window, and that window is hereby stated as an EXCLUSION.
+
+**The guarantee therefore moves from deletion to key destruction (crypto-shredding):**
+- **Per-session data key:** at ALLOCATE, the writer gets the session's data key (DEK) from the authority. The DEK is
+  wrapped by KMS or a key-encryption key and stored in `session_keys`. Every object byte under the session prefix is
+  written ENCRYPTED with it, including the compatibility `manifest.json` and copies, using AEAD whose associated data binds
+  `intent_id`.
+- **Erasure:** in the **fenced** phase, the job commits the fence and DESTROYS the DEK: the wrapped key row is deleted
+  and, where supported, the KMS grant is revoked.
+  - From that moment, every object under the prefix is ciphertext that can never be decrypted, including any PUT or COPY
+    that commits later, however late.
+  - So a late write can restore CIPHERTEXT only, never readable private bytes.
+- **The 5.6 scan becomes hygiene, not the guarantee:** it removes storage and keeps the proof of deletion, and a late
+  object it misses is unreadable.
+- **The DEK must not outlive its use anywhere:** writers hold it only in memory, for at most the lease, and never log or
+  persist it. Restores never bring back a destroyed DEK: the `session_keys` destruction ledger is replayed under 5.7, and
+  key backups are excluded or are themselves erased by that ledger.
+
+**Residual exclusions, stated plainly:**
+1. Plaintext already in a writer's memory, or already read by a reader before the fence. Erasure is about storage, not
+   about copies that were exfiltrated.
+2. Objects written BEFORE encryption was enabled in the namespace. Those need the 5.6 scan, and while one may still exist,
+   the namespace's guarantee is excluded. The gate (5.7) requires encryption from the switch onward.
+3. The provider's own durability copies and versioned buckets: versioning must be off, or noncurrent versions must be
+   deleted too, and ciphertext makes them unreadable anyway.
+4. Readers must not cache plaintext beyond their request.
+
+The conformance suite (5.8) gains these checks: AEAD round-trip per backend, a decrypt failure after DEK destruction, and
+an object written after the fence that still cannot be decrypted.
