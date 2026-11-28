@@ -38,6 +38,20 @@ CREATE INDEX CONCURRENTLY-free: si_canonical_live ON sessions.session_index
   `SELECT`, in one statement batch under the function's own snapshot. Two concurrent first reads give one row,
   generation 0.
 
+## Seek tuple, aliases and measured cost
+
+- **Unique seek tuple:** `(org_id, workspace_id, harness, session_id)`, the session_index primary-key prefix. A page is
+  `SELECT DISTINCT` on it over live rows, after the stored tuple, ordered, with `LIMIT`. It is stable (a row's PK never
+  changes) and unique per scope key, however many machines.
+- **Canonical currency across aliases:** for each selected key the currency predicate is evaluated for its CANONICAL scope
+  (`coalesce(canonical_session_id, session_id)`: the directory row and sources), exactly as alreadyCurrent does. An alias
+  key and its canonical key may both be selected, which gives duplicate hints for one canonical scope. That is harmless,
+  because the pickup resolves the canonical scope under the locks. Neither key is skipped.
+- **Measured (native PG17.11, 142,800 pointer rows, 40% tombstones, 60,000 scopes, 1% at 40 machines, EXPLAIN ANALYZE
+  BUFFERS):** the page scan is an index scan on session_index_pkey (541 buffers per 500 scopes). The canonical-currency
+  subquery is 373k buffers per page without the partial index, and 4.1k buffers (about 12 ms) with it, flat at the
+  start, middle and end of the keyspace. The current dec72e1d md5 query is 117 ms per page and linear in N.
+
 ## Advance semantics (projection_cursor_advance)
 
 `advance(ns, expected_generation, new_tuple, lap_done boolean, failure jsonb NULL)` is one UPDATE ... WHERE namespace = ns
@@ -74,7 +88,8 @@ Real PG17 two-backend plus both queue paths:
   is retried next lap;
 - a crash after send and before CAS, replayed on standard and on FIFO, before and after the dedup window;
 - monotonic progress across two or more independently capped schedules with repeated interruptions at one boundary;
-- the PG17 plan check (si_canonical_live used; the per-page buffers bound).
+- duplicate and concurrent links: two links from one persisted generation; one CAS wins, the other stops after at most K duplicate hints; and a restart after each;
+- the PG17 plan check (si_canonical_live used; the per-page buffers bound), with skew and tombstones as measured above.
 
 ## Slot request contents
 
