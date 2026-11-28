@@ -734,3 +734,30 @@ cannot stop it from committing. And no provider documents a bound on how late an
 
 The conformance suite (5.8) gains these checks: AEAD round-trip per backend, a decrypt failure after DEK destruction, and
 an object written after the fence that still cannot be decrypted.
+
+### 5.10 A wrapped session key that survives in a backup while the wrapping key still exists
+**Answer: then NOTHING is unrecoverable, and 5.9 alone gives no guarantee in that case.**
+
+Restoring the backup, unwrapping the data key (DEK) with the live key-encryption key (KEK), and reading the prefix recovers
+every object, including PUTs and COPYs that commit late. Deleting the `session_keys` row only shreds a key that has no
+other copy.
+
+**Fix: erasure completes on the KEK, not on the DEK row.**
+- DEKs are wrapped under an EPOCH KEK (KMS), `kek_epoch = floor(created / E)`. A per-session KMS key is not practical
+  because of its cost and its deletion waiting period.
+- Erasure deletes the DEK row at the fence, as in 5.9. The guarantee is reached only when no surviving copy of the wrapped
+  DEK can still be unwrapped. That requires both:
+  1. every database backup or snapshot holding the wrapped DEK has expired (retention `R`), OR the epoch KEK that wrapped it
+     has been destroyed;
+  2. live DEKs of other sessions in that epoch have first been RE-WRAPPED under the current epoch KEK (a rotation job),
+     because destroying an epoch KEK must not shred live data.
+- Destroying an epoch KEK is scheduled once every backup made during that epoch is past `R`: KMS ScheduleKeyDeletion, with
+  its waiting period counted in. After that, a surviving backup's wrapped DEK cannot be unwrapped, so it is useless.
+- The job's `complete` state (5.6) then means: the DEK row is deleted, the storage scan is clean, and the epoch KEKs of
+  every key version that ever wrapped this DEK are destroyed or every backup holding it has expired.
+  - Worst case, erasure completes at fence + `R` + E + the KMS waiting period. The doc reports that latency instead of
+    claiming immediacy.
+  - Before completion, the guarantee is excluded: anyone holding a backup and live KMS access can still recover the data.
+
+**Also excluded:** a KEK or plaintext DEK exported outside KMS. Non-exportable KMS keys are required, and the conformance
+suite (5.8) asserts it.
