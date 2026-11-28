@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { zstdCompressSync } from "node:zlib";
 import { rawChunkKey, scrubText } from "../../shared/vendor.ts";
 import {
@@ -16,6 +16,7 @@ import {
   RETAINED_TAIL_TURNS,
   RETAINED_USER_TURNS,
   TURN_TEXT_CHARS,
+  DigestBuilder,
   TurnSampler,
   clipTurn,
   digestRecords,
@@ -254,6 +255,26 @@ describe("TurnSampler and clipTurn (sampling on)", () => {
 });
 
 describe("readSessionDigest", () => {
+  test("a queued event-loop callback runs between records in one large chunk", async () => {
+    const records = 4096;
+    const session = lazySession(1, () => (user("turn") + "\n").repeat(records));
+    const addLine = DigestBuilder.prototype.addLine;
+    let processed = 0;
+    let observed = 0;
+    const spy = spyOn(DigestBuilder.prototype, "addLine").mockImplementation(function (this: DigestBuilder, line: string) {
+      if (++processed === 1) setImmediate(() => { observed = processed; });
+      addLine.call(this, line);
+    });
+    try {
+      const digest = await readSessionDigest({ manifest: session.manifest, location: loc, store: session.store });
+      expect(digest.userTurnCount).toBe(records);
+      expect(observed).toBeGreaterThan(0);
+      expect(observed).toBeLessThan(records);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   test("sampling off: 3,500 chunks, ~1.4 GB, every chunk read, heap bounded, digest whole", async () => {
     const session = lazySession(3_500, bulky(400 * 1024));
     Bun.gc(true);

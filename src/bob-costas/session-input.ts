@@ -31,7 +31,9 @@
  * claimed delivery in turn), so a summary's peak is one chunk inflated (≤ 32 MiB) and its
  * string, plus the digest's state. Values outside a cap's range fall back to the default.
  */
-import { zstdDecompressSync } from "node:zlib";
+import { setImmediate as yieldToIo } from "node:timers/promises";
+import { promisify } from "node:util";
+import { zstdDecompress } from "node:zlib";
 import {
   PipelineError,
   rawChunkKey,
@@ -49,6 +51,7 @@ export interface SummaryInputCaps {
   maxChunkBytes: number;
 }
 
+const decompress = promisify(zstdDecompress);
 const MiB = 1024 * 1024;
 
 export const DEFAULT_SUMMARY_INPUT_CAPS: Readonly<SummaryInputCaps> = Object.freeze({
@@ -234,7 +237,7 @@ async function readPass(args: ReadArgs, caps: SummaryInputCaps, selected: number
     }
     pass.chunksRead += 1;
     pass.bytesRead += body.bytes;
-    feedLines(builder, body.text);
+    await feedLines(builder, body.text);
   }
   return pass;
 }
@@ -260,7 +263,7 @@ async function inflateChunk(
   }
   let raw: Buffer;
   try {
-    raw = zstdDecompressSync(stored, { maxOutputLength: maxBytes });
+    raw = await decompress(stored, { maxOutputLength: maxBytes });
   } catch (err) {
     if ((err as { code?: string }).code === "ERR_BUFFER_TOO_LARGE") return null;
     throw err;
@@ -269,12 +272,19 @@ async function inflateChunk(
 }
 
 /** Feeds each line of `body` to the builder, as the whole-session read split it. */
-function feedLines(builder: DigestBuilder, body: string): void {
+async function feedLines(builder: DigestBuilder, body: string): Promise<void> {
+  // Give probe requests and the lease heartbeat an event-loop turn during dense chunks.
+  let nextYield = performance.now() + 8;
+  let lines = 0;
   let start = 0;
   while (start <= body.length) {
     let end = body.indexOf("\n", start);
     if (end === -1) end = body.length;
     if (end > start) builder.addLine(body.slice(start, end));
     start = end + 1;
+    if (++lines % 256 === 0 || performance.now() >= nextYield) {
+      await yieldToIo();
+      nextYield = performance.now() + 8;
+    }
   }
 }
