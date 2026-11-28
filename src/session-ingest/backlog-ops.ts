@@ -115,6 +115,7 @@
  *                   (BACKLOG_OPS_MARKER_EXECUTE_ENABLED, refused backlog_ops_marker_held before any read).
  */
 import { createHash } from "node:crypto";
+import { oneOrgPosition, parseCompletionRuns, sequencesAgree, validWaveSequence, WAVE_COMPLETION_STEPS, type WaveCompletionKind } from "./wave-sequence.ts";
 
 /** Execute modes stay refused until a reviewed commit flips this. Dry modes are always allowed. */
 export const BACKLOG_OPS_EXECUTE_ENABLED: boolean = true;
@@ -124,7 +125,7 @@ export const BACKLOG_OPS_MODES = [
   "backfill-dry", "backfill-execute", "export-dry", "export-execute", "drain-dry", "drain-execute", "presence-dry",
   "backfill-refresh-dry", "backfill-refresh-execute", "backfill-catchup-dry", "backfill-catchup-execute",
   "reshard-dry", "authority-dry", "authority-execute", "bridge-dry", "bridge-execute", "marker-dry", "marker-execute",
-  "hold-dry", "hold-install-execute", "hold-seal-execute", "hold-rollback-execute",
+  "hold-dry", "hold-install-execute", "hold-seal-execute", "hold-rollback-execute", "wave-complete-dry",
 ] as const;
 export type BacklogOpsMode = (typeof BACKLOG_OPS_MODES)[number];
 /** The backfill's fences+ownership refresh (its tool is `backfill`; see the header). */
@@ -142,9 +143,9 @@ export const BACKLOG_OPS_FINGERPRINT_FIELDS = [
   "revisions_count", "revisions_max_updated_ms", "revisions_hash", "ownership_count", "ownership_hash",
   "slots_owned_count", "slots_revision_sum", "slots_hash",
 ] as const;
-export type BacklogOpsTool = "backfill" | "export" | "drain" | "presence" | "reshard" | "authority" | "bridge" | "marker" | "hold";
+export type BacklogOpsTool = "backfill" | "export" | "drain" | "presence" | "reshard" | "authority" | "bridge" | "marker" | "hold" | "wave";
 /** Tools with a dry mode only: no `<tool>-execute` exists, is accepted or can be enabled (refused `backlog_ops_<tool>_dry_only`). */
-export const BACKLOG_OPS_DRY_ONLY_TOOLS: readonly BacklogOpsTool[] = ["presence", "reshard"];
+export const BACKLOG_OPS_DRY_ONLY_TOOLS: readonly BacklogOpsTool[] = ["presence", "reshard", "wave"];
 /**
  * authority-execute (the one mode that writes a per-org fence-authority marker) has its own hold, on top of the dormant
  * switch: refused `backlog_ops_authority_held` before any GitHub read until a reviewed commit flips it. It stays off
@@ -173,49 +174,62 @@ export const BACKLOG_OPS_MARKER_EXECUTE_ENABLED: boolean = false; // not consult
  */
 export const BACKLOG_OPS_HOLD_EXECUTE_ENABLED: boolean = false; // not consulted since the wave-1 enable: see requireScopeEnabled
 /**
- * WAVE 1 ENABLE (owner decision A' 252297350480269312, as Pipeline relays it; lane assignment 7aad4e6c9ec7). The
- * marker execute and the hold executes may run only for a run whose ENTIRE secret org scope hashes into these reviewed
- * allow-lists: org HASHES (authority-evidence.ts evidenceHash("org", id)), never ids, which this public repository must
- * not carry. Each list is empty or holds exactly two entries. Empty means held, exactly as the boolean switches above
- * (which stay false). The check runs three times: the dispatch (a non-empty list, or the switch), the credential step
- * before any credential (every scope org's hash listed), and the tool itself (its --org arguments). Enabling is code;
+ * WAVE 1 ENABLE, ONE ORG AT A TIME (wave-sequence.ts; Pipeline 3d02ce5dc0d9 / ce7f873b26d6, replacing the two-org
+ * pair). The marker execute, the hold executes and wave-complete-dry act only on ONE org of a reviewed, ORDERED
+ * sequence of exactly three org HASHES (authority-evidence.ts evidenceHash("org", id)), never ids, which this public
+ * repository must not carry. Empty means held. The hold and marker sequences are the same orgs in the same order. The
+ * check runs four times: the dispatch (an active sequence, wave_org in it), the scope-check step and the credential
+ * step before any credential (the secret scope is exactly wave_org), and the tool itself (its --org is exactly one org
+ * of the sequence). The org at position k > 0 also binds org k - 1's completion (PREDECESSOR). Enabling is code;
  * every dispatch still needs its environment approval, and a live install or marker needs Khaliq's explicit OK.
  * Install readiness is unaffected: fan-out stays unproven, so a hold install still refuses before _install.
  */
 export const BACKLOG_OPS_MARKER_ENABLED_ORG_HASHES: readonly string[] = Object.freeze([]);
 export const BACKLOG_OPS_HOLD_ENABLED_ORG_HASHES: readonly string[] = Object.freeze([]);
-const ORG_HASH = /^h_[0-9a-f]{32}$/u;
-/** Whether an allow-list is well-formed: empty, or exactly two distinct org hashes. */
-export const validEnabledOrgHashes = (l: readonly string[]) => (l.length === 0 || l.length === 2) && l.every((h) => ORG_HASH.test(h)) && new Set(l).size === l.length;
-/** The two lists, when populated, are the same pair (the hold and the marker are enabled for the same wave). */
-export const enabledListsAgree = (a: readonly string[], b: readonly string[]) =>
-  validEnabledOrgHashes(a) && validEnabledOrgHashes(b) && a.length === b.length && [...a].sort().every((h, i) => h === [...b].sort()[i]);
+/** Whether a sequence is well-formed: empty, or exactly WAVE_SEQUENCE_LENGTH distinct org hashes, in order. */
+export const validEnabledOrgHashes = validWaveSequence;
+/** The two sequences, when populated, are the same orgs in the same order. */
+export const enabledListsAgree = sequencesAgree;
 /**
- * How a run's scope (its secret orgs' hashes) stands against an allow-list, by EXACT set equality (Pipeline
- * 7c3ea742b1fa): `match` only when the scope is exactly the reviewed pair, each once; `mismatch` for an unset scope, a
- * singleton, a substituted, extra or repeated org; `disabled` when the list is empty. Never names an org.
+ * How a run's scope (its secret orgs' hashes) stands against a sequence: `match` only when the scope is exactly ONE
+ * org of the sequence (and, given wave_org, exactly that org); `mismatch` for an unset, empty, extra, repeated or
+ * substituted scope, or an org outside it; `disabled` when the sequence is empty. Never names an org.
  */
-export function enabledScope(scopeOrgHashes: readonly string[] | null, allow: readonly string[]): "match" | "mismatch" | "disabled" {
+export function enabledScope(scopeOrgHashes: readonly string[] | null, allow: readonly string[], waveOrg: string | null = null): "match" | "mismatch" | "disabled" {
   if (!validEnabledOrgHashes(allow)) return "mismatch";
   if (allow.length === 0) return "disabled";
-  if (!scopeOrgHashes || scopeOrgHashes.length !== allow.length || new Set(scopeOrgHashes).size !== scopeOrgHashes.length) return "mismatch";
-  const want = [...allow].sort(), got = [...scopeOrgHashes].sort();
-  return got.every((h, i) => h === want[i]) ? "match" : "mismatch";
+  if (!scopeOrgHashes || scopeOrgHashes.length !== 1 || !allow.includes(scopeOrgHashes[0]!)) return "mismatch";
+  return waveOrg === null || scopeOrgHashes[0] === waveOrg ? "match" : "mismatch";
 }
-/** The two reviewed lists (production: the constants above; tests inject a synthetic pair). */
+/** The two reviewed sequences (production: the constants above; tests inject a synthetic sequence). */
 export interface EnabledOrgHashes { marker: readonly string[]; hold: readonly string[] }
 export const BACKLOG_OPS_ENABLED_ORG_HASHES: EnabledOrgHashes = Object.freeze({ marker: BACKLOG_OPS_MARKER_ENABLED_ORG_HASHES, hold: BACKLOG_OPS_HOLD_ENABLED_ORG_HASHES });
-/** The lists enable anything at all: both valid, non-empty and the same pair. */
+/** The sequences enable anything at all: both valid, non-empty and the same orgs in the same order. */
 export const enabledListsActive = (l: EnabledOrgHashes) => l.marker.length > 0 && enabledListsAgree(l.marker, l.hold);
 /**
- * THE enable check for the marker and hold executes, and the only one: the lists are active (valid, non-empty,
- * agreeing) AND the scope is EXACTLY the pair (Pipeline 6ca1decc4efa). There is no switch path: the boolean switches
- * above are never consulted for these modes, so no future flip can bypass the secret-scope or the tool check.
- * Refuses `<code>` otherwise, never naming an org.
+ * THE enable check for the marker and hold executes and wave-complete-dry, and the only one: the sequences are active
+ * AND the scope is EXACTLY wave_org, one org of the sequence. No switch path. Returns the org's position; refuses
+ * `<code>` otherwise, never naming an org.
  */
-export function requireScopeEnabled(scopeOrgHashes: readonly string[] | null, lists: EnabledOrgHashes, which: "marker" | "hold", code: string): void {
-  if (!enabledListsActive(lists) || enabledScope(scopeOrgHashes, lists[which]) !== "match") refuse(code);
+export function requireScopeEnabled(scopeOrgHashes: readonly string[] | null, lists: EnabledOrgHashes, which: "marker" | "hold", code: string, waveOrg: string | null): number {
+  if (!enabledListsActive(lists)) refuse(code);
+  try { return oneOrgPosition(lists[which], waveOrg, scopeOrgHashes, code); } catch { return refuse(code); }
 }
+/**
+ * The modes that act on one wave org and therefore require wave_org (and, past position 0, a PREDECESSOR on an
+ * execute): every hold execute, marker-execute and wave-complete-dry. Any other mode MAY name a wave_org (a wave
+ * org's FULL, catch-up, export or drain); it then gets the same one-org rule, so its receipt can count as a step.
+ */
+export const isWaveMode = (mode: BacklogOpsMode) => (isHold(mode) && isExecute(mode)) || mode === "marker-execute" || mode === "wave-complete-dry";
+/**
+ * hold-rollback-execute is a release: it never waits on another org's completion (a rollback must stay possible), so
+ * it needs no PREDECESSOR. Every other execute of an org past position 0 does.
+ */
+export const needsPredecessor = (mode: BacklogOpsMode, position: number) => position > 0 && isExecute(mode) && mode !== "hold-rollback-execute";
+/** A predecessor completion may be this old (at most the receipt artifact's 30-day retention). */
+export const BACKLOG_OPS_PREDECESSOR_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+/** A completion's bound steps may be this old: the org's whole chain, at one commit. */
+export const BACKLOG_OPS_COMPLETION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 /** The hold modes: hold-dry (read only) and the three held executes, each binding a hold-dry as its DRY. */
 export const isHold = (mode: BacklogOpsMode) => mode.startsWith("hold-");
 /** The marker modes (marker-publication.ts): marker-dry reads readiness and pins the wave; marker-execute (held) publishes. */
@@ -336,17 +350,25 @@ export interface BacklogOpsDispatch {
    * with the same bindings. Its completed orgs are carried; only the outstanding orgs run again (backlog-wave.ts).
    */
   previousRun?: string | null;
+  /** A one-org wave mode (isWaveMode: required; any other mode: optional): the org's hash (input wave_org). */
+  waveOrg?: string | null;
+  /** An execute of a wave org past position 0 (needsPredecessor): org k - 1's wave-complete-dry (input predecessor_run). */
+  predecessorRun?: string | null;
+  /** wave-complete-dry only (required): every step of the org's chain (input completion_runs, wave-sequence.ts). */
+  completionRuns?: ReadonlyMap<WaveCompletionKind, string> | null;
   confirmation: string;
 }
 
 /** The typed binding an execute must carry, exactly. */
 export function backlogOpsConfirmation(d: Pick<BacklogOpsDispatch, "mode" | "sha" | "dryRun" | "backfillRun" | "exportRun"> &
-  Partial<Pick<BacklogOpsDispatch, "fullBackfillRun" | "reshardRun" | "authorityRun" | "waveId" | "perOrg" | "previousRun">>): string {
+  Partial<Pick<BacklogOpsDispatch, "fullBackfillRun" | "reshardRun" | "authorityRun" | "waveId" | "perOrg" | "previousRun" | "waveOrg" | "predecessorRun">>): string {
   return [d.mode.toUpperCase(), d.sha, "DRY", d.dryRun,
     ...(d.backfillRun ? ["BACKFILL", d.backfillRun] : []), ...(d.fullBackfillRun ? ["FULL", d.fullBackfillRun] : []),
     ...(d.exportRun ? ["EXPORT", d.exportRun] : []), ...(d.reshardRun ? ["RESHARD", d.reshardRun] : []),
     ...(d.authorityRun ? ["AUTHORITY", d.authorityRun] : []), ...(d.waveId ? ["WAVE", d.waveId] : []),
     ...(d.previousRun ? ["PREVIOUS", d.previousRun] : []),
+    // A one-org wave execute names its org (a hash) and its predecessor's completion: the approval covers exactly them.
+    ...(d.waveOrg ? ["ORG", d.waveOrg] : []), ...(d.predecessorRun ? ["PREDECESSOR", d.predecessorRun] : []),
     // A per-org wave run changes the run's shape (independent verdicts, partial success): the approval names it.
     ...(d.perOrg ? ["PER_ORG"] : [])].join(" ");
 }
@@ -369,7 +391,8 @@ export function backlogOpsDispatch(
     fullBackfillRun = env.BACKLOG_OPS_FULL_BACKFILL_RUN ?? "", confirmation = env.BACKLOG_OPS_CONFIRMATION ?? "",
     slotsReadRaw = env.BACKLOG_OPS_SLOTS_READ ?? "", slotPaceRaw = env.BACKLOG_OPS_SLOT_PACE_MS ?? "",
     reshardRun = env.BACKLOG_OPS_RESHARD_RUN ?? "", authorityRun = env.BACKLOG_OPS_AUTHORITY_RUN ?? "", waveId = env.BACKLOG_OPS_WAVE_ID ?? "",
-    perOrgRaw = env.BACKLOG_OPS_PER_ORG ?? "", previousRun = env.BACKLOG_OPS_PREVIOUS_RUN ?? "";
+    perOrgRaw = env.BACKLOG_OPS_PER_ORG ?? "", previousRun = env.BACKLOG_OPS_PREVIOUS_RUN ?? "",
+    waveOrgRaw = env.BACKLOG_OPS_WAVE_ORG ?? "", predecessorRun = env.BACKLOG_OPS_PREDECESSOR_RUN ?? "", completionRaw = env.BACKLOG_OPS_COMPLETION_RUNS ?? "";
   if (!(BACKLOG_OPS_MODES as readonly string[]).includes(mode) || !SHA40.test(sha)) refuse("backlog_ops_inputs");
   const m = mode as BacklogOpsMode, tool = toolOf(m), execute = isExecute(m);
   if (execute && enabled !== true) refuse("backlog_ops_dormant");
@@ -379,6 +402,19 @@ export function backlogOpsDispatch(
   // checked by the credential step and the tool. markerEnabled/holdEnabled are kept in the signature, unused.
   void markerEnabled; void holdEnabled;
   if ((m === "marker-execute" || (isHold(m) && execute)) && !enabledListsActive(enabledOrgHashes)) refuse(m === "marker-execute" ? "backlog_ops_marker_held" : "backlog_ops_hold_held");
+  if (m === "wave-complete-dry" && !enabledListsActive(enabledOrgHashes)) refuse("backlog_ops_wave_held");
+  // ORG: required on a wave mode, optional elsewhere (never on presence-dry), and always an org of the active sequence.
+  // Its position decides PREDECESSOR: required on an execute past position 0 (not a rollback), refused everywhere else.
+  if (isWaveMode(m) ? waveOrgRaw === "" : waveOrgRaw !== "" && (tool === "presence" || tool === "wave")) refuse("backlog_ops_wave_org");
+  let position = -1;
+  if (waveOrgRaw !== "") {
+    if (!enabledListsActive(enabledOrgHashes)) refuse("backlog_ops_wave_org");
+    position = enabledOrgHashes.hold.indexOf(waveOrgRaw);
+    if (position < 0) refuse("backlog_ops_wave_org");
+  }
+  if (needsPredecessor(m, position) ? !RUN_ID.test(predecessorRun) : predecessorRun !== "") refuse("backlog_ops_predecessor_run");
+  // COMPLETION: wave-complete-dry only, every step of the chain, once each, in order.
+  const completionRuns = m === "wave-complete-dry" ? parseCompletionRuns(completionRaw) : completionRaw !== "" ? refuse("backlog_ops_completion_runs") : null;
   // A marker mode binds the catch-up (BACKFILL) whose baseline the evidence is bound to, dry or execute.
   const wantsBackfill = (execute && tool !== "backfill" && tool !== "bridge" && tool !== "hold") || isMarker(m), wantsExport = execute && tool === "drain";
   // reshard-dry may bind the completed catch-up it verifies after (BACKFILL, optional; authority-execute requires it).
@@ -413,12 +449,13 @@ export function backlogOpsDispatch(
   if (slotPaceRaw !== "" && (slotsRead !== "org" || !/^(0|[1-9][0-9]{0,3})$/u.test(slotPaceRaw) || Number(slotPaceRaw) > BACKLOG_OPS_SLOT_PACE_MAX_MS))
     refuse("backlog_ops_slot_pace_ms");
   const slotPaceMs = slotPaceRaw === "" || slotPaceRaw === "0" ? null : Number(slotPaceRaw);
-  const runs = [dryRun, backfillRun, exportRun, fullBackfillRun, reshardRun, authorityRun, previousRun].filter((r) => r !== "");
+  const runs = [dryRun, backfillRun, exportRun, fullBackfillRun, reshardRun, authorityRun, previousRun, predecessorRun, ...(completionRuns ? completionRuns.values() : [])].filter((r) => r !== "");
   if (new Set(runs).size !== runs.length) refuse("backlog_ops_bindings");
   const d: BacklogOpsDispatch = { mode: m, sha, dryRun: execute ? dryRun : null, backfillRun: wantsBackfill || (mayBackfill && backfillRun !== "") ? backfillRun : null,
     exportRun: wantsExport ? exportRun : null, fullBackfillRun: fullBackfillRun === "" ? null : fullBackfillRun,
     reshardRun: reshardRun === "" ? null : reshardRun, authorityRun: authorityRun === "" ? null : authorityRun, maxObjects: budget, slotsRead, slotPaceMs,
-    ...(m === "marker-execute" || m === "hold-seal-execute" || m === "hold-rollback-execute" ? { waveId } : {}), ...(perOrgRaw === "true" ? { perOrg: true } : {}), ...(previousRun !== "" ? { previousRun } : {}), confirmation };
+    ...(m === "marker-execute" || m === "hold-seal-execute" || m === "hold-rollback-execute" ? { waveId } : {}), ...(perOrgRaw === "true" ? { perOrg: true } : {}), ...(previousRun !== "" ? { previousRun } : {}),
+    ...(waveOrgRaw !== "" ? { waveOrg: waveOrgRaw } : {}), ...(predecessorRun !== "" ? { predecessorRun } : {}), ...(completionRuns ? { completionRuns } : {}), confirmation };
   if (execute ? confirmation !== backlogOpsConfirmation(d) : confirmation !== "") refuse("backlog_ops_confirmation");
   return d;
 }
@@ -769,6 +806,10 @@ export interface BacklogOpsReceipt {
    * tool (backfill, drain) when the credential step gives it (it always does), so a FULL backfill-execute attests it.
    */
   home?: string;
+  /** A one-org wave run (wave-sequence.ts): its org's hash, never an id. */
+  wave_org?: string;
+  /** An execute of a wave org past position 0: the predecessor's wave-complete-dry it bound. */
+  predecessor_run?: string;
   exitCode: number;
   summary: unknown;
 }
@@ -798,6 +839,8 @@ export function backlogOpsReceipt(d: BacklogOpsDispatch, run: string, exitCode: 
     ...(d.mode === "reshard-dry" && d.backfillRun ? { after_run: d.backfillRun } : {}),
     // A marker mode: every run its wave id covers (a marker-execute checks its marker-dry recorded exactly its own).
     ...(isMarker(d.mode) ? { authority_run: d.authorityRun!, full_run: d.fullBackfillRun!, after_run: d.backfillRun!, reshard_run: d.reshardRun! } : {}),
+    // A one-org wave run: its org (a hash) and predecessor, so a completion can show every step ran in sequence.
+    ...(d.waveOrg ? { wave_org: d.waveOrg } : {}), ...(d.predecessorRun ? { predecessor_run: d.predecessorRun } : {}),
     ...(home !== null ? { home } : {}), exitCode, summary };
 }
 
@@ -810,7 +853,7 @@ const obj = (v: unknown): Record<string, any> | null => (v && typeof v === "obje
  * from `all`: the drain's BACKFILL and FULL (an unscoped backfill, e.g. an all-orgs pre-warm, proves nothing about a
  * scoped org's admission stop or freshness, so it must never satisfy a scoped drain).
  */
-export type BacklogOpsBindingKind = "dry" | "backfill" | "full" | "export" | "reshard" | "authority";
+export type BacklogOpsBindingKind = "dry" | "backfill" | "full" | "export" | "reshard" | "authority" | `completion_${WaveCompletionKind}`;
 export function checkBoundReceipt(raw: string, expect: { mode: BacklogOpsMode; sha: string; run: string; scope?: string; kind?: BacklogOpsBindingKind; exact?: boolean; ledger?: string;
   noHeadParity?: string }): void {
   // A presence receipt never feeds an execute (presence binds nothing and nothing binds it).
@@ -889,6 +932,11 @@ export function backlogOpsBindings(d: BacklogOpsDispatch): BacklogOpsBinding[] {
     if (d.dryRun || d.exportRun || d.fullBackfillRun || d.reshardRun || d.authorityRun) refuse("backlog_ops_bindings");
     return d.backfillRun ? [{ run: d.backfillRun, mode: "backfill-catchup-execute", kind: "backfill" }] : out;
   }
+  if (tool === "wave") {
+    // wave-complete-dry: every step of the org's chain (each at this commit; the gate checks their order).
+    if (d.dryRun || d.backfillRun || d.exportRun || d.fullBackfillRun || d.reshardRun || d.authorityRun || !d.completionRuns) refuse("backlog_ops_bindings");
+    return WAVE_COMPLETION_STEPS.map((st) => ({ run: d.completionRuns!.get(st.kind)!, mode: st.mode as BacklogOpsMode, kind: `completion_${st.kind}` as BacklogOpsBindingKind }));
+  }
   if (tool === "presence" || d.mode === "authority-dry") {
     if (d.dryRun || d.backfillRun || d.exportRun || d.fullBackfillRun || d.reshardRun || d.authorityRun) refuse("backlog_ops_bindings");
     return out;
@@ -964,6 +1012,7 @@ export function checkRefreshFingerprint(fullRaw: string, refreshRaw: string): vo
  * to a per-org slice CARRIED from an earlier run (backlog-wave.ts), measured from when that run was created.
  */
 export function backlogOpsBindingMaxAgeMs(mode: BacklogOpsMode, kind: BacklogOpsBindingKind): number {
+  if (kind.startsWith("completion_")) return BACKLOG_OPS_COMPLETION_MAX_AGE_MS;
   return kind === "backfill" && (mode === "drain-execute" || mode === "authority-execute" || isMarker(mode)) ? BACKLOG_OPS_FRESH_BACKFILL_MS : BACKLOG_OPS_BINDING_MAX_AGE_MS;
 }
 /** A per-org retry's previous run must be this recent (it is retried promptly, and its carried orgs age with it). */

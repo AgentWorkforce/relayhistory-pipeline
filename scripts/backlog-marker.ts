@@ -6,7 +6,7 @@
  *       --full-run <id> --reshard-run <id> --org <org> ...
  *   bun scripts/backlog-marker.ts execute ... (the same) --kms-key-arn <arn>
  *       stdin {"dbUrl", "cloudflareToken", "baseline", "ledgerBucket", "bound"} (+ "wave" for execute).
- *       execute is refused unless its --org set is EXACTLY the reviewed enabled pair (backlog-ops.ts requireScopeEnabled; the
+ *       execute is refused unless its --org set is EXACTLY one org of the reviewed wave sequence (backlog-ops.ts requireScopeEnabled; the
  *       lists are empty in this tree, so it is always refused).
  *
  * AWS_* credentials from the environment only. The evidence reads run each statement in its own REPEATABLE READ READ
@@ -161,7 +161,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv, deps
   const args = parseMarkerArgs(argv);
   // The switch, or every --org inside the reviewed two-hash allow-list (backlog-ops.ts); a refusal names no org.
   if (args.command === "execute") {
-    try { requireScopeEnabled(args.orgs.map((o) => evidenceHash("org", o)), deps.enabledOrgHashes ?? BACKLOG_OPS_ENABLED_ORG_HASHES, "marker", "marker_execute_held"); }
+    try { const h = args.orgs.map((o) => evidenceHash("org", o)); requireScopeEnabled(h, deps.enabledOrgHashes ?? BACKLOG_OPS_ENABLED_ORG_HASHES, "marker", "marker_execute_held", h.length === 1 ? h[0]! : null); }
     catch { fail("marker_execute_held"); }
   }
   const input = markerStdin((deps.stdin ?? (() => readFileSync(0, "utf8")))().split("\n")[0] ?? "", args.command);

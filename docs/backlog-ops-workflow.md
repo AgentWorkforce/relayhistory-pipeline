@@ -763,31 +763,69 @@ hold epoch hash as the DRY recorded it. The approval covers exactly those orgs a
 moved refuses `hold_epoch_changed`. Each org has its own verdict. An execute exits 0 only when every approved org
 completed. Receipts are counts, codes and hashes only.
 
-### Wave-1 enable (a reviewed two-org-hash allow-list)
+### Wave-1 enable: one org at a time (a reviewed, ordered three-org-hash sequence)
 
-`marker-execute` and the hold executes may run only for a run whose ENTIRE secret scope (`BACKLOG_OPS_ORGS`) is
-exactly the reviewed pair in `BACKLOG_OPS_MARKER_ENABLED_ORG_HASHES` and `BACKLOG_OPS_HOLD_ENABLED_ORG_HASHES`
-(`backlog-ops.ts`). The lists hold org HASHES (`evidenceHash("org", id)`), never ids. Each is empty or exactly two
-distinct hashes, and the two lists are the same pair. An empty list means held, like the boolean switches, which stay
-false.
-- **Checked three times.** The dispatch requires a non-empty list. The credential step requires the scope to be
-  exactly the pair, before any credential. The tool requires its `--org` set to be exactly the pair.
-- **Refused:** an unset, singleton, substituted, extra or repeated scope (`backlog_ops_<marker|hold>_scope_not_enabled`).
-- **Recorded, not refused:** `hold-dry` and `marker-dry` record `enable_scope` (`match`, `mismatch` or `disabled`) in
-  their receipt. A dry with `match` is the authoritative check that the secret maps to the reviewed pair. No other
-  receipt changes.
+Pipeline's wave-1 plan is three orgs, one at a time, in a fixed order (`src/session-ingest/wave-sequence.ts`). The
+sequence is `BACKLOG_OPS_MARKER_ENABLED_ORG_HASHES` and `BACKLOG_OPS_HOLD_ENABLED_ORG_HASHES` (`backlog-ops.ts`): org
+HASHES (`evidenceHash("org", id)`), never ids or names. Each is empty or exactly three distinct hashes, and the two are
+the same orgs in the same order. Both ship EMPTY, which holds every execute below, like the boolean switches (still
+false). Filling them is its own reviewed commit.
+
+- **One org per invocation.** `hold-install-execute`, `hold-seal-execute`, `hold-rollback-execute`, `marker-execute`
+  and `wave-complete-dry` require the input `wave_org`: the org's hash, which the confirmation names (`ORG <hash>`). Any
+  other mode may name a `wave_org` too, except `presence-dry`. It then gets the same rule, which a wave org's FULL,
+  catch-up, export and drain need in order to count as steps of its chain. The rule:
+  - The dispatch requires an active sequence and `wave_org` in it.
+  - The scope-check step and the credential step require the secret scope (`BACKLOG_OPS_ORGS`) to be exactly that one
+    org, before any credential.
+  - The tool requires its `--org` to be exactly one org of the sequence.
+- **Refused before any side effect, naming no org:**
+  - an unset, empty, extra, repeated or substituted scope;
+  - an org outside the sequence;
+  - a raw id in `wave_org`;
+  - an unconfirmed `ORG`.
+
+  The codes are `backlog_ops_wave_org`, `backlog_ops_<marker|hold|wave>_scope_not_enabled` and
+  `backlog_ops_confirmation`.
+- **The predecessor.** The org at position k > 0 may act only after org k - 1 completed its WHOLE chain. Every execute
+  of org k binds org k - 1's successful `wave-complete-dry` (`predecessor_run`; confirmation `PREDECESSOR <run>`).
+  - **Exceptions:** `hold-rollback-execute` (a release must stay possible) and the first org, which takes none.
+  - **The gate checks** that the run is a first-attempt, successful `wave-complete-dry` of this workflow on main by
+    the pinned dispatcher, with an unexpired receipt, under 30 days old. Its commit may differ, since main moves
+    between orgs.
+  - **The credential step checks** that its receipt is the completion of exactly org k - 1 under this sequence, with
+    every step present in order. Refused: `backlog_ops_predecessor_missing` or `backlog_ops_predecessor_incomplete`.
+- **`wave-complete-dry`** (DRY ONLY, no credential, no tool) proves one org's chain complete. `completion_runs` binds
+  every required step as `kind=run`, in order:
+
+  `install` (hold-install-execute), `full` (backfill-execute), `seal` (hold-seal-execute), `authority` (authority-dry),
+  `catchup` (backfill-catchup-execute), `reshard` (reshard-dry), `marker` (marker-execute), `export` (export-execute),
+  `drain` (drain-execute), `verify` (the final per-org reshard-dry after the drain).
+
+  - **The gate checks** each step: a successful first attempt at this commit, under 7 days old, created in the chain's
+    order (`WAVE_COMPLETION_ORDER`).
+  - **The credential step checks** each step's receipt: exit 0, this mode, commit and run, exactly the one-org scope,
+    dispatched for this `wave_org`, with a predecessor exactly when the step is an execute past position 0, and complete
+    where the summary says (a per-org receipt: one org, ok). A missing, partial, failed, another org's or
+    out-of-sequence step refuses `backlog_ops_completion_<kind>` and writes nothing.
+  - **Its receipt** carries only hashes and run ids: the sequence id, the position, the org hash and each step's run
+    and receipt sha256.
+  - **Its downloads.** The gate's validated `completion_runs` output drives one download step (`gh run download`, no
+    `${{ }}` in the script).
+- **Recorded, not refused:** `hold-dry` and `marker-dry` record `enable_scope` (`match` only for exactly one org of the
+  sequence).
 - **Separate from:** the empty-window release's own list (`EMPTY_RELEASE_WAVE_ORG_HASHES`), which is
   sessions-backlog-integration's commit.
-- **Exposure trace for a marker or hold execute** (operate job, in order). This is what reaches a step before the
-  scope is validated, and why:
+- **Exposure trace for a marker or hold execute or a wave-complete-dry** (operate job, in order). This is what reaches
+  a step before the scope is validated, and why:
 
   | Step | Receives | Why it is acceptable before the scope check |
   | --- | --- | --- |
-  | prerequisite-gate job (all steps) | `GITHUB_TOKEN` (`contents`, `actions`, `deployments`: read) | read-only GitHub API for the dispatch and CI gates; no environment, no secret; it refuses an empty list before any read |
+  | prerequisite-gate job (all steps) | `GITHUB_TOKEN` (`contents`, `actions`, `deployments`: read) | read-only GitHub API for the dispatch and CI gates; no environment, no secret; it refuses an empty sequence or an org outside it before any read |
   | operate: checkout, setup-bun, install | `GITHUB_TOKEN` (checkout, `persist-credentials: false`) and the job's OIDC request capability (`id-token: write` exposes `ACTIONS_ID_TOKEN_REQUEST_*` to every step of the job) | the code at the exact sha and pinned first-party actions; none of them requests a token, and the write role trusts only the execute environment's subject |
   | operate: **Check the wave-1 enabled scope** | `BACKLOG_OPS_ORGS` only (and the OIDC capability above) | the scope secret itself is the input being validated; a refused scope ends the job here, before any other secret |
-  | operate: recheck, artifact downloads | `GITHUB_TOKEN` | read-only gate recheck and downloads of the bound receipts (counts only); no secret |
-  | operate: Run the backlog tool | the owner DB URL, the Cloudflare token (marker), `BACKLOG_OPS_ORGS`, the protected variables, and the OIDC exchange for the role session | reached only when the scope check passed. The step then checks the scope again before reading any credential, and the tool checks its `--org` set a third time |
+  | operate: recheck, artifact downloads (the predecessor's and every completion step's receipt) | `GITHUB_TOKEN` | read-only gate recheck and downloads of bound receipts (counts, hashes, run ids); no secret |
+  | operate: Run the backlog tool | the owner DB URL, the Cloudflare token (marker), `BACKLOG_OPS_ORGS`, the protected variables, and the OIDC exchange for the role session (`wave-complete-dry`: none of the DB URL, token or role is read) | reached only when the scope check passed. The step then checks the scope and the predecessor again before reading any credential, and the tool checks its `--org` a third time |
 
   So for a refused scope, no operational credential (DB URL, Cloudflare token, role session) reaches any step. What
   does run before the check: the read-only `GITHUB_TOKEN` and the OIDC request capability, which is job-wide by

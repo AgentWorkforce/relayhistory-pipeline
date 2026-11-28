@@ -34,9 +34,18 @@ const target = {
   BACKLOG_OPS_KMS_KEY_ARN: "arn:aws:kms:us-east-1:000000000000:key/00000000-0000-4000-8000-000000000000",
   BACKLOG_OPS_DRY_ROLE_ARN: "arn:aws:iam::000000000000:role/dry", BACKLOG_OPS_EXECUTE_ROLE_ARN: "arn:aws:iam::000000000000:role/exec",
 };
-/** A SYNTHETIC reviewed pair, tests only: the dispatch needs active lists for these modes (the shipped lists are empty). */
-const TEST_LISTS = { marker: ["h_" + "1".repeat(32), "h_" + "2".repeat(32)], hold: ["h_" + "1".repeat(32), "h_" + "2".repeat(32)] };
-const on = (env: Record<string, string>) => backlogOpsDispatch(env, true, false, false, false, true, TEST_LISTS);
+/**
+ * A SYNTHETIC reviewed three-org sequence, tests only: the dispatch needs an active sequence for these modes (the shipped
+ * lists are empty). Every hold execute here names org A (position 0, so no predecessor); the one-org rule at the
+ * credential step and the predecessor are tested in wave1-one-org.test.ts. These tests check the multi-org library
+ * behaviour (bound receipts, final receipts), which is unchanged.
+ */
+const TEST_LISTS = { marker: [H(A), H(B), E("3")], hold: [H(A), H(B), E("3")] };
+const on = (env: Record<string, string>) => {
+  const e = { ...env };
+  if (/^hold-.*-execute$/u.test(e.BACKLOG_OPS_MODE ?? "")) { e.BACKLOG_OPS_WAVE_ORG = H(A); if (e.BACKLOG_OPS_CONFIRMATION) e.BACKLOG_OPS_CONFIRMATION += ` ORG ${H(A)}`; }
+  return backlogOpsDispatch(e, true, false, false, false, true, TEST_LISTS);
+};
 const dryRow = (o: string, hold: string, epoch: string | null, verdict = "ready") =>
   // A consistent row: an absent/released ready row has its fan-out proven (synthetic); a refused one carries the pending
   // batch its code names.

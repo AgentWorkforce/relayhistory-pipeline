@@ -32,6 +32,7 @@
  * a refresh or a catch-up (its run-name says which); both obey the refresh's age and order rules.
  */
 import { appendFileSync } from "node:fs";
+import { completionRunsInput, WAVE_COMPLETION_ORDER } from "../src/session-ingest/wave-sequence.ts";
 import { PRIVATE_INGEST_RELEASE } from "../src/session-ingest/private-ingest-release.ts";
 import { SCHEMA_RELEASE as S } from "../src/hoopdb/schema-release-contract.ts";
 import {
@@ -46,6 +47,7 @@ import {
   BACKLOG_OPS_RECEIPT_ARTIFACT,
   BACKLOG_OPS_WORKFLOW,
   BACKLOG_OPS_PREVIOUS_MAX_AGE_MS,
+  BACKLOG_OPS_PREDECESSOR_MAX_AGE_MS,
   backlogOpsBindingMaxAgeMs,
   backlogOpsBindings,
   backlogOpsDispatch,
@@ -71,7 +73,7 @@ export async function backlogOpsGithubGate(
   get: Get,
   approved = false,
   options: { enabled?: boolean; authorityEnabled?: boolean; bridgeEnabled?: boolean; markerEnabled?: boolean; holdEnabled?: boolean; now?: number;
-    /** TESTS ONLY: a synthetic reviewed pair. */ enabledOrgHashes?: import("../src/session-ingest/backlog-ops.ts").EnabledOrgHashes } = {},
+    /** TESTS ONLY: a synthetic reviewed sequence. */ enabledOrgHashes?: import("../src/session-ingest/backlog-ops.ts").EnabledOrgHashes } = {},
 ) {
   const input = backlogOpsDispatch(env, options.enabled ?? BACKLOG_OPS_EXECUTE_ENABLED, options.authorityEnabled ?? BACKLOG_OPS_AUTHORITY_EXECUTE_ENABLED,
     options.bridgeEnabled ?? BACKLOG_OPS_BRIDGE_EXECUTE_ENABLED, options.markerEnabled ?? BACKLOG_OPS_MARKER_EXECUTE_ENABLED,
@@ -148,6 +150,26 @@ export async function backlogOpsGithubGate(
   // hold-seal-execute: its DRY (which recorded the epochs it seals) ran after the FULL it seals and binds, so the hold
   // was already installed when that FULL was dispatched only if the operator followed the order; 062340 checks it.
   if (input.mode === "hold-seal-execute" && !(created.full! < created.dry!)) refuse("backlog_ops_gate_full_order");
+  // wave-complete-dry: the org's chain in order (wave-sequence.ts WAVE_COMPLETION_ORDER), every step created strictly
+  // after the one it follows. Each is already a successful first attempt at this sha (the loop above).
+  if (input.mode === "wave-complete-dry")
+    for (const [a, b] of WAVE_COMPLETION_ORDER) if (!(created[`completion_${a}`]! < created[`completion_${b}`]!)) refuse("backlog_ops_gate_completion_order");
+  // A wave org's PREDECESSOR (org k - 1's completion): a wave-complete-dry of this workflow on main by the same
+  // dispatcher, first attempt, completed and successful, under BACKLOG_OPS_PREDECESSOR_MAX_AGE_MS old, with one
+  // unexpired receipt. Its commit may differ from this run's (main moves between orgs); its run name must match its
+  // own commit. What it proves is checked from its receipt by the credential step (wave-sequence.ts checkPredecessor).
+  if (input.predecessorRun) {
+    const pre = await get(base + "/actions/runs/" + input.predecessorRun);
+    const at = Date.parse(pre.created_at);
+    if (String(pre.id) !== input.predecessorRun || String(pre.id) === env.GITHUB_RUN_ID || pre.path !== BACKLOG_OPS_WORKFLOW ||
+        typeof pre.head_sha !== "string" || !/^[0-9a-f]{40}$/u.test(pre.head_sha) || pre.head_branch !== "main" || pre.event !== "workflow_dispatch" ||
+        pre.run_attempt !== 1 || pre.status !== "completed" || pre.conclusion !== "success" || !isPinnedDispatcher(pre) ||
+        pre.display_title !== backlogOpsRunName("wave-complete-dry", pre.head_sha) || !Number.isFinite(at) || at > now || now - at >= BACKLOG_OPS_PREDECESSOR_MAX_AGE_MS)
+      refuse("backlog_ops_gate_predecessor_run");
+    const artifacts = await get(base + "/actions/runs/" + input.predecessorRun + "/artifacts?per_page=100");
+    const named = (artifacts.artifacts ?? []).filter((a: Obj) => a.name === BACKLOG_OPS_RECEIPT_ARTIFACT);
+    if (artifacts.total_count !== artifacts.artifacts?.length || named.length !== 1 || named[0].expired !== false) refuse("backlog_ops_gate_predecessor_artifact");
+  }
   // A per-org retry's PREVIOUS: the same execute at this sha by the same dispatcher, first attempt, completed and
   // FAILED (an incomplete per-org execute exits nonzero), with one unexpired receipt, created after every run this
   // one binds (it bound the same ones; the credential step checks that) and under BACKLOG_OPS_PREVIOUS_MAX_AGE_MS old.
@@ -183,7 +205,9 @@ if (import.meta.main)
         // The catch-up's t (an epoch ms computed from FULL's created_at), for the credential step; never an input.
         (r.revisionsSinceMs !== null ? `revisions_since_ms=${r.revisionsSinceMs}\n` : "") +
         // A per-org retry's previous run's created_at (epoch ms), from this API only; never an input.
-        (r.previousCreatedMs !== null ? `previous_created_ms=${r.previousCreatedMs}\n` : ""));
+        (r.previousCreatedMs !== null ? `previous_created_ms=${r.previousCreatedMs}\n` : "") +
+        // wave-complete-dry's steps, as validated (kind=run, fixed order): the download step reads them from here only.
+        (r.completionRuns ? `completion_runs=${completionRunsInput(r.completionRuns)}\n` : ""));
     })
     .catch((error) => {
       const code = (error as { code?: unknown })?.code;

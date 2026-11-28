@@ -53,7 +53,7 @@ import {
 } from "../backlog-ops.ts";
 
 /** The modes before the authority modes; those have their own tests (backlog-authority.test.ts). */
-const AUTHORITY_MODES: readonly BacklogOpsMode[] = ["reshard-dry", "authority-dry", "authority-execute", "bridge-dry", "bridge-execute", "marker-dry", "marker-execute", "hold-dry", "hold-install-execute", "hold-seal-execute", "hold-rollback-execute"];
+const AUTHORITY_MODES: readonly BacklogOpsMode[] = ["reshard-dry", "authority-dry", "authority-execute", "bridge-dry", "bridge-execute", "marker-dry", "marker-execute", "hold-dry", "hold-install-execute", "hold-seal-execute", "hold-rollback-execute", "wave-complete-dry"];
 const LEGACY_MODES = BACKLOG_OPS_MODES.filter((m) => !AUTHORITY_MODES.includes(m));
 const sha = "1".repeat(40), DRY = "111", BACKFILL = "222", EXPORT = "333", FULL = "444";
 const code = async (fn: () => unknown) => {
@@ -92,7 +92,7 @@ const dispatchEnv = (mode: BacklogOpsMode, extra: Record<string, string> = {}) =
 test("eleven modes (presence dry only; the backfill refresh's and catch-up's own two); executes are enabled, and refuse before anything else while disabled", () => {
   expect([...BACKLOG_OPS_MODES]).toEqual(["backfill-dry", "backfill-execute", "export-dry", "export-execute", "drain-dry", "drain-execute", "presence-dry",
     "backfill-refresh-dry", "backfill-refresh-execute", "backfill-catchup-dry", "backfill-catchup-execute",
-    "reshard-dry", "authority-dry", "authority-execute", "bridge-dry", "bridge-execute", "marker-dry", "marker-execute", "hold-dry", "hold-install-execute", "hold-seal-execute", "hold-rollback-execute"]);
+    "reshard-dry", "authority-dry", "authority-execute", "bridge-dry", "bridge-execute", "marker-dry", "marker-execute", "hold-dry", "hold-install-execute", "hold-seal-execute", "hold-rollback-execute", "wave-complete-dry"]);
   expect(BACKLOG_OPS_EXECUTE_ENABLED).toBe(true);
   for (const mode of LEGACY_MODES) {
     const exec = mode.endsWith("-execute");
@@ -622,7 +622,7 @@ test("workflow: the proof job runs the presence tests, and every presence file i
 test("workflow: dispatch inputs, gates, one credential step, OIDC, protected vars, counts-only receipt, one op at a time", () => {
   const yml = readFileSync(fileURLToPath(new URL("../../../" + BACKLOG_OPS_WORKFLOW, import.meta.url)), "utf8");
   const code_ = yml.split("\n").filter((l) => !l.trimStart().startsWith("#")).join("\n");
-  expect(yml).toContain("options: [backfill-dry, backfill-execute, export-dry, export-execute, drain-dry, drain-execute, presence-dry, backfill-refresh-dry, backfill-refresh-execute, backfill-catchup-dry, backfill-catchup-execute, reshard-dry, authority-dry, authority-execute, bridge-dry, bridge-execute, marker-dry, marker-execute, hold-dry, hold-install-execute, hold-seal-execute, hold-rollback-execute]");
+  expect(yml).toContain("options: [backfill-dry, backfill-execute, export-dry, export-execute, drain-dry, drain-execute, presence-dry, backfill-refresh-dry, backfill-refresh-execute, backfill-catchup-dry, backfill-catchup-execute, reshard-dry, authority-dry, authority-execute, bridge-dry, bridge-execute, marker-dry, marker-execute, hold-dry, hold-install-execute, hold-seal-execute, hold-rollback-execute, wave-complete-dry]");
   // The FULL binding: an input, its env, and its receipt downloaded (drain-execute with FULL, a catch-up) before the tool step.
   expect(yml).toContain("BACKLOG_OPS_FULL_BACKFILL_RUN: ${{ inputs.full_backfill_run }}");
   expect(yml).toContain("BACKLOG_OPS_SLOTS_READ: ${{ inputs.slots_read }}");
@@ -1346,6 +1346,7 @@ test("workflow: Path B comes from a secret and a variable for export and drain m
   expect(yml).not.toContain("vars.BACKLOG_OPS_NO_HEAD_PARITY_ORGS");
   expect(yml).not.toMatch(/inputs\.[a-z_]*(parity|head)/u);
   const inputs = yml.slice(yml.indexOf("    inputs:"), yml.indexOf("  pull_request:"));
-  // 15 of GitHub's 25 workflow_dispatch inputs (the authority modes added reshard_run and authority_run; the waves wave_id, per_org, previous_run).
-  expect(inputs.match(/^      [a-z_]+:$/gmu)?.length).toBe(15);
+  // 18 of GitHub's 25 workflow_dispatch inputs (the authority modes added reshard_run and authority_run; the waves wave_id, per_org,
+  // previous_run; one org at a time wave_org, predecessor_run, completion_runs).
+  expect(inputs.match(/^      [a-z_]+:$/gmu)?.length).toBe(18);
 });

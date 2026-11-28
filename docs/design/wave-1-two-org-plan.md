@@ -64,8 +64,9 @@ catch-up, the marker chain and the bridge. This needs owner disposition before a
 - the release-versus-erase races in both commit orders.
 
 That release transaction and its race tests belong to **sessions-backlog-integration**. They are not built here.
-Wave 1 also needs three more things: a reviewed two-org scope (an allow-list of two org HASHES, inside the run's
-secret scope, never raw ids) before any mutation; a timed representative FULL; and real reads of old and new events
+Wave 1 also needs three more things: a reviewed org scope before any mutation (now one org at a time, of an ordered
+three-org-hash sequence, each org gated on its predecessor's whole-chain completion: `docs/backlog-ops-workflow.md`
+"Wave-1 enable: one org at a time"; hashes inside the run's secret scope, never raw ids or names); a timed representative FULL; and real reads of old and new events
 plus search resumption. This lane authors no enable without Khaliq's words reaching it directly or delegate-marked
 (AGENTS.md "Relayed approvals").
 

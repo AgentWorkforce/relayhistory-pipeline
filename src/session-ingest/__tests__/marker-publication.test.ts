@@ -421,12 +421,14 @@ const dispatchEnv = (mode: BacklogOpsMode, over: Record<string, string> = {}) =>
     BACKLOG_OPS_FULL_BACKFILL_RUN: RUNS.full, BACKLOG_OPS_RESHARD_RUN: RUNS.reshard };
   if (mode === "marker-execute") {
     base.BACKLOG_OPS_DRY_RUN = DRY; base.BACKLOG_OPS_WAVE_ID = WAVE;
-    base.BACKLOG_OPS_CONFIRMATION = `MARKER-EXECUTE ${SHA} DRY ${DRY} BACKFILL ${RUNS.backfill} FULL ${RUNS.full} RESHARD ${RUNS.reshard} AUTHORITY ${RUNS.authority} WAVE ${WAVE}`;
+    // Wave 1 is one org at a time: the execute names org ORGS[0] (position 0, no predecessor; wave1-one-org.test.ts).
+    base.BACKLOG_OPS_WAVE_ORG = H(ORGS[0]!);
+    base.BACKLOG_OPS_CONFIRMATION = `MARKER-EXECUTE ${SHA} DRY ${DRY} BACKFILL ${RUNS.backfill} FULL ${RUNS.full} RESHARD ${RUNS.reshard} AUTHORITY ${RUNS.authority} WAVE ${WAVE} ORG ${H(ORGS[0]!)}`;
   }
   return { ...base, ...over };
 };
-/** A SYNTHETIC reviewed pair, tests only: the dispatch needs active lists for these modes (the shipped lists are empty). */
-const TEST_LISTS = { marker: ["h_" + "1".repeat(32), "h_" + "2".repeat(32)], hold: ["h_" + "1".repeat(32), "h_" + "2".repeat(32)] };
+/** A SYNTHETIC reviewed three-org sequence, tests only: the dispatch needs an active sequence (the shipped lists are empty). */
+const TEST_LISTS = { marker: [H(ORGS[0]!), H(ORGS[1]!), "h_" + "3".repeat(32)], hold: [H(ORGS[0]!), H(ORGS[1]!), "h_" + "3".repeat(32)] };
 const on = (env: Record<string, string>) => backlogOpsDispatch(env, true, false, false, true, false, TEST_LISTS);
 
 test("dispatch: both marker modes bind AUTHORITY, BACKFILL, FULL and RESHARD; the execute is held, binds its DRY and names the WAVE", () => {
@@ -575,12 +577,12 @@ test("credential step: marker-dry and marker-execute check every bound receipt, 
   const dryRaw = rcpt("marker-dry", DRY, drySummary, { authority_run: RUNS.authority, after_run: RUNS.backfill, full_run: RUNS.full, reshard_run: RUNS.reshard });
   write({ dry: dryRaw });
   const de = on(dispatchEnv("marker-execute", { BACKLOG_OPS_WAVE_ID: dryWave,
-    BACKLOG_OPS_CONFIRMATION: `MARKER-EXECUTE ${SHA} DRY ${DRY} BACKFILL ${RUNS.backfill} FULL ${RUNS.full} RESHARD ${RUNS.reshard} AUTHORITY ${RUNS.authority} WAVE ${dryWave}` }));
+    BACKLOG_OPS_CONFIRMATION: `MARKER-EXECUTE ${SHA} DRY ${DRY} BACKFILL ${RUNS.backfill} FULL ${RUNS.full} RESHARD ${RUNS.reshard} AUTHORITY ${RUNS.authority} WAVE ${dryWave} ORG ${H(ORGS[0]!)}` }));
   const be = checkBoundReceipts(env, de, undefined, SINCE);
   expect(be.wave).toEqual({ id: dryWave, orgs: [{ orgHash: H(ORGS[0]!), epochHash: "h_" + "3".repeat(32) }] });
   const other = "h_" + "5".repeat(32);
   const de2 = on(dispatchEnv("marker-execute", { BACKLOG_OPS_WAVE_ID: other,
-    BACKLOG_OPS_CONFIRMATION: `MARKER-EXECUTE ${SHA} DRY ${DRY} BACKFILL ${RUNS.backfill} FULL ${RUNS.full} RESHARD ${RUNS.reshard} AUTHORITY ${RUNS.authority} WAVE ${other}` }));
+    BACKLOG_OPS_CONFIRMATION: `MARKER-EXECUTE ${SHA} DRY ${DRY} BACKFILL ${RUNS.backfill} FULL ${RUNS.full} RESHARD ${RUNS.reshard} AUTHORITY ${RUNS.authority} WAVE ${other} ORG ${H(ORGS[0]!)}` }));
   expect(code(() => checkBoundReceipts(env, de2, undefined, SINCE))).toBe("backlog_ops_bound_marker_wave");
   write({ dry: dryRaw.replace(`"reshard_run":"${RUNS.reshard}"`, `"reshard_run":"780"`) });
   expect(code(() => checkBoundReceipts(env, de, undefined, SINCE))).toBe("backlog_ops_bound_marker_runs");
@@ -592,7 +594,7 @@ test("credential step: marker-dry and marker-execute check every bound receipt, 
 
 test("workflow: the marker inputs, downloads and secrets; no expression in a run line; no org literal; wave_id is gated", () => {
   const yml = readFileSync(fileURLToPath(new URL("../../../" + BACKLOG_OPS_WORKFLOW, import.meta.url)), "utf8");
-  expect(yml).toContain("marker-dry, marker-execute, hold-dry, hold-install-execute, hold-seal-execute, hold-rollback-execute]");
+  expect(yml).toContain("marker-dry, marker-execute, hold-dry, hold-install-execute, hold-seal-execute, hold-rollback-execute, wave-complete-dry]");
   expect(yml).toContain("  BACKLOG_OPS_WAVE_ID: ${{ inputs.wave_id }}");
   expect(yml).toContain("if: inputs.mode == 'authority-execute' || startsWith(inputs.mode, 'marker-')");
   expect(yml).toContain("if: (startsWith(inputs.mode, 'backfill-catchup-') || startsWith(inputs.mode, 'marker-')) && inputs.authority_run != ''");
@@ -606,7 +608,9 @@ test("workflow: the marker inputs, downloads and secrets; no expression in a run
   for (const b of blockRuns) expect(b).not.toContain("${{");
   expect(yml).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/u);
   expect(yml.match(/BACKLOG_OPS_ORGS: \$\{\{ (.*) \}\}/u)![1]).toBe("secrets.BACKLOG_OPS_ORGS");
-  expect(yml).not.toMatch(/inputs\.(?!per_org\b)[a-z_]*org/u); // per_org is a flag, never an org
+  // per_org is a flag, never an org; wave_org is an org HASH (h_ + 32 hex: a raw id is refused below), never an id.
+  expect(yml).not.toMatch(/inputs\.(?!per_org\b|wave_org\b)[a-z_]*org/u);
+  expect(code(() => on(dispatchEnv("marker-execute", { BACKLOG_OPS_WAVE_ORG: ORGS[0]! })))).toBe("backlog_ops_wave_org");
   // Every input with its dispatch check: wave_id is refused on every mode but marker-execute.
   for (const mode of ["backfill-dry", "drain-execute", "authority-execute", "marker-dry"] as BacklogOpsMode[])
     expect(code(() => backlogOpsDispatch({ BACKLOG_OPS_MODE: mode, BACKLOG_OPS_SHA: SHA, BACKLOG_OPS_WAVE_ID: WAVE }, true, true, true, true))).not.toBeNull();

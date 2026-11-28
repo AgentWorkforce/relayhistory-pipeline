@@ -38,13 +38,17 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && format('backlog ops {0
 # code (BACKLOG_OPS_MARKER_EXECUTE_ENABLED). Org ids reach no input, run-name, log line or receipt: wave_id is a hash.
 # hold-dry (read only) and hold-install-/hold-seal-/hold-rollback-execute (the 062320 hold's lifecycle; each binds a
 # hold-dry, the seal also the FULL it seals and binds via 062340 _bind) are HELD in code (BACKLOG_OPS_HOLD_EXECUTE_ENABLED).
+# Wave 1 runs ONE org at a time (src/session-ingest/wave-sequence.ts): hold and marker executes and wave-complete-dry
+# name the org as a hash (wave_org; confirmation ORG <hash>), the secret scope must be exactly that org, and an org
+# past the sequence's first position binds its predecessor's wave-complete-dry (predecessor_run). wave-complete-dry
+# (DRY ONLY, no credential) checks every step of one org's chain (completion_runs) and records the completion.
 # Push and pull_request run only the credential-free tests (no secrets, no environment).
 on:
   workflow_dispatch:
     inputs:
       mode:
         type: choice
-        options: [backfill-dry, backfill-execute, export-dry, export-execute, drain-dry, drain-execute, presence-dry, backfill-refresh-dry, backfill-refresh-execute, backfill-catchup-dry, backfill-catchup-execute, reshard-dry, authority-dry, authority-execute, bridge-dry, bridge-execute, marker-dry, marker-execute, hold-dry, hold-install-execute, hold-seal-execute, hold-rollback-execute]
+        options: [backfill-dry, backfill-execute, export-dry, export-execute, drain-dry, drain-execute, presence-dry, backfill-refresh-dry, backfill-refresh-execute, backfill-catchup-dry, backfill-catchup-execute, reshard-dry, authority-dry, authority-execute, bridge-dry, bridge-execute, marker-dry, marker-execute, hold-dry, hold-install-execute, hold-seal-execute, hold-rollback-execute, wave-complete-dry]
         default: backfill-dry
         required: true
       sha:
@@ -87,6 +91,18 @@ on:
         description: 'A per_org execute only (optional) - an earlier incomplete run of the same execute at the same sha with the same bindings; its completed orgs are carried and only the outstanding orgs run; empty otherwise'
         type: string
         default: ""
+      wave_org:
+        description: 'Wave 1, one org at a time - the org''s HASH (h_ + 32 hex, never an id): required on hold executes, marker-execute and wave-complete-dry, optional on any other mode except presence-dry; the secret scope must be exactly this org of the reviewed sequence'
+        type: string
+        default: ""
+      predecessor_run:
+        description: 'An execute of a wave org past the first position (not hold-rollback-execute) - the previous org''s successful wave-complete-dry; empty otherwise'
+        type: string
+        default: ""
+      completion_runs:
+        description: 'wave-complete-dry only - every step of the org''s chain as kind=run, space separated, in order: install full seal authority catchup reshard marker export drain verify'
+        type: string
+        default: ""
       max_objects:
         description: Drain modes only - per-run object budget (empty = unbounded)
         type: string
@@ -100,7 +116,7 @@ on:
         type: string
         default: ""
       confirmation:
-        description: 'Execute: <MODE uppercase> <sha> DRY <dry_run> [BACKFILL <backfill_run>] [FULL <full_backfill_run>] [EXPORT <export_run>] [RESHARD <reshard_run>] [AUTHORITY <authority_run>] (catch-up: BACKFILL-CATCHUP-EXECUTE <sha> DRY <dry_run> FULL <full_backfill_run> [AUTHORITY <authority_run>]; AUTHORITY-EXECUTE <sha> DRY <dry_run> BACKFILL <backfill_run> FULL <full_backfill_run> RESHARD <reshard_run>; MARKER-EXECUTE <sha> DRY <dry_run> BACKFILL <backfill_run> FULL <full_backfill_run> RESHARD <reshard_run> AUTHORITY <authority_run> WAVE <wave_id>; a per_org retry adds PREVIOUS <previous_run>; with per_org, an execute''s confirmation ends with PER_ORG). Dry modes: empty'
+        description: 'Execute: <MODE uppercase> <sha> DRY <dry_run> [BACKFILL <backfill_run>] [FULL <full_backfill_run>] [EXPORT <export_run>] [RESHARD <reshard_run>] [AUTHORITY <authority_run>] (catch-up: BACKFILL-CATCHUP-EXECUTE <sha> DRY <dry_run> FULL <full_backfill_run> [AUTHORITY <authority_run>]; AUTHORITY-EXECUTE <sha> DRY <dry_run> BACKFILL <backfill_run> FULL <full_backfill_run> RESHARD <reshard_run>; MARKER-EXECUTE <sha> DRY <dry_run> BACKFILL <backfill_run> FULL <full_backfill_run> RESHARD <reshard_run> AUTHORITY <authority_run> WAVE <wave_id>; a per_org retry adds PREVIOUS <previous_run>; a wave org''s execute adds ORG <wave_org> and, past the first position, PREDECESSOR <predecessor_run>; with per_org, an execute''s confirmation ends with PER_ORG). Dry modes: empty'
         type: string
         default: ""
   pull_request:
@@ -126,6 +142,8 @@ on:
       - src/session-ingest/hold-lifecycle.ts
       - src/session-ingest/__tests__/hold-lifecycle*
       - src/session-ingest/__tests__/wave1-enable*
+      - src/session-ingest/__tests__/wave1-one-org*
+      - src/session-ingest/wave-sequence.ts
       - src/session-ingest/__tests__/backlog-wave*
       - src/session-ingest/__tests__/marker-publication*
       - src/session-ingest/__tests__/org-wave*
@@ -168,6 +186,8 @@ on:
       - src/session-ingest/hold-lifecycle.ts
       - src/session-ingest/__tests__/hold-lifecycle*
       - src/session-ingest/__tests__/wave1-enable*
+      - src/session-ingest/__tests__/wave1-one-org*
+      - src/session-ingest/wave-sequence.ts
       - src/session-ingest/__tests__/backlog-wave*
       - src/session-ingest/__tests__/marker-publication*
       - src/session-ingest/__tests__/org-wave*
@@ -212,6 +232,9 @@ env:
   BACKLOG_OPS_WAVE_ID: ${{ inputs.wave_id }}
   BACKLOG_OPS_PER_ORG: ${{ inputs.per_org }}
   BACKLOG_OPS_PREVIOUS_RUN: ${{ inputs.previous_run }}
+  BACKLOG_OPS_WAVE_ORG: ${{ inputs.wave_org }}
+  BACKLOG_OPS_PREDECESSOR_RUN: ${{ inputs.predecessor_run }}
+  BACKLOG_OPS_COMPLETION_RUNS: ${{ inputs.completion_runs }}
   BACKLOG_OPS_MAX_OBJECTS: ${{ inputs.max_objects }}
   BACKLOG_OPS_SLOTS_READ: ${{ inputs.slots_read }}
   BACKLOG_OPS_SLOT_PACE_MS: ${{ inputs.slot_pace_ms }}
@@ -243,7 +266,7 @@ jobs:
         run: |
           bun test --timeout 120000 ./src/session-ingest/__tests__/org-wave.test.ts ./src/session-ingest/__tests__/marker-publication.test.ts ./src/session-ingest/__tests__/backlog-wave.test.ts
           bun test --timeout 300000 ./src/session-ingest/__tests__/marker-publication.pglite.test.ts
-          bun test --timeout 300000 ./src/session-ingest/__tests__/hold-lifecycle.test.ts ./src/session-ingest/__tests__/hold-lifecycle.pglite.test.ts ./src/session-ingest/__tests__/wave1-enable.test.ts
+          bun test --timeout 300000 ./src/session-ingest/__tests__/hold-lifecycle.test.ts ./src/session-ingest/__tests__/hold-lifecycle.pglite.test.ts ./src/session-ingest/__tests__/wave1-enable.test.ts ./src/session-ingest/__tests__/wave1-one-org.test.ts
       - name: Relocated-ledger stores and fork guard of the backfill and the drain (in-process fake buckets, no credentials)
         run: bun test --timeout 120000 ./src/session-ingest/__tests__/ledger-tool-store.test.ts
       - name: The drain and the backfill end to end, routed and single-bucket (scratch stores, in-process PGlite, no credentials)
@@ -303,11 +326,11 @@ jobs:
           bun-version: 1.4.2
       - name: Install without credentials
         run: bun install --frozen-lockfile
-      # The wave-1 enable (marker and hold executes only): the scope must be EXACTLY the reviewed two-org-hash pair. This
+      # The wave-1 enable (one org at a time): the scope must be EXACTLY wave_org, one org of the reviewed sequence. This
       # step gets the BACKLOG_OPS_ORGS secret and nothing else, and runs before every step that holds another secret, so a
       # refused scope ends the job before the database URL, the Cloudflare token or the role session reach any step.
-      - name: Check the wave-1 enabled scope (marker and hold executes)
-        if: inputs.mode == 'marker-execute' || (startsWith(inputs.mode, 'hold-') && endsWith(inputs.mode, '-execute'))
+      - name: Check the wave-1 enabled scope (marker and hold executes, wave-complete-dry, any run naming wave_org)
+        if: inputs.mode == 'marker-execute' || (startsWith(inputs.mode, 'hold-') && endsWith(inputs.mode, '-execute')) || inputs.mode == 'wave-complete-dry' || inputs.wave_org != ''
         env:
           BACKLOG_OPS_ORGS: ${{ secrets.BACKLOG_OPS_ORGS }}
         run: bun scripts/backlog-ops-scope-check.ts
@@ -371,6 +394,29 @@ jobs:
           repository: ${{ github.repository }}
           run-id: ${{ inputs.authority_run }}
           github-token: ${{ github.token }}
+      - name: Download the predecessor org's completion receipt (a wave org's execute past the first position)
+        if: inputs.predecessor_run != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: backlog-ops-receipt
+          path: ${{ runner.temp }}/backlog-ops-bound/predecessor
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.predecessor_run }}
+          github-token: ${{ github.token }}
+      - name: Download every completion step's receipt (wave-complete-dry; the run ids come from the gate's validated output)
+        if: inputs.mode == 'wave-complete-dry'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMPLETION_RUNS: ${{ steps.recheck.outputs.completion_runs }}
+        run: |
+          set -euo pipefail
+          test -n "$COMPLETION_RUNS"
+          for pair in $COMPLETION_RUNS; do
+            kind="${pair%%=*}"; run="${pair#*=}"
+            case "$kind" in install|full|seal|authority|catchup|reshard|marker|export|drain|verify) ;; *) exit 1 ;; esac
+            case "$run" in ''|*[!0-9]*) exit 1 ;; esac
+            gh run download "$run" -R "$GITHUB_REPOSITORY" -n backlog-ops-receipt -D "$RUNNER_TEMP/backlog-ops-bound/completion_$kind"
+          done
       - name: Download the previous incomplete run's receipt (a per_org retry with previous_run)
         if: inputs.previous_run != ''
         uses: actions/download-artifact@v4

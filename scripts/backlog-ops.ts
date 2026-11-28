@@ -50,6 +50,8 @@ import {
   BACKLOG_OPS_ENABLED_ORG_HASHES,
   enabledListsActive,
   requireScopeEnabled,
+  isWaveMode,
+  needsPredecessor,
   type EnabledOrgHashes,
   enabledScope,
   BACKLOG_OPS_RECEIPT_FILE,
@@ -87,6 +89,7 @@ import {
   toolOf,
   refuseBacklogOps as refuse,
   type BacklogOpsDispatch,
+  type BacklogOpsMode,
 } from "../src/session-ingest/backlog-ops.ts";
 import { checkAuthorityDryReceipt, checkBaselineReceipt, checkReshardReceipt } from "../src/session-ingest/backlog-authority.ts";
 import { authorityReceiptSummary, type AuthorityReceiptKind } from "../src/session-ingest/backlog-authority-schema.ts";
@@ -95,6 +98,7 @@ import { isWaveReceipt, mergeBaselines, orgScopeId, waveConcurrencyFor, waveRece
 import { runWave, waveId as waveIdOf } from "../src/session-ingest/org-wave.ts";
 import { checkHoldDryReceipt, holdReceiptSummary, type HoldStep } from "../src/session-ingest/hold-lifecycle.ts";
 import { evidenceHash } from "../src/session-ingest/authority-evidence.ts";
+import { checkCompletionStep, checkPredecessor, completionSummary, WAVE_COMPLETION_STEPS } from "../src/session-ingest/wave-sequence.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 /** The only parent variables a child inherits (plus the AWS session the parent adds). */
@@ -351,9 +355,10 @@ function runChild(child: ChildSpec): Promise<{ code: number; stdout: string }> {
 export async function backlogOpsRun(
   env: Record<string, string | undefined>,
   deps: { fetcher?: typeof fetch; runChild?: (child: ChildSpec) => Promise<{ code: number; stdout: string }>;
-    /** TESTS ONLY: a synthetic reviewed pair (production always uses the shipped lists). */ enabledOrgHashes?: EnabledOrgHashes } = {},
+    /** TESTS ONLY: a synthetic reviewed sequence (production always uses the shipped, empty sequences). */ enabledOrgHashes?: EnabledOrgHashes } = {},
 ) {
-  const d = backlogOpsDispatch(env);
+  // The injected sequence (tests only) reaches the dispatch too, so the credential step's own one-org check is testable.
+  const d = deps.enabledOrgHashes ? backlogOpsDispatch(env, undefined, undefined, undefined, undefined, undefined, deps.enabledOrgHashes) : backlogOpsDispatch(env);
   if (env.GITHUB_SHA !== d.sha || !/^[1-9][0-9]*$/u.test(env.GITHUB_RUN_ID ?? "")) refuse("backlog_ops_checkout");
   // presence-dry's session id (and, for every other mode, that none was passed), before any credential. Never logged:
   // GitHub masks the secret's value, and no ::add-mask:: line is echoed for it.
@@ -365,12 +370,20 @@ export async function backlogOpsRun(
   const nhp = backlogOpsNoHeadParity(env, d, scope);
   for (const org of nhp?.orgs ?? []) console.log(`::add-mask::${org}`);
   const since = backlogOpsRevisionsSince(env, d);
-  // The wave-1 enable (backlog-ops.ts): a marker or hold execute only for a scope whose org hashes are exactly the reviewed pair,
-  // checked before any credential. It always applies: no global switch or legacy boolean skips it.
+  // The wave-1 enable (backlog-ops.ts, wave-sequence.ts): a marker or hold execute, a wave-complete-dry, and any run naming
+  // a wave_org act only when the secret scope is EXACTLY wave_org, one org of the reviewed sequence, checked before any
+  // credential. It always applies: no global switch or legacy boolean skips it.
   const scopeHashes = scope.orgs ? scope.orgs.map((o) => evidenceHash("org", o)) : null;
   const lists = deps.enabledOrgHashes ?? BACKLOG_OPS_ENABLED_ORG_HASHES;
-  if (d.mode === "marker-execute") requireScopeEnabled(scopeHashes, lists, "marker", "backlog_ops_marker_scope_not_enabled");
-  if (isHold(d.mode) && isExecute(d.mode)) requireScopeEnabled(scopeHashes, lists, "hold", "backlog_ops_hold_scope_not_enabled");
+  const position = waveScopePosition(d, scopeHashes, lists);
+  const paths0 = backlogOpsPaths(env);
+  // Past position 0 an execute (not a rollback) binds org k - 1's completion: its receipt must be that completion.
+  if (position !== null && needsPredecessor(d.mode, position)) {
+    const raw = (() => { try { return readFileSync(paths0.bound("predecessor"), "utf8"); } catch { return refuse("backlog_ops_predecessor_missing"); } })();
+    try { checkPredecessor(raw, lists.hold, position, d.predecessorRun!); } catch { refuse("backlog_ops_predecessor_incomplete"); }
+  }
+  // wave-complete-dry reads receipts only: no credential, no tool, no database or bucket.
+  if (d.mode === "wave-complete-dry") return waveCompleteDry(env, d, scope.id, scope.orgs![0]!, lists.hold, position!, paths0);
   // The authority modes' Cloudflare token (shape; and empty for every other mode), before any credential.
   backlogOpsCloudflareToken(env, d);
   const t = backlogOpsTarget(env), spec = backlogOpsToolArgs(d, t, scope, isCatchup(d.mode) || isBridge(d.mode) ? since : null, toolOf(d.mode) === "export" ? nhp : null);
@@ -459,6 +472,46 @@ export async function backlogOpsRun(
   writePrivate(paths.receipt, receipt);
   console.log("backlog_ops_receipt " + JSON.stringify(receipt));
   return exit;
+}
+
+/**
+ * The one-org rule for this run (null: not a wave run): a wave mode, or any mode naming wave_org, refuses unless the
+ * secret scope is exactly wave_org, an org of the active sequence. Returns the org's position.
+ */
+export function waveScopePosition(d: BacklogOpsDispatch, scopeHashes: readonly string[] | null, lists: EnabledOrgHashes): number | null {
+  if (!isWaveMode(d.mode) && !d.waveOrg) return null;
+  const which = d.mode === "marker-execute" ? "marker" : "hold";
+  const code = d.mode === "marker-execute" ? "backlog_ops_marker_scope_not_enabled" : isHold(d.mode) ? "backlog_ops_hold_scope_not_enabled" : "backlog_ops_wave_scope_not_enabled";
+  return requireScopeEnabled(scopeHashes, lists, which, code, d.waveOrg ?? null);
+}
+
+/**
+ * wave-complete-dry: every bound step of the org's chain (the gate proved each is a successful first attempt at this
+ * commit, in order, under BACKLOG_OPS_COMPLETION_MAX_AGE_MS) must be a complete, exit-0, one-org receipt for this
+ * wave org, dispatched with the predecessor its position needs. Writes the completion (hashes and run ids only) that
+ * the next org's executes bind; refuses `backlog_ops_completion_<kind>` on the first step that is absent or fails.
+ */
+export function waveCompleteDry(env: Record<string, string | undefined>, d: BacklogOpsDispatch, scopeId: string, org: string, seq: readonly string[], position: number,
+  paths: ReturnType<typeof backlogOpsPaths>, read: (p: string) => string = (p) => readFileSync(p, "utf8")): number {
+  const steps = WAVE_COMPLETION_STEPS.map((st) => {
+    const run = d.completionRuns!.get(st.kind)!;
+    const raw = (() => { try { return read(paths.bound(`completion_${st.kind}`)); } catch { return refuse(`backlog_ops_completion_${st.kind}`); } })();
+    let receipt_sha256: string;
+    try {
+      receipt_sha256 = checkCompletionStep(st.kind, raw, { sha: d.sha, run, mode: st.mode, scopeId, waveOrg: d.waveOrg!,
+        predecessorRequired: needsPredecessor(st.mode as BacklogOpsMode, position) });
+      // The verifies and the evidence by their own validators (backlog-authority.ts), over this one org: both reshard
+      // verifies passed after the catch-up; the authority-dry is the unbound evidence the catch-up's baseline names.
+      if (st.kind === "reshard" || st.kind === "verify") checkReshardReceipt(raw, [org], d.completionRuns!.get("catchup")!);
+      if (st.kind === "authority") checkAuthorityDryReceipt(raw, [org]);
+    } catch { return refuse(`backlog_ops_completion_${st.kind}`); }
+    return { kind: st.kind, run, receipt_sha256 };
+  });
+  if (existsSync(paths.receipt)) refuse("backlog_ops_receipt_exists");
+  const receipt = { ...backlogOpsReceipt(d, env.GITHUB_RUN_ID!, 0, "{}", scopeId), summary: completionSummary(seq, position, steps) };
+  writePrivate(paths.receipt, receipt);
+  console.log("backlog_ops_receipt " + JSON.stringify(receipt));
+  return 0;
 }
 
 /** The runs a wave receipt's dispatch bound, by kind (a per-org retry must bind exactly the same). */
@@ -658,10 +711,9 @@ export function markerWaveBound(env: Record<string, string | undefined>, d: Back
  */
 export function backlogOpsScopeCheck(env: Record<string, string | undefined>, lists: EnabledOrgHashes = BACKLOG_OPS_ENABLED_ORG_HASHES): "checked" | "not_applicable" {
   const d = backlogOpsDispatch(env, undefined, undefined, undefined, undefined, undefined, lists);
-  if (!(d.mode === "marker-execute" || (isHold(d.mode) && isExecute(d.mode)))) return "not_applicable";
+  if (!isWaveMode(d.mode) && !d.waveOrg) return "not_applicable";
   const scope = backlogOpsScope(env);
-  requireScopeEnabled(scope.orgs ? scope.orgs.map((o) => evidenceHash("org", o)) : null, lists, d.mode === "marker-execute" ? "marker" : "hold",
-    d.mode === "marker-execute" ? "backlog_ops_marker_scope_not_enabled" : "backlog_ops_hold_scope_not_enabled");
+  waveScopePosition(d, scope.orgs ? scope.orgs.map((o) => evidenceHash("org", o)) : null, lists);
   return "checked";
 }
 

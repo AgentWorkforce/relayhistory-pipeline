@@ -5,7 +5,7 @@
  *   bun scripts/backlog-hold.ts dry --sha <sha> --org <org> ...                         stdin {"dbUrl"}
  *   bun scripts/backlog-hold.ts install|seal|rollback --sha <sha> --dry-run <id> --org <org> ...
  *       stdin {"dbUrl", "approved": [...], "full"?: {...} (seal), "evidence"?: <hex64> (rollback)}
- *       Every execute is refused unless its --org set is EXACTLY the reviewed enabled pair (backlog-ops.ts requireScopeEnabled;
+ *       Every execute is refused unless its --org set is EXACTLY one org of the reviewed wave sequence (backlog-ops.ts requireScopeEnabled;
  *       the lists are empty in this tree, so it is always refused).
  *
  * The dry's sessions are read-only (default_transaction_read_only=on). An execute's statements run in one READ
@@ -79,7 +79,7 @@ export function pgHoldSession(client: { query(text: string, params?: unknown[]):
 export async function main(argv: readonly string[], deps: { stdin?: () => string; /** TESTS ONLY */ enabledOrgHashes?: EnabledOrgHashes } = {}) {
   const a = parseHoldArgs(argv);
   if (a.step !== "dry") {
-    try { requireScopeEnabled(a.orgs.map((o) => evidenceHash("org", o)), deps.enabledOrgHashes ?? BACKLOG_OPS_ENABLED_ORG_HASHES, "hold", "hold_execute_held"); }
+    try { const h = a.orgs.map((o) => evidenceHash("org", o)); requireScopeEnabled(h, deps.enabledOrgHashes ?? BACKLOG_OPS_ENABLED_ORG_HASHES, "hold", "hold_execute_held", h.length === 1 ? h[0]! : null); }
     catch { fail("hold_execute_held"); }
   }
   const input = holdStdin((deps.stdin ?? (() => readFileSync(0, "utf8")))().split("\n")[0] ?? "", a.step);
