@@ -220,6 +220,27 @@ describe.skipIf(!url)("background publisher actual PostgreSQL admission",()=>{
   expect((await d.pool.query("SELECT cleanup_state FROM sessions.ingest_stage_intents")).rows[0].cleanup_state).toBe("retired");
   expect((await d.pool.query("SELECT state FROM sessions.ingest_publication_attempts")).rows[0].state).toBe("published");
  },15000);
+ test("T144 062520: the actual canonical publish arms through the session_index trigger, in its own transaction, only with the brief control on",async()=>{
+  for(const on of [false,true]){
+   const d=await fixture();
+   if(on)await d.pool.query(`INSERT INTO sessions.session_intel_controls(scope,org_id,workspace_id,feature,enabled,updated_by)
+    VALUES('global',NULL,NULL,'brief',true,'test'),('workspace',$1,$2,'brief',true,'test')`,[TENANT.orgId,TENANT.workspaceId]);
+   await publishBufferedStage({rpc:d.rpc,target:d.target,store:()=>d.store},d.stage,{enabled:true,maxJobMs:10000,heartbeatMs:100});
+   expect((await d.pool.query("SELECT state FROM sessions.ingest_publication_attempts")).rows[0].state).toBe("published");
+   const arms=(await d.pool.query(`SELECT a.armed_revision=s.revision AS revision_ok,a.armed_key=s.manifest_key AS key_ok,
+     a.armed_sha IS NOT DISTINCT FROM s.content_sha256 AS sha_ok,a.armed_etag=s.manifest_etag AS etag_ok,a.armed_etag IS NOT NULL AS provable,a.armed_ended
+     FROM sessions.session_brief_arms a JOIN sessions.session_index s USING(org_id,workspace_id,harness,session_id,machine_id)`)).rows;
+   const wakeups=(await d.pool.query("SELECT generation::text,round(extract(epoch FROM due_at-pending_since))::int due_s FROM sessions.session_brief_wakeups")).rows;
+   if(!on){expect(arms).toEqual([]);expect(wakeups).toEqual([]);continue;}
+   // The publish supplies the notification etag: a provable identity; ended stays false (no end marker on session_index).
+   expect(arms).toEqual([{revision_ok:true,key_ok:true,sha_ok:true,etag_ok:true,provable:true,armed_ended:false}]);
+   expect(wakeups).toEqual([{generation:"1",due_s:8}]); // first brief: pending + 8 s
+   // The consumer's legacy re-index of the same object-landed commit is an equal-revision write: refused, no re-arm.
+   const p=(await d.pool.query("SELECT * FROM sessions.session_index")).rows[0];
+   await d.pool.query("SELECT * FROM sessions.upsert_session_index($1::jsonb)",[JSON.stringify([{...p,content_sha256:p.content_sha256?"\\x"+Buffer.from(p.content_sha256).toString("hex"):null}])]);
+   expect((await d.pool.query("SELECT generation::text FROM sessions.session_brief_wakeups")).rows).toEqual([{generation:"1"}]);
+  }
+ },60000);
  test("062210: the real publisher and an upload complete while try-lock T2 flips run back to back (no queued exclusive, no stall)",async()=>{
   const d=await fixture();
   await d.pool.query("SELECT sessions.lazy_ack_t2_set_gate('fenced')");

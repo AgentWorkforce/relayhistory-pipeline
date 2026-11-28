@@ -716,8 +716,8 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     sql: "SELECT EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.buffered_search_feed_page(jsonb)') AND prosecdef AND prosrc LIKE '%coalesce(c.after_created_at,c.since-interval%' AND 'plan_cache_mode=force_custom_plan'=ANY(proconfig)) AS applied",
   },
   "upstream:20261105062520_session_brief_trailing.sql": {
-    evidence: "column sessions.session_brief_wakeups.trailing_since (T144 trailing state)",
-    sql: column("sessions.session_brief_wakeups", "trailing_since"),
+    evidence: "column sessions.session_brief_wakeups.trailing_since, function sessions.session_brief_arm_v1 and the session_briefs_forget body that erases sessions.session_brief_arms, and the session_brief_arm_on_index trigger on sessions.session_index (T144)",
+    sql: "SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('sessions.session_brief_wakeups') AND attname='trailing_since' AND NOT attisdropped) AND to_regprocedure('sessions.session_brief_arm_v1(text,text,text,text,text,bigint,text,bytea,text,boolean)') IS NOT NULL AND EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.session_briefs_forget()') AND prosrc LIKE '%session_brief_arms%') AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('sessions.session_index') AND tgname='session_brief_arm_on_index' AND NOT tgisinternal) AS applied",
   },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",
