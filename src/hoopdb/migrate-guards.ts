@@ -2444,15 +2444,24 @@ export function pendingExecuteGrants(pendingSql: readonly string[]): Set<string>
     const visible = grantVisibleText(sql);
     for (const m of visible.matchAll(statement)) {
       const [t0, t1] = m.indices![1]!, [r0, r1] = m.indices![2]!;
-      const targets = sql.slice(t0, t1).toLowerCase(), roleText = sql.slice(r0, r1).toLowerCase();
-      if (/\bwith\s+grant\s+option\b/.test(roleText) || /\bgranted\s+by\b/.test(roleText)) continue;
-      const roles = roleText.split(",").map((r) => r.trim().replace(/^"([a-z_][a-z0-9_]*)"$/u, "$1"));
+      // Quoted identifiers are case-sensitive in PostgreSQL and unquoted ones fold to lower case. So a quoted name or
+      // role is accepted only when it is ALREADY a lower-case plain identifier (it then names exactly what its folded
+      // spelling names). This is checked on the original text BEFORE any folding. A quoted mixed-case name
+      // ("Receiver", "Sessions") refuses the whole statement: under-credit, never another object's key.
+      const rawTargets = sql.slice(t0, t1), rawRoles = sql.slice(r0, r1);
+      if (/\bwith\s+grant\s+option\b/iu.test(rawRoles) || /\bgranted\s+by\b/iu.test(rawRoles)) continue;
+      const roles = rawRoles.split(",").map((r) => {
+        const t = r.trim();
+        const q = /^"([a-z_][a-z0-9_]*)"$/u.exec(t);
+        return q ? q[1]! : t.includes('"') ? "" : t.toLowerCase();
+      });
       if (roles.some((r) => !/^[a-z_][a-z0-9_]*$/.test(r))) continue;
       // Conservative refusal: the target split and normalizeGrantTarget's paren match do not track quoting. A quoted
-      // name segment is accepted only as a plain identifier ("sessions"."fn"); any other quote, in particular any quote
-      // in an argument list (a quoted parameter name, a literal), credits nothing for the whole statement.
-      const unquotedNames = targets.replace(/"([a-z_][a-z0-9_$]*)"(?=\s*[.(])/gu, "$1");
-      if (/["'$]/u.test(unquotedNames.replace(/\$(?=[a-z0-9_]*\s*[.(])/gu, "")) || /\([^)]*["'$]/u.test(unquotedNames)) continue;
+      // name segment is accepted only as a lower-case plain identifier ("sessions"."fn"); any other quote, in particular
+      // any quote in an argument list (a quoted parameter name, a literal), credits nothing for the whole statement.
+      const dequoted = rawTargets.replace(/"([a-z_][a-z0-9_$]*)"(?=\s*[.(])/gu, "$1");
+      if (/["'$]/u.test(dequoted.replace(/\$(?=[a-z0-9_]*\s*[.(])/giu, "")) || /\([^)]*["'$]/u.test(dequoted)) continue;
+      const unquotedNames = dequoted.toLowerCase();
       for (const target of splitTopLevel(unquotedNames)) {
         const fn = normalizeGrantTarget(target);
         if (fn) for (const role of roles) grants.add(`${fn} ${role}:EXECUTE`);

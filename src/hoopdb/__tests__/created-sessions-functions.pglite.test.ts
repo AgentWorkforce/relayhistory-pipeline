@@ -267,6 +267,45 @@ describe("createdSessionsFunctions, catalogue-backed", () => {
     }
   });
 
+  test("GRANT quoted-identifier case: a quoted mixed-case role, schema or function is never credited as its folded spelling", async () => {
+    const db = new PGlite();
+    open.push(db);
+    // Pipeline (77017fd000a1) and d5 (27623d18c3ab): quoted identifiers are case-sensitive; folding "Receiver" to
+    // receiver credited a different role. Only a quoted segment that is already lower case may be dequoted.
+    await db.exec(`CREATE SCHEMA sessions; CREATE SCHEMA "Sessions";
+      CREATE ROLE receiver; CREATE ROLE "Receiver"; CREATE ROLE role_b; CREATE ROLE "Role_B";
+      CREATE FUNCTION sessions.h(a text) RETURNS void LANGUAGE sql AS 'SELECT';
+      CREATE FUNCTION sessions."H"(a text) RETURNS void LANGUAGE sql AS 'SELECT';
+      CREATE FUNCTION "Sessions".h(a text) RETURNS void LANGUAGE sql AS 'SELECT';
+      CREATE FUNCTION sessions.two(a integer) RETURNS void LANGUAGE sql AS 'SELECT';
+      REVOKE ALL ON FUNCTION sessions.h(text), sessions."H"(text), "Sessions".h(text), sessions.two(integer) FROM PUBLIC;`);
+    const priv = async (role: string, fn: string) =>
+      (await db.query<{ p: boolean }>("SELECT has_function_privilege($1, $2::regprocedure, 'EXECUTE') p", [role, fn])).rows[0]!.p;
+    const cases: Array<[string, string[]]> = [
+      // Uncredited: each names an object other than its lower-case folded spelling.
+      ['GRANT EXECUTE ON FUNCTION sessions.h(text) TO "Receiver";', []],
+      ['GRANT EXECUTE ON FUNCTION "Sessions".h(text) TO receiver;', []],
+      ['GRANT EXECUTE ON FUNCTION sessions."H"(text) TO receiver;', []],
+      ['GRANT EXECUTE ON FUNCTION "sessions"."two"(integer) TO "Role_B";', []],
+      // Credited: quoted segments already lower case, and unquoted names (which PostgreSQL folds itself).
+      ['GRANT EXECUTE ON FUNCTION "sessions"."two"(integer) TO "role_b";', ["sessions.two(integer) role_b:EXECUTE"]],
+      ['GRANT EXECUTE ON FUNCTION Sessions.H(Text) TO Receiver;', ["sessions.h(text) receiver:EXECUTE"]],
+    ];
+    for (const [grant, want] of cases) expect([grant, [...pendingExecuteGrants([grant])].sort()]).toEqual([grant, want]);
+    // The live ACL: the mixed-case grants changed the quoted objects only, never their folded namesakes.
+    for (const [grant] of cases.slice(0, 4)) await db.exec(grant);
+    expect(await priv('"Receiver"', "sessions.h(text)")).toBe(true);
+    expect(await priv("receiver", "sessions.h(text)")).toBe(false);
+    expect(await priv("receiver", '"Sessions".h(text)')).toBe(true);
+    expect(await priv("receiver", 'sessions."H"(text)')).toBe(true);
+    expect(await priv('"Role_B"', "sessions.two(integer)")).toBe(true);
+    expect(await priv("role_b", "sessions.two(integer)")).toBe(false);
+    // The credited positives are exactly what PostgreSQL grants.
+    for (const [grant] of cases.slice(4)) await db.exec(grant);
+    expect(await priv("role_b", "sessions.two(integer)")).toBe(true);
+    expect(await priv("receiver", "sessions.h(text)")).toBe(true);
+  });
+
   test("the defaults without quotes are credited exactly (the case the DEFAULT strip exists for)", async () => {
     const db = new PGlite();
     open.push(db);
