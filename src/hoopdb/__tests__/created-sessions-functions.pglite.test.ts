@@ -294,16 +294,49 @@ describe("createdSessionsFunctions, catalogue-backed", () => {
     for (const [grant, want] of cases) expect([grant, [...pendingExecuteGrants([grant])].sort()]).toEqual([grant, want]);
     // The live ACL: the mixed-case grants changed the quoted objects only, never their folded namesakes.
     for (const [grant] of cases.slice(0, 4)) await db.exec(grant);
-    expect(await priv('"Receiver"', "sessions.h(text)")).toBe(true);
+    expect(await priv("Receiver", "sessions.h(text)")).toBe(true);
     expect(await priv("receiver", "sessions.h(text)")).toBe(false);
     expect(await priv("receiver", '"Sessions".h(text)')).toBe(true);
     expect(await priv("receiver", 'sessions."H"(text)')).toBe(true);
-    expect(await priv('"Role_B"', "sessions.two(integer)")).toBe(true);
+    expect(await priv("Role_B", "sessions.two(integer)")).toBe(true);
     expect(await priv("role_b", "sessions.two(integer)")).toBe(false);
     // The credited positives are exactly what PostgreSQL grants.
     for (const [grant] of cases.slice(4)) await db.exec(grant);
     expect(await priv("role_b", "sessions.two(integer)")).toBe(true);
     expect(await priv("receiver", "sessions.h(text)")).toBe(true);
+  });
+
+  test("unquoted names fold ASCII A-Z only, as PostgreSQL does: a Kelvin sign role or function is never credited as k", async () => {
+    const db = new PGlite();
+    open.push(db);
+    // Pipeline (76654780c3bb): JS toLowerCase folds U+212A KELVIN SIGN to ASCII "k"; PostgreSQL does not, so the
+    // unquoted name names a different role or function. Built at run time so this file stays ASCII.
+    const KV = String.fromCodePoint(0x212a);
+    await db.exec(`CREATE SCHEMA sessions; CREATE ROLE k; CREATE ROLE ${KV}; CREATE ROLE receiver;
+      CREATE FUNCTION sessions.k(a text) RETURNS void LANGUAGE sql AS 'SELECT';
+      CREATE FUNCTION sessions.${KV}(a text) RETURNS void LANGUAGE sql AS 'SELECT';
+      CREATE FUNCTION sessions.h(a text) RETURNS void LANGUAGE sql AS 'SELECT';
+      REVOKE ALL ON FUNCTION sessions.k(text), sessions.${KV}(text), sessions.h(text) FROM PUBLIC;`);
+    const priv = async (role: string, fn: string) =>
+      (await db.query<{ p: boolean }>("SELECT has_function_privilege($1, $2::regprocedure, 'EXECUTE') p", [role, fn])).rows[0]!.p;
+    // A grant to the Kelvin role, and a grant on the Kelvin function: both are credited as nothing.
+    const toRole = `GRANT EXECUTE ON FUNCTION sessions.h(text) TO ${KV};`;
+    const onFn = `GRANT EXECUTE ON FUNCTION sessions.${KV}(text) TO receiver;`;
+    expect([...pendingExecuteGrants([toRole])]).toEqual([]);
+    expect([...pendingExecuteGrants([onFn])]).toEqual([]);
+    await db.exec(toRole);
+    await db.exec(onFn);
+    // The live ACL: the Kelvin grants reached the Kelvin objects only, never k.
+    expect(await priv(KV, "sessions.h(text)")).toBe(true);
+    expect(await priv("k", "sessions.h(text)")).toBe(false);
+    expect(await priv("receiver", `sessions.${KV}(text)`)).toBe(true);
+    expect(await priv("receiver", "sessions.k(text)")).toBe(false);
+    // CREATE side: a Kelvin-named function is not credited as sessions.k(text).
+    const create = `CREATE FUNCTION sessions.${KV}2(a text) RETURNS void LANGUAGE sql AS 'SELECT';`;
+    await db.exec(create);
+    expect([...createdSessionsFunctions([create])]).not.toContain("sessions.k2(text)");
+    // Unquoted ASCII upper case still folds, exactly as PostgreSQL folds it.
+    expect([...pendingExecuteGrants(["GRANT EXECUTE ON FUNCTION SESSIONS.H(TEXT) TO RECEIVER;"])]).toEqual(["sessions.h(text) receiver:EXECUTE"]);
   });
 
   test("the defaults without quotes are credited exactly (the case the DEFAULT strip exists for)", async () => {

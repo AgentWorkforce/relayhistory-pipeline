@@ -2287,6 +2287,16 @@ function normalizeGrantTarget(raw: string): string | null {
 }
 
 /**
+ * Case folding as PostgreSQL applies it to unquoted identifiers in a UTF-8 database (downcase_identifier): ASCII A-Z
+ * only. String.prototype.toLowerCase also folds non-ASCII letters (U+212A KELVIN SIGN becomes ASCII "k"), which would
+ * turn a distinct role or function name into another object's key. A non-ASCII letter is left as it is, then fails
+ * the ASCII identifier patterns (under-credit).
+ */
+export function pgFoldUnquoted(s: string): string {
+  return s.replace(/[A-Z]+/gu, (c) => c.toLowerCase());
+}
+
+/**
  * SQL text with the CONTENT of every string literal ('...', E'...'), dollar-quoted string ($tag$...$tag$), quoted
  * identifier ("...") and comment (line comments and nested block comments) replaced by spaces. Literal and identifier delimiters are kept,
  * comments vanish. Offsets are unchanged. So a CREATE FUNCTION head written inside a literal or a function body is
@@ -2350,9 +2360,9 @@ export function maskSqlLiterals(sql: string): string {
  * already masked (no literal, nested body or comment content).
  */
 function straightLineDo(maskedBody: string): boolean {
-  let b = maskedBody.toLowerCase().replace(/\bif\b[^;]*?\bthen\s+raise\s+exception\b[^;]*;\s*end\s+if\s*;/gu, " ");
+  let b = pgFoldUnquoted(maskedBody).replace(/\bif\b[^;]*?\bthen\s+raise\s+exception\b[^;]*;\s*end\s+if\s*;/gu, " ");
   b = b.replace(/^\s*(?:declare\b[\s\S]*?)?\bbegin\b/u, " ").replace(/\bend\s*;?\s*$/u, " ");
-  if (b === maskedBody.toLowerCase()) return false;
+  if (b === pgFoldUnquoted(maskedBody)) return false;
   return !/\b(?:if|case|loop|while|for|foreach|begin|end|exception|return|exit|continue|else|elsif|when|perform\s+pg_sleep)\b/u.test(b);
 }
 
@@ -2399,7 +2409,7 @@ export function createdSessionsFunctions(sql: readonly string[]): Set<string> {
   for (const text0 of sql) {
     // Lexical context: only a head outside every literal, dollar-quoted body, quoted identifier and comment is a
     // declaration (a CREATE written inside SQL data creates nothing).
-    const text = maskSqlLiterals(text0).toLowerCase();
+    const text = pgFoldUnquoted(maskSqlLiterals(text0));
     for (const m of text.matchAll(head)) {
       const open = m.index! + m[0].length;
       let depth = 1;
@@ -2453,7 +2463,7 @@ export function pendingExecuteGrants(pendingSql: readonly string[]): Set<string>
       const roles = rawRoles.split(",").map((r) => {
         const t = r.trim();
         const q = /^"([a-z_][a-z0-9_]*)"$/u.exec(t);
-        return q ? q[1]! : t.includes('"') ? "" : t.toLowerCase();
+        return q ? q[1]! : t.includes('"') ? "" : pgFoldUnquoted(t);
       });
       if (roles.some((r) => !/^[a-z_][a-z0-9_]*$/.test(r))) continue;
       // Conservative refusal: the target split and normalizeGrantTarget's paren match do not track quoting. A quoted
@@ -2461,7 +2471,7 @@ export function pendingExecuteGrants(pendingSql: readonly string[]): Set<string>
       // any quote in an argument list (a quoted parameter name, a literal), credits nothing for the whole statement.
       const dequoted = rawTargets.replace(/"([a-z_][a-z0-9_$]*)"(?=\s*[.(])/gu, "$1");
       if (/["'$]/u.test(dequoted.replace(/\$(?=[a-z0-9_]*\s*[.(])/giu, "")) || /\([^)]*["'$]/u.test(dequoted)) continue;
-      const unquotedNames = dequoted.toLowerCase();
+      const unquotedNames = pgFoldUnquoted(dequoted);
       for (const target of splitTopLevel(unquotedNames)) {
         const fn = normalizeGrantTarget(target);
         if (fn) for (const role of roles) grants.add(`${fn} ${role}:EXECUTE`);
