@@ -1045,3 +1045,93 @@ test("fetchConcurrency 8: an aborted request stops the read as the sequential on
     expect(unhandled).toEqual([]);
   } finally { process.off("unhandledRejection", onUnhandled); }
 });
+
+// ---- W2 visibility (docs/design/org-bridge-gate.md; lander e4f1e656c898): closed refusals at C1/C3, offline ----
+import { streamManifestRecords, type VisibilityVerdicts } from "../canonical-projection.ts";
+import { chunkKeys as w2ChunkKeys, parseManifest as w2ParseManifest } from "../../../packages/object-store/src/index.ts";
+
+/** A verdict source over the fixture's chunk keys: `state(key)` per call (mutable, so a test can revoke mid-read). */
+function w2Verdicts(state: (key: string) => "visible" | "revoked" | "absent" | "throw"): { verdicts: VisibilityVerdicts; calls: string[][] } {
+  const calls: string[][] = [];
+  return {
+    calls,
+    verdicts: async (keys) => {
+      calls.push(keys);
+      if (keys.some((k) => state(k) === "throw")) throw new Error("authority down");
+      return new Map(keys.map((k) => [k, state(k) as "visible" | "revoked" | "absent"]));
+    },
+  };
+}
+
+test("W2 C3: visible scope is served; revoked is terminal scope_revoked; absent is scope_not_yet_visible; outage is visibility_unavailable; no content on any refusal", async () => {
+  const ok = await canonicalSnapshot({ ...deps, visibility: w2Verdicts(() => "visible").verdicts }, identity);
+  expect(ok.rows).toHaveLength(2);
+  for (const [state, reason] of [["revoked", "scope_revoked"], ["absent", "scope_not_yet_visible"], ["throw", "visibility_unavailable"]] as const) {
+    const v = w2Verdicts(() => state);
+    const refused = await canonicalSnapshot({ ...deps, visibility: v.verdicts }, identity).then((s) => ({ served: s }), (e) => e);
+    expect(refused).toBeInstanceOf(CanonicalReadError);
+    expect(refused).toMatchObject({ reason, status: 503 });
+    // Refused before any chunk was fetched (the C1 pre-IO check), so nothing was read or returned.
+    expect(v.calls.length).toBe(1);
+  }
+});
+
+test("W2 C3: a revocation of manifest 1 that commits while manifest 2 is read refuses the whole response (scope-level final verdict)", async () => {
+  // A second manifest of the same session on another machine.
+  const store = deps.store;
+  const m1Key = pointer.manifest_key;
+  const m1 = await w2ParseManifest(new TextDecoder().decode(await readAll(await store.get(objectKey(m1Key)))), m1Key);
+  const loc2 = { ...location, machineId: "srv_cc" };
+  const m1Chunk = m1.raw.chunks[0]!;
+  const chunkBytes = await readAll(await store.get(rawChunkKey(location, 0, 0, m1Chunk.sha256, "ndjson")));
+  await store.put(rawChunkKey(loc2, 0, 0, m1Chunk.sha256, "ndjson"), chunkBytes, {});
+  const m2 = { ...m1, session: { ...m1.session, machine_id: "srv_cc" }, writer: { ...m1.writer, delivery_instance_id: "srv_cc" }, raw: { ...m1.raw, owner: "srv_cc" } } as ManifestV1;
+  await store.put(objectKey(manifestKey(loc2)), new TextEncoder().encode(JSON.stringify(m2)), {});
+  const pointer2: CanonicalPointer = { ...pointer, machine_id: "srv_cc", manifest_key: manifestKey(loc2) };
+  const m1Chunks = new Set(w2ChunkKeys(m1, { prefix: "96bulls/org_1" }).map((c) => String(c.key)));
+  let revoked = false;
+  const v = w2Verdicts((k) => (revoked && m1Chunks.has(k) ? "revoked" : "visible"));
+  // Revoke manifest 1's chunk exactly when manifest 2's chunk is fetched (after manifest 1's own checks passed).
+  const m2ChunkKey = String(rawChunkKey(loc2, 0, 0, m1Chunk.sha256, "ndjson"));
+  const racing = new Proxy(store, {
+    get(target, prop) {
+      const f = (target as unknown as Record<PropertyKey, unknown>)[prop];
+      if (prop !== "getObject" && prop !== "get") return typeof f === "function" ? (f as (...a: unknown[]) => unknown).bind(target) : f;
+      return async (k: unknown, ...rest: unknown[]) => {
+        if (String(k) === m2ChunkKey) revoked = true;
+        return (f as (...a: unknown[]) => unknown).apply(target, [k, ...rest]);
+      };
+    },
+  }) as typeof store;
+  const two = { ...deps, store: racing, pointers: async () => [pointer, pointer2], visibility: v.verdicts };
+  const refused = await canonicalSnapshot(two, identity).then((s) => ({ served: s }), (e) => e);
+  expect(revoked).toBe(true);
+
+  expect(refused).toMatchObject({ reason: "scope_revoked" });
+  // Control: the same two-manifest scope with no revocation is served (both manifests' records).
+  revoked = false;
+  const plain = await canonicalSnapshot({ ...deps, pointers: async () => [pointer, pointer2], visibility: w2Verdicts(() => "visible").verdicts }, identity);
+  expect(plain.rows.length).toBeGreaterThan(0);
+});
+
+test("W2 C1 streaming: a consumer that stops early got only rows read after a passing pre-check; a revoked scope yields none", async () => {
+  const m1 = await w2ParseManifest(new TextDecoder().decode(await readAll(await deps.store.get(objectKey(pointer.manifest_key)))), pointer.manifest_key);
+  const scope = { orgId: "org_1", workspaceId: "ws_1", harness: "claude", sessionId: "sess:1" };
+  const dz = (b: Uint8Array) => new Uint8Array(zstdDecompressSync(b));
+  // Early stop: the pre-check passed, one row reached the consumer, and the post-IO check never ran (the consumer left).
+  const v = w2Verdicts(() => "visible");
+  const got: string[] = [];
+  for await (const r of streamManifestRecords(m1, deps.store, "96bulls/org_1", dz, Infinity, undefined, 1, undefined, { verdicts: v.verdicts, scope })) {
+    got.push(String((r as { record_id?: unknown }).record_id ?? "row"));
+    break;
+  }
+  expect(got).toHaveLength(1);
+  expect(v.calls).toHaveLength(1); // pre-check only: a streaming consumer must buffer or check before it commits
+  // Revoked before the stream starts: nothing at all reaches the consumer.
+  const none: unknown[] = [];
+  const err = await (async () => {
+    for await (const r of streamManifestRecords(m1, deps.store, "96bulls/org_1", dz, Infinity, undefined, 1, undefined, { verdicts: w2Verdicts(() => "revoked").verdicts, scope })) none.push(r);
+  })().then(() => null, (e) => e);
+  expect(none).toHaveLength(0);
+  expect(err).toMatchObject({ code: "scope_revoked" });
+});

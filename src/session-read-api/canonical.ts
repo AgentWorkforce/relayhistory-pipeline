@@ -13,7 +13,8 @@ import { ARTIFACT_MAX_SOURCE_BYTES, ARTIFACT_MAX_SOURCE_RECORDS, ARTIFACT_MAX_SO
 import { canonicalLegacy } from "./canonical-legacy.ts";
 import { canonicalLiveTurns, mergeTurnRows } from "./canonical-turns.ts";
 import { createHash } from "node:crypto";
-import { readCanonicalScope, manifestUserId } from "./canonical-projection.ts";
+import { readCanonicalScope, manifestUserId, assertScopeVisible, VISIBILITY_REFUSALS, type VisibilityVerdicts } from "./canonical-projection.ts";
+import { PipelineError } from "../../packages/pipeline/src/lib/pipeline/errors.ts";
 import { canonicalManifestIdentity } from "../shared/manifest-identity.ts";
 import { neonDerivedManifest } from "../shared/never-in-neon.ts";
 import {
@@ -90,6 +91,14 @@ export interface CanonicalDeps {
    * sequential read, exactly as before.
    */
   fetchConcurrency?: number;
+  /**
+   * W2 (docs/design/org-bridge-gate.md): the visibility verdicts for an enrolled org (canonical-projection
+   * VisibilityVerdicts). Checked per manifest before its IO, and once more over EVERY chunk key of the scope after the
+   * pointer re-read, before any content is returned. The refusals keep their closed reasons (scope_revoked: terminal;
+   * scope_not_yet_visible and visibility_unavailable: retryable 503), and none is fallback-eligible. Absent: ungated,
+   * as before; no production caller passes it yet.
+   */
+  visibility?: VisibilityVerdicts;
 }
 export const CANONICAL_SCOPE_BYTES = 16 * 1024 * 1024;
 const MAX_POINTERS = 64; // RPC has LIMIT 64 without a sentinel: refuse the boundary.
@@ -250,13 +259,13 @@ async function snapshotWithLimits(
     bucket: deps.bucket,
     maxBytes: 1024 * 1024,
   });
+  const scope = { orgId: identity.orgId, workspaceId: identity.workspaceId, harness: identity.source, sessionId: identity.sessionId };
+  const w2Refusal = (error: unknown): never => {
+    if (error instanceof PipelineError && (VISIBILITY_REFUSALS as readonly string[]).includes(error.code)) throw new CanonicalReadError(error.code, 503);
+    throw error;
+  };
   const result = await readCanonicalScope(
-    {
-      orgId: identity.orgId,
-      workspaceId: identity.workspaceId,
-      harness: identity.source,
-      sessionId: identity.sessionId,
-    },
+    scope,
     [...byKey.keys()],
     {
       store: deps.store,
@@ -269,6 +278,7 @@ async function snapshotWithLimits(
           : (deps.prefix.PIPELINE_KEY_PREFIX ?? ""),
       decompress: deps.decompress,
       ...(deps.fetchConcurrency !== undefined ? { fetchConcurrency: deps.fetchConcurrency } : {}),
+      ...(deps.visibility ? { visibility: deps.visibility } : {}),
       reader: {
         ...reader,
         async read(key) {
@@ -315,12 +325,20 @@ async function snapshotWithLimits(
     },
     0,
     identity.sessionId,
-  );
+  ).catch(w2Refusal);
   if (!result.complete || result.directorySessionId !== identity.sessionId)
     throw new CanonicalReadError("canonical_projection_incomplete", 503, result.reasons);
   const fresh = checkedCanonicalPointers(await deps.pointers(identity), identity, deps, maxPointersExclusive);
   if (canonicalSourceGeneration(fresh, identity) !== version)
     throw new CanonicalReadError("source_generation_changed");
+  // W2: the scope-level final verdict, over every chunk key of every manifest read, after all of the IO and next to
+  // the pointer re-read: a revocation that committed while a later manifest was read still refuses this response.
+  if (deps.visibility) {
+    // No served chunk list means the scope cannot be bound to its chunks: fail closed.
+    if (!result.visibleChunkKeys) throw new CanonicalReadError("visibility_unavailable", 503);
+    const keys = result.visibleChunkKeys;
+    await assertScopeVisible({ verdicts: deps.visibility, scope }, keys).catch(w2Refusal);
+  }
   const legacy = canonicalLegacy(result.records, identity);
   // Live relay session turns (canonical-turns.ts) replace the legacy row of the same key.
   const live = canonicalLiveTurns(result.records, identity);

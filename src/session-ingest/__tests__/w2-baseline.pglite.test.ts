@@ -263,19 +263,21 @@ describe("W2 checkpoint 1: a SQL-only erase during a parked drain PUT, at the in
       const mk = JSON.parse(dec.decode(await readAll((await r.store.getObject(objectKey(pointer))).body))).manifest_key as string;
       return parseManifest(dec.decode(await readAll((await r.store.getObject(objectKey(mk))).body)), mk);
     };
-    const gate = (sessionKey: string) => async (chunkKeys: string[]) =>
-      [...(await r.vis!.verdict(T.orgId, chunkKeys.map((chunkKey) => ({ kind: "drain" as const, chunkKey, sessionKey })))).values()].every((v) => v === "visible");
+    const gate = (sessionKey: string, session: string) => ({
+      scope: { orgId: T.orgId, workspaceId: T.workspaceId, harness: "claude", sessionId: session },
+      verdicts: async (chunkKeys: string[]) => r.vis!.verdict(T.orgId, chunkKeys.map((chunkKey) => ({ kind: "drain" as const, chunkKey, sessionKey }))),
+    });
     const read = async (session: string, sessionKey: string) =>
-      readManifestRecords(await manifestOf(session), r.store, `${ROOT}/${T.orgId}`, (b, max) => new Uint8Array(zstdDecompressSync(b, { maxOutputLength: max })), Infinity, undefined, 1, gate(sessionKey));
+      readManifestRecords(await manifestOf(session), r.store, `${ROOT}/${T.orgId}`, (b, max) => new Uint8Array(zstdDecompressSync(b, { maxOutputLength: max })), Infinity, undefined, 1, gate(sessionKey, session));
     // Without the gate the same reader returns the erased record (the legacy serving behaviour).
     expect((await readManifestRecords(await manifestOf("s2"), r.store, `${ROOT}/${T.orgId}`, (b, max) => new Uint8Array(zstdDecompressSync(b, { maxOutputLength: max })))).length).toBe(1);
-    await expect(read("s2", S2)).rejects.toMatchObject({ code: "scope_not_visible" });
-    await expect(read("s1", S1)).rejects.toMatchObject({ code: "scope_not_visible" });
+    await expect(read("s2", S2)).rejects.toMatchObject({ code: "scope_not_yet_visible" });
+    await expect(read("s1", S1)).rejects.toMatchObject({ code: "scope_not_yet_visible" });
     const covers = async (_t: unknown, _o: string, _s: string, session: string) => session === "s2";
     const fresh = async () => String((await r.f.db.query<{ s: string }>("SELECT pg_current_snapshot()::text AS s")).rows[0]!.s);
     await reconcileSettledEffects(r.store, ROOT, T.orgId, decompress, r.vis!, covers, fresh);
     expect((await read("s1", S1)).length).toBe(1);
-    await expect(read("s2", S2)).rejects.toMatchObject({ code: "scope_not_visible" });
+    await expect(read("s2", S2)).rejects.toMatchObject({ code: "scope_not_yet_visible" });
   });
 
   test("reconcile boundary (lander 0331dcfc35e4): an s1 erase committed right after its coverage read never republishes s1", async () => {
@@ -302,11 +304,13 @@ describe("W2 checkpoint 1: a SQL-only erase during a parked drain PUT, at the in
         const mk = JSON.parse(dec.decode(await readAll((await r.store.getObject(objectKey(pointer))).body))).manifest_key as string;
         return parseManifest(dec.decode(await readAll((await r.store.getObject(objectKey(mk))).body)), mk);
       };
-      const gate = (sessionKey: string) => async (chunkKeys: string[]) =>
-        [...(await r.vis!.verdict(T.orgId, chunkKeys.map((chunkKey) => ({ kind: "drain" as const, chunkKey, sessionKey })))).values()].every((v) => v === "visible");
-      const read = async (session: string, sk: string) => readManifestRecords(await m(session), r.store, `${ROOT}/${T.orgId}`, (b, max) => new Uint8Array(zstdDecompressSync(b, { maxOutputLength: max })), Infinity, undefined, 1, gate(sk));
-      await expect(read("s1", S1)).rejects.toMatchObject({ code: "scope_not_visible" });
-      await expect(read("s2", S2)).rejects.toMatchObject({ code: "scope_not_visible" });
+      const gate = (sessionKey: string, session: string) => ({
+        scope: { orgId: T.orgId, workspaceId: T.workspaceId, harness: "claude", sessionId: session },
+        verdicts: async (chunkKeys: string[]) => r.vis!.verdict(T.orgId, chunkKeys.map((chunkKey) => ({ kind: "drain" as const, chunkKey, sessionKey }))),
+      });
+      const read = async (session: string, sk: string) => readManifestRecords(await m(session), r.store, `${ROOT}/${T.orgId}`, (b, max) => new Uint8Array(zstdDecompressSync(b, { maxOutputLength: max })), Infinity, undefined, 1, gate(sk, session));
+      await expect(read("s1", S1)).rejects.toMatchObject({ code: "scope_not_yet_visible" });
+      await expect(read("s2", S2)).rejects.toMatchObject({ code: "scope_not_yet_visible" });
     }
   });
 
