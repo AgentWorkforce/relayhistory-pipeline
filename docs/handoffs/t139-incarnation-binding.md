@@ -589,3 +589,111 @@ concurrency) and must never be read authoritatively once the namespace is switch
 
 **Outstanding (none is in this design-only change):** native and backend-specific conformance (create-only on a fresh key
 plus GET-by-key, per adapter); reader coverage; conversion of the legacy relayhistory-cloud Worker; Pipeline's verdict.
+
+## Revision 5: consolidated contract (answers Pipeline's scoped PASS and implementation HOLD at cf875e7e, and History's rev4 conditions)
+
+This is design only: no implementation and no slot. It supersedes the revision 4 state transitions where they differ.
+Pipeline's scoped PASS (immutable keys remove mutable-key ABA) still stands. Everything below answers the implementation HOLD.
+
+### 5.1 Intent row and absorbing states
+`intent(intent_id uuid PK, logical_key, key_seq bigint, incarnation, kind ∈ {write, delete}, object_key, expected_length,
+expected_sha256, lease_until, state, resolved_at)`.
+- `object_key` embeds `intent_id` and is never reused.
+- The states are `in_flight`, `unresolved`, `done`, `aborted` and `superseded`.
+- `done`, `aborted` and `superseded` are ABSORBING: no statement may move a row out of them, and every CAS below names
+  `state IN ('in_flight','unresolved')` as a precondition.
+- ALLOCATE (under kk, fresh read) is refused when `session_erasure_fences` holds the session or the namespace gate is off for
+  the protocol. It pins length, digest and identity BEFORE any PUT.
+
+### 5.2 Completion CAS (under kk, fresh read after the grant)
+```
+UPDATE intent SET state='done', resolved_at=now()
+ WHERE intent_id=$id AND key_seq=$seq AND incarnation=$inc AND logical_key=$k
+   AND state IN ('in_flight','unresolved')
+   AND NOT EXISTS (SELECT 1 FROM intent n WHERE n.logical_key=$k AND n.key_seq>$seq AND n.state='done')
+   AND NOT EXISTS (fence on the session)
+```
+- Zero rows affected means the completion is DENIED.
+- If the row is still non-terminal and a higher done intent exists, the same transaction marks it `superseded`.
+- A completion of a terminal or superseded intent is never retried into success.
+- Current never moves backwards: activation (5.5) takes only the highest done `key_seq`, and a done tombstone above it
+  blocks it, so a stale completion can never resurrect a deleted key.
+
+### 5.3 Retry and collision validation
+- A retry of the same intent re-sends identical bytes. Different bytes always need a NEW intent.
+- Success, `created:false` or an ambiguous outcome is resolved only by a GET of `object_key` that verifies all of the
+  following:
+  - `length = expected_length`;
+  - `sha256 = expected_sha256`;
+  - identity: the object's `intent_id` metadata (or, on adapters without metadata, a header record inside the payload that
+    is covered by the digest) equals `intent_id`.
+- The key alone is never evidence. Any mismatch is a definite failure: abort (5.4), never complete.
+
+### 5.4 Missing GET and irreversible abort
+- If the GET finds nothing after an ambiguous PUT, the intent becomes `unresolved`, NOT aborted, because the PUT may still
+  land.
+- A resolver may move `unresolved` or `in_flight` to `aborted` only under kk, after `lease_until` plus the adapter's
+  `max_put_horizon` (5.8), with a fresh GET still absent.
+- Abort is terminal and irreversible. An object that appears later under an aborted (or superseded) intent's key is an
+  ORPHAN: no done intent names it, no activation can adopt it, and the orphan sweep deletes it. The sweep is durable:
+  `orphan_sweep(object_key, found_at, deleted_at)`.
+- A writer checks its lease before the PUT. A delayed network PUT can still land, which is why orphans exist at all.
+
+### 5.5 Activation
+Activation runs under kk with a fresh read. It upserts `session_index` only if all three hold:
+- the pending row names the highest done write;
+- no done tombstone is above it;
+- no `in_flight` or `unresolved` intent has a higher `key_seq`.
+
+Otherwise the row stays pending and the delivery is retryable.
+
+### 5.6 Permanent erasure: durable job and completion criterion
+Erasure is an `erasure_job(session, state ∈ {fenced, draining, deleting, verifying, complete}, verify_after, sweeps jsonb)`
+that moves through these phases:
+1. **fenced**: commit `session_erasure_fences`. From then on, ALLOCATE, completion (5.2) and activation are all refused.
+2. **draining**: wait until every intent of the session is terminal. `unresolved` intents reach `aborted` through 5.4.
+3. **deleting**: delete every object under the session prefix, including orphans, the compatibility `manifest.json`
+   and copies, and record each deleted key.
+4. **verifying**: set `verify_after = max(lease_until of the session's intents) + max_put_horizon + max_copy_horizon`.
+   After `verify_after`, LIST the prefix again and GET every recorded intent key. Any object found is deleted, recorded,
+   and the verify window restarts.
+5. **complete**: only after a verify pass finds NOTHING. The job keeps the proof: the empty listing, the absent GETs and the
+   pass timestamp.
+
+The permanent-erase guarantee is reported ONLY at `complete`. Before that it is explicitly excluded, never assumed.
+
+### 5.7 Gates: every real path, per namespace
+A single namespace switch covers all of the following. Until it is on, nothing reads or writes intent authority.
+- **Readers:** the pointer stage, search source read, read API, summary, and reconcile legs 1–3.
+- **Copies:**
+  - The compatibility `manifest.json` COPY is never authoritative.
+  - Each copy carries its `key_seq`, and readers in a switched namespace ignore it.
+  - A copy is written only from a fresh kk read and skipped when the session is fenced.
+  - An older copy that finishes last is harmless to readers. After an erasure it is a delayed object that step 4 of 5.6
+    catches (`max_copy_horizon`).
+- **Erase and retention:** ordinary delete (tombstone), permanent erase (5.6), the parked and retention sweeps, and the
+  orphan sweep.
+- **Restores:**
+  - A restore of the database or the bucket keeps the namespace CLOSED until the erasure-job ledger and fences are
+    re-applied.
+  - Completed erasures are replayed, deleting restored objects. Non-terminal intents are reset to `unresolved` and resolved
+    through 5.4.
+  - The erasure ledger is retained outside the restorable set, so no restore can lose it.
+- **Outstanding uploads:**
+  - The switch is allowed only when no old-protocol writer is in flight for the namespace (mixed writers stay excluded).
+  - This is proven by a drained old-protocol lease table, or by writers refusing to start until a quiet period of
+    `max_put_horizon` has passed.
+  - Uploads that started before the switch complete under the old protocol, or are rejected and retried under the new one.
+
+### 5.8 Per-adapter conformance before enforcement
+The revision 4 per-adapter claim is LIMITED to source-level evidence that create-only PUT and GET-by-key exist. The gate
+cannot open for a backend until a separate conformance suite passes on that backend:
+- create-only atomicity under concurrent PUTs to one key;
+- read-after-write GET;
+- byte length and digest readback;
+- metadata round-trip, or the payload-header fallback;
+- LIST completeness for the sweeps;
+- delete visibility;
+- a measured `max_put_horizon` and `max_copy_horizon`, meaning the client timeout plus retries plus a provider bound.
+
+**Not booked:** an implementation, the native test slot, or a conformance run.
