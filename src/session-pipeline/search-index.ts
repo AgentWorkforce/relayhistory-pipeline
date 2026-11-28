@@ -110,6 +110,12 @@ export interface SearchIndexDeps {
    * with the closed reason. Absent: ungated, as before; no production consumer passes it yet.
    */
   visibility?: VisibilityVerdicts;
+  /**
+   * W2 option (c): true when the org is enrolled in a per-org cutover (org-bridge-gate.ts enrolledOrgLookup: a fresh
+   * read of its enrollment object; it throws when that is unreadable). An enrolled org is never indexed, and any rows
+   * it already has are withdrawn. Absent: unchanged; no production consumer passes it yet.
+   */
+  enrollment?: (orgId: string) => Promise<boolean>;
   /** One Supabase transaction on one connection (for the advisory lock). */
   transact: Transact;
   reader: ManifestReader;
@@ -623,7 +629,13 @@ async function captureSearchPreRead(scope: SessionScope, deps: SearchIndexDeps, 
   return { stamp: captured.stamp, siblingKeys: captured.siblingKeys, at, version, fromMs, s3, ...(scan ? { scan } : {}) };
 }
 
+/** The closed reason an enrolled org's scope is recorded with (W2 option (c)). */
+export const ORG_ENROLLED_SEARCH_EXCLUDED = "org_enrolled_search_excluded";
+
 export async function indexSearchScope(scope: SessionScope, deps: SearchIndexDeps): Promise<SearchIndexResult> {
+  // W2 option (c): with an enrollment lookup the pre-read (an object read before the locks) is skipped, so the
+  // enrollment check under the locks comes before any source read.
+  if (deps.enrollment) return indexSearchScopeBase(scope, deps);
   // These paths need their existing transaction-bound service/facts/stream contracts. The flag is
   // accepted but deliberately leaves them on the byte-identical base path.
   if (!deps.preRead || !deps.ch || deps.adapter || deps.staged || deps.stream || deps.outputFacts || deps.outputFactsStore)
@@ -738,6 +750,20 @@ async function indexSearchScopeBase(scope: SessionScope, deps: SearchIndexDeps, 
       await io.record(scope,0,0,true,at,pointerSnapshot.canonicalId);
       await completeErasedDirectoryEvents(tx,scope);
       return { manifests: 0, rows: 0, inserted: 0, deleted: 0, complete: true, reasons: ["erased"] };
+    }
+    // W2 option (c) (lander 6172c3a17a75 / 69368e2b1026): an enrolled org is excluded from search indexing
+    // entirely, checked at execution with a fresh enrollment read, BEFORE the skip-current fast path and before any
+    // object read, stream or staged run. Its scope is withdrawn wholesale (index rows, staged runs and output facts,
+    // as the erase branch), recorded incomplete, and nothing is written. A failed lookup throws: nothing is written,
+    // and the message retries.
+    if (deps.enrollment && (await deps.enrollment(scope.orgId))) {
+      if (deps.staged && deps.adapter) await eraseStagedReconcileRuns(tx, scope, [...new Set([scope.sessionId, pointerSnapshot.canonicalId])]);
+      await io.erase(scope, pointerSnapshot.canonicalId);
+      if (chFacts && (await chFacts.schemaReady()).present) await chFacts.erase(factsScope(scope, pointerSnapshot.canonicalId));
+      if (pgFacts) await pgFacts.erase(factsScope(scope, pointerSnapshot.canonicalId));
+      await invalidateDirectoryEvents(tx, scope);
+      await io.record(scope, 0, 0, false, at, pointerSnapshot.canonicalId);
+      return { manifests: keys.length, rows: 0, inserted: 0, deleted: 0, complete: false, reasons: [ORG_ENROLLED_SEARCH_EXCLUDED] };
     }
     // SEARCH_INDEX_SKIP_CURRENT_ENABLED: under both locks, after every branch that must run (canonical
     // mismatch, alias still live, erase), before any object read or index query.

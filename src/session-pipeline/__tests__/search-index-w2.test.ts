@@ -227,3 +227,47 @@ test("W2 producer window (fence owner 86b04f6d3077, PINNED GAP): during the paus
   // After completion only the unrelated row remains.
   expect(r.fake.dump()).toEqual(unrelated);
 });
+
+// ---- W2 option (c): enrolled orgs are excluded from search indexing (lander 6172c3a17a75, 69368e2b1026) ----
+import { ORG_ENROLLED_SEARCH_EXCLUDED } from "../search-index.ts";
+
+test("option (c) producer: an enrolled org is never indexed; previously indexed rows are withdrawn, even with skipCurrent", async () => {
+  const r = await rig();
+  const unrelated = await seedUnrelated(r);
+  // The scope is published while the org is not enrolled (positive control), and is current afterwards.
+  expect(await r.tick({ enrollment: async () => false })).toEqual({ batchItemFailures: [] });
+  const published = r.fake.dump();
+  expect(published.length).toBeGreaterThan(unrelated.length);
+  // The lander's regression: skipCurrent on, the org now enrolled. Before, the pass answered already_current and kept
+  // every row. Now the enrollment check runs first and withdraws the scope.
+  let lookups = 0;
+  const enrolled = async () => { lookups += 1; return true; };
+  const result = await indexSearchScope(SCOPE, r.search({ enrollment: enrolled, skipCurrent: true, preRead: true }));
+  expect(result).toMatchObject({ complete: false, rows: 0, inserted: 0, reasons: [ORG_ENROLLED_SEARCH_EXCLUDED] });
+  expect(result.skipped).toBeUndefined();
+  expect(lookups).toBe(1);
+  expect(r.fake.dump()).toEqual(unrelated);
+  // A later pass while still enrolled writes nothing.
+  const before = inserts(r.fake.calls);
+  await r.tick({ enrollment: enrolled });
+  expect(inserts(r.fake.calls)).toBe(before);
+  expect(r.fake.dump()).toEqual(unrelated);
+});
+
+test("option (c) producer: an unreadable enrollment fails closed (the message retries, nothing written)", async () => {
+  const r = await rig();
+  const ticked = await r.tick({ enrollment: async () => { throw new Error("enrollment unreadable"); } });
+  expect(ticked.batchItemFailures.length).toBeGreaterThan(0);
+  expect(inserts(r.fake.calls)).toBe(0);
+});
+
+test("option (c) producer: an enrolled org's streamed pass writes nothing either", async () => {
+  const r = await rig();
+  // The stream deps take the in-transaction streamed reconcile for large scopes; the enrollment check precedes it.
+  // The consumer's event path (pointer stage, then the search index) with stream deps and the org enrolled.
+  expect(await r.tick({ enrollment: async () => true, stream: { pageSize: 10 } as never })).toEqual({ batchItemFailures: [] });
+  expect(inserts(r.fake.calls)).toBe(0);
+  const result = await indexSearchScope(SCOPE, r.search({ enrollment: async () => true, stream: { pageSize: 10 } as never }));
+  expect(result).toMatchObject({ complete: false, reasons: [ORG_ENROLLED_SEARCH_EXCLUDED] });
+  expect(inserts(r.fake.calls)).toBe(0);
+});
