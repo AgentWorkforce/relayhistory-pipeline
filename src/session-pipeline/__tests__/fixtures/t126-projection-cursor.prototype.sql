@@ -9,7 +9,8 @@ CREATE TABLE sessions.t126_projection_cursor (
   lap bigint NOT NULL DEFAULT 0,
   generation bigint NOT NULL DEFAULT 0,
   -- The exact failing tuple, how many DISTINCT attempts failed on it, and the last attempt id counted.
-  stuck_tuple text[], stuck_count int NOT NULL DEFAULT 0, stuck_attempt text,
+  -- stuck_attempts is the SET of distinct attempt ids that failed on stuck_tuple; stuck_count = its cardinality.
+  stuck_tuple text[], stuck_count int NOT NULL DEFAULT 0, stuck_attempts text[] NOT NULL DEFAULT '{}',
   -- Scopes deferred (skipped as poison) in the current lap: the lap is reported incomplete when > 0.
   lap_skipped bigint NOT NULL DEFAULT 0,
   updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
@@ -48,7 +49,7 @@ $read$;
 --     a backward seek is an error (22023);
 --   * p_lap_done: wrap (tuple to '', lap + 1, stuck and lap_skipped reset);
 --   * p_failure = {tuple: text[4], attempt: text}: the prefix (p_tuple) and the failing tuple in ONE update;
---     stuck_count counts DISTINCT attempts on the SAME tuple; another tuple restarts at 1;
+--     stuck_count = the number of DISTINCT attempt ids on the SAME tuple (a set: A, B, A counts 2); another tuple restarts at 1;
 --   * p_skipped: the scope after p_tuple's predecessor was deferred (lap_skipped + 1, stuck reset).
 CREATE FUNCTION sessions.t126_projection_cursor_advance(p_ns text, p_generation bigint, p_tuple text[], p_lap_done boolean,
                                                         p_failure jsonb, p_skipped boolean) RETURNS jsonb
@@ -74,12 +75,17 @@ BEGIN
     lap = c.lap + CASE WHEN p_lap_done THEN 1 ELSE 0 END,
     generation = c.generation + 1,
     stuck_tuple = CASE WHEN p_lap_done OR p_skipped THEN NULL WHEN v_fail IS NULL THEN c.stuck_tuple ELSE v_fail END,
+    -- DISTINCT attempts on the SAME tuple: the set grows only by a new id (A, B, A counts 2); another tuple restarts it.
+    stuck_attempts = CASE WHEN p_lap_done OR p_skipped THEN '{}'::text[]
+                          WHEN v_fail IS NULL THEN c.stuck_attempts
+                          WHEN c.stuck_tuple = v_fail AND v_attempt = ANY (c.stuck_attempts) THEN c.stuck_attempts
+                          WHEN c.stuck_tuple = v_fail THEN c.stuck_attempts || v_attempt
+                          ELSE ARRAY[v_attempt] END,
     stuck_count = CASE WHEN p_lap_done OR p_skipped THEN 0
                        WHEN v_fail IS NULL THEN c.stuck_count
-                       WHEN c.stuck_tuple = v_fail AND c.stuck_attempt IS DISTINCT FROM v_attempt THEN c.stuck_count + 1
-                       WHEN c.stuck_tuple = v_fail THEN c.stuck_count
+                       WHEN c.stuck_tuple = v_fail AND v_attempt = ANY (c.stuck_attempts) THEN c.stuck_count
+                       WHEN c.stuck_tuple = v_fail THEN pg_catalog.cardinality(c.stuck_attempts) + 1
                        ELSE 1 END,
-    stuck_attempt = CASE WHEN p_lap_done OR p_skipped THEN NULL WHEN v_fail IS NULL THEN c.stuck_attempt ELSE v_attempt END,
     lap_skipped = CASE WHEN p_lap_done THEN 0 ELSE c.lap_skipped + CASE WHEN p_skipped THEN 1 ELSE 0 END END,
     updated_at = clock_timestamp()
    WHERE u.namespace = p_ns

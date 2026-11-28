@@ -100,4 +100,18 @@ describe.skipIf(!url)("T126 durable projection cursor prototype (real PostgreSQL
     await expect(probe.query("SELECT * FROM sessions.t126_projection_cursor")).rejects.toMatchObject({ code: "42501" });
     await expect(probe.query("SELECT sessions.t126_projection_cursor_read('96bulls')")).rejects.toMatchObject({ code: "42501" });
   });
+
+  test("C6 distinct-attempt counting is a SET: failures on one tuple by attempts A, B, A count 2 (no deferral threshold reached); a third DISTINCT id C makes 3; another tuple restarts at 1", async () => {
+    const { o } = await rig();
+    await read(o);
+    const fail = async (gen: number, attempt: string, failing = "sess_b") =>
+      (await o.query("SELECT sessions.t126_projection_cursor_advance('96bulls',$1,$2::text[],false,$3::jsonb,false) r",
+        [gen, T("sess_a"), JSON.stringify({ tuple: T(failing), attempt })])).rows[0].r as { generation: number; stuck_count: number };
+    let r = await fail(0, "A"); expect(r.stuck_count).toBe(1);
+    r = await fail(r.generation, "B"); expect(r.stuck_count).toBe(2);
+    r = await fail(r.generation, "A"); expect(r.stuck_count).toBe(2);
+    r = await fail(r.generation, "B"); expect(r.stuck_count).toBe(2);
+    r = await fail(r.generation, "C"); expect(r.stuck_count).toBe(3);
+    r = await fail(r.generation, "D", "sess_z"); expect(r.stuck_count).toBe(1);
+  });
 });

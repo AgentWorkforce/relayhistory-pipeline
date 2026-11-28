@@ -345,6 +345,10 @@ for (const path of ["standard", "fifo"] as const) {
       // A REPEAT of attempt s#2 (a redelivered link) does not count again: distinct attempts only.
       await t.reconcile(path, false, { ...durable("s#2"), failSend: failB });
       expect((await t.cursorRow())!.stuck_count).toBe(2);
+      // Pipeline review of 5ddf6b9a: A/B/A, i.e. s#1 AGAIN after s#2, must stay at 2 (a set, not "differs from the last").
+      await t.reconcile(path, false, { ...durable("s#1"), failSend: failB });
+      expect((await t.cursorRow())!.stuck_count).toBe(2);
+      expect(t.summary()).toMatchObject({ projectionDeferred: 0 });
       // Attempt s#3: the third distinct failure.
       await t.reconcile(path, false, { ...durable("s#3"), failSend: failB });
       expect(await t.cursorRow()).toMatchObject({ tuple: "sess_a", stuck_count: 3 });
