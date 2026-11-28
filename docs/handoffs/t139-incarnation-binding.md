@@ -267,3 +267,40 @@ Open for review:
 - whether relayhistory-api's legacy writer path needs the stamp (it does not: it stays at incarnation 0, as
   today);
 - the migration slot (Pipeline coordinates, once accepted).
+
+## Production owner mapping: machine_id to the authoritative tuple (trace, Pipeline checkpoint)
+
+Traced in source, not run in production:
+
+1. The authenticated tenant: the ingest request's verified token gives org_id, workspace_id and user_id
+   (`LedgerTenant` in src/session-ingest/deliver.ts). The client cannot choose these.
+2. The origin: `origin_id` is read from the batch body (src/session-ingest/vendor/delivery/prepare.ts:628,
+   `originId: batch.origin_id`). It is CLIENT-DECLARED, not authenticated; every record must match the batch's origin
+   (prepare.ts:319).
+3. The writer's machine id: `liveMachineId(workspaceId, originId, userId)` =
+   `srv_` + sha256(workspace \x1f origin \x1f user)[0:32] (src/session-ingest/writer.ts:151; called in deliver.ts:855
+   and writer.ts:450). The manifest's session.machine_id and the pointer row's machine_id are this value.
+4. So within a workspace, a pointer row's machine_id lets the consumer VERIFY a candidate (user, origin): the truncated
+   128-bit hash is one-way, and collisions are negligible, but it cannot be inverted. Which (user, origin) is the CURRENT
+   owner is established only by the authoritative ownership-ledger lookup, never by the hash alone. The user is in the
+   hash, so an authenticated user can only produce machine ids under its OWN user_id. The origin stays
+   CLIENT-DECLARED.
+
+The consumer derives the same fence key: given the pointer row's (org, workspace, user_id) and the owner's origin_id
+from the ingest ledger (`sessions.ingest_session_ownership` (org, ws, user, origin, source, session) or
+`upload_deletions`), the owner check is `machine_id = liveMachineId(ws, origin, user)`. The prototype's owner
+(user, machine) is equivalent to (user, origin), because machine determines origin within (ws, user).
+
+Refusals the production check must give (to be shown as fixtures, next):
+
+- **Missing ownership:** a pointer row whose machine_id matches no (user, origin) in the ownership ledger. Reissue is
+  refused (no receipt can match) and publication stays at incarnation 0.
+- **Ambiguous ownership:** more than one (user, origin) known for the logical session. Reissue is refused without
+  mutation (already proven, O1).
+- **Rebound ownership:** the same (user, origin) re-registered after a reset or a new ownership epoch
+  (`ingest_fence_versions.epoch`). A receipt recorded under an older epoch must not authorize a reissue under the
+  new one, so the receipt must carry the fence epoch, and reissue must require that it equals the current epoch.
+  NOT yet in the prototype.
+
+Open: origin_id is client-declared, so two clients of one user that declare the same origin are one owner. That is by
+the writer's design (one live machine per (user, origin)), not a T139 gap.

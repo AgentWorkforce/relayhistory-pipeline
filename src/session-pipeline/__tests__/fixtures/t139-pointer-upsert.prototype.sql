@@ -115,6 +115,18 @@ BEGIN
                           AND v->>'harness' = excluded.harness AND v->>'session_id' = excluded.session_id
                           AND v->>'machine_id' = excluded.machine_id
                           AND v->>'reincarnation_verified' = 'true'))
+       -- T139 prototype: a SAME-incarnation, EQUAL-revision replacement (a different object at the same revision) refreshes
+       -- a LIVE row. Set only by the caller after the authority check passed for the row's own incarnation; the caller's
+       -- commit-time current-key HEAD then refuses the transaction unless the object read is still the live one. Never a
+       -- lower revision, never a tombstone (deleted rows need a new incarnation).
+       OR (excluded.deleted_at IS NULL AND s.deleted_at IS NULL
+           AND excluded.revision = s.revision
+           AND excluded.manifest_etag IS DISTINCT FROM s.manifest_etag
+           AND EXISTS (SELECT 1 FROM jsonb_array_elements(p_rows) AS v
+                        WHERE v->>'org_id' = excluded.org_id AND v->>'workspace_id' = excluded.workspace_id
+                          AND v->>'harness' = excluded.harness AND v->>'session_id' = excluded.session_id
+                          AND v->>'machine_id' = excluded.machine_id
+                          AND v->>'refresh_verified' = 'true'))
     RETURNING s.org_id, s.workspace_id, s.harness, s.session_id, s.machine_id, s.revision)
   -- Keys as named objects: array containment would ignore element order and match
   -- (…, 'claude', 'codex') against (…, 'codex', 'claude').
