@@ -818,22 +818,43 @@ async function indexSearchScopeBase(scope: SessionScope, deps: SearchIndexDeps, 
       const same = existing.get(keyOf({ machineId: r.machine_id, source: r.source, kind: r.kind, eventId: r.event_id })) ?? [];
       return !same.some((c) => c.sessionId === r.session_id && c.workspaceId === r.workspace_id && c.tsMs === tsMs && c.fingerprint === r.fingerprint);
     });
-    // W2 pre-commit: every chunk this pass read must still be visible right before the first index write; a revocation
-    // that committed after the read publishes nothing.
-    if (deps.visibility) {
+    // W2: every chunk this pass read must still be visible right before EACH index write batch (the first is the
+    // pre-commit check) and once more after the last write, before anything is marked complete. On a refusal the rows
+    // this pass already wrote are removed again, the scope is invalidated and recorded incomplete with the closed
+    // reason: a revocation that commits between any two of this pass's writes leaves none of them persisted. A
+    // revocation after the final re-check is the derived-store invalidation's (not this pass's) to undo.
+    const w2Refusal = async (): Promise<string | null> => {
+      if (!deps.visibility) return null;
       try {
         if (!s3.visibleChunkKeys) throw new PipelineError("visibility_unavailable", "the served chunk keys are unknown", true);
         await assertScopeVisible({ verdicts: deps.visibility, scope }, s3.visibleChunkKeys);
+        return null;
       } catch (error) {
-        if (!(error instanceof PipelineError) || !(VISIBILITY_REFUSALS as readonly string[]).includes(error.code)) throw error;
-        await invalidateDirectoryEvents(tx, scope);
-        await io.record(scope, s3.revision, 0, false, at, pointerSnapshot.canonicalId);
-        return { manifests: s3.manifests, rows: 0, inserted: 0, deleted: 0, complete: false, reasons: [error.code] };
+        if (error instanceof PipelineError && (VISIBILITY_REFUSALS as readonly string[]).includes(error.code)) return error.code;
+        throw error;
       }
-    }
+    };
+    const writtenThisPass: typeof toInsert = [];
+    const w2Withdraw = async (code: string) => {
+      const identities: ScopeIdentity[] = writtenThisPass.map((r) => ({ machineId: r.machine_id, sessionId: r.session_id, source: r.source, kind: r.kind,
+        eventId: r.event_id, workspaceId: r.workspace_id, tsMs: tsMillis(`${r.ts.replace(" ", "T")}Z`), fingerprint: r.fingerprint }));
+      const removed = identities.length ? await io.remove(scope, identities) : 0;
+      await invalidateDirectoryEvents(tx, scope);
+      await io.record(scope, s3.revision, 0, false, at, pointerSnapshot.canonicalId);
+      return { manifests: s3.manifests, rows: 0, inserted: 0, deleted: removed, complete: false, reasons: [code] };
+    };
     let inserted = 0;
-    for (let i = 0; i < toInsert.length; i += limits.insertBatch)
-      inserted += await io.upsert(toInsert.slice(i, i + limits.insertBatch), scope, pointerSnapshot.canonicalId);
+    for (let i = 0; i < toInsert.length; i += limits.insertBatch) {
+      const refused = await w2Refusal();
+      if (refused) return w2Withdraw(refused);
+      const batch = toInsert.slice(i, i + limits.insertBatch);
+      inserted += await io.upsert(batch, scope, pointerSnapshot.canonicalId);
+      writtenThisPass.push(...batch);
+    }
+    {
+      const refused = await w2Refusal();
+      if (refused) return w2Withdraw(refused);
+    }
 
     const deletes: ScopeIdentity[] = [];
     let deletedCount = 0;

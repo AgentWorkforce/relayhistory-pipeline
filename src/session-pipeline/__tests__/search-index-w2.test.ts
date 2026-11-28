@@ -85,3 +85,55 @@ test("W2 producer: a never-visible scope is refused at the read (retryable scope
   expect(ticked.batchItemFailures.length).toBeGreaterThan(0);
   expect(inserts(r.fake.calls)).toBe(0);
 });
+
+// ---- lander 31d642f2c324: revocation between the producer's own steps; deterministic timing, final persisted state ----
+
+test("W2 producer (1): revoked right after the final successful verdict, before the first write: nothing persists", async () => {
+  const r = await rig();
+  let scanned = false, revoked = false, verdictCalls = 0;
+  const v: VisibilityVerdicts = async (keys) => {
+    verdictCalls += 1;
+    const answer = revoked ? "revoked" : "visible";
+    // The first verdict after the ClickHouse scan is the pre-write check: it answers visible, then the erase commits.
+    if (scanned && !revoked) revoked = true;
+    return new Map(keys.map((k) => [k, answer]));
+  };
+  const ch: ClickHouseClient = { ...r.fake.ch, select: async (q, o) => { if (q.includes("FINAL")) scanned = true; return r.fake.ch.select(q, o as never); } } as ClickHouseClient;
+  const ticked = await r.tick({ visibility: v, ch });
+  expect(ticked).toEqual({ batchItemFailures: [] });
+  expect(revoked).toBe(true);
+  // The pass wrote its batch after the passing verdict, then its post-write re-check refused and withdrew it.
+  expect(inserts(r.fake.calls)).toBeGreaterThan(0);
+  expect(r.fake.dump()).toEqual([]); // final persisted rows (what an index reader sees after completion): none
+  expect(verdictCalls).toBeGreaterThanOrEqual(3); // C1 pre/post, the pre-write check, the post-write re-check
+});
+
+test("W2 producer (2): revoked after batch 1 persists, before batch 2 writes: batch 1 is withdrawn, nothing persists", async () => {
+  const r = await rig();
+  let revoked = false, eventInserts = 0;
+  const { v } = verdicts(() => (revoked ? "revoked" : "visible"));
+  const ch: ClickHouseClient = {
+    ...r.fake.ch,
+    insert: async (...args: Parameters<ClickHouseClient["insert"]>) => {
+      const out = await r.fake.ch.insert(...args);
+      if (String(args[0]).includes("transcript_events")) {
+        eventInserts += 1;
+        if (eventInserts === 1) revoked = true; // the erase commits once batch 1 is persisted
+      }
+      return out;
+    },
+  } as ClickHouseClient;
+  const ticked = await r.tick({ visibility: v, ch, limits: { insertBatch: 1 } });
+  expect(ticked).toEqual({ batchItemFailures: [] });
+  expect(eventInserts).toBe(1); // batch 2 never wrote
+  expect(r.fake.dump()).toEqual([]); // batch 1 withdrawn: no persisted row identity of the scope
+});
+
+test("W2 producer control: the same timing with no revocation persists every row (unaffected-session control)", async () => {
+  const r = await rig();
+  const ticked = await r.tick({ visibility: verdicts(() => "visible").v, limits: { insertBatch: 1 } });
+  expect(ticked).toEqual({ batchItemFailures: [] });
+  const rows = r.fake.dump();
+  expect(rows.length).toBeGreaterThan(1);
+  expect(rows.length).toBe(inserts(r.fake.calls));
+});
