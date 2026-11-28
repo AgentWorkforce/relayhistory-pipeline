@@ -167,7 +167,10 @@ export function deriveState(sessions: readonly SessionFacts[], forgeIn: ForgeFac
   // A linked PR's merge commit carries its own history on the default branch: a dated revert of that exact commit
   // (and any later re-landing of its patch) counts like a session commit's, whatever route linked the PR.
   const mergeShas = new Set(prs.flatMap((p) => (p.state === "merged" && p.mergeCommit && p.mergedAt && p.mergedAt < asOf ? [p.mergeCommit] : [])));
-  const tracked = [...commits, ...forge.commits.filter((c) => c.at < asOf && mergeShas.has(c.sha) && !commits.includes(c))];
+  // Likewise a linked branch's own commits: a branch landed by a copy of its patch follows that copy's later
+  // reverts and restorations, as the same work linked by its commit does.
+  const branchShas = new Set(branches.flatMap((b) => b.commits ?? []));
+  const tracked = [...commits, ...forge.commits.filter((c) => c.at < asOf && (mergeShas.has(c.sha) || branchShas.has(c.sha)) && !commits.includes(c))];
   const merges: Transition[] = [
     ...prs.flatMap((p) => { const at = prLanding(p); return at && at < asOf ? [{ at, what: `merged ${p.ref.replace("https://github.com/", "")}${p.base && p.base !== defaultBranch ? ` into ${p.base}, on ${defaultBranch}` : ""}` }] : []; }),
     // Every landing of a commit's patch known before the cut (a re-landing after a revert restores it).

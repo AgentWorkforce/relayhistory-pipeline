@@ -1340,7 +1340,7 @@ describe("pull request linking", () => {
   test("forge end to end: an unmerged branch cherry-picking a patch main added and reverted long ago has not landed", async () => {
     const { execFileSync } = await import("node:child_process");
     const { forgeFacts } = await import("../backfill/forge.ts");
-    const build = (name: string, restoreOnMain: boolean) => {
+    const build = (name: string, restoreOnMain: boolean, revertAgain = false) => {
       const repo = join(tmp, name);
       mkdirSync(repo);
       const git = (args: string[], date: string) => execFileSync("git", ["-C", repo, ...args], { env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" }, encoding: "utf8" }).trim();
@@ -1353,15 +1353,17 @@ describe("pull request linking", () => {
       git(["cherry-pick", P], "2026-11-05T00:00:00Z"); // an unmerged branch cherry-picks the same patch Nov 5
       const C = git(["rev-parse", "HEAD"], "2026-11-05T00:00:00Z");
       git(["switch", "-q", "main"], "2026-11-05T00:00:00Z");
-      // Positive control: main itself restores the patch Nov 7, after the branch's work existed.
+      // Positive control: main itself restores the patch Nov 7, after the branch's work existed; then, optionally,
+      // main reverts that restoration Nov 9.
       if (restoreOnMain) git(["cherry-pick", P], "2026-11-07T00:00:00Z");
+      if (revertAgain) git(["revert", "--no-edit", "HEAD"], "2026-11-09T00:00:00Z");
       return { repo, C };
     };
     const ask = { id: "q-t", text: "retry", quotes: [], at: T("05T00:10:00"), session: { source: "claude" as const, sessionId: "t" }, outcomeId: null, evidence: [] };
     // A November worker with only the branch name.
     const onT = sess({ sessionId: "t", startedAt: T("05T00:00:00"), endedAt: T("05T01:00:00"), asked: [ask], keys: keys({ branches: ["fix/retry"] }) });
     const feature = (f: ForgeFacts, cut: string) => { const out = buildFeatures([onT], { asOf: cut, forge: f }); expect(out).toHaveLength(1); return out[0]!; };
-    const stale = build("prlink-old-patch", false), restored = build("prlink-old-patch-restored", true);
+    const stale = build("prlink-old-patch", false), restored = build("prlink-old-patch-restored", true), reReverted = build("prlink-old-patch-rereverted", true, true);
     // The same worker also linked by the SHA it actually cherry-picked Nov 5 (each history has its own).
     const withSha = (C: string) => sess({ ...onT, built: [{ id: "c", kind: "commit", what: "commit", ref: C.slice(0, 9), at: T("05T00:00:00"), session: { source: "claude", sessionId: "t" }, outcomeId: null, evidence: [] }] });
     const featureOf = (s: SessionFacts, f: ForgeFacts, cut: string) => { const out = buildFeatures([s], { asOf: cut, forge: f }); expect(out).toHaveLength(1); return out[0]!; };
@@ -1384,6 +1386,13 @@ describe("pull request linking", () => {
       expect(g.branches?.find((b) => b.name === "fix/retry")).toMatchObject({ landed: true, landedAt: T("07T00:00:00") });
       expect(feature(g, T("06T00:00:00")).state).toBe("in_progress");
       expect(feature(g, T("08T00:00:00"))).toMatchObject({ state: "shipped", stateBasis: "forge" });
+      // Main reverts the restoration Nov 9: both evidence paths replay it, at all three cuts.
+      const h = forgeFacts("example/widgets", reReverted.repo, since, "2026-11-30T00:00:00Z", "main", () => []);
+      for (const s of [onT, withSha(reReverted.C)]) {
+        expect(featureOf(s, h, T("06T00:00:00")).state).toBe("in_progress");
+        expect(featureOf(s, h, T("08T00:00:00"))).toMatchObject({ state: "shipped", stateBasis: "forge" });
+        expect(featureOf(s, h, T("10T00:00:00"))).toMatchObject({ state: "regressed", stateBasis: "forge" });
+      }
     }
   });
 
