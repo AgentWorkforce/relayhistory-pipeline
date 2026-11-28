@@ -320,10 +320,9 @@ Two properties, kept separate:
 - **Activation-time ordering (guaranteed):** at the moment a row is ACTIVATED into sessions.session_index (which every
   reader uses: the read API liveness, the search snapshot, the reconcile legs), it names the newest write the writer had
   recorded for that key, with no newer write in flight. A displaced object is never activated.
-- **Continuous freshness (NOT guaranteed):** after activation, a newer write makes the active row one write behind until
-  that write's own pending row is activated. In that interval callers see the previously active object: stale, never
-  displaced and never deleted. Freshness latency is therefore bounded by the newer write's own pickup and activation,
-  plus the reconcile backstop, not by this mechanism.
+- **Continuous freshness (NOT guaranteed; WITHDRAWN bound):** an earlier draft claimed "one write behind, never deleted".
+  That is withdrawn: it was neither enforced nor tested. Several writes, or a delete, before activation can leave the
+  active row several writes behind or naming a deleted object (Revision 2, F3).
 
 ### Mechanism
 
@@ -372,8 +371,9 @@ own event then publishes the newer object through the normal path). No S3 HEAD i
 
 1. Legacy writers without intents: today's post-commit repair window remains for their keys.
 2. Writer crash: a bounded STALL (no activation) until intent expiry, not a stale commit.
-3. Callers can be served the PREVIOUSLY ACTIVE object while a newer write's intent is in flight. That is staleness by up
-   to one write, never a displaced or deleted object.
+3. Callers can be served a PREVIOUSLY ACTIVE object while newer writes are in flight or unactivated: stale by any number
+   of writes, and after a delete possibly a deleted object until the tombstone (the earlier "one write, never deleted"
+   bound is WITHDRAWN).
 
 ### Proof plan (offline, on approval)
 
@@ -424,3 +424,34 @@ as `legacy_writer_detected` and blocks turning enforcement on.
 - the legacy-writer gate;
 - Pipeline's matrix expecting zero committed displaced rows.
 Native MinIO is required for the S3 CAS and version-history evidence; it is not available on this host.
+
+### Revision 2 addendum (Skip f0001b1aeb88, layered-relayhistory c16ea44cc2cc)
+
+- **Status:** activation-time ordering is a PROPOSED invariant until the N+1-insert and delayed-PUT proofs pass. No
+  freshness bound is claimed.
+- **Which intent produced an observed version.** The writer stamps its intent identity into the object it PUTs
+  (`x-amz-meta-96bulls-intent: <key-scoped seq>`, plus the expected prior version), and records the returned versionId on
+  done. For an ambiguous outcome, resolution reads the version history and attributes a version to an intent only by
+  that stamp AND its predecessor link. A version without a stamp, or with an unknown one, is an unattributed mutation
+  (`legacy_writer_detected`), never assigned to the intent by timing.
+- **Generations (write, delete, re-create).** kk is keyed by the manifest KEY, so a delete and a re-create of the same key
+  take the same fence. Intents carry the incarnation (design R1-R3). A delete is itself an intent (`kind = delete`),
+  serialized under kk, and a re-create's first intent CASes with `ifNoneMatch` after the delete's intent is done.
+- **Mutator inventory (source sweep, this repo; NOT an attestation that the list is complete).** Paths that PUT or DELETE
+  under session manifest keys, or touch them as maintenance, found by grep for manifest keys plus put/delete/ifMatch:
+  - pipeline writer `src/session-ingest/writer.ts`;
+  - publication image `src/session-ingest/publication-image.ts`;
+  - rearm sweeper `src/session-ingest/rearm-sweeper.ts`;
+  - parked-session expiry and delete `packages/pipeline/src/lib/pipeline/parked.ts`;
+  - the Neon-to-S3 sync and export `src/migration/neon-s3-sync/{sync,export-session,obligated-store}.ts`;
+  - erasure `src/migration/neon-s3-erasure/eraser.ts` and `src/migration/azure-blob-erasure/eraser.ts`;
+  - the alleyoop manifests `src/alleyoop/manifests.ts`;
+  - analysis publication and results (`src/session-pipeline/analysis-publication.ts`, `src/session-analysis/results.ts`),
+    which are to be checked for whether they touch SESSION manifests or only their own keys;
+  - outside this repo: the relayhistory-cloud Worker live writer
+    `packages/relayhistory/src/lib/write-path/live-objects.ts` (owner: layered-relayhistory).
+  Each needs to be classified as mutator or not, and every mutator either writes intents under kk or is shown unable to
+  touch an enforced namespace. Until the inventory is attested by each path's owner, the invariant is SCOPED to keys whose
+  every mutator writes intents, and `intents_enforced` stays off. The presence of intent rows on a key does NOT show that
+  every writer participates, because an old writer can mutate a key that already has intents. The version-history sweep's
+  unattributed-mutation detection is the runtime check for that.
