@@ -1,0 +1,62 @@
+/**
+ * HoopDb pool bounds (summary-worker incident 2026-11-28: containers wedged about 60 min after start with a
+ * stage in flight and then silence). pg defaults are unbounded; these pin the bounds every pool now gets,
+ * and prove a peer that never answers can no longer hold a query forever.
+ */
+import { afterEach, describe, expect, test } from "bun:test";
+import { createServer, type Server, type Socket } from "node:net";
+import pg from "pg";
+import { hoopDbPoolBounds, hoopDbPoolOptions } from "../db.ts";
+
+describe("hoopDbPoolBounds / hoopDbPoolOptions", () => {
+  test("defaults: 1800 s max lifetime, 30 s connect timeout, keepalive on (30 s), NO query timeout", () => {
+    expect(hoopDbPoolBounds({})).toEqual({ maxLifetimeSeconds: 1_800, connectionTimeoutMillis: 30_000 });
+    const o = hoopDbPoolOptions("postgres://x@h/db", {});
+    expect(o).toMatchObject({ keepAlive: true, keepAliveInitialDelayMillis: 30_000, maxLifetimeSeconds: 1_800, connectionTimeoutMillis: 30_000, max: 8 });
+    expect("query_timeout" in o).toBe(false);
+  });
+  test("env: values in range are used; blank is unset; 0 lifetime means never; a worker can opt into a query timeout", () => {
+    expect(hoopDbPoolBounds({ HOOPDB_POOL_MAX_LIFETIME_SECONDS: "600", HOOPDB_CONNECT_TIMEOUT_MS: "5000", HOOPDB_QUERY_TIMEOUT_MS: "120000" }))
+      .toEqual({ maxLifetimeSeconds: 600, connectionTimeoutMillis: 5_000, queryTimeoutMillis: 120_000 });
+    expect(hoopDbPoolBounds({ HOOPDB_POOL_MAX_LIFETIME_SECONDS: " ", HOOPDB_CONNECT_TIMEOUT_MS: "" })).toEqual({ maxLifetimeSeconds: 1_800, connectionTimeoutMillis: 30_000 });
+    expect(hoopDbPoolBounds({ HOOPDB_POOL_MAX_LIFETIME_SECONDS: "0" }).maxLifetimeSeconds).toBe(0);
+    expect(hoopDbPoolOptions("postgres://x@h/db", { HOOPDB_QUERY_TIMEOUT_MS: "120000" }).query_timeout).toBe(120_000);
+  });
+  test("malformed or out-of-range values refuse startup (never clamped, never echoed)", () => {
+    for (const [k, v] of [["HOOPDB_POOL_MAX_LIFETIME_SECONDS", "30"], ["HOOPDB_POOL_MAX_LIFETIME_SECONDS", "1e3"], ["HOOPDB_CONNECT_TIMEOUT_MS", "10"], ["HOOPDB_QUERY_TIMEOUT_MS", "-5"], ["HOOPDB_QUERY_TIMEOUT_MS", "soon"]] as const) {
+      let msg = "";
+      try { hoopDbPoolBounds({ [k]: v }); } catch (e) { msg = String(e); }
+      expect(msg).toContain(k);
+      expect(msg).not.toContain(`=${v}`);
+    }
+  });
+});
+
+describe("a peer that accepts the connection and then never answers", () => {
+  let server: Server | undefined; const sockets: Socket[] = [];
+  afterEach(async () => { for (const s of sockets.splice(0)) s.destroy(); await new Promise<void>((r) => server ? server.close(() => r()) : r()); server = undefined; });
+  const silentServer = async () => {
+    server = createServer((s) => { sockets.push(s); /* swallow everything, never reply */ });
+    await new Promise<void>((r) => server!.listen(0, "127.0.0.1", () => r()));
+    return (server!.address() as { port: number }).port;
+  };
+  test("with the bounds, a query rejects within the connect timeout instead of hanging", async () => {
+    const port = await silentServer();
+    const pool = new pg.Pool(hoopDbPoolOptions(`postgres://u:p@127.0.0.1:${port}/db`, { HOOPDB_CONNECT_TIMEOUT_MS: "1000" }));
+    const t0 = performance.now();
+    await expect(pool.query("SELECT 1")).rejects.toThrow();
+    expect(performance.now() - t0).toBeLessThan(5_000);
+    await pool.end().catch(() => undefined);
+  });
+  test("control: pg's unbounded default is still pending after 2 s against the same silent peer", async () => {
+    const port = await silentServer();
+    const pool = new pg.Pool({ connectionString: `postgres://u:p@127.0.0.1:${port}/db` });
+    let settled = false;
+    const q = pool.query("SELECT 1").then(() => (settled = true), () => (settled = true));
+    await new Promise((r) => setTimeout(r, 2_000));
+    expect(settled).toBe(false);
+    for (const s of sockets.splice(0)) s.destroy();
+    await q;
+    await pool.end().catch(() => undefined);
+  });
+});

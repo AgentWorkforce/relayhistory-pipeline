@@ -57,9 +57,55 @@ function hoopDbPoolMax(raw: string | undefined): number {
   throw new Error(`96bulls: ${HOOPDB_POOL_MAX_ENV} must be an integer from 1 to 64 (plain decimal digits) when set`);
 }
 
+/**
+ * Connection bounds for every HoopDb pool. pg's defaults are unbounded: a connection lives forever, a
+ * connect waits forever, and no keepalive runs, so a connection a middlebox or pooler silently drops
+ * leaves every query on it hanging until the kernel gives up (the 2026-11-28 summary-worker incident:
+ * every container wedged about 60 min after start, a stage in flight and then silence).
+ *   HOOPDB_POOL_MAX_LIFETIME_SECONDS  connection age before it is retired on release (default 1800, so
+ *                                     well inside any 60 min limit; 0 = never; 60..86400).
+ *   HOOPDB_CONNECT_TIMEOUT_MS         connect / pool-acquire timeout (default 30000; 1000..600000).
+ *   HOOPDB_QUERY_TIMEOUT_MS           client-side per-query timeout (default OFF: migrations and reconciles
+ *                                     can legitimately run long; a worker opts in; 1000..3600000).
+ * TCP keepalive is always on (30 s initial delay) so a dead peer is detected rather than waited on.
+ */
+export interface HoopDbPoolBounds { maxLifetimeSeconds: number; connectionTimeoutMillis: number; queryTimeoutMillis?: number }
+
+function boundedInt(env: NodeJS.ProcessEnv, name: string, fallback: number | undefined, min: number, max: number, allowZero = false): number | undefined {
+  const raw = env[name];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  if (/^(0|[1-9][0-9]{0,8})$/.test(raw)) {
+    const n = Number(raw);
+    if ((allowZero && n === 0) || (n >= min && n <= max)) return n;
+  }
+  throw new Error(`96bulls: ${name} must be an integer from ${min} through ${max}${allowZero ? " (or 0)" : ""} when set`);
+}
+
+export function hoopDbPoolBounds(env: NodeJS.ProcessEnv = process.env): HoopDbPoolBounds {
+  const query = boundedInt(env, "HOOPDB_QUERY_TIMEOUT_MS", undefined, 1_000, 3_600_000);
+  return {
+    maxLifetimeSeconds: boundedInt(env, "HOOPDB_POOL_MAX_LIFETIME_SECONDS", 1_800, 60, 86_400, true)!,
+    connectionTimeoutMillis: boundedInt(env, "HOOPDB_CONNECT_TIMEOUT_MS", 30_000, 1_000, 600_000)!,
+    ...(query === undefined ? {} : { queryTimeoutMillis: query }),
+  };
+}
+
+export function hoopDbPoolOptions(url: string, env: NodeJS.ProcessEnv = process.env): pg.PoolConfig {
+  const bounds = hoopDbPoolBounds(env);
+  return {
+    connectionString: url,
+    max: hoopDbPoolMax(env[HOOPDB_POOL_MAX_ENV]),
+    application_name: env.OTEL_SERVICE_NAME ?? "96bulls",
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 30_000,
+    maxLifetimeSeconds: bounds.maxLifetimeSeconds,
+    connectionTimeoutMillis: bounds.connectionTimeoutMillis,
+    ...(bounds.queryTimeoutMillis === undefined ? {} : { query_timeout: bounds.queryTimeoutMillis }),
+  };
+}
+
 export function openHoopDb(url = required("HOOPDB_URL")): HoopDb {
-  const max = hoopDbPoolMax(process.env[HOOPDB_POOL_MAX_ENV]);
-  const pool = new pg.Pool({ connectionString: url, max, application_name: process.env.OTEL_SERVICE_NAME ?? "96bulls" });
+  const pool = new pg.Pool(hoopDbPoolOptions(url));
   pool.on("error", (err) => log.error("hoopdb pool error", { error_code: (err as { code?: string }).code ?? "pool_error" }));
   return {
     pool,
