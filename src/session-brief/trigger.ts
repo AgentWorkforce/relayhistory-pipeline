@@ -310,8 +310,11 @@ export function failPlan(state: BriefWakeState, claim: BriefClaim, nowMs: number
  */
 export interface BriefCommitIdentity { revision: number; manifestKey: string; contentSha256: string; manifestEtag: string | null; ended: boolean }
 
+const sameTuple = (a: BriefCommitIdentity, b: BriefCommitIdentity) =>
+  a.revision === b.revision && a.manifestKey === b.manifestKey && a.contentSha256 === b.contentSha256;
+/** The same object: the tuple matches and no reported etag contradicts the other (a null etag proves nothing either way). */
 const sameObject = (a: BriefCommitIdentity, b: BriefCommitIdentity) =>
-  a.revision === b.revision && a.manifestKey === b.manifestKey && a.contentSha256 === b.contentSha256 && a.manifestEtag === b.manifestEtag;
+  sameTuple(a, b) && (a.manifestEtag === null || b.manifestEtag === null || a.manifestEtag === b.manifestEtag);
 
 /**
  * Does a committed object add work over what this machine's row has armed and consumed (sessions.session_brief_arms:
@@ -337,15 +340,25 @@ const sameObject = (a: BriefCommitIdentity, b: BriefCommitIdentity) =>
  */
 export function armIdentity(armed: BriefCommitIdentity | null, consumed: BriefCommitIdentity | null, incoming: BriefCommitIdentity,
   current: BriefCommitIdentity | null): BriefCommitIdentity | null {
-  if (!current || !sameObject(current, incoming)) return null; // not the authoritative current commit
+  // Revalidation: the incoming commit must be the current row. Its OWN etag is the authority: a non-null one must
+  // equal the current row's; a null one (the upsert then keeps the stored etag) matches on (revision, key, raw sha)
+  // and still arms, but proves no end: `ended` is dropped, so it neither upgrades nor accelerates [Skip, seq 23].
+  if (!current || !sameTuple(current, incoming)) return null; // not the authoritative current commit
+  // Strict for a reported etag: it must equal the current row's (a NULL stored etag never matches one, so a delayed
+  // provable writer of a deleted incarnation cannot match a recreated row that stored no etag).
+  if (incoming.manifestEtag !== null && incoming.manifestEtag !== current.manifestEtag) return null;
+  const provable = incoming.manifestEtag !== null;
+  const next: BriefCommitIdentity = provable ? incoming : { ...incoming, ended: false };
   const floor = Math.max(armed?.revision ?? -1, consumed?.revision ?? -1);
-  if (incoming.revision < floor) return null;
-  if (incoming.revision > floor) return incoming;
+  if (next.revision < floor) return null;
+  if (next.revision > floor) return next;
   const at = armed && armed.revision === floor ? armed : consumed!;
-  if (!sameObject(at, incoming)) return null; // a different object at a fenced revision
-  // An ended upgrade of the same object needs a provable object (a non-null etag): with no etag, an old ended manifest
-  // and a current open one at the same (revision, key, raw sha) are indistinguishable, so it never upgrades.
-  if (incoming.ended && !at.ended && incoming.manifestEtag !== null && !(consumed && sameObject(consumed, incoming) && consumed.ended)) return { ...at, ended: true };
+  if (!sameObject(at, next)) return null; // a different object at a fenced revision
+  // An ended upgrade of the same object needs a provable object: with no etag, an old ended manifest and a current
+  // open one at the same (revision, key, raw sha) are indistinguishable, so it never upgrades. Both etags must be
+  // reported and equal: an arm recorded from a null etag cannot be upgraded by a later etag (it may be the retained one).
+  if (next.ended && !at.ended && at.manifestEtag !== null && at.manifestEtag === next.manifestEtag
+    && !(consumed && sameObject(consumed, next) && consumed.ended)) return { ...at, ended: true };
   return null;
 }
 

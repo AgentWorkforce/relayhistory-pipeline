@@ -804,6 +804,26 @@ describe("session-brief trigger: durable commit identity (design r2)", () => {
     expect(armIdentity(null, null, openNoEtag, openNoEtag)).toEqual(openNoEtag); // but a null-etag commit still arms
   });
 
+  test("an incoming null etag over a retained stored etag: ordinary arming, no ended upgrade, no acceleration [Skip seq 23]", () => {
+    // session_index keeps the stored etag when the incoming one is null, so the current row carries revision 3's etag.
+    const prior = id(3, { key: "fixed", etag: "e3" });
+    const current = id(4, { key: "fixed", etag: "e3" }); // revision 4's pointer, revision 3's retained etag
+    const incomingEnd = id(4, { key: "fixed", etag: null, ended: true });
+    const armed = armIdentity(prior, null, incomingEnd, current);
+    expect(armed).toEqual({ ...incomingEnd, ended: false }); // arms, but the end is unprovable: no acceleration
+    expect(armIdentity(armed, null, incomingEnd, current)).toBeNull(); // the replay: no ended upgrade
+    expect(armIdentity(armed, null, id(4, { key: "fixed", etag: "e3", ended: true }), current)).toBeNull(); // nor via the retained etag
+    // A null-etag append arms the same way; a provable mismatching etag is not the current row.
+    expect(armIdentity(prior, null, id(4, { key: "fixed", etag: null }), current)).toEqual(id(4, { key: "fixed", etag: null }));
+    expect(armIdentity(prior, null, id(4, { key: "fixed", etag: "e4" }), current)).toBeNull();
+    // A provable end at its own etag (the pointer carries it) still upgrades the same provable object.
+    const open4 = id(4, { etag: "e4" }), end4 = id(4, { etag: "e4", ended: true });
+    expect(armIdentity(open4, null, end4, end4)).toEqual(end4);
+    // A reported etag never matches a current row that stored none (a delayed old ended writer after a recreate).
+    const recreatedNoEtag = id(3, { key: "fixed", etag: null });
+    expect(armIdentity(null, null, id(3, { key: "fixed", etag: "e-ended", ended: true }), recreatedNoEtag)).toBeNull();
+  });
+
   test("ends: an end is a new revision (manifests are immutable); a duplicate end and a pre-end replay are no-ops", () => {
     const append = id(5), end = id(6, { ended: true });
     expect(armIdentity(append, null, end, end)).toEqual(end); // the end commit arms
