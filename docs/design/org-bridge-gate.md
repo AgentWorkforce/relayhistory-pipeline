@@ -833,3 +833,72 @@ the drain completes". Remote acceptance and delivery are not covered.
 
 Logs: `~/.agent-tmp/cvis-run.log` (sha256 9368111…), `~/.agent-tmp/csend-run-7100a96b.log` (5fa6628…),
 `~/.agent-tmp/cvis-run-534b62ac.log` (1bbd1f8…). Each run left no containers with its prefix.
+
+## W2 reader refusals and landing order (review/w2-integrated @ f3e11e09)
+
+- The closed refusals at C1/C3 (canonical-projection.ts, canonical.ts), as the lander ruled in e4f1e656c898:
+  - `scope_revoked`: terminal. It is never fallback-eligible and is classified like `session_fenced`.
+  - `scope_not_yet_visible`: retryable 503, with no History fallback and no content.
+  - `visibility_unavailable`: a failed verdict lookup. Retryable 503, no History fallback, and kept distinct from
+    not-yet-visible in telemetry.
+- C3 checks the gate per manifest before the IO, then once over every served chunk key after the pointer re-read (the
+  scope-level final verdict).
+- **Landing-order dependency** (sessions-partial-canonical, 911426c7e970): on the hosted Lambda path,
+  `partial-canonical-policy.ts` classifies by reason code. None of the three codes is in its sets today, so each falls
+  to `invalid`, the first-page 501 `session_partial`, which is History fallback (fail-open).
+  - Wiring the gate into C3 (passing `CanonicalDeps.visibility` from any production caller) must NOT ship before that
+    classification successor lands, or the two must land in the same landing.
+  - The classification successor maps `scope_revoked` to terminal, and both 503 codes to 503 with zero History calls,
+    on first and cursor pages, with the post-IO operator fence ahead of all of them.
+- Cursors: until the verdict feeds `canonicalSourceGeneration`, a cursor page re-runs the final verdict, so it is
+  refused rather than served stale. The cursor continues rather than returning 409 across a visibility change.
+  Acceptable for wave 1 only if the refusal is terminal on cursor pages too (pinned in the route receipts).
+
+## Wave 1 option (c): enrolled orgs excluded from search and derived reads (lander 6172c3a17a75, 29978534a0d3, 543802fb7722)
+
+Candidate design for the offline wave-1 branch. Guarded publication, option (a), is the follow-up.
+
+- **Enrollment lookup**: `enrolledOrgLookup` (org-bridge-gate.ts) does a fresh read of the org's enrollment object at
+  every call, never cached. `enrolled` means excluded; withdrawn or absent means served. An unreadable or invalid
+  object throws, so every caller fails closed.
+- **Producer** (search-index.ts, `SearchIndexDeps.enrollment`):
+  - The check runs at execution, under the scope locks, BEFORE the skip-current fast path, the pre-read, the
+    streamed reconcile and staged runs. Lander regression 69368e2b1026: skip-current previously answered
+    already_current and kept every row.
+  - An enrolled org's scope is withdrawn wholesale (index rows, staged runs, output facts, CH and PG), recorded
+    incomplete (`needs_full=1`) with reason `org_enrolled_search_excluded`, and nothing is written.
+  - A lookup failure throws, so the message retries and nothing is written.
+- **Reads** (c2): `assertOrgSearchServable` (session-read-api/search-exclusion.ts) runs after the operator fence,
+  which keeps precedence, and before any index or derived-fact read.
+  - Enrolled gives `409 search_excluded / org_enrolled`: terminal, no History fallback, no content, with or without
+    a search state row or stale rows.
+  - A failed lookup gives `503 backend_unavailable / enrollment_unavailable`.
+  - Neither is 501.
+  - Route wiring and the policy mapping: sessions-partial-canonical, on its branch.
+  - A session that the producer recorded `needs_full=1` reaches the partial-canonical path. That path reads canonical
+    objects, gated by the operator fence and W2, never the index. The exclusion applies to the ordinary index path.
+- **Routes to exclude for an enrolled org.** The inventory is by sessions-partial-canonical, bceed4ea5aa7, static at
+  e835d222; starred items are re-verified.
+  - `/v1/sessions/:id/events` (the ordinary index path);
+  - `/v1/events`;
+  - `/v1/sessions/output` (CH has no erasure check);
+  - `/v1/digest/daily` (CH has no erasure check);
+  - `/v1/sessions/summaries/search`;
+  - `/v1/coordination/overlaps`;
+  - *`/v1/coordination/advisories` (no erasure check at all);
+  - *`/v1/session-intel/workspace` (alerts have no erasure check);
+  - *`/v1/relayfacts` and `/v1/relayfacts/:topic` (no erasure check);
+  - `/v1/sessions/:id/summary`;
+  - `/v1/sessions/:id/analysis`;
+  - `/v1/sessions/:id/timing`, `/turns`, `/metadata`, `/catalog` (liveness checked before the object read only);
+  - `/v1/delivery/records` (write-side deletion only).
+
+  The three starred hosted-Lambda routes serve session-derived content with NO erasure check, so they need a guard
+  or a verified exclusion before enrollment whatever W2 decides. Directory routes carry transcript-derived text
+  (title, taskTitle, summary, shortSummary, branch, repo, project) and are not exempt by content class. Their
+  disposition is the lander's.
+- **Trade-off, for the rollout decision**: while an org is enrolled, search, ordinary session event pages, output,
+  digest and the derived routes above are UNAVAILABLE for it (409), not degraded. Only the W2-gated canonical partial
+  path serves its sessions. This is customer-visible.
+- **Prerequisite before any enrollment**: verify the exclusion in the actual running producer and route revisions
+  (the same drain rule as the external senders). An exclusion that exists only in code is not one.

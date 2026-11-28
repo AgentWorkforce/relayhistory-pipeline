@@ -140,6 +140,20 @@ async function readEnrollment(store: ObjectStore, keyRoot: string, orgId: string
   return { doc: v, version: got.meta.version };
 }
 
+/**
+ * W2 option (c): whether `orgId` is enrolled in a per-org cutover right now: a FRESH read of its enrollment object at
+ * every call (never cached). Enrolled is state `enrolled`; withdrawn or absent is not. An unreadable or invalid object
+ * THROWS (OrgBridgeRefusal enrollment_invalid), so every caller fails closed: the search producer writes nothing, and
+ * the routes answer 503 enrollment_unavailable (search-exclusion.ts assertOrgSearchServable).
+ */
+export function enrolledOrgLookup(store: ObjectStore, keyRoot: string): (orgId: string) => Promise<boolean> {
+  return async (orgId) => {
+    if (!ORG.test(orgId)) return refuse("enrollment_invalid");
+    const e = await readEnrollment(store, keyRoot, orgId);
+    return e !== null && e.doc.state === "enrolled";
+  };
+}
+
 /** Create-only (no version) or CAS. false: lost the race. */
 async function casJson(store: ObjectStore, key: string, doc: unknown, version: ObjectVersion | undefined): Promise<boolean> {
   try {

@@ -49,7 +49,8 @@ export interface CanonicalPointer {
 export class CanonicalReadError extends Error {
   constructor(
     readonly reason: string,
-    readonly status: 400 | 401 | 403 | 501 | 503 = 503,
+    /** 404 only for `scope_revoked` (W2): terminal, like session_fenced on the partial path; never retried. */
+    readonly status: 400 | 401 | 403 | 404 | 501 | 503 = 503,
     /** Projection reason codes behind `canonical_projection_incomplete` (codes only). */
     readonly details: readonly string[] = [],
   ) {
@@ -96,7 +97,9 @@ export interface CanonicalDeps {
    * VisibilityVerdicts). Checked per manifest before its IO, and once more over EVERY chunk key of the scope after the
    * pointer re-read, before any content is returned. The refusals keep their closed reasons (scope_revoked: terminal;
    * scope_not_yet_visible and visibility_unavailable: retryable 503), and none is fallback-eligible. Absent: ungated,
-   * as before; no production caller passes it yet.
+   * as before; no production caller passes it yet. LANDING ORDER: no production caller may pass it before
+   * partial-canonical-policy.ts classifies these three reasons (otherwise they fall to the fallback-eligible 501, i.e.
+   * fail open); see docs/design/org-bridge-gate.md, "W2 reader refusals and landing order".
    */
   visibility?: VisibilityVerdicts;
 }
@@ -261,7 +264,9 @@ async function snapshotWithLimits(
   });
   const scope = { orgId: identity.orgId, workspaceId: identity.workspaceId, harness: identity.source, sessionId: identity.sessionId };
   const w2Refusal = (error: unknown): never => {
-    if (error instanceof PipelineError && (VISIBILITY_REFUSALS as readonly string[]).includes(error.code)) throw new CanonicalReadError(error.code, 503);
+    // scope_revoked is terminal (404, never retried); the other two are retryable 503s.
+    if (error instanceof PipelineError && (VISIBILITY_REFUSALS as readonly string[]).includes(error.code))
+      throw new CanonicalReadError(error.code, error.code === "scope_revoked" ? 404 : 503);
     throw error;
   };
   const result = await readCanonicalScope(
