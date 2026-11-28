@@ -1246,3 +1246,17 @@ each control in turn and requires a named test to fail with an assertion.
   "ingress": { "...": "unchanged", "scheme": "internet-facing", "rateLimitPer5Min": 2000 }
 }
 ```
+
+### Hosted adoption freeze (infra#581)
+
+The committed `deploy/freeze/sessions-prod` marker freezes the AWS pipeline
+stage `aws-sessions-prod`. The CLI refuses up, plan and down before AWS
+preflight. The direct AWS Alchemy config checks the resolved stage before
+opening its state backend. Even a live Alchemy plan can acquire a state lease.
+Other stages use their existing gates.
+
+The interlock travels with the checkout. Older revisions, modified checkouts,
+external tools and already-running processes are outside its reach. Use a
+clean revision containing the guard and marker, and separately confirm older
+jobs and operators have stopped before relying on the freeze. Lift through
+a later reviewed change removing the marker. There is no runtime override.
