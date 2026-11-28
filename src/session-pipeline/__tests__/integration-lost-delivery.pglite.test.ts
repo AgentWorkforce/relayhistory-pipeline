@@ -20,6 +20,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { PGlite } from "@electric-sql/pglite";
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import { objectKey } from "../../shared/vendor.ts";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+const CURSOR_SQL = readFileSync(join(import.meta.dir, "fixtures/t126-projection-cursor.prototype.sql"), "utf8");
 import type { SqlExecutor } from "@rhc/lib/pipeline/queue.ts";
 import { createSearchIndexRegistry } from "@rhc/adapters/defaults.ts";
 import { TENANT_SETTINGS_SQL, type TenantSqlRunner } from "@rhc/search-index/postgres.ts";
@@ -107,17 +110,25 @@ async function rig() {
   /** One reconcile link over the real store and pointer rows; its hints picked up on `path` (FIFO: reconcile revision hints). */
   let link = 0;
   let lastSummary: Awaited<ReturnType<typeof reconcileRecent>> | undefined;
+  let lastCrashed = false;
   /**
    * `legacy`: the two pre-fix legs only (the red baseline). Default: search enabled, so leg 3 (projection recovery) runs,
    * as runReconcile does when rt.deps.search is set.
    */
-  const reconcile = async (path: "standard" | "fifo", skipCurrent = false, opts: { legacy?: boolean; projection?: { cursor?: string; pageSize?: number; seed?: string }; projectionOnly?: boolean; now?: () => number; deadlineMs?: number; onSend?: (body: string) => void } = {}) => {
+  const reconcile = async (path: "standard" | "fifo", skipCurrent = false, opts: { legacy?: boolean; projection?: { cursor?: string; pageSize?: number; seed?: string; durable?: { namespace: string; attempt: string; checkpointEvery?: number; skipAfter?: number } }; projectionOnly?: boolean; now?: () => number; deadlineMs?: number; onSend?: (body: string) => void | Promise<void>; failSend?: (body: string) => boolean; crashAdvance?: () => boolean } = {}) => {
     const bodies: string[] = [];
-    const summary = await reconcileRecent({ store: r.store, db: { query: (t: string, p?: unknown[]) => r.pg.query(t, p as unknown[]) } as never,
-      keyPrefix: "96bulls", since: new Date("2026-01-01T00:00:00.000Z"), send: async (b) => { bodies.push(b); opts.onSend?.(b); },
+    let crashed = false;
+    const summary = await reconcileRecent({ store: r.store, db: { query: (t: string, p?: unknown[]) => {
+        // Crash injection: the process dies when it reaches this checkpoint (after its sends, before the CAS commits).
+        if (opts.crashAdvance && t.includes("t126_projection_cursor_advance") && opts.crashAdvance()) throw Object.assign(new Error("synthetic crash before CAS"), { code: "synthetic_crash" });
+        return r.pg.query(t, p as unknown[]);
+      } } as never,
+      keyPrefix: "96bulls", since: new Date("2026-01-01T00:00:00.000Z"), send: async (b) => { if (opts.failSend?.(b)) throw Object.assign(new Error("synthetic send failure"), { code: "synthetic_send" }); bodies.push(b); await opts.onSend?.(b); },
       ...(opts.legacy ? {} : { projection: opts.projection ?? {} }), ...(opts.projectionOnly ? { projectionOnly: true } : {}),
-      ...(opts.now ? { now: opts.now } : {}), ...(opts.deadlineMs !== undefined ? { deadlineMs: opts.deadlineMs } : {}) });
-    lastSummary = summary;
+      ...(opts.now ? { now: opts.now } : {}), ...(opts.deadlineMs !== undefined ? { deadlineMs: opts.deadlineMs } : {}) })
+      .catch((e: { code?: string }) => { if (e?.code !== "synthetic_crash") throw e; crashed = true; return undefined; });
+    lastSummary = summary as never;
+    lastCrashed = crashed;
     link += 1;
     const failures: unknown[] = [];
     for (const body of bodies) {
@@ -133,7 +144,11 @@ async function rig() {
     return { hints: bodies.length, failures };
   };
   const status = async (q: string) => (await app.request(`/v1/events?workspace=${scope.workspaceId}&q=${encodeURIComponent(q)}&limit=50`, { headers: { authorization: "Bearer fixture" } })).status;
-  return { r, standard, fifo, hits, etag, unauthorized, reconcile, status, failSearch, summary: () => lastSummary! };
+  return { r, standard, fifo, hits, etag, unauthorized, reconcile, status, failSearch, summary: () => lastSummary!, crashed: () => lastCrashed,
+    /** Load the offline durable-cursor prototype and grant namespace `ns` to this connection's login. */
+    enableDurable: async (ns = "96bulls") => { await r.pg.exec(CURSOR_SQL); await r.pg.query("INSERT INTO sessions.t126_projection_cursor_namespaces VALUES ($1, session_user)", [ns]); },
+    cursorRow: async () => (await r.pg.query<{ tuple: string; lap: string; generation: string; stuck_count: number; lap_skipped: string }>(
+      "SELECT session_id tuple, lap::text, generation::text, stuck_count, lap_skipped::text FROM sessions.t126_projection_cursor WHERE namespace='96bulls'")).rows[0] };
 }
 
 
@@ -302,6 +317,109 @@ for (const path of ["standard", "fifo"] as const) {
       expect(rec).toEqual({ hints: 1, failures: [] });
       expect(await t.hits("markerb")).toEqual(["markerb"]);
       expect((await t.reconcile(path)).hints).toBe(0);
+    }, 60_000);
+
+    // ---- DURABLE leg-3 cursor (offline prototype SQL; Skip GO d56a36e5daa3) ----
+    const strand = async (t: Awaited<ReturnType<typeof rig>>, sessions: string[]) => {
+      const keys: string[] = [];
+      for (const sess of sessions) keys.push(await t.r.writeManifest(1, { ...loc, sessionId: sess }, `m${sess}`, `m${sess}`));
+      t.failSearch.on = true;
+      for (const k of keys) await (path === "standard" ? t.standard(k, await t.etag(k), false) : t.fifo(k, await t.etag(k), 1, false));
+      t.failSearch.on = false;
+      return keys;
+    };
+    const durable = (attempt: string, extra: Record<string, unknown> = {}) => ({ projectionOnly: true, projection: { pageSize: 500, durable: { namespace: "96bulls", attempt, ...extra } } });
+
+    test("DURABLE post-wrap failing tuple: sess_b fails on 3 DISTINCT attempts (prefix + failing tuple persisted each time), link 4 DEFERS it (not recovered) and finishes the lap INCOMPLETE; the next lap retries it and it is RECOVERED", async () => {
+      const t = await rig();
+      await t.enableDurable();
+      await strand(t, ["sess_a", "sess_b", "sess_c"]);
+      const failB = (b: string) => b.includes("s=sess_b");
+      // Links 1-2: each sends nothing for sess_b (send throws); the prefix is committed with sess_b as the failing tuple.
+      for (const [i, attempt] of ["s#1", "s#2"].entries()) {
+        const rec = await t.reconcile(path, false, { ...durable(attempt), failSend: failB });
+        expect(rec.hints).toBe(i === 0 ? 1 : 0); // sess_a only on the first link
+        expect(t.summary()).toMatchObject({ projectionComplete: false });
+        expect(await t.cursorRow()).toMatchObject({ tuple: "sess_a", stuck_count: i + 1 });
+      }
+      // A REPEAT of attempt s#2 (a redelivered link) does not count again: distinct attempts only.
+      await t.reconcile(path, false, { ...durable("s#2"), failSend: failB });
+      expect((await t.cursorRow())!.stuck_count).toBe(2);
+      // Attempt s#3: the third distinct failure.
+      await t.reconcile(path, false, { ...durable("s#3"), failSend: failB });
+      expect(await t.cursorRow()).toMatchObject({ tuple: "sess_a", stuck_count: 3 });
+      // Link 4: sess_b is DEFERRED (skipped), the tail (sess_c) progresses, the lap wraps INCOMPLETE.
+      const l4 = await t.reconcile(path, false, durable("s#4"));
+      expect(t.summary()).toMatchObject({ projectionDeferred: 1, projectionLapWrapped: true, projectionLapComplete: false, projectionComplete: false });
+      expect(l4.hints).toBe(1);
+      expect(await t.hits("msess_c")).toEqual(["msess_c"]);
+      expect(await t.hits("msess_b")).toEqual([]); // deferred, NOT recovered
+      expect(await t.cursorRow()).toMatchObject({ tuple: "", lap: "1", stuck_count: 0, lap_skipped: "0" });
+      // Next lap: sess_b is retried and RECOVERED; the lap wraps COMPLETE.
+      const l5 = await t.reconcile(path, false, durable("s#5"));
+      expect(l5.hints).toBe(1);
+      expect(t.summary()).toMatchObject({ projectionLapWrapped: true, projectionLapComplete: true, projectionDeferred: 0 });
+      expect(await t.hits("msess_b")).toEqual(["msess_b"]);
+      expect((await t.reconcile(path, false, durable("s#6"))).hints).toBe(0);
+    }, 60_000);
+
+    test("DURABLE crash after send, before CAS: the link dies at its checkpoint; the next link replays from the LAST COMMITTED tuple (duplicate hints <= K, harmless); nothing lost", async () => {
+      const t = await rig();
+      await t.enableDurable();
+      await strand(t, ["sess_a", "sess_b", "sess_c"]);
+      // K = 2: the first checkpoint (after sess_a, sess_b were sent) crashes; nothing durable yet.
+      const sent: string[] = [];
+      let crashes = 1;
+      const r1 = await t.reconcile(path, false, { ...durable("c#1", { checkpointEvery: 2 }), onSend: (b) => { sent.push(b); }, crashAdvance: () => crashes-- > 0 });
+      expect(t.crashed()).toBe(true);
+      expect(r1.hints).toBe(2);
+      expect(await t.cursorRow()).toMatchObject({ tuple: "", generation: "0" });
+      // The next link replays from the committed (empty) tuple: sess_a and sess_b again (now current: no hint), then sess_c.
+      const r2 = await t.reconcile(path, false, durable("c#2", { checkpointEvery: 2 }));
+      expect(t.crashed()).toBe(false);
+      expect(r2.hints).toBe(1);
+      for (const n of ["a", "b", "c"]) expect(await t.hits(`msess_${n}`)).toEqual([`msess_${n}`]);
+      expect((await t.reconcile(path, false, durable("c#3"))).hints).toBe(0);
+    }, 60_000);
+
+    test("DURABLE two capped schedules, repeated crashes at the same boundary: each link commits its prefix then dies; progress is MONOTONIC from committed checkpoints; the tail is reached in schedule 2", async () => {
+      const t = await rig();
+      await t.enableDurable();
+      await strand(t, ["sess_a", "sess_b", "sess_c", "sess_d", "sess_e"]);
+      // Every link: K = 1, the SECOND checkpoint of the link crashes (the same boundary within each link). Cap: 2 links per schedule.
+      const tuples: string[] = [];
+      for (const schedule of [1, 2]) {
+        for (const link of [1, 2]) {
+          let n = 0;
+          await t.reconcile(path, false, { ...durable(`sched${schedule}#${link}`, { checkpointEvery: 1 }), crashAdvance: () => ++n === 2 });
+          tuples.push((await t.cursorRow())!.tuple);
+        }
+      }
+      // Each crashed link durably advanced exactly one scope: a, b, c, d (strictly increasing; never reset by a new schedule).
+      expect(tuples).toEqual(["sess_a", "sess_b", "sess_c", "sess_d"]);
+      // Schedule 3 (uncrashed) reaches the tail and wraps.
+      await t.reconcile(path, false, durable("sched3#1"));
+      expect(t.summary()).toMatchObject({ projectionLapWrapped: true });
+      for (const n of ["a", "b", "c", "d", "e"]) expect(await t.hits(`msess_${n}`)).toEqual([`msess_${n}`]);
+    }, 60_000);
+
+    test("DURABLE duplicate/concurrent links from one generation: B runs to completion while A is mid-link; A's next CAS loses and A STOPS (no further sends); a restart continues from B's committed state", async () => {
+      const t = await rig();
+      await t.enableDurable();
+      await strand(t, ["sess_a", "sess_b", "sess_c"]);
+      let ranB = false;
+      let aSends = 0;
+      // A: K = 1; on its first send, link B (a duplicate invoke) runs fully from the same generation.
+      await t.reconcile(path, false, { ...durable("dupA", { checkpointEvery: 1 }), onSend: async () => {
+        aSends += 1;
+        if (!ranB) { ranB = true; await t.reconcile(path, false, durable("dupB")); }
+      } });
+      // (the nested call overwrote lastSummary; re-run checks below on state instead)
+      expect(ranB).toBe(true);
+      expect(aSends).toBe(1); // A stopped after its first send: its CAS lost to B
+      expect(await t.cursorRow()).toMatchObject({ tuple: "", lap: "1" }); // B wrapped the lap
+      for (const n of ["a", "b", "c"]) expect(await t.hits(`msess_${n}`)).toEqual([`msess_${n}`]);
+      expect((await t.reconcile(path, false, durable("restart"))).hints).toBe(0);
     }, 60_000);
   });
 }

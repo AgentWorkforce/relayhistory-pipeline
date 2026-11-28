@@ -896,6 +896,12 @@ export interface ReconcileSummary {
   /** Where the listing stopped at the deadline; the next link of the chain starts here. */
   nextCursor?: string;
   complete: boolean;
+  /** Leg 3 durable cursor: the lap, scopes deferred as poison this link, whether a lap wrapped and was complete, a lost CAS. */
+  projectionLap?: number;
+  projectionDeferred?: number;
+  projectionLapWrapped?: boolean;
+  projectionLapComplete?: boolean;
+  projectionStaleCursor?: boolean;
   /** Leg 3 (search enabled only): live scopes examined, found not current, and hinted; its resume point. */
   projectionScanned?: number;
   projectionStale?: number;
@@ -923,7 +929,15 @@ export interface ReconcileDeps {
    * pointer ETag matches. `cursor` resumes a chain; `pageSize` bounds one query (default 500 scopes).
    */
   /** `seed` (32 hex): where a FRESH chain starts in md5 order; default md5(since), so it rotates per schedule. */
-  projection?: { cursor?: string; pageSize?: number; seed?: string };
+  projection?: {
+    cursor?: string; pageSize?: number; seed?: string;
+    /**
+     * The DURABLE cursor (design docs/handoffs/t126-projection-recovery-cursor.md; offline prototype SQL until a slot):
+     * persisted per `namespace`, advanced only by generation compare-and-set. `attempt` identifies this link (since#link)
+     * for distinct-attempt failure counting; `checkpointEvery` (K, default 50) bounds replay after a crash.
+     */
+    durable?: { namespace: string; attempt: string; checkpointEvery?: number; skipAfter?: number };
+  };
   /** A chain link that only continues leg 3 (no listing cursor left): legs 1 and 2 already completed this chain. */
   projectionOnly?: boolean;
 }
@@ -974,7 +988,7 @@ export async function reconcileRecent(deps: ReconcileDeps): Promise<ReconcileSum
   const summary: ReconcileSummary = { listed: 0, recent: 0, enqueued: 0, pages: 0, pointersChecked: 0, pointersGone: 0, complete: false };
 
   if (deps.projectionOnly) {
-    if (deps.projection) await reconcileProjections(deps, summary, deadline, now);
+    if (deps.projection) await (deps.projection.durable ? reconcileProjectionsDurable : reconcileProjections)(deps, summary, deadline, now);
     summary.complete = true;
     return summary;
   }
@@ -1036,8 +1050,105 @@ export async function reconcileRecent(deps: ReconcileDeps): Promise<ReconcileSum
   } while (cursor && summary.pages < (deps.maxPages ?? 5_000) && now() < deadline);
   summary.complete = !cursor;
   if (cursor) summary.nextCursor = cursor;
-  if (deps.projection) await reconcileProjections(deps, summary, deadline, now);
+  if (deps.projection) await (deps.projection.durable ? reconcileProjectionsDurable : reconcileProjections)(deps, summary, deadline, now);
   return summary;
+}
+
+/** Leg 3 with the DURABLE cursor: PK keyset order, generation CAS checkpoints, failure and deferral bookkeeping. */
+async function reconcileProjectionsDurable(deps: ReconcileDeps, summary: ReconcileSummary, deadline: number, now: () => number): Promise<void> {
+  const d = deps.projection!.durable!;
+  const pageSize = deps.projection!.pageSize ?? 500;
+  const K = d.checkpointEvery ?? 50;
+  const skipAfter = d.skipAfter ?? 3;
+  const read = (await deps.db.query<{ c: Record<string, unknown> }>("SELECT sessions.t126_projection_cursor_read($1) c", [d.namespace])).rows[0]!.c;
+  let gen = Number(read.generation);
+  let tuple: [string, string, string, string] = [String(read.org_id), String(read.workspace_id), String(read.harness), String(read.session_id)];
+  const stuck = Array.isArray(read.stuck_tuple) ? (read.stuck_tuple as string[]).join("\u001f") : undefined;
+  const stuckCount = Number(read.stuck_count ?? 0);
+  summary.projectionLap = Number(read.lap);
+  summary.projectionScanned = 0;
+  summary.projectionStale = 0;
+  summary.projectionDeferred = 0;
+  /** Commit the processed prefix by CAS; false: another writer moved the generation (stop, send nothing more). */
+  const commit = async (opts: { lapDone?: boolean; failure?: string[]; skipped?: boolean } = {}): Promise<Record<string, unknown> | false> => {
+    const r = (await deps.db.query<{ r: Record<string, unknown> | null }>(
+      "SELECT sessions.t126_projection_cursor_advance($1, $2, $3::text[], $4, $5::jsonb, $6) r",
+      [d.namespace, gen, tuple, opts.lapDone === true, opts.failure ? JSON.stringify({ tuple: opts.failure, attempt: d.attempt }) : null, opts.skipped === true])).rows[0]!.r;
+    if (!r) { summary.projectionStaleCursor = true; return false; }
+    gen = Number(r.generation);
+    return r;
+  };
+  let sinceCommit = 0;
+  for (;;) {
+    if (now() > deadline) { await commit(); summary.projectionComplete = false; return; }
+    const { rows } = await deps.db.query<{ org_id: string; workspace_id: string; harness: string; session_id: string; key: string; stale: boolean }>(
+      `WITH page AS (
+         SELECT DISTINCT p.org_id, p.workspace_id, p.harness, p.session_id
+           FROM sessions.session_index p
+          WHERE p.deleted_at IS NULL AND p.manifest_key LIKE $5
+            AND (p.org_id, p.workspace_id, p.harness, p.session_id) > ($1, $2, $3, $4)
+          ORDER BY 1, 2, 3, 4
+          LIMIT $6),
+       scoped AS (
+         SELECT g.*, (SELECT min(x.manifest_key) FROM sessions.session_index x
+                       WHERE x.org_id = g.org_id AND x.workspace_id = g.workspace_id AND x.harness = g.harness AND x.session_id = g.session_id
+                         AND x.deleted_at IS NULL) AS key,
+                coalesce((SELECT max(x.canonical_session_id) FROM sessions.session_index x
+                           WHERE x.org_id = g.org_id AND x.workspace_id = g.workspace_id AND x.harness = g.harness AND x.session_id = g.session_id
+                             AND x.deleted_at IS NULL), g.session_id) AS canonical
+           FROM page g)
+       SELECT s.org_id, s.workspace_id, s.harness, s.session_id, s.key,
+              NOT EXISTS (SELECT 1 FROM sessions.session_directory dd
+                           WHERE dd.org_id = s.org_id AND dd.workspace_id = s.workspace_id AND dd.harness = s.harness AND dd.session_id = s.canonical
+                             AND dd.deleted_at IS NULL AND dd.event_projection_ready AND dd.event_projection_version = 1
+                             AND dd.event_projection_sources = (
+                               SELECT jsonb_object_agg(y.manifest_key, y.revision::text) FROM sessions.session_index y
+                                WHERE y.org_id = s.org_id AND y.workspace_id = s.workspace_id AND y.harness = s.harness
+                                  AND coalesce(y.canonical_session_id, y.session_id) = s.canonical AND y.deleted_at IS NULL)) AS stale
+         FROM scoped s
+        ORDER BY 1, 2, 3, 4`,
+      [...tuple, `${deps.keyPrefix}/%`, pageSize],
+    );
+    for (const r of rows) {
+      const here: [string, string, string, string] = [r.org_id, r.workspace_id, r.harness, r.session_id];
+      if (now() > deadline) { if ((await commit()) === false) return; summary.projectionComplete = false; return; }
+      // A scope that failed on `skipAfter` DISTINCT attempts is deferred (not recovered): advance past it, retried next lap.
+      if (stuck === here.join("\u001f") && stuckCount >= skipAfter) {
+        tuple = here;
+        if ((await commit({ skipped: true })) === false) return;
+        summary.projectionDeferred += 1;
+        log.warn("projection recovery skipped", { stage: "reconcile", reason: "deferred_after_failures", count: stuckCount });
+        sinceCommit = 0;
+        continue;
+      }
+      summary.projectionScanned += 1;
+      if (r.stale) {
+        summary.projectionStale += 1;
+        try {
+          await deps.send(JSON.stringify({ [RECONCILE_BODY_KEY]: { key: r.key } }));
+        } catch (error) {
+          // The successful PREFIX and the exact failing tuple, under ONE generation check; the link stops here.
+          await commit({ failure: here });
+          summary.projectionComplete = false;
+          log.warn("projection recovery send failed", { stage: "reconcile", ...errorFields(error) });
+          return;
+        }
+        summary.enqueued += 1;
+      }
+      tuple = here;
+      sinceCommit += 1;
+      if (sinceCommit >= K) { if ((await commit()) === false) return; sinceCommit = 0; }
+    }
+    if (rows.length < pageSize) {
+      tuple = [tuple[0], tuple[1], tuple[2], tuple[3]];
+      const r = await commit({ lapDone: true });
+      if (r === false) return;
+      summary.projectionLapWrapped = true;
+      summary.projectionLapComplete = Number(r.lap_skipped_before ?? 0) === 0;
+      summary.projectionComplete = summary.projectionLapComplete;
+      return;
+    }
+  }
 }
 
 /**
