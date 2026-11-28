@@ -1076,16 +1076,18 @@ describe("pull request linking", () => {
     const onE = sess({ startedAt: T("06T00:00:00"), endedAt: T("06T01:00:00"), keys: keys({ branches: ["fix/e"] }) });
     expect(deriveState([onE], f, T("29T00:00:00"))).toMatchObject({ state: "in_progress", basis: "forge", reason: expect.stringContaining("no dated landing on main") });
 
-    // Reached main before the walk's window (the train merged Nov 4 00:00, the window opens 06:00): present-day
-    // ancestry says it is on main, not when. For a trunk PR that is no landing time: in progress, never shipped.
+    // Reached main before the walk's window (the train merged Nov 4 00:00, the window opens 06:00): the oldest
+    // first-parent commit of main descending from the PR's merge, the train merge, dates its landing. Before it the
+    // PR is in progress; after it, shipped.
     const late = [{ ...listed[0]!, updatedAt: "2026-11-20T00:00:00Z" }];
     const g = forgeFacts("example/widgets", repo, "2026-11-04T06:00:00Z", "2026-11-30T00:00:00Z", "main", () => late);
-    expect(g.prs[0]).toMatchObject({ base: "trunk", mergeCommit: mergeA });
-    expect(g.prs[0]!.landedAt).toBeUndefined();
-    expect(deriveState([onA], g, T("10T00:00:00"))).toMatchObject({ state: "in_progress", reason: expect.stringContaining("no dated landing on main") });
-    // The same PR based on main is dated by its merge into main.
+    expect(g.prs[0]).toMatchObject({ base: "trunk", mergeCommit: mergeA, landedAt: T("04T00:00:00") });
+    expect(g.commits.find((c) => c.sha === mergeA)).toMatchObject({ defaultAt: T("04T00:00:00"), defaultAtBasis: "merge" });
+    expect(deriveState([onA], g, T("03T12:00:00")).state).toBe("in_progress");
+    expect(deriveState([onA], g, T("10T00:00:00"))).toMatchObject({ state: "shipped", basis: "forge" });
+    // The same PR recorded as based on main is still dated by when its merge reached main, the train merge.
     const direct = forgeFacts("example/widgets", repo, "2026-11-04T06:00:00Z", "2026-11-30T00:00:00Z", "main", () => [{ ...late[0]!, baseRefName: "main" }]);
-    expect(direct.prs[0]!.landedAt).toBe(T("03T00:00:00"));
+    expect(direct.prs[0]!.landedAt).toBe(T("04T00:00:00"));
   });
 
   test("forge end to end: a branch-linked PR follows git revert -m 1 of its --no-ff merge and the revert of that revert, from any window start", async () => {
@@ -1153,6 +1155,74 @@ describe("pull request linking", () => {
       expect(state(onR, early, before("05"))).toBe("shipped");
       expect(state(onS, early, T("06T12:00:00"))).toBe("shipped");
     }
+  });
+
+  test("forge end to end: a restoration made on a side branch is dated by the merge that integrates it, from any window start", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { forgeFacts, prsUpdatedSince } = await import("../backfill/forge.ts");
+    const repo = join(tmp, "prlink-side-restore");
+    mkdirSync(repo);
+    const git = (args: string[], date: string) => execFileSync("git", ["-C", repo, ...args], { env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" }, encoding: "utf8" }).trim();
+    const commit = (file: string, date: string) => { writeFileSync(join(repo, file), file); git(["add", file], date); git(["commit", "-q", "-m", file], date); return git(["rev-parse", "HEAD"], date); };
+    const head = (date: string) => git(["rev-parse", "HEAD"], date);
+    git(["init", "-q", "-b", "main"], "2026-11-01T00:00:00Z");
+    commit("base.txt", "2026-11-01T00:00:00Z");
+    git(["switch", "-q", "-c", "fix/x"], "2026-11-01T12:00:00Z");
+    commit("x.txt", "2026-11-01T12:00:00Z");
+    git(["switch", "-q", "main"], "2026-11-02T00:00:00Z");
+    git(["merge", "-q", "--no-ff", "-m", "Merge pull request #81", "fix/x"], "2026-11-02T00:00:00Z"); // landed Nov 2
+    const M = head("2026-11-02T00:00:00Z");
+    git(["revert", "--no-edit", "-m", "1", M], "2026-11-03T00:00:00Z"); // reverted Nov 3
+    const R = head("2026-11-03T00:00:00Z");
+    git(["switch", "-q", "-c", "restore"], "2026-11-04T00:00:00Z");
+    git(["revert", "--no-edit", R], "2026-11-04T00:00:00Z"); // restored on a side branch Nov 4
+    git(["switch", "-q", "main"], "2026-11-05T00:00:00Z");
+    git(["merge", "-q", "--no-ff", "-m", "Merge restore", "restore"], "2026-11-05T00:00:00Z"); // integrated Nov 5
+    git(["branch", "-q", "-D", "fix/x", "restore"], "2026-11-05T00:00:00Z");
+    const listed = [{ url: "https://github.com/example/widgets/pull/81", state: "MERGED", createdAt: "2026-11-01T13:00:00Z", updatedAt: "2026-11-02T00:00:00Z", mergedAt: "2026-11-02T00:00:00Z", closedAt: "2026-11-02T00:00:00Z", headRefName: "fix/x", baseRefName: "main", mergeCommit: { oid: M }, headRefOid: null, isCrossRepository: false }];
+    const ask = { id: "q-x", text: "fix x", quotes: [], at: T("01T12:10:00"), session: { source: "claude" as const, sessionId: "x" }, outcomeId: null, evidence: [] };
+    const onX = sess({ sessionId: "x", startedAt: T("01T12:00:00"), endedAt: T("01T13:00:00"), asked: [ask], keys: keys({ branches: ["fix/x"] }) });
+    const state = (f: ForgeFacts, cut: string) => { const out = buildFeatures([onX], { asOf: cut, forge: f }); expect(out).toHaveLength(1); return out[0]!.state; };
+    for (const since of ["2026-11-01T00:00:00Z", "2026-11-04T00:00:00Z", "2026-11-06T00:00:00Z"]) {
+      const f = forgeFacts("example/widgets", repo, since, "2026-11-30T00:00:00Z", "main", (_r, from) => prsUpdatedSince(listed, from));
+      // Identical cuts for every window start: the side-branch restoration counts at its integrating merge, Nov 5.
+      expect(state(f, T("02T12:00:00"))).toBe("shipped");
+      expect(state(f, T("03T12:00:00"))).toBe("regressed");
+      expect(state(f, T("04T12:00:00"))).toBe("regressed"); // restored on the side branch, not yet on main
+      expect(state(f, T("05T00:00:00"))).toBe("regressed"); // at the integrating merge
+      expect(state(f, T("06T00:00:00"))).toBe("shipped");
+    }
+  });
+
+  test("forge end to end: a live branch tipped before the window that lands inside it keeps its landing at the same cut", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { forgeFacts } = await import("../backfill/forge.ts");
+    const repo = join(tmp, "prlink-old-tip");
+    mkdirSync(repo);
+    const git = (args: string[], date: string) => execFileSync("git", ["-C", repo, ...args], { env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" }, encoding: "utf8" }).trim();
+    const commit = (file: string, date: string) => { writeFileSync(join(repo, file), file); git(["add", file], date); git(["commit", "-q", "-m", file], date); return git(["rev-parse", "HEAD"], date); };
+    git(["init", "-q", "-b", "main"], "2026-11-01T00:00:00Z");
+    commit("base.txt", "2026-11-01T00:00:00Z");
+    git(["switch", "-q", "-c", "fix/r"], "2026-11-02T00:00:00Z");
+    commit("r.txt", "2026-11-02T00:00:00Z"); // tip Nov 2, kept live
+    git(["switch", "-q", "main"], "2026-11-05T00:00:00Z");
+    git(["merge", "-q", "--no-ff", "-m", "Merge fix/r", "fix/r"], "2026-11-05T00:00:00Z"); // lands Nov 5
+    // Also an old branch that neither moved nor landed in the window: still not held.
+    git(["switch", "-q", "-c", "old/idle", "main~1"], "2026-11-01T00:00:00Z");
+    git(["switch", "-q", "main"], "2026-11-05T00:00:00Z");
+    const ask = { id: "q-r", text: "fix r", quotes: [], at: T("02T00:10:00"), session: { source: "claude" as const, sessionId: "r" }, outcomeId: null, evidence: [] };
+    // Branch-only session, no PR.
+    const onR = sess({ sessionId: "r", asked: [ask], keys: keys({ branches: ["fix/r"] }) });
+    const state = (f: ForgeFacts, cut: string) => { const out = buildFeatures([onR], { asOf: cut, forge: f }); expect(out).toHaveLength(1); return out[0]!.state; };
+    for (const since of ["2026-11-01T00:00:00Z", "2026-11-04T00:00:00Z"]) {
+      const f = forgeFacts("example/widgets", repo, since, "2026-11-30T00:00:00Z", "main", () => []);
+      expect(f.branches?.find((b) => b.name === "fix/r")).toMatchObject({ landed: true, landedAt: T("05T00:00:00"), tipAt: T("02T00:00:00") });
+      expect(state(f, T("04T12:00:00"))).toBe("in_progress");
+      expect(state(f, T("05T00:00:00"))).toBe("in_progress");
+      expect(state(f, T("06T00:00:00"))).toBe("shipped");
+    }
+    const late = forgeFacts("example/widgets", repo, "2026-11-04T00:00:00Z", "2026-11-30T00:00:00Z", "main", () => []);
+    expect(late.branches?.some((b) => b.name === "old/idle")).toBe(false);
   });
 
   test("forge end to end: a live branch name reused weeks later is not the earlier worker's", async () => {

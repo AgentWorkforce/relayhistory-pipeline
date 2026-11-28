@@ -141,9 +141,10 @@ export function forgeFacts(repo: string, mirror: string, since: string, until: s
   }
   // Commits from before the window that the window still needs: a listed PR's merge commit and a commit an
   // in-window revert names. Without them a merge collected only by its PR, or reverted inside the window, has
-  // no history to replay. Only a first-parent commit of the default branch is collected: it reached the branch at
-  // its own committer time (`committer` basis). Any other (a PR into a trunk promoted before the window) has an
-  // undated landing and stays uncollected: unknown, never a guessed time.
+  // no history to replay. A first-parent commit of the default branch reached it at its own committer time
+  // (`committer` basis); any other commit the branch reaches (a restoration made on a side branch, a PR into a trunk)
+  // reached it with the oldest first-parent commit descending from it, the merge that brought it in (`merge` basis).
+  // A commit the default branch does not reach is not collected.
   const collected = new Set(commits.map((c) => c.sha));
   const resolve = (ref: string) => { const full = sh(`git -C "$0" rev-parse --verify --quiet "$1^{commit}"`, mirror, ref); return FULL_SHA.test(full) ? full : null; };
   const wanted = new Set<string>();
@@ -188,13 +189,16 @@ export function forgeFacts(repo: string, mirror: string, since: string, until: s
   takePrior();
   while (pending.length) {
     const sha = resolve(pending.shift()!);
-    if (!sha || collected.has(sha) || !firstParent.has(sha)) continue;
+    if (!sha || collected.has(sha)) continue;
     const shown = sh(`git -C "$0" show -s --format=%cI%x09%B "$1^{commit}"`, mirror, sha);
     const [rawAt, ...body] = shown.split("\t");
     if (!rawAt) continue; // not in the mirror: unknown, never a claimed absence
     const at = gitTime(rawAt);
-    if (at >= until__) continue;
-    commits.push({ sha, at, onDefaultBranch: true, defaultAt: defaultAt.get(sha) ?? at, defaultAtBasis: basis.get(sha) ?? "committer" });
+    const fpCommit = firstParent.has(sha);
+    if (!fpCommit && sh(`git -C "$0" merge-base --is-ancestor "$1" "$2" && echo yes`, mirror, sha, mainRef) !== "yes") continue;
+    const reached = defaultAt.get(sha) ?? landedAt(sha, rawAt);
+    if (at >= until__ || reached >= until__) continue;
+    commits.push({ sha, at, onDefaultBranch: true, defaultAt: reached, defaultAtBasis: basis.get(sha) ?? (fpCommit ? "committer" : "merge") });
     collected.add(sha);
     extra.push(sha);
     const m = /This reverts commit ([0-9a-f]{7,40})/u.exec(body.join("\t"));
@@ -300,7 +304,8 @@ export function forgeFacts(repo: string, mirror: string, since: string, until: s
     };
     if (state === "merged" && mergeCommit && isCommit(mergeCommit)) {
       pr.mergeCommit = mergeCommit;
-      const walked = defaultAt.get(mergeCommit);
+      // The walk's time, or a pre-window merge commit's landing as collected above (the merge that brought it in).
+      const walked = defaultAt.get(mergeCommit) ?? commits.find((c) => c.sha === mergeCommit && extra.includes(c.sha))?.defaultAt ?? undefined;
       const onMain = walked !== undefined || sh(`git -C "$0" merge-base --is-ancestor "$1" "$2" && echo yes`, mirror, mergeCommit, mainRef) === "yes";
       const intoDefault = !base || base === defaultBranch;
       if (walked !== undefined) pr.landedAt = walked;
@@ -329,7 +334,9 @@ export function forgeFacts(repo: string, mirror: string, since: string, until: s
     const rawTip = git(mirror, ["log", "-1", "--format=%cI", ref]).trim();
     if (!rawTip) continue;
     const tipAt = gitTime(rawTip);
-    if (tipAt < requireUtc(since, "--since")) continue;
+    // A tip from before the window still counts when it landed inside it (an old branch merged later); one that
+    // neither moved nor landed in the window is history the window does not hold.
+    const preWindow = tipAt < requireUtc(since, "--since");
     const ancestor = sh(`git -C "$0" merge-base --is-ancestor "$1" "$2" && echo yes`, mirror, ref, mainRef) === "yes";
     // An ancestral landing is dated by when the tip first became reachable from the default branch (the merge
     // that brought it in, or its own time for a fast-forward), never by the tip's commit time. A tip older than
@@ -354,6 +361,7 @@ export function forgeFacts(repo: string, mirror: string, since: string, until: s
     const added = sh(`git -C "$0" diff "$(git -C "$0" merge-base "$2" "$1")" "$1" | grep '^+' | grep -oE '[A-Z][A-Z0-9]*(_[A-Z0-9]+)+' | sort -u`, mirror, ref, mainRef);
     const flagsAdded = added.split("\n").filter((f) => f && (f.endsWith("_ENABLED") || known.has(f))).slice(0, 50);
     // The landing commit against the commit transitions of its own step: the same pairwise relation.
+    if (preWindow && !(landedAt && landedAt >= requireUtc(since, "--since"))) continue;
     const landedUnorderedWith = landedBy && landedSeq !== undefined ? [...new Set(positioned.filter((t) => t.seq !== undefined && incomparable(landedBy!, t.by)).map((t) => t.seq!))].sort((a, b) => a - b) : [];
     branches.push({ name, landed: landedAt !== null, landedAt, ...(landedAt !== null && landedUnorderedWith.length ? { landedUnorderedWith } : {}), ...(landedAt !== null && landedSeq !== undefined ? { landedSeq, ...(landedStep !== undefined ? { landedStep } : {}) } : {}), tipAt, ...(flagsAdded.length ? { flagsAdded } : {}), ...(own.length ? { commits: own } : {}) });
   }
