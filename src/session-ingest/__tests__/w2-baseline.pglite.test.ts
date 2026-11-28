@@ -25,6 +25,8 @@ import { fenceEpoch, orgFenceAuthorityKey, s3LedgerKeys, s3LedgerObjects, sessio
 import { BUFFER_STAGE_MAX_BYTES, prepareBufferedStage, putBufferedStage } from "../staging.ts";
 import { liveMachineId, type Group } from "../writer.ts";
 import { authorityFixture } from "./privacy-authority-support.ts";
+import { STAND_IN } from "./cutover-visibility-standin.ts";
+import { readVisibleCanonicalSession, sqlCutoverVisibility, type CutoverVisibility } from "../cutover-visibility.ts";
 import { scratchStore } from "./support.ts";
 
 setDefaultTimeout(180_000);
@@ -93,31 +95,53 @@ function parked(store: ObjectStore, match: (key: string) => boolean) {
  * The race at the baseline. Returns what a reader sees immediately after resumption (before any repair), the stage's
  * marker, and the SQL side's own record of the erase.
  */
-async function raceAtBaseline() {
+async function raceAtBaseline(o: { w2?: boolean; erase?: "during" | "after" | "none" } = {}) {
   const f = await authorityFixture();
   open.push(f.close);
+  const eraseWhen = o.erase ?? "during";
+  // W2: the stand-in SQL authority (test-only schema) over the real 062320 hold and 062340 history, the org held, and
+  // the export's bound snapshot taken before the drain.
+  let vis: CutoverVisibility | undefined;
+  if (o.w2) {
+    await f.db.exec("CREATE TABLE IF NOT EXISTS sessions.__96bulls_migrations(name text PRIMARY KEY, sha256 text)");
+    for (const slot of ["upstream:20261105062320_ingest_org_admission_fences.sql", "upstream:20261105062340_ingest_org_erasure_history.sql"])
+      await f.db.query("INSERT INTO sessions.__96bulls_migrations(name) VALUES($1) ON CONFLICT DO NOTHING", [slot]);
+    await f.db.exec(STAND_IN);
+    await f.db.query("SELECT sessions.ingest_org_admission_hold_install($1, $2::uuid)", [T.orgId, randomUUID()]);
+    const bound = String((await f.db.query<{ s: string }>("SELECT pg_current_snapshot()::text AS s")).rows[0]!.s);
+    const sql = { query: async (t: string, p?: unknown[]) => ({ rows: (p?.length ? await f.db.query(t, p as never) : await f.db.query(t)).rows as Record<string, unknown>[] }) };
+    vis = sqlCutoverVisibility(sql, { schema: "cutover_proof", bound });
+  }
   const s = scratchStore();
   open.push(s.done);
   const store = s.store;
   const key = await s3Side(store, [group("s1", ["a1"]), group("s2", ["b1"])]);
   const historyBefore = Number((await f.db.query<{ n: number }>("SELECT count(*)::int AS n FROM sessions.ingest_org_erasure_history WHERE erased_org = $1", [T.orgId])).rows[0]!.n);
   const p = parked(store, (k) => k.includes("/s=s2/") && k.endsWith("/manifest.json"));
-  const running = drainBufferedBatches({ store: p.store, keyRoot: ROOT, orgs: [T.orgId], dryRun: false, sleep: async () => {}, decompress, concurrency: 1 });
+  const running = drainBufferedBatches({ store: p.store, keyRoot: ROOT, orgs: [T.orgId], dryRun: false, sleep: async () => {}, decompress, concurrency: 1, ...(vis ? { visibility: vis } : {}) });
   await p.atGate;
   // The SQL-only erase of s2, through a real erasure source: the 062340 recorder writes the history row; S3 is untouched.
-  await f.db.query("INSERT INTO sessions.upload_deletions (org_id, workspace_id, user_id, origin_id, source, session_id) VALUES ($1, $2, $3, $4, 'claude', 's2')",
+  const eraseS2 = () => f.db.query("INSERT INTO sessions.upload_deletions (org_id, workspace_id, user_id, origin_id, source, session_id) VALUES ($1, $2, $3, $4, 'claude', 's2')",
     [T.orgId, T.workspaceId, T.userId, ORIGIN]);
+  if (eraseWhen === "during") await eraseS2();
   const historyAfter = Number((await f.db.query<{ n: number }>("SELECT count(*)::int AS n FROM sessions.ingest_org_erasure_history WHERE erased_org = $1", [T.orgId])).rows[0]!.n);
   const fenceDuringErase = await s3LedgerObjects(store, ROOT).readFence(KEYS.fence);
   p.resume();
   const summary = await running;
-  const readS2 = await readCanonicalSession(store, { keyRoot: ROOT, orgId: T.orgId, workspaceId: T.workspaceId, machineId: liveMachineId(T.workspaceId, ORIGIN, T.userId), source: "claude", sessionId: "s2" }, decompress);
+  if (eraseWhen === "after") await eraseS2();
+  const ref = (session: string) => ({ keyRoot: ROOT, orgId: T.orgId, workspaceId: T.workspaceId, machineId: liveMachineId(T.workspaceId, ORIGIN, T.userId), source: "claude", sessionId: session });
+  const readS2 = await readCanonicalSession(store, ref("s2"), decompress);
+  // W2's reader, immediately after resumption (and after the erase when it comes later), before any repair.
+  const gated = vis ? {
+    s1: await readVisibleCanonicalSession(store, ref("s1"), decompress, vis, { sessionKey: sessionKeyHash("claude", "s1") }),
+    s2: await readVisibleCanonicalSession(store, ref("s2"), decompress, vis, { sessionKey: sessionKeyHash("claude", "s2") }),
+  } : null;
   const markerBytes = await store.getObject(objectKey(key + DRAINED_SUFFIX)).then(async (o) => dec.decode(await readAll(o.body)), () => null);
-  return { summary, readS2, marker: markerBytes === null ? null : (JSON.parse(markerBytes) as Record<string, unknown>), historyBefore, historyAfter, fenceDuringErase };
+  return { summary, readS2, gated, marker: markerBytes === null ? null : (JSON.parse(markerBytes) as Record<string, unknown>), historyBefore, historyAfter, fenceDuringErase };
 }
 
 describe("W2 checkpoint 1: a SQL-only erase during a parked drain PUT, at the integrated baseline", () => {
-  test("baseline facts: the erase is recorded in SQL only; the resumed PUT publishes s2 and the stage is marked drained", async () => {
+  test("without W2 (the drain's legacy path): the erase is recorded in SQL only; the resumed PUT publishes s2 and the stage is marked drained", async () => {
     const r = await raceAtBaseline();
     // The erase is real and SQL-only: one 062340 history row for the org, and the S3 fence never saw it.
     expect(r.historyAfter).toBe(r.historyBefore + 1);
@@ -131,16 +155,41 @@ describe("W2 checkpoint 1: a SQL-only erase during a parked drain PUT, at the in
     expect(r.marker).toMatchObject({ outcome: "drained" });
   });
 
-  // Acceptance A. FAILS on the baseline (s2's bytes are readable); W2 must make it pass.
-  test.failing("acceptance A: the erased session's bytes are unreadable at S3 immediately after resumption", async () => {
-    const r = await raceAtBaseline();
-    expect(r.readS2 === null || r.readS2.every((c) => c.recordId !== "b1")).toBe(true);
+  const served = (g: unknown) => (g as { state: string; lines?: { recordId: string }[] });
+  const S1 = sessionKeyHash("claude", "s1"), S2 = sessionKeyHash("claude", "s2");
+
+  // Acceptance A (required): under W2 the immediate read excludes the erased bytes, before any repair.
+  test("W2 acceptance A: the erased session's bytes are not served immediately after resumption", async () => {
+    const r = await raceAtBaseline({ w2: true });
+    expect(r.readS2?.map((c) => c.recordId)).toEqual(["b1"]); // the bytes are in the bucket (byte erasure comes later)
+    expect(r.gated!.s2).toEqual({ state: "incomplete" }); // but no W2 reader serves them
+    // 062340 records no session: the erase revokes org-wide (option (i), fail closed), so s1 is refused too.
+    expect(r.gated!.s1).toEqual({ state: "incomplete" });
   });
 
-  // Acceptance B. FAILS on the baseline (the stage is marked drained with s2 in it); W2 must make it pass.
-  test.failing("acceptance B: no stale publication: the stage is never recorded as drained for the erased session", async () => {
-    const r = await raceAtBaseline();
-    expect(r.marker?.outcome).not.toBe("drained");
-    expect(r.summary.objects.drained).toBe(0);
+  // Acceptance B (required): the mixed stage cannot record a stale drained outcome.
+  test("W2 acceptance B: the mixed stage settles per session and is never recorded as drained", async () => {
+    const r = await raceAtBaseline({ w2: true });
+    expect(r.summary.objects).toMatchObject({ drained: 0, settled: 1 });
+    expect(r.marker).toMatchObject({ kind: "buffered-drained", outcome: "settled", effects: { [S1]: "refused_erased", [S2]: "refused_erased" } });
+    expect(r.summary.rearmed).toBe(2); // both refused sessions' bytes re-armed for the eraser
+  });
+
+  test("W2 control: with no erase, every effect is published, the stage drains and both sessions are served", async () => {
+    const r = await raceAtBaseline({ w2: true, erase: "none" });
+    expect(r.summary.objects).toMatchObject({ drained: 1, settled: 0 });
+    expect(r.marker).toMatchObject({ outcome: "drained" });
+    expect(Object.hasOwn(r.marker!, "effects")).toBe(false);
+    expect(served(r.gated!.s1)).toMatchObject({ state: "served" });
+    expect(served(r.gated!.s1).lines!.map((l) => l.recordId)).toEqual(["a1"]);
+    expect(served(r.gated!.s2).lines!.map((l) => l.recordId)).toEqual(["b1"]);
+  });
+
+  test("W2 reverse order: published first, then the SQL-only erase commits; the very next read is refused (no replay)", async () => {
+    const r = await raceAtBaseline({ w2: true, erase: "after" });
+    expect(r.summary.objects).toMatchObject({ drained: 1 });
+    expect(r.historyAfter).toBe(r.historyBefore); // the erase came after the drain: nothing during it
+    expect(r.gated!.s2).toEqual({ state: "incomplete" });
+    expect(r.gated!.s1).toEqual({ state: "incomplete" }); // org-scoped revocation
   });
 });

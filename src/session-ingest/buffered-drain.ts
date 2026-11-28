@@ -364,6 +364,8 @@ export type ObjectOutcome =
   | "canonical_unreadable"
   | "materialization_unverified"
   | "marker_foreign"
+  | "settled"
+  | "publish_failed"
   | "write_failed"
   | "index_merge_failed"
   | "fence_recheck_failed"
@@ -379,7 +381,7 @@ export type ObjectOutcome =
 
 const OUTCOMES: ObjectOutcome[] = [
   "drained", "would_drain", "already_drained", "pre_reset", "redacted", "vanished", "corrupt", "key_mismatch",
-  "ambiguous_replacement", "fence_absent", "fence_unreadable", "journal_unreadable", "privacy_control_open", "reset_undeterminable", "reset_margin", "reset_in_flight", "control_pending", "fence_authority_missing", "fence_authority_invalid", "fence_authority_stopped", "bridge_complete_drain_refused", "bridge_state_unreadable", "user_hold", "user_stopped", "hold_failed", "lock_lost", "index_unreadable", "canonical_unreadable", "materialization_unverified", "marker_foreign", "write_failed",
+  "ambiguous_replacement", "fence_absent", "fence_unreadable", "journal_unreadable", "privacy_control_open", "reset_undeterminable", "reset_margin", "reset_in_flight", "control_pending", "fence_authority_missing", "fence_authority_invalid", "fence_authority_stopped", "bridge_complete_drain_refused", "bridge_state_unreadable", "user_hold", "user_stopped", "hold_failed", "lock_lost", "index_unreadable", "canonical_unreadable", "materialization_unverified", "marker_foreign", "settled", "publish_failed", "write_failed",
   "index_merge_failed", "fence_recheck_failed", "fence_moved", "stage_unacknowledged", "stage_export_missing", "accepted_mismatch", "stage_not_live", "stage_superseded", "fence_moved_since_export", "marker_failed", "internal_error",
 ];
 
@@ -393,6 +395,8 @@ export const TERMINAL_OUTCOMES: ReadonlySet<ObjectOutcome> = new Set<ObjectOutco
   "drained", "already_drained", "pre_reset", "redacted", "vanished", "corrupt", "key_mismatch", "ambiguous_replacement",
   // The stage's create-only marker holds another outcome (an erase's, another digest): final, never this run's.
   "marker_foreign",
+  // W2: every effect of the stage got a terminal SQL answer and at least one was refused (per-session settlement).
+  "settled",
   // 0005 step 0b: SQL never acknowledged it, or its verdict refuses it. Final only within one export generation: a
   // re-export can write or replace a sidecar (by CAS) with another verdict, so a checkpoint records each org's generation
   // and is not trusted under another (DrainCheckpoint). (`stage_export_missing` and `fence_moved_since_export` are left
@@ -890,6 +894,12 @@ export interface DrainOptions {
    * `pre_reset` markers are never revisited.
    */
   rematerialize?: boolean;
+  /**
+   * W2 (cutover-visibility.ts): the SQL visibility decision for an enrolled org. When set, every (stage, session)
+   * effect is published before the stage's marker; a refusal settles the stage per session (`settled`) instead of
+   * marking it drained. Unset: the pre-W2 behaviour (readers ungated). Code only: no production wiring.
+   */
+  visibility?: import("./cutover-visibility.ts").CutoverVisibility;
   now?: () => Date;
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
@@ -1497,6 +1507,7 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
       const writtenFrom = new Map<Group, Group>();
       const matKeys = new Map<Group, string[]>();
       const matLines = new Map<Group, string[]>();
+      const writtenEffects: { source: string; sessionId: string; chunkKey: string }[] = [];
       const entries = new Map<string, IndexEntryInput[]>();
       const inBatch = new Map<string, [number, string]>();
       const writtenSessions = new Map<string, [string, string]>();
@@ -1621,6 +1632,8 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
             if (!leaseOk()) return partial("lock_lost");
             const res = await writeGroups(target, batch, [g], new Date(receivedMs));
             machineId = res.machineId;
+            // W2: the (stage, session) effect this group is, identified by the chunk key it wrote (or replayed).
+            if (res.parts[0]) writtenEffects.push({ source: g.source, sessionId: g.sessionId, chunkKey: res.parts[0].chunkKey });
             const from = writtenFrom.get(g)!;
             const replayed = materializedIn.get(from) ?? 0;
             const deduped = !!res.manifests[0] && !res.manifests[0].written;
@@ -1716,6 +1729,34 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
         }
         intents.delete(key);
       }
+      // W2 (opts.visibility): every (stage, session) effect gets a terminal SQL answer before any marker. All visible:
+      // the stage is drained. Any refusal: the stage ends with a per-session settlement (terminal, never "drained"),
+      // and the refused sessions' bytes are re-armed: under W2 readers never serve an effect without its visible row.
+      if (opts.visibility) {
+        const results: Record<string, string> = {};
+        try {
+          for (const e of writtenEffects) {
+            const sk = sessionKeyHash(e.source, e.sessionId);
+            results[sk] = await opts.visibility.publish({ org: header.org_id, kind: "drain", chunkKey: e.chunkKey, sessionKey: sk });
+          }
+        } catch {
+          return "publish_failed"; // unmarked: a rerun replays the bytes (no-op) and republishes (idempotent)
+        }
+        const refused = writtenEffects.filter((e) => results[sessionKeyHash(e.source, e.sessionId)] !== "visible");
+        if (refused.length) {
+          const settled = await putMarker(key, sha256, "settled", counts, toWrite.length, lease?.token, results);
+          if (settled === "failed") return "marker_failed";
+          try {
+            for (const e of refused) {
+              await ledger.writeRearm(keys.rearm(origin, e.source, e.sessionId), { originId: origin, source: e.source, sessionId: e.sessionId, machineId, workspaceId: header.workspace_id });
+              summary.rearmed++;
+            }
+          } catch {
+            return "marker_failed";
+          }
+          return settled === "foreign" ? "marker_foreign" : "settled";
+        }
+      }
       const marked = await putMarker(key, sha256, "drained", counts, toWrite.length, lease?.token);
       if (marked === "failed") return "marker_failed";
       if (marked === "foreign") {
@@ -1748,9 +1789,9 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
    * an earlier run of the same stage whose ACK was lost); "foreign" when it holds anything else (another outcome, such
    * as an erase's, another digest, or an unreadable body); "failed" when neither could be established.
    */
-  async function putMarker(key: string, sha256: string, outcome: "drained" | "pre_reset", counts: DrainSummary["lines"], sessions: number, token?: number): Promise<"ok" | "foreign" | "failed"> {
+  async function putMarker(key: string, sha256: string, outcome: "drained" | "pre_reset" | "settled", counts: DrainSummary["lines"], sessions: number, token?: number, effects?: Record<string, string>): Promise<"ok" | "foreign" | "failed"> {
     const at = (opts.now ?? (() => new Date()))().toISOString();
-    const body = encoder.encode(JSON.stringify({ v: 1, kind: "buffered-drained", outcome, at, staged_sha256: sha256, sessions_written: sessions, lines: counts, materialization: MATERIALIZATION_VERSION, ...(token !== undefined ? { lease_token: token } : {}) }));
+    const body = encoder.encode(JSON.stringify({ v: 1, kind: "buffered-drained", outcome, at, staged_sha256: sha256, sessions_written: sessions, lines: counts, materialization: MATERIALIZATION_VERSION, ...(effects ? { effects } : {}), ...(token !== undefined ? { lease_token: token } : {}) }));
     try {
       await store.put(objectKey(key + DRAINED_SUFFIX), body, { ifNoneMatch: true, contentType: "application/json" });
       return "ok";
