@@ -64,12 +64,17 @@ function hoopDbPoolMax(raw: string | undefined): number {
  * every container wedged about 60 min after start, a stage in flight and then silence).
  *   HOOPDB_POOL_MAX_LIFETIME_SECONDS  connection age before it is retired on release (default 1800, so
  *                                     well inside any 60 min limit; 0 = never; 60..86400).
- *   HOOPDB_CONNECT_TIMEOUT_MS         connect / pool-acquire timeout (default 30000; 1000..600000).
- *   HOOPDB_QUERY_TIMEOUT_MS           client-side per-query timeout (default OFF: migrations and reconciles
- *                                     can legitimately run long; a worker opts in; 1000..3600000).
+ *   HOOPDB_CONNECT_TIMEOUT_MS         connect AND pool-acquire timeout (default OFF: it would change every
+ *                                     caller's wait for a free client; a service opts in; 1000..600000).
+ *   HOOPDB_QUERY_TIMEOUT_MS           per-query deadline (default OFF: migrations and reconciles can run long;
+ *                                     a worker opts in; 1000..3600000). When set, the SERVER is told too
+ *                                     (statement_timeout = it minus max(1 s, 10%), sent as a startup parameter) so the
+ *                                     statement is cancelled and the connection stays aligned; and any client
+ *                                     whose query fails with a non-SQL error (client-side timeout, broken
+ *                                     connection) is DESTROYED on release, never handed out again.
  * TCP keepalive is always on (30 s initial delay) so a dead peer is detected rather than waited on.
  */
-export interface HoopDbPoolBounds { maxLifetimeSeconds: number; connectionTimeoutMillis: number; queryTimeoutMillis?: number }
+export interface HoopDbPoolBounds { maxLifetimeSeconds: number; connectionTimeoutMillis?: number; queryTimeoutMillis?: number }
 
 function boundedInt(env: NodeJS.ProcessEnv, name: string, fallback: number | undefined, min: number, max: number, allowZero = false): number | undefined {
   const raw = env[name];
@@ -83,9 +88,10 @@ function boundedInt(env: NodeJS.ProcessEnv, name: string, fallback: number | und
 
 export function hoopDbPoolBounds(env: NodeJS.ProcessEnv = process.env): HoopDbPoolBounds {
   const query = boundedInt(env, "HOOPDB_QUERY_TIMEOUT_MS", undefined, 1_000, 3_600_000);
+  const connect = boundedInt(env, "HOOPDB_CONNECT_TIMEOUT_MS", undefined, 1_000, 600_000);
   return {
     maxLifetimeSeconds: boundedInt(env, "HOOPDB_POOL_MAX_LIFETIME_SECONDS", 1_800, 60, 86_400, true)!,
-    connectionTimeoutMillis: boundedInt(env, "HOOPDB_CONNECT_TIMEOUT_MS", 30_000, 1_000, 600_000)!,
+    ...(connect === undefined ? {} : { connectionTimeoutMillis: connect }),
     ...(query === undefined ? {} : { queryTimeoutMillis: query }),
   };
 }
@@ -99,13 +105,59 @@ export function hoopDbPoolOptions(url: string, env: NodeJS.ProcessEnv = process.
     keepAlive: true,
     keepAliveInitialDelayMillis: 30_000,
     maxLifetimeSeconds: bounds.maxLifetimeSeconds,
-    connectionTimeoutMillis: bounds.connectionTimeoutMillis,
-    ...(bounds.queryTimeoutMillis === undefined ? {} : { query_timeout: bounds.queryTimeoutMillis }),
+    ...(bounds.connectionTimeoutMillis === undefined ? {} : { connectionTimeoutMillis: bounds.connectionTimeoutMillis }),
+    ...(bounds.queryTimeoutMillis === undefined ? {} : {
+      query_timeout: bounds.queryTimeoutMillis,
+      // The server cancels first (57014, connection still aligned); the client deadline is the backstop.
+      // At least 1 s (or 10%) of headroom so the server's cancel and its error reply arrive first.
+      statement_timeout: Math.max(250, bounds.queryTimeoutMillis - Math.max(1_000, Math.floor(bounds.queryTimeoutMillis * 0.1))),
+    }),
   };
 }
 
+/** A server SQL error carries a 5-character SQLSTATE; anything else (timeout, socket) leaves the connection suspect. */
+const isSqlError = (err: unknown) => typeof (err as { code?: unknown })?.code === "string" && /^[0-9A-Z]{5}$/.test((err as { code: string }).code);
+
+/**
+ * Wraps pool.connect so a checked-out client whose query failed with a non-SQL error (a client-side
+ * query_timeout, a dropped connection) is destroyed on release instead of being handed out again with a
+ * query still in flight. Callers keep their plain `client.release()`; pool.query is covered too.
+ */
+export function guardPoolClients(pool: pg.Pool): pg.Pool {
+  const state = new WeakMap<pg.PoolClient, { suspect: boolean }>();
+  type Cb = (err: Error | undefined, c?: pg.PoolClient, done?: (e?: unknown) => void) => void;
+  const connect = pool.connect.bind(pool) as (cb?: Cb) => Promise<pg.PoolClient> | void;
+  /** Once per client: note any non-SQL query failure. */
+  const watch = (client: pg.PoolClient) => {
+    if (state.has(client)) return state.get(client)!;
+    const s = { suspect: false };
+    state.set(client, s);
+    const query = client.query.bind(client) as (...a: unknown[]) => unknown;
+    (client as unknown as { query: (...a: unknown[]) => unknown }).query = (...args: unknown[]) => {
+      const out = query(...args) as Promise<unknown> | undefined;
+      if (out && typeof (out as Promise<unknown>).catch === "function")
+        void (out as Promise<unknown>).catch((err) => { if (!isSqlError(err)) s.suspect = true; });
+      return out;
+    };
+    return s;
+  };
+  /** Every checkout: pg-pool assigns a fresh release(); a suspect client is released with an error (destroyed). */
+  const checkout = (client: pg.PoolClient): pg.PoolClient => {
+    const s = watch(client);
+    const release = client.release;
+    client.release = ((err?: Error | boolean) =>
+      release.call(client, err || (s.suspect ? new Error("hoopdb client suspect after a non-SQL query failure") : undefined))) as typeof client.release;
+    return client;
+  };
+  (pool as unknown as { connect: unknown }).connect = (cb?: Cb) => {
+    if (cb) return connect((err, c, done) => cb(err, c ? checkout(c) : c, c ? (e?: unknown) => c.release(e as Error) : done));
+    return (connect() as Promise<pg.PoolClient>).then(checkout);
+  };
+  return pool;
+}
+
 export function openHoopDb(url = required("HOOPDB_URL")): HoopDb {
-  const pool = new pg.Pool(hoopDbPoolOptions(url));
+  const pool = guardPoolClients(new pg.Pool(hoopDbPoolOptions(url)));
   pool.on("error", (err) => log.error("hoopdb pool error", { error_code: (err as { code?: string }).code ?? "pool_error" }));
   return {
     pool,

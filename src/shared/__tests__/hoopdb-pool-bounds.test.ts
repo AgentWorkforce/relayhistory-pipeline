@@ -9,16 +9,21 @@ import pg from "pg";
 import { hoopDbPoolBounds, hoopDbPoolOptions } from "../db.ts";
 
 describe("hoopDbPoolBounds / hoopDbPoolOptions", () => {
-  test("defaults: 1800 s max lifetime, 30 s connect timeout, keepalive on (30 s), NO query timeout", () => {
-    expect(hoopDbPoolBounds({})).toEqual({ maxLifetimeSeconds: 1_800, connectionTimeoutMillis: 30_000 });
+  test("defaults: 1800 s max lifetime and keepalive on (30 s); connect/acquire and query timeouts OFF (opt-in per service)", () => {
+    expect(hoopDbPoolBounds({})).toEqual({ maxLifetimeSeconds: 1_800 });
     const o = hoopDbPoolOptions("postgres://x@h/db", {});
-    expect(o).toMatchObject({ keepAlive: true, keepAliveInitialDelayMillis: 30_000, maxLifetimeSeconds: 1_800, connectionTimeoutMillis: 30_000, max: 8 });
-    expect("query_timeout" in o).toBe(false);
+    expect(o).toMatchObject({ keepAlive: true, keepAliveInitialDelayMillis: 30_000, maxLifetimeSeconds: 1_800, max: 8 });
+    for (const k of ["query_timeout", "statement_timeout", "connectionTimeoutMillis"]) expect(k in o).toBe(false);
+  });
+  test("a query timeout also sets the SERVER statement_timeout with at least 1 s (or 10%) headroom", () => {
+    expect(hoopDbPoolOptions("postgres://x@h/db", { HOOPDB_QUERY_TIMEOUT_MS: "2000" })).toMatchObject({ query_timeout: 2_000, statement_timeout: 1_000 });
+    expect(hoopDbPoolOptions("postgres://x@h/db", { HOOPDB_QUERY_TIMEOUT_MS: "120000" })).toMatchObject({ query_timeout: 120_000, statement_timeout: 108_000 });
+    expect(hoopDbPoolOptions("postgres://x@h/db", { HOOPDB_QUERY_TIMEOUT_MS: "1000" })).toMatchObject({ statement_timeout: 250 });
   });
   test("env: values in range are used; blank is unset; 0 lifetime means never; a worker can opt into a query timeout", () => {
     expect(hoopDbPoolBounds({ HOOPDB_POOL_MAX_LIFETIME_SECONDS: "600", HOOPDB_CONNECT_TIMEOUT_MS: "5000", HOOPDB_QUERY_TIMEOUT_MS: "120000" }))
       .toEqual({ maxLifetimeSeconds: 600, connectionTimeoutMillis: 5_000, queryTimeoutMillis: 120_000 });
-    expect(hoopDbPoolBounds({ HOOPDB_POOL_MAX_LIFETIME_SECONDS: " ", HOOPDB_CONNECT_TIMEOUT_MS: "" })).toEqual({ maxLifetimeSeconds: 1_800, connectionTimeoutMillis: 30_000 });
+    expect(hoopDbPoolBounds({ HOOPDB_POOL_MAX_LIFETIME_SECONDS: " ", HOOPDB_CONNECT_TIMEOUT_MS: "" })).toEqual({ maxLifetimeSeconds: 1_800 });
     expect(hoopDbPoolBounds({ HOOPDB_POOL_MAX_LIFETIME_SECONDS: "0" }).maxLifetimeSeconds).toBe(0);
     expect(hoopDbPoolOptions("postgres://x@h/db", { HOOPDB_QUERY_TIMEOUT_MS: "120000" }).query_timeout).toBe(120_000);
   });
