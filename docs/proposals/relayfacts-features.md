@@ -216,9 +216,24 @@ must cite evidence ids that the scorer checks.
     runs past the delete-by date. Every row a command writes carries the scope's id (the sha256 of
     `scope.json`), and `seal` admits no other row and no row under a name not derived from its own key.
     Session lists come only from the same collection's own `locate.jsonl` (the repository attribution
-    this tool derived from canonical evidence), cut to the scope's repositories and to what the
-    directory itself lists for the tenant inside the window, with the directory's own time; the rest
-    are counted by reason. Without `--from-locate`, `analyse` selects only sessions whose directory git
+    this tool derived from canonical evidence), cut to the scope's repositories and to the directory's
+    candidates for the window: every row whose last activity is at or after its start, with no upper
+    bound (a re-upload moves a row's created and last-activity times later, so bounding either at the
+    window's end would drop a session whose own events lie inside it); the rest are counted by reason.
+    Membership of the window is decided at `seal` from the root session's own canonical events, counted
+    in full at the artifacts harvest (`rootEvents`: event rows of that session only, never a subagent's
+    rows stored under its id, the analysis's bounded evidence sample, a related session's events, or the
+    directory's times): a session is admitted when one of its own events falls in [since, until), and one
+    without a current count is not. `artifacts` collects every session the collection holds (located, or
+    analysed straight from the directory) and collects again any whose count is missing or was made under
+    an older rule or another window, so a collection from before the count recovers by re-running it.
+    `analyse` decides the same membership first, on both entry paths, on the one canonical snapshot it
+    reads for the session, and analyses exactly that snapshot (the analysis is served nothing else, and
+    the live harness must be the checked one): a session outside the window is never sent to the model
+    and never takes a `--max` slot, and no saved count or second read stands in for what the model
+    receives. Snapshots are read concurrently but `--max` slots go strictly in candidate order (oldest
+    first), so which sessions are sent never depends on read timing. A snapshot that cannot be read is a
+    failure (nonzero exit) and is retried on the next run. Without `--from-locate`, `analyse` selects only sessions whose directory git
     remote is exactly a scoped owner/name; a session with no remote is selected only through the
     collection's own attribution. Artifacts rows name their session and must match the row they join.
     A log's torn final fragment is truncated away by the next append; a malformed complete line is

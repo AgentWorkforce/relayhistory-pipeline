@@ -1,4 +1,5 @@
 /** Trust boundaries of the relayfacts tools: output paths, credentials, corpus refusals, build evidence. */
+import { createHash } from "node:crypto";
 import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,6 +19,7 @@ import { DEFAULT_LINK_PARAMS, linkSessions } from "../features/link.ts";
 import { utc, type ForgeFacts, type SessionFacts } from "../features/types.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "relayfacts-bounds-"));
+const fileNameOf = (harness: string, sessionId: string) => `${createHash("sha256").update(`${harness}\u0000${sessionId}`).digest("hex").slice(0, 32)}.json`;
 chmodSync(tmp, 0o700);
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 
@@ -971,19 +973,212 @@ describe("round-5 controls", () => {
     expect(() => parseForge(JSON.parse(JSON.stringify(legacy).replace('"unordered":true', '"unordered":false')))).toThrow(/bad commit/);
   });
 
-  test("seal: the window is the session's own events, never the directory's last activity", async () => {
+  test("seal: the window is the root session's own canonical events, never a sample, a related session or the directory", async () => {
     const { outsideWindow } = await import("../backfill/cli.ts");
+    const { rootEventCount } = await import("../backfill/artifacts.ts");
     const since = "2026-11-01T00:00:00Z", until = "2026-11-26T00:00:00Z";
-    const snap = (...at: Array<string | null>) => ({ evidence: { references: at.map((t) => ({ at: t })) } });
+    const ev = (at: unknown, session_id = "root") => ({ table: "convergence_events", row: { event_id: `e${String(at)}`, ts: at, session_id } });
+    const count = (...rows: ReturnType<typeof ev>[]) => rootEventCount(rows, "root", since, until);
     // Re-delivered in November, events from October: outside.
-    expect(outsideWindow({ snapshot: snap("2026-10-11T18:31:43Z", "2026-10-11T20:14:55Z") }, since, until)).toBe("events_outside_window");
-    // A long session that reaches into the window: inside (any event in [since, until)).
-    expect(outsideWindow({ snapshot: snap("2026-10-20T00:00:00Z", "2026-11-02T00:00:00Z") }, since, until)).toBeNull();
-    // Build-evidence events count too; an event exactly at until is outside, exactly at since inside.
-    expect(outsideWindow({ snapshot: snap("2026-10-01T00:00:00Z"), artifacts: { pushes: [{ at: "2026-11-01T00:00:00.000Z" }] } }, since, until)).toBeNull();
-    expect(outsideWindow({ snapshot: snap("2026-11-26T00:00:00Z") }, since, until)).toBe("events_outside_window");
-    // No usable time at all (null, impossible dates): not admitted, and said why.
-    expect(outsideWindow({ snapshot: snap(null, "2026-11-31T00:00:00Z") }, since, until)).toBe("no_event_times");
+    expect(outsideWindow(count(ev("2026-10-11T18:31:43Z"), ev("2026-10-11T20:14:55Z")), since, until)).toBe("events_outside_window");
+    // A long session that reaches into the window: inside. Exactly at since is inside, exactly at until outside.
+    expect(outsideWindow(count(ev("2026-10-20T00:00:00Z"), ev("2026-11-02T00:00:00Z")), since, until)).toBeNull();
+    expect(outsideWindow(count(ev("2026-11-01T00:00:00.000Z")), since, until)).toBeNull();
+    expect(outsideWindow(count(ev("2026-11-26T00:00:00Z")), since, until)).toBe("events_outside_window");
+    // A related (child) session's event inside the window never admits the root, whose own events are all outside.
+    const child = count(ev("2026-10-01T00:00:00Z"), ev("2026-11-10T00:00:00Z", "child"));
+    expect(child).toMatchObject({ events: 1, inWindow: 0 });
+    expect(outsideWindow(child, since, until)).toBe("events_outside_window");
+    // Only the root's event rows count: a catalog or directory row (re-upload times), a marker, or an event row
+    // without a session id never does.
+    const other = rootEventCount([{ table: "session_catalog", row: { session_id: "root", ts: "2026-11-10T00:00:00Z" } }, { table: "session_markers", row: { session_id: "root", ts: "2026-11-10T00:00:00Z" } },
+      { table: "convergence_events", row: { ts: "2026-11-10T00:00:00Z" } }, ev("2026-10-01T00:00:00Z")], "root", since, until);
+    expect(other).toMatchObject({ events: 1, inWindow: 0 });
+    // The count is every root event, not the analysis's bounded sample: the one in-window event among 500 outside it
+    // admits the session (a sampler capped below 501 events could omit it).
+    const many = count(...Array.from({ length: 500 }, (_, i) => ev(new Date(Date.parse("2026-10-01T00:00:00Z") + i * 60_000).toISOString())), ev("2026-11-20T00:00:00Z"));
+    expect(many).toMatchObject({ events: 501, inWindow: 1 });
+    expect(outsideWindow(many, since, until)).toBeNull();
+    // No usable time at all (missing, impossible dates): not admitted, and said why.
+    expect(outsideWindow(count(ev(null), ev("2026-11-31T00:00:00Z")), since, until)).toBe("no_event_times");
+    // A session without a count (no artifacts row, or harvested before it existed) is never admitted.
+    expect(outsideWindow(undefined, since, until)).toBe("no_root_event_count");
+    // A count for another window, or a malformed one, is refused rather than read.
+    expect(() => outsideWindow(rootEventCount([ev("2026-11-10T00:00:00Z")], "root", "2026-10-01T00:00:00Z", until), since, until)).toThrow(/another window/);
+    expect(() => outsideWindow({ basis: "root-events-v2", since: "2026-11-01T00:00:00.000Z", until: "2026-11-26T00:00:00.000Z", events: 1, inWindow: 2, undated: 0 }, since, until)).toThrow(/malformed/);
+    // A subagent's event is stored under the root's session id with its own subagent_id: it is the subagent's
+    // session (the analysis's evidenceSessionId), so a subagent-only in-window event never admits the root.
+    const sub = rootEventCount([ev("2026-10-01T00:00:00Z"), { table: "convergence_events", row: { ts: "2026-11-10T00:00:00Z", session_id: "root", subagent_id: "agent-7" } }], "root", since, until);
+    expect(sub).toMatchObject({ events: 1, inWindow: 0 });
+    expect(outsideWindow(sub, since, until)).toBe("events_outside_window");
+    // A null or empty subagent id is the root's own event.
+    expect(rootEventCount([{ table: "convergence_events", row: { ts: "2026-11-10T00:00:00Z", session_id: "root", subagent_id: null } }, { table: "convergence_events", row: { ts: "2026-11-11T00:00:00Z", session_id: "root", subagent_id: "" } }], "root", since, until)).toMatchObject({ inWindow: 2 });
+    // A count from before this rule (no basis, or another basis) is stale: seal does not read it, and `artifacts`
+    // collects the session again.
+    const { hasRootEvents } = await import("../backfill/artifacts.ts");
+    const { basis: _b, ...legacy } = count(ev("2026-11-10T00:00:00Z"));
+    expect(outsideWindow(legacy, since, until)).toBe("no_root_event_count");
+    expect(outsideWindow({ ...legacy, basis: "root-events-v1" }, since, until)).toBe("no_root_event_count");
+    expect(hasRootEvents({ artifacts: {} }, since, until)).toBe(false);
+    expect(hasRootEvents({ rootEvents: legacy }, since, until)).toBe(false);
+    expect(hasRootEvents({ rootEvents: count(ev("2026-11-10T00:00:00Z")) }, "2026-10-01T00:00:00Z", until)).toBe(false);
+    expect(hasRootEvents({ rootEvents: count(ev("2026-11-10T00:00:00Z")) }, since, until)).toBe(true);
+  });
+
+  describe("analyse: membership is decided on the exact snapshot the model receives", () => {
+    const since = "2026-11-01T00:00:00.000Z", until = "2026-12-01T00:00:00.000Z";
+    const dirRow = (sessionId: string, at: string) => ({ harness: "claude", sessionId, createdAt: at, lastActivityAt: at, projectId: null,
+      gitRepo: "https://github.com/example/widgets", gitBranch: null, taskTitle: null, parentSessionIds: [], userIds: [], eventCount: 2 });
+    const snapOf = (id: string, ...ts: string[]) => ({ exists: true, rows: ts.map((t, i) => ({ table: "convergence_events", row: { event_id: `${id}-${i}`, ts: t, session_id: id } })) });
+    let n = 0;
+    const collection = async (locate: string[] = []) => {
+      const out = PrivateDir.open(join(tmp, `analyse-${n++}`));
+      const scope = bindScope(out, { orgId: "o", workspaceId: "w", repos: ["example/widgets"], since, until, deleteBy: "2026-12-20T00:00:00.000Z" }, new Date("2026-11-27T00:00:00Z"));
+      for (const id of locate) out.append("locate.jsonl", `${JSON.stringify({ scope: scope.id, harness: "claude", sessionId: id, status: "ok", repo: "example/widgets", branch: null })}\n`);
+      return { out, scope };
+    };
+    // Records every provider call with the snapshot it was given.
+    const fake = (snapshots: (id: string, call: number) => unknown) => {
+      const reads: Record<string, number> = {}, sent: Array<{ id: string; pinned: unknown }> = [];
+      return { reads, sent, source: {
+        snapshot: async (_h: string, id: string) => snapshots(id, (reads[id] = (reads[id] ?? 0) + 1)) as never,
+        analyze: async (_h: string, id: string, _o: unknown, pinned: unknown) => { sent.push({ id, pinned }); return { snapshot: { evidence: { references: [] } }, inputTokens: 1, outputTokens: 1 }; },
+      } };
+    };
+
+    test("--max 1: a December-only session takes no slot and gets no provider call; a re-upload with a November root event takes it (both entry paths)", async () => {
+      const { analyseCandidates, runAnalyse } = await import("../backfill/cli.ts");
+      const directory = [dirRow("dec-only", "2026-12-02T00:00:00.000Z"), dirRow("reupload", "2026-12-03T00:00:00.000Z")];
+      const snaps: Record<string, unknown> = { "dec-only": snapOf("dec-only", "2026-12-02T00:00:00.000Z"), reupload: snapOf("reupload", "2026-11-10T00:00:00.000Z", "2026-12-03T00:00:00.000Z") };
+      for (const fromLocate of [true, false]) {
+        const { out, scope } = await collection(fromLocate ? ["dec-only", "reupload"] : []);
+        const f = fake((id) => snaps[id]);
+        const rows = await analyseCandidates(out, scope, fromLocate, async function* () { yield* directory; });
+        expect(rows.map((r) => r.sessionId)).toEqual(["dec-only", "reupload"]);
+        const res = await runAnalyse(out, scope, f.source, rows, { max: 1, concurrency: 1 });
+        expect(f.sent.map((c) => c.id)).toEqual(["reupload"]);
+        // The provider gets the very snapshot membership was decided on, and seal reads that decision's count.
+        expect(f.sent[0]!.pinned).toBe(snaps.reupload);
+        expect(res).toMatchObject({ done: 1, failed: 0, outsideWindow: { events_outside_window: 1 } });
+        expect(JSON.parse(out.child("artifacts").read(fileNameOf("claude", "reupload"))).rootEvents).toMatchObject({ inWindow: 1, events: 2 });
+      }
+    });
+
+    test("a replacement that loses the November event is never sent: cached count or not", async () => {
+      const { runAnalyse } = await import("../backfill/cli.ts");
+      const { rootEventCount } = await import("../backfill/artifacts.ts");
+      const row = dirRow("s", "2026-12-03T00:00:00.000Z");
+      const before = snapOf("s", "2026-11-10T00:00:00.000Z"), after = snapOf("s", "2026-12-03T00:00:00.000Z");
+      // Cached: an earlier run recorded an in-window count; the session was replaced since. The count is not trusted.
+      const cached = await collection();
+      cached.out.child("artifacts").write(fileNameOf("claude", "s"), JSON.stringify({ scope: cached.scope.id, harness: "claude", sessionId: "s", artifacts: {}, rootEvents: rootEventCount(before.rows, "s", since, until) }));
+      const c = fake(() => after);
+      expect(await runAnalyse(cached.out, cached.scope, c.source, [row], { concurrency: 1 })).toMatchObject({ done: 0, outsideWindow: { events_outside_window: 1 } });
+      expect(c.sent).toEqual([]);
+      // Uncached: the session is replaced right after the read membership was decided on. One read only, and the
+      // provider gets that read (with the November event), never the replacement.
+      const fresh = await collection();
+      const u = fake((_id, call) => (call === 1 ? before : after));
+      await runAnalyse(fresh.out, fresh.scope, u.source, [row], { concurrency: 1 });
+      expect(u.reads).toEqual({ s: 1 });
+      expect(u.sent.map((x) => x.pinned)).toEqual([before]);
+      // And a replacement that is ineligible from the first read is never sent at all.
+      const gone = await collection();
+      const g = fake(() => after);
+      await runAnalyse(gone.out, gone.scope, g.source, [row], { concurrency: 1 });
+      expect(g.sent).toEqual([]);
+    });
+
+    test("--max slots go in candidate order, whatever order concurrent snapshot reads finish in", async () => {
+      const { runAnalyse } = await import("../backfill/cli.ts");
+      const rows = ["older", "middle", "newer"].map((id, i) => dirRow(id, `2026-11-0${i + 2}T00:00:00.000Z`));
+      const snaps: Record<string, unknown> = Object.fromEntries(rows.map((r) => [r.sessionId, snapOf(r.sessionId, "2026-11-10T00:00:00.000Z")]));
+      const run = async (delays: Record<string, number>, max: number, concurrency: number) => {
+        const { out, scope } = await collection();
+        const sent: Array<{ id: string; pinned: unknown }> = [];
+        const source = {
+          snapshot: async (_h: string, id: string) => { await new Promise((r) => setTimeout(r, delays[id] ?? 0)); return snaps[id] as never; },
+          analyze: async (_h: string, id: string, _o: unknown, pinned: unknown) => { sent.push({ id, pinned }); return { snapshot: { evidence: { references: [] } }, inputTokens: 1, outputTokens: 1 }; },
+        };
+        await runAnalyse(out, scope, source, rows, { max, concurrency });
+        return sent;
+      };
+      // Two eligible candidates, --max 1, --concurrency 2: the older is chosen whether its read is slow or fast.
+      for (const delays of [{ older: 30, middle: 0 }, { older: 0, middle: 30 }]) {
+        const sent = await run(delays, 1, 2);
+        expect(sent.map((c) => c.id)).toEqual(["older"]);
+        expect(sent[0]!.pinned).toBe(snaps.older);
+      }
+      // Three candidates, --max 2, --concurrency 3, every delay order: always the two oldest, each with its own snapshot.
+      for (const delays of [{ older: 30, middle: 20, newer: 0 }, { older: 0, middle: 30, newer: 10 }, { older: 20, middle: 0, newer: 30 }]) {
+        const sent = await run(delays, 2, 3);
+        expect(sent.map((c) => c.id).sort()).toEqual(["middle", "older"]);
+        for (const c of sent) expect(c.pinned).toBe(snaps[c.id]);
+      }
+    });
+
+    test("the analysis serves only the pinned snapshot, for the checked harness", async () => {
+      const { pinnedEvidence } = await import("../backfill/source.ts");
+      const pinned = snapOf("s", "2026-11-10T00:00:00.000Z") as never;
+      const scope = { orgId: "o", workspaceId: "w", sessionId: "s" } as never;
+      const ev = (live: string[]) => pinnedEvidence({ harnesses: async () => live }, "claude", "s", pinned);
+      expect(await ev(["claude"]).harnesses(scope)).toEqual(["claude"]);
+      expect(await ev(["claude"]).snapshot({ ...(scope as object), source: "claude" } as never)).toBe(pinned);
+      // Another harness, a collision, another identity: refused before any model call.
+      await expect(ev(["codex"]).harnesses(scope)).rejects.toThrow(/not the checked one/);
+      await expect(ev(["claude", "codex"]).harnesses(scope)).rejects.toThrow(/not the checked one/);
+      await expect(ev(["claude"]).snapshot({ ...(scope as object), source: "codex" } as never)).rejects.toThrow(/only the checked snapshot/);
+      await expect(ev(["claude"]).snapshot({ orgId: "o", workspaceId: "w", sessionId: "other", source: "claude" } as never)).rejects.toThrow(/only the checked snapshot/);
+    });
+
+    test("an unreadable snapshot is a failure that stays retryable; invalid concurrency is refused before any work", async () => {
+      const { runAnalyse, main } = await import("../backfill/cli.ts");
+      const { out, scope } = await collection();
+      const row = dirRow("s", "2026-11-10T00:00:00.000Z");
+      const down = { snapshot: async () => { throw new Error("outage"); }, analyze: async () => { throw new Error("never called"); } };
+      const res = await runAnalyse(out, scope, down as never, [row], { concurrency: 1 });
+      // Counted as a failure (the CLI exits nonzero on any failure), with no session row, so a rerun retries it.
+      expect(res).toMatchObject({ done: 0, failed: 1 });
+      expect(out.child("sessions").has(fileNameOf("claude", "s"))).toBe(false);
+      const up = fake(() => snapOf("s", "2026-11-10T00:00:00.000Z"));
+      expect(await runAnalyse(out, scope, up.source, [row], { concurrency: 1 })).toMatchObject({ done: 1, failed: 0 });
+      // Non-positive or non-integral concurrency: refused before any snapshot read.
+      const never = fake(() => { throw new Error("read"); });
+      for (const c of [0, -1, 1.5]) await expect(runAnalyse(out, scope, never.source, [row], { concurrency: c })).rejects.toThrow(/--concurrency/);
+      expect(never.reads).toEqual({});
+      // And by the CLI, before it opens anything or reads its environment.
+      for (const c of ["0", "-1", "1.5", "two"]) await expect(main(["analyse", `--concurrency=${c}`])).rejects.toThrow(/--concurrency must be a positive integer/);
+    });
+  });
+
+  test("artifacts covers both collection paths: located sessions and sessions analysed straight from the directory", async () => {
+    const { artifactTargets, fileName } = await import("../backfill/cli.ts");
+    const rowOf = (source: string, sessionId: string, scope = "S", repo: string | null = "https://github.com/example/widgets") =>
+      [fileName({ harness: source, sessionId }), JSON.stringify({ scope, source, sessionId, context: { repo, branch: null } })] as const;
+    const dirOf = (...rows: Array<readonly [string, string]>) => { const m = new Map(rows); return { list: () => [...m.keys()], read: (f: string) => m.get(f)! }; };
+    const located = [{ harness: "claude", sessionId: "a", repo: "example/widgets" }];
+    // b was analysed without locate (direct `analyse`): it is collected too, with its row's own repository.
+    const t = artifactTargets(located, dirOf(rowOf("claude", "a"), rowOf("codex", "b")), "S");
+    expect(t).toEqual([{ harness: "claude", sessionId: "a", repo: "example/widgets" }, { harness: "codex", sessionId: "b", repo: "example/widgets" }]);
+    // A row of another scope, or under a name not its own, is refused (as seal refuses it).
+    expect(() => artifactTargets([], dirOf(rowOf("codex", "b", "OTHER")), "S")).toThrow(/not collected under this scope/);
+    expect(() => artifactTargets([], dirOf([rowOf("codex", "b")[0], JSON.stringify({ scope: "S", source: "codex", sessionId: "c" })]), "S")).toThrow(/not collected under this scope/);
+  });
+
+  test("directory candidates have no upper bound: a re-upload after the window is still a candidate", async () => {
+    const { directoryRows, DIRECTORY_SQL } = await import("../backfill/source.ts");
+    // created_at and last_activity_at both moved past the window's end by a re-upload: the query must not bound
+    // either at `until`, or the session would be dropped before seal could read its own (in-window) events.
+    expect(DIRECTORY_SQL).not.toMatch(/p_first_ts_before|p_last_ts_before/u);
+    expect(DIRECTORY_SQL).toMatch(/p_last_ts_after => \$2/u);
+    const seen: unknown[][] = [];
+    const reUploaded = { harness: "claude", session_id: "s1", created_at: "2026-11-27T00:00:00Z", last_activity_at: "2026-11-27T01:00:00Z", project_id: null, git_repo: null, git_branch: null, task_title: null, parent_session_ids: [], user_ids: [], event_count: 3 };
+    const run = (async (_o: string, _w: string, work: (q: { query: (sql: string, params: unknown[]) => Promise<{ rows: unknown[] }> }) => Promise<unknown>) =>
+      work({ query: async (_sql, params) => { seen.push(params); return { rows: [reUploaded] }; } })) as never;
+    const rows = [];
+    for await (const r of directoryRows(run, { orgId: "o", workspaceId: "w" } as never, "2026-11-01T00:00:00Z")) rows.push(r);
+    expect(rows.map((r) => r.sessionId)).toEqual(["s1"]);
+    expect(seen[0]).toEqual(["w", "2026-11-01T00:00:00Z", null, null, null]);
   });
 });
 
