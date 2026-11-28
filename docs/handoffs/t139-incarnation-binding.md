@@ -455,3 +455,43 @@ Native MinIO is required for the S3 CAS and version-history evidence; it is not 
   every mutator writes intents, and `intents_enforced` stays off. The presence of intent rows on a key does NOT show that
   every writer participates, because an old writer can mutate a key that already has intents. The version-history sweep's
   unattributed-mutation detection is the runtime check for that.
+
+### Revision 3: a storage-enforced generation fence (layered-relayhistory HOLD at d2163dcd)
+
+The finding: `ifNoneMatch` cannot tell generations apart. After a delete the key is ABSENT again, so a delayed
+incarnation-A create succeeds. Stamps only identify a write after it lands, and an empty version sweep cannot safely abort
+an intent whose PUT may still arrive.
+
+**Fence: the key is never absent within a logical lifetime, and no ETag ever recurs.**
+1. **Unique bodies.** Every manifest body the writer PUTs carries a fresh `extensions["96bulls"].write_nonce` (128-bit
+   random), so ETags (content hashes) never repeat, not even for identical logical content. An `ifMatch` precondition on
+   ETag X can then only ever succeed while X is current, and once X is superseded it is unsatisfiable forever.
+2. **Tombstones replace ordinary deletes.** An ordinary delete is a CAS PUT of a TOMBSTONE manifest (`state = deleted`,
+   its own nonce, its intent stamp) with `ifMatch` on the current ETag. It is not an S3 DELETE. The key stays present, so:
+   - a delayed incarnation-A CREATE (`ifNoneMatch`) FAILS at S3: the key exists;
+   - a delayed incarnation-A UPDATE (`ifMatch` A's ETag) FAILS: the tombstone superseded it;
+   - a re-create is a CAS PUT with `ifMatch` on the TOMBSTONE's ETag, under kk, after the delete intent is done.
+   Readers and the pointer stage treat a tombstone manifest as deleted, exactly as an absent key today.
+3. **Abort is safe only when the storage precondition is unsatisfiable.** An intent is resolved aborted only when the
+   current object is not its expected prior, which by (1) can never become current again. Any in-flight PUT of that
+   intent is then rejected by S3 itself, so the sweep-to-activation interleaving cannot admit it. While the expected prior
+   IS still current, the intent stays in_flight and activation stays BLOCKED (no time-based abort).
+4. **Ambiguous DELETE attribution.** Deletes are now stamped tombstone PUTs, attributed exactly like writes (stamp plus
+   predecessor link). The only real S3 DELETEs left are PERMANENT erasure (operator erase, retention), which run only
+   under `session_erasure_fences`. Activation refuses any fenced key whatever is in storage, so a stale write after an
+   erasure can never be activated.
+
+**What this changes:** the writer's delete path, every reader of "absent means deleted" (the pointer stage, the reconcile
+legs, the parked/retention sweeps), and storage cost (tombstones persist until permanent erase or a retention purge
+under the erasure fence). It is a contract change for every mutator in the inventory, the legacy relayhistory-cloud
+live-objects.ts included, which stays an unconverted CAS writer: namespace enforcement remains off until each path is
+converted and attested.
+
+**Exact interleavings to prove (needs native MinIO for the S3 preconditions):**
+- delayed A create after a delete: rejected (key present);
+- delayed A update after the tombstone: rejected;
+- re-create on the tombstone ETag;
+- identical-bytes re-create: distinct ETags through the nonce;
+- an in-flight PUT while the sweep runs: it stays blocked while the prior is current, then is rejected once superseded;
+- a permanent erase followed by a stale write: never activated;
+- a two-session kk race at activation.
