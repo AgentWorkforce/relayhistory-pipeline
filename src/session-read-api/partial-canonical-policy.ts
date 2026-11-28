@@ -27,6 +27,8 @@ export interface PartialCanonicalDeps {
    * refuses the read (fail closed). True = 404 `session_fenced`, no content.
    */
   operatorFence(key: { orgId: string; workspaceId: string; source: string; sessionId: string }): Promise<boolean>;
+  /** True when the W2 visibility authority is wired into `events` (CanonicalDeps.visibility); required to serve an enrolled org. */
+  visibilityWired?: boolean;
 }
 
 export type PartialCanonicalClass = "missing" | "forbidden" | "transient" | "oversize" | "invalid";

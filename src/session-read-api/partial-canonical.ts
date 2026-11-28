@@ -201,5 +201,6 @@ export function partialCanonicalDeps(env: NodeJS.ProcessEnv, entry: "lambda" | "
     // this path never serves canonical content without asking the authoritative fence (migration 050020
     // grants the read role EXECUTE on it). Unavailable = refused.
     operatorFence: sqlOperatorErased(run),
+    ...(ports.visibility ? { visibilityWired: true } : {}),
   };
 }

@@ -656,7 +656,10 @@ components:
         session is operator-fenced: no content, and do not fall back to another
         reader; 404 session_revoked (reason `scope_revoked`) on the same path
         when an enrolled org's W2 visibility marks the session's content
-        revoked: terminal, no content, no fallback; 503 backend_unavailable or
+        revoked: terminal, no content, no fallback; 409 search_excluded (reason
+        `org_enrolled`) on index-derived and derived-fact routes for an org
+        enrolled in a W2 cutover (terminal, no content, no fallback; 503
+        `enrollment_unavailable` when enrollment cannot be read); 503 backend_unavailable or
         token_store_unavailable (retryable).
       content:
         application/json:

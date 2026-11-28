@@ -96,6 +96,7 @@ import { TenantMismatchError, partialSessions, partialSessionsInWorkspace, readB
 import type { EventQuery } from "./queries.ts";
 import { CanonicalReadError, canonicalReasonCodeFields, type CanonicalIdentity } from "./canonical.ts";
 import { VISIBILITY_REFUSALS } from "./canonical-projection.ts";
+import { assertOrgSearchServable, OrgSearchRefusal } from "./search-exclusion.ts";
 import { classifyPartialCanonical, PARTIAL_CANONICAL_MIN_READ_MS, type PartialCanonicalDeps } from "./partial-canonical-policy.ts";
 import { CANONICAL_CURSOR_PREFIX, canonicalEventPage, type CanonicalEventsDeps } from "./canonical-events.ts";
 import { AnalysisReadError, admitResponse, assembleAnalyses, type AdmitRpc, type ReadRpc } from "../session-analysis/read.ts";
@@ -386,6 +387,16 @@ export interface ReadApiDeps {
    * `includeMessageId=true`. Absent: the route answers exactly as before.
    */
   canonicalEventsPartial?: PartialCanonicalDeps;
+  /**
+   * W2 wave-1 option (c) (docs/design/org-bridge-gate.md): whether an org is enrolled (org-bridge-gate.ts
+   * enrolledOrgLookup: a fresh read each call; a throw fails closed). Present: for an enrolled org every index-derived
+   * and derived-fact route (SEARCH_EXCLUDED_ROUTES, and the ordinary index path of /v1/sessions/:sessionId/events)
+   * answers 409 `search_excluded` / `org_enrolled` (terminal), a failed lookup 503 `enrollment_unavailable`; never an
+   * empty 200 and never the 501. The operator fence keeps precedence. The partial-canonical path serves an enrolled
+   * org only with its W2 visibility authority wired (PartialCanonicalDeps.visibilityWired). Absent: every route answers
+   * exactly as before. No entry wires it from env yet (production integration held).
+   */
+  orgSearchExclusion?: (orgId: string) => Promise<boolean>;
   /** Babysitter evidence reader (babysitter-evidence.ts); absent = 501 `delivery_records_not_configured`. */
   babysitter?: EvidenceDeps;
   /**
@@ -584,6 +595,19 @@ class HttpError extends Error {
 const unsupported = (reason: string, details: readonly string[] = []) =>
   new HttpError(501, "unsupported_by_backend", `not served by this backend: ${reason}`, reason, details);
 const bad = (message: string) => new HttpError(400, "bad_request", message);
+
+/**
+ * W2 option (c) (ReadApiDeps.orgSearchExclusion; docs/design/org-bridge-gate.md "Wave 1 option (c)"): the routes that
+ * refuse an enrolled org outright. /v1/sessions/:sessionId/events is not listed: only its ordinary index path refuses
+ * (the partial-canonical path is W2-gated instead). Directory routes are the lander's disposition and not listed.
+ */
+export const SEARCH_EXCLUDED_ROUTES = [
+  "/v1/events", "/v1/sessions/output", "/v1/digest/daily", "/v1/sessions/summaries/search",
+  "/v1/coordination/overlaps", "/v1/coordination/advisories", "/v1/coordination/advisories/*", "/v1/session-intel/workspace",
+  "/v1/relayfacts", "/v1/relayfacts/*", "/v1/sessions/:sessionId/summary", "/v1/sessions/:sessionId/analysis",
+  "/v1/sessions/:sessionId/timing", "/v1/sessions/:sessionId/turns", "/v1/sessions/:sessionId/metadata",
+  "/v1/sessions/:sessionId/catalog", "/v1/delivery/records",
+] as const;
 
 /** POST /v1/coordination/advisories/:advisoryId/ack, exact; the self-host service reads its body. */
 export const ADVISORY_ACK_PATH = /^\/v1\/coordination\/advisories\/[^/]+\/ack$/u;
@@ -891,6 +915,34 @@ export function createReadApi(deps: ReadApiDeps) {
     } catch (error) { return fail(c, error instanceof HttpError ? error : new HttpError(503, "backend_unavailable", "read backend unavailable")); }
   });
 
+  /** One OrgSearchRefusal as the route's error body (logged with its reason; no id or content). */
+  const searchRefused = (c: Context, refusal: OrgSearchRefusal) => {
+    log({ route: c.req.routePath, reason: refusal.reason, status: refusal.status, correlation_id: c.get("correlationId") });
+    const message = refusal.status === 409 ? "not served for this organization" : "read backend unavailable";
+    return c.json({ error: { code: refusal.code, message, reason: refusal.reason }, correlationId: c.get("correlationId") }, refusal.status);
+  };
+  /** W2 option (c) for the index path of a session read: throws an HttpError-shaped refusal for fail(). */
+  async function assertSearchServable(identity: VerifiedIdentity): Promise<void> {
+    if (!deps.orgSearchExclusion) return;
+    try { await assertOrgSearchServable(deps.orgSearchExclusion, identity.orgId); }
+    catch (error) {
+      if (!(error instanceof OrgSearchRefusal)) throw error;
+      log({ route: "search_exclusion", reason: error.reason, status: error.status });
+      throw new HttpError(error.status, error.code, error.status === 409 ? "not served for this organization" : "read backend unavailable", error.reason);
+    }
+  }
+  // W2 option (c): every listed index-derived / derived-fact route refuses an enrolled org before its handler runs,
+  // after authentication and after the operator-erase middleware (registered above, so the fence keeps precedence).
+  if (deps.orgSearchExclusion) for (const path of SEARCH_EXCLUDED_ROUTES) app.use(path, async (c, next) => {
+    const identity = c.get("identity") as VerifiedIdentity;
+    try { await assertOrgSearchServable(deps.orgSearchExclusion!, identity.orgId); }
+    catch (error) {
+      if (error instanceof OrgSearchRefusal) return searchRefused(c, error);
+      throw error;
+    }
+    await next();
+  });
+
   /** Gate telemetry: two integer counts only (checked, and the per-reason drops summed), never ids or content. */
   async function gatedPage(c: Context, input: EventQuery) {
     const page = await readEventPage(pageDeps(), input);
@@ -1159,6 +1211,14 @@ export function createReadApi(deps: ReadApiDeps) {
       }
     };
     if (await fenced()) throw sessionFenced(c, continuing);
+    // W2: an enrolled org is served here only with its visibility authority wired; missing authority refuses (503),
+    // as does a failed enrollment lookup. Before any object read, after the operator fence.
+    if (deps.orgSearchExclusion) {
+      let enrolled: boolean;
+      try { enrolled = await deps.orgSearchExclusion(identity.orgId); }
+      catch { throw visibilityRefusal(c, continuing, "enrollment_unavailable"); }
+      if (enrolled && pc.visibilityWired !== true) throw visibilityRefusal(c, continuing, "visibility_unavailable");
+    }
     if (forms) {
       start = await deps.liveness.sessionStart(identity.orgId, identity.workspaceId, q.sessionId, served);
       if (start.pointers > 0 && start.live === 0) return empty();
@@ -1380,6 +1440,8 @@ export function createReadApi(deps: ReadApiDeps) {
         return c.json({ sessionId, events: [], nextCursor: null, correlationId: c.get("correlationId") });
       if (partial && (gate === "partial" || objectCursor))
         return await partialCanonicalPage(c, identity, partial, { sessionId, source, order, limit, maxContent }, start!, objectCursor ? rawCursor : undefined);
+      // W2 option (c): the ordinary index path never serves an enrolled org (with or without a state row or stale rows).
+      await assertSearchServable(identity);
       const page = await gatedPage(
         c,
         { orgId: identity.orgId, workspaceId: identity.workspaceId, sessionId, source, order, limit, maxContent, cursor },
