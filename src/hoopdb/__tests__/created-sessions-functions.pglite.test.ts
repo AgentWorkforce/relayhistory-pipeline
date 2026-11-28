@@ -159,7 +159,9 @@ describe("createdSessionsFunctions, catalogue-backed", () => {
       CREATE FUNCTION sessions.t3(a text) RETURNS void LANGUAGE sql AS 'SELECT';
       CREATE FUNCTION sessions.t4(a text) RETURNS void LANGUAGE sql AS 'SELECT';
       CREATE FUNCTION sessions.t5(a text) RETURNS void LANGUAGE sql AS 'SELECT';
-      CREATE FUNCTION sessions.t6(a text) RETURNS void LANGUAGE sql AS 'SELECT';`);
+      CREATE FUNCTION sessions.t6(a text) RETURNS void LANGUAGE sql AS 'SELECT';
+      CREATE FUNCTION sessions.t7(a text) RETURNS void LANGUAGE sql AS 'SELECT';
+      CREATE FUNCTION sessions.t8(a text) RETURNS void LANGUAGE sql AS 'SELECT';`);
     // d5 (299835d8d97e): a GRANT that appears only as text must not become an expected grant.
     const migration = `
       GRANT EXECUTE ON FUNCTION sessions.t1(text) TO gr;
@@ -168,18 +170,77 @@ describe("createdSessionsFunctions, catalogue-backed", () => {
       CREATE FUNCTION sessions.later() RETURNS void LANGUAGE plpgsql AS $f$ BEGIN GRANT EXECUTE ON FUNCTION sessions.t4(text) TO gr; END $f$;
       CREATE FUNCTION sessions.later2() RETURNS void LANGUAGE plpgsql AS $f$ BEGIN DO $d$ BEGIN EXECUTE 'GRANT EXECUTE ON FUNCTION sessions.t5(text) TO gr'; END $d$; END $f$;
       SELECT 'GRANT EXECUTE ON FUNCTION sessions.t6(text) TO gr;';
-      -- GRANT EXECUTE ON FUNCTION sessions.t6(text) TO gr;`;
+      -- GRANT EXECUTE ON FUNCTION sessions.t6(text) TO gr;
+      DO $g$ BEGIN
+        EXECUTE $c$CREATE FUNCTION sessions.inner_fn() RETURNS void LANGUAGE plpgsql AS $i$ BEGIN GRANT EXECUTE ON FUNCTION sessions.t7(text) TO gr; END $i$$c$;
+        RAISE NOTICE 'GRANT EXECUTE ON FUNCTION sessions.t8(text) TO gr;';
+      END $g$;`;
     await db.exec(migration);
     const applied = (await db.query<{ f: string }>(`SELECT p.oid::regprocedure::text f FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
       WHERE n.nspname='sessions' AND EXISTS(SELECT 1 FROM aclexplode(p.proacl) x WHERE x.grantee='gr'::regrole) ORDER BY 1`)).rows.map((r) => `${r.f} gr:EXECUTE`);
     expect(applied).toEqual(["sessions.t1(text) gr:EXECUTE", "sessions.t2(text) gr:EXECUTE", "sessions.t3(text) gr:EXECUTE"]);
     // Credited: the top-level GRANT (t1) and the GRANT statement in a top-level DO (t3, the form the real tree uses).
     // t2, a GRANT inside an EXECUTE string, is applied but not parsed (its role reads "gr'"): an under-credit, the safe
-    // direction, unchanged from before. t4 (a function body), t5 (a DO nested in a function body) and t6 (a literal,
-    // a comment) are text only and never credited.
+    // direction, unchanged from before. t4 (a function body), t5 (a DO nested in a function body), t6 (a literal, a
+    // comment), and, inside a top-level DO, t7 (the body of a function the DO creates) and t8 (a RAISE NOTICE string)
+    // are text only and never credited (d5 6689ef84780c).
     const credited = [...pendingExecuteGrants([migration])].sort();
     expect(credited).toEqual(["sessions.t1(text) gr:EXECUTE", "sessions.t3(text) gr:EXECUTE"]);
     for (const g of credited) expect(applied).toContain(g);
+  });
+
+  test("real migrations keep their executed grants: a top-level DO-block GRANT (043900) and a top-level GRANT", () => {
+    const g = pendingExecuteGrants([readFileSync(join(REPO_ROOT, "supabase/migrations/20261105043900_session_consumer_function_grants.sql"), "utf8")]);
+    expect(g.has("sessions.canonical_remote(text) search_consumer_runtime:EXECUTE")).toBe(true);
+    expect(g.has("sessions.lock_repo_catalog(text) search_consumer_runtime:EXECUTE")).toBe(true);
+    const top = pendingExecuteGrants([readFileSync(join(REPO_ROOT, "supabase/migrations/20261105050000_operator_session_erase.sql"), "utf8")]);
+    expect(top.has("sessions.ingest_operator_erase_receipt(text,text,text,text) bulls96_session_ingest:EXECUTE")).toBe(true);
+  });
+
+  test("DO grants are credited only in the straight-line form; untaken branches, loops, handlers and Unicode-tagged data are not", async () => {
+    const db = new PGlite();
+    open.push(db);
+    await db.exec("CREATE SCHEMA sessions; CREATE ROLE dg;");
+    for (let i = 1; i <= 9; i++) await db.exec(`CREATE FUNCTION sessions.d${i}(a text) RETURNS void LANGUAGE sql AS 'SELECT';`);
+    // Pipeline (c20cdfd198c4): only provably executed forms; d5 (6689ef84780c): data inside a DO.
+    const migration = `
+      DO $g$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'dg') THEN RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'absent'; END IF;
+        GRANT EXECUTE ON FUNCTION sessions.d1(text) TO dg;
+      END $g$;
+      DO $g$ BEGIN IF false THEN GRANT EXECUTE ON FUNCTION sessions.d2(text) TO dg; END IF; END $g$;
+      DO $g$ BEGIN IF true THEN GRANT EXECUTE ON FUNCTION sessions.d3(text) TO dg; END IF; END $g$;
+      DO $g$ BEGIN FOR i IN 1..0 LOOP GRANT EXECUTE ON FUNCTION sessions.d4(text) TO dg; END LOOP; END $g$;
+      DO $g$ BEGIN GRANT EXECUTE ON FUNCTION sessions.d5(text) TO dg; RAISE EXCEPTION 'undo'; EXCEPTION WHEN others THEN NULL; END $g$;
+      DO $g$ BEGIN RETURN; GRANT EXECUTE ON FUNCTION sessions.d6(text) TO dg; END $g$;
+      DO $g$ BEGIN RAISE NOTICE 'GRANT EXECUTE ON FUNCTION sessions.d7(text) TO dg;'; END $g$;
+      DO $block$ BEGIN PERFORM 'GRANT EXECUTE ON FUNCTION sessions.d7(p text DEFAULT NULL) TO dg;'; END $block$;
+      DO $é$ BEGIN PERFORM 1; END $é$;
+      CREATE FUNCTION sessions.ret() RETURNS text LANGUAGE sql AS $r$ SELECT 'GRANT EXECUTE ON FUNCTION sessions.d8(text) TO dg;' $r$;
+      DO $g$ DECLARE n int := 1; BEGIN GRANT EXECUTE ON FUNCTION sessions.d9(text) TO dg; END $g$;`;
+    await db.exec(migration);
+    const applied = (await db.query<{ f: string }>(`SELECT p.oid::regprocedure::text f FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+      WHERE n.nspname='sessions' AND EXISTS(SELECT 1 FROM aclexplode(p.proacl) x WHERE x.grantee='dg'::regrole) ORDER BY 1`)).rows.map((r) => `${r.f} dg:EXECUTE`);
+    // d1 (a guard then a GRANT), d3 (a taken IF) and d9 (DECLARE then a GRANT) changed the ACL.
+    expect(applied).toEqual(["sessions.d1(text) dg:EXECUTE", "sessions.d3(text) dg:EXECUTE", "sessions.d9(text) dg:EXECUTE"]);
+    // Credited: only the straight-line forms d1 and d9, each applied. d3 is applied but in an IF: conservatively not
+    // credited (under-credit). d2/d4/d6 never ran, d5 was rolled back by its handler, d7/d8 are data: never credited.
+    const credited = [...pendingExecuteGrants([migration])].sort();
+    expect(credited).toEqual(["sessions.d1(text) dg:EXECUTE", "sessions.d9(text) dg:EXECUTE"]);
+    for (const g of credited) expect(applied).toContain(g);
+  });
+
+  test("a Unicode dollar tag is a dollar quote: a CREATE inside it creates nothing and is never credited", async () => {
+    const db = new PGlite();
+    open.push(db);
+    await db.exec("CREATE SCHEMA sessions");
+    // hard-delete-owner (336cd53d89fd): $é$ is a valid tag; the ASCII-only lexer let the body through.
+    const sql = "CREATE FUNCTION sessions.unicode_container() RETURNS void LANGUAGE plpgsql AS $é$ BEGIN CREATE FUNCTION sessions.phantom_unicode(p text DEFAULT NULL) RETURNS void LANGUAGE sql AS 'SELECT'; END $é$;";
+    const before = await catalogue(db);
+    await db.exec(sql);
+    const created = [...(await catalogue(db))].filter((k) => !before.has(k));
+    expect([...createdSessionsFunctions([sql])]).toEqual(created);
+    expect(created).toEqual(["sessions.unicode_container()"]);
   });
 
   test("the defaults without quotes are credited exactly (the case the DEFAULT strip exists for)", async () => {

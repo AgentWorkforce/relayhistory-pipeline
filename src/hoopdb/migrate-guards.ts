@@ -2295,7 +2295,8 @@ function normalizeGrantTarget(raw: string): string | null {
 export function maskSqlLiterals(sql: string): string {
   const out: string[] = [];
   const n = sql.length;
-  const ident = (c: string | undefined) => c !== undefined && /[A-Za-z0-9_]/u.test(c);
+  // PostgreSQL identifiers and dollar-quote tags allow any letter (not only ASCII), digits (not first) and _.
+  const ident = (c: string | undefined) => c !== undefined && /[\p{L}\p{N}_]/u.test(c);
   const blank = (from: number, to: number) => { for (let k = from; k < to; k++) out.push(sql[k] === "\n" ? "\n" : " "); };
   let i = 0;
   while (i < n) {
@@ -2327,7 +2328,7 @@ export function maskSqlLiterals(sql: string): string {
       out.push('"'); blank(i + 1, Math.min(j, n)); if (j < n) out.push('"'); i = j + 1; continue;
     }
     if (c === "$" && !ident(sql[i - 1])) {
-      const tag = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/u.exec(sql.slice(i));
+      const tag = /^\$([\p{L}_][\p{L}\p{N}_]*)?\$/u.exec(sql.slice(i));
       if (tag) {
         const close = sql.indexOf(tag[0], i + tag[0].length);
         const end = close < 0 ? n : close + tag[0].length;
@@ -2340,21 +2341,40 @@ export function maskSqlLiterals(sql: string): string {
 }
 
 /**
+ * True only for the DO form whose every statement provably runs when the migration succeeds: one BEGIN ... END block
+ * (an optional DECLARE section before it), no EXCEPTION handler, and no control flow except abort guards of the shape
+ * `IF <condition> THEN RAISE EXCEPTION ...; END IF;` (they either abort the whole migration or fall through). Any other
+ * IF, CASE, LOOP, WHILE, FOR, nested block, RETURN, EXIT, CONTINUE, ELSE or WHEN, including SQL that merely uses
+ * those words, makes the DO unsupported: its grants are not credited (under-credit, the safe direction). The input is
+ * already masked (no literal, nested body or comment content).
+ */
+function straightLineDo(maskedBody: string): boolean {
+  let b = maskedBody.toLowerCase().replace(/\bif\b[^;]*?\bthen\s+raise\s+exception\b[^;]*;\s*end\s+if\s*;/gu, " ");
+  b = b.replace(/^\s*(?:declare\b[\s\S]*?)?\bbegin\b/u, " ").replace(/\bend\s*;?\s*$/u, " ");
+  if (b === maskedBody.toLowerCase()) return false;
+  return !/\b(?:if|case|loop|while|for|foreach|begin|end|exception|return|exit|continue|else|elsif|when|perform\s+pg_sleep)\b/u.test(b);
+}
+
+/**
  * The text pendingExecuteGrants reads: maskSqlLiterals everywhere, except each top-level DO block's dollar-quoted body,
- * which is restored with only its comments removed (offsets unchanged). A top-level DO is one the masked text shows,
+ * which is restored and masked on its own (its literals, nested dollar-quoted bodies and comments stay blank), so the
+ * DO's own statements are visible and nothing inside them is (offsets unchanged). A top-level DO is one the masked text shows,
  * i.e. not itself inside a literal, a function body or a comment.
  */
 export function grantVisibleText(sql: string): string {
   const masked = maskSqlLiterals(sql);
   const out = masked.split("");
-  const doHead = /\bdo\s+(?:language\s+[a-z_]+\s+)?\$/giu;
+  const doHead = /\bdo\s+(?:language\s+plpgsql\s+)?\$/giu;
   for (const m of masked.matchAll(doHead)) {
     const at = m.index! + m[0].length - 1;
-    const tag = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/u.exec(sql.slice(at));
+    const tag = /^\$([\p{L}_][\p{L}\p{N}_]*)?\$/u.exec(sql.slice(at));
     if (!tag) continue;
     const close = sql.indexOf(tag[0], at + tag[0].length);
     if (close < 0) continue;
-    const body = sql.slice(at + tag[0].length, close).replace(/\/\*[\s\S]*?\*\//g, (c) => c.replace(/[^\n]/g, " ")).replace(/--[^\n]*/g, (c) => " ".repeat(c.length));
+    // The DO's own statements, with its literals, nested dollar-quoted bodies (a CREATE FUNCTION inside the DO) and
+    // comments masked again. Its GRANTs are visible only if the DO is the supported straight-line form.
+    const body = maskSqlLiterals(sql.slice(at + tag[0].length, close));
+    if (!straightLineDo(body)) continue;
     for (let k = 0; k < body.length; k++) out[at + tag[0].length + k] = body[k]!;
   }
   return out.join("");
