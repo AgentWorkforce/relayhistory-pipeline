@@ -220,8 +220,8 @@ export async function replaySettledRearms(store: ObjectStore, keyRoot: string, o
  * Option (i)'s reconciliation: 062340 records no session, so any erase of the org refuses every unpublished effect of
  * it. For every refused effect of every settled stage, `covers` answers from the erasure SOURCES (which carry scope)
  * whether an erasure actually covers that session; an uncovered one is republished under the EXCLUSIVE publish with a
- * fresh bound (`freshBound`, a snapshot taken now), so it becomes visible unless a newer erase intervenes. Covered
- * effects stay refused. Returns the answers per effect (by chunk key). The settled marker is not rewritten: readers
+ * fresh bound (`freshBound`, a snapshot taken BEFORE the coverage read), so it becomes visible unless an erase
+ * committed after that bound refuses it. Covered effects stay refused; a coverage read that fails counts as covered. Returns the answers per effect (by chunk key). The settled marker is not rewritten: readers
  * consult the verdict, not the marker.
  */
 export async function reconcileSettledEffects(
@@ -237,11 +237,55 @@ export async function reconcileSettledEffects(
   for (const st of await settledStages(store, keyRoot, orgId, decompress)) {
     for (const [sk, e] of Object.entries(st.effects)) {
       if (e.answer === "visible") continue;
-      if (await covers(st.tenant, st.originId, e.source, e.sessionId)) {
+      // The bound FIRST, then coverage in statements that start after it, then the publish with that bound. An erase
+      // committed before the bound is seen by covers (covered); one committed after it is not visible in the bound, so
+      // the EXCLUSIVE publish refuses it (refused_erased). No erase can fall between the two checks.
+      const bound = await freshBound();
+      let covered: boolean;
+      try {
+        covered = await covers(st.tenant, st.originId, e.source, e.sessionId);
+      } catch {
+        covered = true; // unknown is covered: never republish on a failed coverage read (fail closed)
+      }
+      if (covered) {
         out.set(e.chunkKey, "covered");
         continue;
       }
-      out.set(e.chunkKey, await vis.publish({ org: orgId, kind: "drain", chunkKey: e.chunkKey, sessionKey: sk }, { bound: await freshBound() }));
+      out.set(e.chunkKey, await vis.publish({ org: orgId, kind: "drain", chunkKey: e.chunkKey, sessionKey: sk }, { bound }));
+    }
+  }
+  return out;
+}
+
+/**
+ * Release-before-reconcile guard (fence owner, major B): the publish refuses once the hold is released, so a refused
+ * effect left unreconciled at release stays hidden for good. Returns the chunk keys of every refused effect of a
+ * settled stage that is neither visible now nor covered by an erasure. A coverage read that fails counts as
+ * unreconciled here (release must not proceed on an unknown). The bridge's release step calls it BEFORE the SQL
+ * `_release(bridge_complete)` and refuses while the list is not empty; completeOrgBridge re-checks it (defence in depth).
+ */
+export async function unreconciledSettledEffects(
+  store: ObjectStore,
+  keyRoot: string,
+  orgId: string,
+  decompress: (b: Uint8Array) => Uint8Array,
+  vis: CutoverVisibility,
+  covers: (t: LedgerTenant, originId: string, source: string, sessionId: string) => Promise<boolean>,
+): Promise<string[]> {
+  const out: string[] = [];
+  for (const st of await settledStages(store, keyRoot, orgId, decompress)) {
+    const refused = Object.entries(st.effects).filter(([, e]) => e.answer !== "visible");
+    if (!refused.length) continue;
+    const v = await vis.verdict(orgId, refused.map(([sk, e]) => ({ kind: "drain" as const, chunkKey: e.chunkKey, sessionKey: sk })));
+    for (const [, e] of refused) {
+      if (v.get(e.chunkKey) === "visible") continue;
+      let covered = false;
+      try {
+        covered = await covers(st.tenant, st.originId, e.source, e.sessionId);
+      } catch {
+        covered = false;
+      }
+      if (!covered) out.push(e.chunkKey);
     }
   }
   return out;

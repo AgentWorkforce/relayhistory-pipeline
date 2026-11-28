@@ -31,7 +31,7 @@ import { BUFFER_STAGE_MAX_BYTES, prepareBufferedStage, putBufferedStage } from "
 import { liveMachineId, type Group } from "../writer.ts";
 import { authorityFixture } from "./privacy-authority-support.ts";
 import { STAND_IN } from "./cutover-visibility-standin.ts";
-import { readVisibleCanonicalSession, reconcileSettledEffects, replaySettledRearms, sqlCutoverVisibility, type CutoverVisibility } from "../cutover-visibility.ts";
+import { readVisibleCanonicalSession, reconcileSettledEffects, replaySettledRearms, sqlCutoverVisibility, unreconciledSettledEffects, type CutoverVisibility } from "../cutover-visibility.ts";
 import { scratchStore } from "./support.ts";
 
 setDefaultTimeout(180_000);
@@ -276,5 +276,50 @@ describe("W2 checkpoint 1: a SQL-only erase during a parked drain PUT, at the in
     await reconcileSettledEffects(r.store, ROOT, T.orgId, decompress, r.vis!, covers, fresh);
     expect((await read("s1", S1)).length).toBe(1);
     await expect(read("s2", S2)).rejects.toMatchObject({ code: "scope_not_visible" });
+  });
+
+  test("reconcile boundary (lander 0331dcfc35e4): an s1 erase committed right after its coverage read never republishes s1", async () => {
+    for (const at of ["after_covers", "before_covers"] as const) {
+      const r = await raceAtBaseline({ w2: true });
+      const eraseS1 = () => r.f.db.query("INSERT INTO sessions.upload_deletions (org_id, workspace_id, user_id, origin_id, source, session_id) VALUES ($1, $2, $3, $4, 'claude', 's1')",
+        [T.orgId, T.workspaceId, T.userId, ORIGIN]);
+      const coveredSql = async (t: { orgId: string; workspaceId: string; userId: string }, origin: string, source: string, session: string) =>
+        Number((await r.f.db.query<{ n: number }>("SELECT count(*)::int AS n FROM sessions.upload_deletions WHERE org_id = $1 AND workspace_id = $2 AND user_id = $3 AND origin_id = $4 AND source = $5 AND session_id = $6",
+          [t.orgId, t.workspaceId, t.userId, origin, source, session])).rows[0]!.n) > 0;
+      const covers = async (t: { orgId: string; workspaceId: string; userId: string }, origin: string, source: string, session: string) => {
+        if (session === "s1" && at === "before_covers") await eraseS1(); // committed after the bound, before the read
+        const c = await coveredSql(t, origin, source, session);
+        if (session === "s1" && at === "after_covers") await eraseS1(); // committed after the read said "not covered"
+        return c;
+      };
+      const fresh = async () => String((await r.f.db.query<{ s: string }>("SELECT pg_current_snapshot()::text AS s")).rows[0]!.s);
+      const answers = await reconcileSettledEffects(r.store, ROOT, T.orgId, decompress, r.vis!, covers, fresh);
+      // after_covers: covers said false, the publish refuses (the erase is not in the bound); before_covers: covered.
+      expect([...answers.values()].sort()).toEqual(at === "after_covers" ? ["covered", "refused_erased"] : ["covered", "covered"]);
+      // The actual serving reader refuses s1's a1, and s2 stays refused.
+      const m = async (session: string) => {
+        const pointer = `${ROOT}/${T.orgId}/live-sessions/v1/ws=${T.workspaceId}/m=${r.ref(session).machineId}/h=claude/s=${session}.json`;
+        const mk = JSON.parse(dec.decode(await readAll((await r.store.getObject(objectKey(pointer))).body))).manifest_key as string;
+        return parseManifest(dec.decode(await readAll((await r.store.getObject(objectKey(mk))).body)), mk);
+      };
+      const gate = (sessionKey: string) => async (chunkKeys: string[]) =>
+        [...(await r.vis!.verdict(T.orgId, chunkKeys.map((chunkKey) => ({ kind: "drain" as const, chunkKey, sessionKey })))).values()].every((v) => v === "visible");
+      const read = async (session: string, sk: string) => readManifestRecords(await m(session), r.store, `${ROOT}/${T.orgId}`, (b, max) => new Uint8Array(zstdDecompressSync(b, { maxOutputLength: max })), Infinity, undefined, 1, gate(sk));
+      await expect(read("s1", S1)).rejects.toMatchObject({ code: "scope_not_visible" });
+      await expect(read("s2", S2)).rejects.toMatchObject({ code: "scope_not_visible" });
+    }
+  });
+
+  test("release-before-reconcile guard: uncovered refused effects block release until reconciled; a failed coverage read blocks too", async () => {
+    const r = await raceAtBaseline({ w2: true });
+    const covers = async (_t: unknown, _o: string, _s: string, session: string) => session === "s2";
+    const before = await unreconciledSettledEffects(r.store, ROOT, T.orgId, decompress, r.vis!, covers);
+    expect(before).toHaveLength(1); // s1: refused only by the org-wide history, not covered, not yet republished
+    expect(before[0]).toMatch(/\/s=s1\/raw\//);
+    // An unknown coverage answer never lets release proceed.
+    expect(await unreconciledSettledEffects(r.store, ROOT, T.orgId, decompress, r.vis!, async () => { throw new Error("down"); })).toHaveLength(2);
+    const fresh = async () => String((await r.f.db.query<{ s: string }>("SELECT pg_current_snapshot()::text AS s")).rows[0]!.s);
+    await reconcileSettledEffects(r.store, ROOT, T.orgId, decompress, r.vis!, covers, fresh);
+    expect(await unreconciledSettledEffects(r.store, ROOT, T.orgId, decompress, r.vis!, covers)).toEqual([]);
   });
 });

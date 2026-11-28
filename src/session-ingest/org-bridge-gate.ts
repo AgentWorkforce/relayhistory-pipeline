@@ -51,6 +51,7 @@ export type OrgBridgeRefusalCode =
   | "bridge_hold_not_released"
   | "bridge_release_not_bridge_complete"
   | "bridge_marker_absent"
+  | "bridge_settled_unreconciled"
   | "bridge_marker_invalid"
   | "bridge_drain_running"
   | "bridge_record_conflict"
@@ -85,6 +86,16 @@ export interface CompleteOrgBridgeInput {
   /** This run's lease holder name (the drain lease, held over the PUT). */
   holder: string;
   now?: () => number;
+  /**
+   * W2 (cutover-visibility.ts): when given, the switch refuses (`bridge_settled_unreconciled`) while any refused
+   * effect of a settled stage is neither visible nor covered by an erasure. This is defence in depth: the release step
+   * must run the same check before the SQL release, because the publish refuses once the hold is released.
+   */
+  w2?: {
+    vis: import("./cutover-visibility.ts").CutoverVisibility;
+    covers: (t: { orgId: string; workspaceId: string; userId: string }, originId: string, source: string, sessionId: string) => Promise<boolean>;
+    decompress: (b: Uint8Array) => Uint8Array;
+  };
 }
 export interface CompleteOrgBridgeResult { outcome: "written" | "adopted"; recordSha256: string }
 
@@ -273,6 +284,16 @@ export async function completeOrgBridge(input: CompleteOrgBridgeInput): Promise<
   };
   const already = await existing();
   if (already) return already;
+  if (input.w2) {
+    const { unreconciledSettledEffects } = await import("./cutover-visibility.ts");
+    let left: string[];
+    try {
+      left = await unreconciledSettledEffects(store, keyRoot, orgId, input.w2.decompress, input.w2.vis, input.w2.covers);
+    } catch {
+      return refuse("bridge_settled_unreconciled");
+    }
+    if (left.length) return refuse("bridge_settled_unreconciled");
+  }
   // 3. No drain beside the switch: take the drain's own lease (and refuse beside a live export).
   let lease;
   try {
