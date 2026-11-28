@@ -209,7 +209,7 @@ function sessionIndex(deps:IndexDeps,authorized:boolean,managedSearch?:ManagedSe
         // refresh). A displaced object therefore never stays persisted past this delivery.
         const run = () => moveTransaction(deps.db, tx => sessionIndex({ ...deps, db: { ...deps.db, query: tx.query } as HoopDb }, true).upsertRawPointer(pointer, ctx, opts));
         let result = await run();
-        for (let i = 0; i < POST_COMMIT_REPAIRS; i++) {
+        for (let i = 0; i <= POST_COMMIT_REPAIRS; i++) {
           const stored = (await deps.db.query<{ manifest_etag: string | null; deleted: boolean }>(
             `SELECT manifest_etag, deleted_at IS NOT NULL AS deleted FROM sessions.session_index
               WHERE org_id = $1 AND workspace_id = $2 AND harness = $3 AND session_id = $4 AND manifest_key = $5`,
@@ -217,6 +217,12 @@ function sessionIndex(deps:IndexDeps,authorized:boolean,managedSearch?:ManagedSe
              (m.session as { session_id: string }).session_id, pointer.manifestKey])).rows[0];
           const live = await deps.reincarnation.stamp(pointer.manifestKey);
           if (!stored || stored.deleted || !live || sameObject({ etag: stored.manifest_etag ?? undefined }, live)) break;
+          if (i === POST_COMMIT_REPAIRS) {
+            // Exhausted (Pipeline HOLD at 02dc4e40): the object kept being replaced. NEVER acknowledge a delivery whose
+            // persisted pointer names a displaced object: fail it as retryable, so SQS redelivers and a later attempt repairs.
+            log.warn("pointer displaced after repairs, retrying delivery", { stage: "session-indexed", reason: "post_commit_repairs_exhausted", revision: Number(m.revision) });
+            throw Object.assign(new Error("pointer displaced after post-commit repairs; retry"), { code: "pointer_not_current", retryable: true });
+          }
           log.info("pointer displaced after commit, repairing", { stage: "session-indexed", reason: "post_commit_displaced", revision: Number(m.revision) });
           result = await run();
         }
