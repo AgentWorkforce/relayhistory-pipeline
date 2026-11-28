@@ -280,9 +280,11 @@ Traced in source, not run in production:
 3. The writer's machine id: `liveMachineId(workspaceId, originId, userId)` =
    `srv_` + sha256(workspace \x1f origin \x1f user)[0:32] (src/session-ingest/writer.ts:151; called in deliver.ts:855
    and writer.ts:450). The manifest's session.machine_id and the pointer row's machine_id are this value.
-4. So within a workspace, a pointer row's machine_id is a one-way, collision-resistant (128-bit) image of exactly one
-   (user, origin). The user is in the hash, so an authenticated user can only produce machine ids under its OWN
-   user_id, whatever origin it declares.
+4. So within a workspace, a pointer row's machine_id lets the consumer VERIFY a candidate (user, origin): the truncated
+   128-bit hash is one-way, and collisions are negligible, but it cannot be inverted. Which (user, origin) is the CURRENT
+   owner is established only by the authoritative ownership-ledger lookup, never by the hash alone. The user is in the
+   hash, so an authenticated user can only produce machine ids under its OWN user_id. The origin stays
+   CLIENT-DECLARED.
 
 The consumer derives the same fence key: given the pointer row's (org, workspace, user_id) and the owner's origin_id
 from the ingest ledger (`sessions.ingest_session_ownership` (org, ws, user, origin, source, session) or
