@@ -860,3 +860,22 @@ The fix is a single lock order, k (logical session, as in the existing T139 prot
 
 **Exclusions kept:** those in 5.9 and 5.11. Crypto-erasure (5.10 and 5.11) is a separate review that is still pending
 evidence; this section concerns only physical and logical erasure.
+
+### 5.13 History's 5.9 verdict at 41caf023: PASS on withdrawing the empty-scan proof, HOLD on immediate crypto-erasure
+The empty-scan proof stays withdrawn, and crypto-erasure stays an EXCLUDED proposal (5.11). The following are added as
+evidence requirements that the proposal must meet before it can claim anything:
+- **Paused key holders:** a process that holds a DEK and is paused (GC, SIGSTOP, suspended VM or Lambda freeze) past its
+  lease and resumes after the fence. Evidence is needed that it can neither commit (5.2 and the fence re-read in 5.12)
+  nor keep readable plaintext or DEK copies past the claimed point. Otherwise that holder is an explicit exclusion.
+- **Nonce uniqueness:** an AEAD nonce must never be reused under one DEK, across intents, retries or writers. A retry
+  re-sends the identical stored ciphertext; it never re-encrypts. A fresh intent uses a fresh random 96-bit nonce, or a
+  nonce derived from `intent_id`, with an evidence-backed collision budget per DEK, or a key-committing nonce-misuse-
+  resistant AEAD.
+- **Fail-closed on a partial DB or KMS failure:**
+  - If the DEK row is deleted but KMS destruction fails (or the reverse), or a rewrap is partial, the job never reports
+    `complete`.
+  - The fence stays installed, the failure is recorded, and the job retries.
+  - Writers that cannot reach the authority or KMS refuse to write; they never fall back to plaintext or a cached key.
+- **Recovery exercise:** with an identity that is OTHERWISE AUTHORIZED (live KMS decrypt rights, backup and restore access),
+  attempt to recover an erased session from every surviving copy (restore clone, snapshot, PITR, replica, export). It must
+  fail under route (A) or route (B) from 5.11. This is run in disposable conformance only, with no live operations.
