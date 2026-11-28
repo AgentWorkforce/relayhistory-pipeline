@@ -1,0 +1,74 @@
+name: Trusted pipeline flow
+run-name: Trusted pipeline flow at ${{ inputs.candidate_sha }}
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Reviewed full commit SHA approved for this run
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trusted-pipeline-flow
+  cancel-in-progress: false
+
+jobs:
+  coordinator:
+    if: github.ref == 'refs/heads/main' && github.run_attempt == 1
+    environment: trusted-pipeline-ci
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 165
+    env:
+      CANDIDATE: ${{ inputs.candidate_sha }}
+    steps:
+      - name: Validate candidate identifier
+        run: '[[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          path: gate
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: candidate
+          ref: ${{ inputs.candidate_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - name: Verify checkout and prepare lanes
+        run: |
+          test "$(git -C gate rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE"
+          git -C candidate fetch --no-tags origin "$GITHUB_SHA"
+          git -C candidate diff --exit-code "$CANDIDATE" "$GITHUB_SHA" -- flows ':!flows/README.md'
+          docker info >/dev/null
+          docker compose version
+          npm --prefix gate/flows ci
+          cd candidate
+          bun install --frozen-lockfile
+      - name: Run trusted gate with sandbox E2E
+        working-directory: candidate
+        env:
+          GH_TOKEN: ${{ secrets.TRUSTED_FLOW_GITHUB_TOKEN }}
+          BL_API_KEY: ${{ secrets.BL_API_KEY }}
+          BL_WORKSPACE: ${{ vars.BL_WORKSPACE }}
+          RELAYFLOW_STATE_DIR: ${{ runner.temp }}/flow-state
+        run: |
+          : "${GH_TOKEN:?}" "${BL_API_KEY:?}" "${BL_WORKSPACE:?}"
+          gh auth setup-git
+          git config user.name 'Pipeline CI'
+          git config user.email 'pipeline-ci@users.noreply.github.com'
+          gate="$GITHUB_WORKSPACE/gate/flows"
+          "$gate/node_modules/.bin/flows" run --local-agent "$gate/ci.flow.ts" --input '{"github":true,"e2eTarget":"sandbox"}'
+          jq -e --arg head "$CANDIDATE" --arg gate "$GITHUB_SHA" '
+            .head == $head and .gate.commit == $gate and .classification.verdict == "full" and
+            any(.results[]; .job == "github") and any(.results[]; .job == "e2e") and
+            all(.results[]; .ok == true)
+          ' "$RELAYFLOW_STATE_DIR/ci/report.json"
