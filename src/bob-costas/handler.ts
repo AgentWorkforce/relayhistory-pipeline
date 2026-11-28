@@ -367,7 +367,9 @@ async function regenDue(
 
 /** BOB_COSTAS_READ_DEADLINE_MS, default 150 s, clamped 10-240 s (below the 300 s worker lease). */
 export function readDeadlineMs(deps: Pick<BobCostasDeps, "readDeadlineMs">, env: NodeJS.ProcessEnv = process.env): number {
-  const raw = deps.readDeadlineMs ?? Number(env.BOB_COSTAS_READ_DEADLINE_MS ?? 150_000);
+  // Blank or whitespace is UNSET (the 150 s default), not 0: Number("") would silently clamp to 10 s.
+  const text = env.BOB_COSTAS_READ_DEADLINE_MS?.trim();
+  const raw = deps.readDeadlineMs ?? (text ? Number(text) : 150_000);
   return Math.min(240_000, Math.max(10_000, Number.isFinite(raw) ? raw : 150_000));
 }
 

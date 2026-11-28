@@ -120,3 +120,45 @@ describe("read deadline bounds the GET and the body drain (review HOLD f01380f8)
       .rejects.toMatchObject({ code: "summary_read_deadline", retryable: false });
   });
 });
+
+describe("a refused chunk body whose cancel() never settles (review HOLD 1dd9391b)", () => {
+  const neverCancel = () => {
+    let invoked = 0;
+    const body = { cancel: () => { invoked++; return new Promise(() => {}); } } as unknown as ReadableStream<Uint8Array>;
+    return { body, invoked: () => invoked };
+  };
+  test("readerChunkBody: the policy refusal is thrown at once and the cancel is started, not awaited", async () => {
+    const { readerChunkBody } = await import("../../../packages/pipeline/src/lib/scrub-engine/reader-policy.ts");
+    const b = neverCancel();
+    const object = { meta: { metadata: { "scrub-ruleset": "relayhistory-scrub", "scrub-version": "11" } }, body: b.body };
+    const t0 = performance.now();
+    await expect(readerChunkBody(object as never, { ruleset: "relayhistory-scrub", version: 8 }, 8))
+      .rejects.toMatchObject({ code: "scrub_ruleset_unsupported", retryable: false });
+    expect(performance.now() - t0).toBeLessThan(500);
+    expect(b.invoked()).toBe(1);
+  });
+  test("production read path (readerMaxRuleset 8, manifest marker v8, object metadata v11), 40 ms deadline: rejects with the POLICY refusal promptly, never pending", async () => {
+    const b = neverCancel();
+    const s = session(2, (i) => user(`turn ${i}`) + "\n");
+    const manifest = { ...(s.manifest as object), raw: { ...(s.manifest as { raw: object }).raw, scrub: { ruleset: "relayhistory-scrub", version: 8 } } };
+    const store = { getObject: async () => ({ meta: { metadata: { "scrub-ruleset": "relayhistory-scrub", "scrub-version": "11" } }, body: b.body }) };
+    const t0 = performance.now();
+    await expect(readSessionDigest({ manifest: manifest as never, location: loc, store: store as never, readerMaxRuleset: 8, deadlineAt: Date.now() + 40, attempt: 2 }))
+      .rejects.toMatchObject({ code: "scrub_ruleset_unsupported", retryable: false });
+    expect(performance.now() - t0).toBeLessThan(250);
+    expect(b.invoked()).toBe(1);
+  });
+});
+
+describe("BOB_COSTAS_READ_DEADLINE_MS parsing (d5 review)", () => {
+  test("blank or whitespace is unset (150 s), not 0; out-of-range values are clamped to 10-240 s; garbage is the default", async () => {
+    const { readDeadlineMs } = await import("../handler.ts");
+    expect(readDeadlineMs({}, {})).toBe(150_000);
+    expect(readDeadlineMs({}, { BOB_COSTAS_READ_DEADLINE_MS: "" })).toBe(150_000);
+    expect(readDeadlineMs({}, { BOB_COSTAS_READ_DEADLINE_MS: "   " })).toBe(150_000);
+    expect(readDeadlineMs({}, { BOB_COSTAS_READ_DEADLINE_MS: "60000" })).toBe(60_000);
+    expect(readDeadlineMs({}, { BOB_COSTAS_READ_DEADLINE_MS: "1" })).toBe(10_000);
+    expect(readDeadlineMs({}, { BOB_COSTAS_READ_DEADLINE_MS: "999999" })).toBe(240_000);
+    expect(readDeadlineMs({}, { BOB_COSTAS_READ_DEADLINE_MS: "soon" })).toBe(150_000);
+  });
+});
