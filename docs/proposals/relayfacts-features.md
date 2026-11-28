@@ -198,9 +198,12 @@ must cite evidence ids that the scorer checks.
     bound (a re-upload moves a row's created and last-activity times later, so bounding either at the
     window's end would drop a session whose own events lie inside it); the rest are counted by reason.
     Membership of the window is decided at `seal` from the root session's own canonical events, counted
-    in full at the artifacts harvest (`rootEvents`: event rows of that session only, never the analysis's
-    bounded evidence sample, a related session's events, or the directory's times): a session is
-    admitted when one of its own events falls in [since, until), and one without a count is not. Without `--from-locate`, `analyse` selects only sessions whose directory git
+    in full at the artifacts harvest (`rootEvents`: event rows of that session only, never a subagent's
+    rows stored under its id, the analysis's bounded evidence sample, a related session's events, or the
+    directory's times): a session is admitted when one of its own events falls in [since, until), and one
+    without a current count is not. `artifacts` collects every session the collection holds (located, or
+    analysed straight from the directory) and collects again any whose count is missing or was made under
+    an older rule or another window, so a collection from before the count recovers by re-running it. Without `--from-locate`, `analyse` selects only sessions whose directory git
     remote is exactly a scoped owner/name; a session with no remote is selected only through the
     collection's own attribution. Artifacts rows name their session and must match the row they join.
     A log's torn final fragment is truncated away by the next append; a malformed complete line is

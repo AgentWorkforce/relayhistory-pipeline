@@ -34,26 +34,39 @@ export interface SessionArtifacts {
 
 /** The canonical event table: one row per event of the session (the analysis's own `rootEventCount` counts these). */
 export const CANONICAL_EVENT_TABLE = "convergence_events";
+/** Names the rule a count was made under; a count under any other (or none) is stale and is collected again. */
+export const ROOT_EVENT_BASIS = "root-events-v2";
+export interface RootEvents { basis: typeof ROOT_EVENT_BASIS; since: string; until: string; events: number; inWindow: number; undated: number }
 /**
  * The root session's own canonical events, counted in full against the collection window [since, until): how many
  * carry a valid time (`events`), how many of those fall inside (`inWindow`), and how many have none (`undated`). Only
- * event rows count (catalog, directory and marker rows carry the directory's or derived times), and only rows whose
- * `session_id` is this session: a related session's activity cannot place this one in the window. Seal admits a
- * session by `inWindow` alone.
+ * event rows count (catalog, directory and marker rows carry the directory's or derived times), and only the root's
+ * own: the identity is the analysis's (session-analysis/evidence.ts `evidenceSessionId`), so a row whose `session_id`
+ * is another session, or that carries a `subagent_id` (a subagent's event, stored under the root's session id), is a
+ * related session's activity and never places this one in the window. Seal admits a session by `inWindow` alone.
  */
-export function rootEventCount(rows: ReadonlyArray<{ table: string; row: Record<string, unknown> }>, sessionId: string, since: string, until: string):
-  { since: string; until: string; events: number; inWindow: number; undated: number } {
+export function rootEventCount(rows: ReadonlyArray<{ table: string; row: Record<string, unknown> }>, sessionId: string, since: string, until: string): RootEvents {
   const from = utc(since), to = utc(until);
   if (from === null || to === null) throw new Error("rootEventCount: since and until must be valid instants");
   let events = 0, inWindow = 0, undated = 0;
   for (const { table, row } of rows) {
     if (table !== CANONICAL_EVENT_TABLE || row.session_id !== sessionId) continue;
+    // A subagent's row (any subagent id other than none) is its own session's; an unreadable one is not the root's.
+    if (row.subagent_id !== undefined && row.subagent_id !== null && row.subagent_id !== "") continue;
     const t = timeOf(row.ts);
     if (t === null) { undated++; continue; }
     events++;
     if (t >= from && t < to) inWindow++;
   }
-  return { since: from, until: to, events, inWindow, undated };
+  return { basis: ROOT_EVENT_BASIS, since: from, until: to, events, inWindow, undated };
+}
+
+/** Whether an artifacts row holds a current count for this window (else `artifacts` collects it again). */
+export function hasRootEvents(a: unknown, since: string, until: string): boolean {
+  const r = (a as { rootEvents?: Record<string, unknown> } | null)?.rootEvents;
+  const n = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+  return !!r && typeof r === "object" && r.basis === ROOT_EVENT_BASIS && r.since === utc(since) && r.until === utc(until)
+    && n(r.events) && n(r.inWindow) && n(r.undated) && (r.inWindow as number) <= (r.events as number);
 }
 
 export const ARTIFACT_BOUNDS = { pushes: 200, commits: 200, prs: 50, taskRefs: 10, files: 500, branches: 50 } as const;

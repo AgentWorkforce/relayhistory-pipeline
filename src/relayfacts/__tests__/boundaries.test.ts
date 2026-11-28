@@ -1003,7 +1003,38 @@ describe("round-5 controls", () => {
     expect(outsideWindow(undefined, since, until)).toBe("no_root_event_count");
     // A count for another window, or a malformed one, is refused rather than read.
     expect(() => outsideWindow(rootEventCount([ev("2026-11-10T00:00:00Z")], "root", "2026-10-01T00:00:00Z", until), since, until)).toThrow(/another window/);
-    expect(() => outsideWindow({ since: "2026-11-01T00:00:00.000Z", until: "2026-11-26T00:00:00.000Z", events: 1, inWindow: 2, undated: 0 }, since, until)).toThrow(/malformed/);
+    expect(() => outsideWindow({ basis: "root-events-v2", since: "2026-11-01T00:00:00.000Z", until: "2026-11-26T00:00:00.000Z", events: 1, inWindow: 2, undated: 0 }, since, until)).toThrow(/malformed/);
+    // A subagent's event is stored under the root's session id with its own subagent_id: it is the subagent's
+    // session (the analysis's evidenceSessionId), so a subagent-only in-window event never admits the root.
+    const sub = rootEventCount([ev("2026-10-01T00:00:00Z"), { table: "convergence_events", row: { ts: "2026-11-10T00:00:00Z", session_id: "root", subagent_id: "agent-7" } }], "root", since, until);
+    expect(sub).toMatchObject({ events: 1, inWindow: 0 });
+    expect(outsideWindow(sub, since, until)).toBe("events_outside_window");
+    // A null or empty subagent id is the root's own event.
+    expect(rootEventCount([{ table: "convergence_events", row: { ts: "2026-11-10T00:00:00Z", session_id: "root", subagent_id: null } }, { table: "convergence_events", row: { ts: "2026-11-11T00:00:00Z", session_id: "root", subagent_id: "" } }], "root", since, until)).toMatchObject({ inWindow: 2 });
+    // A count from before this rule (no basis, or another basis) is stale: seal does not read it, and `artifacts`
+    // collects the session again.
+    const { hasRootEvents } = await import("../backfill/artifacts.ts");
+    const { basis: _b, ...legacy } = count(ev("2026-11-10T00:00:00Z"));
+    expect(outsideWindow(legacy, since, until)).toBe("no_root_event_count");
+    expect(outsideWindow({ ...legacy, basis: "root-events-v1" }, since, until)).toBe("no_root_event_count");
+    expect(hasRootEvents({ artifacts: {} }, since, until)).toBe(false);
+    expect(hasRootEvents({ rootEvents: legacy }, since, until)).toBe(false);
+    expect(hasRootEvents({ rootEvents: count(ev("2026-11-10T00:00:00Z")) }, "2026-10-01T00:00:00Z", until)).toBe(false);
+    expect(hasRootEvents({ rootEvents: count(ev("2026-11-10T00:00:00Z")) }, since, until)).toBe(true);
+  });
+
+  test("artifacts covers both collection paths: located sessions and sessions analysed straight from the directory", async () => {
+    const { artifactTargets, fileName } = await import("../backfill/cli.ts");
+    const rowOf = (source: string, sessionId: string, scope = "S", repo: string | null = "https://github.com/example/widgets") =>
+      [fileName({ harness: source, sessionId }), JSON.stringify({ scope, source, sessionId, context: { repo, branch: null } })] as const;
+    const dirOf = (...rows: Array<readonly [string, string]>) => { const m = new Map(rows); return { list: () => [...m.keys()], read: (f: string) => m.get(f)! }; };
+    const located = [{ harness: "claude", sessionId: "a", repo: "example/widgets" }];
+    // b was analysed without locate (direct `analyse`): it is collected too, with its row's own repository.
+    const t = artifactTargets(located, dirOf(rowOf("claude", "a"), rowOf("codex", "b")), "S");
+    expect(t).toEqual([{ harness: "claude", sessionId: "a", repo: "example/widgets" }, { harness: "codex", sessionId: "b", repo: "example/widgets" }]);
+    // A row of another scope, or under a name not its own, is refused (as seal refuses it).
+    expect(() => artifactTargets([], dirOf(rowOf("codex", "b", "OTHER")), "S")).toThrow(/not collected under this scope/);
+    expect(() => artifactTargets([], dirOf([rowOf("codex", "b")[0], JSON.stringify({ scope: "S", source: "codex", sessionId: "c" })]), "S")).toThrow(/not collected under this scope/);
   });
 
   test("directory candidates have no upper bound: a re-upload after the window is still a candidate", async () => {

@@ -39,7 +39,7 @@ import { errorCode, printable, UsageError } from "../errors.ts";
 import { ScopeError } from "./scope.ts";
 
 export { errorCode };
-import { extractArtifacts, rootEventCount } from "./artifacts.ts";
+import { extractArtifacts, hasRootEvents, ROOT_EVENT_BASIS, rootEventCount } from "./artifacts.ts";
 import { attributeRepo } from "./locate.ts";
 import { bindScope, readScope, type CollectionScope } from "./scope.ts";
 
@@ -127,13 +127,35 @@ export function scopedSessions(lines: Record<string, unknown>[], scope: BoundSco
 export function outsideWindow(rootEvents: unknown, since: string, until: string): "no_root_event_count" | "no_event_times" | "events_outside_window" | null {
   if (rootEvents === undefined || rootEvents === null) return "no_root_event_count";
   const r = rootEvents as Record<string, unknown>;
+  // A count under an older rule (or none) is stale: `artifacts` collects it again; seal never reads it.
+  if (typeof r !== "object" || r.basis !== ROOT_EVENT_BASIS) return "no_root_event_count";
   const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
-  if (typeof r !== "object" || !count(r.events) || !count(r.inWindow) || !count(r.undated) || (r.inWindow as number) > (r.events as number))
+  if (!count(r.events) || !count(r.inWindow) || !count(r.undated) || (r.inWindow as number) > (r.events as number))
     throw new UsageError("seal: a malformed rootEvents count");
   // Counted for exactly this window: one for another window says nothing about this one.
   if (r.since !== requireUtc(since, "since") || r.until !== requireUtc(until, "until")) throw new UsageError("seal: rootEvents were counted for another window");
   if (r.events === 0) return "no_event_times";
   return (r.inWindow as number) > 0 ? null : "events_outside_window";
+}
+
+/**
+ * The sessions `artifacts` collects for: the located rows (attributed repository from locate), then every session row
+ * this scope's commands wrote that locate did not list (attributed repository from the row's own context). A row of
+ * another scope, or under a name not derived from its own key, is refused, as seal refuses it.
+ */
+export function artifactTargets(located: ReadonlyArray<{ harness: string; sessionId: string; repo: string }>, sessions: { list(ext: string): string[]; read(name: string): string }, scopeId: string):
+  Array<{ harness: string; sessionId: string; repo: string | null }> {
+  const out: Array<{ harness: string; sessionId: string; repo: string | null }> = located.map((r) => ({ harness: r.harness, sessionId: r.sessionId, repo: r.repo }));
+  const seen = new Set(out.map((r) => fileName(r)));
+  for (const f of sessions.list(".json")) {
+    if (seen.has(f)) continue;
+    const row = JSON.parse(sessions.read(f)) as { scope?: unknown; source?: unknown; sessionId?: unknown; context?: { repo?: unknown } };
+    const harness = String(row.source ?? ""), sessionId = String(row.sessionId ?? "");
+    if (row.scope !== scopeId || !harness || !sessionId || fileName({ harness, sessionId }) !== f) throw new UsageError("artifacts: a session row was not collected under this scope");
+    out.push({ harness, sessionId, repo: typeof row.context?.repo === "string" ? normalizeRepo(row.context.repo) : null });
+    seen.add(f);
+  }
+  return out;
 }
 
 /** Every coding session the directory lists for the tenant inside the scope's window: key -> lastActivityAt. */
@@ -311,9 +333,14 @@ export async function main(argv: string[]): Promise<number> {
       const scope = bind(out, source.cfg);
       const dir = out.child("artifacts");
       const listed = scopedSessions(readLines(out, "locate.jsonl"), scope, await directoryWindow(source, scope));
-      const todo = listed.rows.filter((r) => !dir.has(fileName(r)));
+      // Every session this collection will seal: the located list, and every session row collected under this scope
+      // (an `analyse` run straight from the directory, without `locate`, writes rows locate never listed).
+      const all = artifactTargets(listed.rows, out.child("sessions"), scope.id);
+      // Collected again: a row without artifacts, or one whose root event count is missing or stale (an older rule or
+      // window), which seal would otherwise exclude.
+      const todo = all.filter((r) => { const f = fileName(r); return !dir.has(f) || !hasRootEvents(JSON.parse(dir.read(f)), scope.since, scope.until); });
       let done = 0, refused = 0, consecutiveFaults = 0;
-      console.log(JSON.stringify({ event: "start", todo: todo.length, excluded: listed.excluded }));
+      console.log(JSON.stringify({ event: "start", todo: todo.length, targets: all.length, excluded: listed.excluded }));
       await pool(todo, Number(values.concurrency ?? 8), async (r) => {
         try {
           const rows = await source.canonical(r.harness, r.sessionId);
