@@ -1288,6 +1288,55 @@ describe("pull request linking", () => {
     }
   });
 
+  test("forge end to end: a plain cherry-pick restoring a reverted patch counts whatever the window's start", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { forgeFacts, prsUpdatedSince } = await import("../backfill/forge.ts");
+    const repo = join(tmp, "prlink-cherry-restore");
+    mkdirSync(repo);
+    const git = (args: string[], date: string) => execFileSync("git", ["-C", repo, ...args], { env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" }, encoding: "utf8" }).trim();
+    const commit = (file: string, date: string) => { writeFileSync(join(repo, file), file); git(["add", file], date); git(["commit", "-q", "-m", file], date); return git(["rev-parse", "HEAD"], date); };
+    git(["init", "-q", "-b", "main"], "2026-11-01T00:00:00Z");
+    commit("base.txt", "2026-11-01T00:00:00Z");
+    const M = commit("m.txt", "2026-11-02T00:00:00Z"); // M lands Nov 2
+    git(["revert", "--no-edit", M], "2026-11-03T00:00:00Z"); // reverted Nov 3
+    git(["cherry-pick", M], "2026-11-04T00:00:00Z"); // a plain cherry-pick restores the identical patch Nov 4
+    // The session made M; no PR.
+    const ask = { id: "q-m", text: "fix m", quotes: [], at: T("02T00:00:00"), session: { source: "claude" as const, sessionId: "m" }, outcomeId: null, evidence: [] };
+    const onM = sess({ sessionId: "m", startedAt: T("01T23:00:00"), endedAt: T("02T01:00:00"), asked: [ask], built: [{ id: "c", kind: "commit", what: "commit", ref: M.slice(0, 9), at: T("02T00:00:00"), session: { source: "claude", sessionId: "m" }, outcomeId: null, evidence: [] }] });
+    const state = (f: ForgeFacts, cut: string) => { const out = buildFeatures([onM], { asOf: cut, forge: f }); expect(out).toHaveLength(1); return out[0]!.state; };
+    for (const since of ["2026-11-01T00:00:00Z", "2026-11-05T00:00:00Z"]) {
+      const f = forgeFacts("example/widgets", repo, since, "2026-11-08T00:00:00Z", "main", (_r, from) => prsUpdatedSince([], from));
+      expect(state(f, T("02T12:00:00"))).toBe("shipped");
+      expect(state(f, T("03T12:00:00"))).toBe("regressed");
+      expect(state(f, T("04T00:00:00"))).toBe("regressed"); // at the cherry-pick
+      expect(state(f, T("06T00:00:00"))).toBe("shipped");
+    }
+  });
+
+  test("forge end to end: an open PR merged after the seal never appears retroactively at an earlier cut", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { forgeFacts, prsUpdatedSince } = await import("../backfill/forge.ts");
+    const repo = join(tmp, "prlink-open-later");
+    mkdirSync(repo);
+    const git = (args: string[], date: string) => execFileSync("git", ["-C", repo, ...args], { env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" }, encoding: "utf8" }).trim();
+    const commit = (file: string, date: string) => { writeFileSync(join(repo, file), file); git(["add", file], date); git(["commit", "-q", "-m", file], date); return git(["rev-parse", "HEAD"], date); };
+    git(["init", "-q", "-b", "main"], "2026-11-01T00:00:00Z");
+    commit("base.txt", "2026-11-01T00:00:00Z");
+    git(["switch", "-q", "-c", "fix/o"], "2026-11-02T00:00:00Z");
+    commit("o.txt", "2026-11-02T00:00:00Z");
+    git(["switch", "-q", "main"], "2026-11-02T00:00:00Z");
+    git(["branch", "-q", "-D", "fix/o"], "2026-11-02T00:00:00Z"); // no eligible live ref
+    const open = { url: "https://github.com/example/widgets/pull/95", state: "OPEN", createdAt: "2026-11-02T01:00:00Z", updatedAt: "2026-11-02T01:00:00Z", mergedAt: null, closedAt: null, headRefName: "fix/o", baseRefName: "main", mergeCommit: null, headRefOid: null, isCrossRepository: false };
+    // The same PR as listed after its Nov 9 merge (the mirror does not hold that merge at a Nov 7 seal).
+    const merged = { ...open, state: "MERGED", updatedAt: "2026-11-09T00:00:00Z", mergedAt: "2026-11-09T00:00:00Z", closedAt: "2026-11-09T00:00:00Z", mergeCommit: { oid: "9".repeat(40) } };
+    const ask = { id: "q-o", text: "fix o", quotes: [], at: T("02T00:10:00"), session: { source: "claude" as const, sessionId: "o" }, outcomeId: null, evidence: [] };
+    const onO = sess({ sessionId: "o", asked: [ask], keys: keys({ branches: ["fix/o"] }) }); // same-repo, branch only
+    const result = (pr: Record<string, unknown>) => { const f = forgeFacts("example/widgets", repo, "2026-11-04T00:00:00Z", "2026-11-07T00:00:00Z", "main", (_r, from) => prsUpdatedSince([pr], from)); const out = buildFeatures([onO], { asOf: T("06T00:00:00"), forge: f }); return [out[0]!.state, out[0]!.stateBasis]; };
+    // Identical Nov 6 cut and Nov 7 seal, before and after the merge: the open PR counts both times.
+    expect(result(open)).toEqual(["in_progress", "forge"]);
+    expect(result(merged)).toEqual(result(open));
+  });
+
   test("forge end to end: a live branch name reused weeks later is not the earlier worker's", async () => {
     const { execFileSync } = await import("node:child_process");
     const { forgeFacts, prsUpdatedSince } = await import("../backfill/forge.ts");

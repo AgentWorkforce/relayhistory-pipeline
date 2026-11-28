@@ -326,7 +326,9 @@ edited after they are frozen.
   metric above), and a CLI to run and score.
 - `src/relayfacts/backfill/`: the read-only, resumable backfill: `survey`, `locate` (repository
   attribution), `artifacts` (build evidence from the transcript), `analyse`, `parents`, `seal`, and
-  `forge.ts` (forge facts from a git mirror and `gh`).
+  `forge.ts` (forge facts from a git mirror and `gh`; the repository's history and its pull requests are read
+  in full up to `--until`, and `--since` scopes only the corpus, so a state at a cut never depends on the
+  window's start).
 - `src/relayfacts/out-path.ts`: the guard every tool's output goes through.
 
 Tests use synthetic corpora only.

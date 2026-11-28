@@ -73,6 +73,9 @@ export function ghPullRequests(repo: string, since: string): ListedPr[] {
   return prsUpdatedSince(JSON.parse(raw) as ListedPr[], since);
 }
 
+/** The start of every forge read: the beginning of the repository's history. */
+export const HISTORY_START = "1970-01-01T00:00:00.000Z";
+
 /** At most this many commits are recorded for one pull request; a larger one records none (unknown, never cut). */
 export const MAX_PR_COMMITS = 200;
 const str = (v: unknown) => (typeof v === "string" && v ? v : null);
@@ -88,7 +91,15 @@ export function prsUpdatedSince<T extends ListedPr>(all: T[], since: string, cap
   return all.filter((p) => { const u = utc(str(p.updatedAt)); return p.state === "MERGED" || (u !== null && u >= from); });
 }
 
-export function forgeFacts(repo: string, mirror: string, since: string, until: string, defaultBranch = "main", pullRequests: typeof ghPullRequests = ghPullRequests, maxTransitions = MAX_TRANSITIONS): ForgeFacts {
+/**
+ * `since` scopes the corpus (which sessions it holds), never the forge facts: the repository's history and its pull
+ * requests are read in full up to `until`, so a state at any cut is the same whatever the window's start. (Every
+ * per-window horizon tried, PR updatedAt, a walk from `since`, recovering what the window names, left some history
+ * before the start that changes a later cut: a plain cherry-pick restoring a revert, an open PR merged later.)
+ */
+export function forgeFacts(repo: string, mirror: string, corpusSince: string, until: string, defaultBranch = "main", pullRequests: typeof ghPullRequests = ghPullRequests, maxTransitions = MAX_TRANSITIONS): ForgeFacts {
+  requireUtc(corpusSince, "--since");
+  const since = HISTORY_START;
   const listed = pullRequests(repo, since);
   const sh = (cmd: string, ...args: string[]) => { try { return execFileSync("sh", ["-c", cmd, ...args], { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 }).trim(); } catch { return ""; } };
   // Git commands take full refs (a tag or path named like a branch is never ambiguous); names are stored short.
