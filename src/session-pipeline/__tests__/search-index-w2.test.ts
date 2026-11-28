@@ -67,10 +67,11 @@ test("W2 producer: a revocation committed after the read and before the first in
   expect(revoked).toBe(true);
   expect(ticked).toEqual({ batchItemFailures: [] }); // recorded incomplete, not a queue failure
   expect(inserts(r.fake.calls)).toBe(before); // published state: no row was written
-  // The next pass meets the revocation already at the read: terminal scope_revoked, propagated, nothing published.
-  const err = await indexSearchScope(SCOPE, r.search({ visibility: v, ch })).then(() => null, (e) => e);
-  expect(err).toMatchObject({ code: "scope_revoked", retryable: false });
+  // The next pass meets the revocation already at the read: the scope is withdrawn wholesale (terminal), nothing published.
+  const next = await indexSearchScope(SCOPE, r.search({ visibility: v, ch }));
+  expect(next).toMatchObject({ complete: false, reasons: ["scope_revoked"] });
   expect(inserts(r.fake.calls)).toBe(before);
+  expect(r.fake.dump()).toEqual([]);
   // Control: the same scope, visible, publishes on the next pass.
   revoked = false;
   const again = await indexSearchScope(SCOPE, r.search({ visibility: verdicts(() => "visible").v }));
@@ -136,4 +137,93 @@ test("W2 producer control: the same timing with no revocation persists every row
   const rows = r.fake.dump();
   expect(rows.length).toBeGreaterThan(1);
   expect(rows.length).toBe(inserts(r.fake.calls));
+});
+
+// ---- lander 8b1c4459803e / ddd5324e5c4c: lost acknowledgment, retry, same-run unrelated row ----
+
+/** An unrelated row of another session in the same index, seeded before the run: it must survive every withdrawal. */
+async function seedUnrelated(r: Awaited<ReturnType<typeof rig>>) {
+  const row = {
+    org_id: SCOPE.orgId, workspace_id: SCOPE.workspaceId, ts: "2030-01-02 00:00:00.000", session_id: "unrelated-session", source: SCOPE.harness, machine_id: "srv_unrelated",
+    kind: "session_event", event_id: "unrelated-event", type: "message", user_id: "user-unrelated", actor_name: "", actor_role: "", subagent_id: "", project_id: "",
+    task_title: "", task_ref: "", task_ref_id: "", tags: [], files_touched: [], tool_name: "", tool_status: "", delivery_record_id: "", content: "kept",
+    content_bytes: 4, ingested_at: "2030-01-02 00:00:00.000", fingerprint: "f".repeat(16), version: 1,
+  };
+  await r.fake.ch.insert("transcript_events", [row] as never);
+  return r.fake.dump();
+}
+
+test("W2 producer lost ack: batch 1 persists, its acknowledgment is lost, the erase commits; the retry withdraws the whole scope", async () => {
+  const r = await rig();
+  const unrelated = await seedUnrelated(r);
+  expect(unrelated).toHaveLength(1);
+  let revoked = false, lost = false;
+  const { v } = verdicts(() => (revoked ? "revoked" : "visible"));
+  const ch: ClickHouseClient = {
+    ...r.fake.ch,
+    insert: async (...args: Parameters<ClickHouseClient["insert"]>) => {
+      await r.fake.ch.insert(...args); // durable
+      if (!lost && String(args[0]).includes("transcript_events")) { lost = true; throw new Error("lost acknowledgment"); }
+    },
+  } as ClickHouseClient;
+  const first = await r.tick({ visibility: v, ch, limits: { insertBatch: 1 } });
+  expect(first.batchItemFailures.length).toBeGreaterThan(0); // the pass errored after a durable write
+  expect(r.fake.dump().length).toBeGreaterThan(unrelated.length); // a row of the scope is in the index now
+  revoked = true;
+  // The retry meets the revocation at the canonical read: the scope's rows go wholesale, the unrelated row stays.
+  const retry = await indexSearchScope(SCOPE, r.search({ visibility: v }));
+  expect(retry).toMatchObject({ complete: false, reasons: ["scope_revoked"] });
+  expect(r.fake.dump()).toEqual(unrelated);
+});
+
+test("W2 producer (1)/(2) with an unrelated row in the same run: only the revoked scope's rows are withdrawn", async () => {
+  for (const when of ["after_final_verdict", "after_batch_1"] as const) {
+    const r = await rig();
+    const unrelated = await seedUnrelated(r);
+    let scanned = false, revoked = false, eventInserts = 0;
+    const v: VisibilityVerdicts = async (keys) => {
+      const answer = revoked ? "revoked" : "visible";
+      if (when === "after_final_verdict" && scanned && !revoked) revoked = true;
+      return new Map(keys.map((k) => [k, answer]));
+    };
+    const ch: ClickHouseClient = {
+      ...r.fake.ch,
+      select: async (q, o) => { if (q.includes("FINAL")) scanned = true; return r.fake.ch.select(q, o as never); },
+      insert: async (...args: Parameters<ClickHouseClient["insert"]>) => {
+        await r.fake.ch.insert(...args);
+        if (String(args[0]).includes("transcript_events") && ++eventInserts === 1 && when === "after_batch_1") revoked = true;
+      },
+    } as ClickHouseClient;
+    expect(await r.tick({ visibility: v, ch, limits: { insertBatch: 1 } })).toEqual({ batchItemFailures: [] });
+    expect(revoked).toBe(true);
+    expect(r.fake.dump()).toEqual(unrelated);
+  }
+});
+
+test("W2 producer window (fence owner 86b04f6d3077, PINNED GAP): during the paused withdrawal the revoked rows are in the index view", async () => {
+  const r = await rig();
+  const unrelated = await seedUnrelated(r);
+  let revoked = false, eventInserts = 0;
+  let duringWithdrawal: string[] | null = null;
+  const { v } = verdicts(() => (revoked ? "revoked" : "visible"));
+  const ch: ClickHouseClient = {
+    ...r.fake.ch,
+    insert: async (...args: Parameters<ClickHouseClient["insert"]>) => {
+      await r.fake.ch.insert(...args);
+      if (String(args[0]).includes("transcript_events") && ++eventInserts === 1) revoked = true;
+    },
+    command: async (q: string, o?: { params?: Record<string, unknown> }) => {
+      // The withdrawal's delete, paused: sample what an index reader would see right now, then let it run.
+      if (q.startsWith("DELETE FROM") && revoked && duringWithdrawal === null) duringWithdrawal = r.fake.dump();
+      return r.fake.ch.command(q, o as never);
+    },
+  } as ClickHouseClient;
+  expect(await r.tick({ visibility: v, ch, limits: { insertBatch: 1 } })).toEqual({ batchItemFailures: [] });
+  // The gap: between the write and its withdrawal the revoked scope's row is in the index view (and the ordinary
+  // search route has no W2 verdict at read time). Closing it needs (a) invisible staged writes flipped by a guarded
+  // publish, (b) a serve-time verdict on the search routes, or (c) no search indexing for enrolled orgs.
+  expect(duringWithdrawal).not.toBeNull();
+  expect(duringWithdrawal!.length).toBe(unrelated.length + 1);
+  // After completion only the unrelated row remains.
+  expect(r.fake.dump()).toEqual(unrelated);
 });

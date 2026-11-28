@@ -744,8 +744,30 @@ async function indexSearchScopeBase(scope: SessionScope, deps: SearchIndexDeps, 
     if (deps.skipCurrent && (await alreadyCurrent(tx, scope, pointerSnapshot, keys.length, deps.outputFacts ? deps.ch : undefined)))
       return { manifests: keys.length, rows: 0, inserted: 0, deleted: 0, complete: true, skipped: true, reasons: [ALREADY_CURRENT] };
     const fromMs = prepared?.fromMs ?? await io.fromMs(at);
-    const s3 = prepared?.s3 ?? await measurePhase(deps.metrics, "sourceReadMs", () =>
-      readCanonicalScope(scope, siblingKeys, { ...deps, decompress: deps.decompress ?? defaultDecompress }, limits, version, pointerSnapshot.canonicalId));
+    // W2: a terminal revocation met at the read withdraws the WHOLE scope from the index (the erase branch's one
+    // predicate delete), not only this pass's rows: an earlier pass that crashed, or lost its upsert acknowledgment,
+    // after a durable write left rows no in-memory list remembers. Retryable refusals propagate (the queue retries).
+    const revokedScope = async () => {
+      // Recorded incomplete even when the erase fails (then the error propagates and the message retries): a scope is
+      // never left complete with revoked rows in the index.
+      try {
+        await io.erase(scope, pointerSnapshot.canonicalId);
+      } catch (error) {
+        await io.record(scope, 0, 0, false, at, pointerSnapshot.canonicalId).catch(() => {});
+        throw error;
+      }
+      await invalidateDirectoryEvents(tx, scope);
+      await io.record(scope, 0, 0, false, at, pointerSnapshot.canonicalId);
+      return { manifests: keys.length, rows: 0, inserted: 0, deleted: 0, complete: false, reasons: ["scope_revoked"] };
+    };
+    let s3: Awaited<ReturnType<typeof readCanonicalScope>>;
+    try {
+      s3 = prepared?.s3 ?? await measurePhase(deps.metrics, "sourceReadMs", () =>
+        readCanonicalScope(scope, siblingKeys, { ...deps, decompress: deps.decompress ?? defaultDecompress }, limits, version, pointerSnapshot.canonicalId));
+    } catch (error) {
+      if (deps.visibility && error instanceof PipelineError && error.code === "scope_revoked") return revokedScope();
+      throw error;
+    }
     // Output facts need the whole read, or the staged run's facts hooks (Postgres store only): with a
     // facts store and no staged run, a too-large scope stays incomplete (scope_too_large) as before.
     const stagedFacts = !!deps.outputFactsStore && !!deps.staged && !!deps.adapter;
@@ -836,9 +858,17 @@ async function indexSearchScopeBase(scope: SessionScope, deps: SearchIndexDeps, 
     };
     const writtenThisPass: typeof toInsert = [];
     const w2Withdraw = async (code: string) => {
+      // Revoked: the whole scope goes (rows of earlier crashed passes included). Otherwise only this pass's rows.
+      if (code === "scope_revoked") return revokedScope();
       const identities: ScopeIdentity[] = writtenThisPass.map((r) => ({ machineId: r.machine_id, sessionId: r.session_id, source: r.source, kind: r.kind,
         eventId: r.event_id, workspaceId: r.workspace_id, tsMs: tsMillis(`${r.ts.replace(" ", "T")}Z`), fingerprint: r.fingerprint }));
-      const removed = identities.length ? await io.remove(scope, identities) : 0;
+      let removed = 0;
+      try {
+        removed = identities.length ? await io.remove(scope, identities) : 0;
+      } catch (error) {
+        await io.record(scope, s3.revision, 0, false, at, pointerSnapshot.canonicalId).catch(() => {});
+        throw error;
+      }
       await invalidateDirectoryEvents(tx, scope);
       await io.record(scope, s3.revision, 0, false, at, pointerSnapshot.canonicalId);
       return { manifests: s3.manifests, rows: 0, inserted: 0, deleted: removed, complete: false, reasons: [code] };
