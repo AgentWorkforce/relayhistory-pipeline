@@ -23,20 +23,23 @@ export class Rarity {
   private readonly paths = new Map<string, number>();
   private n = 0;
   add(p: PrView): void {
-    for (const w of new Set([...tokens(p.title), ...tokens(p.body).slice(0, BODY_TOKENS)])) this.words.set(w, (this.words.get(w) ?? 0) + 1);
+    this.count([...tokens(p.title), ...tokens(p.body).slice(0, BODY_TOKENS)]);
     for (const f of filesOf(p)) this.paths.set(f, (this.paths.get(f) ?? 0) + 1);
     this.n++;
   }
+  /** A work request counts as one more document, so words common in requests (not in pull requests) weigh little. */
+  addText(text: string): void { this.count(tokens(text).slice(0, BODY_TOKENS)); this.n++; }
+  private count(words: string[]): void { for (const w of new Set(words)) this.words.set(w, (this.words.get(w) ?? 0) + 1); }
   word(w: string): number { return Math.log((this.n + 1) / ((this.words.get(w) ?? 0) + 1)) + 0.1; }
   path(f: string): number { return Math.log((this.n + 1) / ((this.paths.get(f) ?? 0) + 1)) + 0.1; }
 }
 
-function vector(words: string[], rarity: Rarity): Map<string, number> {
+export function vector(words: string[], rarity: Rarity): Map<string, number> {
   const counts = new Map<string, number>();
   for (const w of words) counts.set(w, (counts.get(w) ?? 0) + 1);
   return new Map([...counts].map(([w, c]) => [w, (1 + Math.log(c)) * rarity.word(w)]));
 }
-function cosine(x: Map<string, number>, y: Map<string, number>): number {
+export function cosine(x: Map<string, number>, y: Map<string, number>): number {
   let dot = 0, xx = 0, yy = 0;
   for (const [w, v] of x) { xx += v * v; dot += v * (y.get(w) ?? 0); }
   for (const v of y.values()) yy += v * v;

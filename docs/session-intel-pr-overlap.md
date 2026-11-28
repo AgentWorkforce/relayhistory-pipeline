@@ -27,3 +27,15 @@ Replayed over 5,824 past pull requests with dated text and commits, development 
 - 15 of the 40 labelled pull-request collisions were found.
 
 The two AI judges are one kind of model. The cutoffs were chosen on this data, so none of this is a held-out result; shadow mode exists to collect one. The replay saw files by commit date, and a live pass sees them as listed up to 30 minutes after opening. A live pass also learns rarity from the last 300 pull requests of each repository, not its whole history, so scores near the cutoff can differ. It can't see work before a pull request exists.
+
+## At the request (shadow, does not pass yet)
+
+`request.ts` checks a work request (a person's prompt or a lead agent's brief) the moment a session receives it, against pull requests still open in the repository. Words are weighted by rarity across earlier pull requests and requests. At 0.15 or more the best open pull request goes to the same kind of judge. Other sessions' recent requests are recorded as `peer` but never alarm. `cli.ts request` replays injected events (one JSON object a line, `kind` `pr` or `request`) and reads nothing from the network.
+
+Development replay (one repository, 4,117 sampled requests; the cutoff was chosen on this same data):
+
+- 2.8 alarms per 100 requests. Matching requests against other sessions' requests flagged about half of all requests, because a lead sends one brief to several agents, so that channel was turned off.
+- Of 16 known collisions whose request was recovered from a transcript, 5 pointed at the right earlier pull request, a median of about a quarter of an hour before the second one opened.
+- A blind AI judge, shown outcomes, found none of 40 sampled alarms to be a collision (0-9%). Most were requests to review, rebase, monitor or fix that very pull request without naming it. The as-of judge kept 6 of the 40, none real.
+
+So request-time matching on words alone does not separate a collision from work on the same pull request. It needs to know which pull requests the session is already working on before it can warn.
