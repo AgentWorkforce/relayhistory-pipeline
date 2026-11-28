@@ -304,3 +304,72 @@ Refusals the production check must give (to be shown as fixtures, next):
 
 Open: origin_id is client-declared, so two clients of one user that declare the same origin are one owner. That is by
 the writer's design (one live machine per (user, origin)), not a T139 gap.
+
+## Two-phase publication (draft for Pipeline review; design only, pending disposition)
+
+Goal: REFUSE a stale commit, not just repair it. Today (53c50402) a pointer can commit a displaced object and be repaired
+after COMMIT; between the two, the committed row names the displaced object. The S3 PUT cannot share the database lock, so
+no HEAD, before or after, closes that window on its own. A pending row alone moves the window rather than closing it:
+a PUT between the activation's HEAD and the activation's COMMIT reopens it. The window can only be closed by an
+ordering anchored in the DATABASE, which needs the writer's cooperation.
+
+### Visibility invariant
+
+An ACTIVE pointer row (sessions.session_index, which every reader uses: the read API liveness, the search snapshot, the
+reconcile legs) never names an object older than the newest write the WRITER has recorded for that key in the database.
+
+### Mechanism
+
+1. **Writer intents (the ingest writer, which owns every manifest PUT).** Before its CAS PUT of a manifest, the writer
+   inserts `manifest_write_intents(key, seq, state='in_flight', expires_at)` in its claim transaction (seq monotonic
+   per key). After the PUT succeeds, it records `state='done', etag, version`. A failed PUT gives `state='aborted'`.
+   One small row per manifest write, on the writer's own database path.
+2. **Pending publication.** The pointer stage writes its row to `session_index_pending` (same shape plus `intent_seq`),
+   never directly to session_index. Readers never read the pending table.
+3. **Activation.** In ONE transaction, under the same logical-session lock k (shared) plus `SELECT ... FOR SHARE` on the
+   key's latest intent row, upsert pending into session_index only if:
+   - no `in_flight` intent with `seq > pending.intent_seq` exists (an unexpired one), AND
+   - the pending `etag/version` equals the latest `done` intent's.
+   Otherwise the pending row stays, the delivery fails as retryable, and the next attempt re-reads.
+   Because the writer's intent is written BEFORE its PUT and the activation check holds a lock on that same intent row,
+   a PUT cannot land between the check and COMMIT without its intent already being visible to, or blocked by, the check.
+   This is the database ordering the S3 HEAD could not give.
+
+### What prevents a replacement between the last check and activation
+
+The writer's in-flight intent: a replacing writer must commit its intent row first. That commit either precedes the
+activation's FOR SHARE (the check sees it and refuses) or waits behind it (the activation commits first; the new write's
+own event then publishes the newer object through the normal path). No S3 HEAD is involved in the decision.
+
+### Reader and schema compatibility
+
+- Readers are unchanged: they keep reading session_index, which now only ever receives activated rows. No new reader
+  predicate.
+- New: `manifest_write_intents` (writer-owned), `session_index_pending` (pipeline-owned), and the activation function.
+  One migration slot; the writer change ships first (intents written, not yet enforced), then the activation.
+- Legacy writers that write no intents (relayhistory-api's live writer, until updated): keys with no intent rows fall
+  back to today's behaviour, post-commit verification and bounded repair. The invariant then holds only for
+  intent-writing writers, and that is stated as such.
+
+### Crash and retry (both queues)
+
+- **Pointer stage crash after writing pending, before activation:** pending persists. The redelivery (standard requeue or
+  FIFO redelivery of the same group head) or the reconcile leg re-runs activation. FIFO group ordering is unchanged; the
+  group head is not released until activation commits, or fails as retryable.
+- **Writer crash with an in_flight intent:** activation refuses until the intent expires (`expires_at`, for example 2
+  minutes). Expiry is resolved by a HEAD-driven reconcile of the intent (done if the object is present with a later
+  ETag, else aborted). That bounds the stall and never activates a displaced object.
+- **Duplicate deliveries:** activation is idempotent (same pending, same intent gives the same row).
+
+### Residual windows (explicit)
+
+1. Legacy writers without intents: today's post-commit repair window remains for their keys.
+2. Writer crash: a bounded STALL (no activation) until intent expiry, not a stale commit.
+3. Callers can be served the PREVIOUSLY ACTIVE object while a newer write's intent is in flight. That is staleness by up
+   to one write, never a displaced or deleted object.
+
+### Proof plan (offline, on approval)
+
+Real PG17 two-backend (writer intent vs activation, both orders, with observed waits); both queue paths ending at parsed
+authorized reads, including an independent read between activation's check and COMMIT; writer crash with intent expiry;
+the legacy-writer fallback; and Pipeline's six-probe matrix re-run expecting zero committed displaced rows.
