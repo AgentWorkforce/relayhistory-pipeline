@@ -228,4 +228,44 @@ describe.skipIf(!url)("ordinary enqueue across a real ingest_history_scope_insta
     await historyJob("claim");
     expect(await jobRow()).toMatchObject({ state: "running", leased: true });
   });
+
+  test("two organizations: one history discover pass enqueues both and wraps the cursor; successive history claims lease each org once (distinct leases); evidence stops at the lease", async () => {
+    await pool.query("DELETE FROM sessions.session_large_read_jobs");
+    await pool.query("UPDATE sessions.ingest_history_graph_scan SET after_identity=NULL");
+    const install = async (s: Awaited<ReturnType<typeof scope>>) => {
+      const built = await captureBuild(s);
+      const c = await pool.connect();
+      try { await asIngest(c, () => call(c, "ingest_history_scope_install", installArgs(built, s))); } finally { c.release(); }
+    };
+    const a = await scope(); await install(a);
+    const b = await scope(); await install(b);
+    const orgs = [a.identity.orgId, b.identity.orgId];
+    const ours = async () => (await pool.query(
+      "SELECT org_id, state, lease_nonce::text nonce, history_generation FROM sessions.session_large_read_jobs WHERE org_id=ANY($1) ORDER BY org_id", [orgs])).rows;
+    // One discover pass: this database holds fewer than 128 ready history scopes, so the scan completes its cycle
+    // and the cursor wraps (after_identity back to NULL).
+    const c = await pool.connect();
+    let found: any;
+    try { found = await asIngest(c, () => call(c, "session_history_large_job", { generation: gen, action: "discover" })); } finally { c.release(); }
+    expect(found).toMatchObject({ busy: false, cycleComplete: true });
+    expect((await pool.query("SELECT after_identity FROM sessions.ingest_history_graph_scan WHERE singleton")).rows[0].after_identity).toBeNull();
+    // Earlier tests' ready scopes were enqueued too; only the two organizations of this test are kept.
+    await pool.query("DELETE FROM sessions.session_large_read_jobs WHERE NOT (org_id=ANY($1))", [orgs]);
+    expect((await ours()).map((r) => [r.org_id, r.state])).toEqual(orgs.map((o) => [o, "queued"]));
+    // Successive history claims: each organization is leased once, with its own lease; a third claim finds nothing.
+    const claim = async () => {
+      const k = await pool.connect();
+      try { return await asIngest(k, () => call(k, "session_history_large_job", { generation: gen, action: "claim", leaseNonce: crypto.randomUUID() })); } finally { k.release(); }
+    };
+    const first = await claim();
+    const second = await claim();
+    expect(first).toBeTruthy(); expect(second).toBeTruthy();
+    expect(new Set([first.identity.orgId, second.identity.orgId])).toEqual(new Set(orgs));
+    expect(first.leaseNonce).not.toBe(second.leaseNonce);
+    const leased = await ours();
+    expect(leased.map((r) => r.state)).toEqual(["running", "running"]);
+    expect(new Set(leased.map((r) => r.nonce)).size).toBe(2);
+    expect(leased.every((r) => r.history_generation === gen)).toBe(true);
+    expect(await claim()).toBeNull();
+  });
 });
