@@ -803,3 +803,60 @@ Missing evidence keeps the claim pending.
 **Evidence route:** disposable conformance only, for both route (A) and route (B), including a delayed or failing
 rotation, a held snapshot, and a restore. No live operations. Retention, hold and KMS policy for the real backups are
 owner decisions (Khaliq), not design decisions.
+
+### 5.12 History review of d7f6e1a1 (5.1 to 5.8): conditional PASS for logical anti-resurrection; HOLD on enforcement and physical erasure for all four adapters
+**1. Installing the session-wide fence while per-key operations are running.**
+The fix is a single lock order, k (logical session, as in the existing T139 prototype) then kk (per key):
+- Every per-key operation takes k SHARED then kk: ALLOCATE, COMPLETE, ABORT, ACTIVATE, the compatibility COPY decision,
+  and TOMBSTONE.
+- After both grants, the operation re-reads `session_erasure_fences` in the same transaction.
+- Installing the fence takes k EXCLUSIVE, so it waits for every in-progress per-key transaction to commit or roll back.
+  Every later per-key transaction then waits for the fence commit and sees it on its re-read.
+- So no per-key operation can commit after the fence without having seen it.
+- The COPY itself is outside the database, so it is recorded as an issued operation (item 5) before it is sent.
+- kk is never taken without k, so there is no lock-order inversion.
+
+**2. Atomic tombstone visibility.**
+- The tombstone completion (5.2) and setting the pointer row's `deleted_at` in `session_index` commit in ONE transaction,
+  under k SHARED and kk.
+- Authoritative readers read either the intent authority or `session_index`, and both change in that commit, so no reader
+  can see a done tombstone with a live pointer, or the reverse.
+- Activation's check for a done tombstone above the write runs in that same snapshot under kk.
+
+**3. Digest framing and intent identity, the same on every adapter (no reliance on object metadata).**
+- The object body is a header followed by the payload. The header is `"T139" || u8 version=1 || intent_id (16 bytes) ||
+  key_seq (u64be) || payload_length (u64be)`.
+- `expected_sha256 = sha256(header || payload)` and `expected_length = 37 + payload_length`.
+- **Fresh PUT:** the writer computes both and pins them at ALLOCATE (5.1).
+- **Verify (after success, a retry or an ambiguous outcome):** GET, then parse the header and require all of: the version
+  is known, `intent_id` and `key_seq` equal the intent row, the total length equals `expected_length`, and the digest equals
+  `expected_sha256`.
+- **Retry:** the same intent sends the same framed bytes, and changed bytes need a new intent.
+- **Collision (`created:false`):** the same verification. A body naming a DIFFERENT `intent_id` at a key that embeds this
+  intent's id means the key was reused or corrupted: ABORT the intent and raise an alert, never complete or adopt.
+- Readers strip and check the header before use.
+
+**4. Terminal disposition for a fenced intent whose bytes are present after the drain.**
+- This adds a new absorbing state, `fenced`.
+- During draining, any non-terminal intent of a fenced session moves to `fenced` under k EXCLUSIVE, whether a GET finds
+  its bytes (verified or not) or not. It is never done, never activatable, and never adopted.
+- Its object key goes into the deletion set. If bytes appear after this, they are orphans caught by the verify phase.
+- `fenced` counts as terminal for the drain criterion.
+
+**5. Physical erasure: inventory of issued operations, and a drain and fence that hold across a restore.**
+- **Operation ledger:** `issued_op(op_id, intent_id, kind ∈ {put, copy, delete}, object_key, issued_at, deadline, outcome)`
+  is COMMITTED BEFORE the request is sent. No request leaves a process without a row. The compatibility COPY and every
+  sweep DELETE are included.
+- **Definitive drain:** every `issued_op` of the session has an outcome. Either it was verified committed (by GET and the
+  item 3 check, then deleted), or its `deadline` has passed and a fresh GET shows the object absent. An op with no outcome
+  blocks completion indefinitely; there is no time-based give-up.
+- **Across a restore:**
+  - The fence ledger, the erasure-job ledger and the issued-op ledger are stored outside the restorable set.
+  - A restored database stays CLOSED (5.7) until all three are replayed: the fences are reinstalled under k EXCLUSIVE,
+    restored non-terminal intents of fenced sessions become `fenced`, and restored issued ops without an outcome are
+    re-drained.
+  - The physical-erasure claim covers only adapters whose 5.8 conformance (create-only, GET, LIST and delete visibility)
+    has passed. It stays HOLD on all four adapters until then.
+
+**Exclusions kept:** those in 5.9 and 5.11. Crypto-erasure (5.10 and 5.11) is a separate review that is still pending
+evidence; this section concerns only physical and logical erasure.
