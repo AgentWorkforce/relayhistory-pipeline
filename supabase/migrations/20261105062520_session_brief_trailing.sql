@@ -155,7 +155,8 @@ $forget$;
 -- Etag provability: the upsert keeps the stored etag when the incoming one is NULL (20261025000300), so an UPDATE whose
 -- etag is unchanged cannot prove the new revision supplied one: it arms with a NULL etag (ordinary arming). ended is
 -- false on both paths: session_index carries no end marker, so end acceleration is NOT wired (recorded follow-up).
--- Due time (trigger.ts planArm; the SESSION_BRIEF_* defaults): a first brief (no brief yet) is due pending_since + 8 s,
+-- Due time (trigger.ts planArm at FIXED timing, trigger.ts SQL_PRODUCER_TIMING: the config refuses any other
+-- SESSION_BRIEF_MAX_DELAY / IDLE / MAX_WAIT_SECONDS, so producer and consumer never diverge): a first brief (no brief yet) is due pending_since + 8 s,
 -- never later than a due already promised; a refresh LEAST(now + 600 s, pending_since + 3600 s). Trailing state as
 -- store.ts armWakeup with SESSION_BRIEF_TRAILING on.
 CREATE FUNCTION sessions.session_brief_arm_on_index() RETURNS trigger
