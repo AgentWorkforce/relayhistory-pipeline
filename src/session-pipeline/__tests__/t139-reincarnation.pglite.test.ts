@@ -248,12 +248,10 @@ describe("T139 standard path: parsed authorized reads", () => {
     expect(result).toEqual({ batchItemFailures: [] });
     const committed = (await t.r.pg.query<{ revision: string }>("SELECT revision::text FROM sessions.session_index")).rows;
     const beforeRepair = { two: await t.read("markertwo"), three: await t.read("markerthree") };
-    console.error("T139_RESIDUAL", JSON.stringify({ committed, beforeRepair, pointer: named(lines, "pointer indexed").map((l) => l.outcome) }));
-    // The pointer committed revision 2 (the HEAD saw it): the residual window is real at the pointer row. The search
-    // pass then read the LIVE object (revision 3) against a revision-2 pointer: sources mismatch, the pass is incomplete,
-    // and the read API refuses to serve the scope (501) until repair. No stale marker is served in the window.
-    expect(committed).toEqual([{ revision: "2" }]);
-    expect(beforeRepair).toEqual({ two: { status: 501, ids: [] }, three: { status: 501, ids: [] } });
+    // CLOSED by post-commit verification: the delivery re-HEADed after COMMIT, saw revision 3 and re-ran the pointer step.
+    expect(named(lines, "pointer displaced after commit, repairing")).toHaveLength(1);
+    expect(committed).toEqual([{ revision: "3" }]);
+    expect(beforeRepair).toEqual({ two: { status: 200, ids: [] }, three: { status: 200, ids: ["markerthree"] } });
     // Repair: revision 3's own event.
     await t.run([t.put(key, await t.etag(key))]);
     expect((await t.r.pg.query<{ revision: string }>("SELECT revision::text FROM sessions.session_index")).rows).toEqual([{ revision: "3" }]);
