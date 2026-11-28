@@ -282,7 +282,9 @@ export function forgeFacts(repo: string, mirror: string, corpusSince: string, un
   // before T, so a landing, revert and re-landing replay as shipped, regressed, shipped.
   for (const c of commits) {
     const pid = patchOf.get(c.sha);
-    const copies = (pid ? copiesOf.get(pid) : undefined) ?? (c.onDefaultBranch ? [{ sha: c.sha, at: c.defaultAt ?? c.at, ...(seqOf.has(c.sha) ? { seq: seqOf.get(c.sha)! } : {}) }] : []);
+    // Only copies that reached the default branch once this commit existed are its history (itself included): an
+    // older copy of the same patch, and any revert of it, happened before this commit and is not its landing.
+    const copies = ((pid ? copiesOf.get(pid) : undefined) ?? (c.onDefaultBranch ? [{ sha: c.sha, at: c.defaultAt ?? c.at, ...(seqOf.has(c.sha) ? { seq: seqOf.get(c.sha)! } : {}) }] : [])).filter((x) => x.sha === c.sha || x.at >= c.at);
     if (!c.onDefaultBranch && copies.length) {
       c.onDefaultBranch = true;
       c.defaultAt = copies[0]!.at;

@@ -1351,24 +1351,36 @@ describe("pull request linking", () => {
       git(["revert", "--no-edit", P], "2026-09-03T00:00:00Z"); // and reverts it Sep 3
       git(["switch", "-q", "-c", "fix/retry"], "2026-11-05T00:00:00Z");
       git(["cherry-pick", P], "2026-11-05T00:00:00Z"); // an unmerged branch cherry-picks the same patch Nov 5
+      const C = git(["rev-parse", "HEAD"], "2026-11-05T00:00:00Z");
       git(["switch", "-q", "main"], "2026-11-05T00:00:00Z");
       // Positive control: main itself restores the patch Nov 7, after the branch's work existed.
       if (restoreOnMain) git(["cherry-pick", P], "2026-11-07T00:00:00Z");
-      return repo;
+      return { repo, C };
     };
     const ask = { id: "q-t", text: "retry", quotes: [], at: T("05T00:10:00"), session: { source: "claude" as const, sessionId: "t" }, outcomeId: null, evidence: [] };
     // A November worker with only the branch name.
     const onT = sess({ sessionId: "t", startedAt: T("05T00:00:00"), endedAt: T("05T01:00:00"), asked: [ask], keys: keys({ branches: ["fix/retry"] }) });
     const feature = (f: ForgeFacts, cut: string) => { const out = buildFeatures([onT], { asOf: cut, forge: f }); expect(out).toHaveLength(1); return out[0]!; };
     const stale = build("prlink-old-patch", false), restored = build("prlink-old-patch-restored", true);
+    // The same worker also linked by the SHA it actually cherry-picked Nov 5 (each history has its own).
+    const withSha = (C: string) => sess({ ...onT, built: [{ id: "c", kind: "commit", what: "commit", ref: C.slice(0, 9), at: T("05T00:00:00"), session: { source: "claude", sessionId: "t" }, outcomeId: null, evidence: [] }] });
+    const featureOf = (s: SessionFacts, f: ForgeFacts, cut: string) => { const out = buildFeatures([s], { asOf: cut, forge: f }); expect(out).toHaveLength(1); return out[0]!; };
     for (const since of ["2026-09-01T00:00:00Z", "2026-11-01T00:00:00Z"]) {
-      const f = forgeFacts("example/widgets", stale, since, "2026-11-30T00:00:00Z", "main", () => []);
+      const f = forgeFacts("example/widgets", stale.repo, since, "2026-11-30T00:00:00Z", "main", () => []);
+      // The off-main commit inherits no landing or revert from before it existed.
+      const own = f.commits.find((c) => c.sha === stale.C)!;
+      expect(own.onDefaultBranch).toBe(false);
+      expect(own.transitions ?? []).toEqual([]);
+      expect(featureOf(withSha(stale.C), f, T("06T00:00:00")).state).toBe("in_progress");
+      expect(featureOf(withSha(stale.C), f, T("08T00:00:00")).state).toBe("in_progress");
       // The branch has no effective landing (main still lacks the file), and its worker gets no landing credit.
       expect(f.branches?.find((b) => b.name === "fix/retry")).toMatchObject({ landed: false, landedAt: null, tipAt: T("05T00:00:00") });
       expect(feature(f, T("06T00:00:00")).state).toBe("in_progress");
       expect(feature(f, T("08T00:00:00")).state).toBe("in_progress");
       // The genuine main restoration lands it Nov 7, at the same cuts and for both starts.
-      const g = forgeFacts("example/widgets", restored, since, "2026-11-30T00:00:00Z", "main", () => []);
+      const g = forgeFacts("example/widgets", restored.repo, since, "2026-11-30T00:00:00Z", "main", () => []);
+      expect(featureOf(withSha(restored.C), g, T("06T00:00:00")).state).toBe("in_progress");
+      expect(featureOf(withSha(restored.C), g, T("08T00:00:00"))).toMatchObject({ state: "shipped", stateBasis: "forge" });
       expect(g.branches?.find((b) => b.name === "fix/retry")).toMatchObject({ landed: true, landedAt: T("07T00:00:00") });
       expect(feature(g, T("06T00:00:00")).state).toBe("in_progress");
       expect(feature(g, T("08T00:00:00"))).toMatchObject({ state: "shipped", stateBasis: "forge" });
