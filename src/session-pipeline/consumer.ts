@@ -445,6 +445,12 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
           reason: result.reasons.join(",") || undefined,
           // Only on a read pass refused for acceptance (search-index.ts SearchIndexResult.contenderSeats).
           contender_seats: result.contenderSeats,
+          // SEARCH_INDEX_ACCEPTANCE_WATERMARK_ENABLED: the refusal was held across a new revision; chunks its probe read.
+          ...(result.acceptanceHold ? { acceptance_hold: "watermark", delta_chunks: result.acceptanceHold.deltaChunks } : {}),
+          // ...or a same-pointer skip, and whether its stamp carried a watermark (plain: the acceptance skip's own stamp).
+          ...(result.acceptanceStamp ? { acceptance_stamp: result.acceptanceStamp } : {}),
+          // ...or this full read wrote a stamp that carries a watermark, and what it covers.
+          ...(result.watermarkWritten ? { watermark_written: true, watermark_revision: result.watermarkWritten.revision, watermark_epoch: Number(result.watermarkWritten.epoch) } : {}),
           ...phaseFields(),
           duration_ms: Date.now() - started,
           ...lag,

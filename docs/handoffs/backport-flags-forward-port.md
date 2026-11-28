@@ -92,6 +92,167 @@ line, `search index acceptance stamp not written`, and its result is unchanged.
 
 Unset the flag, or set it to `false`. Leftover stamps are then inert.
 
+## SEARCH_INDEX_ACCEPTANCE_WATERMARK_ENABLED
+
+Not a backport flag: it is new here, and it extends the acceptance skip above. Default off.
+
+### Grammar
+
+| Value | Result |
+| --- | --- |
+| unset, `""`, `false` | Off. The acceptance skip runs exactly as described above. |
+| `true` | On. Needs `SEARCH_INDEX_SKIP_ACCEPTANCE_MISSING_ENABLED=true`. |
+| anything else | Init fails and names the variable. |
+
+### Why
+
+The acceptance skip matches only an unchanged pointer set. A live session gets a new manifest revision with
+every upload, so each revision of a session that is still refused for acceptance reads the whole scope again,
+only to refuse again.
+
+### What it does
+
+A stamped full read also stores a watermark in the stamp (`w`). It holds hashes and counts only:
+
+- the record ids of the refused groups, hashed (at most 32). Each one is proved by the fold itself: the
+  records carrying that id, alone, make `normalizeRelayhistoryRecords` refuse;
+- for every live sibling manifest (its key hashed): how many chunks were read, the manifest's content chain
+  over them, and the chain over all but the last;
+- a digest of the settings (salt, scope, canonical id, window, limits, stream budgets, reader ruleset);
+- the time of the full read.
+
+A later pass whose pointer set differs runs a probe before its transaction, with no lock held. The probe
+reads the stamp, the live pointer rows (one short read-only transaction), the stored window, each sibling
+manifest, and only the chunks added since the watermark. The refusal is held when all of these are true:
+
+1. The sibling manifest set is the watermark's.
+2. Every manifest was read as its pointer row lists it (revision, content sha256, etag) and is scrubbed.
+3. Every chunk the refused read covered is still listed unchanged: the content chain over the first `n`
+   chunks is the stored one. If only the last of them changed (a writer that re-cuts its tail chunk), the
+   read starts at that chunk instead.
+4. The scope is still within the whole-read bounds, and the added chunks are within the probe's bounds
+   (64 chunks, 32 MiB).
+5. At least one refused record id has no record in the added chunks, in any sibling manifest, from any origin.
+6. Less than `SKIP_STATE_MAX_AGE_MS` (six hours) has passed since the full read. A hold never moves that
+   time, so a scope that stays refused is still read in full every six hours.
+
+The locked pass then runs every branch it always runs first (canonical mismatch, alias still live, erase,
+skip-current, over-bound). It returns the held outcome only if the pointer rows, the epoch and the canonical
+id it reads under the locks are exactly the probe's. This check uses SQL facts only. The result is the
+acceptance skip's (`complete: false`, `skippedBeforeRead`, reasons `relayhistory_acceptance_missing,
+skipped_before_read`) plus `acceptanceHold`; the log line carries `acceptance_hold: "watermark"` and
+`delta_chunks`. After the transaction commits, the stamp is advanced to the new pointer set, written at the
+probe's time. A repeat at that revision is then the plain skip, and the next revision's probe reads only what
+was added after it.
+
+Anything else runs the normal pass: no watermark, an error of any kind, or any condition above not met. An
+error never licenses a skip or a hold (see the next section for the same-pointer case).
+
+### A manifest replaced under an unmoved pointer row
+
+The pointer upsert takes only a higher revision. A manifest whose content is replaced at the same revision
+leaves its pointer row as it was, so the pointer set, and with it the stamp's digest, still match.
+
+- **The acceptance skip alone (unchanged, and what the backport does):** it returns before any manifest read.
+  The new content is not indexed until a pointer row moves or the stamp is six hours old. This is the
+  "writers must raise the revision" condition above. It is a known gap of that flag.
+- **With the watermark flag on:** when the digest matches a stamp that carries a watermark, the probe first
+  reads each sibling manifest (no chunk) and compares its chunk count and content chain with the stamped ones.
+  Only when every manifest is read and matches does the probe hand the locked pass a `verified` token that
+  names that exact stamp row (its value and its time). The locked pass repeats a watermark stamp's outcome
+  only with a token for the stamp row it reads itself. In every other case it reads in full: a manifest
+  differs, a manifest read fails or throws, the stamp read fails in the probe, the probe does not run to the
+  end, or the stamp row changed in between. This is fail closed. "Carries a watermark" means the stamp has
+  a `w` field at all. A `w` this code cannot read (another watermark version, written by newer code during a
+  rollout, or a damaged value) is never verified, so that pass reads in full too. Only a stamp with no `w`
+  field (written before the flag, a catalog-key refusal, or more than 64 siblings) keeps the acceptance
+  skip's behaviour.
+
+The test "a manifest replaced with accepted content at the SAME revision, pointer rows unmoved" runs the three
+configurations from the same state and compares each index with a fresh evaluation.
+
+### Why a hold is correct
+
+The pass indexes nothing while the cross-origin fold refuses one record id group, and a group is built only
+from the scope's records that carry its record id. The scope's records are the chunks of its live sibling
+manifests. Conditions 1, 3 and 5 together mean the group's input is identical, so the fold refuses again.
+
+A seat (`accepted_seq`), an acceptance repair, a new revision, a tombstone and a new contender can each
+change a group only as a record with that record id. Such a record is either in an added chunk (condition 5
+ends the hold) or it replaced an earlier chunk (condition 3 fails) or it came with a new manifest (condition 1
+fails). This does not depend on how any writer publishes: no writer path is assumed.
+
+### Locks
+
+The probe's object and ClickHouse reads run before the search transaction. The stamp write runs after it
+commits. The transaction itself gains no read: one in-memory digest comparison. The acceptance skip's own
+stamp and window reads stay where they were.
+
+### Costs with the flag on
+
+- Every pass: one more stamp read, outside the lock. When the stamp carries a watermark: one short read-only
+  transaction and one window read as well.
+- A pass the plain skip takes (same pointer set): one manifest read per sibling as well, no chunk.
+- A held pass: one manifest read per sibling, the added chunks, one stamp insert.
+- A probe that does not hold costs what it read, and the normal pass follows.
+
+### Known limits
+
+- A refusal that comes only from the catalog-key fold has no record id group and is stamped without a
+  watermark.
+- A scope with more than 64 sibling manifests is stamped without a watermark.
+- When every kept record id is touched by the added chunks (for example the contended record is rewritten
+  on every upload), the pass reads in full each time, as without the flag.
+- Stamp writes are ordered by time. A stamp advanced after the lock is released is written at the probe's
+  time, so a pass that ran in between stays the latest row unless the two runtimes' clocks disagree by more
+  than the gap. A stale stamp cannot cause a wrong skip or hold: both re-check the current pointer rows and
+  manifest content. It is hashes and counts only.
+
+### Rollout: stamps written before the flag
+
+A stamp written before the flag was on has no watermark. Turning the flag on does not read anything by itself.
+
+- While such a session's pointer set is unchanged, its deliveries keep taking the acceptance skip on the plain
+  stamp. Nothing is read, no watermark is written, and the manifest check above does not apply.
+- It gets a watermark on its next eligible delivery after a pointer change or after the plain stamp expires: that
+  pass reads in full, and writes a watermark if it ends with the acceptance refusal alone, read as listed, with
+  a record id group. Holds can start from the revision after that.
+- Six hours bounds how long a stamp is valid. Expiry does not schedule a read: a session that gets no delivery
+  is never converted, and costs nothing.
+
+To measure uptake, count these separately on the `search index reconciled` line:
+
+| What | How it logs |
+| --- | --- |
+| Full-read refusal | `reason: relayhistory_acceptance_missing`, no `skipped_before_read` |
+| Watermark written (the session can hold from now on) | on that full-read line: `watermark_written: true`, with `watermark_revision` and `watermark_epoch` |
+| Same-pointer skip | reason ends `skipped_before_read`, with `acceptance_stamp: plain` or `acceptance_stamp: watermark` |
+| Hold across a new revision | `acceptance_hold: watermark`, with `delta_chunks` |
+
+`watermark_written` is logged only when the stamp row was actually inserted and carries a watermark: not on a
+failed write, and not for a refusal with no record id group or a scope with more than 64 sibling manifests.
+It counts successful writes, not sessions. One scope can write more than once: after a hold ends, after the
+six-hour bound, or whenever its probe does not hold. `watermark_revision` is the highest manifest revision the
+read covered; `watermark_epoch` is the directory epoch it ran at.
+
+Report uptake over a stated window as two separate figures:
+
+- **Observed uptake:** distinct scopes (`org_id`, `workspace_id`, `harness`, `session_id`) with a verified
+  watermark skip (`acceptance_stamp: watermark`) or a hold (`acceptance_hold: watermark`), divided by all
+  distinct scopes observed in the same window.
+- **Scopes writing a watermark:** distinct scopes with `watermark_written: true` in that window. This includes
+  scopes that wrote one and then went quiet, which the first figure cannot see.
+
+`acceptance_stamp` is logged only with the watermark flag on. `watermark` means this pass verified every sibling
+manifest against the exact stamp row it skipped on. It is set from that verification, never from the stamp's
+stored format. A watermark stamp that could not be verified does not skip, so it logs as a full read. `plain`
+means the stamp has no `w` field at all; a stamp whose `w` this code cannot read is never logged as `plain`.
+
+### Rollback
+
+Unset the flag, or set it to `false`. The acceptance skip ignores the `w` field, so stamps written with the
+flag on keep working as plain stamps.
+
 ## SEARCH_INDEX_SKIP_OVER_BOUND_ENABLED
 
 The backport commits are 14e9c00a and 95776f5b.
