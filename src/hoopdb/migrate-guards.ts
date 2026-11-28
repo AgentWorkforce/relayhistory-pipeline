@@ -2287,6 +2287,59 @@ function normalizeGrantTarget(raw: string): string | null {
 }
 
 /**
+ * SQL text with the CONTENT of every string literal ('...', E'...'), dollar-quoted string ($tag$...$tag$), quoted
+ * identifier ("...") and comment (line comments and nested block comments) replaced by spaces. Literal and identifier delimiters are kept,
+ * comments vanish. Offsets are unchanged. So a CREATE FUNCTION head written inside a literal or a function body is
+ * not a declaration, and a quote inside a declaration's argument list is still visible to the ambiguity refusal.
+ */
+export function maskSqlLiterals(sql: string): string {
+  const out: string[] = [];
+  const n = sql.length;
+  const ident = (c: string | undefined) => c !== undefined && /[A-Za-z0-9_]/u.test(c);
+  const blank = (from: number, to: number) => { for (let k = from; k < to; k++) out.push(sql[k] === "\n" ? "\n" : " "); };
+  let i = 0;
+  while (i < n) {
+    const c = sql[i]!, d = sql[i + 1];
+    if (c === "-" && d === "-") { const e = sql.indexOf("\n", i); const end = e < 0 ? n : e; blank(i, end); i = end; continue; }
+    if (c === "/" && d === "*") {
+      let depth = 0, j = i;
+      while (j < n) {
+        if (sql[j] === "/" && sql[j + 1] === "*") { depth++; j += 2; continue; }
+        if (sql[j] === "*" && sql[j + 1] === "/") { depth--; j += 2; if (depth === 0) break; continue; }
+        j++;
+      }
+      blank(i, j); i = j; continue;
+    }
+    if (c === "'") {
+      // E'...' (a single E/e prefix that is not part of an identifier) takes backslash escapes.
+      const escapes = (sql[i - 1] === "E" || sql[i - 1] === "e") && !ident(sql[i - 2]);
+      let j = i + 1;
+      while (j < n) {
+        if (escapes && sql[j] === "\\") { j += 2; continue; }
+        if (sql[j] === "'") { if (sql[j + 1] === "'") { j += 2; continue; } break; }
+        j++;
+      }
+      out.push("'"); blank(i + 1, Math.min(j, n)); if (j < n) out.push("'"); i = j + 1; continue;
+    }
+    if (c === '"') {
+      let j = i + 1;
+      while (j < n) { if (sql[j] === '"') { if (sql[j + 1] === '"') { j += 2; continue; } break; } j++; }
+      out.push('"'); blank(i + 1, Math.min(j, n)); if (j < n) out.push('"'); i = j + 1; continue;
+    }
+    if (c === "$" && !ident(sql[i - 1])) {
+      const tag = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/u.exec(sql.slice(i));
+      if (tag) {
+        const close = sql.indexOf(tag[0], i + tag[0].length);
+        const end = close < 0 ? n : close + tag[0].length;
+        out.push("$"); blank(i + 1, end - (close < 0 ? 0 : 1)); if (close >= 0) out.push("$"); i = end; continue;
+      }
+    }
+    out.push(c); i++;
+  }
+  return out.join("");
+}
+
+/**
  * The manifest keys ("sessions.fn(type,...)") of the sessions functions the given SQL
  * creates with a literal `CREATE [OR REPLACE] FUNCTION sessions.fn(args)`. Argument
  * lists are matched with balanced parentheses and normalized like pendingExecuteGrants
@@ -2302,10 +2355,9 @@ export function createdSessionsFunctions(sql: readonly string[]): Set<string> {
   const created = new Set<string>();
   const head = /\bcreate\s+(?:or\s+replace\s+)?function\s+("?[a-z_][a-z0-9_]*"?\s*\.\s*"?[a-z_][a-z0-9_]*"?)\s*\(/g;
   for (const text0 of sql) {
-    const text = text0
-      .replace(/\/\*[\s\S]*?\*\//g, " ")
-      .replace(/--[^\n]*/g, " ")
-      .toLowerCase();
+    // Lexical context: only a head outside every literal, dollar-quoted body, quoted identifier and comment is a
+    // declaration (a CREATE written inside SQL data creates nothing).
+    const text = maskSqlLiterals(text0).toLowerCase();
     for (const m of text.matchAll(head)) {
       const open = m.index! + m[0].length;
       let depth = 1;
@@ -2340,6 +2392,8 @@ export function pendingExecuteGrants(pendingSql: readonly string[]): Set<string>
   const grants = new Set<string>();
   const statement = /\bgrant\s+execute\s+on\s+function\s+([^;]+?)\s+to\s+([^;]+?)\s*;/g;
   for (const sql of pendingSql) {
+    // Not lexically masked, unlike createdSessionsFunctions: migrations issue real grants from dynamic EXECUTE strings
+    // inside DO blocks, and those must stay credited. The quote refusal below keeps any quoted target uncredited.
     const text = sql
       .replace(/\/\*[\s\S]*?\*\//g, " ")
       .replace(/--[^\n]*/g, " ")

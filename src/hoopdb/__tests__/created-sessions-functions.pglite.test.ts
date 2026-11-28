@@ -113,6 +113,43 @@ describe("createdSessionsFunctions, catalogue-backed", () => {
     }
   });
 
+  test("a CREATE head inside SQL data (a literal, a function body, a comment) creates nothing and is never credited", async () => {
+    const db = new PGlite();
+    open.push(db);
+    await db.exec("CREATE SCHEMA sessions");
+    // hard-delete-owner (629a97900cac, route B): DEFAULT stripping turned a literal's CREATE into a real-looking key.
+    const sqls = [
+      "CREATE FUNCTION sessions.literal_container() RETURNS text LANGUAGE sql AS $body$ SELECT 'CREATE FUNCTION sessions.phantom(p text DEFAULT NULL) RETURNS void' $body$;",
+      "CREATE FUNCTION sessions.body_container() RETURNS void LANGUAGE plpgsql AS $b$ BEGIN PERFORM 1; END $b$; -- CREATE FUNCTION sessions.phantom2(p text) RETURNS void",
+      "/* CREATE FUNCTION sessions.phantom3(p text) */ CREATE FUNCTION sessions.after_comment(p text) RETURNS void LANGUAGE sql AS 'SELECT';",
+      "CREATE FUNCTION sessions.e_literal() RETURNS text LANGUAGE sql AS $q$ SELECT E'it\\'s CREATE FUNCTION sessions.phantom4(p text) RETURNS void' $q$;",
+    ];
+    for (const sql of sqls) {
+      const before = await catalogue(db);
+      await db.exec(sql);
+      const created = [...(await catalogue(db))].filter((k) => !before.has(k));
+      // Exactly what PostgreSQL created, nothing more: no phantom key, even one that would be well formed.
+      expect([sql.slice(0, 60), [...createdSessionsFunctions([sql])].sort()]).toEqual([sql.slice(0, 60), created.sort()]);
+    }
+    for (const p of ["phantom", "phantom2", "phantom3", "phantom4"]) expect((await catalogue(db)).has(`sessions.${p}(text)`)).toBe(false);
+  });
+
+  test("GRANT route A: a quoted parameter name holding '=' credits its own key or nothing, never the other overload", async () => {
+    const db = new PGlite();
+    open.push(db);
+    await db.exec(`CREATE SCHEMA sessions; CREATE ROLE receiver;
+      CREATE FUNCTION sessions.h(a text) RETURNS void LANGUAGE sql AS 'SELECT';
+      CREATE FUNCTION sessions.h("text=label" integer) RETURNS void LANGUAGE sql AS 'SELECT';`);
+    const grant = 'GRANT EXECUTE ON FUNCTION sessions.h("text=label" integer) TO receiver;';
+    await db.exec(grant);
+    const granted = (await db.query<{ f: string }>(`SELECT p.oid::regprocedure::text f FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+      WHERE n.nspname='sessions' AND EXISTS(SELECT 1 FROM aclexplode(p.proacl) x WHERE x.grantee='receiver'::regrole)`)).rows.map((r) => r.f);
+    expect(granted).toEqual(["sessions.h(integer)"]);
+    const all = await catalogue(db);
+    for (const g of pendingExecuteGrants([grant])) { const k = g.slice(0, g.lastIndexOf(" ")); expect([k, k === granted[0] || !all.has(k)]).toEqual([k, true]); }
+    expect([...pendingExecuteGrants([grant])].some((g) => g.startsWith("sessions.h(text) "))).toBe(false);
+  });
+
   test("the defaults without quotes are credited exactly (the case the DEFAULT strip exists for)", async () => {
     const db = new PGlite();
     open.push(db);

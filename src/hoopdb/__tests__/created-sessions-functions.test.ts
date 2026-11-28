@@ -6,7 +6,7 @@
  * safe direction. The catalogue-backed negatives are in created-sessions-functions.pglite.test.ts.
  */
 import { describe, expect, test } from "bun:test";
-import { createdSessionsFunctions } from "../migrate-guards.ts";
+import { createdSessionsFunctions, maskSqlLiterals } from "../migrate-guards.ts";
 
 describe("createdSessionsFunctions", () => {
   test("a parameter DEFAULT (keyword or =) is dropped from the key; the types are kept", () => {
@@ -30,5 +30,12 @@ describe("createdSessionsFunctions", () => {
   test("the 062360 reader is credited under its catalogue key", () => {
     const sql = "CREATE OR REPLACE FUNCTION sessions.session_erasure_replay_read(org text,workspace text,source text,fence_session text,\n  after_cursor jsonb DEFAULT NULL,page_size integer DEFAULT 512) RETURNS jsonb";
     expect(createdSessionsFunctions([sql]).has("sessions.session_erasure_replay_read(text,text,text,text,jsonb,integer)")).toBe(true);
+  });
+
+  test("maskSqlLiterals blanks literal, dollar-quoted, quoted-identifier and comment content, keeps delimiters and offsets", () => {
+    const sql = "a 'x''y' E'q\\'z' \"id\"\"x\" $t$ in $$ $t$ -- c\n /* a /* b */ c */ $1 end";
+    const m = maskSqlLiterals(sql);
+    expect(m.length).toBe(sql.length);
+    expect(m).toBe("a '    ' E'    ' \"     \" $           $     \n                   $1 end");
   });
 });
