@@ -10,14 +10,19 @@
  * EXCLUSIVE with the publish snapshot recorded. Revocation is any erasure-history row committed after that snapshot
  * (org-scoped while 062340 records no session: option (i), fail closed).
  *
- * The reader serves a chunk only when its effect is `visible`, checked before and after the IO, or when the chunk is
- * in the enrollment baseline (design 2a). Anything else makes the session `incomplete`: never a subset fold.
- * Direct committed batches under the bridge stamp (design 2c) are not covered here.
+ * The reader serves a chunk only when its effect is `visible`, checked before and after the IO. Anything else, including
+ * an enrollment-baseline chunk (design 2a: no revocation coverage yet), makes the session `incomplete`: never a subset
+ * fold. Direct committed batches under the bridge stamp (design 2c) are not covered here. This gate is in addition to
+ * the existing operator-fence and tombstone checks of every serving path, never instead of them.
  */
 import { createHash } from "node:crypto";
 import { chunkKeys, isObjectStoreError, objectKey, parseManifest, readAll, type ObjectStore } from "../shared/vendor.ts";
 import { layoutComponent } from "../shared/layout-component.ts";
 import { CanonicalReadError, type CanonicalLine, type CanonicalSessionRef } from "./drain-materialization.ts";
+import { DRAINED_SUFFIX, parseStagedKey, readLiveStaged, type SettledEffect } from "./buffered-drain.ts";
+import { s3LedgerObjects } from "./ledger-s3.ts";
+import type { LedgerTenant } from "./ledger.ts";
+import { liveMachineId } from "./writer.ts";
 
 export type PublishAnswer = "visible" | "refused_erased" | "refused_released" | "refused_token" | "refused_generation";
 export type Verdict = "visible" | "revoked" | "absent";
@@ -26,8 +31,11 @@ export type Verdict = "visible" | "revoked" | "absent";
 export interface Effect { org: string; kind: "drain" | "direct"; chunkKey: string; sessionKey: string }
 
 export interface CutoverVisibility {
-  /** The EXCLUSIVE-key publish, one effect. Idempotent: a published effect answers `visible` again. */
-  publish(e: Effect): Promise<PublishAnswer>;
+  /**
+   * The EXCLUSIVE-key publish, one effect. Idempotent: a published effect answers `visible` again. `bound` overrides
+   * the configured export snapshot (the reconciler publishes with a fresh one).
+   */
+  publish(e: Effect, opts?: { bound?: string }): Promise<PublishAnswer>;
   /** Batched verdict for one read scope, keyed by chunk key. */
   verdict(org: string, effects: { kind: "drain" | "direct"; chunkKey: string; sessionKey: string }[]): Promise<Map<string, Verdict>>;
 }
@@ -49,10 +57,10 @@ export function sqlCutoverVisibility(sql: VisibilitySql, opts: { schema: string;
   if (!SCHEMA.test(opts.schema)) throw new Error("cutover_visibility_schema_invalid");
   const s = opts.schema;
   return {
-    async publish(e) {
+    async publish(e, o) {
       await sql.query("BEGIN ISOLATION LEVEL READ COMMITTED");
       try {
-        const r = String((await sql.query(`SELECT ${s}.publish($1, $2, $3, $4, $5::pg_snapshot) AS r`, [e.org, e.kind, e.chunkKey, e.sessionKey, opts.bound])).rows[0]?.r);
+        const r = String((await sql.query(`SELECT ${s}.publish($1, $2, $3, $4, $5::pg_snapshot) AS r`, [e.org, e.kind, e.chunkKey, e.sessionKey, o?.bound ?? opts.bound])).rows[0]?.r);
         await sql.query("COMMIT");
         if (!PUBLISH_ANSWERS.has(r)) throw new Error("cutover_visibility_answer_invalid");
         return r as PublishAnswer;
@@ -84,7 +92,7 @@ export async function readVisibleCanonicalSession(
   ref: CanonicalSessionRef,
   decompress: (bytes: Uint8Array) => Uint8Array,
   vis: CutoverVisibility,
-  opts: { sessionKey: string; baseline?: ReadonlySet<string> },
+  opts: { sessionKey: string },
 ): Promise<GatedRead> {
   const prefix = `${ref.keyRoot}/${ref.orgId}`;
   const pointerKey = `${prefix}/live-sessions/v1/ws=${layoutComponent(ref.workspaceId)}/m=${ref.machineId}/h=${layoutComponent(ref.source)}/s=${layoutComponent(ref.sessionId)}.json`;
@@ -109,7 +117,10 @@ export async function readVisibleCanonicalSession(
   if (body === null) return { state: "none" };
   const manifest = await parseManifest(body, manifestKey).catch(() => { throw new CanonicalReadError("manifest_invalid"); });
   const chunks = chunkKeys(manifest, { prefix }).map(({ entry, key }) => ({ entry, key: String(key) }));
-  const gated = chunks.filter((c) => !opts.baseline?.has(c.key));
+  // No exemptions: an enrollment-baseline chunk (design 2a) has no effect row, so it is not visible here either. It is
+  // served only once the design gives baseline chunks revocation coverage, and even then never instead of the existing
+  // operator-fence and tombstone checks: this gate adds to those, never replaces them.
+  const gated = chunks;
   const allVisible = async () => {
     if (!gated.length) return true;
     const v = await vis.verdict(ref.orgId, gated.map((c) => ({ kind: "drain" as const, chunkKey: c.key, sessionKey: opts.sessionKey })));
@@ -131,11 +142,107 @@ export async function readVisibleCanonicalSession(
     }
     for (const l of raw.split("\n")) {
       if (!l) continue;
-      const r = JSON.parse(l) as { origin_id: string; record_id: string; revision: string; operation: string };
+      let r: { origin_id: string; record_id: string; revision: string; operation: string };
+      try {
+        r = JSON.parse(l) as typeof r;
+      } catch {
+        throw new CanonicalReadError("chunk_invalid");
+      }
       lines.push({ text: l, originId: r.origin_id, recordId: r.record_id, revision: Number(r.revision), operation: r.operation });
     }
   }
   // After the IO: an erase that committed during it revokes, and the read is refused (never served stale).
   if (!(await allVisible())) return { state: "incomplete" };
   return { state: "served", lines };
+}
+
+// ---- settled stages: the erasure replay's re-arm, and reconciliation of uncovered sessions ----
+
+export interface SettledStage {
+  stageKey: string;
+  tenant: LedgerTenant;
+  originId: string;
+  effects: Record<string, SettledEffect>;
+}
+
+/** Every stage of `orgId` whose drain marker is a valid `settled` one over the staged bytes it names. */
+export async function settledStages(store: ObjectStore, keyRoot: string, orgId: string, decompress: (b: Uint8Array) => Uint8Array): Promise<SettledStage[]> {
+  const out: SettledStage[] = [];
+  let cursor: string | undefined;
+  const keys: string[] = [];
+  do {
+    const page = await store.list(objectKey(`${keyRoot}/${orgId}/buffered-batches/v1`), cursor);
+    keys.push(...page.items.map((i) => String(i.key)));
+    cursor = page.nextCursor;
+  } while (cursor);
+  for (const k of keys) {
+    if (!k.endsWith(DRAINED_SUFFIX)) continue;
+    const stageKey = k.slice(0, -DRAINED_SUFFIX.length);
+    if (parseStagedKey(stageKey)?.orgId !== orgId) continue;
+    let m: { kind?: unknown; outcome?: unknown; staged_sha256?: unknown; effects?: unknown };
+    try {
+      m = JSON.parse(new TextDecoder().decode(await readAll((await store.getObject(objectKey(k))).body)));
+    } catch {
+      continue;
+    }
+    if (m.kind !== "buffered-drained" || m.outcome !== "settled" || !m.effects || typeof m.effects !== "object") continue;
+    const staged = await readLiveStaged(store, stageKey, decompress);
+    if (!staged || staged.sha256 !== m.staged_sha256) continue;
+    out.push({ stageKey, tenant: { orgId: staged.header.org_id, workspaceId: staged.header.workspace_id, userId: staged.header.user_id }, originId: staged.header.origin_id,
+      effects: m.effects as Record<string, SettledEffect> });
+  }
+  return out;
+}
+
+/**
+ * The bridge's erasure replay, after it has applied the hold's erasures to the S3 fence: re-arm every refused effect
+ * of every settled stage of the org, with a fresh marker time, so the re-arm sweeper processes it again against the
+ * fence as it now is (ledger-s3 writeRearm: a later atMs is a new marker hash). The drain's own re-arm, written before
+ * the fence knew of a SQL-only erase, was consumed as `superseded`; this one finds the deletion and erases the bytes.
+ * Sessions the fence does not delete are superseded again, unharmed. Returns the number of re-arms written.
+ */
+export async function replaySettledRearms(store: ObjectStore, keyRoot: string, orgId: string, decompress: (b: Uint8Array) => Uint8Array): Promise<number> {
+  const io = s3LedgerObjects(store, keyRoot);
+  let n = 0;
+  for (const st of await settledStages(store, keyRoot, orgId, decompress)) {
+    const keys = io.keysFor(st.tenant);
+    const machineId = liveMachineId(st.tenant.workspaceId, st.originId, st.tenant.userId);
+    for (const e of Object.values(st.effects)) {
+      if (e.answer === "visible") continue;
+      await io.writeRearm(keys.rearm(st.originId, e.source, e.sessionId), { originId: st.originId, source: e.source, sessionId: e.sessionId, machineId, workspaceId: st.tenant.workspaceId });
+      n++;
+    }
+  }
+  return n;
+}
+
+/**
+ * Option (i)'s reconciliation: 062340 records no session, so any erase of the org refuses every unpublished effect of
+ * it. For every refused effect of every settled stage, `covers` answers from the erasure SOURCES (which carry scope)
+ * whether an erasure actually covers that session; an uncovered one is republished under the EXCLUSIVE publish with a
+ * fresh bound (`freshBound`, a snapshot taken now), so it becomes visible unless a newer erase intervenes. Covered
+ * effects stay refused. Returns the answers per effect (by chunk key). The settled marker is not rewritten: readers
+ * consult the verdict, not the marker.
+ */
+export async function reconcileSettledEffects(
+  store: ObjectStore,
+  keyRoot: string,
+  orgId: string,
+  decompress: (b: Uint8Array) => Uint8Array,
+  vis: CutoverVisibility,
+  covers: (t: LedgerTenant, originId: string, source: string, sessionId: string) => Promise<boolean>,
+  freshBound: () => Promise<string>,
+): Promise<Map<string, PublishAnswer | "covered">> {
+  const out = new Map<string, PublishAnswer | "covered">();
+  for (const st of await settledStages(store, keyRoot, orgId, decompress)) {
+    for (const [sk, e] of Object.entries(st.effects)) {
+      if (e.answer === "visible") continue;
+      if (await covers(st.tenant, st.originId, e.source, e.sessionId)) {
+        out.set(e.chunkKey, "covered");
+        continue;
+      }
+      out.set(e.chunkKey, await vis.publish({ org: orgId, kind: "drain", chunkKey: e.chunkKey, sessionKey: sk }, { bound: await freshBound() }));
+    }
+  }
+  return out;
 }

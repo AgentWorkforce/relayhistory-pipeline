@@ -19,14 +19,19 @@ import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { zstdDecompressSync } from "node:zlib";
 import { objectKey, readAll, type ObjectStore } from "../../shared/vendor.ts";
-import { ACCEPTED_SUFFIX, DRAINED_SUFFIX, acceptedCompleteKey, drainBufferedBatches } from "../buffered-drain.ts";
+import { ACCEPTED_SUFFIX, DRAINED_SUFFIX, acceptedCompleteKey, drainBufferedBatches, s3DrainLedger, type DrainLedger } from "../buffered-drain.ts";
+import { applyFenceChange } from "../ledger-s3.ts";
+import { sweepRearmMarkers } from "../rearm-sweeper.ts";
+import { storeEraser } from "../../migration/neon-s3-erasure/eraser.ts";
+import { readManifestRecords } from "../../session-read-api/canonical-projection.ts";
+import { parseManifest } from "../../shared/vendor.ts";
 import { readCanonicalSession } from "../drain-materialization.ts";
 import { fenceEpoch, orgFenceAuthorityKey, s3LedgerKeys, s3LedgerObjects, sessionKeyHash } from "../ledger-s3.ts";
 import { BUFFER_STAGE_MAX_BYTES, prepareBufferedStage, putBufferedStage } from "../staging.ts";
 import { liveMachineId, type Group } from "../writer.ts";
 import { authorityFixture } from "./privacy-authority-support.ts";
 import { STAND_IN } from "./cutover-visibility-standin.ts";
-import { readVisibleCanonicalSession, sqlCutoverVisibility, type CutoverVisibility } from "../cutover-visibility.ts";
+import { readVisibleCanonicalSession, reconcileSettledEffects, replaySettledRearms, sqlCutoverVisibility, type CutoverVisibility } from "../cutover-visibility.ts";
 import { scratchStore } from "./support.ts";
 
 setDefaultTimeout(180_000);
@@ -95,7 +100,7 @@ function parked(store: ObjectStore, match: (key: string) => boolean) {
  * The race at the baseline. Returns what a reader sees immediately after resumption (before any repair), the stage's
  * marker, and the SQL side's own record of the erase.
  */
-async function raceAtBaseline(o: { w2?: boolean; erase?: "during" | "after" | "none" } = {}) {
+async function raceAtBaseline(o: { w2?: boolean; erase?: "during" | "after" | "none"; ledger?: (base: DrainLedger) => DrainLedger } = {}) {
   const f = await authorityFixture();
   open.push(f.close);
   const eraseWhen = o.erase ?? "during";
@@ -118,7 +123,8 @@ async function raceAtBaseline(o: { w2?: boolean; erase?: "during" | "after" | "n
   const key = await s3Side(store, [group("s1", ["a1"]), group("s2", ["b1"])]);
   const historyBefore = Number((await f.db.query<{ n: number }>("SELECT count(*)::int AS n FROM sessions.ingest_org_erasure_history WHERE erased_org = $1", [T.orgId])).rows[0]!.n);
   const p = parked(store, (k) => k.includes("/s=s2/") && k.endsWith("/manifest.json"));
-  const running = drainBufferedBatches({ store: p.store, keyRoot: ROOT, orgs: [T.orgId], dryRun: false, sleep: async () => {}, decompress, concurrency: 1, ...(vis ? { visibility: vis } : {}) });
+  const ledgerFor = (st: ObjectStore) => (o.ledger ? { ledger: o.ledger(s3DrainLedger(st, ROOT)) } : {});
+  const running = drainBufferedBatches({ store: p.store, keyRoot: ROOT, orgs: [T.orgId], dryRun: false, sleep: async () => {}, decompress, concurrency: 1, ...(vis ? { visibility: vis } : {}), ...ledgerFor(p.store) });
   await p.atGate;
   // The SQL-only erase of s2, through a real erasure source: the 062340 recorder writes the history row; S3 is untouched.
   const eraseS2 = () => f.db.query("INSERT INTO sessions.upload_deletions (org_id, workspace_id, user_id, origin_id, source, session_id) VALUES ($1, $2, $3, $4, 'claude', 's2')",
@@ -137,7 +143,9 @@ async function raceAtBaseline(o: { w2?: boolean; erase?: "during" | "after" | "n
     s2: await readVisibleCanonicalSession(store, ref("s2"), decompress, vis, { sessionKey: sessionKeyHash("claude", "s2") }),
   } : null;
   const markerBytes = await store.getObject(objectKey(key + DRAINED_SUFFIX)).then(async (o) => dec.decode(await readAll(o.body)), () => null);
-  return { summary, readS2, gated, marker: markerBytes === null ? null : (JSON.parse(markerBytes) as Record<string, unknown>), historyBefore, historyAfter, fenceDuringErase };
+  const drainAgain = () => drainBufferedBatches({ store, keyRoot: ROOT, orgs: [T.orgId], dryRun: false, sleep: async () => {}, decompress, concurrency: 1, ...(vis ? { visibility: vis } : {}), ...ledgerFor(store) });
+  return { summary, readS2, gated, marker: markerBytes === null ? null : (JSON.parse(markerBytes) as Record<string, unknown>), historyBefore, historyAfter, fenceDuringErase,
+    f, store, vis, key, ref, drainAgain };
 }
 
 describe("W2 checkpoint 1: a SQL-only erase during a parked drain PUT, at the integrated baseline", () => {
@@ -171,7 +179,10 @@ describe("W2 checkpoint 1: a SQL-only erase during a parked drain PUT, at the in
   test("W2 acceptance B: the mixed stage settles per session and is never recorded as drained", async () => {
     const r = await raceAtBaseline({ w2: true });
     expect(r.summary.objects).toMatchObject({ drained: 0, settled: 1 });
-    expect(r.marker).toMatchObject({ kind: "buffered-drained", outcome: "settled", effects: { [S1]: "refused_erased", [S2]: "refused_erased" } });
+    expect(r.marker).toMatchObject({ kind: "buffered-drained", outcome: "settled", effects: {
+      [S1]: { answer: "refused_erased", source: "claude", sessionId: "s1" }, [S2]: { answer: "refused_erased", source: "claude", sessionId: "s2" } } });
+    const effects = r.marker!.effects as Record<string, { chunkKey: string }>;
+    expect(effects[S2]!.chunkKey).toMatch(/\/s=s2\/raw\//); // the effect's reader identity is its chunk key
     expect(r.summary.rearmed).toBe(2); // both refused sessions' bytes re-armed for the eraser
   });
 
@@ -191,5 +202,79 @@ describe("W2 checkpoint 1: a SQL-only erase during a parked drain PUT, at the in
     expect(r.historyAfter).toBe(r.historyBefore); // the erase came after the drain: nothing during it
     expect(r.gated!.s2).toEqual({ state: "incomplete" });
     expect(r.gated!.s1).toEqual({ state: "incomplete" }); // org-scoped revocation
+  });
+
+  // ---- review round (lander 7520367697fa / 5cc03343dfdf, fence owner ffbcffad7582) ----
+
+  test("rearm interrupted: a failed re-arm leaves the stage unmarked; the replay restores every re-arm, then settles; nothing drains", async () => {
+    let fail = true;
+    const r = await raceAtBaseline({ w2: true, ledger: (base) => ({ ...base, writeRearm: async (k, m) => { if (fail) { fail = false; throw new Error("injected"); } return base.writeRearm(k, m); } }) });
+    expect(r.summary.objects).toMatchObject({ rearm_failed: 1, settled: 0, drained: 0 });
+    expect(r.marker).toBeNull(); // never terminal before every re-arm is on storage
+    expect(r.gated!.s2).toEqual({ state: "incomplete" });
+    const again = await r.drainAgain();
+    expect(again.objects).toMatchObject({ settled: 1, drained: 0 });
+    const keys = s3LedgerKeys(ROOT, T);
+    for (const session of ["s1", "s2"]) expect(await r.store.head(objectKey(keys.rearm(ORIGIN, "claude", session)))).toBeDefined();
+    const marker = JSON.parse(dec.decode(await readAll((await r.store.getObject(objectKey(r.key + DRAINED_SUFFIX))).body)));
+    expect(marker.outcome).toBe("settled");
+    // A further run passes the settled stage (terminal) and still never drains it.
+    expect((await r.drainAgain()).objects).toMatchObject({ already_drained: 1, drained: 0 });
+  });
+
+  const sweep = (store: ObjectStore) => sweepRearmMarkers({ store, eraser: storeEraser(store) }, { keyRoot: ROOT, bucket: "transcripts", orgs: [T.orgId], now: () => Date.now() + 10 * 60_000 });
+
+  test("physical erasure: the drain's re-arm is superseded while only SQL knows; after the bridge replay, the sweeper erases s2's bytes", async () => {
+    const r = await raceAtBaseline({ w2: true });
+    await sweep(r.store);
+    // The fence does not delete s2 yet (SQL-only erase): the sweeper supersedes the marker and erases nothing.
+    expect((await readCanonicalSession(r.store, r.ref("s2"), decompress))?.map((c) => c.recordId)).toEqual(["b1"]);
+    // The bridge's erasure replay: the hold's erasure reaches the S3 fence, then every settled stage's refused effects
+    // are re-armed against it.
+    await s3LedgerObjects(r.store, ROOT).editFence(KEYS.fence, (fd) => { applyFenceChange(fd, { deletions: [{ originId: ORIGIN, sessions: [["claude", "s2"]] }] }); return { next: fd, result: undefined }; });
+    expect(await replaySettledRearms(r.store, ROOT, T.orgId, decompress)).toBe(2);
+    await sweep(r.store);
+    const s2 = await readCanonicalSession(r.store, r.ref("s2"), decompress);
+    expect(s2 === null || s2.length === 0).toBe(true); // physically gone (pointer and transcript)
+    // s1 is not deleted by the fence: its re-arm is superseded again and its bytes stay.
+    expect((await readCanonicalSession(r.store, r.ref("s1"), decompress))?.map((c) => c.recordId)).toEqual(["a1"]);
+  });
+
+  test("reconciliation: s1, refused only by the org-wide history, is republished and served; s2 (covered) stays refused", async () => {
+    const r = await raceAtBaseline({ w2: true });
+    expect(r.gated!.s1).toEqual({ state: "incomplete" });
+    const covers = async (t: { orgId: string; workspaceId: string; userId: string }, origin: string, source: string, session: string) =>
+      Number((await r.f.db.query<{ n: number }>("SELECT count(*)::int AS n FROM sessions.upload_deletions WHERE org_id = $1 AND workspace_id = $2 AND user_id = $3 AND origin_id = $4 AND source = $5 AND session_id = $6",
+        [t.orgId, t.workspaceId, t.userId, origin, source, session])).rows[0]!.n) > 0;
+    const fresh = async () => String((await r.f.db.query<{ s: string }>("SELECT pg_current_snapshot()::text AS s")).rows[0]!.s);
+    const answers = await reconcileSettledEffects(r.store, ROOT, T.orgId, decompress, r.vis!, covers, fresh);
+    expect([...answers.values()].sort()).toEqual(["covered", "visible"]);
+    const s1 = await readVisibleCanonicalSession(r.store, r.ref("s1"), decompress, r.vis!, { sessionKey: S1 });
+    expect(served(s1).state).toBe("served");
+    expect(served(s1).lines!.map((l) => l.recordId)).toEqual(["a1"]);
+    expect(await readVisibleCanonicalSession(r.store, r.ref("s2"), decompress, r.vis!, { sessionKey: S2 })).toEqual({ state: "incomplete" });
+  });
+
+  test("the actual serving reader (canonical-projection readManifestRecords) with the W2 gate: s2 refused, s1 served after reconcile", async () => {
+    const r = await raceAtBaseline({ w2: true });
+    const manifestOf = async (session: string) => {
+      const ref = r.ref(session);
+      const pointer = `${ROOT}/${T.orgId}/live-sessions/v1/ws=${T.workspaceId}/m=${ref.machineId}/h=claude/s=${session}.json`;
+      const mk = JSON.parse(dec.decode(await readAll((await r.store.getObject(objectKey(pointer))).body))).manifest_key as string;
+      return parseManifest(dec.decode(await readAll((await r.store.getObject(objectKey(mk))).body)), mk);
+    };
+    const gate = (sessionKey: string) => async (chunkKeys: string[]) =>
+      [...(await r.vis!.verdict(T.orgId, chunkKeys.map((chunkKey) => ({ kind: "drain" as const, chunkKey, sessionKey })))).values()].every((v) => v === "visible");
+    const read = async (session: string, sessionKey: string) =>
+      readManifestRecords(await manifestOf(session), r.store, `${ROOT}/${T.orgId}`, (b, max) => new Uint8Array(zstdDecompressSync(b, { maxOutputLength: max })), Infinity, undefined, 1, gate(sessionKey));
+    // Without the gate the same reader returns the erased record (the legacy serving behaviour).
+    expect((await readManifestRecords(await manifestOf("s2"), r.store, `${ROOT}/${T.orgId}`, (b, max) => new Uint8Array(zstdDecompressSync(b, { maxOutputLength: max })))).length).toBe(1);
+    await expect(read("s2", S2)).rejects.toMatchObject({ code: "scope_not_visible" });
+    await expect(read("s1", S1)).rejects.toMatchObject({ code: "scope_not_visible" });
+    const covers = async (_t: unknown, _o: string, _s: string, session: string) => session === "s2";
+    const fresh = async () => String((await r.f.db.query<{ s: string }>("SELECT pg_current_snapshot()::text AS s")).rows[0]!.s);
+    await reconcileSettledEffects(r.store, ROOT, T.orgId, decompress, r.vis!, covers, fresh);
+    expect((await read("s1", S1)).length).toBe(1);
+    await expect(read("s2", S2)).rejects.toMatchObject({ code: "scope_not_visible" });
   });
 });

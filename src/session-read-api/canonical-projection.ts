@@ -110,12 +110,22 @@ export async function readManifestRecords(
   maxRecords = Number.POSITIVE_INFINITY,
   maximum?: number,
   fetchConcurrency = 1,
+  visibilityGate?: VisibilityGate,
 ): Promise<RelayhistoryStreamRecord[]> {
   const rows: RelayhistoryStreamRecord[] = [];
-  for await (const row of streamManifestRecords(manifest, store, prefix, decompress, maxRecords, maximum, fetchConcurrency))
+  for await (const row of streamManifestRecords(manifest, store, prefix, decompress, maxRecords, maximum, fetchConcurrency, undefined, visibilityGate))
     rows.push(row);
   return rows;
 }
+
+/**
+ * W2 (docs/design/org-bridge-gate.md; session-ingest/cutover-visibility.ts): for an enrolled org, true only when every
+ * chunk key of the scope is visible under the SQL visibility decision. Checked before the first chunk is fetched and
+ * again after the last one; false either time refuses the whole scope (`scope_not_visible`), never a subset. Optional
+ * and absent by default: no serving path passes it yet (production integration is held). It is in addition to the
+ * existing operator-fence and tombstone checks, never instead of them.
+ */
+export type VisibilityGate = (chunkKeys: string[]) => Promise<boolean>;
 
 /**
  * Watches a chunk-by-chunk read (the streaming reconcile's read budget, issue 610
@@ -146,6 +156,7 @@ export async function* streamManifestRecords(
   maximum?: number,
   fetchConcurrency = 1,
   observe?: ChunkReadObserver,
+  visibilityGate?: VisibilityGate,
 ): AsyncGenerator<RelayhistoryStreamRecord> {
   assertReaderScrubMarker(manifest.raw.scrub, maximum);
   if (manifest.raw.format !== "ndjson")
@@ -156,6 +167,8 @@ export async function* streamManifestRecords(
     );
   let records = 0;
   const chunks = chunkKeys(manifest, { prefix });
+  const notVisible = () => new PipelineError("scope_not_visible", "a canonical chunk of the scope is not visible", false);
+  if (visibilityGate && !(await visibilityGate(chunks.map((c) => String(c.key))))) throw notVisible();
   const tooLarge = (entry: (typeof chunks)[number]["entry"]) =>
     entry.stored_bytes > MAX_CHUNK_BYTES ||
     (entry.stored_raw_bytes ?? entry.bytes) > MAX_CHUNK_BYTES;
@@ -240,6 +253,10 @@ export async function* streamManifestRecords(
           yield parseRelayhistoryRecord(line);
         }
     }
+    // After the IO: an erase that committed during it revokes. This throws before the generator completes, so a
+    // consumer that buffers until completion (readManifestRecords) serves nothing; one that emits rows as they come
+    // has already sent them, and a post-IO verdict cannot cover bytes already sent (gate those before streaming).
+    if (visibilityGate && !(await visibilityGate(chunks.map((c) => String(c.key))))) throw notVisible();
   } finally {
     // Stops the prefetch on refusal or an early consumer stop (no unhandled sibling rejections).
     await bodies.return();

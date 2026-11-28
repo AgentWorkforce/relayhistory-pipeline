@@ -104,6 +104,12 @@ import {
 } from "./writer.ts";
 
 export const DRAINED_SUFFIX = ".drained.json";
+/**
+ * W2: one effect of a `settled` stage marker. `answer` is the SQL publish answer; the chunk key and the raw (source,
+ * session) let the bridge's erasure replay re-arm the refused session (replaySettledRearms) and the reconciler
+ * republish an uncovered one (reconcileSettledEffects).
+ */
+export interface SettledEffect { answer: string; chunkKey: string; source: string; sessionId: string }
 /** Written into every `drained` marker since materialization (step 4): a marker without it may hide unwritten lines. */
 export const MATERIALIZATION_VERSION = 1;
 /**
@@ -366,6 +372,7 @@ export type ObjectOutcome =
   | "marker_foreign"
   | "settled"
   | "publish_failed"
+  | "rearm_failed"
   | "write_failed"
   | "index_merge_failed"
   | "fence_recheck_failed"
@@ -381,7 +388,7 @@ export type ObjectOutcome =
 
 const OUTCOMES: ObjectOutcome[] = [
   "drained", "would_drain", "already_drained", "pre_reset", "redacted", "vanished", "corrupt", "key_mismatch",
-  "ambiguous_replacement", "fence_absent", "fence_unreadable", "journal_unreadable", "privacy_control_open", "reset_undeterminable", "reset_margin", "reset_in_flight", "control_pending", "fence_authority_missing", "fence_authority_invalid", "fence_authority_stopped", "bridge_complete_drain_refused", "bridge_state_unreadable", "user_hold", "user_stopped", "hold_failed", "lock_lost", "index_unreadable", "canonical_unreadable", "materialization_unverified", "marker_foreign", "settled", "publish_failed", "write_failed",
+  "ambiguous_replacement", "fence_absent", "fence_unreadable", "journal_unreadable", "privacy_control_open", "reset_undeterminable", "reset_margin", "reset_in_flight", "control_pending", "fence_authority_missing", "fence_authority_invalid", "fence_authority_stopped", "bridge_complete_drain_refused", "bridge_state_unreadable", "user_hold", "user_stopped", "hold_failed", "lock_lost", "index_unreadable", "canonical_unreadable", "materialization_unverified", "marker_foreign", "settled", "publish_failed", "rearm_failed", "write_failed",
   "index_merge_failed", "fence_recheck_failed", "fence_moved", "stage_unacknowledged", "stage_export_missing", "accepted_mismatch", "stage_not_live", "stage_superseded", "fence_moved_since_export", "marker_failed", "internal_error",
 ];
 
@@ -1733,27 +1740,30 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
       // the stage is drained. Any refusal: the stage ends with a per-session settlement (terminal, never "drained"),
       // and the refused sessions' bytes are re-armed: under W2 readers never serve an effect without its visible row.
       if (opts.visibility) {
-        const results: Record<string, string> = {};
+        const results: Record<string, SettledEffect> = {};
         try {
           for (const e of writtenEffects) {
             const sk = sessionKeyHash(e.source, e.sessionId);
-            results[sk] = await opts.visibility.publish({ org: header.org_id, kind: "drain", chunkKey: e.chunkKey, sessionKey: sk });
+            const answer = await opts.visibility.publish({ org: header.org_id, kind: "drain", chunkKey: e.chunkKey, sessionKey: sk });
+            results[sk] = { answer, chunkKey: e.chunkKey, source: e.source, sessionId: e.sessionId };
           }
         } catch {
           return "publish_failed"; // unmarked: a rerun replays the bytes (no-op) and republishes (idempotent)
         }
-        const refused = writtenEffects.filter((e) => results[sessionKeyHash(e.source, e.sessionId)] !== "visible");
+        const refused = writtenEffects.filter((e) => results[sessionKeyHash(e.source, e.sessionId)]!.answer !== "visible");
         if (refused.length) {
-          const settled = await putMarker(key, sha256, "settled", counts, toWrite.length, lease?.token, results);
-          if (settled === "failed") return "marker_failed";
+          // The re-arms BEFORE the terminal marker (idempotent, create-or-re-arm): a crash or a failed re-arm leaves the
+          // stage unmarked, so the rerun publishes again (refused again) and retries every re-arm before settling.
           try {
             for (const e of refused) {
               await ledger.writeRearm(keys.rearm(origin, e.source, e.sessionId), { originId: origin, source: e.source, sessionId: e.sessionId, machineId, workspaceId: header.workspace_id });
               summary.rearmed++;
             }
           } catch {
-            return "marker_failed";
+            return "rearm_failed";
           }
+          const settled = await putMarker(key, sha256, "settled", counts, toWrite.length, lease?.token, results);
+          if (settled === "failed") return "marker_failed";
           return settled === "foreign" ? "marker_foreign" : "settled";
         }
       }
@@ -1789,7 +1799,7 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
    * an earlier run of the same stage whose ACK was lost); "foreign" when it holds anything else (another outcome, such
    * as an erase's, another digest, or an unreadable body); "failed" when neither could be established.
    */
-  async function putMarker(key: string, sha256: string, outcome: "drained" | "pre_reset" | "settled", counts: DrainSummary["lines"], sessions: number, token?: number, effects?: Record<string, string>): Promise<"ok" | "foreign" | "failed"> {
+  async function putMarker(key: string, sha256: string, outcome: "drained" | "pre_reset" | "settled", counts: DrainSummary["lines"], sessions: number, token?: number, effects?: Record<string, SettledEffect>): Promise<"ok" | "foreign" | "failed"> {
     const at = (opts.now ?? (() => new Date()))().toISOString();
     const body = encoder.encode(JSON.stringify({ v: 1, kind: "buffered-drained", outcome, at, staged_sha256: sha256, sessions_written: sessions, lines: counts, materialization: MATERIALIZATION_VERSION, ...(effects ? { effects } : {}), ...(token !== undefined ? { lease_token: token } : {}) }));
     try {
