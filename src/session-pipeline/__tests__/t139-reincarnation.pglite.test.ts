@@ -300,7 +300,7 @@ describe(`T139 ${path} path: parsed authorized reads`, () => {
     expect(again.hints).toBe(0);
   }, 60_000);
 
-  test("RECOVERY PATH, SAME revision (same incarnation): replacement with its notification withheld: stale A served until reconcile; reconcile makes callers see B; the pointer row does NOT converge (re-hinted every link)", async () => {
+  test("RECOVERY PATH, SAME revision (same incarnation): replacement with its notification withheld: stale A served until reconcile; then the pointer row CONVERGES to B exact object, search serves B, next link quiet", async () => {
     const t = await rig(path);
     const key = await t.r.writeManifest(1, loc, "markera");
     await t.run([t.put(key, await t.etag(key))]);
@@ -309,18 +309,43 @@ describe(`T139 ${path} path: parsed authorized reads`, () => {
     const rec = await t.reconcile();
     const after = { row: await t.pointerRow(), a: await t.read("markera"), b: await t.read("markerb") };
     const again = await t.reconcile();
-    // PINNED (observed on both paths; convergence of the pointer row is NOT proven):
-    // - before recovery, the authorized read SERVES THE DISPLACED A (stale) and not B;
-    // - the reconcile finds the replacement (stored manifest_etag differs from the listing) and its hint makes the search
-    //   pass read the live B: the read then serves B, never A;
-    // - but the revision fence keeps the pointer row at A's ETag (an equal revision is not applied), so every later
-    //   reconcile link re-sends the hint: callers converge, the pointer row does not. ETag here is validator agreement,
-    //   not upload identity.
+    // CONVERGES (T139 prototype refresh_verified): before recovery the authorized read serves the displaced A; one
+    // reconcile link finds the replacement (stored ETag differs from the listing); its pickup refreshes the pointer row to
+    // B's EXACT object (same incarnation, equal revision, verified live at commit); search serves B; the next link is quiet.
     const etagA = before.row[0]!.manifest_etag;
     expect(before).toEqual({ row: [{ revision: "1", manifest_etag: etagA, deleted: false }], a: { status: 200, ids: ["markera"] }, b: { status: 200, ids: [] } });
     expect(rec.hints).toBe(1);
-    expect(after).toEqual({ row: [{ revision: "1", manifest_etag: etagA, deleted: false }], a: { status: 200, ids: [] }, b: { status: 200, ids: ["markerb"] } });
-    expect(again.hints).toBe(1);
+    const etagB = await t.etag(key);
+    expect(after.row).toEqual([{ revision: "1", manifest_etag: etagB, deleted: false }]);
+    expect(after.row[0]!.manifest_etag).not.toBe(etagA);
+    expect({ a: after.a, b: after.b }).toEqual({ a: { status: 200, ids: [] }, b: { status: 200, ids: ["markerb"] } });
+    expect(again.hints).toBe(0);
+  }, 60_000);
+
+  test("STALE-A RESUME over an equal-revision replacement: A's pass read A, B replaces A at the same revision AFTER that read (B's event withheld), A resumes: nothing stale commits; the intervening read serves B; one reconcile link converges the pointer row to B's exact object; next link quiet", async () => {
+    const t = await rig(path);
+    const key = await t.r.writeManifest(1, loc, "markera");
+    await t.run([t.put(key, await t.etag(key))]);
+    expect(await t.hits("markera")).toEqual(["markera"]);
+    const aTag = await t.etag(key);
+    // A's pass reads A and is paused; meanwhile B replaces A at revision 1 (same incarnation); B's event withheld.
+    const heldA = await t.snapshotReader(key);
+    await t.r.writeManifest(1, loc, "markerb");
+    const etagB = await t.etag(key);
+    const resumed = await t.run([t.put(key, aTag)], heldA);
+    const between = { failures: resumed.result.batchItemFailures.length, pointer: named(resumed.lines, "pointer indexed").map((l) => l.outcome),
+      rolledBack: named(resumed.lines, "pointer write not current, rolled back").length, row: (await t.pointerRow()).map((r) => r.manifest_etag === aTag ? "A" : r.manifest_etag === etagB ? "B" : "?"),
+      a: await t.read("markera"), b: await t.read("markerb") };
+    // The resumed stale A commits NOTHING (its row already named A: unchanged, no rollback needed). Its search pass read
+    // the LIVE object, so the intervening authorized read already serves B, not A; the pointer row's validator lags (A's ETag).
+    expect(between).toEqual({ failures: 0, pointer: ["unchanged"], rolledBack: 0, row: ["A"], a: { status: 200, ids: [] }, b: { status: 200, ids: ["markerb"] } });
+    // B's event is withheld: recovery is the scheduled reconcile (the stored ETag is A's, the listing has B's).
+    const rec = await t.reconcile();
+    expect(rec.hints).toBe(1);
+    expect((await t.pointerRow()).map((r) => [r.revision, r.manifest_etag])).toEqual([["1", etagB]]);
+    expect(await t.hits("markerb")).toEqual(["markerb"]);
+    expect(await t.hits("markera")).toEqual([]);
+    expect((await t.reconcile()).hints).toBe(0);
   }, 60_000);
 
   test("permanent erase: reissue is refused; a re-created B (incarnation 0 or 1) is refused (erased); the marker stays absent", async () => {
