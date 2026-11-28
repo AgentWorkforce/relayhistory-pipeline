@@ -130,7 +130,8 @@ export async function pointerRig() {
    * `marker` (default none): the record id and the searchable text, so two incarnations with one revision number
    * differ in content. Without it the manifest is byte-identical to the golden's.
    */
-  async function writeManifest(revision: number, l: Loc = loc, marker?: string, incarnation?: number) {
+  async function writeManifest(revision: number, l: Loc = loc, marker?: string, incarnation?: number,
+    opts: { t139?: { intent_id: string; key_seq: number }; beforePut?: (bytes: Uint8Array) => Promise<void> } = {}) {
     const source = new TextEncoder().encode(JSON.stringify({ kind: "session_event", origin_id: "o", record_id: marker ?? `r${revision}`, revision: "1", operation: "upsert", received_at: AT, payload: { ts_ms: 1, text: marker ?? "x" } }) + "\n");
     const stored = new Uint8Array(zstdCompressSync(source));
     const sha = await sha256Hex(source);
@@ -140,9 +141,11 @@ export async function pointerRig() {
       session: { workspace_id: l.workspaceId, machine_id: l.machineId, harness: l.harness, session_id: l.sessionId, started_at: `${l.startDate}T10:00:00.000Z` },
       writer: { delivery_instance_id: l.machineId, plugin_version: "t" },
       raw: { owner: l.machineId, state: "open", updated_at: AT, format: "ndjson", compression: "zstd", chunk_count: 1, raw_bytes: chunk.bytes, stored_bytes: chunk.stored_bytes, content_sha256: await computeContentSha256([chunk]), epoch: 0, epochs: [{ epoch: 0, opened_at: AT, reason: "initial", first_seq: chunk.seq, opened_by: l.machineId }], next_offset: source.byteLength, chunks: [chunk], scrub: { ruleset: "relayhistory-scrub", version: 1 } },
-      extensions: { "96bulls": { user_id: "user_1", session_uuid: sessionUuid(l), ...(incarnation !== undefined ? { incarnation } : {}) } } } as unknown as ManifestV1;
+      extensions: { "96bulls": { user_id: "user_1", session_uuid: sessionUuid(l), ...(incarnation !== undefined ? { incarnation } : {}), ...(opts.t139 ? { t139: opts.t139 } : {}) } } } as unknown as ManifestV1;
     const key = manifestKey(l);
-    await store.put(objectKey(key), new TextEncoder().encode(JSON.stringify(manifest)), { contentType: "application/json" });
+    const bytes = new TextEncoder().encode(JSON.stringify(manifest));
+    await opts.beforePut?.(bytes);
+    await store.put(objectKey(key), bytes, { contentType: "application/json" });
     return key;
   }
   const body = (key: string, name: string, seq: string, eTag = "e") =>

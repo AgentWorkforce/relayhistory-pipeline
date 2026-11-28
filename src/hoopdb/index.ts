@@ -66,6 +66,19 @@ export interface IndexDeps {
    * never publishes. Absent: exactly the previous revision-only fence.
    */
   reincarnation?: { stamp(key: string): Promise<{ etag?: string; version?: string } | null> };
+  /**
+   * T139 TWO-PHASE OFFLINE PROTOTYPE (tests only; fixtures/t139-twophase.prototype.sql). Absent by default. When set, every
+   * pointer write runs in its own transaction, and `gate` runs in it before the upsert. The gate takes the session lock (k)
+   * SHARED then the key lock (kk), and asks the intent authority whether the manifest read names the highest done write.
+   * Only `publish: true` writes the row, which then replaces the stored row at any revision (the authority orders writes,
+   * not the revision number). A delete event is gated too: it tombstones only when the authority's pointer is deleted.
+   * `retry: true` (a newer intent, or this one, is not settled yet) fails the delivery as retryable; anything else is
+   * skipped (`two_phase_<verdict>`) and acknowledged. Either way nothing is written.
+   */
+  twoPhase?: TwoPhaseGate;
+}
+export interface TwoPhaseGate {
+  gate(db: { query: HoopDb["query"] }, input: { manifestKey: string; deleted: boolean; manifest?: { extensions?: Record<string, unknown> }; read?: { etag?: string; version?: string } }): Promise<{ publish: boolean; verdict: string; retry?: boolean }>;
 }
 
 const unquote = (v: string | undefined) => (v ? v.replace(/^"|"$/g, "") : undefined);
@@ -139,6 +152,19 @@ function sessionIndex(deps:IndexDeps,authorized:boolean,managedSearch?:ManagedSe
         session_id: pointer.sessionId ?? ctx.sessionId ?? "unknown",
         machine_id: pointer.machineId ?? ctx.machineId ?? "unknown",
       };
+      // T139 two-phase prototype: the gate and the write (an upsert or a tombstone) commit, or roll back, together.
+      if (!authorized && deps.twoPhase && deps.db.pool)
+        return moveTransaction(deps.db, tx => sessionIndex({ ...deps, db: { ...deps.db, query: tx.query } as HoopDb }, true).upsertRawPointer(pointer, ctx, opts));
+      if (pointer.deleted && authorized && deps.twoPhase) {
+        // A delete event tombstones the row only when the authority's pointer for this key is deleted (a done tombstone is
+        // the highest done intent). A delayed delete of an earlier incarnation never tombstones a recreated row.
+        const g = await deps.twoPhase.gate(deps.db, { manifestKey: pointer.manifestKey, deleted: true });
+        if (!g.publish && g.retry) throw Object.assign(new Error(`two-phase authority not settled (${g.verdict}); retry`), { code: "pointer_not_current", retryable: true });
+        if (!g.publish) {
+          log.info("pointer tombstone refused by two-phase authority", { stage: "session-indexed", reason: g.verdict });
+          return { status: "skipped", reason: `two_phase_${g.verdict}` };
+        }
+      }
       if (pointer.deleted) {
         // Fenced on the deleted key: one row (org, ws, harness, session, machine)
         // can be fed by two keys when a session's start date moves (the d=
@@ -268,6 +294,17 @@ function sessionIndex(deps:IndexDeps,authorized:boolean,managedSearch?:ManagedSe
       // transaction, before the upsert. Owner = (user, machine) here; the production owner mapping is open (design rev 3 Q4).
       let verified = false;
       let manifestInc = 0;
+      let twoPhaseActivated = false;
+      if (authorized && deps.twoPhase) {
+        const g = await deps.twoPhase.gate(deps.db, { manifestKey: pointer.manifestKey, deleted: false, manifest: m as { extensions?: Record<string, unknown> }, read });
+        if (!g.publish && g.retry) throw Object.assign(new Error(`two-phase authority not settled (${g.verdict}); retry`), { code: "pointer_not_current", retryable: true });
+        if (!g.publish) {
+          log.info("pointer write refused by two-phase authority", { stage: "session-indexed", reason: g.verdict, revision: Number(m.revision) });
+          if (opts.rekeyFrom) throw Object.assign(new Error(`two-phase refused a move (${g.verdict}); retry`), { code: "pointer_not_current", retryable: true });
+          return { status: "skipped", reason: `two_phase_${g.verdict}` };
+        }
+        twoPhaseActivated = true;
+      }
       if (verify) {
         manifestInc = manifestIncarnation(m);
         const authority = (await deps.db.query<{ v: string }>("SELECT sessions.t139_publish_check($1,$2,$3,$4,$5,$6,$7) v",
@@ -313,7 +350,7 @@ function sessionIndex(deps:IndexDeps,authorized:boolean,managedSearch?:ManagedSe
         trace_id: f.traceId,
         deleted_at: null,
         // Read by the T139 prototype upsert's predicate only (jsonb_populate_recordset ignores it): a NEWER incarnation.
-        ...(verified ? { reincarnation_verified: true } : {}),
+        ...(verified || twoPhaseActivated ? { reincarnation_verified: true } : {}),
         // Same incarnation (authority ok, not newer): an equal-revision replacement may refresh a live row (prototype
         // predicate); the commit-time HEAD below rolls it back unless this object is still the live one.
         ...(verify && !verified ? { refresh_verified: true } : {}),
@@ -358,6 +395,11 @@ function sessionIndex(deps:IndexDeps,authorized:boolean,managedSearch?:ManagedSe
         await deps.db.query("DELETE FROM sessions.session_directory_resurrection_fences WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5",
           [pk.org_id, pk.workspace_id, pk.harness, pk.session_id, pk.machine_id]);
       }
+      if (twoPhaseActivated && applied)
+        // The authority activated this write (a recreation included): lower the directory resurrection fence, as a newer
+        // incarnation does above.
+        await deps.db.query("DELETE FROM sessions.session_directory_resurrection_fences WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5",
+          [pk.org_id, pk.workspace_id, pk.harness, pk.session_id, pk.machine_id]);
       // HEAD of the CURRENT key (not a version-specific HEAD), compared with the captured version: an observation before
       // commit. A PUT after it and before COMMIT is the residual same-incarnation window (design rev 3 Q2).
       if (verify && applied && !sameObject(read, await deps.reincarnation!.stamp(pointer.manifestKey))) {
