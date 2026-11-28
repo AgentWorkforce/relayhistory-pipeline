@@ -117,6 +117,14 @@ export interface BriefPhysicalIncarnation {
   session: string;
   machine: string;
   manifestKey: string;
+  /**
+   * session_index.manifest_etag: the hash of the manifest bytes. The legacy manifest key is a FIXED path per session
+   * location (writer.ts manifestKey, overwritten by CAS every revision), so (revision, key, raw content sha) can repeat
+   * across a delete/recreate, and an old ended manifest can share that tuple with a current open one (content_sha256
+   * hashes the raw chunks, not the manifest). The etag tells them apart; identical bytes are the same work. Null when
+   * the store did not report one (unprovable: never grants end eligibility).
+   */
+  manifestEtag: string | null;
 }
 
 /**
@@ -130,7 +138,7 @@ export function briefTriggerId(h: { org: string; workspace: string; harness: str
   incarnation: BriefPhysicalIncarnation): string {
   return createHash("sha256").update(JSON.stringify([
     "session-brief-commit", 3, h.org, h.workspace, h.harness, h.session, h.revision, h.digest,
-    incarnation.source, incarnation.session, incarnation.machine, incarnation.manifestKey,
+    incarnation.source, incarnation.session, incarnation.machine, incarnation.manifestKey, incarnation.manifestEtag,
   ])).digest("hex");
 }
 
@@ -300,10 +308,10 @@ export function failPlan(state: BriefWakeState, claim: BriefClaim, nowMs: number
  * tombstones), the manifest key (unique per publication attempt) and the raw content sha256, plus whether the
  * manifest marks the session ended (an end is a new manifest revision: manifests are immutable).
  */
-export interface BriefCommitIdentity { revision: number; manifestKey: string; contentSha256: string; ended: boolean }
+export interface BriefCommitIdentity { revision: number; manifestKey: string; contentSha256: string; manifestEtag: string | null; ended: boolean }
 
 const sameObject = (a: BriefCommitIdentity, b: BriefCommitIdentity) =>
-  a.revision === b.revision && a.manifestKey === b.manifestKey && a.contentSha256 === b.contentSha256;
+  a.revision === b.revision && a.manifestKey === b.manifestKey && a.contentSha256 === b.contentSha256 && a.manifestEtag === b.manifestEtag;
 
 /**
  * Does a committed object add work over what this machine's row has armed and consumed (sessions.session_brief_arms:
@@ -335,7 +343,9 @@ export function armIdentity(armed: BriefCommitIdentity | null, consumed: BriefCo
   if (incoming.revision > floor) return incoming;
   const at = armed && armed.revision === floor ? armed : consumed!;
   if (!sameObject(at, incoming)) return null; // a different object at a fenced revision
-  if (incoming.ended && !at.ended && !(consumed && sameObject(consumed, incoming) && consumed.ended)) return { ...at, ended: true };
+  // An ended upgrade of the same object needs a provable object (a non-null etag): with no etag, an old ended manifest
+  // and a current open one at the same (revision, key, raw sha) are indistinguishable, so it never upgrades.
+  if (incoming.ended && !at.ended && incoming.manifestEtag !== null && !(consumed && sameObject(consumed, incoming) && consumed.ended)) return { ...at, ended: true };
   return null;
 }
 

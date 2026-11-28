@@ -21,10 +21,11 @@ const VISIBILITY_MS = 30_000;
 const DIGEST = "a".repeat(64);
 const M1 = "srv_00000000000000000000000000000001", M2 = "srv_00000000000000000000000000000002";
 /** manifestKey: the committed object's key (unique per publication attempt); default one per machine and revision. */
-interface CommitOpts { machine?: string; manifestKey?: string; digest?: string }
+interface CommitOpts { machine?: string; manifestKey?: string; digest?: string; etag?: string | null }
+const etagOf = (revision: number, o: CommitOpts) => (o.etag === undefined ? `etag/${keyOf(revision, o)}` : o.etag);
 const keyOf = (revision: number, o: CommitOpts) => o.manifestKey ?? `${o.machine ?? M1}/r${revision}`;
 const inc = (harness: string, o: CommitOpts = {}, revision = 0): BriefPhysicalIncarnation =>
-  ({ source: harness, session: "phys-1", machine: o.machine ?? M1, manifestKey: keyOf(revision, o) });
+  ({ source: harness, session: "phys-1", machine: o.machine ?? M1, manifestKey: keyOf(revision, o), manifestEtag: etagOf(revision, o) });
 const hint = (kind: BriefWakeKind, revision: number, at: number, harness = "claude", o: CommitOpts = {}): BriefWakeHint =>
   briefWakeHint(kind, { org: "org-1", workspace: "ws-1", harness, session: "sess-1", revision, digest: o.digest ?? DIGEST, first_uncovered_at: at }, inc(harness, o, revision));
 const v1 = (h: BriefWakeHint): BriefWakeHint => {
@@ -87,7 +88,7 @@ class Sim {
     const prevRow = this.rows.get(harness);
     const h = hint(opts.kind ?? "append", revision, prevRow?.state.pendingSince ?? this.now, harness, opts);
     const machine = opts.machine ?? M1;
-    const incoming: BriefCommitIdentity = { revision, manifestKey: keyOf(revision, opts), contentSha256: opts.digest ?? DIGEST, ended: opts.kind === "end" };
+    const incoming: BriefCommitIdentity = { revision, manifestKey: keyOf(revision, opts), contentSha256: opts.digest ?? DIGEST, manifestEtag: etagOf(revision, opts), ended: opts.kind === "end" };
     // The authoritative session_index row for this machine: the fence admits a strictly higher revision, or any
     // first revision after the rekey DELETE; a delayed writer below it (or for a deleted incarnation) is refused.
     const k = `${harness}:${machine}`;
@@ -189,7 +190,7 @@ class Sim {
           for (const [harness, rev] of this.committed) // a lost arm: committed, uncovered, no wakeup
             if (!this.rows.has(harness) && rev > this.brief(harness).revision) {
               this.rows.set(harness, { state: planArm(null, this.now, this.brief(harness).ready, TIMING),
-                armed: new Map([[M1, { ref: hint("append", rev, T0, harness).trigger_id, id: { revision: rev, manifestKey: keyOf(rev, {}), contentSha256: DIGEST, ended: false } }]]) });
+                armed: new Map([[M1, { ref: hint("append", rev, T0, harness).trigger_id, id: { revision: rev, manifestKey: keyOf(rev, {}), contentSha256: DIGEST, manifestEtag: etagOf(rev, {}), ended: false } }]]) });
               this.sweptAt.push(this.now);
             }
         }
@@ -487,6 +488,21 @@ describe("session-brief trigger: offline fixtures", () => {
     expect(sim.runs[0]!.claimedAt).toBe(sim.now);
   });
 
+  test("re-create with an identical tuple: the old incarnation's end hint cannot accelerate the current open row", () => {
+    const sim = new Sim();
+    sim.briefs.set("claude", { revision: 2, ready: true, lastAttempt: T0 - 600_000 });
+    const oldEnd = sim.commit("claude", 3, { lose: true, kind: "end", manifestKey: "fixed", etag: "e-ended" }); // old, ended
+    sim.deleteRow("claude"); // rekey DELETE, before the old end was briefed
+    sim.now += 60_000;
+    sim.commit("claude", 3, { lose: true, manifestKey: "fixed", etag: "e-open" }); // recreate: same revision, key, raw sha
+    const armed = { ...sim.rows.get("claude")!.state };
+    expect(oldEnd.trigger_id).not.toBe([...sim.armedRefs("claude")][0]);
+    sim.now += 10_000;
+    sim.consume(oldEnd); // the old incarnation's end, delivered late
+    expect(sim.rows.get("claude")!.state.dueAt).toBe(armed.dueAt); // not accelerated
+    expect(sim.runs).toHaveLength(0);
+  });
+
   test("delayed old work after a delete/recreate, reused revision and identical bytes: the fence refuses it; nothing arms", () => {
     const sim = new Sim();
     sim.briefs.set("claude", { revision: 0, ready: true, lastAttempt: T0 - 600_000 });
@@ -752,8 +768,8 @@ describe("session-brief trigger: offline fixtures", () => {
 });
 
 describe("session-brief trigger: durable commit identity (design r2)", () => {
-  const id = (revision: number, o: { key?: string; sha?: string; ended?: boolean } = {}) =>
-    ({ revision, manifestKey: o.key ?? `k${revision}`, contentSha256: o.sha ?? "a".repeat(64), ended: o.ended ?? false });
+  const id = (revision: number, o: { key?: string; sha?: string; etag?: string | null; ended?: boolean } = {}) =>
+    ({ revision, manifestKey: o.key ?? `k${revision}`, contentSha256: o.sha ?? "a".repeat(64), manifestEtag: o.etag === undefined ? `e${revision}` : o.etag, ended: o.ended ?? false });
 
   test("ordered by the shared revision token: replays, the other path, older commits and fenced objects are no-ops", () => {
     const a = id(5);
@@ -772,6 +788,20 @@ describe("session-brief trigger: durable commit identity (design r2)", () => {
     expect(armIdentity(null, null, id(5), recreated)).toBeNull();
     expect(armIdentity(null, null, id(1, { key: "k1" }), recreated)).toBeNull(); // same revision, identical bytes, old key
     expect(armIdentity(null, null, a, null)).toBeNull(); // no current row (deleted): nothing to arm
+  });
+
+  test("identical (revision, key, raw sha) across a re-create: the manifest etag decides; an old end never ends the open row", () => {
+    // Legacy keys are one fixed path per session location, so a recreate can repeat (revision, key, raw sha).
+    const currentOpen = id(3, { key: "fixed", etag: "e-open" });
+    const oldEnded = id(3, { key: "fixed", etag: "e-ended", ended: true }); // the deleted incarnation's ended manifest
+    expect(armIdentity(null, null, oldEnded, currentOpen)).toBeNull(); // delayed old end: not the current row
+    expect(armIdentity(currentOpen, null, oldEnded, currentOpen)).toBeNull();
+    // Identical bytes (same etag) are the same work: replaying them changes nothing and cannot end anything.
+    expect(armIdentity(currentOpen, null, id(3, { key: "fixed", etag: "e-open" }), currentOpen)).toBeNull();
+    // No etag reported (unprovable): an "ended" twin of the open object never upgrades it to ended.
+    const openNoEtag = id(3, { key: "fixed", etag: null });
+    expect(armIdentity(openNoEtag, null, id(3, { key: "fixed", etag: null, ended: true }), openNoEtag)).toBeNull();
+    expect(armIdentity(null, null, openNoEtag, openNoEtag)).toEqual(openNoEtag); // but a null-etag commit still arms
   });
 
   test("ends: an end is a new revision (manifests are immutable); a duplicate end and a pre-end replay are no-ops", () => {
