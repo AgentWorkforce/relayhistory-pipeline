@@ -22,8 +22,44 @@ CREATE TABLE sessions.t139_deletion_receipts (
   receipt_id uuid NOT NULL DEFAULT gen_random_uuid(),
   deleted_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   consumed_by bigint,
+  -- The owner's ingest fence epoch (sessions.ingest_fence_versions) AFTER this deletion. A later re-registration moves
+  -- the epoch, so this receipt can no longer authorize a reissue (rebound ownership).
+  fence_epoch bigint,
   PRIMARY KEY (org_id, workspace_id, source, session_id, user_id, origin_id, incarnation)
 );
+
+-- The writer's machine id, exactly as src/session-ingest/writer.ts liveMachineId: srv_ + sha256(ws \x1f origin \x1f user)[0:32].
+CREATE FUNCTION sessions.t139_machine(p_ws text, p_origin text, p_user text) RETURNS text
+LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $m$
+  SELECT 'srv_' || left(encode(sha256(convert_to(p_ws || chr(31) || p_origin || chr(31) || p_user, 'UTF8')), 'hex'), 32)
+$m$;
+
+-- The consumer's owner lookup for a pointer row (user, machine): the CANDIDATE origins come from the authoritative ingest
+-- ledger (ownership, fence versions) and T139's receipts; the hash only VERIFIES a candidate. Exactly one match: its
+-- origin. None: 'owner_missing'. More than one: 'owner_ambiguous'. (Returns 'ok:<origin>' or the refusal.)
+CREATE FUNCTION sessions.t139_owner_for_machine(p_org text, p_ws text, p_source text, p_session text, p_user text, p_machine text) RETURNS text
+LANGUAGE plpgsql STABLE SET search_path = pg_catalog, pg_temp AS $own$
+DECLARE v_origins text[];
+BEGIN
+  SELECT array_agg(DISTINCT c.origin_id) INTO v_origins FROM (
+      SELECT o.origin_id FROM sessions.ingest_session_ownership o
+       WHERE o.org_id = p_org AND o.workspace_id = p_ws AND o.user_id = p_user AND o.source = p_source AND o.session_id = p_session
+      UNION SELECT f.origin_id FROM sessions.ingest_fence_versions f
+       WHERE f.org_id = p_org AND f.workspace_id = p_ws AND f.user_id = p_user AND f.source = p_source AND f.session_id = p_session
+      UNION SELECT r.origin_id FROM sessions.t139_deletion_receipts r
+       WHERE r.org_id = p_org AND r.workspace_id = p_ws AND r.user_id = p_user AND r.source = p_source AND r.session_id = p_session) c
+   WHERE sessions.t139_machine(p_ws, c.origin_id, p_user) = p_machine;
+  IF v_origins IS NULL OR cardinality(v_origins) = 0 THEN RETURN 'owner_missing'; END IF;
+  IF cardinality(v_origins) > 1 THEN RETURN 'owner_ambiguous'; END IF;
+  RETURN 'ok:' || v_origins[1];
+END
+$own$;
+
+CREATE FUNCTION sessions.t139_fence_epoch(p_org text, p_ws text, p_user text, p_origin text, p_source text, p_session text) RETURNS bigint
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp AS $fe$
+  SELECT f.epoch FROM sessions.ingest_fence_versions f
+   WHERE f.org_id = p_org AND f.workspace_id = p_ws AND f.user_id = p_user AND f.origin_id = p_origin AND f.source = p_source AND f.session_id = p_session
+$fe$;
 
 -- Owners seen publishing under the logical session (Pipeline acceptance of fb6c7fd4: positive reissue only for a
 -- DEMONSTRABLY single-owner logical session). Recorded by t139_publish_check when it returns ok; never removed.
@@ -53,9 +89,11 @@ DECLARE v_n bigint;
 BEGIN
   PERFORM pg_advisory_xact_lock(sessions.t139_k(p_org, p_ws, p_source, p_session));
   v_n := sessions.t139_current(p_org, p_ws, p_source, p_session, p_user, p_origin);
-  INSERT INTO sessions.t139_deletion_receipts (org_id, workspace_id, source, session_id, user_id, origin_id, incarnation)
-  VALUES (p_org, p_ws, p_source, p_session, p_user, p_origin, v_n) ON CONFLICT DO NOTHING;
   PERFORM sessions.ingest_apply_selection(p_org, p_ws, p_user, p_origin, jsonb_build_array(jsonb_build_array(p_source, p_session)), false);
+  -- The receipt binds the owner's fence epoch as it stands AFTER this deletion.
+  INSERT INTO sessions.t139_deletion_receipts (org_id, workspace_id, source, session_id, user_id, origin_id, incarnation, fence_epoch)
+  VALUES (p_org, p_ws, p_source, p_session, p_user, p_origin, v_n, sessions.t139_fence_epoch(p_org, p_ws, p_user, p_origin, p_source, p_session))
+  ON CONFLICT DO NOTHING;
   RETURN v_n;
 END
 $del$;
@@ -86,7 +124,9 @@ BEGIN
   v_n := sessions.t139_current(p_org, p_ws, p_source, p_session, p_user, p_origin);
   UPDATE sessions.t139_deletion_receipts AS r SET consumed_by = v_n + 1
    WHERE r.org_id = p_org AND r.workspace_id = p_ws AND r.source = p_source AND r.session_id = p_session
-     AND r.user_id = p_user AND r.origin_id = p_origin AND r.incarnation = v_n AND r.consumed_by IS NULL;
+     AND r.user_id = p_user AND r.origin_id = p_origin AND r.incarnation = v_n AND r.consumed_by IS NULL
+     -- Rebound ownership: the receipt must belong to the owner's CURRENT fence epoch.
+     AND r.fence_epoch IS NOT DISTINCT FROM sessions.t139_fence_epoch(p_org, p_ws, p_user, p_origin, p_source, p_session);
   GET DIAGNOSTICS v_c = ROW_COUNT;
   IF v_c <> 1 THEN RETURN NULL; END IF;
   INSERT INTO sessions.t139_session_incarnations (org_id, workspace_id, source, session_id, user_id, origin_id, incarnation)

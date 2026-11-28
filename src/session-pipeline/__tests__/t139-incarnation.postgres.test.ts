@@ -172,4 +172,39 @@ describe.skipIf(!url)("T139 incarnation prototype (real PostgreSQL, two backends
     expect(await reissue(o, X)).toBe(1);
     expect(await publish(o, X, 1)).toBe("ok");
   });
+
+  test("OWNERSHIP LOOKUP (consumer): the pointer's machine id is matched against LEDGER candidates; exactly one gives its origin, none gives owner_missing, two that both match is impossible by hash so ambiguity is per logical session (O1); the hash alone never establishes ownership", async () => {
+    const { o } = await rig();
+    const machine = (await o.query("SELECT sessions.t139_machine($1,$2,$3) m", [L.ws, X.origin, X.user])).rows[0].m as string;
+    const own = async (m: string) => (await o.query("SELECT sessions.t139_owner_for_machine($1,$2,$3,$4,$5,$6) v", [L.org, L.ws, L.source, L.session, X.user, m])).rows[0].v as string;
+    // No ledger row for X yet: missing, even though the hash of (ws, origin_x, user_x) equals `machine`.
+    expect(await own(machine)).toBe("owner_missing");
+    // X's deletion writes ledger rows (fence version, receipt): the candidate now verifies.
+    await del(o, X);
+    expect(await own(machine)).toBe(`ok:${X.origin}`);
+    // A machine id that no ledger candidate hashes to: missing.
+    expect(await own("srv_" + "0".repeat(32))).toBe("owner_missing");
+  });
+
+  test("REBOUND: X deletes (receipt bound to fence epoch e), X re-registers under a new epoch (another deselect moves it to e+1); the OLD receipt is refused WITHOUT mutation", async () => {
+    const { o } = await rig();
+    expect(await publish(o, X, 0)).toBe("ok");
+    await del(o, X);
+    const e1 = (await o.query("SELECT fence_epoch::int e FROM sessions.t139_deletion_receipts")).rows[0].e as number;
+    // Re-registration under a new ownership epoch (the ingest's own selection path, outside T139's wrapper).
+    await o.query("SELECT sessions.ingest_apply_selection($1,$2,$3,$4,$5::jsonb,false)", [L.org, L.ws, X.user, X.origin, JSON.stringify([[L.source, L.session]])]);
+    const e2 = (await o.query("SELECT sessions.t139_fence_epoch($1,$2,$3,$4,$5,$6)::int e", [L.org, L.ws, X.user, X.origin, L.source, L.session])).rows[0].e as number;
+    expect(e2).toBeGreaterThan(e1);
+    const before = { inc: await incarnationRows(o), rec: await receipts(o) };
+    expect(await reissue(o, X)).toBeNull();
+    expect({ inc: await incarnationRows(o), rec: await receipts(o) }).toEqual(before);
+    expect(before.rec).toEqual([{ user_id: "user_x", incarnation: 0, consumed_by: null }]);
+  });
+
+  test("POSITIVE current-epoch control: X deletes and reissues with no epoch change: incarnation 1", async () => {
+    const { o } = await rig();
+    expect(await publish(o, X, 0)).toBe("ok");
+    await del(o, X);
+    expect(await reissue(o, X)).toBe(1);
+  });
 });
