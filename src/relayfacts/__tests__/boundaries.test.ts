@@ -15,7 +15,7 @@ import { errorCode, fileName, scopedSessions } from "../backfill/cli.ts";
 import { buildFeatures, factsAsOf as factsAt, withCommitBranches } from "../features/build.ts";
 import { closeSync, linkSync, lstatSync, openSync, readdirSync, readFileSync, statSync, writeSync } from "node:fs";
 import { DEFAULT_LINK_PARAMS, linkSessions } from "../features/link.ts";
-import { utc, type SessionFacts } from "../features/types.ts";
+import { utc, type ForgeFacts, type SessionFacts } from "../features/types.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "relayfacts-bounds-"));
 chmodSync(tmp, 0o700);
@@ -1123,6 +1123,30 @@ describe("pull request linking", () => {
     expect(parseForge(pr(false)).prs[0]!.headSameRepo).toBe(false);
     expect(() => parseForge(pr("yes"))).toThrow(/headSameRepo/u);
     expect(() => parseForge(pr(1))).toThrow(/headSameRepo/u);
+  });
+
+  test("a branch-linked PR follows its merge commit's dated revert and re-landing through buildFeatures", () => {
+    const M = "1".repeat(40), R = "2".repeat(40), L = "3".repeat(40), U = "4".repeat(40), UR = "5".repeat(40);
+    const pr = { ref: "https://github.com/example/widgets/pull/41", state: "merged" as const, at: T("02T02:00:00"), mergedAt: T("03T00:00:00"), base: "main", branch: "fix/r", headSameRepo: true, mergeCommit: M, landedAt: T("03T00:00:00") };
+    // The exact merge commit: landed Nov 3, reverted Nov 5, its patch re-landed Nov 7.
+    const merge = { sha: M, at: T("03T00:00:00"), onDefaultBranch: true, defaultAt: T("03T00:00:00"), defaultAtBasis: "merge" as const, revertedBy: R, revertedAt: T("05T00:00:00"),
+      transitions: [{ at: T("03T00:00:00"), kind: "landed" as const, by: M, seq: 1, step: 1 }, { at: T("05T00:00:00"), kind: "reverted" as const, by: R, seq: 2, step: 2 }, { at: T("07T00:00:00"), kind: "landed" as const, by: L, seq: 3, step: 3 }] };
+    // An unrelated commit reverted in the same window: never this feature's.
+    const unrelated = { sha: U, at: T("02T00:00:00"), onDefaultBranch: true, defaultAt: T("02T00:00:00"), defaultAtBasis: "merge" as const, revertedBy: UR, revertedAt: T("05T00:00:00") };
+    const ask = { id: "q", text: "fix the retry path", quotes: [], at: T("02T00:10:00"), session: { source: "claude" as const, sessionId: "s" }, outcomeId: null, evidence: [] };
+    // No session-built commit: the PR links by its same-repository head branch alone.
+    const s = sess({ asked: [ask], keys: keys({ branches: ["fix/r"] }) });
+    const state = (forge: ForgeFacts, cut: string) => { const out = buildFeatures([s], { asOf: cut, forge }); expect(out).toHaveLength(1); return out[0]!.state; };
+    const withMerge = { prs: [pr], commits: [merge, unrelated], flags: [] };
+    expect(state(withMerge, T("04T00:00:00"))).toBe("shipped");
+    expect(state(withMerge, T("05T00:00:00"))).toBe("shipped"); // at the revert: not yet before the cut
+    expect(state(withMerge, T("06T00:00:00"))).toBe("regressed");
+    expect(state(withMerge, T("07T00:00:00"))).toBe("regressed"); // at the re-landing
+    expect(state(withMerge, T("08T00:00:00"))).toBe("shipped");
+    // Control: only the unrelated revert is in the forge; the PR stays shipped.
+    expect(state({ prs: [pr], commits: [unrelated], flags: [] }, T("06T00:00:00"))).toBe("shipped");
+    // A fork head of the same name links nothing, so its merge commit's revert is not this feature's either.
+    expect(buildFeatures([s], { asOf: T("06T00:00:00"), forge: { prs: [{ ...pr, headSameRepo: false }], commits: [merge], flags: [] } })[0]!.stateBasis).toBe("analysis");
   });
 
   test("a PR lands at a cut only when its merge precedes the cut, whatever landedAt says", () => {

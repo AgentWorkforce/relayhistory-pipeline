@@ -159,13 +159,17 @@ export function deriveState(sessions: readonly SessionFacts[], forgeIn: ForgeFac
   // A landing never precedes its own merge: a PR whose merge is not known before the cut has no landing at it.
   const prLanding = (p: (typeof prs)[number]) => (p.state !== "merged" || !p.mergedAt || p.mergedAt >= asOf ? null : p.landedAt !== undefined ? p.landedAt
     : p.base && p.base !== defaultBranch ? null : p.mergedAt ?? null);
+  // A linked PR's merge commit carries its own history on the default branch: a dated revert of that exact commit
+  // (and any later re-landing of its patch) counts like a session commit's, whatever route linked the PR.
+  const mergeShas = new Set(prs.flatMap((p) => (p.state === "merged" && p.mergeCommit && p.mergedAt && p.mergedAt < asOf ? [p.mergeCommit] : [])));
+  const tracked = [...commits, ...forge.commits.filter((c) => c.at < asOf && mergeShas.has(c.sha) && !commits.includes(c))];
   const merges: Transition[] = [
     ...prs.flatMap((p) => { const at = prLanding(p); return at && at < asOf ? [{ at, what: `merged ${p.ref.replace("https://github.com/", "")}${p.base && p.base !== defaultBranch ? ` into ${p.base}, on ${defaultBranch}` : ""}` }] : []; }),
     // Every landing of a commit's patch known before the cut (a re-landing after a revert restores it).
-    ...commits.flatMap((c) => landingsOf(c)).filter((l) => l.at < asOf),
+    ...tracked.flatMap((c) => landingsOf(c)).filter((l) => l.at < asOf),
     ...branches.filter((b) => b.landed && b.landedAt && b.landedAt < asOf).map((b) => ({ at: b.landedAt!, ...(b.landedSeq !== undefined ? { seq: b.landedSeq } : {}), ...(b.landedStep !== undefined ? { step: b.landedStep } : {}), ...(b.landedUnorderedWith?.length ? { unorderedWith: b.landedUnorderedWith } : {}), what: `branch ${b.name} landed` })),
   ].sort(byTime);
-  const reverts = commits.flatMap((c) => revertsOf(c)).filter((r) => r.at < asOf).sort(byTime);
+  const reverts = tracked.flatMap((c) => revertsOf(c)).filter((r) => r.at < asOf).sort(byTime);
 
   if (commits.length || prs.length || branches.length) {
     const lastMerge = latestTransition(merges);
