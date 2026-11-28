@@ -37,7 +37,7 @@
  * Nothing here logs content; errors carry codes only.
  */
 import { ARTIFACT_MAX_SOURCE_BYTES, ARTIFACT_MAX_SOURCE_RECORDS } from "../session-read-api/canonical-artifact.ts";
-import { readCanonicalScope } from "../session-read-api/canonical-projection.ts";
+import { assertScopeVisible, readCanonicalScope, VISIBILITY_REFUSALS, type VisibilityVerdicts } from "../session-read-api/canonical-projection.ts";
 import {
   STREAM_DEADLINE,
   STREAM_KEYED_RECORDS_CAP,
@@ -103,6 +103,13 @@ export type Transact = <T>(work: (tx: SqlExecutor) => Promise<T>) => Promise<T>;
 
 export interface SearchIndexDeps {
   readerMaxRuleset?: number;
+  /**
+   * W2 (docs/design/org-bridge-gate.md): the visibility verdicts for an enrolled org. The canonical read is gated
+   * (C1), and the producer re-checks every served chunk key immediately before its first index write (the
+   * pre-commit check). A refusal publishes nothing, invalidates the scope's directory events and records it incomplete
+   * with the closed reason. Absent: ungated, as before; no production consumer passes it yet.
+   */
+  visibility?: VisibilityVerdicts;
   /** One Supabase transaction on one connection (for the advisory lock). */
   transact: Transact;
   reader: ManifestReader;
@@ -811,6 +818,19 @@ async function indexSearchScopeBase(scope: SessionScope, deps: SearchIndexDeps, 
       const same = existing.get(keyOf({ machineId: r.machine_id, source: r.source, kind: r.kind, eventId: r.event_id })) ?? [];
       return !same.some((c) => c.sessionId === r.session_id && c.workspaceId === r.workspace_id && c.tsMs === tsMs && c.fingerprint === r.fingerprint);
     });
+    // W2 pre-commit: every chunk this pass read must still be visible right before the first index write; a revocation
+    // that committed after the read publishes nothing.
+    if (deps.visibility) {
+      try {
+        if (!s3.visibleChunkKeys) throw new PipelineError("visibility_unavailable", "the served chunk keys are unknown", true);
+        await assertScopeVisible({ verdicts: deps.visibility, scope }, s3.visibleChunkKeys);
+      } catch (error) {
+        if (!(error instanceof PipelineError) || !(VISIBILITY_REFUSALS as readonly string[]).includes(error.code)) throw error;
+        await invalidateDirectoryEvents(tx, scope);
+        await io.record(scope, s3.revision, 0, false, at, pointerSnapshot.canonicalId);
+        return { manifests: s3.manifests, rows: 0, inserted: 0, deleted: 0, complete: false, reasons: [error.code] };
+      }
+    }
     let inserted = 0;
     for (let i = 0; i < toInsert.length; i += limits.insertBatch)
       inserted += await io.upsert(toInsert.slice(i, i + limits.insertBatch), scope, pointerSnapshot.canonicalId);

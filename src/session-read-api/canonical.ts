@@ -49,7 +49,8 @@ export interface CanonicalPointer {
 export class CanonicalReadError extends Error {
   constructor(
     readonly reason: string,
-    readonly status: 400 | 401 | 403 | 501 | 503 = 503,
+    /** 404 only for `scope_revoked` (W2): terminal, like session_fenced on the partial path; never retried. */
+    readonly status: 400 | 401 | 403 | 404 | 501 | 503 = 503,
     /** Projection reason codes behind `canonical_projection_incomplete` (codes only). */
     readonly details: readonly string[] = [],
   ) {
@@ -263,7 +264,9 @@ async function snapshotWithLimits(
   });
   const scope = { orgId: identity.orgId, workspaceId: identity.workspaceId, harness: identity.source, sessionId: identity.sessionId };
   const w2Refusal = (error: unknown): never => {
-    if (error instanceof PipelineError && (VISIBILITY_REFUSALS as readonly string[]).includes(error.code)) throw new CanonicalReadError(error.code, 503);
+    // scope_revoked is terminal (404, never retried); the other two are retryable 503s.
+    if (error instanceof PipelineError && (VISIBILITY_REFUSALS as readonly string[]).includes(error.code))
+      throw new CanonicalReadError(error.code, error.code === "scope_revoked" ? 404 : 503);
     throw error;
   };
   const result = await readCanonicalScope(

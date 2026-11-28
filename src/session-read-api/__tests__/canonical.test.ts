@@ -1070,7 +1070,7 @@ test("W2 C3: visible scope is served; revoked is terminal scope_revoked; absent 
     const v = w2Verdicts(() => state);
     const refused = await canonicalSnapshot({ ...deps, visibility: v.verdicts }, identity).then((s) => ({ served: s }), (e) => e);
     expect(refused).toBeInstanceOf(CanonicalReadError);
-    expect(refused).toMatchObject({ reason, status: 503 });
+    expect(refused).toMatchObject({ reason, status: reason === "scope_revoked" ? 404 : 503 });
     // Refused before any chunk was fetched (the C1 pre-IO check), so nothing was read or returned.
     expect(v.calls.length).toBe(1);
   }
