@@ -380,3 +380,47 @@ own event then publishes the newer object through the normal path). No S3 HEAD i
 Real PG17 two-backend (writer intent vs activation, both orders, with observed waits); both queue paths ending at parsed
 authorized reads, including an independent read between activation's check and COMMIT; writer crash with intent expiry;
 the legacy-writer fallback; and Pipeline's six-probe matrix re-run expecting zero committed displaced rows.
+
+### Revision 2 of the two-phase draft (Pipeline HOLD on e9dfb032, major)
+
+Pipeline's findings, each answered. This supersedes the Mechanism, Crash and Residual subsections above where they differ.
+
+**F1. FOR SHARE on intent row N does not stop an INSERT of row N+1 (READ COMMITTED).** Replace row locking with ONE stable
+per-key serialization point that exists before any row: `kk = hashtextextended('96bulls:manifest' || key, 0)`.
+- Every writer intent INSERT (including the first write of a key, and an erase or recreate) takes
+  `pg_advisory_xact_lock(kk)` (EXCLUSIVE) in the intent transaction, which it commits BEFORE its PUT.
+- Activation takes `pg_advisory_xact_lock(kk)` (EXCLUSIVE) too, then FRESHLY reads the key's intents. Under READ COMMITTED
+  each statement after lock acquisition sees every intent committed before the lock was granted.
+- So intent N+1 is either committed before activation holds kk (seen, so refused) or waits until activation commits.
+  There is no third order.
+- Lock order, fixed: logical-session k (shared) before kk; writers take only kk.
+
+**F2. Expiry cannot fence a delayed writer that resumes its PUT.** Fencing moves to STORAGE, where the PUT happens:
+- The writer already PUTs manifests by CAS (`ifMatch` on the prior ETag, `ifNoneMatch` on create). Every intent records
+  the `expected_prior` ETag/version it will CAS against. A delayed writer whose prior has been superseded cannot land: its
+  conditional PUT fails at S3. The CAS itself is the storage fence.
+- An expired intent is NOT resolved by a time check. Resolution reads the bucket's VERSION HISTORY for the key (the bucket
+  is versioned), so the evidence for an ambiguous PUT outcome is whether a version whose predecessor is `expected_prior`
+  exists. Found: done, with that version. Not found: aborted. A PUT that lands AFTER an aborted resolution is impossible
+  only if its CAS prior was itself superseded. Otherwise it is a NEW unrecorded version, detected by the same
+  version-history sweep and recorded as done (`source = late_put`) before any activation can name it. Until then,
+  activation of anything newer refuses (a stall, not a stale commit).
+
+**F3. A prior active row can be several writes behind, or name a deleted object.** Stated read guarantees:
+- **Activation time:** an activated row names the newest RECORDED write, with nothing newer in flight under kk.
+- **Continuous:** NONE beyond that. The active row can lag by any number of writes until they are activated, and after a
+  delete it names a deleted object until the tombstone is processed (the read API serves the index, which keeps the old
+  rows until then). Freshness is bounded by pickup, activation and the reconcile backstop, not by this mechanism.
+
+**F4. Mixed legacy and new writers.** Enforcement is gated per namespace: `intents_enforced` is OFF until every writer of
+that namespace writes intents. While it is off, activation records evidence but does not refuse, which is today's
+behaviour plus logging. A PUT with no intent (the version-history sweep finds a version no intent explains) is reported
+as `legacy_writer_detected` and blocks turning enforcement on.
+
+**Proofs required (offline, on approval):**
+- two real DB sessions: writer intent INSERT vs activation in both orders, with the kk wait observed;
+- a replacement between the final check and activation (it must be refused or serialized);
+- an expired-writer resume, both outcomes: the CAS fails at S3 (MinIO), and a late PUT is recorded by the version sweep;
+- the legacy-writer gate;
+- Pipeline's matrix expecting zero committed displaced rows.
+Native MinIO is required for the S3 CAS and version-history evidence; it is not available on this host.
