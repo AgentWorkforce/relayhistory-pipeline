@@ -902,3 +902,12 @@ Candidate design for the offline wave-1 branch. Guarded publication, option (a),
   path serves its sessions. This is customer-visible.
 - **Prerequisite before any enrollment**: verify the exclusion in the actual running producer and route revisions
   (the same drain rule as the external senders). An exclusion that exists only in code is not one.
+- **The guarantee is the route exclusion; the producer exclusion is hygiene** (sessions-s3-admission-fence,
+  80cea8cd0ea7). A producer pass that passed its enrollment check just before an enrollment can still write after
+  it: the same check-to-commit boundary as the external senders. So serving safety rests on `assertOrgSearchServable`
+  at every listed route. The producer exclusion only keeps the index clean and stops new derived rows.
+- Ruling input on the route list (the lander decides):
+  - the fence owner puts directory routes IN (their title, taskTitle, summary, shortSummary, branch, repo and project
+    are transcript-derived), and the three unguarded hosted-Lambda routes IN whatever W2 decides;
+  - `/v1/sessions/users` IN (`topProjects.name` is project text);
+  - `/sources`, `/activity` and `/summaries/activity` carry no transcript text and may be OUT for a minimum.
