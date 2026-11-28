@@ -761,3 +761,45 @@ other copy.
 
 **Also excluded:** a KEK or plaintext DEK exported outside KMS. Non-exportable KMS keys are required, and the conformance
 suite (5.8) asserts it.
+
+### 5.11 Pipeline review of d1ed9c44: scoped PASS on the core, HOLD on the erasure claim (accepted as stated)
+**Status split.** The PASS covers the core (5.1 to 5.5 and 5.7 apart from erasure): terminal intent CAS, unresolved on a
+missing GET, pinned digest and identity, and activation ordering. That PASS stands on its own. The permanent-erasure claim
+(5.6, 5.9 and 5.10) is WITHDRAWN as a claim and becomes a PROPOSAL pending evidence.
+
+Until that evidence exists, T139 states that permanent erasure is EXCLUDED: tombstone and fence semantics hold, but
+unrecoverability is not claimed. No finite worst-case latency is claimed either; the 5.10 formula is a target, not a bound.
+
+**Proof obligation, per DEK version and per wrap: at least one of the following must hold.**
+- **(A) Copies gone:** every recoverable wrapped copy is gone across the primary DB, WAL and PITR archive, replicas,
+  snapshots, exports, restore clones, and copies made after its creation epoch.
+- **(B) KEKs destroyed:** every corresponding KEK version and replica is irreversibly destroyed. That means deletion
+  COMPLETED: no scheduled, pending or cancellable state, no escrow, and no alternate wrap of the same DEK under a surviving
+  key.
+
+**Rotation obligations:**
+- A rewrap must be serialized against the fence. A rewrap job that reads a DEK before the fence and writes after it must
+  not resurrect an erased session's DEK, so erased sessions are excluded under the same kk/fence read.
+- Live sessions must be shown to keep recoverable keys after an epoch KEK is destroyed. This includes records that exist
+  only in a restore.
+- A failing or delayed rotation BLOCKS KEK destruction rather than proceeding.
+
+**Scope corrections:**
+- Ledger replay (5.7) controls SUPPORTED reads only. It does nothing about offline decryption by someone holding a backup
+  and KEK access; only (A) or (B) addresses that.
+- Crypto-erasure does not prove physical deletion. It is reported as unrecoverability under (A) or (B), never as deletion.
+
+**Inventory still required before any claim:**
+- cached plaintext and DEKs, in readers, writers and summary or search workers;
+- in-flight DEK holders, and the drainage of their processes;
+- noncurrent and versioned objects;
+- legacy plaintext objects;
+- compatibility copies and restore paths.
+
+**Bounds that would have to be ENFORCED, not assumed, before any latency is stated:** backup, PITR and snapshot retention
+(including legal and operational holds); rewrap completion; cache and process drainage; KMS destruction completion.
+Missing evidence keeps the claim pending.
+
+**Evidence route:** disposable conformance only, for both route (A) and route (B), including a delayed or failing
+rotation, a held snapshot, and a restore. No live operations. Retention, hold and KMS policy for the real backups are
+owner decisions (Khaliq), not design decisions.
