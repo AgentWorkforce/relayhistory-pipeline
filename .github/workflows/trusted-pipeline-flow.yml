@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: trusted-pipeline-flow
+  cancel-in-progress: false
+
 jobs:
   coordinator:
     if: github.ref == 'refs/heads/main' && github.run_attempt == 1
@@ -42,6 +46,8 @@ jobs:
         run: |
           test "$(git -C gate rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE"
+          git -C candidate fetch --no-tags origin "$GITHUB_SHA"
+          git -C candidate diff --exit-code "$CANDIDATE" "$GITHUB_SHA" -- flows ':!flows/README.md'
           docker info >/dev/null
           docker compose version
           npm --prefix gate/flows ci
