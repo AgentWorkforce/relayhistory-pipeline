@@ -87,3 +87,36 @@ describe("read deadline", () => {
     expect(s.fetched.length).toBeLessThan(300);  // but stopped by the deadline
   });
 });
+
+describe("read deadline bounds the GET and the body drain (review HOLD f01380f8)", () => {
+  const manifestOf = (n: number) => session(n, (i) => user(`turn ${i}`) + "\n").manifest;
+  test("a never-settling GET on a redelivery: rejects at the deadline (not left pending); a late GET's stream is cancelled", async () => {
+    let cancelled = 0; let release!: (v: unknown) => void;
+    const store = {
+      get: () => new Promise((resolve) => { release = resolve; }), // never settles on its own
+    };
+    const t0 = performance.now();
+    await expect(readSessionDigest({ manifest: manifestOf(3), location: loc, store: store as never, deadlineAt: Date.now() + 20, attempt: 2 }))
+      .rejects.toMatchObject({ code: "summary_read_deadline", retryable: false });
+    expect(performance.now() - t0).toBeLessThan(1_000);
+    // The GET settles after the read gave up: nothing drains it, so its stream is cancelled.
+    release(new ReadableStream({ start() {}, cancel() { cancelled++; } }));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(cancelled).toBe(1);
+  });
+  test("a never-settling body DRAIN: rejects at the deadline and cancels the stream", async () => {
+    let cancelled = 0;
+    const store = { get: async () => new ReadableStream({ start() {}, cancel() { cancelled++; } }) }; // body never ends
+    await expect(readSessionDigest({ manifest: manifestOf(2), location: loc, store: store as never, deadlineAt: Date.now() + 20, attempt: 2 }))
+      .rejects.toMatchObject({ code: "summary_read_deadline", retryable: false });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(cancelled).toBe(1);
+  });
+  test("a one-line FINAL GET that moves the clock 0 -> 200 across deadline 100: no digest is returned", async () => {
+    const s = session(1, () => user("only turn") + "\n");
+    let clock = 0;
+    const store = { get: async (k: unknown) => { const body = await (s.store as unknown as { get: (k: unknown) => Promise<unknown> }).get(k); clock = 200; return body; } };
+    await expect(readSessionDigest({ manifest: s.manifest, location: loc, store: store as never, deadlineAt: 100, now: () => clock, attempt: 2 }))
+      .rejects.toMatchObject({ code: "summary_read_deadline", retryable: false });
+  });
+});

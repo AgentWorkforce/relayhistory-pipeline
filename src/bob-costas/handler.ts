@@ -314,7 +314,8 @@ async function regenDue(
   pk: unknown[],
   kind: SummaryKind,
   now: Date,
-): Promise<{ reason: RegenReason } | null> {
+  attempt: number,
+): Promise<{ reason: RegenReason } | { quarantine: string } | null> {
   if (row.status !== "ready") return null;
   const { turns, retry } = regen.settings;
   if (retry.configReset && row.degraded && row.config_hash !== regen.configHash) return { reason: "config_changed" };
@@ -331,8 +332,11 @@ async function regenDue(
   // Same revision and content: a stamped row covers exactly the turns it was built from. Only a row
   // written before the migration (covered_turns NULL, "uncovered") needs the digest.
   if (!turns.enabled || row.covered_turns !== null) return null;
-  // A regeneration decision, not a delivery: the read deadline applies, retryable (attempt 1).
-  const digest = await loadDigest(m, deps, manifestKey, 1);
+  // The delivery's own attempt: a first-delivery timeout retries (row kept ready); a redelivered one
+  // must reach the guarded quarantine, never a zero stamp that leaves the row ready.
+  const digest = await loadDigest(m, deps, manifestKey, attempt);
+  if (digest.status === "quarantined" && digest.failAfterPublish === "summary_read_deadline")
+    return { quarantine: digest.failAfterPublish };
   // No digest (empty, or a manifest no longer readable): nothing to regenerate from; the stamp of 0
   // below keeps the sweep's "uncovered" branch from queueing the row again every tick.
   const turnsNow = digest.status === "digest" ? digest.digest.userTurnCount : 0;
@@ -438,8 +442,11 @@ export function bobCostasHandler(
     // Flags (1), (2), (2b): a current row may still be due (uncovered turns, a retry, a config change).
     const due =
       isCurrent && regen
-        ? await regenDue(regen, row as PointerRow & CoverageRow, m, deps, pointer.manifestKey, pk, kind, deps.now?.() ?? new Date())
+        ? await regenDue(regen, row as PointerRow & CoverageRow, m, deps, pointer.manifestKey, pk, kind, deps.now?.() ?? new Date(), attempt ?? 1)
         : null;
+    // A redelivered read deadline found by the coverage check: the same guarded quarantine as a delivery
+    // read (clear any earlier summary, then dead-letter), without a second read.
+    const forcedQuarantine = due && "quarantine" in due ? due.quarantine : null;
     if (isCurrent && !due) {
       // The encrypted object and pointer are current, but a previous run may have
       // failed after COMMIT and before the directory write. Reconcile the directory
@@ -548,7 +555,9 @@ export function bobCostasHandler(
       return { status: "skipped", reason: "summary_current" };
     }
 
-    const outcome = await buildOutcome(kind, m, deps, pointer.manifestKey, message.ctx.orgId, attempt ?? 1);
+    const outcome: Outcome = forcedQuarantine
+      ? { status: "quarantined", tokensIn: 0, tokensOut: 0, records: 0, failAfterPublish: forcedQuarantine }
+      : await buildOutcome(kind, m, deps, pointer.manifestKey, message.ctx.orgId, attempt ?? 1);
     const loc = sessionLocation(m, pointer.manifestKey);
     const key = summaryObjectKey(loc, kind);
     const current = { revision: m.revision, manifestSha256: manifestSha256(m) };
@@ -727,7 +736,7 @@ export function bobCostasHandler(
       tokens_out: outcome.tokensOut,
     });
     // Why this run regenerated, when a regeneration flag caused it (closed set; absent otherwise).
-    let regenerationReason: RegenReason | undefined = due?.reason;
+    let regenerationReason: RegenReason | undefined = due && "reason" in due ? due.reason : undefined;
     if (!regenerationReason && regen) {
       const queued = reasonFromWorkKey((message as { workKey?: unknown }).workKey);
       const prior = row as (PointerRow & CoverageRow) | undefined;
