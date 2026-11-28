@@ -1432,6 +1432,42 @@ describe("pull request linking", () => {
     }
   });
 
+  test("forge end to end: a retained two-commit branch whose integrating merge main reverts with -m 1, then restores", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { forgeFacts } = await import("../backfill/forge.ts");
+    const repo = join(tmp, "prlink-retained-merge-revert");
+    mkdirSync(repo);
+    const git = (args: string[], date: string) => execFileSync("git", ["-C", repo, ...args], { env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" }, encoding: "utf8" }).trim();
+    const commit = (file: string, date: string) => { writeFileSync(join(repo, file), file); git(["add", file], date); git(["commit", "-q", "-m", file], date); return git(["rev-parse", "HEAD"], date); };
+    const head = (date: string) => git(["rev-parse", "HEAD"], date);
+    git(["init", "-q", "-b", "main"], "2026-11-01T00:00:00Z");
+    commit("base.txt", "2026-11-01T00:00:00Z");
+    git(["switch", "-q", "-c", "fix/two"], "2026-11-05T00:00:00Z");
+    commit("a.txt", "2026-11-05T00:00:00Z");
+    const tip = commit("b.txt", "2026-11-06T00:00:00Z"); // two commits, distinct files
+    git(["switch", "-q", "main"], "2026-11-07T00:00:00Z");
+    git(["merge", "-q", "--no-ff", "-m", "Merge fix/two", "fix/two"], "2026-11-07T00:00:00Z"); // branch kept
+    const M = head("2026-11-07T00:00:00Z");
+    git(["revert", "--no-edit", "-m", "1", M], "2026-11-09T00:00:00Z"); // removes both files
+    const R = head("2026-11-09T00:00:00Z");
+    git(["revert", "--no-edit", R], "2026-11-11T00:00:00Z"); // the revert of the revert restores them
+    const ask = { id: "q-two", text: "fix two", quotes: [], at: T("05T00:10:00"), session: { source: "claude" as const, sessionId: "two" }, outcomeId: null, evidence: [] };
+    const branchOnly = sess({ sessionId: "two", startedAt: T("04T23:00:00"), endedAt: T("06T01:00:00"), asked: [ask], keys: keys({ branches: ["fix/two"] }) });
+    const withTip = sess({ ...branchOnly, built: [{ id: "c", kind: "commit", what: "commit", ref: tip.slice(0, 9), at: T("06T00:00:00"), session: { source: "claude", sessionId: "two" }, outcomeId: null, evidence: [] }] });
+    const featureOf = (s: SessionFacts, f: ForgeFacts, cut: string) => { const out = buildFeatures([s], { asOf: cut, forge: f }); expect(out).toHaveLength(1); return out[0]!; };
+    for (const since of ["2026-11-01T00:00:00Z", "2026-11-08T00:00:00Z"]) {
+      const f = forgeFacts("example/widgets", repo, since, "2026-11-30T00:00:00Z", "main", () => []);
+      // Both identities: the tip that landed and the merge the reversal names.
+      expect(f.branches?.find((b) => b.name === "fix/two")).toMatchObject({ landed: true, landedAt: T("07T00:00:00"), landedBy: tip, landedMerge: M });
+      for (const s of [branchOnly, withTip]) {
+        expect(featureOf(s, f, T("08T00:00:00"))).toMatchObject({ state: "shipped", stateBasis: "forge" });
+        expect(featureOf(s, f, T("09T00:00:00"))).toMatchObject({ state: "shipped", stateBasis: "forge" }); // the exact revert instant
+        expect(featureOf(s, f, T("10T00:00:00"))).toMatchObject({ state: "regressed", stateBasis: "forge" });
+        expect(featureOf(s, f, T("12T00:00:00"))).toMatchObject({ state: "shipped", stateBasis: "forge" }); // after the revert of the revert
+      }
+    }
+  });
+
   test("forge end to end: a live branch name reused weeks later is not the earlier worker's", async () => {
     const { execFileSync } = await import("node:child_process");
     const { forgeFacts, prsUpdatedSince } = await import("../backfill/forge.ts");

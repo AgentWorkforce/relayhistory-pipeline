@@ -387,6 +387,12 @@ export function forgeFacts(repo: string, mirror: string, corpusSince: string, un
     let landedSeq: number | undefined = ancestor ? seqOf.get(tip) : undefined;
     let landedStep: number | undefined = ancestor ? stepOf.get(tip) : undefined;
     let landedBy: string | undefined = ancestor ? tip : undefined;
+    // The first-parent commit that integrated an ancestral tip, when it is a merge rather than the tip itself.
+    let landedMerge: string | undefined;
+    if (ancestor && !firstParent.has(tip)) {
+      let oldest = -1;
+      for (const d of git(mirror, ["rev-list", "--ancestry-path", `${tip}..${mainRef}`]).split("\n")) { const i = fpIndex.get(d); if (i !== undefined && i > oldest) { oldest = i; landedMerge = d; } }
+    }
     const own = git(mirror, ["rev-list", "--max-count=200", `${mainRef}..${ref}`]).split("\n").filter(Boolean);
     // A default-branch copy lands this branch's work only when it reached the branch at or after the work existed:
     // an older copy of the same patch (added, reverted, then cherry-picked onto an unmerged branch) is not it.
@@ -406,7 +412,7 @@ export function forgeFacts(repo: string, mirror: string, corpusSince: string, un
     const flagsAdded = added.split("\n").filter((f) => f && (f.endsWith("_ENABLED") || known.has(f))).slice(0, 50);
     // The landing commit against the commit transitions of its own step: the same pairwise relation.
     const landedUnorderedWith = landedBy && landedSeq !== undefined ? [...new Set(positioned.filter((t) => t.seq !== undefined && incomparable(landedBy!, t.by)).map((t) => t.seq!))].sort((a, b) => a - b) : [];
-    branches.push({ name, landed: landedAt !== null, landedAt, ...(landedAt !== null && landedUnorderedWith.length ? { landedUnorderedWith } : {}), ...(landedAt !== null && landedSeq !== undefined ? { landedSeq, ...(landedStep !== undefined ? { landedStep } : {}) } : {}), tipAt, ...(flagsAdded.length ? { flagsAdded } : {}), ...(own.length ? { commits: own } : {}), ...(landedAt !== null && landedBy ? { landedBy } : {}) });
+    branches.push({ name, landed: landedAt !== null, landedAt, ...(landedAt !== null && landedUnorderedWith.length ? { landedUnorderedWith } : {}), ...(landedAt !== null && landedSeq !== undefined ? { landedSeq, ...(landedStep !== undefined ? { landedStep } : {}) } : {}), tipAt, ...(flagsAdded.length ? { flagsAdded } : {}), ...(own.length ? { commits: own } : {}), ...(landedAt !== null && landedBy ? { landedBy, ...(landedBy === tip && landedMerge ? { landedMerge } : {}) } : {}) });
   }
   return utcForge(parseForge({ defaultBranch, prs, commits, flags, branches }));
 }

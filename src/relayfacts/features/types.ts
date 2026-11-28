@@ -176,6 +176,8 @@ export interface ForgeFacts {
      * ancestor; else the default-branch copy of its patch), so a later revert of it replays against the branch.
      */
     landedBy?: string;
+    /** For an ancestral landing by a merge, that integrating merge: a `git revert -m 1` of it reverts the branch. */
+    landedMerge?: string;
   }>;
 }
 

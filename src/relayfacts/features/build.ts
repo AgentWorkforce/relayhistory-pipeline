@@ -170,12 +170,15 @@ export function deriveState(sessions: readonly SessionFacts[], forgeIn: ForgeFac
   // Likewise a linked branch's own commits: a branch landed by a copy of its patch follows that copy's later
   // reverts and restorations, as the same work linked by its commit does.
   // Its credited landing commit too: an integrated branch has no commits off the default branch left to name.
-  const branchShas = new Set(branches.flatMap((b) => [...(b.commits ?? []), ...(b.landedBy ? [b.landedBy] : [])]));
+  // And the merge that integrated it, for what a revert names. That merge's own unpositioned landing is the branch
+  // landing already counted (with its position), so it adds only its recorded history: reverts and restorations.
+  const merged = new Set(branches.flatMap((b) => (b.landedMerge ? [b.landedMerge] : [])));
+  const branchShas = new Set(branches.flatMap((b) => [...(b.commits ?? []), ...(b.landedBy ? [b.landedBy] : []), ...(b.landedMerge ? [b.landedMerge] : [])]));
   const tracked = [...commits, ...forge.commits.filter((c) => c.at < asOf && (mergeShas.has(c.sha) || branchShas.has(c.sha)) && !commits.includes(c))];
   const merges: Transition[] = [
     ...prs.flatMap((p) => { const at = prLanding(p); return at && at < asOf ? [{ at, what: `merged ${p.ref.replace("https://github.com/", "")}${p.base && p.base !== defaultBranch ? ` into ${p.base}, on ${defaultBranch}` : ""}` }] : []; }),
     // Every landing of a commit's patch known before the cut (a re-landing after a revert restores it).
-    ...tracked.flatMap((c) => landingsOf(c)).filter((l) => l.at < asOf),
+    ...tracked.filter((c) => c.transitions || !merged.has(c.sha) || commits.includes(c)).flatMap((c) => landingsOf(c)).filter((l) => l.at < asOf),
     ...branches.filter((b) => b.landed && b.landedAt && b.landedAt < asOf).map((b) => ({ at: b.landedAt!, ...(b.landedSeq !== undefined ? { seq: b.landedSeq } : {}), ...(b.landedStep !== undefined ? { step: b.landedStep } : {}), ...(b.landedUnorderedWith?.length ? { unorderedWith: b.landedUnorderedWith } : {}), what: `branch ${b.name} landed` })),
   ].sort(byTime);
   const reverts = tracked.flatMap((c) => revertsOf(c)).filter((r) => r.at < asOf).sort(byTime);
