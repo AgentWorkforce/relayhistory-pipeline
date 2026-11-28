@@ -49,3 +49,18 @@ kept close to it so fixes can move both ways:
   `cloud-review.flow.ts` takes the round's depth in its input; the submitter
   that prepares that input (relay-app's `agent/review.sh`) belongs to the
   layered agent, not to this directory.
+
+## Hosted full run
+
+The manual Trusted pipeline flow uses the repository's Blacksmith Linux runner
+for the coordinator and Docker lanes, Blaxel for E2E, and the existing snapshot
+gate for CI and PG proof. Select main and supply the reviewed commit's full SHA.
+The workflow loads gate code from the main commit at dispatch and runs it with
+the candidate as its working directory.
+
+Before enabling the workflow, restrict the `trusted-pipeline-ci` environment
+to main and require a reviewer to verify the named candidate is trusted for
+credentialed CI. Candidate tests have Docker access on this disposable runner.
+Supply the snapshot push/dispatch token and Blaxel key as environment secrets
+`TRUSTED_FLOW_GITHUB_TOKEN` and `BL_API_KEY`, and set `BL_WORKSPACE` in the
+environment. Keep the token subject to the repository's main branch protection.
