@@ -406,16 +406,34 @@ const QUEUE_URL = /^https:\/\/sqs\.[a-z0-9-]+\.amazonaws\.com\/\d{12}\/[A-Za-z0-
  * SESSION_BRIEF_MAX_WAIT_SECONDS (3600), SESSION_BRIEF_SWEEP_SECONDS (the EXISTING knob and default: 0 = off; hosted
  * sets 300, the native self-host chart renders its own) and SESSION_BRIEF_QUEUE_URL (hosted; SQS only).
  */
+/**
+ * The timing the SQL producer uses (20261105062520 sessions.session_brief_arm_on_index: interval '8 seconds',
+ * '600 seconds', '3600 seconds'). The producer is SCOPED to these fixed defaults [Pipeline 252491536057233408]: the
+ * trigger reads no settings, so a non-default N/I/W here would make the consumer (claimAt, finishWakeup's re-arm)
+ * disagree with the due time the trigger committed. Any other value is refused rather than silently diverging.
+ */
+export const SQL_PRODUCER_TIMING: Readonly<BriefTriggerTiming> = Object.freeze({ maxDelaySeconds: 8, idleSeconds: 600, maxWaitSeconds: 3_600 });
+const TIMING_ENV = [
+  ["SESSION_BRIEF_MAX_DELAY_SECONDS", SQL_PRODUCER_TIMING.maxDelaySeconds],
+  ["SESSION_BRIEF_IDLE_SECONDS", SQL_PRODUCER_TIMING.idleSeconds],
+  ["SESSION_BRIEF_MAX_WAIT_SECONDS", SQL_PRODUCER_TIMING.maxWaitSeconds],
+] as const;
+/** Throws unless every timing setting is unset or exactly the SQL producer's fixed value. */
+export function assertSqlProducerTiming(env: NodeJS.ProcessEnv): void {
+  for (const [name, fixed] of TIMING_ENV) {
+    const raw = env[name]?.trim();
+    if (raw !== undefined && raw !== "" && raw !== String(fixed))
+      throw new Error(`${name} must be unset or ${fixed}: the session-brief SQL producer (062520) uses fixed timing`);
+  }
+}
+
 export function briefTriggerConfig(env: NodeJS.ProcessEnv = process.env): BriefTriggerConfig {
+  assertSqlProducerTiming(env);
   const queueUrl = env.SESSION_BRIEF_QUEUE_URL?.trim();
   if (queueUrl && !QUEUE_URL.test(queueUrl)) throw new Error("SESSION_BRIEF_QUEUE_URL must be an SQS queue URL");
   return {
     enabled: env.SESSION_BRIEF_ENABLED === "true",
-    timing: {
-      maxDelaySeconds: int(env, "SESSION_BRIEF_MAX_DELAY_SECONDS", 8, 0, 3_600),
-      idleSeconds: int(env, "SESSION_BRIEF_IDLE_SECONDS", 600, 0, 86_400),
-      maxWaitSeconds: int(env, "SESSION_BRIEF_MAX_WAIT_SECONDS", 3_600, 0, 7 * 86_400),
-    },
+    timing: { ...SQL_PRODUCER_TIMING }, // fixed: assertSqlProducerTiming refused anything else
     sweepSeconds: int(env, "SESSION_BRIEF_SWEEP_SECONDS", 0, 0, 86_400),
     ...(queueUrl ? { queueUrl } : {}),
   };

@@ -31,11 +31,14 @@
  *   SESSION_BRIEF_TRAILING          T144, default off. Exactly "true": keep trailing work's own first commit
  *                                   time through finish and retry (sessions.session_brief_wakeups.trailing_since);
  *                                   requires migration 20261105062520 applied first. Off: SQL byte-identical to main.
+ *                                   On, SESSION_BRIEF_IDLE_SECONDS / MAX_WAIT_SECONDS / MAX_DELAY_SECONDS must be
+ *                                   unset or 600 / 3600 / 8: the 062520 SQL producer's fixed timing (else it throws).
  *   SESSION_BRIEF_WORKSPACE_IDS     optional comma-separated explicit workspace ids; required for native
  *                                   canonical input. Restricts sweep, claims and housekeeping.
  *
  * Values are read once per process; nothing here is logged.
  */
+import { assertSqlProducerTiming } from "./trigger.ts";
 import { readerMaxRuleset } from "../../packages/pipeline/src/lib/scrub-engine/reader-policy.ts";
 import {
   assertDestinationUrl,
@@ -90,6 +93,9 @@ export function briefWorkspaceIds(raw: string | undefined): readonly string[] | 
 }
 
 export function briefConfig(env: NodeJS.ProcessEnv = process.env): BriefConfig {
+  // T144 mode (the trailing state the 062520 SQL producer feeds): finishWakeup re-arms with idle/maxWait, so they must
+  // be the producer's fixed values (trigger.ts SQL_PRODUCER_TIMING), never silently diverge.
+  if (env.SESSION_BRIEF_TRAILING === "true") assertSqlProducerTiming(env);
   const maximum = readerMaxRuleset(env);
   const model = env.SESSION_BRIEF_MODEL?.trim();
   const workspaceIds = briefWorkspaceIds(env.SESSION_BRIEF_WORKSPACE_IDS);

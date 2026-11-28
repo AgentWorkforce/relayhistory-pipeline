@@ -16,7 +16,7 @@ DO $rollback_guard$ DECLARE v_sha text; BEGIN
  IF EXISTS(SELECT 1 FROM sessions.__96bulls_migrations WHERE name LIKE 'upstream:%' AND name COLLATE "C">'upstream:20261105062520_session_brief_trailing.sql')
  THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='session brief trailing: a later migration is applied; roll it back first';END IF;
  SELECT sha256 INTO v_sha FROM sessions.__96bulls_migrations WHERE name='upstream:20261105062520_session_brief_trailing.sql' FOR UPDATE;
- IF NOT FOUND OR v_sha<>'e718b61ed7ec4927f8b54e8870c29bd03a1c3534c4ab5eb646c34278451fd96b'
+ IF NOT FOUND OR v_sha<>'91cdcb7269becad3d379641b8013f15d0984122c75e094998a0ed8bae3334169'
  THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='session brief trailing: own applied checksum required';END IF;
  LOCK TABLE sessions.session_intel_controls IN SHARE ROW EXCLUSIVE MODE;
  IF EXISTS(SELECT 1 FROM sessions.session_intel_controls WHERE feature='brief')
@@ -44,5 +44,5 @@ ALTER TABLE sessions.session_intel_controls DROP CONSTRAINT session_intel_contro
 ALTER TABLE sessions.session_intel_controls ADD CONSTRAINT session_intel_controls_feature_check
   CHECK (feature IN ('advisor', 'conflicts', 'dm', 'claims', 'regen'));
 ALTER TABLE sessions.session_brief_wakeups DROP COLUMN trailing_since;
-DELETE FROM sessions.__96bulls_migrations WHERE name='upstream:20261105062520_session_brief_trailing.sql' AND sha256='e718b61ed7ec4927f8b54e8870c29bd03a1c3534c4ab5eb646c34278451fd96b';
+DELETE FROM sessions.__96bulls_migrations WHERE name='upstream:20261105062520_session_brief_trailing.sql' AND sha256='91cdcb7269becad3d379641b8013f15d0984122c75e094998a0ed8bae3334169';
 COMMIT;
