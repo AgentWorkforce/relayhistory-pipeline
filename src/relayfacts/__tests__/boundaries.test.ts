@@ -1124,9 +1124,12 @@ describe("pull request linking", () => {
     const onR = sess({ sessionId: "r", asked: [ask("r")], keys: keys({ branches: ["fix/r"] }) });
     const onS = sess({ sessionId: "s2", startedAt: T("03T06:00:00"), endedAt: T("03T07:00:00"), asked: [ask("s2")], keys: keys({ branches: ["fix/s"] }) });
     const state = (s: SessionFacts, forge: ForgeFacts, cut: string) => { const out = buildFeatures([s], { asOf: cut, forge }); expect(out).toHaveLength(1); return out[0]!.state; };
-    for (const since of ["2026-11-01T00:00:00Z", "2026-11-04T00:00:00Z"]) {
+    // Windows starting before the merge, after it, and after the revert (only the restoration inside the window).
+    for (const since of ["2026-11-01T00:00:00Z", "2026-11-04T00:00:00Z", "2026-11-06T00:00:00Z"]) {
       const f = forgeFacts("example/widgets", repo, since, "2026-11-30T00:00:00Z", "main", () => listed);
-      expect(f.commits.some((c) => c.sha === M)).toBe(true);
+      // The pre-window state is verified, not assumed: the merge's full dated history is read whatever the start.
+      // (Inside the first window the topic commit, the same patch, lands with the merge at the same instant.)
+      expect([...new Set(f.commits.find((c) => c.sha === M)!.transitions?.map((t) => `${t.kind} ${t.at}`))].map((x) => x.split(" "))).toEqual([["landed", T("03T00:00:00")], ["reverted", T("05T00:00:00")], ["landed", T("07T00:00:00")]]);
       // Immediately before, at and after each transition (cuts are strict: a transition at the cut is not yet).
       const before = (d: string) => new Date(Date.parse(T(`${d}T00:00:00`)) - 1).toISOString();
       const after = (d: string) => new Date(Date.parse(T(`${d}T00:00:00`)) + 1).toISOString();
@@ -1136,11 +1139,29 @@ describe("pull request linking", () => {
       expect(state(onR, f, before("05"))).toBe("shipped"); // git revert -m 1 of the merge
       expect(state(onR, f, T("05T00:00:00"))).toBe("shipped");
       expect(state(onR, f, after("05"))).toBe("regressed");
+      expect(state(onR, f, T("06T12:00:00"))).toBe("regressed");
       expect(state(onR, f, before("07"))).toBe("regressed"); // the revert of the revert restores it
       expect(state(onR, f, T("07T00:00:00"))).toBe("regressed");
       expect(state(onR, f, after("07"))).toBe("shipped");
       expect(state(onS, f, T("08T00:00:00"))).toBe("shipped");
     }
+  });
+
+  test("a head branch reused after the feature is not its PR: branch-only credit ends seven days after the last working session", () => {
+    const at = (d: string) => T(d);
+    const pr = (opened: string, merged: string) => ({ prs: [{ ref: "https://github.com/example/widgets/pull/61", state: "merged" as const, at: opened, mergedAt: merged, base: "main", branch: "fix/r", headSameRepo: true }], commits: [], flags: [] });
+    const built = [{ id: "c", kind: "claim" as const, what: "c", ref: null, at: at("02T00:30:00"), session: { source: "claude" as const, sessionId: "s" }, outcomeId: null, evidence: [] }];
+    // A Nov 2 worker with only branch fix/r (its last activity ends Nov 2 01:00).
+    const worker = sess({ built, keys: keys({ branches: ["fix/r"] }) });
+    // Unrelated: a same-repository PR opened Nov 25 and merged Nov 26 under the reused name. It stays abandoned.
+    expect(deriveState([worker], pr(at("25T00:00:00"), at("26T00:00:00")), at("27T00:00:00")).state).toBe("abandoned");
+    expect(deriveState([worker], { prs: [], commits: [], flags: [] }, at("27T00:00:00")).state).toBe("abandoned");
+    // Valid: opened two days after the session, merged Nov 5.
+    expect(deriveState([worker], pr(at("04T00:00:00"), at("05T00:00:00")), at("27T00:00:00"))).toMatchObject({ state: "shipped", basis: "forge" });
+    // The boundary: opened exactly seven days after the session's end still credits; a millisecond later does not.
+    const edge = at("09T01:00:00");
+    expect(deriveState([worker], pr(edge, at("10T00:00:00")), at("27T00:00:00")).state).toBe("shipped");
+    expect(deriveState([worker], pr(new Date(Date.parse(edge) + 1).toISOString(), at("10T00:00:00")), at("27T00:00:00")).state).toBe("abandoned");
   });
 
   test("a head branch reused long before the feature is not its PR; a forge without landedAt reads mergedAt", () => {

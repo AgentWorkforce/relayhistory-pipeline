@@ -118,7 +118,7 @@ export function forgeFacts(repo: string, mirror: string, since: string, until: s
     const at = gitTime(rawAt);
     defaultAt.set(sha, at);
     basis.set(sha, "committer");
-    if (merged.length) fpMerges.push(sha);
+    if (merged.length && at < requireUtc(until, "--until")) fpMerges.push(sha);
     if (first && merged.length) for (const m of merged) for (const c of git(mirror, ["rev-list", "--reverse", "--topo-order", `${first}..${m}`]).split("\n").filter(Boolean)) if (!defaultAt.has(c)) { defaultAt.set(c, at); basis.set(c, "merge"); seqOf.set(c, seq++); stepOf.set(c, step); }
     seqOf.set(sha, seq++);
     stepOf.set(sha, step++);
@@ -145,19 +145,26 @@ export function forgeFacts(repo: string, mirror: string, since: string, until: s
   const resolve = (ref: string) => { const full = sh(`git -C "$0" rev-parse --verify --quiet "$1^{commit}"`, mirror, ref); return FULL_SHA.test(full) ? full : null; };
   const wanted = new Set<string>();
   for (const p of listed) { const m = str((p.mergeCommit as { oid?: unknown } | null | undefined)?.oid)?.toLowerCase(); if (m && FULL_SHA.test(m)) wanted.add(m); }
-  for (const r of revertsNamed) { const full = resolve(r.target); if (full) wanted.add(full); }
   const extra: string[] = [];
+  // A collected pre-window commit that is itself a revert names its own target, which is wanted in turn (a
+  // restoration inside the window of a revert from before it needs that revert's edge to the original).
   const pending = [...wanted].filter((sha) => !collected.has(sha));
+  for (const r of revertsNamed) if (![...collected].some((c) => c.startsWith(r.target))) pending.push(r.target);
   const firstParent = pending.length ? new Set(git(mirror, ["rev-list", "--first-parent", mainRef]).split("\n").filter(Boolean)) : new Set<string>();
-  for (const sha of pending) {
-    if (!firstParent.has(sha)) continue;
-    const rawAt = sh(`git -C "$0" show -s --format=%cI "$1^{commit}"`, mirror, sha);
+  const until__ = requireUtc(until, "--until");
+  while (pending.length) {
+    const sha = resolve(pending.shift()!);
+    if (!sha || collected.has(sha) || !firstParent.has(sha)) continue;
+    const shown = sh(`git -C "$0" show -s --format=%cI%x09%B "$1^{commit}"`, mirror, sha);
+    const [rawAt, ...body] = shown.split("\t");
     if (!rawAt) continue; // not in the mirror: unknown, never a claimed absence
     const at = gitTime(rawAt);
-    if (at >= requireUtc(until, "--until")) continue;
+    if (at >= until__) continue;
     commits.push({ sha, at, onDefaultBranch: true, defaultAt: defaultAt.get(sha) ?? at, defaultAtBasis: basis.get(sha) ?? "committer" });
     collected.add(sha);
     extra.push(sha);
+    const m = /This reverts commit ([0-9a-f]{7,40})/u.exec(body.join("\t"));
+    if (m) { revertsNamed.push({ target: m[1]!, by: sha, at: defaultAt.get(sha) ?? at }); pending.push(m[1]!); }
   }
   // A branch commit the lander re-cut onto the default branch has a different sha but the same patch: map it
   // by `git patch-id --stable`, and date its landing by the default-branch copy. Its own commit time (`at`) is

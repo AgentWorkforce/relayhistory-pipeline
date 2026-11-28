@@ -150,7 +150,8 @@ must cite evidence ids that the scorer checks.
    real git histories). A branch whose tip predates the feature's first session is not its landing.
 
    A feature's pull requests are the ones a session created, any whose head branch is one of the
-   feature's branches and that opened no earlier than seven days before its first session (GitHub
+   feature's branches and that opened no earlier than seven days before its first session and no later
+   than seven days after its last working session ended (GitHub
    deletes a head branch on merge, so the live branches rarely hold it: 99 of 2,267 merged `cloud` PRs
    kept theirs) and whose head is confirmed to be in this repository (`headSameRepo`, from GitHub's
    `isCrossRepository`: a fork's branch of the same name is someone else's work, and a forge file that
