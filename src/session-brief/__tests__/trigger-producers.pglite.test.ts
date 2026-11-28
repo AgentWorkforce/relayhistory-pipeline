@@ -1,0 +1,137 @@
+/**
+ * T144 (slot 20261105062520, Pipeline ruling 252479239501221888 option B): the session_brief_arm_on_index trigger
+ * reached through the ACTUAL legacy producer (src/hoopdb/index.ts upsertRawPointer, the HoopDb indexer) on PGlite
+ * with every migration, with the indexer's own env-gated armWakeup OFF (brief: null) so every arm seen is the
+ * trigger's. Inspects the committed arm identity (session_brief_arms) and the wakeup due time, and shows that an
+ * equal (refused) write, a disabled gate and a rolled-back write leave arm state unchanged, with changed versus
+ * retained etags. The canonical publish path is exercised on real PostgreSQL (publication.postgres.test.ts).
+ */
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import type { PGlite } from "@electric-sql/pglite";
+import { hoopDbSessionIndex } from "../../hoopdb/index.ts";
+import { database, hoopDb, KEY, tempStore, transcript } from "./harness.ts";
+
+setDefaultTimeout(120_000);
+const open: PGlite[] = [];
+afterEach(async () => { for (const pg of open.splice(0)) await pg.close(); });
+
+const user = (text: string) => ({ type: "user", timestamp: "2026-10-29T10:00:00.000Z", message: { role: "user", content: text } });
+const MANIFEST_KEY = "v1/k/manifest.json"; // the legacy key: one fixed path per session location
+
+async function setup() {
+  const pg = await database();
+  open.push(pg);
+  const store = tempStore();
+  let current: { manifest: unknown; etag: string | undefined } | undefined;
+  const reader = { bucket: "b", read: async () => current } as never;
+  const queue = { backend: "memory", send: async () => {}, sendBatch: async () => {} } as never;
+  const index = hoopDbSessionIndex({ db: hoopDb(pg), reader, queue, current: () => undefined, brief: null });
+  /** The legacy producer indexes one manifest revision, as the S3 notification consumer does. */
+  const upload = async (revision: number, etag: string | undefined) => {
+    const manifest = await transcript(store, [user(`turn ${revision}`)], { revision });
+    current = { manifest, etag };
+    await index.upsertRawPointer(
+      { traceId: manifest.trace_id, workspaceId: KEY.workspaceId, harness: KEY.harness, sessionId: KEY.sessionId, machineId: "m-1",
+        manifestKey: MANIFEST_KEY, scrubbed: true } as never,
+      { traceId: manifest.trace_id, orgId: KEY.orgId, workspaceId: KEY.workspaceId } as never,
+    );
+  };
+  const enable = async (global: boolean, workspace: boolean) => {
+    await pg.exec("DELETE FROM sessions.session_intel_controls WHERE feature = 'brief'");
+    await pg.query("INSERT INTO sessions.session_intel_controls (scope, feature, enabled, updated_by) VALUES ('global','brief',$1,'test')", [global]);
+    await pg.query(`INSERT INTO sessions.session_intel_controls (scope, org_id, workspace_id, feature, enabled, updated_by)
+      VALUES ('workspace',$1,$2,'brief',$3,'test')`, [KEY.orgId, KEY.workspaceId, workspace]);
+  };
+  const arms = async () => (await pg.query<{ revision: string; key: string; sha_ok: boolean; etag: string | null; ended: boolean }>(
+    `SELECT a.armed_revision::text AS revision, a.armed_key AS key, a.armed_sha = s.content_sha256 AS sha_ok,
+            a.armed_etag AS etag, a.armed_ended AS ended
+       FROM sessions.session_brief_arms a JOIN sessions.session_index s USING (org_id, workspace_id, harness, session_id, machine_id)`)).rows;
+  const wakeup = async () => (await pg.query<{ generation: string; due_s: number; pending_eq_evidence: boolean }>(
+    `SELECT generation::text, round(extract(epoch FROM due_at - pending_since))::int AS due_s,
+            pending_since = evidence_at AS pending_eq_evidence FROM sessions.session_brief_wakeups`)).rows;
+  const stored = async () => (await pg.query<{ revision: string; etag: string | null }>(
+    "SELECT revision::text, manifest_etag AS etag FROM sessions.session_index")).rows;
+  /** The arm record as stored, independent of the current pointer. */
+  const raw = async () => (await pg.query("SELECT armed_revision::text, armed_key, encode(armed_sha,'hex') AS sha, armed_etag, armed_ended FROM sessions.session_brief_arms")).rows;
+  return { pg, upload, enable, arms, raw, wakeup, stored };
+}
+
+describe("T144 arm trigger through the actual legacy producer (HoopDb indexer)", () => {
+  test("gate off (default, global only, workspace only): the producer indexes and nothing arms", async () => {
+    const s = await setup();
+    await s.upload(1, "e1");
+    for (const [g, w] of [[true, false], [false, true]] as const) {
+      await s.enable(g, w);
+      await s.upload(2 + Number(g), "e" + (2 + Number(g)));
+    }
+    expect((await s.stored()).length).toBe(1);
+    expect(await s.arms()).toEqual([]);
+    expect(await s.wakeup()).toEqual([]);
+  });
+
+  test("first commit arms its identity; first-brief due is pending + 8 s; an equal replay is refused and changes nothing", async () => {
+    const s = await setup();
+    await s.enable(true, true);
+    await s.upload(1, "e1");
+    expect(await s.arms()).toEqual([{ revision: "1", key: MANIFEST_KEY, sha_ok: true, etag: "e1", ended: false }]);
+    expect(await s.wakeup()).toEqual([{ generation: "1", due_s: 8, pending_eq_evidence: true }]);
+    const before = [await s.arms(), await s.wakeup()];
+    await s.upload(1, "e1"); // the same revision again: the fenced upsert is refused, the trigger never fires
+    expect([await s.arms(), await s.wakeup()]).toEqual(before);
+  });
+
+  test("changed versus retained etag: a NULL incoming etag keeps the stored one, arms ordinarily, unprovable", async () => {
+    const s = await setup();
+    await s.enable(true, true);
+    await s.upload(1, "e1");
+    await s.upload(2, undefined); // the store reported no etag
+    expect(await s.stored()).toEqual([{ revision: "2", etag: "e1" }]); // the writer retained revision 1's
+    expect(await s.arms()).toEqual([{ revision: "2", key: MANIFEST_KEY, sha_ok: true, etag: null, ended: false }]);
+    expect((await s.wakeup())[0]!.generation).toBe("2");
+    await s.upload(3, "e3"); // a changed etag is provable
+    expect(await s.arms()).toEqual([{ revision: "3", key: MANIFEST_KEY, sha_ok: true, etag: "e3", ended: false }]);
+    expect((await s.wakeup())[0]!).toEqual({ generation: "3", due_s: 8, pending_eq_evidence: false }); // first brief: pending + 8 s kept
+  });
+
+  test("a rolled-back producer transaction leaves arm and wakeup state unchanged", async () => {
+    const s = await setup();
+    await s.enable(true, true);
+    await s.upload(1, "e1");
+    const before = [await s.arms(), await s.wakeup(), await s.stored()];
+    await s.pg.exec("BEGIN");
+    await s.upload(2, "e2");
+    expect((await s.arms())[0]!.revision).toBe("2"); // armed inside the writer's transaction...
+    await s.pg.exec("ROLLBACK");
+    expect([await s.arms(), await s.wakeup(), await s.stored()]).toEqual(before); // ...and gone with it
+  });
+
+  test("a refresh (a brief exists) is due at LEAST(now + 600 s, pending + 3600 s); disabling the gate stops further arms", async () => {
+    const s = await setup();
+    await s.enable(true, true);
+    await s.upload(1, "e1");
+    await s.pg.query(`INSERT INTO sessions.session_briefs (org_id, workspace_id, harness, session_id, status, revision, title, description,
+        brief_revision, brief_source_revisions, brief_fingerprint, scrub_ruleset, scrub_version, prompt_version, engine_version, model, generated_at)
+      VALUES ($1,$2,$3,$4,'ready',1,'a title','a description',1,'{}',repeat('a',64),'relayhistory-scrub',1,'session-summary-v2','session-summary-v2:96bulls-v1','gpt-5.6-luna',now())`,
+      [KEY.orgId, KEY.workspaceId, KEY.harness, KEY.sessionId]);
+    await s.pg.exec("DELETE FROM sessions.session_brief_wakeups"); // the first brief ran
+    await s.upload(2, "e2");
+    expect(await s.wakeup()).toEqual([{ generation: "1", due_s: 600, pending_eq_evidence: true }]);
+    await s.enable(true, false);
+    const before = [await s.raw(), await s.wakeup()];
+    await s.upload(3, "e3");
+    expect((await s.stored())[0]!.revision).toBe("3");
+    expect([await s.raw(), await s.wakeup()]).toEqual(before); // the arm record stays at revision 2
+  });
+
+  test("a tombstone erases the arm record and does not arm; a later live revision re-arms fresh", async () => {
+    const s = await setup();
+    await s.enable(true, true);
+    await s.upload(1, "e1");
+    await s.pg.exec("UPDATE sessions.session_index SET deleted_at = now(), revision = revision + 1"); // an erase raising revision
+    expect(await s.arms()).toEqual([]);
+    expect(await s.wakeup()).toEqual([]);
+    await s.upload(5, "e5"); // a newer live revision revives the row: a fresh record
+    expect(await s.arms()).toEqual([{ revision: "5", key: MANIFEST_KEY, sha_ok: true, etag: "e5", ended: false }]);
+    expect(await s.wakeup()).toEqual([{ generation: "1", due_s: 8, pending_eq_evidence: true }]);
+  });
+});

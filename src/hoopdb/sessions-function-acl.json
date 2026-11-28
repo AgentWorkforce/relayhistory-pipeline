@@ -1654,6 +1654,15 @@
       "<owner>:EXECUTE",
       "session_directory_search_worker:EXECUTE"
     ],
+    "sessions.session_brief_arm_enabled(text,text)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_brief_arm_on_index()": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.session_brief_arm_v1(text,text,text,text,text,bigint,text,bytea,text,boolean)": [
+      "<owner>:EXECUTE"
+    ],
     "sessions.session_brief_document_authority(text,text[],text[])": [
       "<owner>:EXECUTE",
       "session_directory_search_worker:EXECUTE"

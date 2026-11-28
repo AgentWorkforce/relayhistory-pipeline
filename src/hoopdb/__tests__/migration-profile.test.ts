@@ -2731,9 +2731,19 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
     expect(await names()).toContain(TRAILING);
     expect(await trailingCol()).toBe(1);
     expect((await failure(rollback("20261105062350_buffered_search_feed_page_keyset.down.sql")))?.code).toBe("55000");
+    // It also refuses while an operator 'brief' control row exists (the down never deletes operator rows).
+    await db.query("INSERT INTO sessions.session_intel_controls (scope, feature, enabled, updated_by) VALUES ('global','brief',false,'test')");
+    expect((await failure(rollback("20261105062520_session_brief_trailing.down.sql")))?.code).toBe("55000");
+    expect(await names()).toContain(TRAILING);
+    await db.query("DELETE FROM sessions.session_intel_controls WHERE feature='brief'");
     await rollback("20261105062520_session_brief_trailing.down.sql");
     expect(await names()).not.toContain(TRAILING);
     expect(await trailingCol()).toBe(0);
+    expect(await relation("sessions.session_brief_arms")).toBeNull();
+    expect((await db.query<{ n: number }>("SELECT count(*)::int n FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='sessions' AND p.proname IN ('session_brief_arm_v1','session_brief_arm_enabled','session_brief_arm_on_index')")).rows[0]!.n).toBe(0);
+    expect((await db.query<{ n: number }>("SELECT count(*)::int n FROM pg_trigger WHERE tgname='session_brief_arm_on_index'")).rows[0]!.n).toBe(0);
+    expect((await procSrc("sessions.session_briefs_forget()")).s).toBe(bodyOf("20261102000000_session_briefs.sql", "session_briefs_forget", "$forget$"));
+    expect((await failure(db.query("INSERT INTO sessions.session_intel_controls (scope, feature, enabled, updated_by) VALUES ('global','brief',false,'test')")))?.code).toBe("23514");
     expect((await failure(rollback("20261105062520_session_brief_trailing.down.sql")))?.code).toBe("55000");
     // 20261105062350 (the buffered feed page keyset) is then newest: 062340's down refuses (55000) while it is applied; its
     // lane-generated, checksum-pinned down restores 043870's exact page function (body and proconfig), removes its
