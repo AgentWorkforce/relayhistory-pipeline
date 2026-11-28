@@ -1125,6 +1125,17 @@ describe("pull request linking", () => {
     expect(() => parseForge(pr(1))).toThrow(/headSameRepo/u);
   });
 
+  test("a PR lands at a cut only when its merge precedes the cut, whatever landedAt says", () => {
+    const pr = (over: Record<string, unknown>) => ({ prs: [{ ref: "https://github.com/example/widgets/pull/31", state: "merged" as const, at: T("02T02:00:00"), base: "main", branch: "fix/m", headSameRepo: true, mergeCommit: "f".repeat(40), landedAt: T("03T00:00:00"), ...over }], commits: [], flags: [] });
+    const onM = sess({ keys: keys({ branches: ["fix/m"] }), built: [{ id: "y", kind: "claim", what: "c", ref: null, at: T("02T00:30:00"), session: { source: "claude", sessionId: "s" }, outcomeId: null, evidence: [] }] });
+    expect(deriveState([onM], pr({ mergedAt: T("03T00:00:00") }), T("05T00:00:00"))).toMatchObject({ state: "shipped", basis: "forge" });
+    // landedAt before the cut, mergedAt at or after it: not yet merged at the cut, so no landing.
+    expect(deriveState([onM], pr({ mergedAt: T("05T00:00:00") }), T("05T00:00:00")).state).toBe("in_progress");
+    expect(deriveState([onM], pr({ mergedAt: T("06T00:00:00") }), T("05T00:00:00")).state).toBe("in_progress");
+    // An undated merge has no known landing either.
+    expect(deriveState([onM], pr({ mergedAt: null }), T("05T00:00:00")).state).toBe("in_progress");
+  });
+
   test("a PR links by a session's commit only through a merge known before the cut", () => {
     const X = "1234567".padEnd(40, "0");
     const at = (n: number) => T(`0${n}T00:00:00`);
@@ -1172,5 +1183,23 @@ describe("pull request linking", () => {
     expect(out).toHaveLength(1);
     expect(out[0]!.sessions.map((s) => [s.sessionId, s.role])).toEqual([["w", "founding"], ["a", "contributing"]]);
     expect(out[0]!.asked.map((a) => a.text)).toEqual(["fix the lease bug"]);
+  });
+
+  test("a later approval assessor neither hides the worker's unmet gaps nor resets staleness", () => {
+    const merged = { prs: [{ ref: "https://github.com/example/widgets/pull/21", state: "merged" as const, at: T("02T02:00:00"), mergedAt: T("03T00:00:00"), base: "main", branch: "fix/g", headSameRepo: true }], commits: [], flags: [] };
+    const gap = { id: "g", kind: "unmet" as const, text: "retries are not wired", askedId: null, at: T("02T00:50:00"), session: { source: "claude" as const, sessionId: "w" }, evidence: [] };
+    const work = sess({ sessionId: "w", gaps: [gap], keys: keys({ branches: ["fix/g"] }) });
+    // As buildFeatures passes it: an assessor contributes keys and time only, its analysis emptied.
+    const assessor = sess({ source: "codex", sessionId: "a", role: "approval_assessor", startedAt: T("04T00:00:00"), endedAt: T("04T01:00:00"), keys: keys({ branches: ["fix/g"] }) });
+    expect(deriveState([work], merged, T("10T00:00:00")).state).toBe("partial");
+    expect(deriveState([work, assessor], merged, T("10T00:00:00")).state).toBe("partial");
+    // Staleness: 21 days after the worker's last activity, an assessor 20 days later does not revive the feature.
+    const built = [{ id: "c", kind: "claim" as const, what: "c", ref: null, at: T("02T00:30:00"), session: { source: "claude" as const, sessionId: "w" }, outcomeId: null, evidence: [] }];
+    const idle = sess({ sessionId: "w", built, keys: keys({ branches: ["fix/none"] }) });
+    const late = { ...assessor, startedAt: T("22T00:00:00"), endedAt: T("22T01:00:00") };
+    const cut = "2026-11-25T00:00:00.000Z";
+    const empty = { prs: [], commits: [], flags: [] };
+    expect(deriveState([idle], empty, cut).state).toBe("abandoned");
+    expect(deriveState([idle, late], empty, cut).state).toBe("abandoned");
   });
 });

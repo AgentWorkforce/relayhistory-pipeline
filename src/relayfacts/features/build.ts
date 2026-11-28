@@ -120,9 +120,12 @@ export function deriveState(sessions: readonly SessionFacts[], forgeIn: ForgeFac
     for (const m of t.matchAll(FLAG)) flags.add(m[0]);
     for (const m of t.matchAll(SETTING)) if (documented.has(m[0])) flags.add(m[0]);
   }
-  const lastActivity = sessions.map((s) => s.endedAt).sort(textCompare).pop() ?? asOf;
+  // Activity and the latest analysis are the working sessions': an approval assessor reviews work, never does it, so
+  // a later assessor neither resets staleness nor stands in for the worker's latest gaps (its own are emptied).
+  const working = sessions.filter((s) => s.role !== "approval_assessor");
+  const lastActivity = working.map((s) => s.endedAt).sort(textCompare).pop() ?? asOf;
   const stale = Date.parse(asOf) - Date.parse(lastActivity) > ABANDON_AFTER_MS;
-  const latest = [...sessions].sort((a, b) => textCompare(a.endedAt, b.endedAt)).pop();
+  const latest = [...working].sort((a, b) => textCompare(a.endedAt, b.endedAt)).pop();
   // Partial means the request is materially unfinished (an unmet ask), not that follow-ups were listed:
   // almost every analysis lists "remaining" items, so `open` gaps never make a landed feature partial.
   const openGaps = (latest?.gaps ?? []).filter((g) => g.kind === "unmet");
@@ -153,7 +156,8 @@ export function deriveState(sessions: readonly SessionFacts[], forgeIn: ForgeFac
   // PR into a trunk or release branch is the later merge that brought it in. With no `landedAt`, a PR into another
   // base has no known landing (its trunk merge is not a shipment); one into the default branch, or from a forge
   // that records no base, landed at `mergedAt`.
-  const prLanding = (p: (typeof prs)[number]) => (p.state !== "merged" ? null : p.landedAt !== undefined ? p.landedAt
+  // A landing never precedes its own merge: a PR whose merge is not known before the cut has no landing at it.
+  const prLanding = (p: (typeof prs)[number]) => (p.state !== "merged" || !p.mergedAt || p.mergedAt >= asOf ? null : p.landedAt !== undefined ? p.landedAt
     : p.base && p.base !== defaultBranch ? null : p.mergedAt ?? null);
   const merges: Transition[] = [
     ...prs.flatMap((p) => { const at = prLanding(p); return at && at < asOf ? [{ at, what: `merged ${p.ref.replace("https://github.com/", "")}${p.base && p.base !== defaultBranch ? ` into ${p.base}, on ${defaultBranch}` : ""}` }] : []; }),
