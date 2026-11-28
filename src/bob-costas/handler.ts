@@ -65,6 +65,12 @@ export interface BobCostasDeps {
   /** The summary input caps (BOB_COSTAS_INPUT_SAMPLING, BOB_COSTAS_MAX_*); defaults to DEFAULT_SUMMARY_INPUT_CAPS. */
   inputCaps?: SummaryInputCaps;
   /**
+   * BOB_COSTAS_READ_DEADLINE_MS: how long one delivery's input read may take (default 150 s,
+   * clamped to 10-240 s), kept below the worker lease (WORKER_LEASE_SECONDS, 300 s) plus the
+   * model timeout so a slow read fails in-process instead of tripping liveness (loop_stalled).
+   */
+  readDeadlineMs?: number;
+  /**
    * Summaries regeneration flags (push A). undefined reads them from the environment when the
    * handler is built; null forces them off. With every flag off the handler runs today's queries only.
    */
@@ -191,7 +197,7 @@ function sessionLocation(m: ManifestV1, manifestKey: string) {
 }
 
 /** Reads the scrubbed chunks and digests them; no model call. */
-async function loadDigest(m: ManifestV1, deps: BobCostasDeps, manifestKey: string): Promise<Digested> {
+async function loadDigest(m: ManifestV1, deps: BobCostasDeps, manifestKey: string, attempt: number): Promise<Digested> {
   // Scrub quarantine: an unscrubbed session is never read.
   if (!m.raw.scrub) return { status: "quarantined" };
   // A set maximum refuses a ruleset newer than this reader supports before any chunk GET.
@@ -207,10 +213,18 @@ async function loadDigest(m: ManifestV1, deps: BobCostasDeps, manifestKey: strin
       store: deps.store,
       ...(deps.readerMaxRuleset === undefined ? {} : { readerMaxRuleset: deps.readerMaxRuleset }),
       ...(deps.inputCaps ? { caps: deps.inputCaps } : {}),
+      deadlineAt: (deps.now ? deps.now().getTime() : Date.now()) + readDeadlineMs(deps),
+      attempt,
+      ...(deps.now ? { now: () => deps.now!().getTime() } : {}),
     });
   } catch (err) {
     // Privacy first: clear the envelope session's summary, then dead-letter.
     if (err instanceof PipelineError && err.code === "summary_input_incomplete")
+      return { status: "quarantined", failAfterPublish: err.code };
+    // A redelivered read that again could not finish in time: clear any earlier summary (it may
+    // describe content this read could not verify) and dead-letter now, instead of re-running a
+    // read that cannot complete until liveness kills the pod. A first-delivery deadline retries.
+    if (err instanceof PipelineError && err.code === "summary_read_deadline" && !err.retryable)
       return { status: "quarantined", failAfterPublish: err.code };
     throw err;
   }
@@ -229,9 +243,10 @@ async function buildOutcome(
   deps: BobCostasDeps,
   manifestKey: string,
   orgId: string,
+  attempt: number,
 ): Promise<Outcome> {
   const none = { tokensIn: 0, tokensOut: 0, records: 0 };
-  const read = await loadDigest(m, deps, manifestKey);
+  const read = await loadDigest(m, deps, manifestKey, attempt);
   if (read.status === "quarantined" && read.failAfterPublish) return { status: "quarantined", ...none, failAfterPublish: read.failAfterPublish };
   if (read.status !== "digest") return { status: read.status, ...none, ...(read.status === "empty" ? { turns: 0 } : {}) };
   const digest = read.digest;
@@ -316,7 +331,8 @@ async function regenDue(
   // Same revision and content: a stamped row covers exactly the turns it was built from. Only a row
   // written before the migration (covered_turns NULL, "uncovered") needs the digest.
   if (!turns.enabled || row.covered_turns !== null) return null;
-  const digest = await loadDigest(m, deps, manifestKey);
+  // A regeneration decision, not a delivery: the read deadline applies, retryable (attempt 1).
+  const digest = await loadDigest(m, deps, manifestKey, 1);
   // No digest (empty, or a manifest no longer readable): nothing to regenerate from; the stamp of 0
   // below keeps the sweep's "uncovered" branch from queueing the row again every tick.
   const turnsNow = digest.status === "digest" ? digest.digest.userTurnCount : 0;
@@ -345,13 +361,19 @@ async function regenDue(
   return null;
 }
 
+/** BOB_COSTAS_READ_DEADLINE_MS, default 150 s, clamped 10-240 s (below the 300 s worker lease). */
+export function readDeadlineMs(deps: Pick<BobCostasDeps, "readDeadlineMs">, env: NodeJS.ProcessEnv = process.env): number {
+  const raw = deps.readDeadlineMs ?? Number(env.BOB_COSTAS_READ_DEADLINE_MS ?? 150_000);
+  return Math.min(240_000, Math.max(10_000, Number.isFinite(raw) ? raw : 150_000));
+}
+
 export function bobCostasHandler(
   kind: SummaryKind,
   deps: BobCostasDeps,
 ): StageHandler {
   const regenConfig = deps.regen === undefined ? bobCostasRegenFromEnv() : deps.regen;
   const coverage = regenConfig && regenActive(regenConfig.settings) ? regenConfig : null;
-  return async (message, recorder) => {
+  return async (message, recorder, attempt) => {
     const pointer = message.payload as RawPointer;
     if (!pointer || typeof pointer.manifestKey !== "string")
       throw new PipelineError(
@@ -526,7 +548,7 @@ export function bobCostasHandler(
       return { status: "skipped", reason: "summary_current" };
     }
 
-    const outcome = await buildOutcome(kind, m, deps, pointer.manifestKey, message.ctx.orgId);
+    const outcome = await buildOutcome(kind, m, deps, pointer.manifestKey, message.ctx.orgId, attempt ?? 1);
     const loc = sessionLocation(m, pointer.manifestKey);
     const key = summaryObjectKey(loc, kind);
     const current = { revision: m.revision, manifestSha256: manifestSha256(m) };
