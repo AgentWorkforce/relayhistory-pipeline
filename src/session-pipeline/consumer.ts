@@ -263,7 +263,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
     }
   }
 
-  const scopes = new Map<string, { scope: SessionScope; messageIds: string[]; manifestKey: string; covered: Covered }>();
+  const scopes = new Map<string, { scope: SessionScope; messageIds: string[]; manifestKey: string; covered: Covered; live: LiveKey[] }>();
   for (const { event: carriedEvent, messageIds, covered } of byKey.values()) {
     const started = Date.now();
     // The carried time is telemetry only: no stage sees it.
@@ -318,10 +318,14 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
       });
       const id = scopeId(outcome.scope);
       const held = scopes.get(id);
+      // The key this pointer pass just READ, with the ETag of that read (never the event's): the skip-current
+      // physical-currency proof. A delete, or a read without an ETag, is no proof.
+      const liveKey: LiveKey = { key: outcome.manifestKey, ...(outcome.liveEtag ? { etag: outcome.liveEtag } : {}), deleted: outcome.status === "deleted" };
       if (held) {
         held.messageIds.push(...messageIds);
+        held.live.push(liveKey);
         merge(held.covered, covered);
-      } else scopes.set(id, { scope: outcome.scope, messageIds: [...messageIds], manifestKey: outcome.manifestKey, covered: { ...covered } });
+      } else scopes.set(id, { scope: outcome.scope, messageIds: [...messageIds], manifestKey: outcome.manifestKey, covered: { ...covered }, live: [liveKey] });
     } catch (error) {
       const { fields, code } = errorCodeFields(error);
       // A 40001 / XX000 (the error's own string code, never the name fallback) also logs which known failure it was
@@ -361,7 +365,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
     }catch(error){log.warn("large scope job state unavailable",{stage:"large-read",...ids,...errorFields(error)})}
   }
   if (deps.search) {
-    for (const { scope, messageIds, manifestKey, covered } of scopes.values()) {
+    for (const { scope, messageIds, manifestKey, covered, live } of scopes.values()) {
       if (delegated.has(scopeId(scope)) || messageIds.every((id) => failed.has(id))) continue;
       const started = Date.now();
       const phase = searchIndexPhaseMetrics();
@@ -382,7 +386,14 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
           log.info("search index past the batch deadline, requeued", { stage: "search-index", org_id: scope.orgId, session_id: scope.sessionId, reason: "stream_batch_deadline" });
           continue;
         }
-        const result = await indexSearchScope(scope, { ...deps.search, metrics: phase });
+        // SEARCH_INDEX_SKIP_CURRENT_ENABLED only: alreadyCurrent compares manifest keys and revision numbers, so a
+        // same-key, same-revision replacement (B's notification lost, the pointer row still at A) would credit a
+        // delayed A as current and skip before reading B. Keep skip-current only with PHYSICAL proof that every live
+        // pointer row names the object this batch just read; otherwise the pass runs with skip-current off.
+        // Flag off: not computed, no extra statement.
+        const physicallyCurrent = deps.search.skipCurrent ? await pointerRowsAreLive(deps.pointer.db, scope, live).catch(() => false) : undefined;
+        const searchDeps = deps.search.skipCurrent && physicallyCurrent !== true ? { ...deps.search, skipCurrent: false } : deps.search;
+        const result = await indexSearchScope(scope, { ...searchDeps, metrics: phase });
         if (result.busy) {
           // The running pass may have read S3 before this event's write: run again later.
           if (!deps.requeue) throw new Error("scope busy and no requeue");
@@ -500,4 +511,33 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
     await shortenRetries(ids.map((id) => handles.get(id)), deps.retryVisibility);
   }
   return { batchItemFailures: [...failed].map((itemIdentifier) => ({ itemIdentifier })) };
+}
+
+/** One key the pointer stage read in this batch: the ETag of that read (absent: no proof), or a delete. */
+export interface LiveKey { key: string; etag?: string; deleted: boolean }
+
+const unquoteEtag = (v: string | null | undefined) => (v ? v.replace(/^"|"$/g, "") : undefined);
+
+/**
+ * Skip-current physical currency: true only when EVERY live pointer row of the scope names a key this batch's pointer
+ * stage read, and stores exactly the ETag of that read. A delete in the batch, a key read without an ETag, a live
+ * sibling row this batch did not read, or no live row at all: no proof (false), so the pass runs.
+ */
+export async function pointerRowsAreLive(db: PointerDeps["db"], scope: SessionScope, live: readonly LiveKey[]): Promise<boolean> {
+  if (live.length === 0 || live.some((k) => k.deleted || !k.etag)) return false;
+  const read = new Map<string, string>();
+  for (const k of live) {
+    const e = unquoteEtag(k.etag)!;
+    const prior = read.get(k.key);
+    if (prior !== undefined && prior !== e) return false;
+    read.set(k.key, e);
+  }
+  const { rows } = await db.query<{ manifest_key: string; manifest_etag: string | null }>(
+    `SELECT manifest_key, manifest_etag FROM sessions.session_index
+      WHERE org_id = $1 AND workspace_id = $2 AND harness = $3
+        AND (session_id = $4 OR canonical_session_id = $4) AND deleted_at IS NULL`,
+    [scope.orgId, scope.workspaceId, scope.harness, scope.sessionId],
+  );
+  if (rows.length === 0) return false;
+  return rows.every((r) => { const e = read.get(r.manifest_key); return e !== undefined && unquoteEtag(r.manifest_etag) === e; });
 }
