@@ -146,12 +146,18 @@ export function guardPoolClients(pool: pg.Pool): pg.Pool {
       const c = config as { submit?: unknown; handleError?: unknown; callback?: unknown } | null;
       if (c && typeof c.submit === "function") {
         // Submittable (pg.Query, pg-cursor, pg-query-stream): every error, the read timeout included, reaches handleError.
-        const he = c.handleError;
-        if (typeof he === "function" && !submitted.has(c)) {
+        // A callback-bearing one (own .callback, or one pg adopts from the values/callback argument) has that callback
+        // invoked by the read timeout BEFORE handleError runs (nextTick), so wrap the effective callback before pg
+        // captures it; handleError stays wrapped for the callback-less forms.
+        if (!submitted.has(c)) {
           submitted.add(c);
-          c.handleError = function (this: unknown, err: unknown, ...rest: unknown[]) { mark(err); return (he as (...a: unknown[]) => unknown).call(this, err, ...rest); };
+          const he = c.handleError;
+          if (typeof he === "function")
+            c.handleError = function (this: unknown, err: unknown, ...rest: unknown[]) { mark(err); return (he as (...a: unknown[]) => unknown).call(this, err, ...rest); };
+          const own = typeof c.callback === "function" ? c.callback : typeof values === "function" ? values : typeof callback === "function" ? callback : undefined;
+          if (own) c.callback = wrapCb(own as QCb);
         }
-        return query(config, values, callback);
+        return query(config);
       }
       if (typeof values === "function") return query(config, wrapCb(values as QCb));
       if (typeof callback === "function") return query(config, values, wrapCb(callback as QCb));
@@ -171,7 +177,13 @@ export function guardPoolClients(pool: pg.Pool): pg.Pool {
     return client;
   };
   (pool as unknown as { connect: unknown }).connect = (cb?: Cb) => {
-    if (cb) return connect((err, c, done) => cb(err, c ? checkout(c) : c, c ? (e?: unknown) => c.release(e as Error) : done));
+    // done() is bound to THIS checkout's release (captured now, never re-read from the client): a stale done() called
+    // after the client was re-checked-out hits pg-pool's own already-released refusal instead of freeing the new borrower.
+    if (cb) return connect((err, c, done) => {
+      if (!c) return cb(err, c, done);
+      const mine = checkout(c).release;
+      cb(err, c, (e?: unknown) => mine(e as Error));
+    });
     return (connect() as Promise<pg.PoolClient>).then(checkout);
   };
   return pool;

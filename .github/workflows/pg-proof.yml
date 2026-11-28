@@ -264,9 +264,9 @@ jobs:
         run: |
           set -o pipefail
           bun test --timeout 120000 src/shared/__tests__/hoopdb-pool-stall.postgres.test.ts 2>&1 | tee hoopdb-pool-stall-pg.log
-          # The proof must have RUN: 7 passing tests today and no skipped one.
+          # The proof must have RUN: 9 passing tests today and no skipped one.
           if grep -Eq '^ *[1-9][0-9]* skip' hoopdb-pool-stall-pg.log; then echo "::error title=pg-proof::HoopDb pool stall tests skipped"; exit 1; fi
-          grep -Eq '^ *([7-9]|[1-9][0-9]+) pass' hoopdb-pool-stall-pg.log || { echo "::error title=pg-proof::HoopDb pool stall pass count below 7"; exit 1; }
+          grep -Eq '^ *(9|[1-9][0-9]+) pass' hoopdb-pool-stall-pg.log || { echo "::error title=pg-proof::HoopDb pool stall pass count below 9"; exit 1; }
       - name: Prove the self-host erase serializes with a concurrent claim on the fence lock (044010)
         env:
           SESSION_INGEST_TEST_PG_URL: postgres://postgres@127.0.0.1:5432/postgres

@@ -138,6 +138,42 @@ test.skipIf(!url)("SUBMITTABLE form (pg.Query, no callback), replies black-holed
   await p.end();
 });
 
+test.skipIf(!url)("SUBMITTABLE WITH CALLBACK (pg.Query + cb), replies black-holed: the callback runs before handleError, and a release() inside it still destroys the client (review HOLD f96d4ec1)", async () => {
+  const p = guardPoolClients(new pg.Pool(hoopDbPoolOptions(dbUrl, { ...WORKER, HOOPDB_POOL_MAX: "1" })));
+  const c = await p.connect();
+  const stalledPid = await pidOf(c);
+  blackhole = true;
+  const err = await new Promise<unknown>((resolve) => {
+    const q = new pg.Query("SELECT 1", [], (e: unknown) => { c.release(); resolve(e); });
+    c.query(q as never);
+  });
+  expect(String(err)).toMatch(/timeout/i);
+  blackhole = false;
+  await new Promise((r) => setTimeout(r, 50));
+  const n = await p.connect(); // max 1: the only slot must be a NEW backend
+  expect(await pidOf(n)).not.toBe(stalledPid);
+  n.release();
+  await p.end();
+});
+
+test.skipIf(!url)("callback connect: a STALE done() from an earlier checkout never frees the current borrower (review HOLD f96d4ec1)", async () => {
+  const p = guardPoolClients(new pg.Pool(hoopDbPoolOptions(dbUrl, { ...WORKER, HOOPDB_POOL_MAX: "1" })));
+  type Done = (e?: unknown) => void;
+  const take = () => new Promise<{ c: pg.PoolClient; done: Done }>((resolve, reject) =>
+    (p.connect as unknown as (cb: (e: Error | undefined, c: pg.PoolClient, d: Done) => void) => void)((e, c, d) => e ? reject(e) : resolve({ c, done: d })));
+  const first = await take();
+  first.done();
+  const second = await take();
+  expect(second.c).toBe(first.c); // max 1: the same client object is the current borrower
+  let threw = false;
+  try { first.done(); } catch { threw = true; }
+  expect(threw).toBe(true); // pg-pool's own "already released" refusal, as with stock pg
+  expect(p.idleCount).toBe(0); // the current borrower's checkout is intact
+  expect(Number((await second.c.query<{ one: number }>("SELECT 1 AS one")).rows[0]!.one)).toBe(1);
+  second.done();
+  await p.end();
+});
+
 test.skipIf(!url)("inTransaction with a stalled statement: bounded exit, ROLLBACK attempted, client destroyed, a later transaction commits", async () => {
   const p = pool(); const db = { pool: p };
   blackhole = false;
