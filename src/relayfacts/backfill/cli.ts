@@ -39,7 +39,7 @@ import { errorCode, printable, UsageError } from "../errors.ts";
 import { ScopeError } from "./scope.ts";
 
 export { errorCode };
-import { extractArtifacts } from "./artifacts.ts";
+import { extractArtifacts, rootEventCount } from "./artifacts.ts";
 import { attributeRepo } from "./locate.ts";
 import { bindScope, readScope, type CollectionScope } from "./scope.ts";
 
@@ -117,26 +117,29 @@ export function scopedSessions(lines: Record<string, unknown>[], scope: BoundSco
 }
 
 /**
- * Why a collected session is outside the window [since, until), or null when it is inside. The test is the
- * session's own event times: every evidence pointer of its analysis and every build-evidence event (both from
- * the canonical events, not the model). The directory's last_activity_at is not used: a re-upload moves it (on
- * the cloud collection, 387 of 661 sessions listed active Nov 21-22 held only September and October events).
+ * Why a collected session is outside the window [since, until), or null when it is inside. The test is the root
+ * session's own canonical events, counted in full at the artifacts harvest (`rootEvents`, backfill/artifacts.ts):
+ * never the analysis's evidence pointers (a bounded sample, which can omit the only event inside the window and can
+ * cite a related session's events) and never the directory's times (a re-upload moves them: on the cloud collection,
+ * 387 of 661 sessions listed active Nov 21-22 held only September and October events). A session without that count
+ * (no artifacts row, or one harvested before it existed) is not admitted: re-run `artifacts` for it.
  */
-export function outsideWindow(row: { snapshot?: unknown; artifacts?: unknown }, since: string, until: string): "no_event_times" | "events_outside_window" | null {
-  const times: string[] = [];
-  const refs = (row.snapshot as { evidence?: { references?: Array<{ at?: unknown }> } } | undefined)?.evidence?.references ?? [];
-  for (const r of refs) { const t = typeof r.at === "string" ? utc(r.at) : null; if (t) times.push(t); }
-  for (const list of Object.values((row.artifacts ?? {}) as Record<string, unknown>))
-    if (Array.isArray(list)) for (const e of list) { const at = (e as { at?: unknown })?.at; const t = typeof at === "string" ? utc(at) : null; if (t) times.push(t); }
-  if (!times.length) return "no_event_times";
-  const from = requireUtc(since, "since"), to = requireUtc(until, "until");
-  return times.some((t) => t >= from && t < to) ? null : "events_outside_window";
+export function outsideWindow(rootEvents: unknown, since: string, until: string): "no_root_event_count" | "no_event_times" | "events_outside_window" | null {
+  if (rootEvents === undefined || rootEvents === null) return "no_root_event_count";
+  const r = rootEvents as Record<string, unknown>;
+  const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+  if (typeof r !== "object" || !count(r.events) || !count(r.inWindow) || !count(r.undated) || (r.inWindow as number) > (r.events as number))
+    throw new UsageError("seal: a malformed rootEvents count");
+  // Counted for exactly this window: one for another window says nothing about this one.
+  if (r.since !== requireUtc(since, "since") || r.until !== requireUtc(until, "until")) throw new UsageError("seal: rootEvents were counted for another window");
+  if (r.events === 0) return "no_event_times";
+  return (r.inWindow as number) > 0 ? null : "events_outside_window";
 }
 
 /** Every coding session the directory lists for the tenant inside the scope's window: key -> lastActivityAt. */
 async function directoryWindow(source: { run: Parameters<typeof directoryRows>[0]; cfg: Parameters<typeof directoryRows>[1] }, scope: CollectionScope): Promise<Map<string, string>> {
   const out = new Map<string, string>();
-  for await (const row of directoryRows(source.run, source.cfg, scope.since, scope.until))
+  for await (const row of directoryRows(source.run, source.cfg, scope.since))
     if (!NON_CODING_HARNESSES.has(row.harness)) out.set(`${row.harness}\u0000${row.sessionId}`, row.lastActivityAt);
   return out;
 }
@@ -171,7 +174,7 @@ export async function main(argv: string[]): Promise<number> {
     const users = new Map<string, number>();
     let repoRows = 0;
     try {
-      for await (const row of directoryRows(tenantRunner(p), cfg, window.since, window.until)) {
+      for await (const row of directoryRows(tenantRunner(p), cfg, window.since)) {
         const c = (counts[row.harness] ??= { all: 0, repo: 0 });
         c.all++;
         if (!NON_CODING_HARNESSES.has(row.harness) && rowInRepo(row, repos)) {
@@ -198,6 +201,7 @@ export async function main(argv: string[]): Promise<number> {
     // A directory collected before opaque names would hold the same session twice: refuse it.
     for (const d of [sessionsDir, artifactsDir]) if (d.list(".json").some((f) => !/^[0-9a-f]{32}\.json$/u.test(f))) throw new UsageError("seal: files without opaque names found: migrate or recollect this directory");
     const excluded: Record<string, number> = {};
+    const rootEventsBy = new Map<string, unknown>();
     const lines = sessionsDir.list(".json").map((f) => {
       const { scope: rowScope, ...row } = JSON.parse(sessionsDir.read(f));
       // Row provenance: only rows this scope's commands wrote, under the name derived from their own key.
@@ -207,16 +211,18 @@ export async function main(argv: string[]): Promise<number> {
         // Bound to the same session as the row it joins: scope, harness, session id and the name derived from them.
         if (a.scope !== scope.id || a.harness !== row.source || a.sessionId !== row.sessionId) throw new UsageError("seal: an artifacts row was not collected under this scope for this session");
         row.artifacts = a.artifacts;
+        rootEventsBy.set(f, a.rootEvents);
       }
       const parents = parentsBy.get(`${row.source}\u0000${row.sessionId}`);
       if (parents?.length) row.context = { ...row.context, parentSessionIds: parents };
-      return row;
-    }).filter((row) => {
-      // The window is the session's own events, never the directory's last-activity time (which a re-upload moves).
-      const why = outsideWindow(row, scope.since, scope.until);
+      return { f, row };
+    }).filter(({ f }) => {
+      // The window is the root session's own canonical events (counted at harvest), never the analysis sample or the
+      // directory's times (which a re-upload moves).
+      const why = outsideWindow(rootEventsBy.get(f), scope.since, scope.until);
       if (why) excluded[why] = (excluded[why] ?? 0) + 1;
       return why === null;
-    }).map((row) => JSON.stringify(row));
+    }).map(({ row }) => JSON.stringify(row));
     const corpus = out.child("corpus");
     const sessions = `${lines.join("\n")}\n`;
     const forge = JSON.stringify(parseForge(JSON.parse(readPrivateFile(values.forge))));
@@ -260,7 +266,7 @@ export async function main(argv: string[]): Promise<number> {
       const scope = bind(out, source.cfg);
       const seen = new Set(readLines(out, "locate.jsonl").map((r) => `${r.harness}\u0000${r.sessionId}`));
       const rows: DirectoryRow[] = [];
-      for await (const row of directoryRows(source.run, source.cfg, window.since, window.until))
+      for await (const row of directoryRows(source.run, source.cfg, window.since))
         if (!NON_CODING_HARNESSES.has(row.harness) && row.eventCount >= minEvents && !seen.has(`${row.harness}\u0000${row.sessionId}`)) rows.push(row);
       // A seeded sample (--max) is spread across the window rather than the newest rows.
       let x = 0x9e3779b9;
@@ -310,8 +316,10 @@ export async function main(argv: string[]): Promise<number> {
       console.log(JSON.stringify({ event: "start", todo: todo.length, excluded: listed.excluded }));
       await pool(todo, Number(values.concurrency ?? 8), async (r) => {
         try {
-          const a = extractArtifacts(await source.canonical(r.harness, r.sessionId), r.repo);
-          dir.write(fileName(r), JSON.stringify({ scope: scope.id, harness: r.harness, sessionId: r.sessionId, artifacts: a }));
+          const rows = await source.canonical(r.harness, r.sessionId);
+          const a = extractArtifacts(rows, r.repo);
+          const rootEvents = rootEventCount(rows, r.sessionId, scope.since, scope.until);
+          dir.write(fileName(r), JSON.stringify({ scope: scope.id, harness: r.harness, sessionId: r.sessionId, artifacts: a, rootEvents }));
           done++; consecutiveFaults = 0;
         } catch (error) {
           const code = errorCode(error);
@@ -344,7 +352,7 @@ export async function main(argv: string[]): Promise<number> {
           taskTitle: null, parentSessionIds: [], userIds: [], eventCount: 0,
         });
       } else {
-        for await (const row of directoryRows(source.run, source.cfg, scope.since, scope.until))
+        for await (const row of directoryRows(source.run, source.cfg, scope.since))
           if (!NON_CODING_HARNESSES.has(row.harness) && rowInRepo(row, scope.repos)) rows.push(row);
       }
       rows.sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));

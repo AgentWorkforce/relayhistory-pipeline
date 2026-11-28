@@ -32,6 +32,30 @@ export interface SessionArtifacts {
   branches: Array<ArtifactEvent & { branch: string; via: "command" | "mention" }>;
 }
 
+/** The canonical event table: one row per event of the session (the analysis's own `rootEventCount` counts these). */
+export const CANONICAL_EVENT_TABLE = "convergence_events";
+/**
+ * The root session's own canonical events, counted in full against the collection window [since, until): how many
+ * carry a valid time (`events`), how many of those fall inside (`inWindow`), and how many have none (`undated`). Only
+ * event rows count (catalog, directory and marker rows carry the directory's or derived times), and only rows whose
+ * `session_id` is this session: a related session's activity cannot place this one in the window. Seal admits a
+ * session by `inWindow` alone.
+ */
+export function rootEventCount(rows: ReadonlyArray<{ table: string; row: Record<string, unknown> }>, sessionId: string, since: string, until: string):
+  { since: string; until: string; events: number; inWindow: number; undated: number } {
+  const from = utc(since), to = utc(until);
+  if (from === null || to === null) throw new Error("rootEventCount: since and until must be valid instants");
+  let events = 0, inWindow = 0, undated = 0;
+  for (const { table, row } of rows) {
+    if (table !== CANONICAL_EVENT_TABLE || row.session_id !== sessionId) continue;
+    const t = timeOf(row.ts);
+    if (t === null) { undated++; continue; }
+    events++;
+    if (t >= from && t < to) inWindow++;
+  }
+  return { since: from, until: to, events, inWindow, undated };
+}
+
 export const ARTIFACT_BOUNDS = { pushes: 200, commits: 200, prs: 50, taskRefs: 10, files: 500, branches: 50 } as const;
 const BRANCH_COMMANDS = [
   /\bgit\s+push\b(?:\s+-{1,2}[A-Za-z-]+)*\s+(?:-u\s+)?origin\s+(?:HEAD:)?(?:refs\/heads\/)?([A-Za-z0-9._-]+\/[A-Za-z0-9._/-]+)/gu,

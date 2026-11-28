@@ -193,9 +193,14 @@ must cite evidence ids that the scorer checks.
     runs past the delete-by date. Every row a command writes carries the scope's id (the sha256 of
     `scope.json`), and `seal` admits no other row and no row under a name not derived from its own key.
     Session lists come only from the same collection's own `locate.jsonl` (the repository attribution
-    this tool derived from canonical evidence), cut to the scope's repositories and to what the
-    directory itself lists for the tenant inside the window, with the directory's own time; the rest
-    are counted by reason. Without `--from-locate`, `analyse` selects only sessions whose directory git
+    this tool derived from canonical evidence), cut to the scope's repositories and to the directory's
+    candidates for the window: every row whose last activity is at or after its start, with no upper
+    bound (a re-upload moves a row's created and last-activity times later, so bounding either at the
+    window's end would drop a session whose own events lie inside it); the rest are counted by reason.
+    Membership of the window is decided at `seal` from the root session's own canonical events, counted
+    in full at the artifacts harvest (`rootEvents`: event rows of that session only, never the analysis's
+    bounded evidence sample, a related session's events, or the directory's times): a session is
+    admitted when one of its own events falls in [since, until), and one without a count is not. Without `--from-locate`, `analyse` selects only sessions whose directory git
     remote is exactly a scoped owner/name; a session with no remote is selected only through the
     collection's own attribution. Artifacts rows name their session and must match the row they join.
     A log's torn final fragment is truncated away by the next append; a malformed complete line is

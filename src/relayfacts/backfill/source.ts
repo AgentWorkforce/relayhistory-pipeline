@@ -81,17 +81,23 @@ export function tenantRunner(pool: pg.Pool): TenantRunner {
   };
 }
 
-const DIRECTORY_SQL = `SELECT harness, session_id, created_at, last_activity_at, project_id, git_repo, git_branch,
+export const DIRECTORY_SQL = `SELECT harness, session_id, created_at, last_activity_at, project_id, git_repo, git_branch,
        task_title, parent_session_ids, user_ids, event_count
-  FROM sessions.list_session_directory_for($1, p_last_ts_after => $2, p_first_ts_before => $3,
-       p_cursor_last_activity_at => $4, p_cursor_session_id => $5, p_cursor_harness => $6, p_limit => 200)`;
+  FROM sessions.list_session_directory_for($1, p_last_ts_after => $2,
+       p_cursor_last_activity_at => $3, p_cursor_session_id => $4, p_cursor_harness => $5, p_limit => 200)`;
 
-/** Every directory row active in [since, until), newest first, paged to exhaustion. */
-export async function* directoryRows(run: TenantRunner, cfg: BackfillConfig, since: string, until: string): AsyncGenerator<DirectoryRow> {
+/**
+ * Every directory row whose last activity is at or after `since`, newest first, paged to exhaustion: the candidates
+ * for a window that opens at `since`. There is no upper bound: a re-upload moves a row's created_at and
+ * last_activity_at later, so either bounded at the window's end would drop a session whose own events lie inside it.
+ * Last activity is never earlier than a session's own events, so no session with an event at or after `since` is
+ * missed. Membership of the window is decided later, from the session's own canonical events (seal).
+ */
+export async function* directoryRows(run: TenantRunner, cfg: BackfillConfig, since: string): AsyncGenerator<DirectoryRow> {
   let cursor: [string | null, string | null, string | null] = [null, null, null];
   for (;;) {
     const { rows } = await run(cfg.orgId, cfg.workspaceId, (q) =>
-      q.query<Record<string, unknown>>(DIRECTORY_SQL, [cfg.workspaceId, since, until, ...cursor]));
+      q.query<Record<string, unknown>>(DIRECTORY_SQL, [cfg.workspaceId, since, ...cursor]));
     for (const r of rows) yield {
       harness: String(r.harness),
       sessionId: String(r.session_id),

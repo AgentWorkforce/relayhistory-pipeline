@@ -971,18 +971,54 @@ describe("round-5 controls", () => {
     expect(() => parseForge(JSON.parse(JSON.stringify(legacy).replace('"unordered":true', '"unordered":false')))).toThrow(/bad commit/);
   });
 
-  test("seal: the window is the session's own events, never the directory's last activity", async () => {
+  test("seal: the window is the root session's own canonical events, never a sample, a related session or the directory", async () => {
     const { outsideWindow } = await import("../backfill/cli.ts");
+    const { rootEventCount } = await import("../backfill/artifacts.ts");
     const since = "2026-11-01T00:00:00Z", until = "2026-11-26T00:00:00Z";
-    const snap = (...at: Array<string | null>) => ({ evidence: { references: at.map((t) => ({ at: t })) } });
+    const ev = (at: unknown, session_id = "root") => ({ table: "convergence_events", row: { event_id: `e${String(at)}`, ts: at, session_id } });
+    const count = (...rows: ReturnType<typeof ev>[]) => rootEventCount(rows, "root", since, until);
     // Re-delivered in November, events from October: outside.
-    expect(outsideWindow({ snapshot: snap("2026-10-11T18:31:43Z", "2026-10-11T20:14:55Z") }, since, until)).toBe("events_outside_window");
-    // A long session that reaches into the window: inside (any event in [since, until)).
-    expect(outsideWindow({ snapshot: snap("2026-10-20T00:00:00Z", "2026-11-02T00:00:00Z") }, since, until)).toBeNull();
-    // Build-evidence events count too; an event exactly at until is outside, exactly at since inside.
-    expect(outsideWindow({ snapshot: snap("2026-10-01T00:00:00Z"), artifacts: { pushes: [{ at: "2026-11-01T00:00:00.000Z" }] } }, since, until)).toBeNull();
-    expect(outsideWindow({ snapshot: snap("2026-11-26T00:00:00Z") }, since, until)).toBe("events_outside_window");
-    // No usable time at all (null, impossible dates): not admitted, and said why.
-    expect(outsideWindow({ snapshot: snap(null, "2026-11-31T00:00:00Z") }, since, until)).toBe("no_event_times");
+    expect(outsideWindow(count(ev("2026-10-11T18:31:43Z"), ev("2026-10-11T20:14:55Z")), since, until)).toBe("events_outside_window");
+    // A long session that reaches into the window: inside. Exactly at since is inside, exactly at until outside.
+    expect(outsideWindow(count(ev("2026-10-20T00:00:00Z"), ev("2026-11-02T00:00:00Z")), since, until)).toBeNull();
+    expect(outsideWindow(count(ev("2026-11-01T00:00:00.000Z")), since, until)).toBeNull();
+    expect(outsideWindow(count(ev("2026-11-26T00:00:00Z")), since, until)).toBe("events_outside_window");
+    // A related (child) session's event inside the window never admits the root, whose own events are all outside.
+    const child = count(ev("2026-10-01T00:00:00Z"), ev("2026-11-10T00:00:00Z", "child"));
+    expect(child).toMatchObject({ events: 1, inWindow: 0 });
+    expect(outsideWindow(child, since, until)).toBe("events_outside_window");
+    // Only the root's event rows count: a catalog or directory row (re-upload times), a marker, or an event row
+    // without a session id never does.
+    const other = rootEventCount([{ table: "session_catalog", row: { session_id: "root", ts: "2026-11-10T00:00:00Z" } }, { table: "session_markers", row: { session_id: "root", ts: "2026-11-10T00:00:00Z" } },
+      { table: "convergence_events", row: { ts: "2026-11-10T00:00:00Z" } }, ev("2026-10-01T00:00:00Z")], "root", since, until);
+    expect(other).toMatchObject({ events: 1, inWindow: 0 });
+    // The count is every root event, not the analysis's bounded sample: the one in-window event among 500 outside it
+    // admits the session (a sampler capped below 501 events could omit it).
+    const many = count(...Array.from({ length: 500 }, (_, i) => ev(new Date(Date.parse("2026-10-01T00:00:00Z") + i * 60_000).toISOString())), ev("2026-11-20T00:00:00Z"));
+    expect(many).toMatchObject({ events: 501, inWindow: 1 });
+    expect(outsideWindow(many, since, until)).toBeNull();
+    // No usable time at all (missing, impossible dates): not admitted, and said why.
+    expect(outsideWindow(count(ev(null), ev("2026-11-31T00:00:00Z")), since, until)).toBe("no_event_times");
+    // A session without a count (no artifacts row, or harvested before it existed) is never admitted.
+    expect(outsideWindow(undefined, since, until)).toBe("no_root_event_count");
+    // A count for another window, or a malformed one, is refused rather than read.
+    expect(() => outsideWindow(rootEventCount([ev("2026-11-10T00:00:00Z")], "root", "2026-10-01T00:00:00Z", until), since, until)).toThrow(/another window/);
+    expect(() => outsideWindow({ since: "2026-11-01T00:00:00.000Z", until: "2026-11-26T00:00:00.000Z", events: 1, inWindow: 2, undated: 0 }, since, until)).toThrow(/malformed/);
+  });
+
+  test("directory candidates have no upper bound: a re-upload after the window is still a candidate", async () => {
+    const { directoryRows, DIRECTORY_SQL } = await import("../backfill/source.ts");
+    // created_at and last_activity_at both moved past the window's end by a re-upload: the query must not bound
+    // either at `until`, or the session would be dropped before seal could read its own (in-window) events.
+    expect(DIRECTORY_SQL).not.toMatch(/p_first_ts_before|p_last_ts_before/u);
+    expect(DIRECTORY_SQL).toMatch(/p_last_ts_after => \$2/u);
+    const seen: unknown[][] = [];
+    const reUploaded = { harness: "claude", session_id: "s1", created_at: "2026-11-27T00:00:00Z", last_activity_at: "2026-11-27T01:00:00Z", project_id: null, git_repo: null, git_branch: null, task_title: null, parent_session_ids: [], user_ids: [], event_count: 3 };
+    const run = (async (_o: string, _w: string, work: (q: { query: (sql: string, params: unknown[]) => Promise<{ rows: unknown[] }> }) => Promise<unknown>) =>
+      work({ query: async (_sql, params) => { seen.push(params); return { rows: [reUploaded] }; } })) as never;
+    const rows = [];
+    for await (const r of directoryRows(run, { orgId: "o", workspaceId: "w" } as never, "2026-11-01T00:00:00Z")) rows.push(r);
+    expect(rows.map((r) => r.sessionId)).toEqual(["s1"]);
+    expect(seen[0]).toEqual(["w", "2026-11-01T00:00:00Z", null, null, null]);
   });
 });
