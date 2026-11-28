@@ -83,7 +83,7 @@ async function rig(path: Path = "standard") {
     r.pg.transaction(async (tx) => work({ query: async (t: string, p?: unknown[]) => ({ rows: (await tx.query(t, p as unknown[])).rows }) } as SqlExecutor));
   const search: SearchIndexDeps = { transact, reader: r.reader, store: r.store, adapter, prefixFor: (org) => `96bulls/${org}`, now: () => NOW };
   /** The CURRENT-key HEAD (not version-specific); `afterHead` runs once right after it, before COMMIT. */
-  const head: { afterHead?: () => Promise<void>; calls: number; atPostCommit?: () => Promise<void> } = { calls: 0 };
+  const head: { afterHead?: () => Promise<void>; calls: number; atPostCommit?: () => Promise<void>; everyHead?: () => Promise<void> } = { calls: 0 };
   const stamp = async (key: string) => {
     head.calls += 1;
     // The 2nd HEAD of a delivery is the POST-COMMIT check: the publication transaction has committed, the repair has not
@@ -91,6 +91,7 @@ async function rig(path: Path = "standard") {
     if (head.calls === 2 && head.atPostCommit) { const h = head.atPostCommit; head.atPostCommit = undefined; await h(); }
     const meta = await r.store.head(objectKey(key));
     if (head.afterHead) { const h = head.afterHead; head.afterHead = undefined; await h(); }
+    if (head.everyHead) await head.everyHead();
     return meta ? { ...(meta.version.eTag ? { etag: meta.version.eTag } : {}), ...(meta.version.version ? { version: meta.version.version } : {}) } : null;
   };
   const pointerDeps = (reader?: PointerDeps["reader"]): PointerDeps => {
@@ -343,12 +344,14 @@ describe(`T139 ${path} path: parsed authorized reads`, () => {
     const between = { failures: resumed.result.batchItemFailures.length, pointer: named(resumed.lines, "pointer indexed").map((l) => l.outcome),
       rolledBack: named(resumed.lines, "pointer write not current, rolled back").length, row: (await t.pointerRow()).map((r) => r.manifest_etag === aTag ? "A" : r.manifest_etag === etagB ? "B" : "?"),
       a: await t.read("markera"), b: await t.read("markerb") };
-    // The resumed stale A commits NOTHING (its row already named A: unchanged, no rollback needed). Its search pass read
-    // the LIVE object, so the intervening authorized read already serves B, not A; the pointer row's validator lags (A's ETag).
-    expect(between).toEqual({ failures: 0, pointer: ["unchanged"], rolledBack: 0, row: ["A"], a: { status: 200, ids: [] }, b: { status: 200, ids: ["markerb"] } });
-    // B's event is withheld: recovery is the scheduled reconcile (the stored ETag is A's, the listing has B's).
-    const rec = await t.reconcile();
-    expect(rec.hints).toBe(1);
+    // The resumed stale pass re-runs from its HELD snapshot of A, so its post-commit check can never converge: after the
+    // bounded repairs it FAILS as retryable (pointer_not_current) and is never acknowledged with a displaced pointer
+    // (Pipeline HOLD at 02dc4e40). Its search pass did not run, so callers still see the previously indexed A; B is not
+    // served yet.
+    expect(between).toMatchObject({ failures: 1, row: ["A"], a: { status: 200, ids: ["markera"] }, b: { status: 200, ids: [] } });
+    expect(named(resumed.lines, "pointer displaced after repairs, retrying delivery")).toHaveLength(1);
+    // SQS redelivers the failed message: a FRESH read of the live object B; the row converges to B exactly; B only.
+    expect((await t.run([t.put(key, aTag)])).result).toEqual({ batchItemFailures: [] });
     expect((await t.pointerRow()).map((r) => [r.revision, r.manifest_etag])).toEqual([["1", etagB]]);
     expect(await t.hits("markerb")).toEqual(["markerb"]);
     expect(await t.hits("markera")).toEqual([]);
@@ -406,6 +409,27 @@ describe(`T139 ${path} path: parsed authorized reads`, () => {
     expect(final).toEqual({ row: ["B"], a: { status: 200, ids: [] }, b: { status: 200, ids: ["qqzbravo"] } });
   }, 60_000);
 
+  test("REPAIR EXHAUSTION (Pipeline HOLD at 02dc4e40): equal-revision replacements keep landing after every HEAD; the delivery is NOT acknowledged with a displaced pointer, it FAILS (retryable); once replacements stop, the redelivery converges to the live object; reconcile quiet", async () => {
+    const t = await rig(path);
+    const key = await t.r.writeManifest(1, loc, "qqbase");
+    await t.run([t.put(key, await t.etag(key))]);
+    await t.r.writeManifest(2, loc, "qqv0");
+    const first = await t.etag(key);
+    let n = 0;
+    t.head.everyHead = async () => { n += 1; await t.r.store.delete(objectKey(key)); await t.r.writeManifest(2, loc, `qqv${n}`); };
+    const delivery = await t.run([t.put(key, first)]);
+    t.head.everyHead = undefined;
+    expect(delivery.result.batchItemFailures).toHaveLength(1);
+    expect(named(delivery.lines, "pointer displaced after repairs, retrying delivery")).toHaveLength(1);
+    // SQS redelivers (replacements have stopped): converges to the LIVE object, acknowledged.
+    const live = await t.etag(key);
+    const redelivery = await t.run([t.put(key, first)]);
+    expect(redelivery.result.batchItemFailures).toEqual([]);
+    expect((await t.pointerRow()).map((r) => r.manifest_etag)).toEqual([live]);
+    expect(await t.hits(`qqv${n}`)).toEqual([`qqv${n}`]);
+    expect((await t.reconcile()).hints).toBe(0);
+  }, 60_000);
+
   test("permanent erase: reissue is refused; a re-created B (incarnation 0 or 1) is refused (erased); the marker stays absent", async () => {
     const t = await rig(path);
     const { key } = await aThenDelete(t);
@@ -448,3 +472,52 @@ describe(`T139 ${path} path: parsed authorized reads`, () => {
   }, 60_000);
 });
 }
+
+// Pipeline's independent six-probe matrix for 02dc4e40 (235baa6ac0c0), appended verbatim; outcomes converted to assertions below.
+const MATRIX: Record<string, unknown> = {};
+for (const path of ["standard", "fifo"] as const) for (const mode of ["repair", "interrupt", "limit"] as const) test("independent " + path + " " + mode, async () => {
+  const t = await rig(path);
+  const key = await t.r.writeManifest(1, loc, "markerbase");
+  await t.run([t.put(key, await t.etag(key))]);
+  const tags = new Map<string, string>();
+  const names = ["markera", "markerb", "markerc", "markerd", "markere"];
+  async function put(i: number) { await t.r.writeManifest(2, loc, names[i]!); tags.set(await t.etag(key), names[i]!); }
+  await put(0); const a = await t.etag(key);
+  const observe = async () => ({ ptr: (await t.pointerRow()).map((r) => tags.get(r.manifest_etag!) ?? "base"), live: tags.get(await t.etag(key)), search: (await Promise.all(["markerbase", ...names].map((q) => t.read(q)))).map((r) => [r.status, r.ids]) });
+  let n = 0, i = 0; let mid: unknown;
+  const hook = async () => {
+    n++;
+    if (n % 2 === 1 && (i === 0 || mode === "limit") && i < 4) { if (i === 0) await t.r.store.delete(objectKey(key)); await put(++i); }
+    if (n === 2) { mid = await observe(); if (mode === "interrupt") throw Error("injected postcommit interruption"); }
+    t.head.afterHead = hook;
+  };
+  t.head.afterHead = hook;
+  const msg = t.put(key, a);
+  const d = await t.run([msg]);
+  t.head.afterHead = undefined;
+  const end = await observe();
+  const retry = mode === "interrupt" ? await t.run([msg]) : undefined;
+  const afterRetry = retry ? await observe() : undefined;
+  const rec = await t.reconcile(); const quiet = await t.reconcile();
+  const obs = { path, mode, n, mid, end, fail: d.result.batchItemFailures.length, repairs: named(d.lines, "pointer displaced after commit, repairing").length, retryFail: retry?.result.batchItemFailures.length, afterRetry, hints: [rec.hints, quiet.hints] };
+  MATRIX[`${path}/${mode}`] = obs;
+  expect(mid).toBeDefined();
+  // Assertions from the recorded outcomes (identical on both queues).
+  const base = [[200, ["markerbase"]], [200, []], [200, ["markerbase"]], [200, []], [200, []], [200, []]];
+  const servedB = [[200, []], [200, []], [200, ["markerb"]], [200, []], [200, []], [200, []]];
+  // (1) TRANSACTION VISIBILITY, every mode: between COMMIT and repair the committed pointer names the displaced A while the
+  //     live object is B; the search projection still serves only the earlier baseline. A's stale commit is NOT refused.
+  expect(mid).toEqual({ ptr: ["markera"], live: "markerb", search: base });
+  if (mode === "repair") {
+    // Stable control: one repair in the delivery; acknowledged with pointer and search B; reconcile quiet.
+    expect(obs).toMatchObject({ fail: 0, repairs: 1, end: { ptr: ["markerb"], live: "markerb", search: servedB }, hints: [0, 0] });
+  } else if (mode === "interrupt") {
+    // Interrupted at the post-commit boundary: NOT acknowledged (1 failed item), the stale A remains until redelivery;
+    // the redelivery repairs to B; reconcile quiet.
+    expect(obs).toMatchObject({ fail: 1, repairs: 0, end: { ptr: ["markera"], live: "markerb", search: base }, retryFail: 0, afterRetry: { ptr: ["markerb"], live: "markerb", search: servedB }, hints: [0, 0] });
+  } else {
+    // (2) The exact D/E case: replacements keep landing, 3 repairs, then pointer D while the live object is E. The delivery
+    //     is NOT acknowledged any more (1 failed item, retryable). The reconcile hints once and the next link is quiet.
+    expect(obs).toMatchObject({ fail: 1, repairs: 3, end: { ptr: ["markerd"], live: "markere" }, hints: [1, 0] });
+  }
+}, 60000);
