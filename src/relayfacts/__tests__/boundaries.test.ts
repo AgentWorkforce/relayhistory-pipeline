@@ -1396,6 +1396,42 @@ describe("pull request linking", () => {
     }
   });
 
+  test("forge end to end: a retained branch whose integrated tip main later reverts replays the revert on both evidence paths", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const { forgeFacts } = await import("../backfill/forge.ts");
+    const build = (name: string, ff: boolean) => {
+      const repo = join(tmp, name);
+      mkdirSync(repo);
+      const git = (args: string[], date: string) => execFileSync("git", ["-C", repo, ...args], { env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" }, encoding: "utf8" }).trim();
+      const commit = (file: string, date: string) => { writeFileSync(join(repo, file), file); git(["add", file], date); git(["commit", "-q", "-m", file], date); return git(["rev-parse", "HEAD"], date); };
+      git(["init", "-q", "-b", "main"], "2026-11-01T00:00:00Z");
+      commit("base.txt", "2026-11-01T00:00:00Z");
+      git(["switch", "-q", "-c", "fix/t"], "2026-11-05T00:00:00Z");
+      const tip = commit("t.txt", "2026-11-05T00:00:00Z"); // tip Nov 5
+      git(["switch", "-q", "main"], "2026-11-05T00:00:00Z");
+      git(["merge", "-q", ff ? "--ff-only" : "--no-ff", ...(ff ? [] : ["-m", "Merge fix/t"]), "fix/t"], "2026-11-05T00:00:00Z"); // integrated Nov 5, branch kept
+      git(["revert", "--no-edit", tip], "2026-11-09T00:00:00Z"); // main reverts the tip Nov 9
+      return { repo, tip };
+    };
+    const ask = { id: "q-t", text: "fix t", quotes: [], at: T("05T00:10:00"), session: { source: "claude" as const, sessionId: "t" }, outcomeId: null, evidence: [] };
+    const branchOnly = sess({ sessionId: "t", startedAt: T("04T23:00:00"), endedAt: T("05T01:00:00"), asked: [ask], keys: keys({ branches: ["fix/t"] }) });
+    const bySha = (tip: string) => sess({ ...branchOnly, built: [{ id: "c", kind: "commit", what: "commit", ref: tip.slice(0, 9), at: T("05T00:00:00"), session: { source: "claude", sessionId: "t" }, outcomeId: null, evidence: [] }] });
+    const featureOf = (s: SessionFacts, f: ForgeFacts, cut: string) => { const out = buildFeatures([s], { asOf: cut, forge: f }); expect(out).toHaveLength(1); return out[0]!; };
+    for (const [name, ff] of [["prlink-retained-ff", true], ["prlink-retained-noff", false]] as const) {
+      const { repo, tip } = build(name, ff);
+      for (const since of ["2026-11-01T00:00:00Z", "2026-11-06T00:00:00Z"]) {
+        const f = forgeFacts("example/widgets", repo, since, "2026-11-30T00:00:00Z", "main", () => []);
+        // The credited landing keeps its identity although main..fix/t is empty after integration.
+        expect(f.branches?.find((b) => b.name === "fix/t")).toMatchObject({ landed: true, landedAt: T("05T00:00:00"), landedBy: tip });
+        for (const s of [branchOnly, bySha(tip)]) {
+          expect(featureOf(s, f, T("06T00:00:00"))).toMatchObject({ state: "shipped", stateBasis: "forge" });
+          expect(featureOf(s, f, T("09T00:00:00"))).toMatchObject({ state: "shipped", stateBasis: "forge" }); // at the revert
+          expect(featureOf(s, f, T("10T00:00:00"))).toMatchObject({ state: "regressed", stateBasis: "forge" });
+        }
+      }
+    }
+  });
+
   test("forge end to end: a live branch name reused weeks later is not the earlier worker's", async () => {
     const { execFileSync } = await import("node:child_process");
     const { forgeFacts, prsUpdatedSince } = await import("../backfill/forge.ts");

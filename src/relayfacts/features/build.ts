@@ -169,7 +169,8 @@ export function deriveState(sessions: readonly SessionFacts[], forgeIn: ForgeFac
   const mergeShas = new Set(prs.flatMap((p) => (p.state === "merged" && p.mergeCommit && p.mergedAt && p.mergedAt < asOf ? [p.mergeCommit] : [])));
   // Likewise a linked branch's own commits: a branch landed by a copy of its patch follows that copy's later
   // reverts and restorations, as the same work linked by its commit does.
-  const branchShas = new Set(branches.flatMap((b) => b.commits ?? []));
+  // Its credited landing commit too: an integrated branch has no commits off the default branch left to name.
+  const branchShas = new Set(branches.flatMap((b) => [...(b.commits ?? []), ...(b.landedBy ? [b.landedBy] : [])]));
   const tracked = [...commits, ...forge.commits.filter((c) => c.at < asOf && (mergeShas.has(c.sha) || branchShas.has(c.sha)) && !commits.includes(c))];
   const merges: Transition[] = [
     ...prs.flatMap((p) => { const at = prLanding(p); return at && at < asOf ? [{ at, what: `merged ${p.ref.replace("https://github.com/", "")}${p.base && p.base !== defaultBranch ? ` into ${p.base}, on ${defaultBranch}` : ""}` }] : []; }),

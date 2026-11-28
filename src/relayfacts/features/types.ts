@@ -171,6 +171,11 @@ export interface ForgeFacts {
     landedUnorderedWith?: number[];
     /** The branch's own commits (not on the default branch by ancestry), newest first, at most 200. */
     commits?: string[];
+    /**
+     * The commit whose arrival on the default branch is the credited landing (the tip, when the branch is an
+     * ancestor; else the default-branch copy of its patch), so a later revert of it replays against the branch.
+     */
+    landedBy?: string;
   }>;
 }
 
