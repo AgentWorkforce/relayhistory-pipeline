@@ -76,6 +76,8 @@ export function sameObject(read: { etag?: string; version?: string }, live: { et
   const a = unquote(read.etag), b = unquote(live.etag);
   return a !== undefined && a === b;
 }
+/** T139 prototype: post-commit repairs of a displaced pointer within one delivery (bounded). */
+const POST_COMMIT_REPAIRS = 3;
 /** T139 prototype: the manifest's incarnation (extensions["96bulls"].incarnation; absent or invalid: 0). */
 function manifestIncarnation(m: { extensions?: Record<string, unknown> }): number {
   const v = (m.extensions?.["96bulls"] as { incarnation?: unknown } | undefined)?.incarnation;
@@ -199,8 +201,27 @@ function sessionIndex(deps:IndexDeps,authorized:boolean,managedSearch?:ManagedSe
       if(!authorized&&opts.rekeyFrom&&deps.db.pool)
         return moveTransaction(deps.db,tx=>sessionIndex({...deps,db:{...deps.db,query:tx.query}as HoopDb},true).upsertRawPointer(pointer,ctx,opts));
       // T139: the opt-in reincarnation branch needs a transaction to roll back; the plain path gets its own.
-      if (!authorized && deps.reincarnation && deps.db.pool)
-        return moveTransaction(deps.db, tx => sessionIndex({ ...deps, db: { ...deps.db, query: tx.query } as HoopDb }, true).upsertRawPointer(pointer, ctx, opts));
+      if (!authorized && deps.reincarnation && deps.db.pool) {
+        // Post-commit verification (Pipeline HOLD at 35e75976, the final-HEAD gap): an S3 PUT after the commit-time HEAD and
+        // before COMMIT cannot be excluded by a database lock, so after COMMIT the current key is HEADed again. If the live
+        // object is not the one the row now names, the pointer step re-runs IN THIS DELIVERY (bounded): it re-reads the live
+        // object and applies it through the same verified paths (a newer incarnation, or the same-incarnation equal-revision
+        // refresh). A displaced object therefore never stays persisted past this delivery.
+        const run = () => moveTransaction(deps.db, tx => sessionIndex({ ...deps, db: { ...deps.db, query: tx.query } as HoopDb }, true).upsertRawPointer(pointer, ctx, opts));
+        let result = await run();
+        for (let i = 0; i < POST_COMMIT_REPAIRS; i++) {
+          const stored = (await deps.db.query<{ manifest_etag: string | null; deleted: boolean }>(
+            `SELECT manifest_etag, deleted_at IS NOT NULL AS deleted FROM sessions.session_index
+              WHERE org_id = $1 AND workspace_id = $2 AND harness = $3 AND session_id = $4 AND manifest_key = $5`,
+            [ctx.orgId, (m.session as { workspace_id: string }).workspace_id, (m.session as { harness: string }).harness,
+             (m.session as { session_id: string }).session_id, pointer.manifestKey])).rows[0];
+          const live = await deps.reincarnation.stamp(pointer.manifestKey);
+          if (!stored || stored.deleted || !live || sameObject({ etag: stored.manifest_etag ?? undefined }, live)) break;
+          log.info("pointer displaced after commit, repairing", { stage: "session-indexed", reason: "post_commit_displaced", revision: Number(m.revision) });
+          result = await run();
+        }
+        return result;
+      }
       const verify = authorized && deps.reincarnation !== undefined;
       const f = pointerFields(m);
       const ext = sessionExt(m);
