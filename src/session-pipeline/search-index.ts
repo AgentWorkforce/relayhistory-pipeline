@@ -774,6 +774,13 @@ async function captureSearchPreRead(scope: SessionScope, deps: SearchIndexDeps, 
   return { stamp: captured.stamp, siblingKeys: captured.siblingKeys, at, version, fromMs, s3, ...(scan ? { scan } : {}) };
 }
 
+/** The prepared read the base path hands to the streamed reconcile (its own reads run under the locks). */
+function streamableTooLarge(prepared: SearchPreRead, deps: SearchIndexDeps): boolean {
+  const s3 = prepared.s3;
+  return !!deps.stream && prepared.siblingKeys.length > 0 && !!s3.partial && !!s3.admitted &&
+    s3.reasons.length === 1 && s3.reasons[0] === "scope_too_large";
+}
+
 export async function indexSearchScope(scope: SessionScope, deps: SearchIndexDeps): Promise<SearchIndexResult> {
   // SEARCH_INDEX_ACCEPTANCE_WATERMARK_ENABLED=true (with the acceptance skip, where it applies): the watermark
   // probe reads the stamp, the added chunks and one lock-free pointer snapshot BEFORE the search transaction;
@@ -785,9 +792,14 @@ export async function indexSearchScope(scope: SessionScope, deps: SearchIndexDep
     if (hold && !("verified" in hold) && result !== SEARCH_SCOPE_CHANGED && result.acceptanceHold) await advanceAcceptanceStamp(deps.ch!, scope, hold);
     return result as SearchIndexResult;
   }
-  // These paths need their existing transaction-bound service/facts/stream contracts. The flag is
+  // These paths need their existing transaction-bound service/facts contracts. The flag is
   // accepted but deliberately leaves them on the byte-identical base path.
-  if (!deps.preRead || !deps.ch || deps.adapter || deps.staged || deps.stream || deps.outputFacts || deps.outputFactsStore)
+  // Streaming (SEARCH_INDEX_STREAMING_CH=1, the hosted default) takes the pre-read too: a scope the
+  // whole read covers reconciles from the pre-read source and scan, with no S3 or ClickHouse read
+  // inside the locked transaction. A scope the whole read refuses as scope_too_large reaches the
+  // streamed reconcile through the same prepared read (after the stamp check), so it is not read
+  // twice; that streamed reconcile still runs inside the transaction, as before.
+  if (!deps.preRead || !deps.ch || deps.adapter || deps.staged || deps.outputFacts || deps.outputFactsStore)
     return indexSearchScopeBase(scope, deps);
   // A SEARCH_INDEX_SKIP_* flag decides before any manifest read under the scope lock, which the pre-read
   // path would already have spent: with one armed where it applies, the locked base path runs.
@@ -799,6 +811,16 @@ export async function indexSearchScope(scope: SessionScope, deps: SearchIndexDep
     if (!captured) return indexSearchScopeBase(scope, deps);
     // Busy and already-current are complete results from the SQL-only capture transaction.
     if (!isSearchPreRead(captured)) return captured;
+    // Only a COMPLETE pre-read (source + index scan) or the streamable too-large hand-off may be
+    // applied from outside the locks. Any other incomplete capture (a manifest missing or unreadable,
+    // a canonical mismatch) can be transient: the source stamp does not change when a concurrent
+    // pass reads the same pointers successfully and commits readiness, so applying the stale
+    // incompleteness would invalidate that newer readiness. Such a capture re-reads under the locks
+    // on the unmodified base path, which still marks genuine, persistent incompleteness.
+    // A TRUNCATED index scan is incomplete in the same way: the index rows can change (a concurrent
+    // complete pass) without any source-stamp change, so a stale truncated=true must not reach T2.
+    const completeScan = captured.scan !== undefined && !captured.scan.truncated;
+    if (!completeScan && !streamableTooLarge(captured, deps)) return indexSearchScopeBase(scope, deps);
     const prepared = captured;
     const applied = await indexSearchScopeBase(scope, deps, prepared);
     if (applied !== SEARCH_SCOPE_CHANGED) return applied;
