@@ -2419,6 +2419,11 @@ export function createdSessionsFunctions(sql: readonly string[]): Set<string> {
         else if (text[i] === ")") depth--;
       }
       if (depth !== 0) continue;
+      // Non-ASCII refusal, on the ORIGINAL text of the whole head (CREATE through the matched ')'), before anything
+      // below relies on JS whitespace: PostgreSQL treats every non-ASCII character, U+00A0 NO-BREAK SPACE included, as
+      // an identifier character, while JS \s and trim() treat several of them as whitespace and would drop one from
+      // a name. No supported head contains one; credit nothing (under-credit).
+      if (/[^\x00-\x7f]/u.test(text0.slice(m.index!, i))) continue;
       // Conservative refusal: the paren scan, the comma split and the comment strip do not track quoting, so a quoted
       // identifier or a literal anywhere in the argument list (which may itself have closed the scan early) makes the
       // whole header ambiguous. Credit nothing for it (under-credit, the safe direction), before any dequoting.
@@ -2453,7 +2458,11 @@ export function pendingExecuteGrants(pendingSql: readonly string[]): Set<string>
     // other literal or comment grants nothing. A GRANT inside an EXECUTE string is not parsed (under-credit), as before.
     const visible = grantVisibleText(sql);
     for (const m of visible.matchAll(statement)) {
-      const [t0, t1] = m.indices![1]!, [r0, r1] = m.indices![2]!;
+      const [s0, s1] = m.indices![0]!, [t0, t1] = m.indices![1]!, [r0, r1] = m.indices![2]!;
+      // Non-ASCII refusal on the ORIGINAL statement, before any JS whitespace matching or trimming (see
+      // createdSessionsFunctions): U+00A0 after a role or a name is part of that identifier in PostgreSQL, but JS \s
+      // and trim() drop it. The match span includes any such character the delimiters consumed.
+      if (/[^\x00-\x7f]/u.test(sql.slice(s0, s1))) continue;
       // Quoted identifiers are case-sensitive in PostgreSQL and unquoted ones fold to lower case. So a quoted name or
       // role is accepted only when it is ALREADY a lower-case plain identifier (it then names exactly what its folded
       // spelling names). This is checked on the original text BEFORE any folding. A quoted mixed-case name

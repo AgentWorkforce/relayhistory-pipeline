@@ -339,6 +339,38 @@ describe("createdSessionsFunctions, catalogue-backed", () => {
     expect([...pendingExecuteGrants(["GRANT EXECUTE ON FUNCTION SESSIONS.H(TEXT) TO RECEIVER;"])]).toEqual(["sessions.h(text) receiver:EXECUTE"]);
   });
 
+  test("non-ASCII in a GRANT statement or CREATE head credits nothing: U+00A0 is an identifier character in PostgreSQL", async () => {
+    const db = new PGlite();
+    open.push(db);
+    // Pipeline (252482689513394176) / hard-delete-owner (ea415c0a3b0d): JS \s and trim() drop U+00A0, PostgreSQL keeps
+    // it as part of the identifier, so "receiver<NBSP>" is a different role. Built at run time so the file stays ASCII.
+    const NB = String.fromCodePoint(0xa0);
+    await db.exec(`CREATE SCHEMA sessions; CREATE ROLE receiver; CREATE ROLE receiver${NB};
+      CREATE FUNCTION sessions.h(a text) RETURNS void LANGUAGE sql AS 'SELECT';
+      CREATE FUNCTION sessions.f${NB}(a text) RETURNS void LANGUAGE sql AS 'SELECT';
+      CREATE FUNCTION sessions.f(a text) RETURNS void LANGUAGE sql AS 'SELECT';
+      REVOKE ALL ON FUNCTION sessions.h(text), sessions.f${NB}(text), sessions.f(text) FROM PUBLIC;`);
+    const priv = async (role: string, fn: string) =>
+      (await db.query<{ p: boolean }>("SELECT has_function_privilege($1, $2::regprocedure, 'EXECUTE') p", [role, fn])).rows[0]!.p;
+    const toNbRole = `GRANT EXECUTE ON FUNCTION sessions.h(text) TO receiver${NB};`;
+    const onNbFn = `GRANT EXECUTE ON FUNCTION sessions.f${NB}(text) TO receiver;`;
+    expect([...pendingExecuteGrants([toNbRole])]).toEqual([]);
+    expect([...pendingExecuteGrants([onNbFn])]).toEqual([]);
+    await db.exec(toNbRole);
+    await db.exec(onNbFn);
+    // The live ACL: each reached only its NBSP-named object, never the ASCII namesake.
+    expect(await priv(`receiver${NB}`, "sessions.h(text)")).toBe(true);
+    expect(await priv("receiver", "sessions.h(text)")).toBe(false);
+    expect(await priv("receiver", `sessions."f${NB}"(text)`)).toBe(true);
+    expect(await priv("receiver", "sessions.f(text)")).toBe(false);
+    // CREATE side: a head whose name ends in U+00A0 creates "g<NBSP>", never credited as sessions.g(text).
+    const create = `CREATE FUNCTION sessions.g${NB}(a text) RETURNS void LANGUAGE sql AS 'SELECT';`;
+    await db.exec(create);
+    expect([...createdSessionsFunctions([create])]).toEqual([]);
+    // ASCII statements are unaffected.
+    expect([...pendingExecuteGrants(["GRANT EXECUTE ON FUNCTION sessions.h(text) TO receiver;"])]).toEqual(["sessions.h(text) receiver:EXECUTE"]);
+  });
+
   test("the defaults without quotes are credited exactly (the case the DEFAULT strip exists for)", async () => {
     const db = new PGlite();
     open.push(db);
