@@ -822,3 +822,14 @@ ingest, and **not for third-party model providers**. Without one, the strongest 
 the drain completes". Remote acceptance and delivery are not covered.
 
 **Not qualified by the stand-in tests:** baseCopies, and the real send paths.
+
+### PG17 synthetic proof receipts (claim-ci windows; stand-in only, not qualification)
+
+| Window | SHA | Result | Notes |
+|---|---|---|---|
+| linuyc-cvis-8b7fc40e-20261128T123823Z | 8b7fc40e | rc 1, 3 pass / 1 fail / 0 skip | case 3 failed on its auxiliary `pg_snapshot_xmax` claim (xmax = latestCompletedXid + 1); the revocation verdict was not reached |
+| linuyc-csend-7100a96b-20261128T163832Z | 7100a96b | rc 0, 4 / 0 / 0 | sender fence; case 4 order `sender_checked → session_lost → install_committed → receiver_accepted:after_install` **demonstrates the DB-session-loss gap** |
+| linuyc-cvis-534b62ac-20261128T164554Z | 534b62ac | rc 0, 4 / 0 / 0 | **case 3 revocation verified**: the xid8 order of the two transactions' own ids, the early xid invisible in the publish snapshot, one committed history row under B's xid, then revoked |
+
+Logs: `~/.agent-tmp/cvis-run.log` (sha256 9368111…), `~/.agent-tmp/csend-run-7100a96b.log` (5fa6628…),
+`~/.agent-tmp/cvis-run-534b62ac.log` (1bbd1f8…). Each run left no containers with its prefix.

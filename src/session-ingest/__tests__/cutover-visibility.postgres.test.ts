@@ -6,7 +6,7 @@
  *     refuses: the erase committed before the publish's snapshot
  *   2 publish first: an erasure write waits for an in-flight publish (EXCLUSIVE), resumes after it, and revokes
  *   3 an erase transaction that takes its xid BEFORE the publish but commits AFTER it revokes: numeric xid order would
- *     have misclassified it (its xid is below the publish snapshot's xmax), snapshot visibility does not
+ *     have misclassified it (its xid is below the publishing transaction's own xid), snapshot visibility does not
  *   4 an unrelated org's erase never blocks the publish
  * Not run by its author: the reserved PG17 lane (claim-ci) runs it.
  */
