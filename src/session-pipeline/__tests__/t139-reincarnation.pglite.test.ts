@@ -281,7 +281,7 @@ describe(`T139 ${path} path: parsed authorized reads`, () => {
     expect(await t.hits("markery2")).toEqual(["markery2"]);
   }, 60_000);
 
-  test("RECOVERY PATH, higher revision (same incarnation): revision 3 PUT after the HEAD, its notification withheld; the scheduled reconcile finds it and converges", async () => {
+  test("RECOVERY PATH, higher revision (same incarnation): revision 3 PUT after the HEAD, its notification withheld: repaired in the delivery, so the reconcile is quiet", async () => {
     const t = await rig(path);
     const key = await t.r.writeManifest(1, loc, "markerone");
     await t.run([t.put(key, await t.etag(key))]);
@@ -292,8 +292,11 @@ describe(`T139 ${path} path: parsed authorized reads`, () => {
     const rec = await t.reconcile();
     const after = { row: await t.pointerRow(), read: await t.read("markerthree"), stale: await t.read("markertwo") };
     const again = await t.reconcile();
-    expect(before.row.map((r) => r.revision)).toEqual(["2"]);
-    expect(rec.hints).toBeGreaterThan(0);
+    // Post-commit verification (7648e33f): the same delivery saw revision 3 displace its commit and re-ran: revision 3 is
+    // persisted and served at once; the reconcile has nothing to repair.
+    expect(before.row.map((r) => r.revision)).toEqual(["3"]);
+    expect(before.read).toEqual({ status: 200, ids: ["markerthree"] });
+    expect(rec.hints).toBe(0);
     expect(after.row.map((r) => r.revision)).toEqual(["3"]);
     expect(after.read).toEqual({ status: 200, ids: ["markerthree"] });
     expect(after.stale).toEqual({ status: 200, ids: [] });
@@ -348,6 +351,31 @@ describe(`T139 ${path} path: parsed authorized reads`, () => {
     expect((await t.reconcile()).hints).toBe(0);
   }, 60_000);
 
+  test("independent equal revision final HEAD gap (Pipeline HOLD at 35e75976): A at revision 2 commits, B replaces it at revision 2 between the final HEAD and COMMIT; the displaced A is NOT left persisted, B only is served, and both reconciles are quiet", async () => {
+    const t = await rig(path);
+    const key = await t.r.writeManifest(1, loc, "markerbase");
+    await t.run([t.put(key, await t.etag(key))]);
+    await t.r.writeManifest(2, loc, "markera");
+    const a = await t.etag(key);
+    let fired = false;
+    t.head.afterHead = async () => { fired = true; await t.r.store.delete(objectKey(key)); await t.r.writeManifest(2, loc, "markerb"); };
+    const delivery = await t.run([t.put(key, a)]);
+    const b = await t.etag(key);
+    const observe = async () => ({ row: (await t.pointerRow()).map((r) => (r.manifest_etag === a ? "A" : r.manifest_etag === b ? "B" : "other")), a: await t.read("markera"), b: await t.read("markerb") });
+    const before = await observe();
+    const recovery = await t.reconcile();
+    const after = await observe();
+    const quiet = await t.reconcile();
+    expect(fired).toBe(true);
+    expect(a).not.toBe(b);
+    expect(delivery.result.batchItemFailures).toEqual([]);
+    expect(named(delivery.lines, "pointer displaced after commit, repairing")).toHaveLength(1);
+    expect(before.row).not.toContain("A");
+    expect(before).toEqual({ row: ["B"], a: { status: 200, ids: [] }, b: { status: 200, ids: ["markerb"] } });
+    expect(after).toEqual(before);
+    expect([recovery.hints, quiet.hints]).toEqual([0, 0]);
+  }, 60_000);
+
   test("permanent erase: reissue is refused; a re-created B (incarnation 0 or 1) is refused (erased); the marker stays absent", async () => {
     const t = await rig(path);
     const { key } = await aThenDelete(t);
@@ -365,7 +393,7 @@ describe(`T139 ${path} path: parsed authorized reads`, () => {
     }
   }, 60_000);
 
-  test("RESIDUAL WINDOW (same incarnation, reported separately): a PUT after the current-key HEAD and before COMMIT, its event withheld; record the commit and the parsed read before repair, then the repair by its own event", async () => {
+  test("FINAL-HEAD GAP, higher revision: a PUT after the current-key HEAD and before COMMIT, its event withheld: the post-commit check repairs it in the same delivery (revision 3 persisted and served at once)", async () => {
     const t = await rig(path);
     const key = await t.r.writeManifest(1, loc, "markerone");
     await t.run([t.put(key, await t.etag(key))]);
@@ -377,13 +405,12 @@ describe(`T139 ${path} path: parsed authorized reads`, () => {
     expect(result).toEqual({ batchItemFailures: [] });
     const committed = (await t.r.pg.query<{ revision: string }>("SELECT revision::text FROM sessions.session_index")).rows;
     const beforeRepair = { two: await t.read("markertwo"), three: await t.read("markerthree") };
-    console.error("T139_RESIDUAL", JSON.stringify({ committed, beforeRepair, pointer: named(lines, "pointer indexed").map((l) => l.outcome) }));
-    // The pointer committed revision 2 (the HEAD saw it): the residual window is real at the pointer row. The search
-    // pass then read the LIVE object (revision 3) against a revision-2 pointer: sources mismatch, the pass is incomplete,
-    // and the read API refuses to serve the scope (501) until repair. No stale marker is served in the window.
-    expect(committed).toEqual([{ revision: "2" }]);
-    expect(beforeRepair).toEqual({ two: { status: 501, ids: [] }, three: { status: 501, ids: [] } });
-    // Repair: revision 3's own event.
+    // CLOSED by post-commit verification (Pipeline HOLD at 35e75976): the delivery committed revision 2, re-HEADed, saw
+    // revision 3, and re-ran the pointer step: revision 3 is what stays persisted after the delivery, and it is served.
+    expect(named(lines, "pointer displaced after commit, repairing")).toHaveLength(1);
+    expect(committed).toEqual([{ revision: "3" }]);
+    expect(beforeRepair).toEqual({ two: { status: 200, ids: [] }, three: { status: 200, ids: ["markerthree"] } });
+    // Revision 3's own (late) event changes nothing.
     await t.run([t.put(key, await t.etag(key))]);
     expect((await t.r.pg.query<{ revision: string }>("SELECT revision::text FROM sessions.session_index")).rows).toEqual([{ revision: "3" }]);
     expect(await t.hits("markerthree")).toEqual(["markerthree"]);
