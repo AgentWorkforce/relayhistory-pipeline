@@ -833,3 +833,23 @@ the drain completes". Remote acceptance and delivery are not covered.
 
 Logs: `~/.agent-tmp/cvis-run.log` (sha256 9368111…), `~/.agent-tmp/csend-run-7100a96b.log` (5fa6628…),
 `~/.agent-tmp/cvis-run-534b62ac.log` (1bbd1f8…). Each run left no containers with its prefix.
+
+## W2 reader refusals and landing order (review/w2-integrated @ f3e11e09)
+
+- The closed refusals at C1/C3 (canonical-projection.ts, canonical.ts), as the lander ruled in e4f1e656c898:
+  - `scope_revoked`: terminal. It is never fallback-eligible and is classified like `session_fenced`.
+  - `scope_not_yet_visible`: retryable 503, with no History fallback and no content.
+  - `visibility_unavailable`: a failed verdict lookup. Retryable 503, no History fallback, and kept distinct from
+    not-yet-visible in telemetry.
+- C3 checks the gate per manifest before the IO, then once over every served chunk key after the pointer re-read (the
+  scope-level final verdict).
+- **Landing-order dependency** (sessions-partial-canonical, 911426c7e970): on the hosted Lambda path,
+  `partial-canonical-policy.ts` classifies by reason code. None of the three codes is in its sets today, so each falls
+  to `invalid`, the first-page 501 `session_partial`, which is History fallback (fail-open).
+  - Wiring the gate into C3 (passing `CanonicalDeps.visibility` from any production caller) must NOT ship before that
+    classification successor lands, or the two must land in the same landing.
+  - The classification successor maps `scope_revoked` to terminal, and both 503 codes to 503 with zero History calls,
+    on first and cursor pages, with the post-IO operator fence ahead of all of them.
+- Cursors: until the verdict feeds `canonicalSourceGeneration`, a cursor page re-runs the final verdict, so it is
+  refused rather than served stale. The cursor continues rather than returning 409 across a visibility change.
+  Acceptable for wave 1 only if the refusal is terminal on cursor pages too (pinned in the route receipts).

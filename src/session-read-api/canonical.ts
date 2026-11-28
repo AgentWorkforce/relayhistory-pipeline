@@ -96,7 +96,9 @@ export interface CanonicalDeps {
    * VisibilityVerdicts). Checked per manifest before its IO, and once more over EVERY chunk key of the scope after the
    * pointer re-read, before any content is returned. The refusals keep their closed reasons (scope_revoked: terminal;
    * scope_not_yet_visible and visibility_unavailable: retryable 503), and none is fallback-eligible. Absent: ungated,
-   * as before; no production caller passes it yet.
+   * as before; no production caller passes it yet. LANDING ORDER: no production caller may pass it before
+   * partial-canonical-policy.ts classifies these three reasons (otherwise they fall to the fallback-eligible 501, i.e.
+   * fail open); see docs/design/org-bridge-gate.md, "W2 reader refusals and landing order".
    */
   visibility?: VisibilityVerdicts;
 }
