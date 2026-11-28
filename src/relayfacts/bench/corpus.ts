@@ -72,11 +72,21 @@ export function parseForge(raw: unknown): ForgeFacts {
   only(f, ["defaultBranch", "prs", "commits", "flags", "branches"], "forge.json");
   if (!Array.isArray(f.prs) || !Array.isArray(f.commits) || !Array.isArray(f.flags)) throw new CorpusError("forge.json: prs, commits and flags must be arrays");
   for (const p of f.prs as Record<string, unknown>[]) {
-    only(p, ["ref", "state", "at", "mergedAt", "closedAt", "branch"], "forge.json pr");
+    only(p, ["ref", "state", "at", "mergedAt", "closedAt", "branch", "base", "mergeCommit", "landedAt", "commits", "headSameRepo"], "forge.json pr");
     if (typeof p.ref !== "string" || !["open", "merged", "closed"].includes(p.state as string) || !iso(p.at)) throw new CorpusError("forge.json: bad pr");
+    // A landing is only a merged PR's, and only with its merge commit.
+    if (p.base !== undefined && typeof p.base !== "string") throw new CorpusError("forge.json: bad pr base");
+    if (p.headSameRepo !== undefined && typeof p.headSameRepo !== "boolean") throw new CorpusError("forge.json: bad pr headSameRepo");
+    if (p.mergeCommit !== undefined && (p.state !== "merged" || typeof p.mergeCommit !== "string" || !/^[0-9a-f]{40}$/u.test(p.mergeCommit))) throw new CorpusError("forge.json: bad pr merge commit");
+    if (p.landedAt !== undefined && (p.mergeCommit === undefined || (p.landedAt !== null && !iso(p.landedAt)))) throw new CorpusError("forge.json: a pr landing needs its merge commit and a valid time");
+    if (p.commits !== undefined && (!Array.isArray(p.commits) || p.commits.length === 0 || p.commits.length > 200 || p.commits.some((c) => typeof c !== "string" || !/^[0-9a-f]{40}$/u.test(c))))
+      throw new CorpusError("forge.json: a pr's commits must be 1 to 200 full commit ids");
+    // A PR's commit list is dated only by its merge; an unmerged PR's final list says nothing about a cut.
+    if (p.commits !== undefined && (p.state !== "merged" || !iso(p.mergedAt))) throw new CorpusError("forge.json: only a pr merged at a valid time records commits");
   }
   for (const c of f.commits as Record<string, unknown>[]) {
-    only(c, ["sha", "at", "onDefaultBranch", "defaultAt", "defaultAtBasis", "revertedBy", "revertedAt", "transitions"], "forge.json commit");
+    only(c, ["sha", "at", "onDefaultBranch", "defaultAt", "defaultAtBasis", "revertedBy", "revertedAt", "transitions", "mergedBy"], "forge.json commit");
+    if (c.mergedBy !== undefined && (typeof c.mergedBy !== "string" || !/^[0-9a-f]{40}$/u.test(c.mergedBy))) throw new CorpusError("forge.json: a commit's mergedBy is a full commit id");
     if (c.revertedAt !== undefined && c.revertedAt !== null && !iso(c.revertedAt)) throw new CorpusError("forge.json: bad commit");
     if (c.transitions !== undefined && (!Array.isArray(c.transitions) || c.transitions.length > 200 || c.transitions.some((t: unknown) => {
       const x = t as Record<string, unknown>;
@@ -91,7 +101,9 @@ export function parseForge(raw: unknown): ForgeFacts {
     if (typeof g.name !== "string" || typeof g.defaultOn !== "boolean") throw new CorpusError("forge.json: bad flag");
   }
   for (const b of (f.branches ?? []) as Record<string, unknown>[]) {
-    only(b, ["name", "landed", "landedAt", "landedSeq", "landedStep", "landedUnorderedWith", "tipAt", "flagsAdded", "commits"], "forge.json branch");
+    only(b, ["name", "landed", "landedAt", "landedSeq", "landedStep", "landedUnorderedWith", "tipAt", "flagsAdded", "commits", "landedBy", "landedMerge"], "forge.json branch");
+    if (b.landedMerge !== undefined && (b.landedBy === undefined || typeof b.landedMerge !== "string" || !/^[0-9a-f]{40}$/u.test(b.landedMerge))) throw new CorpusError("forge.json: a branch's landedMerge is a landed branch's full commit id");
+    if (b.landedBy !== undefined && (b.landed !== true || typeof b.landedBy !== "string" || !/^[0-9a-f]{40}$/u.test(b.landedBy))) throw new CorpusError("forge.json: a branch's landedBy is a landed branch's full commit id");
     if ([b.landedSeq, b.landedStep].some((n) => n !== undefined && !(Number.isInteger(n) && (n as number) >= 0)) || !positions(b.landedUnorderedWith)) throw new CorpusError("forge.json: bad branch");
     if (typeof b.name !== "string" || typeof b.landed !== "boolean" || !iso(b.tipAt) || (b.landedAt !== null && !iso(b.landedAt))) throw new CorpusError("forge.json: bad branch");
     if (b.commits !== undefined && (!Array.isArray(b.commits) || b.commits.length > 200 || b.commits.some((c) => typeof c !== "string" || !/^[0-9a-f]{40}$/u.test(c))))

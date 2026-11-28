@@ -123,6 +123,11 @@ export interface SessionFacts {
   rationale: RationaleItem[];
   outcomeStatuses: string[];
   keys: LinkKeys;
+  /**
+   * `approval_assessor`: a session the harness started to judge another session's pending action (Codex's approval
+   * review). It reviews work, never does it: it may join a feature, never found one or make one alone.
+   */
+  role?: "approval_assessor";
   /** Counts of what extraction dropped, by reason. */
   dropped: Record<string, number>;
 }
@@ -130,13 +135,22 @@ export interface SessionFacts {
 /** Repository facts, independent of any session (the forge and the code). */
 export interface ForgeFacts {
   defaultBranch?: string;
-  prs: Array<{ ref: string; state: "open" | "merged" | "closed"; at: string; mergedAt?: string | null; closedAt?: string | null; branch?: string | null }>;
+  /**
+   * `branch` is the head branch and `base` the branch it merged into. `landedAt` is when its merge commit reached the
+   * default branch (null: merged, but not onto it; absent: unknown, read `mergedAt`). `commits` are its own commits
+   * (full ids), absent when unknown. `headSameRepo` is true when the head branch is in this repository, false when it
+   * is in a fork, and absent when unknown (forge files from before it was recorded).
+   */
+  prs: Array<{ ref: string; state: "open" | "merged" | "closed"; at: string; mergedAt?: string | null; closedAt?: string | null; branch?: string | null;
+    base?: string; mergeCommit?: string; landedAt?: string | null; commits?: string[]; headSameRepo?: boolean }>;
   /**
    * `defaultAt`: when the commit became reachable from the default branch; `defaultAtBasis` says how that is known
    * (`merge` and `patch` from the landing commit, `committer` only the commit's own time: see backfill/forge.ts).
    */
   commits: Array<{
     sha: string; at: string; onDefaultBranch: boolean; defaultAt?: string | null; defaultAtBasis?: "merge" | "patch" | "committer"; revertedBy?: string | null; revertedAt?: string | null;
+    /** The first-parent merge that integrated it (`merge` basis): a `git revert -m 1` of that merge reverts it. Absent in older forge files. */
+    mergedBy?: string;
     /**
      * Its whole effective history on the default branch when there is more than one landing or any revert: each
      * landing of its patch and each revert of a copy, dated by when that commit reached the default branch, oldest
@@ -159,6 +173,13 @@ export interface ForgeFacts {
     landedUnorderedWith?: number[];
     /** The branch's own commits (not on the default branch by ancestry), newest first, at most 200. */
     commits?: string[];
+    /**
+     * The commit whose arrival on the default branch is the credited landing (the tip, when the branch is an
+     * ancestor; else the default-branch copy of its patch), so a later revert of it replays against the branch.
+     */
+    landedBy?: string;
+    /** For an ancestral landing by a merge, that integrating merge: a `git revert -m 1` of it reverts the branch. */
+    landedMerge?: string;
   }>;
 }
 
@@ -255,7 +276,7 @@ export function utcForge(forge: ForgeFacts): ForgeFacts {
   const opt = (t: string | null | undefined) => (t === null || t === undefined ? null : requireUtc(t, "a forge time"));
   const out: ForgeFacts = {
     ...forge,
-    prs: forge.prs.map((p) => ({ ...p, at: req(p.at), ...(p.mergedAt !== undefined ? { mergedAt: opt(p.mergedAt) } : {}), ...(p.closedAt !== undefined ? { closedAt: opt(p.closedAt) } : {}) })),
+    prs: forge.prs.map((p) => ({ ...p, at: req(p.at), ...(p.mergedAt !== undefined ? { mergedAt: opt(p.mergedAt) } : {}), ...(p.closedAt !== undefined ? { closedAt: opt(p.closedAt) } : {}), ...(p.landedAt !== undefined ? { landedAt: opt(p.landedAt) } : {}) })),
     commits: forge.commits.map((c) => ({ ...c, at: req(c.at), ...(c.transitions ? { transitions: c.transitions.map((t) => ({ ...t, at: req(t.at) })) } : {}), ...(c.defaultAt !== undefined ? { defaultAt: opt(c.defaultAt) } : {}), ...(c.revertedAt !== undefined ? { revertedAt: opt(c.revertedAt) } : {}) })),
     ...(forge.branches ? { branches: forge.branches.map((b) => ({ ...b, tipAt: req(b.tipAt), landedAt: opt(b.landedAt) })) } : {}),
   };
