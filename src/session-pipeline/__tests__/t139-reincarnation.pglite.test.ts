@@ -83,8 +83,12 @@ async function rig(path: Path = "standard") {
     r.pg.transaction(async (tx) => work({ query: async (t: string, p?: unknown[]) => ({ rows: (await tx.query(t, p as unknown[])).rows }) } as SqlExecutor));
   const search: SearchIndexDeps = { transact, reader: r.reader, store: r.store, adapter, prefixFor: (org) => `96bulls/${org}`, now: () => NOW };
   /** The CURRENT-key HEAD (not version-specific); `afterHead` runs once right after it, before COMMIT. */
-  const head: { afterHead?: () => Promise<void> } = {};
+  const head: { afterHead?: () => Promise<void>; calls: number; atPostCommit?: () => Promise<void> } = { calls: 0 };
   const stamp = async (key: string) => {
+    head.calls += 1;
+    // The 2nd HEAD of a delivery is the POST-COMMIT check: the publication transaction has committed, the repair has not
+    // run. A hook here observes committed state (no transaction is open on the connection).
+    if (head.calls === 2 && head.atPostCommit) { const h = head.atPostCommit; head.atPostCommit = undefined; await h(); }
     const meta = await r.store.head(objectKey(key));
     if (head.afterHead) { const h = head.afterHead; head.afterHead = undefined; await h(); }
     return meta ? { ...(meta.version.eTag ? { etag: meta.version.eTag } : {}), ...(meta.version.version ? { version: meta.version.version } : {}) } : null;
@@ -374,6 +378,32 @@ describe(`T139 ${path} path: parsed authorized reads`, () => {
     expect(before).toEqual({ row: ["B"], a: { status: 200, ids: [] }, b: { status: 200, ids: ["markerb"] } });
     expect(after).toEqual(before);
     expect([recovery.hints, quiet.hints]).toEqual([0, 0]);
+  }, 60_000);
+
+  test("TRANSACTION VISIBILITY vs FINAL STATE (Pipeline b052925d7a08): post-commit repair does NOT refuse A's stale commit. Between COMMIT and repair the committed row names the displaced A; the final delivery state is B", async () => {
+    const t = await rig(path);
+    const key = await t.r.writeManifest(1, loc, "qqzbase");
+    await t.run([t.put(key, await t.etag(key))]);
+    await t.r.writeManifest(2, loc, "qqzalpha");
+    const a = await t.etag(key);
+    t.head.afterHead = async () => { await t.r.store.delete(objectKey(key)); await t.r.writeManifest(2, loc, "qqzbravo"); };
+    let window: { row: string[]; a: unknown; b: unknown; base: unknown } | undefined;
+    t.head.calls = 0;
+    t.head.atPostCommit = async () => {
+      const b = await t.etag(key);
+      window = { row: (await t.pointerRow()).map((r) => (r.manifest_etag === a ? "A" : r.manifest_etag === b ? "B" : "other")),
+        a: await t.read("qqzalpha"), b: await t.read("qqzbravo"), base: await t.read("qqzbase") };
+    };
+    await t.run([t.put(key, a)]);
+    const b = await t.etag(key);
+    const final = { row: (await t.pointerRow()).map((r) => (r.manifest_etag === a ? "A" : r.manifest_etag === b ? "B" : "other")), a: await t.read("qqzalpha"), b: await t.read("qqzbravo") };
+    // (1) TRANSACTION VISIBILITY: A's commit is NOT refused. The committed pointer row names the displaced A until the repair
+    //     runs. The search projection still holds the earlier pass (markerbase): the search pass runs only after the pointer
+    //     stage, so in this window no caller is served A's or B's marker. The read is on the same PGlite connection after
+    //     COMMIT (committed state; PGlite has a single connection, so it is not an independent backend).
+    expect(window).toEqual({ row: ["A"], a: { status: 200, ids: [] }, b: { status: 200, ids: [] }, base: { status: 200, ids: ["qqzbase"] } });
+    // (2) FINAL DELIVERY STATE: B persisted and served; A never served.
+    expect(final).toEqual({ row: ["B"], a: { status: 200, ids: [] }, b: { status: 200, ids: ["qqzbravo"] } });
   }, 60_000);
 
   test("permanent erase: reissue is refused; a re-created B (incarnation 0 or 1) is refused (erased); the marker stays absent", async () => {
