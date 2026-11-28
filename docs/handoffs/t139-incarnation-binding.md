@@ -495,3 +495,56 @@ converted and attested.
 - an in-flight PUT while the sweep runs: it stays blocked while the prior is current, then is rejected once superseded;
 - a permanent erase followed by a stale write: never activated;
 - a two-session kk race at activation.
+
+### Revision 4: immutable intent-specific objects; the database is authoritative (Pipeline HOLD at d2163dcd, layered-relayhistory adapter findings)
+
+Revision 3 (nonce plus tombstones) still depends on per-adapter precondition semantics, and the findings show those differ
+and leak:
+- **S3:** `If-Match` ETag and `If-None-Match *`, not versionId preconditions. Deleting an individual VERSION can expose
+  prior bytes.
+- **Azure:** ETag predicates.
+- **GCS:** generation predicates, where `ifGenerationMatch=0` is satisfied again after a delete.
+- **Filesystem adapter:** inode, mtime and size tokens.
+- **The shared core** answers an equal-size, equal-SHA create collision as `created: false` WITHOUT checking the intent
+  stamp, so an identical-content acknowledgment cannot identify its publisher.
+- A paused write can also land after the final sweep, before activation, with no new SQL intent.
+
+So revision 4 drops storage fencing as the safety mechanism entirely.
+
+1. **Immutable, intent-specific objects.** Each manifest write goes to a NEW key that is never reused:
+   `<session prefix>/manifest/<intent_seq>-<nonce>.json`. It is create-only (`ifNoneMatch`); the nonce in the KEY makes a
+   collision impossible, so the core's `created: false` collision path cannot occur between intents. Nothing ever
+   overwrites or deletes such an object outside permanent erasure.
+2. **The database is authoritative.** The intent row (under kk, from revision 2) records the object key it created. The
+   CURRENT manifest of a session machine is the newest done intent's object, as named by the database, never "whatever
+   is at manifest.json".
+3. **Delete and re-create** are database transitions: a delete intent (tombstone ROW) and a re-create intent naming a
+   new object. A stale writer can only ever create its OWN unique object, which no done intent names, so it is never
+   current and never activated. Absence recurring, identical bytes, version deletes and adapter predicate differences
+   all become irrelevant to correctness.
+4. **Activation** (pending into session_index) requires that the pending row's object key equals the newest done intent's,
+   under kk with a fresh read. That is a pure database comparison, with no S3 check in the decision.
+5. **Ambiguous PUT outcome:** the object key is known BEFORE the PUT (it is in the intent). Resolution is a HEAD or GET of
+   that exact immutable key: present means done (its bytes can only be that intent's), absent means the intent stays
+   in_flight until the writer's own retry or abort. A late PUT can only create that same unique object, which is either
+   what the intent names (done) or ignored after an abort. Correctness never depends on the timing.
+6. **Compatibility.** `manifest.json` remains as a best-effort COPY of the current manifest, written after the database
+   commit, for readers not yet converted. It is never an authority. Converting each reader (the pointer stage, search
+   source read, read API, reconcile legs, parked and retention sweeps) is a gated, per-namespace switch.
+
+**Per adapter (SOURCE INSPECTION only; no runtime evidence yet):** a create-only write to a never-reused key is supported
+by every adapter: S3 (`If-None-Match *`), Azure (`If-None-Match *`), GCS (`ifGenerationMatch=0`) and the filesystem
+(exclusive create). Correctness no longer rests on update predicates, ETags, generations or tokens, so each adapter only
+needs proof of create-only on a fresh key plus GET-by-key. **Exclusions until proven:** any adapter where create-only on a
+fresh key is not atomic. Runtime evidence for S3 needs native MinIO, and MinIO evidence is NOT a guarantee about AWS S3,
+Azure or GCS production backends; each needs its own conformance run.
+
+**Consequences if fencing cannot be proven (any revision):** activation stays BLOCKED for the affected keys, so recovery
+of those keys stalls: no displaced commit, but no publication either. That holds until the writer's own retry or abort
+resolves the intent, or an operator resolves it. This is the fail-closed choice, and it is visible as stalled intents.
+
+**Mixed writers stay excluded:** until every mutator writes immutable intent objects (legacy live-objects.ts included),
+enforcement is OFF per namespace.
+
+**Fixture host:** linuyc (PG17 plus pinned MinIO, via claim-ci-cb3ed2ce) is the identified native host. No window has been
+booked.
