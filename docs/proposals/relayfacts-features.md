@@ -208,7 +208,9 @@ must cite evidence ids that the scorer checks.
     reads for the session, and analyses exactly that snapshot (the analysis is served nothing else, and
     the live harness must be the checked one): a session outside the window is never sent to the model
     and never takes a `--max` slot, and no saved count or second read stands in for what the model
-    receives. A snapshot that cannot be read is a failure (nonzero exit) and is retried on the next run. Without `--from-locate`, `analyse` selects only sessions whose directory git
+    receives. Snapshots are read concurrently but `--max` slots go strictly in candidate order (oldest
+    first), so which sessions are sent never depends on read timing. A snapshot that cannot be read is a
+    failure (nonzero exit) and is retried on the next run. Without `--from-locate`, `analyse` selects only sessions whose directory git
     remote is exactly a scoped owner/name; a session with no remote is selected only through the
     collection's own attribution. Artifacts rows name their session and must match the row they join.
     A log's torn final fragment is truncated away by the next append; a malformed complete line is

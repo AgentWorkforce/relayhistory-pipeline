@@ -1089,6 +1089,34 @@ describe("round-5 controls", () => {
       expect(g.sent).toEqual([]);
     });
 
+    test("--max slots go in candidate order, whatever order concurrent snapshot reads finish in", async () => {
+      const { runAnalyse } = await import("../backfill/cli.ts");
+      const rows = ["older", "middle", "newer"].map((id, i) => dirRow(id, `2026-11-0${i + 2}T00:00:00.000Z`));
+      const snaps: Record<string, unknown> = Object.fromEntries(rows.map((r) => [r.sessionId, snapOf(r.sessionId, "2026-11-10T00:00:00.000Z")]));
+      const run = async (delays: Record<string, number>, max: number, concurrency: number) => {
+        const { out, scope } = await collection();
+        const sent: Array<{ id: string; pinned: unknown }> = [];
+        const source = {
+          snapshot: async (_h: string, id: string) => { await new Promise((r) => setTimeout(r, delays[id] ?? 0)); return snaps[id] as never; },
+          analyze: async (_h: string, id: string, _o: unknown, pinned: unknown) => { sent.push({ id, pinned }); return { snapshot: { evidence: { references: [] } }, inputTokens: 1, outputTokens: 1 }; },
+        };
+        await runAnalyse(out, scope, source, rows, { max, concurrency });
+        return sent;
+      };
+      // Two eligible candidates, --max 1, --concurrency 2: the older is chosen whether its read is slow or fast.
+      for (const delays of [{ older: 30, middle: 0 }, { older: 0, middle: 30 }]) {
+        const sent = await run(delays, 1, 2);
+        expect(sent.map((c) => c.id)).toEqual(["older"]);
+        expect(sent[0]!.pinned).toBe(snaps.older);
+      }
+      // Three candidates, --max 2, --concurrency 3, every delay order: always the two oldest, each with its own snapshot.
+      for (const delays of [{ older: 30, middle: 20, newer: 0 }, { older: 0, middle: 30, newer: 10 }, { older: 20, middle: 0, newer: 30 }]) {
+        const sent = await run(delays, 2, 3);
+        expect(sent.map((c) => c.id).sort()).toEqual(["middle", "older"]);
+        for (const c of sent) expect(c.pinned).toBe(snaps[c.id]);
+      }
+    });
+
     test("the analysis serves only the pinned snapshot, for the checked harness", async () => {
       const { pinnedEvidence } = await import("../backfill/source.ts");
       const pinned = snapOf("s", "2026-11-10T00:00:00.000Z") as never;

@@ -220,46 +220,54 @@ export async function runAnalyse(out: PrivateDir, scope: BoundScope, source: Ana
   const cap = opts.max ?? Infinity;
   let slots = 0;
   console.log(JSON.stringify({ event: "start", matched: candidates.length, pending: pending.length }));
-  await pool(pending, opts.concurrency, async (row) => {
-    if (slots >= cap) return;
-    let snap: CanonicalScopeRows;
-    try { snap = await source.snapshot(row.harness, row.sessionId); } catch (error) {
-      res.failed++;
-      out.append("errors.jsonl", `${JSON.stringify({ harness: row.harness, sessionId: row.sessionId, code: errorCode(error), stage: "snapshot" })}\n`);
-      return;
-    }
-    const rootEvents = rootEventCount(snap.rows, row.sessionId, scope.since, scope.until);
-    arts.write(fileName(row), JSON.stringify({ scope: scope.id, harness: row.harness, sessionId: row.sessionId, artifacts: extractArtifacts(snap.rows, normalizeRepo(row.gitRepo)), rootEvents }));
-    const why = outsideWindow(rootEvents, scope.since, scope.until);
-    if (why) { res.outsideWindow[why] = (res.outsideWindow[why] ?? 0) + 1; return; }
-    // The slot is taken synchronously, after membership and before the model call.
-    if (slots >= cap) return;
-    slots++;
-    const requestId = randomUUID();
-    for (const assumeNoLegacyTurns of [false, true]) {
-      try {
-        const r = await source.analyze(row.harness, row.sessionId, { assumeNoLegacyTurns, requestId }, snap);
-        res.tokensIn += r.inputTokens; res.tokensOut += r.outputTokens;
-        dir.write(fileName(row), JSON.stringify({
-          scope: scope.id, source: row.harness, sessionId: row.sessionId,
-          context: { repo: row.gitRepo, branch: row.gitBranch, taskRef: null, userRole: null, ...(row.parentSessionIds.length ? { parentSessionIds: row.parentSessionIds } : {}) },
-          snapshot: r.snapshot,
-        }));
-        out.append("analysed.jsonl", `${JSON.stringify({ harness: row.harness, sessionId: row.sessionId, assumeNoLegacyTurns, inputTokens: r.inputTokens, outputTokens: r.outputTokens, at: new Date().toISOString() })}\n`);
-        res.done++;
-        return;
-      } catch (error) {
-        const code = errorCode(error);
-        // A missing legacy coverage marker is retried once with the operator switch; anything else fails the row.
-        // The message is only classified here, never stored or printed.
-        const legacy = code === "SessionSourceIncompleteError" || /legacy evidence coverage/iu.test(String((error as Error).message ?? ""));
-        if (!assumeNoLegacyTurns && legacy) continue;
+  // Batches of `concurrency` candidates, in candidate order: their snapshots are read concurrently, then slots are
+  // awarded strictly in candidate order (never by which read finished first), then the selected sessions are analysed
+  // concurrently, each with exactly its checked snapshot. Which sessions take the `--max` slots is the same however
+  // the reads interleave.
+  for (let i = 0; i < pending.length && slots < cap; i += opts.concurrency) {
+    const batch = pending.slice(i, i + opts.concurrency);
+    const reads = await Promise.all(batch.map((row) => source.snapshot(row.harness, row.sessionId).then((snap) => ({ snap }), (error: unknown) => ({ error }))));
+    const selected: Array<{ row: DirectoryRow; snap: CanonicalScopeRows }> = [];
+    batch.forEach((row, k) => {
+      const read = reads[k]!;
+      if ("error" in read) {
         res.failed++;
-        out.append("errors.jsonl", `${JSON.stringify({ harness: row.harness, sessionId: row.sessionId, code, assumeNoLegacyTurns })}\n`);
+        out.append("errors.jsonl", `${JSON.stringify({ harness: row.harness, sessionId: row.sessionId, code: errorCode(read.error), stage: "snapshot" })}\n`);
         return;
       }
-    }
-  });
+      const rootEvents = rootEventCount(read.snap.rows, row.sessionId, scope.since, scope.until);
+      arts.write(fileName(row), JSON.stringify({ scope: scope.id, harness: row.harness, sessionId: row.sessionId, artifacts: extractArtifacts(read.snap.rows, normalizeRepo(row.gitRepo)), rootEvents }));
+      const why = outsideWindow(rootEvents, scope.since, scope.until);
+      if (why) { res.outsideWindow[why] = (res.outsideWindow[why] ?? 0) + 1; return; }
+      if (slots < cap) { slots++; selected.push({ row, snap: read.snap }); }
+    });
+    await Promise.all(selected.map(async ({ row, snap }) => {
+      const requestId = randomUUID();
+      for (const assumeNoLegacyTurns of [false, true]) {
+        try {
+          const r = await source.analyze(row.harness, row.sessionId, { assumeNoLegacyTurns, requestId }, snap);
+          res.tokensIn += r.inputTokens; res.tokensOut += r.outputTokens;
+          dir.write(fileName(row), JSON.stringify({
+            scope: scope.id, source: row.harness, sessionId: row.sessionId,
+            context: { repo: row.gitRepo, branch: row.gitBranch, taskRef: null, userRole: null, ...(row.parentSessionIds.length ? { parentSessionIds: row.parentSessionIds } : {}) },
+            snapshot: r.snapshot,
+          }));
+          out.append("analysed.jsonl", `${JSON.stringify({ harness: row.harness, sessionId: row.sessionId, assumeNoLegacyTurns, inputTokens: r.inputTokens, outputTokens: r.outputTokens, at: new Date().toISOString() })}\n`);
+          res.done++;
+          return;
+        } catch (error) {
+          const code = errorCode(error);
+          // A missing legacy coverage marker is retried once with the operator switch; anything else fails the row.
+          // The message is only classified here, never stored or printed.
+          const legacy = code === "SessionSourceIncompleteError" || /legacy evidence coverage/iu.test(String((error as Error).message ?? ""));
+          if (!assumeNoLegacyTurns && legacy) continue;
+          res.failed++;
+          out.append("errors.jsonl", `${JSON.stringify({ harness: row.harness, sessionId: row.sessionId, code, assumeNoLegacyTurns })}\n`);
+          return;
+        }
+      }
+    }));
+  }
   return res;
 }
 
