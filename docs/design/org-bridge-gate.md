@@ -934,3 +934,15 @@ Candidate design for the offline wave-1 branch. Guarded publication, option (a),
   - A withdrawal also needs a recorded transition: zero settled or revoked effects for the org, or verified all-store
     invalidation.
   - A permanent 409 for customers is NOT an accepted default; it would need an explicit product decision.
+- **Correction on the producer's withdrawal** (sessions-partial-canonical 3d055797cddf, E2): `invalidateDirectoryEvents`
+  only sets `session_directory.event_projection_ready = false` (hoopdb/session-directory-events.ts). The projected
+  values that `writeDirectoryEvents` / `writeDirectoryCatalog` wrote from canonical reads (titles, task titles,
+  summaries, catalog branch/repo/project), revoked effects included, are NOT cleared. Earlier commit messages said the
+  producer "invalidates the directory events"; that removes readiness, not content. Index rows and output facts are
+  withdrawn; directory projections are not. Serving safety for the directory therefore rests entirely on the route
+  exclusion. Clearing those values belongs to the derived-store invalidation that the exclusion-lift gate requires.
+- Directory routes, per sessions-partial-canonical's N1 matrix (local e134f983, unpublished): `/v1/sessions` (every
+  query variant), `/activity`, `/users`, `/:id/sources`, `/titles` and `/summaries/activity` are EXCLUDED. A W2
+  revocation never tombstones the pointer, so every `deleted_at IS NULL` filter still admits the session. With this,
+  an enrolled org's only served read path is the W2-gated canonical partial path for one session, and only with its
+  authority wired. That is customer-visible.
