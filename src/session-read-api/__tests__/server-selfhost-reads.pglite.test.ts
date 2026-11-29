@@ -40,7 +40,7 @@ import { startReadApiService, type ReadApiService } from "../server.ts";
 import { readerLoginAnswer } from "./reader-login-support.ts";
 import { postgresDecisionRecordsSink } from "../../session-analysis/decision-records.ts";
 import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts";
-import { buildLockerStore } from "../../shared/locker.ts";
+import { buildLockerStore, lockerStorageNamespace } from "../../shared/locker.ts";
 import { keyringFromEnv } from "../../shared/keyring.ts";
 import { summaryObjectKey, writeSummaryObject } from "../../bob-costas/summary-objects.ts";
 
@@ -981,13 +981,20 @@ describe("self-host Bob summary fallback, packaged HTTP assembly + native Blob a
     READ_API_SUMMARY_FALLBACK_ENABLED: "true", SUMMARY_MASTER_KEYS: SUMMARY_KEYS, ...over,
   });
   const path = (kind = "short") => `/v1/sessions/${BOB_SESSION}/summary?workspace=${WS}&source=${SOURCE}&kind=${kind}`;
-  async function seed() {
+  /** The Azure pointer, written like the indexer writes it: the qualified RPC with the configured Locker's namespace
+   *  (`stamp` "configured"), or a legacy unstamped row (null) / another account's stamp for the negatives. */
+  async function seed(stamp: "configured" | null | string = "configured") {
+    // Test-only cleanup: a stamped pointer is retained outside an erase run (062550's trigger), so the fixture
+    // reset disables that trigger around its own DELETE (superuser, isolated PGlite).
+    await supa.exec("ALTER TABLE sessions.session_index DISABLE TRIGGER session_index_namespace_changed");
     await supa.query("DELETE FROM sessions.session_index WHERE session_id=$1", [BOB_SESSION]);
-    await supa.query(`INSERT INTO sessions.session_index
-      (org_id,workspace_id,harness,session_id,machine_id,user_id,created_at,last_activity_at,
-       storage_provider,bucket,manifest_key,content_sha256,raw_format,trace_id,revision)
-      VALUES ($1,$2,$3,$4,'srv_bb','user_1',now(),now(),'azure','bucket',$5,decode($6,'hex'),'ndjson',$7,1)`,
-      [ORG,WS,SOURCE,BOB_SESSION,manifestKey(bobLocation()),BOB_HASH,TRACE]);
+    await supa.exec("ALTER TABLE sessions.session_index ENABLE TRIGGER session_index_namespace_changed");
+    const row = { org_id: ORG, workspace_id: WS, harness: SOURCE, session_id: BOB_SESSION, machine_id: "srv_bb", user_id: "user_1",
+      created_at: new Date(AT).toISOString(), last_activity_at: new Date(AT).toISOString(), storage_provider: "azure", bucket: "bucket",
+      manifest_key: String(manifestKey(bobLocation())), content_sha256: `\\x${BOB_HASH}`, raw_format: "ndjson", trace_id: TRACE, revision: 1 };
+    if (stamp === null) await supa.query("SELECT * FROM sessions.upsert_session_index($1::jsonb)", [JSON.stringify([row])]);
+    else await supa.query("SELECT * FROM sessions.upsert_session_index_azure($1::jsonb,$2)",
+      [JSON.stringify([row]), stamp === "configured" ? lockerStorageNamespace(bobEnv())!.storageNamespaceSha256 : stamp]);
     const env = bobEnv();
     const raw = buildLockerStore(env);
     const keyring = await keyringFromEnv(env);
@@ -1058,6 +1065,19 @@ describe("self-host Bob summary fallback, packaged HTTP assembly + native Blob a
     const erased = await get(path(), "sh_at_bob-fixture");
     expect(erased.status).toBe(200);expect(await erased.text()).not.toContain("Azure Bob");
     expect(azure.hits).toEqual([]);
+  }, 60_000);
+  test("Azure namespace gate: a legacy NULL or another account's stamp never reaches the encrypted artifact (503, zero Blob requests)", async () => {
+    for (const stamp of [null, "0".repeat(64)]) {
+      await seed(stamp);
+      for (const stub of [s3, azure]) stub.hits.length = 0;
+      const get = await start(bobEnv());
+      for (const kind of ["short", "long"]) {
+        const response = await get(path(kind), "sh_at_bob-fixture");
+        expect(response.status).toBe(503);
+        expect(await response.text()).not.toContain("Azure Bob");
+      }
+      expect(azure.hits).toEqual([]);
+    }
   }, 60_000);
   test("enabled fallback refuses missing/malformed key custody at startup without echoing it", async () => {
     for (const over of [{ SUMMARY_MASTER_KEYS: undefined }, { SUMMARY_MASTER_KEYS: "private-fixture-not-a-key" },
