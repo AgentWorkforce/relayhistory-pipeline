@@ -2,6 +2,7 @@
  * (publication-target.ts). Same publish/GC job, RPCs, store scope, scrub and
  * create-only object protocol as the hosted runtime (publication-runtime.ts); only
  * the target bindings differ: an S3-compatible endpoint (MinIO) with static keys
+ * or a native Azure Blob target with a mounted Shared Key
  * instead of IMDSv2 + KMS, and an operator-supplied Postgres URL with an explicit
  * TLS profile instead of Secrets Manager + the pinned Supabase pooler.
  *
@@ -19,10 +20,16 @@
  *   INGEST_PUBLISH_S3_ACCESS_KEY_ID[_FILE]       exactly one of the pair
  *   INGEST_PUBLISH_S3_SECRET_ACCESS_KEY[_FILE]   exactly one of the pair
  *   INGEST_PUBLISH_S3_SSE              optional: unset | "none" | "AES256"
- *   LOCKER_PROVIDER                    optional: unset | "s3" | "gcs" (default s3); the
+ *   LOCKER_PROVIDER                    optional: unset | "s3" | "gcs" | "azure" (default s3); the
  *                                      provider stamped on every published row and landed
  *                                      message; must equal the read API's LOCKER_PROVIDER
  *                                      (locker-selection.ts), or reads answer 501
+ *   INGEST_PUBLISH_AZURE_ACCOUNT / _CONTAINER / _ENDPOINT (optional endpoint)
+ *                                      native Azure, exactly the writer LOCKER_* target;
+ *                                      replaces the S3 settings above (mixed families refused)
+ *   INGEST_PUBLISH_AZURE_ACCOUNT_KEY_FILE   mounted Shared Key only, shared strict parser
+ *   LOCKER_REGION                     Azure target/frontier region, explicitly required;
+ *                                      INGEST_PUBLISH_BUCKET, if set, must equal the container
  *   INGEST_PUBLISH_DATABASE_URL[_FILE] exactly one: postgresql://bulls96_session_ingest:<pw>@host[:port]/db
  *   HOOPDB_DB_MODE                     local | selfhosted | cloudsql | rds | supabase
  *                                      (the verifier profile; no default)
@@ -38,7 +45,7 @@
 import pg from'pg';
 import{readFileSync,statSync}from'node:fs';
 import{isAbsolute}from'node:path';
-import{createS3Store,type ObjectStore}from'../../packages/object-store/src/index.ts';
+import{createS3Store,createAzureBlobStore,type ObjectStore}from'../../packages/object-store/src/index.ts';
 import type{AwsCredentials}from'../../packages/object-store/src/sigv4.ts';
 import{derivedSchemaAssets,type DerivedSchemaAssets}from'../session-pipeline/derived-schema.ts';
 import{createS3Eraser,type PreservedVersionEraser}from'../migration/neon-s3-erasure/eraser.ts';
@@ -54,6 +61,8 @@ import{routedRawChunkSealerDeps}from'../../packages/pipeline/src/lib/scrub-engin
 import{publicationGcLedger,collectPublicationObject}from'./publication-gc.ts';
 import type{PublicationTarget}from'./publication-protocol.ts';
 import{lockerProvider,type LockerProvider}from'../shared/locker-selection.ts';
+import{azureAccountKey,azureNoRedirectFetch,type AzureBlobSettings}from'../shared/azure-blob-settings.ts';
+import{publicationAzureSettings,azurePublicationEraser}from'./publication-portable-azure.ts';
 const no=(code:string):never=>{throw Object.assign(Error('publication_'+code),{code:'publication_'+code});};
 const DB_MODES=['local','selfhosted','cloudsql','rds','supabase']as const;
 export type PortableDbMode=typeof DB_MODES[number];
@@ -68,7 +77,8 @@ export interface PortablePublicationConfig{
  provider:LockerProvider;
  sse:'AES256'|undefined;budgetMs:number;candidateLimit:number;gcLimit:number;
  /** Where each secret is read from at run time; never the value. */
- sources:{accessKeyId:SecretSource;secretAccessKey:SecretSource;databaseUrl:SecretSource};
+ sources:{accessKeyId?:SecretSource;secretAccessKey?:SecretSource;databaseUrl:SecretSource};
+ azure?:AzureBlobSettings;
 }
 function source(env:NodeJS.ProcessEnv,name:string):SecretSource{
  const value=env[name],file=env[name+'_FILE'];
@@ -80,24 +90,39 @@ function source(env:NodeJS.ProcessEnv,name:string):SecretSource{
 export function portablePublicationConfig(env:NodeJS.ProcessEnv):PortablePublicationConfig{
  if(HOSTED_ONLY_VARS.some(k=>env[k]!==undefined))no('target_ambiguous');
  const need=(k:string)=>{if(!env[k])no('config_required');return env[k]!};
- const bucket=need('INGEST_PUBLISH_BUCKET'),generation=need('INGEST_PUBLISH_EXPECT_GENERATION'),rawEndpoint=need('INGEST_PUBLISH_S3_ENDPOINT'),region=need('INGEST_PUBLISH_S3_REGION');
- const mode=need('HOOPDB_DB_MODE');
+ const generation=need('INGEST_PUBLISH_EXPECT_GENERATION'),mode=need('HOOPDB_DB_MODE');
  if(!env.SESSION_POSTGRES_TLS_PROFILE)no('config_required');
- if(!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket)||!/^[a-f0-9]{64}$/.test(generation)||!/^[a-z0-9-]{1,63}$/.test(region)||!(DB_MODES as readonly string[]).includes(mode))no('target_invalid');
- let endpoint:URL;
- try{endpoint=assertDestinationUrl('INGEST_PUBLISH_S3_ENDPOINT',rawEndpoint,destinationPolicy(env),{allowPath:false});}catch{return no('target_invalid');}
+ if(!/^[a-f0-9]{64}$/.test(generation)||!(DB_MODES as readonly string[]).includes(mode))no('target_invalid');
  let provider:LockerProvider;
  try{provider=lockerProvider(env);}catch{return no('target_invalid');}
- // The publication RPCs accept s3 and gcs only (migration 059000); fs and azure cannot be published.
- if(provider!=='s3'&&provider!=='gcs')no('target_invalid');
- const sseRaw=env.INGEST_PUBLISH_S3_SSE;
- if(sseRaw!==undefined&&sseRaw!=='none'&&sseRaw!=='AES256')no('target_invalid');
+ if(provider!=='s3'&&provider!=='gcs'&&provider!=='azure')no('target_invalid');
+ let bucket:string,region:string,endpoint:string,azure:AzureBlobSettings|undefined;
+ let accessKeyId:SecretSource|undefined,secretAccessKey:SecretSource|undefined,sse:'AES256'|undefined;
+ if(provider==='azure'){
+  azure=publicationAzureSettings(env,no);bucket=azure.container;
+  region=need('LOCKER_REGION');
+  if(!/^[a-z0-9-]{1,63}$/.test(region))no('target_invalid');
+  endpoint=azure.endpoint??`https://${azure.account}.blob.core.windows.net`;
+  const keyFile=env.INGEST_PUBLISH_AZURE_ACCOUNT_KEY_FILE;
+  if(!keyFile)return no('azure_account_key_missing');
+  if(!isAbsolute(keyFile))no('azure_account_key_invalid');
+ }else{
+  if(Object.keys(env).some(k=>k.startsWith('INGEST_PUBLISH_AZURE_')&&env[k]!==undefined))no('azure_s3_settings_conflict');
+  bucket=need('INGEST_PUBLISH_BUCKET');region=need('INGEST_PUBLISH_S3_REGION');
+  const rawEndpoint=need('INGEST_PUBLISH_S3_ENDPOINT');
+  if(!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket)||!/^[a-z0-9-]{1,63}$/.test(region))no('target_invalid');
+  try{endpoint=assertDestinationUrl('INGEST_PUBLISH_S3_ENDPOINT',rawEndpoint,destinationPolicy(env),{allowPath:false}).origin;}catch{return no('target_invalid');}
+  const sseRaw=env.INGEST_PUBLISH_S3_SSE;
+  if(sseRaw!==undefined&&sseRaw!=='none'&&sseRaw!=='AES256')no('target_invalid');
+  sse=sseRaw==='AES256'?'AES256':undefined;
+  accessKeyId=source(env,'INGEST_PUBLISH_S3_ACCESS_KEY_ID');secretAccessKey=source(env,'INGEST_PUBLISH_S3_SECRET_ACCESS_KEY');
+ }
  // Validated now so a bad trust profile fails startup; re-read when the pool is built.
  try{postgresTlsOptions(env);}catch{no('database_tls');}
- const sources={accessKeyId:source(env,'INGEST_PUBLISH_S3_ACCESS_KEY_ID'),secretAccessKey:source(env,'INGEST_PUBLISH_S3_SECRET_ACCESS_KEY'),databaseUrl:source(env,'INGEST_PUBLISH_DATABASE_URL')};
+ const sources={...(accessKeyId?{accessKeyId}:{}),...(secretAccessKey?{secretAccessKey}:{}),databaseUrl:source(env,'INGEST_PUBLISH_DATABASE_URL')};
  const budgetMs=Number(env.INGEST_PUBLISH_BUDGET_MS??'1200000'),candidateLimit=Number(env.INGEST_PUBLISH_BATCH_LIMIT??'1'),gcLimit=Number(env.INGEST_PUBLICATION_GC_LIMIT??'20');
  if(!Number.isSafeInteger(budgetMs)||budgetMs<5000||budgetMs>3600000||!Number.isInteger(candidateLimit)||candidateLimit<1||candidateLimit>20||!Number.isInteger(gcLimit)||gcLimit<1||gcLimit>100)no('budget_invalid');
- return{kind:'portable',bucket,region,endpoint:endpoint.origin,keyRoot:'96bulls',generation,dbMode:mode as PortableDbMode,provider,sse:sseRaw==='AES256'?'AES256':undefined,budgetMs,candidateLimit,gcLimit,sources};
+ return{kind:'portable',bucket,region,endpoint,keyRoot:'96bulls',generation,dbMode:mode as PortableDbMode,provider,sse,budgetMs,candidateLimit,gcLimit,sources,...(azure?{azure}:{})};
 }
 /** The selected target's validated config (startup checks such as the session-publication
  * service's budget read): hosted is publicationRuntimeConfig exactly, unchanged. */
@@ -132,15 +157,32 @@ export function portablePoolConfig(url:string,env:NodeJS.ProcessEnv):pg.PoolConf
  return{host:target.hostname.replace(/^\[(.*)\]$/,'$1'),port,user,password,database,ssl,max:4,connectionTimeoutMillis:1000,idleTimeoutMillis:1000,
   application_name:'96bulls-canonical-publication',options:'-c idle_in_transaction_session_timeout=10s'};
 }
-export function portablePublicationSecrets(config:PortablePublicationConfig,env:NodeJS.ProcessEnv,read:SecretFileReader=defaultReader):{credentials:AwsCredentials;pool:pg.PoolConfig}{
+export function portablePublicationSecrets(config:PortablePublicationConfig,env:NodeJS.ProcessEnv,read:SecretFileReader=defaultReader):{credentials?:AwsCredentials;accountKey?:()=>string;pool:pg.PoolConfig}{
+ const pool=portablePoolConfig(readSecret(env,config.sources.databaseUrl,read),env);
+ if(config.provider==='azure'){
+  const{accountKey}=azureAccountKey(env,no,'INGEST_PUBLISH_AZURE');
+  return{accountKey,pool};
+ }
+ if(!config.sources.accessKeyId||!config.sources.secretAccessKey)return no('config_required');
  const accessKeyId=readSecret(env,config.sources.accessKeyId,read),secretAccessKey=readSecret(env,config.sources.secretAccessKey,read);
  if(!/^[A-Za-z0-9._~+=-]{3,128}$/.test(accessKeyId)||secretAccessKey.length<8||secretAccessKey.length>256||/\s/.test(secretAccessKey))no('secret_invalid');
- return{credentials:{accessKeyId,secretAccessKey},pool:portablePoolConfig(readSecret(env,config.sources.databaseUrl,read),env)};
+ return{credentials:{accessKeyId,secretAccessKey},pool};
 }
 export interface PortablePublicationOverrides{
  assets?:()=>Promise<DerivedSchemaAssets>;readFile?:SecretFileReader;
  pool?:(config:pg.PoolConfig)=>pg.Pool;store?:(config:Parameters<typeof createS3Store>[0])=>ObjectStore;
+ azureStore?:(config:Parameters<typeof createAzureBlobStore>[0])=>ObjectStore;
  eraser?:(config:Parameters<typeof createS3Eraser>[0])=>PreservedVersionEraser;fetcher?:typeof fetch;
+}
+/** Native provider store under the same generation-only write and erase scope. */
+export function portablePublicationStore(config:PortablePublicationConfig,secrets:ReturnType<typeof portablePublicationSecrets>,fetcher:typeof fetch,overrides:PortablePublicationOverrides={}):ObjectStore{
+ if(config.provider==='azure'){
+  if(!config.azure||!secrets.accountKey)return no('target_invalid');
+  return scopedPublicationStore((overrides.azureStore??createAzureBlobStore)({...config.azure,auth:{kind:'sharedKey',accountKey:secrets.accountKey()},versionIds:true,fetch:azureNoRedirectFetch(fetcher)}));
+ }
+ if(!secrets.credentials)return no('secret_invalid');
+ return scopedPublicationStore((overrides.store??createS3Store)({bucket:config.bucket,region:config.region,endpoint:config.endpoint,credentials:secrets.credentials,
+  ...(config.sse?{serverSideEncryption:config.sse}:{}),fetch:fetcher}));
 }
 /** Factories are test-only ports; process entry never reads overrides from input.
  * The body after target binding mirrors runCanonicalPublicationRuntime step for step. */
@@ -161,10 +203,11 @@ export async function runPortablePublicationRuntime(env:NodeJS.ProcessEnv,mode:'
   // dbMode is one of DB_MODES (a fixed allowlist), never free text.
   await read.queryBounded(`SET LOCAL hoopdb.db_mode='${config.dbMode}';`+Object.values(assets.verifiers).join('\n'),[],context());
   const target:PublicationTarget={bucket:config.bucket,region:config.region,keyRoot:config.keyRoot,generation:config.generation,provider:config.provider};
-  const raw=scopedPublicationStore((overrides.store??createS3Store)({bucket:config.bucket,region:config.region,endpoint:config.endpoint,credentials:secrets.credentials,
-   ...(config.sse?{serverSideEncryption:config.sse}:{}),fetch:fetcher}));
+  const raw=portablePublicationStore(config,secrets,fetcher,overrides);
   if(mode==='publish')return await canonicalPublicationTick({target,rpc:publicationRpc(sql,target),store:()=>raw,...routedRawChunkSealerDeps()},{enabled:true,signal,maxJobMs:config.budgetMs,candidateLimit:config.candidateLimit});
-  const eraser=(overrides.eraser??createS3Eraser)({bucket:config.bucket,region:config.region,endpoint:config.endpoint,credentials:secrets.credentials,fetch:fetcher});
+  const eraser=config.provider==='azure'
+   ?azurePublicationEraser({settings:config.azure!,accountKey:secrets.accountKey!,store:raw,fetcher,signal,deadline})
+   :(overrides.eraser??createS3Eraser)({bucket:config.bucket,region:config.region,endpoint:config.endpoint,credentials:secrets.credentials!,fetch:fetcher});
   const ledger=publicationGcLedger(sql,target),tickets=await ledger.claim(config.gcLimit,signal);let finished=0;
   for(const ticket of tickets){signal.throwIfAborted();if(!publicationGenerationKey(ticket.key))no('eraser_scope');
    if(await collectPublicationObject(ticket,{ledger,target,store:raw,eraser:{eraseObjectExcept:async(key,version)=>{if(!publicationGenerationKey(key))no('eraser_scope');signal.throwIfAborted();return eraser.eraseObjectExcept(key,version);}}},signal))finished++;

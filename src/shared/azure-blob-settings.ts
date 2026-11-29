@@ -35,7 +35,7 @@ export interface AzureBlobSettings {
  * The variable family: SESSION_ANALYSIS_AZURE (the runner and the read API, the default) or SESSION_ERASE_AZURE (the
  * operator erase jobs). The rules and the refusal codes are the same for both.
  */
-export type AzureSettingsPrefix = "SESSION_ANALYSIS_AZURE" | "SESSION_ERASE_AZURE";
+export type AzureSettingsPrefix = "SESSION_ANALYSIS_AZURE" | "SESSION_ERASE_AZURE" | "INGEST_PUBLISH_AZURE";
 export const DEFAULT_AZURE_SETTINGS_PREFIX: AzureSettingsPrefix = "SESSION_ANALYSIS_AZURE";
 
 /** Account, container and endpoint (no secret is read; the plaintext key variable is refused by presence). */
