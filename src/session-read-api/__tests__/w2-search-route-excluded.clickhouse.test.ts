@@ -27,8 +27,12 @@ suite("W2 option (c): the search route refuses an enrolled org during a stalled 
       row({ org: "org-enrolled", ws: "ws-e", session: "rv", id: "rv-1", ts: "2026-10-14 10:00:00.000", content: "w2 needle revoked" }),
       row({ org: "org-open", ws: "ws-o", session: "ok", id: "ok-1", ts: "2026-10-14 10:00:01.000", content: "w2 needle visible" }),
     ]) await ch.insert("transcript_events", [r]);
-    let lookups = 0;
-    const exclusion = async (orgId: string) => { lookups += 1; return orgId === "org-enrolled"; };
+    let lookups = 0, outage = false;
+    const exclusion = async (orgId: string) => {
+      lookups += 1;
+      if (outage) throw new Error("enrollment lookup unavailable");
+      return orgId === "org-enrolled";
+    };
     // Every ClickHouse call the route makes is counted: the enrolled request must be refused with NONE (a query whose rows
     // the route then filters would be a weaker claim; fence owner d46ef5329475).
     const chCalls: string[] = [];
@@ -53,11 +57,19 @@ suite("W2 option (c): the search route refuses an enrolled org during a stalled 
     console.log("W2-ROUTE excluded", JSON.stringify({ status: enrolled.status, code: (enrolled.body.error as { code?: string } | undefined)?.code }));
     expect(enrolled.status).toBe(409);
     expect(enrolled.body.events).toBeUndefined(); // zero content
+    // A lookup outage: 503 enrollment_unavailable, again with zero ClickHouse calls (fail closed).
+    outage = true;
+    const down = await get("org-enrolled", "ws-e", "rv");
+    expect(down.status).toBe(503);
+    expect((down.body.error as { code?: string } | undefined)?.code).toBe("backend_unavailable");
+    expect(down.body.events).toBeUndefined();
+    expect(chCalls).toEqual([]);
+    outage = false;
     const open = await get("org-open", "ws-o", "ok");
     expect(open.status).toBe(200);
     expect(chCalls.length).toBeGreaterThan(0); // the control does query the index
     expect(((open.body.events ?? []) as { eventId: string }[]).map((e) => e.eventId)).toEqual(["ok-1"]);
-    expect(lookups).toBe(2);
+    expect(lookups).toBe(3);
     // The revoked row is still durable throughout: the refusal, not the cleanup, is what kept it unserved.
     const [d] = await ch.select<{ n: number }>("SELECT count() AS n FROM transcript_events FINAL WHERE org_id = 'org-enrolled'");
     expect(Number(d!.n)).toBe(1);
