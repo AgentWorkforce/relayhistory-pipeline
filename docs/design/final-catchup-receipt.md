@@ -51,7 +51,7 @@ fields:
   sealedEvidence,                              // the epoch's 'sealed' event evidence_sha256, READ from SQL
   binding: { fenceAt, fullRun, fullStartedMs, fullEvidenceSha256 },   // READ from the 062340 bindings row (F3)
   lease: { holder, token, registeredAtMs },    // the drain lease, registered in SQL (§4.2)
-  inventory: { completionSha256, stages, stagesSha256, unacknowledged, unacknowledgedSha256 },   // §2 and §2.1
+  inventory: { completionSha256, stages, stagesSha256, superseded, supersededSha256, unacknowledged, unacknowledgedSha256 },   // §2, §2.1, §2.2
   effects: { committed, settledRefused, pending: 0, effectsSha256 },          // §3
   drainSummary: { drained, settled, pre_reset, unmarked: 0, failed: 0 },
   coverage: { consumers: [...], readers: [...] } }                            // §5
@@ -143,21 +143,62 @@ An empty set hashes the two bytes `[]`. Arrays are sorted ascending by `stageKey
 (memcmp: a shorter key that is a prefix of a longer one sorts first). `stageKey` values are unique within an array. The
 counts `stages` and `unacknowledged` equal the arrays' lengths. The receipt itself uses the same JCS encoding (§1.1).
 
-- `completionSha256`: the sha256 of the org's accepted-stage completion object, exactly the bytes read. It binds the
-  export the inventory came from.
+- `completionSha256`: the sha256 of the org's accepted-stage completion object, exactly the bytes read. It is
+  PRESENCE evidence only. The object is create-only and written once, while sidecars are replaced by CAS on a re-run
+  (accepted-stage-export.ts:57-62), so it does NOT identify the export generation. Currency is established by §2.2's
+  verify run instead (M3, option c, strengthened).
 - `stagesSha256`: over the ARRAY of acknowledged stages, sorted ascending by `stageKey`. `stages` is that array's
   length. Each entry is
   `{ stageKey, sidecarSha256, objectSha256, disposition, markerSha256 }`, where:
   - `stageKey` is the stage's object key relative to the org's prefix;
   - `sidecarSha256` is the sha256 of the exact `.accepted.json` sidecar bytes (what SQL acknowledged);
   - `objectSha256` is the object sha the sidecar names, confirmed against S3 (what S3 holds);
-  - `disposition` is `drained`, `settled` or `pre_reset`;
+  - `disposition` is one of `drained`, `settled`, `pre_reset`, `refused` or `erased`, as defined in §2.2;
   - `markerSha256` is the sha256 of the stage's terminal marker bytes. It binds the disposition to the marker that
-    records it.
+    records it. It is the JSON string `""` for `refused`, which has no marker. For `erased` it is the marker's sha when
+    a marker exists, else `""`;
+  - `evidenceSha256` is the sha256 of the evidence §2.2 requires for `refused` and `erased`, else `""`.
 - `unacknowledgedSha256`: the same encoding over the unacknowledged staged objects, sorted by `stageKey`. Each entry is
   `{ stageKey, objectSha256 }`. `unacknowledged` is its length.
+- `supersededSha256`: the same encoding over the superseded stages, sorted by `stageKey`. Each entry is
+  `{ stageKey, supersededSha256 }`, the sha256 of the exact `.superseded.json` bytes. `superseded` is its length. These
+  stages are excluded from `stages`; the drain never writes them.
 - The tool recomputes every digest from what it read under the lease, and refuses on any mismatch with the receipt.
   A swapped sidecar, object or marker changes the digest.
+
+### 2.2 Dispositions and currency (tool owner 3971da87c3c4: M1, M2, M3)
+
+**M1, the disposition comes from the MARKER, never from the final run's outcome.** For example, `already_drained` in a
+later run is not a disposition. For `drained`, `settled` and `pre_reset`, REFUSE unless all of these hold:
+- the stage's single create-only marker `<staged key>.drained.json` is kind `buffered-drained`;
+- its `outcome` is one of `drained`, `settled` or `pre_reset`, and that is the disposition;
+- its `staged_sha256` equals the entry's `objectSha256`.
+
+**M2, acknowledged stages that end outside those three:**
+- **`refused`.** The stage's sidecar says `live: false`: SQL refused the verdict, so it is never drained. The evidence
+  is the sidecar itself: `evidenceSha256 = sidecarSha256`, and no marker is required. Its effects never exist, so §3
+  counts none.
+- **`erased`.** The object is gone, or its marker is an erase's (the run reported `redacted`, `vanished` or
+  `marker_foreign`), because a user erase after the acknowledgement removed it. The evidence is ONE 062340 history row
+  that satisfies all of these:
+  - it is committed after the stage's acknowledgement;
+  - it has a bound `cutover_erasure_scopes` row of kind `user`, covering the stage's `(workspace, user)`, or of kind
+    `org`;
+  - `evidenceSha256` is the sha256 of the JCS of `{ rowId, scopeKind, workspaceId, userId }`, read under the lease.
+
+  REFUSE when no such row exists. In particular, a `marker_foreign` whose marker is not an erase's, or a session-only
+  erase that cannot account for the whole stage, has no row. Such an org does not complete until an operator resolves
+  it. That is stated, never guessed.
+- **`superseded`.** Excluded from `stages` and listed in `superseded` (§2.1).
+- Every other terminal or non-terminal state REFUSES.
+
+**M3, currency.** Under the lease, after `sealed_at`, the tool runs the accepted-stage export in VERIFY mode: it
+re-derives every stage's verdict from SQL and writes nothing. REFUSE when either of these holds:
+- any sidecar differs from the verdict the verify run derives;
+- the verify run lists any stage that has no sidecar.
+
+Publication verdicts are frozen at the seal, so this pins the sidecars as current. `completionSha256` stays as
+presence evidence only.
 
 ## 3. Reader-visible effects before the release
 
