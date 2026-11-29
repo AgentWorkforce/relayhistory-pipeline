@@ -154,3 +154,24 @@ describe("session trigger", () => {
     expect(got).toEqual([{ repo: "o/r", number: 41, seenAt: at(3), via: "session", session: { source: "claude", sessionId: "s" } }]);
   });
 });
+
+describe("claim", () => {
+  test("first writer wins, racers and repeats lose, store failures throw", async () => {
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { createFsStore } = await import("../../../packages/object-store/src/fs.ts");
+    const { objectStoreClaim, claimKey } = await import("../pr-overlap/claim.ts");
+    const root = mkdtempSync(join(tmpdir(), "claim-"));
+    try {
+      const claim = objectStoreClaim(createFsStore({ root }));
+      const results = await Promise.all([claim("o/r#41", { p: 0.91 }), claim("o/r#41", { p: 0.95 })]);
+      expect(results.filter(Boolean)).toHaveLength(1);
+      expect(await claim("o/r#41", { p: 0.91 })).toBe(false);
+      expect(await claim("o/r#42", { p: 0.91 })).toBe(true);
+      expect(claimKey("o/r#41")).not.toContain("o/r");
+      const broken = objectStoreClaim({ put: async () => { throw new Error("down"); } } as never);
+      await expect(broken("o/r#43", {})).rejects.toThrow("down");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
