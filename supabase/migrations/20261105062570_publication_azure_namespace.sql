@@ -89,24 +89,31 @@ BEGIN
 END $changed$;
 CREATE FUNCTION sessions.ingest_publication_namespace_move(p_row jsonb,p_namespace_sha256 text,p_canonical text,p_canonical_machine text,p_prefix text)
 RETURNS void LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $move$
-DECLARE s sessions.session_index%ROWTYPE;v_old text[];v_new text[];
+DECLARE s sessions.session_index%ROWTYPE;v_old text[];v_new text[];v_root text;
  c_key constant text:='^(.*)/v1/ws=([^/]+)/m=([^/]+)/h=([^/]+)/d=(\d{4}/\d{2}/\d{2})/s=([^/]+)/(?:publications/[a-f0-9-]{36}/)?manifest\.json$';
 BEGIN
- -- Called only by ingest_publication_publish (no grant). No existing row, or the same key: nothing to admit.
+ -- Called only by ingest_publication_publish (no grant). No existing row, the same key, or an unstamped row (which the
+ -- qualified upsert and the trigger handle as before): nothing to admit here.
  SELECT*INTO s FROM sessions.session_index x WHERE x.org_id=p_row->>'org_id' AND x.workspace_id=p_row->>'workspace_id'
   AND x.harness=p_row->>'harness' AND x.session_id=p_row->>'session_id' AND x.machine_id=p_row->>'machine_id' FOR UPDATE;
  IF NOT FOUND OR s.manifest_key=p_row->>'manifest_key' OR s.storage_namespace_sha256 IS NULL THEN RETURN;END IF;
  v_old:=regexp_match(s.manifest_key,c_key);v_new:=regexp_match(p_row->>'manifest_key',c_key);
+ -- The trusted key root is <keyRoot>/<org> (the admitted head's prefix is <root>/upload-generations/g=<generation>).
+ v_root:=(regexp_match(p_prefix,'^(.+)/upload-generations/g=[0-9a-f-]{36}$'))[1];
  -- Admitted only for: same physical PK (the lookup), namespace, provider and container; a live row; a strictly higher
- -- revision; unchanged non-null canonical aliases; and both keys valid under the same trusted key root with the
- -- same identity segments (prefix, ws, m, h, d, s), so the move loses no locator component.
+ -- revision; unchanged non-null canonical aliases; both keys valid under that same root (the old one directly or under
+ -- any of its generations) with identical identity segments (ws, m, h, d, s), so no locator component is lost.
  IF s.storage_namespace_sha256 IS DISTINCT FROM p_namespace_sha256 OR s.storage_provider IS DISTINCT FROM 'azure'
   OR p_row->>'storage_provider' IS DISTINCT FROM 'azure' OR s.bucket IS DISTINCT FROM p_row->>'bucket' OR s.deleted_at IS NOT NULL
   OR (p_row->>'revision')::bigint<=s.revision
   OR s.canonical_session_id IS NOT NULL AND s.canonical_session_id IS DISTINCT FROM p_canonical
   OR s.canonical_machine_id IS NOT NULL AND s.canonical_machine_id IS DISTINCT FROM p_canonical_machine
-  OR v_old IS NULL OR v_new IS NULL OR v_old IS DISTINCT FROM v_new OR v_new[1] IS DISTINCT FROM p_prefix
-  OR v_new[2] IS DISTINCT FROM s.workspace_id OR v_new[3] IS DISTINCT FROM s.machine_id OR v_new[4] IS DISTINCT FROM s.harness
+  OR v_root IS NULL OR right(v_root,length(s.org_id)+1) IS DISTINCT FROM '/'||s.org_id
+  OR v_old IS NULL OR v_new IS NULL OR v_new[1] IS DISTINCT FROM p_prefix
+  OR NOT(v_old[1]=v_root OR left(v_old[1],length(v_root)+22)=v_root||'/upload-generations/g='
+   AND substr(v_old[1],length(v_root)+23)~'^[0-9a-f-]{36}$')
+  OR v_old[2:6] IS DISTINCT FROM v_new[2:6]
+  OR v_new[3] IS DISTINCT FROM s.machine_id OR v_new[4] IS DISTINCT FROM s.harness
   OR v_new[6] IS DISTINCT FROM s.session_id
  THEN RAISE EXCEPTION USING ERRCODE='RH013',MESSAGE='pointer: managed manifest move refused';END IF;
  INSERT INTO sessions.session_index_namespace_moves(org_id,workspace_id,harness,session_id,machine_id,old_manifest_key,new_manifest_key,bucket,storage_namespace_sha256)

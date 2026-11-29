@@ -263,6 +263,8 @@ describe("G4-only schema: the post-G4 objects are absent", () => {
       "20261105062530_ingest_publication_azure_provider.sql",
       // Qualified operator namespace RPCs do not change a G4 entry point.
       "20261105062550_operator_azure_namespace.sql",
+      // Namespace-bound managed Azure publication: prepare/publish replacements and a new prepare_azure; no G4 entry point.
+      "20261105062570_publication_azure_namespace.sql",
     ]);
     expect(() => migrationFiles(REPO_ROOT, "20261105043800_typo.sql")).toThrow(/names no migration/);
     expect(OBJECTS.newFunctions.length).toBeGreaterThan(30);

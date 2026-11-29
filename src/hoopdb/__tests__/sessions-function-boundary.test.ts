@@ -104,6 +104,7 @@ describe("unified sessions function-boundary generator", () => {
       "supabase/rollbacks/20261105062350_buffered_search_feed_page_keyset.down.sql",
       "supabase/rollbacks/20261105062530_ingest_publication_azure_provider.down.sql",
       "supabase/rollbacks/20261105062550_operator_azure_namespace.down.sql",
+      "supabase/rollbacks/20261105062570_publication_azure_namespace.down.sql",
     ]);
   });
 

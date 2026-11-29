@@ -12,7 +12,7 @@ DO $rollback_guard$ DECLARE v_sha text; BEGIN
  IF EXISTS(SELECT 1 FROM sessions.__96bulls_migrations WHERE name LIKE 'upstream:%' AND name COLLATE "C">'upstream:20261105062570_publication_azure_namespace.sql')
  THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='publication azure namespace: a later migration is applied; roll it back first';END IF;
  SELECT sha256 INTO v_sha FROM sessions.__96bulls_migrations WHERE name='upstream:20261105062570_publication_azure_namespace.sql';
- IF v_sha IS DISTINCT FROM '968b13e9aa368f1d17e2c13820d8c7e97bb96af41ab0df7b932bc098ce31c09c'
+ IF v_sha IS DISTINCT FROM '3e5dea49264d6332fc516212ae05f229bc86ba81043dd118f1e403d84e313876'
  THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='publication azure namespace: own applied checksum required';END IF;
  IF EXISTS(SELECT 1 FROM sessions.ingest_publication_images WHERE target_namespace_sha256 IS NOT NULL)
   OR EXISTS(SELECT 1 FROM sessions.session_index_namespace_moves)

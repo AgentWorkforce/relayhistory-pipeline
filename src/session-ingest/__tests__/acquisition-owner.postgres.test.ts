@@ -89,7 +89,7 @@ async function database(prefix:string,withAcquisition=true):Promise<Db>{
  // Single-sourced bootstrap chain: the grant migration FAILs closed without the bare consumer grantee.
  for(const f of SESSION_BOOTSTRAP_FILES)await pool.query(read(f));
  // 062340 replaces 062320's release and status, so it cannot apply without 062320 (which the baseline omits, below).
- const ON_ACQUISITION_DEPENDENTS=["20261105062340_ingest_org_erasure_history.sql","20261105062550_operator_azure_namespace.sql"];
+ const ON_ACQUISITION_DEPENDENTS=["20261105062340_ingest_org_erasure_history.sql","20261105062550_operator_azure_namespace.sql","20261105062570_publication_azure_namespace.sql"];
  for(const f of readdirSync(join(root,"supabase/migrations")).sort())if(withAcquisition||(f!==MIGRATION&&!ON_ACQUISITION.includes(f)&&!ON_ACQUISITION_DEPENDENTS.includes(f)))await pool.query(read("supabase/migrations/"+f));
  for(const f of readdirSync(join(root,"src/hoopdb/migrations")).sort())await pool.query(read("src/hoopdb/migrations/"+f));
  return d;

@@ -17,6 +17,7 @@ import { tsScrubEngine } from "../../../packages/pipeline/src/lib/scrub-engine/e
 import { parseSessionKey, rawChunkKey } from "../../shared/vendor.ts";
 import { derivedSchemaAssets } from "../../session-pipeline/derived-schema.ts";
 import { operatorAzureNamespace } from "../../../scripts/sessions-function-boundary/lanes/operator-azure-namespace.ts";
+import { publicationAzureNamespace } from "../../../scripts/sessions-function-boundary/lanes/publication-azure-namespace.ts";
 import { sqlLedger } from "../ledger-sql.ts";
 import { deliveryAccount } from "../vendor/delivery/prepare.ts";
 import { deliverBatch } from "../deliver.ts";
@@ -78,7 +79,7 @@ beforeAll(async () => {
   // ingest_org_admission_hold_check, which this fixture does not install) and changes prepare's body that the proposal
   // installer pins, so it is held back with 062320 too. Its own coverage is publication-provider.pglite and
   // migration-profile.
-  for (const f of readdirSync(join(root, "supabase/migrations")).filter((f) => f.endsWith(".sql") && f !== "20261105062320_ingest_org_admission_fences.sql" && f !== "20261105062340_ingest_org_erasure_history.sql" && f !== "20261105062530_ingest_publication_azure_provider.sql" && f !== "20261105062550_operator_azure_namespace.sql").sort()) await db.exec(read("supabase/migrations/" + f));
+  for (const f of readdirSync(join(root, "supabase/migrations")).filter((f) => f.endsWith(".sql") && f !== "20261105062320_ingest_org_admission_fences.sql" && f !== "20261105062340_ingest_org_erasure_history.sql" && f !== "20261105062530_ingest_publication_azure_provider.sql" && f !== "20261105062550_operator_azure_namespace.sql" && f !== "20261105062570_publication_azure_namespace.sql").sort()) await db.exec(read("supabase/migrations/" + f));
   for (const f of readdirSync(join(root, "src/hoopdb/migrations")).filter((f) => f.endsWith(".sql")).sort()) await db.exec(read("src/hoopdb/migrations/" + f));
   expect((await owner("SELECT to_regprocedure('sessions.ingest_operator_runtime_begin_azure(text,text,text,text,text,text,text,text,text,text,text)') fn")).rows[0].fn).toBeNull();
   // What src/hoopdb/migrate.ts does before its phase 2 verifiers (hardenAndCheck).
@@ -105,7 +106,7 @@ const assets = async () => {
   // release schema. Pin its exact role surface by removing only062550's absent
   // RPC OIDs from the verifier's declaration; all privilege/role checks still
   // execute against real SQL. Production assets/verifiers are never changed.
-  const held = new Set(Object.entries(operatorAzureNamespace.functions)
+  const held = new Set([...Object.entries(operatorAzureNamespace.functions), ...Object.entries(publicationAzureNamespace.functions)]
     .filter(([, f]) => f.grants.includes("bulls96_session_ingest")).map(([fn]) => fn));
   const ingest = real.verifiers.ingest.split("\n").filter(line => {
     const entry = /^\s*'([^']+)',?\s*$/.exec(line);

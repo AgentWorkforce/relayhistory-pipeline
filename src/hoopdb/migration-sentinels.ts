@@ -510,9 +510,10 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
   },
   "upstream:20261105059000_ingest_publication_gcs_provider.sql": {
     // Prefix match: 062530 extends the same predicate to NOT IN('s3','gcs','azure'), which still contains 059000's gcs
-    // admission; bodies before 059000 never contain the prefix.
+    // admission; bodies before 059000 never contain the prefix. After 062570 prepare is a wrapper and the predicate is in
+    // sessions.ingest_publication_prepare_images.
     evidence: "replacement: ingest_publication_prepare and ingest_publication_publish admit storage provider gcs",
-    sql: "SELECT EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.ingest_publication_prepare(jsonb)') AND prosecdef AND prosrc LIKE '%NOT IN(''s3'',''gcs''%') AND EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.ingest_publication_publish(jsonb)') AND prosecdef AND prosrc LIKE '%NOT IN(''s3'',''gcs''%') AS applied",
+    sql: "SELECT EXISTS(SELECT 1 FROM pg_proc WHERE oid IN (to_regprocedure('sessions.ingest_publication_prepare(jsonb)'),to_regprocedure('sessions.ingest_publication_prepare_images(jsonb,text)')) AND prosecdef AND prosrc LIKE '%NOT IN(''s3'',''gcs''%') AND EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.ingest_publication_publish(jsonb)') AND prosecdef AND prosrc LIKE '%NOT IN(''s3'',''gcs''%') AS applied",
   },
   "upstream:20261105062000_coordination_advisories.sql": {
     evidence: "function sessions.coordination_advisories_upsert_v1 and table sessions.coordination_advisories",

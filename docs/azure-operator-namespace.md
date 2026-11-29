@@ -118,3 +118,49 @@ Only the unused case drops the new RPCs/trigger/empty columns and restores the
 exact previous batch function, effective 062320 begin (including org-admission
 hold), original claim/authorize/release bodies and their ACLs. No historical
 Azure qualification is inferred on reapply.
+
+## Writers and readers that carry the namespace (slot `20261105062570`)
+
+The configured Locker builds its namespace once (`src/shared/locker.ts`
+`lockerStorageNamespace`, from `LOCKER_AZURE_ACCOUNT`, `LOCKER_BUCKET`,
+`LOCKER_ENDPOINT` and the writer key root `PIPELINE_KEY_PREFIX`, which is
+required on Azure). It never reads the account key and is never derived from a
+pointer, manifest, notification or request.
+
+- **Indexer** (`src/hoopdb/index.ts`): `lockerManifestReader()` carries the
+  capability. An Azure pointer is written only through
+  `upsert_session_index_azure(rows, namespace)` (or the operator-erase
+  `ingest_operator_runtime_upsert_azure`); an Azure pointer with no capability,
+  or for another container, is refused before any write.
+- **Managed publication**: the publisher passes its configured target's
+  namespace as the separate argument of
+  `ingest_publication_prepare_azure(p, namespace)` (EXECUTE to
+  `bulls96_session_ingest`). It is persisted on every image row
+  (`ingest_publication_images.target_namespace_sha256`), immutable for the
+  attempt, and publish writes the pointer through the qualified upsert. The
+  generic prepare refuses an Azure image; an Azure image prepared before 062570
+  carries no namespace and its publish is refused (the attempt is retried).
+- **Managed manifest-key move.** Each attempt has its own manifest key, so a
+  second revision changes the key of a stamped pointer. Publish admits that one
+  change through a transaction-scoped, owner-only ticket
+  (`sessions.session_index_namespace_moves`), only for the same physical PK,
+  namespace, provider and container, a live row, a strictly higher revision,
+  unchanged non-null canonical aliases, and both keys under the same trusted
+  root `<keyRoot>/<org>` (directly or under any generation) with identical
+  `ws`, `m`, `h`, `d` and `s` segments. The generic upserts still refuse every
+  move and restamp. This does not change the operator-erase refusal of managed
+  heads above.
+- **Canonical reads** (`src/session-read-api/pointer-namespace.ts`): on an
+  Azure Locker the read API and the advisor-analysis runner select
+  `storage_namespace_sha256` and refuse any Azure pointer whose stamp differs
+  from the configured namespace (`pointer_namespace_mismatch`) or is NULL
+  (`pointer_namespace_unqualified`) before any Blob request. The read role has
+  `SELECT(storage_namespace_sha256)` (062570). S3, GCS and fs installs keep the
+  unchanged projection.
+
+Compatibility: a legacy NULL Azure pointer (written before 062550 or by a
+pre-S2c binary) is no longer served on an Azure Locker, and a stamped write over
+it is refused (062550), so that session stops updating too. There is no inferred
+backfill: an install with such rows needs a separately reviewed, operator-run
+qualification of those rows before upgrading the readers. Azure Blob support is
+new, so a fresh install has none.

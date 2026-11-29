@@ -2723,7 +2723,16 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
       const open = src.indexOf(tag, start) + tag.length;
       return src.slice(open, src.indexOf(tag, open));
     };
-    //062550 is the newest slot. Its unused-only rollback must precede062530;
+    // 062570 is the newest slot: 062550's down refuses (55000) while it is applied; its unused-only, lane-generated
+    // down restores 062530's exact prepare and publish (SECURITY DEFINER) and 062550's trigger function.
+    const NAZ = "upstream:20261105062570_publication_azure_namespace.sql";
+    expect(await names()).toContain(NAZ);
+    expect((await failure(rollback("20261105062550_operator_azure_namespace.down.sql")))?.code).toBe("55000");
+    await rollback("20261105062570_publication_azure_namespace.down.sql");
+    expect(await names()).not.toContain(NAZ);
+    expect(await procSrc("sessions.ingest_publication_publish(jsonb)")).toEqual({ s: bodyOf("20261105062530_ingest_publication_azure_provider.sql", "ingest_publication_publish", "$publish$"), d: true });
+    expect((await db.query<{ x: unknown }>("SELECT to_regprocedure('sessions.ingest_publication_prepare_azure(jsonb,text)') x")).rows[0]!.x).toBeNull();
+    //062550 is then the newest slot. Its unused-only rollback must precede062530;
     // this fixture has no qualified pointer/run and retains the prior begin/ACL.
     const OAZ = "upstream:20261105062550_operator_azure_namespace.sql";
     expect(await names()).toContain(OAZ);
