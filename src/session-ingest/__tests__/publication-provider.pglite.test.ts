@@ -14,12 +14,12 @@
  * _publish to admit 's3' or 'gcs' (NULL and every other provider still 22023; publish also requires
  * the landed provider to equal the prepared pointer row's). Both providers publish end to end here.
  */
-import { beforeAll, afterAll, expect, test, setDefaultTimeout } from "bun:test";
+import { beforeAll, afterAll, expect, test, setDefaultTimeout, spyOn } from "bun:test";
 import { PGlite } from "@electric-sql/pglite";
 import { btree_gin } from "@electric-sql/pglite/contrib/btree_gin";
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import * as fs from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { FakeAzureBlob, FAKE_ENDPOINT } from "../../migration/__tests__/fake-azure-blob.ts";
 import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts";
@@ -289,14 +289,19 @@ test("062530: the real prepare and publish admit 'azure' when the prepared point
 });
 
 test("integrated Azure (S2a 062530 + S2b): the real portable publisher on native Blob prepares and publishes through the real SQL, the pointer is managed and current, and the read API reads the same revision back from that container", async () => {
-  // Synthetic only: the fake Blob server, a random key in a 0600 temp file, PGlite. No network, cloud or live database.
+  // Synthetic only: the fake Blob server, a random in-memory key, PGlite. No network, cloud, live database or key file.
   // A fresh session: earlier tests published sess-1 into the S3 fake, and a real install has one store.
   const AZ_SESSION = "sess-az";
   // The container is the install's Locker bucket, the frontier the buffered stage was admitted under.
   const fake = new FakeAzureBlob({ account: "fxacct", container: BUCKET });
-  const dir = mkdtempSync(join(tmpdir(), "publication-azure-integrated-"));
-  const keyFile = join(dir, "account-key");
-  writeFileSync(keyFile, fake.accountKey + "\n", { mode: 0o600 });
+  // The repo keeps nothing credential-like on disk, even in tests: the mounted Secret file is a VIRTUAL path whose two
+  // fs reads (the shared strict parser's statSync and readFileSync) are answered from memory; every other path is real.
+  const keyFile = "/run/secrets/publication/azure-account-key";
+  const realStat = fs.statSync, realRead = fs.readFileSync;
+  const statSpy = spyOn(fs, "statSync").mockImplementation(((path: unknown, opts?: unknown) =>
+    path === keyFile ? ({ isFile: () => true, size: fake.accountKey.length + 1 } as fs.Stats) : (realStat as (p: unknown, o?: unknown) => fs.Stats)(path, opts)) as typeof fs.statSync);
+  const readSpy = spyOn(fs, "readFileSync").mockImplementation(((path: unknown, opts?: unknown) =>
+    path === keyFile ? fake.accountKey + "\n" : (realRead as (p: unknown, o?: unknown) => string | Buffer)(path, opts)) as typeof fs.readFileSync);
   try {
     // The ingest edge writes the staged batch to the install's one Locker: the same Azure container the publisher reads.
     const azureLocker = createAzureBlobStore({ account: fake.account, container: fake.container, endpoint: FAKE_ENDPOINT, auth: { kind: "sharedKey", accountKey: fake.accountKey }, fetch: fake.fetch }) as unknown as ObjectStore;
@@ -344,6 +349,7 @@ test("integrated Azure (S2a 062530 + S2b): the real portable publisher on native
     expect(s3Reader.body.error.reason).toBe("turns_canonical_pointer_invalid");
   } finally {
     azureReadFetch = undefined;
-    rmSync(dir, { recursive: true, force: true });
+    statSpy.mockRestore();
+    readSpy.mockRestore();
   }
 });
