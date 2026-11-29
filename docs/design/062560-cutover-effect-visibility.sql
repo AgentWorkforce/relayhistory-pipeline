@@ -341,10 +341,161 @@ BEGIN
 END $$;
 REVOKE ALL ON FUNCTION sessions.cutover_effect_commit(text, text, text, boolean, uuid) FROM PUBLIC;
 
+-- ---- scoped revocation (docs/design/062560-scoped-revocation.md; lander 648b1ec42fb6, d10606309688, f5fbba99fcca;
+-- 062340 owner 883ae0fe15e8 / 252741649528344576) ----
+-- One scope per 062340 history row, bound to its EXACT row_id (PRIMARY KEY: never two), written at the writer's
+-- COMMIT by a deferred constraint trigger on each of the 15 sources. A history row with no bound scope, a scope of
+-- kind 'org', or any break in either recorder's continuity revokes the whole org (the org-wide rule). Only a bound,
+-- non-org scope that does not cover an effect lets that effect survive an erase. The write side and the replay
+-- barrier stay org-wide.
+CREATE TABLE IF NOT EXISTS sessions.cutover_erasure_scopes (
+  row_id       uuid        PRIMARY KEY,
+  erased_org   text        NOT NULL,
+  scope_kind   text        NOT NULL CHECK (scope_kind IN ('session', 'user', 'org')),
+  workspace_id text,
+  user_id      text,
+  origin_id    text,
+  source_kind  text,
+  session_id   text,
+  bound_at     timestamptz NOT NULL DEFAULT clock_timestamp(),
+  CHECK (scope_kind <> 'user' OR num_nulls(workspace_id, user_id) = 0),
+  CHECK (scope_kind <> 'session' OR num_nulls(workspace_id, source_kind, session_id) = 0)
+);
+ALTER TABLE sessions.cutover_erasure_scopes ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE sessions.cutover_erasure_scopes FROM PUBLIC;
+-- This slot's apply, whose xid every companion trigger row must carry (the continuity fingerprint).
+CREATE TABLE IF NOT EXISTS sessions.cutover_scope_apply (
+  applied_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  xid        xid8        NOT NULL DEFAULT pg_current_xact_id()
+);
+ALTER TABLE sessions.cutover_scope_apply ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE sessions.cutover_scope_apply FROM PUBLIC;
+INSERT INTO sessions.cutover_scope_apply DEFAULT VALUES;
+CREATE OR REPLACE FUNCTION sessions.cutover_scope_guard() RETURNS trigger
+LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'cutover erasure scopes are immutable';
+END $$;
+CREATE TRIGGER cutover_scope_guard BEFORE UPDATE OR DELETE ON sessions.cutover_erasure_scopes FOR EACH ROW EXECUTE FUNCTION sessions.cutover_scope_guard();
+CREATE TRIGGER cutover_scope_guard_truncate BEFORE TRUNCATE ON sessions.cutover_erasure_scopes FOR EACH STATEMENT EXECUTE FUNCTION sessions.cutover_scope_guard();
+CREATE TRIGGER cutover_scope_apply_guard BEFORE UPDATE OR DELETE ON sessions.cutover_scope_apply FOR EACH ROW EXECUTE FUNCTION sessions.cutover_scope_guard();
+CREATE TRIGGER cutover_scope_apply_guard_truncate BEFORE TRUNCATE ON sessions.cutover_scope_apply FOR EACH STATEMENT EXECUTE FUNCTION sessions.cutover_scope_guard();
+
+-- The scope one source row names, per the 062340 owner's mapping. Anything missing, malformed or unmapped: 'org'.
+CREATE OR REPLACE FUNCTION sessions.cutover_scope_of(p_table text, r jsonb,
+  OUT kind text, OUT ws text, OUT usr text, OUT origin text, OUT src text, OUT sess text)
+LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+  kind := 'org';
+  IF r IS NULL THEN RETURN; END IF;
+  IF p_table IN ('upload_deletions', 'upload_erasure_rearm', 'ingest_frozen_source_deletions') THEN
+    ws := r->>'workspace_id'; usr := r->>'user_id'; origin := r->>'origin_id'; src := r->>'source'; sess := r->>'session_id';
+    IF num_nulls(ws, usr, origin, src, sess) = 0 THEN kind := 'session'; END IF;
+  ELSIF p_table IN ('session_erasure_fences', 'session_erasure_receipts', 'session_erasure_events', 'session_erasure_runs') THEN
+    ws := r->>'workspace_id'; src := r->>'source'; sess := r->>'session_id'; -- operator erase: every user and origin
+    IF num_nulls(ws, src, sess) = 0 THEN kind := 'session'; END IF;
+  ELSIF p_table IN ('upload_resets', 'operator_user_erasures', 'session_analysis_purge_authority', 'ingest_frozen_source_resets') THEN
+    ws := r->>'workspace_id'; usr := r->>'user_id';
+    IF num_nulls(ws, usr) = 0 THEN kind := 'user'; END IF;
+  END IF;
+  IF kind = 'org' THEN ws := NULL; usr := NULL; origin := NULL; src := NULL; sess := NULL; END IF;
+END $$;
+REVOKE ALL ON FUNCTION sessions.cutover_scope_of(text, jsonb) FROM PUBLIC;
+
+-- The companion: at the writer's COMMIT (deferred), bind this event's scope to one unbound history row of
+-- (org, own xid, table, op) per org it names. Never raises: any error writes nothing (the row stays unbound, which
+-- revokes the org), so an erasure write is never refused.
+CREATE OR REPLACE FUNCTION sessions.cutover_erasure_scope_record() RETURNS trigger
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE o text; so record; sn record; v_row uuid; k text; w text; u text; og text; sr text; se text;
+BEGIN
+  BEGIN
+    IF TG_OP IN ('UPDATE', 'DELETE') THEN SELECT * INTO so FROM sessions.cutover_scope_of(TG_TABLE_NAME, to_jsonb(OLD)); END IF;
+    IF TG_OP IN ('UPDATE', 'INSERT') THEN SELECT * INTO sn FROM sessions.cutover_scope_of(TG_TABLE_NAME, to_jsonb(NEW)); END IF;
+    IF TG_OP = 'DELETE' THEN
+      k := so.kind; w := so.ws; u := so.usr; og := so.origin; sr := so.src; se := so.sess;
+    ELSE
+      k := sn.kind; w := sn.ws; u := sn.usr; og := sn.origin; sr := sn.src; se := sn.sess;
+      -- An UPDATE that moves the row's scope, or moves it between orgs, is ambiguous: org.
+      IF TG_OP = 'UPDATE' THEN -- nested: plpgsql does not short-circuit a record field of an unassigned record
+        IF (so.kind, so.ws, so.usr, so.origin, so.src, so.sess) IS DISTINCT FROM (sn.kind, sn.ws, sn.usr, sn.origin, sn.src, sn.sess)
+           OR (to_jsonb(OLD)->>'org_id') IS DISTINCT FROM (to_jsonb(NEW)->>'org_id') THEN
+          k := 'org'; w := NULL; u := NULL; og := NULL; sr := NULL; se := NULL;
+        END IF;
+      END IF;
+    END IF;
+    FOR o IN SELECT DISTINCT x FROM unnest(ARRAY[CASE WHEN TG_OP <> 'INSERT' THEN to_jsonb(OLD)->>'org_id' END,
+                                                CASE WHEN TG_OP <> 'DELETE' THEN to_jsonb(NEW)->>'org_id' END]) AS x WHERE x IS NOT NULL LOOP
+      SELECT h.row_id INTO v_row FROM sessions.ingest_org_erasure_history h
+       WHERE h.erased_org = o AND h.xid = pg_current_xact_id() AND h.source = TG_TABLE_NAME AND h.op = TG_OP AND h.row_id IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM sessions.cutover_erasure_scopes s WHERE s.row_id = h.row_id)
+       LIMIT 1;
+      IF v_row IS NOT NULL THEN
+        INSERT INTO sessions.cutover_erasure_scopes (row_id, erased_org, scope_kind, workspace_id, user_id, origin_id, source_kind, session_id)
+          VALUES (v_row, o, k, w, u, og, sr, se);
+      END IF;
+    END LOOP;
+  EXCEPTION WHEN OTHERS THEN
+    NULL; -- unbound: the org-wide rule applies to this event
+  END;
+  RETURN NULL;
+END $$;
+REVOKE ALL ON FUNCTION sessions.cutover_erasure_scope_record() FROM PUBLIC;
+DO $scope_triggers$ DECLARE t text; BEGIN
+  FOREACH t IN ARRAY ARRAY['operator_user_erasures', 'session_erasure_fences', 'session_erasure_receipts', 'session_erasure_events',
+    'session_erasure_runs', 'session_erasure_scopes', 'session_erasure_writes', 'upload_deletions', 'upload_resets', 'upload_erasure_rearm',
+    'relayfacts_erasure_fences', 'session_analysis_purge_fences', 'session_analysis_purge_authority', 'ingest_frozen_source_deletions',
+    'ingest_frozen_source_resets'] LOOP
+    EXECUTE format('CREATE CONSTRAINT TRIGGER cutover_erasure_scope_record AFTER INSERT OR UPDATE OR DELETE ON sessions.%I
+      DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION sessions.cutover_erasure_scope_record()', t);
+  END LOOP;
+END $scope_triggers$;
+
+-- The companion's continuity fingerprint (062340 owner (c)): all 15 present, enabled, deferred, on this function, and
+-- every pg_trigger row written by this slot's apply (a disable, enable, drop or recreate rewrites it: false for good).
+CREATE OR REPLACE FUNCTION sessions.cutover_scope_recording() RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  SELECT coalesce((
+    SELECT count(*) = 15 FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = 'sessions' AND t.tgname = 'cutover_erasure_scope_record' AND t.tgenabled = 'O' AND t.tgdeferrable AND t.tginitdeferred
+       AND t.tgfoid = 'sessions.cutover_erasure_scope_record()'::regprocedure
+       AND c.relname = ANY (ARRAY['operator_user_erasures', 'session_erasure_fences', 'session_erasure_receipts', 'session_erasure_events',
+         'session_erasure_runs', 'session_erasure_scopes', 'session_erasure_writes', 'upload_deletions', 'upload_resets', 'upload_erasure_rearm',
+         'relayfacts_erasure_fences', 'session_analysis_purge_fences', 'session_analysis_purge_authority', 'ingest_frozen_source_deletions',
+         'ingest_frozen_source_resets']::text[])
+       AND t.xmin::text = (SELECT (a.xid::text::numeric % 4294967296)::text FROM sessions.cutover_scope_apply a ORDER BY a.applied_at DESC LIMIT 1)), false)
+    AND (SELECT count(*) FROM pg_catalog.pg_trigger t WHERE t.tgname = 'cutover_erasure_scope_record') = 15
+$$;
+REVOKE ALL ON FUNCTION sessions.cutover_scope_recording() FROM PUBLIC;
+
+-- Whether effect e (its session and its snapshot) is revoked. Org-wide unless BOTH recorders are continuous; then only
+-- by history rows whose bound scope covers e, or that are unbound, or bound 'org'.
+CREATE OR REPLACE FUNCTION sessions.cutover_effect_revoked(p_org text, p_snapshot pg_snapshot,
+  p_ws text, p_user text, p_origin text, p_source text, p_session text) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  SELECT CASE WHEN sessions.ingest_org_erasure_history_recording() AND sessions.cutover_scope_recording() THEN
+    EXISTS (SELECT 1 FROM sessions.ingest_org_erasure_history h
+             WHERE h.erased_org = p_org AND NOT pg_visible_in_snapshot(h.xid, p_snapshot)
+               AND NOT EXISTS (SELECT 1 FROM sessions.cutover_erasure_scopes s
+                                WHERE s.row_id = h.row_id AND s.erased_org = p_org AND s.scope_kind <> 'org'
+                                  AND NOT coalesce(CASE s.scope_kind
+                                        WHEN 'user' THEN s.workspace_id = p_ws AND s.user_id = p_user
+                                        ELSE s.workspace_id = p_ws AND s.source_kind = p_source AND s.session_id = p_session
+                                             AND (s.user_id IS NULL OR s.user_id = p_user) AND (s.origin_id IS NULL OR s.origin_id = p_origin)
+                                      END, true)))
+  ELSE
+    EXISTS (SELECT 1 FROM sessions.ingest_org_erasure_history h WHERE h.erased_org = p_org AND NOT pg_visible_in_snapshot(h.xid, p_snapshot))
+  END
+$$;
+REVOKE ALL ON FUNCTION sessions.cutover_effect_revoked(text, pg_snapshot, text, text, text, text, text) FROM PUBLIC;
+
 -- The batched, read-only verdict for one read scope, for the reader's ACTIVE enrollment (p_request_sha256: the
 -- requestSha256 of the enrollment generation the reader read). One row per requested chunk key, in a closed state set:
 --   absent  no effect row for (org, chunk key): another org's key, or unpublished;
---   revoked an erasure-history row of the org committed after the publish snapshot (whatever hold is live);
+--   revoked an erasure-history row of the org committed after the publish snapshot (whatever hold is live) that
+--           covers the effect's session, is unbound, is bound 'org', or any history row at all while either recorder's
+--           continuity is broken (cutover_effect_revoked, "scoped revocation" above);
 --   stale   the reader's enrollment is not the org's latest hold; or the effect belongs to an earlier generation and the
 --           latest hold has not adopted it; or SQL's current generation of the session moved; or a direct effect's
 --           attempt is no longer its batch's current one;
@@ -372,8 +523,9 @@ BEGIN
   SELECT k.key,
          CASE
            WHEN e.chunk_key IS NULL THEN 'absent'
-           WHEN EXISTS (SELECT 1 FROM sessions.ingest_org_erasure_history h
-                         WHERE h.erased_org = p_org AND NOT pg_visible_in_snapshot(h.xid, e.published_snapshot)) THEN 'revoked'
+           WHEN sessions.cutover_effect_revoked(p_org, e.published_snapshot, e.workspace_id, e.user_id, e.origin_id, e.source, e.session_id) THEN 'revoked'
+           -- 062340's recorder broken: erasures may be missing from the history altogether, so nothing is served.
+           WHEN NOT sessions.ingest_org_erasure_history_recording() THEN 'stale'
            WHEN l.epoch IS NULL OR l.request_sha256 IS DISTINCT FROM p_request_sha256 THEN 'stale'
            WHEN e.hold_epoch IS DISTINCT FROM l.epoch AND NOT (
                   EXISTS (SELECT 1 FROM sessions.cutover_effect_adoptions a
@@ -424,7 +576,8 @@ BEGIN
     IF NOT sessions.ingest_org_erasure_history_covers(gb.fence_at) OR NOT sessions.ingest_org_erasure_history_recording() THEN RETURN 'refused_uncovered'; END IF;
     IF cur.kind = 'direct' AND cur.fence_instance IS DISTINCT FROM p_fence_instance THEN RETURN 'refused_fence_recreated'; END IF;
   END IF;
-  IF EXISTS (SELECT 1 FROM sessions.ingest_org_erasure_history h WHERE h.erased_org = p_org AND NOT pg_visible_in_snapshot(h.xid, cur.published_snapshot)) THEN
+  -- Scoped, as the verdict: an erase of another session does not refuse the adoption.
+  IF sessions.cutover_effect_revoked(p_org, cur.published_snapshot, cur.workspace_id, cur.user_id, cur.origin_id, cur.source, cur.session_id) THEN
     RETURN 'refused_erased';
   END IF;
   SELECT * INTO g FROM sessions.cutover_effect_generation(p_org, cur.workspace_id, cur.user_id, cur.origin_id, cur.source, cur.session_id);

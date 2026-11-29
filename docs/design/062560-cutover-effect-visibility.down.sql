@@ -22,6 +22,21 @@ DO $down_guard$ BEGIN
 END $down_guard$;
 DROP FUNCTION IF EXISTS sessions.cutover_direct_activate(text, text, text, text, text, bigint, uuid, bigint, bigint, text, uuid, text, boolean);
 DROP FUNCTION IF EXISTS sessions.cutover_direct_prepare(text, text, text, text, text, text, text, text, text, text, bigint, uuid, bigint, bigint, text, uuid, text, uuid[], pg_snapshot);
+DO $scope_drop$ DECLARE t text; BEGIN
+  FOREACH t IN ARRAY ARRAY['operator_user_erasures', 'session_erasure_fences', 'session_erasure_receipts', 'session_erasure_events',
+    'session_erasure_runs', 'session_erasure_scopes', 'session_erasure_writes', 'upload_deletions', 'upload_resets', 'upload_erasure_rearm',
+    'relayfacts_erasure_fences', 'session_analysis_purge_fences', 'session_analysis_purge_authority', 'ingest_frozen_source_deletions',
+    'ingest_frozen_source_resets'] LOOP
+    EXECUTE format('DROP TRIGGER IF EXISTS cutover_erasure_scope_record ON sessions.%I', t);
+  END LOOP;
+END $scope_drop$;
+DROP FUNCTION IF EXISTS sessions.cutover_effect_revoked(text, pg_snapshot, text, text, text, text, text);
+DROP FUNCTION IF EXISTS sessions.cutover_scope_recording();
+DROP FUNCTION IF EXISTS sessions.cutover_erasure_scope_record();
+DROP FUNCTION IF EXISTS sessions.cutover_scope_of(text, jsonb);
+DROP TABLE IF EXISTS sessions.cutover_erasure_scopes;
+DROP TABLE IF EXISTS sessions.cutover_scope_apply;
+DROP FUNCTION IF EXISTS sessions.cutover_scope_guard();
 DROP FUNCTION IF EXISTS sessions.cutover_effect_adopt(text, text, uuid, text, text);
 DROP FUNCTION IF EXISTS sessions.cutover_effect_verdict(text, text, text[]);
 DROP FUNCTION IF EXISTS sessions.cutover_effect_commit(text, text, text, boolean, uuid);

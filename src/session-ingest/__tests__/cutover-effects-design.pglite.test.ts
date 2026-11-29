@@ -77,7 +77,8 @@ const installBridged = async (db: Db, org: string) => { const e = await installB
 const rollback = (db: Db, org: string, e: string) =>
   db.query("SELECT sessions.ingest_org_admission_hold_release($1,$2::uuid,'verified_rollback',$3,NULL,NULL)", [org, e, "e".repeat(64)]);
 
-const erase = (db: Db, session = "erased-other", org = ORG) => db.query(
+/** An erasure of `session` (default: the effects' own session S.session, which revokes them under scoped revocation). */
+const erase = (db: Db, session = S.session, org = ORG) => db.query(
   "INSERT INTO sessions.upload_deletions (org_id, workspace_id, user_id, origin_id, source, session_id) VALUES ($1,$2,$3,$4,$5,$6)", [org, S.ws, S.user, S.origin, S.source, session]);
 const bumpEpoch = (db: Db, epoch: number) => db.query(
   "INSERT INTO sessions.ingest_fence_versions (org_id, workspace_id, user_id, origin_id, source, session_id, epoch) VALUES ($1,$2,$3,$4,$5,$6,$7)",
@@ -490,7 +491,7 @@ describe("slot 062560 design: the replay barrier, bound to the hold, its binding
     await bridge(db, ORG, g2);
     expect(await verdict(db, ORG, ["drain-g", "direct-g", "drain-g2"])).toEqual({ "drain-g": "visible", "direct-g": "visible", "drain-g2": "visible" });
     // An erase revokes every one of them, adopted or not, whatever hold is live.
-    await erase(db, "after-g2");
+    await erase(db);
     expect(await verdict(db, ORG, ["drain-g", "direct-g", "drain-g2"])).toEqual({ "drain-g": "revoked", "direct-g": "revoked", "drain-g2": "revoked" });
   });
 
@@ -521,7 +522,7 @@ describe("slot 062560 design: the replay barrier, bound to the hold, its binding
     await publish(e.db, { chunk: "x", bound: await snapshot(e.db) });
     await commit(e.db, "x");
     await bridge(e.db, ORG, e.hold);
-    await erase(e.db, "x-erase");
+    await erase(e.db);
     const e2 = await installBound(e.db, ORG);
     expect(await adopt(e.db, "x", e2, null)).toBe("refused_erased");
     expect(await verdict(e.db, ORG, ["x"])).toEqual({ x: "revoked" });
@@ -555,7 +556,7 @@ describe("slot 062560 design: the replay barrier, bound to the hold, its binding
     expect(await activate(db, { chunk: "k", seq: 1, token: T1, hold })).toBe("refused_stale_claim");
     await register(db, 2, T2, T1);
     await prepare(db, { chunk: "k", seq: 2, token: T2, hold, bound, applied: after });
-    await erase(db, "after-bound"); // between prepare and activate (the in-flight ordering is the PG17 suite's)
+    await erase(db); // between prepare and activate (the in-flight ordering is the PG17 suite's)
     expect(await activate(db, { chunk: "k", seq: 2, token: T2, hold })).toBe("refused_erased");
     expect(await verdict(db, ORG, ["k"])).toEqual({ k: "revoked" });
   });
@@ -623,6 +624,107 @@ describe("slot 062560 design: the replay barrier, bound to the hold, its binding
   });
 });
 
+describe("slot 062560 design: scoped revocation (exact row_id binding, fail closed)", () => {
+  /** A committed drain effect for S.session, on a fixture whose hold is live. */
+  async function visibleEffect() {
+    const x = await fixture();
+    await publish(x.db, { chunk: "k", bound: await snapshot(x.db) });
+    expect(await commit(x.db, "k")).toBe("committed");
+    expect(await verdict(x.db, ORG, ["k"])).toEqual({ k: "visible" });
+    return x;
+  }
+  const state = async (db: Db) => (await verdict(db, ORG, ["k"])).k;
+  const insertAs = (db: Db, table: string, cols: Record<string, string>) =>
+    db.query(`INSERT INTO sessions.${table} (${Object.keys(cols).join(",")}) VALUES (${Object.keys(cols).map((_, i) => `$${i + 1}`).join(",")})`, Object.values(cols));
+
+  test("062340's recording() and the companion's fingerprint are TRUE after the up; every post-062560 history row is bound to exactly one scope", async () => {
+    const { db } = await fixture();
+    expect(await one<{ a: boolean; b: boolean }>(db, "SELECT sessions.ingest_org_erasure_history_recording() AS a, sessions.cutover_scope_recording() AS b")).toEqual({ a: true, b: true });
+    await erase(db, "s-1");
+    await db.query("INSERT INTO sessions.upload_resets (org_id, workspace_id, user_id, request_id) VALUES ($1,$2,'other-user','r1')", [ORG, S.ws]);
+    const n = await one<{ h: number; s: number }>(db, `SELECT (SELECT count(*)::int FROM sessions.ingest_org_erasure_history WHERE row_id IS NOT NULL) AS h,
+      (SELECT count(*)::int FROM sessions.cutover_erasure_scopes s JOIN sessions.ingest_org_erasure_history h USING (row_id)) AS s`);
+    expect(n.h).toBeGreaterThanOrEqual(2);
+    expect(n.s).toBe(n.h);
+    expect(await code(db.query("INSERT INTO sessions.cutover_erasure_scopes (row_id, erased_org, scope_kind) SELECT row_id, erased_org, 'org' FROM sessions.cutover_erasure_scopes LIMIT 1"))).toBe("23505"); // never two
+    expect(await code(db.query("UPDATE sessions.cutover_erasure_scopes SET scope_kind = 'org'"))).toBe("55000"); // immutable
+  });
+
+  test("scope rules (062340 owner mapping): another session or user is not revoked; the same session, its user, or its operator session erase is", async () => {
+    const x = await visibleEffect();
+    await erase(x.db, "other-session");
+    await x.db.query("INSERT INTO sessions.upload_resets (org_id, workspace_id, user_id, request_id) VALUES ($1,$2,'other-user','r1')", [ORG, S.ws]);
+    await insertAs(x.db, "session_erasure_fences", { org_id: ORG, workspace_id: S.ws, source: S.source, session_id: "other-session" });
+    expect(await state(x.db)).toBe("visible");
+    await erase(x.db); // the effect's own session (full ingest key)
+    expect(await state(x.db)).toBe("revoked");
+    const u = await visibleEffect(); // its user (user scope)
+    await u.db.query("INSERT INTO sessions.upload_resets (org_id, workspace_id, user_id, request_id) VALUES ($1,$2,$3,'r2')", [ORG, S.ws, S.user]);
+    expect(await state(u.db)).toBe("revoked");
+    const o = await visibleEffect(); // an operator session erase of (ws, source, session): every user and origin
+    await insertAs(o.db, "session_erasure_fences", { org_id: ORG, workspace_id: S.ws, source: S.source, session_id: S.session });
+    expect(await state(o.db)).toBe("revoked");
+  });
+
+  test("org-recorded sources (unconfirmed identity spaces) revoke even when they name another session", async () => {
+    const x = await visibleEffect();
+    await insertAs(x.db, "relayfacts_erasure_fences", { org_id: ORG, workspace_id: S.ws, source: S.source, session_id: "other-session", request_id: "rf-1" });
+    expect(await state(x.db)).toBe("revoked");
+    const sc = await one<{ k: string }>(x.db, "SELECT scope_kind AS k FROM sessions.cutover_erasure_scopes s JOIN sessions.ingest_org_erasure_history h USING (row_id) WHERE h.source = 'relayfacts_erasure_fences'");
+    expect(sc.k).toBe("org");
+  });
+
+  test("ambiguous events fail closed: an owner history insert, an UPDATE that moves the scope, a shared xid with an unbound row", async () => {
+    const h = await visibleEffect();
+    await h.db.query("INSERT INTO sessions.ingest_org_erasure_history (erased_org, source, op) VALUES ($1,'upload_deletions','INSERT')", [ORG]);
+    expect(await state(h.db)).toBe("revoked");
+    const m = await visibleEffect();
+    await erase(m.db, "other-session");
+    expect(await state(m.db)).toBe("visible");
+    await m.db.query("UPDATE sessions.upload_deletions SET session_id = 'other-session-2' WHERE org_id = $1 AND session_id = 'other-session'", [ORG]);
+    expect(await state(m.db)).toBe("revoked"); // the UPDATE moved scope: org
+    const t = await visibleEffect();
+    await t.db.exec("BEGIN");
+    await erase(t.db, "other-1");
+    await erase(t.db, "other-2");
+    await t.db.exec("COMMIT");
+    expect(await state(t.db)).toBe("visible"); // two scoped erasures of other sessions in one xid
+    await t.db.exec("BEGIN");
+    await erase(t.db, "other-3");
+    await t.db.query("INSERT INTO sessions.ingest_org_erasure_history (erased_org, source, op) VALUES ($1,'upload_deletions','INSERT')", [ORG]);
+    await t.db.exec("COMMIT");
+    expect(await state(t.db)).toBe("revoked"); // one of the two same-group rows stays unbound, whichever it is
+  });
+
+  test("the companion never refuses an erasure: a failing scope write commits the erase and leaves it unbound (revokes)", async () => {
+    const x = await visibleEffect();
+    await x.db.exec("ALTER TABLE sessions.cutover_erasure_scopes ADD CONSTRAINT force_fail CHECK (false) NOT VALID");
+    expect(await code(erase(x.db, "other-session"))).toBe("ok");
+    expect((await one<{ n: number }>(x.db, "SELECT count(*)::int AS n FROM sessions.upload_deletions WHERE org_id = $1 AND session_id = 'other-session'", [ORG])).n).toBe(1);
+    expect(await state(x.db)).toBe("revoked");
+  });
+
+  test("continuity breaks are permanent: a companion disable then re-enable falls back to org-wide; 062340's recorder disabled closes the org", async () => {
+    const x = await visibleEffect();
+    await x.db.exec("ALTER TABLE sessions.upload_resets DISABLE TRIGGER cutover_erasure_scope_record");
+    await x.db.exec("ALTER TABLE sessions.upload_resets ENABLE TRIGGER cutover_erasure_scope_record");
+    expect((await one<{ b: boolean }>(x.db, "SELECT sessions.cutover_scope_recording() AS b")).b).toBe(false);
+    await erase(x.db, "other-session"); // bound and scoped, but the fingerprint broke: org-wide
+    expect(await state(x.db)).toBe("revoked");
+    const y = await visibleEffect();
+    await y.db.exec("ALTER TABLE sessions.upload_deletions DISABLE TRIGGER ingest_org_erasure_history_record");
+    expect(await state(y.db)).toBe("stale"); // erasures may be missing from the history: nothing is served
+  });
+
+  test("the write side stays org-wide: an unrelated erase after the bound refuses the drain publish (retry with a new bound)", async () => {
+    const x = await fixture();
+    const bound = await snapshot(x.db);
+    await erase(x.db, "unrelated");
+    expect(await publish(x.db, { chunk: "k2", bound })).toBe("refused_erased");
+    expect(await publish(x.db, { chunk: "k2", bound: await snapshot(x.db) })).toBe("visible");
+  });
+});
+
 describe("slot 062560 design: ids are never reused (restore, fork, rollback and reapply)", () => {
   test("RESTORE and FORK: old S3 evidence never covers a row written after the restore point", async () => {
     const { db, hold } = await fixture({ direct: true });
@@ -672,9 +774,13 @@ describe("slot 062560 design: ids are never reused (restore, fork, rollback and 
     expect(await code(db.exec(downOf(HISTORY)))).toBe("55000");
     await db.exec("ROLLBACK");
     await db.exec(DESIGN_DOWN);
+    // 062340 owner: its recorders' fingerprint is untouched by 062560's companion triggers, after the up and the down.
+    expect((await one<{ a: boolean }>(db, "SELECT sessions.ingest_org_erasure_history_recording() AS a")).a).toBe(true);
+    expect((await one<{ n: number }>(db, "SELECT count(*)::int AS n FROM pg_trigger WHERE tgname = 'cutover_erasure_scope_record'")).n).toBe(0);
     await db.exec(downOf(HISTORY)); // the exact retained shape: accepted
     await runMigrations(client, { profile: LOCAL }); // 062340 (and the later steps) reapplied: its shape check passes
     await db.exec(DESIGN);
+    expect(await one<{ a: boolean; b: boolean }>(db, "SELECT sessions.ingest_org_erasure_history_recording() AS a, sessions.cutover_scope_recording() AS b")).toEqual({ a: true, b: true });
     // The retained row is unidentified again: its old id is gone for good.
     const kept = await db.query<{ n: number }>("SELECT count(*)::int AS n FROM sessions.ingest_org_erasure_history WHERE erased_org = $1 AND row_id IS NULL", [ORG]);
     expect(kept.rows[0]!.n).toBe(1);

@@ -160,3 +160,40 @@ after the bridge there is no live hold).
    different capture point acceptable?
 2. For each source, is `session_id` the ingest session id (the same identity space as `upload_deletions.session_id`)?
    Which sources should be recorded as `org` instead?
+
+## Implementation status (offline design SQL and proof; no placement)
+
+These are in `docs/design/062560-cutover-effect-visibility.sql`:
+- `cutover_erasure_scopes`, with the PRIMARY KEY on `row_id`. It is immutable.
+- `cutover_scope_apply`, which holds the fingerprint xid.
+- `cutover_scope_of`, the 062340 owner's mapping.
+- The deferred constraint trigger `cutover_erasure_scope_record` on the 15 sources, which never raises.
+- `cutover_scope_recording()`.
+- `cutover_effect_revoked()`, used by the verdict and by adopt. A broken 062340 `recording()` closes the org.
+
+The down drops all of them.
+
+**Found while building it:** PL/pgSQL does not short-circuit a field of an unassigned record. The companion's catch-all
+turned that bug into "unbound, so revoke the org". So the fail-closed path held even for a bug in the companion itself.
+**The proof:**
+- `cutover-effects-design.pglite`: 35 pass. Seven of those cases are scoped revocation:
+  - 062340's `recording()` true after the up; one scope per history row; a double binding refused (23505);
+  - scopes are immutable;
+  - the mapping: another session or user survives, and the same session, its user, or an operator erase revokes;
+  - org-recorded sources revoke;
+  - an owner history insert, an UPDATE that moves the scope, and a shared xid with an unbound row all revoke;
+  - a failing scope write still commits the erase, which then revokes;
+  - a disabled-then-re-enabled companion falls back to org-wide, and a disabled 062340 recorder closes the org;
+  - the write side stays org-wide.
+- The rollback chain asserts that `recording()` is true after 062560's down, and that both fingerprints are true after
+  the reapply.
+- `w2-continuity-c3.pglite`: 6 pass.
+  - The FINDING is flipped: `b` is served after `a`'s erase, and revoked by its own erase.
+  - The `a` assertion is unchanged.
+  - New: a user-scope erase, a disabled-then-re-enabled companion, and an owner history row each revoke `b` through
+    the route.
+- Mutations:
+  - Fingerprint always true: the re-enable case fails.
+  - Unbound rows ignored: the owner-insert / shared-xid case and the failing-scope-write case fail.
+
+**Not run:** the PostgreSQL 17 suite (claim-ci).

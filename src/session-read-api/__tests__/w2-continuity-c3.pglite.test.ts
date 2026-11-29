@@ -167,7 +167,7 @@ describe("W2 continuity through the single-session canonical route (C3), design 
     expect([await x.read(x.a), await x.read(x.b), await x.read(x.c)]).toEqual([`served:${x.a.text}`, `served:${x.b.text}`, `served:${x.c.text}`]);
   });
 
-  test("an erase committed DURING an awaited read refuses the response terminally (404 scope_revoked, no content); the next page refuses too; org-scoped history revokes the org's other session as well", async () => {
+  test("an erase committed DURING an awaited read refuses the response terminally (404 scope_revoked, no content); the next page refuses too; the org's other adopted session stays served (scoped revocation) until its own erase", async () => {
     const x = await fixture();
     const g2 = await install(x.db, ORG);
     await sealBind(x.db, ORG, g2);
@@ -193,10 +193,48 @@ describe("W2 continuity through the single-session canonical route (C3), design 
     expect(during.at(-1)!.states).toEqual(["revoked"]);
     // The next page (each page re-runs the scope read): refused before any chunk fetch.
     expect(await x.read(x.a)).toBe("404:scope_revoked");
-    // FINDING (option i, org-scoped 062340 history): b, never erased, is revoked too.
+    // Scoped revocation (062560 cutover_erasure_scopes): b, adopted and never erased, is still served (was the
+    // org-scoped FINDING at 76fe99b2: 404).
+    expect(await x.read(x.b)).toBe(`served:${x.b.text}`);
+    // b's own session erase revokes b; so does an erase of b's user (user scope).
+    await erase(x.db, ORG, x.b.layoutId);
     expect(await x.read(x.b)).toBe("404:scope_revoked");
     // The other org's control is untouched.
     expect(await x.read(x.c)).toBe(`served:${x.c.text}`);
+  });
+
+  test("scoped revocation fails closed through C3: a user-scope erase, a disabled companion trigger (also after re-enable), or an unbound owner history row revoke b", async () => {
+    const x = await fixture();
+    const g2 = await install(x.db, ORG);
+    await sealBind(x.db, ORG, g2);
+    for (const s of [x.a, x.b]) expect(await adopt(x.db, s, g2)).toBe("adopted");
+    // An erase of a revokes only a.
+    await erase(x.db, ORG, x.a.layoutId);
+    expect([await x.read(x.a), await x.read(x.b)]).toEqual(["404:scope_revoked", `served:${x.b.text}`]);
+    // A user-scope erase (upload_resets of b's user) revokes b.
+    const u = await fixture();
+    const u2 = await install(u.db, ORG);
+    await sealBind(u.db, ORG, u2);
+    expect(await adopt(u.db, u.b, u2)).toBe("adopted");
+    await u.db.query("INSERT INTO sessions.upload_resets (org_id, workspace_id, user_id, request_id) VALUES ($1,'ws_1','user_1','req-c3')", [ORG]);
+    expect(await u.read(u.b)).toBe("404:scope_revoked");
+    // A disabled companion trigger: an erase of a is unscoped, so b is revoked; re-enabling never restores scoping.
+    const d = await fixture();
+    const d2 = await install(d.db, ORG);
+    await sealBind(d.db, ORG, d2);
+    expect(await adopt(d.db, d.b, d2)).toBe("adopted");
+    await d.db.exec("ALTER TABLE sessions.upload_deletions DISABLE TRIGGER cutover_erasure_scope_record");
+    await d.db.exec("ALTER TABLE sessions.upload_deletions ENABLE TRIGGER cutover_erasure_scope_record");
+    await erase(d.db, ORG, d.a.layoutId);
+    expect(await d.read(d.b)).toBe("404:scope_revoked");
+    // An owner INSERT straight into the history (no bound scope) revokes b.
+    const h = await fixture();
+    const h2 = await install(h.db, ORG);
+    await sealBind(h.db, ORG, h2);
+    expect(await adopt(h.db, h.b, h2)).toBe("adopted");
+    await h.db.query("INSERT INTO sessions.ingest_org_erasure_history (erased_org, source, op) VALUES ($1, 'upload_deletions', 'INSERT')", [ORG]);
+    expect(await h.read(h.b)).toBe("404:scope_revoked");
+    expect(await h.read(h.c)).toBe(`served:${h.c.text}`); // the other org is untouched
   });
 
   test("fail closed: a coverage gap after adoption closes the sessions again; a direct effect under a changed fence instance stays closed", async () => {
