@@ -800,7 +800,10 @@ false). Filling them is its own reviewed commit.
   - each writer's own CLI argument parsing: the backfill, export and drain tools, `backlog-authority.ts execute` and
     `bridge-release`, `backlog-hold.ts` and `backlog-marker.ts`.
 
-  An execute wholly outside the sequence is unaffected. With the shipped (empty) sequences the fence is a no-op. The
+  A supplied intended org is always checked: the scope must be exactly that org, an org of an active sequence. An
+  intent with a different scope, outside-only included, or an intent while no sequence is active, is refused. An
+  execute wholly outside the sequence, naming no intent, is unaffected. With the shipped (empty) sequences and no
+  intent, the fence is a no-op. The
   rollback keeps its own gates (its hold-dry, `WAVE` and environment approval).
 - **The predecessor.** The org at position k > 0 may act only after org k - 1 completed its WHOLE chain. Every execute
   of org k binds org k - 1's successful `wave-complete-dry` (`predecessor_run`; confirmation `PREDECESSOR <run>`).

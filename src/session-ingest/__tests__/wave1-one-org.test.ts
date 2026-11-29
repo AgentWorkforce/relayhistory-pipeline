@@ -469,7 +469,13 @@ test("the fence (pure): inert while both sequences are empty; with a sequence, u
   for (const [s, w] of [[null, null], [[H(A)], null], [[H(A), H(B)], null], [[H(D)], null]] as const) expect(code(() => requireWaveFence(s as never, w, off, "x"))).toBeNull();
   expect(code(() => requireWaveFence([H(A)], H(A), LISTS, "x"))).toBeNull();
   expect(code(() => requireWaveFence([H(C)], H(C), LISTS, "x"))).toBeNull();
-  expect(code(() => requireWaveFence([H(D)], null, LISTS, "x"))).toBeNull(); // wholly outside
+  expect(code(() => requireWaveFence([H(D)], null, LISTS, "x"))).toBeNull(); // wholly outside, no intent
+  // An intent must be exactly the scope: a named wave org with a different, outside-only scope never passes, and an
+  // intent while no sequence is active (or naming an org outside it) is refused too.
+  for (const [name, s, w, l] of [["intent A, outside scope D", [H(D)], H(A), LISTS], ["intent A, scope D and E", [H(D), "h_" + "e".repeat(32)], H(A), LISTS],
+    ["intent A, unscoped", null, H(A), LISTS], ["intent outside the sequence", [H(D)], H(D), LISTS], ["intent while the sequence is empty", [H(A)], H(A), off],
+    ["intent while the sequence is empty, outside scope", [H(D)], H(A), off]] as const)
+    expect([name, code(() => requireWaveFence(s as never, w, l as never, "x"))]).toEqual([name, "x"]);
   expect(code(() => requireWaveFence([H(D), "h_" + "e".repeat(32)], null, LISTS, "x"))).toBeNull();
   for (const [name, s, w] of [["unscoped", null, null], ["empty", [], null], ["no wave_org", [H(A)], null], ["other wave_org", [H(A)], H(B)],
     ["extra outside org", [H(A), H(D)], H(A)], ["two sequence orgs", [H(A), H(B)], H(A)], ["repeated", [H(A), H(A)], H(A)], ["all three", SEQ, H(A)]] as const)
@@ -490,6 +496,8 @@ test("the fence, workflow entry (the scope-check step, inputs and the scope secr
     // The matching singleton (A at position 0) passes; outside-only passes for the non-wave modes.
     expect([mode, check(execEnv(mode, H(A)), A)]).toEqual([mode, held ?? null]);
     if (!isWave(mode)) expect([mode, "outside", check(execEnv(mode, null), D)]).toEqual([mode, "outside", held ?? null]);
+    // A named intent with a different, outside-only scope: refused.
+    expect([mode, "intent A, scope D", refused(check(execEnv(mode, H(A)), D))]).toEqual([mode, "intent A, scope D", true]);
     // A malformed sequence fences everything (or the dispatch holds it).
     expect([mode, refused(check(execEnv(mode, null), D, { marker: SEQ, hold: [] }))]).toEqual([mode, true]);
     // The shipped (empty) sequences: no fence (a non-wave execute behaves exactly as before; wave modes stay held).
@@ -539,7 +547,12 @@ test("the fence, direct CLI (the four tools and backlog-authority's two writers)
     }
     expect([name, run(fn, [...head, ...orgsArg([A]), "--wave-org", H(A)])]).toEqual([name, null]); // the matching singleton
     expect([name, run(fn, [...head, ...orgsArg([C]), "--wave-org", H(C)])]).toEqual([name, null]);
-    expect([name, run(fn, [...head, ...orgsArg([D])])]).toEqual([name, null]); // wholly outside: unaffected
+    expect([name, run(fn, [...head, ...orgsArg([D])])]).toEqual([name, null]); // wholly outside, no intent: unaffected
+    // A named intent with a different, outside-only actual scope: refused (Pipeline 0330e5d7fa1e), and an outside intent.
+    expect([name, run(fn, [...head, ...orgsArg([D]), "--wave-org", H(A)])]).toEqual([name, "wave_fence"]);
+    expect([name, run(fn, [...head, ...orgsArg([D]), "--wave-org", H(D)])]).toEqual([name, "wave_fence"]);
+    // With the shipped (empty) sequences an intent is refused too (nothing it could match); none given: inert.
+    expect([name, run(fn, [...head, ...orgsArg([A]), "--wave-org", H(A)], { marker: [], hold: [] })]).toEqual([name, "wave_fence"]);
     // The shipped sequences: inert (an unscoped tool run behaves exactly as before).
     if (!needsOrg) expect([name, run(fn, head, { marker: [], hold: [] })]).toEqual([name, null]);
   }

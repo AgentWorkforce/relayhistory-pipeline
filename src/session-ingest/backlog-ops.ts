@@ -233,11 +233,20 @@ export const needsPredecessor = (mode: BacklogOpsMode, position: number) => posi
  * when:
  *   - the sequences are malformed or disagree (fail closed: a misconfigured sequence fences everything);
  *   - it is unscoped (all orgs), or its scope is empty;
- *   - its scope includes ANY sequence org without being exactly that one org, named separately as wave_org.
- * An execute over orgs wholly outside the sequence is unaffected; with the shipped (empty) sequences this is a no-op.
+ *   - its scope includes ANY sequence org without being exactly that one org, named separately as wave_org;
+ *   - it names an intended org (wave_org) at all, unless its scope is exactly that org and the org is in an active
+ *     sequence (an intent never passes with another scope, outside-only included).
+ * An execute over orgs wholly outside the sequence, naming no intent, is unaffected; with the shipped (empty) sequences this is a no-op.
  * Never names an org. The rollback's own gates (its hold-dry, WAVE, its environment approval) are unchanged.
  */
 export function requireWaveFence(orgHashes: readonly string[] | null, waveOrg: string | null, lists: EnabledOrgHashes, code: string): void {
+  // A SUPPLIED intent must be exactly the scope, an org of an active sequence, whatever the scope otherwise touches
+  // (Pipeline 0330e5d7fa1e: an intent with a different, outside-only scope must never pass). An intent while no
+  // sequence is active is refused too: there is nothing it could match.
+  if (waveOrg !== null) {
+    if (!enabledListsActive(lists) || !lists.hold.includes(waveOrg) || orgHashes === null || orgHashes.length !== 1 || orgHashes[0] !== waveOrg) refuse(code);
+    return;
+  }
   if (lists.marker.length === 0 && lists.hold.length === 0) return;
   if (!enabledListsActive(lists)) refuse(code);
   if (orgHashes === null || orgHashes.length === 0) refuse(code);
