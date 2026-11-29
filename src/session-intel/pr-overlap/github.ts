@@ -16,6 +16,14 @@ const PAGE = 100;
 /** GitHub lists at most 3000 files for one pull request; a longer list is incomplete and never warned about. */
 const FILES_MAX = 3000;
 export const HISTORY_TTL_MS = 60 * 60_000;
+/**
+ * Closed pull requests whose files one call may read from GitHub. The first poll of a repository would otherwise
+ * read ~300 file lists inside the analysis tick's 300 s function timeout; instead history fills over a few polls
+ * (the object store keeps it across cold starts), and until then those pull requests are marked incomplete and
+ * left out of rarity. Open pull requests are always read: they are what is compared.
+ */
+export const BACKFILL_PER_CALL = 40;
+export const REQUEST_TIMEOUT_MS = 10_000;
 
 export interface GitHubAppConfig {
   appId: string;
@@ -41,7 +49,7 @@ export function installationToken(cfg: GitHubAppConfig): TokenSource {
   return async () => {
     if (cached && now().getTime() < cached.until) return cached.token;
     const res = await doFetch(`${API}/app/installations/${cfg.installationId}/access_tokens`, {
-      method: "POST", redirect: "manual",
+      method: "POST", redirect: "manual", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       headers: { Authorization: `Bearer ${appJwt(cfg.appId, await cfg.privateKey(), now())}`, Accept: "application/vnd.github+json" },
     });
     if (res.status !== 201) throw new Error(`GitHub App token request refused (${res.status})`);
@@ -64,7 +72,7 @@ export function githubPrs(token: TokenSource, doFetch: typeof globalThis.fetch =
   const fileCache = new Map<string, { updated: string; files: string[]; complete: boolean }>();
   const history = new Map<string, { at: number; prs: RawPr[] }>();
   const get = async <T>(path: string): Promise<T> => {
-    const res = await doFetch(`${API}${path}`, { redirect: "manual", headers: { Authorization: `Bearer ${await token()}`, Accept: "application/vnd.github+json" } });
+    const res = await doFetch(`${API}${path}`, { redirect: "manual", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS), headers: { Authorization: `Bearer ${await token()}`, Accept: "application/vnd.github+json" } });
     if (!res.ok) throw new Error(`GitHub read refused (${res.status})`);
     return (await res.json()) as T;
   };
@@ -97,11 +105,17 @@ export function githubPrs(token: TokenSource, doFetch: typeof globalThis.fetch =
       if (page * PAGE >= LISTED) throw new Error(`${repo}: ${LISTED} or more open pull requests; the comparison would be partial`);
     }
     const out: ForgePr[] = [];
-    for (const p of raw.values()) {
+    let backfill = BACKFILL_PER_CALL;
+    // Open first, so the budget never starves what is compared.
+    for (const p of [...raw.values()].sort((x, y) => Number(x.state === "closed") - Number(y.state === "closed"))) {
       const key = `${repo.toLowerCase()}#${p.number}`;
       let f = fileCache.get(key);
       if (!f || f.updated !== p.updated_at) {
         const kept = p.state === "closed" && closedFiles ? await closedFiles.get(key).catch(() => null) : null;
+        if (!kept && p.state === "closed" && backfill-- <= 0) {
+          out.push({ number: p.number, url: p.html_url, title: p.title, body: p.body ?? "", createdAt: p.created_at, closedAt: p.closed_at, files: [], filesComplete: false });
+          continue;
+        }
         f = { updated: p.updated_at, ...(kept ?? await filesOf(repo, p.number)) };
         fileCache.set(key, f);
         if (p.state === "closed" && closedFiles && !kept) await closedFiles.put(key, { files: f.files, complete: f.complete }).catch(() => {});

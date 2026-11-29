@@ -185,10 +185,11 @@ describe("runner wiring", () => {
     const counts: Record<string, number> = {};
     let read = 0;
     const { d } = deps({ listPrs: async () => { read++; throw new Error("github down"); } });
-    await overlapSessionHook(d, counts)(job("theirs"), output);
-    await overlapSessionHook(d, counts)(job("ours"), output);
+    const h = overlapSessionHook({ ...d, repos: ["o/r"] }, counts);
+    await h(job("theirs"), output);
+    await h(job("ours"), output);
     expect(read).toBe(0);
-    await overlapSessionHook(d, counts)(job("ours"), { result: null } as never);
+    await h(job("ours"), { result: null } as never);
     expect(counts.overlap_failed).toBe(1);
   });
   test("the poll warns about a recent duplicate once, reads each repo once a tick, and at most once a minute", async () => {
@@ -220,5 +221,62 @@ describe("runner wiring", () => {
     }
     expect(() => overlapAlertsFromEnv(env, { store: {} as never, transport: null })).toThrow("model");
     expect(overlapAlertsFromEnv({}, { store: {} as never, transport: null })).toBeNull();
+  });
+});
+
+describe("bounded work", () => {
+  test("the session hook never looks up a repository outside the configured list", async () => {
+    const { overlapSessionHook } = await import("../pr-overlap/hook.ts");
+    const counts: Record<string, number> = {};
+    let read = 0;
+    const { d } = deps({ listPrs: async () => { read++; return []; } });
+    const ref = { kind: "tool-call", id: "c1", summary: "Bash: gh pr create", detail: JSON.stringify({ command: "gh pr create --fill" }), at: at(100) };
+    const res = { kind: "tool-result", id: "r1", toolCallId: "c1", summary: "https://github.com/x/elsewhere/pull/5", detail: "", at: at(100) };
+    const output = { result: { analysis: { source: "claude", sessionId: "s", analyzedAt: at(101), title: "", evidence: { references: [ref, res] } } } } as never;
+    await overlapSessionHook({ ...d, repos: ["o/r"] }, counts)({ workspaceId: "ours" } as never, output);
+    expect(read).toBe(0);
+    expect(counts.overlap_other_repo).toBe(1);
+  });
+  test("end to end: a session's own gh pr create that collides is warned about once", async () => {
+    const { overlapSessionHook } = await import("../pr-overlap/hook.ts");
+    const counts: Record<string, number> = {};
+    const { d, sent } = deps();
+    const refs = [
+      { kind: "tool-call", id: "c1", summary: "Bash", detail: JSON.stringify({ command: "gh pr create --fill" }), at: at(100) },
+      { kind: "tool-result", id: "r1", toolCallId: "c1", summary: "https://github.com/O/R/pull/41", detail: "", at: at(100) },
+    ];
+    const output = { result: { analysis: { source: "claude", sessionId: "s", analyzedAt: at(101), title: "", evidence: { references: refs } } } } as never;
+    const h = overlapSessionHook({ ...d, repos: ["O/R"] }, counts);
+    await h({ workspaceId: "ours" } as never, output);
+    await h({ workspaceId: "ours" } as never, output);
+    expect(sent.map((a) => [a.later.number, a.earlier.number, a.via])).toEqual([[41, 40, "session"]]);
+    expect(counts).toMatchObject({ overlap_warned: 1, overlap_duplicate: 1 });
+  });
+  test("closed history fills over several calls, open ones always read, incomplete history left out of rarity", async () => {
+    const { BACKFILL_PER_CALL } = await import("../pr-overlap/github.ts");
+    const closed = Array.from({ length: BACKFILL_PER_CALL + 10 }, (_, i) => ({ number: i + 1, html_url: `https://github.com/o/r/pull/${i + 1}`, title: "c", body: "", created_at: at(i), updated_at: at(i), closed_at: at(i + 1), state: "closed" }));
+    const open = { number: 999, html_url: "https://github.com/o/r/pull/999", title: "t", body: "", created_at: at(200), updated_at: at(200), closed_at: null, state: "open" };
+    let files = 0;
+    const fake = (async (url: string) => {
+      const u = new URL(url);
+      if (u.pathname.endsWith("/files")) { files++; return Response.json([{ filename: "a.ts" }]); }
+      if (u.searchParams.get("state") === "open") return Response.json([open]);
+      return Response.json(u.searchParams.get("page") === "1" ? [...closed, open] : []);
+    }) as unknown as typeof fetch;
+    const list = githubPrs(async () => "t", fake);
+    const first = await list("o/r");
+    expect(files).toBe(BACKFILL_PER_CALL + 1);
+    expect(first.find((p) => p.number === 999)!.filesComplete).toBe(true);
+    expect(first.filter((p) => !p.filesComplete)).toHaveLength(10);
+    await list("o/r");
+    expect(files).toBe(BACKFILL_PER_CALL + 11);
+  });
+  test("the poll stops starting repositories when out of time", async () => {
+    const { overlapPollTick, POLL_BUDGET_MS } = await import("../pr-overlap/hook.ts");
+    let now = T0, reads = 0;
+    const { d } = deps({ now: () => new Date(now), listPrs: async () => { reads++; now += POLL_BUDGET_MS + 1; return []; } });
+    const counts: Record<string, number> = {};
+    await overlapPollTick({ ...d, repos: ["o/a", "o/b", "o/c"], workspaceId: "ours" })(counts);
+    expect(reads).toBe(1); expect(counts.overlap_poll_out_of_time).toBe(1);
   });
 });

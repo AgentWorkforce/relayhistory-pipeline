@@ -78,5 +78,5 @@ export function overlapAlertsFromEnv(env: NodeJS.ProcessEnv, ports: { store: Obj
     notify: relaycastNotify({ apiBase: s.relaycastApi, recipient: s.recipient, token: () => s.relaycastToken, fetch: doFetch }),
     now: () => new Date(),
   };
-  return { session: (counts) => overlapSessionHook(deps, counts), poll: overlapPollTick({ ...deps, repos: s.repos, workspaceId: s.pollWorkspace }) };
+  return { session: (counts) => overlapSessionHook({ ...deps, repos: s.repos }, counts), poll: overlapPollTick({ ...deps, repos: s.repos, workspaceId: s.pollWorkspace }) };
 }

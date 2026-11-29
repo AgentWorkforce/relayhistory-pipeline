@@ -16,11 +16,14 @@ import { openedBySession } from "./opened.ts";
 
 const bump = (counts: Record<string, number>, key: string) => { counts[key] = (counts[key] ?? 0) + 1; };
 
-export function overlapSessionHook(deps: AlertDeps, counts: Record<string, number>) {
+/** Only the configured repositories: a session that opens a pull request elsewhere is never looked up. */
+export function overlapSessionHook(deps: AlertDeps & { repos: readonly string[] }, counts: Record<string, number>) {
+  const repos = new Set(deps.repos.map((r) => r.toLowerCase()));
   return async (job: AnalysisJob, output: AnalysisJobOutput): Promise<void> => {
     try {
       if (!deps.allowed(job.workspaceId)) return;
       for (const opened of openedBySession(extractSessionFacts(output.result.analysis))) {
+        if (!repos.has(opened.repo.toLowerCase())) { bump(counts, "overlap_other_repo"); continue; }
         try { bump(counts, `overlap_${(await checkOpened(opened, job.workspaceId, deps)).status}`); }
         catch { bump(counts, "overlap_failed"); }
       }
@@ -30,6 +33,8 @@ export function overlapSessionHook(deps: AlertDeps, counts: Record<string, numbe
 
 /** The poll runs at most this often, however fast the runner ticks (the EKS runner ticks every few seconds). */
 export const POLL_EVERY_MS = 60_000;
+/** The poll stops starting new repositories after this, well inside the 300 s function timeout it shares with analysis. */
+export const POLL_BUDGET_MS = 90_000;
 
 export function overlapPollTick(deps: AlertDeps & { repos: readonly string[]; workspaceId: string }) {
   let last = -Infinity;
@@ -42,6 +47,7 @@ export function overlapPollTick(deps: AlertDeps & { repos: readonly string[]; wo
     const read = new Map<string, Promise<Awaited<ReturnType<AlertDeps["listPrs"]>>>>();
     const tick: AlertDeps = { ...deps, listPrs: (repo) => { let r = read.get(repo); if (!r) { r = deps.listPrs(repo); read.set(repo, r); } return r; } };
     for (const repo of deps.repos) {
+      if (deps.now().getTime() - started > POLL_BUDGET_MS) { bump(counts, "overlap_poll_out_of_time"); break; }
       try {
         const now = deps.now().getTime();
         const recent = (await tick.listPrs(repo)).filter((p) => p.closedAt === null && now - Date.parse(p.createdAt) <= LATE_MS);

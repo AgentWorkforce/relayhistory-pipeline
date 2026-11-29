@@ -64,7 +64,8 @@ export async function checkOpened(opened: OpenedPr, workspaceId: string, deps: A
   if (!b.filesComplete) return { status: "partial" };
   const created = Date.parse(b.createdAt);
   const rarity = new Rarity();
-  for (const p of prs) if (Date.parse(p.createdAt) < created) rarity.add(p);
+  // Only complete file lists teach rarity: a history still filling (github.ts BACKFILL_PER_CALL) is left out.
+  for (const p of prs) if (p.filesComplete && Date.parse(p.createdAt) < created) rarity.add(p);
   // Open when the later one opened: created before it and not closed by then.
   const open = prs.filter((p) => p.number !== b.number && Date.parse(p.createdAt) < created && (p.closedAt === null || Date.parse(p.closedAt) > created));
   const top = best(b, open, rarity);
