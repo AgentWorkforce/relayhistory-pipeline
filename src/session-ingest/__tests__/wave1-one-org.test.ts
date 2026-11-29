@@ -194,10 +194,14 @@ function gateFixture(mode: BacklogOpsMode, k: number) {
     if (k > 0) bound[completionRun(k - 1)] = run(completionRun(k - 1), "wave-complete-dry", 48, OTHER_SHA); // main moved since: another commit
   }
   // The drain's jobs (its completion time): finished 2 h after it was created, before the verify (created 15 h ago).
-  const drainJobs = mode === "wave-complete-dry" ? [{ name: "prerequisite-gate", status: "completed", conclusion: "success", completed_at: hoursAgo(19.9) },
-    { name: "operate", status: "completed", conclusion: "success", completed_at: hoursAgo(18) }] as Record<string, any>[] : [];
+  const drainRun = Number(runsOf(k).get("drain"));
+  const drainJobs = mode === "wave-complete-dry" ? [
+    { name: "prerequisite-gate", run_id: drainRun, run_attempt: 1, status: "completed", conclusion: "success", completed_at: hoursAgo(19.9) },
+    { name: "operate", run_id: drainRun, run_attempt: 1, status: "completed", conclusion: "success", completed_at: hoursAgo(18) }] as Record<string, any>[] : [];
+  // What the LATEST-attempt jobs endpoint would answer after a rerun (attempt 2, still running): never consulted.
+  const latestJobs = drainJobs.map((j) => ({ ...j, run_attempt: 2, status: "in_progress", conclusion: null, completed_at: null }));
   return {
-    main: SHA, bound, expired: new Set<string>(), drainJobs, drainTotal: null as number | null,
+    main: SHA, bound, expired: new Set<string>(), drainJobs, latestJobs, drainTotal: null as number | null, consulted: [] as string[],
     run: { id: 100, head_sha: SHA, head_branch: "main", event: "workflow_dispatch", path: BACKLOG_OPS_WORKFLOW, run_attempt: 1, actor, triggering_actor: { ...actor },
       display_title: `backlog ops ${mode} ${SHA}` },
     environment: { id: 7, name: mode.endsWith("-execute") ? "session-backlog-execute" : "session-schema-production", protection_rules: [{ type: "branch_policy" }],
@@ -209,7 +213,8 @@ const gateGet = (f: GateFx) => async (p: string): Promise<any> => {
   if (p.endsWith("/git/ref/heads/main")) return { object: { sha: f.main } };
   if (p.endsWith("/actions/runs/100")) return f.run;
   for (const id of Object.keys(f.bound)) {
-    if (p.endsWith(`/actions/runs/${id}/jobs?per_page=100`)) return { total_count: f.drainTotal ?? f.drainJobs.length, jobs: f.drainJobs };
+    if (p.endsWith(`/actions/runs/${id}/attempts/1/jobs?per_page=100`)) { f.consulted.push(p); return { total_count: f.drainTotal ?? f.drainJobs.length, jobs: f.drainJobs }; }
+    if (p.endsWith(`/actions/runs/${id}/jobs?per_page=100`)) { f.consulted.push(p); return { total_count: f.latestJobs.length, jobs: f.latestJobs }; }
     if (p.endsWith(`/actions/runs/${id}`)) return f.bound[id];
     if (p.endsWith(`/actions/runs/${id}/artifacts?per_page=100`)) return { total_count: 1, artifacts: [{ name: "backlog-ops-receipt", expired: f.expired.has(id) }] };
   }
@@ -250,6 +255,15 @@ test("gate: a completion's steps at this commit in the chain's order (under 7 da
     ["a job failed", (f: GateFx) => { f.drainJobs[1]!.conclusion = "failure"; }], ["no jobs", (f: GateFx) => { f.drainJobs.length = 0; }],
     ["no completion time", (f: GateFx) => { f.drainJobs[0]!.completed_at = null; }],
   ] as const) expect([name, await gate(completeEnv(1), "wave-complete-dry", 1, m)]).toEqual([name, "backlog_ops_gate_completion_drain_jobs"]);
+  // Only the BOUND attempt's jobs are read: with the latest attempt (a rerun, still running) differing, the gate passes on
+  // attempt 1's completed jobs and never asks for "latest"; a job reporting another attempt or run is refused.
+  {
+    const f = gateFixture("wave-complete-dry", 1);
+    expect(await acode(() => backlogOpsGithubGate({ ...gateContext, ...completeEnv(1) }, gateGet(f), false, { enabled: true, enabledOrgHashes: LISTS }))).toBeNull();
+    expect(f.consulted).toEqual([`/repos/${P.repository}/actions/runs/${r.get("drain")}/attempts/1/jobs?per_page=100`]);
+  }
+  expect(await gate(completeEnv(1), "wave-complete-dry", 1, (f) => { f.drainJobs[1]!.run_attempt = 2; })).toBe("backlog_ops_gate_completion_drain_jobs");
+  expect(await gate(completeEnv(1), "wave-complete-dry", 1, (f) => { f.drainJobs[0]!.run_id = 1; })).toBe("backlog_ops_gate_completion_drain_jobs");
   // A truncated job list (more jobs than listed) proves nothing: refused.
   expect(await gate(completeEnv(1), "wave-complete-dry", 1, (f) => { f.drainTotal = 3; })).toBe("backlog_ops_gate_completion_drain_jobs");
   // The predecessor of B (A's completion) and of C (B's completion), at another commit.

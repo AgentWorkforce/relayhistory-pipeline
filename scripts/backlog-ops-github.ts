@@ -158,12 +158,14 @@ export async function backlogOpsGithubGate(
     // verify run while the drain is still writing. The drain's completion is its last job's completed_at (every job
     // completed, success or skipped), from this API only; the verify's run was created strictly after it, and a run
     // starts after it is created, so the verify read the store the completed drain left.
+    // The jobs of the BOUND attempt (1, which the run check above required), never "latest": a rerun between the two
+    // reads must not swap in another attempt's jobs (Pipeline 9052bb60b4e2). Every job must say it is attempt 1.
     const drainRun = input.completionRuns!.get("drain")!;
-    const jobs = await get(base + "/actions/runs/" + drainRun + "/jobs?per_page=100");
+    const jobs = await get(base + "/actions/runs/" + drainRun + "/attempts/1/jobs?per_page=100");
     const list: Obj[] = Array.isArray(jobs.jobs) ? jobs.jobs : [];
     const done = list.map((j) => Date.parse(j.completed_at));
     if (jobs.total_count !== list.length || list.length === 0 || !list.every((j) => j.status === "completed" && (j.conclusion === "success" || j.conclusion === "skipped")) ||
-        !done.every(Number.isFinite))
+        !list.every((j) => j.run_attempt === 1 && String(j.run_id) === drainRun) || !done.every(Number.isFinite))
       refuse("backlog_ops_gate_completion_drain_jobs");
     if (!(created.completion_verify! > Math.max(...done))) refuse("backlog_ops_gate_completion_verify_overlap");
   }
