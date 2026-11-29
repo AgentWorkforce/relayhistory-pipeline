@@ -421,6 +421,8 @@ BEGIN
   --     org-wide (fail closed). Reading 062340's history needs ACCESS SHARE, which only an ACCESS EXCLUSIVE holder
   --     blocks, and that holder blocks 062340's own recorder first: no wait is added beyond 062340's.
   --   * a caller that sets the flag itself only makes its own events unbound: permission to fail closed, nothing else.
+  --     It is an AVAILABILITY lever (a writer can force its own org's effects to revoke), never a visibility one; the
+  --     durable count cutover_scope_unbound(org) detects it.
   --   * the scope row's key is the writer's own history row_id, which no other transaction can hold, so the INSERT has
   --     no unique-key or tuple wait; it reads only history rows of its own xid.
   --   * cancellation is never swallowed: plpgsql's WHEN OTHERS does not match query_canceled (nor assert_failure), and
@@ -431,6 +433,7 @@ BEGIN
     LOCK TABLE sessions.cutover_erasure_scopes IN ROW EXCLUSIVE MODE NOWAIT;
   EXCEPTION WHEN lock_not_available THEN
     PERFORM set_config('cutover.scope_degraded', 'on', true);
+    -- Best-effort log, once for this refusal; later rows of the transaction skip silently (count: cutover_scope_unbound).
     RAISE WARNING USING ERRCODE = '01000', MESSAGE = 'cutover_scope_unbound', DETAIL = 'scope table lock refused; this transaction''s erasure events are unbound (org-wide revocation)';
     RETURN NULL;
   END;
@@ -517,9 +520,12 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 $$;
 REVOKE ALL ON FUNCTION sessions.cutover_effect_revoked(text, pg_snapshot, text, text, text, text, text) FROM PUBLIC;
 
--- ALERTING (fence owner edccc265b523): unbound history rows of the org since its latest hold's bound fence. Each one
--- revokes org-wide (silent availability loss otherwise). For a monitoring role (TO BE CONFIRMED by Pipeline); the
--- companion also logs WARNING cutover_scope_unbound for every event it leaves unbound.
+-- ALERTING (fence owner edccc265b523; lander a3040c2f43b0): the DURABLE count of unbound history rows of the org since
+-- its latest hold's bound fence. Each one revokes org-wide, so the monitor ALARMS on any non-zero count inside an
+-- enrolled org's window (not a trend). OWNER-ONLY in this design: it is SECURITY DEFINER over an arbitrary org, so
+-- runtime monitor access needs a named principal and scope approved before placement. The companion's WARNING
+-- cutover_scope_unbound is best-effort only (one per refused lock acquisition; none when the transaction-local flag
+-- was already set, including by the caller): this count, not the log, is the authority for missed bindings.
 CREATE OR REPLACE FUNCTION sessions.cutover_scope_unbound(p_org text) RETURNS bigint
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
   SELECT count(*) FROM sessions.ingest_org_erasure_history h

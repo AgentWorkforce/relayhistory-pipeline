@@ -224,10 +224,17 @@ The successor (r6):
   shutdown is FATAL. Nothing catches cancellation, and no `statement_timeout` is used.
 - **Both constraint modes give the same progress guarantee.** Under `SET CONSTRAINTS ALL IMMEDIATE` the companion fires
   at statement end, possibly before the recorder row exists. That event stays unbound, which is fail closed.
-- **Alerting.** Every event the companion leaves unbound logs `WARNING cutover_scope_unbound`, with the reason in its
-  DETAIL. The function `cutover_scope_unbound(org)` counts unbound history rows since the org's latest bound fence, for
-  a monitor; the role is to be confirmed by Pipeline. An unbound row means org-wide revocation, which is an
-  availability loss that must alert.
+- **Alerting (corrected; lander a3040c2f43b0).** The authority for missed bindings is the DURABLE count
+  `cutover_scope_unbound(org)`: unbound history rows since the org's latest bound fence.
+  - The monitor ALARMS on any non-zero count inside an enrolled org's window, not on a trend (fence owner, 062340
+    owner).
+  - The function is OWNER-ONLY in this design. It is SECURITY DEFINER over an arbitrary org, so runtime monitor access
+    needs a named principal and scope approved before placement.
+  - The `WARNING cutover_scope_unbound` log is best-effort only. A contended transaction logs once, at the refused lock,
+    and its later rows skip silently. A transaction whose flag was already set, including by the caller, logs nothing.
+- **The degraded flag is an availability lever, not a visibility one.** `cutover.scope_degraded` is a custom GUC that
+  any session can set, the runtime role included. It can only make that writer's own events unbound, so its own org
+  revokes. It can never keep anything visible. The durable count detects it.
 - **Maintenance on `cutover_erasure_scopes`** (LOCK, VACUUM FULL, CLUSTER, ALTER, REINDEX) degrades scoped revocation to
   org-wide while it runs. It never blocks erasures. The table is owner-only.
 
@@ -242,3 +249,7 @@ PG17 acceptance, in `cutover-effects-design.postgres.test.ts`. It has NOT been r
 
 PGlite: the immediate-mode case commits and stays fail closed (it was unbound, so it revokes). A caller-set degraded
 flag leaves its own events unbound and the monitor counts them.
+
+Test-only note (062340 owner 83813c385193): the PG17 suite compares a source row's 32-bit `xmin` with the history's
+`xid8`. That holds only at xid epoch 0, which a disposable cluster always is. The design itself never compares a 32-bit
+xmin with an xid8, because the history carries its own xid8.
