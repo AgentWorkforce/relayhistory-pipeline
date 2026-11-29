@@ -45,34 +45,60 @@ export function effectiveCheckedBodies(sources?: ReadonlyArray<readonly [string,
 const HOLD_CALL = /^((?:(?!--)[^\n])*?)\bPERFORM sessions\.ingest_org_admission_hold_check\((.+?),'([a-z]+)'\);(?: END IF;)? -- 062320 org admission hold$/gmu;
 function effectiveHoldCalls(latest: Map<string, string>): Map<string, Array<{ org: string; cls: string }>> {
   const out = new Map<string, Array<{ org: string; cls: string }>>();
-  for (const [sig, chunk] of latest) out.set(sig, [...withoutBlockComments(chunk).matchAll(HOLD_CALL)].map((m) => ({ org: m[2]!, cls: m[3]! })));
+  for (const [sig, chunk] of latest) out.set(sig, [...executableCode(chunk).matchAll(HOLD_CALL)].map((m) => ({ org: m[2]!, cls: m[3]! })));
   return out;
 }
 
 /**
- * SQL text with every block comment (PostgreSQL nests them: /* a /* b *\/ c *\/) replaced by spaces, newlines kept
- * so line structure (and the marker association) survives. Single-quoted strings ('' escapes) and -- line comments
- * are skipped as text, so a "/*" inside either does not open a comment. An unterminated block comment blanks the rest.
+ * The EXECUTABLE code of one CREATE FUNCTION chunk, conservatively: only the function's own body (between its
+ * `AS $tag$` and the matching closing `$tag$`) is code; inside it every block comment (PostgreSQL nesting), every
+ * nested dollar-quoted literal ($x$...$x$ or $$...$$, e.g. RAISE NOTICE text) and every single-quoted string is
+ * blanked, except a plain lowercase literal such as 'erasure' (the class argument), kept verbatim. -- line comments are
+ * kept as text (the marker lives there; HOLD_CALL refuses a call after "--"). Newlines are always kept, so line
+ * structure and the marker association survive. E'' escape strings (backslash escapes) are blanked like other strings.
+ * An unterminated comment, string, escape string or literal, or a body without its own dollar tag, throws
+ * (unsupported form: refuse rather than guess).
  */
-export function withoutBlockComments(sql: string): string {
-  let out = "", i = 0, depth = 0;
-  while (i < sql.length) {
-    const c = sql[i]!, two = sql.slice(i, i + 2);
-    if (depth > 0) {
-      if (two === "/*") { depth++; out += "  "; i += 2; continue; }
-      if (two === "*/") { depth--; out += "  "; i += 2; continue; }
-      out += c === "\n" ? "\n" : " "; i++; continue;
+export function executableCode(chunk: string): string {
+  const open = /\bAS (\$[A-Za-z_]*\$)/u.exec(chunk);
+  if (!open) throw new Error("unsupported function form: no dollar-quoted body");
+  const tag = open[1]!, from = open.index + open[0].length, to = chunk.indexOf(tag, from);
+  if (to < 0) throw new Error("unsupported function form: unterminated body");
+  const blank = (t: string) => t.replace(/[^\n]/gu, " ");
+  const body = chunk.slice(from, to);
+  let out = "", i = 0;
+  while (i < body.length) {
+    const c = body[i]!, two = body.slice(i, i + 2);
+    if (two === "/*") {
+      let depth = 1, j = i + 2;
+      while (j < body.length && depth > 0) { const t = body.slice(j, j + 2); if (t === "/*") { depth++; j += 2; } else if (t === "*/") { depth--; j += 2; } else j++; }
+      if (depth > 0) throw new Error("unsupported function form: unterminated block comment");
+      out += blank(body.slice(i, j)); i = j; continue;
     }
-    if (two === "/*") { depth = 1; out += "  "; i += 2; continue; }
-    if (two === "--") { const end = sql.indexOf("\n", i); const stop = end < 0 ? sql.length : end; out += sql.slice(i, stop); i = stop; continue; }
+    if (two === "--") { const e = body.indexOf("\n", i), stop = e < 0 ? body.length : e; out += body.slice(i, stop); i = stop; continue; }
+    const dq = /^\$[A-Za-z_]*\$/u.exec(body.slice(i));
+    if (dq) {
+      const close = body.indexOf(dq[0], i + dq[0].length);
+      if (close < 0) throw new Error("unsupported function form: unterminated dollar-quoted literal");
+      out += blank(body.slice(i, close + dq[0].length)); i = close + dq[0].length; continue;
+    }
+    if ((c === "E" || c === "e") && body[i + 1] === "'" && !/[A-Za-z0-9_]/u.test(body[i - 1] ?? " ")) {
+      // An escape string: backslash escapes any next character, '' is a quote; its contents are never code.
+      let j = i + 2;
+      while (j < body.length) { if (body[j] === "\\") { j += 2; continue; } if (body[j] === "'" && body[j + 1] === "'") { j += 2; continue; } if (body[j] === "'") break; j++; }
+      if (j >= body.length) throw new Error("unsupported function form: unterminated escape string");
+      out += "E'" + blank(body.slice(i + 2, j)) + "'"; i = j + 1; continue;
+    }
     if (c === "'") {
       let j = i + 1;
-      while (j < sql.length) { if (sql[j] === "'" && sql[j + 1] === "'") { j += 2; continue; } if (sql[j] === "'") break; j++; }
-      out += sql.slice(i, j + 1); i = j + 1; continue;
+      while (j < body.length) { if (body[j] === "'" && body[j + 1] === "'") { j += 2; continue; } if (body[j] === "'") break; j++; }
+      if (j >= body.length) throw new Error("unsupported function form: unterminated string");
+      const lit = body.slice(i, j + 1);
+      out += /^'[a-z_]+'$/u.test(lit) ? lit : "'" + blank(lit.slice(1, -1)) + "'"; i = j + 1; continue;
     }
     out += c; i++;
   }
-  return out;
+  return chunk.slice(0, from) + out + chunk.slice(to);
 }
 /** The effective bodies themselves (latest definition per exact signature, migration order from 062320). */
 function effectiveBodies(sources?: ReadonlyArray<readonly [string, string]>): Map<string, string> {
@@ -173,19 +199,32 @@ test("negative: dropping or misclassifying a later guard (Azure begin, replaced 
     ["Azure begin call in a block comment", AZURE, edit(MARK, "/* " + MARK + "\n */", 1)],
     ["Azure begin call in a multi-line block comment", AZURE, edit(MARK, "/*\n" + MARK + "\n*/", 1)],
     ["Azure begin call in a nested block comment", AZURE, edit(MARK, "/* outer /* inner */\n" + MARK + "\n*/", 1)],
+    // Nested dollar-quoted literals (e.g. RAISE NOTICE text) are not code.
+    ["generic begin call inside a dollar-quoted literal", GENERIC, edit(MARK, "RAISE NOTICE $prooftext$\n" + MARK + "\n$prooftext$;", 0)],
+    ["Azure begin call inside a dollar-quoted literal", AZURE, edit(MARK, "RAISE NOTICE $prooftext$\n" + MARK + "\n$prooftext$;", 1)],
+    ["Azure begin call inside an anonymous dollar-quoted literal", AZURE, edit(MARK, "RAISE NOTICE $$\n" + MARK + "\n$$;", 1)],
   ] as const) {
     const classes = effectiveByName(sources).get(fn);
     expect([label, classes?.every((c) => c === wantedEffective().get(fn))]).toEqual([label, false]);
   }
 });
 
-test("withoutBlockComments: nested and multi-line comments blank, strings and line comments are not comment openers", () => {
-  expect(withoutBlockComments("a /* x /* y */ z */ b")).toBe("a " + " ".repeat("/* x /* y */ z */".length) + " b");
-  expect(withoutBlockComments("a /*\nx\n*/ b").split("\n").length).toBe(3);
-  expect(withoutBlockComments("s := '/* not a comment';\nPERFORM f();")).toBe("s := '/* not a comment';\nPERFORM f();");
-  expect(withoutBlockComments("x; -- /* not a comment\nPERFORM f();")).toBe("x; -- /* not a comment\nPERFORM f();");
-  expect(withoutBlockComments("q := 'it''s /*';\nPERFORM f();")).toBe("q := 'it''s /*';\nPERFORM f();");
-  expect(withoutBlockComments("/* never closed\nPERFORM f();").trim()).toBe("");
+test("executableCode: comments, nested dollar literals and non-plain strings are not code; unsupported forms refuse", () => {
+  const fn = (body: string) => `CREATE FUNCTION sessions.f() RETURNS void LANGUAGE plpgsql AS $f$\nBEGIN\n${body}\nEND $f$;`;
+  const code = (body: string) => executableCode(fn(body));
+  expect(code("PERFORM g(p_org,'erasure'); -- m")).toContain("PERFORM g(p_org,'erasure'); -- m");
+  expect(code("/* a /* b */ PERFORM x(); */ y();")).not.toContain("PERFORM");
+  expect(code("RAISE NOTICE $n$\nPERFORM g(p_org,'erasure'); -- m\n$n$;")).not.toContain("PERFORM");
+  expect(code("RAISE NOTICE $$\nPERFORM g(p_org,'erasure');\n$$;")).not.toContain("PERFORM");
+  expect(code("RAISE NOTICE 'PERFORM g(p_org,''erasure'')';")).not.toContain("PERFORM");
+  expect(code("s := '/* not a comment'; PERFORM f();")).toContain("PERFORM f();");
+  expect(code("x; -- /* not a comment\nPERFORM f();")).toContain("PERFORM f();");
+  expect(code("a /*\nb\n*/ c").split("\n").length).toBe(fn("a /*\nb\n*/ c").split("\n").length);
+  const esc = code("x := concat_ws(E'\\n', a); y := E'\\' PERFORM g()'; PERFORM f();");
+  expect([esc.includes("PERFORM f();"), esc.includes("PERFORM g")]).toEqual([true, false]);
+  expect(code("y := E'\\' PERFORM g()';")).not.toContain("PERFORM");
+  for (const bad of ["/* never closed", "$n$ never closed", "'never closed", "E'never closed"]) expect(() => code(bad)).toThrow("unsupported function form");
+  expect(() => executableCode("CREATE FUNCTION sessions.f() RETURNS int LANGUAGE sql AS 'select 1';")).toThrow("no dollar-quoted body");
 });
 
 test("a delegating entry's checked body is itself classified or owner-checked", () => {
