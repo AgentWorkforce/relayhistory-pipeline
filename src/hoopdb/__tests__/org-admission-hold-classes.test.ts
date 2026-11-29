@@ -81,27 +81,32 @@ export function topLevelSql(sql: string): { mask: string; literals: Array<{ star
 }
 
 /**
- * The REAL top-level function definitions of one migration file, in order: CREATE [OR REPLACE] FUNCTION statements
- * found in the masked text only (a commented-out or quoted CREATE is not a definition), each with its exact signature
- * (balanced parentheses) and the dollar-quoted body it owns (the first top-level dollar literal after the signature,
- * before the statement's terminating ";"). A definition without such a body throws (unsupported form).
+ * The REAL top-level function definitions of one migration file, in order, FAIL-CLOSED: every top-level
+ * CREATE [OR REPLACE] FUNCTION occurrence in the masked text (any case, any whitespace or comment between the words;
+ * a commented-out or quoted CREATE is not top level) must be exactly the admitted form
+ * `CREATE FUNCTION sessions.<name>(` or `CREATE OR REPLACE FUNCTION sessions.<name>(` (uppercase, single spaces, no
+ * space before the parenthesis), or this throws rather than silently skipping a definition. The signature ends at its
+ * balanced ")"; the body is the dollar-quoted literal that starts immediately after the statement's single top-level
+ * AS keyword (not merely the first literal, e.g. a SET option value); no AS, more than one, or a non-dollar body throws.
+ * This is a conservative admitted-form check for these migrations, not a general SQL parser.
  */
 export function functionDefinitions(sql: string): Array<{ fn: string; sig: string; body: string }> {
   const { mask, literals } = topLevelSql(sql);
   const out: Array<{ fn: string; sig: string; body: string }> = [];
-  // A definition whose name is (partly) a quoted identifier would be invisible to the match below: refuse it.
-  for (const q of mask.matchAll(/(?:^|[\s;])CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+/gu)) {
-    const at = q.index! + q[0].length, name = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?/u.exec(sql.slice(at))?.[0] ?? "";
-    if (sql[at] === '"' || sql[at + name.length] === "." || sql[at + name.length] === '"') throw new Error("unsupported SQL form: quoted function name");
-  }
-  for (const m of mask.matchAll(/(?:^|[\s;])CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+(sessions\.[a-z_0-9]+)\(/gu)) {
-    const open = m.index! + m[0].length - 1;
+  for (const q of mask.matchAll(/(?<![A-Za-z0-9_])create\s+(?:or\s+replace\s+)?function(?![A-Za-z0-9_])/giu)) {
+    const at = q.index!;
+    const m = /^CREATE (?:OR REPLACE )?FUNCTION (sessions\.[a-z_][a-z0-9_]*)\(/u.exec(sql.slice(at));
+    if (!m || mask.slice(at, at + m[0].length) !== m[0]) throw new Error("unsupported SQL form: CREATE FUNCTION not in the admitted form");
+    const open = at + m[0].length - 1;
     let depth = 0, close = -1;
     for (let j = open; j < mask.length; j++) { if (mask[j] === "(") depth++; else if (mask[j] === ")" && --depth === 0) { close = j; break; } }
     if (close < 0) throw new Error("unsupported SQL form: unbalanced function signature");
-    const stmtEnd = mask.indexOf(";", close);
-    const body = literals.find((l) => l.start > close && (stmtEnd < 0 || l.start < stmtEnd));
-    if (!body) throw new Error("unsupported SQL form: function without a dollar-quoted body");
+    const stmtEnd = mask.indexOf(";", close), header = mask.slice(close + 1, stmtEnd < 0 ? mask.length : stmtEnd);
+    const as = [...header.matchAll(/(?<![A-Za-z0-9_])as(?![A-Za-z0-9_])/giu)];
+    if (as.length !== 1) throw new Error(`unsupported SQL form: function without exactly one top-level AS (${m[1]})`);
+    const after = close + 1 + as[0]!.index! + 2, start = after + /^\s*/u.exec(sql.slice(after))![0].length; // raw text: the literal itself is blank in the mask
+    const body = literals.find((l) => l.start === start);
+    if (!body) throw new Error(`unsupported SQL form: function without a dollar-quoted body after AS (${m[1]})`);
     out.push({ fn: m[1]!, sig: m[1]! + sql.slice(open, close + 1), body: sql.slice(body.start + body.tag.length, body.end - body.tag.length) });
   }
   return out;
@@ -162,8 +167,9 @@ function effectiveBodies(sources?: ReadonlyArray<readonly [string, string]>): Ma
   return latest;
 }
 /** Every function name whose real definition in any forward migration from 062320 on carried the marker text (a later unguarded body stays in scope). */
-const everMarked = new Set<string>(FORWARD().flatMap(([, sql]) => functionDefinitions(sql))
-  .filter((d) => /-- 062320 org admission hold$/mu.test(d.body)).map((d) => d.fn));
+let everMarkedCache: Set<string> | undefined;
+const everMarked = { has: (fn: string) => (everMarkedCache ??= new Set<string>(FORWARD().flatMap(([, sql]) => functionDefinitions(sql))
+  .filter((d) => /-- 062320 org admission hold$/mu.test(d.body)).map((d) => d.fn))).has(fn) };
 
 test("every runtime-granted function is classified, and nothing else", () => {
   const granted = Object.entries(ACL).filter(([, g]) => g.some((x) => RUNTIME.includes(x.split(":")[0]!))).map(([s]) => s).sort();
@@ -233,6 +239,8 @@ test("negative: dropping or misclassifying a later guard (Azure begin, replaced 
   });
   const MARK = "PERFORM sessions.ingest_org_admission_hold_check(p_org,'erasure'); -- 062320 org admission hold";
   const END_TAG = "END $runtime_begin$;";
+  /** Remove the nth begin's real guard and put the marked call into a SET option literal just before its AS. */
+  const setMeta = (nth: 0 | 1) => edit("SET search_path=pg_catalog,pg_temp AS $runtime_begin$", "SET search_path=pg_catalog,pg_temp SET application_name TO $auditmeta$\n" + MARK + "\n$auditmeta$ AS $runtime_begin$", nth, edit(MARK, "NULL;", nth));
   /** Remove the nth begin's real guard, then append `wrap(original definition)` at the end of 062550. */
   const appendCopy = (nth: 0 | 1, wrap: (definition: string) => string) => {
     const az = files.find(([f]) => f === AZ)![1];
@@ -275,9 +283,22 @@ test("negative: dropping or misclassifying a later guard (Azure begin, replaced 
     ["Azure begin call inside a digit-tag dollar literal", AZURE, edit(MARK, "RAISE NOTICE $proof1$\n" + MARK + "\n$proof1$;", 1)],
     ["generic begin call inside a double-quoted identifier", GENERIC, edit(MARK, 'PERFORM "\n' + MARK + '\n";', 0)],
     ["Azure begin call inside a double-quoted identifier", AZURE, edit(MARK, 'PERFORM "\n' + MARK + '\n";', 1)],
+    // Body binding: a guarded literal in a SET option before AS, with the real body unguarded, is not the body.
+    ["generic begin guard in a SET option literal, body unguarded", GENERIC, setMeta(0)],
+    ["Azure begin guard in a SET option literal, body unguarded", AZURE, setMeta(1)],
   ] as const) {
     const classes = effectiveByName(sources).get(fn);
     expect([label, classes?.every((c) => c === wantedEffective().get(fn))]).toEqual([label, false]);
+  }
+  // A later unguarded replacement in a non-admitted spelling (lowercase, or a space before the parenthesis) must not be
+  // silently ignored (which would keep the earlier guarded body effective): the audit refuses the whole input.
+  for (const [label, rewrite] of [
+    ["lowercase create", (d: string) => d.replace("CREATE OR REPLACE FUNCTION", "create or replace function")],
+    ["space before the parenthesis", (d: string) => d.replace("ingest_operator_runtime_begin(", "ingest_operator_runtime_begin (")],
+  ] as const) {
+    const sources = appendCopy(0, (d) => rewrite(d.replace(MARK, "NULL;"))).map(([f, sql]) => [f, f === AZ ? sql.replace("NULL;", MARK) : sql] as const);
+    expect([label, (() => { try { effectiveByName(sources); return "accepted"; } catch (e) { return (e as Error).message; } })()])
+      .toEqual([label, "unsupported SQL form: CREATE FUNCTION not in the admitted form"]);
   }
 });
 
@@ -306,7 +327,16 @@ test("lexer: only real top-level definitions count; comments, literals and non-p
   expect(code("x := $1; PERFORM f();")).toContain("PERFORM f();");
   for (const bad of ["/* never closed", "$n$ never closed", "'never closed", "E'never closed", '"never closed']) expect(() => code(bad)).toThrow("unsupported SQL form");
   for (const quoted of ['CREATE FUNCTION "sessions".f() RETURNS void LANGUAGE sql AS $q$ select 1 $q$;', 'CREATE FUNCTION sessions."f"() RETURNS void LANGUAGE sql AS $q$ select 1 $q$;'])
-    expect(() => functionDefinitions(quoted)).toThrow("quoted function name");
+    expect(() => functionDefinitions(quoted)).toThrow("not in the admitted form");
+  for (const odd of ["create function sessions.f() RETURNS void LANGUAGE sql AS $q$ select 1 $q$;", "CREATE FUNCTION sessions.f () RETURNS void LANGUAGE sql AS $q$ select 1 $q$;",
+    "CREATE  FUNCTION sessions.f() RETURNS void LANGUAGE sql AS $q$ select 1 $q$;", "CREATE OR\nREPLACE FUNCTION sessions.f() RETURNS void LANGUAGE sql AS $q$ select 1 $q$;",
+    "CREATE /* c */ FUNCTION sessions.f() RETURNS void LANGUAGE sql AS $q$ select 1 $q$;", "CREATE FUNCTION public.f() RETURNS void LANGUAGE sql AS $q$ select 1 $q$;"])
+    expect(() => functionDefinitions(odd)).toThrow("not in the admitted form");
+  // The body binds to the literal right after AS, not the first literal (a SET option value).
+  const meta = functionDefinitions("CREATE FUNCTION sessions.f() RETURNS void LANGUAGE plpgsql SET application_name TO $meta$x$meta$ AS $b$ BODY $b$;");
+  expect(meta.map((d) => d.body)).toEqual([" BODY "]);
+  for (const noAs of ["CREATE FUNCTION sessions.f() RETURNS void LANGUAGE plpgsql $b$ x $b$;", "CREATE FUNCTION sessions.f() RETURNS void AS $a$ x $a$ AS $b$ y $b$;"])
+    expect(() => functionDefinitions(noAs)).toThrow("exactly one top-level AS");
   expect(() => functionDefinitions("CREATE FUNCTION sessions.f() RETURNS int LANGUAGE sql AS 'select 1';")).toThrow("without a dollar-quoted body");
   expect(() => functionDefinitions("CREATE FUNCTION sessions.f(a int RETURNS int")).toThrow("unbalanced");
 });
