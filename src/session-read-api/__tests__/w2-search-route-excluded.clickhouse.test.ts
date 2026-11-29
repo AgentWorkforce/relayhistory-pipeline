@@ -43,11 +43,17 @@ suite("W2 option (c): the search route refuses an enrolled org during a stalled 
         return (...a: unknown[]) => { if (prop === "select" || prop === "command" || prop === "insert" || prop === "query") chCalls.push(String(prop)); return (v as (...x: unknown[]) => unknown).apply(t, a); };
       },
     }) as typeof ch;
+    // memoryLiveness keys are `${source}\u0000${sessionId}` with an actual NUL separator (support.ts keyOf).
+    const livenessFor = (session: string) => memoryLiveness({ createdAt: { [`codex\u0000${session}`]: Date.parse("2026-10-14T09:00:00Z") } }).liveness;
     const appFor = (orgId: string, ws: string, session: string) => createReadApi({
       verify: async () => ({ userId: "u-1", orgId, workspaceId: ws, scopes: ["rth:read"] }),
-      ch: counted, liveness: memoryLiveness({ createdAt: { [`codex\\u0000${session}`]: Date.parse("2026-10-14T09:00:00Z") } }).liveness, completeSinceMs: 0,
+      ch: counted, liveness: livenessFor(session), completeSinceMs: 0,
       orgSearchExclusion: exclusion,
     });
+    // Positive liveness: both fixture sessions have a LIVE pointer (W2 revocation does not tombstone), so neither the
+    // refusal nor the control's rows depend on a missing pointer.
+    expect([...(await livenessFor("ok").livePointerSessions("org-open", "ws-o", ["ok"]))]).toEqual(["ok"]);
+    expect([...(await livenessFor("rv").livePointerSessions("org-enrolled", "ws-e", ["rv"]))]).toEqual(["rv"]);
     const get = async (orgId: string, ws: string, session: string) => {
       const r = await appFor(orgId, ws, session).request(`/v1/events?workspace=${ws}&q=w2%20needle&limit=50`, { headers: { authorization: "Bearer t" } });
       return { status: r.status, body: (await r.json()) as Record<string, unknown> };
