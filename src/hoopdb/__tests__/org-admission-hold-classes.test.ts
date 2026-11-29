@@ -54,7 +54,8 @@ function effectiveHoldCalls(latest: Map<string, string>): Map<string, Array<{ or
  * `AS $tag$` and the matching closing `$tag$`) is code; inside it every block comment (PostgreSQL nesting), every
  * nested dollar-quoted literal ($x$...$x$ or $$...$$, e.g. RAISE NOTICE text) and every single-quoted string is
  * blanked, except a plain lowercase literal such as 'erasure' (the class argument), kept verbatim. -- line comments are
- * kept as text (the marker lives there; HOLD_CALL refuses a call after "--"). Newlines are always kept, so line
+ * kept as text (the marker lives there; HOLD_CALL refuses a call after "--"). Text before the body's opening tag and
+ * after its closing tag (including anything appended after END $tag$;) is blanked too. Newlines are always kept, so line
  * structure and the marker association survive. E'' escape strings (backslash escapes) are blanked like other strings.
  * An unterminated comment, string, escape string or literal, or a body without its own dollar tag, throws
  * (unsupported form: refuse rather than guess).
@@ -98,7 +99,8 @@ export function executableCode(chunk: string): string {
     }
     out += c; i++;
   }
-  return chunk.slice(0, from) + out + chunk.slice(to);
+  // Nothing outside the function's own body is code (header, closing tag and anything after it): blank it all.
+  return blank(chunk.slice(0, from)) + out + blank(chunk.slice(to));
 }
 /** The effective bodies themselves (latest definition per exact signature, migration order from 062320). */
 function effectiveBodies(sources?: ReadonlyArray<readonly [string, string]>): Map<string, string> {
@@ -177,13 +179,14 @@ test("negative: dropping or misclassifying a later guard (Azure begin, replaced 
   const files = readdirSync("supabase/migrations").filter((f) => f.endsWith(".sql") && f >= "20261105062320").sort()
     .map((f) => [f, readFileSync(`supabase/migrations/${f}`, "utf8")] as const);
   const AZ = "20261105062550_operator_azure_namespace.sql";
-  const edit = (from: string, to: string, nth: 0 | 1) => files.map(([f, sql]) => {
+  const edit = (from: string, to: string, nth: 0 | 1, base: ReadonlyArray<readonly [string, string]> = files) => base.map(([f, sql]) => {
     if (f !== AZ) return [f, sql] as const;
     let i = -1; for (let k = 0; k <= nth; k++) i = sql.indexOf(from, i + 1);
     expect(i).toBeGreaterThan(-1);
     return [f, sql.slice(0, i) + to + sql.slice(i + from.length)] as const;
   });
   const MARK = "PERFORM sessions.ingest_org_admission_hold_check(p_org,'erasure'); -- 062320 org admission hold";
+  const END_TAG = "END $runtime_begin$;";
   const GENERIC = "sessions.ingest_operator_runtime_begin", AZURE = "sessions.ingest_operator_runtime_begin_azure";
   // Unmutated: both carry exactly their class.
   for (const fn of [GENERIC, AZURE]) expect([fn, effectiveByName(files).get(fn)]).toEqual([fn, [wantedEffective().get(fn)!]]);
@@ -203,6 +206,10 @@ test("negative: dropping or misclassifying a later guard (Azure begin, replaced 
     ["generic begin call inside a dollar-quoted literal", GENERIC, edit(MARK, "RAISE NOTICE $prooftext$\n" + MARK + "\n$prooftext$;", 0)],
     ["Azure begin call inside a dollar-quoted literal", AZURE, edit(MARK, "RAISE NOTICE $prooftext$\n" + MARK + "\n$prooftext$;", 1)],
     ["Azure begin call inside an anonymous dollar-quoted literal", AZURE, edit(MARK, "RAISE NOTICE $$\n" + MARK + "\n$$;", 1)],
+    // The guard removed from the body and the call placed AFTER the body's closing tag: outside the function, not code.
+    ["generic begin guard moved after END $runtime_begin$", GENERIC, edit(END_TAG, END_TAG + "\n" + MARK, 0, edit(MARK, "NULL;", 0))],
+    ["Azure begin guard moved after END $runtime_begin$", AZURE, edit(END_TAG, END_TAG + "\n" + MARK, 1, edit(MARK, "NULL;", 1))],
+    ["Azure begin guard moved after END $runtime_begin$ in a block comment", AZURE, edit(END_TAG, END_TAG + "\n/* " + MARK + "\n*/", 1, edit(MARK, "NULL;", 1))],
   ] as const) {
     const classes = effectiveByName(sources).get(fn);
     expect([label, classes?.every((c) => c === wantedEffective().get(fn))]).toEqual([label, false]);
@@ -225,6 +232,9 @@ test("executableCode: comments, nested dollar literals and non-plain strings are
   expect(code("y := E'\\' PERFORM g()';")).not.toContain("PERFORM");
   for (const bad of ["/* never closed", "$n$ never closed", "'never closed", "E'never closed"]) expect(() => code(bad)).toThrow("unsupported function form");
   expect(() => executableCode("CREATE FUNCTION sessions.f() RETURNS int LANGUAGE sql AS 'select 1';")).toThrow("no dollar-quoted body");
+  // Outside the body is never code: header and anything after the closing tag are blanked, newlines kept.
+  const after = executableCode(fn("NULL;") + "\nPERFORM g(p_org,'erasure'); -- m\n");
+  expect([after.includes("PERFORM"), after.includes("CREATE FUNCTION"), after.split("\n").length]).toEqual([false, false, (fn("NULL;") + "\nPERFORM g(p_org,'erasure'); -- m\n").split("\n").length]);
 });
 
 test("a delegating entry's checked body is itself classified or owner-checked", () => {
