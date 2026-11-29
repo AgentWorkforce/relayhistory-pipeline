@@ -29,9 +29,19 @@ suite("W2 option (c): the search route refuses an enrolled org during a stalled 
     ]) await ch.insert("transcript_events", [r]);
     let lookups = 0;
     const exclusion = async (orgId: string) => { lookups += 1; return orgId === "org-enrolled"; };
+    // Every ClickHouse call the route makes is counted: the enrolled request must be refused with NONE (a query whose rows
+    // the route then filters would be a weaker claim; fence owner d46ef5329475).
+    const chCalls: string[] = [];
+    const counted = new Proxy(ch, {
+      get(t, prop) {
+        const v = (t as unknown as Record<PropertyKey, unknown>)[prop];
+        if (typeof v !== "function") return v;
+        return (...a: unknown[]) => { if (prop === "select" || prop === "command" || prop === "insert" || prop === "query") chCalls.push(String(prop)); return (v as (...x: unknown[]) => unknown).apply(t, a); };
+      },
+    }) as typeof ch;
     const appFor = (orgId: string, ws: string, session: string) => createReadApi({
       verify: async () => ({ userId: "u-1", orgId, workspaceId: ws, scopes: ["rth:read"] }),
-      ch, liveness: memoryLiveness({ createdAt: { [`codex\\u0000${session}`]: Date.parse("2026-10-14T09:00:00Z") } }).liveness, completeSinceMs: 0,
+      ch: counted, liveness: memoryLiveness({ createdAt: { [`codex\\u0000${session}`]: Date.parse("2026-10-14T09:00:00Z") } }).liveness, completeSinceMs: 0,
       orgSearchExclusion: exclusion,
     });
     const get = async (orgId: string, ws: string, session: string) => {
@@ -39,11 +49,13 @@ suite("W2 option (c): the search route refuses an enrolled org during a stalled 
       return { status: r.status, body: (await r.json()) as Record<string, unknown> };
     };
     const enrolled = await get("org-enrolled", "ws-e", "rv");
+    expect(chCalls).toEqual([]); // refused before any ClickHouse call
     console.log("W2-ROUTE excluded", JSON.stringify({ status: enrolled.status, code: (enrolled.body.error as { code?: string } | undefined)?.code }));
     expect(enrolled.status).toBe(409);
     expect(enrolled.body.events).toBeUndefined(); // zero content
     const open = await get("org-open", "ws-o", "ok");
     expect(open.status).toBe(200);
+    expect(chCalls.length).toBeGreaterThan(0); // the control does query the index
     expect(((open.body.events ?? []) as { eventId: string }[]).map((e) => e.eventId)).toEqual(["ok-1"]);
     expect(lookups).toBe(2);
     // The revoked row is still durable throughout: the refusal, not the cleanup, is what kept it unserved.
