@@ -509,8 +509,10 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     sql: "SELECT to_regclass('sessions.operator_user_erasures') IS NOT NULL AND EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.ingest_lock_fences(text,text,text)') AND NOT prosecdef AND prosrc LIKE '%operator_user_erasures%') AS applied",
   },
   "upstream:20261105059000_ingest_publication_gcs_provider.sql": {
+    // Prefix match: 062530 extends the same predicate to NOT IN('s3','gcs','azure'), which still contains 059000's gcs
+    // admission; bodies before 059000 never contain the prefix.
     evidence: "replacement: ingest_publication_prepare and ingest_publication_publish admit storage provider gcs",
-    sql: "SELECT EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.ingest_publication_prepare(jsonb)') AND prosecdef AND prosrc LIKE '%NOT IN(''s3'',''gcs'')%') AND EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.ingest_publication_publish(jsonb)') AND prosecdef AND prosrc LIKE '%NOT IN(''s3'',''gcs'')%') AS applied",
+    sql: "SELECT EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.ingest_publication_prepare(jsonb)') AND prosecdef AND prosrc LIKE '%NOT IN(''s3'',''gcs''%') AND EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.ingest_publication_publish(jsonb)') AND prosecdef AND prosrc LIKE '%NOT IN(''s3'',''gcs''%') AS applied",
   },
   "upstream:20261105062000_coordination_advisories.sql": {
     evidence: "function sessions.coordination_advisories_upsert_v1 and table sessions.coordination_advisories",
@@ -714,6 +716,10 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
   "upstream:20261105062350_buffered_search_feed_page_keyset.sql": {
     evidence: "replacement: buffered_search_feed_page's keyset is one row comparison, with plan_cache_mode=force_custom_plan",
     sql: "SELECT EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.buffered_search_feed_page(jsonb)') AND prosecdef AND prosrc LIKE '%coalesce(c.after_created_at,c.since-interval%' AND 'plan_cache_mode=force_custom_plan'=ANY(proconfig)) AS applied",
+  },
+  "upstream:20261105062530_ingest_publication_azure_provider.sql": {
+    evidence: "replacement: ingest_publication_prepare and ingest_publication_publish admit storage provider 'azure' (s3/gcs/azure; NULL and others refused)",
+    sql: "SELECT (SELECT count(*) FROM pg_proc WHERE oid IN (to_regprocedure('sessions.ingest_publication_prepare(jsonb)'),to_regprocedure('sessions.ingest_publication_publish(jsonb)')) AND prosecdef AND prosrc LIKE '%NOT IN(''s3'',''gcs'',''azure'')%')=2 AS applied",
   },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",

@@ -217,17 +217,17 @@ const GCS_TARGET: PublicationTarget = { bucket: BUCKET, region: REGION, keyRoot:
 const landed = async (orgId: string) =>
   (await owner("SELECT message FROM sessions.pipeline_jobs WHERE org_id=$1 AND message->>'stage'='object-landed' ORDER BY message->>'workKey'", [orgId])).rows.map((r) => r.message);
 
-test("the SQL still refuses a provider outside s3/gcs (22023) and a landed provider that differs from the prepared row", async () => {
+test("the SQL still refuses a provider outside s3/gcs/azure (22023) and a landed provider that differs from the prepared row", async () => {
   const accepted = await deliverBatch({ ledger: ledger(), target: { store, keyRoot: "96bulls" }, acceptanceMode: "buffered" }, TENANT_B,
     await batch([record({ record_id: "provider-b1", payload: { text: "gcs install", ts_ms: 1761955200000 } })], { batch_id: "batch-b", account_id: await deliveryAccount(TENANT_B) }));
   expect(accepted.outcome).toBe("accepted_buffered");
-  // The TypeScript guards admit only s3/gcs, so the pointer row is rewritten between the job and the real prepare.
-  for (const provider of ["azure", null]) {
+  // The TypeScript guards admit only s3/gcs/azure, so the pointer row is rewritten between the job and the real prepare.
+  for (const provider of ["r2", "fs", null]) {
     const refused = await publishTenantB({ images: (images) => images.map((i) => ({ ...i, pointerRow: { ...i.pointerRow, storage_provider: provider } })) });
     expect(refused).toMatchObject({ leg: "prepare", code: "22023", message: "publication: pointer metadata differs from admitted image" });
   }
-  // Real gcs prepare and register; the landed messages claim another provider (an allowed one, and one outside the set).
-  for (const provider of ["s3", "azure"]) {
+  // Real gcs prepare and register; the landed messages claim another provider (allowed ones, and one outside the set).
+  for (const provider of ["s3", "azure", "r2"]) {
     const refused = await publishTenantB({ messages: (messages) => messages.map((m: any) => ({ ...m, payload: { ...m.payload, provider } })) });
     expect(refused).toMatchObject({ leg: "publish", code: "22023", message: "publication: notification differs from current image" });
   }
@@ -270,4 +270,16 @@ test("operator UPDATE of a published row's storage_provider from s3 to gcs takes
   expect(ok.status).toBe(200);
   expect(gcsRequests).toContain(`GET /${BUCKET}/${after.manifest_key}`);
   expect((await turns(S3_READ_ENV, TENANT)).status).toBe(501);
+});
+
+test("062530: the real prepare and publish admit 'azure' when the prepared pointer row and the landed message agree", async () => {
+  const accepted = await deliverBatch({ ledger: ledger(), target: { store, keyRoot: "96bulls" }, acceptanceMode: "buffered" }, TENANT_B,
+    await batch([record({ record_id: "provider-az1", payload: { text: "azure install", ts_ms: 1761955200000 } })], { batch_id: "batch-az", account_id: await deliveryAccount(TENANT_B) }));
+  expect(accepted.outcome).toBe("accepted_buffered");
+  const azure = { images: (images: PublicationImageSpec[]) => images.map((i) => ({ ...i, pointerRow: { ...i.pointerRow, storage_provider: "azure" } })),
+    messages: (messages: unknown[]) => messages.map((m: any) => ({ ...m, payload: { ...m.payload, provider: "azure" } })) };
+  expect(await publishTenantB(azure)).toBeNull();
+  const pointers = await pointersOf(TENANT_B.orgId);
+  expect(pointers.map((p: { storage_provider: string }) => p.storage_provider)).toContain("azure");
+  expect((await landed(TENANT_B.orgId)).map((m) => m.payload.provider)).toContain("azure");
 });

@@ -58,7 +58,7 @@ export function publicationRpcCaller(db:SemanticBoundedSql,generation:string,opt
 }
 
 export function publicationRpc(db:SemanticBoundedSql,target:PublicationTarget,options:{now?:()=>number;queryTimeoutMs?:number}={}):PublicationRpc{
- if(!HEX.test(target.generation)||(target.provider!=="s3"&&target.provider!=="gcs")||!target.bucket||!target.region||!target.keyRoot)throw bad();
+ if(!HEX.test(target.generation)||(target.provider!=="s3"&&target.provider!=="gcs"&&target.provider!=="azure")||!target.bucket||!target.region||!target.keyRoot)throw bad();
  const call=publicationRpcCaller(db,target.generation,options);
  const attempt=(t:PublicationTicket)=>{if(t.schemaGeneration!==target.generation)throw bad();return {attemptToken:t.attemptToken,leaseToken:t.leaseToken};};
  return {
