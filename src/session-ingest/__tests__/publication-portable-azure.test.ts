@@ -1,8 +1,6 @@
 /** Synthetic native Blob wire tests; no network, cloud or live database. */
-import { expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { expect, test, spyOn } from "bun:test";
+import * as fs from "node:fs";
 import { createHash } from "node:crypto";
 import { objectKey, rawChunkKey, uploadGenerationPrefix } from "../../../packages/object-store/src/index.ts";
 import { portablePublicationConfig, portablePublicationSecrets, portablePublicationStore, runPortablePublicationRuntime } from "../publication-portable.ts";
@@ -17,10 +15,15 @@ const KEY = String(rawChunkKey({ prefix: PREFIX, workspaceId: "fx-ws", machineId
 const code = (fn: () => unknown) => { try { fn(); return "none"; } catch (e) { return (e as { code?: string }).code; } };
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 
-async function fixture(run: (f: { fake: FakeAzureBlob; env: NodeJS.ProcessEnv; keyFile: string }) => Promise<void>, options: FakeAzureOptions = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "publication-azure-fixture-"));
-  const fake = new FakeAzureBlob(options), keyFile = join(dir, "synthetic-key");
-  writeFileSync(keyFile, fake.accountKey + "\n", { mode: 0o600 });
+async function fixture(run: (f: { fake: FakeAzureBlob; env: NodeJS.ProcessEnv; keyFile: string; setKey: (value: string) => void }) => Promise<void>, options: FakeAzureOptions = {}) {
+  const fake = new FakeAzureBlob(options), keyFile = "/run/secrets/portable-azure-fixture/account-key";
+  // Only the mounted Secret boundary is virtual: no credential-like fixture reaches disk.
+  let contents = fake.accountKey + "\n";
+  const realStat = fs.statSync, realRead = fs.readFileSync;
+  const statSpy = spyOn(fs, "statSync").mockImplementation(((path: unknown, opts?: unknown) =>
+    path === keyFile ? ({ isFile: () => true, size: Buffer.byteLength(contents) } as fs.Stats) : (realStat as (p: unknown, o?: unknown) => fs.Stats)(path, opts)) as typeof fs.statSync);
+  const readSpy = spyOn(fs, "readFileSync").mockImplementation(((path: unknown, opts?: unknown) =>
+    path === keyFile ? contents : (realRead as (p: unknown, o?: unknown) => string | Buffer)(path, opts)) as typeof fs.readFileSync);
   const env: NodeJS.ProcessEnv = {
     INGEST_PUBLICATION_TARGET: "portable", INGEST_PUBLISH_EXPECT_GENERATION: "a".repeat(64),
     INGEST_PUBLISH_DATABASE_URL: "postgresql://bulls96_session_ingest:fixture-only@pg.example.test:5432/sessions",
@@ -30,7 +33,8 @@ async function fixture(run: (f: { fake: FakeAzureBlob; env: NodeJS.ProcessEnv; k
     INGEST_PUBLISH_AZURE_ACCOUNT: fake.account, INGEST_PUBLISH_AZURE_CONTAINER: fake.container,
     INGEST_PUBLISH_AZURE_ENDPOINT: FAKE_ENDPOINT, INGEST_PUBLISH_AZURE_ACCOUNT_KEY_FILE: keyFile,
   };
-  try { await run({ fake, env, keyFile }); } finally { rmSync(dir, { recursive: true, force: true }); }
+  try { await run({ fake, env, keyFile, setKey: value => { contents = value; } }); }
+  finally { readSpy.mockRestore(); statSpy.mockRestore(); }
 }
 
 test("Azure config uses the shared parser, exact writer target and file-only key; no S3 secret required", async () => fixture(async ({ fake, env }) => {
@@ -59,8 +63,8 @@ test("Azure config refuses mixed families, mismatched writer, malformed settings
   expect(code(() => portablePublicationConfig({ ...env, INGEST_PUBLISH_AZURE_ACCOUNT_KEY_FILE: "relative" }))).toBe("publication_azure_account_key_invalid");
 }));
 
-test("shared key errors are coded and no plaintext or path is echoed", async () => fixture(async ({ env, keyFile }) => {
-  writeFileSync(keyFile, "not-a-valid-fixture-key");
+test("shared key errors are coded and no plaintext or path is echoed", async () => fixture(async ({ env, keyFile, setKey }) => {
+  setKey("not-a-valid-fixture-key");
   expect(code(() => portablePublicationSecrets(portablePublicationConfig(env), env))).toBe("publication_azure_account_key_invalid");
   const missing = { ...env, INGEST_PUBLISH_AZURE_ACCOUNT_KEY_FILE: keyFile + "-missing" };
   expect(code(() => portablePublicationSecrets(portablePublicationConfig(missing), missing))).toBe("publication_azure_account_key_unreadable");
