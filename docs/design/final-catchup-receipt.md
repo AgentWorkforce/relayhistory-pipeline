@@ -51,7 +51,7 @@ fields:
   sealedEvidence,                              // the epoch's 'sealed' event evidence_sha256, READ from SQL
   binding: { fenceAt, fullRun, fullStartedMs, fullEvidenceSha256 },   // READ from the 062340 bindings row (F3)
   lease: { holder, token, registeredAtMs },    // the drain lease, registered in SQL (§4.2)
-  inventory: { stages, stagesSha256, unacknowledged, unacknowledgedSha256 },   // §2
+  inventory: { completionSha256, stages, stagesSha256, unacknowledged, unacknowledgedSha256 },   // §2 and §2.1
   effects: { committed, settledRefused, pending: 0, effectsSha256 },          // §3
   drainSummary: { drained, settled, pre_reset, unmarked: 0, failed: 0 },
   coverage: { consumers: [...], readers: [...] } }                            // §5
@@ -128,6 +128,26 @@ Each failure REFUSES:
   - an acknowledged stage whose object is missing or has a different sha;
   - any acknowledged stage that is unmarked or failed in the final run;
   - any verifyDrainMaterialization failure.
+
+### 2.1 The inventory digests (tool owner aff2b0f0c1de, adopted with two additions)
+
+All digests are sha256 over the UTF-8 bytes of canonical JSON (sorted keys, no whitespace). An empty set hashes `[]`.
+
+- `completionSha256`: the sha256 of the org's accepted-stage completion object, exactly the bytes read. It binds the
+  export the inventory came from.
+- `stagesSha256`: over the ARRAY of acknowledged stages, sorted ascending by `stageKey`. `stages` is that array's
+  length. Each entry is
+  `{ stageKey, sidecarSha256, objectSha256, disposition, markerSha256 }`, where:
+  - `stageKey` is the stage's object key relative to the org's prefix;
+  - `sidecarSha256` is the sha256 of the exact `.accepted.json` sidecar bytes (what SQL acknowledged);
+  - `objectSha256` is the object sha the sidecar names, confirmed against S3 (what S3 holds);
+  - `disposition` is `drained`, `settled` or `pre_reset`;
+  - `markerSha256` is the sha256 of the stage's terminal marker bytes. It binds the disposition to the marker that
+    records it.
+- `unacknowledgedSha256`: the same encoding over the unacknowledged staged objects, sorted by `stageKey`. Each entry is
+  `{ stageKey, objectSha256 }`. `unacknowledged` is its length.
+- The tool recomputes every digest from what it read under the lease, and refuses on any mismatch with the receipt.
+  A swapped sidecar, object or marker changes the digest.
 
 ## 3. Reader-visible effects before the release
 
