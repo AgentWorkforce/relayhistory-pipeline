@@ -262,3 +262,49 @@ test("an install retry after the epoch advanced (sealed, marker_attempted) repor
   expect(retry.complete).toBe(false);
   expect((await x.status(A)).hold.state).toBe("sealed"); // nothing changed
 });
+
+test("an install retry after a lost receipt, then refused (a seed capture landed), still reports the LIVE hold, never 'no hold' (sessions-backlog-integration MAJOR 1)", async () => {
+  const x = await fixture();
+  const approved = [{ orgHash: H(A), epochHash: null }];
+  const i1 = await x.run("install", { orgs: [A], dryRun: DRY, approved });
+  expect(by(i1)[H(A)]).toMatchObject({ verdict: "installed", hold: "held" });
+  const live = (await x.status(A)).hold;
+  // The first install committed; its receipt is lost. Then a capture lands (gap C), so the retry refuses.
+  const gen = (await x.one("SELECT generation FROM sessions.__96bulls_role_validation LIMIT 1")).generation;
+  await x.f.db.query(`INSERT INTO sessions.ingest_seed_captures(org_id,workspace_id,source,session_id,generation,source_epoch,fingerprint,state)
+    VALUES($1,'ws','claude','s1',$2,0,$3,'{}'::jsonb)`, [A, gen, "a".repeat(64)]);
+  const i2 = await x.run("install", { orgs: [A], dryRun: DRY, approved });
+  expect(by(i2)[H(A)]).toMatchObject({ verdict: "refused", refused: "hold_seed_capture_active", hold: "held", epoch_hash: epochHash(live.epoch) });
+  expect((await x.status(A)).hold).toMatchObject({ epoch: live.epoch, state: "held" }); // the first hold is still live
+  // A first install that refuses (nothing was live) still reports no hold.
+  await x.f.db.query(`INSERT INTO sessions.ingest_seed_captures(org_id,workspace_id,source,session_id,generation,source_epoch,fingerprint,state)
+    VALUES($1,'ws','claude','s2',$2,0,$3,'{}'::jsonb)`, [B, gen, "b".repeat(64)]);
+  const iB = await x.run("install", { orgs: [B], dryRun: DRY, approved: [{ orgHash: H(B), epochHash: null }] });
+  expect(by(iB)[H(B)]).toMatchObject({ verdict: "refused", refused: "hold_seed_capture_active", hold: "not_read", epoch_hash: null });
+  expect((await x.status(B)).hold).toBeNull();
+});
+
+test("a stale dry across release and reinstall: a seal or rollback approved for the OLD epoch refuses hold_epoch_changed; the NEW epoch stays intact (sessions-backlog-integration MAJOR 2)", async () => {
+  const x = await fixture();
+  // Epoch 1: installed, then a dry records it (the approval a later execute binds), then it is rolled back.
+  await x.run("install", { orgs: [A], dryRun: DRY, approved: [{ orgHash: H(A), epochHash: null }] });
+  const oldDry = by(await x.run("dry", { orgs: [A] }))[H(A)];
+  expect(oldDry).toMatchObject({ hold: "held" });
+  const e1 = oldDry.epoch_hash as string;
+  expect(by(await x.run("rollback", { orgs: [A], dryRun: "804", approved: [{ orgHash: H(A), epochHash: e1 }], evidence: ROLLBACK_EVIDENCE }))[H(A)].verdict).toBe("rolled_back");
+  // Epoch 2: a NEW install (another dry, so another request id).
+  await x.run("install", { orgs: [A], dryRun: "811", approved: [{ orgHash: H(A), epochHash: null }] });
+  const live2 = (await x.status(A)).hold;
+  expect(live2.state).toBe("held");
+  expect(epochHash(live2.epoch)).not.toBe(e1);
+  const events2 = async () => (await x.one("SELECT count(*)::int n FROM sessions.ingest_org_admission_hold_events WHERE epoch=$1::uuid", [live2.epoch])).n;
+  expect(await events2()).toBe(1);
+  // The stale dry's approval (epoch 1) for a seal and for a rollback: both refuse, before any write.
+  const seal = await x.run("seal", { orgs: [A], dryRun: "803", approved: [{ orgHash: H(A), epochHash: e1 }], full: { run: "802", startedMs: Date.now(), evidence: FULL_EVIDENCE } });
+  expect(by(seal)[H(A)]).toMatchObject({ verdict: "refused", refused: "hold_epoch_changed" });
+  const rb = await x.run("rollback", { orgs: [A], dryRun: "805", approved: [{ orgHash: H(A), epochHash: e1 }], evidence: ROLLBACK_EVIDENCE });
+  expect(by(rb)[H(A)]).toMatchObject({ verdict: "refused", refused: "hold_epoch_changed" });
+  // Without the epoch guard the stale rollback would release epoch 2: it is untouched (held, not sealed or released, one event).
+  expect((await x.status(A)).hold).toMatchObject({ epoch: live2.epoch, state: "held", sealed_at: null, released_at: null });
+  expect(await events2()).toBe(1);
+});

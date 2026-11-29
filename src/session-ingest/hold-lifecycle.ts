@@ -201,6 +201,10 @@ export async function holdRun(d: HoldRunDeps) {
       fanout: "not_read", verdict: "refused", refused: null };
     const fanoutState = async (q: Q) => (d.fanoutProof !== undefined && (await d.fanoutProof(org, q)) === true ? "proven" : "unproven") as HoldOrgResult["fanout"];
     const stop = (code: string) => { r.refused = code; r.verdict = "refused"; return r; };
+    // install: the live hold read under the key BEFORE _install (sessions-backlog-integration MAJOR 1). A refusal
+    // after _install rolls back only what THIS transaction created; a hold already live (a lost-receipt retry of
+    // the same request) stays live, so the receipt keeps reporting it.
+    let liveBeforeInstall: string | null = null;
     if (execute && !approved.has(r.org_hash)) { r.verdict = "not_in_wave"; r.refused = "not_in_wave"; return r; }
     return d.withSession(async (s) => {
       if (d.step === "dry") {
@@ -227,9 +231,11 @@ export async function holdRun(d: HoldRunDeps) {
       }
       try {
         return await s.tx(async (q) => {
-          const live = parseLiveHold(await statusRows(q, org));
+          const rows = await statusRows(q, org);
+          const live = parseLiveHold(rows);
           r.hold = stateOf(live);
           if (d.step === "install") {
+            liveBeforeInstall = live.hold ? live.hold.epoch : null;
             // Fan-out quiescence first: unproven refuses before _install (nothing is written).
             r.fanout = await fanoutState(q);
             if (r.fanout !== "proven") refuse("hold_fanout_unproven");
@@ -278,8 +284,12 @@ export async function holdRun(d: HoldRunDeps) {
         });
       } catch (error) {
         r.verdict = "refused";
-        // An install that rolled back left no hold of its own; an advanced one keeps what it found.
-        if (d.step === "install" && holdSqlCode(error, "install") !== "hold_epoch_advanced") { r.epoch_hash = null; r.hold = "not_read"; }
+        // An install that rolled back left no hold of its own; an advanced one keeps what it found. A hold that was
+        // already live before _install (a lost-receipt retry) is still live: report it, never "no hold".
+        if (d.step === "install" && holdSqlCode(error, "install") !== "hold_epoch_advanced") {
+          if (liveBeforeInstall === null) { r.epoch_hash = null; r.hold = "not_read"; }
+          else { r.epoch_hash = epochHash(liveBeforeInstall); }
+        }
         return stop(holdSqlCode(error, d.step === "install" ? "install" : d.step === "seal" ? "seal" : "release"));
       }
     });
