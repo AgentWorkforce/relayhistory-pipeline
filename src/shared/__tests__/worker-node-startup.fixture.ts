@@ -1,0 +1,29 @@
+/** Isolated child-process integration fixture. No real DB, storage, account or credential. */
+import {mock} from 'bun:test';
+import assert from 'node:assert/strict';
+import {createServer} from 'node:http';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+const service=process.argv[2];assert.ok(['bob-costas','referee','hoopdb'].includes(service!));
+const dir=mkdtempSync(join(tmpdir(),'wnl-')),socket=join(dir,'l.sock');let leases=0,blobReads=0,healthVerified=false,closed=false,listRequests=0;const stages=new Set<string>(),signatures=new Set<string>();
+const leaseServer=createServer((req,res)=>{assert.equal(req.url,'/lease');leases++;const se=new Date(Date.now()+(leases===1?240000:3600000)).toISOString();res.writeHead(200,{'cache-control':'no-store'}).end(JSON.stringify({sas:`sv=2024-11-04&sr=c&sp=rl&se=${encodeURIComponent(se)}&sig=c3ludGhldGlj${leases}`,expiresAt:se}));});await new Promise<void>(r=>leaseServer.listen(socket,r));
+const portServer=createServer();await new Promise<void>(r=>portServer.listen(0,'127.0.0.1',r));const port=(portServer.address() as {port:number}).port;await new Promise<void>(r=>portServer.close(()=>r()));
+Object.assign(process.env,{LOCKER_PROVIDER:'azure',LOCKER_BUCKET:'sessions',LOCKER_AZURE_ACCOUNT:'fixtureaccount',LOCKER_AZURE_AUTH:'sas-socket',LOCKER_AZURE_SAS_SOCKET:socket,PIPELINE_KEY_PREFIX:'96bulls',PIPELINE_ORG_FROM_PREFIX:'true',WORKER_HEALTH_PORT:String(port),WORKER_IDLE_MS:'1',SUMMARY_MASTER_KEYS:'k1:'+'a'.repeat(64),SCRUB_ENGINE:'ts',BOB_COSTAS_MODEL:'extractive',RECONCILE_EVERY_MINUTES:'1',OTEL_SDK_DISABLED:'true'});
+for(const k of ['LOCKER_AZURE_ACCOUNT_KEY','LOCKER_ACCESS_KEY_ID','LOCKER_SECRET_ACCESS_KEY','SUMMARY_MASTER_KEYS_FILE','MANIFEST_READINESS_KEY','SESSION_BRIEF_ENABLED'])delete process.env[k];
+const realFetch=globalThis.fetch;globalThis.fetch=(async(input,init)=>{const u=new URL(String(input));if(u.hostname==='127.0.0.1')return realFetch(input,init);assert.equal(u.origin,'https://fixtureaccount.blob.core.windows.net');assert.equal(new Headers(init?.headers).get('authorization'),null);assert.match(u.searchParams.get('sig')??'',/^c3ludGhldGlj[12]$/);signatures.add(u.searchParams.get('sig')!);blobReads++;if(u.searchParams.get('comp')==='list'){listRequests++;return new Response('<EnumerationResults><Blobs></Blobs><NextMarker></NextMarker></EnumerationResults>',{status:200});}return new Response(null,{status:404});}) as typeof fetch;
+const originalDb=await import('../db.ts');const db={query:async()=>({rows:[]}),pool:{connect:async()=>({query:async()=>({rows:[]}),release(){}})},async end(){closed=true;assert.equal(healthVerified,true);assert.ok(blobReads>=2);if(service==='hoopdb')assert.ok(listRequests>=1,'actual reconcile uses Node SAS store');assert.equal(leases,2);assert.deepEqual([...signatures].sort(),['c3ludGhldGlj1','c3ludGhldGlj2']);assert.deepEqual([...stages].sort(),service==='bob-costas'?['summary-long','summary-short']:service==='referee'?['status-classify']:['backfill-activation','object-landed','session-indexed']);await new Promise<void>(r=>leaseServer.close(()=>r()));rmSync(dir,{recursive:true,force:true});console.log(JSON.stringify({schema:'synthetic-node-stage-startup/v1',service,stages:[...stages].sort(),healthReady:true,nativeBlobRequests:blobReads,leaseFetches:leases,rotatedSasUsed:true,unclaimedStagesAbsent:true,realCredentials:false,cloudCalls:0}));}};
+mock.module('../db.ts',()=>({...originalDb,openHoopDb:()=>db,waitForHoopDb:async()=>{},waitForSchema:async()=>{},schemaVerdict:async()=>({ok:true})}));
+const migration=await import('../../hoopdb/migrate.ts');mock.module('../../hoopdb/migrate.ts',()=>({...migration,expectedSchema:async()=>({names:[],generation:'a'.repeat(64)})}));
+const queues=await import('@rhc/lib/pipeline/queue.ts');
+let shutdownScheduled=false;mock.module('@rhc/lib/pipeline/queue.ts',()=>({...queues,postgresStageConsumer(opts:any){
+ assert.deepEqual(Object.keys(opts.deps.handlers).sort(),service==='bob-costas'?['summary-long','summary-short']:service==='referee'?['status-classify']:['backfill-activation','object-landed','session-indexed']);
+ let first=true;return {source:{async claim(){if(first){first=false;const ready=await realFetch(`http://127.0.0.1:${port}/readyz`);assert.equal(ready.status,200);healthVerified=true;const key='96bulls/org/v1/ws=w/m=m/h=claude/d=2026/11/29/s=s/manifest.json';const pointer={traceId:'01a188e1-ef86-7b16-938a-e91b6b78643b',workspaceId:'w',machineId:'m',harness:'claude',sessionId:'s',manifestKey:key};const message={v:1,stage:opts.stage,ctx:{traceId:pointer.traceId,orgId:'org',workspaceId:'w'},workKey:key+'@',payload:opts.stage==='object-landed'?{key,kind:'manifest',provider:'azure',bucket:'sessions'}:opts.stage==='backfill-activation'?{manifestKey:key,grantId:'synthetic',planDigest:'a'.repeat(64),attempt:0}:pointer};const recorder={record:async()=>{},log:{info(){},warn(){}}};
+ if(opts.stage==='backfill-activation'){// Its existing bounded readiness guard remains active and requeues while no manifest-readiness key is configured.
+  await opts.deps.handlers[opts.stage](message,recorder,1);
+ }else for(let n=0;n<2;n++)await opts.deps.handlers[opts.stage](message,recorder,1);
+ stages.add(opts.stage);
+ const expected=service==='bob-costas'?2:service==='referee'?1:3;if(stages.size===expected&&!shutdownScheduled){shutdownScheduled=true;setTimeout(()=>process.emit('SIGTERM'),1);}}
+ return [];},async start(x:unknown){return x;},async settle(){}},work:{schedules:[],async handle(){return new Map();}},result:()=>({claimed:0,acked:0,retried:0,exhausted:0})};}}));
+const timeout=setTimeout(()=>{console.error('SYNTHETIC_STARTUP_TIMEOUT');process.exit(2);},7000);timeout.unref();process.on('exit',code=>{if(code===0&&!closed)throw Error('startup fixture not drained');});
+await import(service==='hoopdb'?'../../hoopdb/indexer.ts':`../../${service}/main.ts`);

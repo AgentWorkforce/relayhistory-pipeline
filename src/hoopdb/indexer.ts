@@ -9,8 +9,10 @@ import {
   prefixAllowed,
   reconcileManifests,
   type Bindings,
+  objectLandedHandler,
+  sessionIndexedHandler,
 } from "../shared/vendor.ts";
-import { vendorBindings, integer } from "../shared/env.ts";
+import { integer } from "../shared/env.ts";
 import { enrichMessage } from "../shared/enrich.ts";
 import { log } from "../shared/log.ts";
 import { indexerReconcileRoot } from "./reconcile-root.ts";
@@ -30,15 +32,21 @@ import {
 import { withSpan } from "../shared/telemetry.ts";
 import { lockerManifestReader, lockerStore } from "../shared/locker.ts";
 
-const env = vendorBindings() as unknown as Bindings;
 let lastReconcileMinute = -1;
 
 await runWorker({
+  nodeLocker: "custom-stages",
   service: "hoopdb-indexer",
   stages: ["object-landed", "session-indexed", "backfill-activation"],
   attests: ["session-index", "hoopdb"],
-  impl: (db, current) => ({
-    index: hoopDbSessionIndex({
+  handlers: (db, current, ports) => ({
+    // These are explicit handlers, not rawStoreFromEnv defaults. All manifest IO in the index uses the Node reader.
+    "object-landed": objectLandedHandler({
+      senders: { send: (stage, message) => ports.queue.send({ ...message, stage }) },
+      quarantine: (message, at) => ports.deadLetters.quarantine(message, at),
+      transformEnabled: false,
+    }),
+    "session-indexed": sessionIndexedHandler(hoopDbSessionIndex({
       db,
       reader: lockerManifestReader(),
       queue: postgresPipelineQueue(db),
@@ -46,10 +54,7 @@ await runWorker({
       publication:{schemaGeneration:publicationSchema.generation,enqueueSearchWake:process.env.PIPELINE_MANAGED_SEARCH_WAKE_ENABLED==="true",transact:work=>inTransaction(db,async tx=>{
         await tx.query("SET LOCAL statement_timeout='5s';SET LOCAL lock_timeout='1s'");return work(tx);
       })},
-    }),
-  }),
-  handlers: (db, current) => ({
-    // object-landed comes from pipelineQueueDeps; session-indexed from impl.index.
+    })),
     "backfill-activation": backfillActivationHandler({
       missing: () =>
         missingReaders({
@@ -62,7 +67,8 @@ await runWorker({
       limits: backfillActivationLimits(process.env),
     }),
   }),
-  tick: async (db, now) => {
+  tick: async (db, now, bindings) => {
+    const env = bindings as unknown as Bindings;
     const every = integer("RECONCILE_EVERY_MINUTES", 5);
     const minute = Math.floor(now.getTime() / 60_000);
     if (minute === lastReconcileMinute || minute % every !== 0) return;
