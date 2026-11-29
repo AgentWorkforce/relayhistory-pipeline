@@ -1,6 +1,6 @@
 # Canonical fan-out proof for the org admission hold (gap B)
 
-Status: design checkpoint 1, records only. Owner: sessions-authority-evidence (062320 author), accepted under T97.
+Status: design checkpoint 2, records only (checkpoint 1 at 2f2bc343; HOLD 3c524842f901 answered in section 8). Owner: sessions-authority-evidence (062320 author), accepted under T97.
 Branch `review/fanout-proof-design`. No migration slot is assigned; layered-sessions-pipeline assigns it after
 review. Nothing here is applied, granted or executed. The live install stays refused (`hold_fanout_unproven`).
 
@@ -209,3 +209,79 @@ S3 object's retention is infra's, and the proof never reads it.
    pending batch's old-token messages are fenced earlier.
 3. The owner of the historical evidence (4.6 b).
 4. The slot number, and whether the runtime change lands in the same review round as the slot.
+
+## 8. Checkpoint 2: external writers that outlive their authorization (HOLD 3c524842f901)
+
+The lease of 4.2 isn't a fence on S3.
+
+**The failure.** Worker A passes C2 (lease L1), then pauses before its C3 PUT. L1 expires. Worker B renews (L2) and
+completes C4. The install sees the completion and commits. A then resumes, and its PUT, authorized before the
+install, lands while the org is held.
+
+Two things make this worse than a duplicate:
+
+- If an erase or a supersession happened between A's C2 and B's C2, B fenced sessions that A didn't. So A's late
+  PUT can write content that was erased.
+- A SQL check at C4 comes after the write, so it can't help.
+
+The same holds for duplicate deliveries running concurrently, and for any consumer authorized before a
+supersession or an erase.
+
+**Conclusion.** No SQL-side protocol can fence a writer whose S3 authorization predates the fence: S3 never
+consults SQL. There are only two sound options.
+
+### 8.1 Option F (fence at S3): authorization that expires at S3
+
+C2 mints the unit's S3 write authorization: presigned PUT URLs, or short-lived scoped credentials, for exactly the
+unit's object keys, with an expiry enforced by the object store at request time, equal to `lease_until`. The
+worker holds no standing write credential for canonical keys.
+
+Then:
+
+- A late PUT after `lease_until` is refused BY S3, whatever A's process does.
+- A takeover lease (B) can start only after `lease_until + skew`. Skew covers the object store's clock tolerance
+  and is a reviewed constant.
+- The install proof (4.5) treats a unit as quiescent only if it's completed or terminal AND no lease of it ends
+  later than `now - skew`.
+
+Supersession and erase do the same: they write the terminal row, and every authorization already issued for the
+affected units expires by its own `lease_until`. The install refuses until then.
+
+This needs runtime and infra changes: workers must give up bucket-wide write credentials for canonical keys, and
+the R2/S3 presign path must be in place. Owner: infra plus the consumer owner. It's out of this repo's scope as
+code. It would be the only way to admit an org with live canonical fan-out.
+
+### 8.2 Option R (refuse): no fan-out possible, proven structurally
+
+Without option F, the install is admitted only when the org can't have an outstanding canonical external writer.
+That needs both:
+
+- **(R1) No canonical staging can start.** All of these are required:
+  - `ingest_commit_batch` refuses a canonical commit with `records = []` and a non-empty `sessions` list (the staged
+    shape) unless the batch has a registered obligation. So an old-version producer can't commit unregistered
+    staged work; its batch stays pending, which refuses the install.
+  - `ingest_fanout_fence` requires a registered unit. Its signature changes, so an old-version consumer's call fails
+    before C3.
+  - A version floor in the producer and consumer deploys, recorded in the release, so no mixed-version producer
+    stages.
+- **(R2) No legacy queued work can still write.** Any message that passed C2 before the slot applied is an
+  unregistered external writer that SQL can't see. So coverage (a) of 4.6 becomes this: the org has no
+  `ingest_batches` row (pending, committed, or deleted by erase) whose claim ever passed C2 before the slot.
+
+  SQL can't show that for deleted rows, so in practice it's: no canonical batch for the org before coverage start,
+  plus no user erase of a canonical batch before it, plus the external retention evidence of 4.6 (b). Otherwise
+  refuse.
+
+  An abandoned or deleted batch's queued messages are only harmless once they can't pass C2. After the slot, they
+  fail C2 for lack of a unit. Before the slot, they're exactly the R2 risk.
+
+### 8.3 Recommendation for wave 1
+
+Option R, and keep the install refused for any org that can't meet R2. Canonical staging runs only on the
+non-buffered path, and only for over-wide batches. So for an org whose acceptance has been buffered for its whole
+history, R2 can be met. That takes reviewed evidence, from outside this repo, that its acceptance was buffered,
+plus zero canonical `ingest_batches` rows.
+
+Option F is the general solution, and a separate infra project.
+
+Until either is reviewed, `hold_fanout_unproven` stays the install's answer.
