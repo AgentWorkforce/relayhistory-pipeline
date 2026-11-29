@@ -14,61 +14,144 @@ org, as it does today.
 
 ## What is added (062560 objects only)
 
-1. `sessions.cutover_erasure_scopes`. It holds one row per recorder **event per org**, the same multiplicity as 062340's
-   history rows. Its columns:
-   - `erased_org, source, op, xid` (default `pg_current_xact_id()`);
-   - `scope_kind` (`session`, `user` or `org`);
-   - `workspace_id, user_id, origin_id, source_kind, session_id, session_id2`, which are NULL where the source has no such
-     column.
+1. `sessions.cutover_erasure_scopes` (insert-only, the 062340 guard pattern). Each row binds to EXACTLY ONE 062340
+   history row:
+   - `row_id uuid PRIMARY KEY` is the history row's own `row_id`. The PRIMARY KEY means one scope per history row,
+     never two.
+   - `scope_kind` is `session`, `user` or `org`.
+   - The scope columns are `workspace_id, user_id, origin_id, source_kind, session_id, session_id2`, NULL where the
+     source has no such column.
+2. A companion trigger `cutover_erasure_scope_record` on each of the 15 sources. It has its own name and never reuses
+   062340's (062340 owner 883ae0fe15e8 (a)).
+   - It is a `CONSTRAINT TRIGGER ... AFTER INSERT OR UPDATE OR DELETE ... DEFERRABLE INITIALLY DEFERRED FOR EACH ROW`.
+   - It fires at the writer's COMMIT, after every history row of that transaction exists, so it never relies on trigger
+     name order ((d)).
+   - For each org the event names (OLD and NEW, like the recorder), it binds its scope to one history row of
+     `(org, own xid, TG_TABLE_NAME, TG_OP)` that has no scope yet. Rows in a group are indistinguishable, so any unbound
+     one is equivalent.
+   - If it finds none (for example, a writer ran `SET CONSTRAINTS ALL IMMEDIATE` and it fired before the recorder), it
+     writes nothing, and the event's history row stays unbound and revokes the org.
+   - It NEVER raises: its body catches every error and writes nothing ((b)), because erasure writes must never be
+     refused (062320). Odd data (NULL or unmapped columns, an unknown op, or an UPDATE whose OLD and NEW scopes differ)
+     is recorded as `org`.
+3. **Revocation (the verdict and adopt only).** Effect `e` is revoked by a history row `h` of the org that is not
+   visible in `e.published_snapshot`, UNLESS `h` has a bound scope row (`s.row_id = h.row_id`) that is not `org` and
+   does not cover `e`:
+   - `user` covers `(workspace_id, user_id)`.
+   - `session` covers `(workspace_id, source_kind, session_id)`. It is narrowed by `user_id` and `origin_id` where the
+     source has them, and `session_id2` also matches.
+   - A scope with no source (`session_analysis_purge_fences`) covers that session id under every source.
+4. **Integrity, read at every verdict and adopt.**
+   - The scoped path is used only while BOTH recorders are intact:
+     - 062340's `recording()` is true;
+     - `cutover_scope_recording()` is true: all 15 companion triggers are present and enabled, and their pg_trigger
+       rows' xmin equals 062560's apply xid, recorded in a 062560 apply row. That is the same technique as 062340's
+       `recording()`.
+   - Otherwise every effect of the org with any history row after its snapshot is revoked: today's org-wide rule.
+   - If `recording()` is false, the verdict also closes the org (`stale`), because erasures may be missing from the
+     history altogether.
 
-   The table is insert-only, and is protected by the same guard pattern as 062340.
-2. A companion `AFTER ROW` trigger on each of the 15 sources. It writes the scope of every INSERT, UPDATE and DELETE, in
-   the writer's own transaction, so the scope commits exactly when the history row commits. An UPDATE whose OLD and NEW
-   scopes differ is recorded as `org`.
-3. **Revocation (the verdict and adopt only).** Effect `e` is revoked if a history row `h` of the org is not visible in
-   `e.published_snapshot` and `h` is not *explained as non-covering*. That holds only when both of these are true:
-   - **Complete accounting.** For `h`'s group `(org, xid, source, op)`, the number of scope rows equals the number of
-     history rows. Both are written in the same transaction under the same xid, so they become visible together.
-   - **No scope row in the group covers `e`:**
-     - `org` covers every effect.
-     - `user` covers `(workspace_id, user_id)`.
-     - `session` covers `(workspace_id, source_kind, session_id)`. It is narrowed by `user_id` and `origin_id` where
-       the source has them, and `session_id2` also matches.
-     - A scope with no source (`session_analysis_purge_fences`) covers that session id under every source.
+## Why a companion-only event can never offset a history-only event (lander d10606309688)
 
-   Every ambiguity fails closed and revokes the org:
-   - A row written before 062560 has no scope row, so its group fails the accounting.
-   - A disabled companion trigger also fails the accounting.
-   - So does an owner insert straight into the history.
-   - A NULL scope column counts as `org`.
-   - So does any source whose identity mapping (below) is not confirmed.
+The binding is per row, not per group count, so nothing can cancel anything else out:
 
-## Scope per source (from the schema; the identity mapping needs the history owner's confirmation)
+- **A history-only row** (an owner INSERT straight into the history, or a row whose companion did not run) has no bound
+  scope, so it revokes the org.
+- Without a change to the trigger catalog, companion events match recorder events one for one: both fire per org named
+  by OLD/NEW. So a companion-only event exists only if 062340's recorder was disabled, which `recording()` detects
+  permanently, or if the owner forges a scope row. That forged row is refused by the PRIMARY KEY once the real
+  companion has bound the row at commit. To bind first, the owner would have to be inside the writer's own transaction,
+  which is out of model.
+- **A companion-only event** (the 062340 recorder disabled while the companion still runs) finds no unbound row of its
+  own event to bind to:
+  - It writes nothing; its write has no history row. That under-recording is 062340's own disarm case. 062340's
+    `recording()` turns false permanently, because a disable or enable rewrites the pg_trigger row's xmin. The verdict
+    then closes the org.
+  - It binds to an earlier unbound history-only row of the same group in the same transaction. Then that history row
+    carries the real write's TRUE scope: the real erase is represented with its actual scope, which only revokes what
+    that erase covers.
+  - It binds to the event's own row while an earlier owner row stays unbound. That row then revokes the org.
+  - It is mixed with a real erase whose companion was disabled, in the same group and transaction. That is the true
+    offset case: a's scope binds to b's history row and would hide b's erase. It requires disabling triggers, which
+    rewrites pg_trigger xmin, so `recording()` and/or `cutover_scope_recording()` are false from then on. Both are
+    checked at EVERY verdict and adopt, so the org falls back to the org-wide rule, or is closed. Re-enabling never
+    restores them.
+- **Disabling and re-enabling the companion trigger** (or dropping and recreating it) rewrites its pg_trigger row, so
+  `cutover_scope_recording()` is false from then on and the org-wide rule applies. During the disabled interval the
+  history rows are unbound anyway, so they revoke the org.
+- **A forged scope row by the owner** can only bind to an existing history `row_id`. That id is a random uuid assigned
+  inside the recorder's INSERT, so it cannot be known before it exists. Once the real companion has bound it, the
+  primary key refuses a second binding. Forging a scope for a row the owner inserted themselves can only ADD
+  revocation: a fake erase revokes what it names.
+- **Out of model**, as stated by 062340:
+  - an owner `CREATE OR REPLACE` of either trigger function;
+  - superuser `session_replication_role`;
+  - an owner writing scope rows inside the writer's own transaction between the recorder and the companion, which
+    needs code inside the trigger chain.
 
-| source | scope | key columns |
+## What the proof must cover for this
+
+- An owner history INSERT inside a covered window revokes `b`. That INSERT can be in its own transaction, or in the
+  same transaction as `a`'s erase, before it and after it.
+- With the companion disabled, an erase of `a` leaves `b`'s verdict revoked. That holds while the companion is disabled
+  and after it is re-enabled (the xmin moved).
+- With 062340's recorder disabled, the verdict is closed for the org.
+- An UPDATE of a source row whose scope moves between sessions is recorded as `org`.
+- A second binding of the same `row_id` is refused.
+
+## Availability cost of the org-wide write side (fence owner 79488c668810)
+
+- **Writes.** An unrelated erase in an enrolled org makes in-flight direct writes `refused_erased`, or
+  `refused_stale_claim` until a NEW claim takes a fresh bound and the fence applies the erase. It does the same to drain
+  publish and commit.
+- **Retry.** That is a retry loop on the consumer. A retry succeeds unless another erase of the same org lands
+  between its bound and its activation, so it livelocks only under continuous erasure of one org.
+- **The bound** on that loop is the direct writer's retry and backoff policy (the claim's 503 and its client retry,
+  deliver.ts). That is sessions-s3-admission-fence's contract to state, and the runtime qualification must exercise it
+  (lander 3b01161fab87).
+
+## The cursor test
+
+The C3 proof's "next page" is a REPEATED canonicalSnapshot read. The real issued-cursor test, where a cursor issued
+before the erase is presented after it, is a separate test on sessions-partial-canonical's cursor route. It is not
+replaced by the repeated read.
+
+## Scope per source (062340 owner 883ae0fe15e8 (2); unconfirmed sources stay org in the first implementation)
+
+| source | scope | covers |
 |---|---|---|
-| upload_deletions, upload_erasure_rearm, ingest_frozen_source_deletions | session | ws, user, origin, source, session |
-| session_erasure_fences, session_erasure_receipts, session_erasure_events, session_erasure_runs, session_erasure_writes, relayfacts_erasure_fences | session | ws, source, session |
-| session_erasure_scopes | session | ws, source, session_id and target_session_id (session_id2) |
-| session_analysis_purge_fences | session (any source) | ws, session |
-| operator_user_erasures, upload_resets, ingest_frozen_source_resets, session_analysis_purge_authority | user | ws, user |
+| upload_deletions, ingest_frozen_source_deletions | session | (ws, user, origin, source, session_id) |
+| upload_erasure_rearm | session | (ws, user, origin, source, session_id); machine_id ignored |
+| session_erasure_fences, session_erasure_receipts, session_erasure_events, session_erasure_runs | session (operator erase) | (ws, source, session_id), every user and origin |
+| upload_resets, operator_user_erasures, session_analysis_purge_authority, ingest_frozen_source_resets | user | (ws, user) |
+| session_erasure_scopes | org | target_session_id space unconfirmed |
+| session_erasure_writes | org | no session columns |
+| session_analysis_purge_fences | org | analysis session-id space unconfirmed (no source) |
+| relayfacts_erasure_fences | org | relayfacts owner to confirm the space |
 
-An effect identifies its session as `(workspace_id, user_id, origin_id, source, session_id)`, using the ingest's own
-session id. For each source, the `session_id` must be that same id. Any source where that is not confirmed is recorded
-as `org`.
+Org-wide only over-revokes, which fails closed. A source moves to a narrower scope only after its owner confirms the
+identity space, and that move is a later reviewed delta.
+
+The verdict signature for readers is unchanged since 7dd1a9d1: `cutover_effect_verdict(org, request_sha256,
+chunk_keys[])`. Every existing effect is `stale` unless `request_sha256` names the org's LATEST hold (live or released:
+after the bridge there is no live hold).
 
 ## Proof plan (PGlite with the real 062340; then the C3 route)
 
 - The C3 regression at 76fe99b2 flips. `a` is erased during an awaited read and gives 404 terminally on the first page and
   the next one. Adopted `b` is **served**, and the other-org control `c` is served.
 - A user-scope erase (`upload_resets` for `b`'s user) revokes `b`.
-- `session_erasure_scopes` with `target_session_id = b` revokes `b`.
-- An analysis purge of `b`'s session id under no source revokes `b`.
-- A pre-062560 history row, a disabled companion trigger (a mismatched count), a direct owner history insert, and an
-  UPDATE that changes scope each revoke the whole org.
+- The org-recorded sources (`session_erasure_scopes`, `session_erasure_writes`, `session_analysis_purge_fences`,
+  `relayfacts_erasure_fences`) revoke `b` even when they name `a`.
+- An operator session erase of `(ws, source, a)` revokes `a` for every user and origin, and not `b`.
+- 062340's `recording()` stays TRUE after 062560's up and after its down (062340 owner request).
+- Through the C3 route: a pre-062560 history row, or a disabled companion trigger, inside the window still revokes `b`
+  (404). That keeps the regression pinning fail-closed, as the fence owner asked. The assertion on `a` (404 on the first
+  and the next page) is unchanged.
 - A shared xid carrying two erasures (`a` and `b`) revokes both. One xid carrying an erasure of `a` plus a scope-less
   row revokes the org.
-- Mutation: removing the count check must make the disabled-trigger case fail.
+- Mutations: removing the row_id binding (matching by group instead) must make the offset cases fail. Removing
+  `cutover_scope_recording()` must make the disable/re-enable case fail.
 
 ## Questions for the 062340 owner (sessions-authority-evidence) before implementing
 
