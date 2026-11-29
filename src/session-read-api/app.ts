@@ -247,7 +247,7 @@ export interface ReadApiDeps {
    */
   briefSummary?: BriefSummary;
   /**
-   * READ_API_SUMMARY_FALLBACK_ENABLED=true (exactly "true"; the read Worker only): GET
+   * READ_API_SUMMARY_FALLBACK_ENABLED=true (exactly "true"; read Worker or self-host service): GET
    * /v1/sessions/:id/summary also serves Bob Costas's encrypted summary objects
    * (summary-fallback.ts): kind=short when there is no native brief, and kind=long. Every
    * response then carries an outer `provenance` (the inner `summary` keys never change).

@@ -1,4 +1,5 @@
 import { sqlBriefSummary } from "./brief-summary.ts";
+import { serviceSummaryFallback } from "./service-summary.ts";
 import { sqlRelayfacts } from "./relayfacts.ts";
 /**
  * AWS Lambda entry for the session read API (Function URL, payload v2;
@@ -745,6 +746,7 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
   // metadata and catalog. The hosted Lambda never builds it (those routes keep
   // their 501 `*_not_configured` there).
   const canonical = entry === "service" ? await serviceCanonicalDeps(env, poolTenantRunner(pool as never)) : undefined;
+  const summaryFallback = entry === "service" ? await serviceSummaryFallback(env, poolTenantRunner(pool as never)) : undefined;
   const liveness = sqlLiveness(poolTenantRunner(pool as never));
   const operatorErased = entry === "service" && eraseRuntimeFlag(env, ERASE_FENCE_FLAG)
     ? sqlOperatorErased(poolTenantRunner(pool as never)) : undefined;
@@ -783,6 +785,7 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
     directoryWorkspaces: parseDirectoryWorkspaces(env.READ_API_DIRECTORY_WORKSPACES),
     ...(analysis ? { analysis } : {}),
     ...(briefSummaryWired ? { briefSummary: sqlBriefSummary(poolTenantRunner(pool as never)) } : {}),
+    ...(summaryFallback ? { summaryFallback } : {}),
     ...(exactTrueFlag(env[READ_API_RELAYFACTS_ENABLED]) ? { relayfacts: sqlRelayfacts(poolTenantRunner(pool as never)) } : {}),
     ...(listShortSummary ? { listShortSummary: true } : {}),
     ...(listReadiness ? { listReadiness: true } : {}),

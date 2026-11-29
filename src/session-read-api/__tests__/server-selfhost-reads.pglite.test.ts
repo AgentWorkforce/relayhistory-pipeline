@@ -40,6 +40,9 @@ import { startReadApiService, type ReadApiService } from "../server.ts";
 import { readerLoginAnswer } from "./reader-login-support.ts";
 import { postgresDecisionRecordsSink } from "../../session-analysis/decision-records.ts";
 import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts";
+import { buildLockerStore } from "../../shared/locker.ts";
+import { keyringFromEnv } from "../../shared/keyring.ts";
+import { summaryObjectKey, writeSummaryObject } from "../../bob-costas/summary-objects.ts";
 
 const root = join(import.meta.dir, "../../..");
 const read = (path: string) => readFileSync(join(root, path), "utf8");
@@ -73,6 +76,9 @@ async function listen(handler: (req: IncomingMessage, res: ServerResponse, body:
 
 const objects = new Map<string, Uint8Array>();
 let s3: Stub;
+let azure: Stub;
+const blobObjects = new Map<string, { body: string; metadata: Record<string, string>; etag: string }>();
+let blobVersion = 0;
 let introspect: Stub;
 let jwks: Stub;
 let gcsToken: Stub;
@@ -293,6 +299,24 @@ beforeAll(async () => {
     res.writeHead(200, { "content-type": "application/octet-stream", "content-length": String(body.byteLength), etag: `"${key.length}"`, "last-modified": new Date(AT).toUTCString() });
     res.end(req.method === "HEAD" ? undefined : Buffer.from(body));
   });
+  // Native Blob wire contract on loopback, not an S3 endpoint or an injected
+  // SummaryFallback. The production Azure adapter signs every request.
+  azure = await listen((req, res, body) => {
+    if (!req.headers.authorization?.startsWith("SharedKey summaryfixture:")) return json(res, 403, {});
+    const key = decodeURIComponent(new URL(req.url ?? "/", "http://blob.test").pathname).replace(/^\/bucket\//u, "");
+    const prior = blobObjects.get(key);
+    if (req.method === "PUT") {
+      if (req.headers["if-none-match"] === "*" && prior) return json(res, 412, {});
+      if (req.headers["if-match"] && req.headers["if-match"] !== prior?.etag) return json(res, 412, {});
+      const metadata = Object.fromEntries(Object.entries(req.headers).filter(([k]) => k.startsWith("x-ms-meta-")).map(([k, v]) => [k, String(v)]));
+      const etag = `"blob-${++blobVersion}"`;
+      blobObjects.set(key, { body, metadata, etag });
+      res.writeHead(201, { etag }); return res.end();
+    }
+    if (!prior) return json(res, 404, {});
+    res.writeHead(200, { ...prior.metadata, etag: prior.etag, "content-length": Buffer.byteLength(prior.body), "last-modified": new Date(AT).toUTCString() });
+    res.end(req.method === "HEAD" ? undefined : prior.body);
+  });
   introspect = await listen((req, res, text) => {
     if (req.method !== "POST" || req.url !== "/internal/v1/auth/introspect") return json(res, 404, {});
     const body = JSON.parse(text) as { token: string; aud: string; workspace?: string };
@@ -325,8 +349,8 @@ beforeAll(async () => {
 afterAll(async () => {
   pg.Pool = RealPool;
   globalThis.fetch = realFetch;
-  for (const stub of [s3, introspect, jwks, gcsToken, podCreds]) stub?.server.closeAllConnections?.();
-  await Promise.all([s3, introspect, jwks, gcsToken, podCreds].map((stub) => stub && new Promise<void>((r) => stub.server.close(() => r()))));
+  for (const stub of [s3, azure, introspect, jwks, gcsToken, podCreds]) stub?.server.closeAllConnections?.();
+  await Promise.all([s3, azure, introspect, jwks, gcsToken, podCreds].map((stub) => stub && new Promise<void>((r) => stub.server.close(() => r()))));
   if (podTokenDir) await rm(podTokenDir, { recursive: true, force: true });
   await supa?.close();
 });
@@ -337,7 +361,7 @@ afterEach(async () => {
   servicePorts = new Set();
   resetSharedRelaycontrolIntrospectors();
   answers.clear();
-  for (const stub of [s3, introspect, jwks, gcsToken]) stub.hits.length = 0;
+  for (const stub of [s3, azure, introspect, jwks, gcsToken]) stub.hits.length = 0;
   objectAuth.length = 0;
 });
 
@@ -376,7 +400,7 @@ async function start(env: NodeJS.ProcessEnv) {
   // Startup traffic (none expected) is not a request's.
   outbound = [];
   introspectBodies.length = 0;
-  for (const stub of [s3, introspect, jwks, gcsToken]) stub.hits.length = 0;
+  for (const stub of [s3, azure, introspect, jwks, gcsToken]) stub.hits.length = 0;
   objectAuth.length = 0;
   connects = 0;
   return (path: string, token?: string) =>
@@ -939,4 +963,118 @@ describe("relayfacts through the self-host service (server.ts, real assembly)", 
       expect(await code(r)).toMatchObject({ code: "unsupported_by_backend", reason: "relayfacts_workspace_not_enabled" });
     }
   });
+});
+
+
+describe("self-host Bob summary fallback, packaged HTTP assembly + native Blob adapter", () => {
+  const BOB_SESSION = "bob_fixture";
+  const BOB_HASH = "e".repeat(64);
+  // Synthetic test key only. The mounted-file test uses this temporary fixture,
+  // never operator key material; afterAll removes the entire fixture directory.
+  const SUMMARY_KEYS = `fixture:${"a".repeat(64)}`;
+  const bobLocation = () => ({ ...locationFor(ORG), sessionId: BOB_SESSION });
+  const bobEnv = (over: Record<string, string | undefined> = {}) => baseEnv({
+    LOCKER_PROVIDER: "azure", LOCKER_AZURE_ACCOUNT: "summaryfixture",
+    LOCKER_AZURE_ACCOUNT_KEY: Buffer.alloc(32).toString("base64"),
+    LOCKER_ENDPOINT: `http://127.0.0.1:${azure.port}`,
+    LOCKER_ACCESS_KEY_ID: undefined, LOCKER_SECRET_ACCESS_KEY: undefined,
+    READ_API_SUMMARY_FALLBACK_ENABLED: "true", SUMMARY_MASTER_KEYS: SUMMARY_KEYS, ...over,
+  });
+  const path = (kind = "short") => `/v1/sessions/${BOB_SESSION}/summary?workspace=${WS}&source=${SOURCE}&kind=${kind}`;
+  async function seed() {
+    await supa.query("DELETE FROM sessions.session_index WHERE session_id=$1", [BOB_SESSION]);
+    await supa.query(`INSERT INTO sessions.session_index
+      (org_id,workspace_id,harness,session_id,machine_id,user_id,created_at,last_activity_at,
+       storage_provider,bucket,manifest_key,content_sha256,raw_format,trace_id,revision)
+      VALUES ($1,$2,$3,$4,'srv_bb','user_1',now(),now(),'azure','bucket',$5,decode($6,'hex'),'ndjson',$7,1)`,
+      [ORG,WS,SOURCE,BOB_SESSION,manifestKey(bobLocation()),BOB_HASH,TRACE]);
+    const env = bobEnv();
+    const raw = buildLockerStore(env);
+    const keyring = await keyringFromEnv(env);
+    for (const kind of ["short", "long"] as const) {
+      const key = String(summaryObjectKey(bobLocation(), kind));
+      const written = await writeSummaryObject({ store: raw.store, keyring, ids: { orgId: ORG, workspaceId: WS }, key,
+        current: { revision: 1, manifestSha256: "f".repeat(64) },
+        record: { v: 1, kind, revision: 1, status: "ready", summary: `Azure Bob ${kind} fixture`, model: "extractive/v1",
+          source_content_sha256: BOB_HASH, built_at: new Date(AT).toISOString(), trace_id: TRACE } });
+      expect(written.outcome).toBe("written");
+      expect(blobObjects.get(key)?.body).not.toContain(`Azure Bob ${kind} fixture`);
+    }
+    answers.set("sh_at_bob-fixture", (_body, res) => json(res, 200, active()));
+  }
+  test("exact flag on, no native brief: actual encrypted Bob artifacts through packaged HTTP and mounted key file", async () => {
+    await seed();
+    const file = join(podTokenDir, "synthetic-summary-master");
+    await writeFile(file, SUMMARY_KEYS, { mode: 0o600 });
+    const get = await start(bobEnv({ SUMMARY_MASTER_KEYS: undefined, SUMMARY_MASTER_KEYS_FILE: file }));
+    for (const kind of ["short", "long"]) {
+      const response = await get(path(kind), "sh_at_bob-fixture");
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({
+        summary: { status: "ready", kind, summary: `Azure Bob ${kind} fixture`, model: "extractive/v1", builtAt: new Date(AT).toISOString(), state: null },
+        provenance: { source: "session_summary", kind, generatedAt: new Date(AT).toISOString(), revision: 1, truncated: false },
+      });
+    }
+    expect(azure.hits.filter(h => h.startsWith("GET "))).toHaveLength(2);
+    expect(s3.hits).toEqual([]);
+  }, 60_000);
+  test("default and nonexact flags preserve the native-only response without Blob reads", async () => {
+    await seed();
+    for (const flag of [undefined, "", "false", "1", "TRUE", " true", "true "]) {
+      const get = await start(bobEnv({ READ_API_SUMMARY_FALLBACK_ENABLED: flag, SUMMARY_MASTER_KEYS: "malformed-fixture" }));
+      const response = await get(path(), "sh_at_bob-fixture");
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ summary: { status: "empty", kind: "short", state: null } });
+      expect((await get(path("long"), "sh_at_bob-fixture")).status).toBe(501);
+      expect(azure.hits).toEqual([]);
+    }
+  }, 60_000);
+  test("a current native brief wins short without Blob IO; long still reads Bob", async () => {
+    await seed();
+    await supa.query(`INSERT INTO sessions.session_briefs
+      (org_id,workspace_id,harness,session_id,status,revision,source_revisions,title,description,
+       brief_revision,brief_source_revisions,brief_fingerprint,scrub_ruleset,scrub_version,prompt_version,
+       engine_version,model,generated_at,state)
+      VALUES ($1,$2,$3,$4,'ready',1,'{"srv_bb":1}','Native title','Native brief fixture',
+        1,'{"srv_bb":1}',$5,'relayhistory-scrub',1,'fixture','fixture-v1','fixture-model',$6,'completed')`,
+      [ORG,WS,SOURCE,BOB_SESSION,"b".repeat(64),new Date(AT).toISOString()]);
+    const get = await start(bobEnv());
+    const response = await get(path(), "sh_at_bob-fixture");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ summary: { status: "ready", summary: "Native brief fixture" }, provenance: { source: "session_brief" } });
+    expect(azure.hits).toEqual([]);
+    const long = await get(path("long"), "sh_at_bob-fixture");
+    expect(await long.json()).toMatchObject({ summary: { status: "ready", summary: "Azure Bob long fixture" }, provenance: { source: "session_summary" } });
+    expect(azure.hits.filter(h => h.startsWith("GET "))).toHaveLength(1);
+  }, 60_000);
+  test("another org/workspace and tombstoned pointers never reach the encrypted artifact", async () => {
+    await seed();
+    answers.set("sh_at_bob-other-org", (_body, res) => json(res, 200, active({ org: "org_bob_other", token_id: "bob_other" })));
+    const get = await start(bobEnv());
+    const foreign = await get(path(), "sh_at_bob-other-org");
+    expect(foreign.status).toBe(200);expect(await foreign.text()).not.toContain("Azure Bob");
+    expect((await get(path().replace(`workspace=${WS}`, "workspace=ws_2"), "sh_at_bob-fixture")).status).toBe(401);
+    await supa.query("UPDATE sessions.session_index SET deleted_at=now() WHERE session_id=$1", [BOB_SESSION]);
+    const erased = await get(path(), "sh_at_bob-fixture");
+    expect(erased.status).toBe(200);expect(await erased.text()).not.toContain("Azure Bob");
+    expect(azure.hits).toEqual([]);
+  }, 60_000);
+  test("enabled fallback refuses missing/malformed key custody at startup without echoing it", async () => {
+    for (const over of [{ SUMMARY_MASTER_KEYS: undefined }, { SUMMARY_MASTER_KEYS: "private-fixture-not-a-key" },
+      { SUMMARY_MASTER_KEYS_FILE: "/nonexistent/private-fixture-file" }]) {
+      const error = await startReadApiService(bobEnv(over), { host: "127.0.0.1", port: 0 }).then(s => { running.push(s); return null; }, (e: Error) => e);
+      expect(error?.message).toContain("valid SUMMARY_MASTER_KEYS or SUMMARY_MASTER_KEYS_FILE");
+      expect(error?.message).not.toContain("private-fixture");
+    }
+  }, 60_000);
+  test("the packaged operator fence refuses a live pointer before any summary Blob read", async () => {
+    await seed();
+    await supa.query("INSERT INTO sessions.session_erasure_fences(org_id,workspace_id,source,session_id) VALUES($1,$2,$3,$4)", [ORG,WS,SOURCE,BOB_SESSION]);
+    // Fences are intentionally append-only. Closing this isolated PGlite in
+    // afterAll disposes the fixture; do not bypass its DELETE refusal to tidy it.
+    const get = await start(bobEnv({ SESSION_ERASE_FENCE_ENFORCED: "1" }));
+    const response = await get(path(), "sh_at_bob-fixture");
+    expect(response.status).toBe(404);expect(await response.text()).not.toContain("Azure Bob");
+    expect(azure.hits).toEqual([]);
+  }, 60_000);
 });
