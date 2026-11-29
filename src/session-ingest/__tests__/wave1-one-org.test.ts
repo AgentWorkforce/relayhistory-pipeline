@@ -18,7 +18,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { evidenceHash } from "../authority-evidence.ts";
-import { BACKLOG_OPS_WORKFLOW, backlogOpsBindings, backlogOpsDispatch, backlogOpsScope, needsPredecessor, type BacklogOpsMode } from "../backlog-ops.ts";
+import { BACKLOG_OPS_WORKFLOW, backlogOpsBindings, backlogOpsConfirmation, backlogOpsDispatch, backlogOpsScope, backlogOpsToolArgs, needsPredecessor, requireWaveFence, type BacklogOpsMode } from "../backlog-ops.ts";
 import {
   WAVE_COMPLETION_STEPS, checkCompletionStep, checkPredecessor, completionRunsInput, completionSummary, parseCompletionRuns, waveSequenceId,
   type WaveCompletionKind,
@@ -439,4 +439,123 @@ test("untouched controls (marker publication): B's one-org marker execute publis
   expect(before.a[1]).toBeNull();
   expect(before.c[1]).toBeNull();
   expect((before.a[0] as { state: string }).state).toBe("sealed");
+});
+
+// ---- the wave fence: every execute, every entry point (Pipeline a7c0b2c059d2) ------------------------------------
+
+const EXECUTES = ["backfill-execute", "backfill-refresh-execute", "backfill-catchup-execute", "export-execute", "drain-execute", "authority-execute", "bridge-execute",
+  "marker-execute", "hold-install-execute", "hold-seal-execute", "hold-rollback-execute"] as const;
+/** A dispatch for each execute mode that passes the dispatch (an org at position 0, so no predecessor). */
+function execEnv(mode: (typeof EXECUTES)[number], waveOrg: string | null): Record<string, string> {
+  const W = "h_" + "7".repeat(32);
+  const runs: Record<string, string> = { BACKLOG_OPS_DRY_RUN: "701" };
+  if (["export-execute", "drain-execute", "authority-execute", "marker-execute"].includes(mode)) runs.BACKLOG_OPS_BACKFILL_RUN = "702";
+  if (mode === "drain-execute") runs.BACKLOG_OPS_EXPORT_RUN = "703";
+  if (["backfill-catchup-execute", "authority-execute", "bridge-execute", "marker-execute", "hold-seal-execute"].includes(mode)) runs.BACKLOG_OPS_FULL_BACKFILL_RUN = "704";
+  if (mode === "authority-execute" || mode === "marker-execute") runs.BACKLOG_OPS_RESHARD_RUN = "705";
+  if (mode === "marker-execute") runs.BACKLOG_OPS_AUTHORITY_RUN = "706";
+  if (["marker-execute", "hold-seal-execute", "hold-rollback-execute"].includes(mode)) runs.BACKLOG_OPS_WAVE_ID = W;
+  const d = { mode, sha: SHA, dryRun: "701", backfillRun: runs.BACKLOG_OPS_BACKFILL_RUN ?? null, exportRun: runs.BACKLOG_OPS_EXPORT_RUN ?? null,
+    fullBackfillRun: runs.BACKLOG_OPS_FULL_BACKFILL_RUN ?? null, reshardRun: runs.BACKLOG_OPS_RESHARD_RUN ?? null, authorityRun: runs.BACKLOG_OPS_AUTHORITY_RUN ?? null,
+    waveId: runs.BACKLOG_OPS_WAVE_ID ?? null, waveOrg };
+  return { BACKLOG_OPS_MODE: mode, BACKLOG_OPS_SHA: SHA, ...runs, ...(waveOrg ? { BACKLOG_OPS_WAVE_ORG: waveOrg } : {}),
+    BACKLOG_OPS_CONFIRMATION: backlogOpsConfirmation(d as never) };
+}
+const HELD_IN_CODE: Record<string, string> = { "authority-execute": "backlog_ops_authority_held", "bridge-execute": "backlog_ops_bridge_held" };
+const isWave = (m: string) => m === "marker-execute" || m.startsWith("hold-");
+
+test("the fence (pure): inert while both sequences are empty; with a sequence, unscoped or touching it other than as exactly wave_org refuses; outside-only passes; a malformed sequence fences all", () => {
+  const off = { marker: [], hold: [] };
+  for (const [s, w] of [[null, null], [[H(A)], null], [[H(A), H(B)], null], [[H(D)], null]] as const) expect(code(() => requireWaveFence(s as never, w, off, "x"))).toBeNull();
+  expect(code(() => requireWaveFence([H(A)], H(A), LISTS, "x"))).toBeNull();
+  expect(code(() => requireWaveFence([H(C)], H(C), LISTS, "x"))).toBeNull();
+  expect(code(() => requireWaveFence([H(D)], null, LISTS, "x"))).toBeNull(); // wholly outside
+  expect(code(() => requireWaveFence([H(D), "h_" + "e".repeat(32)], null, LISTS, "x"))).toBeNull();
+  for (const [name, s, w] of [["unscoped", null, null], ["empty", [], null], ["no wave_org", [H(A)], null], ["other wave_org", [H(A)], H(B)],
+    ["extra outside org", [H(A), H(D)], H(A)], ["two sequence orgs", [H(A), H(B)], H(A)], ["repeated", [H(A), H(A)], H(A)], ["all three", SEQ, H(A)]] as const)
+    expect([name, code(() => requireWaveFence(s as never, w, LISTS, "x"))]).toEqual([name, "x"]);
+  for (const bad of [{ marker: SEQ, hold: [] }, { marker: [H(A), H(B)], hold: [H(A), H(B)] }, { marker: SEQ, hold: [SEQ[1]!, SEQ[0]!, SEQ[2]!] }])
+    expect(code(() => requireWaveFence([H(D)], null, bad, "x"))).toBe("x"); // fail closed
+});
+
+test("the fence, workflow entry (the scope-check step, inputs and the scope secret only): all eleven executes refuse a missing or mismatched scope; the matching singleton and outside-only scopes pass", () => {
+  const check = (env: Record<string, string>, orgs: string, lists = LISTS) => code(() => backlogOpsScopeCheck({ ...env, BACKLOG_OPS_ORGS: orgs }, lists));
+  for (const mode of EXECUTES) {
+    const held = HELD_IN_CODE[mode];
+    const refused = (c: string | null) => c !== null && c !== "checked";
+    // Missing or mismatched: refused, before any credential (this step holds none).
+    for (const [name, orgs, w] of [["unscoped", "", H(A)], ["singleton without wave_org", A, null], ["wave_org of another org", A, H(B)],
+      ["extra outside org", [A, D].join(","), H(A)], ["two sequence orgs", [A, B].join(","), H(A)], ["unscoped, no wave_org", "", null]] as const)
+      expect([mode, name, refused(check(execEnv(mode, w), orgs))]).toEqual([mode, name, true]);
+    // The matching singleton (A at position 0) passes; outside-only passes for the non-wave modes.
+    expect([mode, check(execEnv(mode, H(A)), A)]).toEqual([mode, held ?? null]);
+    if (!isWave(mode)) expect([mode, "outside", check(execEnv(mode, null), D)]).toEqual([mode, "outside", held ?? null]);
+    // A malformed sequence fences everything (or the dispatch holds it).
+    expect([mode, refused(check(execEnv(mode, null), D, { marker: SEQ, hold: [] }))]).toEqual([mode, true]);
+    // The shipped (empty) sequences: no fence (a non-wave execute behaves exactly as before; wave modes stay held).
+    if (!isWave(mode)) expect([mode, "shipped", code(() => backlogOpsScopeCheck({ ...execEnv(mode, null), BACKLOG_OPS_ORGS: "" }))]).toEqual([mode, "shipped", held ?? null]);
+  }
+});
+
+/** The gate's t, only where the mode takes it (a catch-up). */
+const since = (mode: string): Record<string, string> => mode.startsWith("backfill-catchup-") ? { BACKLOG_OPS_REVISIONS_SINCE_MS: "1700000000000" } : {};
+test("the fence, credential step: a non-wave execute touching the sequence refuses backlog_ops_wave_fence BEFORE any credential; the singleton reaches its bindings", async () => {
+  for (const mode of ["backfill-execute", "export-execute", "drain-execute", "backfill-catchup-execute"] as const) {
+    for (const [orgs, w] of [["", null], [A, null], [[A, D].join(","), H(A)]] as const) {
+      const dir = tempDir(), before = fetched;
+      const c = await acode(() => backlogOpsRun({ ...runEnv(dir, orgs), ...execEnv(mode, w), SUPABASE_MIGRATION_OWNER_URL: "postgresql://x",
+        ...since(mode) }, { fetcher, enabledOrgHashes: LISTS }));
+      // No wave_org: the fence. A wave_org with a wider scope: the one-org rule, which runs first.
+      expect([mode, orgs.length, c, fetched - before]).toEqual([mode, orgs.length, w === null ? "backlog_ops_wave_fence" : "backlog_ops_wave_scope_not_enabled", 0]);
+    }
+    const dir = tempDir(), before = fetched;
+    const c = await acode(() => backlogOpsRun({ ...runEnv(dir, A), ...execEnv(mode, H(A)), SUPABASE_MIGRATION_OWNER_URL: "postgresql://x",
+      ...since(mode) }, { fetcher, enabledOrgHashes: LISTS }));
+    expect([mode, c, fetched - before]).toEqual([mode, expect.stringMatching(/^backlog_ops_bound_/u), 0]); // past the fence, at its bound receipts
+  }
+});
+
+test("the fence, direct CLI (the four tools and backlog-authority's two writers): the intended org comes only from --wave-org; missing, mismatched and unscoped refuse before anything; the singleton and outside orgs pass", async () => {
+  const { parseBackfillArgs } = await import("../../../scripts/upload-fence-backfill.ts");
+  const { parseExportArgs } = await import("../../../scripts/accepted-stage-export.ts");
+  const { parseDrainArgs } = await import("../../../scripts/buffered-drain.ts");
+  const { parseAuthorityArgs } = await import("../../../scripts/backlog-authority.ts");
+  const KMS = "arn:aws:kms:us-east-1:000000000000:key/00000000-0000-4000-8000-000000000000";
+  const base = ["--execute", "--bucket", "transcripts", "--region", "us-east-1", "--kms-key-arn", KMS];
+  const tools: [string, (argv: string[], l?: never) => unknown, string[]][] = [
+    ["backfill", parseBackfillArgs as never, base], ["export", parseExportArgs as never, base], ["drain", parseDrainArgs as never, base],
+    ["authority execute", parseAuthorityArgs as never, ["execute", "--bucket", "transcripts", "--region", "us-east-1", "--kms-key-arn", KMS]],
+    ["bridge-release", parseAuthorityArgs as never, ["bridge-release", "--cutoff-ms", "1700000000000", "--full-run", "704"]],
+  ];
+  const run = (fn: (argv: string[], l?: never) => unknown, argv: string[], l: unknown = LISTS) => {
+    try { fn(argv, l as never); return null; } catch (e) { return (e as { code?: string }).code ?? (e as Error).message; } };
+  const orgsArg = (os: string[]) => os.flatMap((o) => ["--org", o]);
+  for (const [name, fn, head] of tools) {
+    const needsOrg = name === "authority execute" || name === "bridge-release"; // those two refuse an unscoped run in their own parser
+    for (const [why, os, w] of [["unscoped", [], null], ["no --wave-org", [A], null], ["another org's --wave-org", [A], H(B)], ["extra outside org", [A, D], H(A)],
+      ["two sequence orgs", [A, B], H(A)], ["malformed --wave-org", [A], "h_xyz"], ["a raw id as --wave-org", [A], A]] as const) {
+      const c = run(fn, [...head, ...orgsArg([...os]), ...(w ? ["--wave-org", w] : [])]);
+      expect([name, why, c === "wave_fence" || (needsOrg && os.length === 0 && c !== null)]).toEqual([name, why, true]);
+    }
+    expect([name, run(fn, [...head, ...orgsArg([A]), "--wave-org", H(A)])]).toEqual([name, null]); // the matching singleton
+    expect([name, run(fn, [...head, ...orgsArg([C]), "--wave-org", H(C)])]).toEqual([name, null]);
+    expect([name, run(fn, [...head, ...orgsArg([D])])]).toEqual([name, null]); // wholly outside: unaffected
+    // The shipped sequences: inert (an unscoped tool run behaves exactly as before).
+    if (!needsOrg) expect([name, run(fn, head, { marker: [], hold: [] })]).toEqual([name, null]);
+  }
+  // A dry run never takes --wave-org.
+  expect(run(parseBackfillArgs as never, ["--dry-run", "--bucket", "transcripts", "--wave-org", H(A)])).toBe("--wave-org is only for --execute");
+  expect(run(parseAuthorityArgs as never, ["reshard-verify", "--bucket", "transcripts", "--region", "us-east-1", "--org", A, "--wave-org", H(A)])).toBe("usage");
+});
+
+test("the fence, untouched controls at the hand-off: a singleton execute hands its tool exactly that one org and its --wave-org, never another org", () => {
+  const scope = backlogOpsScope({ BACKLOG_OPS_ORGS: A }), t = { bucket: "transcripts", region: "us-east-1", kmsKeyArn: "arn:aws:kms:us-east-1:000000000000:key/x",
+    dryRoleArn: "a", executeRoleArn: "b" };
+  for (const mode of ["backfill-execute", "export-execute", "drain-execute", "hold-install-execute"] as const) {
+    const d = on(execEnv(mode, H(A)));
+    const args = backlogOpsToolArgs(d, t as never, scope, null, null).args;
+    const orgs = args.flatMap((a, i) => a === "--org" ? [args[i + 1]] : []);
+    expect([mode, orgs, args[args.indexOf("--wave-org") + 1]]).toEqual([mode, [A], H(A)]);
+    for (const o of [B, C]) expect(args).not.toContain(o);
+  }
 });

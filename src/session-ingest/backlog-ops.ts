@@ -115,6 +115,7 @@
  *                   (BACKLOG_OPS_MARKER_EXECUTE_ENABLED, refused backlog_ops_marker_held before any read).
  */
 import { createHash } from "node:crypto";
+import { evidenceHash } from "./authority-evidence.ts";
 import { oneOrgPosition, parseCompletionRuns, sequencesAgree, validWaveSequence, WAVE_COMPLETION_STEPS, type WaveCompletionKind } from "./wave-sequence.ts";
 
 /** Execute modes stay refused until a reviewed commit flips this. Dry modes are always allowed. */
@@ -226,6 +227,29 @@ export const isWaveMode = (mode: BacklogOpsMode) => (isHold(mode) && isExecute(m
  * it needs no PREDECESSOR. Every other execute of an org past position 0 does.
  */
 export const needsPredecessor = (mode: BacklogOpsMode, position: number) => position > 0 && isExecute(mode) && mode !== "hold-rollback-execute";
+/**
+ * THE WAVE FENCE (Pipeline a7c0b2c059d2): while either sequence is populated, EVERY execute (the eleven execute modes,
+ * through the workflow, its credential step or a tool's own CLI) refuses `<code>` before any credential or mutation
+ * when:
+ *   - the sequences are malformed or disagree (fail closed: a misconfigured sequence fences everything);
+ *   - it is unscoped (all orgs), or its scope is empty;
+ *   - its scope includes ANY sequence org without being exactly that one org, named separately as wave_org.
+ * An execute over orgs wholly outside the sequence is unaffected; with the shipped (empty) sequences this is a no-op.
+ * Never names an org. The rollback's own gates (its hold-dry, WAVE, its environment approval) are unchanged.
+ */
+export function requireWaveFence(orgHashes: readonly string[] | null, waveOrg: string | null, lists: EnabledOrgHashes, code: string): void {
+  if (lists.marker.length === 0 && lists.hold.length === 0) return;
+  if (!enabledListsActive(lists)) refuse(code);
+  if (orgHashes === null || orgHashes.length === 0) refuse(code);
+  if (!orgHashes.some((h) => lists.hold.includes(h))) return;
+  if (orgHashes.length !== 1 || waveOrg === null || orgHashes[0] !== waveOrg || !lists.hold.includes(waveOrg)) refuse(code);
+}
+/** A tool CLI's form of the fence: its --org ids (none = every org), hashed here, and its separate --wave-org. */
+export function requireCliWaveFence(orgIds: readonly string[], waveOrg: string | null, lists: EnabledOrgHashes = BACKLOG_OPS_ENABLED_ORG_HASHES,
+  code = "wave_fence"): void {
+  if (waveOrg !== null && !/^h_[0-9a-f]{32}$/u.test(waveOrg)) refuse(code);
+  requireWaveFence(orgIds.length === 0 ? null : orgIds.map((o) => evidenceHash("org", o)), waveOrg, lists, code);
+}
 /** A predecessor completion may be this old (at most the receipt artifact's 30-day retention). */
 export const BACKLOG_OPS_PREDECESSOR_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 /** A completion's bound steps may be this old: the org's whole chain, at one commit. */
@@ -673,23 +697,23 @@ export function backlogOpsToolArgs(d: BacklogOpsDispatch, t: BacklogOpsTarget, s
   if (tool === "bridge") {
     // bridge-dry: each org's erasure-window proof at the FULL cutoff t, read by the tool itself; bridge-execute: held.
     return { script: "scripts/backlog-authority.ts", args: [execute ? "bridge-release" : "bridge-window", "--cutoff-ms", String(revisionsSinceMs),
-      "--full-run", d.fullBackfillRun!, ...scope.orgs!.flatMap((o) => ["--org", o])], needsDb: true };
+      "--full-run", d.fullBackfillRun!, ...scope.orgs!.flatMap((o) => ["--org", o]), ...waveOrgArg(d)], needsDb: true };
   }
   if (tool === "hold") {
     // hold-dry (read only) and the held executes (scripts/backlog-hold.ts); the approved orgs and the FULL on stdin.
     const step = d.mode === "hold-dry" ? "dry" : d.mode === "hold-install-execute" ? "install" : d.mode === "hold-seal-execute" ? "seal" : "rollback";
-    return { script: "scripts/backlog-hold.ts", args: [step, "--sha", d.sha, ...(d.dryRun ? ["--dry-run", d.dryRun] : []), ...scope.orgs!.flatMap((o) => ["--org", o])], needsDb: true };
+    return { script: "scripts/backlog-hold.ts", args: [step, "--sha", d.sha, ...(d.dryRun ? ["--dry-run", d.dryRun] : []), ...scope.orgs!.flatMap((o) => ["--org", o]), ...waveOrgArg(d)], needsDb: true };
   }
   if (tool === "marker") {
     // marker-dry: readiness and the wave id; marker-execute (held): the markers under the 062320 hold (scripts/backlog-marker.ts).
     return { script: "scripts/backlog-marker.ts", args: [execute ? "execute" : "dry", "--bucket", t.bucket, "--region", t.region,
       ...(execute ? ["--kms-key-arn", t.kmsKeyArn] : []), "--sha", d.sha, "--authority-run", d.authorityRun!, "--backfill-run", d.backfillRun!,
-      "--full-run", d.fullBackfillRun!, "--reshard-run", d.reshardRun!, ...scope.orgs!.flatMap((o) => ["--org", o])], needsDb: true };
+      "--full-run", d.fullBackfillRun!, "--reshard-run", d.reshardRun!, ...scope.orgs!.flatMap((o) => ["--org", o]), ...waveOrgArg(d)], needsDb: true };
   }
   if (tool === "authority") {
     // authority-dry: the unbound live evidence; authority-execute: the bound evidence, the sweeper, then the markers.
     return { script: "scripts/backlog-authority.ts", args: execute
-      ? ["execute", "--bucket", t.bucket, "--region", t.region, "--kms-key-arn", t.kmsKeyArn, ...scope.orgs!.flatMap((o) => ["--org", o])]
+      ? ["execute", "--bucket", t.bucket, "--region", t.region, "--kms-key-arn", t.kmsKeyArn, ...scope.orgs!.flatMap((o) => ["--org", o]), ...waveOrgArg(d)]
       : ["evidence", ...scope.orgs!.flatMap((o) => ["--org", o])], needsDb: true };
   }
   const script = { backfill: "scripts/upload-fence-backfill.ts", export: "scripts/accepted-stage-export.ts", drain: "scripts/buffered-drain.ts" }[tool as "backfill" | "export" | "drain"];
@@ -707,10 +731,13 @@ export function backlogOpsToolArgs(d: BacklogOpsDispatch, t: BacklogOpsTarget, s
     ...(tool === "drain" && d.maxObjects !== null ? ["--max-objects", String(d.maxObjects)] : []),
     // A catch-up bound to an authority-dry: the baseline in its input snapshot (the evidence on stdin).
     ...(isCatchup(d.mode) && d.authorityRun ? ["--authority-baseline"] : []),
-    ...(scope.orgs ?? []).flatMap((o) => ["--org", o]),
+    ...(scope.orgs ?? []).flatMap((o) => ["--org", o]), ...waveOrgArg(d),
     ...(noHeadParity !== null ? ["--no-head-parity-max-age", String(noHeadParity.maxAgeSeconds)] : [])];
   return { script, args, needsDb: tool !== "drain" };
 }
+
+/** An execute naming a wave org hands the tool that org separately (--wave-org), for the tool's own wave fence. */
+const waveOrgArg = (d: BacklogOpsDispatch) => d.waveOrg && isExecute(d.mode) ? ["--wave-org", d.waveOrg] : [];
 
 /** The role for a mode: dry modes get the read-only role, executes the writer role. */
 export const backlogOpsRole = (d: BacklogOpsDispatch, t: BacklogOpsTarget) => {

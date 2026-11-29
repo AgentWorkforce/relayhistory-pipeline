@@ -21,7 +21,7 @@ import pg from "pg";
 import { createS3Store, type ObjectStore } from "../src/shared/vendor.ts";
 import { ownerClientConfig } from "../src/shared/owner-pg-config.ts";
 import { AUTHORITY_EVIDENCE, authorityEvidence, authorityOrgs, type AuthorityEvidenceSources } from "../src/session-ingest/authority-evidence.ts";
-import { BACKLOG_OPS_AUTHORITY_EXECUTE_ENABLED, BACKLOG_OPS_CATCHUP_MARGIN_MS } from "../src/session-ingest/backlog-ops.ts";
+import { BACKLOG_OPS_AUTHORITY_EXECUTE_ENABLED, BACKLOG_OPS_CATCHUP_MARGIN_MS, BACKLOG_OPS_ENABLED_ORG_HASHES, requireCliWaveFence, type EnabledOrgHashes } from "../src/session-ingest/backlog-ops.ts";
 import {
   AUTHORITY_TOOL_REFUSALS,
   BACKLOG_AUTHORITY_KEY_ROOT,
@@ -57,15 +57,20 @@ const fail = (code: string): never => { throw Object.assign(new Error(code), { c
 
 export interface AuthorityArgs { command: "reshard-verify" | "evidence" | "execute" | "bridge-window" | "bridge-release"; bucket?: string; region?: string;
   kmsKeyArn?: string; orgs: string[]; cutoffMs?: number; fullRun?: string }
-export function parseAuthorityArgs(argv: readonly string[]): AuthorityArgs {
+export function parseAuthorityArgs(argv: readonly string[], waveLists: EnabledOrgHashes = BACKLOG_OPS_ENABLED_ORG_HASHES): AuthorityArgs {
   const [command, ...rest] = argv;
   if (command !== "reshard-verify" && command !== "evidence" && command !== "execute" && command !== "bridge-window" && command !== "bridge-release") fail("usage");
   let values;
   try {
     ({ values } = parseArgs({ args: [...rest], options: { bucket: { type: "string" }, region: { type: "string" }, "kms-key-arn": { type: "string" },
-      org: { type: "string", multiple: true }, "cutoff-ms": { type: "string" }, "full-run": { type: "string" } }, strict: true, allowPositionals: false }));
+      org: { type: "string", multiple: true }, "cutoff-ms": { type: "string" }, "full-run": { type: "string" }, "wave-org": { type: "string" } },
+      strict: true, allowPositionals: false }));
   } catch { return fail("usage"); }
   const orgs = authorityOrgsOr(values.org ?? []);
+  // The wave fence (backlog-ops.ts requireWaveFence) on the two writers: execute and bridge-release. --wave-org is the
+  // intended org, given separately from --org; the read-only commands refuse it.
+  if (command === "execute" || command === "bridge-release") requireCliWaveFence(orgs, values["wave-org"] ?? null, waveLists);
+  else if (values["wave-org"] !== undefined) fail("usage");
   if (command === "bridge-window" || command === "bridge-release") {
     const c = values["cutoff-ms"];
     const f = values["full-run"];

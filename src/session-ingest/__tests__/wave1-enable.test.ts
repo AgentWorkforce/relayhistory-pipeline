@@ -138,8 +138,9 @@ test("both real CLIs with a populated (synthetic) sequence: exactly one org of i
   const marker = await import("../../../scripts/backlog-marker.ts");
   const hold = await import("../../../scripts/backlog-hold.ts");
   const margs = (orgs: string[]) => ["execute", "--bucket", "transcripts", "--region", "us-east-1", "--sha", SHA, "--authority-run", "1", "--backfill-run", "2",
-    "--full-run", "3", "--reshard-run", "4", "--kms-key-arn", "arn:aws:kms:us-east-1:000000000000:key/00000000-0000-4000-8000-000000000000", ...orgs.flatMap((o) => ["--org", o])];
-  const hargs = (orgs: string[]) => ["install", "--sha", SHA, "--dry-run", "801", ...orgs.flatMap((o) => ["--org", o])];
+    "--full-run", "3", "--reshard-run", "4", "--kms-key-arn", "arn:aws:kms:us-east-1:000000000000:key/00000000-0000-4000-8000-000000000000", ...orgs.flatMap((o) => ["--org", o]),
+    "--wave-org", H(orgs[0] ?? A)];
+  const hargs = (orgs: string[]) => ["install", "--sha", SHA, "--dry-run", "801", ...orgs.flatMap((o) => ["--org", o]), "--wave-org", H(orgs[0] ?? A)];
   const mcode = async (orgs: string[], lists = SYNTH) => { try { await marker.main(margs(orgs), {}, { stdin: () => "not json", enabledOrgHashes: lists }); return null; } catch (e) { return (e as { code?: string }).code; } };
   const hcode = async (orgs: string[], lists = SYNTH) => { try { await hold.main(hargs(orgs), { stdin: () => "not json", enabledOrgHashes: lists }); return null; } catch (e) { return (e as { code?: string }).code; } };
   // One org of the sequence passes the enable; the next refusal is the stdin parse (nothing past the enable was reached).
@@ -153,6 +154,10 @@ test("both real CLIs with a populated (synthetic) sequence: exactly one org of i
     expect([orgs.length, await mcode(orgs)]).toEqual([orgs.length, "marker_execute_held"]);
     expect([orgs.length, await hcode(orgs)]).toEqual([orgs.length, "hold_execute_held"]);
   }
+  // The intended org is separate from --org: a missing one is usage, a mismatched one is held.
+  expect(await (async () => { try { await hold.main(hargs([A]).slice(0, -2), { stdin: () => "not json", enabledOrgHashes: SYNTH }); return null; } catch (e) { return (e as { code?: string }).code; } })()).toBe("usage");
+  expect(await (async () => { try { await hold.main([...hargs([A]).slice(0, -1), H(B)], { stdin: () => "not json", enabledOrgHashes: SYNTH }); return null; } catch (e) { return (e as { code?: string }).code; } })()).toBe("hold_execute_held");
+  expect(await (async () => { try { await marker.main([...margs([A]).slice(0, -1), H(B)], {}, { stdin: () => "not json", enabledOrgHashes: SYNTH }); return null; } catch (e) { return (e as { code?: string }).code; } })()).toBe("marker_execute_held");
   // Production sequences (empty): held for every org.
   expect(await mcode([A], { marker: [], hold: [] })).toBe("marker_execute_held");
   expect(await hcode([A], { marker: [], hold: [] })).toBe("hold_execute_held");

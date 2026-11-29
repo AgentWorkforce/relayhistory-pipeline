@@ -25,12 +25,12 @@ import { sessionPool } from "./backlog-marker.ts";
 const fail = (code: string): never => { throw Object.assign(new Error(code), { code }); };
 const STATEMENT_TIMEOUT_MS = 120_000, LOCK_TIMEOUT_MS = 30_000;
 
-export function parseHoldArgs(argv: readonly string[]): { step: HoldStep; sha: string; dryRun: string | null; orgs: string[] } {
+export function parseHoldArgs(argv: readonly string[]): { step: HoldStep; sha: string; dryRun: string | null; orgs: string[]; waveOrg: string | null } {
   const [cmd, ...rest] = argv;
   if (cmd !== "dry" && cmd !== "install" && cmd !== "seal" && cmd !== "rollback") return fail("usage");
   let values;
   try {
-    ({ values } = parseArgs({ args: [...rest], options: { sha: { type: "string" }, "dry-run": { type: "string" }, org: { type: "string", multiple: true } },
+    ({ values } = parseArgs({ args: [...rest], options: { sha: { type: "string" }, "dry-run": { type: "string" }, org: { type: "string", multiple: true }, "wave-org": { type: "string" } },
       strict: true, allowPositionals: false }));
   } catch { return fail("usage"); }
   if (!/^[0-9a-f]{40}$/u.test(values.sha ?? "")) fail("usage");
@@ -38,7 +38,10 @@ export function parseHoldArgs(argv: readonly string[]): { step: HoldStep; sha: s
   if ((cmd === "dry") !== (dryRun === null) || (dryRun !== null && !/^[1-9][0-9]{0,19}$/u.test(dryRun))) fail("usage");
   let orgs: string[];
   try { orgs = waveOrgList(values.org ?? []); } catch (e) { return fail((e as { code: string }).code); }
-  return { step: cmd, sha: values.sha!, dryRun, orgs };
+  // --wave-org: the intended org (a hash), given separately from --org; every execute needs it, the dry refuses it.
+  const waveOrg = values["wave-org"] ?? null;
+  if ((cmd === "dry") !== (waveOrg === null) || (waveOrg !== null && !/^h_[0-9a-f]{32}$/u.test(waveOrg))) fail("usage");
+  return { step: cmd, sha: values.sha!, dryRun, orgs, waveOrg };
 }
 
 export function holdStdin(line: string, step: HoldStep): { dbUrl: string; approved?: unknown; full?: unknown; evidence?: unknown } {
@@ -79,7 +82,7 @@ export function pgHoldSession(client: { query(text: string, params?: unknown[]):
 export async function main(argv: readonly string[], deps: { stdin?: () => string; /** TESTS ONLY */ enabledOrgHashes?: EnabledOrgHashes } = {}) {
   const a = parseHoldArgs(argv);
   if (a.step !== "dry") {
-    try { const h = a.orgs.map((o) => evidenceHash("org", o)); requireScopeEnabled(h, deps.enabledOrgHashes ?? BACKLOG_OPS_ENABLED_ORG_HASHES, "hold", "hold_execute_held", h.length === 1 ? h[0]! : null); }
+    try { const h = a.orgs.map((o) => evidenceHash("org", o)); requireScopeEnabled(h, deps.enabledOrgHashes ?? BACKLOG_OPS_ENABLED_ORG_HASHES, "hold", "hold_execute_held", a.waveOrg); }
     catch { fail("hold_execute_held"); }
   }
   const input = holdStdin((deps.stdin ?? (() => readFileSync(0, "utf8")))().split("\n")[0] ?? "", a.step);

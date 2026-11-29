@@ -51,6 +51,7 @@ import {
   enabledListsActive,
   requireScopeEnabled,
   isWaveMode,
+  requireWaveFence,
   needsPredecessor,
   type EnabledOrgHashes,
   enabledScope,
@@ -376,6 +377,8 @@ export async function backlogOpsRun(
   const scopeHashes = scope.orgs ? scope.orgs.map((o) => evidenceHash("org", o)) : null;
   const lists = deps.enabledOrgHashes ?? BACKLOG_OPS_ENABLED_ORG_HASHES;
   const position = waveScopePosition(d, scopeHashes, lists);
+  // The wave fence: while a sequence is populated, every execute is wholly outside it, or exactly wave_org.
+  if (isExecute(d.mode)) requireWaveFence(scopeHashes, d.waveOrg ?? null, lists, "backlog_ops_wave_fence");
   const paths0 = backlogOpsPaths(env);
   // Past position 0 an execute (not a rollback) binds org k - 1's completion: its receipt must be that completion.
   if (position !== null && needsPredecessor(d.mode, position)) {
@@ -711,9 +714,11 @@ export function markerWaveBound(env: Record<string, string | undefined>, d: Back
  */
 export function backlogOpsScopeCheck(env: Record<string, string | undefined>, lists: EnabledOrgHashes = BACKLOG_OPS_ENABLED_ORG_HASHES): "checked" | "not_applicable" {
   const d = backlogOpsDispatch(env, undefined, undefined, undefined, undefined, undefined, lists);
-  if (!isWaveMode(d.mode) && !d.waveOrg) return "not_applicable";
+  if (!isWaveMode(d.mode) && !d.waveOrg && !isExecute(d.mode)) return "not_applicable";
   const scope = backlogOpsScope(env);
-  waveScopePosition(d, scope.orgs ? scope.orgs.map((o) => evidenceHash("org", o)) : null, lists);
+  const hashes = scope.orgs ? scope.orgs.map((o) => evidenceHash("org", o)) : null;
+  waveScopePosition(d, hashes, lists);
+  if (isExecute(d.mode)) requireWaveFence(hashes, d.waveOrg ?? null, lists, "backlog_ops_wave_fence");
   return "checked";
 }
 

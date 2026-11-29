@@ -40,6 +40,7 @@ import pg from "pg";
 import { createS3Store, type ObjectStore } from "../src/shared/vendor.ts";
 import { ownerClientConfig } from "../src/shared/owner-pg-config.ts";
 import { MAX_EXPORT_CONCURRENCY, NO_HEAD_PARITY_MAX_AGE_SECONDS, exportAcceptedStages } from "../src/session-ingest/accepted-stage-export.ts";
+import { BACKLOG_OPS_ENABLED_ORG_HASHES, requireCliWaveFence, type EnabledOrgHashes } from "../src/session-ingest/backlog-ops.ts";
 
 const REGION = /^[a-z]{2}(-[a-z]+)+-\d$/;
 const BUCKET = /^(?!.*\.\.)(?!\d+\.\d+\.\d+\.\d+$)[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
@@ -89,12 +90,12 @@ export function resolveNoHeadParity(args: ExportArgs, stdinOrgs: unknown): { org
   return { orgs: [...orgs].sort(), maxAgeSeconds: age };
 }
 
-const VALUE_FLAGS = new Set(["--bucket", "--region", "--org", "--page-size", "--concurrency", "--statement-timeout-ms", "--kms-key-arn",
+const VALUE_FLAGS = new Set(["--wave-org", "--bucket", "--region", "--org", "--page-size", "--concurrency", "--statement-timeout-ms", "--kms-key-arn",
   "--no-head-parity-org", "--no-head-parity-max-age"]);
 const BOOL_FLAGS = new Set(["--dry-run", "--execute"]);
 
 /** Strict parsing: the mode is never implied, and nothing unvalidated reaches a host. */
-export function parseExportArgs(argv: string[]): ExportArgs {
+export function parseExportArgs(argv: string[], waveLists: EnabledOrgHashes = BACKLOG_OPS_ENABLED_ORG_HASHES): ExportArgs {
   const orgs: string[] = [], nhp: string[] = [];
   const one = new Map<string, string>();
   const bools = new Set<string>();
@@ -111,6 +112,10 @@ export function parseExportArgs(argv: string[]): ExportArgs {
   }
   if (bools.has("--dry-run") === bools.has("--execute")) throw new Error("exactly one of --dry-run / --execute is required");
   const mode = bools.has("--execute") ? "execute" : "dry_run";
+  // The wave fence (backlog-ops.ts requireWaveFence), first: while a wave sequence is populated, an execute is unscoped
+  // or touches a sequence org only as exactly that one org, named separately with --wave-org. Refused before anything.
+  if (mode === "execute") requireCliWaveFence(orgs, one.get("--wave-org") ?? null, waveLists);
+  else if (one.has("--wave-org")) throw new Error("--wave-org is only for --execute");
   const bucket = one.get("--bucket") ?? "", region = one.get("--region") ?? "us-east-1";
   if (!BUCKET.test(bucket)) throw new Error("--bucket must be a plain S3 bucket name");
   if (!REGION.test(region)) throw new Error("--region must be an AWS region name like us-east-1");

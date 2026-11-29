@@ -381,7 +381,7 @@ test("the tool: execute is held in code; usage, stdin and errors print fixed cod
   const args = ["--bucket", "transcripts", "--region", "us-east-1", "--sha", SHA, "--authority-run", "1", "--backfill-run", "2", "--full-run", "3", "--reshard-run", "4",
     ...ORGS.flatMap((o) => ["--org", o])];
   const run = (argv: string[], input = "") => spawnSync(process.execPath, [join(root, "scripts/backlog-marker.ts"), ...argv], { input, encoding: "utf8", env: { PATH: process.env.PATH ?? "" } });
-  const held = run(["execute", ...args, "--kms-key-arn", "arn:aws:kms:us-east-1:000000000000:key/00000000-0000-4000-8000-000000000000"]);
+  const held = run(["execute", ...args, "--kms-key-arn", "arn:aws:kms:us-east-1:000000000000:key/00000000-0000-4000-8000-000000000000", "--wave-org", H(ORGS[0]!)]);
   expect(held.stdout.trim()).toBe(JSON.stringify({ refused: "marker_execute_held" }));
   expect(held.status).toBe(1);
   const dup = run(["dry", ...args, "--org", ORGS[0]!]);
@@ -459,7 +459,7 @@ test("dispatch: both marker modes bind AUTHORITY, BACKFILL, FULL and RESHARD; th
   const t = backlogOpsTarget(target), scope = backlogOpsScope(SCOPE_ENV);
   expect(backlogOpsToolArgs(d, t, scope)).toEqual({ script: "scripts/backlog-marker.ts", needsDb: true, args: ["execute", "--bucket", t.bucket, "--region", t.region,
     "--kms-key-arn", t.kmsKeyArn, "--sha", SHA, "--authority-run", RUNS.authority, "--backfill-run", RUNS.backfill, "--full-run", RUNS.full, "--reshard-run", RUNS.reshard,
-    ...ORGS.flatMap((o) => ["--org", o])] });
+    ...ORGS.flatMap((o) => ["--org", o]), "--wave-org", H(ORGS[0]!)] });
   expect(code(() => backlogOpsToolArgs(d, t, backlogOpsScope({})))).toBe("backlog_ops_scope_required");
   expect(backlogOpsRevisionsSince({ BACKLOG_OPS_REVISIONS_SINCE_MS: "1700000000000" }, d)).toBe(1_700_000_000_000);
   expect(backlogOpsCloudflareToken({ BACKLOG_OPS_CLOUDFLARE_TOKEN: "c".repeat(40) }, d)).toBe("c".repeat(40));

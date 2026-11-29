@@ -787,6 +787,21 @@ false). Filling them is its own reviewed commit.
 
   The codes are `backlog_ops_wave_org`, `backlog_ops_<marker|hold|wave>_scope_not_enabled` and
   `backlog_ops_confirmation`.
+- **The wave fence (every execute).** While either sequence is populated, all eleven execute modes fail closed before
+  any credential or mutation (`backlog_ops_wave_fence`; a tool CLI: `wave_fence`). They refuse when:
+  - the run is unscoped;
+  - its scope touches a sequence org without being exactly that one org, named separately as the intended org
+    (`wave_org`; a tool CLI: `--wave-org <hash>`);
+  - the sequences are malformed or disagree.
+
+  The check runs at every entry point:
+  - the scope-check step, for every execute;
+  - the credential step;
+  - each writer's own CLI argument parsing: the backfill, export and drain tools, `backlog-authority.ts execute` and
+    `bridge-release`, `backlog-hold.ts` and `backlog-marker.ts`.
+
+  An execute wholly outside the sequence is unaffected. With the shipped (empty) sequences the fence is a no-op. The
+  rollback keeps its own gates (its hold-dry, `WAVE` and environment approval).
 - **The predecessor.** The org at position k > 0 may act only after org k - 1 completed its WHOLE chain. Every execute
   of org k binds org k - 1's successful `wave-complete-dry` (`predecessor_run`; confirmation `PREDECESSOR <run>`).
   - **Exceptions:** `hold-rollback-execute` (a release must stay possible) and the first org, which takes none.
@@ -823,7 +838,7 @@ false). Filling them is its own reviewed commit.
   | --- | --- | --- |
   | prerequisite-gate job (all steps) | `GITHUB_TOKEN` (`contents`, `actions`, `deployments`: read) | read-only GitHub API for the dispatch and CI gates; no environment, no secret; it refuses an empty sequence or an org outside it before any read |
   | operate: checkout, setup-bun, install | `GITHUB_TOKEN` (checkout, `persist-credentials: false`) and the job's OIDC request capability (`id-token: write` exposes `ACTIONS_ID_TOKEN_REQUEST_*` to every step of the job) | the code at the exact sha and pinned first-party actions; none of them requests a token, and the write role trusts only the execute environment's subject |
-  | operate: **Check the wave-1 enabled scope** | `BACKLOG_OPS_ORGS` only (and the OIDC capability above) | the scope secret itself is the input being validated; a refused scope ends the job here, before any other secret |
+  | operate: **Check the wave-1 enabled scope and the wave fence** (every execute) | `BACKLOG_OPS_ORGS` only (and the OIDC capability above) | the scope secret itself is the input being validated; a refused scope ends the job here, before any other secret |
   | operate: recheck, artifact downloads (the predecessor's and every completion step's receipt) | `GITHUB_TOKEN` | read-only gate recheck and downloads of bound receipts (counts, hashes, run ids); no secret |
   | operate: Run the backlog tool | the owner DB URL, the Cloudflare token (marker), `BACKLOG_OPS_ORGS`, the protected variables, and the OIDC exchange for the role session (`wave-complete-dry`: none of the DB URL, token or role is read) | reached only when the scope check passed. The step then checks the scope and the predecessor again before reading any credential, and the tool checks its `--org` a third time |
 

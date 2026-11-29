@@ -74,7 +74,7 @@ test("dispatch: hold-dry binds nothing; every execute is held in code, binds a h
     BACKLOG_OPS_CONFIRMATION: `HOLD-INSTALL-EXECUTE ${SHA} DRY 801 WAVE ${W}` }))).toBe("backlog_ops_wave_id");
   const t = backlogOpsTarget(target), scope = backlogOpsScope(SCOPE_ENV);
   expect(backlogOpsToolArgs(seal, t, scope)).toEqual({ script: "scripts/backlog-hold.ts", needsDb: true,
-    args: ["seal", "--sha", SHA, "--dry-run", "803", ...ORGS.flatMap((o) => ["--org", o])] });
+    args: ["seal", "--sha", SHA, "--dry-run", "803", ...ORGS.flatMap((o) => ["--org", o]), "--wave-org", H(A)] });
   expect(code(() => backlogOpsToolArgs(seal, t, backlogOpsScope({})))).toBe("backlog_ops_scope_required");
 });
 
@@ -152,7 +152,7 @@ test("the receipt schema is exact and self-consistent; the tool's executes are h
   expect(holdReceiptSummary({ refused: `x ${A}` }, { step: "seal", orgs: ORGS }).summary).toEqual({ refused: "internal_error" });
   const root = fileURLToPath(new URL("../../../", import.meta.url));
   for (const step of ["install", "seal", "rollback"]) {
-    const r = spawnSync(process.execPath, [join(root, "scripts/backlog-hold.ts"), step, "--sha", SHA, "--dry-run", "801", "--org", A, "--org", B], { input: "", encoding: "utf8",
+    const r = spawnSync(process.execPath, [join(root, "scripts/backlog-hold.ts"), step, "--sha", SHA, "--dry-run", "801", "--org", A, "--org", B, "--wave-org", H(A)], { input: "", encoding: "utf8",
       env: { PATH: process.env.PATH ?? "" } });
     expect(r.stdout.trim()).toBe(JSON.stringify({ refused: "hold_execute_held" }));
     expect(r.stdout + r.stderr).not.toContain(A);

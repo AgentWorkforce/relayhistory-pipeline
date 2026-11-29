@@ -42,7 +42,8 @@ const fail = (code: string): never => { throw Object.assign(new Error(code), { c
 const RUN_ID = /^[1-9][0-9]{0,19}$/u;
 
 export interface MarkerArgs { command: "dry" | "execute"; bucket: string; region: string; kmsKeyArn?: string; sha: string; orgs: string[];
-  runs: { authority: string; backfill: string; full: string; reshard: string }; concurrency: number }
+  runs: { authority: string; backfill: string; full: string; reshard: string }; concurrency: number;
+  /** execute only: the intended org's hash, given separately from --org (the wave fence). */ waveOrg: string | null }
 export function parseMarkerArgs(argv: readonly string[]): MarkerArgs {
   const [command, ...rest] = argv;
   if (command !== "dry" && command !== "execute") return fail("usage");
@@ -50,7 +51,7 @@ export function parseMarkerArgs(argv: readonly string[]): MarkerArgs {
   try {
     ({ values } = parseArgs({ args: [...rest], options: { bucket: { type: "string" }, region: { type: "string" }, "kms-key-arn": { type: "string" },
       sha: { type: "string" }, org: { type: "string", multiple: true }, "authority-run": { type: "string" }, "backfill-run": { type: "string" },
-      "full-run": { type: "string" }, "reshard-run": { type: "string" }, concurrency: { type: "string" } }, strict: true, allowPositionals: false }));
+      "full-run": { type: "string" }, "reshard-run": { type: "string" }, concurrency: { type: "string" }, "wave-org": { type: "string" } }, strict: true, allowPositionals: false }));
   } catch { return fail("usage"); }
   if (!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/u.test(values.bucket ?? "") || !/^[a-z]{2}(-gov)?-[a-z]+-[0-9]$/u.test(values.region ?? "") ||
       !/^[0-9a-f]{40}$/u.test(values.sha ?? "")) fail("usage");
@@ -62,8 +63,11 @@ export function parseMarkerArgs(argv: readonly string[]): MarkerArgs {
   if (c !== undefined && !/^[1-9][0-9]?$/u.test(c)) fail("usage");
   let orgs: string[];
   try { orgs = waveOrgList(values.org ?? []); } catch (e) { return fail((e as { code: string }).code); }
+  // --wave-org: the intended org (a hash), given separately from --org; execute needs it, the dry refuses it.
+  const waveOrg = values["wave-org"] ?? null;
+  if ((command === "dry") !== (waveOrg === null) || (waveOrg !== null && !/^h_[0-9a-f]{32}$/u.test(waveOrg))) fail("usage");
   return { command, bucket: values.bucket!, region: values.region!, ...(values["kms-key-arn"] ? { kmsKeyArn: values["kms-key-arn"] } : {}), sha: values.sha!,
-    orgs, runs, concurrency: waveConcurrency(c === undefined ? WAVE_DEFAULT_CONCURRENCY : Number(c), orgs.length) };
+    orgs, runs, waveOrg, concurrency: waveConcurrency(c === undefined ? WAVE_DEFAULT_CONCURRENCY : Number(c), orgs.length) };
 }
 
 export interface MarkerStdin { dbUrl: string; cloudflareToken: string; baseline: unknown; ledgerBucket: string | null; bound: unknown;
@@ -161,7 +165,7 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv, deps
   const args = parseMarkerArgs(argv);
   // The switch, or every --org inside the reviewed two-hash allow-list (backlog-ops.ts); a refusal names no org.
   if (args.command === "execute") {
-    try { const h = args.orgs.map((o) => evidenceHash("org", o)); requireScopeEnabled(h, deps.enabledOrgHashes ?? BACKLOG_OPS_ENABLED_ORG_HASHES, "marker", "marker_execute_held", h.length === 1 ? h[0]! : null); }
+    try { const h = args.orgs.map((o) => evidenceHash("org", o)); requireScopeEnabled(h, deps.enabledOrgHashes ?? BACKLOG_OPS_ENABLED_ORG_HASHES, "marker", "marker_execute_held", args.waveOrg); }
     catch { fail("marker_execute_held"); }
   }
   const input = markerStdin((deps.stdin ?? (() => readFileSync(0, "utf8")))().split("\n")[0] ?? "", args.command);

@@ -326,11 +326,12 @@ jobs:
           bun-version: 1.4.2
       - name: Install without credentials
         run: bun install --frozen-lockfile
-      # The wave-1 enable (one org at a time): the scope must be EXACTLY wave_org, one org of the reviewed sequence. This
+      # The wave-1 enable (one org at a time) and the wave fence (every execute): a wave mode's scope must be EXACTLY
+      # wave_org, one org of the reviewed sequence, and no execute may touch a sequence org otherwise. This
       # step gets the BACKLOG_OPS_ORGS secret and nothing else, and runs before every step that holds another secret, so a
       # refused scope ends the job before the database URL, the Cloudflare token or the role session reach any step.
-      - name: Check the wave-1 enabled scope (marker and hold executes, wave-complete-dry, any run naming wave_org)
-        if: inputs.mode == 'marker-execute' || (startsWith(inputs.mode, 'hold-') && endsWith(inputs.mode, '-execute')) || inputs.mode == 'wave-complete-dry' || inputs.wave_org != ''
+      - name: Check the wave-1 enabled scope and the wave fence (every execute, wave-complete-dry, any run naming wave_org)
+        if: endsWith(inputs.mode, '-execute') || inputs.mode == 'wave-complete-dry' || inputs.wave_org != ''
         env:
           BACKLOG_OPS_ORGS: ${{ secrets.BACKLOG_OPS_ORGS }}
         run: bun scripts/backlog-ops-scope-check.ts
