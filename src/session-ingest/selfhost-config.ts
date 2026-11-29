@@ -108,9 +108,13 @@
  *                                    collector needs ANALYTICS_DEPLOYMENT_ID, ANALYTICS_COLLECTOR_URL (the full
  *                                    in-cluster URL ending in /v1/events) and ANALYTICS_COLLECTOR_TOKEN (Secret-injected)
  *
+ * INGEST_ACCEPTANCE_MODE=buffered opts into synchronous SQL buffered receipts only, with
+ * INGEST_EXPECT_GENERATION matching the compiled schema, INGEST_INLINE_MAX_SESSIONS=0 and replica off.
+ * It requires key root 96bulls and an independently authorized publisher frontier; no frontier is created.
+ * Async/drain admission, S3 ledger, generation overlap, direct upload, per-session selection erase and operator erase stay refused in this mode.
+ *
  * Refused when enabled (they describe hosted-only edges this process does not have):
- * INGEST_ACCEPTANCE_MODE other than canonical, INGEST_INLINE_MAX_SESSIONS (no fan-out queue: every
- * batch is written inline, see selfhost-server.ts), INGEST_REPLICA_MODE other than off,
+ * other acceptance modes, INGEST_INLINE_MAX_SESSIONS outside the explicit buffered mode, INGEST_REPLICA_MODE other than off,
  * INGEST_CUSTODY_SOURCE other than relayhistory/unset, INGEST_PRIVACY_AUTHORITY other than neon/unset,
  * INGEST_SIGNING_KEY (the relayhistory HMAC is never accepted here).
  *
@@ -227,6 +231,8 @@ export interface SelfhostIngestSettings {
   /** Discrete pg fields; no URL query string ever reaches pg. */
   pool: pg.PoolConfig;
   keyRoot: string;
+  /** Explicit Node SQL buffered publication; absent preserves canonical acceptance. */
+  bufferedGeneration?: string;
   maxPerUser: number;
   maxPerOrg: number;
   /** RELAYHISTORY_SELFHOST_SESSION_SELECTION: serve the per-session erase route. Default off. */
@@ -530,8 +536,8 @@ function refuseHostedOnly(env: NodeJS.ProcessEnv): void {
   const refuse = (name: string, why: string) => {
     throw new Error(`96bulls: the self-host session ingest refuses ${name} (${why})`);
   };
-  if (set("INGEST_ACCEPTANCE_MODE") && env.INGEST_ACCEPTANCE_MODE!.trim() !== "canonical") refuse("INGEST_ACCEPTANCE_MODE", "only canonical");
-  if (set("INGEST_INLINE_MAX_SESSIONS")) refuse("INGEST_INLINE_MAX_SESSIONS", "every batch is written inline; there is no fan-out queue");
+  if (set("INGEST_ACCEPTANCE_MODE") && env.INGEST_ACCEPTANCE_MODE!.trim() !== "canonical" && env.INGEST_ACCEPTANCE_MODE !== "buffered") refuse("INGEST_ACCEPTANCE_MODE", "unsupported mode");
+  if (set("INGEST_INLINE_MAX_SESSIONS") && env.INGEST_ACCEPTANCE_MODE !== "buffered") refuse("INGEST_INLINE_MAX_SESSIONS", "every batch is written inline; there is no fan-out queue");
   if (set("INGEST_REPLICA_MODE") && env.INGEST_REPLICA_MODE!.trim() !== "off") refuse("INGEST_REPLICA_MODE", "no Neon replica");
   if (set("INGEST_CUSTODY_SOURCE") && env.INGEST_CUSTODY_SOURCE!.trim() !== "relayhistory") refuse("INGEST_CUSTODY_SOURCE", "no custody source");
   if (set("INGEST_PRIVACY_AUTHORITY") && env.INGEST_PRIVACY_AUTHORITY!.trim() !== "neon") refuse("INGEST_PRIVACY_AUTHORITY", "no custody source");
@@ -594,6 +600,24 @@ function selfhostLedger(env: NodeJS.ProcessEnv, s: { sessionSelection: boolean; 
   return "s3";
 }
 
+/** Node-only, explicit SQL buffered admission. This does not install publication frontiers. */
+export function selfhostBufferedGeneration(env: NodeJS.ProcessEnv, keyRoot: string): string | undefined {
+  if (env.INGEST_ACCEPTANCE_MODE !== "buffered") return undefined;
+  const generation = env.INGEST_EXPECT_GENERATION;
+  const refuse = () => { throw new Error("96bulls: INGEST_ACCEPTANCE_MODE needs SQL, INGEST_EXPECT_GENERATION, INGEST_INLINE_MAX_SESSIONS=0 and supported synchronous settings"); };
+  if (typeof generation !== "string" || !/^[a-f0-9]{64}$/.test(generation) || keyRoot !== "96bulls"
+      || ![undefined, "", "sql"].includes(env.INGEST_LEDGER)
+      || env.INGEST_INLINE_MAX_SESSIONS !== "0"
+      || ![undefined, "", "off"].includes(env.INGEST_REPLICA_MODE)
+      || ![undefined, "", "sync"].includes(env.SELFHOST_INGEST_ADMISSION)
+      || (env.INGEST_ACCEPT_GENERATIONS?.trim() ?? "") !== ""
+      || (env.HISTORY_UPLOAD_DIRECT?.trim() ?? "") !== "" && env.HISTORY_UPLOAD_DIRECT !== "off"
+      || env.RELAYHISTORY_SELFHOST_SESSION_SELECTION === "true"
+      || ["SESSION_ERASE_API_ENABLED", "SESSION_ERASE_FENCE_ENFORCED", "SESSION_ERASE_BYTES_ENABLED"].some(name => env[name] === "1")
+      || ["INGEST_LEDGER_LOG_COMMIT", "INGEST_LEDGER_LOG_ERASE"].some(name => ![undefined, "", "off"].includes(env[name]))) refuse();
+  return generation;
+}
+
 /** Parse everything once at startup. Errors name the variable, never its value. */
 export function selfhostIngestConfig(env: NodeJS.ProcessEnv = process.env): SelfhostIngestConfig {
   if (!selfhostIngestEnabled(env)) return { enabled: false, port: port(env) };
@@ -619,6 +643,7 @@ export function selfhostIngestConfig(env: NodeJS.ProcessEnv = process.env): Self
   need(env, "LOCKER_BUCKET");
   const keyRoot = env.INGEST_KEY_ROOT?.trim() || "96bulls";
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u.test(keyRoot)) throw new Error("96bulls: INGEST_KEY_ROOT must be a single key segment");
+  const bufferedGeneration = selfhostBufferedGeneration(env, keyRoot);
   const admission = selfhostAdmissionSettings(env);
   const eraseRuntime = eraseRuntimeSettings(env, sessionErase, admission);
   const uploadDirect = selfhostUploadDirectSettings(env, keyRoot, admission);
@@ -640,6 +665,7 @@ export function selfhostIngestConfig(env: NodeJS.ProcessEnv = process.env): Self
     introspectSecret,
     pool: { ...target, ssl, max: bounded(env, SELFHOST_INGEST_POOL_MAX_VAR, 4, 1, 32) },
     keyRoot,
+    ...(bufferedGeneration ? { bufferedGeneration } : {}),
     maxPerUser: bounded(env, "INGEST_MAX_PER_USER", 4, 1, 1000),
     maxPerOrg: bounded(env, "INGEST_MAX_PER_ORG", 32, 1, 1000),
     sessionSelection,

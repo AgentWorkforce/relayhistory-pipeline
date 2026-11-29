@@ -73,6 +73,7 @@
  * included, which is stripped) can assert identity. Bodies, tokens and header
  * values are never logged.
  */
+import { derivedSchemaAssets } from "../session-pipeline/derived-schema.ts";
 import { sqlUploadConsentStore } from "./upload-consent-sql.ts";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -254,8 +255,8 @@ export function selfhostS3Ledger(keyRoot: string, parts: Pick<RuntimeParts, "run
     parts.store, keyRoot);
 }
 
-/** The ingest app over the given parts. Canonical acceptance, inline writes, no fan-out, no replica, no custody. */
-export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "keyRoot" | "maxPerUser" | "maxPerOrg" | "admission"> & Partial<Pick<SelfhostIngestSettings, "sessionSelection" | "sessionErase" | "heartbeatAccept" | "claimLockBusy" | "uploadDirect" | "capturePolicyUploads" | "uploadConsent" | "ledger" | "ledgerLogCommit" | "ledgerLogErase" | "s3TenantLimit" | "s3EraseFence">>, parts: RuntimeParts, options: SelfhostRuntimeOptions = {}): SelfhostIngestRuntime {
+/** The ingest app over the given parts. Canonical by default; explicit SQL buffered receipts use the same app. No fan-out, replica or custody. */
+export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "keyRoot" | "maxPerUser" | "maxPerOrg" | "admission"> & Partial<Pick<SelfhostIngestSettings, "sessionSelection" | "sessionErase" | "heartbeatAccept" | "claimLockBusy" | "uploadDirect" | "capturePolicyUploads" | "uploadConsent" | "ledger" | "ledgerLogCommit" | "ledgerLogErase" | "s3TenantLimit" | "s3EraseFence" | "eraseFenceEnforced" | "eraseBytesEnabled" | "bufferedGeneration">>, parts: RuntimeParts, options: SelfhostRuntimeOptions = {}): SelfhostIngestRuntime {
   const sessionSelection = settings.sessionSelection === true;
   const verified = new WeakMap<Request, IngestIdentity>();
   // INGEST_LEDGER=s3 (decision 0005, selfhost-config.ts): ONE S3 ledger for the synchronous path, the async
@@ -284,7 +285,10 @@ export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "ke
   if (eraseFence && logCommit) throw new Error("96bulls: INGEST_S3_ERASE_FENCE=on refuses INGEST_LEDGER_LOG_COMMIT=on");
   // INGEST_LEDGER_LOG_ERASE=on (parsed at config, refused there without s3 + log commit): refused again here.
   if (settings.ledgerLogErase && !logCommit) throw new Error("96bulls: INGEST_LEDGER_LOG_ERASE=on needs INGEST_LEDGER=s3 and INGEST_LEDGER_LOG_COMMIT=on");
-  const ledger: Ledger = s3 ? selfhostS3Ledger(settings.keyRoot, parts, tenantLimit ? tenantLimiter() : undefined, { logModeGuard: logCommit, logErase: settings.ledgerLogErase === true, logger: options.log ?? log }) : sqlLedger(parts.run, { acceptanceMode: "canonical", selfhostSelectionErase: sessionSelection });
+  const acceptanceMode = settings.bufferedGeneration === undefined ? "canonical" as const : "buffered" as const;
+  if (acceptanceMode === "buffered" && (s3 || sessionSelection || settings.keyRoot !== "96bulls" || settings.admission || settings.uploadDirect || settings.sessionErase?.enabled || settings.eraseFenceEnforced || settings.eraseBytesEnabled))
+    throw new Error("96bulls: INGEST_ACCEPTANCE_MODE has unsupported runtime settings");
+  const ledger: Ledger = s3 ? selfhostS3Ledger(settings.keyRoot, parts, tenantLimit ? tenantLimiter() : undefined, { logModeGuard: logCommit, logErase: settings.ledgerLogErase === true, logger: options.log ?? log }) : sqlLedger(parts.run, { acceptanceMode, ...(settings.bufferedGeneration ? { expectedGeneration: settings.bufferedGeneration } : {}), selfhostSelectionErase: sessionSelection });
   // INGEST_SEAL_WORKERS (seal-pool.ts, default 0): the raw-chunk seal on worker threads, same bytes.
   // Off: {}, so the routed spread below stands as today. On: the pool's sealer overrides it (TS engine only).
   const { sealPool, ...sealerDeps } = sealPoolDeps(process.env);
@@ -303,7 +307,7 @@ export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "ke
   const deliver: DeliverDeps = {
     ledger,
     ...(withSessionWrites ? { withSessionWrites } : {}),
-    acceptanceMode: "canonical",
+    acceptanceMode,
     // SCRUB_ENGINE=wasm-bindgen: the sealer bound to the verified instance; otherwise {} (unchanged).
     target: { store: parts.store, keyRoot: settings.keyRoot, ...routedRawChunkSealerDeps(), ...sealerDeps, ...(options.nowMs ? { now: () => new Date(options.nowMs!()) } : {}) },
     // Slot TTL past any request this process serves, so a lost release frees itself (Worker: 90).
@@ -825,6 +829,11 @@ export async function startSelfhostIngestService(
   options: { host?: string; port?: number; build?: RuntimeBuilder } = {},
 ): Promise<SelfhostIngestService> {
   const config = selfhostIngestConfig(env);
+  if (config.enabled && config.bufferedGeneration !== undefined) {
+    const assets = await derivedSchemaAssets();
+    if (assets.expected.generation !== config.bufferedGeneration)
+      throw new Error("96bulls: INGEST_EXPECT_GENERATION must match the compiled generation");
+  }
   const runtime = config.enabled ? await (options.build ?? productionRuntime)(config, env) : null;
   const server = selfhostIngestHttpServer(runtime);
   try {

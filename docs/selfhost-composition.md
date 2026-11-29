@@ -38,6 +38,24 @@ whole table.
 The worker port serves probes only. It must never be reachable from outside
 the cluster.
 
+### Explicit Node buffered receipts
+
+`SERVICE=session-ingest` keeps canonical inline acceptance by default. To stage
+SQL receipts for a separately authorized publisher, explicitly set
+`INGEST_ACCEPTANCE_MODE=buffered`, `INGEST_EXPECT_GENERATION` to the image's
+compiled schema generation, `INGEST_INLINE_MAX_SESSIONS=0` and
+`INGEST_REPLICA_MODE=off`. This mode requires the SQL ledger and key root
+`96bulls`; startup checks the compiled generation before opening the database,
+object store or listener. A successful delivery acknowledges the durable stage
+and outbox, rather than an already published canonical manifest.
+
+This opt-in does not provision publication frontiers, privacy/retention admission,
+receipt authority or publisher credentials. Their existing SQL gates remain in
+force. It does not qualify production frontier installation. Async/drain
+admission, the S3 ledger, generation overlap, direct upload, per-session selection
+erase and operator erase are refused in this mode. Existing canonical and
+S3-ledger configurations keep their prior behavior.
+
 ### `SERVICE=session-publication`
 
 This is the canonical publisher (`publication-main.ts`, `--continuous`)

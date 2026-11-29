@@ -6,6 +6,8 @@
  * the role's grants; PGlite has no real login, so startup admission, which refuses
  * SET ROLE, is tested over real-login rows below), and the store is a scratch fs store.
  */
+import { derivedSchemaAssets } from "../../session-pipeline/derived-schema.ts";
+import { initializeFixtureSeatClock } from "./ordered-support.ts";
 import { sqlUploadConsentStore } from "../upload-consent-sql.ts";
 import { UPLOAD_CONSENT_REQUIRED } from "../upload-consent.ts";
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
@@ -74,6 +76,19 @@ async function database(): Promise<{ db: PGlite; run: SqlRun; runAs: (role: stri
     return next;
   };
   return { db, run: runAs("bulls96_session_ingest"), runAs };
+}
+
+/** Explicit synthetic owner admission, only in this disposable PGlite test. No frontier is created. */
+async function bufferedDatabase(generation: string) {
+  const d = await database();
+  await d.db.exec("CREATE TABLE IF NOT EXISTS sessions.__96bulls_role_validation(name text PRIMARY KEY,generation text,status text,updated_at timestamptz DEFAULT now())");
+  await d.db.query("INSERT INTO sessions.__96bulls_role_validation(name,generation,status) VALUES('session_directory_search_worker',$1,'pass') ON CONFLICT(name) DO UPDATE SET generation=excluded.generation,status=excluded.status", [generation]);
+  await d.db.exec("SET ROLE bulls96_session_ingest_seeder");
+  try { await d.db.query("SELECT sessions.ingest_seed_fence_baseline($1::jsonb)", [JSON.stringify({ org_id: TENANT.orgId, workspace_id: TENANT.workspaceId, user_id: TENANT.userId, deletions: [], resets: [] })]); }
+  finally { await d.db.exec("RESET ROLE"); }
+  await d.db.query("INSERT INTO sessions.ingest_buffer_admission VALUES($1,$2,$2,$2,clock_timestamp()+interval '1 hour',repeat('3',64))", [TENANT.orgId, generation]);
+  await initializeFixtureSeatClock(d.db, generation);
+  return d;
 }
 
 type Answer = { status: number; body?: unknown } | "hang";
@@ -155,6 +170,46 @@ const deliveryBody = async (id = "e1", over: Parameters<typeof batch>[1] = {}) =
 const post = (url: string, body: string, headers: Record<string, string> = {}) =>
   fetch(url, { method: "POST", body, headers: { "content-type": "application/json", authorization: `Bearer ${TOKEN}`, ...headers } });
 const code = async (res: Response) => ((await res.json()) as { error: { code: string } }).error.code;
+
+describe("explicit Node SQL buffered publication", () => {
+  const buffered = (generation: string): NodeJS.ProcessEnv => ({ INGEST_ACCEPTANCE_MODE: "buffered", INGEST_EXPECT_GENERATION: generation, INGEST_INLINE_MAX_SESSIONS: "0", INGEST_REPLICA_MODE: "off" });
+  test("canonical settings/default shape and existing whitespace handling stay unchanged", () => {
+    const good = env("http://127.0.0.1:9");
+    const a = selfhostIngestConfig(good), b = selfhostIngestConfig({ ...good, INGEST_ACCEPTANCE_MODE: " canonical " });
+    expect(a).toEqual(b); expect(a).not.toHaveProperty("bufferedGeneration");
+  });
+  test("explicit buffered settings fail closed on missing or unsupported combinations", () => {
+    const good = { ...env("http://127.0.0.1:9"), ...buffered("a".repeat(64)) };
+    expect(selfhostIngestConfig(good)).toHaveProperty("bufferedGeneration", "a".repeat(64));
+    for (const edit of [{ INGEST_EXPECT_GENERATION: "" }, { INGEST_EXPECT_GENERATION: "private-invalid-value" }, { INGEST_INLINE_MAX_SESSIONS: "" }, { INGEST_INLINE_MAX_SESSIONS: "1" }, { INGEST_KEY_ROOT: "other" }, { INGEST_LEDGER: "s3" }, { INGEST_REPLICA_MODE: "required" }, { SELFHOST_INGEST_ADMISSION: "async" }, { SELFHOST_INGEST_ADMISSION: "drain" }, { HISTORY_UPLOAD_DIRECT: "on" }, { INGEST_ACCEPT_GENERATIONS: "a".repeat(64) }, { INGEST_LEDGER_LOG_COMMIT: "on" }, { RELAYHISTORY_SELFHOST_SESSION_SELECTION: "true" }, { SESSION_ERASE_FENCE_ENFORCED: "1" }, { SESSION_ERASE_BYTES_ENABLED: "1" }, { SESSION_ERASE_API_ENABLED: "1", SESSION_ERASE_API_SECRET: "synthetic-only-".repeat(4) }])
+      expect(() => selfhostIngestConfig({ ...good, ...edit })).toThrow();
+  });
+  test("a generation mismatch refuses before runtime builder, store, database or listen", async () => {
+    const actual = (await derivedSchemaAssets()).expected.generation;
+    const wrong = actual === "a".repeat(64) ? "b".repeat(64) : "a".repeat(64); let builds = 0;
+    await expect(startSelfhostIngestService(env("http://127.0.0.1:9", buffered(wrong)), { host: "127.0.0.1", port: 0, build: async () => { builds++; throw Error("must not build"); } })).rejects.toThrow("INGEST_EXPECT_GENERATION");
+    expect(builds).toBe(0);
+  });
+  test("packaged HTTP path returns a durable staged ACK/outbox without an inline manifest or frontier", async () => {
+    const generation = (await derivedSchemaAssets()).expected.generation;
+    const rc = await relaycontrol(() => active(["rth:sync"])); const d = await bufferedDatabase(generation); const fs = scratchStore(); cleanups.push(fs.done);
+    const built: RuntimeBuilder = async (settings, e) => selfhostIngestRuntime(settings, { run: d.run, store: fs.store, verify: relaycontrolIngestIdentity(settings, selfhostIntrospector(settings, e)), ready: async () => true, close: async () => {} });
+    const service = await startSelfhostIngestService(env(rc.url, buffered(generation)), { host: "127.0.0.1", port: 0, build: built }); cleanups.push(() => service.close());
+    const body = await deliveryBody("buffered-event"), url = `http://127.0.0.1:${service.port}/v1/delivery/batches`;
+    const first = await post(url, body); expect(first.status).toBe(200); const receipt = await first.json() as { receiptId: string }; expect(receipt.receiptId).toMatch(/^rhr_/);
+    const stages = await d.db.query<{ receipt_state: string; cleanup_state: string; stage_key: string }>("SELECT receipt_state,cleanup_state,stage_key FROM sessions.ingest_stage_intents");
+    expect(stages.rows).toHaveLength(1); expect(stages.rows[0]).toMatchObject({ receipt_state: "acknowledged", cleanup_state: "live" });
+    expect((await d.db.query("SELECT state FROM sessions.ingest_buffer_outbox")).rows).toEqual([{ state: "buffered" }]);
+    expect((await d.db.query("SELECT count(*)::int AS n FROM sessions.ingest_publication_frontiers")).rows).toEqual([{ n: 0 }]);
+    const keys = await chunkKeys(fs.store); expect(keys).toEqual([stages.rows[0]!.stage_key]); expect(keys[0]).toContain("/buffered-batches/");
+    const replay = await post(url, body); expect(replay.status).toBe(200); expect((await replay.json() as { receiptId: string }).receiptId).toBe(receipt.receiptId);
+    expect((await d.db.query("SELECT count(*)::int AS n FROM sessions.ingest_stage_intents")).rows).toEqual([{ n: 1 }]);
+    // Config matches the image, but DB authority drifts: existing generation fence still refuses the next batch.
+    await d.db.query("UPDATE sessions.__96bulls_role_validation SET generation=$1", ["f".repeat(64)]);
+    const refused = await post(url, await deliveryBody("drift-event", { batch_id: "generation-drift" })); expect(refused.status).toBe(503);
+    expect((await d.db.query("SELECT count(*)::int AS n FROM sessions.ingest_stage_intents")).rows).toEqual([{ n: 1 }]);
+  });
+});
 
 describe("self-host ingest edge over node:http", () => {
   test("accepts a Desktop batch whose relaycontrol token grants rth:sync; re-introspects every request", async () => {
