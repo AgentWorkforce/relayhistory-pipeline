@@ -188,6 +188,13 @@ export interface SessionPipelineInputs {
    */
   relayfacts?: boolean;
   /**
+   * Overlap alerts (src/session-intel/pr-overlap/config.ts): rendered as OVERLAP_ALERTS_* on the function, so the
+   * analysis tick warns about colliding pull requests for these workspaces only. The credentials are the secret's
+   * `overlap_alerts` field, never here. Needs analysis jobs on with a model key. Absent: no var rendered, env
+   * byte-identical to before. The workspace ids and repositories belong in the private stage inputs.
+   */
+  overlapAlerts?: OverlapAlertsSetting;
+  /**
    * Which optional schedule groups this stage declares at all (EventBridge rule plus its invoke permission).
    * Each key is its own reviewed deploy phase (transcript-store.ts), so a stage adds them one at a time:
    * a group that is not listed renders no resources, and its lane cannot be enabled. Absent: none declared.
@@ -330,7 +337,7 @@ export function assertSessionPipelineInputs(p: unknown, refuse: (why: string) =>
     refuse("transcriptStore.sessionPipeline must be a plain object");
   const v = p as Record<string, unknown>;
   for (const k of Object.keys(v))
-    if (k !== "searchIndex" && k !== "replayPages" && k!=="analysisCache" && k !== "legacyReadSource" && k !== "desktopCatalog" && k !== "maxConcurrency" && k !== "reconcileMinutes" && k !== "briefs" && k !== "semanticCopy" && k !== "analysisJobs" && k !== "bufferedSearchFeed" && k !== "bufferedErasureDelete" && k !== "neonExit" && k !== "relayfacts" && k !== "schedules" && k !== "streamReconcile" && k !== "summaryRegen" && k !== "skipCurrent" && k !== "searchPreRead" && k !== "pointerPreRead" && k !== "pointerSkipOriginBucket") refuse(`transcriptStore.sessionPipeline.${k} is not a known setting`);
+    if (k !== "searchIndex" && k !== "replayPages" && k!=="analysisCache" && k !== "legacyReadSource" && k !== "desktopCatalog" && k !== "maxConcurrency" && k !== "reconcileMinutes" && k !== "briefs" && k !== "semanticCopy" && k !== "analysisJobs" && k !== "bufferedSearchFeed" && k !== "bufferedErasureDelete" && k !== "neonExit" && k !== "relayfacts" && k !== "overlapAlerts" && k !== "schedules" && k !== "streamReconcile" && k !== "summaryRegen" && k !== "skipCurrent" && k !== "searchPreRead" && k !== "pointerPreRead" && k !== "pointerSkipOriginBucket") refuse(`transcriptStore.sessionPipeline.${k} is not a known setting`);
   if (v.searchIndex !== undefined && typeof v.searchIndex !== "boolean") refuse("transcriptStore.sessionPipeline.searchIndex must be a boolean");
   if (v.replayPages !== undefined && typeof v.replayPages !== "boolean") refuse("transcriptStore.sessionPipeline.replayPages must be a boolean");
   if(v.analysisCache!==undefined&&typeof v.analysisCache!=="boolean")refuse("transcriptStore.sessionPipeline.analysisCache must be a boolean");
@@ -338,6 +345,7 @@ export function assertSessionPipelineInputs(p: unknown, refuse: (why: string) =>
   // Mirrors lambda.ts lambdaEnv: Neon exit admits readers only with explicit frozen-copy provenance.
   // Before the analysisCache grant refusal below, so a missing source is refused by name.
   if (v.relayfacts !== undefined && typeof v.relayfacts !== "boolean") refuse("transcriptStore.sessionPipeline.relayfacts must be a boolean");
+  if (v.overlapAlerts !== undefined) overlapAlertsSetting(v.overlapAlerts, refuse);
   if (v.neonExit !== undefined) {
     if (v.neonExit !== true) refuse("transcriptStore.sessionPipeline.neonExit must be true (omit for off)");
     if (v.analysisCache === true && v.legacyReadSource !== "frozen-supabase") refuse('transcriptStore.sessionPipeline.neonExit with analysisCache: true requires legacyReadSource: "frozen-supabase"');
@@ -731,6 +739,7 @@ export function sessionPipelineEnv(i: { stage: string; bucket: string; names: Se
     ...(i.p.neonExit === true ? { SESSIONS_NEON_EXIT: "true" } : {}),
     // Only when armed, so a default deploy leaves the relayfacts extractor at its source default of off.
     ...(i.p.relayfacts === true ? { SUMMARY_DECISION_RECORDS_ENABLED: "true" } : {}),
+    ...overlapAlertsEnv(i.p.overlapAlerts),
     ...summaryRegenEnv(i.p.summaryRegen),
   };
 }
@@ -1001,3 +1010,45 @@ export const sessionPipelineWiring = (
       notification: bucketNotificationConfiguration(names.queueArn, i.uploadQueueArn),
     };
   });
+
+export interface OverlapAlertsSetting {
+  workspaces: string[];
+  pollWorkspace: string;
+  repos: string[];
+  recipient: string;
+  relaycastApi: string;
+  githubAppId: string;
+  githubInstallationId: string;
+  model?: string;
+}
+
+const OVERLAP_KEYS = ["workspaces", "pollWorkspace", "repos", "recipient", "relaycastApi", "githubAppId", "githubInstallationId", "model"];
+export function overlapAlertsSetting(v: unknown, refuse: (m: string) => never): OverlapAlertsSetting {
+  const at = "transcriptStore.sessionPipeline.overlapAlerts";
+  if (!v || typeof v !== "object" || Array.isArray(v)) refuse(`${at} must be an object`);
+  const o = v as Record<string, unknown>;
+  for (const k of Object.keys(o)) if (!OVERLAP_KEYS.includes(k)) refuse(`${at}.${k} is not a known setting`);
+  const ids = (x: unknown) => Array.isArray(x) && x.length > 0 && x.every((s) => typeof s === "string" && /^[\w-]{1,128}$/u.test(s));
+  if (!ids(o.workspaces)) refuse(`${at}.workspaces must be a non-empty list of workspace ids`);
+  if (typeof o.pollWorkspace !== "string" || !(o.workspaces as string[]).includes(o.pollWorkspace)) refuse(`${at}.pollWorkspace must be one of workspaces`);
+  if (!Array.isArray(o.repos) || !o.repos.length || !o.repos.every((r) => typeof r === "string" && /^[\w.-]+\/[\w.-]+$/u.test(r))) refuse(`${at}.repos must be a non-empty list of owner/name`);
+  if (typeof o.recipient !== "string" || !/^[\w.-]{1,128}$/u.test(o.recipient)) refuse(`${at}.recipient must be an Agent Relay name`);
+  if (typeof o.relaycastApi !== "string" || !/^https:\/\/[^\s/]+(\/\S*)?$/u.test(o.relaycastApi)) refuse(`${at}.relaycastApi must be an https URL`);
+  for (const k of ["githubAppId", "githubInstallationId"] as const) if (typeof o[k] !== "string" || !/^\d{1,20}$/u.test(o[k] as string)) refuse(`${at}.${k} must be a numeric string`);
+  if (o.model !== undefined && (typeof o.model !== "string" || !/^[\w.-]{1,64}$/u.test(o.model))) refuse(`${at}.model must be a model id`);
+  return o as unknown as OverlapAlertsSetting;
+}
+
+export function overlapAlertsEnv(o: OverlapAlertsSetting | undefined): Record<string, string> {
+  if (!o) return {};
+  return {
+    OVERLAP_ALERTS_WORKSPACES: o.workspaces.join(","),
+    OVERLAP_ALERTS_POLL_WORKSPACE: o.pollWorkspace,
+    OVERLAP_ALERTS_REPOS: o.repos.join(","),
+    OVERLAP_ALERTS_RECIPIENT: o.recipient,
+    OVERLAP_ALERTS_RELAYCAST_API: o.relaycastApi,
+    OVERLAP_ALERTS_GITHUB_APP_ID: o.githubAppId,
+    OVERLAP_ALERTS_GITHUB_INSTALLATION_ID: o.githubInstallationId,
+    ...(o.model ? { OVERLAP_ALERTS_MODEL: o.model } : {}),
+  };
+}

@@ -125,6 +125,12 @@ interface PipelineSecret {
   analysis_source_readonly_url?: unknown;
   clickhouse?: { url: string; user: string; password: string; database: string };
   openai_api_key?: string;
+  /**
+   * Overlap alerts' credentials, `{ "relaycast_token": "…", "github_app_key": "-----BEGIN…" }`. Carried raw and
+   * read only when OVERLAP_ALERTS_WORKSPACES is set (session-intel/pr-overlap/config.ts); a bad value turns overlap
+   * alerts off with a logged reason, never the shared runtime. Provisioning them needs Khaliq's explicit OK.
+   */
+  overlap_alerts?: unknown;
   search?: unknown;
   /**
    * The buffered search feeder's own login (buffered_search_feed_runtime) and its CA. Carried raw and
@@ -491,8 +497,19 @@ async function init(composition?: SearchComposition): Promise<Runtime> {
  * execution-role credentials. Exported so the EKS runner's parity test can compare the two
  * (`ports.eraserFactory` is that test's port only; runtimeFromSecret never passes it).
  */
+/** process.env plus the overlap alert credentials from the secret, as config.ts reads them; unchanged without them. */
+export function overlapAlertsEnv(raw: unknown, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return base;
+  const v = raw as Record<string, unknown>;
+  return {
+    ...base,
+    ...(typeof v.relaycast_token === "string" ? { OVERLAP_ALERTS_RELAYCAST_TOKEN: v.relaycast_token } : {}),
+    ...(typeof v.github_app_key === "string" ? { OVERLAP_ALERTS_GITHUB_APP_KEY: v.github_app_key } : {}),
+  };
+}
+
 export function lambdaAnalysisDeps(env: Pick<LambdaEnv, "bucket" | "region" | "keyPrefix" | "readerMaxRuleset">, db: HoopDb, store: ObjectStore, key: string | null,
-  ports: Pick<AnalysisRuntimeInputs, "eraserFactory"> = {}): AnalysisTickDeps {
+  ports: Pick<AnalysisRuntimeInputs, "eraserFactory" | "env"> = {}): AnalysisTickDeps {
   return analysisTickDeps({
     db,
     transact: (work) => transaction(db, work),
@@ -504,6 +521,7 @@ export function lambdaAnalysisDeps(env: Pick<LambdaEnv, "bucket" | "region" | "k
     modelKey: key,
     credentials: () => lambdaCredentials(),
     ...(ports.eraserFactory ? { eraserFactory: ports.eraserFactory } : {}),
+    ...(ports.env ? { env: ports.env } : {}),
   });
 }
 
@@ -628,7 +646,7 @@ export function runtimeFromSecret(env: LambdaEnv, secretText: string, schemaGene
   });
   // Session analysis (lane F1): the same secret-only model key; no key = no claim. The deps come from
   // the builder the EKS runner shares (src/session-analysis/runtime-deps.ts), so both run one path.
-  const sessionAnalysis = analysisTick(lambdaAnalysisDeps(env, db, store, key));
+  const sessionAnalysis = analysisTick(lambdaAnalysisDeps(env, db, store, key, { env: overlapAlertsEnv(secret.overlap_alerts) }));
   log.info("session pipeline ready", { stage: "init", ok: true, state: env.searchEnabled ? "search_on" : "search_off" });
   // Semantic copier fields are carried raw and validated only in semanticCopyDeps().
   const semanticSecret = env.semanticCopyEnabled ? { hoopdbUrl: secret.hoopdb_url, clickhouse: secret.clickhouse, sourceUrl: secret.analysis_source_readonly_url } : undefined;
