@@ -174,6 +174,25 @@ export type HoldStep = "dry" | "install" | "seal" | "rollback";
 import { HOLD_PREFLIGHT_CODES, type HoldPreflightCode, type HoldPreflightResult } from "./accepted-stage-export.ts";
 export { HOLD_PREFLIGHT_CODES, type HoldPreflightCode, type HoldPreflightResult };
 
+/**
+ * The dependency boundary: only a result of exactly the library's shape counts. A pass is exactly {ok, counts} with
+ * counts of exactly {acknowledged, drained, undrained}, each a nonnegative safe integer, acknowledged = drained +
+ * undrained. A refusal is exactly {ok, code, counts} with a known code and counts null or of that shape with
+ * drained + undrained <= acknowledged (an erase-refused stage is acknowledged only). Anything else is unavailable.
+ */
+export function validPreflightResult(v: unknown): v is HoldPreflightResult {
+  const exact = (o: unknown, keys: readonly string[]): o is Record<string, unknown> =>
+    o !== null && typeof o === "object" && !Array.isArray(o) && Object.getPrototypeOf(o) === Object.prototype &&
+    Object.keys(o).length === keys.length && keys.every((k) => Object.hasOwn(o as object, k));
+  const n = (x: unknown): x is number => typeof x === "number" && Number.isSafeInteger(x) && x >= 0;
+  const counts = (c: unknown, pass: boolean) => exact(c, ["acknowledged", "drained", "undrained"]) && n(c.acknowledged) && n(c.drained) && n(c.undrained) &&
+    (pass ? c.acknowledged === c.drained + c.undrained : c.drained + c.undrained <= c.acknowledged);
+  if (exact(v, ["ok", "counts"]) && v.ok === true) return counts(v.counts, true);
+  if (exact(v, ["ok", "code", "counts"]) && v.ok === false)
+    return typeof v.code === "string" && (HOLD_PREFLIGHT_CODES as readonly string[]).includes(v.code) && (v.counts === null || counts(v.counts, false));
+  return false;
+}
+
 export interface HoldRunDeps {
   step: HoldStep;
   orgs: readonly string[];
@@ -234,7 +253,7 @@ export async function holdRun(d: HoldRunDeps) {
       if (!d.preflight) return { ok: false, code: "preflight_evidence_unavailable", counts: null };
       try {
         const v = await d.preflight(org);
-        return v && (v.ok === true || (v.ok === false && HOLD_PREFLIGHT_CODES.includes(v.code))) ? v : { ok: false, code: "preflight_evidence_unavailable", counts: null };
+        return validPreflightResult(v) ? v : { ok: false, code: "preflight_evidence_unavailable", counts: null };
       } catch { return { ok: false, code: "preflight_evidence_unavailable", counts: null }; }
     };
     const fanoutState = async (q: Q) => (d.fanoutProof !== undefined && (await d.fanoutProof(org, q)) === true ? "proven" : "unproven") as HoldOrgResult["fanout"];
