@@ -21,7 +21,9 @@ import { authorityFixture, epoch as controlEpoch, generation, identity } from ".
 import { evidenceHash } from "../authority-evidence.ts";
 import { epochHash } from "../erasure-window.ts";
 import { HOLD_BIND_FUNCTION, holdReceiptSummary, holdRun, type HoldRunDeps, type HoldSqlSession } from "../hold-lifecycle.ts";
-import { pgHoldSession } from "../../../scripts/backlog-hold.ts";
+import { main as holdMain, pgHoldSession } from "../../../scripts/backlog-hold.ts";
+import { readFileSync } from "node:fs";
+import { objectKey, type ObjectStore } from "../../shared/vendor.ts";
 
 setDefaultTimeout(240_000);
 const open: (() => unknown)[] = [];
@@ -450,5 +452,143 @@ describe("accepted-stage pre-flight (design section 5c): one library verdict, be
     expect(by(await x.run("install", { orgs: [A], dryRun: DRY, approved: [{ orgHash: H(A), epochHash: null }], preflight: pf }))[H(A)])
       .toMatchObject({ refused: "preflight_erase_refusal", preflight: "refused" });
     expect(calls).toEqual([A]);
+  });
+});
+
+/**
+ * The REAL entrypoint (scripts/backlog-hold.ts main) with the REAL library pre-flight (accepted-stage-export.ts
+ * holdPreflight) and the real fan-out proof R, offline: PGlite stands in for the owner database behind the CLI's
+ * client seam, and the fixture's real buffered uploads are the accepted stages (their objects in the fixture's store,
+ * the same key root). SYNTHETIC orgs, wave lists and custodian only.
+ */
+describe("backlog-hold CLI with the real accepted-stage pre-flight (offline)", () => {
+  const R_UP = readFileSync("supabase/proposals/fanout-proof-r/fanout-proof-r.up.sql", "utf8");
+  const hx = (c: string) => c.repeat(64);
+  const SEQ = (o: string) => [H(o), "h_" + "2".repeat(32), "h_" + "3".repeat(32)];
+  /** Clients over the one PGlite: a transaction holds the database until its COMMIT/ROLLBACK (no interleaving). */
+  function clients(db: { query(t: string, p?: unknown[]): Promise<{ rows: any[] }> }, fault: { showFails?: number } = {}) {
+    let owner: object | null = null;
+    const waiters: (() => void)[] = [];
+    const acquire = async (me: object) => { while (owner !== null && owner !== me) await new Promise<void>((r) => waiters.push(r)); owner = me; };
+    const release = () => { owner = null; for (const w of waiters.splice(0)) w(); };
+    const made: { ended: boolean; queries: string[] }[] = [];
+    const make = () => {
+      const me = { ended: false, queries: [] as string[] };
+      made.push(me);
+      const client = {
+        on() { return client; }, async connect() {}, async end() { me.ended = true; },
+        async query(text: string, params: unknown[] = []) {
+          if (me.ended) throw new Error("client_ended_reused");
+          const t = text.trim();
+          me.queries.push(t.split(/\s+/).slice(0, 4).join(" "));
+          const tx = owner === me;
+          await acquire(me);
+          try {
+            if (t === "SHOW transaction_read_only" && (fault.showFails ?? 0) > 0) { fault.showFails!--; throw new Error("connection reset"); }
+            return await db.query(text, params);
+          } finally { if (!tx && !/^BEGIN/.test(t) || /^(COMMIT|ROLLBACK)/.test(t)) release(); }
+        },
+      };
+      return client;
+    };
+    return { make, made };
+  }
+  const cli = async (x: Awaited<ReturnType<typeof fixture>>, argv: string[], stdin: Record<string, unknown>, o: { store?: ObjectStore; fault?: { showFails?: number } } = {}) => {
+    const c = clients(x.f.db as never, o.fault);
+    let pf: readonly unknown[] = [];
+    const out = await holdMain(argv, { stdin: () => JSON.stringify({ dbUrl: "postgres://offline.invalid/x", ...stdin }), enabledOrgHashes: { marker: SEQ(A), hold: SEQ(A) },
+      ownerConfig: (u) => ({ connectionString: u }), pgClient: c.make as never, store: o.store ?? x.f.deps.target.store, onPreflightClients: (l) => { pf = l; } });
+    return { ...out, made: c.made, preflightClients: () => pf.length };
+  };
+  const bucket = ["--bucket", "synthetic-bucket", "--region", "us-east-1"];
+  const dryArgv = (orgs: string[]) => ["dry", ...bucket, "--sha", SHA, ...orgs.flatMap((o) => ["--org", o])];
+  const installArgv = ["install", ...bucket, "--sha", SHA, "--dry-run", DRY, "--org", A, "--wave-org", H(A)];
+  const approvedA = { approved: [{ orgHash: H(A), epochHash: null }] };
+  async function enroll(x: Awaited<ReturnType<typeof fixture>>, orgs: string[]) {
+    await x.f.db.exec(R_UP);
+    await x.f.db.query("SELECT sessions.ingest_fanout_r_custodian_accept('custodian-a',ARRAY['erased_history','presql_buffered'],$1)", [hx("f")]);
+    for (const org of orgs) {
+      for (const [kind, d] of [["erased_history", hx("1")], ["presql_buffered", hx("2")]] as const)
+        await x.f.db.query("SELECT sessions.ingest_fanout_r_attest($1,$2,'custodian-a',$3,'-infinity','infinity')", [org, kind, d]);
+      await x.f.db.query("SELECT sessions.ingest_fanout_r_enroll($1,gen_random_uuid(),$2,$3)", [org, hx("1"), hx("2")]);
+    }
+  }
+  /** The org's accepted stage keys, as the pre-flight reads them. */
+  const stages = async (x: Awaited<ReturnType<typeof fixture>>, org: string) =>
+    (await x.f.db.query<{ k: string; sha: string }>(`SELECT s.stage_key k, s.stage_sha256 sha FROM sessions.ingest_buffer_outbox o JOIN sessions.ingest_stage_intents s ON s.stage_token=o.active_stage_token
+      WHERE o.org_id=$1 AND o.state='buffered' AND s.receipt_state='acknowledged'`, [org])).rows;
+  const events = async (x: Awaited<ReturnType<typeof fixture>>) => (await x.one("SELECT count(*)::int n FROM sessions.ingest_org_admission_hold_events")).n;
+
+  test("pass: a real accepted (undrained) stage; dry and install agree, and the install then installs (the later checks still ran: fan-out R proven)", async () => {
+    const x = await fixture();
+    await enroll(x, [A]);
+    expect(await x.upload(A)).toBe("accepted");
+    expect(await stages(x, A)).toHaveLength(1);
+    const d = await cli(x, dryArgv([A]), {});
+    expect(d.summary.per_org[0]).toMatchObject({ verdict: "ready", hold: "absent", fanout: "proven", preflight: "pass" });
+    const i = await cli(x, installArgv, approvedA);
+    expect(i.ok).toBe(true);
+    expect(i.summary.per_org[0]).toMatchObject({ verdict: "installed", hold: "held", preflight: "pass" });
+    expect(i.preflightClients()).toBe(1);
+    expect(i.made.every((m) => m.ended)).toBe(true); // every client closed
+  });
+
+  test("REGRESSION: a retained valid drained marker with the stage object gone (or other bytes) refuses preflight_erase_refusal in dry AND install, before any hold session: no hold, no event", async () => {
+    for (const breakIt of [(st: ObjectStore, k: string) => st.delete(objectKey(k)), (st: ObjectStore, k: string) => st.put(objectKey(k), new TextEncoder().encode("other bytes"), {})]) {
+      const x = await fixture();
+      await enroll(x, [A]);
+      expect(await x.upload(A)).toBe("accepted");
+      const [s] = await stages(x, A);
+      const store = x.f.deps.target.store as ObjectStore;
+      await store.put(objectKey(s!.k + ".drained.json"), new TextEncoder().encode(JSON.stringify({ v: 1, kind: "buffered-drained", outcome: "drained", at: "2030-01-02T00:00:00.000Z", staged_sha256: s!.sha })), {});
+      expect((await cli(x, dryArgv([A]), {})).summary.per_org[0]).toMatchObject({ verdict: "ready", preflight: "pass" }); // the control: intact + marker = drained
+      await breakIt(store, s!.k);
+      const d = await cli(x, dryArgv([A]), {});
+      expect(d.summary.per_org[0]).toMatchObject({ verdict: "refused", refused: "preflight_erase_refusal", preflight: "refused", hold: "absent" });
+      const i = await cli(x, installArgv, approvedA);
+      expect(i.ok).toBe(false);
+      expect(i.summary.per_org[0]).toMatchObject({ verdict: "refused", refused: "preflight_erase_refusal", preflight: "refused", hold: "not_read", epoch_hash: null });
+      expect(i.made).toHaveLength(1); // ONLY the pre-flight's client: no hold session was ever opened (so no _install, no org key)
+      expect(i.made[0]!.queries.some((q) => /hold|_install/i.test(q))).toBe(false);
+      expect((await x.status(A)).hold).toBeNull();
+      expect(await events(x)).toBe(0);
+    }
+  });
+
+  test("erase history uncovered (062340 coverage ended) refuses the install before any hold session", async () => {
+    const x = await fixture();
+    await enroll(x, [A]);
+    await x.f.db.query("INSERT INTO sessions.ingest_org_erasure_history_coverage (kind) VALUES ('ended')");
+    const i = await cli(x, installArgv, approvedA);
+    expect(i.summary.per_org[0]).toMatchObject({ verdict: "refused", refused: "preflight_erase_history_uncovered", preflight: "refused" });
+    expect(i.made).toHaveLength(1);
+    expect((await x.status(A)).hold).toBeNull();
+    expect(await events(x)).toBe(0);
+  });
+
+  test("disposal: an unavailable pre-flight closes its connection and the next org gets a FRESH one (never reused); the install fails closed", async () => {
+    const x = await fixture();
+    await enroll(x, [A, B]);
+    const d = await cli(x, dryArgv([A, B]), {}, { fault: { showFails: 1 } });
+    const rows = by(d.summary);
+    const refusedOrgs = Object.values(rows).filter((r: any) => r.refused === "preflight_evidence_unavailable");
+    expect(refusedOrgs).toHaveLength(1);
+    expect(Object.values(rows).filter((r: any) => r.preflight === "pass")).toHaveLength(1);
+    expect(d.preflightClients()).toBe(2); // the failed one was discarded, a fresh one served the other org
+    expect(d.made.every((m) => m.ended)).toBe(true);
+    const i = await cli(x, installArgv, approvedA, { fault: { showFails: 1 } });
+    expect(i.summary.per_org[0]).toMatchObject({ verdict: "refused", refused: "preflight_evidence_unavailable", preflight: "refused", hold: "not_read" });
+    expect(i.made).toHaveLength(1);
+    expect((await x.status(A)).hold).toBeNull();
+  });
+
+  test("a store that fails reads is unavailable evidence, never a pass (fail closed through the entrypoint)", async () => {
+    const x = await fixture();
+    await enroll(x, [A]);
+    expect(await x.upload(A)).toBe("accepted");
+    const broken = new Proxy(x.f.deps.target.store as ObjectStore, { get(t, p) { if (p === "getObject") return async () => { throw new Error("network"); }; const v = Reflect.get(t, p); return typeof v === "function" ? v.bind(t) : v; } });
+    const i = await cli(x, installArgv, approvedA, { store: broken });
+    expect(i.summary.per_org[0]).toMatchObject({ refused: "preflight_evidence_unavailable", preflight: "refused" });
+    expect((await x.status(A)).hold).toBeNull();
   });
 });

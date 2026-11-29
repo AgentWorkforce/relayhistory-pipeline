@@ -123,9 +123,12 @@ export function serializedPreflight(run: (org: string) => Promise<HoldPreflightR
 export async function main(argv: readonly string[], deps: { stdin?: () => string; /** TESTS ONLY */ enabledOrgHashes?: EnabledOrgHashes;
   /** The environment the store's credentials come from (default process.env). */ env?: Record<string, string | undefined>;
   /** TESTS ONLY: an offline store in place of S3 (read only, as in production). */ store?: ObjectStore;
+  /** TESTS ONLY: the client constructor (default pg.Client), for an offline database. */ pgClient?: (config: pg.ClientConfig) => pg.Client;
+  /** TESTS ONLY: observes the pre-flight's clients (each opened one, in order). */ onPreflightClients?: (clients: readonly pg.Client[]) => void;
   /** TESTS ONLY: the owner client config for a local disposable database (production always pins TLS to the release CA). */
   ownerConfig?: (dbUrl: string) => pg.ClientConfig } = {}) {
   const a = parseHoldArgs(argv);
+  const newClient = deps.pgClient ?? ((c: pg.ClientConfig) => new pg.Client(c));
   if (a.step !== "dry") {
     try { const h = a.orgs.map((o) => evidenceHash("org", o)); requireScopeEnabled(h, deps.enabledOrgHashes ?? BACKLOG_OPS_ENABLED_ORG_HASHES, "hold", "hold_execute_held", a.waveOrg); }
     catch { fail("hold_execute_held"); }
@@ -137,25 +140,36 @@ export async function main(argv: readonly string[], deps: { stdin?: () => string
   const store = preflightOn ? deps.store ?? (createS3Store({ bucket: a.bucket!, region: a.region!, credentials: awsCredentials(deps.env ?? process.env) }) as unknown as ObjectStore) : null;
   const pool = sessionPool(async () => {
     const b = deps.ownerConfig ? deps.ownerConfig(dbUrl) : ownerClientConfig(dbUrl, "96bulls-backlog-hold");
-    const c = new pg.Client({ ...b, ...(a.step === "dry" ? { options: `${b.options ?? ""} -c default_transaction_read_only=on`.trim() } : {}), keepAlive: true });
+    const c = newClient({ ...b, ...(a.step === "dry" ? { options: `${b.options ?? ""} -c default_transaction_read_only=on`.trim() } : {}), keepAlive: true });
     c.on("error", () => {});
     await c.connect();
     return { session: pgHoldSession(c) as never, close: () => c.end() };
   }, HOLD_LIFECYCLE_CONCURRENCY);
-  // The pre-flight's own connection: read only, opened on first use, closed with the pool.
-  let pfClient: pg.Client | null = null, pfOpen: Promise<pg.Client> | null = null;
+  // The pre-flight's own connection: read only, opened on first use. On ANY preflight_evidence_unavailable (or a throw)
+  // its state is unconfirmed (the library's input contract), so it is closed and NEVER reused: the next org opens a
+  // fresh one. Every client opened is closed with the pool.
+  const pfClients: pg.Client[] = [];
+  let pfOpen: Promise<pg.Client> | null = null;
   const pfConnect = () => pfOpen ??= (async () => {
     const b = deps.ownerConfig ? deps.ownerConfig(dbUrl) : ownerClientConfig(dbUrl, "96bulls-backlog-hold-preflight");
-    const c = new pg.Client({ ...b, options: `${b.options ?? ""} -c default_transaction_read_only=on`.trim(), keepAlive: true });
+    const c = newClient({ ...b, options: `${b.options ?? ""} -c default_transaction_read_only=on`.trim(), keepAlive: true });
     c.on("error", () => {});
-    pfClient = c;
+    pfClients.push(c);
     await c.connect();
     return c;
   })();
+  const pfDiscard = async () => { const o = pfOpen; pfOpen = null; await o?.then((c) => c.end(), () => {}).catch(() => {}); };
   const preflight = store === null ? undefined : serializedPreflight(async (org) => {
-    const c = await pfConnect(); // a connect failure throws: holdRun maps it to preflight_evidence_unavailable
-    return holdPreflight({ org, store, keyRoot: HOLD_PREFLIGHT_KEY_ROOT, sql: async (text, params) => (await c.query(text, [...params])).rows });
+    let r: HoldPreflightResult;
+    try {
+      const c = await pfConnect(); // a connect failure throws: holdRun maps it to preflight_evidence_unavailable
+      r = await holdPreflight({ org, store, keyRoot: HOLD_PREFLIGHT_KEY_ROOT, sql: async (text, params) => (await c.query(text, [...params])).rows });
+    } catch (e) { await pfDiscard(); throw e; }
+    if (!r.ok && r.code === "preflight_evidence_unavailable") await pfDiscard();
+    return r;
   });
+  /** TESTS ONLY: how many pre-flight connections were opened. */
+  deps.onPreflightClients?.(pfClients);
   try {
     const summary = await holdRun({ step: a.step, orgs: a.orgs, sha: a.sha, ...(a.dryRun ? { dryRun: a.dryRun } : {}),
       ...(input.approved !== undefined ? { approved: input.approved as never } : {}), ...(input.full !== undefined ? { full: input.full as never } : {}),
@@ -163,7 +177,7 @@ export async function main(argv: readonly string[], deps: { stdin?: () => string
       withSession: pool.withSession as never, now: () => Date.now(), fanoutProof: HOLD_FANOUT_PROOF,
       ...(preflight ? { preflight } : {}) });
     return { summary, ok: a.step === "dry" ? summary.done_count > 0 : summary.complete };
-  } finally { await pool.close(); await (pfClient as pg.Client | null)?.end().catch(() => {}); }
+  } finally { await pool.close(); for (const c of pfClients) await c.end().catch(() => {}); }
 }
 
 if (import.meta.main) {
