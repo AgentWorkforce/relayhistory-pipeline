@@ -8,7 +8,7 @@
  */
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { PGlite } from "@electric-sql/pglite";
-import { hoopDbSessionIndex } from "../../hoopdb/index.ts";
+import { hoopDbSessionIndex, sqlBriefProducerArmed } from "../../hoopdb/index.ts";
 import { database, hoopDb, KEY, tempStore, transcript } from "./harness.ts";
 
 setDefaultTimeout(120_000);
@@ -18,14 +18,21 @@ afterEach(async () => { for (const pg of open.splice(0)) await pg.close(); });
 const user = (text: string) => ({ type: "user", timestamp: "2026-10-29T10:00:00.000Z", message: { role: "user", content: text } });
 const MANIFEST_KEY = "v1/k/manifest.json"; // the legacy key: one fixed path per session location
 
-async function setup() {
+async function setup(legacy: { idleSeconds: number; maxWaitSeconds: number } | null = null) {
   const pg = await database();
   open.push(pg);
   const store = tempStore();
   let current: { manifest: unknown; etag: string | undefined } | undefined;
   const reader = { bucket: "b", read: async () => current } as never;
   const queue = { backend: "memory", send: async () => {}, sendBatch: async () => {} } as never;
-  const index = hoopDbSessionIndex({ db: hoopDb(pg), reader, queue, current: () => undefined, brief: null });
+  /** Runs just before the legacy indexer's exclusivity check (to flip controls between the upsert and the check). */
+  const hooks: { beforeCheck?: () => Promise<void> } = {};
+  const base = hoopDb(pg);
+  const db = { ...base, query: async (text: string, params?: unknown[]) => {
+    if (hooks.beforeCheck && text.includes("session_brief_armed_v1($1")) { const h = hooks.beforeCheck; hooks.beforeCheck = undefined; await h(); }
+    return base.query(text as never, params as never);
+  } } as typeof base;
+  const index = hoopDbSessionIndex({ db, reader, queue, current: () => undefined, brief: legacy });
   /** The legacy producer indexes one manifest revision, as the S3 notification consumer does. */
   const upload = async (revision: number, etag: string | undefined) => {
     const manifest = await transcript(store, [user(`turn ${revision}`)], { revision });
@@ -53,7 +60,7 @@ async function setup() {
     "SELECT revision::text, manifest_etag AS etag FROM sessions.session_index")).rows;
   /** The arm record as stored, independent of the current pointer. */
   const raw = async () => (await pg.query("SELECT armed_revision::text, armed_key, encode(armed_sha,'hex') AS sha, armed_etag, armed_ended FROM sessions.session_brief_arms")).rows;
-  return { pg, upload, enable, arms, raw, wakeup, stored };
+  return { pg, upload, enable, arms, raw, wakeup, stored, hooks };
 }
 
 describe("T144 arm trigger through the actual legacy producer (HoopDb indexer)", () => {
@@ -141,5 +148,66 @@ describe("T144 arm trigger through the actual legacy producer (HoopDb indexer)",
     await s.upload(5, "e5"); // a newer live revision revives the row: a fresh record
     expect(await s.arms()).toEqual([{ revision: "5", key: MANIFEST_KEY, sha_ok: true, etag: "e5", ended: false }]);
     expect(await s.wakeup()).toEqual([{ generation: "1", due_s: 8, pending_eq_evidence: true }]);
+  });
+});
+
+describe("T144 exclusive producer selection (Pipeline 252594828513476608): exactly one producer arms", () => {
+  const LEGACY = { idleSeconds: 600, maxWaitSeconds: 3_600 }; // the supported legacy producer (SESSION_BRIEF_ENABLED)
+
+  test("coexistence: legacy producer on AND SQL controls on, the actual first pointer write is generation 1, due +8 s", async () => {
+    const s = await setup(LEGACY);
+    await s.enable(true, true);
+    await s.upload(1, "e1");
+    expect(await s.wakeup()).toEqual([{ generation: "1", due_s: 8, pending_eq_evidence: true }]); // not 2 / +600 s
+    expect(await s.arms()).toEqual([{ revision: "1", key: MANIFEST_KEY, sha_ok: true, etag: "e1", ended: false }]);
+    await s.upload(2, "e2"); // the next revision: still one arm per commit, the first-brief bound kept
+    expect(await s.wakeup()).toEqual([{ generation: "2", due_s: 8, pending_eq_evidence: false }]);
+    expect(await sqlBriefProducerArmed(hoopDb(s.pg), { org_id: KEY.orgId, workspace_id: KEY.workspaceId, harness: KEY.harness, session_id: KEY.sessionId, machine_id: "m-1" }, 2)).toBe(true);
+    expect(await sqlBriefProducerArmed(hoopDb(s.pg), { org_id: KEY.orgId, workspace_id: KEY.workspaceId, harness: KEY.harness, session_id: KEY.sessionId, machine_id: "m-1" }, 3)).toBe(false); // a later commit is not recorded yet
+  });
+
+  test("legacy only (controls off or partial): the supported legacy behaviour is unchanged, due +600 s, no arm record", async () => {
+    for (const [g, w] of [[false, false], [true, false], [false, true]] as const) {
+      const s = await setup(LEGACY);
+      if (g || w) await s.enable(g, w);
+      await s.upload(1, "e1");
+      expect(await s.wakeup(), `global=${g} workspace=${w}`).toEqual([{ generation: "1", due_s: 600, pending_eq_evidence: true }]);
+      expect(await s.arms()).toEqual([]);
+      expect(await sqlBriefProducerArmed(hoopDb(s.pg), { org_id: KEY.orgId, workspace_id: KEY.workspaceId, harness: KEY.harness, session_id: KEY.sessionId, machine_id: "m-1" }, 1)).toBe(false);
+    }
+  });
+
+  test("SQL only (legacy producer off): the trigger alone arms, generation 1, due +8 s", async () => {
+    const s = await setup(null);
+    await s.enable(true, true);
+    await s.upload(1, "e1");
+    expect(await s.wakeup()).toEqual([{ generation: "1", due_s: 8, pending_eq_evidence: true }]);
+  });
+
+  test("controls flipped OFF between the trigger's arm and the check: still exactly one arm (no double arm)", async () => {
+    const s = await setup(LEGACY);
+    await s.enable(true, true);
+    s.hooks.beforeCheck = () => s.enable(false, false);
+    await s.upload(1, "e1");
+    expect(s.hooks.beforeCheck).toBeUndefined(); // the flip really ran between the upsert and the check
+    expect(await s.wakeup()).toEqual([{ generation: "1", due_s: 8, pending_eq_evidence: true }]);
+  });
+
+  test("controls flipped ON between the upsert and the check: the trigger did not arm, so the legacy arm runs (no lost arm)", async () => {
+    const s = await setup(LEGACY);
+    s.hooks.beforeCheck = () => s.enable(true, true);
+    await s.upload(1, "e1");
+    expect(s.hooks.beforeCheck).toBeUndefined(); // the flip really ran between the upsert and the check
+    expect(await s.arms()).toEqual([]);
+    expect(await s.wakeup()).toEqual([{ generation: "1", due_s: 600, pending_eq_evidence: true }]);
+  });
+
+  test("an older schema without 062520's function: the check is false and the legacy producer arms as before", async () => {
+    const s = await setup(LEGACY);
+    await s.pg.exec(`DROP TRIGGER session_brief_arm_on_index ON sessions.session_index;
+      DROP FUNCTION sessions.session_brief_arm_on_index(); DROP FUNCTION sessions.session_brief_armed_v1(text, text, text, text, text, bigint);`);
+    expect(await sqlBriefProducerArmed(hoopDb(s.pg), { org_id: KEY.orgId, workspace_id: KEY.workspaceId, harness: KEY.harness, session_id: KEY.sessionId, machine_id: "m-1" }, 1)).toBe(false);
+    await s.upload(1, "e1");
+    expect(await s.wakeup()).toEqual([{ generation: "1", due_s: 600, pending_eq_evidence: true }]);
   });
 });

@@ -259,7 +259,7 @@ describe("G4-only schema: the post-G4 objects are absent", () => {
       // function names it, no ingest path calls it.
       "20261105062350_buffered_search_feed_page_keyset.sql",
       // T144 session-brief trailing state and arm record: one nullable column on session_brief_wakeups, the owner-only
-      // session_brief_arms table, its three owner-only functions and the arm trigger on session_index (a no-op until the
+      // session_brief_arms table, its four functions (one granted to service_role) and the arm trigger on session_index (a no-op until the
       // default-deny 'brief' control is on), the 'brief' control value, and session_briefs_forget
       // replaced (its body plus the arm record); no G4 function names them, no ingest path calls them.
       "20261105062520_session_brief_trailing.sql",

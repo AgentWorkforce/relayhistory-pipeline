@@ -16,7 +16,7 @@ DO $rollback_guard$ DECLARE v_sha text; BEGIN
  IF EXISTS(SELECT 1 FROM sessions.__96bulls_migrations WHERE name LIKE 'upstream:%' AND name COLLATE "C">'upstream:20261105062520_session_brief_trailing.sql')
  THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='session brief trailing: a later migration is applied; roll it back first';END IF;
  SELECT sha256 INTO v_sha FROM sessions.__96bulls_migrations WHERE name='upstream:20261105062520_session_brief_trailing.sql' FOR UPDATE;
- IF NOT FOUND OR v_sha<>'91cdcb7269becad3d379641b8013f15d0984122c75e094998a0ed8bae3334169'
+ IF NOT FOUND OR v_sha<>'89585bd968abdb45a0d965645a093e9b7e42cbc019bf85fb05136af6868c12b6'
  THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='session brief trailing: own applied checksum required';END IF;
  LOCK TABLE sessions.session_intel_controls IN SHARE ROW EXCLUSIVE MODE;
  IF EXISTS(SELECT 1 FROM sessions.session_intel_controls WHERE feature='brief')
@@ -38,11 +38,12 @@ $forget$;
 DROP TRIGGER session_brief_arm_on_index ON sessions.session_index;
 DROP FUNCTION sessions.session_brief_arm_on_index();
 DROP FUNCTION sessions.session_brief_arm_v1(text, text, text, text, text, bigint, text, bytea, text, boolean);
+DROP FUNCTION sessions.session_brief_armed_v1(text, text, text, text, text, bigint);
 DROP FUNCTION sessions.session_brief_arm_enabled(text, text);
 DROP TABLE sessions.session_brief_arms;
 ALTER TABLE sessions.session_intel_controls DROP CONSTRAINT session_intel_controls_feature_check;
 ALTER TABLE sessions.session_intel_controls ADD CONSTRAINT session_intel_controls_feature_check
   CHECK (feature IN ('advisor', 'conflicts', 'dm', 'claims', 'regen'));
 ALTER TABLE sessions.session_brief_wakeups DROP COLUMN trailing_since;
-DELETE FROM sessions.__96bulls_migrations WHERE name='upstream:20261105062520_session_brief_trailing.sql' AND sha256='91cdcb7269becad3d379641b8013f15d0984122c75e094998a0ed8bae3334169';
+DELETE FROM sessions.__96bulls_migrations WHERE name='upstream:20261105062520_session_brief_trailing.sql' AND sha256='89585bd968abdb45a0d965645a093e9b7e42cbc019bf85fb05136af6868c12b6';
 COMMIT;
