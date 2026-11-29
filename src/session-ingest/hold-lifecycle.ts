@@ -51,15 +51,24 @@ const refuse = (code: string): never => { throw new HoldLifecycleRefusal(code); 
 // ---- SQL ------------------------------------------------------------------------------------------------------
 
 /**
- * DIAGNOSTIC ONLY: the org's committed canonical batches, EVER (the 062320 owner's pinned predicate for gap B,
- * 7f8caf3f2170). A staged canonical batch is indistinguishable in SQL from an inline one, so this is a superset of the
- * batches whose fan-out could still be queued; zero would mean no canonical fan-out can exist for the org anywhere.
- * Pipeline has NOT accepted it as a fan-out proof (0a862bdc0160 / d39e24a34e0d: keep fanout unproven, install held),
- * so it is reported, never used to admit an install. ingest_claim_attempts is history (rows leave only through user
- * erase or the batch cascade) and is not used.
+ * The org's CANONICAL-ACCEPTANCE count: committed batches accepted canonically, ever (the 062320 owner's ruling
+ * f635d32ca426 / 487e6c093d76, superseding 7f8caf3f2170, which also counted published buffered batches).
+ *   - A canonical claim inserts buffer_receipt_kind NULL, and nothing later writes the column on a canonical row.
+ *   - Only the buffered commit sets 'staged' (WHERE publication_state = 'buffered'). Publication
+ *     (ingest_publication_claim / ingest_history_plan_claim) flips publication_state to 'canonical' and keeps the
+ *     receipt kind. 'suppressed' is a buffered claim with nothing to write and stays 'buffered'.
+ *   - So `buffer_receipt_kind IS NULL` is canonical acceptance, the same test R's enroll and proven use
+ *     (supabase/proposals/fanout-proof-r README).
+ * The staged-vs-inline ambiguity remains only INSIDE canonical acceptance (both have a NULL receipt), so this is
+ * still a superset of the accepted batches whose fan-out could be queued, now over the right set.
+ * It is a DIAGNOSTIC and a REFUSAL (hold_canonical_history), never an admission. Pipeline has not accepted it as a
+ * fan-out proof (0a862bdc0160 / d39e24a34e0d); the binding proof is fanoutProof.
+ * It does not see ERASED rows. Those are covered by R's ledger and by the erase and pre-SQL evidence.
+ * ingest_claim_attempts is history (rows leave only through user erase or the batch cascade) and is not used.
+ * state = 'committed': a pending batch is _install's own refusal (RH042).
  */
 export const CANONICAL_COMMITTED_SQL = `SELECT count(*)::int AS n FROM sessions.ingest_batches
-  WHERE org_id = $1::text AND publication_state = 'canonical' AND state = 'committed'`;
+  WHERE org_id = $1::text AND publication_state = 'canonical' AND buffer_receipt_kind IS NULL AND state = 'committed'`;
 export const PENDING_BATCHES_SQL = `SELECT count(*)::int AS n FROM sessions.ingest_batches WHERE org_id = $1::text AND state = 'pending'`;
 /**
  * Unexpired seed captures of the org (20261104040000 ingest_seed_scope_capture; ingest_seed_proven_records refuses an

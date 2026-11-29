@@ -8,6 +8,9 @@
  *   2 R's SQL present, no custodian accepted: the install refuses hold_fanout_unproven, under the key, no hold
  *   3 a SYNTHETIC enrolled control (an invented custodian, attestations and enrollment): the dry reads proven and the
  *     install installs; the hold is live under the owner session's epoch
+ *   4 the enrolled org has PUBLISHED BUFFERED history (canonical, buffer_receipt_kind staged): it still installs (the
+ *     canonical-history count is canonical acceptance only, as R's own enroll and proof)
+ *   5 a genuinely canonical org (an acceptance row, kind NULL): R refuses to enroll it, and the CLI install refuses
  */
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import pg from "pg";
@@ -83,5 +86,39 @@ describe.skipIf(!url)("hold install through the production CLI with fan-out proo
     const live = (await status(o)).hold;
     expect(live).toMatchObject({ state: "held" });
     expect(i.summary.per_org[0]).toMatchObject({ verdict: "installed", hold: "held", fanout: "proven", epoch_hash: epochHash(live.epoch) });
+  });
+
+  const enrolled = async (o: pg.Client) => {
+    await o.query(UP);
+    await o.query("SELECT sessions.ingest_fanout_r_custodian_accept('custodian-a',ARRAY['erased_history','presql_buffered'],$1)", [hx("f")]);
+    for (const [kind, d] of [["erased_history", hx("1")], ["presql_buffered", hx("2")]] as const)
+      await o.query("SELECT sessions.ingest_fanout_r_attest($1,$2,'custodian-a',$3,'-infinity','infinity')", [ORG, kind, d]);
+    return () => o.query("SELECT sessions.ingest_fanout_r_enroll($1,gen_random_uuid(),$2,$3)", [ORG, hx("1"), hx("2")]);
+  };
+  const batch = (o: pg.Client, id: string, kind: string | null) => o.query(`INSERT INTO sessions.ingest_batches(org_id,workspace_id,origin_id,batch_id,user_id,digest,receipt_id,state,committed_at,publication_state,buffer_receipt_kind)
+    VALUES($1,'ws','o',$2,'u',$3,$4,'committed',clock_timestamp(),'canonical',$5)`, [ORG, id, hx("d"), "rhr_" + hx("e"), kind]);
+
+  test("4. an enrolled org with PUBLISHED BUFFERED history (canonical, receipt kind staged) installs through the CLI", async () => {
+    const { db, o } = await database();
+    const enroll = await enrolled(o);
+    await batch(o, "b-published-buffered", "staged"); // published by ingest_publication_claim: canonical, receipt kind kept
+    await enroll(); // R enrolls it: no canonical acceptance
+    expect((await dry(db)).summary.per_org[0]).toMatchObject({ verdict: "ready", canonical_committed: 0, fanout: "proven" });
+    const i = await install(db);
+    expect(i.ok).toBe(true);
+    expect(i.summary.per_org[0]).toMatchObject({ verdict: "installed", hold: "held", canonical_committed: 0, fanout: "proven" });
+  });
+
+  test("5. a genuinely canonical org (an acceptance row, receipt kind NULL): R refuses to enroll it and the CLI install refuses", async () => {
+    const { db, o } = await database();
+    const enroll = await enrolled(o);
+    await batch(o, "b-canonical-acceptance", null);
+    expect(await enroll().then(() => "ok", (e) => e.code)).toBe("55000"); // R: org has canonical history
+    const d = await dry(db);
+    expect(d.summary.per_org[0]).toMatchObject({ verdict: "refused", canonical_committed: 1 });
+    const i = await install(db);
+    expect(i.ok).toBe(false);
+    expect(i.summary.per_org[0]).toMatchObject({ verdict: "refused", refused: "hold_fanout_unproven", hold: "not_read" }); // R unproven refuses first
+    expect((await status(o)).hold).toBeNull();
   });
 });

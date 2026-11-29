@@ -374,3 +374,18 @@ test("production wiring: the CLI's fan-out proof is design R; without its SQL th
   expect((await x.status(A)).hold).toBeNull();
   expect(by(await x.run("dry", { fanoutProof: HOLD_FANOUT_PROOF }))[H(A)]).toMatchObject({ refused: "hold_fanout_unproven", fanout: "unproven" });
 });
+
+test("canonical history counts canonical ACCEPTANCE only: a published buffered batch (canonical, receipt kind staged) does not refuse; a canonical-acceptance batch still does (062320 owner 487e6c093d76)", async () => {
+  const x = await fixture();
+  const row = (org: string, id: string, kind: string | null) => x.f.db.query(`INSERT INTO sessions.ingest_batches(org_id,workspace_id,origin_id,batch_id,user_id,digest,receipt_id,state,committed_at,publication_state,buffer_receipt_kind)
+    VALUES($1,'ws','o',$2,'u',$3,$4,'committed',clock_timestamp(),'canonical',$5)`, [org, id, "d".repeat(64), "rhr_" + id.padEnd(64, "0").slice(0, 64).replace(/[^0-9a-f]/g, "0"), kind]);
+  await row(A, "b-published-buffered", "staged"); // ingest_publication_claim flipped it to canonical; its receipt kind stays
+  await row(B, "b-canonical-acceptance", null);   // a canonical claim's own row
+  const d = await x.run("dry");
+  expect(by(d)[H(A)]).toMatchObject({ verdict: "ready", canonical_committed: 0 });
+  expect(by(d)[H(B)]).toMatchObject({ verdict: "refused", refused: "hold_canonical_history", canonical_committed: 1 });
+  const i = await x.run("install", { dryRun: DRY, approved: [A, B].map((o) => ({ orgHash: H(o), epochHash: null })) });
+  expect(by(i)[H(A)]).toMatchObject({ verdict: "installed", hold: "held" });
+  expect(by(i)[H(B)]).toMatchObject({ verdict: "refused", refused: "hold_canonical_history" });
+  expect((await x.status(B)).hold).toBeNull();
+});
