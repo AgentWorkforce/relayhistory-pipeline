@@ -3,7 +3,7 @@
  * ClickHouse with the production schema (lander 6172c3a17a75 / 6f31b7c51696). Skipped unless
  * READ_API_TEST_CLICKHOUSE_URL is set (the CI shard lanes start one; run only on a claim-ci lane).
  *
- * The rows of a revoked scope are written as the producer writes them (one INSERT per row, merges stopped), and
+ * The rows of a revoked scope are written as the producer writes them (one INSERT per row), and
  * withdrawn with the producer's own ClickHouse I/O (search-index.ts legacyProjectionIo.erase, the whole-scope predicate
  * delete the lost-ack fix uses). The route is the real createReadApi with a memory liveness: the session's pointer is
  * LIVE, because W2 revocation does not tombstone it. A session of another scope is the unrelated visible control.
@@ -25,8 +25,10 @@ let ch: ClickHouseClient & { drop(): Promise<void> };
 
 suite("W2 search route around a producer withdrawal, on ClickHouse", () => {
   beforeAll(async () => {
+    // Merges stay ON: the producer's withdrawal is a synchronous lightweight DELETE (lightweight_deletes_sync=2), which
+    // waits for its mutation, and mutations run on the merge scheduler. With merges stopped it never returns (window
+    // linuyc-w2route-91a2a11a-20261129T045558Z: rc 1, the 120 s timeout).
     ch = await freshClickHouse();
-    await ch.command("SYSTEM STOP MERGES transcript_events");
   });
   afterAll(async () => {
     await ch?.drop();
@@ -64,5 +66,5 @@ suite("W2 search route around a producer withdrawal, on ClickHouse", () => {
     console.log("W2-ROUTE after", JSON.stringify(after));
     expect(after.durable).toEqual(["w2-control/ct-1"]);
     expect(after.route).toEqual({ status: 200, ids: ["w2-control/ct-1"] }); // the unrelated visible control stays
-  });
+  }, 300_000); // above the erase's own 120 s timeout
 });
