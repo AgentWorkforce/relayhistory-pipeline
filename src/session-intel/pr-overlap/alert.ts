@@ -114,8 +114,9 @@ export async function checkOpened(opened: OpenedPr, workspaceId: string, deps: A
   const rarity = new Rarity();
   // Only complete file lists teach rarity: a history still filling (github.ts BACKFILL_PER_CALL) is left out.
   for (const p of prs) if (p.filesComplete && openedBefore(p, b)) rarity.add(p);
-  // Open when the later one opened: opened before it (ties by number) and not closed by then.
-  const open = prs.filter((p) => p.number !== b.number && openedBefore(p, b) && (p.closedAt === null || Date.parse(p.closedAt) > created));
+  // Open when the later one opened: opened before it (ties by number) and not closed by then. Only complete file
+  // lists are ranked, on either side: a partial one can neither score nor take the later PR's single warning.
+  const open = prs.filter((p) => p.number !== b.number && p.filesComplete && openedBefore(p, b) && (p.closedAt === null || Date.parse(p.closedAt) > created));
   const top = best(b, open, rarity);
   if (!top) return { status: "alone" };
   if (top.score < CANDIDATE_CUTOFF) return { status: "below-cutoff" };

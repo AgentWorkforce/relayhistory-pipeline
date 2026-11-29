@@ -142,6 +142,16 @@ describe("checkOpened", () => {
     const closed = { ...earlier, closedAt: at(90) }, after = { ...earlier, number: 42, createdAt: at(105) };
     expect((await checkOpened(opened, "ours", deps({}, [...history, closed, after, later]).d, live())).status).toBe("alone");
   });
+  test("an earlier PR with an incomplete file list is never ranked; a complete candidate still wins", async () => {
+    const partial = { ...earlier, filesComplete: false };
+    const { d, judged, sent } = deps({}, [...history, partial, later]);
+    expect((await checkOpened(opened, "ours", d, live())).status).toBe("alone");
+    expect(judged).toHaveLength(0); expect(sent).toHaveLength(0);
+    const complete = fpr(39, 45, "Retry failed webhooks with backoff", ["src/webhooks.ts"]);
+    const mixed = deps({}, [...history, complete, partial, later]);
+    expect(await checkOpened(opened, "ours", mixed.d, live())).toMatchObject({ status: "warned", alert: { earlier: { number: 39 } } });
+    expect(mixed.judged).toHaveLength(1);
+  });
   test("two duplicates opened in the same second: the higher number warns about the lower, never the reverse", async () => {
     const a = fpr(40, 100, "Retry failed webhooks with backoff", ["src/webhooks.ts"]);
     const b = fpr(41, 100, "Retry failed webhooks with backoff", ["src/webhooks.ts"]);
