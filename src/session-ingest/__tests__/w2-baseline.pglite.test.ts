@@ -24,14 +24,14 @@ import { applyFenceChange } from "../ledger-s3.ts";
 import { sweepRearmMarkers } from "../rearm-sweeper.ts";
 import { storeEraser } from "../../migration/neon-s3-erasure/eraser.ts";
 import { readManifestRecords } from "../../session-read-api/canonical-projection.ts";
-import { parseManifest } from "../../shared/vendor.ts";
+import { chunkKeys, parseManifest } from "../../shared/vendor.ts";
 import { readCanonicalSession } from "../drain-materialization.ts";
 import { fenceEpoch, orgFenceAuthorityKey, s3LedgerKeys, s3LedgerObjects, sessionKeyHash } from "../ledger-s3.ts";
 import { BUFFER_STAGE_MAX_BYTES, prepareBufferedStage, putBufferedStage } from "../staging.ts";
 import { liveMachineId, type Group } from "../writer.ts";
 import { authorityFixture } from "./privacy-authority-support.ts";
 import { STAND_IN } from "./cutover-visibility-standin.ts";
-import { readVisibleCanonicalSession, reconcileSettledEffects, replaySettledRearms, sqlCutoverVisibility, unreconciledSettledEffects, type CutoverVisibility } from "../cutover-visibility.ts";
+import { readVisibleCanonicalSession, reconcileSettledEffects, replaySettledRearms, sqlCutoverVisibility, unreconciledSettledEffects, visibilityVerdictsFor, type CutoverVisibility } from "../cutover-visibility.ts";
 import { scratchStore } from "./support.ts";
 
 setDefaultTimeout(180_000);
@@ -325,5 +325,26 @@ describe("W2 checkpoint 1: a SQL-only erase during a parked drain PUT, at the in
     const fresh = async () => String((await r.f.db.query<{ s: string }>("SELECT pg_current_snapshot()::text AS s")).rows[0]!.s);
     await reconcileSettledEffects(r.store, ROOT, T.orgId, decompress, r.vis!, covers, fresh);
     expect(await unreconciledSettledEffects(r.store, ROOT, T.orgId, decompress, r.vis!, covers)).toEqual([]);
+  });
+
+  test("visibilityVerdictsFor: the read-side adapter over the SQL authority; drain chunks of the scope's session, fail closed otherwise", async () => {
+    const r = await raceAtBaseline({ w2: true, erase: "none" });
+    const verdicts = visibilityVerdictsFor(r.vis!);
+    const scopeOf = (session: string) => ({ orgId: T.orgId, workspaceId: T.workspaceId, harness: "claude", sessionId: session });
+    const keysOf = async (session: string) => {
+      const pointer = `${ROOT}/${T.orgId}/live-sessions/v1/ws=${T.workspaceId}/m=${r.ref(session).machineId}/h=claude/s=${session}.json`;
+      const mk = JSON.parse(dec.decode(await readAll((await r.store.getObject(objectKey(pointer))).body))).manifest_key as string;
+      const m = await parseManifest(dec.decode(await readAll((await r.store.getObject(objectKey(mk))).body)), mk);
+      return chunkKeys(m, { prefix: `${ROOT}/${T.orgId}` }).map((c) => String(c.key));
+    };
+    const k2 = await keysOf("s2");
+    expect([...(await verdicts(k2, scopeOf("s2"))).values()]).toEqual(["visible"]);
+    // The same chunk asked under another session id (an alias): absent, so refused (never served).
+    expect([...(await verdicts(k2, scopeOf("s2-alias"))).values()]).toEqual(["absent"]);
+    // An unknown chunk (a direct batch's, unpublished): absent.
+    expect([...(await verdicts(["96bulls/x/raw/unknown"], scopeOf("s2"))).values()]).toEqual(["absent"]);
+    // After a SQL-only erase of the org: revoked.
+    await r.f.db.query("INSERT INTO sessions.upload_deletions (org_id, workspace_id, user_id, origin_id, source, session_id) VALUES ($1, $2, $3, $4, 'claude', 's2')", [T.orgId, T.workspaceId, T.userId, ORIGIN]);
+    expect([...(await verdicts(k2, scopeOf("s2"))).values()]).toEqual(["revoked"]);
   });
 });

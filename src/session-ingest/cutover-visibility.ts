@@ -20,7 +20,7 @@ import { chunkKeys, isObjectStoreError, objectKey, parseManifest, readAll, type 
 import { layoutComponent } from "../shared/layout-component.ts";
 import { CanonicalReadError, type CanonicalLine, type CanonicalSessionRef } from "./drain-materialization.ts";
 import { DRAINED_SUFFIX, parseStagedKey, readLiveStaged, type SettledEffect } from "./buffered-drain.ts";
-import { s3LedgerObjects } from "./ledger-s3.ts";
+import { s3LedgerObjects, sessionKeyHash } from "./ledger-s3.ts";
 import type { LedgerTenant } from "./ledger.ts";
 import { liveMachineId } from "./writer.ts";
 
@@ -289,4 +289,25 @@ export async function unreconciledSettledEffects(
     }
   }
   return out;
+}
+
+/**
+ * The read-side adapter (sessions-partial-canonical 7d1d94d9aa71, item (a)): `VisibilityVerdicts` for the canonical
+ * readers (canonical-projection.ts) over a CutoverVisibility authority. A read scope's chunk keys map to drain effects
+ * under the scope's session key (sessionKeyHash(harness, sessionId)). The verdict is keyed by chunk key, the effect's
+ * reader identity (design F2), so the mapping needs no manifest index.
+ *
+ * Fail-closed limits, stated:
+ *   - Only drain effects are published today. A chunk written by a direct committed batch (design 2c) has no row, so
+ *     it answers `absent`, which is scope_not_yet_visible: never served, never fallback.
+ *   - The session key is computed from the scope's (harness, sessionId). If a read scope's session id differs from the
+ *     ingest session id the drain published under (an alias, or a canonical id differing from the uploaded one), its
+ *     chunks also answer `absent`: refused, never served stale.
+ *   - Any error from the authority propagates, giving visibility_unavailable.
+ */
+export function visibilityVerdictsFor(vis: CutoverVisibility): (chunkKeys: string[], scope: { orgId: string; workspaceId: string; harness: string; sessionId: string }) => Promise<ReadonlyMap<string, Verdict>> {
+  return async (chunkKeys, scope) => {
+    const sessionKey = sessionKeyHash(scope.harness, scope.sessionId);
+    return vis.verdict(scope.orgId, chunkKeys.map((chunkKey) => ({ kind: "drain" as const, chunkKey, sessionKey })));
+  };
 }
