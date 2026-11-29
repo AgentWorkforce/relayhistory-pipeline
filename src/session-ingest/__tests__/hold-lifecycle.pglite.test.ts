@@ -315,23 +315,26 @@ test("the fan-out proof is re-evaluated UNDER the key after _install: proven bef
   // What the proof sees through q on each call: the org's hold (its state and epoch) and whether THIS org's 062320
   // key (sessions.ingest_org_admission_hold_key, a bigint advisory key: classid = high 32 bits, objid = low 32 bits,
   // objsubid 1) is granted EXCLUSIVE to this backend. Any other advisory lock does not count.
+  const keyHeld = async (org: string, q: Q) => Number((await q(`SELECT count(*)::int AS n FROM pg_locks l,
+      (SELECT sessions.ingest_org_admission_hold_key($1) AS k) x
+      WHERE l.locktype = 'advisory' AND l.pid = pg_backend_pid() AND l.granted AND l.mode = 'ExclusiveLock' AND l.objsubid = 1
+        AND l.classid::bigint = ((x.k >> 32) & 4294967295) AND l.objid::bigint = (x.k & 4294967295)`, [org]))[0]!.n);
   const observe = async (org: string, q: Q) => {
     const st = (await q("SELECT sessions.ingest_org_admission_hold_status($1) AS s", [org]))[0]!.s as any;
     const s = typeof st === "string" ? JSON.parse(st) : st;
-    const lock = await q(`SELECT count(*)::int AS n FROM pg_locks l, (SELECT sessions.ingest_org_admission_hold_key($1) AS k) x
-      WHERE l.locktype = 'advisory' AND l.pid = pg_backend_pid() AND l.granted AND l.mode = 'ExclusiveLock' AND l.objsubid = 1
-        AND l.classid::bigint = ((x.k >> 32) & 4294967295) AND l.objid::bigint = (x.k & 4294967295)`, [org]);
-    return { state: s.hold?.state ?? null, epoch: s.hold?.epoch ?? null, orgKey: Number(lock[0]!.n) };
+    // B's key, read on the SAME q in the same call: whether this backend holds the other org's key at that moment.
+    return { state: s.hold?.state ?? null, epoch: s.hold?.epoch ?? null, orgKey: await keyHeld(org, q), otherKey: await keyHeld(B, q) };
   };
   // Flip: proven at the pre-check, unproven under the key.
   const seen: Awaited<ReturnType<typeof observe>>[] = [];
   const flips = async (org: string, q: Q) => { seen.push(await observe(org, q)); return seen.length === 1; };
   const i = await x.run("install", { orgs: [A], dryRun: DRY, approved: [{ orgHash: H(A), epochHash: null }], fanoutProof: flips as never });
   expect(seen.length).toBe(2);
-  expect(seen[0]).toEqual({ state: null, epoch: null, orgKey: 0 }); // pre-check: no hold, this org's key NOT held yet
+  expect(seen[0]).toEqual({ state: null, epoch: null, orgKey: 0, otherKey: 0 }); // pre-check: no hold, this org's key NOT held yet
   expect(seen[1]!.state).toBe("held"); // under the key: this transaction's own (uncommitted) hold, its epoch
   expect(seen[1]!.epoch).toMatch(/^[0-9a-f-]{36}$/u);
   expect(seen[1]!.orgKey).toBe(1); // this org's key, granted EXCLUSIVE to this backend
+  expect(seen[1]!.otherKey).toBe(0); // and, at that same moment, not B's
   expect(by(i)[H(A)]).toMatchObject({ verdict: "refused", refused: "hold_fanout_unproven", hold: "not_read", epoch_hash: null });
   expect((await x.status(A)).hold).toBeNull(); // rolled back whole: no hold row
   expect((await x.one("SELECT count(*)::int n FROM sessions.ingest_org_admission_hold_events")).n).toBe(0);
@@ -342,9 +345,5 @@ test("the fan-out proof is re-evaluated UNDER the key after _install: proven bef
   expect(by(ok)[H(A)].verdict).toBe("installed");
   expect(seen2.map((o) => o.orgKey)).toEqual([0, 1]);
   expect(seen2[0]!.state).toBeNull();
-  expect(seen2[1]).toMatchObject({ state: "held", epoch: (await x.status(A)).hold.epoch });
-  // Another org's key is not this org's: B's key is never held during A's install.
-  const other = await x.one(`SELECT count(*)::int AS n FROM pg_locks l, (SELECT sessions.ingest_org_admission_hold_key($1) AS k) x
-    WHERE l.locktype = 'advisory' AND l.objid::bigint = (x.k & 4294967295) AND l.classid::bigint = ((x.k >> 32) & 4294967295)`, [B]);
-  expect(other.n).toBe(0);
+  expect(seen2[1]).toMatchObject({ state: "held", epoch: (await x.status(A)).hold.epoch, orgKey: 1, otherKey: 0 }); // B's key: not held under A's
 });
