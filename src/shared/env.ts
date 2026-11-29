@@ -59,6 +59,10 @@ export function vendorBindings(
   const ownOnly = (provider === "fs" || provider === "azure") && options.ownLocker === true;
   if (provider === "fs" && !options.ownLocker)
     throw new Error("96bulls: LOCKER_PROVIDER=fs is not available to the vendored pipeline routes; use s3, gcs or azure");
+  // The vendored (Worker-safe) adapter cannot open the pod-local lease socket, and no account key may stand in for it:
+  // a sas-socket Locker serves only callers that read it through buildLockerStore (ownLocker, e.g. the consumer).
+  if (provider === "azure" && !options.ownLocker && process.env.LOCKER_AZURE_AUTH === "sas-socket")
+    throw new Error("96bulls: LOCKER_AZURE_AUTH=sas-socket is not available to the vendored pipeline routes; run the self-host consumer");
   // azure: the same account, container, endpoint and Shared Key the Locker uses (assertLockerSelection validated
   // them). The key is the process's own secret env value (LOCKER_AZURE_ACCOUNT_KEY), handed to the Worker-safe
   // adapter as a value; it is never logged.

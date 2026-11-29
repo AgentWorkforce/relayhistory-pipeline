@@ -21,7 +21,8 @@ import type { GcsToken } from "../../packages/object-store/src/gcs.ts";
 import { createAzureBlobStore } from "../../packages/object-store/src/azure.ts";
 import { createFsStore } from "../../packages/object-store/src/fs.ts";
 import { optional, required } from "./env.ts";
-import { assertLockerSelection, gcsTokenUri, lockerProvider, trustedGcsTokenUri } from "./locker-selection.ts";
+import { assertLockerSelection, azureLockerAuth, gcsTokenUri, lockerProvider, trustedGcsTokenUri } from "./locker-selection.ts";
+import { azureSasSocketToken } from "./azure-sas-socket.ts";
 import { azureStorageNamespace, type AzureStorageNamespace } from "./storage-namespace.ts";
 import { destinationPolicy } from "./destination-url.ts";
 
@@ -149,7 +150,9 @@ export function buildLockerStore(env: NodeJS.ProcessEnv = process.env, options: 
         account: env.LOCKER_AZURE_ACCOUNT!.trim(),
         container: bucket,
         ...(env.LOCKER_ENDPOINT ? { endpoint: env.LOCKER_ENDPOINT } : {}),
-        auth: { kind: "sharedKey", accountKey: env.LOCKER_AZURE_ACCOUNT_KEY!.trim() },
+        auth: azureLockerAuth(env) === "sas-socket"
+          ? { kind: "sas", token: sasSocketLease(env.LOCKER_AZURE_SAS_SOCKET!) }
+          : { kind: "sharedKey", accountKey: env.LOCKER_AZURE_ACCOUNT_KEY!.trim() },
         ...(options.fetch ? { fetch: options.fetch } : {}),
       }),
     };
@@ -185,6 +188,48 @@ export function lockerStorageNamespace(env: NodeJS.ProcessEnv = process.env): Az
     ...(env.LOCKER_ENDPOINT ? { endpoint: env.LOCKER_ENDPOINT } : {}),
   }, keyRoot, destinationPolicy(env));
 }
+
+/**
+ * One process-wide lease source per socket path, so the per-request stores the read API builds (service-canonical.ts)
+ * share one lease instead of one GET /lease each. Renewal starts 5 minutes before the held lease's expiry; a failed
+ * renewal keeps serving the held lease while it has more than 30 s left (the receiver keeps it valid until expiry),
+ * then fails closed with the helper's retryable credentials_unavailable. After a failed renewal the socket is not asked
+ * again for 5 s while the held lease is served (bounded retry). Only a later expiry replaces the held lease.
+ * Never a Shared Key fallback.
+ */
+const SAS_RENEW_BEFORE_MS = 300_000, SAS_MIN_REMAINING_MS = 30_000, SAS_RETRY_AFTER_MS = 5_000;
+const sasLeases = new Map<string, () => Promise<{ sas: string; expiresAt: Date }>>();
+export function sasSocketLease(
+  socketPath: string,
+  fetchLease: () => Promise<{ sas: string; expiresAt: Date }> = azureSasSocketToken({ socketPath }),
+  now: () => number = Date.now,
+): () => Promise<{ sas: string; expiresAt: Date }> {
+  const existing = sasLeases.get(socketPath);
+  if (existing) return existing;
+  let held: { sas: string; expiresAt: Date } | undefined;
+  let inflight: Promise<{ sas: string; expiresAt: Date }> | undefined;
+  let retryAt = 0;
+  const lease = async () => {
+    const usable = () => held !== undefined && held.expiresAt.getTime() - SAS_MIN_REMAINING_MS > now();
+    if (held && held.expiresAt.getTime() - SAS_RENEW_BEFORE_MS > now()) return held;
+    if (usable() && now() < retryAt) return held!;
+    try {
+      inflight ??= fetchLease().finally(() => { inflight = undefined; });
+      const fresh = await inflight;
+      if (!held || fresh.expiresAt.getTime() > held.expiresAt.getTime()) held = fresh;
+      return held;
+    } catch (error) {
+      retryAt = now() + SAS_RETRY_AFTER_MS;
+      if (usable()) return held!;
+      throw error;
+    }
+  };
+  sasLeases.set(socketPath, lease);
+  return lease;
+}
+
+/** Test-only: forget every process-wide lease source. */
+export function resetSasLeasesForTests(): void { sasLeases.clear(); }
 
 let cached: RawStore | undefined;
 
