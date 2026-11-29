@@ -5,6 +5,9 @@
  *         back; an install in flight makes the commit RH042).
  *   2a/2b a rollback and a marker attempt, both orders: whichever commits first wins, the other refuses.
  *   3     CHARACTERIZATION of gap C: a seed capture is not fenced by the install's key (expected until the interlock).
+ *   4     concurrent same-request installs: the tool's install waits on the org key for another connection's install of
+ *         the SAME request; a capture lands meanwhile; after that install commits, the tool refuses on the capture and
+ *         its receipt still reports the committed live hold (Pipeline 4a5a005001ad; MAJOR 1, concurrent case).
  * The tool's own logic (holdRun) runs as the waiter; its per-org transaction is a SAVEPOINT inside the harness's
  * transaction, so a refusal rolls its statements back exactly as the tool's own transaction would.
  */
@@ -12,7 +15,7 @@ import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import pg from "pg";
 import { fixturePgUrl, migrateAsOwner, scratchDatabase, type ScratchDatabase } from "./hold-harness/pg.ts";
 import { expectBlocks, expectNotBlocked, openPair, type Conn, type Pair } from "./hold-harness/two-conn.ts";
-import { holdRun, type HoldSqlSession } from "../hold-lifecycle.ts";
+import { holdRun, installRequestId, type HoldSqlSession } from "../hold-lifecycle.ts";
 import { epochHash } from "../erasure-window.ts";
 import { evidenceHash } from "../authority-evidence.ts";
 
@@ -128,5 +131,25 @@ describe.skipIf(!url)("hold lifecycle two-connection orderings (real PostgreSQL)
     const o = await owner(db);
     expect((await o.query("SELECT count(*)::int n FROM sessions.ingest_seed_captures WHERE org_id=$1", [ORG])).rows[0].n).toBe(1);
     expect((await status(o)).hold.state).toBe("held");
+  });
+
+  test("4. concurrent same-request installs: the waiter refuses on a capture that landed meanwhile, and reports the COMMITTED live hold, never 'no hold'", async () => {
+    const db = await database();
+    const p = await pair(db);
+    const o = await owner(db);
+    const request = installRequestId(SHA, DRY, ORG); // the very request the tool's install (installVia) derives
+    const r = await expectBlocks(p, { holder: p.a, waiter: p.b,
+      hold: { begin: RC, op: (c) => c.query("SELECT sessions.ingest_org_admission_hold_install($1, $2::uuid)::text AS e", [ORG, request]) },
+      wait: { begin: RC, op: installVia },
+      // While the tool's install waits on the key, a seed capture commits (gap C: it takes no key).
+      whileBlocked: async () => { await seedCapture(o as never); } });
+    expect(r.receipt.waiting[0]).toMatchObject({ locktype: "advisory" });
+    expect(r.holderEnded.ok).toBe(true);
+    const committed = (r.held as { rows: { e: string }[] }).rows[0]!.e;
+    expect(r.waited.ok).toBe(true);
+    const row = (r.waited as any).value.per_org[0];
+    expect(row).toMatchObject({ verdict: "refused", refused: "hold_seed_capture_active", hold: "held", epoch_hash: epochHash(committed) });
+    // The committed hold is live and unchanged: the receipt matches durable state.
+    expect((await status(o)).hold).toMatchObject({ epoch: committed, state: "held" });
   });
 });

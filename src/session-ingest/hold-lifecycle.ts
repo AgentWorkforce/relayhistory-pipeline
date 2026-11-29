@@ -130,6 +130,8 @@ export function holdSqlCode(error: unknown, stage: "install" | "seal" | "bind" |
 export type HoldState = "absent" | "released" | "held" | "sealed" | "marker_attempted";
 const stateOf = (r: { hold: LiveHold | null; released: boolean }): HoldState => r.hold ? r.hold.state : r.released ? "released" : "absent";
 const statusRows = (q: Q, org: string) => q(holdSql.status(org).text, holdSql.status(org).params);
+/** 062320's lifecycle key (EXCLUSIVE, transaction-scoped; it also requires READ COMMITTED and a valid org). */
+export const HOLD_LIFECYCLE_SQL = "SELECT sessions.ingest_org_admission_hold_lifecycle($1::text)";
 const countOf = async (q: Q, text: string, org: string) => {
   const n = (await q(text, [org]))[0]?.n;
   if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 0) refuse("hold_unreadable");
@@ -201,9 +203,10 @@ export async function holdRun(d: HoldRunDeps) {
       fanout: "not_read", verdict: "refused", refused: null };
     const fanoutState = async (q: Q) => (d.fanoutProof !== undefined && (await d.fanoutProof(org, q)) === true ? "proven" : "unproven") as HoldOrgResult["fanout"];
     const stop = (code: string) => { r.refused = code; r.verdict = "refused"; return r; };
-    // install: the live hold read under the key BEFORE _install (sessions-backlog-integration MAJOR 1). A refusal
-    // after _install rolls back only what THIS transaction created; a hold already live (a lost-receipt retry of
-    // the same request) stays live, so the receipt keeps reporting it.
+    // install: the live hold read UNDER the org key, before _install (sessions-backlog-integration MAJOR 1; Pipeline
+    // 4a5a005001ad: the key is taken first, so no same-request install can commit between this read and _install). A
+    // refusal after _install rolls back only what THIS transaction created; a hold already live (a lost-receipt retry
+    // or a concurrent install of the same request that committed first) stays live, so the receipt keeps reporting it.
     let liveBeforeInstall: string | null = null;
     if (execute && !approved.has(r.org_hash)) { r.verdict = "not_in_wave"; r.refused = "not_in_wave"; return r; }
     return d.withSession(async (s) => {
@@ -235,10 +238,16 @@ export async function holdRun(d: HoldRunDeps) {
           const live = parseLiveHold(rows);
           r.hold = stateOf(live);
           if (d.step === "install") {
-            liveBeforeInstall = live.hold ? live.hold.epoch : null;
-            // Fan-out quiescence first: unproven refuses before _install (nothing is written).
+            // Fan-out quiescence first: unproven refuses before _install and before taking the key (nothing is written).
             r.fanout = await fanoutState(q);
             if (r.fanout !== "proven") refuse("hold_fanout_unproven");
+            // The org key EXCLUSIVE now (062320 _lifecycle, the lock _install takes again: re-entrant in this
+            // transaction), then the state under it. READ COMMITTED: this statement sees every install committed
+            // before the key was granted, and none can commit after it until this transaction ends.
+            await q(HOLD_LIFECYCLE_SQL, [org]);
+            const under = parseLiveHold(await statusRows(q, org));
+            r.hold = stateOf(under);
+            liveBeforeInstall = under.hold ? under.hold.epoch : null;
             const req = installRequestId(d.sha, d.dryRun!, org);
             const epoch = (await q(holdSql.install(org, req).text, holdSql.install(org, req).params))[0]?.epoch;
             if (typeof epoch !== "string" || !ORG_UUID.test(epoch)) refuse("hold_install_failed");
