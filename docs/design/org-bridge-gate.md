@@ -911,3 +911,20 @@ Candidate design for the offline wave-1 branch. Guarded publication, option (a),
     are transcript-derived), and the three unguarded hosted-Lambda routes IN whatever W2 decides;
   - `/v1/sessions/users` IN (`topProjects.name` is project text);
   - `/sources`, `/activity` and `/summaries/activity` carry no transcript text and may be OUT for a minimum.
+- **Measured on the real route** (claim-ci window linuyc-w2route-91a2a11a-20261129T045558Z, closed RED, one attempt):
+  while a revoked scope's rows were durable, `GET /v1/events` answered 200 with them. The write-to-delete interval
+  (a paused or stalled withdrawal, or a lost acknowledgment before the retry) cannot be closed on the producer side,
+  so the route refusal is the guarantee. The fixture keeps this as a `test.failing` regression until the route
+  refuses.
+- **Lifting the exclusion is a gated, recorded transition, never a side effect of enrollment state**
+  (sessions-s3-admission-fence d46ef5329475, sessions-partial-canonical 8391ec988df0). This is a release-gate item for
+  the lander's ruling, with two cases:
+  1. *Withdrawal* (`install_failed` or `verified_rollback`): the exclusion lifts. Gate the withdrawal on zero settled
+     or revoked effects for the org, or on invalidation verified complete in every listed derived store (search,
+     output and digest facts, briefs and summaries, relayfacts, advisories, session-intel, analysis results).
+  2. *After `bridge_complete`*: the enrollment stays `enrolled` at G, so as wired the exclusion NEVER lifts, and
+     search, events, output, digest and the derived routes stay 409 permanently for a cut-over org. The design needs
+     an explicit exit, or an explicit product decision that the exclusion is permanent. The exit would be a later
+     "search re-enabled at G" record, written only after every revoked effect's derived rows are verified invalidated
+     in every listed store AND post-cutover erasures invalidate those stores synchronously (the operator erase does
+     so for search).
