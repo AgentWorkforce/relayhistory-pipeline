@@ -142,15 +142,32 @@ describe("checkOpened", () => {
     const closed = { ...earlier, closedAt: at(90) }, after = { ...earlier, number: 42, createdAt: at(105) };
     expect((await checkOpened(opened, "ours", deps({}, [...history, closed, after, later]).d, live())).status).toBe("alone");
   });
-  test("an earlier PR with an incomplete file list is never ranked; a complete candidate still wins", async () => {
+  test("an earlier PR with an incomplete file list is never ranked: alone, no judge call, no send, no records", async () => {
     const partial = { ...earlier, filesComplete: false };
-    const { d, judged, sent } = deps({}, [...history, partial, later]);
+    const { d, judged, sent, records } = deps({}, [...history, partial, later]);
     expect((await checkOpened(opened, "ours", d, live())).status).toBe("alone");
     expect(judged).toHaveLength(0); expect(sent).toHaveLength(0);
-    const complete = fpr(39, 45, "Retry failed webhooks with backoff", ["src/webhooks.ts"]);
-    const mixed = deps({}, [...history, complete, partial, later]);
-    expect(await checkOpened(opened, "ours", mixed.d, live())).toMatchObject({ status: "warned", alert: { earlier: { number: 39 } } });
-    expect(mixed.judged).toHaveLength(1);
+    expect(records.keys.size).toBe(0);
+    expect(await records.read(`${alertKey("o/r", 41)}/delivered`)).toBeNull();
+  });
+  test("mixed: the partial candidate would win unfiltered, but the complete one is the pair judged and sent", async () => {
+    const { best, Rarity } = await import("../pr-overlap/score.ts");
+    const partial = { ...earlier, filesComplete: false };
+    const complete = fpr(39, 45, "Retry failed webhooks with exponential backoff", ["src/webhooks.ts"]);
+    const rarity = new Rarity();
+    for (const p of history) rarity.add(p);
+    // Unfiltered, the identical partial #40 outranks the complete #39.
+    const unfiltered = best(later, [complete, partial], rarity)!;
+    expect(unfiltered.number).toBe(40);
+    expect(best(later, [complete], rarity)!.score).toBeGreaterThanOrEqual((await import("../pr-overlap/score.ts")).CANDIDATE_CUTOFF);
+    const { d, judged, sent, records } = deps({}, [...history, complete, partial, later]);
+    expect(await checkOpened(opened, "ours", d, live())).toMatchObject({ status: "warned", alert: { earlier: { number: 39 }, later: { number: 41 } } });
+    expect(judged).toHaveLength(1);
+    expect(JSON.parse(judged[0]!.split("\n\n").at(-1)!).earlier.title).toBe("Retry failed webhooks with exponential backoff");
+    expect(sent.map((a) => a.earlier.number)).toEqual([39]);
+    expect(records.keys.has(`${alertKey("o/r", 41)}/verdict/39`)).toBe(true);
+    expect(records.keys.has(`${alertKey("o/r", 41)}/verdict/40`)).toBe(false);
+    expect(await records.read(`${alertKey("o/r", 41)}/delivered`)).toMatchObject({ earlier: 39 });
   });
   test("two duplicates opened in the same second: the higher number warns about the lower, never the reverse", async () => {
     const a = fpr(40, 100, "Retry failed webhooks with backoff", ["src/webhooks.ts"]);
