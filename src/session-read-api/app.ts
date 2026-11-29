@@ -95,6 +95,9 @@ import { CursorError, decodeBackendCursor, decodeCursor } from "./cursor.ts";
 import { TenantMismatchError, partialSessions, partialSessionsInWorkspace, readBufferedEventPage, readEventPage, type Liveness } from "./page.ts";
 import type { EventQuery } from "./queries.ts";
 import { CanonicalReadError, canonicalReasonCodeFields, type CanonicalIdentity } from "./canonical.ts";
+import { VISIBILITY_REFUSALS } from "./canonical-projection.ts";
+import { assertOrgSearchServable, OrgSearchRefusal } from "./search-exclusion.ts";
+import { classifyPartialCanonical, PARTIAL_CANONICAL_MIN_READ_MS, type PartialCanonicalDeps } from "./partial-canonical-policy.ts";
 import { CANONICAL_CURSOR_PREFIX, canonicalEventPage, type CanonicalEventsDeps } from "./canonical-events.ts";
 import { AnalysisReadError, admitResponse, assembleAnalyses, type AdmitRpc, type ReadRpc } from "../session-analysis/read.ts";
 import type { StoredAnalysisResult } from "../session-analysis/processor.ts";
@@ -372,6 +375,28 @@ export interface ReadApiDeps {
    * Absent: the route answers exactly as before (docs/session-read-api-design.md).
    */
   canonicalEventsHosted?: { workspaces: ReadonlySet<string> | "*"; sources: SessionSources };
+  /**
+   * READ_API_PARTIAL_CANONICAL_EVENTS=true (the hosted Lambda only, partial-canonical.ts): for a
+   * workspace on `workspaces`, the FIRST page of GET /v1/sessions/:sessionId/events whose session is
+   * partial (`needs_full = 1`) is served from the session's verified canonical objects instead of the
+   * 501 `session_partial`, and the canonical cursor pages it issues continue there. The history floor,
+   * a tombstone's empty page, the response body and the filters are the route's own. Every refusal on a
+   * first page is that same 501 (class and codes logged as `reason_codes`); on a cursor page a transient
+   * refusal is a 503 and a missing object or moved generation a 409 `cursor_backend_transition`.
+   * Ignored with `selfhost`, with `canonicalEventsHosted` (their own canonical paths) and with
+   * `includeMessageId=true`. Absent: the route answers exactly as before.
+   */
+  canonicalEventsPartial?: PartialCanonicalDeps;
+  /**
+   * W2 wave-1 option (c) (docs/design/org-bridge-gate.md): whether an org is enrolled (org-bridge-gate.ts
+   * enrolledOrgLookup: a fresh read each call; a throw fails closed). Present: for an enrolled org every index-derived
+   * and derived-fact route (SEARCH_EXCLUDED_ROUTES, and the ordinary index path of /v1/sessions/:sessionId/events)
+   * answers 409 `search_excluded` / `org_enrolled` (terminal), a failed lookup 503 `enrollment_unavailable`; never an
+   * empty 200 and never the 501. The operator fence keeps precedence. The partial-canonical path serves an enrolled
+   * org only with its W2 visibility authority wired (PartialCanonicalDeps.visibilityWired). Absent: every route answers
+   * exactly as before. No entry wires it from env yet (production integration held).
+   */
+  orgSearchExclusion?: (orgId: string) => Promise<boolean>;
   /** Babysitter evidence reader (babysitter-evidence.ts); absent = 501 `delivery_records_not_configured`. */
   babysitter?: EvidenceDeps;
   /**
@@ -570,6 +595,19 @@ class HttpError extends Error {
 const unsupported = (reason: string, details: readonly string[] = []) =>
   new HttpError(501, "unsupported_by_backend", `not served by this backend: ${reason}`, reason, details);
 const bad = (message: string) => new HttpError(400, "bad_request", message);
+
+/**
+ * W2 option (c) (ReadApiDeps.orgSearchExclusion; docs/design/org-bridge-gate.md "Wave 1 option (c)"): the routes that
+ * refuse an enrolled org outright. /v1/sessions/:sessionId/events is not listed: only its ordinary index path refuses
+ * (the partial-canonical path is W2-gated instead). Directory routes are the lander's disposition and not listed.
+ */
+export const SEARCH_EXCLUDED_ROUTES = [
+  "/v1/events", "/v1/sessions/output", "/v1/digest/daily", "/v1/sessions/summaries/search",
+  "/v1/coordination/overlaps", "/v1/coordination/advisories", "/v1/coordination/advisories/*", "/v1/session-intel/workspace",
+  "/v1/relayfacts", "/v1/relayfacts/*", "/v1/sessions/:sessionId/summary", "/v1/sessions/:sessionId/analysis",
+  "/v1/sessions/:sessionId/timing", "/v1/sessions/:sessionId/turns", "/v1/sessions/:sessionId/metadata",
+  "/v1/sessions/:sessionId/catalog", "/v1/delivery/records",
+] as const;
 
 /** POST /v1/coordination/advisories/:advisoryId/ack, exact; the self-host service reads its body. */
 export const ADVISORY_ACK_PATH = /^\/v1\/coordination\/advisories\/[^/]+\/ack$/u;
@@ -877,6 +915,34 @@ export function createReadApi(deps: ReadApiDeps) {
     } catch (error) { return fail(c, error instanceof HttpError ? error : new HttpError(503, "backend_unavailable", "read backend unavailable")); }
   });
 
+  /** One OrgSearchRefusal as the route's error body (logged with its reason; no id or content). */
+  const searchRefused = (c: Context, refusal: OrgSearchRefusal) => {
+    log({ route: c.req.routePath, reason: refusal.reason, status: refusal.status, correlation_id: c.get("correlationId") });
+    const message = refusal.status === 409 ? "not served for this organization" : "read backend unavailable";
+    return c.json({ error: { code: refusal.code, message, reason: refusal.reason }, correlationId: c.get("correlationId") }, refusal.status);
+  };
+  /** W2 option (c) for the index path of a session read: throws an HttpError-shaped refusal for fail(). */
+  async function assertSearchServable(identity: VerifiedIdentity): Promise<void> {
+    if (!deps.orgSearchExclusion) return;
+    try { await assertOrgSearchServable(deps.orgSearchExclusion, identity.orgId); }
+    catch (error) {
+      if (!(error instanceof OrgSearchRefusal)) throw error;
+      log({ route: "search_exclusion", reason: error.reason, status: error.status });
+      throw new HttpError(error.status, error.code, error.status === 409 ? "not served for this organization" : "read backend unavailable", error.reason);
+    }
+  }
+  // W2 option (c): every listed index-derived / derived-fact route refuses an enrolled org before its handler runs,
+  // after authentication and after the operator-erase middleware (registered above, so the fence keeps precedence).
+  if (deps.orgSearchExclusion) for (const path of SEARCH_EXCLUDED_ROUTES) app.use(path, async (c, next) => {
+    const identity = c.get("identity") as VerifiedIdentity;
+    try { await assertOrgSearchServable(deps.orgSearchExclusion!, identity.orgId); }
+    catch (error) {
+      if (error instanceof OrgSearchRefusal) return searchRefused(c, error);
+      throw error;
+    }
+    await next();
+  });
+
   /** Gate telemetry: two integer counts only (checked, and the per-reason drops summed), never ids or content. */
   async function gatedPage(c: Context, input: EventQuery) {
     const page = await readEventPage(pageDeps(), input);
@@ -894,14 +960,19 @@ export function createReadApi(deps: ReadApiDeps) {
     identity: VerifiedIdentity, sessionId: string, source: string | undefined, continuing: boolean,
     /** The same sessionStart answer when the owner-buffered events branch already asked it (one call per request). */
     known?: Awaited<ReturnType<Liveness["sessionStart"]>>,
-  ): Promise<"empty" | "ok"> {
+    /** "report" (ReadApiDeps.canonicalEventsPartial only): a partial session is "partial" instead of the 501. */
+    partialMode: "refuse" | "report" = "refuse",
+  ): Promise<"empty" | "ok" | "partial"> {
     const start = known ?? (await deps.liveness.sessionStart(identity.orgId, identity.workspaceId, sessionId, source));
     if (start.pointers > 0 && start.live === 0) return "empty";
     if (deps.completeSinceMs > 0) {
       if (start.createdAtMs === null) throw unsupported("history_floor_unknown_session");
       if (start.createdAtMs < deps.completeSinceMs) throw unsupported("history_floor");
     }
-    if (!continuing && (await partialSessions(pageDeps(), identity.orgId, sessionId, identity.workspaceId)).length > 0) throw unsupported("session_partial");
+    if (!continuing && (await partialSessions(pageDeps(), identity.orgId, sessionId, identity.workspaceId)).length > 0) {
+      if (partialMode === "report") return "partial";
+      throw unsupported("session_partial");
+    }
     return "ok";
   }
 
@@ -1085,6 +1156,153 @@ export function createReadApi(deps: ReadApiDeps) {
     return { source, forms: [...ids.get(source)!] };
   }
 
+  /** The partial-session fallback's deps for this request, or undefined (the route as without it). */
+  function partialCanonicalFor(identity: VerifiedIdentity, includeMessageId: boolean): PartialCanonicalDeps | undefined {
+    const pc = deps.canonicalEventsPartial;
+    if (!pc || deps.selfhost || deps.canonicalEventsHosted || includeMessageId) return undefined;
+    return pc.workspaces === "*" || pc.workspaces.has(identity.workspaceId) ? pc : undefined;
+  }
+
+  /**
+   * One page of a partial session from its canonical objects (ReadApiDeps.canonicalEventsPartial).
+   * Reached only after sessionGate: not tombstoned, inside the history floor, and either partial
+   * (first page) or continuing a canonical cursor. Order: source resolution (without `source`: the
+   * one live source, fenced sources dropped, as hostedSource does), that source's tombstone, the
+   * request budget, the generation-fenced object read (canonicalEventPage: tenant/bucket/prefix/hash/
+   * revision checks, pointers re-read after the IO, erasure rechecked after the IO), then the
+   * operator fence again. Every refusal is classified (classifyPartialCanonical) and answered by
+   * refusePartial; nothing partial is ever served.
+   */
+  async function partialCanonicalPage(
+    c: Context, identity: VerifiedIdentity, pc: PartialCanonicalDeps,
+    q: { sessionId: string; source: string | undefined; order: "asc" | "desc"; limit: number; maxContent: number | undefined },
+    start: Awaited<ReturnType<Liveness["sessionStart"]>>, rawObjectCursor: string | undefined,
+  ): Promise<Response> {
+    const continuing = rawObjectCursor !== undefined;
+    const empty = () => c.json({ sessionId: q.sessionId, events: [], nextCursor: null, correlationId: c.get("correlationId") });
+    let served = q.source;
+    let forms: string[] | undefined;
+    if (served === undefined) {
+      let resolved: Awaited<ReturnType<typeof hostedSource>>;
+      try { resolved = await hostedSource(identity, q.sessionId, pc.sources); }
+      catch (error) {
+        if (error instanceof HttpError && error.reason === "events_canonical_source_ambiguous") throw refusePartial(c, continuing, "invalid", ["source_ambiguous"]);
+        throw error;
+      }
+      if (resolved === undefined) throw refusePartial(c, continuing, "missing", ["source_unresolved"]);
+      served = resolved.source;
+      forms = resolved.forms;
+    }
+    // The authoritative operator fence (pc.operatorFence: sessions.ingest_operator_runtime_erased), kept
+    // apart from tombstones: every id form of the served source, before any object read and again after
+    // the IO, on first and cursor pages. Unavailable = refused (fail closed), never read through.
+    const fenceSource = served;
+    const fenceForms = forms ?? await sourceForms(identity, q.sessionId, fenceSource, pc.sources);
+    const fenced = async (): Promise<boolean> => {
+      try {
+        for (const id of fenceForms)
+          if (await pc.operatorFence({ orgId: identity.orgId, workspaceId: identity.workspaceId, source: fenceSource, sessionId: id })) return true;
+        return false;
+      } catch {
+        // Fail closed and NOT the 501: a 501 sends Cloud to History, which must not serve a session whose
+        // fence state is unknown. 503 on every page.
+        log({ route: c.req.routePath, reason: "operator_fence_unavailable", status: 503, kind: continuing ? "cursor_page" : "first_page", correlation_id: c.get("correlationId") });
+        throw new HttpError(503, "backend_unavailable", "read backend unavailable", "operator_fence_unavailable");
+      }
+    };
+    if (await fenced()) throw sessionFenced(c, continuing);
+    // W2: an enrolled org is served here only with its visibility authority wired; missing authority refuses (503),
+    // as does a failed enrollment lookup. Before any object read, after the operator fence.
+    if (deps.orgSearchExclusion) {
+      let enrolled: boolean;
+      try { enrolled = await deps.orgSearchExclusion(identity.orgId); }
+      catch { throw visibilityRefusal(c, continuing, "enrollment_unavailable"); }
+      if (enrolled && pc.visibilityWired !== true) throw visibilityRefusal(c, continuing, "visibility_unavailable");
+    }
+    if (forms) {
+      start = await deps.liveness.sessionStart(identity.orgId, identity.workspaceId, q.sessionId, served);
+      if (start.pointers > 0 && start.live === 0) return empty();
+    }
+    // No live pointer for this source: nothing canonical to read (never a guess at another source).
+    if (start.live === 0) throw refusePartial(c, continuing, "missing", ["pointer_missing"]);
+    const left = pc.deadlineMs - (Date.now() - (c.get("requestStarted") as number));
+    if (left < PARTIAL_CANONICAL_MIN_READ_MS) throw refusePartial(c, continuing, "transient", ["deadline"]);
+    let page;
+    try {
+      page = await canonicalEventPage({ ...pc.events, deadlineMs: left }, deps.liveness,
+        { orgId: identity.orgId, workspaceId: identity.workspaceId, sessionId: q.sessionId, source: served, order: q.order, limit: q.limit, maxContent: q.maxContent }, rawObjectCursor);
+    } catch (error) {
+      // The authoritative post-IO fence verdict precedes every answer to a failed read, as it does a
+      // successful one: a fence that committed during the read is the 404, and an outage the terminal
+      // 503, never a fallback-eligible refusal (501/409/503 events_canonical_transient).
+      if (await fenced()) throw sessionFenced(c, continuing);
+      // W2 closed refusals (canonical.ts CanonicalDeps.visibility), after the fence verdict and before any
+      // classification: none is fallback-eligible, on first and cursor pages alike.
+      if (error instanceof CanonicalReadError && (VISIBILITY_REFUSALS as readonly string[]).includes(error.reason)) throw visibilityRefusal(c, continuing, error.reason);
+      if (error instanceof CanonicalReadError && error.status === 400) throw bad("canonical cursor is not valid");
+      if (error instanceof HttpError || error instanceof TenantMismatchError) throw error;
+      const { class: cls, codes } = classifyPartialCanonical(error);
+      // A generation that moved under a cursor is a restart, whatever moved it.
+      if (continuing && error instanceof CanonicalReadError && error.reason === "source_generation_changed") throw refusePartial(c, true, "missing", codes);
+      throw refusePartial(c, continuing, cls, codes);
+    }
+    // A fence that committed during the object read wins before any content leaves.
+    if (await fenced()) throw sessionFenced(c, continuing);
+    log({ route: c.req.routePath, reason: "partial_canonical_served", count: page.events.length, kind: continuing ? "cursor_page" : "first_page", correlation_id: c.get("correlationId") });
+    return c.json({ sessionId: q.sessionId, events: page.events, nextCursor: page.nextCursor, correlationId: c.get("correlationId") });
+  }
+
+  /** The id forms of one explicit source's live rows (the requested id first), checked as hostedSource checks them. */
+  async function sourceForms(identity: VerifiedIdentity, sessionId: string, source: string, reader: SessionSources): Promise<string[]> {
+    const rows = await reader(identity.orgId, identity.workspaceId, sessionId);
+    if (rows.length > SESSION_SOURCES_MAX) throw new Error("session sources out of contract");
+    const forms = new Set([sessionId]);
+    for (const row of rows) {
+      if (row.org_id !== identity.orgId || row.workspace_id !== identity.workspaceId) throw new TenantMismatchError();
+      if (row.harness !== source) continue;
+      if (!Array.isArray(row.session_ids) || !Array.isArray(row.canonical_ids)) throw new Error("session sources out of contract");
+      for (const id of [...row.session_ids, ...row.canonical_ids]) if (typeof id === "string" && id !== "") forms.add(id);
+    }
+    return [...forms];
+  }
+
+  /**
+   * An authoritative operator fence on the partial-canonical path: 404 `session_fenced`, no content
+   * (X-Relayhistory-Workspace-Id is the verified workspace, set by the auth middleware). Distinct from
+   * a tombstone (the empty page) and from the ordinary 404 `not_found`, which are unchanged.
+   */
+  function sessionFenced(c: Context, continuing: boolean): HttpError {
+    log({ route: c.req.routePath, reason: "session_fenced", status: 404, kind: continuing ? "cursor_page" : "first_page", correlation_id: c.get("correlationId") });
+    return new HttpError(404, "session_fenced", "Session not found", "session_fenced");
+  }
+
+  /**
+   * The W2 visibility refusals on the partial-canonical path. `scope_revoked` (an erased effect) is terminal: 404
+   * `session_revoked`, no content, like `session_fenced`. `scope_not_yet_visible` (pending) and
+   * `visibility_unavailable` (the verdict lookup failed) are 503 `backend_unavailable` with that reason: retry
+   * later, never a fallback to another reader. None is the 501 that sends Cloud to History.
+   */
+  function visibilityRefusal(c: Context, continuing: boolean, reason: string): HttpError {
+    log({ route: c.req.routePath, reason, status: reason === "scope_revoked" ? 404 : 503, kind: continuing ? "cursor_page" : "first_page", correlation_id: c.get("correlationId") });
+    return reason === "scope_revoked"
+      ? new HttpError(404, "session_revoked", "Session not found", "scope_revoked")
+      : new HttpError(503, "backend_unavailable", "read backend unavailable", reason);
+  }
+
+  /**
+   * A partial-canonical refusal. First page: the exact 501 session_partial of the route without the
+   * fallback (Cloud reads relayhistory, unchanged); the class leads the log-only reason codes. Cursor
+   * page: transient = 503 (retry the same cursor), missing = 409 cursor_backend_transition (restart),
+   * forbidden / oversize / invalid = the 501.
+   */
+  function refusePartial(c: Context, continuing: boolean, cls: string, codes: readonly string[]): HttpError {
+    const details = [`canonical_${cls}`, ...codes];
+    log({ route: c.req.routePath, reason: "partial_canonical_refused", kind: continuing ? "cursor_page" : "first_page", ...canonicalReasonCodeFields(details), correlation_id: c.get("correlationId") });
+    if (continuing && cls === "transient") return new HttpError(503, "backend_unavailable", "read backend unavailable", "events_canonical_transient", details);
+    if (continuing && cls === "missing") return cursorTransition();
+    return unsupported("session_partial", details);
+  }
+
   app.get("/v1/sessions/:sessionId/events", async (c) => {
     let stopAbortLog: (() => void) | undefined;
     let partialRetryable = false;
@@ -1212,9 +1430,18 @@ export function createReadApi(deps: ReadApiDeps) {
         }
         if (objectCursor) throw cursorTransition();
       }
-      if (objectCursor) throw unsupported("canonical_cursor_scope");
-      if ((await sessionGate(identity, sessionId, source, cursor !== undefined, start)) === "empty")
+      // The hosted Lambda's partial-session fallback (READ_API_PARTIAL_CANONICAL_EVENTS): only where
+      // the route would answer 501 session_partial, or on the canonical cursor pages it issued.
+      const partial = partialCanonicalFor(identity, includeMessageId);
+      if (objectCursor && !partial) throw unsupported("canonical_cursor_scope");
+      if (partial) start ??= await deps.liveness.sessionStart(identity.orgId, identity.workspaceId, sessionId, source);
+      const gate = await sessionGate(identity, sessionId, source, cursor !== undefined || objectCursor, start, partial ? "report" : "refuse");
+      if (gate === "empty")
         return c.json({ sessionId, events: [], nextCursor: null, correlationId: c.get("correlationId") });
+      if (partial && (gate === "partial" || objectCursor))
+        return await partialCanonicalPage(c, identity, partial, { sessionId, source, order, limit, maxContent }, start!, objectCursor ? rawCursor : undefined);
+      // W2 option (c): the ordinary index path never serves an enrolled org (with or without a state row or stale rows).
+      await assertSearchServable(identity);
       const page = await gatedPage(
         c,
         { orgId: identity.orgId, workspaceId: identity.workspaceId, sessionId, source, order, limit, maxContent, cursor },
