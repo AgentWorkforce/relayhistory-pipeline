@@ -22,13 +22,16 @@ DO $down_guard$ BEGIN
 END $down_guard$;
 DROP FUNCTION IF EXISTS sessions.cutover_direct_activate(text, text, text, text, text, bigint, uuid, bigint, bigint, text, uuid, text, boolean);
 DROP FUNCTION IF EXISTS sessions.cutover_direct_prepare(text, text, text, text, text, text, text, text, text, text, bigint, uuid, bigint, bigint, text, uuid, text, uuid[], pg_snapshot);
-DROP FUNCTION IF EXISTS sessions.cutover_effect_verdict(text, text[]);
+DROP FUNCTION IF EXISTS sessions.cutover_effect_adopt(text, text, uuid, text, text);
+DROP FUNCTION IF EXISTS sessions.cutover_effect_verdict(text, text, text[]);
 DROP FUNCTION IF EXISTS sessions.cutover_effect_commit(text, text, text, boolean, uuid);
 DROP FUNCTION IF EXISTS sessions.cutover_effect_publish(text, text, text, text, text, text, text, text, text, text, pg_snapshot, uuid);
 DROP FUNCTION IF EXISTS sessions.cutover_effect_generation(text, text, text, text, text, text);
 DROP FUNCTION IF EXISTS sessions.cutover_attempt_register(text, text, bigint, uuid, uuid);
 DROP FUNCTION IF EXISTS sessions.cutover_direct_hold(text, uuid, text);
+DROP FUNCTION IF EXISTS sessions.cutover_latest_hold(text);
 DROP FUNCTION IF EXISTS sessions.cutover_live_hold(text);
+DROP TABLE IF EXISTS sessions.cutover_effect_adoptions;
 DROP TABLE IF EXISTS sessions.cutover_effects;
 DROP TABLE IF EXISTS sessions.cutover_batch_attempts;
 ALTER TABLE sessions.ingest_org_erasure_history DROP CONSTRAINT IF EXISTS ingest_org_erasure_history_row_id_present;

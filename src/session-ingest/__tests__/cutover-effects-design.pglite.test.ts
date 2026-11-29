@@ -93,8 +93,13 @@ const commit = (db: Db, chunk: string, digest = DIGEST, org = ORG, eligible = tr
   r(db, "SELECT sessions.cutover_effect_commit($1,$2,$3,$4,$5::uuid) AS r", [org, chunk, digest, eligible, token]);
 const register = (db: Db, seq: number, token: string, predecessor: string | null, digest = DIGEST) =>
   r(db, "SELECT sessions.cutover_attempt_register($1,$2,$3,$4::uuid,$5::uuid) AS r", [ORG, digest, seq, token, predecessor]);
-const verdict = async (db: Db, org: string, keys: string[]) =>
-  Object.fromEntries((await db.query<{ chunk_key: string; state: string }>("SELECT chunk_key, state FROM sessions.cutover_effect_verdict($1, $2::text[])", [org, keys])).rows.map((x) => [x.chunk_key, x.state]));
+/** The reader's ACTIVE enrollment request: by default the org's latest hold's (a reader whose enrollment read is current). */
+const activeReq = async (db: Db, org: string) => (await one<{ r: string | null }>(db, "SELECT request_sha256 AS r FROM sessions.cutover_latest_hold($1)", [org])).r ?? "0".repeat(64);
+const verdict = async (db: Db, org: string, keys: string[], req?: string) =>
+  Object.fromEntries((await db.query<{ chunk_key: string; state: string }>("SELECT chunk_key, state FROM sessions.cutover_effect_verdict($1, $2, $3::text[])",
+    [org, req ?? await activeReq(db, org), keys])).rows.map((x) => [x.chunk_key, x.state]));
+const adopt = (db: Db, chunk: string, hold: string, fence: string | null = FENCE, req?: string) =>
+  r(db, "SELECT sessions.cutover_effect_adopt($1,$2,$3::uuid,$4,$5) AS r", [ORG, chunk, hold, req ?? REQ.get(hold) ?? "0".repeat(64), fence]);
 type Prep = { chunk: string; seq: number; token: string; hold: string; req?: string; bound: string; applied?: string[]; session?: string; sk?: string; sha?: string; epoch?: number; resets?: number; fence?: string };
 const PREPARE = "SELECT sessions.cutover_direct_prepare($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::uuid,$13,$14,$15,$16::uuid,$17,$18::uuid[],$19::pg_snapshot) AS r";
 const prepareArgs = (o: Prep) => [ORG, o.chunk, DIGEST, o.sha ?? CSHA, S.ws, S.user, S.origin, S.source, o.session ?? S.session, o.sk ?? SK,
@@ -150,7 +155,7 @@ describe("slot 062560 design: roles, NULL inputs and omitted arguments", () => {
     const { db } = await fixture();
     await publish(db, { chunk: "k1", bound: await snapshot(db) });
     await commit(db, "k1");
-    expect(await as(db, "bulls96_read_api", "SELECT chunk_key, state FROM sessions.cutover_effect_verdict($1, $2::text[])", [ORG, ["k1"]]))
+    expect(await as(db, "bulls96_read_api", "SELECT chunk_key, state FROM sessions.cutover_effect_verdict($1, $2, $3::text[])", [ORG, await activeReq(db, ORG), ["k1"]]))
       .toMatchObject({ ok: true, rows: [{ chunk_key: "k1", state: "visible" }] });
     for (const [sql, p] of [
       ["SELECT * FROM sessions.cutover_effects", []],
@@ -162,6 +167,9 @@ describe("slot 062560 design: roles, NULL inputs and omitted arguments", () => {
       ["SELECT * FROM sessions.cutover_batch_attempts", []],
       ["SELECT * FROM sessions.cutover_effect_generation('a','b','c','d','e','f')", []],
       ["SELECT sessions.cutover_live_hold($1)", [ORG]],
+      ["SELECT * FROM sessions.cutover_latest_hold($1)", [ORG]],
+      ["SELECT sessions.cutover_effect_adopt($1,'k1',gen_random_uuid(),$2,NULL)", [ORG, DIGEST]],
+      ["SELECT * FROM sessions.cutover_effect_adoptions", []],
       ["SELECT row_id FROM sessions.ingest_org_erasure_history", []],
     ] as const) {
       const x = await as(db, "bulls96_read_api", sql, [...p]);
@@ -171,11 +179,12 @@ describe("slot 062560 design: roles, NULL inputs and omitted arguments", () => {
 
   test("verdict: a NULL org, NULL key array or NULL key raises 22004 under the read role (never an empty answer)", async () => {
     const { db } = await fixture();
-    const V = "SELECT * FROM sessions.cutover_effect_verdict($1, $2::text[])";
-    expect(await as(db, "bulls96_read_api", V, [null, ["k1"]])).toEqual({ ok: false, code: "22004" });
-    expect(await as(db, "bulls96_read_api", V, [ORG, null])).toEqual({ ok: false, code: "22004" });
-    expect(await as(db, "bulls96_read_api", V, [ORG, ["k1", null]])).toEqual({ ok: false, code: "22004" });
-    expect(await as(db, "bulls96_read_api", V, [ORG, Array.from({ length: 10001 }, (_, i) => `k${i}`)])).toEqual({ ok: false, code: "22023" });
+    const V = "SELECT * FROM sessions.cutover_effect_verdict($1, $2, $3::text[])", q = await activeReq(db, ORG);
+    expect(await as(db, "bulls96_read_api", V, [null, q, ["k1"]])).toEqual({ ok: false, code: "22004" });
+    expect(await as(db, "bulls96_read_api", V, [ORG, null, ["k1"]])).toEqual({ ok: false, code: "22004" });
+    expect(await as(db, "bulls96_read_api", V, [ORG, q, null])).toEqual({ ok: false, code: "22004" });
+    expect(await as(db, "bulls96_read_api", V, [ORG, q, ["k1", null]])).toEqual({ ok: false, code: "22004" });
+    expect(await as(db, "bulls96_read_api", V, [ORG, q, Array.from({ length: 10001 }, (_, i) => `k${i}`)])).toEqual({ ok: false, code: "22023" });
   });
 
   test("ingest role: every NULL attempt, token, session key, eligibility, hold, bound or applied set refuses (refused_invalid), nothing written", async () => {
@@ -297,7 +306,7 @@ describe("slot 062560 design: drain path", () => {
     await install(db, ORG);
     expect(await commit(db, "k1")).toBe("refused_hold_changed"); // another hold
     expect(await publish(db, { chunk: "k1", bound: await snapshot(db) })).toBe("refused_hold_changed");
-    expect(await verdict(db, ORG, ["k1"])).toEqual({ k1: "pending" });
+    expect(await verdict(db, ORG, ["k1"])).toEqual({ k1: "stale" }); // an earlier generation's effect: closed
   });
 });
 
@@ -436,7 +445,7 @@ describe("slot 062560 design: the replay barrier, bound to the hold, its binding
     expect(await activate(db, { chunk: "k2", seq: 2, token: T2, hold })).toBe("refused_hold_changed");
     await bridge(db, ORG, g2);
     expect(await activate(db, { chunk: "k2", seq: 2, token: T2, hold })).toBe("refused_hold_changed");
-    expect(await verdict(db, ORG, ["k2"])).toEqual({ k2: "pending" });
+    expect(await verdict(db, ORG, ["k2"])).toEqual({ k2: "stale" });
     await register(db, 3, T3, T2);
     expect(await prepare(db, { chunk: "k2", seq: 3, token: T3, hold, bound: await snapshot(db) })).toBe("refused_hold_changed");
     expect(await prepare(db, { chunk: "k2", seq: 3, token: T3, hold: g2, bound: await snapshot(db) })).toBe("prepared");
@@ -448,17 +457,74 @@ describe("slot 062560 design: the replay barrier, bound to the hold, its binding
     expect(await prepare(r.db, { chunk: "k", seq: 1, token: T1, hold: r.hold, bound: await snapshot(r.db) })).toBe("refused_rolled_back");
   });
 
-  test("G's VISIBLE direct effect stays visible after a G+1 install, and is still revoked by a later erase (revocation independent of the live hold)", async () => {
-    const { db, hold } = await fixture({ direct: true });
+  test("CONTINUITY (lander c82427c59989 / b21ecb700666): G's visible effects are CLOSED under G+1 until adopted; a same-generation control stays visible; the reader's enrollment binds the verdict", async () => {
+    const { db, hold: g } = await fixture();
+    // Two previously visible effects of G: a drain effect (published under the live G) and, after G's bridge, a direct one.
+    await publish(db, { chunk: "drain-g", bound: await snapshot(db) });
+    expect(await commit(db, "drain-g")).toBe("committed");
+    await bridge(db, ORG, g);
     await register(db, 1, T1, null);
-    await prepare(db, { chunk: "k", seq: 1, token: T1, hold, bound: await snapshot(db) });
-    expect(await activate(db, { chunk: "k", seq: 1, token: T1, hold })).toBe("committed");
-    const g2 = await installBound(db, ORG); // G+1 live: the verdict does not consult the hold
-    expect(await verdict(db, ORG, ["k"])).toEqual({ k: "visible" });
-    await erase(db, "under-g-plus-1");
-    expect(await verdict(db, ORG, ["k"])).toEqual({ k: "revoked" });
-    await bridge(db, ORG, g2); // and stays revoked after G+1's bridge
-    expect(await verdict(db, ORG, ["k"])).toEqual({ k: "revoked" });
+    await prepare(db, { chunk: "direct-g", seq: 1, token: T1, hold: g, bound: await snapshot(db) });
+    expect(await activate(db, { chunk: "direct-g", seq: 1, token: T1, hold: g })).toBe("committed");
+    const gReq = REQ.get(g)!;
+    expect(await verdict(db, ORG, ["drain-g", "direct-g"], gReq)).toEqual({ "drain-g": "visible", "direct-g": "visible" });
+    // G+1 installed: both closed, for a reader on G+1's enrollment AND for a reader still on G's.
+    const g2 = await install(db, ORG);
+    expect(await verdict(db, ORG, ["drain-g", "direct-g"])).toEqual({ "drain-g": "stale", "direct-g": "stale" });
+    expect(await verdict(db, ORG, ["drain-g", "direct-g"], gReq)).toEqual({ "drain-g": "stale", "direct-g": "stale" });
+    // The same-generation control: G+1's own drain effect is visible to G+1's reader only.
+    await publish(db, { chunk: "drain-g2", digest: "e".repeat(64), bound: await snapshot(db) });
+    expect(await commit(db, "drain-g2", "e".repeat(64))).toBe("committed");
+    expect(await verdict(db, ORG, ["drain-g2"])).toEqual({ "drain-g2": "visible" });
+    expect(await verdict(db, ORG, ["drain-g2"], gReq)).toEqual({ "drain-g2": "stale" });
+    // Adoption needs G+1's bound FULL, G+1's own request, and (direct) the same fence instance.
+    expect(await adopt(db, "direct-g", g2)).toBe("refused_unbound");
+    await sealBind(db, ORG, g2);
+    expect(await adopt(db, "direct-g", g2, FENCE, gReq)).toBe("refused_hold_changed");
+    expect(await adopt(db, "direct-g", g, FENCE)).toBe("refused_hold_changed");
+    expect(await adopt(db, "direct-g", g2, "fence-instance-2")).toBe("refused_fence_recreated");
+    expect(await adopt(db, "direct-g", g2)).toBe("adopted");
+    expect(await adopt(db, "direct-g", g2)).toBe("adopted"); // idempotent
+    expect(await verdict(db, ORG, ["drain-g", "direct-g", "drain-g2"])).toEqual({ "drain-g": "stale", "direct-g": "visible", "drain-g2": "visible" });
+    expect(await adopt(db, "drain-g", g2, null)).toBe("adopted");
+    await bridge(db, ORG, g2);
+    expect(await verdict(db, ORG, ["drain-g", "direct-g", "drain-g2"])).toEqual({ "drain-g": "visible", "direct-g": "visible", "drain-g2": "visible" });
+    // An erase revokes every one of them, adopted or not, whatever hold is live.
+    await erase(db, "after-g2");
+    expect(await verdict(db, ORG, ["drain-g", "direct-g", "drain-g2"])).toEqual({ "drain-g": "revoked", "direct-g": "revoked", "drain-g2": "revoked" });
+  });
+
+  test("CONTINUITY fails closed: a rolled-back G, a coverage gap (also after adoption), an erased or uncommitted effect", async () => {
+    // G rolled back: its drain effect can never be adopted.
+    const r = await fixture();
+    await publish(r.db, { chunk: "drain-g", bound: await snapshot(r.db) });
+    await commit(r.db, "drain-g");
+    await rollback(r.db, ORG, r.hold);
+    const r2 = await installBound(r.db, ORG);
+    expect(await adopt(r.db, "drain-g", r2, null)).toBe("refused_not_bridged");
+    expect(await verdict(r.db, ORG, ["drain-g"])).toEqual({ "drain-g": "stale" });
+    // A coverage gap after adoption closes the adopted effect again, and refuses a new adoption.
+    const { db, hold: g } = await fixture();
+    await publish(db, { chunk: "a", bound: await snapshot(db) });
+    await commit(db, "a");
+    await publish(db, { chunk: "b", digest: "e".repeat(64), bound: await snapshot(db) }); // never committed
+    await bridge(db, ORG, g);
+    const g2 = await installBound(db, ORG);
+    expect(await adopt(db, "b", g2, null)).toBe("refused_not_committed");
+    expect(await adopt(db, "a", g2, null)).toBe("adopted");
+    expect(await verdict(db, ORG, ["a"])).toEqual({ a: "visible" });
+    await db.query("INSERT INTO sessions.ingest_org_erasure_history_coverage (kind) VALUES ('truncated')");
+    expect(await verdict(db, ORG, ["a"])).toEqual({ a: "stale" });
+    expect(await adopt(db, "a", g2, null)).toBe("refused_uncovered");
+    // An erased G effect is refused (revoked takes precedence in the verdict).
+    const e = await fixture();
+    await publish(e.db, { chunk: "x", bound: await snapshot(e.db) });
+    await commit(e.db, "x");
+    await bridge(e.db, ORG, e.hold);
+    await erase(e.db, "x-erase");
+    const e2 = await installBound(e.db, ORG);
+    expect(await adopt(e.db, "x", e2, null)).toBe("refused_erased");
+    expect(await verdict(e.db, ORG, ["x"])).toEqual({ x: "revoked" });
   });
 
   test("A CLAIM PREPARED UNDER G, THEN A REINSTALL: the bound window does not move (a recomputed max(installed_at) would drop its unapplied erase)", async () => {

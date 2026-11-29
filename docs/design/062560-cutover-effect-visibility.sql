@@ -48,6 +48,16 @@
 -- Precedence in the verdict: absent > revoked > stale > pending > ineligible > visible. Missing, unreadable or
 -- ambiguous evidence never answers visible.
 --
+-- Enrollment generations (lander c82427c59989): an effect is served only under the generation it was published or
+-- prepared in. Once a NEWER hold (G+1) is installed for the org, every effect of G is closed (stale) until G+1
+-- explicitly adopts it (cutover_effect_adopt). Adoption proves CONTINUITY (lander b21ecb700666): G released with
+-- bridge_complete, 062340 coverage unbroken from G's bound fence_at through now (one continuous period), the same
+-- S3 fence instance for a direct effect, no erasure after its publish, current generation, committed eligible, G+1
+-- sealed and bound. The verdict re-checks coverage from G's fence for every adopted effect, so a later gap closes it
+-- again. The verdict is
+-- bound to the reader's ACTIVE enrollment: the caller passes its enrollment's requestSha256, and unless that names the
+-- org's latest hold every existing effect is stale. Revocation is checked first and never depends on the hold.
+--
 -- No org_id column and no ingest_/upload_ prefix, so the lazy-begin bootstrap scans ignore the table.
 --
 -- Apply note: the ALTER TABLE on 062340's history takes ACCESS EXCLUSIVE, which briefly blocks every org's erasure
@@ -152,6 +162,27 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
   SELECT h.epoch FROM sessions.ingest_org_admission_holds h WHERE h.held_org = p_org AND h.state <> 'released'
 $$;
 REVOKE ALL ON FUNCTION sessions.cutover_live_hold(text) FROM PUBLIC;
+
+-- The org's LATEST hold (live or released), and the enrollment request hash of its install request.
+CREATE OR REPLACE FUNCTION sessions.cutover_latest_hold(p_org text, OUT epoch uuid, OUT request_sha256 text, OUT bound boolean)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  SELECT h.epoch,
+         encode(sha256(convert_to('96bulls:org-enrollment-request-v1:' || h.request_id::text, 'UTF8')), 'hex'),
+         EXISTS (SELECT 1 FROM sessions.ingest_org_erasure_history_bindings b WHERE b.epoch = h.epoch AND b.bound_org = p_org)
+    FROM sessions.ingest_org_admission_holds h WHERE h.held_org = p_org ORDER BY h.installed_at DESC, h.epoch LIMIT 1
+$$;
+REVOKE ALL ON FUNCTION sessions.cutover_latest_hold(text) FROM PUBLIC;
+
+-- Explicit adoption of an earlier generation's effect by the org's latest hold (see "Enrollment generations").
+CREATE TABLE IF NOT EXISTS sessions.cutover_effect_adoptions (
+  effect_org  text        NOT NULL,
+  chunk_key   text        NOT NULL,
+  hold_epoch  uuid        NOT NULL,
+  adopted_at  timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (effect_org, chunk_key, hold_epoch)
+);
+ALTER TABLE sessions.cutover_effect_adoptions ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE sessions.cutover_effect_adoptions FROM PUBLIC;
 
 -- The DIRECT hold predicate ("Hold binding" above): 'ok', or the refusal. Read under the org key EXCLUSIVE.
 CREATE OR REPLACE FUNCTION sessions.cutover_direct_hold(p_org text, p_hold_epoch uuid, p_request_sha256 text) RETURNS text
@@ -310,35 +341,45 @@ BEGIN
 END $$;
 REVOKE ALL ON FUNCTION sessions.cutover_effect_commit(text, text, text, boolean, uuid) FROM PUBLIC;
 
--- The batched, read-only verdict for one read scope. One row per requested chunk key, in a closed state set:
---   absent  no effect row for (org, chunk key): another org's key, a direct batch's chunk, or unpublished;
---   revoked an erasure-history row of the org committed after the publish snapshot;
---   stale   SQL's current generation of the effect's session moved past the recorded one, or a direct effect's
+-- The batched, read-only verdict for one read scope, for the reader's ACTIVE enrollment (p_request_sha256: the
+-- requestSha256 of the enrollment generation the reader read). One row per requested chunk key, in a closed state set:
+--   absent  no effect row for (org, chunk key): another org's key, or unpublished;
+--   revoked an erasure-history row of the org committed after the publish snapshot (whatever hold is live);
+--   stale   the reader's enrollment is not the org's latest hold; or the effect belongs to an earlier generation and the
+--           latest hold has not adopted it; or SQL's current generation of the session moved; or a direct effect's
 --           attempt is no longer its batch's current one;
 --   pending published, not yet committed by its writer (including a writer that crashed before its commit);
 --   ineligible committed as fenced by the writer's commit evidence (a mixed batch's fenced group);
 --   visible otherwise (committed).
--- A NULL org, a NULL key array or a NULL key raises 22004 (never an empty answer a caller could read as nothing to
+-- A NULL org, request hash, key array or key raises 22004 (never an empty answer a caller could read as nothing to
 -- refuse); more than 10000 keys raises 22023.
 -- SUBJECT BINDING: p_org is the caller's. bulls96_read_api is ONE shared service role for every tenant, so the
 -- database cannot bind the authenticated subject. The read API passes only the org of the verified token's identity
 -- (canonical.ts: scope.orgId = identity.orgId, after the pointer tenant check), which its tests pin. What the role can
 -- learn for an org it names is the state, kind and session key of chunk keys it already knows, a strict subset of the
 -- canonical pointers and objects the same service already reads for every tenant. It writes nothing.
-CREATE OR REPLACE FUNCTION sessions.cutover_effect_verdict(p_org text, p_chunk_keys text[])
+CREATE OR REPLACE FUNCTION sessions.cutover_effect_verdict(p_org text, p_request_sha256 text, p_chunk_keys text[])
 RETURNS TABLE (chunk_key text, state text, kind text, session_key text)
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE l record;
 BEGIN
-  IF p_org IS NULL OR p_chunk_keys IS NULL OR array_position(p_chunk_keys, NULL) IS NOT NULL THEN
-    RAISE EXCEPTION USING ERRCODE = '22004', MESSAGE = 'cutover verdict: null org or chunk key';
+  IF p_org IS NULL OR p_request_sha256 IS NULL OR p_chunk_keys IS NULL OR array_position(p_chunk_keys, NULL) IS NOT NULL THEN
+    RAISE EXCEPTION USING ERRCODE = '22004', MESSAGE = 'cutover verdict: null org, request or chunk key';
   END IF;
   IF cardinality(p_chunk_keys) > 10000 THEN RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'cutover verdict: too many keys'; END IF;
+  SELECT * INTO l FROM sessions.cutover_latest_hold(p_org);
   RETURN QUERY
   SELECT k.key,
          CASE
            WHEN e.chunk_key IS NULL THEN 'absent'
            WHEN EXISTS (SELECT 1 FROM sessions.ingest_org_erasure_history h
                          WHERE h.erased_org = p_org AND NOT pg_visible_in_snapshot(h.xid, e.published_snapshot)) THEN 'revoked'
+           WHEN l.epoch IS NULL OR l.request_sha256 IS DISTINCT FROM p_request_sha256 THEN 'stale'
+           WHEN e.hold_epoch IS DISTINCT FROM l.epoch AND NOT (
+                  EXISTS (SELECT 1 FROM sessions.cutover_effect_adoptions a
+                           WHERE a.effect_org = p_org AND a.chunk_key = e.chunk_key AND a.hold_epoch = l.epoch)
+                  AND coalesce((SELECT sessions.ingest_org_erasure_history_covers(b.fence_at) FROM sessions.ingest_org_erasure_history_bindings b
+                                 WHERE b.epoch = e.hold_epoch AND b.bound_org = p_org), false)) THEN 'stale'
            WHEN (SELECT (g.epoch, g.resets) IS DISTINCT FROM (e.gen_epoch, e.gen_resets)
                    FROM sessions.cutover_effect_generation(p_org, e.workspace_id, e.user_id, e.origin_id, e.source, e.session_id) g) THEN 'stale'
            WHEN e.committed_at IS NULL THEN 'pending'
@@ -351,7 +392,54 @@ BEGIN
     FROM unnest(p_chunk_keys) AS k(key)
     LEFT JOIN sessions.cutover_effects e ON e.effect_org = p_org AND e.chunk_key = k.key;
 END $$;
-REVOKE ALL ON FUNCTION sessions.cutover_effect_verdict(text, text[]) FROM PUBLIC;
+REVOKE ALL ON FUNCTION sessions.cutover_effect_verdict(text, text, text[]) FROM PUBLIC;
+
+-- Adopt an earlier generation's committed effect into the org's LATEST hold (G+1), for the new enrollment (its
+-- requestSha256 and, for a direct effect, its S3 fence instance), proving continuity now. Idempotent. Answers adopted,
+-- or (in order) refused_invalid, absent, refused_hold_changed (p_hold_epoch is not the latest hold, or the request does
+-- not name it), refused_unbound (G+1 has no bound FULL yet, or G had none), refused_not_bridged (G was not released
+-- with bridge_complete), refused_uncovered (coverage broken since G's fence, or recorders disarmed),
+-- refused_fence_recreated (a direct effect under another fence instance), refused_erased (revoked),
+-- refused_generation, refused_not_committed (pending or ineligible), refused_stale (a direct attempt superseded). An
+-- effect of the latest hold itself needs no adoption (answers adopted, writes nothing).
+CREATE OR REPLACE FUNCTION sessions.cutover_effect_adopt(p_org text, p_chunk_key text, p_hold_epoch uuid, p_request_sha256 text, p_fence_instance text)
+RETURNS text LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE cur sessions.cutover_effects%ROWTYPE; l record; g record; gh sessions.ingest_org_admission_holds%ROWTYPE;
+  gb sessions.ingest_org_erasure_history_bindings%ROWTYPE;
+BEGIN
+  IF num_nulls(p_org, p_chunk_key, p_hold_epoch, p_request_sha256) > 0 THEN RETURN 'refused_invalid'; END IF;
+  IF current_setting('transaction_isolation') <> 'read committed' THEN RAISE EXCEPTION USING ERRCODE = '40001'; END IF;
+  PERFORM pg_advisory_xact_lock(sessions.ingest_org_admission_hold_key(p_org));
+  SELECT * INTO cur FROM sessions.cutover_effects e WHERE e.effect_org = p_org AND e.chunk_key = p_chunk_key FOR UPDATE;
+  IF NOT FOUND THEN RETURN 'absent'; END IF;
+  SELECT * INTO l FROM sessions.cutover_latest_hold(p_org);
+  IF l.epoch IS DISTINCT FROM p_hold_epoch OR l.request_sha256 IS DISTINCT FROM p_request_sha256 THEN RETURN 'refused_hold_changed'; END IF;
+  IF l.bound IS NOT TRUE THEN RETURN 'refused_unbound'; END IF;
+  IF cur.hold_epoch IS DISTINCT FROM l.epoch THEN
+    -- CONTINUITY from G (the effect's own hold) to now.
+    SELECT * INTO gh FROM sessions.ingest_org_admission_holds x WHERE x.epoch = cur.hold_epoch AND x.held_org = p_org;
+    IF NOT FOUND OR gh.state IS DISTINCT FROM 'released' OR gh.release_reason IS DISTINCT FROM 'bridge_complete' THEN RETURN 'refused_not_bridged'; END IF;
+    SELECT * INTO gb FROM sessions.ingest_org_erasure_history_bindings x WHERE x.epoch = cur.hold_epoch AND x.bound_org = p_org;
+    IF NOT FOUND THEN RETURN 'refused_unbound'; END IF;
+    IF NOT sessions.ingest_org_erasure_history_covers(gb.fence_at) OR NOT sessions.ingest_org_erasure_history_recording() THEN RETURN 'refused_uncovered'; END IF;
+    IF cur.kind = 'direct' AND cur.fence_instance IS DISTINCT FROM p_fence_instance THEN RETURN 'refused_fence_recreated'; END IF;
+  END IF;
+  IF EXISTS (SELECT 1 FROM sessions.ingest_org_erasure_history h WHERE h.erased_org = p_org AND NOT pg_visible_in_snapshot(h.xid, cur.published_snapshot)) THEN
+    RETURN 'refused_erased';
+  END IF;
+  SELECT * INTO g FROM sessions.cutover_effect_generation(p_org, cur.workspace_id, cur.user_id, cur.origin_id, cur.source, cur.session_id);
+  IF (g.epoch, g.resets) IS DISTINCT FROM (cur.gen_epoch, cur.gen_resets) THEN RETURN 'refused_generation'; END IF;
+  IF cur.committed_at IS NULL OR cur.eligible IS NOT TRUE THEN RETURN 'refused_not_committed'; END IF;
+  IF cur.kind = 'direct' AND NOT EXISTS (SELECT 1 FROM sessions.cutover_batch_attempts a
+       WHERE a.effect_org = p_org AND a.batch_digest = cur.effect_digest AND a.attempt_token = cur.attempt_token) THEN
+    RETURN 'refused_stale';
+  END IF;
+  IF cur.hold_epoch IS DISTINCT FROM l.epoch THEN
+    INSERT INTO sessions.cutover_effect_adoptions (effect_org, chunk_key, hold_epoch) VALUES (p_org, p_chunk_key, l.epoch) ON CONFLICT DO NOTHING;
+  END IF;
+  RETURN 'adopted';
+END $$;
+REVOKE ALL ON FUNCTION sessions.cutover_effect_adopt(text, text, uuid, text, text) FROM PUBLIC;
 
 -- ---- direct writes (design 2c; owner of the writer contract: sessions-s3-admission-fence) ----
 
@@ -521,7 +609,9 @@ REVOKE ALL ON FUNCTION sessions.cutover_direct_activate(text, text, text, text, 
 
 -- PROPOSED GRANTS (for Pipeline's review; not applied anywhere). The publisher role needs runtime identity evidence
 -- (which deployed process connects as it) before any grant lands (lander 6fbfb004dd91).
-GRANT EXECUTE ON FUNCTION sessions.cutover_effect_verdict(text, text[]) TO bulls96_read_api;
+GRANT EXECUTE ON FUNCTION sessions.cutover_effect_verdict(text, text, text[]) TO bulls96_read_api;
+-- The adopter is the new enrollment's bridge tool; its role is TO BE CONFIRMED (proposed: the ingest role).
+GRANT EXECUTE ON FUNCTION sessions.cutover_effect_adopt(text, text, uuid, text, text) TO bulls96_session_ingest;
 GRANT EXECUTE ON FUNCTION sessions.cutover_effect_publish(text, text, text, text, text, text, text, text, text, text, pg_snapshot, uuid) TO bulls96_session_ingest;
 GRANT EXECUTE ON FUNCTION sessions.cutover_effect_commit(text, text, text, boolean, uuid) TO bulls96_session_ingest;
 GRANT EXECUTE ON FUNCTION sessions.cutover_attempt_register(text, text, bigint, uuid, uuid) TO bulls96_session_ingest;
@@ -529,8 +619,9 @@ GRANT EXECUTE ON FUNCTION sessions.cutover_direct_prepare(text, text, text, text
 GRANT EXECUTE ON FUNCTION sessions.cutover_direct_activate(text, text, text, text, text, bigint, uuid, bigint, bigint, text, uuid, text, boolean) TO bulls96_session_ingest;
 -- Role-verify changes to propose with the landing (Pipeline owns them): bulls96_read_api gains EXECUTE on
 -- cutover_effect_verdict ONLY. No runtime role gets a privilege on sessions.cutover_effects, cutover_batch_attempts,
--- cutover_effect_generation, cutover_live_hold, cutover_direct_hold, or the history's row_id (no sequence exists to
--- grant). The function-boundary inventory classifies the nine functions (SECURITY DEFINER, search_path pinned).
+-- cutover_effect_adoptions, cutover_effect_generation, cutover_live_hold, cutover_latest_hold, cutover_direct_hold,
+-- or the history's row_id (no sequence exists to grant). The function-boundary inventory classifies the eleven
+-- functions (SECURITY DEFINER, search_path pinned).
 --
 -- AVAILABILITY (fence owner 45b0081b5dc1, for the lander to accept explicitly): after the cutover, EVERY direct write
 -- of an enrolled org depends on this SQL authority (attempt_register, prepare, activate) on the ingest path, within
