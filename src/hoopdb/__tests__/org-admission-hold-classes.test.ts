@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { ORG_ADMISSION_HOLD_CLASSES, ORG_ADMISSION_HOLD_OWNER_CHECKED } from "../org-admission-hold-classes.ts";
 import { HOLD_HISTORY_SHAPE } from "../../../scripts/sessions-function-boundary/lanes/ingest-org-admission-hold.ts";
 
@@ -23,22 +23,106 @@ function checkedBodies(): Map<string, string> {
   return out;
 }
 
+/**
+ * The EFFECTIVE body of every function defined from 062320 on (CREATE FUNCTION and CREATE OR REPLACE, later
+ * migrations replacing earlier ones, in migration order), mapped to the class its marked hold check names. A body
+ * with no marker maps to "none" and one with several to "multiple", so a later replacement that drops or duplicates
+ * its guard fails the comparison below. `sources` overrides the migration files (negative tests).
+ */
+export function effectiveCheckedBodies(sources?: ReadonlyArray<readonly [string, string]>): Map<string, string> {
+  const files = sources ?? readdirSync("supabase/migrations").filter((f) => f.endsWith(".sql") && f >= "20261105062320").sort()
+    .map((f) => [f, readFileSync(`supabase/migrations/${f}`, "utf8")] as const);
+  const latest = new Map<string, string>();
+  for (const [, sql] of files)
+    for (const chunk of sql.split(/^(?=CREATE (?:OR REPLACE )?FUNCTION )/mu).slice(1)) {
+      const fn = /^CREATE (?:OR REPLACE )?FUNCTION (sessions\.[a-z_0-9]+)\(/u.exec(chunk)?.[1];
+      if (fn && !fn.startsWith("sessions.ingest_org_admission_hold_")) latest.set(`${fn}${chunk.slice(chunk.indexOf("("), chunk.indexOf(")") + 1)}`, chunk);
+    }
+  const out = new Map<string, string>();
+  for (const [sig, chunk] of latest) {
+    const marks = [...chunk.matchAll(/'([a-z]+)'\);(?: END IF;)? -- 062320 org admission hold$/gmu)];
+    if (marks.length || everMarked.has(sig.slice(0, sig.indexOf("(")))) out.set(sig.slice(0, sig.indexOf("(")) + "|" + sig, marks.length === 1 ? marks[0]![1]! : marks.length ? "multiple" : "none");
+  }
+  return out;
+}
+/** Every function name that any forward migration from 062320 on ever guarded (so a later unguarded body is caught). */
+const everMarked = new Set<string>(readdirSync("supabase/migrations").filter((f) => f.endsWith(".sql") && f >= "20261105062320")
+  .flatMap((f) => readFileSync(`supabase/migrations/${f}`, "utf8").split(/^(?=CREATE (?:OR REPLACE )?FUNCTION )/mu).slice(1)
+    .filter((c) => /-- 062320 org admission hold$/mu.test(c)).map((c) => /^CREATE (?:OR REPLACE )?FUNCTION (sessions\.[a-z_0-9]+)\(/u.exec(c)?.[1] ?? "")));
+
 test("every runtime-granted function is classified, and nothing else", () => {
   const granted = Object.entries(ACL).filter(([, g]) => g.some((x) => RUNTIME.includes(x.split(":")[0]!))).map(([s]) => s).sort();
   expect(Object.keys(ORG_ADMISSION_HOLD_CLASSES).sort()).toEqual(granted);
   expect(granted.length).toBeGreaterThan(80);
 });
 
+/** Checked functions a LATER forward migration introduced; pinned by hand, never derived from parsed bodies.
+ *  The historical 062320 contract below excludes exactly these; the effective-body audit covers them. */
+const POST_062320_CHECKED = new Set(["sessions.ingest_operator_runtime_begin_azure"]);
+
 test("every checked class carries exactly its check in the migration, once", () => {
   const bodies = checkedBodies();
   const want = new Map<string, string>();
   for (const [sig, c] of Object.entries(ORG_ADMISSION_HOLD_CLASSES)) {
-    if (c.class === "unaffected") continue;
+    if (c.class === "unaffected" || POST_062320_CHECKED.has(c.via ?? name(sig))) continue;
     want.set(c.via ?? name(sig), c.class);
   }
   for (const [fn, c] of Object.entries(ORG_ADMISSION_HOLD_OWNER_CHECKED)) want.set(fn, c);
   expect(Object.fromEntries([...bodies].sort())).toEqual(Object.fromEntries([...want].sort()));
   expect((MIGRATION.match(/-- 062320 org admission hold\n/gu) ?? []).length).toBe(bodies.size);
+});
+
+/** The class each effective, directly checked function must carry (classification `via` or its own name). */
+function wantedEffective(): Map<string, string> {
+  const want = new Map<string, string>();
+  for (const [sig, c] of Object.entries(ORG_ADMISSION_HOLD_CLASSES)) if (c.class !== "unaffected") want.set(c.via ?? name(sig), c.class);
+  for (const [fn, c] of Object.entries(ORG_ADMISSION_HOLD_OWNER_CHECKED)) want.set(fn, c);
+  return want;
+}
+function effectiveByName(sources?: ReadonlyArray<readonly [string, string]>): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const [k, c] of effectiveCheckedBodies(sources)) { const fn = k.slice(0, k.indexOf("|")); out.set(fn, [...(out.get(fn) ?? []), c].sort()); }
+  return out;
+}
+
+test("every checked class carries exactly its check, once, in each EFFECTIVE forward body (later replacements included)", () => {
+  const want = wantedEffective();
+  const got = effectiveByName();
+  // Every guarded effective body is classified with exactly the class its marker names, and every classified checked
+  // function has an effective body carrying exactly one marker of that class (all overloads: S3 and Azure begin).
+  for (const [fn, classes] of got) expect([fn, classes]).toEqual([fn, classes.map(() => want.get(fn) ?? "unclassified")]);
+  for (const [fn, c] of want) expect([fn, got.get(fn)?.every((x) => x === c) && (got.get(fn)?.length ?? 0) > 0]).toEqual([fn, true]);
+  // Two distinct functions (not overloads), each pinned by its exact signature: 062550 replaces the generic begin
+  // (:418) and defines the Azure begin (:475); both check 'erasure' directly, once.
+  const bodies = effectiveCheckedBodies();
+  expect(bodies.get("sessions.ingest_operator_runtime_begin|sessions.ingest_operator_runtime_begin(p_org text,p_ws text,p_source text,p_session text,p_request text,p_actor_kind text,p_actor_id text,p_bucket text,p_key_root text,p_store_ref text)")).toBe("erasure");
+  expect(bodies.get("sessions.ingest_operator_runtime_begin_azure|sessions.ingest_operator_runtime_begin_azure(p_org text,p_ws text,p_source text,p_session text,p_request text,p_actor_kind text,p_actor_id text,p_bucket text,p_key_root text,p_store_ref text,p_namespace_sha256 text)")).toBe("erasure");
+  // Every pinned post-062320 function is classified (the historical contract excludes only these).
+  for (const fn of POST_062320_CHECKED) expect([fn, wantedEffective().get(fn)]).toEqual([fn, "erasure"]);
+});
+
+test("negative: dropping or misclassifying a later guard (Azure begin, replaced generic begin) is caught", () => {
+  const files = readdirSync("supabase/migrations").filter((f) => f.endsWith(".sql") && f >= "20261105062320").sort()
+    .map((f) => [f, readFileSync(`supabase/migrations/${f}`, "utf8")] as const);
+  const AZ = "20261105062550_operator_azure_namespace.sql";
+  const edit = (from: string, to: string, nth: 0 | 1) => files.map(([f, sql]) => {
+    if (f !== AZ) return [f, sql] as const;
+    let i = -1; for (let k = 0; k <= nth; k++) i = sql.indexOf(from, i + 1);
+    expect(i).toBeGreaterThan(-1);
+    return [f, sql.slice(0, i) + to + sql.slice(i + from.length)] as const;
+  });
+  const MARK = "PERFORM sessions.ingest_org_admission_hold_check(p_org,'erasure'); -- 062320 org admission hold";
+  const GENERIC = "sessions.ingest_operator_runtime_begin", AZURE = "sessions.ingest_operator_runtime_begin_azure";
+  // Unmutated: both carry exactly their class.
+  for (const fn of [GENERIC, AZURE]) expect([fn, effectiveByName(files).get(fn)]).toEqual([fn, [wantedEffective().get(fn)!]]);
+  for (const [label, fn, sources] of [
+    ["replaced generic begin guard removed", GENERIC, edit(MARK, "NULL;", 0)],
+    ["Azure begin guard removed", AZURE, edit(MARK, "NULL;", 1)],
+    ["Azure begin guard misclassified", AZURE, edit(MARK, MARK.replace("'erasure'", "'publication'"), 1)],
+  ] as const) {
+    const classes = effectiveByName(sources).get(fn);
+    expect([label, classes?.every((c) => c === wantedEffective().get(fn))]).toEqual([label, false]);
+  }
 });
 
 test("a delegating entry's checked body is itself classified or owner-checked", () => {
