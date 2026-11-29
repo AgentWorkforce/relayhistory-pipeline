@@ -5,7 +5,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { btree_gin } from "@electric-sql/pglite/contrib/btree_gin";
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import { ObjectStoreError, objectKey, readAll, type ObjectStore } from "../../shared/vendor.ts";
-import { CANDIDATE_KEYS, NO_HEAD_PARITY_MAX_AGE_SECONDS, acceptedProofKey, exportAcceptedStages, failureCode, exportLockKey, scopedExportSql, type ExportOptions, type ExportSql } from "../accepted-stage-export.ts";
+import { CANDIDATE_KEYS, HOLD_PREFLIGHT_CODES, NO_HEAD_PARITY_MAX_AGE_SECONDS, acceptedProofKey, exportAcceptedStages, failureCode, exportLockKey, holdPreflight, scopedExportSql, type ExportOptions, type ExportSql, type HoldPreflightInput } from "../accepted-stage-export.ts";
 import { ACCEPTED_SUFFIX, SUPERSEDED_SUFFIX, acceptedCompleteKey, acquireDrainLock, drainBufferedBatches, parseAcceptedComplete, parseAcceptedMarker } from "../buffered-drain.ts";
 import { applyFenceChange, fenceEpoch, orgFenceAuthorityKey, s3LedgerKeys, s3LedgerObjects, sessionKeyHash } from "../ledger-s3.ts";
 import { BUFFER_STAGE_MAX_BYTES, prepareBufferedStage, putBufferedStage, stagedKey } from "../staging.ts";
@@ -1180,5 +1180,129 @@ describe("Path B: no-head parity, per listed org, default off", () => {
     expect(() => resolveNoHeadParity({ ...args, noHeadParityMaxAgeSeconds: 60 }, ["33333333-2222-4333-8444-555555555555"])).toThrow("no_head_parity_outside_scope");
     expect(() => resolveNoHeadParity({ ...args, noHeadParityOrgs: [O1], noHeadParityMaxAgeSeconds: 60 }, [O1])).toThrow("no_head_parity_orgs_twice");
     expect(() => resolveNoHeadParity({ ...args, noHeadParityMaxAgeSeconds: 60 }, "x")).toThrow("no_head_parity_orgs_invalid");
+  });
+});
+
+// ---- the hold pre-flight (final-catchup-receipt.md section 5c; lander e69236c58794; contract agreed with tooling) ----
+describe("holdPreflight: the advisory read-only scan before _install", () => {
+  const one = (session: string) => [{ source: "claude", session, records: [{ id: `r-${session}`, rev: 1 }] }];
+  /** 062340's coverage function, stood in on this schema (it ends at 047020): started (a time) or not (NULL). */
+  async function coverage(started: boolean | "absent") {
+    await db.exec("DROP FUNCTION IF EXISTS sessions.ingest_org_erasure_history_coverage_start()");
+    if (started !== "absent")
+      await db.exec(`CREATE FUNCTION sessions.ingest_org_erasure_history_coverage_start() RETURNS timestamptz LANGUAGE sql STABLE AS $$ SELECT ${started ? "now()" : "NULL::timestamptz"} $$`);
+  }
+  afterEach(async () => { await db.exec("DROP FUNCTION IF EXISTS sessions.ingest_org_erasure_history_coverage_start()"); });
+  /** The dedicated-session shape the tool passes, recording every statement. */
+  const session = (log: string[] = []): HoldPreflightInput["sql"] => async (text, params) => {
+    log.push(text.trim().split(/\s+/).join(" "));
+    return (await db.query(text, params as unknown[])).rows as Record<string, unknown>[];
+  };
+  const pre = (store: ObjectStore, over: Partial<HoldPreflightInput> = {}) => holdPreflight({ org: A.orgId, sql: session(), store, keyRoot: ROOT, ...over });
+  const putMarker = (store: ObjectStore, key: string, body: unknown) =>
+    store.put(objectKey(key + ".drained.json"), enc.encode(typeof body === "string" ? body : JSON.stringify(body)), {});
+  /** Every write the pre-flight attempts fails the test. */
+  const readOnly = (store: ObjectStore): ObjectStore => new Proxy(store, {
+    get(t, prop) {
+      if (prop === "put" || prop === "delete" || prop === "deleteVersion") return async () => { throw new Error("preflight_wrote"); };
+      const v = Reflect.get(t, prop);
+      return typeof v === "function" ? v.bind(t) : v;
+    },
+  });
+
+  test("pass: an intact undrained stage and a REALLY drained stage (export then drain); counts only; one read-only transaction; nothing written", async () => {
+    await coverage(true);
+    const store = scratch();
+    await backfillFence(store, A);
+    await grantAuthority(store);
+    const drainedStage = await stageInBoth(store, one("s1"));
+    await run(store);
+    expect((await drain(store)).objects).toMatchObject({ drained: 1 });
+    const undrained = await stageInBoth(store, one("s2")); // acknowledged after the drain: intact, no marker yet
+    const log: string[] = [];
+    const r = await holdPreflight({ org: A.orgId, sql: session(log), store: readOnly(store), keyRoot: ROOT });
+    expect(r).toEqual({ ok: true, counts: { acknowledged: 2, drained: 1, undrained: 1 } });
+    expect(log[0]).toBe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    expect(log.at(-1)).toBe("ROLLBACK");
+    expect(log.filter((l) => l.startsWith("BEGIN"))).toHaveLength(1); // ONE snapshot for every SQL input
+    // Counts only: no org, key or hash in the result.
+    const text = JSON.stringify(r);
+    for (const needle of [A.orgId, A.workspaceId, A.userId, drainedStage.key, undrained.key, drainedStage.sha256]) expect(text).not.toContain(needle);
+  });
+
+  test("preflight_erase_refusal: a stage whose object is gone, a redaction barrier, other bytes, or a marker that is not a valid buffered-drained one", async () => {
+    await coverage(true);
+    for (const breakIt of [
+      (st: ObjectStore, s: { key: string }) => st.delete(objectKey(s.key)), // gone, no marker
+      (st: ObjectStore, s: { key: string }) => st.put(objectKey(s.key), enc.encode(JSON.stringify({ kind: "buffered-redaction" })), {}), // a redaction barrier
+      (st: ObjectStore, s: { key: string }) => putMarker(st, s.key, { v: 1, kind: "buffered-erased", outcome: "drained", staged_sha256: hex("9") }), // a foreign marker
+      (st: ObjectStore, s: { key: string; sha256: string }) => putMarker(st, s.key, { v: 1, kind: "buffered-drained", outcome: "drained", staged_sha256: hex("9") }), // wrong sha
+      (st: ObjectStore, s: { key: string; sha256: string }) => putMarker(st, s.key, { v: 1, kind: "buffered-drained", outcome: "already_drained", staged_sha256: s.sha256 }), // not an outcome
+      (st: ObjectStore, s: { key: string }) => putMarker(st, s.key, "not json"),
+    ]) {
+      const store = scratch();
+      const ok = await stageInBoth(store, one("s-ok"));
+      const bad = await stageInBoth(store, one("s-bad"));
+      await breakIt(store, bad);
+      const r = await pre(readOnly(store));
+      expect(r).toEqual({ ok: false, code: "preflight_erase_refusal", counts: { acknowledged: 2, drained: 0, undrained: 1 } });
+      void ok;
+      await db.exec(`SET session_replication_role = replica; DELETE FROM sessions.ingest_buffer_outbox; DELETE FROM sessions.ingest_lazy_ack_decisions;
+        DELETE FROM sessions.ingest_lazy_native_slots; DELETE FROM sessions.ingest_receipt_seats; DELETE FROM sessions.ingest_stage_intents;
+        DELETE FROM sessions.ingest_claim_attempts; DELETE FROM sessions.ingest_batches; DELETE FROM sessions.ingest_claim_sessions;
+        DELETE FROM sessions.owner_buffered_parity; SET session_replication_role = origin;`);
+    }
+  });
+
+  test("valid hand-written markers for drained, settled and pre_reset all count as drained (the drain's own marker shape)", async () => {
+    await coverage(true);
+    const store = scratch();
+    for (const [i, outcome] of ["drained", "settled", "pre_reset"].entries()) {
+      const s = await stageInBoth(store, one(`s${i}`));
+      await putMarker(store, s.key, { v: 1, kind: "buffered-drained", outcome, at: "2030-01-02T00:00:00.000Z", staged_sha256: s.sha256 });
+      await store.delete(objectKey(s.key)); // a drained stage's object may be gone (buffered GC): the marker decides
+    }
+    expect(await pre(readOnly(store))).toEqual({ ok: true, counts: { acknowledged: 3, drained: 3, undrained: 0 } });
+  });
+
+  test("preflight_erase_history_uncovered: coverage not started, read in the same snapshot (and an absent function is unavailable evidence)", async () => {
+    const store = scratch();
+    await stageInBoth(store, one("s1"));
+    await coverage(false);
+    expect(await pre(store)).toEqual({ ok: false, code: "preflight_erase_history_uncovered", counts: { acknowledged: 1, drained: 0, undrained: 1 } });
+    await coverage("absent");
+    expect(await pre(store)).toEqual({ ok: false, code: "preflight_evidence_unavailable", counts: null });
+  });
+
+  test("an org with no acknowledged stage passes with zero counts; another org's stages are not counted", async () => {
+    await coverage(true);
+    const store = scratch();
+    await stageInBoth(store, one("s1")); // org A
+    expect(await pre(store, { org: C.orgId })).toEqual({ ok: true, counts: { acknowledged: 0, drained: 0, undrained: 0 } });
+  });
+
+  test("fail closed: SQL failure, a non-read-only transaction, a store failure, an unbindable row, or invalid input are preflight_evidence_unavailable; it never throws", async () => {
+    await coverage(true);
+    const store = scratch();
+    const s = await stageInBoth(store, one("s1"));
+    const failing: HoldPreflightInput["sql"] = async () => { throw new Error("connection lost"); };
+    expect(await pre(store, { sql: failing })).toEqual({ ok: false, code: "preflight_evidence_unavailable", counts: null });
+    const writable: HoldPreflightInput["sql"] = async (text, params) =>
+      text.startsWith("SHOW transaction_read_only") ? [{ transaction_read_only: "off" }] : (await db.query(text, params as unknown[])).rows as Record<string, unknown>[];
+    expect(await pre(store, { sql: writable })).toEqual({ ok: false, code: "preflight_evidence_unavailable", counts: null });
+    const broken = new Proxy(store, { get(t, prop) {
+      if (prop === "getObject") return async () => { throw new ObjectStoreError("transient", "test", "throttled"); };
+      const v = Reflect.get(t, prop); return typeof v === "function" ? v.bind(t) : v;
+    } });
+    expect(await pre(broken)).toEqual({ ok: false, code: "preflight_evidence_unavailable", counts: null });
+    // A bad concurrency never yields a pass that examined nothing (checked while the stage is otherwise valid).
+    expect(await pre(store)).toEqual({ ok: true, counts: { acknowledged: 1, drained: 0, undrained: 1 } });
+    for (const concurrency of [Number.NaN, 0, 1.5, -1]) expect(await pre(store, { concurrency })).toEqual({ ok: false, code: "preflight_evidence_unavailable", counts: null });
+    // A row whose stage key does not bind to its tenant: refused as evidence, never counted.
+    await db.query("UPDATE sessions.ingest_stage_intents SET stage_key = $1 WHERE stage_key = $2", [s.key.replace("buffered-batches", "buffered-batchez"), s.key]);
+    expect(await pre(store)).toEqual({ ok: false, code: "preflight_evidence_unavailable", counts: null });
+    for (const bad of [{ org: "" }, { org: "../x" }, { keyRoot: "" }, { sql: undefined as never }])
+      expect(await pre(store, bad)).toEqual({ ok: false, code: "preflight_evidence_unavailable", counts: null });
+    expect([...HOLD_PREFLIGHT_CODES]).toEqual(["preflight_erase_refusal", "preflight_erase_history_uncovered", "preflight_evidence_unavailable"]);
   });
 });
