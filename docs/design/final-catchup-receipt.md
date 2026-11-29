@@ -153,11 +153,11 @@ counts `stages` and `unacknowledged` equal the arrays' lengths. The receipt itse
   - `stageKey` is the stage's object key relative to the org's prefix;
   - `sidecarSha256` is the sha256 of the exact `.accepted.json` sidecar bytes (what SQL acknowledged);
   - `objectSha256` is the object sha the sidecar names, confirmed against S3 (what S3 holds);
-  - `disposition` is one of `drained`, `settled`, `pre_reset`, `refused` or `erased`, as defined in §2.2;
+  - `disposition` is one of `drained`, `settled`, `pre_reset` or `refused`, as defined in §2.2. There is NO
+    `erased` disposition (§2.2);
   - `markerSha256` is the sha256 of the stage's terminal marker bytes. It binds the disposition to the marker that
-    records it. It is the JSON string `""` for `refused`, which has no marker. For `erased` it is the marker's sha when
-    a marker exists, else `""`;
-  - `evidenceSha256` is the sha256 of the evidence §2.2 requires for `refused` and `erased`, else `""`.
+    records it. It is the JSON string `""` for `refused`, which has no marker;
+  - `evidenceSha256` is the sha256 of the evidence §2.2 requires for `refused` (the sidecar), else `""`.
 - `unacknowledgedSha256`: the same encoding over the unacknowledged staged objects, sorted by `stageKey`. Each entry is
   `{ stageKey, objectSha256 }`. `unacknowledged` is its length.
 - `supersededSha256`: the same encoding over the superseded stages, sorted by `stageKey`. Each entry is
@@ -178,34 +178,28 @@ later run is not a disposition. For `drained`, `settled` and `pre_reset`, REFUSE
 - **`refused`.** The stage's sidecar says `live: false`: SQL refused the verdict, so it is never drained. The evidence
   is the sidecar itself: `evidenceSha256 = sidecarSha256`, and no marker is required. Its effects never exist, so §3
   counts none.
-- **`erased`.** The object is gone, or its marker is an erase's (the run reported `redacted`, `vanished` or
-  `marker_foreign`), because a user erase after the acknowledgement removed it. The evidence is ONE 062340 history row
-  that satisfies all of these:
-  - it is committed after the stage's acknowledgement;
-  - it has a bound `cutover_erasure_scopes` row of kind `user`, covering the stage's `(workspace, user)`, or of kind
-    `org`;
-  - `evidenceSha256` is the sha256 of the JCS of `{ rowId, scopeKind, workspaceId, userId }`, read under the lease.
+- **NO positive `erased` disposition for current history** (correction: 062340 reviewer 252824341150277632, lander
+  aaf6f41ecd2b, verified at 60980e0e). 062340's history retains only org, source table, op, time and xid. It cannot
+  attribute an erase to a user, a session or a whole stage, so no `{rowId, scopeKind, workspaceId, userId}` evidence
+  is derivable, and no whole-user or whole-org attribution is claimed.
 
-  REFUSE when no such row exists. In particular, a `marker_foreign` whose marker is not an erase's, or a session-only
-  erase that cannot account for the whole stage, has no row.
+  An acknowledged stage whose object is gone, or whose marker is not a valid `buffered-drained` one (the run reported
+  `redacted`, `vanished` or `marker_foreign`), REFUSES. The refusal code depends on the stage's acknowledgement
+  snapshot position in the org's history:
+  - `erase_history_gap`: 062340 coverage is NOT continuous from the acknowledgement to the verify snapshot;
+  - `erase_unexplained`: coverage is continuous, and there are ZERO history rows of the org after the acknowledgement.
+    That is an unexplained loss or a foreign writer;
+  - `erase_scope_unattributable`: coverage is continuous and there ARE later rows, but none can be attributed to this
+    stage.
 
-  This refusal is PERMANENT FOR THE EPOCH. 062340 history is immutable, and the stage's acknowledgement cannot be
-  withdrawn, so a re-run cannot change the answer. A verified_rollback plus a new hold does not help on its own,
-  because the acknowledgement persists.
+  All three are PERMANENT FOR THE EPOCH: history is immutable and the acknowledgement persists.
 
-  **O1, requalification by whole-stage coverage after session-scope erasure.** Design owner:
-  sessions-buffered-drain-materialization. Evidence reviewer: sessions-authority-evidence. The REFUSAL STAYS until the
-  criteria are reviewed. The draft criteria:
-  - **The stage's session list must come from SQL**, read in the verify snapshot. A sidecar records only the line
-    indexes SQL keeps, per object group (accepted-stage-export.ts:57-58), never session ids, and an erased stage's
-    object is gone. The candidate source is SQL's per-claim session rows (the claim-sessions side-row the reader's v2
-    gate uses). This is the MISSING EVIDENCE: whether those rows exist for every acknowledged stage, are complete, and
-    survive the erase is for the 062340 owner and the ingest owner to confirm. If not, O1 stays a refusal.
-  - **Every session on that list must be covered** by a bound 062340 row committed after the acknowledgement: a
-    `session`-scope row for (ws, source, session_id), or a `user`-scope or `org`-scope row covering it.
-  - `evidenceSha256` is the JCS digest of the sorted array of `{ source, sessionId, rowId, scopeKind }`, one entry per
-    session.
-  - REFUSE on any uncovered session, an empty or unreadable session list, or a list read outside the verify snapshot.
+  **O1 (requalification).** There is NO positive path from current history. Design owner:
+  sessions-buffered-drain-materialization. Evidence reviewer: sessions-authority-evidence. Any future positive path
+  needs NEW evidence with its own binding and owner, proposed and reviewed separately. The candidate is 062560's
+  forward scope capture (`cutover_erasure_scopes`, the scoped-revocation design). It could attribute only erasures
+  recorded AFTER 062560 is applied, never reconstruct earlier history, and it would also need SQL's per-stage session
+  list (the missing evidence named before). Until such a proposal is reviewed, O1 REFUSES.
 - **`superseded`.** Excluded from `stages` and listed in `superseded` (§2.1).
 - Every other terminal or non-terminal state REFUSES.
 
@@ -244,9 +238,12 @@ built on assignment. The tool calls it in-process inside the combined execute. T
     refuse;
   - a single-stage byte change, which must refuse;
   - the empty set, which hashes `[]` on both sides;
-- re-read `<org>.complete.json` at the START and the END, and REFUSE unless it is kind `complete` (not
-  `buffered-accepted-revoked`) with bytes unchanged across the run. The drain lease excludes an export execute, but the
-  verifier proves it rather than assuming it (tool owner e16e846cf08a, c01c4b3fe056 (c));
+- read `<keyRoot>/.drain/accepted-stages/v1/<org>.complete.json` at INVENTORY CAPTURE and again at VERIFIER
+  COMPLETION, under the same held lease. Both reads must find a VALID completion object for THIS org (not absent, not
+  kind `buffered-accepted-revoked`, not malformed), with exact-byte sha256 identical across the two reads and equal to
+  `inventory.completionSha256`. REFUSE on absent, revoked, malformed or changed bytes. The drain lease excludes an
+  export execute, but the verifier proves it rather than assuming it (lander 722f49d39fe1; tool owner 83deda53e0c1,
+  e16e846cf08a);
 
 It fails CLOSED. REFUSE on:
 - incomplete coverage: a stage SQL lists that has no sidecar, or a sidecar SQL does not list. In the existing
