@@ -212,3 +212,27 @@ test("enabled runtime reaches only native Azure factory after ingest login verif
   })).rejects.toMatchObject({ code: "fixture_after_azure_factory" });
   expect(stores).toBe(1);expect(closed).toBe(true);expect(fake.requests).toEqual([]);
 }));
+
+test("INGEST_PUBLISH_AZURE_AUTH=sas-socket: exclusive with the key file, never reads a key, the store authenticates with the leased SAS, GC refuses", async () => fixture(async ({ fake, env }) => {
+  const sasEnv: NodeJS.ProcessEnv = { ...env, INGEST_PUBLISH_AZURE_ACCOUNT_KEY_FILE: undefined, INGEST_PUBLISH_AZURE_AUTH: "sas-socket", INGEST_PUBLISH_AZURE_SAS_SOCKET: "/run/azure-sas/lease.sock" };
+  const config = portablePublicationConfig(sasEnv);
+  expect(config).toMatchObject({ provider: "azure", azureSasSocket: "/run/azure-sas/lease.sock" });
+  const reads = spyOn(fs, "readFileSync");
+  const secrets = portablePublicationSecrets(config, sasEnv);
+  expect(reads.mock.calls.some(([p]) => String(p).includes("account-key"))).toBe(false);
+  reads.mockRestore();
+  expect([secrets.accountKey, typeof secrets.sas]).toEqual([undefined, "function"]);
+  let auth: unknown;
+  portablePublicationStore(config, secrets, fake.fetch, { azureStore: (c) => { auth = c.auth; return {} as never; } });
+  expect((auth as { kind: string }).kind).toBe("sas");
+  // No socket answers here: the lease fails closed (retryable), never a Shared Key fallback.
+  await expect((auth as { token: () => Promise<unknown> }).token()).rejects.toMatchObject({ code: "credentials_unavailable" });
+  // Exclusive, explicit and well-formed.
+  expect(code(() => portablePublicationConfig({ ...sasEnv, INGEST_PUBLISH_AZURE_ACCOUNT_KEY_FILE: "/run/secrets/k" }))).toBe("publication_azure_auth_conflict");
+  expect(code(() => portablePublicationConfig({ ...env, INGEST_PUBLISH_AZURE_SAS_SOCKET: "/run/azure-sas/lease.sock" }))).toBe("publication_azure_auth_conflict");
+  for (const bad of [undefined, "lease.sock", "/run/../lease.sock", "/run/a b"])
+    expect(code(() => portablePublicationConfig({ ...sasEnv, INGEST_PUBLISH_AZURE_SAS_SOCKET: bad }))).toBe("publication_azure_sas_socket_invalid");
+  expect(code(() => portablePublicationConfig({ ...sasEnv, INGEST_PUBLISH_AZURE_AUTH: "entra" }))).toBe("publication_azure_auth_invalid");
+  // GC deletes versions: refused under SAS before any database or store work.
+  await expect(runPortablePublicationRuntime({ ...sasEnv, INGEST_PUBLICATION_GC_ENABLED: "true" }, "gc")).rejects.toMatchObject({ code: "publication_azure_sas_gc_unqualified" });
+}));

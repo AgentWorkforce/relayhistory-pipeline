@@ -13,7 +13,10 @@ export async function serviceSummaryFallback(
     throw new Error("session read api: summary fallback requires PIPELINE_ORG_FROM_PREFIX=true");
   // Import only for the selected self-host path. Use the same native provider
   // selection as canonical reads, never the vendor's S3-only configuration.
-  const { buildLockerStore } = await import("../shared/locker.ts");
+  const { buildLockerStore, lockerStorageNamespace } = await import("../shared/locker.ts");
+  // Azure: the configured Locker's physical namespace, checked on every lookup before any Blob GET (startup fails
+  // without PIPELINE_KEY_PREFIX). Undefined on S3/GCS: the unchanged SQL and checks.
+  const namespace = lockerStorageNamespace(env);
   const { keyringFromEnv } = await import("../shared/keyring.ts");
   let keyring: Awaited<ReturnType<typeof keyringFromEnv>>;
   try {
@@ -34,5 +37,6 @@ export async function serviceSummaryFallback(
     raw: () => raw,
     prefix: { PIPELINE_KEY_PREFIX: env.PIPELINE_KEY_PREFIX, PIPELINE_ORG_FROM_PREFIX: "true" },
     keyring: async () => keyring,
+    ...(namespace ? { storageNamespaceSha256: namespace.storageNamespaceSha256 } : {}),
   });
 }

@@ -217,7 +217,9 @@ export function sasSocketLease(
       inflight ??= fetchLease().finally(() => { inflight = undefined; });
       const fresh = await inflight;
       if (!held || fresh.expiresAt.getTime() > held.expiresAt.getTime()) held = fresh;
-      return held;
+      // A successful answer that does not extend the lease (same or earlier expiry) is still subject to the 30 s floor.
+      if (!usable()) throw Object.assign(new Error("credentials_unavailable"), { code: "credentials_unavailable", retryable: true });
+      return held!;
     } catch (error) {
       retryAt = now() + SAS_RETRY_AFTER_MS;
       if (usable()) return held!;

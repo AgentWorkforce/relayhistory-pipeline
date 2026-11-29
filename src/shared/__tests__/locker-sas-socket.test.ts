@@ -128,4 +128,16 @@ describe("sasSocketLease renewal", () => {
     expect((await lease()).expiresAt.getTime()).toBe(H);
     expect(sasSocketLease("/test/two")).toBe(lease);
   });
+
+  test("a successful renewal that does not extend the lease still fails closed under 30 s left (no stale serve)", async () => {
+    let t = 0;
+    const H = 3_600_000;
+    const lease = sasSocketLease("/test/three", async () => at(H), () => t);
+    await lease();
+    t = H - 20_000;
+    await expect(lease()).rejects.toMatchObject({ code: "credentials_unavailable" });
+    // A fresh lease starting already under the floor is refused too.
+    const late = sasSocketLease("/test/four", async () => at(10_000), () => 0);
+    await expect(late()).rejects.toMatchObject({ code: "credentials_unavailable" });
+  });
 });

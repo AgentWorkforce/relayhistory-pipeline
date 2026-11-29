@@ -28,6 +28,12 @@
  *                                      native Azure, exactly the writer LOCKER_* target;
  *                                      replaces the S3 settings above (mixed families refused)
  *   INGEST_PUBLISH_AZURE_ACCOUNT_KEY_FILE   mounted Shared Key only, shared strict parser
+ *   INGEST_PUBLISH_AZURE_AUTH=sas-socket + INGEST_PUBLISH_AZURE_SAS_SOCKET
+ *                                      instead of the key file (never both): an expiring container
+ *                                      SAS leased over the pod-local Unix socket (shared/locker.ts
+ *                                      sasSocketLease). Publish mode only; GC refuses
+ *                                      (azure_sas_gc_unqualified): it deletes versions and is not
+ *                                      qualified under SAS.
  *   LOCKER_REGION                     Azure target/frontier region, explicitly required;
  *                                      INGEST_PUBLISH_BUCKET, if set, must equal the container
  *   INGEST_PUBLISH_DATABASE_URL[_FILE] exactly one: postgresql://bulls96_session_ingest:<pw>@host[:port]/db
@@ -44,7 +50,8 @@
  */
 import pg from'pg';
 import{readFileSync,statSync}from'node:fs';
-import{isAbsolute}from'node:path';
+import{isAbsolute,normalize}from'node:path';
+import{sasSocketLease}from'../shared/locker.ts';
 import{createS3Store,createAzureBlobStore,type ObjectStore}from'../../packages/object-store/src/index.ts';
 import type{AwsCredentials}from'../../packages/object-store/src/sigv4.ts';
 import{derivedSchemaAssets,type DerivedSchemaAssets}from'../session-pipeline/derived-schema.ts';
@@ -78,6 +85,8 @@ export interface PortablePublicationConfig{
  provider:LockerProvider;
  /** provider azure: the target's physical namespace (storage-namespace.ts), from the same validated settings. */
  storageNamespaceSha256?:string;
+ /** provider azure with INGEST_PUBLISH_AZURE_AUTH=sas-socket: the lease socket; absent = Shared Key from the key file. */
+ azureSasSocket?:string;
  sse:'AES256'|undefined;budgetMs:number;candidateLimit:number;gcLimit:number;
  /** Where each secret is read from at run time; never the value. */
  sources:{accessKeyId?:SecretSource;secretAccessKey?:SecretSource;databaseUrl:SecretSource};
@@ -101,14 +110,25 @@ export function portablePublicationConfig(env:NodeJS.ProcessEnv):PortablePublica
  if(provider!=='s3'&&provider!=='gcs'&&provider!=='azure')no('target_invalid');
  let bucket:string,region:string,endpoint:string,azure:AzureBlobSettings|undefined;
  let accessKeyId:SecretSource|undefined,secretAccessKey:SecretSource|undefined,sse:'AES256'|undefined;
+ let azureSasSocket:string|undefined;
  if(provider==='azure'){
   azure=publicationAzureSettings(env,no);bucket=azure.container;
   region=need('LOCKER_REGION');
   if(!/^[a-z0-9-]{1,63}$/.test(region))no('target_invalid');
   endpoint=azure.endpoint??`https://${azure.account}.blob.core.windows.net`;
-  const keyFile=env.INGEST_PUBLISH_AZURE_ACCOUNT_KEY_FILE;
-  if(!keyFile)return no('azure_account_key_missing');
-  if(!isAbsolute(keyFile))no('azure_account_key_invalid');
+  const auth=env.INGEST_PUBLISH_AZURE_AUTH;
+  if(auth==='sas-socket'){
+   // Exclusive: no key file may be configured, so nothing can read or fall back to a Shared Key.
+   if(env.INGEST_PUBLISH_AZURE_ACCOUNT_KEY_FILE!==undefined&&env.INGEST_PUBLISH_AZURE_ACCOUNT_KEY_FILE!=='')no('azure_auth_conflict');
+   const socket=env.INGEST_PUBLISH_AZURE_SAS_SOCKET??'';
+   if(!isAbsolute(socket)||normalize(socket)!==socket||/[\0\s]/.test(socket))no('azure_sas_socket_invalid');
+   azureSasSocket=socket;
+  }else if(auth===undefined||auth===''||auth==='shared-key'){
+   if(env.INGEST_PUBLISH_AZURE_SAS_SOCKET!==undefined&&env.INGEST_PUBLISH_AZURE_SAS_SOCKET!=='')no('azure_auth_conflict');
+   const keyFile=env.INGEST_PUBLISH_AZURE_ACCOUNT_KEY_FILE;
+   if(!keyFile)return no('azure_account_key_missing');
+   if(!isAbsolute(keyFile))no('azure_account_key_invalid');
+  }else no('azure_auth_invalid');
  }else{
   if(Object.keys(env).some(k=>k.startsWith('INGEST_PUBLISH_AZURE_')&&env[k]!==undefined))no('azure_s3_settings_conflict');
   bucket=need('INGEST_PUBLISH_BUCKET');region=need('INGEST_PUBLISH_S3_REGION');
@@ -125,7 +145,7 @@ export function portablePublicationConfig(env:NodeJS.ProcessEnv):PortablePublica
  const sources={...(accessKeyId?{accessKeyId}:{}),...(secretAccessKey?{secretAccessKey}:{}),databaseUrl:source(env,'INGEST_PUBLISH_DATABASE_URL')};
  const budgetMs=Number(env.INGEST_PUBLISH_BUDGET_MS??'1200000'),candidateLimit=Number(env.INGEST_PUBLISH_BATCH_LIMIT??'1'),gcLimit=Number(env.INGEST_PUBLICATION_GC_LIMIT??'20');
  if(!Number.isSafeInteger(budgetMs)||budgetMs<5000||budgetMs>3600000||!Number.isInteger(candidateLimit)||candidateLimit<1||candidateLimit>20||!Number.isInteger(gcLimit)||gcLimit<1||gcLimit>100)no('budget_invalid');
- return{kind:'portable',bucket,region,endpoint,keyRoot:'96bulls',generation,dbMode:mode as PortableDbMode,provider,sse,budgetMs,candidateLimit,gcLimit,sources,...(azure?{azure,storageNamespaceSha256:azureStorageNamespace(azure,'96bulls',destinationPolicy(env)).storageNamespaceSha256}:{})};
+ return{kind:'portable',bucket,region,endpoint,keyRoot:'96bulls',generation,dbMode:mode as PortableDbMode,provider,sse,budgetMs,candidateLimit,gcLimit,sources,...(azureSasSocket?{azureSasSocket}:{}),...(azure?{azure,storageNamespaceSha256:azureStorageNamespace(azure,'96bulls',destinationPolicy(env)).storageNamespaceSha256}:{})};
 }
 /** The selected target's validated config (startup checks such as the session-publication
  * service's budget read): hosted is publicationRuntimeConfig exactly, unchanged. */
@@ -160,8 +180,10 @@ export function portablePoolConfig(url:string,env:NodeJS.ProcessEnv):pg.PoolConf
  return{host:target.hostname.replace(/^\[(.*)\]$/,'$1'),port,user,password,database,ssl,max:4,connectionTimeoutMillis:1000,idleTimeoutMillis:1000,
   application_name:'96bulls-canonical-publication',options:'-c idle_in_transaction_session_timeout=10s'};
 }
-export function portablePublicationSecrets(config:PortablePublicationConfig,env:NodeJS.ProcessEnv,read:SecretFileReader=defaultReader):{credentials?:AwsCredentials;accountKey?:()=>string;pool:pg.PoolConfig}{
+export function portablePublicationSecrets(config:PortablePublicationConfig,env:NodeJS.ProcessEnv,read:SecretFileReader=defaultReader):{credentials?:AwsCredentials;accountKey?:()=>string;sas?:()=>Promise<{sas:string;expiresAt:Date}>;pool:pg.PoolConfig}{
  const pool=portablePoolConfig(readSecret(env,config.sources.databaseUrl,read),env);
+ // SAS mode reads no key at all: the lease comes from the pod-local socket on first use.
+ if(config.provider==='azure'&&config.azureSasSocket)return{sas:sasSocketLease(config.azureSasSocket),pool};
  if(config.provider==='azure'){
   const{accountKey}=azureAccountKey(env,no,'INGEST_PUBLISH_AZURE');
   return{accountKey,pool};
@@ -180,8 +202,9 @@ export interface PortablePublicationOverrides{
 /** Native provider store under the same generation-only write and erase scope. */
 export function portablePublicationStore(config:PortablePublicationConfig,secrets:ReturnType<typeof portablePublicationSecrets>,fetcher:typeof fetch,overrides:PortablePublicationOverrides={}):ObjectStore{
  if(config.provider==='azure'){
-  if(!config.azure||!secrets.accountKey)return no('target_invalid');
-  return scopedPublicationStore((overrides.azureStore??createAzureBlobStore)({...config.azure,auth:{kind:'sharedKey',accountKey:secrets.accountKey()},versionIds:true,fetch:azureNoRedirectFetch(fetcher)}));
+  if(!config.azure||(!secrets.accountKey===!secrets.sas))return no('target_invalid');
+  const auth=secrets.sas?{kind:'sas' as const,token:secrets.sas}:{kind:'sharedKey' as const,accountKey:secrets.accountKey!()};
+  return scopedPublicationStore((overrides.azureStore??createAzureBlobStore)({...config.azure,auth,versionIds:true,fetch:azureNoRedirectFetch(fetcher)}));
  }
  if(!secrets.credentials)return no('secret_invalid');
  return scopedPublicationStore((overrides.store??createS3Store)({bucket:config.bucket,region:config.region,endpoint:config.endpoint,credentials:secrets.credentials,
@@ -191,7 +214,10 @@ export function portablePublicationStore(config:PortablePublicationConfig,secret
  * The body after target binding mirrors runCanonicalPublicationRuntime step for step. */
 export async function runPortablePublicationRuntime(env:NodeJS.ProcessEnv,mode:'publish'|'gc',overrides:PortablePublicationOverrides={},external?:AbortSignal){
  if(!publicationEnabled(env,mode))return{enabled:false as const};
- const config=portablePublicationConfig(env),assets=await(overrides.assets??derivedSchemaAssets)();
+ const config=portablePublicationConfig(env);
+ // GC deletes object versions; under SAS it is not qualified, so it refuses before any database or store work.
+ if(mode==='gc'&&config.azureSasSocket)no('azure_sas_gc_unqualified');
+ const assets=await(overrides.assets??derivedSchemaAssets)();
  if(assets.expected.generation!==config.generation||!assets.expected.names.length||Object.values(assets.verifiers).length!==4||Object.values(assets.verifiers).some(s=>!s?.trim()))no('compiled_generation_mismatch');
  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),config.budgetMs),signal=AbortSignal.any([controller.signal,...(external?[external]:[])]),deadline=Date.now()+config.budgetMs;
  let pool:pg.Pool|undefined;
