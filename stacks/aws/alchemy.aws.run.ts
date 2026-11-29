@@ -35,6 +35,8 @@ import { eksStage } from "./eks.ts";
 import { denyInsecureTransport, ecrPushPolicy, GITHUB_OIDC_SUB_PREFIX, githubImagePublishTrust, lockerLifecycleRules, trailKeyPolicy } from "./hardening.ts";
 import { ecrPullPolicy, sharedServicesRepository, validateAwsInputs, type ApprovedServicesImage, type AwsInputs } from "./inputs.ts";
 import { assertApprovalBinding, assertAwsDeploymentTarget, assertClearance, awsMode, type AwsMode } from "./deploy-guard.ts";
+import { unfrozenState } from "./adoption-state.ts";
+import { assertStageUnfrozen } from "./adoption-freeze.ts";
 import { snapshotStateLayer } from "./state-snapshot.ts";
 import { verifyDeployCapture } from "./capture-verify.ts";
 import { alchemyStatePrefix, awsCliRunner, verifyAccountOwner, verifyCallerArn, verifyNetworkPolicyPhase, verifyServicesImage } from "./preflight.ts";
@@ -121,6 +123,7 @@ function readInputs(stage: string): AwsInputs & { mode: AwsMode } {
 // aws-proof-sandbox, however Alchemy was started and before any provider or state layer resolves
 // credentials: exactly static env keys, no profile (sandbox-credentials.ts). Alchemy cannot read
 // `pippen sandbox exec`'s credential_process profile; refuse it here with the command that works.
+assertStageUnfrozen(stageFromArgv(process.argv));
 if (stageFromArgv(process.argv) === PIPPEN_PROOF_SANDBOX.stage) assertSandboxAlchemyCredentials(process.env);
 
 /**
@@ -164,11 +167,11 @@ export default Alchemy.Stack(
     providers: Layer.mergeAll(AWS.providers(), Kubernetes.providers(), Cloudflare.providers(), SupabaseProvider()),
     // A captured plan runs against a read-only snapshot (state-snapshot.ts): AWS.state writes a
     // lease and may reconcile the bucket even for `alchemy plan`.
-    state: process.env.NINETY_SIX_BULLS_STATE_SNAPSHOT
+    state: unfrozenState(() => process.env.NINETY_SIX_BULLS_STATE_SNAPSHOT
       ? snapshotStateLayer(process.env.NINETY_SIX_BULLS_STATE_SNAPSHOT)
       : stateTarget?.pippenSandbox
         ? pippenStateLayer(stateTarget)
-        : AWS.state({ prefix: "96bulls" }),
+        : AWS.state({ prefix: "96bulls" })),
   },
   Effect.gen(function* () {
     const stage = yield* Stage;

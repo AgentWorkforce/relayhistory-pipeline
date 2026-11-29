@@ -11,6 +11,7 @@
  *   up    verifies docs/plans/<stage>.provenance.json, then alchemy deploy
  *   down  alchemy destroy (refused for aws-sessions-dev and *prod*)
  */
+import { assertStageUnfrozen } from "../../stacks/aws/adoption-freeze.ts";
 import { NON_DESTROYABLE } from "../../stacks/aws/deploy-guard.ts";
 
 export { NON_DESTROYABLE };
@@ -22,6 +23,7 @@ export interface AwsInvocation {
 }
 
 export function awsInvocation(verb: "plan" | "up" | "down", stage: string, env: Record<string, string | undefined>, flags: { detailed?: boolean } = {}): AwsInvocation {
+  assertStageUnfrozen(stage);
   if (!/^aws-[a-z0-9-]+$/.test(stage)) throw new Error(`not an AWS stage: ${stage}`);
   if (!env.NINETY_SIX_BULLS_CONFIRM_ACCOUNT) throw new Error("set NINETY_SIX_BULLS_CONFIRM_ACCOUNT=<account id>; nothing was run");
   if (!env.AWS_REGION && !env.AWS_DEFAULT_REGION) throw new Error("set AWS_REGION explicitly (it must equal the inputs' region); nothing was run");
