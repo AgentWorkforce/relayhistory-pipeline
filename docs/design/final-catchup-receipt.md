@@ -51,7 +51,7 @@ fields:
   sealedEvidence,                              // the epoch's 'sealed' event evidence_sha256, READ from SQL
   binding: { fenceAt, fullRun, fullStartedMs, fullEvidenceSha256 },   // READ from the 062340 bindings row (F3)
   lease: { holder, token, registeredAtMs },    // the drain lease, registered in SQL (§4.2)
-  inventory: { completionSha256, stages, stagesSha256, superseded, supersededSha256, unacknowledged, unacknowledgedSha256 },   // §2, §2.1, §2.2
+  inventory: { completionSha256, verifySnapshot, stages, stagesSha256, superseded, supersededSha256, unacknowledged, unacknowledgedSha256 },   // §2, §2.1, §2.2
   effects: { committed, settledRefused, pending: 0, effectsSha256 },          // §3
   drainSummary: { drained, settled, pre_reset, unmarked: 0, failed: 0 },
   coverage: { consumers: [...], readers: [...] } }                            // §5
@@ -187,8 +187,14 @@ later run is not a disposition. For `drained`, `settled` and `pre_reset`, REFUSE
   - `evidenceSha256` is the sha256 of the JCS of `{ rowId, scopeKind, workspaceId, userId }`, read under the lease.
 
   REFUSE when no such row exists. In particular, a `marker_foreign` whose marker is not an erase's, or a session-only
-  erase that cannot account for the whole stage, has no row. Such an org does not complete until an operator resolves
-  it. That is stated, never guessed.
+  erase that cannot account for the whole stage, has no row.
+
+  This refusal is PERMANENT FOR THE EPOCH. 062340 history is immutable, and the stage's acknowledgement cannot be
+  withdrawn, so a re-run cannot change the answer. Whether such an org can ever requalify is OPEN DECISION O1
+  (unowned): a verified_rollback plus a new hold does not help on its own, because the acknowledgement persists. The
+  candidate is a per-session `erased` disposition. It would account every session the stage carries against bound
+  `session`-scope rows, and it needs the stage's session list from its sidecar. Until O1 is decided, such an org never
+  completes. That is stated, never guessed.
 - **`superseded`.** Excluded from `stages` and listed in `superseded` (§2.1).
 - Every other terminal or non-terminal state REFUSES.
 
@@ -197,8 +203,15 @@ re-derives every stage's verdict from SQL and writes nothing. REFUSE when either
 - any sidecar differs from the verdict the verify run derives;
 - the verify run lists any stage that has no sidecar.
 
-Publication verdicts are frozen at the seal, so this pins the sidecars as current. `completionSha256` stays as
-presence evidence only.
+Publication verdicts are frozen at the seal, so this pins the sidecars as current. `completionSha256` stays a hash of
+that object only, as presence evidence.
+
+**Generation attribution.** The observed sidecar set is bound to ONE SQL generation: the verify run's snapshot.
+- The receipt records `inventory.verifySnapshot` (the pg_snapshot text of the verify run's single READ COMMITTED read,
+  taken after `sealed_at`).
+- `stagesSha256` covers exactly the sidecars that run matched.
+- No export generation is claimed beyond that snapshot.
+- If the verify run cannot take one snapshot covering every stage, the tool REFUSES.
 
 ## 3. Reader-visible effects before the release
 
