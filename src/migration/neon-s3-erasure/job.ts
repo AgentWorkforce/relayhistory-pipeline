@@ -40,7 +40,11 @@ export const STAGED_ERASE_AFTER_MS = 48 * 60 * 60 * 1000;
 const DOT_SEGMENT = /(^|\/)\.{1,2}(\/|$)/;
 import type { SyncState } from "../neon-s3-sync/state.ts";
 import { errorCode, type Log } from "../neon-s3-sync/sync.ts";
-import { inSessionAnyDate, type EraseCheckpoint, type Eraser, type ListedVersion, type LiveObjectProbe, type PagedEraser } from "./eraser.ts";
+import { inSessionAnyDate, type DispatchRecord, type EraseCheckpoint, type Eraser, type ListedVersion, type LiveObjectProbe, type PagedEraser, type ReceiptFence, type VersionReader } from "./eraser.ts";
+import {
+  allowlistDigest, ATTESTATION_MAX_AGE_MS, attestationFresh, attestationProblem, protectionFacts, RECEIPT_KIND, RECEIPT_MAX_AGE_MS, sameItem, sameVersionSet, sealReceipt, sha256Hex as verifySha256, survivorPinsHold,
+  verifyStalePrefix, versionSet, type IdentityReceipt, type ItemReceipt, type ProtectionAttestation, type VerificationReceipt, type VerifyReason,
+} from "./stale-prefix-verify.ts";
 import { terminalInvocations } from "./write-obligation.ts";
 import { createHash } from "node:crypto";
 
@@ -134,7 +138,9 @@ const keyHash = (key: string) => createHash("sha256").update(key).digest("hex");
 
 type QueuedItem = { key: string; kind: "object" | "prefix"; org_id: string; reason: string; enqueued_at: number };
 type LeasedItemResult = {
-  outcome: "deferred" | "busy" | "cancelled" | "skipped" | "erased" | "unresolved" | "not_erased" | "done_refused" | "failed";
+  outcome: "deferred" | "busy" | "cancelled" | "skipped" | "erased" | "unresolved" | "not_erased" | "done_refused" | "failed" | "refused";
+  /** The receipt fence's report (stale-prefix execute only). */
+  fence?: FenceReport;
   /** Added to `drain`'s return value (an erase was attempted, or a failure recorded). */
   handled: number;
   deleted: number;
@@ -178,9 +184,104 @@ export interface StalePrefixResult {
    */
   allowlistEligibleIdentities: number;
   /** Set when execute refused to start (nothing erased, nothing written). */
-  refused?: "stale_prefix_mode_other_eraser_lease";
+  refused?: string;
+  /** Execute: the receipt fence's report for every item that reached it (hashes only). */
+  fenced?: FenceReport[];
   stoppedBy?: string;
 }
+
+export interface StalePrefixPassOptions {
+  execute: boolean;
+  max?: number;
+  probe?: LiveObjectProbe;
+  onlyIdentities: readonly string[];
+  /** Execute: the verified receipt (stale-prefix-verify.ts parseReceipt), its store fence and the bucket binding. */
+  receipt?: VerificationReceipt;
+  fence?: ReceiptFence;
+  bucketSha256?: string;
+  /** Execute: the operator's protection attestation (required; stale-prefix-verify.ts ProtectionAttestation). */
+  attestation?: ProtectionAttestation;
+  /** Execute: the read-only reader for the mandatory inline re-verification (GetObjectVersion). */
+  reader?: VersionReader;
+  /** Execute: this run's own target (state-file identity, verifier commit); the receipt's must equal it. */
+  target?: { stateIdentity: string; verifierCommit: string };
+  /** Execute: the owner-approved allowlist digest (allowlistDigest) and planned item count, from the decision entry. */
+  approvedAllowlistSha256?: string;
+  /** Planned old PREFIXES (the dry run's eligible count, the unit --max counts). */
+  approvedMax?: number;
+  /** IDENTITIES: the allowlist size. */
+  approvedIdentityCount?: number;
+  /** Multi-prefix mode ONLY (its own owner approval): planned prefixes when they exceed the identity count. */
+  approvedPrefixCount?: number;
+}
+
+export type VersionOutcome = "deleted" | "not_attempted" | "absent_observed" | "present_after_error" | "unknown";
+
+/**
+ * One item's receipt-fence outcome. `refused_before_delete`: zero deletes issued, the item untouched (no state write).
+ * `partial`: some receipt versions deleted, then stopped (`reason`), with exactly which versions were deleted, which
+ * failed (a DELETE whose outcome is unknown) and which were not attempted. `completed`: every receipt version deleted,
+ * the survivor re-verified and the old prefix proven empty. Keys appear only as sha256.
+ */
+export interface FenceReport {
+  identity_hash: string;
+  old_prefix_sha256: string;
+  outcome: "refused_before_delete" | "partial" | "completed";
+  reason?: string;
+  deleted: number;
+  /**
+   * Per version: deleted (acknowledged); not_attempted (never sent); after a DELETE that errored (it may still have
+   * applied) the exact relist's finding: absent_observed (absent, not attributed to our delete), present_after_error,
+   * or unknown (the relist failed). The batch stops at any of the last three.
+   */
+  versions: { key_sha256: string; version_id: string; outcome: VersionOutcome; error_code?: string }[];
+}
+
+/**
+ * The stale-prefix receipt fence's run context. What each protection rests on:
+ *  PROVEN BY CODE (checked before the first delete, and before EVERY delete):
+ *   - the old prefix's exact version set equals the receipt's (strict relist; drift refuses, zero deletes);
+ *   - each survivor pin (manifest + every referenced chunk) is the CURRENT version with its pinned versionId, not a
+ *     delete marker (a pin made NONCURRENT by an overwrite counts as drift: the bucket's lifecycle expires
+ *     noncurrent versions after about a day, so only a current pin is protected by the lifecycle facts below);
+ *   - this process holds the old-prefix lease, the survivor-prefix lease (the exporter takes the same per-prefix
+ *     lease before it writes a session, so it cannot rewrite the survivor while it is held) and the eraser-wide run
+ *     lease, each renewed; no other eraser holds an unexpired lease; the OFF-mode interlock and authority readiness;
+ *   - the lifecycle configuration and versioning status, whenever the key can read them (GetBucketLifecycle /
+ *     GetBucketVersioning), must show no current-version Expiration/Transition and versioning Enabled.
+ *  BOUND TO THE OWNER-APPROVED ENTRY: the receipt and attestation files by their exact sha256 (main.ts
+ *   boundOperatorFile), the allowlist digest and the planned item count (#receiptGate), the receipt's target
+ *   (bucket, key root, state-file identity, verifier commit, produced within 6 h), and the MANDATORY inline
+ *   re-verification under the leases (#fencedBatch phase C), which must reproduce the receipt exactly.
+ *  RESTS ON EXTERNAL FACTS (the operator attestation, refused when missing, malformed, stale before ANY delete, or
+ *   contradicted by what the code could read):
+ *   - every principal that can PutObject / DeleteObject / DeleteObjectVersion under the key root or change
+ *     lifecycle, versioning or the bucket policy, each blocked for the interval by a named PREVENTIVE control (an
+ *     alarm is not one). The exporter is write-only and never loads the eraser key; its same-host lease is honoured,
+ *     but cross-host writers, lifecycle actions (which take no lease) and every other actor are excluded ONLY by
+ *     those attested controls: the per-delete checks narrow the window between check and delete, they cannot close
+ *     it. Execute therefore stays refused until such controls exist and are attested;
+ *   - the lifecycle facts themselves when the configuration cannot be read.
+ */
+interface FenceContext { receipt: VerificationReceipt; fence: ReceiptFence; attestation: ProtectionAttestation; probe: LiveObjectProbe }
+
+/** The fence's clock: the hard deadline, the ACTUAL listing pages per prefix, the remaining work, the first gate refusal. */
+interface FenceClock {
+  protectedUntil: number;
+  pages: Map<string, number>;
+  remaining: { entry: ItemReceipt; oldPrefix: string; survivorPrefix: string; deletesLeft: number; first: boolean }[];
+  maxLatencyMs: number;
+  failure?: string;
+}
+/** Most pages one fence listing may take (strictInventory's own ceiling is 100); beyond it the listing aborts. */
+export const FENCE_LIST_MAX_PAGES = 20;
+/** Most milliseconds between a completed fence check and issuing its delete. */
+export const CHECK_TO_DELETE_MAX_MS = 2_000;
+/** Lease time kept beyond one delete's worst case at issuance. */
+export const ISSUE_MARGIN_MS = 5_000;
+
+/** The eraser-wide stale-prefix run lease: a leases row no session prefix can equal (object keys never start with ':'). */
+export const STALE_RUN_LEASE = ":eraser-run:stale-prefixes-only";
 
 /** The session prefix a queued key belongs to, if the key has this layout under the org's prefix. */
 export function sessionPrefixOf(keyRoot: string, orgId: string, key: string): string | undefined {
@@ -1013,18 +1114,434 @@ export class ErasureJob {
   }
 
   /**
-   * Stale-prefix guard, evaluated inside the item's lease right before its erase (or read-only in a dry pass):
-   *  (a) the queued prefix holds none of the org's current exported or pending keys (`current_key`);
-   *  (b) a current exported manifest of the same session identity (org, ws, m, h, s), differing ONLY in the date,
-   *      exists in a group whose last export succeeded, and that manifest is live in the object store right now.
-   * Without a probe (a dry run has no store credentials) (b)'s store check is not made; the caller reports it.
+   * The execute preflight's protection facts (see FenceContext): the attestation (required, strict, fresh) and the
+   * code-readable bucket facts, which must agree with it. Any problem refuses the whole pass before any delete.
    */
-  async #staleGuard(item: { key: string; org_id: string }, probe: LiveObjectProbe | undefined): Promise<StalePrefixSkip | undefined> {
+  async #protectionPreflight(opts: StalePrefixPassOptions): Promise<{ problems: string[]; notes: string[]; attestationUsed: boolean }> {
+    const problems: string[] = [];
+    if (opts.attestation) {
+      const p = attestationProblem(opts.attestation, { bucketSha256: opts.bucketSha256!, keyRoot: this.cfg.keyRoot });
+      if (p) problems.push(p);
+      else if (!attestationFresh(opts.attestation, this.now())) problems.push("attestation_stale");
+    }
+    const read = async <T>(f: () => Promise<T>, fallback: (code: string) => T): Promise<T> => {
+      try { return await f(); } catch (error) { if (isCredentialFault(error)) throw error; return fallback(errorCode(error)); }
+    };
+    const fence = opts.fence!;
+    const lifecycle = await read(() => fence.bucketLifecycle(), (code) => ({ status: "unreadable" as const, code }));
+    const versioning = await read(() => fence.bucketVersioning(), (code) => ({ status: "unreadable" as const, code }));
+    const facts = protectionFacts(lifecycle, versioning, this.cfg.keyRoot, opts.attestation);
+    return { problems: [...new Set([...problems, ...facts.problems])], notes: facts.notes, attestationUsed: facts.attestationUsed };
+  }
+
+  /**
+   * The static receipt gate, before the queue is read (no state read or write, zero deletes). Refuses unless:
+   *  - the receipt binds this bucket and key root, and its target (bucket, key root, allowlist digest, state-file
+   *    identity, verifier commit) equals execute's own, and it is at most RECEIPT_MAX_AGE_MS old;
+   *  - the run's allowlist, the receipt's allowlist and the receipt's identity set are EXACTLY equal, and their digest
+   *    equals the owner-approved `approvedAllowlistSha256`;
+   *  - every identity and every item is PASS;
+   *  - units (stale_prefix_cap_units_mismatch): identities = allowlist size = `approvedIdentityCount`; planned
+   *    prefixes = `max` = `approvedMax` (never derived from the receipt); planned prefixes = identities unless the
+   *    separately owner-approved multi-prefix mode names them (`approvedPrefixCount`); each identity's item_count
+   *    equals its items. So a cap can never end a partly completed batch.
+   */
+  #receiptGate(opts: StalePrefixPassOptions, ids: readonly string[]): void {
+    const r = opts.receipt!;
+    if (r.bucket_sha256 !== opts.bucketSha256 || r.key_root_sha256 !== verifySha256(this.cfg.keyRoot)) throw refusal("stale_prefix_receipt_invalid");
+    const idSet = new Set(ids);
+    const sameSet = (a: readonly string[]) => Array.isArray(a) && a.length === idSet.size && new Set(a).size === a.length && a.every((x) => idSet.has(x));
+    if (!sameSet(r.allowlist) || !sameSet(r.identities.map((i) => i.identity_hash))) throw refusal("stale_prefix_receipt_not_all_pass");
+    if (r.status !== "PASS" || r.identities.some((i) => i.status !== "PASS" || !i.items.length || i.items.some((it) => it.status !== "PASS" || !it.survivor || it.identity_hash !== i.identity_hash)))
+      throw refusal("stale_prefix_receipt_not_all_pass");
+    const digestNow = allowlistDigest(ids);
+    if (opts.approvedAllowlistSha256 !== digestNow) throw refusal("stale_prefix_approved_allowlist_mismatch");
+    const t = r.target, want = opts.target!;
+    if (!t || t.allowlist_sha256 !== digestNow || t.bucket_sha256 !== opts.bucketSha256 || t.key_root !== this.cfg.keyRoot
+        || t.state_identity !== want.stateIdentity || t.verifier_commit !== want.verifierCommit)
+      throw refusal("stale_prefix_receipt_target_mismatch");
+    const at = Date.parse(t.produced_at), now = this.now();
+    if (!Number.isFinite(at) || at > now + 60_000 || now - at > RECEIPT_MAX_AGE_MS) throw refusal("stale_prefix_receipt_stale");
+    // Two units, reconciled and never raised: IDENTITIES (the allowlist) and old PREFIXES (items; the dry run's
+    // eligible count, which --max counts). Each identity's item_count must equal its items.
+    if (r.identities.some((i) => i.item_count !== i.items.length)) throw refusal("stale_prefix_cap_units_mismatch");
+    const planned = r.identities.reduce((n, i) => n + i.items.length, 0);
+    if (r.identities.length !== ids.length || opts.approvedIdentityCount !== ids.length) throw refusal("stale_prefix_cap_units_mismatch");
+    if (opts.max !== planned || opts.approvedMax !== planned) throw refusal("stale_prefix_cap_units_mismatch");
+    // The owner decision's DEFAULT rule: planned prefixes equal the allowlist's identity count (one prefix each).
+    // More prefixes than identities only under the separately owner-approved multi-prefix mode, whose
+    // --approved-prefix-count must equal the planned prefixes.
+    if (planned !== ids.length && opts.approvedPrefixCount !== planned) throw refusal("stale_prefix_cap_units_mismatch");
+    if (opts.approvedPrefixCount !== undefined && opts.approvedPrefixCount !== planned) throw refusal("stale_prefix_cap_units_mismatch");
+  }
+
+  /**
+   * Execute: the WHOLE batch through the receipt fence (FenceContext lists what is proven here and what rests on the
+   * attestation). Every phase before the first delete refuses the WHOLE batch with zero deletes:
+   *  A. inventory: the complete set of queued stale_prefix items of the allowlisted identities (old-prefix hash +
+   *     enqueued_at, backing-off entries included) equals the receipt's items exactly, and every one is due; the
+   *     stale guard passes for every item (read-only); the protection preflight holds;
+   *  B. leases: the eraser-wide run lease, then every item's old-prefix lease and its survivor-prefix lease (the
+   *     exporter's own per-prefix lease, so it cannot rewrite a survivor), all held to the end;
+   *  C. under all leases, per item: still queued, the guard again, and a MANDATORY inline re-verification
+   *     (verifyStalePrefix with the reader) that must reproduce the receipt's item EXACTLY (version set, pins,
+   *     counts, status), so the supplied receipt is never trusted on its own.
+   *  D. deletes, item by item, exactly the receipt's versions (manifests first), each preceded by #fenceCheck. Any
+   *     stop ends the batch: the item is `partial` when anything was issued, every later item stays not_attempted.
+   */
+  async #fencedBatch(opts: StalePrefixPassOptions, allow: ReadonlySet<string>, res: StalePrefixResult, selected: readonly (QueuedItem & { next_try: number })[],
+    skip: (reason: StalePrefixSkip, key: string) => void): Promise<Set<string>> {
+    const receipt = opts.receipt!, fence = opts.fence!, attestation = opts.attestation!;
+    const eligible = new Set<string>();
+    const now0 = this.now();
+    const entries = receipt.identities.flatMap((i) => i.items);
+    const reports = entries.map((e): FenceReport => ({
+      identity_hash: e.identity_hash, old_prefix_sha256: e.old_prefix_sha256, outcome: "refused_before_delete", deleted: 0,
+      versions: e.old_versions.map((v) => ({ key_sha256: v.key_sha256, version_id: v.version_id, outcome: "not_attempted" as VersionOutcome })),
+    }));
+    res.fenced = reports;
+    const refuseBatch = (code: string, extra: Record<string, unknown> = {}) => {
+      res.ok = false;
+      res.refused = code;
+      for (const r of reports) if (r.outcome === "refused_before_delete") r.reason ??= code;
+      this.log({ message: "stale prefix pass refused", error_code: code, ...extra });
+      return eligible;
+    };
+    // ---- A. inventory, guard, preflight (no lease, no write)
+    type Work = { item: QueuedItem; identity: string; entry: ItemReceipt; report: FenceReport; survivorPrefix?: string };
+    const work: Work[] = [];
+    for (const item of selected) {
+      const identity = staleprefixIdentityHash(this.cfg.keyRoot, item.org_id, item.key);
+      const isDue = item.next_try <= now0;
+      if (identity === undefined) { if (isDue) skip("identity_unresolved", item.key); continue; }
+      if (!allow.has(identity)) { if (isDue) skip("not_in_identity_allowlist", item.key); continue; }
+      if (!isDue) return refuseBatch("stale_prefix_batch_not_due", { key_sha256: keyHash(item.key) });
+      const at = entries.findIndex((e) => e.identity_hash === identity && e.old_prefix_sha256 === verifySha256(item.key) && e.enqueued_at === item.enqueued_at);
+      if (at < 0 || work.some((w) => w.entry === entries[at])) return refuseBatch("stale_prefix_receipt_missing", { key_sha256: keyHash(item.key) });
+      work.push({ item, identity, entry: entries[at]!, report: reports[at]! });
+    }
+    if (work.length !== entries.length) return refuseBatch("stale_prefix_receipt_missing");
+    // Per identity, the queued (due, in-scope) prefixes equal the receipt's item_count.
+    for (const id of receipt.identities)
+      if (work.filter((w) => w.identity === id.identity_hash).length !== id.item_count) return refuseBatch("stale_prefix_cap_units_mismatch");
+    // Process in the receipt's order (deterministic, and the order the owner approved).
+    work.sort((a, b) => entries.indexOf(a.entry) - entries.indexOf(b.entry));
+    const guardAll = async (): Promise<string | undefined> => {
+      for (const w of work) {
+        if (!sessionPrefixParts(this.cfg.keyRoot, w.item.org_id, w.item.key)) { skip("shape_invalid", w.item.key); return "shape_invalid"; }
+        let reason: StalePrefixSkip | undefined;
+        try {
+          reason = await this.#staleGuard(w.item, opts.probe);
+        } catch (error) {
+          if (isCredentialFault(error)) throw error;
+          // A state or store failure in the guard: recorded on that entry as drain records a failed erase.
+          this.counters.failed += 1;
+          this.state.erasureFailed(w.item.key, errorCode(error), this.now());
+          this.log({ message: "erasure failed", error_code: errorCode(error), kind: w.item.kind });
+          res.ok = false;
+          res.stoppedBy = "failed";
+          return "failed";
+        }
+        if (reason) { skip(reason, w.item.key); return reason; }
+      }
+      return undefined;
+    };
+    const pre = await this.#protectionPreflight(opts);
+    if (pre.problems.length) return refuseBatch("stale_prefix_protection_unproven", { problems: pre.problems, notes: pre.notes, attestation_used: pre.attestationUsed });
+    this.log({ message: "stale prefix protection preflight", proven: true, notes: pre.notes, attestation_used: pre.attestationUsed });
+    const g = await guardAll();
+    if (g === "failed") return eligible;
+    if (g) return refuseBatch("stale_prefix_batch_guard_skip", { reason: g });
+    // ---- B. leases, all held to the end
+    const held: string[] = [];
+    const take = (prefix: string) => {
+      if (held.includes(prefix)) return true;
+      if (!this.state.acquireLease(prefix, LEASE_HOLDER, undefined, this.now())) return false;
+      held.push(prefix);
+      return true;
+    };
+    let current: Work | undefined;
+    const fs: FenceClock = { protectedUntil: Number.NEGATIVE_INFINITY, pages: new Map(), remaining: [], maxLatencyMs: 0 };
+    /**
+     * Every S3 request after the leases goes through the request gate, run by the eraser AFTER signing and
+     * immediately before fetch; it returns the time left to the ABSOLUTE deadline, which caps the request's abort
+     * timeout. A listing also counts its ACTUAL pages against the page budget.
+     */
+    const hook = (prefix?: string) => {
+      let n = 0;
+      return () => {
+        const now = this.#requestGate(fence, fs, held);
+        if (prefix !== undefined) {
+          if (++n > FENCE_LIST_MAX_PAGES) { fs.failure ??= "stale_prefix_listing_budget"; throw refusal("stale_prefix_listing_budget"); }
+          fs.pages.set(prefix, Math.max(fs.pages.get(prefix) ?? 0, n));
+        }
+        return fs.protectedUntil - now;
+      };
+    };
+    const list = (prefix: string) => fence.listVersions(prefix, { beforeRequest: hook(prefix) });
+    const reader: VersionReader = {
+      listVersions: (prefix) => opts.reader!.listVersions(prefix, { beforeRequest: hook(prefix) }),
+      getVersion: (key, versionId, maxBytes) => opts.reader!.getVersion(key, versionId, maxBytes, { beforeFetch: hook() }),
+    };
+    try {
+      if (!take(STALE_RUN_LEASE)) return refuseBatch("stale_prefix_mode_other_eraser_lease");
+      for (const w of work) {
+        if (!take(w.item.key)) { this.counters.deferred += 1; skip("lease_busy", w.item.key); return refuseBatch("stale_prefix_batch_lease_busy"); }
+        const survivor = w.entry.survivor!;
+        const key = this.#staleSiblings(w.item).siblings.find((k) => verifySha256(k) === survivor.manifest.key_sha256);
+        const sp = key?.slice(0, -"manifest.json".length);
+        if (!sp || verifySha256(sp) !== survivor.prefix_sha256) return refuseBatch("stale_prefix_survivor_drift");
+        if (!take(sp)) return refuseBatch("stale_prefix_survivor_lease_busy");
+        w.survivorPrefix = sp;
+      }
+      // The HARD batch deadline, fixed now: the earliest lease expiry or attestation expiry, minus a margin of two
+      // worst-case requests. Every later S3 request (each list page, each GET, each delete) is gated on it; the
+      // remaining-work TTL bound is only an estimate, this deadline is not.
+      const perRequest = fence.requestDeadlineMs * fence.requestAttempts;
+      const t0 = this.now();
+      const leaseUntil = Math.min(...held.map((p) => t0 + this.state.leaseRemainingMs(p, LEASE_HOLDER, t0)));
+      fs.protectedUntil = Math.min(leaseUntil, Date.parse(attestation.verified_at) + ATTESTATION_MAX_AGE_MS) - 2 * perRequest;
+      const remainingFrom = (wi: number, deletesLeftInFirst?: number) => work.slice(wi).map((x, i) => ({
+        entry: x.entry, oldPrefix: x.item.key, survivorPrefix: x.survivorPrefix!, deletesLeft: i === 0 && deletesLeftInFirst !== undefined ? deletesLeftInFirst : x.entry.old_versions.length, first: i === 0 && deletesLeftInFirst !== undefined,
+      }));
+      fs.remaining = remainingFrom(0);
+      // ---- C. under all leases: queued, guard, mandatory inline re-verification
+      for (const w of work) if (!this.state.erasureQueued(w.item.key, w.item.enqueued_at)) { skip("cancelled", w.item.key); return refuseBatch("stale_prefix_batch_cancelled"); }
+      const g2 = await guardAll();
+      if (g2 === "failed") return eligible;
+      if (g2) return refuseBatch("stale_prefix_batch_guard_skip", { reason: g2 });
+      for (const w of work) {
+        // The exact old set and the survivor pins first (precise codes), then the full re-verification.
+        if (!sameVersionSet(versionSet(await list(w.item.key)), w.entry.old_versions)) return refuseBatch("stale_prefix_receipt_drift", { old_prefix_sha256: w.entry.old_prefix_sha256 });
+        if (!survivorPinsHold(await list(w.survivorPrefix!), w.entry.survivor!)) return refuseBatch("stale_prefix_survivor_drift", { old_prefix_sha256: w.entry.old_prefix_sha256 });
+        const again = await verifyStalePrefix(reader, { identityHash: w.identity, oldPrefix: w.item.key, enqueuedAt: w.item.enqueued_at, survivorManifestKeys: this.#staleSiblings(w.item).siblings });
+        if (fs.failure) throw refusal(fs.failure); // a gate refusal swallowed as "unreadable" inside the verifier
+        if (!sameItem(again, w.entry)) return refuseBatch("stale_prefix_reverify_mismatch", { old_prefix_sha256: w.entry.old_prefix_sha256 });
+      }
+      // ---- D. deletes
+      for (let wi = 0; wi < work.length; wi++) {
+        const w = (current = work[wi]!);
+        if (this.stopped()) { res.ok = false; res.stoppedBy = "signal"; break; }
+        fs.remaining = remainingFrom(wi);
+        const listing = await list(w.item.key);
+        if (!sameVersionSet(versionSet(listing), w.entry.old_versions)) { this.#stopBatch(res, w, "stale_prefix_receipt_drift"); break; }
+        const doomed = [...listing].sort((a, b) =>
+          Number(b.key.endsWith("/manifest.json")) - Number(a.key.endsWith("/manifest.json")) || (a.key < b.key ? -1 : a.key > b.key ? 1 : a.versionId < b.versionId ? -1 : 1));
+        w.report.versions = doomed.map((v) => ({ key_sha256: verifySha256(v.key), version_id: v.versionId, outcome: "not_attempted" as VersionOutcome }));
+        let stop: string | undefined;
+        let credential: unknown;
+        for (let i = 0; i < doomed.length && !stop; i++) {
+          fs.remaining = remainingFrom(wi, doomed.length - i);
+          stop = await this.#fenceCheck(w, held, list);
+          const checkDoneAt = this.now();
+          if (stop) break;
+          const v = doomed[i]!, out = w.report.versions[i]!;
+          // Receipt membership of the very version about to be deleted.
+          if (!w.entry.old_versions.some((e) => e.key_sha256 === out.key_sha256 && e.version_id === v.versionId)) { stop = "stale_prefix_receipt_drift"; break; }
+          // IMMEDIATELY before issuing: attestation, check-to-delete interval, hard deadline, every lease's TTL.
+          stop = this.#issueCheck(fence, fs, held, attestation, checkDoneAt).code;
+          if (stop) break;
+          const t1 = this.now();
+          // The same issuance check again, AFTER signing and immediately before the DELETE is sent (eraser.ts
+          // request): slow hashing or signing can never carry a delete past the deadline. Refused there, nothing
+          // is sent and the version stays not_attempted.
+          let gateRefused: string | undefined;
+          const beforeFetch = () => {
+            const { code, now } = this.#issueCheck(fence, fs, held, attestation, checkDoneAt);
+            if (code) { gateRefused = code; throw refusal(code); }
+            return fs.protectedUntil - now;
+          };
+          // Adapter-owned: the fence writes "preparing" on entry and "dispatched" immediately before fetch. Only a
+          // record still reading "preparing" proves nothing was sent; error fields (notSent, short_lived_*) never do.
+          const dispatch: DispatchRecord = {};
+          try {
+            await fence.deleteVersion(v.key, v.versionId, { beforeFetch, dispatch });
+          } catch (error) {
+            if (dispatch.phase === "preparing") {
+              // Refused or failed BEFORE fetch (this gate, validation, the URL, hashing, signing, the timeout, ...):
+              // the version stays not_attempted: no diagnostic relist, no backoff, the batch stops.
+              if (gateRefused) { stop = gateRefused; break; }
+              // A short-lived key refused before signing: it stops the job for renewal (exit 75).
+              if (isCredentialFault(error)) { credential = error; stop = errorCode(error); break; }
+              stop = errorCode(error);
+              break;
+            }
+            // Dispatched (or not provably undispatched): it may have applied, whatever the error says (a
+            // credential-shaped or notSent-tagged error after fetch included). Never not_attempted. Resolve by an exact relist (through the same
+            // request gate and page budget), record, stop. A relist the gate refuses, or that fails, leaves unknown.
+            out.outcome = "unknown";
+            try {
+              const after = await list(w.item.key);
+              out.outcome = after.some((x) => x.key === v.key && x.versionId === v.versionId) ? "present_after_error" : "absent_observed";
+            } catch {}
+            out.error_code = errorCode(error);
+            stop = "stale_prefix_delete_ambiguous";
+            break;
+          }
+          fs.maxLatencyMs = Math.max(fs.maxLatencyMs, this.now() - t1);
+          out.outcome = "deleted";
+          w.report.deleted += 1;
+        }
+        if (!stop) {
+          // After the item: the survivor again, and a strict proof that nothing is left under the old prefix.
+          fs.remaining = remainingFrom(wi, 0);
+          try {
+            if (!survivorPinsHold(await list(w.survivorPrefix!), w.entry.survivor!)) stop = "stale_prefix_survivor_drift_after_erase";
+            else if ((await list(w.item.key)).length) stop = "stale_prefix_post_residue";
+          } catch (error) {
+            if (isCredentialFault(error)) throw error;
+            stop = errorCode(error);
+          }
+        }
+        res.versionsDeleted += w.report.deleted;
+        this.counters.versionsDeleted += w.report.deleted;
+        if (stop) {
+          this.#stopBatch(res, w, stop);
+          if (credential) { this.log({ message: "erasure stopped: credential", error_code: errorCode(credential), kind: w.item.kind }); throw credential; }
+          break;
+        }
+        w.report.outcome = "completed";
+        this.state.erasureDone(w.item.key, w.item.enqueued_at);
+        this.counters.prefixesErased += 1;
+        res.erased += 1;
+        res.eligible += 1;
+        eligible.add(w.identity);
+        this.log({ message: "stale prefix fence", ...this.#fenceLog(w.report) });
+        this.log({ message: "stale prefix erased", key_sha256: keyHash(w.item.key), versions_deleted: w.report.deleted });
+      }
+    } catch (error) {
+      if (isCredentialFault(error)) throw error;
+      if (current) this.#stopBatch(res, current, errorCode(error));
+      else return refuseBatch(errorCode(error));
+    } finally {
+      try { this.state.releaseLeases(LEASE_HOLDER, held); } catch {}
+    }
+    return eligible;
+  }
+
+  /**
+   * The gate before EVERY S3 request once the leases are held: the request's own worst case (deadline x attempts)
+   * must end by the hard deadline, and every lease must still cover the remaining work (#ttlBound, with the ACTUAL
+   * page counts observed so far). Throws `stale_prefix_deadline` / `stale_prefix_lease_ttl_insufficient`.
+   */
+  #requestGate(fence: ReceiptFence, fs: FenceClock, held: readonly string[]): number {
+    // Runs inside the eraser's request path after signing, immediately before fetch. Lease queries first, then one
+    // fresh clock sample for every condition.
+    const expiries = held.map((p) => this.#leaseExpiry(p));
+    const now = this.now();
+    const fail = (code: string) => { fs.failure ??= code; throw refusal(code); };
+    if (now + fence.requestDeadlineMs * fence.requestAttempts > fs.protectedUntil) fail("stale_prefix_deadline");
+    const bound = this.#ttlBound(fence, fs);
+    for (const at of expiries) if (at - now < bound) fail("stale_prefix_lease_ttl_insufficient");
+    return now;
+  }
+
+  /**
+   * Every per-delete precondition that needs I/O, immediately before ONE delete; returns the coded stop reason, or
+   * undefined: the item still queued; every held lease renewed; no other eraser lease; the OFF interlock; authority
+   * ready; a strict relist of the old prefix EXACTLY equal to the receipt's set minus what was deleted (a version not
+   * in the receipt, or one gone without our delete, is drift); and every survivor pin CURRENT at its pinned versionId
+   * and not a delete marker (a pin made NONCURRENT is drift: the bucket expires noncurrent versions after about a
+   * day). The time-based checks run AFTER this, at issuance (#issueCheck).
+   */
+  async #fenceCheck(w: { item: QueuedItem; entry: ItemReceipt; report: FenceReport; survivorPrefix?: string }, held: readonly string[],
+    list: (prefix: string) => Promise<ListedVersion[]>): Promise<string | undefined> {
+    if (!this.state.erasureQueued(w.item.key, w.item.enqueued_at)) return "erasure_item_cancelled";
+    for (const p of held) if (!this.state.renewLease(p, LEASE_HOLDER, this.now())) return "erasure_lease_lost";
+    if (this.state.otherEraserLeases(LEASE_HOLDER, this.now()) > 0) return "stale_prefix_mode_other_eraser_lease";
+    this.state.assertModeAllowed();
+    await this.authority.ready();
+    const expected = w.entry.old_versions.filter((v) => !w.report.versions.some((r) => r.outcome === "deleted" && r.key_sha256 === v.key_sha256 && r.version_id === v.version_id));
+    if (!sameVersionSet(versionSet(await list(w.item.key)), expected)) return "stale_prefix_receipt_drift";
+    if (!survivorPinsHold(await list(w.survivorPrefix!), w.entry.survivor!)) return "stale_prefix_survivor_drift";
+    this.state.assertModeAllowed();
+    return undefined;
+  }
+
+  /**
+   * At the instant of issuing ONE delete (after the authority check and both listings): the attestation still fresh;
+   * at most CHECK_TO_DELETE_MAX_MS since the fence check completed; the delete's own worst case (deadline x attempts)
+   * ends by the hard deadline; and every lease's remaining TTL covers that request plus ISSUE_MARGIN_MS and the
+   * remaining-work bound. Otherwise the delete is NOT issued.
+   */
+  #issueCheck(fence: ReceiptFence, fs: FenceClock, held: readonly string[], attestation: ProtectionAttestation, checkDoneAt: number): { code?: string; now: number } {
+    const perRequest = fence.requestDeadlineMs * fence.requestAttempts;
+    // Every (synchronous) lease query FIRST, as absolute expiries; THEN one fresh clock sample, and every condition
+    // is judged at that instant, so time spent in the queries themselves is counted.
+    const expiries = held.map((p) => this.#leaseExpiry(p));
+    const now = this.now();
+    if (now - checkDoneAt > CHECK_TO_DELETE_MAX_MS) return { code: "stale_prefix_deadline", now };
+    if (now + perRequest > fs.protectedUntil) return { code: "stale_prefix_deadline", now };
+    if (!attestationFresh(attestation, now)) return { code: "stale_prefix_protection_unproven", now };
+    const bound = this.#ttlBound(fence, fs);
+    for (const at of expiries) {
+      const left = at - now;
+      if (left < perRequest + ISSUE_MARGIN_MS) return { code: "stale_prefix_deadline", now };
+      if (left < bound) return { code: "stale_prefix_lease_ttl_insufficient", now };
+    }
+    return { now };
+  }
+
+  /** The absolute expiry of this holder's lease on `prefix` (negative infinity when not held). Read-only. */
+  #leaseExpiry(prefix: string): number {
+    const at = this.state.leaseRemainingMs(prefix, LEASE_HOLDER, 0);
+    return at < 0 ? Number.NEGATIVE_INFINITY : at;
+  }
+
+  /**
+   * Worst-case milliseconds from now through the LAST delete of the batch (an estimate; the hard deadline is the
+   * guarantee): per remaining delete its check's two listings plus the delete, per item an initial relist (not for
+   * the item in progress) and two post-checks. Listing pages are the larger of the S3 estimate (floor(n / 1000) + 1)
+   * and the ACTUAL pages observed for that prefix; one request costs the fence's deadline x attempts (or the slowest
+   * observed delete).
+   */
+  #ttlBound(fence: ReceiptFence, fs: FenceClock): number {
+    const perRequest = Math.max(fence.requestDeadlineMs, fs.maxLatencyMs) * fence.requestAttempts;
+    const pages = (prefix: string, est: number) => Math.max(Math.floor(est / 1000) + 1, fs.pages.get(prefix) ?? 0);
+    let requests = 0;
+    for (const r of fs.remaining) {
+      const oldP = pages(r.oldPrefix, r.entry.old_versions.length), survP = pages(r.survivorPrefix, 2 + r.entry.survivor!.chunks.length);
+      requests += (r.first ? 0 : oldP) + r.deletesLeft * (oldP + survP + 1) + oldP + survP;
+    }
+    return requests * perRequest;
+  }
+
+  /** The batch stops at item `w`: partial when anything was issued (backoff as a failed erase), else refused_before_delete. */
+  #stopBatch(res: StalePrefixResult, w: { item: QueuedItem; report: FenceReport }, reason: string): void {
+    res.ok = false;
+    w.report.reason = reason;
+    const issued = w.report.versions.some((v) => v.outcome !== "not_attempted");
+    if (issued) {
+      w.report.outcome = "partial";
+      this.counters.failed += 1;
+      try { this.state.erasureFailed(w.item.key, reason, this.now()); } catch {}
+      this.log({ message: "erasure failed", error_code: reason, kind: w.item.kind });
+      res.stoppedBy = "failed";
+    } else if (res.erased === 0) {
+      res.refused = reason;
+      res.stoppedBy = "refused";
+    } else res.stoppedBy = "failed";
+    this.log({ message: "stale prefix fence", ...this.#fenceLog(w.report) });
+    this.log({ message: "stale prefix pass stopped", outcome: w.report.outcome, error_code: reason, key_sha256: keyHash(w.item.key) });
+  }
+
+  #fenceLog(r: FenceReport) {
+    const n = (o: VersionOutcome) => r.versions.filter((v) => v.outcome === o).length;
+    return { identity_hash: r.identity_hash, old_prefix_sha256: r.old_prefix_sha256, outcome: r.outcome, ...(r.reason ? { error_code: r.reason } : {}),
+      deleted: n("deleted"), not_attempted: n("not_attempted"), absent_observed: n("absent_observed"), present_after_error: n("present_after_error"),
+      unknown: n("unknown"), versions: r.versions };
+  }
+
+  /**
+   * The state half of the stale-prefix guard: (a) and the exporter's date-moved sibling manifests of the same session
+   * identity whose group's last export succeeded (the candidates the verifier pins a survivor from).
+   */
+  #staleSiblings(item: { key: string; org_id: string }): { skip?: StalePrefixSkip; siblings: string[] } {
     const q = sessionPrefixParts(this.cfg.keyRoot, item.org_id, item.key);
-    if (!q) return "shape_invalid";
+    if (!q) return { skip: "shape_invalid", siblings: [] };
     const rows = this.state.exportedKeysOf(item.org_id);
     if (rows.some((r) => r.keys.some((k) => k.startsWith(item.key))) || this.state.pendingKeysOf(item.org_id).some((k) => k.startsWith(item.key)))
-      return "current_key";
+      return { skip: "current_key", siblings: [] };
     const siblings: string[] = [];
     let unsettled = false, otherMove = false;
     for (const r of rows)
@@ -1038,7 +1555,20 @@ export class ErasureJob {
           else unsettled = true;
         }
       }
-    if (!siblings.length) return otherMove ? "not_date_move" : unsettled ? "sibling_export_failed" : "no_live_sibling";
+    if (!siblings.length) return { skip: otherMove ? "not_date_move" : unsettled ? "sibling_export_failed" : "no_live_sibling", siblings };
+    return { siblings };
+  }
+
+  /**
+   * Stale-prefix guard, evaluated inside the item's lease right before its erase (or read-only in a dry pass):
+   *  (a) the queued prefix holds none of the org's current exported or pending keys (`current_key`);
+   *  (b) a current exported manifest of the same session identity (org, ws, m, h, s), differing ONLY in the date,
+   *      exists in a group whose last export succeeded, and that manifest is live in the object store right now.
+   * Without a probe (a dry run has no store credentials) (b)'s store check is not made; the caller reports it.
+   */
+  async #staleGuard(item: { key: string; org_id: string }, probe: LiveObjectProbe | undefined): Promise<StalePrefixSkip | undefined> {
+    const { skip: stateSkip, siblings } = this.#staleSiblings(item);
+    if (stateSkip) return stateSkip;
     if (!probe) return undefined;
     try {
       for (const k of siblings) if (await probe.objectLive(k)) return undefined;
@@ -1048,6 +1578,60 @@ export class ErasureJob {
       return "sibling_check_failed";
     }
     return "sibling_manifest_missing";
+  }
+
+  /** The allowlist as one dense snapshot, read index by index (Array#every skips holes, so a sparse array would pass it). */
+  #allowlist(raw: unknown): string[] {
+    if (!Array.isArray(raw)) throw refusal("stale_prefix_mode_allowlist_invalid");
+    const len = raw.length;
+    if (!Number.isSafeInteger(len) || len === 0 || len > STALE_PREFIX_ALLOWLIST_MAX) throw refusal("stale_prefix_mode_allowlist_invalid");
+    const ids: string[] = [];
+    for (let i = 0; i < len; i++) {
+      if (!Object.prototype.hasOwnProperty.call(raw, i)) throw refusal("stale_prefix_mode_allowlist_invalid");
+      const h: unknown = raw[i];
+      if (typeof h !== "string" || !IDENTITY_HASH.test(h)) throw refusal("stale_prefix_mode_allowlist_invalid");
+      ids.push(h);
+    }
+    if (new Set(ids).size !== ids.length) throw refusal("stale_prefix_mode_allowlist_invalid");
+    return ids;
+  }
+
+  /**
+   * `--stale-prefixes-only --verify-only`: READ-ONLY verification (stale-prefix-verify.ts) of every queued stale
+   * prefix of every allowlisted identity (backing-off entries included) against its date-moved survivor. No lease, no
+   * queue or state write, no delete: `reader` has no delete method. The receipt reports against the ORIGINAL
+   * allowlist (an identity with no queued entry is FAIL `no_stale_prefix_entry`); logs carry counts and hashes only.
+   */
+  async staleprefixVerify(opts: { onlyIdentities: readonly string[]; reader: VersionReader; bucketSha256: string; target: { stateIdentity: string; verifierCommit: string } }): Promise<VerificationReceipt> {
+    const ids = this.#allowlist(opts.onlyIdentities);
+    if (!IDENTITY_HASH.test(opts.bucketSha256)) throw refusal("stale_prefix_verify_bucket_invalid");
+    const selected = this.state.staleprefixErasures();
+    const identities: IdentityReceipt[] = [];
+    for (const id of ids) {
+      const entries = selected
+        .filter((i) => staleprefixIdentityHash(this.cfg.keyRoot, i.org_id, i.key) === id)
+        .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : a.enqueued_at - b.enqueued_at));
+      const items: ItemReceipt[] = [];
+      for (const e of entries) {
+        const { siblings } = this.#staleSiblings(e);
+        const it = await verifyStalePrefix(opts.reader, { identityHash: id, oldPrefix: e.key, enqueuedAt: e.enqueued_at, survivorManifestKeys: siblings });
+        items.push(it);
+        this.log({ message: "stale prefix verified", identity_hash: id, old_prefix_sha256: it.old_prefix_sha256, status: it.status, reasons: it.reasons, ...it.counts,
+          old_versions_sha256: it.old_versions_sha256, ...(it.survivor ? { survivor_pin_sha256: it.survivor.pin_sha256 } : {}) });
+      }
+      const reasons: Partial<Record<VerifyReason, number>> = {};
+      if (!items.length) reasons.no_stale_prefix_entry = 1;
+      identities.push({ identity_hash: id, status: items.length && items.every((i) => i.status === "PASS") ? "PASS" : "FAIL", reasons, item_count: items.length, items });
+    }
+    const target = {
+      bucket_sha256: opts.bucketSha256, key_root: this.cfg.keyRoot, allowlist_sha256: allowlistDigest(ids), state_identity: opts.target.stateIdentity,
+      verifier_commit: opts.target.verifierCommit, produced_at: new Date(this.now()).toISOString(),
+    };
+    const receipt = sealReceipt({ v: 1, kind: RECEIPT_KIND, bucket_sha256: opts.bucketSha256, key_root_sha256: verifySha256(this.cfg.keyRoot), target, allowlist: ids, identities });
+    this.log({ message: "stale prefix verification", status: receipt.status, receipt_sha256: receipt.receipt_sha256, allowlist_size: ids.length,
+      identities_pass: identities.filter((i) => i.status === "PASS").length, identities_fail: identities.filter((i) => i.status === "FAIL").length,
+      items: identities.reduce((n, i) => n + i.items.length, 0), allowlist_sha256: target.allowlist_sha256 });
+    return receipt;
   }
 
   /**
@@ -1062,25 +1646,19 @@ export class ErasureJob {
    * identity is not listed is skipped `not_in_identity_allowlist` (never leased, never erased, never written), one whose
    * identity cannot be derived `identity_unresolved`; listed entries meet every guard above unchanged.
    */
-  async staleprefixPass(opts: { execute: boolean; max?: number; probe?: LiveObjectProbe; onlyIdentities: readonly string[] }): Promise<StalePrefixResult> {
+  async staleprefixPass(opts: StalePrefixPassOptions): Promise<StalePrefixResult> {
     if (this.state.obligations) throw refusal("stale_prefix_mode_requires_obligations_off");
     if (opts.max !== undefined && !(Number.isSafeInteger(opts.max) && opts.max > 0)) throw refusal("stale_prefix_mode_max_invalid");
     if (opts.execute && !opts.probe) throw refusal("stale_prefix_mode_requires_existence_check");
-    // One dense snapshot, read index by index (Array#every skips holes, so a sparse array would pass it); every check
-    // and the Set below use that SAME snapshot, never the caller's array again.
-    const raw: unknown = opts.onlyIdentities;
-    if (!Array.isArray(raw)) throw refusal("stale_prefix_mode_allowlist_invalid");
-    const len = raw.length;
-    if (!Number.isSafeInteger(len) || len === 0 || len > STALE_PREFIX_ALLOWLIST_MAX) throw refusal("stale_prefix_mode_allowlist_invalid");
-    const ids: string[] = [];
-    for (let i = 0; i < len; i++) {
-      if (!Object.prototype.hasOwnProperty.call(raw, i)) throw refusal("stale_prefix_mode_allowlist_invalid");
-      const h: unknown = raw[i];
-      if (typeof h !== "string" || !IDENTITY_HASH.test(h)) throw refusal("stale_prefix_mode_allowlist_invalid");
-      ids.push(h);
-    }
+    // Execute erases ONLY through the receipt fence (#fencedBatch): a verified receipt, the store fence, the reader
+    // for the mandatory inline re-verification, the bucket and target binding and the owner-approved values.
+    if (opts.execute && (!opts.receipt || !opts.fence || !opts.reader || !opts.bucketSha256 || !opts.target)) throw refusal("stale_prefix_mode_requires_verified_receipt");
+    if (opts.execute && (opts.approvedAllowlistSha256 === undefined || opts.approvedMax === undefined || opts.approvedIdentityCount === undefined || opts.max === undefined))
+      throw refusal("stale_prefix_mode_requires_approval");
+    const ids = this.#allowlist(opts.onlyIdentities);
+    if (opts.execute) this.#receiptGate(opts, ids);
+    // One dense snapshot (#allowlist); every check and the Set use that SAME snapshot, never the caller's array again.
     const allow = new Set(ids);
-    if (allow.size !== ids.length) throw refusal("stale_prefix_mode_allowlist_invalid");
     const now = this.now();
     const selected = this.state.staleprefixErasures();
     const due = selected.filter((i) => i.next_try <= now);
@@ -1112,42 +1690,24 @@ export class ErasureJob {
       skipped[reason] = (skipped[reason] ?? 0) + 1;
       this.log({ message: "stale prefix skipped", reason, key_sha256: keyHash(key), execute: opts.execute });
     };
-    for (const item of due) {
-      if (this.stopped()) { res.stoppedBy = "signal"; break; }
-      if (opts.execute && opts.max !== undefined && res.erased >= opts.max) { res.stoppedBy = "max"; break; }
-      // The allowlist comes before every other check: an unlisted entry is never leased, read further or written.
-      const identity = identityOf(item);
-      if (identity === undefined) { skip("identity_unresolved", item.key); continue; }
-      if (!allow.has(identity)) { skip("not_in_identity_allowlist", item.key); continue; }
-      if (!sessionPrefixParts(this.cfg.keyRoot, item.org_id, item.key)) { skip("shape_invalid", item.key); continue; }
-      if (!opts.execute) {
+    if (opts.execute) {
+      // The whole batch through the receipt fence: there is no per-item, unfenced or partial-scope execute path.
+      for (const id of await this.#fencedBatch(opts, allow, res, selected, skip)) eligibleIds.add(id);
+    } else {
+      for (const item of due) {
+        if (this.stopped()) { res.stoppedBy = "signal"; break; }
+        // The allowlist comes before every other check: an unlisted entry is never read further or written.
+        const identity = identityOf(item);
+        if (identity === undefined) { skip("identity_unresolved", item.key); continue; }
+        if (!allow.has(identity)) { skip("not_in_identity_allowlist", item.key); continue; }
+        if (!sessionPrefixParts(this.cfg.keyRoot, item.org_id, item.key)) { skip("shape_invalid", item.key); continue; }
         const reason = await this.#staleGuard(item, opts.probe);
         if (reason) skip(reason, item.key);
         else {
           res.eligible += 1;
           eligibleIds.add(identity);
         }
-        continue;
       }
-      const r = await this.#leasedItem(item, item.key, () => this.#staleGuard(item, opts.probe));
-      res.versionsDeleted += r.deleted;
-      if (r.outcome === "erased") {
-        res.eligible += 1;
-        eligibleIds.add(identity);
-        res.erased += 1;
-        this.log({ message: "stale prefix erased", key_sha256: keyHash(item.key), versions_deleted: r.deleted });
-        continue;
-      }
-      if (r.outcome === "skipped") { skip(r.skip as StalePrefixSkip, item.key); continue; }
-      if (r.outcome === "deferred") { skip("lease_busy", item.key); continue; }
-      if (r.outcome === "busy") { skip("state_busy", item.key); continue; }
-      if (r.outcome === "cancelled") { skip("cancelled", item.key); continue; }
-      // failed, unresolved, done_refused or not erased (incomplete / unverified / refused): the entry is recorded as
-      // drain records it; the pass stops here and the remaining entries are not touched.
-      res.ok = false;
-      res.stoppedBy = r.outcome;
-      this.log({ message: "stale prefix pass stopped", outcome: r.outcome, ...(r.status ? { status: r.status } : {}), ...(r.error ? { error_code: r.error } : {}), key_sha256: keyHash(item.key) });
-      break;
     }
     res.allowlistEligibleIdentities = eligibleIds.size;
     this.log({
