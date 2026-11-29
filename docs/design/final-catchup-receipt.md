@@ -201,8 +201,11 @@ later run is not a disposition. For `drained`, `settled` and `pre_reset`, REFUSE
   recorded AFTER 062560 is applied, never reconstruct earlier history, and it would also need SQL's per-stage session
   list (the missing evidence named before). Until such a proposal is reviewed, O1 REFUSES.
 
-  **O1 proposal inputs, recorded and NOT adopted** (062340 owner 79bfcdbec259; their O1 ruling to the lander is
-  5a4fc629ab64). The refusal stands until the lander rules.
+  **O1 proposal inputs, recorded and NOT adopted** (062340 owner 79bfcdbec259). The disposition on current evidence
+  is: RETAIN THE REFUSAL (lander 6e1405c4ea94; 062340 owner ruling 5a4fc629ab64). The ordinal mapping, the archive's
+  availability, and a durable scoped erase binding each need reviewed evidence before any positive rule. Routing: O1's
+  design owner, the 062340 owner and the ingest owner propose, and the lander decides. The tool only implements the
+  recorded disposition.
   - **The session list.** `ingest_stage_intents` (stage_token, claim_token, stage_sha256, group_ordinals,
     `receipt_state = 'acknowledged'`) joined to `ingest_claim_attempts.records` on the claim. Each record carries
     `ord`, `source` and `session_id`, and is written once at claim insert. `group_ordinals` is never updated.
@@ -464,10 +467,18 @@ would fail at the marker step, after the hold, seal and FULL have already happen
 - **What refuses install** (`preflight_erase_refusal`): any acknowledged stage whose object is missing, or whose marker
   exists but is not a valid `buffered-drained` one. That is the condition behind `erase_*`. Undrained stages (no marker
   yet) are fine: the final drain handles them.
-- **It is ADVISORY.** It runs before the hold, so new erasures can still arrive. It saves an outage only. It does not
-  replace the binding checks at the marker, which repeat everything under the lease and the fixed snapshot.
-- **Where it sits.** Owner: sessions-wave-tooling (the installer), calling the verifier's pre-flight mode. That mode is
-  mine, built with the verifier on assignment.
+- **Coverage must already be in force** (062340 owner 6c2d2d5e099d). If 062340's coverage has not started, or has
+  ended or been truncated since it last started, then `ingest_org_erasure_history_bind` after the seal fails
+  permanently for that epoch, and the org can only take a verified_rollback after the outage. So the pre-flight also
+  refuses (`preflight_erase_history_uncovered`) unless `ingest_org_erasure_history_coverage_start()` IS NOT NULL, read
+  in the same snapshot.
+- **It is ADVISORY** (lander 6e1405c4ea94: it belongs in wave 1 planning before `_install`). A failed pre-flight
+  excludes the org before the hold is taken. A pass satisfies neither enrollment nor the marker checks. It runs before
+  the hold, so new erasures, or a later down or TRUNCATE, can still arrive. It saves an outage only. The binding
+  checks at the bind and the marker repeat everything under the lease and the fixed snapshot.
+- **Where it sits.** Owner: sessions-wave-tooling, ACCEPTED (288f8aae9d23). hold-install-execute calls the pre-flight
+  read-only BEFORE `_install` and before taking the org key, and hold-dry reports the same verdict. The pre-flight
+  mode is mine, built with the verifier on assignment.
 
 ## 6. Checkpoints
 
