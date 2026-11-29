@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { vendorBindings } from "../env.ts";
+import { rawStoreFromEnv } from "../vendor.ts";
 import { buildLockerStore } from "../locker.ts";
 import { assertLockerSelection, lockerProvider } from "../locker-selection.ts";
 
@@ -133,6 +134,23 @@ describe("LOCKER_PROVIDER fs and azure (self-host, only when named)", () => {
       "https://example.blob.core.windows.net", "https://azurite.internal:10000/devstoreaccount1", "http://127.0.0.1:10000/devstoreaccount1",
       "http://127.8.9.10:10000", "http://localhost:10000/devstoreaccount1", "http://LOCALHOST:10000", "http://[::1]:10000/devstoreaccount1",
     ]) expect([endpoint, azureMessage({ LOCKER_ENDPOINT: endpoint })]).toEqual([endpoint, "no_throw"]);
+  });
+
+  test("azure key parity: every key the Locker accepts reaches a vendored raw store; empty and malformed are refused by both", () => {
+    const cases: [string, boolean][] = [
+      ["ab==", true], ["abc=", true], [Buffer.alloc(64, 7).toString("base64"), true], [ACCOUNT_KEY, true],
+      ["", false], ["a", false], ["ab=", false], ["abcd=", false], ["not base64!", false], ["ab==cd==", false],
+    ];
+    for (const [key, ok] of cases) {
+      const env = azureEnv({ LOCKER_AZURE_ACCOUNT_KEY: key, PIPELINE_ORG_FROM_PREFIX: "true" });
+      const saved = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
+      for (const [k, v] of Object.entries(env)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      try {
+        if (!ok) { expect(() => vendorBindings(), `key ${JSON.stringify(key)}`).toThrow(); continue; }
+        const raw = rawStoreFromEnv(vendorBindings());
+        expect([key, raw?.provider]).toEqual([key, "azure"]);
+      } finally { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } }
+    }
   });
 
   test("the vendored pipeline routes refuse fs, and map azure onto the Locker's own Azure settings", () => {

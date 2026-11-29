@@ -966,6 +966,8 @@ describe("raw store configuration", () => {
       expect(seen[0]!.method).toBe("PUT");
       expect(seen[0]!.url).toContain("/devstoreaccount1/fx-sessions/fxroot/org_fx/v1/sessions/s1/manifest.json");
       expect(seen.every((r) => r.auth?.startsWith("SharedKey devstoreaccount1:"))).toBe(true);
+      // Short padded keys the Locker accepts are accepted here too.
+      for (const key of ["ab==", "abc="]) expect(rawStoreFromEnv({ ...az, PIPELINE_RAW_AZURE_ACCOUNT_KEY: key })?.provider).toBe("azure");
       // Default endpoint: the account's public blob host.
       expect(rawStoreFromEnv(az)?.provider).toBe("azure");
       // Every endpoint the Locker admits is admitted here too (locker-selection-selfhost.test.ts).
@@ -978,6 +980,8 @@ describe("raw store configuration", () => {
       for (const [patch, setting] of [
         [{ PIPELINE_RAW_AZURE_ACCOUNT_KEY: undefined }, "PIPELINE_RAW_AZURE_ACCOUNT_KEY"],
         [{ PIPELINE_RAW_AZURE_ACCOUNT_KEY: "not base64!" }, "PIPELINE_RAW_AZURE_ACCOUNT_KEY"],
+        [{ PIPELINE_RAW_AZURE_ACCOUNT_KEY: "" }, "PIPELINE_RAW_AZURE_ACCOUNT_KEY"],
+        [{ PIPELINE_RAW_AZURE_ACCOUNT_KEY: "ab=" }, "PIPELINE_RAW_AZURE_ACCOUNT_KEY"],
         [{ PIPELINE_RAW_AZURE_ACCOUNT: "Bad_Account" }, "PIPELINE_RAW_AZURE_ACCOUNT"],
         [{ PIPELINE_RAW_S3_BUCKET: undefined }, "PIPELINE_RAW_S3_BUCKET"],
         [{ PIPELINE_RAW_S3_BUCKET: "a--b" }, "PIPELINE_RAW_S3_BUCKET"],

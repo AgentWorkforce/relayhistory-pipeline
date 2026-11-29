@@ -128,8 +128,9 @@ export interface Bindings {
   PIPELINE_RAW_S3_SSE?: string;
   /**
    * PIPELINE_RAW_PROVIDER=azure: Azure Blob Storage. PIPELINE_RAW_S3_BUCKET names the container (the one bucket
-   * binding every provider shares). Shared Key only today; the key is a runtime secret value, resolved by the host
-   * (a self-host process reads its own mounted file or secret env), never a path this Worker-safe code opens.
+   * binding every provider shares). Shared Key only today. The key is a runtime secret value, never a path this
+   * Worker-safe code opens: on self-host, src/shared/env.ts vendorBindings copies the process's LOCKER_AZURE_ACCOUNT_KEY
+   * env value (the Locker's own key, from a Secret) into this binding. No file is read for it.
    */
   PIPELINE_RAW_AZURE_ACCOUNT?: string;
   PIPELINE_RAW_AZURE_ACCOUNT_KEY?: string;

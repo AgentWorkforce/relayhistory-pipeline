@@ -343,8 +343,9 @@ function gcsRawStoreFromEnv(
 const AZURE_ACCOUNT = /^[a-z0-9]{3,24}$/;
 // Azure container names: 3-63 lowercase letters, digits and single hyphens, alphanumeric at both ends.
 const AZURE_CONTAINER = /^(?=.{3,63}$)[a-z0-9]+(?:-[a-z0-9]+)*$/;
-// A storage account key: strict padded base64.
-const AZURE_KEY = /^(?:[A-Za-z0-9+/]{4})+(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+// A storage account key: padded base64, nonempty. Exactly the Locker's rule (src/shared/locker-selection.ts), so a
+// key the Locker accepts is never refused here (e.g. "ab==", "abc=").
+const AZURE_KEY = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 /**
  * The same endpoint rule as the Locker (src/shared/locker-selection.ts trustedAzureEndpoint), so one LOCKER_ENDPOINT
@@ -398,7 +399,7 @@ function azureRawStoreFromEnv(
   const account = env.PIPELINE_RAW_AZURE_ACCOUNT?.trim() ?? "";
   if (!AZURE_ACCOUNT.test(account)) return misconfigured("PIPELINE_RAW_AZURE_ACCOUNT", "3-24 lowercase letters or digits");
   const accountKey = env.PIPELINE_RAW_AZURE_ACCOUNT_KEY?.trim() ?? "";
-  if (!AZURE_KEY.test(accountKey)) return misconfigured("PIPELINE_RAW_AZURE_ACCOUNT_KEY", "a base64 storage account key");
+  if (!accountKey || !AZURE_KEY.test(accountKey)) return misconfigured("PIPELINE_RAW_AZURE_ACCOUNT_KEY", "a base64 storage account key");
   const endpoint = env.PIPELINE_RAW_AZURE_ENDPOINT?.trim();
   if (endpoint && !trustedAzureEndpoint(endpoint))
     return misconfigured("PIPELINE_RAW_AZURE_ENDPOINT", "https, or http to loopback, with no credentials, query or fragment");
