@@ -1004,7 +1004,11 @@ export type HoldPreflightResult =
 export interface HoldPreflightInput {
   /** The org id. */
   org: string;
-  /** The caller's DEDICATED read-only session (one connection, never a pool): the pre-flight owns its transaction. */
+  /**
+   * The caller's DEDICATED read-only session (one connection, never a pool): the pre-flight owns its transaction. On
+   * any preflight_evidence_unavailable result the session's state is unconfirmed: the caller DISCARDS it (closes the
+   * connection) and never reuses it.
+   */
   sql: (text: string, params: readonly unknown[]) => Promise<readonly Record<string, unknown>[]>;
   /** Read-only use only. */
   store: ObjectStore;
@@ -1024,33 +1028,33 @@ const MARKER_MAX_BYTES = 1024 * 1024;
 
 type StageState = "drained" | "undrained" | "erase" | "unavailable";
 
-/** One acknowledged stage: its drain marker decides, else its object must be intact at the acknowledged sha. */
+/**
+ * One acknowledged stage. Its object must ALWAYS be the exact acknowledged bytes (lander 9c1a385b93d2): a candidate's
+ * object is never removed legitimately (buffered GC swaps in a replacement stage and redacts the original, which then
+ * leaves the candidate set), so gone, a redaction barrier or other bytes is not intact, whatever its marker says.
+ * Then its drain marker decides: a valid buffered-drained one is drained, none is undrained, anything else refuses.
+ */
 async function preflightStage(store: ObjectStore, key: string, sha: string): Promise<StageState> {
-  let marker: Uint8Array | null;
-  try {
-    marker = await readAll((await store.getObject(objectKey(key + DRAINED_SUFFIX))).body);
-  } catch (error) {
-    if (!isObjectStoreError(error, "not_found")) return "unavailable";
-    marker = null;
-  }
-  if (marker) {
-    if (marker.byteLength > MARKER_MAX_BYTES) return "erase";
-    let m: unknown;
-    try { m = JSON.parse(decoder.decode(marker)); } catch { return "erase"; }
-    const v = m as { kind?: unknown; outcome?: unknown; staged_sha256?: unknown };
-    return m !== null && typeof m === "object" && !Array.isArray(m) && v.kind === "buffered-drained" && typeof v.outcome === "string" &&
-      DRAINED_OUTCOMES.has(v.outcome) && v.staged_sha256 === sha ? "drained" : "erase";
-  }
-  // No marker: the object must be the acknowledged bytes (stage_sha256 is over the stored bytes, buffered-drain.ts
-  // readStagedObject). Gone, a redaction barrier or other bytes: not intact.
   let packed: Uint8Array;
   try {
-    const got = await store.getObject(objectKey(key));
-    packed = await readAll(got.body);
+    packed = await readAll((await store.getObject(objectKey(key))).body);
   } catch (error) {
     return isObjectStoreError(error, "not_found") ? "erase" : "unavailable";
   }
-  return sha256Bytes(packed) === sha ? "undrained" : "erase";
+  // stage_sha256 is over the stored bytes (buffered-drain.ts readStagedObject).
+  if (sha256Bytes(packed) !== sha) return "erase";
+  let marker: Uint8Array;
+  try {
+    marker = await readAll((await store.getObject(objectKey(key + DRAINED_SUFFIX))).body);
+  } catch (error) {
+    return isObjectStoreError(error, "not_found") ? "undrained" : "unavailable";
+  }
+  if (marker.byteLength > MARKER_MAX_BYTES) return "erase";
+  let m: unknown;
+  try { m = JSON.parse(decoder.decode(marker)); } catch { return "erase"; }
+  const v = m as { kind?: unknown; outcome?: unknown; staged_sha256?: unknown };
+  return m !== null && typeof m === "object" && !Array.isArray(m) && v.kind === "buffered-drained" && typeof v.outcome === "string" &&
+    DRAINED_OUTCOMES.has(v.outcome) && v.staged_sha256 === sha ? "drained" : "erase";
 }
 const sha256Bytes = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
 
@@ -1064,17 +1068,28 @@ export async function holdPreflight(input: HoldPreflightInput): Promise<HoldPref
     const concurrency = Math.min(MAX_EXPORT_CONCURRENCY, want);
     let covered: unknown;
     let rows: readonly Record<string, unknown>[];
-    // ONE fixed snapshot for every SQL input; read-only, always rolled back.
+    // ONE fixed snapshot for every SQL input; read-only, always rolled back. A ROLLBACK that fails leaves the session's
+    // state unconfirmed: the result is then unavailable, and the caller must discard that session (lander 9c1a385b93d2).
+    let readOnlyOk = false;
+    let rolledBack = false;
     await input.sql("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", []);
     try {
       const ro = await input.sql("SHOW transaction_read_only", []);
-      if (ro.length !== 1 || ro[0]!.transaction_read_only !== "on") return unavailable();
-      const cov = await input.sql(PREFLIGHT_COVERAGE, []);
-      covered = cov.length === 1 ? cov[0]!.covered : undefined;
-      rows = await input.sql(PREFLIGHT_STAGES, [input.org]);
+      if (ro.length === 1 && ro[0]!.transaction_read_only === "on") {
+        readOnlyOk = true;
+        const cov = await input.sql(PREFLIGHT_COVERAGE, []);
+        covered = cov.length === 1 ? cov[0]!.covered : undefined;
+        rows = await input.sql(PREFLIGHT_STAGES, [input.org]);
+      } else rows = [];
     } finally {
-      await input.sql("ROLLBACK", []).catch(() => {});
+      try {
+        await input.sql("ROLLBACK", []);
+        rolledBack = true;
+      } catch {
+        rolledBack = false;
+      }
     }
+    if (!rolledBack || !readOnlyOk) return unavailable();
     if (typeof covered !== "boolean") return unavailable();
     if (!Array.isArray(rows)) return unavailable();
     // Every row must bind (its key is exactly the one its tenant, batch, claim and bytes produce), and be of this org.

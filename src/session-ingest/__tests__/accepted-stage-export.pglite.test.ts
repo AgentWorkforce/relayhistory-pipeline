@@ -1288,9 +1288,40 @@ describe("holdPreflight: the advisory read-only scan before _install", () => {
     for (const [i, outcome] of ["drained", "settled", "pre_reset"].entries()) {
       const s = await stageInBoth(store, one(`s${i}`));
       await putMarker(store, s.key, { v: 1, kind: "buffered-drained", outcome, at: "2030-01-02T00:00:00.000Z", staged_sha256: s.sha256 });
-      await store.delete(objectKey(s.key)); // a drained stage's object may be gone (buffered GC): the marker decides
     }
     expect(await pre(readOnly(store))).toEqual({ ok: true, counts: { acknowledged: 3, drained: 3, undrained: 0 } });
+  });
+
+  test("REGRESSION (lander 9c1a385b93d2): a RETAINED valid marker does not save a stage whose object is gone or changed", async () => {
+    await coverage(true);
+    for (const breakIt of [
+      (st: ObjectStore, s: { key: string }) => st.delete(objectKey(s.key)), // marker retained, object deleted
+      (st: ObjectStore, s: { key: string }) => st.put(objectKey(s.key), enc.encode("other bytes"), {}), // marker retained, object replaced
+      (st: ObjectStore, s: { key: string }) => st.put(objectKey(s.key), enc.encode(JSON.stringify({ kind: "buffered-redaction" })), {}), // a redaction barrier
+    ]) {
+      const store = scratch();
+      const s = await stageInBoth(store, one("s1"));
+      await putMarker(store, s.key, { v: 1, kind: "buffered-drained", outcome: "drained", at: "2030-01-02T00:00:00.000Z", staged_sha256: s.sha256 });
+      expect(await pre(store)).toEqual({ ok: true, counts: { acknowledged: 1, drained: 1, undrained: 0 } }); // the control
+      await breakIt(store, s);
+      expect(await pre(readOnly(store))).toEqual({ ok: false, code: "preflight_erase_refusal", counts: { acknowledged: 1, drained: 0, undrained: 0 } });
+      await db.exec(`SET session_replication_role = replica; DELETE FROM sessions.ingest_buffer_outbox; DELETE FROM sessions.ingest_lazy_ack_decisions;
+        DELETE FROM sessions.ingest_lazy_native_slots; DELETE FROM sessions.ingest_receipt_seats; DELETE FROM sessions.ingest_stage_intents;
+        DELETE FROM sessions.ingest_claim_attempts; DELETE FROM sessions.ingest_batches; DELETE FROM sessions.ingest_claim_sessions;
+        DELETE FROM sessions.owner_buffered_parity; SET session_replication_role = origin;`);
+    }
+  });
+
+  test("a ROLLBACK that fails is unavailable (the session's state is unconfirmed; the caller discards it)", async () => {
+    await coverage(true);
+    const store = scratch();
+    await stageInBoth(store, one("s1"));
+    const noRollback: HoldPreflightInput["sql"] = async (text, params) => {
+      if (text.trim() === "ROLLBACK") { await db.query("ROLLBACK"); throw new Error("connection reset during ROLLBACK"); }
+      return (await db.query(text, params as unknown[])).rows as Record<string, unknown>[];
+    };
+    expect(await pre(store, { sql: noRollback })).toEqual({ ok: false, code: "preflight_evidence_unavailable", counts: null });
+    expect(await pre(store)).toEqual({ ok: true, counts: { acknowledged: 1, drained: 0, undrained: 1 } }); // the control
   });
 
   test("preflight_erase_history_uncovered: coverage not started, read in the same snapshot (and an absent function is unavailable evidence)", async () => {
