@@ -30,6 +30,26 @@ function checkedBodies(): Map<string, string> {
  * its guard fails the comparison below. `sources` overrides the migration files (negative tests).
  */
 export function effectiveCheckedBodies(sources?: ReadonlyArray<readonly [string, string]>): Map<string, string> {
+  const latest = effectiveBodies(sources);
+  const out = new Map<string, string>();
+  for (const [sig, calls] of effectiveHoldCalls(latest))
+    if (calls.length || everMarked.has(sig.slice(0, sig.indexOf("(")))) out.set(sig.slice(0, sig.indexOf("(")) + "|" + sig, calls.length === 1 ? calls[0]!.cls : calls.length ? "multiple" : "none");
+  return out;
+}
+
+/**
+ * The EXECUTABLE hold checks of each body: an uncommented PERFORM sessions.ingest_org_admission_hold_check(<org>,'<class>')
+ * on a line carrying the 062320 marker, with no SQL comment ("--") before the call on that line. A commented-out call
+ * whose marker text survives does not count. Returns the org argument and class of each.
+ */
+const HOLD_CALL = /^((?:(?!--)[^\n])*?)\bPERFORM sessions\.ingest_org_admission_hold_check\((.+?),'([a-z]+)'\);(?: END IF;)? -- 062320 org admission hold$/gmu;
+function effectiveHoldCalls(latest: Map<string, string>): Map<string, Array<{ org: string; cls: string }>> {
+  const out = new Map<string, Array<{ org: string; cls: string }>>();
+  for (const [sig, chunk] of latest) out.set(sig, [...chunk.matchAll(HOLD_CALL)].map((m) => ({ org: m[2]!, cls: m[3]! })));
+  return out;
+}
+/** The effective bodies themselves (latest definition per exact signature, migration order from 062320). */
+function effectiveBodies(sources?: ReadonlyArray<readonly [string, string]>): Map<string, string> {
   const files = sources ?? readdirSync("supabase/migrations").filter((f) => f.endsWith(".sql") && f >= "20261105062320").sort()
     .map((f) => [f, readFileSync(`supabase/migrations/${f}`, "utf8")] as const);
   const latest = new Map<string, string>();
@@ -38,12 +58,7 @@ export function effectiveCheckedBodies(sources?: ReadonlyArray<readonly [string,
       const fn = /^CREATE (?:OR REPLACE )?FUNCTION (sessions\.[a-z_0-9]+)\(/u.exec(chunk)?.[1];
       if (fn && !fn.startsWith("sessions.ingest_org_admission_hold_")) latest.set(`${fn}${chunk.slice(chunk.indexOf("("), chunk.indexOf(")") + 1)}`, chunk);
     }
-  const out = new Map<string, string>();
-  for (const [sig, chunk] of latest) {
-    const marks = [...chunk.matchAll(/'([a-z]+)'\);(?: END IF;)? -- 062320 org admission hold$/gmu)];
-    if (marks.length || everMarked.has(sig.slice(0, sig.indexOf("(")))) out.set(sig.slice(0, sig.indexOf("(")) + "|" + sig, marks.length === 1 ? marks[0]![1]! : marks.length ? "multiple" : "none");
-  }
-  return out;
+  return latest;
 }
 /** Every function name that any forward migration from 062320 on ever guarded (so a later unguarded body is caught). */
 const everMarked = new Set<string>(readdirSync("supabase/migrations").filter((f) => f.endsWith(".sql") && f >= "20261105062320")
@@ -97,6 +112,11 @@ test("every checked class carries exactly its check, once, in each EFFECTIVE for
   const bodies = effectiveCheckedBodies();
   expect(bodies.get("sessions.ingest_operator_runtime_begin|sessions.ingest_operator_runtime_begin(p_org text,p_ws text,p_source text,p_session text,p_request text,p_actor_kind text,p_actor_id text,p_bucket text,p_key_root text,p_store_ref text)")).toBe("erasure");
   expect(bodies.get("sessions.ingest_operator_runtime_begin_azure|sessions.ingest_operator_runtime_begin_azure(p_org text,p_ws text,p_source text,p_session text,p_request text,p_actor_kind text,p_actor_id text,p_bucket text,p_key_root text,p_store_ref text,p_namespace_sha256 text)")).toBe("erasure");
+  // Both begin bodies carry exactly one EXECUTABLE call, with the intended org argument p_org and class 'erasure'.
+  const calls = effectiveHoldCalls(effectiveBodies());
+  for (const [sig, got] of calls)
+    if (sig.startsWith("sessions.ingest_operator_runtime_begin(") || sig.startsWith("sessions.ingest_operator_runtime_begin_azure("))
+      expect([sig.slice(0, sig.indexOf("(")), got]).toEqual([sig.slice(0, sig.indexOf("(")), [{ org: "p_org", cls: "erasure" }]]);
   // Every pinned post-062320 function is classified (the historical contract excludes only these).
   for (const fn of POST_062320_CHECKED) expect([fn, wantedEffective().get(fn)]).toEqual([fn, "erasure"]);
 });
@@ -119,6 +139,9 @@ test("negative: dropping or misclassifying a later guard (Azure begin, replaced 
     ["replaced generic begin guard removed", GENERIC, edit(MARK, "NULL;", 0)],
     ["Azure begin guard removed", AZURE, edit(MARK, "NULL;", 1)],
     ["Azure begin guard misclassified", AZURE, edit(MARK, MARK.replace("'erasure'", "'publication'"), 1)],
+    // The call commented out while the marker text survives: no executable check, so it must fail too.
+    ["replaced generic begin call commented out, marker kept", GENERIC, edit(MARK, "-- " + MARK, 0)],
+    ["Azure begin call commented out, marker kept", AZURE, edit(MARK, "-- " + MARK, 1)],
   ] as const) {
     const classes = effectiveByName(sources).get(fn);
     expect([label, classes?.every((c) => c === wantedEffective().get(fn))]).toEqual([label, false]);
