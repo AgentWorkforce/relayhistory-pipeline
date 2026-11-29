@@ -19,6 +19,12 @@ import { ownerClientConfig } from "../src/shared/owner-pg-config.ts";
 import { BACKLOG_OPS_ENABLED_ORG_HASHES, requireScopeEnabled, type EnabledOrgHashes } from "../src/session-ingest/backlog-ops.ts";
 import { evidenceHash } from "../src/session-ingest/authority-evidence.ts";
 import { HOLD_LIFECYCLE_CONCURRENCY, HOLD_TOOL_REFUSALS, holdRun, type HoldSqlSession, type HoldStep } from "../src/session-ingest/hold-lifecycle.ts";
+import { fanoutProofR } from "../src/session-ingest/fanout-proof-r.ts";
+/**
+ * The installer's fan-out proof: the 062320 owner's restricted design R (gap B). It is false in production until a
+ * custodian is accepted and its SQL slot lands, so every install still refuses.
+ */
+export const HOLD_FANOUT_PROOF = fanoutProofR;
 import { waveOrgList } from "../src/session-ingest/org-wave.ts";
 import { sessionPool } from "./backlog-marker.ts";
 
@@ -79,7 +85,9 @@ export function pgHoldSession(client: { query(text: string, params?: unknown[]):
   };
 }
 
-export async function main(argv: readonly string[], deps: { stdin?: () => string; /** TESTS ONLY */ enabledOrgHashes?: EnabledOrgHashes } = {}) {
+export async function main(argv: readonly string[], deps: { stdin?: () => string; /** TESTS ONLY */ enabledOrgHashes?: EnabledOrgHashes;
+  /** TESTS ONLY: the owner client config for a local disposable database (production always pins TLS to the release CA). */
+  ownerConfig?: (dbUrl: string) => pg.ClientConfig } = {}) {
   const a = parseHoldArgs(argv);
   if (a.step !== "dry") {
     try { const h = a.orgs.map((o) => evidenceHash("org", o)); requireScopeEnabled(h, deps.enabledOrgHashes ?? BACKLOG_OPS_ENABLED_ORG_HASHES, "hold", "hold_execute_held", a.waveOrg); }
@@ -89,7 +97,7 @@ export async function main(argv: readonly string[], deps: { stdin?: () => string
   const dbUrl = input.dbUrl;
   input.dbUrl = "";
   const pool = sessionPool(async () => {
-    const b = ownerClientConfig(dbUrl, "96bulls-backlog-hold");
+    const b = deps.ownerConfig ? deps.ownerConfig(dbUrl) : ownerClientConfig(dbUrl, "96bulls-backlog-hold");
     const c = new pg.Client({ ...b, ...(a.step === "dry" ? { options: `${b.options ?? ""} -c default_transaction_read_only=on`.trim() } : {}), keepAlive: true });
     c.on("error", () => {});
     await c.connect();
@@ -99,7 +107,7 @@ export async function main(argv: readonly string[], deps: { stdin?: () => string
     const summary = await holdRun({ step: a.step, orgs: a.orgs, sha: a.sha, ...(a.dryRun ? { dryRun: a.dryRun } : {}),
       ...(input.approved !== undefined ? { approved: input.approved as never } : {}), ...(input.full !== undefined ? { full: input.full as never } : {}),
       ...(input.evidence !== undefined ? { evidence: input.evidence as never } : {}),
-      withSession: pool.withSession as never, now: () => Date.now() });
+      withSession: pool.withSession as never, now: () => Date.now(), fanoutProof: HOLD_FANOUT_PROOF });
     return { summary, ok: a.step === "dry" ? summary.done_count > 0 : summary.complete };
   } finally { await pool.close(); }
 }

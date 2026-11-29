@@ -175,8 +175,11 @@ export interface HoldRunDeps {
   now(): number;
   concurrency?: number;
   /**
-   * A SEAM for a future proof that the org's canonical fan-out is quiescent (gap B). Production has no provider and no
-   * input can supply one, so every install is refused `hold_fanout_unproven`. Synthetic fixtures only.
+   * The proof that the org's canonical fan-out is quiescent (gap B), read through the step's own session. The CLI
+   * (scripts/backlog-hold.ts) passes the restricted design R adapter (fanout-proof-r.ts, the 062320 owner's), which is
+   * false in production: no custodian is accepted, and its SQL is a proposal with no slot, so the function is absent
+   * and the read errors. An install's errors propagate (it refuses and rolls back); the dry reports them as
+   * unproven. Without a provider, every install is refused `hold_fanout_unproven`. Tests inject synthetic proofs.
    */
   fanoutProof?: (org: string, q: Q) => Promise<boolean>;
 }
@@ -218,7 +221,9 @@ export async function holdRun(d: HoldRunDeps) {
           r.pending_batches = await countOf(s.read, PENDING_BATCHES_SQL, org);
           r.canonical_committed = await countOf(s.read, CANONICAL_COMMITTED_SQL, org);
           r.seed_captures = await countOf(s.read, SEED_CAPTURES_ACTIVE_SQL, org);
-          r.fanout = await fanoutState(s.read);
+          // The dry only REPORTS readiness: a proof that cannot be read (in production the R function before its slot
+          // lands) is unproven, never a read failure that would also refuse the held orgs' seal and rollback rows.
+          r.fanout = await fanoutState(s.read).catch(() => "unproven" as const);
         } catch (error) { return stop(error instanceof HoldLifecycleRefusal ? error.code : holdSqlCode(error, "read")); }
         // Ready means: ready for the NEXT step from this state (install from none/released; seal from held; rollback
         // from held/sealed without an attempt). The execute re-checks everything in its own transaction.

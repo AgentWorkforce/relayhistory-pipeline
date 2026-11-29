@@ -347,3 +347,30 @@ test("the fan-out proof is re-evaluated UNDER the key after _install: proven bef
   expect(seen2[0]!.state).toBeNull();
   expect(seen2[1]).toMatchObject({ state: "held", epoch: (await x.status(A)).hold.epoch, orgKey: 1, otherKey: 0 }); // B's key: not held under A's
 });
+
+test("production wiring: the CLI's fan-out proof is design R; without its SQL the dry reports unproven (seal rows stay ready) and the install refuses; with it but no custodian, the install refuses unproven", async () => {
+  const { HOLD_FANOUT_PROOF } = await import("../../../scripts/backlog-hold.ts");
+  const { fanoutProofR } = await import("../fanout-proof-r.ts");
+  expect(HOLD_FANOUT_PROOF).toBe(fanoutProofR);
+  const { readFileSync } = await import("node:fs");
+  const cli = readFileSync(new URL("../../../scripts/backlog-hold.ts", import.meta.url), "utf8");
+  expect(cli).toContain("fanoutProof: HOLD_FANOUT_PROOF"); // the CLI's holdRun takes it
+  const x = await fixture();
+  // B already held (a synthetic proof installed it), so its dry row must stay seal-ready whatever R says.
+  await x.run("install", { orgs: [B], dryRun: DRY, approved: [{ orgHash: H(B), epochHash: null }] });
+  // 1. Production today: R's SQL is a proposal (no slot), so sessions.ingest_fanout_r_proven is absent.
+  const d = await x.run("dry", { fanoutProof: HOLD_FANOUT_PROOF });
+  expect(by(d)[H(A)]).toMatchObject({ verdict: "refused", refused: "hold_fanout_unproven", fanout: "unproven", hold: "absent" });
+  expect(by(d)[H(B)]).toMatchObject({ verdict: "ready", hold: "held" }); // not a read failure: the seal can still bind this dry
+  const i = await x.run("install", { orgs: [A], dryRun: DRY, approved: [{ orgHash: H(A), epochHash: null }], fanoutProof: HOLD_FANOUT_PROOF });
+  // The missing function errors inside the install transaction: refused (fail closed), rolled back, nothing written.
+  expect(by(i)[H(A)]).toMatchObject({ verdict: "refused", refused: "hold_install_failed", hold: "not_read", epoch_hash: null });
+  expect((await x.status(A)).hold).toBeNull();
+  // 2. R's SQL present, no custodian accepted (production's state once the slot lands): false, so refused unproven.
+  const root = new URL("../../../", import.meta.url);
+  await x.f.db.exec(readFileSync(new URL("supabase/proposals/fanout-proof-r/fanout-proof-r.up.sql", root), "utf8"));
+  const i2 = await x.run("install", { orgs: [A], dryRun: DRY, approved: [{ orgHash: H(A), epochHash: null }], fanoutProof: HOLD_FANOUT_PROOF });
+  expect(by(i2)[H(A)]).toMatchObject({ verdict: "refused", refused: "hold_fanout_unproven", fanout: "unproven", hold: "not_read", epoch_hash: null });
+  expect((await x.status(A)).hold).toBeNull();
+  expect(by(await x.run("dry", { fanoutProof: HOLD_FANOUT_PROOF }))[H(A)]).toMatchObject({ refused: "hold_fanout_unproven", fanout: "unproven" });
+});

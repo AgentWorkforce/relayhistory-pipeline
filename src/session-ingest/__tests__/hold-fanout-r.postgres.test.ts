@@ -1,0 +1,87 @@
+/**
+ * The hold installer's PRODUCTION entry (scripts/backlog-hold.ts main: argument parsing, the wave scope check, stdin,
+ * the owner session pool, pgHoldSession's own BEGIN READ COMMITTED / SET LOCAL / COMMIT, holdRun with the CLI's
+ * HOLD_FANOUT_PROOF = design R) against real PostgreSQL (SESSION_INGEST_TEST_PG_URL; run.ts gives disposable 15/16/17)
+ * on the OWNER login migrateAsOwner provisions. Only the client config is a test seam (no TLS to a local container).
+ *   1 R's proposal SQL absent (production today): the dry reports unproven; the install refuses (42883, fail closed)
+ *     and writes no hold
+ *   2 R's SQL present, no custodian accepted: the install refuses hold_fanout_unproven, under the key, no hold
+ *   3 a SYNTHETIC enrolled control (an invented custodian, attestations and enrollment): the dry reads proven and the
+ *     install installs; the hold is live under the owner session's epoch
+ */
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import pg from "pg";
+import { readFileSync } from "node:fs";
+import { fixturePgUrl, migrateAsOwner, scratchDatabase, type ScratchDatabase } from "./hold-harness/pg.ts";
+import { evidenceHash } from "../authority-evidence.ts";
+import { epochHash } from "../erasure-window.ts";
+import { main } from "../../../scripts/backlog-hold.ts";
+
+setDefaultTimeout(300_000);
+const url = fixturePgUrl();
+const ORG = "5e5e5e5e-0000-4000-8000-0000000000f1";
+const SHA = "1".repeat(40), DRY = "901";
+const H = (o: string) => evidenceHash("org", o);
+const SEQ = [H(ORG), "h_" + "2".repeat(32), "h_" + "3".repeat(32)];
+const LISTS = { marker: SEQ, hold: SEQ }; // SYNTHETIC three-org sequence, tests only
+const UP = readFileSync("supabase/proposals/fanout-proof-r/fanout-proof-r.up.sql", "utf8");
+const hx = (c: string) => c.repeat(64);
+const cleanups: Array<() => Promise<unknown>> = [];
+afterEach(async () => { for (const c of cleanups.splice(0).reverse()) await c().catch(() => {}); }, 120_000);
+
+async function database(): Promise<{ db: ScratchDatabase; o: pg.Client }> {
+  const db = await scratchDatabase(url!, { bootstrap: true, prefix: "holdr" });
+  cleanups.push(() => db.drop());
+  await migrateAsOwner(db.ownerUrl);
+  const o = new pg.Client({ connectionString: db.ownerUrl }); await o.connect();
+  cleanups.push(() => o.end());
+  return { db, o };
+}
+/** The CLI's own main, on the owner login (no TLS to the local container: the only seam). */
+const cli = (db: ScratchDatabase, argv: string[], stdin: Record<string, unknown>) =>
+  main(argv, { stdin: () => JSON.stringify({ dbUrl: db.ownerUrl, ...stdin }), enabledOrgHashes: LISTS,
+    ownerConfig: (u) => ({ connectionString: u, options: "-c idle_in_transaction_session_timeout=60000" }) });
+const dry = (db: ScratchDatabase) => cli(db, ["dry", "--sha", SHA, "--org", ORG], {});
+const install = (db: ScratchDatabase) => cli(db, ["install", "--sha", SHA, "--dry-run", DRY, "--org", ORG, "--wave-org", H(ORG)],
+  { approved: [{ orgHash: H(ORG), epochHash: null }] });
+const status = async (o: pg.Client) => (await o.query("SELECT sessions.ingest_org_admission_hold_status($1) s", [ORG])).rows[0].s;
+
+describe.skipIf(!url)("hold install through the production CLI with fan-out proof R (real PostgreSQL, owner session)", () => {
+  test("1. R's proposal absent (production today): the dry reports unproven; the install refuses fail-closed and writes no hold", async () => {
+    const { db, o } = await database();
+    const d = await dry(db);
+    expect(d.summary.per_org[0]).toMatchObject({ verdict: "refused", refused: "hold_fanout_unproven", fanout: "unproven", hold: "absent" });
+    const i = await install(db);
+    expect(i.ok).toBe(false);
+    expect(i.summary.per_org[0]).toMatchObject({ verdict: "refused", refused: "hold_install_failed", hold: "not_read", epoch_hash: null });
+    expect((await status(o)).hold).toBeNull();
+    // The function really is absent here (what the installer hit: 42883).
+    expect(await o.query("SELECT sessions.ingest_fanout_r_proven($1)", [ORG]).then(() => "ok", (e) => e.code)).toBe("42883");
+  });
+
+  test("2. R's SQL present, no custodian accepted: the install refuses hold_fanout_unproven and writes no hold", async () => {
+    const { db, o } = await database();
+    await o.query(UP);
+    expect((await dry(db)).summary.per_org[0]).toMatchObject({ refused: "hold_fanout_unproven", fanout: "unproven" });
+    const i = await install(db);
+    expect(i.ok).toBe(false);
+    expect(i.summary.per_org[0]).toMatchObject({ verdict: "refused", refused: "hold_fanout_unproven", fanout: "unproven", hold: "not_read", epoch_hash: null });
+    expect((await status(o)).hold).toBeNull();
+  });
+
+  test("3. a SYNTHETIC enrolled control: the dry reads proven and the CLI install installs the hold on the owner session", async () => {
+    const { db, o } = await database();
+    await o.query(UP);
+    // Invented custodian, attestations and enrollment (synthetic fixtures only; production has none).
+    await o.query("SELECT sessions.ingest_fanout_r_custodian_accept('custodian-a',ARRAY['erased_history','presql_buffered'],$1)", [hx("f")]);
+    for (const [kind, d] of [["erased_history", hx("1")], ["presql_buffered", hx("2")]] as const)
+      await o.query("SELECT sessions.ingest_fanout_r_attest($1,$2,'custodian-a',$3,'-infinity','infinity')", [ORG, kind, d]);
+    await o.query("SELECT sessions.ingest_fanout_r_enroll($1,gen_random_uuid(),$2,$3)", [ORG, hx("1"), hx("2")]);
+    expect((await dry(db)).summary.per_org[0]).toMatchObject({ verdict: "ready", fanout: "proven", hold: "absent" });
+    const i = await install(db);
+    expect(i.ok).toBe(true);
+    const live = (await status(o)).hold;
+    expect(live).toMatchObject({ state: "held" });
+    expect(i.summary.per_org[0]).toMatchObject({ verdict: "installed", hold: "held", fanout: "proven", epoch_hash: epochHash(live.epoch) });
+  });
+});
