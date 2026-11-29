@@ -26,8 +26,9 @@ Revision 2 folds in these reviews:
 - **U1.** Evidence that the object store evaluates conditional writes (`If-Match` / `If-None-Match`) atomically at
   commit (§4.3).
 - **U2.** Whether entries that SQL publication wrote while the org was held are ever served to W2 readers (§3.4).
-- **U3.** A store-enforced completion bound, or a store-side fence, for *physical* quiescence (§4.1). Not needed for
-  safety under token fencing, and so not claimed.
+- **U3 (= checklist D).** Stale PUTs, physical quiescence (§4.1). The tool REFUSES before `_marker_attempt`, pending
+  the LANDER's decision on one question: is physical quiescence required, or is a reader-visibility-only guarantee
+  acceptable? (lander efc40b4f98de, tooling correction 252812386611810304.)
 - **U4.** Slot B, so that release-before-publish (R then P) does not reopen SQL admission (§1.4). Tool owner's call
   (fb18fa9e03bd / d88801e9f562): REFUSE until slot B lands. An operator-closed HTTP admission is NOT accepted as
   evidence: nothing durable binds it to the epoch, and it cannot be re-verified under the org key. An operator-evidence
@@ -188,6 +189,13 @@ until something publishes effects for it.
 - The TTL/3 dead point is a liveness heuristic on the holder's own clock, never a safety argument (fence owner,
   minor 4).
 - A per-PUT AbortSignal (and the marker's own PUT and read-back, wave-tooling d5 L2) is hygiene only.
+- **Under the CURRENT criteria, checklist D passes only with both of:**
+  - EITHER a store-enforced completion bound that covers admitted requests, their retries and any multipart
+    completion, OR an independently demonstrated store-side fence or drain;
+  - AND the parked-PUT proofs P1 to P4 (§4.3) through C3.
+- **Neither exists, so D REFUSES before `_marker_attempt`.** Token fencing (§4.2) and late-PUT harmlessness (§4.3)
+  establish READER-VISIBLE completion only. Accepting that as sufficient for D would need an explicit lander
+  disposition and revised criteria. Until then it is not a pass.
 
 ### 4.2 Reader-visible completion is fenced in SQL (fence owner major 1; implemented in the 062560 design)
 
@@ -245,12 +253,12 @@ This is the case of an old holder's PUT outstanding at takeover and landing AFTE
 
 **Proof required (not yet built; it needs the code changes above).** Use a parked-PUT proxy store on the fs store,
 through C3:
-- **(A)** The old holder's chunk, manifest and marker PUTs are all outstanding at takeover and land AFTER the winner
+- **P1.** The old holder's chunk, manifest and marker PUTs are all outstanding at takeover and land AFTER the winner
   commits a visible effect. Each is refused, or is an unreferenced orphan, and C3 serves the winner's exact content.
-- **(B)** The old manifest lands BEFORE the winner's write. The winner dedupes, publishes the old chunk key, and C3
+- **P2.** The old manifest lands BEFORE the winner's write. The winner dedupes, publishes the old chunk key, and C3
   serves verified content.
-- **(C)** The old marker lands first. The winner adopts it, with no re-arm and no delete.
-- **(D)** A stale holder that receives `refused_lease_stale` stops, with no marker, re-arm or delete.
+- **P3.** The old marker lands first. The winner adopts it, with no re-arm and no delete.
+- **P4.** A stale holder that receives `refused_lease_stale` stops, with no marker, re-arm or delete.
 
 Parking only between the PUT and the publish exercises just the SQL check, which is why these four are all required.
 
@@ -270,6 +278,24 @@ Parking only between the PUT and the publish exercises just the SQL check, which
     orgBridge required, verified BEFORE enrollment. **Otherwise REFUSE.**
 - **Read entries.** The same applies to the three read entries' exclusion and gating (§3.2).
 
+## 5b. The complete checklist (tooling's labels, 252812105388371968 as corrected)
+
+The combined execute refuses before `_marker_attempt` unless EVERY row passes. Today none of B, C, D, E or F passes.
+
+| label | what must hold | where | status at this revision |
+|---|---|---|---|
+| **A** accepted-stage completeness | The inventory is SQL's accepted-stage acknowledgements, read after `sealed_at` and cross-checked with S3. Every acknowledged stage is present and terminal, and passes record by record. Unacknowledged stages are a terminal excluded disposition. Acceptance closes at install. | §2 | design CLOSED (062340 owner b52e58cca73a); tool not built |
+| **B** manifest CAS | Atomic conditional-write evidence (`If-Match` / `If-None-Match` evaluated at commit, against a concurrent or late commit) for the production store. Create-only chunks and markers. | §4.3, U1 | REFUSE: no evidence for any backend (conformance is sequential only); unowned |
+| **C** SQL publication | A decision on whether entries SQL publication wrote while held are ever served (today they are unserved, which is safe but invisible), and a matching criterion. | §3.4, U2 | REFUSE until decided; lander and sessions-partial-canonical |
+| **D** stale PUTs | A store-enforced bound covering admitted requests, retries and multipart, OR a demonstrated store-side fence or drain; plus parked-PUT proofs P1 to P4 through C3. A client abort or the TTL does not suffice. A visibility-only alternative needs an explicit lander disposition and revised criteria. | §4.1 to §4.3, U3 | REFUSE; lander decision pending (the question below) |
+| **E** reader visibility | R1 fixed and proven through the Worker's real `handle()`. Every verdict passes the request's requestSha256. Cursors bind (generation, requestSha256). The exclusion is verified on the RUNNING revisions of all three read entries. The Worker's access to the `.enrolled` marker is verified. Every serving S3 consumer revision runs orgBridge required (§5). | §3.2, §5 | REFUSE: R1 open (sessions-partial-canonical); running-revision evidence absent |
+| **F** slot B | The R-to-P window is closed in SQL by slot B. An operator-closed HTTP admission is not accepted. | §1.4, U4 | REFUSE until slot B lands (062320 owner and tool owner ruling) |
+
+**The exact open question for the lander (D):** is physical quiescence of stale drain PUTs REQUIRED for the receipt
+(the current criteria), or is the reader-visibility-only guarantee acceptable? That guarantee is token fencing (§4.2)
+plus create-only chunks and markers, CAS manifests (still subject to B), and P1 to P4. If it is acceptable, the
+lander's disposition must state the revised criterion for D.
+
 ## 6. Checkpoints
 
 - **This revision:** review/w2-integrated, at the commit that carries it.
@@ -280,4 +306,4 @@ Parking only between the PUT and the publish exercises just the SQL check, which
   - U1 to U4 (owners);
   - R1 (sessions-partial-canonical);
   - the combined-execute assignment (sessions-wave-tooling);
-  - the drain changes and proofs (A) to (D) (mine, on assignment).
+  - the drain changes and proofs P1 to P4 (mine, on assignment).
