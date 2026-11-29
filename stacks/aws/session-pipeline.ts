@@ -579,10 +579,44 @@ export function pipelineAnalysisKeyStatement(i: { accountId: string; region: str
   };
 }
 
+/**
+ * Overlap alerts' own object root (src/session-intel/pr-overlap/claim.ts): the once-only warning claims and closed
+ * pull requests' file lists. Outside the tenant layout, so no session reader, eraser glob or tenant prefix ever
+ * matches it; it holds repository and pull request numbers, never session content or a workspace id.
+ */
+export const OVERLAP_ALERTS_OBJECT_GLOB = "overlap-alerts/v1/*";
+
+/** Only with overlapAlerts set: the pipeline role reads and creates objects under that root, and nothing else. */
+export function pipelineOverlapAlertsBucketStatement(i: { bucketArn: string; roleArn: string }) {
+  return {
+    Sid: "SessionPipelineOverlapAlertsObjects",
+    Effect: "Allow" as const,
+    Principal: { AWS: i.roleArn },
+    Action: ["s3:GetObject", "s3:PutObject"],
+    Resource: [`${i.bucketArn}/${OVERLAP_ALERTS_OBJECT_GLOB}`],
+  };
+}
+
+/** Its SSE-KMS data keys, for that root only (encryption context = the object ARN). */
+export function pipelineOverlapAlertsKeyStatement(i: { accountId: string; region: string; bucketName: string; roleArn: string }) {
+  return {
+    Sid: "SessionPipelineOverlapAlertsKeysViaS3",
+    Effect: "Allow" as const,
+    Principal: { AWS: i.roleArn },
+    Action: ["kms:GenerateDataKey", "kms:Decrypt"],
+    Resource: "*",
+    Condition: {
+      StringEquals: { "kms:ViaService": `s3.${i.region}.amazonaws.com`, "kms:CallerAccount": i.accountId },
+      StringLike: { "kms:EncryptionContext:aws:s3:arn": `arn:aws:s3:::${i.bucketName}/${OVERLAP_ALERTS_OBJECT_GLOB}` },
+    },
+  };
+}
+
 /** Bucket-policy grants for the pipeline role: list keys, read session objects (and, with analysis jobs, write their results). */
-export function pipelineBucketStatements(i: { bucketArn: string; roleArn: string; analysisResults?: boolean }) {
+export function pipelineBucketStatements(i: { bucketArn: string; roleArn: string; analysisResults?: boolean; overlapAlerts?: boolean }) {
   return [
     ...(i.analysisResults ? pipelineAnalysisBucketStatements(i) : []),
+    ...(i.overlapAlerts ? [pipelineOverlapAlertsBucketStatement(i)] : []),
     {
       Sid: "SessionPipelineLists",
       Effect: "Allow" as const,

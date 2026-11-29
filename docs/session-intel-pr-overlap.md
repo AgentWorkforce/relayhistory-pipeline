@@ -16,7 +16,7 @@ Both share one once-only claim, so a pull request is judged at most once and war
 ## How it decides
 
 1. **Score** (`score.ts`). The new pull request is compared with every one open when it opened: the cosine of their titles, plus that of their descriptions, plus the weighted overlap of their changed files, each weighted by rarity across the repository's last 300 pull requests. A pair where the later one already names the earlier is skipped. At 0.975 or more the best pair is a candidate. A pull request found more than 30 minutes after it opened (`late`) or with an incomplete file list (`partial`) is not scored.
-2. **Claim** (`claim.ts`). A create-only object in the pipeline's object store, keyed by a hash of the repository and number. The first writer wins; a store error sends nothing. No database table, so no migration.
+2. **Claim** (`claim.ts`). A create-only object in the transcripts bucket under `overlap-alerts/v1/`, keyed by a hash of the repository and number. The first writer wins; a store error sends nothing. No database table, so no migration. The pipeline role may read and create objects under that root only when `overlapAlerts` is set (`pipelineOverlapAlertsBucketStatement` and its KMS statement in `stacks/aws/session-pipeline.ts`): an IAM change, deployed with the setting. The root sits outside the tenant layout, so no session reader or eraser glob matches it. The EKS analysis runner has no such grant yet; overlap alerts run on the Lambda.
 3. **Judge** (`model-judge.ts`). `gpt-5.6-luna` through the pipeline's existing OpenAI transport reads the two pull requests as JSON data and answers one probability. At 0.9 or more it warns. Any provider error or unusable answer is no warning.
 4. **Notify** (`notify.ts`). A Relaycast DM to `OVERLAP_ALERTS_RECIPIENT` from the pipeline's own sender agent, with `data.relay_alert` (title of at most 120 characters, the later pull request's https link). Relaycast allows three alerts per ten minutes per sender and recipient; a refused send is counted, never retried.
 
@@ -38,7 +38,7 @@ The stack's `transcriptStore.sessionPipeline.overlapAlerts` setting (private sta
 
 The credentials are the pipeline secret's `overlap_alerts` field, `{ "relaycast_token": "…", "github_app_key": "…" }` (on the EKS runner, `OVERLAP_ALERTS_RELAYCAST_TOKEN[_FILE]` and `OVERLAP_ALERTS_GITHUB_APP_KEY[_FILE]`). A missing or malformed value turns overlap alerts off with its code logged, never a value, and leaves analysis and the runtime running. Analysis jobs must be on with a model key.
 
-Provisioning the sender agent and its token, the GitHub App key, a deploy that sets this, and turning it on each need Khaliq's explicit OK.
+Provisioning the sender agent and its token, the GitHub App key, and a deploy that sets this (which also applies the bucket and key grants above) each need Khaliq's explicit OK.
 
 ## Evidence and limits
 

@@ -11,7 +11,8 @@ import { createHash } from "node:crypto";
 import { isObjectStoreError, objectKey, readAll, type ObjectStore } from "../../../packages/object-store/src/index.ts";
 import type { FilesCache } from "./github.ts";
 
-export const CLAIM_PREFIX = "overlap-alerts/claims/v1";
+/** Under stacks/aws/session-pipeline.ts OVERLAP_ALERTS_OBJECT_GLOB, the only root the pipeline role may use for these. */
+export const CLAIM_PREFIX = "overlap-alerts/v1/claims";
 
 export function claimKey(key: string): string {
   return `${CLAIM_PREFIX}/${createHash("sha256").update(key).digest("hex")}.json`;
@@ -30,7 +31,7 @@ export function objectStoreClaim(store: ObjectStore): (key: string, record: Reco
   };
 }
 
-export const FILES_PREFIX = "overlap-alerts/closed-files/v1";
+export const FILES_PREFIX = "overlap-alerts/v1/closed-files";
 
 /** Closed pull requests' file lists (repository metadata only), create-only, read on cold start. */
 export function objectStoreFilesCache(store: ObjectStore): FilesCache {

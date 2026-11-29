@@ -29,3 +29,22 @@ describe("overlap alert credentials from the pipeline secret", () => {
     expect(secretEnv({ relaycast_token: 5 }, base)).toEqual({ A: "1" });
   });
 });
+
+describe("overlap alerts object root grants", () => {
+  test("bucket and key grants name only overlap-alerts/v1/*, and only when the setting is present", async () => {
+    const { pipelineBucketStatements, OVERLAP_ALERTS_OBJECT_GLOB } = await import("../session-pipeline.ts");
+    const { transcriptKeyPolicy } = await import("../transcript-store.ts");
+    const { CLAIM_PREFIX, FILES_PREFIX } = await import("../../../src/session-intel/pr-overlap/claim.ts");
+    const root = OVERLAP_ALERTS_OBJECT_GLOB.replace("*", "");
+    expect(CLAIM_PREFIX.startsWith(root) && FILES_PREFIX.startsWith(root)).toBe(true);
+    const base = { bucketArn: "arn:aws:s3:::b", roleArn: "arn:aws:iam::1:role/p" };
+    expect(JSON.stringify(pipelineBucketStatements(base))).not.toContain("overlap-alerts");
+    const on = pipelineBucketStatements({ ...base, overlapAlerts: true }).find((s) => s.Sid === "SessionPipelineOverlapAlertsObjects")!;
+    expect(on.Action).toEqual(["s3:GetObject", "s3:PutObject"]);
+    expect(on.Resource).toEqual(["arn:aws:s3:::b/overlap-alerts/v1/*"]);
+    const k = { accountId: "1", region: "us-east-1", bucketName: "b", writerArn: "w", srvWriterArn: "s", readerArn: "r", pipelineRoleArn: "arn:aws:iam::1:role/p" };
+    expect(JSON.stringify(transcriptKeyPolicy(k))).not.toContain("overlap-alerts");
+    const grant = transcriptKeyPolicy({ ...k, overlapAlerts: true }).Statement.find((s) => s.Sid === "SessionPipelineOverlapAlertsKeysViaS3") as { Condition: { StringLike: Record<string, string> } };
+    expect(grant.Condition.StringLike["kms:EncryptionContext:aws:s3:arn"]).toBe("arn:aws:s3:::b/overlap-alerts/v1/*");
+  });
+});
