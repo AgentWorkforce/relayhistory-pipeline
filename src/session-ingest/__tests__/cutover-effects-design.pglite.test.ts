@@ -19,6 +19,7 @@
  * claim-ci PG17 lane (062340's own PG suite proves the install waits out in-flight recorders).
  */
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
@@ -49,8 +50,14 @@ const code = (p: Promise<unknown>) => p.then(() => "ok", (e: { code?: string }) 
 const snapshot = async (db: Db) => (await one<{ s: string }>(db, "SELECT pg_current_snapshot()::text AS s")).s;
 
 /** install, then (2 ms later, so a FULL start fits between) seal and bind: the hold a direct claim can bind to. */
+/** The enrollment request hash (ledger-s3 orgEnrollmentRequestHash) of each installed hold, by epoch. */
+const REQ = new Map<string, string>();
+const reqSha = (requestId: string) => createHash("sha256").update(`96bulls:org-enrollment-request-v1:${requestId}`).digest("hex");
 async function install(db: Db, org: string) {
-  return (await one<{ e: string }>(db, "SELECT sessions.ingest_org_admission_hold_install($1, gen_random_uuid())::text AS e", [org])).e;
+  const request = randomUUID();
+  const e = (await one<{ e: string }>(db, "SELECT sessions.ingest_org_admission_hold_install($1, $2::uuid)::text AS e", [org, request])).e;
+  REQ.set(e, reqSha(request));
+  return e;
 }
 async function sealBind(db: Db, org: string, e: string) {
   await db.query("SELECT pg_sleep(0.003)");
@@ -59,6 +66,14 @@ async function sealBind(db: Db, org: string, e: string) {
     (SELECT floor(extract(epoch FROM installed_at) * 1000)::bigint + 1 FROM sessions.ingest_org_admission_holds WHERE epoch=$2::uuid),'${SEAL}')`, [org, e]);
 }
 const installBound = async (db: Db, org: string) => { const e = await install(db, org); await sealBind(db, org, e); return e; };
+/** marker attempt, then release bridge_complete with the window's exact erasure count: direct writes may begin. */
+async function bridge(db: Db, org: string, e: string) {
+  await db.query(`SELECT sessions.ingest_org_admission_hold_marker_attempt($1,$2::uuid,'${"c".repeat(64)}')`, [org, e]);
+  const n = (await one<{ n: number }>(db, `SELECT count(*)::int AS n FROM sessions.ingest_org_erasure_history h, sessions.ingest_org_erasure_history_bindings b
+    WHERE b.epoch = $2::uuid AND h.erased_org = $1 AND h.at >= b.fence_at`, [org, e])).n;
+  await db.query("SELECT sessions.ingest_org_admission_hold_release($1,$2::uuid,'bridge_complete',$3,NULL,$4)", [org, e, "e".repeat(64), n]);
+}
+const installBridged = async (db: Db, org: string) => { const e = await installBound(db, org); await bridge(db, org, e); return e; };
 const rollback = (db: Db, org: string, e: string) =>
   db.query("SELECT sessions.ingest_org_admission_hold_release($1,$2::uuid,'verified_rollback',$3,NULL,NULL)", [org, e, "e".repeat(64)]);
 
@@ -80,14 +95,15 @@ const register = (db: Db, seq: number, token: string, predecessor: string | null
   r(db, "SELECT sessions.cutover_attempt_register($1,$2,$3,$4::uuid,$5::uuid) AS r", [ORG, digest, seq, token, predecessor]);
 const verdict = async (db: Db, org: string, keys: string[]) =>
   Object.fromEntries((await db.query<{ chunk_key: string; state: string }>("SELECT chunk_key, state FROM sessions.cutover_effect_verdict($1, $2::text[])", [org, keys])).rows.map((x) => [x.chunk_key, x.state]));
-type Prep = { chunk: string; seq: number; token: string; hold: string; bound: string; applied?: string[]; session?: string; sk?: string; sha?: string; epoch?: number; resets?: number; fence?: string };
-const PREPARE = "SELECT sessions.cutover_direct_prepare($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::uuid,$13,$14,$15,$16::uuid,$17::uuid[],$18::pg_snapshot) AS r";
+type Prep = { chunk: string; seq: number; token: string; hold: string; req?: string; bound: string; applied?: string[]; session?: string; sk?: string; sha?: string; epoch?: number; resets?: number; fence?: string };
+const PREPARE = "SELECT sessions.cutover_direct_prepare($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::uuid,$13,$14,$15,$16::uuid,$17,$18::uuid[],$19::pg_snapshot) AS r";
 const prepareArgs = (o: Prep) => [ORG, o.chunk, DIGEST, o.sha ?? CSHA, S.ws, S.user, S.origin, S.source, o.session ?? S.session, o.sk ?? SK,
-  o.seq, o.token, o.epoch ?? 0, o.resets ?? 0, o.fence ?? FENCE, o.hold, o.applied ?? [], o.bound];
+  o.seq, o.token, o.epoch ?? 0, o.resets ?? 0, o.fence ?? FENCE, o.hold, o.req ?? REQ.get(o.hold) ?? "0".repeat(64), o.applied ?? [], o.bound];
 const prepare = (db: Db, o: Prep) => r(db, PREPARE, prepareArgs(o));
-type Act = { chunk: string; seq: number; token: string; hold: string; eligible?: boolean; sk?: string; sha?: string; epoch?: number; resets?: number; fence?: string };
-const ACTIVATE = "SELECT sessions.cutover_direct_activate($1,$2,$3,$4,$5,$6,$7::uuid,$8,$9,$10,$11::uuid,$12) AS r";
-const activateArgs = (o: Act) => [ORG, o.chunk, DIGEST, o.sha ?? CSHA, o.sk ?? SK, o.seq, o.token, o.epoch ?? 0, o.resets ?? 0, o.fence ?? FENCE, o.hold, o.eligible ?? true];
+type Act = { chunk: string; seq: number; token: string; hold: string; req?: string; eligible?: boolean; sk?: string; sha?: string; epoch?: number; resets?: number; fence?: string };
+const ACTIVATE = "SELECT sessions.cutover_direct_activate($1,$2,$3,$4,$5,$6,$7::uuid,$8,$9,$10,$11::uuid,$12,$13) AS r";
+const activateArgs = (o: Act) => [ORG, o.chunk, DIGEST, o.sha ?? CSHA, o.sk ?? SK, o.seq, o.token, o.epoch ?? 0, o.resets ?? 0, o.fence ?? FENCE, o.hold,
+  o.req ?? REQ.get(o.hold) ?? "0".repeat(64), o.eligible ?? true];
 const activate = (db: Db, o: Act) => r(db, ACTIVATE, activateArgs(o));
 const rowOf = async (db: Db, chunk: string) => (await db.query("SELECT * FROM sessions.cutover_effects WHERE chunk_key = $1", [chunk])).rows;
 
@@ -106,9 +122,10 @@ async function as(db: Db, role: "bulls96_read_api" | "bulls96_session_ingest", s
 
 /**
  * Every real migration, the design, and a hold for each org. `legacy` runs after ORG's install but BEFORE the design
- * (history it writes is pre-062560: unidentified). `bound` false leaves ORG's hold unsealed and unbound.
+ * (history it writes is pre-062560: unidentified). `bound` false leaves ORG's hold unsealed and unbound. `direct`
+ * bridges ORG's hold (released bridge_complete), the state every legitimate direct write is in.
  */
-async function fixture(o: { legacy?: (db: Db) => Promise<unknown>; bound?: boolean } = {}) {
+async function fixture(o: { legacy?: (db: Db) => Promise<unknown>; bound?: boolean; direct?: boolean } = {}) {
   const f = await authorityFixture();
   open.push(f.close);
   const db = f.db as unknown as PGlite;
@@ -123,6 +140,8 @@ async function fixture(o: { legacy?: (db: Db) => Promise<unknown>; bound?: boole
   await db.exec(DESIGN);
   if (o.bound !== false) await sealBind(db, ORG, holds[ORG]!);
   await sealBind(db, OTHER, holds[OTHER]!);
+  // Direct writes happen only after bridge_complete (ledger-s3 enrolledGate): `direct` releases ORG's hold so.
+  if (o.direct) await bridge(db, ORG, holds[ORG]!);
   return { db, hold: holds[ORG]!, holds };
 }
 
@@ -160,7 +179,7 @@ describe("slot 062560 design: roles, NULL inputs and omitted arguments", () => {
   });
 
   test("ingest role: every NULL attempt, token, session key, eligibility, hold, bound or applied set refuses (refused_invalid), nothing written", async () => {
-    const { db, hold } = await fixture();
+    const { db, hold } = await fixture({ direct: true });
     const bound = await snapshot(db);
     const ing = (sql: string, p: unknown[]) => as(db, "bulls96_session_ingest", sql, p).then((x) => (x.ok ? x.rows[0]!.r : x.code));
     // register: NULL seq or token.
@@ -169,38 +188,38 @@ describe("slot 062560 design: roles, NULL inputs and omitted arguments", () => {
     expect(await ing("SELECT sessions.cutover_attempt_register($1,$2,$3,$4::uuid,NULL) AS r", [ORG, DIGEST, 1, T1])).toBe("current");
     // prepare: each required field NULL in turn, and a NULL element in the applied set (the UNKNOWN membership hole).
     const base: Prep = { chunk: "k", seq: 1, token: T1, hold, bound, applied: [] };
-    const idx = { seq: 10, token: 11, sk: 9, hold: 15, applied: 16, bound: 17, epoch: 12, fence: 14, sha: 3 } as const;
+    const idx = { seq: 10, token: 11, sk: 9, hold: 15, req: 16, applied: 17, bound: 18, epoch: 12, fence: 14, sha: 3 } as const;
     for (const [name, i] of Object.entries(idx)) {
       const args = prepareArgs(base);
       args[i] = null as never;
       expect([name, await ing(PREPARE, args)]).toEqual([name, "refused_invalid"]);
     }
     const holed = prepareArgs({ ...base, applied: ["44444444-4444-4444-8444-444444444444"] });
-    (holed[16] as unknown as (string | null)[]).push(null);
+    (holed[17] as unknown as (string | null)[]).push(null);
     expect(await ing(PREPARE, holed)).toBe("refused_invalid");
     expect(await rowOf(db, "k")).toEqual([]);
     expect(await ing(PREPARE, prepareArgs(base))).toBe("prepared");
     // activate: NULL token, session key, eligibility, hold; the row stays pending.
-    for (const i of [6, 4, 11, 10, 5]) {
+    for (const i of [6, 4, 12, 10, 11, 5]) {
       const args = activateArgs({ chunk: "k", seq: 1, token: T1, hold });
       args[i] = null as never;
       expect([i, await ing(ACTIVATE, args)]).toEqual([i, "refused_invalid"]);
     }
     expect(await verdict(db, ORG, ["k"])).toEqual({ k: "pending" });
-    // drain: NULL bound or session key on publish, NULL eligibility on commit.
-    expect(await ing("SELECT sessions.cutover_effect_publish($1,'d1','drain',$2,'w','u','o','s','x',$3,NULL) AS r", [ORG, DIGEST, SK])).toBe("refused_invalid");
-    expect(await ing("SELECT sessions.cutover_effect_publish($1,'d1','drain',$2,'w','u','o','s','x',NULL,$3::pg_snapshot) AS r", [ORG, DIGEST, bound])).toBe("refused_invalid");
-    expect(await ing("SELECT sessions.cutover_effect_publish($1,'d1','drain',$2,'w','u','o','s','x',$3,$4::pg_snapshot) AS r", [ORG, DIGEST, SK, bound])).toBe("visible");
-    expect(await ing("SELECT sessions.cutover_effect_commit($1,'d1',$2,NULL) AS r", [ORG, DIGEST])).toBe("refused_invalid");
-    expect(await verdict(db, ORG, ["d1"])).toEqual({ d1: "pending" });
+    // drain (OTHER: its hold is live, the drain phase): NULL bound or session key on publish, NULL eligibility on commit.
+    expect(await ing("SELECT sessions.cutover_effect_publish($1,'d1','drain',$2,'w','u','o','s','x',$3,NULL) AS r", [OTHER, DIGEST, SK])).toBe("refused_invalid");
+    expect(await ing("SELECT sessions.cutover_effect_publish($1,'d1','drain',$2,'w','u','o','s','x',NULL,$3::pg_snapshot) AS r", [OTHER, DIGEST, bound])).toBe("refused_invalid");
+    expect(await ing("SELECT sessions.cutover_effect_publish($1,'d1','drain',$2,'w','u','o','s','x',$3,$4::pg_snapshot) AS r", [OTHER, DIGEST, SK, bound])).toBe("visible");
+    expect(await ing("SELECT sessions.cutover_effect_commit($1,'d1',$2,NULL) AS r", [OTHER, DIGEST])).toBe("refused_invalid");
+    expect(await verdict(db, OTHER, ["d1"])).toEqual({ d1: "pending" });
     // Omitted arguments resolve no function (42883): the pre-review signatures and a commit without eligibility.
     expect(await as(db, "bulls96_session_ingest", "SELECT sessions.cutover_effect_commit($1,'d1',$2)", [ORG, DIGEST])).toEqual({ ok: false, code: "42883" });
-    expect(await as(db, "bulls96_session_ingest", "SELECT sessions.cutover_direct_activate($1,'k',$2,$3,$4,1,$5::uuid,0,0,$6,true)", [ORG, DIGEST, CSHA, SK, T1, FENCE]))
+    expect(await as(db, "bulls96_session_ingest", "SELECT sessions.cutover_direct_activate($1,'k',$2,$3,$4,1,$5::uuid,0,0,$6,$7::uuid,true)", [ORG, DIGEST, CSHA, SK, T1, FENCE, hold]))
       .toEqual({ ok: false, code: "42883" });
   });
 
   test("defence in depth: the table refuses a NULL id element and a direct row missing claim fields; history refuses an explicit NULL row_id", async () => {
-    const { db, hold } = await fixture();
+    const { db, hold } = await fixture({ direct: true });
     const bound = await snapshot(db);
     await register(db, 1, T1, null);
     await prepare(db, { chunk: "k", seq: 1, token: T1, hold, bound });
@@ -284,7 +303,7 @@ describe("slot 062560 design: drain path", () => {
 
 describe("slot 062560 design: direct path", () => {
   test("a mixed batch where only one group is fenced: commit evidence per effect; the fenced group is never served, across ack loss", async () => {
-    const { db, hold } = await fixture();
+    const { db, hold } = await fixture({ direct: true });
     const bound = await snapshot(db);
     expect(await register(db, 1, T1, null)).toBe("current");
     expect(await prepare(db, { chunk: "g-ok", seq: 1, token: T1, hold, bound })).toBe("prepared");
@@ -304,7 +323,7 @@ describe("slot 062560 design: direct path", () => {
   });
 
   test("CAS attempt order: delayed prepares refuse, a higher attempt supersedes only an unactivated row, never a visible one", async () => {
-    const { db, hold } = await fixture();
+    const { db, hold } = await fixture({ direct: true });
     const bound = await snapshot(db);
     expect(await register(db, 1, T1, null)).toBe("current");
     expect(await prepare(db, { chunk: "k", seq: 1, token: T1, hold, bound })).toBe("prepared");
@@ -321,19 +340,19 @@ describe("slot 062560 design: direct path", () => {
   });
 
   test("immutable attribution: another session, chunk or a drain publish over a bound key refuses; the row is unchanged", async () => {
-    const { db, hold } = await fixture();
+    const { db, hold } = await fixture({ direct: true });
     const bound = await snapshot(db);
     await register(db, 1, T1, null);
     await prepare(db, { chunk: "k", seq: 1, token: T1, hold, bound });
     const before = await rowOf(db, "k");
     expect(await prepare(db, { chunk: "k", seq: 1, token: T1, hold, bound, session: "s-x", sk: "e".repeat(32) })).toBe("refused_conflict");
     expect(await prepare(db, { chunk: "k", seq: 1, token: T1, hold, bound, sha: "f".repeat(64) })).toBe("refused_conflict");
-    expect(await publish(db, { chunk: "k", bound })).toBe("refused_conflict");
+    expect(await publish(db, { chunk: "k", bound })).toBe("refused_released"); // the drain has no live hold after the bridge; never rebinds
     expect(await rowOf(db, "k")).toEqual(before);
   });
 
   test("generation, S3 AHEAD of SQL and S3 BEHIND it: both refuse at prepare and at activation; never visible", async () => {
-    const { db, hold } = await fixture();
+    const { db, hold } = await fixture({ direct: true });
     let bound = await snapshot(db);
     await register(db, 1, T1, null);
     // S3 ahead: the claim carries epoch 1 or resets 1, SQL still 0.
@@ -360,7 +379,7 @@ describe("slot 062560 design: direct path", () => {
 
 describe("slot 062560 design: the replay barrier, bound to the hold, its binding and coverage", () => {
   test("an erase in the window that the fence had not applied refuses, and stays refused; only a new claim proceeds", async () => {
-    const { db, hold } = await fixture();
+    const { db, hold } = await fixture({ direct: true });
     await erase(db);
     const bound = await snapshot(db);
     await register(db, 1, T1, null);
@@ -375,7 +394,7 @@ describe("slot 062560 design: the replay barrier, bound to the hold, its binding
   });
 
   test("set containment: a hole (delayed earlier erase), and two effects in ONE transaction where one is applied (or one twice)", async () => {
-    const { db, hold } = await fixture();
+    const { db, hold } = await fixture({ direct: true });
     await erase(db, "first");
     await db.exec("BEGIN");
     await db.query("INSERT INTO sessions.upload_deletions (org_id, workspace_id, user_id, origin_id, source, session_id) VALUES ($1,$2,$3,$4,$5,'tx-a'), ($1,$2,$3,$4,$5,'tx-b')", [ORG, S.ws, S.user, S.origin, S.source]);
@@ -397,67 +416,111 @@ describe("slot 062560 design: the replay barrier, bound to the hold, its binding
     expect(await claim([all[2]!, all[0]!, all[1]!])).toBe("committed"); // all, any order
   });
 
-  test("RELEASE AND REINSTALL: a claim prepared under the old hold refuses (refused_hold_changed), though a recomputed window would have dropped its unapplied erase", async () => {
-    const { db, hold } = await fixture();
-    await erase(db, "after-h1-fence"); // in H1's window, not applied by the claim's fence
+  test("POST-BRIDGE LIFECYCLE: visible only after bridge_complete; refused while held, after a verified_rollback, and for a stale G after a reinstall", async () => {
+    const { db, hold } = await fixture(); // ORG's hold is LIVE (sealed and bound): the drain's phase
+    const bound = await snapshot(db);
+    await register(db, 1, T1, null);
+    // (b) while held: refused, as ledger-s3's enrolledGate already refuses.
+    expect(await prepare(db, { chunk: "k", seq: 1, token: T1, hold, bound })).toBe("refused_not_bridged");
+    // A wrong enrollment request (another generation's requestSha256) never binds to this hold.
+    await bridge(db, ORG, hold);
+    expect(await prepare(db, { chunk: "k", seq: 1, token: T1, hold, bound, req: "9".repeat(64) })).toBe("refused_hold_changed");
+    // (a) after bridge_complete: the ordinary direct write becomes visible.
+    expect(await prepare(db, { chunk: "k", seq: 1, token: T1, hold, bound })).toBe("prepared");
+    expect(await activate(db, { chunk: "k", seq: 1, token: T1, hold })).toBe("committed");
+    expect(await verdict(db, ORG, ["k"])).toEqual({ k: "visible" });
+    // (d) a NEW hold installed for G+1: the older released epoch is stale, live or bridged.
+    await register(db, 2, T2, T1);
+    expect(await prepare(db, { chunk: "k2", seq: 2, token: T2, hold, bound: await snapshot(db) })).toBe("prepared");
+    const g2 = await installBound(db, ORG);
+    expect(await activate(db, { chunk: "k2", seq: 2, token: T2, hold })).toBe("refused_hold_changed");
+    await bridge(db, ORG, g2);
+    expect(await activate(db, { chunk: "k2", seq: 2, token: T2, hold })).toBe("refused_hold_changed");
+    expect(await verdict(db, ORG, ["k2"])).toEqual({ k2: "pending" });
+    await register(db, 3, T3, T2);
+    expect(await prepare(db, { chunk: "k2", seq: 3, token: T3, hold, bound: await snapshot(db) })).toBe("refused_hold_changed");
+    expect(await prepare(db, { chunk: "k2", seq: 3, token: T3, hold: g2, bound: await snapshot(db) })).toBe("prepared");
+    expect(await activate(db, { chunk: "k2", seq: 3, token: T3, hold: g2 })).toBe("committed");
+    // (c) a verified_rollback: refused.
+    const r = await fixture();
+    await rollback(r.db, ORG, r.hold);
+    await register(r.db, 1, T1, null);
+    expect(await prepare(r.db, { chunk: "k", seq: 1, token: T1, hold: r.hold, bound: await snapshot(r.db) })).toBe("refused_rolled_back");
+  });
+
+  test("A CLAIM PREPARED UNDER G, THEN A REINSTALL: the bound window does not move (a recomputed max(installed_at) would drop its unapplied erase)", async () => {
+    const { db, hold } = await fixture({ direct: true });
+    await erase(db, "post-release"); // after G's fence (and after its release), not applied by the claim's fence
     const bound = await snapshot(db);
     await register(db, 1, T1, null);
     expect(await prepare(db, { chunk: "k", seq: 1, token: T1, hold, bound, applied: [] })).toBe("prepared");
-    await rollback(db, ORG, hold);
-    expect(await activate(db, { chunk: "k", seq: 1, token: T1, hold })).toBe("refused_hold_changed"); // no live hold
-    const h2 = await installBound(db, ORG);
-    // H2's fence is after the erase, so a window recomputed from max(installed_at) would no longer contain it and the
-    // old claim would pass the barrier. The bound window does not move: the old claim stays refused.
+    expect(await activate(db, { chunk: "k", seq: 1, token: T1, hold })).toBe("refused_stale_claim");
+    const g2 = await installBridged(db, ORG); // G+1's fence is after the erase
     expect(await activate(db, { chunk: "k", seq: 1, token: T1, hold })).toBe("refused_hold_changed");
-    expect(await verdict(db, ORG, ["k"])).toEqual({ k: "pending" });
-    // The old hold's evidence cannot be re-presented, and a claim naming the old hold refuses.
+    // A fresh claim against G+1 proceeds: the erase is before G+1's fence, covered by its FULL.
     await register(db, 2, T2, T1);
-    expect(await prepare(db, { chunk: "k", seq: 2, token: T2, hold, bound: await snapshot(db) })).toBe("refused_hold_changed");
-    // A fresh claim against H2 proceeds: the erase is before H2's fence, covered by H2's FULL.
-    expect(await prepare(db, { chunk: "k", seq: 2, token: T2, hold: h2, bound: await snapshot(db) })).toBe("prepared");
-    expect(await activate(db, { chunk: "k", seq: 2, token: T2, hold: h2 })).toBe("committed");
+    expect(await prepare(db, { chunk: "k", seq: 2, token: T2, hold: g2, bound: await snapshot(db) })).toBe("prepared");
+    expect(await activate(db, { chunk: "k", seq: 2, token: T2, hold: g2 })).toBe("committed");
+  });
+
+  test("POST-RELEASE ERASES: coverage continues after the release; an erase before the claim's bound must be applied, one after it revokes", async () => {
+    const { db, hold } = await fixture({ direct: true });
+    expect((await one<{ c: boolean }>(db, `SELECT sessions.ingest_org_erasure_history_covers(fence_at) AND sessions.ingest_org_erasure_history_recording() AS c
+      FROM sessions.ingest_org_erasure_history_bindings WHERE epoch = $1::uuid`, [hold])).c).toBe(true);
+    await erase(db, "after-release");
+    const after = await appliedNow(db);
+    expect(after).toHaveLength(1); // recorded after the release, inside the window
+    const bound = await snapshot(db);
+    await register(db, 1, T1, null);
+    await prepare(db, { chunk: "k", seq: 1, token: T1, hold, bound, applied: [] });
+    expect(await activate(db, { chunk: "k", seq: 1, token: T1, hold })).toBe("refused_stale_claim");
+    await register(db, 2, T2, T1);
+    await prepare(db, { chunk: "k", seq: 2, token: T2, hold, bound, applied: after });
+    await erase(db, "after-bound"); // between prepare and activate (the in-flight ordering is the PG17 suite's)
+    expect(await activate(db, { chunk: "k", seq: 2, token: T2, hold })).toBe("refused_erased");
+    expect(await verdict(db, ORG, ["k"])).toEqual({ k: "revoked" });
   });
 
   test("ERASE ON EACH SIDE OF AN INSTALL: committed before the fence is outside the window (the FULL covers it); after it, inside", async () => {
     const { db, hold } = await fixture();
     await rollback(db, ORG, hold);
     await erase(db, "before-install"); // commits before the install: 062340's install waits out in-flight recorders
-    const h2 = await install(db, ORG);
+    const g2 = await install(db, ORG);
     await erase(db, "after-install");
-    await sealBind(db, ORG, h2);
+    await sealBind(db, ORG, g2);
+    await bridge(db, ORG, g2);
     const ids = await appliedNow(db);
     expect(ids).toHaveLength(2);
     const bound = await snapshot(db);
     await register(db, 1, T1, null);
-    await prepare(db, { chunk: "k", seq: 1, token: T1, hold: h2, bound, applied: [ids[0]!] }); // only the pre-install one
-    expect(await activate(db, { chunk: "k", seq: 1, token: T1, hold: h2 })).toBe("refused_stale_claim");
+    await prepare(db, { chunk: "k", seq: 1, token: T1, hold: g2, bound, applied: [ids[0]!] }); // only the pre-install one
+    expect(await activate(db, { chunk: "k", seq: 1, token: T1, hold: g2 })).toBe("refused_stale_claim");
     await register(db, 2, T2, T1);
-    await prepare(db, { chunk: "k", seq: 2, token: T2, hold: h2, bound, applied: [ids[1]!] }); // only the in-window one
-    expect(await activate(db, { chunk: "k", seq: 2, token: T2, hold: h2 })).toBe("committed");
+    await prepare(db, { chunk: "k", seq: 2, token: T2, hold: g2, bound, applied: [ids[1]!] }); // only the in-window one
+    expect(await activate(db, { chunk: "k", seq: 2, token: T2, hold: g2 })).toBe("committed");
   });
 
-  test("an unsealed/unbound hold refuses prepare (refused_unbound); a coverage restart after prepare refuses activation (refused_uncovered)", async () => {
-    const u = await fixture({ bound: false });
-    await register(u.db, 1, T1, null);
-    expect(await prepare(u.db, { chunk: "k", seq: 1, token: T1, hold: u.hold, bound: await snapshot(u.db) })).toBe("refused_unbound");
-    const { db, hold } = await fixture();
+  test("a coverage restart refuses: at prepare (refused_uncovered), and after prepare at activation", async () => {
+    const { db, hold } = await fixture({ direct: true });
     await register(db, 1, T1, null);
     expect(await prepare(db, { chunk: "k", seq: 1, token: T1, hold, bound: await snapshot(db) })).toBe("prepared");
     // A new coverage period (what a permitted truncate, or a 062340 down and reapply, records).
     await db.query("INSERT INTO sessions.ingest_org_erasure_history_coverage (kind) VALUES ('truncated')");
     expect(await activate(db, { chunk: "k", seq: 1, token: T1, hold })).toBe("refused_uncovered");
+    await register(db, 2, T2, T1);
+    expect(await prepare(db, { chunk: "k", seq: 2, token: T2, hold, bound: await snapshot(db) })).toBe("refused_uncovered");
     expect(await verdict(db, ORG, ["k"])).toEqual({ k: "pending" });
   });
 
   test("fence recreation between claim and activation refuses (refused_fence_recreated)", async () => {
-    const { db, hold } = await fixture();
+    const { db, hold } = await fixture({ direct: true });
     await register(db, 1, T1, null);
     await prepare(db, { chunk: "k", seq: 1, token: T1, hold, bound: await snapshot(db) });
     expect(await activate(db, { chunk: "k", seq: 1, token: T1, hold, fence: "fence-instance-2" })).toBe("refused_fence_recreated");
   });
 
   test("the idempotent activation re-checks revocation: an erase after the claim bound revokes", async () => {
-    const { db, hold } = await fixture();
+    const { db, hold } = await fixture({ direct: true });
     await register(db, 1, T1, null);
     await prepare(db, { chunk: "k", seq: 1, token: T1, hold, bound: await snapshot(db) });
     expect(await activate(db, { chunk: "k", seq: 1, token: T1, hold })).toBe("committed");
@@ -467,24 +530,23 @@ describe("slot 062560 design: the replay barrier, bound to the hold, its binding
   });
 
   test("LEGACY: an unidentified (pre-062560) row in an old hold's window refuses permanently; a fresh hold requalifies the org", async () => {
-    const { db, hold } = await fixture({ legacy: (d) => erase(d, "legacy") });
+    const { db, hold } = await fixture({ legacy: (d) => erase(d, "legacy"), direct: true });
     const legacy = await db.query<{ n: number }>("SELECT count(*)::int AS n FROM sessions.ingest_org_erasure_history WHERE erased_org = $1 AND row_id IS NULL", [ORG]);
     expect(legacy.rows[0]!.n).toBe(1);
     await register(db, 1, T1, null);
     await prepare(db, { chunk: "k", seq: 1, token: T1, hold, bound: await snapshot(db), applied: await appliedNow(db) });
     expect(await activate(db, { chunk: "k", seq: 1, token: T1, hold })).toBe("refused_unidentified");
-    // Requalify (the documented rollout): release the old hold, install a new one after 062560, fresh FULL, seal, bind.
-    await rollback(db, ORG, hold);
-    const h2 = await installBound(db, ORG);
+    // Requalify (the documented rollout): a NEW hold after 062560, fresh FULL, seal, bind, bridge.
+    const g2 = await installBridged(db, ORG);
     await register(db, 2, T2, T1);
-    await prepare(db, { chunk: "k", seq: 2, token: T2, hold: h2, bound: await snapshot(db) });
-    expect(await activate(db, { chunk: "k", seq: 2, token: T2, hold: h2 })).toBe("committed");
+    await prepare(db, { chunk: "k", seq: 2, token: T2, hold: g2, bound: await snapshot(db) });
+    expect(await activate(db, { chunk: "k", seq: 2, token: T2, hold: g2 })).toBe("committed");
   });
 });
 
 describe("slot 062560 design: ids are never reused (restore, fork, rollback and reapply)", () => {
   test("RESTORE and FORK: old S3 evidence never covers a row written after the restore point", async () => {
-    const { db, hold } = await fixture();
+    const { db, hold } = await fixture({ direct: true });
     await erase(db, "e1");
     const pg = db as PGlite;
     const dump = await pg.dumpDataDir();
@@ -516,13 +578,13 @@ describe("slot 062560 design: ids are never reused (restore, fork, rollback and 
     await runMigrations(client, { profile: LOCAL });
     await db.exec(DESIGN);
     const h1 = await installBound(db, ORG);
-    await erase(db, "before-rollback");
-    const oldEvidence = await appliedNow(db);
-    expect(oldEvidence).toHaveLength(1);
     // The down is refused while a hold is live.
     expect(await code(db.exec(DESIGN_DOWN))).toBe("55000");
     await db.exec("ROLLBACK");
-    await rollback(db, ORG, h1);
+    await bridge(db, ORG, h1);
+    await erase(db, "before-rollback"); // a post-release erase the S3 fence applied
+    const oldEvidence = await appliedNow(db);
+    expect(oldEvidence).toHaveLength(1);
     const HISTORY = "upstream:20261105062340_ingest_org_erasure_history.sql";
     const later = (await plan(LOCAL)).filter((s) => s.name.startsWith("upstream:") && s.name > HISTORY).reverse();
     const downOf = (name: string) => read(`supabase/rollbacks/${name.slice("upstream:".length).replace(/\.sql$/, ".down.sql")}`);
@@ -537,7 +599,7 @@ describe("slot 062560 design: ids are never reused (restore, fork, rollback and 
     // The retained row is unidentified again: its old id is gone for good.
     const kept = await db.query<{ n: number }>("SELECT count(*)::int AS n FROM sessions.ingest_org_erasure_history WHERE erased_org = $1 AND row_id IS NULL", [ORG]);
     expect(kept.rows[0]!.n).toBe(1);
-    const h2 = await installBound(db, ORG);
+    const h2 = await installBridged(db, ORG);
     await erase(db, "after-reapply");
     const fresh = await appliedNow(db);
     expect(fresh).toHaveLength(1);

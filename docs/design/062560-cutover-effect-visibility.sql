@@ -23,13 +23,23 @@
 -- Revocation: any 062340 erasure-history row of the org whose xid is not visible in the effect's publish snapshot
 -- (committed after the publish) gives `revoked`. This is org-scoped until scope columns exist (option ii).
 --
--- Hold binding (review 6fbfb004dd91, bee89c85eb5c): every effect records the org's LIVE hold epoch when it is
--- published or prepared. A commit or activation under any other hold (a release then reinstall, or no live hold)
--- refuses (refused_hold_changed). A direct claim additionally names the hold epoch its S3 evidence was applied
--- against, and binds to that epoch's IMMUTABLE 062340 binding (fence_at = the hold's installed_at, with the sealed
--- FULL) and to the 062340 coverage period in force at prepare (coverage_start). The replay window is history at or
--- after the BOUND fence_at, never a value recomputed later (a later install cannot move it). The binding row is
--- written once and 062340's guard keeps it immutable.
+-- Hold binding (review 6fbfb004dd91, bee89c85eb5c, 5f716ebb129f; fence owner 45b0081b5dc1). Two predicates, one per
+-- kind, because the two writers run on opposite sides of the release:
+--   DRAIN  runs BEFORE the release. Its effect records the org's LIVE hold epoch at publish; a commit under any other
+--          hold (a release then reinstall, or no live hold) refuses (refused_hold_changed).
+--   DIRECT runs only AFTER bridge_complete: ledger-s3's enrolledGate refuses every claim and commit of an enrolled org
+--          until the bridge record of its enrollment generation G exists, and that is written after
+--          _release(bridge_complete). A direct claim names the hold epoch and the enrollment request hash
+--          (OrgEnrollmentDoc.requestSha256 of G, sha256("96bulls:org-enrollment-request-v1:" || request_id)) it was
+--          admitted under (cutover_direct_hold). The hold must be that request's, RELEASED with bridge_complete
+--          (a live hold: refused_not_bridged; verified_rollback: refused_rolled_back), the org's LATEST hold (a newer
+--          install for G+1: refused_hold_changed), sealed and bound (062340's binding row is immutable and survives
+--          the release: refused_unbound), with 062340 coverage reaching its fence and the recorders armed
+--          (refused_uncovered). The 062340 recorders do not stop at a release, so coverage continues through the
+--          claim's bound; only a 062340 down or a permitted truncate ends or restarts it, and activation also
+--          requires the coverage period in force at prepare.
+--   The direct replay window is history at or after the BOUND fence_at (never a value recomputed later: a later
+--   install cannot move it) and visible in the claim's bound, so erasures recorded after the release are inside it.
 --
 -- NULL inputs: every entry point refuses a NULL required argument (refused_invalid; the verdict raises 22004), and a
 -- NULL element in an id array. Comparisons that decide a refusal use IS DISTINCT FROM, so an UNKNOWN can never pass a
@@ -97,7 +107,7 @@ CREATE TABLE IF NOT EXISTS sessions.cutover_effects (
   -- The drain's bound export snapshot, or the direct claim's bound: revocation is relative to it.
   published_snapshot pg_snapshot NOT NULL,
   published_at    timestamptz NOT NULL DEFAULT clock_timestamp(),
-  -- The org's live hold when the effect was published or prepared (see "Hold binding" above).
+  -- Drain: the org's live hold at publish. Direct: the bridged hold the claim was admitted under ("Hold binding").
   hold_epoch      uuid        NOT NULL,
   -- Two steps (lander 69395907d8b3): the publish inserts the row PENDING. It is served only once the writer's own
   -- commit (the direct batch's pending-to-committed, or the drain's marker) flips it. A writer that crashes between
@@ -122,13 +132,15 @@ CREATE TABLE IF NOT EXISTS sessions.cutover_effects (
   fence_instance  text,
   applied_row_ids uuid[] CHECK (array_position(applied_row_ids, NULL) IS NULL),
   coverage_start  timestamptz,
+  -- The enrollment request (G's requestSha256) the claim was admitted under: the cross-store binding to the hold.
+  enrollment_request_sha256 text CHECK (enrollment_request_sha256 ~ '^[0-9a-f]{64}$'),
   PRIMARY KEY (effect_org, chunk_key),
   -- A commit always records eligibility, and only a commit does.
   CHECK ((committed_at IS NULL) = (eligible IS NULL)),
   -- A drain row carries no claim fields; a direct row carries every one of them.
   CHECK (CASE kind
-           WHEN 'drain' THEN num_nonnulls(attempt_token, attempt_seq, chunk_sha, claim_epoch, claim_resets, fence_instance, applied_row_ids, coverage_start) = 0
-           ELSE num_nulls(attempt_token, attempt_seq, chunk_sha, claim_epoch, claim_resets, fence_instance, applied_row_ids, coverage_start) = 0
+           WHEN 'drain' THEN num_nonnulls(attempt_token, attempt_seq, chunk_sha, claim_epoch, claim_resets, fence_instance, applied_row_ids, coverage_start, enrollment_request_sha256) = 0
+           ELSE num_nulls(attempt_token, attempt_seq, chunk_sha, claim_epoch, claim_resets, fence_instance, applied_row_ids, coverage_start, enrollment_request_sha256) = 0
          END)
 );
 ALTER TABLE sessions.cutover_effects ENABLE ROW LEVEL SECURITY;
@@ -140,6 +152,32 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
   SELECT h.epoch FROM sessions.ingest_org_admission_holds h WHERE h.held_org = p_org AND h.state <> 'released'
 $$;
 REVOKE ALL ON FUNCTION sessions.cutover_live_hold(text) FROM PUBLIC;
+
+-- The DIRECT hold predicate ("Hold binding" above): 'ok', or the refusal. Read under the org key EXCLUSIVE.
+CREATE OR REPLACE FUNCTION sessions.cutover_direct_hold(p_org text, p_hold_epoch uuid, p_request_sha256 text) RETURNS text
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE h sessions.ingest_org_admission_holds%ROWTYPE; b sessions.ingest_org_erasure_history_bindings%ROWTYPE;
+BEGIN
+  IF num_nulls(p_org, p_hold_epoch, p_request_sha256) > 0 THEN RETURN 'refused_invalid'; END IF;
+  SELECT * INTO h FROM sessions.ingest_org_admission_holds x WHERE x.epoch = p_hold_epoch AND x.held_org = p_org;
+  IF NOT FOUND THEN RETURN 'refused_hold_changed'; END IF;
+  -- The cross-store binding: the S3 claim's enrollment generation names THIS hold's install request.
+  IF encode(sha256(convert_to('96bulls:org-enrollment-request-v1:' || h.request_id::text, 'UTF8')), 'hex') IS DISTINCT FROM p_request_sha256 THEN
+    RETURN 'refused_hold_changed';
+  END IF;
+  IF EXISTS (SELECT 1 FROM sessions.ingest_org_admission_holds n WHERE n.held_org = p_org AND n.epoch <> h.epoch AND n.installed_at >= h.installed_at) THEN
+    RETURN 'refused_hold_changed'; -- a newer install (G+1): the claim's generation is stale
+  END IF;
+  IF h.state IS DISTINCT FROM 'released' THEN RETURN 'refused_not_bridged'; END IF;
+  IF h.release_reason IS DISTINCT FROM 'bridge_complete' THEN RETURN 'refused_rolled_back'; END IF;
+  SELECT * INTO b FROM sessions.ingest_org_erasure_history_bindings x WHERE x.epoch = h.epoch AND x.bound_org = p_org;
+  IF NOT FOUND THEN RETURN 'refused_unbound'; END IF;
+  IF NOT sessions.ingest_org_erasure_history_covers(b.fence_at) OR NOT sessions.ingest_org_erasure_history_recording() THEN
+    RETURN 'refused_uncovered';
+  END IF;
+  RETURN 'ok';
+END $$;
+REVOKE ALL ON FUNCTION sessions.cutover_direct_hold(text, uuid, text) FROM PUBLIC;
 
 -- Register a direct claim attempt: CAS from `p_predecessor` (NULL for the first) to (`p_seq`, `p_token`). It answers
 -- current, refused_stale (a successor exists, or the predecessor does not match), refused_conflict (the same seq
@@ -320,11 +358,8 @@ REVOKE ALL ON FUNCTION sessions.cutover_effect_verdict(text, text[]) FROM PUBLIC
 -- Prepare one (batch, group) effect of a direct claim, after the chunk write and before the S3 commit. The row is
 -- PREPARED: never served. Requires, in order:
 --   refused_invalid      every argument non-NULL, and no NULL element in p_applied_row_ids;
---   refused_released     a live hold for the org;
---   refused_hold_changed the live hold is the one the claim's S3 evidence was applied against (p_hold_epoch);
---   refused_unbound      that hold has its 062340 binding (sealed, the FULL bound: the coverage proof for history
---                        before its fence);
---   refused_uncovered    062340's coverage reaches the bound fence and its recorders are intact;
+--   the DIRECT hold predicate (cutover_direct_hold): refused_hold_changed, refused_not_bridged, refused_rolled_back,
+--                        refused_unbound or refused_uncovered;
 --   refused_stale        the batch's CURRENT attempt (CAS order, cutover_batch_attempts);
 --   refused_erased       no erasure committed after the claim's bound;
 --   refused_generation   the claim's generation (S3 side) equals SQL's current one, in BOTH directions;
@@ -337,32 +372,27 @@ CREATE OR REPLACE FUNCTION sessions.cutover_direct_prepare(
   p_org text, p_chunk_key text, p_batch_digest text, p_chunk_sha text,
   p_workspace text, p_user text, p_origin text, p_source text, p_session text, p_session_key text,
   p_attempt_seq bigint, p_attempt_token uuid, p_claim_epoch bigint, p_claim_resets bigint,
-  p_fence_instance text, p_hold_epoch uuid, p_applied_row_ids uuid[], p_bound pg_snapshot)
+  p_fence_instance text, p_hold_epoch uuid, p_request_sha256 text, p_applied_row_ids uuid[], p_bound pg_snapshot)
 RETURNS text LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
   att sessions.cutover_batch_attempts%ROWTYPE;
   cur sessions.cutover_effects%ROWTYPE;
-  b sessions.ingest_org_erasure_history_bindings%ROWTYPE;
-  v_hold uuid;
+  v_ans text;
   v_cov timestamptz;
   g record;
 BEGIN
   IF num_nulls(p_org, p_chunk_key, p_batch_digest, p_chunk_sha, p_workspace, p_user, p_origin, p_source, p_session, p_session_key,
-               p_attempt_seq, p_attempt_token, p_claim_epoch, p_claim_resets, p_fence_instance, p_hold_epoch, p_applied_row_ids, p_bound) > 0
+               p_attempt_seq, p_attempt_token, p_claim_epoch, p_claim_resets, p_fence_instance, p_hold_epoch, p_request_sha256,
+               p_applied_row_ids, p_bound) > 0
      OR array_position(p_applied_row_ids, NULL) IS NOT NULL THEN
     RETURN 'refused_invalid';
   END IF;
   IF current_setting('transaction_isolation') <> 'read committed' THEN RAISE EXCEPTION USING ERRCODE = '40001'; END IF;
   PERFORM pg_advisory_xact_lock(sessions.ingest_org_admission_hold_key(p_org));
-  v_hold := sessions.cutover_live_hold(p_org);
-  IF v_hold IS NULL THEN RETURN 'refused_released'; END IF;
-  IF v_hold IS DISTINCT FROM p_hold_epoch THEN RETURN 'refused_hold_changed'; END IF;
-  SELECT * INTO b FROM sessions.ingest_org_erasure_history_bindings x WHERE x.epoch = v_hold AND x.bound_org = p_org;
-  IF NOT FOUND THEN RETURN 'refused_unbound'; END IF;
+  v_ans := sessions.cutover_direct_hold(p_org, p_hold_epoch, p_request_sha256);
+  IF v_ans IS DISTINCT FROM 'ok' THEN RETURN v_ans; END IF;
   v_cov := sessions.ingest_org_erasure_history_coverage_start();
-  IF v_cov IS NULL OR NOT sessions.ingest_org_erasure_history_covers(b.fence_at) OR NOT sessions.ingest_org_erasure_history_recording() THEN
-    RETURN 'refused_uncovered';
-  END IF;
+  IF v_cov IS NULL THEN RETURN 'refused_uncovered'; END IF;
   SELECT * INTO att FROM sessions.cutover_batch_attempts a WHERE a.effect_org = p_org AND a.batch_digest = p_batch_digest;
   IF NOT FOUND OR (att.attempt_seq, att.attempt_token) IS DISTINCT FROM (p_attempt_seq, p_attempt_token) THEN RETURN 'refused_stale'; END IF;
   IF EXISTS (SELECT 1 FROM sessions.ingest_org_erasure_history h WHERE h.erased_org = p_org AND NOT pg_visible_in_snapshot(h.xid, p_bound)) THEN
@@ -379,8 +409,8 @@ BEGIN
     IF cur.committed_at IS NOT NULL THEN RETURN 'refused_already_visible'; END IF;
     IF (cur.attempt_seq, cur.attempt_token) IS NOT DISTINCT FROM (p_attempt_seq, p_attempt_token) THEN
       -- The same attempt again: replay-safe only with the identical attestation.
-      IF (cur.claim_epoch, cur.claim_resets, cur.fence_instance, cur.hold_epoch, cur.applied_row_ids, cur.published_snapshot::text)
-         IS DISTINCT FROM (p_claim_epoch, p_claim_resets, p_fence_instance, p_hold_epoch, p_applied_row_ids, p_bound::text) THEN
+      IF (cur.claim_epoch, cur.claim_resets, cur.fence_instance, cur.hold_epoch, cur.enrollment_request_sha256, cur.applied_row_ids, cur.published_snapshot::text)
+         IS DISTINCT FROM (p_claim_epoch, p_claim_resets, p_fence_instance, p_hold_epoch, p_request_sha256, p_applied_row_ids, p_bound::text) THEN
         RETURN 'refused_conflict';
       END IF;
       RETURN 'prepared';
@@ -389,19 +419,20 @@ BEGIN
     -- A higher current attempt supersedes the unactivated row: its claim's attestation replaces the old one.
     UPDATE sessions.cutover_effects SET attempt_seq = p_attempt_seq, attempt_token = p_attempt_token, claim_epoch = p_claim_epoch,
       claim_resets = p_claim_resets, fence_instance = p_fence_instance, applied_row_ids = p_applied_row_ids,
-      published_snapshot = p_bound, gen_epoch = g.epoch, gen_resets = g.resets, hold_epoch = v_hold, coverage_start = v_cov
+      published_snapshot = p_bound, gen_epoch = g.epoch, gen_resets = g.resets, hold_epoch = p_hold_epoch, coverage_start = v_cov,
+      enrollment_request_sha256 = p_request_sha256
       WHERE effect_org = p_org AND chunk_key = p_chunk_key;
     RETURN 'prepared';
   END IF;
   INSERT INTO sessions.cutover_effects (effect_org, chunk_key, kind, effect_digest, workspace_id, user_id, origin_id, source,
       session_id, session_key, gen_epoch, gen_resets, published_snapshot, hold_epoch, attempt_token, attempt_seq, chunk_sha,
-      claim_epoch, claim_resets, fence_instance, applied_row_ids, coverage_start)
+      claim_epoch, claim_resets, fence_instance, applied_row_ids, coverage_start, enrollment_request_sha256)
     VALUES (p_org, p_chunk_key, 'direct', p_batch_digest, p_workspace, p_user, p_origin, p_source, p_session, p_session_key,
-      g.epoch, g.resets, p_bound, v_hold, p_attempt_token, p_attempt_seq, p_chunk_sha,
-      p_claim_epoch, p_claim_resets, p_fence_instance, p_applied_row_ids, v_cov);
+      g.epoch, g.resets, p_bound, p_hold_epoch, p_attempt_token, p_attempt_seq, p_chunk_sha,
+      p_claim_epoch, p_claim_resets, p_fence_instance, p_applied_row_ids, v_cov, p_request_sha256);
   RETURN 'prepared';
 END $$;
-REVOKE ALL ON FUNCTION sessions.cutover_direct_prepare(text, text, text, text, text, text, text, text, text, text, bigint, uuid, bigint, bigint, text, uuid, uuid[], pg_snapshot) FROM PUBLIC;
+REVOKE ALL ON FUNCTION sessions.cutover_direct_prepare(text, text, text, text, text, text, text, text, text, text, bigint, uuid, bigint, bigint, text, uuid, text, uuid[], pg_snapshot) FROM PUBLIC;
 
 -- Activate a prepared direct effect, after the S3 commit, from the RE-READ committed batch record (the writer's
 -- commit-bound evidence). The attestation must name exactly this group's chunk, batch digest, session, claim
@@ -414,9 +445,10 @@ REVOKE ALL ON FUNCTION sessions.cutover_direct_prepare(text, text, text, text, t
 --                                contradicting the recorded one;
 --   refused_stale                not the batch's current attempt;
 --   refused_fence_recreated      the S3 fence instance differs from the one the claim read;
---   refused_hold_changed         the org's live hold is not the one the claim was prepared under (release, reinstall);
---   refused_uncovered            the hold's binding is gone, or 062340's coverage period is not the one in force at
---                                prepare (a truncate or a down and reapply since), or no longer reaches the fence;
+--   the DIRECT hold predicate    re-checked on the recorded hold and request (cutover_direct_hold): a newer install,
+--                                a not-yet-bridged or rolled-back hold refuse;
+--   refused_uncovered            062340's coverage period is not the one in force at prepare (a truncate or a down
+--                                and reapply since), or no longer reaches the fence;
 --   refused_unidentified         a history row in the window has no row_id (written before the forward column);
 --   refused_stale_claim          REPLAY BARRIER: a history row in the window is not in the claim's applied set (a later
 --                                receipt cannot qualify the stale claim, only a new claim can);
@@ -424,16 +456,17 @@ REVOKE ALL ON FUNCTION sessions.cutover_direct_prepare(text, text, text, text, t
 CREATE OR REPLACE FUNCTION sessions.cutover_direct_activate(
   p_org text, p_chunk_key text, p_batch_digest text, p_chunk_sha text, p_session_key text,
   p_attempt_seq bigint, p_attempt_token uuid, p_claim_epoch bigint, p_claim_resets bigint,
-  p_fence_instance text, p_hold_epoch uuid, p_eligible boolean)
+  p_fence_instance text, p_hold_epoch uuid, p_request_sha256 text, p_eligible boolean)
 RETURNS text LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
   att sessions.cutover_batch_attempts%ROWTYPE;
   cur sessions.cutover_effects%ROWTYPE;
   b sessions.ingest_org_erasure_history_bindings%ROWTYPE;
+  v_ans text;
   g record;
 BEGIN
   IF num_nulls(p_org, p_chunk_key, p_batch_digest, p_chunk_sha, p_session_key, p_attempt_seq, p_attempt_token,
-               p_claim_epoch, p_claim_resets, p_fence_instance, p_hold_epoch, p_eligible) > 0 THEN
+               p_claim_epoch, p_claim_resets, p_fence_instance, p_hold_epoch, p_request_sha256, p_eligible) > 0 THEN
     RETURN 'refused_invalid';
   END IF;
   IF current_setting('transaction_isolation') <> 'read committed' THEN RAISE EXCEPTION USING ERRCODE = '40001'; END IF;
@@ -446,16 +479,16 @@ BEGIN
      OR (cur.attempt_seq, cur.attempt_token) IS DISTINCT FROM (p_attempt_seq, p_attempt_token) THEN
     RETURN 'refused_stale';
   END IF;
-  IF (cur.chunk_sha, cur.session_key, cur.claim_epoch, cur.claim_resets, cur.hold_epoch)
-     IS DISTINCT FROM (p_chunk_sha, p_session_key, p_claim_epoch, p_claim_resets, p_hold_epoch) THEN
+  IF (cur.chunk_sha, cur.session_key, cur.claim_epoch, cur.claim_resets, cur.hold_epoch, cur.enrollment_request_sha256)
+     IS DISTINCT FROM (p_chunk_sha, p_session_key, p_claim_epoch, p_claim_resets, p_hold_epoch, p_request_sha256) THEN
     RETURN 'refused_conflict';
   END IF;
   IF cur.fence_instance IS DISTINCT FROM p_fence_instance THEN RETURN 'refused_fence_recreated'; END IF;
-  IF sessions.cutover_live_hold(p_org) IS DISTINCT FROM cur.hold_epoch THEN RETURN 'refused_hold_changed'; END IF;
+  v_ans := sessions.cutover_direct_hold(p_org, cur.hold_epoch, cur.enrollment_request_sha256);
+  IF v_ans IS DISTINCT FROM 'ok' THEN RETURN v_ans; END IF;
   -- The SAME immutable binding and coverage period as at prepare: the window cannot move.
   SELECT * INTO b FROM sessions.ingest_org_erasure_history_bindings x WHERE x.epoch = cur.hold_epoch AND x.bound_org = p_org;
-  IF NOT FOUND OR sessions.ingest_org_erasure_history_coverage_start() IS DISTINCT FROM cur.coverage_start
-     OR NOT sessions.ingest_org_erasure_history_covers(b.fence_at) OR NOT sessions.ingest_org_erasure_history_recording() THEN
+  IF NOT FOUND OR sessions.ingest_org_erasure_history_coverage_start() IS DISTINCT FROM cur.coverage_start THEN
     RETURN 'refused_uncovered';
   END IF;
   -- REPLAY BARRIER, per erasure effect (lander 9e7fe0bed903 / 70ed13b38592): every history row of the org at or after
@@ -484,7 +517,7 @@ BEGIN
   UPDATE sessions.cutover_effects SET committed_at = clock_timestamp(), eligible = p_eligible WHERE effect_org = p_org AND chunk_key = p_chunk_key;
   RETURN CASE WHEN p_eligible THEN 'committed' ELSE 'ineligible' END;
 END $$;
-REVOKE ALL ON FUNCTION sessions.cutover_direct_activate(text, text, text, text, text, bigint, uuid, bigint, bigint, text, uuid, boolean) FROM PUBLIC;
+REVOKE ALL ON FUNCTION sessions.cutover_direct_activate(text, text, text, text, text, bigint, uuid, bigint, bigint, text, uuid, text, boolean) FROM PUBLIC;
 
 -- PROPOSED GRANTS (for Pipeline's review; not applied anywhere). The publisher role needs runtime identity evidence
 -- (which deployed process connects as it) before any grant lands (lander 6fbfb004dd91).
@@ -492,12 +525,16 @@ GRANT EXECUTE ON FUNCTION sessions.cutover_effect_verdict(text, text[]) TO bulls
 GRANT EXECUTE ON FUNCTION sessions.cutover_effect_publish(text, text, text, text, text, text, text, text, text, text, pg_snapshot, uuid) TO bulls96_session_ingest;
 GRANT EXECUTE ON FUNCTION sessions.cutover_effect_commit(text, text, text, boolean, uuid) TO bulls96_session_ingest;
 GRANT EXECUTE ON FUNCTION sessions.cutover_attempt_register(text, text, bigint, uuid, uuid) TO bulls96_session_ingest;
-GRANT EXECUTE ON FUNCTION sessions.cutover_direct_prepare(text, text, text, text, text, text, text, text, text, text, bigint, uuid, bigint, bigint, text, uuid, uuid[], pg_snapshot) TO bulls96_session_ingest;
-GRANT EXECUTE ON FUNCTION sessions.cutover_direct_activate(text, text, text, text, text, bigint, uuid, bigint, bigint, text, uuid, boolean) TO bulls96_session_ingest;
+GRANT EXECUTE ON FUNCTION sessions.cutover_direct_prepare(text, text, text, text, text, text, text, text, text, text, bigint, uuid, bigint, bigint, text, uuid, text, uuid[], pg_snapshot) TO bulls96_session_ingest;
+GRANT EXECUTE ON FUNCTION sessions.cutover_direct_activate(text, text, text, text, text, bigint, uuid, bigint, bigint, text, uuid, text, boolean) TO bulls96_session_ingest;
 -- Role-verify changes to propose with the landing (Pipeline owns them): bulls96_read_api gains EXECUTE on
 -- cutover_effect_verdict ONLY. No runtime role gets a privilege on sessions.cutover_effects, cutover_batch_attempts,
--- cutover_effect_generation, cutover_live_hold, or the history's row_id (no sequence exists to grant). The
--- function-boundary inventory classifies the eight functions (SECURITY DEFINER, search_path pinned).
+-- cutover_effect_generation, cutover_live_hold, cutover_direct_hold, or the history's row_id (no sequence exists to
+-- grant). The function-boundary inventory classifies the nine functions (SECURITY DEFINER, search_path pinned).
+--
+-- AVAILABILITY (fence owner 45b0081b5dc1, for the lander to accept explicitly): after the cutover, EVERY direct write
+-- of an enrolled org depends on this SQL authority (attempt_register, prepare, activate) on the ingest path, within
+-- the consumer's 3 s budget. SQL unavailable means the write is refused or retried, never admitted unverified.
 --
 -- ROLLOUT (062340 owner review bee89c85eb5c, item 4): a hold installed BEFORE this slot whose window holds any
 -- unidentified (pre-062560) history row can never certify a direct claim (refused_unidentified, permanent: those rows

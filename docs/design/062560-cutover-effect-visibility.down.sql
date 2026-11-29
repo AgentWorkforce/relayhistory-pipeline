@@ -20,13 +20,14 @@ DO $down_guard$ BEGIN
     RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'cutover effect visibility: a hold is not released; nothing changed';
   END IF;
 END $down_guard$;
-DROP FUNCTION IF EXISTS sessions.cutover_direct_activate(text, text, text, text, text, bigint, uuid, bigint, bigint, text, uuid, boolean);
-DROP FUNCTION IF EXISTS sessions.cutover_direct_prepare(text, text, text, text, text, text, text, text, text, text, bigint, uuid, bigint, bigint, text, uuid, uuid[], pg_snapshot);
+DROP FUNCTION IF EXISTS sessions.cutover_direct_activate(text, text, text, text, text, bigint, uuid, bigint, bigint, text, uuid, text, boolean);
+DROP FUNCTION IF EXISTS sessions.cutover_direct_prepare(text, text, text, text, text, text, text, text, text, text, bigint, uuid, bigint, bigint, text, uuid, text, uuid[], pg_snapshot);
 DROP FUNCTION IF EXISTS sessions.cutover_effect_verdict(text, text[]);
 DROP FUNCTION IF EXISTS sessions.cutover_effect_commit(text, text, text, boolean, uuid);
 DROP FUNCTION IF EXISTS sessions.cutover_effect_publish(text, text, text, text, text, text, text, text, text, text, pg_snapshot, uuid);
 DROP FUNCTION IF EXISTS sessions.cutover_effect_generation(text, text, text, text, text, text);
 DROP FUNCTION IF EXISTS sessions.cutover_attempt_register(text, text, bigint, uuid, uuid);
+DROP FUNCTION IF EXISTS sessions.cutover_direct_hold(text, uuid, text);
 DROP FUNCTION IF EXISTS sessions.cutover_live_hold(text);
 DROP TABLE IF EXISTS sessions.cutover_effects;
 DROP TABLE IF EXISTS sessions.cutover_batch_attempts;
