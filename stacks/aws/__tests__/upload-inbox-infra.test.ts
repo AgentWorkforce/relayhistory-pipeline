@@ -1,6 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bucketNotificationConfiguration, sessionPipelineNames } from "../session-pipeline.ts";
 import {
@@ -130,7 +132,22 @@ describe("flag off renders the stack byte-identical", () => {
   // Mock every provider the stage can request, render each scenario with the flag absent, explicitly
   // false, and absent with a control-role input present, and compare the full serialized output
   // (every declared resource's props, in declaration order, plus the stage's return value).
-  const script = `import { mock } from 'bun:test'; import * as E from 'effect/Effect';
+  // Keep the complete render matrix out of the child stdout pipe.
+  function readRenderMatrix(script: string): Record<string, unknown> {
+    const dir = mkdtempSync(join(tmpdir(), "upload-inbox-render-"));
+    const output = join(dir, "renders.json");
+    try {
+      const child = spawnSync(process.execPath, ["--eval", script], {
+        encoding: "utf8", env: { PATH: process.env.PATH, RENDER_OUTPUT: output }, timeout: 120_000,
+      });
+      if (child.error) throw child.error;
+      if (child.status !== 0) throw new Error(child.stderr || `render child exited with ${child.signal ?? child.status}`);
+      return JSON.parse(readFileSync(output, "utf8"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  const script = `import { writeFileSync } from 'node:fs'; import { mock } from 'bun:test'; import * as E from 'effect/Effect';
     const acct='${accountId}', region='${region}'; const seen=[];
     const out=(name,p)=>({userName:p.userName,userArn:'arn:aws:iam::'+acct+':user/96bulls/'+p.userName,roleName:p.roleName,roleArn:'arn:aws:iam::'+acct+':role'+(p.path??'/')+(p.roleName??(p.functionName?name+'-role':name)),keyArn:'arn:aws:kms:'+region+':'+acct+':key/synthetic-'+name,keyId:'synthetic-'+name,bucketName:p.bucketName,trailName:p.trailName,functionName:p.functionName??name,functionArn:'arn:aws:lambda:'+region+':'+acct+':function:'+(p.functionName??name),queueArn:'arn:aws:sqs:'+region+':'+acct+':'+(p.queueName??name),ruleArn:'arn:aws:events:'+region+':'+acct+':rule/'+name,secretArn:'arn:aws:secretsmanager:'+region+':'+acct+':secret:'+name,uuid:'uuid-'+name,functionUrl:'https://synthetic.invalid/'});
     const f=(type)=>(name,props)=>{seen.push({type,name,props});return E.succeed(out(name,props??{}))};
@@ -162,10 +179,8 @@ describe("flag off renders the stack byte-identical", () => {
       if(store.sessionPipeline) res[k].onIssuerOnly=await render({...base,historyUploadDirectInfra:true,transcriptStore:{...store,uploadInboxSse:'aws:kms',uploadAdmission:ua,uploadPresignIssuer:true}});
     }
     res.maxConcurrency20=await render({...base,transcriptStore:{bufferedGcRoleArn:gc,sessionPipeline:{searchIndex:true,maxConcurrency:20}}});
-    console.log(JSON.stringify(res));`;
-  const result = spawnSync(process.execPath, ["--eval", script], { encoding: "utf8", env: { PATH: process.env.PATH }, timeout: 120_000 });
-  if (result.status !== 0) throw new Error(result.stderr);
-  const parsed = JSON.parse(result.stdout) as Record<string, unknown>;
+    writeFileSync(process.env.RENDER_OUTPUT, JSON.stringify(res));`;
+  const parsed = readRenderMatrix(script);
   const maxConcurrency20 = parsed.maxConcurrency20 as string;
   delete parsed.maxConcurrency20;
   const renders = parsed as Record<string, { absent: string; explicitFalse: string; controlOnly: string; sseOnly: string; admissionOnly: string; issuerOnly: string; on?: string; onIssuer?: string; onIssuerOnly?: string }>;
@@ -315,11 +330,9 @@ describe("flag off renders the stack byte-identical", () => {
           res[k].bridgeOn=await render({...base,historyUploadDirectInfra:true,transcriptStore:{...up,inboxBridgeUserArn:bridge,rearmSweeperRoleArn:rearm}});
         }
       }
-      console.log(JSON.stringify(res));`);
-    const r = spawnSync(process.execPath, ["--eval", rearmScript], { encoding: "utf8", env: { PATH: process.env.PATH }, timeout: 120_000, maxBuffer: 64 * 1024 * 1024 });
-    if (r.status !== 0) throw new Error(r.stderr);
+      writeFileSync(process.env.RENDER_OUTPUT, JSON.stringify(res));`);
     type Pair = { off: string; on: string };
-    const rr = JSON.parse(r.stdout) as Record<string, Pair & { undef: string; inboxOff?: string; inboxOn?: string; bridgeOff?: string; bridgeOn?: string }>;
+    const rr = readRenderMatrix(rearmScript) as Record<string, Pair & { undef: string; inboxOff?: string; inboxOn?: string; bridgeOff?: string; bridgeOn?: string }>;
     const pairs = Object.entries(rr).flatMap(([k, v]) => [
       [k, { off: v.off, on: v.on }],
       ...(v.inboxOff ? [[`${k} inbox`, { off: v.inboxOff, on: v.inboxOn! }], [`${k} inbox+bridge`, { off: v.bridgeOff!, on: v.bridgeOn! }]] : []),
