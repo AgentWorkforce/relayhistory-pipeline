@@ -711,7 +711,8 @@ export function backlogOpsToolArgs(d: BacklogOpsDispatch, t: BacklogOpsTarget, s
   if (tool === "hold") {
     // hold-dry (read only) and the held executes (scripts/backlog-hold.ts); the approved orgs and the FULL on stdin.
     const step = d.mode === "hold-dry" ? "dry" : d.mode === "hold-install-execute" ? "install" : d.mode === "hold-seal-execute" ? "seal" : "rollback";
-    return { script: "scripts/backlog-hold.ts", args: [step, "--sha", d.sha, ...(d.dryRun ? ["--dry-run", d.dryRun] : []), ...scope.orgs!.flatMap((o) => ["--org", o]), ...waveOrgArg(d)], needsDb: true };
+    // The dry and the install also take the store for the accepted-stage pre-flight (read only; the export's bucket).
+    return { script: "scripts/backlog-hold.ts", args: [step, ...(step === "dry" || step === "install" ? ["--bucket", t.bucket, "--region", t.region] : []), "--sha", d.sha, ...(d.dryRun ? ["--dry-run", d.dryRun] : []), ...scope.orgs!.flatMap((o) => ["--org", o]), ...waveOrgArg(d)], needsDb: true };
   }
   if (tool === "marker") {
     // marker-dry: readiness and the wave id; marker-execute (held): the markers under the 062320 hold (scripts/backlog-marker.ts).

@@ -170,16 +170,9 @@ export interface HoldOrgResult {
   refused: string | null;
 }
 export type HoldStep = "dry" | "install" | "seal" | "rollback";
-/**
- * The library's pre-flight result, exactly as accepted-stage-export.ts holdPreflight returns it (the contract agreed
- * with its owner, sessions-buffered-drain-materialization, 17:2xZ). A STRUCTURAL copy until the library commit lands:
- * then it becomes `import type { HoldPreflightResult } from "./accepted-stage-export.ts"`, unchanged.
- */
-export type HoldPreflightCode = "preflight_erase_refusal" | "preflight_erase_history_uncovered" | "preflight_evidence_unavailable";
-export type HoldPreflightResult =
-  | { ok: true; counts: { acknowledged: number; drained: number; undrained: number } }
-  | { ok: false; code: HoldPreflightCode; counts: { acknowledged: number; drained: number; undrained: number } | null };
-export const HOLD_PREFLIGHT_CODES: readonly HoldPreflightCode[] = ["preflight_erase_refusal", "preflight_erase_history_uncovered", "preflight_evidence_unavailable"];
+/** The accepted-stage pre-flight's contract is the library's own (design section 5c; owner sessions-buffered-drain-materialization). */
+import { HOLD_PREFLIGHT_CODES, type HoldPreflightCode, type HoldPreflightResult } from "./accepted-stage-export.ts";
+export { HOLD_PREFLIGHT_CODES, type HoldPreflightCode, type HoldPreflightResult };
 
 export interface HoldRunDeps {
   step: HoldStep;
@@ -392,7 +385,7 @@ export const HOLD_SUMMARY_SCHEMA: ReceiptSchema = { obj: {
   } }, max: 64 },
 } };
 export const HOLD_TOOL_REFUSALS = ["usage", "orgs", "hold_execute_held", "stdin_too_large", "stdin_invalid", "db_url_required", "hold_input",
-  "wave_orgs_empty", "wave_orgs_oversized", "wave_org_invalid", "wave_org_duplicate", "wave_concurrency_invalid", "internal_error"] as const;
+  "wave_orgs_empty", "wave_orgs_oversized", "wave_org_invalid", "wave_org_duplicate", "wave_concurrency_invalid", "aws_credentials_required", "internal_error"] as const;
 
 /** The summary a hold receipt may carry: exact, the scope's org hashes each once, counts derived, step = the mode's. */
 export function holdReceiptSummary(summary: unknown, ctx: { step: HoldStep; orgs: readonly string[] | null;
