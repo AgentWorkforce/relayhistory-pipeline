@@ -101,9 +101,9 @@ async function writeSession(store: ReturnType<typeof createFsStore>, org: string
 /** A drain effect for the session's chunk, published and committed under the org's live hold. */
 async function drainEffect(db: Db, s: Sess) {
   const sk = createHash("sha256").update(s.sessionId).digest("hex").slice(0, 32);
-  expect(await r(db, "SELECT sessions.cutover_effect_publish($1,$2,'drain',$3,'ws_1','user_1','origin','claude',$4,$5,$6::pg_snapshot,NULL) AS r",
+  expect(await r(db, "SELECT sessions.cutover_effect_publish($1,$2,'drain',$3,'ws_1','user_1','origin','claude',$4,$5,$6::pg_snapshot,1,NULL) AS r",
     [s.org, s.chunk, "d".repeat(64), s.layoutId, sk, await snapshot(db)])).toBe("visible"); // the publish answer (pending until commit)
-  expect(await r(db, "SELECT sessions.cutover_effect_commit($1,$2,$3,true,NULL) AS r", [s.org, s.chunk, "d".repeat(64)])).toBe("committed");
+  expect(await r(db, "SELECT sessions.cutover_effect_commit($1,$2,$3,true,1,NULL) AS r", [s.org, s.chunk, "d".repeat(64)])).toBe("committed");
 }
 const adopt = (db: Db, s: Sess, hold: string, fence: string | null = null) =>
   r(db, "SELECT sessions.cutover_effect_adopt($1,$2,$3::uuid,$4,$5) AS r", [s.org, s.chunk, hold, REQ.get(hold)!, fence]);
@@ -117,6 +117,7 @@ async function fixture() {
     await db.query("INSERT INTO sessions.__96bulls_migrations(name) VALUES($1) ON CONFLICT DO NOTHING", [slot]);
   const g = await install(db, ORG), gOther = await install(db, OTHER);
   await db.exec(DESIGN);
+  for (const org of [ORG, OTHER]) await db.query("SELECT sessions.cutover_drain_lease_register($1, 1)", [org]);
   await sealBind(db, ORG, g);
   await sealBind(db, OTHER, gOther);
   const dir = await mkdtemp(join(process.env.TMPDIR ?? join(ROOT, ".agent-scratch"), "w2-c3-"));

@@ -48,7 +48,7 @@ async function database(): Promise<ScratchDatabase> {
   await migrateAsOwner(db.ownerUrl);
   const o = new pg.Client({ connectionString: db.ownerUrl });
   await o.connect();
-  try { await o.query(DESIGN); } finally { await o.end(); }
+  try { await o.query(DESIGN); await o.query("SELECT sessions.cutover_drain_lease_register($1, 1)", [ORG]); } finally { await o.end(); }
   return db;
 }
 async function pair(db: ScratchDatabase): Promise<Pair> {
@@ -85,8 +85,8 @@ const erase = (session: string) => (c: Conn) => c.query(
   "INSERT INTO sessions.upload_deletions(org_id,workspace_id,user_id,origin_id,source,session_id) VALUES($1,$2,$3,$4,$5,$6)", [ORG, S.ws, S.user, S.origin, S.source, session]);
 const asIngest = (c: Conn) => c.query("SET LOCAL ROLE bulls96_session_ingest");
 const snapshot = async (o: Q) => (await o.query("SELECT pg_current_snapshot()::text AS s")).rows[0].s as string;
-const publishSql = "SELECT sessions.cutover_effect_publish($1,$2,'drain',$3,$4,$5,$6,$7,$8,$9,$10::pg_snapshot) AS r";
-const publishArgs = (chunk: string, bound: string) => [ORG, chunk, DIGEST, S.ws, S.user, S.origin, S.source, S.session, SK, bound];
+const publishSql = "SELECT sessions.cutover_effect_publish($1,$2,'drain',$3,$4,$5,$6,$7,$8,$9,$10::pg_snapshot,$11::bigint) AS r";
+const publishArgs = (chunk: string, bound: string, lease = 1) => [ORG, chunk, DIGEST, S.ws, S.user, S.origin, S.source, S.session, SK, bound, lease];
 const prepareSql = "SELECT sessions.cutover_direct_prepare($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::uuid,0,0,$13,$14::uuid,$15,$16::uuid[],$17::pg_snapshot) AS r";
 const prepareArgs = (chunk: string, seq: number, token: string, h: { epoch: string; req: string }, bound: string, applied: string[] = []) =>
   [ORG, chunk, DIGEST, CSHA, S.ws, S.user, S.origin, S.source, S.session, SK, seq, token, FENCE, h.epoch, h.req, applied, bound];
@@ -149,7 +149,7 @@ describe.skipIf(!url)("062560 design two-connection orderings (real PostgreSQL)"
     expect(answer({ ok: true, value: r.held })).toBe("visible");
     expect(r.waited.ok).toBe(true);
     expect(await verdict(o, "k1")).toBe("revoked");
-    expect((await o.query("SELECT sessions.cutover_effect_commit($1,'k1',$2,true) AS r", [ORG, DIGEST])).rows[0].r).toBe("refused_erased");
+    expect((await o.query("SELECT sessions.cutover_effect_commit($1,'k1',$2,true,1) AS r", [ORG, DIGEST])).rows[0].r).toBe("refused_erased");
   });
 
   test("3. erase first: an in-flight post-release erasure blocks the direct activation, which then refuses", async () => {
@@ -233,7 +233,7 @@ describe.skipIf(!url)("062560 design two-connection orderings (real PostgreSQL)"
       const o = await owner(db);
       await installBound(o);
       expect((await o.query(publishSql, publishArgs("k1", await snapshot(o)))).rows[0].r).toBe("visible");
-      expect((await o.query("SELECT sessions.cutover_effect_commit($1,'k1',$2,true) AS r", [ORG, DIGEST])).rows[0].r).toBe("committed");
+      expect((await o.query("SELECT sessions.cutover_effect_commit($1,'k1',$2,true,1) AS r", [ORG, DIGEST])).rows[0].r).toBe("committed");
       const p = await pair(db);
       await p.a.query("BEGIN");
       await p.a.query("LOCK TABLE sessions.cutover_erasure_scopes IN SHARE MODE"); // held throughout

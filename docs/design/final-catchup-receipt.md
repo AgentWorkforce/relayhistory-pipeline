@@ -1,113 +1,271 @@
-# The final catch-up receipt (the evidence `_marker_attempt` binds): design for review
+# The final catch-up receipt (the evidence `_marker_attempt` binds): design for review, revision 2
 
-Design only. No placement, no tool run, no marker attempt. It answers lander ref 2df9c74bd27a: how one receipt
-binds the org and epoch, accounts for accepted stages and reader-visible effects before the release, and handles an
-outstanding drain PUT across a lease expiry, through the marker and the bridge record. Where evidence cannot
-establish a guarantee, the stated condition is a REFUSAL.
+Design only. No placement, no tool run, no marker attempt. It answers lander ref 2df9c74bd27a: how one receipt binds
+the org and epoch, accounts for accepted stages and reader-visible effects before the release, and handles an
+outstanding PUT across a lease expiry, through the marker and the bridge record. Where evidence cannot establish a
+guarantee, the stated condition is a REFUSAL, and the receipt does not claim the guarantee.
 
-## Ownership
+Revision 2 folds in these reviews:
+- the lander: e2bf67b01af3, 6d994aa1e3d3, b86e8725b2dc;
+- the 062340/062320 owner: 2dc47658d4ef, F1 to F6;
+- the fence owner: 4136fbb64f6d, majors 1 and 2 and minors 3 to 5;
+- the reader owner: 529eadf05cff, R1;
+- the tool owner: fb18fa9e03bd.
+
+## Ownership (confirmed)
 
 | part | owner | reviewer |
 |---|---|---|
-| The contract as a whole (accountable design owner) | sessions-buffered-drain-materialization (W2 owner: buffered-drain.ts, org-bridge-gate.ts, 062560) | layered-sessions-pipeline |
-| SQL phase and receipt (062320 `_seal`, `_marker_attempt`, `_release`; 062340 bindings) | 062320/062340 author | sessions-authority-evidence |
-| The drain portion (lease, stages, publish and settlement, PUT deadline) | sessions-buffered-drain-materialization | sessions-s3-admission-fence (lease and enrolledGate semantics) |
-| The reader portion (reader-visible effects, routes without the W2 gate) | sessions-partial-canonical | sessions-buffered-drain-materialization |
-| The marker tool that builds and checks the receipt (installer, marker attempt, release) | sessions-wave-tooling | sessions-buffered-drain-materialization, sessions-authority-evidence |
+| The contract as a whole (accountable design owner) | sessions-buffered-drain-materialization | layered-sessions-pipeline |
+| SQL phase and receipt (062320, 062340) | its author | sessions-authority-evidence (accepted the reviewer row) |
+| The drain portion (lease and token fencing, stages, publish and settlement, late writes) | sessions-buffered-drain-materialization | sessions-s3-admission-fence |
+| The reader portion | sessions-partial-canonical | sessions-buffered-drain-materialization |
+| The marker tool's implementation (receipt, installer, attempt, release) | sessions-wave-tooling (confirmed) | sessions-buffered-drain-materialization, sessions-authority-evidence |
 
-**Unowned decision:** who owns a hard deadline on canonical PUTs in the object-store client (`packages/object-store`)
-(§4). Until someone owns it, the receipt REFUSES.
+**Unowned decisions** (each is a refusal until someone owns and settles it):
+- **U1.** Evidence that the object store evaluates conditional writes (`If-Match` / `If-None-Match`) atomically at
+  commit (§4.3).
+- **U2.** Whether entries that SQL publication wrote while the org was held are ever served to W2 readers (§3.4).
+- **U3.** A store-enforced completion bound, or a store-side fence, for *physical* quiescence (§4.1). Not needed for
+  safety under token fencing, and so not claimed.
+- **U4.** Slot B, so that release-before-publish (R then P) does not reopen SQL admission (§1.4).
 
 ## 1. Binding
 
-The receipt is canonical JSON (sorted keys, no whitespace). Its sha256 is `p_evidence` of
-`_marker_attempt(org, epoch, sha)`. Its fields:
+### 1.1 The receipt
+
+The receipt is canonical JSON (sorted keys, no whitespace). Its sha256 is `p_evidence` of `_marker_attempt`. Its
+fields:
 
 ```
 { v: 1, kind: "org-final-catchup-v1",
-  org, epoch,                         // the live hold; _marker_attempt re-checks org and epoch itself
-  requestSha256, generation,          // the enrollment G (OrgEnrollmentDoc), whose hash names the hold's request_id
-  sealedEvidence,                     // the seal event's evidence_sha256 (the bound FULL), read back from SQL
-  fenceAt, fullRun,                   // 062340 binding of this epoch (immutable)
-  lease: { holder, token, acquiredAtMs, ttlMs, quiescedAtMs },   // §4
-  listing: { prefix, listedAtMs, stages: <count>, stagesSha256 },  // §2
-  effects: { committed, settledRefused, pending: 0, effectsSha256 }, // §3
-  drainSummary: { drained, settled, pre_reset, unmarked: 0, failed: 0 } }
+  org, epoch, requestSha256, generation,       // the live hold; the enrollment G
+  sealedEvidence,                              // the epoch's 'sealed' event evidence_sha256, READ from SQL
+  binding: { fenceAt, fullRun, fullStartedMs, fullEvidenceSha256 },   // READ from the 062340 bindings row (F3)
+  lease: { holder, token, registeredAtMs },    // the drain lease, registered in SQL (§4.2)
+  inventory: { stages, stagesSha256, unacknowledged, unacknowledgedSha256 },   // §2
+  effects: { committed, settledRefused, pending: 0, effectsSha256 },          // §3
+  drainSummary: { drained, settled, pre_reset, unmarked: 0, failed: 0 },
+  coverage: { consumers: [...], readers: [...] } }                            // §5
 ```
 
-**The tool's checks before the attempt.** Each failure REFUSES, and nothing is attempted:
-- `requestSha256` equals `sha256("96bulls:org-enrollment-request-v1:" || hold.request_id)`, with the same formula as
-  062560's `cutover_latest_hold`.
+### 1.2 The tool's checks before the attempt
+
+Each failure REFUSES:
 - The hold is `sealed`.
-- `sealedEvidence` equals the stored seal event.
-- The binding row exists for the epoch.
+- `requestSha256` names the hold's `request_id`, using the 062560 formula.
+- `sealedEvidence` is the stored sealed event.
+- The binding row exists (epoch PK, `bound_org` = org), and its `full_evidence_sha256` equals `sealedEvidence` (F3).
+  `fenceAt`, `fullRun` and `fullStartedMs` are taken from that row, never from the tool's own inputs.
 
-**At the bridge record**, completeOrgBridge records the receipt sha and refuses unless the receipt names the same org,
-epoch and G. That binds the marker, the release and the bridge record to one receipt.
+### 1.3 Idempotency (F2)
 
-## 2. Accepted stages: complete and terminal
+`_seal` and `_marker_attempt` return early when the hold is already in the target state, WITHOUT comparing
+`p_evidence`, and the event keeps the FIRST sha.
+- After every attempt, retries included, the tool reads back the epoch's `marker_attempted` event `evidence_sha256`,
+  and refuses unless it equals this receipt's sha.
+- A retry reuses the ORIGINAL receipt bytes.
+- completeOrgBridge and the terminal receipt bind the EVENT's sha, never an in-memory one.
 
-- **Completeness rests on the seal.** Per 062320, SQL admits buffered publication while the hold is `held` and refuses
-  it once `sealed`. The listing must start after `sealed_at`, under the tool's exclusive drain lease (§4). At that
-  point no new accepted stage can appear for the org.
-  - **Refusal:** `listedAtMs <= sealed_at`, or the org is still accepting (any stage newer than `sealed_at`).
-- **Every listed stage is terminal.** Each must carry a valid marker of `drained`, `settled` or `pre_reset`
-  (buffered-drain.ts). `stagesSha256` is computed over the sorted list of (stage key, marker state, marker sha).
-  - **Refusal:** any unmarked stage, any `marker_invalid`, or any outcome in the failed set (`publish_failed`,
-    `rearm_failed`, `marker_failed`, `hold_failed`, `lock_lost` and the others) in the final drain run.
-- **Record-level proof, not aggregate.** For an org drained with `--rematerialize` semantics, verifyDrainMaterialization
-  is run over the listing.
-  - **Refusal:** any failure kind (missing, mismatch, undrained, no_verdict, and the others).
+### 1.4 Release and bridge (F6)
 
-## 3. Reader-visible effects before the release (062560)
+- `_release(bridge_complete)` takes its own evidence. The terminal receipt embeds the `marker_attempted` event's sha
+  and the erasure count read under the org key. The tool refuses on any mismatch.
+- The order is R (release) before P (marker publication).
+- R then P reopens SQL until slot B lands (U4). Until then the tool REFUSES, or the terminal receipt records an
+  operator-closed HTTP admission as evidence. Which of the two is the lander's call.
 
-- **Committed or settled.** Every (stage, session) effect of the listed stages has an SQL answer, read with
-  `cutover_effect_verdict(org, requestSha256, keys)`. Each is either `visible` (committed), or the stage is `settled`
-  and that session was re-armed (its re-arm object exists).
-- **Nothing pending.** `pending` must be 0: no effect is published but uncommitted.
-  - **Refusal:** any `pending` effect, or any `absent` effect of a `drained` stage. Every key comes from the writer's
-    own chunk keys in the marker and manifests. `effectsSha256` is computed over the sorted (chunk key, state) pairs.
-  - A design-only helper is proposed for 062560: `cutover_effects_pending(org, epoch)`, an owner-only count. SQL
-    cannot refuse `_marker_attempt` itself, because 062320's bytes are frozen. So this is the tool's precondition,
-    re-checked under the org key at the attempt.
-- **Routes without the W2 gate.** Bytes on storage are served only through W2-gated routes for an enrolled org:
-  option (c) excludes search and derived reads, and C1/C3 gate canonical reads.
-  - **Refusal (reader portion, sessions-partial-canonical):** any route that reads an enrolled org's canonical bytes
-    without the W2 verdict, unless it is in the exclusion list.
+### 1.5 What changes for the tool (sessions-wave-tooling fb18fa9e03bd)
 
-## 4. An outstanding PUT across a lease expiry, through the marker and the bridge
+- **The evidence changes.** Today the evidence is the sha of the final catch-up backfill receipt. It becomes the sha
+  of this receipt. That changes:
+  - the evidence itself;
+  - the marker-publication identity (derived from the event);
+  - the adoption check;
+  - marker-dry's wave-id inputs.
 
-**The facts, today:**
-- The drain's lease is TTL-based. Its holder treats it as dead `TTL/3` before expiry and re-checks before every put
-  (buffered-drain.ts:834).
-- The store enforces no fencing token.
-- Canonical PUTs carry no abort signal or deadline, so a PUT issued just before the dead point has no upper bound on
-  when it lands.
+  This is a deliberate, reviewed change in marker-publication.ts and backlog-ops, not a drop-in.
+- **One invocation.** Separately dispatched drain-execute and marker-execute runs cannot hold one lease across their
+  gap. The intended shape is ONE new combined execute:
+  1. final drain;
+  2. inventory;
+  3. effects check;
+  4. the marker transaction (§3.3);
+  5. release;
+  6. completeOrgBridge with the held lease (§4.4).
 
-**What the tool does:**
-1. **Takes the exclusive drain lease.** It uses `acquireExclusiveLock`, with the export lock as peer, and HOLDS this
-   ONE lease through the final drain, the listing, the effects check and the marker attempt. It then hands the same
-   lease to completeOrgBridge for the release and the bridge record. completeOrgBridge gains an option to accept a
-   held lease (org-bridge-gate.ts, mine), so no other drain can start in between.
-2. **Quiesces.** After acquiring, it waits `Q` before listing. Then every PUT a previous holder issued has either landed
-   or failed: issued at most at `previous expiry - TTL/3`, bounded by the deadline `D`.
-   - This needs a hard PUT deadline `D < TTL/3` on the drain's canonical writes (an AbortSignal per PUT), with
-     `Q >= D`. `quiescedAtMs` records the wait.
-   - **Refusal: no enforced `D` means no receipt.** This is the unowned decision above.
-3. **Afterwards, the final drain** processes whatever landed: a replay is a no-op, and the publish is idempotent.
-   Bytes that landed but whose stage was never marked are drained or settled, so §2 holds.
+  It has its own mode, bindings, confirmation, receipt schema and review. It is not a lease handed across runs.
 
-**After the bridge**, a stale PUT can only come from a holder whose lease is gone. Once the deadline is enforced, no
-such PUT exists past `Q`. Without the deadline, the residual is bytes an enrolled org's W2 readers never serve (no
-committed effect, and a publish after the release is `refused_released`). Routes without the gate are excluded by §3.
+## 2. Accepted stages: the inventory comes from SQL, cross-checked with S3 (F1; lander e2bf67b01af3)
 
-**What this cannot establish:** that a PUT from an unknown, non-drain writer (not holding the drain lease) is absent.
-That is outside this contract: the direct path is fenced by ledger-s3's enrolledGate and 062560's direct predicate.
+- **Acceptance closes at `_install`, not at the seal.** Buffered admission (claim, prepare_buffer_stage,
+  commit_buffered, the origin wrappers) is refused RH042 from install. The seal closes only SQL publication.
+- **The seal does not wait for object writes already issued.** So the inventory is NOT an S3 listing. It is SQL's own
+  record of acknowledgement: the accepted-stage export (one create-only `.accepted.json` sidecar per stage SQL
+  acknowledged, naming its exact bytes, plus the org's completion object), produced after `sealed_at`.
+  - A stage's ACK follows its PUT. A consent refusal "after the PUT, before the ACK" leaves it unacknowledged. So every
+    acknowledged stage's object was durable before its ACK.
+- **Cross-checked with S3, every staged object for the org is one of two things:**
+  - (a) **Acknowledged.** It is in the inventory. Its object is present, with the sidecar's sha. It is terminal:
+    `drained`, `settled` or `pre_reset`, with `verifyDrainMaterialization` passing record by record.
+  - (b) **Unacknowledged.** No sidecar. For example, a claim prepared before install and refused at commit. The drain
+    never writes it (`stage_unacknowledged`). It is listed as a terminal EXCLUDED disposition in `unacknowledged` and
+    `unacknowledgedSha256`, never as a reason to wait forever.
+  - A staged object that lands after the inventory is unacknowledged by construction, because SQL refuses its ACK from
+    install. So it is never drained and never served.
+- **Refusals:**
+  - any stage acknowledged in SQL after `installed_at` (impossible via SQL, so it means a bypass);
+  - an inventory produced at or before `sealed_at`;
+  - an acknowledged stage whose object is missing or has a different sha;
+  - any acknowledged stage that is unmarked or failed in the final run;
+  - any verifyDrainMaterialization failure.
 
-## 5. Checkpoints
+## 3. Reader-visible effects before the release
 
-- **First review artifact:** this file, at the commit that carries it, on review/w2-integrated.
-- **Reviews requested:** sessions-authority-evidence (§1, and §3's SQL helper), sessions-s3-admission-fence (§4),
-  sessions-partial-canonical (§3 routes), sessions-wave-tooling (the tool as a whole).
-- **Next UTC checkpoint:** 2026-11-29T18:00Z. Review findings are folded in, the owner of `D` is named or the item
-  stays a refusal, and code is not started until the lander assigns the tool and the completeOrgBridge lease handoff.
+### 3.1 Effects
+
+- Every effect of the acknowledged stages is either:
+  - `visible` (committed), from `cutover_effect_verdict(org, requestSha256, keys)` with the writer's own chunk keys;
+  - or its stage is `settled` and that session was re-armed (the re-arm object exists).
+- `pending` is 0. No `absent` effect of a `drained` stage. `effectsSha256` is computed over the sorted
+  (chunk key, state) pairs.
+
+### 3.2 Routes
+
+- **R1, blocking, sessions-partial-canonical:** the read Worker dispatches `/v1/canonical/*` (analyses included)
+  BEFORE createReadApi (packages/session-read-worker/src/index.ts handle(), lines 567-568). So an enrolled org's
+  canonical bytes are served there without the W2 gate. History uses that endpoint.
+  - The receipt REFUSES until R1 is fixed and proven on the real `handle()` entry. The fix: attest the workspace, use
+    the verified token's org, and refuse an enrolled org with 409, or 503 on lookup failure, before any object read.
+- **The other reader gates**, each a refusal until it is met:
+  - every verdict passes THIS request's requestSha256;
+  - issued cursors bind (generation, requestSha256);
+  - the exclusion is verified in the RUNNING revisions of all three read entries before any enrollment;
+  - the Worker's access to the `.enrolled` marker is verified (infra).
+  - Static branch evidence is insufficient for a production receipt.
+
+### 3.3 The marker transaction (F5)
+
+These run in ONE READ COMMITTED transaction, with `lock_timeout` set:
+1. `ingest_org_admission_hold_lifecycle(org)`, which takes the org key EXCLUSIVE (re-entrant with `_marker_attempt`);
+2. `cutover_effects_pending(org, epoch) = 0`, a new owner-only 062560 helper, revoked from runtime roles as 062320's
+   lifecycle functions are;
+3. `_marker_attempt`;
+4. COMMIT.
+
+The marker PUT follows the commit. The window briefly blocks erasure writers, because 062340's recorders take the key
+SHARED. That is acceptable, and stated.
+
+### 3.4 Entries SQL publication wrote while held (F4; U2)
+
+SQL publication is a writer for the org until the seal (a 5-minute build lease, no deadline, no drain lease). It
+writes NO 062560 effect rows. Under W2, C1/C3 require a `visible` verdict for every chunk key of a scope, so those
+entries are **UNSERVED** to an enrolled org's readers. That is safe, but the backlog published that way is invisible
+until something publishes effects for it.
+- Their late PUTs are therefore not a W2 safety issue: §4.3's conditional-write rule protects the winner's manifests
+  from any writer.
+- Serving them needs a decision (U2): a "baseline" effect kind written by the export or adoption path, or excluding
+  SQL publication for enrolled orgs from install onward. The decision is sessions-partial-canonical's and the
+  lander's.
+
+## 4. Outstanding PUTs: reader-visible completion vs physical quiescence (lander e2bf67b01af3, 6d994aa1e3d3)
+
+### 4.1 Physical quiescence is NOT claimed (U3)
+
+- The drain writes with standing credentials. A client deadline or abort stops the client waiting, not the store: an
+  admitted request can still commit after the client gives up (fanout-proof bc830bae F1 to F4).
+- No store-enforced completion bound `D_max` that covers admitted requests, their retries and any multipart completion
+  is established for this path, and no store-side write fence exists. So the receipt does not claim that no old PUT
+  can land.
+- The TTL/3 dead point is a liveness heuristic on the holder's own clock, never a safety argument (fence owner,
+  minor 4).
+- A per-PUT AbortSignal (and the marker's own PUT and read-back, wave-tooling d5 L2) is hygiene only.
+
+### 4.2 Reader-visible completion is fenced in SQL (fence owner major 1; implemented in the 062560 design)
+
+- **Token registration.** `cutover_drain_leases` holds the org's current drain lease token: the acquireDrainLock
+  token, which is monotonic, previous + 1. It is registered by CAS: `cutover_drain_lease_register(org, token)`
+  answers `current` or `refused_stale`.
+- **Publish and commit require it.** `cutover_effect_publish` and `cutover_effect_commit` (kind drain) REQUIRE the
+  current token, and refuse `refused_lease_stale` under the org key.
+- **What a superseded holder can and cannot do.** It can land bytes. It can never publish or commit an effect, so
+  nothing it writes becomes reader-visible.
+- **After the bridge** there are two independent refusals: `refused_released`, and `refused_lease_stale` (minor 5).
+- **The stale holder's obligation**, a code change in buffered-drain.ts, mine:
+  - On `refused_lease_stale`, or a lost lease, it STOPS.
+  - It writes no marker, re-arms nothing and deletes nothing.
+  - Even a spurious re-arm could not delete a winner's bytes: the re-arm sweeper erases only when the user's fence
+    deletes that session, and records a non-erased session as `superseded` (rearm-sweeper.ts step 3).
+- **Proven in PGlite.** cutover-effects-design "DRAIN LEASE FENCING":
+  - an old holder's pending effect is refused at commit and at new publishes;
+  - the winner's identical rebinding commits under the new token;
+  - registration never goes back;
+  - NULL is refused.
+
+### 4.3 A late old PUT cannot harm the winning effect (lander 6d994aa1e3d3)
+
+This is the case of an old holder's PUT outstanding at takeover and landing AFTER the winner commits a visible effect.
+
+- **Chunks.** Keys are content-addressed (location, seq, start offset, sha) and written create-only (`ifNoneMatch`,
+  packages/pipeline raw-chunks.ts:1023, engine-raw-chunks.ts:121).
+  - A late PUT cannot replace an existing object.
+  - A late PUT to a new key leaves an orphan that no manifest references.
+  - Readers verify every chunk's sha against its manifest entry, which binds the content.
+- **Manifests.** CAS: `ifMatch` on the version the writer read, or `ifNoneMatch` (writer.ts:402-405).
+  - **Late PUT lands AFTER the winner's manifest:** its condition names an older version, so it fails.
+  - **Late PUT lands BEFORE the winner's manifest:** the winner's CAS fails and it re-reads. Its batch-digest dedupe
+    then returns the chunk key the old holder wrote. The winner publishes exactly that key, and its materialization
+    read-back verifies the bytes. The effect binds what is served.
+  - **Precondition (U1):** the store evaluates the condition atomically at commit (linearizable conditional writes).
+    The conformance suite (packages/object-store/src/conformance.ts) covers only SEQUENTIAL conditional semantics,
+    not atomicity against a concurrent or late commit. That atomicity is evidenced for NO backend yet: for S3 it must
+    come from the store's documented conditional-write semantics plus a concurrency test. **No evidence means
+    REFUSE.**
+- **Stage markers.** Create-only (buffered-drain.ts:1806).
+  - **The winner's marker lands first:** a late old marker fails.
+  - **The old marker lands first:** this happens only if the old holder had already published and committed under its
+    then-valid token, before its lease went. The winner then finds the stage terminal.
+  - **REQUIRED code change:** a predecessor's marker for the same stage sha must be treated as terminal-adopted, not
+    `marker_foreign`, so the winner does not take the re-arm path. That re-arm path is non-destructive anyway, as
+    stated in §4.2.
+- **Orphan cleanup.** No GC of chunk objects exists today. Any future orphan GC may delete only objects that no
+  manifest version references AND that no effect row names, under the drain lease. Stated as a requirement.
+
+**Proof required (not yet built; it needs the code changes above).** Use a parked-PUT proxy store on the fs store,
+through C3:
+- **(A)** The old holder's chunk, manifest and marker PUTs are all outstanding at takeover and land AFTER the winner
+  commits a visible effect. Each is refused, or is an unreferenced orphan, and C3 serves the winner's exact content.
+- **(B)** The old manifest lands BEFORE the winner's write. The winner dedupes, publishes the old chunk key, and C3
+  serves verified content.
+- **(C)** The old marker lands first. The winner adopts it, with no re-arm and no delete.
+- **(D)** A stale holder that receives `refused_lease_stale` stops, with no marker, re-arm or delete.
+
+Parking only between the PUT and the publish exercises just the SQL check, which is why these four are all required.
+
+### 4.4 The lease handoff, with no re-acquire (fence owner minor 3)
+
+- completeOrgBridge gains an option to ACCEPT the held lease. It never releases and re-takes it.
+- At the bridge-record PUT it verifies that the lease is alive AND that its token is the registered current one in
+  `cutover_drain_leases`. Otherwise it refuses, and never silently re-acquires.
+- The bridge record binds the token and the marker event's sha.
+
+## 5. Deployment coverage (fence owner major 2; reader gates)
+
+- **S3 consumers.** The direct path is fenced by ledger-s3's enrolledGate only where `orgBridge: "required"` is set.
+  - The hosted upload Lambda always sets it.
+  - Self-host and ingest-edge set it only with `INGEST_ORG_BRIDGE=required`. The default is off.
+  - The receipt carries deployment evidence that EVERY running S3 consumer revision serving the org runs with
+    orgBridge required, verified BEFORE enrollment. **Otherwise REFUSE.**
+- **Read entries.** The same applies to the three read entries' exclusion and gating (§3.2).
+
+## 6. Checkpoints
+
+- **This revision:** review/w2-integrated, at the commit that carries it.
+  - It carries the 062560 token fencing (design SQL plus a PGlite test).
+  - The drain code changes in §4.2 and §4.3 are listed but NOT built. They wait on assignment.
+- **Next UTC checkpoint:** 2026-11-29T18:00Z.
+- **Open at the checkpoint:**
+  - U1 to U4 (owners);
+  - R1 (sessions-partial-canonical);
+  - the combined-execute assignment (sessions-wave-tooling);
+  - the drain changes and proofs (A) to (D) (mine, on assignment).

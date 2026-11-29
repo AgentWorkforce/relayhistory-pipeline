@@ -232,6 +232,35 @@ BEGIN
 END $$;
 REVOKE ALL ON FUNCTION sessions.cutover_attempt_register(text, text, bigint, uuid, uuid) FROM PUBLIC;
 
+-- DRAIN LEASE FENCING (fence owner 4136fbb64f6d; lander 6d994aa1e3d3): the S3 drain lease's monotonic fencing token
+-- (buffered-drain.ts acquireDrainLock: previous + 1), registered here by CAS when a holder takes the lease. The drain's
+-- publish and commit require the CURRENT token (refused_lease_stale otherwise), under the org key. A stale holder
+-- (its lease expired or taken over) may still land object bytes, but it can never make them reader-visible: no effect
+-- row of its is ever published or committed. It must then STOP (no marker, no re-arm: a re-arm would send the eraser
+-- to the winner's bytes of the same session).
+CREATE TABLE IF NOT EXISTS sessions.cutover_drain_leases (
+  effect_org    text        PRIMARY KEY,
+  token         bigint      NOT NULL CHECK (token >= 1),
+  registered_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+ALTER TABLE sessions.cutover_drain_leases ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE sessions.cutover_drain_leases FROM PUBLIC;
+-- Register `p_token` as the org's current drain lease: current (it is newer, or the same), refused_stale (an older
+-- token: its holder was superseded), refused_invalid. Monotonic: the token never goes back.
+CREATE OR REPLACE FUNCTION sessions.cutover_drain_lease_register(p_org text, p_token bigint) RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE cur bigint;
+BEGIN
+  IF p_org IS NULL OR p_token IS NULL OR p_token < 1 THEN RETURN 'refused_invalid'; END IF;
+  PERFORM pg_advisory_xact_lock(sessions.ingest_org_admission_hold_key(p_org));
+  SELECT l.token INTO cur FROM sessions.cutover_drain_leases l WHERE l.effect_org = p_org FOR UPDATE;
+  IF NOT FOUND THEN INSERT INTO sessions.cutover_drain_leases (effect_org, token) VALUES (p_org, p_token); RETURN 'current'; END IF;
+  IF p_token < cur THEN RETURN 'refused_stale'; END IF;
+  IF p_token > cur THEN UPDATE sessions.cutover_drain_leases SET token = p_token, registered_at = clock_timestamp() WHERE effect_org = p_org; END IF;
+  RETURN 'current';
+END $$;
+REVOKE ALL ON FUNCTION sessions.cutover_drain_lease_register(text, bigint) FROM PUBLIC;
+
 -- SQL's current generation of one session (the source the publish records and the verdict re-reads).
 CREATE OR REPLACE FUNCTION sessions.cutover_effect_generation(
   p_org text, p_workspace text, p_user text, p_origin text, p_source text, p_session text,
@@ -248,6 +277,7 @@ REVOKE ALL ON FUNCTION sessions.cutover_effect_generation(text, text, text, text
 -- The DRAIN's EXCLUSIVE-key publish. Answers, in this order:
 --   refused_invalid     a NULL required argument;
 --   refused_released    no live hold for the org;
+--   refused_lease_stale p_lease_token is not the org's current registered drain lease token;
 --   refused_erased      an erasure committed after the bound export snapshot;
 --   refused_stale       a non-drain kind (direct writes use cutover_direct_prepare);
 --   refused_conflict    an attempt token on a drain effect, or the chunk key already bound to a DIFFERENT effect (kind,
@@ -259,14 +289,14 @@ REVOKE ALL ON FUNCTION sessions.cutover_effect_generation(text, text, text, text
 CREATE OR REPLACE FUNCTION sessions.cutover_effect_publish(
   p_org text, p_chunk_key text, p_kind text, p_digest text,
   p_workspace text, p_user text, p_origin text, p_source text, p_session text, p_session_key text,
-  p_bound pg_snapshot, p_attempt_token uuid DEFAULT NULL)
+  p_bound pg_snapshot, p_lease_token bigint, p_attempt_token uuid DEFAULT NULL)
 RETURNS text LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
   g record;
   v_hold uuid;
   cur sessions.cutover_effects%ROWTYPE;
 BEGIN
-  IF num_nulls(p_org, p_chunk_key, p_kind, p_digest, p_workspace, p_user, p_origin, p_source, p_session, p_session_key, p_bound) > 0 THEN
+  IF num_nulls(p_org, p_chunk_key, p_kind, p_digest, p_workspace, p_user, p_origin, p_source, p_session, p_session_key, p_bound, p_lease_token) > 0 THEN
     RETURN 'refused_invalid';
   END IF;
   IF current_setting('transaction_isolation') <> 'read committed' THEN RAISE EXCEPTION USING ERRCODE = '40001'; END IF;
@@ -274,6 +304,8 @@ BEGIN
   PERFORM pg_advisory_xact_lock(sessions.ingest_org_admission_hold_key(p_org));
   v_hold := sessions.cutover_live_hold(p_org);
   IF v_hold IS NULL THEN RETURN 'refused_released'; END IF;
+  -- Only the CURRENT drain lease holder publishes (a superseded holder can never make bytes visible).
+  IF (SELECT l.token FROM sessions.cutover_drain_leases l WHERE l.effect_org = p_org) IS DISTINCT FROM p_lease_token THEN RETURN 'refused_lease_stale'; END IF;
   IF EXISTS (SELECT 1 FROM sessions.ingest_org_erasure_history h WHERE h.erased_org = p_org AND NOT pg_visible_in_snapshot(h.xid, p_bound)) THEN
     RETURN 'refused_erased';
   END IF;
@@ -300,7 +332,7 @@ BEGIN
       g.epoch, g.resets, pg_current_snapshot(), v_hold);
   RETURN 'visible';
 END $$;
-REVOKE ALL ON FUNCTION sessions.cutover_effect_publish(text, text, text, text, text, text, text, text, text, text, pg_snapshot, uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION sessions.cutover_effect_publish(text, text, text, text, text, text, text, text, text, text, pg_snapshot, bigint, uuid) FROM PUBLIC;
 
 -- The drain's commit of a published effect, for the exact binding (org, chunk key, digest). `p_eligible` is the
 -- writer's commit-bound evidence for THIS effect: false when its commit found the group fenced (re-armed). The first
@@ -312,21 +344,23 @@ REVOKE ALL ON FUNCTION sessions.cutover_effect_publish(text, text, text, text, t
 --   refused_invalid    a NULL org, chunk key, digest or eligibility;
 --   refused_conflict   a direct effect, another digest, an attempt token, or eligibility contradicting the recorded one;
 --   refused_hold_changed the org's live hold is not the one the effect was published under;
+--   refused_lease_stale p_lease_token is not the org's current registered drain lease token;
 --   refused_erased     an erasure committed after the publish (a revoked effect is never committed);
 --   refused_generation SQL's generation of the session moved since the publish.
-CREATE OR REPLACE FUNCTION sessions.cutover_effect_commit(p_org text, p_chunk_key text, p_digest text, p_eligible boolean, p_attempt_token uuid DEFAULT NULL)
+CREATE OR REPLACE FUNCTION sessions.cutover_effect_commit(p_org text, p_chunk_key text, p_digest text, p_eligible boolean, p_lease_token bigint, p_attempt_token uuid DEFAULT NULL)
 RETURNS text LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
   cur sessions.cutover_effects%ROWTYPE;
   g record;
 BEGIN
-  IF num_nulls(p_org, p_chunk_key, p_digest, p_eligible) > 0 THEN RETURN 'refused_invalid'; END IF;
+  IF num_nulls(p_org, p_chunk_key, p_digest, p_eligible, p_lease_token) > 0 THEN RETURN 'refused_invalid'; END IF;
   IF current_setting('transaction_isolation') <> 'read committed' THEN RAISE EXCEPTION USING ERRCODE = '40001'; END IF;
   PERFORM pg_advisory_xact_lock(sessions.ingest_org_admission_hold_key(p_org));
   SELECT * INTO cur FROM sessions.cutover_effects e WHERE e.effect_org = p_org AND e.chunk_key = p_chunk_key FOR UPDATE;
   IF NOT FOUND THEN RETURN 'absent'; END IF;
   IF cur.kind IS DISTINCT FROM 'drain' OR cur.effect_digest IS DISTINCT FROM p_digest OR p_attempt_token IS NOT NULL THEN RETURN 'refused_conflict'; END IF;
   IF sessions.cutover_live_hold(p_org) IS DISTINCT FROM cur.hold_epoch THEN RETURN 'refused_hold_changed'; END IF;
+  IF (SELECT l.token FROM sessions.cutover_drain_leases l WHERE l.effect_org = p_org) IS DISTINCT FROM p_lease_token THEN RETURN 'refused_lease_stale'; END IF;
   IF EXISTS (SELECT 1 FROM sessions.ingest_org_erasure_history h WHERE h.erased_org = p_org AND NOT pg_visible_in_snapshot(h.xid, cur.published_snapshot)) THEN
     RETURN 'refused_erased';
   END IF;
@@ -339,7 +373,7 @@ BEGIN
   UPDATE sessions.cutover_effects SET committed_at = clock_timestamp(), eligible = p_eligible WHERE effect_org = p_org AND chunk_key = p_chunk_key;
   RETURN CASE WHEN p_eligible THEN 'committed' ELSE 'ineligible' END;
 END $$;
-REVOKE ALL ON FUNCTION sessions.cutover_effect_commit(text, text, text, boolean, uuid) FROM PUBLIC;
+REVOKE ALL ON FUNCTION sessions.cutover_effect_commit(text, text, text, boolean, bigint, uuid) FROM PUBLIC;
 
 -- ---- scoped revocation (docs/design/062560-scoped-revocation.md; lander 648b1ec42fb6, d10606309688, f5fbba99fcca;
 -- 062340 owner 883ae0fe15e8 / 252741649528344576) ----
@@ -811,9 +845,10 @@ REVOKE ALL ON FUNCTION sessions.cutover_direct_activate(text, text, text, text, 
 GRANT EXECUTE ON FUNCTION sessions.cutover_effect_verdict(text, text, text[]) TO bulls96_read_api;
 -- The adopter is the new enrollment's bridge tool; its role is TO BE CONFIRMED (proposed: the ingest role).
 GRANT EXECUTE ON FUNCTION sessions.cutover_effect_adopt(text, text, uuid, text, text) TO bulls96_session_ingest;
-GRANT EXECUTE ON FUNCTION sessions.cutover_effect_publish(text, text, text, text, text, text, text, text, text, text, pg_snapshot, uuid) TO bulls96_session_ingest;
-GRANT EXECUTE ON FUNCTION sessions.cutover_effect_commit(text, text, text, boolean, uuid) TO bulls96_session_ingest;
+GRANT EXECUTE ON FUNCTION sessions.cutover_effect_publish(text, text, text, text, text, text, text, text, text, text, pg_snapshot, bigint, uuid) TO bulls96_session_ingest;
+GRANT EXECUTE ON FUNCTION sessions.cutover_effect_commit(text, text, text, boolean, bigint, uuid) TO bulls96_session_ingest;
 GRANT EXECUTE ON FUNCTION sessions.cutover_attempt_register(text, text, bigint, uuid, uuid) TO bulls96_session_ingest;
+GRANT EXECUTE ON FUNCTION sessions.cutover_drain_lease_register(text, bigint) TO bulls96_session_ingest;
 GRANT EXECUTE ON FUNCTION sessions.cutover_direct_prepare(text, text, text, text, text, text, text, text, text, text, bigint, uuid, bigint, bigint, text, uuid, text, uuid[], pg_snapshot) TO bulls96_session_ingest;
 GRANT EXECUTE ON FUNCTION sessions.cutover_direct_activate(text, text, text, text, text, bigint, uuid, bigint, bigint, text, uuid, text, boolean) TO bulls96_session_ingest;
 -- Role-verify changes to propose with the landing (Pipeline owns them): bulls96_read_api gains EXECUTE on

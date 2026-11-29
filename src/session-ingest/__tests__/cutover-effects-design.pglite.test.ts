@@ -87,11 +87,11 @@ const bumpEpoch = (db: Db, epoch: number) => db.query(
 const appliedNow = async (db: Db, org = ORG) => (await db.query<{ i: string }>(
   "SELECT row_id::text AS i FROM sessions.ingest_org_erasure_history WHERE erased_org = $1 AND row_id IS NOT NULL ORDER BY at, row_id", [org])).rows.map((x) => x.i);
 
-const publish = (db: Db, o: { org?: string; chunk: string; digest?: string; session?: string; sk?: string; kind?: string; bound: string; token?: string }) =>
-  r(db, "SELECT sessions.cutover_effect_publish($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::pg_snapshot,$12::uuid) AS r",
-    [o.org ?? ORG, o.chunk, o.kind ?? "drain", o.digest ?? DIGEST, S.ws, S.user, S.origin, S.source, o.session ?? S.session, o.sk ?? SK, o.bound, o.token ?? null]);
-const commit = (db: Db, chunk: string, digest = DIGEST, org = ORG, eligible = true, token: string | null = null) =>
-  r(db, "SELECT sessions.cutover_effect_commit($1,$2,$3,$4,$5::uuid) AS r", [org, chunk, digest, eligible, token]);
+const publish = (db: Db, o: { org?: string; chunk: string; digest?: string; session?: string; sk?: string; kind?: string; bound: string; token?: string; lease?: number }) =>
+  r(db, "SELECT sessions.cutover_effect_publish($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::pg_snapshot,$12::bigint,$13::uuid) AS r",
+    [o.org ?? ORG, o.chunk, o.kind ?? "drain", o.digest ?? DIGEST, S.ws, S.user, S.origin, S.source, o.session ?? S.session, o.sk ?? SK, o.bound, o.lease ?? 1, o.token ?? null]);
+const commit = (db: Db, chunk: string, digest = DIGEST, org = ORG, eligible = true, token: string | null = null, lease = 1) =>
+  r(db, "SELECT sessions.cutover_effect_commit($1,$2,$3,$4,$5::bigint,$6::uuid) AS r", [org, chunk, digest, eligible, lease, token]);
 const register = (db: Db, seq: number, token: string, predecessor: string | null, digest = DIGEST) =>
   r(db, "SELECT sessions.cutover_attempt_register($1,$2,$3,$4::uuid,$5::uuid) AS r", [ORG, digest, seq, token, predecessor]);
 /** The reader's ACTIVE enrollment request: by default the org's latest hold's (a reader whose enrollment read is current). */
@@ -144,6 +144,7 @@ async function fixture(o: { legacy?: (db: Db) => Promise<unknown>; bound?: boole
   const holds: Record<string, string> = { [ORG]: await install(db, ORG), [OTHER]: await install(db, OTHER) };
   if (o.legacy) await o.legacy(db);
   await db.exec(DESIGN);
+  for (const org of [ORG, OTHER]) await db.query("SELECT sessions.cutover_drain_lease_register($1, 1)", [org]); // the drain lease, token 1
   if (o.bound !== false) await sealBind(db, ORG, holds[ORG]!);
   await sealBind(db, OTHER, holds[OTHER]!);
   // Direct writes happen only after bridge_complete (ledger-s3 enrolledGate): `direct` releases ORG's hold so.
@@ -162,8 +163,10 @@ describe("slot 062560 design: roles, NULL inputs and omitted arguments", () => {
       ["SELECT * FROM sessions.cutover_effects", []],
       ["INSERT INTO sessions.cutover_effects (effect_org) VALUES ('x')", []],
       ["DELETE FROM sessions.cutover_effects", []],
-      ["SELECT sessions.cutover_effect_publish($1,'k2','drain',$2,'w','u','o','s','x',$3,pg_current_snapshot())", [ORG, DIGEST, SK]],
-      ["SELECT sessions.cutover_effect_commit($1,'k1',$2,true)", [ORG, DIGEST]],
+      ["SELECT sessions.cutover_effect_publish($1,'k2','drain',$2,'w','u','o','s','x',$3,pg_current_snapshot(),1)", [ORG, DIGEST, SK]],
+      ["SELECT sessions.cutover_effect_commit($1,'k1',$2,true,1)", [ORG, DIGEST]],
+      ["SELECT sessions.cutover_drain_lease_register($1, 99)", [ORG]],
+      ["SELECT * FROM sessions.cutover_drain_leases", []],
       ["SELECT sessions.cutover_attempt_register($1,$2,1,gen_random_uuid(),NULL)", [ORG, DIGEST]],
       ["SELECT * FROM sessions.cutover_batch_attempts", []],
       ["SELECT * FROM sessions.cutover_effect_generation('a','b','c','d','e','f')", []],
@@ -217,10 +220,10 @@ describe("slot 062560 design: roles, NULL inputs and omitted arguments", () => {
     }
     expect(await verdict(db, ORG, ["k"])).toEqual({ k: "pending" });
     // drain (OTHER: its hold is live, the drain phase): NULL bound or session key on publish, NULL eligibility on commit.
-    expect(await ing("SELECT sessions.cutover_effect_publish($1,'d1','drain',$2,'w','u','o','s','x',$3,NULL) AS r", [OTHER, DIGEST, SK])).toBe("refused_invalid");
-    expect(await ing("SELECT sessions.cutover_effect_publish($1,'d1','drain',$2,'w','u','o','s','x',NULL,$3::pg_snapshot) AS r", [OTHER, DIGEST, bound])).toBe("refused_invalid");
-    expect(await ing("SELECT sessions.cutover_effect_publish($1,'d1','drain',$2,'w','u','o','s','x',$3,$4::pg_snapshot) AS r", [OTHER, DIGEST, SK, bound])).toBe("visible");
-    expect(await ing("SELECT sessions.cutover_effect_commit($1,'d1',$2,NULL) AS r", [OTHER, DIGEST])).toBe("refused_invalid");
+    expect(await ing("SELECT sessions.cutover_effect_publish($1,'d1','drain',$2,'w','u','o','s','x',$3,NULL,1) AS r", [OTHER, DIGEST, SK])).toBe("refused_invalid");
+    expect(await ing("SELECT sessions.cutover_effect_publish($1,'d1','drain',$2,'w','u','o','s','x',NULL,$3::pg_snapshot,1) AS r", [OTHER, DIGEST, bound])).toBe("refused_invalid");
+    expect(await ing("SELECT sessions.cutover_effect_publish($1,'d1','drain',$2,'w','u','o','s','x',$3,$4::pg_snapshot,1) AS r", [OTHER, DIGEST, SK, bound])).toBe("visible");
+    expect(await ing("SELECT sessions.cutover_effect_commit($1,'d1',$2,NULL,1) AS r", [OTHER, DIGEST])).toBe("refused_invalid");
     expect(await verdict(db, OTHER, ["d1"])).toEqual({ d1: "pending" });
     // Omitted arguments resolve no function (42883): the pre-review signatures and a commit without eligibility.
     expect(await as(db, "bulls96_session_ingest", "SELECT sessions.cutover_effect_commit($1,'d1',$2)", [ORG, DIGEST])).toEqual({ ok: false, code: "42883" });
@@ -295,6 +298,27 @@ describe("slot 062560 design: drain path", () => {
     expect(await publish(db, { chunk: "k1", bound, token: T1 })).toBe("refused_conflict");
     expect(await commit(db, "k1", "e".repeat(64))).toBe("refused_conflict");
     expect(await rowOf(db, "k1")).toEqual(before);
+  });
+
+  test("DRAIN LEASE FENCING: only the current registered token publishes or commits; a superseded holder's pending effect is committed by the winner, never by it", async () => {
+    const { db } = await fixture(); // token 1 registered
+    const bound = await snapshot(db);
+    // The old holder (token 1) published, then was parked; the new holder took the lease (token 2).
+    expect(await publish(db, { chunk: "k1", bound, lease: 1 })).toBe("visible"); // pending
+    expect(await r(db, "SELECT sessions.cutover_drain_lease_register($1, 2) AS r", [ORG])).toBe("current");
+    expect(await r(db, "SELECT sessions.cutover_drain_lease_register($1, 1) AS r", [ORG])).toBe("refused_stale"); // never back
+    expect(await r(db, "SELECT sessions.cutover_drain_lease_register($1, NULL) AS r", [ORG])).toBe("refused_invalid");
+    // The old holder resumes: its commit and any new publish refuse; nothing of it becomes visible.
+    expect(await commit(db, "k1", DIGEST, ORG, true, null, 1)).toBe("refused_lease_stale");
+    expect(await publish(db, { chunk: "k-old", bound, lease: 1 })).toBe("refused_lease_stale");
+    expect(await verdict(db, ORG, ["k1", "k-old"])).toEqual({ k1: "pending", "k-old": "absent" });
+    // The winner replays the same stage: an identical binding of the same chunk key, committed under token 2.
+    expect(await publish(db, { chunk: "k1", bound, lease: 2 })).toBe("visible");
+    expect(await commit(db, "k1", DIGEST, ORG, true, null, 2)).toBe("committed");
+    expect(await verdict(db, ORG, ["k1"])).toEqual({ k1: "visible" });
+    expect(await commit(db, "k1", DIGEST, ORG, true, null, 1)).toBe("refused_lease_stale"); // still refused afterwards
+    // After the release, a stale holder meets two independent refusals (fence owner minor 5): released, then stale.
+    expect(await publish(db, { org: OTHER, chunk: "o1", bound, lease: 7 })).toBe("refused_lease_stale");
   });
 
   test("hold binding: a release then reinstall between publish and commit refuses the commit and the re-publish", async () => {
