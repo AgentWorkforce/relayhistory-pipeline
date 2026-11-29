@@ -37,7 +37,7 @@
  * Nothing here logs content; errors carry codes only.
  */
 import { ARTIFACT_MAX_SOURCE_BYTES, ARTIFACT_MAX_SOURCE_RECORDS } from "../session-read-api/canonical-artifact.ts";
-import { readCanonicalScope } from "../session-read-api/canonical-projection.ts";
+import { assertScopeVisible, readCanonicalScope, VISIBILITY_REFUSALS, type VisibilityVerdicts } from "../session-read-api/canonical-projection.ts";
 import {
   STREAM_DEADLINE,
   STREAM_KEYED_RECORDS_CAP,
@@ -103,6 +103,19 @@ export type Transact = <T>(work: (tx: SqlExecutor) => Promise<T>) => Promise<T>;
 
 export interface SearchIndexDeps {
   readerMaxRuleset?: number;
+  /**
+   * W2 (docs/design/org-bridge-gate.md): the visibility verdicts for an enrolled org. The canonical read is gated
+   * (C1), and the producer re-checks every served chunk key immediately before its first index write (the
+   * pre-commit check). A refusal publishes nothing, invalidates the scope's directory events and records it incomplete
+   * with the closed reason. Absent: ungated, as before; no production consumer passes it yet.
+   */
+  visibility?: VisibilityVerdicts;
+  /**
+   * W2 option (c): true when the org is enrolled in a per-org cutover (org-bridge-gate.ts enrolledOrgLookup: a fresh
+   * read of its enrollment object; it throws when that is unreadable). An enrolled org is never indexed, and any rows
+   * it already has are withdrawn. Absent: unchanged; no production consumer passes it yet.
+   */
+  enrollment?: (orgId: string) => Promise<boolean>;
   /** One Supabase transaction on one connection (for the advisory lock). */
   transact: Transact;
   reader: ManifestReader;
@@ -616,7 +629,13 @@ async function captureSearchPreRead(scope: SessionScope, deps: SearchIndexDeps, 
   return { stamp: captured.stamp, siblingKeys: captured.siblingKeys, at, version, fromMs, s3, ...(scan ? { scan } : {}) };
 }
 
+/** The closed reason an enrolled org's scope is recorded with (W2 option (c)). */
+export const ORG_ENROLLED_SEARCH_EXCLUDED = "org_enrolled_search_excluded";
+
 export async function indexSearchScope(scope: SessionScope, deps: SearchIndexDeps): Promise<SearchIndexResult> {
+  // W2 option (c): with an enrollment lookup the pre-read (an object read before the locks) is skipped, so the
+  // enrollment check under the locks comes before any source read.
+  if (deps.enrollment) return indexSearchScopeBase(scope, deps);
   // These paths need their existing transaction-bound service/facts/stream contracts. The flag is
   // accepted but deliberately leaves them on the byte-identical base path.
   if (!deps.preRead || !deps.ch || deps.adapter || deps.staged || deps.stream || deps.outputFacts || deps.outputFactsStore)
@@ -732,13 +751,49 @@ async function indexSearchScopeBase(scope: SessionScope, deps: SearchIndexDeps, 
       await completeErasedDirectoryEvents(tx,scope);
       return { manifests: 0, rows: 0, inserted: 0, deleted: 0, complete: true, reasons: ["erased"] };
     }
+    // W2 option (c) (lander 6172c3a17a75 / 69368e2b1026): an enrolled org is excluded from search indexing
+    // entirely, checked at execution with a fresh enrollment read, BEFORE the skip-current fast path and before any
+    // object read, stream or staged run. Its scope is withdrawn wholesale (index rows, staged runs and output facts,
+    // as the erase branch), recorded incomplete, and nothing is written. A failed lookup throws: nothing is written,
+    // and the message retries.
+    if (deps.enrollment && (await deps.enrollment(scope.orgId))) {
+      if (deps.staged && deps.adapter) await eraseStagedReconcileRuns(tx, scope, [...new Set([scope.sessionId, pointerSnapshot.canonicalId])]);
+      await io.erase(scope, pointerSnapshot.canonicalId);
+      if (chFacts && (await chFacts.schemaReady()).present) await chFacts.erase(factsScope(scope, pointerSnapshot.canonicalId));
+      if (pgFacts) await pgFacts.erase(factsScope(scope, pointerSnapshot.canonicalId));
+      await invalidateDirectoryEvents(tx, scope);
+      await io.record(scope, 0, 0, false, at, pointerSnapshot.canonicalId);
+      return { manifests: keys.length, rows: 0, inserted: 0, deleted: 0, complete: false, reasons: [ORG_ENROLLED_SEARCH_EXCLUDED] };
+    }
     // SEARCH_INDEX_SKIP_CURRENT_ENABLED: under both locks, after every branch that must run (canonical
     // mismatch, alias still live, erase), before any object read or index query.
     if (deps.skipCurrent && (await alreadyCurrent(tx, scope, pointerSnapshot, keys.length, deps.outputFacts ? deps.ch : undefined)))
       return { manifests: keys.length, rows: 0, inserted: 0, deleted: 0, complete: true, skipped: true, reasons: [ALREADY_CURRENT] };
     const fromMs = prepared?.fromMs ?? await io.fromMs(at);
-    const s3 = prepared?.s3 ?? await measurePhase(deps.metrics, "sourceReadMs", () =>
-      readCanonicalScope(scope, siblingKeys, { ...deps, decompress: deps.decompress ?? defaultDecompress }, limits, version, pointerSnapshot.canonicalId));
+    // W2: a terminal revocation met at the read withdraws the WHOLE scope from the index (the erase branch's one
+    // predicate delete), not only this pass's rows: an earlier pass that crashed, or lost its upsert acknowledgment,
+    // after a durable write left rows no in-memory list remembers. Retryable refusals propagate (the queue retries).
+    const revokedScope = async () => {
+      // Recorded incomplete even when the erase fails (then the error propagates and the message retries): a scope is
+      // never left complete with revoked rows in the index.
+      try {
+        await io.erase(scope, pointerSnapshot.canonicalId);
+      } catch (error) {
+        await io.record(scope, 0, 0, false, at, pointerSnapshot.canonicalId).catch(() => {});
+        throw error;
+      }
+      await invalidateDirectoryEvents(tx, scope);
+      await io.record(scope, 0, 0, false, at, pointerSnapshot.canonicalId);
+      return { manifests: keys.length, rows: 0, inserted: 0, deleted: 0, complete: false, reasons: ["scope_revoked"] };
+    };
+    let s3: Awaited<ReturnType<typeof readCanonicalScope>>;
+    try {
+      s3 = prepared?.s3 ?? await measurePhase(deps.metrics, "sourceReadMs", () =>
+        readCanonicalScope(scope, siblingKeys, { ...deps, decompress: deps.decompress ?? defaultDecompress }, limits, version, pointerSnapshot.canonicalId));
+    } catch (error) {
+      if (deps.visibility && error instanceof PipelineError && error.code === "scope_revoked") return revokedScope();
+      throw error;
+    }
     // Output facts need the whole read, or the staged run's facts hooks (Postgres store only): with a
     // facts store and no staged run, a too-large scope stays incomplete (scope_too_large) as before.
     const stagedFacts = !!deps.outputFactsStore && !!deps.staged && !!deps.adapter;
@@ -811,9 +866,51 @@ async function indexSearchScopeBase(scope: SessionScope, deps: SearchIndexDeps, 
       const same = existing.get(keyOf({ machineId: r.machine_id, source: r.source, kind: r.kind, eventId: r.event_id })) ?? [];
       return !same.some((c) => c.sessionId === r.session_id && c.workspaceId === r.workspace_id && c.tsMs === tsMs && c.fingerprint === r.fingerprint);
     });
+    // W2: every chunk this pass read must still be visible right before EACH index write batch (the first is the
+    // pre-commit check) and once more after the last write, before anything is marked complete. On a refusal the rows
+    // this pass already wrote are removed again, the scope is invalidated and recorded incomplete with the closed
+    // reason: a revocation that commits between any two of this pass's writes leaves none of them persisted. A
+    // revocation after the final re-check is the derived-store invalidation's (not this pass's) to undo.
+    const w2Refusal = async (): Promise<string | null> => {
+      if (!deps.visibility) return null;
+      try {
+        if (!s3.visibleChunkKeys) throw new PipelineError("visibility_unavailable", "the served chunk keys are unknown", true);
+        await assertScopeVisible({ verdicts: deps.visibility, scope }, s3.visibleChunkKeys);
+        return null;
+      } catch (error) {
+        if (error instanceof PipelineError && (VISIBILITY_REFUSALS as readonly string[]).includes(error.code)) return error.code;
+        throw error;
+      }
+    };
+    const writtenThisPass: typeof toInsert = [];
+    const w2Withdraw = async (code: string) => {
+      // Revoked: the whole scope goes (rows of earlier crashed passes included). Otherwise only this pass's rows.
+      if (code === "scope_revoked") return revokedScope();
+      const identities: ScopeIdentity[] = writtenThisPass.map((r) => ({ machineId: r.machine_id, sessionId: r.session_id, source: r.source, kind: r.kind,
+        eventId: r.event_id, workspaceId: r.workspace_id, tsMs: tsMillis(`${r.ts.replace(" ", "T")}Z`), fingerprint: r.fingerprint }));
+      let removed = 0;
+      try {
+        removed = identities.length ? await io.remove(scope, identities) : 0;
+      } catch (error) {
+        await io.record(scope, s3.revision, 0, false, at, pointerSnapshot.canonicalId).catch(() => {});
+        throw error;
+      }
+      await invalidateDirectoryEvents(tx, scope);
+      await io.record(scope, s3.revision, 0, false, at, pointerSnapshot.canonicalId);
+      return { manifests: s3.manifests, rows: 0, inserted: 0, deleted: removed, complete: false, reasons: [code] };
+    };
     let inserted = 0;
-    for (let i = 0; i < toInsert.length; i += limits.insertBatch)
-      inserted += await io.upsert(toInsert.slice(i, i + limits.insertBatch), scope, pointerSnapshot.canonicalId);
+    for (let i = 0; i < toInsert.length; i += limits.insertBatch) {
+      const refused = await w2Refusal();
+      if (refused) return w2Withdraw(refused);
+      const batch = toInsert.slice(i, i + limits.insertBatch);
+      inserted += await io.upsert(batch, scope, pointerSnapshot.canonicalId);
+      writtenThisPass.push(...batch);
+    }
+    {
+      const refused = await w2Refusal();
+      if (refused) return w2Withdraw(refused);
+    }
 
     const deletes: ScopeIdentity[] = [];
     let deletedCount = 0;

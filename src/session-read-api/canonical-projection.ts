@@ -67,6 +67,8 @@ interface SearchIndexDeps {
   fetchConcurrency?: number;
   /** MESSAGE_ORIGIN_LABELS_ENABLED on an index writer (projectedToNeonRow). Absent: off. */
   originLabels?: boolean;
+  /** W2: the visibility verdicts for an enrolled org's scope (VisibilityVerdicts). Absent: ungated, as before. */
+  visibility?: VisibilityVerdicts;
 }
 interface SearchIndexLimits {
   maxScopeBytes: number;
@@ -110,11 +112,43 @@ export async function readManifestRecords(
   maxRecords = Number.POSITIVE_INFINITY,
   maximum?: number,
   fetchConcurrency = 1,
+  visibilityGate?: VisibilityGate,
 ): Promise<RelayhistoryStreamRecord[]> {
   const rows: RelayhistoryStreamRecord[] = [];
-  for await (const row of streamManifestRecords(manifest, store, prefix, decompress, maxRecords, maximum, fetchConcurrency))
+  for await (const row of streamManifestRecords(manifest, store, prefix, decompress, maxRecords, maximum, fetchConcurrency, undefined, visibilityGate))
     rows.push(row);
   return rows;
+}
+
+/**
+ * W2 (docs/design/org-bridge-gate.md; session-ingest/cutover-visibility.ts): the SQL visibility verdict per chunk key
+ * for an enrolled org, bound to the scope (org, workspace, harness, session) so the lookup is tenant- and
+ * session-bound. Optional and absent by default: no serving path passes it yet (production integration is held). It is
+ * in addition to the existing operator-fence and tombstone checks, never instead of them.
+ */
+export type VisibilityVerdicts = (chunkKeys: string[], scope: SessionScope) => Promise<ReadonlyMap<string, "visible" | "revoked" | "absent">>;
+export interface VisibilityGate { verdicts: VisibilityVerdicts; scope: SessionScope }
+/**
+ * The closed W2 refusals (lander e4f1e656c898), in this precedence:
+ *   scope_revoked          a chunk's effect was revoked (an erase): terminal, non-retryable; classified like
+ *                          session_fenced, never fallback-eligible.
+ *   scope_not_yet_visible  a chunk has no visible effect yet: retryable (a 503 retry-later), no History fallback, no
+ *                          content. Distinct from an outage in telemetry.
+ *   visibility_unavailable the verdict lookup failed: retryable, propagates; a terminal 503, no History fallback.
+ */
+export const VISIBILITY_REFUSALS = ["scope_revoked", "scope_not_yet_visible", "visibility_unavailable"] as const;
+/** Throws the W2 refusal for `chunkKeys` under `gate`, or returns when every one is visible. */
+export async function assertScopeVisible(gate: VisibilityGate, chunkKeys: string[]): Promise<void> {
+  if (!chunkKeys.length) return;
+  let v: ReadonlyMap<string, string>;
+  try {
+    v = await gate.verdicts(chunkKeys, gate.scope);
+  } catch {
+    throw new PipelineError("visibility_unavailable", "the visibility verdict could not be read", true);
+  }
+  const answers = chunkKeys.map((k) => v.get(k));
+  if (answers.some((a) => a === "revoked")) throw new PipelineError("scope_revoked", "a canonical chunk of the scope is revoked", false);
+  if (answers.some((a) => a !== "visible")) throw new PipelineError("scope_not_yet_visible", "a canonical chunk of the scope is not yet visible", true);
 }
 
 /**
@@ -146,6 +180,7 @@ export async function* streamManifestRecords(
   maximum?: number,
   fetchConcurrency = 1,
   observe?: ChunkReadObserver,
+  visibilityGate?: VisibilityGate,
 ): AsyncGenerator<RelayhistoryStreamRecord> {
   assertReaderScrubMarker(manifest.raw.scrub, maximum);
   if (manifest.raw.format !== "ndjson")
@@ -156,6 +191,7 @@ export async function* streamManifestRecords(
     );
   let records = 0;
   const chunks = chunkKeys(manifest, { prefix });
+  if (visibilityGate) await assertScopeVisible(visibilityGate, chunks.map((c) => String(c.key)));
   const tooLarge = (entry: (typeof chunks)[number]["entry"]) =>
     entry.stored_bytes > MAX_CHUNK_BYTES ||
     (entry.stored_raw_bytes ?? entry.bytes) > MAX_CHUNK_BYTES;
@@ -240,6 +276,10 @@ export async function* streamManifestRecords(
           yield parseRelayhistoryRecord(line);
         }
     }
+    // After the IO: an erase that committed during it revokes. This throws before the generator completes, so a
+    // consumer that buffers until completion (readManifestRecords) serves nothing; one that emits rows as they come
+    // has already sent them, and a post-IO verdict cannot cover bytes already sent (gate those before streaming).
+    if (visibilityGate) await assertScopeVisible(visibilityGate, chunks.map((c) => String(c.key)));
   } finally {
     // Stops the prefetch on refusal or an early consumer stop (no unhandled sibling rejections).
     await bodies.return();
@@ -429,6 +469,11 @@ export interface ScopeRead {
    * exactly what this read would have.
    */
   admitted?: Array<{ manifest: ManifestV1; key: string }>;
+  /**
+   * W2, only when `deps.visibility` is set: every chunk key of every manifest this read served, so the caller can
+   * re-check the whole scope after all of its IO (C3's scope-level final verdict).
+   */
+  visibleChunkKeys?: string[];
 }
 
 export async function readCanonicalScope(
@@ -548,6 +593,7 @@ export async function readCanonicalScope(
         limits.maxScopeEvents - parsedRecords,
         deps.readerMaxRuleset,
         deps.fetchConcurrency,
+        deps.visibility ? { verdicts: deps.visibility, scope } : undefined,
       );
       parsedRecords += records.length;
       parts.push({ manifest, records, userId: manifestUserId(manifest) });
@@ -569,6 +615,8 @@ export async function readCanonicalScope(
           admitted: readable.map((m) => ({ manifest: m, key: manifestKeysByBody.get(m)! })),
         };
       if (error instanceof PipelineError && error.retryable) throw error;
+      // W2: a revoked scope is terminal, never folded into an incomplete (fallback-eligible) result.
+      if (error instanceof PipelineError && error.code === "scope_revoked") throw error;
       complete = false;
       reasons.push(
         error instanceof PipelineError ? error.code : "manifest_unreadable",
@@ -745,6 +793,8 @@ export async function readCanonicalScope(
     catalog: directoryCatalogFromProjection(catalogRows),
     directorySessionId: directoryIds.size === 1 ? [...directoryIds][0]! : null,
     events: metadata,
+    ...(deps.visibility ? { visibleChunkKeys: parts.flatMap(({ manifest }) =>
+      chunkKeys(manifest, { prefix: parseSessionKey(manifestKeysByBody.get(manifest)!)?.prefix ?? prefix }).map((c) => String(c.key))) } : {}),
     displayOmitted,
     sources: parts.map(({ manifest }) => ({
       manifestKey: manifestKeysByBody.get(manifest)!,

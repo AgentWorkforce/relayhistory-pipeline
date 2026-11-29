@@ -19,7 +19,11 @@ import {
   s3DrainLedger,
   type DrainLedger,
   type DrainOptions,
+  readLiveStaged,
+  parseStagedKey,
 } from "../buffered-drain.ts";
+import { snapshotCanonical, verifyDrainMaterialization } from "../drain-materialization.ts";
+import { writeGroups } from "../writer.ts";
 import { drainRefusal, parseDrainArgs, runDrain, runDrainTool, validResumeKey } from "../../../scripts/buffered-drain.ts";
 import { isLedgerKey, ledgerHomeKey } from "../ledger-store.ts";
 import { TOOL_HOME_RECHECK_MS } from "../ledger-tool-store.ts";
@@ -27,7 +31,7 @@ import { mkdtempSync, readFileSync as readFileSyncFs, rmSync, writeFileSync as w
 import { join } from "node:path";
 import { scratchStore } from "./support.ts";
 import { journalKey as journalKeyFor } from "../async-admission.ts";
-import { applyFenceChange, fenceAuthorityKey, fenceAuthorityStopKey, fenceEpoch, orgFenceAuthorityKey, s3ControlMirror, s3LedgerKeys, s3LedgerObjects, sessionKeyHash, type FenceChange, type IndexEntryInput } from "../ledger-s3.ts";
+import { applyFenceChange, fenceAuthorityKey, fenceAuthorityStopKey, fenceEpoch, orgBridgeKey, orgEnrollmentKey, orgFenceAuthorityKey, s3ControlMirror, s3LedgerKeys, s3LedgerObjects, sessionKeyHash, type FenceChange, type IndexEntryInput } from "../ledger-s3.ts";
 import type { OrderedControlInput } from "../ledger.ts";
 
 const ROOT = "96bulls";
@@ -178,7 +182,7 @@ describe("buffered backlog drain (0005)", () => {
     const summary = await run(store);
     expect(summary.objects.drained).toBe(1);
     expect(summary.sessions_written).toBe(2);
-    expect(summary.lines).toEqual({ candidate: 3, written: 3, fenced: 0, stale: 0, already_stored: 0, revision_conflict: 0, not_kept: 0 });
+    expect(summary.lines).toEqual({ candidate: 3, written: 3, fenced: 0, stale: 0, already_stored: 0, materialized: 0, revision_conflict: 0, not_kept: 0 });
     const lines = await canonical(store);
     expect(lines.get("sess-1")).toEqual(["r1@1", "r2@2"]);
     expect(lines.get("sess-2")).toEqual(["r3@1"]);
@@ -249,7 +253,7 @@ describe("buffered backlog drain (0005)", () => {
     expect(await exists(store, rearmKey("claude", "sess-1"))).toBe(false);
   });
 
-  test("equal revision with another digest is never written; stale and already-stored are skipped", async () => {
+  test("equal revision with another digest is never written; stale is skipped; an index-only equal entry is materialized", async () => {
     const store = await scratch();
     const gen = { sessionKey: SESS1, epoch: 0, resets: 0 };
     await seedIndex(store, [
@@ -260,8 +264,10 @@ describe("buffered backlog drain (0005)", () => {
     await stage(store, [group("claude", "sess-1", [{ id: "conflict", rev: 3 }, { id: "stale", rev: 4 }, { id: "same", rev: 2 }, { id: "fresh", rev: 1 }])]);
     const summary = await run(store);
     expect(summary.objects.drained).toBe(1);
-    expect(summary.lines).toEqual({ candidate: 4, written: 1, fenced: 0, stale: 1, already_stored: 1, revision_conflict: 1, not_kept: 0 });
-    expect((await canonical(store)).get("sess-1")).toEqual(["fresh@1"]);
+    // "same" is indexed with its digest (as the FULL seeds an owned lazy slot) but has no canonical bytes: written.
+    expect(summary.lines).toEqual({ candidate: 4, written: 2, fenced: 0, stale: 1, already_stored: 0, materialized: 1, revision_conflict: 1, not_kept: 0 });
+    expect((await canonical(store)).get("sess-1")).toEqual(["same@2", "fresh@1"]);
+    expect(await storedEntry(store, "same")).toEqual([2, "same:r2", sha("same:2"), SESS1, 0, 0]);
     expect(await storedEntry(store, "conflict")).toEqual([3, "x", "f".repeat(64), SESS1, 0, 0]); // the stored digest is kept
     expect(await storedEntry(store, "fresh")).toEqual([1, "fresh:r1", sha("fresh:1"), SESS1, 0, 0]);
   });
@@ -1365,5 +1371,716 @@ describe("buffered backlog drain (0005)", () => {
     expect(parseDrainCheckpoint(JSON.stringify({ ...saved!, exports: { x: 0 } }))).toBeNull();
     expect(parseDrainCheckpoint(JSON.stringify({ ...saved!, key: "96bulls/../x" }))).toBeNull();
     expect(parseDrainCheckpoint(JSON.stringify(saved!))).toEqual(saved!);
+  });
+});
+
+/**
+ * FULL-to-drain materialization (wave 1): the FULL's revisions section indexes every owned lazy slot with its digest,
+ * so an index entry is not canonical bytes. These seed the index exactly as the FULL does (ledger-s3 mergeIndex with
+ * the slot's revision and digest) and prove the canonical set record by record with verifyDrainMaterialization.
+ */
+describe("buffered drain materialization (FULL-seeded index)", () => {
+  const deps = (store: ObjectStore) => ({ list: (p: string) => allKeys(store, p), readStaged: (k: string) => readLiveStaged(store, k, decompress), parseStagedKey });
+  const verify = (store: ObjectStore) => verifyDrainMaterialization({ store, keyRoot: ROOT, orgId: TENANT.orgId, decompress }, deps(store));
+  const SESS2 = sessionKeyHash("claude", "sess-2");
+  /** The FULL's view of an owned lazy slot: (record, revision, digest) under its session, no canonical bytes. */
+  const fullSlots = (store: ObjectStore, recs: { id: string; rev: number; session?: string }[]) =>
+    seedIndex(store, recs.map((r) => ({
+      // As upload-fence-backfill.ts writes an owned slot: no revision id, the slot's current digest.
+      recordId: r.id, revision: r.rev, revisionId: null, digest: sha(`${r.id}:${r.rev}`),
+      sessionKey: r.session === "sess-2" ? SESS2 : SESS1, epoch: 0, resets: 0,
+    })));
+  const manifestRevisions = async (store: ObjectStore) => {
+    const out: number[] = [];
+    for (const k of await allKeys(store, `${ROOT}/${TENANT.orgId}/v1`)) if (k.endsWith("/manifest.json")) out.push((await readJson(store, k)).revision);
+    return out;
+  };
+
+  test("a FULL-seeded backlog is materialized line for line, and the verifier proves the exact canonical set", async () => {
+    const store = await scratch();
+    await fullSlots(store, [{ id: "a1", rev: 1 }, { id: "a2", rev: 1 }, { id: "b1", rev: 2, session: "sess-2" }]);
+    await stage(store, [group("claude", "sess-1", [{ id: "a1", rev: 1 }, { id: "a2", rev: 1 }]), group("claude", "sess-2", [{ id: "b1", rev: 2 }])]);
+    await refreshVerdicts(store);
+    const pre = await verify(store);
+    expect(pre.ok).toBe(false);
+    expect(pre.counts.undrained).toBe(1);
+    const summary = await run(store);
+    expect(summary.objects.drained).toBe(1);
+    expect(summary.lines).toEqual({ candidate: 3, written: 3, fenced: 0, stale: 0, already_stored: 0, materialized: 3, revision_conflict: 0, not_kept: 0 });
+    expect(summary.sessions_written).toBe(2);
+    const lines = await canonical(store);
+    expect(lines.get("sess-1")).toEqual(["a1@1", "a2@1"]);
+    expect(lines.get("sess-2")).toEqual(["b1@2"]);
+    // The index is unchanged (already the slot's entry).
+    expect(await storedEntry(store, "b1")).toEqual([2, null, sha("b1:2"), SESS2, 0, 0]);
+    const proof = await verify(store);
+    expect(proof.failures).toEqual([]);
+    expect(proof).toMatchObject({ ok: true, exact: 3, superseded_later: 0 });
+  });
+
+  test("the verifier fails a drain that marked the backlog without canonical bytes (the pre-fix outcome)", async () => {
+    const store = await scratch();
+    await fullSlots(store, [{ id: "a1", rev: 1 }, { id: "a2", rev: 1 }]);
+    const key = await stage(store, [group("claude", "sess-1", [{ id: "a1", rev: 1 }, { id: "a2", rev: 1 }])]);
+    await refreshVerdicts(store);
+    // What main's drain left behind: every line already_stored, the object marked drained, nothing canonical.
+    await store.put(objectKey(key + DRAINED_SUFFIX), enc.encode(JSON.stringify({ v: 1, kind: "buffered-drained", outcome: "drained", staged_sha256: sha(await readAll(await store.get(objectKey(key)))) })));
+    const proof = await verify(store);
+    expect(proof.ok).toBe(false);
+    expect(proof.counts.missing).toBe(2);
+    expect(proof.exact).toBe(0);
+  });
+
+  test("replay: a re-drain writes nothing, keeps every manifest revision, and the proof stays exact", async () => {
+    const store = await scratch();
+    await fullSlots(store, [{ id: "a1", rev: 1 }, { id: "a2", rev: 1 }]);
+    const key = await stage(store, [group("claude", "sess-1", [{ id: "a1", rev: 1 }, { id: "a2", rev: 1 }])]);
+    await run(store);
+    const keys = await allKeys(store);
+    const revisions = await manifestRevisions(store);
+    const again = await run(store);
+    expect(again.objects.already_drained).toBe(1);
+    expect(await allKeys(store)).toEqual(keys);
+    // A crash before the marker: the rerun finds the lines canonical (already_stored), writes none.
+    await store.delete(objectKey(key + DRAINED_SUFFIX));
+    const resumed = await run(store);
+    expect(resumed.objects.drained).toBe(1);
+    expect(resumed.lines).toMatchObject({ written: 0, materialized: 0, already_stored: 2 });
+    expect(await manifestRevisions(store)).toEqual(revisions);
+    expect((await canonical(store)).get("sess-1")).toEqual(["a1@1", "a2@1"]);
+    expect(await verify(store)).toMatchObject({ ok: true, exact: 2 });
+  });
+
+  test("a duplicate stage of the same line (another batch digest) in one run is written once", async () => {
+    const store = await scratch();
+    await fullSlots(store, [{ id: "a1", rev: 1 }]);
+    await stage(store, [group("claude", "sess-1", [{ id: "a1", rev: 1 }])], { batch: "batch-x" });
+    await stage(store, [group("claude", "sess-1", [{ id: "a1", rev: 1 }])], { batch: "batch-y" });
+    const both = await run(store, { concurrency: 1 });
+    expect(both.objects.drained).toBe(2);
+    expect(both.lines).toMatchObject({ materialized: 1, already_stored: 1, written: 1 });
+    expect((await canonical(store)).get("sess-1")).toEqual(["a1@1"]);
+    expect(await verify(store)).toMatchObject({ ok: true, exact: 1 });
+  });
+
+  test("a full index entry (revision id set) is trusted only when canonical holds its exact line", async () => {
+    const store = await scratch();
+    // ingest_record_revisions' entry for a record whose canonical bytes are missing: written.
+    await seedIndex(store, [{ recordId: "f1", revision: 1, revisionId: "f1:r1", digest: sha("f1:1"), sessionKey: SESS1, epoch: 0, resets: 0 }]);
+    const key = await stage(store, [group("claude", "sess-1", [{ id: "f1", rev: 1 }])]);
+    const first = await run(store);
+    expect(first.lines).toMatchObject({ materialized: 1, written: 1 });
+    // The rerun after a lost marker reads canonical, finds the exact line, writes nothing.
+    await store.delete(objectKey(key + DRAINED_SUFFIX));
+    const again = await run(store);
+    expect(again.lines).toMatchObject({ materialized: 0, written: 0, already_stored: 1 });
+    expect((await canonical(store)).get("sess-1")).toEqual(["f1@1"]);
+  });
+
+  test("supersession: the newer revision wins and an older revision never overwrites it, in either drain order", async () => {
+    for (const order of ["old-first", "new-first"] as const) {
+      const store = await scratch();
+      // The slot names revision 3 (SQL's current); the backlog holds revisions 2 and 3.
+      await fullSlots(store, [{ id: "r", rev: 3 }]);
+      const old = () => stage(store, [group("claude", "sess-1", [{ id: "r", rev: 2 }])]);
+      const neu = () => stage(store, [group("claude", "sess-1", [{ id: "r", rev: 3 }])]);
+      if (order === "old-first") { await old(); await run(store); await neu(); await run(store); }
+      else { await neu(); await run(store); await old(); await run(store); }
+      expect((await canonical(store)).get("sess-1")).toEqual(["r@3"]);
+      expect(await storedEntry(store, "r")).toEqual([3, null, sha("r:3"), SESS1, 0, 0]);
+      const proof = await verify(store);
+      expect(proof.failures).toEqual([]);
+      expect(proof).toMatchObject({ ok: true, exact: 1 });
+    }
+  });
+
+  test("supersession: within one stage the higher revision is materialized and the lower one is stale", async () => {
+    const store = await scratch();
+    await fullSlots(store, [{ id: "r", rev: 5 }]);
+    await stage(store, [group("claude", "sess-1", [{ id: "r", rev: 4 }, { id: "r", rev: 5 }])]);
+    const summary = await run(store);
+    expect(summary.lines).toMatchObject({ stale: 1, materialized: 1, written: 1 });
+    expect((await canonical(store)).get("sess-1")).toEqual(["r@5"]);
+    expect(await verify(store)).toMatchObject({ ok: true, exact: 1 });
+  });
+
+  test("supersession: a later admission's higher revision is never overwritten by the backlog", async () => {
+    const store = await scratch();
+    await fullSlots(store, [{ id: "r", rev: 2 }]);
+    // The S3 path admitted revision 7 after the marker: its canonical line, then its index entry (the claim's commit).
+    await writeGroups({ store, keyRoot: ROOT }, { ...TENANT, originId: ORIGIN, batchDigest: sha("live-7") }, [group("claude", "sess-1", [{ id: "r", rev: 7 }])], new Date(RECEIVED));
+    await seedIndex(store, [{ recordId: "r", revision: 7, revisionId: "r:r7", digest: sha("r:7"), sessionKey: SESS1, epoch: 0, resets: 0 }]);
+    await stage(store, [group("claude", "sess-1", [{ id: "r", rev: 2 }])]);
+    const summary = await run(store);
+    expect(summary.lines).toMatchObject({ stale: 1, written: 0, materialized: 0 });
+    expect(await storedEntry(store, "r")).toEqual([7, "r:r7", sha("r:7"), SESS1, 0, 0]);
+    // The admission's bytes are canonical at revision 7, but no staged line carries revision 7's digest, so S3 alone
+    // cannot bind them to it: non-qualifying (winner_digest_unproven, record-level), distinct from missing or corrupt.
+    const proof = await verify(store);
+    expect(proof).toMatchObject({ ok: false, exact: 0, superseded_later: 0, winners_digest_unproven: 1 });
+    expect(proof.failures).toEqual([{ kind: "winner_digest_unproven", ref: sha(JSON.stringify([TENANT.orgId, TENANT.workspaceId, TENANT.userId, ORIGIN, "r"])) }]);
+    expect(proof.counts).toMatchObject({ missing: 0, mismatch: 0, unrecoverable: 0, winner_unbound: 0 });
+    expect((await canonical(store)).get("sess-1")).toEqual(["r@7"]);
+  });
+
+  test("a winning revision with neither recoverable staged bytes nor canonical bytes is refused, record by record", async () => {
+    const store = await scratch();
+    // SQL's slot names revision 2; the only staged bytes are revision 1 (stale), and nothing is canonical.
+    await fullSlots(store, [{ id: "r", rev: 2 }, { id: "ok", rev: 1 }]);
+    await stage(store, [group("claude", "sess-1", [{ id: "r", rev: 1 }, { id: "ok", rev: 1 }])]);
+    const summary = await run(store);
+    expect(summary.lines).toMatchObject({ stale: 1, materialized: 1 });
+    const proof = await verify(store);
+    expect(proof.ok).toBe(false);
+    expect(proof.counts).toMatchObject({ unrecoverable: 1, missing: 0, index_missing: 0 });
+    expect(proof.exact).toBe(1);
+    // A slot of a session the backlog never staged (its stage vanished), located by its owner stub: refused too.
+    await s3LedgerObjects(store, ROOT).registerOwner(ownerKey("claude", "sess-9"), { v: 1, originId: ORIGIN, source: "claude", sessionId: "sess-9", epoch: 0, resets: 0 });
+    await seedIndex(store, [{ recordId: "gone", revision: 1, revisionId: "gone:r1", digest: sha("gone:1"), sessionKey: sessionKeyHash("claude", "sess-9"), epoch: 0, resets: 0 }]);
+    expect((await verify(store)).counts.unrecoverable).toBe(2);
+  });
+
+  test("preexisting canonical records outside the backlog are preserved; the drain introduces nothing unexpected", async () => {
+    const store = await scratch();
+    const target = { store, keyRoot: ROOT };
+    const batch = { ...TENANT, originId: ORIGIN };
+    // Before the buffered era: sess-1 already holds an older record and a superseded revision of another.
+    await writeGroups(target, { ...batch, batchDigest: sha("legacy") }, [group("claude", "sess-1", [{ id: "old", rev: 1 }, { id: "a1", rev: 1 }])], new Date(RECEIVED));
+    await seedIndex(store, [{ recordId: "old", revision: 1, revisionId: null, digest: null, sessionKey: SESS1, epoch: 0, resets: 0 }]);
+    await fullSlots(store, [{ id: "a1", rev: 2 }]);
+    await stage(store, [group("claude", "sess-1", [{ id: "a1", rev: 2 }])]);
+    await refreshVerdicts(store);
+    const baseline = await snapshotCanonical({ store, keyRoot: ROOT, orgId: TENANT.orgId, decompress }, deps(store));
+    await run(store);
+    expect((await canonical(store)).get("sess-1")).toEqual(["old@1", "a1@1", "a1@2"]);
+    const proof = await verifyDrainMaterialization({ store, keyRoot: ROOT, orgId: TENANT.orgId, decompress, baseline }, deps(store));
+    expect(proof.failures).toEqual([]);
+    expect(proof).toMatchObject({ ok: true, exact: 1, baseline_preserved: 2 });
+    // Without the baseline the same lines are not attributable: fail closed.
+    expect((await verify(store)).counts.unexpected).toBe(2);
+    // A line the drain did not account for, written after the baseline, is unexpected even with it.
+    await writeGroups(target, { ...batch, batchDigest: sha("rogue") }, [group("claude", "sess-1", [{ id: "zz", rev: 1 }])], new Date(RECEIVED));
+    const after = await verifyDrainMaterialization({ store, keyRoot: ROOT, orgId: TENANT.orgId, decompress, baseline }, deps(store));
+    expect(after.counts.unexpected).toBe(1);
+  });
+
+  test("erase: deleted sessions, lines SQL does not keep, and not-live or unacknowledged stages are never materialized nor resurrected", async () => {
+    const store = await scratch();
+    // The FULL seeded the owned slots, including a session erased since (an index entry the fence later forgets). SQL
+    // names no slot for a line it hides (not body-accepted, not live, unacknowledged): those records have no winner.
+    await fullSlots(store, [{ id: "k1", rev: 1 }, { id: "e1", rev: 1, session: "sess-2" }]);
+    await putFence(store, { deletions: [{ originId: ORIGIN, sessions: [["claude", "sess-2"]] }] });
+    const keep = await stage(store, [group("claude", "sess-1", [{ id: "k1", rev: 1 }, { id: "nk", rev: 1 }]), group("claude", "sess-2", [{ id: "e1", rev: 1 }])], { keep: [[0], [0]] });
+    await stage(store, [group("claude", "sess-1", [{ id: "nl", rev: 1 }])], { live: false });
+    await stage(store, [group("claude", "sess-1", [{ id: "ua", rev: 1 }])], { accepted: false });
+    const summary = await run(store);
+    expect(summary.lines).toMatchObject({ written: 1, materialized: 1, fenced: 1, not_kept: 1 });
+    expect(summary.objects).toMatchObject({ drained: 1, stage_not_live: 1, stage_unacknowledged: 1 });
+    const lines = await canonical(store);
+    expect(lines.get("sess-1")).toEqual(["k1@1"]);
+    expect(lines.has("sess-2")).toBe(false);
+    const lines2 = await canonical(store);
+    expect(lines2.has("sess-2")).toBe(false);
+    // The unacknowledged stage has no sidecar: no exported verdict, refused by the proof (never assumed unacknowledged).
+    const proof = await verify(store);
+    expect(proof.failures.map((f) => f.kind)).toEqual(["no_verdict"]);
+    expect(proof).toMatchObject({ ok: false, exact: 1, excluded_absent: 3 });
+    // Resurrection: a rerun after a lost marker writes none of them.
+    await store.delete(objectKey(keep + DRAINED_SUFFIX));
+    const again = await run(store);
+    expect(again.lines).toMatchObject({ written: 0, materialized: 0 });
+    expect((await canonical(store)).get("sess-1")).toEqual(["k1@1"]);
+    expect((await canonical(store)).has("sess-2")).toBe(false);
+    expect(await verify(store)).toMatchObject({ ok: false, exact: 1, counts: { no_verdict: 1 } });
+  });
+
+  test("no exported verdict: an absent sidecar, and a stage that arrives after the export completed, are refused", async () => {
+    const store = await scratch();
+    await fullSlots(store, [{ id: "a1", rev: 1 }]);
+    await stage(store, [group("claude", "sess-1", [{ id: "a1", rev: 1 }])]);
+    await run(store);
+    expect(await verify(store)).toMatchObject({ ok: true, exact: 1 });
+    // A later admission's SQL acceptance of the late stage (the FULL catch-up indexes its slot).
+    await fullSlots(store, [{ id: "late", rev: 1 }]);
+    // A stage staged after the export's completion object: the drain never writes it (stage_unacknowledged), and the
+    // proof cannot tell "SQL refused it" from "the export never saw it", so it refuses rather than excluding it.
+    await stage(store, [group("claude", "sess-1", [{ id: "late", rev: 1 }])], { accepted: false });
+    const drained = await run(store);
+    expect(drained.objects.stage_unacknowledged).toBe(1);
+    expect((await canonical(store)).get("sess-1")).toEqual(["a1@1"]);
+    const proof = await verify(store);
+    expect(proof.ok).toBe(false);
+    expect(proof.counts).toMatchObject({ no_verdict: 1, unrecoverable: 1 });
+  });
+
+  test("erase: a session deleted after an earlier drain of it is reported erased_present until the eraser removes it", async () => {
+    const store = await scratch();
+    await fullSlots(store, [{ id: "e1", rev: 1, session: "sess-2" }]);
+    await stage(store, [group("claude", "sess-2", [{ id: "e1", rev: 1 }])]);
+    await run(store);
+    expect(await verify(store)).toMatchObject({ ok: true, exact: 1 });
+    await putFence(store, { deletions: [{ originId: ORIGIN, sessions: [["claude", "sess-2"]] }] });
+    const proof = await verify(store);
+    expect(proof.ok).toBe(false);
+    expect(proof.counts.erased_present).toBe(1);
+  });
+
+  test("a withheld line whose bytes another writer made canonical, and which the index names as winner, is not erased", async () => {
+    const store = await scratch();
+    const target = { store, keyRoot: ROOT };
+    // m2's custody is another writer's: SQL keeps no line for it in this stage, its slot names (1, digest).
+    await writeGroups(target, { ...TENANT, originId: ORIGIN, batchDigest: sha("independent-m2") }, [group("claude", "sess-1", [{ id: "m2", rev: 1 }])], new Date(RECEIVED));
+    await fullSlots(store, [{ id: "m1", rev: 1 }, { id: "m2", rev: 1 }]);
+    await stage(store, [group("claude", "sess-1", [{ id: "m1", rev: 1 }, { id: "m2", rev: 1 }])], { keep: [[0]] });
+    const summary = await run(store);
+    expect(summary.lines).toMatchObject({ materialized: 1, not_kept: 1 });
+    expect((await canonical(store)).get("sess-1")).toEqual(["m2@1", "m1@1"]);
+    const proof = await verify(store);
+    expect(proof.failures).toEqual([]);
+    expect(proof).toMatchObject({ ok: true, exact: 1, index_winners_canonical: 1 });
+    // The same withheld line with no index winner (its slot forgotten or never owned) is excluded yet readable: refused.
+    const store2 = await scratch();
+    await writeGroups({ store: store2, keyRoot: ROOT }, { ...TENANT, originId: ORIGIN, batchDigest: sha("independent-m2") }, [group("claude", "sess-1", [{ id: "m2", rev: 1 }])], new Date(RECEIVED));
+    await fullSlots(store2, [{ id: "m1", rev: 1 }]);
+    await stage(store2, [group("claude", "sess-1", [{ id: "m1", rev: 1 }, { id: "m2", rev: 1 }])], { keep: [[0]] });
+    await run(store2);
+    expect((await verify(store2)).counts.erased_present).toBe(1);
+  });
+
+  /** Rewrite one stored index entry in place (the shard object), as a corrupted or foreign index would hold it. */
+  async function rewriteEntry(store: ObjectStore, recordId: string, edit: (e: unknown[]) => unknown[]) {
+    const key = KEYS.revisions(ORIGIN, recordId);
+    const doc = await readJson(store, key);
+    doc.records[recordId] = edit([...doc.records[recordId]]);
+    await store.put(objectKey(key), enc.encode(JSON.stringify(doc)));
+  }
+
+  test("equal revision: the winner must carry the staged original's digest and session; canonical bytes alone never qualify", async () => {
+    for (const change of ["control", "digest", "session"] as const) {
+      const store = await scratch();
+      await fullSlots(store, [{ id: "r", rev: 3 }]);
+      await stage(store, [group("claude", "sess-1", [{ id: "r", rev: 3 }])]);
+      await run(store);
+      expect((await canonical(store)).get("sess-1")).toEqual(["r@3"]);
+      // Same revision, same canonical bytes; only the index winner's digest, or its session, is replaced.
+      if (change === "digest") await rewriteEntry(store, "r", (e) => { e[2] = "d".repeat(64); return e; });
+      if (change === "session") {
+        await s3LedgerObjects(store, ROOT).registerOwner(ownerKey("claude", "sess-2"), { v: 1, originId: ORIGIN, source: "claude", sessionId: "sess-2", epoch: 0, resets: 0 });
+        await rewriteEntry(store, "r", (e) => { e[3] = SESS2; return e; });
+      }
+      const proof = await verify(store);
+      if (change === "control") {
+        expect(proof.failures).toEqual([]);
+        expect(proof).toMatchObject({ ok: true, exact: 1 });
+      } else {
+        expect(proof.ok).toBe(false);
+        expect(proof.exact).toBe(0);
+        expect(proof.failures).toEqual([{ kind: change === "digest" ? "winner_digest_mismatch" : "winner_session_mismatch", ref: sha(JSON.stringify([TENANT.orgId, TENANT.workspaceId, TENANT.userId, ORIGIN, "r"])) }]);
+      }
+    }
+  });
+
+  test("a bound full-entry winner passes: a staged original with that identity, revision and digest, canonical as is", async () => {
+    const store = await scratch();
+    await fullSlots(store, [{ id: "r", rev: 2 }]);
+    // The S3 path admitted revision 7 (full entry); the same record at revision 7, with that digest, is also staged
+    // (withheld from this stage's custody), so its verified canonical form binds the admission's bytes.
+    await writeGroups({ store, keyRoot: ROOT }, { ...TENANT, originId: ORIGIN, batchDigest: sha("live-7") }, [group("claude", "sess-1", [{ id: "r", rev: 7 }])], new Date(RECEIVED));
+    await seedIndex(store, [{ recordId: "r", revision: 7, revisionId: "r:r7", digest: sha("r:7"), sessionKey: SESS1, epoch: 0, resets: 0 }]);
+    await stage(store, [group("claude", "sess-1", [{ id: "r", rev: 2 }, { id: "r", rev: 7 }])], { keep: [[0]] });
+    await run(store);
+    const proof = await verify(store);
+    expect(proof.failures).toEqual([]);
+    expect(proof).toMatchObject({ ok: true, superseded_later: 1, winners_digest_unproven: 0 });
+  });
+
+  test("a slot-form winner with canonical bytes at its revision that no staged line binds to its digest is refused", async () => {
+    const store = await scratch();
+    // SQL's slot names (1, sha("w:1")); the only staged line for w carries another digest (a rejected candidate), and
+    // canonical holds some line at revision 1 written by another path: nothing proves those are the winning bytes.
+    await writeGroups({ store, keyRoot: ROOT }, { ...TENANT, originId: ORIGIN, batchDigest: sha("other-w") }, [group("claude", "sess-1", [{ id: "w", rev: 1, digest: "c".repeat(64) }])], new Date(RECEIVED));
+    await fullSlots(store, [{ id: "w", rev: 1 }, { id: "k", rev: 1 }]);
+    await stage(store, [group("claude", "sess-1", [{ id: "k", rev: 1 }, { id: "w", rev: 1, digest: "c".repeat(64) }])], { keep: [[0]] });
+    await run(store);
+    const proof = await verify(store);
+    expect(proof.ok).toBe(false);
+    expect(proof.failures.map((f) => f.kind)).toEqual(["winner_unbound"]);
+    expect(proof.exact).toBe(1);
+  });
+
+  test("the verifier refuses an org without its accepted-stage export completion", async () => {
+    const store = await scratch({ exportComplete: false });
+    expect(await verify(store)).toMatchObject({ ok: false, counts: { export_missing: 1 } });
+  });
+
+  test("the verifier refuses an excluded line, a changed record, and an unreadable chunk", async () => {
+    const store = await scratch();
+    await fullSlots(store, [{ id: "k1", rev: 1 }]);
+    await stage(store, [group("claude", "sess-1", [{ id: "k1", rev: 1 }, { id: "nk", rev: 1 }])], { keep: [[0]] });
+    await run(store);
+    expect(await verify(store)).toMatchObject({ ok: true, exact: 1, excluded_absent: 1 });
+    const target = { store, keyRoot: ROOT };
+    const batch = { ...TENANT, originId: ORIGIN };
+    // A line SQL does not keep, written by another path.
+    await writeGroups(target, { ...batch, batchDigest: sha("rogue-1") }, [group("claude", "sess-1", [{ id: "nk", rev: 1 }])], new Date(RECEIVED));
+    expect((await verify(store)).counts.erased_present).toBe(1);
+    // The same record and revision with other content.
+    const other = group("claude", "sess-1", [{ id: "k1", rev: 1 }]);
+    other.lines = other.lines.map((l) => l.replace("t-k1-1", "changed"));
+    await writeGroups(target, { ...batch, batchDigest: sha("rogue-2") }, [other], new Date(RECEIVED));
+    const changed = await verify(store);
+    expect(changed.counts.mismatch).toBe(1);
+    expect(changed.counts.unexpected).toBe(1);
+    // A listed chunk gone: unreadable, never "absent".
+    const chunk = (await allKeys(store, `${ROOT}/${TENANT.orgId}/v1`)).find((k) => k.includes("/raw/"))!;
+    await store.delete(objectKey(chunk));
+    expect((await verify(store)).counts.unreadable).toBeGreaterThan(0);
+  });
+
+  test("an old false-success marker: verification catches it, rematerialize writes only the missing bytes", async () => {
+    const store = await scratch();
+    await fullSlots(store, [{ id: "a1", rev: 1 }, { id: "a2", rev: 1 }, { id: "e1", rev: 1, session: "sess-2" }]);
+    const key = await stage(store, [group("claude", "sess-1", [{ id: "a1", rev: 1 }, { id: "a2", rev: 1 }]), group("claude", "sess-2", [{ id: "e1", rev: 1 }])]);
+    await refreshVerdicts(store);
+    // main's drain at this point: every line already_stored, no canonical byte, the object marked drained (no materialization).
+    const legacy = { v: 1, kind: "buffered-drained", outcome: "drained", at: RECEIVED, staged_sha256: sha(await readAll(await store.get(objectKey(key)))), sessions_written: 0,
+      lines: { candidate: 3, written: 0, fenced: 0, stale: 0, already_stored: 3, revision_conflict: 0, not_kept: 0 } };
+    await store.put(objectKey(key + DRAINED_SUFFIX), enc.encode(JSON.stringify(legacy)));
+    // An erasure after the false success: sess-2 must not come back through the recovery.
+    await putFence(store, { deletions: [{ originId: ORIGIN, sessions: [["claude", "sess-2"]] }] });
+    const plain = await run(store);
+    expect(plain.objects.already_drained).toBe(1);
+    const caught = await verify(store);
+    expect(caught.ok).toBe(false);
+    expect(caught.counts.missing).toBe(2);
+    // The dry run reports what the recovery would write.
+    const dry = await run(store, { dryRun: true, rematerialize: true });
+    expect(dry).toMatchObject({ rematerialize_revisited: 1, objects: { would_drain: 1 }, lines: { materialized: 2, fenced: 1 } });
+    expect((await canonical(store)).size).toBe(0);
+    const recovered = await run(store, { rematerialize: true });
+    expect(recovered).toMatchObject({ rematerialize_revisited: 1, objects: { drained: 1 }, lines: { materialized: 2, written: 2, fenced: 1 } });
+    const lines = await canonical(store);
+    expect(lines.get("sess-1")).toEqual(["a1@1", "a2@1"]);
+    expect(lines.has("sess-2")).toBe(false);
+    expect(await verify(store)).toMatchObject({ ok: true, exact: 2 });
+    // The legacy marker stays (create-only); a further recovery run revisits it and writes nothing.
+    expect((await readJson(store, key + DRAINED_SUFFIX)).materialization).toBeUndefined();
+    const again = await run(store, { rematerialize: true });
+    expect(again).toMatchObject({ rematerialize_revisited: 1, lines: { written: 0, materialized: 0, already_stored: 2 } });
+    expect(await verify(store)).toMatchObject({ ok: true, exact: 2 });
+  });
+
+  test("legacy repair over a batch-digest dedupe entry whose chunk is gone: verified before success, refused, idempotent", async () => {
+    const store = await scratch();
+    await fullSlots(store, [{ id: "a1", rev: 1 }]);
+    const key = await stage(store, [group("claude", "sess-1", [{ id: "a1", rev: 1 }])]);
+    await run(store);
+    // The manifest names this batch digest (dedupe entry) but its chunk object is missing; the marker is a legacy one.
+    const chunk = (await allKeys(store, `${ROOT}/${TENANT.orgId}/v1`)).find((k) => k.includes("/raw/"))!;
+    await store.delete(objectKey(chunk));
+    await store.delete(objectKey(key + DRAINED_SUFFIX));
+    await store.put(objectKey(key + DRAINED_SUFFIX), enc.encode(JSON.stringify({ v: 1, kind: "buffered-drained", outcome: "drained", staged_sha256: sha(await readAll(await store.get(objectKey(key)))) })));
+    const manifests = await manifestRevisions(store);
+    const first = await run(store, { rematerialize: true });
+    expect(first.objects).toMatchObject({ materialization_unverified: 1, drained: 0 });
+    expect(await verify(store)).toMatchObject({ ok: false });
+    expect((await verify(store)).counts.unreadable).toBeGreaterThan(0);
+    // Idempotent: a rerun refuses the same way and writes no manifest revision (the user stays held: fail closed).
+    const keys = await allKeys(store, `${ROOT}/${TENANT.orgId}/v1`);
+    const second = await run(store, { rematerialize: true });
+    expect(second.objects.drained).toBe(0);
+    expect(await manifestRevisions(store)).toEqual(manifests);
+    expect(await allKeys(store, `${ROOT}/${TENANT.orgId}/v1`)).toEqual(keys);
+  });
+
+  test("baseline: a preexisting line later erased is erased_present; a lost or altered baseline line is baseline_lost", async () => {
+    const store = await scratch();
+    const target = { store, keyRoot: ROOT };
+    const batch = { ...TENANT, originId: ORIGIN };
+    await writeGroups(target, { ...batch, batchDigest: sha("legacy-1") }, [group("claude", "sess-1", [{ id: "old", rev: 1 }])], new Date(RECEIVED));
+    await writeGroups(target, { ...batch, batchDigest: sha("legacy-2") }, [group("claude", "sess-2", [{ id: "old2", rev: 1 }])], new Date(RECEIVED));
+    await fullSlots(store, [{ id: "a1", rev: 1 }, { id: "b1", rev: 1, session: "sess-2" }]);
+    await stage(store, [group("claude", "sess-1", [{ id: "a1", rev: 1 }]), group("claude", "sess-2", [{ id: "b1", rev: 1 }])]);
+    await refreshVerdicts(store);
+    const baseline = await snapshotCanonical({ store, keyRoot: ROOT, orgId: TENANT.orgId, decompress }, deps(store));
+    await run(store);
+    const withBaseline = () => verifyDrainMaterialization({ store, keyRoot: ROOT, orgId: TENANT.orgId, decompress, baseline }, deps(store));
+    expect(await withBaseline()).toMatchObject({ ok: true, exact: 2, baseline_preserved: 2 });
+    // sess-2 is erased after the drain: every readable line of it is erased_present, the baseline line included.
+    await putFence(store, { deletions: [{ originId: ORIGIN, sessions: [["claude", "sess-2"]] }] });
+    expect((await withBaseline()).counts.erased_present).toBe(2);
+    // A baseline line of a live session that is no longer readable as it was (lost, or altered into other bytes).
+    const [sk1, lines1] = [...baseline.sessions].find(([k]) => k.includes('"sess-1"'))!;
+    const altered = { sessions: new Map(baseline.sessions).set(sk1, [...lines1, lines1[0]!.replace('"old"', '"was-here"')]) };
+    const lost = await verifyDrainMaterialization({ store, keyRoot: ROOT, orgId: TENANT.orgId, decompress, baseline: altered }, deps(store));
+    expect(lost.counts.baseline_lost).toBe(1);
+  });
+
+  /**
+   * The paused-writer race, pinned as main behaves today (design input for W2, docs/design/org-bridge-gate.md): the
+   * manifest PUT of the s2 group is parked after the drain's last check, the erase lands, the PUT resumes. These tests
+   * read the canonical layout immediately after resumption, before any repair, and record what a reader would see.
+   */
+  function parkedStore(store: ObjectStore, match: (key: string) => boolean) {
+    let parked!: () => void;
+    const gate = new Promise<void>((r) => (parked = r));
+    let reached!: () => void;
+    const atGate = new Promise<void>((r) => (reached = r));
+    let armed = true;
+    const s: ObjectStore = new Proxy(store, {
+      get(target, prop) {
+        const v = (target as unknown as Record<PropertyKey, unknown>)[prop];
+        if (prop !== "put") return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(target) : v;
+        return async (k: unknown, ...rest: unknown[]) => {
+          if (armed && match(String(k))) { armed = false; reached(); await gate; }
+          return (v as (...a: unknown[]) => unknown).apply(target, [k, ...rest]);
+        };
+      },
+    });
+    return { store: s, atGate, resume: () => parked() };
+  }
+
+  test("race (erase commits while a manifest PUT is parked): today the resumed PUT makes erased bytes readable; re-arm only", async () => {
+    const store = await scratch();
+    await fullSlots(store, [{ id: "k1", rev: 1 }, { id: "e1", rev: 1, session: "sess-2" }]);
+    const key = await stage(store, [group("claude", "sess-1", [{ id: "k1", rev: 1 }]), group("claude", "sess-2", [{ id: "e1", rev: 1 }])]);
+    const p = parkedStore(store, (k) => k.includes("/s=sess-2/") && k.endsWith("/manifest.json"));
+    await refreshVerdicts(store);
+    const running = run(p.store, {}, { refresh: false });
+    await p.atGate;
+    // The erase of sess-2 (S3-visible here: the control mirror's fence deletion) commits while the PUT is parked.
+    await putFence(store, { deletions: [{ originId: ORIGIN, sessions: [["claude", "sess-2"]] }] });
+    p.resume();
+    const summary = await running;
+    // Immediately after resumption, before any repair: the erased session's bytes are readable.
+    const visible = await canonical(store);
+    expect(visible.get("sess-2")).toEqual(["e1@1"]);
+    expect(visible.get("sess-1")).toEqual(["k1@1"]);
+    // The commit's fence re-read caught it: re-armed for the eraser, its index entry dropped, still marked drained.
+    expect(summary.rearmed).toBe(1);
+    expect(await exists(store, rearmKey("claude", "sess-2"))).toBe(true);
+    expect(await exists(store, key + DRAINED_SUFFIX)).toBe(true);
+    // The verifier reports the erased bytes record by record until the eraser removes them.
+    expect(await verify(store)).toMatchObject({ ok: false, counts: { erased_present: 1 }, exact: 1 });
+  });
+
+  test("race with a SQL-only erase: nothing on S3 moves, so today neither the drain nor the S3 verifier can see it (the W2 gap)", async () => {
+    const store = await scratch();
+    await fullSlots(store, [{ id: "e1", rev: 1, session: "sess-2" }]);
+    await stage(store, [group("claude", "sess-2", [{ id: "e1", rev: 1 }])]);
+    const p = parkedStore(store, (k) => k.includes("/s=sess-2/") && k.endsWith("/manifest.json"));
+    await refreshVerdicts(store);
+    const running = run(p.store, {}, { refresh: false });
+    await p.atGate;
+    // A SQL-only erasure source commits here (no fence, journal or object changes): nothing for an S3 reader to observe.
+    p.resume();
+    const summary = await running;
+    expect(summary.objects.drained).toBe(1);
+    expect(summary.rearmed).toBe(0);
+    expect((await canonical(store)).get("sess-2")).toEqual(["e1@1"]);
+    // The S3-only proof passes: it has no input that names the erasure. Exclusion needs the SQL visibility decision.
+    expect((await verify(store)).ok).toBe(true);
+  });
+
+  test("race, reverse order (the erase commits after the resumed PUT): the bytes were published first, then re-armed", async () => {
+    const store = await scratch();
+    await fullSlots(store, [{ id: "e1", rev: 1, session: "sess-2" }]);
+    await stage(store, [group("claude", "sess-2", [{ id: "e1", rev: 1 }])]);
+    const summary = await run(store);
+    expect(summary.objects.drained).toBe(1);
+    await putFence(store, { deletions: [{ originId: ORIGIN, sessions: [["claude", "sess-2"]] }] });
+    expect((await canonical(store)).get("sess-2")).toEqual(["e1@1"]);
+    expect(await verify(store)).toMatchObject({ ok: false, counts: { erased_present: 1 } });
+  });
+
+  test("a marker another writer created first (an erase's) is never counted drained: what was written is re-armed", async () => {
+    const store = await scratch();
+    await fullSlots(store, [{ id: "a1", rev: 1 }]);
+    const key = await stage(store, [group("claude", "sess-1", [{ id: "a1", rev: 1 }])]);
+    // The erase pre-creates the stage's marker while this run's write is in flight (after its last check).
+    const racing: ObjectStore = new Proxy(store, {
+      get(target, prop) {
+        const v = (target as unknown as Record<PropertyKey, unknown>)[prop];
+        if (prop !== "put") return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(target) : v;
+        return async (k: unknown, ...rest: unknown[]) => {
+          if (String(k) === key + DRAINED_SUFFIX && !(await exists(target, key + DRAINED_SUFFIX)))
+            await target.put(objectKey(key + DRAINED_SUFFIX), enc.encode(JSON.stringify({ v: 1, kind: "buffered-drained", outcome: "erased" })));
+          return (v as (...a: unknown[]) => unknown).apply(target, [k, ...rest]);
+        };
+      },
+    });
+    const summary = await run(racing);
+    expect(summary.objects).toMatchObject({ drained: 0, marker_foreign: 1 });
+    expect(summary.rearmed).toBe(1);
+    expect(await exists(store, rearmKey("claude", "sess-1"))).toBe(true);
+    expect((await readJson(store, key + DRAINED_SUFFIX)).outcome).toBe("erased");
+    // An outcome the proof does not know refuses the stage (never silently excluded).
+    expect(await verify(store)).toMatchObject({ ok: false, counts: { marker_invalid: 1 } });
+    // A later run never drains it.
+    expect((await run(store)).objects).toMatchObject({ already_drained: 1, drained: 0 });
+  });
+
+  test("a lost marker ACK is settled by read-back: this run's own marker (same digest) counts drained", async () => {
+    const store = await scratch();
+    await fullSlots(store, [{ id: "a1", rev: 1 }]);
+    const key = await stage(store, [group("claude", "sess-1", [{ id: "a1", rev: 1 }])]);
+    let lost = false;
+    const lossy: ObjectStore = new Proxy(store, {
+      get(target, prop) {
+        const v = (target as unknown as Record<PropertyKey, unknown>)[prop];
+        if (prop !== "put") return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(target) : v;
+        return async (k: unknown, ...rest: unknown[]) => {
+          const out = await (v as (...a: unknown[]) => Promise<unknown>).apply(target, [k, ...rest]);
+          if (String(k) === key + DRAINED_SUFFIX && !lost) { lost = true; throw new ObjectStoreError("precondition_failed", "fs", "lost ack"); }
+          return out;
+        };
+      },
+    });
+    const summary = await run(lossy);
+    expect(summary.objects).toMatchObject({ drained: 1, marker_foreign: 0 });
+  });
+
+  test("rematerialize never revisits a current marker or a pre_reset one", async () => {
+    const store = await scratch();
+    await fullSlots(store, [{ id: "a1", rev: 1 }]);
+    const key = await stage(store, [group("claude", "sess-1", [{ id: "a1", rev: 1 }])]);
+    await run(store);
+    expect((await readJson(store, key + DRAINED_SUFFIX)).materialization).toBe(1);
+    const pre = await stage(store, [group("claude", "sess-1", [{ id: "a2", rev: 1 }])]);
+    await store.put(objectKey(pre + DRAINED_SUFFIX), enc.encode(JSON.stringify({ v: 1, kind: "buffered-drained", outcome: "pre_reset", staged_sha256: sha(await readAll(await store.get(objectKey(pre)))) })));
+    // A marker another writer owns (an erase pre-creating one, sessions-s3-admission-fence's proposal): final too.
+    const erased = await stage(store, [group("claude", "sess-1", [{ id: "a3", rev: 1 }])]);
+    await store.put(objectKey(erased + DRAINED_SUFFIX), enc.encode(JSON.stringify({ v: 1, kind: "buffered-drained", outcome: "erased" })));
+    const r = await run(store, { rematerialize: true });
+    expect(r).toMatchObject({ rematerialize_revisited: 0, objects: { already_drained: 3 } });
+    expect((await canonical(store)).get("sess-1")).toEqual(["a1@1"]);
+    // pre_reset over these bytes is excluded; the unknown `erased` outcome is refused, never silently excluded.
+    expect(await verify(store)).toMatchObject({ ok: false, exact: 1, counts: { marker_invalid: 1 } });
+  });
+
+  test("the verifier refuses a malformed marker, a marker over other bytes, and a sidecar bound to other bytes", async () => {
+    for (const bad of ["marker_garbage", "marker_other_digest", "sidecar_other_digest", "sidecar_garbage"] as const) {
+      const store = await scratch();
+      await fullSlots(store, [{ id: "a1", rev: 1 }]);
+      const key = await stage(store, [group("claude", "sess-1", [{ id: "a1", rev: 1 }])]);
+      await run(store);
+      expect(await verify(store)).toMatchObject({ ok: true });
+      if (bad === "marker_garbage") { await store.delete(objectKey(key + DRAINED_SUFFIX)); await store.put(objectKey(key + DRAINED_SUFFIX), enc.encode("{not json")); }
+      if (bad === "marker_other_digest") {
+        const m = await readJson(store, key + DRAINED_SUFFIX);
+        await store.delete(objectKey(key + DRAINED_SUFFIX));
+        await store.put(objectKey(key + DRAINED_SUFFIX), enc.encode(JSON.stringify({ ...m, staged_sha256: "0".repeat(64) })));
+      }
+      if (bad === "sidecar_other_digest") {
+        const m = await readJson(store, key + ACCEPTED_SUFFIX);
+        await store.put(objectKey(key + ACCEPTED_SUFFIX), enc.encode(JSON.stringify({ ...m, stage_sha256: "0".repeat(64) })));
+      }
+      if (bad === "sidecar_garbage") await store.put(objectKey(key + ACCEPTED_SUFFIX), enc.encode("[]"));
+      const proof = await verify(store);
+      expect(proof.ok).toBe(false);
+      expect(proof.counts.marker_invalid).toBe(1);
+    }
+  });
+
+  test("a drain over an unreadable canonical session leaves the object for a rerun (canonical_unreadable), never marked", async () => {
+    const store = await scratch();
+    // A full entry (an earlier admission's commit): its canonical session must be read.
+    await seedIndex(store, [{ recordId: "a1", revision: 1, revisionId: "a1:r1", digest: sha("a1:1"), sessionKey: SESS1, epoch: 0, resets: 0 }]);
+    await stage(store, [group("claude", "sess-1", [{ id: "a0", rev: 1 }])], { batch: "first" });
+    await run(store);
+    const chunk = (await allKeys(store, `${ROOT}/${TENANT.orgId}/v1`)).find((k) => k.includes("/raw/"))!;
+    await store.delete(objectKey(chunk));
+    const key = await stage(store, [group("claude", "sess-1", [{ id: "a1", rev: 1 }])], { batch: "second" });
+    const summary = await run(store);
+    expect(summary.objects.canonical_unreadable).toBe(1);
+    expect(await exists(store, key + DRAINED_SUFFIX)).toBe(false);
+  });
+});
+
+// ---- the writer switch of a per-org cutover (org-bridge-gate.ts): the drain is the fallback writer ----
+describe("buffered drain: refuses an org once its bridge-complete record exists (direct/fallback writer exclusion)", () => {
+  const enrolled = (store: ObjectStore, o: Record<string, unknown> = {}) => store.put(objectKey(orgEnrollmentKey(ROOT, TENANT.orgId)), enc.encode(JSON.stringify({
+    v: 1, kind: "org-cutover-enrollment", orgId: TENANT.orgId, generation: 1, requestSha256: "d".repeat(64), state: "enrolled", withdrawn: null, writtenAtMs: 1, ...o })));
+  const bridged = (store: ObjectStore, gen = 1) => store.put(objectKey(orgBridgeKey(ROOT, TENANT.orgId, gen)), enc.encode(JSON.stringify({ v: 1, kind: "org-bridge-complete",
+    orgId: TENANT.orgId, generation: gen, requestSha256: "d".repeat(64), holdEpochSha256: "a".repeat(64), markerSha256: "b".repeat(64), releaseEvidenceSha256: "c".repeat(64), writtenAtMs: 1 })));
+  /** The store, with `hook` run (once) right after the first put whose key matches. */
+  const after = (store: ObjectStore, match: (key: string) => boolean, hook: () => Promise<unknown>) => {
+    let fired = false;
+    return new Proxy(store, {
+      get(target, prop) {
+        if (prop === "put") return async (...a: Parameters<ObjectStore["put"]>) => {
+          const r = await target.put(...a);
+          if (!fired && match(String(a[0]))) { fired = true; await hook(); }
+          return r;
+        };
+        const v = (target as unknown as Record<PropertyKey, unknown>)[prop];
+        return typeof v === "function" ? (v as (...x: unknown[]) => unknown).bind(target) : v;
+      },
+    });
+  };
+
+  test("a record present before the run: nothing written, nothing merged, not marked; any object there counts", async () => {
+    for (const body of ["valid", "garbage"]) {
+      const store = await scratch();
+      const key = await stage(store, [group("claude", "sess-1", [{ id: "r1", rev: 1 }])]);
+      await enrolled(store);
+      if (body === "valid") await bridged(store);
+      else await store.put(objectKey(orgBridgeKey(ROOT, TENANT.orgId, 1)), enc.encode("not json"));
+      const summary = await run(store);
+      expect(summary.objects).toMatchObject({ bridge_complete_drain_refused: 1, drained: 0 });
+      expect([...(await canonical(store)).keys()]).toEqual([]);
+      expect(await storedEntry(store, "r1")).toBeUndefined();
+      expect(await exists(store, key + DRAINED_SUFFIX)).toBe(false);
+    }
+  });
+
+  test("bridge_complete committed after the run's cached authority read, before the first canonical byte: refused, zero canonical bytes", async () => {
+    const base = await scratch();
+    const key = await stage(base, [group("claude", "sess-1", [{ id: "r1", rev: 1 }])]);
+    await enrolled(base);
+    // The ownership stubs are the last write before the canonical bytes (step 4b): the switch lands right after them.
+    const store = after(base, (k) => k.includes("/ledger/owners/"), () => bridged(base));
+    const summary = await run(store);
+    expect(summary.objects).toMatchObject({ bridge_complete_drain_refused: 1, drained: 0 });
+    expect([...(await canonical(base)).keys()]).toEqual([]);
+    expect(await storedEntry(base, "r1")).toBeUndefined();
+    expect(await exists(base, key + DRAINED_SUFFIX)).toBe(false);
+  });
+
+  test("a drain paused across bridge_complete (canonical bytes landed while open) merges no index entry and is not marked", async () => {
+    const base = await scratch();
+    const key = await stage(base, [group("claude", "sess-1", [{ id: "r1", rev: 1 }])]);
+    await enrolled(base);
+    const store = after(base, (k) => k.startsWith(`${ROOT}/${TENANT.orgId}/v1/`) && k.includes("/raw/"), () => bridged(base));
+    const summary = await run(store);
+    expect(summary.objects).toMatchObject({ bridge_complete_drain_refused: 1, drained: 0 });
+    // The bytes are there (they landed before the switch), but the fallback writer never makes them stored:
+    // the direct writer's claims judge r1 as never indexed, and a rerun refuses at once.
+    expect([...(await canonical(base)).keys()]).toHaveLength(1);
+    expect(await storedEntry(base, "r1")).toBeUndefined();
+    expect(await exists(base, key + DRAINED_SUFFIX)).toBe(false);
+    expect((await run(base)).objects).toMatchObject({ bridge_complete_drain_refused: 1, drained: 0 });
+  });
+
+  test("an unreadable enrollment writes nothing (bridge_state_unreadable); a withdrawn one or another generation's record leaves the drain open", async () => {
+    const store = await scratch();
+    const key = await stage(store, [group("claude", "sess-1", [{ id: "r1", rev: 1 }])]);
+    await store.put(objectKey(orgEnrollmentKey(ROOT, TENANT.orgId)), enc.encode("not json"));
+    expect((await run(store)).objects).toMatchObject({ drained: 0 });
+    expect([...(await canonical(store)).keys()]).toEqual([]);
+    // Generation 2 enrolled; generation 1's old record does not close it (the drain serves the new cutover).
+    await enrolled(store, { generation: 2 });
+    await bridged(store, 1);
+    expect((await run(store)).objects.drained).toBe(1);
+    expect(await exists(store, key + DRAINED_SUFFIX)).toBe(true);
+  });
+
+  test("without a record (the bridge still open) the same batch drains: the switch is the only difference", async () => {
+    const store = await scratch();
+    const key = await stage(store, [group("claude", "sess-1", [{ id: "r1", rev: 1 }])]);
+    await enrolled(store);
+    expect((await run(store)).objects.drained).toBe(1);
+    expect(await storedEntry(store, "r1")).toBeDefined();
+    expect(await exists(store, key + DRAINED_SUFFIX)).toBe(true);
   });
 });

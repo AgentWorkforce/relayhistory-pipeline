@@ -46,6 +46,12 @@
  *      absent. Then an equal or higher stored revision is skipped, counted as `stale` (lower),
  *      `already_stored` (equal, same digest) or `revision_conflict` (equal, another digest: never
  *      written, since the reader fold refuses it, relayhistory-transform.ts chooseRelayhistoryRevision).
+ *      An equal revision with the same digest is NOT taken as stored on the index's word: the FULL's revisions section
+ *      indexes every owned lazy slot with its digest, and for a buffered org those lines exist only in this backlog.
+ *      The session's canonical manifest is read (drain-materialization.ts readCanonicalSession, fail closed:
+ *      `canonical_unreadable`); the line is `already_stored` only when the canonical session holds that exact line,
+ *      else it is written (`materialized`) and its index entry stays as it is. drain-materialization.ts
+ *      verifyDrainMaterialization proves the result record by record.
  *   4b. Register the ownership stubs of the sessions to be written (ledger-s3 `registerOwner`) BEFORE any
  *      canonical write, as the claim does, then re-read the fence: if it moved, `fence_moved` (rerun).
  *   5. Write the surviving groups through the writer (`writeGroups` with the staged batch digest and
@@ -79,10 +85,11 @@ import { layoutComponent } from "../shared/layout-component.ts";
 import { journalKey } from "./async-admission.ts";
 import type { LedgerTenant } from "./ledger.ts";
 import {
-  entryForgotten, fenceAuthorityKey, fenceAuthorityStopKey, fenceEpoch, hasPendingReset, isDeletedForAdmission, newFence, orgFenceAuthorityKey, recordGeneration, s3LedgerObjects,
+  entryForgotten, fenceAuthorityKey, fenceAuthorityStopKey, orgBridgeKey, orgEnrollmentKey, validOrgEnrollment, fenceEpoch, hasPendingReset, isDeletedForAdmission, newFence, orgFenceAuthorityKey, recordGeneration, s3LedgerObjects,
   sessionKeyHash, validFenceAuthority, validOrgFenceAuthority, type FenceDoc, type FenceRead, type IndexEntry, type IndexEntryInput,
 } from "./ledger-s3.ts";
 import { fitLine } from "./oversize.ts";
+import { canonicalHolds, readCanonicalSession, type CanonicalLine } from "./drain-materialization.ts";
 import { routedRawChunkSealerDeps } from "../../packages/pipeline/src/lib/scrub-engine/index.ts";
 import { BUFFER_STAGE_MAX_BYTES, decodeStaged, type StagedHeader } from "./staging.ts";
 import {
@@ -97,6 +104,14 @@ import {
 } from "./writer.ts";
 
 export const DRAINED_SUFFIX = ".drained.json";
+/**
+ * W2: one effect of a `settled` stage marker. `answer` is the SQL publish answer; the chunk key and the raw (source,
+ * session) let the bridge's erasure replay re-arm the refused session (replaySettledRearms) and the reconciler
+ * republish an uncovered one (reconcileSettledEffects).
+ */
+export interface SettledEffect { answer: string; chunkKey: string; source: string; sessionId: string }
+/** Written into every `drained` marker since materialization (step 4): a marker without it may hide unwritten lines. */
+export const MATERIALIZATION_VERSION = 1;
 /**
  * 0005 step 0b: the accepted-stage export (accepted-stage-export.ts) writes one create-only sidecar per stage
  * whose receipt SQL acknowledged, and one completion object per org once that org's export is whole. The drain
@@ -345,11 +360,19 @@ export type ObjectOutcome =
   | "fence_authority_missing"
   | "fence_authority_invalid"
   | "fence_authority_stopped"
+  | "bridge_complete_drain_refused"
+  | "bridge_state_unreadable"
   | "user_hold"
   | "user_stopped"
   | "hold_failed"
   | "lock_lost"
   | "index_unreadable"
+  | "canonical_unreadable"
+  | "materialization_unverified"
+  | "marker_foreign"
+  | "settled"
+  | "publish_failed"
+  | "rearm_failed"
   | "write_failed"
   | "index_merge_failed"
   | "fence_recheck_failed"
@@ -365,7 +388,7 @@ export type ObjectOutcome =
 
 const OUTCOMES: ObjectOutcome[] = [
   "drained", "would_drain", "already_drained", "pre_reset", "redacted", "vanished", "corrupt", "key_mismatch",
-  "ambiguous_replacement", "fence_absent", "fence_unreadable", "journal_unreadable", "privacy_control_open", "reset_undeterminable", "reset_margin", "reset_in_flight", "control_pending", "fence_authority_missing", "fence_authority_invalid", "fence_authority_stopped", "user_hold", "user_stopped", "hold_failed", "lock_lost", "index_unreadable", "write_failed",
+  "ambiguous_replacement", "fence_absent", "fence_unreadable", "journal_unreadable", "privacy_control_open", "reset_undeterminable", "reset_margin", "reset_in_flight", "control_pending", "fence_authority_missing", "fence_authority_invalid", "fence_authority_stopped", "bridge_complete_drain_refused", "bridge_state_unreadable", "user_hold", "user_stopped", "hold_failed", "lock_lost", "index_unreadable", "canonical_unreadable", "materialization_unverified", "marker_foreign", "settled", "publish_failed", "rearm_failed", "write_failed",
   "index_merge_failed", "fence_recheck_failed", "fence_moved", "stage_unacknowledged", "stage_export_missing", "accepted_mismatch", "stage_not_live", "stage_superseded", "fence_moved_since_export", "marker_failed", "internal_error",
 ];
 
@@ -377,6 +400,10 @@ const OUTCOMES: ObjectOutcome[] = [
  */
 export const TERMINAL_OUTCOMES: ReadonlySet<ObjectOutcome> = new Set<ObjectOutcome>([
   "drained", "already_drained", "pre_reset", "redacted", "vanished", "corrupt", "key_mismatch", "ambiguous_replacement",
+  // The stage's create-only marker holds another outcome (an erase's, another digest): final, never this run's.
+  "marker_foreign",
+  // W2: every effect of the stage got a terminal SQL answer and at least one was refused (per-session settlement).
+  "settled",
   // 0005 step 0b: SQL never acknowledged it, or its verdict refuses it. Final only within one export generation: a
   // re-export can write or replace a sidecar (by CAS) with another verdict, so a checkpoint records each org's generation
   // and is not trusted under another (DrainCheckpoint). (`stage_export_missing` and `fence_moved_since_export` are left
@@ -401,11 +428,19 @@ export interface DrainSummary {
     written: number;
     fenced: number;
     stale: number;
+    /**
+     * Index-equal lines whose canonical session already holds the exact record (truly stored). An index entry alone
+     * is never taken as canonical bytes: the FULL seeds owned lazy slots with their digest (drain-materialization.ts).
+     */
     already_stored: number;
+    /** Index-equal lines the canonical layout did not hold: written (counted in `written` too). */
+    materialized: number;
     revision_conflict: number;
     /** Lines SQL does not keep (the export's verdict: GC-dropped, not body-accepted, or not live). */
     not_kept: number;
   };
+  /** `rematerialize` only: stages with a pre-materialization `drained` marker drained again. */
+  rematerialize_revisited: number;
   /** Session groups written (execute) or that would be (dry run). */
   sessions_written: number;
   rearmed: number;
@@ -437,7 +472,8 @@ function emptySummary(mode: DrainSummary["mode"]): DrainSummary {
   return {
     mode, orgs: 0, listed: 0, foreign_keys: 0,
     objects: Object.fromEntries(OUTCOMES.map((o) => [o, 0])) as Record<ObjectOutcome, number>,
-    lines: { candidate: 0, written: 0, fenced: 0, stale: 0, already_stored: 0, revision_conflict: 0, not_kept: 0 },
+    lines: { candidate: 0, written: 0, fenced: 0, stale: 0, already_stored: 0, materialized: 0, revision_conflict: 0, not_kept: 0 },
+    rematerialize_revisited: 0,
     sessions_written: 0, rearmed: 0, hold_failures: 0, holds_pruned: 0, orgs_without_authority: 0, fence_assumed_empty: 0, write_failures: {}, stopped: "complete", resume: "none",
   };
 }
@@ -512,6 +548,17 @@ async function readStagedObject(store: ObjectStore, key: string, parts: StagedKe
   }
 }
 
+/**
+ * The live decoded staged object at `key` (validated against its key), or null when it is not live: the verifier's
+ * reader (drain-materialization.ts verifyDrainMaterialization). Throws on a storage failure.
+ */
+export async function readLiveStaged(store: ObjectStore, key: string, decompress: (b: Uint8Array) => Uint8Array): Promise<Decoded | null> {
+  const parts = parseStagedKey(key);
+  if (!parts) return null;
+  const read = await readStagedObject(store, key, parts, decompress);
+  return read.kind === "live" ? read.decoded : null;
+}
+
 // ---- listing ----
 
 interface BatchGroup {
@@ -533,7 +580,7 @@ interface BatchGroup {
  * Listed keys grouped by `…/m=…/b=<batch32>`. Every object of one batch digest (retries with other
  * claim tokens, a GC replacement, their markers) sorts contiguously, so the group is complete.
  */
-type Authority = "ok" | "missing" | "invalid" | "stopped";
+type Authority = "ok" | "missing" | "invalid" | "stopped" | "bridged";
 
 /**
  * Exactly admission's rule (ledger-s3 requireFenceAuthority): the deployment-wide stop first (present, valid or not:
@@ -555,6 +602,8 @@ async function orgAuthority(store: ObjectStore, keyRoot: string, orgId: string):
   try {
     if (await read(fenceAuthorityStopKey(keyRoot))) return "stopped";
     const org = await read(orgFenceAuthorityKey(keyRoot, orgId));
+    // The org's bridge-complete record: from then on S3 admission is the writer and the drain writes nothing more.
+    if ((await assertBridgeOpen(store, keyRoot, orgId)) !== "open") return "bridged";
     if (org) return validOrgFenceAuthority(org.v) && (org.v as { orgId: string }).orgId === orgId ? "ok" : "invalid";
     const all = await read(fenceAuthorityKey(keyRoot));
     if (!all) return "missing";
@@ -566,8 +615,30 @@ async function orgAuthority(store: ObjectStore, keyRoot: string, orgId: string):
 
 /** The refusal for a non-"ok" authority. */
 function authorityOutcome(a: Exclude<Authority, "ok">): ObjectOutcome {
-  return a === "missing" ? "fence_authority_missing" : a === "stopped" ? "fence_authority_stopped" : "fence_authority_invalid";
+  return a === "missing" ? "fence_authority_missing" : a === "stopped" ? "fence_authority_stopped" : a === "bridged" ? "bridge_complete_drain_refused" : "fence_authority_invalid";
 }
+
+/**
+ * The writer switch of a per-org cutover (org-bridge-gate.ts): "open" while the org is not enrolled, withdrawn, or
+ * enrolled at generation G without a bridge-complete record for G; "closed" once ANY object is stored at G's record
+ * key (valid or not: the direct writer may be live); "unreadable" on a store error or an unreadable enrollment (fail
+ * closed: nothing written). Never cached. Called before a batch's first canonical byte and again before its index
+ * merge.
+ */
+export async function assertBridgeOpen(store: ObjectStore, keyRoot: string, orgId: string): Promise<"open" | "closed" | "unreadable"> {
+  try {
+    const got = await readText(store, orgEnrollmentKey(keyRoot, orgId), 64 * 1024);
+    if (!got) return "open";
+    let v: unknown;
+    try { v = JSON.parse(got.text); } catch { return "unreadable"; }
+    if (!validOrgEnrollment(v) || v.orgId !== orgId) return "unreadable";
+    if (v.state !== "enrolled") return "open";
+    return (await store.head(objectKey(orgBridgeKey(keyRoot, orgId, v.generation)))) === undefined ? "open" : "closed";
+  } catch {
+    return "unreadable";
+  }
+}
+const bridgeOutcome = (b: "closed" | "unreadable"): ObjectOutcome => (b === "closed" ? "bridge_complete_drain_refused" : "bridge_state_unreadable");
 
 async function* batchGroups(store: ObjectStore, prefix: string, startAfter: string | undefined, summary: DrainSummary, exportComplete: boolean, authority: Authority): AsyncGenerator<BatchGroup> {
   let current: (BatchGroup & { id: string }) | null = null;
@@ -821,6 +892,21 @@ export interface DrainOptions {
    * a summary.
    */
   halt?: () => unknown;
+  /**
+   * Recovery of a pre-materialization drain: a stage whose `drained` marker predates materialization (no
+   * `materialization: 1`; main's drain counted FULL-indexed lines `already_stored` and wrote none of them) is drained
+   * again instead of skipped as `already_drained`. Every check of a first drain applies (export verdict, fence,
+   * authority, holds); lines the canonical session holds stay `already_stored`, so the rerun writes only the missing
+   * bytes. The legacy marker is create-only and stays as it is, so each run in this mode revisits it (idempotent).
+   * `pre_reset` markers are never revisited.
+   */
+  rematerialize?: boolean;
+  /**
+   * W2 (cutover-visibility.ts): the SQL visibility decision for an enrolled org. When set, every (stage, session)
+   * effect is published before the stage's marker; a refusal settles the stage per session (`settled`) instead of
+   * marking it drained. Unset: the pre-W2 behaviour (readers ungated). Code only: no production wiring.
+   */
+  visibility?: import("./cutover-visibility.ts").CutoverVisibility;
   now?: () => Date;
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
@@ -875,6 +961,11 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
     }, Math.max(500, Math.floor(lockTtlMs / 3)));
   }
   const locks = new KeyedLocks();
+  /**
+   * Slot-entry lines this run wrote, by (shard, record, revision, digest): a later stage of the run carrying the same
+   * line (a duplicate stage) counts it already_stored instead of appending it again. Updated under the shard lock.
+   */
+  const materializedThisRun = new Set<string>();
   const orgs = orgOrder(opts.orgs);
   /**
    * Each org's accepted-stage export generation for this run (`completedAtMs`, or null: no valid completion, so nothing of
@@ -1131,6 +1222,25 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
       summary.objects[outcome]++;
       if (!isTerminal) terminal = false;
     };
+    if (opts.rematerialize) {
+      for (const key of [...group.markers]) {
+        let legacy: boolean;
+        try {
+          const got = await readText(store, key + DRAINED_SUFFIX, 64 * 1024);
+          const m = got ? (JSON.parse(got.text) as Record<string, unknown>) : null;
+          // Only a `drained` outcome can hide unwritten lines; any other outcome (pre_reset, or a marker another writer
+          // owns, e.g. an erase's) is final and never revisited.
+          legacy = isObject(m) && m.outcome === "drained" && m.materialization !== MATERIALIZATION_VERSION;
+        } catch {
+          // Unreadable: left as it is (already_drained), never revisited on a guess; the verifier reports the stage.
+          legacy = false;
+        }
+        if (legacy) {
+          group.markers.delete(key);
+          summary.rematerialize_revisited++;
+        }
+      }
+    }
     // Only stages SQL acknowledged (0005 step 0b) are candidates; nothing else is even read.
     // Read every candidate, then decide per claim token (GC replacement detection).
     const reads = new Map<string, Read>();
@@ -1286,7 +1396,7 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
       return "journal_unreadable";
     }
     if (journal && (journal.pending > 0 || journal.ambiguous > 0)) return "privacy_control_open";
-    const counts = { candidate: 0, written: 0, fenced: 0, stale: 0, already_stored: 0, revision_conflict: 0, not_kept: 0 };
+    const counts = { candidate: 0, written: 0, fenced: 0, stale: 0, already_stored: 0, materialized: 0, revision_conflict: 0, not_kept: 0 };
     // The fence must be exactly as the export saw it when it took SQL's verdict (finding 1): the same fence object, no
     // reset begun or finished since, and every kept session at the same epoch. Anything else needs a fresh export.
     const vf = verdict.fence;
@@ -1320,7 +1430,10 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
         // The reset supersedes the batch, including anything an earlier partial run wrote of it (its sessions
         // were registered as owned first, so the reset reaches them). Release its hold entry, THEN mark it.
         if (!opts.dryRun && !(await releaseHeld(tenant, key))) return "hold_failed";
-        if (!opts.dryRun && !(await putMarker(key, sha256, "pre_reset", counts, 0))) return "marker_failed";
+        if (!opts.dryRun) {
+          const marked = await putMarker(key, sha256, "pre_reset", counts, 0);
+          if (marked !== "ok") return marked === "foreign" ? "marker_foreign" : "marker_failed";
+        }
         return "pre_reset";
       }
       // Too close to the reset to order across two clocks: never written, never marked, reported.
@@ -1372,7 +1485,36 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
       } catch {
         return "index_unreadable";
       }
+      // Materialization: an equal stored revision with this line's digest is NOT proof of canonical bytes. The FULL
+      // indexes every owned lazy slot as [revision, null revision id, digest] (upload-fence-backfill.ts: SQL's buffered
+      // acceptance), and for a buffered org its line exists only in this backlog: such a line is always written (a
+      // replay is a no-op under the manifest's batch-digest dedupe, counted already_stored below), with no canonical
+      // read on this hot path. A full entry (revision id set: an admission's commit, or ingest_record_revisions) is
+      // trusted only when the session's canonical manifest holds the exact line, so only those groups are read.
+      const canonical = new Map<Kept, CanonicalLine[] | null>();
+      try {
+        for (const k of kept) {
+          const indexEqual = k.lines.some((line, i) => {
+            const r = recordOf(line);
+            const shard = shards.get(keys.revisions(origin, r.record_id))!;
+            const e = Object.hasOwn(shard, r.record_id) ? shard[r.record_id] : undefined;
+            return !!e && e[1] !== null && !entryForgotten(fence, origin, e) && Number(r.revision) === e[0] && e[2] === k.meta[i]![1];
+          });
+          if (indexEqual) canonical.set(k, await readCanonicalSession(store, {
+            keyRoot: opts.keyRoot, orgId: header.org_id, workspaceId: header.workspace_id,
+            machineId: liveMachineId(header.workspace_id, origin, header.user_id), source: k.group.source, sessionId: k.group.sessionId,
+          }, opts.decompress));
+        }
+      } catch {
+        return "canonical_unreadable";
+      }
       const toWrite: Group[] = [];
+      /** Materialized lines per staged group, so a replayed group's lines count as already_stored. */
+      const materializedIn = new Map<Group, number>();
+      const writtenFrom = new Map<Group, Group>();
+      const matKeys = new Map<Group, string[]>();
+      const matLines = new Map<Group, string[]>();
+      const writtenEffects: { source: string; sessionId: string; chunkKey: string }[] = [];
       const entries = new Map<string, IndexEntryInput[]>();
       const inBatch = new Map<string, [number, string]>();
       const writtenSessions = new Map<string, [string, string]>();
@@ -1393,9 +1535,21 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
           if (stored && revision < stored[0]) counts.stale++;
           // A revision-only stored entry (#587: SQL's seeded records and lazy slots) has no digest to compare: stale.
           else if (stored && revision === stored[0] && stored[2] === null) counts.stale++;
+          else if (stored && revision === stored[0] && stored[2] !== m[1]) counts.revision_conflict++;
+          // An in-batch repeat of a line already taken (same digest: stored[2] === m[1] here), or a full entry whose exact
+          // line the canonical session holds.
+          else if (stored && revision === stored[0] && ((seen && revision === seen[0]) || materializedThisRun.has(JSON.stringify([sk, r.record_id, revision, m[1]])) ||
+              (stored[1] !== null && canonicalHolds(canonical.get(k) ?? null, line)))) counts.already_stored++;
           else if (stored && revision === stored[0]) {
-            if (stored[2] === m[1]) counts.already_stored++;
-            else counts.revision_conflict++;
+            // Index-equal, not canonical: write the line. The index already holds this entry (a merge would keep it).
+            counts.materialized++;
+            materializedIn.set(k.group, (materializedIn.get(k.group) ?? 0) + 1);
+            matKeys.set(k.group, [...(matKeys.get(k.group) ?? []), JSON.stringify([sk, r.record_id, revision, m[1]])]);
+            matLines.set(k.group, [...(matLines.get(k.group) ?? []), line]);
+            inBatch.set(r.record_id, [revision, m[1]]);
+            if (m[3] !== null) writtenSessions.set(JSON.stringify([m[2], m[3]]), [m[2], m[3]]);
+            lines.push(fitLine(line));
+            meta.push(m);
           } else if (seen && revision === seen[0] && seen[1] !== m[1]) counts.revision_conflict++;
           else {
             inBatch.set(r.record_id, [revision, m[1]]);
@@ -1407,7 +1561,11 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
             meta.push(m);
           }
         });
-        if (lines.length) toWrite.push({ source: k.group.source, sessionId: k.group.sessionId, lines, meta });
+        if (lines.length) {
+          const out = { source: k.group.source, sessionId: k.group.sessionId, lines, meta };
+          writtenFrom.set(out, k.group);
+          toWrite.push(out);
+        }
       }
       counts.written = toWrite.reduce((n, g) => n + g.lines.length, 0);
 
@@ -1458,6 +1616,8 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
       {
         const authority = await currentAuthority(header.org_id);
         if (authority !== "ok") return authorityOutcome(authority);
+        const bridge = await assertBridgeOpen(opts.store, opts.keyRoot, header.org_id);
+        if (bridge !== "open") return bridgeOutcome(bridge);
       }
       if (!leaseOk()) return "lock_lost";
       if (toWrite.length) {
@@ -1477,7 +1637,35 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
           // One session group at a time, the lease re-checked between them (and before every put, by `store`).
           for (const g of toWrite) {
             if (!leaseOk()) return partial("lock_lost");
-            machineId = (await writeGroups(target, batch, [g], new Date(receivedMs))).machineId;
+            const res = await writeGroups(target, batch, [g], new Date(receivedMs));
+            machineId = res.machineId;
+            // W2: the (stage, session) effect this group is, identified by the chunk key it wrote (or replayed).
+            if (res.parts[0]) writtenEffects.push({ source: g.source, sessionId: g.sessionId, chunkKey: res.parts[0].chunkKey });
+            const from = writtenFrom.get(g)!;
+            const replayed = materializedIn.get(from) ?? 0;
+            const deduped = !!res.manifests[0] && !res.manifests[0].written;
+            // A replay (the manifest already names this batch digest) proves nothing about the bytes: a dedupe entry can
+            // outlive its chunk. So does a recovery run. Read the materialized lines back through the canonical reader
+            // before anything records success; any line not held, or an unreadable session, leaves the batch unmarked.
+            if (replayed > 0 && (deduped || opts.rematerialize)) {
+              let held = false;
+              try {
+                const back = await readCanonicalSession(store, {
+                  keyRoot: opts.keyRoot, orgId: header.org_id, workspaceId: header.workspace_id, machineId: res.machineId, source: g.source, sessionId: g.sessionId,
+                }, opts.decompress);
+                held = (matLines.get(from) ?? []).every((l) => canonicalHolds(back, l));
+              } catch {
+                held = false;
+              }
+              if (!held) return partial("materialization_unverified");
+            }
+            for (const mk of matKeys.get(from) ?? []) materializedThisRun.add(mk);
+            // The session already held this batch (manifest replay dedupe) and its bytes read back: already stored.
+            if (deduped && replayed > 0) {
+              counts.materialized -= replayed;
+              counts.already_stored += replayed;
+              counts.written -= replayed;
+            }
           }
         } catch (error) {
           if (error instanceof DrainLockError) return partial("lock_lost");
@@ -1517,6 +1705,12 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
         return partial(error instanceof DrainLockError ? "lock_lost" : "fence_recheck_failed");
       }
       if (!leaseOk()) return partial("lock_lost");
+      // The writer switch once more, uncached, right before the merge: a batch whose canonical bytes landed while the
+      // org was still open but which reaches this point after bridge_complete merges nothing (its hold intent stays).
+      {
+        const bridge = await assertBridgeOpen(opts.store, opts.keyRoot, header.org_id);
+        if (bridge !== "open") return partial(bridgeOutcome(bridge));
+      }
       try {
         for (const [sk, list] of entries) {
           const keep = list.filter((e) => e.sessionKey === null || ![...fencedNow].some((pk) => { const [s, id] = JSON.parse(pk) as [string, string]; return sessionKeyHash(s, id) === e.sessionKey; }));
@@ -1542,7 +1736,52 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
         }
         intents.delete(key);
       }
-      if (!(await putMarker(key, sha256, "drained", counts, toWrite.length, lease?.token))) return "marker_failed";
+      // W2 (opts.visibility): every (stage, session) effect gets a terminal SQL answer before any marker. All visible:
+      // the stage is drained. Any refusal: the stage ends with a per-session settlement (terminal, never "drained"),
+      // and the refused sessions' bytes are re-armed: under W2 readers never serve an effect without its visible row.
+      if (opts.visibility) {
+        const results: Record<string, SettledEffect> = {};
+        try {
+          for (const e of writtenEffects) {
+            const sk = sessionKeyHash(e.source, e.sessionId);
+            const answer = await opts.visibility.publish({ org: header.org_id, kind: "drain", chunkKey: e.chunkKey, sessionKey: sk });
+            results[sk] = { answer, chunkKey: e.chunkKey, source: e.source, sessionId: e.sessionId };
+          }
+        } catch {
+          return "publish_failed"; // unmarked: a rerun replays the bytes (no-op) and republishes (idempotent)
+        }
+        const refused = writtenEffects.filter((e) => results[sessionKeyHash(e.source, e.sessionId)]!.answer !== "visible");
+        if (refused.length) {
+          // The re-arms BEFORE the terminal marker (idempotent, create-or-re-arm): a crash or a failed re-arm leaves the
+          // stage unmarked, so the rerun publishes again (refused again) and retries every re-arm before settling.
+          try {
+            for (const e of refused) {
+              await ledger.writeRearm(keys.rearm(origin, e.source, e.sessionId), { originId: origin, source: e.source, sessionId: e.sessionId, machineId, workspaceId: header.workspace_id });
+              summary.rearmed++;
+            }
+          } catch {
+            return "rearm_failed";
+          }
+          const settled = await putMarker(key, sha256, "settled", counts, toWrite.length, lease?.token, results);
+          if (settled === "failed") return "marker_failed";
+          return settled === "foreign" ? "marker_foreign" : "settled";
+        }
+      }
+      const marked = await putMarker(key, sha256, "drained", counts, toWrite.length, lease?.token);
+      if (marked === "failed") return "marker_failed";
+      if (marked === "foreign") {
+        // Another writer finalized this stage first (e.g. an erase pre-created its marker): it is NOT drained. What this
+        // run wrote is re-armed for the eraser; under W2 readers never serve it without this run's own marker.
+        try {
+          for (const [s, id] of writtenSessions.values()) {
+            await ledger.writeRearm(keys.rearm(origin, s, id), { originId: origin, source: s, sessionId: id, machineId, workspaceId: header.workspace_id });
+            summary.rearmed++;
+          }
+        } catch {
+          return "marker_failed"; // left for a rerun, which reads the foreign marker again and re-arms
+        }
+        return "marker_foreign";
+      }
       addCounts(counts, toWrite.length);
       return "drained";
     } finally {
@@ -1555,15 +1794,32 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
     summary.sessions_written += sessions;
   }
 
-  async function putMarker(key: string, sha256: string, outcome: "drained" | "pre_reset", counts: DrainSummary["lines"], sessions: number, token?: number): Promise<boolean> {
+  /**
+   * The create-only marker. "ok" only when the stored marker is this outcome for these exact bytes (written now, or by
+   * an earlier run of the same stage whose ACK was lost); "foreign" when it holds anything else (another outcome, such
+   * as an erase's, another digest, or an unreadable body); "failed" when neither could be established.
+   */
+  async function putMarker(key: string, sha256: string, outcome: "drained" | "pre_reset" | "settled", counts: DrainSummary["lines"], sessions: number, token?: number, effects?: Record<string, SettledEffect>): Promise<"ok" | "foreign" | "failed"> {
     const at = (opts.now ?? (() => new Date()))().toISOString();
-    const body = encoder.encode(JSON.stringify({ v: 1, kind: "buffered-drained", outcome, at, staged_sha256: sha256, sessions_written: sessions, lines: counts, ...(token !== undefined ? { lease_token: token } : {}) }));
+    const body = encoder.encode(JSON.stringify({ v: 1, kind: "buffered-drained", outcome, at, staged_sha256: sha256, sessions_written: sessions, lines: counts, materialization: MATERIALIZATION_VERSION, ...(effects ? { effects } : {}), ...(token !== undefined ? { lease_token: token } : {}) }));
     try {
       await store.put(objectKey(key + DRAINED_SUFFIX), body, { ifNoneMatch: true, contentType: "application/json" });
-      return true;
+      return "ok";
     } catch (error) {
-      // A concurrent or earlier run marked it: the object is drained either way.
-      return isObjectStoreError(error, "already_exists") || isObjectStoreError(error, "precondition_failed");
+      if (!isObjectStoreError(error, "already_exists") && !isObjectStoreError(error, "precondition_failed")) return "failed";
+    }
+    try {
+      const got = await readText(store, key + DRAINED_SUFFIX, 64 * 1024);
+      if (!got) return "failed";
+      let m: unknown;
+      try {
+        m = JSON.parse(got.text);
+      } catch {
+        return "foreign";
+      }
+      return isObject(m) && m.kind === "buffered-drained" && m.outcome === outcome && m.staged_sha256 === sha256 ? "ok" : "foreign";
+    } catch {
+      return "failed";
     }
   }
 }
