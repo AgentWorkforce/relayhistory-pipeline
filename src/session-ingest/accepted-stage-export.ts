@@ -80,7 +80,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isObjectStoreError, objectKey, readAll, type ObjectStore, type ObjectVersion } from "../shared/vendor.ts";
 import {
-  ACCEPTED_SUFFIX, SUPERSEDED_SUFFIX, acceptedCompleteKey, acquireExclusiveLock, assertDrainUnlocked, assertPeerUnlocked, drainLockKey, exportLockKey, parseAcceptedComplete, parseAcceptedMarker, parseStagedKey,
+  ACCEPTED_SUFFIX, DRAINED_SUFFIX, SUPERSEDED_SUFFIX, acceptedCompleteKey, acquireExclusiveLock, assertDrainUnlocked, assertPeerUnlocked, drainLockKey, exportLockKey, parseAcceptedComplete, parseAcceptedMarker, parseStagedKey,
   DRAIN_LOCK_TTL_MS, type AcceptedComplete, type AcceptedMarker, type DrainLease, type SupersededRecord,
 } from "./buffered-drain.ts";
 import { fenceEpoch, s3LedgerObjects, sessionKeyHash, type FenceDoc } from "./ledger-s3.ts";
@@ -974,5 +974,126 @@ async function readMarker(store: ObjectStore, key: string): Promise<{ doc: Accep
     if (isObjectStoreError(error, "not_found")) return null;
     if (error instanceof TypeError) return "invalid"; // not UTF-8
     throw error;
+  }
+}
+
+// ---- the hold pre-flight (docs/design/final-catchup-receipt.md section 5c; lander e69236c58794) ----
+//
+// An ADVISORY, read-only scan of one org, run by the installer BEFORE `_install` and before the org key (hold-dry and
+// hold-install-execute call it identically). It refuses an org that already cannot complete wave 1, so no outage is
+// taken for nothing:
+//   preflight_erase_history_uncovered  062340's coverage has not started (or ended / was truncated since): the bind
+//                                      after the seal would fail for the whole epoch.
+//   preflight_erase_refusal            an acknowledged candidate stage whose object is gone (or replaced by a redaction
+//                                      barrier, or not the acknowledged bytes) without a valid drain marker, or whose
+//                                      marker is not a valid `buffered-drained` one: the marker step's erase_* refusal,
+//                                      permanent for the epoch under current history (section 2.2).
+//   preflight_evidence_unavailable     anything unreadable, unbindable or unexpected: fail closed.
+// An intact undrained stage (no marker yet) passes: the final drain handles it. A pass satisfies neither enrollment nor
+// the marker checks; it can be invalidated by later erasures, which the binding checks repeat.
+// Every SQL input is read in ONE `REPEATABLE READ READ ONLY` transaction on the caller's dedicated connection (checked
+// read-only, always ended by ROLLBACK). Nothing is written to SQL or the store, no lease is taken, and the result
+// carries counts only: never an org, a key or a hash.
+
+export const HOLD_PREFLIGHT_CODES = ["preflight_erase_refusal", "preflight_erase_history_uncovered", "preflight_evidence_unavailable"] as const;
+export type HoldPreflightCode = (typeof HOLD_PREFLIGHT_CODES)[number];
+export interface HoldPreflightCounts { acknowledged: number; drained: number; undrained: number }
+export type HoldPreflightResult =
+  | { ok: true; counts: HoldPreflightCounts }
+  | { ok: false; code: HoldPreflightCode; counts: HoldPreflightCounts | null };
+export interface HoldPreflightInput {
+  /** The org id. */
+  org: string;
+  /** The caller's DEDICATED read-only session (one connection, never a pool): the pre-flight owns its transaction. */
+  sql: (text: string, params: readonly unknown[]) => Promise<readonly Record<string, unknown>[]>;
+  /** Read-only use only. */
+  store: ObjectStore;
+  keyRoot: string;
+  /** Concurrent store reads (default 8, at most MAX_EXPORT_CONCURRENCY). */
+  concurrency?: number;
+}
+
+/** The org's candidate stages, as the export defines them (CANDIDATE_FROM), with what `binds` needs. */
+export const PREFLIGHT_STAGES = `
+SELECT s.stage_key, s.stage_sha256, o.org_id, o.workspace_id, o.origin_id, s.user_id, o.digest, s.claim_token${CANDIDATE_FROM}
+     AND o.org_id = $1
+   ORDER BY s.stage_key`;
+export const PREFLIGHT_COVERAGE = `SELECT sessions.ingest_org_erasure_history_coverage_start() IS NOT NULL AS covered`;
+const DRAINED_OUTCOMES = new Set(["drained", "settled", "pre_reset"]);
+const MARKER_MAX_BYTES = 1024 * 1024;
+
+type StageState = "drained" | "undrained" | "erase" | "unavailable";
+
+/** One acknowledged stage: its drain marker decides, else its object must be intact at the acknowledged sha. */
+async function preflightStage(store: ObjectStore, key: string, sha: string): Promise<StageState> {
+  let marker: Uint8Array | null;
+  try {
+    marker = await readAll((await store.getObject(objectKey(key + DRAINED_SUFFIX))).body);
+  } catch (error) {
+    if (!isObjectStoreError(error, "not_found")) return "unavailable";
+    marker = null;
+  }
+  if (marker) {
+    if (marker.byteLength > MARKER_MAX_BYTES) return "erase";
+    let m: unknown;
+    try { m = JSON.parse(decoder.decode(marker)); } catch { return "erase"; }
+    const v = m as { kind?: unknown; outcome?: unknown; staged_sha256?: unknown };
+    return m !== null && typeof m === "object" && !Array.isArray(m) && v.kind === "buffered-drained" && typeof v.outcome === "string" &&
+      DRAINED_OUTCOMES.has(v.outcome) && v.staged_sha256 === sha ? "drained" : "erase";
+  }
+  // No marker: the object must be the acknowledged bytes (stage_sha256 is over the stored bytes, buffered-drain.ts
+  // readStagedObject). Gone, a redaction barrier or other bytes: not intact.
+  let packed: Uint8Array;
+  try {
+    const got = await store.getObject(objectKey(key));
+    packed = await readAll(got.body);
+  } catch (error) {
+    return isObjectStoreError(error, "not_found") ? "erase" : "unavailable";
+  }
+  return sha256Bytes(packed) === sha ? "undrained" : "erase";
+}
+const sha256Bytes = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
+
+export async function holdPreflight(input: HoldPreflightInput): Promise<HoldPreflightResult> {
+  const unavailable = (counts: HoldPreflightCounts | null = null): HoldPreflightResult => ({ ok: false, code: "preflight_evidence_unavailable", counts });
+  try {
+    if (!input || typeof input.org !== "string" || !ORG.test(input.org) || typeof input.keyRoot !== "string" || input.keyRoot === "" ||
+        typeof input.sql !== "function" || !input.store) return unavailable();
+    const want = input.concurrency ?? 8;
+    if (!Number.isSafeInteger(want) || want < 1) return unavailable();
+    const concurrency = Math.min(MAX_EXPORT_CONCURRENCY, want);
+    let covered: unknown;
+    let rows: readonly Record<string, unknown>[];
+    // ONE fixed snapshot for every SQL input; read-only, always rolled back.
+    await input.sql("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", []);
+    try {
+      const ro = await input.sql("SHOW transaction_read_only", []);
+      if (ro.length !== 1 || ro[0]!.transaction_read_only !== "on") return unavailable();
+      const cov = await input.sql(PREFLIGHT_COVERAGE, []);
+      covered = cov.length === 1 ? cov[0]!.covered : undefined;
+      rows = await input.sql(PREFLIGHT_STAGES, [input.org]);
+    } finally {
+      await input.sql("ROLLBACK", []).catch(() => {});
+    }
+    if (typeof covered !== "boolean") return unavailable();
+    if (!Array.isArray(rows)) return unavailable();
+    // Every row must bind (its key is exactly the one its tenant, batch, claim and bytes produce), and be of this org.
+    for (const r of rows) if (r.org_id !== input.org || !binds(input.keyRoot, r as Record<string, unknown>)) return unavailable();
+    const states: StageState[] = new Array(rows.length);
+    await mapLimit(rows.map((r, i) => i), concurrency, async (i) => {
+      states[i] = await preflightStage(input.store, rows[i]!.stage_key as string, rows[i]!.stage_sha256 as string);
+    });
+    // Every stage examined (a skipped one is never a pass), none unavailable.
+    for (let i = 0; i < rows.length; i++) if (states[i] === undefined || states[i] === "unavailable") return unavailable();
+    const counts: HoldPreflightCounts = {
+      acknowledged: rows.length,
+      drained: states.filter((st) => st === "drained").length,
+      undrained: states.filter((st) => st === "undrained").length,
+    };
+    if (!covered) return { ok: false, code: "preflight_erase_history_uncovered", counts };
+    if (states.some((st) => st === "erase")) return { ok: false, code: "preflight_erase_refusal", counts };
+    return { ok: true, counts };
+  } catch {
+    return unavailable();
   }
 }
