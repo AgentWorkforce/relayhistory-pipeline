@@ -41,6 +41,7 @@ describe("trusted-writer Azure physical namespace v1", () => {
     "https://blob.example.invalid?sig=synthetic", "https://blob.example.invalid?", "https://blob.example.invalid#",
     "https://synthetic@blob.example.invalid", " https://blob.example.invalid", "https://blob.example.invalid\n",
     "https://blob.example.invalid/otheraccount", "http://blob.example.invalid", "ftp://blob.example.invalid", "not-a-url",
+    "https://blob.example.invalid/\u0000", "https://blob.example.invalid/\u001f", "https://blob.example.invalid/\u007f",
   ])("rejects unsafe or conflicting endpoint %# without echoing it", endpoint => {
     try { digest({ ...destination, endpoint }); throw Error("expected refusal"); }
     catch (error) { expect((error as Error).message).toBe("storage_namespace_invalid"); }

@@ -43,7 +43,8 @@ export function azureStorageNamespace(
   const raw = destination.endpoint;
   // The URL parser must not discard whitespace, empty query/fragment markers,
   // userinfo, or controls before we compare the configured destination.
-  if (raw !== undefined && (raw !== raw.trim() || /[\s?#@]/.test(raw))) refused();
+  // eslint-disable-next-line no-control-regex
+  if (raw !== undefined && (raw !== raw.trim() || /[\u0000-\u001f\u007f\s?#@]/.test(raw))) refused();
   const settings = azureBlobSettings({
     SESSION_ANALYSIS_AZURE_ACCOUNT: destination.account,
     SESSION_ANALYSIS_AZURE_CONTAINER: destination.container,
