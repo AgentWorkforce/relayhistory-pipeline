@@ -24,7 +24,7 @@ import { envSecret } from "../../shared/azure-blob-settings.ts";
 import type { AlertDeps } from "./alert.ts";
 import { objectStoreFilesCache, objectStoreRecords } from "./claim.ts";
 import { githubPrs, installationToken, nangoInstallationToken } from "./github.ts";
-import { overlapTick, type OverlapTick } from "./hook.ts";
+import { MAX_POLL_REPOS, overlapTick, type OverlapTick } from "./hook.ts";
 import { JUDGE_MODEL, modelJudge } from "./model-judge.ts";
 import { relaycastNotify } from "./notify.ts";
 
@@ -51,6 +51,8 @@ export function overlapAlertsSettings(env: NodeJS.ProcessEnv): OverlapAlertsSett
   if (!workspaces.includes(pollWorkspace)) refuse("overlap_alerts_poll_workspace_not_allowed");
   const repos = list(env.OVERLAP_ALERTS_REPOS);
   if (!repos.length || repos.some((r) => !/^[\w.-]+\/[\w.-]+$/u.test(r))) refuse("overlap_alerts_repos_invalid");
+  // Each repository gets an equal slice of the poll's budget (hook.ts); more would make the slices too short.
+  if (repos.length > MAX_POLL_REPOS) refuse("overlap_alerts_too_many_repos");
   const recipient = need(env, "OVERLAP_ALERTS_RECIPIENT");
   const relaycastApi = need(env, "OVERLAP_ALERTS_RELAYCAST_API");
   try { if (new URL(relaycastApi).protocol !== "https:") refuse("overlap_alerts_relaycast_api_not_https"); } catch (e) { if (e instanceof OverlapAlertsConfigError) throw e; refuse("overlap_alerts_relaycast_api_invalid"); }

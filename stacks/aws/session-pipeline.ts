@@ -1085,6 +1085,7 @@ export function overlapAlertsSetting(v: unknown, refuse: (m: string) => never): 
   if (!ids(o.workspaces)) refuse(`${at}.workspaces must be a non-empty list of workspace ids`);
   if (typeof o.pollWorkspace !== "string" || !(o.workspaces as string[]).includes(o.pollWorkspace)) refuse(`${at}.pollWorkspace must be one of workspaces`);
   if (!Array.isArray(o.repos) || !o.repos.length || !o.repos.every((r) => typeof r === "string" && /^[\w.-]+\/[\w.-]+$/u.test(r))) refuse(`${at}.repos must be a non-empty list of owner/name`);
+  if ((o.repos as string[]).length > 12) refuse(`${at}.repos takes at most 12 repositories (each gets an equal slice of the minute poll's budget)`);
   if (typeof o.recipient !== "string" || !/^[\w.-]{1,128}$/u.test(o.recipient)) refuse(`${at}.recipient must be an Agent Relay name`);
   if (typeof o.relaycastApi !== "string" || !/^https:\/\/[^\s/]+(\/\S*)?$/u.test(o.relaycastApi)) refuse(`${at}.relaycastApi must be an https URL`);
   if (o.nangoConnectionId !== undefined) {

@@ -359,7 +359,34 @@ describe("tick", () => {
     await tickOf(d, counts, 200, ["o/slow", "o/r"]).poll();
     expect(Date.now() - started).toBeLessThan(2_000);
     expect(counts["overlap_out-of-time"]).toBeGreaterThan(0);
-    expect(sent).toHaveLength(0);
+    // The healthy repository still got its own slice.
+    expect(sent).toHaveLength(1);
+  });
+  test("fair progress: a repository that stalls on every poll never starves a later healthy one", async () => {
+    let now = T0 + 101 * 60_000;
+    const state = { last: -Infinity };
+    const checked: string[] = [];
+    const { d, sent } = deps({ now: () => new Date(now), listPrs: (repo) => { checked.push(repo); return repo === "o/slow" ? new Promise<ForgePr[]>(() => {}) : Promise.resolve([...history, earlier, later]); } });
+    // Both orders: the stalling repository first (this minute) and second (the next), each poll on a fresh tick.
+    const counts: Record<string, number> = {};
+    await tickOf(d, counts, 300, ["o/slow", "o/r"], state).poll();
+    expect(sent).toHaveLength(1);
+    expect(counts["overlap_out-of-time"]).toBeGreaterThan(0);
+    now += POLL_EVERY_MS;
+    const c2: Record<string, number> = {};
+    await tickOf(d, c2, 300, ["o/slow", "o/r"], state).poll();
+    expect(c2["overlap_delivered-already"]).toBe(1);
+    expect(checked.filter((r) => r === "o/r").length).toBeGreaterThanOrEqual(2);
+  });
+  test("the rotation holds across cold starts: the first repository follows the clock, not process state", async () => {
+    const order = async (minute: number) => {
+      const seen: string[] = [];
+      const { d } = deps({ now: () => new Date(minute * POLL_EVERY_MS), listPrs: async (repo) => { seen.push(repo); return []; } });
+      await tickOf(d, {}, 300, ["o/a", "o/b", "o/c"], { last: -Infinity }).poll();
+      return seen;
+    };
+    expect(await order(30_000_000)).toEqual(await order(30_000_000));
+    expect((await order(30_000_000))[0]).not.toBe((await order(30_000_001))[0]);
   });
   test("a hanging judge or notifier is abandoned at the deadline, and the hook returns so analysis can go on", async () => {
     for (const over of [{ judge: () => new Promise<null>(() => {}) }, { notify: () => new Promise<NotifyOutcome>(() => {}) }] as Partial<AlertDeps>[]) {
@@ -387,6 +414,7 @@ describe("tick", () => {
       expect(msg).toContain("overlap alerts refused");
       expect(msg).not.toContain("sekrit");
     }
+    expect(() => overlapAlertsSettings({ ...env, OVERLAP_ALERTS_REPOS: Array.from({ length: 13 }, (_, i) => `o/r${i}`).join(",") })).toThrow("too_many_repos");
     expect(() => overlapAlertsFromEnv(env, { store: {} as never, transport: null })).toThrow("model");
     expect(overlapAlertsFromEnv({}, { store: {} as never, transport: null })).toBeNull();
     expect(typeof overlapAlertsFromEnv(env, { store: {} as never, transport: { complete: async () => { throw new Error("x"); } } })!.forTick).toBe("function");

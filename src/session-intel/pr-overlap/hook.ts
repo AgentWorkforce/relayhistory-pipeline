@@ -22,6 +22,8 @@ import { openedBySession } from "./opened.ts";
 export const TICK_BUDGET_MS = 60_000;
 /** The poll runs at most this often, however fast the runner ticks (the EKS runner ticks every few seconds). */
 export const POLL_EVERY_MS = 60_000;
+/** Repositories one poll serves: each gets an equal slice of the tick budget, at least 5 s (config.ts enforces it). */
+export const MAX_POLL_REPOS = 12;
 
 const bump = (counts: Record<string, number>, key: string) => { counts[key] = (counts[key] ?? 0) + 1; };
 
@@ -76,15 +78,21 @@ export function overlapTick(
       if (started - pollState.last < POLL_EVERY_MS) return;
       pollState.last = started;
       const s = deadline();
-      for (const repo of deps.repos) {
+      // Fair progress: every repository gets its own equal slice of the budget, so one that stalls (even ignoring
+      // its signal) costs only its slice, and the order rotates with the clock, so it holds across cold starts.
+      const n = deps.repos.length, slice = Math.floor(budgetMs / Math.max(1, n));
+      const first = Math.floor(started / POLL_EVERY_MS) % Math.max(1, n);
+      for (let i = 0; i < n; i++) {
         if (s.aborted) { bump(counts, "overlap_out-of-time"); return; }
+        const repo = deps.repos[(first + i) % n]!;
+        const rs = AbortSignal.any([s, AbortSignal.timeout(slice)]);
         let recent: ForgePr[];
         try {
           const now = deps.now().getTime();
-          recent = (await within(tick.listPrs(repo, s), s)).filter((p) => p.closedAt === null && now - Date.parse(p.createdAt) <= LATE_MS);
-        } catch (e) { bump(counts, e instanceof OutOfTime || s.aborted ? "overlap_out-of-time" : "overlap_poll_failed"); continue; }
+          recent = (await within(tick.listPrs(repo, rs), rs)).filter((p) => p.closedAt === null && now - Date.parse(p.createdAt) <= LATE_MS);
+        } catch (e) { bump(counts, e instanceof OutOfTime || rs.aborted ? "overlap_out-of-time" : "overlap_poll_failed"); continue; }
         for (const p of recent)
-          bump(counts, await status(checkOpened({ repo, number: p.number, seenAt: deps.now().toISOString(), via: "github" }, deps.pollWorkspace, tick, s), s));
+          bump(counts, await status(checkOpened({ repo, number: p.number, seenAt: deps.now().toISOString(), via: "github" }, deps.pollWorkspace, tick, rs), rs));
       }
     },
   };
