@@ -12,7 +12,7 @@
  *   - an erase arriving during the hold after an empty initial read makes the empty-set release refuse.
  * Single connection: the two-connection orderings are hold-lifecycle.postgres.test.ts.
  */
-import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { deliverBatch } from "../deliver.ts";
 import { sqlLedger } from "../ledger-sql.ts";
 import { deliveryAccount, prepareDelivery } from "../vendor/delivery/prepare.ts";
@@ -42,9 +42,12 @@ async function fixture() {
   // SYNTHETIC ONLY: these fixtures inject a fan-out proof so the install path can be exercised. Production has no
   // provider (fan-out stays unproven and every install refuses before _install: see "the production path" below).
   const SYNTHETIC_FANOUT_PROOF = async () => true;
+  // SYNTHETIC: the accepted-stage pre-flight passes (the library's own behaviour is the library's tests).
+  const SYNTHETIC_PREFLIGHT_PASS = async () => ({ ok: true as const, counts: { acknowledged: 0, drained: 0, undrained: 0 } });
   // Every receipt the REAL producer writes here must pass the validator its consumers use (no false refusal either).
   const run = async (step: HoldRunDeps["step"], over: Partial<HoldRunDeps> = {}, s: HoldSqlSession = session) => {
-    const deps: HoldRunDeps = { step, orgs: [A, B], sha: SHA, withSession: (fn) => fn(s), now: () => Date.now(), concurrency: 1, fanoutProof: SYNTHETIC_FANOUT_PROOF, ...over };
+    const deps: HoldRunDeps = { step, orgs: [A, B], sha: SHA, withSession: (fn) => fn(s), now: () => Date.now(), concurrency: 1, fanoutProof: SYNTHETIC_FANOUT_PROOF,
+      preflight: SYNTHETIC_PREFLIGHT_PASS, ...over };
     const out = await holdRun(deps);
     const v = holdReceiptSummary(JSON.parse(JSON.stringify(out)), { step, orgs: deps.orgs as string[], ...(deps.approved ? { approved: deps.approved } : {}) });
     expect([step, (v.summary as { refused?: string }).refused]).toEqual([step, undefined]);
@@ -388,4 +391,64 @@ test("canonical history counts canonical ACCEPTANCE only: a published buffered b
   expect(by(i)[H(A)]).toMatchObject({ verdict: "installed", hold: "held" });
   expect(by(i)[H(B)]).toMatchObject({ verdict: "refused", refused: "hold_canonical_history" });
   expect((await x.status(B)).hold).toBeNull();
+});
+
+describe("accepted-stage pre-flight (design section 5c): one library verdict, before _install and the org key, in dry and install", () => {
+  const counts = { acknowledged: 2, drained: 1, undrained: 1 };
+  const refuse = (code: "preflight_erase_refusal" | "preflight_erase_history_uncovered" | "preflight_evidence_unavailable") =>
+    async () => ({ ok: false as const, code, counts: null });
+  const events = async (x: Awaited<ReturnType<typeof fixture>>) => (await x.one("SELECT count(*)::int n FROM sessions.ingest_org_admission_hold_events")).n;
+
+  test("a refusal stops the install BEFORE any session, transaction, _install or org key: no hold, no event; every code passes through unchanged", async () => {
+    const x = await fixture();
+    for (const code of ["preflight_erase_refusal", "preflight_erase_history_uncovered", "preflight_evidence_unavailable"] as const) {
+      let sessions = 0;
+      const i = await x.run("install", { orgs: [A], dryRun: DRY, approved: [{ orgHash: H(A), epochHash: null }], preflight: refuse(code),
+        withSession: (fn) => { sessions++; return fn(x.session); } });
+      expect([code, by(i)[H(A)]]).toEqual([code, expect.objectContaining({ verdict: "refused", refused: code, preflight: "refused", hold: "not_read", epoch_hash: null })]);
+      expect([code, sessions]).toEqual([code, 0]); // no session was even opened
+      expect((await x.status(A)).hold).toBeNull();
+      expect(await events(x)).toBe(0);
+    }
+  });
+
+  test("absent, throwing or malformed pre-flight fails closed: preflight_evidence_unavailable, nothing written", async () => {
+    const x = await fixture();
+    for (const [name, pf] of [["absent", undefined], ["throws", async () => { throw new Error("boom"); }],
+      ["malformed", async () => ({ ok: false, code: "not_a_code", counts: null })], ["null", async () => null]] as const) {
+      const i = await x.run("install", { orgs: [A], dryRun: DRY, approved: [{ orgHash: H(A), epochHash: null }], preflight: pf as never });
+      expect([name, by(i)[H(A)]]).toEqual([name, expect.objectContaining({ verdict: "refused", refused: "preflight_evidence_unavailable", preflight: "refused" })]);
+      expect((await x.status(A)).hold).toBeNull();
+    }
+    expect(await events(x)).toBe(0);
+  });
+
+  test("a pass satisfies nothing else: canonical acceptance and an unproven fan-out still refuse under the key; a clean org installs with preflight pass", async () => {
+    const x = await fixture();
+    const pass = async () => ({ ok: true as const, counts });
+    await x.f.db.query(`INSERT INTO sessions.ingest_batches(org_id,workspace_id,origin_id,batch_id,user_id,digest,receipt_id,state,committed_at,publication_state)
+      VALUES($1,'ws','o','b-canon','u',$2,$3,'committed',clock_timestamp(),'canonical')`, [A, "d".repeat(64), "rhr_" + "f".repeat(64)]);
+    const i1 = await x.run("install", { orgs: [A], dryRun: DRY, approved: [{ orgHash: H(A), epochHash: null }], preflight: pass });
+    expect(by(i1)[H(A)]).toMatchObject({ verdict: "refused", refused: "hold_canonical_history", preflight: "pass" });
+    const i2 = await x.run("install", { orgs: [B], dryRun: DRY, approved: [{ orgHash: H(B), epochHash: null }], preflight: pass, fanoutProof: async () => false });
+    expect(by(i2)[H(B)]).toMatchObject({ verdict: "refused", refused: "hold_fanout_unproven", preflight: "pass" });
+    const i3 = await x.run("install", { orgs: [B], dryRun: DRY, approved: [{ orgHash: H(B), epochHash: null }], preflight: pass });
+    expect(by(i3)[H(B)]).toMatchObject({ verdict: "installed", hold: "held", preflight: "pass" });
+  });
+
+  test("the dry reports the SAME library verdict for an install-ready org; held orgs are not pre-flighted (their seal and rollback rows stay ready)", async () => {
+    const x = await fixture();
+    await x.run("install", { orgs: [B], dryRun: DRY, approved: [{ orgHash: H(B), epochHash: null }] }); // B held
+    let calls: string[] = [];
+    const pf = async (org: string) => { calls.push(org); return { ok: false as const, code: "preflight_erase_refusal" as const, counts }; };
+    const d = await x.run("dry", { preflight: pf });
+    expect(by(d)[H(A)]).toMatchObject({ verdict: "refused", refused: "preflight_erase_refusal", preflight: "refused", hold: "absent" });
+    expect(by(d)[H(B)]).toMatchObject({ verdict: "ready", hold: "held", preflight: "not_run" });
+    expect(calls).toEqual([A]);
+    // The install takes the same verdict from the same function.
+    calls = [];
+    expect(by(await x.run("install", { orgs: [A], dryRun: DRY, approved: [{ orgHash: H(A), epochHash: null }], preflight: pf }))[H(A)])
+      .toMatchObject({ refused: "preflight_erase_refusal", preflight: "refused" });
+    expect(calls).toEqual([A]);
+  });
 });

@@ -50,7 +50,9 @@ const dryRow = (o: string, hold: string, epoch: string | null, verdict = "ready"
   // A consistent row: an absent/released ready row has its fan-out proven (synthetic); a refused one carries the pending
   // batch its code names.
   ({ org_hash: H(o), epoch_hash: epoch, hold, pending_batches: verdict === "ready" ? 0 : 1, canonical_committed: 0, seed_captures: 0,
-    fanout: (hold === "absent" || hold === "released") && verdict === "ready" ? "proven" : "unproven", verdict,
+    fanout: (hold === "absent" || hold === "released") && verdict === "ready" ? "proven" : "unproven",
+    // The accepted-stage pre-flight: run (and passed) only for a ready install candidate.
+    preflight: (hold === "absent" || hold === "released") && verdict === "ready" ? "pass" : "not_run", verdict,
     refused: verdict === "ready" ? null : "hold_pending_batch" });
 const drySummary = (rows: ReturnType<typeof dryRow>[]) => ({ mode: "dry_run", tool: "hold_lifecycle", step: "dry", org_count: rows.length, wave_org_count: rows.length,
   done_count: rows.filter((r) => r.verdict === "ready").length, complete: rows.every((r) => r.verdict === "ready"), per_org: rows });
@@ -165,7 +167,7 @@ test("an execute receipt is complete only when EVERY approved org reached the st
     BACKLOG_OPS_CONFIRMATION: `HOLD-SEAL-EXECUTE ${SHA} DRY 803 FULL 802 WAVE ${W}` });
   const row = (o: string, verdict: string, refused: string | null) =>
     ({ org_hash: H(o), epoch_hash: E(o === A ? "a" : "b"), hold: verdict === "sealed" ? "sealed" : "held", pending_batches: null, canonical_committed: null,
-      seed_captures: null, fanout: "not_read", verdict, refused });
+      seed_captures: null, fanout: "not_read", preflight: "not_run", verdict, refused });
   const summary = (rows: unknown[], over: Record<string, unknown> = {}) => JSON.stringify({ mode: "execute", tool: "hold_lifecycle", step: "seal", org_count: 2,
     wave_org_count: 2, done_count: 2, complete: true, per_org: rows, ...over });
   const t = backlogOpsTarget(target), home = backlogOpsHomeId({ bucket: t.bucket, region: t.region }, null);
@@ -214,7 +216,7 @@ test("every success row must agree with its own fields: a contradictory ready or
   const t = backlogOpsTarget(target), home = backlogOpsHomeId({ bucket: t.bucket, region: t.region }, null);
   const AP = [{ orgHash: H(A), epochHash: E("a") }, { orgHash: H(B), epochHash: E("b") }];
   const execRow = (o: string, over: Record<string, unknown> = {}) => ({ org_hash: H(o), epoch_hash: E(o === A ? "a" : "b"), hold: "sealed", pending_batches: null,
-    canonical_committed: null, seed_captures: null, fanout: "not_read", verdict: "sealed", refused: null, ...over });
+    canonical_committed: null, seed_captures: null, fanout: "not_read", preflight: "not_run", verdict: "sealed", refused: null, ...over });
   const out = (rows: unknown[]) => JSON.stringify({ mode: "execute", tool: "hold_lifecycle", step: "seal", org_count: 2, wave_org_count: 2, done_count: 2, complete: true, per_org: rows });
   expect(finalReceipt(seal, "9", 0, out([execRow(A), execRow(B)]), SCOPE_ID, ORGS, "none", "none", home, null, AP).exitCode).toBe(0);
   for (const bad of [{ hold: "held" }, { hold: "released" }, { epoch_hash: null }, { epoch_hash: E("9") }])
@@ -234,11 +236,11 @@ test("execute success rows must equal what holdRun writes for the step, field by
   // What holdRun emits on success, per step.
   const good = {
     install: (o: string) => ({ org_hash: H(o), epoch_hash: E(o === A ? "1" : "2"), hold: "held", pending_batches: null, canonical_committed: 0, seed_captures: 0,
-      fanout: "proven", verdict: "installed", refused: null }),
+      fanout: "proven", preflight: "pass", verdict: "installed", refused: null }),
     seal: (o: string) => ({ org_hash: H(o), epoch_hash: E(o === A ? "a" : "b"), hold: "sealed", pending_batches: null, canonical_committed: null, seed_captures: null,
-      fanout: "not_read", verdict: "sealed", refused: null }),
+      fanout: "not_read", preflight: "not_run", verdict: "sealed", refused: null }),
     rollback: (o: string) => ({ org_hash: H(o), epoch_hash: E(o === A ? "a" : "b"), hold: "released", pending_batches: null, canonical_committed: null, seed_captures: null,
-      fanout: "not_read", verdict: "rolled_back", refused: null }),
+      fanout: "not_read", preflight: "not_run", verdict: "rolled_back", refused: null }),
   };
   const approved = { install: ORGS.map((o) => ({ orgHash: H(o), epochHash: null })), seal: [{ orgHash: H(A), epochHash: E("a") }, { orgHash: H(B), epochHash: E("b") }] };
   const mutations = {

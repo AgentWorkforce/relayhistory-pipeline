@@ -160,10 +160,26 @@ export interface HoldOrgResult {
    * Pipeline a518c23033a8). An install is refused while unproven.
    */
   fanout: "unproven" | "proven" | "not_read";
+  /**
+   * The accepted-stage pre-flight's verdict (062560 design section 5c; the library's holdPreflight, read-only, before
+   * _install and the org key). Counts-only: the result only, never an org, key or detail. `not_run` for seal,
+   * rollback, held or sealed rows, and an install that refused before it.
+   */
+  preflight: "pass" | "refused" | "not_run";
   verdict: "ready" | "installed" | "sealed" | "rolled_back" | "refused" | "not_in_wave";
   refused: string | null;
 }
 export type HoldStep = "dry" | "install" | "seal" | "rollback";
+/**
+ * The library's pre-flight result, exactly as accepted-stage-export.ts holdPreflight returns it (the contract agreed
+ * with its owner, sessions-buffered-drain-materialization, 17:2xZ). A STRUCTURAL copy until the library commit lands:
+ * then it becomes `import type { HoldPreflightResult } from "./accepted-stage-export.ts"`, unchanged.
+ */
+export type HoldPreflightCode = "preflight_erase_refusal" | "preflight_erase_history_uncovered" | "preflight_evidence_unavailable";
+export type HoldPreflightResult =
+  | { ok: true; counts: { acknowledged: number; drained: number; undrained: number } }
+  | { ok: false; code: HoldPreflightCode; counts: { acknowledged: number; drained: number; undrained: number } | null };
+export const HOLD_PREFLIGHT_CODES: readonly HoldPreflightCode[] = ["preflight_erase_refusal", "preflight_erase_history_uncovered", "preflight_evidence_unavailable"];
 
 export interface HoldRunDeps {
   step: HoldStep;
@@ -191,6 +207,13 @@ export interface HoldRunDeps {
    * unproven. Without a provider, every install is refused `hold_fanout_unproven`. Tests inject synthetic proofs.
    */
   fanoutProof?: (org: string, q: Q) => Promise<boolean>;
+  /**
+   * The accepted-stage pre-flight (design section 5c): read-only, advisory, on its OWN dedicated session, called for an
+   * install BEFORE its transaction (so before _install and the org key), and for a dry's install-ready org. The CLI
+   * passes the library's holdPreflight. Absent, or throwing, it is `preflight_evidence_unavailable` (fail closed). A
+   * pass satisfies nothing else: every later check still applies.
+   */
+  preflight?: (org: string) => Promise<HoldPreflightResult>;
 }
 
 /** One step over the wave; every org gets its own verdict. Throws (a fixed code) only on wave-level input errors. */
@@ -212,7 +235,15 @@ export async function holdRun(d: HoldRunDeps) {
 
   const settled = await runWave(orgs, d.concurrency ?? HOLD_LIFECYCLE_CONCURRENCY, async (org): Promise<HoldOrgResult> => {
     const r: HoldOrgResult = { org_hash: hashOf.get(org)!, epoch_hash: null, hold: "not_read", pending_batches: null, canonical_committed: null, seed_captures: null,
-      fanout: "not_read", verdict: "refused", refused: null };
+      fanout: "not_read", preflight: "not_run", verdict: "refused", refused: null };
+    // The pre-flight's verdict (never throws past here): absent or failing means evidence unavailable.
+    const preflightVerdict = async (): Promise<HoldPreflightResult> => {
+      if (!d.preflight) return { ok: false, code: "preflight_evidence_unavailable", counts: null };
+      try {
+        const v = await d.preflight(org);
+        return v && (v.ok === true || (v.ok === false && HOLD_PREFLIGHT_CODES.includes(v.code))) ? v : { ok: false, code: "preflight_evidence_unavailable", counts: null };
+      } catch { return { ok: false, code: "preflight_evidence_unavailable", counts: null }; }
+    };
     const fanoutState = async (q: Q) => (d.fanoutProof !== undefined && (await d.fanoutProof(org, q)) === true ? "proven" : "unproven") as HoldOrgResult["fanout"];
     const stop = (code: string) => { r.refused = code; r.verdict = "refused"; return r; };
     // install: the live hold read UNDER the org key, before _install (sessions-backlog-integration MAJOR 1; Pipeline
@@ -221,6 +252,12 @@ export async function holdRun(d: HoldRunDeps) {
     // or a concurrent install of the same request that committed first) stays live, so the receipt keeps reporting it.
     let liveBeforeInstall: string | null = null;
     if (execute && !approved.has(r.org_hash)) { r.verdict = "not_in_wave"; r.refused = "not_in_wave"; return r; }
+    // install: the pre-flight FIRST, before any session, transaction, _install or org key. A refusal writes nothing.
+    if (d.step === "install") {
+      const pf = await preflightVerdict();
+      r.preflight = pf.ok ? "pass" : "refused";
+      if (!pf.ok) return stop(pf.code);
+    }
     return d.withSession(async (s) => {
       if (d.step === "dry") {
         try {
@@ -242,6 +279,10 @@ export async function holdRun(d: HoldRunDeps) {
           if (r.canonical_committed! > 0) return stop("hold_canonical_history");
           if (r.seed_captures! > 0) return stop("hold_seed_capture_active");
           if (r.fanout !== "proven") return stop("hold_fanout_unproven");
+          // The same library verdict the install will take, reported here (advisory: the install calls it again).
+          const pf = await preflightVerdict();
+          r.preflight = pf.ok ? "pass" : "refused";
+          if (!pf.ok) return stop(pf.code);
         }
         r.verdict = "ready";
         return r;
@@ -323,7 +364,7 @@ export async function holdRun(d: HoldRunDeps) {
   }, { fallback: "hold_org_failed" });
 
   const per: HoldOrgResult[] = settled.map((x) => x.ok ? x.value : { org_hash: hashOf.get(x.org)!, epoch_hash: null, hold: "not_read", pending_batches: null,
-    canonical_committed: null, seed_captures: null, fanout: "not_read", verdict: "refused", refused: x.code });
+    canonical_committed: null, seed_captures: null, fanout: "not_read", preflight: "not_run", verdict: "refused", refused: x.code });
   const done = d.step === "dry" ? "ready" : d.step === "install" ? "installed" : d.step === "seal" ? "sealed" : "rolled_back";
   const n = per.filter((p) => p.verdict === done).length, inWave = execute ? d.approved!.length : orgs.length;
   return { mode: execute ? "execute" as const : "dry_run" as const, tool: "hold_lifecycle" as const, step: d.step, org_count: orgs.length,
@@ -333,7 +374,7 @@ export type HoldSummary = Awaited<ReturnType<typeof holdRun>>;
 
 // ---- receipt schema ------------------------------------------------------------------------------------------
 
-export const HOLD_ORG_REFUSALS = ["hold_input", "hold_unreadable", "hold_marker_attempted", "hold_pending_batch", "hold_absent",
+export const HOLD_ORG_REFUSALS = ["preflight_erase_refusal", "preflight_erase_history_uncovered", "preflight_evidence_unavailable", "hold_input", "hold_unreadable", "hold_marker_attempted", "hold_pending_batch", "hold_absent",
   "hold_released", "hold_epoch_changed", "hold_transition_refused", "hold_full_order", "hold_refused", "hold_isolation", "hold_lock_timeout",
   "hold_slot_not_applied", "hold_already_live", "hold_request_reused", "hold_epoch_stale", "hold_already_bound", "hold_bind_evidence", "hold_bind_not_sealed",
   "hold_history_not_covering", "hold_history_not_recording", "hold_already_released", "hold_install_failed", "hold_seal_failed", "hold_release_failed",
@@ -346,7 +387,7 @@ export const HOLD_SUMMARY_SCHEMA: ReceiptSchema = { obj: {
   org_count: "count", wave_org_count: "count", done_count: "count", complete: "bool",
   per_org: { list: { obj: {
     org_hash: "hash", epoch_hash: nul("hash"), hold: codes("absent", "released", "held", "sealed", "marker_attempted", "not_read"),
-    pending_batches: nul("count"), canonical_committed: nul("count"), seed_captures: nul("count"), fanout: codes("unproven", "proven", "not_read"),
+    pending_batches: nul("count"), canonical_committed: nul("count"), seed_captures: nul("count"), fanout: codes("unproven", "proven", "not_read"), preflight: codes("pass", "refused", "not_run"),
     verdict: codes("ready", "installed", "sealed", "rolled_back", "refused", "not_in_wave"), refused: nul(codes(...HOLD_ORG_REFUSALS)),
   } }, max: 64 },
 } };
@@ -403,16 +444,16 @@ export function successRowConsistent(step: HoldStep, p: HoldOrgResult, approved?
   if (step === "dry") {
     if (!counted || (p.fanout !== "proven" && p.fanout !== "unproven")) return false;
     if (p.hold === "absent" || p.hold === "released")
-      return p.fanout === "proven" && p.pending_batches === 0 && p.canonical_committed === 0 && p.seed_captures === 0 && p.epoch_hash === null;
-    return (p.hold === "held" || p.hold === "sealed") && typeof p.epoch_hash === "string";
+      return p.fanout === "proven" && p.pending_batches === 0 && p.canonical_committed === 0 && p.seed_captures === 0 && p.epoch_hash === null && p.preflight === "pass";
+    return (p.hold === "held" || p.hold === "sealed") && typeof p.epoch_hash === "string" && p.preflight === "not_run";
   }
   if (!a) return false;
   // Exactly what holdRun writes for each step's success (Pipeline 3a743320f501): an install passed the fan-out proof and
   // read canonical history and seed captures as 0 under the key; _install checks pending itself, so it is not read.
   if (step === "install") return p.hold === "held" && typeof p.epoch_hash === "string" && a.epochHash === null &&
-    p.fanout === "proven" && p.canonical_committed === 0 && p.seed_captures === 0 && p.pending_batches === null;
+    p.fanout === "proven" && p.canonical_committed === 0 && p.seed_captures === 0 && p.pending_batches === null && p.preflight === "pass";
   // Seal and rollback read none of the diagnostics: they keep the producer's defaults.
-  const unread = p.fanout === "not_read" && p.pending_batches === null && p.canonical_committed === null && p.seed_captures === null;
+  const unread = p.fanout === "not_read" && p.pending_batches === null && p.canonical_committed === null && p.seed_captures === null && p.preflight === "not_run";
   if (step === "seal") return unread && p.hold === "sealed" && typeof a.epochHash === "string" && p.epoch_hash === a.epochHash;
   return unread && p.hold === "released" && typeof a.epochHash === "string" && p.epoch_hash === a.epochHash;
 }
@@ -432,6 +473,9 @@ export function dryRefusalConsistent(p: HoldOrgResult): boolean {
     case "hold_canonical_history": return noLive && allRead && p.pending_batches === 0 && p.canonical_committed! > 0;
     case "hold_seed_capture_active": return noLive && allRead && p.pending_batches === 0 && p.canonical_committed === 0 && p.seed_captures! > 0;
     case "hold_fanout_unproven": return noLive && allRead && p.pending_batches === 0 && p.canonical_committed === 0 && p.seed_captures === 0 && p.fanout === "unproven";
+    case "preflight_erase_refusal": case "preflight_erase_history_uncovered": case "preflight_evidence_unavailable":
+      // Only after every other install-readiness check passed (the pre-flight runs last in the dry).
+      return noLive && allRead && p.pending_batches === 0 && p.canonical_committed === 0 && p.seed_captures === 0 && p.fanout === "proven" && p.preflight === "refused";
     case "hold_marker_attempted": return p.hold === "marker_attempted";
     default: return p.refused !== null;
   }
