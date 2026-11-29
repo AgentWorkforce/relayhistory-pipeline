@@ -18,10 +18,12 @@ import { beforeAll, afterAll, expect, test, setDefaultTimeout } from "bun:test";
 import { PGlite } from "@electric-sql/pglite";
 import { btree_gin } from "@electric-sql/pglite/contrib/btree_gin";
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
-import { readFileSync, readdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { FakeAzureBlob, FAKE_ENDPOINT } from "../../migration/__tests__/fake-azure-blob.ts";
 import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts";
-import { createS3Store, type ObjectStore } from "../../../packages/object-store/src/index.ts";
+import { createAzureBlobStore, createS3Store, type ObjectStore } from "../../../packages/object-store/src/index.ts";
 import { derivedSchemaAssets } from "../../session-pipeline/derived-schema.ts";
 import { sqlLedger } from "../ledger-sql.ts";
 import { deliverBatch } from "../deliver.ts";
@@ -140,8 +142,10 @@ const gcsFetch = (async (input: Parameters<typeof fetch>[0], init: RequestInit =
   return new Response(method === "GET" ? (o.body as Uint8Array<ArrayBuffer>) : null, { status: 200, headers: h });
 }) as typeof fetch;
 
+/** The fake Azure Blob server the integrated Azure case reads from (set by that test only). */
+let azureReadFetch: typeof fetch | undefined;
 /** GET /turns through the read API's real canonical assembly for the Locker env given. */
-async function turns(env: Record<string, string>, tenant: { orgId: string; workspaceId: string; userId: string }) {
+async function turns(env: Record<string, string>, tenant: { orgId: string; workspaceId: string; userId: string }, session: string = SESSION) {
   const gcs = env.LOCKER_PROVIDER === "gcs";
   // gcsMetadataToken reads the token with the global fetch; answer only the trusted loopback token URI.
   const realFetch = globalThis.fetch;
@@ -151,7 +155,7 @@ async function turns(env: Record<string, string>, tenant: { orgId: string; works
     return Response.json({ access_token: GCS_TOKEN, expires_in: 3600, token_type: "Bearer" });
   }) as typeof fetch;
   try {
-    const canonical = await serviceCanonicalDeps(env, poolTenantRunner(readPool), gcs ? gcsFetch : s3.fetch);
+    const canonical = await serviceCanonicalDeps(env, poolTenantRunner(readPool), azureReadFetch && env.LOCKER_PROVIDER === "azure" ? azureReadFetch : gcs ? gcsFetch : s3.fetch);
     const app = createReadApi({
       verify: async () => ({ ...tenant, scopes: ["rth:read"] }),
       ch: { database: "fixture", async command() {}, async insert() {}, async select<T>() { return [] as T[]; } },
@@ -161,7 +165,7 @@ async function turns(env: Record<string, string>, tenant: { orgId: string; works
       directory: { async list() { return []; }, async activity() { return []; }, async query() { return []; }, async queryActivity() { return []; } },
       turns: canonical!.turns,
     });
-    const response = await app.request(`/v1/sessions/${SESSION}/turns?workspace=${tenant.workspaceId}&source=${SOURCE}`, { headers: { authorization: "Bearer fixture" } });
+    const response = await app.request(`/v1/sessions/${session}/turns?workspace=${tenant.workspaceId}&source=${SOURCE}`, { headers: { authorization: "Bearer fixture" } });
     return { status: response.status, body: (await response.json()) as Record<string, any> };
   } finally {
     globalThis.fetch = realFetch;
@@ -282,4 +286,64 @@ test("062530: the real prepare and publish admit 'azure' when the prepared point
   const pointers = await pointersOf(TENANT_B.orgId);
   expect(pointers.map((p: { storage_provider: string }) => p.storage_provider)).toContain("azure");
   expect((await landed(TENANT_B.orgId)).map((m) => m.payload.provider)).toContain("azure");
+});
+
+test("integrated Azure (S2a 062530 + S2b): the real portable publisher on native Blob prepares and publishes through the real SQL, the pointer is managed and current, and the read API reads the same revision back from that container", async () => {
+  // Synthetic only: the fake Blob server, a random key in a 0600 temp file, PGlite. No network, cloud or live database.
+  // A fresh session: earlier tests published sess-1 into the S3 fake, and a real install has one store.
+  const AZ_SESSION = "sess-az";
+  // The container is the install's Locker bucket, the frontier the buffered stage was admitted under.
+  const fake = new FakeAzureBlob({ account: "fxacct", container: BUCKET });
+  const dir = mkdtempSync(join(tmpdir(), "publication-azure-integrated-"));
+  const keyFile = join(dir, "account-key");
+  writeFileSync(keyFile, fake.accountKey + "\n", { mode: 0o600 });
+  try {
+    // The ingest edge writes the staged batch to the install's one Locker: the same Azure container the publisher reads.
+    const azureLocker = createAzureBlobStore({ account: fake.account, container: fake.container, endpoint: FAKE_ENDPOINT, auth: { kind: "sharedKey", accountKey: fake.accountKey }, fetch: fake.fetch }) as unknown as ObjectStore;
+    const accepted = await deliverBatch({ ledger: ledger(), target: { store: azureLocker, keyRoot: "96bulls" }, acceptanceMode: "buffered" }, TENANT_B,
+      await batch([record({ record_id: "provider-az-int", session_id: AZ_SESSION, payload: { text: "azure integrated", ts_ms: 1761955300000 } })], { batch_id: "batch-az-int", account_id: await deliveryAccount(TENANT_B) }));
+    expect(accepted.outcome).toBe("accepted_buffered");
+    const { INGEST_PUBLISH_BUCKET: _b, INGEST_PUBLISH_S3_ENDPOINT: _e, INGEST_PUBLISH_S3_REGION: _r, INGEST_PUBLISH_S3_ACCESS_KEY_ID_FILE: _a, INGEST_PUBLISH_S3_SECRET_ACCESS_KEY_FILE: _s, ...common } = ENV;
+    const AZ = {
+      ...common,
+      LOCKER_PROVIDER: "azure", LOCKER_REGION: REGION, LOCKER_BUCKET: fake.container, LOCKER_AZURE_ACCOUNT: fake.account, LOCKER_ENDPOINT: FAKE_ENDPOINT,
+      INGEST_PUBLISH_AZURE_ACCOUNT: fake.account, INGEST_PUBLISH_AZURE_CONTAINER: fake.container,
+      INGEST_PUBLISH_AZURE_ENDPOINT: FAKE_ENDPOINT, INGEST_PUBLISH_AZURE_ACCOUNT_KEY_FILE: keyFile,
+    };
+    // Publisher mode, the real runtime: Azure config (S2b), native Shared Key store over the fake, real 062530 SQL.
+    const run = await runPortablePublicationRuntime(AZ, "publish", { ...overrides(), fetcher: fake.fetch });
+    expect(run).toMatchObject({ enabled: true, published: 1 });
+    const azurePointers = (await pointersOf(TENANT_B.orgId)).filter((p: { session_id: string; deleted_at: unknown }) => p.session_id === AZ_SESSION && p.deleted_at === null);
+    expect(azurePointers).toHaveLength(1);
+    const pointer = azurePointers[0];
+    expect(pointer).toMatchObject({ storage_provider: "azure", bucket: fake.container, workspace_id: TENANT_B.workspaceId });
+    expect(pointer.manifest_key).toStartWith(`96bulls/${TENANT_B.orgId}/upload-generations/g=`);
+    // Managed and current: the generation head is live and names this exact pointer key.
+    const head = (await owner("SELECT state, current_key FROM sessions.ingest_publication_heads WHERE current_key=$1", [pointer.manifest_key])).rows;
+    expect(head).toEqual([{ state: "live", current_key: pointer.manifest_key }]);
+    // The landed message agrees with the prepared row (provider, container, key).
+    const msgs = (await landed(TENANT_B.orgId)).filter((m) => m.payload.key === pointer.manifest_key);
+    expect(msgs.map((m) => [m.payload.provider, m.payload.bucket])).toEqual([["azure", fake.container]]);
+    // The bytes are in the Azure container (not the S3 fake), Shared Key signed.
+    expect(fake.records.some((r) => r.key === pointer.manifest_key && !r.deleted)).toBe(true);
+    expect(s3.objects.has(pointer.manifest_key)).toBe(false);
+    // Native canonical read of the same revision from the expected Azure destination.
+    const AZ_READ = { ...READ_COMMON, LOCKER_PROVIDER: "azure", LOCKER_BUCKET: fake.container, LOCKER_AZURE_ACCOUNT: fake.account, LOCKER_AZURE_ACCOUNT_KEY: fake.accountKey, LOCKER_ENDPOINT: FAKE_ENDPOINT };
+    azureReadFetch = fake.fetch;
+    const before = fake.requests.length;
+    const ok = await turns(AZ_READ, TENANT_B, AZ_SESSION);
+    expect(ok.status).toBe(200);
+    const reads = fake.requests.slice(before).filter((r) => r.method === "GET").map((r) => decodeURIComponent(r.url.pathname));
+    expect(reads.some((path) => path.endsWith(`/${fake.container}/${pointer.manifest_key}`))).toBe(true);
+    // Target mismatch: a reader on another container, or an S3 Locker, refuses the azure-stamped row.
+    const otherContainer = await turns({ ...AZ_READ, LOCKER_BUCKET: "fx-other" }, TENANT_B, AZ_SESSION);
+    expect(otherContainer.status).toBe(501);
+    expect(otherContainer.body.error.reason).toBe("turns_canonical_pointer_invalid");
+    const s3Reader = await turns(S3_READ_ENV, TENANT_B, AZ_SESSION);
+    expect(s3Reader.status).toBe(501);
+    expect(s3Reader.body.error.reason).toBe("turns_canonical_pointer_invalid");
+  } finally {
+    azureReadFetch = undefined;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
