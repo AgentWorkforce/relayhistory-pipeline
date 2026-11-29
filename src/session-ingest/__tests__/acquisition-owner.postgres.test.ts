@@ -661,8 +661,11 @@ describe.skipIf(!url)("flag off, and flag on with unenrolled sources, are byte-i
   // widening the provider predicate to admit gcs; it cannot apply without 043850, so the baseline omits it too.
   // 062320 (the org admission hold) re-replaces 043850's claim, stage and publication-claim bodies verbatim plus one
   // hold check, inert with no hold installed; the baseline omits it (and 062340, which builds on it) for the same reason.
+  // 062530 (the Azure publication provider) re-replaces prepare and publish with 059000's and 062320's bodies, only
+  // widening the provider predicate to admit azure; it cannot apply without them, so the baseline omits it too.
   expect(ON_ACQUISITION).toEqual(["20261105050010_operator_session_erase_fence_check.sql",
-   "20261105059000_ingest_publication_gcs_provider.sql","20261105062320_ingest_org_admission_fences.sql"]);
+   "20261105059000_ingest_publication_gcs_provider.sql","20261105062320_ingest_org_admission_fences.sql",
+   "20261105062530_ingest_publication_azure_provider.sql"]);
   const withMigration=await workload(await ingest("acq_identity_a",true));
   const armed=await ingest("acq_identity_c",true);await armed.pool.query("SELECT sessions.ingest_acquisition_set_hooks(true)");
   const withFlag=await workload(armed);

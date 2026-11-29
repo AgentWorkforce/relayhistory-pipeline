@@ -73,7 +73,11 @@ beforeAll(async () => {
   // written against; reconciling it with 062320 (re-pinning, and keeping the hold check in the copied kernels) is a
   // named follow-up before either lands (docs/release/062320-org-admission-hold.md).
   // 20261105062340 replaces 062320's release and status, so it is held back with it.
-  for (const f of readdirSync(join(root, "supabase/migrations")).filter((f) => f.endsWith(".sql") && f !== "20261105062320_ingest_org_admission_fences.sql" && f !== "20261105062340_ingest_org_erasure_history.sql").sort()) await db.exec(read("supabase/migrations/" + f));
+  // 20261105062530 (the Azure publication provider) replays 062320's publish body (it calls
+  // ingest_org_admission_hold_check, which this fixture does not install) and changes prepare's body that the proposal
+  // installer pins, so it is held back with 062320 too. Its own coverage is publication-provider.pglite and
+  // migration-profile.
+  for (const f of readdirSync(join(root, "supabase/migrations")).filter((f) => f.endsWith(".sql") && f !== "20261105062320_ingest_org_admission_fences.sql" && f !== "20261105062340_ingest_org_erasure_history.sql" && f !== "20261105062530_ingest_publication_azure_provider.sql").sort()) await db.exec(read("supabase/migrations/" + f));
   for (const f of readdirSync(join(root, "src/hoopdb/migrations")).filter((f) => f.endsWith(".sql")).sort()) await db.exec(read("src/hoopdb/migrations/" + f));
   // What src/hoopdb/migrate.ts does before its phase 2 verifiers (hardenAndCheck).
   await db.exec("REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA sessions FROM PUBLIC");
