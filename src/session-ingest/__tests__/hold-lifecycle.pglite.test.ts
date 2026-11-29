@@ -308,3 +308,25 @@ test("a stale dry across release and reinstall: a seal or rollback approved for 
   expect((await x.status(A)).hold).toMatchObject({ epoch: live2.epoch, state: "held", sealed_at: null, released_at: null });
   expect(await events2()).toBe(1);
 });
+
+test("the fan-out proof is re-evaluated UNDER the key after _install: proven before the fence but not after rolls the install back (062320 owner, gap B)", async () => {
+  const x = await fixture();
+  // A SYNTHETIC proof that holds at the early pre-check and fails once re-read under the key.
+  let calls = 0;
+  const flips = async () => (++calls === 1);
+  const i = await x.run("install", { orgs: [A], dryRun: DRY, approved: [{ orgHash: H(A), epochHash: null }], fanoutProof: flips });
+  expect(calls).toBe(2); // the pre-check, then the re-check under the key
+  expect(by(i)[H(A)]).toMatchObject({ verdict: "refused", refused: "hold_fanout_unproven", hold: "not_read", epoch_hash: null });
+  expect((await x.status(A)).hold).toBeNull(); // rolled back whole: no hold row
+  expect((await x.one("SELECT count(*)::int n FROM sessions.ingest_org_admission_hold_events")).n).toBe(0);
+  // The re-check reads through the transaction's own session (q), under the key: the proof sees the same transaction.
+  let sawKey = false;
+  const underKey = async (_org: string, q: (t: string, p: readonly unknown[]) => Promise<Record<string, unknown>[]>) => {
+    const held = await q("SELECT count(*)::int n FROM pg_locks WHERE locktype='advisory' AND mode='ExclusiveLock' AND pid=pg_backend_pid()", []);
+    if (Number(held[0]!.n) > 0) sawKey = true;
+    return true;
+  };
+  const ok = await x.run("install", { orgs: [A], dryRun: DRY, approved: [{ orgHash: H(A), epochHash: null }], fanoutProof: underKey });
+  expect(by(ok)[H(A)].verdict).toBe("installed");
+  expect(sawKey).toBe(true);
+});

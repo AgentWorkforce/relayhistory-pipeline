@@ -264,6 +264,10 @@ export async function holdRun(d: HoldRunDeps) {
             // And no committed, unexpired seed capture (see SEED_CAPTURES_ACTIVE_SQL for what this does not exclude).
             r.seed_captures = await countOf(q, SEED_CAPTURES_ACTIVE_SQL, org);
             if (r.seed_captures > 0) refuse("hold_seed_capture_active");
+            // And the fan-out proof AGAIN, now under the key (062320 owner, gap B): the early check above is only a
+            // pre-refusal taken before the fence; this one is the binding one. Unproven here rolls the install back.
+            r.fanout = await fanoutState(q);
+            if (r.fanout !== "proven") refuse("hold_fanout_unproven");
             r.verdict = "installed";
             return r;
           }
