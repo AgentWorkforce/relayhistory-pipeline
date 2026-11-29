@@ -540,7 +540,9 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
       const id = scopeId(outcome.scope);
       const held = scopes.get(id);
       // Every key the pointer stage just read, with the live ETag it read (absent for a delete): the physical-currency check.
-      const liveKey: LiveKey = { key: event.key, ...(outcome.status !== "deleted" && outcome.live?.etag ? { etag: outcome.live.etag } : {}), deleted: outcome.status === "deleted" };
+      // Keyed by the key the pointer pass READ (outcome.manifestKey: for a followed move, the sibling it read), so the
+      // ETag is never paired with another key; as in deployed d97284b2.
+      const liveKey: LiveKey = { key: outcome.manifestKey, ...(outcome.status !== "deleted" && outcome.live?.etag ? { etag: outcome.live.etag } : {}), deleted: outcome.status === "deleted" };
       if (held) {
         held.messageIds.push(...messageIds);
         held.revisions.push(...revisions);
@@ -826,25 +828,36 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
 const unquoteEtag = (v: string | null | undefined) => (v ? v.replace(/^"|"$/g, "") : undefined);
 
 /**
- * Physical currency of the pointer rows: for every manifest key behind this scope's batch, the stored pointer row
- * names the SAME object (ETag) that the pointer pass just read as live. A key without a live stamp, or a row that
- * names another object, is no proof.
+ * Physical currency of the pointer rows (the deployed d97284b2 rule, Pipeline request 252657019347927040): true only when
+ * EVERY live session_index row of the scope (session_id or canonical_session_id) names a key this batch's pointer stage
+ * read, AND stores exactly the ETag of that read. Additionally (kept from T126), every key read in the batch must have
+ * such a live row. No proof (false) when:
+ *   - the batch holds a delete, or a key was read without an ETag;
+ *   - one key was read with two different ETags (conflicting reads);
+ *   - a live sibling row (another machine) or a canonical-linked row was not read in this batch, or names another object;
+ *   - a read key has no live row; or the scope has no live row at all.
  */
-/** A key the pointer stage read in this batch: its live ETag (absent when unknown) or a delete. */
-interface LiveKey { key: string; etag?: string; deleted: boolean }
+/** A key the pointer stage read in this batch: the ETag of that read (absent when unknown), or a delete. */
+export interface LiveKey { key: string; etag?: string; deleted: boolean }
 
-async function pointerRowsAreLive(db: PointerDeps["db"], scope: SessionScope, keys: readonly LiveKey[]): Promise<boolean> {
-  const liveByKey = new Map<string, string | undefined>();
-  // A delete in the batch: the pass must run (erase); no physical proof.
-  if (keys.some((k) => k.deleted)) return false;
-  for (const k of keys) liveByKey.set(k.key, unquoteEtag(k.etag));
-  if (liveByKey.size === 0 || [...liveByKey.values()].some((e) => e === undefined)) return false;
+export async function pointerRowsAreLive(db: PointerDeps["db"], scope: SessionScope, keys: readonly LiveKey[]): Promise<boolean> {
+  if (keys.length === 0 || keys.some((k) => k.deleted || !unquoteEtag(k.etag))) return false;
+  const read = new Map<string, string>();
+  for (const k of keys) {
+    const e = unquoteEtag(k.etag)!;
+    const prior = read.get(k.key);
+    if (prior !== undefined && prior !== e) return false;
+    read.set(k.key, e);
+  }
   const { rows } = await db.query<{ manifest_key: string; manifest_etag: string | null }>(
     `SELECT manifest_key, manifest_etag FROM sessions.session_index
-      WHERE org_id = $1 AND workspace_id = $2 AND harness = $3 AND session_id = $4 AND deleted_at IS NULL AND manifest_key = ANY($5::text[])`,
-    [scope.orgId, scope.workspaceId, scope.harness, scope.sessionId, [...liveByKey.keys()]]);
-  if (rows.length !== liveByKey.size) return false;
-  return rows.every((row) => unquoteEtag(row.manifest_etag) === liveByKey.get(row.manifest_key));
+      WHERE org_id = $1 AND workspace_id = $2 AND harness = $3
+        AND (session_id = $4 OR canonical_session_id = $4) AND deleted_at IS NULL`,
+    [scope.orgId, scope.workspaceId, scope.harness, scope.sessionId]);
+  if (rows.length === 0) return false;
+  if (!rows.every((r) => { const e = read.get(r.manifest_key); return e !== undefined && unquoteEtag(r.manifest_etag) === e; })) return false;
+  const named = new Set(rows.map((r) => r.manifest_key));
+  return [...read.keys()].every((k) => named.has(k));
 }
 
 /**

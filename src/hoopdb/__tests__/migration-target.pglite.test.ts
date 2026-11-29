@@ -738,7 +738,21 @@ test("real tree: the prefix-scoped ACL check excuses only absent functions a hel
   // Unscoped, the full manifest names every held function as missing.
   const unscoped = await sessionsFunctionAclDrift(c, "history_rt");
   expect(unscoped.length).toBeGreaterThan(0);
-  expect(unscoped.every((d) => /^sessions\.(buffered_session_stages_for_target|ingest_operator_erase_|operator_user_erase_|ingest_operator_runtime_|ingest_erase_fence_|session_summary_activity_for|session_directory_users_for|upload_consent_|coordination_advisories_|coordination_advisor_|ingest_origin_|ingest_turn_|ingest_set_session_uploads_internal|buffered_turn_sources_for|aa_session_directory_hide_turn_only|ingest_legacy_export_scope_authority_register|legacy_export_privacy_|summary_regeneration_audit_|read_api_token_issue_v2|relayfacts_|relayfacts_evidence_|search_reconcile_|session_analysis_cutover_free|session_analysis_first_seen_v1|org_s3_cutover_|staged_facts_|session_intel_controls_v1|session_intel_workspace_|session_analysis_schedule_|session_analysis_admit_live_v1|session_analysis_admit_job_v1|list_session_directory_readiness_for|query_session_directory_readiness_for|lazy_ack_t2_|enqueue_managed_search_wake_v1|managed_search_wake_v1|guard_managed_search_|archive_search_stage_v1|search_stage_archive_seal_v1|claim_search_jobs_v1|settle_search_job_v1|search_job_claim_attempts_v1|search_letter_id_v1|resume_search_contention_v1|claim_search_probe_v1|search_job_lease_v1|ingest_org_admission_hold_|ingest_org_erasure_history_)\w*\(.*\): missing/.test(d))).toBe(true);
+  // Held prefix families, plus ONE exact signature (062410, the T124 exact-incarnation large-read re-queue): an
+  // exact name and argument list, never a prefix, so a sibling or an overload is still drift.
+  const HELD_FAMILY = /^sessions\.(buffered_session_stages_for_target|ingest_operator_erase_|operator_user_erase_|ingest_operator_runtime_|ingest_erase_fence_|session_summary_activity_for|session_directory_users_for|upload_consent_|coordination_advisories_|coordination_advisor_|ingest_origin_|ingest_turn_|ingest_set_session_uploads_internal|buffered_turn_sources_for|aa_session_directory_hide_turn_only|ingest_legacy_export_scope_authority_register|legacy_export_privacy_|summary_regeneration_audit_|read_api_token_issue_v2|relayfacts_|relayfacts_evidence_|search_reconcile_|session_analysis_cutover_free|session_analysis_first_seen_v1|org_s3_cutover_|staged_facts_|session_intel_controls_v1|session_intel_workspace_|session_analysis_schedule_|session_analysis_admit_live_v1|session_analysis_admit_job_v1|list_session_directory_readiness_for|query_session_directory_readiness_for|lazy_ack_t2_|enqueue_managed_search_wake_v1|managed_search_wake_v1|guard_managed_search_|archive_search_stage_v1|search_stage_archive_seal_v1|claim_search_jobs_v1|settle_search_job_v1|search_job_claim_attempts_v1|search_letter_id_v1|resume_search_contention_v1|claim_search_probe_v1|search_job_lease_v1|ingest_org_admission_hold_|ingest_org_erasure_history_)\w*\(.*\): missing/;
+  const HELD_EXACT = /^sessions\.enqueue_session_large_read_expected\(text,text,text,text,bigint,text\): missing \(expected /;
+  const excused = (d: string) => HELD_FAMILY.test(d) || HELD_EXACT.test(d);
+  expect(unscoped.filter((d) => !excused(d))).toEqual([]);
+  expect(unscoped.some((d) => HELD_EXACT.test(d))).toBe(true);
+  // Negative controls: a sibling name, an overload, and the ordinary enqueue are NOT excused by the exact entry.
+  for (const d of [
+    "sessions.enqueue_session_large_read_expected_v2(text,text,text,text,bigint,text): missing (expected <owner>:EXECUTE,service_role:EXECUTE)",
+    "sessions.enqueue_session_large_read_expected(text,text,text,text,bigint): missing (expected <owner>:EXECUTE,service_role:EXECUTE)",
+    "sessions.enqueue_session_large_read_expected(text,text,text,text,bigint,text,text): missing (expected <owner>:EXECUTE,service_role:EXECUTE)",
+    "sessions.enqueue_session_large_read(text,text,text,text): missing (expected <owner>:EXECUTE,service_role:EXECUTE)",
+    "sessions.enqueue_session_large_read_expected(text,text,text,text,bigint,text): <owner>:EXECUTE,PUBLIC:EXECUTE (expected <owner>:EXECUTE,service_role:EXECUTE)",
+  ]) expect(excused(d)).toBe(false);
   expect(unscoped.some((d) => d.startsWith("sessions.ingest_operator_runtime_upsert(jsonb,text,text): missing"))).toBe(true);
   expect(unscoped.some((d) => d.startsWith("sessions.buffered_session_stages_for_target("))).toBe(true);
   // A function a held step only replaces (it exists) is still compared exactly.
