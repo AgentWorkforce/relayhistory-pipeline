@@ -1140,7 +1140,7 @@ export async function holdPreflight(input: HoldPreflightInput): Promise<HoldPref
 export const VERIFY_REFUSAL_CODES = [
   "verify_lease_not_current", "verify_snapshot_not_post_seal", "verify_coverage_incomplete", "verify_sidecar_mismatch",
   "verify_completion_invalid", "verify_completion_changed", "verify_marker_invalid", "verify_stage_nonterminal",
-  "erase_history_gap", "erase_unexplained", "erase_scope_unattributable", "verify_evidence_unavailable",
+  "erase_history_gap", "erase_unexplained", "erase_scope_unattributable", "verify_path_b_ineligible", "verify_evidence_unavailable",
 ] as const;
 export type VerifyRefusalCode = (typeof VERIFY_REFUSAL_CODES)[number];
 export type AcceptedStageDisposition = "drained" | "settled" | "pre_reset" | "refused";
@@ -1290,6 +1290,9 @@ export async function verifyAcceptedStages(input: VerifyInput): Promise<Accepted
       for (const r of rows) {
         const key = String(r.stage_key), sha = String(r.stage_sha256);
         const v = verdicts.get(key)!;
+        // Path B (no_head_parity) is OFF here: a stage live only by its proof is INELIGIBLE for wave 1 until separately
+        // qualified (lander ca5d14ba0fd0). Its proof record names it: refused explicitly, never as a generic mismatch.
+        if (await getBytes(acceptedProofKey(keyRoot, org, key))) refuse("verify_path_b_ineligible");
         // The stored sidecar must exist (both-ways coverage) and equal the one re-derived now, byte for byte.
         const stored = await getBytes(key + ACCEPTED_SUFFIX);
         if (!stored) refuse("verify_coverage_incomplete");
@@ -1375,6 +1378,14 @@ export async function verifyAcceptedStages(input: VerifyInput): Promise<Accepted
       try { await sql("ROLLBACK", []); rolledBack = true; } catch { rolledBack = false; }
     }
     if (!rolledBack) return refused("verify_evidence_unavailable");
+    if (out!.result !== "pass") return out!;
+    // A higher registration committed DURING the storage IO is invisible to the fixed snapshot (lander ca5d14ba0fd0):
+    // before returning pass, read the registered token again in a FRESH statement (after the rollback), then the held
+    // lease again after that await.
+    let fresh: readonly Record<string, unknown>[];
+    try { fresh = await sql(VERIFY_TOKEN, [org]); } catch { return refused("verify_evidence_unavailable"); }
+    if (fresh.length !== 1 || fresh[0]!.token !== String(input.leaseToken)) return refused("verify_lease_not_current");
+    if (!leaseCurrent()) return refused("verify_lease_not_current");
     return out!;
   } catch {
     return refused("verify_evidence_unavailable");
