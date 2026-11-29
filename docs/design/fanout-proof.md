@@ -1,6 +1,6 @@
 # Canonical fan-out proof for the org admission hold (gap B)
 
-Status: design checkpoint 2, records only (checkpoint 1 at 2f2bc343; HOLD 3c524842f901 answered in section 8). Owner: sessions-authority-evidence (062320 author), accepted under T97.
+Status: design checkpoint 2, records only (checkpoint 1 at 2f2bc343; HOLD 3c524842f901 answered in section 8; d5 notes 4bf6e1190b9c in section 9). Owner: sessions-authority-evidence (062320 author), accepted under T97.
 Branch `review/fanout-proof-design`. No migration slot is assigned; layered-sessions-pipeline assigns it after
 review. Nothing here is applied, granted or executed. The live install stays refused (`hold_fanout_unproven`).
 
@@ -285,3 +285,43 @@ plus zero canonical `ingest_batches` rows.
 Option F is the general solution, and a separate infra project.
 
 Until either is reviewed, `hold_fanout_unproven` stays the install's answer.
+
+## 9. d5-gate-owner notes on checkpoint 1 (4bf6e1190b9c)
+
+**D1, a stale lease writing S3 after an install.** This is the same failure as the HOLD in section 8, and it gets
+the same answer.
+
+- d5's (a), a check before each PUT, narrows the window but can't close it: the PUT itself is the delayed
+  operation.
+- d5's (b), waiting out the lease plus C3's maximum duration, is sound only if C3's duration is bounded by
+  something the worker can't exceed. That means expiry enforced by the object store (option F), with
+  `lease_until` as the authorization's expiry and the wait being `lease_until + skew`.
+- d5's (c) isn't acceptable for erased content.
+
+So D1 is closed only by option F; under option R it can't arise, because no unit exists.
+
+**D2, a terminal unit with a live lease never closing.** Predicate 2 of 4.5 changes to: no lease of the org whose
+`lease_until + skew` is later than now. That holds whether its unit is completed, terminal or open.
+
+- A lease on a terminal unit therefore stops blocking once its authorization has expired at the object store
+  (option F). After that, no write under it can land.
+- The refusal paths (C2 refusing a terminal unit; C4 refusing a stale or terminal lease) also write a
+  `lease_released` row in their own transaction. It's best-effort, so a released lease stops blocking at once, but
+  correctness rests on the expiry, not on the row.
+- `ingest_fanout_abandon` requires every lease of the unit to be expired or released, by the same rule. It can then
+  always run eventually, instead of requiring 'no open lease'.
+- Under option R there are no leases.
+
+**D3, registration across redispatch.** `ingest_fanout_redispatch` never calls `ingest_fanout_register`. It
+re-sends the incomplete units' recorded ranges `{key, from, to}` for the obligation as it already is. A crash during
+redispatch therefore can't create a second obligation or change the unit set. Duplicate sends are just duplicate
+deliveries, which the lease handles.
+
+**Section 7 addition: what defines a lease.** Wall-clock, `lease_until`, as the expiry of the S3 authorization
+minted at C2 and enforced by the object store (option F). A delivery receipt can't define it, because a redelivery
+isn't evidence that the earlier holder stopped. Until option F exists, no lease is admitted, and the install stays
+refused (option R).
+
+**Installer re-check.** `sessions-wave-tooling`'s review/0005-fanout-under-key @ 62cab8c9 re-evaluates
+`fanoutProof(org, q)` after `_install` on the transaction's own session, and rolls back on unproven. That matches
+4.5. There's still no production provider, so the install stays refused.
