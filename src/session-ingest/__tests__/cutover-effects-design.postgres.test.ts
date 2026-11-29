@@ -15,6 +15,12 @@
  *     activation refuses
  *   5 a G+1 install first, direct prepare waits: after the install commits, the claim's hold is stale
  *     (refused_hold_changed)
+ *   6a/6b erase progress (lander e9840e7f5daa, dc3841c92115): with cutover_erasure_scopes locked SHARE and HELD by
+ *     another connection, a 50-row erase commits under DEFERRED and under SET CONSTRAINTS ALL IMMEDIATE; an
+ *     independent connection sees every source and history row durable and unbound BEFORE the lock is released; then
+ *     the verdict revokes (org-wide rule). The witness is the commit returning while the lock is held, not sampling.
+ *   6c the mutation without NOWAIT (in the disposable DB): the commit is blocked by the holder's pid; pg_cancel_backend
+ *     still aborts it (57014, not swallowed) and the erase is not committed
  *
  * Run (claim-ci, disposable PostgreSQL 17 only):
  *   RH_HOLD_CONTAINER_PREFIX=<prefix> bun src/session-ingest/__tests__/hold-harness/run.ts --pg 17 -- \
@@ -25,7 +31,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import pg from "pg";
 import { fixturePgUrl, migrateAsOwner, scratchDatabase, type ScratchDatabase } from "./hold-harness/pg.ts";
-import { expectBlocks, openPair, type Conn, type Pair } from "./hold-harness/two-conn.ts";
+import { expectBlocks, openPair, start, waitUntilBlocked, type Conn, type Pair } from "./hold-harness/two-conn.ts";
 
 setDefaultTimeout(300_000);
 const url = fixturePgUrl();
@@ -205,5 +211,65 @@ describe.skipIf(!url)("062560 design two-connection orderings (real PostgreSQL)"
     expect(r.receipt.blockingPids).toContain(p.a.pid); // pg_blocking_pids names the holder
     expect(answer(r.waited)).toBe("refused_hold_changed");
     expect(await verdict(o, "k")).toBe("absent");
+  });
+  /** A 50-row erase of other sessions in ONE transaction on `c` (DEFERRED, or SET CONSTRAINTS ALL IMMEDIATE). */
+  async function multiErase(c: Conn, tag: string, immediate: boolean) {
+    await c.query(immediate ? "BEGIN; SET CONSTRAINTS ALL IMMEDIATE" : "BEGIN");
+    await c.query(`INSERT INTO sessions.upload_deletions(org_id,workspace_id,user_id,origin_id,source,session_id)
+      SELECT $1,$2,$3,$4,$5,'${tag}-' || g FROM generate_series(1,50) g`, [ORG, S.ws, S.user, S.origin, S.source]);
+    await c.query("COMMIT");
+  }
+  const durable = async (o: Q, tag: string) => (await o.query(`SELECT
+      (SELECT count(*)::int FROM sessions.upload_deletions WHERE org_id = $1 AND session_id LIKE $2) AS rows,
+      (SELECT count(*)::int FROM sessions.ingest_org_erasure_history h WHERE h.erased_org = $1 AND h.source = 'upload_deletions'
+         AND h.xid = (SELECT xmin::text::xid8 FROM sessions.upload_deletions WHERE org_id = $1 AND session_id = $3)) AS hist,
+      (SELECT count(*)::int FROM sessions.ingest_org_erasure_history h JOIN sessions.cutover_erasure_scopes s USING (row_id)
+        WHERE h.erased_org = $1 AND h.xid = (SELECT xmin::text::xid8 FROM sessions.upload_deletions WHERE org_id = $1 AND session_id = $3)) AS bound`,
+    [ORG, `${tag}-%`, `${tag}-1`])).rows[0] as { rows: number; hist: number; bound: number };
+
+  for (const immediate of [false, true]) {
+    test(`6${immediate ? "b" : "a"}. erase progress under scope-table contention (${immediate ? "SET CONSTRAINTS ALL IMMEDIATE" : "DEFERRED"}): a 50-row erase commits while SHARE is HELD; durable and unbound before release; then revoked`, async () => {
+      const db = await database();
+      const o = await owner(db);
+      await installBound(o);
+      expect((await o.query(publishSql, publishArgs("k1", await snapshot(o)))).rows[0].r).toBe("visible");
+      expect((await o.query("SELECT sessions.cutover_effect_commit($1,'k1',$2,true) AS r", [ORG, DIGEST])).rows[0].r).toBe("committed");
+      const p = await pair(db);
+      await p.a.query("BEGIN");
+      await p.a.query("LOCK TABLE sessions.cutover_erasure_scopes IN SHARE MODE"); // held throughout
+      // The deterministic witness: B's commit RETURNS while A still holds the conflicting lock.
+      await multiErase(p.b, "multi", immediate);
+      const seen = await durable(o, "multi"); // an independent connection, while A still holds SHARE
+      expect(seen).toEqual({ rows: 50, hist: 50, bound: 0 });
+      expect((await o.query("SELECT sessions.cutover_scope_unbound($1) AS n", [ORG])).rows[0].n).toBe("50");
+      await p.a.query("ROLLBACK");
+      expect(await verdict(o, "k1")).toBe("revoked"); // unbound: the org-wide rule
+    });
+  }
+
+  test("6c. MUTATION and cancellation: without NOWAIT the commit is blocked by the holder's pid; cancelling it still aborts the erase", async () => {
+    const db = await database();
+    const o = await owner(db);
+    await installBound(o);
+    // The mutation, in this disposable database only: the same function without NOWAIT.
+    const def = String((await o.query("SELECT pg_get_functiondef('sessions.cutover_erasure_scope_record()'::regprocedure) AS d")).rows[0].d);
+    expect(def).toContain("IN ROW EXCLUSIVE MODE NOWAIT");
+    await o.query(def.replace("IN ROW EXCLUSIVE MODE NOWAIT", "IN ROW EXCLUSIVE MODE"));
+    const p = await pair(db);
+    await p.a.query("BEGIN");
+    await p.a.query("LOCK TABLE sessions.cutover_erasure_scopes IN SHARE MODE");
+    await p.b.query("BEGIN");
+    await p.b.query("INSERT INTO sessions.upload_deletions(org_id,workspace_id,user_id,origin_id,source,session_id) VALUES($1,$2,$3,$4,$5,'cancel-me')",
+      [ORG, S.ws, S.user, S.origin, S.source]);
+    const pending = start(p.b, (c) => c.query("COMMIT"));
+    const receipt = await waitUntilBlocked(p.observer, p.b, p.a, pending, { timeoutMs: 20_000 });
+    expect(receipt.blockingPids).toContain(p.a.pid); // the wait NOWAIT removes
+    await p.observer.query("SELECT pg_cancel_backend($1)", [p.b.pid]);
+    const out = await pending.promise;
+    expect(out.ok).toBe(false);
+    expect((out as { error: { code?: string } }).error.code).toBe("57014"); // query_canceled: not swallowed
+    await p.b.query("ROLLBACK").catch(() => {});
+    await p.a.query("ROLLBACK");
+    expect((await o.query("SELECT count(*)::int AS n FROM sessions.upload_deletions WHERE org_id = $1 AND session_id = 'cancel-me'", [ORG])).rows[0].n).toBe(0);
   });
 });

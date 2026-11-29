@@ -197,3 +197,48 @@ turned that bug into "unbound, so revoke the org". So the fail-closed path held 
   - Unbound rows ignored: the owner-insert / shared-xid case and the failing-scope-write case fail.
 
 **Not run:** the PostgreSQL 17 suite (claim-ci).
+
+## Commit-time safety: erase progress (062340 owner 94ddfc7bd4a2 / b8e0e92f587a; lander e9840e7f5daa, 6b59cf49ed21, dc3841c92115; fence owner edccc265b523)
+
+The r5 FINDING (accepted): the companion's INSERT asks for ROW EXCLUSIVE on its own table. That conflicts with a held
+SHARE or stronger lock, and an exception handler cannot stop the wait. So r5 could stall an erasure's COMMIT.
+
+The successor (r6):
+
+- **The lock is the first action, with NOWAIT.** The companion requests ROW EXCLUSIVE on `cutover_erasure_scopes` with
+  `NOWAIT` before anything else, on every row.
+  - Once granted, the lock is held to the end of the transaction, so repeat requests and the INSERT are granted at once.
+  - If refused, it catches ONLY `lock_not_available` and sets the transaction-local flag `cutover.scope_degraded`.
+    Every later row of that transaction then returns at once. So the trigger adds no lock wait, whatever the row count,
+    and there is no per-lock timeout to accumulate.
+  - A caller that sets the flag itself only makes its own events unbound: permission to fail closed, nothing more.
+- **Remaining waits, audited:**
+  - The scope row's key is the writer's own history `row_id`, which no other transaction can insert, so there is no
+    unique-key or tuple wait.
+  - The companion reads only history rows of its own xid.
+  - Reading the history needs ACCESS SHARE. Only an ACCESS EXCLUSIVE holder blocks that, and such a holder blocks
+    062340's own recorder first, so no wait is added beyond 062340's.
+  - Index page latches are LWLocks, not lock-manager waits.
+  - The claim is limited to what is tested: a conflicting relation lock on the scope table.
+- **Cancellation is preserved.** PL/pgSQL `WHEN OTHERS` does not match `query_canceled` or `assert_failure`, and admin
+  shutdown is FATAL. Nothing catches cancellation, and no `statement_timeout` is used.
+- **Both constraint modes give the same progress guarantee.** Under `SET CONSTRAINTS ALL IMMEDIATE` the companion fires
+  at statement end, possibly before the recorder row exists. That event stays unbound, which is fail closed.
+- **Alerting.** Every event the companion leaves unbound logs `WARNING cutover_scope_unbound`, with the reason in its
+  DETAIL. The function `cutover_scope_unbound(org)` counts unbound history rows since the org's latest bound fence, for
+  a monitor; the role is to be confirmed by Pipeline. An unbound row means org-wide revocation, which is an
+  availability loss that must alert.
+- **Maintenance on `cutover_erasure_scopes`** (LOCK, VACUUM FULL, CLUSTER, ALTER, REINDEX) degrades scoped revocation to
+  org-wide while it runs. It never blocks erasures. The table is owner-only.
+
+PG17 acceptance, in `cutover-effects-design.postgres.test.ts`. It has NOT been run here; it is for a claim-ci lane:
+- **6a / 6b.** Conn A holds `LOCK cutover_erasure_scopes IN SHARE MODE` throughout. Conn B commits a 50-row erase in
+  ONE transaction, under DEFERRED and under IMMEDIATE.
+  - The deterministic witness is B's COMMIT returning while A still holds the lock. An independent connection then sees
+    all 50 source rows and 50 history rows durable, with 0 bound and `cutover_scope_unbound = 50`.
+  - Then A releases, and the verdict says revoked.
+- **6c.** The mutation, in the disposable database only: the function without `NOWAIT`. B's COMMIT is then blocked by
+  A's pid (pg_blocking_pids). `pg_cancel_backend` still aborts it with 57014, and the erase is not committed.
+
+PGlite: the immediate-mode case commits and stays fail closed (it was unbound, so it revokes). A caller-set degraded
+flag leaves its own events unbound and the monitor counts them.

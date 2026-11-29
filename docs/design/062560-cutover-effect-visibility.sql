@@ -405,10 +405,35 @@ REVOKE ALL ON FUNCTION sessions.cutover_scope_of(text, jsonb) FROM PUBLIC;
 -- The companion: at the writer's COMMIT (deferred), bind this event's scope to one unbound history row of
 -- (org, own xid, table, op) per org it names. Never raises: any error writes nothing (the row stays unbound, which
 -- revokes the org), so an erasure write is never refused.
+-- A writer that runs SET CONSTRAINTS ALL IMMEDIATE (or names this trigger) makes it fire at statement end, possibly
+-- before 062340's recorder row of the same event exists; it then finds nothing to bind, and that row stays unbound and
+-- revokes the org. Fail closed, tested; the progress guarantee below is the same in both modes.
 CREATE OR REPLACE FUNCTION sessions.cutover_erasure_scope_record() RETURNS trigger
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE o text; so record; sn record; v_row uuid; k text; w text; u text; og text; sr text; se text;
 BEGIN
+  -- ERASE PROGRESS (lander e9840e7f5daa / 6b59cf49ed21 / dc3841c92115; 062340 owner b8e0e92f587a). This runs inside
+  -- the writer's COMMIT (or at statement end under SET CONSTRAINTS IMMEDIATE) and must never make it wait:
+  --   * the scope table's ROW EXCLUSIVE lock is requested with NOWAIT before anything else. Granted, it is held for the
+  --     rest of the transaction, so the INSERT and every later row's request are granted at once. Refused
+  --     (lock_not_available, ONLY that is caught), a transaction-local flag makes every later row of this transaction
+  --     skip at once: no lock wait from this trigger, whatever the row count. Skipped events stay unbound and revoke
+  --     org-wide (fail closed). Reading 062340's history needs ACCESS SHARE, which only an ACCESS EXCLUSIVE holder
+  --     blocks, and that holder blocks 062340's own recorder first: no wait is added beyond 062340's.
+  --   * a caller that sets the flag itself only makes its own events unbound: permission to fail closed, nothing else.
+  --   * the scope row's key is the writer's own history row_id, which no other transaction can hold, so the INSERT has
+  --     no unique-key or tuple wait; it reads only history rows of its own xid.
+  --   * cancellation is never swallowed: plpgsql's WHEN OTHERS does not match query_canceled (nor assert_failure), and
+  --     admin shutdown is FATAL; a caller's cancel aborts the commit as it would without this trigger.
+  IF current_setting('cutover.scope_degraded', true) = 'on' THEN RETURN NULL; END IF;
+  -- Every row asks with NOWAIT; once granted, the transaction holds the lock and a repeat request is granted at once.
+  BEGIN
+    LOCK TABLE sessions.cutover_erasure_scopes IN ROW EXCLUSIVE MODE NOWAIT;
+  EXCEPTION WHEN lock_not_available THEN
+    PERFORM set_config('cutover.scope_degraded', 'on', true);
+    RAISE WARNING USING ERRCODE = '01000', MESSAGE = 'cutover_scope_unbound', DETAIL = 'scope table lock refused; this transaction''s erasure events are unbound (org-wide revocation)';
+    RETURN NULL;
+  END;
   BEGIN
     IF TG_OP IN ('UPDATE', 'DELETE') THEN SELECT * INTO so FROM sessions.cutover_scope_of(TG_TABLE_NAME, to_jsonb(OLD)); END IF;
     IF TG_OP IN ('UPDATE', 'INSERT') THEN SELECT * INTO sn FROM sessions.cutover_scope_of(TG_TABLE_NAME, to_jsonb(NEW)); END IF;
@@ -433,10 +458,12 @@ BEGIN
       IF v_row IS NOT NULL THEN
         INSERT INTO sessions.cutover_erasure_scopes (row_id, erased_org, scope_kind, workspace_id, user_id, origin_id, source_kind, session_id)
           VALUES (v_row, o, k, w, u, og, sr, se);
+      ELSE
+        RAISE WARNING USING ERRCODE = '01000', MESSAGE = 'cutover_scope_unbound', DETAIL = 'no history row to bind (org-wide revocation)';
       END IF;
     END LOOP;
-  EXCEPTION WHEN OTHERS THEN
-    NULL; -- unbound: the org-wide rule applies to this event
+  EXCEPTION WHEN OTHERS THEN -- data errors only: query_canceled and assert_failure are not matched by OTHERS
+    RAISE WARNING USING ERRCODE = '01000', MESSAGE = 'cutover_scope_unbound', DETAIL = 'scope write failed: ' || SQLSTATE;
   END;
   RETURN NULL;
 END $$;
@@ -489,6 +516,19 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
   END
 $$;
 REVOKE ALL ON FUNCTION sessions.cutover_effect_revoked(text, pg_snapshot, text, text, text, text, text) FROM PUBLIC;
+
+-- ALERTING (fence owner edccc265b523): unbound history rows of the org since its latest hold's bound fence. Each one
+-- revokes org-wide (silent availability loss otherwise). For a monitoring role (TO BE CONFIRMED by Pipeline); the
+-- companion also logs WARNING cutover_scope_unbound for every event it leaves unbound.
+CREATE OR REPLACE FUNCTION sessions.cutover_scope_unbound(p_org text) RETURNS bigint
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  SELECT count(*) FROM sessions.ingest_org_erasure_history h
+   WHERE h.erased_org = p_org
+     AND h.at >= coalesce((SELECT b.fence_at FROM sessions.ingest_org_erasure_history_bindings b JOIN sessions.ingest_org_admission_holds x ON x.epoch = b.epoch
+                            WHERE b.bound_org = p_org ORDER BY x.installed_at DESC LIMIT 1), '-infinity')
+     AND NOT EXISTS (SELECT 1 FROM sessions.cutover_erasure_scopes s WHERE s.row_id = h.row_id)
+$$;
+REVOKE ALL ON FUNCTION sessions.cutover_scope_unbound(text) FROM PUBLIC;
 
 -- The batched, read-only verdict for one read scope, for the reader's ACTIVE enrollment (p_request_sha256: the
 -- requestSha256 of the enrollment generation the reader read). One row per requested chunk key, in a closed state set:

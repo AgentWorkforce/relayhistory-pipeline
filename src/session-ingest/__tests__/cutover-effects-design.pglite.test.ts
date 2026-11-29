@@ -704,6 +704,29 @@ describe("slot 062560 design: scoped revocation (exact row_id binding, fail clos
     expect(await state(x.db)).toBe("revoked");
   });
 
+  test("a caller-set degraded flag only makes its own events unbound (fail closed); the monitor counts unbound rows", async () => {
+    const x = await visibleEffect();
+    expect((await one<{ n: string }>(x.db, "SELECT sessions.cutover_scope_unbound($1)::text AS n", [ORG])).n).toBe("0");
+    await x.db.exec("BEGIN; SELECT set_config('cutover.scope_degraded', 'on', true)");
+    await erase(x.db, "other-session");
+    await x.db.exec("COMMIT");
+    expect((await one<{ n: string }>(x.db, "SELECT sessions.cutover_scope_unbound($1)::text AS n", [ORG])).n).toBe("1");
+    expect(await state(x.db)).toBe("revoked");
+  });
+
+  test("SET CONSTRAINTS ALL IMMEDIATE (the companion at statement end): the erase commits and the result is still fail closed", async () => {
+    const x = await visibleEffect();
+    await x.db.exec("BEGIN; SET CONSTRAINTS ALL IMMEDIATE");
+    await erase(x.db, "other-session");
+    await x.db.exec("COMMIT");
+    expect((await one<{ n: number }>(x.db, "SELECT count(*)::int AS n FROM sessions.upload_deletions WHERE org_id = $1 AND session_id = 'other-session'", [ORG])).n).toBe(1);
+    // Whichever order the two triggers ran in: an unbound row revokes; only a bound, non-covering one leaves it visible.
+    const bound = (await one<{ n: number }>(x.db, `SELECT count(*)::int AS n FROM sessions.ingest_org_erasure_history h JOIN sessions.cutover_erasure_scopes s USING (row_id)
+      WHERE h.erased_org = $1 AND h.source = 'upload_deletions'`, [ORG])).n;
+    console.log("IMMEDIATE companion bound rows:", bound);
+    expect(await state(x.db)).toBe(bound === 1 ? "visible" : "revoked");
+  });
+
   test("continuity breaks are permanent: a companion disable then re-enable falls back to org-wide; 062340's recorder disabled closes the org", async () => {
     const x = await visibleEffect();
     await x.db.exec("ALTER TABLE sessions.upload_resets DISABLE TRIGGER cutover_erasure_scope_record");
