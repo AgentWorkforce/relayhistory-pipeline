@@ -204,17 +204,27 @@ The existing `--dry-run` cannot serve:
 - it refuses a live drain lease, including the marker tool's own (accepted-stage-export.ts:602-605);
 - it reports differences only as `would_write` counts (:795-798).
 
-So a clean dry run proves nothing under the held lease. The proposed verifier (`verifyAcceptedStages`, mine with
-sessions-wave-tooling) must:
+So a clean dry run proves nothing under the held lease. The proposed verifier, `verifyAcceptedStages`, is a library
+mode of accepted-stage-export.ts. The changes are owned by sessions-buffered-drain-materialization as W2 owner and
+built on assignment. The tool calls it in-process inside the combined execute. The verifier must:
 - run under the tool's HELD exclusive drain lease. It is given that lease and its token, and checks that the lease is
   alive and that the token is the registered current one (`cutover_drain_leases`). It never takes, releases or
   re-acquires a lease;
-- re-derive every stage's verdict from SQL in ONE READ COMMITTED snapshot taken after `sealed_at`, and write nothing;
+- re-derive every stage's verdict from SQL in ONE FIXED SNAPSHOT taken after `sealed_at`: a single statement, or,
+  if the reads are paginated, one `REPEATABLE READ READ ONLY` transaction whose every page reads that same snapshot.
+  Merely logging `pg_snapshot` next to several READ COMMITTED SELECTs binds nothing (lander 17ac4ebf521a). It writes
+  nothing;
 - compare, for every stage SQL lists for the org, the derived verdict with the exact sidecar bytes. It also checks
-  every sidecar on storage against SQL's list.
+  every sidecar on storage against SQL's list;
+- emit PER-STAGE results, not only counts: `derivedSha256`, the JCS digest (§2.1) of the sorted array of
+  `{ stageKey, derivedSidecarSha256 }`, where `derivedSidecarSha256` is the sha256 of the derived sidecar's exact
+  bytes. The tool refuses unless it equals the digest of the inventory's `{ stageKey, sidecarSha256 }` pairs. Without
+  this, a swap that preserves the counts could not be excluded (tool owner c01c4b3fe056).
 
 It fails CLOSED. REFUSE on:
-- incomplete coverage: a stage SQL lists that has no sidecar, or a sidecar SQL does not list;
+- incomplete coverage: a stage SQL lists that has no sidecar, or a sidecar SQL does not list. In the existing
+  counters, the org must be complete with `would_write = 0`, `would_supersede = 0`, `fence_late = 0`, `invalid = 0`,
+  `failed = 0`, and its candidate count equal to the inventory's acknowledged count;
 - any byte or verdict mismatch;
 - any `would_write`-class difference;
 - the lease not being alive or not current at the start or at the end.
@@ -222,9 +232,9 @@ It fails CLOSED. REFUSE on:
 Publication verdicts are frozen at the seal, so this pins the sidecars as current. `completionSha256` stays a hash of
 that object only, as presence evidence.
 
-**Generation attribution.** The observed sidecar set is bound to ONE SQL generation: the verify run's snapshot.
-- The receipt records `inventory.verifySnapshot` (the pg_snapshot text of the verify run's single READ COMMITTED read,
-  taken after `sealed_at`).
+**Generation attribution.** The observed sidecar set is bound to ONE SQL generation: the verify run's fixed snapshot.
+- The receipt records `inventory.verifySnapshot`: the pg_snapshot text taken INSIDE that statement or transaction, and
+  its instant, which must be after `sealed_at`.
 - `stagesSha256` covers exactly the sidecars that run matched.
 - No export generation is claimed beyond that snapshot.
 - If the verify run cannot take one snapshot covering every stage, the tool REFUSES.
