@@ -28,7 +28,10 @@ Revision 2 folds in these reviews:
 - **U2.** Whether entries that SQL publication wrote while the org was held are ever served to W2 readers (§3.4).
 - **U3.** A store-enforced completion bound, or a store-side fence, for *physical* quiescence (§4.1). Not needed for
   safety under token fencing, and so not claimed.
-- **U4.** Slot B, so that release-before-publish (R then P) does not reopen SQL admission (§1.4).
+- **U4.** Slot B, so that release-before-publish (R then P) does not reopen SQL admission (§1.4). Tool owner's call
+  (fb18fa9e03bd / d88801e9f562): REFUSE until slot B lands. An operator-closed HTTP admission is NOT accepted as
+  evidence: nothing durable binds it to the epoch, and it cannot be re-verified under the org key. An operator-evidence
+  path would be a separate reviewed decision, never a tool default.
 
 ## 1. Binding
 
@@ -72,8 +75,9 @@ Each failure REFUSES:
 - `_release(bridge_complete)` takes its own evidence. The terminal receipt embeds the `marker_attempted` event's sha
   and the erasure count read under the org key. The tool refuses on any mismatch.
 - The order is R (release) before P (marker publication).
-- R then P reopens SQL until slot B lands (U4). Until then the tool REFUSES, or the terminal receipt records an
-  operator-closed HTTP admission as evidence. Which of the two is the lander's call.
+- R then P reopens SQL until slot B lands (U4). Until then the combined execute REFUSES before the attempt, with a
+  fixed code naming the missing slot. That was the tool owner's call. Operator-closed admission is not accepted as
+  evidence.
 
 ### 1.5 What changes for the tool (sessions-wave-tooling fb18fa9e03bd)
 
@@ -186,6 +190,10 @@ until something publishes effects for it.
 - **Token registration.** `cutover_drain_leases` holds the org's current drain lease token: the acquireDrainLock
   token, which is monotonic, previous + 1. It is registered by CAS: `cutover_drain_lease_register(org, token)`
   answers `current` or `refused_stale`.
+  - **Trust boundary** (fence owner 91e40fa0a2dd): registration trusts any ingest-role caller presenting a higher
+    token. A buggy caller could register a token it does not hold and fence out the real holder. That fails CLOSED:
+    the real holder's publishes are refused, so it costs availability, never visibility. Detection is the real
+    holder's `refused_lease_stale` while it still holds the S3 lease, which the drain reports as a distinct outcome.
 - **Publish and commit require it.** `cutover_effect_publish` and `cutover_effect_commit` (kind drain) REQUIRE the
   current token, and refuse `refused_lease_stale` under the org key.
 - **What a superseded holder can and cannot do.** It can land bytes. It can never publish or commit an effect, so
