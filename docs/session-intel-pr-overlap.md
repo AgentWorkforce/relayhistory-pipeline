@@ -6,12 +6,12 @@ Code: `src/session-intel/pr-overlap/`. Tests: `src/session-intel/__tests__/pr-ov
 
 ## Where it runs
 
-Inside the session-analysis tick (`src/session-analysis/worker.ts`), for the workspaces in `OVERLAP_ALERTS_WORKSPACES` only. Unset, nothing is read and nothing runs. Two triggers feed one check:
+In the session-pipeline function, for the workspaces in `OVERLAP_ALERTS_WORKSPACES` only. Unset, nothing is read and nothing runs. Two triggers feed one check:
 
-- **A session opened a pull request.** After each completed analysis, relayfacts' created-PR facts (`src/relayfacts/features/extract.ts`: only the successful result of that session's own `gh pr create` call) are checked in the job's workspace. This is as fast as the analysis that follows the session.
-- **GitHub.** At most once a minute, the configured repositories' pull requests opened in the last 30 minutes are checked, for the ones no session saw.
+- **GitHub, on its own schedule.** A minute EventBridge rule (`session-overlap-alerts`, schedule group `overlapAlerts`) invokes the function with `{"overlapAlerts": true}`, and the configured repositories' pull requests opened in the last 30 minutes are checked. It does not depend on analysis jobs, so it runs where they are off.
+- **A session opened a pull request.** When analysis jobs run, after each completed job, relayfacts' created-PR facts (`src/relayfacts/features/extract.ts`: only the successful result of that session's own `gh pr create` call) in a configured repository are checked in the job's workspace (`src/session-analysis/worker.ts`).
 
-Both share one record store, so a pull request is judged once and warned about once, whichever trigger reaches it first. All overlap work in one tick, every job's hook and the poll together, runs under a single 60 s deadline (`hook.ts` TICK_BUDGET_MS): every GitHub read, judge call and delivery takes its signal, and every wait is cut off when it fires, even if a dependency ignores it. Neither path can fail an analysis job or a tick: every outcome is a count (`overlap_<status>`, `overlap_out-of-time`, `overlap_failed`, `overlap_poll_failed`).
+Both share one record store, so a pull request is judged once and warned about once, whichever trigger reaches it first. All overlap work in one invocation runs under a single 60 s deadline (`hook.ts` TICK_BUDGET_MS): every GitHub read, judge call and delivery takes its signal, and every wait is cut off when it fires, even if a dependency ignores it. Neither path can fail an invocation: every outcome is a count (`overlap_<status>`, `overlap_out-of-time`, `overlap_failed`, `overlap_poll_failed`), logged as `overlap alerts tick`.
 
 ## How it decides
 
@@ -24,7 +24,7 @@ GitHub is read through the existing GitHub App (`github.ts`), read only. By defa
 
 ## Configuration
 
-The stack's `transcriptStore.sessionPipeline.overlapAlerts` setting (private stage inputs: workspace ids and repositories never go in this repository) renders:
+The stack's `transcriptStore.sessionPipeline.overlapAlerts` setting, with `schedules.overlapAlerts: true` (private stage inputs: workspace ids, repositories and the connection id never go in this repository), renders the minute rule and:
 
 | Variable | Meaning |
 |---|---|
@@ -37,7 +37,7 @@ The stack's `transcriptStore.sessionPipeline.overlapAlerts` setting (private sta
 | or `OVERLAP_ALERTS_GITHUB_APP_ID`, `OVERLAP_ALERTS_GITHUB_INSTALLATION_ID` | A directly held GitHub App (exactly one of the two) |
 | `OVERLAP_ALERTS_MODEL` | Optional; default `gpt-5.6-luna` |
 
-The credentials are the pipeline secret's `overlap_alerts` field, `{ "relaycast_token": "…", "nango_secret_key": "…" }` (or `"github_app_key"` with a directly held app; on the EKS runner, the `OVERLAP_ALERTS_*[_FILE]` variables). A Nango secret key can mint tokens for every connection in its Nango environment, not just this one; a dedicated read-only app is the narrower choice. A missing or malformed value turns overlap alerts off with its code logged, never a value, and leaves analysis and the runtime running. Analysis jobs must be on with a model key.
+The credentials are the pipeline secret's `overlap_alerts` field, `{ "relaycast_token": "…", "nango_secret_key": "…" }` (or `"github_app_key"` with a directly held app; on the EKS runner, the `OVERLAP_ALERTS_*[_FILE]` variables). A Nango secret key can mint tokens for every connection in its Nango environment, not just this one; a dedicated read-only app is the narrower choice. A missing or malformed value turns overlap alerts off with its code logged, never a value, and leaves analysis and the runtime running. The judge uses the secret's `openai_api_key`; without it overlap alerts stay off.
 
 Provisioning the sender agent and its token, the Nango secret key (or app key), and a deploy that sets this (which also applies the bucket and key grants above) each need Khaliq's explicit OK.
 

@@ -185,9 +185,9 @@ export function analysisTick(deps: {
    */
   claims?: ClaimsPort;
   /**
-   * Overlap alerts (session-intel/pr-overlap/config.ts, OVERLAP_ALERTS_WORKSPACES): after each completed job, the
-   * pull requests that session opened are checked; once a tick, the GitHub poll. Both only for allowed workspaces,
-   * and never fail a job or a tick. Absent = nothing runs.
+   * Overlap alerts' session trigger (session-intel/pr-overlap/config.ts, OVERLAP_ALERTS_WORKSPACES): after each
+   * completed job, the pull requests that session opened are checked, for allowed workspaces only, under one tick
+   * deadline, never failing a job or the tick. The GitHub poll has its own schedule ({"overlapAlerts": true}).
    */
   overlap?: OverlapAlerts;
   /**
@@ -227,7 +227,7 @@ export function analysisTick(deps: {
       });
     const admit = deps.scheduledJobGate?.(deps.db, counts);
     const relayfacts = deps.decisionRecords ? relayfactsHook(deps.decisionRecords, deps.claims, counts) : null;
-    // One overlap deadline for the whole tick (hook.ts TICK_BUDGET_MS), shared by every job's hook and the poll.
+    // One overlap deadline for the whole tick (hook.ts TICK_BUDGET_MS), shared by every job's hook.
     const overlapTick = deps.overlap?.forTick(counts) ?? null;
     const overlap = overlapTick ? (job: AnalysisJob, output: AnalysisJobOutput) => overlapTick.session(job, output) : null;
     const onCompleted = relayfacts && overlap
@@ -250,8 +250,6 @@ export function analysisTick(deps: {
       counts[outcome] = (counts[outcome] ?? 0) + 1;
       if (outcome === "idle") break;
     }
-    // After the jobs, so a slow GitHub never delays analysis; contained (hook.ts), so it never fails the tick.
-    if (overlapTick && !deps.stopping?.()) await overlapTick.poll();
     return counts;
   };
 }

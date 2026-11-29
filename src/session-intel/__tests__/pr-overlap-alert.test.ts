@@ -394,23 +394,38 @@ describe("tick", () => {
 });
 
 describe("analysis tick", () => {
-  test("a hanging overlap poll costs the tick at most its budget; analysis still claims, counts and returns", async () => {
+  test("the analysis tick runs only the session hook: no poll, no GitHub read on an idle tick", async () => {
     const { analysisTick, analysisConfig } = await import("../../session-analysis/worker.ts");
-    const counts: Record<string, number> = {};
-    const { d } = deps({ listPrs: () => new Promise<ForgePr[]>(() => {}) });
-    const state = { last: -Infinity };
-    let queries = 0;
-    const db = { query: async () => { queries++; return { rows: [], rowCount: 0 }; } } as never;
-    const tick = analysisTick({
+    let reads = 0;
+    const { d } = deps({ listPrs: async () => { reads++; return []; } });
+    const db = { query: async () => ({ rows: [], rowCount: 0 }) } as never;
+    const out = await analysisTick({
       config: analysisConfig({ SESSION_ANALYSIS_ENABLED: "true" }), db, store: {} as never, canonical: {} as never,
       transport: { complete: async () => { throw new Error("no model call expected"); } },
-      overlap: { forTick: (c) => { Object.assign(counts, { tickCounts: 1 }); return overlapTick({ ...d, repos: ["o/r"], pollWorkspace: "ours" }, c, state, 200); } },
-    });
-    const started = Date.now();
-    const out = await tick();
-    expect(Date.now() - started).toBeLessThan(2_000);
-    expect(queries).toBeGreaterThan(0);
-    expect(out).toMatchObject({ idle: 1, "overlap_out-of-time": 1 });
+      overlap: { forTick: (c) => overlapTick({ ...d, repos: ["o/r"], pollWorkspace: "ours" }, c, { last: -Infinity }, 200) },
+    })();
+    expect(out).toMatchObject({ idle: 1 });
+    expect(reads).toBe(0);
+  });
+});
+
+describe("Lambda overlap schedule", () => {
+  test('{"overlapAlerts": true} runs one poll, never throws, and is a no-op before init when unconfigured', async () => {
+    const { createPipelineLambdaHandler } = await import("../../session-pipeline/lambda.ts");
+    let polls = 0, inits = 0;
+    const rt = { overlapAlerts: { forTick: (c: Record<string, number>) => ({ session: async () => {}, poll: async () => { polls++; c.overlap_warned = 1; } }) } };
+    const handler = createPipelineLambdaHandler({ loadRuntime: async () => { inits++; return rt as never; } });
+    const saved = process.env.OVERLAP_ALERTS_WORKSPACES;
+    try {
+      delete process.env.OVERLAP_ALERTS_WORKSPACES;
+      expect(await handler({ overlapAlerts: true } as never)).toEqual({ ok: true });
+      expect(inits).toBe(0);
+      process.env.OVERLAP_ALERTS_WORKSPACES = "w1";
+      expect(await handler({ overlapAlerts: true } as never)).toEqual({ ok: true });
+      expect(polls).toBe(1);
+      const off = createPipelineLambdaHandler({ loadRuntime: async () => ({ overlapAlerts: null }) as never });
+      expect(await off({ overlapAlerts: true } as never)).toEqual({ ok: true });
+    } finally { if (saved === undefined) delete process.env.OVERLAP_ALERTS_WORKSPACES; else process.env.OVERLAP_ALERTS_WORKSPACES = saved; }
   });
 });
 

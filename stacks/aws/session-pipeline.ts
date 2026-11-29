@@ -205,7 +205,7 @@ export interface SessionPipelineInputs {
 }
 
 /** The optional schedule groups (sessionPipeline.schedules keys) and the resources each declares. */
-export const SESSION_PIPELINE_SCHEDULE_GROUPS = ["analysisCache", "semanticCopy", "analysisJob", "bufferedSearchFeed", "bufferedErasureDelete"] as const;
+export const SESSION_PIPELINE_SCHEDULE_GROUPS = ["analysisCache", "semanticCopy", "analysisJob", "bufferedSearchFeed", "bufferedErasureDelete", "overlapAlerts"] as const;
 export type SessionPipelineScheduleGroup = (typeof SESSION_PIPELINE_SCHEDULE_GROUPS)[number];
 /** Whether this stage declares a schedule group (`sessionPipeline.schedules`); absent means not declared. */
 export const declaresSchedule = (p: SessionPipelineInputs, group: SessionPipelineScheduleGroup): boolean => p.schedules?.[group] === true;
@@ -216,6 +216,7 @@ const SCHEDULE_GROUP_RESOURCES: Record<SessionPipelineScheduleGroup, readonly st
   get analysisJob() { return SESSION_ANALYSIS_JOB_RESOURCES; },
   get bufferedSearchFeed() { return SESSION_BUFFERED_SEARCH_FEED_RESOURCES; },
   get bufferedErasureDelete() { return SESSION_BUFFERED_ERASURE_DELETE_RESOURCES; },
+  get overlapAlerts() { return SESSION_OVERLAP_ALERTS_RESOURCES; },
 };
 /** The optional schedule resources this stage renders: only its declared groups, so an undeclared group plans nothing. */
 export function declaredScheduleResources(p: SessionPipelineInputs): string[] {
@@ -281,6 +282,8 @@ export const SESSION_BRIEF_RESOURCES = ["session-brief-schedule", "session-brief
 export const SESSION_SEMANTIC_COPY_RESOURCES=["session-semantic-copy-schedule","session-semantic-copy-permission"] as const;
 /** The analysis-job schedule (lane F1); its own reviewed phase, like the semantic copier. */
 export const SESSION_ANALYSIS_JOB_RESOURCES=["session-analysis-job-schedule","session-analysis-job-permission"] as const;
+/** Overlap alerts' own minute schedule (the GitHub poll), independent of analysis jobs. */
+export const SESSION_OVERLAP_ALERTS_RESOURCES = ["session-overlap-alerts-schedule", "session-overlap-alerts-permission"] as const;
 export const SESSION_BUFFERED_SEARCH_FEED_RESOURCES = ["session-buffered-search-feed-schedule", "session-buffered-search-feed-permission"] as const;
 export const SESSION_BUFFERED_ERASURE_DELETE_RESOURCES = ["session-buffered-erasure-delete-schedule", "session-buffered-erasure-delete-permission"] as const;
 /** The read gate's contract id; a test pins it to BUFFERED_SEARCH_GATE_CONTRACT in the gate source. */
@@ -311,6 +314,7 @@ export interface SessionPipelineNames {
   analysisJobRule:string;
   bufferedSearchFeedRule: string;
   bufferedErasureDeleteRule: string;
+  overlapAlertsRule: string;
 }
 
 export function sessionPipelineNames(stage: string, accountId: string, region: string): SessionPipelineNames {
@@ -329,6 +333,7 @@ export function sessionPipelineNames(stage: string, accountId: string, region: s
     analysisJobRule:n("session-analysis-jobs"),
     bufferedSearchFeedRule: n("session-buffered-search-feed"),
     bufferedErasureDeleteRule: n("session-buffered-erasure-delete"),
+    overlapAlertsRule: n("session-overlap-alerts"),
   };
 }
 
@@ -345,7 +350,10 @@ export function assertSessionPipelineInputs(p: unknown, refuse: (why: string) =>
   // Mirrors lambda.ts lambdaEnv: Neon exit admits readers only with explicit frozen-copy provenance.
   // Before the analysisCache grant refusal below, so a missing source is refused by name.
   if (v.relayfacts !== undefined && typeof v.relayfacts !== "boolean") refuse("transcriptStore.sessionPipeline.relayfacts must be a boolean");
-  if (v.overlapAlerts !== undefined) overlapAlertsSetting(v.overlapAlerts, refuse);
+  if (v.overlapAlerts !== undefined) {
+    overlapAlertsSetting(v.overlapAlerts, refuse);
+    if ((v.schedules as Record<string, unknown> | undefined)?.overlapAlerts !== true) refuse("transcriptStore.sessionPipeline.overlapAlerts needs schedules.overlapAlerts: true (its minute schedule)");
+  }
   if (v.neonExit !== undefined) {
     if (v.neonExit !== true) refuse("transcriptStore.sessionPipeline.neonExit must be true (omit for off)");
     if (v.analysisCache === true && v.legacyReadSource !== "frozen-supabase") refuse('transcriptStore.sessionPipeline.neonExit with analysisCache: true requires legacyReadSource: "frozen-supabase"');
@@ -818,7 +826,7 @@ export function sessionPipelineFunctionProps(i: SessionPipelineStageInputs & { b
  * and brief rules, this account) and the function's own role (the reconcile chain),
  * all `lambda:InvokeFunction` only. Nothing public, no Function URL action.
  */
-export function sessionPipelinePermissions(i: { accountId: string; functionName: string; ruleArn: string; briefRuleArn: string; analysisRuleArn?:string; analysisReconcileRuleArn?:string; semanticRuleArn?:string; analysisJobRuleArn?:string; bufferedSearchFeedRuleArn?: string; bufferedErasureDeleteRuleArn?: string; roleArn: string }) {
+export function sessionPipelinePermissions(i: { accountId: string; functionName: string; ruleArn: string; briefRuleArn: string; analysisRuleArn?:string; analysisReconcileRuleArn?:string; semanticRuleArn?:string; analysisJobRuleArn?:string; bufferedSearchFeedRuleArn?: string; bufferedErasureDeleteRuleArn?: string; overlapAlertsRuleArn?: string; roleArn: string }) {
   return [
     {
       id: "session-reconcile-permission",
@@ -856,6 +864,7 @@ export function sessionPipelinePermissions(i: { accountId: string; functionName:
     ...(i.analysisJobRuleArn?[{id:"session-analysis-job-permission",props:{action:"lambda:InvokeFunction",functionName:i.functionName,principal:"events.amazonaws.com",sourceArn:i.analysisJobRuleArn,sourceAccount:i.accountId}}]:[]),
     ...(i.bufferedSearchFeedRuleArn ? [{ id: "session-buffered-search-feed-permission", props: { action: "lambda:InvokeFunction", functionName: i.functionName, principal: "events.amazonaws.com", sourceArn: i.bufferedSearchFeedRuleArn, sourceAccount: i.accountId } }] : []),
     ...(i.bufferedErasureDeleteRuleArn ? [{ id: "session-buffered-erasure-delete-permission", props: { action: "lambda:InvokeFunction", functionName: i.functionName, principal: "events.amazonaws.com", sourceArn: i.bufferedErasureDeleteRuleArn, sourceAccount: i.accountId } }] : []),
+    ...(i.overlapAlertsRuleArn ? [{ id: "session-overlap-alerts-permission", props: { action: "lambda:InvokeFunction", functionName: i.functionName, principal: "events.amazonaws.com", sourceArn: i.overlapAlertsRuleArn, sourceAccount: i.accountId } }] : []),
   ] as const;
 }
 
@@ -889,6 +898,11 @@ export function semanticCopyScheduleProps(i:{names:SessionPipelineNames;function
 }
 
 /** One analysis-job tick a minute (lane F1); DISABLED unless `analysisJobs.enabled`. */
+/** Enabled only with the overlapAlerts setting; the function itself also does nothing without OVERLAP_ALERTS_WORKSPACES. */
+export function overlapAlertsScheduleProps(i: { names: SessionPipelineNames; functionArn: string; p: SessionPipelineInputs; tags: Record<string, string> }) {
+  return { name: i.names.overlapAlertsRule, description: "96bulls pull-request overlap alerts (GitHub poll)", scheduleExpression: "rate(1 minute)", state: i.p.overlapAlerts ? ("ENABLED" as const) : ("DISABLED" as const), targets: [{ Id: "session-pipeline", Arn: i.functionArn, Input: JSON.stringify({ overlapAlerts: true }) }], tags: i.tags };
+}
+
 export function analysisJobScheduleProps(i:{names:SessionPipelineNames;functionArn:string;p:SessionPipelineInputs;tags:Record<string,string>}){
  return {name:i.names.analysisJobRule,description:"96bulls session analysis jobs (relayhistory engine port)",scheduleExpression:"rate(1 minute)",state:i.p.analysisJobs?.enabled?("ENABLED" as const):("DISABLED" as const),targets:[{Id:"session-pipeline",Arn:i.functionArn,Input:JSON.stringify({sessionAnalysis:true})}],tags:i.tags};
 }
@@ -981,6 +995,7 @@ export const sessionPipelineWiring = (
     const semanticRule = declaresSchedule(i.p, "semanticCopy") ? yield* AWS.EventBridge.Rule("session-semantic-copy-schedule", semanticCopyScheduleProps(scheduleArgs) as never) : undefined;
     const analysisJobRule = declaresSchedule(i.p, "analysisJob") ? yield* AWS.EventBridge.Rule("session-analysis-job-schedule", analysisJobScheduleProps(scheduleArgs) as never) : undefined;
     const bufferedSearchFeedRule = declaresSchedule(i.p, "bufferedSearchFeed") ? yield* AWS.EventBridge.Rule("session-buffered-search-feed-schedule", bufferedSearchFeedScheduleProps(scheduleArgs) as never) : undefined;
+    const overlapAlertsRule = declaresSchedule(i.p, "overlapAlerts") ? yield* AWS.EventBridge.Rule("session-overlap-alerts-schedule", overlapAlertsScheduleProps(scheduleArgs) as never) : undefined;
     const bufferedErasureDeleteRule = declaresSchedule(i.p, "bufferedErasureDelete") ? yield* AWS.EventBridge.Rule("session-buffered-erasure-delete-schedule", bufferedErasureDeleteScheduleProps(scheduleArgs) as never) : undefined;
     for (const { id, props } of sessionPipelinePermissions({
       accountId: i.accountId,
@@ -993,6 +1008,7 @@ export const sessionPipelineWiring = (
       ...(analysisJobRule !== undefined ? { analysisJobRuleArn: ruleArn(analysisJobRule) } : {}),
       ...(bufferedSearchFeedRule !== undefined ? { bufferedSearchFeedRuleArn: ruleArn(bufferedSearchFeedRule) } : {}),
       ...(bufferedErasureDeleteRule !== undefined ? { bufferedErasureDeleteRuleArn: ruleArn(bufferedErasureDeleteRule) } : {}),
+      ...(overlapAlertsRule !== undefined ? { overlapAlertsRuleArn: ruleArn(overlapAlertsRule) } : {}),
       roleArn,
     }))
       yield* AWS.Lambda.Permission(id, props as never);

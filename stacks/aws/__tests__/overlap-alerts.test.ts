@@ -56,3 +56,18 @@ describe("overlap alerts object root grants", () => {
     expect(grant.Condition.StringLike["kms:EncryptionContext:aws:s3:arn"]).toBe("arn:aws:s3:::b/overlap-alerts/v1/*");
   });
 });
+
+describe("overlap alerts schedule", () => {
+  test("its own minute rule targets {overlapAlerts:true}, enabled only with the setting, declared only with schedules.overlapAlerts", async () => {
+    const { overlapAlertsScheduleProps, sessionPipelineNames, sessionPipelinePermissions, declaredScheduleResources, assertSessionPipelineInputs } = await import("../session-pipeline.ts");
+    const names = sessionPipelineNames("s", "111122223333", "us-east-1");
+    const off = overlapAlertsScheduleProps({ names, functionArn: "arn:fn", p: {} as never, tags: {} });
+    expect(off).toMatchObject({ name: "96bulls-s-session-overlap-alerts", scheduleExpression: "rate(1 minute)", state: "DISABLED", targets: [{ Input: JSON.stringify({ overlapAlerts: true }) }] });
+    expect(overlapAlertsScheduleProps({ names, functionArn: "arn:fn", p: { overlapAlerts: ok } as never, tags: {} }).state).toBe("ENABLED");
+    expect(declaredScheduleResources({} as never)).not.toContain("session-overlap-alerts-schedule");
+    expect(declaredScheduleResources({ schedules: { overlapAlerts: true } } as never)).toEqual(["session-overlap-alerts-schedule", "session-overlap-alerts-permission"]);
+    const perms = sessionPipelinePermissions({ accountId: "111122223333", functionName: "f", ruleArn: "r", briefRuleArn: "b", overlapAlertsRuleArn: "arn:rule/overlap", roleArn: "role" });
+    expect(perms.find((g) => g.id === "session-overlap-alerts-permission")!.props).toMatchObject({ sourceArn: "arn:rule/overlap", principal: "events.amazonaws.com" });
+    expect(() => assertSessionPipelineInputs({ overlapAlerts: ok }, refuse)).toThrow("schedules.overlapAlerts");
+  });
+});

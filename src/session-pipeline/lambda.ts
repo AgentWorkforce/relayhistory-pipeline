@@ -97,6 +97,7 @@ import type { PipelineRuntimeRegistry } from "@rhc/adapters/defaults.ts";
 import { dispatchRegisteredLambda, type PipelineLambdaEvent } from "./lambda-runtime.ts";
 import { writerTransactionSql } from "./transaction-sql.ts";
 import { briefConfig, modelKey } from "../session-brief/config.ts";
+import { overlapAlertsFromEnv, OverlapAlertsConfigError, type OverlapAlerts } from "../session-intel/pr-overlap/config.ts";
 import { createAnalysisTransport } from "../session-brief/engine/transport.ts";
 import {checkedAnalysisCursor,reconcileAnalysisPage} from "./analysis-reconcile.ts";
 import {analysisRefreshTick,enqueueAnalysisScope,type AnalysisRefreshDeps} from "./analysis-refresh.ts";
@@ -464,6 +465,8 @@ export interface Runtime {
   brief: ReturnType<typeof briefTick>;
   /** Session analysis jobs (lane F1); claims nothing unless enabled AND a model key is set. */
   sessionAnalysis: ReturnType<typeof analysisTick>;
+  /** Overlap alerts' GitHub poll ({"overlapAlerts": true}); null when not configured or refused at startup. */
+  overlapAlerts?: OverlapAlerts | null;
   store: ReturnType<typeof createS3Store>;
   /** Raw, unvalidated secret field; see analysisDeps(). */
   analysisSourceUrl?: unknown;
@@ -648,12 +651,18 @@ export function runtimeFromSecret(env: LambdaEnv, secretText: string, schemaGene
   });
   // Session analysis (lane F1): the same secret-only model key; no key = no claim. The deps come from
   // the builder the EKS runner shares (src/session-analysis/runtime-deps.ts), so both run one path.
-  const sessionAnalysis = analysisTick(lambdaAnalysisDeps(env, db, store, key, { env: overlapAlertsEnv(secret.overlap_alerts) }));
+  const overlapEnv = overlapAlertsEnv(secret.overlap_alerts);
+  const sessionAnalysis = analysisTick(lambdaAnalysisDeps(env, db, store, key, { env: overlapEnv }));
+  // Overlap alerts' own schedule: the GitHub poll, independent of analysis jobs. A refused setting logs its code and
+  // leaves the runtime serving everything else.
+  let overlapAlerts: OverlapAlerts | null = null;
+  try { overlapAlerts = overlapAlertsFromEnv(overlapEnv, { store, transport: key ? createAnalysisTransport({ apiKey: () => key }) : null }); }
+  catch (e) { log.error("overlap alerts off", { stage: "overlap-alerts", reason: e instanceof OverlapAlertsConfigError ? e.code : "overlap_alerts_setup_failed" }); }
   log.info("session pipeline ready", { stage: "init", ok: true, state: env.searchEnabled ? "search_on" : "search_off" });
   // Semantic copier fields are carried raw and validated only in semanticCopyDeps().
   const semanticSecret = env.semanticCopyEnabled ? { hoopdbUrl: secret.hoopdb_url, clickhouse: secret.clickhouse, sourceUrl: secret.analysis_source_readonly_url } : undefined;
   // Under Neon exit, carry the source only when the explicit frozen-Supabase selector passed startup.
-  return { env, deps, brief, sessionAnalysis, store, analysisSourceUrl: env.neonExit && env.legacyReadSource !== "frozen-supabase" ? undefined : secret.analysis_source_readonly_url, semanticSecret, ...(bufferedErasure ? { bufferedErasure } : {}) };
+  return { env, deps, brief, sessionAnalysis, overlapAlerts, store, analysisSourceUrl: env.neonExit && env.legacyReadSource !== "frozen-supabase" ? undefined : secret.analysis_source_readonly_url, semanticSecret, ...(bufferedErasure ? { bufferedErasure } : {}) };
 }
 
 /**
@@ -1147,6 +1156,18 @@ async function dispatchLambdaEvent(event: PipelineLambdaEvent, ready: () => Prom
       // schedule's async retry see it; a swallowed {ok:false} would be invisible.
       throw new Error("session analysis tick failed");
     }
+  }
+  if (event?.overlapAlerts === true) {
+    // Off: return before init (no secret read, no pool), as the brief tick does.
+    if (!process.env.OVERLAP_ALERTS_WORKSPACES?.trim()) return { ok: true };
+    const started = Date.now();
+    const rt = await ready();
+    if (!rt.overlapAlerts) return { ok: true };
+    const counts: Record<string, number> = {};
+    // Never throws: every outcome is a count (hook.ts), bounded by one tick deadline.
+    await rt.overlapAlerts.forTick(counts).poll();
+    log.info("overlap alerts tick", { stage: "overlap-alerts", ...counts, duration_ms: Date.now() - started });
+    return { ok: true };
   }
   log.warn("unknown invocation", { stage: "init", reason: "unknown_event" });
   return { ok: false };
