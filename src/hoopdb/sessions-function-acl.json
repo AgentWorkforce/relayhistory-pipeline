@@ -1663,6 +1663,10 @@
     "sessions.session_brief_arm_v1(text,text,text,text,text,bigint,text,bytea,text,boolean)": [
       "<owner>:EXECUTE"
     ],
+    "sessions.session_brief_armed_v1(text,text,text,text,text,bigint)": [
+      "<owner>:EXECUTE",
+      "service_role:EXECUTE"
+    ],
     "sessions.session_brief_document_authority(text,text[],text[])": [
       "<owner>:EXECUTE",
       "session_directory_search_worker:EXECUTE"

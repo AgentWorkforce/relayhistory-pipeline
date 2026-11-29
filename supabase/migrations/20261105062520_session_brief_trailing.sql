@@ -121,6 +121,25 @@ REVOKE ALL ON FUNCTION sessions.session_brief_arm_v1(text, text, text, text, tex
   FROM PUBLIC, anon, authenticated, service_role, bulls96_read_api,
     search_consumer_runtime, bulls96_session_ingest, bulls96_session_ingest_seeder;
 
+-- Exclusive producer selection [Pipeline 252594828513476608]: did the SQL producer already record this commit (or a
+-- later one) for this physical row? The legacy indexer (service_role, the only role that arms wakeups) asks this after
+-- its fenced upsert and skips its own armWakeup when true (src/hoopdb/index.ts sqlBriefProducerArmed), so exactly one
+-- producer arms each commit. It reads the arm RECORD the trigger wrote, not the controls: a control flipped between
+-- the upsert and this check can neither double-arm (the record exists, so the legacy arm is skipped) nor drop an arm
+-- (no record, so the legacy arm runs). Returns one boolean; no identity leaves the function.
+CREATE FUNCTION sessions.session_brief_armed_v1(p_org text, p_ws text, p_harness text, p_session text, p_machine text,
+  p_revision bigint) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, sessions, pg_temp AS $armed$
+  SELECT EXISTS(SELECT 1 FROM sessions.session_brief_arms AS r
+    WHERE r.org_id = p_org AND r.workspace_id = p_ws AND r.harness = p_harness AND r.session_id = p_session
+      AND r.machine_id = p_machine
+      AND greatest(coalesce(r.armed_revision, -1), coalesce(r.consumed_revision, -1)) >= p_revision)
+$armed$;
+REVOKE ALL ON FUNCTION sessions.session_brief_armed_v1(text, text, text, text, text, bigint)
+  FROM PUBLIC, anon, authenticated, service_role, bulls96_read_api,
+    search_consumer_runtime, bulls96_session_ingest, bulls96_session_ingest_seeder;
+GRANT EXECUTE ON FUNCTION sessions.session_brief_armed_v1(text, text, text, text, text, bigint) TO service_role;
+
 -- Erase the arm record with the session: the 20261102000000 body plus the arms. A pointer row (session_index)
 -- erases its own machine's record; a logical-session row (session_directory) erases every machine's.
 CREATE OR REPLACE FUNCTION sessions.session_briefs_forget()

@@ -378,7 +378,10 @@ function sessionIndex(deps:IndexDeps,authorized:boolean,managedSearch?:ManagedSe
       }
       // The model brief is debounced per logical session rather than queued per revision:
       // each new revision pushes the wakeup back (src/session-brief/store.ts armWakeup).
-      if (brief)
+      // Exclusive producer selection (T144, Pipeline 252594828513476608): when the 062520 SQL producer already
+      // recorded this commit (its session_index trigger armed in the upsert), arming again here would bump the
+      // generation and move a first brief's due from +8 s to the idle bound. So exactly one producer arms.
+      if (brief && !(await sqlBriefProducerArmed(deps.db, pk, f.manifestRevision)))
         await armWakeup(
           deps.db,
           {
@@ -414,6 +417,28 @@ function sessionIndex(deps:IndexDeps,authorized:boolean,managedSearch?:ManagedSe
       return;
     },
   };
+}
+
+/**
+ * T144: did the SQL brief producer (migration 20261105062520, sessions.session_brief_arm_on_index) already record this
+ * commit, or a later one, for this physical row (sessions.session_brief_armed_v1)? It reads the arm record, not the
+ * controls, so a control flipped mid-write neither double-arms nor drops an arm. False before 062520 is applied (the
+ * function is looked up first, so this code is safe on an older schema). Only called when the legacy producer is on.
+ */
+export async function sqlBriefProducerArmed(
+  db: IndexDeps["db"],
+  pk: { org_id: string; workspace_id: string; harness: string; session_id: string; machine_id: string },
+  revision: number,
+): Promise<boolean> {
+  const { rows } = await db.query<{ present: boolean }>(
+    "SELECT to_regprocedure('sessions.session_brief_armed_v1(text,text,text,text,text,bigint)') IS NOT NULL AS present",
+  );
+  if (rows[0]?.present !== true) return false;
+  const armed = await db.query<{ a: boolean }>(
+    "SELECT sessions.session_brief_armed_v1($1, $2, $3, $4, $5, $6) AS a",
+    [pk.org_id, pk.workspace_id, pk.harness, pk.session_id, pk.machine_id, revision],
+  );
+  return armed.rows[0]?.a === true;
 }
 
 /**
