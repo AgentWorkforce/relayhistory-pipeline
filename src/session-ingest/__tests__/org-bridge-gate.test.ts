@@ -17,7 +17,7 @@ import type { ClaimInput, CommitInput, LedgerRecord } from "../ledger.ts";
 import {
   fenceAuthorityKey, fenceAuthorityStopKey, orgBridgeEpochHash, orgBridgeKey, orgEnrollmentKey, orgEnrollmentRequestHash, orgFenceAuthorityKey, s3Ledger, s3LedgerKeys, s3LedgerObjects, validOrgBridge,
 } from "../ledger-s3.ts";
-import { completeOrgBridge, enrollmentFor, enrollOrg, OrgBridgeRefusal, withdrawEnrollment, type BridgeSql } from "../org-bridge-gate.ts";
+import { completeOrgBridge, enrollmentFor, enrollmentHomeKey, enrollOrg, ensureEnrollmentHome, OrgBridgeRefusal, withdrawEnrollment, type BridgeSql } from "../org-bridge-gate.ts";
 import { liveMachineId } from "../writer.ts";
 import { TENANT, scratchStore } from "./support.ts";
 
@@ -375,5 +375,61 @@ describe("completeOrgBridge: written only after the enrolled request's committed
     expect(await refusal(complete(broken, sqlWith(released())))).toBe("bridge_record_unreadable");
     expect(await direct(broken)).toMatch(/^ledger_store_/);
     expect(await direct(failing(base, "getObject", orgEnrollmentKey(ROOT, ORG)))).toMatch(/^ledger_store_/);
+  });
+});
+
+describe("W2 enrollment home marker (lander 6fbfb004dd91): create-only, adopted on retry, never overwritten", () => {
+  const KR = "96bulls-test", B = "bucket-a";
+  const homeCode = (p: Promise<unknown>) => p.then((r) => r, (e) => (e instanceof OrgBridgeRefusal ? e.code : `other:${String(e)}`));
+  const readHome = async (store: ObjectStore) => JSON.parse(new TextDecoder().decode(await readAll((await store.getObject(objectKey(enrollmentHomeKey(KR)))).body)));
+
+  test("writes exactly the four keys the reader binds to; a retry with the same store and bucket adopts", async () => {
+    const s = scratchStore();
+    try {
+      expect(await ensureEnrollmentHome(s.store, KR, B)).toEqual({ outcome: "written" });
+      expect(enrollmentHomeKey(KR)).toBe(`${KR}/.ledger/fence-authority/.enrolled/.home.json`);
+      expect(await readHome(s.store)).toEqual({ v: 1, kind: "org-enrollment-home", bucket: B, keyRoot: KR });
+      expect(Object.keys(await readHome(s.store))).toEqual(["v", "kind", "bucket", "keyRoot"]);
+      // A retry: adopted (or, on a store whose create-only accepts identical bytes, written again); the bytes never change.
+      const before = await readAll((await s.store.getObject(objectKey(enrollmentHomeKey(KR)))).body);
+      expect(["adopted", "written"]).toContain((await ensureEnrollmentHome(s.store, KR, B)).outcome);
+      expect(await readAll((await s.store.getObject(objectKey(enrollmentHomeKey(KR)))).body)).toEqual(before);
+    } finally { s.done(); }
+  });
+
+  test("an existing marker naming another bucket, or of another shape, refuses and is left byte-identical", async () => {
+    for (const other of [
+      { v: 1, kind: "org-enrollment-home", bucket: "bucket-b", keyRoot: KR },
+      { v: 1, kind: "org-enrollment-home", bucket: B, keyRoot: KR, extra: true },
+      { v: 2, kind: "org-enrollment-home", bucket: B, keyRoot: KR },
+    ]) {
+      const s = scratchStore();
+      try {
+        const bytes = new TextEncoder().encode(JSON.stringify(other));
+        await s.store.put(objectKey(enrollmentHomeKey(KR)), bytes, { ifNoneMatch: true, contentType: "application/json" });
+        expect(await homeCode(ensureEnrollmentHome(s.store, KR, B))).toBe("enrollment_home_mismatch");
+        expect(await readAll((await s.store.getObject(objectKey(enrollmentHomeKey(KR)))).body)).toEqual(bytes);
+      } finally { s.done(); }
+    }
+  });
+
+  test("an unknown PUT outcome is decided by reading back: landed adopts, absent refuses; invalid input refuses", async () => {
+    const s = scratchStore();
+    try {
+      const failing = (land: boolean): ObjectStore => new Proxy(s.store, {
+        get(target, prop) {
+          if (prop === "put") return async (...a: unknown[]) => {
+            if (land) await (target.put as (...x: unknown[]) => unknown).apply(target, a);
+            throw new ObjectStoreError("transient", "test", "network reset");
+          };
+          const v = Reflect.get(target, prop);
+          return typeof v === "function" ? v.bind(target) : v;
+        },
+      });
+      expect(await homeCode(ensureEnrollmentHome(failing(false), KR, B))).toBe("enrollment_home_put_unknown");
+      expect(await ensureEnrollmentHome(failing(true), KR, B)).toEqual({ outcome: "adopted" });
+      for (const [kr, b] of [[KR, ""], [KR, "bad bucket"], ["", B]] as const)
+        expect(await homeCode(ensureEnrollmentHome(s.store, kr, b))).toBe("bridge_input");
+    } finally { s.done(); }
   });
 });

@@ -65,7 +65,9 @@ export type OrgBridgeRefusalCode =
   | "enrollment_contended"
   | "enrollment_hold_present"
   | "enrollment_rollback_unverified"
-  | "enrollment_consume_failed";
+  | "enrollment_consume_failed"
+  | "enrollment_home_mismatch"
+  | "enrollment_home_put_unknown";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const HEX64 = /^[0-9a-f]{64}$/u;
@@ -199,6 +201,58 @@ export async function enrollOrg(input: EnrollmentInput): Promise<{ outcome: "enr
     if (await casJson(store, orgEnrollmentKey(keyRoot, orgId), doc, cur?.version)) return { outcome: "enrolled", generation };
   }
   return refuse("enrollment_contended");
+}
+
+/** The enrollment home marker's key (lander 6fbfb004dd91; reader check: sessions-partial-canonical verifyEnrollmentHome). */
+export function enrollmentHomeKey(keyRoot: string): string { return `${keyRoot}/.ledger/fence-authority/.enrolled/.home.json`; }
+export interface EnrollmentHomeDoc { v: 1; kind: "org-enrollment-home"; bucket: string; keyRoot: string }
+const BUCKET = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/u;
+/** Exactly the four keys, each exactly typed: the shape the reader binds to (any other shape is a mismatch). */
+function validEnrollmentHome(v: unknown): v is EnrollmentHomeDoc {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const o = v as Record<string, unknown>;
+  return Object.keys(o).sort().join(",") === "bucket,keyRoot,kind,v" && o.v === 1 && o.kind === "org-enrollment-home"
+    && typeof o.bucket === "string" && BUCKET.test(o.bucket) && typeof o.keyRoot === "string" && o.keyRoot.length > 0;
+}
+
+/**
+ * W2: the enrollment HOME marker, which tells the readers which bucket and key root the enrollment objects live in.
+ * Written once, CREATE-ONLY, by the installer (sessions-wave-tooling) with the store it actually writes enrollments
+ * to, and that store's bucket. Never overwritten: an existing marker naming the same bucket and key root is adopted
+ * (a retry), anything else refuses (enrollment_home_mismatch) and is left as it is. A PUT whose outcome is unknown is
+ * decided by reading back; still absent refuses (enrollment_home_put_unknown), so the installer retries or stops.
+ * The readers never write it; they refuse unless it names their own bucket and key root.
+ */
+export async function ensureEnrollmentHome(store: ObjectStore, keyRoot: string, bucket: string): Promise<{ outcome: "written" | "adopted" }> {
+  const want: EnrollmentHomeDoc = { v: 1, kind: "org-enrollment-home", bucket, keyRoot };
+  if (typeof keyRoot !== "string" || typeof bucket !== "string" || !validEnrollmentHome(want)) return refuse("bridge_input");
+  const key = enrollmentHomeKey(keyRoot);
+  const existing = async (): Promise<"same" | "absent"> => {
+    const got = await readBytes(store, key);
+    if (got === null) return "absent";
+    const v = parse(got);
+    if (!validEnrollmentHome(v) || v.bucket !== bucket || v.keyRoot !== keyRoot) return refuse("enrollment_home_mismatch");
+    return "same";
+  };
+  try {
+    await store.put(objectKey(key), new TextEncoder().encode(JSON.stringify(want)), { ifNoneMatch: true, contentType: "application/json" });
+  } catch (error) {
+    const lost = isObjectStoreError(error, "already_exists") || isObjectStoreError(error, "precondition_failed");
+    let after: "same" | "absent";
+    try { after = await existing(); } catch (e) {
+      if (e instanceof OrgBridgeRefusal) throw e;
+      return refuse("enrollment_home_put_unknown");
+    }
+    if (after === "same") return { outcome: "adopted" };
+    return refuse(lost ? "enrollment_home_mismatch" : "enrollment_home_put_unknown");
+  }
+  // Read back what landed: a concurrent writer of another home wins nothing silently.
+  let after: "same" | "absent";
+  try { after = await existing(); } catch (e) {
+    if (e instanceof OrgBridgeRefusal) throw e;
+    return refuse("enrollment_home_put_unknown");
+  }
+  return after === "same" ? { outcome: "written" } : refuse("enrollment_home_put_unknown");
 }
 
 /** For the install tool, right before `_install(org, requestId)`: O is enrolled for exactly this request. */

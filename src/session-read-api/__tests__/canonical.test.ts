@@ -1135,3 +1135,33 @@ test("W2 C1 streaming: a consumer that stops early got only rows read after a pa
   expect(none).toHaveLength(0);
   expect(err).toMatchObject({ code: "scope_revoked" });
 });
+
+// W2 subject binding (lander 6fbfb004dd91): the SQL verdict takes a caller-supplied org and bulls96_read_api is one
+// shared role, so the binding to the authenticated subject is the read API's. Every verdict call carries exactly the
+// identity's org (the verified token's), never a pointer's or anything else; a pointer of another tenant refuses
+// (tenant_mismatch) before any verdict is asked; and the production adapter forwards that org to the authority.
+test("W2 subject binding: every verdict call is for the identity's org; another tenant's pointer refuses before any verdict", async () => {
+  const scopes: { orgId: string; workspaceId: string; harness: string; sessionId: string }[] = [];
+  const verdicts: VisibilityVerdicts = async (keys, scope) => {
+    scopes.push(scope);
+    return new Map(keys.map((k) => [k, "visible" as const]));
+  };
+  const served = await canonicalSnapshot({ ...deps, visibility: verdicts }, identity);
+  expect(served.rows).toHaveLength(2);
+  expect(scopes.length).toBeGreaterThanOrEqual(2); // C1 per manifest and the C3 final verdict
+  for (const s of scopes) expect(s).toEqual({ orgId: identity.orgId, workspaceId: identity.workspaceId, harness: identity.source, sessionId: identity.sessionId });
+  scopes.length = 0;
+  const foreign = { ...pointer, org_id: "org_other" };
+  const refused = await canonicalSnapshot({ ...deps, pointers: async () => [foreign], visibility: verdicts }, identity).then(() => null, (e) => e);
+  expect(refused).toMatchObject({ reason: "tenant_mismatch" });
+  expect(scopes).toEqual([]);
+  // The adapter over the SQL authority passes the scope's org, and only it, to verdict(org, ...).
+  const { visibilityVerdictsFor } = await import("../../session-ingest/cutover-visibility.ts");
+  const asked: string[] = [];
+  const adapter = visibilityVerdictsFor({
+    publish: async () => "visible",
+    verdict: async (org, effects) => { asked.push(org); return new Map(effects.map((e) => [e.chunkKey, "visible" as const])); },
+  } as never);
+  await adapter(["k1"], { orgId: identity.orgId, workspaceId: identity.workspaceId, harness: identity.source, sessionId: identity.sessionId });
+  expect(asked).toEqual([identity.orgId]);
+});

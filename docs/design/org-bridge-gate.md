@@ -946,3 +946,17 @@ Candidate design for the offline wave-1 branch. Guarded publication, option (a),
   revocation never tombstones the pointer, so every `deleted_at IS NULL` filter still admits the session. With this,
   an enrolled org's only served read path is the W2-gated canonical partial path for one session, and only with its
   authority wired. That is customer-visible.
+
+## The enrollment home marker (lander 6fbfb004dd91)
+
+The readers find the enrollment objects through one marker per key root:
+`<keyRoot>/.ledger/fence-authority/.enrolled/.home.json`, whose body is exactly
+`{"v":1,"kind":"org-enrollment-home","bucket":B,"keyRoot":K}`.
+
+- **Writer:** `ensureEnrollmentHome(store, keyRoot, bucket)` in `src/session-ingest/org-bridge-gate.ts`.
+  - It is create-only and never overwrites.
+  - A retry finds a marker with the same bucket and key root, and adopts it.
+  - Any other existing marker (another bucket, or any other shape) refuses with `enrollment_home_mismatch` and is left as it is.
+  - A PUT whose outcome is unknown is settled by reading the key back. If the marker is still absent, it refuses with `enrollment_home_put_unknown`.
+- **Who calls it:** the installer (sessions-wave-tooling). It must pass the store it actually writes enrollments to, and that store's bucket.
+- **Readers** (sessions-partial-canonical's `verifyEnrollmentHome`) never write the marker. They refuse unless it names their own bucket and key root.
