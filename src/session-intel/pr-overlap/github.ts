@@ -68,24 +68,31 @@ export interface FilesCache {
   put(key: string, value: { files: string[]; complete: boolean }): Promise<void>;
 }
 
-export function githubPrs(token: TokenSource, doFetch: typeof globalThis.fetch = globalThis.fetch, now: () => number = Date.now, closedFiles?: FilesCache): (repo: string) => Promise<ForgePr[]> {
+/**
+ * GitHub's fresh open list is the only authority on what is open: a pull request remembered as open (hourly history
+ * or an earlier page) that is missing from it has closed since, at a time this call does not know, so it is left
+ * out entirely rather than reported as open or given a guessed close time.
+ */
+export function githubPrs(token: TokenSource, doFetch: typeof globalThis.fetch = globalThis.fetch, now: () => number = Date.now, closedFiles?: FilesCache): (repo: string, signal?: AbortSignal) => Promise<ForgePr[]> {
   const fileCache = new Map<string, { updated: string; files: string[]; complete: boolean }>();
   const history = new Map<string, { at: number; prs: RawPr[] }>();
-  const get = async <T>(path: string): Promise<T> => {
-    const res = await doFetch(`${API}${path}`, { redirect: "manual", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS), headers: { Authorization: `Bearer ${await token()}`, Accept: "application/vnd.github+json" } });
+  const get = async <T>(path: string, signal?: AbortSignal): Promise<T> => {
+    const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+    const res = await doFetch(`${API}${path}`, { redirect: "manual", signal: signal ? AbortSignal.any([signal, timeout]) : timeout, headers: { Authorization: `Bearer ${await token()}`, Accept: "application/vnd.github+json" } });
     if (!res.ok) throw new Error(`GitHub read refused (${res.status})`);
     return (await res.json()) as T;
   };
-  const filesOf = async (repo: string, n: number) => {
+  const filesOf = async (repo: string, n: number, signal?: AbortSignal) => {
     const files: string[] = [];
     for (let page = 1; files.length < FILES_MAX; page++) {
-      const got = await get<Array<{ filename: string }>>(`/repos/${repo}/pulls/${n}/files?per_page=${PAGE}&page=${page}`);
+      signal?.throwIfAborted();
+      const got = await get<Array<{ filename: string }>>(`/repos/${repo}/pulls/${n}/files?per_page=${PAGE}&page=${page}`, signal);
       files.push(...got.map((f) => f.filename));
       if (got.length < PAGE) return { files, complete: true };
     }
     return { files, complete: false };
   };
-  return async (repo) => {
+  return async (repo, signal) => {
     if (!/^[\w.-]+\/[\w.-]+$/u.test(repo)) throw new Error("repository must be owner/name");
     const raw = new Map<number, RawPr>();
     const old = history.get(repo.toLowerCase());
@@ -93,17 +100,22 @@ export function githubPrs(token: TokenSource, doFetch: typeof globalThis.fetch =
     if (fresh) for (const p of old.prs) raw.set(p.number, p);
     const kept: RawPr[] = [];
     for (let page = 1; page <= (fresh ? 1 : LISTED / PAGE); page++) {
-      const got = await get<RawPr[]>(`/repos/${repo}/pulls?state=all&sort=created&direction=desc&per_page=${PAGE}&page=${page}`);
+      signal?.throwIfAborted();
+      const got = await get<RawPr[]>(`/repos/${repo}/pulls?state=all&sort=created&direction=desc&per_page=${PAGE}&page=${page}`, signal);
       for (const p of got) { raw.set(p.number, p); kept.push(p); }
       if (got.length < PAGE) break;
     }
     if (!fresh) history.set(repo.toLowerCase(), { at: now(), prs: kept });
+    const openNow = new Set<number>();
     for (let page = 1; ; page++) {
-      const got = await get<RawPr[]>(`/repos/${repo}/pulls?state=open&per_page=${PAGE}&page=${page}`);
-      for (const p of got) raw.set(p.number, p);
+      signal?.throwIfAborted();
+      const got = await get<RawPr[]>(`/repos/${repo}/pulls?state=open&per_page=${PAGE}&page=${page}`, signal);
+      for (const p of got) { raw.set(p.number, p); openNow.add(p.number); }
       if (got.length < PAGE) break;
       if (page * PAGE >= LISTED) throw new Error(`${repo}: ${LISTED} or more open pull requests; the comparison would be partial`);
     }
+    // Remembered as open but no longer in the open list: closed at an unknown time, so not used at all.
+    for (const [n, p] of raw) if (p.state !== "closed" && !openNow.has(n)) raw.delete(n);
     const out: ForgePr[] = [];
     let backfill = BACKFILL_PER_CALL;
     // Open first, so the budget never starves what is compared.
@@ -111,12 +123,13 @@ export function githubPrs(token: TokenSource, doFetch: typeof globalThis.fetch =
       const key = `${repo.toLowerCase()}#${p.number}`;
       let f = fileCache.get(key);
       if (!f || f.updated !== p.updated_at) {
+        signal?.throwIfAborted();
         const kept = p.state === "closed" && closedFiles ? await closedFiles.get(key).catch(() => null) : null;
         if (!kept && p.state === "closed" && backfill-- <= 0) {
           out.push({ number: p.number, url: p.html_url, title: p.title, body: p.body ?? "", createdAt: p.created_at, closedAt: p.closed_at, files: [], filesComplete: false });
           continue;
         }
-        f = { updated: p.updated_at, ...(kept ?? await filesOf(repo, p.number)) };
+        f = { updated: p.updated_at, ...(kept ?? await filesOf(repo, p.number, signal)) };
         fileCache.set(key, f);
         if (p.state === "closed" && closedFiles && !kept) await closedFiles.put(key, { files: f.files, complete: f.complete }).catch(() => {});
       }

@@ -34,7 +34,7 @@ describe("overlap alerts object root grants", () => {
   test("bucket and key grants name only overlap-alerts/v1/*, and only when the setting is present", async () => {
     const { pipelineBucketStatements, OVERLAP_ALERTS_OBJECT_GLOB } = await import("../session-pipeline.ts");
     const { transcriptKeyPolicy } = await import("../transcript-store.ts");
-    const { CLAIM_PREFIX, FILES_PREFIX } = await import("../../../src/session-intel/pr-overlap/claim.ts");
+    const { RECORD_PREFIX: CLAIM_PREFIX, FILES_PREFIX } = await import("../../../src/session-intel/pr-overlap/claim.ts");
     const root = OVERLAP_ALERTS_OBJECT_GLOB.replace("*", "");
     expect(CLAIM_PREFIX.startsWith(root) && FILES_PREFIX.startsWith(root)).toBe(true);
     const base = { bucketArn: "arn:aws:s3:::b", roleArn: "arn:aws:iam::1:role/p" };

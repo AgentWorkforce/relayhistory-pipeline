@@ -227,7 +227,9 @@ export function analysisTick(deps: {
       });
     const admit = deps.scheduledJobGate?.(deps.db, counts);
     const relayfacts = deps.decisionRecords ? relayfactsHook(deps.decisionRecords, deps.claims, counts) : null;
-    const overlap = deps.overlap?.session(counts) ?? null;
+    // One overlap deadline for the whole tick (hook.ts TICK_BUDGET_MS), shared by every job's hook and the poll.
+    const overlapTick = deps.overlap?.forTick(counts) ?? null;
+    const overlap = overlapTick ? (job: AnalysisJob, output: AnalysisJobOutput) => overlapTick.session(job, output) : null;
     const onCompleted = relayfacts && overlap
       ? async (job: AnalysisJob, output: AnalysisJobOutput) => { await relayfacts(job, output); await overlap(job, output); }
       : relayfacts ?? overlap;
@@ -249,7 +251,7 @@ export function analysisTick(deps: {
       if (outcome === "idle") break;
     }
     // After the jobs, so a slow GitHub never delays analysis; contained (hook.ts), so it never fails the tick.
-    if (deps.overlap && !deps.stopping?.()) await deps.overlap.poll(counts);
+    if (overlapTick && !deps.stopping?.()) await overlapTick.poll();
     return counts;
   };
 }

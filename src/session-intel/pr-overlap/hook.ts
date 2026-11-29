@@ -1,61 +1,91 @@
 /**
- * Overlap alerts inside the analysis runner.
+ * Overlap alerts inside the analysis runner, under one deadline per tick.
  *
- * - `overlapSessionHook`: after a session analysis completes, each pull request the session opened (relayfacts'
- *   created-PR facts) is checked in the job's own workspace.
- * - `overlapPollTick`: once a tick, the configured repositories' pull requests opened within LATE_MS are checked,
- *   for the ones no session saw. It runs under the deployment's own workspace (the allow-list decides).
+ * `overlapTick(deps, counts, budgetMs)` gives one tick its session hook and its poll, sharing a single AbortSignal
+ * that fires `budgetMs` after the tick's first overlap work. Every GitHub read, judge call and delivery takes that
+ * signal, and every await is also raced against it, so overlap work can never hold a tick past its budget, even
+ * when a dependency ignores the signal. Analysis jobs never wait on it beyond that.
  *
- * Both share `checkOpened`'s claim, so each pull request is judged and warned about at most once. Never throws:
- * failures are counts, so overlap alerts can never fail an analysis job or a tick.
+ * - `session`: after a session analysis completes, each pull request the session opened (relayfacts' created-PR
+ *   facts) in a configured repository is checked in the job's own workspace.
+ * - `poll`: at most once a minute, the configured repositories' pull requests opened within LATE_MS are checked, for
+ *   the ones no session saw, under the deployment's own workspace (the allow-list decides).
+ *
+ * Never throws: failures and deadlines are counts (`overlap_<status>`, `overlap_failed`, `overlap_poll_failed`).
  */
 import type { AnalysisJob, AnalysisJobOutput } from "../../session-analysis/processor.ts";
 import { extractSessionFacts } from "../../relayfacts/features/extract.ts";
-import { checkOpened, LATE_MS, type AlertDeps } from "./alert.ts";
+import { checkOpened, LATE_MS, type AlertDeps, type ForgePr } from "./alert.ts";
 import { openedBySession } from "./opened.ts";
+
+/** All overlap work in one tick, session hooks and poll together: well inside the 300 s function timeout analysis shares. */
+export const TICK_BUDGET_MS = 60_000;
+/** The poll runs at most this often, however fast the runner ticks (the EKS runner ticks every few seconds). */
+export const POLL_EVERY_MS = 60_000;
 
 const bump = (counts: Record<string, number>, key: string) => { counts[key] = (counts[key] ?? 0) + 1; };
 
-/** Only the configured repositories: a session that opens a pull request elsewhere is never looked up. */
-export function overlapSessionHook(deps: AlertDeps & { repos: readonly string[] }, counts: Record<string, number>) {
-  const repos = new Set(deps.repos.map((r) => r.toLowerCase()));
-  return async (job: AnalysisJob, output: AnalysisJobOutput): Promise<void> => {
-    try {
-      if (!deps.allowed(job.workspaceId)) return;
-      for (const opened of openedBySession(extractSessionFacts(output.result.analysis))) {
-        if (!repos.has(opened.repo.toLowerCase())) { bump(counts, "overlap_other_repo"); continue; }
-        try { bump(counts, `overlap_${(await checkOpened(opened, job.workspaceId, deps)).status}`); }
-        catch { bump(counts, "overlap_failed"); }
-      }
-    } catch { bump(counts, "overlap_failed"); }
-  };
+class OutOfTime extends Error {}
+/** The promise, or OutOfTime as soon as the signal fires: a dependency that ignores the signal cannot hold the tick. */
+function within<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) { work.catch(() => {}); return Promise.reject(new OutOfTime()); }
+  return new Promise<T>((resolve, reject) => {
+    const stop = () => reject(new OutOfTime());
+    signal.addEventListener("abort", stop, { once: true });
+    work.then((v) => { signal.removeEventListener("abort", stop); resolve(v); }, (e) => { signal.removeEventListener("abort", stop); reject(e); });
+  });
+}
+const status = async (work: Promise<{ status: string }>, signal: AbortSignal) => {
+  try { return `overlap_${(await within(work, signal)).status}`; }
+  catch (e) { return e instanceof OutOfTime || signal.aborted ? "overlap_out-of-time" : "overlap_failed"; }
+};
+
+export interface OverlapPollState { last: number }
+export interface OverlapTick {
+  session(job: AnalysisJob, output: AnalysisJobOutput): Promise<void>;
+  poll(): Promise<void>;
 }
 
-/** The poll runs at most this often, however fast the runner ticks (the EKS runner ticks every few seconds). */
-export const POLL_EVERY_MS = 60_000;
-/** The poll stops starting new repositories after this, well inside the 300 s function timeout it shares with analysis. */
-export const POLL_BUDGET_MS = 90_000;
-
-export function overlapPollTick(deps: AlertDeps & { repos: readonly string[]; workspaceId: string }) {
-  let last = -Infinity;
-  return async (counts: Record<string, number>): Promise<void> => {
-    if (!deps.allowed(deps.workspaceId)) return;
-    const started = deps.now().getTime();
-    if (started - last < POLL_EVERY_MS) return;
-    last = started;
-    // One read of each repository per tick: checkOpened reuses it instead of reading again for every recent PR.
-    const read = new Map<string, Promise<Awaited<ReturnType<AlertDeps["listPrs"]>>>>();
-    const tick: AlertDeps = { ...deps, listPrs: (repo) => { let r = read.get(repo); if (!r) { r = deps.listPrs(repo); read.set(repo, r); } return r; } };
-    for (const repo of deps.repos) {
-      if (deps.now().getTime() - started > POLL_BUDGET_MS) { bump(counts, "overlap_poll_out_of_time"); break; }
+export function overlapTick(
+  deps: AlertDeps & { repos: readonly string[]; pollWorkspace: string },
+  counts: Record<string, number>,
+  pollState: OverlapPollState,
+  budgetMs: number = TICK_BUDGET_MS,
+): OverlapTick {
+  const repos = new Set(deps.repos.map((r) => r.toLowerCase()));
+  let signal: AbortSignal | null = null;
+  // The deadline starts with the tick's first overlap work, not when the tick was built.
+  const deadline = () => (signal ??= AbortSignal.timeout(budgetMs));
+  // One read of each repository per tick, shared by the hook and the poll.
+  const reads = new Map<string, Promise<ForgePr[]>>();
+  const tick: AlertDeps = { ...deps, listPrs: (repo, s) => { const k = repo.toLowerCase(); let r = reads.get(k); if (!r) { r = deps.listPrs(repo, s); r.catch(() => reads.delete(k)); reads.set(k, r); } return r; } };
+  return {
+    async session(job, output) {
       try {
-        const now = deps.now().getTime();
-        const recent = (await tick.listPrs(repo)).filter((p) => p.closedAt === null && now - Date.parse(p.createdAt) <= LATE_MS);
-        for (const p of recent) {
-          try { bump(counts, `overlap_${(await checkOpened({ repo, number: p.number, seenAt: new Date(now).toISOString(), via: "github" }, deps.workspaceId, tick)).status}`); }
-          catch { bump(counts, "overlap_failed"); }
+        if (!deps.allowed(job.workspaceId)) return;
+        const s = deadline();
+        for (const opened of openedBySession(extractSessionFacts(output.result.analysis))) {
+          if (!repos.has(opened.repo.toLowerCase())) { bump(counts, "overlap_other_repo"); continue; }
+          bump(counts, await status(checkOpened(opened, job.workspaceId, tick, s), s));
         }
-      } catch { bump(counts, "overlap_poll_failed"); }
-    }
+      } catch { bump(counts, "overlap_failed"); }
+    },
+    async poll() {
+      if (!deps.allowed(deps.pollWorkspace)) return;
+      const started = deps.now().getTime();
+      if (started - pollState.last < POLL_EVERY_MS) return;
+      pollState.last = started;
+      const s = deadline();
+      for (const repo of deps.repos) {
+        if (s.aborted) { bump(counts, "overlap_out-of-time"); return; }
+        let recent: ForgePr[];
+        try {
+          const now = deps.now().getTime();
+          recent = (await within(tick.listPrs(repo, s), s)).filter((p) => p.closedAt === null && now - Date.parse(p.createdAt) <= LATE_MS);
+        } catch (e) { bump(counts, e instanceof OutOfTime || s.aborted ? "overlap_out-of-time" : "overlap_poll_failed"); continue; }
+        for (const p of recent)
+          bump(counts, await status(checkOpened({ repo, number: p.number, seenAt: deps.now().toISOString(), via: "github" }, deps.pollWorkspace, tick, s), s));
+      }
+    },
   };
 }

@@ -18,9 +18,9 @@ import type { ObjectStore } from "../../../packages/object-store/src/index.ts";
 import type { AnalysisModelTransport } from "../../session-brief/engine/model.ts";
 import { envSecret } from "../../shared/azure-blob-settings.ts";
 import type { AlertDeps } from "./alert.ts";
-import { objectStoreClaim, objectStoreFilesCache } from "./claim.ts";
+import { objectStoreFilesCache, objectStoreRecords } from "./claim.ts";
 import { githubPrs, installationToken } from "./github.ts";
-import { overlapPollTick, overlapSessionHook } from "./hook.ts";
+import { overlapTick, type OverlapTick } from "./hook.ts";
 import { JUDGE_MODEL, modelJudge } from "./model-judge.ts";
 import { relaycastNotify } from "./notify.ts";
 
@@ -57,10 +57,9 @@ export function overlapAlertsSettings(env: NodeJS.ProcessEnv): OverlapAlertsSett
   };
 }
 
-/** What the analysis tick runs: `session(counts)` is the per-job hook, `poll(counts)` once a tick. */
+/** What the analysis tick runs: `forTick(counts)` gives that tick's session hook and poll under one deadline (hook.ts). */
 export interface OverlapAlerts {
-  session(counts: Record<string, number>): ReturnType<typeof overlapSessionHook>;
-  poll: ReturnType<typeof overlapPollTick>;
+  forTick(counts: Record<string, number>): OverlapTick;
 }
 
 /** The hook and poll for the analysis tick; null when overlap alerts are not configured. */
@@ -74,9 +73,10 @@ export function overlapAlertsFromEnv(env: NodeJS.ProcessEnv, ports: { store: Obj
     allowed: (w) => allowed.has(w),
     listPrs: githubPrs(installationToken({ appId: s.githubAppId, installationId: s.githubInstallationId, privateKey: () => s.githubAppKey, fetch: doFetch }), doFetch, Date.now, objectStoreFilesCache(ports.store)),
     judge: modelJudge(ports.transport!, s.model),
-    claim: objectStoreClaim(ports.store),
+    records: objectStoreRecords(ports.store),
     notify: relaycastNotify({ apiBase: s.relaycastApi, recipient: s.recipient, token: () => s.relaycastToken, fetch: doFetch }),
     now: () => new Date(),
   };
-  return { session: (counts) => overlapSessionHook({ ...deps, repos: s.repos }, counts), poll: overlapPollTick({ ...deps, repos: s.repos, workspaceId: s.pollWorkspace }) };
+  const pollState = { last: -Infinity };
+  return { forTick: (counts) => overlapTick({ ...deps, repos: s.repos, pollWorkspace: s.pollWorkspace }, counts, pollState) };
 }

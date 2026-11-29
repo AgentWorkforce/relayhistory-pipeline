@@ -36,17 +36,18 @@ export function alertDm(alert: Alert, recipient: string): RelayAlertDm {
   return { to: recipient, text, data: { relay_alert: { title, link: alert.later.url } } };
 }
 
-export function relaycastNotify(cfg: RelaycastNotifier): (alert: Alert) => Promise<NotifyOutcome> {
+export function relaycastNotify(cfg: RelaycastNotifier): (alert: Alert, signal?: AbortSignal) => Promise<NotifyOutcome> {
   if (!https(cfg.apiBase)) throw new Error("Relaycast API base must be https");
   const url = new URL("/v1/dm", cfg.apiBase).toString();
   const doFetch = cfg.fetch ?? globalThis.fetch;
-  return async (alert) => {
+  return async (alert, signal) => {
     let token: string | undefined;
     try { token = (await cfg.token())?.trim(); } catch { return { outcome: "failed" }; }
     if (!token) return { outcome: "failed" };
     try {
       const res = await doFetch(url, {
-        method: "POST", redirect: "manual", signal: AbortSignal.timeout(cfg.timeoutMs ?? 10_000),
+        method: "POST", redirect: "manual",
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(cfg.timeoutMs ?? 10_000)]) : AbortSignal.timeout(cfg.timeoutMs ?? 10_000),
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify(alertDm(alert, cfg.recipient)),
       });

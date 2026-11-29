@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { generateKeyPairSync, createVerify } from "node:crypto";
-import { alertKey, checkOpened, LATE_MS, WARN_AT, type Alert, type AlertDeps, type ForgePr } from "../pr-overlap/alert.ts";
+import { alertKey, checkOpened, LATE_MS, WARN_AT, type Alert, type AlertDeps, type ForgePr, type NotifyOutcome, type RecordStore } from "../pr-overlap/alert.ts";
 import { alertDm, relaycastNotify, TITLE_MAX } from "../pr-overlap/notify.ts";
 import { modelJudge } from "../pr-overlap/model-judge.ts";
 import { appJwt, githubPrs, installationToken } from "../pr-overlap/github.ts";
 import { openedBySession } from "../pr-overlap/opened.ts";
+import { overlapTick, POLL_EVERY_MS } from "../pr-overlap/hook.ts";
 
 const T0 = Date.UTC(2026, 10, 1);
 const at = (min: number) => new Date(T0 + min * 60_000).toISOString();
@@ -13,62 +14,105 @@ const fpr = (number: number, min: number, title: string, files: string[], over: 
 const history = Array.from({ length: 20 }, (_, i) => fpr(i + 1, i, `unrelated change${i} topic${String.fromCharCode(97 + i)}`, [`src/topic${i}.ts`], { closedAt: at(i + 1) }));
 const earlier = fpr(40, 50, "Retry failed webhooks with backoff", ["src/webhooks.ts"]);
 const later = fpr(41, 100, "Retry failed webhooks with backoff", ["src/webhooks.ts"]);
+const live = () => new AbortController().signal;
 
+function memoryRecords(): RecordStore & { keys: Map<string, Record<string, unknown>> } {
+  const keys = new Map<string, Record<string, unknown>>();
+  return { keys, create: async (k, r) => (keys.has(k) ? false : (keys.set(k, r), true)), read: async (k) => keys.get(k) ?? null };
+}
 function deps(over: Partial<AlertDeps> = {}, prs: ForgePr[] = [...history, earlier, later]) {
-  const claimed = new Set<string>(), sent: Alert[] = [], judged: string[] = [];
+  const records = memoryRecords(), sent: Alert[] = [], judged: string[] = [];
   const d: AlertDeps = {
     allowed: (w) => w === "ours",
     listPrs: async () => prs,
     judge: async (t) => { judged.push(t); return { p: 0.95, why: "same retry change" }; },
-    claim: async (k) => (claimed.has(k) ? false : (claimed.add(k), true)),
+    records,
     notify: async (a) => { sent.push(a); return { outcome: "sent" }; },
     now: () => new Date(T0 + 101 * 60_000),
     ...over,
   };
-  return { d, claimed, sent, judged };
+  return { d, records, sent, judged };
 }
 const opened = { repo: "o/r", number: 41, seenAt: at(100), via: "session" as const };
 
 describe("checkOpened", () => {
   test("warns once about a duplicate, whichever trigger comes second", async () => {
-    const { d, sent } = deps();
-    const r = await checkOpened(opened, "ours", d);
-    expect(r).toMatchObject({ status: "warned", alert: { earlier: { number: 40 }, later: { number: 41 }, via: "session" }, notify: { outcome: "sent" } });
-    expect(await checkOpened({ ...opened, via: "github" }, "ours", d)).toEqual({ status: "duplicate" });
-    expect(sent).toHaveLength(1);
+    const { d, sent, judged } = deps();
+    expect(await checkOpened(opened, "ours", d, live())).toMatchObject({ status: "warned", alert: { earlier: { number: 40 }, later: { number: 41 }, via: "session" }, notify: { outcome: "sent" } });
+    expect(await checkOpened({ ...opened, via: "github" }, "ours", d, live())).toEqual({ status: "delivered-already" });
+    expect(sent).toHaveLength(1); expect(judged).toHaveLength(1);
   });
   test("any other workspace reads nothing and is never warned", async () => {
     let read = false;
     const { d, sent } = deps({ listPrs: async () => { read = true; return []; } });
-    expect(await checkOpened(opened, "theirs", d)).toEqual({ status: "not-allowed" });
-    expect(read).toBe(false);
-    expect(sent).toHaveLength(0);
+    expect(await checkOpened(opened, "theirs", d, live())).toEqual({ status: "not-allowed" });
+    expect(read).toBe(false); expect(sent).toHaveLength(0);
   });
-  test("below the judge's bar, a failed judge, or an unrelated pair sends nothing", async () => {
-    for (const judge of [async () => ({ p: WARN_AT - 0.01, why: "planned" }), async () => null]) {
-      const { d, sent, claimed } = deps({ judge });
-      expect((await checkOpened(opened, "ours", d)).status).toMatch(/judged-no|judge-failed/u);
-      // Claimed before judging, so it is never judged again.
-      expect(sent).toHaveLength(0); expect(claimed.size).toBe(1);
-    }
+  test("a verdict is reused: below the bar is judged once and never sent", async () => {
+    const { d, sent, judged } = deps({ judge: async (t) => { judged.push(t); return { p: WARN_AT - 0.01, why: "planned" }; } });
+    expect((await checkOpened(opened, "ours", d, live())).status).toBe("judged-no");
+    expect((await checkOpened(opened, "ours", d, live())).status).toBe("judged-no");
+    expect(judged).toHaveLength(1); expect(sent).toHaveLength(0);
+  });
+  test("a failed judge records nothing, so the next poll judges again", async () => {
+    let n = 0;
+    const { d, sent } = deps({ judge: async () => (n++ === 0 ? null : { p: 0.95, why: "dup" }) });
+    expect((await checkOpened(opened, "ours", d, live())).status).toBe("judge-failed");
+    expect((await checkOpened(opened, "ours", d, live())).status).toBe("warned");
+    expect(sent).toHaveLength(1);
+  });
+  test("delivery outcomes are reported as they are: 429 and failures are not warnings and are retried next minute", async () => {
+    let now = T0 + 101 * 60_000;
+    const outcomes: NotifyOutcome[] = [{ outcome: "rate-limited", status: 429 }, { outcome: "failed", status: 500 }, { outcome: "sent" }];
+    const calls: Alert[] = [];
+    const { d, judged } = deps({ now: () => new Date(now), notify: async (a) => { calls.push(a); return outcomes.shift()!; } });
+    expect(await checkOpened(opened, "ours", d, live())).toMatchObject({ status: "rate-limited", notify: { status: 429 } });
+    expect(await checkOpened(opened, "ours", d, live())).toEqual({ status: "attempt-taken" });
+    now += 60_000;
+    expect(await checkOpened(opened, "ours", d, live())).toMatchObject({ status: "notify-failed", notify: { status: 500 } });
+    now += 60_000;
+    expect((await checkOpened(opened, "ours", d, live())).status).toBe("warned");
+    now += 60_000;
+    expect((await checkOpened(opened, "ours", d, live())).status).toBe("delivered-already");
+    expect(calls).toHaveLength(3); expect(judged).toHaveLength(1);
+  });
+  test("two triggers in the same minute send once", async () => {
+    const { d, sent } = deps();
+    const both = await Promise.all([checkOpened(opened, "ours", d, live()), checkOpened({ ...opened, via: "github" }, "ours", d, live())]);
+    expect(both.map((r) => r.status).sort()).toEqual(["attempt-taken", "warned"]);
+    expect(sent).toHaveLength(1);
+  });
+  test("a stored verdict for a different earlier PR is not reused", async () => {
+    const { d, records, judged } = deps();
+    await records.create(`${alertKey("o/r", 41)}/verdict`, { earlier: 39, p: 0.1, why: "other pair" });
+    expect((await checkOpened(opened, "ours", d, live())).status).toBe("warned");
+    expect(judged).toHaveLength(1);
+  });
+  test("an aborted deadline stops before judging or sending", async () => {
+    const c = new AbortController(); c.abort();
+    const { d, sent, judged } = deps();
+    expect(await checkOpened(opened, "ours", d, c.signal)).toEqual({ status: "out-of-time" });
+    expect(sent).toHaveLength(0); expect(judged).toHaveLength(0);
+  });
+  test("an unrelated pair is never judged", async () => {
     const { d, judged } = deps({}, [...history, fpr(40, 50, "Dark theme toggle", ["src/theme.ts"]), later]);
-    expect(await checkOpened(opened, "ours", d)).toEqual({ status: "below-cutoff" });
+    expect(await checkOpened(opened, "ours", d, live())).toEqual({ status: "below-cutoff" });
     expect(judged).toHaveLength(0);
   });
   test("late, partial, alone and unknown pull requests are not warned about", async () => {
-    expect((await checkOpened(opened, "ours", deps({ now: () => new Date(T0 + 100 * 60_000 + LATE_MS + 1) }).d)).status).toBe("late");
-    expect((await checkOpened(opened, "ours", deps({}, [...history, earlier, { ...later, filesComplete: false }]).d)).status).toBe("partial");
-    expect((await checkOpened(opened, "ours", deps({}, [...history, later]).d)).status).toBe("alone");
-    expect((await checkOpened({ ...opened, number: 99 }, "ours", deps().d)).status).toBe("unknown-pr");
+    expect((await checkOpened(opened, "ours", deps({ now: () => new Date(T0 + 100 * 60_000 + LATE_MS + 1) }).d, live())).status).toBe("late");
+    expect((await checkOpened(opened, "ours", deps({}, [...history, earlier, { ...later, filesComplete: false }]).d, live())).status).toBe("partial");
+    expect((await checkOpened(opened, "ours", deps({}, [...history, later]).d, live())).status).toBe("alone");
+    expect((await checkOpened({ ...opened, number: 99 }, "ours", deps().d, live())).status).toBe("unknown-pr");
   });
   test("only pull requests open when the later one opened are compared", async () => {
     const closed = { ...earlier, closedAt: at(90) }, after = { ...earlier, number: 42, createdAt: at(105) };
-    expect((await checkOpened(opened, "ours", deps({}, [...history, closed, after, later]).d)).status).toBe("alone");
+    expect((await checkOpened(opened, "ours", deps({}, [...history, closed, after, later]).d, live())).status).toBe("alone");
   });
   test("the later one naming the earlier means its author already knows", async () => {
-    expect((await checkOpened(opened, "ours", deps({}, [...history, earlier, { ...later, body: "follow-up to #40" }]).d)).status).toBe("alone");
+    expect((await checkOpened(opened, "ours", deps({}, [...history, earlier, { ...later, body: "follow-up to #40" }]).d, live())).status).toBe("alone");
   });
-  test("dedupe keys ignore case", () => expect(alertKey("O/R", 4)).toBe(alertKey("o/r", 4)));
+  test("record keys ignore case", () => expect(alertKey("O/R", 4)).toBe(alertKey("o/r", 4)));
 });
 
 const alert: Alert = { repo: "o/r", later: { number: 41, url: "https://github.com/o/r/pull/41", title: "Retry\nwebhooks" }, earlier: { number: 40, url: "https://github.com/o/r/pull/40", title: "Retry" }, p: 0.95, why: "same", shared: ["src/webhooks.ts"], via: "github" };
@@ -96,25 +140,37 @@ describe("notify", () => {
     expect(await relaycastNotify({ apiBase: "https://relay.example", recipient: "k", token: () => undefined })(alert)).toEqual({ outcome: "failed" });
     expect(() => relaycastNotify({ apiBase: "http://relay.example", recipient: "k", token: () => "t" })).toThrow();
   });
+  test("the caller's deadline aborts the request", async () => {
+    let signal: AbortSignal | undefined;
+    const c = new AbortController();
+    const n = relaycastNotify({ apiBase: "https://relay.example", recipient: "k", token: () => "t", fetch: (async (_u: string, init: RequestInit) => { signal = init.signal!; c.abort(); signal.throwIfAborted(); return new Response("{}"); }) as unknown as typeof fetch });
+    expect(await n(alert, c.signal)).toEqual({ outcome: "failed" });
+    expect(signal!.aborted).toBe(true);
+  });
 });
 
 describe("model judge", () => {
-  test("parses the model's verdict; any provider error is no verdict", async () => {
+  test("parses the model's verdict; any provider error, or an aborted deadline, is no verdict", async () => {
     const seen: unknown[] = [];
     const good = modelJudge({ complete: async (r) => { seen.push(r); return { outputText: '{"p":0.93,"why":"dup"}', inputTokens: 1, outputTokens: 1, providerRequestId: null }; } });
     expect(await good("x")).toEqual({ p: 0.93, why: "dup" });
-    expect(seen[0]).toMatchObject({ model: "gpt-5.6-luna", input: "x", store: false });
+    expect(seen[0]).toMatchObject({ model: "gpt-5.6-luna", input: "x", store: false, timeoutMs: 30_000 });
     expect(await modelJudge({ complete: async () => { throw new Error("down"); } })("x")).toBeNull();
     expect(await modelJudge({ complete: async () => ({ outputText: "yes", inputTokens: 1, outputTokens: 1, providerRequestId: null }) })("x")).toBeNull();
+    const c = new AbortController(); c.abort();
+    expect(await good("x", c.signal)).toBeNull(); expect(seen).toHaveLength(1);
   });
 });
+
+type Raw = { number: number; html_url: string; title: string; body: string | null; created_at: string; updated_at: string; closed_at: string | null; state: string };
+const raw = (number: number, min: number, state: "open" | "closed", over: Partial<Raw> = {}): Raw =>
+  ({ number, html_url: `https://github.com/o/r/pull/${number}`, title: `t${number}`, body: "", created_at: at(min), updated_at: at(min), closed_at: state === "closed" ? at(min + 1) : null, state, ...over });
 
 describe("github", () => {
   const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
   test("the app JWT is RS256, signed by the app key, issued by the app", () => {
-    const jwt = appJwt("123", pem, new Date(T0));
-    const [h, p, s] = jwt.split(".");
+    const [h, p, s] = appJwt("123", pem, new Date(T0)).split(".");
     expect(JSON.parse(Buffer.from(h!, "base64url").toString())).toEqual({ alg: "RS256", typ: "JWT" });
     expect(JSON.parse(Buffer.from(p!, "base64url").toString())).toMatchObject({ iss: "123", iat: T0 / 1000 - 60, exp: T0 / 1000 + 480 });
     expect(createVerify("RSA-SHA256").update(`${h}.${p}`).verify(publicKey, s!, "base64url")).toBe(true);
@@ -135,8 +191,8 @@ describe("github", () => {
     const fake = (async (url: string) => {
       const u = new URL(url);
       if (u.pathname.endsWith("/files")) { fileCalls.push(u.pathname); return Response.json(u.pathname.includes("/7/") ? Array.from({ length: 100 }, (_, i) => ({ filename: `f${i}` })).slice(0, u.searchParams.get("page") === "1" ? 100 : 3) : [{ filename: "a.ts" }]); }
-      if (u.searchParams.get("state") === "open") return Response.json([{ number: 7, html_url: "https://github.com/o/r/pull/7", title: "t", body: null, created_at: at(0), closed_at: null, state: "open" }]);
-      return Response.json(u.searchParams.get("page") === "1" ? [{ number: 6, html_url: "https://github.com/o/r/pull/6", title: "c", body: "b", created_at: at(0), closed_at: at(1), state: "closed" }] : []);
+      if (u.searchParams.get("state") === "open") return Response.json([raw(7, 0, "open", { body: null })]);
+      return Response.json(u.searchParams.get("page") === "1" ? [raw(6, 0, "closed"), raw(7, 0, "open", { body: null })] : []);
     }) as unknown as typeof fetch;
     const list = githubPrs(async () => "t", fake);
     const prs = await list("o/r");
@@ -145,6 +201,47 @@ describe("github", () => {
     await list("o/r");
     expect(fileCalls.filter((p) => p.includes("/6/"))).toHaveLength(1);
     await expect(list("o/r; rm")).rejects.toThrow();
+  });
+  test("a PR remembered as open that has since closed outside page 1 is dropped, never reported open", async () => {
+    // Hourly history: page 1 holds 100 newer PRs, page 2 holds #5, open at the time.
+    let fiveOpen = true;
+    const page1 = Array.from({ length: 100 }, (_, i) => raw(200 + i, 100 + i, "closed"));
+    const fake = (async (url: string) => {
+      const u = new URL(url);
+      if (u.pathname.endsWith("/files")) return Response.json([{ filename: "a.ts" }]);
+      if (u.searchParams.get("state") === "open") return Response.json(fiveOpen ? [raw(5, 0, "open")] : []);
+      const page = u.searchParams.get("page");
+      return Response.json(page === "1" ? page1 : page === "2" ? [raw(5, 0, "open")] : []);
+    }) as unknown as typeof fetch;
+    const list = githubPrs(async () => "t", fake, () => T0);
+    expect((await list("o/r")).find((p) => p.number === 5)).toMatchObject({ closedAt: null });
+    fiveOpen = false;
+    expect((await list("o/r")).find((p) => p.number === 5)).toBeUndefined();
+  });
+  test("closed history fills over several calls; open ones are always read", async () => {
+    const { BACKFILL_PER_CALL } = await import("../pr-overlap/github.ts");
+    const closed = Array.from({ length: BACKFILL_PER_CALL + 10 }, (_, i) => raw(i + 1, i, "closed"));
+    let files = 0;
+    const fake = (async (url: string) => {
+      const u = new URL(url);
+      if (u.pathname.endsWith("/files")) { files++; return Response.json([{ filename: "a.ts" }]); }
+      if (u.searchParams.get("state") === "open") return Response.json([raw(999, 200, "open")]);
+      return Response.json(u.searchParams.get("page") === "1" ? [...closed, raw(999, 200, "open")] : []);
+    }) as unknown as typeof fetch;
+    const list = githubPrs(async () => "t", fake);
+    const first = await list("o/r");
+    expect(files).toBe(BACKFILL_PER_CALL + 1);
+    expect(first.find((p) => p.number === 999)!.filesComplete).toBe(true);
+    expect(first.filter((p) => !p.filesComplete)).toHaveLength(10);
+    await list("o/r");
+    expect(files).toBe(BACKFILL_PER_CALL + 11);
+  });
+  test("an aborted deadline stops the reads", async () => {
+    let calls = 0;
+    const c = new AbortController();
+    const fake = (async (_u: string, init: RequestInit) => { calls++; c.abort(); init.signal!.throwIfAborted(); return Response.json([]); }) as unknown as typeof fetch;
+    await expect(githubPrs(async () => "t", fake)("o/r", c.signal)).rejects.toThrow();
+    expect(calls).toBe(1);
   });
 });
 
@@ -156,55 +253,93 @@ describe("session trigger", () => {
   });
 });
 
-describe("claim", () => {
-  test("first writer wins, racers and repeats lose, store failures throw", async () => {
+describe("records", () => {
+  test("create-only, first writer wins, reads round-trip, missing is null, store failures throw", async () => {
     const { mkdtempSync, rmSync } = await import("node:fs");
     const { tmpdir } = await import("node:os");
     const { join } = await import("node:path");
     const { createFsStore } = await import("../../../packages/object-store/src/fs.ts");
-    const { objectStoreClaim, claimKey } = await import("../pr-overlap/claim.ts");
-    const root = mkdtempSync(join(tmpdir(), "claim-"));
+    const { objectStoreRecords, recordKey, RECORD_PREFIX } = await import("../pr-overlap/claim.ts");
+    const root = mkdtempSync(join(tmpdir(), "records-"));
     try {
-      const claim = objectStoreClaim(createFsStore({ root }));
-      const results = await Promise.all([claim("o/r#41", { p: 0.91 }), claim("o/r#41", { p: 0.95 })]);
+      const r = objectStoreRecords(createFsStore({ root }));
+      const results = await Promise.all([r.create("o/r#41/verdict", { p: 0.91 }), r.create("o/r#41/verdict", { p: 0.95 })]);
       expect(results.filter(Boolean)).toHaveLength(1);
-      expect(await claim("o/r#41", { p: 0.91 })).toBe(false);
-      expect(await claim("o/r#42", { p: 0.91 })).toBe(true);
-      expect(claimKey("o/r#41")).not.toContain("o/r");
-      const broken = objectStoreClaim({ put: async () => { throw new Error("down"); } } as never);
-      await expect(broken("o/r#43", {})).rejects.toThrow("down");
+      expect(await r.create("o/r#41/verdict", { p: 0.5 })).toBe(false);
+      expect([0.91, 0.95]).toContain((await r.read("o/r#41/verdict"))!.p as number);
+      expect(await r.read("o/r#42/verdict")).toBeNull();
+      expect(recordKey("o/r#41/verdict")).not.toContain("o/r");
+      expect(recordKey("o/r#41/verdict").startsWith(RECORD_PREFIX)).toBe(true);
+      const broken = objectStoreRecords({ put: async () => { throw new Error("down"); }, get: async () => { throw new Error("down"); } } as never);
+      await expect(broken.create("k", {})).rejects.toThrow("down");
+      await expect(broken.read("k")).rejects.toThrow("down");
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });
 
-describe("runner wiring", () => {
-  const job = (workspaceId: string) => ({ workspaceId }) as never;
-  const output = { result: { analysis: { source: "claude", sessionId: "s", analyzedAt: at(101), title: "", evidence: { references: [] } } } } as never;
-  test("the session hook checks only allowed workspaces and never throws", async () => {
-    const { overlapSessionHook } = await import("../pr-overlap/hook.ts");
+const sessionOutput = (repo: string, n: number) => ({ result: { analysis: { source: "claude", sessionId: "s", analyzedAt: at(101), title: "", evidence: { references: [
+  { kind: "tool-call", id: "c1", summary: "Bash", detail: JSON.stringify({ command: "gh pr create --fill" }), at: at(100) },
+  { kind: "tool-result", id: "r1", toolCallId: "c1", summary: `https://github.com/${repo}/pull/${n}`, detail: "", at: at(100) },
+] } } } }) as never;
+
+describe("tick", () => {
+  const tickOf = (d: AlertDeps, counts: Record<string, number>, budget?: number, repos = ["o/r"], state = { last: -Infinity }) =>
+    overlapTick({ ...d, repos, pollWorkspace: "ours" }, counts, state, budget);
+  test("the session hook: allowed workspaces only, configured repos only, never throws", async () => {
     const counts: Record<string, number> = {};
     let read = 0;
-    const { d } = deps({ listPrs: async () => { read++; throw new Error("github down"); } });
-    const h = overlapSessionHook({ ...d, repos: ["o/r"] }, counts);
-    await h(job("theirs"), output);
-    await h(job("ours"), output);
-    expect(read).toBe(0);
-    await h(job("ours"), { result: null } as never);
+    const { d } = deps({ listPrs: async () => { read++; return []; } });
+    const t = tickOf(d, counts);
+    await t.session({ workspaceId: "theirs" } as never, sessionOutput("o/r", 41));
+    await t.session({ workspaceId: "ours" } as never, sessionOutput("x/elsewhere", 5));
+    expect(read).toBe(0); expect(counts.overlap_other_repo).toBe(1);
+    await t.session({ workspaceId: "ours" } as never, { result: null } as never);
     expect(counts.overlap_failed).toBe(1);
   });
-  test("the poll warns about a recent duplicate once, reads each repo once a tick, and at most once a minute", async () => {
-    const { overlapPollTick, POLL_EVERY_MS } = await import("../pr-overlap/hook.ts");
-    let now = T0 + 101 * 60_000, reads = 0;
-    const { d, sent } = deps({ now: () => new Date(now), listPrs: async () => { reads++; return [...history, earlier, later]; } });
-    const poll = overlapPollTick({ ...d, repos: ["o/r"], workspaceId: "ours" });
+  test("end to end: a session's own gh pr create that collides is warned about once, the poll then finds it delivered", async () => {
     const counts: Record<string, number> = {};
-    await poll(counts);
-    expect(sent).toHaveLength(1); expect(reads).toBe(1);
-    await poll(counts); expect(reads).toBe(1);
-    now += POLL_EVERY_MS; await poll(counts);
-    expect(reads).toBe(2); expect(sent).toHaveLength(1); expect(counts.overlap_duplicate).toBeGreaterThan(0);
-    const failing = overlapPollTick({ ...d, listPrs: async () => { throw new Error("x"); }, repos: ["o/r"], workspaceId: "ours" });
-    const c2: Record<string, number> = {}; await failing(c2); expect(c2.overlap_poll_failed).toBe(1);
+    const { d, sent } = deps();
+    const t = tickOf(d, counts);
+    await t.session({ workspaceId: "ours" } as never, sessionOutput("O/R", 41));
+    await t.poll();
+    expect(sent.map((a) => [a.later.number, a.earlier.number, a.via])).toEqual([[41, 40, "session"]]);
+    expect(counts).toMatchObject({ overlap_warned: 1, "overlap_delivered-already": 1 });
+  });
+  test("the poll reads each repo once a tick and runs at most once a minute", async () => {
+    let now = T0 + 101 * 60_000, reads = 0;
+    const state = { last: -Infinity };
+    const { d } = deps({ now: () => new Date(now), listPrs: async () => { reads++; return [...history, earlier, later]; } });
+    await tickOf(d, {}, undefined, ["o/r"], state).poll();
+    await tickOf(d, {}, undefined, ["o/r"], state).poll();
+    expect(reads).toBe(1);
+    now += POLL_EVERY_MS;
+    await tickOf(d, {}, undefined, ["o/r"], state).poll();
+    expect(reads).toBe(2);
+    const c2: Record<string, number> = {};
+    await tickOf({ ...d, listPrs: async () => { throw new Error("x"); } }, c2).poll();
+    expect(c2.overlap_poll_failed).toBe(1);
+  });
+  test("one slow repository cannot hold the tick past its budget, even if it ignores the signal", async () => {
+    const counts: Record<string, number> = {};
+    const { d, sent } = deps({ listPrs: (repo) => (repo === "o/slow" ? new Promise<ForgePr[]>(() => {}) : Promise.resolve([...history, earlier, later])) });
+    const started = Date.now();
+    await tickOf(d, counts, 200, ["o/slow", "o/r"]).poll();
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(counts["overlap_out-of-time"]).toBeGreaterThan(0);
+    expect(sent).toHaveLength(0);
+  });
+  test("a hanging judge or notifier is abandoned at the deadline, and the hook returns so analysis can go on", async () => {
+    for (const over of [{ judge: () => new Promise<null>(() => {}) }, { notify: () => new Promise<NotifyOutcome>(() => {}) }] as Partial<AlertDeps>[]) {
+      const counts: Record<string, number> = {};
+      const { d } = deps(over);
+      const t = tickOf(d, counts, 200);
+      const started = Date.now();
+      await t.session({ workspaceId: "ours" } as never, sessionOutput("o/r", 41));
+      await t.session({ workspaceId: "ours" } as never, sessionOutput("o/r", 41));
+      await t.poll();
+      expect(Date.now() - started).toBeLessThan(2_000);
+      expect(counts["overlap_out-of-time"]).toBeGreaterThanOrEqual(2);
+    }
   });
   test("settings: unset is off; set must be complete and valid; secrets never in errors", async () => {
     const { overlapAlertsSettings, overlapAlertsFromEnv } = await import("../pr-overlap/config.ts");
@@ -221,62 +356,27 @@ describe("runner wiring", () => {
     }
     expect(() => overlapAlertsFromEnv(env, { store: {} as never, transport: null })).toThrow("model");
     expect(overlapAlertsFromEnv({}, { store: {} as never, transport: null })).toBeNull();
+    expect(typeof overlapAlertsFromEnv(env, { store: {} as never, transport: { complete: async () => { throw new Error("x"); } } })!.forTick).toBe("function");
   });
 });
 
-describe("bounded work", () => {
-  test("the session hook never looks up a repository outside the configured list", async () => {
-    const { overlapSessionHook } = await import("../pr-overlap/hook.ts");
+describe("analysis tick", () => {
+  test("a hanging overlap poll costs the tick at most its budget; analysis still claims, counts and returns", async () => {
+    const { analysisTick, analysisConfig } = await import("../../session-analysis/worker.ts");
     const counts: Record<string, number> = {};
-    let read = 0;
-    const { d } = deps({ listPrs: async () => { read++; return []; } });
-    const ref = { kind: "tool-call", id: "c1", summary: "Bash: gh pr create", detail: JSON.stringify({ command: "gh pr create --fill" }), at: at(100) };
-    const res = { kind: "tool-result", id: "r1", toolCallId: "c1", summary: "https://github.com/x/elsewhere/pull/5", detail: "", at: at(100) };
-    const output = { result: { analysis: { source: "claude", sessionId: "s", analyzedAt: at(101), title: "", evidence: { references: [ref, res] } } } } as never;
-    await overlapSessionHook({ ...d, repos: ["o/r"] }, counts)({ workspaceId: "ours" } as never, output);
-    expect(read).toBe(0);
-    expect(counts.overlap_other_repo).toBe(1);
-  });
-  test("end to end: a session's own gh pr create that collides is warned about once", async () => {
-    const { overlapSessionHook } = await import("../pr-overlap/hook.ts");
-    const counts: Record<string, number> = {};
-    const { d, sent } = deps();
-    const refs = [
-      { kind: "tool-call", id: "c1", summary: "Bash", detail: JSON.stringify({ command: "gh pr create --fill" }), at: at(100) },
-      { kind: "tool-result", id: "r1", toolCallId: "c1", summary: "https://github.com/O/R/pull/41", detail: "", at: at(100) },
-    ];
-    const output = { result: { analysis: { source: "claude", sessionId: "s", analyzedAt: at(101), title: "", evidence: { references: refs } } } } as never;
-    const h = overlapSessionHook({ ...d, repos: ["O/R"] }, counts);
-    await h({ workspaceId: "ours" } as never, output);
-    await h({ workspaceId: "ours" } as never, output);
-    expect(sent.map((a) => [a.later.number, a.earlier.number, a.via])).toEqual([[41, 40, "session"]]);
-    expect(counts).toMatchObject({ overlap_warned: 1, overlap_duplicate: 1 });
-  });
-  test("closed history fills over several calls, open ones always read, incomplete history left out of rarity", async () => {
-    const { BACKFILL_PER_CALL } = await import("../pr-overlap/github.ts");
-    const closed = Array.from({ length: BACKFILL_PER_CALL + 10 }, (_, i) => ({ number: i + 1, html_url: `https://github.com/o/r/pull/${i + 1}`, title: "c", body: "", created_at: at(i), updated_at: at(i), closed_at: at(i + 1), state: "closed" }));
-    const open = { number: 999, html_url: "https://github.com/o/r/pull/999", title: "t", body: "", created_at: at(200), updated_at: at(200), closed_at: null, state: "open" };
-    let files = 0;
-    const fake = (async (url: string) => {
-      const u = new URL(url);
-      if (u.pathname.endsWith("/files")) { files++; return Response.json([{ filename: "a.ts" }]); }
-      if (u.searchParams.get("state") === "open") return Response.json([open]);
-      return Response.json(u.searchParams.get("page") === "1" ? [...closed, open] : []);
-    }) as unknown as typeof fetch;
-    const list = githubPrs(async () => "t", fake);
-    const first = await list("o/r");
-    expect(files).toBe(BACKFILL_PER_CALL + 1);
-    expect(first.find((p) => p.number === 999)!.filesComplete).toBe(true);
-    expect(first.filter((p) => !p.filesComplete)).toHaveLength(10);
-    await list("o/r");
-    expect(files).toBe(BACKFILL_PER_CALL + 11);
-  });
-  test("the poll stops starting repositories when out of time", async () => {
-    const { overlapPollTick, POLL_BUDGET_MS } = await import("../pr-overlap/hook.ts");
-    let now = T0, reads = 0;
-    const { d } = deps({ now: () => new Date(now), listPrs: async () => { reads++; now += POLL_BUDGET_MS + 1; return []; } });
-    const counts: Record<string, number> = {};
-    await overlapPollTick({ ...d, repos: ["o/a", "o/b", "o/c"], workspaceId: "ours" })(counts);
-    expect(reads).toBe(1); expect(counts.overlap_poll_out_of_time).toBe(1);
+    const { d } = deps({ listPrs: () => new Promise<ForgePr[]>(() => {}) });
+    const state = { last: -Infinity };
+    let queries = 0;
+    const db = { query: async () => { queries++; return { rows: [], rowCount: 0 }; } } as never;
+    const tick = analysisTick({
+      config: analysisConfig({ SESSION_ANALYSIS_ENABLED: "true" }), db, store: {} as never, canonical: {} as never,
+      transport: { complete: async () => { throw new Error("no model call expected"); } },
+      overlap: { forTick: (c) => { Object.assign(counts, { tickCounts: 1 }); return overlapTick({ ...d, repos: ["o/r"], pollWorkspace: "ours" }, c, state, 200); } },
+    });
+    const started = Date.now();
+    const out = await tick();
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(queries).toBeGreaterThan(0);
+    expect(out).toMatchObject({ idle: 1, "overlap_out-of-time": 1 });
   });
 });
