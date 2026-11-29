@@ -273,3 +273,34 @@ describe.skipIf(!url)("062560 design two-connection orderings (real PostgreSQL)"
     expect((await o.query("SELECT count(*)::int AS n FROM sessions.upload_deletions WHERE org_id = $1 AND session_id = 'cancel-me'", [ORG])).rows[0].n).toBe(0);
   });
 });
+
+describe.skipIf(!url)("062560 cutover_restore_watermark two-session interleaving (real PostgreSQL; T192)", () => {
+  const W = "SELECT state, watermark_sha256, count::int AS count, covered, in_flight FROM sessions.cutover_restore_watermark($1, (SELECT request_sha256 FROM sessions.cutover_latest_hold($1)))";
+  test("7. control, in-flight refusal, commit advances, rollback leaves it, coverage gap closes it", async () => {
+    const db = await database();
+    const o = await owner(db);
+    await installBound(o);
+    const p = await pair(db);
+    const ask = async () => (await o.query(W, [ORG])).rows[0] as { state: string; watermark_sha256: string; count: number; covered: boolean; in_flight: boolean };
+    const w0 = await ask(); // the passing control
+    expect(w0).toMatchObject({ state: "current", count: 0, covered: true, in_flight: false });
+    // A (session a) erases and stays uncommitted: invisible by MVCC, but its recorder holds the org key SHARED.
+    await p.a.query("BEGIN");
+    await erase("in-flight")(p.a);
+    const during = await ask();
+    expect(during).toMatchObject({ in_flight: true, watermark_sha256: w0.watermark_sha256, count: 0 });
+    await p.a.query("COMMIT");
+    const after = await ask();
+    expect(after).toMatchObject({ in_flight: false, count: 1, covered: true });
+    expect(after.watermark_sha256).not.toBe(w0.watermark_sha256);
+    // A rolled-back erase leaves the watermark as it was and nothing in flight once it ends.
+    await p.b.query("BEGIN");
+    await erase("rolled-back")(p.b);
+    expect((await ask()).in_flight).toBe(true);
+    await p.b.query("ROLLBACK");
+    expect(await ask()).toMatchObject({ in_flight: false, count: 1, watermark_sha256: after.watermark_sha256 });
+    // A coverage gap (a new coverage period) closes it.
+    await o.query("INSERT INTO sessions.ingest_org_erasure_history_coverage (kind) VALUES ('truncated')");
+    expect((await ask()).covered).toBe(false);
+  });
+});

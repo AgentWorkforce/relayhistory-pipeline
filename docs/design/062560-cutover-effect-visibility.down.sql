@@ -30,6 +30,8 @@ DO $scope_drop$ DECLARE t text; BEGIN
     EXECUTE format('DROP TRIGGER IF EXISTS cutover_erasure_scope_record ON sessions.%I', t);
   END LOOP;
 END $scope_drop$;
+DROP FUNCTION IF EXISTS sessions.cutover_restore_watermark(text, text);
+DROP FUNCTION IF EXISTS sessions.cutover_hold_key_holders(text);
 DROP FUNCTION IF EXISTS sessions.cutover_scope_unbound(text);
 DROP FUNCTION IF EXISTS sessions.cutover_effect_revoked(text, pg_snapshot, text, text, text, text, text);
 DROP FUNCTION IF EXISTS sessions.cutover_scope_recording();

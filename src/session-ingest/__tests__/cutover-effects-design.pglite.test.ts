@@ -845,3 +845,69 @@ describe("slot 062560 design: ids are never reused (restore, fork, rollback and 
     expect(await activate(db, { chunk: "k", seq: 2, token: T2, hold: h2 })).toBe("committed");
   });
 });
+
+describe("slot 062560 design: cutover_restore_watermark (T192 reader restore; lander 465909dea960)", () => {
+  const W = "SELECT state, watermark_sha256, count::int AS count, covered, in_flight FROM sessions.cutover_restore_watermark($1, $2)";
+  type Wm = { state: string; watermark_sha256: string | null; count: number; covered: boolean; in_flight: boolean };
+  const wm = async (db: Db, req?: string) => one<Wm>(db, W, [ORG, req ?? await activeReq(db, ORG)]);
+  const digest = (ids: string[]) => createHash("sha256").update("[" + [...ids].sort().map((i) => JSON.stringify(i)).join(",") + "]").digest("hex");
+  const windowIds = async (db: Db) => (await db.query<{ i: string }>(`SELECT h.row_id::text AS i FROM sessions.ingest_org_erasure_history h, sessions.ingest_org_erasure_history_bindings b,
+    sessions.cutover_latest_hold($1) l WHERE b.epoch = l.epoch AND h.erased_org = $1 AND h.at >= b.fence_at AND h.row_id IS NOT NULL`, [ORG])).rows.map((r) => r.i);
+
+  test("current enrollment: empty set hashes [], erasures advance count and digest (exact JCS bytes), ANY org row moves it (org-scoped)", async () => {
+    const { db } = await fixture();
+    expect(await wm(db)).toEqual({ state: "current", watermark_sha256: digest([]), count: 0, covered: true, in_flight: false });
+    expect(digest([])).toBe(createHash("sha256").update("[]").digest("hex"));
+    await erase(db, "another-session"); // a SCOPED erase of another session still moves the org watermark
+    await db.query("INSERT INTO sessions.upload_resets (org_id, workspace_id, user_id, request_id) VALUES ($1,$2,'other-user','r1')", [ORG, S.ws]);
+    const ids = await windowIds(db);
+    expect(ids).toHaveLength(2);
+    expect(await wm(db)).toEqual({ state: "current", watermark_sha256: digest(ids), count: 2, covered: true, in_flight: false });
+    await erase(db, "other-org-session", OTHER); // another org's row does not move this org's watermark
+    expect((await wm(db)).watermark_sha256).toBe(digest(ids));
+  });
+
+  test("condition (i): a request that does not name the org's LATEST hold is stale (covered false), including after a G+1 install", async () => {
+    const { db, hold } = await fixture();
+    expect(await wm(db, "9".repeat(64))).toEqual({ state: "stale", watermark_sha256: null, count: 0, covered: false, in_flight: false });
+    const gReq = REQ.get(hold)!;
+    expect((await wm(db, gReq)).state).toBe("current");
+    await rollback(db, ORG, hold);
+    await install(db, ORG); // G+1: the old request is stale
+    expect((await wm(db, gReq)).state).toBe("stale");
+  });
+
+  test("covered = false: no binding yet, a coverage gap, a broken 062340 or 062560 recorder, an unidentified row in the window", async () => {
+    const u = await fixture({ bound: false });
+    expect(await wm(u.db)).toMatchObject({ state: "current", covered: false, watermark_sha256: null });
+    const g = await fixture();
+    await g.db.query("INSERT INTO sessions.ingest_org_erasure_history_coverage (kind) VALUES ('truncated')");
+    expect((await wm(g.db)).covered).toBe(false);
+    const r = await fixture();
+    await r.db.exec("ALTER TABLE sessions.upload_deletions DISABLE TRIGGER cutover_erasure_scope_record");
+    expect((await wm(r.db)).covered).toBe(false);
+    const r2 = await fixture();
+    await r2.db.exec("ALTER TABLE sessions.upload_deletions DISABLE TRIGGER ingest_org_erasure_history_record");
+    expect((await wm(r2.db)).covered).toBe(false);
+    const legacy = await fixture({ legacy: (d) => erase(d, "legacy") }); // a pre-062560 (unidentified) row after the install
+    expect((await wm(legacy.db)).covered).toBe(false);
+  });
+
+  test("in_flight: the advisory-key mapping matches pg_locks; the caller's OWN holding is excluded (single session); READ COMMITTED only; NULLs raise; read role can execute", async () => {
+    const { db } = await fixture();
+    await db.exec("BEGIN");
+    await db.query("SELECT pg_advisory_xact_lock_shared(sessions.ingest_org_admission_hold_key($1))", [ORG]);
+    // The same predicate as cutover_hold_key_holders without its pid filter finds exactly the lock just taken.
+    const mapped = await one<{ n: number }>(db, `SELECT count(*)::int AS n FROM pg_locks l, (SELECT sessions.ingest_org_admission_hold_key($1) AS k) key
+      WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1 AND l.classid::bigint = ((key.k >> 32) & 4294967295) AND l.objid::bigint = (key.k & 4294967295)`, [ORG]);
+    expect(mapped.n).toBe(1);
+    expect((await wm(db)).in_flight).toBe(false); // own backend excluded (two-session cases: the PG17 suite)
+    await db.exec("COMMIT");
+    await db.exec("BEGIN ISOLATION LEVEL REPEATABLE READ");
+    expect(await code(db.query(W, [ORG, await activeReq(db, ORG)]))).toBe("40001");
+    await db.exec("ROLLBACK");
+    expect(await code(db.query(W, [null, "x"]))).toBe("22004");
+    expect(await as(db, "bulls96_read_api", W, [ORG, await activeReq(db, ORG)])).toMatchObject({ ok: true });
+    expect(await as(db, "bulls96_read_api", "SELECT sessions.cutover_hold_key_holders($1)", [ORG])).toEqual({ ok: false, code: "42501" });
+  });
+});

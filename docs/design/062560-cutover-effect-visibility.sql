@@ -840,9 +840,89 @@ BEGIN
 END $$;
 REVOKE ALL ON FUNCTION sessions.cutover_direct_activate(text, text, text, text, text, bigint, uuid, bigint, bigint, text, uuid, text, boolean) FROM PUBLIC;
 
+-- ---- T192 reader restore: the org's erasure watermark (lander 465909dea960; reader owner sessions-partial-canonical,
+-- review 674e848a2b3b agreed in 249e842cdae7) ----
+-- A cache key for the reader's ORG-scoped restored record: a JCS digest of the sorted 062340 history row_ids of the org
+-- at or after the CURRENT enrollment's bound fence, plus a count, with whether that set is proven complete and
+-- whether an erasure write of the org is uncommitted right now.
+--
+-- RECORDED CONDITIONS (review 674e848a2b3b, agreed by the reader owner):
+--   (i)   bound to the CURRENT enrollment: p_request_sha256 must name the org's LATEST hold (cutover_latest_hold), else
+--         state = 'stale' (covered false). fence_at comes from that hold's 062340 binding row, never from the caller.
+--   (ii)  watermark_sha256 = sha256 of the JCS array of the row_id strings (lowercase canonical uuid text), sorted by
+--         memcmp of their UTF-8 bytes (COLLATE "C" over ASCII). The empty set is "[]". The count is returned too.
+--   (iii) it depends on 062560's forward row_id column. Until 062560 lands it does not exist, so the reader's restore
+--         path stays disabled.
+--   (iv)  EXECUTE for bulls96_read_api only. It reveals counts and digests of the org the read API names: the
+--         verified token's org, as for cutover_effect_verdict.
+-- covered = false when any of these holds: no binding row for the hold; coverage does not reach the fence
+-- (covers(fence_at)); 062340's recording() or 062560's cutover_scope_recording() is broken (permanent); or any
+-- UNIDENTIFIED row (row_id NULL) is in the window (permanent for that hold). The watermark is ORG-scoped: it moves on
+-- ANY history row of the org, including a scoped erase of another session. Scoped revocation is NOT reused here.
+--
+-- AN UNCOMMITTED ERASE, DESPITE MVCC: its history row is invisible to every other snapshot until it commits. But
+-- 062340's recorder takes the org's hold key SHARED (ingest_org_admission_hold_key) in the writer's transaction and
+-- holds it until that transaction ends. `in_flight` is true while any OTHER backend holds that advisory key (granted,
+-- in pg_locks). This is independent of snapshots.
+--
+-- ORDERING (why the lock check comes FIRST): the function is VOLATILE, so each statement inside it takes a NEW snapshot
+-- (READ COMMITTED). It reads pg_locks first and the history set in a LATER statement. At commit, PostgreSQL makes a
+-- transaction visible to new snapshots before it releases its locks. So an erase whose lock is not seen in step 1 has
+-- either already committed, and is visible to step 2's later snapshot (it is in the set), or takes the key only after
+-- step 1, which means it began after the check.
+--
+-- THE FINAL CHECK. The reader asks twice: before its reads, and after them before release, each time in a fresh
+-- statement. It requires an identical watermark and count, covered = true and in_flight = false both times. The second
+-- ask is the linearization point. An erase that begins (takes the key) after it is ordered after the read, and serving
+-- what was read is then within the accepted "last verdict to external send" interval (lander c87b55a16c86).
+--
+-- False positives: any other holder of the org key (062320's admission _check takes it SHARED, the lifecycle takes it
+-- EXCLUSIVE) also gives in_flight. The reader answers 503 and retries. That costs availability, never safety.
+CREATE OR REPLACE FUNCTION sessions.cutover_hold_key_holders(p_org text) RETURNS bigint
+LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  -- A bigint advisory key appears in pg_locks as classid = its high 32 bits, objid = its low 32 bits, objsubid = 1.
+  SELECT count(*) FROM pg_locks AS l, (SELECT sessions.ingest_org_admission_hold_key(p_org) AS k) AS key
+   WHERE l.locktype = 'advisory' AND l.granted AND l.pid <> pg_backend_pid() AND l.objsubid = 1
+     AND l.database = (SELECT d.oid FROM pg_database AS d WHERE d.datname = current_database())
+     AND l.classid::bigint = ((key.k >> 32) & 4294967295) AND l.objid::bigint = (key.k & 4294967295)
+$$;
+REVOKE ALL ON FUNCTION sessions.cutover_hold_key_holders(text) FROM PUBLIC;
+
+CREATE OR REPLACE FUNCTION sessions.cutover_restore_watermark(p_org text, p_request_sha256 text,
+  OUT state text, OUT watermark_sha256 text, OUT count bigint, OUT covered boolean, OUT in_flight boolean)
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE l record; b sessions.ingest_org_erasure_history_bindings%ROWTYPE; v_ids text;
+BEGIN
+  IF p_org IS NULL OR p_request_sha256 IS NULL THEN
+    RAISE EXCEPTION USING ERRCODE = '22004', MESSAGE = 'cutover restore watermark: null org or request';
+  END IF;
+  -- READ COMMITTED only: the lock-first ORDERING needs each later statement to take a NEW snapshot. Under REPEATABLE READ
+  -- or SERIALIZABLE the snapshot predates the lock check.
+  IF current_setting('transaction_isolation') <> 'read committed' THEN RAISE EXCEPTION USING ERRCODE = '40001'; END IF;
+  -- STEP 1, its own statement: an erasure write of the org that is uncommitted right now.
+  in_flight := sessions.cutover_hold_key_holders(p_org) > 0;
+  -- STEP 2 onward: later statements, so later snapshots (see ORDERING).
+  SELECT * INTO l FROM sessions.cutover_latest_hold(p_org);
+  IF l.epoch IS NULL OR l.request_sha256 IS DISTINCT FROM p_request_sha256 THEN
+    state := 'stale'; watermark_sha256 := NULL; count := 0; covered := false; RETURN;
+  END IF;
+  state := 'current';
+  SELECT * INTO b FROM sessions.ingest_org_erasure_history_bindings x WHERE x.epoch = l.epoch AND x.bound_org = p_org;
+  IF NOT FOUND THEN watermark_sha256 := NULL; count := 0; covered := false; RETURN; END IF;
+  SELECT count(*), coalesce('[' || string_agg('"' || h.row_id::text || '"', ',' ORDER BY h.row_id::text COLLATE "C") || ']', '[]')
+    INTO count, v_ids
+    FROM sessions.ingest_org_erasure_history AS h WHERE h.erased_org = p_org AND h.at >= b.fence_at AND h.row_id IS NOT NULL;
+  watermark_sha256 := encode(sha256(convert_to(v_ids, 'UTF8')), 'hex');
+  covered := sessions.ingest_org_erasure_history_covers(b.fence_at)
+    AND sessions.ingest_org_erasure_history_recording() AND sessions.cutover_scope_recording()
+    AND NOT EXISTS (SELECT 1 FROM sessions.ingest_org_erasure_history AS h WHERE h.erased_org = p_org AND h.at >= b.fence_at AND h.row_id IS NULL);
+END $$;
+REVOKE ALL ON FUNCTION sessions.cutover_restore_watermark(text, text) FROM PUBLIC;
+
 -- PROPOSED GRANTS (for Pipeline's review; not applied anywhere). The publisher role needs runtime identity evidence
 -- (which deployed process connects as it) before any grant lands (lander 6fbfb004dd91).
 GRANT EXECUTE ON FUNCTION sessions.cutover_effect_verdict(text, text, text[]) TO bulls96_read_api;
+GRANT EXECUTE ON FUNCTION sessions.cutover_restore_watermark(text, text) TO bulls96_read_api; -- condition (iv)
 -- The adopter is the new enrollment's bridge tool; its role is TO BE CONFIRMED (proposed: the ingest role).
 GRANT EXECUTE ON FUNCTION sessions.cutover_effect_adopt(text, text, uuid, text, text) TO bulls96_session_ingest;
 GRANT EXECUTE ON FUNCTION sessions.cutover_effect_publish(text, text, text, text, text, text, text, text, text, text, pg_snapshot, bigint, uuid) TO bulls96_session_ingest;
