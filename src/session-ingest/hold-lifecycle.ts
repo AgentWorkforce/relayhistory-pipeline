@@ -130,6 +130,14 @@ export function holdSqlCode(error: unknown, stage: "install" | "seal" | "bind" |
 export type HoldState = "absent" | "released" | "held" | "sealed" | "marker_attempted";
 const stateOf = (r: { hold: LiveHold | null; released: boolean }): HoldState => r.hold ? r.hold.state : r.released ? "released" : "absent";
 const statusRows = (q: Q, org: string) => q(holdSql.status(org).text, holdSql.status(org).params);
+/** The latest hold row when it is released (062320 _status returns the whole row): its epoch, reason and evidence. */
+function releasedHold(rows: readonly Record<string, unknown>[]): { epoch: string; reason: unknown; evidence: unknown } | null {
+  const st = rows.length === 1 ? rows[0]!.status : undefined;
+  const o = typeof st === "string" ? (() => { try { return JSON.parse(st); } catch { return undefined; } })() : st;
+  const h = o && typeof o === "object" ? (o as Record<string, any>).hold : null;
+  if (!h || typeof h !== "object" || h.state !== "released" || typeof h.epoch !== "string" || !ORG_UUID.test(h.epoch)) return null;
+  return { epoch: h.epoch, reason: h.release_reason, evidence: h.release_evidence_sha256 };
+}
 const countOf = async (q: Q, text: string, org: string) => {
   const n = (await q(text, [org]))[0]?.n;
   if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 0) refuse("hold_unreadable");
@@ -257,6 +265,18 @@ export async function holdRun(d: HoldRunDeps) {
             if (r.seed_captures > 0) refuse("hold_seed_capture_active");
             r.verdict = "installed";
             return r;
+          }
+          // A rollback retry after a lost acknowledgment (d5 L1): the hold is already released, and it is exactly this
+          // rollback's own release: the approved epoch, verified_rollback, these evidence bytes (062320 _release is
+          // idempotent on that triple). Report it as rolled_back; any other released hold still refuses.
+          if (!live.hold && live.released && d.step === "rollback") {
+            const h = releasedHold(rows);
+            if (h && epochHash(h.epoch) === approved.get(r.org_hash) && h.reason === "verified_rollback" && h.evidence === d.evidence) {
+              r.epoch_hash = epochHash(h.epoch);
+              r.hold = "released";
+              r.verdict = "rolled_back";
+              return r;
+            }
           }
           if (!live.hold) refuse(live.released ? "hold_released" : "hold_absent");
           const epoch = live.hold!.epoch;
