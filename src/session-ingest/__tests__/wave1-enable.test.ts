@@ -140,7 +140,7 @@ test("both real CLIs with a populated (synthetic) sequence: exactly one org of i
   const margs = (orgs: string[]) => ["execute", "--bucket", "transcripts", "--region", "us-east-1", "--sha", SHA, "--authority-run", "1", "--backfill-run", "2",
     "--full-run", "3", "--reshard-run", "4", "--kms-key-arn", "arn:aws:kms:us-east-1:000000000000:key/00000000-0000-4000-8000-000000000000", ...orgs.flatMap((o) => ["--org", o]),
     "--wave-org", H(orgs[0] ?? A)];
-  const hargs = (orgs: string[]) => ["install", "--sha", SHA, "--dry-run", "801", ...orgs.flatMap((o) => ["--org", o]), "--wave-org", H(orgs[0] ?? A)];
+  const hargs = (orgs: string[]) => ["install", "--bucket", "transcripts", "--region", "us-east-1", "--sha", SHA, "--dry-run", "801", ...orgs.flatMap((o) => ["--org", o]), "--wave-org", H(orgs[0] ?? A)];
   const mcode = async (orgs: string[], lists = SYNTH) => { try { await marker.main(margs(orgs), {}, { stdin: () => "not json", enabledOrgHashes: lists }); return null; } catch (e) { return (e as { code?: string }).code; } };
   const hcode = async (orgs: string[], lists = SYNTH) => { try { await hold.main(hargs(orgs), { stdin: () => "not json", enabledOrgHashes: lists }); return null; } catch (e) { return (e as { code?: string }).code; } };
   // One org of the sequence passes the enable; the next refusal is the stdin parse (nothing past the enable was reached).

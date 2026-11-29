@@ -78,6 +78,12 @@ test("dispatch: hold-dry binds nothing; every execute is held in code, binds a h
   expect(backlogOpsToolArgs(seal, t, scope)).toEqual({ script: "scripts/backlog-hold.ts", needsDb: true,
     args: ["seal", "--sha", SHA, "--dry-run", "803", ...ORGS.flatMap((o) => ["--org", o]), "--wave-org", H(A)] });
   expect(code(() => backlogOpsToolArgs(seal, t, backlogOpsScope({})))).toBe("backlog_ops_scope_required");
+  // The dry and the install take the store for the accepted-stage pre-flight (read only); seal and rollback do not.
+  const install = { ...seal, mode: "hold-install-execute" as const, dryRun: "801", fullBackfillRun: null };
+  expect(backlogOpsToolArgs(install as never, t, scope).args).toEqual(["install", "--bucket", t.bucket, "--region", t.region, "--sha", SHA, "--dry-run", "801",
+    ...ORGS.flatMap((o) => ["--org", o]), "--wave-org", H(A)]);
+  expect(backlogOpsToolArgs({ ...seal, mode: "hold-dry", dryRun: null, fullBackfillRun: null, waveId: null } as never, t, scope).args.slice(0, 5))
+    .toEqual(["dry", "--bucket", t.bucket, "--region", t.region]);
 });
 
 test("the dry's approval: install takes READY orgs with no live hold; seal and rollback take READY held/sealed orgs at their epochs", () => {
@@ -154,7 +160,7 @@ test("the receipt schema is exact and self-consistent; the tool's executes are h
   expect(holdReceiptSummary({ refused: `x ${A}` }, { step: "seal", orgs: ORGS }).summary).toEqual({ refused: "internal_error" });
   const root = fileURLToPath(new URL("../../../", import.meta.url));
   for (const step of ["install", "seal", "rollback"]) {
-    const r = spawnSync(process.execPath, [join(root, "scripts/backlog-hold.ts"), step, "--sha", SHA, "--dry-run", "801", "--org", A, "--org", B, "--wave-org", H(A)], { input: "", encoding: "utf8",
+    const r = spawnSync(process.execPath, [join(root, "scripts/backlog-hold.ts"), step, ...(step === "install" ? ["--bucket", "transcripts", "--region", "us-east-1"] : []), "--sha", SHA, "--dry-run", "801", "--org", A, "--org", B, "--wave-org", H(A)], { input: "", encoding: "utf8",
       env: { PATH: process.env.PATH ?? "" } });
     expect(r.stdout.trim()).toBe(JSON.stringify({ refused: "hold_execute_held" }));
     expect(r.stdout + r.stderr).not.toContain(A);
@@ -280,4 +286,16 @@ test("a dry refusal is one holdRun could write: field codes only from no-live-ho
     { refused: "hold_fanout_unproven", fanout: "unproven", hold: "held", epoch_hash: E("b") },
     { refused: "hold_marker_attempted", hold: "held", epoch_hash: E("b") },
   ]) expect([bad, ok(refusedB(bad))]).toEqual([bad, "backlog_ops_bound_hold_dry"]);
+});
+
+test("the CLI's --bucket/--region: required (and well-formed) for exactly the pre-flight steps, dry and install; refused on seal and rollback", async () => {
+  const { parseHoldArgs } = await import("../../../scripts/backlog-hold.ts");
+  const usage = (argv: string[]) => { try { parseHoldArgs(argv); return null; } catch (e) { return (e as { code?: string }).code; } };
+  const b = ["--bucket", "transcripts", "--region", "us-east-1"], ex = ["--sha", SHA, "--dry-run", "801", "--org", A, "--wave-org", H(A)];
+  expect(parseHoldArgs(["dry", ...b, "--sha", SHA, "--org", A])).toMatchObject({ step: "dry", bucket: "transcripts", region: "us-east-1" });
+  expect(parseHoldArgs(["install", ...b, ...ex])).toMatchObject({ step: "install", bucket: "transcripts" });
+  expect(parseHoldArgs(["seal", ...ex])).toMatchObject({ step: "seal", bucket: null, region: null });
+  for (const argv of [["dry", "--sha", SHA, "--org", A], ["install", ...ex], ["install", "--bucket", "transcripts", ...ex], ["install", "--bucket", "Bad_Bucket", "--region", "us-east-1", ...ex],
+    ["install", "--bucket", "a..b", "--region", "us-east-1", ...ex], ["install", "--bucket", "transcripts", "--region", "nowhere", ...ex], ["seal", ...b, ...ex], ["rollback", "--region", "us-east-1", ...ex]])
+    expect([argv.join(" "), usage(argv)]).toEqual([argv.join(" "), "usage"]);
 });

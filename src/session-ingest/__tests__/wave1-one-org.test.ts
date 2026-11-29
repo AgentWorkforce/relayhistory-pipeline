@@ -497,7 +497,8 @@ test("untouched controls (real 062320 on PGlite): B's one-org install leaves A's
   const session = pgHoldSession(f.db as never);
   // SYNTHETIC fan-out proof (production has none, so every install refuses before _install).
   const run = (org: string) => holdRun({ step: "install", orgs: [org], sha: SHA, dryRun: "801", approved: [{ orgHash: H(org), epochHash: null }],
-    withSession: (fn) => fn(session), now: () => Date.now(), concurrency: 1, fanoutProof: async () => true });
+    withSession: (fn) => fn(session), now: () => Date.now(), concurrency: 1, fanoutProof: async () => true,
+    preflight: async () => ({ ok: true as const, counts: { acknowledged: 0, drained: 0, undrained: 0 } }) }); // SYNTHETIC pass
   // A already went through a hold and its release (its history exists); C never had one.
   expect((await run(A)).per_org[0]!.verdict).toBe("installed");
   const e = (await f.db.query<{ e: string }>("SELECT epoch::text e FROM sessions.ingest_org_admission_holds WHERE held_org=$1", [A])).rows[0]!.e;
