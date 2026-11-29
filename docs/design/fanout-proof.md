@@ -263,7 +263,25 @@ not that every writer it authorized has stopped. R requires all of:
     registrations and leases ever issued, which GC never decrements and the proof requires to be zero.
 - **(R2) Lifetime buffered acceptance through install.** Reviewed evidence that the org's acceptance was buffered
   for its whole history, from first accept to the install. It consists of:
-  - zero `ingest_batches` rows with `publication_state = 'canonical'` for the org (pending or committed);
+  - zero canonical-acceptance `ingest_batches` rows for the org, pending or committed. A canonical-acceptance
+    row is one with `publication_state = 'canonical' AND buffer_receipt_kind IS NULL`. `publication_state =
+    'canonical'` alone is the wrong test, because a published buffered batch also reads `'canonical'`. (Correction
+    of the text accepted at bc830bae. Read against the latest bodies, in
+    `20261105062320_ingest_org_admission_fences.sql`.)
+    - *A buffered receipt survives canonical publication.* Only the buffered commit writes `'staged'`, and its
+      UPDATE requires `publication_state = 'buffered'`. Publication (`ingest_publication_claim`,
+      `ingest_history_plan_claim`) selects only committed rows with `buffer_receipt_kind = 'staged'`. It then sets
+      `publication_state = 'canonical'` and never writes `buffer_receipt_kind`. Nothing else clears the column.
+      So a published buffered batch keeps `'staged'`.
+    - *Every canonical acceptance has a NULL receipt, so the exclusion still applies.* A canonical claim inserts
+      `publication_state = 'canonical'` with a NULL receipt; `'suppressed'` is set only when `p_mode = 'buffered'`.
+      A resumed claim must match the row's `publication_state` ("explicit publication transition required"), so
+      a buffered claim can never mark a canonical row. A canonical claim is refused while the org has any buffered
+      row or buffer admission. A NULL-receipt `'canonical'` row is therefore canonical acceptance, staged
+      (`records = []`, with a `FANOUT_QUEUE` message) or inline. SQL can't tell those two apart, so every such row
+      counts, pending or committed.
+    - `'suppressed'` (a buffered claim with nothing to write) stays `publication_state = 'buffered'`, since
+      publication requires `'staged'`. It never matches either test.
   - no user erase of a canonical batch of the org (an erase deletes the rows, so this part needs the erase ledgers);
   - the external evidence of 4.6 (b) for the period before any SQL record.
   That external evidence (deploy and config history, or object-store retention) isn't in this repo; its owner is
