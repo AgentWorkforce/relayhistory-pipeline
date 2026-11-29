@@ -1,6 +1,6 @@
 # Canonical fan-out proof for the org admission hold (gap B)
 
-Status: design checkpoint 2, records only (checkpoint 1 at 2f2bc343; HOLD 3c524842f901 answered in section 8; d5 notes 4bf6e1190b9c in section 9). Owner: sessions-authority-evidence (062320 author), accepted under T97.
+Status: design checkpoint 3, records only (checkpoint 1 at 2f2bc343, checkpoint 2 at dcf6d6f5; sections 8 and 9 corrected per d2089d286034 and 9971b586b436). Owner: sessions-authority-evidence (062320 author), accepted under T97.
 Branch `review/fanout-proof-design`. No migration slot is assigned; layered-sessions-pipeline assigns it after
 review. Nothing here is applied, granted or executed. The live install stays refused (`hold_fanout_unproven`).
 
@@ -210,118 +210,93 @@ S3 object's retention is infra's, and the proof never reads it.
 3. The owner of the historical evidence (4.6 b).
 4. The slot number, and whether the runtime change lands in the same review round as the slot.
 
-## 8. Checkpoint 2: external writers that outlive their authorization (HOLD 3c524842f901)
+## 8. Checkpoint 3: external writers that outlive their authorization (HOLD 3c524842f901; corrections d2089d286034, 9971b586b436)
 
 The lease of 4.2 isn't a fence on S3.
 
-**The failure.** Worker A passes C2 (lease L1), then pauses before its C3 PUT. L1 expires. Worker B renews (L2) and
-completes C4. The install sees the completion and commits. A then resumes, and its PUT, authorized before the
-install, lands while the org is held.
+**The failure.** Worker A passes C2 (lease L1), then pauses before or during its C3 PUT. L1 expires. Worker B renews
+(L2) and completes C4. The install sees the completion and commits. A's PUT, authorized before the install, then
+lands while the org is held. If an erase or a supersession happened between the two fences, that PUT can write
+erased content. A SQL check at C4 comes after the write.
 
-Two things make this worse than a duplicate:
+The same holds for concurrent duplicate deliveries and for any consumer authorized before a supersession or an
+erase. **No SQL-side protocol can fence a writer whose object-store authorization predates the fence.**
 
-- If an erase or a supersession happened between A's C2 and B's C2, B fenced sessions that A didn't. So A's late
-  PUT can write content that was erased.
-- A SQL check at C4 comes after the write, so it can't help.
+### 8.1 Option F (fence at the object store); the general solution, NOT for wave 1
 
-The same holds for duplicate deliveries running concurrently, and for any consumer authorized before a
-supersession or an erase.
+C2 mints the unit's write authorization (presigned PUTs, or short-lived scoped credentials, for exactly the unit's
+keys), expiring at `lease_until`. Expiry is checked when a request is RECEIVED, not when it completes. So a PUT
+admitted just before expiry can finish later: a large body, a slow client, or a multipart upload's later parts
+and `CompleteMultipartUpload`. F is sound only with all of these:
 
-**Conclusion.** No SQL-side protocol can fence a writer whose S3 authorization predates the fence: S3 never
-consults SQL. There are only two sound options.
+- **(F1) A store-enforced completion bound `D_max`:** the object store's documented maximum duration of one
+  accepted request, so an admitted PUT either completes or is cut off by the store within `D_max`.
+  - It must come from the store's documentation and configuration, not from worker behaviour.
+  - Without such a bound, an independent in-flight drain or fencing proof is required instead. One example: an
+    object-store-side write freeze on the unit prefix, with the store's own confirmation that no request is in
+    flight.
+- **(F2) No multipart for unit keys, and a pinned per-PUT maximum body size,** so one PUT is one request and
+  `D_max` is finite and documented. If multipart can't be excluded, `CompleteMultipartUpload` and every part need
+  the same bound, and the authorization must cover the complete call.
+- **(F3) The quiescence rule.** A lease, and the unit it authorized, is quiescent only after
+  `lease_until + skew + D_max`. Takeover by another holder happens only after the same point. The install proof
+  refuses while any lease of the org hasn't reached it, whatever its unit's state. The rule reads as: no lease
+  with `lease_until + skew + D_max` later than now.
+- **(F4) Nothing shortens the bound.** No row (`lease_released`, terminal or completion) makes a lease quiescent
+  earlier while its authorization, or a request it admitted, can still be live. Supersession and erase write their
+  terminal rows and then wait out the bound like everything else.
 
-### 8.1 Option F (fence at S3): authorization that expires at S3
+F needs infra and worker changes: workers must give up standing write credentials for canonical keys, use the
+presign or scoped-credential path, and get the bounded single-request PUT. Owner: infra plus the consumer owner,
+outside this repo. Until it's built and reviewed, F doesn't admit any org.
 
-C2 mints the unit's S3 write authorization: presigned PUT URLs, or short-lived scoped credentials, for exactly the
-unit's object keys, with an expiry enforced by the object store at request time, equal to `lease_until`. The
-worker holds no standing write credential for canonical keys.
+### 8.2 Option R (refuse unless no canonical fan-out can ever have existed); the wave-1 design
 
-Then:
+R admits an org only if no canonical external writer for it can exist, past, present, or during the transition.
+Completed or terminal units do NOT qualify an org under R: a completed unit proves its own revisions were stored,
+not that every writer it authorized has stopped. R requires all of:
 
-- A late PUT after `lease_until` is refused BY S3, whatever A's process does.
-- A takeover lease (B) can start only after `lease_until + skew`. Skew covers the object store's clock tolerance
-  and is a reviewed constant.
-- The install proof (4.5) treats a unit as quiescent only if it's completed or terminal AND no lease of it ends
-  later than `now - skew`.
+- **(R1) Zero ever since coverage began.** No obligation or unit was ever registered for the org, and no writer
+  capability (lease) was ever issued for it, since this slot's coverage start.
+  - Read under the key, after `_install`, from durable evidence that survives GC. Either units and leases are never
+    pruned while any org could still be admitted under R, or the slot keeps an insert-only per-org counter of
+    registrations and leases ever issued, which GC never decrements and the proof requires to be zero.
+- **(R2) Lifetime buffered acceptance through install.** Reviewed evidence that the org's acceptance was buffered
+  for its whole history, from first accept to the install. It consists of:
+  - zero `ingest_batches` rows with `publication_state = 'canonical'` for the org (pending or committed);
+  - no user erase of a canonical batch of the org (an erase deletes the rows, so this part needs the erase ledgers);
+  - the external evidence of 4.6 (b) for the period before any SQL record.
+  That external evidence (deploy and config history, or object-store retention) isn't in this repo; its owner is
+  unassigned.
+- **(R3) An enforced fence against introducing canonical staging during the transition.** In SQL, not by
+  convention:
+  - while the slot is applied, `ingest_commit_batch` refuses the staged shape (`records = []` with a non-empty
+    `sessions`) outright for an org under R;
+  - `ingest_fanout_register` and `ingest_fanout_fence` refuse for it;
+  - all three are admission-class, so they hold the key SHARED and serialize against the install.
+  An old-version producer then can't commit staged work (its batch stays pending, which refuses the install), and
+  an old-version consumer fails C2 before C3. A deploy version floor is recorded in the release.
+- **(R4) No pending batch** (already `_install`'s refusal).
 
-Supersession and erase do the same: they write the terminal row, and every authorization already issued for the
-affected units expires by its own `lease_until`. The install refuses until then.
-
-This needs runtime and infra changes: workers must give up bucket-wide write credentials for canonical keys, and
-the R2/S3 presign path must be in place. Owner: infra plus the consumer owner. It's out of this repo's scope as
-code. It would be the only way to admit an org with live canonical fan-out.
-
-### 8.2 Option R (refuse): no fan-out possible, proven structurally
-
-Without option F, the install is admitted only when the org can't have an outstanding canonical external writer.
-That needs both:
-
-- **(R1) No canonical staging can start.** All of these are required:
-  - `ingest_commit_batch` refuses a canonical commit with `records = []` and a non-empty `sessions` list (the staged
-    shape) unless the batch has a registered obligation. So an old-version producer can't commit unregistered
-    staged work; its batch stays pending, which refuses the install.
-  - `ingest_fanout_fence` requires a registered unit. Its signature changes, so an old-version consumer's call fails
-    before C3.
-  - A version floor in the producer and consumer deploys, recorded in the release, so no mixed-version producer
-    stages.
-- **(R2) No legacy queued work can still write.** Any message that passed C2 before the slot applied is an
-  unregistered external writer that SQL can't see. So coverage (a) of 4.6 becomes this: the org has no
-  `ingest_batches` row (pending, committed, or deleted by erase) whose claim ever passed C2 before the slot.
-
-  SQL can't show that for deleted rows, so in practice it's: no canonical batch for the org before coverage start,
-  plus no user erase of a canonical batch before it, plus the external retention evidence of 4.6 (b). Otherwise
-  refuse.
-
-  An abandoned or deleted batch's queued messages are only harmless once they can't pass C2. After the slot, they
-  fail C2 for lack of a unit. Before the slot, they're exactly the R2 risk.
+If any of R1 to R4 can't be shown, the install refuses `hold_fanout_unproven`.
 
 ### 8.3 Recommendation for wave 1
 
-Option R, and keep the install refused for any org that can't meet R2. Canonical staging runs only on the
-non-buffered path, and only for over-wide batches. So for an org whose acceptance has been buffered for its whole
-history, R2 can be met. That takes reviewed evidence, from outside this repo, that its acceptance was buffered,
-plus zero canonical `ingest_batches` rows.
+R only. Canonical staging runs only on the non-buffered path, and only for batches wider than `inlineMaxSessions`.
+So an org whose acceptance has been buffered for its whole history can meet R1 to R4, given R2's external
+evidence. F is a separate infra project. The slot number and the production install stay held.
 
-Option F is the general solution, and a separate infra project.
+## 9. d5-gate-owner notes on checkpoint 1 (4bf6e1190b9c), as corrected
 
-Until either is reviewed, `hold_fanout_unproven` stays the install's answer.
-
-## 9. d5-gate-owner notes on checkpoint 1 (4bf6e1190b9c)
-
-**D1, a stale lease writing S3 after an install.** This is the same failure as the HOLD in section 8, and it gets
-the same answer.
-
-- d5's (a), a check before each PUT, narrows the window but can't close it: the PUT itself is the delayed
-  operation.
-- d5's (b), waiting out the lease plus C3's maximum duration, is sound only if C3's duration is bounded by
-  something the worker can't exceed. That means expiry enforced by the object store (option F), with
-  `lease_until` as the authorization's expiry and the wait being `lease_until + skew`.
-- d5's (c) isn't acceptable for erased content.
-
-So D1 is closed only by option F; under option R it can't arise, because no unit exists.
-
-**D2, a terminal unit with a live lease never closing.** Predicate 2 of 4.5 changes to: no lease of the org whose
-`lease_until + skew` is later than now. That holds whether its unit is completed, terminal or open.
-
-- A lease on a terminal unit therefore stops blocking once its authorization has expired at the object store
-  (option F). After that, no write under it can land.
-- The refusal paths (C2 refusing a terminal unit; C4 refusing a stale or terminal lease) also write a
-  `lease_released` row in their own transaction. It's best-effort, so a released lease stops blocking at once, but
-  correctness rests on the expiry, not on the row.
-- `ingest_fanout_abandon` requires every lease of the unit to be expired or released, by the same rule. It can then
-  always run eventually, instead of requiring 'no open lease'.
-- Under option R there are no leases.
-
-**D3, registration across redispatch.** `ingest_fanout_redispatch` never calls `ingest_fanout_register`. It
-re-sends the incomplete units' recorded ranges `{key, from, to}` for the obligation as it already is. A crash during
-redispatch therefore can't create a second obligation or change the unit set. Duplicate sends are just duplicate
-deliveries, which the lease handles.
-
-**Section 7 addition: what defines a lease.** Wall-clock, `lease_until`, as the expiry of the S3 authorization
-minted at C2 and enforced by the object store (option F). A delivery receipt can't define it, because a redelivery
-isn't evidence that the earlier holder stopped. Until option F exists, no lease is admitted, and the install stays
-refused (option R).
-
-**Installer re-check.** `sessions-wave-tooling`'s review/0005-fanout-under-key @ 62cab8c9 re-evaluates
-`fanoutProof(org, q)` after `_install` on the transaction's own session, and rolls back on unproven. That matches
-4.5. There's still no production provider, so the install stays refused.
+- **D1:** the same failure as section 8. It's closed only by F with F1 to F4. A check before each PUT narrows it
+  and doesn't close it. Under R it can't arise, because R admits only orgs with no units or leases ever.
+- **D2:** a lease on a terminal unit stops blocking only at `lease_until + skew + D_max` (F3). A `lease_released`
+  row is diagnostic only and never shortens that (F4). `ingest_fanout_abandon` requires every lease of the unit to
+  have reached that point. Under R there are no leases.
+- **D3:** `ingest_fanout_redispatch` never calls `ingest_fanout_register`. It re-sends the incomplete units'
+  recorded ranges, so a crash during redispatch can't create a second obligation or change the unit set.
+- **What defines a lease:** wall-clock `lease_until`, as the expiry of the object-store authorization minted at
+  C2, plus `skew + D_max` for quiescence. A delivery receipt never defines one.
+- **Installer re-check:** `sessions-wave-tooling`'s review/0005-fanout-under-key @ 62cab8c9 re-evaluates
+  `fanoutProof(org, q)` after `_install` on the transaction's own session and rolls back on unproven, matching
+  4.5. There's still no production provider; the install stays refused.
