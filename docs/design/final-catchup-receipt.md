@@ -131,7 +131,17 @@ Each failure REFUSES:
 
 ### 2.1 The inventory digests (tool owner aff2b0f0c1de, adopted with two additions)
 
-All digests are sha256 over the UTF-8 bytes of canonical JSON (sorted keys, no whitespace). An empty set hashes `[]`.
+**Byte contract (cross-language reproducible; lander 038ef3fb5f93).** Every digest is the lowercase hex sha256 of the
+UTF-8 bytes of the value's canonical JSON per **RFC 8785 (JCS)**:
+- object keys are sorted by UTF-16 code units (all keys here are ASCII, so this is plain byte order);
+- there is no insignificant whitespace and NO trailing newline;
+- strings escape only `"`, `\` and the control characters below U+0020 (`\b \f \n \r \t`, otherwise `\u00xx` in
+  lowercase hex). `/` and non-ASCII characters are NOT escaped;
+- every value here is a string; numbers appear only as the counts, which are array lengths.
+
+An empty set hashes the two bytes `[]`. Arrays are sorted ascending by `stageKey`, compared as raw UTF-8 bytes
+(memcmp: a shorter key that is a prefix of a longer one sorts first). `stageKey` values are unique within an array. The
+counts `stages` and `unacknowledged` equal the arrays' lengths. The receipt itself uses the same JCS encoding (§1.1).
 
 - `completionSha256`: the sha256 of the org's accepted-stage completion object, exactly the bytes read. It binds the
   export the inventory came from.
