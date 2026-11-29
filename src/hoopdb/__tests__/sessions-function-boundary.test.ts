@@ -103,6 +103,7 @@ describe("unified sessions function-boundary generator", () => {
       "supabase/rollbacks/20261105062340_ingest_org_erasure_history.down.sql",
       "supabase/rollbacks/20261105062350_buffered_search_feed_page_keyset.down.sql",
       "supabase/rollbacks/20261105062530_ingest_publication_azure_provider.down.sql",
+      "supabase/rollbacks/20261105062550_operator_azure_namespace.down.sql",
     ]);
   });
 
@@ -575,16 +576,20 @@ describe("unified sessions function-boundary generator", () => {
     const granted = Object.entries(acl).filter(([, entries]) => entries.includes(`${CONSUMER_RUNTIME_FUNCTIONS_ROLE}:EXECUTE`)).map(([fn]) => fn);
     expect(granted.length).toBeGreaterThan(0);
     expect(granted.filter((fn) => !runtime.has(fn) && !consumer.has(fn))).toEqual([]);
-    // Each consumer-only writer is granted to the consumer (and nobody but the owner), never to the general runtime role.
+    // Consumer writers stay out of the shared runtime. The qualified invoker
+    // also has the explicit private service-role grant (operatorOnly mirror).
+    const qualifiedInvoker = "sessions.upsert_session_index_azure(jsonb,text)";
     for (const fn of CONSUMER_RUNTIME_FUNCTIONS) {
-      expect(acl[fn], fn).toEqual(["<owner>:EXECUTE", `${CONSUMER_RUNTIME_FUNCTIONS_ROLE}:EXECUTE`]);
+      expect(acl[fn], fn).toEqual(fn === qualifiedInvoker
+        ? ["<owner>:EXECUTE", "service_role:EXECUTE", `${CONSUMER_RUNTIME_FUNCTIONS_ROLE}:EXECUTE`]
+        : ["<owner>:EXECUTE", `${CONSUMER_RUNTIME_FUNCTIONS_ROLE}:EXECUTE`]);
       expect(runtime.has(fn), fn).toBe(false);
     }
     // The consumer role verifier allowlists exactly the same writers (both of its lists).
     const verify = readFileSync(join(root, "supabase/bootstrap/session_consumer_role_verify.sql"), "utf8");
-    const listed = [...verify.matchAll(/'(sessions\.(?:output_facts_[a-z_]+|search_reconcile_[a-z_]+_v1|staged_facts_[a-z_]+_v1|ingest_operator_runtime_upsert)\([^']*\))'/g)].map((m) => m[1]!);
+    const listed = [...verify.matchAll(/'(sessions\.(?:output_facts_[a-z_]+|search_reconcile_[a-z_]+_v1|staged_facts_[a-z_]+_v1|ingest_operator_runtime_upsert(?:_azure)?|upsert_session_index_azure)\([^']*\))'/g)].map((m) => m[1]!);
     expect([...new Set(listed)].sort()).toEqual([...CONSUMER_RUNTIME_FUNCTIONS].sort());
-    for (const fn of CONSUMER_RUNTIME_FUNCTIONS) expect(listed.filter((x) => x === fn).length, fn).toBe(2);
+    for (const fn of CONSUMER_RUNTIME_FUNCTIONS) expect(listed.filter((x) => x === fn).length, fn).toBe(fn === qualifiedInvoker ? 1 : 2);
   });
 
   test("043890 retired witness: replaces 043860's gate only (ACL/boundary/verifiers unchanged) and derives the exact 043860 rollback", async () => {

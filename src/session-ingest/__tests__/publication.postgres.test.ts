@@ -463,7 +463,7 @@ describe.skipIf(!url)("post-H scoped kernel proposal", () => {
   // (publication-portable.pglite.test.ts) does: 062320 and 062340 (which builds on it) are left out. Rebasing the
   // proposal onto 062320's bodies before it is proposed is the open tracking item in docs/release/062320-org-admission-hold.md ("Pending reconciliation").
   // 062530 (the Azure publication provider) replays 062320's publish body, so it is left out with 062320.
-  const PRE_HOLD = ["20261105062320_ingest_org_admission_fences.sql", "20261105062340_ingest_org_erasure_history.sql", "20261105062530_ingest_publication_azure_provider.sql"];
+  const PRE_HOLD = ["20261105062320_ingest_org_admission_fences.sql", "20261105062340_ingest_org_erasure_history.sql", "20261105062530_ingest_publication_azure_provider.sql", "20261105062550_operator_azure_namespace.sql"];
   async function setup() {
     const d = await fixture(true, undefined, false, PRE_HOLD);
     const login = "scope_" + crypto.randomUUID().replaceAll("-", "");

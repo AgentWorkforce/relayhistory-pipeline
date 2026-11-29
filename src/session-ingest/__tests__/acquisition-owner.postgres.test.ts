@@ -89,7 +89,7 @@ async function database(prefix:string,withAcquisition=true):Promise<Db>{
  // Single-sourced bootstrap chain: the grant migration FAILs closed without the bare consumer grantee.
  for(const f of SESSION_BOOTSTRAP_FILES)await pool.query(read(f));
  // 062340 replaces 062320's release and status, so it cannot apply without 062320 (which the baseline omits, below).
- const ON_ACQUISITION_DEPENDENTS=["20261105062340_ingest_org_erasure_history.sql"];
+ const ON_ACQUISITION_DEPENDENTS=["20261105062340_ingest_org_erasure_history.sql","20261105062550_operator_azure_namespace.sql"];
  for(const f of readdirSync(join(root,"supabase/migrations")).sort())if(withAcquisition||(f!==MIGRATION&&!ON_ACQUISITION.includes(f)&&!ON_ACQUISITION_DEPENDENTS.includes(f)))await pool.query(read("supabase/migrations/"+f));
  for(const f of readdirSync(join(root,"src/hoopdb/migrations")).sort())await pool.query(read("src/hoopdb/migrations/"+f));
  return d;
@@ -652,8 +652,12 @@ describe.skipIf(!url)("flag off, and flag on with unenrolled sources, are byte-i
    const pointers=[(await f.pointer({harness:"claude",session:"legacy-1"})).rows,(await f.pointer({harness:"claude",session:"legacy-1",revision:2})).rows,
     (await f.pointer({harness:"claude",session:"legacy-1",revision:1})).rows];
    const tables:Record<string,unknown>={ticket,pointers};
+   //062550 is held with062320 in the baseline. Its inactive nullable pointer
+   // column is schema only; prove it is NULL before comparing the old workload.
+   if((await f.pool.query("SELECT 1 FROM pg_attribute WHERE attrelid='sessions.session_index'::regclass AND attname='storage_namespace_sha256' AND NOT attisdropped")).rows.length)
+    expect((await f.pool.query("SELECT count(*)::int n FROM sessions.session_index WHERE storage_namespace_sha256 IS NOT NULL")).rows[0].n).toBe(0);
    for(const t of["ingest_batches","ingest_claim_attempts","ingest_session_ownership","ingest_record_revisions","ingest_publication_heads","session_index","ingest_stage_intents","ingest_buffer_outbox"])
-    tables[t]=(await f.pool.query(`SELECT coalesce(jsonb_agg(to_jsonb(x)-'acquisition'-'acquisition_epoch' ORDER BY (to_jsonb(x)-'acquisition'-'acquisition_epoch')::text),'[]') j FROM sessions.${t} x`)).rows[0].j;
+    tables[t]=(await f.pool.query(`SELECT coalesce(jsonb_agg(to_jsonb(x)-'acquisition'-'acquisition_epoch'-'storage_namespace_sha256' ORDER BY (to_jsonb(x)-'acquisition'-'acquisition_epoch'-'storage_namespace_sha256')::text),'[]') j FROM sessions.${t} x`)).rows[0].j;
    return normalize({calls:f.calls,tables});
   };
   // Drift alarm: a new migration built on 043850 is reviewed here before the baseline silently drops it.

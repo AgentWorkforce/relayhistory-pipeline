@@ -2723,7 +2723,16 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
       const open = src.indexOf(tag, start) + tag.length;
       return src.slice(open, src.indexOf(tag, open));
     };
-    // 20261105062530 (the Azure publication provider) is newest: 062350's down refuses (55000) while it is applied; its
+    //062550 is the newest slot. Its unused-only rollback must precede062530;
+    // this fixture has no qualified pointer/run and retains the prior begin/ACL.
+    const OAZ = "upstream:20261105062550_operator_azure_namespace.sql";
+    expect(await names()).toContain(OAZ);
+    expect((await failure(rollback("20261105062530_ingest_publication_azure_provider.down.sql")))?.code).toBe("55000");
+    await rollback("20261105062550_operator_azure_namespace.down.sql");
+    expect(await names()).not.toContain(OAZ);
+    expect(await procSrc("sessions.ingest_operator_runtime_begin(text,text,text,text,text,text,text,text,text,text)"))
+      .toEqual({ s: bodyOf("20261105062320_ingest_org_admission_fences.sql", "ingest_operator_runtime_begin", "$runtime_begin$"), d: true });
+    // 20261105062530 (the Azure publication provider) is now newest: 062350's down refuses (55000) while it is applied; its
     // lane-generated, checksum-pinned down restores 059000's exact ingest_publication_prepare and 062320's exact
     // ingest_publication_publish (both SECURITY DEFINER), removes its ledger row, and refuses on a rerun.
     const PAZ = "upstream:20261105062530_ingest_publication_azure_provider.sql";

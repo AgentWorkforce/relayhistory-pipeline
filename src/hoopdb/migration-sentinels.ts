@@ -721,6 +721,10 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     evidence: "replacement: ingest_publication_prepare and ingest_publication_publish admit storage provider 'azure' (s3/gcs/azure; NULL and others refused)",
     sql: "SELECT (SELECT count(*) FROM pg_proc WHERE oid IN (to_regprocedure('sessions.ingest_publication_prepare(jsonb)'),to_regprocedure('sessions.ingest_publication_publish(jsonb)')) AND prosecdef AND prosrc LIKE '%NOT IN(''s3'',''gcs'',''azure'')%')=2 AS applied",
   },
+  "upstream:20261105062550_operator_azure_namespace.sql": {
+    evidence: "nullable namespace columns, distinct qualified Azure begin, and the enabled locator-retention trigger",
+    sql: "SELECT (SELECT count(*) FROM pg_attribute WHERE attrelid IN(to_regclass('sessions.session_index'),to_regclass('sessions.session_erasure_runs')) AND attname='storage_namespace_sha256' AND atttypid='text'::regtype AND NOT attnotnull AND NOT atthasdef AND NOT attisdropped)=2 AND to_regprocedure('sessions.ingest_operator_runtime_begin_azure(text,text,text,text,text,text,text,text,text,text,text)') IS NOT NULL AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('sessions.session_index') AND tgname='session_index_namespace_changed' AND tgenabled='O' AND NOT tgisinternal) AS applied",
+  },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",
     sql: "SELECT to_regprocedure('sessions.coordination_advisor_write_facts_v1(text,text,timestamptz,timestamptz,text,integer)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisories_recent_v1(text,text,timestamptz)') IS NOT NULL AS applied",
