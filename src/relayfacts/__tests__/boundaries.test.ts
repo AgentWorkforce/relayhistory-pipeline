@@ -1833,6 +1833,10 @@ describe("pull request linking", () => {
     const snap = (source: string, ...refs: unknown[]) => ({ source, sessionId: "a", evidence: { references: refs } }) as unknown as SessionAnalysisSnapshot;
     const PRE = "The following is the Codex agent history whose request action you are assessing.";
     expect(isApprovalAssessor(snap("codex", human("2026-11-02T00:00:00Z", PRE)))).toBe(true);
+    expect(isApprovalAssessor(snap("codex", human("2026-11-02T00:00:00Z", "The following is the Codex agent history format I want you to document.")))).toBe(false);
+    expect(isApprovalAssessor(snap("codex", human("2026-11-02T00:00:00Z", "The following is the Codex agent history whose request action you are assessing format documentation.")))).toBe(false);
+    expect(isApprovalAssessor(snap("codex", human("2026-11-02T00:00:00Z", "  The following is the Codex agent history added since your last approval assessment:\n<agent_history>...</agent_history>")))).toBe(true);
+    expect(isApprovalAssessor(snap("codex", human("2026-11-02T00:00:00Z", "The following is the Codex agent history whose request action you are assessing:\n<agent_history>...</agent_history>")))).toBe(true);
     // The first human message by time decides; another harness, or the words later in a session, never do.
     expect(isApprovalAssessor(snap("codex", human("2026-11-02T01:00:00Z", PRE), human("2026-11-02T00:00:00Z", "fix the lease bug")))).toBe(false);
     expect(isApprovalAssessor(snap("claude", human("2026-11-02T00:00:00Z", PRE)))).toBe(false);

@@ -229,7 +229,7 @@ function evidenceArtifacts(ctx: Ctx, snapshot: SessionAnalysisSnapshot) {
  * action awaits approval ("The following is the Codex agent history whose request action ..." and, on a later round,
  * "... added since your last approval assessment"). Read only from the session's first human message, by time.
  */
-const APPROVAL_ASSESSOR = /^The following is the Codex agent history\b/u;
+const APPROVAL_ASSESSOR = /^The following is the Codex agent history (?:whose request action you are assessing|added since your last approval assessment)(?:[.:\r\n]|$)/u;
 export function isApprovalAssessor(snapshot: SessionAnalysisSnapshot): boolean {
   if (snapshot.source !== "codex") return false;
   const human = (snapshot.evidence?.references ?? []).filter((r) => r.kind === "human-message");

@@ -60,6 +60,18 @@ const ctx = { repo: "https://github.com/acme/widgets.git" };
 const factsA = extractSessionFacts(A, ctx), factsB = extractSessionFacts(B, ctx), factsC = extractSessionFacts(C, ctx);
 
 describe("extractSessionFacts", () => {
+  test("an ordinary Codex request about the history format still founds a feature and retains its work", () => {
+    const text = "The following is the Codex agent history format I want you to document.";
+    const snapshot = snap("format-docs", [human("h1", "2026-11-10T10:00:00Z", text)], {
+      outcomes: [outcome("o1", claim(text, ["h1"]))],
+    }, [], "codex");
+    const extracted = extractSessionFacts(snapshot, ctx);
+    expect(extracted.role).toBeUndefined();
+    const features = buildFeatures([extracted], { asOf: "2026-11-21T00:00:00Z" });
+    expect(features).toHaveLength(1);
+    expect(features[0]!.sessions).toMatchObject([{ sessionId: "format-docs", role: "founding" }]);
+    expect(features[0]!.asked.map((a) => a.text)).toEqual([text]);
+  });
   test("asked items carry verbatim quotes from human messages only", () => {
     expect(factsA.asked).toHaveLength(1);
     const q = factsA.asked[0]!.quotes;
@@ -111,7 +123,7 @@ describe("linkSessions", () => {
 
 const forge = (over: Partial<ForgeFacts> = {}): ForgeFacts => ({
   prs: [{ ref: "https://github.com/acme/widgets/pull/42", state: "merged", at: "2026-11-10T11:05:00Z", mergedAt: "2026-11-11T00:00:00Z" }],
-  commits: [{ sha: "1a2b3c4d5e", at: "2026-11-11T00:00:00Z", onDefaultBranch: true }],
+  commits: [{ sha: "1a2b3c4d5e".padEnd(40, "0"), at: "2026-11-11T00:00:00Z", onDefaultBranch: true }],
   flags: [], ...over,
 });
 
@@ -131,7 +143,7 @@ describe("deriveState", () => {
     expect(r).toMatchObject({ state: "shipped_off", basis: "forge" });
   });
   test("a revert after the merge is regressed", () => {
-    const r = deriveState([factsA, factsB], forge({ commits: [{ sha: "1a2b3c4d5e", at: "2026-11-11T00:00:00Z", onDefaultBranch: true, revertedBy: "deadbeef00", revertedAt: "2026-11-12T00:00:00Z" }] }), "2026-11-13T00:00:00Z");
+    const r = deriveState([factsA, factsB], forge({ commits: [{ sha: "1a2b3c4d5e".padEnd(40, "0"), at: "2026-11-11T00:00:00Z", onDefaultBranch: true, revertedBy: "deadbeef00".padEnd(40, "0"), revertedAt: "2026-11-12T00:00:00Z" }] }), "2026-11-13T00:00:00Z");
     expect(r.state).toBe("regressed");
   });
   test("no forge evidence: never claims a merge", () => {

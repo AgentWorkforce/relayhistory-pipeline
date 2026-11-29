@@ -115,9 +115,15 @@ must cite evidence ids that the scorer checks.
    - A commit already on the default branch when the session started is its base, not its work, and
      never links. A commit a session only mentions, such as a reviewer's "review <sha>", resolves to the
      forge branch that holds it, when at most two branches do.
+     Commit links retain the full hash. An abbreviation of at least seven characters grants attribution
+     only when it resolves to one full hash across the repository's forge facts (branches, PRs and commit
+     history together). An unresolved or ambiguous abbreviation never links sessions or grants branch,
+     PR or default-branch credit.
    - Review rounds of one branch (`-r2`, `-v3`) share a key. A branch name cut off mid-word never links.
-   - A Codex approval assessor (a session whose first human message, by time, opens "The following is the
-     Codex agent history", the harness handing it another session's pending action) reviews work and
+   - A Codex approval assessor (a session whose first human message, by time, opens with the harness's
+     specific "The following is the Codex agent history whose request action you are assessing" or
+     "The following is the Codex agent history added since your last approval assessment" request)
+     reviews work and
      never does it. It joins a feature through its keys but never founds one, a group of assessors alone
      is no feature, and its own asks, claims, gaps and outcomes are left out. On the second `cloud`
      corpus, 864 of 1,824 sessions were assessors, and 72 features were made of nothing else.

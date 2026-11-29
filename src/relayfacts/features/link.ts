@@ -15,6 +15,7 @@
  */
 import type { FeatureLink, SessionFacts, SessionKey } from "./types.ts";
 import { sessionKeyString, textCompare } from "./types.ts";
+import { isFullCommit } from "./commits.ts";
 
 export interface LinkParams {
   /** Link on file overlap at all. */
@@ -116,10 +117,10 @@ export function linkSessions(facts: readonly SessionFacts[], params: LinkParams 
   index("task", (f) => f.keys.taskRefs);
   index("pr", (f) => (f.keys.prs.length <= params.maxSessionPrs ? f.keys.prs : []));
   index("branch", (f) => (f.keys.repo && f.keys.branches.length <= params.maxSessionBranches ? scoped(f, branchKeys(f)) : []));
-  // Commit ids are written at different lengths (push output, briefs, logs): link on the 7-character prefix.
+  // Only full identities link. buildFeatures resolves abbreviations against the repository's forge first.
   index("commit", (f) => {
-    const short = [...new Set(f.keys.commits.map((c) => c.slice(0, 7)))];
-    return short.length <= params.maxSessionCommits ? short : [];
+    const commits = [...new Set(f.keys.commits)];
+    return commits.length <= params.maxSessionCommits ? commits.filter(isFullCommit) : [];
   });
   // A session's own id is its family key as a parent; its parents' ids are its family keys as a child.
   index("family", (f) => [f.sessionId, ...f.keys.parents].map((p) => `${f.source}\u0001${p}`));

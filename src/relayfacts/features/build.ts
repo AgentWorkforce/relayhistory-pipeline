@@ -8,6 +8,7 @@
  * from the analyses alone ("analysis" basis), which never claims a merge it cannot see.
  */
 import { stableId } from "./extract.ts";
+import { commitResolver } from "./commits.ts";
 import { DEFAULT_LINK_PARAMS, linkSessions, type LinkParams } from "./link.ts";
 import type { EvidencePointer, FeatureRecord, FeatureState, ForgeFacts, SessionFacts } from "./types.ts";
 import { EMPTY_FORGE, requireCut, sessionKeyString, textCompare, utcForge } from "./types.ts";
@@ -108,7 +109,8 @@ function revertsOf(c: ForgeCommit): Transition[] {
 export function deriveState(sessions: readonly SessionFacts[], forgeIn: ForgeFacts, asOfIn: string, unknownFlagDefault: "on" | "off" = "off"): StateResult {
   const forge = utcForge(forgeIn), asOf = requireCut(asOfIn, "asOf");
   const built = sessions.flatMap((s) => s.built);
-  const shas = new Set(built.filter((b) => b.kind === "commit").map((b) => b.ref!));
+  const resolve = commitResolver(forge);
+  const shas = new Set(built.filter((b) => b.kind === "commit").map((b) => resolve(b.ref!)).filter((sha): sha is string => sha !== null));
   const prUrls = new Set(built.filter((b) => b.kind === "pr").map((b) => b.ref!));
   // A feature's flags: named anywhere in its own text (asks, claims, gaps, decisions, constraints).
   const FLAG = /\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_ENABLED\b/gu;
@@ -132,7 +134,7 @@ export function deriveState(sessions: readonly SessionFacts[], forgeIn: ForgeFac
 
   // Every forge fact counts only with a time strictly before the cut: a commit the mirror holds from later never
   // makes a feature a forge decision, even off the default branch.
-  const commits = forge.commits.filter((c) => c.at < asOf && (shas.has(c.sha) || [...shas].some((s) => c.sha.startsWith(s) || s.startsWith(c.sha))));
+  const commits = forge.commits.filter((c) => c.at < asOf && shas.has(c.sha));
   const branchNames = new Set(sessions.flatMap((s) => s.keys.branches));
   // A branch counts only for work near or after the feature's first session: a branch cut from main and pushed
   // with no commits of its own is an ancestor of main at an older tip, which is not this feature landing. The
@@ -150,13 +152,12 @@ export function deriveState(sessions: readonly SessionFacts[], forgeIn: ForgeFac
   // earlier than the lead before the first and no later than the lead after the last working session's end (a head
   // branch is deleted on merge, so the live branches above rarely hold it, and a name reused by older or later
   // work is not this feature); or one merged before the cut holding a
-  // commit a session made or pushed (prefix of at least 7 characters). A PR's commit list is fixed when it merges, so
+  // commit a session made or pushed (a full hash or a uniquely resolved abbreviation). A PR's commit list is fixed when it merges, so
   // only a merge known before the cut says it held the commit then. Mentioned PRs alone never count.
-  const ownShas = [...shas].filter((s) => s.length >= 7);
   const defaultBranch = forge.defaultBranch ?? "main";
   const prs = forge.prs.filter((p) => p.at < asOf && (prUrls.has(p.ref.toLowerCase())
     || (p.headSameRepo === true && !!p.branch && branchNames.has(p.branch) && p.at >= lead && p.at <= trail)
-    || (p.state === "merged" && !!p.mergedAt && p.mergedAt < asOf && (p.commits ?? []).some((c) => ownShas.some((s) => c.startsWith(s))))));
+    || (p.state === "merged" && !!p.mergedAt && p.mergedAt < asOf && (p.commits ?? []).some((c) => shas.has(c)))));
   // A merged PR landed when its merge commit reached the default branch (`landedAt`; null: not yet), which for a
   // PR into a trunk or release branch is the later merge that brought it in. With no `landedAt`, a PR into another
   // base has no known landing (its trunk merge is not a shipment); one into the default branch, or from a forge
@@ -231,9 +232,13 @@ export function deriveState(sessions: readonly SessionFacts[], forgeIn: ForgeFac
  */
 export function withoutBaseCommits(f: SessionFacts, forgeIn: ForgeFacts): SessionFacts {
   const forge = utcForge(forgeIn);
-  const builtShas = new Set(f.built.filter((b) => b.kind === "commit").map((b) => b.ref!));
+  const resolve = commitResolver(forge);
+  const builtShas = new Set(f.built.filter((b) => b.kind === "commit").map((b) => resolve(b.ref!)));
   // On the default branch by the session's start: the time it became reachable from it (defaultAt), not its commit time.
-  const base = (sha: string) => !builtShas.has(sha) && forge.commits.some((c) => c.onDefaultBranch && (c.defaultAt ?? c.at) < f.startedAt && (c.sha.startsWith(sha) || sha.startsWith(c.sha)));
+  const base = (sha: string) => {
+    const full = resolve(sha);
+    return full !== null && !builtShas.has(full) && forge.commits.some((c) => c.sha === full && c.onDefaultBranch && (c.defaultAt ?? c.at) < f.startedAt);
+  };
   const commits = f.keys.commits.filter((sha) => !base(sha));
   return commits.length === f.keys.commits.length ? f : { ...f, keys: { ...f.keys, commits } };
 }
@@ -251,10 +256,12 @@ export function withCommitBranches(f: SessionFacts, forgeIn: ForgeFacts, asOfIn:
   const forge = utcForge(forgeIn), asOf = requireCut(asOfIn, "asOf");
   if (!f.keys.commits.length || !forge.branches?.length) return f;
   const known = forge.branches.filter((b) => b.tipAt < asOf);
+  const resolve = commitResolver(forge);
   const added = new Set<string>();
   for (const sha of f.keys.commits) {
-    if (sha.length < 7) continue;
-    const holders = known.filter((b) => (b.commits ?? []).some((c) => c.startsWith(sha) || sha.startsWith(c)));
+    const full = resolve(sha);
+    if (full === null) continue;
+    const holders = known.filter((b) => (b.commits ?? []).includes(full));
     if (holders.length && holders.length <= MAX_COMMIT_BRANCHES) for (const b of holders) added.add(b.name);
   }
   const branches = [...new Set([...f.keys.branches, ...added])].sort(textCompare);
@@ -266,7 +273,10 @@ export function buildFeatures(all: readonly SessionFacts[], options: BuildOption
   const forge = utcForge(options.forge ?? EMPTY_FORGE);
   options = { ...options, asOf: requireCut(options.asOf, "asOf") };
   const facts = all.map((f) => factsAsOf(f, options.asOf)).filter((f): f is SessionFacts => f !== null).map((f) => withoutBaseCommits(f, forge)).map((f) => withCommitBranches(f, forge, options.asOf));
-  const { groups: linked, links } = linkSessions(facts, options.link ?? DEFAULT_LINK_PARAMS);
+  const resolve = commitResolver(forge);
+  // Keep unresolved keys for the coordinator cap; linkSessions never links on them.
+  const forLinking = facts.map((f) => ({ ...f, keys: { ...f.keys, commits: [...new Set(f.keys.commits.map((sha) => resolve(sha) ?? sha))] } }));
+  const { groups: linked, links } = linkSessions(forLinking, options.link ?? DEFAULT_LINK_PARAMS);
   // A feature is founded by work: a group of approval assessors alone is review with no work it can name, and in
   // a mixed group the earliest working session founds it (the assessors stay as contributing sessions).
   const works = (s: SessionFacts) => s.role !== "approval_assessor";
