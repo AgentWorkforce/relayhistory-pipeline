@@ -2,7 +2,8 @@
  * The hold installer's PRODUCTION entry (scripts/backlog-hold.ts main: argument parsing, the wave scope check, stdin,
  * the owner session pool, pgHoldSession's own BEGIN READ COMMITTED / SET LOCAL / COMMIT, holdRun with the CLI's
  * HOLD_FANOUT_PROOF = design R) against real PostgreSQL (SESSION_INGEST_TEST_PG_URL; run.ts gives disposable 15/16/17)
- * on the OWNER login migrateAsOwner provisions. Only the client config is a test seam (no TLS to a local container).
+ * on the OWNER login migrateAsOwner provisions. The client config uses local PostgreSQL without TLS, and the
+ * accepted-stage preflight uses a fresh in-memory object store instead of S3.
  *   1 R's proposal SQL absent (production today): the dry reports unproven; the install refuses (42883, fail closed)
  *     and writes no hold
  *   2 R's SQL present, no custodian accepted: the install refuses hold_fanout_unproven, under the key, no hold
@@ -16,6 +17,7 @@ import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import pg from "pg";
 import { readFileSync } from "node:fs";
 import { fixturePgUrl, migrateAsOwner, scratchDatabase, type ScratchDatabase } from "./hold-harness/pg.ts";
+import { VersionedMemoryStore } from "./versioned-store.ts";
 import { evidenceHash } from "../authority-evidence.ts";
 import { epochHash } from "../erasure-window.ts";
 import { main } from "../../../scripts/backlog-hold.ts";
@@ -40,12 +42,14 @@ async function database(): Promise<{ db: ScratchDatabase; o: pg.Client }> {
   cleanups.push(() => o.end());
   return { db, o };
 }
-/** The CLI's own main, on the owner login (no TLS to the local container: the only seam). */
+const storeArgs = ["--bucket", "synthetic-bucket", "--region", "us-east-1"];
+/** The CLI's own main, using the owner login and an isolated object store. */
 const cli = (db: ScratchDatabase, argv: string[], stdin: Record<string, unknown>) =>
   main(argv, { stdin: () => JSON.stringify({ dbUrl: db.ownerUrl, ...stdin }), enabledOrgHashes: LISTS,
+    store: new VersionedMemoryStore(),
     ownerConfig: (u) => ({ connectionString: u, options: "-c idle_in_transaction_session_timeout=60000" }) });
-const dry = (db: ScratchDatabase) => cli(db, ["dry", "--sha", SHA, "--org", ORG], {});
-const install = (db: ScratchDatabase) => cli(db, ["install", "--sha", SHA, "--dry-run", DRY, "--org", ORG, "--wave-org", H(ORG)],
+const dry = (db: ScratchDatabase) => cli(db, ["dry", ...storeArgs, "--sha", SHA, "--org", ORG], {});
+const install = (db: ScratchDatabase) => cli(db, ["install", ...storeArgs, "--sha", SHA, "--dry-run", DRY, "--org", ORG, "--wave-org", H(ORG)],
   { approved: [{ orgHash: H(ORG), epochHash: null }] });
 const status = async (o: pg.Client) => (await o.query("SELECT sessions.ingest_org_admission_hold_status($1) s", [ORG])).rows[0].s;
 
