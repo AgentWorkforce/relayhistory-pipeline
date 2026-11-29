@@ -67,6 +67,7 @@ DECLARE r pg_roles%ROWTYPE; m record;v record;v_mode text:=coalesce(current_sett
  'sessions.ingest_publication_gc_finish(jsonb)',
  'sessions.ingest_publication_heartbeat(jsonb)',
  'sessions.ingest_publication_prepare(jsonb)',
+ 'sessions.ingest_publication_prepare_azure(jsonb,text)',
  'sessions.ingest_publication_publish(jsonb)',
  'sessions.ingest_publication_register_objects(jsonb)',
  'sessions.ingest_release_slot(jsonb)',

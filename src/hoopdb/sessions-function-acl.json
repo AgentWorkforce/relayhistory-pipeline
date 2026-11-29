@@ -1099,9 +1099,19 @@
     "sessions.ingest_publication_locked(uuid,uuid,text)": [
       "<owner>:EXECUTE"
     ],
+    "sessions.ingest_publication_namespace_move(jsonb,text,text,text,text)": [
+      "<owner>:EXECUTE"
+    ],
     "sessions.ingest_publication_prepare(jsonb)": [
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.ingest_publication_prepare_azure(jsonb,text)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.ingest_publication_prepare_images(jsonb,text)": [
+      "<owner>:EXECUTE"
     ],
     "sessions.ingest_publication_publish(jsonb)": [
       "<owner>:EXECUTE",

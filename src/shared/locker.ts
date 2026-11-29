@@ -22,6 +22,8 @@ import { createAzureBlobStore } from "../../packages/object-store/src/azure.ts";
 import { createFsStore } from "../../packages/object-store/src/fs.ts";
 import { optional, required } from "./env.ts";
 import { assertLockerSelection, gcsTokenUri, lockerProvider, trustedGcsTokenUri } from "./locker-selection.ts";
+import { azureStorageNamespace, type AzureStorageNamespace } from "./storage-namespace.ts";
+import { destinationPolicy } from "./destination-url.ts";
 
 export type CredentialSource = "static" | "pod-identity";
 
@@ -165,6 +167,25 @@ export function buildLockerStore(env: NodeJS.ProcessEnv = process.env, options: 
   };
 }
 
+/**
+ * The configured Azure Locker's physical namespace capability (storage-namespace.ts), or undefined for every
+ * other provider. Built from the same settings buildLockerStore uses (LOCKER_AZURE_ACCOUNT, LOCKER_BUCKET,
+ * LOCKER_ENDPOINT) plus the writer key root PIPELINE_KEY_PREFIX, which is REQUIRED on azure: a guessed root
+ * would name another namespace. Never reads the account key; never derived from a pointer row, manifest or
+ * notification. The indexer stamps pointers with it and the read API refuses any pointer that does not carry it.
+ */
+export function lockerStorageNamespace(env: NodeJS.ProcessEnv = process.env): AzureStorageNamespace | undefined {
+  if (lockerProvider(env) !== "azure") return undefined;
+  assertLockerSelection(env);
+  const keyRoot = (env.PIPELINE_KEY_PREFIX ?? "").replace(/^\/+|\/+$/g, "");
+  if (!keyRoot) throw Object.assign(new Error("96bulls: LOCKER_PROVIDER=azure needs PIPELINE_KEY_PREFIX (the writer key root)"), { code: "storage_namespace_invalid" });
+  return azureStorageNamespace({
+    account: env.LOCKER_AZURE_ACCOUNT!.trim(),
+    container: env.LOCKER_BUCKET!,
+    ...(env.LOCKER_ENDPOINT ? { endpoint: env.LOCKER_ENDPOINT } : {}),
+  }, keyRoot, destinationPolicy(env));
+}
+
 let cached: RawStore | undefined;
 
 /** The one Locker store for this process. */
@@ -174,9 +195,14 @@ export function lockerStore(): RawStore {
   return cached;
 }
 
-export function lockerManifestReader(): ManifestReader {
+/** A Locker manifest reader; on azure it carries the configured namespace capability (lockerStorageNamespace). */
+export type LockerManifestReader = ManifestReader & { readonly storageNamespace?: AzureStorageNamespace };
+
+export function lockerManifestReader(): LockerManifestReader {
   const raw = lockerStore();
-  return objectStoreManifestReader(raw.store, { provider: raw.provider, bucket: raw.bucket });
+  const reader = objectStoreManifestReader(raw.store, { provider: raw.provider, bucket: raw.bucket });
+  const storageNamespace = raw.provider === "azure" ? lockerStorageNamespace() : undefined;
+  return storageNamespace ? Object.assign(reader, { storageNamespace }) : reader;
 }
 
 /**

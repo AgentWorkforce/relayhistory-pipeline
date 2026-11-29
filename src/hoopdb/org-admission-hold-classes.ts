@@ -89,6 +89,7 @@ export const ORG_ADMISSION_HOLD_CLASSES: Readonly<Record<string, HoldClassificat
   "sessions.ingest_publication_gc_finish(jsonb)": U("publication GC only"),
   "sessions.ingest_publication_heartbeat(jsonb)": U("stage lease only"),
   "sessions.ingest_publication_prepare(jsonb)": U("publication images and attempts only"),
+  "sessions.ingest_publication_prepare_azure(jsonb,text)": U("publication images and attempts only (Azure, namespace-bound)"),
   "sessions.ingest_publication_publish(jsonb)": P("first revision rows of accepted buffered content"),
   "sessions.ingest_publication_register_objects(jsonb)": U("publication objects only"),
   "sessions.ingest_release_slot(jsonb)": U("tenant concurrency slot only"),

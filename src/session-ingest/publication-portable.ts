@@ -52,6 +52,7 @@ import{createS3Eraser,type PreservedVersionEraser}from'../migration/neon-s3-eras
 import{SemanticPostgresExecutor}from'../search-features/semantic-copy-postgres.ts';
 import{postgresConnectionString,postgresTlsOptions}from'../shared/postgres-tls.ts';
 import{assertDestinationUrl,destinationPolicy}from'../shared/destination-url.ts';
+import{azureStorageNamespace}from'../shared/storage-namespace.ts';
 import{publicationEnabled,scopedPublicationStore,publicationGenerationKey,publicationRuntimeConfig,type PublicationRuntimeConfig}from'./publication-runtime.ts';
 import{publicationTargetKind}from'./publication-target.ts';
 import{ingestLoginIdentity}from'./ingest-login.ts';
@@ -75,6 +76,8 @@ export interface PortablePublicationConfig{
  /** The install's Locker provider, from the same selection the read API uses (LOCKER_PROVIDER, default s3).
   * Stamped on pointer rows and landed messages so canonical reads accept them. */
  provider:LockerProvider;
+ /** provider azure: the target's physical namespace (storage-namespace.ts), from the same validated settings. */
+ storageNamespaceSha256?:string;
  sse:'AES256'|undefined;budgetMs:number;candidateLimit:number;gcLimit:number;
  /** Where each secret is read from at run time; never the value. */
  sources:{accessKeyId?:SecretSource;secretAccessKey?:SecretSource;databaseUrl:SecretSource};
@@ -122,7 +125,7 @@ export function portablePublicationConfig(env:NodeJS.ProcessEnv):PortablePublica
  const sources={...(accessKeyId?{accessKeyId}:{}),...(secretAccessKey?{secretAccessKey}:{}),databaseUrl:source(env,'INGEST_PUBLISH_DATABASE_URL')};
  const budgetMs=Number(env.INGEST_PUBLISH_BUDGET_MS??'1200000'),candidateLimit=Number(env.INGEST_PUBLISH_BATCH_LIMIT??'1'),gcLimit=Number(env.INGEST_PUBLICATION_GC_LIMIT??'20');
  if(!Number.isSafeInteger(budgetMs)||budgetMs<5000||budgetMs>3600000||!Number.isInteger(candidateLimit)||candidateLimit<1||candidateLimit>20||!Number.isInteger(gcLimit)||gcLimit<1||gcLimit>100)no('budget_invalid');
- return{kind:'portable',bucket,region,endpoint,keyRoot:'96bulls',generation,dbMode:mode as PortableDbMode,provider,sse,budgetMs,candidateLimit,gcLimit,sources,...(azure?{azure}:{})};
+ return{kind:'portable',bucket,region,endpoint,keyRoot:'96bulls',generation,dbMode:mode as PortableDbMode,provider,sse,budgetMs,candidateLimit,gcLimit,sources,...(azure?{azure,storageNamespaceSha256:azureStorageNamespace(azure,'96bulls',destinationPolicy(env)).storageNamespaceSha256}:{})};
 }
 /** The selected target's validated config (startup checks such as the session-publication
  * service's budget read): hosted is publicationRuntimeConfig exactly, unchanged. */
@@ -202,7 +205,8 @@ export async function runPortablePublicationRuntime(env:NodeJS.ProcessEnv,mode:'
   if(await ingestLoginIdentity(q=>read.queryBounded<Record<string,unknown>>(q,[],context())))no('database_role');
   // dbMode is one of DB_MODES (a fixed allowlist), never free text.
   await read.queryBounded(`SET LOCAL hoopdb.db_mode='${config.dbMode}';`+Object.values(assets.verifiers).join('\n'),[],context());
-  const target:PublicationTarget={bucket:config.bucket,region:config.region,keyRoot:config.keyRoot,generation:config.generation,provider:config.provider};
+  const target:PublicationTarget={bucket:config.bucket,region:config.region,keyRoot:config.keyRoot,generation:config.generation,provider:config.provider,
+   ...(config.storageNamespaceSha256?{storageNamespaceSha256:config.storageNamespaceSha256}:{})};
   const raw=portablePublicationStore(config,secrets,fetcher,overrides);
   if(mode==='publish')return await canonicalPublicationTick({target,rpc:publicationRpc(sql,target),store:()=>raw,...routedRawChunkSealerDeps()},{enabled:true,signal,maxJobMs:config.budgetMs,candidateLimit:config.candidateLimit});
   const eraser=config.provider==='azure'
