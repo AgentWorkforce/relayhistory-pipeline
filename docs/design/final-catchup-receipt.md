@@ -144,9 +144,9 @@ An empty set hashes the two bytes `[]`. Arrays are sorted ascending by `stageKey
 counts `stages` and `unacknowledged` equal the arrays' lengths. The receipt itself uses the same JCS encoding (§1.1).
 
 - `completionSha256`: the sha256 of the org's accepted-stage completion object, exactly the bytes read. It is
-  PRESENCE evidence only. The object is create-only and written once, while sidecars are replaced by CAS on a re-run
-  (accepted-stage-export.ts:57-62), so it does NOT identify the export generation. Currency is established by §2.2's
-  verify run instead (M3, option c, strengthened).
+  PRESENCE evidence only, and does NOT identify the sidecar set: the completion and revocation bytes can be REPLACED
+  (accepted-stage-export.ts putCompletion, :893-895; corrected per lander 2d6c50d27c09), and sidecars are replaced by
+  CAS on a re-run (:57-58). Currency is established by §2.2's lease-bound verifier instead (M3).
 - `stagesSha256`: over the ARRAY of acknowledged stages, sorted ascending by `stageKey`. `stages` is that array's
   length. Each entry is
   `{ stageKey, sidecarSha256, objectSha256, disposition, markerSha256 }`, where:
@@ -198,10 +198,26 @@ later run is not a disposition. For `drained`, `settled` and `pre_reset`, REFUSE
 - **`superseded`.** Excluded from `stages` and listed in `superseded` (§2.1).
 - Every other terminal or non-terminal state REFUSES.
 
-**M3, currency.** Under the lease, after `sealed_at`, the tool runs the accepted-stage export in VERIFY mode: it
-re-derives every stage's verdict from SQL and writes nothing. REFUSE when either of these holds:
-- any sidecar differs from the verdict the verify run derives;
-- the verify run lists any stage that has no sidecar.
+**M3, currency, by a NEW lease-bound read-only verifier (PROPOSED; lander 2d6c50d27c09).**
+
+The existing `--dry-run` cannot serve:
+- it refuses a live drain lease, including the marker tool's own (accepted-stage-export.ts:602-605);
+- it reports differences only as `would_write` counts (:795-798).
+
+So a clean dry run proves nothing under the held lease. The proposed verifier (`verifyAcceptedStages`, mine with
+sessions-wave-tooling) must:
+- run under the tool's HELD exclusive drain lease. It is given that lease and its token, and checks that the lease is
+  alive and that the token is the registered current one (`cutover_drain_leases`). It never takes, releases or
+  re-acquires a lease;
+- re-derive every stage's verdict from SQL in ONE READ COMMITTED snapshot taken after `sealed_at`, and write nothing;
+- compare, for every stage SQL lists for the org, the derived verdict with the exact sidecar bytes. It also checks
+  every sidecar on storage against SQL's list.
+
+It fails CLOSED. REFUSE on:
+- incomplete coverage: a stage SQL lists that has no sidecar, or a sidecar SQL does not list;
+- any byte or verdict mismatch;
+- any `would_write`-class difference;
+- the lease not being alive or not current at the start or at the end.
 
 Publication verdicts are frozen at the seal, so this pins the sidecars as current. `completionSha256` stays a hash of
 that object only, as presence evidence.
