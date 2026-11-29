@@ -508,6 +508,9 @@ export function waveCompleteDry(env: Record<string, string | undefined>, d: Back
       if (st.kind === "reshard" || st.kind === "verify") checkReshardReceipt(raw, [org], d.completionRuns!.get("catchup")!);
       if (st.kind === "authority") checkAuthorityDryReceipt(raw, [org]);
     } catch { return refuse(`backlog_ops_completion_${st.kind}`); }
+    // The step's persisted dependency edges must name THIS chain's runs (Pipeline 1d1881db475e): valid same-org,
+    // same-commit receipts from different chains never combine into one completion.
+    try { checkCompletionEdges(st.kind, raw, d.completionRuns!); } catch { return refuse(`backlog_ops_completion_${st.kind}_chain`); }
     return { kind: st.kind, run, receipt_sha256 };
   });
   if (existsSync(paths.receipt)) refuse("backlog_ops_receipt_exists");
@@ -515,6 +518,31 @@ export function waveCompleteDry(env: Record<string, string | undefined>, d: Back
   writePrivate(paths.receipt, receipt);
   console.log("backlog_ops_receipt " + JSON.stringify(receipt));
   return 0;
+}
+
+/**
+ * The dependency edges a step's receipt PERSISTS (backlog-ops.ts backlogOpsReceipt, and a per-org receipt's bindings)
+ * must be exactly this completion's selected runs. Missing where the chain requires them, or naming any other run,
+ * refuses:
+ *   marker-execute: authority_run = authority, full_run = full, after_run = catchup, reshard_run = reshard (required);
+ *   the catch-up: authority_run = authority, full_run = full (required: the chain's catch-up binds the authority-dry);
+ *   reshard-dry and the final verify: after_run = catchup (checkReshardReceipt, above);
+ *   a per-org (per_org) receipt's bindings, where present: export's backfill = full; the drain's export = export, and
+ *   its full = full (its backfill may be a fresher refresh, so it is not pinned to the catch-up).
+ * A plain export or drain receipt persists no binding, so it has no edge to check here (the gate's order and the
+ * step identities still apply).
+ */
+export function checkCompletionEdges(kind: string, raw: string, runs: ReadonlyMap<string, string>): void {
+  const r = JSON.parse(raw) as Record<string, any>;
+  const want = (field: unknown, k: string) => { if (field !== runs.get(k)) throw new Error("edge"); };
+  if (kind === "marker") { want(r.authority_run, "authority"); want(r.full_run, "full"); want(r.after_run, "catchup"); want(r.reshard_run, "reshard"); }
+  if (kind === "catchup") { want(r.authority_run, "authority"); want(r.full_run, "full"); }
+  const b = r.bindings;
+  if (b !== undefined) {
+    if (typeof b !== "object" || b === null || Array.isArray(b)) throw new Error("edge");
+    if (kind === "export" && "backfill" in b) want(b.backfill, "full");
+    if (kind === "drain") { if ("export" in b) want(b.export, "export"); if ("full" in b) want(b.full, "full"); }
+  }
 }
 
 /** The runs a wave receipt's dispatch bound, by kind (a per-org retry must bind exactly the same). */

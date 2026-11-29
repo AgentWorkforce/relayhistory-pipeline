@@ -831,6 +831,16 @@ false). Filling them is its own reviewed commit.
     dispatched for this `wave_org`, with a predecessor exactly when the step is an execute past position 0, and complete
     where the summary says (a per-org receipt: one org, ok). A missing, partial, failed, another org's or
     out-of-sequence step refuses `backlog_ops_completion_<kind>` and writes nothing.
+  - **The chain is one chain:** each step's persisted dependency edges must name the runs selected here, so valid
+    receipts from two different same-org chains never combine. The edges are:
+    - the marker's `authority_run`, `full_run`, `after_run` and `reshard_run`;
+    - the catch-up's `authority_run` and `full_run`;
+    - both reshard-dry runs' `after_run`;
+    - a per-org receipt's `bindings`: export's FULL, the drain's export and FULL. The drain's backfill may be a
+      fresher refresh.
+
+    A missing or mismatched edge refuses `backlog_ops_completion_<kind>_chain`. A plain export or drain receipt
+    persists no binding, so for those the gate's order and the step identities are the guarantee.
   - **Its receipt** carries only hashes and run ids: the sequence id, the position, the org hash and each step's run
     and receipt sha256.
   - **Its downloads.** The gate's validated `completion_runs` output drives one download step (`gh run download`, no

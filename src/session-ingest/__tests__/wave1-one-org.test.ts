@@ -75,6 +75,10 @@ const stepReceipt = (k: number, kind: WaveCompletionKind, over: Record<string, u
   const st = WAVE_COMPLETION_STEPS.find((s) => s.kind === kind)!;
   return JSON.stringify({ contract: "backlog-ops-receipt/v1", mode: st.mode, sha: SHA, run: runsOf(k).get(kind)!, scope: scopeOf(ORG[k]!), ledger: "none",
     ...(kind === "reshard" || kind === "verify" ? { after_run: runsOf(k).get("catchup")! } : {}),
+    // The edges each producing run persists (backlog-ops.ts backlogOpsReceipt): this chain's runs.
+    ...(kind === "marker" ? { authority_run: runsOf(k).get("authority")!, full_run: runsOf(k).get("full")!, after_run: runsOf(k).get("catchup")!,
+      reshard_run: runsOf(k).get("reshard")! } : {}),
+    ...(kind === "catchup" ? { authority_run: runsOf(k).get("authority")!, full_run: runsOf(k).get("full")! } : {}),
     wave_org: SEQ[k], ...(needsPredecessor(st.mode as BacklogOpsMode, k) ? { predecessor_run: completionRun(k - 1) } : {}), exitCode: 0,
     summary: { ...completeSummary(k, kind), ...summary }, ...over });
 };
@@ -306,6 +310,33 @@ test("wave-complete-dry end to end, every position: all steps complete -> the co
     const dir2 = tempDir();
     writeSteps(dir2, 1, { drain: wrap("drain", { ...completeSummary(1, "drain"), stopped: "max_objects" }) });
     expect(await acode(() => completeDry(1, dir2))).toBe("backlog_ops_completion_drain");
+  }
+  // Mixed chains (Pipeline 1d1881db475e): each step valid on its own, same org and commit, but its persisted edges name
+  // another chain's run, or are missing. Refused `backlog_ops_completion_<kind>_chain`, nothing written.
+  const other = (kind: WaveCompletionKind) => String(Number(runsOf(1).get(kind)) + 500); // a run of another chain
+  const edgeCases: [string, WaveCompletionKind, Record<string, unknown>][] = [
+    ["marker: another authority-dry", "marker", { authority_run: other("authority") }], ["marker: another FULL", "marker", { full_run: other("full") }],
+    ["marker: another catch-up", "marker", { after_run: other("catchup") }], ["marker: another reshard", "marker", { reshard_run: other("reshard") }],
+    ["marker: edges missing", "marker", { authority_run: undefined, full_run: undefined, after_run: undefined, reshard_run: undefined }],
+    ["catch-up: another authority-dry", "catchup", { authority_run: other("authority") }], ["catch-up: another FULL", "catchup", { full_run: other("full") }],
+    ["catch-up: not bound to the authority-dry", "catchup", { authority_run: undefined, full_run: undefined }],
+    ["export wave: another FULL", "export", { bindings: { dry: "1", backfill: other("full") } }],
+    ["drain wave: another export", "drain", { bindings: { dry: "1", backfill: "2", export: other("export") } }],
+    ["drain wave: another FULL", "drain", { bindings: { dry: "1", backfill: "2", export: runsOf(1).get("export")!, full: other("full") } }],
+    ["bindings not an object", "drain", { bindings: ["x"] }],
+  ];
+  for (const [name, kind, over] of edgeCases) {
+    const dir = tempDir();
+    writeSteps(dir, 1, { [kind]: stepReceipt(1, kind, over) });
+    expect([name, await acode(() => completeDry(1, dir))]).toEqual([name, `backlog_ops_completion_${kind}_chain`]);
+    expect([name, existsSync(join(dir, "backlog-ops-out", "backlog-ops-receipt.json"))]).toEqual([name, false]);
+  }
+  // Matching bindings pass, and a drain's backfill may be a fresher refresh (not pinned to the catch-up).
+  {
+    const dir = tempDir();
+    writeSteps(dir, 1, { export: stepReceipt(1, "export", { bindings: { dry: "1", backfill: runsOf(1).get("full")! } }),
+      drain: stepReceipt(1, "drain", { bindings: { dry: "1", backfill: "777", export: runsOf(1).get("export")!, full: runsOf(1).get("full")! } }) });
+    expect((await completeDry(1, dir)).exit).toBe(0);
   }
   // Every step's failure modes, for B (position 1).
   const cases: [string, WaveCompletionKind, string | null][] = [];
