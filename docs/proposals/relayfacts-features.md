@@ -115,6 +115,11 @@ must cite evidence ids that the scorer checks.
    - A commit already on the default branch when the session started is its base, not its work, and
      never links. A commit a session only mentions, such as a reviewer's "review <sha>", resolves to the
      forge branch that holds it, when at most two branches do.
+     Commit links retain the full hash. An abbreviation of at least seven characters grants attribution
+     only when it resolves to one full hash across the repository's forge commit and branch histories.
+     An unresolved or ambiguous abbreviation never links sessions or grants branch or default-branch
+     credit. PR credit continues to require the session's own created PR; this does not add a commit-to-PR
+     route or approval-assessor classification.
    - Review rounds of one branch (`-r2`, `-v3`) share a key. A branch name cut off mid-word never links.
 3. **State.** Rules over the linked evidence, latest evidence first:
    - a revert after a merge gives `regressed` (a linked replacement giving `superseded` is not

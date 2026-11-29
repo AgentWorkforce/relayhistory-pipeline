@@ -1,6 +1,6 @@
 /** Linking signals added with the first corpus's fragment diagnosis: families, coordinator caps, mentioned commits. */
 import { describe, expect, test } from "bun:test";
-import { buildFeatures, factsAsOf, withCommitBranches, withoutBaseCommits } from "../features/build.ts";
+import { buildFeatures, deriveState, factsAsOf, withCommitBranches, withoutBaseCommits } from "../features/build.ts";
 import { branchStem, DEFAULT_LINK_PARAMS, linkSessions } from "../features/link.ts";
 import { parseForge } from "../bench/corpus.ts";
 import type { ForgeFacts, LinkKeys, SessionFacts } from "../features/types.ts";
@@ -15,6 +15,75 @@ function facts(sessionId: string, keys: Partial<LinkKeys> = {}, startedAt = "202
 }
 const groupOf = (groups: SessionFacts[][], id: string) => groups.find((g) => g.some((s) => s.sessionId === id))!.map((s) => s.sessionId).sort();
 const sha = (c: string) => c.repeat(40).slice(0, 40);
+
+describe("commit identity", () => {
+  const A = "abcdef1" + "0".repeat(33), B = "abcdef1" + "1".repeat(33);
+  const cut = "2026-11-01T00:00:00.000Z";
+  const branch = (name: string, commit: string) => ({ name, landed: false, landedAt: null, tipAt: "2026-10-01T00:00:00.000Z", commits: [commit] });
+  const commit = (ref: string): SessionFacts => facts(ref, { commits: [ref] }, undefined, [{ id: ref, kind: "commit", what: "commit", ref, at: "2026-10-01T10:30:00.000Z", session: { source: "claude", sessionId: ref }, outcomeId: null, evidence: [] }]);
+  const forge: ForgeFacts = { prs: [], flags: [], commits: [], branches: [branch("review/a", A), branch("review/b", B)] };
+
+  test("distinct full hashes sharing seven characters never link; identical full hashes do", () => {
+    const sessions = [facts("a", { commits: [A] }), facts("b", { commits: [B] }), facts("copy", { commits: [A] }), facts("short", { commits: ["abcdef1"] })];
+    const linked = linkSessions(sessions);
+    expect(groupOf(linked.groups, "a")).toEqual(["a", "copy"]);
+    expect(groupOf(linked.groups, "b")).toEqual(["b"]);
+    expect(groupOf(linked.groups, "short")).toEqual(["short"]);
+    expect(linked.links).toHaveLength(1);
+    expect(linked.links[0]).toMatchObject({ signal: "commit", value: A });
+    // An unresolved abbreviation is never an identity, even when repeated.
+    expect(linkSessions([facts("x", { commits: ["abcdef1"] }), facts("y", { commits: ["abcdef1"] })]).groups).toHaveLength(2);
+  });
+
+  test("a branch abbreviation must resolve to one full hash across the whole forge", () => {
+    expect(withCommitBranches(facts("s", { commits: ["abcdef1"] }), forge, cut).keys.branches).toEqual([]);
+    expect(withCommitBranches(facts("s", { commits: [A] }), forge, cut).keys.branches).toEqual(["review/a"]);
+    expect(withCommitBranches(facts("s", { commits: ["abcdef10"] }), forge, cut).keys.branches).toEqual(["review/a"]);
+    const shared = { ...forge, branches: [branch("review/a", A), branch("review/c", A)] };
+    expect(withCommitBranches(facts("s", { commits: ["abcdef1"] }), shared, cut).keys.branches).toEqual(["review/a", "review/c"]);
+    const elsewhere = { ...forge, branches: [branch("review/a", A)], commits: [{ sha: B, at: cut, onDefaultBranch: false }] };
+    expect(withCommitBranches(facts("s", { commits: ["abcdef1"] }), elsewhere, cut).keys.branches).toEqual([]);
+  });
+
+  test("a uniquely resolved abbreviation links by the full forge identity", () => {
+    const unique = { ...forge, branches: [], commits: [{ sha: A, at: "2026-10-01T10:30:00.000Z", onDefaultBranch: false }] };
+    const features = buildFeatures([facts("short", { commits: ["abcdef1"] }), facts("full", { commits: [A] })], { asOf: cut, forge: unique });
+    expect(features).toHaveLength(1);
+    expect(features[0]!.links).toHaveLength(1);
+    expect(features[0]!.links[0]).toMatchObject({ signal: "commit", value: A });
+  });
+
+  test("ambiguous prefixes grant no commit credit; full hashes and unique prefixes do", () => {
+    const landed = { sha: A, at: "2026-10-01T10:30:00.000Z", onDefaultBranch: true };
+    expect(deriveState([commit("abcdef1")], { ...forge, commits: [landed] }, cut).basis).toBe("analysis");
+    // Older forge files may contain abbreviations too; without a full identity they cannot resolve one.
+    expect(deriveState([commit("abcdef1")], { prs: [], flags: [], commits: [{ ...landed, sha: "abcdef1" }] }, cut).basis).toBe("analysis");
+    expect(deriveState([commit("abcdef1")], { prs: [], flags: [], commits: [landed, { ...landed, sha: B, onDefaultBranch: false }] }, cut).basis).toBe("analysis");
+    expect(deriveState([commit(B)], { ...forge, commits: [landed], prs: [] }, cut).basis).toBe("analysis");
+    expect(deriveState([commit(A)], { ...forge, commits: [landed], prs: [] }, cut)).toMatchObject({ state: "shipped", basis: "forge" });
+    expect(deriveState([commit("abcdef10")], { ...forge, commits: [landed] }, cut)).toMatchObject({ state: "shipped", basis: "forge" });
+    expect(deriveState([commit("abcdef1")], { prs: [], flags: [], commits: [landed] }, cut).basis).toBe("forge");
+  });
+
+  test("base filtering never drops an ambiguous abbreviation or a built alias of the same commit", () => {
+    const base = { ...forge, commits: [{ sha: A, at: "2026-09-30T00:00:00.000Z", onDefaultBranch: true }] };
+    expect(withoutBaseCommits(facts("s", { commits: ["abcdef1", A, B] }), base).keys.commits).toEqual(["abcdef1", B]);
+    const made = { ...commit("abcdef10"), keys: { ...facts("s").keys, commits: [A] } };
+    expect(withoutBaseCommits(made, base).keys.commits).toEqual([A]);
+  });
+
+  test("PR credit still requires created PR evidence on current main", () => {
+    const ref = "https://github.com/example/widgets/pull/1";
+    const pr = { ref, state: "merged" as const, at: "2026-10-01T10:30:00.000Z", mergedAt: "2026-10-02T00:00:00.000Z", branch: "review/pr" };
+    const session = commit("abcdef1");
+    session.keys.branches = ["review/pr"];
+    const repository = { prs: [pr], flags: [], commits: [] };
+    // Neither a matching branch name nor a commit reference introduces the absent PR-credit feature.
+    expect(deriveState([session], repository, cut).basis).toBe("analysis");
+    session.built.push({ id: "pr", kind: "pr", what: "created PR", ref, at: pr.at, session: { source: session.source, sessionId: session.sessionId }, outcomeId: null, evidence: [] });
+    expect(deriveState([session], repository, cut)).toMatchObject({ state: "shipped", basis: "forge" });
+  });
+});
 
 describe("family links", () => {
   test("a parent and its few children are one feature", () => {
@@ -51,9 +120,16 @@ describe("coordinator caps", () => {
     expect(groupOf(groups, "a")).toEqual(["a", "s"]);
   });
   test("a session naming more commits than the cap does not link on commits", () => {
-    const many = facts("many", { commits: ["a1b2c3d", "b1b2c3d", "c1b2c3d", "d1b2c3d", "e1b2c3d"] });
-    const { groups } = linkSessions([facts("x", { commits: ["a1b2c3d9"] }), many]);
+    const commits = Array.from({ length: DEFAULT_LINK_PARAMS.maxSessionCommits + 1 }, (_, i) => "abcdef1" + String(i).repeat(33));
+    const many = facts("many", { commits });
+    const { groups } = linkSessions([facts("x", { commits: [commits[0]!] }), many]);
     expect(groups.length).toBe(2);
+  });
+  test("unresolved abbreviations still count toward the commit cap after forge resolution", () => {
+    const A = sha("a");
+    const many = facts("many", { commits: [A, "b1b2c3d", "c1b2c3d", "d1b2c3d", "e1b2c3d"] });
+    const forge = { prs: [], flags: [], commits: [{ sha: A, at: "2026-10-01T10:30:00.000Z", onDefaultBranch: false }] };
+    expect(buildFeatures([facts("x", { commits: [A] }), many], { forge, asOf: "2026-11-01T00:00:00.000Z" })).toHaveLength(2);
   });
 });
 
