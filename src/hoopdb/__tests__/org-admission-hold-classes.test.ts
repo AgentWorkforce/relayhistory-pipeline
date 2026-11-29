@@ -27,7 +27,7 @@ function checkedBodies(): Map<string, string> {
 const blank = (t: string) => t.replace(/[^\n]/gu, " ");
 
 /** End offset (exclusive) of the comment, string or dollar literal starting at `i`, or -1 when none starts there. Throws on an unterminated one. */
-function skipNonCode(sql: string, i: number): { end: number; kind: "comment" | "line" | "string" | "dollar"; tag?: string } | undefined {
+function skipNonCode(sql: string, i: number): { end: number; kind: "comment" | "line" | "string" | "ident" | "dollar"; tag?: string } | undefined {
   const two = sql.slice(i, i + 2), c = sql[i]!;
   if (two === "/*") {
     let depth = 1, j = i + 2;
@@ -36,11 +36,19 @@ function skipNonCode(sql: string, i: number): { end: number; kind: "comment" | "
     return { end: j, kind: "comment" };
   }
   if (two === "--") { const e = sql.indexOf("\n", i); return { end: e < 0 ? sql.length : e, kind: "line" }; }
-  const dq = /^\$[A-Za-z_]*\$/u.exec(sql.slice(i, i + 64));
+  // A dollar-quote tag is empty or an identifier ($$, $tag$, $proof1$); a digit cannot start it ($1 is a parameter).
+  const dq = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/u.exec(sql.slice(i, i + 64));
   if (dq && !/[A-Za-z0-9_]/u.test(sql[i - 1] ?? " ")) {
     const close = sql.indexOf(dq[0], i + dq[0].length);
     if (close < 0) throw new Error("unsupported SQL form: unterminated dollar-quoted literal");
     return { end: close + dq[0].length, kind: "dollar", tag: dq[0] };
+  }
+  if (c === '"') {
+    // A double-quoted identifier ("" is a quote): never code text.
+    let j = i + 1;
+    while (j < sql.length) { if (sql[j] === '"' && sql[j + 1] === '"') { j += 2; continue; } if (sql[j] === '"') break; j++; }
+    if (j >= sql.length) throw new Error("unsupported SQL form: unterminated quoted identifier");
+    return { end: j + 1, kind: "ident" };
   }
   const escape = (c === "E" || c === "e") && sql[i + 1] === "'" && !/[A-Za-z0-9_]/u.test(sql[i - 1] ?? " ");
   if (escape || c === "'") {
@@ -81,6 +89,11 @@ export function topLevelSql(sql: string): { mask: string; literals: Array<{ star
 export function functionDefinitions(sql: string): Array<{ fn: string; sig: string; body: string }> {
   const { mask, literals } = topLevelSql(sql);
   const out: Array<{ fn: string; sig: string; body: string }> = [];
+  // A definition whose name is (partly) a quoted identifier would be invisible to the match below: refuse it.
+  for (const q of mask.matchAll(/(?:^|[\s;])CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+/gu)) {
+    const at = q.index! + q[0].length, name = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?/u.exec(sql.slice(at))?.[0] ?? "";
+    if (sql[at] === '"' || sql[at + name.length] === "." || sql[at + name.length] === '"') throw new Error("unsupported SQL form: quoted function name");
+  }
   for (const m of mask.matchAll(/(?:^|[\s;])CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+(sessions\.[a-z_0-9]+)\(/gu)) {
     const open = m.index! + m[0].length - 1;
     let depth = 0, close = -1;
@@ -257,6 +270,11 @@ test("negative: dropping or misclassifying a later guard (Azure begin, replaced 
     ["generic begin guard removed, guarded copy appended in a block comment", GENERIC, appendCopy(0, (d) => "/*\n" + d + "\n*/")],
     ["Azure begin guard removed, guarded copy appended in a block comment", AZURE, appendCopy(1, (d) => "/*\n" + d + "\n*/")],
     ["Azure begin guard removed, guarded copy appended in a dollar literal", AZURE, appendCopy(1, (d) => "SELECT $copy$" + d + "$copy$;")],
+    // Digit-bearing dollar tags and double-quoted identifiers are not code either.
+    ["generic begin call inside a digit-tag dollar literal", GENERIC, edit(MARK, "RAISE NOTICE $proof1$\n" + MARK + "\n$proof1$;", 0)],
+    ["Azure begin call inside a digit-tag dollar literal", AZURE, edit(MARK, "RAISE NOTICE $proof1$\n" + MARK + "\n$proof1$;", 1)],
+    ["generic begin call inside a double-quoted identifier", GENERIC, edit(MARK, 'PERFORM "\n' + MARK + '\n";', 0)],
+    ["Azure begin call inside a double-quoted identifier", AZURE, edit(MARK, 'PERFORM "\n' + MARK + '\n";', 1)],
   ] as const) {
     const classes = effectiveByName(sources).get(fn);
     expect([label, classes?.every((c) => c === wantedEffective().get(fn))]).toEqual([label, false]);
@@ -283,7 +301,12 @@ test("lexer: only real top-level definitions count; comments, literals and non-p
     expect(functionDefinitions(hidden)).toEqual([]);
   // Outside the body is never code: the trailer after END $f$; is not part of the body.
   expect(functionDefinitions(fn("NULL;") + "\nPERFORM g(p_org,'erasure'); -- m\n")[0]!.body).not.toContain("PERFORM");
-  for (const bad of ["/* never closed", "$n$ never closed", "'never closed", "E'never closed"]) expect(() => code(bad)).toThrow("unsupported SQL form");
+  expect(code("RAISE NOTICE $proof1$\nPERFORM g(p_org,'erasure');\n$proof1$;")).not.toContain("PERFORM");
+  expect(code('PERFORM "x""\nPERFORM g(p_org,\'erasure\');\n";')).not.toContain("PERFORM g");
+  expect(code("x := $1; PERFORM f();")).toContain("PERFORM f();");
+  for (const bad of ["/* never closed", "$n$ never closed", "'never closed", "E'never closed", '"never closed']) expect(() => code(bad)).toThrow("unsupported SQL form");
+  for (const quoted of ['CREATE FUNCTION "sessions".f() RETURNS void LANGUAGE sql AS $q$ select 1 $q$;', 'CREATE FUNCTION sessions."f"() RETURNS void LANGUAGE sql AS $q$ select 1 $q$;'])
+    expect(() => functionDefinitions(quoted)).toThrow("quoted function name");
   expect(() => functionDefinitions("CREATE FUNCTION sessions.f() RETURNS int LANGUAGE sql AS 'select 1';")).toThrow("without a dollar-quoted body");
   expect(() => functionDefinitions("CREATE FUNCTION sessions.f(a int RETURNS int")).toThrow("unbalanced");
 });
