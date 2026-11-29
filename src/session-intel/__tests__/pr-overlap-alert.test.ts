@@ -1,0 +1,156 @@
+import { describe, expect, test } from "bun:test";
+import { generateKeyPairSync, createVerify } from "node:crypto";
+import { alertKey, checkOpened, LATE_MS, WARN_AT, type Alert, type AlertDeps, type ForgePr } from "../pr-overlap/alert.ts";
+import { alertDm, relaycastNotify, TITLE_MAX } from "../pr-overlap/notify.ts";
+import { modelJudge } from "../pr-overlap/model-judge.ts";
+import { appJwt, githubPrs, installationToken } from "../pr-overlap/github.ts";
+import { openedBySession } from "../pr-overlap/opened.ts";
+
+const T0 = Date.UTC(2026, 10, 1);
+const at = (min: number) => new Date(T0 + min * 60_000).toISOString();
+const fpr = (number: number, min: number, title: string, files: string[], over: Partial<ForgePr> = {}): ForgePr =>
+  ({ number, url: `https://github.com/o/r/pull/${number}`, title, body: `${title} details`, files, createdAt: at(min), closedAt: null, filesComplete: true, ...over });
+const history = Array.from({ length: 20 }, (_, i) => fpr(i + 1, i, `unrelated change${i} topic${String.fromCharCode(97 + i)}`, [`src/topic${i}.ts`], { closedAt: at(i + 1) }));
+const earlier = fpr(40, 50, "Retry failed webhooks with backoff", ["src/webhooks.ts"]);
+const later = fpr(41, 100, "Retry failed webhooks with backoff", ["src/webhooks.ts"]);
+
+function deps(over: Partial<AlertDeps> = {}, prs: ForgePr[] = [...history, earlier, later]) {
+  const claimed = new Set<string>(), sent: Alert[] = [], judged: string[] = [];
+  const d: AlertDeps = {
+    allowed: (w) => w === "ours",
+    listPrs: async () => prs,
+    judge: async (t) => { judged.push(t); return { p: 0.95, why: "same retry change" }; },
+    claim: async (k) => (claimed.has(k) ? false : (claimed.add(k), true)),
+    notify: async (a) => { sent.push(a); return { outcome: "sent" }; },
+    now: () => new Date(T0 + 101 * 60_000),
+    ...over,
+  };
+  return { d, claimed, sent, judged };
+}
+const opened = { repo: "o/r", number: 41, seenAt: at(100), via: "session" as const };
+
+describe("checkOpened", () => {
+  test("warns once about a duplicate, whichever trigger comes second", async () => {
+    const { d, sent } = deps();
+    const r = await checkOpened(opened, "ours", d);
+    expect(r).toMatchObject({ status: "warned", alert: { earlier: { number: 40 }, later: { number: 41 }, via: "session" }, notify: { outcome: "sent" } });
+    expect(await checkOpened({ ...opened, via: "github" }, "ours", d)).toEqual({ status: "duplicate" });
+    expect(sent).toHaveLength(1);
+  });
+  test("any other workspace reads nothing and is never warned", async () => {
+    let read = false;
+    const { d, sent } = deps({ listPrs: async () => { read = true; return []; } });
+    expect(await checkOpened(opened, "theirs", d)).toEqual({ status: "not-allowed" });
+    expect(read).toBe(false);
+    expect(sent).toHaveLength(0);
+  });
+  test("below the judge's bar, a failed judge, or an unrelated pair sends nothing", async () => {
+    for (const judge of [async () => ({ p: WARN_AT - 0.01, why: "planned" }), async () => null]) {
+      const { d, sent, claimed } = deps({ judge });
+      expect((await checkOpened(opened, "ours", d)).status).toMatch(/judged-no|judge-failed/u);
+      expect(sent).toHaveLength(0); expect(claimed.size).toBe(0);
+    }
+    const { d, judged } = deps({}, [...history, fpr(40, 50, "Dark theme toggle", ["src/theme.ts"]), later]);
+    expect(await checkOpened(opened, "ours", d)).toEqual({ status: "below-cutoff" });
+    expect(judged).toHaveLength(0);
+  });
+  test("late, partial, alone and unknown pull requests are not warned about", async () => {
+    expect((await checkOpened(opened, "ours", deps({ now: () => new Date(T0 + 100 * 60_000 + LATE_MS + 1) }).d)).status).toBe("late");
+    expect((await checkOpened(opened, "ours", deps({}, [...history, earlier, { ...later, filesComplete: false }]).d)).status).toBe("partial");
+    expect((await checkOpened(opened, "ours", deps({}, [...history, later]).d)).status).toBe("alone");
+    expect((await checkOpened({ ...opened, number: 99 }, "ours", deps().d)).status).toBe("unknown-pr");
+  });
+  test("only pull requests open when the later one opened are compared", async () => {
+    const closed = { ...earlier, closedAt: at(90) }, after = { ...earlier, number: 42, createdAt: at(105) };
+    expect((await checkOpened(opened, "ours", deps({}, [...history, closed, after, later]).d)).status).toBe("alone");
+  });
+  test("the later one naming the earlier means its author already knows", async () => {
+    expect((await checkOpened(opened, "ours", deps({}, [...history, earlier, { ...later, body: "follow-up to #40" }]).d)).status).toBe("alone");
+  });
+  test("dedupe keys ignore case", () => expect(alertKey("O/R", 4)).toBe(alertKey("o/r", 4)));
+});
+
+const alert: Alert = { repo: "o/r", later: { number: 41, url: "https://github.com/o/r/pull/41", title: "Retry\nwebhooks" }, earlier: { number: 40, url: "https://github.com/o/r/pull/40", title: "Retry" }, p: 0.95, why: "same", shared: ["src/webhooks.ts"], via: "github" };
+
+describe("notify", () => {
+  test("a person alert the desktop app shows: bounded title, https link", () => {
+    const dm = alertDm({ ...alert, repo: "o/" + "r".repeat(300) }, "khaliq-gant");
+    expect(dm.to).toBe("khaliq-gant");
+    expect(dm.data.relay_alert.title.length).toBeLessThanOrEqual(TITLE_MAX);
+    expect(dm.data.relay_alert.link).toBe("https://github.com/o/r/pull/41");
+    expect(dm.text).not.toContain("Retry\nwebhooks");
+    expect(() => alertDm({ ...alert, later: { ...alert.later, url: "http://x/pull/1" } }, "k")).toThrow();
+  });
+  test("posts with the token, and reports failure without throwing or leaking it", async () => {
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const ok = relaycastNotify({ apiBase: "https://relay.example", recipient: "k", token: () => "tok", fetch: (async (url: string, init: RequestInit) => { calls.push({ url, init }); return new Response("{}", { status: 201 }); }) as unknown as typeof fetch });
+    expect(await ok(alert)).toEqual({ outcome: "sent" });
+    expect(calls[0]!.url).toBe("https://relay.example/v1/dm");
+    expect((calls[0]!.init.headers as Record<string, string>).Authorization).toBe("Bearer tok");
+    const status = (s: number) => relaycastNotify({ apiBase: "https://relay.example", recipient: "k", token: () => "tok", fetch: (async () => new Response("", { status: s })) as unknown as typeof fetch });
+    expect(await status(429)(alert)).toEqual({ outcome: "rate-limited", status: 429 });
+    expect(await status(500)(alert)).toEqual({ outcome: "failed", status: 500 });
+    const down = relaycastNotify({ apiBase: "https://relay.example", recipient: "k", token: () => "tok", fetch: (async () => { throw new Error("tok"); }) as unknown as typeof fetch });
+    expect(JSON.stringify(await down(alert))).not.toContain("tok");
+    expect(await relaycastNotify({ apiBase: "https://relay.example", recipient: "k", token: () => undefined })(alert)).toEqual({ outcome: "failed" });
+    expect(() => relaycastNotify({ apiBase: "http://relay.example", recipient: "k", token: () => "t" })).toThrow();
+  });
+});
+
+describe("model judge", () => {
+  test("parses the model's verdict; any provider error is no verdict", async () => {
+    const seen: unknown[] = [];
+    const good = modelJudge({ complete: async (r) => { seen.push(r); return { outputText: '{"p":0.93,"why":"dup"}', inputTokens: 1, outputTokens: 1, providerRequestId: null }; } });
+    expect(await good("x")).toEqual({ p: 0.93, why: "dup" });
+    expect(seen[0]).toMatchObject({ model: "gpt-5.6-luna", input: "x", store: false });
+    expect(await modelJudge({ complete: async () => { throw new Error("down"); } })("x")).toBeNull();
+    expect(await modelJudge({ complete: async () => ({ outputText: "yes", inputTokens: 1, outputTokens: 1, providerRequestId: null }) })("x")).toBeNull();
+  });
+});
+
+describe("github", () => {
+  const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  test("the app JWT is RS256, signed by the app key, issued by the app", () => {
+    const jwt = appJwt("123", pem, new Date(T0));
+    const [h, p, s] = jwt.split(".");
+    expect(JSON.parse(Buffer.from(h!, "base64url").toString())).toEqual({ alg: "RS256", typ: "JWT" });
+    expect(JSON.parse(Buffer.from(p!, "base64url").toString())).toMatchObject({ iss: "123", iat: T0 / 1000 - 60, exp: T0 / 1000 + 480 });
+    expect(createVerify("RSA-SHA256").update(`${h}.${p}`).verify(publicKey, s!, "base64url")).toBe(true);
+  });
+  test("installation tokens are cached until near expiry; refusals throw without the key", async () => {
+    let n = 0, now = T0;
+    const tok = installationToken({ appId: "1", installationId: "2", privateKey: () => pem, now: () => new Date(now),
+      fetch: (async () => { n++; return new Response(JSON.stringify({ token: `t${n}`, expires_at: new Date(now + 3600_000).toISOString() }), { status: 201 }); }) as unknown as typeof fetch });
+    expect(await tok()).toBe("t1"); expect(await tok()).toBe("t1");
+    now += 3600_000; expect(await tok()).toBe("t2");
+    const refused = installationToken({ appId: "1", installationId: "2", privateKey: () => pem, fetch: (async () => new Response("", { status: 401 })) as unknown as typeof fetch });
+    const err = await refused().catch((e: Error) => e.message);
+    expect(err).toContain("401"); expect(err).not.toContain("PRIVATE KEY");
+    expect(() => installationToken({ appId: "x", installationId: "2", privateKey: () => pem })).toThrow();
+  });
+  test("lists pull requests with complete files, and caches closed ones' files", async () => {
+    const fileCalls: string[] = [];
+    const fake = (async (url: string) => {
+      const u = new URL(url);
+      if (u.pathname.endsWith("/files")) { fileCalls.push(u.pathname); return Response.json(u.pathname.includes("/7/") ? Array.from({ length: 100 }, (_, i) => ({ filename: `f${i}` })).slice(0, u.searchParams.get("page") === "1" ? 100 : 3) : [{ filename: "a.ts" }]); }
+      if (u.searchParams.get("state") === "open") return Response.json([{ number: 7, html_url: "https://github.com/o/r/pull/7", title: "t", body: null, created_at: at(0), closed_at: null, state: "open" }]);
+      return Response.json(u.searchParams.get("page") === "1" ? [{ number: 6, html_url: "https://github.com/o/r/pull/6", title: "c", body: "b", created_at: at(0), closed_at: at(1), state: "closed" }] : []);
+    }) as unknown as typeof fetch;
+    const list = githubPrs(async () => "t", fake);
+    const prs = await list("o/r");
+    expect(prs.find((p) => p.number === 7)).toMatchObject({ filesComplete: true, body: "" });
+    expect(prs.find((p) => p.number === 7)!.files).toHaveLength(103);
+    await list("o/r");
+    expect(fileCalls.filter((p) => p.includes("/6/"))).toHaveLength(1);
+    await expect(list("o/r; rm")).rejects.toThrow();
+  });
+});
+
+describe("session trigger", () => {
+  test("only pull requests the session built, once each", () => {
+    const built = (ref: string | null, kind = "pr") => ({ id: ref ?? "x", kind, what: "", ref, at: at(3), session: { source: "claude", sessionId: "s" }, outcomeId: null, evidence: [] });
+    const got = openedBySession({ source: "claude", sessionId: "s", analyzedAt: at(9), built: [built("https://github.com/O/R/pull/41"), built("https://github.com/o/r/pull/41"), built("abc123", "commit"), built(null), built("https://example.com/o/r/pull/1")] as never });
+    expect(got).toEqual([{ repo: "o/r", number: 41, seenAt: at(3), via: "session", session: { source: "claude", sessionId: "s" } }]);
+  });
+});
