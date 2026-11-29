@@ -94,10 +94,16 @@ describe("coordination advisor with an fs or azure Locker", () => {
       expect(deps.handlers).toBeDefined();
     });
 
-    test(`${name}: without ownLocker the same environment refuses (the advisor before this change)`, async () => {
+    test(`${name}: without ownLocker, fs refuses and azure maps the Locker's Azure raw store`, async () => {
       setEnv(envOf());
       const { ownLocker: _, ...before } = await advisorRunWorkerOptions();
-      expect(() => workerBindings(before)).toThrow(`LOCKER_PROVIDER=${name} is not available to the vendored pipeline routes`);
+      if (name === "fs") {
+        expect(() => workerBindings(before)).toThrow("LOCKER_PROVIDER=fs is not available to the vendored pipeline routes");
+        return;
+      }
+      const env = workerBindings(before);
+      expect([env.PIPELINE_RAW_PROVIDER, env.PIPELINE_RAW_S3_BUCKET, env.PIPELINE_RAW_AZURE_ACCOUNT]).toEqual(["azure", "fx-sessions", "devstoreaccount1"]);
+      expect(rawStoreFromEnv(env)?.provider).toBe("azure");
     });
   }
 

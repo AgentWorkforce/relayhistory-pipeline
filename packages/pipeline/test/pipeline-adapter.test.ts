@@ -897,10 +897,13 @@ describe("raw store configuration", () => {
       PIPELINE_RAW_PROVIDER: "gcs",
     };
     expect(rawStoreFromEnv(env)).toBeUndefined();
+    // azure with S3 keys and no Azure settings is refused by the Azure branch (never relabeled as S3).
     expect(rawStoreFromEnv({ ...env, PIPELINE_RAW_PROVIDER: "azure" })).toBeUndefined();
+    expect(rawStoreFromEnv({ ...env, PIPELINE_RAW_PROVIDER: "azurex" })).toBeUndefined();
     expect(logs.join("\n")).toContain("PIPELINE_RAW_PROVIDER");
     expect(logs.join("\n")).toContain("gcs without HMAC keys");
-    expect(logs.join("\n")).toContain("s3 | r2 | gcs");
+    expect(logs.join("\n")).toContain("azure without S3 keys");
+    expect(logs.join("\n")).toContain("s3 | r2 | gcs | azure");
     expect(logs.join("\n")).not.toContain("AKIA_BOUNDARY_KEY");
     expect(logs.join("\n")).not.toContain("SECRET_BOUNDARY_VALUE");
   });
@@ -922,6 +925,86 @@ describe("raw store configuration", () => {
     ).toBeUndefined();
     expect(logs.join("\n")).toContain("PIPELINE_RAW_S3_ENDPOINT");
     expect(logs.join("\n")).not.toContain("SUPER_HMAC_VALUE");
+  });
+
+  describe("azure (PIPELINE_RAW_PROVIDER=azure)", () => {
+    // Synthetic Azurite-style values only: a random base64 key, never a real account.
+    const AZ_KEY = Buffer.from("synthetic-azure-account-key-0123456789").toString("base64");
+    const az = {
+      PIPELINE_RAW_PROVIDER: "azure",
+      PIPELINE_RAW_S3_BUCKET: "fx-sessions",
+      PIPELINE_RAW_AZURE_ACCOUNT: "devstoreaccount1",
+      PIPELINE_RAW_AZURE_ACCOUNT_KEY: AZ_KEY,
+    };
+
+    it("selects an Azure Blob store and does a real Shared Key put and get through it", async () => {
+      const seen: { method: string; url: string; auth: string | null }[] = [];
+      const blobs = new Map<string, Uint8Array>();
+      const fake = (async (input: unknown, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        seen.push({ method, url, auth: new Headers(init?.headers).get("authorization") });
+        const path = new URL(url).pathname;
+        if (method === "PUT") {
+          blobs.set(path, new Uint8Array(await new Response(init?.body as BodyInit).arrayBuffer()));
+          return new Response(null, { status: 201, headers: { etag: '"0x1"' } });
+        }
+        const body = blobs.get(path);
+        return body
+          ? new Response(body, { status: 200, headers: { etag: '"0x1"', "content-length": String(body.byteLength) } })
+          : new Response(null, { status: 404 });
+      }) as typeof fetch;
+      const raw = rawStoreFromEnv({ ...az, PIPELINE_RAW_AZURE_ENDPOINT: "http://127.0.0.1:10000/devstoreaccount1" }, fake)!;
+      expect(raw.provider).toBe("azure");
+      expect(raw.bucket).toBe("fx-sessions");
+      expect(raw.store.backend).toBe("azure");
+      const key = objectKey("fxroot/org_fx/v1/sessions/s1/manifest.json");
+      await raw.store.put(key, new TextEncoder().encode('{"fx":1}'));
+      const got = await readAll((await raw.store.getObject(key)).body);
+      expect(new TextDecoder().decode(got)).toBe('{"fx":1}');
+      // Path-style Azurite URL under the container, tenant prefix intact, every request Shared Key signed.
+      expect(seen[0]!.method).toBe("PUT");
+      expect(seen[0]!.url).toContain("/devstoreaccount1/fx-sessions/fxroot/org_fx/v1/sessions/s1/manifest.json");
+      expect(seen.every((r) => r.auth?.startsWith("SharedKey devstoreaccount1:"))).toBe(true);
+      // Default endpoint: the account's public blob host.
+      expect(rawStoreFromEnv(az)?.provider).toBe("azure");
+      // Every endpoint the Locker admits is admitted here too (locker-selection-selfhost.test.ts).
+      for (const ep of ["https://example.blob.core.windows.net", "https://azurite.internal:10000/devstoreaccount1",
+        "http://127.8.9.10:10000", "http://LOCALHOST:10000", "http://[::1]:10000/devstoreaccount1"])
+        expect([ep, rawStoreFromEnv({ ...az, PIPELINE_RAW_AZURE_ENDPOINT: ep })?.provider]).toEqual([ep, "azure"]);
+    });
+
+    it("fails closed on every missing or malformed setting, logging the setting, never a value", () => {
+      for (const [patch, setting] of [
+        [{ PIPELINE_RAW_AZURE_ACCOUNT_KEY: undefined }, "PIPELINE_RAW_AZURE_ACCOUNT_KEY"],
+        [{ PIPELINE_RAW_AZURE_ACCOUNT_KEY: "not base64!" }, "PIPELINE_RAW_AZURE_ACCOUNT_KEY"],
+        [{ PIPELINE_RAW_AZURE_ACCOUNT: "Bad_Account" }, "PIPELINE_RAW_AZURE_ACCOUNT"],
+        [{ PIPELINE_RAW_S3_BUCKET: undefined }, "PIPELINE_RAW_S3_BUCKET"],
+        [{ PIPELINE_RAW_S3_BUCKET: "a--b" }, "PIPELINE_RAW_S3_BUCKET"],
+        [{ PIPELINE_RAW_AZURE_ENDPOINT: "http://blob.example.com" }, "PIPELINE_RAW_AZURE_ENDPOINT"],
+        [{ PIPELINE_RAW_AZURE_ENDPOINT: "https://u:p@acct.blob.core.windows.net" }, "PIPELINE_RAW_AZURE_ENDPOINT"],
+        [{ PIPELINE_RAW_AZURE_ENDPOINT: "https://acct.blob.core.windows.net/?sv=x" }, "PIPELINE_RAW_AZURE_ENDPOINT"],
+        [{ PIPELINE_RAW_AZURE_ENDPOINT: "http://128.0.0.1:10000" }, "PIPELINE_RAW_AZURE_ENDPOINT"],
+        [{ PIPELINE_RAW_AZURE_ENDPOINT: "ftp://127.0.0.1" }, "PIPELINE_RAW_AZURE_ENDPOINT"],
+        [{ PIPELINE_RAW_S3_ACCESS_KEY_ID: "AKIA_LEAK", PIPELINE_RAW_S3_SECRET_ACCESS_KEY: "S3_SECRET_LEAK" }, "PIPELINE_RAW_PROVIDER"],
+        [{ PIPELINE_RAW_S3_SSE: "AES256" }, "PIPELINE_RAW_S3_SSE"],
+        [{ PIPELINE_RAW_S3_ENDPOINT: "http://minio:9000" }, "PIPELINE_RAW_S3_ENDPOINT"],
+      ] as const) {
+        logs.length = 0;
+        expect(rawStoreFromEnv({ ...az, ...patch })).toBeUndefined();
+        const line = logs.join("\n");
+        expect(line).toContain(setting);
+        expect(line).not.toContain(AZ_KEY);
+        expect(line).not.toContain("AKIA_LEAK");
+        expect(line).not.toContain("S3_SECRET_LEAK");
+      }
+    });
+
+    it("never falls back to S3: azure with only S3 settings is not configured, and S3 stays S3", () => {
+      expect(rawStoreFromEnv({ ...base, PIPELINE_RAW_PROVIDER: "azure" })).toBeUndefined();
+      expect(rawStoreFromEnv(base)?.provider).toBe("s3");
+      expect(rawStoreFromEnv({ ...base, PIPELINE_RAW_PROVIDER: "azurex" })).toBeUndefined();
+    });
   });
 
   it("selects a GCS store when no HMAC key is set", () => {

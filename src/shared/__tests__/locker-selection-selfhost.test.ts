@@ -135,12 +135,23 @@ describe("LOCKER_PROVIDER fs and azure (self-host, only when named)", () => {
     ]) expect([endpoint, azureMessage({ LOCKER_ENDPOINT: endpoint })]).toEqual([endpoint, "no_throw"]);
   });
 
-  test("the vendored pipeline routes refuse fs and azure instead of reading them as not configured", () => {
+  test("the vendored pipeline routes refuse fs, and map azure onto the Locker's own Azure settings", () => {
     withRoot((root) => {
-      for (const env of [fsEnv({ LOCKER_FS_ROOT: root }), azureEnv({})]) {
+      for (const env of [fsEnv({ LOCKER_FS_ROOT: root }), azureEnv({ PIPELINE_ORG_FROM_PREFIX: "true" })]) {
         const saved = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
         Object.assign(process.env, env);
-        try { expect(() => vendorBindings()).toThrow(`LOCKER_PROVIDER=${env.LOCKER_PROVIDER} is not available to the vendored pipeline routes`); }
+        try {
+          if (env.LOCKER_PROVIDER === "fs") {
+            expect(() => vendorBindings()).toThrow("LOCKER_PROVIDER=fs is not available to the vendored pipeline routes");
+          } else {
+            const bound = vendorBindings();
+            expect(bound.PIPELINE_RAW_PROVIDER).toBe("azure");
+            expect(bound.PIPELINE_RAW_S3_BUCKET).toBe(env.LOCKER_BUCKET);
+            expect(bound.PIPELINE_RAW_AZURE_ACCOUNT).toBe(env.LOCKER_AZURE_ACCOUNT);
+            expect(bound.PIPELINE_RAW_AZURE_ACCOUNT_KEY).toBe(env.LOCKER_AZURE_ACCOUNT_KEY);
+            expect(bound.PIPELINE_RAW_S3_ACCESS_KEY_ID).toBeUndefined();
+          }
+        }
         finally { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } }
       }
     });

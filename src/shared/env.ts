@@ -52,13 +52,17 @@ export function vendorBindings(
   assertLockerSelection();
   const locker = lockerEnv();
   const provider = lockerProvider();
-  // rawStoreFromEnv (shared with the Workers) builds s3/r2/gcs only; fail here, not as "not configured".
-  // `ownLocker`: the caller reads the Locker only through buildLockerStore and nothing it runs calls
-  // rawStoreFromEnv (the self-host pipeline consumer); it gets no PIPELINE_RAW_* at all, so a stray
-  // rawStoreFromEnv sees "not configured" instead of a store under the wrong provider.
-  const selfhostOnly = provider === "fs" || provider === "azure";
-  if (selfhostOnly && !options.ownLocker)
-    throw new Error(`96bulls: LOCKER_PROVIDER=${provider} is not available to the vendored pipeline routes; use s3 or gcs`);
+  // rawStoreFromEnv (shared with the Workers) builds s3/r2/gcs/azure; fs has no vendored store, so it fails here,
+  // not as "not configured". `ownLocker`: the caller reads the Locker only through buildLockerStore and nothing it
+  // runs calls rawStoreFromEnv (the self-host pipeline consumer); for fs and azure it gets no PIPELINE_RAW_* at
+  // all, so a stray rawStoreFromEnv sees "not configured" instead of a second store.
+  const ownOnly = (provider === "fs" || provider === "azure") && options.ownLocker === true;
+  if (provider === "fs" && !options.ownLocker)
+    throw new Error("96bulls: LOCKER_PROVIDER=fs is not available to the vendored pipeline routes; use s3, gcs or azure");
+  // azure: the same account, container, endpoint and Shared Key the Locker uses (assertLockerSelection validated
+  // them). The key is the process's own secret env value (LOCKER_AZURE_ACCOUNT_KEY), handed to the Worker-safe
+  // adapter as a value; it is never logged.
+  const azure = provider === "azure" && !ownOnly;
   // Org-derived key prefixes (`<PIPELINE_KEY_PREFIX>/<org>/v1/...`): the org
   // comes from each object's prefix, so no static PIPELINE_ORG_ID may be set
   // (it would win in orgResolverFromEnv and pin every object to one org).
@@ -66,7 +70,14 @@ export function vendorBindings(
   const tenant = orgFromPrefix ? undefined : tenantEnv();
   return {
     ENVIRONMENT: optional("ENVIRONMENT", "local"),
-    ...(selfhostOnly ? {} : { PIPELINE_RAW_PROVIDER: provider, PIPELINE_RAW_S3_BUCKET: locker.bucket }),
+    ...(ownOnly ? {} : { PIPELINE_RAW_PROVIDER: provider, PIPELINE_RAW_S3_BUCKET: locker.bucket }),
+    ...(azure
+      ? {
+          PIPELINE_RAW_AZURE_ACCOUNT: process.env.LOCKER_AZURE_ACCOUNT?.trim(),
+          PIPELINE_RAW_AZURE_ACCOUNT_KEY: process.env.LOCKER_AZURE_ACCOUNT_KEY?.trim(),
+          ...(locker.endpoint ? { PIPELINE_RAW_AZURE_ENDPOINT: locker.endpoint } : {}),
+        }
+      : {}),
     // S3 and R2 still consume these names. GCS must not receive HMAC keys;
     // rawStoreFromEnv builds the GCS adapter from the bucket and a metadata token.
     ...(provider === "s3"

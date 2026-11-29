@@ -28,6 +28,7 @@ import type { StageMessage } from "./dlq.js";
 import { PipelineError } from "./errors.js";
 import {
   ObjectStoreError,
+  createAzureBlobStore,
   createGcsStore,
   createS3Store,
   objectKey,
@@ -339,6 +340,81 @@ function gcsRawStoreFromEnv(
   };
 }
 
+const AZURE_ACCOUNT = /^[a-z0-9]{3,24}$/;
+// Azure container names: 3-63 lowercase letters, digits and single hyphens, alphanumeric at both ends.
+const AZURE_CONTAINER = /^(?=.{3,63}$)[a-z0-9]+(?:-[a-z0-9]+)*$/;
+// A storage account key: strict padded base64.
+const AZURE_KEY = /^(?:[A-Za-z0-9+/]{4})+(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+/**
+ * The same endpoint rule as the Locker (src/shared/locker-selection.ts trustedAzureEndpoint), so one LOCKER_ENDPOINT
+ * is either valid for both or for neither: https anywhere, http only to loopback (127.0.0.0/8, localhost, ::1),
+ * no userinfo, query or fragment.
+ */
+function trustedAzureEndpoint(uri: string): boolean {
+  if (/[?#@]/.test(uri)) return false;
+  try {
+    const url = new URL(uri);
+    if (url.username || url.password || url.search || url.hash) return false;
+    if (url.protocol === "https:") return true;
+    if (url.protocol !== "http:") return false;
+    const host = url.hostname.toLowerCase();
+    return host === "localhost" || host === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * PIPELINE_RAW_PROVIDER=azure. Fails closed (undefined, a coded log line, never a value) on any missing or malformed
+ * setting, on S3-only settings alongside, and never falls back to S3. Worker-safe: the key arrives as a value.
+ */
+function azureRawStoreFromEnv(
+  env: Pick<
+    Bindings,
+    | "PIPELINE_RAW_S3_BUCKET"
+    | "PIPELINE_RAW_S3_ENDPOINT"
+    | "PIPELINE_RAW_S3_REGION"
+    | "PIPELINE_RAW_S3_ACCESS_KEY_ID"
+    | "PIPELINE_RAW_S3_SECRET_ACCESS_KEY"
+    | "PIPELINE_RAW_S3_SSE"
+    | "PIPELINE_RAW_AZURE_ACCOUNT"
+    | "PIPELINE_RAW_AZURE_ACCOUNT_KEY"
+    | "PIPELINE_RAW_AZURE_ENDPOINT"
+  >,
+  fetcher?: typeof fetch,
+): RawStore | undefined {
+  const misconfigured = (setting: string, expected: string) => {
+    adapterLog("raw store misconfigured", { setting, expected });
+    return undefined;
+  };
+  if (env.PIPELINE_RAW_S3_ACCESS_KEY_ID || env.PIPELINE_RAW_S3_SECRET_ACCESS_KEY)
+    return misconfigured("PIPELINE_RAW_PROVIDER", "azure without S3 keys");
+  if (env.PIPELINE_RAW_S3_SSE) return misconfigured("PIPELINE_RAW_S3_SSE", "unset for azure");
+  if (env.PIPELINE_RAW_S3_ENDPOINT) return misconfigured("PIPELINE_RAW_S3_ENDPOINT", "unset for azure; use PIPELINE_RAW_AZURE_ENDPOINT");
+  const container = env.PIPELINE_RAW_S3_BUCKET?.trim();
+  if (!container || !AZURE_CONTAINER.test(container))
+    return misconfigured("PIPELINE_RAW_S3_BUCKET", "an Azure container name");
+  const account = env.PIPELINE_RAW_AZURE_ACCOUNT?.trim() ?? "";
+  if (!AZURE_ACCOUNT.test(account)) return misconfigured("PIPELINE_RAW_AZURE_ACCOUNT", "3-24 lowercase letters or digits");
+  const accountKey = env.PIPELINE_RAW_AZURE_ACCOUNT_KEY?.trim() ?? "";
+  if (!AZURE_KEY.test(accountKey)) return misconfigured("PIPELINE_RAW_AZURE_ACCOUNT_KEY", "a base64 storage account key");
+  const endpoint = env.PIPELINE_RAW_AZURE_ENDPOINT?.trim();
+  if (endpoint && !trustedAzureEndpoint(endpoint))
+    return misconfigured("PIPELINE_RAW_AZURE_ENDPOINT", "https, or http to loopback, with no credentials, query or fragment");
+  return {
+    provider: "azure",
+    bucket: container,
+    store: createAzureBlobStore({
+      account,
+      container,
+      ...(endpoint ? { endpoint } : {}),
+      auth: { kind: "sharedKey", accountKey },
+      ...(fetcher ? { fetch: fetcher } : {}),
+    }),
+  };
+}
+
 export function rawStoreFromEnv(
   env: Pick<
     Bindings,
@@ -350,11 +426,15 @@ export function rawStoreFromEnv(
     | "PIPELINE_RAW_S3_SSE"
     | "PIPELINE_RAW_PROVIDER"
     | "PIPELINE_RAW_GCS_TOKEN_URI"
+    | "PIPELINE_RAW_AZURE_ACCOUNT"
+    | "PIPELINE_RAW_AZURE_ACCOUNT_KEY"
+    | "PIPELINE_RAW_AZURE_ENDPOINT"
   >,
   fetcher?: typeof fetch,
 ): RawStore | undefined {
   const requested = env.PIPELINE_RAW_PROVIDER?.trim() || undefined;
   if (requested === "gcs") return gcsRawStoreFromEnv(env, fetcher);
+  if (requested === "azure") return azureRawStoreFromEnv(env, fetcher);
   const bucket = env.PIPELINE_RAW_S3_BUCKET;
   const accessKeyId = env.PIPELINE_RAW_S3_ACCESS_KEY_ID;
   const secretAccessKey = env.PIPELINE_RAW_S3_SECRET_ACCESS_KEY;
@@ -363,7 +443,7 @@ export function rawStoreFromEnv(
   if (requested && requested !== "s3" && requested !== "r2") {
     adapterLog("raw store misconfigured", {
       setting: "PIPELINE_RAW_PROVIDER",
-      expected: "s3 | r2 | gcs",
+      expected: "s3 | r2 | gcs | azure",
     });
     return undefined;
   }
