@@ -78,6 +78,16 @@ export type CheckOutcome =
 export const alertKey = (repo: string, number: number) => `${repo.toLowerCase()}#${number}`;
 
 /**
+ * Whether `a` opened before `b`. GitHub times have second precision, so two pull requests opened in the same second
+ * are ordered by number (a repository numbers them in creation order). Every "earlier" selection uses this, so a
+ * same-second pair is compared exactly once, from the later number.
+ */
+export const openedBefore = (a: Pick<ForgePr, "number" | "createdAt">, b: Pick<ForgePr, "number" | "createdAt">): boolean => {
+  const ta = Date.parse(a.createdAt), tb = Date.parse(b.createdAt);
+  return ta < tb || (ta === tb && a.number < b.number);
+};
+
+/**
  * Takes the next numbered lease under `base` when none is live: true for the one creator, false while another
  * holder's lease is live or when a racer created it first. Leases are never deleted; an expired one is followed
  * by the next number.
@@ -103,9 +113,9 @@ export async function checkOpened(opened: OpenedPr, workspaceId: string, deps: A
   const created = Date.parse(b.createdAt);
   const rarity = new Rarity();
   // Only complete file lists teach rarity: a history still filling (github.ts BACKFILL_PER_CALL) is left out.
-  for (const p of prs) if (p.filesComplete && Date.parse(p.createdAt) < created) rarity.add(p);
-  // Open when the later one opened: created before it and not closed by then.
-  const open = prs.filter((p) => p.number !== b.number && Date.parse(p.createdAt) < created && (p.closedAt === null || Date.parse(p.closedAt) > created));
+  for (const p of prs) if (p.filesComplete && openedBefore(p, b)) rarity.add(p);
+  // Open when the later one opened: opened before it (ties by number) and not closed by then.
+  const open = prs.filter((p) => p.number !== b.number && openedBefore(p, b) && (p.closedAt === null || Date.parse(p.closedAt) > created));
   const top = best(b, open, rarity);
   if (!top) return { status: "alone" };
   if (top.score < CANDIDATE_CUTOFF) return { status: "below-cutoff" };

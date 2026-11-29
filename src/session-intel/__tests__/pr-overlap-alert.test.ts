@@ -142,6 +142,13 @@ describe("checkOpened", () => {
     const closed = { ...earlier, closedAt: at(90) }, after = { ...earlier, number: 42, createdAt: at(105) };
     expect((await checkOpened(opened, "ours", deps({}, [...history, closed, after, later]).d, live())).status).toBe("alone");
   });
+  test("two duplicates opened in the same second: the higher number warns about the lower, never the reverse", async () => {
+    const a = fpr(40, 100, "Retry failed webhooks with backoff", ["src/webhooks.ts"]);
+    const b = fpr(41, 100, "Retry failed webhooks with backoff", ["src/webhooks.ts"]);
+    expect(a.createdAt).toBe(b.createdAt);
+    expect(await checkOpened({ ...opened, number: 41 }, "ours", deps({}, [...history, a, b]).d, live())).toMatchObject({ status: "warned", alert: { later: { number: 41 }, earlier: { number: 40 } } });
+    expect((await checkOpened({ ...opened, number: 40 }, "ours", deps({}, [...history, a, b]).d, live())).status).toBe("alone");
+  });
   test("the later one naming the earlier means its author already knows", async () => {
     expect((await checkOpened(opened, "ours", deps({}, [...history, earlier, { ...later, body: "follow-up to #40" }]).d, live())).status).toBe("alone");
   });
