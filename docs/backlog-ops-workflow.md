@@ -832,15 +832,19 @@ false). Filling them is its own reviewed commit.
     where the summary says (a per-org receipt: one org, ok). A missing, partial, failed, another org's or
     out-of-sequence step refuses `backlog_ops_completion_<kind>` and writes nothing.
   - **The chain is one chain:** each step's persisted dependency edges must name the runs selected here, so valid
-    receipts from two different same-org chains never combine. The edges are:
+    receipts from two different same-org chains never combine. A missing edge refuses like a mismatched one
+    (`backlog_ops_completion_<kind>_chain`). The edges are:
     - the marker's `authority_run`, `full_run`, `after_run` and `reshard_run`;
     - the catch-up's `authority_run` and `full_run`;
     - both reshard-dry runs' `after_run`;
-    - a per-org receipt's `bindings`: export's FULL, the drain's export and FULL. The drain's backfill may be a
-      fresher refresh.
+    - the export's `bindings.backfill` (the FULL);
+    - the drain's `bindings.export`, and its FULL: `bindings.full` when the drain bound one, otherwise
+      `bindings.backfill`, which is then the FULL itself;
+    - the seal's `bindings.full` (the FULL it sealed and bound).
 
-    A missing or mismatched edge refuses `backlog_ops_completion_<kind>_chain`. A plain export or drain receipt
-    persists no binding, so for those the gate's order and the step identities are the guarantee.
+    A wave org's export, drain and hold-seal executes persist `bindings` for this; every other receipt is unchanged.
+    An export, drain or seal receipt without `bindings` (the older format) cannot prove its chain and is refused. An
+    expected run that isn't selected also refuses, explicitly.
   - **Its receipt** carries only hashes and run ids: the sequence id, the position, the org hash and each step's run
     and receipt sha256.
   - **Its downloads.** The gate's validated `completion_runs` output drives one download step (`gh run download`, no

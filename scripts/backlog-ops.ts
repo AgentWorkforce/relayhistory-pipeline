@@ -521,27 +521,33 @@ export function waveCompleteDry(env: Record<string, string | undefined>, d: Back
 }
 
 /**
- * The dependency edges a step's receipt PERSISTS (backlog-ops.ts backlogOpsReceipt, and a per-org receipt's bindings)
- * must be exactly this completion's selected runs. Missing where the chain requires them, or naming any other run,
- * refuses:
- *   marker-execute: authority_run = authority, full_run = full, after_run = catchup, reshard_run = reshard (required);
- *   the catch-up: authority_run = authority, full_run = full (required: the chain's catch-up binds the authority-dry);
+ * The dependency edges a step's receipt PERSISTS (backlog-ops.ts backlogOpsReceipt; a wave org's export and drain
+ * executes persist `bindings`, as a per-org receipt does) must be exactly this completion's selected runs. A missing
+ * edge refuses as surely as a mismatched one; evidence that cannot prove its edges never counts:
+ *   marker-execute: authority_run = authority, full_run = full, after_run = catchup, reshard_run = reshard;
+ *   the catch-up: authority_run = authority, full_run = full;
  *   reshard-dry and the final verify: after_run = catchup (checkReshardReceipt, above);
- *   a per-org (per_org) receipt's bindings, where present: export's backfill = full; the drain's export = export, and
- *   its full = full (its backfill may be a fresher refresh, so it is not pinned to the catch-up).
- * A plain export or drain receipt persists no binding, so it has no edge to check here (the gate's order and the
- * step identities still apply).
+ *   export-execute: bindings.backfill = full (the export binds the FULL as its BACKFILL);
+ *   drain-execute: bindings.export = export; and its FULL: if the drain bound one (a refresh or catch-up as its
+ *     BACKFILL), bindings.full = full; if not, its BACKFILL is the FULL itself, so bindings.backfill = full;
+ *   hold-seal-execute: bindings.full = full (the FULL it sealed and bound via 062340, d5 M1).
+ * A receipt without `bindings` (a plain one from before, or any other shape) refuses: no inferred PASS.
  */
 export function checkCompletionEdges(kind: string, raw: string, runs: ReadonlyMap<string, string>): void {
   const r = JSON.parse(raw) as Record<string, any>;
-  const want = (field: unknown, k: string) => { if (field !== runs.get(k)) throw new Error("edge"); };
+  // An expected run that is not selected refuses explicitly (never undefined === undefined; d5 M1).
+  const want = (field: unknown, k: string) => {
+    const expected = runs.get(k);
+    if (typeof expected !== "string" || typeof field !== "string" || field !== expected) throw new Error("edge");
+  };
   if (kind === "marker") { want(r.authority_run, "authority"); want(r.full_run, "full"); want(r.after_run, "catchup"); want(r.reshard_run, "reshard"); }
   if (kind === "catchup") { want(r.authority_run, "authority"); want(r.full_run, "full"); }
-  const b = r.bindings;
-  if (b !== undefined) {
+  if (kind === "export" || kind === "drain" || kind === "seal") {
+    const b = r.bindings;
     if (typeof b !== "object" || b === null || Array.isArray(b)) throw new Error("edge");
-    if (kind === "export" && "backfill" in b) want(b.backfill, "full");
-    if (kind === "drain") { if ("export" in b) want(b.export, "export"); if ("full" in b) want(b.full, "full"); }
+    if (kind === "export") want(b.backfill, "full");
+    if (kind === "drain") { want(b.export, "export"); if (b.full !== undefined) want(b.full, "full"); else want(b.backfill, "full"); }
+    if (kind === "seal") want(b.full, "full");
   }
 }
 
@@ -735,10 +741,11 @@ export function markerWaveBound(env: Record<string, string | undefined>, d: Back
 }
 
 /**
- * The wave-1 scope check as its own workflow step (scripts/backlog-ops-scope-check.ts), run before every secret-bearing step for the marker
- * and hold executes: given only the dispatch inputs and the BACKLOG_OPS_ORGS secret (no database URL, token or role), it
- * refuses unless the scope is exactly the reviewed enabled pair. The credential step and the tool check it again.
- * Every other mode passes through unchanged.
+ * The wave-1 scope check and the wave fence as their own workflow step (scripts/backlog-ops-scope-check.ts), run before
+ * every secret-bearing step for EVERY execute, wave-complete-dry and any run naming wave_org: given only the dispatch
+ * inputs and the BACKLOG_OPS_ORGS secret (no database URL, token or role), it refuses a wave mode whose scope is not
+ * exactly wave_org, and any execute the wave fence refuses. The credential step and the tool check again. Every other
+ * mode passes through unchanged.
  */
 export function backlogOpsScopeCheck(env: Record<string, string | undefined>, lists: EnabledOrgHashes = BACKLOG_OPS_ENABLED_ORG_HASHES): "checked" | "not_applicable" {
   const d = backlogOpsDispatch(env, undefined, undefined, undefined, undefined, undefined, lists);

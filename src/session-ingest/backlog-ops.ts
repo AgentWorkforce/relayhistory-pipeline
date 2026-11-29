@@ -877,6 +877,10 @@ export function backlogOpsReceipt(d: BacklogOpsDispatch, run: string, exitCode: 
     ...(isMarker(d.mode) ? { authority_run: d.authorityRun!, full_run: d.fullBackfillRun!, after_run: d.backfillRun!, reshard_run: d.reshardRun! } : {}),
     // A one-org wave run: its org (a hash) and predecessor, so a completion can show every step ran in sequence.
     ...(d.waveOrg ? { wave_org: d.waveOrg } : {}), ...(d.predecessorRun ? { predecessor_run: d.predecessorRun } : {}),
+    // A wave org's export, drain or hold-seal execute persists the runs it bound, so a completion can prove its chain
+    // edges (Pipeline 441d94638ee9; d5 M1: the seal's FULL). Every other receipt is byte-identical to before.
+    ...(d.waveOrg && isExecute(d.mode) && (toolOf(d.mode) === "export" || toolOf(d.mode) === "drain" || d.mode === "hold-seal-execute")
+      ? { bindings: Object.fromEntries(backlogOpsBindings(d).map((b) => [b.kind, b.run])) } : {}),
     ...(home !== null ? { home } : {}), exitCode, summary };
 }
 

@@ -23,8 +23,9 @@ import {
   WAVE_COMPLETION_STEPS, checkCompletionStep, checkPredecessor, completionRunsInput, completionSummary, parseCompletionRuns, waveSequenceId,
   type WaveCompletionKind,
 } from "../wave-sequence.ts";
-import { backlogOpsRun, backlogOpsScopeCheck } from "../../../scripts/backlog-ops.ts";
+import { backlogOpsRun, backlogOpsScopeCheck, checkCompletionEdges } from "../../../scripts/backlog-ops.ts";
 import { toReceiptShape } from "../backlog-authority.ts";
+import { backlogOpsHomeId, backlogOpsReceipt } from "../backlog-ops.ts";
 import { backlogOpsGithubGate } from "../../../scripts/backlog-ops-github.ts";
 import { SCHEMA_RELEASE as P } from "../../hoopdb/schema-release-contract.ts";
 import { PRIVATE_INGEST_RELEASE } from "../private-ingest-release.ts";
@@ -79,6 +80,11 @@ const stepReceipt = (k: number, kind: WaveCompletionKind, over: Record<string, u
     ...(kind === "marker" ? { authority_run: runsOf(k).get("authority")!, full_run: runsOf(k).get("full")!, after_run: runsOf(k).get("catchup")!,
       reshard_run: runsOf(k).get("reshard")! } : {}),
     ...(kind === "catchup" ? { authority_run: runsOf(k).get("authority")!, full_run: runsOf(k).get("full")! } : {}),
+    // A wave org's export and drain executes persist their bindings: the export binds the FULL; this drain binds a
+    // refresh as its BACKFILL beside the FULL, and the export.
+    ...(kind === "export" ? { bindings: { dry: "1", backfill: runsOf(k).get("full")! } } : {}),
+    ...(kind === "seal" ? { bindings: { dry: "1", full: runsOf(k).get("full")! } } : {}),
+    ...(kind === "drain" ? { bindings: { dry: "1", backfill: "777", full: runsOf(k).get("full")!, export: runsOf(k).get("export")! } } : {}),
     wave_org: SEQ[k], ...(needsPredecessor(st.mode as BacklogOpsMode, k) ? { predecessor_run: completionRun(k - 1) } : {}), exitCode: 0,
     summary: { ...completeSummary(k, kind), ...summary }, ...over });
 };
@@ -134,6 +140,13 @@ test("the pure checks: completion_runs is every step once, in order; a step is c
   ];
   for (const [name, raw] of bads) expect([name, code(() => checkCompletionStep("full", raw, ctx(1, name === "incomplete" ? "install" : "full")))])
     .toEqual([name, name === "incomplete" ? "backlog_ops_completion_full" : "backlog_ops_completion_full"]);
+  // checkCompletionEdges never lets a missing EXPECTED run pass (d5 M1): with a run absent from the selection, a receipt
+  // whose edge is also absent refuses (no undefined === undefined), and so does any edge for it.
+  const partial = new Map([...runsOf(1)].filter(([kind]) => kind !== "full"));
+  for (const [kind, over] of [["marker", { full_run: undefined }], ["catchup", { full_run: undefined }], ["export", { bindings: { dry: "1" } }],
+    ["seal", { bindings: { dry: "1" } }], ["drain", { bindings: { dry: "1", export: runsOf(1).get("export")! } }]] as const)
+    expect([kind, code(() => checkCompletionEdges(kind, stepReceipt(1, kind, over), partial as never))]).toEqual([kind, "Error: edge"]);
+  expect(code(() => checkCompletionEdges("marker", stepReceipt(1, "marker"), runsOf(1) as never))).toBeNull(); // the full selection: passes
   // A dry step must NOT carry a predecessor (it was not an execute bound to one).
   expect(code(() => checkCompletionStep("reshard", stepReceipt(1, "reshard", { predecessor_run: "9000" }), ctx(1, "reshard")))).toBe("backlog_ops_completion_reshard");
   // The predecessor: org k - 1's completion under THIS sequence, every step present once in order.
@@ -320,10 +333,21 @@ test("wave-complete-dry end to end, every position: all steps complete -> the co
     ["marker: edges missing", "marker", { authority_run: undefined, full_run: undefined, after_run: undefined, reshard_run: undefined }],
     ["catch-up: another authority-dry", "catchup", { authority_run: other("authority") }], ["catch-up: another FULL", "catchup", { full_run: other("full") }],
     ["catch-up: not bound to the authority-dry", "catchup", { authority_run: undefined, full_run: undefined }],
-    ["export wave: another FULL", "export", { bindings: { dry: "1", backfill: other("full") } }],
-    ["drain wave: another export", "drain", { bindings: { dry: "1", backfill: "2", export: other("export") } }],
-    ["drain wave: another FULL", "drain", { bindings: { dry: "1", backfill: "2", export: runsOf(1).get("export")!, full: other("full") } }],
+    ["export: another FULL", "export", { bindings: { dry: "1", backfill: other("full") } }],
+    ["drain: another export", "drain", { bindings: { dry: "1", backfill: "2", full: runsOf(1).get("full")!, export: other("export") } }],
+    ["drain: another FULL", "drain", { bindings: { dry: "1", backfill: "2", export: runsOf(1).get("export")!, full: other("full") } }],
+    ["drain without FULL: its BACKFILL not this FULL", "drain", { bindings: { dry: "1", backfill: other("full"), export: runsOf(1).get("export")! } }],
     ["bindings not an object", "drain", { bindings: ["x"] }],
+    // The seal's recorded FULL is the selected FULL (d5 M1).
+    ["seal: another FULL", "seal", { bindings: { dry: "1", full: other("full") } }], ["seal: no bindings", "seal", { bindings: undefined }],
+    ["seal: no full key", "seal", { bindings: { dry: "1" } }],
+    // Missing map or key: refused, never skipped (Pipeline 441d94638ee9).
+    ["export: no bindings (a legacy plain receipt)", "export", { bindings: undefined }],
+    ["drain: no bindings (a legacy plain receipt)", "drain", { bindings: undefined }],
+    ["export: empty bindings", "export", { bindings: {} }], ["drain: empty bindings", "drain", { bindings: {} }],
+    ["export: no backfill key", "export", { bindings: { dry: "1" } }],
+    ["drain: no export key", "drain", { bindings: { dry: "1", backfill: "2", full: runsOf(1).get("full")! } }],
+    ["drain: an export edge that is not a string", "drain", { bindings: { dry: "1", backfill: "2", full: runsOf(1).get("full")!, export: Number(runsOf(1).get("export")) } }],
   ];
   for (const [name, kind, over] of edgeCases) {
     const dir = tempDir();
@@ -331,11 +355,10 @@ test("wave-complete-dry end to end, every position: all steps complete -> the co
     expect([name, await acode(() => completeDry(1, dir))]).toEqual([name, `backlog_ops_completion_${kind}_chain`]);
     expect([name, existsSync(join(dir, "backlog-ops-out", "backlog-ops-receipt.json"))]).toEqual([name, false]);
   }
-  // Matching bindings pass, and a drain's backfill may be a fresher refresh (not pinned to the catch-up).
+  // A drain WITHOUT a FULL binding (its BACKFILL is the FULL itself) passes when that BACKFILL is this chain's FULL.
   {
     const dir = tempDir();
-    writeSteps(dir, 1, { export: stepReceipt(1, "export", { bindings: { dry: "1", backfill: runsOf(1).get("full")! } }),
-      drain: stepReceipt(1, "drain", { bindings: { dry: "1", backfill: "777", export: runsOf(1).get("export")!, full: runsOf(1).get("full")! } }) });
+    writeSteps(dir, 1, { drain: stepReceipt(1, "drain", { bindings: { dry: "1", backfill: runsOf(1).get("full")!, export: runsOf(1).get("export")! } }) });
     expect((await completeDry(1, dir)).exit).toBe(0);
   }
   // Every step's failure modes, for B (position 1).
@@ -422,6 +445,26 @@ test("the credential step: org k's execute refuses BEFORE any credential unless 
   expect(backlogOpsScopeCheck({ ...install(1), BACKLOG_OPS_ORGS: B }, LISTS)).toBe("checked");
   expect(code(() => backlogOpsScopeCheck({ ...install(1), BACKLOG_OPS_ORGS: A }, LISTS))).toBe("backlog_ops_hold_scope_not_enabled");
   expect(code(() => backlogOpsScopeCheck({ ...completeEnv(1), BACKLOG_OPS_ORGS: [A, B].join(",") }, LISTS))).toBe("backlog_ops_wave_scope_not_enabled");
+});
+
+test("producer: a wave org's export and drain executes persist their bindings; the same executes without wave_org, and every other mode, are unchanged", () => {
+  const exp = { BACKLOG_OPS_MODE: "export-execute", BACKLOG_OPS_SHA: SHA, BACKLOG_OPS_DRY_RUN: "811", BACKLOG_OPS_BACKFILL_RUN: "812" };
+  const drn = { BACKLOG_OPS_MODE: "drain-execute", BACKLOG_OPS_SHA: SHA, BACKLOG_OPS_DRY_RUN: "821", BACKLOG_OPS_BACKFILL_RUN: "822", BACKLOG_OPS_EXPORT_RUN: "823",
+    BACKLOG_OPS_FULL_BACKFILL_RUN: "824" };
+  const conf = (e: Record<string, string>, org: string | null) => backlogOpsConfirmation({ mode: e.BACKLOG_OPS_MODE as BacklogOpsMode, sha: SHA, dryRun: e.BACKLOG_OPS_DRY_RUN!,
+    backfillRun: e.BACKLOG_OPS_BACKFILL_RUN ?? null, exportRun: e.BACKLOG_OPS_EXPORT_RUN ?? null, fullBackfillRun: e.BACKLOG_OPS_FULL_BACKFILL_RUN ?? null, waveOrg: org } as never);
+  const receipt = (e: Record<string, string>, org: string | null) => backlogOpsReceipt(on({ ...e, ...(org ? { BACKLOG_OPS_WAVE_ORG: org } : {}), BACKLOG_OPS_CONFIRMATION: conf(e, org) }),
+    "9", 0, "{}", scopeOf(A)) as unknown as Record<string, unknown>;
+  expect(receipt(exp, H(A)).bindings).toEqual({ dry: "811", backfill: "812" });
+  expect(receipt(drn, H(A)).bindings).toEqual({ dry: "821", backfill: "822", full: "824", export: "823" });
+  const seal = { BACKLOG_OPS_MODE: "hold-seal-execute", BACKLOG_OPS_SHA: SHA, BACKLOG_OPS_DRY_RUN: "831", BACKLOG_OPS_FULL_BACKFILL_RUN: "832", BACKLOG_OPS_WAVE_ID: "h_" + "7".repeat(32) };
+  const sealConf = (org: string | null) => backlogOpsConfirmation({ mode: "hold-seal-execute", sha: SHA, dryRun: "831", backfillRun: null, exportRun: null,
+    fullBackfillRun: "832", waveId: "h_" + "7".repeat(32), waveOrg: org } as never);
+  const home = backlogOpsHomeId({ bucket: "transcripts", region: "us-east-1" }, null); // a hold receipt names its store home
+  expect((backlogOpsReceipt(on({ ...seal, BACKLOG_OPS_WAVE_ORG: H(A), BACKLOG_OPS_CONFIRMATION: sealConf(H(A)) }), "9", 0, "{}", scopeOf(A), "none", "none", home) as any).bindings)
+    .toEqual({ dry: "831", full: "832" });
+  expect("bindings" in receipt(exp, null)).toBe(false);
+  expect("bindings" in receipt(drn, null)).toBe(false);
 });
 
 test("the whole three-org sequence, in order: A completes, then B (binding A), then C (binding B); each completion is the next org's only valid predecessor", async () => {

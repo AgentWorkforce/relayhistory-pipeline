@@ -110,8 +110,9 @@ export function parseBackfillArgs(argv: string[], waveLists: EnabledOrgHashes = 
   }
   if (bools.has("--dry-run") === bools.has("--execute")) throw new Error("exactly one of --dry-run / --execute is required");
   const mode = bools.has("--execute") ? "execute" : "dry_run";
-  // The wave fence (backlog-ops.ts requireWaveFence), first: while a wave sequence is populated, an execute is unscoped
-  // or touches a sequence org only as exactly that one org, named separately with --wave-org. Refused before anything.
+  // The wave fence (backlog-ops.ts requireWaveFence), first: while a wave sequence is populated, an unscoped execute is
+  // REFUSED, and an execute may touch a sequence org only as exactly that one org, named separately with --wave-org.
+  // A supplied --wave-org must always be exactly the --org set. Refused before anything.
   if (mode === "execute") requireCliWaveFence(orgs, one.get("--wave-org") ?? null, waveLists);
   else if (one.has("--wave-org")) throw new Error("--wave-org is only for --execute");
   const bucket = one.get("--bucket") ?? "", region = one.get("--region") ?? "us-east-1";
