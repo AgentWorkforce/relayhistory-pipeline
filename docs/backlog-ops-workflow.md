@@ -821,7 +821,11 @@ false). Filling them is its own reviewed commit.
   `drain` (drain-execute), `verify` (the final per-org reshard-dry after the drain).
 
   - **The gate checks** each step: a successful first attempt at this commit, under 7 days old, created in the chain's
-    order (`WAVE_COMPLETION_ORDER`).
+    order (`WAVE_COMPLETION_ORDER`). The final verify must also START after the drain FINISHED, because creation order
+    alone would let it run beside a drain still writing. The gate reads the drain run's jobs from the API (all listed,
+    all completed, success or skipped) and requires the verify's run to have been created strictly after the last
+    job's `completed_at`. Otherwise it refuses `backlog_ops_gate_completion_verify_overlap` or
+    `backlog_ops_gate_completion_drain_jobs`.
   - **The credential step checks** each step's receipt: exit 0, this mode, commit and run, exactly the one-org scope,
     dispatched for this `wave_org`, with a predecessor exactly when the step is an execute past position 0, and complete
     where the summary says (a per-org receipt: one org, ok). A missing, partial, failed, another org's or

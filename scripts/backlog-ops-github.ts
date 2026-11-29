@@ -152,8 +152,21 @@ export async function backlogOpsGithubGate(
   if (input.mode === "hold-seal-execute" && !(created.full! < created.dry!)) refuse("backlog_ops_gate_full_order");
   // wave-complete-dry: the org's chain in order (wave-sequence.ts WAVE_COMPLETION_ORDER), every step created strictly
   // after the one it follows. Each is already a successful first attempt at this sha (the loop above).
-  if (input.mode === "wave-complete-dry")
+  if (input.mode === "wave-complete-dry") {
     for (const [a, b] of WAVE_COMPLETION_ORDER) if (!(created[`completion_${a}`]! < created[`completion_${b}`]!)) refuse("backlog_ops_gate_completion_order");
+    // The final verify must start after the drain FINISHED (Pipeline be877324f839): creation order alone lets a
+    // verify run while the drain is still writing. The drain's completion is its last job's completed_at (every job
+    // completed, success or skipped), from this API only; the verify's run was created strictly after it, and a run
+    // starts after it is created, so the verify read the store the completed drain left.
+    const drainRun = input.completionRuns!.get("drain")!;
+    const jobs = await get(base + "/actions/runs/" + drainRun + "/jobs?per_page=100");
+    const list: Obj[] = Array.isArray(jobs.jobs) ? jobs.jobs : [];
+    const done = list.map((j) => Date.parse(j.completed_at));
+    if (jobs.total_count !== list.length || list.length === 0 || !list.every((j) => j.status === "completed" && (j.conclusion === "success" || j.conclusion === "skipped")) ||
+        !done.every(Number.isFinite))
+      refuse("backlog_ops_gate_completion_drain_jobs");
+    if (!(created.completion_verify! > Math.max(...done))) refuse("backlog_ops_gate_completion_verify_overlap");
+  }
   // A wave org's PREDECESSOR (org k - 1's completion): a wave-complete-dry of this workflow on main by the same
   // dispatcher, first attempt, completed and successful, under BACKLOG_OPS_PREDECESSOR_MAX_AGE_MS old, with one
   // unexpired receipt. Its commit may differ from this run's (main moves between orgs); its run name must match its

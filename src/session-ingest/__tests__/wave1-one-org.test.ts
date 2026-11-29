@@ -193,8 +193,11 @@ function gateFixture(mode: BacklogOpsMode, k: number) {
     bound["801"] = run("801", "hold-dry", 1);
     if (k > 0) bound[completionRun(k - 1)] = run(completionRun(k - 1), "wave-complete-dry", 48, OTHER_SHA); // main moved since: another commit
   }
+  // The drain's jobs (its completion time): finished 2 h after it was created, before the verify (created 15 h ago).
+  const drainJobs = mode === "wave-complete-dry" ? [{ name: "prerequisite-gate", status: "completed", conclusion: "success", completed_at: hoursAgo(19.9) },
+    { name: "operate", status: "completed", conclusion: "success", completed_at: hoursAgo(18) }] as Record<string, any>[] : [];
   return {
-    main: SHA, bound, expired: new Set<string>(),
+    main: SHA, bound, expired: new Set<string>(), drainJobs, drainTotal: null as number | null,
     run: { id: 100, head_sha: SHA, head_branch: "main", event: "workflow_dispatch", path: BACKLOG_OPS_WORKFLOW, run_attempt: 1, actor, triggering_actor: { ...actor },
       display_title: `backlog ops ${mode} ${SHA}` },
     environment: { id: 7, name: mode.endsWith("-execute") ? "session-backlog-execute" : "session-schema-production", protection_rules: [{ type: "branch_policy" }],
@@ -206,6 +209,7 @@ const gateGet = (f: GateFx) => async (p: string): Promise<any> => {
   if (p.endsWith("/git/ref/heads/main")) return { object: { sha: f.main } };
   if (p.endsWith("/actions/runs/100")) return f.run;
   for (const id of Object.keys(f.bound)) {
+    if (p.endsWith(`/actions/runs/${id}/jobs?per_page=100`)) return { total_count: f.drainTotal ?? f.drainJobs.length, jobs: f.drainJobs };
     if (p.endsWith(`/actions/runs/${id}`)) return f.bound[id];
     if (p.endsWith(`/actions/runs/${id}/artifacts?per_page=100`)) return { total_count: 1, artifacts: [{ name: "backlog-ops-receipt", expired: f.expired.has(id) }] };
   }
@@ -234,6 +238,20 @@ test("gate: a completion's steps at this commit in the chain's order (under 7 da
   expect(await gate(completeEnv(1), "wave-complete-dry", 1, (f) => { f.bound[r.get("marker")!].head_sha = OTHER_SHA; })).toBe("backlog_ops_gate_completion_marker_run");
   expect(await gate(completeEnv(1), "wave-complete-dry", 1, (f) => { f.bound[r.get("export")!].display_title = `backlog ops export-dry ${SHA}`; })).toBe("backlog_ops_gate_completion_export_run");
   expect(await gate(completeEnv(1), "wave-complete-dry", 1, (f) => { f.expired.add(r.get("full")!); })).toBe("backlog_ops_gate_completion_full_artifact");
+  // Overlapping runs: the verify was created while the drain was still running (its last job finished after) -> refused,
+  // though creation order holds. Finishing just before the verify's creation passes; equal times refuse (strictly after).
+  const verifyAt = (f: GateFx) => Date.parse(f.bound[r.get("verify")!].created_at);
+  expect(await gate(completeEnv(1), "wave-complete-dry", 1, (f) => { f.drainJobs[1]!.completed_at = hoursAgo(10); })).toBe("backlog_ops_gate_completion_verify_overlap");
+  expect(await gate(completeEnv(1), "wave-complete-dry", 1, (f) => { f.drainJobs[1]!.completed_at = new Date(verifyAt(f)).toISOString(); })).toBe("backlog_ops_gate_completion_verify_overlap");
+  expect(await gate(completeEnv(1), "wave-complete-dry", 1, (f) => { f.drainJobs[1]!.completed_at = new Date(verifyAt(f) - 1000).toISOString(); })).toBeNull();
+  // The drain's completion must be provable: every job completed (success or skipped), all listed, each with a time.
+  for (const [name, m] of [
+    ["a job still running", (f: GateFx) => { f.drainJobs[1]!.status = "in_progress"; f.drainJobs[1]!.completed_at = null; }],
+    ["a job failed", (f: GateFx) => { f.drainJobs[1]!.conclusion = "failure"; }], ["no jobs", (f: GateFx) => { f.drainJobs.length = 0; }],
+    ["no completion time", (f: GateFx) => { f.drainJobs[0]!.completed_at = null; }],
+  ] as const) expect([name, await gate(completeEnv(1), "wave-complete-dry", 1, m)]).toEqual([name, "backlog_ops_gate_completion_drain_jobs"]);
+  // A truncated job list (more jobs than listed) proves nothing: refused.
+  expect(await gate(completeEnv(1), "wave-complete-dry", 1, (f) => { f.drainTotal = 3; })).toBe("backlog_ops_gate_completion_drain_jobs");
   // The predecessor of B (A's completion) and of C (B's completion), at another commit.
   for (const k of [1, 2]) expect(await gate(install(k), "hold-install-execute", k)).toBeNull();
   const pre = completionRun(0);
