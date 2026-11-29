@@ -1,9 +1,10 @@
 /**
- * DISPOSABLE OFFLINE NEGATIVE PROOFS of the direct-writer contract (design 2c; lander 8c9446631a3f). Stand-in only:
- * schema direct_proof (direct-writer-standin.ts) over every real migration, the erasure always a real SQL-only source
- * write (upload_deletions -> the 062340 trigger). The S3 batch record is modelled as a durable object carrying, at
- * commit, the per-effect ELIGIBILITY (which session groups the commit's fence recheck did not fence): the evidence an
- * activation needs, preserved across a lost commit acknowledgement. No product code, no live apply.
+ * DISPOSABLE OFFLINE NEGATIVE PROOFS of the direct-writer contract (design 2c; lander 8c9446631a3f, e3bab38c64a6).
+ * Stand-in only: schema direct_proof (direct-writer-standin.ts) over every real migration, the erasure always a real
+ * SQL-only source write (upload_deletions -> the 062340 trigger). The S3 batch record is modelled as the durable jsonb
+ * the activator re-reads: {state, attempt, token, digest, fenceInstance, groups: [{chunkKey, sessionKey, eligible,
+ * epoch, resets}]}, the per-group eligibility the commit must persist. The applied marker is the fence's explicit set
+ * of applied erasure-history xids for one fence instance. No product code, no live apply.
  */
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { authorityFixture } from "./privacy-authority-support.ts";
@@ -16,8 +17,9 @@ const SLOTS = ["upstream:20261105062320_ingest_org_admission_fences.sql", "upstr
 const ORG = "org-direct";
 const DIGEST = "d".repeat(64);
 
-/** The durable S3 batch record (ledger-s3 BatchDoc, extended): written at commit, re-readable after a lost ack. */
-interface BatchRecord { state: "pending" | "committed"; attempt: number; token: string; digest: string; eligible: Record<string, boolean> }
+/** What the claim read and recorded (the S3 fence read): carried unchanged through prepare. */
+interface Claim { attempt: number; token: string; bound: string; instance: string; epoch: number; resets: number; applied: string[] }
+interface Group { chunkKey: string; sessionKey: string; eligible: boolean; epoch: number; resets: number }
 
 async function fixture() {
   const f = await authorityFixture();
@@ -28,115 +30,131 @@ async function fixture() {
   await f.db.query("SELECT sessions.ingest_org_admission_hold_install($1, gen_random_uuid())", [ORG]);
   const q = async (sql: string, p: unknown[] = []) => (await f.db.query<Record<string, unknown>>(sql, p as never)).rows[0]!;
   const snap = async () => String((await q("SELECT pg_current_snapshot()::text s")).s);
-  const erase = (session: string) => f.db.query(
-    "INSERT INTO sessions.upload_deletions (org_id, workspace_id, user_id, origin_id, source, session_id) VALUES ($1,'ws','u','o','claude',$2)", [ORG, session]);
-  const prepare = async (chunk: string, session: string, attempt: number, token: string, bound: string, applied: string, o: { digest?: string; sha?: string } = {}) =>
-    String((await q("SELECT direct_proof.prepare($1,$2,$3,$4,$5,$6,$7,$8::pg_snapshot,$9::pg_snapshot) r",
-      [ORG, chunk, session, o.digest ?? DIGEST, o.sha ?? `sha-${chunk}`, attempt, token, bound, applied])).r);
-  const activate = async (chunk: string, session: string, attempt: number, token: string, rec: BatchRecord | null) =>
-    String((await q("SELECT direct_proof.activate($1,$2,$3,$4,$5,$6,$7,$8) r",
-      [ORG, chunk, attempt, token, rec?.state ?? null, rec?.attempt ?? null, rec?.token ?? null, rec ? rec.eligible[session] ?? null : null])).r);
+  /** A SQL-only erasure; returns its history xid (the identity the fence's applied set certifies). */
+  const erase = async (session: string) => {
+    await f.db.query("INSERT INTO sessions.upload_deletions (org_id, workspace_id, user_id, origin_id, source, session_id) VALUES ($1,'ws','u','o','claude',$2)", [ORG, session]);
+    return String((await q("SELECT xid::text x FROM sessions.ingest_org_erasure_history WHERE erased_org = $1 ORDER BY at DESC LIMIT 1", [ORG])).x);
+  };
+  const claim = async (attempt: number, token: string, o: Partial<Claim> = {}): Promise<Claim> =>
+    ({ attempt, token, bound: o.bound ?? await snap(), instance: o.instance ?? "F1", epoch: o.epoch ?? 0, resets: o.resets ?? 0, applied: o.applied ?? [] });
+  const prepare = async (chunk: string, session: string, c: Claim, o: { digest?: string; sha?: string } = {}) =>
+    String((await q("SELECT direct_proof.prepare($1,$2,$3,$4,$5,$6,$7,$8::pg_snapshot,$9,$10,$11,$12::xid8[]) r",
+      [ORG, chunk, session, o.digest ?? DIGEST, o.sha ?? `sha-${chunk}`, c.attempt, c.token, c.bound, c.instance, c.epoch, c.resets, `{${c.applied.join(",")}}`])).r);
+  /** The re-read batch record of claim `c`, committed, with its per-group entries. */
+  const record = (c: Claim, groups: Group[], o: { state?: string; digest?: string; instance?: string } = {}) =>
+    ({ state: o.state ?? "committed", attempt: c.attempt, token: c.token, digest: o.digest ?? DIGEST, fenceInstance: o.instance ?? c.instance, groups });
+  const grp = (chunkKey: string, sessionKey: string, eligible = true, epoch = 0, resets = 0): Group => ({ chunkKey, sessionKey, eligible, epoch, resets });
+  const activate = async (chunk: string, c: Claim, evidence: unknown) =>
+    String((await q("SELECT direct_proof.activate($1,$2,$3,$4,$5::jsonb) r", [ORG, chunk, c.attempt, c.token, evidence === null ? null : JSON.stringify(evidence)])).r);
   const verdict = async (chunk: string) => String((await q("SELECT direct_proof.verdict($1,$2) r", [ORG, chunk])).r);
-  return { f, q, snap, erase, prepare, activate, verdict };
+  return { q, snap, erase, claim, prepare, record, grp, activate, verdict };
 }
 
-describe("direct writer: prepare never serves; activation needs commit-bound per-effect eligibility (stand-in)", () => {
-  test("between prepare and commit, and after a lost commit ack, the reader answers absent; activation from the re-read record serves", async () => {
+describe("direct writer: prepare never serves; activation binds the exact group entry of the committed record (stand-in)", () => {
+  test("between prepare and commit, and after a lost commit ack, the reader answers absent; activation from the re-read record serves, idempotently", async () => {
     const x = await fixture();
-    const bound = await x.snap(), applied = bound;
-    expect(await x.prepare("c-s1", "s1", 1, "T1", bound, applied)).toBe("prepared");
-    expect(await x.verdict("c-s1")).toBe("absent"); // prepared: not servable
-    // The S3 commit lands, its acknowledgement is lost: no activation yet.
-    const rec: BatchRecord = { state: "committed", attempt: 1, token: "T1", digest: DIGEST, eligible: { s1: true } };
+    const c = await x.claim(1, "T1");
+    expect(await x.prepare("c-s1", "s1", c)).toBe("prepared");
     expect(await x.verdict("c-s1")).toBe("absent");
-    // Recovery (the retry, or the reconciler) re-reads the durable record and activates.
-    expect(await x.activate("c-s1", "s1", 1, "T1", rec)).toBe("visible");
-    expect(await x.verdict("c-s1")).toBe("visible");
-    // Activation ack lost: the retry is idempotent (visible, one row).
-    expect(await x.activate("c-s1", "s1", 1, "T1", rec)).toBe("visible");
+    const rec = x.record(c, [x.grp("c-s1", "s1")]);
+    expect(await x.verdict("c-s1")).toBe("absent"); // committed, its ack lost, not activated
+    expect(await x.activate("c-s1", c, rec)).toBe("visible");
+    expect(await x.activate("c-s1", c, rec)).toBe("visible"); // activation ack lost: idempotent
     expect((await x.q("SELECT count(*)::int n FROM direct_proof.effects WHERE chunk_key = 'c-s1'")).n).toBe(1);
-    // Without commit evidence (the record still pending, or unreadable): refused, closed.
-    expect(await x.prepare("c-s2", "s2", 1, "T1", bound, applied)).toBe("prepared");
-    expect(await x.activate("c-s2", "s2", 1, "T1", { ...rec, state: "pending" })).toBe("refused_evidence");
-    expect(await x.activate("c-s2", "s2", 1, "T1", null)).toBe("refused_evidence");
+    expect(await x.prepare("c-s2", "s2", c)).toBe("prepared");
+    expect(await x.activate("c-s2", c, x.record(c, [x.grp("c-s2", "s2")], { state: "pending" }))).toBe("refused_evidence");
+    expect(await x.activate("c-s2", c, null)).toBe("refused_evidence");
     expect(await x.verdict("c-s2")).toBe("absent");
   });
 
-  test("a mixed batch where only one group was fenced at commit: the fenced effect is never activated, even after a lost ack", async () => {
+  test("a mixed batch, only s2 fenced at commit: s2 never activates (also on the retry); evidence that does not bind THIS chunk's entry is refused", async () => {
     const x = await fixture();
-    const bound = await x.snap();
-    for (const s of ["s1", "s2"]) expect(await x.prepare(`c-${s}`, s, 1, "T1", bound, bound)).toBe("prepared");
-    // The commit's fence recheck fenced s2 only (its epoch moved): the record carries that per effect, durably.
-    const rec: BatchRecord = { state: "committed", attempt: 1, token: "T1", digest: DIGEST, eligible: { s1: true, s2: false } };
-    expect(await x.activate("c-s1", "s1", 1, "T1", rec)).toBe("visible");
-    expect(await x.activate("c-s2", "s2", 1, "T1", rec)).toBe("refused_fenced");
-    // Lost ack, retry from the SAME durable record: still refused (a batch token and digest alone could not tell).
-    expect(await x.activate("c-s2", "s2", 1, "T1", rec)).toBe("refused");
-    expect([await x.verdict("c-s1"), await x.verdict("c-s2")]).toEqual(["visible", "absent"]);
-    // Negative control: evidence WITHOUT per-effect eligibility (undefined for s2) is not enough.
-    expect(await x.prepare("c-s3", "s3", 1, "T1", bound, bound)).toBe("prepared");
-    expect(await x.activate("c-s3", "s3", 1, "T1", { ...rec, eligible: {} })).toBe("refused_fenced");
+    const c = await x.claim(1, "T1");
+    for (const s of ["s1", "s2", "s3"]) expect(await x.prepare(`c-${s}`, s, c)).toBe("prepared");
+    const rec = x.record(c, [x.grp("c-s1", "s1"), x.grp("c-s2", "s2", false), x.grp("c-s3", "s3")]);
+    expect(await x.activate("c-s1", c, rec)).toBe("visible");
+    expect(await x.activate("c-s2", c, rec)).toBe("refused_fenced");
+    expect(await x.activate("c-s2", c, rec)).toBe("refused"); // lost ack, same durable record: still refused
+    expect(await x.activate("c-s3", c, x.record(c, [x.grp("c-s1", "s1")]))).toBe("refused_evidence"); // no entry for c-s3
+    expect(await x.activate("c-s3", c, x.record(c, [x.grp("c-s3", "s1")]))).toBe("refused_evidence"); // another session
+    expect(await x.activate("c-s3", c, x.record(c, [x.grp("c-s3", "s3", true, 1, 0)]))).toBe("refused_evidence"); // another epoch
+    expect(await x.activate("c-s3", c, x.record(c, [x.grp("c-s3", "s3"), x.grp("c-s3", "s3")]))).toBe("refused_evidence"); // ambiguous
+    expect(await x.activate("c-s3", c, x.record(c, [x.grp("c-s3", "s3")], { digest: "e".repeat(64) }))).toBe("refused_evidence");
+    expect(await x.activate("c-s3", c, x.record(c, [x.grp("c-s3", "s3")]))).toBe("visible");
+    expect([await x.verdict("c-s1"), await x.verdict("c-s2"), await x.verdict("c-s3")]).toEqual(["visible", "absent", "visible"]);
   });
 
   test("ordering is the authority's: a delayed prepare of an older attempt never supersedes its successor", async () => {
     const x = await fixture();
-    const bound = await x.snap();
-    expect(await x.prepare("c-s1", "s1", 1, "T1", bound, bound)).toBe("prepared");
-    expect(await x.prepare("c-s1", "s1", 2, "T2", bound, bound)).toBe("prepared"); // successor supersedes (unactivated)
-    expect(await x.prepare("c-s1", "s1", 1, "T1", bound, bound)).toBe("refused_delayed"); // the old claim, late
-    expect(await x.prepare("c-s1", "s1", 2, "T9", bound, bound)).toBe("refused_token"); // same attempt, other token
-    const rec1: BatchRecord = { state: "committed", attempt: 1, token: "T1", digest: DIGEST, eligible: { s1: true } };
-    expect(await x.activate("c-s1", "s1", 1, "T1", rec1)).toBe("refused_token"); // the old attempt cannot activate
-    const rec2: BatchRecord = { state: "committed", attempt: 2, token: "T2", digest: DIGEST, eligible: { s1: true } };
-    expect(await x.activate("c-s1", "s1", 2, "T2", rec2)).toBe("visible");
-    // Once visible, no later attempt re-prepares over it.
-    expect(await x.prepare("c-s1", "s1", 3, "T3", bound, bound)).toBe("refused_already_visible");
+    const c1 = await x.claim(1, "T1"), c2 = await x.claim(2, "T2");
+    expect(await x.prepare("c-s1", "s1", c1)).toBe("prepared");
+    expect(await x.prepare("c-s1", "s1", c2)).toBe("prepared");
+    expect(await x.prepare("c-s1", "s1", c1)).toBe("refused_delayed");
+    expect(await x.prepare("c-s1", "s1", { ...c2, token: "T9" })).toBe("refused_token");
+    expect(await x.activate("c-s1", c1, x.record(c1, [x.grp("c-s1", "s1")]))).toBe("refused_token");
+    expect(await x.activate("c-s1", c2, x.record(c2, [x.grp("c-s1", "s1")]))).toBe("visible");
+    expect(await x.prepare("c-s1", "s1", await x.claim(3, "T3"))).toBe("refused_already_visible");
   });
 
-  test("attribution is immutable: the same chunk key under another session, batch or digest is refused", async () => {
+  test("attribution is immutable: the same chunk key under another session, batch or chunk digest is refused", async () => {
     const x = await fixture();
-    const bound = await x.snap();
-    expect(await x.prepare("c-k", "s1", 1, "T1", bound, bound)).toBe("prepared");
-    expect(await x.prepare("c-k", "s2", 1, "T1", bound, bound)).toBe("refused_conflict");
-    expect(await x.prepare("c-k", "s1", 2, "T2", bound, bound, { digest: "e".repeat(64) })).toBe("refused_conflict");
-    expect(await x.prepare("c-k", "s1", 2, "T2", bound, bound, { sha: "other" })).toBe("refused_conflict");
-    const row = await x.q("SELECT session_key, batch_digest, attempt FROM direct_proof.effects WHERE chunk_key = 'c-k'");
-    expect(row).toEqual({ session_key: "s1", batch_digest: DIGEST, attempt: 1 });
+    const c = await x.claim(1, "T1"), c2 = await x.claim(2, "T2");
+    expect(await x.prepare("c-k", "s1", c)).toBe("prepared");
+    expect(await x.prepare("c-k", "s2", c)).toBe("refused_conflict");
+    expect(await x.prepare("c-k", "s1", c2, { digest: "e".repeat(64) })).toBe("refused_conflict");
+    expect(await x.prepare("c-k", "s1", c2, { sha: "other" })).toBe("refused_conflict");
+    expect(await x.q("SELECT session_key, batch_digest, attempt FROM direct_proof.effects WHERE chunk_key = 'c-k'")).toEqual({ session_key: "s1", batch_digest: DIGEST, attempt: 1 });
   });
 
-  test("replay barrier: a SQL-first erase before the bound that the claim's fence read did not include refuses; a later receipt cannot qualify the stale claim; a new claim can", async () => {
+  test("replay barrier: an erase in the bound that the claim's fence does not certify as applied refuses; a later replay cannot qualify the stale claim; a new claim can", async () => {
     const x = await fixture();
-    const applied = await x.snap(); // what the claim's S3 fence read had applied
-    await x.erase("s-other"); // a SQL-first erasure, committed BEFORE the bound, not yet in the S3 fence
-    const bound = await x.snap();
-    expect(await x.prepare("c-s1", "s1", 1, "T1", bound, applied)).toBe("prepared");
-    const rec: BatchRecord = { state: "committed", attempt: 1, token: "T1", digest: DIGEST, eligible: { s1: true } };
-    expect(await x.activate("c-s1", "s1", 1, "T1", rec)).toBe("refused_stale_claim");
-    // The replay lands afterwards (the fence now includes the erase): the STALE claim stays refused. Its applied
-    // snapshot is the one recorded at prepare, never replaced by a later receipt.
-    expect(await x.activate("c-s1", "s1", 1, "T1", rec)).toBe("refused_stale_claim");
+    const e1 = await x.erase("s-other");
+    const stale = await x.claim(1, "T1", { applied: [] });
+    expect(await x.prepare("c-s1", "s1", stale)).toBe("prepared");
+    expect(await x.activate("c-s1", stale, x.record(stale, [x.grp("c-s1", "s1")]))).toBe("refused_stale_claim");
+    expect(await x.activate("c-s1", stale, x.record(stale, [x.grp("c-s1", "s1")]))).toBe("refused_stale_claim"); // the replay since does not help
     expect(await x.verdict("c-s1")).toBe("absent");
-    // A NEW claim, reading the fence after the replay (applied now includes the erase), may proceed.
-    const applied2 = await x.snap(), bound2 = await x.snap();
-    expect(await x.prepare("c-s1", "s1", 2, "T2", bound2, applied2)).toBe("prepared");
-    expect(await x.activate("c-s1", "s1", 2, "T2", { ...rec, attempt: 2, token: "T2" })).toBe("visible");
+    const fresh = await x.claim(2, "T2", { applied: [e1] });
+    expect(await x.prepare("c-s1", "s1", fresh)).toBe("prepared");
+    expect(await x.activate("c-s1", fresh, x.record(fresh, [x.grp("c-s1", "s1")]))).toBe("visible");
+  });
+
+  test("delayed earlier erase (a hole): the fence certifies a LATER erase but not an earlier one, and the barrier refuses; membership, not a watermark", async () => {
+    const x = await fixture();
+    const early = await x.erase("s-a");
+    const late = await x.erase("s-b");
+    const c = await x.claim(1, "T1", { applied: [late] });
+    expect(await x.prepare("c-s1", "s1", c)).toBe("prepared");
+    expect(await x.activate("c-s1", c, x.record(c, [x.grp("c-s1", "s1")]))).toBe("refused_stale_claim");
+    const full = await x.claim(2, "T2", { applied: [late, early] });
+    expect(await x.prepare("c-s1", "s1", full)).toBe("prepared");
+    expect(await x.activate("c-s1", full, x.record(full, [x.grp("c-s1", "s1")]))).toBe("visible");
+  });
+
+  test("fence recreation: the commit's record names another fence instance than the claim read, so it is refused; a claim on the new instance must re-certify", async () => {
+    const x = await fixture();
+    const e1 = await x.erase("s-x");
+    const c = await x.claim(1, "T1", { instance: "F1", applied: [e1] });
+    expect(await x.prepare("c-s1", "s1", c)).toBe("prepared");
+    expect(await x.activate("c-s1", c, x.record(c, [x.grp("c-s1", "s1")], { instance: "F2" }))).toBe("refused_evidence");
+    const onF2 = await x.claim(2, "T2", { instance: "F2", applied: [] });
+    expect(await x.prepare("c-s1", "s1", onF2)).toBe("prepared");
+    expect(await x.activate("c-s1", onF2, x.record(onF2, [x.grp("c-s1", "s1")]))).toBe("refused_stale_claim");
+    expect(await x.verdict("c-s1")).toBe("absent");
   });
 
   test("an erase after the bound refuses activation; an idempotent activate after a revocation answers revoked, never visible", async () => {
     const x = await fixture();
-    const bound = await x.snap();
-    expect(await x.prepare("c-s1", "s1", 1, "T1", bound, bound)).toBe("prepared");
-    await x.erase("s1");
-    const rec: BatchRecord = { state: "committed", attempt: 1, token: "T1", digest: DIGEST, eligible: { s1: true } };
-    expect(await x.activate("c-s1", "s1", 1, "T1", rec)).toBe("refused_erased");
+    const c = await x.claim(1, "T1");
+    expect(await x.prepare("c-s1", "s1", c)).toBe("prepared");
+    const e = await x.erase("s1");
+    expect(await x.activate("c-s1", c, x.record(c, [x.grp("c-s1", "s1")]))).toBe("refused_erased");
     expect(await x.verdict("c-s1")).toBe("absent");
-    // Visible first, then revoked: a repeated (idempotent) activate rechecks revocation.
-    const b2 = await x.snap();
-    expect(await x.prepare("c-s2", "s2", 1, "T1", b2, b2)).toBe("prepared");
-    const rec2: BatchRecord = { ...rec, eligible: { s2: true } };
-    expect(await x.activate("c-s2", "s2", 1, "T1", rec2)).toBe("visible");
+    const c2 = await x.claim(1, "T1", { applied: [e] });
+    expect(await x.prepare("c-s2", "s2", c2)).toBe("prepared");
+    expect(await x.activate("c-s2", c2, x.record(c2, [x.grp("c-s2", "s2")]))).toBe("visible");
     await x.erase("s2");
-    expect(await x.activate("c-s2", "s2", 1, "T1", rec2)).toBe("revoked");
+    expect(await x.activate("c-s2", c2, x.record(c2, [x.grp("c-s2", "s2")]))).toBe("revoked");
     expect(await x.verdict("c-s2")).toBe("revoked");
   });
 });

@@ -12,28 +12,37 @@
  *     durable, commit-bound per-effect eligibility the S3 batch record must carry); the replay barrier (every
  *     erasure the claim's bound sees must already be in the fence the claim read: `applied`, recorded at prepare,
  *     never replaced later); no erasure after the bound; the hold live. Idempotent, and it rechecks revocation.
+ *   - the applied marker is an explicit SET of applied erasure-history entries for one fence instance (not a snapshot:
+ *     a snapshot shows transaction visibility, not a successful S3 replay). Holes and out-of-order application show
+ *     as missing members; a recreated fence (another instance) certifies nothing the claim recorded.
+ *   - the activation attestation is the batch record re-read, and the authority extracts the ONE group entry for this
+ *     chunk and binds session, generation (epoch, resets), batch digest, fence instance, attempt and token.
  */
 export const DIRECT_STAND_IN = `
 CREATE SCHEMA direct_proof;
 CREATE TABLE direct_proof.effects (
   effect_org text NOT NULL, chunk_key text NOT NULL, session_key text NOT NULL, batch_digest text NOT NULL, chunk_sha text NOT NULL,
-  attempt int NOT NULL, token text NOT NULL, bound pg_snapshot NOT NULL, applied pg_snapshot NOT NULL,
+  attempt int NOT NULL, token text NOT NULL, bound pg_snapshot NOT NULL,
+  -- The claim's fence read: its fence instance and generation, and the EXPLICIT set of erasure-history entries that
+  -- fence certifies as applied (by xid), never a snapshot: holes stay visible as missing members.
+  fence_instance text NOT NULL, epoch int NOT NULL, resets int NOT NULL, applied xid8[] NOT NULL,
   state text NOT NULL CHECK (state IN ('prepared', 'visible', 'refused')), activation_snapshot pg_snapshot,
   PRIMARY KEY (effect_org, chunk_key));
 CREATE FUNCTION direct_proof.history_after(p_org text, p_snap pg_snapshot) RETURNS boolean LANGUAGE sql STABLE AS $$
   SELECT EXISTS (SELECT 1 FROM sessions.ingest_org_erasure_history h WHERE h.erased_org = p_org AND NOT pg_visible_in_snapshot(h.xid, p_snap)) $$;
--- The replay barrier: an erasure visible in the claim's bound but NOT in the fence it read (applied).
-CREATE FUNCTION direct_proof.stale_claim(p_org text, p_bound pg_snapshot, p_applied pg_snapshot) RETURNS boolean LANGUAGE sql STABLE AS $$
+-- The replay barrier: an erasure visible in the claim's bound that the fence it read does not certify as applied
+-- (not a member of its applied set). Membership, not a watermark: an earlier erase applied late is a hole, refused.
+CREATE FUNCTION direct_proof.stale_claim(p_org text, p_bound pg_snapshot, p_applied xid8[]) RETURNS boolean LANGUAGE sql STABLE AS $$
   SELECT EXISTS (SELECT 1 FROM sessions.ingest_org_erasure_history h WHERE h.erased_org = p_org
-                  AND pg_visible_in_snapshot(h.xid, p_bound) AND NOT pg_visible_in_snapshot(h.xid, p_applied)) $$;
+                  AND pg_visible_in_snapshot(h.xid, p_bound) AND NOT (h.xid = ANY (p_applied))) $$;
 CREATE FUNCTION direct_proof.prepare(p_org text, p_chunk text, p_session text, p_digest text, p_sha text, p_attempt int, p_token text,
-  p_bound pg_snapshot, p_applied pg_snapshot) RETURNS text LANGUAGE plpgsql VOLATILE AS $$
+  p_bound pg_snapshot, p_instance text, p_epoch int, p_resets int, p_applied xid8[]) RETURNS text LANGUAGE plpgsql VOLATILE AS $$
 DECLARE r direct_proof.effects%ROWTYPE;
 BEGIN
   PERFORM pg_advisory_xact_lock(sessions.ingest_org_admission_hold_key(p_org));
   SELECT * INTO r FROM direct_proof.effects WHERE effect_org = p_org AND chunk_key = p_chunk FOR UPDATE;
   IF NOT FOUND THEN
-    INSERT INTO direct_proof.effects VALUES (p_org, p_chunk, p_session, p_digest, p_sha, p_attempt, p_token, p_bound, p_applied, 'prepared', NULL);
+    INSERT INTO direct_proof.effects VALUES (p_org, p_chunk, p_session, p_digest, p_sha, p_attempt, p_token, p_bound, p_instance, p_epoch, p_resets, p_applied, 'prepared', NULL);
     RETURN 'prepared';
   END IF;
   IF r.session_key <> p_session OR r.batch_digest <> p_digest OR r.chunk_sha <> p_sha THEN RETURN 'refused_conflict'; END IF;
@@ -41,13 +50,16 @@ BEGIN
   IF p_attempt = r.attempt THEN RETURN CASE WHEN p_token = r.token THEN r.state ELSE 'refused_token' END; END IF;
   -- A higher attempt: supersede only an unactivated row (CAS on the stored attempt). Bound and applied are the new claim's.
   IF r.state = 'visible' THEN RETURN 'refused_already_visible'; END IF;
-  UPDATE direct_proof.effects SET attempt = p_attempt, token = p_token, bound = p_bound, applied = p_applied, state = 'prepared'
+  UPDATE direct_proof.effects SET attempt = p_attempt, token = p_token, bound = p_bound, fence_instance = p_instance, epoch = p_epoch,
+         resets = p_resets, applied = p_applied, state = 'prepared'
    WHERE effect_org = p_org AND chunk_key = p_chunk AND attempt = r.attempt;
   RETURN 'prepared';
 END $$;
-CREATE FUNCTION direct_proof.activate(p_org text, p_chunk text, p_attempt int, p_token text,
-  e_state text, e_attempt int, e_token text, e_eligible boolean) RETURNS text LANGUAGE plpgsql VOLATILE AS $$
-DECLARE r direct_proof.effects%ROWTYPE;
+-- p_evidence: the re-read S3 batch record, as jsonb {state, attempt, token, digest, fenceInstance, groups: [{chunkKey,
+-- sessionKey, eligible, epoch, resets}]}. The authority extracts the entry for THIS chunk and binds every field.
+CREATE FUNCTION direct_proof.activate(p_org text, p_chunk text, p_attempt int, p_token text, p_evidence jsonb) RETURNS text
+LANGUAGE plpgsql VOLATILE AS $$
+DECLARE r direct_proof.effects%ROWTYPE; g jsonb; n int;
 BEGIN
   PERFORM pg_advisory_xact_lock(sessions.ingest_org_admission_hold_key(p_org));
   SELECT * INTO r FROM direct_proof.effects WHERE effect_org = p_org AND chunk_key = p_chunk FOR UPDATE;
@@ -56,8 +68,17 @@ BEGIN
   -- Idempotent, with the revocation recheck: an already visible row answers revoked once an erase followed it.
   IF r.state = 'visible' THEN RETURN CASE WHEN direct_proof.history_after(p_org, r.activation_snapshot) THEN 'revoked' ELSE 'visible' END; END IF;
   IF r.state = 'refused' THEN RETURN 'refused'; END IF;
-  IF e_state IS DISTINCT FROM 'committed' OR e_attempt IS DISTINCT FROM p_attempt OR e_token IS DISTINCT FROM p_token THEN RETURN 'refused_evidence'; END IF;
-  IF e_eligible IS NOT TRUE THEN
+  IF p_evidence IS NULL OR p_evidence->>'state' IS DISTINCT FROM 'committed' OR (p_evidence->>'attempt')::int IS DISTINCT FROM p_attempt
+     OR p_evidence->>'token' IS DISTINCT FROM p_token OR p_evidence->>'digest' IS DISTINCT FROM r.batch_digest
+     OR p_evidence->>'fenceInstance' IS DISTINCT FROM r.fence_instance THEN RETURN 'refused_evidence'; END IF;
+  -- Exactly one group entry for this chunk, naming the prepared session and generation.
+  SELECT count(*) INTO n FROM jsonb_array_elements(coalesce(p_evidence->'groups', '[]'::jsonb)) x WHERE x->>'chunkKey' = p_chunk;
+  IF n <> 1 THEN RETURN 'refused_evidence'; END IF;
+  SELECT x INTO g FROM jsonb_array_elements(p_evidence->'groups') x WHERE x->>'chunkKey' = p_chunk;
+  IF g->>'sessionKey' IS DISTINCT FROM r.session_key OR (g->>'epoch')::int IS DISTINCT FROM r.epoch OR (g->>'resets')::int IS DISTINCT FROM r.resets THEN
+    RETURN 'refused_evidence';
+  END IF;
+  IF (g->>'eligible')::boolean IS NOT TRUE THEN
     UPDATE direct_proof.effects SET state = 'refused' WHERE effect_org = p_org AND chunk_key = p_chunk; RETURN 'refused_fenced';
   END IF;
   IF NOT EXISTS (SELECT 1 FROM sessions.ingest_org_admission_holds h WHERE h.held_org = p_org AND (h.state <> 'released' OR h.release_reason = 'bridge_complete')) THEN
