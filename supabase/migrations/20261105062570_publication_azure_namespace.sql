@@ -93,7 +93,9 @@ DECLARE s sessions.session_index%ROWTYPE;v_old text[];v_new text[];v_root text;
  c_key constant text:='^(.*)/v1/ws=([^/]+)/m=([^/]+)/h=([^/]+)/d=(\d{4}/\d{2}/\d{2})/s=([^/]+)/(?:publications/[a-f0-9-]{36}/)?manifest\.json$';
 BEGIN
  -- Called only by ingest_publication_publish (no grant). No existing row, the same key, or an unstamped row (which the
- -- qualified upsert and the trigger handle as before): nothing to admit here.
+ -- qualified upsert and the trigger handle as before): nothing to admit here. The pointer writers' shared lock first,
+ -- then the row lock, in the same order as sessions.upsert_session_index_azure (no lock-order inversion).
+ PERFORM pg_advisory_xact_lock_shared(961996,50000);
  SELECT*INTO s FROM sessions.session_index x WHERE x.org_id=p_row->>'org_id' AND x.workspace_id=p_row->>'workspace_id'
   AND x.harness=p_row->>'harness' AND x.session_id=p_row->>'session_id' AND x.machine_id=p_row->>'machine_id' FOR UPDATE;
  IF NOT FOUND OR s.manifest_key=p_row->>'manifest_key' OR s.storage_namespace_sha256 IS NULL THEN RETURN;END IF;
