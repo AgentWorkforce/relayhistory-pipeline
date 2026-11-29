@@ -129,8 +129,8 @@ test("the A2A card renders within the relay's limits, one skill per kind of work
   assert.ok(!script.includes(`/opt/agent-host/${AGENT_CARD_FILE}`), "the card never rides in user data");
 });
 
-test("new issue and pull request watch: both repos, to khaliq-gant, generated and kept out of user data", () => {
-  assert.deepEqual(agent.input.issueWatch, { repos: ["AgentWorkforce/relayhistory-pipeline", "AgentWorkforce/sessions-pipeline-cloud"], notify: "khaliq-gant" });
+test("new issue and pull request watch: pipeline repos and relaygate, to khaliq-gant, generated and kept out of user data", () => {
+  assert.deepEqual(agent.input.issueWatch, { repos: ["AgentWorkforce/relayhistory-pipeline", "AgentWorkforce/sessions-pipeline-cloud", "AgentWorkforce/relaygate"], notify: "khaliq-gant" });
   assert.equal(agent.generated[ISSUE_WATCH_FILE], renderIssueWatch(agent.input.issueWatch!));
   // Since module 0.1.29 the watch covers new pull requests too (pullRequests defaults to true).
   assert.deepEqual(JSON.parse(agent.generated[ISSUE_WATCH_FILE]!).globs, [
@@ -138,17 +138,19 @@ test("new issue and pull request watch: both repos, to khaliq-gant, generated an
     "/github/repos/AgentWorkforce/relayhistory-pipeline/pulls/**",
     "/github/repos/AgentWorkforce/sessions-pipeline-cloud/issues/**",
     "/github/repos/AgentWorkforce/sessions-pipeline-cloud/pulls/**",
+    "/github/repos/AgentWorkforce/relaygate/issues/**",
+    "/github/repos/AgentWorkforce/relaygate/pulls/**",
   ]);
   for (const name of ISSUE_WATCH_KIT_FILES) assert.ok(agent.files.some((f) => f.name === name && f.source === "kit"), `${name} is a kit file`);
   const script = gunzipSync(Buffer.from(userDataBase64(agent, read), "base64")).toString("utf8");
   assert.ok(!script.includes(`cat > /opt/agent-host/${ISSUE_WATCH_FILE}`), "the watch never rides in user data");
 });
 
-test("repo stewardship: both repos, the kit's default sweep thresholds, generated and kept out of user data", () => {
-  const repos = ["AgentWorkforce/relayhistory-pipeline", "AgentWorkforce/sessions-pipeline-cloud"];
-  assert.deepEqual(agent.input.stewardship, { repos });
+test("repo stewardship: pipeline repos and relaygate, proactive sweep thresholds, generated and kept out of user data", () => {
+  const repos = ["AgentWorkforce/relayhistory-pipeline", "AgentWorkforce/sessions-pipeline-cloud", "AgentWorkforce/relaygate"];
+  assert.deepEqual(agent.input.stewardship, { repos, stale: { everyHours: 1, goingStaleHours: 6, blockedHours: 1 } });
   const s = stewardship(agent.input);
-  assert.deepEqual(s, { repos, owners: [], watch: true, stale: { everyHours: 4, goingStaleHours: 24, staleDays: 3, blockedHours: 6, maxPrs: 30 }, relatedAgents: [] });
+  assert.deepEqual(s, { repos, owners: [], watch: true, stale: { everyHours: 1, goingStaleHours: 6, staleDays: 3, blockedHours: 1, maxPrs: 30 }, relatedAgents: [] });
   assert.equal(agent.generated[STEWARDSHIP_FILE], renderStewardship(s!));
   // The explicit issueWatch, not stewardship's own watch, is the one the lead runs.
   assert.equal(issueWatchConfig(agent.input), agent.input.issueWatch);

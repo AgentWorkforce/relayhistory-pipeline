@@ -41,16 +41,16 @@ export default defineLayeredAgent({
   // The first repo is the lead's working directory and the ledger's
   // repository (LEDGER_REPO=~/build/sessions-pipeline).
   repos: ["AgentWorkforce/sessions-pipeline", "AgentWorkforce/sessions-pipeline-cloud"],
-  // New issues in either repo wake the lead, which DMs khaliq-gant on the
+  // PRs and issues in the pipeline repos and relaygate wake the lead, which DMs khaliq-gant on the
   // relay (module 0.1.20, "New-issue watch"). Rendered to issue-watch.json
   // and delivered by hot update, never in the user data.
-  issueWatch: { repos: ["AgentWorkforce/relayhistory-pipeline", "AgentWorkforce/sessions-pipeline-cloud"], notify: "khaliq-gant" },
+  issueWatch: { repos: ["AgentWorkforce/relayhistory-pipeline", "AgentWorkforce/sessions-pipeline-cloud", "AgentWorkforce/relaygate"], notify: "khaliq-gant" },
   // Repo stewardship (module 0.1.29, on by default): a timer sweeps these
   // repos' open pull requests and hands the lead the stale or blocked ones to
   // chase. Listed so the sweep uses the renamed repo, not `repo`; the explicit
   // issueWatch above stays the lead's watch. Rendered to stewardship.json and
   // delivered by hot update, never in the user data.
-  stewardship: { repos: ["AgentWorkforce/relayhistory-pipeline", "AgentWorkforce/sessions-pipeline-cloud"] },
+  stewardship: { repos: ["AgentWorkforce/relayhistory-pipeline", "AgentWorkforce/sessions-pipeline-cloud", "AgentWorkforce/relaygate"], stale: { everyHours: 1, goingStaleHours: 6, blockedHours: 1 } },
   // Lead session rotation (module 0.1.35, on by default): sessionRotation is
   // left unset, so the lead rotates at the kit's defaults (60,000 events or
   // 48 MiB) and the env file carries no LEAD_ROTAT* line.
