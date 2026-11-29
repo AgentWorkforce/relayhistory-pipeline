@@ -96,20 +96,23 @@ describe("ordered consumer, real search stage, skip-current on", () => {
     expect(r.fake.dump()).toEqual(indexedB);
   }, 120_000);
 
-  test("control: physically current (A still live), a delayed A is skipped by skip-current as before", async () => {
+  test("control: physically current (A still live, EVERY live row read in the batch), delayed events are skipped by skip-current as before", async () => {
+    // Deployed d97284b2 rule (candidate 2): proof needs every live pointer row of the scope read in this batch, so the
+    // control delivers each key's live revision event (a single key's event leaves the siblings unread: no proof; that
+    // case is consumer-physical-currency.pglite.test.ts).
     const r = await hostedRig(x, cleanup);
-    const key = x.keys[0]!;
-    const aEtag = await etagOf(key);
     await r.tick({});
     expect((await indexSearchScope(SCOPE, r.search())).complete).toBe(true);
     const before = r.fake.dump();
     const reads = r.reads.count;
-    const event: RevisionEvent = { key, etag: aEtag, revision: (await readManifest(key)).revision, committedAt: new Date().toISOString(), source: "writer" };
-    const result = await dispatchSqsBatch([record(event)], r.consumer({ skipCurrent: true }), wiring);
+    r.fake.calls.length = 0;
+    const records = await Promise.all(x.keys.map(async (key) => record({ key, etag: await etagOf(key), revision: (await readManifest(key)).revision, committedAt: new Date().toISOString(), source: "writer" } as RevisionEvent)));
+    const result = await dispatchSqsBatch(records, r.consumer({ skipCurrent: true }), wiring);
     expect(result).toEqual({ batchItemFailures: [] });
+    expect(r.fake.calls.length).toBe(0);
     expect(r.fake.dump()).toEqual(before);
-    // The pointer stage read the manifest; the search stage read nothing (skip-current held).
-    expect(r.reads.count - reads).toBeLessThanOrEqual(1);
+    // The pointer stage read each manifest; the search stage read nothing (skip-current held).
+    expect(r.reads.count - reads).toBeLessThanOrEqual(x.keys.length);
   }, 120_000);
 
   // Standard-path parity (Skip 252405604327505920): the physical pointer-row currency check now runs on the standard
