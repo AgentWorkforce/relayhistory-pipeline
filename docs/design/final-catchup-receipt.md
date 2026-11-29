@@ -31,7 +31,11 @@ Revision 2 folds in these reviews:
 - **U4.** Slot B, so that release-before-publish (R then P) does not reopen SQL admission (§1.4). Tool owner's call
   (fb18fa9e03bd / d88801e9f562): REFUSE until slot B lands. An operator-closed HTTP admission is NOT accepted as
   evidence: nothing durable binds it to the epoch, and it cannot be re-verified under the org key. An operator-evidence
-  path would be a separate reviewed decision, never a tool default.
+  path would be a separate reviewed decision, never a tool default. The 062320 owner rules the same (b52e58cca73a):
+  between R and P, 062320's `_check` reopens EVERY class for the org: SQL publication (publication_claim, publish),
+  seed_proven_records, commit_revisions, and any direct owner caller. HTTP configuration closes none of them. An
+  interim alternative before slot B would need a recorded, verified stop of every reopened class. That is the
+  lander's ruling to make.
 
 ## 1. Binding
 
