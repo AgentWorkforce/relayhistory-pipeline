@@ -200,6 +200,29 @@ later run is not a disposition. For `drained`, `settled` and `pre_reset`, REFUSE
   forward scope capture (`cutover_erasure_scopes`, the scoped-revocation design). It could attribute only erasures
   recorded AFTER 062560 is applied, never reconstruct earlier history, and it would also need SQL's per-stage session
   list (the missing evidence named before). Until such a proposal is reviewed, O1 REFUSES.
+
+  **O1 proposal inputs, recorded and NOT adopted** (062340 owner 79bfcdbec259; their O1 ruling to the lander is
+  5a4fc629ab64). The refusal stands until the lander rules.
+  - **The session list.** `ingest_stage_intents` (stage_token, claim_token, stage_sha256, group_ordinals,
+    `receipt_state = 'acknowledged'`) joined to `ingest_claim_attempts.records` on the claim. Each record carries
+    `ord`, `source` and `session_id`, and is written once at claim insert. `group_ordinals` is never updated.
+    - TO CONFIRM (ingest owner): that `group_ordinals` index the records' `ord`.
+    - `ingest_claim_sessions` is a weaker superset fallback. It is complete only when its policy has `write_enabled`
+      set and `backfill_complete_at` not null, read in the verify snapshot.
+  - **Survival.** Session-scope erases delete neither table. A user- or org-scope erase covering the stage's single
+    (org, workspace, user, origin, batch) covers the whole stage on its own, so no list is needed.
+  - **The one loss path is retirement.** `records` becomes NULL once every stage intent of the claim is redacted.
+    The list is then recoverable from the S3 archive object, verified against `records_sha256`.
+    - TO CONFIRM (ingest owner): whether erasure or redaction can delete that archive.
+  - **The scope must come from the SOURCE rows** (for example the `upload_deletions` row for the session), not from
+    062340 history, which has no scope. A covering source row that was later updated or deleted cannot be proven, and
+    refuses.
+  - **Refusals if adopted:**
+    - `stage_list_missing`: no intent row, and no user- or org-scope erase covering the user;
+    - `stage_list_unrecoverable`: records NULL and the archive absent, or a sha mismatch;
+    - an unproven ordinal mapping, or an ordinal with no record;
+    - an incomplete fallback policy;
+    - any list input read outside the verify snapshot.
 - **`superseded`.** Excluded from `stages` and listed in `superseded` (§2.1).
 - Every other terminal or non-terminal state REFUSES.
 
@@ -429,6 +452,22 @@ The combined execute refuses before `_marker_attempt` unless EVERY row passes. T
 (the current criteria), or is the reader-visibility-only guarantee acceptable? That guarantee is token fencing (§4.2)
 plus create-only chunks and markers, CAS manifests (still subject to B), and P1 to P4. If it is acceptable, the
 lander's disposition must state the revised criterion for D.
+
+## 5c. Pre-flight before hold install (wave planning; tool owner 8ec90bacb679)
+
+Under current history the three `erase_*` refusals are permanent for the epoch (§2.2). So an org where a user or
+session erase removed an acknowledged stage after its acknowledgement CANNOT complete wave 1. Without a pre-check, it
+would fail at the marker step, after the hold, seal and FULL have already happened.
+
+- **The check.** Before `_install`, the tool runs a READ-ONLY PRE-FLIGHT for each org: the verifier (§2.2) in a
+  pre-flight mode, over the org's acknowledged stages, writing nothing.
+- **What refuses install** (`preflight_erase_refusal`): any acknowledged stage whose object is missing, or whose marker
+  exists but is not a valid `buffered-drained` one. That is the condition behind `erase_*`. Undrained stages (no marker
+  yet) are fine: the final drain handles them.
+- **It is ADVISORY.** It runs before the hold, so new erasures can still arrive. It saves an outage only. It does not
+  replace the binding checks at the marker, which repeat everything under the lease and the fixed snapshot.
+- **Where it sits.** Owner: sessions-wave-tooling (the installer), calling the verifier's pre-flight mode. That mode is
+  mine, built with the verifier on assignment.
 
 ## 6. Checkpoints
 
