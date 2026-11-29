@@ -12,7 +12,8 @@
  *     durable, commit-bound per-effect eligibility the S3 batch record must carry); the replay barrier (every
  *     erasure the claim's bound sees must already be in the fence the claim read: `applied`, recorded at prepare,
  *     never replaced later); no erasure after the bound; the hold live. Idempotent, and it rechecks revocation.
- *   - the applied marker is an explicit SET of applied erasure-history entries for one fence instance (not a snapshot:
+ *   - the applied marker is an explicit SET of applied erasure-history EFFECTS (per-row identity, not per xid: one
+ *     transaction may carry several effects of one org) for one fence instance (not a snapshot:
  *     a snapshot shows transaction visibility, not a successful S3 replay). Holes and out-of-order application show
  *     as missing members; a recreated fence (another instance) certifies nothing the claim recorded.
  *   - the activation attestation is the batch record re-read, and the authority extracts the ONE group entry for this
@@ -25,18 +26,23 @@ CREATE TABLE direct_proof.effects (
   attempt int NOT NULL, token text NOT NULL, bound pg_snapshot NOT NULL,
   -- The claim's fence read: its fence instance and generation, and the EXPLICIT set of erasure-history entries that
   -- fence certifies as applied (by xid), never a snapshot: holes stay visible as missing members.
-  fence_instance text NOT NULL, epoch int NOT NULL, resets int NOT NULL, applied xid8[] NOT NULL,
+  fence_instance text NOT NULL, epoch int NOT NULL, resets int NOT NULL, applied text[] NOT NULL,
   state text NOT NULL CHECK (state IN ('prepared', 'visible', 'refused')), activation_snapshot pg_snapshot,
   PRIMARY KEY (effect_org, chunk_key));
 CREATE FUNCTION direct_proof.history_after(p_org text, p_snap pg_snapshot) RETURNS boolean LANGUAGE sql STABLE AS $$
   SELECT EXISTS (SELECT 1 FROM sessions.ingest_org_erasure_history h WHERE h.erased_org = p_org AND NOT pg_visible_in_snapshot(h.xid, p_snap)) $$;
--- The replay barrier: an erasure visible in the claim's bound that the fence it read does not certify as applied
--- (not a member of its applied set). Membership, not a watermark: an earlier erase applied late is a hole, refused.
-CREATE FUNCTION direct_proof.stale_claim(p_org text, p_bound pg_snapshot, p_applied xid8[]) RETURNS boolean LANGUAGE sql STABLE AS $$
+-- Per-EFFECT identity of one erasure-history row. 062340 gives rows only the transaction's xid (shared by every effect
+-- of one transaction, no uniqueness), so the stand-in uses (xid, ctid): stable because the history is insert-only
+-- (no UPDATE, no DELETE, TRUNCATE refused). Production needs a real per-row identity column (B's forward migration).
+CREATE FUNCTION direct_proof.effect_id(p_xid xid8, p_ctid tid) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT p_xid::text || ':' || p_ctid::text $$;
+-- The replay barrier: an erasure EFFECT visible in the claim's bound that the fence it read does not certify as
+-- applied. Complete enumeration by effect, never by transaction: the first applied effect of a transaction never
+-- certifies its siblings.
+CREATE FUNCTION direct_proof.stale_claim(p_org text, p_bound pg_snapshot, p_applied text[]) RETURNS boolean LANGUAGE sql STABLE AS $$
   SELECT EXISTS (SELECT 1 FROM sessions.ingest_org_erasure_history h WHERE h.erased_org = p_org
-                  AND pg_visible_in_snapshot(h.xid, p_bound) AND NOT (h.xid = ANY (p_applied))) $$;
+                  AND pg_visible_in_snapshot(h.xid, p_bound) AND NOT (direct_proof.effect_id(h.xid, h.ctid) = ANY (p_applied))) $$;
 CREATE FUNCTION direct_proof.prepare(p_org text, p_chunk text, p_session text, p_digest text, p_sha text, p_attempt int, p_token text,
-  p_bound pg_snapshot, p_instance text, p_epoch int, p_resets int, p_applied xid8[]) RETURNS text LANGUAGE plpgsql VOLATILE AS $$
+  p_bound pg_snapshot, p_instance text, p_epoch int, p_resets int, p_applied text[]) RETURNS text LANGUAGE plpgsql VOLATILE AS $$
 DECLARE r direct_proof.effects%ROWTYPE;
 BEGIN
   PERFORM pg_advisory_xact_lock(sessions.ingest_org_admission_hold_key(p_org));

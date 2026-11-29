@@ -30,16 +30,21 @@ async function fixture() {
   await f.db.query("SELECT sessions.ingest_org_admission_hold_install($1, gen_random_uuid())", [ORG]);
   const q = async (sql: string, p: unknown[] = []) => (await f.db.query<Record<string, unknown>>(sql, p as never)).rows[0]!;
   const snap = async () => String((await q("SELECT pg_current_snapshot()::text s")).s);
-  /** A SQL-only erasure; returns its history xid (the identity the fence's applied set certifies). */
-  const erase = async (session: string) => {
-    await f.db.query("INSERT INTO sessions.upload_deletions (org_id, workspace_id, user_id, origin_id, source, session_id) VALUES ($1,'ws','u','o','claude',$2)", [ORG, session]);
-    return String((await q("SELECT xid::text x FROM sessions.ingest_org_erasure_history WHERE erased_org = $1 ORDER BY at DESC LIMIT 1", [ORG])).x);
+  /** A SQL-only erasure; returns the per-effect identities of the history rows it created (the fence certifies these). */
+  const erase = async (...sessions: string[]) => {
+    const before = new Set(await ids());
+    // One transaction: several sessions give several effects sharing ONE xid.
+    await f.db.exec("BEGIN");
+    for (const s of sessions) await f.db.query("INSERT INTO sessions.upload_deletions (org_id, workspace_id, user_id, origin_id, source, session_id) VALUES ($1,'ws','u','o','claude',$2)", [ORG, s]);
+    await f.db.exec("COMMIT");
+    return (await ids()).filter((i) => !before.has(i));
   };
+  const ids = async () => (await f.db.query<{ i: string }>("SELECT direct_proof.effect_id(xid, ctid) i FROM sessions.ingest_org_erasure_history WHERE erased_org = $1", [ORG])).rows.map((r) => r.i);
   const claim = async (attempt: number, token: string, o: Partial<Claim> = {}): Promise<Claim> =>
     ({ attempt, token, bound: o.bound ?? await snap(), instance: o.instance ?? "F1", epoch: o.epoch ?? 0, resets: o.resets ?? 0, applied: o.applied ?? [] });
   const prepare = async (chunk: string, session: string, c: Claim, o: { digest?: string; sha?: string } = {}) =>
-    String((await q("SELECT direct_proof.prepare($1,$2,$3,$4,$5,$6,$7,$8::pg_snapshot,$9,$10,$11,$12::xid8[]) r",
-      [ORG, chunk, session, o.digest ?? DIGEST, o.sha ?? `sha-${chunk}`, c.attempt, c.token, c.bound, c.instance, c.epoch, c.resets, `{${c.applied.join(",")}}`])).r);
+    String((await q("SELECT direct_proof.prepare($1,$2,$3,$4,$5,$6,$7,$8::pg_snapshot,$9,$10,$11,$12::text[]) r",
+      [ORG, chunk, session, o.digest ?? DIGEST, o.sha ?? `sha-${chunk}`, c.attempt, c.token, c.bound, c.instance, c.epoch, c.resets, c.applied])).r);
   /** The re-read batch record of claim `c`, committed, with its per-group entries. */
   const record = (c: Claim, groups: Group[], o: { state?: string; digest?: string; instance?: string } = {}) =>
     ({ state: o.state ?? "committed", attempt: c.attempt, token: c.token, digest: o.digest ?? DIGEST, fenceInstance: o.instance ?? c.instance, groups });
@@ -109,12 +114,13 @@ describe("direct writer: prepare never serves; activation binds the exact group 
   test("replay barrier: an erase in the bound that the claim's fence does not certify as applied refuses; a later replay cannot qualify the stale claim; a new claim can", async () => {
     const x = await fixture();
     const e1 = await x.erase("s-other");
+    expect(e1).toHaveLength(1);
     const stale = await x.claim(1, "T1", { applied: [] });
     expect(await x.prepare("c-s1", "s1", stale)).toBe("prepared");
     expect(await x.activate("c-s1", stale, x.record(stale, [x.grp("c-s1", "s1")]))).toBe("refused_stale_claim");
     expect(await x.activate("c-s1", stale, x.record(stale, [x.grp("c-s1", "s1")]))).toBe("refused_stale_claim"); // the replay since does not help
     expect(await x.verdict("c-s1")).toBe("absent");
-    const fresh = await x.claim(2, "T2", { applied: [e1] });
+    const fresh = await x.claim(2, "T2", { applied: e1 });
     expect(await x.prepare("c-s1", "s1", fresh)).toBe("prepared");
     expect(await x.activate("c-s1", fresh, x.record(fresh, [x.grp("c-s1", "s1")]))).toBe("visible");
   });
@@ -123,10 +129,10 @@ describe("direct writer: prepare never serves; activation binds the exact group 
     const x = await fixture();
     const early = await x.erase("s-a");
     const late = await x.erase("s-b");
-    const c = await x.claim(1, "T1", { applied: [late] });
+    const c = await x.claim(1, "T1", { applied: late });
     expect(await x.prepare("c-s1", "s1", c)).toBe("prepared");
     expect(await x.activate("c-s1", c, x.record(c, [x.grp("c-s1", "s1")]))).toBe("refused_stale_claim");
-    const full = await x.claim(2, "T2", { applied: [late, early] });
+    const full = await x.claim(2, "T2", { applied: [...late, ...early] });
     expect(await x.prepare("c-s1", "s1", full)).toBe("prepared");
     expect(await x.activate("c-s1", full, x.record(full, [x.grp("c-s1", "s1")]))).toBe("visible");
   });
@@ -134,7 +140,7 @@ describe("direct writer: prepare never serves; activation binds the exact group 
   test("fence recreation: the commit's record names another fence instance than the claim read, so it is refused; a claim on the new instance must re-certify", async () => {
     const x = await fixture();
     const e1 = await x.erase("s-x");
-    const c = await x.claim(1, "T1", { instance: "F1", applied: [e1] });
+    const c = await x.claim(1, "T1", { instance: "F1", applied: e1 });
     expect(await x.prepare("c-s1", "s1", c)).toBe("prepared");
     expect(await x.activate("c-s1", c, x.record(c, [x.grp("c-s1", "s1")], { instance: "F2" }))).toBe("refused_evidence");
     const onF2 = await x.claim(2, "T2", { instance: "F2", applied: [] });
@@ -150,11 +156,31 @@ describe("direct writer: prepare never serves; activation binds the exact group 
     const e = await x.erase("s1");
     expect(await x.activate("c-s1", c, x.record(c, [x.grp("c-s1", "s1")]))).toBe("refused_erased");
     expect(await x.verdict("c-s1")).toBe("absent");
-    const c2 = await x.claim(1, "T1", { applied: [e] });
+    const c2 = await x.claim(1, "T1", { applied: e });
     expect(await x.prepare("c-s2", "s2", c2)).toBe("prepared");
     expect(await x.activate("c-s2", c2, x.record(c2, [x.grp("c-s2", "s2")]))).toBe("visible");
     await x.erase("s2");
     expect(await x.activate("c-s2", c2, x.record(c2, [x.grp("c-s2", "s2")]))).toBe("revoked");
     expect(await x.verdict("c-s2")).toBe("revoked");
+  });
+
+  test("two erasure effects of one org in ONE transaction (one shared xid): applying only one never certifies the other; replay after a crash between applications", async () => {
+    const x = await fixture();
+    const both = await x.erase("s-a", "s-b"); // one transaction, two effects
+    expect(both).toHaveLength(2);
+    expect(new Set(both.map((i) => i.split(":")[0])).size).toBe(1); // the same xid
+    // The mirror applied the first effect, then crashed before the second: the fence certifies one effect only.
+    const half = await x.claim(1, "T1", { applied: [both[0]!] });
+    expect(await x.prepare("c-s1", "s1", half)).toBe("prepared");
+    expect(await x.activate("c-s1", half, x.record(half, [x.grp("c-s1", "s1")]))).toBe("refused_stale_claim");
+    // MUTATION: a per-xid certificate would have passed here (the shared xid is already "applied").
+    const perXid = await x.q(`SELECT EXISTS (SELECT 1 FROM sessions.ingest_org_erasure_history h WHERE h.erased_org = $1
+      AND NOT (h.xid::text = ANY ($2::text[]))) AS stale`, [ORG, [both[0]!.split(":")[0]]]);
+    expect(perXid.stale).toBe(false);
+    // The replay after the crash applies the second effect; the stale claim stays refused, a new claim proceeds.
+    expect(await x.activate("c-s1", half, x.record(half, [x.grp("c-s1", "s1")]))).toBe("refused_stale_claim");
+    const complete = await x.claim(2, "T2", { applied: both });
+    expect(await x.prepare("c-s1", "s1", complete)).toBe("prepared");
+    expect(await x.activate("c-s1", complete, x.record(complete, [x.grp("c-s1", "s1")]))).toBe("visible");
   });
 });
