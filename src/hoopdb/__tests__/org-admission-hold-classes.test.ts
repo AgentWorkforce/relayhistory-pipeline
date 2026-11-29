@@ -45,7 +45,33 @@ export function effectiveCheckedBodies(sources?: ReadonlyArray<readonly [string,
 const HOLD_CALL = /^((?:(?!--)[^\n])*?)\bPERFORM sessions\.ingest_org_admission_hold_check\((.+?),'([a-z]+)'\);(?: END IF;)? -- 062320 org admission hold$/gmu;
 function effectiveHoldCalls(latest: Map<string, string>): Map<string, Array<{ org: string; cls: string }>> {
   const out = new Map<string, Array<{ org: string; cls: string }>>();
-  for (const [sig, chunk] of latest) out.set(sig, [...chunk.matchAll(HOLD_CALL)].map((m) => ({ org: m[2]!, cls: m[3]! })));
+  for (const [sig, chunk] of latest) out.set(sig, [...withoutBlockComments(chunk).matchAll(HOLD_CALL)].map((m) => ({ org: m[2]!, cls: m[3]! })));
+  return out;
+}
+
+/**
+ * SQL text with every block comment (PostgreSQL nests them: /* a /* b *\/ c *\/) replaced by spaces, newlines kept
+ * so line structure (and the marker association) survives. Single-quoted strings ('' escapes) and -- line comments
+ * are skipped as text, so a "/*" inside either does not open a comment. An unterminated block comment blanks the rest.
+ */
+export function withoutBlockComments(sql: string): string {
+  let out = "", i = 0, depth = 0;
+  while (i < sql.length) {
+    const c = sql[i]!, two = sql.slice(i, i + 2);
+    if (depth > 0) {
+      if (two === "/*") { depth++; out += "  "; i += 2; continue; }
+      if (two === "*/") { depth--; out += "  "; i += 2; continue; }
+      out += c === "\n" ? "\n" : " "; i++; continue;
+    }
+    if (two === "/*") { depth = 1; out += "  "; i += 2; continue; }
+    if (two === "--") { const end = sql.indexOf("\n", i); const stop = end < 0 ? sql.length : end; out += sql.slice(i, stop); i = stop; continue; }
+    if (c === "'") {
+      let j = i + 1;
+      while (j < sql.length) { if (sql[j] === "'" && sql[j + 1] === "'") { j += 2; continue; } if (sql[j] === "'") break; j++; }
+      out += sql.slice(i, j + 1); i = j + 1; continue;
+    }
+    out += c; i++;
+  }
   return out;
 }
 /** The effective bodies themselves (latest definition per exact signature, migration order from 062320). */
@@ -142,10 +168,24 @@ test("negative: dropping or misclassifying a later guard (Azure begin, replaced 
     // The call commented out while the marker text survives: no executable check, so it must fail too.
     ["replaced generic begin call commented out, marker kept", GENERIC, edit(MARK, "-- " + MARK, 0)],
     ["Azure begin call commented out, marker kept", AZURE, edit(MARK, "-- " + MARK, 1)],
+    // Block comments: single-line, multi-line (marker on its own commented line) and nested.
+    ["generic begin call in a block comment", GENERIC, edit(MARK, "/* " + MARK + "\n */", 0)],
+    ["Azure begin call in a block comment", AZURE, edit(MARK, "/* " + MARK + "\n */", 1)],
+    ["Azure begin call in a multi-line block comment", AZURE, edit(MARK, "/*\n" + MARK + "\n*/", 1)],
+    ["Azure begin call in a nested block comment", AZURE, edit(MARK, "/* outer /* inner */\n" + MARK + "\n*/", 1)],
   ] as const) {
     const classes = effectiveByName(sources).get(fn);
     expect([label, classes?.every((c) => c === wantedEffective().get(fn))]).toEqual([label, false]);
   }
+});
+
+test("withoutBlockComments: nested and multi-line comments blank, strings and line comments are not comment openers", () => {
+  expect(withoutBlockComments("a /* x /* y */ z */ b")).toBe("a " + " ".repeat("/* x /* y */ z */".length) + " b");
+  expect(withoutBlockComments("a /*\nx\n*/ b").split("\n").length).toBe(3);
+  expect(withoutBlockComments("s := '/* not a comment';\nPERFORM f();")).toBe("s := '/* not a comment';\nPERFORM f();");
+  expect(withoutBlockComments("x; -- /* not a comment\nPERFORM f();")).toBe("x; -- /* not a comment\nPERFORM f();");
+  expect(withoutBlockComments("q := 'it''s /*';\nPERFORM f();")).toBe("q := 'it''s /*';\nPERFORM f();");
+  expect(withoutBlockComments("/* never closed\nPERFORM f();").trim()).toBe("");
 });
 
 test("a delegating entry's checked body is itself classified or owner-checked", () => {
