@@ -7,14 +7,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
-import { AGENT_CARD_FILE, HOT_UPDATE_LANE_FILES, OPTIONAL_KIT_FILES, DEFAULT_LEAD_MODEL, DEFAULT_SESSION_ROTATION, DELEGATION_KIT_FILES, EC2_USER_DATA_ENCODED_LIMIT, ISSUE_WATCH_FILE, ISSUE_WATCH_KIT_FILES, RELAY_SESSIONS_KIT_FILES, STEWARDSHIP_FILE, STEWARDSHIP_KIT_FILES, WORKER_KIT_FILES, decide, fileReader, hostBoundaryPolicy, hostRolePolicy, hostRoleProps, hostTemplate, issueWatchConfig, leadHarness, networkParams, renderAgentCard, renderIssueWatch, renderStewardship, sessionRotationEnvLines, stewardship, userDataBase64 } from "@agentworkforce/layered-agent";
+import { AGENT_CARD_FILE, HOT_UPDATE_LANE_FILES, OPTIONAL_KIT_FILES, DEFAULT_LEAD_MODEL, DEFAULT_SESSION_ROTATION, DELEGATION_KIT_FILES, EC2_USER_DATA_ENCODED_LIMIT, ORCHESTRATOR_FILE, ISSUE_WATCH_FILE, ISSUE_WATCH_KIT_FILES, RELAY_SESSIONS_KIT_FILES, STEWARDSHIP_FILE, STEWARDSHIP_KIT_FILES, WORKER_KIT_FILES, decide, fileReader, hostBoundaryPolicy, hostRolePolicy, hostRoleProps, hostTemplate, issueWatchConfig, leadHarness, networkParams, renderAgentCard, renderIssueWatch, renderStewardship, sessionRotationEnvLines, stewardship, userDataBase64 } from "@agentworkforce/layered-agent";
 import agent from "../agent.config.ts";
 
 const AGENT_DIR = fileURLToPath(new URL("..", import.meta.url));
@@ -26,22 +26,41 @@ const repoFile = (name: string) => readFileSync(new URL(`../../${name}`, import.
 // same rule the layered-agents module tests (relay workers add ~8 KB).
 const USER_DATA_BUDGET = 23_600;
 
-test("the installed kit follows PR lifecycle events with this lane's generated watch", () => {
-  const dir = mkdtempSync(join(tmpdir(), "lane-pr-watch-"));
+test("the installed lead composes lifecycle stewardship with Skip's assignment routing", () => {
+  const dir = mkdtempSync(join(tmpdir(), "lane-pr-lead-"));
   try {
-    writeFileSync(join(dir, ISSUE_WATCH_FILE), agent.generated[ISSUE_WATCH_FILE]!);
-    writeFileSync(join(dir, STEWARDSHIP_FILE), agent.generated[STEWARDSHIP_FILE]!);
-    writeFileSync(join(dir, "issue-watch.sh"), read({ name: "issue-watch.sh", source: "kit" }));
-    const prompt = execFileSync("bash", [join(dir, "issue-watch.sh"), "--prompt"], {
-      env: { ...process.env, LAYERED_KIT: dir }, encoding: "utf8",
+    const state = join(dir, "lead-state");
+    const home = join(dir, "home");
+    mkdirSync(home);
+    for (const name of ["lead-run.sh", "lead-start.md", "delegation.md", "orchestration.md", "stewardship.md", "issue-watch.sh"]) {
+      writeFileSync(join(dir, name), read({ name, source: "kit" }));
+    }
+    chmodSync(join(dir, "issue-watch.sh"), 0o700);
+    for (const name of [ISSUE_WATCH_FILE, STEWARDSHIP_FILE, ORCHESTRATOR_FILE]) {
+      assert.ok(agent.generated[name], `${name} must be generated`);
+      writeFileSync(join(dir, name), agent.generated[name]!);
+    }
+    writeFileSync(join(dir, "lead-prompt.md"), read({ name: "lead-prompt.md", source: "lane" }));
+    // Stop at the supervisor boundary: no harness, credentials, Relay or service is started.
+    writeFileSync(join(dir, "headless.py"), "import sys; assert sys.argv[1] == 'run'\n");
+    execFileSync("bash", [join(dir, "lead-run.sh")], {
+      env: { ...process.env, HOME: home, LAYERED_KIT: dir, LAYERED_LEAD_STATE: state, LEAD_HARNESS: "claude", RELAY_NAME: "lane-pr-test" },
     });
-    for (const repo of JSON.parse(agent.generated[STEWARDSHIP_FILE]!).repos) assert.ok(prompt.includes(repo));
-    assert.match(prompt, /head updates, reviews, completed checks/);
-    assert.match(prompt, /Record merged or closed outcomes in the ledger/);
-    assert.doesNotMatch(prompt, /ignore every other event/);
-    const policy = read({ name: "stewardship.md", source: "kit" });
-    assert.match(policy, /Verify the merge SHA and required\s+post-merge checks, then close the ledger entry/);
-    assert.match(policy, /Never bypass a hold or weaken a required review or approval/);
+    const startup = readFileSync(join(state, "startup.md"), "utf8");
+    for (const repo of JSON.parse(agent.generated[STEWARDSHIP_FILE]!).repos) assert.ok(startup.includes(repo));
+    assert.match(startup, /head updates, reviews, completed checks/);
+    assert.match(startup, /Record merged or closed outcomes in the ledger/);
+    assert.doesNotMatch(startup, /ignore every other event/);
+    const system = readFileSync(join(state, "system.md"), "utf8");
+    assert.ok(system.includes(agent.generated[ORCHESTRATOR_FILE]!));
+    assert.match(system, /`skip` on Agent Relay is the orchestrator/);
+    assert.match(system, /Chase only those it\s+gives back to you, and your own/);
+    assert.match(system, /Proactively triage every open PR/);
+    assert.match(system, /chase only PRs assigned to you or your own/);
+    assert.match(system, /For unassigned work, recommend\s+a named owner and concrete next action to Skip/);
+    assert.match(system, /without duplicate author\/reviewer\s+outreach/);
+    assert.match(system, /Verify the merge SHA and required\s+post-merge checks, then close the ledger entry/);
+    assert.match(system, /Never bypass a hold or weaken a required review or approval/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
