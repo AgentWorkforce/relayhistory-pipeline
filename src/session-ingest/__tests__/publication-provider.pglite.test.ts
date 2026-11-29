@@ -23,6 +23,9 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { FakeAzureBlob, FAKE_ENDPOINT } from "../../migration/__tests__/fake-azure-blob.ts";
 import { azureStorageNamespace } from "../../shared/storage-namespace.ts";
+import { hoopDbSessionIndex } from "../../hoopdb/index.ts";
+import type { HoopDb } from "../../shared/db.ts";
+import { objectStoreManifestReader } from "../../shared/vendor.ts";
 import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts";
 import { createAzureBlobStore, createS3Store, type ObjectStore } from "../../../packages/object-store/src/index.ts";
 import { derivedSchemaAssets } from "../../session-pipeline/derived-schema.ts";
@@ -382,6 +385,23 @@ test("integrated Azure (S2a 062530 + S2b): the real portable publisher on native
     const beforeNext = fake.requests.length;
     expect((await turns(AZ_READ, TENANT_B, AZ_SESSION)).status).toBe(200);
     expect(fake.requests.slice(beforeNext).some((r) => r.method === "GET" && decodeURIComponent(r.url.pathname).endsWith(`/${fake.container}/${next.manifest_key}`))).toBe(true);
+    // The consumer's object-landed path for a MANAGED key: the indexer re-reads under final publication authority with a
+    // cached reader. It must carry the configured store's namespace capability (never one from the message or
+    // manifest), write through the qualified path, and keep the stamp; without the capability it refuses.
+    const capability = azureStorageNamespace({ account: fake.account, container: fake.container, endpoint: FAKE_ENDPOINT }, "96bulls");
+    const base = objectStoreManifestReader(azureLocker, { provider: "azure", bucket: fake.container });
+    const m = (await base.read(next.manifest_key))!.manifest;
+    const idb = { query: (t: string, a?: unknown[]) => owner(t, a) } as unknown as HoopDb;
+    const managedIndex = (reader: typeof base) => hoopDbSessionIndex({ db: idb, reader, current: () => undefined, brief: null,
+      queue: { backend: "memory", send: async () => {}, sendBatch: async () => {} } as never,
+      publication: { schemaGeneration: GEN, transact: (work) => db.transaction((tx) => work({ query: (t: string, a?: unknown[]) => tx.query(t, a as never) } as never)) as never } });
+    const landedPointer = { traceId: m.trace_id, workspaceId: next.workspace_id, harness: next.harness, sessionId: next.session_id, machineId: next.machine_id, manifestKey: next.manifest_key, provider: "azure", bucket: fake.container };
+    const landedCtx = { traceId: m.trace_id, orgId: next.org_id, workspaceId: next.workspace_id, harness: next.harness, sessionId: next.session_id, machineId: next.machine_id };
+    await expect(managedIndex(base).upsertRawPointer(landedPointer as never, landedCtx as never)).rejects.toMatchObject({ code: "storage_namespace_invalid" });
+    // With the capability: no throw (before the fix the cached reader dropped it and this threw storage_namespace_invalid).
+    await managedIndex(Object.assign(objectStoreManifestReader(azureLocker, { provider: "azure", bucket: fake.container }), { storageNamespace: capability })).upsertRawPointer(landedPointer as never, landedCtx as never);
+    const [after] = (await pointersOf(TENANT_B.orgId)).filter((p: { session_id: string; deleted_at: unknown }) => p.session_id === AZ_SESSION && p.deleted_at === null);
+    expect([after.manifest_key, after.storage_namespace_sha256]).toEqual([next.manifest_key, namespace]);
   } finally {
     azureReadFetch = undefined;
     statSpy.mockRestore();

@@ -163,7 +163,9 @@ function sessionIndex(deps:IndexDeps,authorized:boolean,managedSearch?:ManagedSe
           throw Object.assign(Error("publication_pointer_identity"),{code:"publication_pointer_identity"});
         const evidence=publicationEvidence(ctx.orgId,pointer.manifestKey,m,config.schemaGeneration);
         // Hydration above; all later reads use the same immutable RAM manifest.
-        const cached:ManifestReader={provider:deps.reader.provider,bucket:deps.reader.bucket,async read(key){
+        // The configured store's namespace capability travels with the cached reader (never from the message or manifest).
+        const cached:IndexDeps["reader"]={provider:deps.reader.provider,bucket:deps.reader.bucket,
+          ...(deps.reader.storageNamespace?{storageNamespace:deps.reader.storageNamespace}:{}),async read(key){
           if(key!==pointer.manifestKey)throw new Error("publication_cached_manifest_key");return read;
         }};
         const final=await withPublicationAuthority(config.transact,evidence,async (tx,authority)=>{
