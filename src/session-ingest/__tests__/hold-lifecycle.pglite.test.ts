@@ -308,3 +308,23 @@ test("a stale dry across release and reinstall: a seal or rollback approved for 
   expect((await x.status(A)).hold).toMatchObject({ epoch: live2.epoch, state: "held", sealed_at: null, released_at: null });
   expect(await events2()).toBe(1);
 });
+
+test("a rollback retry after a lost acknowledgment reports rolled_back for its OWN release only (d5 L1)", async () => {
+  const x = await fixture();
+  await x.run("install", { orgs: [A], dryRun: DRY, approved: [{ orgHash: H(A), epochHash: null }] });
+  const e = epochHash((await x.status(A)).hold.epoch);
+  const approved = [{ orgHash: H(A), epochHash: e }];
+  const r1 = await x.run("rollback", { orgs: [A], dryRun: "804", approved, evidence: ROLLBACK_EVIDENCE });
+  expect(by(r1)[H(A)]).toMatchObject({ verdict: "rolled_back", hold: "released", epoch_hash: e });
+  // The COMMIT ack is lost: the same rollback again (same epoch, reason, evidence) is its own release: rolled_back.
+  const r2 = await x.run("rollback", { orgs: [A], dryRun: "804", approved, evidence: ROLLBACK_EVIDENCE });
+  expect(r2.complete).toBe(true);
+  expect(by(r2)[H(A)]).toMatchObject({ verdict: "rolled_back", hold: "released", epoch_hash: e });
+  // Other evidence, or another approved epoch: not this rollback's release, still refused.
+  expect(by(await x.run("rollback", { orgs: [A], dryRun: "805", approved, evidence: "e".repeat(64) }))[H(A)]).toMatchObject({ verdict: "refused", refused: "hold_released" });
+  expect(by(await x.run("rollback", { orgs: [A], dryRun: "806", approved: [{ orgHash: H(A), epochHash: "h_" + "9".repeat(32) }], evidence: ROLLBACK_EVIDENCE }))[H(A)])
+    .toMatchObject({ verdict: "refused", refused: "hold_released" });
+  // One release event only (the retry wrote nothing).
+  const ep = (await x.one("SELECT epoch::text e FROM sessions.ingest_org_admission_holds WHERE held_org=$1", [A])).e;
+  expect((await x.one("SELECT count(*)::int n FROM sessions.ingest_org_admission_hold_events WHERE epoch=$1::uuid AND kind='released'", [ep])).n).toBe(1);
+});
