@@ -425,6 +425,35 @@ describe("accepted-stage pre-flight (design section 5c): one library verdict, be
     expect(await events(x)).toBe(0);
   });
 
+  test("REGRESSION (review of b67f5371): a malformed SUCCESS refuses before the install session; valid empty and nonempty passes are the controls", async () => {
+    const x = await fixture();
+    const c = (a: unknown, d: unknown, u: unknown) => ({ acknowledged: a, drained: d, undrained: u });
+    const bad: [string, unknown][] = [
+      ["no counts", { ok: true }], ["null counts", { ok: true, counts: null }], ["sum mismatch", { ok: true, counts: c(3, 1, 1) }],
+      ["sum below", { ok: true, counts: c(1, 1, 1) }], ["negative", { ok: true, counts: c(0, 1, -1) }], ["fraction", { ok: true, counts: c(1.5, 1, 0.5) }],
+      ["NaN", { ok: true, counts: c(NaN, NaN, NaN) }], ["unsafe", { ok: true, counts: c(2 ** 53, 2 ** 53, 0) }], ["string count", { ok: true, counts: c("1", "1", "0") }],
+      ["extra counts key", { ok: true, counts: { ...c(1, 1, 0), erased: 0 } }], ["missing counts key", { ok: true, counts: { acknowledged: 0, drained: 0 } }],
+      ["extra top key", { ok: true, counts: c(0, 0, 0), code: "preflight_erase_refusal" }], ["ok truthy", { ok: 1, counts: c(0, 0, 0) }],
+      ["array counts", { ok: true, counts: [0, 0, 0] }], ["refusal, unknown code", { ok: false, code: "hold_fanout_unproven", counts: null }],
+      ["refusal, bad counts", { ok: false, code: "preflight_erase_refusal", counts: c(1, 1, 1) }], ["refusal, no counts key", { ok: false, code: "preflight_erase_refusal" }],
+    ];
+    for (const [name, v] of bad) {
+      let sessions = 0;
+      const i = await x.run("install", { orgs: [A], dryRun: DRY, approved: [{ orgHash: H(A), epochHash: null }], preflight: (async () => v) as never,
+        withSession: (fn) => { sessions++; return fn(x.session); } });
+      expect([name, by(i)[H(A)], sessions]).toEqual([name, expect.objectContaining({ verdict: "refused", refused: "preflight_evidence_unavailable", preflight: "refused", hold: "not_read" }), 0]);
+    }
+    expect((await x.status(A)).hold).toBeNull();
+    expect(await events(x)).toBe(0);
+    // The controls: a valid empty pass and a valid nonempty pass install; a valid refusal with counts passes its code through.
+    const i0 = await x.run("install", { orgs: [A], dryRun: DRY, approved: [{ orgHash: H(A), epochHash: null }], preflight: async () => ({ ok: true as const, counts: c(0, 0, 0) as never }) });
+    expect(by(i0)[H(A)]).toMatchObject({ verdict: "installed", preflight: "pass" });
+    const iR = await x.run("install", { orgs: [B], dryRun: DRY, approved: [{ orgHash: H(B), epochHash: null }], preflight: async () => ({ ok: false as const, code: "preflight_erase_refusal" as const, counts: c(3, 1, 1) as never }) });
+    expect(by(iR)[H(B)]).toMatchObject({ refused: "preflight_erase_refusal", preflight: "refused" });
+    const i2 = await x.run("install", { orgs: [B], dryRun: DRY, approved: [{ orgHash: H(B), epochHash: null }], preflight: async () => ({ ok: true as const, counts: c(5, 2, 3) as never }) });
+    expect(by(i2)[H(B)]).toMatchObject({ verdict: "installed", preflight: "pass" });
+  });
+
   test("a pass satisfies nothing else: canonical acceptance and an unproven fan-out still refuse under the key; a clean org installs with preflight pass", async () => {
     const x = await fixture();
     const pass = async () => ({ ok: true as const, counts });
