@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { generateKeyPairSync, createVerify } from "node:crypto";
-import { alertKey, checkOpened, LATE_MS, WARN_AT, type Alert, type AlertDeps, type ForgePr, type NotifyOutcome, type RecordStore } from "../pr-overlap/alert.ts";
+import { alertKey, checkOpened, LATE_MS, LEASE_MS, WARN_AT, type Alert, type AlertDeps, type ForgePr, type NotifyOutcome, type RecordStore } from "../pr-overlap/alert.ts";
 import { alertDm, relaycastNotify, TITLE_MAX } from "../pr-overlap/notify.ts";
 import { modelJudge } from "../pr-overlap/model-judge.ts";
 import { appJwt, githubPrs, installationToken } from "../pr-overlap/github.ts";
@@ -54,39 +54,72 @@ describe("checkOpened", () => {
     expect((await checkOpened(opened, "ours", d, live())).status).toBe("judged-no");
     expect(judged).toHaveLength(1); expect(sent).toHaveLength(0);
   });
-  test("a failed judge records nothing, so the next poll judges again", async () => {
-    let n = 0;
-    const { d, sent } = deps({ judge: async () => (n++ === 0 ? null : { p: 0.95, why: "dup" }) });
-    expect((await checkOpened(opened, "ours", d, live())).status).toBe("judge-failed");
-    expect((await checkOpened(opened, "ours", d, live())).status).toBe("warned");
-    expect(sent).toHaveLength(1);
-  });
-  test("delivery outcomes are reported as they are: 429 and failures are not warnings and are retried next minute", async () => {
+  test("delivery outcomes are reported as they are: 429 and failures are not warnings and are retried after the lease", async () => {
     let now = T0 + 101 * 60_000;
     const outcomes: NotifyOutcome[] = [{ outcome: "rate-limited", status: 429 }, { outcome: "failed", status: 500 }, { outcome: "sent" }];
     const calls: Alert[] = [];
     const { d, judged } = deps({ now: () => new Date(now), notify: async (a) => { calls.push(a); return outcomes.shift()!; } });
     expect(await checkOpened(opened, "ours", d, live())).toMatchObject({ status: "rate-limited", notify: { status: 429 } });
-    expect(await checkOpened(opened, "ours", d, live())).toEqual({ status: "attempt-taken" });
-    now += 60_000;
+    now += 61_000; // a new minute, but the failed holder's lease is still live
+    expect(await checkOpened(opened, "ours", d, live())).toEqual({ status: "delivery-in-flight" });
+    now += LEASE_MS;
     expect(await checkOpened(opened, "ours", d, live())).toMatchObject({ status: "notify-failed", notify: { status: 500 } });
-    now += 60_000;
+    now += LEASE_MS + 1;
     expect((await checkOpened(opened, "ours", d, live())).status).toBe("warned");
-    now += 60_000;
+    now += LEASE_MS + 1;
     expect((await checkOpened(opened, "ours", d, live())).status).toBe("delivered-already");
     expect(calls).toHaveLength(3); expect(judged).toHaveLength(1);
   });
-  test("two triggers in the same minute send once", async () => {
-    const { d, sent } = deps();
-    const both = await Promise.all([checkOpened(opened, "ours", d, live()), checkOpened({ ...opened, via: "github" }, "ours", d, live())]);
-    expect(both.map((r) => r.status).sort()).toEqual(["attempt-taken", "warned"]);
-    expect(sent).toHaveLength(1);
+  test("two triggers with the judge held in flight: one judge call, one send", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    let judgeCalls = 0;
+    const { d, sent } = deps({ judge: async () => { judgeCalls++; await gate; return { p: 0.95, why: "dup" }; } });
+    const first = checkOpened(opened, "ours", d, live());
+    await new Promise((r) => setTimeout(r, 10));
+    expect(await checkOpened({ ...opened, via: "github" }, "ours", d, live())).toEqual({ status: "judge-in-flight" });
+    release();
+    expect((await first).status).toBe("warned");
+    expect(await checkOpened({ ...opened, via: "github" }, "ours", d, live())).toEqual({ status: "delivered-already" });
+    expect(judgeCalls).toBe(1); expect(sent).toHaveLength(1);
   });
-  test("a stored verdict for a different earlier PR is not reused", async () => {
+  test("two triggers with the send held in flight across a minute boundary: one send", async () => {
+    let now = T0 + 101 * 60_000 + 59_000;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    let sends = 0;
+    const { d } = deps({ now: () => new Date(now), notify: async () => { sends++; await gate; return { outcome: "sent" }; } });
+    const first = checkOpened(opened, "ours", d, live());
+    await new Promise((r) => setTimeout(r, 10));
+    now += 2_000; // crosses into the next minute while the first send is in flight
+    expect(await checkOpened({ ...opened, via: "github" }, "ours", d, live())).toEqual({ status: "delivery-in-flight" });
+    release();
+    expect((await first).status).toBe("warned");
+    now += LEASE_MS + 1;
+    expect(await checkOpened({ ...opened, via: "github" }, "ours", d, live())).toEqual({ status: "delivered-already" });
+    expect(sends).toBe(1);
+  });
+  test("racing triggers started together: one judge call, one send", async () => {
+    const { d, sent, judged } = deps();
+    const both = await Promise.all([checkOpened(opened, "ours", d, live()), checkOpened({ ...opened, via: "github" }, "ours", d, live())]);
+    expect(both.map((r) => r.status).sort()).toEqual(["judge-in-flight", "warned"]);
+    expect(sent).toHaveLength(1); expect(judged).toHaveLength(1);
+  });
+  test("a verdict belongs to its pair: a changed best candidate is judged once on its own", async () => {
     const { d, records, judged } = deps();
-    await records.create(`${alertKey("o/r", 41)}/verdict`, { earlier: 39, p: 0.1, why: "other pair" });
+    await records.create(`${alertKey("o/r", 41)}/verdict/39`, { earlier: 39, p: 0.1, why: "other pair" });
     expect((await checkOpened(opened, "ours", d, live())).status).toBe("warned");
     expect(judged).toHaveLength(1);
+    expect(records.keys.has(`${alertKey("o/r", 41)}/verdict/40`)).toBe(true);
+  });
+  test("a failed judge is retried after its lease, never while it is live", async () => {
+    let now = T0 + 101 * 60_000, n = 0;
+    const { d, sent } = deps({ now: () => new Date(now), judge: async () => (n++ === 0 ? null : { p: 0.95, why: "dup" }) });
+    expect((await checkOpened(opened, "ours", d, live())).status).toBe("judge-failed");
+    expect((await checkOpened(opened, "ours", d, live())).status).toBe("judge-in-flight");
+    now += LEASE_MS + 1;
+    expect((await checkOpened(opened, "ours", d, live())).status).toBe("warned");
+    expect(n).toBe(2); expect(sent).toHaveLength(1);
   });
   test("an aborted deadline stops before judging or sending", async () => {
     const c = new AbortController(); c.abort();
