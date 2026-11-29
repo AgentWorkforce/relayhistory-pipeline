@@ -48,5 +48,6 @@ test("the verifier's SQL texts run against the REAL 062320 hold, 062340 history 
   } finally { await f.db.exec("ROLLBACK"); }
   await f.db.query("SELECT pg_sleep(0.003)");
   await f.db.query("SELECT sessions.ingest_org_admission_hold_seal($1,$2::uuid,$3)", [org, epoch, "b".repeat(64)]);
+  await f.db.query("SELECT pg_sleep(0.002)"); // post_seal is strict (sealed_at < the verifier's transaction start)
   expect((await f.db.query<{ state: string; post_seal: boolean }>(VERIFY_HOLD, [org])).rows).toEqual([{ state: "sealed", post_seal: true }]);
 });

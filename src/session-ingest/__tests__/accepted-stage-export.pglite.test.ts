@@ -1444,7 +1444,9 @@ describe("verifyAcceptedStages: the lease-bound read-only verifier", () => {
     expect(r.verifySnapshot).toMatch(/^\d+:\d+:/);
     expect(log[0]).toBe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
     expect(log.filter((l) => l.startsWith("BEGIN"))).toHaveLength(1);
-    expect(log.at(-1)).toBe("ROLLBACK");
+    // The snapshot ends with ROLLBACK; then ONE fresh statement re-reads the registered token (lander ca5d14ba0fd0).
+    expect(log.at(-2)).toBe("ROLLBACK");
+    expect(log.at(-1)).toBe("SELECT l.token::text AS token FROM sessions.cutover_drain_leases AS l WHERE l.effect_org = $1");
   });
 
   test("DIGEST CONTROLS: a nonempty matching set passes; a COUNT-PRESERVING SWAP of two sidecars refuses; a single-byte change refuses", async () => {
@@ -1514,6 +1516,42 @@ describe("verifyAcceptedStages: the lease-bound read-only verifier", () => {
     await db.exec("DROP TABLE sessions.cutover_drain_leases");
     await db.query("UPDATE sessions.ingest_org_admission_holds SET state = 'sealed', sealed_at = now() - interval '1 hour'");
     expect(await verify(store)).toMatchObject({ code: "verify_evidence_unavailable" }); // 062560 absent: fail closed
+  });
+
+  test("REGRESSION (lander ca5d14ba0fd0): only the SQL registration advances during the IO, the handle stays alive and unchanged: refused", async () => {
+    await standIns();
+    const { store } = await prepared([{ session: "s1" }]);
+    expect((await verify(store)).result).toBe("pass"); // the control
+    // A higher token committed while the snapshot was open (here: right after the verifier's ROLLBACK, before its
+    // final checks). The fixed snapshot never sees it; the fresh statement must.
+    const advancing: VerifyInput["sql"] = async (text, params) => {
+      const rows = (await db.query(text, params as unknown[])).rows as Record<string, unknown>[];
+      if (text.trim() === "ROLLBACK") await db.query("UPDATE sessions.cutover_drain_leases SET token = token + 1 WHERE effect_org = $1", [A.orgId]);
+      return rows;
+    };
+    let aliveCalls = 0;
+    const steady = lease(() => { aliveCalls++; return true; }); // alive and unchanged throughout
+    expect(await verify(store, { sql: advancing, lease: steady })).toMatchObject({ result: "refused", code: "verify_lease_not_current" });
+    expect(aliveCalls).toBeGreaterThanOrEqual(2);
+    // A fresh-statement failure after a clean rollback is unavailable, never a pass.
+    await db.query("UPDATE sessions.cutover_drain_leases SET token = $1", [TOKEN]);
+    let rolled = false;
+    const failsAfter: VerifyInput["sql"] = async (text, params) => {
+      if (rolled) throw new Error("connection lost");
+      const rows = (await db.query(text, params as unknown[])).rows as Record<string, unknown>[];
+      if (text.trim() === "ROLLBACK") rolled = true;
+      return rows;
+    };
+    expect(await verify(store, { sql: failsAfter })).toMatchObject({ result: "refused", code: "verify_evidence_unavailable" });
+  });
+
+  test("PATH B is ineligible (lander ca5d14ba0fd0): a stage with a no_head_parity proof record refuses verify_path_b_ineligible", async () => {
+    await standIns();
+    const { store, seeded } = await prepared([{ session: "s1" }]);
+    expect((await verify(store)).result).toBe("pass"); // the control
+    await store.put(objectKey(acceptedProofKey(ROOT, A.orgId, seeded[0]!.key)),
+      enc.encode(JSON.stringify({ v: 1, kind: "buffered-accepted-proof", proof: "no_head_parity", stage_sha256: seeded[0]!.sha256, max_age_seconds: 3600 })), {});
+    expect(await verify(store)).toMatchObject({ result: "refused", code: "verify_path_b_ineligible" });
   });
 
   test("COMPLETION: revoked or absent is invalid; replaced during the run is changed; a ROLLBACK failure is unavailable", async () => {
