@@ -190,11 +190,22 @@ later run is not a disposition. For `drained`, `settled` and `pre_reset`, REFUSE
   erase that cannot account for the whole stage, has no row.
 
   This refusal is PERMANENT FOR THE EPOCH. 062340 history is immutable, and the stage's acknowledgement cannot be
-  withdrawn, so a re-run cannot change the answer. Whether such an org can ever requalify is OPEN DECISION O1
-  (unowned): a verified_rollback plus a new hold does not help on its own, because the acknowledgement persists. The
-  candidate is a per-session `erased` disposition. It would account every session the stage carries against bound
-  `session`-scope rows, and it needs the stage's session list from its sidecar. Until O1 is decided, such an org never
-  completes. That is stated, never guessed.
+  withdrawn, so a re-run cannot change the answer. A verified_rollback plus a new hold does not help on its own,
+  because the acknowledgement persists.
+
+  **O1, requalification by whole-stage coverage after session-scope erasure.** Design owner:
+  sessions-buffered-drain-materialization. Evidence reviewer: sessions-authority-evidence. The REFUSAL STAYS until the
+  criteria are reviewed. The draft criteria:
+  - **The stage's session list must come from SQL**, read in the verify snapshot. A sidecar records only the line
+    indexes SQL keeps, per object group (accepted-stage-export.ts:57-58), never session ids, and an erased stage's
+    object is gone. The candidate source is SQL's per-claim session rows (the claim-sessions side-row the reader's v2
+    gate uses). This is the MISSING EVIDENCE: whether those rows exist for every acknowledged stage, are complete, and
+    survive the erase is for the 062340 owner and the ingest owner to confirm. If not, O1 stays a refusal.
+  - **Every session on that list must be covered** by a bound 062340 row committed after the acknowledgement: a
+    `session`-scope row for (ws, source, session_id), or a `user`-scope or `org`-scope row covering it.
+  - `evidenceSha256` is the JCS digest of the sorted array of `{ source, sessionId, rowId, scopeKind }`, one entry per
+    session.
+  - REFUSE on any uncovered session, an empty or unreadable session list, or a list read outside the verify snapshot.
 - **`superseded`.** Excluded from `stages` and listed in `superseded` (§2.1).
 - Every other terminal or non-terminal state REFUSES.
 
@@ -210,16 +221,32 @@ built on assignment. The tool calls it in-process inside the combined execute. T
 - run under the tool's HELD exclusive drain lease. It is given that lease and its token, and checks that the lease is
   alive and that the token is the registered current one (`cutover_drain_leases`). It never takes, releases or
   re-acquires a lease;
-- re-derive every stage's verdict from SQL in ONE FIXED SNAPSHOT taken after `sealed_at`: a single statement, or,
-  if the reads are paginated, one `REPEATABLE READ READ ONLY` transaction whose every page reads that same snapshot.
-  Merely logging `pg_snapshot` next to several READ COMMITTED SELECTs binds nothing (lander 17ac4ebf521a). It writes
-  nothing;
+- take `inventory.verifySnapshot` and ALL its SQL inputs from ONE post-seal snapshot (lander 346aea8c077b), in one of
+  exactly two ways:
+  - (i) ONE READ COMMITTED statement that returns the snapshot together with every row it needs;
+  - (ii) every page AND the snapshot read inside ONE read-only fixed-snapshot transaction (`BEGIN ISOLATION LEVEL
+    REPEATABLE READ READ ONLY`).
+
+  REFUSE partial or mixed snapshots. Logging `pg_snapshot` next to several READ COMMITTED SELECTs binds nothing. It
+  writes nothing;
 - compare, for every stage SQL lists for the org, the derived verdict with the exact sidecar bytes. It also checks
   every sidecar on storage against SQL's list;
-- emit PER-STAGE results, not only counts: `derivedSha256`, the JCS digest (§2.1) of the sorted array of
-  `{ stageKey, derivedSidecarSha256 }`, where `derivedSidecarSha256` is the sha256 of the derived sidecar's exact
-  bytes. The tool refuses unless it equals the digest of the inventory's `{ stageKey, sidecarSha256 }` pairs. Without
-  this, a swap that preserves the counts could not be excluded (tool owner c01c4b3fe056).
+- emit PER-STAGE results, not only counts. BOTH sides are PROJECTED TO THE SAME SHAPE before hashing, because JCS
+  includes the object keys (lander 63b0761def29). The shape is the sorted array of `{ stageKey, sidecarSha256 }`:
+  - the derived side's `sidecarSha256` is the sha256 of the derived sidecar's exact bytes;
+  - the inventory side's is the stored sidecar's.
+
+  `derivedSha256` is the JCS digest (§2.1) of the derived projection. The tool refuses unless it is byte-equal to the
+  digest of the inventory projection. A swap that preserves the counts is then excluded (tool owner c01c4b3fe056).
+  Required tests for the implementation:
+  - a NONEMPTY matching control (two or more stages, equal digests);
+  - a COUNT-PRESERVING SWAP: two stages' sidecars exchanged, so the counts are equal but the digests differ, which must
+    refuse;
+  - a single-stage byte change, which must refuse;
+  - the empty set, which hashes `[]` on both sides;
+- re-read `<org>.complete.json` at the START and the END, and REFUSE unless it is kind `complete` (not
+  `buffered-accepted-revoked`) with bytes unchanged across the run. The drain lease excludes an export execute, but the
+  verifier proves it rather than assuming it (tool owner e16e846cf08a, c01c4b3fe056 (c));
 
 It fails CLOSED. REFUSE on:
 - incomplete coverage: a stage SQL lists that has no sidecar, or a sidecar SQL does not list. In the existing
