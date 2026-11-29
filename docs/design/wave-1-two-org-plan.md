@@ -86,6 +86,14 @@ erase set does not guarantee it later: an erase arriving during the hold makes t
   records `[]`, and its fan-out runs from FANOUT_QUEUE messages. Pipeline accepts neither queue depth alone, nor
   buffered-only-since-a-cutoff, nor leaving work outstanding. `hold-dry` reports `fanout: unproven`, and every install
   refuses `hold_fanout_unproven` before `_install`.
+- **Accepted-stage pre-flight (final catch-up design section 5c).** Before it opens a session, and so before `_install`
+  and the org key, the install consults the library's read-only pre-flight (`accepted-stage-export.ts holdPreflight`).
+  It uses one dedicated read-only connection, which is discarded on `preflight_evidence_unavailable`, and a read-only
+  use of the export's bucket (`--bucket`/`--region`, dry and install only). `hold-dry` reports the same verdict for each
+  install-ready org.
+  - `preflight_erase_refusal`, `preflight_erase_history_uncovered` and `preflight_evidence_unavailable` refuse, and
+    nothing is written.
+  - A pass admits nothing alone: every later check above still runs, under the key.
   - As a read-only diagnostic, `hold-dry` reports the 062320 owner's superset: committed canonical batches, ever. A
     non-zero count also refuses the install, under the key. The count never admits an install.
   - A proof needs either a reconciliation of every accepted staged batch to its revision effects (the only
