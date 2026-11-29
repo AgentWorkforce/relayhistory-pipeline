@@ -535,6 +535,30 @@ export function keptLines(groupOrdinals: unknown, kept: { group: number; ords: n
   return out;
 }
 
+type KeptRow = { group: number; ords: number[]; source: string; session: string };
+const keptRowsOf = (r: Record<string, unknown>) => (Array.isArray(r.kept) ? r.kept : []) as KeptRow[];
+/** SQL's verdict row -> its gate reason (closed per-user gate) and whether the stage is live (shared with the verifier). */
+function verdictOf(r: Record<string, unknown>): { gate: GateReason | null; live: boolean; lines: number[][] | null } {
+  const lines = keptLines(r.group_ordinals, keptRowsOf(r));
+  const raw = typeof r.gate_reason === "string" ? r.gate_reason : null;
+  const gate = raw === null ? null : (GATE_REASONS as readonly string[]).includes(raw) ? (raw as GateReason) : "parity_mismatch";
+  return { gate, live: gate === null && r.stage_ok === true && lines !== null && lines.some((l) => l.length > 0), lines };
+}
+/** The fence view a live sidecar records: the user's S3 fence as read for this verdict. */
+function fenceViewOf(r: Record<string, unknown>, fence: FenceDoc): NonNullable<AcceptedMarker["fence"]> {
+  const epochs: Record<string, number> = {};
+  for (const k of keptRowsOf(r)) {
+    const sk = sessionKeyHash(k.source, k.session);
+    epochs[sk] = fenceEpoch(fence, r.origin_id as string, sk);
+  }
+  return { instance: fence.instance, resets: fence.resets, resetsCompleted: fence.resetsCompleted, epochs };
+}
+/** The exact v2 sidecar the export writes for a verdict row (its bytes are encoder.encode(JSON.stringify(sidecar))). */
+function sidecarOf(r: Record<string, unknown>, live: boolean, fence: AcceptedMarker["fence"]): AcceptedMarker {
+  const { lines } = verdictOf(r);
+  return { v: 2, kind: "buffered-accepted", stage_sha256: r.stage_sha256 as string, live, kept: live ? lines! : [], fence };
+}
+
 export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportSummary> {
   const pageSize = opts.pageSize ?? 500;
   const concurrency = opts.concurrency ?? 8;
@@ -711,15 +735,9 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
           tally.bad = true;
           return;
         }
-        const keptRows = (Array.isArray(r.kept) ? r.kept : []) as { group: number; ords: number[]; source: string; session: string }[];
-        const lines = keptLines(r.group_ordinals, keptRows);
         // Finding 3: a closed per-user gate is not live (r.stage_ok is false then too), counted by reason.
-        const gate = typeof r.gate_reason === "string" ? r.gate_reason : null;
-        if (gate !== null) {
-          const reason = (GATE_REASONS as readonly string[]).includes(gate) ? (gate as GateReason) : "parity_mismatch";
-          summary.gated[reason] = (summary.gated[reason] ?? 0) + 1;
-        }
-        const live = gate === null && r.stage_ok === true && lines !== null && lines.some((l) => l.length > 0);
+        const { gate, live } = verdictOf(r);
+        if (gate !== null) summary.gated[gate] = (summary.gated[gate] ?? 0) + 1;
         let fenceView: AcceptedMarker["fence"] = null;
         if (live) {
           const fence = await fenceOf(org, r.workspace_id as string, r.user_id as string);
@@ -732,14 +750,7 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
             // Not backfilled yet: SQL's verdict is kept, with no fence view; the drain refuses the user until a fresh
             // export after the backfill records one (fence_absent, then fence_moved_since_export).
             summary.fence_absent++;
-          } else {
-            const epochs: Record<string, number> = {};
-            for (const k of keptRows) {
-              const sk = sessionKeyHash(k.source, k.session);
-              epochs[sk] = fenceEpoch(fence, r.origin_id as string, sk);
-            }
-            fenceView = { instance: fence.instance, resets: fence.resets, resetsCompleted: fence.resetsCompleted, epochs };
-          }
+          } else fenceView = fenceViewOf(r, fence);
         }
         if (live) summary.live++;
         else summary.not_live++;
@@ -751,10 +762,7 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
           tally.bad = true;
           return;
         }
-        const marker: AcceptedMarker = {
-          v: 2, kind: "buffered-accepted", stage_sha256: r.stage_sha256 as string, live,
-          kept: live ? lines! : [], fence: fenceView,
-        };
+        const marker = sidecarOf(r, live, fenceView);
         const key = (r.stage_key as string) + ACCEPTED_SUFFIX;
         try {
           if (byParity) {
@@ -1110,5 +1118,265 @@ export async function holdPreflight(input: HoldPreflightInput): Promise<HoldPref
     return { ok: true, counts };
   } catch {
     return unavailable();
+  }
+}
+
+// ---- the binding accepted-stage verifier (final-catchup-receipt.md sections 2.1 and 2.2, M3; lander e69236c58794) ----
+//
+// Read-only, under the CALLER's held exclusive drain lease (never taken, renewed, released or re-acquired here), after
+// the hold's seal. ONE `REPEATABLE READ READ ONLY` transaction holds every SQL input (the snapshot, the hold, the
+// registered drain-lease token, 062340 coverage and history, the org's candidate stages and SQL's verdict for each),
+// so they come from one fixed snapshot; S3 reads happen while it is open. It re-derives every candidate stage's
+// sidecar exactly as the export would (verdictOf / fenceViewOf / sidecarOf, shared with the export), compares it
+// byte-for-byte with the stored sidecar in BOTH directions, reads each stage's object and drain marker, re-reads the
+// org's completion object at the start and the end, and returns the receipt's inventory (counts, JCS digests and
+// per-stage entries) or ONE closed refusal code. It writes nothing (the store is wrapped write-refusing) and never
+// throws: any unreadable or unexpected input is verify_evidence_unavailable. On that result the session's state is
+// unconfirmed: the caller discards it.
+//
+// The S3 fences are read after the snapshot is taken (not before it, as the export does). That can only make a
+// derived sidecar differ from the stored one (refused), never make a mismatch match.
+
+export const VERIFY_REFUSAL_CODES = [
+  "verify_lease_not_current", "verify_snapshot_not_post_seal", "verify_coverage_incomplete", "verify_sidecar_mismatch",
+  "verify_completion_invalid", "verify_completion_changed", "verify_marker_invalid", "verify_stage_nonterminal",
+  "erase_history_gap", "erase_unexplained", "erase_scope_unattributable", "verify_evidence_unavailable",
+] as const;
+export type VerifyRefusalCode = (typeof VERIFY_REFUSAL_CODES)[number];
+export type AcceptedStageDisposition = "drained" | "settled" | "pre_reset" | "refused";
+export interface AcceptedStageEntry {
+  stageKey: string; sidecarSha256: string; objectSha256: string; disposition: AcceptedStageDisposition; markerSha256: string; evidenceSha256: string;
+}
+export type AcceptedStageVerification =
+  | {
+      v: 1; kind: "accepted-stage-verification"; result: "pass";
+      verifySnapshot: string; completionSha256: string;
+      stages: number; stagesSha256: string; superseded: number; supersededSha256: string; unacknowledged: number; unacknowledgedSha256: string;
+      derivedSha256: string; entries: AcceptedStageEntry[];
+    }
+  | { v: 1; kind: "accepted-stage-verification"; result: "refused"; code: VerifyRefusalCode };
+export interface VerifyInput {
+  org: string;
+  /** The caller's DEDICATED session (one connection, never a pool), as HoldPreflightInput's: the verifier owns its transaction. */
+  sql: (text: string, params: readonly unknown[]) => Promise<readonly Record<string, unknown>[]>;
+  store: ObjectStore;
+  keyRoot: string;
+  /** The caller's HELD exclusive drain lease, and the token the caller registered for it (062560 cutover_drain_leases). */
+  lease: DrainLease;
+  leaseToken: number;
+  /** Verdict page size inside the one transaction (default 500). */
+  pageSize?: number;
+}
+
+export const VERIFY_HOLD = `
+SELECT h.state, (h.sealed_at IS NOT NULL AND h.sealed_at < transaction_timestamp()) AS post_seal
+  FROM sessions.ingest_org_admission_holds AS h WHERE h.held_org = $1 AND h.state <> 'released'`;
+export const VERIFY_TOKEN = `SELECT l.token::text AS token FROM sessions.cutover_drain_leases AS l WHERE l.effect_org = $1`;
+export const VERIFY_SNAPSHOT = `SELECT pg_current_snapshot()::text AS snapshot`;
+export const VERIFY_COVERAGE = `SELECT sessions.ingest_org_erasure_history_coverage_start() AS start`;
+export const VERIFY_STAGES = `
+SELECT s.stage_key, s.stage_sha256, o.org_id, o.workspace_id, o.origin_id, s.user_id, o.digest, s.claim_token, s.created_at${CANDIDATE_FROM}
+     AND o.org_id = $1
+   ORDER BY s.stage_key`;
+/** Rows of the org's erasure history after a time (the erase_* classification). */
+export const VERIFY_HISTORY_AFTER = `SELECT count(*)::int AS n FROM sessions.ingest_org_erasure_history AS h WHERE h.erased_org = $1 AND h.at > $2::timestamptz`;
+
+/** RFC 8785 (JCS) for the values used here: strings, safe integers, arrays and objects with ASCII keys. */
+export function jcs(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(jcs).join(",")}]`;
+  if (v !== null && typeof v === "object") {
+    const keys = Object.keys(v as object).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${jcs((v as Record<string, unknown>)[k])}`).join(",")}}`;
+  }
+  if (typeof v === "string") return JSON.stringify(v);
+  if (typeof v === "number" && Number.isSafeInteger(v)) return String(v);
+  throw new Error("jcs_unsupported");
+}
+const jcsSha = (v: unknown) => sha256Bytes(encoder.encode(jcs(v)));
+/** memcmp order over the UTF-8 bytes (receipt section 2.1). */
+export function utf8Compare(a: string, b: string): number {
+  const x = encoder.encode(a), y = encoder.encode(b);
+  for (let i = 0; i < Math.min(x.length, y.length); i++) if (x[i] !== y[i]) return x[i]! - y[i]!;
+  return x.length - y.length;
+}
+
+class Refused extends Error { constructor(readonly code: VerifyRefusalCode) { super(code); } }
+const refuse = (code: VerifyRefusalCode): never => { throw new Refused(code); };
+
+export async function verifyAcceptedStages(input: VerifyInput): Promise<AcceptedStageVerification> {
+  const refused = (code: VerifyRefusalCode): AcceptedStageVerification => ({ v: 1, kind: "accepted-stage-verification", result: "refused", code });
+  try {
+    if (!input || typeof input.org !== "string" || !ORG.test(input.org) || typeof input.keyRoot !== "string" || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(input.keyRoot) ||
+        typeof input.sql !== "function" || !input.store || !input.lease || !Number.isSafeInteger(input.leaseToken) || input.leaseToken < 1) return refused("verify_evidence_unavailable");
+    const pageSize = input.pageSize ?? 500;
+    if (!Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 5_000) return refused("verify_evidence_unavailable");
+    const { org, keyRoot, sql, lease } = input;
+    // Writes refused at the store (defence in depth: nothing here writes).
+    const store: ObjectStore = new Proxy(input.store, {
+      get(target, prop) {
+        if (prop === "put" || prop === "delete" || prop === "deleteVersion") return async () => { throw new Error("verify_write_refused"); };
+        const value = (target as unknown as Record<PropertyKey, unknown>)[prop];
+        return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+    const leaseCurrent = () => lease.token === input.leaseToken && lease.alive();
+    if (!leaseCurrent()) return refused("verify_lease_not_current");
+    const getBytes = async (key: string): Promise<Uint8Array | null> => {
+      try { return await readAll((await store.getObject(objectKey(key))).body); } catch (error) {
+        if (isObjectStoreError(error, "not_found")) return null;
+        throw error;
+      }
+    };
+    const completionKey = acceptedCompleteKey(keyRoot, org);
+    const completion1 = await getBytes(completionKey);
+    const completionValid = (b: Uint8Array | null) => { if (!b) return false; try { return parseAcceptedComplete(decoder.decode(b)) !== null; } catch { return false; } };
+    if (!completionValid(completion1)) return refused("verify_completion_invalid");
+
+    // ---- ONE fixed snapshot: every SQL input, with the S3 reads done while it is open ----
+    let rolledBack = false;
+    let out: AcceptedStageVerification | undefined;
+    await sql("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", []);
+    try {
+      const ro = await sql("SHOW transaction_read_only", []);
+      if (ro.length !== 1 || ro[0]!.transaction_read_only !== "on") refuse("verify_evidence_unavailable");
+      const snap = await sql(VERIFY_SNAPSHOT, []);
+      const verifySnapshot = snap[0]?.snapshot;
+      if (typeof verifySnapshot !== "string" || !verifySnapshot) refuse("verify_evidence_unavailable");
+      const hold = await sql(VERIFY_HOLD, [org]);
+      if (hold.length !== 1 || !["sealed", "marker_attempted"].includes(String(hold[0]!.state)) || hold[0]!.post_seal !== true) refuse("verify_snapshot_not_post_seal");
+      const tok = await sql(VERIFY_TOKEN, [org]);
+      if (tok.length !== 1 || tok[0]!.token !== String(input.leaseToken)) refuse("verify_lease_not_current");
+      if ((await sql(CLAIM_SESSIONS_GATE, []))[0]?.v2 !== true) refuse("verify_evidence_unavailable");
+      const cov = await sql(VERIFY_COVERAGE, []);
+      const coverageStart = cov.length === 1 ? cov[0]!.start : undefined;
+      const rows = await sql(VERIFY_STAGES, [org]);
+      for (const r of rows) if (r.org_id !== org || !binds(keyRoot, r as Record<string, unknown>)) refuse("verify_evidence_unavailable");
+      // SQL's verdict for every candidate, in pages, all in this snapshot (Path B off: an org verified here must not need it).
+      const verdicts = new Map<string, Record<string, unknown>>();
+      const keys = rows.map((r) => String(r.stage_key));
+      for (let at = 0; at < keys.length; at += pageSize) {
+        const page = await sql(scopedExportSql(VERDICT_PAGE, true), [[org], keys.slice(at, at + pageSize), null, null]);
+        for (const v of page) {
+          if (v.v2 !== true) refuse("verify_evidence_unavailable");
+          if (typeof v.stage_key === "string") verdicts.set(v.stage_key, v as Record<string, unknown>);
+        }
+      }
+      if (verdicts.size !== keys.length) refuse("verify_coverage_incomplete");
+
+      // ---- storage: every object under the org's buffered prefix, so coverage is checked both ways ----
+      // A key may not end with "/": list the prefix without it, then keep only keys strictly under it.
+      const prefix = `${keyRoot}/${org}/buffered-batches`;
+      const listed = new Set<string>();
+      let cursor: string | undefined;
+      do {
+        const pageList = await store.list(objectKey(prefix), cursor);
+        for (const item of pageList.items) if (String(item.key).startsWith(prefix + "/")) listed.add(String(item.key));
+        cursor = pageList.nextCursor;
+      } while (cursor);
+      const stagedOn = [...listed].filter((k) => ![ACCEPTED_SUFFIX, DRAINED_SUFFIX, SUPERSEDED_SUFFIX].some((x) => k.endsWith(x)));
+      const rel = (k: string) => k.slice(`${keyRoot}/${org}/`.length);
+      const candidates = new Set(keys);
+      const io = s3LedgerObjects(store, keyRoot);
+      const fences = new Map<string, Promise<FenceDoc | null>>();
+      const fenceOf = (ws: string, user: string) => {
+        const k = JSON.stringify([ws, user]);
+        if (!fences.has(k)) fences.set(k, io.readFence(io.keysFor({ orgId: org, workspaceId: ws, userId: user }).fence).then((r) => (r.state === "present" ? r.fence : null)));
+        return fences.get(k)!;
+      };
+
+      const entries: AcceptedStageEntry[] = [];
+      const derived: { stageKey: string; sidecarSha256: string }[] = [];
+      const eraseCandidates: Record<string, unknown>[] = [];
+      for (const r of rows) {
+        const key = String(r.stage_key), sha = String(r.stage_sha256);
+        const v = verdicts.get(key)!;
+        // The stored sidecar must exist (both-ways coverage) and equal the one re-derived now, byte for byte.
+        const stored = await getBytes(key + ACCEPTED_SUFFIX);
+        if (!stored) refuse("verify_coverage_incomplete");
+        const { live } = verdictOf(v);
+        let fenceView: AcceptedMarker["fence"] = null;
+        if (live) {
+          const fence = await fenceOf(String(r.workspace_id), String(r.user_id));
+          fenceView = fence === null ? null : fenceViewOf(v, fence);
+        }
+        const derivedBytes = encoder.encode(JSON.stringify(sidecarOf(v, live, fenceView)));
+        const sidecarSha256 = sha256Bytes(stored!), derivedSidecarSha256 = sha256Bytes(derivedBytes);
+        if (sidecarSha256 !== derivedSidecarSha256) refuse("verify_sidecar_mismatch");
+        derived.push({ stageKey: rel(key), sidecarSha256: derivedSidecarSha256 });
+        // The object must be the exact acknowledged bytes.
+        const object = await getBytes(key);
+        const marker = await getBytes(key + DRAINED_SUFFIX);
+        if (!object || sha256Bytes(object) !== sha) { eraseCandidates.push(r); continue; }
+        if (!live) {
+          // refused: SQL's verdict is not live; never drained, so no marker may exist.
+          if (marker) refuse("verify_marker_invalid");
+          entries.push({ stageKey: rel(key), sidecarSha256, objectSha256: sha, disposition: "refused", markerSha256: "", evidenceSha256: sidecarSha256 });
+          continue;
+        }
+        if (!marker) refuse("verify_stage_nonterminal");
+        let m: Record<string, unknown> | null = null;
+        try { const p = JSON.parse(decoder.decode(marker!)); m = p !== null && typeof p === "object" && !Array.isArray(p) ? p : null; } catch { m = null; }
+        if (!m || m.kind !== "buffered-drained" || typeof m.outcome !== "string" || !DRAINED_OUTCOMES.has(m.outcome) || m.staged_sha256 !== sha) { eraseCandidates.push(r); continue; }
+        entries.push({ stageKey: rel(key), sidecarSha256, objectSha256: sha, disposition: m.outcome as AcceptedStageDisposition, markerSha256: sha256Bytes(marker!), evidenceSha256: "" });
+      }
+      // A candidate whose object is gone or changed, or whose marker is not a valid buffered-drained one: an erase_*
+      // refusal, coded by the stage's position in the org's 062340 history (section 2.2). created_at precedes the ACK,
+      // so it is a lower bound: it can move a case between two refusals, never to a pass.
+      if (eraseCandidates.length) {
+        const r = eraseCandidates[0]!;
+        const after = r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at);
+        const startMs = coverageStart instanceof Date ? coverageStart.getTime() : typeof coverageStart === "string" ? Date.parse(coverageStart) : NaN;
+        if (!Number.isFinite(startMs) || startMs > Date.parse(after)) refuse("erase_history_gap");
+        const later = await sql(VERIFY_HISTORY_AFTER, [org, after]);
+        refuse(Number(later[0]?.n ?? 0) > 0 ? "erase_scope_unattributable" : "erase_unexplained");
+      }
+      // Non-candidates on storage: superseded (a create-only record), or unacknowledged (no sidecar), or incomplete.
+      const superseded: { stageKey: string; supersededSha256: string }[] = [];
+      const unacknowledged: { stageKey: string; objectSha256: string }[] = [];
+      for (const key of stagedOn) {
+        if (candidates.has(key)) continue;
+        if (!parseStagedKey(key)) continue; // not a staged object (another file under the prefix)
+        const sup = listed.has(key + SUPERSEDED_SUFFIX) ? await getBytes(key + SUPERSEDED_SUFFIX) : null;
+        if (sup) { superseded.push({ stageKey: rel(key), supersededSha256: sha256Bytes(sup) }); continue; }
+        const side = listed.has(key + ACCEPTED_SUFFIX) ? await getBytes(key + ACCEPTED_SUFFIX) : null;
+        if (side) {
+          let liveSide = true;
+          try { liveSide = parseAcceptedMarker(decoder.decode(side))?.live !== false; } catch { liveSide = true; }
+          if (liveSide) refuse("verify_coverage_incomplete"); // a live sidecar the export would supersede
+        }
+        const obj = await getBytes(key);
+        if (!obj) refuse("verify_evidence_unavailable");
+        unacknowledged.push({ stageKey: rel(key), objectSha256: sha256Bytes(obj!) });
+      }
+      // A sidecar on storage for a stage that is neither listed nor staged: incomplete coverage the other way.
+      for (const k of listed) if (k.endsWith(ACCEPTED_SUFFIX) && !listed.has(k.slice(0, -ACCEPTED_SUFFIX.length))) refuse("verify_coverage_incomplete");
+
+      const byKey = <T extends { stageKey: string }>(a: T[]) => [...a].sort((x, y) => utf8Compare(x.stageKey, y.stageKey));
+      const sortedEntries = byKey(entries), sortedDerived = byKey(derived);
+      const inventoryProjection = sortedEntries.map((e) => ({ stageKey: e.stageKey, sidecarSha256: e.sidecarSha256 }));
+      const derivedSha256 = jcsSha(sortedDerived);
+      if (derivedSha256 !== jcsSha(inventoryProjection)) refuse("verify_sidecar_mismatch");
+      // The completion again: still a valid completion, byte-identical.
+      const completion2 = await getBytes(completionKey);
+      if (!completionValid(completion2)) refuse("verify_completion_invalid");
+      if (sha256Bytes(completion2!) !== sha256Bytes(completion1!)) refuse("verify_completion_changed");
+      if (!leaseCurrent()) refuse("verify_lease_not_current");
+      out = {
+        v: 1, kind: "accepted-stage-verification", result: "pass",
+        verifySnapshot: verifySnapshot as string, completionSha256: sha256Bytes(completion1!),
+        stages: sortedEntries.length, stagesSha256: jcsSha(sortedEntries),
+        superseded: superseded.length, supersededSha256: jcsSha(byKey(superseded)),
+        unacknowledged: unacknowledged.length, unacknowledgedSha256: jcsSha(byKey(unacknowledged)),
+        derivedSha256, entries: sortedEntries,
+      };
+    } catch (error) {
+      out = error instanceof Refused ? refused(error.code) : refused("verify_evidence_unavailable");
+    } finally {
+      try { await sql("ROLLBACK", []); rolledBack = true; } catch { rolledBack = false; }
+    }
+    if (!rolledBack) return refused("verify_evidence_unavailable");
+    return out!;
+  } catch {
+    return refused("verify_evidence_unavailable");
   }
 }

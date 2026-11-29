@@ -5,7 +5,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { btree_gin } from "@electric-sql/pglite/contrib/btree_gin";
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import { ObjectStoreError, objectKey, readAll, type ObjectStore } from "../../shared/vendor.ts";
-import { CANDIDATE_KEYS, HOLD_PREFLIGHT_CODES, NO_HEAD_PARITY_MAX_AGE_SECONDS, acceptedProofKey, exportAcceptedStages, failureCode, exportLockKey, holdPreflight, scopedExportSql, type ExportOptions, type ExportSql, type HoldPreflightInput } from "../accepted-stage-export.ts";
+import { CANDIDATE_KEYS, HOLD_PREFLIGHT_CODES, NO_HEAD_PARITY_MAX_AGE_SECONDS, acceptedProofKey, exportAcceptedStages, failureCode, exportLockKey, holdPreflight, jcs, scopedExportSql, utf8Compare, verifyAcceptedStages, type ExportOptions, type ExportSql, type HoldPreflightInput, type VerifyInput } from "../accepted-stage-export.ts";
 import { ACCEPTED_SUFFIX, SUPERSEDED_SUFFIX, acceptedCompleteKey, acquireDrainLock, drainBufferedBatches, parseAcceptedComplete, parseAcceptedMarker } from "../buffered-drain.ts";
 import { applyFenceChange, fenceEpoch, orgFenceAuthorityKey, s3LedgerKeys, s3LedgerObjects, sessionKeyHash } from "../ledger-s3.ts";
 import { BUFFER_STAGE_MAX_BYTES, prepareBufferedStage, putBufferedStage, stagedKey } from "../staging.ts";
@@ -1335,5 +1335,186 @@ describe("holdPreflight: the advisory read-only scan before _install", () => {
     for (const bad of [{ org: "" }, { org: "../x" }, { keyRoot: "" }, { sql: undefined as never }])
       expect(await pre(store, bad)).toEqual({ ok: false, code: "preflight_evidence_unavailable", counts: null });
     expect([...HOLD_PREFLIGHT_CODES]).toEqual(["preflight_erase_refusal", "preflight_erase_history_uncovered", "preflight_evidence_unavailable"]);
+  });
+});
+
+// ---- the binding verifier (final-catchup-receipt.md sections 2.1 and 2.2, M3; lander e69236c58794) ----
+describe("verifyAcceptedStages: the lease-bound read-only verifier", () => {
+  const one = (session: string, accepted = true) => [{ source: "claude", session, records: [{ id: `r-${session}`, rev: 1, accepted }] }];
+  const TOKEN = 7;
+  /**
+   * Stand-ins on this schema (it ends at 047020) for the objects the verifier reads from later slots: 062320's hold row,
+   * 062340's coverage function and history, and 062560's registered drain-lease token. Their real SQL texts are pinned
+   * against the real schema in hold-preflight-coverage.pglite.test.ts.
+   */
+  async function standIns(o: { state?: string; sealed?: boolean; token?: number | null; coverage?: "before" | "after" | "null" } = {}) {
+    await db.exec(`DROP TABLE IF EXISTS sessions.ingest_org_admission_holds; DROP TABLE IF EXISTS sessions.cutover_drain_leases;
+      DROP TABLE IF EXISTS sessions.ingest_org_erasure_history; DROP FUNCTION IF EXISTS sessions.ingest_org_erasure_history_coverage_start();
+      CREATE TABLE sessions.ingest_org_admission_holds (held_org text, state text, sealed_at timestamptz);
+      CREATE TABLE sessions.cutover_drain_leases (effect_org text PRIMARY KEY, token bigint);
+      CREATE TABLE sessions.ingest_org_erasure_history (erased_org text, at timestamptz);`);
+    await db.query("INSERT INTO sessions.ingest_org_admission_holds VALUES ($1, $2, CASE WHEN $3 THEN now() - interval '1 hour' ELSE NULL END)", [A.orgId, o.state ?? "marker_attempted", o.sealed !== false]);
+    if (o.token !== null) await db.query("INSERT INTO sessions.cutover_drain_leases VALUES ($1, $2)", [A.orgId, o.token ?? TOKEN]);
+    const start = o.coverage === "null" ? "NULL::timestamptz" : o.coverage === "after" ? "now() + interval '1 day'" : "'2000-01-01T00:00:00Z'::timestamptz";
+    await db.exec(`CREATE FUNCTION sessions.ingest_org_erasure_history_coverage_start() RETURNS timestamptz LANGUAGE sql STABLE AS $$ SELECT ${start} $$`);
+  }
+  afterEach(async () => {
+    await db.exec(`DROP TABLE IF EXISTS sessions.ingest_org_admission_holds; DROP TABLE IF EXISTS sessions.cutover_drain_leases;
+      DROP TABLE IF EXISTS sessions.ingest_org_erasure_history; DROP FUNCTION IF EXISTS sessions.ingest_org_erasure_history_coverage_start();`);
+  });
+  const lease = (alive: () => boolean = () => true, token = TOKEN) => ({ token, alive, renew: async () => {}, release: async () => {} }) as unknown as VerifyInput["lease"];
+  const session = (log: string[] = []): VerifyInput["sql"] => async (text, params) => {
+    log.push(text.trim().split(/\s+/).join(" "));
+    return (await db.query(text, params as unknown[])).rows as Record<string, unknown>[];
+  };
+  const verify = (store: ObjectStore, over: Partial<VerifyInput> = {}) =>
+    verifyAcceptedStages({ org: A.orgId, sql: session(), store, keyRoot: ROOT, lease: lease(), leaseToken: TOKEN, ...over });
+  const readOnly = (store: ObjectStore): ObjectStore => new Proxy(store, {
+    get(t, prop) {
+      if (prop === "put" || prop === "delete" || prop === "deleteVersion") return async () => { throw new Error("verifier_wrote"); };
+      const v = Reflect.get(t, prop); return typeof v === "function" ? v.bind(t) : v;
+    },
+  });
+  const sha256Of = async (store: ObjectStore, key: string) => sha(await readAll(await store.get(objectKey(key))));
+  /** Clear SQL's stage rows between scenarios of one test (afterEach does it between tests). */
+  const resetSql = () => db.exec(`SET session_replication_role = replica; DELETE FROM sessions.ingest_buffer_outbox; DELETE FROM sessions.ingest_lazy_ack_decisions;
+    DELETE FROM sessions.ingest_lazy_native_slots; DELETE FROM sessions.ingest_receipt_seats; DELETE FROM sessions.ingest_stage_intents;
+    DELETE FROM sessions.ingest_claim_attempts; DELETE FROM sessions.ingest_batches; DELETE FROM sessions.ingest_claim_sessions;
+    DELETE FROM sessions.owner_buffered_parity; SET session_replication_role = origin;`);
+  /** Export then drain: every listed stage exported (sidecar, completion) and the live ones drained (marker). */
+  async function prepared(stages: { session: string; accepted?: boolean }[]) {
+    const store = scratch();
+    await backfillFence(store, A);
+    await grantAuthority(store);
+    const seeded = [];
+    for (const st of stages) seeded.push(await stageInBoth(store, one(st.session, st.accepted !== false)));
+    await run(store);
+    await drain(store);
+    return { store, seeded };
+  }
+
+  test("PASS: a drained stage and a not-live (refused) stage; exact receipt digests; one read-only snapshot; nothing written", async () => {
+    await standIns();
+    const { store, seeded } = await prepared([{ session: "s1" }, { session: "s2", accepted: false }]);
+    const log: string[] = [];
+    const r = await verifyAcceptedStages({ org: A.orgId, sql: session(log), store: readOnly(store), keyRoot: ROOT, lease: lease(), leaseToken: TOKEN });
+    if (r.result !== "pass") throw new Error(`expected pass, got ${r.code}`);
+    expect(r.stages).toBe(2);
+    const rel = (k: string) => k.slice(`${ROOT}/${A.orgId}/`.length);
+    const byKey = [...seeded].sort((x, y) => utf8Compare(rel(x.key), rel(y.key)));
+    const want = await Promise.all(byKey.map(async (s, i) => {
+      const live = s === seeded[0];
+      return { stageKey: rel(s.key), sidecarSha256: await sha256Of(store, s.key + ACCEPTED_SUFFIX), objectSha256: s.sha256,
+        disposition: live ? "drained" : "refused", markerSha256: live ? await sha256Of(store, s.key + ".drained.json") : "",
+        evidenceSha256: live ? "" : await sha256Of(store, s.key + ACCEPTED_SUFFIX), _i: i };
+    }));
+    expect(r.entries).toEqual(want.map(({ _i, ...e }) => e));
+    expect(r.stagesSha256).toBe(sha(jcs(r.entries)));
+    expect(r.derivedSha256).toBe(sha(jcs(r.entries.map((e) => ({ stageKey: e.stageKey, sidecarSha256: e.sidecarSha256 })))));
+    expect(r.completionSha256).toBe(await sha256Of(store, acceptedCompleteKey(ROOT, A.orgId)));
+    expect([r.superseded, r.unacknowledged, r.supersededSha256, r.unacknowledgedSha256]).toEqual([0, 0, sha("[]"), sha("[]")]);
+    expect(r.verifySnapshot).toMatch(/^\d+:\d+:/);
+    expect(log[0]).toBe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    expect(log.filter((l) => l.startsWith("BEGIN"))).toHaveLength(1);
+    expect(log.at(-1)).toBe("ROLLBACK");
+  });
+
+  test("DIGEST CONTROLS: a nonempty matching set passes; a COUNT-PRESERVING SWAP of two sidecars refuses; a single-byte change refuses", async () => {
+    await standIns();
+    const { store, seeded } = await prepared([{ session: "s1" }, { session: "s2" }]);
+    expect((await verify(store)).result).toBe("pass"); // the nonempty matching control
+    const [a, b] = seeded.map((s) => s.key + ACCEPTED_SUFFIX);
+    const ab = await readAll(await store.get(objectKey(a!))), bb = await readAll(await store.get(objectKey(b!)));
+    await store.put(objectKey(a!), bb, {});
+    await store.put(objectKey(b!), ab, {});
+    expect(await verify(store)).toMatchObject({ result: "refused", code: "verify_sidecar_mismatch" }); // same counts, swapped
+    await store.put(objectKey(a!), ab, {});
+    await store.put(objectKey(b!), bb, {});
+    expect((await verify(store)).result).toBe("pass");
+    const changed = new TextEncoder().encode(dec.decode(ab).replace('"v":2', '"v": 2'));
+    await store.put(objectKey(a!), changed, {});
+    expect(await verify(store)).toMatchObject({ result: "refused", code: "verify_sidecar_mismatch" });
+    expect(jcs([])).toBe("[]"); // the empty set hashes the two bytes []
+  });
+
+  test("an undrained live stage (no marker) is verify_stage_nonterminal; a sidecar removed or an orphan live sidecar is verify_coverage_incomplete", async () => {
+    await standIns();
+    const { store, seeded } = await prepared([{ session: "s1" }]);
+    await store.delete(objectKey(seeded[0]!.key + ".drained.json"));
+    expect(await verify(store)).toMatchObject({ result: "refused", code: "verify_stage_nonterminal" });
+    await resetSql();
+    const p2 = await prepared([{ session: "s2" }]);
+    await p2.store.delete(objectKey(p2.seeded[0]!.key + ACCEPTED_SUFFIX));
+    expect(await verify(p2.store)).toMatchObject({ result: "refused", code: "verify_coverage_incomplete" });
+    await resetSql();
+    const p3 = await prepared([{ session: "s3" }]);
+    expect((await verify(p3.store)).result).toBe("pass"); // the control
+    await p3.store.put(objectKey(`${ROOT}/${A.orgId}/buffered-batches/v1/orphan${ACCEPTED_SUFFIX}`), enc.encode("{}"), {});
+    expect(await verify(p3.store)).toMatchObject({ result: "refused", code: "verify_coverage_incomplete" });
+  });
+
+  test("ERASE CODES by history position: object gone with coverage after the stage (gap), no later history (unexplained), later history (unattributable); a foreign marker too", async () => {
+    for (const [coverage, history, code] of [["after", false, "erase_history_gap"], ["null", false, "erase_history_gap"], ["before", false, "erase_unexplained"], ["before", true, "erase_scope_unattributable"]] as const) {
+      await standIns({ coverage });
+      const { store, seeded } = await prepared([{ session: "s1" }]);
+      await store.delete(objectKey(seeded[0]!.key));
+      if (history) await db.query("INSERT INTO sessions.ingest_org_erasure_history VALUES ($1, now())", [A.orgId]);
+      expect([coverage, history, await verify(store)]).toEqual([coverage, history, { v: 1, kind: "accepted-stage-verification", result: "refused", code }]);
+      await db.exec(`SET session_replication_role = replica; DELETE FROM sessions.ingest_buffer_outbox; DELETE FROM sessions.ingest_lazy_ack_decisions;
+        DELETE FROM sessions.ingest_lazy_native_slots; DELETE FROM sessions.ingest_receipt_seats; DELETE FROM sessions.ingest_stage_intents;
+        DELETE FROM sessions.ingest_claim_attempts; DELETE FROM sessions.ingest_batches; DELETE FROM sessions.ingest_claim_sessions;
+        DELETE FROM sessions.owner_buffered_parity; SET session_replication_role = origin;`);
+    }
+    await standIns();
+    const { store, seeded } = await prepared([{ session: "s9" }]);
+    await store.put(objectKey(seeded[0]!.key + ".drained.json"), enc.encode(JSON.stringify({ v: 1, kind: "buffered-erased", outcome: "drained", staged_sha256: seeded[0]!.sha256 })), {});
+    expect(await verify(store)).toMatchObject({ result: "refused", code: "erase_unexplained" });
+  });
+
+  test("LEASE and SEAL: not alive, another token, a registered token that differs, alive at the start but lost by the end, or a hold not sealed refuse", async () => {
+    await standIns();
+    const { store } = await prepared([{ session: "s1" }]);
+    expect(await verify(store, { lease: lease(() => false) })).toMatchObject({ code: "verify_lease_not_current" });
+    expect(await verify(store, { lease: lease(() => true, TOKEN + 1) })).toMatchObject({ code: "verify_lease_not_current" });
+    await db.query("UPDATE sessions.cutover_drain_leases SET token = $1", [TOKEN + 1]);
+    expect(await verify(store)).toMatchObject({ code: "verify_lease_not_current" });
+    await db.query("UPDATE sessions.cutover_drain_leases SET token = $1", [TOKEN]);
+    let calls = 0;
+    expect(await verify(store, { lease: lease(() => ++calls < 2) })).toMatchObject({ code: "verify_lease_not_current" }); // lost by the end
+    await db.query("UPDATE sessions.ingest_org_admission_holds SET state = 'held', sealed_at = NULL");
+    expect(await verify(store)).toMatchObject({ code: "verify_snapshot_not_post_seal" });
+    await db.exec("DROP TABLE sessions.cutover_drain_leases");
+    await db.query("UPDATE sessions.ingest_org_admission_holds SET state = 'sealed', sealed_at = now() - interval '1 hour'");
+    expect(await verify(store)).toMatchObject({ code: "verify_evidence_unavailable" }); // 062560 absent: fail closed
+  });
+
+  test("COMPLETION: revoked or absent is invalid; replaced during the run is changed; a ROLLBACK failure is unavailable", async () => {
+    await standIns();
+    const { store } = await prepared([{ session: "s1" }]);
+    const ck = objectKey(acceptedCompleteKey(ROOT, A.orgId));
+    const original = await readAll(await store.get(ck));
+    await store.put(ck, enc.encode(JSON.stringify({ v: 1, kind: "buffered-accepted-revoked", revokedAtMs: 1 })), {});
+    expect(await verify(store)).toMatchObject({ code: "verify_completion_invalid" });
+    await store.put(ck, original, {});
+    let reads = 0;
+    const swapping = new Proxy(store, { get(t, prop) {
+      if (prop === "getObject") return async (k: unknown, ...rest: unknown[]) => {
+        if (String(k) === String(ck) && ++reads === 2) {
+          const doc = JSON.parse(dec.decode(original)); doc.completedAtMs += 1;
+          await store.put(ck, enc.encode(JSON.stringify(doc)), {});
+        }
+        return (t.getObject as (...a: unknown[]) => unknown).apply(t, [k, ...rest]);
+      };
+      const v = Reflect.get(t, prop); return typeof v === "function" ? v.bind(t) : v;
+    } }) as ObjectStore;
+    expect(await verify(swapping)).toMatchObject({ code: "verify_completion_changed" });
+    await store.put(ck, original, {});
+    const noRollback: VerifyInput["sql"] = async (text, params) => {
+      if (text.trim() === "ROLLBACK") { await db.query("ROLLBACK"); throw new Error("reset"); }
+      return (await db.query(text, params as unknown[])).rows as Record<string, unknown>[];
+    };
+    expect(await verify(store, { sql: noRollback })).toMatchObject({ code: "verify_evidence_unavailable" });
+    expect((await verify(store)).result).toBe("pass"); // the control
+    for (const bad of [{ org: "" }, { leaseToken: 0 }, { pageSize: 0 }, { keyRoot: "BAD" }]) expect(await verify(store, bad)).toMatchObject({ code: "verify_evidence_unavailable" });
   });
 });
