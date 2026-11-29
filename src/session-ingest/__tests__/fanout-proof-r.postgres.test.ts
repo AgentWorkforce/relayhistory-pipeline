@@ -8,6 +8,7 @@
  *   3 an unrelated org's canonical claim is never blocked by an enrollment
  *   4 the install's proof: on the install transaction, under the key, after _install, the proof reads true for an
  *     enrolled org and false otherwise; 062320's under-key install refusal on a pending batch is unchanged
+ *   6 (below 5) the installer principal is the owner: it reads the proof, the ingest role is refused 42501, no grants
  *   5 no apply window: a canonical claim behind the apply waits for it and is recorded; an in-flight claim blocks
  *     the apply
  */
@@ -119,6 +120,26 @@ describe.skipIf(!url)("fanout-proof-r two-connection orderings (real PostgreSQL)
       VALUES($1,'ws','o','b-pending','u',$2,$3,'pending','buffered')`, [ORG, H("d"), "rhr_" + H("f")]);
     await expect(o.query("SELECT sessions.ingest_org_admission_hold_install($1, gen_random_uuid())", [ORG])).rejects.toMatchObject({ code: "RH042", message: "session ingest: org admission hold needs no pending batch" });
     expect(await fanoutProofR(ORG, q)).toBe(false);
+  });
+
+  test("6. the installer principal is the owner (_install is owner-only): it reads the proof; the ingest role cannot", async () => {
+    const db = await database();
+    const o = await client(db.ownerUrl);
+    await enroll(ORG)(o);
+    expect(await fanoutProofR(ORG, async (t, v) => (await o.query(t, v as unknown[])).rows)).toBe(true);
+    const w = await workers(db);
+    for (const sql of ["SELECT sessions.ingest_fanout_r_proven($1)", "SELECT sessions.ingest_org_admission_hold_install($1, gen_random_uuid())",
+      "SELECT sessions.ingest_fanout_r_enroll($1, gen_random_uuid(), repeat('1',64), repeat('2',64))",
+      "SELECT count(*) FROM sessions.ingest_fanout_r_enrollments WHERE enrolled_org=$1"]) {
+      await w.a.query("BEGIN"); await w.a.query("SET LOCAL ROLE bulls96_session_ingest");
+      await expect(w.a.query(sql, [ORG])).rejects.toMatchObject({ code: "42501" });
+      await w.a.query("ROLLBACK");
+    }
+    // No grant on any R object to any runtime role (the proposal grants nothing).
+    expect(await count(o, `SELECT count(*)::int n FROM information_schema.role_routine_grants WHERE routine_schema='sessions'
+      AND routine_name LIKE 'ingest_fanout_r%' AND grantee <> (SELECT pg_get_userbyid(proowner) FROM pg_proc WHERE proname='ingest_fanout_r_proven')`, [])).toBe(0);
+    expect(await count(o, `SELECT count(*)::int n FROM information_schema.role_table_grants WHERE table_schema='sessions'
+      AND table_name LIKE 'ingest_fanout_r%' AND grantee <> (SELECT tableowner FROM pg_tables WHERE tablename='ingest_fanout_r_enrollments')`, [])).toBe(0);
   });
 
   test("5. coverage has no apply window: a canonical claim behind the apply waits for it, then is recorded", async () => {

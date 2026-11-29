@@ -120,6 +120,18 @@ describe("fanout-proof-r enrollment refuses without trusted, gapless evidence", 
     expect(await f.proven("org-digest")).toBe(false);
   });
 
+  test("a named receipt must itself contain the handoff: a future-only digest refuses even with otherwise complete coverage", async () => {
+    const f = await fixture();
+    await f.accept();
+    // Complete, gapless coverage of both kinds by other receipts, and a future-only presql receipt.
+    await f.attestBoth(ORG);
+    await f.attest(ORG, "presql_buffered", H("6"), "2999-01-01", "infinity");
+    expect(await f.code(f.enroll(ORG, ERASED, H("6")))).toBe("55000");
+    await f.attest(ORG, "erased_history", H("7"), "2999-01-01", "infinity");
+    expect(await f.code(f.enroll(ORG, H("7"), PRESQL))).toBe("55000");
+    expect(await f.code(f.enroll(ORG))).toBe("ok"); // the receipts that do contain the handoff
+  });
+
   test("attestations that stop before coverage start leave a gap through the fence", async () => {
     const f = await fixture();
     await f.accept();

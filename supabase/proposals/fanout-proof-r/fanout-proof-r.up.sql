@@ -12,8 +12,8 @@
 --       sessions.ingest_fanout_r_custodians (who is trusted, for which evidence kinds) and
 --       sessions.ingest_fanout_r_attestations (per org and kind: evidence digest and the covered interval).
 --       Enrollment requires, for BOTH kinds ('erased_history', 'presql_buffered'), that the caller's digest names an
---       attestation of that kind, for this org, by a custodian accepted for that kind, reaching coverage start (the
---       handoff into the SQL ledger), and that the union of the org's attestations of that kind covers
+--       attestation of that kind, for this org, by a custodian accepted for that kind, whose own closed interval
+--       contains coverage start (the handoff into the SQL ledger), and that the union of the org's attestations of that kind covers
 --       [-infinity, coverage start] with no gap. A well-formed digest alone never passes.
 --       Trust: a custodian is accepted only by the database owner through ingest_fanout_r_custodian_accept, which
 --       records the acceptance record's digest (a reviewed decision outside SQL; production has none today, so
@@ -175,7 +175,7 @@ $fanout_r_through$;
 -- canonical-acceptance ingest_batches row (publication_state 'canonical' with no buffer receipt: a published
 -- buffered batch also reads 'canonical' but carries buffer_receipt_kind 'staged') and no ledger event; and, for EACH
 -- kind, the caller's digest names an attestation of that kind, for this org, by a custodian accepted for that kind,
--- that reaches coverage start (the handoff), and the org's attestations of that kind cover [-infinity, coverage
+-- whose own closed interval [covered_from, covered_until] contains coverage start (the handoff), and the org's attestations of that kind cover [-infinity, coverage
 -- start] without a gap. 22023 for a malformed argument.
 CREATE OR REPLACE FUNCTION sessions.ingest_fanout_r_enroll(p_org text, p_request uuid, p_erased_sha256 text, p_presql_sha256 text) RETURNS void
 LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $fanout_r_enroll$
@@ -200,11 +200,11 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM sessions.ingest_fanout_r_attestations t JOIN sessions.ingest_fanout_r_custodians c
                    ON c.custodian = t.custodian AND t.kind = ANY (c.kinds)
                   WHERE t.attested_org = p_org AND t.kind = 'erased_history' AND t.evidence_sha256 = p_erased_sha256
-                    AND t.covered_until >= v_start)
+                    AND t.covered_from <= v_start AND t.covered_until >= v_start)
      OR NOT EXISTS (SELECT 1 FROM sessions.ingest_fanout_r_attestations t JOIN sessions.ingest_fanout_r_custodians c
                    ON c.custodian = t.custodian AND t.kind = ANY (c.kinds)
                   WHERE t.attested_org = p_org AND t.kind = 'presql_buffered' AND t.evidence_sha256 = p_presql_sha256
-                    AND t.covered_until >= v_start) THEN
+                    AND t.covered_from <= v_start AND t.covered_until >= v_start) THEN
     RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'fanout r: evidence not attested for this org and kind through coverage start';
   END IF;
   IF NOT sessions.ingest_fanout_r_attested_through(p_org, 'erased_history', v_start)
