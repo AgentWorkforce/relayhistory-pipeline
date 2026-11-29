@@ -32,6 +32,7 @@ import {
 } from "./db.ts";
 import { ctxOf, enrichMessage } from "./enrich.ts";
 import { vendorBindings, integer } from "./env.ts";
+import { lockerProvider } from "./locker-selection.ts";
 import { liveDataPathVerdict, workloadReadyLive } from "./data-path.ts";
 import { errorFields, log } from "./log.ts";
 import { initScrubEngine } from "@rhc/lib/scrub-engine/index.ts";
@@ -107,7 +108,8 @@ export function workerBindings(
 ): Record<string, string | undefined> {
   if (opts.ownLocker && opts.stages.length) throw new Error("96bulls: worker ownLocker is only for a worker that claims no stage");
   const node = completeNodeStages(opts, handlers);
-  return vendorBindings({}, opts.ownLocker || node ? { ownLocker: true } : {});
+  const socketNode = node && lockerProvider() === "azure" && process.env.LOCKER_AZURE_AUTH === "sas-socket";
+  return vendorBindings({}, opts.ownLocker || socketNode ? { ownLocker: true } : {});
 }
 
 /** Common queue/reporting adapters, with no unclaimed vendored handler reachable in the Node-only path. */
