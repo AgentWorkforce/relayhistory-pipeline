@@ -928,3 +928,9 @@ Candidate design for the offline wave-1 branch. Guarded publication, option (a),
      "search re-enabled at G" record, written only after every revoked effect's derived rows are verified invalidated
      in every listed store AND post-cutover erasures invalidate those stores synchronously (the operator erase does
      so for search).
+- **Engineering ruling on lifting the exclusion** (lander 778c9735fc27):
+  - Target an explicit, generation-bound re-enable record. Fail closed until invalidation is verified in ALL listed
+    stores and subsequent erasures maintain it.
+  - A withdrawal also needs a recorded transition: zero settled or revoked effects for the org, or verified all-store
+    invalidation.
+  - A permanent 409 for customers is NOT an accepted default; it would need an explicit product decision.
