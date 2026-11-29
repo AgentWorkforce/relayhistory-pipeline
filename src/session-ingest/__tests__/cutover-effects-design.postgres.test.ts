@@ -86,7 +86,9 @@ const prepareArgs = (chunk: string, seq: number, token: string, h: { epoch: stri
   [ORG, chunk, DIGEST, CSHA, S.ws, S.user, S.origin, S.source, S.session, SK, seq, token, FENCE, h.epoch, h.req, applied, bound];
 const activateSql = "SELECT sessions.cutover_direct_activate($1,$2,$3,$4,$5,$6,$7::uuid,0,0,$8,$9::uuid,$10,true) AS r";
 const activateArgs = (chunk: string, seq: number, token: string, h: { epoch: string; req: string }) => [ORG, chunk, DIGEST, CSHA, SK, seq, token, FENCE, h.epoch, h.req];
-const verdict = async (o: Q, key: string) => (await o.query("SELECT state FROM sessions.cutover_effect_verdict($1, ARRAY[$2]::text[])", [ORG, key])).rows[0].state as string;
+/** The verdict for a reader whose active enrollment is the org's latest hold. */
+const verdict = async (o: Q, key: string) => (await o.query(
+  "SELECT state FROM sessions.cutover_effect_verdict($1, (SELECT request_sha256 FROM sessions.cutover_latest_hold($1)), ARRAY[$2]::text[])", [ORG, key])).rows[0].state as string;
 const answer = (w: { ok: boolean; value?: pg.QueryResult; error?: unknown }) => (w.ok ? w.value!.rows[0].r : w);
 
 describe.skipIf(!url)("062560 design two-connection orderings (real PostgreSQL)", () => {
