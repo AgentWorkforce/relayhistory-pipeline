@@ -21,6 +21,7 @@ import { sessionIntelControls } from "../shared/session-intel-controls.ts";
 import { postgresClaimsPort, sessionIntelClaimsEnabled } from "./claims.ts";
 import { scheduledJobGate } from "./claims-scheduler.ts";
 import { decisionRecordsEnabled, postgresDecisionRecordsSink } from "./decision-records.ts";
+import { overlapAlertsFromEnv } from "../session-intel/pr-overlap/config.ts";
 import { analysisConfig, type analysisTick } from "./worker.ts";
 
 export type AnalysisTickDeps = Parameters<typeof analysisTick>[0];
@@ -71,6 +72,9 @@ export function analysisTickDeps(inputs: AnalysisRuntimeInputs): AnalysisTickDep
   const env = inputs.env ?? process.env;
   const makeEraser = inputs.eraserFactory ?? createS3Eraser;
   const key = inputs.modelKey;
+  const transport = key ? createAnalysisTransport({ apiKey: () => key }) : null;
+  // OVERLAP_ALERTS_WORKSPACES unset = null (nothing read, nothing runs); set = every value checked now (config.ts).
+  const overlap = overlapAlertsFromEnv(env, { store: inputs.store, transport });
   const eraser = inputs.pagedEraser ?? (async () => {
     if (!inputs.credentials) throw Object.assign(new Error("analysis_eraser_credentials_missing"), { code: "analysis_eraser_credentials_missing" });
     return makeEraser({
@@ -92,7 +96,8 @@ export function analysisTickDeps(inputs: AnalysisRuntimeInputs): AnalysisTickDep
       readerMaxRuleset: inputs.readerMaxRuleset,
       decompress: (bytes, maxBytes) => new Uint8Array(zstdDecompressSync(bytes, { maxOutputLength: maxBytes })),
     },
-    transport: key ? createAnalysisTransport({ apiKey: () => key }) : null,
+    transport,
+    ...(overlap ? { overlap } : {}),
     // SUMMARY_DECISION_RECORDS_ENABLED is the outer gate (decisions, unchanged); SESSION_INTEL_CLAIMS_ENABLED
     // inside it adds the claims port (claims.ts) next to it.
     ...(decisionRecordsEnabled(env)

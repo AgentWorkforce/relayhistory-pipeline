@@ -31,6 +31,7 @@ import { SESSION_POINTERS_SQL } from "../session-read-api/session-timing-source.
 import type { AnalysisModelTransport } from "./engine/model.ts";
 import type { AnalysisEvidenceDeps } from "./evidence.ts";
 import { type ClaimsPort, claimsHook } from "./claims.ts";
+import type { OverlapAlerts } from "../session-intel/pr-overlap/config.ts";
 import { type DecisionRecordsSink, decisionRecordsHook } from "./decision-records.ts";
 import { type AnalysisJob, type AnalysisJobOutput, runAnalysisJob } from "./processor.ts";
 import { postgresAnalysisJobStore, sweepAnalysisTickets } from "./store.ts";
@@ -184,6 +185,12 @@ export function analysisTick(deps: {
    */
   claims?: ClaimsPort;
   /**
+   * Overlap alerts (session-intel/pr-overlap/config.ts, OVERLAP_ALERTS_WORKSPACES): after each completed job, the
+   * pull requests that session opened are checked; once a tick, the GitHub poll. Both only for allowed workspaces,
+   * and never fail a job or a tick. Absent = nothing runs.
+   */
+  overlap?: OverlapAlerts;
+  /**
    * The scheduled-job gate (claims-scheduler.ts scheduledJobGate), wired whenever analysis runs (runtime-deps.ts,
    * whatever the claims flags say): a job the claims scheduler enqueued is failed as `claims_control_off` instead of
    * run while its workspace 'claims' control is off (counted `cancelled` and `scheduled_control_off`). Absent =
@@ -219,6 +226,11 @@ export function analysisTick(deps: {
         onError: () => { counts.sweep_failed = (counts.sweep_failed ?? 0) + 1; },
       });
     const admit = deps.scheduledJobGate?.(deps.db, counts);
+    const relayfacts = deps.decisionRecords ? relayfactsHook(deps.decisionRecords, deps.claims, counts) : null;
+    const overlap = deps.overlap?.session(counts) ?? null;
+    const onCompleted = relayfacts && overlap
+      ? async (job: AnalysisJob, output: AnalysisJobOutput) => { await relayfacts(job, output); await overlap(job, output); }
+      : relayfacts ?? overlap;
     for (let i = 0; i < deps.config.batch; i += 1) {
       if (deps.stopping?.()) break;
       const outcome = await runAnalysisJob(
@@ -228,7 +240,7 @@ export function analysisTick(deps: {
           transport: deps.transport,
           assumeNoLegacyTurns: deps.config.assumeNoLegacyTurns,
           cutoverProof: deps.config.cutoverProof,
-          ...(deps.decisionRecords ? { onCompleted: relayfactsHook(deps.decisionRecords, deps.claims, counts) } : {}),
+          ...(onCompleted ? { onCompleted } : {}),
           ...(admit ? { admit } : {}),
         },
         { leaseSeconds: deps.config.leaseSeconds },
@@ -236,6 +248,8 @@ export function analysisTick(deps: {
       counts[outcome] = (counts[outcome] ?? 0) + 1;
       if (outcome === "idle") break;
     }
+    // After the jobs, so a slow GitHub never delays analysis; contained (hook.ts), so it never fails the tick.
+    if (deps.overlap && !deps.stopping?.()) await deps.overlap.poll(counts);
     return counts;
   };
 }

@@ -42,7 +42,7 @@ export interface AlertDeps {
   /** Open pull requests and recent history for one repository (history only feeds word rarity). */
   listPrs(repo: string): Promise<ForgePr[]>;
   judge(text: string): Promise<Verdict | null>;
-  /** Records the key once; false when it was already recorded (another trigger got there first). */
+  /** Records the key once, before the judge runs; false when it was already recorded (another trigger or poll got there first). */
   claim(key: string, record: Record<string, unknown>): Promise<boolean>;
   notify(alert: Alert): Promise<NotifyOutcome>;
   now(): Date;
@@ -71,6 +71,10 @@ export async function checkOpened(opened: OpenedPr, workspaceId: string, deps: A
   if (!top) return { status: "alone" };
   if (top.score < CANDIDATE_CUTOFF) return { status: "below-cutoff" };
   const a = open.find((p) => p.number === top.number)!;
+  // Claim before judging: each pull request is judged at most once and warned about at most once, even when both
+  // triggers and every poll inside LATE_MS reach it. A judge failure therefore loses that one warning, never repeats it.
+  if (!(await deps.claim(alertKey(opened.repo, b.number), { version: ALERT_VERSION, earlier: a.number, score: top.score, via: opened.via, at: new Date(now).toISOString() })))
+    return { status: "duplicate" };
   const verdict = await deps.judge(prompt(a, b, top.shared));
   if (!verdict) return { status: "judge-failed" };
   if (verdict.p < WARN_AT) return { status: "judged-no", p: verdict.p };
@@ -80,8 +84,5 @@ export async function checkOpened(opened: OpenedPr, workspaceId: string, deps: A
     earlier: { number: a.number, url: a.url, title: a.title },
     p: verdict.p, why: verdict.why, shared: top.shared.slice(0, 5), via: opened.via,
   };
-  // Claim before sending: at most one warning per pull request, even if two triggers race.
-  if (!(await deps.claim(alertKey(opened.repo, b.number), { version: ALERT_VERSION, earlier: a.number, p: verdict.p, via: opened.via, at: new Date(now).toISOString() })))
-    return { status: "duplicate" };
   return { status: "warned", alert, notify: await deps.notify(alert) };
 }

@@ -48,7 +48,8 @@ describe("checkOpened", () => {
     for (const judge of [async () => ({ p: WARN_AT - 0.01, why: "planned" }), async () => null]) {
       const { d, sent, claimed } = deps({ judge });
       expect((await checkOpened(opened, "ours", d)).status).toMatch(/judged-no|judge-failed/u);
-      expect(sent).toHaveLength(0); expect(claimed.size).toBe(0);
+      // Claimed before judging, so it is never judged again.
+      expect(sent).toHaveLength(0); expect(claimed.size).toBe(1);
     }
     const { d, judged } = deps({}, [...history, fpr(40, 50, "Dark theme toggle", ["src/theme.ts"]), later]);
     expect(await checkOpened(opened, "ours", d)).toEqual({ status: "below-cutoff" });
@@ -173,5 +174,51 @@ describe("claim", () => {
       const broken = objectStoreClaim({ put: async () => { throw new Error("down"); } } as never);
       await expect(broken("o/r#43", {})).rejects.toThrow("down");
     } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
+describe("runner wiring", () => {
+  const job = (workspaceId: string) => ({ workspaceId }) as never;
+  const output = { result: { analysis: { source: "claude", sessionId: "s", analyzedAt: at(101), title: "", evidence: { references: [] } } } } as never;
+  test("the session hook checks only allowed workspaces and never throws", async () => {
+    const { overlapSessionHook } = await import("../pr-overlap/hook.ts");
+    const counts: Record<string, number> = {};
+    let read = 0;
+    const { d } = deps({ listPrs: async () => { read++; throw new Error("github down"); } });
+    await overlapSessionHook(d, counts)(job("theirs"), output);
+    await overlapSessionHook(d, counts)(job("ours"), output);
+    expect(read).toBe(0);
+    await overlapSessionHook(d, counts)(job("ours"), { result: null } as never);
+    expect(counts.overlap_failed).toBe(1);
+  });
+  test("the poll warns about a recent duplicate once, reads each repo once a tick, and at most once a minute", async () => {
+    const { overlapPollTick, POLL_EVERY_MS } = await import("../pr-overlap/hook.ts");
+    let now = T0 + 101 * 60_000, reads = 0;
+    const { d, sent } = deps({ now: () => new Date(now), listPrs: async () => { reads++; return [...history, earlier, later]; } });
+    const poll = overlapPollTick({ ...d, repos: ["o/r"], workspaceId: "ours" });
+    const counts: Record<string, number> = {};
+    await poll(counts);
+    expect(sent).toHaveLength(1); expect(reads).toBe(1);
+    await poll(counts); expect(reads).toBe(1);
+    now += POLL_EVERY_MS; await poll(counts);
+    expect(reads).toBe(2); expect(sent).toHaveLength(1); expect(counts.overlap_duplicate).toBeGreaterThan(0);
+    const failing = overlapPollTick({ ...d, listPrs: async () => { throw new Error("x"); }, repos: ["o/r"], workspaceId: "ours" });
+    const c2: Record<string, number> = {}; await failing(c2); expect(c2.overlap_poll_failed).toBe(1);
+  });
+  test("settings: unset is off; set must be complete and valid; secrets never in errors", async () => {
+    const { overlapAlertsSettings, overlapAlertsFromEnv } = await import("../pr-overlap/config.ts");
+    expect(overlapAlertsSettings({})).toBeNull();
+    expect(overlapAlertsSettings({ OVERLAP_ALERTS_WORKSPACES: " " })).toBeNull();
+    const env = { OVERLAP_ALERTS_WORKSPACES: "w1", OVERLAP_ALERTS_POLL_WORKSPACE: "w1", OVERLAP_ALERTS_REPOS: "o/r,o/s", OVERLAP_ALERTS_RECIPIENT: "k",
+      OVERLAP_ALERTS_RELAYCAST_API: "https://relay.example", OVERLAP_ALERTS_RELAYCAST_TOKEN: "sekrit-token", OVERLAP_ALERTS_GITHUB_APP_ID: "1", OVERLAP_ALERTS_GITHUB_INSTALLATION_ID: "2", OVERLAP_ALERTS_GITHUB_APP_KEY: "sekrit-key" };
+    expect(overlapAlertsSettings(env)).toMatchObject({ repos: ["o/r", "o/s"], model: "gpt-5.6-luna" });
+    for (const bad of [{ OVERLAP_ALERTS_POLL_WORKSPACE: "w2" }, { OVERLAP_ALERTS_REPOS: "o/r; x" }, { OVERLAP_ALERTS_RELAYCAST_API: "http://relay.example" }, { OVERLAP_ALERTS_GITHUB_APP_ID: "abc" }, { OVERLAP_ALERTS_RELAYCAST_TOKEN: undefined }, { OVERLAP_ALERTS_RECIPIENT: "" }]) {
+      let msg = "";
+      try { overlapAlertsSettings({ ...env, ...bad }); } catch (e) { msg = (e as Error).message; }
+      expect(msg).toContain("overlap alerts refused");
+      expect(msg).not.toContain("sekrit");
+    }
+    expect(() => overlapAlertsFromEnv(env, { store: {} as never, transport: null })).toThrow("model");
+    expect(overlapAlertsFromEnv({}, { store: {} as never, transport: null })).toBeNull();
   });
 });
