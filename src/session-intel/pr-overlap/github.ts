@@ -60,6 +60,44 @@ export function installationToken(cfg: GitHubAppConfig): TokenSource {
   };
 }
 
+export const NANGO_HOST = "https://api.nango.dev";
+export const NANGO_GITHUB_PROVIDER = "github-relay";
+
+/**
+ * The same GitHub App through Nango, as cloud uses it (packages/core/src/clone/github-clone-production.ts): Nango
+ * only hands out the app's installation token for one connection, then GitHub is called directly. The Nango secret
+ * key is read through the getter at request time and never appears in errors.
+ */
+export function nangoInstallationToken(cfg: {
+  connectionId: string;
+  providerConfigKey?: string;
+  host?: string;
+  secretKey: () => string | Promise<string>;
+  fetch?: typeof globalThis.fetch;
+  now?: () => Date;
+}): TokenSource {
+  if (!/^[\w.:@-]{1,200}$/u.test(cfg.connectionId)) throw new Error("Nango connection id is malformed");
+  const host = cfg.host ?? NANGO_HOST;
+  if (new URL(host).protocol !== "https:") throw new Error("Nango host must be https");
+  const doFetch = cfg.fetch ?? globalThis.fetch, now = cfg.now ?? (() => new Date());
+  let cached: { token: string; until: number } | null = null;
+  return async () => {
+    if (cached && now().getTime() < cached.until) return cached.token;
+    const url = new URL(`/connection/${encodeURIComponent(cfg.connectionId)}`, `${host}/`);
+    url.searchParams.set("provider_config_key", cfg.providerConfigKey ?? NANGO_GITHUB_PROVIDER);
+    const res = await doFetch(url, { redirect: "manual", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS), headers: { Authorization: `Bearer ${await cfg.secretKey()}`, Accept: "application/json" } });
+    if (!res.ok) throw new Error(`Nango token request refused (${res.status})`);
+    const body = (await res.json()) as { credentials?: { access_token?: unknown; token?: unknown; expires_at?: unknown } };
+    const c = body.credentials ?? {};
+    const token = typeof c.access_token === "string" && c.access_token ? c.access_token : typeof c.token === "string" && c.token ? c.token : null;
+    if (!token) throw new Error("Nango returned an unexpected GitHub App token shape");
+    const expires = typeof c.expires_at === "string" ? Date.parse(c.expires_at) : NaN;
+    // Installation tokens last an hour; without an expiry, reuse for ten minutes at most.
+    cached = { token, until: Number.isFinite(expires) ? expires - 5 * 60_000 : now().getTime() + 10 * 60_000 };
+    return token;
+  };
+}
+
 interface RawPr { number: number; html_url: string; title: string; body: string | null; created_at: string; updated_at: string; closed_at: string | null; state: string }
 
 /** A closed pull request's files never change: kept across cold starts (claim.ts objectStoreFilesCache). Errors fall back to GitHub. */

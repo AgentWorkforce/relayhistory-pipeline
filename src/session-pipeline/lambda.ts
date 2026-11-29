@@ -126,7 +126,8 @@ interface PipelineSecret {
   clickhouse?: { url: string; user: string; password: string; database: string };
   openai_api_key?: string;
   /**
-   * Overlap alerts' credentials, `{ "relaycast_token": "…", "github_app_key": "-----BEGIN…" }`. Carried raw and
+   * Overlap alerts' credentials, `{ "relaycast_token": "…", "nango_secret_key": "…" }` (or `"github_app_key"` for a
+   * directly held GitHub App key). Carried raw and
    * read only when OVERLAP_ALERTS_WORKSPACES is set (session-intel/pr-overlap/config.ts); a bad value turns overlap
    * alerts off with a logged reason, never the shared runtime. Provisioning them needs Khaliq's explicit OK.
    */
@@ -505,6 +506,7 @@ export function overlapAlertsEnv(raw: unknown, base: NodeJS.ProcessEnv = process
     ...base,
     ...(typeof v.relaycast_token === "string" ? { OVERLAP_ALERTS_RELAYCAST_TOKEN: v.relaycast_token } : {}),
     ...(typeof v.github_app_key === "string" ? { OVERLAP_ALERTS_GITHUB_APP_KEY: v.github_app_key } : {}),
+    ...(typeof v.nango_secret_key === "string" ? { OVERLAP_ALERTS_NANGO_SECRET_KEY: v.nango_secret_key } : {}),
   };
 }
 

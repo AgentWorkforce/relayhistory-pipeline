@@ -18,6 +18,13 @@ describe("overlapAlerts stack setting", () => {
       { ...ok, relaycastApi: "http://relay.example" }, { ...ok, githubAppId: 1 }, { ...ok, recipient: "a b" }, { ...ok, model: "x y" }])
       expect(() => overlapAlertsSetting(bad, refuse)).toThrow("overlapAlerts");
   });
+  test("a Nango connection instead of an app renders only the connection, and never both", () => {
+    const { githubAppId: _a, githubInstallationId: _b, ...noApp } = ok;
+    expect(overlapAlertsEnv(overlapAlertsSetting({ ...noApp, nangoConnectionId: "conn-1" }, refuse))).toMatchObject({ OVERLAP_ALERTS_NANGO_CONNECTION_ID: "conn-1" });
+    expect(Object.keys(overlapAlertsEnv(overlapAlertsSetting({ ...noApp, nangoConnectionId: "conn-1" }, refuse))).some((k) => k.startsWith("OVERLAP_ALERTS_GITHUB_"))).toBe(false);
+    for (const bad of [{ ...ok, nangoConnectionId: "conn-1" }, { ...noApp, nangoConnectionId: "a/b" }, { ...ok, nangoProviderConfigKey: "github-relay" }])
+      expect(() => overlapAlertsSetting(bad, refuse)).toThrow("overlapAlerts");
+  });
 });
 
 describe("overlap alert credentials from the pipeline secret", () => {
@@ -26,6 +33,7 @@ describe("overlap alert credentials from the pipeline secret", () => {
     expect(secretEnv(undefined, base)).toBe(base);
     expect(secretEnv([1], base)).toBe(base);
     expect(secretEnv({ relaycast_token: "t", github_app_key: "k", other: "x" }, base)).toEqual({ A: "1", OVERLAP_ALERTS_RELAYCAST_TOKEN: "t", OVERLAP_ALERTS_GITHUB_APP_KEY: "k" });
+    expect(secretEnv({ nango_secret_key: "n" }, base)).toEqual({ A: "1", OVERLAP_ALERTS_NANGO_SECRET_KEY: "n" });
     expect(secretEnv({ relaycast_token: 5 }, base)).toEqual({ A: "1" });
   });
 });

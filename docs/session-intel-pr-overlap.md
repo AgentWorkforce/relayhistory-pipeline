@@ -20,7 +20,7 @@ Both share one record store, so a pull request is judged once and warned about o
 3. **Judge** (`model-judge.ts`). `gpt-5.6-luna` through the pipeline's existing OpenAI transport reads the two pull requests as JSON data and answers one probability. At 0.9 or more it warns. Any provider error or unusable answer is no warning.
 4. **Notify** (`notify.ts`). A Relaycast DM to `OVERLAP_ALERTS_RECIPIENT` from the pipeline's own sender agent, with `data.relay_alert` (title of at most 120 characters, the later pull request's https link). Relaycast allows three alerts per ten minutes per sender and recipient. A rate-limited (`rate-limited`) or refused (`notify-failed`) delivery is counted as such, never as a warning, and leaves no `delivered` record, so a poll after the lease tries again until 30 minutes after the pull request opened. If a send succeeds but writing `delivered` fails, the next holder after the lease can send it once more.
 
-GitHub is read through the GitHub App (`github.ts`): an installation token from the app's private key, pull request lists and files, read only. Each poll reads the newest page and the open list per repository; older history is read again hourly, and a pull request's files only when it changes. Closed pull requests' file lists are kept in the object store across cold starts, and at most 40 are fetched from GitHub per call while history fills. The fresh open list is the only authority on what is open: a pull request remembered as open that is missing from it has closed at an unknown time and is left out.
+GitHub is read through the existing GitHub App (`github.ts`), read only. By default the installation token comes from cloud's Nango connection (`github-relay`, the same way cloud's clone path gets it): Nango hands out the token and GitHub is called directly. A directly held app private key is the alternative. Each poll reads the newest page and the open list per repository; older history is read again hourly, and a pull request's files only when it changes. Closed pull requests' file lists are kept in the object store across cold starts, and at most 40 are fetched from GitHub per call while history fills. The fresh open list is the only authority on what is open: a pull request remembered as open that is missing from it has closed at an unknown time and is left out.
 
 ## Configuration
 
@@ -33,12 +33,13 @@ The stack's `transcriptStore.sessionPipeline.overlapAlerts` setting (private sta
 | `OVERLAP_ALERTS_REPOS` | `owner/name` list the poll reads |
 | `OVERLAP_ALERTS_RECIPIENT` | The Agent Relay person who gets the warnings |
 | `OVERLAP_ALERTS_RELAYCAST_API` | https base of the Relaycast API |
-| `OVERLAP_ALERTS_GITHUB_APP_ID`, `OVERLAP_ALERTS_GITHUB_INSTALLATION_ID` | The GitHub App |
+| `OVERLAP_ALERTS_NANGO_CONNECTION_ID` (+ optional `OVERLAP_ALERTS_NANGO_PROVIDER_CONFIG_KEY`, default `github-relay`) | The GitHub App's Nango connection |
+| or `OVERLAP_ALERTS_GITHUB_APP_ID`, `OVERLAP_ALERTS_GITHUB_INSTALLATION_ID` | A directly held GitHub App (exactly one of the two) |
 | `OVERLAP_ALERTS_MODEL` | Optional; default `gpt-5.6-luna` |
 
-The credentials are the pipeline secret's `overlap_alerts` field, `{ "relaycast_token": "…", "github_app_key": "…" }` (on the EKS runner, `OVERLAP_ALERTS_RELAYCAST_TOKEN[_FILE]` and `OVERLAP_ALERTS_GITHUB_APP_KEY[_FILE]`). A missing or malformed value turns overlap alerts off with its code logged, never a value, and leaves analysis and the runtime running. Analysis jobs must be on with a model key.
+The credentials are the pipeline secret's `overlap_alerts` field, `{ "relaycast_token": "…", "nango_secret_key": "…" }` (or `"github_app_key"` with a directly held app; on the EKS runner, the `OVERLAP_ALERTS_*[_FILE]` variables). A Nango secret key can mint tokens for every connection in its Nango environment, not just this one; a dedicated read-only app is the narrower choice. A missing or malformed value turns overlap alerts off with its code logged, never a value, and leaves analysis and the runtime running. Analysis jobs must be on with a model key.
 
-Provisioning the sender agent and its token, the GitHub App key, and a deploy that sets this (which also applies the bucket and key grants above) each need Khaliq's explicit OK.
+Provisioning the sender agent and its token, the Nango secret key (or app key), and a deploy that sets this (which also applies the bucket and key grants above) each need Khaliq's explicit OK.
 
 ## Evidence and limits
 

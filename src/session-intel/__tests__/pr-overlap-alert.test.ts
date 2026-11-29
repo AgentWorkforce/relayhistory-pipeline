@@ -413,3 +413,34 @@ describe("analysis tick", () => {
     expect(out).toMatchObject({ idle: 1, "overlap_out-of-time": 1 });
   });
 });
+
+describe("GitHub through Nango", () => {
+  test("asks Nango for the connection's installation token, caches it to near expiry, never leaks the key", async () => {
+    const { nangoInstallationToken } = await import("../pr-overlap/github.ts");
+    let now = T0, calls: Array<{ url: string; auth: string }> = [];
+    const fake = (async (url: URL, init: RequestInit) => {
+      calls.push({ url: String(url), auth: (init.headers as Record<string, string>).Authorization! });
+      return Response.json({ credentials: { type: "APP", access_token: `ghs_${calls.length}`, expires_at: new Date(now + 3600_000).toISOString() } });
+    }) as unknown as typeof fetch;
+    const tok = nangoInstallationToken({ connectionId: "conn-1", secretKey: () => "nango-sekrit", fetch: fake, now: () => new Date(now) });
+    expect(await tok()).toBe("ghs_1"); expect(await tok()).toBe("ghs_1");
+    expect(calls[0]!.url).toBe("https://api.nango.dev/connection/conn-1?provider_config_key=github-relay");
+    expect(calls[0]!.auth).toBe("Bearer nango-sekrit");
+    now += 3600_000; expect(await tok()).toBe("ghs_2");
+    const refused = nangoInstallationToken({ connectionId: "c", secretKey: () => "nango-sekrit", fetch: (async () => new Response("nango-sekrit", { status: 401 })) as unknown as typeof fetch });
+    const err = await refused().catch((e: Error) => e.message);
+    expect(err).toContain("401"); expect(err).not.toContain("sekrit");
+    const odd = nangoInstallationToken({ connectionId: "c", secretKey: () => "k", fetch: (async () => Response.json({ credentials: {} })) as unknown as typeof fetch });
+    await expect(odd()).rejects.toThrow("shape");
+    expect(() => nangoInstallationToken({ connectionId: "a/b", secretKey: () => "k" })).toThrow();
+    expect(() => nangoInstallationToken({ connectionId: "c", host: "http://x", secretKey: () => "k" })).toThrow();
+  });
+  test("settings: a Nango connection or an app, exactly one", async () => {
+    const { overlapAlertsSettings } = await import("../pr-overlap/config.ts");
+    const base = { OVERLAP_ALERTS_WORKSPACES: "w1", OVERLAP_ALERTS_POLL_WORKSPACE: "w1", OVERLAP_ALERTS_REPOS: "o/r", OVERLAP_ALERTS_RECIPIENT: "k", OVERLAP_ALERTS_RELAYCAST_API: "https://relay.example", OVERLAP_ALERTS_RELAYCAST_TOKEN: "t" };
+    expect(overlapAlertsSettings({ ...base, OVERLAP_ALERTS_NANGO_CONNECTION_ID: "conn-1", OVERLAP_ALERTS_NANGO_SECRET_KEY: "nk" })!.github).toEqual({ kind: "nango", connectionId: "conn-1", providerConfigKey: "github-relay", secretKey: "nk" });
+    expect(() => overlapAlertsSettings({ ...base, OVERLAP_ALERTS_NANGO_CONNECTION_ID: "conn-1" })).toThrow("nango_secret_key");
+    expect(() => overlapAlertsSettings({ ...base, OVERLAP_ALERTS_NANGO_CONNECTION_ID: "conn-1", OVERLAP_ALERTS_NANGO_SECRET_KEY: "nk", OVERLAP_ALERTS_GITHUB_APP_ID: "1" })).toThrow("ambiguous");
+    expect(() => overlapAlertsSettings(base)).toThrow("github_app_id");
+  });
+});

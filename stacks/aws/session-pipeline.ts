@@ -1051,12 +1051,15 @@ export interface OverlapAlertsSetting {
   repos: string[];
   recipient: string;
   relaycastApi: string;
-  githubAppId: string;
-  githubInstallationId: string;
+  /** GitHub through cloud's Nango connection (preferred: the existing app), or a directly held app. Exactly one. */
+  nangoConnectionId?: string;
+  nangoProviderConfigKey?: string;
+  githubAppId?: string;
+  githubInstallationId?: string;
   model?: string;
 }
 
-const OVERLAP_KEYS = ["workspaces", "pollWorkspace", "repos", "recipient", "relaycastApi", "githubAppId", "githubInstallationId", "model"];
+const OVERLAP_KEYS = ["workspaces", "pollWorkspace", "repos", "recipient", "relaycastApi", "nangoConnectionId", "nangoProviderConfigKey", "githubAppId", "githubInstallationId", "model"];
 export function overlapAlertsSetting(v: unknown, refuse: (m: string) => never): OverlapAlertsSetting {
   const at = "transcriptStore.sessionPipeline.overlapAlerts";
   if (!v || typeof v !== "object" || Array.isArray(v)) refuse(`${at} must be an object`);
@@ -1068,7 +1071,14 @@ export function overlapAlertsSetting(v: unknown, refuse: (m: string) => never): 
   if (!Array.isArray(o.repos) || !o.repos.length || !o.repos.every((r) => typeof r === "string" && /^[\w.-]+\/[\w.-]+$/u.test(r))) refuse(`${at}.repos must be a non-empty list of owner/name`);
   if (typeof o.recipient !== "string" || !/^[\w.-]{1,128}$/u.test(o.recipient)) refuse(`${at}.recipient must be an Agent Relay name`);
   if (typeof o.relaycastApi !== "string" || !/^https:\/\/[^\s/]+(\/\S*)?$/u.test(o.relaycastApi)) refuse(`${at}.relaycastApi must be an https URL`);
-  for (const k of ["githubAppId", "githubInstallationId"] as const) if (typeof o[k] !== "string" || !/^\d{1,20}$/u.test(o[k] as string)) refuse(`${at}.${k} must be a numeric string`);
+  if (o.nangoConnectionId !== undefined) {
+    if (o.githubAppId !== undefined || o.githubInstallationId !== undefined) refuse(`${at} takes nangoConnectionId or githubAppId/githubInstallationId, not both`);
+    if (typeof o.nangoConnectionId !== "string" || !/^[\w.:@-]{1,200}$/u.test(o.nangoConnectionId)) refuse(`${at}.nangoConnectionId must be a Nango connection id`);
+    if (o.nangoProviderConfigKey !== undefined && (typeof o.nangoProviderConfigKey !== "string" || !/^[\w.-]{1,100}$/u.test(o.nangoProviderConfigKey))) refuse(`${at}.nangoProviderConfigKey must be an integration key`);
+  } else {
+    if (o.nangoProviderConfigKey !== undefined) refuse(`${at}.nangoProviderConfigKey needs nangoConnectionId`);
+    for (const k of ["githubAppId", "githubInstallationId"] as const) if (typeof o[k] !== "string" || !/^\d{1,20}$/u.test(o[k] as string)) refuse(`${at}.${k} must be a numeric string`);
+  }
   if (o.model !== undefined && (typeof o.model !== "string" || !/^[\w.-]{1,64}$/u.test(o.model))) refuse(`${at}.model must be a model id`);
   return o as unknown as OverlapAlertsSetting;
 }
@@ -1081,8 +1091,9 @@ export function overlapAlertsEnv(o: OverlapAlertsSetting | undefined): Record<st
     OVERLAP_ALERTS_REPOS: o.repos.join(","),
     OVERLAP_ALERTS_RECIPIENT: o.recipient,
     OVERLAP_ALERTS_RELAYCAST_API: o.relaycastApi,
-    OVERLAP_ALERTS_GITHUB_APP_ID: o.githubAppId,
-    OVERLAP_ALERTS_GITHUB_INSTALLATION_ID: o.githubInstallationId,
+    ...(o.nangoConnectionId !== undefined
+      ? { OVERLAP_ALERTS_NANGO_CONNECTION_ID: o.nangoConnectionId, ...(o.nangoProviderConfigKey ? { OVERLAP_ALERTS_NANGO_PROVIDER_CONFIG_KEY: o.nangoProviderConfigKey } : {}) }
+      : { OVERLAP_ALERTS_GITHUB_APP_ID: o.githubAppId!, OVERLAP_ALERTS_GITHUB_INSTALLATION_ID: o.githubInstallationId! }),
     ...(o.model ? { OVERLAP_ALERTS_MODEL: o.model } : {}),
   };
 }
