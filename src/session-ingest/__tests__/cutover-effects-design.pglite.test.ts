@@ -448,6 +448,19 @@ describe("slot 062560 design: the replay barrier, bound to the hold, its binding
     expect(await prepare(r.db, { chunk: "k", seq: 1, token: T1, hold: r.hold, bound: await snapshot(r.db) })).toBe("refused_rolled_back");
   });
 
+  test("G's VISIBLE direct effect stays visible after a G+1 install, and is still revoked by a later erase (revocation independent of the live hold)", async () => {
+    const { db, hold } = await fixture({ direct: true });
+    await register(db, 1, T1, null);
+    await prepare(db, { chunk: "k", seq: 1, token: T1, hold, bound: await snapshot(db) });
+    expect(await activate(db, { chunk: "k", seq: 1, token: T1, hold })).toBe("committed");
+    const g2 = await installBound(db, ORG); // G+1 live: the verdict does not consult the hold
+    expect(await verdict(db, ORG, ["k"])).toEqual({ k: "visible" });
+    await erase(db, "under-g-plus-1");
+    expect(await verdict(db, ORG, ["k"])).toEqual({ k: "revoked" });
+    await bridge(db, ORG, g2); // and stays revoked after G+1's bridge
+    expect(await verdict(db, ORG, ["k"])).toEqual({ k: "revoked" });
+  });
+
   test("A CLAIM PREPARED UNDER G, THEN A REINSTALL: the bound window does not move (a recomputed max(installed_at) would drop its unapplied erase)", async () => {
     const { db, hold } = await fixture({ direct: true });
     await erase(db, "post-release"); // after G's fence (and after its release), not applied by the claim's fence
