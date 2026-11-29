@@ -7,7 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -25,6 +25,27 @@ const repoFile = (name: string) => readFileSync(new URL(`../../${name}`, import.
 // EC2 caps user data at 25,600 bytes. Keep at least 2,000 of headroom, the
 // same rule the layered-agents module tests (relay workers add ~8 KB).
 const USER_DATA_BUDGET = 23_600;
+
+test("the installed kit follows PR lifecycle events with this lane's generated watch", () => {
+  const dir = mkdtempSync(join(tmpdir(), "lane-pr-watch-"));
+  try {
+    writeFileSync(join(dir, ISSUE_WATCH_FILE), agent.generated[ISSUE_WATCH_FILE]!);
+    writeFileSync(join(dir, STEWARDSHIP_FILE), agent.generated[STEWARDSHIP_FILE]!);
+    writeFileSync(join(dir, "issue-watch.sh"), read({ name: "issue-watch.sh", source: "kit" }));
+    const prompt = execFileSync("bash", [join(dir, "issue-watch.sh"), "--prompt"], {
+      env: { ...process.env, LAYERED_KIT: dir }, encoding: "utf8",
+    });
+    for (const repo of JSON.parse(agent.generated[STEWARDSHIP_FILE]!).repos) assert.ok(prompt.includes(repo));
+    assert.match(prompt, /head updates, reviews, completed checks/);
+    assert.match(prompt, /Record merged or closed outcomes in the ledger/);
+    assert.doesNotMatch(prompt, /ignore every other event/);
+    const policy = read({ name: "stewardship.md", source: "kit" });
+    assert.match(policy, /Verify the merge SHA and required\s+post-merge checks, then close the ledger entry/);
+    assert.match(policy, /Never bypass a hold or weaken a required review or approval/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("names: the module's defaults for a new agent, except the platform prefix (pinned in layered-agents infra too)", () => {
   assert.deepEqual(agent.names, {
