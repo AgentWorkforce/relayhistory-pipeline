@@ -61,6 +61,17 @@ credentials. A task's text, if wanted later, comes only through the scrubbed tra
   stamps it on every stored fact. An event whose source facts disagree with the credential's scope is refused. Org ids
   are never invented, and a client-supplied tenant claim is never accepted. In the event identity below, `org` and
   `workspace` are therefore the ingest-resolved tenant, not exported fields.
+- **Trust boundary (consumer requirement).** A valid session-upload credential establishes only its destination
+  tenant. It does NOT prove the Relay `serviceOrigin`, a Relaycast workspace mapping, or core-observed provenance.
+  Before storing or acknowledging a fact, ingest requires trusted SERVER-SIDE evidence tying the authorized core
+  producer and the canonical `(serviceOrigin, relaycastWorkspaceId)` to that exact destination tenant.
+  - The authoritative mapping and the producer credential issuer are an IMPLEMENTATION DEPENDENCY (owner to be named).
+  - An absent, ambiguous or mismatched mapping fails closed. There is no default workspace, no mapping taken from the
+    body, and no guessing from hostnames or ids.
+  - Until that evidence source exists, fixtures use a synthetic trusted mapping, and live ingest stays unavailable.
+  - A refused event is never acknowledged as accepted.
+- **Two identities.** The producer wire identity is `(invocationId, revision)`, unique within a verified source. The
+  stored replay key is `(org, workspace, invocationId, revision)`, after tenant resolution.
 - **Exact native session key.** The binding is `(harness, harnessSessionId)` exactly as the harness reports it.
   Display names and agent names are never join keys.
 - **Shared or reused sessions.** One harness session may be bound by several invocations (resume, re-register,
@@ -72,7 +83,8 @@ credentials. A task's text, if wanted later, comes only through the scrubbed tra
 - **Independent statuses.** `launchStatus` (whether the spawn started), `invocationStatus` (lifecycle as observed by the
   core) and usage availability are separate fields. None implies another, and none is task success.
 - **Lifecycle versioning.** A contract value (`relay-spawn-projection/1`) with closed keys. Each event carries
-  the full identity `(org, workspace, invocationId, revision)`, with revision strictly increasing per invocation. A replayed event with the same revision and the same
+  the wire identity `(invocationId, revision)` within its verified source, stored as `(org, workspace, invocationId,
+  revision)`, with revision strictly increasing per invocation. A replayed event with the same revision and the same
   bytes is a no-op. The same revision with different bytes is refused. A REBIND of an already-bound invocation to a
   different session is refused and recorded as a conflict, never applied.
 
@@ -146,6 +158,12 @@ invocation through the session key; never add a child's usage to its parent's.
     events. No binding, edge, role field or join reappears.
 20. **Mixed-harness parent:** a Codex child of a Claude parent gets its edge via `parentInvocationId` or
     `parentHarness`+`parentHarnessSessionId`. With only a bare parent session id, the edge stays `unknown`.
+
+21. **Trust boundary:** a valid upload credential with a MISMATCHED source is refused, with no ack. The same
+    `relaycastWorkspaceId` under two different `serviceOrigin`s maps to two distinct sources, never merged. A missing
+    mapping fails closed. An ordinary session uploader claiming `bindingSource: core-observed` or `statusSource:
+    core-observed` is refused, because only the authorized core producer may assert core-observed facts. A replay after
+    producer credential rotation is idempotent and keeps the same tenant.
 
 Executable proof of these, on producer and consumer fixtures, is required before any claim that the source or the
 retention is complete. Pipeline review 253221282990518272 is the acceptance criteria list.
