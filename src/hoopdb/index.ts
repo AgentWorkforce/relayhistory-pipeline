@@ -130,12 +130,13 @@ function sessionIndex(deps:IndexDeps,authorized:boolean,managedSearch?:ManagedSe
         // can be fed by two keys when a session's start date moves (the d=
         // segment is in the key, not in the row's identity). Deleting the old
         // key must not tombstone a row that already names the new one.
+        // Non-Azure callers also support schema prefixes before the Azure stamp
+        // column was added; do not mention that column in their SQL at all.
         const { rows: tombstoned } = await deps.db.query(
           `UPDATE sessions.session_index SET deleted_at = now(), indexed_at = now()
             WHERE org_id = $1 AND workspace_id = $2 AND harness = $3 AND session_id = $4 AND machine_id = $5
               AND manifest_key = $6 AND storage_provider = $7
-              AND ($7::text <> 'azure' OR bucket = $8)
-              AND storage_namespace_sha256 IS NOT DISTINCT FROM $9::text
+              ${provider === "azure" ? "AND bucket = $8 AND storage_namespace_sha256 IS NOT DISTINCT FROM $9::text" : ""}
             RETURNING 1`,
           [
             pk.org_id,
@@ -145,8 +146,7 @@ function sessionIndex(deps:IndexDeps,authorized:boolean,managedSearch?:ManagedSe
             pk.machine_id,
             pointer.manifestKey,
             provider,
-            bucket,
-            namespace?.storageNamespaceSha256 ?? null,
+            ...(namespace ? [bucket, namespace.storageNamespaceSha256] : []),
           ],
         );
         if (tombstoned.length === 0) {
