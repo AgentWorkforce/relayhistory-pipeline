@@ -426,3 +426,20 @@ describe("the hosted Lambda handler refuses READ_API_SUMMARY_SEARCH_BACKEND=post
     expect(urls[0]).toContain("secretsmanager");
   });
 });
+
+
+describe("exact structured list filter flag", () => {
+  const secret = JSON.stringify({ supabase_url: PG_URL, clickhouse: { url: "https://ch.example.invalid:8443", user: "reader", password: "p", database: "relay_search" } });
+  const buildLambda = (env: NodeJS.ProcessEnv) => readApiDepsFromSecret(secret, { READ_API_COMPLETE_SINCE: "epoch", ...env }, undefined, { entry: "lambda" });
+  test("both service and Lambda wire only explicit true, leaving default dependency shape unchanged", async () => {
+    for (const raw of [undefined, "", "false", "true"]) {
+      const env = raw === undefined ? {} : { READ_API_SESSION_LIST_FILTERS: raw };
+      for (const built of [await buildLambda(env), await build({ ...ENV, ...env })]) {
+        try { expect(built.deps.sessionListFilters).toBe(raw === "true" ? true : undefined); }
+        finally { await built.close(); }
+      }
+    }
+    for (const bad of ["TRUE", "1", " true ", "private-sentinel"])
+      await expect(buildLambda({ READ_API_SESSION_LIST_FILTERS: bad })).rejects.toThrow("READ_API_SESSION_LIST_FILTERS must be unset");
+  });
+});

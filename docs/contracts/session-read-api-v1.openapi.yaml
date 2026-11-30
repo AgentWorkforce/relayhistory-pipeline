@@ -121,6 +121,18 @@ paths:
         - {name: notSource, in: query, description: Harness to exclude; repeat for several., schema: {type: string}}
         - {name: user, in: query, description: User id; repeat for several (at most 20)., schema: {type: string}}
         - {name: agent, in: query, schema: {type: string, maxLength: 200}}
+        - name: project
+          in: query
+          description: "READ_API_SESSION_LIST_FILTERS=true and migration 062400 only; exact full project_id, case-sensitive. ANDed with q and every list filter before pagination. Default 501 param_project."
+          schema: {type: string, minLength: 1, maxLength: 255}
+        - name: since
+          in: query
+          description: "READ_API_SESSION_LIST_FILTERS=true only; inclusive last_activity_at lower bound, UTC with up to six fractional digits. Default 501 param_since."
+          schema: {type: string, format: date-time}
+        - name: until
+          in: query
+          description: "READ_API_SESSION_LIST_FILTERS=true only; inclusive last_activity_at upper bound, UTC with up to six fractional digits. Default 501 param_until."
+          schema: {type: string, format: date-time}
         - {name: projectContains, in: query, schema: {type: string, maxLength: 200}}
         - {name: lastTsAfter, in: query, schema: {type: string, format: date-time}}
         - {name: lastTsBefore, in: query, schema: {type: string, format: date-time}}

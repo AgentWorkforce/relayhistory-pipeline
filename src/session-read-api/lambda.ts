@@ -222,6 +222,15 @@ export function sessionQueryEnabled(env: NodeJS.ProcessEnv): boolean {
   return true;
 }
 
+export const READ_API_SESSION_LIST_FILTERS_VAR = "READ_API_SESSION_LIST_FILTERS";
+/** Default off. Typos refuse startup; only the exact true enables the new structured list contract. */
+export function sessionListFiltersEnabled(env: NodeJS.ProcessEnv): boolean {
+  const raw = env[READ_API_SESSION_LIST_FILTERS_VAR];
+  if (raw === undefined || raw === "" || raw === "false") return false;
+  if (raw !== "true") throw new Error(`session read api: ${READ_API_SESSION_LIST_FILTERS_VAR} must be unset, "", "true" or "false"`);
+  return true;
+}
+
 export const READ_API_SEARCH_PARTIAL_SESSIONS_VAR = "READ_API_SEARCH_PARTIAL_SESSIONS";
 
 /**
@@ -661,6 +670,7 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
   const completeSinceMs = parseCompleteSince(env.READ_API_COMPLETE_SINCE);
   const selfhostReadApi = parseSelfhostReadApi(env);
   const sessionQuery = sessionQueryEnabled(env);
+  const sessionListFilters = sessionListFiltersEnabled(env);
   const searchSkipPartial = searchSkipsPartialSessions(env, entry);
   const partialRetryable = sessionPartialRetryable(env, entry);
   const loginSync = parseSelfhostLoginSync(env);
@@ -796,6 +806,7 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
     ...(canonical ? { timing: canonical.timing, turns: canonical.turns, canonicalEvents: canonical.events } : {}),
     ...eventMessageIdDeps(env, canonical?.turns),
     ...(sessionQuery ? { sessionQuery: true } : {}),
+    ...(sessionListFilters ? { sessionListFilters: true } : {}),
     ...(searchSkipPartial ? { searchSkipsPartialSessions: true } : {}),
     ...(partialRetryable ? { sessionPartialRetryable: true } : {}),
     ...outputDeps,

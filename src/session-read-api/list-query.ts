@@ -77,6 +77,14 @@ export interface SessionQueryTerms {
   lastTsBefore?: Date;
 }
 
+/** Internal empty predicate for structured-only lists; empty client q is still refused by the parser. */
+export function emptySessionQueryTerms(): SessionQueryTerms {
+  return {
+    free: [], notFree: [], title: [], notTitle: [], project: [], notProject: [],
+    harness: [], notHarness: [], agent: [], notAgent: [], id: [], notId: [],
+  };
+}
+
 export type ParsedSessionQuery =
   | { kind: "terms"; terms: SessionQueryTerms }
   | { kind: "bad"; reason: string }
@@ -216,10 +224,7 @@ export function parseSessionQuery(q: string): ParsedSessionQuery {
     if (t.field !== undefined && DATE_FIELDS.has(t.field) && t.excluded) return { kind: "unsupported", reason: "q_filter_date_exclusion" };
   }
 
-  const terms: SessionQueryTerms = {
-    free: [], notFree: [], title: [], notTitle: [], project: [], notProject: [],
-    harness: [], notHarness: [], agent: [], notAgent: [], id: [], notId: [],
-  };
+  const terms = emptySessionQueryTerms();
   let start = -Infinity;
   let end = Infinity;
   const put = (key: "free" | "title" | "project" | "harness" | "agent" | "id", excluded: boolean, value: string) => {
@@ -277,6 +282,7 @@ export function parseSessionQuery(q: string): ParsedSessionQuery {
 
 /** The list arguments a query page also depends on (everything but the cursor and limit). */
 export interface QueryFingerprintArgs {
+  exactFilters?: { project?: string; since?: string; until?: string };
   sources?: string[];
   notSources?: string[];
   projectContains?: string;
@@ -295,7 +301,7 @@ export interface QueryFingerprintArgs {
  * readyOnly=true) appends one element only when true, so every fingerprint without it is
  * unchanged and a cursor replayed across a readyOnly change mismatches (invalid_cursor).
  */
-export function queryFingerprint(terms: SessionQueryTerms, args: QueryFingerprintArgs, readyOnly = false): string {
+export function queryFingerprint(terms: SessionQueryTerms, args: QueryFingerprintArgs, readyOnly = false, scope?: { orgId: string; workspaceId: string; userId: string }): string {
   const sorted = (v: string[] | undefined) => [...(v ?? [])].sort();
   const time = (d: Date | undefined) => (d ? d.toISOString() : null);
   const canonical = [
@@ -307,6 +313,7 @@ export function queryFingerprint(terms: SessionQueryTerms, args: QueryFingerprin
     sorted(args.sources), sorted(args.notSources), args.projectContains ?? null, sorted(args.userIds), args.agent ?? null,
     time(args.lastTsAfter), time(args.lastTsBefore), time(args.firstTsAfter), time(args.firstTsBefore),
     ...(readyOnly ? ["ready1"] : []),
+    ...(args.exactFilters ? ["exact-list1", args.exactFilters.project ?? null, args.exactFilters.since ?? null, args.exactFilters.until ?? null, scope?.orgId ?? null, scope?.workspaceId ?? null, scope?.userId ?? null] : []),
   ];
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex").slice(0, 32);
 }

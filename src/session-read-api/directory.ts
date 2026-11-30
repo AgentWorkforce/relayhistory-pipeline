@@ -88,7 +88,10 @@ export interface DirectoryUserRow {
   top_projects: unknown;
 }
 
+/** Exact structured Dashboard filters; UTC ISO bounds retain up to PostgreSQL microseconds. */
+export interface ExactListFilters { project?: string; since?: string; until?: string }
 export interface DirectoryListArgs {
+  exactFilters?: ExactListFilters;
   sources?: string[];
   notSources?: string[];
   projectContains?: string;
@@ -135,7 +138,7 @@ export interface Directory {
 
 /** A q list read: the list filters plus the parsed terms (their dates already intersected into lastTs*). */
 export type DirectoryQueryArgs = Omit<DirectoryListArgs, "sessionKeys"> & { terms: SessionQueryTerms };
-export type DirectoryQueryActivityArgs = Omit<DirectoryQueryArgs, "cursor" | "limit">;
+export type DirectoryQueryActivityArgs = Omit<DirectoryQueryArgs, "cursor" | "limit" | "exactFilters">;
 
 /** Postgres refused for a reason the caller can name (0A000, 22023), never quoting values. */
 export class DirectoryError extends Error {
@@ -223,6 +226,11 @@ export const DIRECTORY_QUERY_READINESS_SQL = swapOnce(swapOnce(swapOnce(DIRECTOR
   "FROM sessions.query_session_directory_for(", "FROM sessions.query_session_directory_readiness_for("),
   "p_limit => $27)", "p_limit => $27, p_ready_only => $28)");
 
+export const EXACT_QUERY_FOR_SIGNATURE = QUERY_READINESS_FOR_SIGNATURE.replace("query_session_directory_readiness_for", "query_session_directory_exact_for").replace(/boolean\)$/, "boolean, text, timestamptz, timestamptz)");
+export const DIRECTORY_EXACT_QUERY_SQL = swapOnce(swapOnce(DIRECTORY_QUERY_READINESS_SQL,
+  "FROM sessions.query_session_directory_readiness_for(", "FROM sessions.query_session_directory_exact_for("),
+  "p_ready_only => $28)", "p_ready_only => $28, p_exact_project => $29, p_since => $30, p_until => $31)");
+
 export const USERS_FOR_SIGNATURE = "sessions.session_directory_users_for(text, timestamptz, timestamptz, integer)";
 /** The most users GET /v1/sessions/users returns (the function's p_limit 1..1000). */
 export const DIRECTORY_USERS_MAX = 1000;
@@ -261,7 +269,7 @@ export function sqlDirectory(run: TenantRunner): Directory {
     async query(orgId, workspaceId, a) {
       return run(orgId, workspaceId, async (q) => {
         const readiness = a.readiness;
-        const installed = await q.query<{ installed: boolean }>(DIRECTORY_INSTALLED_SQL, [readiness ? QUERY_READINESS_FOR_SIGNATURE : QUERY_FOR_SIGNATURE]);
+        const installed = await q.query<{ installed: boolean }>(DIRECTORY_INSTALLED_SQL, [a.exactFilters ? EXACT_QUERY_FOR_SIGNATURE : readiness ? QUERY_READINESS_FOR_SIGNATURE : QUERY_FOR_SIGNATURE]);
         if (!installed.rows[0]?.installed) return null;
         const params = [
           workspaceId,
@@ -272,7 +280,9 @@ export function sqlDirectory(run: TenantRunner): Directory {
           a.limit,
         ];
         const r = await q
-          .query<DirectoryListRow>(readiness ? DIRECTORY_QUERY_READINESS_SQL : DIRECTORY_QUERY_SQL, readiness ? [...params, readiness.readyOnly] : params)
+          .query<DirectoryListRow>(a.exactFilters ? DIRECTORY_EXACT_QUERY_SQL : readiness ? DIRECTORY_QUERY_READINESS_SQL : DIRECTORY_QUERY_SQL,
+            a.exactFilters ? [...params, readiness?.readyOnly ?? false, a.exactFilters.project ?? null, a.exactFilters.since ?? null, a.exactFilters.until ?? null]
+              : readiness ? [...params, readiness.readyOnly] : params)
           .catch(mapPgError);
         return r.rows;
       });
