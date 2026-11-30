@@ -431,11 +431,13 @@ function normalizedUsage(source: string, blob: string | null): DeliveryUsage | n
   };
 }
 
+export type DeliveryUsageCoverage = Record<"input" | "output" | "reasoning" | "cacheRead" | "cacheCreate" | "cacheCreate5m" | "cacheCreate1h", boolean>;
+
 /** Read-side accounting evidence. Projection zeroes alone cannot prove measured usage. */
 export function deliveryUsageEvidence(source: string, blob: string | null): {
   status: "measured" | "missing" | "unsupported" | "invalid";
   usage: DeliveryUsage | null;
-  counters?: Record<"input" | "output" | "reasoning" | "cacheRead" | "cacheCreate", boolean>;
+  counters?: DeliveryUsageCoverage;
 } {
   // ai-hist providers/copilot/usage.rs: only per-message outputTokens is a
   // request measurement. Shutdown input/cache totals are cumulative markers.
@@ -448,7 +450,7 @@ export function deliveryUsageEvidence(source: string, blob: string | null): {
       if (output === null) return { status: "missing", usage: null };
       return { status: "measured", usage: { input: 0n, output, reasoning: 0n, cacheRead: 0n, cacheCreate: 0n,
         cacheCreate5m: null, cacheCreate1h: null, costUsdMicros: null },
-        counters: { input: false, output: true, reasoning: false, cacheRead: false, cacheCreate: false } };
+        counters: { input: false, output: true, reasoning: false, cacheRead: false, cacheCreate: false, cacheCreate5m: false, cacheCreate1h: false } };
     } catch { return { status: "invalid", usage: null }; }
   }
   if (!["claude", "codex", "grok", "muse"].includes(source))
@@ -464,8 +466,8 @@ export function deliveryUsageEvidence(source: string, blob: string | null): {
   }
   const usage = normalizedUsage(source, blob);
   if (!usage) return { status: "invalid", usage: null };
-  if (usage.cacheCreate5m !== null && usage.cacheCreate1h !== null &&
-    usage.cacheCreate5m + usage.cacheCreate1h !== usage.cacheCreate)
+  if ([usage.cacheCreate5m, usage.cacheCreate1h].some(part => part !== null && part > usage.cacheCreate) ||
+    (usage.cacheCreate5m !== null && usage.cacheCreate1h !== null && usage.cacheCreate5m + usage.cacheCreate1h !== usage.cacheCreate))
     return { status: "invalid", usage: null };
   const token = parseLossless(blob) as Json;
   const grok = source === "grok" && isObject(token.usage) ? token.usage : null;
@@ -481,9 +483,12 @@ export function deliveryUsageEvidence(source: string, blob: string | null): {
     reasoning: has(token, source === "muse" ? "reasoning_tokens" : "reasoning_output_tokens"),
     cacheRead: has(token, ...(source === "claude" ? ["cache_read_input_tokens"] : source === "codex" ? ["cached_input_tokens"] : ["cache_read_tokens", "cached_tokens"])),
     cacheCreate: has(token, source === "claude" ? "cache_creation_input_tokens" : source === "codex" ? "cache_write_input_tokens" : "cache_write_tokens") ||
-      (isObject(token.cache_creation) && has(token.cache_creation, "ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")),
+      (usage.cacheCreate5m !== null && usage.cacheCreate1h !== null),
   };
-  return { status: "measured", usage, counters };
+  const zeroSplit = counters.cacheCreate && usage.cacheCreate === 0n;
+  return { status: "measured", usage, counters: { ...counters,
+    cacheCreate5m: usage.cacheCreate5m !== null || zeroSplit,
+    cacheCreate1h: usage.cacheCreate1h !== null || zeroSplit } };
 }
 
 /** The machine a delivery origin's events live on. */

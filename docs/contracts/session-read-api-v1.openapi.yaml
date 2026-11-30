@@ -510,6 +510,8 @@ paths:
         Uses the existing canonical object reader and directory workspace allowlist.
         Does not run a model. Token and micro-USD counters are decimal strings.
         Missing, invalid, conflicting and unsupported usage remain uncovered.
+        Per-bucket observed request counts accompany session and daily token totals,
+        including both cache TTLs; zero subtotals do not imply measured zero.
         Reported costs are not estimated costs or subscription invoices.
       parameters:
         - $ref: "#/components/parameters/workspace"

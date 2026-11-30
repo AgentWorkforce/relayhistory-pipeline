@@ -1831,6 +1831,8 @@ export function createReadApi(deps: ReadApiDeps) {
       // A tombstone committed during the object read wins before metrics leave.
       const current = await canonical.state(scope);
       if (current.pointers === 0 || current.live === 0) throw new HttpError(404, "not_found", "Session not found");
+      if (current.pointers !== state.pointers || current.live !== state.live)
+        throw new CanonicalReadError("source_generation_changed");
       return c.json({ ...payload, correlationId: c.get("correlationId") });
     } catch (error) {
       if (error instanceof CanonicalReadError) return fail(c, unsupported(`observation_canonical_${error.reason}`, error.details));

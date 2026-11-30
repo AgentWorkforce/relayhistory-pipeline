@@ -1,6 +1,6 @@
 /** Deterministic accounting over retained canonical evidence; never model-inferred. */
 import { createHash } from "node:crypto";
-import { deliveryActivityMs, deliveryUsageEvidence, type DeliveryUsage } from "../../packages/pipeline/src/lib/pipeline/relayhistory-projection.ts";
+import { deliveryActivityMs, deliveryUsageEvidence, type DeliveryUsage, type DeliveryUsageCoverage } from "../../packages/pipeline/src/lib/pipeline/relayhistory-projection.ts";
 import type { CanonicalIdentity } from "./canonical.ts";
 import type { CanonicalRows } from "./session-timing-source.ts";
 
@@ -13,6 +13,8 @@ const MAX_REQUESTS = 50_000;
 const MAX_GROUPS = 2_000;
 const MAX_EVIDENCE = 1_000;
 const fields = ["input", "output", "reasoning", "cacheRead", "cacheCreate"] as const;
+export const OBSERVATION_BUCKETS = [...fields, "cacheCreate5m", "cacheCreate1h"] as const;
+const bucketCounts = () => Object.fromEntries(OBSERVATION_BUCKETS.map(key => [key, 0])) as Record<typeof OBSERVATION_BUCKETS[number], number>;
 type Totals = Record<typeof fields[number], bigint> & {
   cacheCreate5m: bigint | null; cacheCreate1h: bigint | null;
 };
@@ -21,11 +23,11 @@ const zero = (): Totals => ({ input: 0n, output: 0n, reasoning: 0n, cacheRead: 0
 const counts = (): Record<Status, number> => ({ measured: 0, missing: 0, unsupported: 0, invalid: 0,
   conflicting: 0, unidentified: 0 });
 const decimal = (totals: Totals) => Object.fromEntries(Object.entries(totals).map(([k, v]) => [k, v === null ? null : v.toString()]));
-function add(totals: Totals, usage: DeliveryUsage, hasCacheCreate: boolean): void {
-  for (const f of fields) totals[f] += usage[f];
+function add(totals: Totals, usage: DeliveryUsage, counters: DeliveryUsageCoverage): void {
+  for (const f of fields) if (counters[f]) totals[f] += usage[f];
   for (const f of ["cacheCreate5m", "cacheCreate1h"] as const) {
     // No cache writes is a complete zero split, even when upstream omitted TTLs.
-    const value = usage[f] ?? (usage.cacheCreate === 0n && hasCacheCreate ? 0n : null);
+    const value = usage[f] ?? (usage.cacheCreate === 0n && counters.cacheCreate ? 0n : null);
     totals[f] = totals[f] === null || value === null ? null : totals[f]! + value;
   }
 }
@@ -50,7 +52,7 @@ interface Request {
 }
 interface Group {
   day: string; model: string | null; provider: string | null;
-  requests: Record<Status, number>; tokens: Totals; reportedCost: bigint; priced: number;
+  requests: Record<Status, number>; counterRequests: ReturnType<typeof bucketCounts>; tokens: Totals; reportedCost: bigint; priced: number;
 }
 
 /** Half-open UTC window. Native event time, never the upload or analysis time. */
@@ -140,7 +142,7 @@ export function sessionObservation(identity: CanonicalIdentity, snapshot: Canoni
   }
   const groups = new Map<string, Group>();
   const coverage = counts(), tokens = zero();
-  const counterRequests = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheCreate: 0 };
+  const counterRequests = bucketCounts();
   let missingCoreCounters = 0, modelessRequests = 0;
   let reportedCost = 0n, priced = 0;
   for (const request of requests.values()) {
@@ -151,12 +153,12 @@ export function sessionObservation(identity: CanonicalIdentity, snapshot: Canoni
     const evidence = deliveryUsageEvidence(identity.source, [...request.blobs][0] ?? null);
     const status: Status = !request.identified ? "unidentified" : request.blobs.size > 1 || request.models.size > 1 || request.providers.size > 1 ? "conflicting" : evidence.status;
     const day = request.at.slice(0, 10), key = JSON.stringify([day, model, provider]);
-    const group = groups.get(key) ?? { day, model, provider, requests: counts(), tokens: zero(), reportedCost: 0n, priced: 0 };
+    const group = groups.get(key) ?? { day, model, provider, requests: counts(), counterRequests: bucketCounts(), tokens: zero(), reportedCost: 0n, priced: 0 };
     coverage[status]++; group.requests[status]++;
-    if (status === "measured" && evidence.usage) {
-      add(tokens, evidence.usage, evidence.counters?.cacheCreate === true);
-      add(group.tokens, evidence.usage, evidence.counters?.cacheCreate === true);
-      for (const f of fields) if (evidence.counters?.[f]) counterRequests[f]++;
+    if (status === "measured" && evidence.usage && evidence.counters) {
+      add(tokens, evidence.usage, evidence.counters);
+      add(group.tokens, evidence.usage, evidence.counters);
+      for (const f of OBSERVATION_BUCKETS) if (evidence.counters[f]) { counterRequests[f]++; group.counterRequests[f]++; }
       if (!evidence.counters?.input || !evidence.counters?.output) missingCoreCounters++;
       if (!model) modelessRequests++;
       if (evidence.usage.costUsdMicros !== null) {
@@ -183,7 +185,7 @@ export function sessionObservation(identity: CanonicalIdentity, snapshot: Canoni
       complete: legacyEvents === 0 && missingCoreCounters === 0 && coverage.measured > 0 && Object.entries(coverage).every(([k, v]) => k === "measured" || v === 0) },
     tokens: decimal(tokens), cost: cost(reportedCost, priced, coverage),
     days: [...groups.values()].sort((a, b) => JSON.stringify([a.day, a.model, a.provider]).localeCompare(JSON.stringify([b.day, b.model, b.provider])))
-      .map(g => ({ day: g.day, model: g.model, provider: g.provider, requests: g.requests, tokens: decimal(g.tokens), cost: cost(g.reportedCost, g.priced, g.requests) })),
+      .map(g => ({ day: g.day, model: g.model, provider: g.provider, requests: g.requests, counterRequests: g.counterRequests, tokens: decimal(g.tokens), cost: cost(g.reportedCost, g.priced, g.requests) })),
     // These are session-wide evidence, not outcomes ascribed to the window's spend.
     attribution: { scope: "session" as const, relaySpawnJoin: "unavailable" as const,
       delegations: [...delegations.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([relationshipId, value]) => ({ relationshipId, ...value })) },
@@ -194,34 +196,36 @@ export function sessionObservation(identity: CanonicalIdentity, snapshot: Canoni
 export type SessionObservation = ReturnType<typeof sessionObservation>;
 
 /** Roll up an explicitly supplied set, never claim it covers an entire workspace. */
-export type ObservationRollupInput = Pick<SessionObservation, "schema" | "organizationId" | "workspaceId" | "source" | "sessionId" | "window" | "days"> & { coverage: Pick<SessionObservation["coverage"], "requests" | "complete"> };
+export type ObservationRollupInput = Pick<SessionObservation, "schema" | "organizationId" | "workspaceId" | "source" | "sessionId" | "window" | "days"> & { coverage: Pick<SessionObservation["coverage"], "requests" | "counterRequests" | "complete"> };
 
 export function rollupObservations(reports: readonly ObservationRollupInput[]) {
   if (reports.length === 0 || reports.length > 10_000) throw new ObservationInputError("report_bound");
   const window = reports[0]!.window;
   if (!window.since || !window.until) throw new ObservationInputError("rollup_window_required");
   const seen = new Map<string, string>();
-  const coverage = counts();
+  const coverage = counts(), counterRequests = bucketCounts();
   const months = new Map<string, { month: string; source: string; model: string | null; provider: string | null;
-    requests: Record<Status, number>; tokens: Totals; cost: bigint; costKnown: boolean }>();
+    requests: Record<Status, number>; counterRequests: ReturnType<typeof bucketCounts>; tokens: Totals; cost: bigint; costKnown: boolean }>();
   let complete = true;
   for (const report of reports) {
     if (report.schema !== "agent-relay.session-observation.v1" || JSON.stringify(report.window) !== JSON.stringify(window) || report.organizationId !== reports[0]!.organizationId || report.workspaceId !== reports[0]!.workspaceId)
       throw new ObservationInputError("rollup_window_mismatch");
     const key = JSON.stringify([report.source, report.sessionId]);
-    const digest = JSON.stringify([report.coverage.requests, report.coverage.complete, report.days]);
+    const digest = JSON.stringify([report.coverage.requests, report.coverage.counterRequests, report.coverage.complete, report.days]);
     const previous = seen.get(key);
     if (previous && previous !== digest) throw new ObservationInputError("report_conflict");
     if (previous) continue;
     seen.set(key, digest);
     complete &&= report.coverage.complete;
     for (const status of Object.keys(coverage) as Status[]) coverage[status] += report.coverage.requests[status];
+    for (const field of OBSERVATION_BUCKETS) counterRequests[field] += report.coverage.counterRequests[field];
     for (const day of report.days) {
       const month = day.day.slice(0, 7);
       const groupKey = JSON.stringify([month, report.source, day.model, day.provider]);
       const group = months.get(groupKey) ?? { month, source: report.source, model: day.model, provider: day.provider,
-        requests: counts(), tokens: zero(), cost: 0n, costKnown: true };
+        requests: counts(), counterRequests: bucketCounts(), tokens: zero(), cost: 0n, costKnown: true };
       for (const status of Object.keys(coverage) as Status[]) group.requests[status] += day.requests[status];
+      for (const field of OBSERVATION_BUCKETS) group.counterRequests[field] += day.counterRequests[field];
       for (const field of fields) group.tokens[field] += BigInt(day.tokens[field]!);
       for (const field of ["cacheCreate5m", "cacheCreate1h"] as const) {
         const value = day.tokens[field];
@@ -235,9 +239,9 @@ export function rollupObservations(reports: readonly ObservationRollupInput[]) {
   }
   return {
     schema: "agent-relay.observation-rollup.v1" as const, scope: "supplied_sessions" as const,
-    organizationId: reports[0]!.organizationId, workspaceId: reports[0]!.workspaceId, sessions: seen.size, window, coverage: { requests: coverage, complete },
+    organizationId: reports[0]!.organizationId, workspaceId: reports[0]!.workspaceId, sessions: seen.size, window, coverage: { requests: coverage, counterRequests, complete },
     months: [...months.values()].sort((a, b) => JSON.stringify([a.month, a.source, a.model, a.provider]).localeCompare(JSON.stringify([b.month, b.source, b.model, b.provider])))
       .map(g => ({ month: g.month, source: g.source, model: g.model, provider: g.provider,
-        requests: g.requests, tokens: decimal(g.tokens), reportedCostUsdMicros: g.costKnown ? g.cost.toString() : null })),
+        requests: g.requests, counterRequests: g.counterRequests, tokens: decimal(g.tokens), reportedCostUsdMicros: g.costKnown ? g.cost.toString() : null })),
   };
 }

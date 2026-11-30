@@ -659,8 +659,17 @@ Out of scope here: the analysis job processor and its evidence reads (canonical 
 reads the retained canonical evidence through the same authenticated, tenant-bound
 reader as timing. `READ_API_DIRECTORY_WORKSPACES` must admit the workspace and
 the canonical object reader must be configured. No new credentials, migrations,
-model calls, data writes or outbound analytics are introduced. Erased sessions
-return 404, including when erasure commits during the read. Canonical bounds,
+model calls, data writes or outbound analytics are introduced. Sessions whose
+pointers are all tombstoned return 404; changed pointer/live counts after the
+read refuse, including partial sibling withdrawal. The canonical reader also
+fences changes to its live pointer generation during object projection.
+When configured, the persistent operator-erasure check runs before and after
+successful responses and wins over recreated live pointers for the requested ID.
+That check must resolve aliases in the deployment's erasure backend: this route
+does not independently expand an alias to every canonical sibling. An identical
+erase/recreate between pointer checks is not provable from live counts alone;
+do not treat these checks as a substitute for persistent erasure watermarks.
+Canonical bounds,
 digest verification and deadlines still apply; an incomplete read never returns
 a partial success.
 
@@ -672,8 +681,11 @@ identity count once; conflicting copies are uncovered. Requests that cross the
 window boundary belong to the day of their earliest recorded event.
 
 `coverage.requests` distinguishes measured, missing, unsupported, invalid,
-conflicting and unidentified requests. `counterRequests` reports availability
-for each token bucket. Measured zero is valid; an absent counter is not proof
+conflicting and unidentified requests. `coverage.counterRequests` and every
+daily group's `counterRequests` report availability for each token bucket,
+including both cache TTLs. Monthly groups and monthly coverage retain these
+counts too, so a zero subtotal with no observed requests remains distinguishable
+from measured zero in mixed-harness cohorts. Measured zero is valid; an absent counter is not proof
 of zero spend. Missing input/output makes `coverage.complete` false. Legacy
 assistant events without raw request evidence are counted separately and also
 make it false. `modelessRequests` identifies measured requests that cannot be
@@ -685,13 +697,19 @@ a provider or an uninstalled collector may have omitted.
 Token counters and micro-USD costs are exact decimal strings. Ordinary input
 excludes cached reads. Reasoning is retained separately and can be a subset of
 output; do not add it to output again. Cache writes retain their five-minute and
-one-hour split when known. Unknown split values remain null. Costs are
+one-hour split when known. A lone TTL without an aggregate does not establish
+the total cache-write count; any known TTL exceeding a reported aggregate is
+invalid. Unknown split values remain null. Costs are
 provider-reported only: `knownSubtotalUsdMicros` can be partial; `totalUsdMicros`
 is null unless every request has a reported cost and there are no unknown
 legacy events. A subscription charge or enterprise discount is not inferred.
 Burn's unpublished pricing API is not a runtime dependency; the report marks
 its pricing engine and snapshot unknown. Retained per-request raw evidence is
 the input for subsequent Burn pricing with a versioned tariff snapshot.
+The legacy analysis adapter retains exact large counters as decimal strings
+and missing/unsafe values as null. Its vendored analysis engine only aggregates
+safe numeric subsets; those existing summary metrics are not exact pricing
+inputs. Use the canonical observation evidence for accounting.
 
 Native delegation edges and recorded commit/reversion evidence are session-wide,
 not success attributed to the selected window. `verifiedSuccess` remains null.
@@ -719,6 +737,9 @@ cancelled invocation. Include Copilot and custom harnesses when they are in the
 cohort: unsupported usage must appear as uncovered. Replay/reconnect must not
 increase totals. Records lacking native time refuse with
 `observation_native_time_missing` rather than being assigned to the upload month.
+The synthetic pipeline e2e covers one Claude request through upload, canonical
+projection and this route. It does not establish cross-harness spawn attribution,
+verified task outcomes, tariff pricing or the customer's installed capture coverage.
 Retain the installed Desktop, parser, services image and schema
 versions alongside the results, verify retention covers the intended window,
 and retain explicit acceptance/reversion evidence before making quality claims.

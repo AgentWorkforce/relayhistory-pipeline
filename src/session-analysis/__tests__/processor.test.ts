@@ -332,6 +332,46 @@ describe("canonical evidence adapter", () => {
 });
 
 describe("processSessionAnalysis", () => {
+  test("keeps absent and unsafe counters unknown across the analysis adapter", async () => {
+    const rows = projectedRows();
+    const row = rows.rows.find(r => r.table === "convergence_events")!.row;
+    for (const key of ["input_tokens", "output_tokens", "reasoning_tokens", "cache_read_tokens", "cache_create_tokens", "cache_create_5m_tokens", "cache_create_1h_tokens", "cost_usd_micros"]) delete row[key];
+    const missing = await loadSessionSource(deps({}, rows), SCOPE);
+    expect(missing.evidence.events[0]!.tokenUsage).toMatchObject({ input_tokens: null, output_tokens: null,
+      reasoning_output_tokens: null, cache_creation_input_tokens: null, total_tokens: null,
+      cache_creation: { ephemeral_5m_input_tokens: null, ephemeral_1h_input_tokens: null } });
+    row.input_tokens = Number.MAX_SAFE_INTEGER + 1;
+    row.output_tokens = -1;
+    row.kind = "message"; // Legacy rows have no retained raw usage to recover.
+    const unsafe = await loadSessionSource(deps({}, rows), SCOPE);
+    expect(unsafe.evidence.events[0]!.tokenUsage).toMatchObject({ input_tokens: null, output_tokens: null, total_tokens: null });
+  });
+
+  test("preserves decimal counters above 2^53 without creating rounded analysis totals or costs", async () => {
+    const rows = projectedRows([rec("session_event", {
+      role: "assistant", message_id: "large", ts_ms: Date.parse("2026-11-05T11:00:00Z"),
+      token_json: '{"input_tokens":9007199254740993,"output_tokens":1,"reasoning_output_tokens":9007199254740995,"cost_usd":9007199254.740997}',
+    })]);
+    const row = rows.rows.find(r => r.table === "convergence_events")!.row;
+    const source = await loadSessionSource(deps({}, rows), SCOPE);
+    expect(source.evidence.events[0]!.tokenUsage).toMatchObject({ input_tokens: "9007199254740993",
+      reasoning_output_tokens: "9007199254740995", reported_cost_usd_micros: "9007199254740997", total_tokens: null });
+    expect(source.evidence.events[0]!.tokenUsage).not.toHaveProperty("cost_usd");
+    row.kind = "message";
+    row.input_tokens = Number.MAX_SAFE_INTEGER; row.output_tokens = 1;
+    const sum = await loadSessionSource(deps({}, rows), SCOPE);
+    expect(sum.evidence.events[0]!.tokenUsage).toMatchObject({ input_tokens: Number.MAX_SAFE_INTEGER, output_tokens: 1, total_tokens: null });
+  });
+
+  test("does not inherit projected zero defaults for absent native buckets", async () => {
+    const rows = projectedRows([rec("session_event", { role: "assistant", message_id: "partial",
+      ts_ms: Date.parse("2026-11-05T11:00:00Z"), token_json: '{"input_tokens":1,"output_tokens":2}' })]);
+    const source = await loadSessionSource(deps({}, rows), SCOPE);
+    expect(source.evidence.events[0]!.tokenUsage).toMatchObject({ input_tokens: 1, output_tokens: 2,
+      reasoning_output_tokens: null, cache_creation_input_tokens: null, cached_input_tokens: null,
+      cache_creation: { ephemeral_5m_input_tokens: null, ephemeral_1h_input_tokens: null } });
+  });
+
   test("retains all measured usage buckets in the analysis evidence adapter", async () => {
     const rows = projectedRows([rec("session_event", {
       role: "assistant", message_id: "usage-message", request_id: "usage-request", text: "Done",

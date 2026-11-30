@@ -119,6 +119,14 @@ describe("observation accounting", () => {
     expect(result.coverage.requests.conflicting).toBe(1);
     expect(result.tokens.input).toBe("0");
   });
+  test("rejects a known TTL exceeding its aggregate and preserves a lone TTL as partial", () => {
+    const invalid = report(fixture([{ token_json: '{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":3,"cache_creation":{"ephemeral_5m_input_tokens":9}}' }]));
+    expect(invalid.coverage.requests.invalid).toBe(1);
+    const partial = report(fixture([{ token_json: '{"input_tokens":1,"output_tokens":2,"cache_creation":{"ephemeral_5m_input_tokens":9}}' }]));
+    expect(partial.tokens).toMatchObject({ cacheCreate: "0", cacheCreate5m: "9", cacheCreate1h: null });
+    expect(partial.coverage.counterRequests).toMatchObject({ cacheCreate: 0, cacheCreate5m: 1, cacheCreate1h: 0 });
+    expect(partial.days[0]!.counterRequests).toEqual(partial.coverage.counterRequests);
+  });
   test("rejects malformed, regressed and overflowing windows", () => {
     for (const value of ["2026-02-30T00:00:00Z", "2026-11-01", "2026-11-01T00:00:00+00:00", "secret"])
       expect(() => observationWindow(value)).toThrow("window_invalid");
@@ -152,6 +160,28 @@ describe("monthly observation rollup", () => {
     expect(() => parseObservationReports([inconsistent])).toThrow("rollup_coverage_invalid");
     const badCost = structuredClone(first); badCost.days[0]!.cost.totalUsdMicros = "1";
     expect(() => parseObservationReports([badCost])).toThrow("rollup_cost_invalid");
+  });
+  test("rejects unmeasured token totals and inconsistent complete cache splits", () => {
+    const forged = monthly();
+    forged.days[0]!.requests.measured = 0; forged.days[0]!.requests.missing = 1;
+    forged.coverage.requests = { ...forged.days[0]!.requests }; forged.coverage.complete = false;
+    for (const key of Object.keys(forged.coverage.counterRequests) as Array<keyof typeof forged.coverage.counterRequests>) {
+      forged.coverage.counterRequests[key] = 0; forged.days[0]!.counterRequests[key] = 0;
+    }
+    forged.days[0]!.tokens.input = "999";
+    expect(() => parseObservationReports([forged])).toThrow("rollup_tokens_unmeasured");
+    const split = monthly(); split.days[0]!.tokens.cacheCreate5m = "99";
+    expect(() => parseObservationReports([split])).toThrow("rollup_cache_split_invalid");
+  });
+  test("mixed-harness months retain per-bucket observed request counts", () => {
+    const claude = monthly();
+    const copilot = sessionObservation({ ...id, source: "copilot" }, fixture([{ token_json: '{"outputTokens":123}' }], "copilot"), claude.window);
+    const result = rollupObservations(parseObservationReports([claude, copilot]));
+    expect(result.coverage.counterRequests).toMatchObject({ input: 1, output: 2, cacheCreate5m: 1 });
+    expect(result.months.find(m => m.source === "copilot")).toMatchObject({
+      tokens: { input: "0", output: "123" }, counterRequests: { input: 0, output: 1 },
+    });
+    expect(result.months.find(m => m.source === "claude")).toMatchObject({ counterRequests: { input: 1, output: 1 } });
   });
   test("CLI consumes bounded JSON and returns counts without echoing invalid input", async () => {
     const script = new URL("../../../scripts/session-observation-report.ts", import.meta.url).pathname;
@@ -202,6 +232,33 @@ describe("observation route", () => {
     const response = await get(app);
     expect(response.status).toBe(404);
     expect(await response.text()).not.toContain("tokens");
+  });
+  test("refuses partial sibling withdrawal after the canonical read", async () => {
+    let states = 0;
+    const response = await get(api({ timing: { state: async () => ({ pointers: 2, live: ++states === 1 ? 2 : 1 }), source: async () => fixture([{}]), assumeNoTurns: false } }));
+    expect(response.status).toBe(501);
+    expect(await response.json()).toMatchObject({ error: { reason: "observation_canonical_source_generation_changed" } });
+  });
+  test("persistent operator erasure wins over recreated live pointers and checks the requested alias", async () => {
+    const checked: string[] = [];
+    let read = false;
+    const response = await get(api({
+      operatorErased: async key => { checked.push(key.sessionId); return read; },
+      timing: { state: async () => ({ pointers: 1, live: 1 }), source: async () => {
+        read = true;
+        const snapshot = fixture([{}]);
+        for (const row of snapshot.rows) row.row.session_id = "alias-a";
+        return snapshot;
+      }, assumeNoTurns: false },
+    }), path.replace(id.sessionId, "alias-a"));
+    expect(response.status).toBe(404);
+    expect(checked).toEqual(["alias-a", "alias-a"]);
+    read = false; checked.length = 0;
+    const recreated = await get(api({ operatorErased: async key => { checked.push(key.sessionId); return read; },
+      timing: { state: async () => ({ pointers: 1, live: 1 }), source: async () => { read = true; return fixture([{}]); }, assumeNoTurns: false } }));
+    expect(recreated.status).toBe(404);
+    expect(await recreated.text()).not.toContain("tokens");
+    expect(checked).toEqual([id.sessionId, id.sessionId]);
   });
   test("bounds canonical IO and reports unavailable rather than incomplete success", async () => {
     let aborted = false;
