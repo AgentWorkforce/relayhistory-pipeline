@@ -118,6 +118,14 @@ function sessionIndex(deps:IndexDeps,authorized:boolean,managedSearch?:ManagedSe
         machine_id: pointer.machineId ?? ctx.machineId ?? "unknown",
       };
       if (pointer.deleted) {
+        const provider = pointer.provider ?? deps.reader.provider ?? "s3";
+        const bucket = pointer.bucket ?? deps.reader.bucket ?? "";
+        // A delete has no manifest to hydrate: carry the configured reader's physical
+        // namespace into the UPDATE itself, never a stamp supplied by the message.
+        const namespace = provider === "azure" ? deps.reader.storageNamespace : undefined;
+        if (provider === "azure" && (namespace?.provider !== "azure" || namespace.container !== bucket
+          || !/^[a-f0-9]{64}$/.test(namespace.storageNamespaceSha256)))
+          throw Object.assign(new Error("96bulls: Azure pointer has no configured storage namespace"), { code: "storage_namespace_invalid" });
         // Fenced on the deleted key: one row (org, ws, harness, session, machine)
         // can be fed by two keys when a session's start date moves (the d=
         // segment is in the key, not in the row's identity). Deleting the old
@@ -125,7 +133,9 @@ function sessionIndex(deps:IndexDeps,authorized:boolean,managedSearch?:ManagedSe
         const { rows: tombstoned } = await deps.db.query(
           `UPDATE sessions.session_index SET deleted_at = now(), indexed_at = now()
             WHERE org_id = $1 AND workspace_id = $2 AND harness = $3 AND session_id = $4 AND machine_id = $5
-              AND manifest_key = $6
+              AND manifest_key = $6 AND storage_provider = $7
+              AND ($7::text <> 'azure' OR bucket = $8)
+              AND storage_namespace_sha256 IS NOT DISTINCT FROM $9::text
             RETURNING 1`,
           [
             pk.org_id,
@@ -134,6 +144,9 @@ function sessionIndex(deps:IndexDeps,authorized:boolean,managedSearch?:ManagedSe
             pk.session_id,
             pk.machine_id,
             pointer.manifestKey,
+            provider,
+            bucket,
+            namespace?.storageNamespaceSha256 ?? null,
           ],
         );
         if (tombstoned.length === 0) {
