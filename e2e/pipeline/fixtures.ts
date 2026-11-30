@@ -36,12 +36,14 @@ export async function deliveryBatch(tenant: Tenant, f: Fixture, opts: { batch: s
   const event = (id: number, role: string, text: string, ts: number) => ({
     ...base, agent_id: null, agent_version: null, call_index: null, cwd: project, error_signal: null,
     event_index: id, event_source: "provider", event_uid: `${f.sessionId}-message-${id}:0`, id,
-    is_meta: 0, is_sidechain: 0, kind: "text", message_id: `${f.sessionId}-message-${id}`, model: null,
+    is_meta: 0, is_sidechain: 0, kind: "text", message_id: `${f.sessionId}-message-${id}`, model: role === "assistant" ? "fixture-model" : null,
     parent_id: null, payload_bytes: null, payload_hash: null, payload_truncated: 0,
     project_key: null, project_key_method: null, provider: "anthropic", provider_message_id: null,
-    raw_facts_version: 2, raw_kind: role, request_id: null, request_span: null,
+    raw_facts_version: 2, raw_kind: role, request_id: role === "assistant" ? `${f.sessionId}-request-${id}` : null, request_span: null,
     result_status: "completed", role, stop_reason: null, subagent_session_id: null, text,
-    token_json: null, tool_use_id: null, ts_ms: ts, turn_id: `turn-${id}`,
+    token_json: role === "assistant" ? JSON.stringify({ input_tokens: 10, output_tokens: 20, cache_read_input_tokens: 3,
+      cache_creation: { ephemeral_5m_input_tokens: 4, ephemeral_1h_input_tokens: 5 } }) : null,
+    tool_use_id: null, ts_ms: ts, turn_id: `turn-${id}`,
   });
   const payloads: [DeliveryKind, Record<string, unknown>][] = [
     ["session", {

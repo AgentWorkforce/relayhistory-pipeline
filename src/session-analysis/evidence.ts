@@ -3,11 +3,14 @@
  *
  * Port of relayhistory-cloud `packages/relayhistory/src/lib/session-analysis/evidence.ts`
  * (see engine/SOURCE.json for the commit). Everything between the source read and the
- * returned `SessionSourceSnapshot` is relayhistory's code, unchanged: row validation,
+ * returned `SessionSourceSnapshot` retains relayhistory's row validation,
  * `normalizedEvent`/`normalizedTurn`, tool and file-edit extraction, the image scrub,
  * the 32 MiB evidence budget, the event/turn/link caps and the source fingerprint.
  *
- * Only the read changed. relayhistory paged three Neon readers:
+ * The canonical adapter additionally preserves usage availability and exact
+ * integers (decimal strings beyond the safe numeric range); missing raw
+ * counters must not inherit the legacy projection's zero defaults.
+ * relayhistory paged three Neon readers:
  *   - `getSessionEvents` (convergence_events, API camelCase rows, workspace provenance),
  *   - `listConversationTurns` (conversation_turns),
  *   - `getSessionThread` (session_links, session_outcomes, the session envelope).
@@ -25,6 +28,7 @@
  * Nothing here logs transcript text.
  */
 import { createHash } from "node:crypto";
+import { deliveryUsageEvidence } from "../../packages/pipeline/src/lib/pipeline/relayhistory-projection.ts";
 import type {
   CollectedEvidence,
   NormalizedEvent,
@@ -270,9 +274,17 @@ function iso(value: unknown): unknown {
 }
 
 const num = (value: unknown) => (value === null || value === undefined ? 0 : Number(value));
-const nullableNum = (value: unknown) =>
-  value === null || value === undefined ? null : Number(value);
 const nullable = (value: unknown) => (value === undefined ? null : value);
+
+/** Private evidence adapter: preserve exact integers, never repair an unsafe JS number. */
+function exactCounter(value: unknown): number | string | null {
+  if (typeof value === "number")
+    return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  if (typeof value !== "bigint" && !(typeof value === "string" && /^(0|[1-9][0-9]*)$/u.test(value))) return null;
+  const count = BigInt(value);
+  if (count < 0n) return null;
+  return count <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(count) : count.toString();
+}
 
 /**
  * A projected convergence_events row (snake_case Neon columns) as relayhistory
@@ -281,6 +293,20 @@ const nullable = (value: unknown) => (value === undefined ? null : value);
  */
 export function apiEvent(row: RecordValue): RecordValue {
   const confidence = row.confidence_basis_points ?? row.confidence;
+  const usage = {
+    input: exactCounter(row.input_tokens), output: exactCounter(row.output_tokens),
+    reasoning: exactCounter(row.reasoning_tokens), cacheRead: exactCounter(row.cache_read_tokens),
+    cacheCreate: exactCounter(row.cache_create_tokens), cacheCreate5m: exactCounter(row.cache_create_5m_tokens),
+    cacheCreate1h: exactCounter(row.cache_create_1h_tokens),
+  };
+  let costUsdMicros = exactCounter(row.cost_usd_micros);
+  if (row.kind === "session_event") {
+    const payload = record(row.record) && record(row.record.payload) ? row.record.payload : {};
+    const evidence = deliveryUsageEvidence(string(row.source) ?? "", string(payload.token_json));
+    for (const key of Object.keys(usage) as Array<keyof typeof usage>)
+      usage[key] = evidence.counters?.[key] && evidence.usage ? exactCounter(evidence.usage[key] ?? 0n) : null;
+    costUsdMicros = exactCounter(evidence.usage?.costUsdMicros);
+  }
   return {
     eventId: row.event_id,
     userId: nullable(row.user_id),
@@ -308,16 +334,8 @@ export function apiEvent(row: RecordValue): RecordValue {
     tags: row.tags ?? [],
     model: nullable(row.model),
     provider: nullable(row.provider),
-    usage: {
-      input: num(row.input_tokens),
-      output: num(row.output_tokens),
-      reasoning: num(row.reasoning_tokens),
-      cacheRead: num(row.cache_read_tokens),
-      cacheCreate: num(row.cache_create_tokens),
-      cacheCreate5m: nullableNum(row.cache_create_5m_tokens),
-      cacheCreate1h: nullableNum(row.cache_create_1h_tokens),
-    },
-    costUsdMicros: nullableNum(row.cost_usd_micros),
+    usage,
+    costUsdMicros,
     toolName: nullable(row.tool_name),
     toolStatus: nullable(row.tool_status),
     toolCalls: row.tool_calls ?? [],
@@ -398,19 +416,30 @@ function normalizedEvent(
     );
   }
   const rawUsage = record(row.usage) ? row.usage : {};
-  const tokens = (value: unknown) =>
-    typeof value === "number" && Number.isFinite(value) ? value : 0;
-  const cost = tokens(row.costUsdMicros) / 1_000_000;
+  const input = exactCounter(rawUsage.input), output = exactCounter(rawUsage.output);
+  const sum = typeof input === "number" && typeof output === "number" ? input + output : null;
+  const micros = exactCounter(row.costUsdMicros);
+  // Legacy analysis metrics accept only safe numeric subsets. They are not
+  // exact pricing inputs; the canonical observation contract supplies those.
+  const cost = typeof micros === "number" ? micros / 1_000_000 : null;
   const usage =
-    Object.keys(rawUsage).length || cost
+    Object.keys(rawUsage).length || micros !== null
       ? {
-          input_tokens: tokens(rawUsage.input),
-          output_tokens: tokens(rawUsage.output),
-          cached_input_tokens: tokens(rawUsage.cacheRead),
-          total_tokens: tokens(rawUsage.input) + tokens(rawUsage.output),
+          input_tokens: input,
+          output_tokens: output,
+          cached_input_tokens: exactCounter(rawUsage.cacheRead),
+          reasoning_output_tokens: exactCounter(rawUsage.reasoning),
+          cache_creation_input_tokens: exactCounter(rawUsage.cacheCreate),
+          // Preserve unknown TTLs as unknown; Burn needs the split when recorded.
+          cache_creation: {
+            ephemeral_5m_input_tokens: exactCounter(rawUsage.cacheCreate5m),
+            ephemeral_1h_input_tokens: exactCounter(rawUsage.cacheCreate1h),
+          },
+          total_tokens: sum !== null && Number.isSafeInteger(sum) ? sum : null,
+          reported_cost_usd_micros: micros,
           // History defaults missing cost to zero, so a zero cannot establish
           // observed free usage. Omit it to preserve Skip's unknown-cost value.
-          ...(cost > 0 ? { cost_usd: cost } : {}),
+          ...(cost !== null && cost > 0 ? { cost_usd: cost } : {}),
         }
       : null;
   const rawKind = string(row.kind) ?? "event";
