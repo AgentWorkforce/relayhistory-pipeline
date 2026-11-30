@@ -165,8 +165,10 @@ jobs:
         run: bun install --frozen-lockfile
       - name: Contract, gate and workflow tests (no credentials)
         run: bun test --timeout 120000 ./src/session-ingest/__tests__/backlog-ops.test.ts
-      - name: The no-hold fence-authority marker (scratch stores, no credentials)
-        run: bun test --timeout 120000 ./src/session-ingest/__tests__/fence-authority-marker.test.ts
+      - name: The no-hold fence-authority marker, and its publication race through the real control paths (scratch stores, no credentials)
+        run: |
+          bun test --timeout 120000 ./src/session-ingest/__tests__/fence-authority-marker.test.ts
+          bun test --timeout 120000 ./src/session-ingest/__tests__/fence-authority-marker-race.test.ts
       - name: Relocated-ledger stores and fork guard of the backfill and the drain (in-process fake buckets, no credentials)
         run: bun test --timeout 120000 ./src/session-ingest/__tests__/ledger-tool-store.test.ts
       - name: The drain and the backfill end to end, routed and single-bucket (scratch stores, in-process PGlite, no credentials)
