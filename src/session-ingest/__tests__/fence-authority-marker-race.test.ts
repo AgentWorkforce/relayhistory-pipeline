@@ -1,12 +1,16 @@
 /**
  * The marker's publication race (layered-sessions-pipeline, HOLD on 61e504cb): a control lands AFTER the marker's
- * coverage check and BEFORE its PUT. The claim under test: with the S3 fence mirror on, every such control goes through
- * ledger-s3's own control path (S3 first), whose effect does not depend on the marker, and the marker's bytes do not
+ * coverage check and BEFORE its PUT. The claim under test: with the S3 fence mirror on, every such NARROWING control (a
+ * disable or a reset) goes through ledger-s3's own control path (S3 first), whose effect does not depend on the
+ * marker, and the marker's bytes do not
  * depend on the fence. So "check, control, marker" and "check, marker, control" leave the same ledger and the same
  * admission outcomes. Driven here with the REAL ledger-s3 paths (s3Ledger's resetUploadedSessions / setSessionUploads,
  * s3ControlMirror's beginOrdered / finishOrdered, withSqlControlMirror's SQL follow-up), never a hand-edited fence:
  * two worlds built identically, the control run inside the marker's final window in one and after the marker in the
- * other, then the same claims through a fenceAuthority-required ledger and the same reads compared.
+ * other, then the same claims through a fenceAuthority-required ledger and the same reads compared. Scope: narrowing
+ * controls and mirrored resets only, not every control. Enables and lifts reach SQL first (app.ts excludes enables
+ * from beginOrdered); they are safe by a different argument (S3 stays conservative, still disabled, until its own
+ * lift, so admission is only stricter meanwhile), stated in fence-authority-marker.ts and not exercised here.
  */
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
