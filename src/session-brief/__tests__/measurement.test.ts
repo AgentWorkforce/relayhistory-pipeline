@@ -199,22 +199,24 @@ describe("creation-relative SLOs: T0 only from qualified native creation evidenc
     m.summaryRead(A, probe("negative", 61, 61.2), bind());
     m.summaryRead(A, probe("positive", 62, 62.3), bind()); // 17 s after upload: fast
     expect(verdicts(m, "upload").verdict).toEqual({ miss: 1 });
-    expect(verdicts(m, "first_readable").verdict).toEqual({ miss: 1 });
     expect(verdicts(m, "summary_revision").verdict).toEqual({ miss: 1 });
-    // Session level: the late negative is not attested as the only revision, so unknown.
+    // Session level (pass or unknown only): late negatives never prove the session missed, because
+    // readability could have existed, unobserved, and been withdrawn before them.
+    expect(verdicts(m, "first_readable")).toEqual({ verdict: { unknown: 1 }, reason: { ambiguous: 1 } });
     expect(verdicts(m, "first_summary")).toEqual({ verdict: { unknown: 1 }, reason: { ambiguous: 1 } });
-    // With the read decision attesting R1 is the only revision since creation, it is a miss.
-    m.summaryRead(A, probe("negative", 61.5, 61.6), { ...bind(), soleRevisionSinceCreation: true });
-    expect(verdicts(m, "first_summary").verdict).toEqual({ miss: 1 });
+    // A former attestation field is inert: it cannot produce a session-level miss.
+    m.summaryRead(A, probe("negative", 61.5, 61.6), { ...bind(), soleRevisionSinceCreation: true } as never);
+    expect(verdicts(m, "first_summary")).toEqual({ verdict: { unknown: 1 }, reason: { ambiguous: 1 } });
   });
 
   const table: Array<[string, (typeof DEADLINES)[number], Array<[Probe["outcome"], number, number]>, string, string?]> = [
     // [case, deadline, probes (outcome, start s, completion s), verdict, unknown reason]
     ["readable pass: positive completes before 30 s", "first_readable", [["negative", 10, 11], ["positive", 20, 29.9]], "pass"],
     ["readable straddle: negative 25 s, positive completes 35 s", "first_readable", [["negative", 25, 26], ["positive", 34, 35]], "unknown", "ambiguous"],
-    ["readable miss: negative starts at 31 s", "first_readable", [["negative", 31, 32], ["positive", 34, 35]], "miss"],
+    // first_readable is session level: a late negative is never a proven miss (withdrawal hole).
+    ["readable late negative at 31 s: unknown, not miss", "first_readable", [["negative", 31, 32], ["positive", 34, 35]], "unknown", "ambiguous"],
     ["readable equality: positive completes exactly 30 s, lower below", "first_readable", [["negative", 20, 21], ["positive", 29, 30]], "unknown", "ambiguous"],
-    ["readable equality: negative starts exactly 30 s", "first_readable", [["negative", 30, 30.5], ["positive", 34, 35]], "miss"],
+    ["readable equality: negative starts exactly 30 s: unknown, not miss", "first_readable", [["negative", 30, 30.5], ["positive", 34, 35]], "unknown", "ambiguous"],
     ["readable: no negative at all, positive at 40 s", "first_readable", [["positive", 39, 40]], "unknown", "ambiguous"],
     ["readable: negatives only, all before 30 s", "first_readable", [["negative", 5, 6], ["negative", 29, 29.5]], "unknown", "ambiguous"],
     ["summary pass: positive completes 59.9 s", "summary_revision", [["negative", 40, 41], ["positive", 55, 59.9]], "pass"],
@@ -335,22 +337,39 @@ describe("read evidence: only a binding from the same authorized read decision c
     expect(verdicts(m, "first_summary")).toEqual({ verdict: { unknown: 1 }, reason: { ambiguous: 1 } });
   });
 
-  test("first summary: a sole-revision attestation is void when another revision or a stale read was seen", () => {
-    const other = new SummaryMeasurement();
-    creation(other);
-    other.summaryRead(A, probe("negative", 10, 11), bind(R1));
-    other.summaryRead(A, probe("negative", 61, 62), { ...bind(R2), soleRevisionSinceCreation: true });
-    expect(verdicts(other, "first_summary")).toEqual({ verdict: { unknown: 1 }, reason: { ambiguous: 1 } });
-    const stale = new SummaryMeasurement();
-    creation(stale);
-    stale.summaryRead(A, probe("positive", 30, 31), bind(R1, R2)); // a stale read: R1 existed
-    stale.summaryRead(A, probe("negative", 61, 62), { ...bind(R2), soleRevisionSinceCreation: true });
-    expect(verdicts(stale, "first_summary")).toEqual({ verdict: { unknown: 1 }, reason: { ambiguous: 1 } });
-    // An attested negative before the deadline proves nothing either.
-    const early = new SummaryMeasurement();
-    creation(early);
-    early.summaryRead(A, probe("negative", 59, 59.5), { ...bind(R2), soleRevisionSinceCreation: true });
-    expect(verdicts(early, "first_summary")).toEqual({ verdict: { unknown: 1 }, reason: { ambiguous: 1 } });
+  test("first summary withdrawal: early readability no poll saw, then short_summary cleared, then a late negative: unknown, never miss", () => {
+    const m = new SummaryMeasurement();
+    creation(m);
+    // The brief for R1 commits at 20 s (a generation milestone, never read evidence) and is
+    // readable until a quarantine clears short_summary at 40 s; no poll ran in between.
+    m.demand(A, R1, inc());
+    m.write(A, R1, "ready", "committed", inc());
+    m.write(A, R1, "quarantined", "committed", inc());
+    // Same revision, a late authorized negative, even one carrying the old attestation field.
+    m.summaryRead(A, probe("negative", 61, 62), { ...bind(R1), soleRevisionSinceCreation: true } as never);
+    m.summaryRead(A, probe("negative", 90, 91), bind(R1));
+    expect(verdicts(m, "first_summary")).toEqual({ verdict: { unknown: 1 }, reason: { ambiguous: 1 } });
+    // The revision-specific metric is unchanged by this fix.
+    expect(verdicts(m, "summary_revision").verdict).toEqual({ miss: 1 });
+    // first_readable likewise: readable early, erased, a late negative: unknown.
+    m.readable(A, probe("negative", 31, 32), inc());
+    expect(verdicts(m, "first_readable")).toEqual({ verdict: { unknown: 1 }, reason: { ambiguous: 1 } });
+  });
+
+  test("session-level verdicts keep a fixed `miss` label that is always 0", () => {
+    const m = new SummaryMeasurement();
+    for (let i = 0; i < 4; i++) {
+      const key = { ...A, sessionId: `s-${i}` };
+      creation(m, key);
+      m.readable(key, probe("negative", 31 + i, 32 + i), inc());
+      m.readable(key, probe("negative", 300, 301), inc());
+      m.summaryRead(key, probe("negative", 61 + i, 62 + i), bind(i % 2 ? R1 : R2));
+      m.summaryRead(key, probe("negative", 600, 601), bind(R2));
+    }
+    const snap = m.snapshot();
+    expect(snap.deadlines.first_readable).toEqual({ pass: 0, miss: 0, unknown: 4 });
+    expect(snap.deadlines.first_summary).toEqual({ pass: 0, miss: 0, unknown: 4 });
+    expect(snap.deadlines.summary_revision.miss).toBeGreaterThan(0);
   });
 
   test("first summary positive control: A matched before 60 s stands; later B observations never undo it", () => {
@@ -358,7 +377,7 @@ describe("read evidence: only a binding from the same authorized read decision c
     creation(m);
     m.summaryRead(A, probe("negative", 20, 21), bind(R1));
     m.summaryRead(A, probe("positive", 50, 55), bind(R1));
-    m.summaryRead(A, probe("negative", 61, 62), { ...bind(R2), soleRevisionSinceCreation: true });
+    m.summaryRead(A, probe("negative", 61, 62), bind(R2));
     m.summaryRead(A, probe("negative", 90, 91), bind(R2));
     m.summaryRead(A, probe("positive", 95, 99), bind(R2));
     expect(verdicts(m, "first_summary").verdict).toEqual({ pass: 1 });
