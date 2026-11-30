@@ -75,7 +75,7 @@ export function overlapTick(
     async poll() {
       if (!deps.allowed(deps.pollWorkspace)) return;
       const started = deps.now().getTime();
-      if (started - pollState.last < POLL_EVERY_MS) return;
+      if (started - pollState.last < POLL_EVERY_MS) { bump(counts, "overlap_poll_skipped"); return; }
       pollState.last = started;
       const s = deadline();
       // Fair progress: every repository gets its own equal slice of the budget, so one that stalls (even ignoring
@@ -91,6 +91,7 @@ export function overlapTick(
           const now = deps.now().getTime();
           recent = (await within(tick.listPrs(repo, rs), rs)).filter((p) => p.closedAt === null && now - Date.parse(p.createdAt) <= LATE_MS);
         } catch (e) { bump(counts, e instanceof OutOfTime || rs.aborted ? "overlap_out-of-time" : "overlap_poll_failed"); continue; }
+        bump(counts, "overlap_poll_read");
         for (const p of recent)
           bump(counts, await status(checkOpened({ repo, number: p.number, seenAt: deps.now().toISOString(), via: "github" }, deps.pollWorkspace, tick, rs), rs));
       }

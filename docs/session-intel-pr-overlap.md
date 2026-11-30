@@ -25,15 +25,23 @@ Where the pipeline runs as EKS workers with no session-pipeline Lambda, the same
   only wasteful.
 - **Storage:** `OVERLAP_ALERTS_S3_BUCKET` and `OVERLAP_ALERTS_S3_REGION`, EKS Pod Identity only. Objects go under
   `overlap-alerts/v1/` at the bucket root (not under the canonical key prefix). The role needs `s3:GetObject` and
-  `s3:PutObject` on `<bucket>/overlap-alerts/v1/*` and, for an SSE-KMS bucket, `kms:GenerateDataKey` and
-  `kms:Decrypt` on the bucket key with the encryption context limited to that prefix. Nothing else.
+  `s3:PutObject` on `<bucket>/overlap-alerts/v1/*`, `s3:ListBucket` on the bucket itself (unconditional, as the
+  Lambda role has it), and, for an SSE-KMS bucket, `kms:GenerateDataKey` and `kms:Decrypt` on the bucket key with
+  the encryption context limited to that prefix. Nothing else. Without `s3:ListBucket`, S3 answers 403 instead of
+  404 for a record that does not exist yet, and every new alert would stop before judging. The service checks this
+  at startup and refuses with `s3_missing_key_denied`. Later denials still fail closed: nothing is judged or sent
+  without its record.
 - **Secrets** (mounted files preferred): `OVERLAP_ALERTS_OPENAI_API_KEY_FILE`, `OVERLAP_ALERTS_RELAYCAST_TOKEN_FILE`,
   and `OVERLAP_ALERTS_NANGO_SECRET_KEY_FILE` (or `OVERLAP_ALERTS_GITHUB_APP_KEY_FILE`). The rest of the settings are
   the table above.
 - **Egress:** `api.github.com`, `api.nango.dev` (Nango source only), `api.openai.com`, the Relaycast API base, and
   S3 and the Pod Identity endpoint.
 - **Probes:** `/healthz` and `/readyz` on `WORKER_HEALTH_PORT` (default 8081), the session-analysis runner's
-  contract. A refused setting exits 2 with its code; it is not retried unchanged.
+  contract. A tick is good when the poll read at least one repository and nothing failed. It fails when any
+  repository read, judge call or delivery fails, or the deadline cuts it off. A Relaycast 429 is a throttle, not a
+  failure, and a throttled skip is neither good nor failed. `/healthz` turns 503 `tick_failing` after 5 failed
+  ticks in a row, or `loop_stalled` when no tick ends in time. `/readyz` is 200 only after the first good tick. The
+  next good tick clears a failing streak. A refused setting exits 2 with its code; it is not retried unchanged.
 - No database, no migration, no schema dependency.
 
 ## How it decides

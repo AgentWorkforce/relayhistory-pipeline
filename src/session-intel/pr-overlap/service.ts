@@ -19,11 +19,20 @@
  *   OVERLAP_ALERTS_*                  everything config.ts reads (workspaces, repos, recipient, Relaycast, GitHub)
  *   WORKER_HEALTH_PORT                probe port, default 8081
  *
- * Probes: GET /healthz 200 while a tick ended within tickMs + one tick budget + 60 s and fewer than 5 ticks failed in
- * a row (session-analysis/runner.ts runnerLiveness); GET /readyz 200 after the first tick. Logs: codes and counts only.
+ * Storage: the role needs s3:ListBucket on the bucket as well as Get/Put under overlap-alerts/v1/. Without it S3 answers
+ * 403, not 404, for a record that does not exist yet, and every new alert would stop before judging. Startup reads one
+ * absent record key: "unauthorized" refuses (exit 2, s3_missing_key_denied); real denials later still fail closed
+ * (claim.ts maps only not_found to "absent").
+ *
+ * Probes (session-analysis/runner.ts runnerLiveness/runnerReadiness): a tick is good when the poll read at least one
+ * repository and nothing failed; it fails when any repository read, judge call, delivery or the deadline failed
+ * (tickHealth). A throttled skip is neither. GET /healthz 503 tick_failing after 5 failed ticks in a row, or
+ * loop_stalled when no tick ended within tickMs + one tick budget + 60 s; GET /readyz 200 after the first good tick.
+ * The next good tick clears a failing streak. Logs: codes and counts only.
  */
+import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { createS3Store, type ObjectStore } from "../../../packages/object-store/src/index.ts";
+import { createS3Store, isObjectStoreError, type ObjectStore } from "../../../packages/object-store/src/index.ts";
 import { cachedProvider } from "../../../packages/object-store/src/core.ts";
 import { createAnalysisTransport } from "../../session-brief/engine/transport.ts";
 import { modelKey } from "../../session-brief/config.ts";
@@ -31,6 +40,7 @@ import { envSecret } from "../../shared/azure-blob-settings.ts";
 import { podIdentityCredentials, trustedCredentialsUri } from "../../shared/locker.ts";
 import { errorFields, log } from "../../shared/log.ts";
 import { healthPort, runnerHealthServer, type RunnerHealthState } from "../../session-analysis/runner.ts";
+import { objectStoreRecords } from "./claim.ts";
 import { OverlapAlertsConfigError, overlapAlertsFromEnv, type OverlapAlerts } from "./config.ts";
 import { TICK_BUDGET_MS } from "./hook.ts";
 
@@ -68,13 +78,22 @@ export function overlapServiceConfig(env: NodeJS.ProcessEnv): OverlapServiceConf
   return { tickMs, bucket, region };
 }
 
+/** Counts that mean the poll or one of its dependencies failed this tick. A Relaycast 429 (rate-limited) is a throttle. */
+export const FAILURE_COUNTS = ["overlap_poll_failed", "overlap_out-of-time", "overlap_failed", "overlap_judge-failed", "overlap_notify-failed"] as const;
+
+export function tickHealth(counts: Record<string, number>): "good" | "failed" | "skipped" {
+  if (FAILURE_COUNTS.some((k) => (counts[k] ?? 0) > 0)) return "failed";
+  if ((counts.overlap_poll_read ?? 0) > 0) return "good";
+  return "skipped";
+}
+
 export interface OverlapServicePorts {
   store?: (config: Parameters<typeof createS3Store>[0]) => ObjectStore;
   fetch?: typeof globalThis.fetch;
 }
 
 /** The configured poll: refuses (exit 2) on any bad or missing setting rather than run half configured. */
-export function overlapServiceAlerts(env: NodeJS.ProcessEnv, cfg: OverlapServiceConfig, ports: OverlapServicePorts = {}): OverlapAlerts {
+export function overlapServiceAlerts(env: NodeJS.ProcessEnv, cfg: OverlapServiceConfig, ports: OverlapServicePorts = {}): { alerts: OverlapAlerts; store: ObjectStore } {
   const uri = env.AWS_CONTAINER_CREDENTIALS_FULL_URI;
   if (!uri) refuse("credentials_missing");
   if (!trustedCredentialsUri(uri!)) refuse("credentials_endpoint_untrusted");
@@ -90,7 +109,16 @@ export function overlapServiceAlerts(env: NodeJS.ProcessEnv, cfg: OverlapService
     if (e instanceof OverlapAlertsConfigError) return refuse(e.code);
     throw e;
   }
-  return alerts ?? refuse("overlap_alerts_workspaces_missing");
+  return { alerts: alerts ?? refuse("overlap_alerts_workspaces_missing"), store };
+}
+
+/**
+ * Startup check that an absent record reads as absent: "unauthorized" (S3 403 without s3:ListBucket) refuses. Any other
+ * error (transient) is left to the loop, whose failing ticks the probes report.
+ */
+export async function assertMissingKeyReadable(store: ObjectStore): Promise<void> {
+  try { await objectStoreRecords(store).read(`startup-probe/${randomUUID()}`); }
+  catch (error) { if (isObjectStoreError(error, "unauthorized")) refuse("s3_missing_key_denied"); }
 }
 
 /** One tick: the poll never throws (hook.ts); every outcome is a count. */
@@ -107,6 +135,9 @@ export interface OverlapServiceOptions {
   host?: string;
   port?: number;
   now?: () => number;
+  /** Test ports: replace the wait between ticks and the tick itself. */
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  tick?: () => Promise<Record<string, number>>;
 }
 
 /** Resolves when stopped; rejects with OverlapServiceRefused (exit 2) on a refused configuration. */
@@ -115,7 +146,9 @@ export async function overlapAlertsService(env: NodeJS.ProcessEnv = process.env,
   const port = options.port ?? healthPort(env);
   const enabled = overlapServiceEnabled(env);
   const cfg = enabled ? overlapServiceConfig(env) : null;
-  const alerts = cfg ? overlapServiceAlerts(env, cfg, options.ports) : null;
+  const built = cfg ? overlapServiceAlerts(env, cfg, options.ports) : null;
+  if (built) await assertMissingKeyReadable(built.store);
+  const alerts = built?.alerts ?? null;
   const state: RunnerHealthState = { enabled, lastProgressAt: now(), ticks: 0, consecutiveFailures: 0 };
   const maxAgeMs = (cfg?.tickMs ?? 60_000) + TICK_BUDGET_MS + STALL_MARGIN_MS;
   const server = runnerHealthServer(state, maxAgeMs, now);
@@ -136,17 +169,20 @@ export async function overlapAlertsService(env: NodeJS.ProcessEnv = process.env,
     while (!stop.signal.aborted) {
       const started = now();
       try {
-        const counts = await overlapServiceTick(alerts);
-        state.ticks += 1;
-        state.consecutiveFailures = 0;
-        log.info("overlap alerts tick", { stage: STAGE, ...counts, duration_ms: now() - started });
+        const counts = await (options.tick ?? (() => overlapServiceTick(alerts)))();
+        const health = tickHealth(counts);
+        if (health === "good") { state.ticks += 1; state.consecutiveFailures = 0; }
+        else if (health === "failed") state.consecutiveFailures += 1;
+        const fields = { stage: STAGE, state: health, count: counts.overlap_poll_read ?? 0, failed: FAILURE_COUNTS.reduce((n, k) => n + (counts[k] ?? 0), 0), duration_ms: now() - started };
+        if (health === "failed") log.warn("overlap alerts tick failed", fields); else log.info("overlap alerts tick", fields);
       } catch (error) {
         state.consecutiveFailures += 1;
         log.error("overlap alerts tick failed", { stage: STAGE, ...errorFields(error), count: state.consecutiveFailures, duration_ms: now() - started });
       }
       state.lastProgressAt = now();
       if (stop.signal.aborted) break;
-      try { await delay(cfg.tickMs, undefined, { signal: stop.signal }); } catch (error) { if (!stop.signal.aborted) throw error; }
+      if (options.sleep) await options.sleep(cfg.tickMs, stop.signal);
+      else try { await delay(cfg.tickMs, undefined, { signal: stop.signal }); } catch (error) { if (!stop.signal.aborted) throw error; }
     }
     return { enabled, ticks: state.ticks };
   } finally {

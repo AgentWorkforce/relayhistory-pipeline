@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { overlapAlertsService, overlapServiceAlerts, overlapServiceConfig, overlapServiceEnabled, OverlapServiceRefused } from "../pr-overlap/service.ts";
+import { assertMissingKeyReadable, overlapAlertsService, overlapServiceAlerts, overlapServiceConfig, overlapServiceEnabled, OverlapServiceRefused, tickHealth } from "../pr-overlap/service.ts";
 
 const base = {
   OVERLAP_ALERTS_WORKSPACES: "w1", OVERLAP_ALERTS_POLL_WORKSPACE: "w1", OVERLAP_ALERTS_REPOS: "o/r", OVERLAP_ALERTS_RECIPIENT: "k",
@@ -32,7 +32,7 @@ describe("overlap alerts EKS service", () => {
   test("alerts: pod identity, model key and the overlap settings are all required; secrets never in the code", () => {
     const cfg = overlapServiceConfig(base);
     const store = () => ({}) as never;
-    expect(typeof overlapServiceAlerts(base, cfg, { store }).forTick).toBe("function");
+    expect(typeof overlapServiceAlerts(base, cfg, { store }).alerts.forTick).toBe("function");
     expect(code(() => overlapServiceAlerts({ ...base, AWS_CONTAINER_CREDENTIALS_FULL_URI: undefined }, cfg, { store }))).toBe("credentials_missing");
     expect(code(() => overlapServiceAlerts({ ...base, AWS_CONTAINER_CREDENTIALS_FULL_URI: "http://evil.example/creds" }, cfg, { store }))).toBe("credentials_endpoint_untrusted");
     expect(code(() => overlapServiceAlerts({ ...base, OVERLAP_ALERTS_OPENAI_API_KEY: undefined }, cfg, { store }))).toBe("openai_api_key_missing");
@@ -57,22 +57,84 @@ describe("overlap alerts EKS service", () => {
     await expect(overlapAlertsService({ OVERLAP_ALERTS_ENABLED: "true", ...base, OVERLAP_ALERTS_S3_BUCKET: "" }, { port: 0 })).rejects.toBeInstanceOf(OverlapServiceRefused);
   });
 
-  test("enabled: ticks the poll and reports ready", async () => {
+  test("tick health: any failure fails the tick; a read with no failure is good; a throttled skip is neither", () => {
+    expect(tickHealth({ overlap_poll_read: 2, overlap_alone: 3 })).toBe("good");
+    expect(tickHealth({ overlap_poll_read: 1, "overlap_rate-limited": 1 })).toBe("good");
+    expect(tickHealth({ overlap_poll_read: 1, overlap_poll_failed: 1 })).toBe("failed");
+    expect(tickHealth({ overlap_poll_failed: 1 })).toBe("failed");
+    expect(tickHealth({ "overlap_out-of-time": 1 })).toBe("failed");
+    expect(tickHealth({ overlap_poll_read: 1, "overlap_judge-failed": 1 })).toBe("failed");
+    expect(tickHealth({ overlap_poll_read: 1, "overlap_notify-failed": 1 })).toBe("failed");
+    expect(tickHealth({ overlap_poll_skipped: 1 })).toBe("skipped");
+    expect(tickHealth({})).toBe("skipped");
+  });
+
+  test("probes: a sustained poll outage turns /healthz 503 and keeps /readyz 503; one good tick recovers both", async () => {
     const stop = new AbortController();
     let port = 0;
-    // GitHub answers 500 for everything: the poll counts the failure and the tick still completes.
+    const script: Record<string, number>[] = [
+      ...Array.from({ length: 5 }, () => ({ overlap_poll_failed: 1 })),
+      { overlap_poll_skipped: 1 },
+    ];
+    let step = 0, gate: (() => void) | null = null;
+    const sleep = (_ms: number, signal: AbortSignal) => new Promise<void>((resolve) => { gate = resolve; signal.addEventListener("abort", () => resolve(), { once: true }); });
+    let next: Record<string, number> | null = null;
+    const run = overlapAlertsService({ OVERLAP_ALERTS_ENABLED: "true", ...base }, {
+      signal: stop.signal, host: "127.0.0.1", port: 0, onListening: (p) => { port = p; },
+      ports: { store: () => ({}) as never }, sleep,
+      tick: async () => next ?? script[Math.min(step++, script.length - 1)]!,
+    });
+    const probe = async (path: string) => { const r = await fetch(`http://127.0.0.1:${port}${path}`); return { status: r.status, body: await r.json() as Record<string, unknown> }; };
+    const advance = async () => { while (!gate) await Bun.sleep(2); const g = gate; gate = null; g(); };
+    while (!port) await Bun.sleep(2);
+    for (let i = 0; i < 5; i++) await advance();
+    while (!gate) await Bun.sleep(2);
+    expect(await probe("/healthz")).toEqual({ status: 503, body: { ok: false, enabled: true, reason: "tick_failing" } });
+    expect((await probe("/readyz")).status).toBe(503);
+    await advance(); // a throttled skip neither clears nor extends the streak
+    while (!gate) await Bun.sleep(2);
+    expect((await probe("/healthz")).status).toBe(503);
+    next = { overlap_poll_read: 1 };
+    await advance();
+    while (!gate) await Bun.sleep(2);
+    expect(await probe("/healthz")).toEqual({ status: 200, body: { ok: true, enabled: true, reason: "ok" } });
+    expect((await probe("/readyz")).status).toBe(200);
+    stop.abort();
+    expect(await run).toEqual({ enabled: true, ticks: 1 });
+  });
+
+  test("the real poll against a failing GitHub is a failed tick, never ready", async () => {
+    const stop = new AbortController();
+    let port = 0, slept = 0;
     const fetchStub = (async () => new Response("{}", { status: 500 })) as unknown as typeof fetch;
     const run = overlapAlertsService({ OVERLAP_ALERTS_ENABLED: "true", ...base }, {
       signal: stop.signal, host: "127.0.0.1", port: 0, onListening: (p) => { port = p; },
       ports: { store: () => ({}) as never, fetch: fetchStub },
+      sleep: async (_ms, signal) => { slept++; await new Promise<void>((r) => signal.addEventListener("abort", () => r(), { once: true })); },
     });
-    while (!port) await Bun.sleep(5);
-    let ready = 503;
-    for (let i = 0; i < 200 && ready !== 200; i++) { ready = (await fetch(`http://127.0.0.1:${port}/readyz`)).status; if (ready !== 200) await Bun.sleep(10); }
-    expect(ready).toBe(200);
+    while (!port || !slept) await Bun.sleep(5);
+    expect((await fetch(`http://127.0.0.1:${port}/readyz`)).status).toBe(503);
     stop.abort();
-    const out = await run;
-    expect(out.enabled).toBe(true);
-    expect(out.ticks).toBeGreaterThanOrEqual(1);
+    expect(await run).toEqual({ enabled: true, ticks: 0 });
+  });
+
+  test("startup: an absent record that reads as denied (no s3:ListBucket) refuses; not_found passes; transient is left to the loop", async () => {
+    const { errorForStatus } = await import("../../../packages/object-store/src/errors.ts");
+    const storeAnswering = (status: number) => ({ get: async () => { throw errorForStatus("s3", "k", status, ""); } }) as never;
+    await expect(assertMissingKeyReadable(storeAnswering(404))).resolves.toBeUndefined();
+    await expect(assertMissingKeyReadable(storeAnswering(503))).resolves.toBeUndefined();
+    let refused: unknown;
+    try { await assertMissingKeyReadable(storeAnswering(403)); } catch (e) { refused = e; }
+    expect(refused).toBeInstanceOf(OverlapServiceRefused);
+    expect((refused as OverlapServiceRefused).code).toBe("s3_missing_key_denied");
+    await expect(overlapAlertsService({ OVERLAP_ALERTS_ENABLED: "true", ...base }, { port: 0, ports: { store: () => storeAnswering(403) } })).rejects.toBeInstanceOf(OverlapServiceRefused);
+  });
+
+  test("records: S3 404 reads as absent; 403 stays a failure, so nothing is judged or sent without a record", async () => {
+    const { errorForStatus } = await import("../../../packages/object-store/src/errors.ts");
+    const { objectStoreRecords } = await import("../pr-overlap/claim.ts");
+    const answering = (status: number) => objectStoreRecords({ get: async () => { throw errorForStatus("s3", "k", status, ""); } } as never);
+    expect(await answering(404).read("o/r#1/delivered")).toBeNull();
+    await expect(answering(403).read("o/r#1/delivered")).rejects.toMatchObject({ code: "unauthorized" });
   });
 });
