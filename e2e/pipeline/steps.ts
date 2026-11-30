@@ -243,7 +243,16 @@ export const STEPS: readonly Step[] = [
       });
       const n = (events.json?.events ?? []).length;
       must(n >= 2, `events: ${n}`);
-      return `anonymous=401 list=200 (session listed) events=200 (${n} events, marker present)`;
+      const observationPath = `/v1/sessions/${FIXTURES.http.sessionId}/observation?source=${SOURCE}&${ws(TENANT_A)}`;
+      const observation = await call(stack.readUrl, observationPath, { token: stack.tokens.a });
+      must(observation.status === 200, `observation: ${observation.status} ${observation.text.slice(0, 160)}`);
+      must(observation.json?.schema === "agent-relay.session-observation.v1", "observation schema missing");
+      must(observation.json.coverage?.requests?.measured === 1 && observation.json.coverage.complete === true, "observation did not settle the native request once");
+      for (const [bucket, expected] of Object.entries({ input: "10", output: "20", cacheRead: "3", cacheCreate: "9", cacheCreate5m: "4", cacheCreate1h: "5" }))
+        must(observation.json.tokens?.[bucket] === expected, `observation ${bucket} did not survive capture/upload/canonical read`);
+      must(observation.json.cost?.totalUsdMicros === null, "observation invented an unreported cost");
+      must(!observation.text.includes(FIXTURES.http.marker), "observation disclosed transcript text");
+      return `anonymous=401 list=200 events=200 (${n} events); observation=200 (one request, exact input/output/cache buckets, cost unknown)`;
     },
   },
   {
