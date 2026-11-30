@@ -188,7 +188,10 @@ admission hold. The tool is `scripts/fence-authority-marker.ts` (library `src/se
   the phase A `backfill-execute` under 24 hours old and created before it. Both have exactly the run's scope, and the
   same ledger target. An execute's `dry_run` is a `marker-dry` created after the catch-up whose receipt shows every
   org ready or already present (`orgs_refused` 0) and records, in `bound_runs`, exactly the execute's catch-up and
-  FULL (checked by the credential step before any credential: a different fresh, valid pair refuses). Scoped only: an unscoped run refuses `backlog_ops_marker_scope`.
+  FULL (checked by the credential step before any credential: a different fresh, valid pair refuses). Exactly ONE org
+  per run: an unscoped run refuses `backlog_ops_marker_scope`, more than one org `backlog_ops_marker_scope_multi` (the
+  receipts' counts are scope-wide, and the population below binds them to one org). Set `BACKLOG_OPS_ORGS` to the one
+  org for its whole sequence (FULL, catch-up, export, marker, drain).
   The gate hands the catch-up's created_at to the tool (`catchup_created_ms`, from the GitHub API, never an input).
 - **What the tool proves.**
   - The fence, revision and ownership backfills: the bound receipts (checked before any credential), and SQL unmoved
@@ -198,10 +201,26 @@ admission hold. The tool is `scripts/fence-authority-marker.ts` (library `src/se
     owned slots), else every org refuses `marker_sql_moved`. In the same snapshot, no `upload_deletions` or
     `upload_resets` row of the scope may be stamped at or after the catch-up's created_at minus 15 minutes (the
     catch-up margin), else `marker_sql_controls_moved`. Either way: rerun the catch-up (and then the marker).
-  - The revision layout: the reshard verify (`revision-reshard.ts`, read-only) over the org's admission directory,
-    through the same routed store as the backfill and the drain: missing, invalid and failed all 0, or the org refuses
-    `revision_layout_unverified`. An org whose directory lists nothing at all while the catch-up read SQL rows of the
-    scope refuses `revision_layout_empty` (the counts are per scope, so run one org at a time).
+  - The revision layout, two checks, both through the same routed store as the backfill and the drain:
+    - Legacy entries carried over: the reshard verify (`revision-reshard.ts`, read-only): missing, invalid and failed
+      all 0, or `revision_layout_unverified`. Its `listed` counts every key under the org, so it proves nothing about
+      the 4096-layout revisions by itself.
+    - The revision population. In the fingerprint's snapshot the tool reads the org's `ingest_record_revisions` rows
+      and owned `ingest_lazy_native_slots` rows: exactly the rows the backfill's revisions section feeds to `add`.
+      It applies the backfill's own rules: the same validity checks, the user's fence (absent means every record of
+      that user is missing), sessions the fence has deleted skipped, and the entry generation from that fence. It
+      keeps one expected entry per (user, origin, record), the highest. Each must have an entry in its 4096-layout
+      shard `…/ledger/revisions/o=<h(origin)>/r=<3 hex>.json` that covers it (an equal or higher revision, or a newer
+      generation). Only those shard objects are read; owner stubs and every other key never count.
+    - The three states: a genuine zero (no rows, no shard read) passes; full coverage passes; anything missing, short
+      or stale refuses `revision_layout_incomplete` (the receipt's `population` shows expected, covered, missing).
+    - The receipts cross-check: the distinct population may not exceed the FULL's plus the catch-up's
+      `revisions.merged`, else `revision_population_mismatch`. `merged` counts entry inputs, one per SQL row, and
+      several rows of one record (one slot per source identity and control epoch, or a revision row and a slot)
+      collapse into one entry, so the count is only an upper bound: the per-record check is the proof. Example:
+      DeCarlos' dry run reported `revisions.rows` 0 and `slot_rows` = `would_merge` = 50938, so its population is
+      every distinct (user, origin, record) among those 50938 owned slots, each checked in its shard.
+    - Above 2,000,000 rows of either kind the run refuses `revision_population_too_large`.
   - The re-arm sweeper: `freshSweeperPass` (`rearm-sweeper-receipt.ts`) per org against the serving sweeper's
     expectation, else `rearm_sweeper_unproven` (the receipt's `rearm_refusals` counts why). The expectation comes from
     both protected environments, never from the store: variables `BACKLOG_OPS_REARM_NAMESPACE`,
