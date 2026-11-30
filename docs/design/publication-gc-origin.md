@@ -50,7 +50,12 @@ Unknown historical generations are quarantined from publication GC; this can
 retain storage and is an intentional safe compatibility outcome. There is no
 backfill, inferred qualification, automatic erase or owner-reconciliation shortcut.
 
-The generated rollback is unused-only. Besides exact applied-checksum and
+The generated rollback is unused-only. It requires READ COMMITTED and takes
+transaction-held ACCESS EXCLUSIVE locks on the heads, generations, origins,
+objects and attempts before checking emptiness. This waits for already in-flight
+writers, observes their commits, and excludes new writes through rollback COMMIT.
+Lock errors and deadlocks are terminal, with no automatic retry.
+Besides exact applied-checksum and
 later-migration guards, it refuses while *any* upload generation or object
 survives, including unknown, Azure or imageless generations. It cannot restore
 origin-blind GC over retained data. Empty-schema rollback restores the exact

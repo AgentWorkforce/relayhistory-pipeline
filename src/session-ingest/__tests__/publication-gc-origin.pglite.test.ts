@@ -247,6 +247,17 @@ test("normal new S3 publication and origin-qualified derived registration work; 
     await ledger.setSessionUploads!({
         tenant: t.tenant, originId: "origin-1", sessions: [["claude", "sess-1"]], enabled: true
     });
+    // A privacy fence forces the rotation branch. A conflicting configured
+    // writer must not retire/replace the existing head and then validate only
+    // its own freshly stamped generation.
+    const beforeRotation = await snapshot(t);
+    const beforeOrigins = (await q("SELECT*FROM sessions.ingest_publication_generation_origins ORDER BY generation")).rows;
+    await expect(claim("gcs", ORIGIN, t.tenant)).rejects.toMatchObject({ code: "40001" });
+    expect(await snapshot(t)).toEqual(beforeRotation);
+    expect((await q("SELECT*FROM sessions.ingest_publication_generation_origins ORDER BY generation")).rows).toEqual(beforeOrigins);
+    await expect(claim("s3", OTHER, t.tenant)).rejects.toMatchObject({ code: "40001" });
+    expect(await snapshot(t)).toEqual(beforeRotation);
+    expect((await q("SELECT*FROM sessions.ingest_publication_generation_origins ORDER BY generation")).rows).toEqual(beforeOrigins);
     const next = await claim("s3", ORIGIN, t.tenant);
     expect(next.heads[0].generation).not.toBe(h.generation);
     expect((await q("SELECT storage_provider,storage_origin_sha256 FROM sessions.ingest_publication_generation_origins WHERE generation=$1", [next.heads[0].generation])).rows).toEqual([{ storage_provider: "s3", storage_origin_sha256: ORIGIN }]);
@@ -258,6 +269,10 @@ test("guarded UNUSED down restores exact old contracts and the prefix verifier o
     try {
         await q("CREATE TABLE sessions.__96bulls_migrations(name text PRIMARY KEY,sha256 text NOT NULL)");
         await q("INSERT INTO sessions.__96bulls_migrations VALUES($1,$2)", ["upstream:" + MIGRATION, createHash("sha256").update(read("supabase/migrations/" + MIGRATION)).digest("hex")]);
+        await db.exec("BEGIN ISOLATION LEVEL REPEATABLE READ");
+        try {
+            await expect(db.exec(read("supabase/rollbacks/20261105062590_publication_gc_origin.down.sql"))).rejects.toMatchObject({ code: "55000" });
+        } finally { await db.exec("ROLLBACK"); }
         await db.exec(read("supabase/rollbacks/20261105062590_publication_gc_origin.down.sql"));
         expect((await q("SELECT to_regclass('sessions.ingest_publication_generation_origins')v")).rows[0].v).toBeNull();
         expect((await q("SELECT to_regprocedure('sessions.ingest_publication_gc_claim_origin(jsonb,text,text)')v")).rows[0].v).toBeNull();

@@ -287,6 +287,9 @@ BEGIN
   THEN RAISE EXCEPTION USING ERRCODE='40001',MESSAGE='publication: pointer scope busy';END IF;
   SELECT * INTO h FROM sessions.ingest_publication_heads WHERE org_id=s.org_id AND workspace_id=s.workspace_id
    AND user_id=s.user_id AND origin_id=s.origin_id AND source=v_source AND session_id=v_session FOR UPDATE;
+  -- Check the LOCKED existing generation before any privacy/acquisition rotation
+  -- can retire it or replace h with a newly bound generation. Unknown stays unknown.
+  IF FOUND THEN PERFORM sessions.ingest_publication_origin_check(h.generation,p_provider,p_origin_sha256);END IF;
   v_owner_epoch:=sessions.ingest_acquisition_publication_epoch(s.org_id,s.workspace_id,r.source,r.session_id,a.acquisition);
   IF NOT FOUND THEN
    SELECT to_jsonb(q),coalesce(q.revision,0) INTO v_base,v_revision FROM sessions.session_index q

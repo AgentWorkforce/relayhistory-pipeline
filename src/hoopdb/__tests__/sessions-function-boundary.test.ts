@@ -119,6 +119,11 @@ describe("unified sessions function-boundary generator", () => {
     const down = generated.outputs["supabase/rollbacks/20261105062590_publication_gc_origin.down.sql"]!;
     expect(down).toContain(createHash("sha256").update(readFileSync(join(root, publicationGcOrigin.migration!), "utf8")).digest("hex"));
     expect(down).toContain("EXISTS(SELECT 1 FROM sessions.ingest_publication_generations)");
+    const writerLock = "LOCK TABLE sessions.ingest_publication_heads,sessions.ingest_publication_generations,sessions.ingest_publication_generation_origins,sessions.ingest_publication_objects,sessions.ingest_publication_attempts IN ACCESS EXCLUSIVE MODE;";
+    expect(down).toContain(writerLock);
+    expect(down.indexOf("rollback requires read committed")).toBeLessThan(down.indexOf(writerLock));
+    expect(down.indexOf(writerLock)).toBeLessThan(down.indexOf("EXISTS(SELECT 1 FROM sessions.ingest_publication_generations)"));
+
     expect(down.indexOf("retained generation forbids unsafe rollback")).toBeLessThan(down.indexOf("CREATE OR REPLACE FUNCTION sessions.ingest_publication_gc_claim("));
     expect(down.trim().endsWith("COMMIT;")).toBe(true);
   });

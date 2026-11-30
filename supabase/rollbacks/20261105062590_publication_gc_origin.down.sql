@@ -1,11 +1,17 @@
 -- Generated UNUSED-ONLY rollback. Never restore origin-blind GC while any generation survives,
 -- including unknown legacy/Azure and imageless generations. No qualification/backfill or cleanup occurs.
 BEGIN;
+DO $writer_isolation$ BEGIN
+ IF current_setting('transaction_isolation') IS DISTINCT FROM 'read committed' THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='publication GC origin: rollback requires read committed';END IF;
+END $writer_isolation$;
+-- Wait for in-flight writers and block new ones through the emptiness check and COMMIT.
+-- A lock error/deadlock is terminal; this rollback has no automatic retry.
+LOCK TABLE sessions.ingest_publication_heads,sessions.ingest_publication_generations,sessions.ingest_publication_generation_origins,sessions.ingest_publication_objects,sessions.ingest_publication_attempts IN ACCESS EXCLUSIVE MODE;
 DO $rollback_guard$ DECLARE v_sha text; BEGIN
  IF to_regclass('sessions.__96bulls_migrations') IS NULL THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='publication GC origin: migration ledger required';END IF;
  IF EXISTS(SELECT 1 FROM sessions.__96bulls_migrations WHERE name LIKE 'upstream:%' AND name COLLATE "C">'upstream:20261105062590_publication_gc_origin.sql') THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='publication GC origin: later migration applied';END IF;
  SELECT sha256 INTO v_sha FROM sessions.__96bulls_migrations WHERE name='upstream:20261105062590_publication_gc_origin.sql';
- IF v_sha IS DISTINCT FROM '92741871ed0b9cb941d9753aac8b665f992b7f45bb65db790a42cf8b3fcb6e58' THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='publication GC origin: own checksum required';END IF;
+ IF v_sha IS DISTINCT FROM '7b0f931f52528c2c7cadd1196d1789f1772d2e15b1d33c871d4fb7a4a96415d0' THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='publication GC origin: own checksum required';END IF;
  IF EXISTS(SELECT 1 FROM sessions.ingest_publication_generations) OR EXISTS(SELECT 1 FROM sessions.ingest_publication_objects) OR EXISTS(SELECT 1 FROM sessions.ingest_publication_generation_origins)
  THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='publication GC origin: retained generation forbids unsafe rollback';END IF;
 END $rollback_guard$;
