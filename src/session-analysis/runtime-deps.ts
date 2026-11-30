@@ -21,6 +21,8 @@ import { sessionIntelControls } from "../shared/session-intel-controls.ts";
 import { postgresClaimsPort, sessionIntelClaimsEnabled } from "./claims.ts";
 import { scheduledJobGate } from "./claims-scheduler.ts";
 import { decisionRecordsEnabled, postgresDecisionRecordsSink } from "./decision-records.ts";
+import { overlapAlertsFromEnv, OverlapAlertsConfigError } from "../session-intel/pr-overlap/config.ts";
+import { log } from "../shared/log.ts";
 import { analysisConfig, type analysisTick } from "./worker.ts";
 
 export type AnalysisTickDeps = Parameters<typeof analysisTick>[0];
@@ -71,6 +73,13 @@ export function analysisTickDeps(inputs: AnalysisRuntimeInputs): AnalysisTickDep
   const env = inputs.env ?? process.env;
   const makeEraser = inputs.eraserFactory ?? createS3Eraser;
   const key = inputs.modelKey;
+  const transport = key ? createAnalysisTransport({ apiKey: () => key }) : null;
+  // OVERLAP_ALERTS_WORKSPACES unset = null (nothing read, nothing runs); set = every value checked now (config.ts).
+  // A refused setting turns overlap alerts off with its code logged (never a value), never analysis or the runtime.
+  let overlap: ReturnType<typeof overlapAlertsFromEnv> = null;
+  try { overlap = overlapAlertsFromEnv(env, { store: inputs.store, transport }); }
+  catch (e) { log.error("overlap alerts off", { stage: "overlap-alerts", reason: e instanceof OverlapAlertsConfigError ? e.code : "overlap_alerts_setup_failed" }); }
+  if (overlap) log.info("overlap alerts on", { stage: "overlap-alerts" });
   const eraser = inputs.pagedEraser ?? (async () => {
     if (!inputs.credentials) throw Object.assign(new Error("analysis_eraser_credentials_missing"), { code: "analysis_eraser_credentials_missing" });
     return makeEraser({
@@ -92,7 +101,8 @@ export function analysisTickDeps(inputs: AnalysisRuntimeInputs): AnalysisTickDep
       readerMaxRuleset: inputs.readerMaxRuleset,
       decompress: (bytes, maxBytes) => new Uint8Array(zstdDecompressSync(bytes, { maxOutputLength: maxBytes })),
     },
-    transport: key ? createAnalysisTransport({ apiKey: () => key }) : null,
+    transport,
+    ...(overlap ? { overlap } : {}),
     // SUMMARY_DECISION_RECORDS_ENABLED is the outer gate (decisions, unchanged); SESSION_INTEL_CLAIMS_ENABLED
     // inside it adds the claims port (claims.ts) next to it.
     ...(decisionRecordsEnabled(env)

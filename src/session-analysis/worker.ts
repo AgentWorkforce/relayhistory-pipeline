@@ -31,6 +31,7 @@ import { SESSION_POINTERS_SQL } from "../session-read-api/session-timing-source.
 import type { AnalysisModelTransport } from "./engine/model.ts";
 import type { AnalysisEvidenceDeps } from "./evidence.ts";
 import { type ClaimsPort, claimsHook } from "./claims.ts";
+import type { OverlapAlerts } from "../session-intel/pr-overlap/config.ts";
 import { type DecisionRecordsSink, decisionRecordsHook } from "./decision-records.ts";
 import { type AnalysisJob, type AnalysisJobOutput, runAnalysisJob } from "./processor.ts";
 import { postgresAnalysisJobStore, sweepAnalysisTickets } from "./store.ts";
@@ -184,6 +185,12 @@ export function analysisTick(deps: {
    */
   claims?: ClaimsPort;
   /**
+   * Overlap alerts' session trigger (session-intel/pr-overlap/config.ts, OVERLAP_ALERTS_WORKSPACES): after each
+   * completed job, the pull requests that session opened are checked, for allowed workspaces only, under one tick
+   * deadline, never failing a job or the tick. The GitHub poll has its own schedule ({"overlapAlerts": true}).
+   */
+  overlap?: OverlapAlerts;
+  /**
    * The scheduled-job gate (claims-scheduler.ts scheduledJobGate), wired whenever analysis runs (runtime-deps.ts,
    * whatever the claims flags say): a job the claims scheduler enqueued is failed as `claims_control_off` instead of
    * run while its workspace 'claims' control is off (counted `cancelled` and `scheduled_control_off`). Absent =
@@ -219,6 +226,13 @@ export function analysisTick(deps: {
         onError: () => { counts.sweep_failed = (counts.sweep_failed ?? 0) + 1; },
       });
     const admit = deps.scheduledJobGate?.(deps.db, counts);
+    const relayfacts = deps.decisionRecords ? relayfactsHook(deps.decisionRecords, deps.claims, counts) : null;
+    // One overlap deadline for the whole tick (hook.ts TICK_BUDGET_MS), shared by every job's hook.
+    const overlapTick = deps.overlap?.forTick(counts) ?? null;
+    const overlap = overlapTick ? (job: AnalysisJob, output: AnalysisJobOutput) => overlapTick.session(job, output) : null;
+    const onCompleted = relayfacts && overlap
+      ? async (job: AnalysisJob, output: AnalysisJobOutput) => { await relayfacts(job, output); await overlap(job, output); }
+      : relayfacts ?? overlap;
     for (let i = 0; i < deps.config.batch; i += 1) {
       if (deps.stopping?.()) break;
       const outcome = await runAnalysisJob(
@@ -228,7 +242,7 @@ export function analysisTick(deps: {
           transport: deps.transport,
           assumeNoLegacyTurns: deps.config.assumeNoLegacyTurns,
           cutoverProof: deps.config.cutoverProof,
-          ...(deps.decisionRecords ? { onCompleted: relayfactsHook(deps.decisionRecords, deps.claims, counts) } : {}),
+          ...(onCompleted ? { onCompleted } : {}),
           ...(admit ? { admit } : {}),
         },
         { leaseSeconds: deps.config.leaseSeconds },

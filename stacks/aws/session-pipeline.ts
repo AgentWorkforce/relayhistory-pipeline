@@ -188,6 +188,13 @@ export interface SessionPipelineInputs {
    */
   relayfacts?: boolean;
   /**
+   * Overlap alerts (src/session-intel/pr-overlap/config.ts): rendered as OVERLAP_ALERTS_* on the function, so the
+   * analysis tick warns about colliding pull requests for these workspaces only. The credentials are the secret's
+   * `overlap_alerts` field, never here. Needs analysis jobs on with a model key. Absent: no var rendered, env
+   * byte-identical to before. The workspace ids and repositories belong in the private stage inputs.
+   */
+  overlapAlerts?: OverlapAlertsSetting;
+  /**
    * Which optional schedule groups this stage declares at all (EventBridge rule plus its invoke permission).
    * Each key is its own reviewed deploy phase (transcript-store.ts), so a stage adds them one at a time:
    * a group that is not listed renders no resources, and its lane cannot be enabled. Absent: none declared.
@@ -198,7 +205,7 @@ export interface SessionPipelineInputs {
 }
 
 /** The optional schedule groups (sessionPipeline.schedules keys) and the resources each declares. */
-export const SESSION_PIPELINE_SCHEDULE_GROUPS = ["analysisCache", "semanticCopy", "analysisJob", "bufferedSearchFeed", "bufferedErasureDelete"] as const;
+export const SESSION_PIPELINE_SCHEDULE_GROUPS = ["analysisCache", "semanticCopy", "analysisJob", "bufferedSearchFeed", "bufferedErasureDelete", "overlapAlerts"] as const;
 export type SessionPipelineScheduleGroup = (typeof SESSION_PIPELINE_SCHEDULE_GROUPS)[number];
 /** Whether this stage declares a schedule group (`sessionPipeline.schedules`); absent means not declared. */
 export const declaresSchedule = (p: SessionPipelineInputs, group: SessionPipelineScheduleGroup): boolean => p.schedules?.[group] === true;
@@ -209,6 +216,7 @@ const SCHEDULE_GROUP_RESOURCES: Record<SessionPipelineScheduleGroup, readonly st
   get analysisJob() { return SESSION_ANALYSIS_JOB_RESOURCES; },
   get bufferedSearchFeed() { return SESSION_BUFFERED_SEARCH_FEED_RESOURCES; },
   get bufferedErasureDelete() { return SESSION_BUFFERED_ERASURE_DELETE_RESOURCES; },
+  get overlapAlerts() { return SESSION_OVERLAP_ALERTS_RESOURCES; },
 };
 /** The optional schedule resources this stage renders: only its declared groups, so an undeclared group plans nothing. */
 export function declaredScheduleResources(p: SessionPipelineInputs): string[] {
@@ -274,6 +282,8 @@ export const SESSION_BRIEF_RESOURCES = ["session-brief-schedule", "session-brief
 export const SESSION_SEMANTIC_COPY_RESOURCES=["session-semantic-copy-schedule","session-semantic-copy-permission"] as const;
 /** The analysis-job schedule (lane F1); its own reviewed phase, like the semantic copier. */
 export const SESSION_ANALYSIS_JOB_RESOURCES=["session-analysis-job-schedule","session-analysis-job-permission"] as const;
+/** Overlap alerts' own minute schedule (the GitHub poll), independent of analysis jobs. */
+export const SESSION_OVERLAP_ALERTS_RESOURCES = ["session-overlap-alerts-schedule", "session-overlap-alerts-permission"] as const;
 export const SESSION_BUFFERED_SEARCH_FEED_RESOURCES = ["session-buffered-search-feed-schedule", "session-buffered-search-feed-permission"] as const;
 export const SESSION_BUFFERED_ERASURE_DELETE_RESOURCES = ["session-buffered-erasure-delete-schedule", "session-buffered-erasure-delete-permission"] as const;
 /** The read gate's contract id; a test pins it to BUFFERED_SEARCH_GATE_CONTRACT in the gate source. */
@@ -304,6 +314,7 @@ export interface SessionPipelineNames {
   analysisJobRule:string;
   bufferedSearchFeedRule: string;
   bufferedErasureDeleteRule: string;
+  overlapAlertsRule: string;
 }
 
 export function sessionPipelineNames(stage: string, accountId: string, region: string): SessionPipelineNames {
@@ -322,6 +333,7 @@ export function sessionPipelineNames(stage: string, accountId: string, region: s
     analysisJobRule:n("session-analysis-jobs"),
     bufferedSearchFeedRule: n("session-buffered-search-feed"),
     bufferedErasureDeleteRule: n("session-buffered-erasure-delete"),
+    overlapAlertsRule: n("session-overlap-alerts"),
   };
 }
 
@@ -330,7 +342,7 @@ export function assertSessionPipelineInputs(p: unknown, refuse: (why: string) =>
     refuse("transcriptStore.sessionPipeline must be a plain object");
   const v = p as Record<string, unknown>;
   for (const k of Object.keys(v))
-    if (k !== "searchIndex" && k !== "replayPages" && k!=="analysisCache" && k !== "legacyReadSource" && k !== "desktopCatalog" && k !== "maxConcurrency" && k !== "reconcileMinutes" && k !== "briefs" && k !== "semanticCopy" && k !== "analysisJobs" && k !== "bufferedSearchFeed" && k !== "bufferedErasureDelete" && k !== "neonExit" && k !== "relayfacts" && k !== "schedules" && k !== "streamReconcile" && k !== "summaryRegen" && k !== "skipCurrent" && k !== "searchPreRead" && k !== "pointerPreRead" && k !== "pointerSkipOriginBucket") refuse(`transcriptStore.sessionPipeline.${k} is not a known setting`);
+    if (k !== "searchIndex" && k !== "replayPages" && k!=="analysisCache" && k !== "legacyReadSource" && k !== "desktopCatalog" && k !== "maxConcurrency" && k !== "reconcileMinutes" && k !== "briefs" && k !== "semanticCopy" && k !== "analysisJobs" && k !== "bufferedSearchFeed" && k !== "bufferedErasureDelete" && k !== "neonExit" && k !== "relayfacts" && k !== "overlapAlerts" && k !== "schedules" && k !== "streamReconcile" && k !== "summaryRegen" && k !== "skipCurrent" && k !== "searchPreRead" && k !== "pointerPreRead" && k !== "pointerSkipOriginBucket") refuse(`transcriptStore.sessionPipeline.${k} is not a known setting`);
   if (v.searchIndex !== undefined && typeof v.searchIndex !== "boolean") refuse("transcriptStore.sessionPipeline.searchIndex must be a boolean");
   if (v.replayPages !== undefined && typeof v.replayPages !== "boolean") refuse("transcriptStore.sessionPipeline.replayPages must be a boolean");
   if(v.analysisCache!==undefined&&typeof v.analysisCache!=="boolean")refuse("transcriptStore.sessionPipeline.analysisCache must be a boolean");
@@ -338,6 +350,10 @@ export function assertSessionPipelineInputs(p: unknown, refuse: (why: string) =>
   // Mirrors lambda.ts lambdaEnv: Neon exit admits readers only with explicit frozen-copy provenance.
   // Before the analysisCache grant refusal below, so a missing source is refused by name.
   if (v.relayfacts !== undefined && typeof v.relayfacts !== "boolean") refuse("transcriptStore.sessionPipeline.relayfacts must be a boolean");
+  if (v.overlapAlerts !== undefined) {
+    overlapAlertsSetting(v.overlapAlerts, refuse);
+    if ((v.schedules as Record<string, unknown> | undefined)?.overlapAlerts !== true) refuse("transcriptStore.sessionPipeline.overlapAlerts needs schedules.overlapAlerts: true (its minute schedule)");
+  }
   if (v.neonExit !== undefined) {
     if (v.neonExit !== true) refuse("transcriptStore.sessionPipeline.neonExit must be true (omit for off)");
     if (v.analysisCache === true && v.legacyReadSource !== "frozen-supabase") refuse('transcriptStore.sessionPipeline.neonExit with analysisCache: true requires legacyReadSource: "frozen-supabase"');
@@ -571,10 +587,44 @@ export function pipelineAnalysisKeyStatement(i: { accountId: string; region: str
   };
 }
 
+/**
+ * Overlap alerts' own object root (src/session-intel/pr-overlap/claim.ts): the once-only warning claims and closed
+ * pull requests' file lists. Outside the tenant layout, so no session reader, eraser glob or tenant prefix ever
+ * matches it; it holds repository and pull request numbers, never session content or a workspace id.
+ */
+export const OVERLAP_ALERTS_OBJECT_GLOB = "overlap-alerts/v1/*";
+
+/** Only with overlapAlerts set: the pipeline role reads and creates objects under that root, and nothing else. */
+export function pipelineOverlapAlertsBucketStatement(i: { bucketArn: string; roleArn: string }) {
+  return {
+    Sid: "SessionPipelineOverlapAlertsObjects",
+    Effect: "Allow" as const,
+    Principal: { AWS: i.roleArn },
+    Action: ["s3:GetObject", "s3:PutObject"],
+    Resource: [`${i.bucketArn}/${OVERLAP_ALERTS_OBJECT_GLOB}`],
+  };
+}
+
+/** Its SSE-KMS data keys, for that root only (encryption context = the object ARN). */
+export function pipelineOverlapAlertsKeyStatement(i: { accountId: string; region: string; bucketName: string; roleArn: string }) {
+  return {
+    Sid: "SessionPipelineOverlapAlertsKeysViaS3",
+    Effect: "Allow" as const,
+    Principal: { AWS: i.roleArn },
+    Action: ["kms:GenerateDataKey", "kms:Decrypt"],
+    Resource: "*",
+    Condition: {
+      StringEquals: { "kms:ViaService": `s3.${i.region}.amazonaws.com`, "kms:CallerAccount": i.accountId },
+      StringLike: { "kms:EncryptionContext:aws:s3:arn": `arn:aws:s3:::${i.bucketName}/${OVERLAP_ALERTS_OBJECT_GLOB}` },
+    },
+  };
+}
+
 /** Bucket-policy grants for the pipeline role: list keys, read session objects (and, with analysis jobs, write their results). */
-export function pipelineBucketStatements(i: { bucketArn: string; roleArn: string; analysisResults?: boolean }) {
+export function pipelineBucketStatements(i: { bucketArn: string; roleArn: string; analysisResults?: boolean; overlapAlerts?: boolean }) {
   return [
     ...(i.analysisResults ? pipelineAnalysisBucketStatements(i) : []),
+    ...(i.overlapAlerts ? [pipelineOverlapAlertsBucketStatement(i)] : []),
     {
       Sid: "SessionPipelineLists",
       Effect: "Allow" as const,
@@ -731,6 +781,7 @@ export function sessionPipelineEnv(i: { stage: string; bucket: string; names: Se
     ...(i.p.neonExit === true ? { SESSIONS_NEON_EXIT: "true" } : {}),
     // Only when armed, so a default deploy leaves the relayfacts extractor at its source default of off.
     ...(i.p.relayfacts === true ? { SUMMARY_DECISION_RECORDS_ENABLED: "true" } : {}),
+    ...overlapAlertsEnv(i.p.overlapAlerts),
     ...summaryRegenEnv(i.p.summaryRegen),
   };
 }
@@ -775,7 +826,7 @@ export function sessionPipelineFunctionProps(i: SessionPipelineStageInputs & { b
  * and brief rules, this account) and the function's own role (the reconcile chain),
  * all `lambda:InvokeFunction` only. Nothing public, no Function URL action.
  */
-export function sessionPipelinePermissions(i: { accountId: string; functionName: string; ruleArn: string; briefRuleArn: string; analysisRuleArn?:string; analysisReconcileRuleArn?:string; semanticRuleArn?:string; analysisJobRuleArn?:string; bufferedSearchFeedRuleArn?: string; bufferedErasureDeleteRuleArn?: string; roleArn: string }) {
+export function sessionPipelinePermissions(i: { accountId: string; functionName: string; ruleArn: string; briefRuleArn: string; analysisRuleArn?:string; analysisReconcileRuleArn?:string; semanticRuleArn?:string; analysisJobRuleArn?:string; bufferedSearchFeedRuleArn?: string; bufferedErasureDeleteRuleArn?: string; overlapAlertsRuleArn?: string; roleArn: string }) {
   return [
     {
       id: "session-reconcile-permission",
@@ -813,6 +864,7 @@ export function sessionPipelinePermissions(i: { accountId: string; functionName:
     ...(i.analysisJobRuleArn?[{id:"session-analysis-job-permission",props:{action:"lambda:InvokeFunction",functionName:i.functionName,principal:"events.amazonaws.com",sourceArn:i.analysisJobRuleArn,sourceAccount:i.accountId}}]:[]),
     ...(i.bufferedSearchFeedRuleArn ? [{ id: "session-buffered-search-feed-permission", props: { action: "lambda:InvokeFunction", functionName: i.functionName, principal: "events.amazonaws.com", sourceArn: i.bufferedSearchFeedRuleArn, sourceAccount: i.accountId } }] : []),
     ...(i.bufferedErasureDeleteRuleArn ? [{ id: "session-buffered-erasure-delete-permission", props: { action: "lambda:InvokeFunction", functionName: i.functionName, principal: "events.amazonaws.com", sourceArn: i.bufferedErasureDeleteRuleArn, sourceAccount: i.accountId } }] : []),
+    ...(i.overlapAlertsRuleArn ? [{ id: "session-overlap-alerts-permission", props: { action: "lambda:InvokeFunction", functionName: i.functionName, principal: "events.amazonaws.com", sourceArn: i.overlapAlertsRuleArn, sourceAccount: i.accountId } }] : []),
   ] as const;
 }
 
@@ -846,6 +898,11 @@ export function semanticCopyScheduleProps(i:{names:SessionPipelineNames;function
 }
 
 /** One analysis-job tick a minute (lane F1); DISABLED unless `analysisJobs.enabled`. */
+/** Enabled only with the overlapAlerts setting; the function itself also does nothing without OVERLAP_ALERTS_WORKSPACES. */
+export function overlapAlertsScheduleProps(i: { names: SessionPipelineNames; functionArn: string; p: SessionPipelineInputs; tags: Record<string, string> }) {
+  return { name: i.names.overlapAlertsRule, description: "96bulls pull-request overlap alerts (GitHub poll)", scheduleExpression: "rate(1 minute)", state: i.p.overlapAlerts ? ("ENABLED" as const) : ("DISABLED" as const), targets: [{ Id: "session-pipeline", Arn: i.functionArn, Input: JSON.stringify({ overlapAlerts: true }) }], tags: i.tags };
+}
+
 export function analysisJobScheduleProps(i:{names:SessionPipelineNames;functionArn:string;p:SessionPipelineInputs;tags:Record<string,string>}){
  return {name:i.names.analysisJobRule,description:"96bulls session analysis jobs (relayhistory engine port)",scheduleExpression:"rate(1 minute)",state:i.p.analysisJobs?.enabled?("ENABLED" as const):("DISABLED" as const),targets:[{Id:"session-pipeline",Arn:i.functionArn,Input:JSON.stringify({sessionAnalysis:true})}],tags:i.tags};
 }
@@ -938,6 +995,7 @@ export const sessionPipelineWiring = (
     const semanticRule = declaresSchedule(i.p, "semanticCopy") ? yield* AWS.EventBridge.Rule("session-semantic-copy-schedule", semanticCopyScheduleProps(scheduleArgs) as never) : undefined;
     const analysisJobRule = declaresSchedule(i.p, "analysisJob") ? yield* AWS.EventBridge.Rule("session-analysis-job-schedule", analysisJobScheduleProps(scheduleArgs) as never) : undefined;
     const bufferedSearchFeedRule = declaresSchedule(i.p, "bufferedSearchFeed") ? yield* AWS.EventBridge.Rule("session-buffered-search-feed-schedule", bufferedSearchFeedScheduleProps(scheduleArgs) as never) : undefined;
+    const overlapAlertsRule = declaresSchedule(i.p, "overlapAlerts") ? yield* AWS.EventBridge.Rule("session-overlap-alerts-schedule", overlapAlertsScheduleProps(scheduleArgs) as never) : undefined;
     const bufferedErasureDeleteRule = declaresSchedule(i.p, "bufferedErasureDelete") ? yield* AWS.EventBridge.Rule("session-buffered-erasure-delete-schedule", bufferedErasureDeleteScheduleProps(scheduleArgs) as never) : undefined;
     for (const { id, props } of sessionPipelinePermissions({
       accountId: i.accountId,
@@ -950,6 +1008,7 @@ export const sessionPipelineWiring = (
       ...(analysisJobRule !== undefined ? { analysisJobRuleArn: ruleArn(analysisJobRule) } : {}),
       ...(bufferedSearchFeedRule !== undefined ? { bufferedSearchFeedRuleArn: ruleArn(bufferedSearchFeedRule) } : {}),
       ...(bufferedErasureDeleteRule !== undefined ? { bufferedErasureDeleteRuleArn: ruleArn(bufferedErasureDeleteRule) } : {}),
+      ...(overlapAlertsRule !== undefined ? { overlapAlertsRuleArn: ruleArn(overlapAlertsRule) } : {}),
       roleArn,
     }))
       yield* AWS.Lambda.Permission(id, props as never);
@@ -1001,3 +1060,57 @@ export const sessionPipelineWiring = (
       notification: bucketNotificationConfiguration(names.queueArn, i.uploadQueueArn),
     };
   });
+
+export interface OverlapAlertsSetting {
+  workspaces: string[];
+  pollWorkspace: string;
+  repos: string[];
+  recipient: string;
+  relaycastApi: string;
+  /** GitHub through cloud's Nango connection (preferred: the existing app), or a directly held app. Exactly one. */
+  nangoConnectionId?: string;
+  nangoProviderConfigKey?: string;
+  githubAppId?: string;
+  githubInstallationId?: string;
+  model?: string;
+}
+
+const OVERLAP_KEYS = ["workspaces", "pollWorkspace", "repos", "recipient", "relaycastApi", "nangoConnectionId", "nangoProviderConfigKey", "githubAppId", "githubInstallationId", "model"];
+export function overlapAlertsSetting(v: unknown, refuse: (m: string) => never): OverlapAlertsSetting {
+  const at = "transcriptStore.sessionPipeline.overlapAlerts";
+  if (!v || typeof v !== "object" || Array.isArray(v)) refuse(`${at} must be an object`);
+  const o = v as Record<string, unknown>;
+  for (const k of Object.keys(o)) if (!OVERLAP_KEYS.includes(k)) refuse(`${at}.${k} is not a known setting`);
+  const ids = (x: unknown) => Array.isArray(x) && x.length > 0 && x.every((s) => typeof s === "string" && /^[\w-]{1,128}$/u.test(s));
+  if (!ids(o.workspaces)) refuse(`${at}.workspaces must be a non-empty list of workspace ids`);
+  if (typeof o.pollWorkspace !== "string" || !(o.workspaces as string[]).includes(o.pollWorkspace)) refuse(`${at}.pollWorkspace must be one of workspaces`);
+  if (!Array.isArray(o.repos) || !o.repos.length || !o.repos.every((r) => typeof r === "string" && /^[\w.-]+\/[\w.-]+$/u.test(r))) refuse(`${at}.repos must be a non-empty list of owner/name`);
+  if ((o.repos as string[]).length > 12) refuse(`${at}.repos takes at most 12 repositories (each gets an equal slice of the minute poll's budget)`);
+  if (typeof o.recipient !== "string" || !/^[\w.-]{1,128}$/u.test(o.recipient)) refuse(`${at}.recipient must be an Agent Relay name`);
+  if (typeof o.relaycastApi !== "string" || !/^https:\/\/[^\s/]+(\/\S*)?$/u.test(o.relaycastApi)) refuse(`${at}.relaycastApi must be an https URL`);
+  if (o.nangoConnectionId !== undefined) {
+    if (o.githubAppId !== undefined || o.githubInstallationId !== undefined) refuse(`${at} takes nangoConnectionId or githubAppId/githubInstallationId, not both`);
+    if (typeof o.nangoConnectionId !== "string" || !/^[\w.:@-]{1,200}$/u.test(o.nangoConnectionId)) refuse(`${at}.nangoConnectionId must be a Nango connection id`);
+    if (o.nangoProviderConfigKey !== undefined && (typeof o.nangoProviderConfigKey !== "string" || !/^[\w.-]{1,100}$/u.test(o.nangoProviderConfigKey))) refuse(`${at}.nangoProviderConfigKey must be an integration key`);
+  } else {
+    if (o.nangoProviderConfigKey !== undefined) refuse(`${at}.nangoProviderConfigKey needs nangoConnectionId`);
+    for (const k of ["githubAppId", "githubInstallationId"] as const) if (typeof o[k] !== "string" || !/^\d{1,20}$/u.test(o[k] as string)) refuse(`${at}.${k} must be a numeric string`);
+  }
+  if (o.model !== undefined && (typeof o.model !== "string" || !/^[\w.-]{1,64}$/u.test(o.model))) refuse(`${at}.model must be a model id`);
+  return o as unknown as OverlapAlertsSetting;
+}
+
+export function overlapAlertsEnv(o: OverlapAlertsSetting | undefined): Record<string, string> {
+  if (!o) return {};
+  return {
+    OVERLAP_ALERTS_WORKSPACES: o.workspaces.join(","),
+    OVERLAP_ALERTS_POLL_WORKSPACE: o.pollWorkspace,
+    OVERLAP_ALERTS_REPOS: o.repos.join(","),
+    OVERLAP_ALERTS_RECIPIENT: o.recipient,
+    OVERLAP_ALERTS_RELAYCAST_API: o.relaycastApi,
+    ...(o.nangoConnectionId !== undefined
+      ? { OVERLAP_ALERTS_NANGO_CONNECTION_ID: o.nangoConnectionId, ...(o.nangoProviderConfigKey ? { OVERLAP_ALERTS_NANGO_PROVIDER_CONFIG_KEY: o.nangoProviderConfigKey } : {}) }
+      : { OVERLAP_ALERTS_GITHUB_APP_ID: o.githubAppId!, OVERLAP_ALERTS_GITHUB_INSTALLATION_ID: o.githubInstallationId! }),
+    ...(o.model ? { OVERLAP_ALERTS_MODEL: o.model } : {}),
+  };
+}

@@ -171,6 +171,7 @@ import {
   pipelineBucketStatements,
   pipelineKeyStatement,
   pipelineAnalysisKeyStatement,
+  pipelineOverlapAlertsKeyStatement,
   ANALYSIS_RESULT_OBJECT_GLOB,
   sessionPipelineFunction,
   sessionPipelineWiring,
@@ -2256,7 +2257,7 @@ export function trailLogBucketPolicy(i: { bucketArn: string; trailArn: string; a
  * The eraser and every other operator role have no use of it: deleting needs no key,
  * and nobody reads transcripts with the console.
  */
-export function transcriptKeyPolicy(i: { accountId: string; region: string; bucketName: string; writerArn: string; srvWriterArn: string; readerArn: string; pipelineRoleArn?: string; bufferedGcRoleArn?: string; crossAccountWorkerRoleArn?: string; rearmSweeperRoleArn?: string; sessionAnalysisRunnerRoleArn?: string; backlogOps?: { stage: string; roles: BacklogOpsRoles }; analysisResults?: boolean; readApiRoleArn?: string; uploadInbox?: { uploadRoleArn?: string; consumerRoleArn: string; presignIssuerArn?: string; inboxBridgeArn?: string } }) {
+export function transcriptKeyPolicy(i: { accountId: string; region: string; bucketName: string; writerArn: string; srvWriterArn: string; readerArn: string; pipelineRoleArn?: string; bufferedGcRoleArn?: string; crossAccountWorkerRoleArn?: string; rearmSweeperRoleArn?: string; sessionAnalysisRunnerRoleArn?: string; backlogOps?: { stage: string; roles: BacklogOpsRoles }; analysisResults?: boolean; overlapAlerts?: boolean; readApiRoleArn?: string; uploadInbox?: { uploadRoleArn?: string; consumerRoleArn: string; presignIssuerArn?: string; inboxBridgeArn?: string } }) {
   if (i.bufferedGcRoleArn !== undefined) assertBufferedGcRoleArn(i.bufferedGcRoleArn, i.accountId);
   if (i.sessionAnalysisRunnerRoleArn !== undefined) assertSessionAnalysisRunnerRoleArn(i.sessionAnalysisRunnerRoleArn);
   const via = {
@@ -2279,6 +2280,7 @@ export function transcriptKeyPolicy(i: { accountId: string; region: string; buck
       { Sid: "ReaderDecryptsViaS3", Effect: "Allow" as const, Principal: { AWS: i.readerArn }, Action: ["kms:Decrypt"], Resource: "*", Condition: via },
       ...(i.pipelineRoleArn ? [pipelineKeyStatement({ accountId: i.accountId, region: i.region, bucketName: i.bucketName, roleArn: i.pipelineRoleArn })] : []),
       ...(i.pipelineRoleArn && i.analysisResults ? [pipelineAnalysisKeyStatement({ accountId: i.accountId, region: i.region, bucketName: i.bucketName, roleArn: i.pipelineRoleArn })] : []),
+      ...(i.pipelineRoleArn && i.overlapAlerts ? [pipelineOverlapAlertsKeyStatement({ accountId: i.accountId, region: i.region, bucketName: i.bucketName, roleArn: i.pipelineRoleArn })] : []),
       ...(i.readApiRoleArn ? [readApiAnalysisKeyStatement({ accountId: i.accountId, region: i.region, bucketName: i.bucketName, roleArn: i.readApiRoleArn, glob: ANALYSIS_RESULT_OBJECT_GLOB })] : []),
       ...(i.bufferedGcRoleArn ? bufferedGcKeyStatements({ accountId: i.accountId, region: i.region, bucketName: i.bucketName, roleArn: i.bufferedGcRoleArn }) : []),
       ...uploadKey,
@@ -2614,6 +2616,7 @@ export const transcriptStoreStage = (i: TranscriptStageInputs) =>
         ...(i.transcriptStore.backlogOpsRoles !== undefined ? { backlogOps: { stage: i.stage, roles: i.transcriptStore.backlogOpsRoles } } : {}),
         ...(pipelineRoleArn ? { pipelineRoleArn } : {}),
         ...(pipeline?.analysisJobs?.enabled ? { analysisResults: true } : {}),
+        ...(pipeline?.overlapAlerts ? { overlapAlerts: true } : {}),
         ...(readApiRoleArn ? { readApiRoleArn } : {}),
         ...(uploadInboxRoles ? { uploadInbox: uploadInboxRoles } : {}),
       }) as never,
@@ -2652,7 +2655,7 @@ export const transcriptStoreStage = (i: TranscriptStageInputs) =>
       objectOwnership: "BucketOwnerEnforced",
       policy: [
         ...transcriptBucketPolicy({ bucketArn: n.bucketArn, keyArn: key.keyArn as unknown as string, eraserArn, accountId: i.accountId, bufferedGcRoleArn: i.transcriptStore.bufferedGcRoleArn, ...(i.transcriptStore.crossAccountWorkerRoleArn !== undefined ? { crossAccountWorkerRoleArn: i.transcriptStore.crossAccountWorkerRoleArn } : {}), ...(i.transcriptStore.rearmSweeperRoleArn !== undefined ? { rearmSweeperRoleArn: i.transcriptStore.rearmSweeperRoleArn } : {}), ...(i.transcriptStore.sessionAnalysisRunnerRoleArn !== undefined ? { sessionAnalysisRunnerRoleArn: i.transcriptStore.sessionAnalysisRunnerRoleArn } : {}), ...(pipelineRoleArn && pipeline?.analysisJobs?.enabled ? { analysisDeleterArn: pipelineRoleArn } : {}), ...(uploadInboxRoles ? { uploadInbox: uploadInboxRoles } : {}) }),
-        ...(pipelineRoleArn ? pipelineBucketStatements({ bucketArn: n.bucketArn, roleArn: pipelineRoleArn, analysisResults: pipeline?.analysisJobs?.enabled === true }) : []),
+        ...(pipelineRoleArn ? pipelineBucketStatements({ bucketArn: n.bucketArn, roleArn: pipelineRoleArn, analysisResults: pipeline?.analysisJobs?.enabled === true, ...(pipeline?.overlapAlerts ? { overlapAlerts: true } : {}) }) : []),
         ...(readApiRoleArn ? [readApiAnalysisBucketStatement({ bucketArn: n.bucketArn, roleArn: readApiRoleArn, glob: ANALYSIS_RESULT_OBJECT_GLOB })] : []),
         ...(uploadInboxRoles ? uploadAdmissionBucketStatements({ bucketArn: n.bucketArn, consumerRoleArn: uploadInboxRoles.consumerRoleArn, promotionObjects: srvWriterObjects(n.bucketArn, i.transcriptStore.inboxAuthorityKeyRoot), ledgerLogCommit: i.transcriptStore.uploadAdmission?.ledgerLogCommit === "on" }) : []),
         // Last, as live: the rearm sweeper's five statements (unset, the policy is byte-identical).
