@@ -131,7 +131,7 @@ export class FakeAzureBlob {
     const expected = await azureSharedKeyAuthorization(this.account, this.accountKey, method, url, headers,
       init?.body ? (init.body as Uint8Array).length : 0);
     if (signedWith !== expected) return new Response("<Error><Code>AuthenticationFailed</Code></Error>", { status: 403 });
-    const base = `/fxacct/${this.container}`;
+    const base = `/${this.account}/${this.container}`;
     if (!url.pathname.startsWith(base)) return new Response(null, { status: 404 });
     const key = decodeURIComponent(url.pathname.slice(base.length + 1));
     const q = url.searchParams;
