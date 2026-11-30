@@ -1,0 +1,335 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { ObjectStoreError, objectKey, readAll, type ObjectStore } from "../../shared/vendor.ts";
+import { deliverPrepared } from "../deliver.ts";
+import { prepareDelivery } from "../vendor/delivery/prepare.ts";
+import { s3Ledger, s3LedgerKeys, validBatch } from "../ledger-s3.ts";
+import { discoveryDigest, discoveryPrefix, validDiscoveryIntent, type DiscoveryIntent } from "../committed-discovery.ts";
+import { ledgerRoutedStore, isLedgerKey, ledgerListScope } from "../ledger-store.ts";
+import { TENANT, batch, record, scratchStore } from "./support.ts";
+import type { CommitInput } from "../ledger.ts";
+
+const ROOT = "96bulls";
+const keys = s3LedgerKeys(ROOT, TENANT);
+const canonical = { provider: "fs" as const, bucket: "canonical-store", keyRoot: ROOT };
+const cleanups: (() => void)[] = [];
+afterEach(() => cleanups.splice(0).forEach((f) => f()));
+function fresh() { const s = scratchStore(); cleanups.push(s.done); return s.store; }
+async function json(store: ObjectStore, key: string) { return JSON.parse(new TextDecoder().decode(await readAll((await store.getObject(objectKey(key))).body))); }
+async function all(store: ObjectStore, prefix: string) {
+  const out: string[] = []; let cursor: string | undefined;
+  do { const p = await store.list(objectKey(prefix), cursor); out.push(...p.items.map((i) => String(i.key))); cursor = p.nextCursor; } while (cursor);
+  return out;
+}
+function wrap(base: ObjectStore, put: ObjectStore["put"]): ObjectStore {
+  return { backend: base.backend, head: (k) => base.head(k), get: (k, r) => base.get(k, r), getObject: (k, r) => base.getObject(k, r),
+    list: (p, c) => base.list(p, c), presignGet: (k, t) => base.presignGet(k, t), delete: (k) => base.delete(k), put };
+}
+async function fixture() {
+  return prepareDelivery(TENANT, await batch([record({ record_id: "r1" }), record({ record_id: "r2", session_id: "sess-2" })]));
+}
+const ledgerOn = (store: ObjectStore, nowMs = () => 120_000) => s3Ledger(store, ROOT, { committedDiscovery: { canonical }, nowMs, sleep: async () => {} });
+const deps = (store: ObjectStore, ledger = ledgerOn(store)) => ({ ledger, acceptanceMode: "canonical" as const, target: { store, keyRoot: ROOT } });
+
+describe("opt-in committed discovery through the real inline writer and fs CAS store", () => {
+  test("default has no capability, candidate, or extra batch bytes", async () => {
+    const store = fresh(), p = await fixture(), ledger = s3Ledger(store, ROOT);
+    expect(Object.hasOwn(ledger, "committedDiscovery")).toBe(false);
+    await deliverPrepared(deps(store, ledger), TENANT, p);
+    expect(await all(store, discoveryPrefix(ROOT))).toEqual([]);
+    expect(Object.hasOwn(await json(store, keys.batch(p.originId, p.batchId)), "discovery")).toBe(false);
+  });
+
+  test("activation cannot guess the original write set of a legacy pending attempt", async () => {
+    const store = fresh(), p = await fixture(), old = s3Ledger(store, ROOT);
+    const capture = { ...old, commit: async () => { throw new Error("legacy crash"); } };
+    await expect(deliverPrepared(deps(store, capture), TENANT, p)).rejects.toThrow();
+    await expect(deliverPrepared(deps(store), TENANT, p)).rejects.toMatchObject({ cause_code: "ledger_discovery_legacy_pending" });
+    expect(await all(store, discoveryPrefix(ROOT))).toEqual([]);
+    expect((await deliverPrepared(deps(store, old), TENANT, p)).outcome).toBe("accepted");
+  });
+
+  test("canonical configuration is validated and copied at construction", async () => {
+    const store = fresh(), p = await fixture();
+    expect(() => s3Ledger(store, ROOT, { committedDiscovery: { canonical: { ...canonical, bucket: "" } } })).toThrow();
+    const options = { committedDiscovery: { canonical: { ...canonical } } };
+    const ledger = s3Ledger(store, ROOT, options);
+    options.committedDiscovery.canonical.bucket = "changed-after-construction";
+    await deliverPrepared(deps(store, ledger), TENANT, p);
+    expect((await json(store, keys.batch(p.originId, p.batchId))).discovery.candidate.canonical).toEqual(canonical);
+  });
+
+  test("ACK binds every exact server writer ref, creation stays unknown, and committed replay is stable", async () => {
+    const store = fresh(), p = await fixture(), d = deps(store);
+    expect((await deliverPrepared(d, TENANT, p)).outcome).toBe("accepted");
+    const doc = await json(store, keys.batch(p.originId, p.batchId));
+    expect(validBatch(doc)).toBe(true);
+    const intent: DiscoveryIntent = doc.discovery;
+    expect(validDiscoveryIntent(intent)).toBe(true);
+    expect(await all(store, discoveryPrefix(ROOT))).toEqual([intent.key]);
+    expect(intent.key).toContain("/t=197001010002/");
+    expect(await json(store, intent.key)).toEqual(intent.candidate);
+    expect(intent.candidate).toMatchObject({ tenant: TENANT, claimToken: doc.claimToken, canonical, discoveredAtMs: 120_000, creation: { kind: "unknown" } });
+    expect(intent.candidate.manifests).toHaveLength(2);
+    for (const ref of intent.candidate.manifests) {
+      expect((await store.head(objectKey(ref.key)))?.version).toEqual(ref.version);
+      expect((await json(store, ref.key)).revision).toBe(ref.revision);
+    }
+    expect((await deliverPrepared(d, TENANT, p)).outcome).toBe("replay");
+    expect(await all(store, discoveryPrefix(ROOT))).toEqual([intent.key]);
+  });
+
+  for (const failure of ["intent", "index", "locator", "final"] as const) test(`crash at ${failure} survives retry without replay_fast or duplicate chunks`, async () => {
+    const base = fresh(), p = await fixture(); let armed = true;
+    const store = wrap(base, async (k, b, o) => {
+      const key = String(k), text = new TextDecoder().decode(b);
+      const hit = failure === "intent" ? key.includes("/ledger/batches/") && text.includes('"discovery":') && text.includes('"state":"pending"')
+        : failure === "index" ? key.includes("/ledger/revisions/")
+        : failure === "locator" ? key.startsWith(`${discoveryPrefix(ROOT)}/`)
+        : key.includes("/ledger/batches/") && text.includes('"state":"committed"');
+      if (armed && hit) { armed = false; throw new ObjectStoreError("transient", "fs", "synthetic crash"); }
+      return base.put(k, b, o);
+    });
+    const d = deps(store);
+    await expect(deliverPrepared(d, TENANT, p)).rejects.toThrow();
+    const before = await json(base, keys.batch(p.originId, p.batchId));
+    expect(before.state).toBe("pending");
+    if (failure === "intent") expect(await all(base, keys.revisionsRoot)).toEqual([]);
+    const oldHints = await all(base, discoveryPrefix(ROOT));
+    const resumed = await deliverPrepared(deps(store, ledgerOn(store, () => 180_000)), TENANT, p);
+    expect(resumed.outcome).toBe("accepted");
+    expect(resumed.stats.manifests_written).toBe(0);
+    const after = await json(base, keys.batch(p.originId, p.batchId));
+    expect(after.claimToken).not.toBe(before.claimToken);
+    expect(after.discovery.candidate.manifests).toHaveLength(2);
+    expect(after.discovery.candidate.discoveredAtMs).toBe(180_000);
+    for (const ref of after.discovery.candidate.manifests) expect((await json(base, ref.key)).raw.chunks).toHaveLength(1);
+    for (const oldKey of oldHints) expect((await json(base, oldKey)).claimToken).not.toBe(after.claimToken);
+    expect((await deliverPrepared(d, TENANT, p)).outcome).toBe("replay");
+  });
+
+  test("a second crash after the recovery claim rotates its token cannot lose discovery", async () => {
+    const base = fresh(), p = await fixture(); let fail = true;
+    const store = wrap(base, async (k, b, o) => {
+      if (fail && String(k).includes("/ledger/batches/") && new TextDecoder().decode(b).includes('"state":"committed"')) {
+        fail = false; throw new ObjectStoreError("transient", "fs", "first crash");
+      }
+      return base.put(k, b, o);
+    });
+    const ledger = ledgerOn(store), d = deps(store, ledger);
+    await expect(deliverPrepared(d, TENANT, p)).rejects.toThrow();
+    const once = await json(base, keys.batch(p.originId, p.batchId));
+    const second = { ...ledger, commit: async () => { throw new Error("second crash before intent"); } };
+    await expect(deliverPrepared(deps(store, second), TENANT, p)).rejects.toThrow();
+    const twice = await json(base, keys.batch(p.originId, p.batchId));
+    expect(twice.claimToken).not.toBe(once.claimToken);
+    expect(twice.discovery).toBeUndefined();
+    expect(twice.discoveryStale).toEqual([]);
+    expect((await deliverPrepared(d, TENANT, p)).outcome).toBe("accepted");
+    const final = await json(base, keys.batch(p.originId, p.batchId));
+    expect(final.state).toBe("committed");
+    expect(final.discovery.candidate.claimToken).toBe(final.claimToken);
+  });
+
+  test("recovery preserves pre-existing stale exclusions instead of rewriting older records", async () => {
+    const base = fresh(); let armed = false;
+    const store = wrap(base, async (k, b, o) => {
+      if (armed && String(k).includes("/ledger/batches/") && new TextDecoder().decode(b).includes('"state":"committed"')) {
+        armed = false; throw new ObjectStoreError("transient", "fs", "crash");
+      }
+      return base.put(k, b, o);
+    });
+    const d = deps(store);
+    const previous = await prepareDelivery(TENANT, await batch([record({ record_id: "r1" })], { batch_id: "earlier" }));
+    await deliverPrepared(d, TENANT, previous);
+    const p = await fixture(); armed = true;
+    await expect(deliverPrepared(d, TENANT, p)).rejects.toThrow();
+    const before = await json(base, keys.batch(p.originId, p.batchId));
+    expect(before.discoveryStale).toEqual([0]);
+    const result = await deliverPrepared(d, TENANT, p);
+    expect(result.stats.stale).toBe(1);
+    expect(result.stats.manifests_written).toBe(0);
+    const after = await json(base, keys.batch(p.originId, p.batchId));
+    expect(after.discovery.candidate.manifests).toHaveLength(1);
+    expect(after.discovery.candidate.excludedRecordOrdinals).toEqual([0]);
+    expect(after.discovery.candidate.manifests[0].key).toContain("/s=sess-2/");
+  });
+
+  test("changed privacy generation cannot rebind a prior attempt's deduped bytes", async () => {
+    const base = fresh(), p = await fixture(); let fail = true;
+    const store = wrap(base, async (k, b, o) => {
+      if (fail && String(k).includes("/ledger/batches/") && new TextDecoder().decode(b).includes('"state":"committed"')) {
+        fail = false; throw new ObjectStoreError("transient", "fs", "crash");
+      }
+      return base.put(k, b, o);
+    });
+    const ledger = ledgerOn(store), d = deps(store, ledger);
+    await expect(deliverPrepared(d, TENANT, p)).rejects.toThrow();
+    const before = await json(base, keys.batch(p.originId, p.batchId));
+    await ledger.setSessionUploads({ tenant: TENANT, originId: p.originId, sessions: [["claude", "sess-1"]], enabled: false });
+    await ledger.setSessionUploads({ tenant: TENANT, originId: p.originId, sessions: [["claude", "sess-1"]], enabled: true });
+    await expect(deliverPrepared(d, TENANT, p)).rejects.toMatchObject({ cause_code: "ledger_discovery_recovery_fenced" });
+    expect((await json(base, keys.batch(p.originId, p.batchId))).claimToken).toBe(before.claimToken);
+    expect(await all(base, discoveryPrefix(ROOT))).toHaveLength(1);
+  });
+
+  test("a lost locator PUT answer can be retried by the exact commit without rotating authority", async () => {
+    const base = fresh(), p = await fixture(); let fail = true; let captured: CommitInput | undefined;
+    const store = wrap(base, async (k, b, o) => {
+      const ack = await base.put(k, b, o);
+      if (fail && String(k).startsWith(`${discoveryPrefix(ROOT)}/`)) { fail = false; throw new ObjectStoreError("transient", "fs", "lost locator ACK"); }
+      return ack;
+    });
+    const inner = ledgerOn(store), ledger = { ...inner, commit: async (i: CommitInput) => { captured = i; return inner.commit(i); } };
+    await expect(deliverPrepared(deps(store, ledger), TENANT, p)).rejects.toThrow();
+    const pending = await json(base, keys.batch(p.originId, p.batchId));
+    expect(await all(base, discoveryPrefix(ROOT))).toEqual([pending.discovery.key]);
+    await inner.commit(captured!);
+    const final = await json(base, keys.batch(p.originId, p.batchId));
+    expect(final.state).toBe("committed");
+    expect(final.claimToken).toBe(pending.claimToken);
+    expect(final.discovery).toEqual(pending.discovery);
+    expect(await all(base, discoveryPrefix(ROOT))).toEqual([pending.discovery.key]);
+  });
+
+  test("a delayed direct commit retry may populate an already listed old minute", async () => {
+    const base = fresh(), p = await fixture(); let fail = true, clock = 120_000; let captured: CommitInput | undefined;
+    const store = wrap(base, async (k, b, o) => {
+      if (fail && String(k).startsWith(`${discoveryPrefix(ROOT)}/`)) { fail = false; throw new ObjectStoreError("transient", "fs", "crash"); }
+      return base.put(k, b, o);
+    });
+    const inner = ledgerOn(store, () => clock);
+    const ledger = { ...inner, commit: async (i: CommitInput) => { captured = i; return inner.commit(i); } };
+    await expect(deliverPrepared(deps(store, ledger), TENANT, p)).rejects.toThrow();
+    expect(await all(base, discoveryPrefix(ROOT))).toEqual([]); // a scanner could have passed this minute
+    clock = 600_000;
+    await inner.commit(captured!);
+    const hints = await all(base, discoveryPrefix(ROOT));
+    expect(hints).toHaveLength(1);
+    expect(hints[0]).toContain("/t=197001010002/"); // NOT a sealed partition; later readers must revisit
+    expect((await json(base, hints[0]!)).discoveredAtMs).toBe(120_000);
+  });
+
+  for (const changed of [false, true]) test(`final CAS fallback requires the exact intent (changed=${changed})`, async () => {
+    const base = fresh(), p = await fixture(); let armed = true;
+    const store = wrap(base, async (k, b, o) => {
+      if (armed && String(k).includes("/ledger/batches/") && new TextDecoder().decode(b).includes('"state":"committed"')) {
+        armed = false;
+        const doc = JSON.parse(new TextDecoder().decode(b));
+        if (changed) {
+          doc.discovery.candidate.canonical.bucket = "other-canonical-store";
+          doc.discovery.digest = discoveryDigest(doc.discovery.candidate);
+          doc.discovery.key = doc.discovery.key.replace(/[^/]+\.json$/, `${doc.discovery.digest}.json`);
+        }
+        await base.put(k, new TextEncoder().encode(JSON.stringify(doc)), o);
+        throw new ObjectStoreError("precondition_failed", "fs", "synthetic competing completion");
+      }
+      return base.put(k, b, o);
+    });
+    if (changed) await expect(deliverPrepared(deps(store), TENANT, p)).rejects.toMatchObject({ cause_code: "ledger_attempt_superseded" });
+    else expect((await deliverPrepared(deps(store), TENANT, p)).outcome).toBe("accepted");
+  });
+
+  test("lost final ACK replays the committed attempt, not another locator", async () => {
+    const base = fresh(), p = await fixture(); let fail = true;
+    const store = wrap(base, async (k, b, o) => {
+      const ack = await base.put(k, b, o);
+      if (fail && String(k).includes("/ledger/batches/") && new TextDecoder().decode(b).includes('"state":"committed"')) {
+        fail = false; throw new ObjectStoreError("transient", "fs", "lost ACK");
+      }
+      return ack;
+    });
+    const d = deps(store);
+    await expect(deliverPrepared(d, TENANT, p)).rejects.toThrow();
+    expect((await deliverPrepared(d, TENANT, p)).outcome).toBe("replay");
+    expect(await all(base, discoveryPrefix(ROOT))).toHaveLength(1);
+  });
+
+  test("all-deleted recovery cannot promote an old attempt's hint; rollback refuses pending intent", async () => {
+    const base = fresh(), p = await fixture(); let fail = true;
+    const store = wrap(base, async (k, b, o) => {
+      if (fail && String(k).includes("/ledger/batches/") && new TextDecoder().decode(b).includes('"state":"committed"')) {
+        fail = false; throw new ObjectStoreError("transient", "fs", "crash");
+      }
+      return base.put(k, b, o);
+    });
+    const ledger = ledgerOn(store), d = deps(store, ledger);
+    await expect(deliverPrepared(d, TENANT, p)).rejects.toThrow();
+    await expect(deliverPrepared(deps(store, s3Ledger(store, ROOT)), TENANT, p)).rejects.toThrow();
+    await ledger.setSessionUploads({ tenant: TENANT, originId: p.originId, sessions: [["claude", "sess-1"], ["claude", "sess-2"]], enabled: false });
+    expect((await deliverPrepared(d, TENANT, p)).outcome).toBe("replay_fast");
+    const final = await json(base, keys.batch(p.originId, p.batchId));
+    expect(final.claimToken).toBeNull();
+    expect(final.discovery).toBeUndefined();
+    for (const k of await all(base, discoveryPrefix(ROOT))) expect((await json(base, k)).claimToken).not.toBe(final.claimToken);
+  });
+
+  test("a commit fenced after writing emits no candidate for the now-deleted bytes", async () => {
+    const store = fresh(), p = await fixture(), inner = ledgerOn(store);
+    const ledger = { ...inner, commit: async (i: CommitInput) => {
+      await inner.setSessionUploads({ tenant: TENANT, originId: p.originId, sessions: [["claude", "sess-1"], ["claude", "sess-2"]], enabled: false });
+      return inner.commit(i);
+    } };
+    const result = await deliverPrepared(deps(store, ledger), TENANT, p);
+    expect(result.stats.rearmed).toBe(2);
+    expect(await all(store, discoveryPrefix(ROOT))).toEqual([]);
+    expect((await json(store, keys.batch(p.originId, p.batchId))).discovery).toBeUndefined();
+  });
+
+  test("a superseded old attempt cannot publish its captured writer references", async () => {
+    const store = fresh(), p = await fixture(), inner = ledgerOn(store); let old: CommitInput | undefined;
+    const capture = { ...inner, commit: async (i: CommitInput) => { old = i; throw new Error("crash"); } };
+    await expect(deliverPrepared(deps(store, capture), TENANT, p)).rejects.toThrow();
+    await deliverPrepared(deps(store, inner), TENANT, p);
+    const before = await all(store, discoveryPrefix(ROOT));
+    await expect(inner.commit(old!)).rejects.toMatchObject({ code: "ledger_attempt_superseded" });
+    expect(await all(store, discoveryPrefix(ROOT))).toEqual(before);
+  });
+
+  test("candidate decoding refuses mutated bindings, unknown creation claims and malformed versions", async () => {
+    const store = fresh(), p = await fixture(); await deliverPrepared(deps(store), TENANT, p);
+    const doc = await json(store, keys.batch(p.originId, p.batchId));
+    const intent: DiscoveryIntent = doc.discovery;
+    for (const patch of [{ creation: { kind: "authenticated", createdAtMs: 1 } }, { canonical: { ...canonical, provider: "http" } },
+      { discoveredAtMs: -1 }, { manifests: [] }, { excludedRecordOrdinals: [-1] }]) {
+      const candidate = { ...intent.candidate, ...patch } as typeof intent.candidate;
+      expect(validDiscoveryIntent({ ...intent, candidate, digest: discoveryDigest(candidate) })).toBe(false);
+    }
+    for (const field of ["claimToken", "originId", "fenceVersion", "resets", "epochs", "discoveryStale"]) {
+      const changed = structuredClone(doc);
+      changed[field] = field === "epochs" ? {} : field === "discoveryStale" ? [0] : typeof changed[field] === "number" ? changed[field] + 1 : "different";
+      expect(validBatch(changed)).toBe(false);
+    }
+  });
+
+  test("untrusted references and omitted enabled refs refuse before revision merge or locator", async () => {
+    const store = fresh(), p = await fixture(), inner = ledgerOn(store);
+    let captured: CommitInput | undefined;
+    const capture = { ...inner, commit: async (input: CommitInput) => { captured = input; throw new Error("capture"); } };
+    await expect(deliverPrepared(deps(store, capture), TENANT, p)).rejects.toThrow();
+    expect(captured?.discoveryManifests).toHaveLength(2);
+    const good = captured!;
+    const first = good.discoveryManifests![0]!;
+    for (const refs of [undefined, [], [{ ...first, key: first.key.replace(`/${TENANT.orgId}/`, "/foreign-org/") }, good.discoveryManifests![1]!],
+      [{ ...first, version: {} }, good.discoveryManifests![1]!], [{ ...first, revision: 0 }, good.discoveryManifests![1]!], Array(65).fill(first)]) {
+      await expect(inner.commit({ ...good, discoveryManifests: refs })).rejects.toMatchObject({ code: "ledger_discovery_input_refused" });
+    }
+    await expect(inner.commit({ ...good, records: [], discoveryManifests: undefined })).rejects.toMatchObject({ code: "ledger_discovery_input_refused" });
+    expect(await all(store, keys.revisionsRoot)).toEqual([]);
+    expect(await all(store, discoveryPrefix(ROOT))).toEqual([]);
+    await inner.commit(good);
+  });
+
+  test("discovery uses the ledger store while canonical refs identify a separately configured store", async () => {
+    const main = fresh(), ledger = fresh(), routed = ledgerRoutedStore(main, ledger, ROOT), p = await fixture();
+    await deliverPrepared(deps(routed), TENANT, p);
+    const doc = await json(ledger, keys.batch(p.originId, p.batchId));
+    expect(isLedgerKey(ROOT, doc.discovery.key)).toBe(true);
+    expect(ledgerListScope(ROOT, discoveryPrefix(ROOT))).toBe("ledger");
+    expect(await all(main, discoveryPrefix(ROOT))).toEqual([]);
+    expect(await all(ledger, discoveryPrefix(ROOT))).toEqual([doc.discovery.key]);
+    for (const r of doc.discovery.candidate.manifests) {
+      expect(await main.head(objectKey(r.key))).toBeDefined();
+      expect(await ledger.head(objectKey(r.key))).toBeUndefined();
+    }
+  });
+});

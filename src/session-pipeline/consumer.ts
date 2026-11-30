@@ -30,6 +30,8 @@ export interface BatchResponse {
 
 export interface ConsumerDeps {
   pointer: PointerDeps;
+  /** Default off. Bounded repair retains incomplete scopes durably via requeue. */
+  retainIncomplete?: boolean;
   /** Absent while the search index is switched off: only pointers are written. */
   search?: SearchIndexDeps;
   /** Explicitly absent by default; independent Node artifact publication stage. */
@@ -84,7 +86,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
     }
   }
 
-  const scopes = new Map<string, { scope: SessionScope; messageIds: string[]; manifestKey: string }>();
+  const scopes = new Map<string, { scope: SessionScope; messageIds: string[]; manifestKey: string; manifestKeys: string[] }>();
   for (const { event, messageIds } of byKey.values()) {
     const started = Date.now();
     if (deps.bufferedFeed && isBufferedStageKey(event.key)) {
@@ -136,8 +138,8 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
       });
       const id = scopeId(outcome.scope);
       const held = scopes.get(id);
-      if (held) held.messageIds.push(...messageIds);
-      else scopes.set(id, { scope: outcome.scope, messageIds: [...messageIds], manifestKey: outcome.manifestKey });
+      if (held) { held.messageIds.push(...messageIds); held.manifestKeys.push(outcome.manifestKey); }
+      else scopes.set(id, { scope: outcome.scope, messageIds: [...messageIds], manifestKey: outcome.manifestKey, manifestKeys: [outcome.manifestKey] });
     } catch (error) {
       log.error("pointer index failed", { stage: "session-indexed", ...errorFields(error), duration_ms: Date.now() - started });
       for (const id of messageIds) failed.add(id);
@@ -174,7 +176,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
     }catch(error){log.warn("large scope job state unavailable",{stage:"large-read",...ids,...errorFields(error)})}
   }
   if (deps.search) {
-    for (const { scope, messageIds, manifestKey } of scopes.values()) {
+    for (const { scope, messageIds, manifestKey, manifestKeys } of scopes.values()) {
       if (delegated.has(scopeId(scope)) || messageIds.every((id) => failed.has(id))) continue;
       const started = Date.now();
       const phase = searchIndexPhaseMetrics();
@@ -214,13 +216,18 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
             stage: "search-index",
             reason: LEGACY_PROVENANCE_INVALID,
           });
-        if (result.partial)
+        if (result.partial) {
+          if (deps.retainIncomplete) {
+            if (!deps.requeue) throw new Error("partial scope and no durable requeue");
+            for (const key of new Set(manifestKeys)) await deps.requeue(key);
+          }
           log.warn("search index partial", {
             stage: "search-index", org_id: scope.orgId, session_id: scope.sessionId, manifests: result.manifests,
             // scope_too_large, then the streaming budget that stopped it, if one did.
             reason: result.reasons.join(",") || "scope_too_large",
             ...(result.stream ? { stream: result.stream } : {}),
           });
+        }
         log.info("search index reconciled", {
           stage: "search-index",
           org_id: scope.orgId,
