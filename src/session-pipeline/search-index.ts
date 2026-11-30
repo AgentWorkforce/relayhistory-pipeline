@@ -115,12 +115,28 @@ export interface SkipCurrentProofKey {
 
 /**
  * Queue-only physical evidence for skip-current. The proof is evaluated under the search scope and canonical
- * locks, beside the logical already-current decision. `record` is observational: it is called with the physical
- * eligibility even when skipCurrent is off, while the pass still reconciles normally.
+ * locks, beside the logical already-current decision. `record` is observational: with complete physical evidence
+ * it receives the actual locked logical verdict even when skipCurrent is off; incomplete evidence is identified
+ * separately and never given a `wouldSkip` value. The flag-off pass still reconciles normally.
  */
 export interface SkipCurrentProof {
   keys: readonly SkipCurrentProofKey[];
-  record(eligible: boolean): void;
+  /**
+   * Called while both search locks are held. A physical-incomplete observation deliberately has no
+   * `wouldSkip`: it was not eligible for the logical proof and must not be counted as a locked false.
+   */
+  record(observation: SkipCurrentProofObservation): void;
+}
+
+export type SkipCurrentObservationMiss = SkipCurrentMiss | "physical_incomplete" | "observation_unsupported";
+
+/** Queue-event skip evidence captured at the actual locked decision point. */
+export interface SkipCurrentProofObservation {
+  physicalEligible: boolean;
+  /** Present only when the physical observation was complete and the logical proof was actually read. */
+  wouldSkip?: boolean;
+  /** Physical incompleteness, unsupported facts state, or the logical proof's first failed condition. */
+  miss?: SkipCurrentObservationMiss;
 }
 
 export interface SearchIndexDeps {
@@ -760,15 +776,45 @@ export async function skipCurrentPhysicallyEligible(
   });
 }
 
-/** Evaluate and report the queue proof while the caller's search locks are held. */
+/** Evaluate the physical queue proof while the caller's search locks are held. */
 async function lockedSkipCurrentEligibility(
   rows: readonly { manifest_key: string; manifest_etag?: string | null }[],
   proof: SkipCurrentProof | undefined,
 ): Promise<boolean | undefined> {
   if (!proof) return undefined;
-  const eligible = await skipCurrentPhysicallyEligible(rows, proof.keys);
-  proof.record(eligible);
-  return eligible;
+  return skipCurrentPhysicallyEligible(rows, proof.keys);
+}
+
+function recordPhysicalIncomplete(proof: SkipCurrentProof | undefined, physicallyEligible: boolean | undefined): void {
+  if (proof && physicallyEligible === false)
+    proof.record({ physicalEligible: false, miss: "physical_incomplete" });
+}
+
+/** Read and report the actual logical would-skip verdict, after a complete physical proof, under both locks. */
+async function lockedSkipCurrentObservation(
+  tx: SqlExecutor,
+  scope: SessionScope,
+  snapshot: { canonicalId: string },
+  liveKeys: number,
+  proof: SkipCurrentProof | undefined,
+  physicallyEligible: boolean | undefined,
+  factsCh?: ClickHouseClient,
+  unsupported = false,
+): Promise<SkipCurrentProofObservation | undefined> {
+  if (!proof || physicallyEligible !== true) return undefined;
+  if (unsupported) {
+    const observation = { physicalEligible: true, miss: "observation_unsupported" } as const;
+    proof.record(observation);
+    return observation;
+  }
+  const logical = await skipCurrentProbe(tx, scope, snapshot, liveKeys, factsCh);
+  const observation: SkipCurrentProofObservation = {
+    physicalEligible: true,
+    wouldSkip: logical.current,
+    ...(logical.miss ? { miss: logical.miss } : {}),
+  };
+  proof.record(observation);
+  return observation;
 }
 
 /** Flag-on capture: lock and snapshot with SQL only; every object/index read happens after commit. */
@@ -788,7 +834,14 @@ async function captureSearchPreRead(scope: SessionScope, deps: SearchIndexDeps, 
           WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id`,
           [scope.orgId, scope.workspaceId, scope.harness, snapshot.canonicalId]);
     const physicallyEligible = await lockedSkipCurrentEligibility(siblings, deps.skipCurrentProof);
-    if (deps.skipCurrent && physicallyEligible !== false && (await alreadyCurrent(tx, scope, snapshot, snapshot.keys.length)))
+    recordPhysicalIncomplete(deps.skipCurrentProof, physicallyEligible);
+    const skipObservation = await lockedSkipCurrentObservation(
+      tx, scope, snapshot, snapshot.keys.length, deps.skipCurrentProof, physicallyEligible,
+    );
+    const wouldSkip = deps.skipCurrentProof
+      ? skipObservation?.wouldSkip === true
+      : deps.skipCurrent === true && await alreadyCurrent(tx, scope, snapshot, snapshot.keys.length);
+    if (deps.skipCurrent && wouldSkip)
       return { manifests: snapshot.keys.length, rows: 0, inserted: 0, deleted: 0, complete: true, skipped: true, reasons: [ALREADY_CURRENT] };
     const siblingKeys = siblings.map((r) => r.manifest_key);
     if (!siblingKeys.length) return undefined;
@@ -899,9 +952,11 @@ async function indexSearchScopeBase(scope: SessionScope, deps: SearchIndexDeps, 
       : await tx.query<{manifest_key:string;manifest_etag?:null}>(`SELECT manifest_key FROM sessions.session_index
           WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id`,[scope.orgId,scope.workspaceId,scope.harness,pointerSnapshot.canonicalId]);
     const siblingKeys=siblings.map(r=>r.manifest_key);
-    // Queue-event proof and flag-off observation reuse the sibling listing the pass already needs. It is physically
-    // adjacent to the logical skip decision under both locks, with no extra flag-off statement or failure surface.
+    // Queue-event physical proof reuses the sibling listing the pass already needs. A complete observation reads
+    // one logical verdict below, physically adjacent to the real skip decision under both locks; incomplete
+    // observations are recorded separately and do not issue that logical read.
     const physicallyEligible = await lockedSkipCurrentEligibility(siblings, deps.skipCurrentProof);
+    recordPhysicalIncomplete(deps.skipCurrentProof, physicallyEligible);
     const stampName = acceptanceArmed ? acceptanceStampName(scope) : "";
     if (prepared && !sourceStampEqual(await currentSourceStamp(tx, scope, pointerSnapshot), prepared.stamp)) return SEARCH_SCOPE_CHANGED;
     if(!keys.length&&siblingKeys.length){
@@ -952,7 +1007,14 @@ async function indexSearchScopeBase(scope: SessionScope, deps: SearchIndexDeps, 
     }
     // SEARCH_INDEX_SKIP_CURRENT_ENABLED: under both locks, after every branch that must run (canonical
     // mismatch, alias still live, erase), before any object read or index query.
-    if (deps.skipCurrent && physicallyEligible !== false && (await alreadyCurrent(tx, scope, pointerSnapshot, keys.length, deps.outputFacts ? deps.ch : undefined)))
+    const skipObservation = await lockedSkipCurrentObservation(
+      tx, scope, pointerSnapshot, keys.length, deps.skipCurrentProof, physicallyEligible,
+      deps.outputFacts ? deps.ch : undefined, deps.outputFactsStore !== undefined,
+    );
+    const wouldSkip = deps.skipCurrentProof
+      ? skipObservation?.wouldSkip === true
+      : deps.skipCurrent === true && await alreadyCurrent(tx, scope, pointerSnapshot, keys.length, deps.outputFacts ? deps.ch : undefined);
+    if (deps.skipCurrent && wouldSkip)
       return { manifests: keys.length, rows: 0, inserted: 0, deleted: 0, complete: true, skipped: true, reasons: [ALREADY_CURRENT] };
     // SEARCH_INDEX_SKIP_OVER_BOUND_ENABLED=true: the same refusal as the read below would give, without a
     // manifest read or any write (overBoundBeforeRead).
@@ -1784,6 +1846,59 @@ export async function alreadyCurrent(
   if (rows[0]?.current !== true) return false;
   if (!factsCh) return true;
   return outputFactsComplete(factsCh, { orgId: scope.orgId, workspaceId: scope.workspaceId, harness: scope.harness, sessionId: snapshot.canonicalId });
+}
+
+/** Why the locked skip-current logical proof is false: its first failed condition, in proof order. */
+export type SkipCurrentMiss =
+  | "no_directory"
+  | "directory_deleted"
+  | "projection_version"
+  | "sources_changed"
+  | "not_ready"
+  | "facts_incomplete";
+
+export interface SkipCurrentProbe {
+  current: boolean;
+  miss?: SkipCurrentMiss;
+}
+
+/**
+ * `alreadyCurrent` with a closed miss reason. It reads the same directory row and conditions while the caller
+ * holds the scope and canonical locks. Queue telemetry uses this answer as the actual would-skip verdict; an
+ * incomplete physical observation never calls it and is reported separately.
+ */
+export async function skipCurrentProbe(
+  tx: SqlExecutor,
+  scope: SessionScope,
+  snapshot: { canonicalId: string },
+  liveKeys: number,
+  factsCh?: ClickHouseClient,
+): Promise<SkipCurrentProbe> {
+  if (liveKeys === 0) return { current: false, miss: "sources_changed" };
+  const { rows } = await tx.query<{ deleted: boolean; ready: boolean; version: number | string; sources_equal: boolean | null }>(
+    `SELECT d.deleted_at IS NOT NULL AS deleted, d.event_projection_ready AS ready, d.event_projection_version AS version,
+            d.event_projection_sources=(
+              SELECT jsonb_object_agg(p.manifest_key,p.revision::text) FROM sessions.session_index p
+               WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3
+                 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL) AS sources_equal
+       FROM sessions.session_directory d
+      WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id IN ($4,$5)
+      ORDER BY (d.session_id=$4) DESC LIMIT 1`,
+    [scope.orgId, scope.workspaceId, scope.harness, snapshot.canonicalId, scope.sessionId],
+  );
+  const directory = rows[0];
+  if (!directory) return { current: false, miss: "no_directory" };
+  if (directory.deleted) return { current: false, miss: "directory_deleted" };
+  if (Number(directory.version) !== 1) return { current: false, miss: "projection_version" };
+  if (directory.sources_equal !== true) return { current: false, miss: "sources_changed" };
+  if (directory.ready !== true) return { current: false, miss: "not_ready" };
+  if (factsCh && !(await outputFactsComplete(factsCh, {
+    orgId: scope.orgId,
+    workspaceId: scope.workspaceId,
+    harness: scope.harness,
+    sessionId: snapshot.canonicalId,
+  }))) return { current: false, miss: "facts_incomplete" };
+  return { current: true };
 }
 
 /**

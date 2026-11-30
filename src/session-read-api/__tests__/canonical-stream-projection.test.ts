@@ -9,6 +9,7 @@ import type { ManifestV1 } from "../../../packages/object-store/src/index.ts";
 import { deliveryMachine } from "../../../packages/pipeline/src/lib/pipeline/relayhistory-projection.ts";
 import { legacyMachineId } from "../../shared/legacy-export-machine.ts";
 import { MAX_CHUNK_BYTES, readCanonicalScope, streamManifestRecords, type ScopeRead } from "../canonical-projection.ts";
+import { READ_CAPPED_BUFFER_COPY_FACTOR } from "../bounded-prefetch.ts";
 import {
   STREAM_DEADLINE,
   STREAM_READ_BYTES_BUDGET,
@@ -447,6 +448,43 @@ test("a body declared over the per-chunk byte cap is refused before any prefetch
   const rows = streamManifestRecords(oversized, store, prefixFor(SCOPE.orgId), decompress, 1 << 24, undefined, 8);
   await expect(rows.next()).rejects.toMatchObject({ code: "chunk_too_large" });
   expect(fetches).toBe(0);
+});
+
+test("a deadline at the first ordered consume drains the peak-8 prefetch and stays within the copy-aware byte ceiling", async () => {
+  const f = await fixture(generate(31), 1200);
+  const a = await admitted(f);
+  let active = 0;
+  let peak = 0;
+  const store: StreamDeps["store"] = {
+    ...f.streamDeps.store,
+    async getObject(...args) {
+      active++;
+      peak = Math.max(peak, active);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return await f.streamDeps.store.getObject(...args);
+      } finally {
+        active--;
+      }
+    },
+  };
+  let checks = 0;
+  const streamed = await streamCanonicalScope(SCOPE, a, {
+    ...f.streamDeps,
+    store,
+    fetchConcurrency: 8,
+    // Eight start checks pass (0..7); the first ordered consume sees 8 and stops before decompression.
+    deadline: { at: 8, now: () => checks++ },
+  }, UNLIMITED, VERSION, 0);
+  expect(streamed).toMatchObject({
+    complete: false,
+    partial: true,
+    reasons: ["scope_too_large", STREAM_DEADLINE],
+    meter: { passes: 1, chunks: 8, bytes: 0, events: 0 },
+  });
+  expect(peak).toBe(8);
+  expect(active).toBe(0);
+  expect(8 * MAX_CHUNK_BYTES * READ_CAPPED_BUFFER_COPY_FACTOR).toBe(256 * 1024 * 1024);
 });
 
 /** A decompressor that rewrites a marker once `after` chunks were read: the source changed between passes. */

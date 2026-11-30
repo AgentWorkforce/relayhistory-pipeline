@@ -1,7 +1,7 @@
 /**
  * SEARCH_INDEX_STAGED_RECONCILE_ENABLED off must leave the staged-reconcile behavior disabled.
  * The independent skip-current queue proof is evaluated in both skip-current flag states, so this
- * golden intentionally includes its ETag sibling projection and eligibility telemetry. Since the
+ * golden intentionally includes its ETag sibling projection, logical verdict query and eligibility telemetry. Since the
  * default flip (slice 4) off is "false", or unset with
  * SEARCH_INDEX_STREAMING_ENABLED=false; each run's `staged` comes from searchIndexStagedStartup over
  * that env, as serve() builds it. The consumer's event path (processBatch) runs the

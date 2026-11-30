@@ -8,7 +8,7 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { computeContentSha256, objectKey, readAll, type ManifestV1 } from "../../shared/vendor.ts";
-import { indexSearchScope, skipCurrentPhysicallyEligible } from "../search-index.ts";
+import { alreadyCurrent, indexSearchScope, skipCurrentPhysicallyEligible, skipCurrentProbe } from "../search-index.ts";
 import { processBatch } from "../consumer.ts";
 import { SCOPE, exportStreamScope, generate, type ExportedScope } from "../../session-read-api/__tests__/stream-fixture.ts";
 import { closeReplayTemplate, warmReplayTemplate } from "./replay-fixture.ts";
@@ -126,10 +126,38 @@ describe("skip-current physical currency on the standard queue (same-key, same-r
     const sql = r.sql.slice(from).map((call) => String(call.sql));
     const locks = sql.flatMap((text, index) => text.includes("pg_try_advisory_xact_lock") ? [index] : []);
     const physical = sql.findIndex((text) => text.includes("SELECT manifest_key,manifest_etag FROM sessions.session_index"));
-    const logical = sql.findIndex((text) => text.includes("event_projection_ready") && text.includes("SELECT EXISTS"));
+    const logical = sql.findIndex((text) => text.includes("event_projection_ready") && text.includes("AS sources_equal"));
     expect(locks.length).toBeGreaterThanOrEqual(2);
     expect(physical).toBeGreaterThan(locks.at(-1)!);
     expect(logical).toBeGreaterThan(physical);
+  }, 120_000);
+
+  test("the locked would-skip probe equals the direct skip predicate across current and miss states", async () => {
+    const r = await hostedRig(x, cleanup);
+    expect((await r.tick({})).batchItemFailures).toEqual([]);
+    const answers = () => r.transact(async (tx) => ({
+      current: await alreadyCurrent(tx, SCOPE, { canonicalId: x.canonicalId }, x.keys.length),
+      probe: await skipCurrentProbe(tx, SCOPE, { canonicalId: x.canonicalId }, x.keys.length),
+    }));
+    expect(await answers()).toEqual({ current: true, probe: { current: true } });
+
+    await r.db.pg.query(
+      "UPDATE sessions.session_directory SET event_projection_ready=false WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4",
+      [SCOPE.orgId, SCOPE.workspaceId, SCOPE.harness, x.canonicalId],
+    );
+    expect(await answers()).toEqual({ current: false, probe: { current: false, miss: "not_ready" } });
+
+    await r.db.pg.query(
+      "UPDATE sessions.session_directory SET event_projection_ready=false,event_projection_sources='{}'::jsonb WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4",
+      [SCOPE.orgId, SCOPE.workspaceId, SCOPE.harness, x.canonicalId],
+    );
+    expect(await answers()).toEqual({ current: false, probe: { current: false, miss: "sources_changed" } });
+
+    await r.db.pg.query(
+      "UPDATE sessions.session_directory SET event_projection_version=0 WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4",
+      [SCOPE.orgId, SCOPE.workspaceId, SCOPE.harness, x.canonicalId],
+    );
+    expect(await answers()).toEqual({ current: false, probe: { current: false, miss: "projection_version" } });
   }, 120_000);
 });
 

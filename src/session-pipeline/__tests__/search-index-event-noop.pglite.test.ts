@@ -73,7 +73,10 @@ describe("queue-event physical eligibility", () => {
     expect(r.reads.count).toBeGreaterThan(rawReads);
     expect(r.fake.dump()).toEqual(before);
     expect(pass.lines.filter((line) => line.message === "search index reconciled")).toEqual([
-      expect.objectContaining({ queue_origin: "requeue", skip_current_eligible: true, inserted: 0, deleted: 0, ok: true }),
+      expect.objectContaining({
+        queue_origin: "requeue", skip_current_eligible: true, would_skip: true,
+        inserted: 0, deleted: 0, ok: true,
+      }),
     ]);
   }, 120_000);
 
@@ -99,6 +102,7 @@ describe("queue-event physical eligibility", () => {
       expect(line).toMatchObject({
         queue_origin: record === requeue ? "requeue" : "s3",
         skip_current_eligible: true,
+        would_skip: true,
         inserted: 0,
         deleted: 0,
         ok: true,
@@ -152,8 +156,43 @@ describe("queue-event physical eligibility", () => {
     ));
     expect(pass.result.batchItemFailures).toEqual([]);
     expect(r.fake.calls.length).toBeGreaterThan(0);
-    expect(pass.lines.find((line) => line.message === "search index reconciled"))
-      .toMatchObject({ skip_current_eligible: false });
+    const line = pass.lines.find((item) => item.message === "search index reconciled");
+    expect(line).toMatchObject({ skip_current_eligible: false, skip_miss: "physical_incomplete" });
+    expect(line).not.toHaveProperty("would_skip");
+  }, 120_000);
+
+  test("flag OFF: an actual locked would-skip verdict is tied to the index rows the pass repairs", async () => {
+    const r = await hostedRig(x, cleanup);
+    expect((await r.tick({})).batchItemFailures).toEqual([]);
+    expect(r.fake.rows.length).toBeGreaterThan(1);
+    r.fake.rows.splice(0, 1); // Directory/pointers remain current, but one physical index row is missing.
+    const requeues = r.messages.map((message, index) => ({ ...message, body: requeueBody(x.keys[index]!) }));
+    const pass = await captureLogs(() => processBatch(requeues, r.consumer({ skipCurrent: false })));
+    expect(pass.result.batchItemFailures).toEqual([]);
+    const reconciled = pass.lines.find((line) => line.message === "search index reconciled");
+    expect(reconciled).toMatchObject({
+      skip_current_eligible: true, would_skip: true, inserted: 1, deleted: 0, ok: true,
+    });
+    expect(pass.lines.find((line) => line.message === "search index skip would have missed changes")).toMatchObject({
+      reason: "skip_probe_divergence", would_skip: true, inserted: 1, deleted: 0,
+    });
+  }, 120_000);
+
+  test("flag OFF: a locked logical miss stays false while a changed index outcome is repaired", async () => {
+    const r = await hostedRig(x, cleanup);
+    expect((await r.tick({})).batchItemFailures).toEqual([]);
+    r.fake.rows.splice(0, 1);
+    await r.db.pg.query(
+      "UPDATE sessions.session_directory SET event_projection_ready=false WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4",
+      [SCOPE.orgId, SCOPE.workspaceId, SCOPE.harness, x.canonicalId],
+    );
+    const requeues = r.messages.map((message, index) => ({ ...message, body: requeueBody(x.keys[index]!) }));
+    const pass = await captureLogs(() => processBatch(requeues, r.consumer({ skipCurrent: false })));
+    expect(pass.result.batchItemFailures).toEqual([]);
+    expect(pass.lines.find((line) => line.message === "search index reconciled")).toMatchObject({
+      skip_current_eligible: true, would_skip: false, skip_miss: "not_ready", inserted: 1, deleted: 0, ok: true,
+    });
+    expect(pass.lines.some((line) => line.message === "search index skip would have missed changes")).toBe(false);
   }, 120_000);
 
   test("an operator erasure fence stays tombstoned: it is ineligible, never skipped, and the erase reconcile runs", async () => {
@@ -177,8 +216,9 @@ describe("queue-event physical eligibility", () => {
       "SELECT deleted_at IS NOT NULL AS deleted FROM sessions.session_index WHERE manifest_key=$1", [key],
     )).rows).toEqual([{ deleted: true }]);
     expect(pass.lines.find((line) => line.message === "search index reconciled")).toMatchObject({
-      reason: "erased", skip_current_eligible: false, ok: true,
+      reason: "erased", skip_current_eligible: false, skip_miss: "physical_incomplete", ok: true,
     });
+    expect(pass.lines.find((line) => line.message === "search index reconciled")).not.toHaveProperty("would_skip");
     expect(pass.lines.some((line) => line.message === "search index skipped")).toBe(false);
     expect(r.fake.dump()).toEqual([]);
   }, 120_000);

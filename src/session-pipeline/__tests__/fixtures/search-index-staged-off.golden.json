@@ -34,6 +34,16 @@
    ]
   },
   {
+   "sql": "SELECT d.deleted_at IS NOT NULL AS deleted, d.event_projection_ready AS ready, d.event_projection_version AS version, d.event_projection_sources=( SELECT jsonb_object_agg(p.manifest_key,p.revision::text) FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL) AS sources_equal FROM sessions.session_directory d WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id IN ($4,$5) ORDER BY (d.session_id=$4) DESC LIMIT 1",
+   "params": [
+    "org_stream",
+    "ws_stream",
+    "claude",
+    "stream:parity",
+    "stream_parity"
+   ]
+  },
+  {
    "sql": "UPDATE sessions.session_directory d SET event_projection_ready=false WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND (d.session_id=$4 OR d.session_id IN ( SELECT coalesce(p.canonical_session_id,p.session_id) FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND p.session_id=$4))",
    "params": [
     "org_stream",
@@ -81,7 +91,9 @@
     "deleted": 0,
     "ok": false,
     "reason": "relayhistory_event_identity",
-    "skip_current_eligible": true
+    "skip_current_eligible": true,
+    "would_skip": false,
+    "skip_miss": "projection_version"
    }
   },
   {
@@ -118,6 +130,16 @@
    ]
   },
   {
+   "sql": "SELECT d.deleted_at IS NOT NULL AS deleted, d.event_projection_ready AS ready, d.event_projection_version AS version, d.event_projection_sources=( SELECT jsonb_object_agg(p.manifest_key,p.revision::text) FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL) AS sources_equal FROM sessions.session_directory d WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id IN ($4,$5) ORDER BY (d.session_id=$4) DESC LIMIT 1",
+   "params": [
+    "org_stream",
+    "ws_stream",
+    "claude",
+    "stream:parity",
+    "stream_parity"
+   ]
+  },
+  {
    "sql": "UPDATE sessions.session_directory d SET event_projection_ready=false WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND (d.session_id=$4 OR d.session_id IN ( SELECT coalesce(p.canonical_session_id,p.session_id) FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND p.session_id=$4))",
    "params": [
     "org_stream",
@@ -165,7 +187,9 @@
     "deleted": 0,
     "ok": false,
     "reason": "relayhistory_event_identity",
-    "skip_current_eligible": true
+    "skip_current_eligible": true,
+    "would_skip": false,
+    "skip_miss": "projection_version"
    }
   }
  ],
@@ -201,6 +225,16 @@
     "ws_stream",
     "claude",
     "stream:parity"
+   ]
+  },
+  {
+   "sql": "SELECT d.deleted_at IS NOT NULL AS deleted, d.event_projection_ready AS ready, d.event_projection_version AS version, d.event_projection_sources=( SELECT jsonb_object_agg(p.manifest_key,p.revision::text) FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL) AS sources_equal FROM sessions.session_directory d WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id IN ($4,$5) ORDER BY (d.session_id=$4) DESC LIMIT 1",
+   "params": [
+    "org_stream",
+    "ws_stream",
+    "claude",
+    "stream:parity",
+    "stream_parity"
    ]
   },
   {
@@ -1191,7 +1225,9 @@
     "inserted": 30,
     "deleted": 0,
     "ok": true,
-    "skip_current_eligible": true
+    "skip_current_eligible": true,
+    "would_skip": false,
+    "skip_miss": "projection_version"
    }
   },
   {
@@ -1225,6 +1261,16 @@
     "ws_stream",
     "claude",
     "stream:parity"
+   ]
+  },
+  {
+   "sql": "SELECT d.deleted_at IS NOT NULL AS deleted, d.event_projection_ready AS ready, d.event_projection_version AS version, d.event_projection_sources=( SELECT jsonb_object_agg(p.manifest_key,p.revision::text) FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL) AS sources_equal FROM sessions.session_directory d WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id IN ($4,$5) ORDER BY (d.session_id=$4) DESC LIMIT 1",
+   "params": [
+    "org_stream",
+    "ws_stream",
+    "claude",
+    "stream:parity",
+    "stream_parity"
    ]
   },
   {
@@ -2055,7 +2101,27 @@
     "deleted": 0,
     "ok": false,
     "reason": "search_index_truncated",
-    "skip_current_eligible": true
+    "skip_current_eligible": true,
+    "would_skip": true
+   }
+  },
+  {
+   "log": {
+    "level": "warn",
+    "service": "96bulls",
+    "deployment": "selfhost",
+    "deployment_id": "local",
+    "message": "search index skip would have missed changes",
+    "stage": "search-index",
+    "org_id": "org_stream",
+    "workspace_id": "ws_stream",
+    "harness": "claude",
+    "session_id": "stream_parity",
+    "reason": "skip_probe_divergence",
+    "inserted": 27,
+    "deleted": 0,
+    "skip_current_eligible": true,
+    "would_skip": true
    }
   }
  ],
@@ -2094,6 +2160,16 @@
    ]
   },
   {
+   "sql": "SELECT d.deleted_at IS NOT NULL AS deleted, d.event_projection_ready AS ready, d.event_projection_version AS version, d.event_projection_sources=( SELECT jsonb_object_agg(p.manifest_key,p.revision::text) FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL) AS sources_equal FROM sessions.session_directory d WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id IN ($4,$5) ORDER BY (d.session_id=$4) DESC LIMIT 1",
+   "params": [
+    "org_stream",
+    "ws_stream",
+    "claude",
+    "stream:parity",
+    "stream_parity"
+   ]
+  },
+  {
    "sql": "SELECT 1 AS stream_keepalive",
    "params": []
   },
@@ -2145,7 +2221,9 @@
     "deleted": 0,
     "ok": false,
     "reason": "relayhistory_event_identity",
-    "skip_current_eligible": true
+    "skip_current_eligible": true,
+    "would_skip": false,
+    "skip_miss": "projection_version"
    }
   },
   {
@@ -2182,6 +2260,16 @@
    ]
   },
   {
+   "sql": "SELECT d.deleted_at IS NOT NULL AS deleted, d.event_projection_ready AS ready, d.event_projection_version AS version, d.event_projection_sources=( SELECT jsonb_object_agg(p.manifest_key,p.revision::text) FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL) AS sources_equal FROM sessions.session_directory d WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id IN ($4,$5) ORDER BY (d.session_id=$4) DESC LIMIT 1",
+   "params": [
+    "org_stream",
+    "ws_stream",
+    "claude",
+    "stream:parity",
+    "stream_parity"
+   ]
+  },
+  {
    "sql": "SELECT 1 AS stream_keepalive",
    "params": []
   },
@@ -2233,7 +2321,9 @@
     "deleted": 0,
     "ok": false,
     "reason": "relayhistory_event_identity",
-    "skip_current_eligible": true
+    "skip_current_eligible": true,
+    "would_skip": false,
+    "skip_miss": "projection_version"
    }
   }
  ],
@@ -2269,6 +2359,16 @@
     "ws_stream",
     "claude",
     "stream:parity"
+   ]
+  },
+  {
+   "sql": "SELECT d.deleted_at IS NOT NULL AS deleted, d.event_projection_ready AS ready, d.event_projection_version AS version, d.event_projection_sources=( SELECT jsonb_object_agg(p.manifest_key,p.revision::text) FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL) AS sources_equal FROM sessions.session_directory d WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id IN ($4,$5) ORDER BY (d.session_id=$4) DESC LIMIT 1",
+   "params": [
+    "org_stream",
+    "ws_stream",
+    "claude",
+    "stream:parity",
+    "stream_parity"
    ]
   },
   {
@@ -2851,7 +2951,9 @@
     "inserted": 15,
     "deleted": 0,
     "ok": true,
-    "skip_current_eligible": true
+    "skip_current_eligible": true,
+    "would_skip": false,
+    "skip_miss": "projection_version"
    }
   },
   {
@@ -2885,6 +2987,16 @@
     "ws_stream",
     "claude",
     "stream:parity"
+   ]
+  },
+  {
+   "sql": "SELECT d.deleted_at IS NOT NULL AS deleted, d.event_projection_ready AS ready, d.event_projection_version AS version, d.event_projection_sources=( SELECT jsonb_object_agg(p.manifest_key,p.revision::text) FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL) AS sources_equal FROM sessions.session_directory d WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id IN ($4,$5) ORDER BY (d.session_id=$4) DESC LIMIT 1",
+   "params": [
+    "org_stream",
+    "ws_stream",
+    "claude",
+    "stream:parity",
+    "stream_parity"
    ]
   },
   {
@@ -3306,7 +3418,27 @@
     "deleted": 0,
     "ok": false,
     "reason": "search_index_truncated",
-    "skip_current_eligible": true
+    "skip_current_eligible": true,
+    "would_skip": true
+   }
+  },
+  {
+   "log": {
+    "level": "warn",
+    "service": "96bulls",
+    "deployment": "selfhost",
+    "deployment_id": "local",
+    "message": "search index skip would have missed changes",
+    "stage": "search-index",
+    "org_id": "org_stream",
+    "workspace_id": "ws_stream",
+    "harness": "claude",
+    "session_id": "stream_parity",
+    "reason": "skip_probe_divergence",
+    "inserted": 12,
+    "deleted": 0,
+    "skip_current_eligible": true,
+    "would_skip": true
    }
   }
  ],
@@ -3345,6 +3477,16 @@
    ]
   },
   {
+   "sql": "SELECT d.deleted_at IS NOT NULL AS deleted, d.event_projection_ready AS ready, d.event_projection_version AS version, d.event_projection_sources=( SELECT jsonb_object_agg(p.manifest_key,p.revision::text) FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL) AS sources_equal FROM sessions.session_directory d WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id IN ($4,$5) ORDER BY (d.session_id=$4) DESC LIMIT 1",
+   "params": [
+    "org_stream",
+    "ws_stream",
+    "claude",
+    "stream:parity",
+    "stream_parity"
+   ]
+  },
+  {
    "sql": "UPDATE sessions.session_directory d SET event_projection_ready=false WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND (d.session_id=$4 OR d.session_id IN ( SELECT coalesce(p.canonical_session_id,p.session_id) FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND p.session_id=$4))",
    "params": [
     "org_stream",
@@ -3386,7 +3528,9 @@
     "session_id": "stream_parity",
     "manifests": 1,
     "reason": "scope_too_large,stream_read_bytes_budget",
-    "skip_current_eligible": true
+    "skip_current_eligible": true,
+    "would_skip": false,
+    "skip_miss": "projection_version"
    }
   },
   {
@@ -3407,7 +3551,9 @@
     "deleted": 0,
     "ok": false,
     "reason": "scope_too_large,stream_read_bytes_budget",
-    "skip_current_eligible": true
+    "skip_current_eligible": true,
+    "would_skip": false,
+    "skip_miss": "projection_version"
    }
   }
  ],
@@ -3446,6 +3592,16 @@
    ]
   },
   {
+   "sql": "SELECT d.deleted_at IS NOT NULL AS deleted, d.event_projection_ready AS ready, d.event_projection_version AS version, d.event_projection_sources=( SELECT jsonb_object_agg(p.manifest_key,p.revision::text) FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL) AS sources_equal FROM sessions.session_directory d WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id IN ($4,$5) ORDER BY (d.session_id=$4) DESC LIMIT 1",
+   "params": [
+    "org_stream",
+    "ws_stream",
+    "claude",
+    "stream:parity",
+    "stream_parity"
+   ]
+  },
+  {
    "sql": "UPDATE sessions.session_directory d SET event_projection_ready=false WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND (d.session_id=$4 OR d.session_id IN ( SELECT coalesce(p.canonical_session_id,p.session_id) FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND p.session_id=$4))",
    "params": [
     "org_stream",
@@ -3487,7 +3643,9 @@
     "session_id": "stream_parity",
     "manifests": 2,
     "reason": "scope_too_large,stream_read_bytes_budget",
-    "skip_current_eligible": true
+    "skip_current_eligible": true,
+    "would_skip": false,
+    "skip_miss": "projection_version"
    }
   },
   {
@@ -3508,7 +3666,9 @@
     "deleted": 0,
     "ok": false,
     "reason": "scope_too_large,stream_read_bytes_budget",
-    "skip_current_eligible": true
+    "skip_current_eligible": true,
+    "would_skip": false,
+    "skip_miss": "projection_version"
    }
   }
  ],
@@ -3547,6 +3707,16 @@
    ]
   },
   {
+   "sql": "SELECT d.deleted_at IS NOT NULL AS deleted, d.event_projection_ready AS ready, d.event_projection_version AS version, d.event_projection_sources=( SELECT jsonb_object_agg(p.manifest_key,p.revision::text) FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL) AS sources_equal FROM sessions.session_directory d WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id IN ($4,$5) ORDER BY (d.session_id=$4) DESC LIMIT 1",
+   "params": [
+    "org_stream",
+    "ws_stream",
+    "claude",
+    "stream:parity",
+    "stream_parity"
+   ]
+  },
+  {
    "sql": "UPDATE sessions.session_directory d SET event_projection_ready=false WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND (d.session_id=$4 OR d.session_id IN ( SELECT coalesce(p.canonical_session_id,p.session_id) FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND p.session_id=$4))",
    "params": [
     "org_stream",
@@ -3588,7 +3758,9 @@
     "session_id": "stream_parity",
     "manifests": 1,
     "reason": "scope_too_large",
-    "skip_current_eligible": true
+    "skip_current_eligible": true,
+    "would_skip": false,
+    "skip_miss": "projection_version"
    }
   },
   {
@@ -3609,7 +3781,9 @@
     "deleted": 0,
     "ok": false,
     "reason": "scope_too_large",
-    "skip_current_eligible": true
+    "skip_current_eligible": true,
+    "would_skip": false,
+    "skip_miss": "projection_version"
    }
   }
  ]

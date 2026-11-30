@@ -14,7 +14,13 @@ import { errorCodeFields, errorFields, log, searchIndexErrorDetail } from "../sh
 import { dbErrorReasonField } from "../shared/db-error-reason.ts";
 import { parseQueueBody, sequencerAfter, type LandedEvent, type QueueOrigin } from "./s3-events.ts";
 import { indexPointer, type PointerDeps, type SessionScope } from "./pointer.ts";
-import { indexSearchScope, searchIndexPhaseMetrics, type SearchIndexDeps, type SkipCurrentProofKey } from "./search-index.ts";
+import {
+  indexSearchScope,
+  searchIndexPhaseMetrics,
+  type SearchIndexDeps,
+  type SkipCurrentProofKey,
+  type SkipCurrentProofObservation,
+} from "./search-index.ts";
 import { LEGACY_PROVENANCE_INVALID } from "../session-read-api/legacy-provenance.ts";
 import { streamDeadlinePassed } from "../session-read-api/canonical-stream-projection.ts";
 import { captureRefusal, classifyReplayFailure, produceCanonicalReplay, type ReplayProducerDeps } from "./replay-publication.ts";
@@ -369,7 +375,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
       if (delegated.has(scopeId(scope)) || messageIds.every((id) => failed.has(id))) continue;
       const started = Date.now();
       const phase = searchIndexPhaseMetrics();
-      let skipCurrentEligible: boolean | undefined;
+      let skipCurrentObservation: SkipCurrentProofObservation | undefined;
       const phaseFields = () => ({
         source_read_ms: phase.sourceReadMs,
         index_scan_ms: phase.indexScanMs,
@@ -377,7 +383,11 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
         write_calls: phase.writeCalls,
         write_batches: phase.writeBatches,
       });
-      const eligibilityFields = () => skipCurrentEligible === undefined ? {} : { skip_current_eligible: skipCurrentEligible };
+      const eligibilityFields = () => skipCurrentObservation === undefined ? {} : {
+        skip_current_eligible: skipCurrentObservation.physicalEligible,
+        would_skip: skipCurrentObservation.wouldSkip,
+        skip_miss: skipCurrentObservation.miss,
+      };
       try {
         // SEARCH_INDEX_STREAMING_CH=1 only (the backport lineage's 6264d119 / 51f876b6): past the invocation's
         // stream deadline no scope of the batch is started (whole read or streamed); the rest are requeued. A
@@ -393,7 +403,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
         const result = await indexSearchScope(scope, {
           ...deps.search,
           metrics: phase,
-          skipCurrentProof: { keys: live, record: (eligible) => { skipCurrentEligible = eligible; } },
+          skipCurrentProof: { keys: live, record: (observation) => { skipCurrentObservation = observation; } },
         });
         if (result.busy) {
           // The running pass may have read S3 before this event's write: run again later.
@@ -452,6 +462,14 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
           duration_ms: Date.now() - started,
           ...lag,
         });
+        // The actual locked queue proof said this pass could skip, but the pass repaired index rows. Keep the
+        // verdict and changed outcome on the reconciled line above, and add a closed warning for alerting.
+        if (skipCurrentObservation?.wouldSkip === true && (result.inserted > 0 || result.deleted > 0))
+          log.warn("search index skip would have missed changes", {
+            stage: "search-index", org_id: scope.orgId, workspace_id: scope.workspaceId, harness: scope.harness,
+            session_id: scope.sessionId, reason: "skip_probe_divergence", inserted: result.inserted, deleted: result.deleted,
+            ...eligibilityFields(),
+          });
       } catch (error) {
         log.error("search index failed", {
           stage: "search-index",

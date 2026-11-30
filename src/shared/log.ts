@@ -122,8 +122,9 @@ export const ALLOWED_LOG_FIELDS = new Set([
   // The session pipeline's queue and upload latency (session-pipeline/consumer.ts; the backport lineage's ecb5d981):
   // non-negative integers only (BOUNDED_COUNT_FIELDS) and one of three words (ENUM_FIELDS).
   "event_age_ms", "s3_event_age_ms", "queue_origin",
-  // Queue-event physical ETag eligibility for skip-current; always boolean, including flag-off observation.
-  "skip_current_eligible",
+  // Queue-event skip-current evidence: the physical ETag eligibility, actual locked logical verdict when the
+  // physical observation was complete, and a closed reason when it was incomplete or logically false.
+  "skip_current_eligible", "would_skip", "skip_miss",
   // How a search pass's acceptance refusal looked (session-pipeline/contender-seats.ts; 9279264f): one of four words.
   "contender_seats",
   // The ingest origin claim fence fallback (src/session-ingest/ledger-sql.ts originScoped): epoch ms until which the
@@ -225,6 +226,10 @@ export const DB_INTERNAL_REASON_VALUES: ReadonlySet<string> = new Set(DB_INTERNA
 export const REGEN_SYSTEM_VALUES: ReadonlySet<string> = new Set(["bob_costas", "brief"]);
 const ENUM_FIELDS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["queue_origin", new Set(["s3", "requeue", "sweep"])],
+  ["skip_miss", new Set([
+    "physical_incomplete", "observation_unsupported", "no_directory", "directory_deleted",
+    "projection_version", "sources_changed", "not_ready", "facts_incomplete",
+  ])],
   // "unknown": a streamed pass's acceptance refusal, which main's streamed reader does not classify.
   ["contender_seats", new Set(["all_unseated", "seated_unseated", "both", "catalog_key", "unknown"])],
   ["store_cause", STORE_CAUSE_VALUES], ["streaming", STREAMING_VALUES],
@@ -243,7 +248,7 @@ export const LOG_TAG_SHAPE = /^[0-9a-f]{8}$/;
 /** `error_frame`: a function name only (db-error-class.ts FRAME_NAME, pinned equal); never a path, line or text. */
 export const FRAME_NAME_SHAPE = /^(?=.{1,64}$)[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*){0,3}$/;
 /** Boolean fields: emitted only when the value is `true` or `false` (else dropped), so they can never carry text or an id. */
-export const BOOLEAN_FIELDS: ReadonlySet<string> = new Set(["same_origin", "skip_current_eligible"]);
+export const BOOLEAN_FIELDS: ReadonlySet<string> = new Set(["same_origin", "skip_current_eligible", "would_skip"]);
 const SHAPED_FIELDS: ReadonlyMap<string, RegExp> = new Map([["client_version", CLIENT_VERSION_SHAPE], ["receipt_tag", LOG_TAG_SHAPE], ["attempt_tag", LOG_TAG_SHAPE], ["error_frame", FRAME_NAME_SHAPE]]);
 
 /**

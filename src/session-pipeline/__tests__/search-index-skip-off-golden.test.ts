@@ -1,7 +1,8 @@
 /**
  * SEARCH_INDEX_SKIP_CURRENT_ENABLED unset must still fully reconcile the hosted consumer path. The queue proof
  * is deliberately evaluated under the search locks in both flag states, so the golden includes its ETag sibling
- * projection and `skip_current_eligible` observation; flag-off must not turn that observation into a skip.
+ * projection, logical verdict query and `skip_current_eligible` / `would_skip` / `skip_miss` observation;
+ * flag-off must not turn that observation into a skip.
  * Each scenario repeats its pass: the repeat is exactly what the enabled flag may skip.
  *
  * Regenerate only when the flag-off queue contract changes on purpose:
