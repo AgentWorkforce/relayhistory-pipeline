@@ -118,7 +118,11 @@ function sessionIndex(deps:IndexDeps,authorized:boolean,managedSearch?:ManagedSe
         machine_id: pointer.machineId ?? ctx.machineId ?? "unknown",
       };
       if (pointer.deleted) {
-        const provider = pointer.provider ?? deps.reader.provider ?? "s3";
+        // Notifications cannot select a different provider's deletion path. Readers
+        // without an explicit provider retain the legacy S3 default.
+        const provider = deps.reader.provider ?? "s3";
+        if (pointer.provider !== undefined && pointer.provider !== provider)
+          throw Object.assign(new Error("96bulls: pointer provider differs from configured reader"), { code: "storage_namespace_invalid" });
         const bucket = pointer.bucket ?? deps.reader.bucket ?? "";
         // A delete has no manifest to hydrate: carry the configured reader's physical
         // namespace into the UPDATE itself, never a stamp supplied by the message.
