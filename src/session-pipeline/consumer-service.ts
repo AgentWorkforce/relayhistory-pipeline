@@ -939,6 +939,23 @@ export async function reconcileTombstonedScopes(
 /** Consecutive failing ticks before the process exits non-zero (visible restart, not silent stall). */
 export const MAX_CONSECUTIVE_TICK_FAILURES = 5;
 
+/**
+ * The reconcile cadence gate. runWorker's outer loop (runWorkerLoop) awaits
+ * each side tick before it idles WORKER_IDLE_MS and turns again, so ticks are
+ * serial by construction; this gate only decides whether a turn reconciles.
+ * It admits a turn once `everyMs` has passed since the previous admitted turn
+ * STARTED (the first turn always runs), so a tick that outlasts the cadence is
+ * followed by the next one on the following turn, never alongside it.
+ */
+export function reconcileCadenceGate(everyMs: number): (nowMs: number) => boolean {
+  let lastRun: number | undefined;
+  return (nowMs) => {
+    if (lastRun !== undefined && nowMs - lastRun < everyMs) return false;
+    lastRun = nowMs;
+    return true;
+  };
+}
+
 /** Consecutive-failure accounting: reset on success, increment on failure. */
 export function nextFailureCount(previous: number, failed: boolean): number {
   return failed ? previous + 1 : 0;
@@ -1271,7 +1288,8 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
     ...(config.searchPreRead ? { preRead: true as const } : {}),
   };
 
-  let lastRun = 0;
+  // The outer loop's actual cadence: runWorker turns every WORKER_IDLE_MS and this gate admits a reconcile once per everySeconds.
+  const reconcileDue = reconcileCadenceGate(config.everySeconds * 1000);
   let consecutiveFailures = 0;
   const analytics = createAnalyticsSink(config.analytics ?? ANALYTICS_OFF, "session-pipeline-consumer", "service", {
     report: (counters) => log.warn("analytics export degraded", analyticsCounterFields(analytics.destination, counters)),
@@ -1287,8 +1305,7 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
       onShutdown: () => analytics.shutdown(),
       tick: async () => {
         const now = Date.now();
-        if (now - lastRun < config.everyMinutes * 60_000) return;
-        lastRun = now;
+        if (!reconcileDue(now)) return;
         const lookbackMs = config.lookbackMinutes * 60_000;
         try {
           const mark = await loadHighWaterMark(db, config.backendId);
