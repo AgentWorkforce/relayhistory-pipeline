@@ -13,6 +13,29 @@ In the session-pipeline function, for the workspaces in `OVERLAP_ALERTS_WORKSPAC
 
 Both share one record store, so a pull request is judged once and warned about once, whichever trigger reaches it first. All overlap work in one invocation runs under a single 60 s deadline (`hook.ts` TICK_BUDGET_MS): every GitHub read, judge call and delivery takes its signal, and every wait is cut off when it fires, even if a dependency ignores it. Neither path can fail an invocation: every outcome is a count (`overlap_<status>`, `overlap_out-of-time`, `overlap_failed`, `overlap_poll_failed`), logged as `overlap alerts tick`.
 
+## On EKS workers (no Lambda)
+
+Where the pipeline runs as EKS workers with no session-pipeline Lambda, the same poll runs as its own service:
+`SERVICE=overlap-alerts` on the services image (`src/session-intel/pr-overlap/service.ts`). It is default off
+(`OVERLAP_ALERTS_ENABLED` exactly `true` runs it) and ticks every `OVERLAP_ALERTS_TICK_MS` (default 60 s).
+
+- **Deployment, one replica, not a CronJob.** The GitHub reader keeps history and file lists in memory between
+  polls; a fresh process each minute would re-read every open pull request's files and exhaust the installation's
+  rate limit. A second replica is safe (the create-only records and leases stop double judging and double sends),
+  only wasteful.
+- **Storage:** `OVERLAP_ALERTS_S3_BUCKET` and `OVERLAP_ALERTS_S3_REGION`, EKS Pod Identity only. Objects go under
+  `overlap-alerts/v1/` at the bucket root (not under the canonical key prefix). The role needs `s3:GetObject` and
+  `s3:PutObject` on `<bucket>/overlap-alerts/v1/*` and, for an SSE-KMS bucket, `kms:GenerateDataKey` and
+  `kms:Decrypt` on the bucket key with the encryption context limited to that prefix. Nothing else.
+- **Secrets** (mounted files preferred): `OVERLAP_ALERTS_OPENAI_API_KEY_FILE`, `OVERLAP_ALERTS_RELAYCAST_TOKEN_FILE`,
+  and `OVERLAP_ALERTS_NANGO_SECRET_KEY_FILE` (or `OVERLAP_ALERTS_GITHUB_APP_KEY_FILE`). The rest of the settings are
+  the table above.
+- **Egress:** `api.github.com`, `api.nango.dev` (Nango source only), `api.openai.com`, the Relaycast API base, and
+  S3 and the Pod Identity endpoint.
+- **Probes:** `/healthz` and `/readyz` on `WORKER_HEALTH_PORT` (default 8081), the session-analysis runner's
+  contract. A refused setting exits 2 with its code; it is not retried unchanged.
+- No database, no migration, no schema dependency.
+
 ## How it decides
 
 1. **Score** (`score.ts`). The new pull request is compared with every one open when it opened: the cosine of their titles, plus that of their descriptions, plus the weighted overlap of their changed files, each weighted by rarity across the repository's last 300 pull requests. A pair where the later one already names the earlier is skipped. At 0.975 or more the best pair is a candidate. A pull request found more than 30 minutes after it opened (`late`) or with an incomplete file list (`partial`) is not scored, and an earlier one with an incomplete file list is never ranked.

@@ -20,6 +20,7 @@ case "${SERVICE:-}" in
   session-ingest)   exec bun run /app/src/session-ingest/selfhost-server.ts ;;
   session-publication) exec bun run /app/src/session-ingest/publication-service.ts --continuous ;;
   session-analysis) exec bun run /app/src/session-analysis/runner.ts ;;
+  overlap-alerts) exec bun run /app/src/session-intel/pr-overlap/service.ts ;;
   session-erase-bytes) exec bun run /app/src/session-erase/selfhost-eraser-main.ts ;;
   user-erase) exec bun run /app/src/session-erase/user-erase-main.ts ;;
   s3-ledger-rearm-sweeper) exec bun run /app/src/session-ingest/rearm-sweeper-main.ts --loop ;;
