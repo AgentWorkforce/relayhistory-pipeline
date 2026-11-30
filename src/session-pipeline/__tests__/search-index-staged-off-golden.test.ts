@@ -1,14 +1,16 @@
 /**
- * SEARCH_INDEX_STAGED_RECONCILE_ENABLED off must leave the search pass byte-identical to the base
- * commit (Phase 3 slice 1). Since the default flip (slice 4) off is "false", or unset with
+ * SEARCH_INDEX_STAGED_RECONCILE_ENABLED off must leave the staged-reconcile behavior disabled.
+ * The independent skip-current queue proof is evaluated in both skip-current flag states, so this
+ * golden intentionally includes its ETag sibling projection, logical verdict query and eligibility telemetry. Since the
+ * default flip (slice 4) off is "false", or unset with
  * SEARCH_INDEX_STREAMING_ENABLED=false; each run's `staged` comes from searchIndexStagedStartup over
  * that env, as serve() builds it. The consumer's event path (processBatch) runs the
  * search-index-stream / consumer-large fixtures through a recording search transaction
  * (SQL text and parameters), a recording adapter (every index and projection-state call
  * with its arguments) and the consumer's log records, and compares them to a golden
- * captured from the base commit, before the staged reconcile existed.
+ * captured from the current combined flag-off contract.
  *
- * Regenerate (only on purpose, from the base commit):
+ * Regenerate only when that combined flag-off contract changes on purpose:
  *   UPDATE_STAGED_OFF_GOLDEN=1 bun test ./src/session-pipeline/__tests__/search-index-staged-off-golden.test.ts
  *
  * Synthetic, secret-free data only.
@@ -167,7 +169,7 @@ async function record(s: Scenario, off: OffEnv = "false"): Promise<Entry[]> {
                   if (typeof parsed[field] !== "number" || (parsed[field] as number) < 0) phaseMetricError = `missing search phase metric ${field}`;
               // Commit 1 adds phase metrics to both flag modes. Validate them above, then remove
               // their nondeterministic durations from this pre-existing flag-off golden.
-              const { ts: _ts, duration_ms: _d, source_read_ms: _sr, index_scan_ms: _is, locked_apply_ms: _la,
+              const { ts: _ts, duration_ms: _d, event_age_ms: _ea, s3_event_age_ms: _sa, queue_origin: _qo, source_read_ms: _sr, index_scan_ms: _is, locked_apply_ms: _la,
                 write_calls: _wc, write_batches: _wb, ...entry } = parsed;
               if (entry.stage === "search-index") lines.push(entry);
             } catch {}
@@ -196,7 +198,7 @@ function stagedFrom(off: OffEnv, extra: Partial<SearchIndexDeps>): Partial<Searc
   return start.staged ? { staged: start.staged } : {};
 }
 
-test("staged reconcile off (\"false\", or unset with streaming \"false\"): SQL, parameters, adapter calls and log records equal the base commit's golden", async () => {
+test("staged reconcile off (\"false\", or unset with streaming \"false\"): SQL, adapter calls and queue-proof logs equal the combined golden", async () => {
   const got: Record<string, Entry[]> = {};
   const streamingOff = SCENARIOS.find((s) => s.name === "streaming off: too large stays partial")!;
   let unsetStreamingFalse: Entry[] = [];

@@ -71,15 +71,16 @@ export interface ObjectStore {
   readonly backend: string;
   /** `undefined` when the object does not exist. */
   head(key: ObjectKey): Promise<ObjectMeta | undefined>;
-  /** The body, or the half-open byte range `[start, end)`. Throws `not_found`. */
-  get(key: ObjectKey, range?: ByteRange): Promise<ByteStream>;
+  /** The body, or the half-open byte range `[start, end)`. Throws `not_found`; `signal` aborts headers/body. */
+  get(key: ObjectKey, range?: ByteRange, signal?: AbortSignal): Promise<ByteStream>;
   /**
    * Like `get`, plus the attributes and version **of the same response**.
    * Compare-and-swap writers (the manifest protocol) must take
    * `meta.version` from here, never from a separate `head`, which could
-   * describe a newer version than the body that was read.
+   * describe a newer version than the body that was read. `signal` aborts the
+   * response-header request and its body where the backend supports it.
    */
-  getObject(key: ObjectKey, range?: ByteRange): Promise<GetObject>;
+  getObject(key: ObjectKey, range?: ByteRange, signal?: AbortSignal): Promise<GetObject>;
   /**
    * Objects under `prefix` on a `/` boundary, in key order, at most
    * `pageSize` (default {@link DEFAULT_PAGE_SIZE}) per page.

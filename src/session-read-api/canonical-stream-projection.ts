@@ -19,9 +19,10 @@
  * revision, `received_at` and content digest, so the result is the one
  * `readCanonicalScope` would compute: the same rows, the same directory metadata
  * (rows tie-broken in the whole read's order: group, then (ts, event_id), then
- * fold position) and the same catalog. Memory is one chunk plus a few keys per
- * record. A read or fold error stops the stream as incomplete with that one
- * code, where the whole read may go on and list more codes; a source that
+ * fold position) and the same catalog. Memory is one consumed chunk, the bounded
+ * prefetched stored bodies, plus a few keys per record. A read or fold error stops
+ * the stream as incomplete with that one code, where the whole read may go on and
+ * list more codes; a source that
  * changes between passes stops it with `stream_source_changed`.
  *
  * Reads are metered across all passes (`StreamReadLimits`); past either budget
@@ -91,6 +92,8 @@ export interface StreamDeps {
   store: ObjectStore;
   prefixFor: (orgId: string) => string;
   decompress: (stored: Uint8Array, maxBytes: number) => Uint8Array;
+  /** Ordered, bounded chunk-body prefetch. Absent is the previous sequential reader. */
+  fetchConcurrency?: number;
   /**
    * Run between records at most every `everyMs` (by `now`, default Date.now): the caller's
    * transaction stays busy while passes 1 to 3 read without querying it, so an
@@ -166,6 +169,21 @@ export class StreamBudgetError extends PipelineError {
 }
 
 /**
+ * Production deadlines use the real wall clock. Turn one into a signal so a GET waiting for response headers
+ * or body bytes is interrupted at the same absolute cutoff as the between-chunk checks. Injectable clocks stay
+ * check-driven for deterministic tests: a synthetic clock has no real-time instant that a timer can schedule.
+ */
+function streamDeadlineAbort(deadline: StreamDeadline | undefined): { signal?: AbortSignal; clear(): void } {
+  if (!deadline || deadline.now || !Number.isFinite(deadline.at)) return { clear() {} };
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new StreamBudgetError(STREAM_DEADLINE)),
+    Math.max(0, deadline.at - Date.now()),
+  );
+  return { signal: controller.signal, clear: () => clearTimeout(timer) };
+}
+
+/**
  * A callback of the caller (the keepalive ping, pass 4's write) failed: its error ends the
  * read as it is, never as a read code.
  */
@@ -201,6 +219,9 @@ export class StreamReadMeter implements ChunkReadObserver {
   events = 0;
   chunks = 0;
   passes = 0;
+  /** Declared inflated bytes of started prefetches not yet decompressed, in consumption order. */
+  private readonly pendingChunkBytes: number[] = [];
+  private reservedBytes = 0;
   /** `perPass` only: what the current pass has read. */
   passBytes = 0;
   passEvents = 0;
@@ -213,6 +234,8 @@ export class StreamReadMeter implements ChunkReadObserver {
   constructor(readonly limits: StreamReadLimits, readonly deadline?: StreamDeadline, readonly perPass?: StreamPerPass) {}
   /** A pass starts: counted, and with `perPass` its own reads start from zero. */
   startPass(): void {
+    if (this.pendingChunkBytes.length !== 0 || this.reservedBytes !== 0)
+      throw new Error("stream meter: prior prefetch window was not drained");
     this.passes += 1;
     if (this.perPass) {
       this.passBytes = 0;
@@ -220,14 +243,24 @@ export class StreamReadMeter implements ChunkReadObserver {
     }
   }
   chunk(entry: Readonly<{ bytes: number; stored_raw_bytes?: number }>): void {
-    // Between chunks, before this one is fetched: nothing of it is read or written.
+    // Before every fetch starts, including buffered prefetches. Reserve its declared inflated bytes so several
+    // in-flight/buffered bodies cannot each pass a budget check against the same already-consumed total.
     if (streamDeadlinePassed(this.deadline)) throw new StreamBudgetError(STREAM_DEADLINE);
-    const need = (this.perPass ? this.passBytes : this.bytes) + Math.max(entry.bytes, entry.stored_raw_bytes ?? 0);
+    const declared = Math.max(entry.bytes, entry.stored_raw_bytes ?? 0);
+    const need = (this.perPass ? this.passBytes : this.bytes) + this.reservedBytes + declared;
     if (need > this.limits.maxReadBytes) throw new StreamBudgetError(STREAM_READ_BYTES_BUDGET);
     if (need > this.peak) this.peak = need;
+    this.pendingChunkBytes.push(declared);
+    this.reservedBytes += declared;
     this.chunks += 1;
   }
+  /** A prefetched body reached its ordered position: do not process it after the deadline. */
+  consume(): void {
+    if (streamDeadlinePassed(this.deadline)) throw new StreamBudgetError(STREAM_DEADLINE);
+  }
   decompressed(bytes: number): void {
+    const reserved = this.pendingChunkBytes.shift() ?? 0;
+    this.reservedBytes -= reserved;
     this.bytes += bytes;
     if (this.perPass) {
       this.passBytes += bytes;
@@ -417,22 +450,28 @@ export async function streamCanonicalScope(
 
   async function* read(): AsyncGenerator<{ part: number; record: RelayhistoryStreamRecord }> {
     meter.startPass();
-    for (let part = 0; part < admitted.length; part++) {
-      const { manifest, key } = admitted[part]!;
-      for await (const record of streamManifestRecords(
-        manifest,
-        deps.store,
-        parseSessionKey(key)?.prefix ?? prefix,
-        deps.decompress,
-        Number.POSITIVE_INFINITY,
-        deps.readerMaxRuleset,
-        1, // fetchConcurrency: sequential, so the meter's chunk check runs before each fetch
-        meter,
-      )) {
-        meter.record();
-        await keepalive();
-        yield { part, record };
+    const deadline = streamDeadlineAbort(deps.deadline);
+    try {
+      for (let part = 0; part < admitted.length; part++) {
+        const { manifest, key } = admitted[part]!;
+        for await (const record of streamManifestRecords(
+          manifest,
+          deps.store,
+          parseSessionKey(key)?.prefix ?? prefix,
+          deps.decompress,
+          Number.POSITIVE_INFINITY,
+          deps.readerMaxRuleset,
+          deps.fetchConcurrency ?? 1,
+          meter,
+          deadline.signal,
+        )) {
+          meter.record();
+          await keepalive();
+          yield { part, record };
+        }
       }
+    } finally {
+      deadline.clear();
     }
   }
   /** Runs one pass; maps what stops it to a StreamStop, a budget, or a retry. */

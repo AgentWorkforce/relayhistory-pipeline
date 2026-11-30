@@ -16,6 +16,7 @@ import {
   type RelayhistoryStreamRecord,
 } from "../../packages/pipeline/src/lib/pipeline/relayhistory-transform.ts";
 import { PipelineError } from "../../packages/pipeline/src/lib/pipeline/errors.ts";
+import { ACCEPTANCE_MISSING, contenderSeatsOfRecords, type ContenderSeats } from "./contender-seats.ts";
 import { labelledActorName, messageSubagent } from "../../packages/pipeline/src/lib/pipeline/message-origin.ts";
 import {
   chunkKeys,
@@ -81,7 +82,8 @@ interface SearchIndexLimits {
    */
   directoryValues?: "required" | "optional";
 }
-const MAX_CHUNK_BYTES = 16 * 1024 * 1024;
+/** One canonical raw chunk's stored or inflated cap. */
+export const MAX_CHUNK_BYTES = 16 * 1024 * 1024;
 const SEP = "\u001f";
 const keyOf = (i: {
   machineId: string;
@@ -119,15 +121,19 @@ export async function readManifestRecords(
 
 /**
  * Watches a chunk-by-chunk read (the streaming reconcile's read budget, issue 610
- * Phase 2): `chunk` runs before a chunk's object is fetched, `decompressed` after
- * it is inflated. Either may throw to stop the read. Both run in manifest order at
- * the chunk's position in the read loop; with fetchConcurrency > 1 later chunk
- * bodies may already be prefetched when `chunk` runs (the streaming reconcile
- * reads sequentially, so for it `chunk` precedes the fetch).
+ * Phase 2): `chunk` runs before each chunk object's fetch starts (including every
+ * buffered prefetch), `consume` optionally rechecks a prefetched body at its ordered
+ * consumption point, and `decompressed` settles the reservation after inflation.
+ * Any may throw to stop the read.
  */
 export interface ChunkReadObserver {
   chunk(entry: Readonly<{ bytes: number; stored_bytes: number; stored_raw_bytes?: number; records?: number }>): void;
+  consume?(entry: Readonly<{ bytes: number; stored_bytes: number; stored_raw_bytes?: number; records?: number }>): void;
   decompressed(bytes: number): void;
+}
+
+class ChunkObserverError {
+  constructor(readonly cause: unknown) {}
 }
 
 /**
@@ -146,6 +152,7 @@ export async function* streamManifestRecords(
   maximum?: number,
   fetchConcurrency = 1,
   observe?: ChunkReadObserver,
+  stop?: AbortSignal,
 ): AsyncGenerator<RelayhistoryStreamRecord> {
   assertReaderScrubMarker(manifest.raw.scrub, maximum);
   if (manifest.raw.format !== "ndjson")
@@ -159,9 +166,18 @@ export async function* streamManifestRecords(
   const tooLarge = (entry: (typeof chunks)[number]["entry"]) =>
     entry.stored_bytes > MAX_CHUNK_BYTES ||
     (entry.stored_raw_bytes ?? entry.bytes) > MAX_CHUNK_BYTES;
-  // An oversized chunk is never fetched (null); the loop refuses it at its position.
-  const bodies = boundedPrefetch(chunks, fetchConcurrency, ({ entry, key }, stop) =>
-    tooLarge(entry) ? Promise.resolve(null) : readChunkBody(store, key, manifest.raw.scrub, maximum, entry.stored_bytes, stop));
+  // The observer authorizes/reserves every body when its prefetch starts, so the read-byte budget includes
+  // bodies buffered ahead of the consumer. A synchronous refusal stops boundedPrefetch's fill at that item.
+  const bodies = boundedPrefetch(chunks, fetchConcurrency, ({ entry, key }, fetchStop, deadlineStop) => {
+    if (tooLarge(entry))
+      throw new PipelineError("chunk_too_large", "a raw chunk exceeds the index limit", false);
+    try {
+      observe?.chunk(entry);
+    } catch (error) {
+      throw new ChunkObserverError(error);
+    }
+    return readChunkBody(store, key, manifest.raw.scrub, maximum, entry.stored_bytes, fetchStop, deadlineStop);
+  }, stop);
   try {
     for (const { entry } of chunks) {
       if (tooLarge(entry))
@@ -170,11 +186,11 @@ export async function* streamManifestRecords(
           "a raw chunk exceeds the index limit",
           false,
         );
-      observe?.chunk(entry);
       let stored: Uint8Array | null;
       try {
         stored = (await bodies.next()).value ?? null;
       } catch (error) {
+        if (error instanceof ChunkObserverError) throw error.cause;
         if (error instanceof PipelineError) throw error;
         if ((error as { code?: unknown } | null)?.code === "not_found")
           throw new PipelineError(
@@ -188,6 +204,9 @@ export async function* streamManifestRecords(
           true,
         );
       }
+      // Concurrent bodies may have waited behind earlier chunks. Recheck the deadline before their bytes are
+      // inspected or inflated; sequential mode retains its prior single check immediately before the fetch.
+      if (fetchConcurrency > 1) observe?.consume?.(entry);
       if (
         !stored ||
         stored.byteLength !== entry.stored_bytes ||
@@ -429,6 +448,8 @@ export interface ScopeRead {
    * exactly what this read would have.
    */
   admitted?: Array<{ manifest: ManifestV1; key: string }>;
+  /** Set only when `reasons` carries relayhistory_acceptance_missing (contender-seats.ts): telemetry only. */
+  contenderSeats?: ContenderSeats;
 }
 
 export async function readCanonicalScope(
@@ -590,6 +611,8 @@ export async function readCanonicalScope(
   // Fold every copy together; a conflicting copy (same revision, different
   // bytes) falls back to folding each manifest on its own, without deletes.
   let canonicalRecords: RelayhistoryStreamRecord[] = [];
+  let recordIdSeats: ContenderSeats | undefined;
+  let catalogRefused = false;
   let groups: { records: RelayhistoryStreamRecord[]; part: Part }[];
   try {
     const all = normalizeRelayhistoryRecords(parts.flatMap((p) => p.records));
@@ -615,6 +638,8 @@ export async function readCanonicalScope(
   } catch (error) {
     complete = false;
     reasons.push(error instanceof PipelineError ? error.code : "fold_failed");
+    // Failure path only: the record id fold's refusal, classified over the set it was handed.
+    if (error instanceof PipelineError && error.code === ACCEPTANCE_MISSING) recordIdSeats = contenderSeatsOfRecords(parts.flatMap((p) => p.records));
     groups = [];
     for (const part of parts) {
       try {
@@ -676,6 +701,8 @@ export async function readCanonicalScope(
           ? projected.error.code
           : "projection_failed",
       );
+      // The record id fold already ran: this refusal is the projection's catalog-key fold.
+      if (projected.error instanceof PipelineError && projected.error.code === ACCEPTANCE_MISSING) catalogRefused = true;
       continue;
     }
     catalogRows.push(...projected.catalogRows);
@@ -750,5 +777,7 @@ export async function readCanonicalScope(
       manifestKey: manifestKeysByBody.get(manifest)!,
       revision: String(manifest.revision),
     })),
+    // A record id word wins; with it the catalog-key fold may also have refused. Absent on every other read.
+    ...(recordIdSeats !== undefined ? { contenderSeats: recordIdSeats } : catalogRefused ? { contenderSeats: "catalog_key" as const } : {}),
   };
 }

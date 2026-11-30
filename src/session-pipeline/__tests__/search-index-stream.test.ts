@@ -15,10 +15,13 @@ import type { SqlExecutor } from "@rhc/lib/pipeline/queue.ts";
 import { composeSearchService } from "../../shared/search-composition.ts";
 import type { SearchProjectionState } from "../search-adapter.ts";
 import {
-  STREAM_READ_CEILING, assertStagedSearchIndex, indexSearchScope, searchIndexStreamBudgetWarning, searchIndexStreamFlag, searchIndexStreamFloor, searchIndexStreamFromEnv,
+  SEARCH_INDEX_STREAM_FETCH_CONCURRENCY, SEARCH_INDEX_STREAM_PREFETCH_MAX_BUFFER_BYTES, STREAM_READ_CEILING,
+  assertStagedSearchIndex, indexSearchScope, searchIndexStreamBudgetWarning, searchIndexStreamFlag, searchIndexStreamFloor, searchIndexStreamFromEnv,
   searchIndexStreamStartup, type SearchIndexDeps,
 } from "../search-index.ts";
 import { STREAM_DEADLINE, STREAM_KEYED_RECORDS_CAP, STREAM_READ_BYTES_BUDGET, STREAM_READ_EVENTS_BUDGET, STREAM_SOURCE_CHANGED } from "../../session-read-api/canonical-stream-projection.ts";
+import { MAX_CHUNK_BYTES } from "../../session-read-api/canonical-projection.ts";
+import { READ_CAPPED_BUFFER_COPY_FACTOR } from "../../session-read-api/bounded-prefetch.ts";
 import {
   SCOPE, T0, activity, decompress, exportStreamScope, generate, prefixFor, type ExportedScope, type Line,
 } from "../../session-read-api/__tests__/stream-fixture.ts";
@@ -111,6 +114,47 @@ test("streaming on: a too-large scope gets the whole read's rows, directory even
   expect(again).toMatchObject({ complete: true, inserted: 0, deleted: 0, rows: w.rows });
   expect(again.stream).toMatchObject({ passes: 3 });
 }, 60_000);
+
+test("streaming on: large scopes prefetch bounded chunk bodies and preserve the sequential projection", async () => {
+  const x = await scope(generate(31));
+  let active = 0;
+  let peak = 0;
+  const store: SearchIndexDeps["store"] = {
+    ...x.store,
+    async getObject(key) {
+      active += 1;
+      peak = Math.max(peak, active);
+      try {
+        // Hold every request briefly so the bounded-prefetch window is observable.
+        await new Promise((resolve) => setTimeout(resolve, 3));
+        return await x.store.getObject(key);
+      } finally {
+        active -= 1;
+      }
+    },
+  };
+  const sequential = await backend(x, { limits: TINY, stream: UNLIMITED });
+  const prefetched = await backend(x, {
+    limits: TINY, stream: UNLIMITED, streamFetchConcurrency: 8, store,
+  });
+
+  expect(await indexSearchScope(SCOPE, sequential.deps)).toMatchObject({ complete: true, stream: { passes: 4 } });
+  expect(await indexSearchScope(SCOPE, prefetched.deps)).toMatchObject({ complete: true, stream: { passes: 4 } });
+  expect(peak).toBe(8);
+  expect(active).toBe(0);
+  expect(await prefetched.scan()).toEqual(await sequential.scan());
+  expect(prefetched.directory).toEqual(sequential.directory);
+  expect(prefetched.catalog).toEqual(sequential.catalog);
+}, 60_000);
+
+test("hosted prefetch has fixed aggregate fetch and byte bounds, including readCapped's buffered copy", () => {
+  expect(SEARCH_INDEX_STREAM_FETCH_CONCURRENCY).toBe(8);
+  expect(READ_CAPPED_BUFFER_COPY_FACTOR).toBe(2);
+  expect(SEARCH_INDEX_STREAM_PREFETCH_MAX_BUFFER_BYTES).toBe(
+    SEARCH_INDEX_STREAM_FETCH_CONCURRENCY * MAX_CHUNK_BYTES * READ_CAPPED_BUFFER_COPY_FACTOR,
+  );
+  expect(SEARCH_INDEX_STREAM_PREFETCH_MAX_BUFFER_BYTES).toBe(256 * 1024 * 1024);
+});
 
 test("streaming on: MESSAGE_ORIGIN_LABELS_ENABLED labels a streamed row as the whole read does", async () => {
   const m = "machine:0";

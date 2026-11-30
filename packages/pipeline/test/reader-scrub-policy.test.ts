@@ -46,6 +46,33 @@ it("mixed-version chunks use same-response metadata and cancel unsupported bodie
     expect(cancelled).toBe(true);
   }
 });
+it("a deadline bounds invalid-metadata cancellation and the late cancel remains observed", async () => {
+  let cancelActive = false;
+  let releaseCancel!: () => void;
+  const body = new ReadableStream<Uint8Array>({
+    cancel() {
+      cancelActive = true;
+      return new Promise<void>((resolve) => {
+        releaseCancel = () => { cancelActive = false; resolve(); };
+      });
+    },
+  });
+  const deadline = new AbortController();
+  const reading = readerChunkBody({
+    meta: { metadata: { "scrub-ruleset": "foreign", "scrub-version": "8" } }, body,
+  } as never, { ruleset: "relayhistory-scrub", version: 8 }, 8, deadline.signal);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(cancelActive).toBe(true);
+  deadline.abort(new Error("stream deadline"));
+  await expect(Promise.race([
+    reading,
+    new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("deadline did not bound metadata cleanup")), 100)),
+  ])).rejects.toThrow("stream deadline");
+  expect(cancelActive).toBe(true);
+  releaseCancel();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(cancelActive).toBe(false);
+});
 it("future manifest versions require chunk metadata; legacy metadata-free reads remain readable", async () => {
   const object = () => ({ meta: { metadata: {} }, body: new ReadableStream<Uint8Array>() });
   await expect(readerChunkBody(object() as never, { ruleset: "relayhistory-scrub", version: 10 }, 10)).rejects.toMatchObject({ code: "scrub_ruleset_unsupported" });
