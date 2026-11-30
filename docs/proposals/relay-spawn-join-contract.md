@@ -196,6 +196,15 @@ invocation through the session key; never add a child's usage to its parent's.
 24. **Agent-id parents:** the same requester agent id under a different scope makes no edge. The same scope with
     several matching parents makes no edge without an exact binding, and keeps the agent ids. A positive exact binding
     makes the edge. Every case asserts that no user id and no task success is inferred from an agent id.
+25. **Remap replay (envelope proof, event body unchanged):** capture a fact before enrollment, or under destination A,
+    then remap to B, then replay that old queued fact with a valid NEW B credential.
+    - The fact must NOT inherit B.
+    - Admission requires verifiable capture-time enrollment generation, or an authoritative historical interval bound
+      to the fact, carried in the AUTHENTICATED ENVELOPE, plus current admission authorization.
+    - A caller-supplied capture timestamp alone is insufficient.
+    - Without that proof there is no tenant state, no parent edge, no usage join and no accepted ack.
+    - Positive control: ordinary credential rotation within the same enrollment and destination replays
+      idempotently.
 
 Executable proof of these, on producer and consumer fixtures, is required before any claim that the source or the
 retention is complete. Pipeline review 253221282990518272 is the acceptance criteria list.
