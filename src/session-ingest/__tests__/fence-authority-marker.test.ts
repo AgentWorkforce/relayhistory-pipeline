@@ -17,6 +17,7 @@ import {
   MARKER_REVISION_ROWS_SQL,
   MARKER_SLOT_ROWS_SQL,
   MarkerRunRefusal,
+  markerFenceUnresolved,
   markerRunPassed,
   orgMarkerDoc,
   runFenceAuthorityMarker,
@@ -399,6 +400,46 @@ test("population: any row the backfill would call invalid refuses revision_popul
   const s = await popRun(store, { revisionRows: [{ ...revRow("origin-1", "rec-1", 3), revision_id: "" }] }, 1);
   expect(s.population.invalid_rows).toBe(1);
   expect(s).toMatchObject({ orgs_written: 0, refused_codes: { revision_population_invalid: 1 } });
+});
+
+test("controls: a pending (provisional) disable never removes a record, and any unresolved control refuses marker_controls_pending", async () => {
+  const pendingSel = { "1:1:abc": { kind: "selection", originId: "origin-1", sessions: [["claude", "sess-1"]] } };
+  // 1. Pending only: one SQL slot at revision 3, no shard, no committed deletion, only a pending disable of its session.
+  const a = fresh();
+  await fence(a, { v: 2, pending: pendingSel } as never);
+  let puts = 0;
+  const counting = wrap(a, { put: async (key, body, opts) => { puts++; return a.put(key, body, opts); } });
+  const sa = await popRun(counting, { slotRows: [slotRow("origin-1", "rec-1", 3)] }, 1);
+  expect(sa).toMatchObject({ orgs_written: 0, orgs_refused: 1, refused_codes: { marker_controls_pending: 1 },
+    population: { users_with_pending_controls: 1, deleted_rows: 0, expected: 1, covered: 0, missing: 1 } });
+  expect(puts).toBe(0);
+  expect(await get(a, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+  // 2. The pending disable clears without committing: the record is still required. Absent: refused; present: passes.
+  const b = fresh();
+  const fb = await fence(b, { v: 2, pending: pendingSel } as never);
+  await fence(b, { instance: fb.instance, version: 2 });
+  expect(await popRun(b, { slotRows: [slotRow("origin-1", "rec-1", 3)] }, 1))
+    .toMatchObject({ orgs_written: 0, refused_codes: { revision_layout_incomplete: 1 }, population: { users_with_pending_controls: 0, missing: 1 } });
+  await backfillWrites(b, { ...fb, version: 2 }, [slotRow("origin-1", "rec-1", 3)]);
+  expect(await popRun(b, { slotRows: [slotRow("origin-1", "rec-1", 3)] }, 1)).toMatchObject({ orgs_written: 1, population: { expected: 1, covered: 1 } });
+  // 3. A committed deletion (a tombstone in fence.deleted): the record is excluded, the marker passes without its shard.
+  const c = fresh();
+  await fence(c, { deleted: { "origin-1": [["claude", "sess-1"]] } } as never);
+  expect(await popRun(c, { slotRows: [slotRow("origin-1", "rec-1", 3)] }, 1))
+    .toMatchObject({ orgs_written: 1, population: { deleted_rows: 1, expected: 0, shards_read: 0 } });
+  // 4. A pending reset (kind reset in fence.pending): refused.
+  const d = fresh();
+  await fence(d, { v: 2, pending: { "1:2:def": { kind: "reset", requestId: "req-1" } } } as never);
+  expect(await popRun(d, { slotRows: [slotRow("origin-1", "rec-1", 3)] }, 1)).toMatchObject({ orgs_written: 0, refused_codes: { marker_controls_pending: 1 } });
+  // A reset begun but not completed (resetRequests null, resets ahead of resetsCompleted): refused too.
+  const e = fresh();
+  await fence(e, { resets: 1, resetsCompleted: 0, resetRequests: { "req-2": null } } as never);
+  expect(await popRun(e, { slotRows: [slotRow("origin-1", "rec-1", 3)] }, 1)).toMatchObject({ orgs_written: 0, refused_codes: { marker_controls_pending: 1 } });
+  // markerFenceUnresolved over ledger-s3's fence fields.
+  expect(markerFenceUnresolved(newFence())).toBe(false);
+  expect(markerFenceUnresolved({ ...newFence(), v: 2, pending: pendingSel } as never)).toBe(true);
+  expect(markerFenceUnresolved({ ...newFence(), resets: 2, resetsCompleted: 1 })).toBe(true);
+  expect(markerFenceUnresolved({ ...newFence(), resets: 1, resetsCompleted: 1, resetRequests: { r: 1 } })).toBe(false);
 });
 
 test("population, DeCarlos-shaped: no revision rows, every record from owned slots (rows 0, slot_rows = would_merge); shards from the backfill cover them", async () => {

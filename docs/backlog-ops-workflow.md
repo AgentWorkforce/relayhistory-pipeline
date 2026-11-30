@@ -208,7 +208,9 @@ admission hold. The tool is `scripts/fence-authority-marker.ts` (library `src/se
     - The revision population. In the fingerprint's snapshot the tool reads the org's `ingest_record_revisions` rows
       and owned `ingest_lazy_native_slots` rows: exactly the rows the backfill's revisions section feeds to `add`.
       Every decision is ledger-s3's own, as the serving path makes it: the user's fence (`readFence`; absent means every
-      record of that user is missing), sessions a claim deletes (`liveRecords`) not expected, entry validity
+      record of that user is missing), only COMMITTED deletions not expected (`isDeleted`: the tombstones in
+      `fence.deleted`, the backfill's own rule; a pending or provisional disable never removes a record, since it can
+      clear without committing), entry validity
       (`checkIndexEntryInput` with `recordGeneration`, as the backfill builds the entry), the shard
       `…/ledger/revisions/o=<h(origin)>/r=<3 hex>.json` (`keysFor(tenant).revisions`, read with `readIndex`) with its
       identity checked as the ledger's writer and reader do (`originId` the origin, `shard` = `revisionShard(record)`;
@@ -219,6 +221,10 @@ admission hold. The tool is `scripts/fence-authority-marker.ts` (library `src/se
     - The three states: a genuine zero (no rows, no shard read) passes; full coverage passes; anything missing, short,
       stale, forgotten or of the wrong identity refuses `revision_layout_incomplete` (the receipt's `population` shows
       expected, covered, missing, shards found and mismatched).
+    - Unresolved controls: if any population user's fence holds a pending ordered control (`fence.pending`: a
+      selection, i.e. a provisional disable, or a reset, `hasPendingReset`) or a reset begun but not completed
+      (`resetsCompleted < resets`, or a `resetRequests` entry still `null`), the org refuses `marker_controls_pending`
+      (`markerFenceUnresolved`). Wait for the controls to resolve, then rerun the catch-up and the marker.
     - Invalid rows: the backfill leaves its revisions section incomplete on any invalid row (and on a user without a
       fence), so a complete FULL and catch-up with SQL unchanged since mean there are none. A row the backfill would call
       invalid at marker time therefore means SQL moved or the rules disagree: `revision_population_invalid`.
