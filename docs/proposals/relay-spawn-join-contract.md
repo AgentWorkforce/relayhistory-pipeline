@@ -54,9 +54,13 @@ credentials. A task's text, if wanted later, comes only through the scrubbed tra
 
 ## Identity, versioning and ambiguity
 
-- **Tenant.** `org` and `workspace` come from the core's authoritative mapping of the install origin and workspace to
-  the Control org and workspace. The core's own record is the source, never a client-supplied value. The pipeline
-  refuses a row whose tenant does not match the upload credential's.
+- **Tenant (PROPOSED boundary, pending consumer confirmation).** The core has no pipeline org/workspace mapping, and
+  its credential-derived receipt scope is private. So the core does NOT export a tenant id. It exports only secret-free
+  source facts: `serviceOrigin` and, when verified, `relaycastWorkspaceId`. The pipeline's AUTHENTICATED ingest
+  resolves the authoritative `(org, workspace)` from the upload credential, as it already does for sessions, and
+  stamps it on every stored fact. An event whose source facts disagree with the credential's scope is refused. Org ids
+  are never invented, and a client-supplied tenant claim is never accepted. In the event identity below, `org` and
+  `workspace` are therefore the ingest-resolved tenant, not exported fields.
 - **Exact native session key.** The binding is `(harness, harnessSessionId)` exactly as the harness reports it.
   Display names and agent names are never join keys.
 - **Shared or reused sessions.** One harness session may be bound by several invocations (resume, re-register,
@@ -146,10 +150,40 @@ invocation through the session key; never add a child's usage to its parent's.
 Executable proof of these, on producer and consumer fixtures, is required before any claim that the source or the
 retention is complete. Pipeline review 253221282990518272 is the acceptance criteria list.
 
+## Wire example (closed keys, `relay-spawn-projection/1`)
+
+One exported event. All values are synthetic. The core sends no `org` or `workspace`; ingest adds them.
+
+```json
+{
+  "contract": "relay-spawn-projection/1",
+  "source": { "serviceOrigin": "https://relay.example.test", "relaycastWorkspaceId": "rc-ws-fx-1" },
+  "invocationId": "inv-fx-0001",
+  "revision": 3,
+  "kind": "spawn",
+  "requestId": "req-fx-77",
+  "requesterUserId": "user-fx-a",
+  "launcherUserId": "user-fx-a",
+  "ownerUserId": null,
+  "registeredAgentId": "agent-fx-42",
+  "agentAddress": "worker-1@machine-fx",
+  "binding": { "harness": "codex", "harnessSessionId": "sess-fx-c1", "bindingSource": "core-observed", "boundAt": "2026-11-30T18:00:01.000Z" },
+  "parent": { "parentInvocationId": "inv-fx-0000", "parentHarness": "claude", "parentHarnessSessionId": "sess-fx-p1" },
+  "rootInvocationId": "inv-fx-0000",
+  "launchStatus": "started",
+  "invocationStatus": { "value": "running", "at": "2026-11-30T18:00:05.000Z", "statusSource": "core-observed" },
+  "times": { "requestedAt": "2026-11-30T18:00:00.000Z", "boundAt": "2026-11-30T18:00:01.000Z", "endedAt": null }
+}
+```
+
+Any key outside this set is refused. `binding`, `parent` and their fields may be null. A null `binding` means not bound
+yet; a bound invocation never changes binding (see rebind refusal).
+
 ## Open decisions
 
 - Which component of the core's completion and replay authority takes the typed lifecycle facts (core owner, after Skip's placement decision)?
-- Transport: pull from the core, or push through the existing upload path?
+- Transport: PROPOSED push through the existing authenticated upload path (the same credential and tenant resolution as
+  session uploads), with closed-key events and at-least-once delivery. Pending consumer confirmation.
 - Retention period in the core before acknowledgement.
 - Production enablement is Khaliq's decision, as for every flag, deploy and migration.
 
