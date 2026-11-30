@@ -168,6 +168,29 @@ another account cannot complete collection while leaving the original bytes
 behind. Azure publishing and S3 publication GC are unchanged. Native Blob eraser
 unit tests alone do not qualify the durable publication GC protocol.
 
+Migration `20261105062590_publication_gc_origin.sql` also protects against changing
+an install from Azure to S3 while keeping the same database, bucket/container,
+region and root. New publisher entry points bind each newly created generation
+to the configured provider and physical destination before object registration.
+The binding is immutable. S3-compatible destinations include the normalized
+endpoint, bucket, region and root; Azure reuses its account namespace above.
+Credentials are excluded. The application passes the binding separately from
+image/event JSON and cannot reconstruct its process capability from a stored
+digest.
+
+Origin-qualified prepare and registration check the binding without qualifying
+older generations. Unknown legacy generations remain excluded from GC even if
+they later receive a prepared image or additional registered objects. Publishing
+can continue on those unqualified generations. There is no inferred backfill;
+qualifying historical data needs a separately reviewed operator procedure.
+
+GC uses the origin-qualified claim and finish entry points, comparing provider,
+physical destination and the complete bucket/region/root tuple at retirement,
+claim, locked recheck and completion. The older GC RPCs refuse rather than
+silently reverting to tuple-only collection. Current publishers and collectors
+must be deployed with the migration and its matching schema generation. Azure
+GC remains refused by both application and SQL regardless of authentication.
+
 Compatibility: a legacy NULL Azure pointer (written before 062550 or by a
 pre-S2c binary) is no longer served on an Azure Locker, and a stamped write over
 it is refused (062550), so that session stops updating too. There is no inferred

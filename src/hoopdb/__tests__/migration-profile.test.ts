@@ -2723,7 +2723,13 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
       const open = src.indexOf(tag, start) + tag.length;
       return src.slice(open, src.indexOf(tag, open));
     };
-    // 062570 is the newest slot: 062550's down refuses (55000) while it is applied; its unused-only, lane-generated
+    // 062590 is newest and this fixture has no retained publication generations or objects.
+    const ORIGIN = "upstream:20261105062590_publication_gc_origin.sql";
+    expect(await names()).toContain(ORIGIN);
+    expect((await failure(rollback("20261105062570_publication_azure_namespace.down.sql")))?.code).toBe("55000");
+    await rollback("20261105062590_publication_gc_origin.down.sql");
+    expect(await names()).not.toContain(ORIGIN);
+    // 062570 is now the newest slot: 062550's down refuses (55000) while it is applied; its unused-only, lane-generated
     // down restores 062530's exact prepare and publish (SECURITY DEFINER) and 062550's trigger function.
     const NAZ = "upstream:20261105062570_publication_azure_namespace.sql";
     expect(await names()).toContain(NAZ);
