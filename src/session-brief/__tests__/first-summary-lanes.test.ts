@@ -145,7 +145,9 @@ test("reserved fresh worker dispatches and publishes while historical model work
 
 test("first lane preserves admission caps and canonical revision guards", async () => {
   await clear();
-  await seed("capped-first");
+  const empty = await seed("capped-first");
+  await recordBrief(hoopDb(pg), empty, { "m-1": 1 }, { status: "empty", error: "session_empty" });
+  await pointer(pg, { key: empty, revision: 2 });
   const capped = new FakeModel();
   expect(await tick("fresh", capped, { globalDailyCap: 0 })(hoopDb(pg), new Date())).toEqual({ rate_limited: 1 });
   expect(capped.requests).toHaveLength(0);
@@ -161,3 +163,45 @@ test("first lane preserves admission caps and canonical revision guards", async 
   expect(await tick("fresh", model)(hoopDb(pg), new Date())).toEqual({ stale: 1 });
   expect((await pg.query("SELECT 1 FROM sessions.session_briefs WHERE session_id=$1", [k.sessionId])).rows).toHaveLength(0);
 });
+
+test("empty metadata revision retains reserved first-summary capacity when usable input arrives, despite held backfill and throttle", async () => {
+  await clear();
+  for (let i = 0; i < 8; i++) await seed(`empty-case-backlog-${i}`, 86400);
+  await pg.exec("UPDATE sessions.session_brief_wakeups SET due_at=now()-interval '1 hour'");
+  let release!: () => void, entered!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const historical = new FakeModel();
+  const historicalComplete = historical.complete.bind(historical);
+  historical.complete = async request => { entered(); await held; return historicalComplete(request); };
+  const background = tick("backfill", historical, { batch: 5 })(hoopDb(pg), new Date());
+  await Promise.race([started, background.then(() => { throw new Error("historical call did not block"); })]);
+  const k = await seed("metadata-then-text");
+  const model = new FakeModel();
+  const firstTick = briefTick({ reader: {} as never, store: {} as never, transport: model,
+    config: testConfig({ firstSummaryLane: "fresh", firstSummaryWindowSeconds: 120, sweepSeconds: 5,
+      throttleSeconds: 120, workspaceIds: [KEY.workspaceId] }),
+    canonicalInput: async (db, scope, pointers) => pointers[0]?.revision === 1
+      ? briefInputFromCanonical(scope, pointers, { exists: true, generation: "a".repeat(64), legacyCoverage: null, rows: [] })
+      : canonicalInput(db, scope, pointers),
+  });
+  try {
+    expect(await firstTick(hoopDb(pg), new Date())).toEqual({ empty: 1 });
+    expect(model.requests).toHaveLength(0);
+    expect(await sweepFreshUnbriefed(hoopDb(pg), 120, [KEY.workspaceId])).toBe(0);
+    await armWakeup(hoopDb(pg), k, { idleSeconds: 0, maxWaitSeconds: 0 });
+    expect(await claimWakeups(hoopDb(pg), 5, 300, [KEY.workspaceId], fresh)).toHaveLength(0);
+    await pg.query("DELETE FROM sessions.session_brief_wakeups WHERE session_id=$1", [k.sessionId]);
+    const changedAt = performance.now();
+    await pointer(pg, { key: k, revision: 2 });
+    expect(await sweepFreshUnbriefed(hoopDb(pg), 120, [KEY.workspaceId])).toBe(1);
+    expect(await firstTick(hoopDb(pg), new Date())).toEqual({ generated: 1 });
+    const readyMs = performance.now() - changedAt;
+    expect(readyMs).toBeLessThan(5000);
+    console.info("empty-to-first-summary pressure timing (synthetic model)", JSON.stringify({ readyMs }));
+    expect(model.requests).toHaveLength(1);
+    expect(historical.requests).toHaveLength(0);
+    expect((await pg.query<{ attempts: number }>("SELECT attempts FROM sessions.session_brief_attempts WHERE session_id=$1", [k.sessionId])).rows[0]?.attempts).toBe(1);
+    expect(await sweepFreshUnbriefed(hoopDb(pg), 120, [KEY.workspaceId])).toBe(0);
+  } finally { release(); expect(await background).toEqual({ generated: 5 }); }
+}, 60_000);
