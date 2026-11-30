@@ -120,6 +120,9 @@ must cite evidence ids that the scorer checks.
      An unresolved or ambiguous abbreviation never links sessions or grants branch or default-branch
      credit. PR credit continues to require the session's own created PR; this does not add a commit-to-PR
      route or approval-assessor classification.
+     Positive abbreviation credit also needs an identity witness strictly before the replay cut: the
+     commit's history, a branch's dated tip, or dated revert metadata. Future and undated identities
+     can refuse collisions but cannot create historical credit.
    - Review rounds of one branch (`-r2`, `-v3`) share a key. A branch name cut off mid-word never links.
 3. **State.** Rules over the linked evidence, latest evidence first:
    - a revert after a merge gives `regressed` (a linked replacement giving `superseded` is not

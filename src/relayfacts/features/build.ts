@@ -109,7 +109,7 @@ function revertsOf(c: ForgeCommit): Transition[] {
 export function deriveState(sessions: readonly SessionFacts[], forgeIn: ForgeFacts, asOfIn: string, unknownFlagDefault: "on" | "off" = "off"): StateResult {
   const forge = utcForge(forgeIn), asOf = requireCut(asOfIn, "asOf");
   const built = sessions.flatMap((s) => s.built);
-  const resolve = commitResolver(forge);
+  const resolve = commitResolver(forge, asOf);
   const shas = new Set(built.filter((b) => b.kind === "commit").map((b) => resolve(b.ref!)).filter((sha): sha is string => sha !== null));
   const prUrls = new Set(built.filter((b) => b.kind === "pr").map((b) => b.ref!));
   // A feature's flags: named anywhere in its own text (asks, claims, gaps, decisions, constraints).
@@ -190,7 +190,7 @@ export function deriveState(sessions: readonly SessionFacts[], forgeIn: ForgeFac
  */
 export function withoutBaseCommits(f: SessionFacts, forgeIn: ForgeFacts): SessionFacts {
   const forge = utcForge(forgeIn);
-  const resolve = commitResolver(forge);
+  const resolve = commitResolver(forge, f.startedAt);
   const builtShas = new Set(f.built.filter((b) => b.kind === "commit").map((b) => resolve(b.ref!)));
   // On the default branch by the session's start: the time it became reachable from it (defaultAt), not its commit time.
   const base = (sha: string) => {
@@ -214,7 +214,7 @@ export function withCommitBranches(f: SessionFacts, forgeIn: ForgeFacts, asOfIn:
   const forge = utcForge(forgeIn), asOf = requireCut(asOfIn, "asOf");
   if (!f.keys.commits.length || !forge.branches?.length) return f;
   const known = forge.branches.filter((b) => b.tipAt < asOf);
-  const resolve = commitResolver(forge);
+  const resolve = commitResolver(forge, asOf);
   const added = new Set<string>();
   for (const sha of f.keys.commits) {
     const full = resolve(sha);
@@ -231,7 +231,7 @@ export function buildFeatures(all: readonly SessionFacts[], options: BuildOption
   const forge = utcForge(options.forge ?? EMPTY_FORGE);
   options = { ...options, asOf: requireCut(options.asOf, "asOf") };
   const facts = all.map((f) => factsAsOf(f, options.asOf)).filter((f): f is SessionFacts => f !== null).map((f) => withoutBaseCommits(f, forge)).map((f) => withCommitBranches(f, forge, options.asOf));
-  const resolve = commitResolver(forge);
+  const resolve = commitResolver(forge, options.asOf);
   // Keep unresolved keys for the coordinator cap; linkSessions never links on them.
   const forLinking = facts.map((f) => ({ ...f, keys: { ...f.keys, commits: [...new Set(f.keys.commits.map((sha) => resolve(sha) ?? sha))] } }));
   const { groups, links } = linkSessions(forLinking, options.link ?? DEFAULT_LINK_PARAMS);
