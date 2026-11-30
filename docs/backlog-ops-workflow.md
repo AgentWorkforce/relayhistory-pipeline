@@ -289,6 +289,19 @@ admission hold. The tool is `scripts/fence-authority-marker.ts` (library `src/se
   (`marker_readback_mismatch`). A lost create race is `present` when the winner is a valid marker for the org, else
   (including nothing there on the re-read) `marker_conflict`. Each org is decided alone; the run exits nonzero if any
   org refused. The receipt holds counts and closed codes only.
+- **A control between the checks and the PUT** (the publication race) is benign. The marker asserts that no
+  control exists only in SQL, and with the fence mirror on since before the catch-up every later control goes
+  through ledger-s3's own control path, S3 first:
+  - `s3Ledger.resetUploadedSessions` and `setSessionUploads`;
+  - for ordered controls, `s3ControlMirror.beginOrdered` (pending), then `finishOrdered` or `abortOrdered`;
+  - then `withSqlControlMirror` tells SQL the same.
+
+  None of it reads the marker, and the marker's bytes do not depend on the fence. So the two orders (check,
+  control, marker) and (check, marker, control) leave the same ledger and the same admission. This is proven
+  for each real path in `fence-authority-marker-race.test.ts`: same fence, index, owner stub, re-arm marker and
+  marker, the same claim outcomes through a marker-requiring ledger (nothing of a reset or disabled session
+  escapes; a pending reset refuses every claim), and the same SQL calls. No interlock and no deployment-wide
+  stop are needed.
 - **Residual risks.**
   - The sweeper receipt is self-reported. `freshSweeperPass` counts it as evidence only where no principal but the
     sweeper can write `.ledger/rearm-sweeper/`. The backlog-ops write role's `s3:PutObject` on `96bulls/*` is such a

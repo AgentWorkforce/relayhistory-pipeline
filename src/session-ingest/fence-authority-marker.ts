@@ -63,6 +63,21 @@
  *      (`marker_readback_mismatch`). Lost the create race: re-read; a valid marker for the org is `present` (it is a
  *      valid marker whoever wrote it), anything else, or nothing, `marker_conflict`.
  *
+ * Publication race (a control between the checks and the PUT). The checks are point-in-time and the create-only PUT
+ * guards only the marker key, so a control can land in between. That is benign, and no interlock is needed, because
+ * of what the marker asserts: that no control state exists only in SQL. With INGEST_S3_FENCE_MIRROR on since before
+ * the catch-up (attested; the controls check proves none reached SQL by itself until the check), every later control
+ * goes through ledger-s3's own control path, S3 first: s3Ledger.resetUploadedSessions / setSessionUploads, and for
+ * ordered controls s3ControlMirror.beginOrdered (pending: admission refuses or treats the sessions as deleted), then
+ * finishOrdered or abortOrdered on SQL's verdict. withSqlControlMirror then tells SQL the same (the reset, then
+ * the S3 fence's deletions). None of that reads the marker (controls are never gated by fence authority), and the
+ * marker's bytes do not depend on the fence. So "check, control, marker" and "check, marker, control" leave the same
+ * fence, index shards, owner stub, re-arm marker and marker, and admission afterwards judges them identically.
+ * fence-authority-marker-race.test.ts drives each real path both ways and compares: identical durable state,
+ * identical claim outcomes through a fenceAuthority-required ledger (nothing of a reset or disabled session escapes,
+ * and a pending reset refuses every claim), identical SQL calls. With the mirror OFF a control would land in SQL
+ * alone, but then the marker's controlMirror field is false from the start, which is the attestation, not the race.
+ *
  * Counts and closed codes only in the summary: no org id, key or bucket (the receipt is echoed to a public log).
  */
 import { isObjectStoreError, objectKey, type ObjectStore } from "../shared/vendor.ts";
