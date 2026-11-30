@@ -163,7 +163,8 @@ async function briefSessionOnce(deps: BriefDeps, w: ClaimedWakeup): Promise<Brie
   };
   const pointers = await livePointers(db, w);
   if (!pointers.length) {
-    await finishWakeup(db, w, { idleSeconds: config.idleSeconds, maxWaitSeconds: config.maxWaitSeconds });
+    const deleted = await finishWakeup(db, w, { idleSeconds: config.idleSeconds, maxWaitSeconds: config.maxWaitSeconds });
+    observe(deps.measure, (m) => m.wakeupEnded(w, w.leaseId, deleted));
     return "gone";
   }
   const stored = await storedBrief(db, w);
@@ -181,9 +182,12 @@ async function briefSessionOnce(deps: BriefDeps, w: ClaimedWakeup): Promise<Brie
   const window = { idleSeconds: config.idleSeconds, maxWaitSeconds: config.maxWaitSeconds };
   // After a committed outcome, cleanup is separate: a cleanup failure never rewrites the
   // committed brief (the lease lapses and the wakeup is reclaimed, then reused or throttled).
+  // C6: only an acknowledged delete of this row/lease/generation ends the wakeup's lifetime; a
+  // release or a swallowed cleanup failure does not (nothing is observed for the latter).
   const finish = async () => {
     try {
-      await finishWakeup(db, w, window);
+      const deleted = await finishWakeup(db, w, window);
+      observe(deps.measure, (m) => m.wakeupEnded(w, w.leaseId, deleted));
     } catch (error) {
       log.warn("session brief wakeup cleanup failed", {
         stage: "session-brief",

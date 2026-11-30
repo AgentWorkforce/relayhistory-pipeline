@@ -62,16 +62,24 @@ describe("worker counts: duplicates never inflate demand, denials or attempts", 
     expect(snap.duplicates_suppressed).toMatchObject({ wakeup: 1, demand: 2, denial: 1 });
   });
 
-  test("a re-claim of the same generation is one wakeup until a claim finishes the row (its generation restarts)", () => {
+  test("a re-claim of the same generation is one wakeup until an acknowledged delete ends the row", () => {
     const m = new SummaryMeasurement();
     m.wakeup(A, "1");
     m.result(A, "lease-1", "throttled"); // rescheduled: the same wakeup row and generation
     m.wakeup(A, "1");
-    m.result(A, "lease-2", "generated"); // finishWakeup deletes the row
+    m.result(A, "lease-2", "generated"); // a finishing RESULT alone proves nothing
+    m.wakeup(A, "1");
+    expect(m.snapshot().wakeups.unknown).toBe(1);
+    m.wakeupEnded(A, "lease-2", false); // released (rearmed meanwhile): the row lives on
+    m.wakeup(A, "1");
+    expect(m.snapshot().wakeups.unknown).toBe(1);
+    m.wakeupEnded(A, "lease-2", true); // finishWakeup's acknowledged delete
+    m.wakeupEnded(A, "lease-2", true); // reported twice: still one lifetime
     m.wakeup(A, "1"); // a new arm restarts at generation 1: a new wakeup
+    m.wakeup(A, "1");
     m.wakeup(B, "1");
     expect(m.snapshot().wakeups.unknown).toBe(3);
-    expect(m.snapshot().duplicates_suppressed.wakeup).toBe(1);
+    expect(m.snapshot().duplicates_suppressed.wakeup).toBe(4);
   });
 
   test("model attempts are counted per claim, separately from distinct admitted demand", () => {

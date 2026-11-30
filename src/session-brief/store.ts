@@ -122,19 +122,23 @@ export async function claimWakeups(db: SqlExecutor, batch: number, leaseSeconds:
  * pending_since restarts here and due_at is recomputed against it. Without this, a
  * session active for over an hour kept its first pending_since and every later re-arm
  * was due at once (one model call per revision, bounded only by the throttle).
+ *
+ * Resolves true only when the DELETE of exactly this row, lease and generation was acknowledged
+ * with a row (the C6 measurement's proof that the wakeup row's lifetime ended); false when it was
+ * released instead. A throw proves nothing. The statements are unchanged.
  */
 export async function finishWakeup(
   db: SqlExecutor,
   w: ClaimedWakeup,
   window: { idleSeconds: number; maxWaitSeconds: number },
-): Promise<void> {
+): Promise<boolean> {
   const params = [...keyParams(w), w.leaseId, w.generation];
   const { rows } = await db.query(
     `DELETE FROM sessions.session_brief_wakeups
       WHERE ${KEY} AND lease_id = $5::uuid AND generation = $6::bigint RETURNING 1`,
     params,
   );
-  if (rows.length) return;
+  if (rows.length) return true;
   await db.query(
     `UPDATE sessions.session_brief_wakeups AS w
         SET lease_id = NULL, lease_expires_at = NULL, pending_since = now(),
@@ -143,6 +147,7 @@ export async function finishWakeup(
       WHERE ${KEY} AND lease_id = $5::uuid`,
     [...params.slice(0, 5), window.idleSeconds, window.maxWaitSeconds],
   );
+  return false;
 }
 
 /** The next UTC midnight: where a rate_limited refusal parks its wakeup (and how a parked one is recognised). */

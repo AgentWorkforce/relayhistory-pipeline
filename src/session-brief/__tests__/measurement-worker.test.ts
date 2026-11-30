@@ -273,3 +273,80 @@ describe("the recordBrief outcome when it throws", () => {
     expect(snap.generation_milestones).toEqual({ generated: 0, reused: 0 });
   });
 });
+
+describe("wakeup lifetimes advance only on an acknowledged delete of the row", () => {
+  const generation = async (pg: PGlite) =>
+    (await pg.query<{ g: string }>("SELECT generation::text AS g FROM sessions.session_brief_wakeups")).rows.map((r) => r.g);
+
+  test("(a) cleanup fails, the same row is reclaimed at the same generation: one wakeup; cleanup still swallowed", async () => {
+    const s = await setup();
+    await s.upload([user("fix the build")]);
+    await dueNow(s.pg);
+    const m = new SummaryMeasurement();
+    // Cleanup's DELETE runs on the pool executor (db.query), not the transaction client.
+    const real = hoopDb(s.pg);
+    const realQuery = real.query;
+    let armed = true;
+    const db = { ...real, query: async (text: string, params?: unknown[]) => {
+      if (armed && /DELETE FROM sessions\.session_brief_wakeups\s+WHERE[\s\S]*generation = \$6::bigint/.test(text)) {
+        armed = false;
+        throw new Error("transient");
+      }
+      return realQuery(text, params as never);
+    } } as typeof real;
+    const deps = { reader: mapReader(s.manifests), store: s.store, transport: s.model, config: testConfig({ throttleSeconds: 0 }), measure: m };
+    // Today's behaviour: the brief commits, the cleanup failure is swallowed and logged.
+    expect(await briefTick(deps)(db, new Date())).toEqual({ generated: 1 });
+    expect(await generation(s.pg)).toEqual(["1"]);
+    // The lease lapses; the same row and generation is reclaimed.
+    await s.pg.exec("UPDATE sessions.session_brief_wakeups SET lease_expires_at = now() - interval '1 second', due_at = now() - interval '1 second'");
+    expect(await briefTick(deps)(hoopDb(s.pg), new Date())).toEqual({ reused: 1 });
+    expect(await generation(s.pg)).toEqual([]);
+    const snap = m.snapshot();
+    expect(snap.wakeups.unknown).toBe(1);
+    expect(snap.duplicates_suppressed.wakeup).toBe(1);
+  });
+
+  test("(b) a concurrent rearm releases the row: no lifetime ends and no extra wakeup", async () => {
+    const s = await setup();
+    await s.upload([user("fix the build")]);
+    await dueNow(s.pg);
+    const m = new SummaryMeasurement();
+    const real = s.model.complete.bind(s.model);
+    let rearm = true;
+    s.model.complete = async (request) => {
+      if (rearm) {
+        rearm = false;
+        await armWakeup(hoopDb(s.pg), KEY, { idleSeconds: 600, maxWaitSeconds: 3600 });
+      }
+      return real(request);
+    };
+    const probe = spy();
+    const both: SummaryMeasurementPort = new Proxy(m, { get: (t, n) => (...a: unknown[]) => {
+      (probe.port as unknown as Record<string, (...x: unknown[]) => void>)[String(n)]!(...a);
+      return (t as unknown as Record<string, (...x: unknown[]) => void>)[String(n)]!(...a);
+    } });
+    expect(await s.tick(both, { throttleSeconds: 0 })).toEqual({ generated: 1 });
+    expect(await generation(s.pg)).toEqual(["2"]); // released, not deleted
+    expect(probe.calls.filter(([n]) => n === "wakeupEnded").map(([, a]) => a[2])).toEqual([false]);
+    await dueNow(s.pg);
+    expect(await s.tick(both, { throttleSeconds: 0 })).toEqual({ reused: 1 });
+    // The armed generation 1 and the rearmed generation 2: two wakeups, no more.
+    expect(m.snapshot().wakeups.unknown).toBe(2);
+    expect(probe.calls.filter(([n]) => n === "wakeupEnded").map(([, a]) => a[2])).toEqual([false, true]);
+  });
+
+  test("(c) a real delete, then the row is recreated with generation reset to 1: two distinct wakeups", async () => {
+    const s = await setup();
+    await s.upload([user("fix the build")]);
+    await dueNow(s.pg);
+    const m = new SummaryMeasurement();
+    expect(await s.tick(m, { throttleSeconds: 0 })).toEqual({ generated: 1 });
+    expect(await generation(s.pg)).toEqual([]); // deleted
+    await armWakeup(hoopDb(s.pg), KEY, { idleSeconds: 0, maxWaitSeconds: 0 });
+    expect(await generation(s.pg)).toEqual(["1"]); // recreated at generation 1
+    await dueNow(s.pg);
+    expect(await s.tick(m, { throttleSeconds: 0 })).toEqual({ reused: 1 });
+    expect(m.snapshot().wakeups.unknown).toBe(2);
+  });
+});

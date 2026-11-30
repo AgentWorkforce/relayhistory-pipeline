@@ -6,8 +6,10 @@
  * Observation points (worker.ts briefSession, the only hooks):
  *   - wakeup:  each claimed wakeup, deduplicated by (tenant key, wakeup row lifetime, generation):
  *              a re-claim of the same armed generation (throttle, retry, lapsed lease) is one
- *              wakeup. The row is deleted when a claim finishes it (finishWakeup) and a later
- *              armWakeup restarts the generation, so a finishing result starts a new lifetime. Its
+ *              wakeup. A later armWakeup after the row is deleted restarts the generation at 1,
+ *              so a new lifetime starts ONLY on wakeupEnded(deleted: true): finishWakeup's
+ *              acknowledged delete of exactly that row, lease and generation. A release (rearm),
+ *              zero rows, or a thrown or swallowed cleanup never starts one. Its
  *              origin is live/backfill ONLY from a QualifiedWakeupOrigin; no server code
  *              produces one today (the wakeup `admission` column, evidence_at, the
  *              manifest's created_at and session.started_at prove nothing), so every
@@ -80,8 +82,6 @@ export type WriteStatus = "ready" | "reused" | "failed" | "rate_limited" | "inel
 const WRITE_STATUSES: ReadonlySet<string> = new Set<WriteStatus>(["ready", "reused", "failed", "rate_limited", "ineligible", "empty", "quarantined"]);
 
 export type MeasuredResult = BriefResult | "threw";
-/** Results after which briefSession calls finishWakeup (the row goes unless re-armed meanwhile). */
-const FINISHING_RESULTS: ReadonlySet<string> = new Set(["generated", "reused", "quarantined", "empty", "ineligible", "failed", "gone", "stale"]);
 const RESULT_LIST = ["generated", "reused", "throttled", "rate_limited", "quarantined", "empty", "ineligible",
   "retrying", "failed", "gone", "stale", "deferred", "threw"] as const;
 // Exhaustive both ways: a new BriefResult must be added here (a type error otherwise).
@@ -205,6 +205,8 @@ export interface SummaryMeasurementPort {
   denial(key: SessionDirectoryKey, revision: SourceRevisions, reason: DenialReason, incarnation?: QualifiedIncarnation): void;
   write(key: SessionDirectoryKey, revision: SourceRevisions, status: WriteStatus, outcome: WriteOutcome, incarnation?: QualifiedIncarnation): void;
   result(key: SessionDirectoryKey, claimId: string, result: MeasuredResult): void;
+  /** finishWakeup resolved: `deleted` true only for its acknowledged delete of this row/lease/generation. */
+  wakeupEnded(key: SessionDirectoryKey, claimId: string, deleted: boolean): void;
 }
 
 type Counts<K extends string> = Record<K, number>;
@@ -286,7 +288,7 @@ export class SummaryMeasurement implements SummaryMeasurementPort {
   private readonly maxSubjects: number;
   private readonly seen = new Set<string>();
   private readonly subjects = new Map<string, Subject>();
-  /** Per tenant key: how many claims finished a wakeup row (its generation restarts after). */
+  /** Per tenant key: acknowledged deletes of its wakeup row (a new row restarts the generation). */
   private readonly wakeupLifetimes = new Map<string, number>();
   /** Tenant keys with authorized but unbound reads, per probe deadline. */
   private readonly unboundReads = { first_readable: new Set<string>(), summary: new Set<string>() };
@@ -415,11 +417,18 @@ export class SummaryMeasurement implements SummaryMeasurementPort {
     if (!tenant || !id(claimId) || !(RESULT_LIST as readonly string[]).includes(result)) return this.invalid();
     if (this.first("result", [tenant, claimId], "result") !== true) return;
     this.c.results[result]++;
-    if (FINISHING_RESULTS.has(result)) {
-      if (this.wakeupLifetimes.has(tenant) || this.wakeupLifetimes.size < this.maxSubjects)
-        this.wakeupLifetimes.set(tenant, (this.wakeupLifetimes.get(tenant) ?? 0) + 1);
-      else this.c.untracked++;
-    }
+  }
+
+  wakeupEnded(key: SessionDirectoryKey, claimId: string, deleted: boolean): void {
+    const tenant = tenantKey(key);
+    if (!tenant || !id(claimId) || typeof deleted !== "boolean") return this.invalid();
+    // Released (rearmed meanwhile) or not proven: the row and its generation live on.
+    if (deleted !== true) return;
+    // One claim ends at most one lifetime, however often it is reported.
+    if (this.first("wakeup_ended", [tenant, claimId]) !== true) return;
+    if (this.wakeupLifetimes.has(tenant) || this.wakeupLifetimes.size < this.maxSubjects)
+      this.wakeupLifetimes.set(tenant, (this.wakeupLifetimes.get(tenant) ?? 0) + 1);
+    else this.c.untracked++;
   }
 
   /** The SLO clock T0. Only a QualifiedNativeCreation; anything else is counted and ignored. */
