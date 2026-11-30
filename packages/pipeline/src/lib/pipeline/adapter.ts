@@ -151,28 +151,37 @@ const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
 export async function readCapped(
   stream: ReadableStream<Uint8Array> | null,
   limit: number,
-  signal?: AbortSignal,
-  abortImmediately: (reason: unknown) => boolean = () => true,
+  stop?: AbortSignal,
+  escalate?: AbortSignal,
 ): Promise<Uint8Array | null> {
-  if (!stream) return new Uint8Array();
-  signal?.throwIfAborted();
+  if (!stream) {
+    escalate?.throwIfAborted();
+    stop?.throwIfAborted();
+    return new Uint8Array();
+  }
   const reader = stream.getReader();
-  let onAbort: (() => void) | undefined;
-  const aborted = signal ? new Promise<never>((_resolve, reject) => {
-    onAbort = () => {
-      // Cancellation is best-effort. A caller enforcing a wall-clock deadline rejects immediately; ordinary
-      // iterator cleanup can instead wait for reader.cancel/read to settle before a successor starts.
-      void reader.cancel(signal.reason).catch(() => {});
-      if (abortImmediately(signal.reason)) reject(signal.reason);
+  let cancellation: Promise<void> | undefined;
+  const cancel = (reason: unknown) => cancellation ??= reader.cancel(reason).catch(() => {});
+  const stopped = stop ? () => { void cancel(stop.reason); } : undefined;
+  let escalated: (() => void) | undefined;
+  const deadline = escalate ? new Promise<never>((_resolve, reject) => {
+    escalated = () => {
+      // Deadline escalation is independent of ordinary iterator cleanup: return promptly even when the
+      // underlying source ignores its first cancellation. Its eventual body is cancelled by the caller.
+      void cancel(escalate.reason);
+      reject(escalate.reason);
     };
-    signal.addEventListener("abort", onAbort, { once: true });
+    escalate.addEventListener("abort", escalated, { once: true });
   }) : undefined;
+  if (stop && stopped) stop.addEventListener("abort", stopped, { once: true });
+  if (stop?.aborted) stopped?.();
+  if (escalate?.aborted) escalated?.();
   const chunks: Uint8Array[] = [];
   let size = 0;
   try {
     while (true) {
       const read = reader.read();
-      const next = aborted ? await Promise.race([read, aborted]) : await read;
+      const next = deadline ? await Promise.race([read, deadline]) : await read;
       if (next.done) break;
       size += next.value.byteLength;
       if (size > limit) {
@@ -181,8 +190,13 @@ export async function readCapped(
       }
       chunks.push(next.value);
     }
+    // A reader can report done before its underlying source's cancel hook settles. Preserve the ordinary
+    // drain guarantee, while allowing the independent deadline promise to detach that cleanup.
+    if (stop?.aborted && cancellation)
+      await (deadline ? Promise.race([cancellation, deadline]) : cancellation);
   } finally {
-    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+    if (stop && stopped) stop.removeEventListener("abort", stopped);
+    if (escalate && escalated) escalate.removeEventListener("abort", escalated);
   }
   const bytes = new Uint8Array(size);
   let offset = 0;

@@ -113,6 +113,16 @@ describe("metadata limit", () => {
 });
 
 describe("fs safety", () => {
+  it("aborts a direct GET body after response headers", async () => {
+    const { store: s } = await store();
+    const key = objectKey("abort/body.bin");
+    await s.put(key, new Uint8Array(4 * 1024 * 1024));
+    const stop = new AbortController();
+    const got = await s.getObject(key, undefined, stop.signal);
+    stop.abort(new Error("body deadline"));
+    await expect(readAll(got.body)).rejects.toThrow(/body deadline|aborted/i);
+  });
+
   it("serializes creates with overwrites so a sidecar never describes another body", async () => {
     const { store: s } = await store();
     for (let i = 0; i < 40; i++) {

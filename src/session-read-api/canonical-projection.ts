@@ -168,7 +168,7 @@ export async function* streamManifestRecords(
     (entry.stored_raw_bytes ?? entry.bytes) > MAX_CHUNK_BYTES;
   // The observer authorizes/reserves every body when its prefetch starts, so the read-byte budget includes
   // bodies buffered ahead of the consumer. A synchronous refusal stops boundedPrefetch's fill at that item.
-  const bodies = boundedPrefetch(chunks, fetchConcurrency, ({ entry, key }, fetchStop) => {
+  const bodies = boundedPrefetch(chunks, fetchConcurrency, ({ entry, key }, fetchStop, deadlineStop) => {
     if (tooLarge(entry))
       throw new PipelineError("chunk_too_large", "a raw chunk exceeds the index limit", false);
     try {
@@ -176,7 +176,7 @@ export async function* streamManifestRecords(
     } catch (error) {
       throw new ChunkObserverError(error);
     }
-    return readChunkBody(store, key, manifest.raw.scrub, maximum, entry.stored_bytes, fetchStop, () => stop?.aborted === true);
+    return readChunkBody(store, key, manifest.raw.scrub, maximum, entry.stored_bytes, fetchStop, deadlineStop);
   }, stop);
   try {
     for (const { entry } of chunks) {

@@ -29,7 +29,7 @@ export const READ_CAPPED_BUFFER_COPY_FACTOR = 2;
 export async function* boundedPrefetch<K, V>(
   keys: readonly K[],
   concurrency: number,
-  fetch: (key: K, signal: AbortSignal) => Promise<V>,
+  fetch: (key: K, signal: AbortSignal, escalate?: AbortSignal) => Promise<V>,
   signal?: AbortSignal,
 ): AsyncGenerator<V, void, undefined> {
   const stop = new AbortController();
@@ -44,7 +44,7 @@ export async function* boundedPrefetch<K, V>(
   try {
     stop.signal.throwIfAborted();
     if (!(concurrency > 1)) {
-      for (const key of keys) yield await fetch(key, stop.signal);
+      for (const key of keys) yield await fetch(key, stop.signal, signal);
       return;
     }
     // FIFO of started fetches: started and taken in index order, so window[0] is item i.
@@ -55,7 +55,7 @@ export async function* boundedPrefetch<K, V>(
       // fill at that item. Earlier started positions retain their ordered result; no later fetch is launched.
       let p: Promise<V>;
       try {
-        p = Promise.resolve(fetch(keys[i]!, stop.signal));
+        p = Promise.resolve(fetch(keys[i]!, stop.signal, signal));
       } catch (error) {
         p = Promise.reject(error);
         terminal = true;
@@ -74,11 +74,11 @@ export async function* boundedPrefetch<K, V>(
       fill();
     }
   } finally {
-    if (signal) signal.removeEventListener("abort", externalAbort);
     stop.abort();
-    // Every supported object-store transport receives this signal. Waiting here drains their rejected requests
-    // and cancelled bodies before a successor iterator can start another window.
+    // Drain ordinary cleanup before a successor iterator starts. If a non-cooperative request remains, the
+    // independent external deadline signal escalates readChunkBody and bounds this wait; its late body is cancelled.
     await Promise.allSettled(window);
+    if (signal) signal.removeEventListener("abort", externalAbort);
     window.length = 0;
   }
 }
@@ -91,46 +91,55 @@ export async function* boundedPrefetch<K, V>(
  */
 export async function readChunkBody(
   store: ObjectStore, key: ObjectKey, marker: unknown, maximum: number | undefined, limit: number, stop: AbortSignal,
-  abortImmediately: () => boolean = () => false,
+  escalate?: AbortSignal,
 ): Promise<Uint8Array | null> {
+  escalate?.throwIfAborted();
   stop.throwIfAborted();
   const pending = store.getObject(key, undefined, stop);
   const object = await new Promise<Awaited<typeof pending>>((resolve, reject) => {
     let settled = false;
-    const aborted = () => {
-      if (settled || !abortImmediately()) return;
+    const finishAbort = (reason: unknown) => {
+      if (settled) return;
       settled = true;
-      reject(stop.reason);
+      reject(reason);
     };
-    stop.addEventListener("abort", aborted, { once: true });
-    if (stop.aborted) aborted();
+    // The ordinary stop asks the transport to cancel and then drains it. A later wall-clock deadline must still
+    // be able to detach this wrapper even though AbortController cannot fire the ordinary signal twice.
+    const stopped = () => { if (escalate?.aborted) finishAbort(escalate.reason); };
+    const escalated = () => finishAbort(escalate?.reason);
+    stop.addEventListener("abort", stopped, { once: true });
+    escalate?.addEventListener("abort", escalated, { once: true });
+    if (escalate?.aborted) escalated();
     pending.then((value) => {
-      stop.removeEventListener("abort", aborted);
-      if (settled || stop.aborted) {
+      stop.removeEventListener("abort", stopped);
+      escalate?.removeEventListener("abort", escalated);
+      if (settled || stop.aborted || escalate?.aborted) {
         // A store that cannot cancel its header request may still return later. Drop that body without
         // retaining it, while the deadline result itself remains prompt.
-        void value.body.cancel(stop.reason).catch(() => {});
+        void value.body.cancel(escalate?.reason ?? stop.reason).catch(() => {});
         if (!settled) {
           settled = true;
-          reject(stop.reason);
+          reject(escalate?.reason ?? stop.reason);
         }
         return;
       }
       settled = true;
       resolve(value);
     }, (error) => {
-      stop.removeEventListener("abort", aborted);
+      stop.removeEventListener("abort", stopped);
+      escalate?.removeEventListener("abort", escalated);
       if (settled) return;
       settled = true;
-      reject(stop.aborted ? stop.reason : error);
+      reject(escalate?.aborted ? escalate.reason : stop.aborted ? stop.reason : error);
     });
   });
-  stop.throwIfAborted();
   try {
-    const bytes = await readCapped(await readerChunkBody(object, marker, maximum), limit, stop, abortImmediately);
+    const bytes = await readCapped(await readerChunkBody(object, marker, maximum), limit, stop, escalate);
+    escalate?.throwIfAborted();
     stop.throwIfAborted();
     return bytes;
   } catch (error) {
+    escalate?.throwIfAborted();
     stop.throwIfAborted();
     throw error;
   }

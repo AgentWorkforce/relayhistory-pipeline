@@ -292,9 +292,10 @@ export class FsTransport implements Transport {
         `${key}: range past end of object`,
       );
     }
-    const stream = handle.createReadStream(
-      range ? { start: range.start, end: range.end - 1 } : {},
-    );
+    const stream = handle.createReadStream({
+      ...(range ? { start: range.start, end: range.end - 1 } : {}),
+      ...(signal ? { signal } : {}),
+    });
     return {
       meta: meta(key, st, await this.#readMetadata(key, eTag(st))),
       body: Readable.toWeb(stream) as unknown as ByteStream,
