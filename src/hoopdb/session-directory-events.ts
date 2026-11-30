@@ -473,13 +473,79 @@ export function directoryEventsFromProjection(
   for (const row of input) builder.add(row);
   return builder.finish();
 }
+/**
+ * Why a directory event write was refused, as a fixed enum and nothing else: no
+ * identifier, manifest key or revision value ever rides on it. Each single reason
+ * names one guard group of the conditional write; `multiple` means two or more
+ * groups were independently proven false; `indeterminate` means the statement's
+ * own results cannot isolate one cause (one proven failure beside an unevaluable
+ * group, nothing proven, or every group true yet no row updated).
+ */
+export const DIRECTORY_GUARD_REASONS = [
+  "marker",
+  "target",
+  "sources",
+  "identity",
+  "epoch",
+  "multiple",
+  "indeterminate",
+] as const;
+export type DirectoryGuardReason = (typeof DIRECTORY_GUARD_REASONS)[number];
+/** The guard groups of writeDirectoryEvents' UPDATE, in no meaningful order. */
+const GUARD_GROUPS = ["marker", "target", "sources", "identity", "epoch"] as const;
+type GuardGroup = (typeof GUARD_GROUPS)[number];
+/** true / false as proven by the write statement itself; null when unevaluable. */
+export type DirectoryGuardVector = Record<GuardGroup, boolean | null>;
+export interface DirectoryWriteResult {
+  /** Authoritative: true exactly when the conditional UPDATE returned a row. */
+  written: boolean;
+  /** Diagnostic only, present only on refusal. Never drives control flow. */
+  guardReason?: DirectoryGuardReason;
+}
+
+/**
+ * Order-independent classification of a refused write's guard vector: counts
+ * proven failures, never picks the first one by SQL or group order.
+ */
+export function classifyDirectoryGuard(
+  vector: DirectoryGuardVector,
+): DirectoryGuardReason {
+  const failed = GUARD_GROUPS.filter((g) => vector[g] === false);
+  if (failed.length >= 2) return "multiple";
+  if (
+    failed.length === 1 &&
+    GUARD_GROUPS.every((g) => g === failed[0] || vector[g] === true)
+  )
+    return failed[0]!;
+  return "indeterminate";
+}
+
+/** A driver value is a proven predicate only as a real boolean; anything else is unevaluable. */
+const proven = (value: unknown): boolean | null =>
+  value === true ? true : value === false ? false : null;
+
 /** Lock/fence against tombstones and compare the entire live source set. A
- * concurrent pointer change invalidates readiness in its own transaction. */
+ * concurrent pointer change invalidates readiness in its own transaction.
+ *
+ * On refusal the same statement also returns each guard group's value, computed
+ * from the CTE results the UPDATE itself used (captured/marker lock counts, the
+ * locked live target and its epoch, the one evaluation of the source aggregate),
+ * never from a later read:
+ *   marker   at least one marker locked, and as many locked as captured
+ *   target   a live directory target was locked (unevaluable unless marker holds:
+ *            `live` joins `marker`, so an empty `live` cannot tell them apart)
+ *   sources  the live manifest/revision map and count equal the expected ones
+ *            (an empty live set is a proven mismatch: the expected set is never empty)
+ *   identity the live sources resolve to the one canonical id (unevaluable without
+ *            a live source)
+ *   epoch    the locked target's projection epoch equals the expected one
+ *            (unevaluable without a locked target)
+ */
 export async function writeDirectoryEvents(
   db: SqlExecutor,
   key: SessionDirectoryKey,
   input: DirectoryEventInput,
-): Promise<{ written: boolean }> {
+): Promise<DirectoryWriteResult> {
   const expected = Object.fromEntries(
     input.sources.map((s) => [s.manifestKey, String(count(s.revision))]),
   );
@@ -489,7 +555,14 @@ export async function writeDirectoryEvents(
   )
     invalid();
   const e = input.events;
-  const { rows } = await db.query<{ written: boolean }>(
+  const { rows } = await db.query<{
+    written: boolean;
+    guard_marker: boolean | null;
+    guard_target: boolean | null;
+    guard_sources: boolean | null;
+    guard_identity: boolean | null;
+    guard_epoch: boolean | null;
+  }>(
     `WITH captured AS MATERIALIZED (
     SELECT m.source_session_id,m.epoch FROM sessions.session_directory_event_pending m
     WHERE m.org_id=$1 AND m.workspace_id=$2 AND m.harness=$3 AND m.source_session_id IN (
@@ -501,10 +574,10 @@ export async function writeDirectoryEvents(
       AND (m.source_session_id,m.epoch) IN(SELECT source_session_id,epoch FROM captured)
       ORDER BY source_session_id FOR UPDATE
   ), live AS MATERIALIZED (
-    SELECT d.org_id,d.workspace_id,d.harness,d.session_id FROM sessions.session_directory d,marker m
+    SELECT d.org_id,d.workspace_id,d.harness,d.session_id,d.event_projection_epoch FROM sessions.session_directory d,marker m
     WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id IN($4,$5) AND d.deleted_at IS NULL AND (SELECT count(*) FROM marker)=(SELECT count(*) FROM captured)
     ORDER BY (d.session_id=$4) DESC LIMIT 1 FOR UPDATE OF d
-  ), sources AS (
+  ), sources AS MATERIALIZED (
     SELECT jsonb_object_agg(p.manifest_key,p.revision::text) AS revisions,count(*) AS n,
       count(DISTINCT coalesce(p.canonical_session_id,p.session_id)) AS identities,
       min(coalesce(p.canonical_session_id,p.session_id)) AS canonical_id
@@ -534,7 +607,15 @@ export async function writeDirectoryEvents(
     INSERT INTO sessions.session_directory_event_times(org_id,workspace_id,harness,session_id,event_ts)
     SELECT u.org_id,u.workspace_id,u.harness,u.session_id,x.ts FROM updated u,unnest($25::timestamptz[]) x(ts)
     ON CONFLICT DO NOTHING
-  ) SELECT EXISTS(SELECT 1 FROM updated) AS written`,
+  ), guard AS (
+    SELECT (SELECT count(*) FROM marker)>0 AND (SELECT count(*) FROM marker)=(SELECT count(*) FROM captured) AS marker_ok
+  ) SELECT EXISTS(SELECT 1 FROM updated) AS written,
+    g.marker_ok AS guard_marker,
+    CASE WHEN g.marker_ok THEN EXISTS(SELECT 1 FROM live) END AS guard_target,
+    (s.revisions IS NOT DISTINCT FROM $6::jsonb AND s.n=$23::integer) AS guard_sources,
+    CASE WHEN s.n>0 THEN s.identities=1 AND s.canonical_id=$4 END AS guard_identity,
+    (SELECT l.event_projection_epoch=$24::bigint FROM live l) AS guard_epoch
+  FROM guard g,sources s`,
     [
       key.orgId,
       key.workspaceId,
@@ -570,7 +651,18 @@ export async function writeDirectoryEvents(
       e.projectEvent !== null,
     ],
   );
-  return { written: rows[0]?.written === true };
+  const row = rows[0];
+  if (row?.written === true) return { written: true };
+  return {
+    written: false,
+    guardReason: classifyDirectoryGuard({
+      marker: proven(row?.guard_marker),
+      target: proven(row?.guard_target),
+      sources: proven(row?.guard_sources),
+      identity: proven(row?.guard_identity),
+      epoch: proven(row?.guard_epoch),
+    }),
+  };
 }
 
 /** Incomplete passes invalidate readiness without erasing the last good metadata. */

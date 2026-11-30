@@ -5,8 +5,12 @@ import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  DIRECTORY_GUARD_REASONS,
+  classifyDirectoryGuard,
   directoryEventsFromProjection,
   writeDirectoryEvents,
+  type DirectoryGuardReason,
+  type DirectoryGuardVector,
 } from "../session-directory-events.ts";
 import { projectSessionDirectory } from "../session-directory-projector.ts";
 import { SESSION_BOOTSTRAP_FILES } from "../session-bootstrap-chain.ts";
@@ -232,7 +236,7 @@ describe("directory event writer fencing", () => {
         sources,
         events,
       }),
-    ).toEqual({ written: false });
+    ).toEqual({ written: false, guardReason: "multiple" });
   });
   test("mutation epoch rejects a writer even if a stale statement sees the old source set", async () => {
     await seed();
@@ -246,7 +250,7 @@ describe("directory event writer fencing", () => {
         sources,
         events: directoryEventsFromProjection([row()]),
       }),
-    ).toEqual({ written: false });
+    ).toEqual({ written: false, guardReason: "epoch" });
     expect(
       await writeDirectoryEvents(db as never, key, {
         sourceSessionId: "s1",
@@ -641,7 +645,232 @@ describe("directory event writer fencing", () => {
           events: directoryEventsFromProjection([row()]),
         },
       ),
-    ).toEqual({ written: false });
+    ).toEqual({ written: false, guardReason: "sources" });
+  });
+  describe("refusal guard diagnostic (T95): derived from the write statement's own results", () => {
+    const GUARD_COLUMNS = [
+      "guard_marker",
+      "guard_target",
+      "guard_sources",
+      "guard_identity",
+      "guard_epoch",
+    ] as const;
+    /** Runs the writer and returns its result with the raw guard vector the statement itself returned. */
+    async function attempt(
+      over: Partial<{ sources: typeof sources; expectedEpoch: string }> = {},
+    ) {
+      const returned: Record<string, unknown>[] = [];
+      const spy = {
+        async query(text: string, params?: unknown[]) {
+          const result = await db.query(text, params);
+          returned.push(result.rows[0] as Record<string, unknown>);
+          return result;
+        },
+      };
+      const result = await writeDirectoryEvents(spy as never, key, {
+        sourceSessionId: "s1",
+        expectedEpoch: over.expectedEpoch ?? "0",
+        sources: over.sources ?? sources,
+        events: directoryEventsFromProjection([row()]),
+      });
+      expect(returned).toHaveLength(1);
+      const vector = Object.fromEntries(
+        GUARD_COLUMNS.map((c) => [c.slice("guard_".length), returned[0]![c]]),
+      );
+      return { result, vector };
+    }
+    /** Everything a refused write must leave untouched: markers, the directory row and its event times. */
+    async function state() {
+      return {
+        pending: (
+          await db.query(
+            "SELECT source_session_id,epoch::text,dirty FROM sessions.session_directory_event_pending ORDER BY 1",
+          )
+        ).rows,
+        directory: (
+          await db.query(
+            "SELECT session_id,deleted_at IS NULL AS live,event_count,event_projection_ready,event_projection_version,event_projection_epoch::text,event_projection_sources FROM sessions.session_directory ORDER BY 1",
+          )
+        ).rows,
+        times: (
+          await db.query(
+            "SELECT count(*)::int AS n FROM sessions.session_directory_event_times",
+          )
+        ).rows,
+      };
+    }
+    const refusals: unknown[] = [];
+    async function refused(
+      over: Parameters<typeof attempt>[0],
+      reason: string,
+      vector: Record<string, boolean | null>,
+    ) {
+      const before = await state();
+      const got = await attempt(over);
+      refusals.push(got.result);
+      expect(got.result).toEqual({ written: false, guardReason: reason });
+      expect(got.vector).toEqual(vector);
+      // The refusal changes nothing: pending markers stay dirty, readiness and metadata stay as they were.
+      expect(await state()).toEqual(before);
+      return before;
+    }
+
+    test("a valid write carries no guardReason and every group is true", async () => {
+      await seed();
+      const got = await attempt();
+      expect(got.result).toEqual({ written: true });
+      expect("guardReason" in got.result).toBe(false);
+      expect(got.vector).toEqual({
+        marker: true,
+        target: true,
+        sources: true,
+        identity: true,
+        epoch: true,
+      });
+      expect(
+        (
+          await db.query(
+            "SELECT count(*)::int AS n FROM sessions.session_directory_event_pending WHERE dirty",
+          )
+        ).rows[0],
+      ).toEqual({ n: 0 });
+    });
+    test("isolated stale epoch: epoch", async () => {
+      await seed();
+      await db.exec(
+        "UPDATE sessions.session_directory SET event_projection_epoch=1,event_projection_ready=false",
+      );
+      const before = await refused({ expectedEpoch: "0" }, "epoch", {
+        marker: true,
+        target: true,
+        sources: true,
+        identity: true,
+        epoch: false,
+      });
+      expect(before.pending).toEqual([
+        { source_session_id: "s1", epoch: expect.any(String), dirty: true },
+      ]);
+    });
+    test("isolated source revision or source-set mismatch: sources", async () => {
+      const only = {
+        marker: true,
+        target: true,
+        sources: false,
+        identity: true,
+        epoch: true,
+      };
+      await seed();
+      await refused(
+        { sources: [{ manifestKey: "key1", revision: "2" }] },
+        "sources",
+        only,
+      );
+      await refused(
+        { sources: [...sources, { manifestKey: "key2", revision: "1" }] },
+        "sources",
+        only,
+      );
+      await refused(
+        { sources: [{ manifestKey: "other", revision: "1" }] },
+        "sources",
+        only,
+      );
+    });
+    test("two proven mismatches yield multiple, whichever is applied first", async () => {
+      const epoch =
+        "UPDATE sessions.session_directory SET event_projection_epoch=event_projection_epoch+1,event_projection_ready=false";
+      const revision = "UPDATE sessions.session_index SET revision=2";
+      for (const order of [
+        [epoch, revision],
+        [revision, epoch],
+      ]) {
+        await seed();
+        for (const sql of order) await db.exec(sql);
+        const got = await attempt();
+        refusals.push(got.result);
+        expect(got.result).toEqual({ written: false, guardReason: "multiple" });
+        expect(got.vector).toMatchObject({ sources: false, epoch: false });
+      }
+      // Input-side mismatch of both groups at once, in either argument order of the same facts.
+      await seed();
+      await db.exec(
+        "UPDATE sessions.session_directory SET event_projection_epoch=1,event_projection_ready=false",
+      );
+      await refused(
+        { expectedEpoch: "0", sources: [{ manifestKey: "key1", revision: "2" }] },
+        "multiple",
+        { marker: true, target: true, sources: false, identity: true, epoch: false },
+      );
+    });
+    test("one proven mismatch beside unavailable evidence: indeterminate; a second proven one: multiple", async () => {
+      // No marker to lock: `live` joins `marker`, so the target (and its epoch) cannot be evaluated.
+      // The statement cannot tell a marker refusal from a missing target, so it does not guess.
+      await seed();
+      await db.exec("DELETE FROM sessions.session_directory_event_pending");
+      await refused({}, "indeterminate", {
+        marker: false,
+        target: null,
+        sources: true,
+        identity: true,
+        epoch: null,
+      });
+      // The source mismatch is proven independently of the marker: two proven failures.
+      await refused(
+        { sources: [{ manifestKey: "key1", revision: "2" }] },
+        "multiple",
+        { marker: false, target: null, sources: false, identity: true, epoch: null },
+      );
+    });
+    test("missing directory target: target false, dependent epoch unevaluable, so indeterminate", async () => {
+      await seed();
+      await db.exec(
+        "UPDATE sessions.session_directory SET deleted_at=now() WHERE session_id='s1'",
+      );
+      await refused({}, "indeterminate", {
+        marker: true,
+        target: false,
+        sources: true,
+        identity: true,
+        epoch: null,
+      });
+      await seed();
+      await db.exec("DELETE FROM sessions.session_directory");
+      await refused({}, "indeterminate", {
+        marker: true,
+        target: false,
+        sources: true,
+        identity: true,
+        epoch: null,
+      });
+    });
+    test("no live source: absent markers and an absent source set are proven, identity is not", async () => {
+      await seed();
+      await db.exec(
+        "UPDATE sessions.session_index SET deleted_at=now() WHERE session_id='s1'",
+      );
+      const got = await attempt();
+      refusals.push(got.result);
+      expect(got.result).toEqual({ written: false, guardReason: "multiple" });
+      expect(got.vector).toMatchObject({
+        marker: false,
+        target: null,
+        sources: false,
+        identity: null,
+        epoch: null,
+      });
+    });
+    test("labels are the fixed enum only: no identifier, manifest key or revision value", () => {
+      expect(refusals.length).toBeGreaterThan(5);
+      for (const r of refusals) {
+        expect(Object.keys(r as object).sort()).toEqual(["guardReason", "written"]);
+        expect(DIRECTORY_GUARD_REASONS).toContain(
+          (r as { guardReason: DirectoryGuardReason }).guardReason,
+        );
+        const text = JSON.stringify(r);
+        for (const secret of ["org-a", "ws-a", "codex", "s1", "key1", "key2", "other", "019a1f3c"])
+          expect(text).not.toContain(secret);
+      }
+    });
   });
   test("tombstones clear aggregates and a late writer cannot restore them", async () => {
     await seed();
@@ -683,7 +912,7 @@ describe("directory event writer fencing", () => {
         sources,
         events,
       }),
-    ).toEqual({ written: false });
+    ).toEqual({ written: false, guardReason: "multiple" });
   });
   test("new machine pointers invalidate readiness even before their aggregate pass", async () => {
     await seed();
@@ -780,4 +1009,90 @@ describe("directory event writer fencing", () => {
       ).rows[0],
     ).toEqual({ n: 40 });
   }, 120000);
+});
+describe("directory write guard classification (T95)", () => {
+  const GROUPS = ["marker", "target", "sources", "identity", "epoch"] as const;
+  const allTrue = (): DirectoryGuardVector => ({
+    marker: true,
+    target: true,
+    sources: true,
+    identity: true,
+    epoch: true,
+  });
+  function permutations<T>(items: readonly T[]): T[][] {
+    if (items.length <= 1) return [[...items]];
+    return items.flatMap((item, i) =>
+      permutations([...items.slice(0, i), ...items.slice(i + 1)]).map((rest) => [item, ...rest]),
+    );
+  }
+  /** The same vector with its groups inserted in a given order: the result must not depend on it. */
+  const ordered = (v: DirectoryGuardVector, order: readonly string[]) =>
+    Object.fromEntries(order.map((g) => [g, v[g as keyof DirectoryGuardVector]])) as DirectoryGuardVector;
+
+  test("exactly one proven failure with every other group true names that group", () => {
+    for (const g of GROUPS)
+      for (const order of permutations(GROUPS))
+        expect(classifyDirectoryGuard(ordered({ ...allTrue(), [g]: false }, order))).toBe(g);
+  });
+  test("two or more proven failures are multiple in every evaluation order, even beside an unevaluable group", () => {
+    for (const a of GROUPS)
+      for (const b of GROUPS) {
+        if (a === b) continue;
+        const v = { ...allTrue(), [a]: false, [b]: false };
+        for (const order of permutations(GROUPS)) expect(classifyDirectoryGuard(ordered(v, order))).toBe("multiple");
+        for (const c of GROUPS)
+          if (c !== a && c !== b) expect(classifyDirectoryGuard({ ...v, [c]: null })).toBe("multiple");
+      }
+  });
+  test("one proven failure beside an unevaluable group, nothing proven, or all true is indeterminate", () => {
+    for (const a of GROUPS)
+      for (const b of GROUPS)
+        if (a !== b) expect(classifyDirectoryGuard({ ...allTrue(), [a]: false, [b]: null })).toBe("indeterminate");
+    expect(
+      classifyDirectoryGuard({ marker: null, target: null, sources: null, identity: null, epoch: null }),
+    ).toBe("indeterminate");
+    expect(classifyDirectoryGuard(allTrue())).toBe("indeterminate");
+    expect(classifyDirectoryGuard({ ...allTrue(), epoch: null })).toBe("indeterminate");
+  });
+
+  /** A statement result as a driver would hand it back, without a database. */
+  const executor = (rows: unknown[]) => ({ query: async () => ({ rows }) }) as never;
+  const input = {
+    sourceSessionId: "s1",
+    expectedEpoch: "0",
+    sources: [{ manifestKey: "key1", revision: "1" }],
+    events: directoryEventsFromProjection([row()]),
+  };
+  const vectorRow = (written: boolean, values: Partial<Record<string, unknown>> = {}) => ({
+    written,
+    guard_marker: true,
+    guard_target: true,
+    guard_sources: true,
+    guard_identity: true,
+    guard_epoch: true,
+    ...values,
+  });
+  test("all groups true yet no updated row: indeterminate, never a guessed group", async () => {
+    expect(await writeDirectoryEvents(executor([vectorRow(false)]), key, input)).toEqual({
+      written: false,
+      guardReason: "indeterminate",
+    });
+  });
+  test("the written boolean stays authoritative over the diagnostic vector", async () => {
+    expect(
+      await writeDirectoryEvents(executor([vectorRow(true, { guard_epoch: false, guard_sources: false })]), key, input),
+    ).toEqual({ written: true });
+    expect(await writeDirectoryEvents(executor([vectorRow(false, { guard_epoch: false })]), key, input)).toEqual({
+      written: false,
+      guardReason: "epoch",
+    });
+    // No row, or values that are not real booleans, prove nothing.
+    expect(await writeDirectoryEvents(executor([]), key, input)).toEqual({
+      written: false,
+      guardReason: "indeterminate",
+    });
+    expect(
+      await writeDirectoryEvents(executor([vectorRow(false, { guard_epoch: "f", guard_target: 0 })]), key, input),
+    ).toEqual({ written: false, guardReason: "indeterminate" });
+  });
 });

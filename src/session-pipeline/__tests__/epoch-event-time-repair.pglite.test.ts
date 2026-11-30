@@ -127,7 +127,7 @@ describe("repairEpochEventTimes (real migrations)", () => {
     const stale = await epochOf("ws-a", "s-bug");
     await repairEpochEventTimes(db, { apply: true, pageSize: 200 });
     // An old-code pass that read the epoch before the mark cannot make the session ready over the epoch rows.
-    expect(await pass("ws-a", "s-bug", [EPOCH, REAL], stale)).toEqual({ written: false });
+    expect(await pass("ws-a", "s-bug", [EPOCH, REAL], stale)).toEqual({ written: false, guardReason: "epoch" });
     // The fixed projection: the ts_ms 0 event and its child take the delivery time.
     expect(await pass("ws-a", "s-bug", [REAL, REAL, REAL])).toEqual({ written: true });
     expect(await pass("ws-b", "s-bug-b", [REAL])).toEqual({ written: true });

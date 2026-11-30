@@ -31,7 +31,7 @@ import { CONSUMER_WORKER, outputFactsDeps } from "../consumer-service.ts";
 import { droppedFanout } from "../pointer.ts";
 import type { SearchProjectionState, SearchServiceBinding } from "../search-adapter.ts";
 import {
-  indexSearchScope, searchIndexStagedOn, searchIndexStagedStartup, searchIndexStreamStartup, STAGED_FACTS_CHUNK, STAGED_FACTS_RECORD_BYTES_CAP, STAGED_FACTS_WIDE_TEXT_WEIGHT, STAGED_REFUSAL_MAX_ENTRIES, STAGED_REFUSAL_TTL_MS, StagedRefusals, stagedRefusalKey,
+  indexSearchScope, searchIndexPhaseMetrics, searchIndexStagedOn, searchIndexStagedStartup, searchIndexStreamStartup, STAGED_FACTS_CHUNK, STAGED_FACTS_RECORD_BYTES_CAP, STAGED_FACTS_WIDE_TEXT_WEIGHT, STAGED_REFUSAL_MAX_ENTRIES, STAGED_REFUSAL_TTL_MS, StagedRefusals, stagedRefusalKey,
   type SearchIndexDeps, type SearchIndexResult, type StagedReconcile,
 } from "../search-index.ts";
 import {
@@ -256,6 +256,21 @@ describe("staged output facts through the consumer wiring", () => {
     expect([await r.count("search_reconcile_runs_v1"), await r.count("staged_facts_runs_v1"), await r.count("staged_facts_v1")]).toEqual([0, 0, 0]);
     expect(await r.facts()).toEqual(await w.facts());
     expect((await r.facts()).facts.some((f) => JSON.parse(f).fact_key === "gone")).toBe(true);
+  }, 180_000);
+
+  test("T95: a refused directory write's guardReason is counted on the whole and staged paths; reason code and invalidation as before", async () => {
+    const refuse = { writeEvents: async () => ({ written: false, guardReason: "sources" }) } as unknown as Partial<SearchIndexDeps>;
+    const w = await withFacts();
+    const wholeMetrics = searchIndexPhaseMetrics();
+    const whole = await w.pass({ ...FACTS, ...refuse, metrics: wholeMetrics });
+    expect(whole).toMatchObject({ complete: false, reasons: ["directory_event_sources_changed"] });
+    expect(wholeMetrics.directoryGuardRefusals).toEqual({ sources: 1 });
+    const r = await withFacts();
+    const stagedMetrics = searchIndexPhaseMetrics();
+    const out = await r.pass({ ...FACTS, ...refuse, metrics: stagedMetrics, limits: STAGED_LIMITS, stream: UNLIMITED, staged: stagedOn() });
+    expect(out).toMatchObject({ complete: false });
+    expect(out.reasons).toContain("directory_event_sources_changed");
+    expect(stagedMetrics.directoryGuardRefusals).toEqual({ sources: 1 });
   }, 180_000);
 
   test("a chunk that cannot be staged: the run abandons as output_facts_chunk_unstageable and writes no facts; with room again it converges", async () => {

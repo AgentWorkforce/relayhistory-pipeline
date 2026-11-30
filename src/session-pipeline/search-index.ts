@@ -71,7 +71,7 @@ import { EVENTS_TABLE, SESSION_STATE_TABLE } from "./vendor/search-index/schema.
 import { chNow, deleteRows, windowStart, type PendingDelete } from "./vendor/search-index/reconcile.ts";
 import { scopeLockKey, type SessionScope } from "./pointer.ts";
 import { directoryCatalogWriter, type writeDirectoryCatalog } from "../hoopdb/session-directory-catalog.ts";
-import { writeDirectoryEvents, invalidateDirectoryEvents, completeErasedDirectoryEvents } from "../hoopdb/session-directory-events.ts";
+import { writeDirectoryEvents, invalidateDirectoryEvents, completeErasedDirectoryEvents, DIRECTORY_GUARD_REASONS, type DirectoryGuardReason, type DirectoryWriteResult } from "../hoopdb/session-directory-events.ts";
 import { outputFactsComplete, outputFactsFromScope, passVersion, type OutputFactsScope } from "./output-facts.ts";
 import {
   clickhouseOutputFactsStore,
@@ -225,6 +225,11 @@ export interface SearchIndexPhaseMetrics {
   lockedApplyMs: number;
   writeCalls: number;
   writeBatches: number;
+  /**
+   * Refused directory event writes (reason directory_event_sources_changed), counted per
+   * writeDirectoryEvents guardReason. Only the fixed enum keys; created on the first refusal.
+   */
+  directoryGuardRefusals?: Partial<Record<DirectoryGuardReason, number>>;
 }
 
 export const searchIndexPhaseMetrics = (): SearchIndexPhaseMetrics => ({
@@ -234,6 +239,14 @@ export const searchIndexPhaseMetrics = (): SearchIndexPhaseMetrics => ({
   writeCalls: 0,
   writeBatches: 0,
 });
+
+/** Counts a refused directory write under its fixed guard reason; never a free-form label. */
+function countDirectoryGuard(metrics: SearchIndexPhaseMetrics | undefined, result: DirectoryWriteResult): void {
+  const reason = result.guardReason;
+  if (!metrics || result.written || !reason || !DIRECTORY_GUARD_REASONS.includes(reason)) return;
+  const counts = (metrics.directoryGuardRefusals ??= {});
+  counts[reason] = (counts[reason] ?? 0) + 1;
+}
 
 async function measurePhase<T>(metrics: SearchIndexPhaseMetrics | undefined, field: "sourceReadMs" | "indexScanMs", work: () => Promise<T>): Promise<T> {
   if (!metrics) return work();
@@ -848,7 +861,7 @@ async function indexSearchScopeBase(scope: SessionScope, deps: SearchIndexDeps, 
       const directoryKey={orgId:scope.orgId,workspaceId:scope.workspaceId,harness:scope.harness,sessionId:pointerSnapshot.canonicalId};
       const written=await (deps.writeEvents??writeDirectoryEvents)(tx,directoryKey,{sourceSessionId:scope.sessionId,expectedEpoch:pointerSnapshot.epoch,sources:s3.sources,events:s3.events});
       if(written.written)await (deps.writeCatalog??directoryCatalogWriter(deps.desktopCatalog===true))(tx,directoryKey,s3.catalog,{expectedEpoch:pointerSnapshot.epoch,sourceSessionId:scope.sessionId});
-      else {complete=false;s3.reasons.push("directory_event_sources_changed");await invalidateDirectoryEvents(tx,scope);}
+      else {complete=false;s3.reasons.push("directory_event_sources_changed");countDirectoryGuard(deps.metrics,written);await invalidateDirectoryEvents(tx,scope);}
     }
     let outputFacts: SearchIndexResult["outputFacts"];
     if (deps.outputFacts) {
@@ -1050,6 +1063,7 @@ async function stagedSearchScopeRun(
         else {
           complete = false;
           reasons.push("directory_event_sources_changed");
+          countDirectoryGuard(deps.metrics, written);
           await invalidateDirectoryEvents(tx, scope);
         }
       }
@@ -1523,6 +1537,7 @@ async function streamedReconcile(
     else {
       complete = false;
       reasons.push("directory_event_sources_changed");
+      countDirectoryGuard(deps.metrics, written);
       await invalidateDirectoryEvents(tx, scope);
     }
   }

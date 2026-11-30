@@ -16,7 +16,7 @@ import { composeSearchService } from "../../shared/search-composition.ts";
 import type { SearchProjectionState } from "../search-adapter.ts";
 import {
   STREAM_READ_CEILING, assertStagedSearchIndex, indexSearchScope, searchIndexStreamBudgetWarning, searchIndexStreamFlag, searchIndexStreamFloor, searchIndexStreamFromEnv,
-  searchIndexStreamStartup, type SearchIndexDeps,
+  searchIndexPhaseMetrics, searchIndexStreamStartup, type SearchIndexDeps,
 } from "../search-index.ts";
 import { STREAM_DEADLINE, STREAM_KEYED_RECORDS_CAP, STREAM_READ_BYTES_BUDGET, STREAM_READ_EVENTS_BUDGET, STREAM_SOURCE_CHANGED } from "../../session-read-api/canonical-stream-projection.ts";
 import {
@@ -486,6 +486,40 @@ async function addStale(b: Awaited<ReturnType<typeof backend>>, n: number) {
 }
 
 const STAGED = { keyedRecordsCap: 10_000 };
+
+// The staged run's refusal is covered in staged-facts-wiring.pglite.test.ts (it needs the real staged tables).
+test("a refused directory write keeps directory_event_sources_changed and invalidation, and counts only its fixed guard reason (T95)", async () => {
+  const x = await scope(generate(31));
+  const cases: Array<[string, Partial<SearchIndexDeps>]> = [
+    ["whole", {}],
+    ["streamed", { limits: TINY, stream: UNLIMITED }],
+  ];
+  for (const [path, extra] of cases) {
+    const reasons = ["epoch", "multiple", "not-a-reason"];
+    const b = await backend(x, {
+      ...extra,
+      writeEvents: (async () => ({ written: false, guardReason: reasons.shift() })) as never,
+    });
+    const metrics = searchIndexPhaseMetrics();
+    for (let i = 0; i < 3; i++) {
+      b.sb.calls.length = 0;
+      const r = await indexSearchScope(SCOPE, { ...b.deps, metrics });
+      expect([path, r.complete, r.reasons]).toEqual([path, false, ["directory_event_sources_changed"]]);
+      expect(b.catalog).toEqual([]);
+      expect(b.sb.calls.filter((c) => c.includes("SET event_projection_ready=false"))).toHaveLength(1);
+    }
+    // Aggregate counts under the fixed enum only: a label outside it is dropped, never stored.
+    expect([path, metrics.directoryGuardRefusals]).toEqual([path, { epoch: 1, multiple: 1 }]);
+    expect(Object.keys(metrics).sort()).toEqual(
+      ["directoryGuardRefusals", "indexScanMs", "lockedApplyMs", "sourceReadMs", "writeBatches", "writeCalls"],
+    );
+  }
+  // A refusal without a guardReason (an older writer or a seam) counts nothing and leaves the shape as before.
+  const b = await backend(x, { writeEvents: (async () => ({ written: false })) as never });
+  const metrics = searchIndexPhaseMetrics();
+  expect(await indexSearchScope(SCOPE, { ...b.deps, metrics })).toMatchObject({ complete: false, reasons: ["directory_event_sources_changed"] });
+  expect("directoryGuardRefusals" in metrics).toBe(false);
+}, 120_000);
 
 test("staged on: a whole read with more index rows than SEARCH_INDEX_MAX_ROWS is scanned in pages and ends complete", async () => {
   const x = await scope(generate(52));
