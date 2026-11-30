@@ -31,7 +31,7 @@ typed lifecycle facts, one event stream per invocation, and exports them:
 | `org`, `workspace` | the tenant the invocation ran under | no (as a binding) |
 | `requestId` | the originating request, when the spawn came from one | no |
 | `requesterUserId`, `launcherUserId`, `ownerUserId` | the Control users who asked, who launched and who owns the agent. Distinct roles, each NULLABLE, with an evidence source per field: `requester` from the originating request record, `launcher` from the authenticated session that issued the spawn, and `owner` from the agent registration's owner. A field the core cannot evidence is null, never copied from another role | no |
-| `registeredAgentId` | the core's IMMUTABLE id of the registered agent; `agentAddress` is display only and may change | no |
+| `registeredAgentId` | NULLABLE. The core's IMMUTABLE id of the registered agent, sourced from the core's agent registration record (the record `agents.register` writes); null if the core has none. `agentAddress` is display only and may change | no |
 | `agentAddress` | the registered Relay agent (`name@machine`) | no (as a binding) |
 | `harness`, `harnessSessionId` | the actual harness session the agent ran in; null until bound, then set once | **no**: the core join |
 | `parentInvocationId` | the spawning parent invocation, when evidenced by the core; the consumer resolves it to that parent's bound `(harness, harnessSessionId)` within the same tenant | no |
@@ -124,8 +124,9 @@ invocation through the session key; never add a child's usage to its parent's.
 11. **No resurrection:** erase a session, then replay its lifecycle events. No binding, edge or join reappears. The same
     holds after retention expiry.
 12. **Late arrival:** a bind event inside the configured window joins; one past it is kept as `late` and does not join.
-13. **Late usage after release:** usage rows arriving after the invocation's release and its intent cleanup still join
-    to the session by the exact key, and are never dropped or attributed elsewhere.
+13. **Late usage after release:** usage rows arriving after the invocation's release and its intent cleanup, but WITHIN
+    the configured retention and late-arrival limits, still join to the session by the exact key. They are never
+    dropped or attributed elsewhere. Past those limits they are kept as `late` and not joined (as in step 12).
 14. **Rotation:** a core restart with credential or key rotation keeps the replay idempotent, and does not re-key
     existing rows.
 15. **Out of order and duplicates:** events delivered out of revision order, or duplicated, converge to the same state
@@ -151,3 +152,6 @@ retention is complete. Pipeline review 253221282990518272 is the acceptance crit
 - Transport: pull from the core, or push through the existing upload path?
 - Retention period in the core before acknowledgement.
 - Production enablement is Khaliq's decision, as for every flag, deploy and migration.
+
+The numbered steps above are PROPOSED tests. They prove nothing until they are executable fixtures on the producer and
+consumer sides.
