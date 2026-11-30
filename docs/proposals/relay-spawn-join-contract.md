@@ -6,7 +6,7 @@ Status: proposal for owner agreement. Nothing is built, deployed or migrated by 
 
 The session observation route (`GET /v1/sessions/:sessionId/observation`, review branch
 `review/codex-observation-capture`) reports `relaySpawnJoin: unavailable` and `verifiedSuccess: null`. The facts that
-would join a Relay invocation to the harness session it produced exist only inside the Relay core, at spawn time. If
+would join a Relay invocation to the harness session it produced exist only inside the Relay core (in its completion and replay authority), at spawn time. If
 they are not recorded then, they cannot be recovered: afterwards only the child's own transcript and the parent's
 mentions remain, and those are claims, not a join.
 
@@ -14,20 +14,22 @@ mentions remain, and those are claims, not a join.
 
 | Part | Owner | Role |
 |---|---|---|
-| Producer: durable spawn ledger and export in the Relay core | layered-relay-app (relay core) | records each invocation and its binding; exports secret-free rows |
+| Producer: typed lifecycle facts in the Relay core's EXISTING immutable completion and replay authority, plus their export | layered-relay-app (relay core) | extends that authority (no second ledger) with invocation and binding facts; exports secret-free events |
 | Consumer: ingest and join in the pipeline | layered-sessions-pipeline (lander); sessions-intel-lead (contract and acceptance) | stores rows; joins them to `session_directory_relationships` and the observation route |
 | Usage: exact native usage per session | burn-cost-scope | prices retained native usage rows, never vendored analysis summaries |
 | Observation report | codex-infra-session-2 | reads the join; keeps `verifiedSuccess` separate |
 
-## Minimum exported row (secret-free)
+## Minimum exported facts (secret-free)
 
-One row per invocation, append-only, with a status history:
+The core does not gain a second spawn ledger. It extends its existing immutable completion and replay authority with
+typed lifecycle facts, one event stream per invocation, and exports them:
 
 | Field | Meaning | Recoverable later? |
 |---|---|---|
 | `invocationId` | the Relay core's own id for the spawn or registration | no |
 | `org`, `workspace` | the tenant the invocation ran under | no (as a binding) |
 | `requestId` | the originating request, when the spawn came from one | no |
+| `requesterUserId`, `launcherUserId`, `ownerUserId` | the Control users who asked, who launched and who owns the agent (distinct roles; any may be unknown) | no |
 | `agentAddress` | the registered Relay agent (`name@machine`) | no (as a binding) |
 | `harness`, `harnessSessionId` | the actual harness session the agent ran in; null until bound, then set once | **no**: the core join |
 | `parentInvocationId`, `parentHarnessSessionId` | the spawning parent, when evidenced by the core (not inferred) | no |
@@ -41,7 +43,8 @@ One row per invocation, append-only, with a status history:
 credentials. A task's text, if wanted later, comes only through the scrubbed transcript path, never this ledger.
 
 **Status rules:**
-- `completed` means the core observed the session end. It is not task success.
+- `completed` means the core observed the session end. It is not task success, and it is NEVER inferred from a
+  successful launch or from a release. Without an observed end it stays `running` or `unknown`.
 - `verifiedSuccess` stays null in every report until an independent verifier exists (for example, a forge merge or a
   CI result joined by commit). Agent-asserted outcomes are labelled as such.
 - An unknown or missing native time is `unknown`, never filled with the upload time.
@@ -55,7 +58,8 @@ credentials. A task's text, if wanted later, comes only through the scrubbed tra
   Display names and agent names are never join keys.
 - **Shared or reused sessions.** One harness session may be bound by several invocations (resume, re-register,
   takeover). Every row is kept, nothing is merged, and usage is NEVER allocated between invocations by name or time.
-  Usage belongs to the session; an invocation reports only the session it bound.
+  Usage belongs to the session; an invocation reports only the session it bound. When several invocations bind one
+  session, each invocation's own usage is `unknown`, unless finer native evidence (per-turn invocation ids) exists.
 - **Binding source.** `core-observed` (spawned and seen), `person-selected` (the Desktop Messages switch on an existing
   chat) or `takeover`. Only `core-observed` means spawned-by. An unprovable binding is `unknown`.
 - **Independent statuses.** `launchStatus` (whether the spawn started), `invocationStatus` (lifecycle as observed by the
@@ -113,6 +117,17 @@ invocation through the session key; never add a child's usage to its parent's.
 11. **No resurrection:** erase a session, then replay its ledger events. No binding, edge or join reappears. The same
     holds after retention expiry.
 12. **Late arrival:** a bind event inside the configured window joins; one past it is kept as `late` and does not join.
+13. **Late usage after release:** usage rows arriving after the invocation's release and its intent cleanup still join
+    to the session by the exact key, and are never dropped or attributed elsewhere.
+14. **Rotation:** a core restart with credential or key rotation keeps the replay idempotent, and does not re-key
+    existing rows.
+15. **Out of order and duplicates:** events delivered out of revision order, or duplicated, converge to the same state
+    as in-order delivery.
+16. **No completion from launch:** a launch success followed by a release with no observed end leaves
+    `invocationStatus` non-terminal or `unknown`, never `completed`.
+
+Executable proof of these, on producer and consumer fixtures, is required before any claim that the source or the
+retention is complete. Pipeline review 253221282990518272 is the acceptance criteria list.
 
 ## Open decisions
 
