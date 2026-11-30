@@ -259,7 +259,8 @@ export class FsTransport implements Transport {
     return meta(key, st, await this.#readMetadata(key, eTag(st)));
   }
 
-  async getObject(key: ObjectKey, range?: ByteRange): Promise<GetObject> {
+  async getObject(key: ObjectKey, range?: ByteRange, signal?: AbortSignal): Promise<GetObject> {
+    signal?.throwIfAborted();
     // Open first, then stat the open handle: the body and the version
     // describe the same file even if it is replaced concurrently.
     let handle;
@@ -279,6 +280,10 @@ export class FsTransport implements Transport {
       throw err;
     }
     const st = await handle.stat({ bigint: true });
+    if (signal?.aborted) {
+      await handle.close();
+      signal.throwIfAborted();
+    }
     if (range && range.start >= Number(st.size)) {
       await handle.close();
       throw new ObjectStoreError(

@@ -151,20 +151,38 @@ const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
 export async function readCapped(
   stream: ReadableStream<Uint8Array> | null,
   limit: number,
+  signal?: AbortSignal,
+  abortImmediately: (reason: unknown) => boolean = () => true,
 ): Promise<Uint8Array | null> {
   if (!stream) return new Uint8Array();
+  signal?.throwIfAborted();
   const reader = stream.getReader();
+  let onAbort: (() => void) | undefined;
+  const aborted = signal ? new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      // Cancellation is best-effort. A caller enforcing a wall-clock deadline rejects immediately; ordinary
+      // iterator cleanup can instead wait for reader.cancel/read to settle before a successor starts.
+      void reader.cancel(signal.reason).catch(() => {});
+      if (abortImmediately(signal.reason)) reject(signal.reason);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  }) : undefined;
   const chunks: Uint8Array[] = [];
   let size = 0;
-  while (true) {
-    const next = await reader.read();
-    if (next.done) break;
-    size += next.value.byteLength;
-    if (size > limit) {
-      await reader.cancel();
-      return null;
+  try {
+    while (true) {
+      const read = reader.read();
+      const next = aborted ? await Promise.race([read, aborted]) : await read;
+      if (next.done) break;
+      size += next.value.byteLength;
+      if (size > limit) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(next.value);
     }
-    chunks.push(next.value);
+  } finally {
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
   }
   const bytes = new Uint8Array(size);
   let offset = 0;

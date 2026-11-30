@@ -218,7 +218,7 @@ class S3Transport implements Transport {
     };
   }
 
-  async getObject(key: ObjectKey, range?: ByteRange): Promise<GetObject> {
+  async getObject(key: ObjectKey, range?: ByteRange, signal?: AbortSignal): Promise<GetObject> {
     const headers = new Headers();
     if (range) headers.set("range", `bytes=${range.start}-${range.end - 1}`);
     // The stored bytes, never a decoded view. An object PUT with `Content-Encoding` (the desktop's
@@ -228,7 +228,7 @@ class S3Transport implements Transport {
     // `response-content-encoding=identity` override makes S3 (and MinIO) answer `identity`.
     const url = this.#url(key);
     url.searchParams.set("response-content-encoding", "identity");
-    const res = await this.#request(key, "GET", url, headers);
+    const res = await this.#request(key, "GET", url, headers, undefined, signal);
     if (!res.ok || !res.body)
       throw errorForStatus(BACKEND, key, res.status, await errorBody(res));
     return {

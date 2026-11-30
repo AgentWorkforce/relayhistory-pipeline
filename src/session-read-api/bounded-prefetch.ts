@@ -13,9 +13,8 @@
  * A rejection surfaces at its own position (items before it are yielded first).
  * Every prefetched promise carries a no-op catch, so a sibling that rejects
  * after the consumer stopped (refusal, abort, break) is never an unhandled
- * rejection. On stop the `signal` passed to `fetch` aborts, so a fetch still in
- * flight can drop its body instead of reading it (ObjectStore.getObject itself
- * takes no signal; the request's own deadline signal is on the store's fetch).
+ * rejection. On stop the `signal` passed to `fetch` aborts both the object-header
+ * request and a body read through ObjectStore.getObject/readCapped.
  */
 import { readCapped } from "../../packages/pipeline/src/lib/pipeline/adapter.ts";
 import { readerChunkBody } from "../../packages/pipeline/src/lib/scrub-engine/reader-policy.ts";
@@ -31,12 +30,19 @@ export async function* boundedPrefetch<K, V>(
   keys: readonly K[],
   concurrency: number,
   fetch: (key: K, signal: AbortSignal) => Promise<V>,
+  signal?: AbortSignal,
 ): AsyncGenerator<V, void, undefined> {
   const stop = new AbortController();
+  const externalAbort = () => stop.abort(signal?.reason);
+  if (signal) {
+    signal.addEventListener("abort", externalAbort, { once: true });
+    if (signal.aborted) externalAbort();
+  }
   // Kept outside the try so return/throw can abort and then drain every started sibling before this iterator
   // settles. That prevents an immediately-created successor iterator from stacking another full window on top.
   const window: Array<Promise<V>> = [];
   try {
+    stop.signal.throwIfAborted();
     if (!(concurrency > 1)) {
       for (const key of keys) yield await fetch(key, stop.signal);
       return;
@@ -61,16 +67,17 @@ export async function* boundedPrefetch<K, V>(
       while (!terminal && started < keys.length && window.length < concurrency) start(started++);
     };
     fill();
+    if (window.length === 0) stop.signal.throwIfAborted();
     while (window.length > 0) {
       const value = await window.shift()!;
       yield value;
       fill();
     }
   } finally {
+    if (signal) signal.removeEventListener("abort", externalAbort);
     stop.abort();
-    // Some object stores cannot cancel getObject itself. readChunkBody observes this signal as soon as a delayed
-    // GET returns, cancels that body and rejects; waiting here makes the aggregate in-flight bound apply across
-    // successive aborted iterators, not just within each one.
+    // Every supported object-store transport receives this signal. Waiting here drains their rejected requests
+    // and cancelled bodies before a successor iterator can start another window.
     await Promise.allSettled(window);
     window.length = 0;
   }
@@ -79,16 +86,52 @@ export async function* boundedPrefetch<K, V>(
 /**
  * One chunk body exactly as the sequential readers read it: getObject, then
  * readerChunkBody (scrub-marker metadata under `maximum`), then
- * readCapped(limit) (null past the cap). Once the prefetch stopped, a body that
- * arrives late is cancelled unread rather than buffered.
+ * readCapped(limit) (null past the cap). A non-conforming store that ignores the
+ * signal may return late; that body is cancelled unread rather than buffered.
  */
 export async function readChunkBody(
   store: ObjectStore, key: ObjectKey, marker: unknown, maximum: number | undefined, limit: number, stop: AbortSignal,
+  abortImmediately: () => boolean = () => false,
 ): Promise<Uint8Array | null> {
-  const object = await store.getObject(key);
-  if (stop.aborted) {
-    await object.body.cancel().catch(() => {});
+  stop.throwIfAborted();
+  const pending = store.getObject(key, undefined, stop);
+  const object = await new Promise<Awaited<typeof pending>>((resolve, reject) => {
+    let settled = false;
+    const aborted = () => {
+      if (settled || !abortImmediately()) return;
+      settled = true;
+      reject(stop.reason);
+    };
+    stop.addEventListener("abort", aborted, { once: true });
+    if (stop.aborted) aborted();
+    pending.then((value) => {
+      stop.removeEventListener("abort", aborted);
+      if (settled || stop.aborted) {
+        // A store that cannot cancel its header request may still return later. Drop that body without
+        // retaining it, while the deadline result itself remains prompt.
+        void value.body.cancel(stop.reason).catch(() => {});
+        if (!settled) {
+          settled = true;
+          reject(stop.reason);
+        }
+        return;
+      }
+      settled = true;
+      resolve(value);
+    }, (error) => {
+      stop.removeEventListener("abort", aborted);
+      if (settled) return;
+      settled = true;
+      reject(stop.aborted ? stop.reason : error);
+    });
+  });
+  stop.throwIfAborted();
+  try {
+    const bytes = await readCapped(await readerChunkBody(object, marker, maximum), limit, stop, abortImmediately);
     stop.throwIfAborted();
+    return bytes;
+  } catch (error) {
+    stop.throwIfAborted();
+    throw error;
   }
-  return readCapped(await readerChunkBody(object, marker, maximum), limit);
 }

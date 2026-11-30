@@ -169,6 +169,21 @@ export class StreamBudgetError extends PipelineError {
 }
 
 /**
+ * Production deadlines use the real wall clock. Turn one into a signal so a GET waiting for response headers
+ * or body bytes is interrupted at the same absolute cutoff as the between-chunk checks. Injectable clocks stay
+ * check-driven for deterministic tests: a synthetic clock has no real-time instant that a timer can schedule.
+ */
+function streamDeadlineAbort(deadline: StreamDeadline | undefined): { signal?: AbortSignal; clear(): void } {
+  if (!deadline || deadline.now || !Number.isFinite(deadline.at)) return { clear() {} };
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(new StreamBudgetError(STREAM_DEADLINE)),
+    Math.max(0, deadline.at - Date.now()),
+  );
+  return { signal: controller.signal, clear: () => clearTimeout(timer) };
+}
+
+/**
  * A callback of the caller (the keepalive ping, pass 4's write) failed: its error ends the
  * read as it is, never as a read code.
  */
@@ -435,22 +450,28 @@ export async function streamCanonicalScope(
 
   async function* read(): AsyncGenerator<{ part: number; record: RelayhistoryStreamRecord }> {
     meter.startPass();
-    for (let part = 0; part < admitted.length; part++) {
-      const { manifest, key } = admitted[part]!;
-      for await (const record of streamManifestRecords(
-        manifest,
-        deps.store,
-        parseSessionKey(key)?.prefix ?? prefix,
-        deps.decompress,
-        Number.POSITIVE_INFINITY,
-        deps.readerMaxRuleset,
-        deps.fetchConcurrency ?? 1,
-        meter,
-      )) {
-        meter.record();
-        await keepalive();
-        yield { part, record };
+    const deadline = streamDeadlineAbort(deps.deadline);
+    try {
+      for (let part = 0; part < admitted.length; part++) {
+        const { manifest, key } = admitted[part]!;
+        for await (const record of streamManifestRecords(
+          manifest,
+          deps.store,
+          parseSessionKey(key)?.prefix ?? prefix,
+          deps.decompress,
+          Number.POSITIVE_INFINITY,
+          deps.readerMaxRuleset,
+          deps.fetchConcurrency ?? 1,
+          meter,
+          deadline.signal,
+        )) {
+          meter.record();
+          await keepalive();
+          yield { part, record };
+        }
       }
+    } finally {
+      deadline.clear();
     }
   }
   /** Runs one pass; maps what stops it to a StreamStop, a budget, or a retry. */

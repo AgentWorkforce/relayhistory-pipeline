@@ -457,12 +457,20 @@ test("a deadline at the first ordered consume drains the peak-8 prefetch and sta
   let peak = 0;
   const store: StreamDeps["store"] = {
     ...f.streamDeps.store,
-    async getObject(...args) {
+    async getObject(key, range, signal) {
       active++;
       peak = Math.max(peak, active);
       try {
-        await new Promise((resolve) => setTimeout(resolve, 10));
-        return await f.streamDeps.store.getObject(...args);
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, 10);
+          const stop = () => {
+            clearTimeout(timer);
+            reject(signal?.reason);
+          };
+          if (signal?.aborted) stop();
+          else signal?.addEventListener("abort", stop, { once: true });
+        });
+        return await f.streamDeps.store.getObject(key, range, signal);
       } finally {
         active--;
       }
@@ -485,6 +493,94 @@ test("a deadline at the first ordered consume drains the peak-8 prefetch and sta
   expect(peak).toBe(8);
   expect(active).toBe(0);
   expect(8 * MAX_CHUNK_BYTES * READ_CAPPED_BUFFER_COPY_FACTOR).toBe(256 * 1024 * 1024);
+});
+
+async function beforeWatchdog<T>(work: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("stream deadline did not interrupt the read")), 2_000);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+test("a real deadline aborts and drains eight stalled object-header reads", async () => {
+  const f = await fixture(generate(31), 1200);
+  const a = await admitted(f);
+  let started = 0;
+  let active = 0;
+  let aborted = 0;
+  const store: StreamDeps["store"] = {
+    ...f.streamDeps.store,
+    getObject(_key, _range, signal) {
+      started++;
+      active++;
+      return new Promise((_resolve, reject) => {
+        const stop = () => {
+          active--;
+          aborted++;
+          reject(signal?.reason);
+        };
+        if (signal?.aborted) stop();
+        else signal?.addEventListener("abort", stop, { once: true });
+      });
+    },
+  };
+  const streamed = await beforeWatchdog(streamCanonicalScope(SCOPE, a, {
+    ...f.streamDeps, store, fetchConcurrency: 8, deadline: { at: Date.now() + 50 },
+  }, UNLIMITED, VERSION, 0));
+  expect(streamed).toMatchObject({
+    complete: false,
+    partial: true,
+    reasons: ["scope_too_large", STREAM_DEADLINE],
+    meter: { passes: 1, chunks: 8, bytes: 0, events: 0 },
+  });
+  expect({ started, active, aborted }).toEqual({ started: 8, active: 0, aborted: 8 });
+});
+
+test("a real deadline aborts and drains eight stalled object-body reads", async () => {
+  const f = await fixture(generate(31), 1200);
+  const a = await admitted(f);
+  let started = 0;
+  let active = 0;
+  let aborted = 0;
+  const store: StreamDeps["store"] = {
+    ...f.streamDeps.store,
+    async getObject(key, _range, signal) {
+      started++;
+      let pulling = false;
+      const body = new ReadableStream<Uint8Array>({
+        pull() {
+          if (!pulling) {
+            pulling = true;
+            active++;
+          }
+          return new Promise<void>(() => {});
+        },
+        cancel() {
+          if (pulling) active--;
+          aborted++;
+        },
+      });
+      signal?.addEventListener("abort", () => { void body.cancel(signal.reason).catch(() => {}); }, { once: true });
+      return { meta: { key, size: 1, lastModified: new Date(0), version: {}, metadata: {} }, body };
+    },
+  };
+  const streamed = await beforeWatchdog(streamCanonicalScope(SCOPE, a, {
+    ...f.streamDeps, store, fetchConcurrency: 8, deadline: { at: Date.now() + 50 },
+  }, UNLIMITED, VERSION, 0));
+  expect(streamed).toMatchObject({
+    complete: false,
+    partial: true,
+    reasons: ["scope_too_large", STREAM_DEADLINE],
+    meter: { passes: 1, chunks: 8, bytes: 0, events: 0 },
+  });
+  expect({ started, active, aborted }).toEqual({ started: 8, active: 0, aborted: 8 });
 });
 
 /** A decompressor that rewrites a marker once `after` chunks were read: the source changed between passes. */
