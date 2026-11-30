@@ -58,6 +58,8 @@ const CUSTOM_PLANS_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/
 const PAGE_KEYSET_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261105062350_buffered_search_feed_page_keyset.down.sql"), "utf8");
 const PUB_AZURE_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261105062530_ingest_publication_azure_provider.down.sql"), "utf8");
 const holdOff = async (pg: PGlite) => {
+  if ((await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261105062590_publication_gc_origin.sql'")).rows.length)
+    await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261105062590_publication_gc_origin.down.sql"), "utf8"));
   if ((await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261105062570_publication_azure_namespace.sql'")).rows.length)
     await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261105062570_publication_azure_namespace.down.sql"), "utf8"));
   if ((await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261105062550_operator_azure_namespace.sql'")).rows.length)

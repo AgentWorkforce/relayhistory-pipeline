@@ -62,14 +62,19 @@ DECLARE r pg_roles%ROWTYPE; m record;v record;v_mode text:=coalesce(current_sett
  'sessions.ingest_publication_abandon(jsonb)',
  'sessions.ingest_publication_candidates(jsonb)',
  'sessions.ingest_publication_claim(jsonb)',
+ 'sessions.ingest_publication_claim_origin(jsonb,text,text)',
  'sessions.ingest_publication_defer(jsonb)',
  'sessions.ingest_publication_gc_claim(jsonb)',
+ 'sessions.ingest_publication_gc_claim_origin(jsonb,text,text)',
  'sessions.ingest_publication_gc_finish(jsonb)',
+ 'sessions.ingest_publication_gc_finish_origin(jsonb,text,text)',
  'sessions.ingest_publication_heartbeat(jsonb)',
  'sessions.ingest_publication_prepare(jsonb)',
  'sessions.ingest_publication_prepare_azure(jsonb,text)',
+ 'sessions.ingest_publication_prepare_origin(jsonb,text,text)',
  'sessions.ingest_publication_publish(jsonb)',
  'sessions.ingest_publication_register_objects(jsonb)',
+ 'sessions.ingest_publication_register_objects_origin(jsonb,text,text)',
  'sessions.ingest_release_slot(jsonb)',
  'sessions.ingest_reset_uploaded_sessions(jsonb)',
  'sessions.ingest_selfhost_set_session_uploads(jsonb)',
@@ -118,6 +123,10 @@ BEGIN
  -- Allowed, not required: the namespace-bound Azure prepare (before 20261105062570 is applied, and after its guarded
  -- rollback).
  v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE to_regprocedure(fn) IS NOT NULL OR fn<>'sessions.ingest_publication_prepare_azure(jsonb,text)');
+ -- Origin-qualified publication RPCs become mandatory exactly with the 062590 origin table.
+ IF to_regclass('sessions.ingest_publication_generation_origins') IS NULL THEN
+  v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE fn !~ '^sessions[.]ingest_publication_(claim|prepare|register_objects|gc_claim|gc_finish)_origin[(]');
+ END IF;
  -- The Azure runtime RPCs arrive at 062550, much later than the generic
  -- runtime's 050020 tables. The run's namespace column follows the Azure
  -- RPCs through both installation and guarded rollback; their absence is

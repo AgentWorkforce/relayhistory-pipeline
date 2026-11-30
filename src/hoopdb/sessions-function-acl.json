@@ -1074,6 +1074,10 @@
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
     ],
+    "sessions.ingest_publication_claim_origin(jsonb,text,text)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
     "sessions.ingest_publication_component(text)": [
       "<owner>:EXECUTE"
     ],
@@ -1085,7 +1089,15 @@
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
     ],
+    "sessions.ingest_publication_gc_claim_origin(jsonb,text,text)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
     "sessions.ingest_publication_gc_finish(jsonb)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.ingest_publication_gc_finish_origin(jsonb,text,text)": [
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
     ],
@@ -1102,6 +1114,21 @@
     "sessions.ingest_publication_namespace_move(jsonb,text,text,text,text)": [
       "<owner>:EXECUTE"
     ],
+    "sessions.ingest_publication_origin_attempt(jsonb,text,text,boolean)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.ingest_publication_origin_check(uuid,text,text)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.ingest_publication_origin_derived(jsonb,text,text,boolean)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.ingest_publication_origin_immutable()": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.ingest_publication_origin_validate(text,text)": [
+      "<owner>:EXECUTE"
+    ],
     "sessions.ingest_publication_prepare(jsonb)": [
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
@@ -1113,6 +1140,10 @@
     "sessions.ingest_publication_prepare_images(jsonb,text)": [
       "<owner>:EXECUTE"
     ],
+    "sessions.ingest_publication_prepare_origin(jsonb,text,text)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
     "sessions.ingest_publication_publish(jsonb)": [
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
@@ -1120,6 +1151,13 @@
     "sessions.ingest_publication_register_objects(jsonb)": [
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.ingest_publication_register_objects_origin(jsonb,text,text)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.ingest_publication_register_objects_unbound_062590(jsonb)": [
+      "<owner>:EXECUTE"
     ],
     "sessions.ingest_publication_retire_fence()": [
       "<owner>:EXECUTE"
@@ -1924,6 +1962,13 @@
     "sessions.session_publication_register_object(jsonb)": [
       "<owner>:EXECUTE",
       "service_role:EXECUTE"
+    ],
+    "sessions.session_publication_register_object_origin(jsonb,text,text)": [
+      "<owner>:EXECUTE",
+      "service_role:EXECUTE"
+    ],
+    "sessions.session_publication_register_object_unbound_062590(jsonb)": [
+      "<owner>:EXECUTE"
     ],
     "sessions.session_replay_directory_changed()": [
       "<owner>:EXECUTE"

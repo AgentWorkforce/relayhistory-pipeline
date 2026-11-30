@@ -15,6 +15,7 @@ const names = {
   provider: "20261105062530_ingest_publication_azure_provider.sql",
   operator: "20261105062550_operator_azure_namespace.sql",
   publication: "20261105062570_publication_azure_namespace.sql",
+  origin: "20261105062590_publication_gc_origin.sql",
 };
 const ingestVerify = sql("supabase/bootstrap/session_ingest_verify.sql");
 const readVerify = sql("supabase/bootstrap/session_read_api_role_verify.sql");
@@ -72,7 +73,9 @@ test("exact Azure prefix/down boundaries accept valid ACLs and still reject miss
     await refused(`DROP FUNCTION sessions.ingest_operator_runtime_next_azure(uuid,text,text,text,text)`, ingestVerify, "55000");
 
     await applied(names.publication);
-    await verify(); // Full current schema: the 062570 column read is required, not optional.
+    await verify(); // 062570: the namespace column read is required, not optional.
+    await applied(names.origin);
+    await verify(); // Full current schema also requires the origin-qualified ingest RPC grants.
     await refused("REVOKE SELECT(storage_namespace_sha256) ON sessions.session_index FROM bulls96_read_api", readVerify, "P0001");
     await refused("GRANT SELECT(title) ON sessions.session_index TO bulls96_read_api", readVerify, "P0001");
     await refused("GRANT SELECT ON sessions.session_index TO bulls96_read_api", readVerify, "P0001");
@@ -81,6 +84,8 @@ test("exact Azure prefix/down boundaries accept valid ACLs and still reject miss
       await refused(`REVOKE EXECUTE ON FUNCTION sessions.${fn} FROM bulls96_session_ingest`, ingestVerify, "55000");
     }
 
+    await db.exec(read("supabase/rollbacks/20261105062590_publication_gc_origin.down.sql"));
+    await verify(); // Empty-fixture rollback restores the 062570 role boundary.
     await db.exec(read("supabase/rollbacks/20261105062570_publication_azure_namespace.down.sql"));
     await verify(); // Back to 062550 with stamp but no read grant.
     await refused("GRANT SELECT(storage_namespace_sha256) ON sessions.session_index TO bulls96_read_api", readVerify, "P0001");

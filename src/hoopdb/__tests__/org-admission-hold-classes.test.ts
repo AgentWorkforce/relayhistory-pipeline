@@ -179,7 +179,7 @@ test("every runtime-granted function is classified, and nothing else", () => {
 
 /** Checked functions a LATER forward migration introduced; pinned by hand, never derived from parsed bodies.
  *  The historical 062320 contract below excludes exactly these; the effective-body audit covers them. */
-const POST_062320_CHECKED = new Set(["sessions.ingest_operator_runtime_begin_azure"]);
+const POST_062320_CHECKED = new Map([["sessions.ingest_operator_runtime_begin_azure", "erasure"], ["sessions.ingest_publication_claim_origin", "publication"]]);
 
 test("every checked class carries exactly its check in the migration, once", () => {
   const bodies = checkedBodies();
@@ -224,7 +224,7 @@ test("every checked class carries exactly its check, once, in each EFFECTIVE for
     if (sig.startsWith("sessions.ingest_operator_runtime_begin(") || sig.startsWith("sessions.ingest_operator_runtime_begin_azure("))
       expect([sig.slice(0, sig.indexOf("(")), got]).toEqual([sig.slice(0, sig.indexOf("(")), [{ org: "p_org", cls: "erasure" }]]);
   // Every pinned post-062320 function is classified (the historical contract excludes only these).
-  for (const fn of POST_062320_CHECKED) expect([fn, wantedEffective().get(fn)]).toEqual([fn, "erasure"]);
+  for (const [fn, cls] of POST_062320_CHECKED) expect([fn, wantedEffective().get(fn)]).toEqual([fn, cls]);
 });
 
 test("negative: dropping or misclassifying a later guard (Azure begin, replaced generic begin) is caught", () => {

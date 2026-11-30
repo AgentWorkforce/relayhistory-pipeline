@@ -71,6 +71,7 @@ import type{PublicationTarget}from'./publication-protocol.ts';
 import{lockerProvider,type LockerProvider}from'../shared/locker-selection.ts';
 import{azureAccountKey,azureNoRedirectFetch,type AzureBlobSettings}from'../shared/azure-blob-settings.ts';
 import{publicationAzureSettings}from'./publication-portable-azure.ts';
+import{s3PublicationOrigin,azurePublicationOrigin}from'./publication-origin.ts';
 const no=(code:string):never=>{throw Object.assign(Error('publication_'+code),{code:'publication_'+code});};
 const DB_MODES=['local','selfhosted','cloudsql','rds','supabase']as const;
 export type PortableDbMode=typeof DB_MODES[number];
@@ -233,7 +234,9 @@ export async function runPortablePublicationRuntime(env:NodeJS.ProcessEnv,mode:'
   // dbMode is one of DB_MODES (a fixed allowlist), never free text.
   await read.queryBounded(`SET LOCAL hoopdb.db_mode='${config.dbMode}';`+Object.values(assets.verifiers).join('\n'),[],context());
   const target:PublicationTarget={bucket:config.bucket,region:config.region,keyRoot:config.keyRoot,generation:config.generation,provider:config.provider,
-   ...(config.storageNamespaceSha256?{storageNamespaceSha256:config.storageNamespaceSha256}:{})};
+   ...(config.storageNamespaceSha256?{storageNamespaceSha256:config.storageNamespaceSha256}:{}),
+   origin:config.provider==='azure'?azurePublicationOrigin(config.azure!,config.region,config.keyRoot,destinationPolicy(env))
+    :s3PublicationOrigin({provider:config.provider as 's3'|'gcs',bucket:config.bucket,region:config.region,keyRoot:config.keyRoot,endpoint:config.endpoint},destinationPolicy(env))};
   const raw=portablePublicationStore(config,secrets,fetcher,overrides);
   if(mode==='publish')return await canonicalPublicationTick({target,rpc:publicationRpc(sql,target),store:()=>raw,...routedRawChunkSealerDeps()},{enabled:true,signal,maxJobMs:config.budgetMs,candidateLimit:config.candidateLimit});
   const eraser=(overrides.eraser??createS3Eraser)({bucket:config.bucket,region:config.region,endpoint:config.endpoint,credentials:secrets.credentials!,fetch:fetcher});
