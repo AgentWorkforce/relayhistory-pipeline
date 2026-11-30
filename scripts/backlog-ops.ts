@@ -188,13 +188,15 @@ export function checkBoundReceipts(env: Record<string, string | undefined>, d: B
 /** What the marker tool gets on stdin beside the URL (fence-authority-marker.ts MarkerEvidence, less catchupCreatedMs). */
 export interface MarkerStdin {
   fingerprint: Record<string, number>;
-  catchupRows: number;
+  /** The FULL's and the catch-up's `revisions.merged`, summed: entries written (the population cross-check). */
+  revisionsWritten: number;
   rearm: { orgs: string[] | null; bucket: string; ledgerBucket: string | null; namespace: string; cronJobName: string; imageDigests: string[]; maxAgeMs: number };
 }
 
 /**
  * The marker's stdin evidence, before any credential: the bound catch-up receipt's fingerprint (every field a
- * non-negative safe integer, else backlog_ops_bound_backfill_fingerprint) and the SQL rows it read, the sweeper
+ * non-negative safe integer, else backlog_ops_bound_backfill_fingerprint), the revision entries it and the FULL merged
+ * (`revisions.merged`, each a non-negative safe integer, else backlog_ops_bound_backfill_population), the sweeper
  * expectation (backlogOpsRearm), and the ATTEST clause's scope id equal to the run's (backlog_ops_marker_attest_scope).
  * Called after checkBoundReceipts accepted the receipts. Null for every other mode.
  */
@@ -208,12 +210,14 @@ export function backlogOpsMarkerStdin(env: Record<string, string | undefined>, d
   const f = s?.fingerprint;
   const n = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
   if (!f || typeof f !== "object" || !BACKLOG_OPS_FINGERPRINT_FIELDS.every((k) => n(f[k]))) refuse("backlog_ops_bound_backfill_fingerprint");
-  const rows = [s!.ownership?.rows, s!.revisions?.rows, s!.revisions?.slot_rows];
-  if (!rows.every(n)) refuse("backlog_ops_bound_backfill_fingerprint");
+  let full: Record<string, any> | undefined;
+  try { full = JSON.parse(read(backlogOpsPaths(env).bound("full")))?.summary; } catch { full = undefined; }
+  const merged = [s!.revisions?.merged, full?.revisions?.merged];
+  if (!merged.every(n)) refuse("backlog_ops_bound_backfill_population");
   const t = backlogOpsTarget(env), ledger = backlogOpsLedgerTarget(env, t);
   return {
     fingerprint: Object.fromEntries(BACKLOG_OPS_FINGERPRINT_FIELDS.map((k) => [k, f[k] as number])),
-    catchupRows: (rows as number[]).reduce((a, b) => a + b, 0),
+    revisionsWritten: (merged as number[]).reduce((a, b) => a + b, 0),
     rearm: { orgs: rearm!.orgs, bucket: t.bucket, ledgerBucket: ledger?.bucket ?? null, namespace: rearm!.namespace, cronJobName: rearm!.cronJobName,
       imageDigests: rearm!.imageDigests, maxAgeMs: rearm!.maxAgeMs },
   };

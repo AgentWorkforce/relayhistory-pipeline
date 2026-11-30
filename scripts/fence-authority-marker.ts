@@ -3,12 +3,12 @@
  * backlog-ops workflow's `marker-dry` and `marker-execute` (src/session-ingest/backlog-ops.ts). Not for a laptop:
  * production runs only through that workflow, which checks the bound FULL and catch-up receipts before any credential.
  *
- *   bun scripts/fence-authority-marker.ts --dry-run --bucket <name> --region <r> --catchup-created-ms <ms> --org <orgId> [--org ...]
+ *   bun scripts/fence-authority-marker.ts --dry-run --bucket <name> --region <r> --catchup-created-ms <ms> --org <orgId>
  *   bun scripts/fence-authority-marker.ts --execute --kms-key-arn <arn> --attest worker_http_admission_off,control_mirror_on
- *       --bucket <name> --region <r> --catchup-created-ms <ms> --org <orgId> ...
- *   stdin (one JSON line): {"dbUrl": "...", "marker": {"fingerprint": {...}, "catchupRows": n, "rearm": {...}}}
+ *       --bucket <name> --region <r> --catchup-created-ms <ms> --org <orgId>
+ *   stdin (one JSON line): {"dbUrl": "...", "marker": {"fingerprint": {...}, "revisionsWritten": n, "rearm": {...}}}
  *
- * At least one --org (never every org). The stores are the backfill's and the drain's (ledger-tool-store.ts): the
+ * Exactly one --org. The stores are the backfill's and the drain's (ledger-tool-store.ts): the
  * Locker bucket (SSE-KMS on --execute; the marker lives there) and, with INGEST_LEDGER_BUCKET, the relocated ledger
  * routed under it (the revision shards the verify reads). The ledger-home fork guard runs first, before any read. The
  * database is the pinned owner login, read-only by default (default_transaction_read_only=on) and read only inside a
@@ -60,7 +60,7 @@ export function parseMarkerArgs(argv: string[]): MarkerArgs {
   const bucket = one.get("--bucket") ?? "", region = one.get("--region") ?? "", created = one.get("--catchup-created-ms") ?? "";
   if (!BUCKET.test(bucket) || bucket.includes("..")) throw new Error("--bucket must be a plain S3 bucket name");
   if (!REGION.test(region)) throw new Error("--region must be an AWS region name like us-east-1");
-  if (orgs.length === 0 || !orgs.every((o) => ORG.test(o)) || new Set(orgs).size !== orgs.length) throw new Error("--org: one or more distinct lowercase org UUIDs");
+  if (orgs.length !== 1 || !orgs.every((o) => ORG.test(o))) throw new Error("--org: exactly one lowercase org UUID");
   if (!/^[1-9][0-9]{0,15}$/u.test(created) || !Number.isSafeInteger(Number(created))) throw new Error("--catchup-created-ms: an epoch ms");
   const kmsKeyArn = one.get("--kms-key-arn"), attest = one.get("--attest");
   if (mode === "execute") {
@@ -74,12 +74,12 @@ export function parseMarkerArgs(argv: string[]): MarkerArgs {
 export function parseMarkerStdin(v: unknown, catchupCreatedMs: number): MarkerEvidence {
   const o = v as Record<string, any> | null;
   const r = o?.rearm as Record<string, any> | undefined;
-  if (!o || typeof o !== "object" || !r || typeof r !== "object" || typeof o.fingerprint !== "object" || typeof o.catchupRows !== "number" ||
+  if (!o || typeof o !== "object" || !r || typeof r !== "object" || typeof o.fingerprint !== "object" || typeof o.revisionsWritten !== "number" ||
       !Number.isSafeInteger(r.maxAgeMs) || Object.keys(o).length !== 3)
     throw new Error("marker_stdin_invalid");
   const rearm: RearmPassExpectation = { orgs: r.orgs, bucket: r.bucket, ledgerBucket: r.ledgerBucket, writer: { namespace: r.namespace, cronJobName: r.cronJobName },
     revisions: { imageDigests: r.imageDigests } };
-  return { fingerprint: o.fingerprint, catchupRows: o.catchupRows, catchupCreatedMs, rearm, rearmMaxAgeMs: r.maxAgeMs };
+  return { fingerprint: o.fingerprint, revisionsWritten: o.revisionsWritten, catchupCreatedMs, rearm, rearmMaxAgeMs: r.maxAgeMs };
 }
 
 /** Everything after the arguments: the stores, the fork guard before any read, then the run. */
@@ -110,7 +110,7 @@ if (import.meta.main) {
   try {
     args = parseMarkerArgs(process.argv.slice(2));
   } catch (error) {
-    console.error(`${(error as Error).message}\nusage: (--dry-run | --execute --kms-key-arn <arn> --attest ${MARKER_ATTEST_CLAUSE}) --bucket <name> --region <r> --catchup-created-ms <ms> --org <orgId> [--org ...]; {"dbUrl": …, "marker": …} on stdin; AWS_* credentials in the environment`);
+    console.error(`${(error as Error).message}\nusage: (--dry-run | --execute --kms-key-arn <arn> --attest ${MARKER_ATTEST_CLAUSE}) --bucket <name> --region <r> --catchup-created-ms <ms> --org <orgId>; {"dbUrl": …, "marker": …} on stdin; AWS_* credentials in the environment`);
     process.exit(2);
   }
   let client: pg.Client | undefined;

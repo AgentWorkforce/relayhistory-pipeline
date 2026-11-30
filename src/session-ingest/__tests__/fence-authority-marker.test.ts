@@ -6,14 +6,16 @@
  */
 import { afterEach, expect, test } from "bun:test";
 import { ObjectStoreError, objectKey, readAll, type ObjectStore } from "../../shared/vendor.ts";
-import { fenceAuthorityStopKey, orgFenceAuthorityKey, validOrgFenceAuthority } from "../ledger-s3.ts";
-import { ledgerHomeKey } from "../ledger-store.ts";
+import { fenceAuthorityStopKey, newFence, orgFenceAuthorityKey, recordGeneration, s3LedgerObjects, validOrgFenceAuthority } from "../ledger-s3.ts";
+import { ledgerHomeKey, ledgerRoutedStore } from "../ledger-store.ts";
 import type { BackfillFingerprint, BackfillSql } from "../upload-fence-backfill.ts";
 import type { freshSweeperPass, RearmPassExpectation } from "../rearm-sweeper-receipt.ts";
 import {
   MARKER_ATTESTATIONS,
   MARKER_ATTEST_CLAUSE,
   MARKER_READ_MAX_BYTES,
+  MARKER_REVISION_ROWS_SQL,
+  MARKER_SLOT_ROWS_SQL,
   MarkerRunRefusal,
   markerRunPassed,
   orgMarkerDoc,
@@ -34,12 +36,13 @@ const FP: BackfillFingerprint = { revisions_count: 5, revisions_max_updated_ms: 
   slots_owned_count: 3, slots_revision_sum: 12, slots_hash: 99 };
 const REARM: RearmPassExpectation = { orgs: null, bucket: "96bulls-locker-000000000000", ledgerBucket: null, writer: { namespace: "sessions", cronJobName: "rearm-sweeper" },
   revisions: { imageDigests: [`sha256:${"a".repeat(64)}`] } };
-const EVIDENCE: MarkerEvidence = { fingerprint: FP, catchupRows: 0, catchupCreatedMs: CREATED, rearm: REARM, rearmMaxAgeMs: 3600_000 };
+const EVIDENCE: MarkerEvidence = { fingerprint: FP, revisionsWritten: 0, catchupCreatedMs: CREATED, rearm: REARM, rearmMaxAgeMs: 3600_000 };
 const cleanVerify = async () => ({ listed: 3, legacy_shards: 0, entries: 0, merged: 0, would_merge: 0, shards: 0, invalid: 0, failed: 0, verified: 0, missing: 0 });
 const passOk: typeof freshSweeperPass = async () => ({ ok: true, ageMs: 1, receipt: {} as never });
 
 /** A read-only SQL client answering the fingerprint's and the controls' reads, recording every statement. */
-function fakeSql(over: { fp?: Partial<BackfillFingerprint>; deletionMs?: number; resetMs?: number; readOnly?: string; fail?: boolean } = {}) {
+function fakeSql(over: { fp?: Partial<BackfillFingerprint>; deletionMs?: number; resetMs?: number; readOnly?: string; fail?: boolean;
+  revisionRows?: Record<string, unknown>[]; slotRows?: Record<string, unknown>[] } = {}) {
   const log: string[] = [];
   const fp = { ...FP, ...over.fp };
   const sql: BackfillSql = {
@@ -47,6 +50,9 @@ function fakeSql(over: { fp?: Partial<BackfillFingerprint>; deletionMs?: number;
       log.push(text);
       if (over.fail && text.includes("ingest_record_revisions")) throw new Error("connection reset");
       if (text.startsWith("SHOW transaction_read_only")) return { rows: [{ transaction_read_only: over.readOnly ?? "on" }] };
+      // The population reads (MARKER_REVISION_ROWS_SQL / MARKER_SLOT_ROWS_SQL), before the fingerprint's own.
+      if (text === MARKER_REVISION_ROWS_SQL) return { rows: over.revisionRows ?? [] };
+      if (text === MARKER_SLOT_ROWS_SQL) return { rows: over.slotRows ?? [] };
       if (text.includes("FROM sessions.ingest_record_revisions"))
         return { rows: [{ n: String(fp.revisions_count), max_ms: String(fp.revisions_max_updated_ms), h: String(fp.revisions_hash) }] };
       if (text.includes("FROM sessions.ingest_session_ownership")) return { rows: [{ n: String(fp.ownership_count), h: String(fp.ownership_hash) }] };
@@ -75,10 +81,10 @@ const codeOf = async (p: Promise<unknown>) => { try { await p; return null; } ca
 
 test("dry run: every org ready, nothing written, the SQL proof in one READ ONLY snapshot, a counts-only summary", async () => {
   const store = fresh(), { sql, log } = fakeSql();
-  const s = await run(store, { orgs: [ORG1, ORG2], sql });
-  expect(s).toMatchObject({ mode: "dry_run", orgs: 2, orgs_ready: 2, orgs_present: 0, orgs_written: 0, orgs_refused: 0, stop: "absent", sql: "unchanged" });
+  const s = await run(store, { sql });
+  expect(s).toMatchObject({ mode: "dry_run", orgs: 1, orgs_ready: 1, orgs_present: 0, orgs_written: 0, orgs_refused: 0, stop: "absent", sql: "unchanged" });
   expect(s.attested).toEqual({ worker_http_admission_off: false, control_mirror_on: false });
-  expect(s.reshard.listed).toBe(6);
+  expect(s.reshard.listed).toBe(3);
   expect(markerRunPassed(s)).toBe(true);
   expect(await get(store, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
   // One transaction: BEGIN read-only, checked, the reads, then ROLLBACK; the scoped (org index) form, never a write.
@@ -87,33 +93,35 @@ test("dry run: every org ready, nothing written, the SQL proof in one READ ONLY 
   expect(log.filter((l) => l.startsWith("BEGIN")).length).toBe(1);
   expect(log.some((l) => /\b(INSERT|UPDATE|DELETE)\b/u.test(l))).toBe(false);
   expect(log.filter((l) => l.includes("FROM sessions.ingest_")).every((l) => l.includes("org_id = ANY($1::text[])") && !l.includes("IS NULL OR"))).toBe(true);
+  expect(log).toContain(MARKER_REVISION_ROWS_SQL);
+  expect(log).toContain(MARKER_SLOT_ROWS_SQL);
   expect(() => countsOnly(s)).not.toThrow();
   expect(JSON.stringify(s)).not.toContain(ORG1.slice(0, 8));
 });
 
 test("execute: writes exactly the doc admission and the drain accept, create-only, read back", async () => {
   const store = fresh();
-  const s = await exec(store, { orgs: [ORG1, ORG2] });
-  expect(s).toMatchObject({ mode: "execute", orgs_written: 2, orgs_ready: 0, orgs_refused: 0 });
+  const s = await exec(store);
+  expect(s).toMatchObject({ mode: "execute", orgs_written: 1, orgs_ready: 0, orgs_refused: 0 });
   expect(s.attested).toEqual({ worker_http_admission_off: true, control_mirror_on: true });
   expect(markerRunPassed(s)).toBe(true);
-  for (const org of [ORG1, ORG2]) {
+  for (const org of [ORG1]) {
     const doc = JSON.parse((await get(store, orgFenceAuthorityKey(ROOT, org)))!);
     expect(doc).toEqual(orgMarkerDoc(org, NOW));
     // ledger-s3's own check, the one admission (requireFenceAuthority) and the drain (orgAuthority) apply, with the org.
     expect(validOrgFenceAuthority(doc) && doc.orgId === org).toBe(true);
   }
   // A rerun finds them present and writes nothing (the doc keeps its first writtenAtMs).
-  const again = await exec(store, { orgs: [ORG1, ORG2], now: () => NOW + 5 });
-  expect(again).toMatchObject({ orgs_present: 2, orgs_written: 0, orgs_refused: 0 });
+  const again = await exec(store, { now: () => NOW + 5 });
+  expect(again).toMatchObject({ orgs_present: 1, orgs_written: 0, orgs_refused: 0 });
   expect(JSON.parse((await get(store, orgFenceAuthorityKey(ROOT, ORG1)))!).writtenAtMs).toBe(NOW);
 });
 
 test("the SQL proof: any fingerprint field moved, or a control at or after the catch-up's created_at minus the margin, refuses every org", async () => {
   for (const k of Object.keys(FP) as (keyof BackfillFingerprint)[]) {
     const store = fresh();
-    const s = await exec(store, { orgs: [ORG1, ORG2], sql: fakeSql({ fp: { [k]: FP[k] + 1 } }).sql });
-    expect(s).toMatchObject({ sql: "moved", orgs_refused: 2, orgs_written: 0, refused_codes: { marker_sql_moved: 2 } });
+    const s = await exec(store, { sql: fakeSql({ fp: { [k]: FP[k] + 1 } }).sql });
+    expect(s).toMatchObject({ sql: "moved", orgs_refused: 1, orgs_written: 0, refused_codes: { marker_sql_moved: 1 } });
     expect(markerRunPassed(s)).toBe(false);
     expect(await get(store, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
   }
@@ -133,8 +141,8 @@ test("the SQL proof: any fingerprint field moved, or a control at or after the c
 test("rearmSweeper live is proven per org by freshSweeperPass against the expectation; any refusal is rearm_sweeper_unproven", async () => {
   const seen: unknown[][] = [];
   const spy: typeof freshSweeperPass = async (...a) => { seen.push(a.slice(1)); return { ok: true, ageMs: 1, receipt: {} as never }; };
-  await exec(fresh(), { orgs: [ORG1, ORG2], sweeperPass: spy });
-  expect(seen).toEqual([[ROOT, ORG1, NOW, 3600_000, REARM], [ROOT, ORG2, NOW, 3600_000, REARM]]);
+  await exec(fresh(), { sweeperPass: spy });
+  expect(seen).toEqual([[ROOT, ORG1, NOW, 3600_000, REARM]]);
   for (const reason of ["missing", "malformed", "mismatch", "stale", "future", "out_of_scope", "invalid_request"] as const) {
     const store = fresh();
     const s = await exec(store, { sweeperPass: async () => ({ ok: false, reason }) });
@@ -176,19 +184,19 @@ test("the deployment-wide stop, valid or not, refuses every org; read at the sta
     const store = fresh();
     await put(store, fenceAuthorityStopKey(ROOT), text);
     let verified = 0;
-    const s = await exec(store, { orgs: [ORG1, ORG2], verify: async () => { verified++; return cleanVerify(); } });
-    expect(s).toMatchObject({ stop: "present", sql: "not_run", orgs_refused: 2, orgs_written: 0, refused_codes: { fence_authority_stopped: 2 } });
+    const s = await exec(store, { verify: async () => { verified++; return cleanVerify(); } });
+    expect(s).toMatchObject({ stop: "present", sql: "not_run", orgs_refused: 1, orgs_written: 0, refused_codes: { fence_authority_stopped: 1 } });
     expect(verified).toBe(0);
     expect(markerRunPassed(s)).toBe(false);
     expect(await get(store, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
   }
-  // Written after the run began (here: during the first org's verify): the next write refuses, the first org too.
+  // Written after the run began (here: during the org's verify): the write refuses.
   const store = fresh();
-  const s = await exec(store, { orgs: [ORG1, ORG2], verify: async (org) => {
-    if (org === ORG1) await put(store, fenceAuthorityStopKey(ROOT), JSON.stringify({ v: 1, stop: "all", writtenAtMs: 1 }));
+  const s = await exec(store, { verify: async () => {
+    await put(store, fenceAuthorityStopKey(ROOT), JSON.stringify({ v: 1, stop: "all", writtenAtMs: 1 }));
     return cleanVerify();
   } });
-  expect(s).toMatchObject({ stop: "absent", orgs_written: 0, orgs_refused: 2, refused_codes: { fence_authority_stopped: 2 } });
+  expect(s).toMatchObject({ stop: "absent", orgs_written: 0, orgs_refused: 1, refused_codes: { fence_authority_stopped: 1 } });
   expect(await get(store, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
 });
 
@@ -203,7 +211,7 @@ test("the deadline: no write at or past the catch-up's created_at plus the drain
   expect(await run(fresh(), { now: () => deadline + 1 })).toMatchObject({ orgs_ready: 1 });
 });
 
-test("the revision layout: missing, invalid or failed refuses; a verify that throws or lies refuses; an empty listing against catch-up rows refuses", async () => {
+test("the legacy layout: missing, invalid or failed refuses; a verify that throws or lies refuses", async () => {
   for (const bad of [{ missing: 1 }, { invalid: 2 }, { failed: 1 }]) {
     const store = fresh();
     const s = await exec(store, { verify: async () => ({ ...(await cleanVerify()), ...bad }) });
@@ -213,19 +221,6 @@ test("the revision layout: missing, invalid or failed refuses; a verify that thr
   for (const verify of [async () => { throw new Error("store down"); }, async () => ({ ...(await cleanVerify()), missing: -1 }),
     async () => ({ ...(await cleanVerify()), listed: Number.NaN })])
     expect(await exec(fresh(), { verify: verify as MarkerRunOptions["verify"] })).toMatchObject({ orgs_refused: 1, refused_codes: { revision_layout_unreadable: 1 } });
-  // Nothing listed for the org while the catch-up read SQL rows: refused and counted; with no rows, fine.
-  const empty = async () => ({ ...(await cleanVerify()), listed: 0 });
-  const store = fresh();
-  expect(await exec(store, { verify: empty, evidence: { ...EVIDENCE, catchupRows: 7 } }))
-    .toMatchObject({ orgs_refused: 1, orgs_written: 0, refused_codes: { revision_layout_empty: 1 } });
-  expect(await get(store, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
-  expect(await exec(fresh(), { verify: empty, evidence: { ...EVIDENCE, catchupRows: 0 } })).toMatchObject({ orgs_written: 1 });
-  // One org failing does not stop the next: each org is decided alone.
-  const two = fresh();
-  const s = await exec(two, { orgs: [ORG1, ORG2], verify: async (org) => ({ ...(await cleanVerify()), missing: org === ORG1 ? 1 : 0 }) });
-  expect(s).toMatchObject({ orgs_refused: 1, orgs_written: 1 });
-  expect(await get(two, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
-  expect(await get(two, orgFenceAuthorityKey(ROOT, ORG2))).not.toBeNull();
 });
 
 const legacyShard = (org: string) => `${ROOT}/.admission-inbox/${org}/v1/ws=w1/m=srv_${"0".repeat(32)}/ledger/revisions/o=${"a".repeat(32)}/r=0f.json`;
@@ -235,35 +230,130 @@ test("the real reshard verify, one bucket: an org with no legacy shard passes; a
   const base = { keyRoot: ROOT, attested: [], sql: fakeSql().sql, evidence: EVIDENCE, now: () => NOW, sweeperPass: passOk };
   expect(await runFenceAuthorityMarker({ ...base, store, orgs: [ORG1], execute: false })).toMatchObject({ orgs_ready: 1, orgs_refused: 0 });
   await put(store, legacyShard(ORG2), "{not json");
-  const dirty = await runFenceAuthorityMarker({ ...base, store, orgs: [ORG1, ORG2], execute: true, attested: ATTESTED });
-  expect(dirty).toMatchObject({ orgs_written: 1, orgs_refused: 1, refused_codes: { revision_layout_unverified: 1 } });
+  expect(await runFenceAuthorityMarker({ ...base, store, orgs: [ORG1], execute: true, attested: ATTESTED })).toMatchObject({ orgs_written: 1 });
+  const dirty = await runFenceAuthorityMarker({ ...base, store, orgs: [ORG2], execute: true, attested: ATTESTED });
+  expect(dirty).toMatchObject({ orgs_written: 0, orgs_refused: 1, refused_codes: { revision_layout_unverified: 1 } });
   expect(dirty.reshard).toMatchObject({ legacy_shards: 1, invalid: 1 });
   expect(await get(store, orgFenceAuthorityKey(ROOT, ORG2))).toBeNull();
 });
 
-test("the real verify, empty scans: a missing or wrong admission directory refuses revision_layout_empty; new-layout data only passes", async () => {
-  const base = { keyRoot: ROOT, attested: ATTESTED, sql: fakeSql().sql, now: () => NOW, sweeperPass: passOk, execute: true };
-  const rows = { ...EVIDENCE, catchupRows: 9 };
-  // (a) The org's directory is absent: nothing at all in the bucket for it.
-  const absent = fresh();
-  expect(await runFenceAuthorityMarker({ ...base, store: absent, orgs: [ORG1], evidence: rows }))
-    .toMatchObject({ orgs_refused: 1, orgs_written: 0, refused_codes: { revision_layout_empty: 1 }, reshard: { listed: 0 } });
-  expect(await get(absent, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
-  // (a) The data sits under another org's (or another key root's) directory: still nothing for this org.
-  const wrong = fresh();
-  await put(wrong, `${ROOT}/.admission-inbox/${ORG2}/v1/ws=w1/m=srv_${"0".repeat(32)}/ledger/revisions/o=${"a".repeat(32)}/r=abc.json`, "{}");
-  await put(wrong, `other/.admission-inbox/${ORG1}/v1/ws=w1/m=srv_${"0".repeat(32)}/ledger/revisions/o=${"a".repeat(32)}/r=abc.json`, "{}");
-  expect(await runFenceAuthorityMarker({ ...base, store: wrong, orgs: [ORG1], evidence: rows }))
-    .toMatchObject({ orgs_refused: 1, refused_codes: { revision_layout_empty: 1 }, reshard: { listed: 0 } });
-  expect(await get(wrong, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
-  // (b) Valid data in the 4096-shard layout only (no legacy shard), plus an owner stub: listed, nothing to verify, passes.
-  const modern = fresh();
-  const dir = `${ROOT}/.admission-inbox/${ORG1}/v1/ws=w1/m=srv_${"0".repeat(32)}`;
-  await put(modern, `${dir}/ledger/revisions/o=${"a".repeat(32)}/r=abc.json`, JSON.stringify({ v: 1, originId: "o", shard: "abc", records: {} }));
-  await put(modern, `${dir}/ledger/owners/o=${"a".repeat(32)}/s=${"b".repeat(32)}.json`, "{}");
-  const ok = await runFenceAuthorityMarker({ ...base, store: modern, orgs: [ORG1], evidence: rows });
-  expect(ok).toMatchObject({ orgs_written: 1, orgs_refused: 0, reshard: { listed: 2, legacy_shards: 0, missing: 0 } });
-  expect(markerRunPassed(ok)).toBe(true);
+// ---- the revision population: every record the backfill writes for the org, in its 4096-layout shard ----
+
+const T1 = { orgId: ORG1, workspaceId: "ws-1", userId: "user-1" };
+const io1 = (store: ObjectStore) => s3LedgerObjects(store, ROOT);
+/** A slot row (MARKER_SLOT_ROWS_SQL's shape) and a revision row (MARKER_REVISION_ROWS_SQL's). */
+const slotRow = (origin: string, record: string, revision: number, session: string | null = "sess-1", user = T1.userId) =>
+  ({ workspace_id: T1.workspaceId, user_id: user, origin_id: origin, record_id: record, revision: String(revision), revision_id: null, digest: "d".repeat(64), source: "claude", session_id: session });
+const revRow = (origin: string, record: string, revision: number) =>
+  ({ ...slotRow(origin, record, revision), revision_id: `${record}:r${revision}` });
+/** The user's fence (as the backfill's fences section leaves it). */
+async function fence(store: ObjectStore, over: Partial<ReturnType<typeof newFence>> = {}, tenant = T1) {
+  const f = { ...newFence(), ...over };
+  await put(store, io1(store).keysFor(tenant).fence, JSON.stringify(f));
+  return f;
+}
+/** Write what the backfill writes for these rows: one mergeIndex per shard, the entry generation from the fence. */
+async function backfillWrites(store: ObjectStore, f: ReturnType<typeof newFence>, rows: ReturnType<typeof slotRow>[]) {
+  const io = io1(store), groups = new Map<string, { origin: string; entries: any[] }>();
+  for (const r of rows) {
+    const [sessionKey, epoch, resets] = recordGeneration(f, r.origin_id, r.source, r.session_id);
+    const key = io.keysFor({ ...T1, userId: r.user_id }).revisions(r.origin_id, r.record_id);
+    const g = groups.get(key) ?? { origin: r.origin_id, entries: [] };
+    g.entries.push({ recordId: r.record_id, revision: Number(r.revision), revisionId: r.revision_id, digest: r.digest, sessionKey, epoch, resets });
+    groups.set(key, g);
+  }
+  for (const [key, g] of groups) await io.mergeIndex(key, f, g.origin, g.entries);
+  return [...groups.keys()];
+}
+const popRun = (store: ObjectStore, rows: { slotRows?: any[]; revisionRows?: any[] }, revisionsWritten: number, over: Partial<MarkerRunOptions> = {}) =>
+  exec(store, { sql: fakeSql(rows).sql, evidence: { ...EVIDENCE, revisionsWritten }, ...over });
+
+test("population: owner stubs only, with an expected population, refuses revision_layout_incomplete; they never count as revision evidence", async () => {
+  const store = fresh();
+  await fence(store);
+  const keys = io1(store).keysFor(T1);
+  // The ownership section's stub, and an unrelated object, under the org's directory; no revision shard at all.
+  await put(store, keys.owner("origin-1", "claude", "sess-1"), JSON.stringify({ v: 1 }));
+  await put(store, `${ROOT}/.admission-inbox/${ORG1}/v1/ws=${T1.workspaceId}/other.json`, "{}");
+  const s = await popRun(store, { slotRows: [slotRow("origin-1", "rec-1", 3), slotRow("origin-1", "rec-2", 4)] }, 2);
+  expect(s).toMatchObject({ orgs_written: 0, orgs_refused: 1, refused_codes: { revision_layout_incomplete: 1 },
+    population: { slot_rows: 2, expected: 2, covered: 0, missing: 2, shards_found: 0 } });
+  expect(await get(store, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+});
+
+test("population: a partially populated target (one shard missing, one record short or stale) refuses", async () => {
+  const rows = [slotRow("origin-1", "rec-1", 3), slotRow("origin-1", "rec-2", 4), slotRow("origin-2", "rec-9", 1)];
+  // One whole shard missing.
+  const a = fresh();
+  const f = await fence(a);
+  const shards = await backfillWrites(a, f, rows);
+  expect(shards.length).toBeGreaterThan(1);
+  await a.delete(objectKey(shards[shards.length - 1]!));
+  const sa = await popRun(a, { slotRows: rows }, 3);
+  expect(sa).toMatchObject({ orgs_written: 0, refused_codes: { revision_layout_incomplete: 1 }, population: { expected: 3 } });
+  expect(sa.population.missing).toBeGreaterThan(0);
+  expect(await get(a, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+  // A record never written (the shard holds the others).
+  const b = fresh();
+  const fb = await fence(b);
+  await backfillWrites(b, fb, rows.slice(0, 2));
+  expect(await popRun(b, { slotRows: rows }, 3)).toMatchObject({ orgs_written: 0, refused_codes: { revision_layout_incomplete: 1 }, population: { expected: 3, covered: 2, missing: 1 } });
+  // A shard entry at a lower revision than SQL's (stale): not covered.
+  const c = fresh();
+  const fc = await fence(c);
+  await backfillWrites(c, fc, [slotRow("origin-1", "rec-1", 2)]);
+  expect(await popRun(c, { slotRows: [slotRow("origin-1", "rec-1", 3)] }, 1)).toMatchObject({ refused_codes: { revision_layout_incomplete: 1 }, population: { covered: 0, missing: 1 } });
+  // A user with SQL rows but no fence: the backfill could not have written them.
+  const d = fresh();
+  expect(await popRun(d, { slotRows: rows }, 3)).toMatchObject({ refused_codes: { revision_layout_incomplete: 1 }, population: { users_without_fence: 1, expected: 3, missing: 3 } });
+});
+
+test("population: a genuine zero (no revision row, no owned slot, no shard) passes without reading a shard", async () => {
+  const store = fresh();
+  await put(store, io1(store).keysFor(T1).owner("origin-1", "claude", "sess-1"), JSON.stringify({ v: 1 }));
+  const s = await popRun(store, {}, 0);
+  expect(s).toMatchObject({ orgs_written: 1, orgs_refused: 0, population: { revision_rows: 0, slot_rows: 0, expected: 0, covered: 0, missing: 0, shards_read: 0 } });
+  expect(markerRunPassed(s)).toBe(true);
+});
+
+test("population: full coverage passes; duplicate slots of one record collapse into one entry; deleted sessions and invalid rows are not expected", async () => {
+  const store = fresh();
+  // A deleted session on origin-3 (the fence names it): the backfill skips it, so the marker does not expect it.
+  const f = await fence(store, { deleted: { "origin-3": [["claude", "sess-del"]] } } as never);
+  const slots = [slotRow("origin-1", "rec-1", 3), slotRow("origin-1", "rec-1", 2), slotRow("origin-1", "rec-2", 4), slotRow("origin-2", "rec-9", 1),
+    slotRow("origin-1", "rec-3", 5, null)];
+  const revs = [revRow("origin-1", "rec-4", 7), revRow("origin-1", "rec-1", 3)];
+  await backfillWrites(store, f, [...slots, ...revs]);
+  const extra = [slotRow("origin-3", "rec-7", 1, "sess-del"), { ...slotRow("origin-1", "rec-8", 1), record_id: "" }, { ...slotRow("origin-1", "rec-8", 1), revision: "-1" }];
+  const s = await popRun(store, { slotRows: [...slots, ...extra], revisionRows: revs }, slots.length + revs.length);
+  // Distinct (user, origin, record): rec-1 (two slots + a revision row), rec-2, rec-9, rec-3, rec-4.
+  expect(s).toMatchObject({ orgs_written: 1, orgs_refused: 0,
+    population: { revision_rows: 2, slot_rows: 8, deleted_rows: 1, invalid_rows: 2, expected: 5, covered: 5, missing: 0 } });
+  expect(markerRunPassed(s)).toBe(true);
+  // The receipts cross-check: more distinct records than the FULL and the catch-up merged cannot be true.
+  const t = fresh();
+  const ft = await fence(t);
+  await backfillWrites(t, ft, slots);
+  expect(await popRun(t, { slotRows: slots }, 3)).toMatchObject({ orgs_written: 0, refused_codes: { revision_population_mismatch: 1 } });
+  // A shard that cannot be read refuses; so does a population above the in-memory cap.
+  const u = fresh();
+  const fu = await fence(u);
+  const [k] = await backfillWrites(u, fu, [slotRow("origin-1", "rec-1", 3)]);
+  await put(u, k!, "{not an index");
+  expect(await popRun(u, { slotRows: [slotRow("origin-1", "rec-1", 3)] }, 1)).toMatchObject({ refused_codes: { revision_layout_unreadable: 1 } });
+});
+
+test("population, DeCarlos-shaped: no revision rows, every record from owned slots (rows 0, slot_rows = would_merge); shards from the backfill cover them", async () => {
+  const store = fresh();
+  const f = await fence(store);
+  // 60 slot rows over 25 records (several slots per record: one per source identity and control epoch), 3 origins.
+  const slots = Array.from({ length: 60 }, (_, i) => slotRow(`origin-${(i % 25) % 3}`, `rec-${i % 25}`, 1 + (i % 4), `sess-${(i % 25) % 5}`));
+  await backfillWrites(store, f, slots);
+  const distinct = new Set(slots.map((r) => `${r.origin_id}/${r.record_id}`)).size;
+  // revisionsWritten is the receipts' merged (entry inputs, 60 here, as DeCarlos' dry run's would_merge = slot_rows).
+  const s = await popRun(store, { slotRows: slots }, 60);
+  expect(s).toMatchObject({ orgs_written: 1, population: { revision_rows: 0, slot_rows: 60, expected: distinct, covered: distinct, missing: 0 } });
+  expect(distinct).toBeLessThan(60);
 });
 
 const BUCKET = "96bulls-locker-000000000000", LEDGER = "96bulls-ledger-000000000000", KMS = "arn:aws:kms:us-east-1:000000000000:key/00000000-0000-4000-8000-000000000000";
@@ -298,6 +388,31 @@ test("the real verify through the routed store: the ledger bucket's legacy shard
   expect(sb.reshard.legacy_shards).toBe(0);
   expect(await get(b.locker, orgFenceAuthorityKey(ROOT, ORG1))).not.toBeNull();
   expect(await get(b.ledger, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+});
+
+test("population through the routed store: shards in the ledger bucket cover it; a copy only in the Locker bucket never counts", async () => {
+  const slots = [slotRow("origin-1", "rec-1", 3), slotRow("origin-2", "rec-2", 1)];
+  const setup = async () => {
+    const b = twoBuckets();
+    await put(b.locker, ledgerHomeKey(ROOT), homeDoc(LEDGER));
+    await put(b.ledger, ledgerHomeKey(ROOT), homeDoc(LEDGER));
+    return { ...b, routed: ledgerRoutedStore(b.locker, b.ledger, ROOT) };
+  };
+  const deps = (b: Awaited<ReturnType<typeof setup>>, revisionsWritten: number) => ({ env: routedEnv, credentials: { accessKeyId: "AKIA0000000000000000", secretAccessKey: "x" },
+    create: b.create, sql: fakeSql({ slotRows: slots }).sql, evidence: { ...EVIDENCE, revisionsWritten }, now: () => NOW, sweeperPass: passOk });
+  // As the backfill writes them: the fence in the Locker bucket, the shards (ledger keys) in the ledger bucket.
+  const a = await setup();
+  const f = await fence(a.routed);
+  const keys = await backfillWrites(a.routed, f, slots);
+  for (const k of keys) expect(await get(a.ledger, k)).not.toBeNull();
+  for (const k of keys) expect(await get(a.locker, k)).toBeNull();
+  expect(await runMarkerTool(toolArgs("exec"), deps(a, 2))).toMatchObject({ orgs_written: 1, population: { expected: 2, covered: 2 } });
+  // The same shards only in the Locker bucket (a stale pre-relocation copy): the routed read never takes them.
+  const b = await setup();
+  const fb = await fence(b.routed);
+  await backfillWrites(b.locker, fb, slots);
+  expect(await runMarkerTool(toolArgs("exec"), deps(b, 2))).toMatchObject({ orgs_written: 0, refused_codes: { revision_layout_incomplete: 1 }, population: { covered: 0, missing: 2 } });
+  expect(await get(b.locker, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
 });
 
 test("the fork guard: a ledger bucket the Locker bucket's marker does not name refuses ledger_home_mismatch before any read; nothing written", async () => {
@@ -378,12 +493,14 @@ test("run refusals before any read: scope, attestations, evidence, key root", as
   const store = fresh();
   for (const orgs of [[], [ORG1, ORG1], [ORG2.toUpperCase()], ["org-1"], Array.from({ length: 65 }, (_, i) => `${String(i).padStart(8, "0")}-2222-4333-8444-555555555555`)])
     expect(await codeOf(run(store, { orgs }))).toBe("marker_scope");
+  // Exactly one org: the population evidence is scope-wide.
+  expect(await codeOf(run(store, { orgs: [ORG1, ORG2] }))).toBe("marker_scope_multi");
   // An execute needs exactly the two tokens (rearm_sweeper_live is proven, never attested); a dry run none.
   for (const attested of [[], ["worker_http_admission_off"], [...ATTESTED, "rearm_sweeper_live"], [ATTESTED[0]!, ATTESTED[0]!], ["Worker_http_admission_off", ATTESTED[1]!]])
     expect(await codeOf(exec(store, { attested }))).toBe("marker_attestation");
   expect(await codeOf(run(store, { attested: ATTESTED }))).toBe("marker_attestation");
   for (const evidence of [{ ...EVIDENCE, fingerprint: { ...FP, slots_hash: -1 } }, { ...EVIDENCE, fingerprint: { ...FP, extra: 1 } as never },
-    { ...EVIDENCE, catchupRows: -1 }, { ...EVIDENCE, catchupCreatedMs: 0 }, { ...EVIDENCE, rearmMaxAgeMs: 0 }, { ...EVIDENCE, rearm: null as never }])
+    { ...EVIDENCE, revisionsWritten: -1 }, { ...EVIDENCE, revisionsWritten: "5" as never }, { ...EVIDENCE, catchupCreatedMs: 0 }, { ...EVIDENCE, rearmMaxAgeMs: 0 }, { ...EVIDENCE, rearm: null as never }])
     expect(await codeOf(exec(store, { evidence }))).toBe("marker_evidence");
   expect(await codeOf(run(store, { keyRoot: "../x" }))).toBe("marker_key_root");
   expect(await get(store, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
@@ -396,18 +513,18 @@ test("the CLI: strict argv; the attest clause on --execute only; the stdin evide
     .toEqual({ mode: "execute", bucket: BUCKET, region: "us-east-1", orgs: [ORG1], kmsKeyArn: KMS, attested: ATTESTED, catchupCreatedMs: CREATED });
   for (const argv of [
     base, ["--dry-run", "--execute", ...base], ["--dry-run", "--dry-run", ...base], ["--dry-run", "--bucket", BUCKET, "--region", "us-east-1", "--catchup-created-ms", "1"],
-    ["--dry-run", ...base, "--org", ORG1], ["--dry-run", ...base, "--org", "ORG"], ["--dry-run", ...base, "--kms-key-arn", KMS],
+    ["--dry-run", ...base, "--org", ORG1], ["--dry-run", ...base, "--org", ORG2], ["--dry-run", ...base, "--org", "ORG"], ["--dry-run", ...base, "--kms-key-arn", KMS],
     ["--dry-run", ...base, "--attest", MARKER_ATTEST_CLAUSE], ["--execute", ...base, "--kms-key-arn", KMS],
     ["--execute", ...base, "--kms-key-arn", KMS, "--attest", `${MARKER_ATTEST_CLAUSE},rearm_sweeper_live`], ["--execute", ...base, "--attest", MARKER_ATTEST_CLAUSE],
     ["--dry-run", ...base, "--checkpoint-file", "x"], ["--dry-run", ...base, "positional"],
     ["--dry-run", "--bucket", BUCKET, "--region", "us-east-1", "--org", ORG1], ["--dry-run", "--bucket", BUCKET, "--region", "us-east-1", "--org", ORG1, "--catchup-created-ms", "0"],
   ]) expect(() => parseMarkerArgs(argv)).toThrow();
   // The stdin evidence (scripts/backlog-ops.ts MarkerStdin) maps onto the library's.
-  const stdin = { fingerprint: FP, catchupRows: 4, rearm: { orgs: null, bucket: BUCKET, ledgerBucket: null, namespace: "sessions", cronJobName: "rearm-sweeper",
+  const stdin = { fingerprint: FP, revisionsWritten: 4, rearm: { orgs: null, bucket: BUCKET, ledgerBucket: null, namespace: "sessions", cronJobName: "rearm-sweeper",
     imageDigests: [`sha256:${"a".repeat(64)}`], maxAgeMs: 3600_000 } };
-  expect(parseMarkerStdin(stdin, CREATED)).toEqual({ fingerprint: FP, catchupRows: 4, catchupCreatedMs: CREATED, rearmMaxAgeMs: 3600_000,
+  expect(parseMarkerStdin(stdin, CREATED)).toEqual({ fingerprint: FP, revisionsWritten: 4, catchupCreatedMs: CREATED, rearmMaxAgeMs: 3600_000,
     rearm: { orgs: null, bucket: BUCKET, ledgerBucket: null, writer: { namespace: "sessions", cronJobName: "rearm-sweeper" }, revisions: { imageDigests: [`sha256:${"a".repeat(64)}`] } } });
-  for (const bad of [null, {}, { ...stdin, extra: 1 }, { ...stdin, rearm: undefined }, { ...stdin, catchupRows: "4" }, { ...stdin, rearm: { ...stdin.rearm, maxAgeMs: 1.5 } }])
+  for (const bad of [null, {}, { ...stdin, extra: 1 }, { ...stdin, rearm: undefined }, { ...stdin, revisionsWritten: "4" }, { ...stdin, rearm: { ...stdin.rearm, maxAgeMs: 1.5 } }])
     expect(() => parseMarkerStdin(bad, CREATED)).toThrow();
   const store = fresh();
   const s = await runMarkerTool(toolArgs("exec"), { env: {}, credentials: { accessKeyId: "AKIA0000000000000000", secretAccessKey: "x" }, create: () => store,

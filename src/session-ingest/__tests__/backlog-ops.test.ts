@@ -275,8 +275,14 @@ test("org scope: BACKLOG_OPS_ORGS, lowercase UUIDs only; an id (never an org) fo
   for (const mode of BACKLOG_OPS_MODES) {
     const d = backlogOpsDispatch(dispatchEnv(mode), true);
     const since = mode.startsWith("backfill-catchup-") ? SINCE : null, created = mode.startsWith("marker-") ? CREATED : null;
-    const args = backlogOpsToolArgs(d, t, backlogOpsScope({ BACKLOG_OPS_ORGS: `${ORG2},${ORG1}` }), since, null, created).args;
-    expect(args.slice(-4)).toEqual(["--org", ORG1, "--org", ORG2]);
+    // The marker takes exactly one org (its own test below); every other tool one --org per org.
+    if (mode.startsWith("marker-")) {
+      expect(codeSync(() => backlogOpsToolArgs(d, t, backlogOpsScope({ BACKLOG_OPS_ORGS: `${ORG2},${ORG1}` }), since, null, created))).toBe("backlog_ops_marker_scope_multi");
+      expect(backlogOpsToolArgs(d, t, backlogOpsScope({ BACKLOG_OPS_ORGS: ORG1 }), since, null, created).args.slice(-2)).toEqual(["--org", ORG1]);
+    } else {
+      const args = backlogOpsToolArgs(d, t, backlogOpsScope({ BACKLOG_OPS_ORGS: `${ORG2},${ORG1}` }), since, null, created).args;
+      expect(args.slice(-4)).toEqual(["--org", ORG1, "--org", ORG2]);
+    }
     // The marker is scoped only: an unscoped marker run refuses before any credential.
     if (mode.startsWith("marker-")) expect(codeSync(() => backlogOpsToolArgs(d, t, backlogOpsScope({}), since, null, created))).toBe("backlog_ops_marker_scope");
     else expect(backlogOpsToolArgs(d, t, backlogOpsScope({}), since).args).not.toContain("--org");
@@ -1405,15 +1411,19 @@ test("marker dispatch: the dry binds its catch-up and FULL; the execute adds its
   expect(codeSync(() => backlogOpsBindings({ ...x, backfillRun: null }))).toBe("backlog_ops_full_backfill_run");
 });
 
-test("marker argv: scoped only, the read-only database, the key and ATTEST tokens on the execute only, the catch-up's created_at, a ledger tool, never t", () => {
-  const t = backlogOpsTarget(target), scope = backlogOpsScope({ BACKLOG_OPS_ORGS: `${ORG2},${ORG1}` });
+test("marker argv: exactly one org, the read-only database, the key and ATTEST tokens on the execute only, the catch-up's created_at, a ledger tool, never t", () => {
+  const t = backlogOpsTarget(target), scope = backlogOpsScope({ BACKLOG_OPS_ORGS: ORG1 });
   const dry = backlogOpsToolArgs(backlogOpsDispatch(dispatchEnv("marker-dry"), true), t, scope, null, null, CREATED);
   expect(dry).toEqual({ script: "scripts/fence-authority-marker.ts", needsDb: true,
-    args: ["--dry-run", "--bucket", target.BACKLOG_OPS_BUCKET, "--region", "us-east-1", "--catchup-created-ms", String(CREATED), "--org", ORG1, "--org", ORG2] });
+    args: ["--dry-run", "--bucket", target.BACKLOG_OPS_BUCKET, "--region", "us-east-1", "--catchup-created-ms", String(CREATED), "--org", ORG1] });
   const xd = backlogOpsDispatch(dispatchEnv("marker-execute"), true);
   const exe = backlogOpsToolArgs(xd, t, scope, null, null, CREATED);
   expect(exe.args).toEqual(["--execute", "--bucket", target.BACKLOG_OPS_BUCKET, "--region", "us-east-1", "--kms-key-arn", target.BACKLOG_OPS_KMS_KEY_ARN,
-    "--attest", ATTEST, "--catchup-created-ms", String(CREATED), "--org", ORG1, "--org", ORG2]);
+    "--attest", ATTEST, "--catchup-created-ms", String(CREATED), "--org", ORG1]);
+  // Two orgs (or more): refused, the population evidence is scope-wide.
+  for (const mode of ["marker-dry", "marker-execute"] as const)
+    expect(codeSync(() => backlogOpsToolArgs(backlogOpsDispatch(dispatchEnv(mode), true), t, backlogOpsScope({ BACKLOG_OPS_ORGS: `${ORG2},${ORG1}` }), null, null, CREATED)))
+      .toBe("backlog_ops_marker_scope_multi");
   expect(exe.needsDb).toBe(true);
   expect(backlogOpsRole(xd, t)).toBe(t.executeRoleArn);
   expect(codeSync(() => backlogOpsToolArgs(xd, t, backlogOpsScope({}), null, null, CREATED))).toBe("backlog_ops_marker_scope");
@@ -1456,15 +1466,20 @@ test("marker catch-up created_at and the sweeper expectation: required for the m
   }
 });
 
-test("the credential step, marker stdin: the catch-up's fingerprint and rows, the sweeper expectation with the run's buckets, the ATTEST scope the run's", () => {
+test("the credential step, marker stdin: the catch-up's fingerprint, the revision entries both receipts merged, the sweeper expectation, the ATTEST scope the run's", () => {
   const base = "/tmp/rt/backlog-ops-bound/";
   const env = { ...target, ...REARM_ENV, ...dispatchEnv("marker-execute"), RUNNER_TEMP: "/tmp/rt", BACKLOG_OPS_ORGS: ORG1 };
-  const summary = { ...catchupOk, ownership: { failed: 0, rows: 3 }, revisions: { failed: 0, rows: 4, slot_rows: 5 } };
+  const summary = { ...catchupOk, revisions: { failed: 0, rows: 4, slot_rows: 50938, merged: 50938 } };
   let raw = receipt("backfill-catchup-execute", BACKFILL, summary);
-  const read = (p: string) => { if (p !== base + "backfill/backlog-ops-receipt.json") throw new Error("missing"); return raw; };
+  let fullRaw = receipt("backfill-execute", FULL, { ...fullOk, revisions: { failed: 0, rows: 0, slot_rows: 50938, merged: 50938 } });
+  const read = (p: string) => {
+    if (p === base + "backfill/backlog-ops-receipt.json") return raw;
+    if (p === base + "full/backlog-ops-receipt.json") return fullRaw;
+    throw new Error("missing");
+  };
   const d = backlogOpsDispatch(env, true);
   const got = backlogOpsMarkerStdin(env, d, read)!;
-  expect(got).toEqual({ fingerprint: catchupOk.fingerprint, catchupRows: 12,
+  expect(got).toEqual({ fingerprint: catchupOk.fingerprint, revisionsWritten: 2 * 50938,
     rearm: { orgs: null, bucket: target.BACKLOG_OPS_BUCKET, ledgerBucket: null, namespace: "sessions", cronJobName: "rearm-sweeper",
       imageDigests: [`sha256:${"a".repeat(64)}`], maxAgeMs: 3_600_000 } });
   const ledgerEnv = { ...env, BACKLOG_OPS_LEDGER_BUCKET: "96bulls-ledger-000000000000", BACKLOG_OPS_LEDGER_REGION: "us-east-1" };
@@ -1473,13 +1488,21 @@ test("the credential step, marker stdin: the catch-up's fingerprint and rows, th
   expect(codeSync(() => backlogOpsMarkerStdin({ ...env, BACKLOG_OPS_ORGS: ORG2 }, d, read))).toBe("backlog_ops_marker_attest_scope");
   // A dry run has no ATTEST clause; its scope is the run's by the bound receipts.
   expect(backlogOpsMarkerStdin({ ...env, ...dispatchEnv("marker-dry") }, backlogOpsDispatch({ ...env, ...dispatchEnv("marker-dry") }, true), read)).not.toBeNull();
-  // A catch-up receipt without a whole fingerprint or row counts.
+  // A catch-up receipt without a whole fingerprint.
   for (const bad of [{ ...summary, fingerprint: undefined }, { ...summary, fingerprint: { ...catchupOk.fingerprint, slots_hash: -1 } },
-    { ...summary, fingerprint: { ...catchupOk.fingerprint, revisions_count: "1" } }, { ...summary, ownership: { failed: 0 } }, { ...summary, revisions: { failed: 0, rows: 1.5, slot_rows: 0 } }]) {
+    { ...summary, fingerprint: { ...catchupOk.fingerprint, revisions_count: "1" } }]) {
     raw = receipt("backfill-catchup-execute", BACKFILL, bad);
     expect(codeSync(() => backlogOpsMarkerStdin(env, d, read))).toBe("backlog_ops_bound_backfill_fingerprint");
   }
+  // Either receipt without a whole revisions.merged.
+  for (const bad of [{ ...summary, revisions: { failed: 0 } }, { ...summary, revisions: { failed: 0, merged: 1.5 } }, { ...summary, revisions: { failed: 0, merged: -1 } }]) {
+    raw = receipt("backfill-catchup-execute", BACKFILL, bad);
+    expect(codeSync(() => backlogOpsMarkerStdin(env, d, read))).toBe("backlog_ops_bound_backfill_population");
+  }
   raw = receipt("backfill-catchup-execute", BACKFILL, summary);
+  fullRaw = receipt("backfill-execute", FULL, { ...fullOk, revisions: { failed: 0 } });
+  expect(codeSync(() => backlogOpsMarkerStdin(env, d, read))).toBe("backlog_ops_bound_backfill_population");
+  fullRaw = receipt("backfill-execute", FULL, { ...fullOk, revisions: { failed: 0, rows: 0, slot_rows: 50938, merged: 50938 } });
   // The sweeper expectation is required.
   expect(codeSync(() => backlogOpsMarkerStdin({ ...env, BACKLOG_OPS_REARM_NAMESPACE: "" }, d, read))).toBe("backlog_ops_rearm_expectation");
   // Every other mode: none, and the expectation refused if set.

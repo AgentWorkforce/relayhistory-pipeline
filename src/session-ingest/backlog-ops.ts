@@ -105,7 +105,8 @@
  *                   ATTEST <scope id> worker_http_admission_off,control_mirror_on
  * BACKFILL is a catch-up only (never a refresh or a full run): under BACKLOG_OPS_FRESH_BACKFILL_MS old, created after
  * FULL, its receipt all three sections complete, failed 0 each and its t equal to the gate's; FULL a backfill-execute
- * under BACKLOG_OPS_BINDING_MAX_AGE_MS old; both exactly the run's scope, and the run must be scoped (never every org).
+ * under BACKLOG_OPS_BINDING_MAX_AGE_MS old; both exactly the run's scope, and the run must be scoped to exactly ONE org
+ * (backlog_ops_marker_scope, backlog_ops_marker_scope_multi).
  * An execute's DRY is created after its BACKFILL and passed (orgs_refused 0), and its receipt's `bound_runs` names
  * exactly the execute's BACKFILL and FULL (backlog_ops_marker_dry_bindings). The ATTEST clause names its target, the
  * run's scope id (`orgs_<32 hex>`, as the marker-dry receipt's `scope` shows; the credential step refuses another,
@@ -116,7 +117,8 @@
  * since), the revision layout, and the re-arm sweeper (freshSweeperPass against the expectation in the protected
  * variables BACKLOG_OPS_REARM_*, backlogOpsRearmExpectation). It gets the read-only database URL (as the backfill
  * does), the gate's catch-up created_at (BACKLOG_OPS_CATCHUP_CREATED_MS, a step output, never an input) as
- * --catchup-created-ms, and on stdin the catch-up receipt's fingerprint and row count and the sweeper expectation. It is
+ * --catchup-created-ms, and on stdin the catch-up receipt's fingerprint, the revision entries the FULL and the catch-up
+ * merged, and the sweeper expectation. It is
  * a ledger tool (it reads the revision shards through the routed ledger store).
  */
 import { createHash } from "node:crypto";
@@ -548,6 +550,8 @@ export function backlogOpsToolArgs(d: BacklogOpsDispatch, t: BacklogOpsTarget, s
   if (tool === "marker") {
     // Scoped only: a marker is written per named org, never for every org at once.
     if (scope.orgs === null || scope.orgs.length === 0) refuse("backlog_ops_marker_scope");
+    // Exactly one org: the population cross-check binds the receipts' scope-wide counts to one org's records.
+    if (scope.orgs.length !== 1) refuse("backlog_ops_marker_scope_multi");
     if (catchupCreatedMs === null || !Number.isSafeInteger(catchupCreatedMs) || catchupCreatedMs < 1) refuse("backlog_ops_catchup_created");
     return { script: "scripts/fence-authority-marker.ts", args: [execute ? "--execute" : "--dry-run", "--bucket", t.bucket, "--region", t.region,
       ...(execute ? ["--kms-key-arn", t.kmsKeyArn, "--attest", MARKER_ATTEST_CLAUSE] : []), "--catchup-created-ms", String(catchupCreatedMs),

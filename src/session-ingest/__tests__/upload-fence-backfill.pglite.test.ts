@@ -9,7 +9,7 @@ import type { OrderedControlInput } from "../ledger.ts";
 import { SLOTS_ORG_READ_MAX_ROWS, backfillUploadFences, readBackfillFingerprint, scopedSql, type BackfillOptions, type BackfillSql } from "../upload-fence-backfill.ts";
 import { DB_HEARTBEAT_MS, parseBackfillArgs, redactedReason, runBackfill } from "../../../scripts/upload-fence-backfill.ts";
 import { TOOL_HOME_RECHECK_MS, toolLedgerBucket } from "../ledger-tool-store.ts";
-import { MARKER_CONTROLS_SQL } from "../fence-authority-marker.ts";
+import { MARKER_CONTROLS_SQL, MARKER_REVISION_ROWS_SQL, MARKER_SLOT_ROWS_SQL } from "../fence-authority-marker.ts";
 import { applySupabaseSchema } from "./pglite-schema.ts";
 import { isLedgerKey, ledgerHomeKey, ledgerRoutedStore } from "../ledger-store.ts";
 import { scratchStore } from "./support.ts";
@@ -990,6 +990,27 @@ describe("S3 ledger backfill (0005 step 0, #580 formats)", () => {
     await rev(A, "origin-1", "rec-5", 1, "claude", "sess-1");
     expect((await read(["org-a"])).fingerprint).not.toEqual(heap.fingerprint);
     for (const bad of [[], ["../x"]]) await expect(readBackfillFingerprint(recordingSql([]), bad)).rejects.toThrow("backfill_org_invalid");
+  });
+
+  test("the marker's population reads (MARKER_REVISION_ROWS_SQL / MARKER_SLOT_ROWS_SQL): exactly the rows the backfill's revisions section reads", async () => {
+    await rev(A, "origin-1", "rec-1", 3, "claude", "sess-1");
+    await rev(C, "origin-3", "rec-9", 1, "claude", "sess-9");
+    await slot(A, "origin-1", "rec-2", A.userId, "claude", "sess-1", 4, hex("a"));
+    await slot(A, "origin-1", "rec-3", B.userId, "claude", "sess-2", 5, hex("b"));
+    await slot(A, "origin-1", "rec-4", null, null, null, null, null); // not owned: the backfill counts it in slots_empty
+    const summary = await run(scratch(), { orgs: ["org-a"], dryRun: true });
+    const got = await readBackfillFingerprint(recordingSql([]), ["org-a"], { extra: [[MARKER_REVISION_ROWS_SQL, [["org-a"], 100]], [MARKER_SLOT_ROWS_SQL, [["org-a"], 100]]] });
+    const [revs, slots] = got.extra;
+    expect(revs!.length).toBe(summary.revisions.rows);
+    expect(slots!.length).toBe(summary.revisions.slot_rows - summary.revisions.slots_empty);
+    // Each row is what the backfill's add() takes; the expected entries are what it would merge.
+    expect(revs!.length + slots!.length).toBe(summary.revisions.would_merge);
+    expect(slots!.map((r) => [r.user_id, r.record_id, Number(r.revision), r.source, r.session_id]).sort())
+      .toEqual([[A.userId, "rec-2", 4, "claude", "sess-1"], [B.userId, "rec-3", 5, "claude", "sess-2"]]);
+    expect(revs!.map((r) => [r.user_id, r.record_id, Number(r.revision), r.revision_id === null]).sort()).toEqual([[A.userId, "rec-1", 3, false]]);
+    // The LIMIT bounds the read (the marker refuses above MARKER_POPULATION_MAX_ROWS).
+    const one = await readBackfillFingerprint(recordingSql([]), ["org-a"], { extra: [[MARKER_SLOT_ROWS_SQL, [["org-a"], 1]]] });
+    expect(one.extra[0]!.length).toBe(1);
   });
 
   test("the marker's controls read (MARKER_CONTROLS_SQL): the scope's latest deletion and reset in ms, 0 when none, other orgs ignored", async () => {
