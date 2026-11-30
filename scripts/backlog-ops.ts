@@ -45,6 +45,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { releaseConnection } from "../src/hoopdb/schema-release-contract.ts";
 import {
+  BACKLOG_OPS_FINGERPRINT_FIELDS,
   BACKLOG_OPS_RECEIPT_FILE,
   BACKLOG_OPS_SESSION_SECONDS,
   backlogOpsBindings,
@@ -56,6 +57,8 @@ import {
   backlogOpsLedgerId,
   backlogOpsLedgerTarget,
   backlogOpsPresenceSession,
+  backlogOpsCatchupCreated,
+  backlogOpsRearm,
   backlogOpsReceipt,
   backlogOpsRevisionsSince,
   backlogOpsRole,
@@ -101,12 +104,16 @@ export function backlogOpsChildSpawn(
   aws: { accessKeyId: string; secretAccessKey: string; sessionToken: string },
   dbUrl: string | null,
   session: string | null = null,
+  marker: MarkerStdin | null = null,
 ) {
   const since = isCatchup(d.mode) ? backlogOpsRevisionsSince(env, d) : null;
   const scope = backlogOpsScope(env);
   // Path B: the export's only (the drain's binding of it is in checkBoundReceipts).
   const nhp = backlogOpsNoHeadParity(env, d, scope), exportNhp = toolOf(d.mode) === "export" ? nhp : null;
-  const t = backlogOpsTarget(env), spec = backlogOpsToolArgs(d, t, scope, since, exportNhp);
+  const catchupCreated = isMarker(d.mode) ? backlogOpsCatchupCreated(env, d, backlogOpsRevisionsSince(env, d)) : null;
+  const t = backlogOpsTarget(env), spec = backlogOpsToolArgs(d, t, scope, since, exportNhp, catchupCreated);
+  // The marker's evidence reaches the marker tool, and only it, beside the URL on stdin.
+  if (isMarker(d.mode) !== (marker !== null)) refuse("backlog_ops_marker_binding");
   if (spec.needsDb !== (dbUrl !== null)) refuse("backlog_ops_db_binding");
   // The session reaches the presence tool, and only it, beside the URL on stdin.
   if ((d.mode === "presence-dry") !== (session !== null) || (session !== null && dbUrl === null)) refuse("backlog_ops_session_binding");
@@ -123,7 +130,8 @@ export function backlogOpsChildSpawn(
     args: [join(ROOT, spec.script), ...spec.args],
     env: childEnv,
     input: dbUrl === null ? null
-      : JSON.stringify(session !== null ? { dbUrl, session } : exportNhp !== null ? { dbUrl, noHeadParityOrgs: exportNhp.orgs } : { dbUrl }) + "\n",
+      : JSON.stringify(session !== null ? { dbUrl, session } : exportNhp !== null ? { dbUrl, noHeadParityOrgs: exportNhp.orgs }
+        : marker !== null ? { dbUrl, marker } : { dbUrl }) + "\n",
   };
 }
 
@@ -161,8 +169,10 @@ export function checkBoundReceipts(env: Record<string, string | undefined>, d: B
     }
     const bindsLedger = ledgerTool && BACKLOG_OPS_LEDGER_TOOLS.includes(toolOf(mode));
     const bindsNhp = (d.mode === "export-execute" && b.kind === "dry") || (d.mode === "drain-execute" && b.kind === "export");
+    // A marker-execute's DRY: it must have bound exactly this run's catch-up and FULL.
+    const bindsPair = d.mode === "marker-execute" && b.kind === "dry";
     checkBoundReceipt(raw, { mode, sha: d.sha, run: b.run, scope, kind: b.kind, exact, ...(bindsLedger ? { ledger: ledger() } : {}),
-      ...(bindsNhp ? { noHeadParity: nhpId } : {}) });
+      ...(bindsNhp ? { noHeadParity: nhpId } : {}), ...(bindsPair ? { boundRuns: { backfill: d.backfillRun!, full: d.fullBackfillRun! } } : {}) });
     if (isCatchup(mode) && (revisionsSinceMs === null || JSON.parse(raw).summary.revisions_since_ms !== revisionsSinceMs))
       refuse(`backlog_ops_bound_${b.kind}_since`);
     raws[b.kind] = raw;
@@ -173,6 +183,40 @@ export function checkBoundReceipts(env: Record<string, string | undefined>, d: B
     // A catch-up's fingerprint differs from FULL's by design (the org uploaded during FULL); it re-read what changed.
     if (modes.backfill !== "backfill-catchup-execute") checkRefreshFingerprint(raws.full, raws.backfill);
   }
+}
+
+/** What the marker tool gets on stdin beside the URL (fence-authority-marker.ts MarkerEvidence, less catchupCreatedMs). */
+export interface MarkerStdin {
+  fingerprint: Record<string, number>;
+  catchupRows: number;
+  rearm: { orgs: string[] | null; bucket: string; ledgerBucket: string | null; namespace: string; cronJobName: string; imageDigests: string[]; maxAgeMs: number };
+}
+
+/**
+ * The marker's stdin evidence, before any credential: the bound catch-up receipt's fingerprint (every field a
+ * non-negative safe integer, else backlog_ops_bound_backfill_fingerprint) and the SQL rows it read, the sweeper
+ * expectation (backlogOpsRearm), and the ATTEST clause's scope id equal to the run's (backlog_ops_marker_attest_scope).
+ * Called after checkBoundReceipts accepted the receipts. Null for every other mode.
+ */
+export function backlogOpsMarkerStdin(env: Record<string, string | undefined>, d: BacklogOpsDispatch, read = (p: string) => readFileSync(p, "utf8")): MarkerStdin | null {
+  const rearm = backlogOpsRearm(env, d);
+  if (!isMarker(d.mode)) return null;
+  const scope = backlogOpsScope(env);
+  if (d.mode === "marker-execute" && d.attestScope !== scope.id) refuse("backlog_ops_marker_attest_scope");
+  let s: Record<string, any> | undefined;
+  try { s = JSON.parse(read(backlogOpsPaths(env).bound("backfill")))?.summary; } catch { s = undefined; }
+  const f = s?.fingerprint;
+  const n = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+  if (!f || typeof f !== "object" || !BACKLOG_OPS_FINGERPRINT_FIELDS.every((k) => n(f[k]))) refuse("backlog_ops_bound_backfill_fingerprint");
+  const rows = [s!.ownership?.rows, s!.revisions?.rows, s!.revisions?.slot_rows];
+  if (!rows.every(n)) refuse("backlog_ops_bound_backfill_fingerprint");
+  const t = backlogOpsTarget(env), ledger = backlogOpsLedgerTarget(env, t);
+  return {
+    fingerprint: Object.fromEntries(BACKLOG_OPS_FINGERPRINT_FIELDS.map((k) => [k, f[k] as number])),
+    catchupRows: (rows as number[]).reduce((a, b) => a + b, 0),
+    rearm: { orgs: rearm!.orgs, bucket: t.bucket, ledgerBucket: ledger?.bucket ?? null, namespace: rearm!.namespace, cronJobName: rearm!.cronJobName,
+      imageDigests: rearm!.imageDigests, maxAgeMs: rearm!.maxAgeMs },
+  };
 }
 
 /** GitHub OIDC token (audience sts.amazonaws.com) for STS: in memory only. */
@@ -245,17 +289,22 @@ export async function backlogOpsRun(
   const nhp = backlogOpsNoHeadParity(env, d, scope);
   for (const org of nhp?.orgs ?? []) console.log(`::add-mask::${org}`);
   const since = backlogOpsRevisionsSince(env, d);
-  const t = backlogOpsTarget(env), spec = backlogOpsToolArgs(d, t, scope, isCatchup(d.mode) ? since : null, toolOf(d.mode) === "export" ? nhp : null);
+  const catchupCreated = backlogOpsCatchupCreated(env, d, since);
+  // The sweeper expectation's shape (and, for every other mode, that none was passed), before any credential.
+  const rearm = backlogOpsRearm(env, d);
+  for (const org of rearm?.orgs ?? []) console.log(`::add-mask::${org}`);
+  const t = backlogOpsTarget(env), spec = backlogOpsToolArgs(d, t, scope, isCatchup(d.mode) ? since : null, toolOf(d.mode) === "export" ? nhp : null, catchupCreated);
   // The ledger target's shape, before any credential (backlog_ops_target_ledger_bucket / _region), and its receipt id.
   const ledger = backlogOpsLedgerId(d, backlogOpsLedgerTarget(env, t));
   checkBoundReceipts(env, d, undefined, since);
+  const marker = backlogOpsMarkerStdin(env, d);
   const nhpId = nhp?.id ?? BACKLOG_OPS_NO_HEAD_PARITY_NONE;
   const paths = backlogOpsPaths(env);
   if (existsSync(paths.receipt)) refuse("backlog_ops_receipt_exists");
   // Credentials from here on: the database URL (backfill, export, presence) and the role session.
   const dbUrl = spec.needsDb ? toolDbUrl(env.SUPABASE_MIGRATION_OWNER_URL) : null;
   const aws = await assumeRole(env, backlogOpsRole(d, t), t.region, backlogOpsSessionName(d.mode, env.GITHUB_RUN_ID!), deps.fetcher);
-  const child = backlogOpsChildSpawn(env, d, aws, dbUrl, session);
+  const child = backlogOpsChildSpawn(env, d, aws, dbUrl, session, marker);
   const { code, stdout } = await (deps.runChild ?? runChild)(child);
   let receipt;
   try { receipt = backlogOpsReceipt(d, env.GITHUB_RUN_ID!, code, stdout, scope.id, ledger, nhpId); }

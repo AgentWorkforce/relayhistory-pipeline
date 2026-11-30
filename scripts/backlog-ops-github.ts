@@ -33,7 +33,8 @@
  *
  * Marker (marker-dry/-execute): BACKFILL is a backfill-catchup-execute under BACKLOG_OPS_FRESH_BACKFILL_MS old, FULL a
  * backfill-execute created before it (t is computed from FULL as for a catch-up), and an execute's DRY a marker-dry
- * created after the catch-up.
+ * created after the catch-up. The gate also writes the catch-up's created_at as the step output `catchup_created_ms`
+ * (the tool's deadline and its controls floor).
  */
 import { appendFileSync } from "node:fs";
 import { PRIVATE_INGEST_RELEASE } from "../src/session-ingest/private-ingest-release.ts";
@@ -134,7 +135,9 @@ export async function backlogOpsGithubGate(
       rejected: "backlog_ops_gate_human_rejected",
       dispatch: "backlog_ops_gate_human_dispatch",
     });
-  return { ...input, environment, revisionsSinceMs };
+  // The marker's catch-up created_at (its deadline and its controls floor), from this API only.
+  const catchupCreatedMs = isMarker(input.mode) ? created.backfill! : null;
+  return { ...input, environment, revisionsSinceMs, catchupCreatedMs };
 }
 
 if (import.meta.main)
@@ -144,7 +147,9 @@ if (import.meta.main)
       // The protected environment the operate job must run in, derived from the mode (never an input).
       if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `environment=${r.environment}\n` +
         // The catch-up's t (an epoch ms computed from FULL's created_at), for the credential step; never an input.
-        (r.revisionsSinceMs !== null ? `revisions_since_ms=${r.revisionsSinceMs}\n` : ""));
+        (r.revisionsSinceMs !== null ? `revisions_since_ms=${r.revisionsSinceMs}\n` : "") +
+        // The marker's catch-up created_at, for the credential step; never an input.
+        (r.catchupCreatedMs !== null ? `catchup_created_ms=${r.catchupCreatedMs}\n` : ""));
     })
     .catch((error) => {
       const code = (error as { code?: unknown })?.code;

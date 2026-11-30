@@ -6,9 +6,10 @@ import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import { ObjectStoreError, objectKey, readAll, type ObjectStore } from "../../shared/vendor.ts";
 import { applyFenceChange, entryForgotten, fenceEpoch, isDeleted, isDeletedForAdmission, newFence, revisionShard, s3ControlMirror, s3LedgerKeys, s3LedgerObjects, sessionKeyHash, type FenceDoc } from "../ledger-s3.ts";
 import type { OrderedControlInput } from "../ledger.ts";
-import { SLOTS_ORG_READ_MAX_ROWS, backfillUploadFences, scopedSql, type BackfillOptions, type BackfillSql } from "../upload-fence-backfill.ts";
+import { SLOTS_ORG_READ_MAX_ROWS, backfillUploadFences, readBackfillFingerprint, scopedSql, type BackfillOptions, type BackfillSql } from "../upload-fence-backfill.ts";
 import { DB_HEARTBEAT_MS, parseBackfillArgs, redactedReason, runBackfill } from "../../../scripts/upload-fence-backfill.ts";
 import { TOOL_HOME_RECHECK_MS, toolLedgerBucket } from "../ledger-tool-store.ts";
+import { MARKER_CONTROLS_SQL } from "../fence-authority-marker.ts";
 import { applySupabaseSchema } from "./pglite-schema.ts";
 import { isLedgerKey, ledgerHomeKey, ledgerRoutedStore } from "../ledger-store.ts";
 import { scratchStore } from "./support.ts";
@@ -964,6 +965,45 @@ describe("S3 ledger backfill (0005 step 0, #580 formats)", () => {
     // Scoped: only the scope's rows.
     expect((await run(store, { orgs: ["org-b"] })).fingerprint).toEqual({ revisions_count: 1, revisions_max_updated_ms: expect.any(Number), revisions_hash: expect.any(Number),
       ownership_count: 0, ownership_hash: 0, slots_owned_count: 0, slots_revision_sum: 0, slots_hash: 0 });
+  });
+
+  test("readBackfillFingerprint (the marker's SQL proof): equal to a scoped run's receipt fingerprint, heap or slots_read=org; moves when a row moves", async () => {
+    const store = scratch();
+    await own(A, "origin-1", "claude", "sess-1");
+    await rev(A, "origin-1", "rec-1", 3, "claude", "sess-1");
+    await rev(C, "origin-3", "rec-9", 1, "claude", "sess-9");
+    await slot(A, "origin-1", "rec-2", A.userId, "claude", "sess-1", 4, hex("a"));
+    await slot(A, "origin-1", "rec-4", null, null, null, null, null);
+    const log: string[] = [];
+    const read = (orgs: string[]) => readBackfillFingerprint(recordingSql(log), orgs, { extra: [["SELECT 1 AS one", []]] });
+    const heap = await run(store, { orgs: ["org-a"] }), cursor = await run(scratch(), { orgs: ["org-a"], slotsByOrg: true });
+    const got = await read(["org-a"]);
+    expect(got.fingerprint).toEqual(heap.fingerprint);
+    expect(got.fingerprint).toEqual(cursor.fingerprint);
+    expect(got.extra).toEqual([[{ one: 1 }]]);
+    // One read-only snapshot, the scoped (org index) form, rolled back.
+    expect(log[0]).toBe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    expect(log.at(-1)).toBe("ROLLBACK");
+    expect(log.filter((l) => l.includes("FROM sessions.ingest_")).every((l) => l.includes("org_id = ANY($1::text[])") && !l.includes("IS NULL OR"))).toBe(true);
+    expect((await read(["org-b"])).fingerprint).toEqual((await run(scratch(), { orgs: ["org-b"] })).fingerprint);
+    // Any revision, ownership or owned-slot change of the scope moves it.
+    await rev(A, "origin-1", "rec-5", 1, "claude", "sess-1");
+    expect((await read(["org-a"])).fingerprint).not.toEqual(heap.fingerprint);
+    for (const bad of [[], ["../x"]]) await expect(readBackfillFingerprint(recordingSql([]), bad)).rejects.toThrow("backfill_org_invalid");
+  });
+
+  test("the marker's controls read (MARKER_CONTROLS_SQL): the scope's latest deletion and reset in ms, 0 when none, other orgs ignored", async () => {
+    // bigint as the driver gives it (a string from pg, a number here); the marker reads both (fence-authority-marker.ts num).
+    const controls = async (orgs: string[]) => {
+      const r = (await readBackfillFingerprint(recordingSql([]), orgs, { extra: [[MARKER_CONTROLS_SQL, [orgs]]] })).extra[0]![0]!;
+      return { deletion_ms: Number(r.deletion_ms), reset_ms: Number(r.reset_ms) };
+    };
+    expect(await controls(["org-a"])).toEqual({ deletion_ms: 0, reset_ms: 0 });
+    await db.query(`INSERT INTO sessions.upload_deletions (org_id, workspace_id, user_id, origin_id, source, session_id, deleted_at)
+      VALUES ('org-b', 'ws-b', 'user-3', 'o', 'claude', 's', to_timestamp(1700000000.123))`);
+    await db.query(`INSERT INTO sessions.upload_resets (org_id, workspace_id, user_id, request_id, reset_at) VALUES ('org-a', 'ws-a', 'user-1', 'r1', to_timestamp(1700000500.5))`);
+    expect(await controls(["org-a"])).toEqual({ deletion_ms: 0, reset_ms: 1700000500500 });
+    expect(await controls(["org-a", "org-b"])).toEqual({ deletion_ms: 1700000000123, reset_ms: 1700000500500 });
   });
 
   test("input fingerprint hashes: equal counts with a swapped ownership or slot row change the hash; NULL columns still count", async () => {

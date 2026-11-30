@@ -29,7 +29,7 @@ See [decision 0005](decisions/0005-s3-native-upload-ledger.md), "The buffered ba
 | `drain-execute` | canonical layout, index, re-arm and drained markers | `DRY <drain-dry run> BACKFILL <backfill-execute run> EXPORT <export-execute run>`, or with a refresh `DRY <drain-dry run> BACKFILL <backfill-refresh-execute run> FULL <backfill-execute run> EXPORT <export-execute run>` |
 | `presence-dry` | nothing (dry only; there is no `presence-execute`) | none |
 | `marker-dry` | nothing | `backfill_run` (the catch-up) and `full_backfill_run` (no confirmation) |
-| `marker-execute` | the per-org fence-authority markers, create-only | `DRY <marker-dry run> BACKFILL <backfill-catchup-execute run> FULL <backfill-execute run> ATTEST worker_http_admission_off,control_mirror_on,rearm_sweeper_live` |
+| `marker-execute` | the per-org fence-authority markers, create-only | `DRY <marker-dry run> BACKFILL <backfill-catchup-execute run> FULL <backfill-execute run> ATTEST <scope id> worker_http_admission_off,control_mirror_on` |
 
 The confirmation is exactly `<MODE uppercase> <sha> DRY <id> [BACKFILL <id>] [FULL <id>] [EXPORT <id>]`, for example
 `DRAIN-EXECUTE <sha> DRY 111 BACKFILL 222 FULL 444 EXPORT 333`, `BACKFILL-REFRESH-EXECUTE <sha> DRY 555` or
@@ -181,27 +181,83 @@ admission hold. The tool is `scripts/fence-authority-marker.ts` (library `src/se
 - **Two-phase cutover only.** The marker binds a catch-up, so the refresh order above (no catch-up) cannot use it.
 - **Run time.** The layout verify lists the org's whole admission directory, in the dry run and again in the execute,
   inside the catch-up's 3-hour window that the drain also needs: for a large org, run them right after the catch-up.
+  An execute writes no marker at or after the catch-up's created_at plus 3 hours (`marker_deadline_passed`): past that
+  the drain could no longer bind the same catch-up.
 - **Bindings.** `backfill_run` is the org's `backfill-catchup-execute` (never a refresh or a full run), under 3 hours
   old, all three sections complete with `failed` 0 and its `revisions_since_ms` equal to t from `full_backfill_run`,
   the phase A `backfill-execute` under 24 hours old and created before it. Both have exactly the run's scope, and the
   same ledger target. An execute's `dry_run` is a `marker-dry` created after the catch-up whose receipt shows every
-  org ready or already present (`orgs_refused` 0). Scoped only: an unscoped run refuses `backlog_ops_marker_scope`.
-- **What the tool proves.** The fence, revision and ownership backfills come from the bound receipts (checked before any
-  credential). The revision layout is the reshard verify (`revision-reshard.ts`, read-only) over the org's admission
-  directory, through the same routed store as the backfill and the drain: missing, invalid and failed all 0, or the org
-  refuses `revision_layout_unverified`. The deployment-wide stop (`.stop.json`, valid or not) refuses every org.
-- **What the dispatcher attests.** Three facts the tool cannot read, typed into the confirmation's `ATTEST` clause and
-  recorded in the receipt's `attested`:
+  org ready or already present (`orgs_refused` 0) and records, in `bound_runs`, exactly the execute's catch-up and
+  FULL (checked by the credential step before any credential: a different fresh, valid pair refuses). Scoped only: an unscoped run refuses `backlog_ops_marker_scope`.
+  The gate hands the catch-up's created_at to the tool (`catchup_created_ms`, from the GitHub API, never an input).
+- **What the tool proves.**
+  - The fence, revision and ownership backfills: the bound receipts (checked before any credential), and SQL unmoved
+    since the catch-up began. The marker modes get the read-only owner login, as the backfill does, and in one
+    `REPEATABLE READ READ ONLY` transaction re-read the scope's input fingerprint with the backfill's own SQL
+    (`readBackfillFingerprint`). It must equal the catch-up receipt's fingerprint field by field (revisions, ownership,
+    owned slots), else every org refuses `marker_sql_moved`. In the same snapshot, no `upload_deletions` or
+    `upload_resets` row of the scope may be stamped at or after the catch-up's created_at minus 15 minutes (the
+    catch-up margin), else `marker_sql_controls_moved`. Either way: rerun the catch-up (and then the marker).
+  - The revision layout: the reshard verify (`revision-reshard.ts`, read-only) over the org's admission directory,
+    through the same routed store as the backfill and the drain: missing, invalid and failed all 0, or the org refuses
+    `revision_layout_unverified`. An org whose directory lists nothing at all while the catch-up read SQL rows of the
+    scope refuses `revision_layout_empty` (the counts are per scope, so run one org at a time).
+  - The re-arm sweeper: `freshSweeperPass` (`rearm-sweeper-receipt.ts`) per org against the serving sweeper's
+    expectation, else `rearm_sweeper_unproven` (the receipt's `rearm_refusals` counts why). The expectation comes from
+    both protected environments, never from the store: variables `BACKLOG_OPS_REARM_NAMESPACE`,
+    `BACKLOG_OPS_REARM_CRONJOB`, `BACKLOG_OPS_REARM_IMAGE_DIGESTS` (comma-separated `sha256:<64 hex>`) and
+    `BACKLOG_OPS_REARM_MAX_AGE_SECONDS` (60 to 86400), and the secret `BACKLOG_OPS_REARM_ORGS` (the sweeper's effective
+    `INGEST_REARM_ORGS`: `all`, or org UUIDs). Its buckets are the run's (`BACKLOG_OPS_BUCKET`, and
+    `BACKLOG_OPS_LEDGER_BUCKET` when set). Take every value from the deployed CronJob.
+  - The deployment-wide stop (`.stop.json`, valid or not) refuses every org, read at the start and again just before
+    each org's write.
+- **What the dispatcher attests.** Two facts the tool cannot read, typed into the confirmation as
+  `ATTEST <scope id> worker_http_admission_off,control_mirror_on` and recorded in the receipt's `attested`. The scope
+  id is the marker-dry receipt's `scope` (`orgs_<32 hex>`); the credential step refuses another
+  (`backlog_ops_marker_attest_scope`).
   - `worker_http_admission_off`: the org is in the Worker's `INGEST_HTTP_ADMISSION_STOPPED_ORGS` (deployed), the
-    admission queue has drained, and the org's turns write path is `neon`, all before the catch-up began;
-  - `control_mirror_on`: every serving ingest Worker runs with `INGEST_S3_FENCE_MIRROR=on`;
-  - `rearm_sweeper_live`: the re-arm sweeper runs armed against this bucket and key root.
+    admission queue has drained, and the org's turns write path is `neon`, all before the catch-up was dispatched.
+    The SQL proof covers most of it (nothing reached SQL after the catch-up began); the queue drain and turns on `neon`
+    are what it does not see.
+  - `control_mirror_on`: every serving ingest Worker has run with `INGEST_S3_FENCE_MIRROR=on` since before the
+    catch-up was dispatched, so every control from then on reached the S3 fence first.
   Check each before you type it; the marker turns on admission through the S3 ledger for the org.
-- **The write.** Per org: a valid marker already there for the org is a no-op; anything else at the key refuses the org
-  (`marker_invalid_present`) and is never overwritten. Otherwise a create-only PUT (`If-None-Match: *`, SSE-KMS with the
-  execute's key), read back and compared byte for byte (`marker_readback_mismatch`). A lost create race is `present` when
-  the winner is a valid marker for the org, else `marker_conflict`. Each org is decided alone; the run exits nonzero if
-  any org refused. The receipt holds counts and closed codes only.
+- **Operator evidence, per fact, for the scope.** What to check, and where, before each run. Record it with the run.
+  - *HTTP admission off* (attested): the org's id in the environment `private-ingest-production` variable
+    `PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_ORGS` (the Worker's `INGEST_HTTP_ADMISSION_STOPPED_ORGS`, Cloudflare stack
+    input `sessionIngest.httpAdmissionStoppedOrgs`), and a successful `deploy-private-ingest-worker.yml` run at or after
+    that change, finished before the catch-up was dispatched, with no older Worker version still serving (gradual
+    deployment done). Then the Worker logs show `error_code: http_admission_stopped` for the org's traffic, the
+    `INGEST_ADMISSION` queue (`96bulls-session-ingest-admission`) is empty with no dead-letter replay for the org, and
+    relayhistory's `TURNS_WRITE_PATH` is `neon` (unset) for the org (docs/selfhost-composition.md, "Stopping the
+    Worker's HTTP admission for an org", steps 1 to 2b). The marker's SQL proof then shows nothing reached SQL after
+    the catch-up began.
+  - *Control mirror on* (attested): `PRIVATE_INGEST_S3_FENCE_MIRROR=on` in the same environment (the Worker's
+    `INGEST_S3_FENCE_MIRROR`, stack input `sessionIngest.s3FenceMirror`), and the deploy run that put it live, before
+    the catch-up was dispatched. "Since when" is that deploy run's finish time. The marker's controls check shows no
+    control in SQL since the catch-up (with a 15-minute margin).
+  - *Re-arm sweeper live* (proven): the tool runs `freshSweeperPass` against `BACKLOG_OPS_REARM_NAMESPACE`,
+    `BACKLOG_OPS_REARM_CRONJOB`, `BACKLOG_OPS_REARM_IMAGE_DIGESTS`, `BACKLOG_OPS_REARM_MAX_AGE_SECONDS` and the secret
+    `BACKLOG_OPS_REARM_ORGS`. Set them from the deployed CronJob (namespace, name, the image digest it runs, its
+    `INGEST_REARM_ORGS`), on both protected environments. The receipt's `rearm_refusals` shows why it refused.
+  - *Backfills and revision layout* (proven): the bound FULL and catch-up receipts (sections, failed 0, t), the
+    marker-dry receipt (`sql: unchanged`, `reshard` counts, `orgs_ready`) and its `bound_runs`, which the execute must
+    bind exactly (`backlog_ops_marker_dry_bindings` otherwise).
+- **The write.** Per org: a valid marker already there for the org is a no-op; anything else at the key (or more than
+  64 KB) refuses the org (`marker_invalid_present`) and is never overwritten. Otherwise a create-only PUT
+  (`If-None-Match: *`, SSE-KMS with the execute's key), read back and compared byte for byte
+  (`marker_readback_mismatch`). A lost create race is `present` when the winner is a valid marker for the org, else
+  (including nothing there on the re-read) `marker_conflict`. Each org is decided alone; the run exits nonzero if any
+  org refused. The receipt holds counts and closed codes only.
+- **Residual risks.**
+  - The sweeper receipt is self-reported. `freshSweeperPass` counts it as evidence only where no principal but the
+    sweeper can write `.ledger/rearm-sweeper/`. The backlog-ops write role's `s3:PutObject` on `96bulls/*` is such a
+    principal, so a run of that role could forge a receipt. Until a bucket-policy deny narrows that prefix to the
+    sweeper role, the proof is as strong as the write role's own integrity.
+  - A re-enable deletes its `upload_deletions` row rather than stamping one, so the controls check cannot see it.
+    That is the safe direction (S3 refuses a session SQL now allows), and the fence mirror carries the re-enable.
+  - A control in the 15 minutes before the catch-up refuses too (fail closed): rerun the catch-up.
+  - The two attested facts are not machine-checked.
 - **Undo.** Nothing here deletes a marker. To stop admission for every org at once, write the deployment-wide stop
   (decision 0005); removing one org's marker is a separate operator action with its own approval.
 
