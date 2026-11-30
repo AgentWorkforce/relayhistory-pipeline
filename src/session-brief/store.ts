@@ -75,8 +75,24 @@ export interface ClaimedWakeup extends SessionDirectoryKey {
   leaseId: string;
 }
 
-/** Claim up to `batch` due wakeups under a lease (SKIP LOCKED, so any number of workers may poll). */
-export async function claimWakeups(db: SqlExecutor, batch: number, leaseSeconds: number, workspaceIds?: readonly string[]): Promise<ClaimedWakeup[]> {
+export interface FirstSummaryLane {
+  lane: "fresh" | "backfill";
+  windowSeconds: number;
+}
+
+/** Claim due work under the existing lease. Optional paired lanes reserve fresh capacity. */
+export async function claimWakeups(db: SqlExecutor, batch: number, leaseSeconds: number, workspaceIds?: readonly string[], first?: FirstSummaryLane): Promise<ClaimedWakeup[]> {
+  // Keep the default query byte-identical: flags-off SQL is a compatibility contract.
+  const due = first ? `SELECT w.org_id, w.workspace_id, w.harness, w.session_id FROM sessions.session_brief_wakeups AS w
+        WHERE ${first.lane === "fresh" ? FRESH_FIRST_WAKEUP : "w.due_at <= now()"}
+          AND (w.lease_expires_at IS NULL OR w.lease_expires_at < now())
+          AND ($3::text[] IS NULL OR w.workspace_id=ANY($3::text[]))
+          ${first.lane === "backfill" ? `AND NOT (${FRESH_FIRST_WAKEUP})` : ""}
+        ORDER BY w.due_at, w.org_id, w.workspace_id, w.harness, w.session_id`
+    : `SELECT org_id, workspace_id, harness, session_id FROM sessions.session_brief_wakeups
+        WHERE due_at <= now() AND (lease_expires_at IS NULL OR lease_expires_at < now())
+          AND ($3::text[] IS NULL OR workspace_id=ANY($3::text[]))
+        ORDER BY due_at, org_id, workspace_id, harness, session_id`;
   const { rows } = await db.query<{
     org_id: string;
     workspace_id: string;
@@ -88,10 +104,7 @@ export async function claimWakeups(db: SqlExecutor, batch: number, leaseSeconds:
     lease_id: string;
   }>(
     `WITH due AS (
-       SELECT org_id, workspace_id, harness, session_id FROM sessions.session_brief_wakeups
-        WHERE due_at <= now() AND (lease_expires_at IS NULL OR lease_expires_at < now())
-          AND ($3::text[] IS NULL OR workspace_id=ANY($3::text[]))
-        ORDER BY due_at, org_id, workspace_id, harness, session_id
+       ${due}
         LIMIT $1 FOR UPDATE SKIP LOCKED)
      UPDATE sessions.session_brief_wakeups AS w
         SET lease_id = gen_random_uuid(), lease_expires_at = now() + make_interval(secs => $2::integer),
@@ -101,7 +114,7 @@ export async function claimWakeups(db: SqlExecutor, batch: number, leaseSeconds:
         AND w.harness = due.harness AND w.session_id = due.session_id
       RETURNING w.org_id, w.workspace_id, w.harness, w.session_id, w.admission,
                 w.generation::text AS generation, w.attempts, w.lease_id::text AS lease_id`,
-    [batch, leaseSeconds, workspaceIds ?? null],
+    [first?.lane === "fresh" ? 1 : batch, leaseSeconds, workspaceIds ?? null, ...(first ? [first.windowSeconds] : [])],
   );
   return rows.map((r) => ({
     orgId: r.org_id,
@@ -729,6 +742,48 @@ const LIVE_WAKEUP = `EXISTS (SELECT 1 FROM sessions.session_directory AS d
            ${PHYSICAL_SESSION}
           WHERE d.org_id = w.org_id AND d.workspace_id = w.workspace_id AND d.harness = w.harness
             AND d.deleted_at IS NULL AND physical.session_id = w.session_id)`;
+
+/**
+ * Only a never-attempted first brief gets reserved capacity (and may bypass producer
+ * idle debounce). Retries, throttles and parked refusals keep their ordinary due time.
+ * Historical creation time keeps newly uploaded old sessions out of the fresh lane.
+ * The same live physical mapping as the sweep prevents alias/deleted-row shortcuts.
+ */
+const FRESH_FIRST_WAKEUP = `w.attempts = 0 AND w.last_error IS NULL
+        AND NOT EXISTS (SELECT 1 FROM sessions.session_briefs AS b
+          WHERE b.org_id=w.org_id AND b.workspace_id=w.workspace_id
+            AND b.harness=w.harness AND b.session_id=w.session_id)
+        AND EXISTS (SELECT 1 FROM sessions.session_directory AS d
+          ${PHYSICAL_SESSION}
+          WHERE d.org_id=w.org_id AND d.workspace_id=w.workspace_id AND d.harness=w.harness
+            AND d.deleted_at IS NULL AND physical.session_id=w.session_id
+            AND d.created_at >= now() - make_interval(secs => $4::integer)
+            AND d.created_at <= now())`;
+
+/** The fresh worker scans creation time, independently of the broad backfill sweep. */
+export async function sweepFreshUnbriefed(db: SqlExecutor, windowSeconds: number, workspaceIds?: readonly string[]): Promise<number> {
+  const { rows } = await db.query<{ n: number }>(
+    `WITH missing AS (
+       SELECT d.org_id,d.workspace_id,d.harness,physical.session_id
+         FROM sessions.session_directory AS d ${PHYSICAL_SESSION}
+        WHERE d.deleted_at IS NULL AND ($2::text[] IS NULL OR d.workspace_id=ANY($2::text[]))
+          AND d.created_at >= now() - make_interval(secs => $1::integer) AND d.created_at <= now()
+          AND NOT EXISTS (SELECT 1 FROM sessions.session_briefs AS b
+            WHERE b.org_id=d.org_id AND b.workspace_id=d.workspace_id
+              AND b.harness=d.harness AND b.session_id=physical.session_id)
+          AND NOT EXISTS (SELECT 1 FROM sessions.session_brief_wakeups AS w
+            WHERE w.org_id=d.org_id AND w.workspace_id=d.workspace_id
+              AND w.harness=d.harness AND w.session_id=physical.session_id)
+        ORDER BY d.created_at, d.org_id,d.workspace_id,d.harness,physical.session_id LIMIT 100),
+     armed AS (
+       INSERT INTO sessions.session_brief_wakeups (org_id,workspace_id,harness,session_id,admission,due_at)
+       SELECT org_id,workspace_id,harness,session_id,'sweep',now() FROM missing
+       ON CONFLICT DO NOTHING RETURNING 1)
+     SELECT count(*)::int AS n FROM armed`,
+    [windowSeconds,workspaceIds ?? null],
+  );
+  return rows[0]?.n ?? 0;
+}
 
 /**
  * A wakeup parked by a rate_limited refusal: not leased (an expired lease counts as

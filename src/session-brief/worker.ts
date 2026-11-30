@@ -3,8 +3,8 @@
  * relayhistory-cloud's brief job (runSessionAnalysisTick, kind 'brief') onto 96Bulls.
  *
  * Fed by session-indexed: the HoopDb indexer arms a debounced wakeup per logical session
- * (store.ts armWakeup). In canonical mode (SESSION_BRIEF_CANONICAL_INPUT=true) there is no
- * indexer fanout; the sweep and the parked-wakeup recoveries in briefTick arm instead.
+ * (store.ts armWakeup). Native installations need not enable that legacy indexer fanout:
+ * in canonical mode the sweep and parked-wakeup recoveries in briefTick can arm instead.
  * Each tick claims due wakeups and, per session:
  *   1. reads the live pointers; none left: done (deletion already removed the brief);
  *   2. applies relayhistory's limits: one attempt per session per 2 minutes (throttle,
@@ -47,6 +47,7 @@ import {
   scrubBrief,
   storedBrief,
   sweepUnbriefed,
+  sweepFreshUnbriefed,
   sweepUnbriefedRegen,
   briefCoverage,
   briefSessionQuiet,
@@ -352,10 +353,14 @@ export function briefTick(deps: Omit<BriefDeps, "db">, analytics?: AnalyticsPort
   let lastPrune = 0;
   let lastAuditPurge = 0;
   const canonical = deps.canonicalInput !== undefined;
+  const lane = deps.config.firstSummaryLane ?? "all";
+  const first = lane === "all" ? undefined : { lane, windowSeconds: deps.config.firstSummaryWindowSeconds };
+  if (first && !canonical) throw new Error("first-summary lanes require canonical input");
+  if (lane === "fresh" && deps.config.sweepSeconds <= 0) throw new Error("fresh first-summary lane requires a positive sweep interval");
   return async (db: HoopDb, now: Date): Promise<Record<BriefResult, number> | null> => {
     if (!deps.config.enabled) return null;
     const full: BriefDeps = { ...deps, db };
-    if (now.getTime() - lastPrune >= 60_000) {
+    if (lane !== "fresh" && now.getTime() - lastPrune >= 60_000) {
       lastPrune = now.getTime();
       const pruned = await pruneStaleWakeups(db, deps.config.wakeMaxAgeHours, 5000, deps.config.workspaceIds);
       await pruneAttempts(db, deps.config.workspaceIds);
@@ -371,7 +376,7 @@ export function briefTick(deps: Omit<BriefDeps, "db">, analytics?: AnalyticsPort
         });
         if (purged) log.info("summary regeneration audit purged", { stage: "session-brief", count: purged });
       }
-      // Canonical mode only (no indexer arms wakeups there): recover wakeups parked until
+      // Canonical mode only (also works without indexer arming): recover wakeups parked until
       // the next UTC midnight by a rate_limited refusal (issue #494). Counts only are logged.
       if (canonical) {
         const { config } = deps;
@@ -390,15 +395,16 @@ export function briefTick(deps: Omit<BriefDeps, "db">, analytics?: AnalyticsPort
         refreshCanonicalInput: canonical, recoverJsonlInputFailures: canonical,
         recoverRateLimited: canonical, workspaceIds: deps.config.workspaceIds };
       const regen = await activeRegen(full);
-      const armed = regen
-        ? await sweepRegen(db, regen, sweepOptions)
+      const armed = lane === "fresh"
+        ? await sweepFreshUnbriefed(db, deps.config.firstSummaryWindowSeconds, deps.config.workspaceIds)
+        : regen ? await sweepRegen(db, regen, sweepOptions)
         : await sweepUnbriefed(db, 100, sweepOptions);
       if (armed) log.info("session brief sweep armed", { stage: "session-brief", count: armed });
     }
     if (!deps.transport) return null;
     const started = performance.now();
     const counts = {} as Record<BriefResult, number>;
-    const claimed = await claimWakeups(db, deps.config.batch, deps.config.leaseSeconds, deps.config.workspaceIds);
+    const claimed = await claimWakeups(db, deps.config.batch, deps.config.leaseSeconds, deps.config.workspaceIds, first);
     for (const w of claimed) {
       const result = await briefSession(full, w);
       counts[result] = (counts[result] ?? 0) + 1;
