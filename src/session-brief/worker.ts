@@ -54,6 +54,7 @@ import {
   type ClaimedWakeup,
 } from "./store.ts";
 import type { BriefRegen } from "./regen.ts";
+import { observe, type SummaryMeasurementPort } from "./measurement.ts";
 import { AUDIT_RELATION, BRIEF_COVERAGE_COLUMNS, hasColumns, hasRelation } from "../summary-regen/detect.ts";
 import { logRegenQueued, purgeRegenAudit, writeRegenAudit, type RegenAuditEntry } from "../summary-regen/audit.ts";
 import { maxDueAttempts } from "../summary-regen/backoff.ts";
@@ -78,6 +79,11 @@ export interface BriefDeps {
    * with no extra query and no new column written.
    */
   regen?: BriefRegen | null;
+  /**
+   * C6 measurement only (measurement.ts): observes wakeups, eligible demand, admissions and the
+   * recordBrief outcome. Absent (every production entry today): no observation, no change.
+   */
+  measure?: SummaryMeasurementPort;
 }
 
 /** The regeneration settings when a coverage flag is on and the session_briefs columns exist. */
@@ -124,10 +130,32 @@ function failureOf(error: unknown): { code: string; retryable: boolean } {
 
 /** One claimed wakeup, start to finish. Never throws for a session-level failure. */
 export async function briefSession(deps: BriefDeps, w: ClaimedWakeup): Promise<BriefResult> {
+  // C6: the wakeup (origin unknown: no qualified origin evidence exists) and, once, its result.
+  observe(deps.measure, (m) => m.wakeup(w, w.generation));
+  let result: BriefResult | "threw" = "threw";
+  try {
+    result = await briefSessionOnce(deps, w);
+    return result;
+  } finally {
+    observe(deps.measure, (m) => m.result(w, w.leaseId, result));
+  }
+}
+
+async function briefSessionOnce(deps: BriefDeps, w: ClaimedWakeup): Promise<BriefResult> {
   const { db, config } = deps;
   let canonicalSessionId: string | undefined;
-  const publish = (revisions: Record<string, number>, outcome: Parameters<typeof recordBrief>[3], coverage?: BriefCoverageWrite) =>
-    recordBrief(db, w, revisions, outcome, coverage ? { canonicalSessionId, coverage } : { canonicalSessionId });
+  // C6: the recordBrief transaction outcome, for the revisions this attempt validated (never re-read).
+  const publish = async (revisions: Record<string, number>, outcome: Parameters<typeof recordBrief>[3], coverage?: BriefCoverageWrite) => {
+    let written: { written: boolean };
+    try {
+      written = await recordBrief(db, w, revisions, outcome, coverage ? { canonicalSessionId, coverage } : { canonicalSessionId });
+    } catch (error) {
+      observe(deps.measure, (m) => m.write(w, revisions, outcome.status, "rolled_back"));
+      throw error;
+    }
+    observe(deps.measure, (m) => m.write(w, revisions, outcome.status, written.written ? "committed" : "refused"));
+    return written;
+  };
   const pointers = await livePointers(db, w);
   if (!pointers.length) {
     await finishWakeup(db, w, { idleSeconds: config.idleSeconds, maxWaitSeconds: config.maxWaitSeconds });
@@ -167,6 +195,9 @@ export async function briefSession(deps: BriefDeps, w: ClaimedWakeup): Promise<B
       await finish();
       return built.kind;
     }
+    // C6: distinct eligible demand, keyed by the source revisions this input was validated at.
+    const demandRevisions = built.sourceRevisions;
+    observe(deps.measure, (m) => m.demand(w, demandRevisions));
     const print = fingerprint(built.input);
     // A brief from another prompt (v2 had no state) is regenerated even for the same input.
     if (stored?.title && stored.briefFingerprint === print && stored.promptVersion === SESSION_BRIEF_PROMPT_VERSION &&
@@ -206,6 +237,8 @@ export async function briefSession(deps: BriefDeps, w: ClaimedWakeup): Promise<B
       budget: config.backgroundDailyBudget,
       globalDailyCap: config.globalDailyCap,
     });
+    observe(deps.measure, (m) =>
+      admission.admitted ? m.attempt(w, demandRevisions, w.leaseId) : m.denial(w, demandRevisions, admission.reason));
     if (!admission.admitted) {
       const { written } = await publish(built.sourceRevisions, {
         status: "rate_limited",
