@@ -5,7 +5,9 @@ operations do not run from a laptop or a host. The tools are:
 
 - the fence backfill, `scripts/upload-fence-backfill.ts`;
 - the accepted-stage export, `scripts/accepted-stage-export.ts`;
-- the S3 drain, `scripts/buffered-drain.ts`.
+- the S3 drain, `scripts/buffered-drain.ts`;
+- the per-org fence-authority marker without the W2 hold, `scripts/fence-authority-marker.ts` (the
+  [marker modes](#the-marker-without-the-hold-marker-dry-marker-execute)).
 
 See [decision 0005](decisions/0005-s3-native-upload-ledger.md), "The buffered backlog". The contract is in
 `src/session-ingest/backlog-ops.ts`, the gate in `scripts/backlog-ops-github.ts`, and the credential step in
@@ -26,6 +28,8 @@ See [decision 0005](decisions/0005-s3-native-upload-ledger.md), "The buffered ba
 | `drain-dry` | nothing | none |
 | `drain-execute` | canonical layout, index, re-arm and drained markers | `DRY <drain-dry run> BACKFILL <backfill-execute run> EXPORT <export-execute run>`, or with a refresh `DRY <drain-dry run> BACKFILL <backfill-refresh-execute run> FULL <backfill-execute run> EXPORT <export-execute run>` |
 | `presence-dry` | nothing (dry only; there is no `presence-execute`) | none |
+| `marker-dry` | nothing | `backfill_run` (the catch-up) and `full_backfill_run` (no confirmation) |
+| `marker-execute` | the per-org fence-authority markers, create-only | `DRY <marker-dry run> BACKFILL <backfill-catchup-execute run> FULL <backfill-execute run> ATTEST worker_http_admission_off,control_mirror_on,rearm_sweeper_live` |
 
 The confirmation is exactly `<MODE uppercase> <sha> DRY <id> [BACKFILL <id>] [FULL <id>] [EXPORT <id>]`, for example
 `DRAIN-EXECUTE <sha> DRY 111 BACKFILL 222 FULL 444 EXPORT 333`, `BACKFILL-REFRESH-EXECUTE <sha> DRY 555` or
@@ -65,9 +69,15 @@ Per org (scope `BACKLOG_OPS_ORGS` to it), at one `main` commit:
 3. **Phase B, the catch-up:** `backfill-catchup-dry` and `backfill-catchup-execute`, both with `full_backfill_run` the
    phase A run. They run all three sections: fences and ownership in full (as a refresh), the owned lazy slots in full,
    and the `ingest_record_revisions` rows updated at or after t only.
-4. `export-dry`, `drain-dry`, `export-execute` (binding the FULL run as `BACKFILL`; created after the catch-up), then
-   `drain-execute` with `BACKFILL` the catch-up, `FULL` the phase A run, `EXPORT` the export.
-5. The fence-authority marker (decision 0005, rollout step 4), as before.
+4. `export-dry`, `drain-dry`, `export-execute` (binding the FULL run as `BACKFILL`; created after the catch-up).
+5. The fence-authority marker (decision 0005, rollout step 4): `marker-dry`, then `marker-execute`, both binding the
+   catch-up and the phase A run ([below](#the-marker-without-the-hold-marker-dry-marker-execute)). It must come before
+   the drain: the drain writes nothing of an org without a valid marker (`buffered-drain.ts` step 0b).
+6. `drain-execute` with `BACKFILL` the catch-up, `FULL` the phase A run, `EXPORT` the export, still within 3 hours of
+   the catch-up.
+
+Steps 3 to 6 share the catch-up's 3-hour window (the marker's and the drain's freshness rule), and every run in the
+sequence is at the same `main` commit, so `main` must not move from phase A to the drain.
 
 **t** is the FULL run's `created_at` minus `BACKLOG_OPS_CATCHUP_MARGIN_MS` (15 minutes), computed by the gate from
 the GitHub API, never an input. The gate writes it as the recheck step's output `revisions_since_ms`, which the
@@ -161,6 +171,39 @@ not seen.
 
 To drain in slices, give `max_objects` and rerun `drain-execute`. Each rerun skips what earlier runs wrote, using
 the create-only `drained` markers. The workflow never passes `--checkpoint-file` or `--start-after`.
+
+### The marker without the hold (marker-dry, marker-execute)
+
+Owner decision 253029345053110272 (Khaliq, 2026-11-30): for the orgs in `BACKLOG_OPS_ORGS`, the per-org
+fence-authority marker `<root>/.ledger/fence-authority/<org>.json` is written by these two modes, without the W2
+admission hold. The tool is `scripts/fence-authority-marker.ts` (library `src/session-ingest/fence-authority-marker.ts`).
+
+- **Two-phase cutover only.** The marker binds a catch-up, so the refresh order above (no catch-up) cannot use it.
+- **Run time.** The layout verify lists the org's whole admission directory, in the dry run and again in the execute,
+  inside the catch-up's 3-hour window that the drain also needs: for a large org, run them right after the catch-up.
+- **Bindings.** `backfill_run` is the org's `backfill-catchup-execute` (never a refresh or a full run), under 3 hours
+  old, all three sections complete with `failed` 0 and its `revisions_since_ms` equal to t from `full_backfill_run`,
+  the phase A `backfill-execute` under 24 hours old and created before it. Both have exactly the run's scope, and the
+  same ledger target. An execute's `dry_run` is a `marker-dry` created after the catch-up whose receipt shows every
+  org ready or already present (`orgs_refused` 0). Scoped only: an unscoped run refuses `backlog_ops_marker_scope`.
+- **What the tool proves.** The fence, revision and ownership backfills come from the bound receipts (checked before any
+  credential). The revision layout is the reshard verify (`revision-reshard.ts`, read-only) over the org's admission
+  directory, through the same routed store as the backfill and the drain: missing, invalid and failed all 0, or the org
+  refuses `revision_layout_unverified`. The deployment-wide stop (`.stop.json`, valid or not) refuses every org.
+- **What the dispatcher attests.** Three facts the tool cannot read, typed into the confirmation's `ATTEST` clause and
+  recorded in the receipt's `attested`:
+  - `worker_http_admission_off`: the org is in the Worker's `INGEST_HTTP_ADMISSION_STOPPED_ORGS` (deployed), the
+    admission queue has drained, and the org's turns write path is `neon`, all before the catch-up began;
+  - `control_mirror_on`: every serving ingest Worker runs with `INGEST_S3_FENCE_MIRROR=on`;
+  - `rearm_sweeper_live`: the re-arm sweeper runs armed against this bucket and key root.
+  Check each before you type it; the marker turns on admission through the S3 ledger for the org.
+- **The write.** Per org: a valid marker already there for the org is a no-op; anything else at the key refuses the org
+  (`marker_invalid_present`) and is never overwritten. Otherwise a create-only PUT (`If-None-Match: *`, SSE-KMS with the
+  execute's key), read back and compared byte for byte (`marker_readback_mismatch`). A lost create race is `present` when
+  the winner is a valid marker for the org, else `marker_conflict`. Each org is decided alone; the run exits nonzero if
+  any org refused. The receipt holds counts and closed codes only.
+- **Undo.** Nothing here deletes a marker. To stop admission for every org at once, write the deployment-wide stop
+  (decision 0005); removing one org's marker is a separate operator action with its own approval.
 
 ## Org scope
 

@@ -67,6 +67,7 @@ import {
   checkRefreshFingerprint,
   checkStsExpiration,
   isCatchup,
+  isMarker,
   parseStsCredentials,
   toolOf,
   refuseBacklogOps as refuse,
@@ -150,7 +151,9 @@ export function checkBoundReceipts(env: Record<string, string | undefined>, d: B
     let raw: string;
     try { raw = read(path); } catch { return refuse(`backlog_ops_bound_${b.kind}_missing`); }
     // The drain's BACKFILL and FULL, and a catch-up's FULL: exactly the run's scope (never an unscoped run standing in).
-    const exact = (d.mode === "drain-execute" && (b.kind === "backfill" || b.kind === "full")) || (isCatchup(d.mode) && b.kind === "full");
+    // The marker's BACKFILL (its catch-up) and FULL: exactly its scope too.
+    const exact = (d.mode === "drain-execute" && (b.kind === "backfill" || b.kind === "full")) || (isCatchup(d.mode) && b.kind === "full") ||
+      (isMarker(d.mode) && (b.kind === "backfill" || b.kind === "full"));
     // The drain's BACKFILL with FULL: a refresh or a catch-up, whichever the receipt says (the gate checked its run-name).
     let mode = b.mode;
     if (b.altMode !== undefined) {
