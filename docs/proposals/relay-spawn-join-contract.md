@@ -46,6 +46,25 @@ credentials. A task's text, if wanted later, comes only through the scrubbed tra
   CI result joined by commit). Agent-asserted outcomes are labelled as such.
 - An unknown or missing native time is `unknown`, never filled with the upload time.
 
+## Identity, versioning and ambiguity
+
+- **Tenant.** `org` and `workspace` come from the core's authoritative mapping of the install origin and workspace to
+  the Control org and workspace. The core's own record is the source, never a client-supplied value. The pipeline
+  refuses a row whose tenant does not match the upload credential's.
+- **Exact native session key.** The binding is `(harness, harnessSessionId)` exactly as the harness reports it.
+  Display names and agent names are never join keys.
+- **Shared or reused sessions.** One harness session may be bound by several invocations (resume, re-register,
+  takeover). Every row is kept, nothing is merged, and usage is NEVER allocated between invocations by name or time.
+  Usage belongs to the session; an invocation reports only the session it bound.
+- **Binding source.** `core-observed` (spawned and seen), `person-selected` (the Desktop Messages switch on an existing
+  chat) or `takeover`. Only `core-observed` means spawned-by. An unprovable binding is `unknown`.
+- **Independent statuses.** `launchStatus` (whether the spawn started), `invocationStatus` (lifecycle as observed by the
+  core) and usage availability are separate fields. None implies another, and none is task success.
+- **Lifecycle versioning.** A contract value (`relay-spawn-projection/1`) with closed keys. Each event carries
+  `(invocationId, revision)`, with revision strictly increasing. A replayed event with the same revision and the same
+  bytes is a no-op. The same revision with different bytes is refused. A REBIND of an already-bound invocation to a
+  different session is refused and recorded as a conflict, never applied.
+
 ## Retention
 
 - Ledger rows are kept by the core at least until exported and acknowledged. Export is at-least-once, with idempotency
@@ -54,6 +73,12 @@ credentials. A task's text, if wanted later, comes only through the scrubbed tra
   per-session erase removes the binding; a per-user erase removes that user's rows.
 - They survive restart, release and intent cleanup: cleaning up an intent in the core must not delete an unexported
   ledger row.
+- **Bounds are configured, not assumed.** The core retention horizon, the late-arrival window (how late a bind or status
+  event may arrive and still join) and the restart replay bound are configuration values, taken from the intended
+  install policy. This document sets no number. A late event past its window is kept, flagged `late`, and not joined.
+- **No resurrection.** Once a session, user or workspace is erased, or its retention expires, a replayed or late ledger
+  event for it must NOT recreate the binding, the edge or any join. The pipeline checks the erase and expiry state
+  before applying an event.
 
 ## Join in the pipeline
 
@@ -81,6 +106,13 @@ invocation through the session key; never add a child's usage to its parent's.
 6. **Tenant boundary:** rows of another org or workspace are refused at ingest, and never joined.
 7. **Erase:** a per-session erase removes the binding and the edge; the route then reports `unavailable`.
 8. **Secrets:** a test asserts that no exported field carries intent text, tokens or output (a schema with closed keys).
+9. **Shared session:** two invocations bind one session. Both rows are kept, and usage is attributed to the session only,
+   never split between the invocations.
+10. **Rebind conflict:** an event rebinding a bound invocation to another session is refused and recorded as a conflict.
+    The same revision with different bytes is refused.
+11. **No resurrection:** erase a session, then replay its ledger events. No binding, edge or join reappears. The same
+    holds after retention expiry.
+12. **Late arrival:** a bind event inside the configured window joins; one past it is kept as `late` and does not join.
 
 ## Open decisions
 
