@@ -11,6 +11,8 @@
  * bucket notifications, so nothing could publish to it); the reconcile
  * bodies are the queue items, and at-least-once comes from the durable
  * pending table plus the freshness comparison, never from process memory.
+ * CONSUMER_BOUNDED_REPAIR_ENABLED opts into the bounded repair scheduler described
+ * in docs/bounded-consumer-repair.md; the default tick below is unchanged.
  *
  * Identity: this Deployment holds ONLY the dedicated `search_consumer_runtime`
  * database URL. It never holds owner, migrator or reader credentials. Schema,
@@ -28,6 +30,7 @@
  * the pending table. Nothing here seeds state: rows come only from
  * reconciling real canonical events.
  */
+import { boundedRepairIds, boundedRepairFetch, boundedRepairLease, runBoundedRepair, captureRetryFence, type RetryFence } from "./consumer-bounded-repair.ts";
 import { readerMaxRuleset } from "../../packages/pipeline/src/lib/scrub-engine/reader-policy.ts";
 import { createServer } from "node:http";
 import { unlinkSync, writeFileSync } from "node:fs";
@@ -40,7 +43,8 @@ import { integer } from "../shared/env.ts";
 import { inTransaction, type HoopDb } from "../shared/db.ts";
 import { expectedSchema } from "../hoopdb/migrate.ts";
 import { runWorker, type WorkerOptions } from "../shared/worker.ts";
-import { lockerManifestReader, lockerStore } from "../shared/locker.ts";
+import { lockerProvider } from "../shared/locker-selection.ts";
+import { buildLockerStore, lockerCredentials, podIdentityCredentials, gcsMetadataToken, lockerManifestReader, lockerStore } from "../shared/locker.ts";
 import {
   objectKey,
   prefixAllowed,
@@ -1129,6 +1133,63 @@ export function refuseStartupOptions(url: string): void {
     throw new Error("pipeline consumer: refusing a database URL with startup options");
 }
 
+/** Persist exactly consumed outcomes; discovery candidates live in a separate namespace. */
+export async function persistConsumerOutcomes(db: SqlExecutor, backendId: string, summary: ConsumerTickSummary, now: number, writes?: RetryFence): Promise<void> {
+  const at = new Date(now);
+  const failedKeys = new Set(summary.failedKeys);
+  const requeuedKeys = new Set(summary.requeuedKeys);
+  const known = writes?.known ?? await loadPendingMap(
+    db,
+    backendId,
+    [...new Set([...summary.failedKeys, ...summary.requeuedKeys])],
+  );
+  // Success is computed over exactly the keys actually consumed this
+  // tick: a body dedupe skipped was never consumed, so it stays (a
+  // successful consume is the only thing that may clear a row,
+  // including a dead letter).
+  const succeeded = summary.consumedKeys.filter((k) => !failedKeys.has(k) && !requeuedKeys.has(k));
+  if (writes) await writes.remove(succeeded);
+  else await deletePending(db, backendId, succeeded);
+  const store: PendingOutcome[] = [];
+  for (const item of summary.failedItems) {
+    const prev = known.get(item.key);
+    const { attempts, dead } = scoreFailedAttempt(
+      prev === undefined ? undefined : { attempts: prev.attempts, etag: prev.etag, version: prev.version },
+      { etag: item.etag, version: item.version },
+    );
+    store.push({
+      manifestKey: item.key,
+      manifestEtag: item.etag,
+      manifestVersion: item.version,
+      attempts,
+      nextAt: new Date(now + retryDelayMs(attempts)),
+      lastErrorCode: "consume_failed",
+      dead: attempts > MAX_ATTEMPTS,
+    });
+}
+for (const item of summary.requeuedItems) {
+  if (failedKeys.has(item.key)) continue; // failure accounting already stored it
+  const prev = known.get(item.key);
+  const { attempts: requeuedAttempts, dead: requeuedDead } = scoreRequeuedAttempt(
+    prev === undefined
+      ? undefined
+      : { attempts: prev.attempts, dead: prev.dead, etag: prev.etag, version: prev.version },
+    { etag: item.etag, version: item.version },
+  );
+  store.push({
+    manifestKey: item.key,
+    manifestEtag: item.etag,
+    manifestVersion: item.version,
+    attempts: requeuedAttempts,
+    nextAt: new Date(now + 60_000),
+    lastErrorCode: "scope_busy",
+    dead: requeuedDead,
+  });
+}
+await storePending(db, backendId, store, at);
+
+}
+
 /**
  * The consumer's runWorker shape. It claims no stage and reads the Locker only through its own
  * buildLockerStore (lockerStore() below), never the vendored rawStoreFromEnv, so `ownLocker` admits
@@ -1237,8 +1298,18 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
   // A healthy start clears a stale UNHEALTHY marker from an earlier crash
   // loop; without this the marker is sticky across restarts.
   clearUnhealthyFile(config.unhealthyFile);
+  let turnSignal: AbortSignal | undefined;
+  const boundedFetch = boundedRepairFetch(() => turnSignal);
+  const credentials = config.boundedRepair && lockerProvider(env) === "s3" ? lockerCredentials(env) : undefined;
+  // Discovery has cancellable short requests. Full guarded history repair keeps
+  // its original store and staged budgets: a short discovery budget must never
+  // poison a valid large scope by aborting the same source read on every retry.
   const raw = lockerStore();
   const reader = lockerManifestReader();
+  const discoveryRaw = config.boundedRepair ? buildLockerStore(env, { fetch: boundedFetch,
+    credentials: typeof credentials === "function" ? () => podIdentityCredentials(env, boundedFetch) : credentials,
+    gcsToken: () => gcsMetadataToken(env, boundedFetch),
+  }) : raw;
   const bindings = { PIPELINE_ORG_FROM_PREFIX: "true", PIPELINE_KEY_PREFIX: config.keyPrefix };
   const lock: ScopeLock = (scope, work) =>
     transaction(db, async (tx) => {
@@ -1306,6 +1377,44 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
         if (!reconcileDue(now)) return;
         const lookbackMs = config.lookbackMinutes * 60_000;
         try {
+          if (config.boundedRepair) {
+            const ids = boundedRepairIds(config.backendId, config.keyPrefix, config.lookbackMinutes);
+            const metadata: SqlExecutor = { query: (text, args) => transaction(db, async tx => {
+              await tx.query("SET LOCAL statement_timeout='5s';SET LOCAL lock_timeout='1s'");
+              return tx.query(text, args);
+            }) };
+            const bounded = await boundedRepairLease(db, ids.lock, async () => {
+              turnSignal = AbortSignal.timeout(15_000);
+              try {
+                return await runBoundedRepair({
+                  db: metadata, backend: config.backendId, prefix: config.keyPrefix, windowMinutes: config.lookbackMinutes,
+                  now, store: discoveryRaw.store, transact: work => transaction(db, async tx => {
+                    await tx.query("SET LOCAL statement_timeout='5s';SET LOCAL lock_timeout='1s'");
+                    return work(tx);
+                  }),
+                  execute: async bodies => {
+                    const pending: string[] = [], requeued: string[] = [];
+                    const writes = await captureRetryFence(metadata, config.backendId, bodies.map(body => pendingKey(body)!).filter(Boolean));
+                    const summary = await runConsumerTick({
+                      reconcile: async send => { for (const body of bodies) await send(body); return { enqueued: bodies.length, complete: true }; },
+                      checkFreshness: async () => ({ stale: 0, tombstoned: 0, overflow: false }),
+                      dedupe: makeDedupe(metadata, config.backendId), pending, requeued, now: () => now,
+                      consume: records => processBatch(records, { pointer, search, retainIncomplete: true,
+                        requeue: async key => { requeued.push(reconcileBody(key)); } }),
+                    }, new Date(now - lookbackMs));
+                    await persistConsumerOutcomes(metadata, config.backendId, summary, now, writes);
+                    if (summary.batchError !== undefined) throw summary.batchError;
+                  },
+                });
+              } finally {
+                turnSignal = undefined;
+              }
+            });
+            consecutiveFailures = nextFailureCount(consecutiveFailures, false);
+            // Counts only. A completed discovery traversal is not index/read readiness.
+            if (bounded) log.info("pipeline consumer bounded repair", { collected: bounded.discovered, pending: bounded.executed });
+            return;
+          }
           const mark = await loadHighWaterMark(db, config.backendId);
           // An interrupted listing resumes its own fixed since/window instead
           // of restarting: the stored cursor is only reused while the window
@@ -1370,57 +1479,8 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
             },
             since,
           );
+          await persistConsumerOutcomes(db, config.backendId, summary, now);
           const at = new Date(now);
-          const failedKeys = new Set(summary.failedKeys);
-          const requeuedKeys = new Set(summary.requeuedKeys);
-          const known = await loadPendingMap(
-            db,
-            config.backendId,
-            [...new Set([...summary.failedKeys, ...summary.requeuedKeys])],
-          );
-          // Success is computed over exactly the keys actually consumed this
-          // tick: a body dedupe skipped was never consumed, so it stays (a
-          // successful consume is the only thing that may clear a row,
-          // including a dead letter).
-          const succeeded = summary.consumedKeys.filter((k) => !failedKeys.has(k) && !requeuedKeys.has(k));
-          await deletePending(db, config.backendId, succeeded);
-          const store: PendingOutcome[] = [];
-          for (const item of summary.failedItems) {
-            const prev = known.get(item.key);
-            const { attempts, dead } = scoreFailedAttempt(
-              prev === undefined ? undefined : { attempts: prev.attempts, etag: prev.etag, version: prev.version },
-              { etag: item.etag, version: item.version },
-            );
-            store.push({
-              manifestKey: item.key,
-              manifestEtag: item.etag,
-              manifestVersion: item.version,
-              attempts,
-              nextAt: new Date(now + retryDelayMs(attempts)),
-              lastErrorCode: "consume_failed",
-              dead: attempts > MAX_ATTEMPTS,
-            });
-          }
-          for (const item of summary.requeuedItems) {
-            if (failedKeys.has(item.key)) continue; // failure accounting already stored it
-            const prev = known.get(item.key);
-            const { attempts: requeuedAttempts, dead: requeuedDead } = scoreRequeuedAttempt(
-              prev === undefined
-                ? undefined
-                : { attempts: prev.attempts, dead: prev.dead, etag: prev.etag, version: prev.version },
-              { etag: item.etag, version: item.version },
-            );
-            store.push({
-              manifestKey: item.key,
-              manifestEtag: item.etag,
-              manifestVersion: item.version,
-              attempts: requeuedAttempts,
-              nextAt: new Date(now + 60_000),
-              lastErrorCode: "scope_busy",
-              dead: requeuedDead,
-            });
-          }
-          await storePending(db, config.backendId, store, at);
           if (summary.complete) {
             await storeHighWaterMark(db, config.backendId, at);
             await storeReconcileCursor(db, config.backendId, null, at);

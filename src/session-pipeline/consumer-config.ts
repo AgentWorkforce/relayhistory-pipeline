@@ -124,6 +124,9 @@
  *                                   it stages the facts (migration 20261105062140); any other
  *                                   value fails startup. Never read by the hosted Lambda or
  *                                   the large-read worker
+ *   CONSUMER_BOUNDED_REPAIR_ENABLED           default false; true uses bounded durable repair
+ *                                   scheduling (docs/bounded-consumer-repair.md). This is not
+ *                                   a fresh-discovery or latency acceptance flag.
  *   ANALYTICS_SINK                            unset | "" | "noop" (default: no analytics) |
  *                                   "collector" (one installation-scoped
  *                                   session_pipeline.index_tick_completed per completed
@@ -133,6 +136,7 @@
  * Dormant (flag off): nothing else is read or required; the process idles
  * without opening the database. Errors name the variable, never its value.
  */
+import { boundedRepairEnabled, boundedRepairIds } from "./consumer-bounded-repair.ts";
 import { searchSecret } from "../shared/search-composition.ts";
 import { parseCompleteSince } from "../session-read-api/config.ts";
 import { destinationPolicy } from "../shared/destination-url.ts";
@@ -169,6 +173,8 @@ export type ConsumerServiceConfig =
       lookbackMinutes: number;
       /** Effective reconcile cadence in seconds: CONSUMER_RECONCILE_EVERY_SECONDS, else CONSUMER_RECONCILE_EVERY_MINUTES x 60. */
       everySeconds: number;
+      /** Default off: bounded durable repair, not a fresh discovery or latency guarantee. */
+      boundedRepair: boolean;
       fanout: "off";
       unhealthyFile: string;
       /** RELAYHISTORY_SELFHOST_OUTPUT_FACTS is exactly "true" (default off). */
@@ -294,8 +300,10 @@ export function consumerServiceConfig(env: NodeJS.ProcessEnv = process.env): Con
   const floorMs = parseCompleteSince(env.READ_API_COMPLETE_SINCE);
   const unhealthyFile = env.CONSUMER_UNHEALTHY_FILE ?? "/tmp/session-pipeline-consumer.unhealthy";
   const analytics = analyticsConfig(env, "selfhost");
+  const boundedRepair = boundedRepairEnabled(env);
+  if (boundedRepair) boundedRepairIds(backendId, keyPrefix, lookbackMinutes);
   return {
-    enabled: true, secret: parseConsumerSecret(secretText), searchBackend: backend, backendId, floorMs, keyPrefix, lookbackMinutes, everySeconds, fanout, unhealthyFile,
+    enabled: true, secret: parseConsumerSecret(secretText), searchBackend: backend, backendId, floorMs, keyPrefix, lookbackMinutes, everySeconds, boundedRepair, fanout, unhealthyFile,
     outputFacts: env[CONSUMER_OUTPUT_FACTS_VAR] === "true",
     originLabels: messageOriginLabelsEnabled(env[MESSAGE_ORIGIN_LABELS_VAR]),
     searchPreRead: consumerSearchPreReadFromEnv(env),

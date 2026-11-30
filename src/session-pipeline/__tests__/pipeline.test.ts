@@ -41,6 +41,9 @@ import { createReadApi, AuthError } from "../../session-read-api/app.ts";
 import type { SearchProjectionState } from "../search-adapter.ts";
 import { postgresOutputFactsStore, type OutputFactsStore } from "../output-facts-store.ts";
 import { lockerProvider } from "../../shared/locker-selection.ts";
+import { ensureServiceTables } from "../consumer-bootstrap.ts";
+import { captureRetryFence, runBoundedRepair } from "../consumer-bounded-repair.ts";
+import { persistConsumerOutcomes, runConsumerTick } from "../consumer-service.ts";
 
 const TRACE = "019a1f3c-8e2b-7c41-9d3a-5b6f0e2a7c18";
 const NOW = new Date("2026-11-01T12:00:00.000Z");
@@ -869,6 +872,81 @@ describe("search index: a busy session is requeued, not waited on (review #2 N2)
     await processBatch([{ messageId: "m2", body: put }], deps);
     expect(ch.final()).toHaveLength(1);
   });
+});
+
+test("bounded repair retains every sibling manifest of an incomplete scope without weakening normal search guards", async () => {
+  const keys = [
+    await writeSession("srv_a", [event("a", "1", Date.parse(AT), "first sibling")]),
+    await writeSession("srv_b", [event("b", "1", Date.parse(AT), "second sibling")]),
+  ];
+  const sb = fakeSupabase(() => keys), ch = fakeClickHouse(), requeued: string[] = [];
+  const bindings = { PIPELINE_ORG_FROM_PREFIX: "true", PIPELINE_KEY_PREFIX: "96bulls" };
+  const deps: ConsumerDeps = {
+    pointer: { db: { ...sb.tx, pool: undefined, end: async () => {} } as unknown as HoopDb,
+      lock: memoryLock(), reader, exists: async k => !!(await store.head(objectKey(k))), orgs: prefixOrgResolver,
+      allowPrefix: (prefix, org) => prefixAllowed(bindings, prefix, org), fanout: droppedFanout },
+    search: searchDeps(ch.ch, sb.transact, { maxScopeEvents: 1 }), requeue: async key => { requeued.push(key); },
+  };
+  const records = keys.map((key, i) => ({ messageId: String(i), body: JSON.stringify({ reconcile: { key } }) }));
+  await processBatch(records, deps);
+  expect(requeued).toEqual([]); // Default behavior is unchanged.
+  await processBatch(records, { ...deps, retainIncomplete: true });
+  expect([...requeued].sort()).toEqual([...keys].sort());
+  expect(ch.state.some(row => row.needs_full === 1)).toBe(true);
+});
+
+test("bounded scheduler drives real canonical reads through durable partial retry into complete search rows", async () => {
+  const keys = [
+    await writeSession("srv_a", [event("a", "1", Date.parse(AT), "bounded first sibling")]),
+    await writeSession("srv_b", [event("b", "1", Date.parse(AT), "bounded second sibling")]),
+  ];
+  const pg = new PGlite();
+  try {
+    const sql: SqlExecutor = { query: (async (text, args) => ({ rows: (await pg.query(text, args as unknown[])).rows })) as SqlExecutor["query"] };
+    await pg.exec("CREATE SCHEMA sessions;CREATE TABLE sessions.session_index(manifest_key text)");
+    await ensureServiceTables(sql);
+    let liveKeys = keys;
+    const sb = fakeSupabase(() => liveKeys), ch = fakeClickHouse();
+    const bindings = { PIPELINE_ORG_FROM_PREFIX: "true", PIPELINE_KEY_PREFIX: "96bulls" };
+    const deps: ConsumerDeps = {
+      pointer: { db: { ...sb.tx, pool: undefined, end: async () => {} } as unknown as HoopDb, lock: memoryLock(), reader,
+        exists: async k => !!(await store.head(objectKey(k))), orgs: prefixOrgResolver,
+        allowPrefix: (prefix, org) => prefixAllowed(bindings, prefix, org), fanout: droppedFanout },
+      search: searchDeps(ch.ch, sb.transact, { maxScopeEvents: 1 }), retainIncomplete: true,
+    };
+    let now = NOW.getTime();
+    const run = () => runBoundedRepair({ db: sql, backend: "bounded-test", prefix: "96bulls", windowMinutes: 30, store, now,
+      transact: work => pg.transaction(tx => work({ query: (async (text, args) => ({ rows: (await tx.query(text, args as unknown[])).rows })) as SqlExecutor["query"] })),
+      execute: async bodies => {
+        const pending: string[] = [], requeued: string[] = [];
+        const writes = await captureRetryFence(sql, "bounded-test", bodies.map(body => JSON.parse(body).reconcile.key));
+        const summary = await runConsumerTick({ pending, requeued, now: () => now,
+          reconcile: async send => { for (const body of bodies) await send(body); return { enqueued: bodies.length, complete: true }; },
+          checkFreshness: async () => ({ stale: 0, tombstoned: 0, overflow: false }),
+          consume: records => processBatch(records, { ...deps, requeue: async key => { requeued.push(JSON.stringify({ reconcile: { key } })); } }),
+        }, new Date(now - 30 * 60_000));
+        await persistConsumerOutcomes(sql, "bounded-test", summary, now, writes);
+      },
+    });
+    await run();
+    const partials = (await pg.query<{ attempts: number; dead: boolean }>("SELECT attempts,dead FROM sessions.search_consumer_pending WHERE backend_id='bounded-test'")).rows;
+    expect(partials).toEqual([{ attempts: 1, dead: false }, { attempts: 1, dead: false }]);
+    expect(ch.state.at(-1)?.needs_full).toBe(1);
+    // Existing source limits, not a completeness bypass: the next real full pass can read both siblings.
+    deps.search = searchDeps(ch.ch, sb.transact);
+    now += 61_000;
+    await run();
+    expect((await pg.query("SELECT * FROM sessions.search_consumer_pending WHERE backend_id='bounded-test'")).rows).toHaveLength(0);
+    expect(ch.final()).toHaveLength(2);
+    expect(ch.state.at(-1)?.needs_full).toBe(0);
+    // A known tombstoned scope is repaired even after its old manifests disappear.
+    for (const key of keys) { await store.delete(objectKey(key)); await pg.query("INSERT INTO sessions.session_index VALUES($1)", [key]); }
+    liveKeys = [];
+    now += 5000;
+    await run();
+    expect(ch.final()).toHaveLength(0);
+    expect(ch.state.at(-1)?.needs_full).toBe(0);
+  } finally { await pg.close(); }
 });
 
 describe("streamed reconcile on the Lambda: one streamed scope per invocation, within the context's deadline (issue 610 L3 D1)", () => {
