@@ -40,7 +40,7 @@ export interface Transport {
     signal?: AbortSignal,
   ): Promise<ObjectVersion>;
   head(key: ObjectKey): Promise<ObjectMeta | undefined>;
-  getObject(key: ObjectKey, range?: ByteRange): Promise<GetObject>;
+  getObject(key: ObjectKey, range?: ByteRange, signal?: AbortSignal): Promise<GetObject>;
   delete(key: ObjectKey): Promise<void>;
   /**
    * Rewrite lost adapter metadata for an object whose bytes were verified by
@@ -85,11 +85,11 @@ export class BaseStore implements ObjectStore {
     return this.#transport.head(objectKey(key));
   }
 
-  async get(key: ObjectKey, range?: ByteRange): Promise<ByteStream> {
-    return (await this.getObject(key, range)).body;
+  async get(key: ObjectKey, range?: ByteRange, signal?: AbortSignal): Promise<ByteStream> {
+    return (await this.getObject(key, range, signal)).body;
   }
 
-  async getObject(key: ObjectKey, range?: ByteRange): Promise<GetObject> {
+  async getObject(key: ObjectKey, range?: ByteRange, signal?: AbortSignal): Promise<GetObject> {
     if (range) {
       if (
         !Number.isSafeInteger(range.start) ||
@@ -102,7 +102,7 @@ export class BaseStore implements ObjectStore {
         );
       }
     }
-    return this.#transport.getObject(objectKey(key), range);
+    return this.#transport.getObject(objectKey(key), range, signal);
   }
 
   async list(prefix: ObjectKey, cursor?: string): Promise<Page<ObjectMeta>> {

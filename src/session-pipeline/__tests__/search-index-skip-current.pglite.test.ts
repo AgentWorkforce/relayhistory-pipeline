@@ -97,6 +97,41 @@ describe("skip-current on (hosted ClickHouse binding)", () => {
     expect((await pass(r)).result.skipped).toBe(true);
   }, 120_000);
 
+  test("lost-B / delayed-A regression (standard queue): B's pointer committed but its search delivery lost; the delayed A event, processed through the consumer with skip-current on, is NOT skipped and reconciles B before it is acknowledged", async () => {
+    const r = await indexed();
+    // B: a newer revision of one manifest commits its pointer, and its own search delivery is lost (no pass runs for B).
+    await r.db.pg.query("UPDATE sessions.session_index SET revision = revision + 1 WHERE manifest_key = $1", [x.keys[0]]);
+    const bRevision = (await r.db.pg.query<{ revision: string }>("SELECT revision::text AS revision FROM sessions.session_index WHERE manifest_key = $1", [x.keys[0]])).rows[0]!.revision;
+    // The directory still records the pre-B sources, so the scope is not current for B.
+    const before = (await r.db.pg.query<{ src: Record<string, string> | null }>("SELECT event_projection_sources AS src FROM sessions.session_directory WHERE session_id = $1", [SCOPE.sessionId])).rows[0]?.src;
+    expect(before?.[x.keys[0]!]).not.toBe(bRevision);
+    // The delayed A notification arrives on the standard queue and is processed with skip-current on.
+    const lines: string[] = [];
+    const stdout = process.stdout.write;
+    process.stdout.write = ((chunk: unknown, ...rest: unknown[]) => {
+      lines.push(String(chunk));
+      return (stdout as (...a: unknown[]) => boolean).call(process.stdout, chunk, ...rest);
+    }) as typeof process.stdout.write;
+    let response;
+    try {
+      response = await r.tick(ON);
+    } finally {
+      process.stdout.write = stdout;
+    }
+    const msgs = lines.flatMap((l) => l.split("\n")).filter((l) => l.startsWith("{")).map((l) => JSON.parse(l) as Record<string, unknown>);
+    // Acknowledged (no failure), and the pass RAN: a reconcile, never an already_current skip.
+    expect(response.batchItemFailures).toEqual([]);
+    expect(msgs.some((m) => m.message === "search index skipped")).toBe(false);
+    expect(msgs.some((m) => m.message === "search index reconciled" && m.session_id === SCOPE.sessionId)).toBe(true);
+    // The pass that ran indexed against the live pointer set, B included: no requeue left owing, and no
+    // second skip-or-run needed for B. With the bumped revision the manifest's own revision differs, so
+    // (as in the pointer-change test) the directory stays not current; restoring it proves the next pass skips.
+    expect(r.requeued).toEqual([]);
+    await r.db.pg.query("UPDATE sessions.session_index SET revision = revision - 1 WHERE manifest_key = $1", [x.keys[0]]);
+    expect((await pass(r)).result.complete).toBe(true);
+    expect((await pass(r)).result.skipped).toBe(true);
+  }, 120_000);
+
   test("an incomplete previous pass, an invalidated directory or sources that differ from the live set are not skipped", async () => {
     const r = await indexed();
     // A partial pass (too large, no streaming; flag off, or it would itself be skipped).

@@ -54,13 +54,29 @@ export function assertReaderChunkMetadata(metadata: Record<string, string>, mark
 }
 
 /** Bind metadata to the same GET as the body; cancel a refused body before consuming it. */
-export async function readerChunkBody(object: GetObject, marker: unknown, maximum?: number): Promise<ReadableStream<Uint8Array>> {
+export async function readerChunkBody(
+  object: GetObject, marker: unknown, maximum?: number, escalate?: AbortSignal,
+): Promise<ReadableStream<Uint8Array>> {
   if (maximum === undefined) return object.body;
   try {
     assertReaderChunkMetadata(object.meta.metadata ?? {}, marker, maximum);
     return object.body;
   } catch (error) {
-    await object.body.cancel().catch(() => {});
+    const cancellation = object.body.cancel().catch(() => {});
+    if (!escalate) await cancellation;
+    else {
+      let onAbort!: () => void;
+      const deadline = new Promise<never>((_resolve, reject) => {
+        onAbort = () => reject(escalate.reason);
+        escalate.addEventListener("abort", onAbort, { once: true });
+        if (escalate.aborted) onAbort();
+      });
+      try {
+        await Promise.race([cancellation, deadline]);
+      } finally {
+        escalate.removeEventListener("abort", onAbort);
+      }
+    }
     throw error;
   }
 }

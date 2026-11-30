@@ -5,10 +5,11 @@
  * Synthetic, secret-free fixtures in a temporary fs object store; no database.
  */
 import { afterEach, expect, test } from "bun:test";
-import type { ManifestV1 } from "../../../packages/object-store/src/index.ts";
+import { readAll, type ManifestV1 } from "../../../packages/object-store/src/index.ts";
 import { deliveryMachine } from "../../../packages/pipeline/src/lib/pipeline/relayhistory-projection.ts";
 import { legacyMachineId } from "../../shared/legacy-export-machine.ts";
-import { readCanonicalScope, type ScopeRead } from "../canonical-projection.ts";
+import { MAX_CHUNK_BYTES, readCanonicalScope, streamManifestRecords, type ScopeRead } from "../canonical-projection.ts";
+import { READ_CAPPED_BUFFER_COPY_FACTOR } from "../bounded-prefetch.ts";
 import {
   STREAM_DEADLINE,
   STREAM_READ_BYTES_BUDGET,
@@ -404,6 +405,241 @@ test("the read meter checks a chunk before reading it and its decompressed size 
   meter.record();
   expect(() => meter.record()).toThrow(expect.objectContaining({ budget: STREAM_READ_EVENTS_BUDGET }));
 });
+
+test("the read meter reserves aggregate bytes for every buffered prefetch before its body is consumed", () => {
+  const meter = new StreamReadMeter({ maxReadBytes: 100, maxReadEvents: 10 });
+  meter.startPass();
+  meter.chunk({ bytes: 25 });
+  meter.chunk({ bytes: 25 });
+  meter.chunk({ bytes: 25 });
+  meter.chunk({ bytes: 25 });
+  expect(meter.chunks).toBe(4);
+  expect(meter.bytes).toBe(0);
+  expect(meter.peak).toBe(100);
+  // All four bodies are in flight/buffered. A fifth fetch cannot reuse their not-yet-consumed budget.
+  expect(() => meter.chunk({ bytes: 1 })).toThrow(expect.objectContaining({ budget: STREAM_READ_BYTES_BUDGET }));
+  meter.decompressed(25);
+  expect(meter.bytes).toBe(25);
+  // Consuming one reservation makes its bytes actual; it does not free total read budget.
+  expect(() => meter.chunk({ bytes: 1 })).toThrow(expect.objectContaining({ budget: STREAM_READ_BYTES_BUDGET }));
+});
+
+test("a body declared over the per-chunk byte cap is refused before any prefetched object fetch", async () => {
+  const f = await fixture(generate(5));
+  const [{ manifest }] = await admitted(f);
+  const oversized = {
+    ...manifest,
+    raw: {
+      ...manifest.raw,
+      chunks: manifest.raw.chunks.map((entry, index) => index === 0 ? { ...entry, stored_bytes: MAX_CHUNK_BYTES + 1 } : entry),
+    },
+  } as ManifestV1;
+  let fetches = 0;
+  const store = new Proxy(f.streamDeps.store, {
+    get(target, key, receiver) {
+      if (key === "getObject") return async (...args: Parameters<typeof target.getObject>) => {
+        fetches++;
+        return target.getObject(...args);
+      };
+      const value = Reflect.get(target, key, receiver) as unknown;
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const rows = streamManifestRecords(oversized, store, prefixFor(SCOPE.orgId), decompress, 1 << 24, undefined, 8);
+  await expect(rows.next()).rejects.toMatchObject({ code: "chunk_too_large" });
+  expect(fetches).toBe(0);
+});
+
+test("a deadline at the first ordered consume drains the peak-8 prefetch and stays within the copy-aware byte ceiling", async () => {
+  const f = await fixture(generate(31), 1200);
+  const a = await admitted(f);
+  let active = 0;
+  let peak = 0;
+  const store: StreamDeps["store"] = {
+    ...f.streamDeps.store,
+    async getObject(key, range, signal) {
+      active++;
+      peak = Math.max(peak, active);
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, 10);
+          const stop = () => {
+            clearTimeout(timer);
+            reject(signal?.reason);
+          };
+          if (signal?.aborted) stop();
+          else signal?.addEventListener("abort", stop, { once: true });
+        });
+        return await f.streamDeps.store.getObject(key, range, signal);
+      } finally {
+        active--;
+      }
+    },
+  };
+  let checks = 0;
+  const streamed = await streamCanonicalScope(SCOPE, a, {
+    ...f.streamDeps,
+    store,
+    fetchConcurrency: 8,
+    // Eight start checks pass (0..7); the first ordered consume sees 8 and stops before decompression.
+    deadline: { at: 8, now: () => checks++ },
+  }, UNLIMITED, VERSION, 0);
+  expect(streamed).toMatchObject({
+    complete: false,
+    partial: true,
+    reasons: ["scope_too_large", STREAM_DEADLINE],
+    meter: { passes: 1, chunks: 8, bytes: 0, events: 0 },
+  });
+  expect(peak).toBe(8);
+  expect(active).toBe(0);
+  expect(8 * MAX_CHUNK_BYTES * READ_CAPPED_BUFFER_COPY_FACTOR).toBe(256 * 1024 * 1024);
+});
+
+async function beforeWatchdog<T>(work: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("stream deadline did not interrupt the read")), 2_000);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+test("a real deadline aborts and drains eight stalled object-header reads", async () => {
+  const f = await fixture(generate(31), 1200);
+  const a = await admitted(f);
+  let started = 0;
+  let active = 0;
+  let aborted = 0;
+  const store: StreamDeps["store"] = {
+    ...f.streamDeps.store,
+    getObject(_key, _range, signal) {
+      started++;
+      active++;
+      return new Promise((_resolve, reject) => {
+        const stop = () => {
+          active--;
+          aborted++;
+          reject(signal?.reason);
+        };
+        if (signal?.aborted) stop();
+        else signal?.addEventListener("abort", stop, { once: true });
+      });
+    },
+  };
+  const streamed = await beforeWatchdog(streamCanonicalScope(SCOPE, a, {
+    ...f.streamDeps, store, fetchConcurrency: 8, deadline: { at: Date.now() + 50 },
+  }, UNLIMITED, VERSION, 0));
+  expect(streamed).toMatchObject({
+    complete: false,
+    partial: true,
+    reasons: ["scope_too_large", STREAM_DEADLINE],
+    meter: { passes: 1, chunks: 8, bytes: 0, events: 0 },
+  });
+  expect({ started, active, aborted }).toEqual({ started: 8, active: 0, aborted: 8 });
+});
+
+test("a real deadline aborts and drains eight stalled object-body reads", async () => {
+  const f = await fixture(generate(31), 1200);
+  const a = await admitted(f);
+  let started = 0;
+  let active = 0;
+  let aborted = 0;
+  const store: StreamDeps["store"] = {
+    ...f.streamDeps.store,
+    async getObject(key, _range, signal) {
+      started++;
+      let pulling = false;
+      const body = new ReadableStream<Uint8Array>({
+        pull() {
+          if (!pulling) {
+            pulling = true;
+            active++;
+          }
+          return new Promise<void>(() => {});
+        },
+        cancel() {
+          if (pulling) active--;
+          aborted++;
+        },
+      });
+      signal?.addEventListener("abort", () => { void body.cancel(signal.reason).catch(() => {}); }, { once: true });
+      return { meta: { key, size: 1, lastModified: new Date(0), version: {}, metadata: {} }, body };
+    },
+  };
+  const streamed = await beforeWatchdog(streamCanonicalScope(SCOPE, a, {
+    ...f.streamDeps, store, fetchConcurrency: 8, deadline: { at: Date.now() + 50 },
+  }, UNLIMITED, VERSION, 0));
+  expect(streamed).toMatchObject({
+    complete: false,
+    partial: true,
+    reasons: ["scope_too_large", STREAM_DEADLINE],
+    meter: { passes: 1, chunks: 8, bytes: 0, events: 0 },
+  });
+  expect({ started, active, aborted }).toEqual({ started: 8, active: 0, aborted: 8 });
+});
+
+test.each(["stored_body_over_limit", "invalid_scrub_metadata"] as const)(
+  "a deadline bounds %s refusal cleanup and returns the read partial",
+  async (mode) => {
+    const f = await fixture(generate(31), 1200);
+    const a = await admitted(f);
+    let refused = false;
+    let cancelActive = 0;
+    let releaseCancel!: () => void;
+    const store: StreamDeps["store"] = {
+      ...f.streamDeps.store,
+      async getObject(key, range, signal) {
+        const real = await f.streamDeps.store.getObject(key, range, signal);
+        if (refused) return real;
+        refused = true;
+        const cancel = () => {
+          cancelActive = 1;
+          return new Promise<void>((resolve) => {
+            releaseCancel = () => { cancelActive = 0; resolve(); };
+          });
+        };
+        const body = mode === "stored_body_over_limit"
+          ? new ReadableStream<Uint8Array>({
+              start: async (controller) => {
+                controller.enqueue(await readAll(real.body));
+                controller.enqueue(new Uint8Array([0]));
+              },
+              cancel,
+            })
+          : new ReadableStream<Uint8Array>({ cancel });
+        if (mode === "invalid_scrub_metadata") await real.body.cancel();
+        return {
+          ...real,
+          meta: mode === "invalid_scrub_metadata"
+            ? { ...real.meta, metadata: { "scrub-ruleset": "foreign", "scrub-version": "8" } }
+            : real.meta,
+          body,
+        };
+      },
+    };
+    const streamed = await beforeWatchdog(streamCanonicalScope(SCOPE, a, {
+      ...f.streamDeps,
+      store,
+      fetchConcurrency: 1,
+      deadline: { at: Date.now() + 50 },
+      ...(mode === "invalid_scrub_metadata" ? { readerMaxRuleset: 8 } : {}),
+    }, UNLIMITED, VERSION, 0));
+    expect(streamed).toMatchObject({
+      complete: false, partial: true, reasons: ["scope_too_large", STREAM_DEADLINE],
+      events: null,
+    });
+    expect(cancelActive).toBe(1); // deadline returned; physical cancellation is explicitly still detached
+    releaseCancel();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(cancelActive).toBe(0);
+  },
+  30_000,
+);
 
 /** A decompressor that rewrites a marker once `after` chunks were read: the source changed between passes. */
 function changing(after: () => number) {

@@ -242,6 +242,34 @@ describe("S3 head/getObject: server-side encryption in ObjectMeta", () => {
   });
 });
 
+describe("S3 getObject cancellation", () => {
+  it("forwards the caller's abort signal to a stalled response-header request", async () => {
+    const { createS3Store } = await import("../src/s3.js");
+    let seen: AbortSignal | null | undefined;
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => { markStarted = resolve; });
+    const fetchImpl = (async (_url: URL | string, init?: RequestInit) => {
+      seen = init?.signal;
+      markStarted();
+      return new Promise<Response>((_resolve, reject) => {
+        const stop = () => reject(init?.signal?.reason);
+        if (init?.signal?.aborted) stop();
+        else init?.signal?.addEventListener("abort", stop, { once: true });
+      });
+    }) as typeof fetch;
+    const store = createS3Store({
+      bucket: "b", region: "us-east-1", endpoint: "http://localhost:1",
+      credentials: { accessKeyId: "k", secretAccessKey: "s" }, fetch: fetchImpl,
+    });
+    const stop = new AbortController();
+    const pending = store.getObject(objectKey("a/b.json"), undefined, stop.signal);
+    await started;
+    expect(seen).toBe(stop.signal);
+    stop.abort(new Error("deadline"));
+    await expect(pending).rejects.toMatchObject({ code: "transient" });
+  });
+});
+
 describe("S3 getObject: stored bytes, never a fetch-decoded body", () => {
   it("asks for Content-Encoding identity, so an object PUT with an encoding is read as stored", async () => {
     const { createS3Store } = await import("../src/s3.js");

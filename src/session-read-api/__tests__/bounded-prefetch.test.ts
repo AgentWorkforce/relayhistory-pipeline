@@ -1,6 +1,8 @@
 /** bounded-prefetch.ts: ordered, bounded-concurrency canonical chunk prefetch (READ_API_CANONICAL_FETCH_CONCURRENCY). */
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { boundedPrefetch } from "../bounded-prefetch.ts";
+import { objectKey, type ObjectStore } from "../../../packages/object-store/src/index.ts";
+import { readCapped } from "../../../packages/pipeline/src/lib/pipeline/adapter.ts";
+import { boundedPrefetch, readChunkBody } from "../bounded-prefetch.ts";
 
 const tick = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let unhandled: unknown[] = [];
@@ -100,6 +102,175 @@ test("early consumer break: no unhandled rejection, the stop signal aborts, no n
   await settle();
   expect(state.inFlight).toBe(0);
   expect(started).toBe(8);
+  expect(unhandled).toEqual([]);
+});
+
+test("successive aborted iterators drain delayed body reads before the next window starts", async () => {
+  let delayedActive = 0;
+  let delayedPeak = 0;
+  let aborted = 0;
+  let started = 0;
+  const run = async (base: number) => {
+    const gen = boundedPrefetch(indices(20).map((i) => base + i), 4, async (i, signal) => {
+      started++;
+      if (i === base) return `body-${i}`;
+      delayedActive++;
+      delayedPeak = Math.max(delayedPeak, delayedActive);
+      try {
+        // Deliberately ignore abort until the body read returns, like an ObjectStore whose getObject cannot
+        // itself take the iterator's signal. readChunkBody observes the signal immediately after this delay.
+        await tick(20);
+        if (signal.aborted) {
+          aborted++;
+          throw Object.assign(new Error("aborted"), { name: "AbortError" });
+        }
+        return `body-${i}`;
+      } finally {
+        delayedActive--;
+      }
+    });
+    expect(await gen.next()).toEqual({ value: `body-${base}`, done: false });
+    await gen.return();
+    // return() is the drain boundary: a successor cannot inherit this iterator's delayed reads.
+    expect(delayedActive).toBe(0);
+  };
+
+  await run(0);
+  await run(100);
+  expect(started).toBe(8);
+  expect(aborted).toBe(6);
+  expect(delayedPeak).toBe(3);
+  await settle();
+  expect(unhandled).toEqual([]);
+});
+
+test("early return drains normally, then a later deadline detaches a non-cooperative GET and cancels its late body", async () => {
+  const deadline = new AbortController();
+  const keys = [objectKey("synthetic/first"), objectKey("synthetic/stalled")];
+  let stalledActive = 0;
+  let resolveStalled!: () => void;
+  let lateBodiesCancelled = 0;
+  const one = () => new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(new Uint8Array([1])); controller.close(); } });
+  const store = {
+    backend: "synthetic",
+    async getObject(key: (typeof keys)[number]) {
+      if (key === keys[0]) return { meta: { key, size: 1, lastModified: new Date(0), version: {}, metadata: {} }, body: one() };
+      stalledActive++;
+      return new Promise((resolve) => {
+        resolveStalled = () => {
+          stalledActive--;
+          resolve({
+            meta: { key, size: 1, lastModified: new Date(0), version: {}, metadata: {} },
+            body: new ReadableStream<Uint8Array>({ cancel() { lateBodiesCancelled++; } }),
+          });
+        };
+      });
+    },
+  } as ObjectStore;
+  const gen = boundedPrefetch(keys, 2, (key, stop, escalate) =>
+    readChunkBody(store, key, undefined, undefined, 1, stop, escalate), deadline.signal);
+  expect(await gen.next()).toEqual({ value: new Uint8Array([1]), done: false });
+
+  let returned = false;
+  const finishing = gen.return().then((value) => { returned = true; return value; });
+  await tick(10);
+  expect(returned).toBe(false); // ordinary cleanup is still draining the stalled request
+  deadline.abort(new Error("stream deadline"));
+  await expect(Promise.race([
+    finishing,
+    tick(100).then(() => { throw new Error("deadline did not bound iterator cleanup"); }),
+  ])).resolves.toEqual({ value: undefined, done: true });
+  // The ignored transport work is detached, not falsely reported as drained.
+  expect(stalledActive).toBe(1);
+  expect(lateBodiesCancelled).toBe(0);
+
+  resolveStalled();
+  await tick(0);
+  expect(stalledActive).toBe(0);
+  expect(lateBodiesCancelled).toBe(1);
+  await settle();
+  expect(unhandled).toEqual([]);
+});
+
+test("early return drains normally, then a later deadline detaches a non-cooperative body cancellation", async () => {
+  const deadline = new AbortController();
+  const keys = [objectKey("synthetic/first-body"), objectKey("synthetic/stalled-body")];
+  let bodyActive = 0;
+  let resolveCancel!: () => void;
+  let markPulling!: () => void;
+  const pulling = new Promise<void>((resolve) => { markPulling = resolve; });
+  const one = () => new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(new Uint8Array([1])); controller.close(); } });
+  const store = {
+    backend: "synthetic",
+    async getObject(key: (typeof keys)[number]) {
+      if (key === keys[0]) return { meta: { key, size: 1, lastModified: new Date(0), version: {}, metadata: {} }, body: one() };
+      const body = new ReadableStream<Uint8Array>({
+        pull() {
+          bodyActive = 1;
+          markPulling();
+          return new Promise<void>(() => {});
+        },
+        cancel() {
+          return new Promise<void>((resolve) => {
+            resolveCancel = () => { bodyActive = 0; resolve(); };
+          });
+        },
+      });
+      return { meta: { key, size: 1, lastModified: new Date(0), version: {}, metadata: {} }, body };
+    },
+  } as ObjectStore;
+  const gen = boundedPrefetch(keys, 2, (key, stop, escalate) =>
+    readChunkBody(store, key, undefined, undefined, 1, stop, escalate), deadline.signal);
+  expect(await gen.next()).toEqual({ value: new Uint8Array([1]), done: false });
+  await pulling;
+
+  let returned = false;
+  const finishing = gen.return().then((value) => { returned = true; return value; });
+  await tick(10);
+  expect(returned).toBe(false);
+  deadline.abort(new Error("stream deadline"));
+  await expect(Promise.race([
+    finishing,
+    tick(100).then(() => { throw new Error("deadline did not bound body cleanup"); }),
+  ])).resolves.toEqual({ value: undefined, done: true });
+  expect(bodyActive).toBe(1); // detached cancellation is still physically pending
+
+  resolveCancel();
+  await tick(0);
+  expect(bodyActive).toBe(0);
+  await settle();
+  expect(unhandled).toEqual([]);
+});
+
+test("the deadline bounds an over-limit refusal's non-cooperative cancel; fast cleanup keeps the null refusal", async () => {
+  const over = (cancel: () => void | Promise<void>) => new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new Uint8Array([1, 2])); },
+    cancel,
+  });
+  expect(await readCapped(over(() => {}), 1)).toBeNull();
+
+  let cancelActive = 0;
+  let releaseCancel!: () => void;
+  const deadline = new AbortController();
+  const reading = readCapped(over(() => {
+    cancelActive = 1;
+    return new Promise<void>((resolve) => {
+      releaseCancel = () => { cancelActive = 0; resolve(); };
+    });
+  }), 1, undefined, deadline.signal);
+  await tick(10);
+  expect(cancelActive).toBe(1);
+  deadline.abort(new Error("stream deadline"));
+  await expect(Promise.race([
+    reading,
+    tick(100).then(() => { throw new Error("deadline did not bound over-limit cleanup"); }),
+  ])).rejects.toThrow("stream deadline");
+  expect(cancelActive).toBe(1); // explicitly detached; the cancel hook has not lied about finishing
+
+  releaseCancel();
+  await tick(0);
+  expect(cancelActive).toBe(0);
+  await settle();
   expect(unhandled).toEqual([]);
 });
 
