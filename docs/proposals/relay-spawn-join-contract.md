@@ -14,7 +14,8 @@ mentions remain, and those are claims, not a join.
 
 | Part | Owner | Role |
 |---|---|---|
-| Producer: typed lifecycle facts in the Relay core's EXISTING immutable completion and replay authority, plus their export | layered-relay-app (relay core) | extends that authority (no second ledger) with invocation and binding facts; exports secret-free events |
+| Producer coordination (Desktop) | layered-relay-app | owns the contract seam on the Desktop side and coordinates the core work; it does not implement the core |
+| Producer implementation: typed lifecycle facts in the Relay core's EXISTING workspace-scoped immutable completion and replay authority, plus their export | Relay core owner (placement pending: Skip's request) | extends that authority (no second ledger) with invocation and binding facts; exports secret-free events |
 | Consumer: ingest and join in the pipeline | layered-sessions-pipeline (lander); sessions-intel-lead (contract and acceptance) | stores rows; joins them to `session_directory_relationships` and the observation route |
 | Usage: exact native usage per session | burn-cost-scope | prices retained native usage rows, never vendored analysis summaries |
 | Observation report | codex-infra-session-2 | reads the join; keeps `verifiedSuccess` separate |
@@ -29,10 +30,12 @@ typed lifecycle facts, one event stream per invocation, and exports them:
 | `invocationId` | the Relay core's own id for the spawn or registration | no |
 | `org`, `workspace` | the tenant the invocation ran under | no (as a binding) |
 | `requestId` | the originating request, when the spawn came from one | no |
-| `requesterUserId`, `launcherUserId`, `ownerUserId` | the Control users who asked, who launched and who owns the agent (distinct roles; any may be unknown) | no |
+| `requesterUserId`, `launcherUserId`, `ownerUserId` | the Control users who asked, who launched and who owns the agent. Distinct roles, each NULLABLE, with an evidence source per field: `requester` from the originating request record, `launcher` from the authenticated session that issued the spawn, and `owner` from the agent registration's owner. A field the core cannot evidence is null, never copied from another role | no |
+| `registeredAgentId` | the core's IMMUTABLE id of the registered agent; `agentAddress` is display only and may change | no |
 | `agentAddress` | the registered Relay agent (`name@machine`) | no (as a binding) |
 | `harness`, `harnessSessionId` | the actual harness session the agent ran in; null until bound, then set once | **no**: the core join |
-| `parentInvocationId`, `parentHarnessSessionId` | the spawning parent, when evidenced by the core (not inferred) | no |
+| `parentInvocationId` | the spawning parent invocation, when evidenced by the core; the consumer resolves it to that parent's bound `(harness, harnessSessionId)` within the same tenant | no |
+| `parentHarness`, `parentHarnessSessionId` | the parent's native harness and session id, when the core knows them directly; both or neither (a session id alone cannot identify a mixed-harness parent) | no |
 | `rootInvocationId` | the root of the chain, when evidenced | no |
 | `kind` | `spawn`, `register` (Messages switch), `takeover` | no |
 | `times` | `requestedAt`, `boundAt`, `endedAt`: native core times, never upload times | no |
@@ -40,7 +43,7 @@ typed lifecycle facts, one event stream per invocation, and exports them:
 | `statusSource` | `core-observed` or `agent-asserted` | no |
 
 **Never exported:** the intent or task text, the registration secrets or tokens, the output, prompt bodies and any
-credentials. A task's text, if wanted later, comes only through the scrubbed transcript path, never this ledger.
+credentials. A task's text, if wanted later, comes only through the scrubbed transcript path, never these lifecycle facts.
 
 **Status rules:**
 - `completed` means the core observed the session end. It is not task success, and it is NEVER inferred from a
@@ -71,16 +74,17 @@ credentials. A task's text, if wanted later, comes only through the scrubbed tra
 
 ## Retention
 
-- Ledger rows are kept by the core at least until exported and acknowledged. Export is at-least-once, with idempotency
-  on `(invocationId, statusSeq)`.
+- Lifecycle facts are kept by the core at least until exported and acknowledged. Export is at-least-once, with idempotency
+  on the single tenant-scoped event identity `(org, workspace, invocationId, revision)`, the same key used everywhere in
+  this document.
 - The pipeline keeps rows under the same tenant retention and erase rules as the sessions they reference: a
   per-session erase removes the binding; a per-user erase removes that user's rows.
 - They survive restart, release and intent cleanup: cleaning up an intent in the core must not delete an unexported
-  ledger row.
+  lifecycle fact.
 - **Bounds are configured, not assumed.** The core retention horizon, the late-arrival window (how late a bind or status
   event may arrive and still join) and the restart replay bound are configuration values, taken from the intended
   install policy. This document sets no number. A late event past its window is kept, flagged `late`, and not joined.
-- **No resurrection.** Once a session, user or workspace is erased, or its retention expires, a replayed or late ledger
+- **No resurrection.** Once a session, user or workspace is erased, or its retention expires, a replayed or late lifecycle
   event for it must NOT recreate the binding, the edge or any join. The pipeline checks the erase and expiry state
   before applying an event.
 
@@ -88,7 +92,10 @@ credentials. A task's text, if wanted later, comes only through the scrubbed tra
 
 - Key: `(org, workspace, harness, harnessSessionId)`, the directory key. Several invocations can bind one session
   (resume); one invocation binds at most one session.
-- Edges from `parentHarnessSessionId` go into `session_directory_relationships` with `source: relay-core`, kept
+- A parent edge is made only from an exact parent: either `parentInvocationId` resolved to its bound tuple in the same
+  tenant, or `parentHarness` plus `parentHarnessSessionId`. An unresolved or ambiguous parent leaves the edge `unknown`;
+  it is never guessed from the session id alone.
+- Edges go into `session_directory_relationships` with `source: relay-core`, kept
   distinct from edges inferred from transcripts.
 - The observation route reports `relaySpawnJoin: available` only for sessions with a bound row; otherwise `unavailable`.
 
@@ -114,7 +121,7 @@ invocation through the session key; never add a child's usage to its parent's.
    never split between the invocations.
 10. **Rebind conflict:** an event rebinding a bound invocation to another session is refused and recorded as a conflict.
     The same revision with different bytes is refused.
-11. **No resurrection:** erase a session, then replay its ledger events. No binding, edge or join reappears. The same
+11. **No resurrection:** erase a session, then replay its lifecycle events. No binding, edge or join reappears. The same
     holds after retention expiry.
 12. **Late arrival:** a bind event inside the configured window joins; one past it is kept as `late` and does not join.
 13. **Late usage after release:** usage rows arriving after the invocation's release and its intent cleanup still join
@@ -125,13 +132,22 @@ invocation through the session key; never add a child's usage to its parent's.
     as in-order delivery.
 16. **No completion from launch:** a launch success followed by a release with no observed end leaves
     `invocationStatus` non-terminal or `unknown`, never `completed`.
+17. **Terminal before bind:** a terminal event (failed, cancelled or completed) delivered before its bind event, with
+    a higher revision. After both arrive, the state equals in-order delivery: terminal is kept, the bind is applied only
+    if it is consistent, and no rebind happens.
+18. **Release and intent cleanup before export:** the invocation is released and its intent cleaned up before export.
+    The exported facts are still complete, and a late bind or late usage still joins within the configured window.
+19. **User and workspace erasure replay:** after a per-user erase and after a workspace erase, replay that tenant's
+    events. No binding, edge, role field or join reappears.
+20. **Mixed-harness parent:** a Codex child of a Claude parent gets its edge via `parentInvocationId` or
+    `parentHarness`+`parentHarnessSessionId`. With only a bare parent session id, the edge stays `unknown`.
 
 Executable proof of these, on producer and consumer fixtures, is required before any claim that the source or the
 retention is complete. Pipeline review 253221282990518272 is the acceptance criteria list.
 
 ## Open decisions
 
-- Does the core already keep a spawn ledger that can be extended (layered-relay-app to confirm)?
+- Which component of the core's completion and replay authority takes the typed lifecycle facts (core owner, after Skip's placement decision)?
 - Transport: pull from the core, or push through the existing upload path?
 - Retention period in the core before acknowledgement.
 - Production enablement is Khaliq's decision, as for every flag, deploy and migration.
