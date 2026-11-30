@@ -231,6 +231,11 @@ describe("20261105062350 buffered search feed page keyset", () => {
   });
 
   test("rollback: 043870's exact page function and proconfig come back, the ledger row goes, a rerun refuses; re-migrate re-applies", async () => {
+    // The new exact reader must be rolled back first; the older down remains causally fenced.
+    const blocked = await db.exec(DOWN).then(() => null, (e: { code?: string }) => e.code);
+    await db.exec("ROLLBACK");
+    expect(blocked).toBe("55000");
+    await db.exec(read("supabase/rollbacks/20261105062400_session_directory_exact_filters.down.sql"));
     await db.exec(DOWN);
     const live = (await db.query<{ s: string; c: string[]; d: boolean }>("SELECT prosrc s, proconfig c, prosecdef d FROM pg_proc WHERE oid=$1::regprocedure", [PAGE])).rows[0]!;
     expect(live).toEqual({ s: bodyOf(ORIGINAL).body, c: PRIOR_CONFIG, d: true });
