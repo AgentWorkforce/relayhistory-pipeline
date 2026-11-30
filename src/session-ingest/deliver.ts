@@ -682,6 +682,7 @@ async function writeAndCommit(
   if (deps.consentGate) await consentStage(deps, new Set(deleted), "commit");
   const committed = await stage("commit", () =>
     deps.ledger.commit({
+      ...(deps.ledger.committedDiscovery && written ? { discoveryManifests: written.manifests.map((m) => ({ key: m.key, version: m.version, revision: m.manifest.revision })) } : {}),
       tenant,
       originId: prepared.originId,
       batchId: prepared.batchId,
