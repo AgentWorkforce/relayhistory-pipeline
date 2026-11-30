@@ -7,6 +7,12 @@ on:
         description: Reviewed full commit SHA approved for this run
         required: true
         type: string
+      e2e_target:
+        description: Sandbox default; local trusts the exact SHA on a repo-write runner (owner only)
+        required: true
+        type: choice
+        default: sandbox
+        options: [sandbox, local]
 
 permissions:
   contents: read
@@ -17,7 +23,7 @@ concurrency:
 
 jobs:
   coordinator:
-    if: github.ref == 'refs/heads/main' && github.run_attempt == 1
+    if: inputs.e2e_target == 'sandbox' && github.ref == 'refs/heads/main' && github.run_attempt == 1
     environment: trusted-pipeline-ci
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 165
@@ -67,6 +73,97 @@ jobs:
           git config user.email 'pipeline-ci@users.noreply.github.com'
           gate="$GITHUB_WORKSPACE/gate/flows"
           "$gate/node_modules/.bin/flows" run --local-agent "$gate/ci.flow.ts" --input '{"github":true,"e2eTarget":"sandbox"}'
+          jq -e --arg head "$CANDIDATE" --arg gate "$GITHUB_SHA" '
+            .head == $head and .gate.commit == $gate and .classification.verdict == "full" and
+            any(.results[]; .job == "github") and any(.results[]; .job == "e2e") and
+            all(.results[]; .ok == true)
+          ' "$RELAYFLOW_STATE_DIR/ci/report.json"
+
+  owner-local-refused:
+    # No write token, checkout or candidate code on an unauthorized local request.
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.e2e_target == 'local' &&
+      !(github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
+        github.actor == 'khaliqgant' && github.triggering_actor == 'khaliqgant')
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Refuse unauthorized local full CI
+        run: |
+          echo 'Local full CI requires the verified owner operator on main, first attempt.' >&2
+          exit 1
+
+  owner-local:
+    # Source proposal only: landing this grants repo-wide write privileges to this job.
+    # The actor check is a server-side job condition, before its token is provisioned.
+    # After separate approval/landing, local selection approves execution of this exact SHA.
+    # Candidate install/test/Docker code shares this runner and can tamper with later
+    # credential-bearing steps. Preflight equality and scoped env are NOT isolation.
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.e2e_target == 'local' &&
+      github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
+      github.actor == 'khaliqgant' && github.triggering_actor == 'khaliqgant'
+    permissions:
+      contents: write
+      actions: write
+    environment: trusted-pipeline-ci
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 165
+    env:
+      CANDIDATE: ${{ inputs.candidate_sha }}
+    steps:
+      - name: Validate candidate identifier
+        run: '[[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@v4
+        with:
+          path: gate
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: candidate
+          ref: ${{ inputs.candidate_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - name: Verify owner and trusted source before candidate execution
+        run: |
+          test "$GITHUB_EVENT_NAME" = 'workflow_dispatch'
+          test "$GITHUB_REF" = 'refs/heads/main'
+          test "$GITHUB_RUN_ATTEMPT" = '1'
+          test "$GITHUB_ACTOR" = 'khaliqgant'
+          test "$GITHUB_TRIGGERING_ACTOR" = 'khaliqgant'
+          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git -C gate rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE"
+          git -C candidate fetch --no-tags origin "$GITHUB_SHA"
+          git -C candidate diff --exit-code "$CANDIDATE" "$GITHUB_SHA" -- flows ':!flows/README.md'
+          # Includes ci.yml, pg-proof.yml and every other workflow: no candidate-authored gate.
+          git -C candidate diff --exit-code "$CANDIDATE" "$GITHUB_SHA" -- .github/workflows
+      - name: Prepare local full-CI lanes
+        run: |
+          docker info >/dev/null
+          docker compose version
+          npm --prefix gate/flows ci
+          cd candidate
+          bun install --frozen-lockfile
+      - name: Run trusted gate with local Docker E2E
+        working-directory: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELAYFLOW_STATE_DIR: ${{ runner.temp }}/flow-state
+        run: |
+          : "${GH_TOKEN:?}"
+          gh auth setup-git
+          git config user.name 'Pipeline CI'
+          git config user.email 'pipeline-ci@users.noreply.github.com'
+          gate="$GITHUB_WORKSPACE/gate/flows"
+          "$gate/node_modules/.bin/flows" run --local-agent "$gate/ci.flow.ts" --input '{"github":true,"e2eTarget":"local"}'
           jq -e --arg head "$CANDIDATE" --arg gate "$GITHUB_SHA" '
             .head == $head and .gate.commit == $gate and .classification.verdict == "full" and
             any(.results[]; .job == "github") and any(.results[]; .job == "e2e") and
