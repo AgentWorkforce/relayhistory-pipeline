@@ -15,7 +15,9 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && format('backlog ops {0
 # recheck step's output revisions_since_ms, never an input); a drain may bind a fresh catch-up beside its FULL as it
 # binds a refresh. marker-dry/-execute write each scoped org's fence-authority marker without the W2 hold, after its
 # catch-up and before its drain (bound to that catch-up and its FULL; the execute's confirmation ends with the
-# dispatcher's ATTEST clause; docs/backlog-ops-workflow.md "The marker without the hold"). The optional org scope is the
+# dispatcher's ATTEST clause naming the scope id; the tool proves SQL unmoved, the revision layout and the re-arm
+# sweeper from the BACKLOG_OPS_REARM_* configuration; docs/backlog-ops-workflow.md "The marker without the hold").
+# The optional org scope is the
 # environment SECRET BACKLOG_OPS_ORGS (a secret, not a variable, so this public repository's logs mask it): unset or
 # empty runs every org; an execute refuses unless its bound runs carry the same scope (src/session-ingest/backlog-ops.ts).
 # Path B (default off) is the SECRET BACKLOG_OPS_NO_HEAD_PARITY_ORGS and the variable BACKLOG_OPS_NO_HEAD_PARITY_MAX_AGE_SECONDS,
@@ -67,7 +69,7 @@ on:
         type: string
         default: ""
       confirmation:
-        description: 'Execute: <MODE uppercase> <sha> DRY <dry_run> [BACKFILL <backfill_run>] [FULL <full_backfill_run>] [EXPORT <export_run>] (catch-up: BACKFILL-CATCHUP-EXECUTE <sha> DRY <dry_run> FULL <full_backfill_run>; marker: MARKER-EXECUTE <sha> DRY <dry_run> BACKFILL <backfill_run> FULL <full_backfill_run> ATTEST worker_http_admission_off,control_mirror_on,rearm_sweeper_live). Dry modes: empty'
+        description: 'Execute: <MODE uppercase> <sha> DRY <dry_run> [BACKFILL <backfill_run>] [FULL <full_backfill_run>] [EXPORT <export_run>] (catch-up: BACKFILL-CATCHUP-EXECUTE <sha> DRY <dry_run> FULL <full_backfill_run>; marker: MARKER-EXECUTE <sha> DRY <dry_run> BACKFILL <backfill_run> FULL <full_backfill_run> ATTEST <scope id from the marker-dry receipt> worker_http_admission_off,control_mirror_on). Dry modes: empty'
         type: string
         default: ""
   pull_request:
@@ -92,6 +94,8 @@ on:
       - src/session-ingest/fence-authority-marker.ts
       - src/session-ingest/revision-reshard.ts
       - src/session-ingest/__tests__/fence-authority-marker*
+      - src/session-ingest/ledger-s3.ts
+      - src/session-ingest/rearm-sweeper-receipt.ts
   push:
     branches: [main]
     paths:
@@ -115,6 +119,8 @@ on:
       - src/session-ingest/fence-authority-marker.ts
       - src/session-ingest/revision-reshard.ts
       - src/session-ingest/__tests__/fence-authority-marker*
+      - src/session-ingest/ledger-s3.ts
+      - src/session-ingest/rearm-sweeper-receipt.ts
 
 permissions:
   contents: read
@@ -271,7 +277,7 @@ jobs:
       # session id is given to this step only, for presence-dry only, and reaches the tool on the same stdin pipe.
       - name: Run the backlog tool (the only step holding the DB secret or the role session)
         env:
-          SUPABASE_MIGRATION_OWNER_URL: ${{ (startsWith(inputs.mode, 'backfill-') || startsWith(inputs.mode, 'export-') || inputs.mode == 'presence-dry') && secrets.SUPABASE_MIGRATION_OWNER_URL || '' }}
+          SUPABASE_MIGRATION_OWNER_URL: ${{ (startsWith(inputs.mode, 'backfill-') || startsWith(inputs.mode, 'export-') || startsWith(inputs.mode, 'marker-') || inputs.mode == 'presence-dry') && secrets.SUPABASE_MIGRATION_OWNER_URL || '' }}
           SESSION_PRESENCE_SESSION: ${{ inputs.mode == 'presence-dry' && secrets.SESSION_PRESENCE_SESSION || '' }}
           BACKLOG_OPS_BUCKET: ${{ vars.BACKLOG_OPS_BUCKET }}
           BACKLOG_OPS_REGION: ${{ vars.BACKLOG_OPS_REGION }}
@@ -295,6 +301,17 @@ jobs:
           BACKLOG_OPS_NO_HEAD_PARITY_ORGS: ${{ (startsWith(inputs.mode, 'export-') || startsWith(inputs.mode, 'drain-')) && secrets.BACKLOG_OPS_NO_HEAD_PARITY_ORGS || '' }}
           BACKLOG_OPS_NO_HEAD_PARITY_MAX_AGE_SECONDS: ${{ (startsWith(inputs.mode, 'export-') || startsWith(inputs.mode, 'drain-')) && vars.BACKLOG_OPS_NO_HEAD_PARITY_MAX_AGE_SECONDS || '' }}
           BACKLOG_OPS_REVISIONS_SINCE_MS: ${{ steps.recheck.outputs.revisions_since_ms }}
+          # The marker's catch-up created_at: the recheck gate step's output (from the GitHub API), never an input.
+          BACKLOG_OPS_CATCHUP_CREATED_MS: ${{ steps.recheck.outputs.catchup_created_ms }}
+          # The serving re-arm sweeper the marker proves live (src/session-ingest/backlog-ops.ts backlogOpsRearm), set on
+          # BOTH protected environments from the deployed CronJob, never at repository scope: namespace, CronJob, trusted
+          # image digests and the receipt's maximum age (variables), and its effective INGEST_REARM_ORGS (a SECRET:
+          # `all`, or org UUIDs). Marker modes only; every other mode gets them empty and refuses them set.
+          BACKLOG_OPS_REARM_NAMESPACE: ${{ startsWith(inputs.mode, 'marker-') && vars.BACKLOG_OPS_REARM_NAMESPACE || '' }}
+          BACKLOG_OPS_REARM_CRONJOB: ${{ startsWith(inputs.mode, 'marker-') && vars.BACKLOG_OPS_REARM_CRONJOB || '' }}
+          BACKLOG_OPS_REARM_IMAGE_DIGESTS: ${{ startsWith(inputs.mode, 'marker-') && vars.BACKLOG_OPS_REARM_IMAGE_DIGESTS || '' }}
+          BACKLOG_OPS_REARM_MAX_AGE_SECONDS: ${{ startsWith(inputs.mode, 'marker-') && vars.BACKLOG_OPS_REARM_MAX_AGE_SECONDS || '' }}
+          BACKLOG_OPS_REARM_ORGS: ${{ startsWith(inputs.mode, 'marker-') && secrets.BACKLOG_OPS_REARM_ORGS || '' }}
         run: bun scripts/backlog-ops.ts
       - name: Publish the counts-only receipt
         if: always()

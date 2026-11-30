@@ -12,6 +12,7 @@ import {
   BACKLOG_OPS_CHILD_ENV,
   assumeRole,
   backlogOpsChildSpawn,
+  backlogOpsMarkerStdin,
   checkBoundReceipts,
   toolDbUrl,
 } from "../../../scripts/backlog-ops.ts";
@@ -30,6 +31,7 @@ import {
   BACKLOG_OPS_RECEIPT_CONTRACT,
   BACKLOG_OPS_WORKFLOW,
   backlogOpsBindings,
+  backlogOpsCatchupCreated,
   backlogOpsConfirmation,
   backlogOpsDispatch,
   backlogOpsEnvironment,
@@ -38,6 +40,7 @@ import {
   backlogOpsLedgerTarget,
   backlogOpsNoHeadParity,
   backlogOpsReceipt,
+  backlogOpsRearm,
   backlogOpsRevisionsSince,
   backlogOpsRole,
   backlogOpsRunName,
@@ -53,6 +56,10 @@ import {
 } from "../backlog-ops.ts";
 
 const sha = "1".repeat(40), DRY = "111", BACKFILL = "222", EXPORT = "333", FULL = "444";
+/** The marker tests' scope id (ORG1 alone), as a marker-dry receipt shows it. */
+const MARKER_SCOPE = () => backlogOpsScope({ BACKLOG_OPS_ORGS: "11111111-2222-4333-8444-555555555555" }).id;
+/** A marker's catch-up created_at (after SINCE, in the past). */
+const CREATED = 1_700_000_000_000 + 3_600_000;
 const code = async (fn: () => unknown) => {
   try { await fn(); return null; } catch (e) { return (e as { code?: string }).code ?? String(e); }
 };
@@ -81,8 +88,10 @@ const dispatchEnv = (mode: BacklogOpsMode, extra: Record<string, string> = {}) =
     // A catch-up always binds the FULL run it follows.
     ...(catchup || marker ? { BACKLOG_OPS_FULL_BACKFILL_RUN: FULL } : {}),
   };
+  // A marker-execute's ATTEST clause names the scope id (ORG1's here, the scope the marker tests run under).
   const confirmation = exec ? backlogOpsConfirmation({ mode, sha, dryRun: d.BACKLOG_OPS_DRY_RUN,
-    backfillRun: d.BACKLOG_OPS_BACKFILL_RUN || null, exportRun: d.BACKLOG_OPS_EXPORT_RUN || null, fullBackfillRun: catchup || marker ? FULL : null }) : "";
+    backfillRun: d.BACKLOG_OPS_BACKFILL_RUN || null, exportRun: d.BACKLOG_OPS_EXPORT_RUN || null, fullBackfillRun: catchup || marker ? FULL : null,
+    attestScope: mode === "marker-execute" ? MARKER_SCOPE() : null }) : "";
   return { ...d, BACKLOG_OPS_CONFIRMATION: confirmation, ...extra };
 };
 
@@ -265,11 +274,11 @@ test("org scope: BACKLOG_OPS_ORGS, lowercase UUIDs only; an id (never an org) fo
   const t = backlogOpsTarget(target);
   for (const mode of BACKLOG_OPS_MODES) {
     const d = backlogOpsDispatch(dispatchEnv(mode), true);
-    const since = mode.startsWith("backfill-catchup-") ? SINCE : null;
-    const args = backlogOpsToolArgs(d, t, backlogOpsScope({ BACKLOG_OPS_ORGS: `${ORG2},${ORG1}` }), since).args;
+    const since = mode.startsWith("backfill-catchup-") ? SINCE : null, created = mode.startsWith("marker-") ? CREATED : null;
+    const args = backlogOpsToolArgs(d, t, backlogOpsScope({ BACKLOG_OPS_ORGS: `${ORG2},${ORG1}` }), since, null, created).args;
     expect(args.slice(-4)).toEqual(["--org", ORG1, "--org", ORG2]);
     // The marker is scoped only: an unscoped marker run refuses before any credential.
-    if (mode.startsWith("marker-")) expect(codeSync(() => backlogOpsToolArgs(d, t, backlogOpsScope({}), since))).toBe("backlog_ops_marker_scope");
+    if (mode.startsWith("marker-")) expect(codeSync(() => backlogOpsToolArgs(d, t, backlogOpsScope({}), since, null, created))).toBe("backlog_ops_marker_scope");
     else expect(backlogOpsToolArgs(d, t, backlogOpsScope({}), since).args).not.toContain("--org");
   }
 });
@@ -651,13 +660,13 @@ test("workflow: dispatch inputs, gates, one credential step, OIDC, protected var
   // Only the operate job may mint an OIDC token.
   expect(code_.match(/id-token: write/g)?.length).toBe(1);
   expect(yml).toContain("id-token: write");
-  // Four secrets, all only in the one credential step: the owner URL (database tools only), the org scope (a
-  // secret, never a variable, so this public repository's logs mask the org ids), presence-dry's session id and Path B's
-  // allow-list (export and drain modes only).
-  expect(yml.match(/secrets\./g)?.length).toBe(4);
+  // Five secrets, all only in the one credential step: the owner URL (database tools only), the org scope (a
+  // secret, never a variable, so this public repository's logs mask the org ids), presence-dry's session id, Path B's
+  // allow-list (export and drain modes only) and the re-arm sweeper's org scope (marker modes only).
+  expect(yml.match(/secrets\./g)?.length).toBe(5);
   expect(yml).toContain("BACKLOG_OPS_ORGS: ${{ secrets.BACKLOG_OPS_ORGS }}");
   expect(yml).not.toContain("vars.BACKLOG_OPS_ORGS");
-  expect(yml).toContain("SUPABASE_MIGRATION_OWNER_URL: ${{ (startsWith(inputs.mode, 'backfill-') || startsWith(inputs.mode, 'export-') || inputs.mode == 'presence-dry') && secrets.SUPABASE_MIGRATION_OWNER_URL || '' }}");
+  expect(yml).toContain("SUPABASE_MIGRATION_OWNER_URL: ${{ (startsWith(inputs.mode, 'backfill-') || startsWith(inputs.mode, 'export-') || startsWith(inputs.mode, 'marker-') || inputs.mode == 'presence-dry') && secrets.SUPABASE_MIGRATION_OWNER_URL || '' }}");
   expect(yml).toContain("SESSION_PRESENCE_SESSION: ${{ inputs.mode == 'presence-dry' && secrets.SESSION_PRESENCE_SESSION || '' }}");
   for (const v of ["BACKLOG_OPS_BUCKET", "BACKLOG_OPS_REGION", "BACKLOG_OPS_KMS_KEY_ARN", "BACKLOG_OPS_DRY_ROLE_ARN", "BACKLOG_OPS_EXECUTE_ROLE_ARN"])
     expect(yml).toContain(`${v}: \${{ vars.${v} }}`);
@@ -1349,21 +1358,27 @@ test("workflow: Path B comes from a secret and a variable for export and drain m
 
 // ---- marker: marker-dry / marker-execute (the no-hold fence-authority marker, after the catch-up, before the drain) ----
 
-const ATTEST = "worker_http_admission_off,control_mirror_on,rearm_sweeper_live";
+const ATTEST = "worker_http_admission_off,control_mirror_on";
 const markerDryOk = { mode: "dry_run", orgs: 1, orgs_ready: 1, orgs_present: 0, orgs_written: 0, orgs_refused: 0, stop: "absent" };
 
-test("marker dispatch: the dry binds its catch-up and FULL; the execute adds its DRY and the exact ATTEST clause; nothing else", () => {
+test("marker dispatch: the dry binds its catch-up and FULL; the execute adds its DRY and the exact ATTEST clause naming the scope id", () => {
   const ok = (e: Record<string, string>) => codeSync(() => backlogOpsDispatch(e, true));
+  const scopeId = MARKER_SCOPE();
   const x = backlogOpsDispatch(dispatchEnv("marker-execute"), true);
-  expect(x.confirmation).toBe(`MARKER-EXECUTE ${sha} DRY ${DRY} BACKFILL ${BACKFILL} FULL ${FULL} ATTEST ${ATTEST}`);
+  expect(x.confirmation).toBe(`MARKER-EXECUTE ${sha} DRY ${DRY} BACKFILL ${BACKFILL} FULL ${FULL} ATTEST ${scopeId} ${ATTEST}`);
+  expect(x.attestScope).toBe(scopeId);
   expect([x.dryRun, x.backfillRun, x.fullBackfillRun, x.exportRun]).toEqual([DRY, BACKFILL, FULL, null]);
   const dry = backlogOpsDispatch(dispatchEnv("marker-dry"), true);
-  expect([dry.dryRun, dry.backfillRun, dry.fullBackfillRun, dry.confirmation]).toEqual([null, BACKFILL, FULL, ""]);
-  // The ATTEST clause: exactly the three tokens, in order; without it, reordered, partial, cased or extended it refuses.
+  expect([dry.dryRun, dry.backfillRun, dry.fullBackfillRun, dry.confirmation, dry.attestScope]).toEqual([null, BACKFILL, FULL, "", null]);
+  // Any well-formed scope id parses here (the gate has no scope secret); the credential step compares it with the run's.
+  const other = backlogOpsScope({ BACKLOG_OPS_ORGS: ORG2 }).id;
   const pre = `MARKER-EXECUTE ${sha} DRY ${DRY} BACKFILL ${BACKFILL} FULL ${FULL}`;
-  for (const c of [pre, `${pre} ATTEST`, `${pre} ATTEST control_mirror_on,worker_http_admission_off,rearm_sweeper_live`,
-    `${pre} ATTEST worker_http_admission_off,control_mirror_on`, `${pre} ATTEST ${ATTEST.toUpperCase()}`, `${pre} ATTEST ${ATTEST},extra`,
-    `${pre} attest ${ATTEST}`, `MARKER-EXECUTE ${sha} DRY ${DRY} FULL ${FULL} BACKFILL ${BACKFILL} ATTEST ${ATTEST}`, `${pre}  ATTEST ${ATTEST}`])
+  expect(backlogOpsDispatch(dispatchEnv("marker-execute", { BACKLOG_OPS_CONFIRMATION: `${pre} ATTEST ${other} ${ATTEST}` }), true).attestScope).toBe(other);
+  // The clause: the scope id, then exactly the tokens, in order; without, reordered, partial, cased, extended or unscoped it refuses.
+  for (const c of [pre, `${pre} ATTEST ${ATTEST}`, `${pre} ATTEST all ${ATTEST}`, `${pre} ATTEST ${scopeId}`, `${pre} ATTEST ${scopeId} control_mirror_on,worker_http_admission_off`,
+    `${pre} ATTEST ${scopeId} worker_http_admission_off`, `${pre} ATTEST ${scopeId} ${ATTEST.toUpperCase()}`, `${pre} ATTEST ${scopeId} ${ATTEST},rearm_sweeper_live`,
+    `${pre} attest ${scopeId} ${ATTEST}`, `${pre} ATTEST ${scopeId.toUpperCase()} ${ATTEST}`, `${pre} ATTEST ${scopeId}0 ${ATTEST}`, `${pre} ATTEST ${ATTEST} ${scopeId}`,
+    `MARKER-EXECUTE ${sha} DRY ${DRY} FULL ${FULL} BACKFILL ${BACKFILL} ATTEST ${scopeId} ${ATTEST}`, `${pre}  ATTEST ${scopeId} ${ATTEST}`, `${pre} ATTEST ${scopeId}  ${ATTEST}`])
     expect(ok(dispatchEnv("marker-execute", { BACKLOG_OPS_CONFIRMATION: c }))).toBe("backlog_ops_confirmation");
   // Bindings each refuse missing, misplaced or duplicated.
   expect(ok(dispatchEnv("marker-execute", { BACKLOG_OPS_DRY_RUN: "" }))).toBe("backlog_ops_dry_run");
@@ -1381,7 +1396,7 @@ test("marker dispatch: the dry binds its catch-up and FULL; the execute adds its
   expect(backlogOpsEnvironment("marker-execute")).toBe(BACKLOG_OPS_EXECUTE_ENVIRONMENT);
   expect(backlogOpsEnvironment("marker-dry")).toBe(BACKLOG_OPS_DRY_ENVIRONMENT);
   // BACKFILL is a catch-up only (no refresh alternative); FULL a full run.
-  const b = (e: Record<string, string>) => backlogOpsBindings(backlogOpsDispatch(e, true)).map((x) => [x.kind, x.mode, x.run, x.altMode ?? null]);
+  const b = (e: Record<string, string>) => backlogOpsBindings(backlogOpsDispatch(e, true)).map((y) => [y.kind, y.mode, y.run, y.altMode ?? null]);
   expect(b(dispatchEnv("marker-dry"))).toEqual([["backfill", "backfill-catchup-execute", BACKFILL, null], ["full", "backfill-execute", FULL, null]]);
   expect(b(dispatchEnv("marker-execute"))).toEqual([["dry", "marker-dry", DRY, null], ["backfill", "backfill-catchup-execute", BACKFILL, null],
     ["full", "backfill-execute", FULL, null]]);
@@ -1390,22 +1405,95 @@ test("marker dispatch: the dry binds its catch-up and FULL; the execute adds its
   expect(codeSync(() => backlogOpsBindings({ ...x, backfillRun: null }))).toBe("backlog_ops_full_backfill_run");
 });
 
-test("marker argv: scoped only, no database, the key and ATTEST on the execute only, a ledger tool, never t", () => {
+test("marker argv: scoped only, the read-only database, the key and ATTEST tokens on the execute only, the catch-up's created_at, a ledger tool, never t", () => {
   const t = backlogOpsTarget(target), scope = backlogOpsScope({ BACKLOG_OPS_ORGS: `${ORG2},${ORG1}` });
-  const dry = backlogOpsToolArgs(backlogOpsDispatch(dispatchEnv("marker-dry"), true), t, scope);
-  expect(dry).toEqual({ script: "scripts/fence-authority-marker.ts", needsDb: false,
-    args: ["--dry-run", "--bucket", target.BACKLOG_OPS_BUCKET, "--region", "us-east-1", "--org", ORG1, "--org", ORG2] });
+  const dry = backlogOpsToolArgs(backlogOpsDispatch(dispatchEnv("marker-dry"), true), t, scope, null, null, CREATED);
+  expect(dry).toEqual({ script: "scripts/fence-authority-marker.ts", needsDb: true,
+    args: ["--dry-run", "--bucket", target.BACKLOG_OPS_BUCKET, "--region", "us-east-1", "--catchup-created-ms", String(CREATED), "--org", ORG1, "--org", ORG2] });
   const xd = backlogOpsDispatch(dispatchEnv("marker-execute"), true);
-  const exe = backlogOpsToolArgs(xd, t, scope);
+  const exe = backlogOpsToolArgs(xd, t, scope, null, null, CREATED);
   expect(exe.args).toEqual(["--execute", "--bucket", target.BACKLOG_OPS_BUCKET, "--region", "us-east-1", "--kms-key-arn", target.BACKLOG_OPS_KMS_KEY_ARN,
-    "--attest", ATTEST, "--org", ORG1, "--org", ORG2]);
-  expect(exe.needsDb).toBe(false);
+    "--attest", ATTEST, "--catchup-created-ms", String(CREATED), "--org", ORG1, "--org", ORG2]);
+  expect(exe.needsDb).toBe(true);
   expect(backlogOpsRole(xd, t)).toBe(t.executeRoleArn);
-  expect(codeSync(() => backlogOpsToolArgs(xd, t, backlogOpsScope({})))).toBe("backlog_ops_marker_scope");
-  expect(codeSync(() => backlogOpsToolArgs(xd, t, scope, SINCE))).toBe("backlog_ops_revisions_since");
+  expect(codeSync(() => backlogOpsToolArgs(xd, t, backlogOpsScope({}), null, null, CREATED))).toBe("backlog_ops_marker_scope");
+  expect(codeSync(() => backlogOpsToolArgs(xd, t, scope, SINCE, null, CREATED))).toBe("backlog_ops_revisions_since");
+  for (const bad of [null, 0, -1, 1.5]) expect(codeSync(() => backlogOpsToolArgs(xd, t, scope, null, null, bad as number | null))).toBe("backlog_ops_catchup_created");
+  // Every other tool refuses a catch-up created_at.
+  expect(codeSync(() => backlogOpsToolArgs(backlogOpsDispatch(dispatchEnv("drain-dry"), true), t, scope, null, null, CREATED))).toBe("backlog_ops_catchup_created");
   const ledger = backlogOpsLedgerTarget({ BACKLOG_OPS_LEDGER_BUCKET: "96bulls-ledger-000000000000", BACKLOG_OPS_LEDGER_REGION: "us-east-1" }, t);
   expect(backlogOpsLedgerEnv(xd, ledger)).toEqual({ INGEST_LEDGER_HOME_GUARD: "on", INGEST_LEDGER_BUCKET: "96bulls-ledger-000000000000", INGEST_LEDGER_REGION: "us-east-1" });
   expect(backlogOpsLedgerId(xd, ledger)).toMatch(/^ledger_[0-9a-f]{32}$/u);
+});
+
+const REARM_ENV = {
+  BACKLOG_OPS_REARM_NAMESPACE: "sessions", BACKLOG_OPS_REARM_CRONJOB: "rearm-sweeper", BACKLOG_OPS_REARM_IMAGE_DIGESTS: `sha256:${"a".repeat(64)}`,
+  BACKLOG_OPS_REARM_MAX_AGE_SECONDS: "3600", BACKLOG_OPS_REARM_ORGS: "all",
+};
+
+test("marker catch-up created_at and the sweeper expectation: required for the marker modes, refused for every other", () => {
+  const now = 1_800_000_000_000;
+  for (const mode of ["marker-dry", "marker-execute"] as const) {
+    const d = backlogOpsDispatch(dispatchEnv(mode), true);
+    expect(backlogOpsCatchupCreated({ BACKLOG_OPS_CATCHUP_CREATED_MS: String(CREATED) }, d, SINCE, now)).toBe(CREATED);
+    for (const bad of ["", "0", "-1", "1.5", " 1", String(now), String(SINCE), String(SINCE - 1)])
+      expect(codeSync(() => backlogOpsCatchupCreated({ BACKLOG_OPS_CATCHUP_CREATED_MS: bad }, d, SINCE, now))).toBe("backlog_ops_catchup_created");
+    expect(codeSync(() => backlogOpsCatchupCreated({ BACKLOG_OPS_CATCHUP_CREATED_MS: String(CREATED) }, d, null, now))).toBe("backlog_ops_catchup_created");
+    expect(backlogOpsRearm(REARM_ENV, d)).toEqual({ orgs: null, namespace: "sessions", cronJobName: "rearm-sweeper", imageDigests: [`sha256:${"a".repeat(64)}`], maxAgeMs: 3_600_000 });
+    expect(backlogOpsRearm({ ...REARM_ENV, BACKLOG_OPS_REARM_ORGS: `${ORG2},${ORG1}` }, d)!.orgs).toEqual([ORG1, ORG2]);
+    for (const [k, bad] of [["BACKLOG_OPS_REARM_ORGS", ""], ["BACKLOG_OPS_REARM_ORGS", "ALL"], ["BACKLOG_OPS_REARM_ORGS", `${ORG1},${ORG1}`], ["BACKLOG_OPS_REARM_ORGS", "org-a"],
+      ["BACKLOG_OPS_REARM_NAMESPACE", ""], ["BACKLOG_OPS_REARM_NAMESPACE", "Sessions"], ["BACKLOG_OPS_REARM_CRONJOB", "-x"], ["BACKLOG_OPS_REARM_IMAGE_DIGESTS", ""],
+      ["BACKLOG_OPS_REARM_IMAGE_DIGESTS", "sha256:abc"], ["BACKLOG_OPS_REARM_IMAGE_DIGESTS", `sha256:${"a".repeat(64)},sha256:${"a".repeat(64)}`],
+      ["BACKLOG_OPS_REARM_MAX_AGE_SECONDS", "59"], ["BACKLOG_OPS_REARM_MAX_AGE_SECONDS", "86401"], ["BACKLOG_OPS_REARM_MAX_AGE_SECONDS", ""]] as const)
+      expect(codeSync(() => backlogOpsRearm({ ...REARM_ENV, [k]: bad }, d))).toBe("backlog_ops_rearm_expectation");
+  }
+  for (const mode of BACKLOG_OPS_MODES.filter((m) => !m.startsWith("marker-"))) {
+    const d = backlogOpsDispatch(dispatchEnv(mode), true);
+    expect(backlogOpsCatchupCreated({}, d, SINCE, now)).toBeNull();
+    expect(codeSync(() => backlogOpsCatchupCreated({ BACKLOG_OPS_CATCHUP_CREATED_MS: String(CREATED) }, d, SINCE, now))).toBe("backlog_ops_catchup_created");
+    expect(backlogOpsRearm({}, d)).toBeNull();
+    expect(codeSync(() => backlogOpsRearm({ BACKLOG_OPS_REARM_ORGS: "all" }, d))).toBe("backlog_ops_rearm_unexpected");
+  }
+});
+
+test("the credential step, marker stdin: the catch-up's fingerprint and rows, the sweeper expectation with the run's buckets, the ATTEST scope the run's", () => {
+  const base = "/tmp/rt/backlog-ops-bound/";
+  const env = { ...target, ...REARM_ENV, ...dispatchEnv("marker-execute"), RUNNER_TEMP: "/tmp/rt", BACKLOG_OPS_ORGS: ORG1 };
+  const summary = { ...catchupOk, ownership: { failed: 0, rows: 3 }, revisions: { failed: 0, rows: 4, slot_rows: 5 } };
+  let raw = receipt("backfill-catchup-execute", BACKFILL, summary);
+  const read = (p: string) => { if (p !== base + "backfill/backlog-ops-receipt.json") throw new Error("missing"); return raw; };
+  const d = backlogOpsDispatch(env, true);
+  const got = backlogOpsMarkerStdin(env, d, read)!;
+  expect(got).toEqual({ fingerprint: catchupOk.fingerprint, catchupRows: 12,
+    rearm: { orgs: null, bucket: target.BACKLOG_OPS_BUCKET, ledgerBucket: null, namespace: "sessions", cronJobName: "rearm-sweeper",
+      imageDigests: [`sha256:${"a".repeat(64)}`], maxAgeMs: 3_600_000 } });
+  const ledgerEnv = { ...env, BACKLOG_OPS_LEDGER_BUCKET: "96bulls-ledger-000000000000", BACKLOG_OPS_LEDGER_REGION: "us-east-1" };
+  expect(backlogOpsMarkerStdin(ledgerEnv, d, read)!.rearm.ledgerBucket).toBe("96bulls-ledger-000000000000");
+  // The ATTEST clause names another scope than the run's: refused before any credential.
+  expect(codeSync(() => backlogOpsMarkerStdin({ ...env, BACKLOG_OPS_ORGS: ORG2 }, d, read))).toBe("backlog_ops_marker_attest_scope");
+  // A dry run has no ATTEST clause; its scope is the run's by the bound receipts.
+  expect(backlogOpsMarkerStdin({ ...env, ...dispatchEnv("marker-dry") }, backlogOpsDispatch({ ...env, ...dispatchEnv("marker-dry") }, true), read)).not.toBeNull();
+  // A catch-up receipt without a whole fingerprint or row counts.
+  for (const bad of [{ ...summary, fingerprint: undefined }, { ...summary, fingerprint: { ...catchupOk.fingerprint, slots_hash: -1 } },
+    { ...summary, fingerprint: { ...catchupOk.fingerprint, revisions_count: "1" } }, { ...summary, ownership: { failed: 0 } }, { ...summary, revisions: { failed: 0, rows: 1.5, slot_rows: 0 } }]) {
+    raw = receipt("backfill-catchup-execute", BACKFILL, bad);
+    expect(codeSync(() => backlogOpsMarkerStdin(env, d, read))).toBe("backlog_ops_bound_backfill_fingerprint");
+  }
+  raw = receipt("backfill-catchup-execute", BACKFILL, summary);
+  // The sweeper expectation is required.
+  expect(codeSync(() => backlogOpsMarkerStdin({ ...env, BACKLOG_OPS_REARM_NAMESPACE: "" }, d, read))).toBe("backlog_ops_rearm_expectation");
+  // Every other mode: none, and the expectation refused if set.
+  expect(backlogOpsMarkerStdin({ ...target }, backlogOpsDispatch(dispatchEnv("drain-dry"), true), read)).toBeNull();
+  expect(codeSync(() => backlogOpsMarkerStdin({ ...target, ...REARM_ENV }, backlogOpsDispatch(dispatchEnv("drain-dry"), true), read))).toBe("backlog_ops_rearm_unexpected");
+  // The spawn: the evidence on stdin beside the URL, for the marker only; the catch-up created_at in argv.
+  const aws = { accessKeyId: "ASIAEXAMPLEEXAMPLE", secretAccessKey: "s", sessionToken: "t" };
+  const spawnEnv = { ...env, BACKLOG_OPS_REVISIONS_SINCE_MS: String(SINCE), BACKLOG_OPS_CATCHUP_CREATED_MS: String(CREATED) };
+  const spawn = backlogOpsChildSpawn(spawnEnv, d, aws, "postgresql://x", null, got);
+  expect(JSON.parse(spawn.input!)).toEqual({ dbUrl: "postgresql://x", marker: got });
+  expect(spawn.args).toContain("--catchup-created-ms");
+  for (const k of Object.keys(REARM_ENV)) expect(spawn.env).not.toHaveProperty(k);
+  expect(codeSync(() => backlogOpsChildSpawn(spawnEnv, d, aws, "postgresql://x"))).toBe("backlog_ops_marker_binding");
+  expect(codeSync(() => backlogOpsChildSpawn({ ...target, BACKLOG_OPS_ORGS: ORG1 }, backlogOpsDispatch(dispatchEnv("drain-dry"), true), aws, null, null, got))).toBe("backlog_ops_marker_binding");
 });
 
 test("marker bound receipts: a marker-dry binds only when every org is ready or present, none refused or written, the stop absent", () => {
@@ -1420,13 +1508,24 @@ test("marker bound receipts: a marker-dry binds only when every org is ready or 
   expect(codeSync(() => checkBoundReceipt(receipt("marker-dry", DRY, markerDryOk, 1), { mode: "marker-dry", sha, run: DRY }))).toBe("backlog_ops_bound_marker_receipt");
 });
 
+/** A marker-dry receipt that bound this catch-up / FULL pair (backlogOpsReceipt records it). */
+const withPair = (raw: string, backfill: string, full: string) => JSON.stringify({ ...JSON.parse(raw), bound_runs: { backfill, full } });
+
+test("marker receipts record their bound pair; no other mode's does", () => {
+  const dry = backlogOpsDispatch(dispatchEnv("marker-dry"), true);
+  expect(backlogOpsReceipt(dry, "9", 0, JSON.stringify(markerDryOk)).bound_runs).toEqual({ backfill: BACKFILL, full: FULL });
+  expect(backlogOpsReceipt(backlogOpsDispatch(dispatchEnv("marker-execute"), true), "9", 0, "{}").bound_runs).toEqual({ backfill: BACKFILL, full: FULL });
+  for (const mode of BACKLOG_OPS_MODES.filter((m) => !m.startsWith("marker-")))
+    expect(backlogOpsReceipt(backlogOpsDispatch(dispatchEnv(mode), true), "9", 0, "{}")).not.toHaveProperty("bound_runs");
+});
+
 test("the credential step, marker: its catch-up and FULL exactly in scope, the catch-up's t the gate's, a refresh or full run never its BACKFILL", () => {
   const scoped = backlogOpsScope({ BACKLOG_OPS_ORGS: ORG1 }).id;
   const put = (raw: string, scope: string) => JSON.stringify({ ...JSON.parse(raw), scope });
   const base = "/tmp/rt/backlog-ops-bound/";
   const env = { ...dispatchEnv("marker-execute"), RUNNER_TEMP: "/tmp/rt", BACKLOG_OPS_ORGS: ORG1, BACKLOG_OPS_REVISIONS_SINCE_MS: String(SINCE) };
   const files: Record<string, string | undefined> = {
-    [base + "dry/backlog-ops-receipt.json"]: put(receipt("marker-dry", DRY, markerDryOk), scoped),
+    [base + "dry/backlog-ops-receipt.json"]: withPair(put(receipt("marker-dry", DRY, markerDryOk), scoped), BACKFILL, FULL),
     [base + "backfill/backlog-ops-receipt.json"]: put(receipt("backfill-catchup-execute", BACKFILL, catchupOk), scoped),
     [base + "full/backlog-ops-receipt.json"]: put(receipt("backfill-execute", FULL, fullOk), scoped),
   };
@@ -1449,8 +1548,22 @@ test("the credential step, marker: its catch-up and FULL exactly in scope, the c
   expect(swap("full", receipt("backfill-execute", FULL, fullOk))).toBe("backlog_ops_bound_backfill_scope");
   expect(swap("full", put(receipt("backfill-execute", FULL, fullOk), backlogOpsScope({ BACKLOG_OPS_ORGS: ORG2 }).id))).toBe("backlog_ops_bound_backfill_scope");
   // The DRY: not ready, another scope, or missing.
-  expect(swap("dry", put(receipt("marker-dry", DRY, { ...markerDryOk, orgs_ready: 0, orgs_refused: 1 }), scoped))).toBe("backlog_ops_marker_not_ready");
-  expect(swap("dry", receipt("marker-dry", DRY, markerDryOk))).toBe("backlog_ops_bound_marker_scope");
+  expect(swap("dry", withPair(put(receipt("marker-dry", DRY, { ...markerDryOk, orgs_ready: 0, orgs_refused: 1 }), scoped), BACKFILL, FULL))).toBe("backlog_ops_marker_not_ready");
+  expect(swap("dry", withPair(receipt("marker-dry", DRY, markerDryOk), BACKFILL, FULL))).toBe("backlog_ops_bound_marker_scope");
+  // The DRY bound another catch-up / FULL pair (each fresh, valid and in scope on its own): refused; so is a dry
+  // without its pair recorded, or with anything else there.
+  const execWith = (bf: string, full: string) => ({ ...dispatchEnv("marker-execute", { BACKLOG_OPS_BACKFILL_RUN: bf, BACKLOG_OPS_FULL_BACKFILL_RUN: full,
+    BACKLOG_OPS_CONFIRMATION: `MARKER-EXECUTE ${sha} DRY ${DRY} BACKFILL ${bf} FULL ${full} ATTEST ${MARKER_SCOPE()} ${ATTEST}` }),
+    RUNNER_TEMP: "/tmp/rt", BACKLOG_OPS_ORGS: ORG1, BACKLOG_OPS_REVISIONS_SINCE_MS: String(SINCE) });
+  const other = { [base + "backfill/backlog-ops-receipt.json"]: put(receipt("backfill-catchup-execute", "555", catchupOk), scoped),
+    [base + "full/backlog-ops-receipt.json"]: put(receipt("backfill-execute", "666", fullOk), scoped) };
+  const saved = { ...files };
+  Object.assign(files, other);
+  expect(check(execWith("555", "666"))).toBe("backlog_ops_marker_dry_bindings");
+  Object.assign(files, saved);
+  expect(check()).toBeNull();
+  for (const pair of [undefined, { backfill: BACKFILL }, { backfill: FULL, full: BACKFILL }, { backfill: BACKFILL, full: FULL, extra: "1" }, { backfill: Number(BACKFILL), full: Number(FULL) }])
+    expect(swap("dry", JSON.stringify({ ...JSON.parse(put(receipt("marker-dry", DRY, markerDryOk), scoped)), bound_runs: pair }))).toBe("backlog_ops_marker_dry_bindings");
   expect(swap("dry", undefined)).toBe("backlog_ops_bound_dry_missing");
   // The ledger target must match its DRY's, the catch-up's and FULL's (the DRY is bound first).
   const ledgerEnv = { ...env, BACKLOG_OPS_BUCKET: target.BACKLOG_OPS_BUCKET, BACKLOG_OPS_LEDGER_BUCKET: "96bulls-ledger-000000000000", BACKLOG_OPS_LEDGER_REGION: "us-east-1" };
@@ -1464,8 +1577,11 @@ test("the credential step, marker: its catch-up and FULL exactly in scope, the c
 test("gate, marker: a fresh catch-up as BACKFILL after FULL; an execute's DRY after that catch-up; t from FULL", async () => {
   for (const mode of ["marker-dry", "marker-execute"] as const) {
     let fullAt = 0;
-    const r = await catchupGate(mode, (f) => { fullAt = Date.parse(f.bound[FULL].created_at); });
+    let catchupAt = 0;
+    const r = await catchupGate(mode, (f) => { fullAt = Date.parse(f.bound[FULL].created_at); catchupAt = Date.parse(f.bound[BACKFILL].created_at); });
     expect((r as { revisionsSinceMs: number }).revisionsSinceMs).toBe(fullAt - BACKLOG_OPS_CATCHUP_MARGIN_MS);
+    // The catch-up's created_at, from the API, for the tool's deadline and controls floor.
+    expect((r as { catchupCreatedMs: number }).catchupCreatedMs).toBe(catchupAt);
     const cases: Array<[(f: Fixture) => void, string]> = [
       // The catch-up: under 3 h (the drain after the marker must bind it too), a catch-up by its run-name.
       [(f) => { f.bound[BACKFILL].created_at = hoursAgo(3.1); }, "backlog_ops_gate_backfill_run"],
