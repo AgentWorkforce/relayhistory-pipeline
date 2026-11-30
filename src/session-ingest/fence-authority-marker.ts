@@ -28,7 +28,8 @@
  *       section, upload-fence-backfill.ts `add`) must be judged STALE by ledger-s3's own claim rule (`judge`): a stored
  *       entry in its 4096-layout shard (`keysFor(tenant).revisions(origin, record)`, the doc's origin and shard checked
  *       as the ledger's writer and reader do), not forgotten by the CURRENT fence (`entryForgotten`), at an equal or
- *       higher revision. Deleted sessions (`liveRecords`) are not expected. Only those shard objects are read: owner
+ *       higher revision. Only COMMITTED deletions (`isDeleted`) are not expected; any unresolved control in a population
+ *       user's fence (a pending selection or reset, a reset begun but not completed) refuses `marker_controls_pending`. Only those shard objects are read: owner
  *       stubs and every other key never count. Missing, short, stale or forgotten: `revision_layout_incomplete`. Any row
  *       the backfill would call invalid: `revision_population_invalid`. A genuine zero passes with no shard read.
  *       Cross-check with the receipts: the distinct population may not exceed what the FULL and the catch-up merged
@@ -65,8 +66,8 @@
  * Counts and closed codes only in the summary: no org id, key or bucket (the receipt is echoed to a public log).
  */
 import { isObjectStoreError, objectKey, type ObjectStore } from "../shared/vendor.ts";
-import { checkIndexEntryInput, fenceAuthorityStopKey, judge, liveRecords, orgFenceAuthorityKey, recordGeneration, revisionShard, s3LedgerObjects,
-  validOrgFenceAuthority, type IndexDoc, type OrgFenceAuthorityDoc } from "./ledger-s3.ts";
+import { checkIndexEntryInput, fenceAuthorityStopKey, hasPendingReset, isDeleted, judge, orgFenceAuthorityKey, recordGeneration, revisionShard,
+  s3LedgerObjects, validOrgFenceAuthority, type FenceDoc, type IndexDoc, type OrgFenceAuthorityDoc } from "./ledger-s3.ts";
 import type { LedgerRecord } from "./ledger.ts";
 import { reshardRevisions, type ReshardSummary } from "./revision-reshard.ts";
 import { freshSweeperPass, type FreshSweeperPassRefusal, type RearmPassExpectation } from "./rearm-sweeper-receipt.ts";
@@ -79,7 +80,7 @@ export { MARKER_ATTESTATIONS, MARKER_ATTEST_CLAUSE, type MarkerAttestation };
 
 export const MARKER_ORG_CODES = [
   "fence_authority_stopped", "marker_sql_moved", "marker_sql_controls_moved", "marker_invalid_present", "marker_unreadable",
-  "rearm_sweeper_unproven", "revision_layout_unverified", "revision_layout_unreadable", "revision_layout_incomplete",
+  "rearm_sweeper_unproven", "marker_controls_pending", "revision_layout_unverified", "revision_layout_unreadable", "revision_layout_incomplete",
   "revision_population_mismatch", "revision_population_too_large", "revision_population_invalid",
   "marker_deadline_passed", "marker_write_failed", "marker_readback_mismatch", "marker_conflict",
 ] as const;
@@ -117,8 +118,10 @@ export interface MarkerSummary {
 export interface PopulationSummary {
   /** ingest_record_revisions and owned slot rows read for the org. */
   revision_rows: number; slot_rows: number;
-  /** Rows the backfill would not write either: invalid (its `add` checks), or a session the fence has deleted. */
+  /** Rows the backfill would not write either: invalid (its `add` checks), or a session the fence has COMMITTED deleted. */
   invalid_rows: number; deleted_rows: number;
+  /** Users of the population whose fence holds an unresolved control (markerFenceUnresolved): the org refuses. */
+  users_with_pending_controls: number;
   /** Distinct (user, origin, record) the shards must cover, and how many do, and do not. */
   expected: number; covered: number; missing: number;
   /** Users without a fence (their records cannot have been written), and 4096-layout shard objects read / found / of the
@@ -186,12 +189,28 @@ FROM sessions.ingest_lazy_native_slots WHERE org_id = ANY($1::text[]) AND curren
 const id = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v !== "__proto__";
 
 /**
+ * An unresolved control in a user's fence, by ledger-s3's own fence fields and functions: a pending ordered control in
+ * `fence.pending` (a selection, i.e. a provisional disable, or a reset: `hasPendingReset`), or a reset BEGUN but not
+ * COMPLETED (`resetsCompleted < resets`, or a `resetRequests` entry still `null`, the running state applyFenceChange
+ * itself tests). A pending control can clear without ever committing, so it must never change the expected population,
+ * and while one is open the population is not final: the marker refuses the org (`marker_controls_pending`) and the
+ * operator reruns once the controls resolved.
+ */
+export function markerFenceUnresolved(fence: FenceDoc): boolean {
+  // hasPendingReset is the pending-reset case of `pending`; any other entry is a pending selection (a provisional disable).
+  return hasPendingReset(fence) || Object.keys(fence.pending ?? {}).length > 0 ||
+    fence.resetsCompleted < fence.resets || Object.values(fence.resetRequests).some((r) => r === null);
+}
+
+/**
  * Does every revision record the backfill writes for `org` sit in its 4096-layout shard, usable as the SERVING path
  * reads it? `rows` are the org's ingest_record_revisions rows and owned slot rows (MARKER_*_ROWS_SQL). Per row, the
  * backfill's own `add` checks (an invalid row is counted: the run then refuses revision_population_invalid, as the
  * backfill would leave its section incomplete). Per (user, origin), ledger-s3's functions decide, never a rule of ours:
  *   - the fence: `readFence` (absent: every record of that user missing, as the backfill skips it: skipped_no_fence);
- *   - deleted sessions: `liveRecords` (admissionDeletedPairs, what a claim deletes), so they are not expected;
+ *   - unresolved controls: markerFenceUnresolved (counted; the org then refuses marker_controls_pending);
+ *   - deleted sessions: ONLY committed tombstones (`isDeleted`, `fence.deleted`: the backfill's own rule) are not
+ *     expected. A pending or provisional disable never removes a record (it can clear without committing);
  *   - entry validity: `checkIndexEntryInput` with `recordGeneration`, as the backfill builds the entry;
  *   - the shard: `keysFor(tenant).revisions(origin, record)`, read with `readIndex` (validIndex), and its identity checked
  *     as the writer (mergeIndexBatches) and the reader (readShards) do: `doc.originId` is the origin and `doc.shard` is
@@ -205,7 +224,7 @@ export async function verifyRevisionPopulation(store: ObjectStore, keyRoot: stri
   concurrency = 8): Promise<PopulationSummary> {
   const io = s3LedgerObjects(store, keyRoot);
   const p: PopulationSummary = { revision_rows: rows.revisions.length, slot_rows: rows.slots.length, invalid_rows: 0, deleted_rows: 0, expected: 0, covered: 0,
-    missing: 0, users_without_fence: 0, shards_read: 0, shards_found: 0, shards_mismatched: 0 };
+    missing: 0, users_without_fence: 0, users_with_pending_controls: 0, shards_read: 0, shards_found: 0, shards_mismatched: 0 };
   type Row = { tenant: { orgId: string; workspaceId: string; userId: string }; origin: string; record: LedgerRecord; revisionId: string | null; digest: string | null };
   /** (workspace, user, origin) -> its rows. */
   const groups = new Map<string, Row[]>();
@@ -223,7 +242,7 @@ export async function verifyRevisionPopulation(store: ObjectStore, keyRoot: stri
       revisionId: r.revision_id as string | null, digest: r.digest as string | null });
     groups.set(k, g);
   }
-  const unfencedUsers = new Set<string>();
+  const unfencedUsers = new Set<string>(), pendingUsers = new Set<string>();
   for (const g of groups.values()) {
     const { tenant, origin } = g[0]!;
     let keys: ReturnType<typeof io.keysFor>;
@@ -236,11 +255,11 @@ export async function verifyRevisionPopulation(store: ObjectStore, keyRoot: stri
       continue;
     }
     const fence = read.fence;
-    // What a claim deletes (admissionDeletedPairs): those records are not expected, as the backfill skips them too.
-    const live = new Set(liveRecords({ originId: origin, records: g.map((x) => x.record) }, fence));
+    if (markerFenceUnresolved(fence)) pendingUsers.add(JSON.stringify([tenant.workspaceId, tenant.userId]));
     const judged: Row[] = [];
     for (const x of g) {
-      if (!live.has(x.record)) { p.deleted_rows++; continue; }
+      // Only a COMMITTED tombstone (the backfill's isDeleted) excludes a record; a pending disable never does.
+      if (x.record.sessionId !== null && isDeleted(fence, origin, x.record.source, x.record.sessionId)) { p.deleted_rows++; continue; }
       const [sessionKey, epoch, resets] = recordGeneration(fence, origin, x.record.source, x.record.sessionId);
       try {
         checkIndexEntryInput({ recordId: x.record.recordId, revision: x.record.revision, revisionId: x.revisionId, digest: x.digest, sessionKey, epoch, resets });
@@ -273,6 +292,7 @@ export async function verifyRevisionPopulation(store: ObjectStore, keyRoot: stri
     for (const ok of perRecord.values()) { p.expected++; if (ok) p.covered++; else p.missing++; }
   }
   p.users_without_fence = unfencedUsers.size;
+  p.users_with_pending_controls = pendingUsers.size;
   return p;
 }
 
@@ -353,6 +373,8 @@ async function oneOrg(o: MarkerRunOptions, org: string, now: () => number, summa
   try { pop = await verifyRevisionPopulation(o.store, o.keyRoot, org, rows, o.concurrency ?? 8); }
   catch { return { verdict: "refused", code: "revision_layout_unreadable" }; }
   summary.population = pop;
+  // An unresolved control anywhere in the population's fences: the population is not final yet. Wait and rerun.
+  if (pop.users_with_pending_controls !== 0) return { verdict: "refused", code: "marker_controls_pending" };
   // The backfill leaves its revisions section incomplete on any invalid row (upload-fence-backfill.ts: revisions complete
   // only with skipped_no_fence + invalid + failed = 0), and the bound FULL and catch-up are complete with SQL unchanged
   // since: a row the backfill would call invalid now means SQL moved or the rules disagree. Either way, refuse.
@@ -408,8 +430,8 @@ export async function runFenceAuthorityMarker(o: MarkerRunOptions): Promise<Mark
     stop: "absent", sql: "not_run", attested,
     rearm_refusals: Object.fromEntries(REARM_REASONS.map((r) => [r, 0])) as Record<RearmReason, number>,
     reshard: { listed: 0, legacy_shards: 0, entries: 0, verified: 0, missing: 0, invalid: 0, failed: 0 },
-    population: { revision_rows: 0, slot_rows: 0, invalid_rows: 0, deleted_rows: 0, expected: 0, covered: 0, missing: 0, users_without_fence: 0, shards_read: 0, shards_found: 0,
-      shards_mismatched: 0 },
+    population: { revision_rows: 0, slot_rows: 0, invalid_rows: 0, deleted_rows: 0, expected: 0, covered: 0, missing: 0, users_without_fence: 0,
+      users_with_pending_controls: 0, shards_read: 0, shards_found: 0, shards_mismatched: 0 },
   };
   const refuseAll = (code: MarkerOrgCode) => { summary.orgs_refused = o.orgs.length; summary.refused_codes[code] = o.orgs.length; return summary; };
   let stop: Read;
