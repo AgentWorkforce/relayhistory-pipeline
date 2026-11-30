@@ -46,6 +46,11 @@ export function parseObservationReports(value: unknown): ObservationRollupInput[
         if (observed > day.requests.measured || (observed === 0 && value !== null && BigInt(value) !== 0n) ||
           (value === null && observed > 0 && observed === day.requests.measured))
           throw new ObservationInputError("rollup_tokens_unmeasured");
+        // The producer's TTL counts include zero inferred from an observed
+        // zero aggregate. A numeric split is valid only when every measured
+        // request has that split; otherwise null must survive into the month.
+        if ((key === "cacheCreate5m" || key === "cacheCreate1h") && value !== null && observed !== day.requests.measured)
+          throw new ObservationInputError("rollup_cache_split_unknown");
         bucketCounts[key] += observed;
       }
       // Subtotals from different partial populations cannot be compared. When

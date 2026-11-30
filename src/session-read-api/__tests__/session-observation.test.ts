@@ -183,6 +183,22 @@ describe("monthly observation rollup", () => {
     });
     expect(result.months.find(m => m.source === "claude")).toMatchObject({ counterRequests: { input: 1, output: 1 } });
   });
+  test("unknown TTL totals stay null through external parsing and monthly rollup while reported zeros survive", () => {
+    const unknown = sessionObservation(id, fixture([{ token_json: '{"input_tokens":1,"output_tokens":2}' }]), monthly().window);
+    const totals = rollupObservations(parseObservationReports([unknown]));
+    expect(totals.months[0]!.tokens).toMatchObject({ cacheCreate5m: null, cacheCreate1h: null });
+    for (const field of ["cacheCreate5m", "cacheCreate1h"] as const) {
+      const forged = structuredClone(unknown); forged.days[0]!.tokens[field] = "0";
+      expect(() => rollupObservations(parseObservationReports([forged]))).toThrow("rollup_cache_split_unknown");
+    }
+    for (const raw of ['{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":0}',
+      '{"input_tokens":1,"output_tokens":2,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0}}']) {
+      const zero = sessionObservation(id, fixture([{ token_json: raw }]), monthly().window);
+      const result = rollupObservations(parseObservationReports([zero]));
+      expect(result.months[0]).toMatchObject({ tokens: { cacheCreate5m: "0", cacheCreate1h: "0" },
+        counterRequests: { cacheCreate5m: 1, cacheCreate1h: 1 } });
+    }
+  });
   test("CLI consumes bounded JSON and returns counts without echoing invalid input", async () => {
     const script = new URL("../../../scripts/session-observation-report.ts", import.meta.url).pathname;
     const run = async (input: string) => {
