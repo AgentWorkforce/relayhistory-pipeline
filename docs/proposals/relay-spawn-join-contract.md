@@ -75,6 +75,9 @@ credentials. A task's text, if wanted later, comes only through the scrubbed tra
   - At ingest acceptance, the current enrollment and destination are required. Old generations retire on revocation
     or remapping; key rotation is specified separately. The tenant is derived only from the current trusted mapping,
     never from the caller's tenant, a credential hash or a node name.
+  - The enrolled destination and the upload credential's destination must agree exactly. Revocation and remapping are
+    checked consistently at admission time. Deduplication stays stable across ordinary key rollover. Erase fences are
+    checked BEFORE any ack.
   - An absent, ambiguous or mismatched mapping fails closed. There is no default workspace, no mapping taken from the
     body, and no guessing from hostnames or ids.
   - Until that evidence source exists, fixtures use a synthetic trusted mapping, and live ingest stays unavailable.
