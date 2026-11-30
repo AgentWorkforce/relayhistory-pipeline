@@ -21,6 +21,9 @@ function assertTicket(t:PublicationGcTicket,target:PublicationTarget){
 }
 export interface PublicationGcLedger{claim(limit:number,signal:AbortSignal):Promise<PublicationGcTicket[]>;finish(t:PublicationGcTicket,version:string,signal:AbortSignal):Promise<boolean>}
 export function publicationGcLedger(db:SemanticBoundedSql,target:PublicationTarget):PublicationGcLedger{
+ // The durable GC protocol has no physical Azure namespace in its claim/finish binding.
+ // Keep direct callers fail-closed as well as the portable process entrypoint.
+ if(target.provider==='azure')throw Object.assign(Error('publication_azure_gc_unqualified'),{code:'publication_azure_gc_unqualified'});
  if(!/^[a-f0-9]{64}$/.test(target.generation))no();
  const call=async(fn:string,p:unknown,signal:AbortSignal)=>{
   const r=await db.queryBounded<{result:any}>(`SELECT sessions.ingest_publication_gc_${fn}($1::jsonb) result`,[JSON.stringify(p)],{signal,deadline:Date.now()+15000});

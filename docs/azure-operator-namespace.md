@@ -158,6 +158,16 @@ pointer, manifest, notification or request.
   `SELECT(storage_namespace_sha256)` (062570). S3, GCS and fs installs keep the
   unchanged projection.
 
+Azure publication garbage collection remains unavailable under both Shared Key
+and SAS authentication. Its durable generation claims and completion records
+currently identify the container, region and root without the physical Azure
+account/namespace. The portable runtime refuses before loading secrets, opening
+a database pool, claiming tickets or creating Blob redaction markers; the GC
+ledger constructor also refuses an Azure target. A matching container/root in
+another account cannot complete collection while leaving the original bytes
+behind. Azure publishing and S3 publication GC are unchanged. Native Blob eraser
+unit tests alone do not qualify the durable publication GC protocol.
+
 Compatibility: a legacy NULL Azure pointer (written before 062550 or by a
 pre-S2c binary) is no longer served on an Azure Locker, and a stamped write over
 it is refused (062550), so that session stops updating too. There is no inferred
