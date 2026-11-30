@@ -17,6 +17,7 @@ mentions remain, and those are claims, not a join.
 | Producer coordination (Desktop) | layered-relay-app | owns the contract seam on the Desktop side and coordinates the core work; it does not implement the core |
 | Producer implementation: typed lifecycle facts in the Relay core's EXISTING workspace-scoped immutable completion and replay authority, plus their export | Relay core owner (placement pending: Skip's request) | extends that authority (no second ledger) with invocation and binding facts; exports secret-free events |
 | Consumer: ingest and join in the pipeline | layered-sessions-pipeline (lander); sessions-intel-lead (contract and acceptance) | stores rows; joins them to `session_directory_relationships` and the observation route |
+| Producer enrollment, issuer and origin-qualified mapping | layered-control (Control) | enrolls a distinct Core producer identity and its canonical `(serviceOrigin, relaycastWorkspaceId)` with exactly one server-owned destination tenant; issues the producer credential; owns mapping changes and revocation |
 | Usage: exact native usage per session | burn-cost-scope | prices retained native usage rows, never vendored analysis summaries |
 | Observation report | codex-infra-session-2 | reads the join; keeps `verifiedSuccess` separate |
 
@@ -65,7 +66,15 @@ credentials. A task's text, if wanted later, comes only through the scrubbed tra
   tenant. It does NOT prove the Relay `serviceOrigin`, a Relaycast workspace mapping, or core-observed provenance.
   Before storing or acknowledging a fact, ingest requires trusted SERVER-SIDE evidence tying the authorized core
   producer and the canonical `(serviceOrigin, relaycastWorkspaceId)` to that exact destination tenant.
-  - The authoritative mapping and the producer credential issuer are an IMPLEMENTATION DEPENDENCY (owner to be named).
+  - The authoritative mapping and the producer credential issuer are owned by layered-control (proposal against Control
+    69a21fde). Existing Control facts (relay-node credentials, the workspace-to-Relaycast binding in store.ts,
+    `rth:sync` upload credentials) do NOT establish this provenance; a new enrollment is required.
+  - Enrollment: a distinct Core producer identity, with a distinct audience and a capability that allows only Core
+    observation ingestion. It binds the producer, its enrollment generation, the source tuple and an expiry. Each
+    accepted event is bound to its canonical digest, or the request bytes are authenticated equivalently.
+  - At ingest acceptance, the current enrollment and destination are required. Old generations retire on revocation
+    or remapping; key rotation is specified separately. The tenant is derived only from the current trusted mapping,
+    never from the caller's tenant, a credential hash or a node name.
   - An absent, ambiguous or mismatched mapping fails closed. There is no default workspace, no mapping taken from the
     body, and no guessing from hostnames or ids.
   - Until that evidence source exists, fixtures use a synthetic trusted mapping, and live ingest stays unavailable.
@@ -169,6 +178,10 @@ invocation through the session key; never add a child's usage to its parent's.
       either tenant.
     - The same holds for a B source under the A credential.
     - A valid A replay then persists exactly once.
+23. **Producer enrollment (Control vectors):** an ordinary session uploader and a relay-node token are denied. The same
+    workspace across origins is isolated. A cross-producer or payload substitution is denied. A rotated, revoked or
+    stale enrollment is denied. An ambiguous or missing mapping is denied. A valid positive persists once, and a
+    duplicate is idempotent. A replay after erase is denied.
 
 Executable proof of these, on producer and consumer fixtures, is required before any claim that the source or the
 retention is complete. Pipeline review 253221282990518272 is the acceptance criteria list.
@@ -203,6 +216,9 @@ Any key outside this set is refused. `binding`, `parent` and their fields may be
 yet; a bound invocation never changes binding (see rebind refusal).
 
 ## Open decisions
+
+- Control open inputs: trusted Core bootstrap for hosted and self-host deployments; who has authority over canonical
+  origin and mapping changes; revocation consistency at admission; key rollover.
 
 - Which component of the core's completion and replay authority takes the typed lifecycle facts (core owner, after Skip's placement decision)?
 - Transport: PROPOSED push through the existing authenticated upload path (the same credential and tenant resolution as
