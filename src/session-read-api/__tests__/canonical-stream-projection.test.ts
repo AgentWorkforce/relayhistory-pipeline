@@ -5,7 +5,7 @@
  * Synthetic, secret-free fixtures in a temporary fs object store; no database.
  */
 import { afterEach, expect, test } from "bun:test";
-import type { ManifestV1 } from "../../../packages/object-store/src/index.ts";
+import { readAll, type ManifestV1 } from "../../../packages/object-store/src/index.ts";
 import { deliveryMachine } from "../../../packages/pipeline/src/lib/pipeline/relayhistory-projection.ts";
 import { legacyMachineId } from "../../shared/legacy-export-machine.ts";
 import { MAX_CHUNK_BYTES, readCanonicalScope, streamManifestRecords, type ScopeRead } from "../canonical-projection.ts";
@@ -582,6 +582,64 @@ test("a real deadline aborts and drains eight stalled object-body reads", async 
   });
   expect({ started, active, aborted }).toEqual({ started: 8, active: 0, aborted: 8 });
 });
+
+test.each(["stored_body_over_limit", "invalid_scrub_metadata"] as const)(
+  "a deadline bounds %s refusal cleanup and returns the read partial",
+  async (mode) => {
+    const f = await fixture(generate(31), 1200);
+    const a = await admitted(f);
+    let refused = false;
+    let cancelActive = 0;
+    let releaseCancel!: () => void;
+    const store: StreamDeps["store"] = {
+      ...f.streamDeps.store,
+      async getObject(key, range, signal) {
+        const real = await f.streamDeps.store.getObject(key, range, signal);
+        if (refused) return real;
+        refused = true;
+        const cancel = () => {
+          cancelActive = 1;
+          return new Promise<void>((resolve) => {
+            releaseCancel = () => { cancelActive = 0; resolve(); };
+          });
+        };
+        const body = mode === "stored_body_over_limit"
+          ? new ReadableStream<Uint8Array>({
+              start: async (controller) => {
+                controller.enqueue(await readAll(real.body));
+                controller.enqueue(new Uint8Array([0]));
+              },
+              cancel,
+            })
+          : new ReadableStream<Uint8Array>({ cancel });
+        if (mode === "invalid_scrub_metadata") await real.body.cancel();
+        return {
+          ...real,
+          meta: mode === "invalid_scrub_metadata"
+            ? { ...real.meta, metadata: { "scrub-ruleset": "foreign", "scrub-version": "8" } }
+            : real.meta,
+          body,
+        };
+      },
+    };
+    const streamed = await beforeWatchdog(streamCanonicalScope(SCOPE, a, {
+      ...f.streamDeps,
+      store,
+      fetchConcurrency: 1,
+      deadline: { at: Date.now() + 50 },
+      ...(mode === "invalid_scrub_metadata" ? { readerMaxRuleset: 8 } : {}),
+    }, UNLIMITED, VERSION, 0));
+    expect(streamed).toMatchObject({
+      complete: false, partial: true, reasons: ["scope_too_large", STREAM_DEADLINE],
+      events: null,
+    });
+    expect(cancelActive).toBe(1); // deadline returned; physical cancellation is explicitly still detached
+    releaseCancel();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(cancelActive).toBe(0);
+  },
+  30_000,
+);
 
 /** A decompressor that rewrites a marker once `after` chunks were read: the source changed between passes. */
 function changing(after: () => number) {

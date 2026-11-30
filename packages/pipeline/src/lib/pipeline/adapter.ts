@@ -185,7 +185,8 @@ export async function readCapped(
       if (next.done) break;
       size += next.value.byteLength;
       if (size > limit) {
-        await reader.cancel();
+        const cleanup = cancel(undefined);
+        await (deadline ? Promise.race([cleanup, deadline]) : cleanup);
         return null;
       }
       chunks.push(next.value);

@@ -1,6 +1,7 @@
 /** bounded-prefetch.ts: ordered, bounded-concurrency canonical chunk prefetch (READ_API_CANONICAL_FETCH_CONCURRENCY). */
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { objectKey, type ObjectStore } from "../../../packages/object-store/src/index.ts";
+import { readCapped } from "../../../packages/pipeline/src/lib/pipeline/adapter.ts";
 import { boundedPrefetch, readChunkBody } from "../bounded-prefetch.ts";
 
 const tick = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -237,6 +238,38 @@ test("early return drains normally, then a later deadline detaches a non-coopera
   resolveCancel();
   await tick(0);
   expect(bodyActive).toBe(0);
+  await settle();
+  expect(unhandled).toEqual([]);
+});
+
+test("the deadline bounds an over-limit refusal's non-cooperative cancel; fast cleanup keeps the null refusal", async () => {
+  const over = (cancel: () => void | Promise<void>) => new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new Uint8Array([1, 2])); },
+    cancel,
+  });
+  expect(await readCapped(over(() => {}), 1)).toBeNull();
+
+  let cancelActive = 0;
+  let releaseCancel!: () => void;
+  const deadline = new AbortController();
+  const reading = readCapped(over(() => {
+    cancelActive = 1;
+    return new Promise<void>((resolve) => {
+      releaseCancel = () => { cancelActive = 0; resolve(); };
+    });
+  }), 1, undefined, deadline.signal);
+  await tick(10);
+  expect(cancelActive).toBe(1);
+  deadline.abort(new Error("stream deadline"));
+  await expect(Promise.race([
+    reading,
+    tick(100).then(() => { throw new Error("deadline did not bound over-limit cleanup"); }),
+  ])).rejects.toThrow("stream deadline");
+  expect(cancelActive).toBe(1); // explicitly detached; the cancel hook has not lied about finishing
+
+  releaseCancel();
+  await tick(0);
+  expect(cancelActive).toBe(0);
   await settle();
   expect(unhandled).toEqual([]);
 });

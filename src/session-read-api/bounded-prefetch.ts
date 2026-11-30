@@ -134,7 +134,7 @@ export async function readChunkBody(
     });
   });
   try {
-    const bytes = await readCapped(await readerChunkBody(object, marker, maximum), limit, stop, escalate);
+    const bytes = await readCapped(await readerChunkBody(object, marker, maximum, escalate), limit, stop, escalate);
     escalate?.throwIfAborted();
     stop.throwIfAborted();
     return bytes;
