@@ -743,16 +743,32 @@ const LIVE_WAKEUP = `EXISTS (SELECT 1 FROM sessions.session_directory AS d
           WHERE d.org_id = w.org_id AND d.workspace_id = w.workspace_id AND d.harness = w.harness
             AND d.deleted_at IS NULL AND physical.session_id = w.session_id)`;
 
+/** An empty metadata-only revision is not a first summary of newly available input. */
+const changedEmptyFirstInput = (revisions: string) => `b.status = 'empty' AND b.title IS NULL AND b.generated_at IS NULL
+            AND b.source_revisions IS DISTINCT FROM ${revisions}`;
+
+/** Only the fresh worker may skip a non-model empty attempt's throttle on changed input. */
+export async function changedEmptyFirstBrief(db: SqlExecutor, key: SessionDirectoryKey, revisions: Record<string, number>): Promise<boolean> {
+  const { rows } = await db.query<{ changed: boolean }>(
+    `SELECT EXISTS (SELECT 1 FROM sessions.session_briefs AS b WHERE ${KEY}
+       AND ${changedEmptyFirstInput("$5::jsonb")}) AS changed`,
+    [...keyParams(key), JSON.stringify(revisions)],
+  );
+  return rows[0]?.changed === true;
+}
+
 /**
- * Only a never-attempted first brief gets reserved capacity (and may bypass producer
- * idle debounce). Retries, throttles and parked refusals keep their ordinary due time.
+ * Only an unattempted wakeup of first-summary input gets reserved capacity (and may
+ * bypass producer idle debounce). A changed empty metadata-only outcome is uncovered;
+ * same-revision empty outcomes, retries and parked refusals keep their due policy.
  * Historical creation time keeps newly uploaded old sessions out of the fresh lane.
  * The same live physical mapping as the sweep prevents alias/deleted-row shortcuts.
  */
 const FRESH_FIRST_WAKEUP = `w.attempts = 0 AND w.last_error IS NULL
         AND NOT EXISTS (SELECT 1 FROM sessions.session_briefs AS b
           WHERE b.org_id=w.org_id AND b.workspace_id=w.workspace_id
-            AND b.harness=w.harness AND b.session_id=w.session_id)
+            AND b.harness=w.harness AND b.session_id=w.session_id
+            AND NOT (${changedEmptyFirstInput(liveRevisions("w", "w.session_id"))}))
         AND EXISTS (SELECT 1 FROM sessions.session_directory AS d
           ${PHYSICAL_SESSION}
           WHERE d.org_id=w.org_id AND d.workspace_id=w.workspace_id AND d.harness=w.harness
@@ -770,7 +786,8 @@ export async function sweepFreshUnbriefed(db: SqlExecutor, windowSeconds: number
           AND d.created_at >= now() - make_interval(secs => $1::integer) AND d.created_at <= now()
           AND NOT EXISTS (SELECT 1 FROM sessions.session_briefs AS b
             WHERE b.org_id=d.org_id AND b.workspace_id=d.workspace_id
-              AND b.harness=d.harness AND b.session_id=physical.session_id)
+              AND b.harness=d.harness AND b.session_id=physical.session_id
+              AND NOT (${changedEmptyFirstInput(liveRevisions("d", "physical.session_id"))}))
           AND NOT EXISTS (SELECT 1 FROM sessions.session_brief_wakeups AS w
             WHERE w.org_id=d.org_id AND w.workspace_id=d.workspace_id
               AND w.harness=d.harness AND w.session_id=physical.session_id)

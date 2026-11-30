@@ -36,6 +36,7 @@ import {
   BriefRejected,
   admit,
   claimWakeups,
+  changedEmptyFirstBrief,
   finishWakeup,
   livePointers,
   pruneAttempts,
@@ -135,7 +136,13 @@ export async function briefSession(deps: BriefDeps, w: ClaimedWakeup): Promise<B
     return "gone";
   }
   const stored = await storedBrief(db, w);
-  if (stored && stored.attemptedAgoSeconds < config.throttleSeconds) {
+  const sourceRevisions = Object.fromEntries(pointers.map((p) => [p.machineId, p.revision]));
+  // Empty input spent no model admission. New evidence may receive its first summary
+  // immediately in the reserved lane; every model attempt still passes admit() below.
+  const changedEmptyFirst = deps.canonicalInput && config.firstSummaryLane === "fresh" &&
+    stored?.status === "empty" && stored.title === null && stored.generatedAt === null &&
+    await changedEmptyFirstBrief(db, w, sourceRevisions);
+  if (stored && stored.attemptedAgoSeconds < config.throttleSeconds && !changedEmptyFirst) {
     await rescheduleWakeup(
       db,
       w,
@@ -144,7 +151,6 @@ export async function briefSession(deps: BriefDeps, w: ClaimedWakeup): Promise<B
     );
     return "throttled";
   }
-  const sourceRevisions = Object.fromEntries(pointers.map((p) => [p.machineId, p.revision]));
   const regen = await activeRegen(deps);
   const window = { idleSeconds: config.idleSeconds, maxWaitSeconds: config.maxWaitSeconds };
   // After a committed outcome, cleanup is separate: a cleanup failure never rewrites the
