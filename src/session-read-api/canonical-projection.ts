@@ -122,8 +122,7 @@ export async function readManifestRecords(
  * Phase 2): `chunk` runs before a chunk's object is fetched, `decompressed` after
  * it is inflated. Either may throw to stop the read. Both run in manifest order at
  * the chunk's position in the read loop; with fetchConcurrency > 1 later chunk
- * bodies may already be prefetched when `chunk` runs (the streaming reconcile
- * reads sequentially, so for it `chunk` precedes the fetch).
+ * bodies may already be prefetched when `chunk` runs.
  */
 export interface ChunkReadObserver {
   chunk(entry: Readonly<{ bytes: number; stored_bytes: number; stored_raw_bytes?: number; records?: number }>): void;

@@ -19,9 +19,10 @@
  * revision, `received_at` and content digest, so the result is the one
  * `readCanonicalScope` would compute: the same rows, the same directory metadata
  * (rows tie-broken in the whole read's order: group, then (ts, event_id), then
- * fold position) and the same catalog. Memory is one chunk plus a few keys per
- * record. A read or fold error stops the stream as incomplete with that one
- * code, where the whole read may go on and list more codes; a source that
+ * fold position) and the same catalog. Memory is one consumed chunk, the bounded
+ * prefetched stored bodies, plus a few keys per record. A read or fold error stops
+ * the stream as incomplete with that one code, where the whole read may go on and
+ * list more codes; a source that
  * changes between passes stops it with `stream_source_changed`.
  *
  * Reads are metered across all passes (`StreamReadLimits`); past either budget
@@ -91,6 +92,8 @@ export interface StreamDeps {
   store: ObjectStore;
   prefixFor: (orgId: string) => string;
   decompress: (stored: Uint8Array, maxBytes: number) => Uint8Array;
+  /** Ordered, bounded chunk-body prefetch. Absent is the previous sequential reader. */
+  fetchConcurrency?: number;
   /**
    * Run between records at most every `everyMs` (by `now`, default Date.now): the caller's
    * transaction stays busy while passes 1 to 3 read without querying it, so an
@@ -426,7 +429,7 @@ export async function streamCanonicalScope(
         deps.decompress,
         Number.POSITIVE_INFINITY,
         deps.readerMaxRuleset,
-        1, // fetchConcurrency: sequential, so the meter's chunk check runs before each fetch
+        deps.fetchConcurrency ?? 1,
         meter,
       )) {
         meter.record();

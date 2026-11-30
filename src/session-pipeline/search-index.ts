@@ -173,6 +173,8 @@ export interface SearchIndexDeps {
    * streaming reader.
    */
   stream?: StreamReadLimits;
+  /** Ordered chunk-body prefetch for streamed passes; absent is the previous sequential reader. */
+  streamFetchConcurrency?: number;
   /**
    * Only with `stream` (the hosted Lambda sets it per invocation from its remaining time less
    * SEARCH_INDEX_STREAM_DEADLINE_MARGIN_MS): checked between chunks, between index scan pages,
@@ -1003,6 +1005,7 @@ async function stagedSearchScopeRun(
           ...(deps.originLabels ? { originLabels: true as const } : {}),
           // The same deadline as the in-transaction stream (between chunks of every pass, the facts pass included).
           ...(deps.streamDeadline ? { deadline: deps.streamDeadline } : {}),
+          ...(deps.streamFetchConcurrency ? { fetchConcurrency: deps.streamFetchConcurrency } : {}),
           perPass: { keyedRecordsCap: staged.keyedRecordsCap },
         },
         budget, h.version, h.fromMs,
@@ -1414,6 +1417,7 @@ async function streamedReconcile(
     {
       readerMaxRuleset: deps.readerMaxRuleset, store: deps.store, prefixFor: deps.prefixFor.bind(deps), decompress: deps.decompress ?? defaultDecompress,
       ...(deps.streamDeadline ? { deadline: deps.streamDeadline } : {}), // between chunks of every pass
+      ...(deps.streamFetchConcurrency ? { fetchConcurrency: deps.streamFetchConcurrency } : {}),
       keepalive: { everyMs: 0, ping: () => keepalive() }, // throttled here, shared with the scan and deletes
       // The same labels as the whole read (readCanonicalScope gets them through `deps`).
       ...(deps.originLabels ? { originLabels: true as const } : {}),
@@ -1628,8 +1632,14 @@ export const SEARCH_INDEX_STREAM_CH_DEFAULTS: Readonly<StreamReadLimits> = Objec
   maxReadEvents: 1_000_000,
 });
 /**
- * The hosted Lambda's cap: the self-host STREAM_READ_CEILING bytes (streamed a chunk at a time,
- * never held), but 1,000,000 events. On the ClickHouse binding the keyset scan holds up to
+ * Hosted streamed passes prefetch this many bounded chunk bodies, still consuming them in manifest order.
+ * Each stored body is capped at 16 MiB, so the prefetch window holds at most 128 MiB.
+ */
+export const SEARCH_INDEX_STREAM_FETCH_CONCURRENCY = 8;
+/**
+ * The hosted Lambda's cap: the self-host STREAM_READ_CEILING bytes (records are consumed a chunk at a
+ * time; the bounded prefetch above may hold eight capped stored bodies), but 1,000,000 events. On the
+ * ClickHouse binding the keyset scan holds up to
  * maxReadEvents index identities, each with its hashed key and the reader's wanted entry:
  * about 0.8 KB per identity, measured on Node 24 (V8). That is ~0.75 GiB at 1,000,000 against the
  * ~1.65 GiB default V8 heap of the 3008 MiB function (stacks/aws/session-pipeline.ts

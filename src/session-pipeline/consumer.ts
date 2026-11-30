@@ -60,6 +60,52 @@ export interface ConsumerDeps {
 
 const scopeId = (s: SessionScope) => JSON.stringify([s.orgId, s.workspaceId, s.harness, s.sessionId]);
 
+/** A manifest the pointer stage physically read while handling this batch. */
+export interface PointerRead {
+  key: string;
+  etag?: string;
+  unchanged: boolean;
+}
+
+const unquoteEtag = (value: string | null | undefined) => value?.replace(/^"|"$/g, "");
+
+/**
+ * Physical-currency proof for the early no-op. The pointer revision fence alone cannot distinguish a
+ * redelivery from a same-key/same-revision object replacement, so every live row of the canonical scope
+ * must name an unchanged object this batch just read at exactly the ETag stored by the pointer index.
+ */
+export async function pointerReadsAreCurrent(
+  db: PointerDeps["db"], scope: SessionScope, reads: readonly PointerRead[],
+): Promise<boolean> {
+  if (reads.length === 0 || reads.some((read) => !read.unchanged || !read.etag)) return false;
+  const byKey = new Map<string, string>();
+  for (const read of reads) {
+    const etag = unquoteEtag(read.etag)!;
+    const prior = byKey.get(read.key);
+    if (prior !== undefined && prior !== etag) return false;
+    byKey.set(read.key, etag);
+  }
+  const { rows } = await db.query<{ manifest_key: string; manifest_etag: string | null }>(
+    `WITH target AS (
+       SELECT min(coalesce(canonical_session_id,session_id)) AS canonical_id
+         FROM sessions.session_index
+        WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND deleted_at IS NULL
+       HAVING count(DISTINCT coalesce(canonical_session_id,session_id))=1
+     )
+     SELECT p.manifest_key,p.manifest_etag
+       FROM sessions.session_index p,target t
+      WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3
+        AND coalesce(p.canonical_session_id,p.session_id)=t.canonical_id AND p.deleted_at IS NULL
+      ORDER BY p.session_id,p.machine_id`,
+    [scope.orgId, scope.workspaceId, scope.harness, scope.sessionId],
+  );
+  if (rows.length === 0 || rows.length !== byKey.size) return false;
+  return rows.every((row) => {
+    const etag = byKey.get(row.manifest_key);
+    return etag !== undefined && unquoteEtag(row.manifest_etag) === etag;
+  });
+}
+
 export async function processBatch(records: readonly QueueRecord[], deps: ConsumerDeps): Promise<BatchResponse> {
   const failed = new Set<string>();
   const byKey = new Map<string, { event: LandedEvent; messageIds: string[] }>();
@@ -84,7 +130,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
     }
   }
 
-  const scopes = new Map<string, { scope: SessionScope; messageIds: string[]; manifestKey: string }>();
+  const scopes = new Map<string, { scope: SessionScope; messageIds: string[]; manifestKey: string; pointerReads: PointerRead[] }>();
   for (const { event, messageIds } of byKey.values()) {
     const started = Date.now();
     if (deps.bufferedFeed && isBufferedStageKey(event.key)) {
@@ -136,8 +182,17 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
       });
       const id = scopeId(outcome.scope);
       const held = scopes.get(id);
-      if (held) held.messageIds.push(...messageIds);
-      else scopes.set(id, { scope: outcome.scope, messageIds: [...messageIds], manifestKey: outcome.manifestKey });
+      const pointerRead: PointerRead = {
+        key: outcome.manifestKey,
+        ...(outcome.liveEtag ? { etag: outcome.liveEtag } : {}),
+        unchanged: outcome.status === "unchanged",
+      };
+      if (held) {
+        held.messageIds.push(...messageIds);
+        held.pointerReads.push(pointerRead);
+      } else scopes.set(id, {
+        scope: outcome.scope, messageIds: [...messageIds], manifestKey: outcome.manifestKey, pointerReads: [pointerRead],
+      });
     } catch (error) {
       log.error("pointer index failed", { stage: "session-indexed", ...errorFields(error), duration_ms: Date.now() - started });
       for (const id of messageIds) failed.add(id);
@@ -174,7 +229,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
     }catch(error){log.warn("large scope job state unavailable",{stage:"large-read",...ids,...errorFields(error)})}
   }
   if (deps.search) {
-    for (const { scope, messageIds, manifestKey } of scopes.values()) {
+    for (const { scope, messageIds, manifestKey, pointerReads } of scopes.values()) {
       if (delegated.has(scopeId(scope)) || messageIds.every((id) => failed.has(id))) continue;
       const started = Date.now();
       const phase = searchIndexPhaseMetrics();
@@ -186,7 +241,21 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
         write_batches: phase.writeBatches,
       });
       try {
-        const result = await indexSearchScope(scope, { ...deps.search, metrics: phase });
+        // An all-unchanged queue event is the common no-op case. Prove that every canonical sibling is
+        // physically the object the pointer stage just read, then let alreadyCurrent answer from SQL before
+        // any manifest/chunk/index read. Any missing proof (including a query error) runs the full pass.
+        // The Postgres output-facts store has a separate readiness state and deliberately rejects
+        // skipCurrent; its event path keeps the full pass. Hosted ClickHouse facts are checked by alreadyCurrent.
+        const noopCandidate = !deps.search.outputFactsStore && pointerReads.every((read) => read.unchanged);
+        const physicallyCurrent = noopCandidate
+          ? await pointerReadsAreCurrent(deps.pointer.db, scope, pointerReads).catch(() => false)
+          : false;
+        const search = physicallyCurrent
+          ? { ...deps.search, skipCurrent: true as const }
+          : deps.search.skipCurrent
+            ? { ...deps.search, skipCurrent: false as const }
+            : deps.search;
+        const result = await indexSearchScope(scope, { ...search, metrics: phase });
         if (result.busy) {
           // The running pass may have read S3 before this event's write: run again later.
           if (!deps.requeue) throw new Error("scope busy and no requeue");

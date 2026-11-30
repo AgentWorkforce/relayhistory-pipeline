@@ -106,8 +106,9 @@ export interface SessionPipelineInputs {
    * Lambda's default applies. Streamed output facts (D2) and the large worker (D3) are not in this cut.
    * Memory: the keyset scan holds up to maxReadEvents index identities, about 0.8 KB each with their keys
    * (measured on Node 24), so the 1000000 cap is ~0.75 GiB of the ~1.65 GiB default V8 heap at memorySize 3008;
-   * the cap is SEARCH_INDEX_STREAM_CH_CEILING and must move with memorySize. One streamed scope per invocation;
-   * the margin must cover the batch's other scopes (whole reads) and replay.
+   * ordered chunk prefetch adds at most 8 * 16 MiB stored bodies. The event cap and prefetch window must move
+   * with memorySize. One streamed scope per invocation; the margin must cover the batch's other scopes (whole
+   * reads) and replay.
    */
   streamReconcile?: {
     enabled: boolean;

@@ -49,7 +49,14 @@ export interface SessionScope {
 
 export type PointerOutcome =
   | { status: "ignored"; reason: string }
-  | { status: "indexed" | "unchanged" | "deleted" | "moved"; scope: SessionScope; manifestKey: string; revision?: number };
+  | {
+      status: "indexed" | "unchanged" | "deleted" | "moved";
+      scope: SessionScope;
+      manifestKey: string;
+      revision?: number;
+      /** ETag of the manifest this pointer pass actually read, never the event's ETag. */
+      liveEtag?: string;
+    };
 
 /**
  * The per-session lock keys. The pointer stage and the search stage each
@@ -354,12 +361,17 @@ async function indexLocked(landed: ObjectLanded, orgId: string, scope: SessionSc
       if (moved.reason === "publication_retired") return { status: "ignored", reason: "managed_publication_hint" };
       throw new PipelineError("pointer_move_skipped", `the session's move was not applied (${moved.reason}); retry`, true);
     }
-    return { status: "moved", scope, manifestKey: landed.key, ...(revision !== undefined ? { revision } : {}) };
+    return {
+      status: "moved", scope, manifestKey: landed.key,
+      ...(revision !== undefined ? { revision } : {}),
+      ...(read.etag ? { liveEtag: read.etag } : {}),
+    };
   }
   return {
     status: result && result.status === "skipped" ? "unchanged" : "indexed",
     scope,
     manifestKey: landed.key,
     ...(revision !== undefined ? { revision } : {}),
+    ...(read.etag ? { liveEtag: read.etag } : {}),
   };
 }

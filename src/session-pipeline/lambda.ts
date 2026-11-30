@@ -85,7 +85,13 @@ import { awsJsonCall, invokeAsync, lambdaCredentials } from "./aws-json.ts";
 import { createClickHouseClient } from "./vendor/search-index/clickhouse.ts";
 import { processBatch, type BatchResponse, type ConsumerDeps, type QueueRecord } from "./consumer.ts";
 import { droppedFanout, scopeLockKey, type ScopeLock } from "./pointer.ts";
-import { searchIndexLimits, searchIndexStreamChFromEnv, type SearchIndexDeps, type SearchIndexStreamCh } from "./search-index.ts";
+import {
+  SEARCH_INDEX_STREAM_FETCH_CONCURRENCY,
+  searchIndexLimits,
+  searchIndexStreamChFromEnv,
+  type SearchIndexDeps,
+  type SearchIndexStreamCh,
+} from "./search-index.ts";
 import { claimSearchJobs, claimSearchProbe, runSearchJob, searchJobLogFields, searchSettlementFor, settleSearchJob, SEARCH_JOBS_DEFAULT_CLAIM, type ClaimedSearchJob, type SearchSql } from "./search-jobs.ts";
 import { BufferedFeedError, bufferedFeedConfig, bufferedFeedGateRefusal, bufferedFeedVersionRefusal, clickhouseTieLedger, runBufferedFeed, sqlBufferedFeedSource, type BufferedFeedConfig } from "./buffered-search-feed.ts";
 import { bufferedErasureConfig, runBufferedErasureDelete, type BufferedErasureConfig, type BufferedErasureDeps } from "./buffered-erasure-delete.ts";
@@ -580,7 +586,10 @@ export function runtimeFromSecret(env: LambdaEnv, secretText: string, schemaGene
       ...(env.skipCurrentEnabled ? { skipCurrent: true as const } : {}),
       ...(env.searchPreReadEnabled ? { preRead: true as const } : {}),
       // Default off (SEARCH_INDEX_STREAMING_CH=1, ClickHouse only); the deadline is set per invocation.
-      ...(env.searchStreamCh && !binding ? { stream: { maxReadBytes: env.searchStreamCh.maxReadBytes, maxReadEvents: env.searchStreamCh.maxReadEvents } } : {}),
+      ...(env.searchStreamCh && !binding ? {
+        stream: { maxReadBytes: env.searchStreamCh.maxReadBytes, maxReadEvents: env.searchStreamCh.maxReadEvents },
+        streamFetchConcurrency: SEARCH_INDEX_STREAM_FETCH_CONCURRENCY,
+      } : {}),
     };
   }
   let bufferedErasure: BufferedErasureDeps | undefined;

@@ -112,6 +112,38 @@ test("streaming on: a too-large scope gets the whole read's rows, directory even
   expect(again.stream).toMatchObject({ passes: 3 });
 }, 60_000);
 
+test("streaming on: large scopes prefetch bounded chunk bodies and preserve the sequential projection", async () => {
+  const x = await scope(generate(31));
+  let active = 0;
+  let peak = 0;
+  const store: SearchIndexDeps["store"] = {
+    ...x.store,
+    async getObject(key) {
+      active += 1;
+      peak = Math.max(peak, active);
+      try {
+        // Hold every request briefly so the bounded-prefetch window is observable.
+        await new Promise((resolve) => setTimeout(resolve, 3));
+        return await x.store.getObject(key);
+      } finally {
+        active -= 1;
+      }
+    },
+  };
+  const sequential = await backend(x, { limits: TINY, stream: UNLIMITED });
+  const prefetched = await backend(x, {
+    limits: TINY, stream: UNLIMITED, streamFetchConcurrency: 8, store,
+  });
+
+  expect(await indexSearchScope(SCOPE, sequential.deps)).toMatchObject({ complete: true, stream: { passes: 4 } });
+  expect(await indexSearchScope(SCOPE, prefetched.deps)).toMatchObject({ complete: true, stream: { passes: 4 } });
+  expect(peak).toBe(8);
+  expect(active).toBe(0);
+  expect(await prefetched.scan()).toEqual(await sequential.scan());
+  expect(prefetched.directory).toEqual(sequential.directory);
+  expect(prefetched.catalog).toEqual(sequential.catalog);
+}, 60_000);
+
 test("streaming on: MESSAGE_ORIGIN_LABELS_ENABLED labels a streamed row as the whole read does", async () => {
   const m = "machine:0";
   const at = (i: number) => T0 + i * 1000;

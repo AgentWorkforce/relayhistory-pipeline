@@ -106,6 +106,7 @@ describe("SEARCH_INDEX_STREAMING_CH on the hosted Lambda (default off)", () => {
 
     const armed = pipelineEntry.runtimeFromSecret(pipelineEntry.lambdaEnv({ ...base, ...on, SEARCH_INDEX_STREAM_DEADLINE_MARGIN_MS: "45000" }), synthetic, "fixture-generation");
     expect(armed.deps.search!.stream).toEqual({ maxReadBytes: 1024 * MiB, maxReadEvents: 1_000_000 });
+    expect(armed.deps.search!.streamFetchConcurrency).toBe(8);
     expect("streamDeadline" in armed.deps.search!).toBe(false); // never on the shared deps
     const per = invocationDeps(armed, context, () => 1_000_000);
     expect(per.search!.streamDeadline).toEqual({ at: 1_000_000 + 900_000 - 45_000 });
