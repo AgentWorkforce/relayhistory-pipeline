@@ -145,12 +145,17 @@ async function briefSessionOnce(deps: BriefDeps, w: ClaimedWakeup): Promise<Brie
   const { db, config } = deps;
   let canonicalSessionId: string | undefined;
   // C6: the recordBrief transaction outcome, for the revisions this attempt validated (never re-read).
+  // An exception is rolled_back only when COMMIT was provably never sent; once it was sent the
+  // commit may have applied with only its acknowledgement lost, so the outcome is unknown. The
+  // original error is rethrown untouched either way.
   const publish = async (revisions: Record<string, number>, outcome: Parameters<typeof recordBrief>[3], coverage?: BriefCoverageWrite) => {
+    const commitSent = deps.measure ? { sent: false } : undefined;
     let written: { written: boolean };
     try {
-      written = await recordBrief(db, w, revisions, outcome, coverage ? { canonicalSessionId, coverage } : { canonicalSessionId });
+      written = await recordBrief(db, w, revisions, outcome, {
+        canonicalSessionId, ...(coverage ? { coverage } : {}), ...(commitSent ? { commitSent } : {}) });
     } catch (error) {
-      observe(deps.measure, (m) => m.write(w, revisions, outcome.status, "rolled_back"));
+      observe(deps.measure, (m) => m.write(w, revisions, outcome.status, commitSent?.sent === false ? "rolled_back" : "unknown"));
       throw error;
     }
     observe(deps.measure, (m) => m.write(w, revisions, outcome.status, written.written ? "committed" : "refused"));

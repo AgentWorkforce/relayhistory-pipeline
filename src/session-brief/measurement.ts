@@ -20,8 +20,9 @@
  *   - denial:  admit() refused: distinct per (demand, reason); duplicate wakeups for the same
  *              demand never add a denial.
  *   - write:   the recordBrief transaction outcome: committed, refused (stale: rolled back,
- *              nothing written) or rolled_back (threw). Only a COMMITTED ready/reused write
- *              is a generation milestone; attempt start and generatedAt never are.
+ *              nothing written), rolled_back (threw before COMMIT was sent) or unknown (threw
+ *              after COMMIT was sent: it may have applied). Only a COMMITTED ready/reused write
+ *              is a generation milestone; unknown, attempt start and generatedAt never are.
  *   - result:  the wakeup's BriefResult, once per claim.
  *
  * Creation-relative SLOs (clock T0 = genuine native session creation of the same incarnation):
@@ -64,8 +65,13 @@ export const WAKEUP_ORIGINS = ["live", "backfill", "unknown"] as const satisfies
 export type DenialReason = "capped" | "budget" | "global";
 export const DENIAL_REASONS = ["capped", "budget", "global"] as const satisfies readonly DenialReason[];
 
-export type WriteOutcome = "committed" | "refused" | "rolled_back";
-export const WRITE_OUTCOMES = ["committed", "refused", "rolled_back"] as const satisfies readonly WriteOutcome[];
+/**
+ * committed: COMMIT acknowledged. refused: recordBrief rolled back on purpose (stale) and said so.
+ * rolled_back: it threw before COMMIT was sent (nothing can have committed). unknown: it threw after
+ * COMMIT was sent, so the commit may have applied with only its acknowledgement lost.
+ */
+export type WriteOutcome = "committed" | "refused" | "rolled_back" | "unknown";
+export const WRITE_OUTCOMES = ["committed", "refused", "rolled_back", "unknown"] as const satisfies readonly WriteOutcome[];
 
 /** recordBrief's outcome statuses (store.ts BriefOutcome). */
 export type WriteStatus = "ready" | "reused" | "failed" | "rate_limited" | "ineligible" | "empty" | "quarantined";

@@ -128,6 +128,7 @@ describe("worker counts: duplicates never inflate demand, denials or attempts", 
     m.demand(A, R1);
     m.write(A, R1, "ready", "rolled_back");
     m.write(A, R1, "ready", "refused");
+    m.write(A, R1, "ready", "unknown"); // COMMIT sent, acknowledgement lost: maybe applied, never a milestone
     expect(m.snapshot().generation_milestones).toEqual({ generated: 0, reused: 0 });
     m.write(A, R1, "ready", "committed");
     m.write(A, R1, "ready", "committed");
@@ -137,7 +138,7 @@ describe("worker counts: duplicates never inflate demand, denials or attempts", 
     m.write(A, R2, "reused", "committed");
     const snap = m.snapshot();
     expect(snap.generation_milestones).toEqual({ generated: 1, reused: 1 });
-    expect(snap.writes).toEqual({ committed: 4, refused: 1, rolled_back: 1 });
+    expect(snap.writes).toEqual({ committed: 4, refused: 1, rolled_back: 1, unknown: 1 });
     expect(snap.model_attempts).toBe(0);
     expect(snap.denials).toEqual({ capped: 0, budget: 0, global: 0 });
     expect(snap.duplicates_suppressed.generation).toBe(1);

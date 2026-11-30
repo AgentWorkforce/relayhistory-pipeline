@@ -374,7 +374,17 @@ export async function recordBrief(
   key: SessionDirectoryKey,
   sourceRevisions: Record<string, number>,
   outcome: BriefOutcome,
-  options: { canonicalSessionId?: string; coverage?: BriefCoverageWrite } = {},
+  options: {
+    canonicalSessionId?: string;
+    coverage?: BriefCoverageWrite;
+    /**
+     * Observation only (C6 measurement.ts): set to true immediately before COMMIT is sent, so a
+     * caller can tell a failure that provably never committed (still false) from one whose commit
+     * state is unknown (true: the COMMIT may have applied and only its acknowledgement was lost).
+     * Never read here; it changes no statement, result or error.
+     */
+    commitSent?: { sent: boolean };
+  } = {},
 ): Promise<{ written: boolean }> {
   const revision = Math.max(0, ...Object.values(sourceRevisions));
   // Summaries regeneration (push A): only with a coverage flag on and the columns present does a
@@ -529,6 +539,7 @@ export async function recordBrief(
       await projectBriefTitle(client, key, null);
       await clearBriefDescription(client, key);
     }
+    if (options.commitSent) options.commitSent.sent = true;
     await client.query("COMMIT");
     return { written: true };
   } catch (error) {

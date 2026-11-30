@@ -3,7 +3,7 @@
  * briefSession and on the recordBrief outcome observe without changing any outcome, and
  * today's server inputs yield unknown origins and unknown creation-relative verdicts.
  */
-import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
+import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { PGlite } from "@electric-sql/pglite";
 import type { ManifestV1 } from "../../shared/vendor.ts";
 import { armWakeup } from "../store.ts";
@@ -35,7 +35,7 @@ async function setup() {
   const tick = (measure: SummaryMeasurementPort | undefined, overrides: Parameters<typeof testConfig>[0] = {}) =>
     briefTick({ reader: mapReader(manifests), store, transport: model, config: testConfig(overrides), ...(measure ? { measure } : {}) })(
       hoopDb(pg), new Date());
-  return { pg, manifests, model, upload, tick };
+  return { pg, store, manifests, model, upload, tick };
 }
 
 /** A port that records exactly what the worker passed (to prove which revision it used). */
@@ -69,7 +69,7 @@ test("generated: today's inputs (evidence_at, created_at, started_at all present
   expect(snap.eligible_demand).toBe(1);
   expect(snap.model_attempts).toBe(1);
   expect(snap.demand_admitted).toBe(1);
-  expect(snap.writes).toEqual({ committed: 1, refused: 0, rolled_back: 0 });
+  expect(snap.writes).toEqual({ committed: 1, refused: 0, rolled_back: 0, unknown: 0 });
   expect(snap.generation_milestones).toEqual({ generated: 1, reused: 0 });
   expect(snap.results.generated).toBe(1);
 });
@@ -147,7 +147,7 @@ test("a revision change after validation: the existing stale refusal is unchange
   const m = new SummaryMeasurement();
   for (const [name, args] of withM.calls) (m as unknown as Record<string, (...a: unknown[]) => void>)[name]!(...args);
   expect(m.snapshot().generation_milestones).toEqual({ generated: 0, reused: 0 });
-  expect(m.snapshot().writes).toEqual({ committed: 0, refused: 1, rolled_back: 0 });
+  expect(m.snapshot().writes).toEqual({ committed: 0, refused: 1, rolled_back: 0, unknown: 0 });
 });
 
 test("a throwing recorder never changes the worker's outcome", async () => {
@@ -200,4 +200,76 @@ test("canonical input: the snapshot validated at revision 1, then the pointer mo
   // No call carries the canonical generation or any snapshot content.
   expect(JSON.stringify(withM.calls)).not.toContain("a".repeat(64));
   expect(JSON.stringify(withM.calls)).not.toContain("queue retry race");
+});
+
+/**
+ * A HoopDb whose transaction client fails once: `when` picks the statement. With `apply`, the
+ * statement runs first and only its acknowledgement is lost (a COMMIT that applied).
+ */
+function failOnce(pg: PGlite, when: RegExp, error: Error, apply: boolean) {
+  const real = hoopDb(pg);
+  let armed = true;
+  const query = async (text: string, params?: unknown[]) => {
+    if (armed && when.test(text)) {
+      armed = false;
+      if (apply) await real.query(text, params as never);
+      throw error;
+    }
+    return real.query(text, params as never);
+  };
+  return { ...real, pool: { connect: async () => ({ query, release() {} }) } } as typeof real;
+}
+
+describe("the recordBrief outcome when it throws", () => {
+  const runWith = async (when: RegExp, apply: boolean, withMeasure: boolean) => {
+    const s = await setup();
+    await s.upload([user("fix the build")]);
+    await dueNow(s.pg);
+    const { PipelineError } = await import("../../shared/vendor.ts");
+    // A non-retryable coded error: today's worker records it as the final failure code, which
+    // proves the very error object reached the worker unchanged.
+    const original = new PipelineError("commit_ack_lost_test", "synthetic", false);
+    const probe = spy();
+    const counts = await briefTick({
+      reader: mapReader(s.manifests), store: s.store, transport: s.model, config: testConfig(),
+      ...(withMeasure ? { measure: probe.port } : {}),
+    })(failOnce(s.pg, when, original, apply), new Date());
+    const row = (await s.pg.query<{ status: string; error: string | null; title: string | null }>(
+      "SELECT status, error, title FROM sessions.session_briefs")).rows[0];
+    return { counts, row, calls: probe.calls };
+  };
+  const replay = (calls: Array<[string, unknown[]]>) => {
+    const m = new SummaryMeasurement();
+    for (const [name, args] of calls) (m as unknown as Record<string, (...a: unknown[]) => void>)[name]!(...args);
+    return m.snapshot();
+  };
+
+  test("commit applied, acknowledgement lost: unknown, not rolled_back, no milestone, original error preserved", async () => {
+    const without = await runWith(/^COMMIT$/, true, false);
+    const withM = await runWith(/^COMMIT$/, true, true);
+    // Today's behaviour, identical with the recorder: the same error code reaches the final failure.
+    expect(withM.counts).toEqual(without.counts);
+    expect(withM.counts).toEqual({ failed: 1 });
+    expect(withM.row).toEqual(without.row);
+    expect(withM.row).toMatchObject({ status: "failed", error: "commit_ack_lost_test" });
+    const writes = withM.calls.filter(([n]) => n === "write").map(([, a]) => [a[2], a[3]]);
+    expect(writes).toEqual([["ready", "unknown"], ["failed", "committed"]]);
+    const snap = replay(withM.calls);
+    expect(snap.writes).toEqual({ committed: 1, refused: 0, rolled_back: 0, unknown: 1 });
+    expect(snap.generation_milestones).toEqual({ generated: 0, reused: 0 });
+  });
+
+  test("a failure before COMMIT is sent is a proven rollback", async () => {
+    const before = /FROM sessions\.session_briefs WHERE[\s\S]*FOR UPDATE/;
+    const without = await runWith(before, false, false);
+    const withM = await runWith(before, false, true);
+    expect(withM.counts).toEqual(without.counts);
+    expect(withM.row).toEqual(without.row);
+    expect(withM.row).toMatchObject({ status: "failed", error: "commit_ack_lost_test" });
+    const writes = withM.calls.filter(([n]) => n === "write").map(([, a]) => [a[2], a[3]]);
+    expect(writes).toEqual([["ready", "rolled_back"], ["failed", "committed"]]);
+    const snap = replay(withM.calls);
+    expect(snap.writes).toEqual({ committed: 1, refused: 0, rolled_back: 1, unknown: 0 });
+    expect(snap.generation_milestones).toEqual({ generated: 0, reused: 0 });
+  });
 });
