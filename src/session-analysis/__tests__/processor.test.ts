@@ -332,6 +332,22 @@ describe("canonical evidence adapter", () => {
 });
 
 describe("processSessionAnalysis", () => {
+  test("retains all measured usage buckets in the analysis evidence adapter", async () => {
+    const rows = projectedRows([rec("session_event", {
+      role: "assistant", message_id: "usage-message", request_id: "usage-request", text: "Done",
+      ts_ms: Date.parse("2026-11-05T11:00:00Z"), model: "fixture-model",
+      token_json: JSON.stringify({ input_tokens: 10, output_tokens: 5, reasoning_output_tokens: 2,
+        cache_read_input_tokens: 3, cache_creation_input_tokens: 9,
+        cache_creation: { ephemeral_5m_input_tokens: 4, ephemeral_1h_input_tokens: 5 } }),
+    })]);
+    const source = await loadSessionSource(deps({}, rows), SCOPE);
+    expect(source.evidence.events[0]!.tokenUsage).toMatchObject({
+      input_tokens: 10, output_tokens: 5, reasoning_output_tokens: 2, cached_input_tokens: 3,
+      cache_creation_input_tokens: 9,
+      cache_creation: { ephemeral_5m_input_tokens: 4, ephemeral_1h_input_tokens: 5 },
+    });
+  });
+
   test("produces relayhistory's v1 job result over canonical evidence", async () => {
     const seen: ModelTransportRequest[] = [];
     const out = await processSessionAnalysis(job(), { evidence: deps(), transport: fakeTransport(seen) });

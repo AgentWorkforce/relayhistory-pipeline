@@ -407,6 +407,13 @@ function normalizedEvent(
           input_tokens: tokens(rawUsage.input),
           output_tokens: tokens(rawUsage.output),
           cached_input_tokens: tokens(rawUsage.cacheRead),
+          reasoning_output_tokens: tokens(rawUsage.reasoning),
+          cache_creation_input_tokens: tokens(rawUsage.cacheCreate),
+          // Preserve unknown TTLs as unknown; Burn needs the split when recorded.
+          cache_creation: {
+            ephemeral_5m_input_tokens: rawUsage.cacheCreate5m ?? null,
+            ephemeral_1h_input_tokens: rawUsage.cacheCreate1h ?? null,
+          },
           total_tokens: tokens(rawUsage.input) + tokens(rawUsage.output),
           // History defaults missing cost to zero, so a zero cannot establish
           // observed free usage. Omit it to preserve Skip's unknown-cost value.

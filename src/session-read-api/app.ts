@@ -100,6 +100,7 @@ import { AnalysisReadError, admitResponse, assembleAnalyses, type AdmitRpc, type
 import type { StoredAnalysisResult } from "../session-analysis/processor.ts";
 import { timingFromCanonical, type CanonicalRows } from "./session-timing-source.ts";
 import { TimingInputError } from "./timing.ts";
+import { ObservationInputError, observationWindow, sessionObservation } from "./session-observation.ts";
 import { EvidenceRequestError, readBabysitterEvidence, type EvidenceDeps } from "./babysitter-evidence.ts";
 import { SESSION_SOURCES_MAX, type SessionSources } from "./session-sources.ts";
 import { MAX_TURN_HARNESSES, TurnsInputError, mergeTurnRows, metadataResponse, turnRows, turnsResponse, type HarnessState } from "./session-turns-source.ts";
@@ -1342,7 +1343,7 @@ export function createReadApi(deps: ReadApiDeps) {
   }
 
   /** The P3 canary allowlist (READ_API_DIRECTORY_WORKSPACES), shared by the directory and timing routes. */
-  function requireCanary(identity: VerifiedIdentity, route: "directory" | "timing" | "turns" | "analysis" | "output" | "digest" | "coordination" | "catalog" | "login" | "summary" | "relayfacts"): void {
+  function requireCanary(identity: VerifiedIdentity, route: "directory" | "observation" | "timing" | "turns" | "analysis" | "output" | "digest" | "coordination" | "catalog" | "login" | "summary" | "relayfacts"): void {
     const allowed = deps.directoryWorkspaces;
     if (!allowed || (allowed !== "*" && !allowed.has(identity.workspaceId))) throw unsupported(`${route}_workspace_not_enabled`);
   }
@@ -1793,6 +1794,51 @@ export function createReadApi(deps: ReadApiDeps) {
    * A session whose every pointer is tombstoned is erased: the empty timing, as relayhistory
    * answers once erasure has purged its rows.
    */
+  app.get("/v1/sessions/:sessionId/observation", async (c) => {
+    try {
+      const identity = c.get("identity");
+      attestWorkspace(c, identity);
+      requireCanary(identity, "observation");
+      for (const name of Object.keys(c.req.queries()))
+        if (!["workspace", "source", "since", "until"].includes(name)) throw bad("unsupported observation parameter");
+      const source = single(c, "source");
+      if (!source || !HARNESS_NAME.test(source)) throw bad("source must be supplied exactly once");
+      let window;
+      try { window = observationWindow(single(c, "since"), single(c, "until")); }
+      catch { throw bad("observation window must use UTC instants with since before until"); }
+      const sessionId = c.req.param("sessionId");
+      if (!sessionId || sessionId.length > MAX_ID_CHARS) throw bad("session is not valid");
+      const canonical = deps.timing;
+      if (!canonical) throw unsupported("observation_not_configured");
+      const scope: CanonicalIdentity = { orgId: identity.orgId, workspaceId: identity.workspaceId, source, sessionId };
+      const state = await canonical.state(scope);
+      if (state.pointers === 0 || state.live === 0) throw new HttpError(404, "not_found", "Session not found");
+      const controller = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let snapshot: CanonicalRows;
+      try {
+        snapshot = await Promise.race([
+          canonical.source(scope, controller.signal),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              reject(new CanonicalReadError("deadline"));
+              controller.abort();
+            }, canonical.deadlineMs ?? 3000);
+          }),
+        ]);
+      } finally { clearTimeout(timer); }
+      const payload = sessionObservation(scope, snapshot, window);
+      // A tombstone committed during the object read wins before metrics leave.
+      const current = await canonical.state(scope);
+      if (current.pointers === 0 || current.live === 0) throw new HttpError(404, "not_found", "Session not found");
+      return c.json({ ...payload, correlationId: c.get("correlationId") });
+    } catch (error) {
+      if (error instanceof CanonicalReadError) return fail(c, unsupported(`observation_canonical_${error.reason}`, error.details));
+      if (error instanceof ObservationInputError) return fail(c, unsupported(`observation_${error.message}`));
+      return fail(c, error);
+    }
+  });
+
   app.get("/v1/sessions/:sessionId/timing", async (c) => {
     try {
       const identity = c.get("identity");

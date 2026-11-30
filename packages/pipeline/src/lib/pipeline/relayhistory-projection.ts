@@ -222,7 +222,7 @@ function exact(value: bigint): number | bigint {
  * key reported the event falls back to its delivery time. Any other number
  * outside 1..MAX_TIME_MS still ends the search with no time (the lower bound is 1 ms).
  */
-function activityMs(payload: Json): number | null {
+export function deliveryActivityMs(payload: Json): number | null {
   for (const key of [
     "updated_ms",
     "ts_ms",
@@ -294,7 +294,7 @@ function isObject(value: unknown): value is Json {
   );
 }
 
-interface Usage {
+export interface DeliveryUsage {
   input: bigint;
   output: bigint;
   reasoning: bigint;
@@ -309,7 +309,7 @@ interface Usage {
  * sessions.delivery_normalized_usage. Evidence that cannot be normalized and
  * no evidence both settle to no totals, so both are null here.
  */
-function normalizedUsage(source: string, blob: string | null): Usage | null {
+function normalizedUsage(source: string, blob: string | null): DeliveryUsage | null {
   if (blob === null || !["claude", "codex", "grok", "muse"].includes(source))
     return null;
   let token: unknown;
@@ -429,6 +429,61 @@ function normalizedUsage(source: string, blob: string | null): Usage | null {
     cacheCreate1h: write1h,
     costUsdMicros,
   };
+}
+
+/** Read-side accounting evidence. Projection zeroes alone cannot prove measured usage. */
+export function deliveryUsageEvidence(source: string, blob: string | null): {
+  status: "measured" | "missing" | "unsupported" | "invalid";
+  usage: DeliveryUsage | null;
+  counters?: Record<"input" | "output" | "reasoning" | "cacheRead" | "cacheCreate", boolean>;
+} {
+  // ai-hist providers/copilot/usage.rs: only per-message outputTokens is a
+  // request measurement. Shutdown input/cache totals are cumulative markers.
+  if (source === "copilot") {
+    if (blob === null) return { status: "missing", usage: null };
+    try {
+      const token = parseLossless(blob);
+      if (!isObject(token)) return { status: "invalid", usage: null };
+      const output = usageCounter(token.outputTokens);
+      if (output === null) return { status: "missing", usage: null };
+      return { status: "measured", usage: { input: 0n, output, reasoning: 0n, cacheRead: 0n, cacheCreate: 0n,
+        cacheCreate5m: null, cacheCreate1h: null, costUsdMicros: null },
+        counters: { input: false, output: true, reasoning: false, cacheRead: false, cacheCreate: false } };
+    } catch { return { status: "invalid", usage: null }; }
+  }
+  if (!["claude", "codex", "grok", "muse"].includes(source))
+    return { status: "unsupported", usage: null };
+  if (blob === null) return { status: "missing", usage: null };
+  // Grok context occupancy is not a billed-request measurement.
+  try {
+    const token = parseLossless(blob);
+    if (isObject(token) && source === "grok" && !Object.hasOwn(token, "usage"))
+      return { status: "missing", usage: null };
+  } catch {
+    return { status: "invalid", usage: null };
+  }
+  const usage = normalizedUsage(source, blob);
+  if (!usage) return { status: "invalid", usage: null };
+  if (usage.cacheCreate5m !== null && usage.cacheCreate1h !== null &&
+    usage.cacheCreate5m + usage.cacheCreate1h !== usage.cacheCreate)
+    return { status: "invalid", usage: null };
+  const token = parseLossless(blob) as Json;
+  const grok = source === "grok" && isObject(token.usage) ? token.usage : null;
+  const has = (object: Json, ...keys: string[]) => usageFirst(object, keys) !== undefined;
+  const counters = grok ? {
+    input: has(grok, "inputTokens", "input_tokens", "promptTokens"),
+    output: has(grok, "outputTokens", "output_tokens", "completionTokens"),
+    reasoning: has(grok, "reasoningTokens", "thoughtTokens", "thinkingTokens"),
+    cacheRead: has(grok, "cachedReadTokens", "cacheReadTokens", "cache_read_input_tokens"),
+    cacheCreate: has(grok, "cachedWriteTokens", "cacheWriteTokens", "cacheCreationTokens", "cache_creation_input_tokens"),
+  } : {
+    input: has(token, "input_tokens"), output: has(token, "output_tokens"),
+    reasoning: has(token, source === "muse" ? "reasoning_tokens" : "reasoning_output_tokens"),
+    cacheRead: has(token, ...(source === "claude" ? ["cache_read_input_tokens"] : source === "codex" ? ["cached_input_tokens"] : ["cache_read_tokens", "cached_tokens"])),
+    cacheCreate: has(token, source === "claude" ? "cache_creation_input_tokens" : source === "codex" ? "cache_write_input_tokens" : "cache_write_tokens") ||
+      (isObject(token.cache_creation) && has(token.cache_creation, "ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")),
+  };
+  return { status: "measured", usage, counters };
 }
 
 /** The machine a delivery origin's events live on. */
@@ -772,7 +827,7 @@ function activityEvent(
   const p = maybePayload!;
   const received = canonicalTimestamp(record.received_at);
   const machine = deliveryMachine(context.workspaceId, record.origin_id);
-  const ms = activityMs(p);
+  const ms = deliveryActivityMs(p);
   const tool =
     kind === "tool_call"
       ? toolCall(p, nullIfEmpty(text(p, "tool_use_id")), context.source)
@@ -839,7 +894,7 @@ interface RequestFacts {
   /** Ordinal (in `add` order) of the carrier: the smallest delivery_record_id, first on ties. */
   carrier: number;
   carrierRecordId: string;
-  usage: Usage | null | undefined;
+  usage: DeliveryUsage | null | undefined;
 }
 
 /**
@@ -907,7 +962,7 @@ export class ProjectionSettlement {
     if (
       (event.kind === "tool_call" || event.kind === "file_edit") &&
       toolUse !== null &&
-      activityMs(payload) === null
+      deliveryActivityMs(payload) === null
     )
       event.ts = this.#parents.get(toolUse) ?? event.ingested_at;
     const key = event.request_key as string | null;

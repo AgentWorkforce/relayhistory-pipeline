@@ -651,3 +651,74 @@ Both methods keep the app's gates: `attestWorkspace` (the `workspace` must be th
 5. Deploy with `analysis=on` (repeat it on every later dispatch). Canary through `READ_API_DIRECTORY_WORKSPACES`.
 
 Out of scope here: the analysis job processor and its evidence reads (canonical S3, not Neon), and the census-seal gate for S3-only sessions.
+
+
+## Session observation and monthly token reports
+
+`GET /v1/sessions/:sessionId/observation?workspace=<workspace>&source=<harness>`
+reads the retained canonical evidence through the same authenticated, tenant-bound
+reader as timing. `READ_API_DIRECTORY_WORKSPACES` must admit the workspace and
+the canonical object reader must be configured. No new credentials, migrations,
+model calls, data writes or outbound analytics are introduced. Erased sessions
+return 404, including when erasure commits during the read. Canonical bounds,
+digest verification and deadlines still apply; an incomplete read never returns
+a partial success.
+
+Optional `since` (inclusive) and `until` (exclusive) select native request time.
+Use UTC instants ending in `Z`, with at most millisecond precision. Daily groups
+retain model and provider identity. Backfilled uploads retain their original
+event dates. Block copies and mirrored origins with the same upstream request
+identity count once; conflicting copies are uncovered. Requests that cross the
+window boundary belong to the day of their earliest recorded event.
+
+`coverage.requests` distinguishes measured, missing, unsupported, invalid,
+conflicting and unidentified requests. `counterRequests` reports availability
+for each token bucket. Measured zero is valid; an absent counter is not proof
+of zero spend. Missing input/output makes `coverage.complete` false. Legacy
+assistant events without raw request evidence are counted separately and also
+make it false. `modelessRequests` identifies measured requests that cannot be
+assigned to a model. Copilot reports its measured per-message output tokens with input/cache coverage
+unknown; cumulative shutdown input totals are not distributed across requests.
+Coverage describes retained evidence, not all activity that
+a provider or an uninstalled collector may have omitted.
+
+Token counters and micro-USD costs are exact decimal strings. Ordinary input
+excludes cached reads. Reasoning is retained separately and can be a subset of
+output; do not add it to output again. Cache writes retain their five-minute and
+one-hour split when known. Unknown split values remain null. Costs are
+provider-reported only: `knownSubtotalUsdMicros` can be partial; `totalUsdMicros`
+is null unless every request has a reported cost and there are no unknown
+legacy events. A subscription charge or enterprise discount is not inferred.
+Burn's unpublished pricing API is not a runtime dependency; the report marks
+its pricing engine and snapshot unknown. Retained per-request raw evidence is
+the input for subsequent Burn pricing with a versioned tariff snapshot.
+
+Native delegation edges and recorded commit/reversion evidence are session-wide,
+not success attributed to the selected window. `verifiedSuccess` remains null.
+`relaySpawnJoin: unavailable` explicitly identifies the remaining cross-harness
+provenance gap; do not rank orchestrators from this report alone.
+
+For monthly reporting, collect responses for the intended session set with the
+same explicit time window, then pipe their JSON array to:
+
+```sh
+bun scripts/session-observation-report.ts < observation-responses.json
+```
+
+The credential-free CLI reads at most 64 MiB, refuses mixed tenants, mismatched
+windows, conflicting duplicate reports, malformed counters and inconsistent
+coverage, and emits monthly groups by harness/model/provider. Repeated identical
+reports count once. Its scope is `supplied_sessions`: enumerate the complete
+intended cohort separately before interpreting it as a customer-wide total.
+No input, transcript text or credentials are echoed on validation errors.
+
+Before beginning a customer observation period, compare native logs, local
+capture, acknowledged upload and these canonical reports for one Claude request,
+one Codex request, concurrent children, a cross-harness spawn and a failed or
+cancelled invocation. Include Copilot and custom harnesses when they are in the
+cohort: unsupported usage must appear as uncovered. Replay/reconnect must not
+increase totals. Records lacking native time refuse with
+`observation_native_time_missing` rather than being assigned to the upload month.
+Retain the installed Desktop, parser, services image and schema
+versions alongside the results, verify retention covers the intended window,
+and retain explicit acceptance/reversion evidence before making quality claims.
