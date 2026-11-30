@@ -61,10 +61,20 @@ test("a legacy NULL Azure pointer cannot be deleted by a configured stamped name
   await seed("azure", null); await skipped();
 });
 test("provider, container and moved-key mismatches remain untouched", async () => {
-  await seed(); await skipped({ ...pointer, provider: "s3", bucket: "fixture-container" });
   await seed("azure", namespace.storageNamespaceSha256, "other-container"); await skipped();
   await seed("s3", null); await skipped();
   await seed("azure", namespace.storageNamespaceSha256, "fixture-container", pointer.manifestKey.replace("2026/11/01", "2026/11/02")); await skipped();
+});
+test("an event cannot override the trusted reader even when the stored row agrees with the event", async () => {
+  for (const configured of ["azure", "s3"]) {
+    const eventProvider = configured === "azure" ? "s3" : "azure";
+    await seed(eventProvider, eventProvider === "azure" ? namespace.storageNamespaceSha256 : null);
+    const before = await state();
+    await expect(index(namespace, configured).upsertRawPointer({ ...pointer, provider: eventProvider }, ctx))
+      .rejects.toMatchObject({ code: "storage_namespace_invalid" });
+    expect(writes).toBe(0);
+    expect(await state()).toEqual(before);
+  }
 });
 test("a matching configured Azure namespace tombstones and propagates to the directory", async () => {
   await seed(); expect((await q("SELECT deleted_at FROM sessions.session_directory")).rows[0].deleted_at).toBeNull();
@@ -81,6 +91,11 @@ test("legacy S3 still deletes through the configured reader fallback or explicit
   }
   // Existing non-Azure callers may omit the optional container on both reader/message.
   await seed("s3", null); await index(namespace, "s3", "").upsertRawPointer(pointer, ctx);
+  expect((await q("SELECT deleted_at FROM sessions.session_index")).rows[0].deleted_at).not.toBeNull();
+  expect((await q("SELECT deleted_at FROM sessions.session_directory")).rows[0].deleted_at).not.toBeNull();
+  await seed("s3", null);
+  const legacy = hoopDbSessionIndex({ db: hoop, reader: {} as never, queue: {} as never, current: () => undefined, brief: null });
+  await legacy.upsertRawPointer({ ...pointer, provider: "s3" }, ctx);
   expect((await q("SELECT deleted_at FROM sessions.session_index")).rows[0].deleted_at).not.toBeNull();
   expect((await q("SELECT deleted_at FROM sessions.session_directory")).rows[0].deleted_at).not.toBeNull();
 });
