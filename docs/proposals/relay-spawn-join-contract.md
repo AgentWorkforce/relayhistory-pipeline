@@ -66,8 +66,9 @@ credentials. A task's text, if wanted later, comes only through the scrubbed tra
   tenant. It does NOT prove the Relay `serviceOrigin`, a Relaycast workspace mapping, or core-observed provenance.
   Before storing or acknowledging a fact, ingest requires trusted SERVER-SIDE evidence tying the authorized core
   producer and the canonical `(serviceOrigin, relaycastWorkspaceId)` to that exact destination tenant.
-  - The authoritative mapping and the producer credential issuer are owned by layered-control (proposal against Control
-    69a21fde). Existing Control facts (relay-node credentials, the workspace-to-Relaycast binding in store.ts,
+  - The authoritative mapping and the producer credential issuer are owned by layered-control. Its design is on
+    relay-control review/t257-core-producer-enrollment bfb5ba43, docs/proposals/core-observation-producer-enrollment.md
+    (based on Control 69a21fde; fixtures specified, not executed). Existing Control facts (relay-node credentials, the workspace-to-Relaycast binding in store.ts,
     `rth:sync` upload credentials) do NOT establish this provenance; a new enrollment is required.
   - Enrollment: a distinct Core producer identity, with a distinct audience and a capability that allows only Core
     observation ingestion. It binds the producer, its enrollment generation, the source tuple and an expiry. Each
