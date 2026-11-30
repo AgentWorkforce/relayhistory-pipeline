@@ -125,6 +125,9 @@ credentials. A task's text, if wanted later, comes only through the scrubbed tra
 - A local parent binding is emitted by the core only when the immutable requester agent id AND the credential/origin
   scope both match. Otherwise only `requesterAgentId` and `launcherAgentId` are carried, and the root stays unknown
   unless evidenced.
+  A matching agent id and scope is NECESSARY, not sufficient. If several sessions or invocations match, the exact
+  `parentInvocationId` or the complete native parent harness and session binding is still required. Otherwise only the
+  agent ids are kept, and the edge and root stay unknown.
 - A parent edge is made only from an exact parent: either `parentInvocationId` resolved to its bound tuple in the same
   tenant, or `parentHarness` plus `parentHarnessSessionId`. An unresolved or ambiguous parent leaves the edge `unknown`;
   it is never guessed from the session id alone.
@@ -190,6 +193,9 @@ invocation through the session key; never add a child's usage to its parent's.
     workspace across origins is isolated. A cross-producer or payload substitution is denied. A rotated, revoked or
     stale enrollment is denied. An ambiguous or missing mapping is denied. A valid positive persists once, and a
     duplicate is idempotent. A replay after erase is denied.
+24. **Agent-id parents:** the same requester agent id under a different scope makes no edge. The same scope with
+    several matching parents makes no edge without an exact binding, and keeps the agent ids. A positive exact binding
+    makes the edge. Every case asserts that no user id and no task success is inferred from an agent id.
 
 Executable proof of these, on producer and consumer fixtures, is required before any claim that the source or the
 retention is complete. Pipeline review 253221282990518272 is the acceptance criteria list.
