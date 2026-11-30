@@ -260,7 +260,9 @@ admission hold. The tool is `scripts/fence-authority-marker.ts` (library `src/se
     The SQL proof covers most of it (nothing reached SQL after the catch-up began); the queue drain and turns on `neon`
     are what it does not see.
   - `control_mirror_on`: every serving ingest Worker has run with `INGEST_S3_FENCE_MIRROR=on` since before the
-    catch-up was dispatched, so every control from then on reached the S3 fence first.
+    catch-up was dispatched, so every narrowing control from then on (a disable or a reset) reached the S3 fence
+    first. Enables and lifts reach SQL first, which is safe: S3 stays conservative (still disabled) until its own
+    lift, so admission is only stricter meanwhile.
   Check each before you type it; the marker turns on admission through the S3 ledger for the org.
 - **Operator evidence, per fact, for the scope.** What to check, and where, before each run. Record it with the run.
   - *HTTP admission off* (attested): the org's id in the environment `private-ingest-production` variable
@@ -290,18 +292,24 @@ admission hold. The tool is `scripts/fence-authority-marker.ts` (library `src/se
   (including nothing there on the re-read) `marker_conflict`. Each org is decided alone; the run exits nonzero if any
   org refused. The receipt holds counts and closed codes only.
 - **A control between the checks and the PUT** (the publication race) is benign. The marker asserts that no
-  control exists only in SQL, and with the fence mirror on since before the catch-up every later control goes
-  through ledger-s3's own control path, S3 first:
-  - `s3Ledger.resetUploadedSessions` and `setSessionUploads`;
-  - for ordered controls, `s3ControlMirror.beginOrdered` (pending), then `finishOrdered` or `abortOrdered`;
+  control exists only in SQL, and with the fence mirror on since before the catch-up every later NARROWING control
+  (a disable or a reset) goes through ledger-s3's own control path, S3 first:
+  - `s3Ledger.resetUploadedSessions` and `setSessionUploads` (disable);
+  - for ordered ones, `s3ControlMirror.beginOrdered` (pending), then `finishOrdered` or `abortOrdered`;
   - then `withSqlControlMirror` tells SQL the same.
 
-  None of it reads the marker, and the marker's bytes do not depend on the fence. So the two orders (check,
-  control, marker) and (check, marker, control) leave the same ledger and the same admission. This is proven
-  for each real path in `fence-authority-marker-race.test.ts`: same fence, index, owner stub, re-arm marker and
-  marker, the same claim outcomes through a marker-requiring ledger (nothing of a reset or disabled session
-  escapes; a pending reset refuses every claim), and the same SQL calls. No interlock and no deployment-wide
-  stop are needed.
+  Enables and lifts are the other way round. `app.ts` excludes enables from `beginOrdered`, so an ordered enable
+  applies in SQL before `finishOrdered` lands it in S3, and an unordered lift reaches SQL first too. That is safe:
+  until its own lift lands, S3 stays conservative (the session still disabled, its epoch already bumped by the
+  disable), so admission can only be stricter than SQL meanwhile, never looser.
+
+  None of it reads the marker, and the marker's bytes do not depend on the fence. So for a narrowing control the
+  two orders (check, control, marker) and (check, marker, control) leave the same ledger and the same admission.
+  `fence-authority-marker-race.test.ts` proves this for the narrowing paths and a mirrored reset: same fence,
+  index, owner stub, re-arm marker and marker, the same claim outcomes through a marker-requiring ledger (nothing
+  of a reset or disabled session escapes; a pending reset refuses every claim), and the same SQL calls. It does
+  not cover every control: enables and lifts rest on the conservative-S3 argument above. No interlock and no
+  deployment-wide stop are needed.
 - **Residual risks.**
   - The sweeper receipt is self-reported. `freshSweeperPass` counts it as evidence only where no principal but the
     sweeper can write `.ledger/rearm-sweeper/`. The backlog-ops write role's `s3:PutObject` on `96bulls/*` is such a
