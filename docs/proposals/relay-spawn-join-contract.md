@@ -32,6 +32,7 @@ typed lifecycle facts, one event stream per invocation, and exports them:
 | `org`, `workspace` | the tenant the invocation ran under | no (as a binding) |
 | `requestId` | the originating request, when the spawn came from one | no |
 | `requesterUserId`, `launcherUserId`, `ownerUserId` | the Control users who asked, who launched and who owns the agent. Distinct roles, each NULLABLE, with an evidence source per field: `requester` from the originating request record, `launcher` from the authenticated session that issued the spawn, and `owner` from the agent registration's owner. A field the core cannot evidence is null, never copied from another role | no |
+| `requesterAgentId`, `launcherAgentId` | NULLABLE. The Relay-vouched immutable agent ids of the requesting and launching agents, from the core's spawn origin and intent (`requester.agent_id`, `launcher.agent_id`). They are AGENT ids, distinct from the three user roles and never copied into them. Kept so a parent on another machine can be attributed later, when its native session is unknown locally | no |
 | `registeredAgentId` | NULLABLE. The core's IMMUTABLE id of the registered agent, sourced from the core's agent registration record (the record `agents.register` writes); null if the core has none. `agentAddress` is display only and may change | no |
 | `agentAddress` | the registered Relay agent (`name@machine`) | no (as a binding) |
 | `harness`, `harnessSessionId` | the actual harness session the agent ran in; null until bound, then set once | **no**: the core join |
@@ -121,6 +122,9 @@ credentials. A task's text, if wanted later, comes only through the scrubbed tra
 
 - Key: `(org, workspace, harness, harnessSessionId)`, the directory key. Several invocations can bind one session
   (resume); one invocation binds at most one session.
+- A local parent binding is emitted by the core only when the immutable requester agent id AND the credential/origin
+  scope both match. Otherwise only `requesterAgentId` and `launcherAgentId` are carried, and the root stays unknown
+  unless evidenced.
 - A parent edge is made only from an exact parent: either `parentInvocationId` resolved to its bound tuple in the same
   tenant, or `parentHarness` plus `parentHarnessSessionId`. An unresolved or ambiguous parent leaves the edge `unknown`;
   it is never guessed from the session id alone.
@@ -202,9 +206,11 @@ One exported event. All values are synthetic. The core sends no `org` or `worksp
   "revision": 3,
   "kind": "spawn",
   "requestId": "req-fx-77",
-  "requesterUserId": "user-fx-a",
-  "launcherUserId": "user-fx-a",
+  "requesterUserId": null,
+  "launcherUserId": null,
   "ownerUserId": null,
+  "requesterAgentId": "agent-fx-40",
+  "launcherAgentId": "agent-fx-40",
   "registeredAgentId": "agent-fx-42",
   "agentAddress": "worker-1@machine-fx",
   "binding": { "harness": "codex", "harnessSessionId": "sess-fx-c1", "bindingSource": "core-observed", "boundAt": "2026-11-30T18:00:01.000Z" },
