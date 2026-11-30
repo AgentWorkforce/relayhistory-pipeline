@@ -21,33 +21,58 @@ import { readCapped } from "../../packages/pipeline/src/lib/pipeline/adapter.ts"
 import { readerChunkBody } from "../../packages/pipeline/src/lib/scrub-engine/reader-policy.ts";
 import type { ObjectKey, ObjectStore } from "../../packages/object-store/src/index.ts";
 
+/**
+ * readCapped temporarily holds its input stream chunks and its contiguous result while copying. This is the
+ * application-visible worst-case multiplier used by hosted-memory bounds; it excludes opaque SDK/socket buffers.
+ */
+export const READ_CAPPED_BUFFER_COPY_FACTOR = 2;
+
 export async function* boundedPrefetch<K, V>(
   keys: readonly K[],
   concurrency: number,
   fetch: (key: K, signal: AbortSignal) => Promise<V>,
 ): AsyncGenerator<V, void, undefined> {
   const stop = new AbortController();
+  // Kept outside the try so return/throw can abort and then drain every started sibling before this iterator
+  // settles. That prevents an immediately-created successor iterator from stacking another full window on top.
+  const window: Array<Promise<V>> = [];
   try {
     if (!(concurrency > 1)) {
       for (const key of keys) yield await fetch(key, stop.signal);
       return;
     }
     // FIFO of started fetches: started and taken in index order, so window[0] is item i.
-    const window: Array<Promise<V>> = [];
-    const start = (i: number) => {
-      // new Promise: a synchronous throw from fetch becomes this item's rejection.
-      const p = new Promise<V>((resolve) => resolve(fetch(keys[i]!, stop.signal)));
+    let started = 0;
+    let terminal = false;
+    const start = (i: number): void => {
+      // Promise.resolve inside try: a synchronous throw becomes this item's rejection and stops the initial
+      // fill at that item. Earlier started positions retain their ordered result; no later fetch is launched.
+      let p: Promise<V>;
+      try {
+        p = Promise.resolve(fetch(keys[i]!, stop.signal));
+      } catch (error) {
+        p = Promise.reject(error);
+        terminal = true;
+      }
       p.catch(() => {});
       window.push(p);
     };
-    for (let i = 0; i < Math.min(concurrency, keys.length); i++) start(i);
-    for (let i = 0; i < keys.length; i++) {
+    const fill = () => {
+      while (!terminal && started < keys.length && window.length < concurrency) start(started++);
+    };
+    fill();
+    while (window.length > 0) {
       const value = await window.shift()!;
       yield value;
-      if (i + concurrency < keys.length) start(i + concurrency);
+      fill();
     }
   } finally {
     stop.abort();
+    // Some object stores cannot cancel getObject itself. readChunkBody observes this signal as soon as a delayed
+    // GET returns, cancels that body and rejects; waiting here makes the aggregate in-flight bound apply across
+    // successive aborted iterators, not just within each one.
+    await Promise.allSettled(window);
+    window.length = 0;
   }
 }
 

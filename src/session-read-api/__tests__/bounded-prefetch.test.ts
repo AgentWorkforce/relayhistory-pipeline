@@ -103,6 +103,45 @@ test("early consumer break: no unhandled rejection, the stop signal aborts, no n
   expect(unhandled).toEqual([]);
 });
 
+test("successive aborted iterators drain delayed body reads before the next window starts", async () => {
+  let delayedActive = 0;
+  let delayedPeak = 0;
+  let aborted = 0;
+  let started = 0;
+  const run = async (base: number) => {
+    const gen = boundedPrefetch(indices(20).map((i) => base + i), 4, async (i, signal) => {
+      started++;
+      if (i === base) return `body-${i}`;
+      delayedActive++;
+      delayedPeak = Math.max(delayedPeak, delayedActive);
+      try {
+        // Deliberately ignore abort until the body read returns, like an ObjectStore whose getObject cannot
+        // itself take the iterator's signal. readChunkBody observes the signal immediately after this delay.
+        await tick(20);
+        if (signal.aborted) {
+          aborted++;
+          throw Object.assign(new Error("aborted"), { name: "AbortError" });
+        }
+        return `body-${i}`;
+      } finally {
+        delayedActive--;
+      }
+    });
+    expect(await gen.next()).toEqual({ value: `body-${base}`, done: false });
+    await gen.return();
+    // return() is the drain boundary: a successor cannot inherit this iterator's delayed reads.
+    expect(delayedActive).toBe(0);
+  };
+
+  await run(0);
+  await run(100);
+  expect(started).toBe(8);
+  expect(aborted).toBe(6);
+  expect(delayedPeak).toBe(3);
+  await settle();
+  expect(unhandled).toEqual([]);
+});
+
 test("empty input yields nothing and fetches nothing", async () => {
   let calls = 0;
   for await (const _ of boundedPrefetch([], 8, async () => { calls++; })) throw new Error("unreachable");

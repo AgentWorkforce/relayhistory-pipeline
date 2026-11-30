@@ -29,7 +29,7 @@
      ]
     },
     {
-     "sql": "SELECT manifest_key FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id",
+     "sql": "SELECT manifest_key,manifest_etag FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id",
      "params": [
       "org_stream",
       "ws_stream",
@@ -1681,7 +1681,8 @@
      "count": 50,
      "inserted": 50,
      "deleted": 0,
-     "ok": true
+     "ok": true,
+     "skip_current_eligible": true
     }
    ]
   },
@@ -1714,7 +1715,7 @@
      ]
     },
     {
-     "sql": "SELECT manifest_key FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id",
+     "sql": "SELECT manifest_key,manifest_etag FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id",
      "params": [
       "org_stream",
       "ws_stream",
@@ -1876,7 +1877,8 @@
      "count": 50,
      "inserted": 0,
      "deleted": 0,
-     "ok": true
+     "ok": true,
+     "skip_current_eligible": true
     }
    ]
   }
@@ -1911,7 +1913,7 @@
      ]
     },
     {
-     "sql": "SELECT manifest_key FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id",
+     "sql": "SELECT manifest_key,manifest_etag FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id",
      "params": [
       "org_stream",
       "ws_stream",
@@ -1973,7 +1975,8 @@
      "org_id": "org_stream",
      "session_id": "stream_parity",
      "manifests": 2,
-     "reason": "scope_too_large"
+     "reason": "scope_too_large",
+     "skip_current_eligible": true
     },
     {
      "level": "info",
@@ -1991,7 +1994,8 @@
      "inserted": 0,
      "deleted": 0,
      "ok": false,
-     "reason": "scope_too_large"
+     "reason": "scope_too_large",
+     "skip_current_eligible": true
     }
    ]
   },
@@ -2024,7 +2028,7 @@
      ]
     },
     {
-     "sql": "SELECT manifest_key FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id",
+     "sql": "SELECT manifest_key,manifest_etag FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id",
      "params": [
       "org_stream",
       "ws_stream",
@@ -2086,7 +2090,8 @@
      "org_id": "org_stream",
      "session_id": "stream_parity",
      "manifests": 2,
-     "reason": "scope_too_large"
+     "reason": "scope_too_large",
+     "skip_current_eligible": true
     },
     {
      "level": "info",
@@ -2104,7 +2109,8 @@
      "inserted": 0,
      "deleted": 0,
      "ok": false,
-     "reason": "scope_too_large"
+     "reason": "scope_too_large",
+     "skip_current_eligible": true
     }
    ]
   }
@@ -2139,7 +2145,7 @@
      ]
     },
     {
-     "sql": "SELECT manifest_key FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id",
+     "sql": "SELECT manifest_key,manifest_etag FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id",
      "params": [
       "org_stream",
       "ws_stream",
@@ -3735,7 +3741,8 @@
      "count": 48,
      "inserted": 48,
      "deleted": 0,
-     "ok": true
+     "ok": true,
+     "skip_current_eligible": true
     }
    ]
   },
@@ -3768,7 +3775,7 @@
      ]
     },
     {
-     "sql": "SELECT manifest_key FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id",
+     "sql": "SELECT manifest_key,manifest_etag FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id",
      "params": [
       "org_stream",
       "ws_stream",
@@ -3940,7 +3947,8 @@
      "count": 48,
      "inserted": 0,
      "deleted": 0,
-     "ok": true
+     "ok": true,
+     "skip_current_eligible": true
     }
    ]
   }

@@ -1,18 +1,18 @@
 /**
- * Event-scoped no-op detection on the hosted queue. A redelivery whose pointer reads are all unchanged and
- * physically match every live canonical sibling may use alreadyCurrent before any raw/index read. The ETag
- * proof prevents the revision fence from hiding a same-key/same-revision object replacement.
+ * Queue-event skip-current eligibility. The pointer stage's fresh ETags are checked under the search locks.
+ * With skipCurrent off (production's current decision), S3 and requeue events record the verdict but still run
+ * the full reconcile. With it on, only a physically and logically current scope skips. Synthetic data only.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { computeContentSha256, objectKey, readAll, type ManifestV1 } from "../../shared/vendor.ts";
-import { pointerReadsAreCurrent, processBatch } from "../consumer.ts";
-import { SCOPE, exportStreamScope, generate, type ExportedScope } from "../../session-read-api/__tests__/stream-fixture.ts";
+import { processBatch } from "../consumer.ts";
+import { requeueBody } from "../s3-events.ts";
+import { SCOPE, T0, direct, exportStreamScope, generate, type ExportedScope } from "../../session-read-api/__tests__/stream-fixture.ts";
 import { closeReplayTemplate, warmReplayTemplate } from "./replay-fixture.ts";
 import { hostedRig } from "./search-index-hosted-harness.ts";
+import { captureLogs } from "./search-index-skip-flags-harness.ts";
 
 const cleanup: Array<() => Promise<unknown>> = [];
-const TINY = { maxScopeBytes: 1, maxScopeEvents: 1 };
-const UNLIMITED = { maxReadBytes: 1 << 30, maxReadEvents: 1 << 24 };
 afterEach(async () => {
   for (const dispose of cleanup.splice(0).reverse()) await dispose();
 });
@@ -20,10 +20,15 @@ beforeAll(() => warmReplayTemplate(), 120_000);
 afterAll(() => closeReplayTemplate());
 
 let x: ExportedScope;
+let single: ExportedScope;
 beforeAll(async () => {
   x = await exportStreamScope(generate(31), 1200);
+  single = await exportStreamScope([direct("machine:0", "single-current", T0)], 1200);
 }, 120_000);
-afterAll(() => x?.dispose());
+afterAll(async () => {
+  await x?.dispose();
+  await single?.dispose();
+});
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -53,31 +58,52 @@ async function replaceSameRevision(key: string): Promise<void> {
   await x.store.put(objectKey(key as never), enc.encode(JSON.stringify(b)), { contentType: "application/json" });
 }
 
-describe("event-scoped no-op detection", () => {
-  test("an unchanged current scope skips every raw and ClickHouse read without the deployment flag", async () => {
+describe("queue-event physical eligibility", () => {
+  test("flag OFF: an unchanged current scope records eligible and still performs the full reconcile", async () => {
     const r = await hostedRig(x, cleanup);
     expect((await r.tick({})).batchItemFailures).toEqual([]);
     const before = r.fake.dump();
     r.fake.calls.length = 0;
     const rawReads = r.reads.count;
 
-    expect((await r.tick({})).batchItemFailures).toEqual([]);
-    expect(r.fake.calls).toEqual([]);
-    expect(r.reads.count).toBe(rawReads);
+    const requeues = r.messages.map((message, index) => ({ ...message, body: requeueBody(x.keys[index]!) }));
+    const pass = await captureLogs(() => processBatch(requeues, r.consumer({ skipCurrent: false })));
+    expect(pass.result.batchItemFailures).toEqual([]);
+    expect(r.fake.calls.length).toBeGreaterThan(0);
+    expect(r.reads.count).toBeGreaterThan(rawReads);
     expect(r.fake.dump()).toEqual(before);
+    expect(pass.lines.filter((line) => line.message === "search index reconciled")).toEqual([
+      expect.objectContaining({ queue_origin: "requeue", skip_current_eligible: true, inserted: 0, deleted: 0, ok: true }),
+    ]);
   }, 120_000);
 
-  test("an unchanged large scope skips before an already-spent stream deadline", async () => {
-    const r = await hostedRig(x, cleanup);
-    const streamed = { limits: TINY, stream: UNLIMITED };
-    expect((await r.tick(streamed)).batchItemFailures).toEqual([]);
-    r.fake.calls.length = 0;
-    const rawReads = r.reads.count;
-
-    expect((await r.tick({ ...streamed, streamDeadline: { at: 0 } })).batchItemFailures).toEqual([]);
-    expect(r.fake.calls).toEqual([]);
-    expect(r.reads.count).toBe(rawReads);
-    expect(r.requeued).toEqual([]);
+  test("flag OFF, one sibling: key-only requeue and S3 event both record eligible and still reconcile", async () => {
+    const r = await hostedRig(single, cleanup);
+    expect((await r.tick({})).batchItemFailures).toEqual([]);
+    expect(single.keys).toHaveLength(1);
+    const key = single.keys[0]!;
+    const requeue = { ...r.messages[0]!, body: requeueBody(key) };
+    const s3 = {
+      messageId: "s3-single",
+      body: JSON.stringify({ Records: [{ eventSource: "aws:s3", eventName: "ObjectCreated:Put", eventTime: "2026-11-30T00:00:00.000Z",
+        s3: { object: { key: encodeURIComponent(key), size: 1, eTag: '"notification-etag-is-not-proof"', sequencer: "0A" } } }] }),
+    };
+    for (const record of [requeue, s3]) {
+      r.fake.calls.length = 0;
+      const reads = r.reads.count;
+      const pass = await captureLogs(() => processBatch([record], r.consumer({ skipCurrent: false })));
+      expect(pass.result.batchItemFailures).toEqual([]);
+      expect(r.fake.calls.length).toBeGreaterThan(0);
+      expect(r.reads.count).toBeGreaterThan(reads);
+      const line = pass.lines.find((item) => item.message === "search index reconciled");
+      expect(line).toMatchObject({
+        queue_origin: record === requeue ? "requeue" : "s3",
+        skip_current_eligible: true,
+        inserted: 0,
+        deleted: 0,
+        ok: true,
+      });
+    }
   }, 120_000);
 
   test("a same-key/same-revision replacement is not skipped and is fully indexed before ACK", async () => {
@@ -115,35 +141,45 @@ describe("event-scoped no-op detection", () => {
     expect((await r.tick({ skipCurrent: true })).batchItemFailures).toEqual([]);
     expect(r.fake.calls.length).toBeGreaterThan(0);
   }, 120_000);
-});
-
-describe("pointerReadsAreCurrent", () => {
-  async function rows() {
+  test("one key cannot prove a multi-sibling scope and the armed flag still reconciles", async () => {
     const r = await hostedRig(x, cleanup);
     await r.tick({});
-    const got = (await r.db.pg.query<{ manifest_key: string; manifest_etag: string }>(
-      "SELECT manifest_key,manifest_etag FROM sessions.session_index WHERE deleted_at IS NULL ORDER BY manifest_key",
-    )).rows;
-    const db = { query: (sql: string, params?: unknown[]) => r.db.pg.query(sql, params) } as never;
-    return { r, got, db };
-  }
-
-  test("requires an unchanged fresh ETag for every live canonical sibling", async () => {
-    const { r, got, db } = await rows();
-    const current = got.map((row) => ({ key: row.manifest_key, etag: row.manifest_etag, unchanged: true }));
-    expect(got.length).toBeGreaterThan(1);
-    expect(await pointerReadsAreCurrent(db, SCOPE, current)).toBe(true);
-    expect(await pointerReadsAreCurrent(db, SCOPE, current.slice(1))).toBe(false);
-    expect(await pointerReadsAreCurrent(db, SCOPE, current.map((read, i) => i ? read : { ...read, unchanged: false }))).toBe(false);
-    expect(await pointerReadsAreCurrent(db, SCOPE, current.map((read, i) => i ? read : { ...read, etag: "different" }))).toBe(false);
-    await r.db.pg.query("UPDATE sessions.session_index SET canonical_session_id='ambiguous' WHERE manifest_key=$1", [got[0]!.manifest_key]);
-    expect(await pointerReadsAreCurrent(db, SCOPE, current)).toBe(false);
+    expect(x.keys.length).toBeGreaterThan(1);
+    r.fake.calls.length = 0;
+    const pass = await captureLogs(() => processBatch(
+      [{ ...r.messages[0]!, body: requeueBody(x.keys[0]!) }],
+      r.consumer({ skipCurrent: true }),
+    ));
+    expect(pass.result.batchItemFailures).toEqual([]);
+    expect(r.fake.calls.length).toBeGreaterThan(0);
+    expect(pass.lines.find((line) => line.message === "search index reconciled"))
+      .toMatchObject({ skip_current_eligible: false });
   }, 120_000);
 
-  test("a single-sibling event cannot prove a multi-sibling scope and therefore runs search", async () => {
-    const { r } = await rows();
-    r.fake.calls.length = 0;
-    expect((await processBatch(r.messages.slice(0, 1), r.consumer({ skipCurrent: true }))).batchItemFailures).toEqual([]);
-    expect(r.fake.calls.length).toBeGreaterThan(0);
+  test("an operator erasure fence stays tombstoned: it is ineligible, never skipped, and the erase reconcile runs", async () => {
+    const r = await hostedRig(single, cleanup);
+    expect((await r.tick({})).batchItemFailures).toEqual([]);
+    await r.db.pg.query(
+      "INSERT INTO sessions.session_erasure_fences(org_id,workspace_id,source,session_id) VALUES($1,$2,$3,$4)",
+      [SCOPE.orgId, SCOPE.workspaceId, SCOPE.harness, SCOPE.sessionId],
+    );
+    await r.db.pg.query(
+      "UPDATE sessions.session_index SET deleted_at=now() WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4",
+      [SCOPE.orgId, SCOPE.workspaceId, SCOPE.harness, SCOPE.sessionId],
+    );
+    const key = single.keys[0]!;
+    const pass = await captureLogs(() => processBatch(
+      [{ messageId: "fenced", body: requeueBody(key) }],
+      r.consumer({ skipCurrent: true }),
+    ));
+    expect(pass.result.batchItemFailures).toEqual([]);
+    expect((await r.db.pg.query<{ deleted: boolean }>(
+      "SELECT deleted_at IS NOT NULL AS deleted FROM sessions.session_index WHERE manifest_key=$1", [key],
+    )).rows).toEqual([{ deleted: true }]);
+    expect(pass.lines.find((line) => line.message === "search index reconciled")).toMatchObject({
+      reason: "erased", skip_current_eligible: false, ok: true,
+    });
+    expect(pass.lines.some((line) => line.message === "search index skipped")).toBe(false);
+    expect(r.fake.dump()).toEqual([]);
   }, 120_000);
 });

@@ -204,6 +204,9 @@ export class StreamReadMeter implements ChunkReadObserver {
   events = 0;
   chunks = 0;
   passes = 0;
+  /** Declared inflated bytes of started prefetches not yet decompressed, in consumption order. */
+  private readonly pendingChunkBytes: number[] = [];
+  private reservedBytes = 0;
   /** `perPass` only: what the current pass has read. */
   passBytes = 0;
   passEvents = 0;
@@ -216,6 +219,8 @@ export class StreamReadMeter implements ChunkReadObserver {
   constructor(readonly limits: StreamReadLimits, readonly deadline?: StreamDeadline, readonly perPass?: StreamPerPass) {}
   /** A pass starts: counted, and with `perPass` its own reads start from zero. */
   startPass(): void {
+    if (this.pendingChunkBytes.length !== 0 || this.reservedBytes !== 0)
+      throw new Error("stream meter: prior prefetch window was not drained");
     this.passes += 1;
     if (this.perPass) {
       this.passBytes = 0;
@@ -223,14 +228,24 @@ export class StreamReadMeter implements ChunkReadObserver {
     }
   }
   chunk(entry: Readonly<{ bytes: number; stored_raw_bytes?: number }>): void {
-    // Between chunks, before this one is fetched: nothing of it is read or written.
+    // Before every fetch starts, including buffered prefetches. Reserve its declared inflated bytes so several
+    // in-flight/buffered bodies cannot each pass a budget check against the same already-consumed total.
     if (streamDeadlinePassed(this.deadline)) throw new StreamBudgetError(STREAM_DEADLINE);
-    const need = (this.perPass ? this.passBytes : this.bytes) + Math.max(entry.bytes, entry.stored_raw_bytes ?? 0);
+    const declared = Math.max(entry.bytes, entry.stored_raw_bytes ?? 0);
+    const need = (this.perPass ? this.passBytes : this.bytes) + this.reservedBytes + declared;
     if (need > this.limits.maxReadBytes) throw new StreamBudgetError(STREAM_READ_BYTES_BUDGET);
     if (need > this.peak) this.peak = need;
+    this.pendingChunkBytes.push(declared);
+    this.reservedBytes += declared;
     this.chunks += 1;
   }
+  /** A prefetched body reached its ordered position: do not process it after the deadline. */
+  consume(): void {
+    if (streamDeadlinePassed(this.deadline)) throw new StreamBudgetError(STREAM_DEADLINE);
+  }
   decompressed(bytes: number): void {
+    const reserved = this.pendingChunkBytes.shift() ?? 0;
+    this.reservedBytes -= reserved;
     this.bytes += bytes;
     if (this.perPass) {
       this.passBytes += bytes;

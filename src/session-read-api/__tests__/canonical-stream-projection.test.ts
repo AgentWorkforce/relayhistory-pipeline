@@ -8,7 +8,7 @@ import { afterEach, expect, test } from "bun:test";
 import type { ManifestV1 } from "../../../packages/object-store/src/index.ts";
 import { deliveryMachine } from "../../../packages/pipeline/src/lib/pipeline/relayhistory-projection.ts";
 import { legacyMachineId } from "../../shared/legacy-export-machine.ts";
-import { readCanonicalScope, type ScopeRead } from "../canonical-projection.ts";
+import { MAX_CHUNK_BYTES, readCanonicalScope, streamManifestRecords, type ScopeRead } from "../canonical-projection.ts";
 import {
   STREAM_DEADLINE,
   STREAM_READ_BYTES_BUDGET,
@@ -403,6 +403,50 @@ test("the read meter checks a chunk before reading it and its decompressed size 
   meter.record();
   meter.record();
   expect(() => meter.record()).toThrow(expect.objectContaining({ budget: STREAM_READ_EVENTS_BUDGET }));
+});
+
+test("the read meter reserves aggregate bytes for every buffered prefetch before its body is consumed", () => {
+  const meter = new StreamReadMeter({ maxReadBytes: 100, maxReadEvents: 10 });
+  meter.startPass();
+  meter.chunk({ bytes: 25 });
+  meter.chunk({ bytes: 25 });
+  meter.chunk({ bytes: 25 });
+  meter.chunk({ bytes: 25 });
+  expect(meter.chunks).toBe(4);
+  expect(meter.bytes).toBe(0);
+  expect(meter.peak).toBe(100);
+  // All four bodies are in flight/buffered. A fifth fetch cannot reuse their not-yet-consumed budget.
+  expect(() => meter.chunk({ bytes: 1 })).toThrow(expect.objectContaining({ budget: STREAM_READ_BYTES_BUDGET }));
+  meter.decompressed(25);
+  expect(meter.bytes).toBe(25);
+  // Consuming one reservation makes its bytes actual; it does not free total read budget.
+  expect(() => meter.chunk({ bytes: 1 })).toThrow(expect.objectContaining({ budget: STREAM_READ_BYTES_BUDGET }));
+});
+
+test("a body declared over the per-chunk byte cap is refused before any prefetched object fetch", async () => {
+  const f = await fixture(generate(5));
+  const [{ manifest }] = await admitted(f);
+  const oversized = {
+    ...manifest,
+    raw: {
+      ...manifest.raw,
+      chunks: manifest.raw.chunks.map((entry, index) => index === 0 ? { ...entry, stored_bytes: MAX_CHUNK_BYTES + 1 } : entry),
+    },
+  } as ManifestV1;
+  let fetches = 0;
+  const store = new Proxy(f.streamDeps.store, {
+    get(target, key, receiver) {
+      if (key === "getObject") return async (...args: Parameters<typeof target.getObject>) => {
+        fetches++;
+        return target.getObject(...args);
+      };
+      const value = Reflect.get(target, key, receiver) as unknown;
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const rows = streamManifestRecords(oversized, store, prefixFor(SCOPE.orgId), decompress, 1 << 24, undefined, 8);
+  await expect(rows.next()).rejects.toMatchObject({ code: "chunk_too_large" });
+  expect(fetches).toBe(0);
 });
 
 /** A decompressor that rewrites a marker once `after` chunks were read: the source changed between passes. */

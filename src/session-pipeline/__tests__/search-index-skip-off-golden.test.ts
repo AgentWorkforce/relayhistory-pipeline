@@ -1,11 +1,10 @@
 /**
- * SEARCH_INDEX_SKIP_CURRENT_ENABLED unset must leave the hosted search path byte-identical to the base commit:
- * the consumer's event path (processBatch) on the legacy ClickHouse binding (search-index-hosted-harness.ts),
- * every SQL statement of the search transaction with its parameters, every ClickHouse call, the object reads,
- * the batch results and the search stage's log records, compared to a golden captured at the base commit
- * before the skip existed. Each scenario repeats its pass: the repeat is exactly what the flag would skip.
+ * SEARCH_INDEX_SKIP_CURRENT_ENABLED unset must still fully reconcile the hosted consumer path. The queue proof
+ * is deliberately evaluated under the search locks in both flag states, so the golden includes its ETag sibling
+ * projection and `skip_current_eligible` observation; flag-off must not turn that observation into a skip.
+ * Each scenario repeats its pass: the repeat is exactly what the enabled flag may skip.
  *
- * Regenerate (only on purpose, from the base commit):
+ * Regenerate only when the flag-off queue contract changes on purpose:
  *   UPDATE_SKIP_OFF_GOLDEN=1 bun test ./src/session-pipeline/__tests__/search-index-skip-off-golden.test.ts
  *
  * Synthetic, secret-free data only.
@@ -64,7 +63,7 @@ async function record(s: Scenario): Promise<Entry[]> {
                   if (typeof parsed[field] !== "number" || (parsed[field] as number) < 0) phaseMetricError = `missing search phase metric ${field}`;
               // Additive timing fields are validated above, then removed from the pre-existing
               // flag-off behavior golden because wall time is intentionally nondeterministic.
-              const { ts: _ts, duration_ms: _d, source_read_ms: _sr, index_scan_ms: _is, locked_apply_ms: _la,
+              const { ts: _ts, duration_ms: _d, event_age_ms: _ea, s3_event_age_ms: _sa, queue_origin: _qo, source_read_ms: _sr, index_scan_ms: _is, locked_apply_ms: _la,
                 write_calls: _wc, write_batches: _wb, ...entry } = parsed;
               if (entry.stage === "search-index") lines.push(entry);
             } catch {}
@@ -85,7 +84,7 @@ async function record(s: Scenario): Promise<Entry[]> {
   return out;
 }
 
-test("skip-current unset: SQL, ClickHouse calls, reads, results and log records equal the base commit's golden", async () => {
+test("skip-current unset: queue eligibility is observed but every pass still fully reconciles", async () => {
   const got: Record<string, Entry[]> = {};
   for (const s of SCENARIOS) got[s.name] = await record(s);
   if (process.env.UPDATE_SKIP_OFF_GOLDEN === "1") writeFileSync(GOLDEN, JSON.stringify(got, null, 1) + "\n");
@@ -96,6 +95,7 @@ test("skip-current unset: SQL, ClickHouse calls, reads, results and log records 
   // again (the partial scenario is refused from its declared size and reads no chunk).
   for (const s of [SCENARIOS[0]!, SCENARIOS[2]!]) {
     expect(JSON.stringify(golden[s.name]![0]!.log)).toContain('"ok":true');
+    expect(JSON.stringify(golden[s.name]![0]!.log)).toContain('"skip_current_eligible":true');
     expect(golden[s.name]![1]!.reads as number).toBeGreaterThan(0);
   }
 }, 300_000);

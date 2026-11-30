@@ -54,7 +54,11 @@ export type PointerOutcome =
       scope: SessionScope;
       manifestKey: string;
       revision?: number;
-      /** ETag of the manifest this pointer pass actually read, never the event's ETag. */
+      /**
+       * The ETag of the manifest object this pointer pass itself just READ from the store (indexLocked's
+       * re-read under the lock), never the event's: the skip-current physical-currency check compares it with
+       * the stored pointer row. Absent for a delete, or when the read returned no ETag.
+       */
       liveEtag?: string;
     };
 
