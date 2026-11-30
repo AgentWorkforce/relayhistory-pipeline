@@ -316,7 +316,7 @@ test("population: a genuine zero (no revision row, no owned slot, no shard) pass
   expect(markerRunPassed(s)).toBe(true);
 });
 
-test("population: full coverage passes; duplicate slots of one record collapse into one entry; deleted sessions and invalid rows are not expected", async () => {
+test("population: full coverage passes; duplicate slots of one record collapse into one entry; deleted sessions are not expected", async () => {
   const store = fresh();
   // A deleted session on origin-3 (the fence names it): the backfill skips it, so the marker does not expect it.
   const f = await fence(store, { deleted: { "origin-3": [["claude", "sess-del"]] } } as never);
@@ -324,11 +324,11 @@ test("population: full coverage passes; duplicate slots of one record collapse i
     slotRow("origin-1", "rec-3", 5, null)];
   const revs = [revRow("origin-1", "rec-4", 7), revRow("origin-1", "rec-1", 3)];
   await backfillWrites(store, f, [...slots, ...revs]);
-  const extra = [slotRow("origin-3", "rec-7", 1, "sess-del"), { ...slotRow("origin-1", "rec-8", 1), record_id: "" }, { ...slotRow("origin-1", "rec-8", 1), revision: "-1" }];
+  const extra = [slotRow("origin-3", "rec-7", 1, "sess-del")];
   const s = await popRun(store, { slotRows: [...slots, ...extra], revisionRows: revs }, slots.length + revs.length);
   // Distinct (user, origin, record): rec-1 (two slots + a revision row), rec-2, rec-9, rec-3, rec-4.
   expect(s).toMatchObject({ orgs_written: 1, orgs_refused: 0,
-    population: { revision_rows: 2, slot_rows: 8, deleted_rows: 1, invalid_rows: 2, expected: 5, covered: 5, missing: 0 } });
+    population: { revision_rows: 2, slot_rows: 6, deleted_rows: 1, invalid_rows: 0, expected: 5, covered: 5, missing: 0 } });
   expect(markerRunPassed(s)).toBe(true);
   // The receipts cross-check: more distinct records than the FULL and the catch-up merged cannot be true.
   const t = fresh();
@@ -341,6 +341,64 @@ test("population: full coverage passes; duplicate slots of one record collapse i
   const [k] = await backfillWrites(u, fu, [slotRow("origin-1", "rec-1", 3)]);
   await put(u, k!, "{not an index");
   expect(await popRun(u, { slotRows: [slotRow("origin-1", "rec-1", 3)] }, 1)).toMatchObject({ refused_codes: { revision_layout_unreadable: 1 } });
+});
+
+test("population: an entry the CURRENT fence has forgotten never covers, at an equal or a higher revision; a current valid entry does", async () => {
+  // Written under reset 0, then the fence moves to a completed reset (resets = resetsCompleted = 1): ledger-s3's
+  // entryForgotten drops the stored entry, so the claim (judge) would admit the record again.
+  for (const stored of [3, 5]) {
+    const store = fresh();
+    const f0 = await fence(store);
+    await backfillWrites(store, f0, [slotRow("origin-1", "rec-1", stored)]);
+    await fence(store, { instance: f0.instance, version: 1, resets: 1, resetsCompleted: 1 });
+    const s = await popRun(store, { slotRows: [slotRow("origin-1", "rec-1", 3)] }, 1);
+    expect(s).toMatchObject({ orgs_written: 0, refused_codes: { revision_layout_incomplete: 1 }, population: { expected: 1, covered: 0, missing: 1, shards_found: 1 } });
+    expect(await get(store, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+  }
+  // An older epoch of the session (a disable since) forgets it too.
+  const e = fresh();
+  const fe = await fence(e);
+  await backfillWrites(e, fe, [slotRow("origin-1", "rec-1", 3)]);
+  const [sessionKey] = recordGeneration(fe, "origin-1", "claude", "sess-1");
+  await fence(e, { instance: fe.instance, version: 1, epochs: { "origin-1": { [sessionKey!]: 1 } } } as never);
+  expect(await popRun(e, { slotRows: [slotRow("origin-1", "rec-1", 3)] }, 1)).toMatchObject({ orgs_written: 0, refused_codes: { revision_layout_incomplete: 1 } });
+  // The same entry, written under the current fence (as the catch-up rewrites it after the reset): covers.
+  const ok = fresh();
+  const f1 = await fence(ok, { resets: 1, resetsCompleted: 1 });
+  await backfillWrites(ok, f1, [slotRow("origin-1", "rec-1", 3)]);
+  expect(await popRun(ok, { slotRows: [slotRow("origin-1", "rec-1", 3)] }, 1)).toMatchObject({ orgs_written: 1, population: { covered: 1, missing: 0 } });
+});
+
+test("population: a shard document of the wrong identity at the expected key (another origin, another shard) never covers", async () => {
+  for (const wrong of ["origin", "shard"] as const) {
+    const store = fresh();
+    const f = await fence(store);
+    const [key] = await backfillWrites(store, f, [slotRow("origin-1", "rec-1", 3)]);
+    const doc = JSON.parse((await get(store, key!))!);
+    // A well-formed index (validIndex accepts it) naming another origin or another shard, with the record inside.
+    await put(store, key!, JSON.stringify(wrong === "origin" ? { ...doc, originId: "origin-other" } : { ...doc, shard: doc.shard === "000" ? "001" : "000" }));
+    const s = await popRun(store, { slotRows: [slotRow("origin-1", "rec-1", 3)] }, 1);
+    expect(s).toMatchObject({ orgs_written: 0, refused_codes: { revision_layout_incomplete: 1 }, population: { covered: 0, missing: 1, shards_mismatched: 1 } });
+    expect(await get(store, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+  }
+});
+
+test("population: any row the backfill would call invalid refuses revision_population_invalid (its catch-up could not have been complete)", async () => {
+  for (const bad of [{ record_id: "" }, { revision: "-1" }, { revision: "1.5" }, { origin_id: null }, { source: "" }, { session_id: 7 }, { digest: 1 }, { user_id: "__proto__" }]) {
+    const store = fresh();
+    const f = await fence(store);
+    const good = slotRow("origin-1", "rec-1", 3);
+    await backfillWrites(store, f, [good]);
+    const s = await popRun(store, { slotRows: [good, { ...slotRow("origin-1", "rec-2", 1), ...bad }] }, 2);
+    expect(s).toMatchObject({ orgs_written: 0, orgs_refused: 1, refused_codes: { revision_population_invalid: 1 }, population: { invalid_rows: 1 } });
+    expect(await get(store, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+  }
+  // One that only checkIndexEntryInput refuses (a revision id that is not a string of the right shape) counts too.
+  const store = fresh();
+  await fence(store);
+  const s = await popRun(store, { revisionRows: [{ ...revRow("origin-1", "rec-1", 3), revision_id: "" }] }, 1);
+  expect(s.population.invalid_rows).toBe(1);
+  expect(s).toMatchObject({ orgs_written: 0, refused_codes: { revision_population_invalid: 1 } });
 });
 
 test("population, DeCarlos-shaped: no revision rows, every record from owned slots (rows 0, slot_rows = would_merge); shards from the backfill cover them", async () => {
