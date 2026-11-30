@@ -27,6 +27,7 @@ const T = "timestamp with time zone";
 const FILTERS = `${Array(12).fill("text[]").join(",")},boolean,text[],text[],text,text[],text,${T},${T},${T},${T}`;
 const QUERY_SIG = `sessions.query_session_directory_for(text,${FILTERS},${T},text,text,integer)`;
 const ACTIVITY_SIG = `sessions.query_session_directory_activity_for(text,${T},${T},${FILTERS})`;
+const EXACT_SIG = `sessions.query_session_directory_exact_for(text,${FILTERS},${T},text,text,integer,boolean,text,${T},${T})`;
 const HELPERS = [
   `sessions.session_directory_query_check(${Array(12).fill("text[]").join(",")},text[],text[],text,text[],text,${T},${T},${T},${T})`,
   "sessions.session_directory_query_like(text[])",
@@ -379,6 +380,7 @@ describe("query_session_directory_for / query_session_directory_activity_for", (
     const expected = [
       { fn: QUERY_SIG, definer: true, grantees: ["<owner>:EXECUTE", "bulls96_read_api:EXECUTE"] },
       { fn: ACTIVITY_SIG, definer: true, grantees: ["<owner>:EXECUTE", "bulls96_read_api:EXECUTE"] },
+      { fn: EXACT_SIG, definer: true, grantees: ["<owner>:EXECUTE", "bulls96_read_api:EXECUTE"] },
       ...HELPERS.map((fn) => ({ fn, definer: false, grantees: ["<owner>:EXECUTE"] })),
     ].sort((a, b) => (a.fn < b.fn ? -1 : 1));
     expect(rows).toEqual(expected);
@@ -402,9 +404,11 @@ describe("query_session_directory_for / query_session_directory_activity_for", (
     await db.query("DELETE FROM sessions.__96bulls_migrations WHERE name = 'upstream:20261105099000_later_probe.sql'");
     await db.exec(read(DOWN));
     const gone = await db.query<{ n: number }>(
-      // 20261105062200's readiness variant (a later step, applied raw here) shares the stem and is not 046010's.
-      "SELECT count(*)::int AS n FROM pg_proc WHERE pronamespace = 'sessions'::regnamespace AND (proname LIKE 'query\\_session\\_directory\\_%' OR proname LIKE 'session\\_directory\\_query\\_%') AND proname <> 'query_session_directory_readiness_for'");
+      // The later readiness/exact readers (applied raw here) share the stem but are not owned by 046010.
+      "SELECT count(*)::int AS n FROM pg_proc WHERE pronamespace = 'sessions'::regnamespace AND (proname LIKE 'query\\_session\\_directory\\_%' OR proname LIKE 'session\\_directory\\_query\\_%') AND proname NOT IN ('query_session_directory_readiness_for','query_session_directory_exact_for')");
     expect(gone.rows).toEqual([{ n: 0 }]);
+    // Neither later reader belongs to 046010; its down must leave the exact RPC intact.
+    expect((await db.query<{ r: string | null }>("SELECT to_regprocedure($1)::text r", [EXACT_SIG])).rows[0]!.r).not.toBeNull();
     expect((await db.query("SELECT name FROM sessions.__96bulls_migrations")).rows).toEqual([]);
     // The 034000 functions and the data are untouched.
     expect((await asReadApi(db, ["org-a", "ws-a"], () =>

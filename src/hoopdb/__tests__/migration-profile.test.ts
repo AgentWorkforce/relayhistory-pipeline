@@ -2723,6 +2723,15 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
       const open = src.indexOf(tag, start) + tag.length;
       return src.slice(open, src.indexOf(tag, open));
     };
+    // 062400 is newest; older downs remain refused until its exact guarded rollback succeeds.
+    const EXACT = "upstream:20261105062400_session_directory_exact_filters.sql";
+    expect(await names()).toContain(EXACT);
+    expect((await db.query<{ applied: boolean }>(MIGRATION_SENTINELS[EXACT]!.sql)).rows[0]!.applied).toBe(true);
+    expect((await failure(rollback("20261105062350_buffered_search_feed_page_keyset.down.sql")))?.code).toBe("55000");
+    await rollback("20261105062400_session_directory_exact_filters.down.sql");
+    expect(await names()).not.toContain(EXACT);
+    expect((await db.query<{ applied: boolean }>(MIGRATION_SENTINELS[EXACT]!.sql)).rows[0]!.applied).toBe(false);
+    expect((await failure(rollback("20261105062400_session_directory_exact_filters.down.sql")))?.code).toBe("55000");
     // 20261105062350 (the buffered feed page keyset) is newest: 062340's down refuses (55000) while it is applied; its
     // lane-generated, checksum-pinned down restores 043870's exact page function (body and proconfig), removes its
     // ledger row, and refuses on a rerun.
