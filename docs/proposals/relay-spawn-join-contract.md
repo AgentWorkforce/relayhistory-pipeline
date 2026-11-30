@@ -68,7 +68,7 @@ credentials. A task's text, if wanted later, comes only through the scrubbed tra
 - **Independent statuses.** `launchStatus` (whether the spawn started), `invocationStatus` (lifecycle as observed by the
   core) and usage availability are separate fields. None implies another, and none is task success.
 - **Lifecycle versioning.** A contract value (`relay-spawn-projection/1`) with closed keys. Each event carries
-  `(invocationId, revision)`, with revision strictly increasing. A replayed event with the same revision and the same
+  the full identity `(org, workspace, invocationId, revision)`, with revision strictly increasing per invocation. A replayed event with the same revision and the same
   bytes is a no-op. The same revision with different bytes is refused. A REBIND of an already-bound invocation to a
   different session is refused and recorded as a conflict, never applied.
 
