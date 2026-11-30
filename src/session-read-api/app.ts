@@ -148,7 +148,7 @@ import {
   type DirectoryListMetadata,
 } from "./directory.ts";
 import { droppedTotal, type BufferedSearchGate } from "./buffered-search-gate.ts";
-import { parseSessionQuery, queryFingerprint, type SessionQueryTerms } from "./list-query.ts";
+import { emptySessionQueryTerms, parseSessionQuery, queryFingerprint, type SessionQueryTerms } from "./list-query.ts";
 import {
   BUFFERED_HEADER,
   BUFFERED_IDS_HEADER,
@@ -406,6 +406,8 @@ export interface ReadApiDeps {
    * functions (migration 20261105046010). Absent/false: both keep their 501 `param_q`, unchanged.
    */
   sessionQuery?: boolean;
+  /** READ_API_SESSION_LIST_FILTERS=true: exact structured project and inclusive since/until on the canonical list. */
+  sessionListFilters?: boolean;
   /**
    * READ_API_SEARCH_PARTIAL_SESSIONS=skip: a workspace search answers from the index while a
    * session of its workspace is partial, leaves out the partial sessions' rows, and names them in
@@ -1531,10 +1533,34 @@ export function createReadApi(deps: ReadApiDeps) {
         ...(includeReadiness ? { includeReadiness: true as const } : {}),
       };
       const queryOn = deps.sessionQuery === true;
-      for (const p of LIST_UNSUPPORTED_PARAMS) if (!(queryOn && (p === "q" || p === "search")) && c.req.queries(p)?.length) throw unsupported(`param_${p}`);
+      const filtersOn = deps.sessionListFilters === true;
+      for (const p of LIST_UNSUPPORTED_PARAMS) if (!(queryOn && (p === "q" || p === "search")) && !(filtersOn && ["project", "since", "until"].includes(p)) && c.req.queries(p)?.length) throw unsupported(`param_${p}`);
       const terms = queryOn ? sessionQueryTerms(c, "list") : undefined;
       const limit = clampLimit(single(c, "limit"), SESSIONS_DEFAULT_LIMIT, SESSIONS_MAX_LIMIT);
       const args: DirectoryListArgs = { limit };
+      const exactProject = filtersOn ? single(c, "project") : undefined;
+      if (exactProject !== undefined && (exactProject.trim() === "" || Array.from(exactProject).length > MAX_LIST_ID_LENGTH)) throw bad("project must be 1 to 255 characters");
+      // Keep UTC microseconds. Inclusive until is a separate SQL <= predicate, never a +1ms approximation.
+      const inclusiveTime = (name: "since" | "until"): string | undefined => {
+        const raw = filtersOn ? single(c, name) : undefined;
+        if (raw === undefined) return undefined;
+        if (raw === "") throw bad(`${name} must be a date`);
+        const time = parseTime(raw, name)!;
+        const fraction = /[T\s]\d{2}:\d{2}:\d{2}\.(\d+)/i.exec(raw)?.[1];
+        if (fraction && fraction.length > 6) throw bad(`${name} accepts at most six fractional digits`);
+        const iso = new Date(time).toISOString();
+        return iso.replace(/\.(\d{3})Z$/, (_, ms: string) => `.${ms}${fraction?.padEnd(6, "0").slice(3) ?? "000"}Z`);
+      };
+      const since = inclusiveTime("since"), until = inclusiveTime("until");
+      if (since && until) {
+        const a = Date.parse(since), b = Date.parse(until);
+        const micros = (t: string) => /\.(\d{6})Z$/.exec(t)?.[1] ?? "000000";
+        if (a > b || (a === b && micros(since) > micros(until))) throw bad("since must not be later than until");
+      }
+      const exactFilters = exactProject !== undefined || since !== undefined || until !== undefined
+        ? { ...(exactProject !== undefined ? { project: exactProject } : {}), ...(since ? { since } : {}), ...(until ? { until } : {}) } : undefined;
+      if (exactFilters) args.exactFilters = exactFilters;
+
       const sources = repeated(c, "source");
       const notSources = repeated(c, "notSource");
       for (const [name, values] of [["source", sources], ["notSource", notSources]] as const) {
@@ -1567,6 +1593,7 @@ export function createReadApi(deps: ReadApiDeps) {
       const ob = ownerBufferedFor(identity);
       // Buffered rows have no search document: a q read never drops them silently.
       if (terms && ob !== undefined) throw unsupported("q_with_buffered");
+      if (exactFilters && ob !== undefined) throw unsupported("list_filters_with_buffered");
       // readyOnly: buffered rows have no directory row, so they are never ready; the page is canonical only.
       const withBuffered = ob !== undefined && !readyOnly && !agent && !projectContains && (users.length === 0 || users.includes(identity.userId));
       if (sources.length) args.sources = sources;
@@ -1576,22 +1603,23 @@ export function createReadApi(deps: ReadApiDeps) {
       if (projectContains) args.projectContains = projectContains;
       for (const [k, v] of Object.entries(bounds)) if (v) args[k as keyof typeof bounds] = v;
       if (includeReadiness || readyOnly) args.readiness = { readyOnly };
-      if (terms) {
+      if (terms || exactFilters) {
+        const effectiveTerms = terms ?? emptySessionQueryTerms();
         // A q page continues only from a `b96q1:` cursor of the same query, filters and readyOnly.
-        const fingerprint = queryFingerprint(terms, args, readyOnly);
+        const fingerprint = queryFingerprint(effectiveTerms, args, readyOnly, exactFilters ? identity : undefined);
         const qCursor = decodeQueryCursor(single(c, "cursor"));
         if (qCursor === "foreign" && single(c, "cursor")?.startsWith(LIST_CURSOR_PREFIX)) throw new CursorError("invalid_cursor");
         if (qCursor === "foreign") throw new CursorError("foreign_cursor");
         if (qCursor === "invalid" || (qCursor && qCursor.fingerprint !== fingerprint)) throw new CursorError("invalid_cursor");
         if (qCursor) args.cursor = { lastActivityAt: qCursor.lastActivityAt, sessionId: qCursor.sessionId, harness: qCursor.harness };
-        const rows = await directory.query(identity.orgId, identity.workspaceId, { ...args, terms });
+        const rows = await directory.query(identity.orgId, identity.workspaceId, { ...args, terms: effectiveTerms });
         if (rows === null) throw unsupported("directory_not_migrated");
         const page = directoryPage(rows, identity, limit, fingerprint, metadata);
         if (readyOnly) c.header(READY_ONLY_HEADER, "applied");
         return c.json({ sessions: page.sessions, nextCursor: page.nextCursor, correlationId: c.get("correlationId") });
       }
       // With q on, a `b96q1:` cursor belongs to a q read only.
-      if (queryOn && single(c, "cursor")?.startsWith(QUERY_CURSOR_PREFIX)) throw new CursorError("invalid_cursor");
+      if ((queryOn || filtersOn) && single(c, "cursor")?.startsWith(QUERY_CURSOR_PREFIX)) throw new CursorError("invalid_cursor");
       // The composite cursor exists only on the buffered path; a readyOnly page's cursor carries its
       // marker (decodeReadyListCursor); otherwise main's decoder, exactly.
       const composite = withBuffered ? decodeCompositeListCursor(single(c, "cursor")) : undefined;
