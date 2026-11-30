@@ -371,8 +371,16 @@ export const MODULE_GATE = ((): string => {
   }
 })();
 
-export const gateCommand = (path: string, files: string): string =>
-  `g=${shellWord(MODULE_GATE)}; { [ -n "$g" ] && [ -f "$g" ]; } || g=flows/lib/check-findings.mjs; node "$g" ${shellWord(path)} ${shellWord(files)}`;
+/**
+ * The findings gate's command: `sh -c` runs the same script as before (the module gate when present, else the tree's
+ * copy; nonzero on a malformed or missing file), with the gate, the findings path and the file list as "$1" "$2" "$3",
+ * each a single-quoted word. The command's first word is therefore `sh`, a real executable: the SDK's preflight
+ * (@relayflows/sdk probeNamedGate) probes the first command word of every subprocess_gate, skips an assignment-only
+ * segment, and the old form's next word was the reserved word `{`, which never resolves (gate_command_missing).
+ */
+export const gateCommandFor = (gate: string, path: string, files: string): string =>
+  `sh -c 'g=$1; { [ -n "$g" ] && [ -f "$g" ]; } || g=flows/lib/check-findings.mjs; node "$g" "$2" "$3"' sh ${shellWord(gate)} ${shellWord(path)} ${shellWord(files)}`;
+export const gateCommand = (path: string, files: string): string => gateCommandFor(MODULE_GATE, path, files);
 
 /** A reviewer's task, in lib/review.ts reviewerInputs' order; a second opinion covers the whole change. */
 export const reviewerTask = (root: string, preamble: string, lens: Lens, secondOpinion = false, aimMinutes?: number): string =>
