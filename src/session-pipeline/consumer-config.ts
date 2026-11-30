@@ -42,8 +42,18 @@
  *                                   `96bulls/org_1`) fails startup: it would
  *                                   double the org on every key
  *   PIPELINE_RECONCILE_LOOKBACK_MINUTES       reconcile window in minutes, default 30,
- *                                   minimum 1; must be greater than EVERY
+ *                                   minimum 1; must be greater than the effective
+ *                                   cadence (EVERY_MINUTES or EVERY_SECONDS, in seconds)
  *   CONSUMER_RECONCILE_EVERY_MINUTES          poll cadence in minutes, default 5, minimum 1
+ *   CONSUMER_RECONCILE_EVERY_SECONDS          opt-in poll cadence in seconds instead,
+ *                                   10..3600, plain digits only (no sign, leading
+ *                                   zero, exponent or whitespace). Unset or "" keeps
+ *                                   the minutes setting; set together with
+ *                                   CONSUMER_RECONCILE_EVERY_MINUTES fails startup.
+ *                                   Ticks never overlap: the next one starts no
+ *                                   sooner than this after the previous one STARTED,
+ *                                   and only once it finished (WORKER_IDLE_MS, default
+ *                                   1 s, is the polling granularity)
  *   PIPELINE_FANOUT                           off (only supported value: the self-host
  *                                   consumer is terminal and fans out nothing;
  *                                   postgres is refused)
@@ -114,6 +124,9 @@
  *                                   it stages the facts (migration 20261105062140); any other
  *                                   value fails startup. Never read by the hosted Lambda or
  *                                   the large-read worker
+ *   CONSUMER_BOUNDED_REPAIR_ENABLED           default false; true uses bounded durable repair
+ *                                   scheduling (docs/bounded-consumer-repair.md). This is not
+ *                                   a fresh-discovery or latency acceptance flag.
  *   ANALYTICS_SINK                            unset | "" | "noop" (default: no analytics) |
  *                                   "collector" (one installation-scoped
  *                                   session_pipeline.index_tick_completed per completed
@@ -123,6 +136,7 @@
  * Dormant (flag off): nothing else is read or required; the process idles
  * without opening the database. Errors name the variable, never its value.
  */
+import { boundedRepairEnabled, boundedRepairIds } from "./consumer-bounded-repair.ts";
 import { searchSecret } from "../shared/search-composition.ts";
 import { parseCompleteSince } from "../session-read-api/config.ts";
 import { destinationPolicy } from "../shared/destination-url.ts";
@@ -157,7 +171,10 @@ export type ConsumerServiceConfig =
       floorMs: number;
       keyPrefix: string;
       lookbackMinutes: number;
-      everyMinutes: number;
+      /** Effective reconcile cadence in seconds: CONSUMER_RECONCILE_EVERY_SECONDS, else CONSUMER_RECONCILE_EVERY_MINUTES x 60. */
+      everySeconds: number;
+      /** Default off: bounded durable repair, not a fresh discovery or latency guarantee. */
+      boundedRepair: boolean;
       fanout: "off";
       unhealthyFile: string;
       /** RELAYHISTORY_SELFHOST_OUTPUT_FACTS is exactly "true" (default off). */
@@ -186,6 +203,32 @@ export function strictMinutes(env: NodeJS.ProcessEnv, name: string, fallback: nu
   if (raw === undefined || raw === "") return fallback;
   const value = Number(raw);
   if (!Number.isInteger(value) || value < 1) throw new Error(`96bulls: ${name} must be an integer number of minutes, at least 1`);
+  return value;
+}
+
+export const CONSUMER_EVERY_MINUTES_VAR = "CONSUMER_RECONCILE_EVERY_MINUTES";
+export const CONSUMER_EVERY_SECONDS_VAR = "CONSUMER_RECONCILE_EVERY_SECONDS";
+export const CONSUMER_EVERY_SECONDS_MIN = 10;
+export const CONSUMER_EVERY_SECONDS_MAX = 3600;
+
+/**
+ * The effective reconcile cadence in seconds. CONSUMER_RECONCILE_EVERY_MINUTES
+ * keeps its exact legacy grammar (strictMinutes, default 5); the opt-in
+ * CONSUMER_RECONCILE_EVERY_SECONDS is plain digits without a leading zero, in
+ * CONSUMER_EVERY_SECONDS_MIN..MAX. Both set (non-empty) is a conflict. Errors
+ * name the variables, never a value.
+ */
+export function consumerReconcileEverySeconds(env: NodeJS.ProcessEnv): number {
+  const seconds = env[CONSUMER_EVERY_SECONDS_VAR];
+  if (seconds === undefined || seconds === "") return strictMinutes(env, CONSUMER_EVERY_MINUTES_VAR, 5) * 60;
+  const minutes = env[CONSUMER_EVERY_MINUTES_VAR];
+  if (minutes !== undefined && minutes !== "")
+    throw new Error(`pipeline consumer: set only one of ${CONSUMER_EVERY_MINUTES_VAR} and ${CONSUMER_EVERY_SECONDS_VAR}`);
+  const value = /^[1-9][0-9]{0,3}$/.test(seconds) ? Number(seconds) : NaN;
+  if (!(value >= CONSUMER_EVERY_SECONDS_MIN && value <= CONSUMER_EVERY_SECONDS_MAX))
+    throw new Error(
+      `pipeline consumer: ${CONSUMER_EVERY_SECONDS_VAR} must be an integer number of seconds, ${CONSUMER_EVERY_SECONDS_MIN} to ${CONSUMER_EVERY_SECONDS_MAX}`,
+    );
   return value;
 }
 
@@ -245,16 +288,22 @@ export function consumerServiceConfig(env: NodeJS.ProcessEnv = process.env): Con
   const fanout = env.PIPELINE_FANOUT ?? "off";
   if (fanout !== "off") throw new Error("pipeline consumer: PIPELINE_FANOUT must be off (the self-host consumer fans out nothing)");
   const lookbackMinutes = strictMinutes(env, "PIPELINE_RECONCILE_LOOKBACK_MINUTES", 30);
-  const everyMinutes = strictMinutes(env, "CONSUMER_RECONCILE_EVERY_MINUTES", 5);
-  if (lookbackMinutes <= everyMinutes)
-    throw new Error("pipeline consumer: PIPELINE_RECONCILE_LOOKBACK_MINUTES must be greater than CONSUMER_RECONCILE_EVERY_MINUTES");
+  const everySeconds = consumerReconcileEverySeconds(env);
+  // Late evidence is re-listed only while it is inside the window, so the
+  // window must outlast one full cadence, whichever unit set it.
+  if (lookbackMinutes * 60 <= everySeconds) {
+    const every = env[CONSUMER_EVERY_SECONDS_VAR] ? CONSUMER_EVERY_SECONDS_VAR : CONSUMER_EVERY_MINUTES_VAR;
+    throw new Error(`pipeline consumer: PIPELINE_RECONCILE_LOOKBACK_MINUTES must be greater than ${every}`);
+  }
   // Same parser as the reader: unset or malformed fails closed, never a silent 0.
   // The writer must record the reader's floor or partials lists every session as stale.
   const floorMs = parseCompleteSince(env.READ_API_COMPLETE_SINCE);
   const unhealthyFile = env.CONSUMER_UNHEALTHY_FILE ?? "/tmp/session-pipeline-consumer.unhealthy";
   const analytics = analyticsConfig(env, "selfhost");
+  const boundedRepair = boundedRepairEnabled(env);
+  if (boundedRepair) boundedRepairIds(backendId, keyPrefix, lookbackMinutes);
   return {
-    enabled: true, secret: parseConsumerSecret(secretText), searchBackend: backend, backendId, floorMs, keyPrefix, lookbackMinutes, everyMinutes, fanout, unhealthyFile,
+    enabled: true, secret: parseConsumerSecret(secretText), searchBackend: backend, backendId, floorMs, keyPrefix, lookbackMinutes, everySeconds, boundedRepair, fanout, unhealthyFile,
     outputFacts: env[CONSUMER_OUTPUT_FACTS_VAR] === "true",
     originLabels: messageOriginLabelsEnabled(env[MESSAGE_ORIGIN_LABELS_VAR]),
     searchPreRead: consumerSearchPreReadFromEnv(env),

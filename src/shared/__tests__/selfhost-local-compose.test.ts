@@ -338,12 +338,13 @@ describe("selfhost-local compose: the services' own config parsers accept it", (
     expect(config.searchBackend).toBe("postgres");
     expect(config.backendId).toBe("local-postgres");
     expect(config.keyPrefix).toBe("96bulls");
-    expect(config.everyMinutes).toBe(1);
+    expect(config.everySeconds).toBe(60); // CONSUMER_RECONCILE_EVERY_MINUTES "1"
     expect(config.lookbackMinutes).toBe(30);
     expect(config.floorMs).toBe(0);
     expect(config.secret.hoopdb_url).toStartWith("postgresql://search_consumer_runtime:");
     // Seeded faults the parser must refuse.
     expect(() => consumerServiceConfig({ ...env, CONSUMER_RECONCILE_EVERY_MINUTES: "30" })).toThrow("LOOKBACK_MINUTES must be greater");
+    expect(() => consumerServiceConfig({ ...env, CONSUMER_RECONCILE_EVERY_SECONDS: "30" })).toThrow("set only one of");
     expect(() => consumerServiceConfig({ ...env, SEARCH_INDEX_BACKEND: "pgvector" })).toThrow("SEARCH_INDEX_BACKEND");
     expect(() => consumerServiceConfig({ ...env, PIPELINE_KEY_PREFIX: "" })).toThrow("PIPELINE_KEY_PREFIX");
   });
