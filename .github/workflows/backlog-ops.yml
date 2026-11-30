@@ -13,7 +13,9 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && format('backlog ops {0
 # (the two-phase cutover's phase B) bind a full backfill-execute (full_backfill_run) and run all three sections, the
 # revisions only since t = that run's created_at minus a fixed margin, computed by the gate from the GitHub API (the
 # recheck step's output revisions_since_ms, never an input); a drain may bind a fresh catch-up beside its FULL as it
-# binds a refresh. The optional org scope is the
+# binds a refresh. marker-dry/-execute write each scoped org's fence-authority marker without the W2 hold, after its
+# catch-up and before its drain (bound to that catch-up and its FULL; the execute's confirmation ends with the
+# dispatcher's ATTEST clause; docs/backlog-ops-workflow.md "The marker without the hold"). The optional org scope is the
 # environment SECRET BACKLOG_OPS_ORGS (a secret, not a variable, so this public repository's logs mask it): unset or
 # empty runs every org; an execute refuses unless its bound runs carry the same scope (src/session-ingest/backlog-ops.ts).
 # Path B (default off) is the SECRET BACKLOG_OPS_NO_HEAD_PARITY_ORGS and the variable BACKLOG_OPS_NO_HEAD_PARITY_MAX_AGE_SECONDS,
@@ -29,7 +31,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [backfill-dry, backfill-execute, export-dry, export-execute, drain-dry, drain-execute, presence-dry, backfill-refresh-dry, backfill-refresh-execute, backfill-catchup-dry, backfill-catchup-execute]
+        options: [backfill-dry, backfill-execute, export-dry, export-execute, drain-dry, drain-execute, presence-dry, backfill-refresh-dry, backfill-refresh-execute, backfill-catchup-dry, backfill-catchup-execute, marker-dry, marker-execute]
         default: backfill-dry
         required: true
       sha:
@@ -41,7 +43,7 @@ on:
         type: string
         default: ""
       backfill_run:
-        description: export-execute and drain-execute - a successful backfill-execute run at the same sha (the drain's under 3h old); empty otherwise
+        description: export-execute and drain-execute - a successful backfill-execute run at the same sha (the drain's under 3h old); marker-dry/-execute - the backfill-catchup-execute (under 3h old); empty otherwise
         type: string
         default: ""
       export_run:
@@ -49,7 +51,7 @@ on:
         type: string
         default: ""
       full_backfill_run:
-        description: backfill-catchup-dry/-execute (required) - the full backfill-execute (under 24h old) the catch-up follows; drain-execute (optional) - the one backfill_run, then a refresh or catch-up execute, follows; empty otherwise
+        description: backfill-catchup-dry/-execute and marker-dry/-execute (required) - the full backfill-execute (under 24h old) the catch-up follows; drain-execute (optional) - the one backfill_run, then a refresh or catch-up execute, follows; empty otherwise
         type: string
         default: ""
       max_objects:
@@ -65,7 +67,7 @@ on:
         type: string
         default: ""
       confirmation:
-        description: 'Execute: <MODE uppercase> <sha> DRY <dry_run> [BACKFILL <backfill_run>] [FULL <full_backfill_run>] [EXPORT <export_run>] (catch-up: BACKFILL-CATCHUP-EXECUTE <sha> DRY <dry_run> FULL <full_backfill_run>). Dry modes: empty'
+        description: 'Execute: <MODE uppercase> <sha> DRY <dry_run> [BACKFILL <backfill_run>] [FULL <full_backfill_run>] [EXPORT <export_run>] (catch-up: BACKFILL-CATCHUP-EXECUTE <sha> DRY <dry_run> FULL <full_backfill_run>; marker: MARKER-EXECUTE <sha> DRY <dry_run> BACKFILL <backfill_run> FULL <full_backfill_run> ATTEST worker_http_admission_off,control_mirror_on,rearm_sweeper_live). Dry modes: empty'
         type: string
         default: ""
   pull_request:
@@ -86,6 +88,10 @@ on:
       - src/session-ingest/upload-fence-backfill.ts
       - src/session-ingest/__tests__/buffered-drain.test.ts
       - src/session-ingest/__tests__/upload-fence-backfill.pglite.test.ts
+      - scripts/fence-authority-marker.ts
+      - src/session-ingest/fence-authority-marker.ts
+      - src/session-ingest/revision-reshard.ts
+      - src/session-ingest/__tests__/fence-authority-marker*
   push:
     branches: [main]
     paths:
@@ -105,6 +111,10 @@ on:
       - src/session-ingest/upload-fence-backfill.ts
       - src/session-ingest/__tests__/buffered-drain.test.ts
       - src/session-ingest/__tests__/upload-fence-backfill.pglite.test.ts
+      - scripts/fence-authority-marker.ts
+      - src/session-ingest/fence-authority-marker.ts
+      - src/session-ingest/revision-reshard.ts
+      - src/session-ingest/__tests__/fence-authority-marker*
 
 permissions:
   contents: read
@@ -149,6 +159,8 @@ jobs:
         run: bun install --frozen-lockfile
       - name: Contract, gate and workflow tests (no credentials)
         run: bun test --timeout 120000 ./src/session-ingest/__tests__/backlog-ops.test.ts
+      - name: The no-hold fence-authority marker (scratch stores, no credentials)
+        run: bun test --timeout 120000 ./src/session-ingest/__tests__/fence-authority-marker.test.ts
       - name: Relocated-ledger stores and fork guard of the backfill and the drain (in-process fake buckets, no credentials)
         run: bun test --timeout 120000 ./src/session-ingest/__tests__/ledger-tool-store.test.ts
       - name: The drain and the backfill end to end, routed and single-bucket (scratch stores, in-process PGlite, no credentials)
@@ -223,8 +235,8 @@ jobs:
           repository: ${{ github.repository }}
           run-id: ${{ inputs.dry_run }}
           github-token: ${{ github.token }}
-      - name: Download the bound backfill's receipt (export-execute, drain-execute)
-        if: inputs.mode == 'export-execute' || inputs.mode == 'drain-execute'
+      - name: Download the bound backfill's receipt (export-execute, drain-execute; the marker modes' catch-up)
+        if: inputs.mode == 'export-execute' || inputs.mode == 'drain-execute' || startsWith(inputs.mode, 'marker-')
         uses: actions/download-artifact@v4
         with:
           name: backlog-ops-receipt
@@ -232,8 +244,8 @@ jobs:
           repository: ${{ github.repository }}
           run-id: ${{ inputs.backfill_run }}
           github-token: ${{ github.token }}
-      - name: Download the bound full backfill's receipt (drain-execute with full_backfill_run, backfill-catchup-*)
-        if: (inputs.mode == 'drain-execute' || startsWith(inputs.mode, 'backfill-catchup-')) && inputs.full_backfill_run != ''
+      - name: Download the bound full backfill's receipt (drain-execute with full_backfill_run, backfill-catchup-*, marker-*)
+        if: (inputs.mode == 'drain-execute' || startsWith(inputs.mode, 'backfill-catchup-') || startsWith(inputs.mode, 'marker-')) && inputs.full_backfill_run != ''
         uses: actions/download-artifact@v4
         with:
           name: backlog-ops-receipt
