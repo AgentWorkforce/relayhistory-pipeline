@@ -4,6 +4,7 @@
  */
 import { ingestOrgAdmissionHold, lastBody as holdLastBody } from "../../../scripts/sessions-function-boundary/lanes/ingest-org-admission-hold.ts";
 import { ingestOrgErasureHistory } from "../../../scripts/sessions-function-boundary/lanes/ingest-org-erasure-history.ts";
+import { publicationGcOrigin } from "../../../scripts/sessions-function-boundary/lanes/publication-gc-origin.ts";
 import { afterEach, describe, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -184,6 +185,10 @@ function previousReleaseAcl(laterSteps: ReadonlyArray<{ path: string; name?: str
   const laterFns = new Set(laterSteps.flatMap((s) => [
     ...[...readFileSync(s.path, "utf8").matchAll(/\bCREATE\s+FUNCTION\s+(sessions\.\w+)\s*\(/gi)].map((m) => m[1]!.toLowerCase()),
     ...(RETAINED_BY_ROLLBACK[s.name ?? ""] ?? []).filter((k) => k.startsWith("function:")).map((k) => k.slice("function:".length)),
+    // 062590 declares a NEW claim_origin with CREATE OR REPLACE. The lane's new-function
+    // inventory excludes only its introduced functions, never its seven legacy replacements.
+    ...(s.name === "upstream:20261105062590_publication_gc_origin.sql"
+      ? Object.keys(publicationGcOrigin.functions).map((fn) => fn.slice(0, fn.indexOf("("))) : []),
   ]));
   const laterRels = new Set(laterSteps.flatMap((s) =>
     [...readFileSync(s.path, "utf8").matchAll(
@@ -243,6 +248,21 @@ async function previousReleaseModel(
     },
   };
 }
+
+test("previous-release ACL projection excludes only 062590 introduced functions, preserving all legacy replacements", async () => {
+  const current = await migrateGuards.sessionsFunctionAclManifest();
+  const catalog = migrateGuards.runtimeApplicationAclCatalog();
+  const projected = previousReleaseAcl([{ name: "upstream:20261105062590_publication_gc_origin.sql", path: join(root, "supabase/migrations/20261105062590_publication_gc_origin.sql") }], current, catalog);
+  for (const fn of Object.keys(publicationGcOrigin.functions)) {
+    expect(projected.laterFns.has(fn.slice(0, fn.indexOf("(")))).toBe(true);
+    expect(projected.previousManifest[fn]).toBeUndefined();
+    expect(projected.previousCatalog.functions).not.toContain(fn);
+  }
+  for (const fn of Object.keys(publicationGcOrigin.replaces!)) {
+    expect(projected.laterFns.has(fn.slice(0, fn.indexOf("(")))).toBe(false);
+    expect(projected.previousManifest[fn]).toEqual(current[fn]);
+  }
+});
 
 describe("HOOPDB_DB_MODE profile (no default, no host inference)", () => {
   const base = {
