@@ -6,7 +6,7 @@ import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import { ObjectStoreError, objectKey, readAll, type ObjectStore } from "../../shared/vendor.ts";
 import { applyFenceChange, entryForgotten, fenceEpoch, isDeleted, isDeletedForAdmission, newFence, revisionShard, s3ControlMirror, s3LedgerKeys, s3LedgerObjects, sessionKeyHash, type FenceDoc } from "../ledger-s3.ts";
 import type { OrderedControlInput } from "../ledger.ts";
-import { SLOTS_ORG_READ_MAX_ROWS, backfillUploadFences, readBackfillFingerprint, scopedSql, type BackfillOptions, type BackfillSql } from "../upload-fence-backfill.ts";
+import { SLOTS_ORG_READ_MAX_ROWS, backfillUploadFences, backfillUserQueries, readBackfillFingerprint, scopedSql, type BackfillOptions, type BackfillSql } from "../upload-fence-backfill.ts";
 import { DB_HEARTBEAT_MS, parseBackfillArgs, redactedReason, runBackfill } from "../../../scripts/upload-fence-backfill.ts";
 import { TOOL_HOME_RECHECK_MS, toolLedgerBucket } from "../ledger-tool-store.ts";
 import { MARKER_CONTROLS_SQL, MARKER_REVISION_ROWS_SQL, MARKER_SLOT_ROWS_SQL } from "../fence-authority-marker.ts";
@@ -1011,6 +1011,20 @@ describe("S3 ledger backfill (0005 step 0, #580 formats)", () => {
     // The LIMIT bounds the read (the marker refuses above MARKER_POPULATION_MAX_ROWS).
     const one = await readBackfillFingerprint(recordingSql([]), ["org-a"], { extra: [[MARKER_SLOT_ROWS_SQL, [["org-a"], 1]]] });
     expect(one.extra[0]!.length).toBe(1);
+  });
+
+  test("backfillUserQueries (the marker's every-user check): exactly the users the fences section counts, for one org", async () => {
+    await own(A, "origin-1", "claude", "sess-1");
+    await rev(B, "origin-1", "rec-1", 3, "claude", "sess-1");
+    await rev(C, "origin-3", "rec-9", 1, "claude", "sess-9");
+    await slot(A, "origin-1", "rec-2", B.userId, "claude", "sess-1", 4, hex("a"));
+    await db.query(`INSERT INTO sessions.upload_resets (org_id, workspace_id, user_id, request_id) VALUES ('org-a', 'ws-a', 'user-9', 'r1')`);
+    const summary = await run(scratch(), { orgs: ["org-a"], dryRun: true });
+    const got = await readBackfillFingerprint(recordingSql([]), ["org-a"], { extra: backfillUserQueries("org-a") });
+    const users = new Set(got.extra.flat().map((r) => JSON.stringify([r.org_id, r.workspace_id, r.user_id])));
+    expect(users.size).toBe(summary.users);
+    expect([...users].sort()).toEqual([["org-a", "ws-a", "user-1"], ["org-a", "ws-a", "user-2"], ["org-a", "ws-a", "user-9"]].map((u) => JSON.stringify(u)));
+    expect(() => backfillUserQueries("../x")).toThrow("backfill_org_invalid");
   });
 
   test("the marker's controls read (MARKER_CONTROLS_SQL): the scope's latest deletion and reset in ms, 0 when none, other orgs ignored", async () => {

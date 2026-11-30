@@ -242,6 +242,15 @@ SELECT org_id, workspace_id, user_id FROM k`;
 }
 const BATCH_USERS = `SELECT DISTINCT org_id, workspace_id, user_id FROM sessions.ingest_batches WHERE ${SCOPE}`;
 /**
+ * The fences section's user enumeration for ONE org, as a scoped run sends it: USER_SOURCES' loose index scans plus the
+ * ingest_batches DISTINCT (each row org_id, workspace_id, user_id). The fence-authority marker runs these in its own
+ * read-only snapshot to check every user the backfill would have given a fence.
+ */
+export function backfillUserQueries(org: string): [string, unknown[]][] {
+  if (!ORG.test(org)) throw new Error("backfill_org_invalid");
+  return [...USER_SOURCES.map((src) => [usersSkipScan(src, true), [org]] as [string, unknown[]]), [scopedSql(BATCH_USERS, true), [[org]]]];
+}
+/**
  * Deletions, each with the user's control watermark from the SAME snapshot (finding 8): how many control epochs the
  * user's SQL receipts span, that epoch, and the latest receipt version on it.
  */

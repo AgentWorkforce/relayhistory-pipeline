@@ -71,7 +71,7 @@ import { checkIndexEntryInput, fenceAuthorityStopKey, hasPendingReset, isDeleted
 import type { LedgerRecord } from "./ledger.ts";
 import { reshardRevisions, type ReshardSummary } from "./revision-reshard.ts";
 import { freshSweeperPass, type FreshSweeperPassRefusal, type RearmPassExpectation } from "./rearm-sweeper-receipt.ts";
-import { readBackfillFingerprint, type BackfillFingerprint, type BackfillSql } from "./upload-fence-backfill.ts";
+import { backfillUserQueries, readBackfillFingerprint, type BackfillFingerprint, type BackfillSql } from "./upload-fence-backfill.ts";
 import { BACKLOG_OPS_CATCHUP_MARGIN_MS, BACKLOG_OPS_FINGERPRINT_FIELDS, BACKLOG_OPS_FRESH_BACKFILL_MS, MARKER_ATTESTATIONS, MARKER_ATTEST_CLAUSE,
   type MarkerAttestation } from "./backlog-ops.ts";
 
@@ -80,7 +80,7 @@ export { MARKER_ATTESTATIONS, MARKER_ATTEST_CLAUSE, type MarkerAttestation };
 
 export const MARKER_ORG_CODES = [
   "fence_authority_stopped", "marker_sql_moved", "marker_sql_controls_moved", "marker_invalid_present", "marker_unreadable",
-  "rearm_sweeper_unproven", "marker_controls_pending", "revision_layout_unverified", "revision_layout_unreadable", "revision_layout_incomplete",
+  "rearm_sweeper_unproven", "marker_controls_pending", "marker_controls_unreadable", "revision_layout_unverified", "revision_layout_unreadable", "revision_layout_incomplete",
   "revision_population_mismatch", "revision_population_too_large", "revision_population_invalid",
   "marker_deadline_passed", "marker_write_failed", "marker_readback_mismatch", "marker_conflict",
 ] as const;
@@ -114,6 +114,66 @@ export interface MarkerSummary {
   reshard: { listed: number; legacy_shards: number; entries: number; verified: number; missing: number; invalid: number; failed: number };
   /** The revision population (verifyRevisionPopulation): SQL rows read, distinct records expected, and what the shards hold. */
   population: PopulationSummary;
+  /** Every user of the org, checked for unresolved controls (checkOrgControls). */
+  controls: ControlsSummary;
+}
+export interface ControlsSummary {
+  /** Users from the backfill's own SQL enumeration (the fences section's users). */
+  sql_users: number;
+  /** Fence objects found under the org's admission prefix (the routed store's listing). */
+  fence_objects: number;
+  /** Distinct fence keys checked (the union of both), absent fences, unresolved ones, unreadable ones. */
+  users: number; absent: number; pending: number; unreadable: number;
+}
+
+/** A user's fence under an org's admission prefix: `<root>/.admission-inbox/<org>/v1/ws=<ws>/m=srv_<32 hex>/upload-fences.json`. */
+const FENCE_KEY = /^[^/]+\/\.admission-inbox\/[^/]+\/v1\/ws=[^/]+\/m=srv_[0-9a-f]{32}\/upload-fences\.json$/u;
+
+/**
+ * Every user of `org`, checked for an unresolved control (markerFenceUnresolved), whatever rows they have: the union of
+ * (a) the users the backfill's fences section enumerates (backfillUserQueries, run in the marker's snapshot: `users`),
+ * each mapped to its fence key with ledger-s3's keysFor, and (b) every `upload-fences.json` found by listing the org's
+ * admission prefix through the routed store. Each fence is read with ledger-s3's readFence: absent counts as no control,
+ * unreadable (or a key keysFor refuses) as `unreadable`. The caller refuses on any pending or unreadable.
+ */
+export async function checkOrgControls(store: ObjectStore, keyRoot: string, org: string, users: Record<string, unknown>[], concurrency = 8): Promise<ControlsSummary> {
+  const io = s3LedgerObjects(store, keyRoot);
+  const c: ControlsSummary = { sql_users: 0, fence_objects: 0, users: 0, absent: 0, pending: 0, unreadable: 0 };
+  const keys = new Set<string>();
+  const seen = new Set<string>();
+  for (const u of users) {
+    const k = JSON.stringify([u.workspace_id, u.user_id]);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    c.sql_users++;
+    if (u.org_id !== org || typeof u.workspace_id !== "string" || !id(u.user_id)) { c.unreadable++; continue; }
+    try { keys.add(io.keysFor({ orgId: org, workspaceId: u.workspace_id, userId: u.user_id }).fence); } catch { c.unreadable++; }
+  }
+  const prefix = `${keyRoot}/.admission-inbox/${org}/`;
+  let cursor: string | undefined;
+  do {
+    const page = await store.list(objectKey(prefix.replace(/\/$/u, "")), cursor);
+    for (const item of page.items) {
+      const key = String(item.key);
+      if (!key.startsWith(prefix) || !FENCE_KEY.test(key)) continue;
+      c.fence_objects++;
+      keys.add(key);
+    }
+    cursor = page.nextCursor;
+  } while (cursor);
+  const all = [...keys];
+  c.users = all.length;
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(concurrency, all.length) }, async () => {
+    while (next < all.length) {
+      const key = all[next++]!;
+      let read;
+      try { read = await io.readFence(key); } catch { c.unreadable++; continue; }
+      if (read.state !== "present") c.absent++;
+      else if (markerFenceUnresolved(read.fence)) c.pending++;
+    }
+  }));
+  return c;
 }
 export interface PopulationSummary {
   /** ingest_record_revisions and owned slot rows read for the org. */
@@ -342,7 +402,7 @@ const validFingerprint = (f: unknown): f is BackfillFingerprint => !!f && typeof
 type OrgVerdict = { verdict: "ready" | "present" | "written" } | { verdict: "refused"; code: MarkerOrgCode; rearm?: RearmReason };
 
 async function oneOrg(o: MarkerRunOptions, org: string, now: () => number, summary: MarkerSummary,
-  rows: { revisions: Record<string, unknown>[]; slots: Record<string, unknown>[] }): Promise<OrgVerdict> {
+  rows: { revisions: Record<string, unknown>[]; slots: Record<string, unknown>[]; users: Record<string, unknown>[] }): Promise<OrgVerdict> {
   const key = orgFenceAuthorityKey(o.keyRoot, org);
   let existing: Read;
   try { existing = await readKey(o.store, key); } catch { return { verdict: "refused", code: "marker_unreadable" }; }
@@ -366,6 +426,13 @@ async function oneOrg(o: MarkerRunOptions, org: string, now: () => number, summa
     summary.reshard[k] += n;
   }
   if (v.missing !== 0 || v.invalid !== 0 || v.failed !== 0) return { verdict: "refused", code: "revision_layout_unverified" };
+  // Every user of the org (SQL's and the store's), whatever rows they have: no unresolved control, every fence readable.
+  let controls: ControlsSummary;
+  try { controls = await checkOrgControls(o.store, o.keyRoot, org, rows.users, o.concurrency ?? 8); }
+  catch { return { verdict: "refused", code: "marker_controls_unreadable" }; }
+  summary.controls = controls;
+  if (controls.unreadable !== 0) return { verdict: "refused", code: "marker_controls_unreadable" };
+  if (controls.pending !== 0) return { verdict: "refused", code: "marker_controls_pending" };
   // The revision population: every record the backfill writes for the org is in its 4096-layout shard.
   if (rows.revisions.length > MARKER_POPULATION_MAX_ROWS || rows.slots.length > MARKER_POPULATION_MAX_ROWS)
     return { verdict: "refused", code: "revision_population_too_large" };
@@ -432,6 +499,7 @@ export async function runFenceAuthorityMarker(o: MarkerRunOptions): Promise<Mark
     reshard: { listed: 0, legacy_shards: 0, entries: 0, verified: 0, missing: 0, invalid: 0, failed: 0 },
     population: { revision_rows: 0, slot_rows: 0, invalid_rows: 0, deleted_rows: 0, expected: 0, covered: 0, missing: 0, users_without_fence: 0,
       users_with_pending_controls: 0, shards_read: 0, shards_found: 0, shards_mismatched: 0 },
+    controls: { sql_users: 0, fence_objects: 0, users: 0, absent: 0, pending: 0, unreadable: 0 },
   };
   const refuseAll = (code: MarkerOrgCode) => { summary.orgs_refused = o.orgs.length; summary.refused_codes[code] = o.orgs.length; return summary; };
   let stop: Read;
@@ -444,8 +512,9 @@ export async function runFenceAuthorityMarker(o: MarkerRunOptions): Promise<Mark
   // The SQL proof, once, one snapshot: the fingerprint unchanged since the catch-up, and no control since it began.
   let read;
   const lim = MARKER_POPULATION_MAX_ROWS + 1;
+  const userQueries = backfillUserQueries(o.orgs[0]!);
   try { read = await readBackfillFingerprint(o.sql, o.orgs, { extra: [[MARKER_CONTROLS_SQL, [[...o.orgs]]], [MARKER_REVISION_ROWS_SQL, [[...o.orgs], lim]],
-    [MARKER_SLOT_ROWS_SQL, [[...o.orgs], lim]]] }); }
+    [MARKER_SLOT_ROWS_SQL, [[...o.orgs], lim]], ...userQueries] }); }
   catch { return refuseRun("marker_sql_unreadable"); }
   if (BACKLOG_OPS_FINGERPRINT_FIELDS.some((k) => read.fingerprint[k] !== e.fingerprint[k])) { summary.sql = "moved"; return refuseAll("marker_sql_moved"); }
   const c = read.extra[0]?.[0], deletionMs = num(c?.deletion_ms), resetMs = num(c?.reset_ms);
@@ -455,7 +524,8 @@ export async function runFenceAuthorityMarker(o: MarkerRunOptions): Promise<Mark
   summary.sql = "unchanged";
   // One org at a time: a marker is one small object, and the verify already runs its own concurrency.
   for (const org of o.orgs) {
-    const r = await oneOrg(o, org, now, summary, { revisions: read.extra[1] ?? [], slots: read.extra[2] ?? [] });
+    const r = await oneOrg(o, org, now, summary, { revisions: read.extra[1] ?? [], slots: read.extra[2] ?? [],
+      users: read.extra.slice(3).flat() });
     if (r.verdict === "refused") {
       summary.orgs_refused++; summary.refused_codes[r.code]++;
       if (r.rearm) summary.rearm_refusals[r.rearm]++;
