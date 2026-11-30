@@ -119,6 +119,9 @@ must cite evidence ids that the scorer checks.
      only when it resolves to one full hash across the repository's forge facts (branches, PRs and commit
      history together). An unresolved or ambiguous abbreviation never links sessions or grants branch,
      PR or default-branch credit.
+     Positive abbreviation credit also needs an identity witness strictly before the replay cut: the
+     commit's history, a branch's dated tip, a PR's dated merge, or dated integration/revert metadata.
+     Future and undated identities can refuse collisions but cannot create historical credit.
    - Review rounds of one branch (`-r2`, `-v3`) share a key. A branch name cut off mid-word never links.
    - A Codex approval assessor (a session whose first human message, by time, opens with the harness's
      specific "The following is the Codex agent history whose request action you are assessing" or

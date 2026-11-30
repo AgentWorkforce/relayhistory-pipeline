@@ -45,6 +45,57 @@ describe("commit identity", () => {
     expect(withCommitBranches(facts("s", { commits: ["abcdef1"] }), elsewhere, cut).keys.branches).toEqual([]);
   });
 
+  test("a future-only identity cannot create a historical abbreviation link", () => {
+    const sessions = [facts("short", { commits: ["abcdef1"] }), facts("full", { commits: [A] })];
+    const empty: ForgeFacts = { prs: [], flags: [], commits: [] };
+    const build = (repository: ForgeFacts) => buildFeatures(sessions, { asOf: cut, forge: repository });
+    expect(build(empty)).toHaveLength(2);
+    for (const at of [cut, "2026-12-01T00:00:00.000Z"]) {
+      const features = build({ ...empty, commits: [{ sha: A, at, onDefaultBranch: false }] });
+      expect(features).toHaveLength(2);
+      expect(features.flatMap((f) => f.links)).toEqual([]);
+    }
+    const known = build({ ...empty, commits: [{ sha: A, at: "2026-10-01T10:30:00.000Z", onDefaultBranch: false }] });
+    expect(known).toHaveLength(1);
+    expect(known[0]!.links).toMatchObject([{ signal: "commit", value: A }]);
+    // A future collision may deny an abbreviation; it must never make it resolvable.
+    expect(build({ ...empty, commits: [
+      { sha: A, at: "2026-10-01T10:30:00.000Z", onDefaultBranch: false },
+      { sha: B, at: "2026-12-01T00:00:00.000Z", onDefaultBranch: false },
+    ] })).toHaveLength(2);
+  });
+
+  test("branch and transition identities require their own pre-cut witnesses", () => {
+    const sessions = [facts("short", { commits: ["abcdef1"] }), facts("full", { commits: [A] })];
+    const repositories = (at: string): ForgeFacts[] => [
+      { prs: [], flags: [], commits: [], branches: [{ ...branch("review/dated", A), tipAt: at }] },
+      { prs: [], flags: [], commits: [{ sha: sha("f"), at: "2026-12-01T00:00:00.000Z", onDefaultBranch: false, revertedBy: A, revertedAt: at }] },
+      { prs: [], flags: [], commits: [{ sha: sha("f"), at: "2026-12-01T00:00:00.000Z", onDefaultBranch: false, transitions: [{ kind: "landed", by: A, at }] }] },
+    ];
+    for (const at of [cut, "2026-12-01T00:00:00.000Z", "2026-10-01T10:30:00.000Z", "2026-11-01T00:30:00+01:00"])
+      for (const repository of repositories(at)) {
+        const features = buildFeatures(sessions, { asOf: cut, forge: repository });
+        expect(features).toHaveLength(Date.parse(at) < Date.parse(cut) ? 1 : 2);
+      }
+  });
+
+  test("PR lists and integration identities need dated pre-cut evidence", () => {
+    const sessions = [facts("short", { commits: ["abcdef1"] }), facts("full", { commits: [A] })];
+    const openedAt = "2026-10-01T00:00:00.000Z";
+    const repositories = (at: string | null): ForgeFacts[] => [
+      { flags: [], branches: [], commits: [], prs: [{ ref: "https://github.com/example/widgets/pull/1", state: "merged", at: openedAt, mergedAt: at, commits: [A] }] },
+      { flags: [], branches: [], commits: [], prs: [{ ref: "https://github.com/example/widgets/pull/1", state: "merged", at: openedAt, mergedAt: at, mergeCommit: A }] },
+      { flags: [], prs: [], commits: [{ sha: sha("f"), at: openedAt, onDefaultBranch: true, defaultAt: at, mergedBy: A }] },
+      { flags: [], prs: [], commits: [], branches: [{ name: "review/landed", landed: true, landedAt: at, tipAt: "2026-12-01T00:00:00.000Z", landedBy: A }] },
+      { flags: [], prs: [], commits: [], branches: [{ name: "review/landed", landed: true, landedAt: at, tipAt: "2026-12-01T00:00:00.000Z", landedBy: sha("f"), landedMerge: A }] },
+    ];
+    for (const at of [null, cut, "2026-12-01T00:00:00.000Z", "2026-10-01T10:30:00.000Z", "2026-11-01T00:30:00+01:00"])
+      for (const repository of repositories(at)) {
+        const features = buildFeatures(sessions, { asOf: cut, forge: repository });
+        expect(features).toHaveLength(at !== null && Date.parse(at) < Date.parse(cut) ? 1 : 2);
+      }
+  });
+
   test("a uniquely resolved abbreviation links by the full forge identity", () => {
     const unique = { ...forge, branches: [], commits: [{ sha: A, at: "2026-10-01T10:30:00.000Z", onDefaultBranch: false }] };
     const features = buildFeatures([facts("short", { commits: ["abcdef1"] }), facts("full", { commits: [A] })], { asOf: cut, forge: unique });
