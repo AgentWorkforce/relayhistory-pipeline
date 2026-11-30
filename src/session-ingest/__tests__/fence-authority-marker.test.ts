@@ -19,6 +19,7 @@ import {
   MarkerRunRefusal,
   markerFenceUnresolved,
   markerRunPassed,
+  verifyRevisionPopulation,
   orgMarkerDoc,
   runFenceAuthorityMarker,
   type MarkerEvidence,
@@ -43,7 +44,7 @@ const passOk: typeof freshSweeperPass = async () => ({ ok: true, ageMs: 1, recei
 
 /** A read-only SQL client answering the fingerprint's and the controls' reads, recording every statement. */
 function fakeSql(over: { fp?: Partial<BackfillFingerprint>; deletionMs?: number; resetMs?: number; readOnly?: string; fail?: boolean;
-  revisionRows?: Record<string, unknown>[]; slotRows?: Record<string, unknown>[] } = {}) {
+  revisionRows?: Record<string, unknown>[]; slotRows?: Record<string, unknown>[]; users?: Record<string, unknown>[] } = {}) {
   const log: string[] = [];
   const fp = { ...FP, ...over.fp };
   const sql: BackfillSql = {
@@ -54,6 +55,9 @@ function fakeSql(over: { fp?: Partial<BackfillFingerprint>; deletionMs?: number;
       // The population reads (MARKER_REVISION_ROWS_SQL / MARKER_SLOT_ROWS_SQL), before the fingerprint's own.
       if (text === MARKER_REVISION_ROWS_SQL) return { rows: over.revisionRows ?? [] };
       if (text === MARKER_SLOT_ROWS_SQL) return { rows: over.slotRows ?? [] };
+      // The fences section's user enumeration (backfillUserQueries): the given users, from the first source only.
+      if (text.includes("WITH RECURSIVE")) return { rows: text.includes("FROM sessions.upload_deletions") ? over.users ?? [] : [] };
+      if (text.includes("FROM sessions.ingest_batches")) return { rows: [] };
       if (text.includes("FROM sessions.ingest_record_revisions"))
         return { rows: [{ n: String(fp.revisions_count), max_ms: String(fp.revisions_max_updated_ms), h: String(fp.revisions_hash) }] };
       if (text.includes("FROM sessions.ingest_session_ownership")) return { rows: [{ n: String(fp.ownership_count), h: String(fp.ownership_hash) }] };
@@ -93,7 +97,8 @@ test("dry run: every org ready, nothing written, the SQL proof in one READ ONLY 
   expect(log.at(-1)).toBe("ROLLBACK");
   expect(log.filter((l) => l.startsWith("BEGIN")).length).toBe(1);
   expect(log.some((l) => /\b(INSERT|UPDATE|DELETE)\b/u.test(l))).toBe(false);
-  expect(log.filter((l) => l.includes("FROM sessions.ingest_")).every((l) => l.includes("org_id = ANY($1::text[])") && !l.includes("IS NULL OR"))).toBe(true);
+  // Every read scoped to the org (the array form, or the user scans' single-org form), never the "IS NULL OR" form.
+  expect(log.filter((l) => l.includes("FROM sessions.")).every((l) => (l.includes("org_id = ANY($1::text[])") || l.includes("org_id = $1::text")) && !l.includes("IS NULL OR"))).toBe(true);
   expect(log).toContain(MARKER_REVISION_ROWS_SQL);
   expect(log).toContain(MARKER_SLOT_ROWS_SQL);
   expect(() => countsOnly(s)).not.toThrow();
@@ -410,8 +415,11 @@ test("controls: a pending (provisional) disable never removes a record, and any 
   let puts = 0;
   const counting = wrap(a, { put: async (key, body, opts) => { puts++; return a.put(key, body, opts); } });
   const sa = await popRun(counting, { slotRows: [slotRow("origin-1", "rec-1", 3)] }, 1);
-  expect(sa).toMatchObject({ orgs_written: 0, orgs_refused: 1, refused_codes: { marker_controls_pending: 1 },
-    population: { users_with_pending_controls: 1, deleted_rows: 0, expected: 1, covered: 0, missing: 1 } });
+  // The org-wide check refuses first (controls.pending); the pending disable never shrank anything.
+  expect(sa).toMatchObject({ orgs_written: 0, orgs_refused: 1, refused_codes: { marker_controls_pending: 1 }, controls: { pending: 1 } });
+  // The population alone (ledger-s3 isDeleted only): the record stays expected, the pending user counted.
+  const popA = await verifyRevisionPopulation(a, ROOT, ORG1, { revisions: [], slots: [slotRow("origin-1", "rec-1", 3)] });
+  expect(popA).toMatchObject({ users_with_pending_controls: 1, deleted_rows: 0, expected: 1, covered: 0, missing: 1 });
   expect(puts).toBe(0);
   expect(await get(a, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
   // 2. The pending disable clears without committing: the record is still required. Absent: refused; present: passes.
@@ -440,6 +448,40 @@ test("controls: a pending (provisional) disable never removes a record, and any 
   expect(markerFenceUnresolved({ ...newFence(), v: 2, pending: pendingSel } as never)).toBe(true);
   expect(markerFenceUnresolved({ ...newFence(), resets: 2, resetsCompleted: 1 })).toBe(true);
   expect(markerFenceUnresolved({ ...newFence(), resets: 1, resetsCompleted: 1, resetRequests: { r: 1 } })).toBe(false);
+});
+
+test("controls cover EVERY user of the org: a fence with no SQL rows (found by listing, or named by SQL) is checked; unreadable refuses", async () => {
+  const T2 = { orgId: ORG1, workspaceId: "ws-2", userId: "user-2" };
+  const pendingReset = { v: 2, pending: { "1:2:def": { kind: "reset", requestId: "req-1" } } };
+  // A user with a pending reset and no SQL rows at all, found only by listing the org's admission prefix.
+  const a = fresh();
+  await fence(a, pendingReset as never, T2);
+  let puts = 0;
+  const counting = wrap(a, { put: async (key, body, opts) => { puts++; return a.put(key, body, opts); } });
+  const sa = await popRun(counting, {}, 0);
+  expect(sa).toMatchObject({ orgs_written: 0, orgs_refused: 1, refused_codes: { marker_controls_pending: 1 },
+    controls: { sql_users: 0, fence_objects: 1, users: 1, pending: 1, unreadable: 0 }, population: { expected: 0 } });
+  expect(puts).toBe(0);
+  expect(await get(a, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+  // The same, named by SQL (a user the fences section enumerates) with its fence: one key, checked once.
+  const b = fresh();
+  await fence(b, pendingReset as never, T2);
+  const users = [{ org_id: ORG1, workspace_id: T2.workspaceId, user_id: T2.userId }];
+  expect(await popRun(b, { users } as never, 0)).toMatchObject({ refused_codes: { marker_controls_pending: 1 }, controls: { sql_users: 1, fence_objects: 1, users: 1 } });
+  // A SQL user whose fence is absent: no control (and no rows here), the run passes; with a resolved fence, too.
+  const c = fresh();
+  expect(await popRun(c, { users } as never, 0)).toMatchObject({ orgs_written: 1, controls: { sql_users: 1, users: 1, absent: 1, pending: 0 } });
+  const d = fresh();
+  await fence(d, {}, T2);
+  expect(await popRun(d, { users } as never, 0)).toMatchObject({ orgs_written: 1, controls: { fence_objects: 1, pending: 0 } });
+  // Unreadable fences, by listing or by SQL, and a SQL user keysFor refuses: fail closed.
+  const e = fresh();
+  await put(e, io1(e).keysFor(T2).fence, "{not a fence");
+  expect(await popRun(e, {}, 0)).toMatchObject({ orgs_written: 0, refused_codes: { marker_controls_unreadable: 1 }, controls: { unreadable: 1 } });
+  expect(await popRun(fresh(), { users: [{ org_id: ORG2, workspace_id: "w", user_id: "u" }] } as never, 0))
+    .toMatchObject({ orgs_written: 0, refused_codes: { marker_controls_unreadable: 1 } });
+  const listDown = wrap(fresh(), { list: async () => { throw new ObjectStoreError("unavailable" as never, "fs", "x"); } });
+  expect(await popRun(listDown, {}, 0)).toMatchObject({ orgs_written: 0, refused_codes: { marker_controls_unreadable: 1 } });
 });
 
 test("population, DeCarlos-shaped: no revision rows, every record from owned slots (rows 0, slot_rows = would_merge); shards from the backfill cover them", async () => {

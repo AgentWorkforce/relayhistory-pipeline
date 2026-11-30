@@ -221,10 +221,17 @@ admission hold. The tool is `scripts/fence-authority-marker.ts` (library `src/se
     - The three states: a genuine zero (no rows, no shard read) passes; full coverage passes; anything missing, short,
       stale, forgotten or of the wrong identity refuses `revision_layout_incomplete` (the receipt's `population` shows
       expected, covered, missing, shards found and mismatched).
-    - Unresolved controls: if any population user's fence holds a pending ordered control (`fence.pending`: a
-      selection, i.e. a provisional disable, or a reset, `hasPendingReset`) or a reset begun but not completed
-      (`resetsCompleted < resets`, or a `resetRequests` entry still `null`), the org refuses `marker_controls_pending`
-      (`markerFenceUnresolved`). Wait for the controls to resolve, then rerun the catch-up and the marker.
+    - Unresolved controls, for EVERY user of the org (`checkOrgControls`), not only users with rows. The user set is
+      the union of (a) the users the backfill's fences section enumerates (`backfillUserQueries`: the same loose index
+      scans over `upload_deletions`, `upload_resets`, `ingest_session_ownership`, `ingest_record_revisions`, owned
+      `ingest_lazy_native_slots` and the `ingest_batches` DISTINCT, run in the marker's snapshot), each mapped to its
+      fence key by `keysFor`, and (b) every `…/v1/ws=<ws>/m=srv_<32 hex>/upload-fences.json` found by listing the
+      org's admission prefix through the routed store. Each fence is read with `readFence`. If any holds a pending
+      ordered control (`fence.pending`: a selection, i.e. a provisional disable, or a reset, `hasPendingReset`) or a
+      reset begun but not completed (`resetsCompleted < resets`, or a `resetRequests` entry still `null`), the org
+      refuses `marker_controls_pending` (`markerFenceUnresolved`). An unreadable fence, a failed listing, or a SQL user
+      `keysFor` refuses is `marker_controls_unreadable`. An absent fence carries no control. Wait for the controls to
+      resolve, then rerun the catch-up and the marker.
     - Invalid rows: the backfill leaves its revisions section incomplete on any invalid row (and on a user without a
       fence), so a complete FULL and catch-up with SQL unchanged since mean there are none. A row the backfill would call
       invalid at marker time therefore means SQL moved or the rules disagree: `revision_population_invalid`.
