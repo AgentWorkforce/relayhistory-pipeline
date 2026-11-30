@@ -164,6 +164,11 @@ invocation through the session key; never add a child's usage to its parent's.
     mapping fails closed. An ordinary session uploader claiming `bindingSource: core-observed` or `statusSource:
     core-observed` is refused, because only the authorized core producer may assert core-observed facts. A replay after
     producer credential rotation is idempotent and keeps the same tenant.
+22. **Shared origin:** workspaces A and B share one `serviceOrigin`.
+    - A valid A upload credential with the source workspace id ABSENT is refused, with no accepted ack and no state in
+      either tenant.
+    - The same holds for a B source under the A credential.
+    - A valid A replay then persists exactly once.
 
 Executable proof of these, on producer and consumer fixtures, is required before any claim that the source or the
 retention is complete. Pipeline review 253221282990518272 is the acceptance criteria list.
