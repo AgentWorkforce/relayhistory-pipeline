@@ -27,7 +27,9 @@
  *
  * Creation-relative SLOs (clock T0 = genuine native session creation of the same incarnation):
  *   upload < 30 s, first readable < 30 s, authorized revision-matching summary < 60 s, each its
- *   own measurement. T0 comes ONLY from a QualifiedNativeCreation, a typed opt-in input that no
+ *   own measurement. The summary has two: summary_revision (per observed revision) and
+ *   first_summary (session level: the first matching summary of any revision; a MISS needs
+ *   every revision ruled out, see firstSummary). T0 comes ONLY from a QualifiedNativeCreation, a typed opt-in input that no
  *   server code produces today; enqueue, eligibility, evidence_at, generatedAt, created_at and
  *   started_at are never a clock start. So today every creation-relative verdict is `unknown`.
  *   Read evidence counts only when the SAME authorized read decision supplies a
@@ -36,8 +38,8 @@
  *   Generation milestones and read evidence stay separate observations; neither is joined to
  *   the other, and a read is never joined to a later lookup.
  *
- * Verdicts, for comparable authorized observations of the same incarnation (and, for the
- * summary, the same revision):
+ * Polled verdicts, for comparable authorized observations of the same incarnation (and, for
+ * summary_revision, the same revision):
  *   lower = START of the last qualifying negative request (one that started before the first
  *           positive completed); upper = COMPLETION of the first matching positive response;
  *   PASS iff upper - T0 < deadline (strict); MISS iff lower - T0 >= deadline; else UNKNOWN.
@@ -88,10 +90,15 @@ const _resultsCoverBriefResult: [MeasuredResult] extends [ResultListMember] ? ([
 void _resultsCoverBriefResult;
 export const MEASURED_RESULTS: readonly MeasuredResult[] = RESULT_LIST;
 
-export type Deadline = "upload" | "first_readable" | "summary";
-export const DEADLINES = ["upload", "first_readable", "summary"] as const satisfies readonly Deadline[];
+/**
+ * summary_revision: one verdict per (incarnation, observed revision), judged only on that
+ * revision's probes. first_summary: one session-level verdict per incarnation for its FIRST
+ * matching summary of any revision; a revision-level miss never implies a first-summary miss.
+ */
+export type Deadline = "upload" | "first_readable" | "summary_revision" | "first_summary";
+export const DEADLINES = ["upload", "first_readable", "summary_revision", "first_summary"] as const satisfies readonly Deadline[];
 /** Strict thresholds from genuine native creation: PASS needs elapsed < this. */
-export const DEADLINE_MS: Readonly<Record<Deadline, number>> = { upload: 30_000, first_readable: 30_000, summary: 60_000 };
+export const DEADLINE_MS: Readonly<Record<Deadline, number>> = { upload: 30_000, first_readable: 30_000, summary_revision: 60_000, first_summary: 60_000 };
 
 export type Verdict = "pass" | "miss" | "unknown";
 export const VERDICTS = ["pass", "miss", "unknown"] as const satisfies readonly Verdict[];
@@ -173,6 +180,11 @@ export interface QualifiedReadBinding {
   readonly returnedRevision: SourceRevisions;
   /** The revision the read decision verified as the session's current one. */
   readonly requestedRevision: SourceRevisions;
+  /**
+   * The read decision attests that `requestedRevision` is the only revision this incarnation has
+   * had since creation. Needed (on a late negative) to prove a session-level first-summary miss.
+   */
+  readonly soleRevisionSinceCreation?: true;
 }
 
 /** One request/response observation. */
@@ -213,7 +225,7 @@ export interface SummaryMeasurementSnapshot {
   duplicates_suppressed: Counts<DuplicateKind>;
   deadlines: Record<Deadline, Counts<Verdict>>;
   unknown_reasons: Record<Deadline, Counts<UnknownReason>>;
-  intervals: Record<"first_readable" | "summary", Counts<IntervalBucket>>;
+  intervals: Record<"first_readable" | "summary_revision", Counts<IntervalBucket>>;
   excluded: Counts<ExcludedReason>;
   untracked: number;
 }
@@ -247,7 +259,9 @@ export function revisionToken(revision: SourceRevisions): string | null {
 const qualifiedIncarnation = (e: QualifiedIncarnation | undefined): string | null | undefined =>
   e === undefined ? null : e?.qualified === "incarnation" && id(e.incarnation) ? e.incarnation : undefined;
 
-interface StoredProbe { positive: boolean; startedAtMs: number; completedAtMs: number; revision: string | null }
+interface StoredProbe { positive: boolean; startedAtMs: number; completedAtMs: number; revision: string | null; soleRevision: boolean }
+type ProbeKind = "first_readable" | "summary";
+interface Unit { verdict: Verdict; reason?: UnknownReason; intervalMs?: number }
 
 interface Subject {
   tenant: string;
@@ -443,7 +457,7 @@ export class SummaryMeasurement implements SummaryMeasurementPort {
       return;
     }
     const s = this.subject(tenant, incarnation.incarnation);
-    if (s) this.keep(s, "first_readable", { positive: probe.outcome === "positive", startedAtMs: probe.startedAtMs, completedAtMs: probe.completedAtMs, revision: null });
+    if (s) this.keep(s, "first_readable", { positive: probe.outcome === "positive", startedAtMs: probe.startedAtMs, completedAtMs: probe.completedAtMs, revision: null, soleRevision: false });
   }
 
   /**
@@ -469,7 +483,8 @@ export class SummaryMeasurement implements SummaryMeasurementPort {
       s.staleSummary = true;
       return;
     }
-    this.keep(s, "summary", { positive: probe.outcome === "positive", startedAtMs: probe.startedAtMs, completedAtMs: probe.completedAtMs, revision: requested });
+    this.keep(s, "summary", { positive: probe.outcome === "positive", startedAtMs: probe.startedAtMs, completedAtMs: probe.completedAtMs, revision: requested,
+      soleRevision: binding.soleRevisionSinceCreation === true });
   }
 
   /** The tenant of a usable authorized positive/negative probe, or null after counting why. */
@@ -494,7 +509,7 @@ export class SummaryMeasurement implements SummaryMeasurementPort {
     return tenant;
   }
 
-  private unbound(deadline: "first_readable" | "summary", tenant: string): void {
+  private unbound(deadline: ProbeKind, tenant: string): void {
     this.c.excluded.unbound++;
     const seen = this.unboundReads[deadline];
     if (!seen.has(tenant)) {
@@ -507,7 +522,7 @@ export class SummaryMeasurement implements SummaryMeasurementPort {
     this.subject(tenant, null);
   }
 
-  private keep(s: Subject, deadline: "first_readable" | "summary", p: StoredProbe): void {
+  private keep(s: Subject, deadline: ProbeKind, p: StoredProbe): void {
     if (s.probes[deadline].length >= MAX_PROBES) {
       s.overflow[deadline] = true;
       this.c.untracked++;
@@ -516,48 +531,79 @@ export class SummaryMeasurement implements SummaryMeasurementPort {
     s.probes[deadline].push(p);
   }
 
-  /** The verdict of one subject for one deadline, and the bounded interval when there is one. */
-  private verdict(s: Subject, deadline: Deadline): { verdict: Verdict; reason?: UnknownReason; intervalMs?: number } {
-    const unknown = (reason: UnknownReason) => ({ verdict: "unknown" as const, reason });
-    if (s.incarnation === null) return unknown("incarnation_unproven");
-    // The interval needs no clock start: it is computed before the creation checks.
-    const probes = deadline === "upload" ? [] : s.probes[deadline];
-    // An overflowed probe list is not trusted for bounds or an interval.
-    const bounds = deadline === "upload" || s.overflow[deadline] ? null : probeBounds(probes);
-    const intervalMs = bounds?.lowerStart !== undefined && bounds.upperCompletion !== undefined
-      ? bounds.upperCompletion - bounds.lowerStart : undefined;
-    const withInterval = <T extends object>(v: T) => (intervalMs === undefined ? v : { ...v, intervalMs });
-    if (!s.creations.size) return withInterval(unknown("no_creation_evidence"));
-    if (s.creations.size > 1) return withInterval(unknown("creation_conflict"));
-    const t0 = [...s.creations][0]!;
-    const limit = DEADLINE_MS[deadline];
+  /** T0 of a subject, or why no creation-relative verdict can exist. */
+  private clock(s: Subject): number | UnknownReason {
+    if (s.incarnation === null) return "incarnation_unproven";
+    if (!s.creations.size) return "no_creation_evidence";
+    if (s.creations.size > 1) return "creation_conflict";
+    return [...s.creations][0]!;
+  }
+
+  /** Why a subject has no usable probe of this kind. */
+  private emptyReason(s: Subject, kind: ProbeKind): UnknownReason {
+    if (kind === "summary" && s.staleSummary) return "revision_mismatch";
+    if (this.unboundReads[kind].has(s.tenant)) return "read_unbound";
+    return "unsampled";
+  }
+
+  /**
+   * The verdict units of one subject for one deadline: one unit, except summary_revision, which
+   * has one unit per observed revision (each judged only on that revision's probes).
+   */
+  private units(s: Subject, deadline: Deadline): Unit[] {
+    const t0 = this.clock(s);
+    const unknown = (reason: UnknownReason): Unit => ({ verdict: "unknown", reason });
     if (deadline === "upload") {
-      if (s.uploadAtMs === null) return unknown("unsampled");
-      if (s.uploadAtMs < t0) return unknown("clock_inconsistent");
-      return { verdict: s.uploadAtMs - t0 < limit ? "pass" : "miss" };
+      if (typeof t0 === "string") return [unknown(t0)];
+      if (s.uploadAtMs === null) return [unknown("unsampled")];
+      if (s.uploadAtMs < t0) return [unknown("clock_inconsistent")];
+      // An exactly timed milestone: its own lower and upper bound.
+      return [{ verdict: s.uploadAtMs - t0 < DEADLINE_MS.upload ? "pass" : "miss" }];
     }
-    if (s.overflow[deadline]) return unknown("ambiguous");
-    if (!probes.length) {
-      if (deadline === "summary" && s.staleSummary) return unknown("revision_mismatch");
-      if (this.unboundReads[deadline].has(s.tenant)) return unknown("read_unbound");
-      return unknown("unsampled");
-    }
-    if (bounds!.upperCompletion !== undefined && bounds!.upperCompletion < t0) return withInterval(unknown("clock_inconsistent"));
-    if (bounds!.upperCompletion !== undefined && bounds!.upperCompletion - t0 < limit) return withInterval({ verdict: "pass" as const });
-    if (bounds!.lowerStart !== undefined && bounds!.lowerStart - t0 >= limit) return withInterval({ verdict: "miss" as const });
-    return withInterval(unknown("ambiguous"));
+    const kind: ProbeKind = deadline === "first_readable" ? "first_readable" : "summary";
+    // An overflowed probe list is not trusted for bounds or an interval.
+    if (s.overflow[kind]) return [unknown(typeof t0 === "string" ? t0 : "ambiguous")];
+    const probes = s.probes[kind];
+    if (deadline === "first_summary") return [this.firstSummary(s, probes, t0)];
+    const groups = new Map<string | null, StoredProbe[]>();
+    for (const p of probes) groups.set(p.revision, [...(groups.get(p.revision) ?? []), p]);
+    if (!groups.size) return [unknown(typeof t0 === "string" ? t0 : this.emptyReason(s, kind))];
+    return [...groups.values()].map((group) => polled(group, t0, DEADLINE_MS[deadline]));
+  }
+
+  /**
+   * Session level: the FIRST authorized matching summary of ANY revision of the incarnation.
+   * PASS when any matching positive completed before the deadline (later revisions never undo
+   * it). MISS only when every revision is ruled out: a qualifying negative started at or after
+   * the deadline whose read decision attested that its revision is the only one since creation,
+   * with no other revision (nor a stale read) observed for the incarnation, and no positive
+   * completed before that negative started. Anything less is unknown.
+   */
+  private firstSummary(s: Subject, probes: readonly StoredProbe[], t0: number | UnknownReason): Unit {
+    if (typeof t0 === "string") return { verdict: "unknown", reason: t0 };
+    if (!probes.length) return { verdict: "unknown", reason: this.emptyReason(s, "summary") };
+    let upper: number | undefined;
+    for (const p of probes) if (p.positive && (upper === undefined || p.completedAtMs < upper)) upper = p.completedAtMs;
+    const limit = DEADLINE_MS.first_summary;
+    if (upper !== undefined && upper < t0) return { verdict: "unknown", reason: "clock_inconsistent" };
+    if (upper !== undefined && upper - t0 < limit) return { verdict: "pass" };
+    const revisions = new Set(probes.map((p) => p.revision));
+    const ruledOut = revisions.size === 1 && !s.staleSummary && probes.some((p) =>
+      !p.positive && p.soleRevision && p.startedAtMs - t0 >= limit && (upper === undefined || p.startedAtMs < upper));
+    return ruledOut ? { verdict: "miss" } : { verdict: "unknown", reason: "ambiguous" };
   }
 
   snapshot(): SummaryMeasurementSnapshot {
     const deadlines = Object.fromEntries(DEADLINES.map((d) => [d, zero(VERDICTS)])) as Record<Deadline, Counts<Verdict>>;
     const reasons = Object.fromEntries(DEADLINES.map((d) => [d, zero(UNKNOWN_REASONS)])) as Record<Deadline, Counts<UnknownReason>>;
-    const intervals = { first_readable: zero(INTERVAL_BUCKETS), summary: zero(INTERVAL_BUCKETS) };
+    const intervals = { first_readable: zero(INTERVAL_BUCKETS), summary_revision: zero(INTERVAL_BUCKETS) };
     for (const s of this.subjects.values()) {
       for (const d of DEADLINES) {
-        const v = this.verdict(s, d);
-        deadlines[d][v.verdict]++;
-        if (v.reason) reasons[d][v.reason]++;
-        if (d !== "upload" && v.intervalMs !== undefined) intervals[d][intervalBucket(v.intervalMs)]++;
+        for (const v of this.units(s, d)) {
+          deadlines[d][v.verdict]++;
+          if (v.reason) reasons[d][v.reason]++;
+          if ((d === "first_readable" || d === "summary_revision") && v.intervalMs !== undefined) intervals[d][intervalBucket(v.intervalMs)]++;
+        }
       }
     }
     const c = this.c;
@@ -575,7 +621,7 @@ export class SummaryMeasurement implements SummaryMeasurementPort {
       duplicates_suppressed: map(c.duplicates_suppressed),
       deadlines: Object.fromEntries(DEADLINES.map((d) => [d, map(deadlines[d])])) as Record<Deadline, Counts<Verdict>>,
       unknown_reasons: Object.fromEntries(DEADLINES.map((d) => [d, map(reasons[d])])) as Record<Deadline, Counts<UnknownReason>>,
-      intervals: { first_readable: map(intervals.first_readable), summary: map(intervals.summary) },
+      intervals: { first_readable: map(intervals.first_readable), summary_revision: map(intervals.summary_revision) },
       excluded: map(c.excluded),
       untracked: clamp(c.untracked),
     };
@@ -583,23 +629,25 @@ export class SummaryMeasurement implements SummaryMeasurementPort {
 }
 
 /**
- * Polling bounds over comparable probes. The first matching positive (earliest completion)
- * sets the upper bound and, for the summary, the target revision; the lower bound is the
- * latest START of a negative of that revision that started before the upper bound. With no
- * positive, the target is the revision of the latest-starting negative.
+ * One polled verdict over comparable probes (one revision, or readability). Upper bound: the
+ * COMPLETION of the first positive. Lower bound: the latest START of a negative that started
+ * before that completion (every negative when there is no positive). PASS iff upper - T0 <
+ * limit; MISS iff lower - T0 >= limit; else unknown (ambiguous). The interval needs no T0.
  */
-function probeBounds(probes: readonly StoredProbe[]): { upperCompletion?: number; lowerStart?: number } {
-  let first: StoredProbe | undefined;
-  for (const p of probes) if (p.positive && (!first || p.completedAtMs < first.completedAtMs)) first = p;
-  const target = first ?? probes.filter((p) => !p.positive).reduce<StoredProbe | undefined>((a, p) => (!a || p.startedAtMs > a.startedAtMs ? p : a), undefined);
-  if (!target) return {};
-  let lowerStart: number | undefined;
+function polled(probes: readonly StoredProbe[], t0: number | UnknownReason, limit: number): Unit {
+  let upper: number | undefined;
+  for (const p of probes) if (p.positive && (upper === undefined || p.completedAtMs < upper)) upper = p.completedAtMs;
+  let lower: number | undefined;
   for (const p of probes) {
-    if (p.positive || p.revision !== target.revision) continue;
-    if (first && p.startedAtMs >= first.completedAtMs) continue;
-    if (lowerStart === undefined || p.startedAtMs > lowerStart) lowerStart = p.startedAtMs;
+    if (p.positive || (upper !== undefined && p.startedAtMs >= upper)) continue;
+    if (lower === undefined || p.startedAtMs > lower) lower = p.startedAtMs;
   }
-  return { ...(first ? { upperCompletion: first.completedAtMs } : {}), ...(lowerStart !== undefined ? { lowerStart } : {}) };
+  const interval = upper !== undefined && lower !== undefined ? { intervalMs: upper - lower } : {};
+  if (typeof t0 === "string") return { verdict: "unknown", reason: t0, ...interval };
+  if (upper !== undefined && upper < t0) return { verdict: "unknown", reason: "clock_inconsistent", ...interval };
+  if (upper !== undefined && upper - t0 < limit) return { verdict: "pass", ...interval };
+  if (lower !== undefined && lower - t0 >= limit) return { verdict: "miss", ...interval };
+  return { verdict: "unknown", reason: "ambiguous", ...interval };
 }
 
 /** Runs one observation, swallowing anything a recorder throws: measurement never fails the worker. */

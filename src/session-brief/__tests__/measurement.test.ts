@@ -192,7 +192,12 @@ describe("creation-relative SLOs: T0 only from qualified native creation evidenc
     m.summaryRead(A, probe("positive", 62, 62.3), bind()); // 17 s after upload: fast
     expect(verdicts(m, "upload").verdict).toEqual({ miss: 1 });
     expect(verdicts(m, "first_readable").verdict).toEqual({ miss: 1 });
-    expect(verdicts(m, "summary").verdict).toEqual({ miss: 1 });
+    expect(verdicts(m, "summary_revision").verdict).toEqual({ miss: 1 });
+    // Session level: the late negative is not attested as the only revision, so unknown.
+    expect(verdicts(m, "first_summary")).toEqual({ verdict: { unknown: 1 }, reason: { ambiguous: 1 } });
+    // With the read decision attesting R1 is the only revision since creation, it is a miss.
+    m.summaryRead(A, probe("negative", 61.5, 61.6), { ...bind(), soleRevisionSinceCreation: true });
+    expect(verdicts(m, "first_summary").verdict).toEqual({ miss: 1 });
   });
 
   const table: Array<[string, (typeof DEADLINES)[number], Array<[Probe["outcome"], number, number]>, string, string?]> = [
@@ -204,20 +209,20 @@ describe("creation-relative SLOs: T0 only from qualified native creation evidenc
     ["readable equality: negative starts exactly 30 s", "first_readable", [["negative", 30, 30.5], ["positive", 34, 35]], "miss"],
     ["readable: no negative at all, positive at 40 s", "first_readable", [["positive", 39, 40]], "unknown", "ambiguous"],
     ["readable: negatives only, all before 30 s", "first_readable", [["negative", 5, 6], ["negative", 29, 29.5]], "unknown", "ambiguous"],
-    ["summary pass: positive completes 59.9 s", "summary", [["negative", 40, 41], ["positive", 55, 59.9]], "pass"],
-    ["summary straddle: negative 50 s, positive completes 70 s", "summary", [["negative", 50, 51], ["positive", 69, 70]], "unknown", "ambiguous"],
-    ["summary miss: negative starts 61 s", "summary", [["negative", 61, 62], ["positive", 69, 70]], "miss"],
-    ["summary equality: positive completes exactly 60 s, lower below", "summary", [["negative", 50, 51], ["positive", 59, 60]], "unknown", "ambiguous"],
-    ["summary equality: negative starts exactly 60 s", "summary", [["negative", 60, 61], ["positive", 69, 70]], "miss"],
-    ["summary: a negative starting after the first positive completed is not a lower bound", "summary", [["negative", 40, 41], ["positive", 50, 65], ["negative", 66, 67]], "unknown", "ambiguous"],
-    ["summary: negatives only, one past 60 s", "summary", [["negative", 30, 31], ["negative", 61, 62]], "miss"],
+    ["summary pass: positive completes 59.9 s", "summary_revision", [["negative", 40, 41], ["positive", 55, 59.9]], "pass"],
+    ["summary straddle: negative 50 s, positive completes 70 s", "summary_revision", [["negative", 50, 51], ["positive", 69, 70]], "unknown", "ambiguous"],
+    ["summary miss: negative starts 61 s", "summary_revision", [["negative", 61, 62], ["positive", 69, 70]], "miss"],
+    ["summary equality: positive completes exactly 60 s, lower below", "summary_revision", [["negative", 50, 51], ["positive", 59, 60]], "unknown", "ambiguous"],
+    ["summary equality: negative starts exactly 60 s", "summary_revision", [["negative", 60, 61], ["positive", 69, 70]], "miss"],
+    ["summary: a negative starting after the first positive completed is not a lower bound", "summary_revision", [["negative", 40, 41], ["positive", 50, 65], ["negative", 66, 67]], "unknown", "ambiguous"],
+    ["summary: negatives only, one past 60 s", "summary_revision", [["negative", 30, 31], ["negative", 61, 62]], "miss"],
   ];
   for (const [name, deadline, probes, verdict, reason] of table) {
     test(`polling bounds: ${name}`, () => {
       const m = new SummaryMeasurement();
       creation(m);
       for (const [outcome, a, b] of probes)
-        deadline === "summary" ? m.summaryRead(A, probe(outcome, a, b), bind()) : m.readable(A, probe(outcome, a, b), inc());
+        deadline === "summary_revision" ? m.summaryRead(A, probe(outcome, a, b), bind()) : m.readable(A, probe(outcome, a, b), inc());
       expect(verdicts(m, deadline)).toEqual({ verdict: { [verdict]: 1 }, reason: reason ? { [reason]: 1 } : {} });
     });
   }
@@ -231,11 +236,11 @@ describe("creation-relative SLOs: T0 only from qualified native creation evidenc
     m.summaryRead(A, probe("no_response", 63, 68), bind());
     m.summaryRead(A, probe("positive", 64, 64.5), bind(R1, R2)); // stale: returned R1, requested R2
     m.summaryRead(A, probe("positive", 69, 70), bind());
-    expect(verdicts(m, "summary")).toEqual({ verdict: { unknown: 1 }, reason: { ambiguous: 1 } });
+    expect(verdicts(m, "summary_revision")).toEqual({ verdict: { unknown: 1 }, reason: { ambiguous: 1 } });
     expect(m.snapshot().excluded).toMatchObject({ unauthorized: 2, no_response: 1, stale_revision: 1 });
     // A genuine authorized negative past 60 s does set it.
     m.summaryRead(A, probe("negative", 61, 61.5), bind());
-    expect(verdicts(m, "summary").verdict).toEqual({ miss: 1 });
+    expect(verdicts(m, "summary_revision").verdict).toEqual({ miss: 1 });
   });
 
   test("missing and delayed samples stay explicit: unsampled, then ambiguous", () => {
@@ -245,10 +250,10 @@ describe("creation-relative SLOs: T0 only from qualified native creation evidenc
     m.summaryRead(A, probe("no_response", 1, 70), bind());
     expect(verdicts(m, "upload")).toEqual({ verdict: { unknown: 1 }, reason: { unsampled: 1 } });
     expect(verdicts(m, "first_readable")).toEqual({ verdict: { unknown: 1 }, reason: { unsampled: 1 } });
-    expect(verdicts(m, "summary")).toEqual({ verdict: { unknown: 1 }, reason: { unsampled: 1 } });
+    expect(verdicts(m, "summary_revision")).toEqual({ verdict: { unknown: 1 }, reason: { unsampled: 1 } });
     // A delayed first sample: a positive completing late with nothing before it is not a miss.
     m.summaryRead(A, probe("positive", 90, 91), bind());
-    expect(verdicts(m, "summary")).toEqual({ verdict: { unknown: 1 }, reason: { ambiguous: 1 } });
+    expect(verdicts(m, "summary_revision")).toEqual({ verdict: { unknown: 1 }, reason: { ambiguous: 1 } });
   });
 
   test("conflicting creation evidence or a positive before T0 is unknown, never a pick", () => {
@@ -274,10 +279,10 @@ describe("read evidence: only a binding from the same authorized read decision c
     m.summaryRead(A, probe("positive", 20, 21));
     const snap = m.snapshot();
     expect(snap.excluded.unbound).toBe(2);
-    expect(snap.intervals.summary).toEqual(Object.fromEntries(INTERVAL_BUCKETS.map((b) => [b, 0])));
+    expect(snap.intervals.summary_revision).toEqual(Object.fromEntries(INTERVAL_BUCKETS.map((b) => [b, 0])));
     // The proven incarnation: read_unbound; the unbound reads' own subject: incarnation unproven.
-    expect(snap.unknown_reasons.summary).toMatchObject({ read_unbound: 1, incarnation_unproven: 1 });
-    expect(snap.deadlines.summary.pass).toBe(0);
+    expect(snap.unknown_reasons.summary_revision).toMatchObject({ read_unbound: 1, incarnation_unproven: 1 });
+    expect(snap.deadlines.summary_revision.pass).toBe(0);
   });
 
   test("race: an older summary returned, then a later lookup sees the requested revision: no match, no interval", () => {
@@ -291,14 +296,14 @@ describe("read evidence: only a binding from the same authorized read decision c
     m.write(A, R2, "ready", "committed", inc());
     const snap = m.snapshot();
     expect(snap.excluded.stale_revision).toBe(1);
-    expect(snap.deadlines.summary).toEqual({ pass: 0, miss: 0, unknown: 1 });
-    expect(snap.unknown_reasons.summary.ambiguous).toBe(1);
-    expect(snap.intervals.summary).toEqual(Object.fromEntries(INTERVAL_BUCKETS.map((b) => [b, 0])));
+    expect(snap.deadlines.summary_revision).toEqual({ pass: 0, miss: 0, unknown: 1 });
+    expect(snap.unknown_reasons.summary_revision.ambiguous).toBe(1);
+    expect(snap.intervals.summary_revision).toEqual(Object.fromEntries(INTERVAL_BUCKETS.map((b) => [b, 0])));
     // Without any matching read at all the stale read alone is revision_mismatch.
     const only = new SummaryMeasurement();
     creation(only);
     only.summaryRead(A, probe("positive", 10, 11), bind(R1, R2));
-    expect(verdicts(only, "summary")).toEqual({ verdict: { unknown: 1 }, reason: { revision_mismatch: 1 } });
+    expect(verdicts(only, "summary_revision")).toEqual({ verdict: { unknown: 1 }, reason: { revision_mismatch: 1 } });
   });
 
   test("a negative of another revision is never joined to a positive (no stale-revision join)", () => {
@@ -306,8 +311,51 @@ describe("read evidence: only a binding from the same authorized read decision c
     creation(m);
     m.summaryRead(A, probe("negative", 61, 62), bind(R1)); // R1 had no summary at 61 s
     m.summaryRead(A, probe("positive", 69, 70), bind(R2)); // R2 matched at 70 s
-    expect(verdicts(m, "summary")).toEqual({ verdict: { unknown: 1 }, reason: { ambiguous: 1 } });
-    expect(Object.values(m.snapshot().intervals.summary).reduce((a, b) => a + b, 0)).toBe(0);
+    // Per revision: R1 is a proven miss, R2 has no lower bound of its own. Never joined.
+    expect(verdicts(m, "summary_revision")).toEqual({ verdict: { miss: 1, unknown: 1 }, reason: { ambiguous: 1 } });
+    expect(verdicts(m, "first_summary")).toEqual({ verdict: { unknown: 1 }, reason: { ambiguous: 1 } });
+    expect(Object.values(m.snapshot().intervals.summary_revision).reduce((a, b) => a + b, 0)).toBe(0);
+  });
+
+  test("first summary: revisions A then B, a late negative for B, A never observed: B misses, the session is unknown", () => {
+    const m = new SummaryMeasurement();
+    creation(m);
+    // A (R1) may have been readable between polls before 60 s; it was never observed.
+    m.summaryRead(A, probe("negative", 61, 62), bind(R2));
+    m.summaryRead(A, probe("negative", 80, 81), bind(R2));
+    expect(verdicts(m, "summary_revision").verdict).toEqual({ miss: 1 });
+    expect(verdicts(m, "first_summary")).toEqual({ verdict: { unknown: 1 }, reason: { ambiguous: 1 } });
+  });
+
+  test("first summary: a sole-revision attestation is void when another revision or a stale read was seen", () => {
+    const other = new SummaryMeasurement();
+    creation(other);
+    other.summaryRead(A, probe("negative", 10, 11), bind(R1));
+    other.summaryRead(A, probe("negative", 61, 62), { ...bind(R2), soleRevisionSinceCreation: true });
+    expect(verdicts(other, "first_summary")).toEqual({ verdict: { unknown: 1 }, reason: { ambiguous: 1 } });
+    const stale = new SummaryMeasurement();
+    creation(stale);
+    stale.summaryRead(A, probe("positive", 30, 31), bind(R1, R2)); // a stale read: R1 existed
+    stale.summaryRead(A, probe("negative", 61, 62), { ...bind(R2), soleRevisionSinceCreation: true });
+    expect(verdicts(stale, "first_summary")).toEqual({ verdict: { unknown: 1 }, reason: { ambiguous: 1 } });
+    // An attested negative before the deadline proves nothing either.
+    const early = new SummaryMeasurement();
+    creation(early);
+    early.summaryRead(A, probe("negative", 59, 59.5), { ...bind(R2), soleRevisionSinceCreation: true });
+    expect(verdicts(early, "first_summary")).toEqual({ verdict: { unknown: 1 }, reason: { ambiguous: 1 } });
+  });
+
+  test("first summary positive control: A matched before 60 s stands; later B observations never undo it", () => {
+    const m = new SummaryMeasurement();
+    creation(m);
+    m.summaryRead(A, probe("negative", 20, 21), bind(R1));
+    m.summaryRead(A, probe("positive", 50, 55), bind(R1));
+    m.summaryRead(A, probe("negative", 61, 62), { ...bind(R2), soleRevisionSinceCreation: true });
+    m.summaryRead(A, probe("negative", 90, 91), bind(R2));
+    m.summaryRead(A, probe("positive", 95, 99), bind(R2));
+    expect(verdicts(m, "first_summary").verdict).toEqual({ pass: 1 });
+    // Per revision: A passes, B misses; both are reported, neither changes the other.
+    expect(verdicts(m, "summary_revision").verdict).toEqual({ pass: 1, miss: 1 });
   });
 
   test("a matching pair records one bounded interval: start of the last negative to completion of the first positive", () => {
@@ -318,8 +366,8 @@ describe("read evidence: only a binding from the same authorized read decision c
     m.summaryRead(A, probe("positive", 22, 23), bind());
     m.summaryRead(A, probe("positive", 30, 31), bind());
     const snap = m.snapshot();
-    expect(snap.intervals.summary.lt_5s).toBe(1);
-    expect(snap.deadlines.summary.pass).toBe(1);
+    expect(snap.intervals.summary_revision.lt_5s).toBe(1);
+    expect(snap.deadlines.summary_revision.pass).toBe(1);
   });
 
   test("no cross-tenant join: the same incarnation and session id in another tenant never meet", () => {
@@ -331,9 +379,9 @@ describe("read evidence: only a binding from the same authorized read decision c
     m.upload(B, s(2), inc());
     const snap = m.snapshot();
     // A: creation only -> unsampled; B: reads only -> no creation evidence.
-    expect(snap.unknown_reasons.summary).toMatchObject({ unsampled: 1, no_creation_evidence: 1 });
+    expect(snap.unknown_reasons.summary_revision).toMatchObject({ unsampled: 1, no_creation_evidence: 1 });
     expect(snap.unknown_reasons.upload).toMatchObject({ unsampled: 1, no_creation_evidence: 1 });
-    expect(snap.deadlines.summary.pass + snap.deadlines.upload.pass).toBe(0);
+    expect(snap.deadlines.summary_revision.pass + snap.deadlines.upload.pass).toBe(0);
   });
 
   test("tenant keys cannot collide through separators", () => {
@@ -405,7 +453,7 @@ describe("bounds, failure isolation and the exported label set", () => {
       duplicates_suppressed: ["attempt", "demand", "denial", "generation", "result", "wakeup"],
       deadlines: counts(DEADLINES),
       unknown_reasons: counts(DEADLINES),
-      intervals: ["first_readable", "summary"],
+      intervals: ["first_readable", "summary_revision"],
       excluded: counts(EXCLUDED_REASONS),
       untracked: [],
     } as Record<string, string[]>;
