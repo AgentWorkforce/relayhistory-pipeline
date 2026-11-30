@@ -19,6 +19,9 @@ jobs:
   coordinator:
     if: github.ref == 'refs/heads/main' && github.run_attempt == 1
     environment: trusted-pipeline-ci
+    permissions:
+      contents: write
+      actions: write
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 165
     env:
@@ -56,7 +59,7 @@ jobs:
       - name: Run trusted gate with sandbox E2E
         working-directory: candidate
         env:
-          GH_TOKEN: ${{ secrets.TRUSTED_FLOW_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           BL_API_KEY: ${{ secrets.BL_API_KEY }}
           BL_WORKSPACE: ${{ vars.BL_WORKSPACE }}
           RELAYFLOW_STATE_DIR: ${{ runner.temp }}/flow-state

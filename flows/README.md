@@ -61,6 +61,9 @@ the candidate as its working directory.
 Before enabling the workflow, restrict the `trusted-pipeline-ci` environment
 to main and require a reviewer to verify the named candidate is trusted for
 credentialed CI. Candidate tests have Docker access on this disposable runner.
-Supply the snapshot push/dispatch token and Blaxel key as environment secrets
-`TRUSTED_FLOW_GITHUB_TOKEN` and `BL_API_KEY`, and set `BL_WORKSPACE` in the
-environment. Keep the token subject to the repository's main branch protection.
+The coordinator uses the repository's job-scoped `GITHUB_TOKEN` with
+`contents: write` for snapshot pushes and deletion, and `actions: write` for
+dispatching, observing and canceling the GitHub gate. No separate GitHub token
+secret is required. Keep the token subject to the repository's main branch
+protection. Supply the Blaxel key as the environment secret `BL_API_KEY`, and
+set the environment variable `BL_WORKSPACE`.
