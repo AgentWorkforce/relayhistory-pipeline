@@ -95,8 +95,17 @@ describe("retry visibility off (default)", () => {
 
   test("through the real handler: the batch response and the records the consumer sees are as before", async () => {
     const send = realHandler({ pointer });
-    const { result, lines } = await captureLogs(() => send(records(["pmp-1"], ["ok-1"]), { getRemainingTimeInMillis: () => 300_000 }));
+    let receiptHandleReads = 0;
+    const batch = records(["pmp-1"], ["ok-1"]);
+    for (const [i, record] of batch.entries())
+      Object.defineProperty(record, "receiptHandle", {
+        configurable: true,
+        enumerable: true,
+        get: () => { receiptHandleReads++; return `${HANDLE}-${i}`; },
+      });
+    const { result, lines } = await captureLogs(() => send(batch, { getRemainingTimeInMillis: () => 300_000 }));
     expect(result).toEqual({ batchItemFailures: [{ itemIdentifier: "msg-pmp-1" }] });
+    expect(receiptHandleReads).toBe(0);
     expect(lines.some((l) => String(l.message).includes("retry visibility"))).toBe(false);
   });
 });

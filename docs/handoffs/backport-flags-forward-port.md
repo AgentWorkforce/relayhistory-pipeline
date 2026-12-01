@@ -12,6 +12,28 @@ transcript recorded at 9d1adf84.
 
 This change contains code, tests and docs only. It deploys nothing, and nothing in it turns a flag on.
 
+## Cumulative source composition
+
+The qualification comparison is current main `d1d9e3b3`, deployed source `d97284b2`, and the T211 candidate
+lineage. The cumulative branch deliberately carries deployed behavior that is not in that main commit; its presence
+in the diff does not make it new T211 behavior:
+
+| Behavior | Classification | Qualification disposition |
+| --- | --- | --- |
+| Hosted `needs_full` premark and post-COMMIT finalize | Inherited from deployed `d97284b2` | Preserve for normal-rollout parity. Lock contention remains retryable because acknowledging it could strand an owed scope. |
+| Buffered per-statement timeout and key-root routing | Inherited from deployed `d97284b2` | Preserve for deployed buffered-feed parity; default-off gates are unchanged. |
+| Database reason logs | Inherited from deployed `d97284b2` | Preserve the deployed diagnostic fields. |
+| Strict legacy ClickHouse keyset validation | Inherited from deployed `d97284b2` | Preserve the deployed no-write-on-invalid-page fence. |
+| Requeue payload `requeued: true` and original-event time | Inherited from deployed `d97284b2` | Preserve retry-origin and end-to-end age observability. |
+| Eight-way ordered hosted chunk prefetch | Introduced by T211 | Bounded to eight started bodies and a 256 MiB application reservation; cancellation, drain and late-body tests qualify it. |
+| Propagated object-header/body cancellation and bounded refusal cleanup | Introduced by T211 | Required for the prefetch deadline; non-cooperative work may be detached and is explicitly accounted for. |
+| Locked skip-current physical proof | Introduced by T211, flag-on only | With `SEARCH_INDEX_SKIP_CURRENT_ENABLED` off, the consumer supplies no proof: no extra proof SQL and no skip telemetry. |
+| Completion-fence per-RPC/deadline cap | Introduced during T211 qualification | Each post-COMMIT RPC is capped at 5 s and reduced by the remaining stream deadline; expiry leaves `needs_full=1` and fails retryably. |
+
+The 256 MiB number is an application reservation for eight near-limit bodies plus `readCapped`'s contiguous-copy
+factor. It is not a process-RSS ceiling. Runtime, allocator, stream-controller, SDK and socket memory are additional;
+the synthetic near-cap benchmark reports those machine-specific RSS observations separately.
+
 ## SEARCH_INDEX_SKIP_ACCEPTANCE_MISSING_ENABLED
 
 The backport commits are 1c931eff, 0c4fe2be and 247d9994.
@@ -32,7 +54,7 @@ etag as the pointer row. Such a pass writes a stamp `{v: 1, reason, digest}` int
 under `acceptance_skip/<sha256 of the scope>`.
 
 A later pass skips when it finds a matching stamp. A stamp matches when it is the latest row, it has the
-same digest, and it was written less than six hours away from the pass's time, in either direction. The
+same digest, is not future-dated, and was written less than six hours before the pass's time. The
 skip happens before any manifest read. It returns `complete: false`, `skippedBeforeRead: true` and the
 reasons `relayhistory_acceptance_missing, skipped_before_read`. It writes nothing.
 
@@ -209,6 +231,13 @@ The Lambda role needs `sqs:ChangeMessageVisibility` on the source queue. The in-
 (`stacks/aws/session-pipeline.ts`) lists it. Whether the deployed role has it is not checked here. Without
 it, each call fails safely with a warn line.
 
+### Retry-rate operational gate
+
+The retry-visibility feature remains optional and default off. At the intended 60 s value, a persistently failing
+message can consume the queue's receive limit and reach the DLQ in roughly eight minutes, compared with roughly
+four hours under the deployed full visibility timeout. Enabling it therefore requires a separate owner review of
+the queue receive/redrive policy and failure cohort. This candidate does not enable it or change queue configuration.
+
 ## Pool checkout timeout (not a flag)
 
 The pipeline pool now sets `connectionTimeoutMillis: HOOPDB_CONNECT_TIMEOUT_MS` (10 000 ms), the same
@@ -326,6 +355,7 @@ meaning a pass that carries the invocation's `streamSlot`. The self-host consume
     | --- | --- |
     | Every key shows the same valid successor row, later than this pass's marker | That successor owns the outcome. Logged as `completion_superseded`; the message is acknowledged. |
     | Either lock held by another session | Logged as `completion_lock_contended`. The holder may roll back without writing, so contention proves nothing. |
+    | The invocation stream deadline is exhausted during finalize | Logged as `completion_deadline`; no later completion RPC starts. |
     | A missing, malformed or foreign row on any key, or successors that differ between keys | Logged as `completion_marker_missing`, `_malformed`, `_foreign` or `completion_successor_divergent`. |
     | An unreadable fence | Logged as `completion_fence_unreadable`. |
     | A rollback, or a COMMIT error with an unknown outcome | Nothing is written. |
@@ -333,6 +363,10 @@ meaning a pass that carries the invocation's `streamSlot`. The self-host consume
     Every case except a proven successor and a rollback fails the pass retryably with
     `search_completion_unrecorded`, so SQS redelivers the message and M2 retries the job. In every case the
     scope stays owed, and the next pass is full.
+    Completion contention is inherited from deployed `d97284b2`: it can consume SQS receives, but acknowledging it
+    would leave `needs_full=1` without a guaranteed wake. T211 does not infer a park policy. The new completion cap
+    bounds each finalize RPC to 5 s and to the remaining invocation stream deadline; it does not claim to eliminate
+    the separate busy/deadline requeue loop.
   - **Erase.** An erase pass is marked and fenced the same way.
 - **Strict keyset pages.** Every keyset page of the ClickHouse scan must meet three conditions before
   anything is projected or written:
@@ -437,7 +471,10 @@ SELECT on the same table.
   credentials"). Its value is set by the lead from 1Password.
 - **No grant in this repository.** No ClickHouse user, role or `GRANT` for `search_ingest_state` is defined
   anywhere in this repository. The grant is an operator-side ClickHouse admin step. The checks to run first
-  (`SHOW GRANTS` and `system.grants`) are listed under the acceptance flag above.
+  are `SHOW GRANTS FINAL` for the connected user, or `SHOW GRANTS FOR <pipeline-user> FINAL`; `FINAL` merges
+  role-inherited grants. Verify SELECT and INSERT on `<database>.search_ingest_state`. The official syntax is
+  documented at <https://clickhouse.com/docs/reference/statements/show#show-grants>. Querying `system.grants` is
+  only an alternative when the inspecting login itself has permission to read that system table.
 - **Production status.** The backport runs with this flag on, so the production user very likely already
   has the grant. This is not verified here.
 - **Without the grant.** Each stamp write logs `acceptance_stamp_write_failed`, nothing is stamped, and

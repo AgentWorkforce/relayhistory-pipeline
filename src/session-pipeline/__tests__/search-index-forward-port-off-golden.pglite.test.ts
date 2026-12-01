@@ -1,15 +1,13 @@
 /**
  * The forward-ported backport flags (SEARCH_INDEX_SKIP_ACCEPTANCE_MISSING_ENABLED, SEARCH_INDEX_SKIP_OVER_BOUND_ENABLED)
- * unset preserve their hosted-search behavior. The consumer path also evaluates the independent skip-current
- * queue proof in both skip-current flag states, so its SQL intentionally projects ETags, reads the locked logical
- * verdict after complete physical evidence, and records the result. The managed search-jobs path has no queue proof
- * and remains unchanged. Each scenario repeats its
- * pass: the repeat is exactly what an enabled skip may avoid.
+ * unset preserve their hosted-search behavior. Skip-current is also unset, so the consumer path does not run its
+ * physical or logical proof. The managed search-jobs path remains unchanged. Each scenario repeats its pass: the
+ * repeat is exactly what an enabled skip may avoid.
  *
  * The M2 scenario is also replayed with both flags ON: the managed pass never applies them, so its transcript
  * must equal the flag-off golden too.
  *
- * Regenerate only when this combined flag-off contract changes on purpose:
+ * Regenerate only when this flag-off contract changes on purpose:
  *   UPDATE_FORWARD_PORT_OFF_GOLDEN=1 bun test ./src/session-pipeline/__tests__/search-index-forward-port-off-golden.pglite.test.ts
  *
  * Synthetic, secret-free data only.
@@ -85,14 +83,12 @@ async function wakeOf(r: Rig, x: ExportedScope) {
 
 /**
  * The additive telemetry the golden capture strips, and nothing else: on the log lines, `event_age_ms`,
- * `s3_event_age_ms` and `queue_origin` (ecb5d981), `contender_seats` (9279264f), and the locked
- * `skip_current_eligible` queue-proof observation, its locked `would_skip` verdict and closed `skip_miss`;
- * on the results, `contenderSeats`.
+ * `s3_event_age_ms` and `queue_origin` (ecb5d981) and `contender_seats` (9279264f); on the results,
+ * `contenderSeats`.
  * (`ts`, `duration_ms` and the search phase timers were already stripped at 9d1adf84.)
  */
 export const STRIPPED_LOG_FIELDS = [
   "event_age_ms", "s3_event_age_ms", "queue_origin", "contender_seats",
-  "skip_current_eligible", "would_skip", "skip_miss",
 ] as const;
 export const STRIPPED_RESULT_FIELDS = ["contenderSeats"] as const;
 
@@ -139,7 +135,7 @@ async function record(s: Scenario, overlay: Partial<SearchIndexDeps> = {}, raw =
   return out;
 }
 
-test("both forward-ported flags unset: the combined flag-off behavior equals its golden", async () => {
+test("both forward-ported flags unset: the flag-off behavior equals its golden", async () => {
   const got: Record<string, Entry[]> = {};
   for (const s of SCENARIOS) got[s.name] = await record(s);
   if (process.env.UPDATE_FORWARD_PORT_OFF_GOLDEN === "1") writeFileSync(GOLDEN, JSON.stringify(got, null, 1) + "\n");
@@ -181,5 +177,5 @@ test("flags off: the stripped telemetry fields are the only difference from the 
       expect({ ...run, log: undefined, result: strip(run.result) }).toEqual({ ...g, log: undefined });
     }
   }
-  expect([...seen].sort()).toEqual(["contender_seats", "queue_origin", "skip_current_eligible", "skip_miss", "would_skip"]);
+  expect([...seen].sort()).toEqual(["contender_seats", "queue_origin"]);
 }, 300_000);

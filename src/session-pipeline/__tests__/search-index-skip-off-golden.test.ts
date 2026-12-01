@@ -1,9 +1,7 @@
 /**
- * SEARCH_INDEX_SKIP_CURRENT_ENABLED unset must still fully reconcile the hosted consumer path. The queue proof
- * is deliberately evaluated under the search locks in both flag states, so the golden includes its ETag sibling
- * projection, logical verdict query and `skip_current_eligible` / `would_skip` / `skip_miss` observation;
- * flag-off must not turn that observation into a skip.
- * Each scenario repeats its pass: the repeat is exactly what the enabled flag may skip.
+ * SEARCH_INDEX_SKIP_CURRENT_ENABLED unset preserves the deployed hosted consumer path: no ETag proof projection,
+ * locked logical verdict query or skip telemetry. Each scenario repeats its pass: the repeat is exactly what the
+ * enabled flag may skip.
  *
  * Regenerate only when the flag-off queue contract changes on purpose:
  *   UPDATE_SKIP_OFF_GOLDEN=1 bun test ./src/session-pipeline/__tests__/search-index-skip-off-golden.test.ts
@@ -85,7 +83,7 @@ async function record(s: Scenario): Promise<Entry[]> {
   return out;
 }
 
-test("skip-current unset: queue eligibility is observed but every pass still fully reconciles", async () => {
+test("skip-current unset: the deployed flag-off path fully reconciles without skip telemetry", async () => {
   const got: Record<string, Entry[]> = {};
   for (const s of SCENARIOS) got[s.name] = await record(s);
   if (process.env.UPDATE_SKIP_OFF_GOLDEN === "1") writeFileSync(GOLDEN, JSON.stringify(got, null, 1) + "\n");
@@ -96,7 +94,7 @@ test("skip-current unset: queue eligibility is observed but every pass still ful
   // again (the partial scenario is refused from its declared size and reads no chunk).
   for (const s of [SCENARIOS[0]!, SCENARIOS[2]!]) {
     expect(JSON.stringify(golden[s.name]![0]!.log)).toContain('"ok":true');
-    expect(JSON.stringify(golden[s.name]![0]!.log)).toContain('"skip_current_eligible":true');
+    expect(JSON.stringify(golden[s.name]![0]!.log)).not.toContain("skip_current_eligible");
     expect(golden[s.name]![1]!.reads as number).toBeGreaterThan(0);
   }
 }, 300_000);

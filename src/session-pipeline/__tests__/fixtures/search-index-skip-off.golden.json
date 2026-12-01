@@ -29,22 +29,12 @@
      ]
     },
     {
-     "sql": "SELECT manifest_key,manifest_etag FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id",
+     "sql": "SELECT manifest_key FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id",
      "params": [
       "org_stream",
       "ws_stream",
       "claude",
       "stream:parity"
-     ]
-    },
-    {
-     "sql": "SELECT d.deleted_at IS NOT NULL AS deleted, d.event_projection_ready AS ready, d.event_projection_version AS version, d.event_projection_sources=( SELECT jsonb_object_agg(p.manifest_key,p.revision::text) FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL) AS sources_equal FROM sessions.session_directory d WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id IN ($4,$5) ORDER BY (d.session_id=$4) DESC LIMIT 1",
-     "params": [
-      "org_stream",
-      "ws_stream",
-      "claude",
-      "stream:parity",
-      "stream_parity"
      ]
     },
     {
@@ -1691,10 +1681,7 @@
      "count": 50,
      "inserted": 50,
      "deleted": 0,
-     "ok": true,
-     "skip_current_eligible": true,
-     "would_skip": false,
-     "skip_miss": "projection_version"
+     "ok": true
     }
    ]
   },
@@ -1727,22 +1714,12 @@
      ]
     },
     {
-     "sql": "SELECT manifest_key,manifest_etag FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id",
+     "sql": "SELECT manifest_key FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id",
      "params": [
       "org_stream",
       "ws_stream",
       "claude",
       "stream:parity"
-     ]
-    },
-    {
-     "sql": "SELECT d.deleted_at IS NOT NULL AS deleted, d.event_projection_ready AS ready, d.event_projection_version AS version, d.event_projection_sources=( SELECT jsonb_object_agg(p.manifest_key,p.revision::text) FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL) AS sources_equal FROM sessions.session_directory d WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id IN ($4,$5) ORDER BY (d.session_id=$4) DESC LIMIT 1",
-     "params": [
-      "org_stream",
-      "ws_stream",
-      "claude",
-      "stream:parity",
-      "stream_parity"
      ]
     },
     {
@@ -1899,9 +1876,7 @@
      "count": 50,
      "inserted": 0,
      "deleted": 0,
-     "ok": true,
-     "skip_current_eligible": true,
-     "would_skip": true
+     "ok": true
     }
    ]
   }
@@ -1936,22 +1911,12 @@
      ]
     },
     {
-     "sql": "SELECT manifest_key,manifest_etag FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id",
+     "sql": "SELECT manifest_key FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id",
      "params": [
       "org_stream",
       "ws_stream",
       "claude",
       "stream:parity"
-     ]
-    },
-    {
-     "sql": "SELECT d.deleted_at IS NOT NULL AS deleted, d.event_projection_ready AS ready, d.event_projection_version AS version, d.event_projection_sources=( SELECT jsonb_object_agg(p.manifest_key,p.revision::text) FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL) AS sources_equal FROM sessions.session_directory d WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id IN ($4,$5) ORDER BY (d.session_id=$4) DESC LIMIT 1",
-     "params": [
-      "org_stream",
-      "ws_stream",
-      "claude",
-      "stream:parity",
-      "stream_parity"
      ]
     },
     {
@@ -2008,10 +1973,7 @@
      "org_id": "org_stream",
      "session_id": "stream_parity",
      "manifests": 2,
-     "reason": "scope_too_large",
-     "skip_current_eligible": true,
-     "would_skip": false,
-     "skip_miss": "projection_version"
+     "reason": "scope_too_large"
     },
     {
      "level": "info",
@@ -2029,10 +1991,7 @@
      "inserted": 0,
      "deleted": 0,
      "ok": false,
-     "reason": "scope_too_large",
-     "skip_current_eligible": true,
-     "would_skip": false,
-     "skip_miss": "projection_version"
+     "reason": "scope_too_large"
     }
    ]
   },
@@ -2065,22 +2024,12 @@
      ]
     },
     {
-     "sql": "SELECT manifest_key,manifest_etag FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id",
+     "sql": "SELECT manifest_key FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id",
      "params": [
       "org_stream",
       "ws_stream",
       "claude",
       "stream:parity"
-     ]
-    },
-    {
-     "sql": "SELECT d.deleted_at IS NOT NULL AS deleted, d.event_projection_ready AS ready, d.event_projection_version AS version, d.event_projection_sources=( SELECT jsonb_object_agg(p.manifest_key,p.revision::text) FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL) AS sources_equal FROM sessions.session_directory d WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id IN ($4,$5) ORDER BY (d.session_id=$4) DESC LIMIT 1",
-     "params": [
-      "org_stream",
-      "ws_stream",
-      "claude",
-      "stream:parity",
-      "stream_parity"
      ]
     },
     {
@@ -2137,10 +2086,7 @@
      "org_id": "org_stream",
      "session_id": "stream_parity",
      "manifests": 2,
-     "reason": "scope_too_large",
-     "skip_current_eligible": true,
-     "would_skip": false,
-     "skip_miss": "projection_version"
+     "reason": "scope_too_large"
     },
     {
      "level": "info",
@@ -2158,10 +2104,7 @@
      "inserted": 0,
      "deleted": 0,
      "ok": false,
-     "reason": "scope_too_large",
-     "skip_current_eligible": true,
-     "would_skip": false,
-     "skip_miss": "projection_version"
+     "reason": "scope_too_large"
     }
    ]
   }
@@ -2196,22 +2139,12 @@
      ]
     },
     {
-     "sql": "SELECT manifest_key,manifest_etag FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id",
+     "sql": "SELECT manifest_key FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id",
      "params": [
       "org_stream",
       "ws_stream",
       "claude",
       "stream:parity"
-     ]
-    },
-    {
-     "sql": "SELECT d.deleted_at IS NOT NULL AS deleted, d.event_projection_ready AS ready, d.event_projection_version AS version, d.event_projection_sources=( SELECT jsonb_object_agg(p.manifest_key,p.revision::text) FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL) AS sources_equal FROM sessions.session_directory d WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id IN ($4,$5) ORDER BY (d.session_id=$4) DESC LIMIT 1",
-     "params": [
-      "org_stream",
-      "ws_stream",
-      "claude",
-      "stream:parity",
-      "stream_parity"
      ]
     },
     {
@@ -3802,10 +3735,7 @@
      "count": 48,
      "inserted": 48,
      "deleted": 0,
-     "ok": true,
-     "skip_current_eligible": true,
-     "would_skip": false,
-     "skip_miss": "projection_version"
+     "ok": true
     }
    ]
   },
@@ -3838,22 +3768,12 @@
      ]
     },
     {
-     "sql": "SELECT manifest_key,manifest_etag FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id",
+     "sql": "SELECT manifest_key FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id",
      "params": [
       "org_stream",
       "ws_stream",
       "claude",
       "stream:parity"
-     ]
-    },
-    {
-     "sql": "SELECT d.deleted_at IS NOT NULL AS deleted, d.event_projection_ready AS ready, d.event_projection_version AS version, d.event_projection_sources=( SELECT jsonb_object_agg(p.manifest_key,p.revision::text) FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL) AS sources_equal FROM sessions.session_directory d WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id IN ($4,$5) ORDER BY (d.session_id=$4) DESC LIMIT 1",
-     "params": [
-      "org_stream",
-      "ws_stream",
-      "claude",
-      "stream:parity",
-      "stream_parity"
      ]
     },
     {
@@ -4020,9 +3940,7 @@
      "count": 48,
      "inserted": 0,
      "deleted": 0,
-     "ok": true,
-     "skip_current_eligible": true,
-     "would_skip": true
+     "ok": true
     }
    ]
   }

@@ -398,12 +398,14 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
           log.info("search index past the batch deadline, requeued", { stage: "search-index", org_id: scope.orgId, session_id: scope.sessionId, reason: "stream_batch_deadline" });
           continue;
         }
-        // The physical proof is evaluated under the search locks in search-index.ts. Even with skipCurrent off it
-        // records eligibility and the pass still reconciles; with the flag on, it gates the adjacent logical skip.
+        // SEARCH_INDEX_SKIP_CURRENT_ENABLED only: bind the physical proof to the same locked decision as the
+        // logical skip. Flag off preserves the deployed path: no proof query, observation or added log fields.
         const result = await indexSearchScope(scope, {
           ...deps.search,
           metrics: phase,
-          skipCurrentProof: { keys: live, record: (observation) => { skipCurrentObservation = observation; } },
+          ...(deps.search.skipCurrent === true ? {
+            skipCurrentProof: { keys: live, record: (observation) => { skipCurrentObservation = observation; } },
+          } : {}),
         });
         if (result.busy) {
           // The running pass may have read S3 before this event's write: run again later.

@@ -147,7 +147,7 @@ test("streaming on: large scopes prefetch bounded chunk bodies and preserve the 
   expect(prefetched.catalog).toEqual(sequential.catalog);
 }, 60_000);
 
-test("hosted prefetch has fixed aggregate fetch and byte bounds, including readCapped's buffered copy", () => {
+test("hosted prefetch has a fixed application reservation, including readCapped's copy, not an RSS ceiling", () => {
   expect(SEARCH_INDEX_STREAM_FETCH_CONCURRENCY).toBe(8);
   expect(READ_CAPPED_BUFFER_COPY_FACTOR).toBe(2);
   expect(SEARCH_INDEX_STREAM_PREFETCH_MAX_BUFFER_BYTES).toBe(

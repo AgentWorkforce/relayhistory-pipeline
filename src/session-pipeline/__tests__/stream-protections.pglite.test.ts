@@ -360,6 +360,92 @@ describe("the owed marker until the Postgres outcome is durable", () => {
     }, 120_000);
   }
 
+  test("the stream deadline after COMMIT stops finalize before another transaction and leaves the scope owed", async () => {
+    const c = await clocked();
+    const transact = c.rt.deps.search!.transact;
+    let transactions = 0;
+    c.rt.deps.search = {
+      ...c.rt.deps.search!,
+      transact: async (work) => {
+        transactions += 1;
+        const result = await transact(work);
+        // The first transaction committed the projection but exhausted the invocation's stream budget before
+        // HostedState.finalize could open its completion-fence transaction.
+        if (transactions === 1) c.clock.ms = DEADLINE;
+        return result;
+      },
+    };
+    const out = await c.send(c.s3Messages.slice(0, 1));
+    expect(transactions).toBe(1);
+    expect(out.result).toEqual({ batchItemFailures: [{ itemIdentifier: "s3-0" }] });
+    expect(out.lines.filter((l) => l.message === "search index completion not recorded"))
+      .toEqual([expect.objectContaining({ reason: "completion_deadline" })]);
+    expect(out.lines.filter((l) => l.message === "search index failed"))
+      .toEqual([expect.objectContaining({ error_code: "search_completion_unrecorded" })]);
+    expect(c.latestState()!.needs_full).toBe(1);
+  }, 120_000);
+
+  test("a stalled post-COMMIT transaction is detached at the stream deadline and leaves the scope owed", async () => {
+    const c = await clocked();
+    const transact = c.rt.deps.search!.transact;
+    let transactions = 0;
+    c.rt.deps.search = {
+      ...c.rt.deps.search!,
+      transact: async (work) => {
+        transactions += 1;
+        if (transactions === 2) return new Promise<never>(() => {});
+        const result = await transact(work);
+        // Leave five real milliseconds in the frozen invocation clock before finalize starts.
+        c.clock.ms = DEADLINE - 5;
+        return result;
+      },
+    };
+    const timedOut = Symbol("test timeout");
+    const out = await Promise.race([
+      c.send(c.s3Messages.slice(0, 1)),
+      new Promise<typeof timedOut>((resolve) => setTimeout(() => resolve(timedOut), 500)),
+    ]);
+    expect(out).not.toBe(timedOut);
+    if (out === timedOut) throw new Error("finalize outlived its stream deadline");
+    expect(transactions).toBe(2);
+    expect(out.result).toEqual({ batchItemFailures: [{ itemIdentifier: "s3-0" }] });
+    expect(out.lines.filter((l) => l.message === "search index completion not recorded"))
+      .toEqual([expect.objectContaining({ reason: "completion_deadline" })]);
+    expect(c.latestState()!.needs_full).toBe(1);
+  }, 120_000);
+
+  test("completion-fence ClickHouse reads and the clear use the remaining stream-deadline timeout", async () => {
+    const c = await clocked();
+    const select = c.r.fake.ch.select.bind(c.r.fake.ch);
+    const insert = c.r.fake.ch.insert.bind(c.r.fake.ch);
+    const readTimeouts: number[] = [];
+    const writeTimeouts: number[] = [];
+    c.r.fake.ch.select = (async (q: string, o?: { params?: Record<string, unknown>; timeoutMs?: number }) => {
+      if (q.includes(`FROM ${SESSION_STATE_TABLE}`) && o?.timeoutMs !== undefined) readTimeouts.push(o.timeoutMs);
+      return select(q, o as never);
+    }) as never;
+    c.r.fake.ch.insert = (async (table: string, rows: Array<Record<string, unknown>>, o?: { timeoutMs?: number }) => {
+      if (table === SESSION_STATE_TABLE && o?.timeoutMs !== undefined) writeTimeouts.push(o.timeoutMs);
+      return insert(table, rows, o as never);
+    }) as never;
+    const transact = c.rt.deps.search!.transact;
+    let transactions = 0;
+    c.rt.deps.search = {
+      ...c.rt.deps.search!,
+      transact: async (work) => {
+        transactions += 1;
+        const result = await transact(work);
+        if (transactions === 1) c.clock.ms = DEADLINE - 1_234;
+        return result;
+      },
+    };
+    const out = await c.send(c.s3Messages.slice(0, 1));
+    expect(out.result).toEqual({ batchItemFailures: [] });
+    expect(readTimeouts.slice(-2)).toEqual([1_234, 1_234]);
+    expect(writeTimeouts).toEqual([1_234]);
+    expect(c.latestState()!.needs_full).toBe(0);
+  }, 120_000);
+
   /** The fake's session-state reads, numbered: a hosted pass makes two (one per key) for its marker, then two for its fence. */
   function stateReads(c: Awaited<ReturnType<typeof clocked>>, onRead: (n: number, rows: unknown[]) => Promise<unknown[]> | unknown[]) {
     const select = c.r.fake.ch.select.bind(c.r.fake.ch);

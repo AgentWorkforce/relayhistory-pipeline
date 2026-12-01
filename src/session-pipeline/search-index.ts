@@ -116,8 +116,8 @@ export interface SkipCurrentProofKey {
 /**
  * Queue-only physical evidence for skip-current. The proof is evaluated under the search scope and canonical
  * locks, beside the logical already-current decision. `record` is observational: with complete physical evidence
- * it receives the actual locked logical verdict even when skipCurrent is off; incomplete evidence is identified
- * separately and never given a `wouldSkip` value. The flag-off pass still reconciles normally.
+ * it receives the actual locked logical verdict. Incomplete evidence is identified separately and never given a
+ * `wouldSkip` value. The consumer supplies no proof when skipCurrent is off, so flag-off does no proof SQL or logs.
  */
 export interface SkipCurrentProof {
   keys: readonly SkipCurrentProofKey[];
@@ -216,7 +216,8 @@ export interface SearchIndexDeps {
   /**
    * Only with `stream` (the hosted Lambda sets it per invocation from its remaining time less
    * SEARCH_INDEX_STREAM_DEADLINE_MARGIN_MS): checked between chunks, between index scan pages,
-   * before the regenerate (pass 4) and before any delete. Once crossed, the scope stops
+   * before the regenerate (pass 4), before any delete, and before each post-COMMIT completion-fence RPC.
+   * Once crossed, the scope stops
    * there, deletes nothing, keeps what pass 4 already wrote, and is recorded partial
    * (`scope_too_large`, `stream_deadline`, needs_full=1); the pass does not throw. Absent:
    * no deadline.
@@ -250,7 +251,7 @@ export interface SearchIndexDeps {
    */
   skipCurrent?: boolean;
   /**
-   * Physical queue-event evidence for `skipCurrent`, and its flag-off eligibility observation. When present,
+   * Physical queue-event evidence for `skipCurrent` while that feature is enabled. When present,
    * a skip is allowed only if every live canonical pointer row still has exactly the key and ETag just read by
    * the pointer stage. The check runs inside the same locked transaction as the skip decision. Absent keeps
    * the existing non-queue behavior (for example direct maintenance calls).
@@ -654,7 +655,16 @@ async function clickhouseScope(
  * incomplete, so readers never take its rows as current; a complete pass
  * writes 0. `revision` is the highest manifest revision of the scope.
  */
-export async function recordState(ch: ClickHouseClient, scope: SessionScope, revision: number, rows: number, complete: boolean, at: Date, canonicalSessionId = scope.sessionId) {
+export async function recordState(
+  ch: ClickHouseClient,
+  scope: SessionScope,
+  revision: number,
+  rows: number,
+  complete: boolean,
+  at: Date,
+  canonicalSessionId = scope.sessionId,
+  options?: { timeoutMs?: number },
+) {
   const ts = chNow(at);
   await ch.insert(SESSION_STATE_TABLE, [...new Set([scope.sessionId, canonicalSessionId])].map(sessionId => ({
       org_id: scope.orgId,
@@ -664,7 +674,7 @@ export async function recordState(ch: ClickHouseClient, scope: SessionScope, rev
       full_synced_at: complete ? ts : "1970-01-01 00:00:00.000",
       scanned_rows: Math.min(rows, 4_294_967_295),
       needs_full: complete ? 0 : 1,
-    })));
+    })), options);
 }
 
 /** Live manifests of a scope, from the pointer index. */
@@ -1272,14 +1282,14 @@ class HostedState {
    * decimal strings, as ClickHouse's JSON renders UInt64). `none` without a row, `malformed` for anything else.
    * Throws when the read fails.
    */
-  private async latest(sessionId: string): Promise<StateRead> {
+  private async latest(sessionId: string, timeoutMs = 5_000): Promise<StateRead> {
     const rows = await this.deps.ch!.select<Record<string, unknown>>(
       `SELECT revision, needs_full, scanned_rows, toUnixTimestamp64Milli(synced_at) AS synced_ms
          FROM ${SESSION_STATE_TABLE}
         WHERE org_id = {org:String} AND session_id = {session:String}
         ORDER BY synced_at DESC
         LIMIT 1`,
-      { params: { org: this.scope.orgId, session: sessionId }, timeoutMs: 5_000 },
+      { params: { org: this.scope.orgId, session: sessionId }, timeoutMs },
     );
     if (!Array.isArray(rows)) return { kind: "malformed" };
     const row = rows[0];
@@ -1324,17 +1334,52 @@ class HostedState {
     if (!marker || marker.canonicalId !== pending.canonicalId) return skip("completion_unmarked");
     let anomaly: string | undefined;
     let cause: unknown;
+    // Each finalize RPC is short even without a Lambda clock. With a stream deadline, recompute the remaining
+    // budget before every RPC; after the deadline, leave the durable owed marker and fail before starting work.
+    const timeoutMs = () => {
+      const deadline = this.deps.streamDeadline;
+      if (!deadline) return HOSTED_FINALIZE_IO_MAX_MS;
+      const remaining = deadline.at - (deadline.now ?? Date.now)();
+      if (!Number.isFinite(remaining) || remaining <= 0) throw new HostedFinalizeDeadlineError();
+      return Math.max(1, Math.min(HOSTED_FINALIZE_IO_MAX_MS, Math.floor(remaining)));
+    };
+    const withinDeadline = async <T>(operation: Promise<T>): Promise<T> => {
+      const deadline = this.deps.streamDeadline;
+      if (!deadline) return operation;
+      const remaining = deadline.at - (deadline.now ?? Date.now)();
+      if (!Number.isFinite(remaining) || remaining <= 0) throw new HostedFinalizeDeadlineError();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          operation,
+          new Promise<T>((_resolve, reject) => {
+            timer = setTimeout(() => reject(new HostedFinalizeDeadlineError()), Math.max(1, Math.ceil(remaining)));
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    };
     try {
-      await this.deps.transact(async (tx) => {
+      timeoutMs();
+      // The race also bounds pool checkout, BEGIN and the first SET LOCAL, which cannot inherit the narrower
+      // callback timeout. A non-cooperative late transaction remains serialized by the same locks and verifies the
+      // exact marker before it can clear anything; Promise.race keeps its eventual rejection observed.
+      await withinDeadline(this.deps.transact(async (tx) => {
+        // The production login is 60 s. Narrow this transaction to the remaining finalize budget so lock or
+        // network work cannot consume the Lambda's post-deadline response margin.
+        await tx.query("SELECT set_config('statement_timeout',$1,true)", [`${timeoutMs()}ms`]);
         // Lock contention certifies nothing (the holder may roll back without writing): retry, the scope stays owed.
+        timeoutMs();
         const scopeLock = await tx.query<{ ok: boolean }>("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS ok", [scopeLockKey(this.scope, "search")]);
         if (scopeLock.rows[0]?.ok !== true) { anomaly = "completion_lock_contended"; return; }
+        timeoutMs();
         const canonicalLock = await tx.query<{ ok: boolean }>("SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS ok",
           [["96bulls:directory-events", this.scope.orgId, this.scope.workspaceId, this.scope.harness, marker.canonicalId].join("\u001f")]);
         if (canonicalLock.rows[0]?.ok !== true) { anomaly = "completion_lock_contended"; return; }
         // Every key is read and validated before any decision.
         const found: StateRead[] = [];
-        for (const key of this.keys(marker.canonicalId)) found.push(await this.latest(key));
+        for (const key of this.keys(marker.canonicalId)) found.push(await this.latest(key, timeoutMs()));
         if (found.some((f) => f.kind === "none")) { anomaly = "completion_marker_missing"; return; }
         if (found.some((f) => f.kind === "malformed")) { anomaly = "completion_marker_malformed"; return; }
         const rows = found as Array<Extract<StateRead, { kind: "row" }>>;
@@ -1349,11 +1394,14 @@ class HostedState {
           anomaly = rows.some((f) => f.ms > marker.ms) ? "completion_successor_divergent" : "completion_marker_foreign";
           return;
         }
-        await recordState(this.deps.ch!, this.scope, pending.revision, pending.rows, true, new Date(marker.ms + 1), marker.canonicalId);
+        await recordState(
+          this.deps.ch!, this.scope, pending.revision, pending.rows, true, new Date(marker.ms + 1), marker.canonicalId,
+          { timeoutMs: timeoutMs() },
+        );
         if (this.deps.metrics) { this.deps.metrics.writeCalls += 1; this.deps.metrics.writeBatches += 1; }
-      });
+      }));
     } catch (error) {
-      anomaly = "completion_fence_unreadable";
+      anomaly = error instanceof HostedFinalizeDeadlineError ? "completion_deadline" : "completion_fence_unreadable";
       cause = error;
     }
     if (anomaly) {
@@ -1364,6 +1412,14 @@ class HostedState {
     }
   }
 }
+
+/** The post-commit completion fence did not start or continue past its invocation stream deadline. */
+class HostedFinalizeDeadlineError extends Error {
+  constructor() { super("hosted search completion deadline passed"); }
+}
+
+/** Per-RPC ceiling for the post-commit completion fence; a stream deadline may reduce it further. */
+export const HOSTED_FINALIZE_IO_MAX_MS = 5_000;
 
 /** One key's latest session state row as the fence sees it. */
 type StateRead = { kind: "none" } | { kind: "malformed" } | { kind: "row"; ms: number; needsFull: 0 | 1; scanned: number; revision: string };
@@ -2087,8 +2143,9 @@ async function readAcceptanceStamp(ch: ClickHouseClient, name: string): Promise<
 /** Whether a stamp licenses a skip: our format and reason, this digest, written within the age bound. */
 function acceptanceStampMatches(stamp: StampRead, digest: string, at: Date): boolean {
   if (stamp.state !== "live") return false;
-  const age = Math.abs(at.getTime() - stamp.atMs);
-  if (!Number.isFinite(age) || !(age < SKIP_STATE_MAX_AGE_MS)) return false;
+  const age = at.getTime() - stamp.atMs;
+  // A future stamp cannot license a skip: clock skew must fail open into a full pass, just like an old stamp.
+  if (!Number.isFinite(age) || age < 0 || !(age < SKIP_STATE_MAX_AGE_MS)) return false;
   let value: unknown;
   try {
     value = JSON.parse(stamp.value);
@@ -2471,8 +2528,8 @@ export const SEARCH_INDEX_STREAM_CH_DEFAULTS: Readonly<StreamReadLimits> = Objec
  */
 export const SEARCH_INDEX_STREAM_FETCH_CONCURRENCY = 8;
 /**
- * Worst application-held prefetch bytes while readCapped copies each capped body into its contiguous result.
- * Steady buffered results are at most half this; the transient bound includes both input fragments and copies.
+ * Application reservation for prefetched bodies while readCapped copies each capped body into its contiguous
+ * result. This is not a process-RSS bound: allocator/runtime, stream-controller, SDK and socket memory are extra.
  */
 export const SEARCH_INDEX_STREAM_PREFETCH_MAX_BUFFER_BYTES =
   SEARCH_INDEX_STREAM_FETCH_CONCURRENCY * MAX_CHUNK_BYTES * READ_CAPPED_BUFFER_COPY_FACTOR;

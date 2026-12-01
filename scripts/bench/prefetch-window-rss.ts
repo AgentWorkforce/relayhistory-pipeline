@@ -6,8 +6,8 @@
  *   bun scripts/bench/prefetch-window-rss.ts
  *
  * The one JSON line reports sampled RSS and array-buffer growth. RSS remains allocator/runtime dependent;
- * `copyAwareApplicationBoundBytes` is the code-level bound (eight bodies times the input+contiguous-copy factor),
- * while the observed fields are evidence for this runtime and machine, not a portable assertion.
+ * `applicationReservationBytes` accounts for eight bodies times the input+contiguous-copy factor, but is not an
+ * RSS ceiling. The observed fields are evidence for this runtime and machine, not a portable assertion.
  */
 import { objectKey, type ObjectStore } from "../../packages/object-store/src/index.ts";
 import { MAX_CHUNK_BYTES } from "../../src/session-read-api/canonical-projection.ts";
@@ -83,7 +83,7 @@ try {
     payloadBytes,
     payloadAndCopiesBytes,
     copyFactor: READ_CAPPED_BUFFER_COPY_FACTOR,
-    copyAwareApplicationBoundBytes: window * MAX_CHUNK_BYTES * READ_CAPPED_BUFFER_COPY_FACTOR,
+    applicationReservationBytes: window * MAX_CHUNK_BYTES * READ_CAPPED_BUFFER_COPY_FACTOR,
     baselineRssBytes: baseline.rss,
     peakRssBytes: peakRss,
     peakRssGrowthBytes: peakRss - baseline.rss,

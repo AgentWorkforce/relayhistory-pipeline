@@ -22,7 +22,8 @@ import type { ObjectKey, ObjectStore } from "../../packages/object-store/src/ind
 
 /**
  * readCapped temporarily holds its input stream chunks and its contiguous result while copying. This is the
- * application-visible worst-case multiplier used by hosted-memory bounds; it excludes opaque SDK/socket buffers.
+ * application reservation multiplier used by hosted-memory accounting, not a process-RSS ceiling: runtime,
+ * allocator, stream-controller, SDK and socket memory remain outside it.
  */
 export const READ_CAPPED_BUFFER_COPY_FACTOR = 2;
 

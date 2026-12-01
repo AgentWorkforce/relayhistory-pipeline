@@ -1,14 +1,13 @@
 /**
- * SEARCH_INDEX_STAGED_RECONCILE_ENABLED off must leave the staged-reconcile behavior disabled.
- * The independent skip-current queue proof is evaluated in both skip-current flag states, so this
- * golden intentionally includes its ETag sibling projection, logical verdict query and eligibility telemetry. Since the
- * default flip (slice 4) off is "false", or unset with
+ * SEARCH_INDEX_STAGED_RECONCILE_ENABLED off must leave the staged-reconcile behavior disabled. Skip-current is also
+ * off in this golden, preserving the deployed path without its proof query or telemetry. The default flip (slice 4)
+ * off is "false", or unset with
  * SEARCH_INDEX_STREAMING_ENABLED=false; each run's `staged` comes from searchIndexStagedStartup over
  * that env, as serve() builds it. The consumer's event path (processBatch) runs the
  * search-index-stream / consumer-large fixtures through a recording search transaction
  * (SQL text and parameters), a recording adapter (every index and projection-state call
  * with its arguments) and the consumer's log records, and compares them to a golden
- * captured from the current combined flag-off contract.
+ * captured from the flag-off contract.
  *
  * Regenerate only when that combined flag-off contract changes on purpose:
  *   UPDATE_STAGED_OFF_GOLDEN=1 bun test ./src/session-pipeline/__tests__/search-index-staged-off-golden.test.ts
@@ -198,7 +197,7 @@ function stagedFrom(off: OffEnv, extra: Partial<SearchIndexDeps>): Partial<Searc
   return start.staged ? { staged: start.staged } : {};
 }
 
-test("staged reconcile off (\"false\", or unset with streaming \"false\"): SQL, adapter calls and queue-proof logs equal the combined golden", async () => {
+test("staged reconcile off (\"false\", or unset with streaming \"false\"): SQL, adapter calls and logs equal the flag-off golden", async () => {
   const got: Record<string, Entry[]> = {};
   const streamingOff = SCENARIOS.find((s) => s.name === "streaming off: too large stays partial")!;
   let unsetStreamingFalse: Entry[] = [];

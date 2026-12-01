@@ -159,6 +159,21 @@ describe("flag on: stamp and skip", () => {
     expect((await pass()).result).toEqual(SKIPPED);
   }, 120_000);
 
+  test("external tombstone and restore invalidate a live stamp through the directory generation", async () => {
+    const { r, pass, stamps } = await rig();
+    await pass();
+    expect(stamps()).toHaveLength(1);
+    // These pointer changes do not run the search erase path and therefore do not directly tombstone the
+    // ClickHouse acceptance stamp. The session-directory epoch is the generation binding in its digest.
+    await r.db.pg.exec("UPDATE sessions.session_index SET deleted_at = now()");
+    await r.db.pg.exec("UPDATE sessions.session_index SET deleted_at = NULL");
+    expect(stamps()).toHaveLength(1);
+    const after = await pass();
+    expect(after.result.skippedBeforeRead).toBeUndefined();
+    expect(after.reads).toBeGreaterThan(0);
+    expect(stamps().length).toBeGreaterThan(1);
+  }, 120_000);
+
   test("the window moves (stored window_start set), limits change, or the stream budgets change: no skip", async () => {
     const { state, pass } = await rig();
     await pass();
@@ -175,6 +190,29 @@ describe("flag on: stamp and skip", () => {
     const stampedAt = clock.ms;
     expect((await pass({ now: () => new Date(stampedAt + SKIP_STATE_MAX_AGE_MS - 1) })).result).toEqual(SKIPPED);
     expect((await pass({ now: () => new Date(stampedAt + SKIP_STATE_MAX_AGE_MS) })).result.skippedBeforeRead).toBeUndefined();
+  }, 120_000);
+
+  test("a future stamp outside the age window fails open into a full pass", async () => {
+    const { pass, clock } = await rig();
+    await pass();
+    const stampedAt = clock.ms;
+    const future = await pass({ now: () => new Date(stampedAt - SKIP_STATE_MAX_AGE_MS - 1) });
+    expect(future.result.skippedBeforeRead).toBeUndefined();
+    expect(future.reads).toBeGreaterThan(0);
+  }, 120_000);
+
+  test("clearing a future-dated live stamp writes a later tombstone that remains authoritative", async () => {
+    const { pass, stamps, clock } = await rig();
+    await pass();
+    const stampedAt = clock.ms;
+    const refused = await pass({ now: () => new Date(stampedAt - 60_000), limits: TINY });
+    expect(refused.result).toMatchObject({ partial: true, reasons: ["scope_too_large"] });
+    const tombstone = stamps().at(-1)!;
+    expect(tombstone.value).toBe("");
+    expect(Date.parse(`${tombstone.updated_at.replace(" ", "T")}Z`)).toBeGreaterThan(stampedAt);
+    const next = await pass();
+    expect(next.result.skippedBeforeRead).toBeUndefined();
+    expect(next.reads).toBeGreaterThan(0);
   }, 120_000);
 
   test("stamp read fails: the pass reads in full (fail open) and stamps its outcome", async () => {
