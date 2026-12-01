@@ -443,6 +443,8 @@ describe("the owed marker until the Postgres outcome is durable", () => {
     expect(out.result).toEqual({ batchItemFailures: [] });
     expect(readTimeouts.slice(-2)).toEqual([1_234, 1_234]);
     expect(writeTimeouts).toEqual([1_234]);
+    expect(c.r.sql.filter((q) => String(q.sql).includes("idle_in_transaction_session_timeout")))
+      .toEqual([expect.objectContaining({ params: ["1234ms"] })]);
     expect(c.latestState()!.needs_full).toBe(0);
   }, 120_000);
 

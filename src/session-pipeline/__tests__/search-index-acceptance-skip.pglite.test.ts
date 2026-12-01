@@ -201,6 +201,17 @@ describe("flag on: stamp and skip", () => {
     expect(future.reads).toBeGreaterThan(0);
   }, 120_000);
 
+  test("near-future stamps (one second and one minute ahead) fail open into a full pass", async () => {
+    for (const aheadMs of [1_000, 60_000]) {
+      const { pass, clock } = await rig();
+      await pass();
+      const stampedAt = clock.ms;
+      const future = await pass({ now: () => new Date(stampedAt - aheadMs) });
+      expect(future.result.skippedBeforeRead).toBeUndefined();
+      expect(future.reads).toBeGreaterThan(0);
+    }
+  }, 120_000);
+
   test("clearing a future-dated live stamp writes a later tombstone that remains authoritative", async () => {
     const { pass, stamps, clock } = await rig();
     await pass();

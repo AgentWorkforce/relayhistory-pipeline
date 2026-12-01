@@ -3,12 +3,11 @@
 The hosted session-pipeline Lambda ran a backport line. It had three default-off features that main did not
 have. They are ported here as behaviour, not as patches, because main's search stage and consumer have changed.
 
-Each flag keeps the backport's variable name and the backport's accepted values. So an environment that
-turned a feature on for the backport turns on the same feature here. Every flag is off by default. With a
-flag unset, `""` or `false` (for `SESSION_PIPELINE_RETRY_VISIBILITY_S`: unset, `""` or `0`), the code runs
-the same statements, reads, writes and log lines as the base commit 9d1adf84. The golden test
-`src/session-pipeline/__tests__/search-index-forward-port-off-golden.pglite.test.ts` checks this against a
-transcript recorded at 9d1adf84.
+Each flag keeps the backport's variable name and accepted values, and every flag is off by default. The original
+forward-port goldens compare each flag-off surface with its transcript recorded at base commit `9d1adf84`; that is
+not a claim that this cumulative branch is wholly identical to `9d1adf84`, because it also carries the deployed
+`d97284b2` forward-port and the separately classified T211 changes below. The current cumulative flag-off SQL and
+log comparison is the retained three-ref evidence named under “Cumulative source composition”.
 
 This change contains code, tests and docs only. It deploys nothing, and nothing in it turns a flag on.
 
@@ -292,13 +291,14 @@ below changes real behaviour on main to match the deployed backport. With the fl
   It used to pass `rt.deps.search` directly, with no slot and no deadline. The claim SQL, the lease and the
   epoch boundaries are unchanged.
 
-Tests in `stream-guards.pglite.test.ts`, through the real exported handler:
+Tests in `stream-guards.pglite.test.ts` use the real exported handler for the end-to-end cases and narrow unit
+checks for dependency/transaction wiring:
 
-- remaining time 1 ms below and exactly at the threshold;
-- no context;
-- a connection dropped mid-stream, on the SQS path and on the scheduled path;
-- the scheduled path's slot, start minimum and no-context cases;
-- `transaction()` and `searchTransaction` statement parity and guard wiring.
+- SQS handler: remaining time 1 ms below and exactly at the threshold, no context, and a dropped connection followed
+  by redelivery;
+- scheduled `{searchJobs:true}` handler: slot use, the post-claim start-minimum edge, no context, and a dropped
+  connection settled through M2 retry;
+- unit checks: `invocationSearchDeps`, `transaction()` and `searchTransaction` statement parity and guard wiring.
 
 ### The rest of the backport's streamed-reconcile protections
 
@@ -371,8 +371,10 @@ meaning a pass that carries the invocation's `streamSlot`. The self-host consume
     scope stays owed, and the next pass is full.
     Completion contention is inherited from deployed `d97284b2`: it can consume SQS receives, but acknowledging it
     would leave `needs_full=1` without a guaranteed wake. T211 does not infer a park policy. The new completion cap
-    bounds each finalize RPC to 5 s and to the remaining invocation stream deadline; it does not claim to eliminate
-    the separate busy/deadline requeue loop.
+    bounds each finalize RPC to 5 s and to the remaining invocation stream deadline. The finalize transaction sets
+    both `statement_timeout` and `idle_in_transaction_session_timeout` to that same bound, so a callback frozen
+    between PostgreSQL statements cannot retain its locks indefinitely after the invocation detaches. This does not
+    claim to eliminate the separate busy/deadline requeue loop.
   - **Erase.** An erase pass is marked and fenced the same way.
 - **Strict keyset pages.** Every keyset page of the ClickHouse scan must meet three conditions before
   anything is projected or written:

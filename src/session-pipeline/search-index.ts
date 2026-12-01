@@ -1366,9 +1366,13 @@ class HostedState {
       // callback timeout. A non-cooperative late transaction remains serialized by the same locks and verifies the
       // exact marker before it can clear anything; Promise.race keeps its eventual rejection observed.
       await withinDeadline(this.deps.transact(async (tx) => {
-        // The production login is 60 s. Narrow this transaction to the remaining finalize budget so lock or
-        // network work cannot consume the Lambda's post-deadline response margin.
-        await tx.query("SELECT set_config('statement_timeout',$1,true)", [`${timeoutMs()}ms`]);
+        // The production login is 60 s. Narrow both active statements and time frozen between statements to the
+        // remaining finalize budget. The latter bounds a PostgreSQL transaction left idle while a ClickHouse RPC
+        // or detached callback never returns; the server releases its locks even after the invocation gives up.
+        await tx.query(
+          "SELECT set_config('statement_timeout',$1,true),set_config('idle_in_transaction_session_timeout',$1,true)",
+          [`${timeoutMs()}ms`],
+        );
         // Lock contention certifies nothing (the holder may roll back without writing): retry, the scope stays owed.
         timeoutMs();
         const scopeLock = await tx.query<{ ok: boolean }>("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS ok", [scopeLockKey(this.scope, "search")]);
