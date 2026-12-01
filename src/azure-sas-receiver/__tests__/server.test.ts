@@ -9,9 +9,9 @@ import { azureSasSocketToken } from "../../shared/azure-sas-socket.ts";
 import { config, credential } from "./fixtures.ts";
 
 test("Linux retention metadata refuses sibling-visible swap, receiver swap, core dumps, diagnostics and root", () => {
-  const v = { platform: "linux", uid: 10001, limits: "Max core file size        0        0        bytes", meminfo: "SwapTotal: 0 kB", swaps: "Filename Type Size Used Priority\n", swapMax: "0", swapCurrent: "0", diagnostic: [] };
+  const v = { platform: "linux", uid: 10001, limits: "Max core file size        0                    0                    bytes     ", meminfo: "SwapTotal: 0 kB", swaps: "Filename Type Size Used Priority\n", swapMax: "0", swapCurrent: "0", diagnostic: [] };
   expect(() => retentionView(v)).not.toThrow();
-  for (const patch of [{ platform: "darwin" }, { uid: 0 }, { limits: "Max core file size unlimited unlimited bytes" }, { meminfo: "SwapTotal: 100 kB" }, { swaps: v.swaps + "/dev/swap file 100 0 -2\n" }, { swapMax: "max" }, { swapCurrent: "1" }, { diagnostic: ["--inspect"] }, { diagnostic: ["--heapsnapshot-signal=SIGUSR2"] }]) expect(() => retentionView({ ...v, ...patch })).toThrow();
+  for (const patch of [{ platform: "darwin" }, { uid: 0 }, { limits: "Max core file size unlimited unlimited bytes" }, { limits: "Max core file size 1 1 bytes     " }, { meminfo: "SwapTotal: 100 kB" }, { swaps: v.swaps + "/dev/swap file 100 0 -2\n" }, { swapMax: "max" }, { swapCurrent: "1" }, { diagnostic: ["--inspect"] }, { diagnostic: ["--heapsnapshot-signal=SIGUSR2"] }]) expect(() => retentionView({ ...v, ...patch })).toThrow();
 });
 
 test("actual Unix control/lease transport rotates encrypted leases into unchanged app provider", async () => {

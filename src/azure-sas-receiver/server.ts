@@ -18,7 +18,7 @@ export function retentionGuard(): void {
 }
 export function retentionView(view: { platform: string; uid?: number; limits: string; meminfo: string; swaps: string; swapMax: string; swapCurrent: string; diagnostic: string[] }): void {
   need(view.platform === "linux" && Number.isInteger(view.uid) && view.uid !== 0);
-  need(/^Max core file size\s+0\s+0\s+bytes$/m.test(view.limits));
+  need(/^Max core file size\s+0\s+0\s+bytes[ \t]*$/m.test(view.limits));
   // SAS also enters the sibling application's heap. A receiver-only cgroup
   // limit cannot establish sibling retention, so v1 requires node-wide no swap.
   need(/^SwapTotal:\s+0\s+kB$/m.test(view.meminfo) && view.swaps.trim().split("\n").length === 1);
