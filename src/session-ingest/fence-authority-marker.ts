@@ -1,8 +1,9 @@
 /**
  * The per-org fence-authority marker, written WITHOUT the W2 admission hold (decision 0005 rollout step 4, the
  * two-phase cutover of docs/backlog-ops-workflow.md). It runs as the backlog-ops workflow's `marker-dry` and
- * `marker-execute` modes (src/session-ingest/backlog-ops.ts) through scripts/fence-authority-marker.ts. Owner decision:
- * Khaliq, 2026-11-30 (#owner-decisions 253029345053110272), for the orgs in BACKLOG_OPS_ORGS only.
+ * `marker-execute` modes (src/session-ingest/backlog-ops.ts) through scripts/fence-authority-marker.ts. Owner decisions
+ * (Khaliq, 2026-11-30, #owner-decisions): 253024802855415808 skip the W2 hold; 253029345053110272 build this no-hold
+ * marker tool. For the orgs in BACKLOG_OPS_ORGS only.
  *
  * Writes `<keyRoot>/.ledger/fence-authority/<org>.json` (ledger-s3.ts OrgFenceAuthorityDoc), the object admission
  * (ledger-s3 requireFenceAuthority) and the drain (buffered-drain.ts step 0b) read first for the org. Order: the
@@ -35,6 +36,9 @@
  *       Cross-check with the receipts: the distinct population may not exceed what the FULL and the catch-up merged
  *       (`revisions.merged`, entry inputs: duplicates per record collapse into one entry), else
  *       `revision_population_mismatch`. One org per run (`marker_scope_multi`): the receipts' counts are scope-wide.
+ *       Memory: the rows are read through server-side cursors in that snapshot (FETCH batches) and kept compact
+ *       (PopulationRows: per row only what the proof uses), then judged one shard at a time; above
+ *       MARKER_POPULATION_MAX_ROWS rows of either kind the org refuses `revision_population_too_large`.
  *   rearmSweeper "live"   PROVEN here: rearm-sweeper-receipt.ts freshSweeperPass per org, against the serving sweeper's
  *       expectation from the execute environment's protected variables (never from the store): `rearm_sweeper_unproven`
  *       otherwise. Caveat (freshSweeperPass): a receipt is evidence only where no other principal can write
@@ -61,8 +65,13 @@
  *   4. dry run: `ready`. Execute: past the deadline (the catch-up's created_at plus BACKLOG_OPS_FRESH_BACKFILL_MS, the
  *      drain's own freshness bound) -> `marker_deadline_passed`; the stop re-read -> `fence_authority_stopped`; then PUT
  *      create-only (If-None-Match: *) of the exact doc, read it back and require it byte-equal to what was written
- *      (`marker_readback_mismatch`). Lost the create race: re-read; a valid marker for the org is `present` (it is a
- *      valid marker whoever wrote it), anything else, or nothing, `marker_conflict`.
+ *      (`marker_readback_mismatch` when the read returns anything else). A failed readback GET is retried
+ *      (MARKER_READBACK_ATTEMPTS); still unread, `marker_write_unconfirmed` (never `written`: rerun marker-dry or
+ *      marker-execute, which find the marker `present` if it landed). A PUT that fails otherwise may still have landed
+ *      (its ack lost), so it is read back the same way: our exact bytes are `written`, nothing there
+ *      `marker_write_failed`, unread `marker_write_unconfirmed`, anything else as a lost race. Lost the create race:
+ *      re-read; a valid marker for the org is `present` (it is a valid marker whoever wrote it), anything else, or
+ *      nothing, `marker_conflict`.
  *
  * Publication race (a control between the checks and the PUT). The checks are point-in-time and the create-only PUT
  * guards only the marker key, so a control can land in between. That is benign, and no interlock is needed, because
@@ -89,7 +98,7 @@
  */
 import { isObjectStoreError, objectKey, type ObjectStore } from "../shared/vendor.ts";
 import { checkIndexEntryInput, fenceAuthorityStopKey, hasPendingReset, isDeleted, judge, orgFenceAuthorityKey, recordGeneration, revisionShard,
-  s3LedgerObjects, validOrgFenceAuthority, type FenceDoc, type IndexDoc, type OrgFenceAuthorityDoc } from "./ledger-s3.ts";
+  s3LedgerObjects, validOrgFenceAuthority, type FenceDoc, type OrgFenceAuthorityDoc } from "./ledger-s3.ts";
 import type { LedgerRecord } from "./ledger.ts";
 import { reshardRevisions, type ReshardSummary } from "./revision-reshard.ts";
 import { freshSweeperPass, type FreshSweeperPassRefusal, type RearmPassExpectation } from "./rearm-sweeper-receipt.ts";
@@ -104,7 +113,7 @@ export const MARKER_ORG_CODES = [
   "fence_authority_stopped", "marker_sql_moved", "marker_sql_controls_moved", "marker_invalid_present", "marker_unreadable",
   "rearm_sweeper_unproven", "marker_controls_pending", "marker_controls_unreadable", "revision_layout_unverified", "revision_layout_unreadable", "revision_layout_incomplete",
   "revision_population_mismatch", "revision_population_too_large", "revision_population_invalid",
-  "marker_deadline_passed", "marker_write_failed", "marker_readback_mismatch", "marker_conflict",
+  "marker_deadline_passed", "marker_write_failed", "marker_write_unconfirmed", "marker_readback_mismatch", "marker_conflict",
 ] as const;
 export type MarkerOrgCode = (typeof MARKER_ORG_CODES)[number];
 const REARM_REASONS = ["invalid_request", "out_of_scope", "missing", "malformed", "mismatch", "stale", "future", "unreadable"] as const;
@@ -241,6 +250,11 @@ export interface MarkerRunOptions {
   /** freshSweeperPass (tests); default rearm-sweeper-receipt.ts. */
   sweeperPass?: typeof freshSweeperPass;
   concurrency?: number;
+  /** Tests: the population cap per row kind (default MARKER_POPULATION_MAX_ROWS) and the cursor batch (default MARKER_POPULATION_FETCH_ROWS). */
+  populationMaxRows?: number;
+  populationFetchRows?: number;
+  /** Tests: the pause before readback retry n is n times this (default MARKER_READBACK_DELAY_MS). */
+  readbackDelayMs?: number;
 }
 
 const ORG_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
@@ -257,8 +271,19 @@ export function orgMarkerDoc(org: string, writtenAtMs: number): OrgFenceAuthorit
     rearmSweeper: "live", revisionLayout: "4096", workerHttpAdmission: "off", writtenAtMs, orgId: org };
 }
 
-/** The most SQL rows the population read holds in memory (an org above it refuses revision_population_too_large). */
-export const MARKER_POPULATION_MAX_ROWS = 2_000_000;
+/**
+ * The most SQL rows of either kind (revision rows, owned slot rows) the population read holds; an org above it refuses
+ * revision_population_too_large. Matches the backfill's per-org slot read (SLOTS_ORG_READ_MAX_ROWS; the largest
+ * production org has about 2.9M owned slots). Memory, measured (bun 1.4.2, process RSS) with pg-shaped rows (each
+ * field a fresh string decoded from a buffer, 36-char ids, 48-char record ids, 64-hex digests, fed 5,000 at a time):
+ * PopulationRows holds about 510 B per row, and at the cap with both kinds full (8M rows) the run peaked at about 4.9
+ * GB all in ONE (user, origin) and 5.0 GB over 1,000 users, against the GitHub-hosted runner's 16 GB. The previous
+ * read, the driver's row objects held whole and judged per (user, origin) at once, measured about 1.5 KB per row held
+ * and 2 to 4 KB per row at peak: 16 to 32 GB at this cap, which is why the read is streamed and compacted.
+ */
+export const MARKER_POPULATION_MAX_ROWS = 4_000_000;
+/** Rows per FETCH of the population cursors (the backfill's unpaced slot fetch). */
+export const MARKER_POPULATION_FETCH_ROWS = 5_000;
 /** The org's revision population, in the fingerprint's snapshot: exactly the rows the backfill's revisions section reads. */
 export const MARKER_REVISION_ROWS_SQL = `
 SELECT workspace_id, user_id, origin_id, record_id, revision::text AS revision, revision_id, digest, source, session_id
@@ -267,6 +292,69 @@ export const MARKER_SLOT_ROWS_SQL = `
 SELECT workspace_id, current_owner AS user_id, origin_id, record_id, current_revision::text AS revision, NULL::text AS revision_id,
        current_digest AS digest, current_source AS source, current_session AS session_id
 FROM sessions.ingest_lazy_native_slots WHERE org_id = ANY($1::text[]) AND current_owner IS NOT NULL LIMIT $2::int`;
+
+/** One (workspace, user, origin) of the population: its rows, column by column. */
+interface PopulationGroup {
+  workspaceId: string; userId: string; origin: string;
+  recordId: string[]; revision: number[]; source: string[]; session: (string | null)[];
+  /** checkIndexEntryInput's verdict on the row's own entry fields (record id, revision, revision id, digest). */
+  entryShapeOk: boolean[];
+}
+/**
+ * The org's revision population as verifyRevisionPopulation needs it, filled one SQL row at a time (a cursor batch at a
+ * time) and never holding the driver's row objects: rows are grouped by (workspace, user, origin) and each keeps only
+ * its record id, revision, source and session (sources and sessions interned). `add` applies the row checks the
+ * backfill's `add` makes; a row failing them is counted in `invalid_rows` and not kept. Counts are of every row read,
+ * valid or not (the cap is on them).
+ *
+ * The revision id and digest are not kept: the proof's verdict never reads them (judge decides staleness from the
+ * stored entry's revision alone; they only order its conflict report). What it does need from them is the entry check,
+ * and ledger-s3's checkIndexEntryInput checks each field of the entry on its own (entryOk is a conjunction over the
+ * fields). So `add` runs it on the row's own fields with a neutral generation (no session key, epoch 0, resets 0) and
+ * keeps the verdict; verifyRevisionPopulation runs it again on the record id and revision with the fence's generation.
+ * Both passing is exactly checkIndexEntryInput passing on the whole entry the backfill builds.
+ */
+export class PopulationRows {
+  revision_rows = 0;
+  slot_rows = 0;
+  invalid_rows = 0;
+  readonly groups = new Map<string, PopulationGroup>();
+  private readonly names = new Map<string, string>();
+  private intern(v: string): string {
+    const got = this.names.get(v);
+    if (got !== undefined) return got;
+    this.names.set(v, v);
+    return v;
+  }
+  add(r: Record<string, unknown>, kind: "revision" | "slot"): void {
+    if (kind === "revision") this.revision_rows++; else this.slot_rows++;
+    const ws = r.workspace_id, user = r.user_id, origin = r.origin_id, record = r.record_id, source = r.source, session = r.session_id;
+    const n = typeof r.revision === "string" || typeof r.revision === "number" || typeof r.revision === "bigint" ? Number(r.revision) : Number.NaN;
+    if (!id(user) || typeof ws !== "string" || !id(origin) || !id(record) || !id(source) || !Number.isSafeInteger(n) || n < 0 ||
+        !(session === null || id(session)) || !(r.revision_id === null || typeof r.revision_id === "string") || !(r.digest === null || typeof r.digest === "string")) {
+      this.invalid_rows++;
+      return;
+    }
+    let entryShapeOk = true;
+    try {
+      checkIndexEntryInput({ recordId: record, revision: n, revisionId: r.revision_id as string | null, digest: r.digest as string | null, sessionKey: null, epoch: 0, resets: 0 });
+    } catch { entryShapeOk = false; }
+    const k = JSON.stringify([ws, user, origin]);
+    let g = this.groups.get(k);
+    if (!g) {
+      g = { workspaceId: ws, userId: user, origin, recordId: [], revision: [], source: [], session: [], entryShapeOk: [] };
+      this.groups.set(k, g);
+    }
+    g.recordId.push(record); g.revision.push(n); g.entryShapeOk.push(entryShapeOk);
+    g.source.push(this.intern(source)); g.session.push(session === null ? null : this.intern(session as string));
+  }
+  static of(rows: { revisions: Record<string, unknown>[]; slots: Record<string, unknown>[] }): PopulationRows {
+    const p = new PopulationRows();
+    for (const r of rows.revisions) p.add(r, "revision");
+    for (const r of rows.slots) p.add(r, "slot");
+    return p;
+  }
+}
 
 const id = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v !== "__proto__";
 
@@ -286,92 +374,87 @@ export function markerFenceUnresolved(fence: FenceDoc): boolean {
 
 /**
  * Does every revision record the backfill writes for `org` sit in its 4096-layout shard, usable as the SERVING path
- * reads it? `rows` are the org's ingest_record_revisions rows and owned slot rows (MARKER_*_ROWS_SQL). Per row, the
- * backfill's own `add` checks (an invalid row is counted: the run then refuses revision_population_invalid, as the
- * backfill would leave its section incomplete). Per (user, origin), ledger-s3's functions decide, never a rule of ours:
+ * reads it? `rows` are the org's ingest_record_revisions rows and owned slot rows (MARKER_*_ROWS_SQL), as PopulationRows
+ * (or the raw rows, which it builds one from). Per row, the backfill's own `add` checks (an invalid row is counted: the
+ * run then refuses revision_population_invalid, as the backfill would leave its section incomplete). Per (user,
+ * origin), ledger-s3's functions decide, never a rule of ours:
  *   - the fence: `readFence` (absent: every record of that user missing, as the backfill skips it: skipped_no_fence);
  *   - unresolved controls: markerFenceUnresolved (counted; the org then refuses marker_controls_pending);
  *   - deleted sessions: ONLY committed tombstones (`isDeleted`, `fence.deleted`: the backfill's own rule) are not
  *     expected. A pending or provisional disable never removes a record (it can clear without committing);
- *   - entry validity: `checkIndexEntryInput` with `recordGeneration`, as the backfill builds the entry;
+ *   - entry validity: `checkIndexEntryInput` with `recordGeneration`, as the backfill builds the entry (in two parts:
+ *     PopulationRows);
  *   - the shard: `keysFor(tenant).revisions(origin, record)`, read with `readIndex` (validIndex), and its identity checked
  *     as the writer (mergeIndexBatches) and the reader (readShards) do: `doc.originId` is the origin and `doc.shard` is
  *     `revisionShard(record)`. A document for another origin or shard never covers;
  *   - coverage: `judge`, the claim's own rule. A record is covered when every live row of it is judged STALE: a stored
  *     entry the fence has not forgotten (`entryForgotten`, inside judge) at an equal or higher revision. That is exactly
  *     "a re-upload of it is already stored", so a forgotten entry, at any revision, never covers.
- * Reads only those shard objects. Throws when a fence or a shard cannot be read.
+ * Judged one shard at a time (bounded memory for a large user): a record lives in exactly one shard, and judge decides
+ * each row's staleness from that row's own shard entry and the fence alone, so per-shard calls give the same verdict
+ * per row as one call over the (user, origin). Reads only those shard objects. Throws when a fence or a shard cannot
+ * be read.
  */
-export async function verifyRevisionPopulation(store: ObjectStore, keyRoot: string, org: string, rows: { revisions: Record<string, unknown>[]; slots: Record<string, unknown>[] },
-  concurrency = 8): Promise<PopulationSummary> {
+export async function verifyRevisionPopulation(store: ObjectStore, keyRoot: string, org: string,
+  rows: PopulationRows | { revisions: Record<string, unknown>[]; slots: Record<string, unknown>[] }, concurrency = 8): Promise<PopulationSummary> {
+  const pop = rows instanceof PopulationRows ? rows : PopulationRows.of(rows);
   const io = s3LedgerObjects(store, keyRoot);
-  const p: PopulationSummary = { revision_rows: rows.revisions.length, slot_rows: rows.slots.length, invalid_rows: 0, deleted_rows: 0, expected: 0, covered: 0,
+  const p: PopulationSummary = { revision_rows: pop.revision_rows, slot_rows: pop.slot_rows, invalid_rows: pop.invalid_rows, deleted_rows: 0, expected: 0, covered: 0,
     missing: 0, users_without_fence: 0, users_with_pending_controls: 0, shards_read: 0, shards_found: 0, shards_mismatched: 0 };
-  type Row = { tenant: { orgId: string; workspaceId: string; userId: string }; origin: string; record: LedgerRecord; revisionId: string | null; digest: string | null };
-  /** (workspace, user, origin) -> its rows. */
-  const groups = new Map<string, Row[]>();
-  for (const r of [...rows.revisions, ...rows.slots]) {
-    const ws = r.workspace_id, user = r.user_id, origin = r.origin_id, record = r.record_id, source = r.source, session = r.session_id;
-    const n = typeof r.revision === "string" || typeof r.revision === "number" || typeof r.revision === "bigint" ? Number(r.revision) : Number.NaN;
-    if (!id(user) || typeof ws !== "string" || !id(origin) || !id(record) || !id(source) || !Number.isSafeInteger(n) || n < 0 ||
-        !(session === null || id(session)) || !(r.revision_id === null || typeof r.revision_id === "string") || !(r.digest === null || typeof r.digest === "string")) {
-      p.invalid_rows++; continue;
-    }
-    const k = JSON.stringify([ws, user, origin]), g = groups.get(k) ?? [];
-    // judge orders by revisionId / digest only for its conflict report; a slot's null ones sort as "".
-    g.push({ tenant: { orgId: org, workspaceId: ws, userId: user }, origin,
-      record: { source, sessionId: session as string | null, recordId: record, revisionId: (r.revision_id as string | null) ?? "", revision: n, digest: (r.digest as string | null) ?? "" },
-      revisionId: r.revision_id as string | null, digest: r.digest as string | null });
-    groups.set(k, g);
-  }
   const unfencedUsers = new Set<string>(), pendingUsers = new Set<string>();
-  for (const g of groups.values()) {
-    const { tenant, origin } = g[0]!;
+  for (const g of pop.groups.values()) {
+    const { origin } = g, n = g.recordId.length;
+    const tenant = { orgId: org, workspaceId: g.workspaceId, userId: g.userId };
     let keys: ReturnType<typeof io.keysFor>;
-    try { keys = io.keysFor(tenant); } catch { p.invalid_rows += g.length; continue; }
+    try { keys = io.keysFor(tenant); } catch { p.invalid_rows += n; continue; }
     const read = await io.readFence(keys.fence);
     if (read.state !== "present") {
       unfencedUsers.add(JSON.stringify([tenant.workspaceId, tenant.userId]));
-      const distinct = new Set(g.map((x) => x.record.recordId)).size;
+      const distinct = new Set(g.recordId).size;
       p.expected += distinct; p.missing += distinct;
       continue;
     }
     const fence = read.fence;
     if (markerFenceUnresolved(fence)) pendingUsers.add(JSON.stringify([tenant.workspaceId, tenant.userId]));
-    const judged: Row[] = [];
-    for (const x of g) {
+    // The rows to judge, by the shard their record names (in row order within each shard).
+    const byShard = new Map<string, number[]>();
+    for (let i = 0; i < n; i++) {
+      const source = g.source[i]!, session = g.session[i]!, recordId = g.recordId[i]!;
       // Only a COMMITTED tombstone (the backfill's isDeleted) excludes a record; a pending disable never does.
-      if (x.record.sessionId !== null && isDeleted(fence, origin, x.record.source, x.record.sessionId)) { p.deleted_rows++; continue; }
-      const [sessionKey, epoch, resets] = recordGeneration(fence, origin, x.record.source, x.record.sessionId);
+      if (session !== null && isDeleted(fence, origin, source, session)) { p.deleted_rows++; continue; }
+      const [sessionKey, epoch, resets] = recordGeneration(fence, origin, source, session);
+      if (!g.entryShapeOk[i]) { p.invalid_rows++; continue; }
+      let key: string;
       try {
-        checkIndexEntryInput({ recordId: x.record.recordId, revision: x.record.revision, revisionId: x.revisionId, digest: x.digest, sessionKey, epoch, resets });
-        keys.revisions(origin, x.record.recordId);
+        // The entry's generation part (its own fields were checked in PopulationRows.add).
+        checkIndexEntryInput({ recordId, revision: g.revision[i]!, revisionId: null, digest: null, sessionKey, epoch, resets });
+        key = keys.revisions(origin, recordId);
       } catch { p.invalid_rows++; continue; }
-      judged.push(x);
+      const at = byShard.get(key);
+      if (at) at.push(i); else byShard.set(key, [i]);
     }
-    if (judged.length === 0) continue;
-    // The shards those records name, each identity-checked as the ledger's writer and reader do.
-    const shardKeys = [...new Set(judged.map((x) => keys.revisions(origin, x.record.recordId)))];
-    const shards = new Map<string, IndexDoc["records"]>();
+    const shardKeys = [...byShard.keys()];
     let next = 0;
     await Promise.all(Array.from({ length: Math.min(concurrency, shardKeys.length) }, async () => {
       while (next < shardKeys.length) {
-        const key = shardKeys[next++]!;
+        const key = shardKeys[next++]!, rowsOf = byShard.get(key)!;
         p.shards_read++;
         const doc = (await io.readIndex(key))?.doc;
         if (doc) p.shards_found++;
-        const want = revisionShard(judged.find((x) => keys.revisions(origin, x.record.recordId) === key)!.record.recordId);
-        const ok = !!doc && doc.originId === origin && doc.shard === want;
+        // The shard's identity, checked as the ledger's writer and reader do.
+        const ok = !!doc && doc.originId === origin && doc.shard === revisionShard(g.recordId[rowsOf[0]!]!);
         if (doc && !ok) p.shards_mismatched++;
-        shards.set(key, ok ? doc!.records : {});
+        // judge reads revisionId / digest only to order its conflict report, never for staleness: not kept, "" here.
+        const records: LedgerRecord[] = rowsOf.map((i) => ({ source: g.source[i]!, sessionId: g.session[i]!, recordId: g.recordId[i]!,
+          revisionId: "", revision: g.revision[i]!, digest: "" }));
+        // The claim's own judgement: STALE means a usable stored entry at an equal or higher revision.
+        const verdict = judge({ originId: origin, sessions: [], records }, keys, fence, new Map([[key, ok ? doc!.records : {}]]));
+        const stale = new Set(verdict.stale);
+        const perRecord = new Map<string, boolean>();
+        records.forEach((r, ord) => perRecord.set(r.recordId, (perRecord.get(r.recordId) ?? true) && stale.has(ord)));
+        for (const covered of perRecord.values()) { p.expected++; if (covered) p.covered++; else p.missing++; }
       }
     }));
-    // The claim's own judgement: STALE means a usable stored entry at an equal or higher revision.
-    const verdict = judge({ originId: origin, sessions: [], records: judged.map((x) => x.record) }, keys, fence, shards);
-    const stale = new Set(verdict.stale);
-    const perRecord = new Map<string, boolean>();
-    judged.forEach((x, ord) => perRecord.set(x.record.recordId, (perRecord.get(x.record.recordId) ?? true) && stale.has(ord)));
-    for (const ok of perRecord.values()) { p.expected++; if (ok) p.covered++; else p.missing++; }
   }
   p.users_without_fence = unfencedUsers.size;
   p.users_with_pending_controls = pendingUsers.size;
@@ -423,8 +506,23 @@ const validFingerprint = (f: unknown): f is BackfillFingerprint => !!f && typeof
 
 type OrgVerdict = { verdict: "ready" | "present" | "written" } | { verdict: "refused"; code: MarkerOrgCode; rearm?: RearmReason };
 
+/** Readback GETs after the marker PUT: a failed GET is retried, a read that returns anything is final. */
+export const MARKER_READBACK_ATTEMPTS = 4;
+/** The pause before readback retry n is n times this. */
+export const MARKER_READBACK_DELAY_MS = 1_000;
+
+/** The key read back: `undefined` when every attempt failed (the write is then unconfirmed, never `written`). */
+async function readBack(o: MarkerRunOptions, key: string): Promise<Read | undefined> {
+  const delay = o.readbackDelayMs ?? MARKER_READBACK_DELAY_MS;
+  for (let attempt = 0; attempt < MARKER_READBACK_ATTEMPTS; attempt++) {
+    if (attempt > 0 && delay > 0) await new Promise((r) => setTimeout(r, delay * attempt));
+    try { return await readKey(o.store, key); } catch { /* retried */ }
+  }
+  return undefined;
+}
+
 async function oneOrg(o: MarkerRunOptions, org: string, now: () => number, summary: MarkerSummary,
-  rows: { revisions: Record<string, unknown>[]; slots: Record<string, unknown>[]; users: Record<string, unknown>[] }): Promise<OrgVerdict> {
+  rows: { population: PopulationRows; maxRows: number; users: Record<string, unknown>[] }): Promise<OrgVerdict> {
   const key = orgFenceAuthorityKey(o.keyRoot, org);
   let existing: Read;
   try { existing = await readKey(o.store, key); } catch { return { verdict: "refused", code: "marker_unreadable" }; }
@@ -456,10 +554,11 @@ async function oneOrg(o: MarkerRunOptions, org: string, now: () => number, summa
   if (controls.unreadable !== 0) return { verdict: "refused", code: "marker_controls_unreadable" };
   if (controls.pending !== 0) return { verdict: "refused", code: "marker_controls_pending" };
   // The revision population: every record the backfill writes for the org is in its 4096-layout shard.
-  if (rows.revisions.length > MARKER_POPULATION_MAX_ROWS || rows.slots.length > MARKER_POPULATION_MAX_ROWS)
+  // The read is LIMITed to the cap plus one per kind, so more than the cap means the population was not read whole.
+  if (rows.population.revision_rows > rows.maxRows || rows.population.slot_rows > rows.maxRows)
     return { verdict: "refused", code: "revision_population_too_large" };
   let pop: PopulationSummary;
-  try { pop = await verifyRevisionPopulation(o.store, o.keyRoot, org, rows, o.concurrency ?? 8); }
+  try { pop = await verifyRevisionPopulation(o.store, o.keyRoot, org, rows.population, o.concurrency ?? 8); }
   catch { return { verdict: "refused", code: "revision_layout_unreadable" }; }
   summary.population = pop;
   // An unresolved control anywhere in the population's fences: the population is not final yet. Wait and rerun.
@@ -479,20 +578,28 @@ async function oneOrg(o: MarkerRunOptions, org: string, now: () => number, summa
   const doc = orgMarkerDoc(org, now());
   if (!validFor(doc, org)) return { verdict: "refused", code: "marker_write_failed" };
   const bytes = new TextEncoder().encode(JSON.stringify(doc));
+  const ours = (r: Read) => r.kind === "present" && sameBytes(r.bytes, bytes) && validFor(parse(r.bytes), org);
   try {
     await o.store.put(objectKey(key), bytes, { ifNoneMatch: true, contentType: "application/json" });
   } catch (error) {
-    if (!isObjectStoreError(error, "precondition_failed") && !isObjectStoreError(error, "already_exists"))
-      return { verdict: "refused", code: "marker_write_failed" };
+    if (!isObjectStoreError(error, "precondition_failed") && !isObjectStoreError(error, "already_exists")) {
+      // The PUT may have landed with only its ack lost: read the key back before calling it failed.
+      const after = await readBack(o, key);
+      if (after === undefined) return { verdict: "refused", code: "marker_write_unconfirmed" };
+      if (ours(after)) return { verdict: "written" };
+      if (after.kind === "absent") return { verdict: "refused", code: "marker_write_failed" };
+      // Something else is there: create-only, so not ours. As a lost race.
+      return after.kind === "present" && validFor(parse(after.bytes), org) ? { verdict: "present" } : { verdict: "refused", code: "marker_conflict" };
+    }
     // Lost the create race: whoever wrote first, a valid marker for this org is what admission needs.
     let raced: Read;
     try { raced = await readKey(o.store, key); } catch { return { verdict: "refused", code: "marker_unreadable" }; }
     return raced.kind === "present" && validFor(parse(raced.bytes), org) ? { verdict: "present" } : { verdict: "refused", code: "marker_conflict" };
   }
-  let back: Read;
-  try { back = await readKey(o.store, key); } catch { return { verdict: "refused", code: "marker_readback_mismatch" }; }
-  if (back.kind !== "present" || !sameBytes(back.bytes, bytes) || !validFor(parse(back.bytes), org))
-    return { verdict: "refused", code: "marker_readback_mismatch" };
+  // A failed GET proves nothing either way (the marker may well be there): unconfirmed, never written, never a mismatch.
+  const back = await readBack(o, key);
+  if (back === undefined) return { verdict: "refused", code: "marker_write_unconfirmed" };
+  if (!ours(back)) return { verdict: "refused", code: "marker_readback_mismatch" };
   return { verdict: "written" };
 }
 
@@ -512,6 +619,10 @@ export async function runFenceAuthorityMarker(o: MarkerRunOptions): Promise<Mark
       num(e.catchupCreatedMs) === undefined || e.catchupCreatedMs < 1 ||
       !Number.isSafeInteger(e.rearmMaxAgeMs) || e.rearmMaxAgeMs < 1 || !e.rearm || typeof e.rearm !== "object")
     refuseRun("marker_evidence");
+  const maxRows = o.populationMaxRows ?? MARKER_POPULATION_MAX_ROWS, fetchRows = o.populationFetchRows ?? MARKER_POPULATION_FETCH_ROWS;
+  if (!Number.isSafeInteger(maxRows) || maxRows < 1 || maxRows > MARKER_POPULATION_MAX_ROWS || !Number.isSafeInteger(fetchRows) || fetchRows < 1 ||
+      fetchRows > MARKER_POPULATION_FETCH_ROWS || (o.readbackDelayMs !== undefined && (!Number.isSafeInteger(o.readbackDelayMs) || o.readbackDelayMs < 0)))
+    refuseRun("marker_options");
   const now = o.now ?? Date.now;
   const summary: MarkerSummary = {
     mode: o.execute ? "execute" : "dry_run", orgs: o.orgs.length, orgs_ready: 0, orgs_present: 0, orgs_written: 0, orgs_refused: 0,
@@ -532,12 +643,17 @@ export async function runFenceAuthorityMarker(o: MarkerRunOptions): Promise<Mark
     return refuseAll("fence_authority_stopped");
   }
   // The SQL proof, once, one snapshot: the fingerprint unchanged since the catch-up, and no control since it began.
+  // The population rows through cursors in the same snapshot, compacted batch by batch (PopulationRows), each kind
+  // LIMITed to the cap plus one so a larger org is seen and refused, never truncated into a pass.
   let read;
-  const lim = MARKER_POPULATION_MAX_ROWS + 1;
+  const lim = maxRows + 1, population = new PopulationRows();
   const userQueries = backfillUserQueries(o.orgs[0]!);
-  try { read = await readBackfillFingerprint(o.sql, o.orgs, { extra: [[MARKER_CONTROLS_SQL, [[...o.orgs]]], [MARKER_REVISION_ROWS_SQL, [[...o.orgs], lim]],
-    [MARKER_SLOT_ROWS_SQL, [[...o.orgs], lim]], ...userQueries] }); }
-  catch { return refuseRun("marker_sql_unreadable"); }
+  const into = (kind: "revision" | "slot") => (rows: Record<string, unknown>[]) => { for (const r of rows) population.add(r, kind); };
+  try {
+    read = await readBackfillFingerprint(o.sql, o.orgs, { extra: [[MARKER_CONTROLS_SQL, [[...o.orgs]]], ...userQueries],
+      cursors: [{ text: MARKER_REVISION_ROWS_SQL, params: [[...o.orgs], lim], fetchRows, onRows: into("revision") },
+        { text: MARKER_SLOT_ROWS_SQL, params: [[...o.orgs], lim], fetchRows, onRows: into("slot") }] });
+  } catch { return refuseRun("marker_sql_unreadable"); }
   if (BACKLOG_OPS_FINGERPRINT_FIELDS.some((k) => read.fingerprint[k] !== e.fingerprint[k])) { summary.sql = "moved"; return refuseAll("marker_sql_moved"); }
   const c = read.extra[0]?.[0], deletionMs = num(c?.deletion_ms), resetMs = num(c?.reset_ms);
   if (deletionMs === undefined || resetMs === undefined) return refuseRun("marker_sql_unreadable");
@@ -546,8 +662,7 @@ export async function runFenceAuthorityMarker(o: MarkerRunOptions): Promise<Mark
   summary.sql = "unchanged";
   // One org at a time: a marker is one small object, and the verify already runs its own concurrency.
   for (const org of o.orgs) {
-    const r = await oneOrg(o, org, now, summary, { revisions: read.extra[1] ?? [], slots: read.extra[2] ?? [],
-      users: read.extra.slice(3).flat() });
+    const r = await oneOrg(o, org, now, summary, { population, maxRows, users: read.extra.slice(1).flat() });
     if (r.verdict === "refused") {
       summary.orgs_refused++; summary.refused_codes[r.code]++;
       if (r.rearm) summary.rearm_refusals[r.rearm]++;

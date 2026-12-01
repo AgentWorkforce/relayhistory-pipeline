@@ -98,8 +98,9 @@
  * receipt.
  *
  * Marker (marker-dry, marker-execute; src/session-ingest/fence-authority-marker.ts): the per-org fence-authority marker
- * WITHOUT the W2 admission hold (owner decision 253029345053110272), decision 0005 rollout step 4. It comes after the
- * org's catch-up and before its drain-execute (the drain writes nothing of an org without one):
+ * WITHOUT the W2 admission hold (owner decisions 253024802855415808: skip the W2 hold; 253029345053110272: build the
+ * no-hold marker), decision 0005 rollout step 4. It comes after the org's catch-up and before its drain-execute (the
+ * drain writes nothing of an org without one):
  *   marker-dry      BACKFILL <backfill-catchup-execute run> FULL <backfill-execute run>     (no confirmation)
  *   marker-execute  DRY <marker-dry run> BACKFILL <backfill-catchup-execute run> FULL <backfill-execute run>
  *                   ATTEST <scope id> worker_http_admission_off,control_mirror_on

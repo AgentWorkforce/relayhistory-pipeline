@@ -13,6 +13,9 @@ import type { freshSweeperPass, RearmPassExpectation } from "../rearm-sweeper-re
 import {
   MARKER_ATTESTATIONS,
   MARKER_ATTEST_CLAUSE,
+  MARKER_POPULATION_FETCH_ROWS,
+  MARKER_POPULATION_MAX_ROWS,
+  MARKER_READBACK_ATTEMPTS,
   MARKER_READ_MAX_BYTES,
   MARKER_REVISION_ROWS_SQL,
   MARKER_SLOT_ROWS_SQL,
@@ -27,7 +30,7 @@ import {
 } from "../fence-authority-marker.ts";
 import { parseMarkerArgs, parseMarkerStdin, runMarkerTool } from "../../../scripts/fence-authority-marker.ts";
 import { BACKLOG_OPS_CATCHUP_MARGIN_MS, BACKLOG_OPS_FRESH_BACKFILL_MS, countsOnly } from "../backlog-ops.ts";
-import { scratchStore } from "./support.ts";
+import { fakeCursors, scratchStore } from "./support.ts";
 
 const ROOT = "96bulls";
 const ORG1 = "11111111-2222-4333-8444-555555555555", ORG2 = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
@@ -42,19 +45,22 @@ const EVIDENCE: MarkerEvidence = { fingerprint: FP, revisionsWritten: 0, catchup
 const cleanVerify = async () => ({ listed: 3, legacy_shards: 0, entries: 0, merged: 0, would_merge: 0, shards: 0, invalid: 0, failed: 0, verified: 0, missing: 0 });
 const passOk: typeof freshSweeperPass = async () => ({ ok: true, ageMs: 1, receipt: {} as never });
 
-/** A read-only SQL client answering the fingerprint's and the controls' reads, recording every statement. */
+/** A read-only SQL client answering the fingerprint's and the controls' reads, recording every statement. The population
+ * rows come through cursors (DECLARE / FETCH / CLOSE), each LIMITed by its $2 as the SQL is. */
 function fakeSql(over: { fp?: Partial<BackfillFingerprint>; deletionMs?: number; resetMs?: number; readOnly?: string; fail?: boolean;
   revisionRows?: Record<string, unknown>[]; slotRows?: Record<string, unknown>[]; users?: Record<string, unknown>[] } = {}) {
   const log: string[] = [];
   const fp = { ...FP, ...over.fp };
+  const cursor = fakeCursors((text, params) =>
+    (text === MARKER_REVISION_ROWS_SQL ? over.revisionRows ?? [] : text === MARKER_SLOT_ROWS_SQL ? over.slotRows ?? [] : []).slice(0, params[1] as number));
   const sql: BackfillSql = {
-    query: async (text: string) => {
+    query: async (text: string, params?: unknown[]) => {
       log.push(text);
       if (over.fail && text.includes("ingest_record_revisions")) throw new Error("connection reset");
+      // The population reads (MARKER_REVISION_ROWS_SQL / MARKER_SLOT_ROWS_SQL), through their cursors.
+      const c = cursor(text, params);
+      if (c) return c;
       if (text.startsWith("SHOW transaction_read_only")) return { rows: [{ transaction_read_only: over.readOnly ?? "on" }] };
-      // The population reads (MARKER_REVISION_ROWS_SQL / MARKER_SLOT_ROWS_SQL), before the fingerprint's own.
-      if (text === MARKER_REVISION_ROWS_SQL) return { rows: over.revisionRows ?? [] };
-      if (text === MARKER_SLOT_ROWS_SQL) return { rows: over.slotRows ?? [] };
       // The fences section's user enumeration (backfillUserQueries): the given users, from the first source only.
       if (text.includes("WITH RECURSIVE")) return { rows: text.includes("FROM sessions.upload_deletions") ? over.users ?? [] : [] };
       if (text.includes("FROM sessions.ingest_batches")) return { rows: [] };
@@ -99,8 +105,10 @@ test("dry run: every org ready, nothing written, the SQL proof in one READ ONLY 
   expect(log.some((l) => /\b(INSERT|UPDATE|DELETE)\b/u.test(l))).toBe(false);
   // Every read scoped to the org (the array form, or the user scans' single-org form), never the "IS NULL OR" form.
   expect(log.filter((l) => l.includes("FROM sessions.")).every((l) => (l.includes("org_id = ANY($1::text[])") || l.includes("org_id = $1::text")) && !l.includes("IS NULL OR"))).toBe(true);
-  expect(log).toContain(MARKER_REVISION_ROWS_SQL);
-  expect(log).toContain(MARKER_SLOT_ROWS_SQL);
+  // The population through server-side cursors in that same snapshot, each closed before the ROLLBACK.
+  expect(log).toContain(`DECLARE fingerprint_cursor_0 NO SCROLL CURSOR FOR ${MARKER_REVISION_ROWS_SQL}`);
+  expect(log).toContain(`DECLARE fingerprint_cursor_1 NO SCROLL CURSOR FOR ${MARKER_SLOT_ROWS_SQL}`);
+  expect(log.indexOf("CLOSE fingerprint_cursor_1")).toBe(log.length - 2);
   expect(() => countsOnly(s)).not.toThrow();
   expect(JSON.stringify(s)).not.toContain(ORG1.slice(0, 8));
 });
@@ -405,6 +413,17 @@ test("population: any row the backfill would call invalid refuses revision_popul
   const s = await popRun(store, { revisionRows: [{ ...revRow("origin-1", "rec-1", 3), revision_id: "" }] }, 1);
   expect(s.population.invalid_rows).toBe(1);
   expect(s).toMatchObject({ orgs_written: 0, refused_codes: { revision_population_invalid: 1 } });
+  // So do an entry digest that is not 64 hex, and a revision of 0 (entry checks, split between PopulationRows.add and the
+  // generation check); but a row of a COMMITTED-deleted session is not expected at all, so it is deleted, not invalid.
+  for (const bad of [{ digest: "zz" }, { revision: "0" }]) {
+    const t = fresh();
+    await fence(t, { deleted: { "origin-1": [["claude", "sess-del"]] } } as never);
+    const st = await popRun(t, { slotRows: [{ ...slotRow("origin-1", "rec-1", 3), ...bad }] }, 1);
+    expect(st).toMatchObject({ orgs_written: 0, refused_codes: { revision_population_invalid: 1 }, population: { invalid_rows: 1, deleted_rows: 0 } });
+    const sd = await popRun(t, { slotRows: [{ ...slotRow("origin-1", "rec-1", 3, "sess-del"), ...bad }] }, 0);
+    expect(sd).toMatchObject({ orgs_written: 1, population: { invalid_rows: 0, deleted_rows: 1, expected: 0 } });
+    await t.delete(objectKey(orgFenceAuthorityKey(ROOT, ORG1)));
+  }
 });
 
 test("controls: a pending (provisional) disable never removes a record, and any unresolved control refuses marker_controls_pending", async () => {
@@ -484,17 +503,108 @@ test("controls cover EVERY user of the org: a fence with no SQL rows (found by l
   expect(await popRun(listDown, {}, 0)).toMatchObject({ orgs_written: 0, refused_codes: { marker_controls_unreadable: 1 } });
 });
 
-test("population, DeCarlos-shaped: no revision rows, every record from owned slots (rows 0, slot_rows = would_merge); shards from the backfill cover them", async () => {
+test("population, slot-only org: no revision rows, every record from owned slots (rows 0, slot_rows = would_merge); shards from the backfill cover them", async () => {
   const store = fresh();
   const f = await fence(store);
   // 60 slot rows over 25 records (several slots per record: one per source identity and control epoch), 3 origins.
   const slots = Array.from({ length: 60 }, (_, i) => slotRow(`origin-${(i % 25) % 3}`, `rec-${i % 25}`, 1 + (i % 4), `sess-${(i % 25) % 5}`));
   await backfillWrites(store, f, slots);
   const distinct = new Set(slots.map((r) => `${r.origin_id}/${r.record_id}`)).size;
-  // revisionsWritten is the receipts' merged (entry inputs, 60 here, as DeCarlos' dry run's would_merge = slot_rows).
+  // revisionsWritten is the receipts' merged (entry inputs, 60 here, as a slot-only org's dry run's would_merge = slot_rows).
   const s = await popRun(store, { slotRows: slots }, 60);
   expect(s).toMatchObject({ orgs_written: 1, population: { revision_rows: 0, slot_rows: 60, expected: distinct, covered: distinct, missing: 0 } });
   expect(distinct).toBeLessThan(60);
+});
+
+test("population cap: cap+1 revision rows, or cap+1 owned slot rows, refuse revision_population_too_large with no marker PUT; exactly the cap passes", async () => {
+  const CAP = 3;
+  const rowsOf = (n: number, mk: typeof slotRow) => Array.from({ length: n }, (_, i) => mk("origin-1", `rec-${i}`, 2));
+  for (const kind of ["revisionRows", "slotRows"] as const) {
+    const mk = kind === "revisionRows" ? revRow : slotRow;
+    // cap+1 rows (and many more: the LIMIT cap+1 reads only cap+1, which is enough to refuse), every one covered.
+    for (const n of [CAP + 1, CAP + 7]) {
+      const base = fresh();
+      const f = await fence(base);
+      await backfillWrites(base, f, rowsOf(n, mk));
+      let puts = 0;
+      const store = wrap(base, { put: async (key, body, opts) => { if (String(key) === orgFenceAuthorityKey(ROOT, ORG1)) puts++; return base.put(key, body, opts); } });
+      const { sql, log } = fakeSql({ [kind]: rowsOf(n, mk) });
+      const s = await popRun(store, {}, n, { sql, populationMaxRows: CAP, populationFetchRows: 2 });
+      expect(s).toMatchObject({ orgs_written: 0, orgs_refused: 1, refused_codes: { revision_population_too_large: 1 } });
+      expect(markerRunPassed(s)).toBe(false);
+      expect(puts).toBe(0);
+      expect(await get(base, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+      // The cursor read stopped at the LIMIT (cap+1 = 4 rows): FETCHes of 2, 2 and the empty one for that kind, one
+      // empty FETCH for the other.
+      expect(log.filter((l) => /^FETCH FORWARD 2 FROM/u.test(l)).length).toBe(3 + 1);
+    }
+    // Exactly the cap: proven and written.
+    const base = fresh();
+    const f = await fence(base);
+    await backfillWrites(base, f, rowsOf(CAP, mk));
+    expect(await popRun(base, { [kind]: rowsOf(CAP, mk) }, CAP, { populationMaxRows: CAP, populationFetchRows: 2 }))
+      .toMatchObject({ orgs_written: 1, orgs_refused: 0, population: { expected: CAP, covered: CAP } });
+  }
+  // The cap and the batch can only be lowered (tests), never raised past the constants, nor be nonsense.
+  for (const over of [{ populationMaxRows: 0 }, { populationMaxRows: MARKER_POPULATION_MAX_ROWS + 1 }, { populationFetchRows: 0 }, { populationFetchRows: 1.5 },
+    { populationFetchRows: MARKER_POPULATION_FETCH_ROWS + 1 }, { readbackDelayMs: -1 }])
+    expect(await codeOf(exec(fresh(), over))).toBe("marker_options");
+  expect(MARKER_POPULATION_MAX_ROWS).toBe(4_000_000);
+});
+
+test("population across cursor batches: a population many batches long (both kinds, several users and origins) is proven whole; a gap in a LATER batch refuses", async () => {
+  // 12 revision rows and 17 slot rows, read 2 per FETCH: far more rows than one batch, every record checked in its shard.
+  const T2 = { ...T1, userId: "user-2" };
+  const slots = Array.from({ length: 17 }, (_, i) => slotRow(`origin-${i % 3}`, `s-rec-${i % 13}`, 1 + (i % 3), `sess-${i % 4}`, i % 2 ? T1.userId : T2.userId));
+  const revs = Array.from({ length: 12 }, (_, i) => ({ ...revRow(`origin-${i % 2}`, `r-rec-${i}`, 5), user_id: i % 2 ? T1.userId : T2.userId }));
+  const setup = async (written: typeof slots) => {
+    const store = fresh();
+    const f1 = await fence(store), f2 = await fence(store, { instance: f1.instance }, T2);
+    await backfillWrites(store, f1, written.filter((r) => r.user_id === T1.userId));
+    await backfillWrites(store, f2, written.filter((r) => r.user_id === T2.userId));
+    return store;
+  };
+  const distinct = new Set([...slots, ...revs].map((r) => `${r.user_id}/${r.origin_id}/${r.record_id}`)).size;
+  const whole = await setup([...slots, ...revs]);
+  const { sql, log } = fakeSql({ slotRows: slots, revisionRows: revs });
+  const s = await popRun(whole, {}, slots.length + revs.length, { sql, populationFetchRows: 2 });
+  expect(s).toMatchObject({ orgs_written: 1, orgs_refused: 0,
+    population: { revision_rows: 12, slot_rows: 17, invalid_rows: 0, expected: distinct, covered: distinct, missing: 0 } });
+  expect(log.filter((l) => l.startsWith("FETCH FORWARD 2 ")).length).toBe(7 + 9);
+  // The LAST slot row's record never written (it sits in the final FETCH): refused, nothing written.
+  const last = slots.at(-1)!;
+  const gap = await setup([...slots.filter((r) => r.record_id !== last.record_id || r.origin_id !== last.origin_id || r.user_id !== last.user_id), ...revs]);
+  const sg = await popRun(gap, { slotRows: slots, revisionRows: revs }, slots.length + revs.length, { populationFetchRows: 2 });
+  expect(sg).toMatchObject({ orgs_written: 0, refused_codes: { revision_layout_incomplete: 1 }, population: { expected: distinct, covered: distinct - 1, missing: 1 } });
+  expect(await get(gap, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+  // A stale entry for the last revision row (a later batch of the other cursor): refused.
+  const stale = await setup([...slots, ...revs.slice(0, -1), { ...revs.at(-1)!, revision: "4" }]);
+  expect(await popRun(stale, { slotRows: slots, revisionRows: revs }, slots.length + revs.length, { populationFetchRows: 2 }))
+    .toMatchObject({ orgs_written: 0, refused_codes: { revision_layout_incomplete: 1 }, population: { missing: 1 } });
+  // An invalid row in the last batch: refused revision_population_invalid.
+  const bad = await setup([...slots, ...revs]);
+  expect(await popRun(bad, { slotRows: [...slots, { ...slotRow("origin-1", "x", 1), revision: "-1" }], revisionRows: revs }, 99, { populationFetchRows: 2 }))
+    .toMatchObject({ orgs_written: 0, refused_codes: { revision_population_invalid: 1 }, population: { invalid_rows: 1 } });
+});
+
+test("population of one large (user, origin), judged shard by shard: the same verdict as the whole, many shards, a single gap refuses", async () => {
+  const store = fresh();
+  const f = await fence(store);
+  // 400 records of one user and origin, two rows each (a slot and a revision row): spread over hundreds of shards.
+  const slots = Array.from({ length: 400 }, (_, i) => slotRow("origin-1", `big-${i}`, 3, `sess-${i % 7}`));
+  const revs = slots.map((r) => ({ ...r, revision_id: `${r.record_id}:r3` }));
+  const keys = await backfillWrites(store, f, [...slots, ...revs]);
+  expect(keys.length).toBeGreaterThan(300);
+  const s = await popRun(store, { slotRows: slots, revisionRows: revs }, 800, { populationFetchRows: 64 });
+  expect(s).toMatchObject({ orgs_written: 1, population: { expected: 400, covered: 400, missing: 0, shards_read: keys.length, shards_found: keys.length } });
+  // verifyRevisionPopulation over the raw rows agrees with the cursor-fed run.
+  expect(await verifyRevisionPopulation(store, ROOT, ORG1, { revisions: revs, slots })).toMatchObject({ expected: 400, covered: 400, shards_read: keys.length });
+  // One shard gone (and the marker just written removed, so the org is decided again): refused.
+  await store.delete(objectKey(keys[keys.length - 1]!));
+  await store.delete(objectKey(orgFenceAuthorityKey(ROOT, ORG1)));
+  const t = await popRun(store, { slotRows: slots, revisionRows: revs }, 800, { populationFetchRows: 64 });
+  expect(t).toMatchObject({ orgs_written: 0, refused_codes: { revision_layout_incomplete: 1 }, population: { shards_found: keys.length - 1 } });
+  expect(t.population.missing).toBeGreaterThan(0);
 });
 
 const BUCKET = "96bulls-locker-000000000000", LEDGER = "96bulls-ledger-000000000000", KMS = "arn:aws:kms:us-east-1:000000000000:key/00000000-0000-4000-8000-000000000000";
@@ -570,6 +680,27 @@ test("the fork guard: a ledger bucket the Locker bucket's marker does not name r
   expect(await get(b.locker, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
 });
 
+test("execute re-runs the ledger-home guard right before the marker PUT: a home moved mid-run refuses with its code, nothing written", async () => {
+  const setup = async () => { const b = twoBuckets(); await put(b.locker, ledgerHomeKey(ROOT), homeDoc(LEDGER)); await put(b.ledger, ledgerHomeKey(ROOT), homeDoc(LEDGER)); return b; };
+  // The Locker bucket's marker moves to another ledger after the start-up guard passed (here, during the sweeper check).
+  const moveMidRun = (b: ReturnType<typeof twoBuckets>) => (async () => { await put(b.locker, ledgerHomeKey(ROOT), homeDoc("96bulls-other-000000000000"));
+    return { ok: true, ageMs: 1, receipt: {} as never }; }) as never;
+  const deps = (b: ReturnType<typeof twoBuckets>) => ({ env: routedEnv, credentials: { accessKeyId: "AKIA0000000000000000", secretAccessKey: "x" }, create: b.create,
+    sql: fakeSql().sql, evidence: EVIDENCE, now: () => NOW, sweeperPass: moveMidRun(b) });
+  // No clock moves: the guard runs before EVERY write, not once a minute.
+  const a = await setup();
+  expect(await codeOf(runMarkerTool(toolArgs("exec"), deps(a)))).toBe("ledger_home_mismatch");
+  expect(await get(a.locker, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+  expect(await get(a.ledger, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+  // A dry run writes nothing and is not guarded: it still reports (the execute is what re-checks).
+  const b = await setup();
+  expect(await runMarkerTool(toolArgs("dry"), deps(b))).toMatchObject({ orgs_ready: 1, orgs_refused: 0 });
+  // Unmoved, the execute writes as before (through the guarded store).
+  const c = await setup();
+  expect(await runMarkerTool(toolArgs("exec"), { ...deps(c), sweeperPass: passOk })).toMatchObject({ orgs_written: 1 });
+  expect(await get(c.locker, orgFenceAuthorityKey(ROOT, ORG1))).not.toBeNull();
+});
+
 /** A store that behaves as `store` except where `over` says. */
 const wrap = (store: ObjectStore, over: Partial<ObjectStore>): ObjectStore => new Proxy(store, {
   get: (t, k) => (k in over ? (over as any)[k] : (t as any)[k]?.bind?.(t) ?? (t as any)[k]),
@@ -628,6 +759,83 @@ test("readback and reads: a marker that reads back different refuses; an unreada
   expect(await run(unreadable)).toMatchObject({ orgs_refused: 1, refused_codes: { marker_unreadable: 1 } });
   const stopDown = wrap(fresh(), { getObject: async () => { throw new ObjectStoreError("unavailable" as never, "fs", "x"); } });
   expect(await codeOf(run(stopDown))).toBe("marker_stop_unreadable");
+});
+
+test("readback: a failed GET is retried; never confirmed is marker_write_unconfirmed (never written), and a rerun finds the marker present", async () => {
+  const key = orgFenceAuthorityKey(ROOT, ORG1);
+  /** `base` with the marker's GETs after the PUT failing `failures` times. */
+  const flaky = (base: ObjectStore, failures: number) => {
+    let puts = 0, gets = 0;
+    const store = wrap(base, {
+      put: async (k, body, opts) => { if (String(k) === key) puts++; return base.put(k, body, opts); },
+      getObject: async (k, range) => {
+        if (puts > 0 && String(k) === key && gets++ < failures) throw new ObjectStoreError("unavailable" as never, "s3", "x");
+        return base.getObject(k, range);
+      },
+    });
+    return { store, gets: () => gets };
+  };
+  // Fails fewer times than the attempts: confirmed on a retry, written.
+  const a = fresh(), fa = flaky(a, MARKER_READBACK_ATTEMPTS - 1);
+  expect(await exec(fa.store, { readbackDelayMs: 0 })).toMatchObject({ orgs_written: 1, orgs_refused: 0 });
+  expect(fa.gets()).toBe(MARKER_READBACK_ATTEMPTS);
+  // Fails every attempt: unconfirmed, a refusal (the run fails), though the marker is durably there.
+  const b = fresh(), fb = flaky(b, MARKER_READBACK_ATTEMPTS);
+  const sb = await exec(fb.store, { readbackDelayMs: 0 });
+  expect(sb).toMatchObject({ orgs_written: 0, orgs_refused: 1, refused_codes: { marker_write_unconfirmed: 1, marker_readback_mismatch: 0 } });
+  expect(markerRunPassed(sb)).toBe(false);
+  expect(fb.gets()).toBe(MARKER_READBACK_ATTEMPTS);
+  expect(JSON.parse((await get(b, key))!)).toEqual(orgMarkerDoc(ORG1, NOW));
+  // Rerunning the marker confirms it: present, nothing rewritten.
+  expect(await run(b)).toMatchObject({ orgs_present: 1, orgs_refused: 0 });
+  expect(await exec(b, { now: () => NOW + 9 })).toMatchObject({ orgs_present: 1, orgs_written: 0, orgs_refused: 0 });
+  expect(JSON.parse((await get(b, key))!).writtenAtMs).toBe(NOW);
+  // A readback that RETURNS a different doc is final: marker_readback_mismatch on the first read, no retry.
+  const c = fresh();
+  let cputs = 0, cgets = 0;
+  const lying = wrap(c, {
+    put: async (k, body, opts) => { if (String(k) === key) cputs++; return c.put(k, body, opts); },
+    getObject: async (k, range) => {
+      if (cputs > 0 && String(k) === key) { cgets++; return { ...(await c.getObject(k, range)), body: new Response(JSON.stringify(orgMarkerDoc(ORG2, NOW))).body! } as never; }
+      return c.getObject(k, range);
+    },
+  });
+  expect(await exec(lying, { readbackDelayMs: 0 })).toMatchObject({ orgs_refused: 1, refused_codes: { marker_readback_mismatch: 1, marker_write_unconfirmed: 0 } });
+  expect(cgets).toBe(1);
+});
+
+test("a PUT whose ack is lost: read back; our exact bytes are written, nothing there is marker_write_failed, unreadable is marker_write_unconfirmed", async () => {
+  const key = orgFenceAuthorityKey(ROOT, ORG1);
+  /** The PUT lands (or not), then throws a transport error; the marker's GETs after it fail `failures` times. */
+  const ackLost = (base: ObjectStore, lands: boolean, failures = 0, other?: string) => {
+    let putTried = false, gets = 0;
+    return wrap(base, {
+      put: async (k, body, opts) => {
+        if (String(k) !== key) return base.put(k, body, opts);
+        putTried = true;
+        if (other !== undefined) await put(base, key, other);
+        else if (lands) await base.put(k, body, opts);
+        throw new ObjectStoreError("transient" as never, "s3", "connection reset");
+      },
+      getObject: async (k, range) => {
+        if (putTried && String(k) === key && gets++ < failures) throw new ObjectStoreError("unavailable" as never, "s3", "x");
+        return base.getObject(k, range);
+      },
+    });
+  };
+  const a = fresh();
+  expect(await exec(ackLost(a, true), { readbackDelayMs: 0 })).toMatchObject({ orgs_written: 1, orgs_refused: 0 });
+  expect(JSON.parse((await get(a, key))!)).toEqual(orgMarkerDoc(ORG1, NOW));
+  const b = fresh();
+  expect(await exec(ackLost(b, false), { readbackDelayMs: 0 })).toMatchObject({ orgs_written: 0, refused_codes: { marker_write_failed: 1 } });
+  expect(await get(b, key)).toBeNull();
+  const c = fresh();
+  const sc = await exec(ackLost(c, true, MARKER_READBACK_ATTEMPTS), { readbackDelayMs: 0 });
+  expect(sc).toMatchObject({ orgs_written: 0, refused_codes: { marker_write_unconfirmed: 1 } });
+  expect(markerRunPassed(sc)).toBe(false);
+  // Some other writer's object there instead: create-only, so not ours; as a lost race.
+  expect(await exec(ackLost(fresh(), false, 0, JSON.stringify(orgMarkerDoc(ORG1, NOW - 5))), { readbackDelayMs: 0 })).toMatchObject({ orgs_present: 1, orgs_written: 0, orgs_refused: 0 });
+  expect(await exec(ackLost(fresh(), false, 0, "{}"), { readbackDelayMs: 0 })).toMatchObject({ orgs_written: 0, refused_codes: { marker_conflict: 1 } });
 });
 
 test("run refusals before any read: scope, attestations, evidence, key root", async () => {

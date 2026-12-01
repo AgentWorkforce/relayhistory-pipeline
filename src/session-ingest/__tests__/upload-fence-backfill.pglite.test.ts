@@ -1011,6 +1011,22 @@ describe("S3 ledger backfill (0005 step 0, #580 formats)", () => {
     // The LIMIT bounds the read (the marker refuses above MARKER_POPULATION_MAX_ROWS).
     const one = await readBackfillFingerprint(recordingSql([]), ["org-a"], { extra: [[MARKER_SLOT_ROWS_SQL, [["org-a"], 1]]] });
     expect(one.extra[0]!.length).toBe(1);
+    // As the marker reads them: server-side cursors in the same snapshot, one row per FETCH here (every batch boundary),
+    // the same rows; the LIMIT still bounds a cursor; then closed before the ROLLBACK.
+    const log: string[] = [], viaRevs: Record<string, unknown>[] = [], viaSlots: Record<string, unknown>[] = [], capped: Record<string, unknown>[] = [];
+    const cur = await readBackfillFingerprint(recordingSql(log), ["org-a"], { cursors: [
+      { text: MARKER_REVISION_ROWS_SQL, params: [["org-a"], 100], fetchRows: 1, onRows: (r) => viaRevs.push(...r) },
+      { text: MARKER_SLOT_ROWS_SQL, params: [["org-a"], 100], fetchRows: 1, onRows: (r) => viaSlots.push(...r) },
+      { text: MARKER_SLOT_ROWS_SQL, params: [["org-a"], 1], fetchRows: 1, onRows: (r) => capped.push(...r) }] });
+    expect(cur.fingerprint).toEqual(got.fingerprint);
+    const norm = (rows: Record<string, unknown>[]) => rows.map((r) => JSON.stringify(r)).sort();
+    expect(norm(viaRevs)).toEqual(norm(revs!));
+    expect(norm(viaSlots)).toEqual(norm(slots!));
+    expect(capped.length).toBe(1);
+    expect(log.filter((l) => l.startsWith("FETCH FORWARD 1 FROM fingerprint_cursor_1")).length).toBe(slots!.length + 1);
+    expect(log.slice(-2)).toEqual(["CLOSE fingerprint_cursor_2", "ROLLBACK"]);
+    await expect(readBackfillFingerprint(recordingSql([]), ["org-a"], { cursors: [{ text: MARKER_SLOT_ROWS_SQL, params: [["org-a"], 1], fetchRows: 0, onRows: () => {} }] }))
+      .rejects.toThrow("backfill_fetch_rows_invalid");
   });
 
   test("backfillUserQueries (the marker's every-user check): exactly the users the fences section counts, for one org", async () => {

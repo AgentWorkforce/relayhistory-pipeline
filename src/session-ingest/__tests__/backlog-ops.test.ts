@@ -1469,9 +1469,9 @@ test("marker catch-up created_at and the sweeper expectation: required for the m
 test("the credential step, marker stdin: the catch-up's fingerprint, the revision entries both receipts merged, the sweeper expectation, the ATTEST scope the run's", () => {
   const base = "/tmp/rt/backlog-ops-bound/";
   const env = { ...target, ...REARM_ENV, ...dispatchEnv("marker-execute"), RUNNER_TEMP: "/tmp/rt", BACKLOG_OPS_ORGS: ORG1 };
-  const summary = { ...catchupOk, revisions: { failed: 0, rows: 4, slot_rows: 50938, merged: 50938 } };
+  const summary = { ...catchupOk, revisions: { failed: 0, rows: 4, slot_rows: 4000, merged: 4000 } };
   let raw = receipt("backfill-catchup-execute", BACKFILL, summary);
-  let fullRaw = receipt("backfill-execute", FULL, { ...fullOk, revisions: { failed: 0, rows: 0, slot_rows: 50938, merged: 50938 } });
+  let fullRaw = receipt("backfill-execute", FULL, { ...fullOk, revisions: { failed: 0, rows: 0, slot_rows: 4000, merged: 4000 } });
   const read = (p: string) => {
     if (p === base + "backfill/backlog-ops-receipt.json") return raw;
     if (p === base + "full/backlog-ops-receipt.json") return fullRaw;
@@ -1479,7 +1479,7 @@ test("the credential step, marker stdin: the catch-up's fingerprint, the revisio
   };
   const d = backlogOpsDispatch(env, true);
   const got = backlogOpsMarkerStdin(env, d, read)!;
-  expect(got).toEqual({ fingerprint: catchupOk.fingerprint, revisionsWritten: 2 * 50938,
+  expect(got).toEqual({ fingerprint: catchupOk.fingerprint, revisionsWritten: 2 * 4000,
     rearm: { orgs: null, bucket: target.BACKLOG_OPS_BUCKET, ledgerBucket: null, namespace: "sessions", cronJobName: "rearm-sweeper",
       imageDigests: [`sha256:${"a".repeat(64)}`], maxAgeMs: 3_600_000 } });
   const ledgerEnv = { ...env, BACKLOG_OPS_LEDGER_BUCKET: "96bulls-ledger-000000000000", BACKLOG_OPS_LEDGER_REGION: "us-east-1" };
@@ -1502,7 +1502,7 @@ test("the credential step, marker stdin: the catch-up's fingerprint, the revisio
   raw = receipt("backfill-catchup-execute", BACKFILL, summary);
   fullRaw = receipt("backfill-execute", FULL, { ...fullOk, revisions: { failed: 0 } });
   expect(codeSync(() => backlogOpsMarkerStdin(env, d, read))).toBe("backlog_ops_bound_backfill_population");
-  fullRaw = receipt("backfill-execute", FULL, { ...fullOk, revisions: { failed: 0, rows: 0, slot_rows: 50938, merged: 50938 } });
+  fullRaw = receipt("backfill-execute", FULL, { ...fullOk, revisions: { failed: 0, rows: 0, slot_rows: 4000, merged: 4000 } });
   // The sweeper expectation is required.
   expect(codeSync(() => backlogOpsMarkerStdin({ ...env, BACKLOG_OPS_REARM_NAMESPACE: "" }, d, read))).toBe("backlog_ops_rearm_expectation");
   // Every other mode: none, and the expectation refused if set.

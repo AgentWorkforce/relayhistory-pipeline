@@ -20,7 +20,7 @@ import { fenceAuthorityStopKey, newFence, orgFenceAuthorityKey, s3ControlMirror,
 import { liveMachineId } from "../writer.ts";
 import { MARKER_ATTESTATIONS, MARKER_REVISION_ROWS_SQL, MARKER_SLOT_ROWS_SQL, runFenceAuthorityMarker, type MarkerEvidence } from "../fence-authority-marker.ts";
 import type { BackfillFingerprint, BackfillSql } from "../upload-fence-backfill.ts";
-import { scratchStore } from "./support.ts";
+import { fakeCursors, scratchStore } from "./support.ts";
 
 const ROOT = "96bulls";
 const ORG = "11111111-2222-4333-8444-555555555555";
@@ -57,19 +57,20 @@ const read = async (store: ObjectStore, key: string) => {
 /** The SQL population the marker reads: exactly what the world's ledger stored (two records of sess-1). */
 const SQL_ROWS = [rec("r0", 1), rec("r1", 2)].map((r) => ({ workspace_id: T.workspaceId, user_id: T.userId, origin_id: ORIGIN, record_id: r.recordId,
   revision: String(r.revision), revision_id: r.revisionId, digest: r.digest, source: r.source, session_id: r.sessionId }));
-const fakeSql = (): BackfillSql => ({
-  query: async (text: string) => {
+const fakeSql = (): BackfillSql => {
+  const cursor = fakeCursors((text) => (text === MARKER_REVISION_ROWS_SQL ? SQL_ROWS : []));
+  return { query: async (text: string, params?: unknown[]) => {
+    const c = cursor(text, params);
+    if (c) return c;
     if (text.startsWith("SHOW transaction_read_only")) return { rows: [{ transaction_read_only: "on" }] };
-    if (text === MARKER_REVISION_ROWS_SQL) return { rows: SQL_ROWS };
-    if (text === MARKER_SLOT_ROWS_SQL) return { rows: [] };
     if (text.includes("WITH RECURSIVE") || text.includes("FROM sessions.ingest_batches")) return { rows: [] };
     if (text.includes("FROM sessions.ingest_record_revisions")) return { rows: [{ n: "1", max_ms: "1", h: "1" }] };
     if (text.includes("FROM sessions.ingest_session_ownership")) return { rows: [{ n: "1", h: "1" }] };
     if (text.includes("FROM sessions.ingest_lazy_native_slots")) return { rows: [{ n: "0", rev_sum: "0", h: "0" }] };
     if (text.includes("upload_deletions")) return { rows: [{ deletion_ms: "0", reset_ms: "0" }] };
     return { rows: [] };
-  },
-});
+  } };
+};
 
 /** A world as the cutover leaves it: the user's fence (fences section), two records admitted and committed through the real ledger. */
 async function world(): Promise<ObjectStore> {

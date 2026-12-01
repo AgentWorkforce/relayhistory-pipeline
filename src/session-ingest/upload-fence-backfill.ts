@@ -482,12 +482,21 @@ const int = (v: unknown): number | undefined => {
  * began (the same argument as the drain's refresh check). A scoped catch-up with slots_read=org summed the slots values
  * from its cursor; over unchanged rows that equals FINGERPRINT_SLOTS (SlotFingerprint). Throws on any read failure, a
  * session that is not read-only, or a value that is not a non-negative safe integer.
+ *
+ * `cursors`: read-only SELECTs read in the same snapshot through a server-side cursor each (`DECLARE … NO SCROLL CURSOR
+ * FOR <text>`, then `FETCH FORWARD <fetchRows>` to the end, then CLOSE), every batch handed to `onRows` as it arrives,
+ * so a large read never sits in memory as one driver result. `onRows` must not do I/O: the transaction stays open while
+ * it runs. A throw from it fails the read like any other.
  */
-export async function readBackfillFingerprint(sql: BackfillSql, orgs: readonly string[], opts: { statementTimeoutMs?: number; extra?: [string, unknown[]][] } = {}):
+export interface FingerprintCursor { text: string; params: unknown[]; fetchRows: number; onRows: (rows: Record<string, unknown>[]) => void }
+export async function readBackfillFingerprint(sql: BackfillSql, orgs: readonly string[],
+  opts: { statementTimeoutMs?: number; extra?: [string, unknown[]][]; cursors?: readonly FingerprintCursor[] } = {}):
   Promise<{ fingerprint: BackfillFingerprint; extra: Record<string, unknown>[][] }> {
   const timeout = opts.statementTimeoutMs ?? 600_000;
   if (!Number.isInteger(timeout) || timeout < 1_000 || timeout > 600_000) throw new Error("backfill_statement_timeout_invalid");
   if (orgs.length === 0 || !orgs.every((o) => ORG.test(o))) throw new Error("backfill_org_invalid");
+  if ((opts.cursors ?? []).some((c) => !Number.isInteger(c.fetchRows) || c.fetchRows < 1 || c.fetchRows > SLOT_FETCH_ROWS_MAX))
+    throw new Error("backfill_fetch_rows_invalid");
   const list = [...orgs];
   await sql.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
   try {
@@ -498,6 +507,16 @@ export async function readBackfillFingerprint(sql: BackfillSql, orgs: readonly s
     const revs = await q(FINGERPRINT_REVISIONS, [list]), owns = await q(FINGERPRINT_OWNERSHIP, [list]), slots = await q(FINGERPRINT_SLOTS, [list]);
     const extra: Record<string, unknown>[][] = [];
     for (const [text, params] of opts.extra ?? []) extra.push((await sql.query(text, params)).rows);
+    for (const [i, c] of (opts.cursors ?? []).entries()) {
+      const name = `fingerprint_cursor_${i}`;
+      await sql.query(`DECLARE ${name} NO SCROLL CURSOR FOR ${c.text}`, c.params);
+      for (;;) {
+        const rows = (await sql.query(`FETCH FORWARD ${c.fetchRows} FROM ${name}`)).rows;
+        if (rows.length > 0) c.onRows(rows);
+        if (rows.length < c.fetchRows) break;
+      }
+      await sql.query(`CLOSE ${name}`);
+    }
     const v = [int(revs[0]?.n), int(revs[0]?.max_ms), int(revs[0]?.h), int(owns[0]?.n), int(owns[0]?.h), int(slots[0]?.n), int(slots[0]?.rev_sum), int(slots[0]?.h)];
     if (v.some((x) => x === undefined)) throw new Error("backfill_fingerprint_invalid");
     const [rc, mx, rh, oc, oh, sc, sr, sh] = v as number[];

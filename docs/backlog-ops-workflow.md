@@ -174,9 +174,9 @@ the create-only `drained` markers. The workflow never passes `--checkpoint-file`
 
 ### The marker without the hold (marker-dry, marker-execute)
 
-Owner decision 253029345053110272 (Khaliq, 2026-11-30): for the orgs in `BACKLOG_OPS_ORGS`, the per-org
-fence-authority marker `<root>/.ledger/fence-authority/<org>.json` is written by these two modes, without the W2
-admission hold. The tool is `scripts/fence-authority-marker.ts` (library `src/session-ingest/fence-authority-marker.ts`).
+Owner decisions (Khaliq, 2026-11-30, #owner-decisions): 253024802855415808, skip the W2 admission hold;
+253029345053110272, build the no-hold marker tool. For the orgs in `BACKLOG_OPS_ORGS`, the per-org fence-authority
+marker `<root>/.ledger/fence-authority/<org>.json` is written by these two modes, without the W2 admission hold. The tool is `scripts/fence-authority-marker.ts` (library `src/session-ingest/fence-authority-marker.ts`).
 
 - **Two-phase cutover only.** The marker binds a catch-up, so the refresh order above (no catch-up) cannot use it.
 - **Run time.** The layout verify lists the org's whole admission directory, in the dry run and again in the execute,
@@ -239,9 +239,13 @@ admission hold. The tool is `scripts/fence-authority-marker.ts` (library `src/se
       `revisions.merged`, else `revision_population_mismatch`. `merged` counts entry inputs, one per SQL row, and
       several rows of one record (one slot per source identity and control epoch, or a revision row and a slot)
       collapse into one entry, so the count is only an upper bound: the per-record check is the proof. Example:
-      DeCarlos' dry run reported `revisions.rows` 0 and `slot_rows` = `would_merge` = 50938, so its population is
-      every distinct (user, origin, record) among those 50938 owned slots, each checked in its shard.
-    - Above 2,000,000 rows of either kind the run refuses `revision_population_too_large`.
+      a slot-only org whose dry run reports `revisions.rows` 0 and `slot_rows` = `would_merge` = N has as its
+      population every distinct (user, origin, record) among those N owned slots, each checked in its shard.
+    - Memory: the rows are read through server-side cursors in the fingerprint's snapshot (`FETCH` batches of 5,000)
+      and kept compact (per row only what the checks use), then judged one shard at a time. Above 4,000,000 rows of
+      either kind (the backfill's own per-org slot read bound; the largest org has about 2.9M owned slots) the run
+      refuses `revision_population_too_large`. At that cap, both kinds full and all in one user and origin, the
+      measured peak is about 5 GB, inside the GitHub-hosted runner's 16 GB.
   - The re-arm sweeper: `freshSweeperPass` (`rearm-sweeper-receipt.ts`) per org against the serving sweeper's
     expectation, else `rearm_sweeper_unproven` (the receipt's `rearm_refusals` counts why). The expectation comes from
     both protected environments, never from the store: variables `BACKLOG_OPS_REARM_NAMESPACE`,
@@ -288,8 +292,14 @@ admission hold. The tool is `scripts/fence-authority-marker.ts` (library `src/se
 - **The write.** Per org: a valid marker already there for the org is a no-op; anything else at the key (or more than
   64 KB) refuses the org (`marker_invalid_present`) and is never overwritten. Otherwise a create-only PUT
   (`If-None-Match: *`, SSE-KMS with the execute's key), read back and compared byte for byte
-  (`marker_readback_mismatch`). A lost create race is `present` when the winner is a valid marker for the org, else
-  (including nothing there on the re-read) `marker_conflict`. Each org is decided alone; the run exits nonzero if any
+  (`marker_readback_mismatch` when the read returns anything else). Right before the PUT the ledger-home fork guard
+  runs again (a refusal fails the run with its `ledger_home_*` code and writes nothing). A readback GET that fails is
+  retried; if none succeeds the org refuses `marker_write_unconfirmed`. A PUT that fails without a conflict may still
+  have landed, so it is read back the same way: the exact bytes written are `written`, nothing there
+  `marker_write_failed`, an unreadable key `marker_write_unconfirmed`. Neither `marker_write_unconfirmed` nor
+  `marker_write_failed` means the marker is absent: rerun `marker-dry` (or `marker-execute`), which reports the org
+  `present` if the marker landed, and otherwise writes or refuses as usual. A lost create race is `present` when the
+  winner is a valid marker for the org, else (including nothing there on the re-read) `marker_conflict`. Each org is decided alone; the run exits nonzero if any
   org refused. The receipt holds counts and closed codes only.
 - **A control between the checks and the PUT** (the publication race) is benign. The marker asserts that no
   control exists only in SQL, and with the fence mirror on since before the catch-up every later NARROWING control
