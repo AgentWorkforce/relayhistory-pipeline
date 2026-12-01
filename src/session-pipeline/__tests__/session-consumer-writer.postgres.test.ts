@@ -754,6 +754,10 @@ describe.skipIf(!writerUrl)("self-host writer surface as the role on real Postgr
     // carries a project id, project key or repository (proved below).
     // The optional operator wrapper is a narrow definer capability (050020), used only
     // with fence enforcement. Bootstrap must restore it even after role recreation.
+    // index.ts selects the namespace-qualified Azure upsert (062550), or its
+    // fenced operator wrapper, when the reader supplies an Azure namespace.
+    // Both signatures are explicitly granted to this role by that migration
+    // and the function-ACL manifest; the generic Azure upsert remains an invoker.
     // The static closure in the merge notes proves no other sessions
     // function is reachable.
     const fns = await wpool.query<{ fn: string }>(
@@ -762,10 +766,13 @@ describe.skipIf(!writerUrl)("self-host writer surface as the role on real Postgr
          AND has_function_privilege('search_consumer_runtime', p.oid, 'EXECUTE')
        ORDER BY 1`,
     );
-    expect(fns.rows.map((r) => r.fn)).toEqual([
+    // regprocedure punctuation sorts differently under C and locale collations.
+    // Compare the same exact signatures in one deterministic order.
+    expect(fns.rows.map((r) => r.fn).sort()).toEqual([
       "sessions.applied_repo_evidence(jsonb,jsonb)",
       "sessions.canonical_remote(text)",
       "sessions.clean_root_commit(text)",
+      "sessions.ingest_operator_runtime_upsert_azure(jsonb,text,text,text)",
       "sessions.ingest_operator_runtime_upsert(jsonb,text,text)",
       "sessions.legacy_remote(text)",
       "sessions.lock_repo_catalog(text)",
@@ -776,18 +783,17 @@ describe.skipIf(!writerUrl)("self-host writer surface as the role on real Postgr
       "sessions.session_index_batch(jsonb)",
       "sessions.session_publication_is_managed(text,text,text,text,text)",
       "sessions.session_publication_lock(jsonb)",
+      "sessions.upsert_session_index_azure(jsonb,text)",
       "sessions.upsert_session_index(jsonb)",
-    ]);
+    ].sort());
   }, 120_000);
 
   test("function ACL drift is zero: consumer grants are manifest-authorized", async () => {
-    // B2 receipt: the twelve 043900 EXECUTE grants plus 045030's project-text grant now sit inside the migrator's
-    // function-ACL manifest (installed by the grant migration on every
-    // migrate), so the boundary preview for the role that holds them must
-    // report no extras: any thirteenth writer grant outside the manifest
-    // fails here. Missing is not pinned for a non-runtime role (the
-    // migrator installs runtime grants itself); the thirteen-installed side
-    // is pinned by the exact-grant test above.
+    // The original 043900 grants, 045030 project-text grant, 050020 operator
+    // wrapper and two 062550 Azure entrypoints are manifest-authorized.
+    // The preview must report no extra writer grant outside that manifest.
+    // Missing is not pinned for a non-runtime role (the migrator installs
+    // runtime grants itself); the exact installed set is pinned above.
     const client = await admin.connect();
     try {
       const preview = await sessionsFunctionAclPreview(asSql(client), "search_consumer_runtime", true);
