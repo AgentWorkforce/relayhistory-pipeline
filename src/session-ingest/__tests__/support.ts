@@ -142,3 +142,21 @@ export class MemoryLedger implements Ledger {
     return { rearmed: 0 };
   }
 }
+
+/**
+ * Server-side cursors for a fake SQL client (readBackfillFingerprint's `cursors`): `DECLARE <name> NO SCROLL CURSOR FOR
+ * <text>` (with its params), `FETCH FORWARD <n> FROM <name>`, `CLOSE <name>`. `rowsFor(text, params)` is the cursor's
+ * whole result. Returns undefined for any other statement, so the fake answers it as before.
+ */
+export function fakeCursors(rowsFor: (text: string, params: unknown[]) => Record<string, unknown>[]) {
+  const open = new Map<string, Record<string, unknown>[]>();
+  return (text: string, params: unknown[] = []): { rows: Record<string, unknown>[] } | undefined => {
+    const declare = /^DECLARE (\S+) NO SCROLL CURSOR FOR ([\s\S]*)$/u.exec(text);
+    if (declare) { open.set(declare[1]!, [...rowsFor(declare[2]!, params)]); return { rows: [] }; }
+    const fetch = /^FETCH FORWARD (\d+) FROM (\S+)$/u.exec(text);
+    if (fetch) return { rows: open.get(fetch[2]!)!.splice(0, Number(fetch[1])) };
+    const close = /^CLOSE (\S+)$/u.exec(text);
+    if (close) { open.delete(close[1]!); return { rows: [] }; }
+    return undefined;
+  };
+}

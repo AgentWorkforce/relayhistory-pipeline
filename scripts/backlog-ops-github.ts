@@ -30,6 +30,11 @@
  * input, and writes it as the step output `revisions_since_ms` (the credential step passes it as
  * --revisions-since-ms and checks the bound catch-up receipts recorded the same t). A drain's BACKFILL with FULL may be
  * a refresh or a catch-up (its run-name says which); both obey the refresh's age and order rules.
+ *
+ * Marker (marker-dry/-execute): BACKFILL is a backfill-catchup-execute under BACKLOG_OPS_FRESH_BACKFILL_MS old, FULL a
+ * backfill-execute created before it (t is computed from FULL as for a catch-up), and an execute's DRY a marker-dry
+ * created after the catch-up. The gate also writes the catch-up's created_at as the step output `catchup_created_ms`
+ * (the tool's deadline and its controls floor).
  */
 import { appendFileSync } from "node:fs";
 import { PRIVATE_INGEST_RELEASE } from "../src/session-ingest/private-ingest-release.ts";
@@ -46,6 +51,7 @@ import {
   backlogOpsEnvironment,
   backlogOpsRunName,
   isCatchup,
+  isMarker,
   refuseBacklogOps as refuse,
 } from "../src/session-ingest/backlog-ops.ts";
 import {
@@ -90,7 +96,8 @@ export async function backlogOpsGithubGate(
   for (const b of backlogOpsBindings(input)) {
     const bound = await get(base + "/actions/runs/" + b.run);
     const at = Date.parse(bound.created_at);
-    const maxAge = b.kind === "backfill" && input.mode === "drain-execute" ? BACKLOG_OPS_FRESH_BACKFILL_MS : BACKLOG_OPS_BINDING_MAX_AGE_MS;
+    // The drain's BACKFILL and the marker's catch-up: fresh (the marker precedes a drain that must bind the same catch-up).
+    const maxAge = b.kind === "backfill" && (input.mode === "drain-execute" || isMarker(input.mode)) ? BACKLOG_OPS_FRESH_BACKFILL_MS : BACKLOG_OPS_BINDING_MAX_AGE_MS;
     if (String(bound.id) !== b.run || String(bound.id) === env.GITHUB_RUN_ID || bound.path !== BACKLOG_OPS_WORKFLOW ||
         bound.head_sha !== input.sha || bound.head_branch !== "main" || bound.event !== "workflow_dispatch" ||
         bound.run_attempt !== 1 || bound.status !== "completed" || bound.conclusion !== "success" ||
@@ -111,6 +118,10 @@ export async function backlogOpsGithubGate(
     refuse("backlog_ops_gate_full_order");
   // A catch-up execute's FULL came before its DRY (which bound the same FULL: the credential step checks its t).
   if (input.mode === "backfill-catchup-execute" && !(created.full! < created.dry!)) refuse("backlog_ops_gate_full_order");
+  // The marker: FULL before its catch-up (which followed it: the credential step checks the catch-up's t), and an
+  // execute's DRY after that catch-up, so the dry looked at the org after the stop and the catch-up.
+  if (isMarker(input.mode) && !(created.full! < created.backfill!)) refuse("backlog_ops_gate_full_order");
+  if (input.mode === "marker-execute" && !(created.backfill! < created.dry!)) refuse("backlog_ops_gate_order");
   // t: FULL's created_at minus the margin, from this API only. Every run binding FULL gets it (a drain's BACKFILL may be
   // a catch-up; the credential step uses it only then).
   let revisionsSinceMs: number | null = null;
@@ -124,7 +135,9 @@ export async function backlogOpsGithubGate(
       rejected: "backlog_ops_gate_human_rejected",
       dispatch: "backlog_ops_gate_human_dispatch",
     });
-  return { ...input, environment, revisionsSinceMs };
+  // The marker's catch-up created_at (its deadline and its controls floor), from this API only.
+  const catchupCreatedMs = isMarker(input.mode) ? created.backfill! : null;
+  return { ...input, environment, revisionsSinceMs, catchupCreatedMs };
 }
 
 if (import.meta.main)
@@ -134,7 +147,9 @@ if (import.meta.main)
       // The protected environment the operate job must run in, derived from the mode (never an input).
       if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `environment=${r.environment}\n` +
         // The catch-up's t (an epoch ms computed from FULL's created_at), for the credential step; never an input.
-        (r.revisionsSinceMs !== null ? `revisions_since_ms=${r.revisionsSinceMs}\n` : ""));
+        (r.revisionsSinceMs !== null ? `revisions_since_ms=${r.revisionsSinceMs}\n` : "") +
+        // The marker's catch-up created_at, for the credential step; never an input.
+        (r.catchupCreatedMs !== null ? `catchup_created_ms=${r.catchupCreatedMs}\n` : ""));
     })
     .catch((error) => {
       const code = (error as { code?: unknown })?.code;

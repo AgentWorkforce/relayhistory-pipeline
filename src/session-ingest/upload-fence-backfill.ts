@@ -242,6 +242,15 @@ SELECT org_id, workspace_id, user_id FROM k`;
 }
 const BATCH_USERS = `SELECT DISTINCT org_id, workspace_id, user_id FROM sessions.ingest_batches WHERE ${SCOPE}`;
 /**
+ * The fences section's user enumeration for ONE org, as a scoped run sends it: USER_SOURCES' loose index scans plus the
+ * ingest_batches DISTINCT (each row org_id, workspace_id, user_id). The fence-authority marker runs these in its own
+ * read-only snapshot to check every user the backfill would have given a fence.
+ */
+export function backfillUserQueries(org: string): [string, unknown[]][] {
+  if (!ORG.test(org)) throw new Error("backfill_org_invalid");
+  return [...USER_SOURCES.map((src) => [usersSkipScan(src, true), [org]] as [string, unknown[]]), [scopedSql(BATCH_USERS, true), [[org]]]];
+}
+/**
  * Deletions, each with the user's control watermark from the SAME snapshot (finding 8): how many control epochs the
  * user's SQL receipts span, that epoch, and the latest receipt version on it.
  */
@@ -464,6 +473,59 @@ const int = (v: unknown): number | undefined => {
   const n = typeof v === "bigint" || typeof v === "string" ? Number(v) : v;
   return typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
 };
+
+/**
+ * A scope's input fingerprint read on its own, with exactly the backfill's SQL (FINGERPRINT_REVISIONS / _OWNERSHIP /
+ * _SLOTS, scoped as a scoped run sends them), in ONE REPEATABLE READ READ ONLY transaction, plus any `extra` read-only
+ * queries in the same snapshot. For the fence-authority marker (fence-authority-marker.ts): equal to its bound
+ * catch-up's receipt fingerprint means no revision, ownership or owned-slot row of the scope moved since the catch-up
+ * began (the same argument as the drain's refresh check). A scoped catch-up with slots_read=org summed the slots values
+ * from its cursor; over unchanged rows that equals FINGERPRINT_SLOTS (SlotFingerprint). Throws on any read failure, a
+ * session that is not read-only, or a value that is not a non-negative safe integer.
+ *
+ * `cursors`: read-only SELECTs read in the same snapshot through a server-side cursor each (`DECLARE … NO SCROLL CURSOR
+ * FOR <text>`, then `FETCH FORWARD <fetchRows>` to the end, then CLOSE), every batch handed to `onRows` as it arrives,
+ * so a large read never sits in memory as one driver result. `onRows` must not do I/O: the transaction stays open while
+ * it runs. A throw from it fails the read like any other.
+ */
+export interface FingerprintCursor { text: string; params: unknown[]; fetchRows: number; onRows: (rows: Record<string, unknown>[]) => void }
+export async function readBackfillFingerprint(sql: BackfillSql, orgs: readonly string[],
+  opts: { statementTimeoutMs?: number; extra?: [string, unknown[]][]; cursors?: readonly FingerprintCursor[] } = {}):
+  Promise<{ fingerprint: BackfillFingerprint; extra: Record<string, unknown>[][] }> {
+  const timeout = opts.statementTimeoutMs ?? 600_000;
+  if (!Number.isInteger(timeout) || timeout < 1_000 || timeout > 600_000) throw new Error("backfill_statement_timeout_invalid");
+  if (orgs.length === 0 || !orgs.every((o) => ORG.test(o))) throw new Error("backfill_org_invalid");
+  if ((opts.cursors ?? []).some((c) => !Number.isInteger(c.fetchRows) || c.fetchRows < 1 || c.fetchRows > SLOT_FETCH_ROWS_MAX))
+    throw new Error("backfill_fetch_rows_invalid");
+  const list = [...orgs];
+  await sql.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+  try {
+    if ((await sql.query("SHOW transaction_read_only")).rows[0]?.transaction_read_only !== "on") throw new Error("backfill_not_read_only");
+    await sql.query(`SET LOCAL statement_timeout = ${timeout}`);
+    await sql.query("SET LOCAL plan_cache_mode = force_custom_plan");
+    const q = async (text: string, params: unknown[]) => (await sql.query(scopedSql(text, true), params)).rows;
+    const revs = await q(FINGERPRINT_REVISIONS, [list]), owns = await q(FINGERPRINT_OWNERSHIP, [list]), slots = await q(FINGERPRINT_SLOTS, [list]);
+    const extra: Record<string, unknown>[][] = [];
+    for (const [text, params] of opts.extra ?? []) extra.push((await sql.query(text, params)).rows);
+    for (const [i, c] of (opts.cursors ?? []).entries()) {
+      const name = `fingerprint_cursor_${i}`;
+      await sql.query(`DECLARE ${name} NO SCROLL CURSOR FOR ${c.text}`, c.params);
+      for (;;) {
+        const rows = (await sql.query(`FETCH FORWARD ${c.fetchRows} FROM ${name}`)).rows;
+        if (rows.length > 0) c.onRows(rows);
+        if (rows.length < c.fetchRows) break;
+      }
+      await sql.query(`CLOSE ${name}`);
+    }
+    const v = [int(revs[0]?.n), int(revs[0]?.max_ms), int(revs[0]?.h), int(owns[0]?.n), int(owns[0]?.h), int(slots[0]?.n), int(slots[0]?.rev_sum), int(slots[0]?.h)];
+    if (v.some((x) => x === undefined)) throw new Error("backfill_fingerprint_invalid");
+    const [rc, mx, rh, oc, oh, sc, sr, sh] = v as number[];
+    return { fingerprint: { revisions_count: rc!, revisions_max_updated_ms: mx!, revisions_hash: rh!, ownership_count: oc!, ownership_hash: oh!,
+      slots_owned_count: sc!, slots_revision_sum: sr!, slots_hash: sh! }, extra };
+  } finally {
+    await sql.query("ROLLBACK").catch(() => {});
+  }
+}
 
 async function mapLimit<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
   let next = 0;

@@ -96,8 +96,41 @@
  * role, and takes its session id only from the dry environment's secret SESSION_PRESENCE_SESSION
  * (backlogOpsPresenceSession), handed to the tool on its stdin pipe beside the database URL, never argv, a log or the
  * receipt.
+ *
+ * Marker (marker-dry, marker-execute; src/session-ingest/fence-authority-marker.ts): the per-org fence-authority marker
+ * WITHOUT the W2 admission hold (owner decisions 253024802855415808: skip the W2 hold; 253029345053110272: build the
+ * no-hold marker), decision 0005 rollout step 4. It comes after the org's catch-up and before its drain-execute (the
+ * drain writes nothing of an org without one):
+ *   marker-dry      BACKFILL <backfill-catchup-execute run> FULL <backfill-execute run>     (no confirmation)
+ *   marker-execute  DRY <marker-dry run> BACKFILL <backfill-catchup-execute run> FULL <backfill-execute run>
+ *                   ATTEST <scope id> worker_http_admission_off,control_mirror_on
+ * BACKFILL is a catch-up only (never a refresh or a full run): under BACKLOG_OPS_FRESH_BACKFILL_MS old, created after
+ * FULL, its receipt all three sections complete, failed 0 each and its t equal to the gate's; FULL a backfill-execute
+ * under BACKLOG_OPS_BINDING_MAX_AGE_MS old; both exactly the run's scope, and the run must be scoped to exactly ONE org
+ * (backlog_ops_marker_scope, backlog_ops_marker_scope_multi).
+ * An execute's DRY is created after its BACKFILL and passed (orgs_refused 0), and its receipt's `bound_runs` names
+ * exactly the execute's BACKFILL and FULL (backlog_ops_marker_dry_bindings). The ATTEST clause names its target, the
+ * run's scope id (`orgs_<32 hex>`, as the marker-dry receipt's `scope` shows; the credential step refuses another,
+ * backlog_ops_marker_attest_scope), and is the pinned human dispatcher's word for the two deployment facts the tool
+ * cannot read: the Worker's HTTP admission stopped for the scope with its queue drained and turns on neon, and
+ * INGEST_S3_FENCE_MIRROR on, both since before the catch-up was dispatched; the receipt records them. The tool PROVES
+ * the rest (fence-authority-marker.ts): SQL unmoved since the catch-up (its input fingerprint re-read, and no control
+ * since), the revision layout, and the re-arm sweeper (freshSweeperPass against the expectation in the protected
+ * variables BACKLOG_OPS_REARM_*, backlogOpsRearmExpectation). It gets the read-only database URL (as the backfill
+ * does), the gate's catch-up created_at (BACKLOG_OPS_CATCHUP_CREATED_MS, a step output, never an input) as
+ * --catchup-created-ms, and on stdin the catch-up receipt's fingerprint, the revision entries the FULL and the catch-up
+ * merged, and the sweeper expectation. It is
+ * a ledger tool (it reads the revision shards through the routed ledger store).
  */
 import { createHash } from "node:crypto";
+
+/**
+ * The deployment facts the dispatcher attests on a marker-execute (header, "Marker"), in this order. The ATTEST clause
+ * of its confirmation is exactly MARKER_ATTEST_CLAUSE.
+ */
+export const MARKER_ATTESTATIONS = ["worker_http_admission_off", "control_mirror_on"] as const;
+export type MarkerAttestation = (typeof MARKER_ATTESTATIONS)[number];
+export const MARKER_ATTEST_CLAUSE = MARKER_ATTESTATIONS.join(",");
 
 /** Execute modes stay refused until a reviewed commit flips this. Dry modes are always allowed. */
 export const BACKLOG_OPS_EXECUTE_ENABLED: boolean = true;
@@ -106,12 +139,15 @@ export const BACKLOG_OPS_WORKFLOW = ".github/workflows/backlog-ops.yml";
 export const BACKLOG_OPS_MODES = [
   "backfill-dry", "backfill-execute", "export-dry", "export-execute", "drain-dry", "drain-execute", "presence-dry",
   "backfill-refresh-dry", "backfill-refresh-execute", "backfill-catchup-dry", "backfill-catchup-execute",
+  "marker-dry", "marker-execute",
 ] as const;
 export type BacklogOpsMode = (typeof BACKLOG_OPS_MODES)[number];
 /** The backfill's fences+ownership refresh (its tool is `backfill`; see the header). */
 export const isRefresh = (mode: BacklogOpsMode) => mode.startsWith("backfill-refresh-");
 /** The backfill's catch-up after a FULL run (its tool is `backfill`; see the header). */
 export const isCatchup = (mode: BacklogOpsMode) => mode.startsWith("backfill-catchup-");
+/** The no-hold fence-authority marker (its tool is `marker`; see the header). */
+export const isMarker = (mode: BacklogOpsMode) => mode.startsWith("marker-");
 /**
  * t = FULL's created_at minus this. FULL's tool starts after its created_at (gate, approval), so t is before FULL's
  * first read; the margin also covers clock skew between GitHub and the database, and a revision upsert's
@@ -123,7 +159,7 @@ export const BACKLOG_OPS_FINGERPRINT_FIELDS = [
   "revisions_count", "revisions_max_updated_ms", "revisions_hash", "ownership_count", "ownership_hash",
   "slots_owned_count", "slots_revision_sum", "slots_hash",
 ] as const;
-export type BacklogOpsTool = "backfill" | "export" | "drain" | "presence";
+export type BacklogOpsTool = "backfill" | "export" | "drain" | "presence" | "marker";
 /** Tools with a dry mode only: no `<tool>-execute` exists, is accepted or can be enabled. */
 export const BACKLOG_OPS_DRY_ONLY_TOOLS: readonly BacklogOpsTool[] = ["presence"];
 /** The receipt artifact of every run (retention 30 days) and its single file. */
@@ -214,15 +250,19 @@ export interface BacklogOpsDispatch {
    * passes no flag, so the argv is byte-identical to before.
    */
   slotPaceMs: number | null;
+  /** marker-execute only: the scope id its ATTEST clause names (checked against the run's scope by the credential step). */
+  attestScope: string | null;
   confirmation: string;
 }
 
 /** The typed binding an execute must carry, exactly. */
 export function backlogOpsConfirmation(d: Pick<BacklogOpsDispatch, "mode" | "sha" | "dryRun" | "backfillRun" | "exportRun"> &
-  Partial<Pick<BacklogOpsDispatch, "fullBackfillRun">>): string {
+  Partial<Pick<BacklogOpsDispatch, "fullBackfillRun" | "attestScope">>): string {
   return [d.mode.toUpperCase(), d.sha, "DRY", d.dryRun,
     ...(d.backfillRun ? ["BACKFILL", d.backfillRun] : []), ...(d.fullBackfillRun ? ["FULL", d.fullBackfillRun] : []),
-    ...(d.exportRun ? ["EXPORT", d.exportRun] : [])].join(" ");
+    ...(d.exportRun ? ["EXPORT", d.exportRun] : []),
+    // The marker's deployment attestations, typed by the dispatcher (fence-authority-marker.ts MARKER_ATTESTATIONS).
+    ...(d.mode === "marker-execute" ? ["ATTEST", d.attestScope ?? "", MARKER_ATTEST_CLAUSE] : [])].join(" ");
 }
 
 /** The dispatch inputs, checked before any GitHub read or credential. */
@@ -240,13 +280,14 @@ export function backlogOpsDispatch(
   if (!(BACKLOG_OPS_MODES as readonly string[]).includes(mode) || !SHA40.test(sha)) refuse("backlog_ops_inputs");
   const m = mode as BacklogOpsMode, tool = toolOf(m), execute = isExecute(m);
   if (execute && enabled !== true) refuse("backlog_ops_dormant");
-  const wantsBackfill = execute && tool !== "backfill", wantsExport = execute && tool === "drain";
+  // The marker binds its catch-up as BACKFILL on the dry run too (as a catch-up dry binds FULL).
+  const wantsBackfill = (execute && tool !== "backfill") || tool === "marker", wantsExport = execute && tool === "drain";
   if (execute ? !RUN_ID.test(dryRun) : dryRun !== "") refuse("backlog_ops_dry_run");
   if (wantsBackfill ? !RUN_ID.test(backfillRun) : backfillRun !== "") refuse("backlog_ops_backfill_run");
   if (wantsExport ? !RUN_ID.test(exportRun) : exportRun !== "") refuse("backlog_ops_export_run");
   // FULL: optional on drain-execute (absent = the drain's backfill is a full one, as before), required on a catch-up,
   // refused everywhere else.
-  if (isCatchup(m) ? !RUN_ID.test(fullBackfillRun) : fullBackfillRun !== "" && (m !== "drain-execute" || !RUN_ID.test(fullBackfillRun)))
+  if (isCatchup(m) || isMarker(m) ? !RUN_ID.test(fullBackfillRun) : fullBackfillRun !== "" && (m !== "drain-execute" || !RUN_ID.test(fullBackfillRun)))
     refuse("backlog_ops_full_backfill_run");
   let budget: number | null = null;
   if (maxObjects !== "") {
@@ -262,8 +303,17 @@ export function backlogOpsDispatch(
   const slotPaceMs = slotPaceRaw === "" || slotPaceRaw === "0" ? null : Number(slotPaceRaw);
   const runs = [dryRun, backfillRun, exportRun, fullBackfillRun].filter((r) => r !== "");
   if (new Set(runs).size !== runs.length) refuse("backlog_ops_bindings");
+  // marker-execute: the ATTEST clause's scope id, read from the confirmation (the gate has no scope secret); the whole
+  // confirmation is then compared exactly, and the credential step compares the id with the run's scope.
+  let attestScope: string | null = null;
+  if (m === "marker-execute") {
+    const at = / ATTEST (orgs_[0-9a-f]{32}) [^ ]+$/u.exec(confirmation);
+    if (!at) refuse("backlog_ops_confirmation");
+    attestScope = at[1]!;
+  }
   const d: BacklogOpsDispatch = { mode: m, sha, dryRun: execute ? dryRun : null, backfillRun: wantsBackfill ? backfillRun : null,
-    exportRun: wantsExport ? exportRun : null, fullBackfillRun: fullBackfillRun === "" ? null : fullBackfillRun, maxObjects: budget, slotsRead, slotPaceMs, confirmation };
+    exportRun: wantsExport ? exportRun : null, fullBackfillRun: fullBackfillRun === "" ? null : fullBackfillRun, maxObjects: budget, slotsRead, slotPaceMs,
+    attestScope, confirmation };
   if (execute ? confirmation !== backlogOpsConfirmation(d) : confirmation !== "") refuse("backlog_ops_confirmation");
   return d;
 }
@@ -296,8 +346,11 @@ export function backlogOpsLedgerTarget(env: Record<string, string | undefined>, 
   return { bucket, region };
 }
 
-/** The tools that write the upload ledger's own keys (ledger/**) and so take the ledger bucket: the backfill and the drain. */
-export const BACKLOG_OPS_LEDGER_TOOLS: readonly BacklogOpsTool[] = ["backfill", "drain"];
+/**
+ * The tools that take the ledger bucket: the backfill and the drain (they write ledger/**), and the marker (it reads
+ * the revision shards for its layout verify).
+ */
+export const BACKLOG_OPS_LEDGER_TOOLS: readonly BacklogOpsTool[] = ["backfill", "drain", "marker"];
 
 /**
  * The ledger variables every S3 tool child gets (the backfill, the export and the drain; never presence-dry, which
@@ -417,12 +470,12 @@ export const BACKLOG_OPS_PRESENCE_TIMEOUT = ["--statement-timeout-ms", "60000", 
 
 /**
  * The catch-up's t (BACKLOG_OPS_REVISIONS_SINCE_MS, the gate's step output, never a dispatch input): an epoch ms, in the
- * past. Required for a catch-up and for a drain-execute with FULL (whose BACKFILL may be one); empty for every other
+ * past. Required for a catch-up, a marker mode (its BACKFILL is one) and a drain-execute with FULL (whose BACKFILL may be one); empty for every other
  * mode. Null when not needed.
  */
 export function backlogOpsRevisionsSince(env: Record<string, string | undefined>, d: Pick<BacklogOpsDispatch, "mode" | "fullBackfillRun">, now = Date.now()): number | null {
   const raw = env.BACKLOG_OPS_REVISIONS_SINCE_MS ?? "";
-  const wanted = isCatchup(d.mode) || (d.mode === "drain-execute" && d.fullBackfillRun !== null);
+  const wanted = isCatchup(d.mode) || isMarker(d.mode) || (d.mode === "drain-execute" && d.fullBackfillRun !== null);
   if (!wanted) {
     if (raw !== "") refuse("backlog_ops_revisions_since");
     return null;
@@ -431,9 +484,59 @@ export function backlogOpsRevisionsSince(env: Record<string, string | undefined>
   return Number(raw);
 }
 
+/**
+ * The marker's catch-up created_at (BACKLOG_OPS_CATCHUP_CREATED_MS, the gate's step output from the GitHub API, never a
+ * dispatch input): an epoch ms in the past, after t. Required for the marker modes, empty for every other mode.
+ */
+export function backlogOpsCatchupCreated(env: Record<string, string | undefined>, d: Pick<BacklogOpsDispatch, "mode">, revisionsSinceMs: number | null,
+  now = Date.now()): number | null {
+  const raw = env.BACKLOG_OPS_CATCHUP_CREATED_MS ?? "";
+  if (!isMarker(d.mode)) {
+    if (raw !== "") refuse("backlog_ops_catchup_created");
+    return null;
+  }
+  if (!/^[1-9][0-9]{0,15}$/u.test(raw) || !Number.isSafeInteger(Number(raw)) || Number(raw) >= now || revisionsSinceMs === null || Number(raw) <= revisionsSinceMs)
+    refuse("backlog_ops_catchup_created");
+  return Number(raw);
+}
+
+/**
+ * The serving re-arm sweeper the marker proves live (rearm-sweeper-receipt.ts RearmPassExpectation), from the execute
+ * and dry environments' protected configuration, never from the store: the variables BACKLOG_OPS_REARM_NAMESPACE and
+ * BACKLOG_OPS_REARM_CRONJOB (DNS names), BACKLOG_OPS_REARM_IMAGE_DIGESTS (comma-separated `sha256:<64 hex>`, at least
+ * one), BACKLOG_OPS_REARM_MAX_AGE_SECONDS (digits, 60 to 86400), and the secret BACKLOG_OPS_REARM_ORGS, the sweeper's
+ * effective INGEST_REARM_ORGS: `all` for every org, else lowercase org UUIDs (a secret, like BACKLOG_OPS_ORGS). Its
+ * buckets are the run's: BACKLOG_OPS_BUCKET and, when set, BACKLOG_OPS_LEDGER_BUCKET. Marker modes require all of it
+ * (backlog_ops_rearm_expectation); every other mode refuses any of it set (backlog_ops_rearm_unexpected).
+ */
+export interface BacklogOpsRearm { orgs: string[] | null; namespace: string; cronJobName: string; imageDigests: string[]; maxAgeMs: number }
+const REARM_VARS = ["BACKLOG_OPS_REARM_NAMESPACE", "BACKLOG_OPS_REARM_CRONJOB", "BACKLOG_OPS_REARM_IMAGE_DIGESTS", "BACKLOG_OPS_REARM_MAX_AGE_SECONDS", "BACKLOG_OPS_REARM_ORGS"] as const;
+const DNS = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/u;
+export function backlogOpsRearm(env: Record<string, string | undefined>, d: Pick<BacklogOpsDispatch, "mode">): BacklogOpsRearm | null {
+  const v = Object.fromEntries(REARM_VARS.map((k) => [k, (env[k] ?? "").trim()])) as Record<(typeof REARM_VARS)[number], string>;
+  if (!isMarker(d.mode)) {
+    if (REARM_VARS.some((k) => v[k] !== "")) refuse("backlog_ops_rearm_unexpected");
+    return null;
+  }
+  const digests = v.BACKLOG_OPS_REARM_IMAGE_DIGESTS.split(",");
+  const age = v.BACKLOG_OPS_REARM_MAX_AGE_SECONDS;
+  let orgs: string[] | null = null;
+  if (v.BACKLOG_OPS_REARM_ORGS !== "all") {
+    const parts = v.BACKLOG_OPS_REARM_ORGS.split(",");
+    if (v.BACKLOG_OPS_REARM_ORGS === "" || parts.length > BACKLOG_OPS_MAX_ORGS || !parts.every((o) => ORG_UUID.test(o)) || new Set(parts).size !== parts.length)
+      refuse("backlog_ops_rearm_expectation");
+    orgs = [...parts].sort();
+  }
+  if (!DNS.test(v.BACKLOG_OPS_REARM_NAMESPACE) || !DNS.test(v.BACKLOG_OPS_REARM_CRONJOB) || digests.length > 16 ||
+      !digests.every((x) => /^sha256:[0-9a-f]{64}$/u.test(x)) || new Set(digests).size !== digests.length ||
+      !/^[1-9][0-9]{1,4}$/u.test(age) || Number(age) < 60 || Number(age) > 86_400)
+    refuse("backlog_ops_rearm_expectation");
+  return { orgs, namespace: v.BACKLOG_OPS_REARM_NAMESPACE, cronJobName: v.BACKLOG_OPS_REARM_CRONJOB, imageDigests: digests, maxAgeMs: Number(age) * 1000 };
+}
+
 /** Fixed argv for the tool: the scope's validated orgs only, never a checkpoint, a start key or an unvalidated value. */
 export function backlogOpsToolArgs(d: BacklogOpsDispatch, t: BacklogOpsTarget, scope: BacklogOpsScope = { orgs: null, id: BACKLOG_OPS_SCOPE_ALL },
-  revisionsSinceMs: number | null = null, noHeadParity: BacklogOpsNoHeadParity | null = null): { script: string; args: string[]; needsDb: boolean } {
+  revisionsSinceMs: number | null = null, noHeadParity: BacklogOpsNoHeadParity | null = null, catchupCreatedMs: number | null = null): { script: string; args: string[]; needsDb: boolean } {
   const tool = toolOf(d.mode), execute = isExecute(d.mode);
   // Path B reaches the export only (its orgs on stdin, backlogOpsChildSpawn; its age here).
   if (noHeadParity !== null && tool !== "export") refuse("backlog_ops_no_head_parity_unexpected");
@@ -445,6 +548,17 @@ export function backlogOpsToolArgs(d: BacklogOpsDispatch, t: BacklogOpsTarget, s
     if (execute) refuse("backlog_ops_presence_dry_only");
     return { script: "scripts/session-presence.ts", args: ["--dry-run", ...BACKLOG_OPS_PRESENCE_TIMEOUT, ...(scope.orgs ?? []).flatMap((o) => ["--org", o])], needsDb: true };
   }
+  if (tool === "marker") {
+    // Scoped only: a marker is written per named org, never for every org at once.
+    if (scope.orgs === null || scope.orgs.length === 0) refuse("backlog_ops_marker_scope");
+    // Exactly one org: the population cross-check binds the receipts' scope-wide counts to one org's records.
+    if (scope.orgs.length !== 1) refuse("backlog_ops_marker_scope_multi");
+    if (catchupCreatedMs === null || !Number.isSafeInteger(catchupCreatedMs) || catchupCreatedMs < 1) refuse("backlog_ops_catchup_created");
+    return { script: "scripts/fence-authority-marker.ts", args: [execute ? "--execute" : "--dry-run", "--bucket", t.bucket, "--region", t.region,
+      ...(execute ? ["--kms-key-arn", t.kmsKeyArn, "--attest", MARKER_ATTEST_CLAUSE] : []), "--catchup-created-ms", String(catchupCreatedMs),
+      ...scope.orgs.flatMap((o) => ["--org", o])], needsDb: true };
+  }
+  if (catchupCreatedMs !== null) refuse("backlog_ops_catchup_created");
   const script = { backfill: "scripts/upload-fence-backfill.ts", export: "scripts/accepted-stage-export.ts", drain: "scripts/buffered-drain.ts" }[tool];
   const args = [execute ? "--execute" : "--dry-run", "--bucket", t.bucket, "--region", t.region,
     ...(execute ? ["--kms-key-arn", t.kmsKeyArn] : []),
@@ -519,6 +633,8 @@ export interface BacklogOpsReceipt {
   ledger: string;
   /** Path B's id (backlogOpsNoHeadParity): present only when its allow-list is set; never an org id. */
   no_head_parity?: string;
+  /** Marker modes only: the catch-up and FULL runs this run bound (a marker-execute must bind exactly its dry's pair). */
+  bound_runs?: { backfill: string; full: string };
   exitCode: number;
   summary: unknown;
 }
@@ -539,7 +655,9 @@ export function backlogOpsReceipt(d: BacklogOpsDispatch, run: string, exitCode: 
   }
   // Unset: no field at all, so the receipt is byte-identical to one from before Path B.
   return { contract: BACKLOG_OPS_RECEIPT_CONTRACT, mode: d.mode, sha: d.sha, run, scope, ledger,
-    ...(noHeadParity !== BACKLOG_OPS_NO_HEAD_PARITY_NONE ? { no_head_parity: noHeadParity } : {}), exitCode, summary };
+    ...(noHeadParity !== BACKLOG_OPS_NO_HEAD_PARITY_NONE ? { no_head_parity: noHeadParity } : {}),
+    // The marker's bound pair (run ids, digits only), so its execute can require the same pair.
+    ...(isMarker(d.mode) && d.backfillRun && d.fullBackfillRun ? { bound_runs: { backfill: d.backfillRun, full: d.fullBackfillRun } } : {}), exitCode, summary };
 }
 
 const obj = (v: unknown): Record<string, any> | null => (v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, any> : null);
@@ -553,7 +671,7 @@ const obj = (v: unknown): Record<string, any> | null => (v && typeof v === "obje
  */
 export type BacklogOpsBindingKind = "dry" | "backfill" | "full" | "export";
 export function checkBoundReceipt(raw: string, expect: { mode: BacklogOpsMode; sha: string; run: string; scope?: string; kind?: BacklogOpsBindingKind; exact?: boolean; ledger?: string;
-  noHeadParity?: string }): void {
+  noHeadParity?: string; boundRuns?: { backfill: string; full: string } }): void {
   // A presence receipt never feeds an execute (presence binds nothing and nothing binds it).
   if (toolOf(expect.mode) === "presence") refuse("backlog_ops_bound_presence_receipt");
   let r: Record<string, any> | null;
@@ -612,6 +730,18 @@ export function checkBoundReceipt(raw: string, expect: { mode: BacklogOpsMode; s
   if (tool === "drain") {
     if (typeof s.listed !== "number") refuse("backlog_ops_bound_drain_receipt");
   }
+  if (tool === "marker") {
+    // A marker-execute binds exactly the catch-up and FULL its dry bound (never a fresh, valid, different pair).
+    if (expect.boundRuns !== undefined) {
+      const b = obj(r.bound_runs);
+      if (!b || Object.keys(b).length !== 2 || b.backfill !== expect.boundRuns.backfill || b.full !== expect.boundRuns.full)
+        refuse("backlog_ops_marker_dry_bindings");
+    }
+    // Only a marker-execute binds one (its DRY): every org ready or already present, none refused, the stop absent.
+    if (!Number.isSafeInteger(s.orgs) || s.orgs < 1 || s.orgs_refused !== 0 || s.stop !== "absent" || s.orgs_written !== 0 ||
+        s.orgs_ready + s.orgs_present !== s.orgs)
+      refuse("backlog_ops_marker_not_ready");
+  }
 }
 
 /**
@@ -628,9 +758,12 @@ export function backlogOpsBindings(d: BacklogOpsDispatch): BacklogOpsBinding[] {
     return out;
   }
   // Re-checked (backlogOpsDispatch already refuses it), so a hand-built dispatch cannot bind FULL anywhere else.
-  if (isCatchup(d.mode) ? !d.fullBackfillRun : d.fullBackfillRun && (d.mode !== "drain-execute" || !d.backfillRun)) refuse("backlog_ops_full_backfill_run");
+  if (isCatchup(d.mode) ? !d.fullBackfillRun : isMarker(d.mode) ? !d.fullBackfillRun || !d.backfillRun
+    : d.fullBackfillRun && (d.mode !== "drain-execute" || !d.backfillRun)) refuse("backlog_ops_full_backfill_run");
   if (d.dryRun) out.push({ run: d.dryRun, mode: dryModeOf(d.mode), kind: "dry" });
-  if (d.backfillRun) out.push(d.fullBackfillRun
+  // The marker's BACKFILL is a catch-up, and only a catch-up.
+  if (d.backfillRun && isMarker(d.mode)) out.push({ run: d.backfillRun, mode: "backfill-catchup-execute", kind: "backfill" });
+  else if (d.backfillRun) out.push(d.fullBackfillRun
     ? { run: d.backfillRun, mode: "backfill-refresh-execute", altMode: "backfill-catchup-execute", kind: "backfill" }
     : { run: d.backfillRun, mode: "backfill-execute", kind: "backfill" });
   if (d.fullBackfillRun) out.push({ run: d.fullBackfillRun, mode: "backfill-execute", kind: "full" });
