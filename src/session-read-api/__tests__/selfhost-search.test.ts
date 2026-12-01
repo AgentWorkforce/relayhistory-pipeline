@@ -68,6 +68,17 @@ async function start(env: NodeJS.ProcessEnv) {
 }
 
 describe("SEARCH_INDEX_BACKEND=postgres (the service default)", () => {
+  test("the explicit skip-bounded service assembly alone adds the bounded policy", async () => {
+    for (const mode of [undefined, "refuse", "skip", "skip-bounded"]) {
+      const env = { ...ENV, ...(mode ? { READ_API_SEARCH_PARTIAL_SESSIONS: mode } : {}) };
+      const built = await readApiDepsFromSecret(ENV.RELAYHISTORY_READ_API_SECRET, env, selfhostSearchComposition(env), { entry: "service" });
+      try {
+        expect(built.deps.searchSkipsPartialSessions).toBe(mode?.startsWith("skip") ? true : undefined);
+        expect(built.deps.searchPartialSessionsBounded).toBe(mode === "skip-bounded" ? true : undefined);
+      } finally { await built.close(); }
+    }
+  });
+
   test("starts from a Postgres-only secret: no ClickHouse block, no Lambda env, any known PIPELINE_RUNTIME", async () => {
     for (const extra of [{}, { SEARCH_INDEX_BACKEND: "postgres" }, { PIPELINE_RUNTIME: "workers" }, { SEARCH_INDEX_BACKEND: "" }]) {
       configs = [];
