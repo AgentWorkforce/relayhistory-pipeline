@@ -211,6 +211,25 @@ exec /absolute/bun /absolute/source/scripts/azure-sas-native-issuer.ts \
 
 The policy is public configuration, not a token or identity grant:
 
+Install the issuer wrapper, program and policy under a protected path owned by
+root or the dedicated issuer UID. The policy must be a regular file owned by
+root or the effective issuer UID, without group/world write permissions (use
+`0600`; `0644` is also allowed because it contains public identity metadata).
+Give the wrapper a fixed **canonical absolute** policy pathname: resolve OS
+aliases such as macOS `/etc` before configuring it. Symlinked policy paths are
+refused. Each ancestor must be owned by root or the issuer UID and prevent
+untrusted replacement; a trusted-owner sticky ancestor is allowed only when its
+next entry also has a trusted owner. Prefer a dedicated `0700` directory.
+The loader checks the opened descriptor's owner, mode, type and bounded size
+before reading; nonblocking open makes FIFO/device mistakes fail closed.
+
+Do not grant another principal write, rename, ACL modification or equivalent
+access to the wrapper, executable, policy or path ancestry. Unix owner/mode
+checks do not attest platform ACLs or defend against the issuer UID/root itself;
+the installation owner must preserve that boundary. A wrapper in a shared
+writable workspace is not a supported fixed-policy installation. Changing a
+policy is a trusted operator action, not a request-supplied override.
+
 ```text
 {schema:"azure-native-sas-issuer-policy/v1",
  tenantId:<customer tenant UUID>,principalId:<dedicated issuer principal UUID>,
