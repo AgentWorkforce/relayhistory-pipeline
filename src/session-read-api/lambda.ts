@@ -125,6 +125,7 @@ import { postgresCoordinationBackend } from "./postgres/coordination-query.ts";
 import { pendingV2Cache, poolTenantWriter, sqlCoordinationAdvisories } from "./coordination-advisories.ts";
 import { ANALYTICS_OFF, ANALYTICS_SINK_VAR, analyticsConfig, analyticsCounterFields, createAnalyticsSink } from "../shared/analytics-config.ts";
 import { serviceCanonicalDeps } from "./service-canonical.ts";
+import { burnPricingFromEnv } from "./burn-pricing-node.ts";
 import { digestEnabled, digestNarrativeModel, selfhostNarrativeFromEnv } from "./digest-narrative-selfhost.ts";
 import {
   ACCESS_TTL_SECONDS_DEFAULT,
@@ -745,6 +746,8 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
   // metadata and catalog. The hosted Lambda never builds it (those routes keep
   // their 501 `*_not_configured` there).
   const canonical = entry === "service" ? await serviceCanonicalDeps(env, poolTenantRunner(pool as never)) : undefined;
+  const burn = entry === "service" ? await burnPricingFromEnv(env) : undefined;
+  if (burn && !canonical) throw new Error("Burn pricing requires the canonical self-host source");
   const liveness = sqlLiveness(poolTenantRunner(pool as never));
   const operatorErased = entry === "service" && eraseRuntimeFlag(env, ERASE_FENCE_FLAG)
     ? sqlOperatorErased(poolTenantRunner(pool as never)) : undefined;
@@ -794,6 +797,7 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
     briefTitleWorkspaces: parseDirectoryWorkspaces(env.READ_API_BRIEF_TITLES_WORKSPACES),
     completeSinceMs,
     ...(canonical ? { timing: canonical.timing, turns: canonical.turns, canonicalEvents: canonical.events } : {}),
+    ...(burn && canonical ? { burnPricing: { ...canonical.pricing, ...burn } } : {}),
     ...eventMessageIdDeps(env, canonical?.turns),
     ...(sessionQuery ? { sessionQuery: true } : {}),
     ...(searchSkipPartial ? { searchSkipsPartialSessions: true } : {}),

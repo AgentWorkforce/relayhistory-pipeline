@@ -92,6 +92,7 @@ import { sqlCanonicalPointers, type CanonicalRows } from "./session-timing-sourc
 import { sqlSessionHarnesses } from "./session-turns-source.ts";
 import type { TimingDeps, TurnsDeps } from "./app.ts";
 import type { CatalogDeps } from "./selfhost.ts";
+import type { PricingCanonicalDeps } from "./burn-pricing.ts";
 import { log } from "../shared/log.ts";
 
 export interface ServiceCanonicalDeps {
@@ -99,6 +100,7 @@ export interface ServiceCanonicalDeps {
   transcriptSource(identity: CanonicalIdentity, signal: AbortSignal): Promise<CanonicalTranscript | undefined>;
   events: import("./canonical-events.ts").CanonicalEventsDeps;
   timing: TimingDeps;
+  pricing: PricingCanonicalDeps;
   turns: TurnsDeps;
   catalog: CatalogDeps;
 }
@@ -237,6 +239,7 @@ export async function serviceCanonicalDeps(
     transcriptSource: (identity, signal) => canonicalTranscriptSnapshot(deps(signal), identity, signal),
     events: { source, ...deadline },
     timing: { state: pointers.state, source, assumeNoTurns: env.READ_API_TIMING_ASSUME_NO_TURNS?.trim() === "true", ...deadline },
+    pricing: { state: pointers.state, source, assumeNoLegacy: env.READ_API_TURNS_ASSUME_NO_LEGACY === "true", ...deadline },
     turns: { harnesses: sqlSessionHarnesses(run), source, assumeNoLegacy: env.READ_API_TURNS_ASSUME_NO_LEGACY === "true", ...deadline },
     catalog: { state: pointers.state, source, ...deadline },
   };

@@ -431,6 +431,31 @@ function normalizedUsage(source: string, blob: string | null): Usage | null {
   };
 }
 
+/** Strict per-request pricing admission, sharing the delivery counter semantics.
+ * Missing charge-bearing counters are not measurements of zero. Unsplit cache
+ * writes cannot be assigned a TTL/rate. Other harnesses remain unsupported here.
+ */
+export function pricingUsage(source: string, blob: string): Usage | null {
+  if (source !== "claude" && source !== "codex") return null;
+  try {
+    const token = parseLossless(blob);
+    if (!isObject(token)) return null;
+    const required = source === "claude"
+      ? ["input_tokens", "output_tokens", "cache_read_input_tokens"]
+      : ["input_tokens", "output_tokens", "cached_input_tokens", "reasoning_output_tokens", "cache_write_input_tokens"];
+    if (required.some((key) => usageCounter(token[key]) === null)) return null;
+    const usage = normalizedUsage(source, blob);
+    if (!usage || usage.reasoning > usage.output) return null;
+    if (usage.cacheCreate > 0n && (source !== "claude" || usage.cacheCreate5m === null || usage.cacheCreate1h === null)) return null;
+    if (source === "claude") {
+      const write = usageCounter(token.cache_creation_input_tokens);
+      if (write === null && (usage.cacheCreate5m === null || usage.cacheCreate1h === null)) return null;
+      if ((usage.cacheCreate5m ?? 0n) + (usage.cacheCreate1h ?? 0n) !== usage.cacheCreate) return null;
+    }
+    return usage;
+  } catch { return null; }
+}
+
 /** The machine a delivery origin's events live on. */
 export function deliveryMachine(workspaceId: string, originId: string): string {
   const key = `[${JSON.stringify(workspaceId)}, ${JSON.stringify(originId)}]`;

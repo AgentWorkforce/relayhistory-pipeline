@@ -42,13 +42,14 @@ describe("serviceCanonicalDeps applies the deadline to every canonical dep", () 
 
   test.each([[undefined], [""]])("READ_API_CANONICAL_DEADLINE_MS=%p: no dep carries deadlineMs (byte-identical)", async (raw) => {
     const deps = (await serviceCanonicalDeps(raw === undefined ? env : { ...env, READ_API_CANONICAL_DEADLINE_MS: raw }, run))!;
-    for (const dep of [deps.timing, deps.turns, deps.catalog, deps.events]) expect("deadlineMs" in dep).toBe(false);
+    for (const dep of [deps.timing, deps.pricing, deps.turns, deps.catalog, deps.events]) expect("deadlineMs" in dep).toBe(false);
     expect("deadlineMs" in eventMessageIdDeps({ READ_API_EVENT_MESSAGE_IDS: "true" }, deps.turns).eventMessageIds!).toBe(false);
   });
 
   test("30000 reaches timing, turns, catalog, events and (through turns) message-id reads", async () => {
     const deps = (await serviceCanonicalDeps({ ...env, READ_API_CANONICAL_DEADLINE_MS: "30000" }, run))!;
     expect(deps.timing.deadlineMs).toBe(30000);
+    expect(deps.pricing.deadlineMs).toBe(30000);
     expect(deps.turns.deadlineMs).toBe(30000);
     expect(deps.catalog.deadlineMs).toBe(30000);
     expect(deps.events.deadlineMs).toBe(30000);

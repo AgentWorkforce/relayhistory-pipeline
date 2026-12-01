@@ -86,6 +86,7 @@ import { SummaryFallbackError, sessionSummaryBody, type SummaryFallback } from "
  * Org and workspace come only from the verified claims.
  */
 import { Hono, type Context } from "hono";
+import { BurnPricingError, priceCanonicalSession, type BurnPricingDeps } from "./burn-pricing.ts";
 import { captureSafely, type AnalyticsPort } from "../shared/analytics.ts";
 import { bodyLimit } from "hono/body-limit";
 import { ClickHouseError, type ClickHouseClient } from "../session-pipeline/vendor/search-index/clickhouse.ts";
@@ -306,6 +307,8 @@ export interface ReadApiDeps {
   briefTitleWorkspaces?: ReadonlySet<string> | "*";
   /** Session timing from canonical S3 (session-timing-source.ts); absent = 501 `timing_not_configured`. */
   timing?: TimingDeps;
+  /** Default-off native request estimates, self-host Node only. */
+  burnPricing?: BurnPricingDeps;
   /** Relay session turns and metadata from canonical S3 (session-turns-source.ts); absent = 501 `turns_not_configured`. */
   turns?: TurnsDeps;
   /** Session analysis (lane F1, migration 20261105046000); absent = 501 `analysis_not_configured`. */
@@ -1342,7 +1345,7 @@ export function createReadApi(deps: ReadApiDeps) {
   }
 
   /** The P3 canary allowlist (READ_API_DIRECTORY_WORKSPACES), shared by the directory and timing routes. */
-  function requireCanary(identity: VerifiedIdentity, route: "directory" | "timing" | "turns" | "analysis" | "output" | "digest" | "coordination" | "catalog" | "login" | "summary" | "relayfacts"): void {
+  function requireCanary(identity: VerifiedIdentity, route: "directory" | "timing" | "pricing" | "turns" | "analysis" | "output" | "digest" | "coordination" | "catalog" | "login" | "summary" | "relayfacts"): void {
     const allowed = deps.directoryWorkspaces;
     if (!allowed || (allowed !== "*" && !allowed.has(identity.workspaceId))) throw unsupported(`${route}_workspace_not_enabled`);
   }
@@ -1778,6 +1781,62 @@ export function createReadApi(deps: ReadApiDeps) {
       return c.json({ lastTsAfter: after.toISOString(), lastTsBefore: before.toISOString(), users: page.users, truncated: page.truncated });
     } catch (error) {
       return directoryFail(c, error);
+    }
+  });
+
+  /**
+   * Opt-in native per-request estimates, never provider-reported or billed cost.
+   * docs/burn-pricing-observer.md describes coverage and artifact prerequisites.
+   */
+  app.get("/v1/sessions/:sessionId/pricing", async (c) => {
+    try {
+      const identity = c.get("identity");
+      attestWorkspace(c, identity);
+      requireCanary(identity, "pricing");
+      const sources = c.req.queries("source") ?? [], source = sources[0];
+      if (sources.length !== 1 || !source || !HARNESS_NAME.test(source)) throw bad("source must be supplied exactly once and be a harness name");
+      const pricing = deps.burnPricing;
+      if (!pricing) throw unsupported("pricing_not_configured");
+      const sessionId = c.req.param("sessionId");
+      if (!sessionId || sessionId.length > MAX_ID_CHARS) throw bad("sessionId is invalid");
+      const scope = { orgId: identity.orgId, workspaceId: identity.workspaceId, source, sessionId };
+      const controller = new AbortController();
+      const deadlineMs = pricing.deadlineMs ?? 3000;
+      const expires = performance.now() + deadlineMs;
+      const assertDeadline = () => {
+        if (controller.signal.aborted || performance.now() >= expires) throw new BurnPricingError("deadline");
+      };
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const read = async () => {
+        const check = async () => {
+          assertDeadline();
+          const state = await pricing.state(scope);
+          if (state.pointers === 0) throw new BurnPricingError("no_pointers");
+          if (state.live === 0 || (await deps.liveness.erased(scope.orgId, scope.workspaceId, [{ source, sessionId }])).size > 0) throw new BurnPricingError("erased");
+          if ((await partialSessions(pageDeps(), scope.orgId, sessionId, scope.workspaceId)).length > 0) throw new BurnPricingError("session_partial");
+          assertDeadline();
+        };
+        await check();
+        const snapshot = await pricing.source(scope, controller.signal);
+        if (!snapshot.exists || !/^[a-f0-9]{64}$/.test(snapshot.generation)) throw new BurnPricingError("generation");
+        const payload = await priceCanonicalSession(scope, snapshot, pricing, controller.signal);
+        await check();
+        const after = await pricing.source(scope, controller.signal);
+        if (!after.exists || after.generation !== snapshot.generation) throw new BurnPricingError("generation_changed");
+        await check();
+        assertDeadline();
+        return { ...payload, sourceGeneration: snapshot.generation };
+      };
+      try {
+        const payload = await Promise.race([read(), new Promise<never>((_, reject) => {
+          timer = setTimeout(() => { reject(new BurnPricingError("deadline")); controller.abort(); }, deadlineMs);
+        })]);
+        return c.json({ ...payload, correlationId: c.get("correlationId") });
+      } finally { clearTimeout(timer); controller.abort(); }
+    } catch (error) {
+      if (error instanceof BurnPricingError) return fail(c, unsupported(`pricing_${error.reason}`));
+      if (error instanceof CanonicalReadError) return fail(c, unsupported(`pricing_canonical_${error.reason}`, error.details));
+      return fail(c, error);
     }
   });
 
