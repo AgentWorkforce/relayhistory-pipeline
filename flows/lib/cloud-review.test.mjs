@@ -5,15 +5,17 @@
 // for an author's depth.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, constants, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { packWorkingTree } from "@relayflows/sdk";
 import { getFlowDefinition } from "@relayflows/surface/runtime";
 import cloudReview, {
   gateCommand,
+  gateCommandFor,
   MODULE_GATE,
   CAP_SLACK_MINUTES,
   DEPTH_PLANS,
@@ -50,7 +52,8 @@ function fakeCtx(answers, { failAgents = [] } = {}) {
     events.push(`agent ${name}`);
     agents.push({ name, options });
     return {
-      gate: async () => {
+      gate: async (g) => {
+        events.push(`gate ${g?.command}`);
         if (failAgents.some((p) => p.test(name))) throw new Error(`${name} gate failed`);
         return {};
       },
@@ -168,7 +171,8 @@ test("lead codex: every lens and verifier on codex with no model; a claude extra
 
 test("a verifier that leaves no valid report fails its flow in summary.json; the run still succeeds and names it", async () => {
   const { f, events, done } = fakeCtx(
-    sandbox([[/node "\$g" 'cloud-review\/adversarial-review\/(report|failure-modes)/, { exitCode: 1, ok: false, stdout: "", stderr: "not readable JSON", output: "" }]]),
+    // The findings gate (gateCommand: sh -c '<script>' sh '<gate>' '<findings>' '<files>') on the verifier's files.
+    sandbox([[/^sh -c '.*' sh '[^']*' 'cloud-review\/adversarial-review\/(report|failure-modes)/, { exitCode: 1, ok: false, stdout: "", stderr: "not readable JSON", output: "" }]]),
     { failAgents: [/verifier$/, /-failure-modes$/] },
   );
   await body(f, { depth: "small", flows: ["adversarial-review"], model: "claude-sonnet-5-5", dir: "cloud-review" });
@@ -385,12 +389,139 @@ test("the flow's static wallclock is the deep cap; review.sh holds each depth to
   assert.equal(Math.max(...Object.values(DEPTH_PLANS).map((p) => p.cap)), DEPTH_PLANS.deep.cap);
 });
 
-test("the Cloud round's findings gate runs from beside the flow module; the tree's copy only when the module has no lib/", () => {
+// ---- the findings gate under the pinned SDK's own preflight (cloud#T215) ----
+
+/**
+ * @relayflows/sdk 2.0.59's exported `preflight`, imported from this package's node_modules (never mirrored): it
+ * compiles the spec and, for every step's subprocess_gate, probes `firstCommandWord(gate.command)` (probeNamedGate,
+ * firstCommandWordDetailed: assignment-only segments skipped, split on ; && || |). The executable probe itself
+ * (`probes.command`) is the runner's and is not in the SDK's JS, so the test supplies one by its documented rule: the
+ * word resolves as an executable file on PATH (or at a path). Every word the SDK asks about is recorded.
+ */
+const SDK = new URL("../node_modules/@relayflows/sdk/", import.meta.url);
+const sdkPreflight = async (command) => {
+  assert.equal(JSON.parse(readFileSync(new URL("package.json", SDK), "utf8")).version, "2.0.59", "the preflight under test is the pinned SDK's");
+  const { preflight } = await import(new URL("dist/index.js", SDK).href);
+  const asked = [];
+  const executable = (word) => {
+    asked.push(word);
+    const can = (p) => { try { return statSync(p).isFile() && (accessSync(p, constants.X_OK), true); } catch { return false; } };
+    return word.includes("/") ? can(word) : (process.env.PATH ?? "").split(":").some((d) => d !== "" && can(join(d, word)));
+  };
+  const spec = { version: "0.1.0", name: "gate-probe", steps: [{ id: "s", type: "deterministic", command: "true", verification: { type: "subprocess_gate", command } }] };
+  const r = await preflight(spec, { probes: { command: executable } });
+  return { ok: r.ok, asked, refusals: r.diagnostics.filter((d) => d.severity === "refusal").map((d) => d.kind) };
+};
+/** The form before this fix, for the before/after comparison only. */
+const OLD_GATE = (gate, path, files) => {
+  const w = (v) => `'${v.replaceAll("'", "'\\''")}'`;
+  return `g=${w(gate)}; { [ -n "$g" ] && [ -f "$g" ]; } || g=flows/lib/check-findings.mjs; node "$g" ${w(path)} ${w(files)}`;
+};
+/** Arguments with spaces, both quotes, $, ;, &&, a backslash and a newline: each must arrive as exactly one argument. */
+const HOSTILE = ["a dir/with spaces/find'ings.json", 'q"uo$HOME;te && x\\y\nz.txt'];
+
+/** The flow's own invocations: the agent step's subprocess_gate and the fallback check of a red agent step. */
+async function flowGateInvocations() {
+  const { f, events } = fakeCtx(sandbox(), { failAgents: [/-security$/] });
+  await body(f, { depth: "small", flows: ["adversarial-review"], dir: "cloud-review" });
+  const gates = events.filter((e) => e.startsWith("gate ")).map((e) => e.slice(5));
+  const fallbacks = events.filter((e) => e.startsWith("run sh -c 'g=$1;")).map((e) => e.slice(4));
+  return { gates, fallbacks };
+}
+
+test("the findings gate passes the pinned SDK's own preflight, as the agent gate and as the fallback check (the old form was refused)", async () => {
+  const { gates, fallbacks } = await flowGateInvocations();
+  assert.ok(gates.length > 0 && fallbacks.length > 0, "the flow emitted both invocations");
+  // Both callers send exactly gateCommand(findings, files): the same string as the agent's gate and as the recheck.
+  for (const cmd of [...gates, ...fallbacks]) {
+    const m = cmd.match(/^sh -c '[^']*' sh '([^']*)' '([^']*)' '([^']*)'$/);
+    assert.ok(m, cmd);
+    assert.equal(m[1], MODULE_GATE);
+    assert.equal(cmd, gateCommand(m[2], m[3]));
+  }
+  assert.ok(fallbacks.every((cmd) => gates.includes(cmd)), "the fallback recheck is the very gate the agent step ran");
+  for (const cmd of [...new Set([...gates, ...fallbacks]), gateCommandFor(MODULE_GATE, ...HOSTILE), gateCommandFor("", ...HOSTILE)]) {
+    const r = await sdkPreflight(cmd);
+    assert.deepEqual(r.refusals, [], cmd);
+    assert.equal(r.ok, true);
+    assert.ok(r.asked.includes("sh") && !r.asked.includes("{"), JSON.stringify(r.asked));
+  }
+  // Before: the SDK skipped the assignment-only `g=...` segment, asked about the reserved word `{`, and refused.
+  const before = await sdkPreflight(OLD_GATE(MODULE_GATE, "cloud-review/x/findings.json", "cloud-review/input/files.txt"));
+  assert.equal(before.ok, false);
+  assert.deepEqual(before.refusals, ["gate_command_missing"]);
+  assert.ok(before.asked.includes("{"));
+});
+
+/** Run a gate string exactly as a subprocess gate does: one `/bin/sh -c`, from `cwd`. */
+const ROOT = fileURLToPath(new URL("../../", import.meta.url));
+const runGate = (cmd, cwd = ROOT) => spawnSync("/bin/sh", ["-c", cmd], { cwd, encoding: "utf8" });
+const VALID = { reviewer: "x", findings: [{ severity: "major", file: "flows/ci.flow.ts", line: 1, title: "t", failure_scenario: "s" }] };
+const CASES = [["valid", VALID, 0], ["valid, empty", { reviewer: "x", findings: [] }, 0], ["malformed text", "I looked and it seems fine", 1],
+  ["malformed shape", { findings: "x" }, 1], ["missing", undefined, 1]];
+const fixture = (report, names = HOSTILE) => {
+  const dir = mkdtempSync(join(tmpdir(), "cloud-gate-"));
+  const path = join(dir, names[0]), files = join(dir, names[1]);
+  mkdirSync(dirname(path), { recursive: true });
+  mkdirSync(dirname(files), { recursive: true });
+  if (report !== undefined) writeFileSync(path, typeof report === "string" ? report : JSON.stringify(report));
+  writeFileSync(files, "flows/ci.flow.ts\nAGENTS.md\n");
+  return { dir, path, files };
+};
+
+test("the flow's own gate strings, executed: valid passes, malformed and missing fail, as the agent gate and the fallback", async () => {
+  const { gates, fallbacks } = await flowGateInvocations();
+  for (const cmd of new Set([...gates, ...fallbacks])) {
+    const [, rel, relFiles] = cmd.match(/' '([^']*)' '([^']*)'$/);
+    for (const [label, report, want] of CASES) {
+      // The strings name cloud-review/... relative paths: run them where those exist.
+      const dir = mkdtempSync(join(tmpdir(), "cloud-gate-flow-"));
+      try {
+        mkdirSync(join(dir, dirname(rel)), { recursive: true });
+        mkdirSync(join(dir, dirname(relFiles)), { recursive: true });
+        if (report !== undefined) writeFileSync(join(dir, rel), typeof report === "string" ? report : JSON.stringify(report));
+        writeFileSync(join(dir, relFiles), "flows/ci.flow.ts\nAGENTS.md\n");
+        const r = runGate(cmd, dir);
+        assert.equal(r.status === 0 ? 0 : 1, want, `${label}: ${cmd}: ${r.stderr}`);
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    }
+  }
+});
+
+test("the findings gate judges exactly as before: the trusted checker beside the module, else the tree's copy; hostile paths; a failing checker's code propagates", () => {
   assert.equal(MODULE_GATE, new URL("./check-findings.mjs", import.meta.url).pathname);
-  const cmd = gateCommand("cloud-review/x/findings.json", "cloud-review/input/files.txt");
-  assert.ok(cmd.startsWith(`g='${MODULE_GATE}';`), cmd);
-  const which = (gate) =>
-    spawnSync("/bin/sh", ["-c", cmd.replace(`g='${MODULE_GATE}'`, `g='${gate}'`).replace(/node "\$g".*/, 'echo "$g"')], { encoding: "utf8" }).stdout.trim();
-  assert.equal(which(MODULE_GATE), MODULE_GATE, "a present module gate is the one used");
-  assert.equal(which("/nonexistent/check-findings.mjs"), "flows/lib/check-findings.mjs", "a bundle with no sibling lib/ uses the uploaded tree's copy, which the submitter makes main's");
+  // MODULE_GATE present, absent (a bundle with no sibling lib/), or empty: the same verdicts, new form and old alike.
+  for (const gate of [MODULE_GATE, "/nonexistent/check-findings.mjs", ""]) {
+    for (const [label, report, want] of CASES) {
+      const f = fixture(report);
+      try {
+        const r = runGate(gateCommandFor(gate, f.path, f.files));
+        assert.equal(r.status === 0 ? 0 : 1, want, `${gate || "(empty)"} / ${label}: ${r.stderr}`);
+        assert.equal(runGate(OLD_GATE(gate, f.path, f.files)).status === 0 ? 0 : 1, want, `old form, ${label}`);
+        if (want === 0) assert.ok(JSON.parse(readFileSync(f.path, "utf8")).findings, "the checker read and rewrote the file at that path");
+      } finally { rmSync(f.dir, { recursive: true, force: true }); }
+    }
+  }
+  const tmp = mkdtempSync(join(tmpdir(), "cloud-gate-which-"));
+  try {
+    // Which checker runs, and the argument boundaries: a present gate gets exactly the two arguments, hostile or not.
+    const echo = join(tmp, "echo gate $1;.mjs");
+    writeFileSync(echo, "process.stdout.write(JSON.stringify(process.argv.slice(2)));\n");
+    const used = runGate(gateCommandFor(echo, ...HOSTILE));
+    assert.equal(used.status, 0, used.stderr);
+    assert.deepEqual(JSON.parse(used.stdout), HOSTILE);
+    // Absent: the tree's flows/lib/check-findings.mjs (relative to the run's directory, the repository root) runs.
+    const missing = join(tmp, "missing.mjs");
+    const f = fixture(VALID);
+    const fell = runGate(gateCommandFor(missing, f.path, f.files));
+    assert.equal(fell.status, 0, fell.stderr);
+    assert.equal(runGate(gateCommandFor(missing, f.path, f.files), tmp).status === 0, false, "outside a tree with flows/lib, the fallback has nothing to run: nonzero");
+    rmSync(f.dir, { recursive: true, force: true });
+    // A failing checker: its exact nonzero status is the gate's.
+    const failing = join(tmp, "fails.mjs");
+    writeFileSync(failing, "process.stderr.write('bad findings'); process.exit(3);\n");
+    const r = runGate(gateCommandFor(failing, ...HOSTILE));
+    assert.equal(r.status, 3);
+    assert.match(r.stderr, /bad findings/);
+  } finally { rmSync(tmp, { recursive: true, force: true }); }
 });
