@@ -27,7 +27,9 @@ import { buildLockerStore } from "../../shared/locker.ts";
 import { workerAdapterEntry, workerBindings } from "../../shared/worker.ts";
 import { processBatch, type ConsumerDeps } from "../consumer.ts";
 import { consumerServiceConfig } from "../consumer-config.ts";
-import { CONSUMER_WORKER, outputFactsDeps } from "../consumer-service.ts";
+import { CONSUMER_WORKER, outputFactsDeps, persistConsumerOutcomes, runConsumerTick } from "../consumer-service.ts";
+import { ensureServiceTables } from "../consumer-bootstrap.ts";
+import { boundedRepairIds, captureRetryFence, runBoundedRepair } from "../consumer-bounded-repair.ts";
 import { droppedFanout } from "../pointer.ts";
 import type { SearchProjectionState, SearchServiceBinding } from "../search-adapter.ts";
 import {
@@ -138,7 +140,7 @@ async function rig(x: ExportedScope, opts: { fault?: (sql: string) => unknown } 
     };
   };
   const expire = () => hoop.pg.exec("UPDATE sessions.search_reconcile_runs_v1 SET lease_expires_at = clock_timestamp() - interval '1 second'");
-  return { hoop, tick, pass, transact, count, facts, expire, recorded };
+  return { hoop, consumer, tick, pass, transact, count, facts, expire, recorded };
 }
 
 /** One streamed read's facts pass, chunked at `chunk` inputs and `bytes` UTF-8 bytes. */
@@ -256,6 +258,52 @@ describe("staged output facts through the consumer wiring", () => {
     expect([await r.count("search_reconcile_runs_v1"), await r.count("staged_facts_runs_v1"), await r.count("staged_facts_v1")]).toEqual([0, 0, 0]);
     expect(await r.facts()).toEqual(await w.facts());
     expect((await r.facts()).facts.some((f) => JSON.parse(f).fact_key === "gone")).toBe(true);
+  }, 180_000);
+
+  test("a source-changed refusal without partial retains a real retry before the discovery candidate is acknowledged", async () => {
+    const r = await bare();
+    await ensureServiceTables(r.hoop.db);
+    const backend = "source-changed-test", prefix = prefixFor(SCOPE.orgId), windowMinutes = 30;
+    const ids = boundedRepairIds(backend, prefix, windowMinutes);
+    const refuse = { writeEvents: async () => ({ written: false }) } as unknown as Partial<SearchIndexDeps>;
+    const refused = await r.pass(refuse);
+    expect(refused.complete).toBe(false);
+    expect(refused.reasons).toContain("directory_event_sources_changed");
+    expect(refused.partial).toBeUndefined();
+    const rows = (id: string) => r.hoop.db.query<{ manifest_key: string; attempts: number; next_at: Date; dead: boolean }>(
+      "SELECT manifest_key,attempts,next_at,dead FROM sessions.search_consumer_pending WHERE backend_id=$1 ORDER BY manifest_key", [id]);
+    let search: Partial<SearchIndexDeps> = refuse;
+    let now = NOW.getTime();
+    const turn = () => runBoundedRepair({
+      db: r.hoop.db, transact: r.transact, store: x.store, backend, prefix, windowMinutes, now,
+      execute: async bodies => {
+        const requeued: string[] = [];
+        const writes = await captureRetryFence(r.hoop.db, backend, bodies.map(body => JSON.parse(body).reconcile.key));
+        const summary = await runConsumerTick({
+          pending: [], requeued, now: () => now,
+          reconcile: async send => { for (const body of bodies) await send(body); return { enqueued: bodies.length, complete: true }; },
+          checkFreshness: async () => ({ stale: 0, tombstoned: 0, overflow: false }),
+          consume: records => processBatch(records, { ...r.consumer(search), retainIncomplete: true,
+            requeue: async key => { requeued.push(JSON.stringify({ reconcile: { key } })); } }),
+        }, new Date(now - windowMinutes * 60_000));
+        await persistConsumerOutcomes(r.hoop.db, backend, summary, now, writes);
+        if (summary.batchError !== undefined) throw summary.batchError;
+        // The production scheduler ACKs candidates only after execute returns.
+        expect((await rows(ids.candidates)).rows.length).toBeGreaterThan(0);
+        expect(summary.requeuedKeys.sort()).toEqual(search === refuse ? [...x.keys].sort() : []);
+      },
+    });
+    await turn();
+    expect((await rows(ids.candidates)).rows).toEqual([]);
+    const retained = (await rows(backend)).rows;
+    expect(retained.map(row => row.manifest_key)).toEqual([...x.keys].sort());
+    expect(retained.every(row => row.attempts === 1 && !row.dead && new Date(row.next_at).getTime() === now + 60_000)).toBe(true);
+    // An ordinary later guarded pass succeeds; it clears only its captured retries.
+    search = {};
+    now += 60_000;
+    await turn();
+    expect((await rows(backend)).rows).toEqual([]);
+    expect(r.recorded.at(-1)?.complete).toBe(true);
   }, 180_000);
 
   test("a chunk that cannot be staged: the run abandons as output_facts_chunk_unstageable and writes no facts; with room again it converges", async () => {

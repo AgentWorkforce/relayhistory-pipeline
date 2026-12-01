@@ -11,8 +11,11 @@ visits at most 32 distinct known manifest keys, then executes at most one
 session scope with at most 16 keys. Pointer indexing and search complete for
 that selected scope before another scope is started. Current pointer/sibling,
 privacy, revision, canonical source and search publication guards remain the
-existing guarded consumer path. Busy and partial outcomes remain durable retry
-work; a partial read is never acknowledged as completed indexing.
+existing guarded consumer path. Busy, partial and explicit
+`directory_event_sources_changed` outcomes remain durable retry work, including
+a source-change refusal with no `partial` flag. Other incomplete outcomes retain
+their existing policy; canonical alias or privacy refusals do not acquire a new
+retry merely because `complete` is false. Existing retry caps and backoff apply.
 
 These are work-count limits, not a wall-clock SLO. Discovery LIST/HEAD and its
 credential fetches have cancellable 5-second HTTP request/body limits and a
