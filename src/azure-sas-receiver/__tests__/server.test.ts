@@ -14,7 +14,10 @@ test("Linux retention metadata refuses sibling-visible swap, receiver swap, core
   for (const patch of [{ platform: "darwin" }, { uid: 0 }, { limits: "Max core file size unlimited unlimited bytes" }, { limits: "Max core file size 1 1 bytes     " }, { meminfo: "SwapTotal: 100 kB" }, { swaps: v.swaps + "/dev/swap file 100 0 -2\n" }, { swapMax: "max" }, { swapCurrent: "1" }, { diagnostic: ["--inspect"] }, { diagnostic: ["--heapsnapshot-signal=SIGUSR2"] }]) expect(() => retentionView({ ...v, ...patch })).toThrow();
 });
 
-test("actual Unix control/lease transport rotates encrypted leases into unchanged app provider", async () => {
+// Kernel directory ownership is Linux-only; never bypass it on native macOS.
+const transportTest = process.platform === "linux" ? test : test.skip;
+
+transportTest("actual Unix control/lease transport rotates encrypted leases into unchanged app provider", async () => {
   const dir = mkdtempSync(join(tmpdir(), "customer-sas-uds-")), control = join(dir, "control"), lease = join(dir, "lease");
   mkdirSync(control, { mode: 0o700 }); mkdirSync(lease, { mode: 0o750 }); chmodSync(lease, 0o750);
   const server = await startReceiver(config, { control, lease });

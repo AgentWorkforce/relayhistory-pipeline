@@ -7,7 +7,10 @@ import { startReceiver, controlRequest } from "../server.ts";
 import { azureSasSocketToken } from "../../shared/azure-sas-socket.ts";
 import { config, credential } from "./fixtures.ts";
 
-for (const [digits, seDigits] of [[0, 0], [1, 1], [2, 2], [3, 3], [4, 4], [7, 7], [3, 4], [3, 7]]) test(`application lease precision ${digits}/se${seDigits}: actual UDS and unchanged app parser`, async () => {
+// Kernel directory ownership is Linux-only; never bypass it on native macOS.
+const transportTest = process.platform === "linux" ? test : test.skip;
+
+for (const [digits, seDigits] of [[0, 0], [1, 1], [2, 2], [3, 3], [4, 4], [7, 7], [3, 4], [3, 7]]) transportTest(`application lease precision ${digits}/se${seDigits}: actual UDS and unchanged app parser`, async () => {
   const dir = mkdtempSync(join(tmpdir(), "sas-expiry-precision-")), control = join(dir, "control"), lease = join(dir, "lease");
   mkdirSync(control, { mode: 0o700 }); mkdirSync(lease, { mode: 0o750 });
   const server = await startReceiver(config, { control, lease });

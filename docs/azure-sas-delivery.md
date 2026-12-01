@@ -65,6 +65,25 @@ Use `health` for a native sidecar's startup probe, and `ready` for readiness.
 Waiting for an initial lease in the startup probe can prevent the app from
 starting before delivery. `SIGTERM` closes the owned sockets.
 
+Serving is Linux-only and requires `/usr/bin/flock`. Before handling either
+socket pathname, the receiver exclusively locks open descriptors for both
+directory inodes. The fixed, nonblocking utility inherits a directory descriptor;
+the receiver retains that same open-file description until listeners and cleanup
+finish. Locks survive the utility's exit, release on receiver exit, and also
+exclude a receiver using the same mounted inode in another network namespace.
+No PID file, lockfile deletion or stale-lock reaper is involved. Never replace
+these directories while a receiver is running.
+
+A live legacy listener is refused even if it does not participate in locking.
+Only an owned socket returning `ECONNREFUSED` is eligible for stale recovery;
+timeouts and other errors fail closed. Cleanup checks recorded socket identity
+and runs only once, so an older supported receiver cannot remove its successor's
+socket. These are cooperative kernel locks inside the existing trusted receiver
+UID/mount boundary; they do not protect against an actor already able to replace
+that UID's directories or bypass the protocol. Native macOS transport tests are
+skipped rather than disabling ownership; Linux transport tests exercise the real
+kernel mechanism. A final services image still needs its own qualification.
+
 The app's existing configuration remains unchanged: `LOCKER_PROVIDER=azure`,
 account/container/endpoint and `LOCKER_AZURE_AUTH=sas-socket` plus
 `LOCKER_AZURE_SAS_SOCKET=/lease/socket/lease.sock`. The canonical publisher uses

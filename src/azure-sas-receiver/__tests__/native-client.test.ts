@@ -6,7 +6,10 @@ import { startReceiver } from "../server.ts";
 import { config } from "./fixtures.ts";
 import { nativeRun, target as parseTarget, verifyTarget } from "../delivery-client.ts";
 
-test("real customer CLI and two isolated native stdio plugins deliver through actual UDS without credential files", async () => {
+// Kernel directory ownership is Linux-only; never bypass it on native macOS.
+const transportTest = process.platform === "linux" ? test : test.skip;
+
+transportTest("real customer CLI and two isolated native stdio plugins deliver through actual UDS without credential files", async () => {
   const base = mkdtempSync(join(tmpdir(), "sas-native-client-")), control = join(base, "control"), lease = join(base, "lease");
   mkdirSync(control, { mode: 0o700 }); mkdirSync(lease, { mode: 0o750 });
   const server = await startReceiver(config, { control, lease });

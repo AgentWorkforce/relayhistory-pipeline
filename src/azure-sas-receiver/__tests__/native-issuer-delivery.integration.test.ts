@@ -8,9 +8,11 @@ import { startReceiver, controlRequest } from "../server.ts";
 import { azureSasSocketToken } from "../../shared/azure-sas-socket.ts";
 import { config } from "./fixtures.ts";
 
-/** Native macOS/Linux Unix and stdio integration. The exported server is used
+/** Linux Unix and stdio integration. The exported server is used
  * under owned ordinary temp dirs: this is NOT Linux/tmpfs/container custody
  * qualification. Production main still requires all retention guards. */
+// Native macOS has no production directory-lock backend; no test bypass.
+const transportTest = process.platform === "linux" ? test : test.skip;
 async function setup(scenario: "valid" | "wrong-identity" | "fetch-failure") {
   const dir = mkdtempSync(join(tmpdir(), "sas-native-integration-")), control = join(dir, "control"), lease = join(dir, "lease");
   mkdirSync(control, { mode: 0o700 }); mkdirSync(lease, { mode: 0o750 });
@@ -44,7 +46,7 @@ async function setup(scenario: "valid" | "wrong-identity" | "fetch-failure") {
   };
 }
 
-test("customer native CLI composes actual issuer with fake acquisition, accepts then renews through unchanged app socket", async () => {
+transportTest("customer native CLI composes actual issuer with fake acquisition, accepts then renews through unchanged app socket", async () => {
   const f = await setup("valid");
   try {
     const read = azureSasSocketToken({ socketPath: join(f.lease, "lease.sock") });
@@ -70,7 +72,7 @@ test("customer native CLI composes actual issuer with fake acquisition, accepts 
   } finally { await f.close(); }
 }, 15000);
 
-test.each(["wrong-identity", "fetch-failure"] as const)("%s refuses before delivery and never installs a lease", async scenario => {
+transportTest.each(["wrong-identity", "fetch-failure"] as const)("%s refuses before delivery and never installs a lease", async scenario => {
   const f = await setup(scenario);
   try {
     const result = await f.run(); expect(result.exit).toBe(1); expect(result.out).toBe("");
