@@ -247,7 +247,9 @@ marker `<root>/.ledger/fence-authority/<org>.json` is written by these two modes
       refuses `revision_population_too_large`. At that cap, both kinds full and all in one user and origin, the
       measured peak is about 5 GB, inside the GitHub-hosted runner's 16 GB.
   - The re-arm sweeper: `freshSweeperPass` (`rearm-sweeper-receipt.ts`) per org against the serving sweeper's
-    expectation, else `rearm_sweeper_unproven` (the receipt's `rearm_refusals` counts why). The expectation comes from
+    expectation, else `rearm_sweeper_unproven` (the receipt's `rearm_refusals` counts why). An execute proves it twice:
+    before the layout and population checks and again at write time, right before the PUT, so a receipt that aged past
+    `BACKLOG_OPS_REARM_MAX_AGE_SECONDS` while a large org was verified refuses instead of being written as "live". The expectation comes from
     both protected environments, never from the store: variables `BACKLOG_OPS_REARM_NAMESPACE`,
     `BACKLOG_OPS_REARM_CRONJOB`, `BACKLOG_OPS_REARM_IMAGE_DIGESTS` (comma-separated `sha256:<64 hex>`) and
     `BACKLOG_OPS_REARM_MAX_AGE_SECONDS` (60 to 86400), and the secret `BACKLOG_OPS_REARM_ORGS` (the sweeper's effective

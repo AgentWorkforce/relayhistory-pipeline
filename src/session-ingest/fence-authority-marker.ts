@@ -63,7 +63,9 @@
  *      `revision_layout_unreadable` (it threw); then the population: `revision_layout_incomplete`,
  *      `revision_population_mismatch`, `revision_population_too_large`, `revision_layout_unreadable`.
  *   4. dry run: `ready`. Execute: past the deadline (the catch-up's created_at plus BACKLOG_OPS_FRESH_BACKFILL_MS, the
- *      drain's own freshness bound) -> `marker_deadline_passed`; the stop re-read -> `fence_authority_stopped`; then PUT
+ *      drain's own freshness bound) -> `marker_deadline_passed`; the stop re-read -> `fence_authority_stopped`; the
+ *      freshSweeperPass again at write time (the receipt may have aged while steps 2-3 ran) -> `rearm_sweeper_unproven`;
+ *      then PUT
  *      create-only (If-None-Match: *) of the exact doc, read it back and require it byte-equal to what was written
  *      (`marker_readback_mismatch` when the read returns anything else). A failed readback GET is retried
  *      (MARKER_READBACK_ATTEMPTS); still unread, `marker_write_unconfirmed` (never `written`: rerun marker-dry or
@@ -506,6 +508,16 @@ const validFingerprint = (f: unknown): f is BackfillFingerprint => !!f && typeof
 
 type OrgVerdict = { verdict: "ready" | "present" | "written" } | { verdict: "refused"; code: MarkerOrgCode; rearm?: RearmReason };
 
+/** The org's freshSweeperPass at `now()`: undefined when proven, else the refusal (any throw is `unreadable`). */
+async function sweeperUnproven(o: MarkerRunOptions, org: string, now: () => number): Promise<OrgVerdict | undefined> {
+  let pass;
+  try { pass = await (o.sweeperPass ?? freshSweeperPass)(o.store, o.keyRoot, org, now(), o.evidence.rearmMaxAgeMs, o.evidence.rearm); }
+  catch { return { verdict: "refused", code: "rearm_sweeper_unproven", rearm: "unreadable" }; }
+  if (pass.ok) return undefined;
+  return { verdict: "refused", code: "rearm_sweeper_unproven",
+    rearm: (REARM_REASONS as readonly string[]).includes(pass.reason) ? pass.reason as FreshSweeperPassRefusal : "unreadable" };
+}
+
 /** Readback GETs after the marker PUT: a failed GET is retried, a read that returns anything is final. */
 export const MARKER_READBACK_ATTEMPTS = 4;
 /** The pause before readback retry n is n times this. */
@@ -530,10 +542,8 @@ async function oneOrg(o: MarkerRunOptions, org: string, now: () => number, summa
   if (existing.kind === "present")
     return validFor(parse(existing.bytes), org) ? { verdict: "present" } : { verdict: "refused", code: "marker_invalid_present" };
   // rearmSweeper "live": a fresh, clean, full pass of the serving sweeper over this org.
-  let pass;
-  try { pass = await (o.sweeperPass ?? freshSweeperPass)(o.store, o.keyRoot, org, now(), o.evidence.rearmMaxAgeMs, o.evidence.rearm); }
-  catch { return { verdict: "refused", code: "rearm_sweeper_unproven", rearm: "unreadable" }; }
-  if (!pass.ok) return { verdict: "refused", code: "rearm_sweeper_unproven", rearm: (REARM_REASONS as readonly string[]).includes(pass.reason) ? pass.reason as FreshSweeperPassRefusal : "unreadable" };
+  const sweeperRefused = await sweeperUnproven(o, org, now);
+  if (sweeperRefused) return sweeperRefused;
   // revisionLayout "4096".
   let v: ReshardSummary;
   try {
@@ -575,6 +585,10 @@ async function oneOrg(o: MarkerRunOptions, org: string, now: () => number, summa
   // The stop again, right before the write (it may have been written since the run began).
   try { if ((await readKey(o.store, fenceAuthorityStopKey(o.keyRoot))).kind !== "absent") return { verdict: "refused", code: "fence_authority_stopped" }; }
   catch { return { verdict: "refused", code: "marker_unreadable" }; }
+  // The sweeper receipt again, at write time: the one proven above may have aged past rearmMaxAgeMs while the layout,
+  // controls and population were verified (hours for a large org). The marker asserts rearmSweeper "live" when written.
+  const lateRefused = await sweeperUnproven(o, org, now);
+  if (lateRefused) return lateRefused;
   const doc = orgMarkerDoc(org, now());
   if (!validFor(doc, org)) return { verdict: "refused", code: "marker_write_failed" };
   const bytes = new TextEncoder().encode(JSON.stringify(doc));

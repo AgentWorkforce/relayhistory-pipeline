@@ -156,6 +156,10 @@ test("rearmSweeper live is proven per org by freshSweeperPass against the expect
   const seen: unknown[][] = [];
   const spy: typeof freshSweeperPass = async (...a) => { seen.push(a.slice(1)); return { ok: true, ageMs: 1, receipt: {} as never }; };
   await exec(fresh(), { sweeperPass: spy });
+  // Execute proves it twice: at the start and again at write time.
+  expect(seen).toEqual([[ROOT, ORG1, NOW, 3600_000, REARM], [ROOT, ORG1, NOW, 3600_000, REARM]]);
+  seen.length = 0;
+  await run(fresh(), { sweeperPass: spy });
   expect(seen).toEqual([[ROOT, ORG1, NOW, 3600_000, REARM]]);
   for (const reason of ["missing", "malformed", "mismatch", "stale", "future", "out_of_scope", "invalid_request"] as const) {
     const store = fresh();
@@ -212,6 +216,29 @@ test("the deployment-wide stop, valid or not, refuses every org; read at the sta
   } });
   expect(s).toMatchObject({ stop: "absent", orgs_written: 0, orgs_refused: 1, refused_codes: { fence_authority_stopped: 1 } });
   expect(await get(store, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+});
+
+test("the sweeper receipt is re-proven at write time: one that aged out during verification refuses, no PUT", async () => {
+  for (const late of [{ ok: false as const, reason: "stale" as const }, "throw"] as const) {
+    const store = fresh();
+    let calls = 0;
+    const pass: typeof freshSweeperPass = async () => {
+      calls++;
+      if (calls === 1) return { ok: true, ageMs: 1, receipt: {} as never };
+      if (late === "throw") throw new Error("access_denied");
+      return late;
+    };
+    const s = await exec(store, { sweeperPass: pass });
+    expect(calls).toBe(2);
+    expect(s).toMatchObject({ orgs_refused: 1, orgs_written: 0, refused_codes: { rearm_sweeper_unproven: 1 },
+      rearm_refusals: { [late === "throw" ? "unreadable" : "stale"]: 1 } });
+    expect(await get(store, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+  }
+  // A dry run proves it once and reports ready.
+  let dryCalls = 0;
+  expect(await run(fresh(), { sweeperPass: async () => { dryCalls++; return { ok: true, ageMs: 1, receipt: {} as never }; } }))
+    .toMatchObject({ orgs_ready: 1 });
+  expect(dryCalls).toBe(1);
 });
 
 test("the deadline: no write at or past the catch-up's created_at plus the drain's freshness bound; a dry run still reports", async () => {
