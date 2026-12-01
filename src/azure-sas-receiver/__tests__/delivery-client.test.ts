@@ -61,3 +61,17 @@ test("absolute handoff deadline is enforced between actual scope reads", () => {
   expect(() => rotate(t, { kubectl: "/kubectl", issuer: "/issuer" }, run, () => now)).toThrow();
   expect(f.calls.some(c => c.binary === "/issuer" || c.args.includes("exec"))).toBe(false);
 });
+test("target is deeply snapshotted and re-entrant dependencies cannot redirect admitted scope", () => {
+  const supplied = structuredClone(t), admitted = target(supplied);
+  supplied.profile.account = "foreignaccount"; supplied.namespace = "foreign";
+  expect(admitted.profile.account).toBe(cfg.account); expect(admitted.namespace).toBe(t.namespace);
+  expect(Object.isFrozen(admitted.profile)).toBe(true);
+  const mutable = structuredClone(t), f = fixture(), binaries = { kubectl: "/kubectl", issuer: "/issuer" }; let changed = false;
+  const run: Run = (...args) => {
+    if (!changed) { changed = true; mutable.profile.account = "foreignaccount"; mutable.namespace = "foreign"; mutable.pod = "foreign"; binaries.issuer = "/foreign"; binaries.kubectl = "/foreign"; }
+    return f.run(...args);
+  };
+  expect(rotate(mutable, binaries, run).accepted).toBe(true);
+  expect(f.calls.every(c => !c.args.includes("foreign"))).toBe(true);
+  expect(f.calls.every(c => c.binary !== "/foreign")).toBe(true);
+});

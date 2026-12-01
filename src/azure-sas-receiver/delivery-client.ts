@@ -15,13 +15,13 @@ type Target = {
 const DNS = /^[a-z0-9](?:[-a-z0-9.]{0,251}[a-z0-9])?$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export function target(value: unknown): Target {
-  const t = exact(value, ["schema", "context", "namespace", "namespaceUid", "deployment", "deploymentUid", "replicaSet", "replicaSetUid", "pod", "image", "runtimeImageDigest", "profile"]);
+  const t = exact(structuredClone(value), ["schema", "context", "namespace", "namespaceUid", "deployment", "deploymentUid", "replicaSet", "replicaSetUid", "pod", "image", "runtimeImageDigest", "profile"]);
   need(t.schema === "azure-sas-delivery-target/v1" && typeof t.context === "string" && /^[A-Za-z0-9._:/@-]{1,128}$/.test(t.context));
   for (const key of ["namespace", "deployment", "replicaSet", "pod"] as const) need(typeof t[key] === "string" && DNS.test(t[key]));
   for (const key of ["namespaceUid", "deploymentUid", "replicaSetUid"] as const) need(typeof t[key] === "string" && UUID.test(t[key]));
   need(typeof t.image === "string" && /^[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}$/.test(t.image));
   need(typeof t.runtimeImageDigest === "string" && /^sha256:[a-f0-9]{64}$/.test(t.runtimeImageDigest));
-  profile(t.profile); return t as Target;
+  t.profile = Object.freeze(profile(t.profile)); return Object.freeze(t) as Target;
 }
 export type Run = (binary: string, args: string[], input?: unknown, timeoutMs?: number) => unknown;
 /** Subprocess output is bounded and never forwarded on error, even from kubectl
@@ -53,7 +53,8 @@ function owner(value: unknown, kind: string, name: string, uid: string) {
   need(controlling.length === 1 && record(controlling[0]).kind === kind && record(controlling[0]).name === name && record(controlling[0]).uid === uid);
 }
 /** Re-read scope before every exec; a changed/recreated Pod is never followed. */
-export function verifyTarget(t: Target, kubectl: string, run: Run): void {
+export function verifyTarget(input: Target, kubectl: string, run: Run): void {
+  const t = target(input);
   const get = (kind: string, name: string) => run(kubectl,
     ["--context", t.context, "--insecure-skip-tls-verify=false", "--v=0", "--request-timeout=10s", "-n", t.namespace, "get", kind, name, "-o", "json"]);
   object(get("namespace", t.namespace), "Namespace", t.namespace, t.namespaceUid);
@@ -70,7 +71,8 @@ export function verifyTarget(t: Target, kubectl: string, run: Run): void {
   need(record(s.state).running && typeof s.imageID === "string"
     && s.imageID.replace(/^(?:docker-pullable|docker|containerd):\/\//, "").split("@").at(-1) === t.runtimeImageDigest);
 }
-export function issuerRequest(t: Target, requestId: string, publicKey: unknown, deadline: number) {
+export function issuerRequest(input: Target, requestId: string, publicKey: unknown, deadline: number) {
+  const t = target(input);
   need(UUID.test(requestId) && Number.isSafeInteger(deadline));
   need(typeof publicKey === "string" && Buffer.from(publicKey, "base64").length === 32 && Buffer.from(publicKey, "base64").toString("base64") === publicKey);
   return { schema: "azure-sas-issuer-request/v1", requestId, publicKey, deadline, profile: t.profile };
@@ -82,12 +84,16 @@ function receiverStatus(value: unknown, t: Target) {
   need(s.requestId === null || typeof s.requestId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(s.requestId));
   need(s.expiresAt === null || timestamp(s.expiresAt) > 0); need(!s.ready || s.requestId !== null && s.expiresAt !== null); return s;
 }
-export function inspect(t: Target, kubectl: string, run: Run = nativeRun) {
+export function inspect(input: Target, kubectl: string, run: Run = nativeRun) {
+  const t = target(input);
   verifyTarget(t, kubectl, run);
   return receiverStatus(run(kubectl, ["--context", t.context, "--insecure-skip-tls-verify=false", "--v=0", "--request-timeout=10s", "-n", t.namespace,
     "exec", "-i", t.pod, "-c", "azure-sas-receiver", "--", "/entrypoint.sh", "submit"], { op: "status", uid: t.profile.uid }), t);
 }
-export function rotate(t: Target, binaries: { kubectl: string; issuer: string }, run: Run = nativeRun, now = Date.now, remainingMs = 60000, mono = () => performance.now()) {
+export function rotate(input: Target, binaries: { kubectl: string; issuer: string }, run: Run = nativeRun, now = Date.now, remainingMs = 60000, mono = () => performance.now()) {
+  const t = target(input);
+  const commands = Object.freeze(structuredClone(binaries));
+  need(isAbsolute(commands.kubectl) && isAbsolute(commands.issuer));
   need(Number.isInteger(remainingMs) && remainingMs > 0 && remainingMs <= 60000);
   const deadline = now() + remainingMs, monotonicEnd = mono() + remainingMs;
   const remaining = () => Math.floor(Math.min(deadline - now(), monotonicEnd - mono()));
@@ -96,8 +102,8 @@ export function rotate(t: Target, binaries: { kubectl: string; issuer: string },
     need(remaining() > 0); return result;
   };
   const control = (frame: unknown) => {
-    need(remaining() > 0); verifyTarget(t, binaries.kubectl, boundedRun);
-    return boundedRun(binaries.kubectl, ["--context", t.context, "--insecure-skip-tls-verify=false", "--v=0", "--request-timeout=10s", "-n", t.namespace,
+    need(remaining() > 0); verifyTarget(t, commands.kubectl, boundedRun);
+    return boundedRun(commands.kubectl, ["--context", t.context, "--insecure-skip-tls-verify=false", "--v=0", "--request-timeout=10s", "-n", t.namespace,
       "exec", "-i", t.pod, "-c", "azure-sas-receiver", "--", "/entrypoint.sh", "submit"], frame);
   };
   need(receiverStatus(control({ op: "status", uid: t.profile.uid }), t).pending === false);
@@ -106,7 +112,7 @@ export function rotate(t: Target, binaries: { kubectl: string; issuer: string },
   const requestId = randomUUID();
   const bound = exact(control({ op: "bind", uid: t.profile.uid, publicKey: prepared.publicKey, requestId }), ["bound"]);
   need(bound.bound === true);
-  const response = exact(boundedRun(binaries.issuer, [], issuerRequest(t, requestId, prepared.publicKey, deadline)),
+  const response = exact(boundedRun(commands.issuer, [], issuerRequest(t, requestId, prepared.publicKey, deadline)),
     ["schema", "requestId", "expiration", "envelope"]);
   need(response.schema === "azure-sas-issuer-response/v1" && response.requestId === requestId);
   need(timestamp(response.expiration) > now() + 30000 && timestamp(response.expiration) <= now() + t.profile.maxMinutes * 60000);

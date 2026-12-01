@@ -42,6 +42,17 @@ test("a wall-clock rollback during installation cannot lengthen the captured mon
   s.command({ ...f, envelope: seal(JSON.stringify(credential(at)), f.publicKey, f.requestId) });
   mono = 900000; expect(() => s.read()).toThrow();
 });
+test("caller mutations cannot replace admitted receiver scope or its held lease", () => {
+  const supplied = { ...config }, s = new ReceiverState(supplied, () => at, () => 0);
+  supplied.account = "foreignaccount"; supplied.permissions = "racwl";
+  expect(s.status().account).toBe(config.account); expect(s.status().permissions).toBe(config.permissions);
+  expect(() => { (s.config as Profile).account = "foreignaccount"; }).toThrow();
+  expect(() => { (s as unknown as { config: Profile }).config = supplied; }).toThrow();
+  const f = prepared(s, at, "private-lease");
+  s.command({ ...f, envelope: seal(JSON.stringify(credential(at)), f.publicKey, f.requestId) });
+  const got = s.read(), original = { ...got }; got.sas = "caller replacement"; got.expiresAt = "2099-01-01T00:00:00Z";
+  expect(s.read()).toEqual(original);
+});
 test("expired challenge, cross-Pod/request binding, permissions, duplicated SAS and malformed envelope refuse", () => {
   for (const change of [{ subscriptionId: config.uid }, { container: "foreign" }, { permissions: "r" }, { expiration: new Date(at + 1800000).toISOString() }, { extra: "field" }, { sasToken: credential(at).sasToken + "&sp=rl" }]) {
     const s = new ReceiverState(config, () => at, () => 0), f = prepared(s, at, "one");

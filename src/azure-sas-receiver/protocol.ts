@@ -88,33 +88,37 @@ type Lease = { sas: string; expiresAt: string };
 type Challenge = ReturnType<typeof newKeyPair> & { deadline: number; monotonicDeadline: number; requestId?: string };
 /** Synchronous state transitions cannot interleave with another request after body parsing. */
 export class ReceiverState {
+  readonly #config: Readonly<Profile>;
+  get config(): Readonly<Profile> { return this.#config; }
   private challenge?: Challenge;
   private lease?: Lease;
   private acceptedRequest?: string;
   private leaseMonotonicEnd = 0;
-  constructor(readonly config: Profile, private wall = Date.now, private mono = () => performance.now()) { profile(config); }
+  constructor(config: Profile, private wall = Date.now, private mono = () => performance.now()) {
+    this.#config = Object.freeze(profile(structuredClone(config)));
+  }
   private current(): Challenge | undefined {
     if (this.challenge && (this.wall() >= this.challenge.deadline || this.mono() >= this.challenge.monotonicDeadline)) this.challenge = undefined;
     return this.challenge;
   }
   status() {
-    return { schema: "azure-sas-receiver-status/v1", ...this.config,
+    return { schema: "azure-sas-receiver-status/v1", ...this.#config,
       pending: !!this.current(), requestId: this.acceptedRequest ?? null,
       expiresAt: this.lease?.expiresAt ?? null,
       ready: !!this.lease && timestamp(this.lease.expiresAt) > this.wall() + 30000 && this.leaseMonotonicEnd > this.mono() + 30000 };
   }
   read(): Lease {
-    need(this.lease && timestamp(this.lease.expiresAt) > this.wall() && this.mono() < this.leaseMonotonicEnd); return this.lease;
+    need(this.lease && timestamp(this.lease.expiresAt) > this.wall() && this.mono() < this.leaseMonotonicEnd); return { ...this.lease };
   }
   command(input: unknown): unknown {
-    const f = record(input); need(f.uid === this.config.uid);
+    const f = record(input); need(f.uid === this.#config.uid);
     if (f.op === "status") { exact(f, ["op", "uid"]); return this.status(); }
     if (f.op === "prepare") {
       exact(f, ["op", "uid", "deadline"]); need(!this.current());
       const wall = this.wall(), mono = this.mono();
       need(Number.isSafeInteger(f.deadline) && Number(f.deadline) > wall && Number(f.deadline) <= wall + 60000);
       this.challenge = { ...newKeyPair(), deadline: Number(f.deadline), monotonicDeadline: mono + Number(f.deadline) - wall };
-      return { uid: this.config.uid, publicKey: this.challenge.publicKey, deadline: this.challenge.deadline };
+      return { uid: this.#config.uid, publicKey: this.challenge.publicKey, deadline: this.challenge.deadline };
     }
     const c = this.current(); need(c && f.publicKey === c.publicKey);
     need(typeof f.requestId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(f.requestId));
@@ -128,16 +132,16 @@ export class ReceiverState {
     this.challenge = undefined;
     const v = exact(strictJson(Buffer.from(open(envelope(f.envelope), c.privateKey, f.requestId))),
       ["provider", "subscriptionId", "account", "container", "permissions", "expiration", "sasToken"]);
-    need(v.provider === "azure" && v.subscriptionId === this.config.subscriptionId && v.account === this.config.account
-      && v.container === this.config.container && v.permissions === this.config.permissions);
+    need(v.provider === "azure" && v.subscriptionId === this.#config.subscriptionId && v.account === this.#config.account
+      && v.container === this.#config.container && v.permissions === this.#config.permissions);
     const expiry = timestamp(v.expiration), now = this.wall(), acceptedAtMono = this.mono();
-    need(expiry > now + 30000 && expiry <= now + this.config.maxMinutes * 60000);
+    need(expiry > now + 30000 && expiry <= now + this.#config.maxMinutes * 60000);
     need(typeof v.sasToken === "string" && v.sasToken.length <= 8192 && !/[\s\x00-\x1f?]/.test(v.sasToken));
     const fields = "sp st se spr sv sr skoid sktid skt ske sks skv sig".split(" ");
     for (const part of v.sasToken.split("&")) decodeURIComponent(part);
     const sas = new URLSearchParams(v.sasToken);
     need(sas.size === fields.length && fields.every(k => sas.getAll(k).length === 1 && sas.get(k)));
-    need(sas.get("sv") === "2023-11-03" && sas.get("sp") === this.config.permissions && sas.get("sr") === "c" && sas.get("spr") === "https");
+    need(sas.get("sv") === "2023-11-03" && sas.get("sp") === this.#config.permissions && sas.get("sr") === "c" && sas.get("spr") === "https");
     need(UUID.test(sas.get("skoid")!) && UUID.test(sas.get("sktid")!));
     const signature = Buffer.from(sas.get("sig")!, "base64");
     need(signature.length === 32 && signature.toString("base64") === sas.get("sig"));
