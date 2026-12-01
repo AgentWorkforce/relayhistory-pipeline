@@ -58,14 +58,18 @@
  *   1. read the org's marker (at most 64 KB): absent -> continue; present, valid and naming the org -> `present`
  *      (nothing to do, not a refusal); present otherwise (not JSON, wrong shape, another org, too large) ->
  *      `marker_invalid_present`.
- *   2. freshSweeperPass for the org.
+ *   2. freshSweeperPass for the org, and its receipt's age re-judged at a clock read after that read.
  *   3. the reshard verify for the org: `revision_layout_unverified` (missing, invalid or failed above 0),
  *      `revision_layout_unreadable` (it threw); then the population: `revision_layout_incomplete`,
  *      `revision_population_mismatch`, `revision_population_too_large`, `revision_layout_unreadable`.
  *   4. dry run: `ready`. Execute: past the deadline (the catch-up's created_at plus BACKLOG_OPS_FRESH_BACKFILL_MS, the
  *      drain's own freshness bound) -> `marker_deadline_passed`; the stop re-read -> `fence_authority_stopped`; the
  *      freshSweeperPass again at write time (the receipt may have aged while steps 2-3 ran) -> `rearm_sweeper_unproven`;
- *      then PUT
+ *      then ONE clock reading `writeAt`, taken after all of those reads, re-checks both time bounds: the deadline
+ *      (`marker_deadline_passed`) and the late receipt's finishedAtMs against rearmMaxAgeMs and the future skew
+ *      (`rearm_sweeper_unproven` stale / future; no valid finishedAtMs is malformed). freshSweeperPass judges age at a
+ *      clock read before its own store reads, so step 2's receipt is re-judged after its read the same way. Nothing is
+ *      awaited between that check and the PUT, and the doc's writtenAtMs is writeAt. Then PUT
  *      create-only (If-None-Match: *) of the exact doc, read it back and require it byte-equal to what was written
  *      (`marker_readback_mismatch` when the read returns anything else). A failed readback GET is retried
  *      (MARKER_READBACK_ATTEMPTS); still unread, `marker_write_unconfirmed` (never `written`: rerun marker-dry or
@@ -103,7 +107,7 @@ import { checkIndexEntryInput, fenceAuthorityStopKey, hasPendingReset, isDeleted
   s3LedgerObjects, validOrgFenceAuthority, type FenceDoc, type OrgFenceAuthorityDoc } from "./ledger-s3.ts";
 import type { LedgerRecord } from "./ledger.ts";
 import { reshardRevisions, type ReshardSummary } from "./revision-reshard.ts";
-import { freshSweeperPass, type FreshSweeperPassRefusal, type RearmPassExpectation } from "./rearm-sweeper-receipt.ts";
+import { freshSweeperPass, REARM_RECEIPT_FUTURE_SKEW_MS, type FreshSweeperPassRefusal, type RearmPassExpectation, type RearmPassReceipt } from "./rearm-sweeper-receipt.ts";
 import { backfillUserQueries, readBackfillFingerprint, type BackfillFingerprint, type BackfillSql } from "./upload-fence-backfill.ts";
 import { BACKLOG_OPS_CATCHUP_MARGIN_MS, BACKLOG_OPS_FINGERPRINT_FIELDS, BACKLOG_OPS_FRESH_BACKFILL_MS, MARKER_ATTESTATIONS, MARKER_ATTEST_CLAUSE,
   type MarkerAttestation } from "./backlog-ops.ts";
@@ -508,14 +512,36 @@ const validFingerprint = (f: unknown): f is BackfillFingerprint => !!f && typeof
 
 type OrgVerdict = { verdict: "ready" | "present" | "written" } | { verdict: "refused"; code: MarkerOrgCode; rearm?: RearmReason };
 
-/** The org's freshSweeperPass at `now()`: undefined when proven, else the refusal (any throw is `unreadable`). */
-async function sweeperUnproven(o: MarkerRunOptions, org: string, now: () => number): Promise<OrgVerdict | undefined> {
+type SweeperProof = { ok: true; receipt: RearmPassReceipt } | { ok: false; refused: OrgVerdict };
+
+/**
+ * The org's freshSweeperPass at `now()`: the validated receipt when proven, else the refusal (any throw is `unreadable`).
+ * freshSweeperPass judges the receipt's age at the clock it is given, which is read BEFORE its store reads: the caller
+ * re-judges the returned receipt with sweeperReceiptAged at a clock read after them.
+ */
+async function sweeperProof(o: MarkerRunOptions, org: string, now: () => number): Promise<SweeperProof> {
   let pass;
   try { pass = await (o.sweeperPass ?? freshSweeperPass)(o.store, o.keyRoot, org, now(), o.evidence.rearmMaxAgeMs, o.evidence.rearm); }
-  catch { return { verdict: "refused", code: "rearm_sweeper_unproven", rearm: "unreadable" }; }
-  if (pass.ok) return undefined;
-  return { verdict: "refused", code: "rearm_sweeper_unproven",
-    rearm: (REARM_REASONS as readonly string[]).includes(pass.reason) ? pass.reason as FreshSweeperPassRefusal : "unreadable" };
+  catch { return { ok: false, refused: { verdict: "refused", code: "rearm_sweeper_unproven", rearm: "unreadable" } }; }
+  if (pass.ok) return { ok: true, receipt: pass.receipt };
+  return { ok: false, refused: { verdict: "refused", code: "rearm_sweeper_unproven",
+    rearm: (REARM_REASONS as readonly string[]).includes(pass.reason) ? pass.reason as FreshSweeperPassRefusal : "unreadable" } };
+}
+
+/**
+ * A proven receipt re-judged at `atMs` (a clock read after the reads that proved it), with freshSweeperPass's own
+ * bounds: finished more than rearmMaxAgeMs before `atMs` is `stale`, more than REARM_RECEIPT_FUTURE_SKEW_MS after it
+ * `future`. Fails closed: a receipt without a valid finishedAtMs (a positive safe integer, as validRearmPassReceipt
+ * requires) is `malformed`. Undefined when still fresh.
+ */
+function sweeperReceiptAged(o: MarkerRunOptions, receipt: RearmPassReceipt, atMs: number): OrgVerdict | undefined {
+  const finished = (receipt as { finishedAtMs?: unknown } | null | undefined)?.finishedAtMs;
+  const refused = (rearm: RearmReason): OrgVerdict => ({ verdict: "refused", code: "rearm_sweeper_unproven", rearm });
+  if (typeof finished !== "number" || !Number.isSafeInteger(finished) || finished <= 0 || !Number.isSafeInteger(atMs)) return refused("malformed");
+  const ageMs = atMs - finished;
+  if (ageMs < -REARM_RECEIPT_FUTURE_SKEW_MS) return refused("future");
+  if (ageMs > o.evidence.rearmMaxAgeMs) return refused("stale");
+  return undefined;
 }
 
 /** Readback GETs after the marker PUT: a failed GET is retried, a read that returns anything is final. */
@@ -541,9 +567,11 @@ async function oneOrg(o: MarkerRunOptions, org: string, now: () => number, summa
   if (existing.kind === "too_large") return { verdict: "refused", code: "marker_invalid_present" };
   if (existing.kind === "present")
     return validFor(parse(existing.bytes), org) ? { verdict: "present" } : { verdict: "refused", code: "marker_invalid_present" };
-  // rearmSweeper "live": a fresh, clean, full pass of the serving sweeper over this org.
-  const sweeperRefused = await sweeperUnproven(o, org, now);
-  if (sweeperRefused) return sweeperRefused;
+  // rearmSweeper "live": a fresh, clean, full pass of the serving sweeper over this org, its age re-judged after the read.
+  const first = await sweeperProof(o, org, now);
+  if (!first.ok) return first.refused;
+  const firstAged = sweeperReceiptAged(o, first.receipt, now());
+  if (firstAged) return firstAged;
   // revisionLayout "4096".
   let v: ReshardSummary;
   try {
@@ -581,15 +609,24 @@ async function oneOrg(o: MarkerRunOptions, org: string, now: () => number, summa
   if (pop.missing !== 0 || pop.covered !== pop.expected) return { verdict: "refused", code: "revision_layout_incomplete" };
   if (!o.execute) return { verdict: "ready" };
   // Past the drain's freshness bound the drain could no longer bind this catch-up: never write a marker for it.
-  if (now() >= o.evidence.catchupCreatedMs + BACKLOG_OPS_FRESH_BACKFILL_MS) return { verdict: "refused", code: "marker_deadline_passed" };
+  const deadline = o.evidence.catchupCreatedMs + BACKLOG_OPS_FRESH_BACKFILL_MS;
+  // A cheap early check (no further read once it has passed); the binding one is at writeAt below.
+  if (now() >= deadline) return { verdict: "refused", code: "marker_deadline_passed" };
   // The stop again, right before the write (it may have been written since the run began).
   try { if ((await readKey(o.store, fenceAuthorityStopKey(o.keyRoot))).kind !== "absent") return { verdict: "refused", code: "fence_authority_stopped" }; }
   catch { return { verdict: "refused", code: "marker_unreadable" }; }
   // The sweeper receipt again, at write time: the one proven above may have aged past rearmMaxAgeMs while the layout,
   // controls and population were verified (hours for a large org). The marker asserts rearmSweeper "live" when written.
-  const lateRefused = await sweeperUnproven(o, org, now);
-  if (lateRefused) return lateRefused;
-  const doc = orgMarkerDoc(org, now());
+  const late = await sweeperProof(o, org, now);
+  if (!late.ok) return late.refused;
+  // The final pre-write check, at ONE clock reading taken after every awaited read above (the stop, the late sweeper
+  // proof): both time bounds again, the catch-up deadline and the late receipt's age. Nothing is awaited from here to
+  // the PUT (the doc and its bytes are built synchronously), and the doc carries this same instant.
+  const writeAt = now();
+  if (!Number.isSafeInteger(writeAt) || writeAt >= deadline) return { verdict: "refused", code: "marker_deadline_passed" };
+  const lateAged = sweeperReceiptAged(o, late.receipt, writeAt);
+  if (lateAged) return lateAged;
+  const doc = orgMarkerDoc(org, writeAt);
   if (!validFor(doc, org)) return { verdict: "refused", code: "marker_write_failed" };
   const bytes = new TextEncoder().encode(JSON.stringify(doc));
   const ours = (r: Read) => r.kind === "present" && sameBytes(r.bytes, bytes) && validFor(parse(r.bytes), org);

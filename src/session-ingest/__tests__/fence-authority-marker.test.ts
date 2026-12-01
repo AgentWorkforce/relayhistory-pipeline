@@ -9,7 +9,7 @@ import { ObjectStoreError, objectKey, readAll, type ObjectStore } from "../../sh
 import { fenceAuthorityStopKey, newFence, orgFenceAuthorityKey, recordGeneration, s3LedgerObjects, validOrgFenceAuthority } from "../ledger-s3.ts";
 import { ledgerHomeKey, ledgerRoutedStore } from "../ledger-store.ts";
 import type { BackfillFingerprint, BackfillSql } from "../upload-fence-backfill.ts";
-import type { freshSweeperPass, RearmPassExpectation } from "../rearm-sweeper-receipt.ts";
+import { REARM_RECEIPT_FUTURE_SKEW_MS, type freshSweeperPass, type RearmPassExpectation } from "../rearm-sweeper-receipt.ts";
 import {
   MARKER_ATTESTATIONS,
   MARKER_ATTEST_CLAUSE,
@@ -43,7 +43,8 @@ const REARM: RearmPassExpectation = { orgs: null, bucket: "96bulls-locker-000000
   revisions: { imageDigests: [`sha256:${"a".repeat(64)}`] } };
 const EVIDENCE: MarkerEvidence = { fingerprint: FP, revisionsWritten: 0, catchupCreatedMs: CREATED, rearm: REARM, rearmMaxAgeMs: 3600_000 };
 const cleanVerify = async () => ({ listed: 3, legacy_shards: 0, entries: 0, merged: 0, would_merge: 0, shards: 0, invalid: 0, failed: 0, verified: 0, missing: 0 });
-const passOk: typeof freshSweeperPass = async () => ({ ok: true, ageMs: 1, receipt: {} as never });
+/** A proven pass whose receipt finished 1 ms before the clock it was asked at (the marker re-judges finishedAtMs). */
+const passOk: typeof freshSweeperPass = async (_store, _root, _org, nowMs) => ({ ok: true, ageMs: 1, receipt: { finishedAtMs: nowMs - 1 } as never });
 
 /** A read-only SQL client answering the fingerprint's and the controls' reads, recording every statement. The population
  * rows come through cursors (DECLARE / FETCH / CLOSE), each LIMITed by its $2 as the SQL is. */
@@ -154,7 +155,7 @@ test("the SQL proof: any fingerprint field moved, or a control at or after the c
 
 test("rearmSweeper live is proven per org by freshSweeperPass against the expectation; any refusal is rearm_sweeper_unproven", async () => {
   const seen: unknown[][] = [];
-  const spy: typeof freshSweeperPass = async (...a) => { seen.push(a.slice(1)); return { ok: true, ageMs: 1, receipt: {} as never }; };
+  const spy: typeof freshSweeperPass = async (...a) => { seen.push(a.slice(1)); return { ok: true, ageMs: 1, receipt: { finishedAtMs: NOW - 1 } as never }; };
   await exec(fresh(), { sweeperPass: spy });
   // Execute proves it twice: at the start and again at write time.
   expect(seen).toEqual([[ROOT, ORG1, NOW, 3600_000, REARM], [ROOT, ORG1, NOW, 3600_000, REARM]]);
@@ -224,7 +225,7 @@ test("the sweeper receipt is re-proven at write time: one that aged out during v
     let calls = 0;
     const pass: typeof freshSweeperPass = async () => {
       calls++;
-      if (calls === 1) return { ok: true, ageMs: 1, receipt: {} as never };
+      if (calls === 1) return { ok: true, ageMs: 1, receipt: { finishedAtMs: NOW - 1 } as never };
       if (late === "throw") throw new Error("access_denied");
       return late;
     };
@@ -236,7 +237,7 @@ test("the sweeper receipt is re-proven at write time: one that aged out during v
   }
   // A dry run proves it once and reports ready.
   let dryCalls = 0;
-  expect(await run(fresh(), { sweeperPass: async () => { dryCalls++; return { ok: true, ageMs: 1, receipt: {} as never }; } }))
+  expect(await run(fresh(), { sweeperPass: async () => { dryCalls++; return { ok: true, ageMs: 1, receipt: { finishedAtMs: NOW - 1 } as never }; } }))
     .toMatchObject({ orgs_ready: 1 });
   expect(dryCalls).toBe(1);
 });
@@ -700,7 +701,7 @@ test("the fork guard: a ledger bucket the Locker bucket's marker does not name r
   const { sql, log } = fakeSql();
   let passes = 0;
   const err = await codeOf(runMarkerTool(toolArgs("exec"), { env: routedEnv, credentials: { accessKeyId: "AKIA0000000000000000", secretAccessKey: "x" }, create: b.create,
-    sql, evidence: EVIDENCE, now: () => NOW, sweeperPass: async () => { passes++; return { ok: true, ageMs: 1, receipt: {} as never }; } } as never));
+    sql, evidence: EVIDENCE, now: () => NOW, sweeperPass: async () => { passes++; return { ok: true, ageMs: 1, receipt: { finishedAtMs: NOW - 1 } as never }; } } as never));
   expect(err).toBe("ledger_home_mismatch");
   expect(log).toEqual([]);
   expect(passes).toBe(0);
@@ -711,7 +712,7 @@ test("execute re-runs the ledger-home guard right before the marker PUT: a home 
   const setup = async () => { const b = twoBuckets(); await put(b.locker, ledgerHomeKey(ROOT), homeDoc(LEDGER)); await put(b.ledger, ledgerHomeKey(ROOT), homeDoc(LEDGER)); return b; };
   // The Locker bucket's marker moves to another ledger after the start-up guard passed (here, during the sweeper check).
   const moveMidRun = (b: ReturnType<typeof twoBuckets>) => (async () => { await put(b.locker, ledgerHomeKey(ROOT), homeDoc("96bulls-other-000000000000"));
-    return { ok: true, ageMs: 1, receipt: {} as never }; }) as never;
+    return { ok: true, ageMs: 1, receipt: { finishedAtMs: NOW - 1 } as never }; }) as never;
   const deps = (b: ReturnType<typeof twoBuckets>) => ({ env: routedEnv, credentials: { accessKeyId: "AKIA0000000000000000", secretAccessKey: "x" }, create: b.create,
     sql: fakeSql().sql, evidence: EVIDENCE, now: () => NOW, sweeperPass: moveMidRun(b) });
   // No clock moves: the guard runs before EVERY write, not once a minute.
@@ -728,9 +729,155 @@ test("execute re-runs the ledger-home guard right before the marker PUT: a home 
   expect(await get(c.locker, orgFenceAuthorityKey(ROOT, ORG1))).not.toBeNull();
 });
 
+test("execute: a TRANSIENT home-read failure at the pre-PUT recheck only (start-up guard passed) fails the run with ledger_home_unavailable, nothing written", async () => {
+  for (const [bucket, failure] of [["locker", () => new ObjectStoreError("transient", "fs", "503", { status: 503 })],
+    ["ledger", () => new ObjectStoreError("transient", "fs", "503", { status: 503 })], ["locker", () => new TypeError("fetch failed")]] as const) {
+    const b = twoBuckets();
+    await put(b.locker, ledgerHomeKey(ROOT), homeDoc(LEDGER));
+    await put(b.ledger, ledgerHomeKey(ROOT), homeDoc(LEDGER));
+    // The home read fails only once armed: after the start-up guard (it passes), during the sweeper check.
+    let armed = false, homeReads = 0, markerPuts = 0;
+    const flaky = (s: ObjectStore, fails: boolean) => wrap(s, {
+      getObject: async (key, range) => {
+        if (String(key) === ledgerHomeKey(ROOT)) { homeReads++; if (armed && fails) throw failure(); }
+        return s.getObject(key, range);
+      },
+      put: async (key, body, opts) => { if (String(key) === orgFenceAuthorityKey(ROOT, ORG1)) markerPuts++; return s.put(key, body, opts); },
+    });
+    const locker = flaky(b.locker, bucket === "locker"), ledger = flaky(b.ledger, bucket === "ledger");
+    const err = await codeOf(runMarkerTool(toolArgs("exec"), { env: routedEnv, credentials: { accessKeyId: "AKIA0000000000000000", secretAccessKey: "x" },
+      create: (c: { bucket: string }) => (c.bucket === LEDGER ? ledger : locker), sql: fakeSql().sql, evidence: EVIDENCE, now: () => NOW,
+      sweeperPass: async (...a) => { armed = true; return passOk(...a); } }));
+    expect(err).toBe("ledger_home_unavailable");
+    expect(homeReads).toBeGreaterThan(2);
+    expect(markerPuts).toBe(0);
+    expect(await get(b.locker, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+    expect(await get(b.ledger, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+  }
+});
+
 /** A store that behaves as `store` except where `over` says. */
 const wrap = (store: ObjectStore, over: Partial<ObjectStore>): ObjectStore => new Proxy(store, {
   get: (t, k) => (k in over ? (over as any)[k] : (t as any)[k]?.bind?.(t) ?? (t as any)[k]),
+});
+
+/**
+ * A clock that moves only when a test moves it, and a store that counts the marker PUTs reaching it and calls `onStopRead`
+ * on each read of the deployment-wide stop (the run's start-up read is n = 1, the pre-write re-read n = 2).
+ */
+function clocked(onStopRead: (n: number) => void = () => {}) {
+  const clock = { t: NOW };
+  const base = fresh();
+  const counts = { puts: 0, stopReads: 0 };
+  const store = wrap(base, {
+    put: async (key, body, opts) => { if (String(key) === orgFenceAuthorityKey(ROOT, ORG1)) counts.puts++; return base.put(key, body, opts); },
+    getObject: async (key, range) => { if (String(key) === fenceAuthorityStopKey(ROOT)) onStopRead(++counts.stopReads); return base.getObject(key, range); },
+  });
+  return { clock, base, store, counts, now: () => clock.t };
+}
+
+test("the final pre-write check: a deadline crossed DURING the late reads (stop re-read, late sweeper proof) refuses at the post-read clock, zero PUT", async () => {
+  const deadline = CREATED + BACKLOG_OPS_FRESH_BACKFILL_MS;
+  for (const at of [deadline, deadline + 1]) {
+    // (1) The clock crosses the deadline while the stop is re-read: the early check passed before that read.
+    const a = clocked((n) => { if (n === 2) a.clock.t = at; });
+    const sa = await exec(a.store, { now: a.now });
+    expect(a.counts.stopReads).toBe(2);
+    expect(sa).toMatchObject({ orgs_refused: 1, orgs_written: 0, refused_codes: { marker_deadline_passed: 1 } });
+    expect(a.counts.puts).toBe(0);
+    expect(await get(a.base, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+    // (2) The clock crosses it inside the late sweeper proof, whose receipt stays fresh at every clock reading.
+    const b = clocked();
+    let calls = 0;
+    const sb = await exec(b.store, { now: b.now, sweeperPass: async () => {
+      calls++;
+      if (calls === 2) b.clock.t = at;
+      return { ok: true, ageMs: 1, receipt: { finishedAtMs: b.clock.t - 1 } as never };
+    } });
+    expect(calls).toBe(2);
+    expect(sb).toMatchObject({ orgs_refused: 1, orgs_written: 0, refused_codes: { marker_deadline_passed: 1 }, rearm_refusals: { stale: 0 } });
+    expect(b.counts.puts).toBe(0);
+    expect(await get(b.base, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+  }
+});
+
+test("the final pre-write check: a receipt that ages past rearmMaxAgeMs during the late read refuses stale at the post-read clock, zero PUT", async () => {
+  const maxAge = EVIDENCE.rearmMaxAgeMs;
+  // Fresh at the clock freshSweeperPass was given (finished 1 ms before it); the read itself takes longer than the max age.
+  const a = clocked();
+  let calls = 0;
+  const sa = await exec(a.store, { now: a.now, sweeperPass: async (_s, _r, _o, nowMs) => {
+    calls++;
+    const receipt = { finishedAtMs: nowMs - 1 } as never;
+    if (calls === 2) a.clock.t = nowMs + maxAge;
+    return { ok: true, ageMs: 1, receipt };
+  } });
+  expect(calls).toBe(2);
+  expect(a.clock.t).toBeLessThan(CREATED + BACKLOG_OPS_FRESH_BACKFILL_MS);
+  expect(sa).toMatchObject({ orgs_refused: 1, orgs_written: 0, refused_codes: { rearm_sweeper_unproven: 1 }, rearm_refusals: { stale: 1 } });
+  expect(a.counts.puts).toBe(0);
+  expect(await get(a.base, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+  // The first proof is re-judged after its read the same way: aged during it, the org refuses before any verification.
+  const b = clocked();
+  let verified = 0, firstCalls = 0;
+  const sb = await exec(b.store, { now: b.now, verify: async () => { verified++; return cleanVerify(); }, sweeperPass: async (_s, _r, _o, nowMs) => {
+    firstCalls++;
+    b.clock.t = nowMs + maxAge;
+    return { ok: true, ageMs: 1, receipt: { finishedAtMs: nowMs - 1 } as never };
+  } });
+  expect(sb).toMatchObject({ orgs_refused: 1, orgs_written: 0, refused_codes: { rearm_sweeper_unproven: 1 }, rearm_refusals: { stale: 1 } });
+  expect(firstCalls).toBe(1);
+  expect(verified).toBe(0);
+  expect(b.counts.puts).toBe(0);
+  // A receipt more than the future skew ahead of the write-time clock: future, zero PUT.
+  const c = clocked();
+  let cCalls = 0;
+  const sc = await exec(c.store, { now: c.now, sweeperPass: async (_s, _r, _o, nowMs) => {
+    cCalls++;
+    return { ok: true, ageMs: 0, receipt: { finishedAtMs: cCalls === 2 ? nowMs + REARM_RECEIPT_FUTURE_SKEW_MS + 1 : nowMs - 1 } as never };
+  } });
+  expect(sc).toMatchObject({ orgs_refused: 1, orgs_written: 0, refused_codes: { rearm_sweeper_unproven: 1 }, rearm_refusals: { future: 1 } });
+  expect(c.counts.puts).toBe(0);
+});
+
+test("the final pre-write check fails closed: a proven pass whose receipt has no valid finishedAtMs refuses malformed, zero PUT", async () => {
+  for (const receipt of [{}, undefined, null, { finishedAtMs: "1800000000000" }, { finishedAtMs: NOW - 0.5 }, { finishedAtMs: 0 }, { finishedAtMs: Number.NaN }]) {
+    for (const which of [1, 2]) {
+      const a = clocked();
+      let calls = 0, verified = 0;
+      const s = await exec(a.store, { now: a.now, verify: async () => { verified++; return cleanVerify(); }, sweeperPass: async (_s, _r, _o, nowMs) => {
+        calls++;
+        return { ok: true, ageMs: 1, receipt: (calls === which ? receipt : { finishedAtMs: nowMs - 1 }) as never };
+      } });
+      expect(s).toMatchObject({ orgs_refused: 1, orgs_written: 0, refused_codes: { rearm_sweeper_unproven: 1 }, rearm_refusals: { malformed: 1 } });
+      expect(calls).toBe(which);
+      expect(verified).toBe(which === 1 ? 0 : 1);
+      expect(a.counts.puts).toBe(0);
+      expect(await get(a.base, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+    }
+  }
+  // A dry run fails closed on it too.
+  expect(await run(fresh(), { sweeperPass: async () => ({ ok: true, ageMs: 1, receipt: {} as never }) }))
+    .toMatchObject({ orgs_ready: 0, orgs_refused: 1, rearm_refusals: { malformed: 1 } });
+});
+
+test("the final pre-write check, control: no clock advance writes once at NOW; a small advance during the late reads writes at the post-read clock", async () => {
+  const a = clocked();
+  expect(await exec(a.store, { now: a.now })).toMatchObject({ orgs_written: 1, orgs_refused: 0 });
+  expect(a.counts.puts).toBe(1);
+  expect(JSON.parse((await get(a.base, orgFenceAuthorityKey(ROOT, ORG1)))!)).toEqual(orgMarkerDoc(ORG1, NOW));
+  // The clock moves during the stop re-read and the late proof, both bounds still met: written, writtenAtMs the writeAt reading.
+  const b = clocked((n) => { if (n === 2) b.clock.t += 7; });
+  let calls = 0;
+  const sb = await exec(b.store, { now: b.now, sweeperPass: async (_s, _r, _o, nowMs) => {
+    calls++;
+    const receipt = { finishedAtMs: nowMs - 1 } as never;
+    if (calls === 2) b.clock.t += 5;
+    return { ok: true, ageMs: 1, receipt };
+  } });
+  expect(sb).toMatchObject({ orgs_written: 1, orgs_refused: 0 });
+  expect(b.counts.puts).toBe(1);
+  expect(JSON.parse((await get(b.base, orgFenceAuthorityKey(ROOT, ORG1)))!).writtenAtMs).toBe(NOW + 12);
 });
 
 test("the create-only race: lost to a valid marker for the org is present; to anything else, or to nothing on the re-read, a conflict", async () => {

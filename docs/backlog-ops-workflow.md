@@ -182,7 +182,8 @@ marker `<root>/.ledger/fence-authority/<org>.json` is written by these two modes
 - **Run time.** The layout verify lists the org's whole admission directory, in the dry run and again in the execute,
   inside the catch-up's 3-hour window that the drain also needs: for a large org, run them right after the catch-up.
   An execute writes no marker at or after the catch-up's created_at plus 3 hours (`marker_deadline_passed`): past that
-  the drain could no longer bind the same catch-up.
+  the drain could no longer bind the same catch-up. The deadline is checked last at one clock reading taken after the
+  final pre-write reads (the stop and the sweeper receipt), and the marker's `writtenAtMs` is that reading.
 - **Bindings.** `backfill_run` is the org's `backfill-catchup-execute` (never a refresh or a full run), under 3 hours
   old, all three sections complete with `failed` 0 and its `revisions_since_ms` equal to t from `full_backfill_run`,
   the phase A `backfill-execute` under 24 hours old and created before it. Both have exactly the run's scope, and the
@@ -249,7 +250,10 @@ marker `<root>/.ledger/fence-authority/<org>.json` is written by these two modes
   - The re-arm sweeper: `freshSweeperPass` (`rearm-sweeper-receipt.ts`) per org against the serving sweeper's
     expectation, else `rearm_sweeper_unproven` (the receipt's `rearm_refusals` counts why). An execute proves it twice:
     before the layout and population checks and again at write time, right before the PUT, so a receipt that aged past
-    `BACKLOG_OPS_REARM_MAX_AGE_SECONDS` while a large org was verified refuses instead of being written as "live". The expectation comes from
+    `BACKLOG_OPS_REARM_MAX_AGE_SECONDS` while a large org was verified refuses instead of being written as "live". Each
+    proof's receipt age is judged again at a clock read after its own store reads (`freshSweeperPass` reads the clock
+    before them); the write-time one at the same single clock reading that re-checks the deadline, after the last read
+    and with nothing awaited before the PUT. A receipt without a valid `finishedAtMs` refuses. The expectation comes from
     both protected environments, never from the store: variables `BACKLOG_OPS_REARM_NAMESPACE`,
     `BACKLOG_OPS_REARM_CRONJOB`, `BACKLOG_OPS_REARM_IMAGE_DIGESTS` (comma-separated `sha256:<64 hex>`) and
     `BACKLOG_OPS_REARM_MAX_AGE_SECONDS` (60 to 86400), and the secret `BACKLOG_OPS_REARM_ORGS` (the sweeper's effective
@@ -295,7 +299,8 @@ marker `<root>/.ledger/fence-authority/<org>.json` is written by these two modes
   64 KB) refuses the org (`marker_invalid_present`) and is never overwritten. Otherwise a create-only PUT
   (`If-None-Match: *`, SSE-KMS with the execute's key), read back and compared byte for byte
   (`marker_readback_mismatch` when the read returns anything else). Right before the PUT the ledger-home fork guard
-  runs again (a refusal fails the run with its `ledger_home_*` code and writes nothing). A readback GET that fails is
+  runs again (a refusal fails the run with its `ledger_home_*` code and writes nothing; a transient
+  `ledger_home_unavailable` there fails it too, with that code). A readback GET that fails is
   retried; if none succeeds the org refuses `marker_write_unconfirmed`. A PUT that fails without a conflict may still
   have landed, so it is read back the same way: the exact bytes written are `written`, nothing there
   `marker_write_failed`, an unreadable key `marker_write_unconfirmed`. Neither `marker_write_unconfirmed` nor

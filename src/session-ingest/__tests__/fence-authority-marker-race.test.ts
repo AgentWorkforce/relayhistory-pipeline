@@ -95,7 +95,7 @@ async function marker(store: ObjectStore, inWindow?: () => Promise<void>) {
     } };
   const s = await runFenceAuthorityMarker({ store: hooked, keyRoot: ROOT, orgs: [ORG], execute: true, attested: [...MARKER_ATTESTATIONS], sql: fakeSql(),
     evidence: EVIDENCE, now: () => NOW, verify: async () => ({ listed: 1, legacy_shards: 0, entries: 0, merged: 0, would_merge: 0, shards: 0, invalid: 0, failed: 0, verified: 0, missing: 0 }),
-    sweeperPass: async () => ({ ok: true, ageMs: 1, receipt: {} as never }) });
+    sweeperPass: async () => ({ ok: true, ageMs: 1, receipt: { finishedAtMs: NOW - 1 } as never }) });
   return { s, stopReads };
 }
 
