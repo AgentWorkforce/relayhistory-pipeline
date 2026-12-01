@@ -102,13 +102,14 @@ CREATE FUNCTION public.fx_hold_all(p_due boolean) RETURNS void LANGUAGE sql SECU
   INSERT INTO sessions.search_job_contention (job_id, epoch, first_contended_at, last_contended_at, contention_count, last_escalated_at, held_at, next_probe_at)
   SELECT j.id, (j.message->'payload'->>'epoch')::bigint, clock_timestamp() - interval '25 hours', clock_timestamp(), 100,
          clock_timestamp() - interval '10 minutes', clock_timestamp() - interval '1 hour',
-         CASE WHEN p_due THEN clock_timestamp() - interval '1 second' ELSE clock_timestamp() + interval '1 hour' END
+         CASE WHEN p_due THEN statement_timestamp() - interval '1 second' ELSE statement_timestamp() + interval '1 hour' END
     FROM sessions.pipeline_jobs j WHERE j.stage = 'search-index'
   ON CONFLICT (job_id) DO UPDATE SET held_at = EXCLUDED.held_at, next_probe_at = EXCLUDED.next_probe_at, epoch = EXCLUDED.epoch
 $$;
--- An hour passes for every hold: each held job's probe is due.
+-- An hour passes for every hold: each held job's probe is due, all at the SAME instant (statement_timestamp(), not the
+-- per-row clock_timestamp()), so equally due probes tie on next_probe_at and the claim's job_id tiebreak decides.
 CREATE FUNCTION public.fx_probe_due() RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$
-  UPDATE sessions.search_job_contention SET next_probe_at = clock_timestamp() - interval '1 second' WHERE held_at IS NOT NULL
+  UPDATE sessions.search_job_contention SET next_probe_at = statement_timestamp() - interval '1 second' WHERE held_at IS NOT NULL
 $$;
 -- The fleet probe bucket holds p_tokens, last refilled p_age_s ago.
 CREATE FUNCTION public.fx_budget(p_tokens numeric, p_age_s numeric) RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS $$
