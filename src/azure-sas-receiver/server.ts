@@ -1,4 +1,5 @@
 import http, { type Server } from "node:http";
+import { spawnSync } from "node:child_process";
 import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, statfsSync, unlinkSync, type BigIntStats } from "node:fs";
 import { createConnection } from "node:net";
 import { isAbsolute, join } from "node:path";
@@ -59,10 +60,10 @@ export async function startReceiver(config: Profile, paths = { control: CONTROL_
       // fixed utility shares ours; its exit does NOT release our retained FD.
       // Lock the directories themselves: no lockfile, PID, reaper or network-
       // namespace dependency. Never unlink a locked directory to recover it.
-      const result = Bun.spawnSync(["/usr/bin/flock", "--exclusive", "--nonblock", "0"], {
-        stdin: fd, stdout: "ignore", stderr: "pipe", env: { LANG: "C", PATH: "/usr/bin:/bin" }, timeout: 1000, maxBuffer: 1024,
+      const result = spawnSync("/usr/bin/flock", ["--exclusive", "--nonblock", "0"], {
+        stdio: [fd, "ignore", "pipe"], env: { LANG: "C", PATH: "/usr/bin:/bin" }, timeout: 1000, maxBuffer: 1024,
       });
-      need(result.exitCode === 0 && !result.signalCode);
+      need(result.status === 0 && !result.signal && !result.error);
       locks.push({ fd, path, identity });
     } catch (e) { closeSync(fd); throw e; }
   }
