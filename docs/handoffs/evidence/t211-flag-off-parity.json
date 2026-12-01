@@ -1,0 +1,454 @@
+{
+  "schema": "t211-flag-off-parity/v1",
+  "generator": "scripts/bench/t211-flag-off-parity.ts",
+  "note": "Complete ordered SQL text and unstripped structured search-index logs. Dynamic timestamps/latencies are capture facts, not equality keys.",
+  "captures": [
+    {
+      "ref": "main-d1d9e3b3017c803ccd0a6a35fef2136041ae8cde",
+      "legacy-key-only-requeue": {
+        "result": {
+          "batchItemFailures": []
+        },
+        "sql": {
+          "count": 7,
+          "sequenceSha256": "bad404bf2d08f2acceeda4b50db141295978ca9922db0b23061be2c540d4379d",
+          "queries": [
+            {
+              "index": 0,
+              "sha256": "e7dd6ca39ce650a461a378130b09b96dc9b9a396265a9090027dfb65d0c7ae0c",
+              "text": "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS ok"
+            },
+            {
+              "index": 1,
+              "sha256": "8f26e32e4d62588858cb920908c8202a52c391b7bbfbd5b1f7009e5df9d5a0d3",
+              "text": "SELECT p.manifest_key, coalesce(p.canonical_session_id,p.session_id) AS canonical_id, coalesce(d.event_projection_epoch, 0)::text AS event_epoch FROM sessions.session_index p LEFT JOIN LATERAL ( SELECT d.event_projection_epoch FROM sessions.session_directory d WHERE d.org_id=p.org_id AND d.workspace_id=p.workspace_id AND d.harness=p.harness AND d.session_id IN(coalesce(p.canonical_session_id,p.session_id),p.session_id) ORDER BY (d.session_id=coalesce(p.canonical_session_id,p.session_id)) DESC LIMIT 1 ) d ON true WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND p.session_id=$4 AND p.deleted_at IS NULL ORDER BY p.machine_id"
+            },
+            {
+              "index": 2,
+              "sha256": "0e9d9bd13a77c24ba99d4dc8ac114b3789ede6a9d0476c7fc8706c8cc3b30546",
+              "text": "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS ok"
+            },
+            {
+              "index": 3,
+              "sha256": "cd8d169a87f848a23615b9003b3f790c692b828560c1041123673ae5a00d8871",
+              "text": "SELECT manifest_key FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id"
+            },
+            {
+              "index": 4,
+              "sha256": "bcc24564875f5da37f8c02504d0ed4e1fe2ee63fbd40ccfe05261127c7d84203",
+              "text": "WITH captured AS MATERIALIZED ( SELECT m.source_session_id,m.epoch FROM sessions.session_directory_event_pending m WHERE m.org_id=$1 AND m.workspace_id=$2 AND m.harness=$3 AND m.source_session_id IN ( SELECT p.session_id FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL ) ), marker AS MATERIALIZED ( SELECT m.* FROM sessions.session_directory_event_pending m WHERE m.org_id=$1 AND m.workspace_id=$2 AND m.harness=$3 AND (m.source_session_id,m.epoch) IN(SELECT source_session_id,epoch FROM captured) ORDER BY source_session_id FOR UPDATE ), live AS MATERIALIZED ( SELECT d.org_id,d.workspace_id,d.harness,d.session_id FROM sessions.session_directory d,marker m WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id IN($4,$5) AND d.deleted_at IS NULL AND (SELECT count(*) FROM marker)=(SELECT count(*) FROM captured) ORDER BY (d.session_id=$4) DESC LIMIT 1 FOR UPDATE OF d ), sources AS ( SELECT jsonb_object_agg(p.manifest_key,p.revision::text) AS revisions,count(*) AS n, count(DISTINCT coalesce(p.canonical_session_id,p.session_id)) AS identities, min(coalesce(p.canonical_session_id,p.session_id)) AS canonical_id FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL ), updated AS ( UPDATE sessions.session_directory d SET event_count=$7::bigint,event_first_ts=$8::timestamptz,event_last_ts=$9::timestamptz, kinds=$10::text[],task_refs=$11::jsonb,task_title=$12, event_user_ids=$26::text[],event_machine_ids=$27::text[],event_models=$28::text[],event_project_id=$29,opening_event=$30::jsonb,event_project_event=$31::jsonb,project_requires_hydration=$32::boolean, input_tokens=$13::bigint,output_tokens=$14::bigint,reasoning_tokens=$15::bigint, cache_read_tokens=$16::bigint,cache_create_tokens=$17::bigint,cache_create_5m_tokens=$18::bigint,cache_create_1h_tokens=$19::bigint,cost_usd_micros=$20::bigint, work_status=$21,work_status_at=$22::timestamptz,event_projection_version=1,event_projection_ready=true,event_projected_at=now(),event_projection_sources=$6::jsonb, search_text=sessions.session_directory_search_text(d.title,$12,d.agent_name,d.project_id,d.git_repo,d.git_branch,d.model,d.short_summary) FROM live l,sources s WHERE d.org_id=l.org_id AND d.workspace_id=l.workspace_id AND d.harness=l.harness AND d.session_id=l.session_id AND s.revisions=$6::jsonb AND s.n=$23::integer AND s.identities=1 AND s.canonical_id=$4 AND d.event_projection_epoch=$24::bigint RETURNING d.org_id,d.workspace_id,d.harness,d.session_id ), clean_marker AS ( UPDATE sessions.session_directory_event_pending m SET dirty=false FROM updated u WHERE m.org_id=$1 AND m.workspace_id=$2 AND m.harness=$3 AND (m.source_session_id,m.epoch) IN(SELECT source_session_id,epoch FROM captured) ), drop_times AS ( DELETE FROM sessions.session_directory_event_times t USING updated u WHERE t.org_id=u.org_id AND t.workspace_id=u.workspace_id AND t.harness=u.harness AND t.session_id=u.session_id AND NOT(t.event_ts=ANY($25::timestamptz[])) ), put_times AS ( INSERT INTO sessions.session_directory_event_times(org_id,workspace_id,harness,session_id,event_ts) SELECT u.org_id,u.workspace_id,u.harness,u.session_id,x.ts FROM updated u,unnest($25::timestamptz[]) x(ts) ON CONFLICT DO NOTHING ) SELECT EXISTS(SELECT 1 FROM updated) AS written"
+            },
+            {
+              "index": 5,
+              "sha256": "979222f65a8720150c13416cb6b3e1180a42d1a01cbd6c068be9ac87fb5eb10d",
+              "text": "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid=to_regclass('sessions.session_directory') AND attname='recorded_catalog_title' AND NOT attisdropped) AS supported"
+            },
+            {
+              "index": 6,
+              "sha256": "548c0dafa29f95489589b7846687bad5176159973b202690c51dc91cd017e5ac",
+              "text": "WITH live AS MATERIALIZED ( SELECT d.org_id, d.workspace_id, d.harness, d.session_id, d.last_activity_at FROM sessions.session_directory AS d WHERE d.org_id = $1 AND d.workspace_id = $2 AND d.harness = $3 AND d.session_id = $4 AND d.deleted_at IS NULL FOR UPDATE ), updated AS ( UPDATE sessions.session_directory AS d SET recorded_catalog_title = CASE WHEN d.event_projection_ready AND d.event_projection_epoch=$19::bigint AND EXISTS(SELECT 1 FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND coalesce(p.canonical_session_id,p.session_id)=d.session_id AND p.deleted_at IS NULL) THEN $18::text ELSE d.recorded_catalog_title END, title = CASE WHEN d.event_projection_ready AND d.event_projection_epoch=$19::bigint AND EXISTS(SELECT 1 FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND coalesce(p.canonical_session_id,p.session_id)=d.session_id AND p.deleted_at IS NULL) THEN coalesce((SELECT b.title FROM sessions.session_briefs b WHERE b.org_id=d.org_id AND b.workspace_id=d.workspace_id AND b.harness=d.harness AND b.session_id=$20::text AND b.title IS NOT NULL AND b.engine_version NOT LIKE 'neon-backfill:%'), (SELECT p.title FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND p.deleted_at IS NULL ORDER BY p.last_activity_at DESC,p.revision DESC,p.machine_id DESC LIMIT 1), $18::text) ELSE d.title END, agent_names = $5::text[], catalog_models = $6::text[], project_key = $7, project_key_method = $8, initial_commit = $9, originator = $10, agent_version = $11, project_id = coalesce($12, d.project_id), git_repo = coalesce($13, d.git_repo), git_branch = coalesce($14, d.git_branch), -- The scalar agent the search RPC filters on: keep one already projected, -- else the first catalog agent, and rebuild the search document with it. agent_name = coalesce(d.agent_name, ($5::text[])[1]), agent_name_normalized = lower(btrim(coalesce(d.agent_name, ($5::text[])[1]))), search_text = sessions.session_directory_search_text( CASE WHEN d.event_projection_ready AND d.event_projection_epoch=$19::bigint AND EXISTS(SELECT 1 FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND coalesce(p.canonical_session_id,p.session_id)=d.session_id AND p.deleted_at IS NULL) THEN coalesce((SELECT b.title FROM sessions.session_briefs b WHERE b.org_id=d.org_id AND b.workspace_id=d.workspace_id AND b.harness=d.harness AND b.session_id=$20::text AND b.title IS NOT NULL AND b.engine_version NOT LIKE 'neon-backfill:%'), (SELECT p.title FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND p.deleted_at IS NULL ORDER BY p.last_activity_at DESC,p.revision DESC,p.machine_id DESC LIMIT 1), $18::text) ELSE d.title END, d.task_title, coalesce(d.agent_name, ($5::text[])[1]), coalesce($12, d.project_id), coalesce($13, d.git_repo), coalesce($14, d.git_branch), d.model, d.short_summary), catalog_projected_at = now() FROM live AS l WHERE d.org_id = l.org_id AND d.workspace_id = l.workspace_id AND d.harness = l.harness AND d.session_id = l.session_id RETURNING d.org_id ), drop_agents AS ( DELETE FROM sessions.session_directory_agents AS a USING live AS l WHERE a.org_id = l.org_id AND a.workspace_id = l.workspace_id AND a.harness = l.harness AND a.session_id = l.session_id AND NOT (a.agent_name_normalized = ANY ($15::text[])) ), put_agents AS ( INSERT INTO sessions.session_directory_agents (org_id, workspace_id, harness, session_id, agent_name, agent_name_normalized, last_activity_at) SELECT l.org_id, l.workspace_id, l.harness, l.session_id, x.name, lower(btrim(x.name)), l.last_activity_at FROM live AS l, unnest($5::text[]) AS x(name) ON CONFLICT (org_id, workspace_id, harness, session_id, agent_name_normalized) DO UPDATE SET agent_name = excluded.agent_name, last_activity_at = excluded.last_activity_at ), edges AS ( SELECT l.org_id, l.workspace_id, l.harness, l.session_id, e.uid, e.child FROM live AS l, unnest($16::text[], $17::text[]) AS e(uid, child) WHERE e.child IS NULL OR NOT EXISTS ( SELECT 1 FROM sessions.session_directory AS c WHERE c.org_id = l.org_id AND c.workspace_id = l.workspace_id AND c.harness = l.harness AND c.session_id = e.child AND c.deleted_at IS NOT NULL) ), drop_edges AS ( DELETE FROM sessions.session_directory_relationships AS r USING live AS l WHERE r.org_id = l.org_id AND r.workspace_id = l.workspace_id AND r.harness = l.harness AND r.parent_session_id = l.session_id AND NOT (r.relationship_uid IN (SELECT e.uid FROM edges AS e)) ), put_edges AS ( INSERT INTO sessions.session_directory_relationships (org_id, workspace_id, harness, parent_session_id, relationship_uid, child_session_id) SELECT e.org_id, e.workspace_id, e.harness, e.session_id, e.uid, e.child FROM edges AS e ON CONFLICT (org_id, workspace_id, harness, parent_session_id, relationship_uid) DO UPDATE SET child_session_id = excluded.child_session_id ) SELECT EXISTS (SELECT 1 FROM updated) AS written"
+            }
+          ]
+        },
+        "logs": [
+          {
+            "ts": "2026-12-01T10:12:36.223Z",
+            "level": "info",
+            "service": "96bulls",
+            "deployment": "selfhost",
+            "deployment_id": "local",
+            "message": "search index reconciled",
+            "stage": "search-index",
+            "org_id": "org_stream",
+            "workspace_id": "ws_stream",
+            "harness": "claude",
+            "session_id": "stream_parity",
+            "manifests": 1,
+            "count": 1,
+            "inserted": 0,
+            "deleted": 0,
+            "ok": true,
+            "source_read_ms": 2,
+            "index_scan_ms": 0,
+            "locked_apply_ms": 7,
+            "write_calls": 2,
+            "write_batches": 1,
+            "duration_ms": 9
+          }
+        ]
+      },
+      "normal-s3": {
+        "result": {
+          "batchItemFailures": []
+        },
+        "sql": {
+          "count": 7,
+          "sequenceSha256": "bad404bf2d08f2acceeda4b50db141295978ca9922db0b23061be2c540d4379d",
+          "queries": [
+            {
+              "index": 0,
+              "sha256": "e7dd6ca39ce650a461a378130b09b96dc9b9a396265a9090027dfb65d0c7ae0c",
+              "text": "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS ok"
+            },
+            {
+              "index": 1,
+              "sha256": "8f26e32e4d62588858cb920908c8202a52c391b7bbfbd5b1f7009e5df9d5a0d3",
+              "text": "SELECT p.manifest_key, coalesce(p.canonical_session_id,p.session_id) AS canonical_id, coalesce(d.event_projection_epoch, 0)::text AS event_epoch FROM sessions.session_index p LEFT JOIN LATERAL ( SELECT d.event_projection_epoch FROM sessions.session_directory d WHERE d.org_id=p.org_id AND d.workspace_id=p.workspace_id AND d.harness=p.harness AND d.session_id IN(coalesce(p.canonical_session_id,p.session_id),p.session_id) ORDER BY (d.session_id=coalesce(p.canonical_session_id,p.session_id)) DESC LIMIT 1 ) d ON true WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND p.session_id=$4 AND p.deleted_at IS NULL ORDER BY p.machine_id"
+            },
+            {
+              "index": 2,
+              "sha256": "0e9d9bd13a77c24ba99d4dc8ac114b3789ede6a9d0476c7fc8706c8cc3b30546",
+              "text": "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS ok"
+            },
+            {
+              "index": 3,
+              "sha256": "cd8d169a87f848a23615b9003b3f790c692b828560c1041123673ae5a00d8871",
+              "text": "SELECT manifest_key FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id"
+            },
+            {
+              "index": 4,
+              "sha256": "bcc24564875f5da37f8c02504d0ed4e1fe2ee63fbd40ccfe05261127c7d84203",
+              "text": "WITH captured AS MATERIALIZED ( SELECT m.source_session_id,m.epoch FROM sessions.session_directory_event_pending m WHERE m.org_id=$1 AND m.workspace_id=$2 AND m.harness=$3 AND m.source_session_id IN ( SELECT p.session_id FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL ) ), marker AS MATERIALIZED ( SELECT m.* FROM sessions.session_directory_event_pending m WHERE m.org_id=$1 AND m.workspace_id=$2 AND m.harness=$3 AND (m.source_session_id,m.epoch) IN(SELECT source_session_id,epoch FROM captured) ORDER BY source_session_id FOR UPDATE ), live AS MATERIALIZED ( SELECT d.org_id,d.workspace_id,d.harness,d.session_id FROM sessions.session_directory d,marker m WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id IN($4,$5) AND d.deleted_at IS NULL AND (SELECT count(*) FROM marker)=(SELECT count(*) FROM captured) ORDER BY (d.session_id=$4) DESC LIMIT 1 FOR UPDATE OF d ), sources AS ( SELECT jsonb_object_agg(p.manifest_key,p.revision::text) AS revisions,count(*) AS n, count(DISTINCT coalesce(p.canonical_session_id,p.session_id)) AS identities, min(coalesce(p.canonical_session_id,p.session_id)) AS canonical_id FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL ), updated AS ( UPDATE sessions.session_directory d SET event_count=$7::bigint,event_first_ts=$8::timestamptz,event_last_ts=$9::timestamptz, kinds=$10::text[],task_refs=$11::jsonb,task_title=$12, event_user_ids=$26::text[],event_machine_ids=$27::text[],event_models=$28::text[],event_project_id=$29,opening_event=$30::jsonb,event_project_event=$31::jsonb,project_requires_hydration=$32::boolean, input_tokens=$13::bigint,output_tokens=$14::bigint,reasoning_tokens=$15::bigint, cache_read_tokens=$16::bigint,cache_create_tokens=$17::bigint,cache_create_5m_tokens=$18::bigint,cache_create_1h_tokens=$19::bigint,cost_usd_micros=$20::bigint, work_status=$21,work_status_at=$22::timestamptz,event_projection_version=1,event_projection_ready=true,event_projected_at=now(),event_projection_sources=$6::jsonb, search_text=sessions.session_directory_search_text(d.title,$12,d.agent_name,d.project_id,d.git_repo,d.git_branch,d.model,d.short_summary) FROM live l,sources s WHERE d.org_id=l.org_id AND d.workspace_id=l.workspace_id AND d.harness=l.harness AND d.session_id=l.session_id AND s.revisions=$6::jsonb AND s.n=$23::integer AND s.identities=1 AND s.canonical_id=$4 AND d.event_projection_epoch=$24::bigint RETURNING d.org_id,d.workspace_id,d.harness,d.session_id ), clean_marker AS ( UPDATE sessions.session_directory_event_pending m SET dirty=false FROM updated u WHERE m.org_id=$1 AND m.workspace_id=$2 AND m.harness=$3 AND (m.source_session_id,m.epoch) IN(SELECT source_session_id,epoch FROM captured) ), drop_times AS ( DELETE FROM sessions.session_directory_event_times t USING updated u WHERE t.org_id=u.org_id AND t.workspace_id=u.workspace_id AND t.harness=u.harness AND t.session_id=u.session_id AND NOT(t.event_ts=ANY($25::timestamptz[])) ), put_times AS ( INSERT INTO sessions.session_directory_event_times(org_id,workspace_id,harness,session_id,event_ts) SELECT u.org_id,u.workspace_id,u.harness,u.session_id,x.ts FROM updated u,unnest($25::timestamptz[]) x(ts) ON CONFLICT DO NOTHING ) SELECT EXISTS(SELECT 1 FROM updated) AS written"
+            },
+            {
+              "index": 5,
+              "sha256": "979222f65a8720150c13416cb6b3e1180a42d1a01cbd6c068be9ac87fb5eb10d",
+              "text": "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid=to_regclass('sessions.session_directory') AND attname='recorded_catalog_title' AND NOT attisdropped) AS supported"
+            },
+            {
+              "index": 6,
+              "sha256": "548c0dafa29f95489589b7846687bad5176159973b202690c51dc91cd017e5ac",
+              "text": "WITH live AS MATERIALIZED ( SELECT d.org_id, d.workspace_id, d.harness, d.session_id, d.last_activity_at FROM sessions.session_directory AS d WHERE d.org_id = $1 AND d.workspace_id = $2 AND d.harness = $3 AND d.session_id = $4 AND d.deleted_at IS NULL FOR UPDATE ), updated AS ( UPDATE sessions.session_directory AS d SET recorded_catalog_title = CASE WHEN d.event_projection_ready AND d.event_projection_epoch=$19::bigint AND EXISTS(SELECT 1 FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND coalesce(p.canonical_session_id,p.session_id)=d.session_id AND p.deleted_at IS NULL) THEN $18::text ELSE d.recorded_catalog_title END, title = CASE WHEN d.event_projection_ready AND d.event_projection_epoch=$19::bigint AND EXISTS(SELECT 1 FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND coalesce(p.canonical_session_id,p.session_id)=d.session_id AND p.deleted_at IS NULL) THEN coalesce((SELECT b.title FROM sessions.session_briefs b WHERE b.org_id=d.org_id AND b.workspace_id=d.workspace_id AND b.harness=d.harness AND b.session_id=$20::text AND b.title IS NOT NULL AND b.engine_version NOT LIKE 'neon-backfill:%'), (SELECT p.title FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND p.deleted_at IS NULL ORDER BY p.last_activity_at DESC,p.revision DESC,p.machine_id DESC LIMIT 1), $18::text) ELSE d.title END, agent_names = $5::text[], catalog_models = $6::text[], project_key = $7, project_key_method = $8, initial_commit = $9, originator = $10, agent_version = $11, project_id = coalesce($12, d.project_id), git_repo = coalesce($13, d.git_repo), git_branch = coalesce($14, d.git_branch), -- The scalar agent the search RPC filters on: keep one already projected, -- else the first catalog agent, and rebuild the search document with it. agent_name = coalesce(d.agent_name, ($5::text[])[1]), agent_name_normalized = lower(btrim(coalesce(d.agent_name, ($5::text[])[1]))), search_text = sessions.session_directory_search_text( CASE WHEN d.event_projection_ready AND d.event_projection_epoch=$19::bigint AND EXISTS(SELECT 1 FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND coalesce(p.canonical_session_id,p.session_id)=d.session_id AND p.deleted_at IS NULL) THEN coalesce((SELECT b.title FROM sessions.session_briefs b WHERE b.org_id=d.org_id AND b.workspace_id=d.workspace_id AND b.harness=d.harness AND b.session_id=$20::text AND b.title IS NOT NULL AND b.engine_version NOT LIKE 'neon-backfill:%'), (SELECT p.title FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND p.deleted_at IS NULL ORDER BY p.last_activity_at DESC,p.revision DESC,p.machine_id DESC LIMIT 1), $18::text) ELSE d.title END, d.task_title, coalesce(d.agent_name, ($5::text[])[1]), coalesce($12, d.project_id), coalesce($13, d.git_repo), coalesce($14, d.git_branch), d.model, d.short_summary), catalog_projected_at = now() FROM live AS l WHERE d.org_id = l.org_id AND d.workspace_id = l.workspace_id AND d.harness = l.harness AND d.session_id = l.session_id RETURNING d.org_id ), drop_agents AS ( DELETE FROM sessions.session_directory_agents AS a USING live AS l WHERE a.org_id = l.org_id AND a.workspace_id = l.workspace_id AND a.harness = l.harness AND a.session_id = l.session_id AND NOT (a.agent_name_normalized = ANY ($15::text[])) ), put_agents AS ( INSERT INTO sessions.session_directory_agents (org_id, workspace_id, harness, session_id, agent_name, agent_name_normalized, last_activity_at) SELECT l.org_id, l.workspace_id, l.harness, l.session_id, x.name, lower(btrim(x.name)), l.last_activity_at FROM live AS l, unnest($5::text[]) AS x(name) ON CONFLICT (org_id, workspace_id, harness, session_id, agent_name_normalized) DO UPDATE SET agent_name = excluded.agent_name, last_activity_at = excluded.last_activity_at ), edges AS ( SELECT l.org_id, l.workspace_id, l.harness, l.session_id, e.uid, e.child FROM live AS l, unnest($16::text[], $17::text[]) AS e(uid, child) WHERE e.child IS NULL OR NOT EXISTS ( SELECT 1 FROM sessions.session_directory AS c WHERE c.org_id = l.org_id AND c.workspace_id = l.workspace_id AND c.harness = l.harness AND c.session_id = e.child AND c.deleted_at IS NOT NULL) ), drop_edges AS ( DELETE FROM sessions.session_directory_relationships AS r USING live AS l WHERE r.org_id = l.org_id AND r.workspace_id = l.workspace_id AND r.harness = l.harness AND r.parent_session_id = l.session_id AND NOT (r.relationship_uid IN (SELECT e.uid FROM edges AS e)) ), put_edges AS ( INSERT INTO sessions.session_directory_relationships (org_id, workspace_id, harness, parent_session_id, relationship_uid, child_session_id) SELECT e.org_id, e.workspace_id, e.harness, e.session_id, e.uid, e.child FROM edges AS e ON CONFLICT (org_id, workspace_id, harness, parent_session_id, relationship_uid) DO UPDATE SET child_session_id = excluded.child_session_id ) SELECT EXISTS (SELECT 1 FROM updated) AS written"
+            }
+          ]
+        },
+        "logs": [
+          {
+            "ts": "2026-12-01T10:12:36.244Z",
+            "level": "info",
+            "service": "96bulls",
+            "deployment": "selfhost",
+            "deployment_id": "local",
+            "message": "search index reconciled",
+            "stage": "search-index",
+            "org_id": "org_stream",
+            "workspace_id": "ws_stream",
+            "harness": "claude",
+            "session_id": "stream_parity",
+            "manifests": 1,
+            "count": 1,
+            "inserted": 0,
+            "deleted": 0,
+            "ok": true,
+            "source_read_ms": 3,
+            "index_scan_ms": 0,
+            "locked_apply_ms": 6,
+            "write_calls": 2,
+            "write_batches": 1,
+            "duration_ms": 9
+          }
+        ]
+      }
+    },
+    {
+      "ref": "deployed-d97284b25ab96b4481e8bc0a0186e0fc104ddeaa",
+      "legacy-key-only-requeue": {
+        "result": {
+          "batchItemFailures": []
+        },
+        "sql": {
+          "count": 7,
+          "sequenceSha256": "bad404bf2d08f2acceeda4b50db141295978ca9922db0b23061be2c540d4379d",
+          "queries": [
+            {
+              "index": 0,
+              "sha256": "e7dd6ca39ce650a461a378130b09b96dc9b9a396265a9090027dfb65d0c7ae0c",
+              "text": "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS ok"
+            },
+            {
+              "index": 1,
+              "sha256": "8f26e32e4d62588858cb920908c8202a52c391b7bbfbd5b1f7009e5df9d5a0d3",
+              "text": "SELECT p.manifest_key, coalesce(p.canonical_session_id,p.session_id) AS canonical_id, coalesce(d.event_projection_epoch, 0)::text AS event_epoch FROM sessions.session_index p LEFT JOIN LATERAL ( SELECT d.event_projection_epoch FROM sessions.session_directory d WHERE d.org_id=p.org_id AND d.workspace_id=p.workspace_id AND d.harness=p.harness AND d.session_id IN(coalesce(p.canonical_session_id,p.session_id),p.session_id) ORDER BY (d.session_id=coalesce(p.canonical_session_id,p.session_id)) DESC LIMIT 1 ) d ON true WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND p.session_id=$4 AND p.deleted_at IS NULL ORDER BY p.machine_id"
+            },
+            {
+              "index": 2,
+              "sha256": "0e9d9bd13a77c24ba99d4dc8ac114b3789ede6a9d0476c7fc8706c8cc3b30546",
+              "text": "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS ok"
+            },
+            {
+              "index": 3,
+              "sha256": "cd8d169a87f848a23615b9003b3f790c692b828560c1041123673ae5a00d8871",
+              "text": "SELECT manifest_key FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id"
+            },
+            {
+              "index": 4,
+              "sha256": "bcc24564875f5da37f8c02504d0ed4e1fe2ee63fbd40ccfe05261127c7d84203",
+              "text": "WITH captured AS MATERIALIZED ( SELECT m.source_session_id,m.epoch FROM sessions.session_directory_event_pending m WHERE m.org_id=$1 AND m.workspace_id=$2 AND m.harness=$3 AND m.source_session_id IN ( SELECT p.session_id FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL ) ), marker AS MATERIALIZED ( SELECT m.* FROM sessions.session_directory_event_pending m WHERE m.org_id=$1 AND m.workspace_id=$2 AND m.harness=$3 AND (m.source_session_id,m.epoch) IN(SELECT source_session_id,epoch FROM captured) ORDER BY source_session_id FOR UPDATE ), live AS MATERIALIZED ( SELECT d.org_id,d.workspace_id,d.harness,d.session_id FROM sessions.session_directory d,marker m WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id IN($4,$5) AND d.deleted_at IS NULL AND (SELECT count(*) FROM marker)=(SELECT count(*) FROM captured) ORDER BY (d.session_id=$4) DESC LIMIT 1 FOR UPDATE OF d ), sources AS ( SELECT jsonb_object_agg(p.manifest_key,p.revision::text) AS revisions,count(*) AS n, count(DISTINCT coalesce(p.canonical_session_id,p.session_id)) AS identities, min(coalesce(p.canonical_session_id,p.session_id)) AS canonical_id FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL ), updated AS ( UPDATE sessions.session_directory d SET event_count=$7::bigint,event_first_ts=$8::timestamptz,event_last_ts=$9::timestamptz, kinds=$10::text[],task_refs=$11::jsonb,task_title=$12, event_user_ids=$26::text[],event_machine_ids=$27::text[],event_models=$28::text[],event_project_id=$29,opening_event=$30::jsonb,event_project_event=$31::jsonb,project_requires_hydration=$32::boolean, input_tokens=$13::bigint,output_tokens=$14::bigint,reasoning_tokens=$15::bigint, cache_read_tokens=$16::bigint,cache_create_tokens=$17::bigint,cache_create_5m_tokens=$18::bigint,cache_create_1h_tokens=$19::bigint,cost_usd_micros=$20::bigint, work_status=$21,work_status_at=$22::timestamptz,event_projection_version=1,event_projection_ready=true,event_projected_at=now(),event_projection_sources=$6::jsonb, search_text=sessions.session_directory_search_text(d.title,$12,d.agent_name,d.project_id,d.git_repo,d.git_branch,d.model,d.short_summary) FROM live l,sources s WHERE d.org_id=l.org_id AND d.workspace_id=l.workspace_id AND d.harness=l.harness AND d.session_id=l.session_id AND s.revisions=$6::jsonb AND s.n=$23::integer AND s.identities=1 AND s.canonical_id=$4 AND d.event_projection_epoch=$24::bigint RETURNING d.org_id,d.workspace_id,d.harness,d.session_id ), clean_marker AS ( UPDATE sessions.session_directory_event_pending m SET dirty=false FROM updated u WHERE m.org_id=$1 AND m.workspace_id=$2 AND m.harness=$3 AND (m.source_session_id,m.epoch) IN(SELECT source_session_id,epoch FROM captured) ), drop_times AS ( DELETE FROM sessions.session_directory_event_times t USING updated u WHERE t.org_id=u.org_id AND t.workspace_id=u.workspace_id AND t.harness=u.harness AND t.session_id=u.session_id AND NOT(t.event_ts=ANY($25::timestamptz[])) ), put_times AS ( INSERT INTO sessions.session_directory_event_times(org_id,workspace_id,harness,session_id,event_ts) SELECT u.org_id,u.workspace_id,u.harness,u.session_id,x.ts FROM updated u,unnest($25::timestamptz[]) x(ts) ON CONFLICT DO NOTHING ) SELECT EXISTS(SELECT 1 FROM updated) AS written"
+            },
+            {
+              "index": 5,
+              "sha256": "979222f65a8720150c13416cb6b3e1180a42d1a01cbd6c068be9ac87fb5eb10d",
+              "text": "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid=to_regclass('sessions.session_directory') AND attname='recorded_catalog_title' AND NOT attisdropped) AS supported"
+            },
+            {
+              "index": 6,
+              "sha256": "548c0dafa29f95489589b7846687bad5176159973b202690c51dc91cd017e5ac",
+              "text": "WITH live AS MATERIALIZED ( SELECT d.org_id, d.workspace_id, d.harness, d.session_id, d.last_activity_at FROM sessions.session_directory AS d WHERE d.org_id = $1 AND d.workspace_id = $2 AND d.harness = $3 AND d.session_id = $4 AND d.deleted_at IS NULL FOR UPDATE ), updated AS ( UPDATE sessions.session_directory AS d SET recorded_catalog_title = CASE WHEN d.event_projection_ready AND d.event_projection_epoch=$19::bigint AND EXISTS(SELECT 1 FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND coalesce(p.canonical_session_id,p.session_id)=d.session_id AND p.deleted_at IS NULL) THEN $18::text ELSE d.recorded_catalog_title END, title = CASE WHEN d.event_projection_ready AND d.event_projection_epoch=$19::bigint AND EXISTS(SELECT 1 FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND coalesce(p.canonical_session_id,p.session_id)=d.session_id AND p.deleted_at IS NULL) THEN coalesce((SELECT b.title FROM sessions.session_briefs b WHERE b.org_id=d.org_id AND b.workspace_id=d.workspace_id AND b.harness=d.harness AND b.session_id=$20::text AND b.title IS NOT NULL AND b.engine_version NOT LIKE 'neon-backfill:%'), (SELECT p.title FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND p.deleted_at IS NULL ORDER BY p.last_activity_at DESC,p.revision DESC,p.machine_id DESC LIMIT 1), $18::text) ELSE d.title END, agent_names = $5::text[], catalog_models = $6::text[], project_key = $7, project_key_method = $8, initial_commit = $9, originator = $10, agent_version = $11, project_id = coalesce($12, d.project_id), git_repo = coalesce($13, d.git_repo), git_branch = coalesce($14, d.git_branch), -- The scalar agent the search RPC filters on: keep one already projected, -- else the first catalog agent, and rebuild the search document with it. agent_name = coalesce(d.agent_name, ($5::text[])[1]), agent_name_normalized = lower(btrim(coalesce(d.agent_name, ($5::text[])[1]))), search_text = sessions.session_directory_search_text( CASE WHEN d.event_projection_ready AND d.event_projection_epoch=$19::bigint AND EXISTS(SELECT 1 FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND coalesce(p.canonical_session_id,p.session_id)=d.session_id AND p.deleted_at IS NULL) THEN coalesce((SELECT b.title FROM sessions.session_briefs b WHERE b.org_id=d.org_id AND b.workspace_id=d.workspace_id AND b.harness=d.harness AND b.session_id=$20::text AND b.title IS NOT NULL AND b.engine_version NOT LIKE 'neon-backfill:%'), (SELECT p.title FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND p.deleted_at IS NULL ORDER BY p.last_activity_at DESC,p.revision DESC,p.machine_id DESC LIMIT 1), $18::text) ELSE d.title END, d.task_title, coalesce(d.agent_name, ($5::text[])[1]), coalesce($12, d.project_id), coalesce($13, d.git_repo), coalesce($14, d.git_branch), d.model, d.short_summary), catalog_projected_at = now() FROM live AS l WHERE d.org_id = l.org_id AND d.workspace_id = l.workspace_id AND d.harness = l.harness AND d.session_id = l.session_id RETURNING d.org_id ), drop_agents AS ( DELETE FROM sessions.session_directory_agents AS a USING live AS l WHERE a.org_id = l.org_id AND a.workspace_id = l.workspace_id AND a.harness = l.harness AND a.session_id = l.session_id AND NOT (a.agent_name_normalized = ANY ($15::text[])) ), put_agents AS ( INSERT INTO sessions.session_directory_agents (org_id, workspace_id, harness, session_id, agent_name, agent_name_normalized, last_activity_at) SELECT l.org_id, l.workspace_id, l.harness, l.session_id, x.name, lower(btrim(x.name)), l.last_activity_at FROM live AS l, unnest($5::text[]) AS x(name) ON CONFLICT (org_id, workspace_id, harness, session_id, agent_name_normalized) DO UPDATE SET agent_name = excluded.agent_name, last_activity_at = excluded.last_activity_at ), edges AS ( SELECT l.org_id, l.workspace_id, l.harness, l.session_id, e.uid, e.child FROM live AS l, unnest($16::text[], $17::text[]) AS e(uid, child) WHERE e.child IS NULL OR NOT EXISTS ( SELECT 1 FROM sessions.session_directory AS c WHERE c.org_id = l.org_id AND c.workspace_id = l.workspace_id AND c.harness = l.harness AND c.session_id = e.child AND c.deleted_at IS NOT NULL) ), drop_edges AS ( DELETE FROM sessions.session_directory_relationships AS r USING live AS l WHERE r.org_id = l.org_id AND r.workspace_id = l.workspace_id AND r.harness = l.harness AND r.parent_session_id = l.session_id AND NOT (r.relationship_uid IN (SELECT e.uid FROM edges AS e)) ), put_edges AS ( INSERT INTO sessions.session_directory_relationships (org_id, workspace_id, harness, parent_session_id, relationship_uid, child_session_id) SELECT e.org_id, e.workspace_id, e.harness, e.session_id, e.uid, e.child FROM edges AS e ON CONFLICT (org_id, workspace_id, harness, parent_session_id, relationship_uid) DO UPDATE SET child_session_id = excluded.child_session_id ) SELECT EXISTS (SELECT 1 FROM updated) AS written"
+            }
+          ]
+        },
+        "logs": [
+          {
+            "ts": "2026-12-01T10:12:38.470Z",
+            "level": "info",
+            "service": "96bulls",
+            "deployment": "selfhost",
+            "deployment_id": "local",
+            "message": "search index reconciled",
+            "stage": "search-index",
+            "org_id": "org_stream",
+            "workspace_id": "ws_stream",
+            "harness": "claude",
+            "session_id": "stream_parity",
+            "manifests": 1,
+            "count": 1,
+            "inserted": 0,
+            "deleted": 0,
+            "ok": true,
+            "source_read_ms": 2,
+            "index_scan_ms": 0,
+            "locked_apply_ms": 6,
+            "write_calls": 2,
+            "write_batches": 1,
+            "duration_ms": 8,
+            "queue_origin": "sweep"
+          }
+        ]
+      },
+      "normal-s3": {
+        "result": {
+          "batchItemFailures": []
+        },
+        "sql": {
+          "count": 7,
+          "sequenceSha256": "bad404bf2d08f2acceeda4b50db141295978ca9922db0b23061be2c540d4379d",
+          "queries": [
+            {
+              "index": 0,
+              "sha256": "e7dd6ca39ce650a461a378130b09b96dc9b9a396265a9090027dfb65d0c7ae0c",
+              "text": "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS ok"
+            },
+            {
+              "index": 1,
+              "sha256": "8f26e32e4d62588858cb920908c8202a52c391b7bbfbd5b1f7009e5df9d5a0d3",
+              "text": "SELECT p.manifest_key, coalesce(p.canonical_session_id,p.session_id) AS canonical_id, coalesce(d.event_projection_epoch, 0)::text AS event_epoch FROM sessions.session_index p LEFT JOIN LATERAL ( SELECT d.event_projection_epoch FROM sessions.session_directory d WHERE d.org_id=p.org_id AND d.workspace_id=p.workspace_id AND d.harness=p.harness AND d.session_id IN(coalesce(p.canonical_session_id,p.session_id),p.session_id) ORDER BY (d.session_id=coalesce(p.canonical_session_id,p.session_id)) DESC LIMIT 1 ) d ON true WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND p.session_id=$4 AND p.deleted_at IS NULL ORDER BY p.machine_id"
+            },
+            {
+              "index": 2,
+              "sha256": "0e9d9bd13a77c24ba99d4dc8ac114b3789ede6a9d0476c7fc8706c8cc3b30546",
+              "text": "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS ok"
+            },
+            {
+              "index": 3,
+              "sha256": "cd8d169a87f848a23615b9003b3f790c692b828560c1041123673ae5a00d8871",
+              "text": "SELECT manifest_key FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id"
+            },
+            {
+              "index": 4,
+              "sha256": "bcc24564875f5da37f8c02504d0ed4e1fe2ee63fbd40ccfe05261127c7d84203",
+              "text": "WITH captured AS MATERIALIZED ( SELECT m.source_session_id,m.epoch FROM sessions.session_directory_event_pending m WHERE m.org_id=$1 AND m.workspace_id=$2 AND m.harness=$3 AND m.source_session_id IN ( SELECT p.session_id FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL ) ), marker AS MATERIALIZED ( SELECT m.* FROM sessions.session_directory_event_pending m WHERE m.org_id=$1 AND m.workspace_id=$2 AND m.harness=$3 AND (m.source_session_id,m.epoch) IN(SELECT source_session_id,epoch FROM captured) ORDER BY source_session_id FOR UPDATE ), live AS MATERIALIZED ( SELECT d.org_id,d.workspace_id,d.harness,d.session_id FROM sessions.session_directory d,marker m WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id IN($4,$5) AND d.deleted_at IS NULL AND (SELECT count(*) FROM marker)=(SELECT count(*) FROM captured) ORDER BY (d.session_id=$4) DESC LIMIT 1 FOR UPDATE OF d ), sources AS ( SELECT jsonb_object_agg(p.manifest_key,p.revision::text) AS revisions,count(*) AS n, count(DISTINCT coalesce(p.canonical_session_id,p.session_id)) AS identities, min(coalesce(p.canonical_session_id,p.session_id)) AS canonical_id FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL ), updated AS ( UPDATE sessions.session_directory d SET event_count=$7::bigint,event_first_ts=$8::timestamptz,event_last_ts=$9::timestamptz, kinds=$10::text[],task_refs=$11::jsonb,task_title=$12, event_user_ids=$26::text[],event_machine_ids=$27::text[],event_models=$28::text[],event_project_id=$29,opening_event=$30::jsonb,event_project_event=$31::jsonb,project_requires_hydration=$32::boolean, input_tokens=$13::bigint,output_tokens=$14::bigint,reasoning_tokens=$15::bigint, cache_read_tokens=$16::bigint,cache_create_tokens=$17::bigint,cache_create_5m_tokens=$18::bigint,cache_create_1h_tokens=$19::bigint,cost_usd_micros=$20::bigint, work_status=$21,work_status_at=$22::timestamptz,event_projection_version=1,event_projection_ready=true,event_projected_at=now(),event_projection_sources=$6::jsonb, search_text=sessions.session_directory_search_text(d.title,$12,d.agent_name,d.project_id,d.git_repo,d.git_branch,d.model,d.short_summary) FROM live l,sources s WHERE d.org_id=l.org_id AND d.workspace_id=l.workspace_id AND d.harness=l.harness AND d.session_id=l.session_id AND s.revisions=$6::jsonb AND s.n=$23::integer AND s.identities=1 AND s.canonical_id=$4 AND d.event_projection_epoch=$24::bigint RETURNING d.org_id,d.workspace_id,d.harness,d.session_id ), clean_marker AS ( UPDATE sessions.session_directory_event_pending m SET dirty=false FROM updated u WHERE m.org_id=$1 AND m.workspace_id=$2 AND m.harness=$3 AND (m.source_session_id,m.epoch) IN(SELECT source_session_id,epoch FROM captured) ), drop_times AS ( DELETE FROM sessions.session_directory_event_times t USING updated u WHERE t.org_id=u.org_id AND t.workspace_id=u.workspace_id AND t.harness=u.harness AND t.session_id=u.session_id AND NOT(t.event_ts=ANY($25::timestamptz[])) ), put_times AS ( INSERT INTO sessions.session_directory_event_times(org_id,workspace_id,harness,session_id,event_ts) SELECT u.org_id,u.workspace_id,u.harness,u.session_id,x.ts FROM updated u,unnest($25::timestamptz[]) x(ts) ON CONFLICT DO NOTHING ) SELECT EXISTS(SELECT 1 FROM updated) AS written"
+            },
+            {
+              "index": 5,
+              "sha256": "979222f65a8720150c13416cb6b3e1180a42d1a01cbd6c068be9ac87fb5eb10d",
+              "text": "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid=to_regclass('sessions.session_directory') AND attname='recorded_catalog_title' AND NOT attisdropped) AS supported"
+            },
+            {
+              "index": 6,
+              "sha256": "548c0dafa29f95489589b7846687bad5176159973b202690c51dc91cd017e5ac",
+              "text": "WITH live AS MATERIALIZED ( SELECT d.org_id, d.workspace_id, d.harness, d.session_id, d.last_activity_at FROM sessions.session_directory AS d WHERE d.org_id = $1 AND d.workspace_id = $2 AND d.harness = $3 AND d.session_id = $4 AND d.deleted_at IS NULL FOR UPDATE ), updated AS ( UPDATE sessions.session_directory AS d SET recorded_catalog_title = CASE WHEN d.event_projection_ready AND d.event_projection_epoch=$19::bigint AND EXISTS(SELECT 1 FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND coalesce(p.canonical_session_id,p.session_id)=d.session_id AND p.deleted_at IS NULL) THEN $18::text ELSE d.recorded_catalog_title END, title = CASE WHEN d.event_projection_ready AND d.event_projection_epoch=$19::bigint AND EXISTS(SELECT 1 FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND coalesce(p.canonical_session_id,p.session_id)=d.session_id AND p.deleted_at IS NULL) THEN coalesce((SELECT b.title FROM sessions.session_briefs b WHERE b.org_id=d.org_id AND b.workspace_id=d.workspace_id AND b.harness=d.harness AND b.session_id=$20::text AND b.title IS NOT NULL AND b.engine_version NOT LIKE 'neon-backfill:%'), (SELECT p.title FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND p.deleted_at IS NULL ORDER BY p.last_activity_at DESC,p.revision DESC,p.machine_id DESC LIMIT 1), $18::text) ELSE d.title END, agent_names = $5::text[], catalog_models = $6::text[], project_key = $7, project_key_method = $8, initial_commit = $9, originator = $10, agent_version = $11, project_id = coalesce($12, d.project_id), git_repo = coalesce($13, d.git_repo), git_branch = coalesce($14, d.git_branch), -- The scalar agent the search RPC filters on: keep one already projected, -- else the first catalog agent, and rebuild the search document with it. agent_name = coalesce(d.agent_name, ($5::text[])[1]), agent_name_normalized = lower(btrim(coalesce(d.agent_name, ($5::text[])[1]))), search_text = sessions.session_directory_search_text( CASE WHEN d.event_projection_ready AND d.event_projection_epoch=$19::bigint AND EXISTS(SELECT 1 FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND coalesce(p.canonical_session_id,p.session_id)=d.session_id AND p.deleted_at IS NULL) THEN coalesce((SELECT b.title FROM sessions.session_briefs b WHERE b.org_id=d.org_id AND b.workspace_id=d.workspace_id AND b.harness=d.harness AND b.session_id=$20::text AND b.title IS NOT NULL AND b.engine_version NOT LIKE 'neon-backfill:%'), (SELECT p.title FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND p.deleted_at IS NULL ORDER BY p.last_activity_at DESC,p.revision DESC,p.machine_id DESC LIMIT 1), $18::text) ELSE d.title END, d.task_title, coalesce(d.agent_name, ($5::text[])[1]), coalesce($12, d.project_id), coalesce($13, d.git_repo), coalesce($14, d.git_branch), d.model, d.short_summary), catalog_projected_at = now() FROM live AS l WHERE d.org_id = l.org_id AND d.workspace_id = l.workspace_id AND d.harness = l.harness AND d.session_id = l.session_id RETURNING d.org_id ), drop_agents AS ( DELETE FROM sessions.session_directory_agents AS a USING live AS l WHERE a.org_id = l.org_id AND a.workspace_id = l.workspace_id AND a.harness = l.harness AND a.session_id = l.session_id AND NOT (a.agent_name_normalized = ANY ($15::text[])) ), put_agents AS ( INSERT INTO sessions.session_directory_agents (org_id, workspace_id, harness, session_id, agent_name, agent_name_normalized, last_activity_at) SELECT l.org_id, l.workspace_id, l.harness, l.session_id, x.name, lower(btrim(x.name)), l.last_activity_at FROM live AS l, unnest($5::text[]) AS x(name) ON CONFLICT (org_id, workspace_id, harness, session_id, agent_name_normalized) DO UPDATE SET agent_name = excluded.agent_name, last_activity_at = excluded.last_activity_at ), edges AS ( SELECT l.org_id, l.workspace_id, l.harness, l.session_id, e.uid, e.child FROM live AS l, unnest($16::text[], $17::text[]) AS e(uid, child) WHERE e.child IS NULL OR NOT EXISTS ( SELECT 1 FROM sessions.session_directory AS c WHERE c.org_id = l.org_id AND c.workspace_id = l.workspace_id AND c.harness = l.harness AND c.session_id = e.child AND c.deleted_at IS NOT NULL) ), drop_edges AS ( DELETE FROM sessions.session_directory_relationships AS r USING live AS l WHERE r.org_id = l.org_id AND r.workspace_id = l.workspace_id AND r.harness = l.harness AND r.parent_session_id = l.session_id AND NOT (r.relationship_uid IN (SELECT e.uid FROM edges AS e)) ), put_edges AS ( INSERT INTO sessions.session_directory_relationships (org_id, workspace_id, harness, parent_session_id, relationship_uid, child_session_id) SELECT e.org_id, e.workspace_id, e.harness, e.session_id, e.uid, e.child FROM edges AS e ON CONFLICT (org_id, workspace_id, harness, parent_session_id, relationship_uid) DO UPDATE SET child_session_id = excluded.child_session_id ) SELECT EXISTS (SELECT 1 FROM updated) AS written"
+            }
+          ]
+        },
+        "logs": [
+          {
+            "ts": "2026-12-01T10:12:38.490Z",
+            "level": "info",
+            "service": "96bulls",
+            "deployment": "selfhost",
+            "deployment_id": "local",
+            "message": "search index reconciled",
+            "stage": "search-index",
+            "org_id": "org_stream",
+            "workspace_id": "ws_stream",
+            "harness": "claude",
+            "session_id": "stream_parity",
+            "manifests": 1,
+            "count": 1,
+            "inserted": 0,
+            "deleted": 0,
+            "ok": true,
+            "source_read_ms": 2,
+            "index_scan_ms": 0,
+            "locked_apply_ms": 6,
+            "write_calls": 2,
+            "write_batches": 1,
+            "duration_ms": 8,
+            "s3_event_age_ms": 123158490,
+            "queue_origin": "s3"
+          }
+        ]
+      }
+    },
+    {
+      "ref": "successor-worktree",
+      "legacy-key-only-requeue": {
+        "result": {
+          "batchItemFailures": []
+        },
+        "sql": {
+          "count": 7,
+          "sequenceSha256": "bad404bf2d08f2acceeda4b50db141295978ca9922db0b23061be2c540d4379d",
+          "queries": [
+            {
+              "index": 0,
+              "sha256": "e7dd6ca39ce650a461a378130b09b96dc9b9a396265a9090027dfb65d0c7ae0c",
+              "text": "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS ok"
+            },
+            {
+              "index": 1,
+              "sha256": "8f26e32e4d62588858cb920908c8202a52c391b7bbfbd5b1f7009e5df9d5a0d3",
+              "text": "SELECT p.manifest_key, coalesce(p.canonical_session_id,p.session_id) AS canonical_id, coalesce(d.event_projection_epoch, 0)::text AS event_epoch FROM sessions.session_index p LEFT JOIN LATERAL ( SELECT d.event_projection_epoch FROM sessions.session_directory d WHERE d.org_id=p.org_id AND d.workspace_id=p.workspace_id AND d.harness=p.harness AND d.session_id IN(coalesce(p.canonical_session_id,p.session_id),p.session_id) ORDER BY (d.session_id=coalesce(p.canonical_session_id,p.session_id)) DESC LIMIT 1 ) d ON true WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND p.session_id=$4 AND p.deleted_at IS NULL ORDER BY p.machine_id"
+            },
+            {
+              "index": 2,
+              "sha256": "0e9d9bd13a77c24ba99d4dc8ac114b3789ede6a9d0476c7fc8706c8cc3b30546",
+              "text": "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS ok"
+            },
+            {
+              "index": 3,
+              "sha256": "cd8d169a87f848a23615b9003b3f790c692b828560c1041123673ae5a00d8871",
+              "text": "SELECT manifest_key FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id"
+            },
+            {
+              "index": 4,
+              "sha256": "bcc24564875f5da37f8c02504d0ed4e1fe2ee63fbd40ccfe05261127c7d84203",
+              "text": "WITH captured AS MATERIALIZED ( SELECT m.source_session_id,m.epoch FROM sessions.session_directory_event_pending m WHERE m.org_id=$1 AND m.workspace_id=$2 AND m.harness=$3 AND m.source_session_id IN ( SELECT p.session_id FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL ) ), marker AS MATERIALIZED ( SELECT m.* FROM sessions.session_directory_event_pending m WHERE m.org_id=$1 AND m.workspace_id=$2 AND m.harness=$3 AND (m.source_session_id,m.epoch) IN(SELECT source_session_id,epoch FROM captured) ORDER BY source_session_id FOR UPDATE ), live AS MATERIALIZED ( SELECT d.org_id,d.workspace_id,d.harness,d.session_id FROM sessions.session_directory d,marker m WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id IN($4,$5) AND d.deleted_at IS NULL AND (SELECT count(*) FROM marker)=(SELECT count(*) FROM captured) ORDER BY (d.session_id=$4) DESC LIMIT 1 FOR UPDATE OF d ), sources AS ( SELECT jsonb_object_agg(p.manifest_key,p.revision::text) AS revisions,count(*) AS n, count(DISTINCT coalesce(p.canonical_session_id,p.session_id)) AS identities, min(coalesce(p.canonical_session_id,p.session_id)) AS canonical_id FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL ), updated AS ( UPDATE sessions.session_directory d SET event_count=$7::bigint,event_first_ts=$8::timestamptz,event_last_ts=$9::timestamptz, kinds=$10::text[],task_refs=$11::jsonb,task_title=$12, event_user_ids=$26::text[],event_machine_ids=$27::text[],event_models=$28::text[],event_project_id=$29,opening_event=$30::jsonb,event_project_event=$31::jsonb,project_requires_hydration=$32::boolean, input_tokens=$13::bigint,output_tokens=$14::bigint,reasoning_tokens=$15::bigint, cache_read_tokens=$16::bigint,cache_create_tokens=$17::bigint,cache_create_5m_tokens=$18::bigint,cache_create_1h_tokens=$19::bigint,cost_usd_micros=$20::bigint, work_status=$21,work_status_at=$22::timestamptz,event_projection_version=1,event_projection_ready=true,event_projected_at=now(),event_projection_sources=$6::jsonb, search_text=sessions.session_directory_search_text(d.title,$12,d.agent_name,d.project_id,d.git_repo,d.git_branch,d.model,d.short_summary) FROM live l,sources s WHERE d.org_id=l.org_id AND d.workspace_id=l.workspace_id AND d.harness=l.harness AND d.session_id=l.session_id AND s.revisions=$6::jsonb AND s.n=$23::integer AND s.identities=1 AND s.canonical_id=$4 AND d.event_projection_epoch=$24::bigint RETURNING d.org_id,d.workspace_id,d.harness,d.session_id ), clean_marker AS ( UPDATE sessions.session_directory_event_pending m SET dirty=false FROM updated u WHERE m.org_id=$1 AND m.workspace_id=$2 AND m.harness=$3 AND (m.source_session_id,m.epoch) IN(SELECT source_session_id,epoch FROM captured) ), drop_times AS ( DELETE FROM sessions.session_directory_event_times t USING updated u WHERE t.org_id=u.org_id AND t.workspace_id=u.workspace_id AND t.harness=u.harness AND t.session_id=u.session_id AND NOT(t.event_ts=ANY($25::timestamptz[])) ), put_times AS ( INSERT INTO sessions.session_directory_event_times(org_id,workspace_id,harness,session_id,event_ts) SELECT u.org_id,u.workspace_id,u.harness,u.session_id,x.ts FROM updated u,unnest($25::timestamptz[]) x(ts) ON CONFLICT DO NOTHING ) SELECT EXISTS(SELECT 1 FROM updated) AS written"
+            },
+            {
+              "index": 5,
+              "sha256": "979222f65a8720150c13416cb6b3e1180a42d1a01cbd6c068be9ac87fb5eb10d",
+              "text": "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid=to_regclass('sessions.session_directory') AND attname='recorded_catalog_title' AND NOT attisdropped) AS supported"
+            },
+            {
+              "index": 6,
+              "sha256": "548c0dafa29f95489589b7846687bad5176159973b202690c51dc91cd017e5ac",
+              "text": "WITH live AS MATERIALIZED ( SELECT d.org_id, d.workspace_id, d.harness, d.session_id, d.last_activity_at FROM sessions.session_directory AS d WHERE d.org_id = $1 AND d.workspace_id = $2 AND d.harness = $3 AND d.session_id = $4 AND d.deleted_at IS NULL FOR UPDATE ), updated AS ( UPDATE sessions.session_directory AS d SET recorded_catalog_title = CASE WHEN d.event_projection_ready AND d.event_projection_epoch=$19::bigint AND EXISTS(SELECT 1 FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND coalesce(p.canonical_session_id,p.session_id)=d.session_id AND p.deleted_at IS NULL) THEN $18::text ELSE d.recorded_catalog_title END, title = CASE WHEN d.event_projection_ready AND d.event_projection_epoch=$19::bigint AND EXISTS(SELECT 1 FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND coalesce(p.canonical_session_id,p.session_id)=d.session_id AND p.deleted_at IS NULL) THEN coalesce((SELECT b.title FROM sessions.session_briefs b WHERE b.org_id=d.org_id AND b.workspace_id=d.workspace_id AND b.harness=d.harness AND b.session_id=$20::text AND b.title IS NOT NULL AND b.engine_version NOT LIKE 'neon-backfill:%'), (SELECT p.title FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND p.deleted_at IS NULL ORDER BY p.last_activity_at DESC,p.revision DESC,p.machine_id DESC LIMIT 1), $18::text) ELSE d.title END, agent_names = $5::text[], catalog_models = $6::text[], project_key = $7, project_key_method = $8, initial_commit = $9, originator = $10, agent_version = $11, project_id = coalesce($12, d.project_id), git_repo = coalesce($13, d.git_repo), git_branch = coalesce($14, d.git_branch), -- The scalar agent the search RPC filters on: keep one already projected, -- else the first catalog agent, and rebuild the search document with it. agent_name = coalesce(d.agent_name, ($5::text[])[1]), agent_name_normalized = lower(btrim(coalesce(d.agent_name, ($5::text[])[1]))), search_text = sessions.session_directory_search_text( CASE WHEN d.event_projection_ready AND d.event_projection_epoch=$19::bigint AND EXISTS(SELECT 1 FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND coalesce(p.canonical_session_id,p.session_id)=d.session_id AND p.deleted_at IS NULL) THEN coalesce((SELECT b.title FROM sessions.session_briefs b WHERE b.org_id=d.org_id AND b.workspace_id=d.workspace_id AND b.harness=d.harness AND b.session_id=$20::text AND b.title IS NOT NULL AND b.engine_version NOT LIKE 'neon-backfill:%'), (SELECT p.title FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND p.deleted_at IS NULL ORDER BY p.last_activity_at DESC,p.revision DESC,p.machine_id DESC LIMIT 1), $18::text) ELSE d.title END, d.task_title, coalesce(d.agent_name, ($5::text[])[1]), coalesce($12, d.project_id), coalesce($13, d.git_repo), coalesce($14, d.git_branch), d.model, d.short_summary), catalog_projected_at = now() FROM live AS l WHERE d.org_id = l.org_id AND d.workspace_id = l.workspace_id AND d.harness = l.harness AND d.session_id = l.session_id RETURNING d.org_id ), drop_agents AS ( DELETE FROM sessions.session_directory_agents AS a USING live AS l WHERE a.org_id = l.org_id AND a.workspace_id = l.workspace_id AND a.harness = l.harness AND a.session_id = l.session_id AND NOT (a.agent_name_normalized = ANY ($15::text[])) ), put_agents AS ( INSERT INTO sessions.session_directory_agents (org_id, workspace_id, harness, session_id, agent_name, agent_name_normalized, last_activity_at) SELECT l.org_id, l.workspace_id, l.harness, l.session_id, x.name, lower(btrim(x.name)), l.last_activity_at FROM live AS l, unnest($5::text[]) AS x(name) ON CONFLICT (org_id, workspace_id, harness, session_id, agent_name_normalized) DO UPDATE SET agent_name = excluded.agent_name, last_activity_at = excluded.last_activity_at ), edges AS ( SELECT l.org_id, l.workspace_id, l.harness, l.session_id, e.uid, e.child FROM live AS l, unnest($16::text[], $17::text[]) AS e(uid, child) WHERE e.child IS NULL OR NOT EXISTS ( SELECT 1 FROM sessions.session_directory AS c WHERE c.org_id = l.org_id AND c.workspace_id = l.workspace_id AND c.harness = l.harness AND c.session_id = e.child AND c.deleted_at IS NOT NULL) ), drop_edges AS ( DELETE FROM sessions.session_directory_relationships AS r USING live AS l WHERE r.org_id = l.org_id AND r.workspace_id = l.workspace_id AND r.harness = l.harness AND r.parent_session_id = l.session_id AND NOT (r.relationship_uid IN (SELECT e.uid FROM edges AS e)) ), put_edges AS ( INSERT INTO sessions.session_directory_relationships (org_id, workspace_id, harness, parent_session_id, relationship_uid, child_session_id) SELECT e.org_id, e.workspace_id, e.harness, e.session_id, e.uid, e.child FROM edges AS e ON CONFLICT (org_id, workspace_id, harness, parent_session_id, relationship_uid) DO UPDATE SET child_session_id = excluded.child_session_id ) SELECT EXISTS (SELECT 1 FROM updated) AS written"
+            }
+          ]
+        },
+        "logs": [
+          {
+            "ts": "2026-12-01T10:12:40.469Z",
+            "level": "info",
+            "service": "96bulls",
+            "deployment": "selfhost",
+            "deployment_id": "local",
+            "message": "search index reconciled",
+            "stage": "search-index",
+            "org_id": "org_stream",
+            "workspace_id": "ws_stream",
+            "harness": "claude",
+            "session_id": "stream_parity",
+            "manifests": 1,
+            "count": 1,
+            "inserted": 0,
+            "deleted": 0,
+            "ok": true,
+            "source_read_ms": 3,
+            "index_scan_ms": 0,
+            "locked_apply_ms": 6,
+            "write_calls": 2,
+            "write_batches": 1,
+            "duration_ms": 9,
+            "queue_origin": "sweep"
+          }
+        ]
+      },
+      "normal-s3": {
+        "result": {
+          "batchItemFailures": []
+        },
+        "sql": {
+          "count": 7,
+          "sequenceSha256": "bad404bf2d08f2acceeda4b50db141295978ca9922db0b23061be2c540d4379d",
+          "queries": [
+            {
+              "index": 0,
+              "sha256": "e7dd6ca39ce650a461a378130b09b96dc9b9a396265a9090027dfb65d0c7ae0c",
+              "text": "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS ok"
+            },
+            {
+              "index": 1,
+              "sha256": "8f26e32e4d62588858cb920908c8202a52c391b7bbfbd5b1f7009e5df9d5a0d3",
+              "text": "SELECT p.manifest_key, coalesce(p.canonical_session_id,p.session_id) AS canonical_id, coalesce(d.event_projection_epoch, 0)::text AS event_epoch FROM sessions.session_index p LEFT JOIN LATERAL ( SELECT d.event_projection_epoch FROM sessions.session_directory d WHERE d.org_id=p.org_id AND d.workspace_id=p.workspace_id AND d.harness=p.harness AND d.session_id IN(coalesce(p.canonical_session_id,p.session_id),p.session_id) ORDER BY (d.session_id=coalesce(p.canonical_session_id,p.session_id)) DESC LIMIT 1 ) d ON true WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND p.session_id=$4 AND p.deleted_at IS NULL ORDER BY p.machine_id"
+            },
+            {
+              "index": 2,
+              "sha256": "0e9d9bd13a77c24ba99d4dc8ac114b3789ede6a9d0476c7fc8706c8cc3b30546",
+              "text": "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0)) AS ok"
+            },
+            {
+              "index": 3,
+              "sha256": "cd8d169a87f848a23615b9003b3f790c692b828560c1041123673ae5a00d8871",
+              "text": "SELECT manifest_key FROM sessions.session_index WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id"
+            },
+            {
+              "index": 4,
+              "sha256": "bcc24564875f5da37f8c02504d0ed4e1fe2ee63fbd40ccfe05261127c7d84203",
+              "text": "WITH captured AS MATERIALIZED ( SELECT m.source_session_id,m.epoch FROM sessions.session_directory_event_pending m WHERE m.org_id=$1 AND m.workspace_id=$2 AND m.harness=$3 AND m.source_session_id IN ( SELECT p.session_id FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL ) ), marker AS MATERIALIZED ( SELECT m.* FROM sessions.session_directory_event_pending m WHERE m.org_id=$1 AND m.workspace_id=$2 AND m.harness=$3 AND (m.source_session_id,m.epoch) IN(SELECT source_session_id,epoch FROM captured) ORDER BY source_session_id FOR UPDATE ), live AS MATERIALIZED ( SELECT d.org_id,d.workspace_id,d.harness,d.session_id FROM sessions.session_directory d,marker m WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id IN($4,$5) AND d.deleted_at IS NULL AND (SELECT count(*) FROM marker)=(SELECT count(*) FROM captured) ORDER BY (d.session_id=$4) DESC LIMIT 1 FOR UPDATE OF d ), sources AS ( SELECT jsonb_object_agg(p.manifest_key,p.revision::text) AS revisions,count(*) AS n, count(DISTINCT coalesce(p.canonical_session_id,p.session_id)) AS identities, min(coalesce(p.canonical_session_id,p.session_id)) AS canonical_id FROM sessions.session_index p WHERE p.org_id=$1 AND p.workspace_id=$2 AND p.harness=$3 AND coalesce(p.canonical_session_id,p.session_id)=$4 AND p.deleted_at IS NULL ), updated AS ( UPDATE sessions.session_directory d SET event_count=$7::bigint,event_first_ts=$8::timestamptz,event_last_ts=$9::timestamptz, kinds=$10::text[],task_refs=$11::jsonb,task_title=$12, event_user_ids=$26::text[],event_machine_ids=$27::text[],event_models=$28::text[],event_project_id=$29,opening_event=$30::jsonb,event_project_event=$31::jsonb,project_requires_hydration=$32::boolean, input_tokens=$13::bigint,output_tokens=$14::bigint,reasoning_tokens=$15::bigint, cache_read_tokens=$16::bigint,cache_create_tokens=$17::bigint,cache_create_5m_tokens=$18::bigint,cache_create_1h_tokens=$19::bigint,cost_usd_micros=$20::bigint, work_status=$21,work_status_at=$22::timestamptz,event_projection_version=1,event_projection_ready=true,event_projected_at=now(),event_projection_sources=$6::jsonb, search_text=sessions.session_directory_search_text(d.title,$12,d.agent_name,d.project_id,d.git_repo,d.git_branch,d.model,d.short_summary) FROM live l,sources s WHERE d.org_id=l.org_id AND d.workspace_id=l.workspace_id AND d.harness=l.harness AND d.session_id=l.session_id AND s.revisions=$6::jsonb AND s.n=$23::integer AND s.identities=1 AND s.canonical_id=$4 AND d.event_projection_epoch=$24::bigint RETURNING d.org_id,d.workspace_id,d.harness,d.session_id ), clean_marker AS ( UPDATE sessions.session_directory_event_pending m SET dirty=false FROM updated u WHERE m.org_id=$1 AND m.workspace_id=$2 AND m.harness=$3 AND (m.source_session_id,m.epoch) IN(SELECT source_session_id,epoch FROM captured) ), drop_times AS ( DELETE FROM sessions.session_directory_event_times t USING updated u WHERE t.org_id=u.org_id AND t.workspace_id=u.workspace_id AND t.harness=u.harness AND t.session_id=u.session_id AND NOT(t.event_ts=ANY($25::timestamptz[])) ), put_times AS ( INSERT INTO sessions.session_directory_event_times(org_id,workspace_id,harness,session_id,event_ts) SELECT u.org_id,u.workspace_id,u.harness,u.session_id,x.ts FROM updated u,unnest($25::timestamptz[]) x(ts) ON CONFLICT DO NOTHING ) SELECT EXISTS(SELECT 1 FROM updated) AS written"
+            },
+            {
+              "index": 5,
+              "sha256": "979222f65a8720150c13416cb6b3e1180a42d1a01cbd6c068be9ac87fb5eb10d",
+              "text": "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid=to_regclass('sessions.session_directory') AND attname='recorded_catalog_title' AND NOT attisdropped) AS supported"
+            },
+            {
+              "index": 6,
+              "sha256": "548c0dafa29f95489589b7846687bad5176159973b202690c51dc91cd017e5ac",
+              "text": "WITH live AS MATERIALIZED ( SELECT d.org_id, d.workspace_id, d.harness, d.session_id, d.last_activity_at FROM sessions.session_directory AS d WHERE d.org_id = $1 AND d.workspace_id = $2 AND d.harness = $3 AND d.session_id = $4 AND d.deleted_at IS NULL FOR UPDATE ), updated AS ( UPDATE sessions.session_directory AS d SET recorded_catalog_title = CASE WHEN d.event_projection_ready AND d.event_projection_epoch=$19::bigint AND EXISTS(SELECT 1 FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND coalesce(p.canonical_session_id,p.session_id)=d.session_id AND p.deleted_at IS NULL) THEN $18::text ELSE d.recorded_catalog_title END, title = CASE WHEN d.event_projection_ready AND d.event_projection_epoch=$19::bigint AND EXISTS(SELECT 1 FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND coalesce(p.canonical_session_id,p.session_id)=d.session_id AND p.deleted_at IS NULL) THEN coalesce((SELECT b.title FROM sessions.session_briefs b WHERE b.org_id=d.org_id AND b.workspace_id=d.workspace_id AND b.harness=d.harness AND b.session_id=$20::text AND b.title IS NOT NULL AND b.engine_version NOT LIKE 'neon-backfill:%'), (SELECT p.title FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND p.deleted_at IS NULL ORDER BY p.last_activity_at DESC,p.revision DESC,p.machine_id DESC LIMIT 1), $18::text) ELSE d.title END, agent_names = $5::text[], catalog_models = $6::text[], project_key = $7, project_key_method = $8, initial_commit = $9, originator = $10, agent_version = $11, project_id = coalesce($12, d.project_id), git_repo = coalesce($13, d.git_repo), git_branch = coalesce($14, d.git_branch), -- The scalar agent the search RPC filters on: keep one already projected, -- else the first catalog agent, and rebuild the search document with it. agent_name = coalesce(d.agent_name, ($5::text[])[1]), agent_name_normalized = lower(btrim(coalesce(d.agent_name, ($5::text[])[1]))), search_text = sessions.session_directory_search_text( CASE WHEN d.event_projection_ready AND d.event_projection_epoch=$19::bigint AND EXISTS(SELECT 1 FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND coalesce(p.canonical_session_id,p.session_id)=d.session_id AND p.deleted_at IS NULL) THEN coalesce((SELECT b.title FROM sessions.session_briefs b WHERE b.org_id=d.org_id AND b.workspace_id=d.workspace_id AND b.harness=d.harness AND b.session_id=$20::text AND b.title IS NOT NULL AND b.engine_version NOT LIKE 'neon-backfill:%'), (SELECT p.title FROM sessions.session_index p WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id AND p.harness=d.harness AND p.session_id=$20::text AND p.deleted_at IS NULL ORDER BY p.last_activity_at DESC,p.revision DESC,p.machine_id DESC LIMIT 1), $18::text) ELSE d.title END, d.task_title, coalesce(d.agent_name, ($5::text[])[1]), coalesce($12, d.project_id), coalesce($13, d.git_repo), coalesce($14, d.git_branch), d.model, d.short_summary), catalog_projected_at = now() FROM live AS l WHERE d.org_id = l.org_id AND d.workspace_id = l.workspace_id AND d.harness = l.harness AND d.session_id = l.session_id RETURNING d.org_id ), drop_agents AS ( DELETE FROM sessions.session_directory_agents AS a USING live AS l WHERE a.org_id = l.org_id AND a.workspace_id = l.workspace_id AND a.harness = l.harness AND a.session_id = l.session_id AND NOT (a.agent_name_normalized = ANY ($15::text[])) ), put_agents AS ( INSERT INTO sessions.session_directory_agents (org_id, workspace_id, harness, session_id, agent_name, agent_name_normalized, last_activity_at) SELECT l.org_id, l.workspace_id, l.harness, l.session_id, x.name, lower(btrim(x.name)), l.last_activity_at FROM live AS l, unnest($5::text[]) AS x(name) ON CONFLICT (org_id, workspace_id, harness, session_id, agent_name_normalized) DO UPDATE SET agent_name = excluded.agent_name, last_activity_at = excluded.last_activity_at ), edges AS ( SELECT l.org_id, l.workspace_id, l.harness, l.session_id, e.uid, e.child FROM live AS l, unnest($16::text[], $17::text[]) AS e(uid, child) WHERE e.child IS NULL OR NOT EXISTS ( SELECT 1 FROM sessions.session_directory AS c WHERE c.org_id = l.org_id AND c.workspace_id = l.workspace_id AND c.harness = l.harness AND c.session_id = e.child AND c.deleted_at IS NOT NULL) ), drop_edges AS ( DELETE FROM sessions.session_directory_relationships AS r USING live AS l WHERE r.org_id = l.org_id AND r.workspace_id = l.workspace_id AND r.harness = l.harness AND r.parent_session_id = l.session_id AND NOT (r.relationship_uid IN (SELECT e.uid FROM edges AS e)) ), put_edges AS ( INSERT INTO sessions.session_directory_relationships (org_id, workspace_id, harness, parent_session_id, relationship_uid, child_session_id) SELECT e.org_id, e.workspace_id, e.harness, e.session_id, e.uid, e.child FROM edges AS e ON CONFLICT (org_id, workspace_id, harness, parent_session_id, relationship_uid) DO UPDATE SET child_session_id = excluded.child_session_id ) SELECT EXISTS (SELECT 1 FROM updated) AS written"
+            }
+          ]
+        },
+        "logs": [
+          {
+            "ts": "2026-12-01T10:12:40.490Z",
+            "level": "info",
+            "service": "96bulls",
+            "deployment": "selfhost",
+            "deployment_id": "local",
+            "message": "search index reconciled",
+            "stage": "search-index",
+            "org_id": "org_stream",
+            "workspace_id": "ws_stream",
+            "harness": "claude",
+            "session_id": "stream_parity",
+            "manifests": 1,
+            "count": 1,
+            "inserted": 0,
+            "deleted": 0,
+            "ok": true,
+            "source_read_ms": 2,
+            "index_scan_ms": 0,
+            "locked_apply_ms": 6,
+            "write_calls": 2,
+            "write_batches": 1,
+            "duration_ms": 8,
+            "s3_event_age_ms": 123160490,
+            "queue_origin": "s3"
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -78,10 +78,23 @@ describe("retry visibility off (default)", () => {
         await (rt.deps.pointer.db as unknown as { end(): Promise<void> }).end();
       }
     }
-    const sqs = [{ messageId: "m", body: "{}", receiptHandle: HANDLE, attributes: { SentTimestamp: "1" } }];
+    let unarmedReceiptHandleReads = 0;
+    const unarmed = { messageId: "m", body: "{}", attributes: { SentTimestamp: "1" } } as {
+      messageId: string; body: string; receiptHandle?: string; attributes: { SentTimestamp: string };
+    };
+    Object.defineProperty(unarmed, "receiptHandle", {
+      configurable: true,
+      enumerable: true,
+      get: () => { unarmedReceiptHandleReads++; return HANDLE; },
+    });
+    const sqs = [unarmed];
     // SentTimestamp reaches the consumer for event_age_ms (the backport's ecb5d981); the handle only when armed.
-    expect(queueRecords(sqs)).toEqual([{ messageId: "m", body: "{}", sentTimestamp: "1" }]);
+    const unarmedRecord = queueRecords(sqs)[0]!;
+    expect(unarmedRecord).toEqual({ messageId: "m", body: "{}", sentTimestamp: "1" });
+    expect(unarmedReceiptHandleReads).toBe(0);
+    expect(Object.hasOwn(unarmedRecord, "receiptHandle")).toBe(false);
     expect(queueRecords(sqs, true)).toEqual([{ messageId: "m", body: "{}", sentTimestamp: "1", receiptHandle: HANDLE }]);
+    expect(unarmedReceiptHandleReads).toBeGreaterThan(0);
   });
 
   test("the backport's grammar: integers 1..43200, anything else fails init naming the variable", () => {

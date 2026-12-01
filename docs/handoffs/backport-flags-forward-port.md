@@ -30,6 +30,12 @@ in the diff does not make it new T211 behavior:
 | Locked skip-current physical proof | Introduced by T211, flag-on only | With `SEARCH_INDEX_SKIP_CURRENT_ENABLED` off, the consumer supplies no proof: no extra proof SQL and no skip telemetry. |
 | Completion-fence per-RPC/deadline cap | Introduced during T211 qualification | Each post-COMMIT RPC is capped at 5 s and reduced by the remaining stream deadline; expiry leaves `needs_full=1` and fails retryably. |
 
+The exact flag-off comparison is retained in
+`docs/handoffs/evidence/t211-flag-off-parity.json`. For current main `d1d9e3b3`, deployed source
+`d97284b2`, and the successor worktree it records the complete ordered SQL strings and the unstripped
+structured search-index logs for both a normal S3 notification and a legacy key-only requeue. The
+reproducer is `scripts/bench/t211-flag-off-parity.ts`; it deliberately runs with `skipCurrent: false`.
+
 The 256 MiB number is an application reservation for eight near-limit bodies plus `readCapped`'s contiguous-copy
 factor. It is not a process-RSS ceiling. Runtime, allocator, stream-controller, SDK and socket memory are additional;
 the synthetic near-cap benchmark reports those machine-specific RSS observations separately.
