@@ -4,10 +4,11 @@ The hosted session-pipeline Lambda ran a backport line. It had three default-off
 have. They are ported here as behaviour, not as patches, because main's search stage and consumer have changed.
 
 Each flag keeps the backport's variable name and accepted values, and every flag is off by default. The original
-forward-port goldens compare each flag-off surface with its transcript recorded at base commit `9d1adf84`; that is
-not a claim that this cumulative branch is wholly identical to `9d1adf84`, because it also carries the deployed
-`d97284b2` forward-port and the separately classified T211 changes below. The current cumulative flag-off SQL and
-log comparison is the retained three-ref evidence named under “Cumulative source composition”.
+skip and staged-reconcile goldens compare those two flag-off surfaces with transcripts recorded at base commit
+`9d1adf84`; the retry-visibility tests do not use that provenance. This is not a claim that the cumulative branch is
+wholly identical to `9d1adf84`, because it also carries the deployed `d97284b2` forward-port and the separately
+classified T211 changes below. The current cumulative flag-off SQL and log comparison is the retained three-ref
+evidence named under “Cumulative source composition”.
 
 This change contains code, tests and docs only. It deploys nothing, and nothing in it turns a flag on.
 
@@ -302,8 +303,10 @@ checks for dependency/transaction wiring:
 
 ### The rest of the backport's streamed-reconcile protections
 
-The backport commits are e79df11b, 6264d119, 51f876b6 and c9a0c68e. They apply only to a hosted streamed pass,
-meaning a pass that carries the invocation's `streamSlot`. The self-host consumer's streamed pass is unchanged.
+The backport commits are e79df11b, 6264d119, 51f876b6 and c9a0c68e. The per-pass lock, marker, page and tail guards
+below apply to a hosted pass carrying the invocation's `streamSlot`. The batch-deadline guard is invocation-wide:
+after it fires, no remaining scope starts, whether its read would be whole or streamed. The self-host consumer's
+streamed pass is unchanged.
 
 - **Batch deadline requeue (`stream_batch_deadline`).** Once the invocation's stream deadline has passed, no
   further scope of an SQS batch starts, whole read or streamed. Each remaining scope is requeued with the

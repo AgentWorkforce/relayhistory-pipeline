@@ -414,6 +414,68 @@ describe("the owed marker until the Postgres outcome is durable", () => {
     expect(c.latestState()!.needs_full).toBe(1);
   }, 120_000);
 
+  test("a finalize callback resumed after its idle budget expired cannot clear the owed marker", async () => {
+    const c = await clocked();
+    const transact = c.rt.deps.search!.transact;
+    let transactions = 0;
+    let detachedSettled!: () => void;
+    const detachedDone = new Promise<void>((resolve) => { detachedSettled = resolve; });
+    c.rt.deps.search = {
+      ...c.rt.deps.search!,
+      transact: async (work) => {
+        const n = ++transactions;
+        try {
+          const result = await transact(work);
+          // Give finalize enough real time to enter its callback, set the idle timeout and acquire both locks.
+          if (n === 1) c.clock.ms = DEADLINE - 100;
+          return result;
+        } finally {
+          if (n === 2) detachedSettled();
+        }
+      },
+    };
+    let entered!: () => void;
+    let resume!: () => void;
+    const callbackEntered = new Promise<void>((resolve) => { entered = resolve; });
+    const resumed = new Promise<void>((resolve) => { resume = resolve; });
+    // The marker writes make reads 1-2. Finalize reads both keys after its locks; freeze its second read (4),
+    // then resume the detached callback only after the same budget used by the backend has expired.
+    const restore = stateReads(c, async (n, rows) => {
+      if (n === 4) { entered(); await resumed; }
+      return rows;
+    });
+    const stateInsert = c.r.fake.ch.insert.bind(c.r.fake.ch);
+    let clears = 0;
+    c.r.fake.ch.insert = (async (table: string, rows: Array<Record<string, unknown>>, o?: never) => {
+      if (table === SESSION_STATE_TABLE && rows.some((r) => r.needs_full === 0)) clears += 1;
+      return stateInsert(table, rows, o);
+    }) as never;
+    const pending = c.send(c.s3Messages.slice(0, 1));
+    await callbackEntered;
+    const timedOut = Symbol("test timeout");
+    const out = await Promise.race([
+      pending,
+      new Promise<typeof timedOut>((resolve) => setTimeout(() => resolve(timedOut), 500)),
+    ]);
+    expect(out).not.toBe(timedOut);
+    if (out === timedOut) throw new Error("finalize outlived its idle/deadline budget");
+    expect(transactions).toBe(2);
+    expect(out.result).toEqual({ batchItemFailures: [{ itemIdentifier: "s3-0" }] });
+    expect(clears).toBe(0);
+    expect(c.latestState()!.needs_full).toBe(1);
+    // Model the backend expiry with the same clock budget, then let the already-detached callback continue.
+    c.clock.ms = DEADLINE + 1;
+    resume();
+    const lateSettled = await Promise.race([
+      detachedDone.then(() => true),
+      new Promise<false>((resolve) => setTimeout(() => resolve(false), 500)),
+    ]);
+    restore();
+    expect(lateSettled).toBe(true);
+    expect(clears).toBe(0);
+    expect(c.latestState()!.needs_full).toBe(1);
+  }, 120_000);
+
   test("completion-fence ClickHouse reads and the clear use the remaining stream-deadline timeout", async () => {
     const c = await clocked();
     const select = c.r.fake.ch.select.bind(c.r.fake.ch);
@@ -443,8 +505,15 @@ describe("the owed marker until the Postgres outcome is durable", () => {
     expect(out.result).toEqual({ batchItemFailures: [] });
     expect(readTimeouts.slice(-2)).toEqual([1_234, 1_234]);
     expect(writeTimeouts).toEqual([1_234]);
+    const configSql = "SELECT set_config('statement_timeout',$1,true),set_config('idle_in_transaction_session_timeout',$1,true)";
+    const configIndex = c.r.sql.findIndex((q) => q.sql === configSql);
+    const firstFinalizeLock = c.r.sql.findIndex((q, i) => i > configIndex && String(q.sql).includes("pg_try_advisory_xact_lock"));
+    // Exact SQL makes the remaining-budget parameter govern both settings (a fixed idle literal is not equivalent),
+    // and the setting must be installed before either finalize lock is acquired.
     expect(c.r.sql.filter((q) => String(q.sql).includes("idle_in_transaction_session_timeout")))
-      .toEqual([expect.objectContaining({ params: ["1234ms"] })]);
+      .toEqual([{ sql: configSql, params: ["1234ms"] }]);
+    expect(configIndex).toBeGreaterThanOrEqual(0);
+    expect(firstFinalizeLock).toBeGreaterThan(configIndex);
     expect(c.latestState()!.needs_full).toBe(0);
   }, 120_000);
 
