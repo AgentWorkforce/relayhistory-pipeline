@@ -299,8 +299,9 @@ marker `<root>/.ledger/fence-authority/<org>.json` is written by these two modes
   64 KB) refuses the org (`marker_invalid_present`) and is never overwritten. Otherwise a create-only PUT
   (`If-None-Match: *`, SSE-KMS with the execute's key), read back and compared byte for byte
   (`marker_readback_mismatch` when the read returns anything else). Right before the PUT the ledger-home fork guard
-  runs again (a refusal fails the run with its `ledger_home_*` code and writes nothing; a transient
-  `ledger_home_unavailable` there fails it too, with that code). A readback GET that fails is
+  runs again, before the final deadline and receipt-age check, so its reads cannot outrun either bound (a refusal,
+  a transient `ledger_home_unavailable` included, fails the run with its `ledger_home_*` code and writes nothing);
+  nothing is awaited between that final check and the PUT. A readback GET that fails is
   retried; if none succeeds the org refuses `marker_write_unconfirmed`. A PUT that fails without a conflict may still
   have landed, so it is read back the same way: the exact bytes written are `written`, nothing there
   `marker_write_failed`, an unreadable key `marker_write_unconfirmed`. Neither `marker_write_unconfirmed` nor

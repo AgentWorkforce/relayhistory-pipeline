@@ -255,6 +255,12 @@ export interface MarkerRunOptions {
   verify?: (org: string) => Promise<ReshardSummary>;
   /** freshSweeperPass (tests); default rearm-sweeper-receipt.ts. */
   sweeperPass?: typeof freshSweeperPass;
+  /**
+   * Execute only: awaited after every other pre-write read and BEFORE the final freshness check (writeAt), so nothing it
+   * awaits can carry the clock past the deadline or the receipt's age unnoticed. The tool passes its ledger-home fork
+   * guard here. A throw aborts the run (nothing written) with that error.
+   */
+  preWrite?: () => Promise<void>;
   concurrency?: number;
   /** Tests: the population cap per row kind (default MARKER_POPULATION_MAX_ROWS) and the cursor batch (default MARKER_POPULATION_FETCH_ROWS). */
   populationMaxRows?: number;
@@ -619,9 +625,11 @@ async function oneOrg(o: MarkerRunOptions, org: string, now: () => number, summa
   // controls and population were verified (hours for a large org). The marker asserts rearmSweeper "live" when written.
   const late = await sweeperProof(o, org, now);
   if (!late.ok) return late.refused;
+  // The caller's own pre-write guard (the tool's ledger-home check), still before the final clock reading.
+  if (o.preWrite) await o.preWrite();
   // The final pre-write check, at ONE clock reading taken after every awaited read above (the stop, the late sweeper
-  // proof): both time bounds again, the catch-up deadline and the late receipt's age. Nothing is awaited from here to
-  // the PUT (the doc and its bytes are built synchronously), and the doc carries this same instant.
+  // proof, the pre-write guard): both time bounds again, the catch-up deadline and the late receipt's age. Nothing is
+  // awaited from here to the PUT (the doc and its bytes are built synchronously), and the doc carries this same instant.
   const writeAt = now();
   if (!Number.isSafeInteger(writeAt) || writeAt >= deadline) return { verdict: "refused", code: "marker_deadline_passed" };
   const lateAged = sweeperReceiptAged(o, late.receipt, writeAt);

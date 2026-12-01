@@ -1056,3 +1056,80 @@ test("the CLI: strict argv; the attest clause on --execute only; the stdin evide
   expect(s).toMatchObject({ orgs_refused: 1, refused_codes: { rearm_sweeper_unproven: 1 }, rearm_refusals: { missing: 1 } });
   expect(await get(store, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
 });
+
+test("preWrite (the tool's home guard) runs after the late reads and BEFORE the final check: time it takes counts, zero PUT", async () => {
+  const deadline = CREATED + BACKLOG_OPS_FRESH_BACKFILL_MS;
+  // The guard's own reads carry the clock past the catch-up deadline: refused, nothing written.
+  const a = clocked();
+  let guardCalls = 0;
+  const sa = await exec(a.store, { now: a.now, sweeperPass: async (_s, _r, _o, nowMs) => ({ ok: true, ageMs: 1, receipt: { finishedAtMs: nowMs - 1 } as never }),
+    preWrite: async () => { guardCalls++; a.clock.t = deadline; } });
+  expect(guardCalls).toBe(1);
+  expect(sa).toMatchObject({ orgs_refused: 1, orgs_written: 0, refused_codes: { marker_deadline_passed: 1 } });
+  expect(a.counts.puts).toBe(0);
+  expect(await get(a.base, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+  // ... or past the late receipt's max age: refused stale, nothing written.
+  const b = clocked();
+  const sb = await exec(b.store, { now: b.now, sweeperPass: async (_s, _r, _o, nowMs) => ({ ok: true, ageMs: 1, receipt: { finishedAtMs: nowMs - 1 } as never }),
+    preWrite: async () => { b.clock.t += EVIDENCE.rearmMaxAgeMs; } });
+  expect(sb).toMatchObject({ orgs_refused: 1, orgs_written: 0, refused_codes: { rearm_sweeper_unproven: 1 }, rearm_refusals: { stale: 1 } });
+  expect(b.counts.puts).toBe(0);
+  // A throwing guard aborts the run with its error; nothing written.
+  const c = clocked();
+  await expect(exec(c.store, { now: c.now, preWrite: async () => { throw new Error("ledger_home_unavailable"); } })).rejects.toThrow("ledger_home_unavailable");
+  expect(c.counts.puts).toBe(0);
+  // Ordering: the guard runs after both sweeper proofs, once, and a dry run never calls it.
+  const order: string[] = [];
+  const d = clocked();
+  expect(await exec(d.store, { now: d.now, sweeperPass: async (_s, _r, _o, nowMs) => { order.push("sweeper"); return { ok: true, ageMs: 1, receipt: { finishedAtMs: nowMs - 1 } as never }; },
+    preWrite: async () => { order.push("preWrite"); } })).toMatchObject({ orgs_written: 1 });
+  expect(order).toEqual(["sweeper", "sweeper", "preWrite"]);
+  let dryGuard = 0;
+  expect(await run(clocked().store, { preWrite: async () => { dryGuard++; } })).toMatchObject({ orgs_ready: 1 });
+  expect(dryGuard).toBe(0);
+});
+
+test("full guarded execute path: time the pre-PUT home-guard reads take is judged at the PUT (deadline, receipt age), physical PUTs counted", async () => {
+  const deadline = CREATED + BACKLOG_OPS_FRESH_BACKFILL_MS;
+  // Each case: after the start-up guard (and during the run's late phase), every read of the ledger-home marker in
+  // either bucket advances the clock by `step`; the marker PUTs that reach the real stores are counted.
+  const runCase = async (step: (t: number, n: number) => number) => {
+    const b = twoBuckets();
+    await put(b.locker, ledgerHomeKey(ROOT), homeDoc(LEDGER));
+    await put(b.ledger, ledgerHomeKey(ROOT), homeDoc(LEDGER));
+    const clock = { t: NOW };
+    let armed = false, sweeperCalls = 0, markerPuts = 0, homeReadsArmed = 0;
+    const timed = (s: ObjectStore) => wrap(s, {
+      getObject: async (key, range) => {
+        if (armed && String(key) === ledgerHomeKey(ROOT)) { homeReadsArmed++; clock.t = step(clock.t, homeReadsArmed); }
+        return s.getObject(key, range);
+      },
+      put: async (key, body, opts) => { if (String(key) === orgFenceAuthorityKey(ROOT, ORG1)) markerPuts++; return s.put(key, body, opts); },
+    });
+    const locker = timed(b.locker), ledger = timed(b.ledger);
+    const summary = await runMarkerTool(toolArgs("exec"), { env: routedEnv, credentials: { accessKeyId: "AKIA0000000000000000", secretAccessKey: "x" },
+      create: (c: { bucket: string }) => (c.bucket === LEDGER ? ledger : locker), sql: fakeSql().sql, evidence: EVIDENCE, now: () => clock.t,
+      // Arm after the late (second) sweeper proof: only the pre-PUT home guard's reads move the clock.
+      sweeperPass: async (_s, _r, _o, nowMs) => { if (++sweeperCalls === 2) armed = true; return { ok: true, ageMs: 1, receipt: { finishedAtMs: nowMs - 1 } as never }; } });
+    return { summary, markerPuts, homeReadsArmed, clock, b };
+  };
+  // The guard's reads carry the clock to the catch-up deadline: refused at the PUT, no physical PUT.
+  const a = await runCase(() => deadline);
+  expect(a.homeReadsArmed).toBeGreaterThan(0);
+  expect(a.summary).toMatchObject({ orgs_written: 0, orgs_refused: 1, refused_codes: { marker_deadline_passed: 1 } });
+  expect(a.markerPuts).toBe(0);
+  expect(await get(a.b.locker, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+  // ... or past the late receipt's max age (still before the deadline): refused stale, no physical PUT.
+  const s = await runCase((t, n) => (n === 1 ? t + EVIDENCE.rearmMaxAgeMs : t));
+  expect(s.clock.t).toBeLessThan(deadline);
+  expect(s.summary).toMatchObject({ orgs_written: 0, orgs_refused: 1, refused_codes: { rearm_sweeper_unproven: 1 }, rearm_refusals: { stale: 1 } });
+  expect(s.markerPuts).toBe(0);
+  // Control: a small advance still writes, once, and the marker carries the post-guard clock sample.
+  const c = await runCase((t) => t + 1);
+  expect(c.summary).toMatchObject({ orgs_written: 1 });
+  expect(c.markerPuts).toBe(1);
+  const raw = (await get(c.b.locker, orgFenceAuthorityKey(ROOT, ORG1))) as unknown;
+  const doc = JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw as Uint8Array));
+  expect(doc.writtenAtMs).toBe(c.clock.t);
+  expect(c.clock.t).toBeGreaterThan(NOW);
+});

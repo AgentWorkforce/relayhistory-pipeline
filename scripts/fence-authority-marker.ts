@@ -11,10 +11,9 @@
  * Exactly one --org. The stores are the backfill's and the drain's (ledger-tool-store.ts): the
  * Locker bucket (SSE-KMS on --execute; the marker lives there) and, with INGEST_LEDGER_BUCKET, the relocated ledger
  * routed under it (the revision shards the verify reads). The ledger-home fork guard runs first, before any read, and
- * on --execute again right before the marker PUT (homeRecheckingStore with every write guarded and no interval: the
- * marker is a Locker key, which homeGuardedToolStore's ledger-key filter would pass unchecked, and the run's shard
- * reads may take hours); a refusal there fails the run with its code and writes nothing, a transient one
- * (`ledger_home_unavailable`, which homeRecheckingStore does not latch) included: the PUT was not issued. The
+ * on --execute again right before the marker PUT, as the library's preWrite (awaited before its final deadline and
+ * receipt-age check, so the guard's reads cannot outrun either bound; the PUT then goes straight to the store): a
+ * refusal there, a transient `ledger_home_unavailable` included, fails the run with its code and writes nothing. The
  * database is the pinned owner login, read-only by default (default_transaction_read_only=on) and read only inside a
  * READ ONLY transaction. AWS_* credentials from the environment only. One JSON summary line on stdout, counts and
  * closed codes only; the exit code is 0 only when markerRunPassed.
@@ -22,8 +21,8 @@
 import { readFileSync } from "node:fs";
 import pg from "pg";
 import type { createS3Store } from "../src/shared/vendor.ts";
-import { assertLedgerHomeGuardValid, LedgerHomeRefused } from "../src/session-ingest/ledger-store.ts";
-import { assertToolLedgerHome, homeRecheckingStore, toolLedgerBucket, toolStores, type HomeGuardedStore } from "../src/session-ingest/ledger-tool-store.ts";
+import { assertLedgerHomeGuardValid } from "../src/session-ingest/ledger-store.ts";
+import { assertToolLedgerHome, toolLedgerBucket, toolStores } from "../src/session-ingest/ledger-tool-store.ts";
 import { ownerClientConfig } from "../src/shared/owner-pg-config.ts";
 import type { BackfillSql } from "../src/session-ingest/upload-fence-backfill.ts";
 import { MARKER_ATTEST_CLAUSE, MarkerRunRefusal, markerRunPassed, runFenceAuthorityMarker, type MarkerEvidence, type MarkerRunOptions, type MarkerSummary } from "../src/session-ingest/fence-authority-marker.ts";
@@ -104,23 +103,14 @@ export async function runMarkerTool(args: MarkerArgs, deps: {
     ledgerBucket: toolLedgerBucket(deps.env, args),
   });
   await assertToolLedgerHome(stores, MARKER_KEY_ROOT, args.bucket, deps.env);
-  // Execute: the home re-checked before EVERY write (the one marker PUT), however long the proof took. No keyRoot
-  // filter: the marker (`.ledger/fence-authority/<org>.json`) is not a ledger key, so the filtered guard would skip it.
-  // homeRecheckingStore latches every refusal but a transient `ledger_home_unavailable` (its shared behaviour, kept), so
-  // the last refusal the recheck threw is recorded here too: either one means the marker PUT was never issued.
-  let recheckRefused: LedgerHomeRefused | undefined;
-  const recheck = async () => {
-    try { await assertToolLedgerHome(stores, MARKER_KEY_ROOT, args.bucket, deps.env); }
-    catch (error) { if (error instanceof LedgerHomeRefused) recheckRefused = error; throw error; }
-  };
-  const guarded: HomeGuardedStore | null = args.mode === "execute" ? homeRecheckingStore(stores.store, recheck, { intervalMs: 0 }) : null;
-  const summary = await runFenceAuthorityMarker({ store: guarded ?? stores.store, keyRoot: MARKER_KEY_ROOT, orgs: args.orgs, execute: args.mode === "execute",
+  // Execute: the ledger-home fork guard runs again right before the marker PUT, however long the proof took, as the
+  // library's preWrite: it is awaited BEFORE the final deadline / receipt-age check, so its reads cannot carry the clock
+  // past either bound unnoticed, and the PUT itself goes straight to the store with nothing awaited in between. Any
+  // refusal (a transient ledger_home_unavailable included) aborts the run with the guard's own code; nothing is written.
+  const preWrite = args.mode === "execute" ? () => assertToolLedgerHome(stores, MARKER_KEY_ROOT, args.bucket, deps.env) : undefined;
+  const summary = await runFenceAuthorityMarker({ store: stores.store, keyRoot: MARKER_KEY_ROOT, orgs: args.orgs, execute: args.mode === "execute",
     attested: args.attested, sql: deps.sql, evidence: deps.evidence, ...(deps.now ? { now: deps.now } : {}),
-    ...(deps.sweeperPass ? { sweeperPass: deps.sweeperPass } : {}) });
-  // A refused home check failed the PUT (the org reads back nothing: marker_write_failed, nothing written); the run fails
-  // with the guard's own code, the latched one or else the transient one (one org per run, one PUT).
-  const refused = guarded?.homeRefusal() ?? recheckRefused;
-  if (refused !== undefined) throw refused;
+    ...(deps.sweeperPass ? { sweeperPass: deps.sweeperPass } : {}), ...(preWrite ? { preWrite } : {}) });
   return summary;
 }
 
