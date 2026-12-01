@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { lstatSync, readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
-import { envelope, exact, need, profile, record, strictJson, timestamp, type Profile } from "./protocol.ts";
+import { envelope, exact, need, profile, record, strictJson, applicationLeaseTimestamp, type Profile } from "./protocol.ts";
 
 type Target = {
   schema: "azure-sas-delivery-target/v1"; context: string; namespace: string; namespaceUid: string;
@@ -82,7 +82,7 @@ function receiverStatus(value: unknown, t: Target) {
   need(s.schema === "azure-sas-receiver-status/v1" && Object.entries(t.profile).every(([k, v]) => s[k] === v));
   need(typeof s.pending === "boolean" && typeof s.ready === "boolean");
   need(s.requestId === null || typeof s.requestId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(s.requestId));
-  need(s.expiresAt === null || timestamp(s.expiresAt) > 0); need(!s.ready || s.requestId !== null && s.expiresAt !== null); return s;
+  need(s.expiresAt === null || applicationLeaseTimestamp(s.expiresAt) > 0); need(!s.ready || s.requestId !== null && s.expiresAt !== null); return s;
 }
 export function inspect(input: Target, kubectl: string, run: Run = nativeRun) {
   const t = target(input);
@@ -115,7 +115,7 @@ export function rotate(input: Target, binaries: { kubectl: string; issuer: strin
   const response = exact(boundedRun(commands.issuer, [], issuerRequest(t, requestId, prepared.publicKey, deadline)),
     ["schema", "requestId", "expiration", "envelope"]);
   need(response.schema === "azure-sas-issuer-response/v1" && response.requestId === requestId);
-  need(timestamp(response.expiration) > now() + 30000 && timestamp(response.expiration) <= now() + t.profile.maxMinutes * 60000);
+  need(applicationLeaseTimestamp(response.expiration) > now() + 30000 && applicationLeaseTimestamp(response.expiration) <= now() + t.profile.maxMinutes * 60000);
   envelope(response.envelope); need(remaining() > 0);
   // A thrown/unknown delivery ACK is returned to the operator as a failure.
   // There is no automatic retry or new challenge in this rotate invocation.
@@ -143,7 +143,7 @@ async function main() {
     need(left > 0);
     const receipt = rotate(t, { issuer, kubectl }, nativeRun, Date.now, left); console.log(JSON.stringify(receipt));
     if (duration === undefined) return;
-    const wait = Math.max(1000, timestamp(receipt.expiration) - Date.now() - 360000);
+    const wait = Math.max(1000, applicationLeaseTimestamp(receipt.expiration) - Date.now() - 360000);
     if (performance.now() + wait >= end) return;
     await new Promise(r => setTimeout(r, wait)); need(performance.now() < end);
   }

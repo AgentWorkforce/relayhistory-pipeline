@@ -118,7 +118,14 @@ The SAS has no leading `?`, uses HTTPS, container resource `c`, service version
 `2023-11-03`, and exactly these 13 fields, each once:
 `sp st se spr sv sr skoid sktid skt ske sks skv sig`. Expiry must match
 `expiration`, fit the configured maximum lease TTL and delegation key interval,
-and increase on renewal. All timestamps are UTC RFC3339. The handoff deadline
+and increase on renewal. Application lease `expiration`/`expiresAt` and SAS `se`
+are canonical UTC RFC3339 with no fraction or 1–3 fractional digits, matching
+the unchanged application's parser. A receiver will not install a higher
+precision lease. The native client rejects such issuer response/status expiry
+before delivery where possible. Provider delegation-key `skt`/`ske` metadata
+can retain up to seven fractional digits; this does not widen the application
+lease contract. All calendar validation and SAS `se` equality remain strict.
+The handoff deadline
 limits installation, not the lease lifetime. Leases expire under monotonic as
 well as wall time, so moving the clock backward cannot prolong availability.
 Only Azure validates signature/resource binding; local scope validation does

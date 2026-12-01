@@ -75,6 +75,14 @@ export function timestamp(value: unknown): number {
   need(typeof value === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?Z$/.test(value));
   const t = Date.parse(value); need(Number.isFinite(t) && new Date(t).toISOString().slice(0, 19) === value.slice(0, 19)); return t;
 }
+/** The unchanged application's lease protocol accepts millisecond precision.
+ * Provider delegation-key metadata may separately carry seven fractional digits. */
+export function applicationLeaseTimestamp(value: unknown): number {
+  need(typeof value === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(value));
+  const time = timestamp(value);
+  const canonical = value.replace(/(?:\.(\d{1,3}))?Z$/, (_s, f: string | undefined) => `.${(f ?? "").padEnd(3, "0")}Z`);
+  need(new Date(time).toISOString() === canonical); return time;
+}
 export function envelope(value: unknown): Envelope {
   const e = exact(value, ["v", "alg", "epk", "iv", "ct", "tag"]);
   need(e.v === 1 && e.alg === "X25519-HKDF-SHA256-A256GCM");
@@ -105,10 +113,10 @@ export class ReceiverState {
     return { schema: "azure-sas-receiver-status/v1", ...this.#config,
       pending: !!this.current(), requestId: this.acceptedRequest ?? null,
       expiresAt: this.lease?.expiresAt ?? null,
-      ready: !!this.lease && timestamp(this.lease.expiresAt) > this.wall() + 30000 && this.leaseMonotonicEnd > this.mono() + 30000 };
+      ready: !!this.lease && applicationLeaseTimestamp(this.lease.expiresAt) > this.wall() + 30000 && this.leaseMonotonicEnd > this.mono() + 30000 };
   }
   read(): Lease {
-    need(this.lease && timestamp(this.lease.expiresAt) > this.wall() && this.mono() < this.leaseMonotonicEnd); return { ...this.lease };
+    need(this.lease && applicationLeaseTimestamp(this.lease.expiresAt) > this.wall() && this.mono() < this.leaseMonotonicEnd); return { ...this.lease };
   }
   command(input: unknown): unknown {
     const f = record(input); need(f.uid === this.#config.uid);
@@ -134,7 +142,7 @@ export class ReceiverState {
       ["provider", "subscriptionId", "account", "container", "permissions", "expiration", "sasToken"]);
     need(v.provider === "azure" && v.subscriptionId === this.#config.subscriptionId && v.account === this.#config.account
       && v.container === this.#config.container && v.permissions === this.#config.permissions);
-    const expiry = timestamp(v.expiration), now = this.wall(), acceptedAtMono = this.mono();
+    const expiry = applicationLeaseTimestamp(v.expiration), now = this.wall(), acceptedAtMono = this.mono();
     need(expiry > now + 30000 && expiry <= now + this.#config.maxMinutes * 60000);
     need(typeof v.sasToken === "string" && v.sasToken.length <= 8192 && !/[\s\x00-\x1f?]/.test(v.sasToken));
     const fields = "sp st se spr sv sr skoid sktid skt ske sks skv sig".split(" ");
@@ -145,9 +153,9 @@ export class ReceiverState {
     need(UUID.test(sas.get("skoid")!) && UUID.test(sas.get("sktid")!));
     const signature = Buffer.from(sas.get("sig")!, "base64");
     need(signature.length === 32 && signature.toString("base64") === sas.get("sig"));
-    need(timestamp(sas.get("se")) === expiry && timestamp(sas.get("st")) <= now && sas.get("sks") === "b"
+    need(applicationLeaseTimestamp(sas.get("se")) === expiry && timestamp(sas.get("st")) <= now && sas.get("sks") === "b"
       && timestamp(sas.get("skt")) <= now && timestamp(sas.get("ske")) >= expiry);
-    need(!this.lease || expiry > timestamp(this.lease.expiresAt));
+    need(!this.lease || expiry > applicationLeaseTimestamp(this.lease.expiresAt));
     const leaseEnd = acceptedAtMono + expiry - now;
     need(this.wall() < c.deadline && this.mono() < c.monotonicDeadline && this.mono() < leaseEnd);
     this.lease = { sas: v.sasToken, expiresAt: String(v.expiration) };

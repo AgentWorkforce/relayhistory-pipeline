@@ -75,3 +75,17 @@ test("target is deeply snapshotted and re-entrant dependencies cannot redirect a
   expect(f.calls.every(c => !c.args.includes("foreign"))).toBe(true);
   expect(f.calls.every(c => c.binary !== "/foreign")).toBe(true);
 });
+test("unsupported issuer and status expiry precision refuse before DELIVER", () => {
+  for (const digits of [4, 7]) for (const stage of ["issuer", "status"]) {
+    const f = fixture(); const run: Run = (...args) => {
+      const v = f.run(...args) as Record<string, unknown>;
+      const expiry = new Date(Date.now() + 600000).toISOString().replace(/(\.\d{3})Z$/, (_s, x: string) => x + "0".repeat(digits - 3) + "Z");
+      if (stage === "issuer" && args[0] === "/issuer") return { ...v, expiration: expiry };
+      if (stage === "status" && (args[2] as { op?: string } | undefined)?.op === "status") return { ...v, expiresAt: expiry };
+      return v;
+    };
+    expect(() => rotate(t, { kubectl: "/kubectl", issuer: "/issuer" }, run)).toThrow();
+    expect(f.calls.some(c => (c.input as { op?: string } | undefined)?.op === "deliver")).toBe(false);
+    if (stage === "status") expect(f.calls.some(c => c.binary === "/issuer")).toBe(false);
+  }
+});
