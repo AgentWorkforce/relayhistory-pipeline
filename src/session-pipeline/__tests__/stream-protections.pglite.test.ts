@@ -492,12 +492,14 @@ describe("the owed marker until the Postgres outcome is durable", () => {
     }) as never;
     const transact = c.rt.deps.search!.transact;
     let transactions = 0;
+    let finalizeSqlStart = -1;
     c.rt.deps.search = {
       ...c.rt.deps.search!,
       transact: async (work) => {
-        transactions += 1;
+        const n = ++transactions;
+        if (n === 2) finalizeSqlStart = c.r.sql.length;
         const result = await transact(work);
-        if (transactions === 1) c.clock.ms = DEADLINE - 1_234;
+        if (n === 1) c.clock.ms = DEADLINE - 1_234;
         return result;
       },
     };
@@ -508,11 +510,15 @@ describe("the owed marker until the Postgres outcome is durable", () => {
     const configSql = "SELECT set_config('statement_timeout',$1,true),set_config('idle_in_transaction_session_timeout',$1,true)";
     const configIndex = c.r.sql.findIndex((q) => q.sql === configSql);
     const firstFinalizeLock = c.r.sql.findIndex((q, i) => i > configIndex && String(q.sql).includes("pg_try_advisory_xact_lock"));
-    // Exact SQL makes the remaining-budget parameter govern both settings (a fixed idle literal is not equivalent),
-    // and the setting must be installed before either finalize lock is acquired.
+    const locksBeforeConfig = c.r.sql.slice(finalizeSqlStart, configIndex + 1)
+      .filter((q) => String(q.sql).includes("pg_try_advisory_xact_lock"));
+    // Exact SQL makes the remaining-budget parameter govern both settings (a fixed idle literal is not equivalent).
+    // Bound the assertion to the second transaction itself: no finalize lock may precede that setting.
     expect(c.r.sql.filter((q) => String(q.sql).includes("idle_in_transaction_session_timeout")))
       .toEqual([{ sql: configSql, params: ["1234ms"] }]);
-    expect(configIndex).toBeGreaterThanOrEqual(0);
+    expect(finalizeSqlStart).toBeGreaterThanOrEqual(0);
+    expect(configIndex).toBeGreaterThanOrEqual(finalizeSqlStart);
+    expect(locksBeforeConfig).toEqual([]);
     expect(firstFinalizeLock).toBeGreaterThan(configIndex);
     expect(c.latestState()!.needs_full).toBe(0);
   }, 120_000);

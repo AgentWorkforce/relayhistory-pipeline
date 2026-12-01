@@ -301,12 +301,13 @@ checks for dependency/transaction wiring:
   connection settled through M2 retry;
 - unit checks: `invocationSearchDeps`, `transaction()` and `searchTransaction` statement parity and guard wiring.
 
-### The rest of the backport's streamed-reconcile protections
+### The rest of the backport's hosted stream-slot protections
 
-The backport commits are e79df11b, 6264d119, 51f876b6 and c9a0c68e. The per-pass lock, marker, page and tail guards
-below apply to a hosted pass carrying the invocation's `streamSlot`. The batch-deadline guard is invocation-wide:
-after it fires, no remaining scope starts, whether its read would be whole or streamed. The self-host consumer's
-streamed pass is unchanged.
+The backport commits are e79df11b, 6264d119, 51f876b6 and c9a0c68e. These are hosted-invocation protections, not
+exclusively streamed-read protections: the Lambda supplies `streamSlot` before the scope chooses its whole-read or
+streamed-read path. The per-pass lock, marker, page and tail guards below apply to that hosted pass. The batch-
+deadline guard is invocation-wide: after it fires, no remaining scope starts, whether its read would be whole or
+streamed. The self-host consumer's streamed pass is unchanged.
 
 - **Batch deadline requeue (`stream_batch_deadline`).** Once the invocation's stream deadline has passed, no
   further scope of an SQS batch starts, whole read or streamed. Each remaining scope is requeued with the

@@ -1,8 +1,8 @@
 # T211 P3 qualification evidence
 
-Independent review receipt `253467868361318400` accepted the `e7c5268e` delta with no reviewer-classified P1/P2
-code blocker. P2-1 remains an owner risk decision, and live eight-way `STREAMING_CH` prefetch acceptance remains
-separate. Official CI is explicitly held; no CI, shadow or rollout is implied by this file.
+Independent review receipt `253470537003130880` accepted the `c3c3b262` delta with no reviewer-classified P1/P2
+code blocker and closed M9/M10. P2-1 remains an owner risk decision, and live eight-way `STREAMING_CH` prefetch
+acceptance remains separate. Official CI is explicitly held; no CI, shadow or rollout is implied by this file.
 
 Reviewer working evidence is retained on Dogpatch under `/tmp/t211r3` (including
 `mut/M3b_abs.log`, `mut/M3e_1min_future.log`, `mut/M4_tombstone.log` and `mut/M7b_queueRecords.log`).
@@ -62,9 +62,16 @@ statement timeout on `$1`. The exact-SQL test then reports 0 passed, 1 failed an
 literal where the remaining-budget parameter is required. The unmutated source is restored before the successor
 suite and typecheck.
 
+For M11/M12, the same test records the SQL-array index immediately before the second transaction invokes its work
+callback. From that finalize-transaction boundary through and including the timeout-setting statement, it asserts
+there are zero `pg_try_advisory_xact_lock` calls. It also retains the positive assertion that the first finalize lock
+comes after the setting. Inserting the scope lock before the setting makes the test report 0 passed, 1 failed and 7
+assertions; inserting the canonical lock there independently produces the same result. Each received the inserted
+lock in `locksBeforeConfig` instead of the required empty array, and each mutant was removed before successor checks.
+
 ## Exact-head local checks
 
-At `2026-12-01T10:36Z`, the combined affected-file command was:
+At `2026-12-01T10:43Z`, the combined affected-file command was:
 
 ```sh
 bun test \
@@ -72,7 +79,7 @@ bun test \
   src/session-pipeline/__tests__/stream-protections.pglite.test.ts
 ```
 
-It reports 61 passed, 0 failed and 323 assertions across two files. `bun run typecheck` then completed with exit 0,
+It reports 61 passed, 0 failed and 325 assertions across two files. `bun run typecheck` then completed with exit 0,
 including the pipeline, object-store, session-read-worker (3 files/143 tests) and coordination-detect package checks.
 These are author-local checks, not official CI or an independent reviewer run.
 
@@ -80,5 +87,6 @@ These are author-local checks, not official CI or an independent reviewer run.
 
 The handoff introduction now scopes the `9d1adf84` provenance to the skip and staged-reconcile goldens only; retry
 visibility does not inherit it. The stream-guard test inventory distinguishes real-handler SQS and scheduled cases
-from narrow dependency/transaction unit checks. The streamed-protection introduction now separates invocation-wide
-batch-deadline behavior from the per-pass guards that require a hosted `streamSlot`.
+from narrow dependency/transaction unit checks. The hosted stream-slot introduction states that the Lambda supplies
+the slot before a scope chooses whole versus streamed reading, and separates the invocation-wide batch deadline from
+the remaining per-pass guards.
