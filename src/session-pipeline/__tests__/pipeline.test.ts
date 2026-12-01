@@ -895,6 +895,47 @@ test("bounded repair retains every sibling manifest of an incomplete scope witho
   expect(ch.state.some(row => row.needs_full === 1)).toBe(true);
 });
 
+test.each([
+  { name: "flag-off source-change refusal", retain: false, refusal: true, complete: false, reason: "directory_event_sources_changed" },
+  { name: "complete source", retain: true, complete: true },
+  { name: "canonical alias refusal", retain: true, alias: true, complete: false, reason: "canonical_session_mismatch" },
+  { name: "unscrubbed manifest refusal", retain: true, unscrubbed: true, complete: false, reason: "manifest_unscrubbed" },
+  { name: "erased scope", retain: true, empty: true, complete: true, reason: "erased" },
+  { name: "uncommitted guarded scope", retain: true, empty: true, uncommitted: true, complete: true, reason: "not_committed" },
+] as const)("bounded repair preserves $name without a new retry", async scenario => {
+  const key = await writeSession("srv_a", [event("a", "1", Date.parse(AT), "guarded source")], 1,
+    "unscrubbed" in scenario ? { scrubbed: false } : {});
+  const keys = "empty" in scenario ? [] : [key];
+  const sb = fakeSupabase(() => keys, undefined, () => "alias" in scenario ? "unrelated-canonical" : scope.sessionId);
+  const ch = fakeClickHouse(), requeued: string[] = [];
+  const transact: SearchIndexDeps["transact"] = work => sb.transact(tx => work({
+    query: (async (sql, args) => {
+      if ("uncommitted" in scenario && sql.includes("AS committed"))
+        return { rows: [{ committed: false, fences: false }] };
+      return tx.query(sql, args);
+    }) as SqlExecutor["query"],
+  }));
+  const search: SearchIndexDeps = { ...searchDeps(ch.ch, transact),
+    ...("refusal" in scenario ? { writeEvents: async () => ({ written: false }) as never } : {}),
+    ...("uncommitted" in scenario ? { committedGuard: true } : {}),
+  };
+  // Assert the real indexer's distinct result; an arbitrary mocked !complete would
+  // miss the source-change/alias/terminal distinction this retry policy preserves.
+  const result = await indexSearchScope(scope, search);
+  expect(result.complete).toBe(scenario.complete);
+  expect(result.partial).toBeUndefined();
+  if ("reason" in scenario) expect(result.reasons).toContain(scenario.reason);
+  const bindings = { PIPELINE_ORG_FROM_PREFIX: "true", PIPELINE_KEY_PREFIX: "96bulls" };
+  const response = await processBatch([{ messageId: "m", body: JSON.stringify({ reconcile: { key } }) }], {
+    pointer: { db: { ...sb.tx, pool: undefined, end: async () => {} } as unknown as HoopDb,
+      lock: memoryLock(), reader, exists: async k => !!(await store.head(objectKey(k))), orgs: prefixOrgResolver,
+      allowPrefix: (prefix, org) => prefixAllowed(bindings, prefix, org), fanout: droppedFanout },
+    search, retainIncomplete: scenario.retain, requeue: async key => { requeued.push(key); },
+  });
+  expect(response.batchItemFailures).toEqual([]);
+  expect(requeued).toEqual([]);
+});
+
 test("bounded scheduler drives real canonical reads through durable partial retry into complete search rows", async () => {
   const keys = [
     await writeSession("srv_a", [event("a", "1", Date.parse(AT), "bounded first sibling")]),

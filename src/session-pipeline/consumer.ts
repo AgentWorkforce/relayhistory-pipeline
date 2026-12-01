@@ -216,11 +216,15 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
             stage: "search-index",
             reason: LEGACY_PROVENANCE_INVALID,
           });
+        // A directory source/epoch race is incomplete without being a size-limited
+        // partial read. Retain that explicit retryable refusal too; other incomplete
+        // outcomes (for example canonical alias refusals) keep their existing policy.
+        if (deps.retainIncomplete && (result.partial ||
+          (!result.complete && result.reasons.includes("directory_event_sources_changed")))) {
+          if (!deps.requeue) throw new Error("incomplete scope and no durable requeue");
+          for (const key of new Set(manifestKeys)) await deps.requeue(key);
+        }
         if (result.partial) {
-          if (deps.retainIncomplete) {
-            if (!deps.requeue) throw new Error("partial scope and no durable requeue");
-            for (const key of new Set(manifestKeys)) await deps.requeue(key);
-          }
           log.warn("search index partial", {
             stage: "search-index", org_id: scope.orgId, session_id: scope.sessionId, manifests: result.manifests,
             // scope_too_large, then the streaming budget that stopped it, if one did.
