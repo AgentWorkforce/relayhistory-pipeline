@@ -89,6 +89,7 @@ import { CANONICAL_SCOPE_BYTES, CANONICAL_SCOPE_EVENTS, canonicalSnapshot, type 
 import { canonicalTranscriptSnapshot, type CanonicalTranscript } from "./canonical-transcript.ts";
 import type { TenantRunner } from "./liveness.ts";
 import { sqlCanonicalPointers, type CanonicalRows } from "./session-timing-source.ts";
+import { namespaceCheckedPointers } from "./pointer-namespace.ts";
 import { sqlSessionHarnesses } from "./session-turns-source.ts";
 import type { TimingDeps, TurnsDeps } from "./app.ts";
 import type { CatalogDeps } from "./selfhost.ts";
@@ -191,7 +192,7 @@ export async function serviceCanonicalDeps(
   if (env.PIPELINE_ORG_FROM_PREFIX !== "true")
     throw new Error("session read api: LOCKER_BUCKET needs PIPELINE_ORG_FROM_PREFIX=true (the org-prefix layout binds each object to its org)");
   // Loaded only here, so the hosted Lambda (which never calls this) never evaluates the Locker client.
-  const { buildLockerStore, credentialSource, gcsMetadataToken, lockerCredentials, trustedCredentialsUri } = await import("../shared/locker.ts");
+  const { buildLockerStore, credentialSource, gcsMetadataToken, lockerCredentials, lockerStorageNamespace, trustedCredentialsUri } = await import("../shared/locker.ts");
   const { assertLockerSelection, lockerProvider } = await import("../shared/locker-selection.ts");
   // Startup validation: provider selection and endpoint/token-URI trust (assertLockerSelection), and
   // for S3 a credentials source (static keys, or Pod Identity whose token goes only to a trusted host).
@@ -208,7 +209,11 @@ export async function serviceCanonicalDeps(
   const credentials = s3 ? cachedProvider(lockerCredentials(env)) : undefined;
   const gcsToken = gcs ? cachedProvider(() => gcsMetadataToken(env)) : undefined;
   const prefix = { PIPELINE_KEY_PREFIX: env.PIPELINE_KEY_PREFIX || undefined, PIPELINE_ORG_FROM_PREFIX: "true" };
-  const pointers = sqlCanonicalPointers(run);
+  // Azure: the configured Locker's physical namespace (startup fails without PIPELINE_KEY_PREFIX); every pointer lookup
+  // is checked against it before any Blob GET (pointer-namespace.ts). Undefined, and the unchanged SQL, elsewhere.
+  const namespace = lockerStorageNamespace(env);
+  const pointers = sqlCanonicalPointers(run, { namespace: namespace !== undefined });
+  const checkedPointers = namespaceCheckedPointers((identity) => pointers.pointers(identity), namespace);
   // Self-host only, default off: see READ_API_CANONICAL_PIN_LAGGING_POINTER in the header.
   const pinLaggingPointer = env.READ_API_CANONICAL_PIN_LAGGING_POINTER?.trim() === "true";
   // Existing public ndjson reader budgets remain managed separately. The
@@ -223,7 +228,7 @@ export async function serviceCanonicalDeps(
     // Every object read of this request is aborted at the route's deadline.
     const bounded: typeof fetch = (input, init) => fetcher(input, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal });
     const raw = buildLockerStore(env, { fetch: bounded, ...(credentials ? { credentials } : {}), ...(gcsToken ? { gcsToken } : {}) });
-    return { readerMaxRuleset: maximum, store: raw.store, provider: raw.provider, bucket: raw.bucket, prefix, pointers: pointers.pointers, decompress, ...(pinLaggingPointer ? { pinLaggingPointer } : {}), ...(fetchConcurrency > 1 ? { fetchConcurrency } : {}) };
+    return { readerMaxRuleset: maximum, store: raw.store, provider: raw.provider, bucket: raw.bucket, prefix, pointers: checkedPointers, decompress, ...(pinLaggingPointer ? { pinLaggingPointer } : {}), ...(fetchConcurrency > 1 ? { fetchConcurrency } : {}) };
   }
   async function source(identity: CanonicalIdentity, signal: AbortSignal): Promise<CanonicalRows & { generation: string; exists: boolean }> {
     const snapshot = await canonicalSnapshot(deps(signal), identity, scope);

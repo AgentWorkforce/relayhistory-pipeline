@@ -8,6 +8,7 @@ import { createAzureBlobEraser } from "../migration/azure-blob-erasure/eraser.ts
 import { azureEraseTarget, createAzureEraseEraser, createAzurePreflightGate, eraseOnAzure, writerAzureEndpoint } from "./azure-target.ts";
 import { postgresConnectionString, postgresTlsOptions } from "../shared/postgres-tls.ts";
 import { assertDestinationUrl, destinationPolicy } from "../shared/destination-url.ts";
+import { azureStorageNamespace } from "../shared/storage-namespace.ts";
 import type { SqlRun } from "../session-ingest/ledger-sql.ts";
 import type { SessionEraseConfig } from "../session-ingest/session-erase.ts";
 import { INBOX_NAMESPACE } from "../session-ingest/async-admission.ts";
@@ -47,7 +48,11 @@ function azureStoreIdentity(env: NodeJS.ProcessEnv, keyRoot: string): EraseStore
   const endpoint = writerAzureEndpoint(env.LOCKER_ENDPOINT, account);
   if (endpoint === undefined) throw Error("96bulls: operator erase object-store endpoint invalid");
   const storeRef = createHash("sha256").update(JSON.stringify(["azure", account, bucket, endpoint, keyRoot, eraseSearchIdentity(env)])).digest("hex");
-  return { bucket, keyRoot, storeRef };
+  // Validate the original endpoint too: URL normalization must not hide controls
+  // that the native writer would retain when it appends its container/key.
+  const physical = azureStorageNamespace({ account, container: bucket,
+    ...(env.LOCKER_ENDPOINT === undefined ? {} : { endpoint: env.LOCKER_ENDPOINT }) }, keyRoot);
+  return { bucket, keyRoot, storeRef, storageNamespaceSha256: physical.storageNamespaceSha256 };
 }
 
 function eraseSearchIdentity(env: NodeJS.ProcessEnv): unknown {
@@ -175,8 +180,8 @@ export async function stagedObjectsAbsent(eraser: Pick<ReturnType<typeof createS
 /** The relayfacts erase step (20261105062090). Same rule as decisionRecordsEnabled in
  * session-analysis/decision-records.ts (not imported: it would pull the extractor into the eraser).
  * Off, the worker gets no port and the erase pass is unchanged. */
-export function decisionRecordsErasePort(env: NodeJS.ProcessEnv, run: SqlRun): EraseDecisionRecordsPort | undefined {
-  return env.SUMMARY_DECISION_RECORDS_ENABLED === "true" ? sqlDecisionRecordsErase(run) : undefined;
+export function decisionRecordsErasePort(env: NodeJS.ProcessEnv, run: SqlRun, identity?: EraseStoreIdentity): EraseDecisionRecordsPort | undefined {
+  return env.SUMMARY_DECISION_RECORDS_ENABLED === "true" ? sqlDecisionRecordsErase(run, identity) : undefined;
 }
 
 export async function buildSelfhostEraseRuntime(input: {
@@ -188,16 +193,23 @@ export async function buildSelfhostEraseRuntime(input: {
     return undefined;
   }
   const { env, run } = input;
-  const required = ["ingest_operator_runtime_begin(text,text,text,text,text,text,text,text,text,text)", "ingest_operator_runtime_write_begin(jsonb)",
+  const azure = eraseOnAzure(env);
+  const required = azure ? [
+    "ingest_operator_runtime_begin_azure(text,text,text,text,text,text,text,text,text,text,text)", "ingest_operator_runtime_write_begin(jsonb)",
+    "ingest_operator_runtime_write_finish(text,text,uuid)", "ingest_operator_runtime_write_failed(text,text,uuid)",
+    "ingest_operator_runtime_next_azure(uuid,text,text,text,text)", "ingest_operator_runtime_authorize_azure(text,text,text,text,uuid,text,text)",
+    "ingest_operator_runtime_release_azure(text,text,text,text,uuid,text,text)", "ingest_operator_erase_receipt(text,text,text,text)",
+    "ingest_operator_runtime_purge_azure(text,text,text,text,uuid,text,text)", "ingest_operator_runtime_step_azure(text,text,text,text,uuid,text,text,bigint,text,text,text)",
+  ] : ["ingest_operator_runtime_begin(text,text,text,text,text,text,text,text,text,text)", "ingest_operator_runtime_write_begin(jsonb)",
     "ingest_operator_runtime_write_finish(text,text,uuid)", "ingest_operator_runtime_write_failed(text,text,uuid)", "ingest_operator_runtime_next(uuid)", "ingest_operator_runtime_authorize(text,text,text,text,uuid)",
     "ingest_operator_runtime_release(text,text,text,text,uuid)", "ingest_operator_erase_receipt(text,text,text,text)",
     "ingest_operator_runtime_purge(text,text,text,text,uuid)", "ingest_operator_runtime_step(text,text,text,text,uuid,text,text,bigint,text)"];
-  const decisionRecords = decisionRecordsErasePort(env, run);
   // Enabled decision records without their erase function would leave erased sessions' evidence.
-  if (decisionRecords) required.push("relayfacts_evidence_erase_session_v1(text,text,text,text,uuid)");
+  if (env.SUMMARY_DECISION_RECORDS_ENABLED === "true") required.push(azure ? "relayfacts_evidence_erase_session_azure_v1(text,text,text,text,uuid,text,text)" : "relayfacts_evidence_erase_session_v1(text,text,text,text,uuid)");
   const ready = await run("SELECT bool_and(to_regprocedure(fn) IS NOT NULL AND has_function_privilege(current_user,to_regprocedure(fn),'EXECUTE')) ready FROM unnest($1::text[]) fn", [required.map(fn => `sessions.${fn}`)]);
   if (ready.rows[0]?.ready !== true) throw Error("96bulls: operator erase runtime migration and grants required");
   const identity = eraseStoreIdentity(env, input.keyRoot);
+  const decisionRecords = decisionRecordsErasePort(env, run, identity);
   const ledger = sqlEraseLedger(run, identity);
   const guard = sqlSessionWriteGuard(run);
   if (!input.bytesEnabled) return { service: ledger, withSessionWrites: guard, start() {}, close: async () => {} };

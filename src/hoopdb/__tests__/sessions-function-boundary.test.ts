@@ -24,6 +24,7 @@ import { ingestOriginClaimFence, originalBodies as originalOriginFenceBodies } f
 import { turnsSelectionOriginGuard } from "../../../scripts/sessions-function-boundary/lanes/turns-selection-origin-guard.ts";
 import { coordinationAdvisoriesIncarnation, originalBodies as originalAdvisoryBodies } from "../../../scripts/sessions-function-boundary/lanes/coordination-advisories-incarnation.ts";
 import type { LaneManifest } from "../../../scripts/sessions-function-boundary/types.ts";
+import { publicationGcOrigin } from "../../../scripts/sessions-function-boundary/lanes/publication-gc-origin.ts";
 import { VERIFIERS } from "../../../scripts/sessions-function-boundary/verifiers.ts";
 import { run } from "../../../scripts/sync-sessions-function-boundary.ts";
 import { BUFFERED_SEARCH_FEED_RUNTIME_ROLE } from "../../session-pipeline/buffered-feed-role.ts";
@@ -102,7 +103,29 @@ describe("unified sessions function-boundary generator", () => {
       "supabase/rollbacks/20261105062320_ingest_org_admission_fences.down.sql",
       "supabase/rollbacks/20261105062340_ingest_org_erasure_history.down.sql",
       "supabase/rollbacks/20261105062350_buffered_search_feed_page_keyset.down.sql",
+      "supabase/rollbacks/20261105062530_ingest_publication_azure_provider.down.sql",
+      "supabase/rollbacks/20261105062550_operator_azure_namespace.down.sql",
+      "supabase/rollbacks/20261105062570_publication_azure_namespace.down.sql",
+      "supabase/rollbacks/20261105062590_publication_gc_origin.down.sql",
     ]);
+  });
+
+  test("062590 origin RPCs have exact grants, private bodies stay owner-only, and down quarantines all retained generations", async () => {
+    const generated = await generate(repo, LANES, VERIFIERS);
+    expect(generated.summary.lanes["publication-gc-origin"]).toEqual({ functions: 13, replaces: 7, grants: 6 });
+    const acl = JSON.parse(generated.outputs[ACL_PATH]!).functions as Record<string, string[]>;
+    for (const [sig, owned] of Object.entries(publicationGcOrigin.functions))
+      expect(acl[sig]).toEqual(["<owner>:EXECUTE", ...owned.grants.map((role) => role + ":EXECUTE")]);
+    const down = generated.outputs["supabase/rollbacks/20261105062590_publication_gc_origin.down.sql"]!;
+    expect(down).toContain(createHash("sha256").update(readFileSync(join(root, publicationGcOrigin.migration!), "utf8")).digest("hex"));
+    expect(down).toContain("EXISTS(SELECT 1 FROM sessions.ingest_publication_generations)");
+    const writerLock = "LOCK TABLE sessions.ingest_publication_heads,sessions.ingest_publication_generations,sessions.ingest_publication_generation_origins,sessions.ingest_publication_objects,sessions.ingest_publication_attempts IN ACCESS EXCLUSIVE MODE;";
+    expect(down).toContain(writerLock);
+    expect(down.indexOf("rollback requires read committed")).toBeLessThan(down.indexOf(writerLock));
+    expect(down.indexOf(writerLock)).toBeLessThan(down.indexOf("EXISTS(SELECT 1 FROM sessions.ingest_publication_generations)"));
+
+    expect(down.indexOf("retained generation forbids unsafe rollback")).toBeLessThan(down.indexOf("CREATE OR REPLACE FUNCTION sessions.ingest_publication_gc_claim("));
+    expect(down.trim().endsWith("COMMIT;")).toBe(true);
   });
 
   test("the 044080 claim sessions lane adds two owner-only trigger functions, grants no runtime role anything, and derives its guarded rollback", async () => {
@@ -574,16 +597,20 @@ describe("unified sessions function-boundary generator", () => {
     const granted = Object.entries(acl).filter(([, entries]) => entries.includes(`${CONSUMER_RUNTIME_FUNCTIONS_ROLE}:EXECUTE`)).map(([fn]) => fn);
     expect(granted.length).toBeGreaterThan(0);
     expect(granted.filter((fn) => !runtime.has(fn) && !consumer.has(fn))).toEqual([]);
-    // Each consumer-only writer is granted to the consumer (and nobody but the owner), never to the general runtime role.
+    // Consumer writers stay out of the shared runtime. The qualified invoker
+    // also has the explicit private service-role grant (operatorOnly mirror).
+    const qualifiedInvoker = "sessions.upsert_session_index_azure(jsonb,text)";
     for (const fn of CONSUMER_RUNTIME_FUNCTIONS) {
-      expect(acl[fn], fn).toEqual(["<owner>:EXECUTE", `${CONSUMER_RUNTIME_FUNCTIONS_ROLE}:EXECUTE`]);
+      expect(acl[fn], fn).toEqual(fn === qualifiedInvoker
+        ? ["<owner>:EXECUTE", "service_role:EXECUTE", `${CONSUMER_RUNTIME_FUNCTIONS_ROLE}:EXECUTE`]
+        : ["<owner>:EXECUTE", `${CONSUMER_RUNTIME_FUNCTIONS_ROLE}:EXECUTE`]);
       expect(runtime.has(fn), fn).toBe(false);
     }
     // The consumer role verifier allowlists exactly the same writers (both of its lists).
     const verify = readFileSync(join(root, "supabase/bootstrap/session_consumer_role_verify.sql"), "utf8");
-    const listed = [...verify.matchAll(/'(sessions\.(?:output_facts_[a-z_]+|search_reconcile_[a-z_]+_v1|staged_facts_[a-z_]+_v1|ingest_operator_runtime_upsert)\([^']*\))'/g)].map((m) => m[1]!);
+    const listed = [...verify.matchAll(/'(sessions\.(?:output_facts_[a-z_]+|search_reconcile_[a-z_]+_v1|staged_facts_[a-z_]+_v1|ingest_operator_runtime_upsert(?:_azure)?|upsert_session_index_azure)\([^']*\))'/g)].map((m) => m[1]!);
     expect([...new Set(listed)].sort()).toEqual([...CONSUMER_RUNTIME_FUNCTIONS].sort());
-    for (const fn of CONSUMER_RUNTIME_FUNCTIONS) expect(listed.filter((x) => x === fn).length, fn).toBe(2);
+    for (const fn of CONSUMER_RUNTIME_FUNCTIONS) expect(listed.filter((x) => x === fn).length, fn).toBe(fn === qualifiedInvoker ? 1 : 2);
   });
 
   test("043890 retired witness: replaces 043860's gate only (ACL/boundary/verifiers unchanged) and derives the exact 043860 rollback", async () => {

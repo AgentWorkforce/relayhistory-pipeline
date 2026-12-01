@@ -30,6 +30,18 @@ const FILE = "20261105062350_buffered_search_feed_page_keyset.sql";
 const STEP = `upstream:${FILE}`;
 const UP = read(`supabase/migrations/${FILE}`);
 const DOWN = read("supabase/rollbacks/20261105062350_buffered_search_feed_page_keyset.down.sql");
+// 20261105062530 (the Azure publication provider) sits above 062350: its down runs first.
+const OP_AZURE_DOWN = read("supabase/rollbacks/20261105062550_operator_azure_namespace.down.sql");
+//062570 follows 062550; no namespace-bound publication image exists in these fixtures.
+const NS_AZURE_STEP = "upstream:20261105062570_publication_azure_namespace.sql";
+const NS_AZURE_DOWN = read("supabase/rollbacks/20261105062570_publication_azure_namespace.down.sql");
+// 062590 is unused here; its guarded rollback must precede earlier publication steps.
+const ORIGIN_STEP = "upstream:20261105062590_publication_gc_origin.sql";
+const originOff = async (db: PGlite) => {
+  if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", [ORIGIN_STEP])).rows.length)
+    await db.exec(read("supabase/rollbacks/20261105062590_publication_gc_origin.down.sql"));
+};
+const PUB_AZURE_DOWN = read("supabase/rollbacks/20261105062530_ingest_publication_azure_provider.down.sql");
 const ORIGINAL = read("supabase/migrations/20261105043870_buffered_search_feed_cursor.sql");
 const LOCAL: MigrationProfile = { mode: "local", shim: true, bootstrap: true, verify: false, runtimeRole: "postgres" };
 const PAGE = "sessions.buffered_search_feed_page(jsonb)";
@@ -231,6 +243,8 @@ describe("20261105062350 buffered search feed page keyset", () => {
   });
 
   test("rollback: 043870's exact page function and proconfig come back, the ledger row goes, a rerun refuses; re-migrate re-applies", async () => {
+    await originOff(db); await db.exec(NS_AZURE_DOWN); await db.exec(OP_AZURE_DOWN);
+    await db.exec(PUB_AZURE_DOWN);
     await db.exec(DOWN);
     const live = (await db.query<{ s: string; c: string[]; d: boolean }>("SELECT prosrc s, proconfig c, prosecdef d FROM pg_proc WHERE oid=$1::regprocedure", [PAGE])).rows[0]!;
     expect(live).toEqual({ s: bodyOf(ORIGINAL).body, c: PRIOR_CONFIG, d: true });

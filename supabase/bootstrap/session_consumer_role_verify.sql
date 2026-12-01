@@ -207,6 +207,8 @@ BEGIN
         ('sessions.search_consumer_progress', 'UPDATE'),
         ('sessions.upsert_session_index(jsonb)', 'EXECUTE'),
         ('sessions.ingest_operator_runtime_upsert(jsonb,text,text)', 'EXECUTE'),
+        ('sessions.ingest_operator_runtime_upsert_azure(jsonb,text,text,text)', 'EXECUTE'),
+        ('sessions.upsert_session_index_azure(jsonb,text)', 'EXECUTE'),
         ('sessions.session_index_batch(jsonb)', 'EXECUTE'),
         ('sessions.session_publication_is_managed(text,text,text,text,text)', 'EXECUTE'),
         ('sessions.session_publication_lock(jsonb)', 'EXECUTE'),
@@ -286,7 +288,7 @@ BEGIN
     SELECT p.oid::regprocedure::text FROM pg_proc p
     WHERE p.pronamespace = to_regnamespace('sessions')
       AND p.proname IN ('session_index_batch', 'session_publication_is_managed', 'session_publication_lock', 'upsert_session_index',
-        'ingest_operator_runtime_upsert',
+        'ingest_operator_runtime_upsert', 'ingest_operator_runtime_upsert_azure', 'upsert_session_index_azure',
         'applied_repo_evidence', 'canonical_remote', 'clean_root_commit', 'lock_repo_catalog', 'resolve_repo', 'session_directory_search_text',
         'repo_live', 'legacy_remote', 'session_directory_project_text')
       AND NOT has_function_privilege(v_role, p.oid, 'EXECUTE')
@@ -299,6 +301,7 @@ BEGIN
         OR (p.pronamespace = to_regnamespace('sessions')
             AND p.oid::regprocedure::text IN (
               'sessions.ingest_operator_runtime_upsert(jsonb,text,text)',
+              'sessions.ingest_operator_runtime_upsert_azure(jsonb,text,text,text)',
               'sessions.search_reconcile_claim_v1(text,text,text,text,text,bigint,text,integer)',
               'sessions.search_reconcile_stage_batch_v1(bigint,uuid,text,smallint,jsonb,text)',
               'sessions.search_reconcile_advance_v1(bigint,uuid,text,text,text[],bigint,bigint,boolean)',

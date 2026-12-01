@@ -40,6 +40,21 @@ const CUSTOM_PLANS_STEP = "upstream:20261105062330_buffered_search_feed_custom_p
 const CUSTOM_PLANS_DOWN = read("supabase/rollbacks/20261105062330_buffered_search_feed_custom_plans.down.sql");
 // 20261105062350 (the buffered feed page keyset) sits above 062340: its down runs before everything else.
 const PAGE_KEYSET_STEP = "upstream:20261105062350_buffered_search_feed_page_keyset.sql";
+const PUB_AZURE_STEP = "upstream:20261105062530_ingest_publication_azure_provider.sql";
+// 20261105062530 (the Azure publication provider) sits above 062350: its down runs first.
+const PUB_AZURE_DOWN = read("supabase/rollbacks/20261105062530_ingest_publication_azure_provider.down.sql");
+//062550 is newest; these fixtures contain no qualified pointers or runs.
+const OP_AZURE_STEP = "upstream:20261105062550_operator_azure_namespace.sql";
+const OP_AZURE_DOWN = read("supabase/rollbacks/20261105062550_operator_azure_namespace.down.sql");
+//062570 follows 062550; no namespace-bound publication image exists in these fixtures.
+const NS_AZURE_STEP = "upstream:20261105062570_publication_azure_namespace.sql";
+const NS_AZURE_DOWN = read("supabase/rollbacks/20261105062570_publication_azure_namespace.down.sql");
+// 062590 is unused here; its guarded rollback must precede earlier publication steps.
+const ORIGIN_STEP = "upstream:20261105062590_publication_gc_origin.sql";
+const originOff = async (db: PGlite) => {
+  if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", [ORIGIN_STEP])).rows.length)
+    await db.exec(read("supabase/rollbacks/20261105062590_publication_gc_origin.down.sql"));
+};
 const PAGE_KEYSET_DOWN = read("supabase/rollbacks/20261105062350_buffered_search_feed_page_keyset.down.sql");
 // 20261105062340 (the per-org erasure history) sits above 062330: its down runs before 062330's.
 const HISTORY_STEP = "upstream:20261105062340_ingest_org_erasure_history.sql";
@@ -188,7 +203,7 @@ describe("20261105062190 coordination_advisories_pending_for_v2", () => {
     expect(warns).toEqual([]);
     // 20261105062200 (session list readiness), 062210 (T2 staged ACK) and 062220 (the advisory instance) sit above
     // 062190: their downs run first, newest first.
-    await db.exec(PAGE_KEYSET_DOWN);    await db.exec(HISTORY_DOWN);
+    await originOff(db); await db.exec(NS_AZURE_DOWN); await db.exec(OP_AZURE_DOWN); await db.exec(PUB_AZURE_DOWN); await db.exec(PAGE_KEYSET_DOWN);    await db.exec(HISTORY_DOWN);
     await db.exec(CUSTOM_PLANS_DOWN);
     await db.exec(HOLD_DOWN);
     await db.exec(SEARCH_STAGE_DOWN);
@@ -211,9 +226,9 @@ describe("20261105062190 rollback", () => {
     try {
       // 20261105062200 (session list readiness), 20261105062210 (T2 staged ACK) and 20261105062220 (the advisory
       // instance) are the later steps: this down refuses under them; they come off first, newest first.
-      expect((await plan(LOCAL)).filter((s) => s.name.startsWith("upstream:") && s.name > STEP).map((s) => s.name)).toEqual(["upstream:20261105062200_session_directory_list_readiness.sql", "upstream:20261105062210_lazy_ack_t2.sql", INSTANCE_STEP, SEARCH_STAGE_STEP, HOLD_STEP, CUSTOM_PLANS_STEP, HISTORY_STEP, PAGE_KEYSET_STEP]);
+      expect((await plan(LOCAL)).filter((s) => s.name.startsWith("upstream:") && s.name > STEP).map((s) => s.name)).toEqual(["upstream:20261105062200_session_directory_list_readiness.sql", "upstream:20261105062210_lazy_ack_t2.sql", INSTANCE_STEP, SEARCH_STAGE_STEP, HOLD_STEP, CUSTOM_PLANS_STEP, HISTORY_STEP, PAGE_KEYSET_STEP, PUB_AZURE_STEP, OP_AZURE_STEP, NS_AZURE_STEP, ORIGIN_STEP]);
       expect(await message(DOWN)).toContain("a later migration is applied");
-      await db.exec(PAGE_KEYSET_DOWN);
+      await originOff(db); await db.exec(NS_AZURE_DOWN); await db.exec(OP_AZURE_DOWN); await db.exec(PUB_AZURE_DOWN); await db.exec(PAGE_KEYSET_DOWN);
       await db.exec(HISTORY_DOWN);
       await db.exec(CUSTOM_PLANS_DOWN);
       await db.exec(HOLD_DOWN);

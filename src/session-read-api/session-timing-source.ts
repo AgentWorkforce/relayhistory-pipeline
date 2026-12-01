@@ -35,6 +35,15 @@ export const SESSION_POINTERS_SQL = `SELECT p.org_id, p.workspace_id, p.harness,
  ORDER BY coalesce(p.canonical_machine_id, p.machine_id)
  LIMIT 64`;
 
+/**
+ * SESSION_POINTERS_SQL plus the physical Azure namespace stamp (slot 20261105062550). Only an Azure Locker reads it
+ * (sqlCanonicalPointers(run, { namespace: true })), so S3/GCS installs and the hosted worker keep the unchanged
+ * projection and never need the column.
+ */
+export const SESSION_POINTERS_NAMESPACED_SQL = SESSION_POINTERS_SQL.replace(
+  "p.raw_format, p.revision, p.deleted_at\n", "p.raw_format, p.revision, p.deleted_at, p.storage_namespace_sha256\n");
+if (SESSION_POINTERS_NAMESPACED_SQL === SESSION_POINTERS_SQL) throw new Error("session pointers: namespaced projection anchor missing");
+
 /** Whether the session has any pointer row, live or tombstoned (erased = all tombstoned). */
 export const SESSION_POINTER_STATE_SQL = `SELECT count(*)::int AS pointers,
        (count(*) FILTER (WHERE p.deleted_at IS NULL))::int AS live
@@ -49,11 +58,13 @@ function hexDigest(value: unknown): string {
   return "";
 }
 
-export function sqlCanonicalPointers(run: TenantRunner) {
+/** `namespace`: also return storage_namespace_sha256 (an Azure Locker; see pointer-namespace.ts). */
+export function sqlCanonicalPointers(run: TenantRunner, options: { namespace?: boolean } = {}) {
+  const sql = options.namespace === true ? SESSION_POINTERS_NAMESPACED_SQL : SESSION_POINTERS_SQL;
   return {
     async pointers(identity: CanonicalIdentity): Promise<CanonicalPointer[]> {
       const { rows } = await run(identity.orgId, identity.workspaceId, (q) =>
-        q.query<Record<string, unknown>>(SESSION_POINTERS_SQL, [identity.orgId, identity.workspaceId, identity.source, identity.sessionId]),
+        q.query<Record<string, unknown>>(sql, [identity.orgId, identity.workspaceId, identity.source, identity.sessionId]),
       );
       return rows.map((r) => ({ ...(r as unknown as CanonicalPointer), content_sha256: hexDigest(r.content_sha256), deleted_at: null }));
     },
