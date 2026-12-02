@@ -27,12 +27,22 @@
           "presence": null,
           "lifecycle": "ended",
           "outcome": "unknown",
-          "humanDecision": "pending"
+          "humanDecision": "pending",
+          "role": "unknown",
+          "activityCoverage": "missing",
+          "latestActivity": null,
+          "idle": false
         }
       ],
       "edges": [],
-      "pullRequests": []
+      "pullRequests": [],
+      "ownerSessions": [],
+      "state": "completed",
+      "activityCoverage": "missing",
+      "latestActivity": null,
+      "stalledOpen": false
     }
   ],
-  "nextCursor": null
+  "nextCursor": null,
+  "inactivityDays": 7
 }

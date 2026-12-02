@@ -1,0 +1,89 @@
+{
+  "contract": "session-intel-work-groups/1",
+  "workspace": "example-workspace",
+  "snapshotId": "example-reduced-snapshot",
+  "asOf": "2000-01-01T00:01:00Z",
+  "groups": [
+    {
+      "id": "explicit.example-task",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "eventId": "example-declaration",
+          "kind": "declaration"
+        }
+      ],
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "presence": null,
+          "lifecycle": "running",
+          "outcome": "unknown",
+          "humanDecision": "pending",
+          "role": "owner",
+          "activityCoverage": "complete",
+          "latestActivity": {
+            "at": "1999-12-10T00:01:00Z",
+            "kind": "commit",
+            "session": {
+              "source": "synthetic",
+              "sessionId": "example-a"
+            },
+            "eventId": "example-commit"
+          },
+          "idle": true
+        }
+      ],
+      "edges": [],
+      "pullRequests": [
+        {
+          "repository": "example/demo",
+          "number": 7,
+          "session": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "relation": "owner",
+          "evidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "example-a"
+              },
+              "eventId": "example-ownership",
+              "kind": "ownership"
+            }
+          ]
+        }
+      ],
+      "state": "open",
+      "ownerSessions": [
+        {
+          "source": "synthetic",
+          "sessionId": "example-a"
+        }
+      ],
+      "activityCoverage": "complete",
+      "latestActivity": {
+        "at": "1999-12-10T00:01:00Z",
+        "kind": "commit",
+        "session": {
+          "source": "synthetic",
+          "sessionId": "example-a"
+        },
+        "eventId": "example-commit"
+      },
+      "stalledOpen": true
+    }
+  ],
+  "nextCursor": "synthetic-reduced-continuation",
+  "inactivityDays": 7
+}

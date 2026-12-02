@@ -3,6 +3,9 @@ import { z } from "zod";
 import { workGroupsPageSchema } from "../index";
 import first from "../fixtures/page-one.json";
 import last from "../fixtures/page-two.json";
+import reduced from "../fixtures/after-revocation.json";
+import parityCases from "../fixtures/parity-cases.json";
+import coverage from "../fixtures/coverage.json";
 import schema from "../work-groups-v1.schema.json";
 
 test("published JSON Schema matches the reusable response type", () => {
@@ -29,4 +32,60 @@ test("rejects other contracts, unrecognized evidence, and empty continuation", (
   const invalid = structuredClone(first);
   invalid.groups[0].edges[0].evidence[0].kind = "guessed";
   expect(workGroupsPageSchema.safeParse(invalid).success).toBe(false);
+});
+
+test("item and participant warnings use their own activity and the shared UTC threshold", () => {
+  for (const golden of [first, last, reduced, coverage]) {
+    const page = workGroupsPageSchema.parse(golden);
+    for (const item of page.groups) {
+      expect(item.ownerSessions).toEqual(item.members.filter(m => m.role === "owner").map(m => m.session));
+      const newest = item.members.flatMap(m => m.latestActivity ? [m.latestActivity] : [])
+        .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))[0] ?? null;
+      expect(item.latestActivity).toEqual(newest);
+
+      for (const row of [
+        { ...item, eligible: item.state === "open", exempt: item.state === "completed", flag: item.stalledOpen },
+        ...item.members.map(m => {
+          if (m.latestActivity) expect(m.latestActivity.session).toEqual(m.session);
+          return { ...m, eligible: m.lifecycle === "running", exempt: m.lifecycle === "ended", flag: m.idle };
+        }),
+      ]) {
+        let expected: boolean | null = null;
+        if (row.exempt) expected = false;
+        else if (row.eligible && row.activityCoverage === "complete" && row.latestActivity) {
+          expected = Date.parse(page.asOf) - Date.parse(row.latestActivity.at) >= page.inactivityDays * 86_400_000;
+        }
+        expect(row.flag).toBe(expected);
+      }
+    }
+  }
+  expect(coverage.groups.map(g => g.stalledOpen)).toEqual([true, null, null, null]);
+  expect(first.groups[0].members.map(m => m.idle)).toEqual([true, false]);
+});
+
+test("revoked contributor disappears from counts, ownership, evidence and item activity", () => {
+  const full = first.groups[0];
+  const visible = reduced.groups[0];
+  expect(visible.id).toBe(full.id);
+  expect(reduced.snapshotId).not.toBe(first.snapshotId);
+  expect(visible.members).toEqual([full.members[0]]);
+  expect(visible.memberCount).toBe(1);
+  expect(JSON.stringify(reduced)).not.toContain(full.members[1].session.sessionId);
+  expect(visible.latestActivity).toEqual(full.members[0].latestActivity);
+  expect(visible.stalledOpen).toBe(true);
+});
+
+test("inactivity policy requires a positive whole day count", () => {
+  for (const inactivityDays of [0, -1, 1.5]) {
+    expect(workGroupsPageSchema.safeParse({ ...first, inactivityDays }).success).toBe(false);
+  }
+});
+
+test("equally authorized Web and Desktop cases pin the same response golden", () => {
+  const [web, desktop] = parityCases;
+  expect(parityCases.map(c => c.client)).toEqual(["web", "desktop"]);
+  expect({ ...desktop, client: "web" }).toEqual(web);
+  expect(web.expectedPage).toBe("page-one.json");
+  expect(first.workspace).toBe(web.workspace);
+  expect(first.snapshotId).toBe(web.snapshotId);
 });

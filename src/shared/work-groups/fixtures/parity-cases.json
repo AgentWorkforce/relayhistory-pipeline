@@ -1,0 +1,18 @@
+[
+  {
+    "client": "web",
+    "viewer": "example-viewer",
+    "workspace": "example-workspace",
+    "snapshotId": "example-snapshot",
+    "cursor": null,
+    "expectedPage": "page-one.json"
+  },
+  {
+    "client": "desktop",
+    "viewer": "example-viewer",
+    "workspace": "example-workspace",
+    "snapshotId": "example-snapshot",
+    "cursor": null,
+    "expectedPage": "page-one.json"
+  }
+]

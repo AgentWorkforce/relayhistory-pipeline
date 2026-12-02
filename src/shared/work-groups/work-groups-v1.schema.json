@@ -15,6 +15,11 @@
     "asOf": {
       "$ref": "#/$defs/__schema1"
     },
+    "inactivityDays": {
+      "type": "integer",
+      "exclusiveMinimum": 0,
+      "maximum": 9007199254740991
+    },
     "groups": {
       "type": "array",
       "items": {
@@ -33,6 +38,32 @@
           "evidence": {
             "$ref": "#/$defs/__schema2"
           },
+          "ownerSessions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/__schema4"
+            }
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "open",
+              "completed",
+              "unknown"
+            ]
+          },
+          "latestActivity": {
+            "$ref": "#/$defs/__schema5"
+          },
+          "activityCoverage": {
+            "$ref": "#/$defs/__schema6"
+          },
+          "stalledOpen": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "memberCount": {
             "type": "integer",
             "exclusiveMinimum": 0,
@@ -42,7 +73,7 @@
             "minItems": 1,
             "type": "array",
             "items": {
-              "$ref": "#/$defs/__schema5"
+              "$ref": "#/$defs/__schema7"
             }
           },
           "edges": {
@@ -126,6 +157,11 @@
           "id",
           "kind",
           "evidence",
+          "ownerSessions",
+          "state",
+          "latestActivity",
+          "activityCoverage",
+          "stalledOpen",
           "memberCount",
           "members",
           "edges",
@@ -150,6 +186,7 @@
     "workspace",
     "snapshotId",
     "asOf",
+    "inactivityDays",
     "groups",
     "nextCursor"
   ],
@@ -217,10 +254,75 @@
       "additionalProperties": false
     },
     "__schema5": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "at": {
+              "$ref": "#/$defs/__schema1"
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "commit",
+                "message",
+                "pr_update"
+              ]
+            },
+            "session": {
+              "$ref": "#/$defs/__schema4"
+            },
+            "eventId": {
+              "$ref": "#/$defs/__schema0"
+            }
+          },
+          "required": [
+            "at",
+            "kind",
+            "session",
+            "eventId"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "__schema6": {
+      "type": "string",
+      "enum": [
+        "complete",
+        "partial",
+        "stale",
+        "missing"
+      ]
+    },
+    "__schema7": {
       "type": "object",
       "properties": {
         "session": {
           "$ref": "#/$defs/__schema4"
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "owner",
+            "contributor",
+            "unknown"
+          ]
+        },
+        "latestActivity": {
+          "$ref": "#/$defs/__schema5"
+        },
+        "activityCoverage": {
+          "$ref": "#/$defs/__schema6"
+        },
+        "idle": {
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "presence": {
           "anyOf": [
@@ -274,6 +376,10 @@
       },
       "required": [
         "session",
+        "role",
+        "latestActivity",
+        "activityCoverage",
+        "idle",
         "presence",
         "lifecycle",
         "outcome",

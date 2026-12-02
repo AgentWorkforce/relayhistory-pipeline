@@ -1,0 +1,310 @@
+{
+  "contract": "session-intel-work-groups/1",
+  "workspace": "example-workspace",
+  "snapshotId": "example-coverage-snapshot",
+  "asOf": "2000-01-01T00:01:00Z",
+  "groups": [
+    {
+      "id": "explicit.example-equal",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "eventId": "example-declaration",
+          "kind": "declaration"
+        }
+      ],
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "presence": null,
+          "lifecycle": "running",
+          "outcome": "unknown",
+          "humanDecision": "pending",
+          "role": "owner",
+          "activityCoverage": "complete",
+          "latestActivity": {
+            "at": "1999-12-25T00:01:00Z",
+            "kind": "message",
+            "session": {
+              "source": "synthetic",
+              "sessionId": "example-a"
+            },
+            "eventId": "example-message"
+          },
+          "idle": true
+        }
+      ],
+      "edges": [],
+      "pullRequests": [
+        {
+          "repository": "example/demo",
+          "number": 7,
+          "session": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "relation": "owner",
+          "evidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "example-a"
+              },
+              "eventId": "example-ownership",
+              "kind": "ownership"
+            }
+          ]
+        }
+      ],
+      "state": "open",
+      "ownerSessions": [
+        {
+          "source": "synthetic",
+          "sessionId": "example-a"
+        }
+      ],
+      "activityCoverage": "complete",
+      "latestActivity": {
+        "at": "1999-12-25T00:01:00Z",
+        "kind": "message",
+        "session": {
+          "source": "synthetic",
+          "sessionId": "example-a"
+        },
+        "eventId": "example-message"
+      },
+      "stalledOpen": true
+    },
+    {
+      "id": "explicit.example-missing",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "eventId": "example-declaration",
+          "kind": "declaration"
+        }
+      ],
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "presence": null,
+          "lifecycle": "running",
+          "outcome": "unknown",
+          "humanDecision": "pending",
+          "role": "owner",
+          "activityCoverage": "missing",
+          "latestActivity": null,
+          "idle": null
+        }
+      ],
+      "edges": [],
+      "pullRequests": [
+        {
+          "repository": "example/demo",
+          "number": 7,
+          "session": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "relation": "owner",
+          "evidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "example-a"
+              },
+              "eventId": "example-ownership",
+              "kind": "ownership"
+            }
+          ]
+        }
+      ],
+      "state": "open",
+      "ownerSessions": [
+        {
+          "source": "synthetic",
+          "sessionId": "example-a"
+        }
+      ],
+      "activityCoverage": "missing",
+      "latestActivity": null,
+      "stalledOpen": null
+    },
+    {
+      "id": "explicit.example-partial",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "eventId": "example-declaration",
+          "kind": "declaration"
+        }
+      ],
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "presence": null,
+          "lifecycle": "running",
+          "outcome": "unknown",
+          "humanDecision": "pending",
+          "role": "owner",
+          "activityCoverage": "partial",
+          "latestActivity": {
+            "at": "1999-12-25T00:01:00Z",
+            "kind": "message",
+            "session": {
+              "source": "synthetic",
+              "sessionId": "example-a"
+            },
+            "eventId": "example-message"
+          },
+          "idle": null
+        }
+      ],
+      "edges": [],
+      "pullRequests": [
+        {
+          "repository": "example/demo",
+          "number": 7,
+          "session": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "relation": "owner",
+          "evidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "example-a"
+              },
+              "eventId": "example-ownership",
+              "kind": "ownership"
+            }
+          ]
+        }
+      ],
+      "state": "open",
+      "ownerSessions": [
+        {
+          "source": "synthetic",
+          "sessionId": "example-a"
+        }
+      ],
+      "activityCoverage": "partial",
+      "latestActivity": {
+        "at": "1999-12-25T00:01:00Z",
+        "kind": "message",
+        "session": {
+          "source": "synthetic",
+          "sessionId": "example-a"
+        },
+        "eventId": "example-message"
+      },
+      "stalledOpen": null
+    },
+    {
+      "id": "explicit.example-stale",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "eventId": "example-declaration",
+          "kind": "declaration"
+        }
+      ],
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "presence": null,
+          "lifecycle": "running",
+          "outcome": "unknown",
+          "humanDecision": "pending",
+          "role": "owner",
+          "activityCoverage": "stale",
+          "latestActivity": {
+            "at": "1999-12-25T00:01:00Z",
+            "kind": "message",
+            "session": {
+              "source": "synthetic",
+              "sessionId": "example-a"
+            },
+            "eventId": "example-message"
+          },
+          "idle": null
+        }
+      ],
+      "edges": [],
+      "pullRequests": [
+        {
+          "repository": "example/demo",
+          "number": 7,
+          "session": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "relation": "owner",
+          "evidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "example-a"
+              },
+              "eventId": "example-ownership",
+              "kind": "ownership"
+            }
+          ]
+        }
+      ],
+      "state": "open",
+      "ownerSessions": [
+        {
+          "source": "synthetic",
+          "sessionId": "example-a"
+        }
+      ],
+      "activityCoverage": "stale",
+      "latestActivity": {
+        "at": "1999-12-25T00:01:00Z",
+        "kind": "message",
+        "session": {
+          "source": "synthetic",
+          "sessionId": "example-a"
+        },
+        "eventId": "example-message"
+      },
+      "stalledOpen": null
+    }
+  ],
+  "nextCursor": null,
+  "inactivityDays": 7
+}
