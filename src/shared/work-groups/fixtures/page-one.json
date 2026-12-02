@@ -30,17 +30,6 @@
           "outcome": "unknown",
           "humanDecision": "pending",
           "role": "owner",
-          "activityCoverage": "complete",
-          "latestActivity": {
-            "at": "1999-12-10T00:01:00Z",
-            "kind": "commit",
-            "session": {
-              "source": "synthetic",
-              "sessionId": "example-a"
-            },
-            "eventId": "example-commit"
-          },
-          "idle": true,
           "displayName": "Example contributor",
           "registrationRef": null,
           "membershipEvidence": [
@@ -79,17 +68,6 @@
           "outcome": "unknown",
           "humanDecision": "unknown",
           "role": "contributor",
-          "activityCoverage": "complete",
-          "latestActivity": {
-            "at": "1999-12-25T00:01:01Z",
-            "kind": "pr_update",
-            "session": {
-              "source": "synthetic",
-              "sessionId": "example-b"
-            },
-            "eventId": "example-pr_update"
-          },
-          "idle": false,
           "displayName": "Example contributor",
           "registrationRef": null,
           "membershipEvidence": [
@@ -114,9 +92,6 @@
           "outcome": "unknown",
           "humanDecision": "unknown",
           "role": "contributor",
-          "activityCoverage": "missing",
-          "latestActivity": null,
-          "idle": null,
           "displayName": "Example contributor",
           "registrationRef": null,
           "membershipEvidence": [
@@ -239,6 +214,28 @@
               "observedAt": "1999-12-01T00:00:00Z"
             }
           ]
+        },
+        {
+          "kind": "unknown",
+          "from": {
+            "source": "synthetic",
+            "sessionId": "example-child"
+          },
+          "to": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "evidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "example-child"
+              },
+              "eventId": "example-unclassified",
+              "observedAt": "2000-01-01T00:01:00Z",
+              "kind": "unknown"
+            }
+          ]
         }
       ],
       "pullRequests": [
@@ -316,18 +313,7 @@
           "sessionId": "example-a"
         }
       ],
-      "activityCoverage": "complete",
-      "latestActivity": {
-        "at": "1999-12-25T00:01:01Z",
-        "kind": "pr_update",
-        "session": {
-          "source": "synthetic",
-          "sessionId": "example-b"
-        },
-        "eventId": "example-pr_update"
-      },
-      "stalledOpen": false,
-      "summary": "Example task",
+      "summary": "Review the export changes",
       "decisions": [
         {
           "id": "example-request",
@@ -374,7 +360,6 @@
     }
   ],
   "nextCursor": "synthetic-continuation",
-  "inactivityDays": 7,
   "sourceCoverage": [
     {
       "source": "synthetic",

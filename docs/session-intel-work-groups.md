@@ -42,7 +42,7 @@ interval [observedAt, expiresAt). Emit null for stale or absent observations. Cl
 presence at expiresAt. Lifecycle, outcome and humanDecision each require their own supporting fact.
 An ended session can have unknown outcome and a pending human decision. Silence implies none of these transitions.
 
-## Item ownership, participant activity and warnings
+## Item ownership and participants
 
 A group is the work item. Its participants are the source-qualified sessions in `members`.
 `ownerSessions` contains exactly the visible participants with affirmative item ownership
@@ -50,32 +50,11 @@ A group is the work item. Its participants are the source-qualified sessions in 
 PR ownership alone cannot establish item ownership. Determine the item's open/completed state independently
 of any one participant's lifecycle.
 
-Authorize events, contributors and item links **before** selecting activity, computing coverage, or
-evaluating warnings. Within a member row consider only that participant's events attributable to that
-item. Within an item consider the union of those authorized events. A commit, message or PR update
-requires an attributable actor and a documented link to the item. A mention, a peer relationship or
-membership alone cannot propagate a PR update. Select the latest event at or before `asOf`;
-break equal timestamps by ascending UTF-8 (source, sessionId, eventId, kind). Return its time, kind,
-source-qualified actor and event ID together, or null if unknown. A known visible event can still be
-returned when coverage is incomplete.
-
-Pin the configured positive integer `inactivityDays` to the snapshot and cursor. Both clients use the
-server's row and threshold. Measure elapsed UTC duration in seconds, with one day equal to 86,400 seconds.
-For an open item or running participant, flag `stalledOpen` or `idle` respectively when
-`asOf - latestActivity.at >= inactivityDays × 86,400 seconds`. Require fresh complete authorized
-coverage of the row's relevant interval (at least the entire threshold window through asOf), and a
-known timestamp. An incomplete source, lagging watermark or unavailable feed gives partial, stale or
-missing coverage respectively. For these rows, an unknown state, coverage gap or missing time produces
-null and clients suppress the warning. Completed items and ended participants are exempt (false).
-Presence has its own expiry and never supplies activity or determines either warning.
-
-[Page one](../src/shared/work-groups/fixtures/page-one.json) is the common Web/Desktop golden for the same
-authorized viewer, snapshot and query. The contributor's PR update is one second inside the threshold;
-the owner's commit is weeks older. [Reduced visibility](../src/shared/work-groups/fixtures/after-revocation.json)
-shows the first item on a new traversal after revoking access to the contributor and child. The surviving owner's commit
-becomes the item's latest event. [Coverage examples](../src/shared/work-groups/fixtures/coverage.json)
-exercise equality and suppressed warnings. [Page two](../src/shared/work-groups/fixtures/page-two.json)
-shows completed and ended exemptions.
+[Page one](../src/shared/work-groups/fixtures/page-one.json) is the common Web/Desktop golden for
+equivalent authorized views. Group summaries label the work. Source-qualified participants and related
+PRs appear under that stable group ID. [Reduced visibility](../src/shared/work-groups/fixtures/after-revocation.json)
+shows the same group after access to the contributor and child is revoked. Their identities, relations
+and evidence disappear. An observed association of unknown type remains flat.
 
 ## Source and access boundaries
 

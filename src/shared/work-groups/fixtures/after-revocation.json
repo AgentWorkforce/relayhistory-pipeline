@@ -30,17 +30,6 @@
           "outcome": "unknown",
           "humanDecision": "pending",
           "role": "owner",
-          "activityCoverage": "complete",
-          "latestActivity": {
-            "at": "1999-12-10T00:01:00Z",
-            "kind": "commit",
-            "session": {
-              "source": "synthetic",
-              "sessionId": "example-a"
-            },
-            "eventId": "example-commit"
-          },
-          "idle": true,
           "displayName": "Example contributor",
           "registrationRef": null,
           "membershipEvidence": [
@@ -90,18 +79,7 @@
           "sessionId": "example-a"
         }
       ],
-      "activityCoverage": "complete",
-      "latestActivity": {
-        "at": "1999-12-10T00:01:00Z",
-        "kind": "commit",
-        "session": {
-          "source": "synthetic",
-          "sessionId": "example-a"
-        },
-        "eventId": "example-commit"
-      },
-      "stalledOpen": true,
-      "summary": "Example task",
+      "summary": "Review the export changes",
       "decisions": [
         {
           "id": "example-request",
@@ -148,7 +126,6 @@
     }
   ],
   "nextCursor": "synthetic-reduced-continuation",
-  "inactivityDays": 7,
   "sourceCoverage": [
     {
       "source": "synthetic",

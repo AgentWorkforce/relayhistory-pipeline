@@ -10,23 +10,11 @@ export const workGroupEvidenceSchema = z.strictObject({
   eventId: id,
   observedAt: time,
   kind: z.enum([
-    "declaration", "handoff", "inference", "spawn", "delegation", "peer", "fork", "reports_to",
+    "declaration", "handoff", "inference", "spawn", "delegation", "peer", "fork", "reports_to", "unknown",
     "ownership", "mention", "terminal", "request", "resolved", "reopened", "presence",
   ]),
 });
 const evidence = z.array(workGroupEvidenceSchema).min(1);
-
-export const workGroupActivitySchema = z.strictObject({
-  at: time,
-  kind: z.enum(["commit", "message", "pr_update"]),
-  session,
-  eventId: id,
-});
-
-const activityFields = {
-  latestActivity: workGroupActivitySchema.nullable(),
-  activityCoverage: z.enum(["complete", "partial", "stale", "missing"]),
-};
 
 export const workGroupMemberSchema = z.strictObject({
   session,
@@ -34,8 +22,6 @@ export const workGroupMemberSchema = z.strictObject({
   registrationRef: id.nullable(),
   membershipEvidence: evidence,
   role: z.enum(["owner", "contributor", "unknown"]),
-  ...activityFields,
-  idle: z.boolean().nullable(),
   presence: z.strictObject({ observedAt: time, expiresAt: time, evidence }).nullable(),
   lifecycle: z.enum(["unknown", "running", "ended"]),
   outcome: z.enum(["unknown", "succeeded", "failed", "cancelled"]),
@@ -43,7 +29,7 @@ export const workGroupMemberSchema = z.strictObject({
 });
 
 export const workGroupEdgeSchema = z.strictObject({
-  kind: z.enum(["spawn", "delegation", "peer", "fork", "reports_to"]),
+  kind: z.enum(["spawn", "delegation", "peer", "fork", "reports_to", "unknown"]),
   from: session,
   to: session.nullable(),
   evidence,
@@ -69,8 +55,6 @@ export const workGroupSchema = z.strictObject({
   })),
   ownerSessions: z.array(session),
   state: z.enum(["open", "completed", "unknown"]),
-  ...activityFields,
-  stalledOpen: z.boolean().nullable(),
   memberCount: z.int().positive(),
   members: z.array(workGroupMemberSchema).min(1),
   edges: z.array(workGroupEdgeSchema),
@@ -95,7 +79,6 @@ export const workGroupsPageSchema = z.strictObject({
     status: z.enum(["complete", "partial", "stale", "missing"]),
     through: time.nullable(),
   })),
-  inactivityDays: z.int().positive(),
   groups: z.array(workGroupSchema),
   nextCursor: id.nullable(),
 });
@@ -105,7 +88,6 @@ export type WorkGroup = z.infer<typeof workGroupSchema>;
 export type WorkGroupMember = z.infer<typeof workGroupMemberSchema>;
 export type WorkGroupEdge = z.infer<typeof workGroupEdgeSchema>;
 export type WorkGroupEvidence = z.infer<typeof workGroupEvidenceSchema>;
-export type WorkGroupActivity = z.infer<typeof workGroupActivitySchema>;
 
 // Server-internal context from the authenticated handle and the current authorized read.
 // The reader must verify the handle, expiry and current grants before using this comparison.
@@ -119,7 +101,6 @@ const bindingSchema = z.strictObject({
   query: id,
   snapshotId: id,
   asOf: time,
-  inactivityDays: z.int().positive(),
 });
 export type WorkGroupCursorBinding = z.infer<typeof bindingSchema>;
 

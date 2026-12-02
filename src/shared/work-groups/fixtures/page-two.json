@@ -30,9 +30,6 @@
           "outcome": "unknown",
           "humanDecision": "pending",
           "role": "unknown",
-          "activityCoverage": "missing",
-          "latestActivity": null,
-          "idle": false,
           "displayName": "Example contributor",
           "registrationRef": null,
           "membershipEvidence": [
@@ -52,10 +49,7 @@
       "pullRequests": [],
       "ownerSessions": [],
       "state": "completed",
-      "activityCoverage": "missing",
-      "latestActivity": null,
-      "stalledOpen": false,
-      "summary": "Example task",
+      "summary": "Document export behavior",
       "decisions": [
         {
           "id": "example-request",
@@ -112,7 +106,6 @@
     }
   ],
   "nextCursor": null,
-  "inactivityDays": 7,
   "sourceCoverage": [
     {
       "source": "synthetic",

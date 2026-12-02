@@ -5,7 +5,6 @@ import first from "../fixtures/page-one.json";
 import last from "../fixtures/page-two.json";
 import reduced from "../fixtures/after-revocation.json";
 import parityCases from "../fixtures/parity-cases.json";
-import coverage from "../fixtures/coverage.json";
 import schema from "../work-groups-v1.schema.json";
 
 test("published JSON Schema matches the reusable response type", () => {
@@ -13,7 +12,7 @@ test("published JSON Schema matches the reusable response type", () => {
 });
 
 test("goldens continue one snapshot and count visible, distinct members", () => {
-  for (const page of [first, last]) {
+  for (const page of [first, last, reduced]) {
     const parsed = workGroupsPageSchema.parse(page);
     for (const group of parsed.groups) {
       expect(new Set(group.members.map(member => JSON.stringify(member.session))).size).toBe(group.memberCount);
@@ -34,51 +33,20 @@ test("rejects other contracts, unrecognized evidence, and empty continuation", (
   expect(workGroupsPageSchema.safeParse(invalid).success).toBe(false);
 });
 
-test("item and participant warnings use their own activity and the shared UTC threshold", () => {
-  for (const golden of [first, last, reduced, coverage]) {
-    const page = workGroupsPageSchema.parse(golden);
-    for (const item of page.groups) {
-      expect(item.ownerSessions).toEqual(item.members.filter(m => m.role === "owner").map(m => m.session));
-      const newest = item.members.flatMap(m => m.latestActivity ? [m.latestActivity] : [])
-        .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))[0] ?? null;
-      expect(item.latestActivity).toEqual(newest);
-
-      for (const row of [
-        { ...item, eligible: item.state === "open", exempt: item.state === "completed", flag: item.stalledOpen },
-        ...item.members.map(m => {
-          if (m.latestActivity) expect(m.latestActivity.session).toEqual(m.session);
-          return { ...m, eligible: m.lifecycle === "running", exempt: m.lifecycle === "ended", flag: m.idle };
-        }),
-      ]) {
-        let expected: boolean | null = null;
-        if (row.exempt) expected = false;
-        else if (row.eligible && row.activityCoverage === "complete" && row.latestActivity) {
-          expected = Date.parse(page.asOf) - Date.parse(row.latestActivity.at) >= page.inactivityDays * 86_400_000;
-        }
-        expect(row.flag).toBe(expected);
-      }
-    }
-  }
-  expect(coverage.groups.map(g => g.stalledOpen)).toEqual([true, null, null, null]);
-  expect(first.groups[0].members.map(m => m.idle)).toEqual([true, false, null]);
-});
-
-test("revoked contributor disappears from counts, ownership, evidence and item activity", () => {
+test("revoked contributor disappears from counts, ownership, PR relations and evidence", () => {
   const full = first.groups[0];
   const visible = reduced.groups[0];
   expect(visible.id).toBe(full.id);
   expect(reduced.snapshotId).not.toBe(first.snapshotId);
   expect(visible.members).toEqual([full.members[0]]);
   expect(visible.memberCount).toBe(1);
-  expect(JSON.stringify(reduced)).not.toContain(full.members[1].session.sessionId);
-  expect(visible.latestActivity).toEqual(full.members[0].latestActivity);
-  expect(visible.stalledOpen).toBe(true);
-});
-
-test("inactivity policy requires a positive whole day count", () => {
-  for (const inactivityDays of [0, -1, 1.5]) {
-    expect(workGroupsPageSchema.safeParse({ ...first, inactivityDays }).success).toBe(false);
+  for (const member of full.members.slice(1)) {
+    expect(JSON.stringify(reduced)).not.toContain(member.session.sessionId);
   }
+  expect(visible.ownerSessions).toEqual([full.members[0].session]);
+  expect(visible.pullRequests.map(pr => pr.number)).toEqual([7]);
+  expect(visible.pullRequests[0].relations).toEqual([full.pullRequests[0].relations[0]]);
+  expect(visible.edges).toEqual([]);
 });
 
 test("equally authorized Web and Desktop cases pin the same response golden", () => {
@@ -101,7 +69,6 @@ test("continuation checks the current viewer and membership revision between pag
     query: "all",
     snapshotId: first.snapshotId,
     asOf: first.asOf,
-    inactivityDays: first.inactivityDays,
   } as const;
   expect(matchesWorkGroupCursorBinding(saved, { ...saved })).toBe(true);
   expect(matchesWorkGroupCursorBinding(saved, { ...saved, viewer: "viewer-b" })).toBe(false);
@@ -124,6 +91,8 @@ test("two peers and a spawned child retain distinct identities, fork and reopene
   expect(g.edges.find(e => e.kind === "peer")).toMatchObject({ from: owner.session, to: peer.session });
   expect(g.edges.find(e => e.kind === "spawn")).toMatchObject({ from: owner.session, to: child.session });
   expect(g.edges.find(e => e.kind === "fork")).toMatchObject({ from: peer.session, to: child.session });
+  expect(g.edges.find(e => e.kind === "unknown")).toMatchObject({ from: child.session, to: owner.session });
+  expect(g.edges.filter(e => e.kind === "spawn").map(e => [e.from, e.to])).toEqual([[owner.session, child.session]]);
   expect(g.edges.some(e => e.kind === "reports_to")).toBe(false);
   expect(g.decisions[0]).toMatchObject({ status: "reopened", resolution: null });
   expect(g.decisions[0].evidence.map(e => e.kind)).toEqual(["request", "resolved", "reopened"]);

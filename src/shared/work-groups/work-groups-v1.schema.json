@@ -51,11 +51,6 @@
         "additionalProperties": false
       }
     },
-    "inactivityDays": {
-      "type": "integer",
-      "exclusiveMinimum": 0,
-      "maximum": 9007199254740991
-    },
     "groups": {
       "type": "array",
       "items": {
@@ -188,18 +183,6 @@
               "unknown"
             ]
           },
-          "latestActivity": {
-            "$ref": "#/$defs/__schema5"
-          },
-          "activityCoverage": {
-            "$ref": "#/$defs/__schema6"
-          },
-          "stalledOpen": {
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
           "memberCount": {
             "type": "integer",
             "exclusiveMinimum": 0,
@@ -209,7 +192,7 @@
             "minItems": 1,
             "type": "array",
             "items": {
-              "$ref": "#/$defs/__schema7"
+              "$ref": "#/$defs/__schema5"
             }
           },
           "edges": {
@@ -224,7 +207,8 @@
                     "delegation",
                     "peer",
                     "fork",
-                    "reports_to"
+                    "reports_to",
+                    "unknown"
                   ]
                 },
                 "from": {
@@ -270,7 +254,7 @@
                   "minItems": 1,
                   "type": "array",
                   "items": {
-                    "$ref": "#/$defs/__schema8"
+                    "$ref": "#/$defs/__schema6"
                   }
                 }
               },
@@ -292,9 +276,6 @@
           "decisions",
           "ownerSessions",
           "state",
-          "latestActivity",
-          "activityCoverage",
-          "stalledOpen",
           "memberCount",
           "members",
           "edges",
@@ -320,7 +301,6 @@
     "snapshotId",
     "asOf",
     "sourceCoverage",
-    "inactivityDays",
     "groups",
     "nextCursor"
   ],
@@ -365,6 +345,7 @@
             "peer",
             "fork",
             "reports_to",
+            "unknown",
             "ownership",
             "mention",
             "terminal",
@@ -400,51 +381,6 @@
       "additionalProperties": false
     },
     "__schema5": {
-      "anyOf": [
-        {
-          "type": "object",
-          "properties": {
-            "at": {
-              "$ref": "#/$defs/__schema1"
-            },
-            "kind": {
-              "type": "string",
-              "enum": [
-                "commit",
-                "message",
-                "pr_update"
-              ]
-            },
-            "session": {
-              "$ref": "#/$defs/__schema4"
-            },
-            "eventId": {
-              "$ref": "#/$defs/__schema0"
-            }
-          },
-          "required": [
-            "at",
-            "kind",
-            "session",
-            "eventId"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "null"
-        }
-      ]
-    },
-    "__schema6": {
-      "type": "string",
-      "enum": [
-        "complete",
-        "partial",
-        "stale",
-        "missing"
-      ]
-    },
-    "__schema7": {
       "type": "object",
       "properties": {
         "session": {
@@ -479,18 +415,6 @@
             "owner",
             "contributor",
             "unknown"
-          ]
-        },
-        "latestActivity": {
-          "$ref": "#/$defs/__schema5"
-        },
-        "activityCoverage": {
-          "$ref": "#/$defs/__schema6"
-        },
-        "idle": {
-          "type": [
-            "boolean",
-            "null"
           ]
         },
         "presence": {
@@ -553,9 +477,6 @@
         "registrationRef",
         "membershipEvidence",
         "role",
-        "latestActivity",
-        "activityCoverage",
-        "idle",
         "presence",
         "lifecycle",
         "outcome",
@@ -563,7 +484,7 @@
       ],
       "additionalProperties": false
     },
-    "__schema8": {
+    "__schema6": {
       "type": "object",
       "properties": {
         "session": {
