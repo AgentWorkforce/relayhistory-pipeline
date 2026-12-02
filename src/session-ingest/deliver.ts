@@ -806,7 +806,7 @@ async function deliverPreparedInner(deps: DeliverDeps, tenant: LedgerTenant, pre
   if (claim.kind === "batch_conflict") throw batchIdConflict(prepared, claim.currentDigest);
   if (claim.kind === "revision_conflict") throw revisionConflict(prepared.originId, claim.conflicts, claim.count);
   if (claim.kind === "replay_fast")
-    return { custodyAck:claim.custodyAck,receipt: withLimits(prepared, deps), outcome: "replay_fast", stats: { ...base, deleted_sessions: claim.deleted.length, stale: claim.stale.length, timing_ms: timing } };
+    return { custodyAck:claim.custodyAck,receipt: withLimits(prepared, deps), outcome: "replay_fast", stats: { ...base, rearmed: claim.rearmed ?? 0, deleted_sessions: claim.deleted.length, stale: claim.stale.length, timing_ms: timing } };
 
   if (deps.admissionGate) { await stage("admission_gate", deps.admissionGate); mark("admission_gate"); }
   const dropped: ReadonlySet<string> = new Set(claim.deleted.map(([s, id]) => sessionKey(s, id)));

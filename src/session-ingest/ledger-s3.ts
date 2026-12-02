@@ -1043,6 +1043,19 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
       throw new LedgerUnavailableError("ledger_input_refused");
     checkRecords(input.records);
   }
+  // The marker must stand before either commit path retires an interrupted writer.
+  // Keep the original raw group and generation; layout-normalized aliases are not ownership.
+  async function rearmWrittenGroups(tenant: LedgerTenant, originId: string, snapshot: Pick<BatchDoc, "epochs" | "resets">, list: [string, string][]): Promise<void> {
+    if (list.some(([s, id]) => !Object.hasOwn(snapshot.epochs, sessionKeyHash(s, id))))
+      throw new LedgerUnavailableError("ledger_batch_record_invalid");
+    const keys = keysFor(tenant), machineId = liveMachineId(tenant.workspaceId, originId, tenant.userId);
+    await mapLimit(list, parallel, async ([s, id]) => {
+      await writeRearm(keys.rearm(originId, s, id), { originId, source: s, sessionId: id, machineId, workspaceId: tenant.workspaceId });
+      await registerOwner(keys.owner(originId, s, id), { v: 1, originId, source: s, sessionId: id,
+        epoch: snapshot.epochs[sessionKeyHash(s, id)]!, resets: snapshot.resets, machineId });
+    });
+  }
+
   function checkRecords(records: LedgerRecord[]): void {
     if (!Array.isArray(records) || !records.every((r) => isObject(r) && str(r.source) && (r.sessionId === null || str(r.sessionId)) && str(r.recordId) && str(r.revisionId)
       && Number.isSafeInteger(r.revision) && r.revision >= 1 && typeof r.digest === "string" && HEX64.test(r.digest)))
@@ -1326,6 +1339,27 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
         if (recoveredStale.some((i) => i >= input.records.length)) throw new LedgerUnavailableError("ledger_batch_record_invalid");
         const fast = judged.fast;
         const pairs = batchPairs(input.sessions, input.records);
+        let rearmed = 0;
+        if (fast && stored?.doc.discoveryStale !== undefined) {
+          // No live records remain, but an earlier writer may have landed bytes AFTER
+          // the eraser finished and stopped before persisting its first intent. Rearm
+          // the complete original potential write set before replacing its pending claim.
+          const ordinals = stored.doc.discoveryWriteOrdinals;
+          if (!ordinals) throw new LedgerUnavailableError("ledger_discovery_membership_unproven");
+          if (stored.doc.discoveryRecordCount !== input.records.length || ordinals.some((i) => i >= input.records.length))
+            throw new LedgerUnavailableError("ledger_batch_record_invalid");
+          const written = batchPairs([], ordinals.map((i) => input.records[i]!));
+          await rearmWrittenGroups(input.tenant, input.originId, stored.doc, written);
+          rearmed = written.length;
+          // Marker IO can overlap a re-enable/reset. Rejudge any relevant movement
+          // rather than ACK using the all-deleted view from before that IO.
+          const again = await readFence(keys.fence), next = admissionView(again);
+          if (instanceOf(again) !== instanceOf(read) || next.resets !== fence.resets || hasPendingReset(next)
+            || pairs.some(([s, id]) => fenceEpoch(next, input.originId, sessionKeyHash(s, id)) !== fenceEpoch(fence, input.originId, sessionKeyHash(s, id))
+              || isDeletedForAdmission(next, input.originId, s, id) !== isDeletedForAdmission(fence, input.originId, s, id))) {
+            await backoff(attempt); continue;
+          }
+        }
         if (!fast) {
           // (c') Ownership (ingest_session_ownership) BEFORE any canonical write: a reset that begins after this
           // lists these sessions. Then the fence again: if it moved meanwhile (a reset could have listed before
@@ -1358,7 +1392,7 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
         // A lost create or CAS is a concurrent claim of this batch id: answer as a retry would.
         if (!(await casPut(store, batchKey, doc, stored?.version))) { await backoff(attempt); continue; }
         const base = { deleted: judged.deleted, stale: recoveredStale, resets: fence.resets };
-        if (fast) return { kind: "replay_fast", ...base };
+        if (fast) return { kind: "replay_fast", ...base, ...(rearmed ? { rearmed } : {}) };
         return { kind: stored ? "resume" : "claimed", claimToken: token!, ...base };
       }
       throw new LedgerUnavailableError("ledger_batch_contended");
@@ -1417,13 +1451,7 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
       // (rearm-sweeper.ts derivedMachine). `input.machineId` was checked against the tenant above. The stub keeps its
       // generation (registerOwner); one missing is written at the claim's. Distinct raw workspace ids never share a stub
       // (admissionUserDir hashes the RAW id), so a machine conflict here is a corrupt or forged stub, which it refuses.
-      const rearm = (list: [string, string][]) => mapLimit(list, parallel, async ([s, id]) => {
-        const sk = sessionKeyHash(s, id);
-        await writeRearm(keys.rearm(input.originId, s, id), { originId: input.originId, source: s, sessionId: id, machineId: input.machineId,
-          workspaceId: input.tenant.workspaceId });
-        await registerOwner(keys.owner(input.originId, s, id), { v: 1, originId: input.originId, source: s, sessionId: id,
-          epoch: snapshot.epochs[sk]!, resets: snapshot.resets, machineId: input.machineId });
-      });
+      const rearm = (list: [string, string][]) => rearmWrittenGroups(input.tenant, input.originId, snapshot, list);
 
       // 1. The fence (read above, after the canonical writes), and re-arm markers for what it reached, BEFORE any
       //    index merge.

@@ -668,6 +668,57 @@ describe("opt-in committed discovery through the real inline writer and fs CAS s
     expect(await all(base, discoveryPrefix(ROOT))).toHaveLength(1);
   });
 
+  for (const markerFailure of [false, true]) test(`all-deleted retry rearms a late canonical write before ACK (marker failure=${markerFailure})`, async () => {
+    const base = fresh(), prefix = `${ROOT}/${TENANT.orgId}/v1`;
+    const p = await prepareDelivery(TENANT, await batch([record({ record_id: "late" })]));
+    let started!: () => void, release!: () => void, paused = false, failMarker = markerFailure, reachedCommit = false;
+    const writing = new Promise<void>((resolve) => { started = resolve; });
+    const resume = new Promise<void>((resolve) => { release = resolve; });
+    const marker = keys.rearm(p.originId, "claude", "sess-1");
+    const store = wrap(base, async (k, b, o) => {
+      if (!paused && String(k).startsWith(prefix + "/")) {
+        paused = true; started(); await resume;
+      }
+      if (failMarker && String(k) === marker) {
+        failMarker = false; throw new ObjectStoreError("transient", "fs", "marker unavailable");
+      }
+      if (String(k) === keys.batch(p.originId, p.batchId) && new TextDecoder().decode(b).includes('"state":"committed"'))
+        expect(await base.head(objectKey(marker))).toBeDefined();
+      return base.put(k, b, o);
+    });
+    const inner = ledgerOn(store);
+    const interrupted = deliverPrepared(deps(store, { ...inner, commit: async () => { reachedCommit = true; throw new Error("before first intent"); } }), TENANT, p)
+      .then(() => { throw new Error("expected interruption"); }, () => {});
+    try {
+      await Promise.race([writing, interrupted.then(() => { throw new Error("writer never paused"); })]);
+      await inner.setSessionUploads({ tenant: TENANT, originId: p.originId, sessions: [["claude", "sess-1"]], enabled: false });
+      // The eraser has completed before the delayed canonical PUT lands.
+      for (const k of await all(base, prefix)) await base.delete(objectKey(k));
+    } finally { release(); }
+    await interrupted;
+    expect(reachedCommit).toBe(true);
+    const pending = await json(base, keys.batch(p.originId, p.batchId));
+    expect(pending.state).toBe("pending");
+    expect(pending.discovery).toBeUndefined();
+    expect(pending.discoveryWriteOrdinals).toEqual([0]);
+    const versions = await Promise.all((await all(base, prefix)).map(async (k) => [k, (await base.head(objectKey(k)))!.version]));
+    expect(versions.length).toBeGreaterThan(0);
+    expect(await base.head(objectKey(marker))).toBeUndefined();
+    if (markerFailure) {
+      await expect(deliverPrepared(deps(store, inner), TENANT, p)).rejects.toThrow();
+      expect(await json(base, keys.batch(p.originId, p.batchId))).toEqual(pending);
+      expect(await base.head(objectKey(marker))).toBeUndefined();
+    }
+    const retry = await deliverPrepared(deps(store, inner), TENANT, p);
+    expect(retry.outcome).toBe("replay_fast");
+    expect(retry.stats.rearmed).toBe(1);
+    expect(await base.head(objectKey(marker))).toBeDefined();
+    expect((await json(base, keys.batch(p.originId, p.batchId))).state).toBe("committed");
+    expect(await all(base, discoveryPrefix(ROOT))).toEqual([]);
+    expect(await Promise.all((await all(base, prefix)).map(async (k) => [k, (await base.head(objectKey(k)))!.version]))).toEqual(versions);
+    expect((await deliverPrepared(deps(store, inner), TENANT, p)).outcome).toBe("replay");
+  });
+
   test("all-deleted recovery cannot promote an old attempt's hint; rollback refuses pending intent", async () => {
     const base = fresh(), p = await fixture(); let fail = true;
     const store = wrap(base, async (k, b, o) => {
@@ -684,7 +735,40 @@ describe("opt-in committed discovery through the real inline writer and fs CAS s
     const final = await json(base, keys.batch(p.originId, p.batchId));
     expect(final.claimToken).toBeNull();
     expect(final.discovery).toBeUndefined();
+    for (const id of ["sess-1", "sess-2"]) expect(await base.head(objectKey(keys.rearm(p.originId, "claude", id)))).toBeDefined();
     for (const k of await all(base, discoveryPrefix(ROOT))) expect((await json(base, k)).claimToken).not.toBe(final.claimToken);
+  });
+
+  test("all-deleted retirement without the original write plan refuses instead of guessing ownership", async () => {
+    const store = fresh(), p = await fixture(), inner = ledgerOn(store);
+    await expect(deliverPrepared(deps(store, { ...inner, commit: async () => { throw new Error("before intent"); } }), TENANT, p)).rejects.toThrow();
+    const key = objectKey(keys.batch(p.originId, p.batchId));
+    const pending = await json(store, String(key));
+    delete pending.discoveryWriteOrdinals;
+    await store.put(key, new TextEncoder().encode(JSON.stringify(pending)));
+    await inner.setSessionUploads({ tenant: TENANT, originId: p.originId, sessions: [["claude", "sess-1"], ["claude", "sess-2"]], enabled: false });
+    await expect(deliverPrepared(deps(store, inner), TENANT, p)).rejects.toMatchObject({ cause_code: "ledger_discovery_membership_unproven" });
+    expect(await json(store, String(key))).toEqual(pending);
+  });
+
+  test("all-deleted retirement rechecks a re-enable that overlaps marker IO", async () => {
+    const base = fresh(), p = await fixture(); let reenable = false;
+    const store = wrap(base, async (k, b, o) => {
+      const result = await base.put(k, b, o);
+      if (reenable && String(k) === keys.rearm(p.originId, "claude", "sess-1")) {
+        reenable = false;
+        await inner.setSessionUploads({ tenant: TENANT, originId: p.originId, sessions: [["claude", "sess-1"]], enabled: true });
+      }
+      return result;
+    });
+    const inner = ledgerOn(store);
+    await expect(deliverPrepared(deps(store, { ...inner, commit: async () => { throw new Error("before intent"); } }), TENANT, p)).rejects.toThrow();
+    await inner.setSessionUploads({ tenant: TENANT, originId: p.originId, sessions: [["claude", "sess-1"], ["claude", "sess-2"]], enabled: false });
+    const pending = await json(base, keys.batch(p.originId, p.batchId));
+    reenable = true;
+    await expect(deliverPrepared(deps(store, inner), TENANT, p)).rejects.toMatchObject({ cause_code: "ledger_discovery_recovery_unproven" });
+    expect(await json(base, keys.batch(p.originId, p.batchId))).toEqual(pending);
+    expect(await base.head(objectKey(keys.rearm(p.originId, "claude", "sess-1")))).toBeDefined();
   });
 
   test("a commit fenced after writing emits no candidate for the now-deleted bytes", async () => {

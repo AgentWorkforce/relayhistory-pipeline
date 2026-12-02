@@ -68,8 +68,14 @@ staged fan-out are not qualified by this unit.
    original commit input and genuine writer references can retry that exact
    commit. Automatic recovery after losing those references is not provided.
    Recovery is qualified only for inline canonical delivery without replica
-   or babysitter routing. All-deleted retry may fast-commit with no intent;
-   old hints cannot bind its final token. A changed canonical identity, fence
+   or babysitter routing. All-deleted retry may fast-commit with no intent
+   only after durably rearming every raw session group in the original claim's
+   potential write plan. This covers a writer that lands canonical bytes after
+   erasure and stops before its first intent. Marker or owner-stamp failure
+   leaves the claim pending; a missing original plan refuses retirement with
+   `ledger_discovery_membership_unproven`. The fence is rechecked after marker
+   IO before acknowledgement. Old hints cannot bind its final token.
+   A changed canonical identity, fence
    incarnation, reset or live session epoch refuses recovery. Exact commit
    retry also refuses a recreated fence, recording re-arm obligations first.
    Commit enforces the claim's original discovery mode even before its first intent exists:
