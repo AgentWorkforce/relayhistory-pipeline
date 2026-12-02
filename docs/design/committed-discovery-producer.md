@@ -39,6 +39,13 @@ staged fan-out are not qualified by this unit.
    replace references or rebind generations. The changed digest invalidates
    the old A+B hint. A lost narrowing acknowledgement retries from A-only
    evidence, without restoring B even if B is later re-enabled.
+   When every captured writer group is now deleted, commit rearms every such
+   group and retires the obsolete intent in the same final batch CAS that
+   marks it committed. Originally stale records remain excluded, even when
+   their sessions are still live. No empty hint is created. Until that CAS
+   succeeds the pending batch retains its original recovery evidence; after
+   it succeeds the old immutable locator cannot match a committed intent.
+   A lost final acknowledgement is an ordinary committed replay.
    If the intent is absent, a new delivery attempt refuses with
    `ledger_discovery_recovery_unproven`; stale revision indexes do not prove
    whether the original write occurred. An in-process caller retaining the

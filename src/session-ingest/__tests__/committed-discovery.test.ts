@@ -351,6 +351,67 @@ describe("opt-in committed discovery through the real inline writer and fs CAS s
     expect(after.discovery.candidate.manifests[0].key).toContain("/s=sess-2/");
   });
 
+  for (const retirementFault of ["none", "before", "after"] as const) test(`stale A plus deletion of sole writer B retires obsolete intent across a second retry (${retirementFault})`, async () => {
+    const base = fresh(), p = await fixture(); let failOriginal = true, failRetirement = retirementFault !== "none";
+    const targetKey = keys.batch(p.originId, p.batchId);
+    const store = wrap(base, async (k, b, o) => {
+      const doc = String(k) === targetKey ? JSON.parse(new TextDecoder().decode(b)) : null;
+      if (doc?.state === "committed" && failOriginal) {
+        failOriginal = false; throw new ObjectStoreError("transient", "fs", "original final CAS interrupted");
+      }
+      if (doc?.state === "committed" && !doc.discovery && failRetirement) {
+        failRetirement = false;
+        if (retirementFault === "after") await base.put(k, b, o);
+        throw new ObjectStoreError("transient", "fs", "retirement final CAS interrupted");
+      }
+      return base.put(k, b, o);
+    });
+    const ledger = ledgerOn(store), d = deps(store, ledger);
+    const earlier = await prepareDelivery(TENANT, await batch([record({ record_id: "r1", revision: 2 })], { batch_id: "earlier" }));
+    await deliverPrepared(d, TENANT, earlier);
+    const aKey = (await json(base, keys.batch(earlier.originId, earlier.batchId))).discovery.candidate.manifests[0].key;
+    const aBefore = await json(base, aKey), aIndexBefore = await json(base, keys.revisions(p.originId, "r1"));
+    await expect(deliverPrepared(d, TENANT, p)).rejects.toThrow();
+    const pending = await json(base, targetKey), oldIntent = pending.discovery;
+    expect(pending.discoveryStale).toEqual([0]);
+    expect(oldIntent.candidate.manifests).toHaveLength(1);
+    expect(oldIntent.candidate.manifests[0].key).toContain("/s=sess-2/");
+    const bKey = oldIntent.candidate.manifests[0].key, bBefore = await json(base, bKey);
+    const hintsBefore = await all(base, discoveryPrefix(ROOT));
+    expect(await base.head(objectKey(oldIntent.key))).toBeDefined();
+    await ledger.setSessionUploads({ tenant: TENANT, originId: p.originId, sessions: [["claude", "sess-2"]], enabled: false });
+    const retry = () => deliverPrepared(d, TENANT, p);
+    if (retirementFault === "none") {
+      const first = await retry();
+      expect(first.outcome).toBe("accepted");
+      expect(first.stats.stale).toBe(1);
+      expect(first.stats.manifests_written).toBe(0);
+    } else {
+      await expect(retry()).rejects.toThrow();
+      const interrupted = await json(base, targetKey);
+      expect(interrupted.discoveryStale).toEqual([0]);
+      expect(interrupted.state).toBe(retirementFault === "before" ? "pending" : "committed");
+      if (retirementFault === "before") expect(interrupted.discovery).toEqual(oldIntent);
+      else expect(interrupted.discovery).toBeUndefined();
+    }
+    expect(await base.head(objectKey(keys.rearm(p.originId, "claude", "sess-2")))).toBeDefined();
+    const second = await retry();
+    expect(second.outcome).toBe(retirementFault === "before" ? "accepted" : "replay");
+    if (retirementFault === "before") { expect(second.stats.stale).toBe(1); expect(second.stats.manifests_written).toBe(0); }
+    const final = await json(base, targetKey);
+    expect(final.state).toBe("committed");
+    expect(final.claimToken).toBe(pending.claimToken);
+    expect(final.discoveryStale).toEqual([0]);
+    expect(final.discovery).toBeUndefined(); // old hint cannot match the committed batch's intent
+    expect(await json(base, oldIntent.key)).toEqual(oldIntent.candidate); // immutable locator is retained, ineligible
+    expect(await json(base, aKey)).toEqual(aBefore);
+    expect(await json(base, bKey)).toEqual(bBefore);
+    expect(await json(base, keys.revisions(p.originId, "r1"))).toEqual(aIndexBefore);
+    expect(await base.head(objectKey(keys.rearm(p.originId, "claude", "sess-1")))).toBeUndefined();
+    expect(await all(base, discoveryPrefix(ROOT))).toEqual(hintsBefore);
+    expect((await retry()).outcome).toBe("replay");
+  });
+
   test("changed privacy generation cannot rebind a prior attempt's deduped bytes", async () => {
     const base = fresh(), p = await fixture(); let fail = true;
     const store = wrap(base, async (k, b, o) => {

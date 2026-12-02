@@ -1422,6 +1422,11 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
           seen.add(group);
           return !first.fenced.some(([source, id]) => loc.harness === layoutComponent(source) && loc.sessionId === layoutComponent(id));
         }).map((r) => ({ key: r.key, version: { ...r.version }, revision: r.revision })).sort((a, b) => byteCompare(a.key, b.key));
+        const deletedReference = (r: CommittedDiscovery["manifests"][number]) => {
+          const loc = parseSessionKey(r.key);
+          return !!loc && first.fenced.some(([source, id]) => first.deleted.has(pairId(source, id))
+            && loc.harness === layoutComponent(source) && loc.sessionId === layoutComponent(id));
+        };
         // Keep original writer evidence. A deletion may only narrow it after re-arm;
         // a reset, re-enable, changed reference or new group cannot promote this attempt.
         if (eligible.length) {
@@ -1442,8 +1447,7 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
             const { manifests: _newRefs, epochs: _newEpochs, ...newScope } = candidate;
             const removed = prior.manifests.filter((r) => !eligible.some((n) => JSON.stringify(n) === JSON.stringify(r)));
             const deletedOnly = removed.length > 0 && eligible.every((r) => prior.manifests.some((n) => JSON.stringify(n) === JSON.stringify(r)))
-              && removed.every((r) => { const loc = parseSessionKey(r.key); return !!loc && first.fenced.some(([s, id]) =>
-                first.deleted.has(pairId(s, id)) && loc.harness === layoutComponent(s) && loc.sessionId === layoutComponent(id)); });
+              && removed.every(deletedReference);
             if (JSON.stringify(oldScope) !== JSON.stringify(newScope) || !deletedOnly)
               throw new LedgerUnavailableError("ledger_attempt_superseded");
           }
@@ -1455,7 +1459,15 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
             stored = updated;
             snapshot = updated.doc;
           }
-        } else if (snapshot.discovery) throw new LedgerUnavailableError("ledger_attempt_superseded");
+        } else if (snapshot.discovery) {
+          if (!snapshot.discovery.candidate.manifests.every(deletedReference))
+            throw new LedgerUnavailableError("ledger_attempt_superseded");
+          // Every captured write has been deleted and rearmed above. Retire its hint
+          // only in the final committed CAS, so a failed CAS keeps recovery evidence.
+          // Live input that was originally stale must not reopen the canonical writer.
+          const { discovery: _obsoleteIntent, ...retired } = snapshot;
+          snapshot = retired;
+        }
       } else if (snapshot.discovery || discoveryCanonical) {
         // Every opted-in commit requires server writer refs. This also refuses unqualified
         // staged/fan-out commits, whose empty revision list must not ACK without a hint.
