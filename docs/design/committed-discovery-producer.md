@@ -24,16 +24,24 @@ staged fan-out are not qualified by this unit.
    final pending-to-committed CAS** and ACK. An existing locator must have
    exactly the same validated candidate bytes. A hint created before a
    failed final CAS is not committed authority.
-4. A pending opt-in attempt always resumes its original live writer set,
-   with a new token; this remains true if it crashes again after rotating
-   the token but before persisting the next intent. The real writer's batch
-   dedupe avoids appending duplicate chunks. Original stale ordinals remain
-   excluded. All-deleted retry may fast-commit with no intent; old hints
-   cannot bind its final token. A changed fence incarnation, reset, or live
-   session epoch refuses recovery rather than rebind old bytes. Disabling
-   the option while such a pending attempt exists refuses that attempt.
-   Enabling against a legacy pending attempt with no original write set also
-   refuses; drain it with its original configuration before opt-in.
+4. A pending opt-in attempt with a persisted discovery intent resumes the
+   exact original commit and token using its stored server writer references.
+   It never re-runs canonical writes: the writer's 64-digest deduplication
+   window can expire while an attempt is pending. The original stale mask,
+   discovery time and manifest versions stay unchanged. If the intent is
+   absent, a new delivery attempt refuses with
+   `ledger_discovery_recovery_unproven`; stale revision indexes do not prove
+   whether the original write occurred. An in-process caller retaining the
+   original commit input and genuine writer references can retry that exact
+   commit. Automatic recovery after losing those references is not provided.
+   Recovery is qualified only for inline canonical delivery without replica
+   or babysitter routing. All-deleted retry may fast-commit with no intent;
+   old hints cannot bind its final token. A changed canonical identity, fence
+   incarnation, reset or live session epoch refuses recovery. Commit enforces
+   the claim's original discovery mode even before its first intent exists:
+   a second process with the feature disabled cannot acknowledge it, and a
+   legacy claim cannot be promoted by a feature-enabled commit. Drain legacy
+   pending attempts with their original configuration before opt-in.
 5. Committed replay after a lost ACK returns without new writes. An older
    attempt's commit cannot publish references after a new claim wins.
 

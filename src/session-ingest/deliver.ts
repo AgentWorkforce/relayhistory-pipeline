@@ -73,7 +73,7 @@ import {validatedCustodyAck} from "./custody-ack.ts";
  * `lock_retry_attempts` and, when a covered call failed, `lock_retry_outcome` (lockRetryFieldsOf).
  */
 import { log } from "../shared/log.ts";
-import type { Ledger, LedgerTenant, RevisionConflict, SlotRequest } from "./ledger.ts";
+import type { CommitInput, Ledger, LedgerTenant, RevisionConflict, SlotRequest } from "./ledger.ts";
 import { LedgerUnavailableError, ORG_ADMISSION_HELD_CODE } from "./ledger.ts";
 import { STORE_TRANSPORT_CAUSES } from "../shared/vendor.ts";
 
@@ -819,7 +819,8 @@ async function deliverPreparedInner(deps: DeliverDeps, tenant: LedgerTenant, pre
   prepared.records.forEach((r, i) => {
     if (!stale.has(i) && !(r.session_id && deleted.has(pair(r.source, r.session_id)))) keep.push(i);
   });
-  const write = () => writeAndCommit(deps, tenant, prepared, sessions, deleted, keep, claim.resets, claim.claimToken, { ...base, stale: stale.size }, timing, mark, now, tally);
+  const write = () => writeAndCommit(deps, tenant, prepared, sessions, deleted, keep, claim.resets, claim.claimToken, { ...base, stale: stale.size }, timing, mark, now, tally,
+    claim.kind === "resume" ? claim.discoveryRecovery : undefined);
   const work = () => deps.withSessionWrites && keep.length
     ? deps.withSessionWrites(tenant, groupRecords(keep.map(i => prepared.records[i]!), now()).groups.map(g => [g.source, g.sessionId] as [string, string]), write)
     : write();
@@ -850,9 +851,28 @@ async function writeAndCommit(
   mark: (name: string) => void,
   now: () => Date,
   tally?: LockRetryTally,
+  discoveryRecovery?: CommitInput["discoveryManifests"],
 ): Promise<DeliverResult> {
   const stage = stagesFor(deps);
   const machineId = liveMachineId(tenant.workspaceId, prepared.originId, tenant.userId);
+  if (discoveryRecovery) {
+    // The ledger's persisted intent proves these canonical writes completed. Another raw
+    // write is unsafe after batch-digest eviction, even when the stale mask is unchanged.
+    // Only the inline canonical mode is qualified; no replica/bucket/staged replay is inferred.
+    if (!deps.ledger.committedDiscovery || discoveryRecovery.length === 0 || (deps.acceptanceMode ?? "canonical") !== "canonical"
+      || (deps.replica && deps.replica.mode !== "off") || babysitterRoutingActive(deps))
+      throw new IngestUnavailable("commit", "discovery_recovery_mode_unsupported");
+    if (deps.consentGate) await consentStage(deps, new Set(deleted), "commit");
+    const committed = await stage("commit", () => deps.ledger.commit({
+      tenant, originId: prepared.originId, batchId: prepared.batchId, batchDigest: prepared.batchDigest, claimToken,
+      sessions: sessions.filter(([s, id]) => !deleted.has(pair(s, id))), machineId, discoveryManifests: discoveryRecovery,
+      records: keep.map((i) => prepared.records[i]!).map((r) => ({ source: r.source, sessionId: r.session_id, recordId: r.record_id,
+        revisionId: r.revision_id, revision: r.revision, digest: r.digest })),
+    }));
+    mark("commit");
+    return { receipt: withLimits(prepared, deps), outcome: "accepted", stats: { ...base, deleted_sessions: deleted.size,
+      manifests_written: 0, replica: "off", rearmed: committed.rearmed, timing_ms: timing } };
+  }
   let written: WriteResult | null = null;
   let staged = false;
   let replicaOutcome: ReplicaOutcome = "off";

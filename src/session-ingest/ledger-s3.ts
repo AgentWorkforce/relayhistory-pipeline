@@ -1245,9 +1245,9 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
         if (discoveryCanonical && stored && stored.doc.discoveryStale === undefined && liveRecords(input, fence).length > 0)
           throw new LedgerUnavailableError("ledger_discovery_legacy_pending");
         if (stored?.doc.discoveryStale !== undefined && !discoveryCanonical) throw new LedgerUnavailableError("ledger_discovery_required");
-        // An interrupted discovery commit may already have merged some/all revisions. Never let
-        // replay_fast erase its pending intent. A new attempt re-runs the LIVE writer set (including
-        // stale indexes); writer batch dedupe supplies current server refs without duplicating chunks.
+        // Revision indexes cannot tell whether an interrupted attempt wrote its canonical bytes.
+        // The writer's batch-digest window is finite, so never run it again from a stale mask.
+        // A persisted intent proves the original writer completed; resume that exact commit/token.
         const recoveringDiscovery = stored?.doc.discoveryStale !== undefined && liveRecords(input, fence).length > 0;
         if (recoveringDiscovery) {
           const previous = stored!.doc;
@@ -1255,10 +1255,18 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
             || batchPairs(input.sessions, input.records).some(([source, id]) =>
               !judged.deletedSet.has(pairId(source, id)) && previous.epochs[sessionKeyHash(source, id)] !== fenceEpoch(fence, input.originId, sessionKeyHash(source, id))))
             throw new LedgerUnavailableError("ledger_discovery_recovery_fenced");
+          if (!previous.discovery) throw new LedgerUnavailableError("ledger_discovery_recovery_unproven");
+          const proof = previous.discovery.candidate;
+          if (proof.canonical.provider !== discoveryCanonical!.provider || proof.canonical.bucket !== discoveryCanonical!.bucket
+            || proof.canonical.keyRoot !== discoveryCanonical!.keyRoot)
+            throw new LedgerUnavailableError("ledger_discovery_recovery_fenced");
+          if (previous.discoveryStale!.some((i) => i >= input.records.length)) throw new LedgerUnavailableError("ledger_batch_record_invalid");
+          return { kind: "resume", claimToken: proof.claimToken, deleted: judged.deleted, stale: [...previous.discoveryStale!], resets: previous.resets,
+            discoveryRecovery: proof.manifests.map((r) => ({ ...r, version: { ...r.version } })) };
         }
-        const recoveredStale = recoveringDiscovery ? stored!.doc.discoveryStale! : judged.stale;
+        const recoveredStale = judged.stale;
         if (recoveredStale.some((i) => i >= input.records.length)) throw new LedgerUnavailableError("ledger_batch_record_invalid");
-        const fast = judged.fast && !recoveringDiscovery;
+        const fast = judged.fast;
         const pairs = batchPairs(input.sessions, input.records);
         if (!fast) {
           // (c') Ownership (ingest_session_ownership) BEFORE any canonical write: a reset that begins after this
@@ -1323,6 +1331,10 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
       // Already committed by this attempt (a commit retried after its answer was lost): idempotent.
       if (stored.doc.state === "committed") return { rearmed: 0 };
       let snapshot = stored.doc;
+      // The claim, not the process that happens to receive commit, chose discovery mode.
+      // In particular discoveryStale can exist before the first intent PUT succeeds.
+      if (snapshot.discoveryStale !== undefined && !discoveryCanonical) throw new LedgerUnavailableError("ledger_discovery_required");
+      if (snapshot.discoveryStale === undefined && discoveryCanonical) throw new LedgerUnavailableError("ledger_discovery_legacy_pending");
       const pairs = batchPairs(input.sessions, input.records);
       if (pairs.some(([s, id]) => !Object.hasOwn(snapshot.epochs, sessionKeyHash(s, id)))) throw new LedgerUnavailableError("ledger_attempt_mismatch");
 
