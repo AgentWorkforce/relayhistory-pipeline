@@ -15,7 +15,7 @@ staged fan-out are not qualified by this unit.
 1. An opted-in claim create-only anchors an absent privacy fence with a fresh
    incarnation, then re-reads it. Its pending batch pins the trusted canonical
    provider, bucket and key root before writing, beside its original stale
-   ordinals. Both first commit and recovery refuse another store identity or
+   ordinals and original record count. Both first commit and recovery refuse another store identity or
    an older unbound discovery claim. A retry must not confuse revisions this attempt merged with revisions already
    stale before its writer ran. The batch digest binds input record order.
 2. After all inline canonical writes and the commit's existing fence read,
@@ -28,7 +28,12 @@ staged fan-out are not qualified by this unit.
    exactly the same validated candidate bytes. A hint created before a
    failed final CAS is not committed authority.
 4. A pending opt-in attempt with a persisted discovery intent resumes the
-   exact original commit and token using its stored server writer references.
+   exact original commit and token using its stored server writer references
+   and exact original batch record ordinals. The server delivery layer supplies
+   those positions beside its actual writer results; normalized layout paths
+   never reconstruct raw membership. Distinct written raw groups that share
+   a layout path are refused. Session epochs come only from the actual written
+   raw groups, excluding unrelated stale or deleted aliases.
    It never re-runs canonical writes: the writer's 64-digest deduplication
    window can expire while an attempt is pending. The original stale mask,
    discovery time and surviving manifest versions stay unchanged. If B is
@@ -36,7 +41,7 @@ staged fan-out are not qualified by this unit.
    to commit without writing either. Commit first records B's re-arm erasure
    obligation, then may CAS-narrow the intent to A and A's original epoch.
    Narrowing must remove only currently deleted groups; it cannot add groups,
-   replace references or rebind generations. The changed digest invalidates
+   replace references, add written ordinals or rebind generations. The changed digest invalidates
    the old A+B hint. A lost narrowing acknowledgement retries from A-only
    evidence, without restoring B even if B is later re-enabled.
    When every captured writer group is now deleted, commit rearms every such
@@ -82,10 +87,16 @@ manifest refs continue to name the separately configured canonical store.
 The candidate contains version, tenant (org/workspace/user), origin, batch
 ID/digest and batch-ledger key, claim token, claim fence instance/version,
 reset count and session epochs, trusted canonical provider/bucket/keyRoot,
-all exact writer manifest refs, original excluded record ordinals,
+all exact writer manifest refs, original excluded record ordinals, exact
+written record ordinals bound into the candidate digest,
 `discoveredAtMs`, and `creation: { kind: "unknown" }`. Uploaded event clocks
 are not authenticated creation provenance. Discovery time must never be
 used to label an old session as a fresh native-created session.
+
+The unreleased local v1 candidate now has 17 fields. Earlier prototype intents
+without written ordinals are refused; path normalization cannot supply the
+missing membership proof. This source change adds no runtime migration or
+activation.
 
 `BatchDoc.discovery` contains `{ digest, key, candidate }`; the final batch
 CAS binds this intent to its token and fence snapshot. The typed validator

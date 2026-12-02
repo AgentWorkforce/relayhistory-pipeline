@@ -132,6 +132,8 @@ export type StagedAttempt = Pick<ClaimAttempt, "batchDigest" | "claimToken">;
 export interface CommitInput {
   /** Server writer results only; used exclusively by an opted-in S3 ledger. */
   discoveryManifests?: DiscoveryManifest[];
+  /** Original batch positions of the server writer records, in records order. */
+  discoveryRecordOrdinals?: number[];
   tenant: LedgerTenant;
   originId: string;
   batchId: string;

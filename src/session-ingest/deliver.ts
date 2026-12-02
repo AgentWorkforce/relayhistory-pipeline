@@ -866,7 +866,7 @@ async function writeAndCommit(
     const committed = await stage("commit", () => deps.ledger.commit({
       tenant, originId: prepared.originId, batchId: prepared.batchId, batchDigest: prepared.batchDigest, claimToken,
       sessions: sessions.filter(([s, id]) => discoveryRecovery.recordOrdinals.some((i) => prepared.records[i]?.source === s && prepared.records[i]?.session_id === id)),
-      machineId, discoveryManifests: discoveryRecovery.manifests,
+      machineId, discoveryManifests: discoveryRecovery.manifests, discoveryRecordOrdinals: discoveryRecovery.recordOrdinals,
       records: discoveryRecovery.recordOrdinals.map((i) => prepared.records[i]!).map((r) => ({ source: r.source, sessionId: r.session_id, recordId: r.record_id,
         revisionId: r.revision_id, revision: r.revision, digest: r.digest })),
     }));
@@ -973,7 +973,7 @@ async function writeAndCommit(
   if (deps.consentGate) await consentStage(deps, new Set(deleted), "commit");
   const committed = await stage("commit", () =>
     deps.ledger.commit({
-      ...(deps.ledger.committedDiscovery && written ? { discoveryManifests: written.manifests.map((m) => ({ key: m.key, version: m.version, revision: m.manifest.revision })) } : {}),
+      ...(deps.ledger.committedDiscovery && written ? { discoveryManifests: written.manifests.map((m) => ({ key: m.key, version: m.version, revision: m.manifest.revision })), discoveryRecordOrdinals: [...keep] } : {}),
       tenant,
       originId: prepared.originId,
       batchId: prepared.batchId,

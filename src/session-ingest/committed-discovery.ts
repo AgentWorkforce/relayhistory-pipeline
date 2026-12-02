@@ -27,6 +27,8 @@ export interface CommittedDiscovery {
   manifests: DiscoveryManifest[];
   /** Ordinals already stale at the original claim, not revisions merged by this attempt. */
   excludedRecordOrdinals: number[];
+  /** Exact original batch positions represented by these server writer references. */
+  writtenRecordOrdinals: number[];
   discoveredAtMs: number;
   /** Uploaded event timestamps are not authenticated session creation provenance. */
   creation: { kind: "unknown" };
@@ -54,7 +56,7 @@ export function validDiscoveryManifest(v: unknown): v is DiscoveryManifest {
 export function validDiscoveryIntent(v: unknown): v is DiscoveryIntent {
   if (!obj(v) || Object.keys(v).length !== 3 || !text(v.digest) || !/^[a-f0-9]{64}$/.test(v.digest) || !text(v.key) || !obj(v.candidate)) return false;
   const c = v.candidate;
-  if (Object.keys(c).length !== 16 || c.v !== 1 || !obj(c.tenant) || Object.keys(c.tenant).length !== 3
+  if (Object.keys(c).length !== 17 || c.v !== 1 || !obj(c.tenant) || Object.keys(c.tenant).length !== 3
     || ![c.tenant.orgId, c.tenant.workspaceId, c.tenant.userId, c.originId, c.batchId, c.batchKey, c.claimToken].every(text)
     || typeof c.batchDigest !== "string" || !/^[a-f0-9]{64}$/.test(c.batchDigest)
     || !(c.fenceInstance === null || text(c.fenceInstance)) || !uint(c.fenceVersion) || !uint(c.resets)
@@ -62,6 +64,8 @@ export function validDiscoveryIntent(v: unknown): v is DiscoveryIntent {
     || !validCanonical(c.canonical) || !Array.isArray(c.manifests) || c.manifests.length === 0 || c.manifests.length > DISCOVERY_MAX_MANIFESTS
     || !c.manifests.every(validDiscoveryManifest) || new Set(c.manifests.map((r) => r.key)).size !== c.manifests.length || !validDiscoveryOrdinals(c.excludedRecordOrdinals) || !uint(c.discoveredAtMs) || c.discoveredAtMs > 8_640_000_000_000_000
     || !obj(c.creation) || Object.keys(c.creation).length !== 1 || c.creation.kind !== "unknown") return false;
+  if (!validDiscoveryOrdinals(c.writtenRecordOrdinals) || c.writtenRecordOrdinals.length === 0
+    || c.writtenRecordOrdinals.some((i) => (c.excludedRecordOrdinals as number[]).includes(i))) return false;
   const candidate = c as unknown as CommittedDiscovery;
   const root = /^([a-z0-9][a-z0-9-]{0,62})\/\.admission-inbox\//.exec(candidate.batchKey)?.[1];
   return root !== undefined && discoveryKey(root, candidate) === v.key

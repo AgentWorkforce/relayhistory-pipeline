@@ -2,8 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { ObjectStoreError, objectKey, readAll, type ObjectStore } from "../../shared/vendor.ts";
 import { deliverPrepared } from "../deliver.ts";
 import { prepareDelivery } from "../vendor/delivery/prepare.ts";
-import { s3Ledger, s3LedgerKeys, validBatch, newFence } from "../ledger-s3.ts";
-import { discoveryDigest, discoveryPrefix, validDiscoveryIntent, type DiscoveryIntent } from "../committed-discovery.ts";
+import { s3Ledger, s3LedgerKeys, validBatch, newFence, sessionKeyHash } from "../ledger-s3.ts";
+import { discoveryDigest, discoveryKey, discoveryPrefix, validDiscoveryIntent, type DiscoveryIntent } from "../committed-discovery.ts";
 import { ledgerRoutedStore, isLedgerKey, ledgerListScope } from "../ledger-store.ts";
 import { TENANT, batch, record, scratchStore } from "./support.ts";
 import type { CommitInput } from "../ledger.ts";
@@ -237,7 +237,8 @@ describe("opt-in committed discovery through the real inline writer and fs CAS s
     const before = await json(base, keys.batch(p.originId, p.batchId));
     const good = captured!, ref = good.discoveryManifests![0]!, id = ref.key.includes("/s=sess-1/") ? "sess-1" : "sess-2";
     const records = good.records.filter((r) => r.sessionId === id);
-    await expect(inner.commit({ ...good, records, sessions: good.sessions.filter(([, session]) => session === id), discoveryManifests: [ref] }))
+    const ordinals = good.discoveryRecordOrdinals!.filter((_, i) => good.records[i]!.sessionId === id);
+    await expect(inner.commit({ ...good, records, discoveryRecordOrdinals: ordinals, sessions: good.sessions.filter(([, session]) => session === id), discoveryManifests: [ref] }))
       .rejects.toMatchObject({ code: "ledger_attempt_superseded" });
     expect(await json(base, keys.batch(p.originId, p.batchId))).toEqual(before);
     const { discoveryCanonical: _pin, ...unbound } = before;
@@ -412,6 +413,45 @@ describe("opt-in committed discovery through the real inline writer and fs CAS s
     expect((await retry()).outcome).toBe("replay");
   });
 
+  for (const reenableAlias of [false, true]) test(`deleted raw alias and live writer retain exact membership over repeated recovery (reenabled=${reenableAlias})`, async () => {
+    const base = fresh(), deletedAlias = "alias:x", writtenAlias = "alias?x";
+    const p = await prepareDelivery(TENANT, await batch([
+      record({ record_id: "alias-deleted", session_id: deletedAlias }),
+      record({ record_id: "alias-written", session_id: writtenAlias }),
+    ]));
+    let failures = 2;
+    const targetKey = keys.batch(p.originId, p.batchId), commits: CommitInput[] = [];
+    const store = wrap(base, async (k, b, o) => {
+      if (String(k) === targetKey && JSON.parse(new TextDecoder().decode(b)).state === "committed" && failures > 0) {
+        failures--; throw new ObjectStoreError("transient", "fs", "final CAS interrupted");
+      }
+      return base.put(k, b, o);
+    });
+    const inner = ledgerOn(store), ledger = { ...inner, commit: async (i: CommitInput) => { commits.push(i); return inner.commit(i); } };
+    const d = deps(store, ledger);
+    await inner.setSessionUploads({ tenant: TENANT, originId: p.originId, sessions: [["claude", deletedAlias]], enabled: false });
+    await expect(deliverPrepared(d, TENANT, p)).rejects.toThrow();
+    const pending = await json(base, targetKey), original = pending.discovery;
+    expect(original.candidate.manifests).toHaveLength(1);
+    expect(original.candidate.epochs).toEqual({ [sessionKeyHash("claude", writtenAlias)]: 0 });
+    const manifest = original.candidate.manifests[0].key, before = await json(base, manifest);
+    if (reenableAlias) await inner.setSessionUploads({ tenant: TENANT, originId: p.originId, sessions: [["claude", deletedAlias]], enabled: true });
+    await expect(deliverPrepared(d, TENANT, p)).rejects.toThrow();
+    expect(commits.at(-1)!.records.map(r => r.sessionId)).toEqual([writtenAlias]);
+    expect(commits.at(-1)!.sessions).toEqual([["claude", writtenAlias]]);
+    expect(failures).toBe(0); // recovery reached the injected final CAS rather than refusing an altered intent
+    expect((await json(base, targetKey)).discovery).toEqual(original);
+    expect((await deliverPrepared(d, TENANT, p)).outcome).toBe("accepted");
+    const final = await json(base, targetKey);
+    expect(final.discovery).toEqual(original);
+    expect(final.discovery.candidate.epochs).toEqual({ [sessionKeyHash("claude", writtenAlias)]: 0 });
+    expect(final.discovery.candidate.writtenRecordOrdinals).toEqual([1]);
+    expect(commits.at(-1)!.records.map(r => r.sessionId)).toEqual([writtenAlias]);
+    expect(await json(base, manifest)).toEqual(before);
+    expect(await base.head(objectKey(keys.revisions(p.originId, "alias-deleted")))).toBeUndefined();
+    expect((await deliverPrepared(d, TENANT, p)).outcome).toBe("replay");
+  });
+
   test("changed privacy generation cannot rebind a prior attempt's deduped bytes", async () => {
     const base = fresh(), p = await fixture(); let fail = true;
     const store = wrap(base, async (k, b, o) => {
@@ -550,10 +590,12 @@ describe("opt-in committed discovery through the real inline writer and fs CAS s
     const doc = await json(store, keys.batch(p.originId, p.batchId));
     const intent: DiscoveryIntent = doc.discovery;
     for (const patch of [{ creation: { kind: "authenticated", createdAtMs: 1 } }, { canonical: { ...canonical, provider: "http" } },
-      { discoveredAtMs: -1 }, { manifests: [] }, { excludedRecordOrdinals: [-1] }]) {
+      { discoveredAtMs: -1 }, { manifests: [] }, { excludedRecordOrdinals: [-1] },
+      { writtenRecordOrdinals: [] }, { writtenRecordOrdinals: [0, 0] }, { writtenRecordOrdinals: [-1] }, { excludedRecordOrdinals: [0] }]) {
       const candidate = { ...intent.candidate, ...patch } as typeof intent.candidate;
-      expect(validDiscoveryIntent({ ...intent, candidate, digest: discoveryDigest(candidate) })).toBe(false);
+      expect(validDiscoveryIntent({ ...intent, candidate, digest: discoveryDigest(candidate), key: discoveryKey(ROOT, candidate) })).toBe(false);
     }
+    expect(validBatch({ ...doc, discoveryRecordCount: 0 })).toBe(false);
     for (const field of ["claimToken", "originId", "fenceVersion", "resets", "epochs", "discoveryStale"]) {
       const changed = structuredClone(doc);
       changed[field] = field === "epochs" ? {} : field === "discoveryStale" ? [0] : typeof changed[field] === "number" ? changed[field] + 1 : "different";
@@ -568,6 +610,9 @@ describe("opt-in committed discovery through the real inline writer and fs CAS s
     await expect(deliverPrepared(deps(store, capture), TENANT, p)).rejects.toThrow();
     expect(captured?.discoveryManifests).toHaveLength(2);
     const good = captured!;
+    for (const ordinals of [undefined, [0], [1, 0], [2, 3]]) {
+      await expect(inner.commit({ ...good, discoveryRecordOrdinals: ordinals })).rejects.toMatchObject({ code: "ledger_discovery_input_refused" });
+    }
     const first = good.discoveryManifests![0]!;
     for (const refs of [undefined, [], [{ ...first, key: first.key.replace(`/${TENANT.orgId}/`, "/foreign-org/") }, good.discoveryManifests![1]!],
       [{ ...first, version: {} }, good.discoveryManifests![1]!], [{ ...first, revision: 0 }, good.discoveryManifests![1]!], Array(65).fill(first)]) {
