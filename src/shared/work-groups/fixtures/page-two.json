@@ -1,0 +1,38 @@
+{
+  "contract": "session-intel-work-groups/1",
+  "workspace": "example-workspace",
+  "snapshotId": "example-snapshot",
+  "asOf": "2000-01-01T00:01:00Z",
+  "groups": [
+    {
+      "id": "suggested.example-anchor",
+      "kind": "suggested",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "eventId": "example-inference",
+          "kind": "inference"
+        }
+      ],
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "pending"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    }
+  ],
+  "nextCursor": null
+}

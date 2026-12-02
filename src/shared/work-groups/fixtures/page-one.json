@@ -1,0 +1,172 @@
+{
+  "contract": "session-intel-work-groups/1",
+  "workspace": "example-workspace",
+  "snapshotId": "example-snapshot",
+  "asOf": "2000-01-01T00:01:00Z",
+  "groups": [
+    {
+      "id": "explicit.example-task",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "eventId": "example-declaration",
+          "kind": "declaration"
+        }
+      ],
+      "memberCount": 2,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "pending"
+        },
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "example-b"
+          },
+          "presence": {
+            "observedAt": "2000-01-01T00:00:00Z",
+            "expiresAt": "2000-01-01T00:02:00Z"
+          },
+          "lifecycle": "running",
+          "outcome": "unknown",
+          "humanDecision": "unknown"
+        }
+      ],
+      "edges": [
+        {
+          "kind": "spawn",
+          "from": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "to": {
+            "source": "synthetic",
+            "sessionId": "example-b"
+          },
+          "evidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "example-a"
+              },
+              "eventId": "example-spawn",
+              "kind": "spawn"
+            }
+          ]
+        },
+        {
+          "kind": "delegation",
+          "from": {
+            "source": "synthetic",
+            "sessionId": "example-b"
+          },
+          "to": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "evidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "example-b"
+              },
+              "eventId": "example-delegation",
+              "kind": "delegation"
+            }
+          ]
+        },
+        {
+          "kind": "peer",
+          "from": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "to": {
+            "source": "synthetic",
+            "sessionId": "example-b"
+          },
+          "evidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "example-a"
+              },
+              "eventId": "example-peer",
+              "kind": "peer"
+            }
+          ]
+        },
+        {
+          "kind": "delegation",
+          "from": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "to": null,
+          "evidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "example-a"
+              },
+              "eventId": "example-delegation",
+              "kind": "delegation"
+            }
+          ]
+        }
+      ],
+      "pullRequests": [
+        {
+          "repository": "example/demo",
+          "number": 7,
+          "session": {
+            "source": "synthetic",
+            "sessionId": "example-a"
+          },
+          "relation": "owner",
+          "evidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "example-a"
+              },
+              "eventId": "example-ownership",
+              "kind": "ownership"
+            }
+          ]
+        },
+        {
+          "repository": "example/demo",
+          "number": 7,
+          "session": {
+            "source": "synthetic",
+            "sessionId": "example-b"
+          },
+          "relation": "mention",
+          "evidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "example-b"
+              },
+              "eventId": "example-mention",
+              "kind": "mention"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "nextCursor": "synthetic-continuation"
+}
