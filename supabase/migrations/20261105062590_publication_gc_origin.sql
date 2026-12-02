@@ -1,4 +1,3 @@
-BEGIN;
 -- Physical origin is a birth property, never inferred from an image or a
 -- bucket/region/root tuple. Existing upload generations remain unqualified.
 -- Only the new trusted-writer claim entry point records an origin, in the same
@@ -616,4 +615,3 @@ GRANT EXECUTE ON FUNCTION sessions.ingest_publication_register_objects_origin(js
 GRANT EXECUTE ON FUNCTION sessions.ingest_publication_gc_claim_origin(jsonb,text,text) TO bulls96_session_ingest;
 GRANT EXECUTE ON FUNCTION sessions.ingest_publication_gc_finish_origin(jsonb,text,text) TO bulls96_session_ingest;
 GRANT EXECUTE ON FUNCTION sessions.session_publication_register_object_origin(jsonb,text,text) TO service_role;
-COMMIT;

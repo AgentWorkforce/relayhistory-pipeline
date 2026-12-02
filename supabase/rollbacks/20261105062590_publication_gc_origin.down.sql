@@ -11,7 +11,7 @@ DO $rollback_guard$ DECLARE v_sha text; BEGIN
  IF to_regclass('sessions.__96bulls_migrations') IS NULL THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='publication GC origin: migration ledger required';END IF;
  IF EXISTS(SELECT 1 FROM sessions.__96bulls_migrations WHERE name LIKE 'upstream:%' AND name COLLATE "C">'upstream:20261105062590_publication_gc_origin.sql') THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='publication GC origin: later migration applied';END IF;
  SELECT sha256 INTO v_sha FROM sessions.__96bulls_migrations WHERE name='upstream:20261105062590_publication_gc_origin.sql';
- IF v_sha IS DISTINCT FROM '7b0f931f52528c2c7cadd1196d1789f1772d2e15b1d33c871d4fb7a4a96415d0' THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='publication GC origin: own checksum required';END IF;
+ IF v_sha IS DISTINCT FROM 'c5247ccb0884b55f6347623fee6f3a82d3d741dda4655bd88d83c7ed7d96329a' THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='publication GC origin: own checksum required';END IF;
  IF EXISTS(SELECT 1 FROM sessions.ingest_publication_generations) OR EXISTS(SELECT 1 FROM sessions.ingest_publication_objects) OR EXISTS(SELECT 1 FROM sessions.ingest_publication_generation_origins)
  THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='publication GC origin: retained generation forbids unsafe rollback';END IF;
 END $rollback_guard$;
