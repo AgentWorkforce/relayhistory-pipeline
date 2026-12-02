@@ -12,8 +12,11 @@ staged fan-out are not qualified by this unit.
 
 ## Durable write order
 
-1. An opted-in pending claim records its original stale ordinals. A retry
-   must not confuse revisions this attempt merged with revisions already
+1. An opted-in claim create-only anchors an absent privacy fence with a fresh
+   incarnation, then re-reads it. Its pending batch pins the trusted canonical
+   provider, bucket and key root before writing, beside its original stale
+   ordinals. Both first commit and recovery refuse another store identity or
+   an older unbound discovery claim. A retry must not confuse revisions this attempt merged with revisions already
    stale before its writer ran. The batch digest binds input record order.
 2. After all inline canonical writes and the commit's existing fence read,
    commit validates the exact manifest locations against canonical key root,
@@ -28,8 +31,15 @@ staged fan-out are not qualified by this unit.
    exact original commit and token using its stored server writer references.
    It never re-runs canonical writes: the writer's 64-digest deduplication
    window can expire while an attempt is pending. The original stale mask,
-   discovery time and manifest versions stay unchanged. If the intent is
-   absent, a new delivery attempt refuses with
+   discovery time and surviving manifest versions stay unchanged. If B is
+   deleted from an original A+B intent, recovery passes both original groups
+   to commit without writing either. Commit first records B's re-arm erasure
+   obligation, then may CAS-narrow the intent to A and A's original epoch.
+   Narrowing must remove only currently deleted groups; it cannot add groups,
+   replace references or rebind generations. The changed digest invalidates
+   the old A+B hint. A lost narrowing acknowledgement retries from A-only
+   evidence, without restoring B even if B is later re-enabled.
+   If the intent is absent, a new delivery attempt refuses with
    `ledger_discovery_recovery_unproven`; stale revision indexes do not prove
    whether the original write occurred. An in-process caller retaining the
    original commit input and genuine writer references can retry that exact
@@ -37,8 +47,9 @@ staged fan-out are not qualified by this unit.
    Recovery is qualified only for inline canonical delivery without replica
    or babysitter routing. All-deleted retry may fast-commit with no intent;
    old hints cannot bind its final token. A changed canonical identity, fence
-   incarnation, reset or live session epoch refuses recovery. Commit enforces
-   the claim's original discovery mode even before its first intent exists:
+   incarnation, reset or live session epoch refuses recovery. Exact commit
+   retry also refuses a recreated fence, recording re-arm obligations first.
+   Commit enforces the claim's original discovery mode even before its first intent exists:
    a second process with the feature disabled cannot acknowledge it, and a
    legacy claim cannot be promoted by a feature-enabled commit. Drain legacy
    pending attempts with their original configuration before opt-in.

@@ -73,7 +73,7 @@ import {validatedCustodyAck} from "./custody-ack.ts";
  * `lock_retry_attempts` and, when a covered call failed, `lock_retry_outcome` (lockRetryFieldsOf).
  */
 import { log } from "../shared/log.ts";
-import type { CommitInput, Ledger, LedgerTenant, RevisionConflict, SlotRequest } from "./ledger.ts";
+import type { DiscoveryRecovery, Ledger, LedgerTenant, RevisionConflict, SlotRequest } from "./ledger.ts";
 import { LedgerUnavailableError, ORG_ADMISSION_HELD_CODE } from "./ledger.ts";
 import { STORE_TRANSPORT_CAUSES } from "../shared/vendor.ts";
 
@@ -851,7 +851,7 @@ async function writeAndCommit(
   mark: (name: string) => void,
   now: () => Date,
   tally?: LockRetryTally,
-  discoveryRecovery?: CommitInput["discoveryManifests"],
+  discoveryRecovery?: DiscoveryRecovery,
 ): Promise<DeliverResult> {
   const stage = stagesFor(deps);
   const machineId = liveMachineId(tenant.workspaceId, prepared.originId, tenant.userId);
@@ -859,14 +859,15 @@ async function writeAndCommit(
     // The ledger's persisted intent proves these canonical writes completed. Another raw
     // write is unsafe after batch-digest eviction, even when the stale mask is unchanged.
     // Only the inline canonical mode is qualified; no replica/bucket/staged replay is inferred.
-    if (!deps.ledger.committedDiscovery || discoveryRecovery.length === 0 || (deps.acceptanceMode ?? "canonical") !== "canonical"
+    if (!deps.ledger.committedDiscovery || discoveryRecovery.manifests.length === 0 || (deps.acceptanceMode ?? "canonical") !== "canonical"
       || (deps.replica && deps.replica.mode !== "off") || babysitterRoutingActive(deps))
       throw new IngestUnavailable("commit", "discovery_recovery_mode_unsupported");
     if (deps.consentGate) await consentStage(deps, new Set(deleted), "commit");
     const committed = await stage("commit", () => deps.ledger.commit({
       tenant, originId: prepared.originId, batchId: prepared.batchId, batchDigest: prepared.batchDigest, claimToken,
-      sessions: sessions.filter(([s, id]) => !deleted.has(pair(s, id))), machineId, discoveryManifests: discoveryRecovery,
-      records: keep.map((i) => prepared.records[i]!).map((r) => ({ source: r.source, sessionId: r.session_id, recordId: r.record_id,
+      sessions: sessions.filter(([s, id]) => discoveryRecovery.recordOrdinals.some((i) => prepared.records[i]?.source === s && prepared.records[i]?.session_id === id)),
+      machineId, discoveryManifests: discoveryRecovery.manifests,
+      records: discoveryRecovery.recordOrdinals.map((i) => prepared.records[i]!).map((r) => ({ source: r.source, sessionId: r.session_id, recordId: r.record_id,
         revisionId: r.revision_id, revision: r.revision, digest: r.digest })),
     }));
     mark("commit");

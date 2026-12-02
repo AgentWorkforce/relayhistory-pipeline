@@ -87,6 +87,9 @@ export interface RevisionConflict {
   currentDigest: string;
 }
 
+/** Persisted writer references and their original batch record positions, including newly deleted groups. */
+export interface DiscoveryRecovery { manifests: DiscoveryManifest[]; recordOrdinals: number[] }
+
 /**
  * `deleted`: the batch's sessions the user deleted from this origin (their
  * records are acknowledged and not stored, as Neon 0038's deletion filter).
@@ -103,7 +106,7 @@ type BaseClaimResult =
   | { kind: "claimed"; claimToken: string; deleted: [string, string][]; stale: number[]; resets: number }
   /** A pending claim. Discovery recovery carries persisted server writer evidence: commit it without another write. */
   | { kind: "resume"; claimToken: string; deleted: [string, string][]; stale: number[]; resets: number;
-      discoveryRecovery?: DiscoveryManifest[] }
+      discoveryRecovery?: DiscoveryRecovery }
   /**
    * Every record is stale or deleted: the claim committed the batch itself in
    * the same round trip. Nothing is written to S3 and commit is not called.

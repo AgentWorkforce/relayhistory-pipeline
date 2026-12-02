@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { ObjectStoreError, objectKey, readAll, type ObjectStore } from "../../shared/vendor.ts";
 import { deliverPrepared } from "../deliver.ts";
 import { prepareDelivery } from "../vendor/delivery/prepare.ts";
-import { s3Ledger, s3LedgerKeys, validBatch } from "../ledger-s3.ts";
+import { s3Ledger, s3LedgerKeys, validBatch, newFence } from "../ledger-s3.ts";
 import { discoveryDigest, discoveryPrefix, validDiscoveryIntent, type DiscoveryIntent } from "../committed-discovery.ts";
 import { ledgerRoutedStore, isLedgerKey, ledgerListScope } from "../ledger-store.ts";
 import { TENANT, batch, record, scratchStore } from "./support.ts";
@@ -64,6 +64,7 @@ describe("opt-in committed discovery through the real inline writer and fs CAS s
     const doc = await json(store, keys.batch(p.originId, p.batchId));
     expect(validBatch(doc)).toBe(true);
     const intent: DiscoveryIntent = doc.discovery;
+    expect(validBatch({ ...doc, discoveryCanonical: { ...canonical, bucket: "another-store" } })).toBe(false);
     expect(validDiscoveryIntent(intent)).toBe(true);
     expect(await all(store, discoveryPrefix(ROOT))).toEqual([intent.key]);
     expect(intent.key).toContain("/t=197001010002/");
@@ -170,6 +171,91 @@ describe("opt-in committed discovery through the real inline writer and fs CAS s
     expect(await all(store, discoveryPrefix(ROOT))).toEqual([]);
   });
 
+  test("first commit cannot rebind writer references to another enabled canonical store", async () => {
+    const store = fresh(), p = await fixture(), original = ledgerOn(store);
+    const other = s3Ledger(store, ROOT, { committedDiscovery: { canonical: { ...canonical, bucket: "other-bucket" } }, sleep: async () => {} });
+    const mixed = { ...original, commit: (input: CommitInput) => other.commit(input) };
+    await expect(deliverPrepared(deps(store, mixed), TENANT, p)).rejects.toMatchObject({ cause_code: "ledger_discovery_canonical_mismatch" });
+    const pending = await json(store, keys.batch(p.originId, p.batchId));
+    expect(pending.state).toBe("pending");
+    expect(pending.discoveryCanonical).toEqual(canonical);
+    expect(pending.discovery).toBeUndefined();
+    expect(await all(store, keys.revisionsRoot)).toEqual([]);
+    expect(await all(store, discoveryPrefix(ROOT))).toEqual([]);
+  });
+
+  for (const lostRefinementAck of [false, true]) test(`mixed-deletion recovery commits surviving A without rewriting B (lost refinement ACK=${lostRefinementAck})`, async () => {
+    const base = fresh(), p = await fixture(); let failFinal = true, failRefinement = lostRefinementAck;
+    const store = wrap(base, async (k, b, o) => {
+      const key = String(k), value = key === keys.batch(p.originId, p.batchId) ? JSON.parse(new TextDecoder().decode(b)) : null;
+      if (value?.state === "committed" && failFinal) {
+        failFinal = false; throw new ObjectStoreError("transient", "fs", "crash after A+B write");
+      }
+      const result = await base.put(k, b, o);
+      if (value?.state === "pending" && value.discovery?.candidate.manifests.length === 1 && failRefinement) {
+        failRefinement = false; throw new ObjectStoreError("transient", "fs", "lost A-only intent acknowledgement");
+      }
+      return result;
+    });
+    const ledger = ledgerOn(store), d = deps(store, ledger);
+    await expect(deliverPrepared(d, TENANT, p)).rejects.toThrow();
+    const pending = await json(base, keys.batch(p.originId, p.batchId));
+    expect(typeof pending.fenceInstance).toBe("string");
+    const a = pending.discovery.candidate.manifests.find((m: { key: string }) => m.key.includes("/s=sess-1/"));
+    const before = await json(base, a.key);
+    const b = pending.discovery.candidate.manifests.find((m: { key: string }) => m.key.includes("/s=sess-2/"));
+    const bBefore = await json(base, b.key);
+    await ledger.setSessionUploads({ tenant: TENANT, originId: p.originId, sessions: [["claude", "sess-2"]], enabled: false });
+    if (lostRefinementAck) {
+      await expect(deliverPrepared(d, TENANT, p)).rejects.toThrow();
+      // A lost narrowing ACK must not restore B when it becomes enabled again.
+      await ledger.setSessionUploads({ tenant: TENANT, originId: p.originId, sessions: [["claude", "sess-2"]], enabled: true });
+    }
+    expect((await deliverPrepared(d, TENANT, p)).outcome).toBe("accepted");
+    const final = await json(base, keys.batch(p.originId, p.batchId));
+    expect(final.state).toBe("committed");
+    expect(final.discovery.candidate.manifests).toEqual([a]);
+    expect(Object.keys(final.discovery.candidate.epochs)).toHaveLength(1);
+    expect(final.discovery.digest).not.toBe(pending.discovery.digest);
+    expect(await json(base, a.key)).toEqual(before);
+    expect(await json(base, b.key)).toEqual(bBefore);
+    expect(await base.head(objectKey(keys.rearm(p.originId, "claude", "sess-2")))).toBeDefined();
+    expect((await deliverPrepared(d, TENANT, p)).outcome).toBe("replay");
+  });
+
+  test("recovery cannot narrow away a live group or accept an unbound canonical claim", async () => {
+    const base = fresh(), p = await fixture(); let captured: CommitInput | undefined;
+    const inner = ledgerOn(base);
+    // Leave a pending intent by refusing only the final batch CAS.
+    const blocked = wrap(base, async (k, b, o) => {
+      if (String(k) === keys.batch(p.originId, p.batchId) && JSON.parse(new TextDecoder().decode(b)).state === "committed")
+        throw new ObjectStoreError("transient", "fs", "final CAS interrupted");
+      return base.put(k, b, o);
+    });
+    const pendingLedger = ledgerOn(blocked);
+    await expect(deliverPrepared(deps(blocked, { ...pendingLedger, commit: async (i: CommitInput) => { captured = i; return pendingLedger.commit(i); } }), TENANT, p)).rejects.toThrow();
+    const before = await json(base, keys.batch(p.originId, p.batchId));
+    const good = captured!, ref = good.discoveryManifests![0]!, id = ref.key.includes("/s=sess-1/") ? "sess-1" : "sess-2";
+    const records = good.records.filter((r) => r.sessionId === id);
+    await expect(inner.commit({ ...good, records, sessions: good.sessions.filter(([, session]) => session === id), discoveryManifests: [ref] }))
+      .rejects.toMatchObject({ code: "ledger_attempt_superseded" });
+    expect(await json(base, keys.batch(p.originId, p.batchId))).toEqual(before);
+    const { discoveryCanonical: _pin, ...unbound } = before;
+    await base.put(objectKey(keys.batch(p.originId, p.batchId)), new TextEncoder().encode(JSON.stringify(unbound)));
+    await expect(deliverPrepared(deps(base, inner), TENANT, p)).rejects.toMatchObject({ cause_code: "ledger_discovery_canonical_mismatch" });
+  });
+
+  test("a recreated empty fence cannot authorize an exact original commit retry", async () => {
+    const store = fresh(), p = await fixture(), inner = ledgerOn(store); let captured: CommitInput | undefined;
+    await expect(deliverPrepared(deps(store, { ...inner, commit: async (i: CommitInput) => { captured = i; throw new Error("before intent"); } }), TENANT, p)).rejects.toThrow();
+    await store.put(objectKey(keys.fence), new TextEncoder().encode(JSON.stringify(newFence())));
+    await expect(inner.commit(captured!)).rejects.toMatchObject({ code: "ledger_discovery_recovery_fenced" });
+    expect((await json(store, keys.batch(p.originId, p.batchId))).discovery).toBeUndefined();
+    expect(await all(store, discoveryPrefix(ROOT))).toEqual([]);
+    expect(await all(store, keys.revisionsRoot)).toEqual([]);
+    expect(await store.head(objectKey(keys.rearm(p.originId, "claude", "sess-1")))).toBeDefined();
+  });
+
   test("durable recovery preserves newer revisions and the default canonical delivery mode", async () => {
     const base = fresh();
     const p = await prepareDelivery(TENANT, await batch([record({ record_id: "r1" })])); let fail = true;
@@ -214,7 +300,7 @@ describe("opt-in committed discovery through the real inline writer and fs CAS s
     await expect(deliverPrepared(deps(wrapped), TENANT, p)).rejects.toThrow();
     const before = await json(store, keys.batch(p.originId, p.batchId));
     const changed = s3Ledger(store, ROOT, { committedDiscovery: { canonical: { ...canonical, bucket: "different-store" } }, sleep: async () => {} });
-    await expect(deliverPrepared(deps(store, changed), TENANT, p)).rejects.toMatchObject({ cause_code: "ledger_discovery_recovery_fenced" });
+    await expect(deliverPrepared(deps(store, changed), TENANT, p)).rejects.toMatchObject({ cause_code: "ledger_discovery_canonical_mismatch" });
     expect(await json(store, keys.batch(p.originId, p.batchId))).toEqual(before);
   });
 
@@ -327,7 +413,8 @@ describe("opt-in committed discovery through the real inline writer and fs CAS s
         armed = false;
         const doc = JSON.parse(new TextDecoder().decode(b));
         if (changed) {
-          doc.discovery.candidate.canonical.bucket = "other-canonical-store";
+          // Change valid intent bytes while retaining the claim's canonical pin.
+          doc.discovery.candidate.discoveredAtMs += 1;
           doc.discovery.digest = discoveryDigest(doc.discovery.candidate);
           doc.discovery.key = doc.discovery.key.replace(/[^/]+\.json$/, `${doc.discovery.digest}.json`);
         }
