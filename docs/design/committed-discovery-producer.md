@@ -18,7 +18,10 @@ staged fan-out are not qualified by this unit.
    ordinals and original record count. Both first commit and recovery refuse another store identity or
    an older unbound discovery claim. A retry must not confuse revisions this attempt merged with revisions already
    stale before its writer ran. The batch digest binds input record order.
-2. After all inline canonical writes and the commit's existing fence read,
+2. Before any canonical, staged or bucket object write, the server validates
+   the actual kept raw groups. Distinct live groups sharing a physical layout
+   path refuse before object mutation. After all inline canonical writes and
+   the commit's existing fence read,
    commit validates the exact manifest locations against canonical key root,
    tenant, derived machine and the written source/session groups. It removes
    fenced groups and CAS-persistently binds the bounded discovery intent to
@@ -30,7 +33,8 @@ staged fan-out are not qualified by this unit.
 4. A pending opt-in attempt with a persisted discovery intent resumes the
    exact original commit and token using its stored server writer references
    and exact original batch record ordinals. The server delivery layer supplies
-   those positions beside its actual writer results; normalized layout paths
+   those positions beside its actual writer results; the committed batch binds
+   them to the exact intent digest. Normalized layout paths
    never reconstruct raw membership. Distinct written raw groups that share
    a layout path are refused. Session epochs come only from the actual written
    raw groups, excluding unrelated stale or deleted aliases.
@@ -87,16 +91,33 @@ manifest refs continue to name the separately configured canonical store.
 The candidate contains version, tenant (org/workspace/user), origin, batch
 ID/digest and batch-ledger key, claim token, claim fence instance/version,
 reset count and session epochs, trusted canonical provider/bucket/keyRoot,
-all exact writer manifest refs, original excluded record ordinals, exact
-written record ordinals bound into the candidate digest,
+all exact writer manifest refs, original excluded record ordinals,
 `discoveredAtMs`, and `creation: { kind: "unknown" }`. Uploaded event clocks
 are not authenticated creation provenance. Discovery time must never be
 used to label an old session as a fresh native-created session.
 
-The unreleased local v1 candidate now has 17 fields. Earlier prototype intents
-without written ordinals are refused; path normalization cannot supply the
-missing membership proof. This source change adds no runtime migration or
-activation.
+The public v1 candidate retains its original 16 fields. Exact writer positions
+live in private batch metadata: discoveryMembership contains the matching
+intentDigest and writtenRecordOrdinals. The same batch CAS persists the intent
+and this membership, and the final committed CAS binds both. A mismatch refuses.
+
+Legacy 16-field and intermediate 17-field committed receipts without private
+membership metadata still decode and replay with discovery enabled or disabled.
+The 17-field form is decode-only; every new candidate uses the original 16-field
+shape. Legacy pending intents remain
+readable but refuse automatic recovery with ledger_discovery_membership_unproven;
+normalized paths cannot supply the missing raw membership. An active upgrade
+with such pending state requires a separately qualified drain or retirement
+plan; this unit does not infer or migrate those attempts.
+
+Turning discovery off preserves committed replay and refuses pending opt-in
+attempts as before. Read-only replay of new 16-field committed state against
+the prior 4a305974 implementation is checked separately. That prior reader
+cannot read the intermediate 17-field form; mixed-format stores must retain a
+compatible reader. Other binary rollbacks, pending opt-in state and resumed
+opt-in writes are not qualified. They require a reviewed inventory, drain or
+retirement plan and qualification of the selected writer. No runtime migration
+or activation is included.
 
 `BatchDoc.discovery` contains `{ digest, key, candidate }`; the final batch
 CAS binds this intent to its token and fence snapshot. The typed validator

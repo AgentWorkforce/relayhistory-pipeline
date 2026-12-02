@@ -68,8 +68,8 @@
  * Refused (LedgerUnavailableError, never a fallback): buffered acceptance, the staged fan-out, Babysitter
  * retention, frozen-supabase custody and every source/privacy-authority call, and acquisition grants.
  */
-import { discoveryDigest, discoveryKey, validCanonical, validDiscoveryIntent, validDiscoveryManifest, validDiscoveryOrdinals, DISCOVERY_MAX_BYTES, DISCOVERY_MAX_MANIFESTS,
-  type DiscoveryCanonical, type DiscoveryIntent, type CommittedDiscovery } from "./committed-discovery.ts";
+import { discoveryDigest, discoveryKey, discoveryRecordGroup, discoveryRawGroups, validDiscoveryMembership, validCanonical, validDiscoveryIntent, validDiscoveryManifest, validDiscoveryOrdinals, DISCOVERY_MAX_BYTES, DISCOVERY_MAX_MANIFESTS,
+  type DiscoveryCanonical, type DiscoveryIntent, type DiscoveryMembership, type CommittedDiscovery } from "./committed-discovery.ts";
 import { parseSessionKey } from "../shared/vendor.ts";
 import { layoutComponent } from "../shared/layout-component.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -231,6 +231,8 @@ export type FenceRead = { state: "absent" } | { state: "present"; fence: FenceDo
 export interface BatchDoc {
   /** Present only for opt-in discovery attempts, persisted before revision merges. */
   discovery?: DiscoveryIntent;
+  /** Exact writer membership, committed atomically with the matching intent. */
+  discoveryMembership?: DiscoveryMembership;
   /** Original stale ordinals, before this attempt can merge its own revisions. */
   discoveryStale?: number[];
   /** Store identity selected before the first canonical write. */
@@ -384,8 +386,9 @@ export function validBatch(v: unknown): v is BatchDoc {
       && v.discovery.candidate.resets === v.resets
       && matchingEpochs(v.discovery.candidate.epochs, v.epochs)
       && (v.discoveryCanonical === undefined || sameCanonical(v.discovery.candidate.canonical, v.discoveryCanonical))
-      && JSON.stringify(v.discovery.candidate.excludedRecordOrdinals) === JSON.stringify(v.discoveryStale)
-      && (v.discoveryRecordCount === undefined || v.discovery.candidate.writtenRecordOrdinals.every((i) => i < (v.discoveryRecordCount as number)))));
+      && JSON.stringify(v.discovery.candidate.excludedRecordOrdinals) === JSON.stringify(v.discoveryStale)))
+    && (v.discoveryMembership === undefined || validDiscoveryMembership(v.discoveryMembership, v.discovery as DiscoveryIntent | undefined,
+      v.discoveryStale as number[] | undefined, v.discoveryRecordCount as number | undefined));
 }
 const entryOk = (r: unknown): r is IndexEntry => Array.isArray(r) && r.length === 6 && Number.isSafeInteger(r[0]) && (r[0] as number) >= 1 && (r[1] === null || str(r[1]))
   && (r[2] === null || (typeof r[2] === "string" && HEX64.test(r[2]))) && (r[3] === null || (typeof r[3] === "string" && HEX32.test(r[3]))) && count(r[4]) && count(r[5]);
@@ -603,16 +606,9 @@ async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) 
   return out;
 }
 
-// A layout key is not raw membership: two raw IDs may normalize to the same path.
-const discoveryRecordGroup = (r: LedgerRecord) => r.sessionId === null ? JSON.stringify(["_none", "_origin"])
-  : JSON.stringify([layoutComponent(r.source), layoutComponent(r.sessionId)]);
 function discoveryRecordGroups(records: LedgerRecord[], code = "ledger_discovery_input_refused") {
-  const groups = new Map<string, [string, string] | null>();
-  for (const r of records) {
-    const key = discoveryRecordGroup(r), raw: [string, string] | null = r.sessionId === null ? null : [r.source, r.sessionId];
-    if (groups.has(key) && JSON.stringify(groups.get(key)) !== JSON.stringify(raw)) throw new LedgerUnavailableError(code);
-    groups.set(key, raw);
-  }
+  const groups = discoveryRawGroups(records);
+  if (!groups) throw new LedgerUnavailableError(code);
   return groups;
 }
 
@@ -1290,7 +1286,8 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
           const previous = stored!.doc;
           if (!previous.discovery) throw new LedgerUnavailableError("ledger_discovery_recovery_unproven");
           const proof = previous.discovery.candidate;
-          const ordinals = proof.writtenRecordOrdinals;
+          const ordinals = previous.discoveryMembership?.writtenRecordOrdinals;
+          if (!ordinals) throw new LedgerUnavailableError("ledger_discovery_membership_unproven");
           if (ordinals.some((i) => i >= input.records.length)) throw new LedgerUnavailableError("ledger_batch_record_invalid");
           const groups = discoveryRecordGroups(ordinals.map((i) => input.records[i]!), "ledger_batch_record_invalid");
           const captured = new Set(proof.manifests.map((r) => { const loc = parseSessionKey(r.key);
@@ -1385,6 +1382,7 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
       // In particular discoveryStale can exist before the first intent PUT succeeds.
       if (snapshot.discoveryStale !== undefined && !discoveryCanonical) throw new LedgerUnavailableError("ledger_discovery_required");
       if (snapshot.discoveryStale === undefined && discoveryCanonical) throw new LedgerUnavailableError("ledger_discovery_legacy_pending");
+      if (snapshot.discovery && !snapshot.discoveryMembership) throw new LedgerUnavailableError("ledger_discovery_membership_unproven");
       if (discoveryCanonical && !sameCanonical(snapshot.discoveryCanonical, discoveryCanonical))
         throw new LedgerUnavailableError("ledger_discovery_canonical_mismatch");
       const pairs = batchPairs(input.sessions, input.records);
@@ -1468,28 +1466,32 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
               const k = sessionKeyHash(raw[0], raw[1]); return [[k, snapshot.epochs[k]!]];
             })), canonical: { ...canonical },
             manifests: eligible, excludedRecordOrdinals: [...(snapshot.discoveryStale ?? [])],
-            writtenRecordOrdinals: input.records.flatMap((r, i) => eligibleGroups.has(discoveryRecordGroup(r)) ? [ordinals[i]!] : []),
             discoveredAtMs: snapshot.discovery?.candidate.discoveredAtMs ?? nowMs(), creation: { kind: "unknown" } };
           if (!count(candidate.discoveredAtMs) || candidate.discoveredAtMs > 8_640_000_000_000_000 || Buffer.byteLength(JSON.stringify(candidate)) > DISCOVERY_MAX_BYTES)
             throw new LedgerUnavailableError("ledger_discovery_input_refused");
           const intent: DiscoveryIntent = { digest: discoveryDigest(candidate), key: discoveryKey(keyRoot, candidate), candidate };
-          if (!validDiscoveryIntent(intent)) throw new LedgerUnavailableError("ledger_discovery_input_refused");
-          const changed = snapshot.discovery && JSON.stringify(snapshot.discovery) !== JSON.stringify(intent);
+          const membership: DiscoveryMembership = { intentDigest: intent.digest,
+            writtenRecordOrdinals: input.records.flatMap((r, i) => eligibleGroups.has(discoveryRecordGroup(r)) ? [ordinals[i]!] : []) };
+          if (!validDiscoveryIntent(intent) || !validDiscoveryMembership(membership, intent, snapshot.discoveryStale, snapshot.discoveryRecordCount))
+            throw new LedgerUnavailableError("ledger_discovery_input_refused");
+          const changed = snapshot.discovery && (JSON.stringify(snapshot.discovery) !== JSON.stringify(intent)
+            || JSON.stringify(snapshot.discoveryMembership) !== JSON.stringify(membership));
           if (changed) {
             const prior = snapshot.discovery!.candidate;
-            const { manifests: _oldRefs, epochs: _oldEpochs, writtenRecordOrdinals: _oldOrdinals, ...oldScope } = prior;
-            const { manifests: _newRefs, epochs: _newEpochs, writtenRecordOrdinals: _newOrdinals, ...newScope } = candidate;
+            const { manifests: _oldRefs, epochs: _oldEpochs, ...oldScope } = prior;
+            const { manifests: _newRefs, epochs: _newEpochs, ...newScope } = candidate;
             const removed = prior.manifests.filter((r) => !eligible.some((n) => JSON.stringify(n) === JSON.stringify(r)));
-            const deletedOnly = removed.length > 0 && candidate.writtenRecordOrdinals.every((i) => prior.writtenRecordOrdinals.includes(i))
+            const deletedOnly = removed.length > 0 && membership.writtenRecordOrdinals.every((i) => snapshot.discoveryMembership!.writtenRecordOrdinals.includes(i))
               && eligible.every((r) => prior.manifests.some((n) => JSON.stringify(n) === JSON.stringify(r)))
               && removed.every(deletedReference);
             if (JSON.stringify(oldScope) !== JSON.stringify(newScope) || !deletedOnly)
               throw new LedgerUnavailableError("ledger_attempt_superseded");
           }
           if (!snapshot.discovery || changed) {
-            if (!(await casPut(store, batchKey, { ...snapshot, discovery: intent }, stored.version))) throw new LedgerUnavailableError("ledger_attempt_superseded");
+            if (!(await casPut(store, batchKey, { ...snapshot, discovery: intent, discoveryMembership: membership }, stored.version))) throw new LedgerUnavailableError("ledger_attempt_superseded");
             const updated = await readDoc(store, batchKey, validBatch, "ledger_batch_record_invalid");
-            if (!updated || updated.doc.claimToken !== input.claimToken || updated.doc.discovery?.digest !== intent.digest)
+            if (!updated || updated.doc.claimToken !== input.claimToken || updated.doc.discovery?.digest !== intent.digest
+              || JSON.stringify(updated.doc.discoveryMembership) !== JSON.stringify(membership))
               throw new LedgerUnavailableError("ledger_attempt_superseded");
             stored = updated;
             snapshot = updated.doc;
@@ -1500,7 +1502,7 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
           // Every captured write has been deleted and rearmed above. Retire its hint
           // only in the final committed CAS, so a failed CAS keeps recovery evidence.
           // Live input that was originally stale must not reopen the canonical writer.
-          const { discovery: _obsoleteIntent, ...retired } = snapshot;
+          const { discovery: _obsoleteIntent, discoveryMembership: _obsoleteMembership, ...retired } = snapshot;
           snapshot = retired;
         }
       } else if (snapshot.discovery || discoveryCanonical) {
@@ -1537,7 +1539,8 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
       if (!(await casPut(store, batchKey, { ...snapshot, state: "committed" }, stored.version))) {
         const now = await readDoc(store, batchKey, validBatch, "ledger_batch_record_invalid");
         if (!(now && now.doc.state === "committed" && now.doc.claimToken === input.claimToken && now.doc.digest === input.batchDigest
-          && now.doc.discovery?.digest === snapshot.discovery?.digest))
+          && now.doc.discovery?.digest === snapshot.discovery?.digest
+          && JSON.stringify(now.doc.discoveryMembership) === JSON.stringify(snapshot.discoveryMembership)))
           throw new LedgerUnavailableError("ledger_attempt_superseded");
       }
       return { rearmed: fenced.length };

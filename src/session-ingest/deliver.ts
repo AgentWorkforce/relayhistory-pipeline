@@ -73,6 +73,7 @@ import {validatedCustodyAck} from "./custody-ack.ts";
  * `lock_retry_attempts` and, when a covered call failed, `lock_retry_outcome` (lockRetryFieldsOf).
  */
 import { log } from "../shared/log.ts";
+import { discoveryRawGroups } from "./committed-discovery.ts";
 import type { DiscoveryRecovery, Ledger, LedgerTenant, RevisionConflict, SlotRequest } from "./ledger.ts";
 import { LedgerUnavailableError, ORG_ADMISSION_HELD_CODE } from "./ledger.ts";
 import { STORE_TRANSPORT_CAUSES } from "../shared/vendor.ts";
@@ -879,6 +880,9 @@ async function writeAndCommit(
   let replicaOutcome: ReplicaOutcome = "off";
   const receivedAt = now();
   const kept = keep.map((i) => prepared.records[i]!);
+  // Validate the actual kept raw groups before any canonical/staging/bucket write.
+  if (deps.ledger.committedDiscovery && !discoveryRawGroups(kept.map((r) => ({ source: r.source, sessionId: r.session_id }))))
+    throw new IngestUnavailable("objects", "discovery_group_collision");
   // Babysitter retention (babysitter-retention.ts), the same in every acceptance mode:
   // register the buckets, write the full evidence to them, then let the record travel
   // today's path as a payload-free stub in its OWN session. No mixed object (session

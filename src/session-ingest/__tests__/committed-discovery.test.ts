@@ -413,6 +413,85 @@ describe("opt-in committed discovery through the real inline writer and fs CAS s
     expect((await retry()).outcome).toBe("replay");
   });
 
+  for (const format of [16, 17]) for (const enabled of [false, true]) test(`legacy ${format}-field committed receipt replays after upgrade (enabled=${enabled})`, async () => {
+    const store = fresh(), p = await fixture();
+    await deliverPrepared(deps(store), TENANT, p);
+    const key = keys.batch(p.originId, p.batchId), legacy = await json(store, key);
+    if (format === 17) {
+      legacy.discovery.candidate.writtenRecordOrdinals = legacy.discoveryMembership.writtenRecordOrdinals;
+      legacy.discovery.digest = discoveryDigest(legacy.discovery.candidate);
+      legacy.discovery.key = discoveryKey(ROOT, legacy.discovery.candidate);
+      await store.put(objectKey(legacy.discovery.key), new TextEncoder().encode(JSON.stringify(legacy.discovery.candidate)));
+    }
+    expect(Object.keys(legacy.discovery.candidate)).toHaveLength(format);
+    delete legacy.discoveryMembership; delete legacy.discoveryRecordCount;
+    await store.put(objectKey(key), new TextEncoder().encode(JSON.stringify(legacy)));
+    const before = await all(store, ROOT);
+    const ledger = enabled ? ledgerOn(store) : s3Ledger(store, ROOT);
+    const result = await deliverPrepared(deps(store, ledger), TENANT, p);
+    expect(result.outcome).toBe("replay");
+    expect(result.receipt.receiptId).toBe(p.receipt.receiptId);
+    expect(await json(store, key)).toEqual(legacy);
+    expect(await all(store, ROOT)).toEqual(before);
+  });
+
+  for (const format of [16, 17]) for (const enabled of [false, true]) test(`legacy ${format}-field pending receipt refuses ambiguous recovery after upgrade (enabled=${enabled})`, async () => {
+    const base = fresh(), p = await fixture(), key = keys.batch(p.originId, p.batchId);
+    const store = wrap(base, async (k, b, o) => {
+      if (String(k) === key && JSON.parse(new TextDecoder().decode(b)).state === "committed")
+        throw new ObjectStoreError("transient", "fs", "legacy final CAS interrupted");
+      return base.put(k, b, o);
+    });
+    await expect(deliverPrepared(deps(store), TENANT, p)).rejects.toThrow();
+    const legacy = await json(base, key);
+    if (format === 17) {
+      legacy.discovery.candidate.writtenRecordOrdinals = legacy.discoveryMembership.writtenRecordOrdinals;
+      legacy.discovery.digest = discoveryDigest(legacy.discovery.candidate);
+      legacy.discovery.key = discoveryKey(ROOT, legacy.discovery.candidate);
+      await base.put(objectKey(legacy.discovery.key), new TextEncoder().encode(JSON.stringify(legacy.discovery.candidate)));
+    }
+    expect(Object.keys(legacy.discovery.candidate)).toHaveLength(format);
+    delete legacy.discoveryMembership; delete legacy.discoveryRecordCount;
+    await base.put(objectKey(key), new TextEncoder().encode(JSON.stringify(legacy)));
+    const ledger = enabled ? ledgerOn(base) : s3Ledger(base, ROOT);
+    await expect(deliverPrepared(deps(base, ledger), TENANT, p)).rejects.toMatchObject({
+      cause_code: enabled ? "ledger_discovery_membership_unproven" : "ledger_discovery_required",
+    });
+    expect(await json(base, key)).toEqual(legacy);
+  });
+
+  test("discovery flag rollback replays new committed membership receipts", async () => {
+    const store = fresh(), p = await fixture();
+    await deliverPrepared(deps(store), TENANT, p);
+    const key = keys.batch(p.originId, p.batchId), before = await json(store, key);
+    expect(before.discoveryMembership.writtenRecordOrdinals).toEqual([0, 1]);
+    expect((await deliverPrepared(deps(store, s3Ledger(store, ROOT)), TENANT, p)).outcome).toBe("replay");
+    expect(await json(store, key)).toEqual(before);
+  });
+
+  for (const seeded of [false, true]) test(`live kept aliases refuse before every canonical mutation (seeded=${seeded})`, async () => {
+    const base = fresh(), prefix = `${ROOT}/${TENANT.orgId}/v1`;
+    let armed = false, canonicalPuts = 0;
+    const store = wrap(base, async (k, b, o) => {
+      if (armed && String(k).startsWith(prefix)) canonicalPuts++;
+      return base.put(k, b, o);
+    });
+    const d = deps(store);
+    if (seeded) await deliverPrepared(d, TENANT, await prepareDelivery(TENANT,
+      await batch([record({ record_id: "seed", session_id: "live:x" })], { batch_id: "seed" })));
+    const snapshot = async () => Promise.all((await all(base, prefix)).map(async (key) => ({ key, version: (await base.head(objectKey(key)))!.version })));
+    const before = await snapshot();
+    const p = await prepareDelivery(TENANT, await batch([
+      record({ record_id: "live-a", session_id: "live:x" }),
+      record({ record_id: "live-b", session_id: "live?x" }),
+    ]));
+    armed = true;
+    await expect(deliverPrepared(d, TENANT, p)).rejects.toThrow();
+    expect(canonicalPuts).toBe(0);
+    expect(await snapshot()).toEqual(before);
+    expect((await json(base, keys.batch(p.originId, p.batchId))).discovery).toBeUndefined();
+  });
+
   for (const reenableAlias of [false, true]) test(`deleted raw alias and live writer retain exact membership over repeated recovery (reenabled=${reenableAlias})`, async () => {
     const base = fresh(), deletedAlias = "alias:x", writtenAlias = "alias?x";
     const p = await prepareDelivery(TENANT, await batch([
@@ -445,7 +524,7 @@ describe("opt-in committed discovery through the real inline writer and fs CAS s
     const final = await json(base, targetKey);
     expect(final.discovery).toEqual(original);
     expect(final.discovery.candidate.epochs).toEqual({ [sessionKeyHash("claude", writtenAlias)]: 0 });
-    expect(final.discovery.candidate.writtenRecordOrdinals).toEqual([1]);
+    expect(final.discoveryMembership.writtenRecordOrdinals).toEqual([1]);
     expect(commits.at(-1)!.records.map(r => r.sessionId)).toEqual([writtenAlias]);
     expect(await json(base, manifest)).toEqual(before);
     expect(await base.head(objectKey(keys.revisions(p.originId, "alias-deleted")))).toBeUndefined();
@@ -517,6 +596,7 @@ describe("opt-in committed discovery through the real inline writer and fs CAS s
           // Change valid intent bytes while retaining the claim's canonical pin.
           doc.discovery.candidate.discoveredAtMs += 1;
           doc.discovery.digest = discoveryDigest(doc.discovery.candidate);
+          doc.discoveryMembership.intentDigest = doc.discovery.digest;
           doc.discovery.key = doc.discovery.key.replace(/[^/]+\.json$/, `${doc.discovery.digest}.json`);
         }
         await base.put(k, new TextEncoder().encode(JSON.stringify(doc)), o);
@@ -591,11 +671,14 @@ describe("opt-in committed discovery through the real inline writer and fs CAS s
     const intent: DiscoveryIntent = doc.discovery;
     for (const patch of [{ creation: { kind: "authenticated", createdAtMs: 1 } }, { canonical: { ...canonical, provider: "http" } },
       { discoveredAtMs: -1 }, { manifests: [] }, { excludedRecordOrdinals: [-1] },
-      { writtenRecordOrdinals: [] }, { writtenRecordOrdinals: [0, 0] }, { writtenRecordOrdinals: [-1] }, { excludedRecordOrdinals: [0] }]) {
+      { writtenRecordOrdinals: [] }]) {
       const candidate = { ...intent.candidate, ...patch } as typeof intent.candidate;
       expect(validDiscoveryIntent({ ...intent, candidate, digest: discoveryDigest(candidate), key: discoveryKey(ROOT, candidate) })).toBe(false);
     }
     expect(validBatch({ ...doc, discoveryRecordCount: 0 })).toBe(false);
+    for (const ordinals of [[], [0, 0], [-1], [2, 3]]) expect(validBatch({ ...doc,
+      discoveryMembership: { intentDigest: intent.digest, writtenRecordOrdinals: ordinals } })).toBe(false);
+    expect(validBatch({ ...doc, discoveryMembership: { ...doc.discoveryMembership, intentDigest: "0".repeat(64) } })).toBe(false);
     for (const field of ["claimToken", "originId", "fenceVersion", "resets", "epochs", "discoveryStale"]) {
       const changed = structuredClone(doc);
       changed[field] = field === "epochs" ? {} : field === "discoveryStale" ? [0] : typeof changed[field] === "number" ? changed[field] + 1 : "different";
