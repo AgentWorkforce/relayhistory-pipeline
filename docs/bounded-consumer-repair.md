@@ -60,6 +60,10 @@ before candidate acknowledgement. Candidate acknowledgement compares its
 captured revision and update time. Real retry acknowledgement and outcome writes
 compare the complete captured row, so a concurrent newer retry cannot be removed
 or overwritten, even when update timestamps have equal millisecond precision.
+An outcome that observed an existing retry uses a conditional update, so a
+newer successful deletion cannot be undone by a delayed failed or busy outcome.
+An outcome that observed absence may insert a first retry, with conflict-do-nothing
+preserving a concurrently inserted row.
 
 An unavailable HEAD never revives a dead letter. Alive keys still use the real
 consumer and its ordinary failure accounting. A failed bookkeeping transaction

@@ -182,6 +182,18 @@ for (const outcome of ["failed", "requeued"] as const) {
     expect(await retryRow(k)).toEqual(newer);
   });
 
+  test(`persistConsumerOutcomes ${outcome} cannot recreate an observed retry after newer success deletes it`, async () => {
+    const k = key(`outcome-deleted-${outcome}`);
+    await pending(k);
+    const stale = await captureRetryFence(db, backend, [k]);
+    const delayed = await consumedOutcome(k, outcome);
+    const newer = await captureRetryFence(db, backend, [k]);
+    await persistConsumerOutcomes(db, backend, await consumedOutcome(k, "succeeded"), NOW, newer);
+    expect(await retryRow(k)).toBeUndefined();
+    await persistConsumerOutcomes(db, backend, delayed, NOW, stale);
+    expect(await retryRow(k)).toBeUndefined();
+  });
+
   test(`persistConsumerOutcomes ${outcome} records captured and absent retries through the fence`, async () => {
     for (const exists of [true, false]) {
       const k = key(`outcome-positive-${outcome}-${exists}`);

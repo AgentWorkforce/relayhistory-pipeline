@@ -141,16 +141,21 @@ export async function captureRetryFence(db: SqlExecutor, backend: string, keys: 
     },
     async store(rows, at) {
       for (const row of rows) {
-        const applied = await db.query(`INSERT INTO sessions.search_consumer_pending AS p
-        (backend_id,manifest_key,manifest_etag,manifest_version,attempts,next_at,last_error_code,dead,updated_at)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT(backend_id,manifest_key) DO UPDATE SET
-          manifest_etag=COALESCE(excluded.manifest_etag,p.manifest_etag),
-          manifest_version=COALESCE(excluded.manifest_version,p.manifest_version),
-          attempts=excluded.attempts,next_at=excluded.next_at,last_error_code=excluded.last_error_code,
-          dead=excluded.dead,updated_at=excluded.updated_at WHERE to_jsonb(p)=$10::jsonb RETURNING 1`,
-      [backend, row.manifestKey, row.manifestEtag ?? null, row.manifestVersion ?? null, row.attempts,
-        row.nextAt.toISOString(), row.lastErrorCode, row.dead, at.toISOString(),
-        snapshots.has(row.manifestKey) ? JSON.stringify(snapshots.get(row.manifestKey)) : null]);
+        const values = [backend, row.manifestKey, row.manifestEtag ?? null, row.manifestVersion ?? null, row.attempts,
+          row.nextAt.toISOString(), row.lastErrorCode, row.dead, at.toISOString()];
+        // An observed row may be updated only while that snapshot still exists.
+        // An upsert here would recreate it after a concurrent successful deletion.
+        const applied = snapshots.has(row.manifestKey)
+          ? await db.query(`UPDATE sessions.search_consumer_pending AS p SET
+              manifest_etag=COALESCE($3::text,p.manifest_etag),
+              manifest_version=COALESCE($4::text,p.manifest_version),
+              attempts=$5,next_at=$6,last_error_code=$7,dead=$8,updated_at=$9
+            WHERE backend_id=$1 AND manifest_key=$2 AND to_jsonb(p)=$10::jsonb RETURNING 1`,
+            [...values, JSON.stringify(snapshots.get(row.manifestKey))])
+          : await db.query(`INSERT INTO sessions.search_consumer_pending
+              (backend_id,manifest_key,manifest_etag,manifest_version,attempts,next_at,last_error_code,dead,updated_at)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+            ON CONFLICT(backend_id,manifest_key) DO NOTHING RETURNING 1`, values);
         if (row.dead && applied.rows.length) log.error("pipeline consumer pending dead-lettered", {
           manifest: row.manifestKey, attempts: row.attempts, error_code: row.lastErrorCode,
         });
