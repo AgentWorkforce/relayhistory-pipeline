@@ -72,7 +72,47 @@ Presence has its own expiry and never supplies activity or determines either war
 [Page one](../src/shared/work-groups/fixtures/page-one.json) is the common Web/Desktop golden for the same
 authorized viewer, snapshot and query. The contributor's PR update is one second inside the threshold;
 the owner's commit is weeks older. [Reduced visibility](../src/shared/work-groups/fixtures/after-revocation.json)
-shows the first item on a new traversal after revoking contributor access. The surviving owner's commit
+shows the first item on a new traversal after revoking access to the contributor and child. The surviving owner's commit
 becomes the item's latest event. [Coverage examples](../src/shared/work-groups/fixtures/coverage.json)
 exercise equality and suppressed warnings. [Page two](../src/shared/work-groups/fixtures/page-two.json)
 shows completed and ended exemptions.
+
+## Source and access boundaries
+
+At the base revision, the directory and workspace reader provide scoped session/project metadata,
+recorded summaries, observations and parent/child links. Workspace v1 serves alerts, acknowledgements,
+status and handoffs. Its contract literal and terminal null cursor are pinned by Web #151.
+Web #187's project-based grouping supplies a presentation precedent. A project label or session fork
+cannot establish a shared task, spawn, or manager. Live deployment, task/delegation identity,
+managerial links, presence, corrections and decision feeds require verification. All fixture events,
+registration identities and coverage claims here are synthetic.
+
+Use the existing authenticated Reader path, workspace attestation, coordination gate and workspace
+allowlist. Control's same-origin or scoped-token path supplies the existing Web boundary. A request
+for a personal or delegate view needs authorized person-level filtering on every source. Fail closed
+when the serving adapter cannot establish that visibility. Viewer, scope and authorization revision
+in the cursor binding are internal server values. Web's workspace default and Desktop's individual
+default can yield different results. With the same authorization, filter and snapshot they use the
+same fields, ordering and opaque continuation semantics.
+
+## Evidence and rendering
+
+Prefer a declared task ID, explicit delegation or recorded handoff. A suggestion requires summary
+similarity corroborated by a matching project, PR or branch within a documented time interval.
+Leave uncertain sessions ungrouped. Corrections require authorized evidence. A corrected title retains
+the ID. Record the dated membership evidence for each source-qualified participant. Duplicate display
+names are permitted. A verified registrationRef is optional. Desktop resolves chat against the selected
+account and current permission, suppressing ambiguous or unauthorized actions independently of the read.
+
+Nest only on attributable spawn edges. Render a peer link laterally and a reports_to link only from
+explicit reporting evidence. Fork preserves session ancestry. Suppress repeated nodes and cycle-closing
+edges in a nested traversal while retaining the distinct observed graph edges for drill-down.
+Deduplicate PRs by normalized repository identity and number. Within each PR retain every distinct
+(source, session ID, relation), combining all unique authorized event references for that relation.
+
+Item outcome requires an attributable terminal task event and records its reason when available.
+Session closure alone leaves outcome unknown. Each human action carries its own stable request ID,
+authorized owner when known, requested action and resolution. A dated reopening following resolution
+restores the outstanding request and clears the current resolution. Show needs-human only for an
+evidenced pending or reopened request. Per-source coverage watermarks describe observations available
+to this viewer as of the snapshot. Missing coverage cannot establish absence of activity or requests.

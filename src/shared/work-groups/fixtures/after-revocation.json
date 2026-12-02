@@ -14,7 +14,8 @@
             "sessionId": "example-a"
           },
           "eventId": "example-declaration",
-          "kind": "declaration"
+          "kind": "declaration",
+          "observedAt": "1999-12-01T00:00:00Z"
         }
       ],
       "memberCount": 1,
@@ -39,7 +40,20 @@
             },
             "eventId": "example-commit"
           },
-          "idle": true
+          "idle": true,
+          "displayName": "Example contributor",
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "example-a"
+              },
+              "eventId": "example-declaration",
+              "kind": "declaration",
+              "observedAt": "1999-12-01T00:00:00Z"
+            }
+          ]
         }
       ],
       "edges": [],
@@ -47,19 +61,24 @@
         {
           "repository": "example/demo",
           "number": 7,
-          "session": {
-            "source": "synthetic",
-            "sessionId": "example-a"
-          },
-          "relation": "owner",
-          "evidence": [
+          "relations": [
             {
               "session": {
                 "source": "synthetic",
                 "sessionId": "example-a"
               },
-              "eventId": "example-ownership",
-              "kind": "ownership"
+              "relation": "owner",
+              "evidence": [
+                {
+                  "session": {
+                    "source": "synthetic",
+                    "sessionId": "example-a"
+                  },
+                  "eventId": "example-ownership",
+                  "kind": "ownership",
+                  "observedAt": "1999-12-01T00:00:00Z"
+                }
+              ]
             }
           ]
         }
@@ -81,9 +100,60 @@
         },
         "eventId": "example-commit"
       },
-      "stalledOpen": true
+      "stalledOpen": true,
+      "summary": "Example task",
+      "decisions": [
+        {
+          "id": "example-request",
+          "owner": "example-reviewer",
+          "action": "Review proposed change",
+          "status": "reopened",
+          "resolution": null,
+          "evidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "example-a"
+              },
+              "eventId": "example-request",
+              "kind": "request",
+              "observedAt": "1999-12-01T00:00:00Z"
+            },
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "example-a"
+              },
+              "eventId": "example-resolved",
+              "kind": "resolved",
+              "observedAt": "1999-12-02T00:00:00Z"
+            },
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "example-a"
+              },
+              "eventId": "example-reopened",
+              "kind": "reopened",
+              "observedAt": "1999-12-03T00:00:00Z"
+            }
+          ]
+        }
+      ],
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      }
     }
   ],
   "nextCursor": "synthetic-reduced-continuation",
-  "inactivityDays": 7
+  "inactivityDays": 7,
+  "sourceCoverage": [
+    {
+      "source": "synthetic",
+      "status": "partial",
+      "through": "2000-01-01T00:01:00Z"
+    }
+  ]
 }

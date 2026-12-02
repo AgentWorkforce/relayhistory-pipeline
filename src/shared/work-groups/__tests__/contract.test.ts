@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { z } from "zod";
-import { workGroupsPageSchema } from "../index";
+import { compareWorkGroupIds, matchesWorkGroupCursorBinding, WORK_GROUPS_CONTRACT, workGroupsPageSchema } from "../index";
 import first from "../fixtures/page-one.json";
 import last from "../fixtures/page-two.json";
 import reduced from "../fixtures/after-revocation.json";
@@ -60,7 +60,7 @@ test("item and participant warnings use their own activity and the shared UTC th
     }
   }
   expect(coverage.groups.map(g => g.stalledOpen)).toEqual([true, null, null, null]);
-  expect(first.groups[0].members.map(m => m.idle)).toEqual([true, false]);
+  expect(first.groups[0].members.map(m => m.idle)).toEqual([true, false, null]);
 });
 
 test("revoked contributor disappears from counts, ownership, evidence and item activity", () => {
@@ -88,4 +88,52 @@ test("equally authorized Web and Desktop cases pin the same response golden", ()
   expect(web.expectedPage).toBe("page-one.json");
   expect(first.workspace).toBe(web.workspace);
   expect(first.snapshotId).toBe(web.snapshotId);
+});
+
+test("continuation checks the current viewer and membership revision between pages", () => {
+  const saved = {
+    contract: WORK_GROUPS_CONTRACT,
+    organization: "example-org",
+    workspace: first.workspace,
+    viewer: "viewer-a",
+    scope: "personal",
+    authorizationRevision: "before-revocation",
+    query: "all",
+    snapshotId: first.snapshotId,
+    asOf: first.asOf,
+    inactivityDays: first.inactivityDays,
+  } as const;
+  expect(matchesWorkGroupCursorBinding(saved, { ...saved })).toBe(true);
+  expect(matchesWorkGroupCursorBinding(saved, { ...saved, viewer: "viewer-b" })).toBe(false);
+  expect(matchesWorkGroupCursorBinding(saved, { ...saved, authorizationRevision: "after-revocation" })).toBe(false);
+  expect(matchesWorkGroupCursorBinding(saved, { ...saved, snapshotId: reduced.snapshotId })).toBe(false);
+});
+
+test("changing summaries cannot reorder results or move an item over a page boundary", () => {
+  const groups = [last.groups[0], first.groups[0]];
+  const expected = [first.groups[0].id, last.groups[0].id];
+  expect(groups.toSorted(compareWorkGroupIds).map(g => g.id)).toEqual(expected);
+  const renamed = groups.map((g, i) => ({ ...g, summary: i === 0 ? "A" : "Z" }));
+  expect(renamed.toSorted(compareWorkGroupIds).map(g => g.id)).toEqual(expected);
+});
+
+test("two peers and a spawned child retain distinct identities, fork and reopened request evidence", () => {
+  const g = first.groups[0];
+  const [owner, peer, child] = g.members;
+  expect(owner.displayName).toBe(peer.displayName);
+  expect(g.edges.find(e => e.kind === "peer")).toMatchObject({ from: owner.session, to: peer.session });
+  expect(g.edges.find(e => e.kind === "spawn")).toMatchObject({ from: owner.session, to: child.session });
+  expect(g.edges.find(e => e.kind === "fork")).toMatchObject({ from: peer.session, to: child.session });
+  expect(g.edges.some(e => e.kind === "reports_to")).toBe(false);
+  expect(g.decisions[0]).toMatchObject({ status: "reopened", resolution: null });
+  expect(g.decisions[0].evidence.map(e => e.kind)).toEqual(["request", "resolved", "reopened"]);
+  expect(g.pullRequests.map(pr => [pr.repository, pr.number])).toEqual([["example/demo", 7], ["example/demo", 11]]);
+  expect(g.pullRequests[0].relations.map(r => [r.session, r.relation])).toEqual([
+    [owner.session, "owner"], [peer.session, "mention"],
+  ]);
+  for (const pr of g.pullRequests) {
+    const keys = pr.relations.map(r => JSON.stringify([r.session, r.relation]));
+    expect(new Set(keys).size).toBe(keys.length);
+    for (const r of pr.relations) expect(r.evidence.length).toBeGreaterThan(0);
+  }
 });

@@ -15,6 +15,42 @@
     "asOf": {
       "$ref": "#/$defs/__schema1"
     },
+    "sourceCoverage": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "source": {
+            "$ref": "#/$defs/__schema0"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "complete",
+              "partial",
+              "stale",
+              "missing"
+            ]
+          },
+          "through": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/__schema1"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "source",
+          "status",
+          "through"
+        ],
+        "additionalProperties": false
+      }
+    },
     "inactivityDays": {
       "type": "integer",
       "exclusiveMinimum": 0,
@@ -37,6 +73,106 @@
           },
           "evidence": {
             "$ref": "#/$defs/__schema2"
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/__schema0"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "outcome": {
+            "type": "object",
+            "properties": {
+              "state": {
+                "type": "string",
+                "enum": [
+                  "unknown",
+                  "succeeded",
+                  "failed",
+                  "cancelled"
+                ]
+              },
+              "reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/__schema0"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "evidence": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/__schema3"
+                }
+              }
+            },
+            "required": [
+              "state",
+              "reason",
+              "evidence"
+            ],
+            "additionalProperties": false
+          },
+          "decisions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "$ref": "#/$defs/__schema0"
+                },
+                "owner": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/__schema0"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "action": {
+                  "$ref": "#/$defs/__schema0"
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "pending",
+                    "resolved",
+                    "reopened"
+                  ]
+                },
+                "resolution": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/__schema0"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "evidence": {
+                  "$ref": "#/$defs/__schema2"
+                }
+              },
+              "required": [
+                "id",
+                "owner",
+                "action",
+                "status",
+                "resolution",
+                "evidence"
+              ],
+              "additionalProperties": false
+            }
           },
           "ownerSessions": {
             "type": "array",
@@ -86,7 +222,9 @@
                   "enum": [
                     "spawn",
                     "delegation",
-                    "peer"
+                    "peer",
+                    "fork",
+                    "reports_to"
                   ]
                 },
                 "from": {
@@ -128,26 +266,18 @@
                   "exclusiveMinimum": 0,
                   "maximum": 9007199254740991
                 },
-                "session": {
-                  "$ref": "#/$defs/__schema4"
-                },
-                "relation": {
-                  "type": "string",
-                  "enum": [
-                    "owner",
-                    "mention"
-                  ]
-                },
-                "evidence": {
-                  "$ref": "#/$defs/__schema2"
+                "relations": {
+                  "minItems": 1,
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/__schema8"
+                  }
                 }
               },
               "required": [
                 "repository",
                 "number",
-                "session",
-                "relation",
-                "evidence"
+                "relations"
               ],
               "additionalProperties": false
             }
@@ -157,6 +287,9 @@
           "id",
           "kind",
           "evidence",
+          "summary",
+          "outcome",
+          "decisions",
           "ownerSessions",
           "state",
           "latestActivity",
@@ -186,6 +319,7 @@
     "workspace",
     "snapshotId",
     "asOf",
+    "sourceCoverage",
     "inactivityDays",
     "groups",
     "nextCursor"
@@ -217,22 +351,34 @@
         "eventId": {
           "$ref": "#/$defs/__schema0"
         },
+        "observedAt": {
+          "$ref": "#/$defs/__schema1"
+        },
         "kind": {
           "type": "string",
           "enum": [
             "declaration",
+            "handoff",
             "inference",
             "spawn",
             "delegation",
             "peer",
+            "fork",
+            "reports_to",
             "ownership",
-            "mention"
+            "mention",
+            "terminal",
+            "request",
+            "resolved",
+            "reopened",
+            "presence"
           ]
         }
       },
       "required": [
         "session",
         "eventId",
+        "observedAt",
         "kind"
       ],
       "additionalProperties": false
@@ -304,6 +450,29 @@
         "session": {
           "$ref": "#/$defs/__schema4"
         },
+        "displayName": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/__schema0"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "registrationRef": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/__schema0"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "membershipEvidence": {
+          "$ref": "#/$defs/__schema2"
+        },
         "role": {
           "type": "string",
           "enum": [
@@ -334,11 +503,15 @@
                 },
                 "expiresAt": {
                   "$ref": "#/$defs/__schema1"
+                },
+                "evidence": {
+                  "$ref": "#/$defs/__schema2"
                 }
               },
               "required": [
                 "observedAt",
-                "expiresAt"
+                "expiresAt",
+                "evidence"
               ],
               "additionalProperties": false
             },
@@ -376,6 +549,9 @@
       },
       "required": [
         "session",
+        "displayName",
+        "registrationRef",
+        "membershipEvidence",
         "role",
         "latestActivity",
         "activityCoverage",
@@ -384,6 +560,30 @@
         "lifecycle",
         "outcome",
         "humanDecision"
+      ],
+      "additionalProperties": false
+    },
+    "__schema8": {
+      "type": "object",
+      "properties": {
+        "session": {
+          "$ref": "#/$defs/__schema4"
+        },
+        "relation": {
+          "type": "string",
+          "enum": [
+            "owner",
+            "mention"
+          ]
+        },
+        "evidence": {
+          "$ref": "#/$defs/__schema2"
+        }
+      },
+      "required": [
+        "session",
+        "relation",
+        "evidence"
       ],
       "additionalProperties": false
     }
