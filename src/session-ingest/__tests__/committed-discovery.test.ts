@@ -2,7 +2,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { ObjectStoreError, objectKey, readAll, type ObjectStore } from "../../shared/vendor.ts";
 import { deliverPrepared } from "../deliver.ts";
 import { prepareDelivery } from "../vendor/delivery/prepare.ts";
-import { s3Ledger, s3LedgerKeys, validBatch, newFence, sessionKeyHash } from "../ledger-s3.ts";
+import { s3Ledger, s3LedgerKeys, s3LedgerObjects, validBatch, newFence, sessionKeyHash } from "../ledger-s3.ts";
+import { storeEraser } from "../../migration/neon-s3-erasure/eraser.ts";
+import { sweepRearmMarkers } from "../rearm-sweeper.ts";
+import { liveMachineId } from "../writer.ts";
 import { discoveryDigest, discoveryKey, discoveryPrefix, validDiscoveryIntent, type DiscoveryIntent } from "../committed-discovery.ts";
 import { ledgerRoutedStore, isLedgerKey, ledgerListScope } from "../ledger-store.ts";
 import { TENANT, batch, record, scratchStore } from "./support.ts";
@@ -39,13 +42,16 @@ describe("opt-in committed discovery through the real inline writer and fs CAS s
     expect(Object.hasOwn(await json(store, keys.batch(p.originId, p.batchId)), "discovery")).toBe(false);
   });
 
-  test("activation cannot guess the original write set of a legacy pending attempt", async () => {
+  for (const deleted of [false, true]) test(`activation cannot guess settlement of a legacy pending attempt (deleted=${deleted})`, async () => {
     const store = fresh(), p = await fixture(), old = s3Ledger(store, ROOT);
     const capture = { ...old, commit: async () => { throw new Error("legacy crash"); } };
     await expect(deliverPrepared(deps(store, capture), TENANT, p)).rejects.toThrow();
+    if (deleted) await old.setSessionUploads({ tenant: TENANT, originId: p.originId, sessions: [["claude", "sess-1"], ["claude", "sess-2"]], enabled: false });
+    const pending = await json(store, keys.batch(p.originId, p.batchId));
     await expect(deliverPrepared(deps(store), TENANT, p)).rejects.toMatchObject({ cause_code: "ledger_discovery_legacy_pending" });
+    expect(await json(store, keys.batch(p.originId, p.batchId))).toEqual(pending);
     expect(await all(store, discoveryPrefix(ROOT))).toEqual([]);
-    expect((await deliverPrepared(deps(store, old), TENANT, p)).outcome).toBe("accepted");
+    if (!deleted) expect((await deliverPrepared(deps(store, old), TENANT, p)).outcome).toBe("accepted");
   });
 
   test("canonical configuration is validated and copied at construction", async () => {
@@ -480,7 +486,7 @@ describe("opt-in committed discovery through the real inline writer and fs CAS s
     expect(await all(store, ROOT)).toEqual(before);
   });
 
-  for (const format of [16, 17]) for (const enabled of [false, true]) test(`legacy ${format}-field pending receipt refuses ambiguous recovery after upgrade (enabled=${enabled})`, async () => {
+  for (const format of [16, 17]) for (const enabled of [false, true]) for (const deleted of [false, true]) test(`legacy ${format}-field pending receipt refuses ambiguous recovery after upgrade (enabled=${enabled}, deleted=${deleted})`, async () => {
     const base = fresh(), p = await fixture(), key = keys.batch(p.originId, p.batchId);
     const store = wrap(base, async (k, b, o) => {
       if (String(k) === key && JSON.parse(new TextDecoder().decode(b)).state === "committed")
@@ -499,6 +505,7 @@ describe("opt-in committed discovery through the real inline writer and fs CAS s
     delete legacy.discoveryMembership; delete legacy.discoveryRecordCount; delete legacy.discoveryWriteOrdinals;
     await base.put(objectKey(key), new TextEncoder().encode(JSON.stringify(legacy)));
     const ledger = enabled ? ledgerOn(base) : s3Ledger(base, ROOT);
+    if (deleted) await ledger.setSessionUploads({ tenant: TENANT, originId: p.originId, sessions: [["claude", "sess-1"], ["claude", "sess-2"]], enabled: false });
     await expect(deliverPrepared(deps(base, ledger), TENANT, p)).rejects.toMatchObject({
       cause_code: enabled ? "ledger_discovery_membership_unproven" : "ledger_discovery_required",
     });
@@ -668,10 +675,12 @@ describe("opt-in committed discovery through the real inline writer and fs CAS s
     expect(await all(base, discoveryPrefix(ROOT))).toHaveLength(1);
   });
 
-  for (const markerFailure of [false, true]) test(`all-deleted retry rearms a late canonical write before ACK (marker failure=${markerFailure})`, async () => {
+  for (const markerFailure of [false, true]) test(`all-deleted retry cannot retire an outstanding PUT across sweep completion (marker failure=${markerFailure})`, async () => {
     const base = fresh(), prefix = `${ROOT}/${TENANT.orgId}/v1`;
     const p = await prepareDelivery(TENANT, await batch([record({ record_id: "late" })]));
-    let started!: () => void, release!: () => void, paused = false, failMarker = markerFailure, reachedCommit = false;
+    let started!: () => void, release!: () => void, paused = false, failMarker = false;
+    let captured: CommitInput | undefined;
+    let retryAcknowledged = false, retryError: unknown, pendingBeforeRetry: unknown;
     const writing = new Promise<void>((resolve) => { started = resolve; });
     const resume = new Promise<void>((resolve) => { release = resolve; });
     const marker = keys.rearm(p.originId, "claude", "sess-1");
@@ -687,36 +696,61 @@ describe("opt-in committed discovery through the real inline writer and fs CAS s
       return base.put(k, b, o);
     });
     const inner = ledgerOn(store);
-    const interrupted = deliverPrepared(deps(store, { ...inner, commit: async () => { reachedCommit = true; throw new Error("before first intent"); } }), TENANT, p)
+    const interrupted = deliverPrepared(deps(store, { ...inner, commit: async (i: CommitInput) => { captured = i; throw new Error("before first intent"); } }), TENANT, p)
       .then(() => { throw new Error("expected interruption"); }, () => {});
     try {
       await Promise.race([writing, interrupted.then(() => { throw new Error("writer never paused"); })]);
       await inner.setSessionUploads({ tenant: TENANT, originId: p.originId, sessions: [["claude", "sess-1"]], enabled: false });
-      // The eraser has completed before the delayed canonical PUT lands.
-      for (const k of await all(base, prefix)) await base.delete(objectKey(k));
-    } finally { release(); }
-    await interrupted;
-    expect(reachedCommit).toBe(true);
+      pendingBeforeRetry = await json(base, keys.batch(p.originId, p.batchId));
+      // A previous erasure obligation is fully swept while this PUT is outstanding.
+      await s3LedgerObjects(store, ROOT, { nowMs: () => 100_000 }).writeRearm(marker, {
+        originId: p.originId, source: "claude", sessionId: "sess-1", workspaceId: TENANT.workspaceId,
+        machineId: liveMachineId(TENANT.workspaceId, p.originId, TENANT.userId),
+      });
+      const sweep = () => sweepRearmMarkers({ store, eraser: storeEraser(store) }, { keyRoot: ROOT, bucket: canonical.bucket,
+        now: () => Date.now() + 600_000 });
+      expect((await sweep()).counts.erased).toBe(1);
+      expect((await sweep()).counts.alreadyDone).toBe(1);
+      await deliverPrepared(deps(store, inner), TENANT, p).then(() => { retryAcknowledged = true; }, (e) => { retryError = e; });
+      // Sweep AGAIN after retry has answered, still before the original PUT lands.
+      // The broken fast-ACK path creates a new marker here, which is now completed.
+      const afterRetry = await sweep();
+      expect(afterRetry.counts.erased + afterRetry.counts.alreadyDone).toBe(1);
+      expect((await sweep()).counts.alreadyDone).toBe(1);
+      expect(captured).toBeUndefined(); // no completion proof: the original writer is still paused
+    } finally { release(); await interrupted; }
+    expect(captured).toBeDefined();
+    expect(retryAcknowledged).toBe(false);
+    expect(retryError).toMatchObject({ cause_code: "ledger_discovery_recovery_unproven" });
     const pending = await json(base, keys.batch(p.originId, p.batchId));
+    expect(pending).toEqual(pendingBeforeRetry);
     expect(pending.state).toBe("pending");
     expect(pending.discovery).toBeUndefined();
     expect(pending.discoveryWriteOrdinals).toEqual([0]);
     const versions = await Promise.all((await all(base, prefix)).map(async (k) => [k, (await base.head(objectKey(k)))!.version]));
     expect(versions.length).toBeGreaterThan(0);
-    expect(await base.head(objectKey(marker))).toBeUndefined();
+    const previousMarker = await json(base, marker);
+    await expect(deliverPrepared(deps(store, inner), TENANT, p)).rejects.toMatchObject({ cause_code: "ledger_discovery_recovery_unproven" });
+    expect(await json(base, keys.batch(p.originId, p.batchId))).toEqual(pending);
+    failMarker = markerFailure;
     if (markerFailure) {
-      await expect(deliverPrepared(deps(store, inner), TENANT, p)).rejects.toThrow();
+      await expect(inner.commit(captured!)).rejects.toThrow();
       expect(await json(base, keys.batch(p.originId, p.batchId))).toEqual(pending);
-      expect(await base.head(objectKey(marker))).toBeUndefined();
+      expect(await json(base, marker)).toEqual(previousMarker);
     }
-    const retry = await deliverPrepared(deps(store, inner), TENANT, p);
-    expect(retry.outcome).toBe("replay_fast");
-    expect(retry.stats.rearmed).toBe(1);
+    // Only the original server writer's completed refs can settle its pending claim.
+    expect((await inner.commit(captured!)).rearmed).toBe(1);
+    expect((await json(base, marker)).atMs).toBeGreaterThan(previousMarker.atMs);
     expect(await base.head(objectKey(marker))).toBeDefined();
     expect((await json(base, keys.batch(p.originId, p.batchId))).state).toBe("committed");
     expect(await all(base, discoveryPrefix(ROOT))).toEqual([]);
     expect(await Promise.all((await all(base, prefix)).map(async (k) => [k, (await base.head(objectKey(k)))!.version]))).toEqual(versions);
     expect((await deliverPrepared(deps(store, inner), TENANT, p)).outcome).toBe("replay");
+    const swept = await sweepRearmMarkers({ store, eraser: storeEraser(store) }, { keyRoot: ROOT, bucket: canonical.bucket,
+      now: () => Date.now() + 600_000 });
+    expect(swept.counts.erased).toBe(1);
+    expect(swept.counts.alreadyDone).toBe(0);
+    expect(await all(base, prefix)).toEqual([]);
   });
 
   test("all-deleted recovery cannot promote an old attempt's hint; rollback refuses pending intent", async () => {
@@ -731,15 +765,16 @@ describe("opt-in committed discovery through the real inline writer and fs CAS s
     await expect(deliverPrepared(d, TENANT, p)).rejects.toThrow();
     await expect(deliverPrepared(deps(store, s3Ledger(store, ROOT)), TENANT, p)).rejects.toThrow();
     await ledger.setSessionUploads({ tenant: TENANT, originId: p.originId, sessions: [["claude", "sess-1"], ["claude", "sess-2"]], enabled: false });
-    expect((await deliverPrepared(d, TENANT, p)).outcome).toBe("replay_fast");
+    const pending = await json(base, keys.batch(p.originId, p.batchId));
+    expect((await deliverPrepared(d, TENANT, p)).outcome).toBe("accepted");
     const final = await json(base, keys.batch(p.originId, p.batchId));
-    expect(final.claimToken).toBeNull();
+    expect(final.claimToken).toBe(pending.claimToken);
     expect(final.discovery).toBeUndefined();
     for (const id of ["sess-1", "sess-2"]) expect(await base.head(objectKey(keys.rearm(p.originId, "claude", id)))).toBeDefined();
-    for (const k of await all(base, discoveryPrefix(ROOT))) expect((await json(base, k)).claimToken).not.toBe(final.claimToken);
+    expect(final.discoveryMembership).toBeUndefined(); // no old locator has a committed intent to bind
   });
 
-  test("all-deleted retirement without the original write plan refuses instead of guessing ownership", async () => {
+  test("all-deleted legacy pending state without writer settlement refuses retirement", async () => {
     const store = fresh(), p = await fixture(), inner = ledgerOn(store);
     await expect(deliverPrepared(deps(store, { ...inner, commit: async () => { throw new Error("before intent"); } }), TENANT, p)).rejects.toThrow();
     const key = objectKey(keys.batch(p.originId, p.batchId));
@@ -747,28 +782,8 @@ describe("opt-in committed discovery through the real inline writer and fs CAS s
     delete pending.discoveryWriteOrdinals;
     await store.put(key, new TextEncoder().encode(JSON.stringify(pending)));
     await inner.setSessionUploads({ tenant: TENANT, originId: p.originId, sessions: [["claude", "sess-1"], ["claude", "sess-2"]], enabled: false });
-    await expect(deliverPrepared(deps(store, inner), TENANT, p)).rejects.toMatchObject({ cause_code: "ledger_discovery_membership_unproven" });
-    expect(await json(store, String(key))).toEqual(pending);
-  });
-
-  test("all-deleted retirement rechecks a re-enable that overlaps marker IO", async () => {
-    const base = fresh(), p = await fixture(); let reenable = false;
-    const store = wrap(base, async (k, b, o) => {
-      const result = await base.put(k, b, o);
-      if (reenable && String(k) === keys.rearm(p.originId, "claude", "sess-1")) {
-        reenable = false;
-        await inner.setSessionUploads({ tenant: TENANT, originId: p.originId, sessions: [["claude", "sess-1"]], enabled: true });
-      }
-      return result;
-    });
-    const inner = ledgerOn(store);
-    await expect(deliverPrepared(deps(store, { ...inner, commit: async () => { throw new Error("before intent"); } }), TENANT, p)).rejects.toThrow();
-    await inner.setSessionUploads({ tenant: TENANT, originId: p.originId, sessions: [["claude", "sess-1"], ["claude", "sess-2"]], enabled: false });
-    const pending = await json(base, keys.batch(p.originId, p.batchId));
-    reenable = true;
     await expect(deliverPrepared(deps(store, inner), TENANT, p)).rejects.toMatchObject({ cause_code: "ledger_discovery_recovery_unproven" });
-    expect(await json(base, keys.batch(p.originId, p.batchId))).toEqual(pending);
-    expect(await base.head(objectKey(keys.rearm(p.originId, "claude", "sess-1")))).toBeDefined();
+    expect(await json(store, String(key))).toEqual(pending);
   });
 
   test("a commit fenced after writing emits no candidate for the now-deleted bytes", async () => {
@@ -783,14 +798,15 @@ describe("opt-in committed discovery through the real inline writer and fs CAS s
     expect((await json(store, keys.batch(p.originId, p.batchId))).discovery).toBeUndefined();
   });
 
-  test("a superseded old attempt cannot publish its captured writer references", async () => {
+  test("an all-deleted settled attempt replays without republishing its captured references", async () => {
     const store = fresh(), p = await fixture(), inner = ledgerOn(store); let old: CommitInput | undefined;
     const capture = { ...inner, commit: async (i: CommitInput) => { old = i; throw new Error("crash"); } };
     await expect(deliverPrepared(deps(store, capture), TENANT, p)).rejects.toThrow();
     await inner.setSessionUploads({ tenant: TENANT, originId: p.originId, sessions: [["claude", "sess-1"], ["claude", "sess-2"]], enabled: false });
-    await deliverPrepared(deps(store, inner), TENANT, p);
+    await expect(deliverPrepared(deps(store, inner), TENANT, p)).rejects.toMatchObject({ cause_code: "ledger_discovery_recovery_unproven" });
+    expect(await inner.commit(old!)).toEqual({ rearmed: 2 });
     const before = await all(store, discoveryPrefix(ROOT));
-    await expect(inner.commit(old!)).rejects.toMatchObject({ code: "ledger_attempt_superseded" });
+    expect(await inner.commit(old!)).toEqual({ rearmed: 0 });
     expect(await all(store, discoveryPrefix(ROOT))).toEqual(before);
   });
 

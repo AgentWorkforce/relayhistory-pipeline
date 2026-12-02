@@ -110,9 +110,8 @@ type BaseClaimResult =
   /**
    * Every record is stale or deleted: the claim committed the batch itself in
    * the same round trip. No canonical bytes are written and commit is not called.
-   * An interrupted opt-in claim may rearm erasure before this acknowledgement.
    */
-  | { kind: "replay_fast"; deleted: [string, string][]; stale: number[]; resets: number; rearmed?: number }
+  | { kind: "replay_fast"; deleted: [string, string][]; stale: number[]; resets: number }
   /** Committed with this digest: answer with the recomputed receipt, write nothing. */
   | { kind: "replay"; receiptId: string }
   /** This batch id holds other content (committed or pending): 409 batch_id. */

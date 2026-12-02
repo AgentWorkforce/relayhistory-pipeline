@@ -1043,7 +1043,7 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
       throw new LedgerUnavailableError("ledger_input_refused");
     checkRecords(input.records);
   }
-  // The marker must stand before either commit path retires an interrupted writer.
+  // The marker must stand before a fenced commit retires its settled writer.
   // Keep the original raw group and generation; layout-normalized aliases are not ownership.
   async function rearmWrittenGroups(tenant: LedgerTenant, originId: string, snapshot: Pick<BatchDoc, "epochs" | "resets">, list: [string, string][]): Promise<void> {
     if (list.some(([s, id]) => !Object.hasOwn(snapshot.epochs, sessionKeyHash(s, id))))
@@ -1296,7 +1296,7 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
         if (judged.twins > 0) return { kind: "revision_conflict", conflicts: judged.conflicts, count: judged.twins };
         // A pre-feature pending attempt has no durable original write set. Enabling discovery
         // cannot reconstruct it from revision indexes that may already include its own merge.
-        if (discoveryCanonical && stored && stored.doc.discoveryStale === undefined && liveRecords(input, fence).length > 0)
+        if (discoveryCanonical && stored && stored.doc.discoveryStale === undefined)
           throw new LedgerUnavailableError("ledger_discovery_legacy_pending");
         if (stored?.doc.discoveryStale !== undefined && !discoveryCanonical) throw new LedgerUnavailableError("ledger_discovery_required");
         if (stored?.doc.discoveryStale !== undefined && discoveryCanonical
@@ -1305,7 +1305,9 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
         // Revision indexes cannot tell whether an interrupted attempt wrote its canonical bytes.
         // The writer's batch-digest window is finite, so never run it again from a stale mask.
         // A persisted intent proves the original writer completed; resume that exact commit/token.
-        const recoveringDiscovery = stored?.doc.discoveryStale !== undefined && liveRecords(input, fence).length > 0;
+        // Even all-deleted input needs this proof: an outstanding PUT may land after
+        // any marker the retry arms has already been swept. Never retire that writer.
+        const recoveringDiscovery = stored?.doc.discoveryStale !== undefined;
         if (recoveringDiscovery) {
           const previous = stored!.doc;
           if (!previous.discovery) throw new LedgerUnavailableError("ledger_discovery_recovery_unproven");
@@ -1339,27 +1341,6 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
         if (recoveredStale.some((i) => i >= input.records.length)) throw new LedgerUnavailableError("ledger_batch_record_invalid");
         const fast = judged.fast;
         const pairs = batchPairs(input.sessions, input.records);
-        let rearmed = 0;
-        if (fast && stored?.doc.discoveryStale !== undefined) {
-          // No live records remain, but an earlier writer may have landed bytes AFTER
-          // the eraser finished and stopped before persisting its first intent. Rearm
-          // the complete original potential write set before replacing its pending claim.
-          const ordinals = stored.doc.discoveryWriteOrdinals;
-          if (!ordinals) throw new LedgerUnavailableError("ledger_discovery_membership_unproven");
-          if (stored.doc.discoveryRecordCount !== input.records.length || ordinals.some((i) => i >= input.records.length))
-            throw new LedgerUnavailableError("ledger_batch_record_invalid");
-          const written = batchPairs([], ordinals.map((i) => input.records[i]!));
-          await rearmWrittenGroups(input.tenant, input.originId, stored.doc, written);
-          rearmed = written.length;
-          // Marker IO can overlap a re-enable/reset. Rejudge any relevant movement
-          // rather than ACK using the all-deleted view from before that IO.
-          const again = await readFence(keys.fence), next = admissionView(again);
-          if (instanceOf(again) !== instanceOf(read) || next.resets !== fence.resets || hasPendingReset(next)
-            || pairs.some(([s, id]) => fenceEpoch(next, input.originId, sessionKeyHash(s, id)) !== fenceEpoch(fence, input.originId, sessionKeyHash(s, id))
-              || isDeletedForAdmission(next, input.originId, s, id) !== isDeletedForAdmission(fence, input.originId, s, id))) {
-            await backoff(attempt); continue;
-          }
-        }
         if (!fast) {
           // (c') Ownership (ingest_session_ownership) BEFORE any canonical write: a reset that begins after this
           // lists these sessions. Then the fence again: if it moved meanwhile (a reset could have listed before
@@ -1392,7 +1373,7 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
         // A lost create or CAS is a concurrent claim of this batch id: answer as a retry would.
         if (!(await casPut(store, batchKey, doc, stored?.version))) { await backoff(attempt); continue; }
         const base = { deleted: judged.deleted, stale: recoveredStale, resets: fence.resets };
-        if (fast) return { kind: "replay_fast", ...base, ...(rearmed ? { rearmed } : {}) };
+        if (fast) return { kind: "replay_fast", ...base };
         return { kind: stored ? "resume" : "claimed", claimToken: token!, ...base };
       }
       throw new LedgerUnavailableError("ledger_batch_contended");
