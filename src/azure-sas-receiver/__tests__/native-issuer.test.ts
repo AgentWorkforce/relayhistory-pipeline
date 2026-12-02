@@ -76,6 +76,14 @@ test.each(["r", "rl", "racw", "racwl"])("only configured %s permissions are issu
   const lease = JSON.parse(open(result.envelope, f.kp.privateKey, requestId));
   expect(new URLSearchParams(lease.sasToken).get("sp")).toBe(permission);
 });
+test.each([".0Z", ".000Z", ".0000000Z"])("provider echo of the exact requested instant with %s fraction is accepted", async fraction => {
+  const f = fixture({ mutateXml: s => s.replace(/(<Signed(?:Start|Expiry)>[^<]+:\d{2})Z/g, `$1${fraction}`) });
+  const result = await issueNativeAzureSas(f.input, policy(), f.deps);
+  const sas = new URLSearchParams(JSON.parse(open(result.envelope, f.kp.privateKey, requestId)).sasToken);
+  expect(sas.get("se")).toBe(result.expiration);
+  expect(sas.get("ske")).toBe(result.expiration.replace("Z", fraction));
+  expect(sas.get("skt")!.endsWith(fraction)).toBe(true);
+});
 test.each([
   ["unknown account", (r: any) => r.profile.account = "anotheraccount"],
   ["unknown container", (r: any) => r.profile.container = "other"],
@@ -109,6 +117,9 @@ test.each([
   ["wrong key version", (s: string) => s.replace("2023-11-03", "2025-07-05")],
   ["wrong service", (s: string) => s.replace("<SignedService>b", "<SignedService>q")],
   ["changed expiry", (s: string) => s.replace("06:15:00Z", "06:16:00Z")],
+  ["sub-second expiry offset", (s: string) => s.replace("06:15:00Z", "06:15:00.0000001Z")],
+  ["sub-second start offset", (s: string) => s.replace(/(<SignedStart>[^<]+:\d{2})Z/, "$1.5Z")],
+  ["overlong fraction", (s: string) => s.replace("06:15:00Z", "06:15:00.00000000Z")],
   ["duplicate field", (s: string) => s.replace("</UserDelegationKey>", "<Value>AAAA</Value></UserDelegationKey>")],
   ["entity declaration", (s: string) => "<!DOCTYPE x>" + s],
   ["noncanonical key", (s: string) => s.replace(key, key + "=")],

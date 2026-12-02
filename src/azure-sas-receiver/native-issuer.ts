@@ -113,6 +113,14 @@ async function boundedXml(response: Response): Promise<string> {
     return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(parts));
   } finally { await reader.cancel().catch(() => {}); }
 }
+/** Azure may echo a requested whole-second time with up to seven fractional
+ * digits (for example `...:00.0000000Z`). Compare the exact instant, never the
+ * raw string: any non-zero fraction, or a different second, is refused. */
+export function sameInstant(provider: string, requested: string): boolean {
+  timestamp(requested);
+  const m = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,7}))?Z$/.exec(provider);
+  return !!m && /^0*$/.test(m[2] ?? "") && `${m[1]}Z` === requested && Date.parse(`${m[1]}Z`) === timestamp(requested);
+}
 function delegationKey(xml: string, policy: NativeIssuerPolicy, start: string, expiry: string): DelegationKey {
   const names = ["SignedOid", "SignedTid", "SignedStart", "SignedExpiry", "SignedService", "SignedVersion", "Value"];
   const body = xml.replace(/^<\?xml version="1\.0" encoding="utf-8"\?>\s*/, "").trim();
@@ -123,7 +131,7 @@ function delegationKey(xml: string, policy: NativeIssuerPolicy, start: string, e
   check(matches.map(m => m[1]).sort().join(",") === [...names].sort().join(","));
   const k = Object.fromEntries(matches.map(m => [m[1], m[2]])) as unknown as DelegationKey;
   check(k.SignedOid === policy.principalId && k.SignedTid === policy.tenantId);
-  check(k.SignedStart === start && k.SignedExpiry === expiry && k.SignedService === "b" && k.SignedVersion === VERSION);
+  check(sameInstant(k.SignedStart, start) && sameInstant(k.SignedExpiry, expiry) && k.SignedService === "b" && k.SignedVersion === VERSION);
   const raw = Buffer.from(k.Value, "base64");
   try { check(raw.length >= 32 && raw.length <= 256 && raw.toString("base64") === k.Value); }
   finally { raw.fill(0); }
