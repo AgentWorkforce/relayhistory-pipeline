@@ -10,7 +10,8 @@
  *   <dir>/ledger/...           batch records, revision shards, ownership stubs, re-arm markers and their completion
  *                              records, and the log-commit streams
  *
- * and `<keyRoot>/.ledger/fence-authority/.ledger-home.json` (LedgerHomeDoc), the marker that names the bucket the
+ * and the opt-in global time-partitioned `<keyRoot>/.ledger/committed-discovery/v1/` hints,
+ * plus `<keyRoot>/.ledger/fence-authority/.ledger-home.json` (LedgerHomeDoc), the marker that names the bucket the
  * ledger lives in (under the fence-authority prefix, which every ledger reader may already GET; its dot name is never
  * an org's marker). Nothing else moves. In particular the fence (`<dir>/upload-fences.json`) STAYS in the Locker
  * bucket: the hosted Worker's S3 fence mirror (INGEST_S3_FENCE_MIRROR, ledger-s3.ts s3FenceMirror) writes it there, so
@@ -32,6 +33,7 @@
  * through `assertLedgerHomeHere`.
  */
 import { isObjectStoreError, objectKey, readAll, type ObjectStore } from "../shared/vendor.ts";
+import { discoveryPrefix } from "./committed-discovery.ts";
 import { INBOX_NAMESPACE } from "./async-admission.ts";
 
 type Page = Awaited<ReturnType<ObjectStore["list"]>>;
@@ -63,7 +65,7 @@ const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 export function ledgerKeyMatcher(keyRoot: string): (key: string) => boolean {
   const user = new RegExp(`^${esc(keyRoot)}/${esc(INBOX_NAMESPACE)}/[^/]+/v1/ws=[^/]+/m=[^/]+/ledger/.`);
   const home = ledgerHomeKey(keyRoot);
-  return (key) => key === home || user.test(key);
+  return (key) => key === home || key.startsWith(`${discoveryPrefix(keyRoot)}/`) || user.test(key);
 }
 export const isLedgerKey = (keyRoot: string, key: string) => ledgerKeyMatcher(keyRoot)(key);
 
@@ -72,6 +74,9 @@ export const isLedgerKey = (keyRoot: string, key: string) => ledgerKeyMatcher(ke
  * ("main"), or both ("both").
  */
 export function ledgerListScope(keyRoot: string, prefix: string): "main" | "ledger" | "both" {
+  const discovery = discoveryPrefix(keyRoot);
+  if (prefix === discovery || prefix.startsWith(`${discovery}/`)) return "ledger";
+  if (prefix === `${keyRoot}/.ledger/committed-discovery`) return "both";
   const segs = prefix.split("/");
   // These hold the home marker next to main objects.
   if (prefix === keyRoot || prefix === `${keyRoot}/.ledger` || prefix === `${keyRoot}/.ledger/fence-authority`) return "both";
