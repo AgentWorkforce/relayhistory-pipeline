@@ -239,6 +239,8 @@ export interface BatchDoc {
   discoveryCanonical?: DiscoveryCanonical;
   /** Original batch size bounds server writer positions at commit. */
   discoveryRecordCount?: number;
+  /** Intended live, non-stale positions selected by the original claim. */
+  discoveryWriteOrdinals?: number[];
   v: 1;
   originId: string;
   batchId: string;
@@ -368,6 +370,13 @@ export function validFence(v: unknown): v is FenceDoc {
 }
 const matchingEpochs = (candidate: Record<string, number>, snapshot: Record<string, unknown>) =>
   Object.entries(candidate).every(([k, n]) => Object.hasOwn(snapshot, k) && snapshot[k] === n);
+const coversOrdinals = (available: readonly number[], required: readonly number[]) => {
+  const positions = new Set(available);
+  return required.every((i) => positions.has(i));
+};
+const validWriteOrdinals = (v: unknown, stale: unknown, total: unknown): v is number[] =>
+  validDiscoveryOrdinals(v) && v.length > 0 && validDiscoveryOrdinals(stale)
+  && typeof total === "number" && count(total) && v.every((i) => i < total && !stale.includes(i));
 const sameCanonical = (a: DiscoveryCanonical | undefined, b: DiscoveryCanonical | undefined) =>
   a !== undefined && b !== undefined && a.provider === b.provider && a.bucket === b.bucket && a.keyRoot === b.keyRoot;
 export function validBatch(v: unknown): v is BatchDoc {
@@ -378,6 +387,7 @@ export function validBatch(v: unknown): v is BatchDoc {
     && isObject(v.epochs) && Object.entries(v.epochs).every(([k, n]) => HEX32.test(k) && count(n))
     && (v.discoveryStale === undefined || validDiscoveryOrdinals(v.discoveryStale))
     && (v.discoveryRecordCount === undefined || (v.discoveryStale !== undefined && count(v.discoveryRecordCount)))
+    && (v.discoveryWriteOrdinals === undefined || validWriteOrdinals(v.discoveryWriteOrdinals, v.discoveryStale, v.discoveryRecordCount))
     && (v.discoveryCanonical === undefined || (v.discoveryStale !== undefined && validCanonical(v.discoveryCanonical)))
     && (v.discovery === undefined || (Array.isArray(v.discoveryStale) && validDiscoveryIntent(v.discovery)
       && v.discovery.candidate.originId === v.originId && v.discovery.candidate.batchId === v.batchId
@@ -387,8 +397,9 @@ export function validBatch(v: unknown): v is BatchDoc {
       && matchingEpochs(v.discovery.candidate.epochs, v.epochs)
       && (v.discoveryCanonical === undefined || sameCanonical(v.discovery.candidate.canonical, v.discoveryCanonical))
       && JSON.stringify(v.discovery.candidate.excludedRecordOrdinals) === JSON.stringify(v.discoveryStale)))
-    && (v.discoveryMembership === undefined || validDiscoveryMembership(v.discoveryMembership, v.discovery as DiscoveryIntent | undefined,
-      v.discoveryStale as number[] | undefined, v.discoveryRecordCount as number | undefined));
+    && (v.discoveryMembership === undefined || (validDiscoveryMembership(v.discoveryMembership, v.discovery as DiscoveryIntent | undefined,
+      v.discoveryStale as number[] | undefined, v.discoveryRecordCount as number | undefined)
+      && (v.discoveryWriteOrdinals === undefined || coversOrdinals(v.discoveryWriteOrdinals as number[], v.discoveryMembership.writtenRecordOrdinals))));
 }
 const entryOk = (r: unknown): r is IndexEntry => Array.isArray(r) && r.length === 6 && Number.isSafeInteger(r[0]) && (r[0] as number) >= 1 && (r[1] === null || str(r[1]))
   && (r[2] === null || (typeof r[2] === "string" && HEX64.test(r[2]))) && (r[3] === null || (typeof r[3] === "string" && HEX32.test(r[3]))) && count(r[4]) && count(r[5]);
@@ -1341,7 +1352,9 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
         for (const [s, id] of pairs) { const k = sessionKeyHash(s, id); epochs[k] = fenceEpoch(fence, input.originId, k); }
         const doc: BatchDoc = { v: 1, originId: input.originId, batchId: input.batchId, digest: input.batchDigest, receiptId: input.receiptId,
           state: fast ? "committed" : "pending", claimToken: token, fenceVersion: fence.version, fenceInstance: instanceOf(read), resets: fence.resets, epochs,
-          ...(discoveryCanonical && !fast ? { discoveryStale: recoveredStale, discoveryCanonical: { ...discoveryCanonical }, discoveryRecordCount: input.records.length } : {}) };
+          ...(discoveryCanonical && !fast ? { discoveryStale: recoveredStale, discoveryCanonical: { ...discoveryCanonical }, discoveryRecordCount: input.records.length,
+            discoveryWriteOrdinals: input.records.flatMap((r, i) => !recoveredStale.includes(i)
+              && (r.sessionId === null || !judged.deletedSet.has(pairId(r.source, r.sessionId))) ? [i] : []) } : {}) };
         // A lost create or CAS is a concurrent claim of this batch id: answer as a retry would.
         if (!(await casPut(store, batchKey, doc, stored?.version))) { await backoff(attempt); continue; }
         const base = { deleted: judged.deleted, stale: recoveredStale, resets: fence.resets };
@@ -1431,6 +1444,12 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
         const ordinals = input.discoveryRecordOrdinals;
         if (!validDiscoveryOrdinals(ordinals) || ordinals.length !== input.records.length || snapshot.discoveryRecordCount === undefined
           || ordinals.some((i) => i >= snapshot.discoveryRecordCount! || snapshot.discoveryStale!.includes(i))) throw new LedgerUnavailableError("ledger_discovery_input_refused");
+        const expected = snapshot.discoveryMembership?.writtenRecordOrdinals ?? snapshot.discoveryWriteOrdinals;
+        if (!expected) throw new LedgerUnavailableError("ledger_discovery_membership_unproven");
+        // Account for the complete original plan or current proof before removing deleted groups.
+        if (!coversOrdinals(ordinals, expected)
+          || (snapshot.discoveryWriteOrdinals && !coversOrdinals(snapshot.discoveryWriteOrdinals, ordinals)))
+          throw new LedgerUnavailableError("ledger_attempt_superseded");
         const allowed = discoveryRecordGroups(input.records);
         if (!Array.isArray(refs) || refs.length > DISCOVERY_MAX_MANIFESTS || !refs.every(validDiscoveryManifest)
           || new Set(refs.map((r) => r.key)).size !== refs.length) throw new LedgerUnavailableError("ledger_discovery_input_refused");

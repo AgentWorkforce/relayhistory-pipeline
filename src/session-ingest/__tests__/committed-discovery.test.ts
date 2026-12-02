@@ -413,6 +413,51 @@ describe("opt-in committed discovery through the real inline writer and fs CAS s
     expect((await retry()).outcome).toBe("replay");
   });
 
+  for (const priorIntent of [false, true]) for (const omitted of [0, 1]) test(
+    `partial direct retry cannot omit surviving sibling ordinal ${omitted} (priorIntent=${priorIntent})`, async () => {
+    const base = fresh(), p = await prepareDelivery(TENANT, await batch([
+      record({ record_id: "surviving-1", session_id: "survivor" }),
+      record({ record_id: "surviving-2", session_id: "survivor" }),
+      record({ record_id: "deleted-1", session_id: "deleted" }),
+    ]));
+    let fail = priorIntent, captured: CommitInput | undefined;
+    const targetKey = keys.batch(p.originId, p.batchId);
+    const store = wrap(base, async (k, b, o) => {
+      if (fail && String(k) === targetKey && JSON.parse(new TextDecoder().decode(b)).state === "committed") {
+        fail = false; throw new ObjectStoreError("transient", "fs", "final CAS interrupted");
+      }
+      return base.put(k, b, o);
+    });
+    const inner = ledgerOn(store), ledger = { ...inner, commit: async (i: CommitInput) => {
+      captured = i;
+      if (!priorIntent) throw new Error("interrupted before first intent");
+      return inner.commit(i);
+    } };
+    await expect(deliverPrepared(deps(store, ledger), TENANT, p)).rejects.toThrow();
+    const full = captured!, before = await json(base, targetKey);
+    expect(before.discoveryWriteOrdinals).toEqual([0, 1, 2]);
+    if (priorIntent) expect(before.discoveryMembership.writtenRecordOrdinals).toEqual([0, 1, 2]);
+    else expect(before.discovery).toBeUndefined();
+    const a = full.discoveryManifests!.find(r => r.key.includes("/s=survivor/"))!;
+    const manifestBefore = await json(base, a.key);
+    const hintsBefore = await all(base, discoveryPrefix(ROOT));
+    await inner.setSessionUploads({ tenant: TENANT, originId: p.originId, sessions: [["claude", "deleted"]], enabled: false });
+    await expect(inner.commit({
+      ...full, records: full.records.filter((_, i) => i !== omitted),
+      discoveryRecordOrdinals: full.discoveryRecordOrdinals!.filter(i => i !== omitted),
+    })).rejects.toMatchObject({ code: "ledger_attempt_superseded" });
+    expect(await json(base, targetKey)).toEqual(before);
+    expect(await all(base, discoveryPrefix(ROOT))).toEqual(hintsBefore);
+    expect(await json(base, a.key)).toEqual(manifestBefore);
+    expect((await inner.commit(full)).rearmed).toBe(1);
+    const final = await json(base, targetKey);
+    expect(final.state).toBe("committed");
+    expect(final.discoveryMembership.writtenRecordOrdinals).toEqual([0, 1]);
+    expect(final.discovery.candidate.manifests).toEqual([a]);
+    expect(await json(base, a.key)).toEqual(manifestBefore);
+    expect((await deliverPrepared(deps(store, inner), TENANT, p)).outcome).toBe("replay");
+  });
+
   for (const format of [16, 17]) for (const enabled of [false, true]) test(`legacy ${format}-field committed receipt replays after upgrade (enabled=${enabled})`, async () => {
     const store = fresh(), p = await fixture();
     await deliverPrepared(deps(store), TENANT, p);
@@ -424,7 +469,7 @@ describe("opt-in committed discovery through the real inline writer and fs CAS s
       await store.put(objectKey(legacy.discovery.key), new TextEncoder().encode(JSON.stringify(legacy.discovery.candidate)));
     }
     expect(Object.keys(legacy.discovery.candidate)).toHaveLength(format);
-    delete legacy.discoveryMembership; delete legacy.discoveryRecordCount;
+    delete legacy.discoveryMembership; delete legacy.discoveryRecordCount; delete legacy.discoveryWriteOrdinals;
     await store.put(objectKey(key), new TextEncoder().encode(JSON.stringify(legacy)));
     const before = await all(store, ROOT);
     const ledger = enabled ? ledgerOn(store) : s3Ledger(store, ROOT);
@@ -451,7 +496,7 @@ describe("opt-in committed discovery through the real inline writer and fs CAS s
       await base.put(objectKey(legacy.discovery.key), new TextEncoder().encode(JSON.stringify(legacy.discovery.candidate)));
     }
     expect(Object.keys(legacy.discovery.candidate)).toHaveLength(format);
-    delete legacy.discoveryMembership; delete legacy.discoveryRecordCount;
+    delete legacy.discoveryMembership; delete legacy.discoveryRecordCount; delete legacy.discoveryWriteOrdinals;
     await base.put(objectKey(key), new TextEncoder().encode(JSON.stringify(legacy)));
     const ledger = enabled ? ledgerOn(base) : s3Ledger(base, ROOT);
     await expect(deliverPrepared(deps(base, ledger), TENANT, p)).rejects.toMatchObject({

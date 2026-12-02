@@ -15,7 +15,11 @@ staged fan-out are not qualified by this unit.
 1. An opted-in claim create-only anchors an absent privacy fence with a fresh
    incarnation, then re-reads it. Its pending batch pins the trusted canonical
    provider, bucket and key root before writing, beside its original stale
-   ordinals and original record count. Both first commit and recovery refuse another store identity or
+   ordinals, original record count and intended live, non-stale write positions.
+   The first intent must account for that entire plan; later direct retries
+   must account for every position bound to the current intent before deletion
+   narrows it. Completion still requires the actual server writer references.
+   Both first commit and recovery refuse another store identity or
    an older unbound discovery claim. A retry must not confuse revisions this attempt merged with revisions already
    stale before its writer ran. The batch digest binds input record order.
 2. Before any canonical, staged or bucket object write, the server validates
@@ -45,7 +49,10 @@ staged fan-out are not qualified by this unit.
    to commit without writing either. Commit first records B's re-arm erasure
    obligation, then may CAS-narrow the intent to A and A's original epoch.
    Narrowing must remove only currently deleted groups; it cannot add groups,
-   replace references, add written ordinals or rebind generations. The changed digest invalidates
+   replace references, add written ordinals or rebind generations. A direct retry
+   must account for every position bound to the current intent before deletion
+   can narrow it; retaining a manifest cannot drop a surviving sibling record.
+   The changed digest invalidates
    the old A+B hint. A lost narrowing acknowledgement retries from A-only
    evidence, without restoring B even if B is later re-enabled.
    When every captured writer group is now deleted, commit rearms every such
@@ -139,7 +146,9 @@ separate from any authenticated fresh-session lane.
 
 Presence and ObjectVersion are locators, not authority. This unit does not
 implement a reader and does not establish the 30/60-second service targets.
-Before using a hint, a consumer must prove the actual committed batch CAS,
+Older receipts support idempotent replay. Hint consumption still requires
+complete claim-plan and written-membership accounting. Before using a hint,
+a consumer must prove the actual committed batch CAS,
 exact attempt and intent digest, current incarnation, tenant/owner/origin
 and privacy generations, and canonical identity. It must account for all
 manifest groups and siblings through apply. A current manifest can contain
