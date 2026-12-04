@@ -90,9 +90,11 @@ retirement. Authorization and deletion failures still fail the erasure.
    permission for the retired name so a dual erasure can distinguish the
    missing index from an authorization failure.
 
-If bootstrap reports `literal_trigram_analysis`, rebuild a clean v2 index
-from canonical data before cutover. Bootstrap leaves the existing analyzer
-settings in place.
+V2 bootstrap checks the analyzer settings and verifies token positions using
+fixed synthetic text. The bootstrap identity needs permission to call
+`POST /<prefix>-transcript-events-v2/_analyze`. If it reports
+`literal_trigram_analysis`, rebuild a clean v2 index from canonical data
+before cutover.
 
 The [adapter configuration](search-and-runtime-adapters.md) describes the
 other runtime settings and bounded backend errors.

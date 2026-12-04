@@ -805,10 +805,16 @@ describe("v2 transcript index", () => {
     "index.analysis.tokenizer.literal_trigrams.min_gram": "3",
     "index.analysis.tokenizer.literal_trigrams.max_gram": "3",
   };
+  const probeTokens = [
+    { token: "a ?", position: 0 },
+    { token: " ?😀", position: 1 },
+    { token: "?😀b", position: 2 },
+  ];
   it("creates a versioned wildcard and analyzed index with explicit settings", async () => {
     const { fetch, calls } = fake(({ method, url }) => {
       if (url === `${BASE}/`) return json(200, { version: { number: "2.19.1", distribution: "opensearch" } });
       if (method === "GET") return json(200, { [`${INDEX}-v2`]: { settings: v2Settings } });
+      if (url.endsWith("/_analyze")) return json(200, { tokens: probeTokens });
       return json(200, { acknowledged: true });
     });
     await createOpenSearchSearchIndex({ url: BASE, indexVersion: 2, numberOfShards: 4, fetch }).ensureSchema();
@@ -816,6 +822,8 @@ describe("v2 transcript index", () => {
     const schema = JSON.parse(calls[1]!.body!);
     expect(schema.settings.index).toEqual({ gc_deletes: "0s", number_of_shards: 4, number_of_replicas: 1, refresh_interval: "1s" });
     expect(schema.mappings.properties.content_text).toEqual({ type: "text", analyzer: "standard" });
+    expect(calls[3]).toMatchObject({ method: "POST", url: `${BASE}/${INDEX}-v2/_analyze` });
+    expect(JSON.parse(calls[3]!.body!)).toEqual({ analyzer: "literal_trigrams", text: "a ?😀b" });
   });
 
   it.each([
@@ -831,6 +839,23 @@ describe("v2 transcript index", () => {
     const { fetch, calls } = fake(({ url, method }) => {
       if (url === `${BASE}/`) return json(200, { version: { number: "2.19.1", distribution: "opensearch" } });
       if (method === "GET") return json(200, { [`${INDEX}-v2`]: { settings: { ...v2Settings, ...drift } } });
+      return json(400, { error: { type: "resource_already_exists_exception" } });
+    });
+    await rejects(createOpenSearchSearchIndex({ url: BASE, indexVersion: 2, numberOfShards: 4, fetch }).ensureSchema(),
+      "schema_mismatch", "literal_trigram_analysis");
+    expect(calls.filter(call => call.method === "PUT").map(call => call.url)).toEqual([`${BASE}/${INDEX}-v2`]);
+  });
+
+  it.each([
+    { name: "missing tokens", body: {} },
+    { name: "a whole input token", body: { tokens: [{ token: "a ?😀b", position: 0 }] } },
+    { name: "a position gap", body: { tokens: [probeTokens[0], probeTokens[1], { token: "?😀b", position: 3 }] } },
+    { name: "a changed token", body: { tokens: [probeTokens[0], { token: " ?x", position: 1 }, probeTokens[2]] } },
+  ])("refuses $name from the analyzer probe despite matching settings", async ({ body }) => {
+    const { fetch, calls } = fake(({ url, method }) => {
+      if (url === `${BASE}/`) return json(200, { version: { number: "2.19.1", distribution: "opensearch" } });
+      if (method === "GET") return json(200, { [`${INDEX}-v2`]: { settings: v2Settings } });
+      if (url.endsWith("/_analyze")) return json(200, body);
       return json(400, { error: { type: "resource_already_exists_exception" } });
     });
     await rejects(createOpenSearchSearchIndex({ url: BASE, indexVersion: 2, numberOfShards: 4, fetch }).ensureSchema(),

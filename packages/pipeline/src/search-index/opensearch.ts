@@ -734,7 +734,18 @@ export function createOpenSearchSearchIndex(config: OpenSearchSearchIndexConfig)
           throw new SearchIndexError("schema_mismatch", false, "literal_trigram_analysis");
         }
       };
-      if (v2) await verifySettings();
+      if (v2) {
+        await verifySettings();
+        // Probe the same named analyzer used by long queries. The fixed text
+        // exercises whitespace, punctuation and an astral code point.
+        const analysis = await request("POST", `${index}/_analyze`, { analyzer: LITERAL_TRIGRAMS, text: "a ?😀b" }, context);
+        const tokens = (analysis.body as { tokens?: { token?: unknown; position?: unknown }[] } | undefined)?.tokens;
+        const expected = ["a ?", " ?😀", "?😀b"];
+        if (!Array.isArray(tokens) || tokens.length !== expected.length ||
+            !expected.every((token, position) => tokens[position]?.token === token && tokens[position]?.position === position)) {
+          throw new SearchIndexError("schema_mismatch", false, "literal_trigram_analysis");
+        }
+      }
       if (existing) {
         const merged = await request("PUT", `${index}/_mapping`, mappings, context, { accept: [400] });
         if (merged.status === 400) throw new SearchIndexError("schema_missing", false, "mapping_conflict");
