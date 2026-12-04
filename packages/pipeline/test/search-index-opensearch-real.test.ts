@@ -47,7 +47,10 @@ if (!url) {
       await target?.dispose();
     });
 
-    it("rejects an existing index that restricts the literal trigram tokenizer to letters", async () => {
+    it.each([
+      { description: "a keyword tokenizer", tokenizer: { type: "keyword" } },
+      { description: "a tokenizer that keeps only letters", tokenizer: { type: "ngram", min_gram: 3, max_gram: 3, token_chars: ["letter"] } },
+    ])("rejects an existing index using $description for literal_trigrams", async ({ tokenizer }) => {
       const drifted = disposable();
       try {
         const created = await fetch(`${url!.replace(/\/+$/, "")}/${drifted.name}`, {
@@ -58,7 +61,7 @@ if (!url) {
               index: { gc_deletes: "0s", number_of_shards: 3 },
               analysis: {
                 analyzer: { literal_trigrams: { type: "custom", tokenizer: "literal_trigrams" } },
-                tokenizer: { literal_trigrams: { type: "ngram", min_gram: 3, max_gram: 3, token_chars: ["letter"] } },
+                tokenizer: { literal_trigrams: tokenizer },
               },
             },
             mappings: OPENSEARCH_V2_MAPPINGS,
@@ -117,7 +120,22 @@ if (!url) {
       expect(second.next).toBeUndefined();
     });
 
-    it("handles whitespace and wildcard metacharacters literally in a long query", async () => {
+    it("indexes literal trigrams at consecutive positions across punctuation and whitespace", async () => {
+      const response = await fetch(`${url!.replace(/\/+$/, "")}/${target.name}/_analyze`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ field: "content_trigrams", text: "a ?😀b" }),
+      });
+      expect(response.ok).toBe(true);
+      const { tokens } = await response.json() as { tokens: { token: string; position: number }[] };
+      expect(tokens.map(({ token, position }) => ({ token, position }))).toEqual([
+        { token: "a ?", position: 0 },
+        { token: " ?😀", position: 1 },
+        { token: "?😀b", position: 2 },
+      ]);
+    });
+
+    it("matches a long interior substring with literal whitespace and wildcard metacharacters", async () => {
       const tenant = { orgId: "org-indexed-punctuation", workspaceId: "ws-a" };
       const q = "a ?*\\\n\tZ".repeat(45);
       await a.upsert([
