@@ -42,7 +42,7 @@ class BoundedPool {
         // Tenant-bound fixtures: the settings check holds, deletes saw and
         // removed one row, and no scope row is left after an erase.
         const rows = text.includes("pg_try_advisory_xact_lock") ? [{ ok: true }]
-          : text.startsWith("WITH input AS") ? [{ n: 1 }]
+          : text.includes('INSERT INTO "search_index"."transcript_events"') ? [{ n: 1 }]
           : text.startsWith("WITH present AS") ? [{ bound: true, present: 1, deleted: 1 }]
           : text.startsWith("SELECT (current_setting(") && text.includes("AS bound, count(*)") ? [{ bound: true, n: 0 }]
           : text.startsWith("SELECT (current_setting(") ? [{ bound: true }]
