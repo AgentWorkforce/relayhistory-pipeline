@@ -843,7 +843,7 @@ export function createReadApi(deps: ReadApiDeps) {
       log({ route: c.req.routePath, reason: timeout ? "clickhouse_timeout" : "clickhouse_error", error_code: error.code ?? String(error.status), status: 503, correlation_id: correlationId });
       return c.json({ error: { code: timeout ? "search_timeout" : "backend_unavailable", message: timeout ? "search took too long" : "read backend unavailable" }, correlationId }, 503);
     }
-    const detail = error instanceof SearchIndexError && (error.detail === "timeout" || error.detail === "partial_page_cap" || error.detail === "partial_page_order")
+    const detail = error instanceof SearchIndexError && (error.detail === "timeout" || error.detail === "partial_page_cap" || error.detail === "partial_page_order" || error.detail === "folded_content_backfill_required")
       ? error.detail
       : undefined;
     log({ route: c.req.routePath, reason: "unavailable", error_code: (error as { name?: string })?.name ?? "error", ...(detail ? { error_detail: detail } : {}), status: 503, correlation_id: correlationId });

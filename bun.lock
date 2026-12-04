@@ -67,7 +67,7 @@
     },
     "packages/pipeline": {
       "name": "@96bulls/pipeline",
-      "version": "0.0.0",
+      "version": "0.1.0",
       "dependencies": {
         "@relayhistory/object-store": "workspace:*",
       },

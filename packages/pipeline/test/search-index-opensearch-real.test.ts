@@ -65,7 +65,7 @@ if (!url) {
       expect((await a.query({ ...query, q: undefined })).hits).toEqual([]);
     });
 
-    it("walks past candidate-only pages for a long exact query", async () => {
+    it("matches long literals exactly against a tenant with repetitive near matches", async () => {
       const tenant = { orgId: "org-verify", workspaceId: "ws-a" };
       const q = "x".repeat(500);
       const decoys = Array.from({ length: 33 }, (_, i) =>
@@ -74,6 +74,31 @@ if (!url) {
       const page = await a.query({ tenant, q, order: "asc", limit: 1 });
       expect(page.hits.map(hit => hit.eventId)).toEqual(["verified"]);
       expect(page.next).toBeUndefined();
+    });
+
+    it("keeps unchanged ranked hits in order when another workspace refreshes", async () => {
+      const tenant = { orgId: "org-ranked-refresh", workspaceId: "ws-a" };
+      const content = "unicorn calibration";
+      await a.upsert(["first", "second"].map(eventId => syntheticDoc({ ...tenant, eventId, content, tsMs: 20 })));
+      const query = { tenant, q: content, mode: "relevance" as const, order: "asc" as const, limit: 1 };
+      const first = await a.query(query);
+      expect(first.hits.map(hit => hit.eventId)).toEqual(["first"]);
+      await a.upsert(Array.from({ length: 120 }, (_, i) =>
+        syntheticDoc({ ...tenant, workspaceId: "ws-other", eventId: `churn-${i}`, content })));
+      const second = await a.query({ ...query, cursor: first.next });
+      expect(second.hits.map(hit => hit.eventId)).toEqual(["second"]);
+      expect(second.hits[0]?.score).toBe(first.hits[0]?.score);
+      expect(second.next).toBeUndefined();
+    });
+
+    it("handles whitespace and wildcard metacharacters literally in a long query", async () => {
+      const tenant = { orgId: "org-indexed-punctuation", workspaceId: "ws-a" };
+      const q = "a ?*\\\n\tZ".repeat(45);
+      await a.upsert([
+        syntheticDoc({ ...tenant, eventId: "match", content: `before ${q.toLowerCase()} after` }),
+        syntheticDoc({ ...tenant, eventId: "near", content: q.replace("\n", " ") }),
+      ]);
+      expect((await a.query({ tenant, q, order: "asc", limit: 10 })).hits.map(hit => hit.eventId)).toEqual(["match"]);
     });
 
     it("re-writes a deleted key at a lower version, as postgres does once a row is gone", async () => {

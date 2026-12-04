@@ -14,13 +14,14 @@ BEGIN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='transcript relevance: a later migration is applied';
   END IF;
   IF NOT EXISTS (SELECT 1 FROM sessions.__96bulls_migrations WHERE
-                 name = 'upstream:20261204201052_transcript_search_relevance.sql' AND sha256 = '30f368f373e8f3e49fbcac8660746e60913375bbaf9ae6171fbc071c5be8b372') THEN
+                 name = 'upstream:20261204201052_transcript_search_relevance.sql' AND sha256 = '84186412c590269b866a6f6426ad138df948027b7c7c3ff24942feadbac0bb61') THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='transcript relevance: own applied checksum required';
   END IF;
 END $rollback_guard$;
 
 DROP INDEX IF EXISTS search_index.transcript_events_search_vector_gin;
 DROP INDEX IF EXISTS search_index.transcript_events_search_folded_trgm;
+DROP INDEX IF EXISTS search_index.transcript_events_search_fold_pending;
 DO $drop_trigger$
 BEGIN
   IF to_regclass('search_index.transcript_events') IS NOT NULL THEN
@@ -31,5 +32,5 @@ ALTER TABLE IF EXISTS search_index.transcript_events
   DROP COLUMN IF EXISTS content_search_folded, DROP COLUMN IF EXISTS content_search_vector;
 DROP FUNCTION IF EXISTS search_index.invalidate_transcript_search_folded_v1();
 DROP FUNCTION IF EXISTS search_index.transcript_search_vector_v1(text,text,text,text[],text[]);
-DELETE FROM sessions.__96bulls_migrations WHERE name = 'upstream:20261204201052_transcript_search_relevance.sql' AND sha256 = '30f368f373e8f3e49fbcac8660746e60913375bbaf9ae6171fbc071c5be8b372';
+DELETE FROM sessions.__96bulls_migrations WHERE name = 'upstream:20261204201052_transcript_search_relevance.sql' AND sha256 = '84186412c590269b866a6f6426ad138df948027b7c7c3ff24942feadbac0bb61';
 COMMIT;

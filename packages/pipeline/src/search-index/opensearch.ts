@@ -38,7 +38,6 @@ import {
   assertScope,
   assertTenant,
   positionOf,
-  matchesQuery,
   searchCursorOf,
   validSearchScore,
   truncateContent,
@@ -186,13 +185,20 @@ export const OPENSEARCH_MAPPINGS = Object.freeze({
 
 const analyzed = { type: "text", analyzer: "standard" } as const;
 const wildcard = { type: "wildcard" } as const;
+const literalTrigrams = { type: "text", analyzer: "literal_trigrams", norms: false } as const;
+const v2Analysis = {
+  analyzer: { literal_trigrams: { type: "custom", tokenizer: "literal_trigrams" } },
+  tokenizer: { literal_trigrams: { type: "ngram", min_gram: 3, max_gram: 3 } },
+};
 
 export const OPENSEARCH_V2_MAPPINGS = Object.freeze({
   dynamic: "strict",
-  _source: { excludes: ["content_text"] },
+  _source: { excludes: ["content_text", "content_trigrams", "title_trigrams"] },
   properties: {
     ...OPENSEARCH_MAPPINGS.properties,
     content_text: analyzed,
+    content_trigrams: literalTrigrams,
+    title_trigrams: literalTrigrams,
     task_title: analyzed,
     tool_name: analyzed,
     files_touched: analyzed,
@@ -202,33 +208,38 @@ export const OPENSEARCH_V2_MAPPINGS = Object.freeze({
   },
 });
 
-const RELEVANCE_FIELDS = ["content_text", "task_title^2", "tool_name", "files_touched", "tags"];
+const RELEVANCE_FIELDS = ["content_text", "task_title", "tool_name", "files_touched", "tags"];
 
 function relevanceQuery(q: string) {
+  const words = (fields: readonly string[]) => ({
+    simple_query_string: { query: q, fields, default_operator: "and", flags: "PHRASE|WHITESPACE" },
+  });
+  const score = (filter: object, boost: number) => ({ constant_score: { filter, boost } });
   return {
     bool: {
-      must: [{ simple_query_string: { query: q, fields: RELEVANCE_FIELDS, default_operator: "and", flags: "PHRASE|WHITESPACE" } }],
-      should: [{ multi_match: { query: q, type: "phrase", fields: RELEVANCE_FIELDS, boost: 2 } }],
+      must: [score(words(RELEVANCE_FIELDS), 1)],
+      // Fixed boosts keep every unchanged event at the same score when other
+      // documents refresh. Queries always see current deletes and exclusions.
+      should: [
+        score(words(["task_title"]), 2),
+        score(words(["content_text"]), 1),
+        score({ match_phrase: { task_title: q } }, 8),
+        score({ match_phrase: { content_text: q } }, 4),
+      ],
     },
   };
 }
 
-/** Long patterns can exceed Lucene's automaton work limit. Prune on necessary
- * literals within the same field, then verify the full substring in JS. Each
- * anchor is <=64 UTF-8 bytes, including supplementary-plane code points. */
-function v2ExactFilter(folded: string, verify: boolean) {
-  const cps = [...folded];
-  const anchors = verify ? [...new Set([0, Math.floor((cps.length - 16) / 2), cps.length - 16]
-    .map(start => cps.slice(Math.max(0, start), Math.max(0, start) + 16).join("")))] : [folded];
-  return {
-    bool: {
-      should: ["content_prefix_folded", "task_title_folded"].map(field => {
-        const filters = anchors.map(anchor => ({ wildcard: { [field]: { value: wildcardLiteral(anchor) } } }));
-        return filters.length === 1 ? filters[0]! : { bool: { filter: filters } };
-      }),
-      minimum_should_match: 1,
-    },
-  };
+/** The wildcard automaton has a work limit. For long literals, the ordered
+ * sequence of overlapping, adjacent trigrams is itself the exact substring.
+ * The tokenizer indexes punctuation and whitespace alongside letters. */
+function v2ExactFilter(folded: string) {
+  const long = new TextEncoder().encode(folded).length > WILDCARD_MAX_LITERAL_BYTES;
+  const should = long
+    ? [{ match_phrase: { content_trigrams: folded } }, { match_phrase: { title_trigrams: folded } }]
+    : [{ wildcard: { content_prefix_folded: { value: wildcardLiteral(folded) } } },
+       { wildcard: { task_title_folded: { value: wildcardLiteral(folded) } } }];
+  return { bool: { should, minimum_should_match: 1 } };
 }
 
 /** Index settings. gc_deletes 0: a deleted key can be re-written at any version, as a deleted postgres row can. */
@@ -376,7 +387,7 @@ function toSource(d: SearchEventDocument, v2: boolean) {
     delivery_record_id: d.deliveryRecordId,
     content: d.content,
     content_bytes: new TextEncoder().encode(d.content).length,
-    ...(v2 ? { content_text: content } : {}),
+    ...(v2 ? { content_text: content, content_trigrams: folded, title_trigrams: title } : {}),
     content_prefix_folded: v2 ? folded : foldedWindows(folded),
     task_title_folded: v2 ? title : foldedWindows(title),
     fingerprint: d.fingerprint,
@@ -476,7 +487,7 @@ export function createOpenSearchSearchIndex(config: OpenSearchSearchIndexConfig)
   }
   const mappings = v2 ? OPENSEARCH_V2_MAPPINGS : OPENSEARCH_MAPPINGS;
   const settings = v2
-    ? { index: { ...OPENSEARCH_SETTINGS.index, number_of_shards: numberOfShards, number_of_replicas: 1, refresh_interval: "1s" } }
+    ? { index: { ...OPENSEARCH_SETTINGS.index, number_of_shards: numberOfShards, number_of_replicas: 1, refresh_interval: "1s" }, analysis: v2Analysis }
     : OPENSEARCH_SETTINGS;
   const timeoutMs = config.requestTimeoutMs ?? DEFAULT_OPENSEARCH_TIMEOUT_MS;
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_OPENSEARCH_TIMEOUT_MS) throw new SearchIndexError("invalid_argument", false, "timeout");
@@ -601,8 +612,8 @@ export function createOpenSearchSearchIndex(config: OpenSearchSearchIndexConfig)
     throw new SearchIndexError("unavailable", false, "bad_response");
   }
 
-  async function searchHits(body: Record<string, unknown>, context?: SearchCallContext, preference?: string) {
-    const reply = await request("POST", `${index}/_search${preference ? `?search_type=dfs_query_then_fetch&preference=${preference}` : ""}`, body, context);
+  async function searchHits(body: Record<string, unknown>, context?: SearchCallContext) {
+    const reply = await request("POST", `${index}/_search`, body, context);
     const result = reply.body as { timed_out?: unknown; _shards?: { failed?: unknown }; hits?: { hits?: { _source?: Source; sort?: unknown[] }[] } } | undefined;
     const hits = result?.hits?.hits;
     if (!Array.isArray(hits)) invalidReply();
@@ -919,47 +930,31 @@ export function createOpenSearchSearchIndex(config: OpenSearchSearchIndexConfig)
       const ranked = query.mode === "relevance";
       if (ranked && !v2) throw new SearchIndexError("unsupported", false, "relevance_mode");
       const folded = ranked ? undefined : query.q?.toLowerCase();
-      const verify = v2 && folded !== undefined && new TextEncoder().encode(folded).length > WILDCARD_MAX_LITERAL_BYTES;
-      if (folded !== undefined) filter.push(v2 ? v2ExactFilter(folded, verify) : qFilter(folded));
+      if (folded !== undefined) filter.push(v2 ? v2ExactFilter(folded) : qFilter(folded));
       const excluded = query.excludeSessionIds?.length ? [...query.excludeSessionIds] : undefined;
       const cursor = query.cursor;
-      let after: unknown[] | undefined = cursor
+      const after = cursor
         ? [...(ranked ? [cursor.score] : []), cursor.tsMs, cursor.sessionId, cursor.source, cursor.machineId, cursor.kind, cursor.eventId]
         : undefined;
-      // Prefer the same shard copies for ranked pages so replica segment
-      // statistics do not change scores simply because a page hit a replica.
-      const preference = ranked ? await sha256Hex(JSON.stringify([query.tenant.orgId, query.tenant.workspaceId])) : undefined;
-      const hits: SearchHit[] = [];
-      const size = verify ? Math.max(query.limit + 1, 32) : query.limit + 1;
-      while (hits.length <= query.limit) {
-        const batch = await searchHits({
-          size,
-          track_total_hits: false,
-          _source: HIT_FIELDS,
-          query: { bool: {
-            filter,
-            ...(excluded ? { must_not: [{ terms: { session_id: excluded } }] } : {}),
-            ...(ranked ? { must: [relevanceQuery(query.q!)] } : {}),
-          } },
-          sort: [...(ranked ? [{ _score: "desc" }] : []), ...sortClause(query.order)],
-          ...(after ? { search_after: after } : {}),
-        }, context, preference);
-        for (const { source, sort } of batch) {
-          if (verify && !matchesQuery({ content: source.content, taskTitle: source.task_title }, query.q!)) continue;
-          const hit = toHit(source, query.maxContentChars);
-          if (ranked) {
-            const score = sort?.[0];
-            if (!validSearchScore(score)) invalidReply();
-            hits.push({ ...hit, score });
-          } else hits.push(hit);
-          if (hits.length > query.limit) break;
-        }
-        if (!verify || batch.length < size || hits.length > query.limit) break;
-        const tail = batch[batch.length - 1]!.source;
-        const next = [tail.ts_ms, tail.session_id, tail.source, tail.machine_id, tail.kind, tail.event_id];
-        if (JSON.stringify(next) === JSON.stringify(after)) invalidReply();
-        after = next;
-      }
+      const batch = await searchHits({
+        size: query.limit + 1,
+        track_total_hits: false,
+        _source: HIT_FIELDS,
+        query: { bool: {
+          filter,
+          ...(excluded ? { must_not: [{ terms: { session_id: excluded } }] } : {}),
+          ...(ranked ? { must: [relevanceQuery(query.q!)] } : {}),
+        } },
+        sort: [...(ranked ? [{ _score: "desc" }] : []), ...sortClause(query.order)],
+        ...(after ? { search_after: after } : {}),
+      }, context);
+      const hits = batch.map(({ source, sort }): SearchHit => {
+        const hit = toHit(source, query.maxContentChars);
+        if (!ranked) return hit;
+        const score = sort?.[0];
+        if (!validSearchScore(score)) invalidReply();
+        return { ...hit, score };
+      });
       if (hits.length <= query.limit) return { hits };
       hits.pop();
       return { hits, next: searchCursorOf(hits[hits.length - 1]!) };

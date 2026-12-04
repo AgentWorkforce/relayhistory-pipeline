@@ -818,7 +818,7 @@ describe("v2 transcript index", () => {
     },
   );
 
-  it("uses wildcard fields in every v2 exact query and never falls back to a script", async () => {
+  it("uses indexed wildcard fields and positional trigrams in a single v2 query", async () => {
     const { fetch, calls } = fake(() => json(200, { hits: { hits: [] } }));
     const a = createOpenSearchSearchIndex({ url: BASE, indexVersion: 2, fetch });
     for (const q of ["literal*?\\", "İ".repeat(500)]) {
@@ -829,13 +829,16 @@ describe("v2 transcript index", () => {
     expect(short.filter.slice(0, 2)).toEqual([{ term: { org_id: "org-a" } }, { term: { workspace_id: "ws-a" } }]);
     expect(short.must_not).toEqual([{ terms: { session_id: ["partial"] } }]);
     expect(short.filter[2].bool.should[0].wildcard.content_prefix_folded.value).toBe(wildcardLiteral("literal*?\\"));
+    expect(calls).toHaveLength(2);
     for (const call of calls) {
       expect(call.url).toContain(`/${INDEX}-v2/_search`);
       expect(call.body).not.toContain('"script"');
-      const fieldNames = [...call.body!.matchAll(/"wildcard":\{"([^"]+)"/g)].map(match => match[1]!);
-      expect(fieldNames.length).toBeGreaterThanOrEqual(2);
-      for (const field of fieldNames) expect(fields[field as keyof typeof fields].type).toBe("wildcard");
     }
+    const wildcardFields = [...calls[0]!.body!.matchAll(/"wildcard":\{"([^"]+)"/g)].map(match => match[1]!);
+    expect(wildcardFields).toHaveLength(2);
+    for (const field of wildcardFields) expect(fields[field as keyof typeof fields].type).toBe("wildcard");
+    const long = JSON.parse(calls[1]!.body!).query.bool.filter[2].bool.should;
+    expect(long).toEqual([{ match_phrase: { content_trigrams: "i̇".repeat(500) } }, { match_phrase: { title_trigrams: "i̇".repeat(500) } }]);
   });
 
   it("erases both physical copies, accepts a missing secondary, and targets v2 for exact deletes", async () => {

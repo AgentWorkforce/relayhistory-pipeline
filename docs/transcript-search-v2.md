@@ -16,15 +16,16 @@ event and the full task title. The event content returned by the API has its own
 `maxContent` and page byte limits.
 
 Native wildcard fields use n-gram candidates and verify the substring.
-Frequent one- and two-character strings can still match many documents. Long
-folded literals use bounded wildcard anchors and a JavaScript verification step
-to preserve exact matching when a full pattern would exceed Lucene's automaton
-budget. Both paths use the same tenant and session filters.
+Frequent one- and two-character strings can still match many documents. Long folded literals use an exact phrase over overlapping positional trigrams
+when a wildcard pattern would exceed Lucene's automaton budget. The trigram
+fields include punctuation and whitespace and store only index postings.
+Both paths run one query with the same tenant and session filters.
 
 Add `mode=relevance` to request ranked results from OpenSearch v2 or PostgreSQL.
 For example, `q=deployment+timeout&mode=relevance` searches words.
 Percent-encode double quotes around a phrase to require adjacency. OpenSearch
-uses BM25 with a phrase boost across the indexed fields. PostgreSQL uses
+uses fixed boosts for word and phrase matches in content and title. Changes
+to other events do not move an unchanged hit across a cursor. PostgreSQL uses
 `websearch_to_tsquery` with the `simple` dictionary and `ts_rank_cd` over a
 weighted vector. Tokenization and scores are specific to each engine. PostgreSQL
 also accepts its native web search operators.
@@ -33,8 +34,8 @@ Results sort by descending score, then the full event key in the requested
 chronological direction. Workspace search uses the descending tie-break.
 Continue with the returned opaque cursor and the same query, filters, backend and
 coverage floor. Ranked cursors support the same response byte limit and liveness
-checks as exact cursors. Restart pagination after an index cutover. Rankings
-reflect the current corpus. On a deployment with a nonzero
+checks as exact cursors. Restart pagination after an index cutover. Edits to
+the event being ranked can change its match or position. With a nonzero
 `READ_API_COMPLETE_SINCE`, a workspace relevance request must supply `since`
 at or after that floor. The read API cannot merge relevance scores across
 backends. ClickHouse and OpenSearch v1 reject relevance with `param_mode`.
@@ -105,11 +106,21 @@ Grant the custom writer role `EXECUTE` on that schema's
 evaluate the generated column on writes. The standard migration and consumer
 bootstrap grant this to `search_consumer_runtime`.
 
-Existing rows already contain the original text. Exact search verifies long
-rows that predate the extended fold using that text. Updated rows store the
-new fold. A write from a previous binary that changes content invalidates any
-stale extended fold, and the stored vector is recomputed. The legacy prefix is
-maintained for rollback. The PostgreSQL query keeps forced row-level security.
+Existing rows already contain the original text. Keep the old reader serving
+while upgrading the writer, then run `session-pipeline-consumer-bootstrap` once
+for each workspace with existing events. Set `SEARCH_INDEX_BACKEND=postgres`,
+`SEARCH_INDEX_POSTGRES_BACKFILL_FOLD_ORG_ID` and
+`SEARCH_INDEX_POSTGRES_BACKFILL_FOLD_WORKSPACE_ID`. The job applies the same fold
+as the writer to 32 existing rows per transaction with tenant settings bound.
+It can be retried. The new reader returns a 503 on exact search if it finds an eligible pending
+row. Its log records `folded_content_backfill_required`. The indexed readiness
+check and search share a PostgreSQL snapshot. Cut over after the backfill has
+finished for the served workspaces.
+
+The new writer stores the full search fold. When an old writer changes
+searchable content, a trigger invalidates any stale extended fold. The
+generated vector is recomputed on writes and the legacy prefix is maintained
+for rollback. The PostgreSQL query keeps forced row-level security.
 Depending on the role and query plan, a query can scan its tenant's rows.
 
 To roll back, restore the previous reader and writer binaries before applying

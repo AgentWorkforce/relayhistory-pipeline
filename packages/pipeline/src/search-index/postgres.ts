@@ -48,7 +48,6 @@ import {
   assertScope,
   assertTenant,
   positionOf,
-  matchesQuery,
   searchCursorOf,
   truncateContent,
   validSearchScore,
@@ -238,7 +237,12 @@ function checkSignal(context?: SearchCallContext): void {
   if (context?.signal?.aborted) throw new SearchIndexError("aborted");
 }
 
-export function createPostgresSearchIndex(config: PostgresSearchIndexConfig): SearchIndexAdapter {
+export interface PostgresSearchIndexAdapter extends SearchIndexAdapter {
+  /** Upgrade one transaction of existing rows without recreating erased events. */
+  backfillFoldedContent(tenant: SearchTenant, context?: SearchCallContext): Promise<number>;
+}
+
+export function createPostgresSearchIndex(config: PostgresSearchIndexConfig): PostgresSearchIndexAdapter {
   const schema = config.schema ?? "search_index";
   const tableName = config.table ?? "transcript_events";
   if (!IDENT.test(schema) || !IDENT.test(tableName)) throw new SearchIndexError("invalid_argument");
@@ -345,9 +349,11 @@ export function createPostgresSearchIndex(config: PostgresSearchIndexConfig): Se
            BEFORE UPDATE OF content ON ${table} FOR EACH ROW
            WHEN (OLD.content_search_folded IS NOT NULL AND
                  OLD.content_search_folded IS NOT DISTINCT FROM NEW.content_search_folded AND
-                 OLD.content IS DISTINCT FROM NEW.content)
+                 left(OLD.content, ${SEARCH_CONTENT_CHARS}) IS DISTINCT FROM left(NEW.content, ${SEARCH_CONTENT_CHARS}) AND
+                 current_setting('bulls96_write.search_folded', true) IS DISTINCT FROM 'on')
            EXECUTE FUNCTION ${invalidateFunction}()`,
         `CREATE INDEX IF NOT EXISTS "${tableName}_search_folded_trgm" ON ${table} USING gin ((${folded}) ${ops})`,
+        `CREATE INDEX IF NOT EXISTS "${tableName}_search_fold_pending" ON ${table} (org_id, workspace_id, ${KEY}) WHERE ${legacy}`,
         `CREATE INDEX IF NOT EXISTS "${tableName}_search_vector_gin" ON ${table} USING gin (${vector})`,
         `CREATE INDEX IF NOT EXISTS "${tableName}_session_idx" ON ${table} (org_id, workspace_id, session_id, ${KEY})`,
         `CREATE INDEX IF NOT EXISTS "${tableName}_scope_idx" ON ${table} (org_id, workspace_id, source, session_id)`,
@@ -413,8 +419,10 @@ export function createPostgresSearchIndex(config: PostgresSearchIndexConfig): Se
       let written = 0;
       for (const { tenant, records } of byTenant.values()) {
         const rows = await run<{ n: string | number }>(
-          `WITH input AS (
-             SELECT * FROM jsonb_to_recordset($1::jsonb) AS x(
+          `WITH producer AS MATERIALIZED (
+             SELECT set_config('bulls96_write.search_folded', 'on', true)
+           ), input AS (
+             SELECT x.* FROM producer CROSS JOIN jsonb_to_recordset($1::jsonb) AS x(
                org_id text, workspace_id text, ts_ms bigint, session_id text, source text, machine_id text,
                kind text, event_id text, type text, user_id text, actor_name text, actor_role text,
                subagent_id text, project_id text, task_title text, task_ref text, task_ref_id text,
@@ -565,6 +573,31 @@ export function createPostgresSearchIndex(config: PostgresSearchIndexConfig): Se
       return rows.length > options.limit ? { rows: page, next: positionOf(page[page.length - 1]!) } : { rows: page };
     },
 
+    async backfillFoldedContent(tenant, context) {
+      assertTenant(tenant);
+      return asTenant(tenant, context, async (client) => {
+        // Select and update in the same transaction, holding the row lock.
+        // A concurrent delete either wins first or removes the updated row.
+        const { rows } = await client.query<Pick<Row, "ts_ms" | "session_id" | "source" | "machine_id" | "kind" | "event_id" | "content">>(
+          `SELECT ${KEY}, left(content, ${SEARCH_CONTENT_CHARS}) AS content FROM ${table}
+            WHERE org_id = $1 AND workspace_id = $2 AND ${legacy}
+            ORDER BY ${KEY} LIMIT 32 FOR UPDATE`, [tenant.orgId, tenant.workspaceId],
+        );
+        if (rows.length === 0) return 0;
+        const foldedRows = rows.map(row => ({ ...row, content: row.content.toLowerCase() }));
+        await client.query(
+          `UPDATE ${table} t SET content_search_folded = x.content
+             FROM jsonb_to_recordset($3::jsonb) AS x(ts_ms bigint, session_id text, source text,
+               machine_id text, kind text, event_id text, content text)
+            WHERE t.org_id = $1 AND t.workspace_id = $2
+              AND (t.ts_ms, t.session_id, t.source, t.machine_id, t.kind, t.event_id)
+                = (x.ts_ms, x.session_id, x.source, x.machine_id, x.kind, x.event_id)`,
+          [tenant.orgId, tenant.workspaceId, JSON.stringify(foldedRows)],
+        );
+        return rows.length;
+      });
+    },
+
     async query(query: SearchQuery, context): Promise<SearchPage> {
       assertQuery(query);
       const params: unknown[] = [query.tenant.orgId, query.tenant.workspaceId];
@@ -584,61 +617,54 @@ export function createPostgresSearchIndex(config: PostgresSearchIndexConfig): Se
       if (query.actorName !== undefined) where.push(`actor_name = ${bind(query.actorName)}`);
       if (query.sinceMs !== undefined) where.push(`ts_ms >= ${bind(query.sinceMs)}`);
       if (query.untilMs !== undefined) where.push(`ts_ms <= ${bind(query.untilMs)}`);
+      const eligible = where.join(" AND ");
       const ranked = query.mode === "relevance";
-      const legacyCheck = !ranked && query.q !== undefined;
+      const exact = !ranked && query.q !== undefined;
       let score = "NULL::real";
       if (ranked) {
         const terms = `websearch_to_tsquery('pg_catalog.simple', ${bind(query.q)})`;
         where.push(`${vector} @@ ${terms}`);
         score = `ts_rank_cd(${vector}, ${terms})`;
-      } else if (legacyCheck) {
+      } else if (exact) {
         const needle = bind(likeLiteral(query.q!.toLowerCase()));
-        // Legacy rows with long content need a JS recheck, including a match
-        // across the old cut and contextual Unicode lowercase at that cut.
-        where.push(`(${folded} LIKE ${needle} ESCAPE '\\' OR task_title_folded LIKE ${needle} ESCAPE '\\' OR (${legacy}))`);
+        where.push(`(${folded} LIKE ${needle} ESCAPE '\\' OR task_title_folded LIKE ${needle} ESCAPE '\\')`);
       }
       const dir = query.order === "asc" ? "ASC" : "DESC";
       const order = KEY.split(", ").map((c) => `${c} ${dir}`).join(", ");
       const content =
         query.maxContentChars === undefined ? "content" : `left(content, ${bind(query.maxContentChars)}::integer)`;
-      const legacyContent = legacyCheck ? `CASE WHEN ${legacy} THEN left(content, ${SEARCH_CONTENT_CHARS}) END` : "NULL::text";
-      const size = legacyCheck ? Math.max(query.limit + 1, 32) : query.limit + 1;
-      const limit = bind(size);
-      const hits: SearchHit[] = [];
-      let after = query.cursor;
-      while (hits.length <= query.limit) {
-        const baseCount = params.length;
-        let keyset = "";
-        if (after) {
-          const tuple = [after.tsMs, after.sessionId, after.source, after.machineId, after.kind, after.eventId].map(bind).join(", ");
-          const timeKey = `(${KEY}) ${query.order === "asc" ? ">" : "<"} (${tuple})`;
-          if (ranked) {
-            const previousScore = `${bind(after.score)}::real`;
-            keyset = `WHERE score < ${previousScore} OR (score = ${previousScore} AND ${timeKey})`;
-          } else keyset = `WHERE ${timeKey}`;
-        }
-        const rows = await run<Row & { score: number | null; legacy_content: string | null }>(
-          `SELECT * FROM (
-             SELECT ${COLUMNS.join(", ")}, ${content} AS content, ${score} AS score, ${legacyContent} AS legacy_content
-               FROM ${table} WHERE ${where.join(" AND ")}
-           ) matched ${keyset} ORDER BY ${ranked ? "score DESC, " : ""}${order} LIMIT ${limit}`,
-          [...params],
-          context,
-          query.tenant,
-        );
-        params.length = baseCount;
-        for (const row of rows) {
-          if (row.legacy_content !== null && !matchesQuery({ content: row.legacy_content, taskTitle: row.task_title }, query.q!)) continue;
-          const hit = toHit(row);
-          if (ranked) {
-            if (!validSearchScore(row.score)) throw new SearchIndexError("unavailable", false, "bad_score");
-            hits.push({ ...hit, score: row.score });
-          } else hits.push(hit);
-          if (hits.length > query.limit) break;
-        }
-        if (!legacyCheck || rows.length < size || hits.length > query.limit) break;
-        after = positionOf(toHit(rows[rows.length - 1]!));
+      const limit = bind(query.limit + 1);
+      let keyset = "";
+      if (query.cursor) {
+        const after = query.cursor;
+        const tuple = [after.tsMs, after.sessionId, after.source, after.machineId, after.kind, after.eventId].map(bind).join(", ");
+        const timeKey = `(${KEY}) ${query.order === "asc" ? ">" : "<"} (${tuple})`;
+        if (ranked) {
+          const previousScore = `${bind(after.score)}::real`;
+          keyset = `WHERE score < ${previousScore} OR (score = ${previousScore} AND ${timeKey})`;
+        } else keyset = `WHERE ${timeKey}`;
       }
+      const ordered = `${ranked ? "score DESC, " : ""}${order}`;
+      const select = `SELECT * FROM (
+         SELECT ${COLUMNS.join(", ")}, ${content} AS content, ${score} AS score
+           FROM ${table} WHERE ${where.join(" AND ")}
+       ) matched ${keyset}`;
+      // Check the indexed backfill marker in the same snapshot as the page.
+      // A synthetic null row distinguishes an empty page from an unready tenant.
+      const sql = exact ? `WITH pending AS MATERIALIZED (
+        SELECT EXISTS(SELECT 1 FROM ${table} WHERE ${eligible} AND ${legacy}) AS needs_backfill
+      )
+      SELECT page.*, pending.needs_backfill FROM pending LEFT JOIN LATERAL (
+        ${select}${keyset ? " AND " : " WHERE "}NOT pending.needs_backfill ORDER BY ${ordered} LIMIT ${limit}
+      ) page ON true ORDER BY ${ordered}` : `${select} ORDER BY ${ordered} LIMIT ${limit}`;
+      const rows = await run<Row & { score: number | null; needs_backfill?: boolean }>(sql, params, context, query.tenant);
+      if (rows[0]?.needs_backfill === true) throw new SearchIndexError("unavailable", true, "folded_content_backfill_required");
+      const hits = rows.filter(row => row.org_id !== null).map((row): SearchHit => {
+        const hit = toHit(row);
+        if (!ranked) return hit;
+        if (!validSearchScore(row.score)) throw new SearchIndexError("unavailable", false, "bad_score");
+        return { ...hit, score: row.score };
+      });
       if (hits.length <= query.limit) return { hits };
       hits.pop();
       return { hits, next: searchCursorOf(hits[hits.length - 1]!) };
