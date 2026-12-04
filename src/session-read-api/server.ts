@@ -28,7 +28,7 @@ import { Hono } from "hono";
 import { errorFields, log } from "../shared/log.ts";
 import { initScrubEngine } from "@rhc/lib/scrub-engine/index.ts";
 import { createPostgresSearchComposition, type SearchComposition } from "../shared/search-composition.ts";
-import { createOpenSearchSearchComposition } from "../shared/opensearch-composition.ts";
+import { createOpenSearchSearchComposition, openSearchProjectionId } from "../shared/opensearch-composition.ts";
 import { ADVISORY_ACK_PATH } from "./app.ts";
 import { exactTrueFlag, parseCompleteSince, READ_API_COORDINATION_ADVISORIES_ENABLED } from "./config.ts";
 import { readApiAuthMode, readApiCorsOrigins, readAppFromSecret, serviceSearchBackend } from "./lambda.ts";
@@ -53,7 +53,7 @@ export function selfhostSearchComposition(env: NodeJS.ProcessEnv): SearchComposi
   const backendId = env[SEARCH_BACKEND_ID_VAR]?.trim();
   if (!backendId) throw new Error(`96bulls: SEARCH_INDEX_BACKEND=${backend} needs ${SEARCH_BACKEND_ID_VAR}`);
   const fromMs = parseCompleteSince(env.READ_API_COMPLETE_SINCE);
-  if (backend === "opensearch") return createOpenSearchSearchComposition({ env, backendId, fromMs });
+  if (backend === "opensearch") return createOpenSearchSearchComposition({ env, backendId: openSearchProjectionId(env, backendId), fromMs });
   return createPostgresSearchComposition({ backendId, fromMs });
 }
 

@@ -359,6 +359,10 @@ describe("consumer service config", () => {
   });
   test("only the postgres and opensearch backends are accepted", () => {
     expect(consumerServiceConfig(env({ SEARCH_INDEX_BACKEND: "opensearch" }))).toMatchObject({ enabled: true, searchBackend: "opensearch" });
+    const v1 = consumerServiceConfig(env({ SEARCH_INDEX_BACKEND: "opensearch" }));
+    const v2 = consumerServiceConfig(env({ SEARCH_INDEX_BACKEND: "opensearch", SEARCH_INDEX_OPENSEARCH_INDEX_VERSION: "2" }));
+    if (!v1.enabled || !v2.enabled) throw new Error("expected enabled test consumers");
+    expect(v2.backendId).toBe(`${v1.backendId}.v2`);
     expect(() => consumerServiceConfig(env({ SEARCH_INDEX_BACKEND: undefined }))).toThrow(
       "SEARCH_INDEX_BACKEND must be postgres",
     );

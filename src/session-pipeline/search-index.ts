@@ -1127,6 +1127,7 @@ async function stagedSearchScopeRun(
         }),
       ...(factsHooks ? { hooks: factsHooks } : {}),
       ...staged.run,
+      ...(binding.index.backend === "opensearch" ? { indexTarget: binding.index.id } : {}),
       // Never more inputs per facts chunk than one staged call takes (output-facts-store.ts).
       factsChunk: Math.min(staged.run?.factsChunk ?? STAGED_FACTS_CHUNK, MAX_FACTS_CHUNK_INPUTS),
       // `claimed` only once the claim committed (a failed claim commit is the caller's error).

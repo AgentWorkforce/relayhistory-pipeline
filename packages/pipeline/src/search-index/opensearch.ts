@@ -4,8 +4,7 @@
  * One adapter, two dialects: OpenSearch (forked from Elasticsearch 7.10) and
  * Elasticsearch 7.10+/8.x share every endpoint used here (`_bulk` with
  * `version_type=external_gte`, `refresh=wait_for`, `_delete_by_query`,
- * `search_after`, `wildcard` on `keyword`). The dialect only selects the
- * product check `ensureSchema` performs, so pointing the adapter at the wrong
+ * `search_after`). The dialect selects the product check `ensureSchema` performs, so pointing the adapter at the wrong
  * product fails loudly instead of half-working. Plain `fetch` against the
  * configured base URL; no vendor client and no other outbound request.
  *
@@ -16,14 +15,8 @@
  * is a SHA-256 over the tenant + position key, so an upsert of the same key
  * replaces the row.
  *
- * q semantics are exact, not analyzer-based: the contract's JavaScript
- * lowercase of the content prefix (first CONTENT_PREFIX_CHARS code points) and
- * of the task title is stored as overlapping keyword windows, and q (lowercased
- * the same way) is a `wildcard` `*literal*` query with `*`, `?` and `\`
- * escaped, or, for a folded literal longer than WILDCARD_MAX_LITERAL_BYTES, a
- * params-bound painless `contains` over the same window values (see
- * qFilter). Any folded q (at most 2 * MAX_QUERY_CHARS code points) fits wholly
- * inside one window, so a match equals `matchesQuery` on either path.
+ * V2 uses wildcard fields for literal substrings and analyzed fields for ranked
+ * word search. V1 remains selectable during backfill and rollback.
  *
  * Errors carry bounded codes only (`http_<status>`, `timeout`, `network`, and
  * for an HTTP error the server's `error.type` / `error.caused_by.type` names),
@@ -33,7 +26,8 @@
  * (e.g. `http_429:bulk_items_812:bulk_bytes_4190000`).
  */
 import {
-  CONTENT_PREFIX_CHARS,
+  LEGACY_CONTENT_PREFIX_CHARS,
+  SEARCH_CONTENT_CHARS,
   MAX_QUERY_CHARS,
   MAX_UPSERT_BATCH,
   SearchIndexError,
@@ -44,6 +38,9 @@ import {
   assertScope,
   assertTenant,
   positionOf,
+  matchesQuery,
+  searchCursorOf,
+  validSearchScore,
   truncateContent,
   type SearchCallContext,
   type SearchEventDocument,
@@ -77,8 +74,14 @@ export interface OpenSearchSearchIndexConfig {
   /** Base URL (http or https, optional path prefix, no credentials/query). */
   readonly url: string;
   readonly dialect?: OpenSearchDialect;
-  /** Index name prefix; the index is `<prefix>-transcript-events`. Default `relayhistory`. */
+  /** Index name prefix, default `relayhistory`. */
   readonly indexPrefix?: string;
+  /** V1 keeps serving during a v2 backfill. Default 1. */
+  readonly indexVersion?: 1 | 2;
+  /** V2 primary shard count, default 3. */
+  readonly numberOfShards?: number;
+  /** V1 erases v2 as well during coexistence. V2 always checks both copies. */
+  readonly eraseBothVersions?: boolean;
   readonly auth?: OpenSearchAuth;
   /** PEM CA bundle (contents, not a path) trusted for an https URL. Bun runtime only. */
   readonly ca?: string;
@@ -180,6 +183,53 @@ export const OPENSEARCH_MAPPINGS = Object.freeze({
     version: { type: "long", index: false },
   },
 });
+
+const analyzed = { type: "text", analyzer: "standard" } as const;
+const wildcard = { type: "wildcard" } as const;
+
+export const OPENSEARCH_V2_MAPPINGS = Object.freeze({
+  dynamic: "strict",
+  _source: { excludes: ["content_text"] },
+  properties: {
+    ...OPENSEARCH_MAPPINGS.properties,
+    content_text: analyzed,
+    task_title: analyzed,
+    tool_name: analyzed,
+    files_touched: analyzed,
+    tags: analyzed,
+    content_prefix_folded: wildcard,
+    task_title_folded: wildcard,
+  },
+});
+
+const RELEVANCE_FIELDS = ["content_text", "task_title^2", "tool_name", "files_touched", "tags"];
+
+function relevanceQuery(q: string) {
+  return {
+    bool: {
+      must: [{ simple_query_string: { query: q, fields: RELEVANCE_FIELDS, default_operator: "and", flags: "PHRASE|WHITESPACE" } }],
+      should: [{ multi_match: { query: q, type: "phrase", fields: RELEVANCE_FIELDS, boost: 2 } }],
+    },
+  };
+}
+
+/** Long patterns can exceed Lucene's automaton work limit. Prune on necessary
+ * literals within the same field, then verify the full substring in JS. Each
+ * anchor is <=64 UTF-8 bytes, including supplementary-plane code points. */
+function v2ExactFilter(folded: string, verify: boolean) {
+  const cps = [...folded];
+  const anchors = verify ? [...new Set([0, Math.floor((cps.length - 16) / 2), cps.length - 16]
+    .map(start => cps.slice(Math.max(0, start), Math.max(0, start) + 16).join("")))] : [folded];
+  return {
+    bool: {
+      should: ["content_prefix_folded", "task_title_folded"].map(field => {
+        const filters = anchors.map(anchor => ({ wildcard: { [field]: { value: wildcardLiteral(anchor) } } }));
+        return filters.length === 1 ? filters[0]! : { bool: { filter: filters } };
+      }),
+      minimum_should_match: 1,
+    },
+  };
+}
 
 /** Index settings. gc_deletes 0: a deleted key can be re-written at any version, as a deleted postgres row can. */
 export const OPENSEARCH_SETTINGS = Object.freeze({ index: { gc_deletes: "0s" } });
@@ -297,7 +347,10 @@ function itemErrorTypes(error: unknown): string[] {
   return [type, cause].filter((x): x is string => x !== undefined);
 }
 
-function toSource(d: SearchEventDocument) {
+function toSource(d: SearchEventDocument, v2: boolean) {
+  const content = truncateContent(d.content, v2 ? SEARCH_CONTENT_CHARS : LEGACY_CONTENT_PREFIX_CHARS);
+  const folded = content.toLowerCase();
+  const title = d.taskTitle.toLowerCase();
   return {
     org_id: d.orgId,
     workspace_id: d.workspaceId,
@@ -323,8 +376,9 @@ function toSource(d: SearchEventDocument) {
     delivery_record_id: d.deliveryRecordId,
     content: d.content,
     content_bytes: new TextEncoder().encode(d.content).length,
-    content_prefix_folded: foldedWindows([...d.content].slice(0, CONTENT_PREFIX_CHARS).join("").toLowerCase()),
-    task_title_folded: foldedWindows(d.taskTitle.toLowerCase()),
+    ...(v2 ? { content_text: content } : {}),
+    content_prefix_folded: v2 ? folded : foldedWindows(folded),
+    task_title_folded: v2 ? title : foldedWindows(title),
     fingerprint: d.fingerprint,
     version: d.version,
   };
@@ -410,7 +464,20 @@ export function createOpenSearchSearchIndex(config: OpenSearchSearchIndexConfig)
   if (!OPENSEARCH_DIALECTS.includes(dialect)) throw new SearchIndexError("invalid_argument", false, "dialect");
   const prefix = config.indexPrefix ?? DEFAULT_OPENSEARCH_INDEX_PREFIX;
   if (!PREFIX.test(prefix)) throw new SearchIndexError("invalid_argument", false, "index_prefix");
-  const index = `${prefix}-transcript-events`;
+  const indexVersion = config.indexVersion ?? 1;
+  if (indexVersion !== 1 && indexVersion !== 2) throw new SearchIndexError("invalid_argument", false, "index_version");
+  const v2 = indexVersion === 2;
+  const legacyIndex = `${prefix}-transcript-events`;
+  const secondIndex = `${legacyIndex}-v2`;
+  const index = v2 ? secondIndex : legacyIndex;
+  const numberOfShards = config.numberOfShards ?? 3;
+  if (!Number.isInteger(numberOfShards) || numberOfShards < 1 || numberOfShards > 1024) {
+    throw new SearchIndexError("invalid_argument", false, "number_of_shards");
+  }
+  const mappings = v2 ? OPENSEARCH_V2_MAPPINGS : OPENSEARCH_MAPPINGS;
+  const settings = v2
+    ? { index: { ...OPENSEARCH_SETTINGS.index, number_of_shards: numberOfShards, number_of_replicas: 1, refresh_interval: "1s" } }
+    : OPENSEARCH_SETTINGS;
   const timeoutMs = config.requestTimeoutMs ?? DEFAULT_OPENSEARCH_TIMEOUT_MS;
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_OPENSEARCH_TIMEOUT_MS) throw new SearchIndexError("invalid_argument", false, "timeout");
   const bulkMaxBytes = config.bulkMaxBytes ?? DEFAULT_OPENSEARCH_BULK_MAX_BYTES;
@@ -534,9 +601,9 @@ export function createOpenSearchSearchIndex(config: OpenSearchSearchIndexConfig)
     throw new SearchIndexError("unavailable", false, "bad_response");
   }
 
-  async function search(body: Record<string, unknown>, context?: SearchCallContext): Promise<Source[]> {
-    const reply = await request("POST", `${index}/_search`, body, context);
-    const result = reply.body as { timed_out?: unknown; _shards?: { failed?: unknown }; hits?: { hits?: { _source?: Source }[] } } | undefined;
+  async function searchHits(body: Record<string, unknown>, context?: SearchCallContext, preference?: string) {
+    const reply = await request("POST", `${index}/_search${preference ? `?search_type=dfs_query_then_fetch&preference=${preference}` : ""}`, body, context);
+    const result = reply.body as { timed_out?: unknown; _shards?: { failed?: unknown }; hits?: { hits?: { _source?: Source; sort?: unknown[] }[] } } | undefined;
     const hits = result?.hits?.hits;
     if (!Array.isArray(hits)) invalidReply();
     // A partial result (a shard failed or timed out) would page with gaps.
@@ -545,12 +612,21 @@ export function createOpenSearchSearchIndex(config: OpenSearchSearchIndexConfig)
     }
     return hits.map((h) => {
       if (!h || typeof h._source !== "object" || h._source === null) invalidReply();
-      return h._source;
+      return { source: h._source, sort: h.sort };
     });
   }
 
-  async function deleteByQuery(filter: unknown[], context?: SearchCallContext) {
-    const reply = await request("POST", `${index}/_delete_by_query?refresh=true&conflicts=proceed`, { query: { bool: { filter } } }, context);
+  async function search(body: Record<string, unknown>, context?: SearchCallContext): Promise<Source[]> {
+    return (await searchHits(body, context)).map(hit => hit.source);
+  }
+
+  async function deleteByQuery(target: string, filter: unknown[], context?: SearchCallContext, optional = false) {
+    const reply = await request("POST", `${target}/_delete_by_query?refresh=true&conflicts=proceed`, { query: { bool: { filter } } }, context,
+      optional ? { accept: [404] } : undefined);
+    if (optional && reply.status === 404 &&
+        (reply.body as { error?: { type?: unknown } } | undefined)?.error?.type === "index_not_found_exception") {
+      return { deleted: 0, conflicts: 0 };
+    }
     const r = reply.body as { deleted?: unknown; version_conflicts?: unknown; failures?: unknown; timed_out?: unknown } | undefined;
     if (!r || typeof r.deleted !== "number") invalidReply();
     if (r.timed_out === true || (Array.isArray(r.failures) && r.failures.length > 0)) {
@@ -562,16 +638,15 @@ export function createOpenSearchSearchIndex(config: OpenSearchSearchIndexConfig)
   const capabilities: SearchIndexCapabilities = Object.freeze({
     backend: "opensearch",
     filters: Object.freeze(["session", "source", "kind", "project", "since", "until", "exclude_session"] as const),
-    // No q length is an indexed lookup: a short q walks the folded terms (leading
-    // wildcard), a long one is a per-candidate script filter.
-    minIndexedQueryChars: Number.MAX_SAFE_INTEGER,
+    relevance: v2,
+    minIndexedQueryChars: v2 ? 3 : Number.MAX_SAFE_INTEGER,
     readAfterWrite: "immediate",
     synchronousErasure: true,
     versionedUpserts: true,
   });
 
   return {
-    id: config.id ?? dialect,
+    id: config.id ?? (v2 ? `${dialect}:${index}` : dialect),
     backend: "opensearch",
     capabilities: () => capabilities,
 
@@ -587,28 +662,40 @@ export function createOpenSearchSearchIndex(config: OpenSearchSearchIndexConfig)
             ? "elasticsearch"
             : undefined;
       if (product !== dialect) throw new SearchIndexError("unsupported", false, "dialect_mismatch");
+      if (v2) {
+        const [major, minor] = info.version.number.split(".").map(Number);
+        const compatible = dialect === "opensearch" ? major! > 2 || major === 2 && minor! >= 15
+          : major! > 7 || major === 7 && minor! >= 9;
+        if (!compatible) throw new SearchIndexError("unsupported", false, "wildcard_field_version");
+      }
       const created = await request(
         "PUT",
         index,
-        { settings: OPENSEARCH_SETTINGS, mappings: OPENSEARCH_MAPPINGS },
+        { settings, mappings },
         context,
         { accept: [400] },
       );
       if (created.status === 400) {
         const type = (created.body as { error?: { type?: unknown } } | undefined)?.error?.type;
-        if (type !== "resource_already_exists_exception") throw new SearchIndexError("unavailable", false, "http_400");
+        if (type !== "resource_already_exists_exception") {
+          if (v2 && type === "mapper_parsing_exception") throw new SearchIndexError("unsupported", false, "wildcard_field_mapping");
+          throw new SearchIndexError("unavailable", false, "http_400");
+        }
         // Existing index: the same mapping must apply cleanly (a conflict is a 400).
-        const merged = await request("PUT", `${index}/_mapping`, OPENSEARCH_MAPPINGS, context, { accept: [400] });
+        const merged = await request("PUT", `${index}/_mapping`, mappings, context, { accept: [400] });
         if (merged.status === 400) throw new SearchIndexError("schema_missing", false, "mapping_conflict");
       }
       // Verify (never apply) gc_deletes: an existing or template-created index may
       // keep the 60s default, and the tombstone handling in upsert assumes 0.
-      const settings = await request("GET", `${index}/_settings/index.gc_deletes?flat_settings=true`, undefined, context);
-      const entries = Object.values((settings.body ?? {}) as Record<string, { settings?: Record<string, unknown> } | undefined>);
+      const response = await request("GET", `${index}/_settings${v2 ? "" : "/index.gc_deletes"}?flat_settings=true`, undefined, context);
+      const entries = Object.values((response.body ?? {}) as Record<string, { settings?: Record<string, unknown> } | undefined>);
       if (entries.length !== 1) invalidReply();
       const gcDeletes = entries[0]?.settings?.["index.gc_deletes"];
       if (typeof gcDeletes !== "string" || !ZERO_GC_DELETES.has(gcDeletes)) {
         throw new SearchIndexError("schema_mismatch", false, "gc_deletes");
+      }
+      if (v2 && entries[0]?.settings?.["index.number_of_shards"] !== String(numberOfShards)) {
+        throw new SearchIndexError("schema_mismatch", false, "number_of_shards");
       }
     },
 
@@ -627,7 +714,7 @@ export function createOpenSearchSearchIndex(config: OpenSearchSearchIndexConfig)
       for (const doc of newest.values()) {
         const id = await documentId(doc, doc);
         const action = { index: { _index: index, _id: id, version: doc.version, version_type: "external_gte" } };
-        entries.push({ id, line: `${JSON.stringify(action)}\n${JSON.stringify(toSource(doc))}\n` });
+        entries.push({ id, line: `${JSON.stringify(action)}\n${JSON.stringify(toSource(doc, v2))}\n` });
       }
       let written = 0;
       /**
@@ -724,19 +811,24 @@ export function createOpenSearchSearchIndex(config: OpenSearchSearchIndexConfig)
       if (positions.length === 0) return { deleted: 0 };
       for (const p of positions) assertPosition(p);
       const ids = await Promise.all(positions.map((p) => documentId(tenant, p)));
-      const { deleted } = await deleteByQuery([...tenantFilter(tenant.orgId, tenant.workspaceId), { ids: { values: [...new Set(ids)] } }], context);
+      const { deleted } = await deleteByQuery(index, [...tenantFilter(tenant.orgId, tenant.workspaceId), { ids: { values: [...new Set(ids)] } }], context);
       return { deleted };
     },
 
     async eraseScope(scope, context) {
       assertScope(scope);
-      // A conflict means a row changed under the delete: run again until none
-      // is left, so the scope is empty when this resolves.
-      for (let attempt = 0; attempt < ERASE_ATTEMPTS; attempt++) {
-        const { conflicts } = await deleteByQuery(scopeFilter(scope), context);
-        if (conflicts === 0) return;
+      // The operator eraser and either consumer generation erase both physical
+      // copies during backfill and rollback. Only an explicit missing-index
+      // response is accepted for the other generation.
+      const filter = scopeFilter(scope);
+      const targets = v2 || config.eraseBothVersions ? [index, v2 ? legacyIndex : secondIndex] : [index];
+      for (const target of targets) {
+        for (let attempt = 1; ; attempt++) {
+          const { conflicts } = await deleteByQuery(target, filter, context, target !== index);
+          if (conflicts === 0) break;
+          if (attempt === ERASE_ATTEMPTS) throw new SearchIndexError("unavailable", true, "erase_conflict");
+        }
       }
-      throw new SearchIndexError("unavailable", true, "erase_conflict");
     },
 
     async scanFingerprints(scope: SearchScope, options, context) {
@@ -824,28 +916,53 @@ export function createOpenSearchSearchIndex(config: OpenSearchSearchIndexConfig)
           range: { ts_ms: { ...(query.sinceMs !== undefined ? { gte: query.sinceMs } : {}), ...(query.untilMs !== undefined ? { lte: query.untilMs } : {}) } },
         });
       }
-      if (query.q !== undefined) {
-        // q is one more filter clause (a bool of two `should` wildcards, or a
-        // script) nested INSIDE `filter`, so it can only narrow the tenant's rows.
-        filter.push(qFilter(query.q.toLowerCase()));
-      }
-      const excluded = query.excludeSessionIds !== undefined && query.excludeSessionIds.length > 0 ? [...query.excludeSessionIds] : undefined;
-      const c = query.cursor;
-      const sources = await search(
-        {
-          size: query.limit + 1,
+      const ranked = query.mode === "relevance";
+      if (ranked && !v2) throw new SearchIndexError("unsupported", false, "relevance_mode");
+      const folded = ranked ? undefined : query.q?.toLowerCase();
+      const verify = v2 && folded !== undefined && new TextEncoder().encode(folded).length > WILDCARD_MAX_LITERAL_BYTES;
+      if (folded !== undefined) filter.push(v2 ? v2ExactFilter(folded, verify) : qFilter(folded));
+      const excluded = query.excludeSessionIds?.length ? [...query.excludeSessionIds] : undefined;
+      const cursor = query.cursor;
+      let after: unknown[] | undefined = cursor
+        ? [...(ranked ? [cursor.score] : []), cursor.tsMs, cursor.sessionId, cursor.source, cursor.machineId, cursor.kind, cursor.eventId]
+        : undefined;
+      // Prefer the same shard copies for ranked pages so replica segment
+      // statistics do not change scores simply because a page hit a replica.
+      const preference = ranked ? await sha256Hex(JSON.stringify([query.tenant.orgId, query.tenant.workspaceId])) : undefined;
+      const hits: SearchHit[] = [];
+      const size = verify ? Math.max(query.limit + 1, 32) : query.limit + 1;
+      while (hits.length <= query.limit) {
+        const batch = await searchHits({
+          size,
           track_total_hits: false,
           _source: HIT_FIELDS,
-          // Exclusion is a `must_not` terms clause beside `filter`: it can only remove rows.
-          query: { bool: { filter, ...(excluded ? { must_not: [{ terms: { session_id: excluded } }] } : {}) } },
-          sort: sortClause(query.order),
-          ...(c ? { search_after: [c.tsMs, c.sessionId, c.source, c.machineId, c.kind, c.eventId] } : {}),
-        },
-        context,
-      );
-      const hits = sources.slice(0, query.limit).map((s) => toHit(s, query.maxContentChars));
-      const more = sources.length > query.limit;
-      return more ? { hits, next: positionOf(hits[hits.length - 1]!) } : { hits };
+          query: { bool: {
+            filter,
+            ...(excluded ? { must_not: [{ terms: { session_id: excluded } }] } : {}),
+            ...(ranked ? { must: [relevanceQuery(query.q!)] } : {}),
+          } },
+          sort: [...(ranked ? [{ _score: "desc" }] : []), ...sortClause(query.order)],
+          ...(after ? { search_after: after } : {}),
+        }, context, preference);
+        for (const { source, sort } of batch) {
+          if (verify && !matchesQuery({ content: source.content, taskTitle: source.task_title }, query.q!)) continue;
+          const hit = toHit(source, query.maxContentChars);
+          if (ranked) {
+            const score = sort?.[0];
+            if (!validSearchScore(score)) invalidReply();
+            hits.push({ ...hit, score });
+          } else hits.push(hit);
+          if (hits.length > query.limit) break;
+        }
+        if (!verify || batch.length < size || hits.length > query.limit) break;
+        const tail = batch[batch.length - 1]!.source;
+        const next = [tail.ts_ms, tail.session_id, tail.source, tail.machine_id, tail.kind, tail.event_id];
+        if (JSON.stringify(next) === JSON.stringify(after)) invalidReply();
+        after = next;
+      }
+      if (hits.length <= query.limit) return { hits };
+      hits.pop();
+      return { hits, next: searchCursorOf(hits[hits.length - 1]!) };
     },
 
     async health(context): Promise<SearchIndexHealth> {

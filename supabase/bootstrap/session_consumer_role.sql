@@ -356,6 +356,14 @@ REVOKE ALL ON search_index.projection_state FROM search_consumer_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE ON search_index.transcript_events TO search_consumer_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE ON search_index.projection_state TO search_consumer_runtime;
 
+-- New and old writers both evaluate the stored search vector on writes.
+DO $search_vector$
+BEGIN
+  IF to_regprocedure('search_index.transcript_search_vector_v1(text,text,text,text[],text[])') IS NOT NULL THEN
+    GRANT EXECUTE ON FUNCTION search_index.transcript_search_vector_v1(text,text,text,text[],text[]) TO search_consumer_runtime;
+  END IF;
+END $search_vector$;
+
 -- The writer's own durable tables (owner-created by the bootstrap Job).
 REVOKE ALL ON sessions.search_consumer_pending FROM search_consumer_runtime;
 REVOKE ALL ON sessions.search_consumer_progress FROM search_consumer_runtime;

@@ -16,6 +16,9 @@ Private ancestry fetch authenticates only that process; no checkout credential
 is saved to git configuration. CI is rechecked after environment approval,
 before signing, before registry copy, and after registry verification.
 
+The services image follows the source SHA and OCI digest. The workspace
+package versions describe the source packages.
+
 Only sha-<source_sha> is published. The same signed OCI index (one digest) is
 copied to ghcr.io/agentworkforce/sessions-pipeline (primary; matches the Helm
 chart name) and to ghcr.io/agentworkforce/96bulls-services (kept while dev

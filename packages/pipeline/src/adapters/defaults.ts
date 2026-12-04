@@ -85,6 +85,18 @@ export function openSearchConfigFromInput(input: SearchFactoryInput): OpenSearch
   if (!OPENSEARCH_DIALECTS.includes(dialect)) {
     throw new Error(`SEARCH_INDEX_OPENSEARCH_DIALECT must be one of ${OPENSEARCH_DIALECTS.join(", ")}`);
   }
+  const indexVersion = value("INDEX_VERSION");
+  if (indexVersion !== undefined && indexVersion !== "1" && indexVersion !== "2") {
+    throw new Error("SEARCH_INDEX_OPENSEARCH_INDEX_VERSION must be 1 or 2");
+  }
+  const shards = value("NUMBER_OF_SHARDS");
+  if (shards !== undefined && (!/^[1-9][0-9]{0,3}$/.test(shards) || Number(shards) > 1024)) {
+    throw new Error("SEARCH_INDEX_OPENSEARCH_NUMBER_OF_SHARDS must be an integer from 1 to 1024");
+  }
+  const eraseBoth = value("ERASE_BOTH_VERSIONS");
+  if (eraseBoth !== undefined && eraseBoth !== "true" && eraseBoth !== "false") {
+    throw new Error("SEARCH_INDEX_OPENSEARCH_ERASE_BOTH_VERSIONS must be true or false");
+  }
   const timeout = value("REQUEST_TIMEOUT_MS");
   if (timeout !== undefined && (!/^[1-9][0-9]{0,5}$/.test(timeout) || Number(timeout) > MAX_OPENSEARCH_TIMEOUT_MS)) {
     throw new Error(`SEARCH_INDEX_OPENSEARCH_REQUEST_TIMEOUT_MS must be an integer from 1 to ${MAX_OPENSEARCH_TIMEOUT_MS} (ms)`);
@@ -126,6 +138,9 @@ export function openSearchConfigFromInput(input: SearchFactoryInput): OpenSearch
     dialect,
     auth,
     ...(value("INDEX_PREFIX") ? { indexPrefix: value("INDEX_PREFIX") } : {}),
+    ...(indexVersion !== undefined ? { indexVersion: indexVersion === "2" ? 2 : 1 } : {}),
+    ...(shards !== undefined ? { numberOfShards: Number(shards) } : {}),
+    ...(eraseBoth !== undefined ? { eraseBothVersions: eraseBoth === "true" } : {}),
     ...(timeout !== undefined ? { requestTimeoutMs: Number(timeout) } : {}),
     ...(bulkMaxBytes !== undefined ? { bulkMaxBytes } : {}),
     ...(ca !== undefined ? { ca } : {}),

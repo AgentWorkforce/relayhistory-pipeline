@@ -14,11 +14,15 @@ const label = `${dialect} (real server)`;
 
 function disposable() {
   const prefix = `conformance-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-  const adapter = createOpenSearchSearchIndex({ url: url!, dialect, indexPrefix: prefix, requestTimeoutMs: 60_000 });
+  const config = { url: url!, dialect, indexPrefix: prefix, requestTimeoutMs: 60_000 };
+  const adapter = createOpenSearchSearchIndex({ ...config, indexVersion: 2 });
+  const legacy = createOpenSearchSearchIndex(config);
   return {
-    adapter,
+    adapter, legacy,
     dispose: async () => {
-      await fetch(`${url!.replace(/\/+$/, "")}/${prefix}-transcript-events`, { method: "DELETE" });
+      for (const suffix of ["", "-v2"]) {
+        await fetch(`${url!.replace(/\/+$/, "")}/${prefix}-transcript-events${suffix}`, { method: "DELETE" });
+      }
     },
   };
 }
@@ -43,6 +47,35 @@ if (!url) {
       await target?.dispose();
     });
 
+    it("bootstraps v2 alongside v1 and erases both generations", async () => {
+      const orgId = "org-coexist";
+      const sessionId = "coexist";
+      const tenant = { orgId, workspaceId: "ws-a" };
+      const doc = syntheticDoc({ ...tenant, sessionId, content: `${"x".repeat(6000)} lateword` });
+      await target.legacy.ensureSchema();
+      await a.ensureSchema();
+      await target.legacy.upsert([doc]);
+      await a.upsert([doc]);
+      const query = { tenant, q: "lateword", order: "asc" as const, limit: 1 };
+      expect((await target.legacy.query(query)).hits).toEqual([]);
+      expect((await a.query(query)).hits).toHaveLength(1);
+      expect((await a.query({ ...query, mode: "relevance" })).hits).toHaveLength(1);
+      await a.eraseScope({ ...tenant, source: doc.source, sessionIds: [sessionId] });
+      expect((await target.legacy.query({ ...query, q: undefined })).hits).toEqual([]);
+      expect((await a.query({ ...query, q: undefined })).hits).toEqual([]);
+    });
+
+    it("walks past candidate-only pages for a long exact query", async () => {
+      const tenant = { orgId: "org-verify", workspaceId: "ws-a" };
+      const q = "x".repeat(500);
+      const decoys = Array.from({ length: 33 }, (_, i) =>
+        syntheticDoc({ ...tenant, eventId: `decoy-${i}`, tsMs: 100 + i, content: "x".repeat(499) }));
+      await a.upsert([...decoys, syntheticDoc({ ...tenant, eventId: "verified", tsMs: 200, content: q })]);
+      const page = await a.query({ tenant, q, order: "asc", limit: 1 });
+      expect(page.hits.map(hit => hit.eventId)).toEqual(["verified"]);
+      expect(page.next).toBeUndefined();
+    });
+
     it("re-writes a deleted key at a lower version, as postgres does once a row is gone", async () => {
       const org = `org-${Date.now().toString(36)}-gc`;
       const tenant = { orgId: org, workspaceId: "ws-a" };
@@ -54,7 +87,7 @@ if (!url) {
       expect((await a.query({ tenant, order: "asc", limit: 5 })).hits.map((h) => h.content)).toEqual(["one"]);
     });
 
-    it("matches a 500-character q (one İ) across a window boundary of a long title", async () => {
+    it("matches a 500-character q (one İ) deep in a long title", async () => {
       const org = `org-${Date.now().toString(36)}-win`;
       const tenant = { orgId: org, workspaceId: "ws-a" };
       const title = [...Array(9000)].map((_, i) => String.fromCharCode(65 + ((i * 7) % 26))).join("");
@@ -78,7 +111,7 @@ if (!url) {
       const docs = [
         // Every run in one window.
         syntheticDoc({ orgId: org, eventId: "rep-short", content: "", taskTitle: runs }),
-        // The runs past the first window boundary of a long title.
+        // The runs past the early part of a long title.
         syntheticDoc({ orgId: org, eventId: "rep-long", content: "", taskTitle: `${"x".repeat(3800)}${runs}` }),
         // One character short of every run: matches none of them.
         syntheticDoc({ orgId: org, eventId: "rep-near", content: `${"a".repeat(499)}b${"İ".repeat(499)}b${"ab".repeat(249)}`, taskTitle: "" }),
@@ -92,9 +125,9 @@ if (!url) {
       }
     }, 60_000);
 
-    // The wildcard / script switch: a repetitive literal exactly at
+    // The wildcard / verification switch: a repetitive literal exactly at
     // WILDCARD_MAX_LITERAL_BYTES must still compile as a wildcard on the real
-    // engine, and one byte more takes the script path; both match the oracle.
+    // engine, and one byte more takes the candidate verification path.
     it("matches repetitive q at and just past the wildcard byte bound like the oracle", async () => {
       const org = `org-${Date.now().toString(36)}-bound`;
       const tenant = { orgId: org, workspaceId: "ws-a" };

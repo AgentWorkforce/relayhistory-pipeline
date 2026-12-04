@@ -123,6 +123,7 @@
  * Dormant (flag off): nothing else is read or required; the process idles
  * without opening the database. Errors name the variable, never its value.
  */
+import { openSearchProjectionId } from "../shared/opensearch-composition.ts";
 import { searchSecret } from "../shared/search-composition.ts";
 import { parseCompleteSince } from "../session-read-api/config.ts";
 import { destinationPolicy } from "../shared/destination-url.ts";
@@ -232,8 +233,9 @@ export function consumerServiceConfig(env: NodeJS.ProcessEnv = process.env): Con
     throw new Error(`96bulls: ${CONSUMER_SERVICE_FLAG}=true needs ${CONSUMER_TLS_PROFILE_VAR} to be supabase or custom-ca`);
   const backend = env[CONSUMER_BACKEND_VAR];
   if (backend !== "postgres" && backend !== "opensearch") throw new Error(`96bulls: ${CONSUMER_BACKEND_VAR} must be postgres or opensearch for the self-host consumer`);
-  const backendId = env[CONSUMER_BACKEND_ID_VAR];
-  if (!backendId) throw new Error(`96bulls: ${CONSUMER_SERVICE_FLAG}=true needs ${CONSUMER_BACKEND_ID_VAR}`);
+  const configuredBackendId = env[CONSUMER_BACKEND_ID_VAR];
+  if (!configuredBackendId) throw new Error(`96bulls: ${CONSUMER_SERVICE_FLAG}=true needs ${CONSUMER_BACKEND_ID_VAR}`);
+  const backendId = backend === "opensearch" ? openSearchProjectionId(env, configuredBackendId) : configuredBackendId;
   const keyPrefix = env[CONSUMER_KEY_PREFIX_VAR];
   if (!keyPrefix) throw new Error(`96bulls: ${CONSUMER_SERVICE_FLAG}=true needs ${CONSUMER_KEY_PREFIX_VAR}`);
   // Org-from-prefix layout appends the org at runtime (`<base>/<orgId>`): a

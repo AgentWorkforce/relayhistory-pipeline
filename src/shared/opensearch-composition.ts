@@ -17,6 +17,13 @@ import { postgresSearchState } from "../session-pipeline/postgres-search-state.t
 import type { SearchComposition } from "./search-composition.ts";
 import { podIdentityCredentials } from "./locker.ts";
 
+/** Separate the consumer progress and reader completeness from the v1 index. */
+export function openSearchProjectionId(env: NodeJS.ProcessEnv, backendId: string): string {
+  if (env.SEARCH_INDEX_OPENSEARCH_INDEX_VERSION?.trim() !== "2") return backendId;
+  if (backendId.length > 125) throw new Error("SEARCH_INDEX_POSTGRES_BACKEND_ID too long for OpenSearch v2");
+  return `${backendId}.v2`;
+}
+
 export function createOpenSearchSearchComposition(options: {
   env: NodeJS.ProcessEnv;
   backendId: string;

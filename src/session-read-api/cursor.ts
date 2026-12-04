@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { validSearchScore, type SearchCursor } from "@rhc/search-index/contracts.ts";
+
 /**
  * Opaque event-page cursors for the session read API.
  *
@@ -89,4 +92,33 @@ function decodeWith(raw: string | undefined | null, buffered: boolean): { backen
     backend: marked ? "buffered" : "canonical",
     position: { tsMs, sessionId: sessionId as string, source: source as string, machineId: machineId as string, kind: kind as string, eventId: eventId as string },
   };
+}
+
+/** A relevance position has a floating-point score and is bound to the ranked query. */
+const RELEVANCE_CURSOR_MARKER = "r1";
+
+export function relevanceFingerprint(values: readonly unknown[]): string {
+  return createHash("sha256").update(JSON.stringify([RELEVANCE_CURSOR_MARKER, ...values])).digest("hex");
+}
+
+export function encodeRelevanceCursor(p: SearchCursor, fingerprint: string): string {
+  const body = JSON.stringify([p.tsMs, p.sessionId, p.source, p.machineId, p.kind, p.eventId,
+    RELEVANCE_CURSOR_MARKER, fingerprint, p.score]);
+  return CURSOR_PREFIX + Buffer.from(body, "utf8").toString("base64url");
+}
+
+export function decodeRelevanceCursor(raw: string | undefined, fingerprint: string): SearchCursor | undefined {
+  if (!raw) return undefined;
+  if (!raw.startsWith(CURSOR_PREFIX)) throw new CursorError("foreign_cursor");
+  if (raw.length > MAX_CURSOR_CHARS) throw new CursorError("invalid_cursor");
+  let value: unknown;
+  try {
+    value = JSON.parse(Buffer.from(raw.slice(CURSOR_PREFIX.length), "base64url").toString("utf8"));
+  } catch {
+    throw new CursorError("invalid_cursor");
+  }
+  if (!Array.isArray(value) || value.length !== 9 || value[6] !== RELEVANCE_CURSOR_MARKER ||
+      value[7] !== fingerprint || !validSearchScore(value[8])) throw new CursorError("invalid_cursor");
+  const position = decodeCursor(CURSOR_PREFIX + Buffer.from(JSON.stringify(value.slice(0, 6)), "utf8").toString("base64url"));
+  return { ...position!, score: value[8] };
 }

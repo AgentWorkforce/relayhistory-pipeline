@@ -110,7 +110,7 @@ if (!url) {
       x = await exportStreamScope(generate(31), 1200);
     }, 180_000);
     afterAll(async () => {
-      for (const p of prefixes) await fetch(`${url!.replace(/\/+$/, "")}/${p}-transcript-events`, { method: "DELETE" }).catch(() => undefined);
+      for (const p of prefixes) await fetch(`${url!.replace(/\/+$/, "")}/${p}-transcript-events-v2`, { method: "DELETE" }).catch(() => undefined);
       x?.dispose();
       await closeReplayTemplate();
     });
@@ -128,7 +128,7 @@ if (!url) {
         {
           env: {
             SEARCH_INDEX_BACKEND: "opensearch", SEARCH_INDEX_OPENSEARCH_URL: url!, SEARCH_INDEX_OPENSEARCH_DIALECT: dialect,
-            SEARCH_INDEX_OPENSEARCH_INDEX_PREFIX: prefix, SEARCH_INDEX_OPENSEARCH_REQUEST_TIMEOUT_MS: "60000",
+            SEARCH_INDEX_OPENSEARCH_INDEX_PREFIX: prefix, SEARCH_INDEX_OPENSEARCH_INDEX_VERSION: "2", SEARCH_INDEX_OPENSEARCH_REQUEST_TIMEOUT_MS: "60000",
           },
         },
         "writer",

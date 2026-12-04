@@ -155,7 +155,12 @@ async function searchPort(env: NodeJS.ProcessEnv, metadata: pg.PoolConfig) {
   assertDestinationUrl("SEARCH_INDEX_OPENSEARCH_URL", url, destinationPolicy(env));
   const username = env.SESSION_ERASE_OPENSEARCH_USERNAME, password = env.SESSION_ERASE_OPENSEARCH_PASSWORD;
   if (!username || !password) throw Error("96bulls: dedicated operator erase OpenSearch credentials required");
+  const version = env.SEARCH_INDEX_OPENSEARCH_INDEX_VERSION?.trim();
+  const eraseBoth = env.SEARCH_INDEX_OPENSEARCH_ERASE_BOTH_VERSIONS?.trim();
+  if (version && version !== "1" && version !== "2") throw Error("96bulls: operator erase OpenSearch index version invalid");
+  if (eraseBoth && eraseBoth !== "true" && eraseBoth !== "false") throw Error("96bulls: operator erase OpenSearch erase versions invalid");
   const adapter = createOpenSearchSearchIndex({ url, indexPrefix: env.SEARCH_INDEX_OPENSEARCH_INDEX_PREFIX,
+    indexVersion: version === "2" ? 2 : 1, eraseBothVersions: eraseBoth === "true",
     auth: { kind: "basic", username, password }, requestTimeoutMs: 10_000 });
   return { port: { async erase(key: EraseWork, sessionIds: readonly string[]) { await adapter.eraseScope({ ...key, sessionIds }); } } as EraseSearchPort,
     close: async () => {} };

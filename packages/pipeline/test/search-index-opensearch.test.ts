@@ -5,6 +5,7 @@ import { SearchIndexError, matchesQuery } from "../src/search-index/contracts.js
 import {
   DEFAULT_OPENSEARCH_BULK_MAX_BYTES,
   OPENSEARCH_MAPPINGS,
+  OPENSEARCH_V2_MAPPINGS,
   Q_CONTAINS_SCRIPT,
   WILDCARD_MAX_LITERAL_BYTES,
   createOpenSearchSearchIndex,
@@ -791,5 +792,66 @@ describe("opensearch q folding", () => {
       }
       expect(docs.filter((d) => matchesQuery(d, q)).map((d) => d.eventId).sort()).toEqual(["rep-long", "rep-short"]);
     }
+  });
+});
+
+describe("v2 transcript index", () => {
+  it("creates a versioned wildcard and analyzed index with explicit settings", async () => {
+    const { fetch, calls } = fake(({ method, url }) => {
+      if (url === `${BASE}/`) return json(200, { version: { number: "2.19.1", distribution: "opensearch" } });
+      if (method === "GET") return json(200, { [`${INDEX}-v2`]: { settings: { "index.gc_deletes": "0s", "index.number_of_shards": "4" } } });
+      return json(200, { acknowledged: true });
+    });
+    await createOpenSearchSearchIndex({ url: BASE, indexVersion: 2, numberOfShards: 4, fetch }).ensureSchema();
+    expect(calls[1]!.url).toBe(`${BASE}/${INDEX}-v2`);
+    const schema = JSON.parse(calls[1]!.body!);
+    expect(schema.settings.index).toEqual({ gc_deletes: "0s", number_of_shards: 4, number_of_replicas: 1, refresh_interval: "1s" });
+    expect(schema.mappings.properties.content_text).toEqual({ type: "text", analyzer: "standard" });
+  });
+
+  it.each([["opensearch", "2.14.0"], ["elasticsearch", "7.8.0"]] as const)(
+    "fails before writes on an older %s version", async (dialect, number) => {
+      const { fetch, calls } = fake(() => json(200, { version: { number, distribution: dialect } }));
+      await rejects(createOpenSearchSearchIndex({ url: BASE, dialect, indexVersion: 2, fetch }).ensureSchema(),
+        "unsupported", "wildcard_field_version");
+      expect(calls.map(call => call.method)).toEqual(["GET"]);
+    },
+  );
+
+  it("uses wildcard fields in every v2 exact query and never falls back to a script", async () => {
+    const { fetch, calls } = fake(() => json(200, { hits: { hits: [] } }));
+    const a = createOpenSearchSearchIndex({ url: BASE, indexVersion: 2, fetch });
+    for (const q of ["literal*?\\", "İ".repeat(500)]) {
+      await a.query({ tenant, q, order: "asc", limit: 1, excludeSessionIds: ["partial"] });
+    }
+    const fields = OPENSEARCH_V2_MAPPINGS.properties;
+    const short = JSON.parse(calls[0]!.body!).query.bool;
+    expect(short.filter.slice(0, 2)).toEqual([{ term: { org_id: "org-a" } }, { term: { workspace_id: "ws-a" } }]);
+    expect(short.must_not).toEqual([{ terms: { session_id: ["partial"] } }]);
+    expect(short.filter[2].bool.should[0].wildcard.content_prefix_folded.value).toBe(wildcardLiteral("literal*?\\"));
+    for (const call of calls) {
+      expect(call.url).toContain(`/${INDEX}-v2/_search`);
+      expect(call.body).not.toContain('"script"');
+      const fieldNames = [...call.body!.matchAll(/"wildcard":\{"([^"]+)"/g)].map(match => match[1]!);
+      expect(fieldNames.length).toBeGreaterThanOrEqual(2);
+      for (const field of fieldNames) expect(fields[field as keyof typeof fields].type).toBe("wildcard");
+    }
+  });
+
+  it("erases both physical copies, accepts a missing secondary, and targets v2 for exact deletes", async () => {
+    const { fetch, calls } = fake(call => call.url.includes(`/${INDEX}/`)
+      ? json(404, { error: { type: "index_not_found_exception" } })
+      : json(200, { deleted: 1, version_conflicts: 0, failures: [] }));
+    const a = createOpenSearchSearchIndex({ url: BASE, indexVersion: 2, fetch });
+    const scope = { ...tenant, source: "codex", sessionIds: ["s"] };
+    await a.eraseScope(scope);
+    await a.deleteEvents(tenant, [syntheticDoc({ ...tenant, sessionId: "s" })]);
+    expect(calls.map(call => new URL(call.url).pathname)).toEqual([
+      `/${INDEX}-v2/_delete_by_query`, `/${INDEX}/_delete_by_query`, `/${INDEX}-v2/_delete_by_query`,
+    ]);
+    expect(calls[0]!.body).toBe(calls[1]!.body);
+    const denied = createOpenSearchSearchIndex({ url: BASE, indexVersion: 2, fetch: fake(call =>
+      call.url.includes(`/${INDEX}/`) ? json(403, { error: { reason: "private" } }) : json(200, { deleted: 0 })).fetch });
+    await rejects(denied.eraseScope(scope), "unavailable", "http_403");
   });
 });
