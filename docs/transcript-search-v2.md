@@ -57,8 +57,11 @@ operator eraser scoped deletion access to both concrete names. The other
 generation can return an index-not-found response during initialization and
 retirement. Authorization and deletion failures still fail the erasure.
 
-1. Deploy the upgraded writer and operator eraser in v1 mode with dual erasure
-   enabled. Keep the reader serving v1.
+1. Advance HoopDb to the services image's migration generation through the
+   existing schema rollout, including the transcript relevance migration
+   below. The consumer checks this generation even when its transcript index
+   is in OpenSearch. Deploy the upgraded writer and operator eraser in v1 mode
+   with dual erasure enabled. Keep the reader serving v1.
 2. Run the existing `session-pipeline-consumer-bootstrap` with the v2 settings
    and the same canonical object prefix. It creates the index and verifies its
    mapping and shard settings. Then run a second
