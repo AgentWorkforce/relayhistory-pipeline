@@ -185,7 +185,13 @@ dialect.
   external versions make each write idempotent. Callers must not assume a failed
   upsert wrote nothing. A basic-auth user needs
   read, write, `_delete_by_query`, `_mget` and `_refresh` on the index, plus
-  index creation, mapping updates and reading settings for `ensureSchema`.
+  index creation, mapping updates and reading settings for `ensureSchema`. On a
+  v2 index (`SEARCH_INDEX_OPENSEARCH_INDEX_VERSION=2`), `ensureSchema` also
+  needs `indices:admin/analyze` (Elasticsearch: the `manage` index privilege or
+  that action) for its analyzer probe. Without it, bootstrap fails non-retryable
+  `unavailable` with detail `http_403` or `http_403:security_exception`; grant
+  the action and rerun bootstrap (see
+  [transcript search v2](transcript-search-v2.md)).
 - `ensureSchema` reads `index.gc_deletes` back after creating or confirming the
   index. An index that already existed or came from a template may keep the
   60 s default, which the tombstone handling above does not expect. Anything

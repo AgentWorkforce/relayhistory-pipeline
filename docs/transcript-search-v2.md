@@ -91,10 +91,24 @@ retirement. Authorization and deletion failures still fail the erasure.
    missing index from an authorization failure.
 
 V2 bootstrap checks the analyzer settings and verifies token positions using
-fixed synthetic text. The bootstrap identity needs permission to call
-`POST /<prefix>-transcript-events-v2/_analyze`. If it reports
-`literal_trigram_analysis`, rebuild a clean v2 index from canonical data
-before cutover.
+fixed synthetic text, by calling `POST /<prefix>-transcript-events-v2/_analyze`.
+The principal that runs `ensureSchema` (the v2 bootstrap identity) needs the
+index action `indices:admin/analyze` on `<prefix>-transcript-events-v2`:
+
+- OpenSearch with fine-grained access control: add `indices:admin/analyze` to
+  the bootstrap role's index permissions for the v2 index. The read, write and
+  `_delete_by_query` permissions do not include it.
+- Elasticsearch: the same action is granted by the `manage` index privilege on
+  the v2 index, or by a role that names `indices:admin/analyze`.
+
+The two failures need different remedies:
+
+- A missing grant fails closed as non-retryable `unavailable` with bounded
+  detail `http_403` or `http_403:security_exception`, after the index exists.
+  Grant `indices:admin/analyze` and rerun bootstrap. Do not rebuild the index.
+- `schema_mismatch` with detail `literal_trigram_analysis` means the stored
+  analyzer settings or probed token positions are wrong. Rebuild a clean v2
+  index from canonical data before cutover.
 
 The [adapter configuration](search-and-runtime-adapters.md) describes the
 other runtime settings and bounded backend errors.
