@@ -185,11 +185,33 @@ export const OPENSEARCH_MAPPINGS = Object.freeze({
 
 const analyzed = { type: "text", analyzer: "standard" } as const;
 const wildcard = { type: "wildcard" } as const;
-const literalTrigrams = { type: "text", analyzer: "literal_trigrams", norms: false } as const;
+const LITERAL_TRIGRAMS = "literal_trigrams";
+const literalTrigrams = { type: "text", analyzer: LITERAL_TRIGRAMS, index_options: "positions", norms: false } as const;
 const v2Analysis = {
-  analyzer: { literal_trigrams: { type: "custom", tokenizer: "literal_trigrams" } },
-  tokenizer: { literal_trigrams: { type: "ngram", min_gram: 3, max_gram: 3 } },
+  analyzer: { [LITERAL_TRIGRAMS]: { type: "custom", tokenizer: LITERAL_TRIGRAMS } },
+  tokenizer: { [LITERAL_TRIGRAMS]: { type: "ngram", min_gram: 3, max_gram: 3 } },
 };
+
+/** A tokenizer with word breaks or filters would change the exact phrase
+ * semantics even when its mapped analyzer still has the expected name. */
+function hasLiteralTrigramSettings(settings: Record<string, unknown>): boolean {
+  const analyzer = `index.analysis.analyzer.${LITERAL_TRIGRAMS}.`;
+  const tokenizer = `index.analysis.tokenizer.${LITERAL_TRIGRAMS}.`;
+  const expected = {
+    [`${analyzer}type`]: v2Analysis.analyzer[LITERAL_TRIGRAMS].type,
+    [`${analyzer}tokenizer`]: v2Analysis.analyzer[LITERAL_TRIGRAMS].tokenizer,
+    [`${tokenizer}type`]: v2Analysis.tokenizer[LITERAL_TRIGRAMS].type,
+    [`${tokenizer}min_gram`]: String(v2Analysis.tokenizer[LITERAL_TRIGRAMS].min_gram),
+    [`${tokenizer}max_gram`]: String(v2Analysis.tokenizer[LITERAL_TRIGRAMS].max_gram),
+  };
+  if (!Object.entries(expected).every(([key, value]) => settings[key] === value)) return false;
+  const emptyLists = new Set([`${analyzer}filter`, `${analyzer}char_filter`, `${tokenizer}token_chars`]);
+  return Object.entries(settings).every(([key, value]) =>
+    (!key.startsWith(analyzer) && !key.startsWith(tokenizer)) ||
+    Object.hasOwn(expected, key) ||
+    (emptyLists.has(key) && Array.isArray(value) && value.length === 0),
+  );
+}
 
 export const OPENSEARCH_V2_MAPPINGS = Object.freeze({
   dynamic: "strict",
@@ -235,8 +257,9 @@ function relevanceQuery(q: string) {
  * The tokenizer indexes punctuation and whitespace alongside letters. */
 function v2ExactFilter(folded: string) {
   const long = new TextEncoder().encode(folded).length > WILDCARD_MAX_LITERAL_BYTES;
+  const phrase = { query: folded, analyzer: LITERAL_TRIGRAMS };
   const should = long
-    ? [{ match_phrase: { content_trigrams: folded } }, { match_phrase: { title_trigrams: folded } }]
+    ? [{ match_phrase: { content_trigrams: phrase } }, { match_phrase: { title_trigrams: phrase } }]
     : [{ wildcard: { content_prefix_folded: { value: wildcardLiteral(folded) } } },
        { wildcard: { task_title_folded: { value: wildcardLiteral(folded) } } }];
   return { bool: { should, minimum_should_match: 1 } };
@@ -686,28 +709,37 @@ export function createOpenSearchSearchIndex(config: OpenSearchSearchIndexConfig)
         context,
         { accept: [400] },
       );
-      if (created.status === 400) {
+      const existing = created.status === 400;
+      if (existing) {
         const type = (created.body as { error?: { type?: unknown } } | undefined)?.error?.type;
         if (type !== "resource_already_exists_exception") {
           if (v2 && type === "mapper_parsing_exception") throw new SearchIndexError("unsupported", false, "wildcard_field_mapping");
           throw new SearchIndexError("unavailable", false, "http_400");
         }
-        // Existing index: the same mapping must apply cleanly (a conflict is a 400).
+      }
+      const verifySettings = async () => {
+        // These settings affect writes and matching. Leave changes to the operator.
+        const response = await request("GET", `${index}/_settings${v2 ? "" : "/index.gc_deletes"}?flat_settings=true`, undefined, context);
+        const entries = Object.values((response.body ?? {}) as Record<string, { settings?: Record<string, unknown> } | undefined>);
+        if (entries.length !== 1) invalidReply();
+        const actual = entries[0]?.settings ?? {};
+        const gcDeletes = actual["index.gc_deletes"];
+        if (typeof gcDeletes !== "string" || !ZERO_GC_DELETES.has(gcDeletes)) {
+          throw new SearchIndexError("schema_mismatch", false, "gc_deletes");
+        }
+        if (v2 && actual["index.number_of_shards"] !== String(numberOfShards)) {
+          throw new SearchIndexError("schema_mismatch", false, "number_of_shards");
+        }
+        if (v2 && !hasLiteralTrigramSettings(actual)) {
+          throw new SearchIndexError("schema_mismatch", false, "literal_trigram_analysis");
+        }
+      };
+      if (v2) await verifySettings();
+      if (existing) {
         const merged = await request("PUT", `${index}/_mapping`, mappings, context, { accept: [400] });
         if (merged.status === 400) throw new SearchIndexError("schema_missing", false, "mapping_conflict");
       }
-      // Verify (never apply) gc_deletes: an existing or template-created index may
-      // keep the 60s default, and the tombstone handling in upsert assumes 0.
-      const response = await request("GET", `${index}/_settings${v2 ? "" : "/index.gc_deletes"}?flat_settings=true`, undefined, context);
-      const entries = Object.values((response.body ?? {}) as Record<string, { settings?: Record<string, unknown> } | undefined>);
-      if (entries.length !== 1) invalidReply();
-      const gcDeletes = entries[0]?.settings?.["index.gc_deletes"];
-      if (typeof gcDeletes !== "string" || !ZERO_GC_DELETES.has(gcDeletes)) {
-        throw new SearchIndexError("schema_mismatch", false, "gc_deletes");
-      }
-      if (v2 && entries[0]?.settings?.["index.number_of_shards"] !== String(numberOfShards)) {
-        throw new SearchIndexError("schema_mismatch", false, "number_of_shards");
-      }
+      if (!v2) await verifySettings();
     },
 
     async upsert(docs, context) {

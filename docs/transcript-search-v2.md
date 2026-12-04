@@ -65,7 +65,7 @@ retirement. Authorization and deletion failures still fail the erasure.
    with dual erasure enabled. Keep the reader serving v1.
 2. Run the existing `session-pipeline-consumer-bootstrap` with the v2 settings
    and the same canonical object prefix. It creates the index and verifies its
-   mapping and shard settings. Then run a second
+   mapping, shard settings and literal trigram configuration. Then run a second
    `session-pipeline-consumer` with the v2 settings. Its normal stale-projection
    reconciliation finds live scopes missing v2 state, reads the canonical
    transcript, writes scrubbed rows and records completeness against the
@@ -89,6 +89,10 @@ retirement. Authorization and deletion failures still fail the erasure.
    verifying that v2 is current and no service depends on v1. Keep deletion
    permission for the retired name so a dual erasure can distinguish the
    missing index from an authorization failure.
+
+If bootstrap reports `literal_trigram_analysis`, rebuild a clean v2 index
+from canonical data before cutover. Bootstrap leaves the existing analyzer
+settings in place.
 
 The [adapter configuration](search-and-runtime-adapters.md) describes the
 other runtime settings and bounded backend errors.

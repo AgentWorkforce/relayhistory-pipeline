@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { searchIndexConformance, syntheticDoc } from "../src/search-index/conformance.js";
 import { matchesQuery, positionOf, type SearchIndexAdapter } from "../src/search-index/contracts.js";
-import { WILDCARD_MAX_LITERAL_BYTES, createOpenSearchSearchIndex, type OpenSearchDialect } from "../src/search-index/opensearch.js";
+import { OPENSEARCH_V2_MAPPINGS, WILDCARD_MAX_LITERAL_BYTES, createOpenSearchSearchIndex, type OpenSearchDialect } from "../src/search-index/opensearch.js";
 
 // Real OpenSearch / Elasticsearch run of the shared suite. Skipped unless
 // SEARCH_INDEX_OPENSEARCH_TEST_URL names a disposable, unauthenticated server
@@ -18,7 +18,7 @@ function disposable() {
   const adapter = createOpenSearchSearchIndex({ ...config, indexVersion: 2 });
   const legacy = createOpenSearchSearchIndex(config);
   return {
-    adapter, legacy,
+    adapter, legacy, name: `${prefix}-transcript-events-v2`,
     dispose: async () => {
       for (const suffix of ["", "-v2"]) {
         await fetch(`${url!.replace(/\/+$/, "")}/${prefix}-transcript-events${suffix}`, { method: "DELETE" });
@@ -45,6 +45,32 @@ if (!url) {
     }, 120_000);
     afterAll(async () => {
       await target?.dispose();
+    });
+
+    it("rejects an existing index that restricts the literal trigram tokenizer to letters", async () => {
+      const drifted = disposable();
+      try {
+        const created = await fetch(`${url!.replace(/\/+$/, "")}/${drifted.name}`, {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            settings: {
+              index: { gc_deletes: "0s", number_of_shards: 3 },
+              analysis: {
+                analyzer: { literal_trigrams: { type: "custom", tokenizer: "literal_trigrams" } },
+                tokenizer: { literal_trigrams: { type: "ngram", min_gram: 3, max_gram: 3, token_chars: ["letter"] } },
+              },
+            },
+            mappings: OPENSEARCH_V2_MAPPINGS,
+          }),
+        });
+        expect(created.ok).toBe(true);
+        await expect(drifted.adapter.ensureSchema()).rejects.toMatchObject({
+          code: "schema_mismatch", detail: "literal_trigram_analysis",
+        });
+      } finally {
+        await drifted.dispose();
+      }
     });
 
     it("bootstraps v2 alongside v1 and erases both generations", async () => {
