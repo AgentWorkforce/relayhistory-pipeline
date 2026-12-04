@@ -414,6 +414,10 @@ export interface ReadApiDeps {
    * affected. Wired by the self-host service only (lambda.ts searchSkipsPartialSessions).
    */
   searchSkipsPartialSessions?: boolean;
+  /** skip-bounded only: refuse an unbounded exclusion set, omit metadata IDs from
+   * incomplete, and recheck after the query before returning any rows. This is a
+   * request-boundary check, not atomic cross-store source/epoch verification. */
+  searchPartialSessionsBounded?: boolean;
   /**
    * READ_API_SESSION_PARTIAL_RETRYABLE=true: the FIRST page of a session-scoped read of a partial
    * session (GET /v1/sessions/:sessionId/events, canonical first page included, and GET
@@ -544,6 +548,7 @@ export interface Continuation {
  * `session_partial_unbounded` means the check found more than it lists, carries no `sessions`
  * and excludes nothing, so stale rows of a partial session may remain. Every page is checked
  * again and carries it; the response also has `X-Sessions-Read-Incomplete: <reason>`.
+ * skip-bounded returns reason-only session_partial and refuses overflow instead.
  */
 export interface SearchIncomplete {
   reason: "session_partial" | "session_partial_unbounded";
@@ -1295,9 +1300,14 @@ export function createReadApi(deps: ReadApiDeps) {
       let incomplete: SearchIncomplete | undefined;
       if (deps.searchSkipsPartialSessions === true) {
         const partials = await partialSessionsInWorkspace(pageDeps(), identity.orgId, identity.workspaceId, "skip");
-        if (partials.overflow) incomplete = { reason: "session_partial_unbounded" };
+        if (partials.overflow) {
+          if (deps.searchPartialSessionsBounded === true) throw new SearchIndexError("unavailable", true, "partial_set_overflow");
+          incomplete = { reason: "session_partial_unbounded" };
+        }
         else if (partials.sessions.length > 0) {
-          incomplete = { reason: "session_partial", sessions: partials.sessions };
+          incomplete = deps.searchPartialSessionsBounded === true
+            ? { reason: "session_partial" }
+            : { reason: "session_partial", sessions: partials.sessions };
           base.excludeSessionIds = partials.sessions;
         }
       } else if (cursor === undefined) {
@@ -1306,6 +1316,16 @@ export function createReadApi(deps: ReadApiDeps) {
         if (partials.sessions.length > 0) throw unsupported("session_partial");
       }
       const page = await gatedPage(c, base);
+      if (deps.searchSkipsPartialSessions === true && deps.searchPartialSessionsBounded === true) {
+        // The metadata and portable index can be separate stores. Refuse a page
+        // whose exclusions became undecidable or missed a newly partial session.
+        // An invalidation/repair ABA between these checks remains unobservable:
+        // this does not attest a per-hit epoch or an atomic cross-store snapshot.
+        const after = await partialSessionsInWorkspace(pageDeps(), identity.orgId, identity.workspaceId, "skip");
+        if (after.overflow) throw new SearchIndexError("unavailable", true, "partial_set_overflow");
+        const excluded = new Set(base.excludeSessionIds ?? []);
+        if (after.sessions.some(id => !excluded.has(id))) throw new SearchIndexError("unavailable", true, "partial_set_changed");
+      }
       if (belowFloor && page.nextCursor === null) {
         // First page: nothing was issued yet, so the whole read falls back.
         if (cursor === undefined) throw unsupported("history_floor");
@@ -1315,13 +1335,13 @@ export function createReadApi(deps: ReadApiDeps) {
         // Flags the page so the caller finishes it without parsing every page body.
         c.header("X-Sessions-Read-Continuation", "history_floor");
         if (incomplete) {
-          skippedPartials(c, incomplete);
+          skippedPartials(c, incomplete, base.excludeSessionIds?.length);
           return c.json({ events: page.events, nextCursor: null, continuation, incomplete, correlationId: c.get("correlationId") });
         }
         return c.json({ events: page.events, nextCursor: null, continuation, correlationId: c.get("correlationId") });
       }
       if (incomplete) {
-        skippedPartials(c, incomplete);
+        skippedPartials(c, incomplete, base.excludeSessionIds?.length);
         return c.json({ events: page.events, nextCursor: page.nextCursor, incomplete, correlationId: c.get("correlationId") });
       }
       return c.json({ events: page.events, nextCursor: page.nextCursor, correlationId: c.get("correlationId") });
@@ -1336,8 +1356,8 @@ export function createReadApi(deps: ReadApiDeps) {
    * A skipped search page's log line and header. Only on an answered page: an error after the
    * check (history floor, backend) carries neither. Counts only, never the session ids.
    */
-  function skippedPartials(c: Context, incomplete: SearchIncomplete): void {
-    log({ route: c.req.routePath, reason: `${incomplete.reason}_skipped`, status: 200, ...(incomplete.sessions ? { partial_sessions: incomplete.sessions.length } : {}), excluded_sessions: incomplete.sessions?.length ?? 0, correlation_id: c.get("correlationId") });
+  function skippedPartials(c: Context, incomplete: SearchIncomplete, excludedSessions = incomplete.sessions?.length ?? 0): void {
+    log({ route: c.req.routePath, reason: `${incomplete.reason}_skipped`, status: 200, ...(incomplete.sessions ? { partial_sessions: incomplete.sessions.length } : {}), excluded_sessions: excludedSessions, correlation_id: c.get("correlationId") });
     c.header("X-Sessions-Read-Incomplete", incomplete.reason);
   }
 

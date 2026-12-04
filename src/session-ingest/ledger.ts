@@ -1,3 +1,4 @@
+import type { DiscoveryManifest } from "./committed-discovery.ts";
 import type {CurrentCustodyPacket,CurrentCustodyAck} from "./custody-protocol.ts";
 import type {OrderedControl,OrderedControlResult} from "./control-protocol.ts";
 import type { BufferedStageSpec, BufferedStageIntent } from "./buffered-protocol.ts";
@@ -86,6 +87,9 @@ export interface RevisionConflict {
   currentDigest: string;
 }
 
+/** Persisted writer references and their original batch record positions, including newly deleted groups. */
+export interface DiscoveryRecovery { manifests: DiscoveryManifest[]; recordOrdinals: number[] }
+
 /**
  * `deleted`: the batch's sessions the user deleted from this origin (their
  * records are acknowledged and not stored, as Neon 0038's deletion filter).
@@ -100,11 +104,12 @@ export interface RevisionConflict {
 type BaseClaimResult =
   /** First sight of this batch: claimed `pending`. */
   | { kind: "claimed"; claimToken: string; deleted: [string, string][]; stale: number[]; resets: number }
-  /** A pending claim with this digest (an earlier attempt stopped part way): re-run, every step is idempotent. */
-  | { kind: "resume"; claimToken: string; deleted: [string, string][]; stale: number[]; resets: number }
+  /** A pending claim. Discovery recovery carries persisted server writer evidence: commit it without another write. */
+  | { kind: "resume"; claimToken: string; deleted: [string, string][]; stale: number[]; resets: number;
+      discoveryRecovery?: DiscoveryRecovery }
   /**
    * Every record is stale or deleted: the claim committed the batch itself in
-   * the same round trip. Nothing is written to S3 and commit is not called.
+   * the same round trip. No canonical bytes are written and commit is not called.
    */
   | { kind: "replay_fast"; deleted: [string, string][]; stale: number[]; resets: number }
   /** Committed with this digest: answer with the recomputed receipt, write nothing. */
@@ -125,6 +130,10 @@ export interface ClaimAttempt {
 export type StagedAttempt = Pick<ClaimAttempt, "batchDigest" | "claimToken">;
 
 export interface CommitInput {
+  /** Server writer results only; used exclusively by an opted-in S3 ledger. */
+  discoveryManifests?: DiscoveryManifest[];
+  /** Original batch positions of the server writer records, in records order. */
+  discoveryRecordOrdinals?: number[];
   tenant: LedgerTenant;
   originId: string;
   batchId: string;
@@ -185,6 +194,8 @@ export interface SourceControlCompleteInput { epoch: string; tenant: LedgerTenan
 /** C3 Supabase-first privacy authority head: the mirror head plus Neon's reset count (null for a selection). */
 export interface PrivacyAuthorityHead extends SourceControlHead { deleted: string | null }
 export interface Ledger {
+  /** Additive producer hints; absent by default. Not a consumer authority capability. */
+  readonly committedDiscovery?: true;
   /** True only when the atomic turn-fence migration and its ingest-only RPC are installed. */
   turnFenceCapability?(): Promise<boolean>;
   /** Register relay-turn session writers and materialize any cross-origin erasure fence. */

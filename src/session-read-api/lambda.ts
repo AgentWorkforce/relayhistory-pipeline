@@ -69,7 +69,7 @@ import { sqlRelayfacts } from "./relayfacts.ts";
  * READ_API_SESSION_SOURCES_ENABLED (exactly "true", either entry) serves GET
  * /v1/sessions/:sessionId/sources (session-sources.ts, the read role's existing session_index
  * columns); otherwise 501 `sources_not_configured`.
- * READ_API_SEARCH_PARTIAL_SESSIONS (self-host service only; unset/""/"refuse" here, "skip"
+ * READ_API_SEARCH_PARTIAL_SESSIONS (self-host service only; unset/""/"refuse" here, either skip mode
  * fails startup on this entry, see searchSkipsPartialSessions).
  * READ_API_SESSION_PARTIAL_RETRYABLE (self-host service only; unset/""/"false" here, "true"
  * fails startup on this entry, see sessionPartialRetryable).
@@ -230,14 +230,16 @@ export const READ_API_SEARCH_PARTIAL_SESSIONS_VAR = "READ_API_SEARCH_PARTIAL_SES
  * 501 `session_partial` / `session_partial_unbounded`, for a caller that falls back to
  * relayhistory. "skip" answers every page from the index without the partial sessions' rows and
  * reports them in `incomplete` (and X-Sessions-Read-Incomplete): for an install with no fallback, where the
- * refusal turns search off for the whole workspace. The hosted Lambda has that fallback, so
- * "skip" there refuses startup rather than being ignored (as factsBackends does for postgres).
+ * refusal turns search off for the whole workspace. "skip-bounded" additionally refuses an
+ * undecided set, rechecks after the query, and reports only the reason, never metadata IDs.
+ * The hosted Lambda has that fallback, so either skip mode there refuses startup rather
+ * than being ignored (as factsBackends does for postgres).
  * Anything else refuses startup, naming the variable and never its value.
  */
 export function searchSkipsPartialSessions(env: NodeJS.ProcessEnv, entry: ReadAppEntry): boolean {
   const raw = env[READ_API_SEARCH_PARTIAL_SESSIONS_VAR];
   if (raw === undefined || raw === "" || raw === "refuse") return false;
-  if (raw !== "skip") throw new Error(`session read api: ${READ_API_SEARCH_PARTIAL_SESSIONS_VAR} must be unset, "", "refuse" or "skip"`);
+  if (raw !== "skip" && raw !== "skip-bounded") throw new Error(`session read api: ${READ_API_SEARCH_PARTIAL_SESSIONS_VAR} must be unset, "", "refuse", "skip" or "skip-bounded"`);
   if (entry !== "service") throw new Error(`session read api: ${READ_API_SEARCH_PARTIAL_SESSIONS_VAR} other than "refuse" is served only by the self-host service`);
   return true;
 }
@@ -258,15 +260,15 @@ export function sessionPartialRetryable(env: NodeJS.ProcessEnv, entry: ReadAppEn
 }
 
 /**
- * READ_API_SEARCH_PARTIAL_SESSIONS=skip leaves the partial sessions' rows out of every page
+ * Both READ_API_SEARCH_PARTIAL_SESSIONS skip modes leave listed partial sessions' rows out of every page
  * (SearchQuery.excludeSessionIds). A portable adapter that does not declare the
  * `exclude_session` filter may ignore that field and serve their stale rows, so skip
  * refuses startup with it rather than answering from them. The ClickHouse binding
  * (no adapter) always excludes (queries.ts keyPredicates).
  */
-export function assertSkipExcludes(adapter: SearchServiceBinding): void {
+export function assertSkipExcludes(adapter: SearchServiceBinding, mode: "skip" | "skip-bounded" = "skip"): void {
   if (!adapter.index.capabilities().filters.includes("exclude_session"))
-    throw new Error(`session read api: ${READ_API_SEARCH_PARTIAL_SESSIONS_VAR}=skip needs a search backend that excludes sessions; ${adapter.index.backend} does not`);
+    throw new Error(`session read api: ${READ_API_SEARCH_PARTIAL_SESSIONS_VAR}=${mode} needs a search backend that excludes sessions; ${adapter.index.backend} does not`);
 }
 
 function internalSecret(env: NodeJS.ProcessEnv, name: string): string | undefined {
@@ -662,6 +664,7 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
   const selfhostReadApi = parseSelfhostReadApi(env);
   const sessionQuery = sessionQueryEnabled(env);
   const searchSkipPartial = searchSkipsPartialSessions(env, entry);
+  const searchBoundedPartial = searchSkipPartial && env[READ_API_SEARCH_PARTIAL_SESSIONS_VAR] === "skip-bounded";
   const partialRetryable = sessionPartialRetryable(env, entry);
   const loginSync = parseSelfhostLoginSync(env);
   const facts = factsBackends(env, entry);
@@ -740,7 +743,7 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
   if (entry === "service" || backend !== "clickhouse") await assertReaderRole(pool, { supabase: (env.SESSION_POSTGRES_TLS_PROFILE ?? "supabase") === "supabase" });
   const adapter = backend === "clickhouse" ? undefined : composeSearchService(composition!, { env, sql: pool, secrets: searchSecret(secret.search) }, "reader", poolTenantRunner(pool as never));
   if (adapter && await adapter.state.fromMs(new Date()) > completeSinceMs) throw new Error("read history floor is below search coverage");
-  if (searchSkipPartial && adapter) assertSkipExcludes(adapter);
+  if (searchSkipPartial && adapter) assertSkipExcludes(adapter, searchBoundedPartial ? "skip-bounded" : "skip");
   // The self-host service only: canonical S3 (LOCKER_*) behind timing, turns,
   // metadata and catalog. The hosted Lambda never builds it (those routes keep
   // their 501 `*_not_configured` there).
@@ -797,6 +800,7 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
     ...eventMessageIdDeps(env, canonical?.turns),
     ...(sessionQuery ? { sessionQuery: true } : {}),
     ...(searchSkipPartial ? { searchSkipsPartialSessions: true } : {}),
+    ...(searchBoundedPartial ? { searchPartialSessionsBounded: true } : {}),
     ...(partialRetryable ? { sessionPartialRetryable: true } : {}),
     ...outputDeps,
     ...digestDeps,

@@ -68,6 +68,10 @@
  * Refused (LedgerUnavailableError, never a fallback): buffered acceptance, the staged fan-out, Babysitter
  * retention, frozen-supabase custody and every source/privacy-authority call, and acquisition grants.
  */
+import { discoveryDigest, discoveryKey, discoveryRecordGroup, discoveryRawGroups, validDiscoveryMembership, validCanonical, validDiscoveryIntent, validDiscoveryManifest, validDiscoveryOrdinals, DISCOVERY_MAX_BYTES, DISCOVERY_MAX_MANIFESTS,
+  type DiscoveryCanonical, type DiscoveryIntent, type DiscoveryMembership, type CommittedDiscovery } from "./committed-discovery.ts";
+import { parseSessionKey } from "../shared/vendor.ts";
+import { layoutComponent } from "../shared/layout-component.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { isObjectStoreError, objectKey, readAll, type ObjectStore, type ObjectVersion } from "../shared/vendor.ts";
 import { admissionUserDir } from "./async-admission.ts";
@@ -225,6 +229,18 @@ export interface FenceDoc {
 export type FenceRead = { state: "absent" } | { state: "present"; fence: FenceDoc; version: ObjectVersion };
 
 export interface BatchDoc {
+  /** Present only for opt-in discovery attempts, persisted before revision merges. */
+  discovery?: DiscoveryIntent;
+  /** Exact writer membership, committed atomically with the matching intent. */
+  discoveryMembership?: DiscoveryMembership;
+  /** Original stale ordinals, before this attempt can merge its own revisions. */
+  discoveryStale?: number[];
+  /** Store identity selected before the first canonical write. */
+  discoveryCanonical?: DiscoveryCanonical;
+  /** Original batch size bounds server writer positions at commit. */
+  discoveryRecordCount?: number;
+  /** Intended live, non-stale positions selected by the original claim. */
+  discoveryWriteOrdinals?: number[];
   v: 1;
   originId: string;
   batchId: string;
@@ -352,12 +368,38 @@ export function validFence(v: unknown): v is FenceDoc {
   return o === undefined || (isObject(o) && str(o.epoch) && typeof o.version === "string" && /^[1-9][0-9]{0,18}$/.test(o.version) && str(o.digest)
     && (o.kind === "selection" || o.kind === "reset") && (o.result === null || count(o.result)) && (o.requestId === undefined || mapKey(o.requestId)));
 }
+const matchingEpochs = (candidate: Record<string, number>, snapshot: Record<string, unknown>) =>
+  Object.entries(candidate).every(([k, n]) => Object.hasOwn(snapshot, k) && snapshot[k] === n);
+const coversOrdinals = (available: readonly number[], required: readonly number[]) => {
+  const positions = new Set(available);
+  return required.every((i) => positions.has(i));
+};
+const validWriteOrdinals = (v: unknown, stale: unknown, total: unknown): v is number[] =>
+  validDiscoveryOrdinals(v) && v.length > 0 && validDiscoveryOrdinals(stale)
+  && typeof total === "number" && count(total) && v.every((i) => i < total && !stale.includes(i));
+const sameCanonical = (a: DiscoveryCanonical | undefined, b: DiscoveryCanonical | undefined) =>
+  a !== undefined && b !== undefined && a.provider === b.provider && a.bucket === b.bucket && a.keyRoot === b.keyRoot;
 export function validBatch(v: unknown): v is BatchDoc {
   return isObject(v) && v.v === 1 && str(v.originId) && str(v.batchId) && typeof v.digest === "string" && HEX64.test(v.digest)
     && typeof v.receiptId === "string" && /^rhr_[0-9a-f]{64}$/.test(v.receiptId) && (v.state === "pending" || v.state === "committed")
     && (v.claimToken === null || (typeof v.claimToken === "string" && TOKEN.test(v.claimToken))) && count(v.fenceVersion)
     && (v.fenceInstance === null || (typeof v.fenceInstance === "string" && TOKEN.test(v.fenceInstance))) && count(v.resets)
-    && isObject(v.epochs) && Object.entries(v.epochs).every(([k, n]) => HEX32.test(k) && count(n));
+    && isObject(v.epochs) && Object.entries(v.epochs).every(([k, n]) => HEX32.test(k) && count(n))
+    && (v.discoveryStale === undefined || validDiscoveryOrdinals(v.discoveryStale))
+    && (v.discoveryRecordCount === undefined || (v.discoveryStale !== undefined && count(v.discoveryRecordCount)))
+    && (v.discoveryWriteOrdinals === undefined || validWriteOrdinals(v.discoveryWriteOrdinals, v.discoveryStale, v.discoveryRecordCount))
+    && (v.discoveryCanonical === undefined || (v.discoveryStale !== undefined && validCanonical(v.discoveryCanonical)))
+    && (v.discovery === undefined || (Array.isArray(v.discoveryStale) && validDiscoveryIntent(v.discovery)
+      && v.discovery.candidate.originId === v.originId && v.discovery.candidate.batchId === v.batchId
+      && v.discovery.candidate.batchDigest === v.digest && v.discovery.candidate.claimToken === v.claimToken
+      && v.discovery.candidate.fenceInstance === v.fenceInstance && v.discovery.candidate.fenceVersion === v.fenceVersion
+      && v.discovery.candidate.resets === v.resets
+      && matchingEpochs(v.discovery.candidate.epochs, v.epochs)
+      && (v.discoveryCanonical === undefined || sameCanonical(v.discovery.candidate.canonical, v.discoveryCanonical))
+      && JSON.stringify(v.discovery.candidate.excludedRecordOrdinals) === JSON.stringify(v.discoveryStale)))
+    && (v.discoveryMembership === undefined || (validDiscoveryMembership(v.discoveryMembership, v.discovery as DiscoveryIntent | undefined,
+      v.discoveryStale as number[] | undefined, v.discoveryRecordCount as number | undefined)
+      && (v.discoveryWriteOrdinals === undefined || coversOrdinals(v.discoveryWriteOrdinals as number[], v.discoveryMembership.writtenRecordOrdinals))));
 }
 const entryOk = (r: unknown): r is IndexEntry => Array.isArray(r) && r.length === 6 && Number.isSafeInteger(r[0]) && (r[0] as number) >= 1 && (r[1] === null || str(r[1]))
   && (r[2] === null || (typeof r[2] === "string" && HEX64.test(r[2]))) && (r[3] === null || (typeof r[3] === "string" && HEX32.test(r[3]))) && count(r[4]) && count(r[5]);
@@ -575,6 +617,12 @@ async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) 
   return out;
 }
 
+function discoveryRecordGroups(records: LedgerRecord[], code = "ledger_discovery_input_refused") {
+  const groups = discoveryRawGroups(records);
+  if (!groups) throw new LedgerUnavailableError(code);
+  return groups;
+}
+
 // ---- claim judging (module level: the log-mode admission reuses the exact legacy rules) ----
 
 /** Every distinct (source, session) the batch names: its session list and its records' sessions (SQL's UNION). */
@@ -627,6 +675,8 @@ export function judge(input: Pick<ClaimInput, "originId" | "sessions" | "records
 // ---- the ledger ----
 
 export interface S3LedgerOptions {
+  /** Default absent. Producer hints only: no queue, environment switch or consumer authority. */
+  committedDiscovery?: { canonical: DiscoveryCanonical };
   /** Only inline acceptance: "buffered" refuses at construction. */
   acceptanceMode?: IngestAcceptanceMode;
   /** CAS attempts per object before `ledger_*_contended` (default 8, as the manifest and the journal). */
@@ -936,6 +986,9 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
   const io = s3LedgerObjects(store, keyRoot, opts);
   const { attempts, parallel, backoff, nowMs, keysFor, readFence, editFence, readIndex, mergeIndex, readOwner, registerOwner, writeRearm } = io;
   const newToken = opts.newToken ?? randomUUID;
+  const configuredCanonical = opts.committedDiscovery ? { ...opts.committedDiscovery.canonical } : undefined;
+  if (configuredCanonical && !validCanonical(configuredCanonical)) throw new LedgerUnavailableError("ledger_s3_options_refused");
+  const discoveryCanonical = configuredCanonical ? { provider: configuredCanonical.provider, bucket: configuredCanonical.bucket, keyRoot: configuredCanonical.keyRoot } : undefined;
   const claimCompletesResets = opts.claimCompletesResets ?? true;
   /** logModeGuard: the stream's log mode marker, read beside the first reads; absent when the guard is off. */
   const logModeRead = (tenant: LedgerTenant, originId: string): Promise<boolean> =>
@@ -990,6 +1043,19 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
       throw new LedgerUnavailableError("ledger_input_refused");
     checkRecords(input.records);
   }
+  // The marker must stand before a fenced commit retires its settled writer.
+  // Keep the original raw group and generation; layout-normalized aliases are not ownership.
+  async function rearmWrittenGroups(tenant: LedgerTenant, originId: string, snapshot: Pick<BatchDoc, "epochs" | "resets">, list: [string, string][]): Promise<void> {
+    if (list.some(([s, id]) => !Object.hasOwn(snapshot.epochs, sessionKeyHash(s, id))))
+      throw new LedgerUnavailableError("ledger_batch_record_invalid");
+    const keys = keysFor(tenant), machineId = liveMachineId(tenant.workspaceId, originId, tenant.userId);
+    await mapLimit(list, parallel, async ([s, id]) => {
+      await writeRearm(keys.rearm(originId, s, id), { originId, source: s, sessionId: id, machineId, workspaceId: tenant.workspaceId });
+      await registerOwner(keys.owner(originId, s, id), { v: 1, originId, source: s, sessionId: id,
+        epoch: snapshot.epochs[sessionKeyHash(s, id)]!, resets: snapshot.resets, machineId });
+    });
+  }
+
   function checkRecords(records: LedgerRecord[]): void {
     if (!Array.isArray(records) || !records.every((r) => isObject(r) && str(r.source) && (r.sessionId === null || str(r.sessionId)) && str(r.recordId) && str(r.revisionId)
       && Number.isSafeInteger(r.revision) && r.revision >= 1 && typeof r.digest === "string" && HEX64.test(r.digest)))
@@ -1175,6 +1241,8 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
     registerBabysitterRetention: unsupported("babysitter_retention"),
     babysitterRetentionWritten: unsupported("babysitter_retention"),
 
+    ...(discoveryCanonical ? { committedDiscovery: true as const } : {}),
+
     async claim(input: ClaimInput): Promise<ClaimResult> {
       checkClaimInput(input);
       const keys = keysFor(input.tenant);
@@ -1195,12 +1263,23 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
         // (a) A known batch id: its receipt, a resume, or a batch-id 409.
         if (stored) {
           if (stored.doc.originId !== input.originId || stored.doc.batchId !== input.batchId) throw new LedgerUnavailableError("ledger_batch_record_invalid");
+          if (stored.doc.discovery && (stored.doc.discovery.candidate.batchKey !== batchKey
+            || stored.doc.discovery.candidate.tenant.orgId !== input.tenant.orgId
+            || stored.doc.discovery.candidate.tenant.workspaceId !== input.tenant.workspaceId || stored.doc.discovery.candidate.tenant.userId !== input.tenant.userId))
+            throw new LedgerUnavailableError("ledger_batch_record_invalid");
           if (stored.doc.digest !== input.batchDigest) return { kind: "batch_conflict", currentDigest: stored.doc.digest };
           if (stored.doc.state === "committed") return { kind: "replay", receiptId: stored.doc.receiptId };
         }
         // (b) + (c): the fence, then the stored revisions of what is left.
         if (readR.status === "rejected") throw readR.reason;
-        const read = readR.value;
+        let read = readR.value;
+        // Discovery recovery needs a stable incarnation even before the first privacy control.
+        // Create-only anchoring preserves the existing ABA refusal; a racing control wins its CAS.
+        if (discoveryCanonical && read.state === "absent") {
+          await casPut(store, keys.fence, newFence(), undefined);
+          read = await readFence(keys.fence);
+          if (read.state === "absent") { await backoff(attempt); continue; }
+        }
         const fence = admissionView(read);
         // An ordered reset SQL has not decided yet (s3ControlMirror): no claim until its verdict lands (fail closed).
         if (hasPendingReset(fence)) throw new LedgerUnavailableError("ledger_control_pending");
@@ -1215,8 +1294,54 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
         }
         const judged = judge(input, keys, fence, await readShards(input, keys, liveRecords(input, fence)));
         if (judged.twins > 0) return { kind: "revision_conflict", conflicts: judged.conflicts, count: judged.twins };
+        // A pre-feature pending attempt has no durable original write set. Enabling discovery
+        // cannot reconstruct it from revision indexes that may already include its own merge.
+        if (discoveryCanonical && stored && stored.doc.discoveryStale === undefined)
+          throw new LedgerUnavailableError("ledger_discovery_legacy_pending");
+        if (stored?.doc.discoveryStale !== undefined && !discoveryCanonical) throw new LedgerUnavailableError("ledger_discovery_required");
+        if (stored?.doc.discoveryStale !== undefined && discoveryCanonical
+          && !sameCanonical(stored.doc.discoveryCanonical, discoveryCanonical))
+          throw new LedgerUnavailableError("ledger_discovery_canonical_mismatch");
+        // Revision indexes cannot tell whether an interrupted attempt wrote its canonical bytes.
+        // The writer's batch-digest window is finite, so never run it again from a stale mask.
+        // A persisted intent proves the original writer completed; resume that exact commit/token.
+        // Even all-deleted input needs this proof: an outstanding PUT may land after
+        // any marker the retry arms has already been swept. Never retire that writer.
+        const recoveringDiscovery = stored?.doc.discoveryStale !== undefined;
+        if (recoveringDiscovery) {
+          const previous = stored!.doc;
+          if (!previous.discovery) throw new LedgerUnavailableError("ledger_discovery_recovery_unproven");
+          const proof = previous.discovery.candidate;
+          const ordinals = previous.discoveryMembership?.writtenRecordOrdinals;
+          if (!ordinals) throw new LedgerUnavailableError("ledger_discovery_membership_unproven");
+          if (ordinals.some((i) => i >= input.records.length)) throw new LedgerUnavailableError("ledger_batch_record_invalid");
+          const groups = discoveryRecordGroups(ordinals.map((i) => input.records[i]!), "ledger_batch_record_invalid");
+          const captured = new Set(proof.manifests.map((r) => { const loc = parseSessionKey(r.key);
+            if (!loc) throw new LedgerUnavailableError("ledger_batch_record_invalid");
+            return JSON.stringify([loc.harness, loc.sessionId]); }));
+          if (captured.size !== groups.size || [...captured].some((g) => !groups.has(g)))
+            throw new LedgerUnavailableError("ledger_batch_record_invalid");
+          const capturedPairs = [...groups.values()].filter((raw): raw is [string, string] => raw !== null);
+          const rawEpochs = new Set(capturedPairs.map(([source, id]) => sessionKeyHash(source, id)));
+          if (rawEpochs.size !== Object.keys(proof.epochs).length || Object.keys(proof.epochs).some((k) => !rawEpochs.has(k)))
+            throw new LedgerUnavailableError("ledger_batch_record_invalid");
+          if (previous.fenceInstance !== instanceOf(read) || previous.resets !== fence.resets
+            || capturedPairs.some(([source, id]) =>
+              !judged.deletedSet.has(pairId(source, id)) && previous.epochs[sessionKeyHash(source, id)] !== fenceEpoch(fence, input.originId, sessionKeyHash(source, id))))
+            throw new LedgerUnavailableError("ledger_discovery_recovery_fenced");
+          if (proof.canonical.provider !== discoveryCanonical!.provider || proof.canonical.bucket !== discoveryCanonical!.bucket
+            || proof.canonical.keyRoot !== discoveryCanonical!.keyRoot)
+            throw new LedgerUnavailableError("ledger_discovery_canonical_mismatch");
+          if (previous.discoveryStale!.some((i) => i >= input.records.length)) throw new LedgerUnavailableError("ledger_batch_record_invalid");
+          return { kind: "resume", claimToken: proof.claimToken, deleted: judged.deleted, stale: [...previous.discoveryStale!], resets: previous.resets,
+            discoveryRecovery: { manifests: proof.manifests.map((r) => ({ ...r, version: { ...r.version } })),
+              recordOrdinals: [...ordinals] } };
+        }
+        const recoveredStale = judged.stale;
+        if (recoveredStale.some((i) => i >= input.records.length)) throw new LedgerUnavailableError("ledger_batch_record_invalid");
+        const fast = judged.fast;
         const pairs = batchPairs(input.sessions, input.records);
-        if (!judged.fast) {
+        if (!fast) {
           // (c') Ownership (ingest_session_ownership) BEFORE any canonical write: a reset that begins after this
           // lists these sessions. Then the fence again: if it moved meanwhile (a reset could have listed before
           // the stubs landed), claim again under the new fence rather than carry a generation it outran.
@@ -1237,15 +1362,18 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
           })) { await backoff(attempt); continue; }
         }
         // (d) The claim; committed at once when nothing needs writing (replay_fast).
-        const token = judged.fast ? null : newToken();
+        const token = fast ? null : newToken();
         const epochs: Record<string, number> = {};
         for (const [s, id] of pairs) { const k = sessionKeyHash(s, id); epochs[k] = fenceEpoch(fence, input.originId, k); }
         const doc: BatchDoc = { v: 1, originId: input.originId, batchId: input.batchId, digest: input.batchDigest, receiptId: input.receiptId,
-          state: judged.fast ? "committed" : "pending", claimToken: token, fenceVersion: fence.version, fenceInstance: instanceOf(read), resets: fence.resets, epochs };
+          state: fast ? "committed" : "pending", claimToken: token, fenceVersion: fence.version, fenceInstance: instanceOf(read), resets: fence.resets, epochs,
+          ...(discoveryCanonical && !fast ? { discoveryStale: recoveredStale, discoveryCanonical: { ...discoveryCanonical }, discoveryRecordCount: input.records.length,
+            discoveryWriteOrdinals: input.records.flatMap((r, i) => !recoveredStale.includes(i)
+              && (r.sessionId === null || !judged.deletedSet.has(pairId(r.source, r.sessionId))) ? [i] : []) } : {}) };
         // A lost create or CAS is a concurrent claim of this batch id: answer as a retry would.
         if (!(await casPut(store, batchKey, doc, stored?.version))) { await backoff(attempt); continue; }
-        const base = { deleted: judged.deleted, stale: judged.stale, resets: fence.resets };
-        if (judged.fast) return { kind: "replay_fast", ...base };
+        const base = { deleted: judged.deleted, stale: recoveredStale, resets: fence.resets };
+        if (fast) return { kind: "replay_fast", ...base };
         return { kind: stored ? "resume" : "claimed", claimToken: token!, ...base };
       }
       throw new LedgerUnavailableError("ledger_batch_contended");
@@ -1268,13 +1396,23 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
       // A stream switched to log mode between this claim and its commit never gets a legacy commit (logModeGuard).
       refuseLogMode(modeR);
       if (storedR.status === "rejected") throw storedR.reason;
-      const stored = storedR.value;
+      let stored = storedR.value;
       if (!stored || stored.doc.digest !== input.batchDigest || stored.doc.originId !== input.originId || stored.doc.batchId !== input.batchId)
         throw new LedgerUnavailableError("ledger_no_claim");
+      if (stored.doc.discovery && (stored.doc.discovery.candidate.batchKey !== batchKey
+        || stored.doc.discovery.candidate.tenant.orgId !== input.tenant.orgId || stored.doc.discovery.candidate.tenant.workspaceId !== input.tenant.workspaceId
+        || stored.doc.discovery.candidate.tenant.userId !== input.tenant.userId)) throw new LedgerUnavailableError("ledger_batch_record_invalid");
       if (stored.doc.claimToken !== input.claimToken) throw new LedgerUnavailableError("ledger_attempt_superseded");
       // Already committed by this attempt (a commit retried after its answer was lost): idempotent.
       if (stored.doc.state === "committed") return { rearmed: 0 };
-      const snapshot = stored.doc;
+      let snapshot = stored.doc;
+      // The claim, not the process that happens to receive commit, chose discovery mode.
+      // In particular discoveryStale can exist before the first intent PUT succeeds.
+      if (snapshot.discoveryStale !== undefined && !discoveryCanonical) throw new LedgerUnavailableError("ledger_discovery_required");
+      if (snapshot.discoveryStale === undefined && discoveryCanonical) throw new LedgerUnavailableError("ledger_discovery_legacy_pending");
+      if (snapshot.discovery && !snapshot.discoveryMembership) throw new LedgerUnavailableError("ledger_discovery_membership_unproven");
+      if (discoveryCanonical && !sameCanonical(snapshot.discoveryCanonical, discoveryCanonical))
+        throw new LedgerUnavailableError("ledger_discovery_canonical_mismatch");
       const pairs = batchPairs(input.sessions, input.records);
       if (pairs.some(([s, id]) => !Object.hasOwn(snapshot.epochs, sessionKeyHash(s, id)))) throw new LedgerUnavailableError("ledger_attempt_mismatch");
 
@@ -1294,22 +1432,113 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
       // (rearm-sweeper.ts derivedMachine). `input.machineId` was checked against the tenant above. The stub keeps its
       // generation (registerOwner); one missing is written at the claim's. Distinct raw workspace ids never share a stub
       // (admissionUserDir hashes the RAW id), so a machine conflict here is a corrupt or forged stub, which it refuses.
-      const rearm = (list: [string, string][]) => mapLimit(list, parallel, async ([s, id]) => {
-        const sk = sessionKeyHash(s, id);
-        await writeRearm(keys.rearm(input.originId, s, id), { originId: input.originId, source: s, sessionId: id, machineId: input.machineId,
-          workspaceId: input.tenant.workspaceId });
-        await registerOwner(keys.owner(input.originId, s, id), { v: 1, originId: input.originId, source: s, sessionId: id,
-          epoch: snapshot.epochs[sk]!, resets: snapshot.resets, machineId: input.machineId });
-      });
+      const rearm = (list: [string, string][]) => rearmWrittenGroups(input.tenant, input.originId, snapshot, list);
 
       // 1. The fence (read above, after the canonical writes), and re-arm markers for what it reached, BEFORE any
       //    index merge.
       if (fenceR.status === "rejected") throw fenceR.reason;
       const first = fencedBy(fenceR.value);
+      if (discoveryCanonical && instanceOf(fenceR.value) !== snapshot.fenceInstance) {
+        // A recreated fence is not proof of the original writes' privacy generation.
+        await rearm(pairs);
+        throw new LedgerUnavailableError("ledger_discovery_recovery_fenced");
+      }
       await rearm(first.fenced);
       // 2. The written revisions become stored (see mergeIndex), stamped with the CLAIM's generation: a disable or
       //    reset that lands after the fence read makes them stale at once.
       const firstSet = new Set(first.fenced.map(([s, id]) => pairId(s, id)));
+      if (discoveryCanonical && input.discoveryManifests !== undefined) {
+        const canonical = discoveryCanonical;
+        const refs = input.discoveryManifests;
+        const ordinals = input.discoveryRecordOrdinals;
+        if (!validDiscoveryOrdinals(ordinals) || ordinals.length !== input.records.length || snapshot.discoveryRecordCount === undefined
+          || ordinals.some((i) => i >= snapshot.discoveryRecordCount! || snapshot.discoveryStale!.includes(i))) throw new LedgerUnavailableError("ledger_discovery_input_refused");
+        const expected = snapshot.discoveryMembership?.writtenRecordOrdinals ?? snapshot.discoveryWriteOrdinals;
+        if (!expected) throw new LedgerUnavailableError("ledger_discovery_membership_unproven");
+        // Account for the complete original plan or current proof before removing deleted groups.
+        if (!coversOrdinals(ordinals, expected)
+          || (snapshot.discoveryWriteOrdinals && !coversOrdinals(snapshot.discoveryWriteOrdinals, ordinals)))
+          throw new LedgerUnavailableError("ledger_attempt_superseded");
+        const allowed = discoveryRecordGroups(input.records);
+        if (!Array.isArray(refs) || refs.length > DISCOVERY_MAX_MANIFESTS || !refs.every(validDiscoveryManifest)
+          || new Set(refs.map((r) => r.key)).size !== refs.length) throw new LedgerUnavailableError("ledger_discovery_input_refused");
+        if (refs.length !== allowed.size) throw new LedgerUnavailableError("ledger_discovery_input_refused");
+        const seen = new Set<string>();
+        const eligible = refs.filter((r) => {
+          const loc = parseSessionKey(r.key);
+          if (!loc || loc.prefix !== `${canonical.keyRoot}/${input.tenant.orgId}` || loc.workspaceId !== layoutComponent(input.tenant.workspaceId)
+            || loc.machineId !== input.machineId || loc.rest !== "manifest.json" || !allowed.has(JSON.stringify([loc.harness, loc.sessionId])))
+            throw new LedgerUnavailableError("ledger_discovery_input_refused");
+          const group = JSON.stringify([loc.harness, loc.sessionId]);
+          if (seen.has(group)) throw new LedgerUnavailableError("ledger_discovery_input_refused");
+          seen.add(group);
+          const raw = allowed.get(group);
+          if (raw === undefined) throw new LedgerUnavailableError("ledger_discovery_input_refused");
+          return raw === null || !firstSet.has(pairId(raw[0], raw[1]));
+        }).map((r) => ({ key: r.key, version: { ...r.version }, revision: r.revision })).sort((a, b) => byteCompare(a.key, b.key));
+        const deletedReference = (r: CommittedDiscovery["manifests"][number]) => {
+          const loc = parseSessionKey(r.key);
+          const raw = loc ? allowed.get(JSON.stringify([loc.harness, loc.sessionId])) : undefined;
+          return !!raw && firstSet.has(pairId(raw[0], raw[1])) && first.deleted.has(pairId(raw[0], raw[1]))
+            && (!snapshot.discovery || Object.hasOwn(snapshot.discovery.candidate.epochs, sessionKeyHash(raw[0], raw[1])));
+        };
+        // Keep original writer evidence. A deletion may only narrow it after re-arm;
+        // a reset, re-enable, changed reference or new group cannot promote this attempt.
+        if (eligible.length) {
+          const eligibleGroups = new Set(eligible.map((r) => { const loc = parseSessionKey(r.key)!; return JSON.stringify([loc.harness, loc.sessionId]); }));
+          const candidate: CommittedDiscovery = { v: 1, tenant: { ...input.tenant }, originId: input.originId, batchId: input.batchId,
+            batchDigest: input.batchDigest, batchKey, claimToken: input.claimToken, fenceInstance: snapshot.fenceInstance,
+            fenceVersion: snapshot.fenceVersion, resets: snapshot.resets,
+            epochs: Object.fromEntries([...eligibleGroups].flatMap((g) => { const raw = allowed.get(g)!;
+              if (raw === null) return [];
+              const k = sessionKeyHash(raw[0], raw[1]); return [[k, snapshot.epochs[k]!]];
+            })), canonical: { ...canonical },
+            manifests: eligible, excludedRecordOrdinals: [...(snapshot.discoveryStale ?? [])],
+            discoveredAtMs: snapshot.discovery?.candidate.discoveredAtMs ?? nowMs(), creation: { kind: "unknown" } };
+          if (!count(candidate.discoveredAtMs) || candidate.discoveredAtMs > 8_640_000_000_000_000 || Buffer.byteLength(JSON.stringify(candidate)) > DISCOVERY_MAX_BYTES)
+            throw new LedgerUnavailableError("ledger_discovery_input_refused");
+          const intent: DiscoveryIntent = { digest: discoveryDigest(candidate), key: discoveryKey(keyRoot, candidate), candidate };
+          const membership: DiscoveryMembership = { intentDigest: intent.digest,
+            writtenRecordOrdinals: input.records.flatMap((r, i) => eligibleGroups.has(discoveryRecordGroup(r)) ? [ordinals[i]!] : []) };
+          if (!validDiscoveryIntent(intent) || !validDiscoveryMembership(membership, intent, snapshot.discoveryStale, snapshot.discoveryRecordCount))
+            throw new LedgerUnavailableError("ledger_discovery_input_refused");
+          const changed = snapshot.discovery && (JSON.stringify(snapshot.discovery) !== JSON.stringify(intent)
+            || JSON.stringify(snapshot.discoveryMembership) !== JSON.stringify(membership));
+          if (changed) {
+            const prior = snapshot.discovery!.candidate;
+            const { manifests: _oldRefs, epochs: _oldEpochs, ...oldScope } = prior;
+            const { manifests: _newRefs, epochs: _newEpochs, ...newScope } = candidate;
+            const removed = prior.manifests.filter((r) => !eligible.some((n) => JSON.stringify(n) === JSON.stringify(r)));
+            const deletedOnly = removed.length > 0 && membership.writtenRecordOrdinals.every((i) => snapshot.discoveryMembership!.writtenRecordOrdinals.includes(i))
+              && eligible.every((r) => prior.manifests.some((n) => JSON.stringify(n) === JSON.stringify(r)))
+              && removed.every(deletedReference);
+            if (JSON.stringify(oldScope) !== JSON.stringify(newScope) || !deletedOnly)
+              throw new LedgerUnavailableError("ledger_attempt_superseded");
+          }
+          if (!snapshot.discovery || changed) {
+            if (!(await casPut(store, batchKey, { ...snapshot, discovery: intent, discoveryMembership: membership }, stored.version))) throw new LedgerUnavailableError("ledger_attempt_superseded");
+            const updated = await readDoc(store, batchKey, validBatch, "ledger_batch_record_invalid");
+            if (!updated || updated.doc.claimToken !== input.claimToken || updated.doc.discovery?.digest !== intent.digest
+              || JSON.stringify(updated.doc.discoveryMembership) !== JSON.stringify(membership))
+              throw new LedgerUnavailableError("ledger_attempt_superseded");
+            stored = updated;
+            snapshot = updated.doc;
+          }
+        } else if (snapshot.discovery) {
+          if (!snapshot.discovery.candidate.manifests.every(deletedReference))
+            throw new LedgerUnavailableError("ledger_attempt_superseded");
+          // Every captured write has been deleted and rearmed above. Retire its hint
+          // only in the final committed CAS, so a failed CAS keeps recovery evidence.
+          // Live input that was originally stale must not reopen the canonical writer.
+          const { discovery: _obsoleteIntent, discoveryMembership: _obsoleteMembership, ...retired } = snapshot;
+          snapshot = retired;
+        }
+      } else if (snapshot.discovery || discoveryCanonical) {
+        // Every opted-in commit requires server writer refs. This also refuses unqualified
+        // staged/fan-out commits, whose empty revision list must not ACK without a hint.
+        throw new LedgerUnavailableError("ledger_discovery_input_refused");
+      }
+
       const groups = new Map<string, IndexEntryInput[]>();
       for (const r of input.records) {
         if (r.sessionId !== null && firstSet.has(pairId(r.source, r.sessionId))) continue;
@@ -1324,10 +1553,22 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
       // A fenced session the fence no longer deletes (re-enabled since the claim): SQL's invalidated.
       const fenced = first.fenced;
       if (fenced.some(([s, id]) => !first.deleted.has(pairId(s, id)))) throw new LedgerUnavailableError("ledger_attempt_superseded");
+      // Create-only locator BEFORE the final commit CAS. A crash leaves an ineligible hint,
+      // never an ACK without discovery; retry/new claim is bound to its own token and intent.
+      if (snapshot.discovery) {
+        const intent = snapshot.discovery;
+        if (!(await casPut(store, intent.key, intent.candidate, undefined))) {
+          const prior = await readDoc(store, intent.key, (v): v is CommittedDiscovery =>
+            validDiscoveryIntent({ digest: intent.digest, key: intent.key, candidate: v }), "ledger_discovery_collision");
+          if (!prior || JSON.stringify(prior.doc) !== JSON.stringify(intent.candidate)) throw new LedgerUnavailableError("ledger_discovery_collision");
+        }
+      }
       // 3. pending -> committed.
       if (!(await casPut(store, batchKey, { ...snapshot, state: "committed" }, stored.version))) {
         const now = await readDoc(store, batchKey, validBatch, "ledger_batch_record_invalid");
-        if (!(now && now.doc.state === "committed" && now.doc.claimToken === input.claimToken && now.doc.digest === input.batchDigest))
+        if (!(now && now.doc.state === "committed" && now.doc.claimToken === input.claimToken && now.doc.digest === input.batchDigest
+          && now.doc.discovery?.digest === snapshot.discovery?.digest
+          && JSON.stringify(now.doc.discoveryMembership) === JSON.stringify(snapshot.discoveryMembership)))
           throw new LedgerUnavailableError("ledger_attempt_superseded");
       }
       return { rearmed: fenced.length };

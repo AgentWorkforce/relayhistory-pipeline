@@ -19,6 +19,11 @@
  *   SESSION_BRIEF_MAX_ATTEMPTS      2: a retryable failure is retried once (one requeue).
  *   SESSION_BRIEF_BATCH             5 wakeups per tick; SESSION_BRIEF_LEASE_SECONDS 300.
  *   SESSION_BRIEF_SWEEP_SECONDS     0 (off): how often to queue indexed sessions that have no brief.
+ *   SESSION_BRIEF_FIRST_SUMMARY_LANE all (default), fresh or backfill. Canonical input only.
+ *                                   Run separate fresh/backfill workers to reserve first-summary
+ *                                   capacity; fresh claims one session per tick, never a serial batch.
+ *   SESSION_BRIEF_FIRST_SUMMARY_WINDOW_SECONDS 120: creation-age window for fresh first attempts.
+ *                                   Provider creation time, not upload time. Integer 1..3600.
  *   SESSION_BRIEF_CANONICAL_INPUT   default off. Explicit true uses the verified self-host canonical
  *                                   object source and also sweeps changed pointer revisions, so native
  *                                   ingest does not need the legacy indexer's brief fanout. Requires
@@ -59,6 +64,8 @@ export interface BriefConfig {
   batch: number;
   leaseSeconds: number;
   sweepSeconds: number;
+  firstSummaryLane: "all" | "fresh" | "backfill";
+  firstSummaryWindowSeconds: number;
 }
 
 function int(
@@ -88,8 +95,17 @@ export function briefConfig(env: NodeJS.ProcessEnv = process.env): BriefConfig {
   const maximum = readerMaxRuleset(env);
   const model = env.SESSION_BRIEF_MODEL?.trim();
   const workspaceIds = briefWorkspaceIds(env.SESSION_BRIEF_WORKSPACE_IDS);
+  const lane = env.SESSION_BRIEF_FIRST_SUMMARY_LANE ?? "all";
+  if (lane !== "all" && lane !== "fresh" && lane !== "backfill")
+    throw new Error("SESSION_BRIEF_FIRST_SUMMARY_LANE must be all, fresh or backfill");
+  const rawWindow = env.SESSION_BRIEF_FIRST_SUMMARY_WINDOW_SECONDS;
+  const window = rawWindow === undefined ? 120 : Number(rawWindow);
+  if (rawWindow !== undefined && (!/^\d{1,4}$/.test(rawWindow) || !Number.isInteger(window) || window < 1 || window > 3600))
+    throw new Error("SESSION_BRIEF_FIRST_SUMMARY_WINDOW_SECONDS must be an integer 1..3600");
   return {
     readerMaxRuleset: maximum,
+    firstSummaryLane: lane,
+    firstSummaryWindowSeconds: window,
     enabled: env.SESSION_BRIEF_ENABLED === "true",
     ...(workspaceIds ? { workspaceIds } : {}),
     model: model && MODEL_PATTERN.test(model) ? model : "gpt-5.6-luna",
