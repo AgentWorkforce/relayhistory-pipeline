@@ -1990,11 +1990,16 @@ async function hostedCompletionStateMiss(
   scope: SessionScope,
   canonicalId: string,
 ): Promise<Extract<SkipCurrentMiss, "completion_owed" | "completion_state_unreadable"> | undefined> {
+  const deadlineExpired = () => new PipelineError(
+    "search_completion_proof_deadline",
+    "the hosted completion proof crossed its stream deadline",
+    true,
+  );
   for (const sessionId of new Set([scope.sessionId, canonicalId])) {
     const remaining = state.deadline
       ? state.deadline.at - (state.deadline.now ?? Date.now)()
       : 5_000;
-    if (!Number.isFinite(remaining) || remaining <= 0) return "completion_state_unreadable";
+    if (!Number.isFinite(remaining) || remaining <= 0) throw deadlineExpired();
     let rows: Record<string, unknown>[];
     try {
       rows = await state.ch.select<Record<string, unknown>>(
@@ -2013,7 +2018,7 @@ async function hostedCompletionStateMiss(
     // after every await before accepting either a clean row or the absence of a historical row.
     if (state.deadline) {
       const afterRead = state.deadline.at - (state.deadline.now ?? Date.now)();
-      if (!Number.isFinite(afterRead) || afterRead <= 0) return "completion_state_unreadable";
+      if (!Number.isFinite(afterRead) || afterRead <= 0) throw deadlineExpired();
     }
     if (!Array.isArray(rows)) return "completion_state_unreadable";
     const row = rows[0];

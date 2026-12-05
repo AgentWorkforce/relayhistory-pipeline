@@ -21,6 +21,7 @@ afterAll(() => closeReplayTemplate());
 const NOW = Date.parse("2026-11-15T00:00:00.000Z");
 const REMAINING = 300_000;
 const DEADLINE = NOW + REMAINING - MARGIN;
+const FINAL_PROOF_BUDGET = 180_000;
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const stateMs = (value: unknown) => Date.parse(`${String(value).replace(" ", "T")}Z`);
 
@@ -121,27 +122,75 @@ describe("skip-current completion-owed guard", () => {
     });
   }, 120_000);
 
-  test("the locked completion-state reads use the remaining budget and cannot authorize a skip after expiry", async () => {
+  test("the locked completion-state reads use the invocation's remaining stream budget", async () => {
     const c = await recoveryRig(true);
     await seedCurrent(c);
+    const timeouts: number[] = [];
+    const select = c.r.fake.ch.select.bind(c.r.fake.ch);
+    c.r.fake.ch.select = (async (query: string, options?: { timeoutMs?: number }) => {
+      if (query.includes(`FROM ${SESSION_STATE_TABLE}`)) timeouts.push(options?.timeoutMs ?? -1);
+      return select(query, options as never);
+    }) as never;
+
+    const skipped = await c.send({ ...c.message, receiptHandle: "rh-a2" }, MARGIN + 1_234);
+
+    expect(skipped.result).toEqual({ batchItemFailures: [] });
+    expect(timeouts).toEqual([1_234, 1_234]);
+    expect(skipped.lines.some((line) => line.message === "search index skipped")).toBe(true);
+  }, 120_000);
+
+  test("an in-budget final owed-marker read reconciles and clears both keys", async () => {
+    const c = await recoveryRig(true);
+    await seedCurrent(c);
+    c.markOwed([c.x.canonicalId]);
+    const timeouts: number[] = [];
+    const select = c.r.fake.ch.select.bind(c.r.fake.ch);
+    c.r.fake.ch.select = (async (query: string, options?: { timeoutMs?: number }) => {
+      const result = await select(query, options as never);
+      if (query.includes(`FROM ${SESSION_STATE_TABLE}`) && timeouts.length < 2)
+        timeouts.push(options?.timeoutMs ?? -1);
+      return result;
+    }) as never;
+
+    const recovered = await c.send({ ...c.message, receiptHandle: "rh-a2" }, MARGIN + FINAL_PROOF_BUDGET);
+
+    expect(recovered.result).toEqual({ batchItemFailures: [] });
+    expect(timeouts).toEqual([5_000, 5_000]);
+    expect(c.latestNeeds()).toEqual([0, 0]);
+    expect(recovered.lines.some((line) => line.message === "search index skipped")).toBe(false);
+    expect(recovered.lines.find((line) => line.message === "search index reconciled")).toMatchObject({
+      skip_miss: "completion_owed",
+      ok: true,
+    });
+  }, 120_000);
+
+  test("a final owed-marker response after expiry fails the original ID and preserves owed state", async () => {
+    const c = await recoveryRig(true);
+    await seedCurrent(c);
+    c.markOwed([c.x.canonicalId]);
+    const reads = c.r.reads.count;
     const timeouts: number[] = [];
     const select = c.r.fake.ch.select.bind(c.r.fake.ch);
     c.r.fake.ch.select = (async (query: string, options?: { timeoutMs?: number }) => {
       const result = await select(query, options as never);
       if (query.includes(`FROM ${SESSION_STATE_TABLE}`) && timeouts.length < 2) {
         timeouts.push(options?.timeoutMs ?? -1);
-        if (timeouts.length === 2) c.clock.ms += 1_235;
+        if (timeouts.length === 2) c.clock.ms += FINAL_PROOF_BUDGET + 1;
       }
       return result;
     }) as never;
 
-    const expired = await c.send({ ...c.message, receiptHandle: "rh-a2" }, MARGIN + 1_234);
+    const expired = await c.send({ ...c.message, receiptHandle: "rh-a2" }, MARGIN + FINAL_PROOF_BUDGET);
 
-    expect(timeouts).toEqual([1_234, 1_234]);
+    expect(timeouts).toEqual([5_000, 5_000]);
+    expect(expired.result).toEqual({ batchItemFailures: [{ itemIdentifier: c.message.messageId }] });
     expect(expired.lines.some((line) => line.message === "search index skipped")).toBe(false);
-    expect(expired.lines.find((line) => line.message === "search index stream deferred, requeued")).toMatchObject({
-      reason: "stream_deferred",
+    expect(expired.lines.find((line) => line.message === "search index failed")).toMatchObject({
+      error_code: "search_completion_proof_deadline",
+      retryable: true,
     });
+    expect(c.r.reads.count).toBe(reads);
+    expect(c.latestNeeds()).toEqual([0, 1]);
   }, 120_000);
 
   test("flag off preserves the full no-op reconcile and omits skip telemetry", async () => {
