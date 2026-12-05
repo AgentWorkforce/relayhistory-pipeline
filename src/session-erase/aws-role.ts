@@ -18,7 +18,15 @@
  *   aws_ambient_untrusted      the endpoint is not the Pod Identity agent / ECS endpoint / loopback (no token sent)
  *   aws_role_is_ambient        the pod already runs AS the eraser role (writer and eraser would be one identity)
  *   aws_role_mismatch          STS answered with a session of another role or account
- * Failures (retryable, code only): aws_sts_http_<status>, aws_sts_response, aws_sts_network, aws_ambient_unavailable.
+ *   aws_role_azure_unsupported OpenSearch sigv4 on LOCKER_PROVIDER=azure (the role is S3-store only)
+ * Failures (retryable, code only): aws_sts_http_<status>, aws_sts_response, aws_sts_network, aws_ambient_unavailable,
+ * aws_role_refresh_timeout.
+ *
+ * Every refresh is bounded: each ambient and STS request (headers AND body) aborts after
+ * SESSION_ERASE_STS_REQUEST_TIMEOUT_MS, and the whole refresh (ambient read, GetCallerIdentity, AssumeRole) fails with
+ * aws_role_refresh_timeout after SESSION_ERASE_ROLE_REFRESH_DEADLINE_MS whatever the ports do. A credential is awaited
+ * before a store request is dispatched (and before its deadline is armed), so a stalled refresh fails that request
+ * unsent instead of waiting forever.
  */
 import { sha256Hex } from "../../packages/object-store/src/crypto.ts";
 import { signRequest, type AwsCredentials } from "../../packages/object-store/src/sigv4.ts";
@@ -34,6 +42,10 @@ export const SESSION_ERASE_ROLE_SESSION_NAME = "96bulls-session-erase";
 /** The shortest STS session (role chaining allows at most one hour): little exposure, refreshed before expiry. */
 export const SESSION_ERASE_ROLE_DURATION_SECONDS = 900;
 const MAX_STS_BODY = 16384;
+/** Each ambient / STS request, body included. */
+export const SESSION_ERASE_STS_REQUEST_TIMEOUT_MS = 10_000;
+/** One whole refresh: the ambient read and both STS calls. */
+export const SESSION_ERASE_ROLE_REFRESH_DEADLINE_MS = 25_000;
 const ROLE_ARN = /^arn:(aws|aws-us-gov|aws-cn):iam::(\d{12}):role\/((?:[\x21-\x7e]{1,510}\/)?)([\w+=,.@-]{1,64})$/;
 const REGION = /^[a-z]{2}(-[a-z]+)+-\d{1,2}$/;
 
@@ -91,6 +103,7 @@ export function parseEraserRoleArn(raw: string): EraserRole {
  * no user, or role auth with no ARN, refuses: neither can be a silent no-op.
  */
 export function sessionEraseRole(env: NodeJS.ProcessEnv, usesRole: boolean): EraserRole | undefined {
+  // Every caller passes "S3 role OR OpenSearch sigv4" (sessionEraseRoleInUse): one role ARN serves both stores.
   const raw = env.SESSION_ERASE_AWS_ROLE_ARN;
   if (raw === undefined || raw === "") {
     if (usesRole) refuse("aws_role_required");
@@ -98,6 +111,22 @@ export function sessionEraseRole(env: NodeJS.ProcessEnv, usesRole: boolean): Era
   }
   if (!usesRole) refuse("aws_role_unused");
   return parseEraserRoleArn(raw);
+}
+
+/** Whether any eraser store selects the role: S3 role auth or OpenSearch sigv4 (validated, refusing bad modes). */
+export function sessionEraseRoleInUse(env: NodeJS.ProcessEnv): boolean {
+  const s3 = sessionEraseS3Auth(env), openSearch = sessionEraseOpenSearchAuth(env);
+  return s3 === "role" || openSearch === "sigv4";
+}
+
+/**
+ * LOCKER_PROVIDER=azure never uses the AWS eraser role: the Azure eraser signs with its Shared Key, and the role's
+ * session is minted only for an S3 store. SESSION_ERASE_S3_AUTH and SESSION_ERASE_AWS_ROLE_ARN are already refused on
+ * Azure as S3 settings (azure-target.ts, azure_s3_settings_conflict); OpenSearch sigv4, which needs that role, is
+ * refused here (aws_role_azure_unsupported) instead of failing later with a misleading aws_role_required.
+ */
+export function refuseAwsRoleOnAzure(env: NodeJS.ProcessEnv): void {
+  if (env.SESSION_ERASE_OPENSEARCH_AUTH === "sigv4") refuse("aws_role_azure_unsupported");
 }
 
 /** The regional STS endpoint (a VPC interface endpoint with private DNS answers on the same name). */
@@ -128,7 +157,8 @@ async function boundedText(res: Response): Promise<string> {
   let size = 0;
   try {
     for (;;) {
-      const { done, value } = await reader.read();
+      // An aborted (timed-out) or reset body read is a network failure, never a hang.
+      const { done, value } = await reader.read().catch(() => { throw failure("aws_sts_network"); });
       if (done) break;
       size += value.byteLength;
       if (size > MAX_STS_BODY) throw failure("aws_sts_response");
@@ -175,6 +205,31 @@ function principalOf(arn: string): { account: string; role?: string } | undefine
   return { account: m[1]!, ...(m[2] === "role" ? { role: m[3] } : {}) };
 }
 
+/** `fetcher` with every request (and its body read) aborted after `ms`, combined with the caller's own signal. */
+export function fetchWithTimeout(fetcher: typeof fetch, ms: number): typeof fetch {
+  return ((url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const timeout = AbortSignal.timeout(ms);
+    return fetcher(url, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout });
+  }) as typeof fetch;
+}
+
+/** `work` or aws_role_refresh_timeout after `ms`, whichever settles first; on timeout `work`'s signal aborts what is still running. */
+async function withDeadline<T>(work: (signal: AbortSignal) => Promise<T>, ms: number): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(failure("aws_role_refresh_timeout"));
+    }, ms);
+  });
+  try {
+    return await Promise.race([work(controller.signal), expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export interface EraserRoleProviderOptions {
   /** STS signing region and regional endpoint. */
   region: string;
@@ -182,6 +237,9 @@ export interface EraserRoleProviderOptions {
   ambient?: () => Promise<AwsCredentials>;
   fetch?: typeof fetch;
   now?: () => number;
+  /** Test ports of the bounds (defaults SESSION_ERASE_STS_REQUEST_TIMEOUT_MS / SESSION_ERASE_ROLE_REFRESH_DEADLINE_MS). */
+  requestTimeoutMs?: number;
+  refreshDeadlineMs?: number;
 }
 
 /**
@@ -190,20 +248,24 @@ export interface EraserRoleProviderOptions {
  * provider refreshes five minutes before expiry; nothing is logged or stored.
  */
 export function eraserRoleCredentials(env: NodeJS.ProcessEnv, role: EraserRole, options: EraserRoleProviderOptions): () => Promise<AwsCredentials> {
-  const fetcher = options.fetch ?? fetch;
+  const fetcher = fetchWithTimeout(options.fetch ?? fetch, options.requestTimeoutMs ?? SESSION_ERASE_STS_REQUEST_TIMEOUT_MS);
   const endpoint = stsEndpoint(options.region);
   const ambient = options.ambient ?? ambientCredentials(env, fetcher);
   const now = options.now ?? Date.now;
-  const mint = async (): Promise<AwsCredentials> => {
+  const deadlineMs = options.refreshDeadlineMs ?? SESSION_ERASE_ROLE_REFRESH_DEADLINE_MS;
+  const mint = (): Promise<AwsCredentials> => withDeadline(async (signal) => {
+    // The refresh's own abort joins every STS request: a timed-out refresh leaves no request running.
+    const bounded = ((url: Parameters<typeof fetch>[0], init?: RequestInit) =>
+      fetcher(url, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal })) as typeof fetch;
     const pod = await ambient();
     if (!pod?.accessKeyId || !pod.secretAccessKey) throw failure("aws_ambient_unavailable");
-    const who = principalOf(tag(await sts(endpoint, options.region, pod, { Action: "GetCallerIdentity" }, fetcher), "Arn"));
+    const who = principalOf(tag(await sts(endpoint, options.region, pod, { Action: "GetCallerIdentity" }, bounded), "Arn"));
     if (!who) throw failure("aws_sts_response");
     if (who.account === role.accountId && who.role === role.name) refuse("aws_role_is_ambient");
     const xml = await sts(endpoint, options.region, pod, {
       Action: "AssumeRole", RoleArn: role.arn, RoleSessionName: SESSION_ERASE_ROLE_SESSION_NAME,
       DurationSeconds: String(SESSION_ERASE_ROLE_DURATION_SECONDS),
-    }, fetcher);
+    }, bounded);
     const accessKeyId = tag(xml, "AccessKeyId"), secretAccessKey = tag(xml, "SecretAccessKey"), sessionToken = tag(xml, "SessionToken");
     const expiresAt = new Date(tag(xml, "Expiration"));
     if (!/^ASIA[A-Z0-9]{12,124}$/u.test(accessKeyId) || secretAccessKey.length < 16 || !sessionToken || Number.isNaN(expiresAt.getTime())
@@ -211,6 +273,6 @@ export function eraserRoleCredentials(env: NodeJS.ProcessEnv, role: EraserRole, 
     const assumed = principalOf(tag(xml, "Arn"));
     if (!assumed || assumed.account !== role.accountId || assumed.role !== role.name) refuse("aws_role_mismatch");
     return { accessKeyId, secretAccessKey, sessionToken, expiresAt };
-  };
+  }, deadlineMs);
   return cachedProvider(mint);
 }

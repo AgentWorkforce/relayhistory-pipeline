@@ -14,7 +14,7 @@ import { INBOX_NAMESPACE } from "../session-ingest/async-admission.ts";
 import { INBOX_UPLOAD_NAMESPACE } from "../session-ingest/upload-inbox-contract.ts";
 import { eraseDiscoveredSessionBytes } from "./selfhost-eraser.ts";
 import { azureEraseConfig, sessionEraseConfig as bytesConfig, sessionEraseS3Credentials } from "./selfhost-eraser-main.ts";
-import { eraserRoleCredentials, sessionEraseOpenSearchAuth, sessionEraseRole, sessionEraseS3Auth } from "./aws-role.ts";
+import { eraserRoleCredentials, refuseAwsRoleOnAzure, sessionEraseOpenSearchAuth, sessionEraseRole, sessionEraseS3Auth } from "./aws-role.ts";
 import type { AwsCredentials } from "../../packages/object-store/src/sigv4.ts";
 import { sessionEraseWorker, sqlDecisionRecordsErase, sqlEraseLedger, sqlSessionWriteGuard, type EraseDecisionRecordsPort, type EraseSearchPort, type EraseStoreIdentity, type EraseWork } from "./runtime.ts";
 import { SessionEraseServiceError } from "./receipt.ts";
@@ -233,10 +233,16 @@ export async function buildSelfhostEraseRuntime(input: {
   // The eraser role (aws-role.ts): one assumed session signs S3 (SESSION_ERASE_S3_AUTH=role) and OpenSearch
   // (SESSION_ERASE_OPENSEARCH_AUTH=sigv4). Selection is validated here, before any I/O: an unknown mode, a role mode
   // next to a static secret, a role ARN nothing uses, or a sigv4 mode on another search backend refuses startup.
+  // Azure never uses the AWS role (aws-role.ts refuseAwsRoleOnAzure): refused here, before any I/O.
+  if (eraseOnAzure(env)) {
+    try { refuseAwsRoleOnAzure(env); } catch (e) { throw Error(`96bulls: operator erase refused: ${(e as { code?: string }).code ?? "config_invalid"}`); }
+  }
   const s3Auth = eraseOnAzure(env) ? "static" : sessionEraseS3Auth(env);
   const openSearchAuth = sessionEraseOpenSearchAuth(env);
   if (openSearchAuth === "sigv4" && env.SEARCH_INDEX_BACKEND !== "opensearch") throw Error("96bulls: SESSION_ERASE_OPENSEARCH_AUTH=sigv4 requires the opensearch search backend");
-  const role = sessionEraseRole(env, s3Auth === "role" || openSearchAuth === "sigv4");
+  // On Azure the role is never built: its S3 settings (SESSION_ERASE_S3_AUTH, SESSION_ERASE_AWS_ROLE_ARN) are refused
+  // below as azure_s3_settings_conflict, and OpenSearch sigv4 was refused above.
+  const role = eraseOnAzure(env) ? undefined : sessionEraseRole(env, s3Auth === "role" || openSearchAuth === "sigv4");
   let roleCredentials: (() => Promise<AwsCredentials>) | undefined;
   if (eraseOnAzure(env)) {
     // Pure checks only at startup (config errors, as on S3): this service's own root and the writer's store exactly.

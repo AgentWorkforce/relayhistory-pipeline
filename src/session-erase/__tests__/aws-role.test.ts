@@ -3,7 +3,7 @@ import { createS3Eraser } from "../../migration/neon-s3-erasure/eraser.ts";
 import { FakeS3Versions } from "../../migration/__tests__/fake-s3-versions.ts";
 import type { AwsCredentials } from "../../../packages/object-store/src/sigv4.ts";
 import {
-  eraserRoleCredentials, parseEraserRoleArn, sessionEraseOpenSearchAuth, sessionEraseRole, sessionEraseS3Auth, stsEndpoint,
+  eraserRoleCredentials, fetchWithTimeout, parseEraserRoleArn, SESSION_ERASE_ROLE_REFRESH_DEADLINE_MS, SESSION_ERASE_STS_REQUEST_TIMEOUT_MS, sessionEraseOpenSearchAuth, sessionEraseRole, sessionEraseS3Auth, stsEndpoint,
   SESSION_ERASE_ROLE_DURATION_SECONDS, SESSION_ERASE_ROLE_SESSION_NAME,
 } from "../aws-role.ts";
 import { runSessionEraseBytes } from "../selfhost-eraser-main.ts";
@@ -171,4 +171,90 @@ test("the eraser CLI with role auth signs with the assumed role and needs no sta
   // Static auth with a stray role ARN is refused, not ignored.
   await expect(runSessionEraseBytes({ ...env, SESSION_ERASE_S3_AUTH: "static", SESSION_ERASE_S3_ACCESS_KEY_ID: "AKIAEXAMPLE000000000",
     SESSION_ERASE_S3_SECRET_ACCESS_KEY: "static-secret-000000000" }, () => request)).rejects.toMatchObject({ code: "aws_role_unused" });
+});
+
+const CLI_ENV = { SESSION_ERASE_BYTES_ENABLED: "1", SESSION_ERASE_S3_BUCKET: "bucket", SESSION_ERASE_S3_REGION: "eu-west-1",
+  SESSION_ERASE_S3_AUTH: "role", SESSION_ERASE_AWS_ROLE_ARN: ROLE, SESSION_ERASE_DRY_RUN: "1" };
+const CLI_REQUEST = JSON.stringify({ key: { orgId: "org", workspaceId: "ws", source: "claude-code", sessionId: "s1" },
+  locations: [{ workspaceId: "ws", machineId: "m", harness: "claude-code", sessionId: "s1", dates: ["2026-11-01"] }] });
+/** The real S3 eraser with the CLI's own credentials (aimed at the fake store), every store request counted. */
+function countingStore() {
+  const s3 = new FakeS3Versions();
+  const store = { calls: 0 };
+  const eraser = (c: S3EraserConfig) => createS3Eraser({ ...c, bucket: "b", region: "us-east-1", endpoint: "http://fake-s3.local", fetch: (async (input: RequestInfo | URL, init?: RequestInit) => { store.calls++; return s3.fetch(input, init); }) as typeof fetch });
+  return { store, eraser };
+}
+const never = <T>() => new Promise<T>(() => {});
+
+test("refresh I/O is bounded by default: per-request timeout and a whole-refresh deadline", () => {
+  expect(SESSION_ERASE_STS_REQUEST_TIMEOUT_MS).toBe(10_000);
+  expect(SESSION_ERASE_ROLE_REFRESH_DEADLINE_MS).toBeGreaterThan(2 * SESSION_ERASE_STS_REQUEST_TIMEOUT_MS);
+});
+
+test("the eraser CLI: a stalled role acquisition fails (aws_role_refresh_timeout) before any store call", async () => {
+  // A stalled ambient read, a stalled STS request that ignores its abort signal, and an STS body that never ends.
+  const stalledBody = (async () => new Response(new ReadableStream({ start() {} }), { status: 200 })) as unknown as typeof fetch;
+  const stalls: { name: string; ambient: () => Promise<AwsCredentials>; stsFetch?: typeof fetch }[] = [
+    { name: "ambient", ambient: never },
+    { name: "sts request", ambient: async () => POD, stsFetch: (async () => never<Response>()) as unknown as typeof fetch },
+    { name: "sts body", ambient: async () => POD, stsFetch: stalledBody },
+  ];
+  for (const stall of stalls) {
+    const { store, eraser } = countingStore();
+    const started = Date.now();
+    const err = await runSessionEraseBytes(CLI_ENV, () => CLI_REQUEST, { ambient: stall.ambient, ...(stall.stsFetch ? { stsFetch: stall.stsFetch } : {}),
+      roleRefreshDeadlineMs: 150, eraser }).then(() => undefined, (e) => e);
+    expect([stall.name, (err as { code?: string })?.code, store.calls]).toEqual([stall.name, "session_erase_aws_role_refresh_timeout", 0]);
+    expect(Date.now() - started).toBeLessThan(5_000);
+  }
+});
+
+test("a timed-out refresh is not cached: the next request retries and then succeeds", async () => {
+  let stall = true;
+  const sts = fakeSts();
+  const provider = eraserRoleCredentials({}, parseEraserRoleArn(ROLE), { region: "eu-west-1", fetch: sts.fetcher, refreshDeadlineMs: 100,
+    ambient: () => (stall ? never<AwsCredentials>() : Promise.resolve(POD)) });
+  expect(await provider().then(() => "ok", (e) => e.code)).toBe("session_erase_aws_role_refresh_timeout");
+  stall = false;
+  expect((await provider()).accessKeyId).toBe(ASSUMED_ID);
+});
+
+test("the per-request timeout aborts a stalled STS body read (a signal-honouring transport)", async () => {
+  // The transport ends the body with the abort reason when the request's signal fires, as fetch does.
+  const honouring = (async (_input: RequestInfo | URL, init?: RequestInit) => new Response(new ReadableStream({
+    start(controller) { init?.signal?.addEventListener("abort", () => controller.error(init.signal!.reason)); },
+  }), { status: 200 })) as typeof fetch;
+  const provider = eraserRoleCredentials({}, parseEraserRoleArn(ROLE), { region: "eu-west-1", fetch: honouring, ambient: async () => POD,
+    requestTimeoutMs: 50, refreshDeadlineMs: 5_000 });
+  const started = Date.now();
+  expect(await provider().then(() => "ok", (e) => e.code)).toBe("session_erase_aws_sts_network");
+  expect(Date.now() - started).toBeLessThan(2_000);
+  // fetchWithTimeout keeps the caller's own signal too.
+  const own = new AbortController();
+  let seen: AbortSignal | undefined;
+  await fetchWithTimeout((async (_u: RequestInfo | URL, init?: RequestInit) => { seen = init?.signal ?? undefined; return new Response("x"); }) as typeof fetch, 60_000)("http://x", { signal: own.signal });
+  own.abort();
+  expect(seen?.aborted).toBe(true);
+});
+
+test("the eraser CLI with S3 static and OpenSearch sigv4 accepts the shared role ARN and erases with the static key, never assuming the role", async () => {
+  const sts = fakeSts();
+  let config: S3EraserConfig | undefined;
+  let ambient = 0;
+  const mixed = { ...CLI_ENV, SESSION_ERASE_S3_AUTH: "static", SESSION_ERASE_OPENSEARCH_AUTH: "sigv4",
+    SESSION_ERASE_S3_ACCESS_KEY_ID: "AKIAEXAMPLE000000000", SESSION_ERASE_S3_SECRET_ACCESS_KEY: "static-secret-000000000" };
+  const result = await runSessionEraseBytes(mixed, () => CLI_REQUEST, { ambient: async () => { ambient++; return POD; }, stsFetch: sts.fetcher,
+    eraser: (c) => { config = c; return new FakeS3Versions().eraser(); } });
+  expect(result.enabled).toBe(true);
+  expect(config!.credentials).toEqual({ accessKeyId: "AKIAEXAMPLE000000000", secretAccessKey: "static-secret-000000000" });
+  expect([sts.calls.length, ambient]).toEqual([0, 0]);
+  // The shared ARN is still validated, and sigv4 still needs one.
+  await expect(runSessionEraseBytes({ ...mixed, SESSION_ERASE_AWS_ROLE_ARN: "not-an-arn" }, () => CLI_REQUEST)).rejects.toMatchObject({ code: "aws_role_invalid" });
+  await expect(runSessionEraseBytes({ ...mixed, SESSION_ERASE_AWS_ROLE_ARN: "" }, () => CLI_REQUEST)).rejects.toMatchObject({ code: "aws_role_required" });
+  await expect(runSessionEraseBytes({ ...mixed, SESSION_ERASE_OPENSEARCH_USERNAME: "u" }, () => CLI_REQUEST)).rejects.toMatchObject({ code: "opensearch_auth_ambiguous" });
+  // S3 role + OpenSearch sigv4 (the full role install): S3 signs with the assumed role.
+  const both = await runSessionEraseBytes({ ...CLI_ENV, SESSION_ERASE_OPENSEARCH_AUTH: "sigv4" }, () => CLI_REQUEST, { ambient: async () => POD, stsFetch: sts.fetcher,
+    eraser: (c) => { config = c; return new FakeS3Versions().eraser(); } });
+  expect(both.enabled).toBe(true);
+  expect((await (config!.credentials as () => Promise<AwsCredentials>)()).accessKeyId).toBe(ASSUMED_ID);
 });

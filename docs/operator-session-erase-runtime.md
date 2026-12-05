@@ -91,7 +91,12 @@ eraser would be one identity) and when STS returns a session of another role or 
 (`aws_role_mismatch`). A failed assume is a retryable failed receipt, never a retry with the
 writer's credentials, so "writer credentials are never a fallback" still holds. A role ARN that
 neither store uses, role auth without one, or sigv4 on a non-OpenSearch backend refuses
-startup. Startup makes one non-blocking probe and logs
+startup. Each refresh is bounded: every ambient and STS request (body included) aborts after
+10 seconds, and the whole refresh fails `aws_role_refresh_timeout` after 25 seconds (not cached;
+the next request retries), before any store request is sent. The role is AWS-only: on
+LOCKER_PROVIDER=azure, SESSION_ERASE_S3_AUTH and SESSION_ERASE_AWS_ROLE_ARN refuse startup as
+`azure_s3_settings_conflict`, and SESSION_ERASE_OPENSEARCH_AUTH=sigv4 as
+`aws_role_azure_unsupported` (Azure Blob with an IAM-only OpenSearch domain is not supported). Startup makes one non-blocking probe and logs
 `{"event":"session_erase_aws_role","outcome":"assumed"|"failed","code":…}` (codes only), so
 an STS outage never stops ingest. Only EKS Pod Identity is supported, as for the search
 consumer's SigV4 (IRSA web identity is not).
