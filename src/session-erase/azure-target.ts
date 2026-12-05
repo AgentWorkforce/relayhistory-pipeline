@@ -34,7 +34,9 @@ export function eraseOnAzure(env: NodeJS.ProcessEnv): boolean {
 
 const S3_ERASE_VARS = ["SESSION_ERASE_S3_BUCKET", "SESSION_ERASE_S3_REGION", "SESSION_ERASE_S3_ENDPOINT",
   "SESSION_ERASE_S3_ACCESS_KEY_ID", "SESSION_ERASE_S3_SECRET_ACCESS_KEY",
-  "SESSION_ERASE_S3_ACCESS_KEY_ID_FILE", "SESSION_ERASE_S3_SECRET_ACCESS_KEY_FILE"] as const;
+  "SESSION_ERASE_S3_ACCESS_KEY_ID_FILE", "SESSION_ERASE_S3_SECRET_ACCESS_KEY_FILE",
+  // The AWS eraser role (aws-role.ts) has no meaning on Azure: refused like any S3 setting.
+  "SESSION_ERASE_S3_AUTH", "SESSION_ERASE_AWS_ROLE_ARN"] as const;
 
 const INVALID = Symbol("invalid writer endpoint");
 

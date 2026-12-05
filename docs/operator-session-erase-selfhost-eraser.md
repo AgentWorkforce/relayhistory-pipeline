@@ -287,6 +287,12 @@ Azurite has no soft delete, and **a run against a real Azure storage account is 
   DeleteObjectVersion on the key root), never the ingest writer's key, read
   from env or a mounted `_FILE`. Creating that key or policy is an IAM change
   and needs explicit owner approval. Nothing here creates it.
+  Alternatively, on EKS Pod Identity, `SESSION_ERASE_S3_AUTH=role` with
+  `SESSION_ERASE_AWS_ROLE_ARN`: the pod's own credentials only call STS
+  (GetCallerIdentity, then AssumeRole of that role in `SESSION_ERASE_S3_REGION`)
+  and every S3 request is signed with the dedicated eraser role's session
+  (`src/session-erase/aws-role.ts`; see docs/operator-session-erase-runtime.md,
+  "Eraser role on EKS Pod Identity").
 - **Not covered:** a row not passed (another user's copy, an exporter machine
   whose row is missing); a date not given by `manifestKey` or `dates`;
   publication and derived copies (search index, publication generations,
