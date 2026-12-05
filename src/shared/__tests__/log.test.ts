@@ -14,6 +14,12 @@ describe("telemetry allowlist", () => {
   test("never allowlists content-shaped fields", () => {
     for (const f of ["prompt", "summary", "message", "body", "path", "manifest", "content", "text", "error_message"]) expect(ALLOWED_LOG_FIELDS.has(f)).toBe(false);
   });
+  test("migration refusal detail permits only bounded catalog text", () => {
+    const detail = "96bulls: objects of unrecorded migrations already exist: index transcript_events_search_vector_gin (upstream:20261204201052_transcript_search_relevance.sql)";
+    expect(JSON.parse(logLine("error", "hoopdb migrate exited", { migration_refusal_detail: detail })).migration_refusal_detail).toBe(detail);
+    for (const bad of ["secret connection text", `${detail}; /private/path`, `${detail}\nrow content`, `${detail}; AKIAABCDEFGHIJKLMNOP`])
+      expect(JSON.parse(logLine("error", "hoopdb migrate exited", { migration_refusal_detail: bad })).migration_refusal_detail).toBeUndefined();
+  });
   test("scrubs secret-shaped values at the span exporter boundary", () => {
     const planted = "AKIAABCDEFGHIJKLMNOP";
     const attrs = spanAttrs({ harness: planted, session_uuid: "safe-session-id" });

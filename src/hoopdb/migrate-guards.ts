@@ -1454,6 +1454,96 @@ async function tablePopulated(client: GuardClient, table: string): Promise<boole
   }
 }
 
+const TRANSCRIPT_RELEVANCE_STEP = "upstream:20261204201052_transcript_search_relevance.sql";
+const TRANSCRIPT_BOOTSTRAP_BODIES = {
+  "search_index.transcript_search_vector_v1(text,text,text,text[],text[])": "7f80d30e63dc6b8cae9aef9393e2525b588df10fd878c9804678c7f445cee07f",
+  "search_index.invalidate_transcript_search_folded_v1()": "ada9ac7255560373fe956e8694380ac86749cc57227f9c2a823c188ed054bd88",
+} as const;
+
+/** The exact catalog image left by the 7ee12610 bootstrap, before the ledger row.
+ * Every read is catalog-only. Missing, partial, changed, invalid or extra-privileged
+ * objects return false, so sequencePreflight retains its ordinary refusal.
+ */
+async function exactBootstrapTranscriptRelevance(client: GuardClient): Promise<boolean> {
+  try {
+    for (const [signature, bodySha] of Object.entries(TRANSCRIPT_BOOTSTRAP_BODIES)) {
+      const trigger = signature.includes("invalidate_");
+      const row = (await client.query<{
+        body: string; ok: boolean;
+      }>(`SELECT p.prosrc AS body,
+          p.proowner = current_user::regrole AND p.prolang = (SELECT oid FROM pg_language WHERE lanname = $2)
+          AND p.prosecdef = false AND p.provolatile = $3 AND p.proparallel = $4
+          AND p.proisstrict = $5 AND p.proconfig = ARRAY['search_path=pg_catalog']::text[]
+          AND obj_description(p.oid, 'pg_proc') IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+            WHERE a.grantee = 0 OR
+              (a.grantee <> p.proowner AND
+               (a.privilege_type <> 'EXECUTE' OR a.is_grantable OR $6::boolean OR
+                a.grantee IS DISTINCT FROM to_regrole('search_consumer_runtime')))
+          ) AS ok
+        FROM pg_proc p WHERE p.oid = to_regprocedure($1)`, [
+        signature, trigger ? "plpgsql" : "sql", trigger ? "v" : "i",
+        trigger ? "u" : "s", !trigger, trigger,
+      ])).rows[0];
+      if (!row?.ok || createHash("sha256").update(row.body).digest("hex") !== bodySha) return false;
+    }
+    const columns = (await client.query<{ name: string; type: string; collation: string; generated: string; nullable: boolean; expression: string | null }>(
+      `SELECT a.attname AS name, a.atttypid::regtype::text AS type,
+              a.attcollation::regcollation::text AS collation, a.attgenerated AS generated,
+              NOT a.attnotnull AS nullable, pg_get_expr(d.adbin,d.adrelid) AS expression
+         FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+        WHERE a.attrelid=to_regclass('search_index.transcript_events')
+          AND a.attname IN ('content_search_folded','content_search_vector') AND NOT a.attisdropped`,
+    )).rows;
+    if (columns.length !== 2 || !columns.some((c) => c.name === "content_search_folded" && c.type === "text" && c.collation === '"C"' && c.generated === "" && c.nullable && c.expression === null) ||
+        !columns.some((c) => c.name === "content_search_vector" && c.type === "tsvector" && c.generated === "s" && c.nullable &&
+          c.expression?.replace(/^(?:search_index\.)?transcript_search_vector_v1/, "search_index.transcript_search_vector_v1") === "search_index.transcript_search_vector_v1(content, task_title, tool_name, files_touched, tags)")) return false;
+    const trigger = (await client.query<{ def: string; enabled: string; internal: boolean }>(
+      `SELECT pg_get_triggerdef(t.oid) AS def, t.tgenabled AS enabled, t.tgisinternal AS internal
+         FROM pg_trigger t WHERE t.tgrelid=to_regclass('search_index.transcript_events')
+           AND t.tgname='invalidate_transcript_search_folded'`,
+    )).rows;
+    const triggerDef = `CREATE TRIGGER invalidate_transcript_search_folded BEFORE UPDATE OF content ON search_index.transcript_events FOR EACH ROW WHEN (((old.content_search_folded IS NOT NULL) AND (NOT (old.content_search_folded IS DISTINCT FROM new.content_search_folded)) AND ("left"(old.content, 65536) IS DISTINCT FROM "left"(new.content, 65536)) AND (current_setting('bulls96_write.search_folded'::text, true) IS DISTINCT FROM 'on'::text))) EXECUTE FUNCTION search_index.invalidate_transcript_search_folded_v1()`;
+    const normalizedTrigger = trigger[0]?.def
+      .replace(/ ON (?:search_index\.)?transcript_events /, " ON search_index.transcript_events ")
+      .replace(/ EXECUTE FUNCTION (?:search_index\.)?invalidate_transcript_search_folded_v1\(\)$/, " EXECUTE FUNCTION search_index.invalidate_transcript_search_folded_v1()");
+    if (trigger.length !== 1 || normalizedTrigger !== triggerDef || trigger[0]!.enabled !== "O" || trigger[0]!.internal) return false;
+    const indexes = (await client.query<{ name: string; def: string; valid: boolean; ready: boolean; live: boolean; unique: boolean; primary: boolean; constrained: boolean; trgm: boolean }>(
+      `SELECT c.relname AS name, pg_get_indexdef(i.indexrelid) AS def,
+              i.indisvalid AS valid, i.indisready AS ready, i.indislive AS live,
+              i.indisunique AS unique, i.indisprimary AS primary,
+              EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid=i.indexrelid) AS constrained,
+              EXISTS (SELECT 1 FROM pg_opclass op JOIN pg_depend dep
+                          ON dep.classid='pg_opclass'::regclass AND dep.objid=op.oid AND dep.objsubid=0
+                        JOIN pg_extension ext
+                          ON dep.refclassid='pg_extension'::regclass AND dep.refobjid=ext.oid AND dep.refobjsubid=0
+                      WHERE op.oid=i.indclass[0] AND ext.extname='pg_trgm'
+                        AND dep.deptype='e' AND op.opcname='gin_trgm_ops') AS trgm
+         FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+        WHERE i.indrelid=to_regclass('search_index.transcript_events')
+          AND c.relname IN ('transcript_events_search_folded_trgm','transcript_events_search_fold_pending','transcript_events_search_vector_gin')`,
+    )).rows;
+    if (indexes.length !== 3) return false;
+    const definitions: Record<string, string> = {
+      transcript_events_search_folded_trgm: "CREATE INDEX transcript_events_search_folded_trgm ON search_index.transcript_events USING gin (COALESCE(content_search_folded, content_prefix_folded) gin_trgm_ops)",
+      transcript_events_search_fold_pending: "CREATE INDEX transcript_events_search_fold_pending ON search_index.transcript_events USING btree (org_id, workspace_id, ts_ms, session_id, source, machine_id, kind, event_id) WHERE ((content_search_folded IS NULL) AND (char_length(content) > 4096))",
+      transcript_events_search_vector_gin: "CREATE INDEX transcript_events_search_vector_gin ON search_index.transcript_events USING gin (content_search_vector)",
+    };
+    for (const index of indexes) {
+      const normalized = index.def
+        .replace(/ ON (?:search_index\.)?transcript_events /, " ON search_index.transcript_events ")
+        .replace(/(?:"?[a-z_][a-z0-9_]*"?\.)?gin_trgm_ops/g, "gin_trgm_ops");
+      if (!index.valid || !index.ready || !index.live || index.unique || index.primary || index.constrained ||
+          normalized !== definitions[index.name] ||
+          (index.name === "transcript_events_search_folded_trgm" && !index.trgm)) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Refuses, before any write, unless the database is either empty of this migration
  * set or exactly a ledgered prefix of each migration lane. Upstream and 96Bulls are
@@ -1538,15 +1628,23 @@ export async function sequencePreflight(
     for (const o of inventoryOf(sql[i]!)) seen.add(key(o));
   }
   const found: string[] = [];
+  const bootstrapRelevanceAdopted = new Set<string>();
   for (let i = 0; i < names.length; i++) {
     if (ledger.has(names[i]!)) continue;
+    // The 7ee12610 consumer bootstrap could finish before this migration. It
+    // created the whole relevance set without the migration's comment marker.
+    // Adopt only that exact, committed set; a partial or altered set still
+    // reaches the normal inventory/sentinel refusal below.
+    const bootstrapRelevance = names[i] === TRANSCRIPT_RELEVANCE_STEP &&
+      await exactBootstrapTranscriptRelevance(client);
+    if (bootstrapRelevance) bootstrapRelevanceAdopted.add(names[i]!);
     const inventory = inventoryOf(sql[i]!);
     for (const o of inventory) {
       const id = key(o);
       if (seen.has(id)) continue;
       seen.add(id);
       // An object this step's own rollback keeps (RETAINED_BY_ROLLBACK): the step re-adopts and re-verifies it.
-      if (RETAINED_BY_ROLLBACK[names[i]!]?.includes(id)) continue;
+      if (RETAINED_BY_ROLLBACK[names[i]!]?.includes(id) || bootstrapRelevance) continue;
       if (
         (await exists(client, o)) &&
         !(o.kind === "index" &&
@@ -1593,7 +1691,7 @@ export async function sequencePreflight(
     const exact = ADOPTABLE_INDEX_STEPS[names[i]!]?.exactBodies;
     if (applied && replacesFunctions && exact?.length && (await exactBodiesLive(client, sql[i]!, exact)))
       applied = false;
-    if (applied) found.push(`sentinel ${sentinel.evidence} (${names[i]})`);
+    if (applied && !bootstrapRelevanceAdopted.has(names[i]!)) found.push(`sentinel ${sentinel.evidence} (${names[i]})`);
   }
   if (found.length)
     throw guardError(

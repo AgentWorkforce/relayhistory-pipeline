@@ -57,6 +57,8 @@ export const ALLOWED_LOG_FIELDS = new Set([
   "count", "inserted", "deleted", "manifests", "claimed", "acked", "retried", "exhausted", "listed", "enqueued", "skipped", "failed",
   "state", "rule", "kind", "port", "ok", "reason", "key_sha256", "manifest_key_sha256",
   "migration", "ledger_name", "ledger_sha", "accepted_as_alias_of",
+  // Only the catalog-object refusal produced by the migrator's sequence guard.
+  "migration_refusal_detail",
   "route", "correlation_id",
   // Closed values only (src/session-ingest/db-error-class.ts): never a message or stack.
   "db_error_class", "db_error_code", "db_error_basis", "error_name",
@@ -217,6 +219,12 @@ const SHAPED_FIELDS: ReadonlyMap<string, RegExp> = new Map([["client_version", C
  */
 export function sanitizeLogField(key: string, value: unknown): unknown {
   if (!ALLOWED_LOG_FIELDS.has(key) || value === undefined) return undefined;
+  if (key === "migration_refusal_detail") {
+    if (typeof value !== "string" ||
+        !value.startsWith("96bulls: objects of unrecorded migrations already exist:") ||
+        !/^[A-Za-z0-9_ .,;:()[\]-]+$/.test(value) || scrubText(value) !== value) return undefined;
+    return value.slice(0, 1200);
+  }
   if (BOOLEAN_FIELDS.has(key)) return typeof value === "boolean" ? value : undefined;
   const allowed = ENUM_FIELDS.get(key);
   if (allowed !== undefined) return typeof value === "string" && allowed.has(value) ? value : undefined;
