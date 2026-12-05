@@ -207,15 +207,25 @@ try {
           JSON.stringify(oldLedger) === JSON.stringify(current),
           "old ledger rows mutated",
         );
+        // Every old value must survive byte-for-byte. The only admitted difference is a column a later
+        // migration adds with a NULL value (20261105062550: storage_namespace_sha256); any other added,
+        // removed or changed field, or a non-NULL added value, fails.
+        const ADDED_NULL_COLUMNS = ["storage_namespace_sha256"];
+        const canonical = (v: unknown): unknown =>
+          Array.isArray(v) ? v.map(canonical)
+            : v && typeof v === "object"
+              ? Object.fromEntries(Object.keys(v as object).sort().map((k) => [k, canonical((v as Record<string, unknown>)[k])]))
+              : v;
+        const after = (
+          await c.query("SELECT to_jsonb(i) row FROM sessions.session_index i")
+        ).rows;
+        const expected = data.map((r: { row: Record<string, unknown> }) => {
+          const row = { ...r.row };
+          for (const k of ADDED_NULL_COLUMNS) if (!(k in row)) row[k] = null;
+          return { row };
+        });
         assert(
-          JSON.stringify(data) ===
-            JSON.stringify(
-              (
-                await c.query(
-                  "SELECT to_jsonb(i) row FROM sessions.session_index i",
-                )
-              ).rows,
-            ),
+          JSON.stringify(canonical(expected)) === JSON.stringify(canonical(after)),
           "old source data mutated",
         );
         const authNames = (

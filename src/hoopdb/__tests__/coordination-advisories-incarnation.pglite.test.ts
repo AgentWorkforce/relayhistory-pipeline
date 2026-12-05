@@ -34,6 +34,15 @@ const CUSTOM_PLANS_STEP = "upstream:20261105062330_buffered_search_feed_custom_p
 const CUSTOM_PLANS_DOWN = read("supabase/rollbacks/20261105062330_buffered_search_feed_custom_plans.down.sql");
 // 20261105062350 (the buffered feed page keyset) sits immediately above 062340.
 const PAGE_KEYSET_STEP = "upstream:20261105062350_buffered_search_feed_page_keyset.sql";
+const PUB_AZURE_STEP = "upstream:20261105062530_ingest_publication_azure_provider.sql";
+// 20261105062530 (the Azure publication provider) sits above 062350: its down runs first.
+const PUB_AZURE_DOWN = read("supabase/rollbacks/20261105062530_ingest_publication_azure_provider.down.sql");
+//062550 is newest; these fixtures contain no qualified pointers or runs.
+const OP_AZURE_STEP = "upstream:20261105062550_operator_azure_namespace.sql";
+const OP_AZURE_DOWN = read("supabase/rollbacks/20261105062550_operator_azure_namespace.down.sql");
+//062570 follows 062550; no namespace-bound publication image exists in these fixtures.
+const NS_AZURE_STEP = "upstream:20261105062570_publication_azure_namespace.sql";
+const NS_AZURE_DOWN = read("supabase/rollbacks/20261105062570_publication_azure_namespace.down.sql");
 const PAGE_KEYSET_DOWN = read("supabase/rollbacks/20261105062350_buffered_search_feed_page_keyset.down.sql");
 // 20261105062340 (the per-org erasure history) sits above 062330: its down runs before 062330's.
 const HISTORY_STEP = "upstream:20261105062340_ingest_org_erasure_history.sql";
@@ -153,8 +162,7 @@ describe("20261105062220 coordination advisories: the advisory instance", () => 
     expect(SQL).not.toMatch(/ADD COLUMN incarnation uuid[^;]*DEFAULT/i);
     // Before: roll 062220 back, write pending, delivered and acked rows through 062000's v1, then re-apply 062220.
     await reset();
-    await db.exec(read("supabase/rollbacks/20261204201052_transcript_search_relevance.down.sql"));
-    await db.exec(PAGE_KEYSET_DOWN);    await db.exec(HISTORY_DOWN);
+    await db.exec(NS_AZURE_DOWN); await db.exec(OP_AZURE_DOWN); await db.exec(PUB_AZURE_DOWN); await db.exec(read("supabase/rollbacks/20261204201052_transcript_search_relevance.down.sql")); await db.exec(PAGE_KEYSET_DOWN);    await db.exec(HISTORY_DOWN);
     await db.exec(CUSTOM_PLANS_DOWN);
     await db.exec(HOLD_DOWN);
     await db.exec(SEARCH_STAGE_DOWN);
@@ -360,10 +368,9 @@ describe("20261105062220 rollback", () => {
     const h = harness(() => db);
     const message = async (sql: string) => { const m = await db.exec(sql).then(() => null, (e: Error) => e.message); await db.exec("ROLLBACK").catch(() => {}); return m; };
     try {
-      expect((await plan(LOCAL)).filter((s) => s.name.startsWith("upstream:") && s.name > STEP).map((s) => s.name)).toEqual([SEARCH_STAGE_STEP, HOLD_STEP, CUSTOM_PLANS_STEP, HISTORY_STEP, PAGE_KEYSET_STEP, "upstream:20261204201052_transcript_search_relevance.sql"]);
+      expect((await plan(LOCAL)).filter((s) => s.name.startsWith("upstream:") && s.name > STEP).map((s) => s.name)).toEqual([SEARCH_STAGE_STEP, HOLD_STEP, CUSTOM_PLANS_STEP, HISTORY_STEP, PAGE_KEYSET_STEP, "upstream:20261204201052_transcript_search_relevance.sql", PUB_AZURE_STEP, OP_AZURE_STEP, NS_AZURE_STEP]);
       expect(await message(DOWN)).toContain("a later migration is applied");
-      await db.exec(read("supabase/rollbacks/20261204201052_transcript_search_relevance.down.sql"));
-      await db.exec(PAGE_KEYSET_DOWN);
+      await db.exec(NS_AZURE_DOWN); await db.exec(OP_AZURE_DOWN); await db.exec(PUB_AZURE_DOWN); await db.exec(read("supabase/rollbacks/20261204201052_transcript_search_relevance.down.sql")); await db.exec(PAGE_KEYSET_DOWN);
       await db.exec(HISTORY_DOWN);
       await db.exec(CUSTOM_PLANS_DOWN);
       await db.exec(HOLD_DOWN);

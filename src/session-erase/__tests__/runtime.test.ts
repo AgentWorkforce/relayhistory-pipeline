@@ -57,6 +57,18 @@ test("pending writer, mixed stages, partial byte inventory and wrong store canno
   expect(f.calls).not.toContain("historyDerivedObjects:not_applicable"); expect(f.calls.at(-1)).toBe("release");
  }
 });
+test("a mismatched physical namespace refuses before preflight, bytes, search or purge", async () => {
+ const calls: string[] = [];
+ const target = { ...identity, storageNamespaceSha256: "c".repeat(64) };
+ const ledger = { next: async () => ({ ...work, storageNamespaceSha256: "b".repeat(64) }), authorize: async () => true,
+  release: async () => { calls.push("release"); }, purge: async () => { calls.push("purge"); },
+  step: async (_w: unknown, _lease: string, artifact: string, state: string) => { calls.push(`${artifact}:${state}`); } } as unknown as EraseLedger;
+ const worker = sessionEraseWorker({ ledger, identity: target,
+  bytes: { stagesAbsent: async () => { calls.push("preflight"); return true; }, erase: async () => { calls.push("bytes"); throw Error("must not run"); } },
+  search: { erase: async () => { calls.push("search"); } }, searchLock: async (_w, run) => run() });
+ await worker.scan();
+ expect(calls).toEqual(["transcriptObjects:failed_retryable", "release"]);
+});
 test("search failure preserves pending metadata; verified success holds search lock across purge", async () => {
  const failed = fixture({ failSearch: true }); await failed.worker.scan();
  expect(failed.calls).not.toContain("purge"); expect(failed.calls).toContain("searchDocuments:failed_retryable");

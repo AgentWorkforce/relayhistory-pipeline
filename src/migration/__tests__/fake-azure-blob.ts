@@ -83,8 +83,9 @@ export class FakeAzureBlob {
   }
 
   /** Seed or write a blob as a put would. Returns the new version id ("" when unversioned). */
-  put(key: string, body = "x"): string {
-    const bytes = new TextEncoder().encode(body);
+  put(key: string, body: string | Uint8Array = "x"): string {
+    // Binary-safe: a wire PUT keeps its exact bytes (a staged zstd frame is not UTF-8); seeds may pass a string.
+    const bytes = typeof body === "string" ? new TextEncoder().encode(body) : new Uint8Array(body);
     if (this.versioning) {
       for (const r of this.records) if (r.key === key && r.kind === "version") r.current = false;
       const id = this.#stamp();
@@ -144,7 +145,7 @@ export class FakeAzureBlob {
   #put(key: string, headers: Headers, body?: Uint8Array): Response {
     if (headers.get("if-none-match") === "*" && this.records.some((r) => r.key === key && r.current && !r.deleted))
       return new Response(null, { status: 409 });
-    const id = this.put(key, new TextDecoder().decode(body ?? new Uint8Array()));
+    const id = this.put(key, body ?? new Uint8Array());
     const rec = this.records[this.records.length - 1]!;
     const h = new Headers({ etag: `"${rec.etag}"` });
     const header = this.#opts.versionHeader ? this.#opts.versionHeader(id) : id || null;

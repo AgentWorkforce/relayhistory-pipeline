@@ -2723,6 +2723,44 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
       const open = src.indexOf(tag, start) + tag.length;
       return src.slice(open, src.indexOf(tag, open));
     };
+    // 062570 is the newest slot: 062550's down refuses (55000) while it is applied; its unused-only, lane-generated
+    // down restores 062530's exact prepare and publish (SECURITY DEFINER) and 062550's trigger function.
+    const NAZ = "upstream:20261105062570_publication_azure_namespace.sql";
+    expect(await names()).toContain(NAZ);
+    expect((await failure(rollback("20261105062550_operator_azure_namespace.down.sql")))?.code).toBe("55000");
+    await rollback("20261105062570_publication_azure_namespace.down.sql");
+    expect(await names()).not.toContain(NAZ);
+    expect(await procSrc("sessions.ingest_publication_publish(jsonb)")).toEqual({ s: bodyOf("20261105062530_ingest_publication_azure_provider.sql", "ingest_publication_publish", "$publish$"), d: true });
+    expect((await db.query<{ x: unknown }>("SELECT to_regprocedure('sessions.ingest_publication_prepare_azure(jsonb,text)') x")).rows[0]!.x).toBeNull();
+    //062550 is then the newest slot. Its unused-only rollback must precede062530;
+    // this fixture has no qualified pointer/run and retains the prior begin/ACL.
+    const OAZ = "upstream:20261105062550_operator_azure_namespace.sql";
+    expect(await names()).toContain(OAZ);
+    expect((await failure(rollback("20261105062530_ingest_publication_azure_provider.down.sql")))?.code).toBe("55000");
+    await rollback("20261105062550_operator_azure_namespace.down.sql");
+    expect(await names()).not.toContain(OAZ);
+    expect(await procSrc("sessions.ingest_operator_runtime_begin(text,text,text,text,text,text,text,text,text,text)"))
+      .toEqual({ s: bodyOf("20261105062320_ingest_org_admission_fences.sql", "ingest_operator_runtime_begin", "$runtime_begin$"), d: true });
+    // 20261105062530 (the Azure publication provider) is now newest: 062350's down refuses (55000) while it is applied; its
+    // lane-generated, checksum-pinned down restores 059000's exact ingest_publication_prepare and 062320's exact
+    // ingest_publication_publish (both SECURITY DEFINER), removes its ledger row, and refuses on a rerun.
+    const PAZ = "upstream:20261105062530_ingest_publication_azure_provider.sql";
+    expect(await names()).toContain(PAZ);
+    expect(await procSrc("sessions.ingest_publication_prepare(jsonb)")).toEqual({ s: bodyOf("20261105062530_ingest_publication_azure_provider.sql", "ingest_publication_prepare", "$prepare$"), d: true });
+    expect(await procSrc("sessions.ingest_publication_publish(jsonb)")).toEqual({ s: bodyOf("20261105062530_ingest_publication_azure_provider.sql", "ingest_publication_publish", "$publish$"), d: true });
+    expect((await failure(rollback("20261105062350_buffered_search_feed_page_keyset.down.sql")))?.code).toBe("55000");
+    await rollback("20261105062530_ingest_publication_azure_provider.down.sql");
+    expect(await names()).not.toContain(PAZ);
+    expect(await procSrc("sessions.ingest_publication_prepare(jsonb)")).toEqual({ s: bodyOf("20261105059000_ingest_publication_gcs_provider.sql", "ingest_publication_prepare", "$prepare$"), d: true });
+    const publish062320 = (() => {
+      const src = readFileSync(join(root, "supabase/migrations/20261105062320_ingest_org_admission_fences.sql"), "utf8");
+      const start = src.lastIndexOf("CREATE OR REPLACE FUNCTION sessions.ingest_publication_publish(");
+      const open = src.indexOf("$publish$", start) + "$publish$".length;
+      return src.slice(open, src.indexOf("$publish$", open));
+    })();
+    expect(await procSrc("sessions.ingest_publication_publish(jsonb)")).toEqual({ s: publish062320, d: true });
+    expect((await failure(rollback("20261105062530_ingest_publication_azure_provider.down.sql")))?.code).toBe("55000");
+    // 20261204201052 (transcript relevance) is then newest: 062350's down refuses (55000) while it is applied.
     const transcriptRelevance = "upstream:20261204201052_transcript_search_relevance.sql";
     expect(await names()).toContain(transcriptRelevance);
     expect((await failure(rollback("20261105062350_buffered_search_feed_page_keyset.down.sql")))?.code).toBe("55000");

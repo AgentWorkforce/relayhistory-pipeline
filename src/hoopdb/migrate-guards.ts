@@ -475,6 +475,8 @@ export const RUNTIME_APPLICATION_FUNCTIONS = [
 export const CONSUMER_RUNTIME_FUNCTIONS_ROLE = "search_consumer_runtime";
 export const CONSUMER_RUNTIME_FUNCTIONS = [
   "sessions.ingest_operator_runtime_upsert(jsonb,text,text)",
+  "sessions.ingest_operator_runtime_upsert_azure(jsonb,text,text,text)",
+  "sessions.upsert_session_index_azure(jsonb,text)",
   "sessions.output_facts_erase(text,text,text,text[])",
   "sessions.output_facts_reconcile(text,text,text,text[],text,jsonb,jsonb,boolean,bigint)",
   "sessions.output_facts_record_state(text,text,text,text[],text,boolean,timestamp with time zone,timestamp with time zone,bigint,timestamp with time zone)",
@@ -1682,7 +1684,7 @@ export const SESSIONS_FUNCTION_EVENT_TRIGGER_TAGS: readonly string[] =
  * `__RUNTIME_ROLE__`: exactly the reviewed body in the bootstrap file.
  */
 export const SESSIONS_FUNCTION_EVENT_TRIGGER_PROSRC_SHA256 =
-  "26bfb5cbf7a8de95de7c485a24986f1f5dd4cf59b8badc959110438ceabf026b";
+  "913fa546f7bdab44668269e157f5125590dbf0c519afa9e2ed0b66f32befa96a";
 export const SESSIONS_FUNCTION_EVENT_TRIGGER_PROCONFIG: readonly string[] =
   Object.freeze(["search_path=pg_catalog, pg_temp"]);
 const RUNTIME_LITERAL = /v_runtime text := '([a-z_][a-z0-9_]{0,62})';/g;

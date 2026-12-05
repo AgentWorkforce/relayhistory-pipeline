@@ -33,6 +33,13 @@ const PAGE_KEYSET_DOWN = "supabase/rollbacks/20261105062350_buffered_search_feed
 // 20261105062340 (the per-org erasure history) also sits above 062330 when present: its down runs next.
 const HISTORY_DOWN = "supabase/rollbacks/20261105062340_ingest_org_erasure_history.down.sql";
 const laterOff = async (db: PGlite) => {
+  if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261105062570_publication_azure_namespace.sql'")).rows.length)
+    await db.exec(read("supabase/rollbacks/20261105062570_publication_azure_namespace.down.sql"));
+  if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261105062550_operator_azure_namespace.sql'")).rows.length)
+    await db.exec(read("supabase/rollbacks/20261105062550_operator_azure_namespace.down.sql"));
+  // 20261105062530 (the Azure publication provider) sits above 062350 when present: its down runs first of all.
+  if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='" + "upstream:20261105062530_ingest_publication_azure_provider.sql" + "'")).rows.length)
+    await db.exec(read("supabase/rollbacks/20261105062530_ingest_publication_azure_provider.down.sql"));
   if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261204201052_transcript_search_relevance.sql"])).rows.length)
     await db.exec(read("supabase/rollbacks/20261204201052_transcript_search_relevance.down.sql"));
   if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261105062350_buffered_search_feed_page_keyset.sql'")).rows.length)
