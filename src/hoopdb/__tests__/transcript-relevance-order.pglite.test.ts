@@ -1,10 +1,12 @@
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
+import { join } from "node:path";
 import { PGlite } from "../../../packages/pipeline/node_modules/@electric-sql/pglite/dist/index.js";
 import { btree_gin } from "../../../packages/pipeline/node_modules/@electric-sql/pglite/dist/contrib/btree_gin.js";
 import { pg_trgm } from "../../../packages/pipeline/node_modules/@electric-sql/pglite/dist/contrib/pg_trgm.js";
 import { createPostgresSearchIndex } from "../../../packages/pipeline/src/search-index/postgres.ts";
 import { logLine } from "../../shared/log.ts";
 import { migrateExitLogFields, plan, runMigrations, type MigrationClient, type MigrationProfile } from "../migrate.ts";
+import { sequencePreflight } from "../migrate-guards.ts";
 
 setDefaultTimeout(240_000);
 const PROFILE: MigrationProfile = { mode: "local", shim: true, bootstrap: true, verify: false, runtimeRole: "postgres" };
@@ -60,6 +62,23 @@ test("changed, partial and extra-privileged bootstrap objects refuse before migr
     expect(await ledgered(db)).toBe(false);
     expect((await db.query("SELECT * FROM sessions.__96bulls_role_validation")).rows).toEqual(before);
   }
+});
+
+test("absent runtime role never admits another vector-function grantee", async () => {
+  const db = make();
+  await db.exec("CREATE EXTENSION pg_trgm; CREATE ROLE unrelated NOLOGIN");
+  await bootstrap(db);
+  expect((await db.query("SELECT to_regrole('search_consumer_runtime') AS runtime")).rows[0]).toEqual({ runtime: null });
+  await db.exec("GRANT EXECUTE ON FUNCTION search_index.transcript_search_vector_v1(text,text,text,text[],text[]) TO unrelated");
+  const before = (await db.query("SELECT proacl FROM pg_proc WHERE oid=to_regprocedure('search_index.transcript_search_vector_v1(text,text,text,text[],text[])')")).rows;
+  const error = await refusal(sequencePreflight(client(db), [{
+    name: RELEVANCE,
+    path: join(import.meta.dir, "../../../supabase/migrations/20261204201052_transcript_search_relevance.sql"),
+  }], new Map()));
+  expect(error?.code).toBe("unledgered_schema");
+  expect(error?.message).toContain("transcript_search_vector_v1");
+  expect((await db.query("SELECT proacl FROM pg_proc WHERE oid=to_regprocedure('search_index.transcript_search_vector_v1(text,text,text,text[],text[])')")).rows).toEqual(before);
+  expect((await db.query("SELECT to_regclass('sessions.__96bulls_migrations') AS ledger")).rows[0]).toEqual({ ledger: null });
 });
 
 test("migrate exit detail is bounded and backend error text stays out of logs", () => {

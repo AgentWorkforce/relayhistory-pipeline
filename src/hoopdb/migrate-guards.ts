@@ -1480,7 +1480,7 @@ async function exactBootstrapTranscriptRelevance(client: GuardClient): Promise<b
             WHERE a.grantee = 0 OR
               (a.grantee <> p.proowner AND
                (a.privilege_type <> 'EXECUTE' OR a.is_grantable OR $6::boolean OR
-                a.grantee <> to_regrole('search_consumer_runtime')))
+                a.grantee IS DISTINCT FROM to_regrole('search_consumer_runtime')))
           ) AS ok
         FROM pg_proc p WHERE p.oid = to_regprocedure($1)`, [
         signature, trigger ? "plpgsql" : "sql", trigger ? "v" : "i",

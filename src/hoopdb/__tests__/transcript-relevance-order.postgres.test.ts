@@ -109,4 +109,37 @@ if (!url) {
       await second.end();
     }
   }));
+
+  test("bootstrap sets its timeout before waiting when the migrator holds the lock", () => disposable(async (db) => {
+    await migrate(db, true);
+    const name = (await db.query("SELECT current_database() AS name")).rows[0].name as string;
+    const target = new URL(url); target.pathname = `/${name}`;
+    const second = new pg.Client({ connectionString: target.toString() });
+    await second.connect();
+    try {
+      await db.query("SELECT pg_advisory_lock(961996, 1)");
+      await second.query("BEGIN");
+      const statements: string[] = [];
+      const owner = { query: async <R>(sql: string, params?: unknown[]) => {
+        statements.push(sql);
+        const result = await second.query(sql, params);
+        return { rows: result.rows as R[] };
+      } };
+      let settled = false;
+      const waiting = bootstrapLock(owner).finally(() => { settled = true; });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(statements.slice(0, 2)).toEqual([
+        "SET LOCAL lock_timeout = '30s'",
+        "SELECT pg_advisory_xact_lock(961996, 1)",
+      ]);
+      expect(settled).toBe(false);
+      await db.query("SELECT pg_advisory_unlock(961996, 1)");
+      await waiting;
+      expect((await second.query("SHOW lock_timeout")).rows[0].lock_timeout).toBe("30s");
+    } finally {
+      await db.query("SELECT pg_advisory_unlock(961996, 1)").catch(() => {});
+      await second.query("ROLLBACK").catch(() => {});
+      await second.end();
+    }
+  }));
 }
