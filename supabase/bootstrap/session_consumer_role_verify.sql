@@ -217,6 +217,7 @@ BEGIN
         ('sessions.resolve_repo(text,text,text,timestamp with time zone)', 'EXECUTE'),
         ('sessions.repo_live(text,uuid)', 'EXECUTE'),
         ('sessions.legacy_remote(text)', 'EXECUTE'),
+        ('search_index.transcript_search_vector_v1(text,text,text,text[],text[])', 'EXECUTE'),
         ('sessions.session_directory_search_text(text,text,text,text,text,text,text,text)', 'EXECUTE'),
         -- 20261105045030: the project-text index helper.
         ('sessions.session_directory_project_text(text,text,text)', 'EXECUTE'),
@@ -293,6 +294,10 @@ BEGIN
   LOOP
     RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = format('verify %s: missing EXECUTE on %s', v_role, v_bad);
   END LOOP;
+  IF to_regprocedure('search_index.transcript_search_vector_v1(text,text,text,text[],text[])') IS NOT NULL
+     AND NOT has_function_privilege(v_role, to_regprocedure('search_index.transcript_search_vector_v1(text,text,text,text[],text[])'), 'EXECUTE') THEN
+    RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = format('verify %s: missing EXECUTE on transcript search vector', v_role);
+  END IF;
   SELECT p.oid::regprocedure::text INTO v_bad FROM pg_proc p
     WHERE p.pronamespace IN (to_regnamespace('sessions'), to_regnamespace('search_index')) AND p.prosecdef
       AND NOT (p.proname IN ('session_publication_is_managed', 'session_publication_lock')

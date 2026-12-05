@@ -7,6 +7,8 @@
  * echoing the value. No database is touched: pg.Pool is replaced by a recorder.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { syntheticDoc } from "@rhc/search-index/conformance.ts";
+import type { SearchHit, SearchQuery } from "@rhc/search-index/contracts.ts";
 import pg from "pg";
 import { createReadApi } from "../app.ts";
 import { TENANT_SETTINGS_SQL } from "../liveness.ts";
@@ -129,6 +131,55 @@ describe("SEARCH_INDEX_BACKEND=postgres (the service default)", () => {
     expect(JSON.stringify(sql)).not.toContain("ws-b");
     await built.close();
   });
+});
+
+test("relevance cursor survives byte-budget cuts and binds the ranking to the search", async () => {
+  const built = await readApiDepsFromSecret(ENV.RELAYHISTORY_READ_API_SECRET, ENV, selfhostSearchComposition(ENV), { entry: "service" });
+  try {
+    const calls: SearchQuery[] = [];
+    const hit = (eventId: string, score: number, tsMs: number, sessionId = "s") => ({
+      ...syntheticDoc({ orgId: "org-a", workspaceId: "ws-a", eventId, sessionId, tsMs, content: "x".repeat(3 * 1024 * 1024) }),
+      score,
+    });
+    // Rank order goes against time order. The original adapter page has no
+    // continuation, but the API must resume from the first kept hit's score.
+    const first = hit("first", 2, 1);
+    const second = hit("second", 1, 2);
+    const binding = built.deps.adapter!;
+    const app = createReadApi({
+      ...built.deps,
+      verify: async () => ({ userId: "u-1", orgId: "org-a", workspaceId: "ws-a", scopes: ["rth:read"] }),
+      searchSkipsPartialSessions: true,
+      liveness: { async erased() { return new Set(); }, async livePointerSessions() { return new Set(); },
+        async sessionStart() { return { pointers: 0, live: 0, createdAtMs: null }; } },
+      adapter: {
+        state: { ...binding.state, async partials() { return { sessions: ["hidden"], overflow: false }; } },
+        index: { ...binding.index, async query(query) {
+          calls.push(query);
+          const hits: SearchHit[] = query.cursor ? [second] : [first, second];
+          return { hits };
+        } },
+      },
+    });
+    const get = (params: string) => app.request(`/v1/events?workspace=ws-a&${params}`, { headers: { authorization: "Bearer synthetic" } });
+    const query = "mode=relevance&q=deploy&limit=2";
+    type Page = { events: { eventId: string }[]; nextCursor: string | null };
+    const page1 = await (await get(query)).json() as Page;
+    expect(page1.events.map(row => row.eventId)).toEqual(["first"]);
+    expect(page1.nextCursor).toStartWith("b96e1:");
+    const cursor = encodeURIComponent(page1.nextCursor!);
+    const page2 = await (await get(`${query}&cursor=${cursor}`)).json() as Page;
+    expect(page2.events.map(row => row.eventId)).toEqual(["second"]);
+    expect(page2.nextCursor).toBeNull();
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toMatchObject({ mode: "relevance", excludeSessionIds: ["hidden"], cursor: { score: 2, eventId: "first" } });
+    expect((await get(`mode=relevance&q=other&cursor=${cursor}`)).status).toBe(400);
+    expect((await get(`q=deploy&cursor=${cursor}`)).status).toBe(400);
+    expect((await get("mode=relevance&q=%20")).status).toBe(400);
+    expect(calls).toHaveLength(2);
+  } finally {
+    await built.close();
+  }
 });
 
 describe("a fresh self-host before the search owner bootstrap and reader grants", () => {

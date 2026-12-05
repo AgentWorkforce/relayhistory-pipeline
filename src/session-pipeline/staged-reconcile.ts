@@ -227,6 +227,8 @@ export type StagedBoundary =
 
 export interface StagedReconcileDeps {
   transact: Transact;
+  /** Physical projection identity for a staged run that can share a scope with another index. */
+  indexTarget?: string;
   /** Lease length, renewed by every call (default 120 s; 1 s to 1 h). */
   leaseMs?: number;
   /** Entries per staged batch (default 5000, at most 10000). */
@@ -340,6 +342,10 @@ export async function runStagedReconcile<R>(
   if (deps.hooks?.onBatch && !ops.factsPass) throw new Error("staged reconcile: onBatch needs ops.factsPass");
   const factsChunk = deps.factsChunk ?? 5000;
   const cap = deps.attemptsCap;
+  // A retained HAVE/write cursor applies only to the index that produced
+  // it. Reusing it against an empty target can incorrectly certify coverage.
+  const claimFingerprint = deps.indexTarget === undefined ? stamp.manifestFingerprint :
+    createHash("sha256").update(JSON.stringify([deps.indexTarget, stamp.manifestFingerprint])).digest("hex");
   const claimOnce = (reset: boolean) =>
     deps.transact(async (tx) => {
       // A failed run whose source changed starts over: the erase drops it by its own session id, and
@@ -354,7 +360,7 @@ export async function runStagedReconcile<R>(
       }>(
         `SELECT run_id::text, lease_nonce::text, phase, chunk_cursor, write_wanted::text, write_done::text, attempts, restarted
            FROM sessions.search_reconcile_claim_v1($1,$2,$3,$4,$5,$6::bigint,$7,$8)`,
-        [scope.orgId, scope.workspaceId, scope.harness, scope.sessionId, stamp.canonicalId, stamp.epoch, stamp.manifestFingerprint, leaseMs],
+        [scope.orgId, scope.workspaceId, scope.harness, scope.sessionId, stamp.canonicalId, stamp.epoch, claimFingerprint, leaseMs],
       );
       const row = rows[0] ?? null;
       if (row && !(cap && !reset && row.restarted && row.attempts > cap.cap)) await ops.claimed?.(tx, { attempts: row.attempts });

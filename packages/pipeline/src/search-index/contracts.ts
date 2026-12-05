@@ -9,10 +9,11 @@
  * independently of a backend's locale-specific case matching:
  *
  *   q matches case-insensitively as a literal substring of the first
- *   CONTENT_PREFIX_CHARS characters of `content`, or of `taskTitle`.
+ *   SEARCH_CONTENT_CHARS code points of `content`, or of `taskTitle`.
  *
  * Page order is (tsMs, sessionId, source, machineId, kind, eventId), ascending
- * or descending, compared as code-point (byte) order. A cursor is the last
+ * or descending, compared as code-point (byte) order. Relevance sorts by score
+ * descending, then the same position key. A cursor is the last
  * position served; the next page starts strictly after it.
  *
  * Adapters are trusted code. Tenant ids must come from verified auth: this
@@ -20,8 +21,10 @@
  * content, credentials or backend error bodies.
  */
 
-/** Legacy search semantics: q matches the first 4096 characters of content. */
-export const CONTENT_PREFIX_CHARS = 4096;
+/** Legacy OpenSearch v1 content limit, retained while it serves during cutover. */
+export const LEGACY_CONTENT_PREFIX_CHARS = 4096;
+/** Searchable content per event, in Unicode code points. Returned content is independent. */
+export const SEARCH_CONTENT_CHARS = 65_536;
 export const MAX_QUERY_CHARS = 500;
 export const MAX_PAGE_LIMIT = 1000;
 export const MAX_UPSERT_BATCH = 5000;
@@ -39,6 +42,8 @@ export interface SearchTenant {
   readonly workspaceId: string;
 }
 
+export type SearchMode = "exact" | "relevance";
+
 /** Event identity within a tenant, plus ts (part of the stored row key). */
 export interface SearchPosition {
   readonly tsMs: number;
@@ -47,6 +52,11 @@ export interface SearchPosition {
   readonly machineId: string;
   readonly kind: string;
   readonly eventId: string;
+}
+
+/** Score is present only on a relevance page. Its tie-break is the full chronological key. */
+export interface SearchCursor extends SearchPosition {
+  readonly score?: number;
 }
 
 export interface SearchEventDocument extends SearchTenant, SearchPosition {
@@ -79,7 +89,7 @@ export interface SearchEventDocument extends SearchTenant, SearchPosition {
  * What a query returns: the read API's row shape. `taskRefId` (an index-only
  * filter column) and `deliveryRecordId` are stored but not returned.
  */
-export type SearchHit = Omit<SearchEventDocument, "fingerprint" | "version" | "taskRefId" | "deliveryRecordId">;
+export type SearchHit = Omit<SearchEventDocument, "fingerprint" | "version" | "taskRefId" | "deliveryRecordId"> & Pick<SearchCursor, "score">;
 
 /** A stored row's identity and fingerprint, as a reconcile scan returns it. */
 export interface SearchFingerprint extends SearchPosition {
@@ -126,14 +136,15 @@ export interface SearchQuery {
    * declaring the `actor` filter.
    */
   readonly actorName?: string;
-  /** Literal substring; `%`, `_`, `*`, `?` and `\` carry no wildcard meaning. */
+  /** In exact mode, a literal substring. */
   readonly q?: string;
+  readonly mode?: SearchMode;
   /** Inclusive lower bound, epoch ms. */
   readonly sinceMs?: number;
   /** Inclusive upper bound, epoch ms. */
   readonly untilMs?: number;
   readonly order: "asc" | "desc";
-  readonly cursor?: SearchPosition;
+  readonly cursor?: SearchCursor;
   readonly limit: number;
   /** Return at most this many code points of content per hit. */
   readonly maxContentChars?: number;
@@ -142,11 +153,12 @@ export interface SearchQuery {
 export interface SearchPage {
   readonly hits: readonly SearchHit[];
   /** Present when another page may exist: pass it back as `cursor`. */
-  readonly next?: SearchPosition;
+  readonly next?: SearchCursor;
 }
 
 export interface SearchIndexCapabilities {
   readonly backend: string;
+  readonly relevance?: boolean;
   readonly filters: readonly SearchFilter[];
   /** q lengths (code points) the backend's text index prunes; shorter q may scan. */
   readonly minIndexedQueryChars: number;
@@ -315,6 +327,13 @@ export function assertQuery(query: SearchQuery): void {
   if (query.q !== undefined && (typeof query.q !== "string" || query.q.length === 0 || [...query.q].length > MAX_QUERY_CHARS)) {
     throw new SearchIndexError("invalid_argument");
   }
+  if (query.mode !== undefined && query.mode !== "exact" && query.mode !== "relevance") {
+    throw new SearchIndexError("invalid_argument");
+  }
+  if (query.mode === "relevance" && !query.q?.trim()) throw new SearchIndexError("invalid_argument");
+  if (query.cursor && (query.mode === "relevance" ? !validSearchScore(query.cursor.score) : query.cursor.score !== undefined)) {
+    throw new SearchIndexError("invalid_argument");
+  }
   for (const id of [query.sessionId, query.source, query.kind, query.projectId, query.actorName]) {
     if (id !== undefined && !nonEmpty(id)) throw new SearchIndexError("invalid_argument");
   }
@@ -365,15 +384,35 @@ export function positionOf(row: SearchPosition): SearchPosition {
   };
 }
 
-/** The q semantics every adapter must reproduce exactly (reference oracle). */
+export function validSearchScore(score: unknown): score is number {
+  return typeof score === "number" && Number.isFinite(score) && score >= 0 && score <= 3.4028234663852886e38;
+}
+
+export function compareSearchCursors(a: SearchCursor, b: SearchCursor, order: SearchQuery["order"]): number {
+  if (a.score !== b.score) return (b.score ?? 0) - (a.score ?? 0);
+  return (order === "asc" ? 1 : -1) * comparePositions(a, b);
+}
+
+export function searchCursorOf(row: SearchPosition & Pick<SearchCursor, "score">): SearchCursor {
+  return { ...positionOf(row), ...(row.score === undefined ? {} : { score: row.score }) };
+}
+
+/** The q semantics of current exact mode (reference oracle). */
 export function matchesQuery(doc: Pick<SearchEventDocument, "content" | "taskTitle">, q: string): boolean {
   const needle = q.toLowerCase();
-  const prefix = [...doc.content].slice(0, CONTENT_PREFIX_CHARS).join("");
+  const prefix = truncateContent(doc.content, SEARCH_CONTENT_CHARS);
   return prefix.toLowerCase().includes(needle) || doc.taskTitle.toLowerCase().includes(needle);
 }
 
 export function truncateContent(content: string, maxChars: number | undefined): string {
   if (maxChars === undefined) return content;
-  const cps = [...content];
-  return cps.length <= maxChars ? content : cps.slice(0, maxChars).join("");
+  if (content.length <= maxChars) return content;
+  let offset = 0;
+  let count = 0;
+  for (const point of content) {
+    if (count === maxChars) return content.slice(0, offset);
+    offset += point.length;
+    count++;
+  }
+  return content;
 }

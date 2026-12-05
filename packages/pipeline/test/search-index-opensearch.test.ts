@@ -5,6 +5,7 @@ import { SearchIndexError, matchesQuery } from "../src/search-index/contracts.js
 import {
   DEFAULT_OPENSEARCH_BULK_MAX_BYTES,
   OPENSEARCH_MAPPINGS,
+  OPENSEARCH_V2_MAPPINGS,
   Q_CONTAINS_SCRIPT,
   WILDCARD_MAX_LITERAL_BYTES,
   createOpenSearchSearchIndex,
@@ -791,5 +792,124 @@ describe("opensearch q folding", () => {
       }
       expect(docs.filter((d) => matchesQuery(d, q)).map((d) => d.eventId).sort()).toEqual(["rep-long", "rep-short"]);
     }
+  });
+});
+
+describe("v2 transcript index", () => {
+  const v2Settings = {
+    "index.gc_deletes": "0s",
+    "index.number_of_shards": "4",
+    "index.analysis.analyzer.literal_trigrams.type": "custom",
+    "index.analysis.analyzer.literal_trigrams.tokenizer": "literal_trigrams",
+    "index.analysis.tokenizer.literal_trigrams.type": "ngram",
+    "index.analysis.tokenizer.literal_trigrams.min_gram": "3",
+    "index.analysis.tokenizer.literal_trigrams.max_gram": "3",
+  };
+  const probeTokens = [
+    { token: "a ?", position: 0 },
+    { token: " ?😀", position: 1 },
+    { token: "?😀b", position: 2 },
+  ];
+  it("creates a versioned wildcard and analyzed index with explicit settings", async () => {
+    const { fetch, calls } = fake(({ method, url }) => {
+      if (url === `${BASE}/`) return json(200, { version: { number: "2.19.1", distribution: "opensearch" } });
+      if (method === "GET") return json(200, { [`${INDEX}-v2`]: { settings: v2Settings } });
+      if (url.endsWith("/_analyze")) return json(200, { tokens: probeTokens });
+      return json(200, { acknowledged: true });
+    });
+    await createOpenSearchSearchIndex({ url: BASE, indexVersion: 2, numberOfShards: 4, fetch }).ensureSchema();
+    expect(calls[1]!.url).toBe(`${BASE}/${INDEX}-v2`);
+    const schema = JSON.parse(calls[1]!.body!);
+    expect(schema.settings.index).toEqual({ gc_deletes: "0s", number_of_shards: 4, number_of_replicas: 1, refresh_interval: "1s" });
+    expect(schema.mappings.properties.content_text).toEqual({ type: "text", analyzer: "standard" });
+    expect(calls[3]).toMatchObject({ method: "POST", url: `${BASE}/${INDEX}-v2/_analyze` });
+    expect(JSON.parse(calls[3]!.body!)).toEqual({ analyzer: "literal_trigrams", text: "a ?😀b" });
+  });
+
+  it.each([
+    { "index.analysis.analyzer.literal_trigrams.tokenizer": "standard" },
+    { "index.analysis.analyzer.literal_trigrams.filter": ["lowercase"] },
+    { "index.analysis.analyzer.literal_trigrams.char_filter": ["html_strip"] },
+    { "index.analysis.tokenizer.literal_trigrams.type": "edge_ngram" },
+    { "index.analysis.tokenizer.literal_trigrams.min_gram": "2" },
+    { "index.analysis.tokenizer.literal_trigrams.max_gram": "4" },
+    { "index.analysis.tokenizer.literal_trigrams.token_chars": ["letter"] },
+    { "index.analysis.tokenizer.literal_trigrams.max_gram": undefined },
+  ])("refuses drifted trigram analysis on an existing index (%j)", async (drift) => {
+    const { fetch, calls } = fake(({ url, method }) => {
+      if (url === `${BASE}/`) return json(200, { version: { number: "2.19.1", distribution: "opensearch" } });
+      if (method === "GET") return json(200, { [`${INDEX}-v2`]: { settings: { ...v2Settings, ...drift } } });
+      return json(400, { error: { type: "resource_already_exists_exception" } });
+    });
+    await rejects(createOpenSearchSearchIndex({ url: BASE, indexVersion: 2, numberOfShards: 4, fetch }).ensureSchema(),
+      "schema_mismatch", "literal_trigram_analysis");
+    expect(calls.filter(call => call.method === "PUT").map(call => call.url)).toEqual([`${BASE}/${INDEX}-v2`]);
+  });
+
+  it.each([
+    { name: "missing tokens", body: {} },
+    { name: "a whole input token", body: { tokens: [{ token: "a ?😀b", position: 0 }] } },
+    { name: "a position gap", body: { tokens: [probeTokens[0], probeTokens[1], { token: "?😀b", position: 3 }] } },
+    { name: "a changed token", body: { tokens: [probeTokens[0], { token: " ?x", position: 1 }, probeTokens[2]] } },
+  ])("refuses $name from the analyzer probe despite matching settings", async ({ body }) => {
+    const { fetch, calls } = fake(({ url, method }) => {
+      if (url === `${BASE}/`) return json(200, { version: { number: "2.19.1", distribution: "opensearch" } });
+      if (method === "GET") return json(200, { [`${INDEX}-v2`]: { settings: v2Settings } });
+      if (url.endsWith("/_analyze")) return json(200, body);
+      return json(400, { error: { type: "resource_already_exists_exception" } });
+    });
+    await rejects(createOpenSearchSearchIndex({ url: BASE, indexVersion: 2, numberOfShards: 4, fetch }).ensureSchema(),
+      "schema_mismatch", "literal_trigram_analysis");
+    expect(calls.filter(call => call.method === "PUT").map(call => call.url)).toEqual([`${BASE}/${INDEX}-v2`]);
+  });
+
+  it.each([["opensearch", "2.14.0"], ["elasticsearch", "7.8.0"]] as const)(
+    "fails before writes on an older %s version", async (dialect, number) => {
+      const { fetch, calls } = fake(() => json(200, { version: { number, distribution: dialect } }));
+      await rejects(createOpenSearchSearchIndex({ url: BASE, dialect, indexVersion: 2, fetch }).ensureSchema(),
+        "unsupported", "wildcard_field_version");
+      expect(calls.map(call => call.method)).toEqual(["GET"]);
+    },
+  );
+
+  it("uses indexed wildcard fields and positional trigrams in a single v2 query", async () => {
+    const { fetch, calls } = fake(() => json(200, { hits: { hits: [] } }));
+    const a = createOpenSearchSearchIndex({ url: BASE, indexVersion: 2, fetch });
+    for (const q of ["literal*?\\", "İ".repeat(500)]) {
+      await a.query({ tenant, q, order: "asc", limit: 1, excludeSessionIds: ["partial"] });
+    }
+    const fields = OPENSEARCH_V2_MAPPINGS.properties;
+    const short = JSON.parse(calls[0]!.body!).query.bool;
+    expect(short.filter.slice(0, 2)).toEqual([{ term: { org_id: "org-a" } }, { term: { workspace_id: "ws-a" } }]);
+    expect(short.must_not).toEqual([{ terms: { session_id: ["partial"] } }]);
+    expect(short.filter[2].bool.should[0].wildcard.content_prefix_folded.value).toBe(wildcardLiteral("literal*?\\"));
+    expect(calls).toHaveLength(2);
+    for (const call of calls) {
+      expect(call.url).toContain(`/${INDEX}-v2/_search`);
+      expect(call.body).not.toContain('"script"');
+    }
+    const wildcardFields = [...calls[0]!.body!.matchAll(/"wildcard":\{"([^"]+)"/g)].map(match => match[1]!);
+    expect(wildcardFields).toHaveLength(2);
+    for (const field of wildcardFields) expect(fields[field as keyof typeof fields].type).toBe("wildcard");
+    const long = JSON.parse(calls[1]!.body!).query.bool.filter[2].bool.should;
+    const phrase = { query: "i̇".repeat(500), analyzer: "literal_trigrams" };
+    expect(long).toEqual([{ match_phrase: { content_trigrams: phrase } }, { match_phrase: { title_trigrams: phrase } }]);
+  });
+
+  it("erases both physical copies, accepts a missing secondary, and targets v2 for exact deletes", async () => {
+    const { fetch, calls } = fake(call => call.url.includes(`/${INDEX}/`)
+      ? json(404, { error: { type: "index_not_found_exception" } })
+      : json(200, { deleted: 1, version_conflicts: 0, failures: [] }));
+    const a = createOpenSearchSearchIndex({ url: BASE, indexVersion: 2, fetch });
+    const scope = { ...tenant, source: "codex", sessionIds: ["s"] };
+    await a.eraseScope(scope);
+    await a.deleteEvents(tenant, [syntheticDoc({ ...tenant, sessionId: "s" })]);
+    expect(calls.map(call => new URL(call.url).pathname)).toEqual([
+      `/${INDEX}-v2/_delete_by_query`, `/${INDEX}/_delete_by_query`, `/${INDEX}-v2/_delete_by_query`,
+    ]);
+    expect(calls[0]!.body).toBe(calls[1]!.body);
+    const denied = createOpenSearchSearchIndex({ url: BASE, indexVersion: 2, fetch: fake(call =>
+      call.url.includes(`/${INDEX}/`) ? json(403, { error: { reason: "private" } }) : json(200, { deleted: 0 })).fetch });
+    await rejects(denied.eraseScope(scope), "unavailable", "http_403");
   });
 });

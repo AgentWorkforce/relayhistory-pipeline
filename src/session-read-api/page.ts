@@ -9,9 +9,9 @@
  * (or empty) with a cursor; it is never short without one while rows remain.
  */
 import { ClickHouseError, type ClickHouseClient } from "../session-pipeline/vendor/search-index/clickhouse.ts";
-import { SearchIndexError, assertPosition, comparePositions, type SearchHit, type SearchPosition } from "@rhc/search-index/contracts.ts";
+import { SearchIndexError, assertPosition, comparePositions, compareSearchCursors, validSearchScore, type SearchCursor, type SearchHit } from "@rhc/search-index/contracts.ts";
 import type { SearchServiceBinding } from "../session-pipeline/search-adapter.ts";
-import { encodeBufferedCursor, encodeCursor, type EventPosition } from "./cursor.ts";
+import { encodeBufferedCursor, encodeCursor, encodeRelevanceCursor, type EventPosition } from "./cursor.ts";
 import type { BufferedSearchGate, DropReason } from "./buffered-search-gate.ts";
 import {
   READ_SETTINGS,
@@ -393,28 +393,36 @@ async function readAdapterPage(deps: PageDeps, input: EventQuery): Promise<Event
     ...(input.excludeSessionIds !== undefined && input.excludeSessionIds.length > 0 ? { excludeSessionIds: input.excludeSessionIds } : {}),
     source: input.source, kind: input.kind, projectId: input.projectId,
     ...(input.actorName === undefined ? {} : { actorName: input.actorName }), q: input.q,
+    ...(input.mode === "relevance" ? { mode: input.mode } : {}),
     sinceMs: input.sinceMs, untilMs: input.untilMs, order: input.order, cursor: input.cursor,
     limit: input.limit, ...(input.maxContent === undefined ? {} : { maxContentChars: input.maxContent + 1 }),
   }, { signal }));
   if (!page || !Array.isArray(page.hits) || page.hits.length > input.limit) throw new SearchIndexError("unavailable", true);
-  const advances = (a: SearchPosition, b: SearchPosition) => input.order === "asc" ? comparePositions(a, b) > 0 : comparePositions(a, b) < 0;
-  let previous: SearchPosition | undefined = input.cursor;
+  const ranked = input.mode === "relevance";
+  const compare = (a: SearchCursor, b: SearchCursor) => compareSearchCursors(a, b, input.order);
+  const validScore = (p: SearchCursor) => ranked ? validSearchScore(p.score) : p.score === undefined;
+  let previous = input.cursor;
   for (const hit of page.hits) {
     assertPosition(hit);
+    if (!validScore(hit)) throw new SearchIndexError("unavailable", true);
     if (hit.orgId !== input.orgId || hit.workspaceId !== input.workspaceId || input.sessionId !== undefined && hit.sessionId !== input.sessionId || input.source !== undefined && hit.source !== input.source) throw new TenantMismatchError();
     // An adapter that ignored the exclusion would serve a partial session's stale rows.
     if (input.excludeSessionIds?.includes(hit.sessionId)) throw new SearchIndexError("unavailable", true);
-    if (input.kind !== undefined && hit.kind !== input.kind || input.projectId !== undefined && hit.projectId !== input.projectId || input.actorName !== undefined && hit.actorName !== input.actorName || input.sinceMs !== undefined && hit.tsMs < input.sinceMs || input.untilMs !== undefined && hit.tsMs > input.untilMs || previous && !advances(hit, previous)) throw new SearchIndexError("unavailable", true);
+    if (input.kind !== undefined && hit.kind !== input.kind || input.projectId !== undefined && hit.projectId !== input.projectId || input.actorName !== undefined && hit.actorName !== input.actorName || input.sinceMs !== undefined && hit.tsMs < input.sinceMs || input.untilMs !== undefined && hit.tsMs > input.untilMs || previous && compare(hit, previous) <= 0) throw new SearchIndexError("unavailable", true);
     previous = hit;
   }
   if (page.next) {
     assertPosition(page.next);
-    if (input.cursor && !advances(page.next, input.cursor) || previous && comparePositions(page.next, previous) !== 0 && !advances(page.next, previous)) throw new SearchIndexError("unavailable", true);
+    if (!validScore(page.next) || (input.cursor && compare(page.next, input.cursor) <= 0) ||
+        (previous && compare(page.next, previous) < 0) || (ranked && (!previous || compare(page.next, previous) !== 0))) {
+      throw new SearchIndexError("unavailable", true);
+    }
   }
   const rows = page.hits.map(eventRow);
   const cut = budgetCut(rows);
   const kept = rows.slice(0, cut);
-  const nextCursor = cut < rows.length ? encodeCursor(rowPosition(kept[kept.length - 1]!)) : page.next ? encodeCursor(page.next) : null;
+  const next = cut < rows.length ? page.hits[cut - 1]! : page.next;
+  const nextCursor = next ? ranked ? encodeRelevanceCursor(next, input.relevanceFingerprint!) : encodeCursor(next) : null;
   const distinct = new Map<string, SessionKey>();
   for (const row of kept) distinct.set(keyOf({ source: row.source, sessionId: row.session_id }), { source: row.source, sessionId: row.session_id });
   const erased = distinct.size ? await deps.liveness.erased(input.orgId, input.workspaceId, [...distinct.values()]) : new Set<string>();

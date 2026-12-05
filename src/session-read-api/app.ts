@@ -91,7 +91,7 @@ import { bodyLimit } from "hono/body-limit";
 import { ClickHouseError, type ClickHouseClient } from "../session-pipeline/vendor/search-index/clickhouse.ts";
 import { SearchIndexError } from "@rhc/search-index/contracts.ts";
 import type { SearchServiceBinding } from "../session-pipeline/search-adapter.ts";
-import { CursorError, decodeBackendCursor, decodeCursor } from "./cursor.ts";
+import { CursorError, decodeBackendCursor, decodeCursor, decodeRelevanceCursor, relevanceFingerprint } from "./cursor.ts";
 import { TenantMismatchError, partialSessions, partialSessionsInWorkspace, readBufferedEventPage, readEventPage, type Liveness } from "./page.ts";
 import type { EventQuery } from "./queries.ts";
 import { CanonicalReadError, canonicalReasonCodeFields, type CanonicalIdentity } from "./canonical.ts";
@@ -843,7 +843,7 @@ export function createReadApi(deps: ReadApiDeps) {
       log({ route: c.req.routePath, reason: timeout ? "clickhouse_timeout" : "clickhouse_error", error_code: error.code ?? String(error.status), status: 503, correlation_id: correlationId });
       return c.json({ error: { code: timeout ? "search_timeout" : "backend_unavailable", message: timeout ? "search took too long" : "read backend unavailable" }, correlationId }, 503);
     }
-    const detail = error instanceof SearchIndexError && (error.detail === "timeout" || error.detail === "partial_page_cap" || error.detail === "partial_page_order")
+    const detail = error instanceof SearchIndexError && (error.detail === "timeout" || error.detail === "partial_page_cap" || error.detail === "partial_page_order" || error.detail === "folded_content_backfill_required")
       ? error.detail
       : undefined;
     log({ route: c.req.routePath, reason: "unavailable", error_code: (error as { name?: string })?.name ?? "error", ...(detail ? { error_detail: detail } : {}), status: 503, correlation_id: correlationId });
@@ -1235,10 +1235,14 @@ export function createReadApi(deps: ReadApiDeps) {
       const identity = c.get("identity");
       attestWorkspace(c, identity);
       rejectUnsupported(c);
+      const mode = single(c, "mode") ?? "exact";
+      if (mode !== "exact" && mode !== "relevance") throw bad("mode must be exact or relevance");
+      if (mode === "relevance" && !deps.adapter?.index.capabilities().relevance) throw unsupported("param_mode");
       const sessionId = single(c, "session") || undefined;
       const qRaw = single(c, "q");
       const q = qRaw === undefined || qRaw === "" ? undefined : qRaw;
       if (q !== undefined && q.length > MAX_Q_CHARS) throw bad(`q must be at most ${MAX_Q_CHARS} characters`);
+      if (mode === "relevance" && !q?.trim()) throw bad("q is required for relevance mode");
       if (sessionId === undefined && q === undefined) throw unsupported("unfiltered_events");
       if (sessionId !== undefined && sessionId.length > MAX_ID_CHARS) throw bad("session is not valid");
       const source = single(c, "source") || undefined;
@@ -1254,13 +1258,18 @@ export function createReadApi(deps: ReadApiDeps) {
       const sinceMs = parseTime(single(c, "since"), "since");
       const untilMs = parseTime(single(c, "until"), "until");
       const maxContent = positiveInt(single(c, "maxContent"));
-      const cursor = decodeCursor(single(c, "cursor"));
+      const rawCursor = single(c, "cursor");
+      const rankedFingerprint = mode === "relevance" ? relevanceFingerprint([
+        deps.adapter!.index.backend, deps.adapter!.index.id, identity.orgId, identity.workspaceId,
+        q, sessionId, source, project, kind, origin, sinceMs, untilMs, order, deps.completeSinceMs,
+      ]) : undefined;
+      const cursor = rankedFingerprint ? decodeRelevanceCursor(rawCursor, rankedFingerprint) : decodeCursor(rawCursor);
       partialRetryable = sessionId !== undefined && cursor === undefined;
-      const base: EventQuery = { orgId: identity.orgId, workspaceId: identity.workspaceId, sessionId, source, kind, projectId: project, ...(origin === undefined ? {} : { actorName: origin }), q, sinceMs, untilMs, order, limit: 0, maxContent, cursor };
+      const base: EventQuery = { orgId: identity.orgId, workspaceId: identity.workspaceId, sessionId, source, kind, projectId: project, ...(origin === undefined ? {} : { actorName: origin }), q, sinceMs, untilMs, order, limit: 0, maxContent, cursor, ...(rankedFingerprint ? { mode, relevanceFingerprint: rankedFingerprint } : {}) };
 
       if (sessionId !== undefined) {
         base.limit = clampLimit(single(c, "limit"), EVENTS_DEFAULT_LIMIT, EVENTS_MAX_LIMIT);
-        if ((await sessionGate(identity, sessionId, source, cursor !== undefined)) === "empty")
+        if ((await sessionGate(identity, sessionId, source, cursor !== undefined && mode === "exact")) === "empty")
           return c.json({ events: [], nextCursor: null, correlationId: c.get("correlationId") });
         const page = await gatedPage(c, base);
         return c.json({ events: page.events, nextCursor: page.nextCursor, correlationId: c.get("correlationId") });
@@ -1274,6 +1283,7 @@ export function createReadApi(deps: ReadApiDeps) {
       // History floor: search only where ClickHouse is complete; a page that
       // reaches the floor without filling would be missing older rows.
       const belowFloor = deps.completeSinceMs > 0 && (sinceMs === undefined || sinceMs < deps.completeSinceMs);
+      if (belowFloor && mode === "relevance") throw unsupported("history_floor");
       if (belowFloor) base.sinceMs = deps.completeSinceMs;
       if (untilMs !== undefined && base.sinceMs !== undefined && untilMs < base.sinceMs) throw unsupported("history_floor");
       // A partial session of this workspace may hold matches this backend
@@ -1295,12 +1305,15 @@ export function createReadApi(deps: ReadApiDeps) {
       let incomplete: SearchIncomplete | undefined;
       if (deps.searchSkipsPartialSessions === true) {
         const partials = await partialSessionsInWorkspace(pageDeps(), identity.orgId, identity.workspaceId, "skip");
-        if (partials.overflow) incomplete = { reason: "session_partial_unbounded" };
+        if (partials.overflow) {
+          if (mode === "relevance") throw unsupported("session_partial_unbounded");
+          incomplete = { reason: "session_partial_unbounded" };
+        }
         else if (partials.sessions.length > 0) {
           incomplete = { reason: "session_partial", sessions: partials.sessions };
           base.excludeSessionIds = partials.sessions;
         }
-      } else if (cursor === undefined) {
+      } else if (cursor === undefined || mode === "relevance") {
         const partials = await partialSessionsInWorkspace(pageDeps(), identity.orgId, identity.workspaceId, "refuse");
         if (partials.overflow) throw unsupported("session_partial_unbounded");
         if (partials.sessions.length > 0) throw unsupported("session_partial");

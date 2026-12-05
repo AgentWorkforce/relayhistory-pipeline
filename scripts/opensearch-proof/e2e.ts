@@ -66,7 +66,7 @@ if (!URL_) {
 }
 const BASE = URL_.replace(/\/+$/, "");
 const PREFIX = `e2e-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-const INDEX = `${PREFIX}-transcript-events`;
+const INDEX = `${PREFIX}-transcript-events-v2`;
 
 const AT = "2026-11-01T10:00:00.000Z";
 const NOW = new Date("2026-11-01T12:00:00.000Z");
@@ -184,7 +184,7 @@ try {
   };
   const binding = composeSearchService(
     { registry: createOpenSearchCapableSearchIndexRegistry(), state: () => state },
-    { env: { SEARCH_INDEX_BACKEND: "opensearch", SEARCH_INDEX_OPENSEARCH_URL: BASE, SEARCH_INDEX_OPENSEARCH_DIALECT: DIALECT, SEARCH_INDEX_OPENSEARCH_INDEX_PREFIX: PREFIX } },
+    { env: { SEARCH_INDEX_BACKEND: "opensearch", SEARCH_INDEX_OPENSEARCH_URL: BASE, SEARCH_INDEX_OPENSEARCH_DIALECT: DIALECT, SEARCH_INDEX_OPENSEARCH_INDEX_PREFIX: PREFIX, SEARCH_INDEX_OPENSEARCH_INDEX_VERSION: "2" } },
     "writer",
   );
   const index = binding.index;

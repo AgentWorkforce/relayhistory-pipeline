@@ -30,6 +30,8 @@ import {
   searchSecret,
 } from "../shared/search-composition.ts";
 import type { SqlExecutor } from "@rhc/lib/pipeline/queue.ts";
+import { assertTenant, type SearchTenant } from "@rhc/search-index/contracts.ts";
+import { createPostgresSearchIndex, TENANT_SETTINGS_SQL } from "@rhc/search-index/postgres.ts";
 import { writerTransactionSql } from "./transaction-sql.ts";
 import { supabasePool } from "./lambda.ts";
 import { writerComposition, writerSearchEnv, type WriterProjectionState } from "./consumer-service.ts";
@@ -163,6 +165,31 @@ export async function ensureServiceTables(owner: SqlExecutor): Promise<void> {
     await owner.query(`ALTER TABLE sessions.search_consumer_progress ADD COLUMN IF NOT EXISTS ${column}`);
 }
 
+async function backfillContentFolds(owner: SqlExecutor, tenant: SearchTenant): Promise<number> {
+  const index = createPostgresSearchIndex({
+    client: owner,
+    tenantRunner: async (orgId, workspaceId, work) => {
+      await owner.query("BEGIN");
+      try {
+        await owner.query("SET LOCAL lock_timeout = '5s'");
+        await owner.query(TENANT_SETTINGS_SQL, [orgId, workspaceId]);
+        const result = await work(owner);
+        await owner.query("COMMIT");
+        return result;
+      } catch (error) {
+        await owner.query("ROLLBACK").catch(() => {});
+        throw error;
+      }
+    },
+  });
+  let total = 0;
+  for (;;) {
+    const batch = await index.backfillFoldedContent(tenant);
+    if (batch === 0) return total;
+    total += batch;
+  }
+}
+
 export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never> {
   const config = consumerServiceConfig(env);
   if (!config.enabled) {
@@ -173,6 +200,13 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
     });
     process.exit(0);
     throw new Error("unreachable");
+  }
+  const orgId = env.SEARCH_INDEX_POSTGRES_BACKFILL_FOLD_ORG_ID;
+  const workspaceId = env.SEARCH_INDEX_POSTGRES_BACKFILL_FOLD_WORKSPACE_ID;
+  const foldTenant = orgId !== undefined || workspaceId !== undefined ? { orgId: orgId ?? "", workspaceId: workspaceId ?? "" } : undefined;
+  if (foldTenant) {
+    if (config.searchBackend !== "postgres") throw new Error("folded search backfill requires the postgres backend");
+    assertTenant(foldTenant);
   }
   const expected = await expectedSchema();
   const db = supabasePool(config.secret.hoopdb_url, 1, postgresTlsOptions());
@@ -228,6 +262,10 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
     } catch (error) {
       await owner.query("ROLLBACK").catch(() => {});
       throw error;
+    }
+    if (foldTenant) {
+      const rows = await backfillContentFolds(owner, foldTenant);
+      log.info("pipeline consumer folded content backfill complete", { rows });
     }
   } finally {
     client.release();

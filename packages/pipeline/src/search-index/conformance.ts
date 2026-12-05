@@ -14,7 +14,9 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  CONTENT_PREFIX_CHARS,
+  LEGACY_CONTENT_PREFIX_CHARS,
+  SEARCH_CONTENT_CHARS,
+  compareSearchCursors,
   MAX_EXCLUDED_SESSIONS,
   MAX_SCAN_PAGE,
   SearchIndexError,
@@ -145,14 +147,14 @@ export function searchIndexConformance(name: string, factory: () => Promise<Conf
       expect(page.hits[0]!.workspaceId).toBe("ws-a");
     });
 
-    it("matches q as a case-insensitive literal substring of the content prefix or task title", async () => {
+    it("matches q as a case-insensitive literal substring of searchable content or task title", async () => {
       const org = `org-${rand()}`;
       const docs = [
         syntheticDoc({ orgId: org, eventId: "e-upper", content: "The QUICK brown fox" }),
         syntheticDoc({ orgId: org, eventId: "e-title", content: "nothing here", taskTitle: "Quick task" }),
         syntheticDoc({ orgId: org, eventId: "e-spaced", content: "q u i c k" }),
-        syntheticDoc({ orgId: org, eventId: "e-late", content: `${"x".repeat(CONTENT_PREFIX_CHARS)}quick` }),
-        syntheticDoc({ orgId: org, eventId: "e-edge", content: `${"x".repeat(CONTENT_PREFIX_CHARS - 5)}quick` }),
+        syntheticDoc({ orgId: org, eventId: "e-late", content: `${"x".repeat(LEGACY_CONTENT_PREFIX_CHARS)}quick` }),
+        syntheticDoc({ orgId: org, eventId: "e-edge", content: `${"x".repeat(LEGACY_CONTENT_PREFIX_CHARS - 5)}quick` }),
         syntheticDoc({ orgId: org, eventId: "e-pct", content: "rate 100% done_now" }),
         syntheticDoc({ orgId: org, eventId: "e-wild", content: "rate 1000 doneXnow" }),
         syntheticDoc({ orgId: org, eventId: "e-uni", content: "Ünïcode café résumé" }),
@@ -166,8 +168,44 @@ export function searchIndexConformance(name: string, factory: () => Promise<Conf
       for (const q of ["quick", "QUICK", "k b", "100%", "done_now", "café", "ab", "x".repeat(3) + "quick"]) {
         expect(await ids(q), `q=${JSON.stringify(q)}`).toEqual(oracle(q));
       }
-      expect(await ids("quick")).toEqual(["e-edge", "e-title", "e-upper"]);
+      expect(await ids("quick")).toEqual(["e-edge", "e-late", "e-title", "e-upper"]);
       expect(await ids("done_now")).toEqual(["e-pct"]);
+    });
+
+    it("searches the bounded content by code point and still returns the original text", async () => {
+      const orgId = `org-${rand()}`;
+      const tail = "CAP-EDGE";
+      const content = `${"😀".repeat(SEARCH_CONTENT_CHARS - tail.length)}${tail} afterthecap`;
+      await a.upsert([syntheticDoc({ orgId, content })]);
+      const base = { tenant: { orgId, workspaceId: "ws-a" }, order: "asc" as const, limit: 10 };
+      expect((await a.query({ ...base, q: "😀cap-edge" })).hits[0]?.content).toBe(content);
+      expect((await a.query({ ...base, q: "afterthecap" })).hits).toEqual([]);
+    });
+
+    it("ranks words and phrases, finds metadata, and pages with tenant and exclusion filters", async () => {
+      if (!a.capabilities().relevance) throw new Error("expected a relevance-capable adapter");
+      const orgId = `org-${rand()}`;
+      const shared = { orgId, tsMs: 1234 };
+      await a.upsert([
+        syntheticDoc({ ...shared, sessionId: "s1", eventId: "first", content: "deploy transaction" }),
+        syntheticDoc({ ...shared, sessionId: "s2", eventId: "second", content: "deploy transaction" }),
+        syntheticDoc({ ...shared, eventId: "reverse", content: "transaction to deploy" }),
+        syntheticDoc({ ...shared, eventId: "partial-word", content: "undeploy transactions" }),
+        syntheticDoc({ ...shared, eventId: "metadata", content: "", toolName: "runner", tags: ["featureflag"], filesTouched: ["src/diagnostics/index.ts"] }),
+        syntheticDoc({ ...shared, workspaceId: "ws-b", eventId: "other-workspace", content: "deploy transaction" }),
+        syntheticDoc({ ...shared, orgId: `outside-${orgId}`, eventId: "other-org", content: "deploy transaction" }),
+        syntheticDoc({ ...shared, sessionId: "excluded", eventId: "skip", content: "deploy transaction" }),
+      ]);
+      const base = { tenant: { orgId, workspaceId: "ws-a" }, mode: "relevance" as const, order: "asc" as const, excludeSessionIds: ["excluded"] };
+      const query = { ...base, q: "deploy transaction", limit: 1 };
+      const hits = await allPages(a, query);
+      expect(hits.map(h => h.eventId).sort()).toEqual(["first", "reverse", "second"]);
+      expect(hits.find(h => h.eventId === "first")!.score).toBeGreaterThan(hits.find(h => h.eventId === "reverse")!.score!);
+      for (let i = 1; i < hits.length; i++) expect(compareSearchCursors(hits[i - 1]!, hits[i]!, base.order)).toBeLessThan(0);
+      for (const q of ["runner", "featureflag", "diagnostics", "runner diagnostics"]) {
+        expect((await a.query({ ...base, q, limit: 10 })).hits.map(h => h.eventId)).toEqual(["metadata"]);
+      }
+      expect((await a.query({ ...base, q: '"deploy transaction"', limit: 10 })).hits.map(h => h.eventId)).toEqual(["first", "second"]);
     });
 
     it("applies the session, source, kind, project and inclusive time filters", async () => {

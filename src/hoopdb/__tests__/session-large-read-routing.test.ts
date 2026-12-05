@@ -308,7 +308,7 @@ test("down restores the previous bodies verbatim and the old behaviour; reapply 
  await addScope(x,"unmeasured",0,0);
  expect(await route(x,"unmeasured")).toEqual({delegated:false});
  // Later-migration guard: refused (55000) while a later upstream step is ledgered.
- const LATER="upstream:20261105099000_rollback_guard_probe.sql";
+ const LATER="upstream:99999999999999_rollback_guard_probe.sql";
  await x.pg.query("INSERT INTO sessions.__96bulls_migrations SELECT (jsonb_populate_record(NULL::sessions.__96bulls_migrations,to_jsonb(m)||jsonb_build_object('name',$2::text))).* FROM sessions.__96bulls_migrations m WHERE m.name=$1",[LEDGER,LATER]);
  await expect(down(x)).rejects.toMatchObject({code:"55000"});
  expect((await x.pg.query<{r:string|null}>("SELECT to_regclass('sessions.session_large_read_scope_errors')::text r")).rows[0]!.r).toBe("sessions.session_large_read_scope_errors");

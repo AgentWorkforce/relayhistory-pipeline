@@ -24,6 +24,7 @@
  */
 import { arrayLiteral, tuple, type QueryParams } from "../session-pipeline/vendor/search-index/clickhouse.ts";
 import type { EventPosition } from "./cursor.ts";
+import type { SearchCursor, SearchMode } from "@rhc/search-index/contracts.ts";
 
 export const EVENTS_TABLE = "transcript_events";
 /** Per (org, session) index state written by the pipeline (vendor/search-index/schema.ts). */
@@ -62,12 +63,15 @@ export interface EventQuery {
   /** Exact actor_name: who wrote the event (`origin=` on /v1/events, message-origin.ts). */
   actorName?: string;
   q?: string;
+  mode?: SearchMode;
+  /** Query binding for a score cursor. */
+  relevanceFingerprint?: string;
   /** Inclusive lower bound, epoch ms. */
   sinceMs?: number;
   /** Inclusive upper bound, epoch ms. */
   untilMs?: number;
   order: "asc" | "desc";
-  cursor?: EventPosition;
+  cursor?: SearchCursor;
   limit: number;
   maxContent?: number;
 }

@@ -2707,7 +2707,7 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
     expect(await relation("sessions.session_desktop_catalog_reproject")).toBe("sessions.session_desktop_catalog_reproject");
     expect((await failure(rollback("20261105032000_session_large_read_routing_fixes.down.sql")))?.code).toBe("55000");
     expect(await relation("sessions.session_large_read_scope_errors")).toBe("sessions.session_large_read_scope_errors");
-    const LATER = "upstream:20261105099000_rollback_guard_probe.sql";
+    const LATER = "upstream:99999999999999_rollback_guard_probe.sql";
     await db.query(
       "INSERT INTO sessions.__96bulls_migrations SELECT (jsonb_populate_record(NULL::sessions.__96bulls_migrations, to_jsonb(m) || jsonb_build_object('name', $2::text))).* FROM sessions.__96bulls_migrations m WHERE m.name = $1",
       [K, LATER],
@@ -2723,7 +2723,12 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
       const open = src.indexOf(tag, start) + tag.length;
       return src.slice(open, src.indexOf(tag, open));
     };
-    // 20261105062350 (the buffered feed page keyset) is newest: 062340's down refuses (55000) while it is applied; its
+    const transcriptRelevance = "upstream:20261204201052_transcript_search_relevance.sql";
+    expect(await names()).toContain(transcriptRelevance);
+    expect((await failure(rollback("20261105062350_buffered_search_feed_page_keyset.down.sql")))?.code).toBe("55000");
+    await rollback("20261204201052_transcript_search_relevance.down.sql");
+    expect(await names()).not.toContain(transcriptRelevance);
+    // 20261105062350 (the buffered feed page keyset) is now newest: 062340's down refuses (55000) while it is applied; its
     // lane-generated, checksum-pinned down restores 043870's exact page function (body and proconfig), removes its
     // ledger row, and refuses on a rerun.
     const BPK = "upstream:20261105062350_buffered_search_feed_page_keyset.sql";
@@ -3788,7 +3793,7 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
       const db = await supabaseLike();
       await db.exec(OWNER_FN_DEFAULT_REVOKE);
       expect(await failure(runMigrations(client(db), { profile }))).toBeNull();
-      await db.exec(`CREATE SCHEMA search_index;
+      await db.exec(`CREATE SCHEMA IF NOT EXISTS search_index;
         CREATE TABLE search_index.transcript_events (id serial PRIMARY KEY);
         CREATE TABLE search_index.projection_state (id serial PRIMARY KEY);
         CREATE TABLE sessions.search_consumer_pending (backend_id text, manifest_key text, PRIMARY KEY (backend_id, manifest_key));

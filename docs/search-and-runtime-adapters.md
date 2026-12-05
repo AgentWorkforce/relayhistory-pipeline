@@ -185,7 +185,13 @@ dialect.
   external versions make each write idempotent. Callers must not assume a failed
   upsert wrote nothing. A basic-auth user needs
   read, write, `_delete_by_query`, `_mget` and `_refresh` on the index, plus
-  index creation, mapping updates and reading settings for `ensureSchema`.
+  index creation, mapping updates and reading settings for `ensureSchema`. On a
+  v2 index (`SEARCH_INDEX_OPENSEARCH_INDEX_VERSION=2`), `ensureSchema` also
+  needs `indices:admin/analyze` (Elasticsearch: the `manage` index privilege or
+  that action) for its analyzer probe. Without it, bootstrap fails non-retryable
+  `unavailable` with detail `http_403` or `http_403:security_exception`; grant
+  the action and rerun bootstrap (see
+  [transcript search v2](transcript-search-v2.md)).
 - `ensureSchema` reads `index.gc_deletes` back after creating or confirming the
   index. An index that already existed or came from a template may keep the
   60 s default, which the tombstone handling above does not expect. Anything
@@ -323,6 +329,9 @@ components retain their existing timing checks.
 | `SEARCH_INDEX_OPENSEARCH_URL` | `http(s)://host[:port][/path]` | required when `SEARCH_INDEX_BACKEND=opensearch`; creation fails without it. No credentials, query or fragment in the URL |
 | `SEARCH_INDEX_OPENSEARCH_DIALECT` | `opensearch`, `elasticsearch` | `opensearch` |
 | `SEARCH_INDEX_OPENSEARCH_INDEX_PREFIX` | lower-case `[a-z0-9][a-z0-9_-]*` | `relayhistory` (index `relayhistory-transcript-events`) |
+| `SEARCH_INDEX_OPENSEARCH_INDEX_VERSION` | `1`, `2` | `1` serves the existing index. `2` selects the versioned wildcard and relevance index. See [the v2 rollout](transcript-search-v2.md). |
+| `SEARCH_INDEX_OPENSEARCH_NUMBER_OF_SHARDS` | integer, 1 to 1024 | V2 primary shards, default `3` |
+| `SEARCH_INDEX_OPENSEARCH_ERASE_BOTH_VERSIONS` | `true`, `false` | Enable on v1 writers and erasers during coexistence. V2 always erases both. |
 | `SEARCH_INDEX_OPENSEARCH_AUTH` | `none`, `basic`, `sigv4` | `none`; `basic` and `sigv4` need an `https` or loopback URL; `sigv4` signs for service `es` with EKS Pod Identity credentials (service entries only) |
 | `SEARCH_INDEX_OPENSEARCH_AWS_REGION` | AWS region name | required for `sigv4` |
 | `SEARCH_INDEX_OPENSEARCH_USERNAME` | string without `:` | required for `basic` |

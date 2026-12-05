@@ -362,6 +362,18 @@ describe("20261105062110 search reconcile staging", () => {
     expect(await indexRows()).toEqual(expected);
   });
 
+  test("a second physical index restarts an expired run instead of reusing its scanned inventory", async () => {
+    const f = fixture();
+    await reset(f);
+    const interrupted = { ...deps(killAt("have:done", 1)), indexTarget: "transcript-v1" };
+    await expect(runStagedReconcile(SCOPE, stamp, ops(), interrupted)).rejects.toBeInstanceOf(Kill);
+    await expire();
+    await db.exec("DELETE FROM fake.idx"); // the new physical index starts empty
+    const result = await runStagedReconcile(SCOPE, stamp, ops(), { ...deps(), indexTarget: "transcript-v2" });
+    expect(result).toMatchObject({ status: "done", complete: true, inserted: f.wants.length, resumedFrom: null });
+    expect((await indexRows()).length).toBe(f.wants.length);
+  });
+
   // Every boundary, and the second hit of every per-batch one: kill there, resume after expiry.
   const MATRIX: Array<[StagedBoundary, number, { phase: string; cursor: boolean } | null]> = [
     ["claimed", 1, null],
