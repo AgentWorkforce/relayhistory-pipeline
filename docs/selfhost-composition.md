@@ -93,9 +93,12 @@ dormant; any other value fails startup.
   `_PIPELINE_CONSUMER` to `true`, and on Lambda. Writes are serialized per
   process only, so run one session-ingest replica (the only Locker writer), and
   the ledger stays in `LOCKER_FS_ROOT`: `INGEST_LEDGER_BUCKET` is refused.
-  `azure` takes `LOCKER_AZURE_ACCOUNT`, `LOCKER_AZURE_ACCOUNT_KEY` (secret
-  store), the container in `LOCKER_BUCKET` and an optional `LOCKER_ENDPOINT`
-  (https, or http to loopback only). With either, drop the `locker-init` Job
+  `azure` takes `LOCKER_AZURE_ACCOUNT`, the container in `LOCKER_BUCKET`, an
+  optional `LOCKER_ENDPOINT` (https, or http to loopback only) and a credential
+  per `LOCKER_AZURE_AUTH`: workload or managed identity with RBAC (no key; works
+  with Shared Key disabled), `LOCKER_AZURE_ACCOUNT_KEY` (secret store), or the
+  SAS socket. Every Azure service runs a startup self-check. See
+  [azure-blob-credentials.md](azure-blob-credentials.md). With either, drop the `locker-init` Job
   (`src/locker/init.ts` signs S3 only). Session ingest, the read API and the
   pipeline consumer work, and so does the coordination advisor, which reads no
   Locker object but still passes the same startup Locker check (for `fs`, one of

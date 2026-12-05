@@ -33,6 +33,7 @@ import {
 import { ctxOf, enrichMessage } from "./enrich.ts";
 import { vendorBindings, integer } from "./env.ts";
 import { azureNeedsNodeLocker } from "./locker-selection.ts";
+import { assertLockerAzureReady } from "./locker.ts";
 import { liveDataPathVerdict, workloadReadyLive } from "./data-path.ts";
 import { errorFields, log } from "./log.ts";
 import { initScrubEngine } from "@rhc/lib/scrub-engine/index.ts";
@@ -440,6 +441,9 @@ export async function runWorker(opts: WorkerOptions): Promise<never> {
   await waitForHoopDb(db);
   const expected = await expectedSchema();
   await waitForSchema(db, expected);
+  // LOCKER_PROVIDER=azure: prove write / read / list / delete with this pod's credential before ready (plain-English
+  // refusal, e.g. Shared Key disabled or a missing Storage Blob Data Contributor role). No-op on other providers.
+  await assertLockerAzureReady(opts.service, "read-write");
   await opts.startup?.(db);
   // Live on every /readyz probe and before every claim: ledger, marker AND phase 2 now.
   health.schemaReady = async () =>

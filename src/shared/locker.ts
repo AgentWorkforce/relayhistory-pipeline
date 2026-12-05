@@ -25,6 +25,7 @@ import { assertLockerSelection, azureLockerAuth, gcsTokenUri, lockerProvider, tr
 import { azureSasSocketToken } from "./azure-sas-socket.ts";
 import { resolveAzureCredential, type ResolvedAzureCredential } from "./azure-credential.ts";
 import { azureStorageNamespace, type AzureStorageNamespace } from "./storage-namespace.ts";
+import { azureStorageSelfCheck } from "./azure-self-check.ts";
 import { destinationPolicy } from "./destination-url.ts";
 
 export type CredentialSource = "static" | "pod-identity";
@@ -268,6 +269,32 @@ export function lockerStore(): RawStore {
   if (cached) return cached;
   cached = buildLockerStore();
   return cached;
+}
+
+/**
+ * LOCKER_PROVIDER=azure only: the startup self-check (azure-self-check.ts) against the Locker container with this
+ * process's real credential, before the service reports ready. Writers prove write / read / list / delete; the read
+ * API proves list / read. A failure throws one plain-English AzureSelfCheckError (the entrypoint exits non-zero, so
+ * the pod never becomes ready). Any other provider: no-op. AZURE_STORAGE_SELF_CHECK=off skips it.
+ */
+export async function assertLockerAzureReady(service: string, access: "read-write" | "read-only",
+  env: NodeJS.ProcessEnv = process.env, store?: ObjectStore): Promise<void> {
+  if (lockerProvider(env) !== "azure") return;
+  const endpoint = env.LOCKER_ENDPOINT?.trim();
+  const account = env.LOCKER_AZURE_ACCOUNT?.trim() ?? "", container = env.LOCKER_BUCKET ?? "";
+  const credential = lockerAzureCredential(env);
+  await azureStorageSelfCheck({
+    store: store ?? lockerStore().store,
+    account, container, ...(endpoint ? { endpoint } : {}),
+    source: credential.source,
+    keyRoot: env.PIPELINE_KEY_PREFIX ?? "",
+    service, access, env,
+    // The Locker container is versioned (the erase jobs require it): erase the probe's previous version, best effort.
+    purge: async (key, prefix) => {
+      const { purgeAzureBlobVersions } = await import("../session-analysis/blob-versioning.ts");
+      await purgeAzureBlobVersions({ account, container, ...(endpoint ? { endpoint } : {}), auth: credential.auth }, prefix, key);
+    },
+  });
 }
 
 /** A Locker manifest reader; on azure it carries the configured namespace capability (lockerStorageNamespace). */

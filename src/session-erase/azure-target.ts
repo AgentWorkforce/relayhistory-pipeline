@@ -1,5 +1,8 @@
 import type { AzureAuth } from "../../packages/object-store/src/azure.ts";
 import type { AzureCredentialSource } from "../shared/azure-credential.ts";
+import { createAzureBlobStore } from "../../packages/object-store/src/azure.ts";
+import type { ObjectStore } from "../../packages/object-store/src/index.ts";
+import { azureStorageSelfCheck, selfCheckRefusalKind } from "../shared/azure-self-check.ts";
 /**
  * The operator erase jobs on LOCKER_PROVIDER=azure (selfhost-eraser-main.ts, user-erase-main.ts, selfhost-runtime.ts):
  * one target, one preflight and one error classification, so the three entries cannot differ.
@@ -24,7 +27,7 @@ import type { AzureCredentialSource } from "../shared/azure-credential.ts";
  *              already gone); a delete 403 stays a failure (erase_azure_delete_forbidden, exit 4). Nothing is ever
  *              reported as absent because a request failed.
  */
-import { azureAccountKey, azurePrefixedCredential, azureBlobSettings, type AzureBlobSettings, type SettingsFail } from "../shared/azure-blob-settings.ts";
+import { azureNoRedirectFetch, azurePrefixedCredential, azureBlobSettings, type AzureBlobSettings, type SettingsFail } from "../shared/azure-blob-settings.ts";
 import { createAzureBlobEraser, type AzureBlobEraserConfig } from "../migration/azure-blob-erasure/eraser.ts";
 import type { PagedEraser } from "../migration/neon-s3-erasure/eraser.ts";
 import { probeBlobVersioning, type BlobVersioningCheck, type BlobVersioningVerdict } from "../session-analysis/blob-versioning.ts";
@@ -126,6 +129,22 @@ export interface AzureErasePreflightPorts {
 
 /** Execute-only: the data-plane proof. Refuses by `fail(azure_blob_<verdict>)`; transient failures throw (exit 4). */
 export async function azureErasePreflight(target: AzureEraseTarget, keyRoot: string, fail: SettingsFail, ports: AzureErasePreflightPorts = {}): Promise<void> {
+  // First the plain-English self-check (write / read / list / delete with this credential), so a Shared-Key-disabled
+  // account or a missing Storage Blob Data Contributor role reads as a sentence, not a probe verdict code.
+  if (!ports.probe) {
+    const { account, container, endpoint } = target.settings;
+    try {
+      await azureStorageSelfCheck({
+        store: createAzureBlobStore({ account, container, ...(endpoint ? { endpoint } : {}), auth: target.auth(), fetch: azureNoRedirectFetch(ports.fetch) }) as unknown as ObjectStore,
+        account, container, ...(endpoint ? { endpoint } : {}), source: target.source, keyRoot, service: "session-erase", access: "read-write", operations: "list-read", probePrefix: eraseProbePrefix(keyRoot),
+      });
+    } catch (error) {
+      // The sentence is on stderr; the exit contract stays the probe's: a refusal (exit 2) or unavailable (exit 4).
+      const kind = selfCheckRefusalKind(error);
+      if (kind) return fail(`azure_blob_${kind}`);
+      throw Object.assign(new Error("erase_blob_versioning_unavailable"), { code: "erase_blob_versioning_unavailable" });
+    }
+  }
   let verdict: BlobVersioningVerdict;
   try {
     verdict = await (ports.probe ?? probeBlobVersioning)({

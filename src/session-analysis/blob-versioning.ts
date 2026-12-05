@@ -104,6 +104,16 @@ async function eraseAndVerify(eraser: PagedEraser, prefix: string, exactKey?: st
   throw new Verdict("unverified");
 }
 
+/**
+ * Erase every version of exactly `key` (under `prefix`) through the strict Azure eraser, verified. For callers that
+ * wrote a short-lived probe blob into a versioned container (azure-self-check.ts): a plain delete leaves the previous
+ * version behind. Throws on any failure (the caller decides whether that is fatal).
+ */
+export async function purgeAzureBlobVersions(config: AzureBlobEraserConfig, prefix: string, key: string,
+  eraserFactory: (config: AzureBlobEraserConfig) => PagedEraser = createAzureBlobEraser): Promise<void> {
+  await eraseAndVerify(eraserFactory(config), prefix, key);
+}
+
 export async function probeBlobVersioning(cfg: BlobVersioningCheck): Promise<BlobVersioningVerdict> {
   if (!cfg.prefix.endsWith("/") || !cfg.prefix.includes("/.runner-probe/")) return "unverified";
   const doFetch = cfg.fetch ?? ((...a: Parameters<typeof fetch>) => fetch(...a));

@@ -176,8 +176,9 @@ class AzureTransport implements Transport {
       this.#blobUrl(key),
       new Headers(),
     );
+    // The body carries Azure's <Code> (AuthorizationPermissionMismatch, KeyBasedAuthenticationNotPermitted, ...).
     if (!res.ok && res.status !== 404)
-      throw errorForStatus(BACKEND, key, res.status, "");
+      throw errorForStatus(BACKEND, key, res.status, await errorBody(res));
   }
 
   async head(key: ObjectKey): Promise<ObjectMeta | undefined> {

@@ -55,6 +55,7 @@ import{sasSocketLease}from'../shared/locker.ts';
 import{pickAzureCredentialSource,resolveAzureCredential,type AzureAuthMode,type AzureCredentialSource}from'../shared/azure-credential.ts';
 import type{AzureAuth}from'../../packages/object-store/src/azure.ts';
 import{createS3Store,createAzureBlobStore,type ObjectStore}from'../../packages/object-store/src/index.ts';
+import{azureStorageSelfCheck}from'../shared/azure-self-check.ts';
 import type{AwsCredentials}from'../../packages/object-store/src/sigv4.ts';
 import{derivedSchemaAssets,type DerivedSchemaAssets}from'../session-pipeline/derived-schema.ts';
 import{createS3Eraser,type PreservedVersionEraser}from'../migration/neon-s3-erasure/eraser.ts';
@@ -218,12 +219,17 @@ export interface PortablePublicationOverrides{
  eraser?:(config:Parameters<typeof createS3Eraser>[0])=>PreservedVersionEraser;fetcher?:typeof fetch;
 }
 /** Native provider store under the same generation-only write and erase scope. */
+/** provider azure: the unscoped container store (the publication store scopes it; the startup self-check uses it bare). */
+function portableAzureStore(config:PortablePublicationConfig,secrets:ReturnType<typeof portablePublicationSecrets>,fetcher:typeof fetch,overrides:PortablePublicationOverrides):ObjectStore{
+ if(!config.azure||[secrets.accountKey,secrets.sas,secrets.entra].filter(Boolean).length!==1)return no('target_invalid');
+ const auth:AzureAuth=secrets.entra??(secrets.sas?{kind:'sas' as const,token:secrets.sas}:{kind:'sharedKey' as const,accountKey:secrets.accountKey!()});
+ return (overrides.azureStore??createAzureBlobStore)({...config.azure,auth,versionIds:true,fetch:azureNoRedirectFetch(fetcher)});
+}
+/** Containers this process has already self-checked (once per process, not once per --continuous cycle). */
+const azureSelfChecked=new Set<string>();
+export function resetPublicationSelfCheckForTests(){azureSelfChecked.clear();}
 export function portablePublicationStore(config:PortablePublicationConfig,secrets:ReturnType<typeof portablePublicationSecrets>,fetcher:typeof fetch,overrides:PortablePublicationOverrides={}):ObjectStore{
- if(config.provider==='azure'){
-  if(!config.azure||[secrets.accountKey,secrets.sas,secrets.entra].filter(Boolean).length!==1)return no('target_invalid');
-  const auth:AzureAuth=secrets.entra??(secrets.sas?{kind:'sas' as const,token:secrets.sas}:{kind:'sharedKey' as const,accountKey:secrets.accountKey!()});
-  return scopedPublicationStore((overrides.azureStore??createAzureBlobStore)({...config.azure,auth,versionIds:true,fetch:azureNoRedirectFetch(fetcher)}));
- }
+ if(config.provider==='azure')return scopedPublicationStore(portableAzureStore(config,secrets,fetcher,overrides));
  if(!secrets.credentials)return no('secret_invalid');
  return scopedPublicationStore((overrides.store??createS3Store)({bucket:config.bucket,region:config.region,endpoint:config.endpoint,credentials:secrets.credentials,
   ...(config.sse?{serverSideEncryption:config.sse}:{}),fetch:fetcher}));
@@ -252,6 +258,16 @@ export async function runPortablePublicationRuntime(env:NodeJS.ProcessEnv,mode:'
   const target:PublicationTarget={bucket:config.bucket,region:config.region,keyRoot:config.keyRoot,generation:config.generation,provider:config.provider,
    ...(config.storageNamespaceSha256?{storageNamespaceSha256:config.storageNamespaceSha256}:{})};
   const raw=portablePublicationStore(config,secrets,fetcher,overrides);
+  // provider azure, once per process: write / read / list / delete under <keyRoot>/.self-check/publication with this
+  // credential, or refuse with one plain-English AzureSelfCheckError (Shared Key disabled, a missing RBAC role, ...).
+  if(config.provider==='azure'){const id=`${config.azure!.account}/${config.azure!.container}`;if(!azureSelfChecked.has(id)){
+   await azureStorageSelfCheck({store:portableAzureStore(config,secrets,fetcher,overrides),account:config.azure!.account,container:config.azure!.container,
+    ...(config.azure!.endpoint?{endpoint:config.azure!.endpoint}:{}),source:secrets.entraSource??(secrets.sas?'sas-socket':'shared-key'),
+    keyRoot:config.keyRoot,service:'publication',access:'read-write',env,
+    // Versioned container: erase the probe's previous version through the strict eraser, best effort.
+    purge:async(key,prefix)=>{const{purgeAzureBlobVersions}=await import('../session-analysis/blob-versioning.ts');
+     await purgeAzureBlobVersions({...config.azure!,...(secrets.entra?{auth:secrets.entra}:secrets.sas?{auth:{kind:'sas' as const,token:secrets.sas}}:{accountKey:secrets.accountKey!}),fetch:azureNoRedirectFetch(fetcher)},prefix,key);}});
+   azureSelfChecked.add(id);}}
   if(mode==='publish')return await canonicalPublicationTick({target,rpc:publicationRpc(sql,target),store:()=>raw,...routedRawChunkSealerDeps()},{enabled:true,signal,maxJobMs:config.budgetMs,candidateLimit:config.candidateLimit});
   const eraser=config.provider==='azure'
    ?azurePublicationEraser({settings:config.azure!,...(secrets.entra?{auth:secrets.entra}:{accountKey:secrets.accountKey!}),store:raw,fetcher,signal,deadline})
