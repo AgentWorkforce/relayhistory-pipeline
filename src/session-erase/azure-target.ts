@@ -1,3 +1,5 @@
+import type { AzureAuth } from "../../packages/object-store/src/azure.ts";
+import type { AzureCredentialSource } from "../shared/azure-credential.ts";
 /**
  * The operator erase jobs on LOCKER_PROVIDER=azure (selfhost-eraser-main.ts, user-erase-main.ts, selfhost-runtime.ts):
  * one target, one preflight and one error classification, so the three entries cannot differ.
@@ -22,7 +24,7 @@
  *              already gone); a delete 403 stays a failure (erase_azure_delete_forbidden, exit 4). Nothing is ever
  *              reported as absent because a request failed.
  */
-import { azureAccountKey, azureBlobSettings, type AzureBlobSettings, type SettingsFail } from "../shared/azure-blob-settings.ts";
+import { azureAccountKey, azurePrefixedCredential, azureBlobSettings, type AzureBlobSettings, type SettingsFail } from "../shared/azure-blob-settings.ts";
 import { createAzureBlobEraser, type AzureBlobEraserConfig } from "../migration/azure-blob-erasure/eraser.ts";
 import type { PagedEraser } from "../migration/neon-s3-erasure/eraser.ts";
 import { probeBlobVersioning, type BlobVersioningCheck, type BlobVersioningVerdict } from "../session-analysis/blob-versioning.ts";
@@ -79,7 +81,12 @@ export function azureEraseSettings(env: NodeJS.ProcessEnv, fail: SettingsFail): 
 
 export interface AzureEraseTarget {
   readonly settings: AzureBlobSettings;
-  readonly accountKey: () => string;
+  /** SESSION_ERASE_AZURE_AUTH (DefaultAzureCredential chain): the source the erase authenticates with. */
+  readonly source: AzureCredentialSource;
+  /** Shared Key only: the key behind a closure (never a field a log or JSON could print). */
+  readonly accountKey?: () => string;
+  /** The credential, behind a closure (an Entra bearer from workload / managed identity, or the Shared Key). */
+  readonly auth: () => AzureAuth;
 }
 
 /**
@@ -89,13 +96,17 @@ export interface AzureEraseTarget {
  */
 export function azureEraseTarget(env: NodeJS.ProcessEnv, fail: SettingsFail): AzureEraseTarget {
   const settings = azureEraseSettings(env, fail);
-  const { accountKey } = azureAccountKey(env, fail, "SESSION_ERASE_AZURE");
-  return Object.freeze({ settings, accountKey });
+  // Entra (workload / managed identity, RBAC Storage Blob Data Contributor) or the Shared Key file, per the chain.
+  const credential = azurePrefixedCredential(env, fail, "SESSION_ERASE_AZURE");
+  return Object.freeze({ settings, source: credential.source, auth: credential.auth,
+    ...(credential.accountKey ? { accountKey: credential.accountKey } : {}) });
 }
 
 export function azureEraserConfig(target: AzureEraseTarget, fetchImpl?: typeof fetch): AzureBlobEraserConfig {
   const { account, container, endpoint } = target.settings;
-  return { account, container, ...(endpoint ? { endpoint } : {}), accountKey: target.accountKey, ...(fetchImpl ? { fetch: fetchImpl } : {}) };
+  // Shared Key keeps the key-reading closure (no key field on the config); an Entra identity passes its bearer auth.
+  const credential = target.source === "shared-key" && target.accountKey ? { accountKey: target.accountKey } : { auth: target.auth() };
+  return { account, container, ...(endpoint ? { endpoint } : {}), ...credential, ...(fetchImpl ? { fetch: fetchImpl } : {}) };
 }
 
 export function createAzureEraseEraser(target: AzureEraseTarget, make: (config: AzureBlobEraserConfig) => PagedEraser = createAzureBlobEraser): PagedEraser {
