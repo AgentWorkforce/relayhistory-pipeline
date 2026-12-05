@@ -444,6 +444,27 @@ describe("sweeper-pass-verify: the production CLI", () => {
     expect(validSweeperPassSummary(out)).toBe(true);
   }, 30_000);
 
+  test("--bucket must be the expectation's Locker: a mismatched target is refused before credentials or any GET", async () => {
+    // A second bucket holding byte-identical copies of the pass objects: without the binding, homes=ok and the same
+    // expectation and content hashes would be reported for a bucket that is not the serving sweeper's Locker.
+    const copy = await seeded();
+    for (const [argv, q] of [
+      [["--bucket", "copied-passes", "--region", REGION], request()],
+      [ARGS, request({ bucket: "copied-passes" })],
+      [["--bucket", "ledger-home", "--region", REGION], request({ ledgerBucket: "ledger-home" })],
+    ] as [string[], SweeperPassVerifyRequest][]) {
+      const f = fakeS3(copy);
+      const s = await cli(argv, ENV, stdin(q), { fetch: f.fetcher, now: () => NOW });
+      expect({ argv, reason: s.reason, requests: f.calls.length, exit: exitCodeFor(s), valid: validSweeperPassSummary(s) })
+        .toEqual({ argv, reason: "target_mismatch", requests: 0, exit: 1, valid: true });
+      expect(s).toMatchObject({ verdict: "refused", scope_hash: null, expectation_hash: null, latest_sha256: null, checks: { homes: "unchecked" } });
+    }
+    // And no credentials are needed to be refused: the binding comes first.
+    expect((await cli(["--bucket", "copied-passes", "--region", REGION], {}, stdin(request()))).reason).toBe("target_mismatch");
+    // The matching target still reads (control).
+    expect((await cli(ARGS, ENV, stdin(request()), { fetch: fakeS3(copy).fetcher, now: () => NOW })).reason).toBe("writer_unverified");
+  });
+
   test("403 is access_denied, 500 and network failure are store_error, with no error text in the summary", async () => {
     const store = await seeded();
     expect((await cli(ARGS, ENV, stdin(request()), { fetch: fakeS3(store, { status: 403 }).fetcher, now: () => NOW })).reason).toBe("access_denied");

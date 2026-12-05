@@ -351,8 +351,9 @@ never runs it.
 The expectation (one JSON line on stdin, a closed shape) is the serving sweeper as the operator established it
 independently of the store: the org, the sweeper's org scope (or null), its transcript and ledger homes, its
 namespace and CronJob, the ONE image digest it is pinned to, and optionally its git sha and the Job and Pod names
-and UIDs. Invalid input is refused before any credential is read or request made. Run it with the dry
-(read-only) role.
+and UIDs. `--bucket` must equal its transcript home (the Locker, where the pass objects live even with a separate
+ledger bucket); anything else is `target_mismatch`. Invalid input is refused before any credential is read or request
+made. Run it with the dry (read-only) role.
 
 It reads exactly two objects with signed GETs (`latest.json` and the receipt it names) through `s3GetOnly`, a
 frozen `{ getObject }` that is not an object store. It never loads the marker or any other write path. It applies

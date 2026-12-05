@@ -69,6 +69,8 @@ export const SWEEPER_PASS_REASONS = [
   "ok",
   // input and tool
   "invalid_request", "usage", "stdin_invalid", "stdin_too_large", "aws_credentials_required", "internal_error",
+  // the bucket read (--bucket) is not the expectation's Locker (bucket)
+  "target_mismatch",
   // read
   "out_of_scope", "missing", "malformed", "access_denied", "store_error",
   // the receipt against the serving sweeper

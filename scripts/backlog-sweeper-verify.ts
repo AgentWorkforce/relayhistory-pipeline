@@ -5,7 +5,8 @@
  *   bun scripts/backlog-sweeper-verify.ts --bucket <locker> --region <r>   < expectation.json
  *
  * stdin: one JSON line, the SweeperPassVerifyRequest (the serving sweeper's expectations, obtained independently of
- * the store; on stdin so no org, CronJob, Job, Pod or digest reaches argv or a log). It is validated before any
+ * the store; on stdin so no org, CronJob, Job, Pod or digest reaches argv or a log). --bucket must be its `bucket` (the
+ * Locker, where the pass objects live; `target_mismatch` otherwise). It is validated before any
  * credential is read or any request made. AWS_* credentials from the environment only: run it with the backlog-ops
  * READ-ONLY role.
  *
@@ -83,6 +84,10 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv, stdi
     const request = parseSweeperVerifyStdin(await stdin());
     // The request is checked before credentials or the network (verifySweeperPass checks it again).
     if (!validSweeperPassRequest(request)) fail("invalid_request");
+    // The pass objects live in the Locker (the expectation's `bucket`, also in split-ledger mode; `ledgerBucket` is the
+    // separately expected ledger home). Read exactly that bucket: a --bucket holding copied pass objects would
+    // otherwise report homes=ok, since the home check compares the receipt's fields with `bucket`, not the bucket read.
+    if (request.bucket !== target.bucket) fail("target_mismatch");
     const accessKeyId = env.AWS_ACCESS_KEY_ID, secretAccessKey = env.AWS_SECRET_ACCESS_KEY;
     if (!accessKeyId || !secretAccessKey) fail("aws_credentials_required");
     const store = s3GetOnly({ bucket: target.bucket, region: target.region,
