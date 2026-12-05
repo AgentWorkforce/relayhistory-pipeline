@@ -120,6 +120,12 @@ HoopDb migrator before starting the new PostgreSQL reader or writer. The
 migration adds the stored vector and its GIN index to an existing default
 table. Plan for a table rewrite and index build on populated deployments.
 On a fresh deployment the consumer bootstrap creates the table and indexes.
+The bootstrap and migrator share an advisory lock, so either Job may start
+first. If bootstrap created relevance objects before the migration ledger row,
+the migrator adopts only the exact bootstrap definitions (functions, columns,
+trigger and valid indexes), then applies and records the migration. Any drift
+still stops with `unledgered_schema`; the migrate exit log names the first
+bounded set of offending catalog objects for diagnosis.
 For a custom search schema, run the owning adapter's explicit schema bootstrap.
 Grant the custom writer role `EXECUTE` on that schema's
 `transcript_search_vector_v1(text,text,text,text[],text[])` so PostgreSQL can
