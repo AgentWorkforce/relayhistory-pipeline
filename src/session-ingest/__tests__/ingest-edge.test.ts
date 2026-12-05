@@ -13,7 +13,6 @@ import {
   type EdgeHandlerIdentify, type IngestEdgeAppDeps,
 } from "../ingest-edge.ts";
 import { objectKey } from "../../shared/vendor.ts";
-import { orgMarkerDoc } from "../fence-authority-marker.ts";
 import { orgFenceAuthorityKey } from "../ledger-s3.ts";
 import { createRthVerifier, rthVerifierConfig } from "../rth-verifier.ts";
 import { relaycontrolIngestIdentity, selfhostIntrospector } from "../selfhost-auth.ts";
@@ -229,7 +228,12 @@ describe("hosted issuer readiness on the self-host ingest service", () => {
     const { store, done } = scratchStore();
     cleanups.push(done);
     const markerKey = objectKey(orgFenceAuthorityKey("96bulls", TENANT.orgId));
-    await store.put(markerKey, new TextEncoder().encode(JSON.stringify(orgMarkerDoc(TENANT.orgId, 1))), {
+    const marker = {
+      v: 1, orgId: TENANT.orgId, fenceBackfill: "complete", revisionBackfill: "complete",
+      ownershipBackfill: "complete", controlMirror: "on", rearmSweeper: "live",
+      revisionLayout: "4096", workerHttpAdmission: "off", writtenAtMs: 1,
+    };
+    await store.put(markerKey, new TextEncoder().encode(JSON.stringify(marker)), {
       contentType: "application/json",
     });
     const validKey = Buffer.alloc(32, 1).toString("base64url");
