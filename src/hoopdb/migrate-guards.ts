@@ -1514,10 +1514,12 @@ async function exactBootstrapTranscriptRelevance(client: GuardClient): Promise<b
               i.indisvalid AS valid, i.indisready AS ready, i.indislive AS live,
               i.indisunique AS unique, i.indisprimary AS primary,
               EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid=i.indexrelid) AS constrained,
-              EXISTS (SELECT 1 FROM pg_opclass op JOIN pg_depend dep ON dep.objid=op.oid
-                        JOIN pg_extension ext ON ext.oid=dep.refobjid
+              EXISTS (SELECT 1 FROM pg_opclass op JOIN pg_depend dep
+                          ON dep.classid='pg_opclass'::regclass AND dep.objid=op.oid AND dep.objsubid=0
+                        JOIN pg_extension ext
+                          ON dep.refclassid='pg_extension'::regclass AND dep.refobjid=ext.oid AND dep.refobjsubid=0
                       WHERE op.oid=i.indclass[0] AND ext.extname='pg_trgm'
-                        AND op.opcname='gin_trgm_ops') AS trgm
+                        AND dep.deptype='e' AND op.opcname='gin_trgm_ops') AS trgm
          FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
         WHERE i.indrelid=to_regclass('search_index.transcript_events')
           AND c.relname IN ('transcript_events_search_folded_trgm','transcript_events_search_fold_pending','transcript_events_search_vector_gin')`,

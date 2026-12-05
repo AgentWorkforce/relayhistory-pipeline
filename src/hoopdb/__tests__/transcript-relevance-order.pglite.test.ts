@@ -81,6 +81,38 @@ test("absent runtime role never admits another vector-function grantee", async (
   expect((await db.query("SELECT to_regclass('sessions.__96bulls_migrations') AS ledger")).rows[0]).toEqual({ ledger: null });
 });
 
+test("a numeric pg_depend OID match without opclass extension membership refuses adoption", async () => {
+  const db = make();
+  await db.exec("CREATE EXTENSION pg_trgm");
+  await bootstrap(db);
+  const [{ op_oid, ext_oid }] = (await db.query<{ op_oid: number; ext_oid: number }>(
+    "SELECT op.oid AS op_oid, ext.oid AS ext_oid FROM pg_opclass op CROSS JOIN pg_extension ext WHERE op.opcname=$1 AND ext.extname=$2",
+    ["gin_trgm_ops", "pg_trgm"],
+  )).rows;
+  // PGlite permits catalog writes. Remove the real extension-membership edge,
+  // then forge edges that the old numeric-only join would have mistaken for it.
+  await db.query(`DELETE FROM pg_depend WHERE classid='pg_opclass'::regclass
+    AND objid=$1 AND refclassid='pg_extension'::regclass AND refobjid=$2 AND deptype='e'`, [op_oid, ext_oid]);
+  const relevanceStep = [{
+    name: RELEVANCE,
+    path: join(import.meta.dir, "../../../supabase/migrations/20261204201052_transcript_search_relevance.sql"),
+  }];
+  for (const [classid, refclassid, deptype] of [
+    ["pg_class", "pg_extension", "e"],
+    ["pg_opclass", "pg_class", "e"],
+    ["pg_opclass", "pg_extension", "n"],
+  ]) {
+    await db.query(`INSERT INTO pg_depend (classid,objid,objsubid,refclassid,refobjid,refobjsubid,deptype)
+      VALUES ($1::regclass,$2,0,$3::regclass,$4,0,$5)`, [classid, op_oid, refclassid, ext_oid, deptype]);
+    const error = await refusal(sequencePreflight(client(db), relevanceStep, new Map()));
+    expect(error?.code).toBe("unledgered_schema");
+    expect(error?.message).toContain("transcript_events_search_folded_trgm");
+    await db.query(`DELETE FROM pg_depend WHERE classid=$1::regclass AND objid=$2
+      AND refclassid=$3::regclass AND refobjid=$4 AND deptype=$5`, [classid, op_oid, refclassid, ext_oid, deptype]);
+  }
+  expect((await db.query("SELECT to_regclass('sessions.__96bulls_migrations') AS ledger")).rows[0]).toEqual({ ledger: null });
+});
+
 test("migrate exit detail is bounded and backend error text stays out of logs", () => {
   const blocked = Object.assign(new Error(`96bulls: objects of unrecorded migrations already exist: ${"index x; ".repeat(300)}`), { code: "unledgered_schema" });
   expect(migrateExitLogFields(blocked).migration_refusal_detail?.length).toBe(1200);
