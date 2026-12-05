@@ -2,6 +2,7 @@
 import { objectKey, type ObjectStore } from "../../packages/object-store/src/index.ts";
 import { azureBlobSettings, type AzureBlobSettings, type SettingsFail } from "../shared/azure-blob-settings.ts";
 import { writerAzureEndpoint } from "../session-erase/azure-target.ts";
+import type { AzureAuth } from "../../packages/object-store/src/azure.ts";
 import { createAzureBlobEraser } from "../migration/azure-blob-erasure/eraser.ts";
 import type { ListedVersion, PreservedVersionEraser } from "../migration/neon-s3-erasure/eraser.ts";
 import { publicationGenerationKey } from "./publication-runtime.ts";
@@ -29,10 +30,12 @@ const no = (code: string): never => { throw Object.assign(new Error(`publication
  * or bounded traversal exhaustion all throw; callers must not finish the ledger.
  */
 export function azurePublicationEraser(args: {
-  settings: AzureBlobSettings; accountKey: () => string; store: ObjectStore;
+  settings: AzureBlobSettings; store: ObjectStore;
+  /** Entra credential (workload / managed identity; RBAC Storage Blob Data Contributor) or, legacy, the account key. */
+  auth?: AzureAuth; accountKey?: () => string;
   fetcher: typeof fetch; signal: AbortSignal; deadline: number;
 }): PreservedVersionEraser {
-  const eraser = createAzureBlobEraser({ ...args.settings, accountKey: args.accountKey, fetch: args.fetcher });
+  const eraser = createAzureBlobEraser({ ...args.settings, ...(args.auth ? { auth: args.auth } : { accountKey: args.accountKey! }), fetch: args.fetcher });
   return { async eraseObjectExcept(key, preservedVersionId) {
     if (!publicationGenerationKey(key) || !preservedVersionId || preservedVersionId === "null"
         || /^(?:deleted:|snapshot:)/.test(preservedVersionId)) no("azure_gc_scope");

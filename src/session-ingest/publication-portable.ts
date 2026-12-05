@@ -52,6 +52,8 @@ import pg from'pg';
 import{readFileSync,statSync}from'node:fs';
 import{isAbsolute,normalize}from'node:path';
 import{sasSocketLease}from'../shared/locker.ts';
+import{pickAzureCredentialSource,resolveAzureCredential,type AzureAuthMode,type AzureCredentialSource}from'../shared/azure-credential.ts';
+import type{AzureAuth}from'../../packages/object-store/src/azure.ts';
 import{createS3Store,createAzureBlobStore,type ObjectStore}from'../../packages/object-store/src/index.ts';
 import type{AwsCredentials}from'../../packages/object-store/src/sigv4.ts';
 import{derivedSchemaAssets,type DerivedSchemaAssets}from'../session-pipeline/derived-schema.ts';
@@ -87,6 +89,8 @@ export interface PortablePublicationConfig{
  storageNamespaceSha256?:string;
  /** provider azure with INGEST_PUBLISH_AZURE_AUTH=sas-socket: the lease socket; absent = Shared Key from the key file. */
  azureSasSocket?:string;
+ /** provider azure, not sas-socket: the auth mode (default chain / workload-identity / managed-identity / shared-key). */
+ azureAuth?:AzureAuthMode;
  sse:'AES256'|undefined;budgetMs:number;candidateLimit:number;gcLimit:number;
  /** Where each secret is read from at run time; never the value. */
  sources:{accessKeyId?:SecretSource;secretAccessKey?:SecretSource;databaseUrl:SecretSource};
@@ -110,7 +114,7 @@ export function portablePublicationConfig(env:NodeJS.ProcessEnv):PortablePublica
  if(provider!=='s3'&&provider!=='gcs'&&provider!=='azure')no('target_invalid');
  let bucket:string,region:string,endpoint:string,azure:AzureBlobSettings|undefined;
  let accessKeyId:SecretSource|undefined,secretAccessKey:SecretSource|undefined,sse:'AES256'|undefined;
- let azureSasSocket:string|undefined;
+ let azureSasSocket:string|undefined,azureAuth:AzureAuthMode|undefined;
  if(provider==='azure'){
   azure=publicationAzureSettings(env,no);bucket=azure.container;
   region=need('LOCKER_REGION');
@@ -123,11 +127,15 @@ export function portablePublicationConfig(env:NodeJS.ProcessEnv):PortablePublica
    const socket=env.INGEST_PUBLISH_AZURE_SAS_SOCKET??'';
    if(!isAbsolute(socket)||normalize(socket)!==socket||/[\0\s]/.test(socket))no('azure_sas_socket_invalid');
    azureSasSocket=socket;
-  }else if(auth===undefined||auth===''||auth==='shared-key'){
+  }else if(auth===undefined||auth===''||auth==='default'||auth==='shared-key'||auth==='workload-identity'||auth==='managed-identity'){
    if(env.INGEST_PUBLISH_AZURE_SAS_SOCKET!==undefined&&env.INGEST_PUBLISH_AZURE_SAS_SOCKET!=='')no('azure_auth_conflict');
    const keyFile=env.INGEST_PUBLISH_AZURE_ACCOUNT_KEY_FILE;
-   if(!keyFile)return no('azure_account_key_missing');
-   if(!isAbsolute(keyFile))no('azure_account_key_invalid');
+   // An explicit Entra identity takes no key file (no silent Shared Key fallback); shared-key needs one; the default
+   // chain (workload identity -> managed identity -> account key) takes one only if configured.
+   if((auth==='workload-identity'||auth==='managed-identity')&&keyFile)no('azure_auth_conflict');
+   if(auth==='shared-key'&&!keyFile)return no('azure_account_key_missing');
+   if(keyFile&&!isAbsolute(keyFile))no('azure_account_key_invalid');
+   azureAuth=(auth||'default') as AzureAuthMode;
   }else no('azure_auth_invalid');
  }else{
   if(Object.keys(env).some(k=>k.startsWith('INGEST_PUBLISH_AZURE_')&&env[k]!==undefined))no('azure_s3_settings_conflict');
@@ -145,7 +153,7 @@ export function portablePublicationConfig(env:NodeJS.ProcessEnv):PortablePublica
  const sources={...(accessKeyId?{accessKeyId}:{}),...(secretAccessKey?{secretAccessKey}:{}),databaseUrl:source(env,'INGEST_PUBLISH_DATABASE_URL')};
  const budgetMs=Number(env.INGEST_PUBLISH_BUDGET_MS??'1200000'),candidateLimit=Number(env.INGEST_PUBLISH_BATCH_LIMIT??'1'),gcLimit=Number(env.INGEST_PUBLICATION_GC_LIMIT??'20');
  if(!Number.isSafeInteger(budgetMs)||budgetMs<5000||budgetMs>3600000||!Number.isInteger(candidateLimit)||candidateLimit<1||candidateLimit>20||!Number.isInteger(gcLimit)||gcLimit<1||gcLimit>100)no('budget_invalid');
- return{kind:'portable',bucket,region,endpoint,keyRoot:'96bulls',generation,dbMode:mode as PortableDbMode,provider,sse,budgetMs,candidateLimit,gcLimit,sources,...(azureSasSocket?{azureSasSocket}:{}),...(azure?{azure,storageNamespaceSha256:azureStorageNamespace(azure,'96bulls',destinationPolicy(env)).storageNamespaceSha256}:{})};
+ return{kind:'portable',bucket,region,endpoint,keyRoot:'96bulls',generation,dbMode:mode as PortableDbMode,provider,sse,budgetMs,candidateLimit,gcLimit,sources,...(azureSasSocket?{azureSasSocket}:{}),...(azureAuth?{azureAuth}:{}),...(azure?{azure,storageNamespaceSha256:azureStorageNamespace(azure,'96bulls',destinationPolicy(env)).storageNamespaceSha256}:{})};
 }
 /** The selected target's validated config (startup checks such as the session-publication
  * service's budget read): hosted is publicationRuntimeConfig exactly, unchanged. */
@@ -180,10 +188,20 @@ export function portablePoolConfig(url:string,env:NodeJS.ProcessEnv):pg.PoolConf
  return{host:target.hostname.replace(/^\[(.*)\]$/,'$1'),port,user,password,database,ssl,max:4,connectionTimeoutMillis:1000,idleTimeoutMillis:1000,
   application_name:'96bulls-canonical-publication',options:'-c idle_in_transaction_session_timeout=10s'};
 }
-export function portablePublicationSecrets(config:PortablePublicationConfig,env:NodeJS.ProcessEnv,read:SecretFileReader=defaultReader):{credentials?:AwsCredentials;accountKey?:()=>string;sas?:()=>Promise<{sas:string;expiresAt:Date}>;pool:pg.PoolConfig}{
+export function portablePublicationSecrets(config:PortablePublicationConfig,env:NodeJS.ProcessEnv,read:SecretFileReader=defaultReader):{credentials?:AwsCredentials;entra?:AzureAuth;entraSource?:AzureCredentialSource;accountKey?:()=>string;sas?:()=>Promise<{sas:string;expiresAt:Date}>;pool:pg.PoolConfig}{
  const pool=portablePoolConfig(readSecret(env,config.sources.databaseUrl,read),env);
  // SAS mode reads no key at all: the lease comes from the pod-local socket on first use.
  if(config.provider==='azure'&&config.azureSasSocket)return{sas:sasSocketLease(config.azureSasSocket),pool};
+ // Entra identity (workload / managed identity), explicitly or chosen by the default chain: no key is read at all.
+ if(config.provider==='azure'){
+  const keyConfigured=!!env.INGEST_PUBLISH_AZURE_ACCOUNT_KEY_FILE;
+  const mode=config.azureAuth??'default';
+  const source=pickAzureCredentialSource({mode,env,hasAccountKey:keyConfigured,hasSas:false});
+  if(source==='workload-identity'||source==='managed-identity'){
+   let resolved;try{resolved=resolveAzureCredential({mode:source,env});}catch(e){return no((e as{code?:string}).code??'azure_credential_invalid');}
+   return{entra:resolved.auth,entraSource:source,pool};
+  }
+ }
  if(config.provider==='azure'){
   const{accountKey}=azureAccountKey(env,no,'INGEST_PUBLISH_AZURE');
   return{accountKey,pool};
@@ -202,8 +220,8 @@ export interface PortablePublicationOverrides{
 /** Native provider store under the same generation-only write and erase scope. */
 export function portablePublicationStore(config:PortablePublicationConfig,secrets:ReturnType<typeof portablePublicationSecrets>,fetcher:typeof fetch,overrides:PortablePublicationOverrides={}):ObjectStore{
  if(config.provider==='azure'){
-  if(!config.azure||(!secrets.accountKey===!secrets.sas))return no('target_invalid');
-  const auth=secrets.sas?{kind:'sas' as const,token:secrets.sas}:{kind:'sharedKey' as const,accountKey:secrets.accountKey!()};
+  if(!config.azure||[secrets.accountKey,secrets.sas,secrets.entra].filter(Boolean).length!==1)return no('target_invalid');
+  const auth:AzureAuth=secrets.entra??(secrets.sas?{kind:'sas' as const,token:secrets.sas}:{kind:'sharedKey' as const,accountKey:secrets.accountKey!()});
   return scopedPublicationStore((overrides.azureStore??createAzureBlobStore)({...config.azure,auth,versionIds:true,fetch:azureNoRedirectFetch(fetcher)}));
  }
  if(!secrets.credentials)return no('secret_invalid');
@@ -236,7 +254,7 @@ export async function runPortablePublicationRuntime(env:NodeJS.ProcessEnv,mode:'
   const raw=portablePublicationStore(config,secrets,fetcher,overrides);
   if(mode==='publish')return await canonicalPublicationTick({target,rpc:publicationRpc(sql,target),store:()=>raw,...routedRawChunkSealerDeps()},{enabled:true,signal,maxJobMs:config.budgetMs,candidateLimit:config.candidateLimit});
   const eraser=config.provider==='azure'
-   ?azurePublicationEraser({settings:config.azure!,accountKey:secrets.accountKey!,store:raw,fetcher,signal,deadline})
+   ?azurePublicationEraser({settings:config.azure!,...(secrets.entra?{auth:secrets.entra}:{accountKey:secrets.accountKey!}),store:raw,fetcher,signal,deadline})
    :(overrides.eraser??createS3Eraser)({bucket:config.bucket,region:config.region,endpoint:config.endpoint,credentials:secrets.credentials!,fetch:fetcher});
   const ledger=publicationGcLedger(sql,target),tickets=await ledger.claim(config.gcLimit,signal);let finished=0;
   for(const ticket of tickets){signal.throwIfAborted();if(!publicationGenerationKey(ticket.key))no('eraser_scope');

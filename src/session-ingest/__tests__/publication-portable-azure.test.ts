@@ -59,7 +59,12 @@ test("Azure config refuses mixed families, mismatched writer, malformed settings
     expect(code(() => portablePublicationConfig({ ...env, ...patch }))).toMatch(/^publication_azure_(account|container|endpoint)_invalid$/);
   expect(code(() => portablePublicationConfig({ ...env, INGEST_PUBLISH_AZURE_ACCOUNT_KEY: "do-not-echo" }))).toBe("publication_azure_account_key_plaintext");
   expect(code(() => portablePublicationConfig({ ...env, LOCKER_REGION: undefined }))).toBe("publication_config_required");
-  expect(code(() => portablePublicationConfig({ ...env, INGEST_PUBLISH_AZURE_ACCOUNT_KEY_FILE: undefined }))).toBe("publication_azure_account_key_missing");
+  // Credential-agnostic: no key file is fine for the default chain (workload / managed identity); shared-key needs one;
+  // an explicit Entra mode refuses one (no silent Shared Key fallback).
+  expect(code(() => portablePublicationConfig({ ...env, INGEST_PUBLISH_AZURE_ACCOUNT_KEY_FILE: undefined }))).toBe("none");
+  expect(code(() => portablePublicationConfig({ ...env, INGEST_PUBLISH_AZURE_AUTH: "shared-key", INGEST_PUBLISH_AZURE_ACCOUNT_KEY_FILE: undefined }))).toBe("publication_azure_account_key_missing");
+  for (const mode of ["workload-identity", "managed-identity"])
+    expect(code(() => portablePublicationConfig({ ...env, INGEST_PUBLISH_AZURE_AUTH: mode }))).toBe("publication_azure_auth_conflict");
   expect(code(() => portablePublicationConfig({ ...env, INGEST_PUBLISH_AZURE_ACCOUNT_KEY_FILE: "relative" }))).toBe("publication_azure_account_key_invalid");
 }));
 

@@ -69,8 +69,9 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { createS3Store, type ObjectStore } from "../../packages/object-store/src/index.ts";
-import { createAzureBlobStore, type AzureBlobConfig } from "../../packages/object-store/src/azure.ts";
-import { azureAccountKey, azureBlobSettings, azureNoRedirectFetch, envSecret, type AzureBlobSettings } from "../shared/azure-blob-settings.ts";
+import { createAzureBlobStore, type AzureAuth, type AzureBlobConfig } from "../../packages/object-store/src/azure.ts";
+import { azureAccountKey, azureBlobSettings, azurePrefixedCredential, azureNoRedirectFetch, envSecret, type AzureBlobSettings } from "../shared/azure-blob-settings.ts";
+import type { AzureCredentialSource } from "../shared/azure-credential.ts";
 import { createAzureBlobEraser, type AzureBlobEraserConfig } from "../migration/azure-blob-erasure/eraser.ts";
 import { probeBlobVersioning, runnerProbePrefix, type BlobVersioningCheck, type BlobVersioningVerdict } from "./blob-versioning.ts";
 import { cachedProvider } from "../../packages/object-store/src/core.ts";
@@ -305,8 +306,12 @@ export interface RunnerSecrets {
   modelKey: string | null;
   /** SESSION_ANALYSIS_S3_CREDENTIALS=static only: the store's and the eraser's keys. */
   s3?: AwsCredentials;
-  /** LOCKER_PROVIDER=azure only: the Shared Key, behind a closure (never a field a log or JSON could print). */
-  azure?: { accountKey: () => string };
+  /**
+   * LOCKER_PROVIDER=azure only: the resolved credential (SESSION_ANALYSIS_AZURE_AUTH, DefaultAzureCredential chain):
+   * an Entra bearer from workload / managed identity, or the Shared Key behind a closure (never a field a log or JSON
+   * could print).
+   */
+  azure?: { auth: () => AzureAuth; source: AzureCredentialSource; accountKey?: () => string };
 }
 
 export function runnerSecrets(env: NodeJS.ProcessEnv): RunnerSecrets {
@@ -314,7 +319,7 @@ export function runnerSecrets(env: NodeJS.ProcessEnv): RunnerSecrets {
   try { postgresConnectionString(databaseUrl); } catch { refuse("database_url_invalid"); }
   const key = runnerSecret(env, "SESSION_ANALYSIS_OPENAI_API_KEY", "model_key");
   const s3 = env.SESSION_ANALYSIS_S3_CREDENTIALS === "static" ? runnerStaticKeys(env) : undefined;
-  const azure = env.LOCKER_PROVIDER?.trim() === "azure" ? runnerAzureKey(env) : undefined;
+  const azure = env.LOCKER_PROVIDER?.trim() === "azure" ? azurePrefixedCredential(env, refuse, "SESSION_ANALYSIS_AZURE") : undefined;
   return { databaseUrl, modelKey: modelKey({ OPENAI_API_KEY: key }), ...(s3 ? { s3 } : {}), ...(azure ? { azure } : {}) };
 }
 
@@ -422,13 +427,25 @@ export interface RunnerAzureTarget {
   readonly account: string;
   readonly container: string;
   readonly endpoint?: string;
-  readonly accountKey: () => string;
+  /** The credential (Entra bearer or Shared Key), behind a closure so a JSON or log of the target never carries a key. */
+  readonly auth: () => AzureAuth;
+  readonly source: AzureCredentialSource;
+  readonly accountKey?: () => string;
 }
 
 export function runnerAzureTarget(cfg: AnalysisRunnerConfig, secrets: Pick<RunnerSecrets, "azure">): RunnerAzureTarget {
-  if (!cfg.azure || !secrets.azure) return refuse("azure_account_key_missing");
+  if (!cfg.azure || !secrets.azure) return refuse("azure_credential_missing");
   const { account, container, endpoint } = cfg.azure;
-  return Object.freeze({ provider: "azure" as const, account, container, ...(endpoint ? { endpoint } : {}), accountKey: secrets.azure.accountKey });
+  return Object.freeze({ provider: "azure" as const, account, container, ...(endpoint ? { endpoint } : {}),
+    auth: secrets.azure.auth, source: secrets.azure.source, ...(secrets.azure.accountKey ? { accountKey: secrets.azure.accountKey } : {}) });
+}
+
+/**
+ * The eraser's / probe's credential: Shared Key keeps the key-reading closure (the key is never a config field);
+ * an Entra identity passes its bearer auth (a token provider, no secret value).
+ */
+function runnerEraserCredential(target: RunnerAzureTarget): { accountKey: () => string } | { auth: AzureAuth } {
+  return target.source === "shared-key" && target.accountKey ? { accountKey: target.accountKey } : { auth: target.auth() };
 }
 
 const transient = (code: string) => Object.assign(new Error(code), { code });
@@ -445,7 +462,7 @@ export async function assertRunnerBlobVersioned(cfg: Pick<AnalysisRunnerConfig, 
   try {
     verdict = await (ports.blobVersioning ?? probeBlobVersioning)({
       account: target.account, container: target.container, ...(target.endpoint ? { endpoint: target.endpoint } : {}),
-      accountKey: target.accountKey, prefix: runnerProbePrefix(cfg.keyPrefix),
+      ...runnerEraserCredential(target), prefix: runnerProbePrefix(cfg.keyPrefix),
       ...(ports.fetcher ? { fetch: ports.fetcher } : {}),
       ...(ports.azureEraserFactory ? { eraserFactory: ports.azureEraserFactory } : {}),
     });
@@ -471,7 +488,7 @@ export function runnerAzureAnalysisDeps(env: NodeJS.ProcessEnv, cfg: AnalysisRun
   const { account, container } = target;
   const endpoint = target.endpoint ? { endpoint: target.endpoint } : {};
   const store = (ports.azureStore ?? ((c: AzureBlobConfig) => createAzureBlobStore(c) as unknown as ObjectStore))({
-    account, container, ...endpoint, auth: { kind: "sharedKey", accountKey: target.accountKey() },
+    account, container, ...endpoint, auth: target.auth(),
     // Shared Key signed requests never follow a redirect (the eraser and the probe enforce the same).
     fetch: azureNoRedirectFetch(ports.fetcher),
     // The exact version a result put created (x-ms-version-id): the sweeper keeps exactly that one. Only this
@@ -491,7 +508,7 @@ export function runnerAzureAnalysisDeps(env: NodeJS.ProcessEnv, cfg: AnalysisRun
     keyPrefix: cfg.keyPrefix,
     readerMaxRuleset: cfg.readerMaxRuleset,
     modelKey: secrets.modelKey,
-    pagedEraser: () => makeEraser({ account, container, ...endpoint, accountKey: target.accountKey, ...(ports.fetcher ? { fetch: ports.fetcher } : {}) }),
+    pagedEraser: () => makeEraser({ account, container, ...endpoint, ...runnerEraserCredential(target), ...(ports.fetcher ? { fetch: ports.fetcher } : {}) }),
     env,
   });
   return { deps, db, target };
