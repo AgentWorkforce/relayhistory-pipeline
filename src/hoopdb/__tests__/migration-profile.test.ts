@@ -2749,6 +2749,11 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
     expect(await procSrc("sessions.ingest_publication_prepare(jsonb)")).toEqual({ s: bodyOf("20261205174326_ingest_publication_azure_provider.sql", "ingest_publication_prepare", "$prepare$"), d: true });
     expect(await procSrc("sessions.ingest_publication_publish(jsonb)")).toEqual({ s: bodyOf("20261205174326_ingest_publication_azure_provider.sql", "ingest_publication_publish", "$publish$"), d: true });
     expect((await failure(rollback("20261105062350_buffered_search_feed_page_keyset.down.sql")))?.code).toBe("55000");
+    // The immediate boundary: 20261204201052 (transcript relevance) is the step just below 174326, so its own down must
+    // refuse (55000) while 174326 is applied, leaving the ledger exactly as it was.
+    const ledgerAt174326 = (await names()).sort();
+    expect((await failure(rollback("20261204201052_transcript_search_relevance.down.sql")))?.code).toBe("55000");
+    expect((await names()).sort()).toEqual(ledgerAt174326);
     await rollback("20261205174326_ingest_publication_azure_provider.down.sql");
     expect(await names()).not.toContain(PAZ);
     expect(await procSrc("sessions.ingest_publication_prepare(jsonb)")).toEqual({ s: bodyOf("20261105059000_ingest_publication_gcs_provider.sql", "ingest_publication_prepare", "$prepare$"), d: true });
