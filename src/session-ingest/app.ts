@@ -48,7 +48,7 @@ import { AuthError, type VerifiedIdentity } from "../session-read-api/app.ts";
 import { batchIdConflict, BufferLockBusy, ClaimLockBusy, deliverBatch, deliverPrepared, IngestUnavailable, isOrgAdmissionHeld, lockRetryFieldsOf, OrgAdmissionHeld, orgAdmissionHeldFrom, type DeliverDeps } from "./deliver.ts";
 import { prepareForAdmission } from "./admission-core.ts";
 import { clientFields } from "./client-agent.ts";
-import { UPLOAD_DIRECT_OFF, uploadAdmissionStatus, type UploadDirectConfig } from "./upload-admission.ts";
+import { UPLOAD_DIRECT_OFF, uploadAdmissionStatus, uploadDirectAllows, type UploadDirectConfig } from "./upload-admission.ts";
 import { ADMISSION_ACCEPT_VALUE, ADMISSION_HEADER, ADMISSION_LEGACY_REPLAY, ADMISSION_QUEUED, abortPrivacyControl, admissionStatus, beginPrivacyControl, enqueueAdmission, settlePrivacyControl, witnessPrivacyJournal, type AdmissionMessage, type AsyncAdmissionMode, type SyncAdmissionFrozenReceiptMode } from "./async-admission.ts";
 import { LedgerUnavailableError, ORG_ADMISSION_HELD_CODE } from "./ledger.ts";
 import type { DbErrorDiagnosis } from "./db-error-class.ts";
@@ -797,7 +797,19 @@ export function createIngestApp(deps: IngestAppDeps) {
     }
   });
 
-  app.get("/v1/delivery/limits", (c) => c.json({ ...advertised, contentEncodings: contentEncodings() }));
+  app.get("/v1/delivery/limits", async (c) => {
+    const limits = { ...advertised, contentEncodings: contentEncodings() };
+    if (c.req.query("directUpload") !== "readiness") return c.json(limits);
+
+    const identity = c.get("identity");
+    const ready = uploadDirectAllows(uploadDirect, identity)
+      && await deps.deliver.ledger.directUploadReady?.(identity) === true;
+    c.header("Cache-Control", "private, no-store");
+    return c.json({
+      ...limits,
+      directUpload: { ready, orgId: identity.orgId, workspaceId: identity.workspaceId },
+    });
+  });
 
   // Cloud's deployment-order interlock. This reads an RPC created atomically with the
   // turn-fence tables/functions, so new Worker code against old ingest code OR an old
