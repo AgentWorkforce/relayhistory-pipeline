@@ -101,6 +101,35 @@ function failing(base: ObjectStore, op: "put" | "getObject", key: string, landed
 }
 
 describe("ledger-s3 orgBridge: an enrolled org is fenced from enrollment until its bridge-complete record", () => {
+  test("readiness tracks the uncached claim gate through enrollment, bridge and withdrawal", async () => {
+    const store = fresh();
+    await putJson(store, fenceAuthorityKey(ROOT), FIELDS);
+    await putMarker(store);
+    const ledger = consumer(store, () => 1);
+    expect(await direct(store, TENANT, ledger)).toBe("claimed");
+    expect(await ledger.directUploadReady!(TENANT)).toBe(true);
+
+    await putEnrollment(store);
+    expect(await direct(store, TENANT, ledger)).toBe("ledger_fence_authority_bridge_pending");
+    expect(await ledger.directUploadReady!(TENANT)).toBe(false);
+    await putRecord(store, { markerSha256: hex("wrong marker bytes") });
+    expect(await direct(store, TENANT, ledger)).toBe("ledger_fence_authority_bridge_invalid");
+    expect(await ledger.directUploadReady!(TENANT)).toBe(false);
+    await putRecord(store);
+    expect(await direct(store, TENANT, ledger)).toBe("claimed");
+    expect(await ledger.directUploadReady!(TENANT)).toBe(true);
+
+    await putJson(store, fenceAuthorityStopKey(ROOT), { v: 1, stop: "all", writtenAtMs: 2 });
+    expect(await ledger.directUploadReady!(TENANT)).toBe(false);
+    await store.delete(objectKey(fenceAuthorityStopKey(ROOT)));
+
+    await putEnrollment(store, { state: "withdrawn", withdrawn: "verified_rollback" });
+    await store.delete(objectKey(orgBridgeKey(ROOT, ORG, 1)));
+    expect(await ledger.directUploadReady!(TENANT)).toBe(true);
+    await store.delete(objectKey(orgFenceAuthorityKey(ROOT, ORG)));
+    expect(await ledger.directUploadReady!(TENANT)).toBe(false);
+  });
+
   test("enrolled, no marker yet: refused even with a valid deployment-wide marker and a warm positive cache; an unrelated org is unaffected", async () => {
     const store = fresh();
     let now = 0;

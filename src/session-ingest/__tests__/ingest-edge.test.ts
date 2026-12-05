@@ -13,6 +13,7 @@ import {
   type EdgeHandlerIdentify, type IngestEdgeAppDeps,
 } from "../ingest-edge.ts";
 import { TENANT } from "./support.ts";
+import { uploadDirectConfig } from "../upload-admission.ts";
 
 const ORIGIN = "https://history.edge.test";
 const SECRET = "introspect-secret-test";
@@ -138,6 +139,33 @@ describe("flag", () => {
 });
 
 describe("mounted edge over the real ingest app", () => {
+  test("the readiness probe is private and uses only the authenticated tenant and configured upload scope", async () => {
+    const rc = await relaycontrol(() => active(["rth:sync"]));
+    const checked: string[] = [];
+    const deps: IngestEdgeAppDeps = {
+      ...DEPS,
+      deliver: { ledger: { directUploadReady: async ({ orgId }: { orgId: string }) => {
+        checked.push(orgId);
+        return true;
+      } } } as IngestEdgeAppDeps["deliver"],
+    };
+    const options = (workspaceId: string) => uploadDirectConfig({
+      HISTORY_UPLOAD_DIRECT: "allowlist", HISTORY_UPLOAD_DIRECT_ALLOWLIST: `ws:${workspaceId}`,
+    });
+    const probe = req("/v1/delivery/limits?directUpload=readiness&orgId=other-org");
+    const excluded = mountIngestEdge(env(rc.url), { ...deps, uploadDirect: options("other-workspace") })!;
+    expect((await json(await excluded.fetch(probe.clone()))).directUpload).toMatchObject({ ready: false });
+    expect(checked).toEqual([]);
+
+    const included = mountIngestEdge(env(rc.url), { ...deps, uploadDirect: options(TENANT.workspaceId) })!;
+    const response = await included.fetch(probe);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect((await json(response)).directUpload).toEqual({ ready: true, orgId: TENANT.orgId, workspaceId: TENANT.workspaceId });
+    expect(checked).toEqual([TENANT.orgId]);
+    expect((await json(await included.fetch(req("/v1/delivery/limits")))).directUpload).toBeUndefined();
+    expect(checked).toEqual([TENANT.orgId]);
+  });
+
   test("turn-fence capability is absent by default and exposed only with registration", async () => {
     const rc = await relaycontrol(() => active(["rth:sync"]));
     const off = mountIngestEdge(env(rc.url), DEPS)!;

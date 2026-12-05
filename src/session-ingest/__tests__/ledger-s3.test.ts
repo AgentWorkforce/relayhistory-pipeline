@@ -1145,6 +1145,27 @@ describe("per-org fence-authority markers", () => {
   const TENANT_B = { ...TENANT, orgId: "org-b" };
   const claimFor = (tenant: typeof TENANT, batchId: string) => claimInput(batchId, [rec("r1", 1)], { tenant });
 
+  test("direct upload readiness requires the org's own current marker, even with a warm claim cache", async () => {
+    const store = fresh();
+    const ledger = s3Ledger(store, ROOT, { fenceAuthority: "required", nowMs: () => 1 });
+    await putJson(store, fenceAuthorityKey(ROOT), fields);
+    expect((await ledger.claim(claimFor(TENANT, "warm"))).kind).toBe("claimed");
+    expect(await ledger.directUploadReady!(TENANT)).toBe(false);
+
+    const markerKey = orgFenceAuthorityKey(ROOT, TENANT.orgId);
+    await putJson(store, markerKey, { ...fields, orgId: TENANT_B.orgId });
+    expect(await ledger.directUploadReady!(TENANT)).toBe(false);
+    await putJson(store, markerKey, { ...fields, orgId: TENANT.orgId });
+    expect(await ledger.directUploadReady!(TENANT)).toBe(true);
+    expect(await ledger.directUploadReady!(TENANT_B)).toBe(false);
+    expect(await ledger.directUploadReady!({ ...TENANT, orgId: ".stop" })).toBe(false);
+    expect(await ledger.directUploadReady!({ ...TENANT, workspaceId: "" })).toBe(false);
+    expect(await ledgerOn(store).directUploadReady!(TENANT)).toBe(false);
+
+    await putJson(store, fenceAuthorityStopKey(ROOT), { v: 1, stop: "all", writtenAtMs: 1 });
+    expect(await ledger.directUploadReady!(TENANT)).toBe(false);
+  });
+
   test("org A's marker admits A and not B; B stays a retry until its own marker", async () => {
     const store = fresh();
     await putJson(store, orgFenceAuthorityKey(ROOT, TENANT.orgId), { ...fields, orgId: TENANT.orgId });
