@@ -131,13 +131,19 @@ export function createConsumerPoller(
 ) {
   const active = new Set<Promise<void>>();
   let lastRun = 0;
+  let lastBusyAt = 0;
   let generation = 0;
   let stopped = false;
   return {
     poll(): void {
-      if (stopped || active.size >= MAX_ACTIVE_CONSUMER_TICKS) return;
+      if (stopped) return;
       const at = now();
-      if (at - lastRun < (active.size ? BUSY_POLL_MS : everyMs)) return;
+      if (active.size) lastBusyAt = at;
+      if (active.size >= MAX_ACTIVE_CONSUMER_TICKS) return;
+      // Keep the short cadence for a full normal interval after the slow
+      // scope ends: an upload may have arrived after the last overlap listing.
+      const cadence = active.size || at - lastBusyAt < everyMs ? BUSY_POLL_MS : everyMs;
+      if (at - lastRun < cadence) return;
       lastRun = at;
       const task = Promise.resolve().then(() => run(++generation));
       active.add(task);

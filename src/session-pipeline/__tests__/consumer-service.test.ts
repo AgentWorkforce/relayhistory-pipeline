@@ -487,6 +487,13 @@ describe("consumer tick", () => {
     releases.forEach((release) => release());
     for (let i = 0; i < 5 && poller.active(); i++) await Promise.resolve();
     expect(poller.active()).toBe(0);
+    // A new upload can land just after the last overlap listing. Keep the
+    // one-minute cadence briefly even though the long scope has finished.
+    now += 60_000;
+    poller.poll();
+    await Promise.resolve();
+    expect(launched).toEqual([1, 2, 3]);
+    releases[2]!();
   });
   test("collects reconcile bodies and consumes them once", async () => {
     const io = tickIo(ok, [`{"reconcile":{"key":"a"}}`, `{"reconcile":{"key":"b"}}`]);
