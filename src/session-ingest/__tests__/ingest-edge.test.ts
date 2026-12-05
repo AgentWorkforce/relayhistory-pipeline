@@ -12,7 +12,13 @@ import {
   INGEST_EDGE_FLAG, createIngestEdge, edgeIdentify, ingestEdgeConfig, ingestEdgeEnabled, mountIngestEdge,
   type EdgeHandlerIdentify, type IngestEdgeAppDeps,
 } from "../ingest-edge.ts";
-import { TENANT } from "./support.ts";
+import { objectKey } from "../../shared/vendor.ts";
+import { orgFenceAuthorityKey } from "../ledger-s3.ts";
+import { createRthVerifier, rthVerifierConfig } from "../rth-verifier.ts";
+import { relaycontrolIngestIdentity, selfhostIntrospector } from "../selfhost-auth.ts";
+import { selfhostIngestRuntime, startSelfhostIngestService } from "../selfhost-server.ts";
+import { scratchStore, TENANT } from "./support.ts";
+import { uploadDirectConfig } from "../upload-admission.ts";
 
 const ORIGIN = "https://history.edge.test";
 const SECRET = "introspect-secret-test";
@@ -138,6 +144,34 @@ describe("flag", () => {
 });
 
 describe("mounted edge over the real ingest app", () => {
+  test("the readiness probe is private and uses only the authenticated tenant and configured upload scope", async () => {
+    const rc = await relaycontrol(() => active(["rth:sync"]));
+    const checked: string[] = [];
+    const deps: IngestEdgeAppDeps = {
+      ...DEPS,
+      uploadWitnessConfigured: true,
+      deliver: { ledger: { directUploadReady: async ({ orgId }: { orgId: string }) => {
+        checked.push(orgId);
+        return true;
+      } } } as IngestEdgeAppDeps["deliver"],
+    };
+    const options = (workspaceId: string) => uploadDirectConfig({
+      HISTORY_UPLOAD_DIRECT: "allowlist", HISTORY_UPLOAD_DIRECT_ALLOWLIST: `ws:${workspaceId}`,
+    });
+    const probe = req("/v1/delivery/limits?directUpload=readiness&orgId=other-org");
+    const excluded = mountIngestEdge(env(rc.url), { ...deps, uploadDirect: options("other-workspace") })!;
+    expect((await json(await excluded.fetch(probe.clone()))).directUpload).toMatchObject({ ready: false });
+    expect(checked).toEqual([]);
+
+    const included = mountIngestEdge(env(rc.url), { ...deps, uploadDirect: options(TENANT.workspaceId) })!;
+    const response = await included.fetch(probe);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    expect((await json(response)).directUpload).toEqual({ ready: true, orgId: TENANT.orgId, workspaceId: TENANT.workspaceId });
+    expect(checked).toEqual([TENANT.orgId]);
+    expect((await json(await included.fetch(req("/v1/delivery/limits")))).directUpload).toBeUndefined();
+    expect(checked).toEqual([TENANT.orgId]);
+  });
+
   test("turn-fence capability is absent by default and exposed only with registration", async () => {
     const rc = await relaycontrol(() => active(["rth:sync"]));
     const off = mountIngestEdge(env(rc.url), DEPS)!;
@@ -177,6 +211,90 @@ describe("mounted edge over the real ingest app", () => {
     const forged = new Request(`${ORIGIN}/v1/delivery/limits`, { headers: { [IDENTITY_HEADER]: encodeIdentity({ ...TENANT, scopes: ["rth:sync"] }) } });
     expect(() => rec.identify()(forged)).toThrow();
     expect(rc.calls.length).toBe(0);
+  });
+});
+
+describe("hosted issuer readiness on the self-host ingest service", () => {
+  test("requires the consumer witness key and real S3 marker, without opening other routes to History tokens", async () => {
+    const rc = await relaycontrol(() => active(["rth:sync"]));
+    const verifier = await relaycontrol(() => ({
+      status: 200,
+      body: [{
+        id: "session-test", token_family_id: "family-test", subject_type: "cli", user_id: TENANT.userId,
+        org_id: TENANT.orgId, workspace_id: TENANT.workspaceId, scopes: ["rth:sync"],
+        access_token_expires_at: new Date(Date.now() + 60_000).toISOString(), label: "desktop-test",
+      }],
+    }));
+    const { store, done } = scratchStore();
+    cleanups.push(done);
+    const markerKey = objectKey(orgFenceAuthorityKey("96bulls", TENANT.orgId));
+    const marker = {
+      v: 1, orgId: TENANT.orgId, fenceBackfill: "complete", revisionBackfill: "complete",
+      ownershipBackfill: "complete", controlMirror: "on", rearmSweeper: "live",
+      revisionLayout: "4096", workerHttpAdmission: "off", writtenAtMs: 1,
+    };
+    await store.put(markerKey, new TextEncoder().encode(JSON.stringify(marker)), {
+      contentType: "application/json",
+    });
+    const validKey = Buffer.alloc(32, 1).toString("base64url");
+    for (const witnessKey of [undefined, "malformed", validKey]) {
+      const server = await startSelfhostIngestService({
+        ...env(rc.url),
+        RELAYHISTORY_SELFHOST_INGEST: "true",
+        RELAYHISTORY_INGEST_DATABASE_URL: "postgresql://bulls96_session_ingest:pw@db.test/postgres?sslmode=disable",
+        SESSION_POSTGRES_TLS_PROFILE: "supabase",
+        LOCKER_BUCKET: "transcripts",
+        SELFHOST_INGEST_ADMISSION: "async",
+        INGEST_LEDGER: "s3",
+        HISTORY_UPLOAD_DIRECT: "on",
+        UPLOAD_WITNESS_KEY: witnessKey,
+        INGEST_EDGE_RTH_VERIFIER: "supabase",
+        INGEST_EDGE_RTH_VERIFIER_URL: verifier.url,
+        INGEST_EDGE_RTH_VERIFIER_JWT_SECRET: "test-only-verifier-signing-secret-0000",
+        INGEST_EDGE_RTH_VERIFIER_ISSUER: ORIGIN,
+        INGEST_EDGE_RTH_VERIFIER_AUDIENCE: "test-reader",
+      }, {
+        host: "127.0.0.1", port: 0,
+        build: async (settings, runtimeEnv) => {
+          const config = rthVerifierConfig(runtimeEnv);
+          if (!config.enabled) throw new Error("test verifier disabled");
+          return selfhostIngestRuntime(settings, {
+            run: async () => { throw new Error("readiness must not call the SQL ledger"); },
+            store,
+            verify: relaycontrolIngestIdentity(settings, selfhostIntrospector(settings, runtimeEnv)),
+            verifyUploadReadiness: createRthVerifier(config, runtimeEnv),
+            ready: async () => true,
+            close: async () => {},
+          }, { startConsumer: false });
+        },
+      });
+      cleanups.push(() => server.close());
+      const origin = `http://127.0.0.1:${server.port}`;
+      const headers = { authorization: "Bearer rth_at_test" };
+      const response = await fetch(`${origin}/v1/delivery/limits?directUpload=readiness`, { headers });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
+      expect((await json(response)).directUpload).toEqual({
+        ready: witnessKey === validKey, orgId: TENANT.orgId, workspaceId: TENANT.workspaceId,
+      });
+      expect((await fetch(`${origin}/v1/delivery/limits`, { headers })).status).toBe(401);
+      if (witnessKey === validKey) {
+        const limitsUrl = `${origin}/v1/delivery/limits`;
+        const forgedTenant = await fetch(`${limitsUrl}?directUpload=readiness&orgId=other-org&workspaceId=other-workspace`, { headers });
+        expect(forgedTenant.status).toBe(200);
+        expect((await json(forgedTenant)).directUpload).toEqual({
+          ready: true, orgId: TENANT.orgId, workspaceId: TENANT.workspaceId,
+        });
+        expect((await fetch(`${limitsUrl}?directUpload=off`, { headers })).status).toBe(401);
+        expect((await fetch(`${limitsUrl}?directUpload=readiness`, { headers, method: "POST" })).status).toBe(405);
+        expect((await fetch(`${origin}/v1/delivery/batches?directUpload=readiness`, { headers, method: "POST" })).status).toBe(401);
+        await store.delete(markerKey);
+        const unmarked = await fetch(`${origin}/v1/delivery/limits?directUpload=readiness`, { headers });
+        expect((await json(unmarked)).directUpload).toMatchObject({ ready: false });
+      }
+    }
+    expect(verifier.calls).toHaveLength(5);
+    expect(rc.calls).toHaveLength(0);
   });
 });
 
