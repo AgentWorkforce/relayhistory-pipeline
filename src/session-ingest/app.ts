@@ -223,6 +223,8 @@ export interface IngestAppDeps {
    * the upload-admission Lambda (hosted) or the self-host scan, never in this app.
    */
   uploadDirect?: UploadDirectConfig;
+  /** The same consumer's upload witness key passed the local format check. */
+  uploadWitnessConfigured?: boolean;
   /**
    * INGEST_HTTP_ADMISSION_STOPPED_ORGS (http-admission-stop.ts, decision 0005). Absent or empty: nothing
    * changes. A listed org's every HTTP admission entry (batches, turns, recovery) answers 503
@@ -802,7 +804,7 @@ export function createIngestApp(deps: IngestAppDeps) {
     if (c.req.query("directUpload") !== "readiness") return c.json(limits);
 
     const identity = c.get("identity");
-    const ready = uploadDirectAllows(uploadDirect, identity)
+    const ready = deps.uploadWitnessConfigured === true && uploadDirectAllows(uploadDirect, identity)
       && await deps.deliver.ledger.directUploadReady?.(identity) === true;
     c.header("Cache-Control", "private, no-store");
     return c.json({

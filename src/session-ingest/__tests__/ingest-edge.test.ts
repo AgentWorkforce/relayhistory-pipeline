@@ -12,7 +12,13 @@ import {
   INGEST_EDGE_FLAG, createIngestEdge, edgeIdentify, ingestEdgeConfig, ingestEdgeEnabled, mountIngestEdge,
   type EdgeHandlerIdentify, type IngestEdgeAppDeps,
 } from "../ingest-edge.ts";
-import { TENANT } from "./support.ts";
+import { objectKey } from "../../shared/vendor.ts";
+import { orgMarkerDoc } from "../fence-authority-marker.ts";
+import { orgFenceAuthorityKey } from "../ledger-s3.ts";
+import { createRthVerifier, rthVerifierConfig } from "../rth-verifier.ts";
+import { relaycontrolIngestIdentity, selfhostIntrospector } from "../selfhost-auth.ts";
+import { selfhostIngestRuntime, startSelfhostIngestService } from "../selfhost-server.ts";
+import { scratchStore, TENANT } from "./support.ts";
 import { uploadDirectConfig } from "../upload-admission.ts";
 
 const ORIGIN = "https://history.edge.test";
@@ -144,6 +150,7 @@ describe("mounted edge over the real ingest app", () => {
     const checked: string[] = [];
     const deps: IngestEdgeAppDeps = {
       ...DEPS,
+      uploadWitnessConfigured: true,
       deliver: { ledger: { directUploadReady: async ({ orgId }: { orgId: string }) => {
         checked.push(orgId);
         return true;
@@ -205,6 +212,76 @@ describe("mounted edge over the real ingest app", () => {
     const forged = new Request(`${ORIGIN}/v1/delivery/limits`, { headers: { [IDENTITY_HEADER]: encodeIdentity({ ...TENANT, scopes: ["rth:sync"] }) } });
     expect(() => rec.identify()(forged)).toThrow();
     expect(rc.calls.length).toBe(0);
+  });
+});
+
+describe("hosted issuer readiness on the self-host ingest service", () => {
+  test("requires the consumer witness key and real S3 marker, without opening other routes to History tokens", async () => {
+    const rc = await relaycontrol(() => active(["rth:sync"]));
+    const verifier = await relaycontrol(() => ({
+      status: 200,
+      body: [{
+        id: "session-test", token_family_id: "family-test", subject_type: "cli", user_id: TENANT.userId,
+        org_id: TENANT.orgId, workspace_id: TENANT.workspaceId, scopes: ["rth:sync"],
+        access_token_expires_at: new Date(Date.now() + 60_000).toISOString(), label: "desktop-test",
+      }],
+    }));
+    const { store, done } = scratchStore();
+    cleanups.push(done);
+    const markerKey = objectKey(orgFenceAuthorityKey("96bulls", TENANT.orgId));
+    await store.put(markerKey, new TextEncoder().encode(JSON.stringify(orgMarkerDoc(TENANT.orgId, 1))), {
+      contentType: "application/json",
+    });
+    const validKey = Buffer.alloc(32, 1).toString("base64url");
+    for (const witnessKey of [undefined, "malformed", validKey]) {
+      const server = await startSelfhostIngestService({
+        ...env(rc.url),
+        RELAYHISTORY_SELFHOST_INGEST: "true",
+        RELAYHISTORY_INGEST_DATABASE_URL: "postgresql://bulls96_session_ingest:pw@db.test/postgres?sslmode=disable",
+        SESSION_POSTGRES_TLS_PROFILE: "supabase",
+        LOCKER_BUCKET: "transcripts",
+        SELFHOST_INGEST_ADMISSION: "async",
+        INGEST_LEDGER: "s3",
+        HISTORY_UPLOAD_DIRECT: "on",
+        UPLOAD_WITNESS_KEY: witnessKey,
+        INGEST_EDGE_RTH_VERIFIER: "supabase",
+        INGEST_EDGE_RTH_VERIFIER_URL: verifier.url,
+        INGEST_EDGE_RTH_VERIFIER_JWT_SECRET: "test-only-verifier-signing-secret-0000",
+        INGEST_EDGE_RTH_VERIFIER_ISSUER: ORIGIN,
+        INGEST_EDGE_RTH_VERIFIER_AUDIENCE: "test-reader",
+      }, {
+        host: "127.0.0.1", port: 0,
+        build: async (settings, runtimeEnv) => {
+          const config = rthVerifierConfig(runtimeEnv);
+          if (!config.enabled) throw new Error("test verifier disabled");
+          return selfhostIngestRuntime(settings, {
+            run: async () => { throw new Error("readiness must not call the SQL ledger"); },
+            store,
+            verify: relaycontrolIngestIdentity(settings, selfhostIntrospector(settings, runtimeEnv)),
+            verifyUploadReadiness: createRthVerifier(config, runtimeEnv),
+            ready: async () => true,
+            close: async () => {},
+          }, { startConsumer: false });
+        },
+      });
+      cleanups.push(() => server.close());
+      const origin = `http://127.0.0.1:${server.port}`;
+      const headers = { authorization: "Bearer rth_at_test" };
+      const response = await fetch(`${origin}/v1/delivery/limits?directUpload=readiness`, { headers });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("cache-control")).toBe("private, no-store");
+      expect((await json(response)).directUpload).toEqual({
+        ready: witnessKey === validKey, orgId: TENANT.orgId, workspaceId: TENANT.workspaceId,
+      });
+      expect((await fetch(`${origin}/v1/delivery/limits`, { headers })).status).toBe(401);
+      if (witnessKey === validKey) {
+        await store.delete(markerKey);
+        const unmarked = await fetch(`${origin}/v1/delivery/limits?directUpload=readiness`, { headers });
+        expect((await json(unmarked)).directUpload).toMatchObject({ ready: false });
+      }
+    }
+    expect(verifier.calls).toHaveLength(4);
+    expect(rc.calls).toHaveLength(0);
   });
 });
 
