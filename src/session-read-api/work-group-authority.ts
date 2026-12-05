@@ -9,8 +9,13 @@
  */
 import { createHash } from "node:crypto";
 import type { VerifiedIdentity } from "./app.ts";
+import { WorkGroupScopeUnavailable } from "./work-group-scope-error.ts";
 
 export interface WorkGroupEventKey { source: string; sessionId: string; eventId: string }
+export interface WorkGroupSelectedKey extends WorkGroupEventKey {
+  /** Expected evidence version carried through the Reader's selected key objects. */
+  fingerprint: string;
+}
 export interface WorkGroupEvidenceEvent extends WorkGroupEventKey {
   orgId: string;
   workspaceId: string;
@@ -19,10 +24,8 @@ export interface WorkGroupEvidenceEvent extends WorkGroupEventKey {
   taskRef: Record<string, unknown>;
 }
 
-export interface WorkGroupInventoryRow extends WorkGroupEventKey {
-  /** Changes whenever this event's readable work-group evidence changes. */
-  fingerprint: string;
-}
+/** One complete-inventory key and its digest of readable projector inputs. */
+export type WorkGroupInventoryRow = WorkGroupSelectedKey;
 
 export interface WorkGroupInventorySnapshot {
   orgId: string;
@@ -40,7 +43,7 @@ export interface WorkGroupInventorySnapshot {
 
 export interface WorkGroupEvidenceInventory {
   snapshot(identity: VerifiedIdentity, asOf: number): Promise<WorkGroupInventorySnapshot | null>;
-  events(identity: VerifiedIdentity, keys: readonly WorkGroupEventKey[], asOf: number): Promise<readonly WorkGroupEvidenceEvent[]>;
+  events(identity: VerifiedIdentity, keys: readonly WorkGroupSelectedKey[], asOf: number): Promise<readonly WorkGroupEvidenceEvent[]>;
 }
 
 export interface WorkGroupViewerGrant {
@@ -49,7 +52,7 @@ export interface WorkGroupViewerGrant {
   userId: string;
   scope: string;
   revision: string;
-  eventKeys: readonly WorkGroupEventKey[];
+  eventKeys: readonly WorkGroupSelectedKey[];
 }
 
 /** Matches work-group-source.ts's structural WorkGroupAuthority interface. */
@@ -58,7 +61,7 @@ export interface WorkGroupGrantAuthority {
   events(identity: VerifiedIdentity, keys: readonly WorkGroupEventKey[], asOf: number): Promise<readonly WorkGroupEvidenceEvent[]>;
 }
 
-export class WorkGroupInventoryUnavailable extends Error {
+export class WorkGroupInventoryUnavailable extends WorkGroupScopeUnavailable {
   constructor() { super("work-group inventory unavailable"); this.name = "WorkGroupInventoryUnavailable"; }
 }
 
@@ -69,13 +72,29 @@ const keyOf = (key: WorkGroupEventKey) => JSON.stringify([key.source, key.sessio
 const validKey = (key: unknown): key is WorkGroupEventKey =>
   !!key && typeof key === "object" &&
   validId((key as WorkGroupEventKey).source) && validId((key as WorkGroupEventKey).sessionId) && validId((key as WorkGroupEventKey).eventId);
+const validSelectedKey = (key: unknown): key is WorkGroupSelectedKey =>
+  validKey(key) && typeof (key as WorkGroupSelectedKey).fingerprint === "string" &&
+  FINGERPRINT.test((key as WorkGroupSelectedKey).fingerprint);
+
+/** Exact projector inputs; the inventory must calculate this same digest. */
+export function workGroupEvidenceFingerprint(event: WorkGroupEvidenceEvent): string | null {
+  if (!validKey(event) || !validId(event.orgId) || !validId(event.workspaceId) ||
+      typeof event.ts !== "string" || !Number.isFinite(Date.parse(event.ts)) ||
+      !event.taskRef || typeof event.taskRef !== "object" || Array.isArray(event.taskRef) ||
+      !validId(event.taskRef.id) ||
+      event.taskTitle !== undefined && event.taskTitle !== null && typeof event.taskTitle !== "string") return null;
+  return createHash("sha256").update("work-group-evidence/1\n").update(JSON.stringify([
+    event.orgId, event.workspaceId, event.source, event.sessionId, event.eventId,
+    Date.parse(event.ts), event.taskRef.id, event.taskTitle?.trim() || null,
+  ])).digest("hex");
+}
 
 /** A digest of the full readable key and evidence-version set, independent of row order. */
 export function workGroupEventSetRevision(scope: string, stateRevision: string, rows: readonly WorkGroupInventoryRow[]): string | null {
   if (!validId(scope) || !validId(stateRevision) || rows.length > MAX_KEYS) return null;
   const ordered = new Map<string, string>();
   for (const row of rows) {
-    if (!validKey(row) || typeof row.fingerprint !== "string" || !FINGERPRINT.test(row.fingerprint)) return null;
+    if (!validSelectedKey(row)) return null;
     const key = keyOf(row);
     // An ambiguous key cannot be represented by the Reader's three-part key.
     if (ordered.has(key)) return null;
@@ -107,23 +126,24 @@ export function createWorkGroupAuthority(inventory: WorkGroupEvidenceInventory):
       return {
         orgId: identity.orgId, workspaceId: identity.workspaceId, userId: identity.userId,
         scope: snapshot.scope, revision,
-        eventKeys: snapshot.rows.map(({ source, sessionId, eventId }) => ({ source, sessionId, eventId })),
+        eventKeys: snapshot.rows.map(({ source, sessionId, eventId, fingerprint }) => ({ source, sessionId, eventId, fingerprint })),
       };
     },
     async events(identity, keys, asOf) {
       if (!validId(identity.orgId) || !validId(identity.workspaceId) || !validId(identity.userId) ||
           !Array.isArray(identity.scopes) || !identity.scopes.includes("rth:read") || !Number.isSafeInteger(asOf) || asOf < 0 ||
-          keys.length > MAX_KEYS || keys.some(key => !validKey(key))) throw new WorkGroupInventoryUnavailable();
-      const requested = new Set(keys.map(keyOf));
+          !Array.isArray(keys) || keys.length > MAX_KEYS || keys.some(key => !validSelectedKey(key))) throw new WorkGroupInventoryUnavailable();
+      const selected = keys as readonly WorkGroupSelectedKey[];
+      const requested = new Map(selected.map(key => [keyOf(key), key.fingerprint]));
       if (requested.size !== keys.length) throw new WorkGroupInventoryUnavailable();
       let rows: readonly WorkGroupEvidenceEvent[];
-      try { rows = await inventory.events(identity, keys, asOf); } catch { throw new WorkGroupInventoryUnavailable(); }
+      try { rows = await inventory.events(identity, selected, asOf); } catch { throw new WorkGroupInventoryUnavailable(); }
       if (!Array.isArray(rows) || rows.length !== keys.length || rows.some(value => {
           if (!validKey(value)) return true;
           const row = value as WorkGroupEvidenceEvent;
           return row.orgId !== identity.orgId || row.workspaceId !== identity.workspaceId ||
-            !requested.has(keyOf(row)) || !row.taskRef || typeof row.taskRef !== "object" || Array.isArray(row.taskRef) ||
-            typeof row.ts !== "string" || !Number.isFinite(Date.parse(row.ts)) || Date.parse(row.ts) > asOf;
+            requested.get(keyOf(row)) !== workGroupEvidenceFingerprint(row) ||
+            typeof row.ts !== "string" || Date.parse(row.ts) > asOf;
         }) ||
           new Set(rows.map(keyOf)).size !== requested.size)
         throw new WorkGroupInventoryUnavailable();

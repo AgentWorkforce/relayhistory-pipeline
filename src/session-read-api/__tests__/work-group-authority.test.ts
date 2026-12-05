@@ -1,22 +1,29 @@
 import { describe, expect, test } from "bun:test";
-import { createWorkGroupAuthority, WorkGroupInventoryUnavailable, type WorkGroupEvidenceInventory,
+import { createWorkGroupAuthority, workGroupEvidenceFingerprint, WorkGroupInventoryUnavailable, type WorkGroupEvidenceEvent,
+  type WorkGroupEvidenceInventory,
   type WorkGroupInventoryRow, type WorkGroupInventorySnapshot } from "../work-group-authority.ts";
 import type { VerifiedIdentity } from "../app.ts";
+import { WorkGroupScopeUnavailable } from "../work-group-scope-error.ts";
 
 const memberA: VerifiedIdentity = { orgId: "org-example", workspaceId: "workspace-one", userId: "user-a", scopes: ["rth:read"] };
 const memberB: VerifiedIdentity = { ...memberA, userId: "user-b" };
+const nonmember: VerifiedIdentity = { ...memberA, userId: "user-c" };
 const otherWorkspace: VerifiedIdentity = { ...memberA, workspaceId: "workspace-two" };
-const row = (eventId: string, fingerprint = "a".repeat(64)): WorkGroupInventoryRow =>
+const event = (eventId: string): WorkGroupEvidenceEvent => ({ orgId: memberA.orgId, workspaceId: memberA.workspaceId,
+  source: "codex", sessionId: `session-${eventId}`, eventId,
+  ts: "2026-01-01T00:00:00Z", taskRef: { id: "item-a" } });
+const row = (eventId: string, fingerprint = workGroupEvidenceFingerprint(event(eventId))!): WorkGroupInventoryRow =>
   ({ source: "codex", sessionId: `session-${eventId}`, eventId, fingerprint });
 const snapshot = (identity: VerifiedIdentity, rows: WorkGroupInventoryRow[]): WorkGroupInventorySnapshot =>
   ({ orgId: identity.orgId, workspaceId: identity.workspaceId, userId: identity.userId,
     scope: "workspace-uploaded-events/1", stateRevision: "source-generation-1", complete: true, rows });
 
 describe("work-group grant adapter", () => {
-  test("two live members receive the same workspace-uploaded keys; another workspace is refused", async () => {
+  test("two members receive the same keys; a nonmember and another workspace are refused", async () => {
     const rows = [row("one"), row("two")];
     const inventory: WorkGroupEvidenceInventory = {
-      snapshot: async identity => identity.workspaceId === memberA.workspaceId ? snapshot(identity, rows) : null,
+      snapshot: async identity => identity.workspaceId === memberA.workspaceId &&
+        [memberA.userId, memberB.userId].includes(identity.userId) ? snapshot(identity, rows) : null,
       events: async () => [],
     };
     const authority = createWorkGroupAuthority(inventory);
@@ -26,6 +33,7 @@ describe("work-group grant adapter", () => {
     expect(a?.revision).toBe(b?.revision);
     expect(a?.userId).toBe("user-a");
     expect(b?.userId).toBe("user-b");
+    expect(await authority.grants(nonmember, 1000)).toBeNull();
     expect(await authority.grants(otherWorkspace, 1000)).toBeNull();
   });
 
@@ -83,11 +91,12 @@ describe("work-group grant adapter", () => {
   test("event read accepts only requested tenant-bound keys", async () => {
     const granted = row("one");
     const asOf = Date.parse("2026-12-05T00:00:00Z");
-    let answer = [{ orgId: memberA.orgId, workspaceId: memberA.workspaceId, source: granted.source,
-      sessionId: granted.sessionId, eventId: granted.eventId, ts: "2026-01-01T00:00:00Z", taskRef: { id: "item-a" } }];
+    let answer = [event("one")];
     const authority = createWorkGroupAuthority({ snapshot: async identity => snapshot(identity, [granted]), events: async () => answer });
-    const keys = [{ source: granted.source, sessionId: granted.sessionId, eventId: granted.eventId }];
+    const keys = (await authority.grants(memberA, asOf))!.eventKeys;
     expect(await authority.events(memberA, keys, asOf)).toEqual(answer);
+    await expect(authority.events(memberA, [{ source: granted.source, sessionId: granted.sessionId, eventId: granted.eventId }], asOf))
+      .rejects.toBeInstanceOf(WorkGroupInventoryUnavailable);
     answer = [{ ...answer[0]!, workspaceId: "workspace-two" }];
     await expect(authority.events(memberA, keys, asOf)).rejects.toBeInstanceOf(WorkGroupInventoryUnavailable);
     answer = [{ ...answer[0]!, workspaceId: memberA.workspaceId, eventId: "not-granted" }];
@@ -96,5 +105,28 @@ describe("work-group grant adapter", () => {
     await expect(authority.events(memberA, keys, asOf)).rejects.toBeInstanceOf(WorkGroupInventoryUnavailable);
     answer = [null as unknown as typeof answer[number]];
     await expect(authority.events(memberA, keys, asOf)).rejects.toBeInstanceOf(WorkGroupInventoryUnavailable);
+  });
+
+  test("wrong evidence version fails between two identical grants", async () => {
+    const granted = row("one");
+    const asOf = Date.parse("2026-12-05T00:00:00Z");
+    const authority = createWorkGroupAuthority({
+      snapshot: async identity => snapshot(identity, [granted]),
+      events: async () => [{ ...event("one"), taskTitle: "Changed after inventory" }],
+    });
+    const before = await authority.grants(memberA, asOf);
+    await expect(authority.events(memberA, before!.eventKeys, asOf)).rejects.toBeInstanceOf(WorkGroupInventoryUnavailable);
+    const after = await authority.grants(memberA, asOf);
+    expect(after).toEqual(before);
+  });
+
+  test("inventory event failure uses the Reader's shared 501 boundary", async () => {
+    const authority = createWorkGroupAuthority({
+      snapshot: async identity => snapshot(identity, [row("one")]),
+      events: async () => { throw Error("source unavailable"); },
+    });
+    const asOf = Date.parse("2026-12-05T00:00:00Z");
+    const keys = (await authority.grants(memberA, asOf))!.eventKeys;
+    await expect(authority.events(memberA, keys, asOf)).rejects.toBeInstanceOf(WorkGroupScopeUnavailable);
   });
 });
