@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -147,6 +147,32 @@ describe("flag off renders the stack byte-identical", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }
+  // The harness itself (D5 port onto main's 651f90472): a complete JSON file is the only accepted result; a failing
+  // child or partial output refuses; the temporary directory is removed on success and on every failure.
+  describe("render matrix harness", () => {
+    const renderDirs = () => new Set(readdirSync(tmpdir()).filter((n) => n.startsWith("upload-inbox-render-")));
+    const leftBehind = (before: Set<string>) => [...renderDirs()].filter((n) => !before.has(n));
+    const W = "import { writeFileSync } from 'node:fs';";
+    it("a complete JSON file is read whole, and its directory is removed", () => {
+      const before = renderDirs();
+      const big = "x".repeat(256 * 1024); // larger than one pipe buffer: the file path, not stdout, carries it
+      expect(readRenderMatrix(`${W} writeFileSync(process.env.RENDER_OUTPUT, JSON.stringify({ a: 1, big: 'x'.repeat(${big.length}) }));`)).toEqual({ a: 1, big });
+      expect(leftBehind(before)).toEqual([]);
+    });
+    it("a failing child refuses (even after writing complete output), and its directory is removed", () => {
+      const before = renderDirs();
+      expect(() => readRenderMatrix(`${W} writeFileSync(process.env.RENDER_OUTPUT, '{"a":1}'); process.exit(3);`)).toThrow(/exited with 3/);
+      expect(() => readRenderMatrix(`${W} console.error('render broke'); process.exit(1);`)).toThrow(/render broke/);
+      expect(leftBehind(before)).toEqual([]);
+    });
+    it("partial or missing output refuses (never a silently short matrix), and its directory is removed", () => {
+      const before = renderDirs();
+      expect(() => readRenderMatrix(`${W} writeFileSync(process.env.RENDER_OUTPUT, '{"a":{"b":');`)).toThrow(SyntaxError);
+      expect(() => readRenderMatrix(`${W} writeFileSync(process.env.RENDER_OUTPUT, '');`)).toThrow(SyntaxError);
+      expect(() => readRenderMatrix(`console.log('{"a":1}');`)).toThrow(/ENOENT/); // stdout is never read
+      expect(leftBehind(before)).toEqual([]);
+    });
+  });
   const script = `import { writeFileSync } from 'node:fs'; import { mock } from 'bun:test'; import * as E from 'effect/Effect';
     const acct='${accountId}', region='${region}'; const seen=[];
     const out=(name,p)=>({userName:p.userName,userArn:'arn:aws:iam::'+acct+':user/96bulls/'+p.userName,roleName:p.roleName,roleArn:'arn:aws:iam::'+acct+':role'+(p.path??'/')+(p.roleName??(p.functionName?name+'-role':name)),keyArn:'arn:aws:kms:'+region+':'+acct+':key/synthetic-'+name,keyId:'synthetic-'+name,bucketName:p.bucketName,trailName:p.trailName,functionName:p.functionName??name,functionArn:'arn:aws:lambda:'+region+':'+acct+':function:'+(p.functionName??name),queueArn:'arn:aws:sqs:'+region+':'+acct+':'+(p.queueName??name),ruleArn:'arn:aws:events:'+region+':'+acct+':rule/'+name,secretArn:'arn:aws:secretsmanager:'+region+':'+acct+':secret:'+name,uuid:'uuid-'+name,functionUrl:'https://synthetic.invalid/'});
