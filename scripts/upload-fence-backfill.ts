@@ -48,7 +48,7 @@
  * read-only snapshot; with --slots-by-org on a scoped run with a slot pass, the owned-slot values are summed from each
  * org's slot cursor, in that cursor's snapshot; BackfillFingerprint), which the backlog-ops drain compares between a full run and a refresh.
  */
-import { readFileSync } from "node:fs";
+import { readSync } from "node:fs";
 import pg from "pg";
 import type { createS3Store } from "../src/shared/vendor.ts";
 import { assertLedgerHomeGuardValid } from "../src/session-ingest/ledger-store.ts";
@@ -166,6 +166,47 @@ export const redactedReason = (e: unknown): string => {
   return typeof m === "string" && /^[a-z0-9_]{1,64}$/.test(m) ? m : "internal_error";
 };
 
+/** The stdin's first line (the JSON payload, without its newline) may be at most this many raw UTF-8 BYTES. */
+export const STDIN_LINE_MAX_BYTES = 64 * 1024;
+/**
+ * The first line of stdin, bounded in raw UTF-8 bytes WHILE it is read: `read` fills the buffer it is given and returns
+ * the byte count (0 at end of input). Reading stops at the first newline (0x0A, which never occurs inside a multi-byte
+ * UTF-8 sequence, so a byte split is exact); without one, the line is everything up to end of input. Refuses
+ * `stdin_too_large` as soon as the line passes `maxBytes` (so an oversized or unterminated line is refused without
+ * waiting for end of input) and `stdin_invalid` when the line is not valid UTF-8. Never echoes any input.
+ */
+export function readFirstLineBounded(read: (buf: Uint8Array) => number, maxBytes: number = STDIN_LINE_MAX_BYTES): string {
+  const chunk = new Uint8Array(16 * 1024);
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const n = read(chunk);
+    if (n === 0) break;
+    const nl = chunk.subarray(0, n).indexOf(0x0a);
+    const take = nl < 0 ? n : nl;
+    if (total + take > maxBytes) throw new Error("stdin_too_large");
+    parts.push(chunk.slice(0, take));
+    total += take;
+    if (nl >= 0) break;
+  }
+  const bytes = new Uint8Array(total);
+  let at = 0;
+  for (const part of parts) { bytes.set(part, at); at += part.length; }
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { throw new Error("stdin_invalid"); }
+}
+/** fd 0 for readFirstLineBounded: blocking reads, a non-blocking stdin's EAGAIN waited out, EOF as 0. */
+function stdinRead(buf: Uint8Array): number {
+  for (;;) {
+    try { return readSync(0, buf, 0, buf.length, null); }
+    catch (error) {
+      const code = (error as { code?: unknown }).code;
+      if (code === "EAGAIN") { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5); continue; }
+      if (code === "EOF") return 0;
+      throw error;
+    }
+  }
+}
+
 /** The backfill's key root (every key it reads or writes is under it). */
 export const BACKFILL_KEY_ROOT = "96bulls";
 
@@ -255,8 +296,8 @@ if (import.meta.main) {
     // A bad INGEST_LEDGER_BUCKET / _REGION / _ENDPOINT refuses here too (ledger_bucket_invalid). Parsed once: the
     // stores below are built from this result.
     const ledgerBucket = toolLedgerBucket(process.env, args);
-    const line = readFileSync(0, "utf8").split("\n")[0] ?? "";
-    if (line.length > 64 * 1024) throw new Error("stdin_too_large");
+    // The first line only, bounded in raw bytes while it is read: before any parse or database connection.
+    const line = readFirstLineBounded(stdinRead);
     let parsed: unknown;
     try { parsed = JSON.parse(line); } catch { throw new Error("stdin_invalid"); }
     let dbUrl = (parsed as { dbUrl?: unknown } | null)?.dbUrl;
