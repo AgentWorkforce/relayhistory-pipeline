@@ -93,9 +93,14 @@ describe("LOCKER_PROVIDER fs and azure (self-host, only when named)", () => {
     expect(() => buildLockerStore(azureEnv({ LOCKER_ENDPOINT: "ftp://127.0.0.1" }))).toThrow("azure LOCKER_ENDPOINT must be an https URL");
     let message = "";
     try { buildLockerStore(azureEnv({ LOCKER_AZURE_ACCOUNT_KEY: "not base64 secret!" })); } catch (e) { message = (e as Error).message; }
-    expect(message).toContain("requires LOCKER_AZURE_ACCOUNT_KEY");
+    expect(message).toContain("LOCKER_AZURE_ACCOUNT_KEY must be base64");
     expect(message).not.toContain("secret!");
-    expect(() => buildLockerStore(azureEnv({ LOCKER_AZURE_ACCOUNT_KEY: undefined }))).toThrow("requires LOCKER_AZURE_ACCOUNT_KEY");
+    // Credential-agnostic: with no key the default chain uses an Entra identity (managed identity as last resort).
+    expect(buildLockerStore(azureEnv({ LOCKER_AZURE_ACCOUNT_KEY: undefined })).provider).toBe("azure");
+    // Pinned modes: shared-key needs its key; an Entra mode refuses one (no silent Shared Key fallback).
+    expect(() => buildLockerStore(azureEnv({ LOCKER_AZURE_AUTH: "shared-key", LOCKER_AZURE_ACCOUNT_KEY: undefined }))).toThrow("LOCKER_AZURE_AUTH=shared-key requires LOCKER_AZURE_ACCOUNT_KEY");
+    for (const mode of ["workload-identity", "managed-identity"])
+      expect(() => buildLockerStore(azureEnv({ LOCKER_AZURE_AUTH: mode }))).toThrow(`LOCKER_AZURE_AUTH=${mode} takes no LOCKER_AZURE_ACCOUNT_KEY`);
   });
 
   const azureMessage = (over: Record<string, string | undefined>) => {
@@ -111,7 +116,7 @@ describe("LOCKER_PROVIDER fs and azure (self-host, only when named)", () => {
   });
 
   test("azure: the account key must be padded base64 (length a multiple of 4), never echoed", () => {
-    const refused = "96bulls: LOCKER_PROVIDER=azure requires LOCKER_AZURE_ACCOUNT_KEY (base64)";
+    const refused = "96bulls: LOCKER_AZURE_ACCOUNT_KEY must be base64";
     for (const key of ["abc", "abcde", "abcd=", "ab=c", "abc==", "a===", "secretkey!!!", "====", ACCOUNT_KEY.slice(0, -1)]) {
       const message = azureMessage({ LOCKER_AZURE_ACCOUNT_KEY: key });
       expect([key, message]).toEqual([key, refused]);

@@ -32,6 +32,7 @@ import type {
   ObjectVersion,
 } from "./types.js";
 import { xmlElements, xmlText } from "./xml.js";
+import { getUserDelegationKey, signUserDelegationSas, type UserDelegationKey } from "./azure-delegation.js";
 
 export const AZURE_API_VERSION = "2021-12-02";
 
@@ -71,6 +72,7 @@ class AzureTransport implements Transport {
   readonly #fetch: typeof fetch;
   readonly #sas?: () => Promise<{ sas: string }>;
   readonly #bearer?: () => Promise<{ accessToken: string }>;
+  #delegation?: { key: UserDelegationKey; expiresAt: number };
 
   constructor(config: AzureBlobConfig) {
     this.#config = config;
@@ -104,30 +106,10 @@ class AzureTransport implements Transport {
   ) {
     headers.set("x-ms-version", AZURE_API_VERSION);
     headers.set("x-ms-date", new Date().toUTCString());
-    const auth = this.#config.auth;
-    if (auth.kind === "sharedKey") {
-      headers.set(
-        "authorization",
-        await azureSharedKeyAuthorization(
-          this.#config.account,
-          auth.accountKey,
-          method,
-          url,
-          headers,
-          body?.length ?? 0,
-        ),
-      );
-    } else if (this.#sas) {
-      const sas = new URLSearchParams(
-        (await this.#sas()).sas.replace(/^\?/, ""),
-      );
-      sas.forEach((v, k) => url.searchParams.set(k, v));
-    } else if (this.#bearer) {
-      headers.set(
-        "authorization",
-        `Bearer ${(await this.#bearer()).accessToken}`,
-      );
-    }
+    await azureAuthorizeRequest(this.#config.account, this.#config.auth, method, url, headers, body?.length ?? 0, {
+      ...(this.#sas ? { sas: this.#sas } : {}),
+      ...(this.#bearer ? { bearer: this.#bearer } : {}),
+    });
     return send(
       BACKEND,
       key,
@@ -258,14 +240,48 @@ class AzureTransport implements Transport {
     return next ? { items, nextCursor: next } : { items };
   }
 
-  /** Service SAS (read-only, blob scope) signed with the account key. */
+  /**
+   * A read-only, blob-scoped presigned GET. With an Entra bearer token: a USER DELEGATION SAS (works with Shared Key
+   * disabled; the identity needs generateUserDelegationKey, in Storage Blob Data Contributor). With an account key:
+   * a service SAS (the key is that deployment's only credential). A vended SAS cannot mint another SAS.
+   */
   async presignGet(key: ObjectKey, ttlSeconds: number): Promise<URL> {
     const auth = this.#config.auth;
+    if (this.#bearer) {
+      const now = Date.now();
+      const expiry = new Date(now + ttlSeconds * 1000);
+      // One delegation key covers many presigns: reuse it while it outlives this SAS by at least 5 minutes.
+      if (!this.#delegation || this.#delegation.expiresAt - 5 * 60_000 < expiry.getTime()) {
+        const keyExpiry = new Date(Math.max(now + 60 * 60_000, expiry.getTime() + 10 * 60_000));
+        const delegation = await getUserDelegationKey({
+          endpoint: this.#base,
+          accessToken: (await this.#bearer()).accessToken,
+          start: new Date(now - 60_000),
+          expiry: keyExpiry,
+          version: AZURE_API_VERSION,
+          fetch: this.#fetch,
+        });
+        this.#delegation = { key: delegation, expiresAt: Date.parse(delegation.signedExpiry) };
+      }
+      const sas = await signUserDelegationSas({
+        account: this.#config.account,
+        container: this.#config.container,
+        blob: key,
+        permissions: "r",
+        start: new Date(now - 60_000),
+        expiry,
+        key: this.#delegation.key,
+        version: AZURE_API_VERSION,
+      });
+      const url = this.#blobUrl(key);
+      new URLSearchParams(sas).forEach((v, k) => url.searchParams.set(k, v));
+      return url;
+    }
     if (auth.kind !== "sharedKey") {
       throw new ObjectStoreError(
         "unsupported",
         BACKEND,
-        "presignGet needs an account key (a vended SAS or bearer token cannot mint a SAS here)",
+        "presignGet needs an Entra identity or an account key (a vended SAS cannot mint another SAS)",
       );
     }
     const expiry = new Date(Date.now() + ttlSeconds * 1000)
@@ -359,6 +375,32 @@ export async function azureSharedKeyAuthorization(
     resource,
   ].join("\n");
   return `SharedKey ${account}:${toBase64(await hmacSha256(fromBase64(accountKey), stringToSign))}`;
+}
+
+/**
+ * Authorize one Blob request with any credential: Shared Key (signed header), a SAS (query parameters) or an Entra
+ * bearer token (Authorization: Bearer). `headers` must already carry x-ms-date and x-ms-version. Shared with the
+ * strict eraser and the versioning probe so every caller supports every credential the same way. `cached` lets the
+ * store pass its cached providers; otherwise the auth's own provider is called.
+ */
+export async function azureAuthorizeRequest(
+  account: string,
+  auth: AzureAuth,
+  method: string,
+  url: URL,
+  headers: Headers,
+  contentLength: number,
+  cached: { sas?: () => Promise<{ sas: string }>; bearer?: () => Promise<{ accessToken: string }> } = {},
+): Promise<void> {
+  if (auth.kind === "sharedKey") {
+    headers.set("authorization", await azureSharedKeyAuthorization(account, auth.accountKey, method, url, headers, contentLength));
+  } else if (auth.kind === "sas") {
+    const token = cached.sas ? await cached.sas() : typeof auth.token === "function" ? await auth.token() : auth.token;
+    new URLSearchParams(token.sas.replace(/^\?/, "")).forEach((v, k) => url.searchParams.set(k, v));
+  } else {
+    const token = cached.bearer ? await cached.bearer() : typeof auth.token === "function" ? await auth.token() : auth.token;
+    headers.set("authorization", `Bearer ${token.accessToken}`);
+  }
 }
 
 export function createAzureBlobStore(config: AzureBlobConfig): BaseStore {

@@ -16,7 +16,7 @@
  * plain coded error `blob_versioning_unavailable` (transient). Errors carry codes only, never the account, the
  * container, a key or a body.
  */
-import { azureSharedKeyAuthorization, AZURE_API_VERSION } from "../../packages/object-store/src/azure.ts";
+import { azureAuthorizeRequest, AZURE_API_VERSION, type AzureAuth } from "../../packages/object-store/src/azure.ts";
 import { encodeKeyPath, rfc3986 } from "../../packages/object-store/src/crypto.ts";
 import { createAzureBlobEraser, type AzureBlobEraserConfig } from "../migration/azure-blob-erasure/eraser.ts";
 import type { EraseCheckpoint, ListedVersion, PagedEraser } from "../migration/neon-s3-erasure/eraser.ts";
@@ -29,7 +29,9 @@ export interface BlobVersioningCheck {
   account: string;
   container: string;
   endpoint?: string;
-  accountKey: () => string;
+  /** Any Azure credential (Entra bearer, SAS or shared key); `accountKey` (legacy) is used when `auth` is unset. */
+  auth?: AzureAuth;
+  accountKey?: () => string;
   /** The reserved probe prefix (runnerProbePrefix), ending in "/". */
   prefix: string;
   fetch?: typeof fetch;
@@ -107,7 +109,7 @@ export async function probeBlobVersioning(cfg: BlobVersioningCheck): Promise<Blo
   const doFetch = cfg.fetch ?? ((...a: Parameters<typeof fetch>) => fetch(...a));
   const eraserConfig: AzureBlobEraserConfig = {
     account: cfg.account, container: cfg.container, ...(cfg.endpoint ? { endpoint: cfg.endpoint } : {}),
-    accountKey: cfg.accountKey, fetch: doFetch, ...(cfg.timeoutMs ? { timeoutMs: cfg.timeoutMs } : {}),
+    ...(cfg.auth ? { auth: cfg.auth } : {}), ...(cfg.accountKey ? { accountKey: cfg.accountKey } : {}), fetch: doFetch, ...(cfg.timeoutMs ? { timeoutMs: cfg.timeoutMs } : {}),
   };
   const eraser = (cfg.eraserFactory ?? createAzureBlobEraser)(eraserConfig);
   const base = (cfg.endpoint ?? `https://${cfg.account}.blob.core.windows.net`).replace(/\/+$/, "");
@@ -116,7 +118,7 @@ export async function probeBlobVersioning(cfg: BlobVersioningCheck): Promise<Blo
     const headers = new Headers(extra);
     headers.set("x-ms-version", AZURE_API_VERSION);
     headers.set("x-ms-date", new Date().toUTCString());
-    headers.set("authorization", await azureSharedKeyAuthorization(cfg.account, cfg.accountKey(), method, url, headers, body?.length ?? 0));
+    await azureAuthorizeRequest(cfg.account, cfg.auth ?? { kind: "sharedKey", accountKey: cfg.accountKey!() }, method, url, headers, body?.length ?? 0);
     let res: Response;
     try {
       res = await doFetch(url, { method, headers, redirect: "manual", signal: AbortSignal.timeout(cfg.timeoutMs ?? 10_000),
