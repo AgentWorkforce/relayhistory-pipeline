@@ -1995,6 +1995,7 @@ async function hostedCompletionStateMiss(
     "the hosted completion proof crossed its stream deadline",
     true,
   );
+  let owed = false;
   for (const sessionId of new Set([scope.sessionId, canonicalId])) {
     const remaining = state.deadline
       ? state.deadline.at - (state.deadline.now ?? Date.now)()
@@ -2025,9 +2026,11 @@ async function hostedCompletionStateMiss(
     if (row === undefined) continue;
     const latest = validStateRow(row);
     if (latest.kind !== "row") return "completion_state_unreadable";
-    if (latest.needsFull === 1) return "completion_owed";
+    // Read and deadline-check every key before deciding. Besides keeping the physical/canonical observation
+    // symmetric, this prevents an owed physical row from hiding a final canonical read that crosses the deadline.
+    if (latest.needsFull === 1) owed = true;
   }
-  return undefined;
+  return owed ? "completion_owed" : undefined;
 }
 
 /**

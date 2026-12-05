@@ -56,6 +56,9 @@ async function recoveryRig(skipCurrent: boolean) {
     .sort((a, b) => stateMs(a.synced_at) - stateMs(b.synced_at))
     .at(-1);
   const latestNeeds = () => [SCOPE.sessionId, c.x.canonicalId].map((key) => Number(latestRow(key)?.needs_full));
+  const latestNeedsByKey = () => Object.fromEntries(
+    [SCOPE.sessionId, c.x.canonicalId].map((key) => [key, Number(latestRow(key)?.needs_full)]),
+  );
   const markOwed = (keys: readonly string[]) => {
     for (const key of keys) {
       const prior = latestRow(key);
@@ -63,7 +66,7 @@ async function recoveryRig(skipCurrent: boolean) {
       c.r.fake.state.push({ ...prior, needs_full: 1, scanned_rows: 987_654_321, synced_at: "2026-11-15 00:00:01.000" });
     }
   };
-  return { ...c, clock, body, message, send, latestRow, latestNeeds, markOwed };
+  return { ...c, clock, body, message, send, latestRow, latestNeeds, latestNeedsByKey, markOwed };
 }
 
 async function seedCurrent(c: Awaited<ReturnType<typeof recoveryRig>>) {
@@ -142,7 +145,7 @@ describe("skip-current completion-owed guard", () => {
   test("an in-budget final owed-marker read reconciles and clears both keys", async () => {
     const c = await recoveryRig(true);
     await seedCurrent(c);
-    c.markOwed([c.x.canonicalId]);
+    c.markOwed([SCOPE.sessionId, c.x.canonicalId]);
     const timeouts: number[] = [];
     const select = c.r.fake.ch.select.bind(c.r.fake.ch);
     c.r.fake.ch.select = (async (query: string, options?: { timeoutMs?: number }) => {
@@ -167,8 +170,10 @@ describe("skip-current completion-owed guard", () => {
   test("a final owed-marker response after expiry fails the original ID and preserves owed state", async () => {
     const c = await recoveryRig(true);
     await seedCurrent(c);
-    c.markOwed([c.x.canonicalId]);
+    c.markOwed([SCOPE.sessionId, c.x.canonicalId]);
     const reads = c.r.reads.count;
+    const requeues: Array<{ key: string; oldest?: string }> = [];
+    c.rt.deps.requeue = async (key, oldest) => { requeues.push({ key, ...(oldest ? { oldest } : {}) }); };
     const timeouts: number[] = [];
     const select = c.r.fake.ch.select.bind(c.r.fake.ch);
     c.r.fake.ch.select = (async (query: string, options?: { timeoutMs?: number }) => {
@@ -183,14 +188,33 @@ describe("skip-current completion-owed guard", () => {
     const expired = await c.send({ ...c.message, receiptHandle: "rh-a2" }, MARGIN + FINAL_PROOF_BUDGET);
 
     expect(timeouts).toEqual([5_000, 5_000]);
-    expect(expired.result).toEqual({ batchItemFailures: [{ itemIdentifier: c.message.messageId }] });
+    expect(expired.result).toEqual({ batchItemFailures: [{ itemIdentifier: "t211-owed-recovery-r1" }] });
     expect(expired.lines.some((line) => line.message === "search index skipped")).toBe(false);
     expect(expired.lines.find((line) => line.message === "search index failed")).toMatchObject({
       error_code: "search_completion_proof_deadline",
       retryable: true,
     });
     expect(c.r.reads.count).toBe(reads);
-    expect(c.latestNeeds()).toEqual([0, 1]);
+    expect(c.latestNeedsByKey()).toEqual({ stream_parity: 1, "stream:parity": 1 });
+    expect(requeues).toEqual([]);
+  }, 120_000);
+
+  test("an ordinary low-budget stream deferral explicitly requeues and ACKs the original batch", async () => {
+    const c = await recoveryRig(true);
+    await seedCurrent(c);
+    c.markOwed([SCOPE.sessionId, c.x.canonicalId]);
+    const requeues: Array<{ key: string; oldest?: string }> = [];
+    c.rt.deps.requeue = async (key, oldest) => { requeues.push({ key, ...(oldest ? { oldest } : {}) }); };
+
+    const deferred = await c.send({ ...c.message, receiptHandle: "rh-a2" }, MARGIN + 60_000);
+
+    expect(deferred.result).toEqual({ batchItemFailures: [] });
+    expect(requeues).toHaveLength(1);
+    expect(c.x.keys).toContain(requeues[0]!.key);
+    expect(deferred.lines.find((line) => line.message === "search index stream deferred, requeued")).toMatchObject({
+      reason: "stream_deferred",
+    });
+    expect(c.latestNeedsByKey()).toEqual({ stream_parity: 1, "stream:parity": 1 });
   }, 120_000);
 
   test("flag off preserves the full no-op reconcile and omits skip telemetry", async () => {
