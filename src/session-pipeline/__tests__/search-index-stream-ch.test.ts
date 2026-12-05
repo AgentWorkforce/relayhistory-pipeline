@@ -282,6 +282,47 @@ test("deadline between chunks of the read passes: partial with stream_deadline, 
   expect(b.state.every((r) => r.needs_full === 1)).toBe(true);
 }, 60_000);
 
+test("repeated bounded hosted passes on one unchanged revision converge without publishing a partial projection", async () => {
+  const x = await scope(generate(31));
+  const b = backend(x, { limits: { ...TINY, insertBatch: 5_000 }, stream: UNLIMITED });
+  const attempts: Array<{
+    complete: boolean;
+    passes: number;
+    chunks: number;
+    events: number;
+    bytes: number;
+    inserted: number;
+    deleted: number;
+    needsFull: number | undefined;
+  }> = [];
+  for (let attempt = 0; attempt < 3; attempt++) {
+    // This fixture has 31 chunks. One invocation can finish three sequential
+    // source passes but not all four. A fresh deadline is the Lambda retry;
+    // the scope and its pointer revision are deliberately unchanged.
+    let checks = 0;
+    const out = await indexSearchScope(SCOPE, {
+      ...b.deps,
+      streamDeadline: { at: 1, now: () => checks++ >= 100 ? 1 : 0 },
+    });
+    attempts.push({
+      complete: out.complete,
+      passes: out.stream?.passes ?? 0,
+      chunks: out.stream?.chunks ?? 0,
+      events: out.stream?.events ?? 0,
+      bytes: out.stream?.bytes ?? 0,
+      inserted: out.inserted,
+      deleted: out.deleted,
+      needsFull: b.state.at(-1)?.needs_full,
+    });
+    if (!out.complete) {
+      expect(out.reasons).toEqual(["scope_too_large", STREAM_DEADLINE]);
+      expect(b.dump()).toEqual([]); // no partial search result is externally visible
+    }
+  }
+  expect(attempts.at(-1)?.complete).toBe(true);
+  expect(b.dump().length).toBeGreaterThan(0);
+}, 60_000);
+
 /** A scope indexed once, then one row lost (pass 4 has work) and one stale row added (a delete is due). */
 async function damaged(seed: number, insertBatch: number, deadline: StreamDeadline) {
   const x = await scope(generate(seed));
