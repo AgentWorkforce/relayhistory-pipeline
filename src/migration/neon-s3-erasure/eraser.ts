@@ -295,7 +295,11 @@ export interface S3EraserConfig {
   region: string;
   /** Path-style override (MinIO). */
   endpoint?: string;
-  credentials: AwsCredentials;
+  /**
+   * The signing key, or a provider of short-lived keys (a role session, refreshed by the provider). A provider is
+   * called once per request, inside the request's not-sent preparation block, and its key gets the same expiry refusal.
+   */
+  credentials: AwsCredentials | (() => Promise<AwsCredentials>);
   fetch?: typeof fetch;
   /** Per-request deadline (ms, default S3_REQUEST_DEADLINE_MS): every signed request is aborted at it. */
   requestDeadlineMs?: number;
@@ -423,8 +427,9 @@ function s3Core(cfg: S3EraserConfig, label: string) {
     try {
       u = typeof target === "function" ? target() : target;
       const headers = new Headers();
-      refuseIfExpired(cfg.credentials, label, Date.now()); // a short-lived key is never used to sign past expiry
-      await sign({ method, url: u, headers, payloadSha256: await sha256Hex(new Uint8Array()), region: cfg.region, credentials: cfg.credentials });
+      const credentials = typeof cfg.credentials === "function" ? await cfg.credentials() : cfg.credentials;
+      refuseIfExpired(credentials, label, Date.now()); // a short-lived key is never used to sign past expiry
+      await sign({ method, url: u, headers, payloadSha256: await sha256Hex(new Uint8Array()), region: cfg.region, credentials });
       // Arm the abort timer at the full per-request deadline and complete the RequestInit BEFORE the final gate, so the
       // time any of this takes (signing, hashing, building the signal) is seen by the gate. The timer started before
       // the gate's clock sample, so it fires no later than that sample + deadlineMs.

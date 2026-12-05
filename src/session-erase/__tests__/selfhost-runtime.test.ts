@@ -44,3 +44,32 @@ test("decision records erase is wired only when SUMMARY_DECISION_RECORDS_ENABLED
  expect(off.some(fn => fn.includes("decision_evidence"))).toBe(false);
  expect(on).toEqual([...off, "sessions.relayfacts_evidence_erase_session_v1(text,text,text,text,uuid)"]);
 });
+
+test("eraser role auth: validated at startup, one role for S3 and OpenSearch, probed without blocking startup", async () => {
+ const base = { LOCKER_BUCKET: "bucket", LOCKER_REGION: "eu-west-1", SESSION_ERASE_S3_BUCKET: "bucket", SESSION_ERASE_S3_REGION: "eu-west-1",
+  SEARCH_INDEX_BACKEND: "opensearch", SEARCH_INDEX_OPENSEARCH_URL: "https://search.example.test", SEARCH_INDEX_OPENSEARCH_AWS_REGION: "eu-west-1",
+  SESSION_ERASE_S3_AUTH: "role", SESSION_ERASE_OPENSEARCH_AUTH: "sigv4", SESSION_ERASE_AWS_ROLE_ARN: "arn:aws:iam::123456789012:role/session-eraser",
+  AWS_CONTAINER_CREDENTIALS_FULL_URI: "http://127.0.0.1:9/v1/credentials" };
+ const build = (env: NodeJS.ProcessEnv, log?: (f: Record<string, unknown>) => void) => buildSelfhostEraseRuntime({ env, keyRoot: "96bulls",
+  api: { enabled: false, reason: "flag_off" }, enforced: true, bytesEnabled: true, run: async () => ({ rows: [{ ready: true }] }), pool: {} as never, metadata: { max: 4 }, log });
+ const lines: Record<string, unknown>[] = [];
+ const runtime = await build(base, (f) => lines.push(f));
+ expect(runtime).toBeDefined();
+ await runtime!.close();
+ for (let i = 0; i < 100 && !lines.some(l => l.event === "session_erase_aws_role"); i++) await Bun.sleep(10);
+ // The probe reached the (absent) Pod Identity endpoint and reported a code, never a value; startup was not blocked.
+ expect(lines.find(l => l.event === "session_erase_aws_role")).toEqual({ event: "session_erase_aws_role", outcome: "failed", code: "session_erase_aws_ambient_unavailable" });
+ const refusal = async (env: NodeJS.ProcessEnv) => build(env).then(() => "started", (e) => (e as { code?: string }).code ?? String((e as Error).message));
+ expect(await refusal({ ...base, SESSION_ERASE_AWS_ROLE_ARN: "" })).toBe("aws_role_required");
+ expect(await refusal({ ...base, SESSION_ERASE_S3_ACCESS_KEY_ID: "AKIAEXAMPLE000000000" })).toBe("s3_auth_ambiguous");
+ expect(await refusal({ ...base, SESSION_ERASE_OPENSEARCH_PASSWORD: "x" })).toBe("opensearch_auth_ambiguous");
+ expect(await refusal({ ...base, AWS_CONTAINER_CREDENTIALS_FULL_URI: "" })).toBe("aws_ambient_missing");
+ expect(await refusal({ ...base, SEARCH_INDEX_OPENSEARCH_AWS_REGION: "" })).toMatch(/SEARCH_INDEX_OPENSEARCH_AWS_REGION/);
+ expect(await refusal({ ...base, SEARCH_INDEX_BACKEND: "postgres" })).toMatch(/requires the opensearch search backend/);
+ // Static S3 key + basic OpenSearch user (today's settings) with a stray role ARN: refused, never ignored.
+ expect(await refusal({ ...base, SESSION_ERASE_S3_AUTH: "", SESSION_ERASE_OPENSEARCH_AUTH: "", SESSION_ERASE_S3_ACCESS_KEY_ID: "AKIAEXAMPLE000000000",
+  SESSION_ERASE_S3_SECRET_ACCESS_KEY: "static-secret-000000000", SESSION_ERASE_OPENSEARCH_USERNAME: "u", SESSION_ERASE_OPENSEARCH_PASSWORD: "p" })).toBe("aws_role_unused");
+ // OpenSearch sigv4 alone (static S3 key) still uses the role, and the S3 key stays the static one.
+ expect(await refusal({ ...base, SESSION_ERASE_S3_AUTH: "static", SESSION_ERASE_S3_ACCESS_KEY_ID: "AKIAEXAMPLE000000000",
+  SESSION_ERASE_S3_SECRET_ACCESS_KEY: "static-secret-000000000" })).toBe("started");
+});

@@ -78,6 +78,17 @@ const ports = (fake: FakeAzureBlob, built?: { s3: number }) => ({
 const sessionKeys = (fake: FakeAzureBlob) => fake.records.filter((r) => !NEIGHBOURS.includes(r.key)).map((r) => r.key);
 const refusal = async (p: Promise<unknown>) => p.then(() => "no_refusal", (e) => (e instanceof SessionEraseRefused ? e.code : `error:${errorCodeOf(e)}`));
 
+test("the AWS eraser role is refused on azure before any request (S3 role auth, OpenSearch sigv4 or a role ARN)", async () => {
+  // S3 role auth and the role ARN are S3 settings (azure_s3_settings_conflict); OpenSearch sigv4 needs the role.
+  for (const [extra, code] of [[{ SESSION_ERASE_S3_AUTH: "role" }, "azure_s3_settings_conflict"], [{ SESSION_ERASE_OPENSEARCH_AUTH: "sigv4" }, "aws_role_azure_unsupported"],
+    [{ SESSION_ERASE_AWS_ROLE_ARN: "arn:aws:iam::123456789012:role/session-eraser" }, "azure_s3_settings_conflict"]] as const) {
+    const fake = seed();
+    const built = { s3: 0 }, before = fake.requests.length;
+    expect(await refusal(runSessionEraseBytes(env(extra), () => JSON.stringify(request()), ports(fake, built)))).toBe(code);
+    expect([fake.requests.length - before, built.s3]).toEqual([0, 0]);
+  }
+});
+
 describe("execute on azure", () => {
   test("preflight, then every version, snapshot, pointer and staged copy of the session is erased and verified; neighbours survive; no S3 eraser", async () => {
     const fake = seed();

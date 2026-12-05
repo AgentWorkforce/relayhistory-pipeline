@@ -63,9 +63,59 @@ separate approval; these are configuration requirements, not instructions to exe
 | SESSION_ERASE_API_ENABLED=1 | Requires enforcement and a dedicated SESSION_ERASE_API_SECRET (32+ non-whitespace characters). Control uses its existing sessionErasureApi URL/secret settings; internal ingress stays private. |
 | SESSION_ERASE_BYTES_ENABLED=1 | Automatic versioned byte and search deletion. API can remain off while enforcing existing fences. |
 | SESSION_ERASE_S3_BUCKET / REGION / ENDPOINT / KEY_ROOT | Must exactly match LOCKER_BUCKET / REGION / ENDPOINT and INGEST_KEY_ROOT. Root defaults to 96bulls. Only S3-compatible versioned storage is supported. |
-| SESSION_ERASE_S3_ACCESS_KEY_ID / SECRET_ACCESS_KEY | Dedicated eraser credentials injected from the secret system. Existing ListBucketVersions + DeleteObjectVersion permissions; no transcript GET/PUT. Writer credentials are never a fallback. |
+| SESSION_ERASE_S3_ACCESS_KEY_ID / SECRET_ACCESS_KEY | Dedicated eraser credentials injected from the secret system. Existing ListBucketVersions + DeleteObjectVersion permissions; no transcript GET/PUT. Writer credentials are never a fallback. With SESSION_ERASE_S3_AUTH=role (below) none is set, and setting one refuses startup (`s3_auth_ambiguous`). |
+| SESSION_ERASE_S3_AUTH=role / SESSION_ERASE_AWS_ROLE_ARN | Optional (default `static`, the row above). On EKS Pod Identity, the dedicated eraser IAM role assumed through STS; its session signs every eraser S3 request (and OpenSearch with SESSION_ERASE_OPENSEARCH_AUTH=sigv4). The pod's own role (the writer) only calls STS. See "Eraser role on EKS Pod Identity". |
 | SESSION_ERASE_SEARCH_POSTGRES_URL | Dedicated bulls96_session_erase_search login on the same host, port and database as ingest metadata. Explicit atomic source bootstrap supabase/bootstrap/session_erase_search_role.sql requires a direct superuser operator and grants DELETE plus key-column SELECT only under forced tenant RLS. LOGIN/password provisioning is separate. The RDS adapter in infra creates the identity without superuser privileges; the runtime permits only the search-schema owner’s ADMIN creator edge (PG16+: no INHERIT/SET), and no outgoing memberships. Use the matching reviewed infra update, not the direct-superuser bootstrap on RDS. |
-| SEARCH_INDEX_BACKEND=opensearch | Uses existing SEARCH_INDEX_OPENSEARCH_URL and INDEX_PREFIX plus dedicated SESSION_ERASE_OPENSEARCH_USERNAME/PASSWORD. The existing synchronous adapter deletes and verifies tenant/source/session documents. Basic-auth self-host OpenSearch is supported; no writer credential fallback. |
+| SEARCH_INDEX_BACKEND=opensearch | Uses existing SEARCH_INDEX_OPENSEARCH_URL and INDEX_PREFIX plus dedicated SESSION_ERASE_OPENSEARCH_USERNAME/PASSWORD. The existing synchronous adapter deletes and verifies tenant/source/session documents. Basic-auth self-host OpenSearch is supported; no writer credential fallback. With SESSION_ERASE_OPENSEARCH_AUTH=sigv4 (default `basic`) there is no username/password (setting one refuses, `opensearch_auth_ambiguous`): requests are SigV4-signed (service `es`, SEARCH_INDEX_OPENSEARCH_AWS_REGION) with the eraser role's session, for an Amazon OpenSearch domain with IAM fine-grained access control. |
+
+### Eraser role on EKS Pod Identity
+
+An AWS install whose pods authenticate through EKS Pod Identity, and whose OpenSearch domain
+uses IAM fine-grained access control with no internal user database, has no static eraser key
+and no basic-auth user to give the eraser. It opts in with:
+
+| Setting | Value |
+| --- | --- |
+| SESSION_ERASE_S3_AUTH | `role` (unset or `static`: the static key, unchanged) |
+| SESSION_ERASE_OPENSEARCH_AUTH | `sigv4` (unset or `basic`: the basic-auth user, unchanged); OpenSearch backend only |
+| SESSION_ERASE_AWS_ROLE_ARN | the dedicated eraser role, `arn:<partition>:iam::<account>:role/[<path>/]<name>` |
+| SEARCH_INDEX_OPENSEARCH_AWS_REGION | the domain's signing region (sigv4 only) |
+
+The ingest pod's Pod Identity role is the writer. It never signs an eraser S3 or OpenSearch
+request: its credentials (only the Pod Identity / container credentials endpoint, refused
+unless it is the agent, ECS or loopback address) are used for two STS calls in
+SESSION_ERASE_S3_REGION, GetCallerIdentity and AssumeRole of SESSION_ERASE_AWS_ROLE_ARN
+(session `96bulls-session-erase`, 900 seconds, refreshed five minutes before expiry). The
+eraser refuses when the pod already runs as the eraser role (`aws_role_is_ambient`: writer and
+eraser would be one identity) and when STS returns a session of another role or account
+(`aws_role_mismatch`). A failed assume is a retryable failed receipt, never a retry with the
+writer's credentials, so "writer credentials are never a fallback" still holds. A role ARN that
+neither store uses, role auth without one, or sigv4 on a non-OpenSearch backend refuses
+startup. Each refresh is bounded: every ambient and STS request (body included) aborts after
+10 seconds, and the whole refresh fails `aws_role_refresh_timeout` after 25 seconds (not cached;
+the next request retries), before any store request is sent. The role is AWS-only: on
+LOCKER_PROVIDER=azure, SESSION_ERASE_S3_AUTH and SESSION_ERASE_AWS_ROLE_ARN refuse startup as
+`azure_s3_settings_conflict`, and SESSION_ERASE_OPENSEARCH_AUTH=sigv4 as
+`aws_role_azure_unsupported` (Azure Blob with an IAM-only OpenSearch domain is not supported). Startup makes one non-blocking probe and logs
+`{"event":"session_erase_aws_role","outcome":"assumed"|"failed","code":…}` (codes only), so
+an STS outage never stops ingest. Only EKS Pod Identity is supported, as for the search
+consumer's SigV4 (IRSA web identity is not).
+
+The eraser role needs (the administrator creates it; nothing here does):
+
+- a trust policy allowing the ingest Pod Identity role `sts:AssumeRole` (and `sts:TagSession`,
+  since Pod Identity sessions carry session tags);
+- S3: `s3:ListBucketVersions` on the bucket with `s3:prefix` `<keyRoot>/*`, and
+  `s3:DeleteObjectVersion` on `<bucket>/<keyRoot>/*`. The verification listing needs nothing more;
+- OpenSearch: `es:ESHttpPost` on `domain/<name>/<prefix>-*/_delete_by_query` only (the adapter
+  sends only `POST <index>/_delete_by_query?refresh=true&conflicts=proceed`; the endpoint-scoped
+  resource keeps the role from indexing or updating documents even without FGAC), and, with FGAC,
+  a role mapped to only the role ARN with, on `<prefix>-*` only, `indices:data/write/delete/byquery`,
+  `indices:data/write/bulk*`, `indices:data/write/delete`, `indices:data/read/search*`,
+  `indices:data/read/scroll*` and `indices:admin/refresh*`, plus cluster
+  `indices:data/write/bulk`. Delete-by-query runs its own scrolled search and bulk deletes under
+  the caller's identity, so FGAC cannot grant it without search on the same indices; a basic-auth
+  eraser user needs the same role. No index creation, mapping, write or cluster admin permission.
 
 Search backend and index prefix must stay consistent across consumers/readers/eraser;
 changing backend requires draining and erasing the old projection as a separate approved
