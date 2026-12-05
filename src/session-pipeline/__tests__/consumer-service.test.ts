@@ -1034,7 +1034,7 @@ async function ensureIndexSchema(db: SqlExecutor): Promise<void> {
 }
 
 describe("service tables and pending durability (PGlite, real migrations)", () => {
-  test("a slow scope leaves a durable retry while the next poll indexes a new small scope", async () => {
+  test("an upload after the first listing is indexed by the second poll while the large scope is unfinished", async () => {
     await withMigrated(async (_pg, db) => {
       await ensureServiceTables(db);
       let clock = new Date("2026-11-01T12:00:00Z").getTime();
@@ -1048,6 +1048,7 @@ describe("service tables and pending durability (PGlite, real migrations)", () =
       const searchable = new Promise<void>((resolve) => { smallIndexed = resolve; });
       const inFlight = new Set<string>();
       const indexed: string[] = [];
+      const listings: string[][] = [];
       let listed = [big];
       let polls = 0;
       const poller = createConsumerPoller(5 * 60_000, async () => {
@@ -1058,6 +1059,7 @@ describe("service tables and pending durability (PGlite, real migrations)", () =
           const summary = await runConsumerTick({
             pending: [], requeued: [], now: () => clock,
             reconcile: async (send) => {
+              listings.push([...listed]);
               for (const row of due) await send(JSON.stringify({ reconcile: { key: row.manifestKey, etag: row.manifestEtag } }));
               for (const body of listed) await send(body);
               return { enqueued: due.length + listed.length, complete: true };
@@ -1083,19 +1085,25 @@ describe("service tables and pending durability (PGlite, real migrations)", () =
       }, () => clock);
       poller.poll();
       await started;
+      expect(listings).toEqual([[big]]);
       expect((await loadPendingMap(db, "b", ["big"])).get("big")).toMatchObject({ attempts: 0, dead: false, etag: "e1" });
       // A new upload arrives while the 100k+ event scope is still reading.
+      const arrivedAt = clock;
       listed = [big, small];
       clock += 60_000;
       poller.poll();
       await searchable;
+      expect(clock - arrivedAt).toBe(60_000);
       expect(polls).toBe(2);
+      expect(listings).toEqual([[big], [big, small]]);
       expect(indexed).toEqual(["small"]);
       expect((await loadPendingMap(db, "b", ["big", "small"])).has("big")).toBe(true);
       expect((await loadPendingMap(db, "b", ["small"])).has("small")).toBe(false);
       releaseBig();
       for (let i = 0; i < 20 && poller.active(); i++) await new Promise((resolve) => setTimeout(resolve, 0));
       expect(indexed).toEqual(["small", "big"]);
+      expect(indexed.filter((key) => key === "big")).toHaveLength(1);
+      expect(indexed.filter((key) => key === "small")).toHaveLength(1);
       expect(await loadPendingDue(db, "b", 10, new Date(clock + 120_000))).toEqual([]);
     });
   }, 120_000);
@@ -1119,6 +1127,53 @@ describe("service tables and pending durability (PGlite, real migrations)", () =
       await reservePending(db, "b", [{ key: "dead", etag: "new" }], at);
       expect((await loadPendingMap(db, "b", ["dead"])).get("dead")).toMatchObject({ attempts: 0, etag: "new", dead: false });
       expect(new Set((await loadPendingDue(db, "b", 10, new Date(at.getTime() + 120_000))).map((r) => r.manifestKey))).toEqual(new Set(["large", "dead"]));
+    });
+  }, 120_000);
+
+  test("restart after reservation resumes pending and cursor, consuming only the newest revision once", async () => {
+    await withMigrated(async (_pg, db) => {
+      await ensureServiceTables(db);
+      const at = new Date("2026-11-01T12:00:00Z");
+      const since = new Date("2026-11-01T11:30:00Z");
+      await storeReconcileCursor(db, "b", { cursor: "page-2", since, lookbackMinutes: 30, keyPrefix: "p" }, at);
+      await storePending(db, "b", [{ manifestKey: "large", manifestEtag: "e1", attempts: 3,
+        nextAt: at, lastErrorCode: "consume_failed", dead: false }], at);
+      await reservePending(db, "b", [{ key: "large", etag: "e1" }], at);
+      // The process exits here: only the database survives. The next process
+      // resumes the fixed listing chain and the reserved retry after 2 min.
+      const restartedAt = new Date(at.getTime() + 120_000);
+      const cursor = selectPollCursor(await loadReconcileCursor(db, "b"), 30, "p", false);
+      expect(cursor).toMatchObject({ cursor: "page-2", since });
+      const due = await loadPendingDue(db, "b", 10, restartedAt);
+      expect(due.map((row) => row.manifestKey)).toEqual(["large"]);
+      expect(due[0]).toMatchObject({ attempts: 3, manifestEtag: "e1" });
+      const consumed: string[] = [];
+      const summary = await runConsumerTick({
+        pending: [], requeued: [],
+        reconcile: async (send, fixedSince) => {
+          expect(fixedSince).toEqual(since);
+          for (const row of due) await send(JSON.stringify({ reconcile: { key: row.manifestKey, etag: row.manifestEtag } }));
+          // The resumed listing has a newer revision of the same scope plus
+          // another session. The due retry must not cause a duplicate pass.
+          await send(`{"reconcile":{"key":"large","etag":"e2"}}`);
+          await send(`{"reconcile":{"key":"small","etag":"s1"}}`);
+          return { enqueued: 3, complete: true };
+        },
+        checkFreshness: async () => ({ stale: 0, tombstoned: 0, overflow: false }),
+        consume: async (records) => {
+          consumed.push(...records.map((r) => r.body));
+          return { batchItemFailures: [] };
+        },
+      }, cursor!.since);
+      expect(summary.complete).toBe(true);
+      expect(consumed).toEqual([
+        `{"reconcile":{"key":"large","etag":"e2"}}`,
+        `{"reconcile":{"key":"small","etag":"s1"}}`,
+      ]);
+      await deletePending(db, "b", summary.consumedKeys);
+      await storeReconcileCursor(db, "b", null, restartedAt);
+      expect(await loadPendingDue(db, "b", 10, restartedAt)).toEqual([]);
+      expect(await loadReconcileCursor(db, "b")).toBeNull();
     });
   }, 120_000);
   test("ensureServiceTables installs the writer tables idempotently", async () => {
