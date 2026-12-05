@@ -11,6 +11,7 @@
  * decision-records sink, the orphan-ticket sweeper's versioned eraser) is built here, once, so
  * the two runtimes cannot drift. The processor itself (processor.ts runAnalysisJob) is not forked.
  */
+import type { AzureStorageNamespace } from "../shared/storage-namespace.ts";
 import { zstdDecompressSync } from "node:zlib";
 import type { SqlExecutor } from "@rhc/lib/pipeline/queue.ts";
 import type { ObjectStore } from "../../packages/object-store/src/index.ts";
@@ -37,6 +38,8 @@ export interface AnalysisRuntimeInputs {
    * LOCKER_PROVIDER=azure. Absent: "s3" (the Lambda and the S3 runner, unchanged).
    */
   provider?: "azure";
+  /** provider "azure": the configured container's physical namespace (runner.ts runnerAzureAnalysisDeps). */
+  storageNamespace?: AzureStorageNamespace;
   /** The pipeline (canonical) bucket and ITS region (the signing region, not the caller's). */
   bucket: string;
   region: string;
@@ -84,6 +87,7 @@ export function analysisTickDeps(inputs: AnalysisRuntimeInputs): AnalysisTickDep
     config: analysisConfig(env),
     db: inputs.db,
     store: inputs.store,
+    ...(inputs.storageNamespace ? { storageNamespace: inputs.storageNamespace } : {}),
     canonical: {
       store: inputs.store,
       provider: inputs.provider ?? "s3",

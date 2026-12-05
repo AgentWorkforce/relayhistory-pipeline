@@ -39,11 +39,17 @@ DECLARE r pg_roles%ROWTYPE; m record;v record;v_mode text:=coalesce(current_sett
  'sessions.ingest_history_scope_install(jsonb)',
  'sessions.ingest_operator_erase_receipt(text,text,text,text)',
  'sessions.ingest_operator_runtime_authorize(text,text,text,text,uuid)',
+ 'sessions.ingest_operator_runtime_authorize_azure(text,text,text,text,uuid,text,text)',
  'sessions.ingest_operator_runtime_begin(text,text,text,text,text,text,text,text,text,text)',
+ 'sessions.ingest_operator_runtime_begin_azure(text,text,text,text,text,text,text,text,text,text,text)',
  'sessions.ingest_operator_runtime_next(uuid)',
+ 'sessions.ingest_operator_runtime_next_azure(uuid,text,text,text,text)',
  'sessions.ingest_operator_runtime_purge(text,text,text,text,uuid)',
+ 'sessions.ingest_operator_runtime_purge_azure(text,text,text,text,uuid,text,text)',
  'sessions.ingest_operator_runtime_release(text,text,text,text,uuid)',
+ 'sessions.ingest_operator_runtime_release_azure(text,text,text,text,uuid,text,text)',
  'sessions.ingest_operator_runtime_step(text,text,text,text,uuid,text,text,bigint,text)',
+ 'sessions.ingest_operator_runtime_step_azure(text,text,text,text,uuid,text,text,bigint,text,text,text)',
  'sessions.ingest_operator_runtime_write_begin(jsonb)',
  'sessions.ingest_operator_runtime_write_failed(text,text,uuid)',
  'sessions.ingest_operator_runtime_write_finish(text,text,uuid)',
@@ -56,13 +62,19 @@ DECLARE r pg_roles%ROWTYPE; m record;v record;v_mode text:=coalesce(current_sett
  'sessions.ingest_publication_abandon(jsonb)',
  'sessions.ingest_publication_candidates(jsonb)',
  'sessions.ingest_publication_claim(jsonb)',
+ 'sessions.ingest_publication_claim_origin(jsonb,text,text)',
  'sessions.ingest_publication_defer(jsonb)',
  'sessions.ingest_publication_gc_claim(jsonb)',
+ 'sessions.ingest_publication_gc_claim_origin(jsonb,text,text)',
  'sessions.ingest_publication_gc_finish(jsonb)',
+ 'sessions.ingest_publication_gc_finish_origin(jsonb,text,text)',
  'sessions.ingest_publication_heartbeat(jsonb)',
  'sessions.ingest_publication_prepare(jsonb)',
+ 'sessions.ingest_publication_prepare_azure(jsonb,text)',
+ 'sessions.ingest_publication_prepare_origin(jsonb,text,text)',
  'sessions.ingest_publication_publish(jsonb)',
  'sessions.ingest_publication_register_objects(jsonb)',
+ 'sessions.ingest_publication_register_objects_origin(jsonb,text,text)',
  'sessions.ingest_release_slot(jsonb)',
  'sessions.ingest_reset_uploaded_sessions(jsonb)',
  'sessions.ingest_selfhost_set_session_uploads(jsonb)',
@@ -71,6 +83,7 @@ DECLARE r pg_roles%ROWTYPE; m record;v record;v_mode text:=coalesce(current_sett
  'sessions.ingest_source_control_complete(jsonb)',
  'sessions.ingest_turn_capability(jsonb)',
  'sessions.ingest_turn_register(jsonb)',
+ 'sessions.relayfacts_evidence_erase_session_azure_v1(text,text,text,text,uuid,text,text)',
  'sessions.relayfacts_evidence_erase_session_v1(text,text,text,text,uuid)',
  'sessions.session_history_capture(jsonb)',
  'sessions.session_history_large_job(jsonb)',
@@ -107,7 +120,24 @@ BEGIN
  -- Allowed, not required: the decision-records erase entry point (before 20261105062090 is applied, and after
  -- its guarded rollback).
  v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE to_regprocedure(fn) IS NOT NULL OR fn NOT LIKE 'sessions.relayfacts\_evidence\_%');
- -- Runtime RPCs are required once their table is installed, and absent on a validated prefix release.
+ -- Allowed, not required: the namespace-bound Azure prepare (before 20261205062570 is applied, and after its guarded
+ -- rollback).
+ v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE to_regprocedure(fn) IS NOT NULL OR fn<>'sessions.ingest_publication_prepare_azure(jsonb,text)');
+ -- Origin-qualified publication RPCs become mandatory exactly with the 062590 origin table.
+ IF to_regclass('sessions.ingest_publication_generation_origins') IS NULL THEN
+  v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE fn !~ '^sessions[.]ingest_publication_(claim|prepare|register_objects|gc_claim|gc_finish)_origin[(]');
+ END IF;
+ -- The Azure runtime RPCs arrive at 062550, much later than the generic
+ -- runtime's 050020 tables. The run's namespace column follows the Azure
+ -- RPCs through both installation and guarded rollback; their absence is
+ -- not optional once that boundary is installed.
+ IF NOT EXISTS(SELECT 1 FROM pg_attribute
+   WHERE attrelid=to_regclass('sessions.session_erasure_runs')
+    AND attname='storage_namespace_sha256' AND attnum>0 AND NOT attisdropped) THEN
+  v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn
+   WHERE fn NOT LIKE 'sessions.ingest\_operator\_runtime\_%\_azure(%');
+ END IF;
+ -- Generic runtime RPCs are required once their 050020 table is installed.
  IF to_regclass('sessions.session_erasure_writes') IS NULL THEN
   v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE fn NOT LIKE 'sessions.ingest\_operator\_runtime\_%');
  END IF;

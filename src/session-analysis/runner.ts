@@ -81,6 +81,7 @@ import { lambdaCredentials } from "../session-pipeline/aws-json.ts";
 import { supabasePool, transaction } from "../session-pipeline/lambda.ts";
 import { modelKey } from "../session-brief/config.ts";
 import { assertDestinationUrl, destinationPolicy } from "../shared/destination-url.ts";
+import { azureStorageNamespace } from "../shared/storage-namespace.ts";
 import { readBucketVersioning, type BucketVersioningCheck, type BucketVersioningVerdict } from "./bucket-versioning.ts";
 import { podIdentityCredentials, trustedCredentialsUri } from "../shared/locker.ts";
 import { postgresConnectionString, postgresTlsOptions } from "../shared/postgres-tls.ts";
@@ -483,6 +484,8 @@ export function runnerAzureAnalysisDeps(env: NodeJS.ProcessEnv, cfg: AnalysisRun
     transact: (work) => transaction(db, work),
     store,
     provider: "azure",
+    // The pointers' physical namespace: this container under this account and endpoint, at the writer key root.
+    storageNamespace: azureStorageNamespace({ account, container, ...endpoint }, cfg.keyPrefix, destinationPolicy(env)),
     bucket: container,
     region: "",
     keyPrefix: cfg.keyPrefix,
