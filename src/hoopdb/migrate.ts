@@ -1440,6 +1440,17 @@ export async function migrate(): Promise<{ applied: number; skipped: number }> {
   }
 }
 
+/** A bounded, catalog-only refusal detail for the one preflight that names the
+ * objects blocking an upgrade. Backend errors can contain SQL parameters or
+ * connection strings and are deliberately reduced to their code. */
+export function migrateExitLogFields(err: unknown): { error_code: string; migration_refusal_detail?: string } {
+  const code = (err as { code?: unknown } | null)?.code;
+  if (code === "unledgered_schema" && err instanceof Error &&
+      err.message.startsWith("96bulls: objects of unrecorded migrations already exist:"))
+    return { error_code: code, migration_refusal_detail: err.message.slice(0, 1200) };
+  return { error_code: typeof code === "string" ? code : "migrate_failed" };
+}
+
 /** Read-only: the checksum aliases and the rename adoptions the migrator would accept. */
 async function checksumAliasEvidence(client: MigrationClient) {
   const there = (
@@ -1553,9 +1564,7 @@ if (import.meta.main) {
     migrate()
       .then(() => process.exit(0))
       .catch((err) => {
-        log.error("hoopdb migrate exited", {
-          error_code: (err as { code?: string }).code ?? "migrate_failed",
-        });
+        log.error("hoopdb migrate exited", migrateExitLogFields(err));
         if (optional("DEBUG", "") === "1") console.error(err);
         process.exit(1);
       });
