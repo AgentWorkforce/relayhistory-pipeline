@@ -101,7 +101,7 @@ function failing(base: ObjectStore, op: "put" | "getObject", key: string, landed
 }
 
 describe("ledger-s3 orgBridge: an enrolled org is fenced from enrollment until its bridge-complete record", () => {
-  test("readiness tracks the uncached claim gate through enrollment, bridge and withdrawal", async () => {
+  test("readiness stays false throughout enrollment even after S3 claims resume", async () => {
     const store = fresh();
     await putJson(store, fenceAuthorityKey(ROOT), FIELDS);
     await putMarker(store);
@@ -117,7 +117,7 @@ describe("ledger-s3 orgBridge: an enrolled org is fenced from enrollment until i
     expect(await ledger.directUploadReady!(TENANT)).toBe(false);
     await putRecord(store);
     expect(await direct(store, TENANT, ledger)).toBe("claimed");
-    expect(await ledger.directUploadReady!(TENANT)).toBe(true);
+    expect(await ledger.directUploadReady!(TENANT)).toBe(false);
 
     await putJson(store, fenceAuthorityStopKey(ROOT), { v: 1, stop: "all", writtenAtMs: 2 });
     expect(await ledger.directUploadReady!(TENANT)).toBe(false);

@@ -32,10 +32,12 @@ on this readiness query. Other routes retain their existing auth.
 
 Readiness requires an enabled consumer scope, a usable local upload witness
 key and a fresh valid per-org fence-authority marker. It checks the deployment
-stop and the ledger home when configured. An enrolled org on a ledger that
-requires an org bridge also needs the bridge-complete record for its current
-generation. A deployment-wide marker alone does not qualify the per-org HTTP
-bridge. This is a point-in-time check.
+stop and the ledger home when configured. For an enrolled org on a ledger
+that requires an org bridge, readiness stays false because the check cannot
+yet verify SQL activation for the current enrollment. The S3 bridge-complete
+record proves S3 claim authority, and SQL activation has its own gate.
+A deployment-wide marker alone does not qualify the per-org HTTP bridge.
+This is a point-in-time check.
 Promotion still verifies the witness and admission still checks the fence
 when the upload arrives. Ordinary limits requests keep their existing
 response and do no marker reads.

@@ -1054,13 +1054,16 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
     return true;
   }
 
-  /** The same gate for claims and issuer readiness. Readiness also requires a fresh per-org marker. */
-  async function requireFenceAuthority(orgId: string, readinessCheck = false): Promise<void> {
+  /** Report which fence-authority path passed. Readiness requires a fresh per-org marker. */
+  async function requireFenceAuthority(
+    orgId: string,
+    readinessCheck = false,
+  ): Promise<"marker" | "enrolled" | undefined> {
     if (opts.fenceAuthority !== "required") return;
     // Before the cache: an enrolled org needs its current bridge in both paths.
-    if (await enrolledGate(orgId)) return;
+    if (await enrolledGate(orgId)) return "enrolled";
     const now = nowMs();
-    if (!readinessCheck && now < (authorityUntil.get(orgId) ?? -Infinity)) return;
+    if (!readinessCheck && now < (authorityUntil.get(orgId) ?? -Infinity)) return "marker";
     // The deployment-wide stop first: present (valid or not) refuses every org.
     if (await readDoc(store, fenceAuthorityStopKey(keyRoot), validFenceAuthorityStop, "ledger_fence_authority_stopped"))
       throw new LedgerUnavailableError("ledger_fence_authority_stopped");
@@ -1079,6 +1082,7 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
       if (authorityUntil.size >= 10_000) authorityUntil.clear();
       authorityUntil.set(orgId, now + authorityTtl);
     }
+    return "marker";
   }
 
   const unsupported = (name: string) => async (): Promise<never> => { throw new LedgerUnavailableError(`ledger_s3_unsupported_${name}`); };
@@ -1270,8 +1274,9 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
       try {
         assertTenantSegment(keyRoot, orgId);
         assertTenantSegment(keyRoot, workspaceId);
-        await requireFenceAuthority(orgId, true);
-        return true;
+        // A completed S3 bridge alone does not establish that SQL can activate
+        // uploads for the current enrollment.
+        return (await requireFenceAuthority(orgId, true)) === "marker";
       } catch {
         return false;
       }
