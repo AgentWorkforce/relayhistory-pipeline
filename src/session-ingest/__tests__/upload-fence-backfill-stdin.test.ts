@@ -76,6 +76,19 @@ test("an oversized unterminated line refuses early, without waiting for the end 
   expect(delivered).toBeLessThanOrEqual(MAX + 16 * 1024);
 });
 
+test("a leading UTF-8 BOM is preserved, as readFileSync(0, \"utf8\") preserved it (JSON.parse then refuses it)", () => {
+  const bom = new Uint8Array([0xef, 0xbb, 0xbf]);
+  for (const piece of [1, 2, 16 * 1024]) {
+    const line = readFirstLineBounded(source(cat(bom, '{"dbUrl":"postgresql://u:p@h:5432/d"}', "\n"), piece).read);
+    expect(line.charCodeAt(0)).toBe(0xfeff);
+    expect(line).toBe(new TextDecoder("utf-8", { ignoreBOM: true }).decode(cat(bom, '{"dbUrl":"postgresql://u:p@h:5432/d"}')));
+    expect(() => JSON.parse(line)).toThrow();
+  }
+  // The BOM's 3 bytes count toward the limit.
+  expect(code(() => readFirstLineBounded(source(cat(bom, "a".repeat(MAX - 2)), 7).read))).toBe("stdin_too_large");
+  expect(readFirstLineBounded(source(cat(bom, "a".repeat(MAX - 3)), 7).read).length).toBe(MAX - 3 + 1);
+});
+
 test("invalid UTF-8 refuses stdin_invalid; the input is never echoed", () => {
   expect(code(() => readFirstLineBounded(source(new Uint8Array([0x7b, 0xc3, 0x0a]), 2).read))).toBe("stdin_invalid");
   expect(code(() => readFirstLineBounded(source(new Uint8Array([0xff, 0xfe]), 1).read))).toBe("stdin_invalid");
@@ -90,13 +103,19 @@ async function runScript(write: (sink: { write(b: Uint8Array): unknown; end(): u
     stdin: "pipe", stdout: "pipe", stderr: "pipe",
     env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", AWS_ACCESS_KEY_ID: "AKIASYNTHETIC0000000", AWS_SECRET_ACCESS_KEY: "synthetic" },
   });
-  await write(proc.stdin).catch(() => {});
-  if (close) await Promise.resolve(proc.stdin.end()).catch(() => {});
-  const timeout = setTimeout(() => proc.kill(), 30_000);
-  const [out, exit] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
-  clearTimeout(timeout);
-  if (!close) await Promise.resolve(proc.stdin.end()).catch(() => {});
-  return { out: out.trim(), exit };
+  // The watchdog is armed BEFORE any write or flush, so a stalled writer cannot outlive it.
+  const watchdog = setTimeout(() => proc.kill(), 30_000);
+  try {
+    const out = new Response(proc.stdout).text();
+    await write(proc.stdin).catch(() => {});
+    if (close) await Promise.resolve(proc.stdin.end()).catch(() => {});
+    const [text, exit] = await Promise.all([out, proc.exited]);
+    return { out: text.trim(), exit };
+  } finally {
+    clearTimeout(watchdog);
+    await Promise.resolve(proc.stdin.end()).catch(() => {});
+    proc.kill();
+  }
 }
 
 test("the script refuses an oversized line that never ends, before end of input and before any database", async () => {
@@ -109,6 +128,11 @@ test("the script refuses an oversized line that never ends, before end of input 
     }
   }, false);
   expect(r).toEqual({ out: JSON.stringify({ refused: "stdin_too_large" }), exit: 1 });
+});
+
+test("the script still refuses a BOM-prefixed, otherwise valid JSON line stdin_invalid, before any database", async () => {
+  const r = await runScript(async (s) => { s.write(cat(new Uint8Array([0xef, 0xbb, 0xbf]), '{"dbUrl":"postgresql://u:p@h.invalid:5432/d"}', "\n")); }, true);
+  expect(r).toEqual({ out: JSON.stringify({ refused: "stdin_invalid" }), exit: 1 });
 });
 
 test("the script passes the bound at exactly the limit (then refuses the non-JSON line), and refuses one byte over", async () => {

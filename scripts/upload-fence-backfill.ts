@@ -173,7 +173,8 @@ export const STDIN_LINE_MAX_BYTES = 64 * 1024;
  * the byte count (0 at end of input). Reading stops at the first newline (0x0A, which never occurs inside a multi-byte
  * UTF-8 sequence, so a byte split is exact); without one, the line is everything up to end of input. Refuses
  * `stdin_too_large` as soon as the line passes `maxBytes` (so an oversized or unterminated line is refused without
- * waiting for end of input) and `stdin_invalid` when the line is not valid UTF-8. Never echoes any input.
+ * waiting for end of input) and `stdin_invalid` when the line is not valid UTF-8. A leading UTF-8 BOM is preserved (so
+ * the caller's JSON.parse refuses it, as before). Never echoes any input.
  */
 export function readFirstLineBounded(read: (buf: Uint8Array) => number, maxBytes: number = STDIN_LINE_MAX_BYTES): string {
   const chunk = new Uint8Array(16 * 1024);
@@ -192,7 +193,8 @@ export function readFirstLineBounded(read: (buf: Uint8Array) => number, maxBytes
   const bytes = new Uint8Array(total);
   let at = 0;
   for (const part of parts) { bytes.set(part, at); at += part.length; }
-  try { return new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { throw new Error("stdin_invalid"); }
+  // ignoreBOM: a leading UTF-8 BOM is KEPT, exactly as readFileSync(0, "utf8") kept it, so JSON.parse still refuses it.
+  try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes); } catch { throw new Error("stdin_invalid"); }
 }
 /** fd 0 for readFirstLineBounded: blocking reads, a non-blocking stdin's EAGAIN waited out, EOF as 0. */
 function stdinRead(buf: Uint8Array): number {
