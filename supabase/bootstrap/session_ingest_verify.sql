@@ -62,14 +62,19 @@ DECLARE r pg_roles%ROWTYPE; m record;v record;v_mode text:=coalesce(current_sett
  'sessions.ingest_publication_abandon(jsonb)',
  'sessions.ingest_publication_candidates(jsonb)',
  'sessions.ingest_publication_claim(jsonb)',
+ 'sessions.ingest_publication_claim_origin(jsonb,text,text)',
  'sessions.ingest_publication_defer(jsonb)',
  'sessions.ingest_publication_gc_claim(jsonb)',
+ 'sessions.ingest_publication_gc_claim_origin(jsonb,text,text)',
  'sessions.ingest_publication_gc_finish(jsonb)',
+ 'sessions.ingest_publication_gc_finish_origin(jsonb,text,text)',
  'sessions.ingest_publication_heartbeat(jsonb)',
  'sessions.ingest_publication_prepare(jsonb)',
  'sessions.ingest_publication_prepare_azure(jsonb,text)',
+ 'sessions.ingest_publication_prepare_origin(jsonb,text,text)',
  'sessions.ingest_publication_publish(jsonb)',
  'sessions.ingest_publication_register_objects(jsonb)',
+ 'sessions.ingest_publication_register_objects_origin(jsonb,text,text)',
  'sessions.ingest_release_slot(jsonb)',
  'sessions.ingest_reset_uploaded_sessions(jsonb)',
  'sessions.ingest_selfhost_set_session_uploads(jsonb)',
@@ -118,7 +123,21 @@ BEGIN
  -- Allowed, not required: the namespace-bound Azure prepare (before 20261205174328 is applied, and after its guarded
  -- rollback).
  v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE to_regprocedure(fn) IS NOT NULL OR fn<>'sessions.ingest_publication_prepare_azure(jsonb,text)');
- -- Runtime RPCs are required once their table is installed, and absent on a validated prefix release.
+ -- Origin-qualified publication RPCs become mandatory exactly with the 174329 origin table.
+ IF to_regclass('sessions.ingest_publication_generation_origins') IS NULL THEN
+  v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE fn !~ '^sessions[.]ingest_publication_(claim|prepare|register_objects|gc_claim|gc_finish)_origin[(]');
+ END IF;
+ -- The Azure runtime RPCs arrive at 174327, much later than the generic
+ -- runtime's 050020 tables. The run's namespace column follows the Azure
+ -- RPCs through both installation and guarded rollback; their absence is
+ -- not optional once that boundary is installed.
+ IF NOT EXISTS(SELECT 1 FROM pg_attribute
+   WHERE attrelid=to_regclass('sessions.session_erasure_runs')
+    AND attname='storage_namespace_sha256' AND attnum>0 AND NOT attisdropped) THEN
+  v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn
+   WHERE fn NOT LIKE 'sessions.ingest\_operator\_runtime\_%\_azure(%');
+ END IF;
+ -- Generic runtime RPCs are required once their 050020 table is installed.
  IF to_regclass('sessions.session_erasure_writes') IS NULL THEN
   v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE fn NOT LIKE 'sessions.ingest\_operator\_runtime\_%');
  END IF;

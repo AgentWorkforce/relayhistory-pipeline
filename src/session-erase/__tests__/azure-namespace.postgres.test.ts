@@ -305,7 +305,7 @@ describe.skipIf(!url)("Azure namespace private SQL lifecycle on real PostgreSQL"
       await c.query(read("supabase/tests/supabase_shim.sql"));
       await c.query("CREATE EXTENSION btree_gin;CREATE EXTENSION pg_trgm");
       for (const f of SESSION_BOOTSTRAP_FILES) await c.query(read(f));
-      for (const f of readdirSync(join(root, "supabase/migrations")).sort()) if (f !== migration) await c.query(read(`supabase/migrations/${f}`));
+      for (const f of readdirSync(join(root, "supabase/migrations")).sort()) if (f < migration) await c.query(read(`supabase/migrations/${f}`));
       for (const f of readdirSync(join(root, "src/hoopdb/migrations")).sort()) await c.query(read(`src/hoopdb/migrations/${f}`));
       await c.query("REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA sessions FROM PUBLIC");
       const original = await definitions();

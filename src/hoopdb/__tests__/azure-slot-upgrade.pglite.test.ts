@@ -1,5 +1,5 @@
 /**
- * The three Azure steps (20261205174326/174327/174328) through the REAL migrator on PGlite, as an upgrade from a
+ * The Azure steps (20261205174326/174327/174328) and publication_gc_origin (174329) through the REAL migrator on PGlite, as an upgrade from a
  * database already at the main prefix (through 20261204201052, ledgered, with a populated pointer row), distinct from
  * a fresh install: every old ledger row and old pointer value survives, the Azure steps are ledgered with their exact
  * file sha256, an unchanged rerun is a no-op, and a changed applied Azure file is refused without touching the ledger.
@@ -20,6 +20,8 @@ const AZURE = [
   "upstream:20261205174326_ingest_publication_azure_provider.sql",
   "upstream:20261205174327_operator_azure_namespace.sql",
   "upstream:20261205174328_publication_azure_namespace.sql",
+  // publication_gc_origin (registry v3 slot after the Azure steps; was 062590 on the 8fc53335 source).
+  "upstream:20261205174329_publication_gc_origin.sql",
 ];
 const scratch = () => {
   const base = join(process.env.HOME ?? ".", ".agent-tmp", "tmp");
@@ -60,12 +62,12 @@ async function mainPrefix(): Promise<PGlite> {
   return db;
 }
 
-describe("Azure slots 174326/174327/174328: upgrade from a populated 20261204201052 database", () => {
+describe("Azure slots 174326/174327/174328/174329: upgrade from a populated 20261204201052 database", () => {
   test("fresh-install order: the Azure steps sort directly after 20261204201052, in slot order", async () => {
     const names = (await plan(LOCAL)).map((s) => s.name).filter((n) => n.startsWith("upstream:"));
     const at = names.indexOf(RELEVANCE);
     expect(at).toBeGreaterThan(-1);
-    expect(names.slice(at + 1, at + 4)).toEqual(AZURE);
+    expect(names.slice(at + 1, at + 1 + AZURE.length)).toEqual(AZURE);
   });
 
   test("upgrade keeps every old ledger row and pointer value, ledgers the Azure steps with their file sha256, and an unchanged rerun is a no-op", async () => {

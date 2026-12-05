@@ -4,6 +4,7 @@
  */
 import { ingestOrgAdmissionHold, lastBody as holdLastBody } from "../../../scripts/sessions-function-boundary/lanes/ingest-org-admission-hold.ts";
 import { ingestOrgErasureHistory } from "../../../scripts/sessions-function-boundary/lanes/ingest-org-erasure-history.ts";
+import { publicationGcOrigin } from "../../../scripts/sessions-function-boundary/lanes/publication-gc-origin.ts";
 import { afterEach, describe, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -184,6 +185,10 @@ function previousReleaseAcl(laterSteps: ReadonlyArray<{ path: string; name?: str
   const laterFns = new Set(laterSteps.flatMap((s) => [
     ...[...readFileSync(s.path, "utf8").matchAll(/\bCREATE\s+FUNCTION\s+(sessions\.\w+)\s*\(/gi)].map((m) => m[1]!.toLowerCase()),
     ...(RETAINED_BY_ROLLBACK[s.name ?? ""] ?? []).filter((k) => k.startsWith("function:")).map((k) => k.slice("function:".length)),
+    // 174329 declares a NEW claim_origin with CREATE OR REPLACE. The lane's new-function
+    // inventory excludes only its introduced functions, never its seven legacy replacements.
+    ...(s.name === "upstream:20261205174329_publication_gc_origin.sql"
+      ? Object.keys(publicationGcOrigin.functions).map((fn) => fn.slice(0, fn.indexOf("("))) : []),
   ]));
   const laterRels = new Set(laterSteps.flatMap((s) =>
     [...readFileSync(s.path, "utf8").matchAll(
@@ -243,6 +248,21 @@ async function previousReleaseModel(
     },
   };
 }
+
+test("previous-release ACL projection excludes only 174329 introduced functions, preserving all legacy replacements", async () => {
+  const current = await migrateGuards.sessionsFunctionAclManifest();
+  const catalog = migrateGuards.runtimeApplicationAclCatalog();
+  const projected = previousReleaseAcl([{ name: "upstream:20261205174329_publication_gc_origin.sql", path: join(root, "supabase/migrations/20261205174329_publication_gc_origin.sql") }], current, catalog);
+  for (const fn of Object.keys(publicationGcOrigin.functions)) {
+    expect(projected.laterFns.has(fn.slice(0, fn.indexOf("(")))).toBe(true);
+    expect(projected.previousManifest[fn]).toBeUndefined();
+    expect(projected.previousCatalog.functions).not.toContain(fn);
+  }
+  for (const fn of Object.keys(publicationGcOrigin.replaces!)) {
+    expect(projected.laterFns.has(fn.slice(0, fn.indexOf("(")))).toBe(false);
+    expect(projected.previousManifest[fn]).toEqual(current[fn]);
+  }
+});
 
 describe("HOOPDB_DB_MODE profile (no default, no host inference)", () => {
   const base = {
@@ -2723,7 +2743,13 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
       const open = src.indexOf(tag, start) + tag.length;
       return src.slice(open, src.indexOf(tag, open));
     };
-    // 174328 is the newest slot: 174327's down refuses (55000) while it is applied; its unused-only, lane-generated
+    // 174329 is newest and this fixture has no retained publication generations or objects.
+    const ORIGIN = "upstream:20261205174329_publication_gc_origin.sql";
+    expect(await names()).toContain(ORIGIN);
+    expect((await failure(rollback("20261205174328_publication_azure_namespace.down.sql")))?.code).toBe("55000");
+    await rollback("20261205174329_publication_gc_origin.down.sql");
+    expect(await names()).not.toContain(ORIGIN);
+    // 174328 is now the newest slot: 174327's down refuses (55000) while it is applied; its unused-only, lane-generated
     // down restores 174326's exact prepare and publish (SECURITY DEFINER) and 174327's trigger function.
     const NAZ = "upstream:20261205174328_publication_azure_namespace.sql";
     expect(await names()).toContain(NAZ);
@@ -2765,7 +2791,7 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
     })();
     expect(await procSrc("sessions.ingest_publication_publish(jsonb)")).toEqual({ s: publish062320, d: true });
     expect((await failure(rollback("20261205174326_ingest_publication_azure_provider.down.sql")))?.code).toBe("55000");
-    // 20261204201052 (transcript relevance) is then newest: 062350's down refuses (55000) while it is applied.
+    // 20261204201052 (transcript relevance) is now newest: its down refused while 174326 was applied.
     const transcriptRelevance = "upstream:20261204201052_transcript_search_relevance.sql";
     expect(await names()).toContain(transcriptRelevance);
     expect((await failure(rollback("20261105062350_buffered_search_feed_page_keyset.down.sql")))?.code).toBe("55000");

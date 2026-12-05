@@ -267,10 +267,12 @@ describe("G4-only schema: the post-G4 objects are absent", () => {
       "20261205174327_operator_azure_namespace.sql",
       // Namespace-bound managed Azure publication: prepare/publish replacements and a new prepare_azure; no G4 entry point.
       "20261205174328_publication_azure_namespace.sql",
+      // Physical origin guards extend the complete G4 base at 174329.
+      "20261205174329_publication_gc_origin.sql",
     ]);
     expect(() => migrationFiles(REPO_ROOT, "20261105043800_typo.sql")).toThrow(/names no migration/);
     expect(OBJECTS.newFunctions.length).toBeGreaterThan(30);
-    expect(OBJECTS.replacedFunctions).toEqual(["buffered_session_stages_for", "buffered_sessions_for", "ingest_babysitter_retention_register", "ingest_buffer_gc_claim", "ingest_claim_batch_mode", "ingest_claim_buffered_batch", "ingest_commit_batch", "ingest_commit_buffered_batch", "ingest_commit_revisions", "ingest_fanout_fence", "ingest_history_plan_claim", "ingest_lazy_ack_batch", "ingest_lazy_guard", "ingest_lock_fences", "ingest_prepare_buffer_stage", "ingest_privacy_authority_begin", "ingest_publication_claim", "ingest_publication_guard_pointer", "ingest_publication_prepare", "ingest_publication_publish", "ingest_publication_retire_fence", "ingest_publication_scope", "ingest_require_generation", "ingest_reset_uploaded_sessions", "ingest_seed_proven_records", "ingest_set_session_uploads", "ingest_source_control_begin", "session_index_batch", "upsert_session_index"]);
+    expect(OBJECTS.replacedFunctions).toEqual(["buffered_session_stages_for", "buffered_sessions_for", "ingest_babysitter_retention_register", "ingest_buffer_gc_claim", "ingest_claim_batch_mode", "ingest_claim_buffered_batch", "ingest_commit_batch", "ingest_commit_buffered_batch", "ingest_commit_revisions", "ingest_fanout_fence", "ingest_history_plan_claim", "ingest_lazy_ack_batch", "ingest_lazy_guard", "ingest_lock_fences", "ingest_prepare_buffer_stage", "ingest_privacy_authority_begin", "ingest_publication_claim", "ingest_publication_gc_claim", "ingest_publication_gc_finish", "ingest_publication_guard_pointer", "ingest_publication_prepare", "ingest_publication_publish", "ingest_publication_register_objects", "ingest_publication_retire_fence", "ingest_publication_scope", "ingest_require_generation", "ingest_reset_uploaded_sessions", "ingest_seed_proven_records", "ingest_set_session_uploads", "ingest_source_control_begin", "session_index_batch", "session_publication_register_object", "upsert_session_index"]);
   });
 
   test("no new table, function or column exists; the replaced RPCs exist in their prior form; no G4 body names a post-G4 object", async () => {

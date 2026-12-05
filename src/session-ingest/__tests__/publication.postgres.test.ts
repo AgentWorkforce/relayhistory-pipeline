@@ -16,6 +16,7 @@ import {deliverBatch} from "../deliver.ts";
 import {batch,record,TENANT} from "./support.ts";
 import {orderedFixtureLedger,initializeFixtureSeatClock}from "./ordered-support.ts";
 import {parsePublicationTicket,publicationRpc} from "../publication-rpc.ts";
+import {s3PublicationOrigin} from "../publication-origin.ts";
 import type {PublicationRpc,PublicationTicket} from "../publication-protocol.ts";
 import {canonicalPublicationTick,publishBufferedStage} from "../publication-job.ts";
 import {lazyAckT2FlipOutcome,type FlipResult} from "../lazy-ack-t2-flip.ts";
@@ -30,7 +31,7 @@ const root=join(import.meta.dir,"../../..");
 const read=(p:string)=>readFileSync(join(root,p),"utf8").split("\n").filter(l=>!l.startsWith("\\")).join("\n");
 const clean:Array<()=>Promise<void>>=[];
 afterEach(async()=>{for(const f of clean.splice(0).reverse())await f();},30000);
-async function fixture(frontier=true,initialRecords=[record({record_id:"new-r1"})],guard=false,without:readonly string[]=[]){
+async function fixture(frontier=true,initialRecords=[record({record_id:"new-r1"})],guard=false,without:readonly string[]=[],qualified=false){
  const admin=new pg.Client({connectionString:url});await admin.connect();const name="publisher_"+crypto.randomUUID().replaceAll("-","");
  await admin.query("CREATE DATABASE "+name);const u=new URL(url!);u.pathname="/"+name;
  const pool=new pg.Pool({connectionString:u.href});const dir=mkdtempSync(join(tmpdir(),"publisher-"));
@@ -58,7 +59,14 @@ async function fixture(frontier=true,initialRecords=[record({record_id:"new-r1"}
  const store=createFsStore({root:dir}) as unknown as ObjectStore;
  await deliverBatch({ledger,target:{store,keyRoot:"96bulls"},acceptanceMode:"buffered"},TENANT,await batch(initialRecords));
  const stage=(await pool.query("SELECT active_stage_token token FROM sessions.ingest_buffer_outbox")).rows[0].token as string;
- const call=async(fn:string,p:unknown)=>(await run("SELECT sessions."+fn+"($1::jsonb) result",[JSON.stringify(fn.startsWith("ingest_publication_")||fn==="ingest_buffer_gc_claim"?{...p as any,generation:GEN}:p)])).rows[0].result;
+ const destination={bucket:"synthetic",region:"us-east-1",keyRoot:"96bulls",provider:"s3" as const};
+ const origin=qualified?s3PublicationOrigin(destination):undefined;
+ const call=async(fn:string,p:unknown)=>{
+  const bound=origin&&["ingest_publication_claim","ingest_publication_prepare","ingest_publication_register_objects","ingest_publication_gc_claim","ingest_publication_gc_finish"].includes(fn);
+  const payload=fn.startsWith("ingest_publication_")||fn==="ingest_buffer_gc_claim"?{...(bound&&fn==="ingest_publication_gc_finish"?{bucket:destination.bucket,region:destination.region,keyRoot:destination.keyRoot}:{}),...p as any,generation:GEN}:p;
+  return(await run("SELECT sessions."+fn+(bound?"_origin($1::jsonb,$2,$3)":"($1::jsonb)")+" result",
+   [JSON.stringify(payload),...(bound?[origin.provider,origin.sha256]:[])])).rows[0].result;
+ };
  const promote=async(t:any)=>{
   const h=t.heads[0],key=h.prefix+"/v1/ws="+h.physicalWorkspace+"/m="+h.machineId+"/h="+h.physicalSource+"/d=2026/11/01/s="+h.physicalSession+"/publications/"+t.attemptToken+"/manifest.json";
   const sha="f".repeat(64);
@@ -69,7 +77,7 @@ async function fixture(frontier=true,initialRecords=[record({record_id:"new-r1"}
   return {key,row,evidence:{orgId:TENANT.orgId,workspaceId:TENANT.workspaceId,harness:h.physicalSource,sessionId:h.physicalSession,machineId:h.machineId,manifestKey:key,revision:h.revision,schemaGeneration:GEN}};
  };
  const claim=()=>call("ingest_publication_claim",{stageToken:stage,keyRoot:"96bulls",bucket:"synthetic",region:"us-east-1"});
- const target={bucket:"synthetic",region:"us-east-1",keyRoot:"96bulls",generation:GEN,provider:"s3" as const};
+ const target={...destination,generation:GEN,...(origin?{origin}:{})};
  const rpc=publicationRpc({queryBounded:async(q:string,p:unknown[],ctx:{signal:AbortSignal})=>{ctx.signal.throwIfAborted();return run(q,p);}}as never,target);
  const canaryCreatedAt=new Date(Date.now()-1000).toISOString(),canaryExpiresAt=new Date(Date.now()+60_000).toISOString();
  const inspect=()=>call("proof_publication_canary_inspect",{stageToken:stage,bucket:target.bucket,region:target.region,keyRoot:target.keyRoot,generation:GEN});
@@ -255,7 +263,7 @@ describe.skipIf(!url)("background publisher actual PostgreSQL admission",()=>{
   expect(await d.rpc.candidates(10,new AbortController().signal)).toEqual([d.stage]);
  },15000);
  test("failed first image keeps registered keys erasable, retires its generation, and retry chooses fresh generation",async()=>{
-  const d=await fixture();
+  const d=await fixture(true,undefined,false,[],true);
   const broken=new Proxy(d.store,{get(target,key){if(key==="put")return async()=>{throw Error("synthetic_put_failure")};const v=Reflect.get(target,key);return typeof v==="function"?v.bind(target):v;}});
   await expect(publishBufferedStage({rpc:d.rpc,target:d.target,store:()=>broken},d.stage,{enabled:true,maxJobMs:10000})).rejects.toMatchObject({code:"publication_job_failed"});
   const old=(await d.pool.query("SELECT generation,state FROM sessions.ingest_publication_generations")).rows[0];expect(old.state).toBe("retired");
@@ -268,7 +276,7 @@ describe.skipIf(!url)("background publisher actual PostgreSQL admission",()=>{
   expect((await d.pool.query("SELECT state FROM sessions.ingest_publication_generations WHERE generation=$1",[retry.heads[0].generation])).rows[0].state).toBe("building");
  },15000);
  test("expired crashed builder is retired by GC and cannot heartbeat or publish after lease reclamation",async()=>{
-  const d=await fixture(),t=await d.claim();
+  const d=await fixture(true,undefined,false,[],true),t=await d.claim();
   await d.pool.query("UPDATE sessions.ingest_publication_heads SET build_lease_until=clock_timestamp()-interval'1 second'");
   await d.pool.query("UPDATE sessions.ingest_stage_intents SET gc_lease_until=clock_timestamp()-interval'1 second'");
   await d.call("ingest_publication_gc_claim",{limit:10,bucket:"synthetic",region:"us-east-1",keyRoot:"96bulls"});
@@ -339,7 +347,7 @@ describe.skipIf(!url)("background publisher actual PostgreSQL admission",()=>{
  },15000);
 
  test("no-session records remain durable archival carriers with reset erasure and zero public/model rows",async()=>{
-  const d=await fixture(true,[record({record_id:"archival-presence",kind:"presence",session_id:null})]);
+  const d=await fixture(true,[record({record_id:"archival-presence",kind:"presence",session_id:null})],false,[],true);
   const r=await publishBufferedStage({rpc:d.rpc,target:d.target,store:()=>d.store},d.stage,{enabled:true,maxJobMs:10000});
   expect(r).toMatchObject({enabled:true,images:1,records:1,eligibleSessions:0});
   for(const name of["session_index","session_directory","pipeline_jobs"])
@@ -366,6 +374,80 @@ describe.skipIf(!url)("background publisher actual PostgreSQL admission",()=>{
   expect((await d.pool.query("SELECT manifest_key FROM sessions.session_index")).rows[0].manifest_key).toBe(current.manifest_key);
  },15000);
 
+});
+
+describe.skipIf(!url)("publication origin rollback concurrent writer exclusion",()=>{
+ const downPath="supabase/rollbacks/20261205174329_publication_gc_origin.down.sql";
+ async function rollbackFixture(){
+  const d=await fixture(true,undefined,false,[],true);
+  await d.pool.query("CREATE TABLE IF NOT EXISTS sessions.__96bulls_migrations(name text PRIMARY KEY,sha256 text NOT NULL)");
+  await d.pool.query("INSERT INTO sessions.__96bulls_migrations(name,sha256) VALUES($1,$2) ON CONFLICT(name) DO UPDATE SET sha256=excluded.sha256",
+   ["upstream:20261205174329_publication_gc_origin.sql",createHash("sha256").update(read("supabase/migrations/20261205174329_publication_gc_origin.sql")).digest("hex")]);
+  return d;
+ }
+ async function waitForLock(d:Awaited<ReturnType<typeof fixture>>,pid:number){
+  const end=Date.now()+5000;
+  while(Date.now()<end){
+   if((await d.pool.query("SELECT wait_event_type='Lock' waiting FROM pg_stat_activity WHERE pid=$1",[pid])).rows[0]?.waiting)return;
+   await new Promise(r=>setTimeout(r,10));
+  }
+  throw new Error("rollback concurrency fixture did not reach a database lock");
+ }
+ test("rollback waits for an in-flight qualified claim and then refuses its committed generation",async()=>{
+  const d=await rollbackFixture(),writer=await d.pool.connect(),rollback=await d.pool.connect();
+  const pid=(await rollback.query("SELECT pg_backend_pid() pid")).rows[0].pid;
+  let pending:Promise<{error?:any}>|undefined;
+  try{
+   await writer.query("BEGIN;SET LOCAL ROLE bulls96_session_ingest");
+   await writer.query("SELECT sessions.ingest_publication_claim_origin($1::jsonb,'s3',$2)",
+    [JSON.stringify({stageToken:d.stage,bucket:d.target.bucket,region:d.target.region,keyRoot:d.target.keyRoot,generation:GEN}),d.target.origin!.sha256]);
+   pending=rollback.query(read(downPath)).then(()=>({}),error=>({error}));
+   await waitForLock(d,pid);
+   await writer.query("COMMIT");
+   expect((await pending).error).toMatchObject({code:"55000"});
+   await rollback.query("ROLLBACK");
+   expect((await d.pool.query("SELECT count(*)::int n FROM sessions.ingest_publication_generation_origins")).rows[0].n).toBe(1);
+   expect((await d.pool.query("SELECT count(*)::int n FROM sessions.ingest_publication_generations")).rows[0].n).toBe(1);
+   expect((await d.pool.query("SELECT to_regprocedure('sessions.ingest_publication_gc_claim_origin(jsonb,text,text)') IS NOT NULL present")).rows[0].present).toBe(true);
+  }finally{
+   await writer.query("ROLLBACK");await rollback.query("ROLLBACK");await pending;writer.release();rollback.release();
+  }
+ },30000);
+ test("an unused rollback holds writer exclusion through commit and a waiting qualified claim fails closed",async()=>{
+  const d=await rollbackFixture(),gate=await d.pool.connect(),rollback=await d.pool.connect(),writer=await d.pool.connect();
+  const rollbackPid=(await rollback.query("SELECT pg_backend_pid() pid")).rows[0].pid,writerPid=(await writer.query("SELECT pg_backend_pid() pid")).rows[0].pid;
+  const lockId=96174329;
+  let pendingDown:Promise<unknown>|undefined,pendingClaim:Promise<{error?:any}>|undefined;
+  try{
+   await gate.query("BEGIN");await gate.query("SELECT pg_advisory_xact_lock($1)",[lockId]);
+   // Pause the actual rollback immediately before its commit, after restoring
+   // functions/dropping origin evidence, while its transaction locks remain held.
+   const down=read(downPath);
+   expect(down.trimEnd().endsWith("COMMIT;")).toBe(true);
+   pendingDown=rollback.query(down.replace(/COMMIT;\s*$/,"SELECT pg_advisory_xact_lock("+lockId+");COMMIT;"));
+   await waitForLock(d,rollbackPid);
+   const held=(await d.pool.query("SELECT count(*)::int n FROM pg_locks WHERE pid=$1 AND locktype='relation' AND mode='AccessExclusiveLock' AND granted AND relation='sessions.ingest_publication_generations'::regclass",[rollbackPid])).rows[0].n;
+   expect(held).toBe(1);
+   await writer.query("BEGIN;SET LOCAL ROLE bulls96_session_ingest");
+   pendingClaim=writer.query("SELECT sessions.ingest_publication_claim_origin($1::jsonb,'s3',$2)",
+    [JSON.stringify({stageToken:d.stage,bucket:d.target.bucket,region:d.target.region,keyRoot:d.target.keyRoot,generation:GEN}),d.target.origin!.sha256]).then(()=>({}),error=>({error}));
+   await waitForLock(d,writerPid);
+   await gate.query("COMMIT");await pendingDown;
+   expect((await pendingClaim).error).toBeDefined();
+   await writer.query("ROLLBACK");
+   expect((await d.pool.query("SELECT count(*)::int n FROM sessions.ingest_publication_generations")).rows[0].n).toBe(0);
+   expect((await d.pool.query("SELECT to_regclass('sessions.ingest_publication_generation_origins') absent")).rows[0].absent).toBeNull();
+  }finally{
+   await gate.query("ROLLBACK");await pendingDown;await pendingClaim;await writer.query("ROLLBACK");await rollback.query("ROLLBACK");gate.release();writer.release();rollback.release();
+  }
+ },30000);
+ test("rollback refuses a repeatable-read snapshot before it can hide newly committed generations",async()=>{
+  const d=await rollbackFixture(),rollback=await d.pool.connect();
+  try{
+   await rollback.query("BEGIN ISOLATION LEVEL REPEATABLE READ;SELECT count(*) FROM sessions.ingest_publication_generations");
+   await expect(rollback.query(read(downPath))).rejects.toMatchObject({code:"55000",message:"publication GC origin: rollback requires read committed"});
+  }finally{await rollback.query("ROLLBACK");rollback.release();}
+ },30000);
 });
 
 describe.skipIf(!url)("scoped v1 real PostgreSQL qualification", () => {
@@ -463,7 +545,8 @@ describe.skipIf(!url)("post-H scoped kernel proposal", () => {
   // (publication-portable.pglite.test.ts) does: 062320 and 062340 (which builds on it) are left out. Rebasing the
   // proposal onto 062320's bodies before it is proposed is the open tracking item in docs/release/062320-org-admission-hold.md ("Pending reconciliation").
   // 174326 (the Azure publication provider) replays 062320's publish body, so it is left out with 062320.
-  const PRE_HOLD = ["20261105062320_ingest_org_admission_fences.sql", "20261105062340_ingest_org_erasure_history.sql", "20261205174326_ingest_publication_azure_provider.sql", "20261205174327_operator_azure_namespace.sql", "20261205174328_publication_azure_namespace.sql"];
+  // 174329 builds on the held Azure functions and replaces claim with an origin fence.
+  const PRE_HOLD = ["20261105062320_ingest_org_admission_fences.sql", "20261105062340_ingest_org_erasure_history.sql", "20261205174326_ingest_publication_azure_provider.sql", "20261205174327_operator_azure_namespace.sql", "20261205174328_publication_azure_namespace.sql", "20261205174329_publication_gc_origin.sql"];
   async function setup() {
     const d = await fixture(true, undefined, false, PRE_HOLD);
     const login = "scope_" + crypto.randomUUID().replaceAll("-", "");

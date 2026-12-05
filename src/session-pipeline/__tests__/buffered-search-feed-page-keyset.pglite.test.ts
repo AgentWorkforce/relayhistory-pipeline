@@ -35,6 +35,12 @@ const OP_AZURE_DOWN = read("supabase/rollbacks/20261205174327_operator_azure_nam
 //174328 follows 174327; no namespace-bound publication image exists in these fixtures.
 const NS_AZURE_STEP = "upstream:20261205174328_publication_azure_namespace.sql";
 const NS_AZURE_DOWN = read("supabase/rollbacks/20261205174328_publication_azure_namespace.down.sql");
+// 174329 is unused here; its guarded rollback must precede earlier publication steps.
+const ORIGIN_STEP = "upstream:20261205174329_publication_gc_origin.sql";
+const originOff = async (db: PGlite) => {
+  if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", [ORIGIN_STEP])).rows.length)
+    await db.exec(read("supabase/rollbacks/20261205174329_publication_gc_origin.down.sql"));
+};
 const PUB_AZURE_DOWN = read("supabase/rollbacks/20261205174326_ingest_publication_azure_provider.down.sql");
 const ORIGINAL = read("supabase/migrations/20261105043870_buffered_search_feed_cursor.sql");
 const LOCAL: MigrationProfile = { mode: "local", shim: true, bootstrap: true, verify: false, runtimeRole: "postgres" };
@@ -237,8 +243,9 @@ describe("20261105062350 buffered search feed page keyset", () => {
   });
 
   test("rollback: 043870's exact page function and proconfig come back, the ledger row goes, a rerun refuses; re-migrate re-applies", async () => {
-    await db.exec(NS_AZURE_DOWN); await db.exec(OP_AZURE_DOWN);
-    await db.exec(PUB_AZURE_DOWN); await db.exec(read("supabase/rollbacks/20261204201052_transcript_search_relevance.down.sql"));
+    await originOff(db); await db.exec(NS_AZURE_DOWN); await db.exec(OP_AZURE_DOWN);
+    await db.exec(PUB_AZURE_DOWN);
+    await db.exec(read("supabase/rollbacks/20261204201052_transcript_search_relevance.down.sql"));
     await db.exec(DOWN);
     const live = (await db.query<{ s: string; c: string[]; d: boolean }>("SELECT prosrc s, proconfig c, prosecdef d FROM pg_proc WHERE oid=$1::regprocedure", [PAGE])).rows[0]!;
     expect(live).toEqual({ s: bodyOf(ORIGINAL).body, c: PRIOR_CONFIG, d: true });

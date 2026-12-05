@@ -24,6 +24,7 @@ import { ingestOriginClaimFence, originalBodies as originalOriginFenceBodies } f
 import { turnsSelectionOriginGuard } from "../../../scripts/sessions-function-boundary/lanes/turns-selection-origin-guard.ts";
 import { coordinationAdvisoriesIncarnation, originalBodies as originalAdvisoryBodies } from "../../../scripts/sessions-function-boundary/lanes/coordination-advisories-incarnation.ts";
 import type { LaneManifest } from "../../../scripts/sessions-function-boundary/types.ts";
+import { publicationGcOrigin } from "../../../scripts/sessions-function-boundary/lanes/publication-gc-origin.ts";
 import { VERIFIERS } from "../../../scripts/sessions-function-boundary/verifiers.ts";
 import { run } from "../../../scripts/sync-sessions-function-boundary.ts";
 import { BUFFERED_SEARCH_FEED_RUNTIME_ROLE } from "../../session-pipeline/buffered-feed-role.ts";
@@ -105,7 +106,26 @@ describe("unified sessions function-boundary generator", () => {
       "supabase/rollbacks/20261205174326_ingest_publication_azure_provider.down.sql",
       "supabase/rollbacks/20261205174327_operator_azure_namespace.down.sql",
       "supabase/rollbacks/20261205174328_publication_azure_namespace.down.sql",
+      "supabase/rollbacks/20261205174329_publication_gc_origin.down.sql",
     ]);
+  });
+
+  test("174329 origin RPCs have exact grants, private bodies stay owner-only, and down quarantines all retained generations", async () => {
+    const generated = await generate(repo, LANES, VERIFIERS);
+    expect(generated.summary.lanes["publication-gc-origin"]).toEqual({ functions: 13, replaces: 7, grants: 6 });
+    const acl = JSON.parse(generated.outputs[ACL_PATH]!).functions as Record<string, string[]>;
+    for (const [sig, owned] of Object.entries(publicationGcOrigin.functions))
+      expect(acl[sig]).toEqual(["<owner>:EXECUTE", ...owned.grants.map((role) => role + ":EXECUTE")]);
+    const down = generated.outputs["supabase/rollbacks/20261205174329_publication_gc_origin.down.sql"]!;
+    expect(down).toContain(createHash("sha256").update(readFileSync(join(root, publicationGcOrigin.migration!), "utf8")).digest("hex"));
+    expect(down).toContain("EXISTS(SELECT 1 FROM sessions.ingest_publication_generations)");
+    const writerLock = "LOCK TABLE sessions.ingest_publication_heads,sessions.ingest_publication_generations,sessions.ingest_publication_generation_origins,sessions.ingest_publication_objects,sessions.ingest_publication_attempts IN ACCESS EXCLUSIVE MODE;";
+    expect(down).toContain(writerLock);
+    expect(down.indexOf("rollback requires read committed")).toBeLessThan(down.indexOf(writerLock));
+    expect(down.indexOf(writerLock)).toBeLessThan(down.indexOf("EXISTS(SELECT 1 FROM sessions.ingest_publication_generations)"));
+
+    expect(down.indexOf("retained generation forbids unsafe rollback")).toBeLessThan(down.indexOf("CREATE OR REPLACE FUNCTION sessions.ingest_publication_gc_claim("));
+    expect(down.trim().endsWith("COMMIT;")).toBe(true);
   });
 
   test("the 044080 claim sessions lane adds two owner-only trigger functions, grants no runtime role anything, and derives its guarded rollback", async () => {

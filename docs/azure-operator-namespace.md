@@ -158,6 +158,39 @@ pointer, manifest, notification or request.
   `SELECT(storage_namespace_sha256)` (174328). S3, GCS and fs installs keep the
   unchanged projection.
 
+Azure publication garbage collection remains unavailable under both Shared Key
+and SAS authentication. Its durable generation claims and completion records
+currently identify the container, region and root without the physical Azure
+account/namespace. The portable runtime refuses before loading secrets, opening
+a database pool, claiming tickets or creating Blob redaction markers; the GC
+ledger constructor also refuses an Azure target. A matching container/root in
+another account cannot complete collection while leaving the original bytes
+behind. Azure publishing and S3 publication GC are unchanged. Native Blob eraser
+unit tests alone do not qualify the durable publication GC protocol.
+
+Migration `20261205174329_publication_gc_origin.sql` also protects against changing
+an install from Azure to S3 while keeping the same database, bucket/container,
+region and root. New publisher entry points bind each newly created generation
+to the configured provider and physical destination before object registration.
+The binding is immutable. S3-compatible destinations include the normalized
+endpoint, bucket, region and root; Azure reuses its account namespace above.
+Credentials are excluded. The application passes the binding separately from
+image/event JSON and cannot reconstruct its process capability from a stored
+digest.
+
+Origin-qualified prepare and registration check the binding without qualifying
+older generations. Unknown legacy generations remain excluded from GC even if
+they later receive a prepared image or additional registered objects. Publishing
+can continue on those unqualified generations. There is no inferred backfill;
+qualifying historical data needs a separately reviewed operator procedure.
+
+GC uses the origin-qualified claim and finish entry points, comparing provider,
+physical destination and the complete bucket/region/root tuple at retirement,
+claim, locked recheck and completion. The older GC RPCs refuse rather than
+silently reverting to tuple-only collection. Current publishers and collectors
+must be deployed with the migration and its matching schema generation. Azure
+GC remains refused by both application and SQL regardless of authentication.
+
 Compatibility: a legacy NULL Azure pointer (written before 174327 or by a
 pre-S2c binary) is no longer served on an Azure Locker, and a stamped write over
 it is refused (174327), so that session stops updating too. There is no inferred

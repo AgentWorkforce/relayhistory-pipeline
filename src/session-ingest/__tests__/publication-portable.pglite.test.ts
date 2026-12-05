@@ -1,7 +1,7 @@
-/** Portable publication runtime end to end, offline: real migrations + verifiers on
- * PGlite (as the bulls96_session_ingest login), the real S3 store/SigV4 against a
- * MinIO-shaped path-style fake, a buffered stage from the real ingest path, then
- * runPortablePublicationRuntime publish and GC. No AWS, Supabase, IMDS or network.
+/** Historical 062280 scoped-proposal fixture, deliberately pre-062320.
+ * Its exact copied-body hashes and original scoped authority assertions remain
+ * unchanged. Current portable runtime/full migration/verifier integration lives
+ * in publication-portable-current.pglite.test.ts; no production fallback exists.
  */
 import { beforeAll, afterAll, expect, mock, test, setDefaultTimeout } from "bun:test";
 import { PGlite } from "@electric-sql/pglite";
@@ -9,43 +9,23 @@ import { btree_gin } from "@electric-sql/pglite/contrib/btree_gin";
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { zstdDecompressSync } from "node:zlib";
 import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts";
 import { createS3Store, type ObjectStore } from "../../../packages/object-store/src/index.ts";
-import { SCRUB_RULESET_VERSION, sealRawChunk } from "../../../packages/pipeline/src/lib/pipeline/raw-chunks.ts";
-import { tsScrubEngine } from "../../../packages/pipeline/src/lib/scrub-engine/engine.ts";
-import { parseSessionKey, rawChunkKey } from "../../shared/vendor.ts";
-import { derivedSchemaAssets } from "../../session-pipeline/derived-schema.ts";
-import { operatorAzureNamespace } from "../../../scripts/sessions-function-boundary/lanes/operator-azure-namespace.ts";
-import { publicationAzureNamespace } from "../../../scripts/sessions-function-boundary/lanes/publication-azure-namespace.ts";
+import { sealRawChunk } from "../../../packages/pipeline/src/lib/pipeline/raw-chunks.ts";
 import { sqlLedger } from "../ledger-sql.ts";
 import { deliveryAccount } from "../vendor/delivery/prepare.ts";
 import { deliverBatch } from "../deliver.ts";
-import { runPortablePublicationRuntime } from "../publication-portable.ts";
 import { batch, record, TENANT } from "./support.ts";
 import { orderedFixtureLedger, initializeFixtureSeatClock } from "./ordered-support.ts";
-import { pgliteTestPool, MinioShapedS3 } from "./portable-fakes.ts";
+import { tsScrubEngine } from "../../../packages/pipeline/src/lib/scrub-engine/engine.ts";
+import { MinioShapedS3 } from "./portable-fakes.ts";
 setDefaultTimeout(120_000);
 
 const root = join(import.meta.dir, "../../..");
 const read = (p: string) => readFileSync(join(root, p), "utf8").split("\n").filter((l) => !l.startsWith("\\")).join("\n");
 const GEN = "a".repeat(64), BUCKET = "selfhost-sessions", REGION = "selfhost-1", ORIGIN = "http://minio.selfhost.svc:9000";
 const ACCESS = "publisher-fixture", SECRET = "publisher-fixture-secret-only";
-// A long-term AWS key id shape: the current scrub ruleset must redact it before publish.
-const LEAK = "AKIA" + "ABCDEFGHIJKLMNOP";
-const FILES: Record<string, string> = {
-  "/run/secrets/publication/access-key-id": ACCESS + "\n",
-  "/run/secrets/publication/secret-access-key": SECRET + "\n",
-  "/run/secrets/publication/database-url": "postgresql://bulls96_session_ingest:fixture-only@postgres.selfhost.svc:5432/sessions?sslmode=disable\n",
-};
-const ENV = {
-  INGEST_PUBLICATION_TARGET: "portable", INGEST_PUBLISH_ENABLED: "true", INGEST_PUBLICATION_GC_ENABLED: "true",
-  INGEST_PUBLISH_BUCKET: BUCKET, INGEST_PUBLISH_EXPECT_GENERATION: GEN, INGEST_PUBLISH_S3_ENDPOINT: ORIGIN, ALLOW_IN_CLUSTER_HTTP: "true",
-  INGEST_PUBLISH_S3_REGION: REGION, INGEST_PUBLISH_S3_ACCESS_KEY_ID_FILE: "/run/secrets/publication/access-key-id",
-  INGEST_PUBLISH_S3_SECRET_ACCESS_KEY_FILE: "/run/secrets/publication/secret-access-key", INGEST_PUBLISH_DATABASE_URL_FILE: "/run/secrets/publication/database-url",
-  HOOPDB_DB_MODE: "selfhosted", SESSION_POSTGRES_TLS_PROFILE: "supabase", INGEST_PUBLISH_BUDGET_MS: "60000",
-};
-let db: PGlite, s3: MinioShapedS3, store: ObjectStore, stage: string;
+let db: PGlite, s3: MinioShapedS3, store: ObjectStore;
 const owner = async (sql: string, args: unknown[] = []) => db.query<any>(sql, args as never);
 const asRole = async (role: "bulls96_session_ingest" | "bulls96_publication_scoped", sql: string, args: unknown[] = []) => {
   await db.exec("BEGIN; SET LOCAL ROLE "+role);
@@ -75,11 +55,13 @@ beforeAll(async () => {
   // written against; reconciling it with 062320 (re-pinning, and keeping the hold check in the copied kernels) is a
   // named follow-up before either lands (docs/release/062320-org-admission-hold.md).
   // 20261105062340 replaces 062320's release and status, so it is held back with it.
+  // 174329 also requires the held current publication bodies and is tested only in
+  // publication-portable-current.pglite.test.ts, not this historical proposal.
   // 20261205174326 (the Azure publication provider) replays 062320's publish body (it calls
   // ingest_org_admission_hold_check, which this fixture does not install) and changes prepare's body that the proposal
   // installer pins, so it is held back with 062320 too. Its own coverage is publication-provider.pglite and
   // migration-profile.
-  for (const f of readdirSync(join(root, "supabase/migrations")).filter((f) => f.endsWith(".sql") && f !== "20261105062320_ingest_org_admission_fences.sql" && f !== "20261105062340_ingest_org_erasure_history.sql" && f !== "20261205174326_ingest_publication_azure_provider.sql" && f !== "20261205174327_operator_azure_namespace.sql" && f !== "20261205174328_publication_azure_namespace.sql").sort()) await db.exec(read("supabase/migrations/" + f));
+  for (const f of readdirSync(join(root, "supabase/migrations")).filter((f) => f.endsWith(".sql") && f !== "20261105062320_ingest_org_admission_fences.sql" && f !== "20261105062340_ingest_org_erasure_history.sql" && f !== "20261205174326_ingest_publication_azure_provider.sql" && f !== "20261205174327_operator_azure_namespace.sql" && f !== "20261205174328_publication_azure_namespace.sql" && f !== "20261205174329_publication_gc_origin.sql").sort()) await db.exec(read("supabase/migrations/" + f));
   for (const f of readdirSync(join(root, "src/hoopdb/migrations")).filter((f) => f.endsWith(".sql")).sort()) await db.exec(read("src/hoopdb/migrations/" + f));
   expect((await owner("SELECT to_regprocedure('sessions.ingest_operator_runtime_begin_azure(text,text,text,text,text,text,text,text,text,text,text)') fn")).rows[0].fn).toBeNull();
   // What src/hoopdb/migrate.ts does before its phase 2 verifiers (hardenAndCheck).
@@ -119,77 +101,8 @@ const overrides = (extra: Record<string, unknown> = {}) => ({
   pool: (c: any) => pgliteTestPool(db, "bulls96_session_ingest", c), ...extra,
 });
 
-test("portable publish: verifiers pass as the ingest login, scrubbed canonical image lands in the S3-compatible bucket", async () => {
-  let poolConfig: any;
-  const before = s3.requests.length;
-  // Pause with accepted work already waiting. A fresh disabled runtime must
-  // leave even that eligible stage unclaimed, without touching the store.
-  const paused = { ...ENV, INGEST_PUBLISH_ENABLED: "false" };
-  expect(await runPortablePublicationRuntime(paused, "publish", overrides())).toEqual({ enabled: false });
-  expect(s3.requests.length).toBe(before);
-  expect((await owner("SELECT count(*)::int AS n FROM sessions.ingest_publication_attempts")).rows[0].n).toBe(0);
-  const result = await runPortablePublicationRuntime(ENV, "publish", overrides({ pool: (c: any) => { poolConfig = c; return pgliteTestPool(db, "bulls96_session_ingest", c); } }));
-  expect(result).toMatchObject({ enabled: true, examined: 1, published: 1 });
-  // Discrete pool fields from the mounted URL: no connectionString, URL sslmode ignored, pinned TLS profile applied.
-  expect(poolConfig).toMatchObject({ host: "postgres.selfhost.svc", port: 5432, user: "bulls96_session_ingest", database: "sessions", application_name: "96bulls-canonical-publication" });
-  expect(poolConfig.connectionString).toBeUndefined();
-  expect(poolConfig.ssl.rejectUnauthorized).toBe(true);
-  // Every store request went to the configured endpoint, path-style, signed for the configured key and region.
-  const mine = s3.requests.slice(before);
-  expect(mine.length).toBeGreaterThan(0);
-  for (const r of mine) { expect(r.host).toBe("minio.selfhost.svc:9000"); expect(r.scope).toMatch(new RegExp(`^${ACCESS}/\\d{8}/${REGION}/s3/aws4_request$`)); }
-  const pointer = (await owner("SELECT * FROM sessions.session_index")).rows[0];
-  expect(pointer).toMatchObject({ org_id: TENANT.orgId, workspace_id: TENANT.workspaceId, bucket: BUCKET, storage_provider: "s3", scrubbed: true });
-  expect(pointer.manifest_key).toStartWith(`96bulls/${TENANT.orgId}/upload-generations/g=`);
-  const manifest = JSON.parse(new TextDecoder().decode(s3.objects.get(pointer.manifest_key)!.body));
-  expect(manifest.raw.scrub).toMatchObject({ version: SCRUB_RULESET_VERSION });
-  const chunk = manifest.raw.chunks.at(-1);
-  const stored = s3.objects.get(String(rawChunkKey(parseSessionKey(pointer.manifest_key)!, chunk.seq, chunk.start_offset, chunk.sha256, "ndjson")))!.body;
-  const text = new TextDecoder().decode(zstdDecompressSync(stored));
-  expect(text).toContain("[REDACTED]");
-  expect(text).not.toContain(LEAK);
-  // Every PUT is generation-qualified under this tenant; nothing else was written by publication.
-  for (const r of mine.filter((r) => r.method === "PUT")) expect(r.key).toStartWith(`96bulls/${TENANT.orgId}/upload-generations/g=`);
-  expect((await owner("SELECT state FROM sessions.ingest_publication_attempts")).rows[0].state).toBe("published");
-  // Idempotent: nothing left to examine.
-  expect(await runPortablePublicationRuntime(ENV, "publish", overrides())).toMatchObject({ enabled: true, examined: 0, published: 0 });
-  expect(stage).toMatch(/^[a-f0-9-]{36}$/);
 });
-
-test("portable GC: retired generation is barriered in the same bucket and erased through the endpoint-bound eraser", async () => {
-  const pointer = (await owner("SELECT manifest_key FROM sessions.session_index")).rows[0];
-  const ledger = orderedFixtureLedger(sqlLedger(asIngest, { acceptanceMode: "buffered", expectedGeneration: GEN }), { query: owner });
-  await ledger.setSessionUploads!({ tenant: TENANT, originId: "origin-1", sessions: [["claude", "sess-1"]], enabled: false });
-  await ledger.setSessionUploads!({ tenant: TENANT, originId: "origin-1", sessions: [["claude", "sess-1"]], enabled: true });
-  const paused = { ...ENV, INGEST_PUBLISH_ENABLED: "false" };
-  const before = s3.requests.length;
-  expect(await runPortablePublicationRuntime(paused, "publish", overrides())).toEqual({ enabled: false });
-  expect(s3.requests.length).toBe(before);
-  let eraserConfig: any; const erased: string[] = [];
-  const result = await runPortablePublicationRuntime(paused, "gc", overrides({ eraser: (c: any) => { eraserConfig = c; return { eraseObjectExcept: async (key: string) => { erased.push(key); return { deleted: 0 }; } }; } }));
-  expect(result.enabled).toBe(true);
-  expect((result as any).finished).toBeGreaterThan(0);
-  expect(eraserConfig).toMatchObject({ bucket: BUCKET, region: REGION, endpoint: ORIGIN, credentials: { accessKeyId: ACCESS, secretAccessKey: SECRET } });
-  expect(erased).toContain(pointer.manifest_key);
-  for (const key of erased) expect(key).toStartWith(`96bulls/${TENANT.orgId}/upload-generations/g=`);
-  const marker = JSON.parse(new TextDecoder().decode(s3.objects.get(pointer.manifest_key)!.body));
-  expect(marker.kind).toBe("upload-generation-redaction");
-});
-
-test("portable runtime refuses a superuser, foreign login or SET SESSION AUTHORIZATION before any publication RPC", async () => {
-  // [session role, authenticated login]: the last is a superuser backend that ran SET SESSION AUTHORIZATION.
-  for (const [role, login] of [["postgres", "postgres"], ["bulls96_session_ingest_seeder", "bulls96_session_ingest_seeder"], ["bulls96_session_ingest", "postgres"]]) {
-    const before = s3.requests.length, attempts = (await owner("SELECT count(*)::int n FROM sessions.ingest_publication_attempts")).rows[0].n;
-    await expect(runPortablePublicationRuntime(ENV, "publish", overrides({ pool: (c: any) => pgliteTestPool(db, role!, c, login!) }))).rejects.toMatchObject({ code: "publication_database_role" });
-    expect(s3.requests.length).toBe(before);
-    expect((await owner("SELECT count(*)::int n FROM sessions.ingest_publication_attempts")).rows[0].n).toBe(attempts);
-  }
-});
-
-test("portable runtime refuses a frontier for another bucket: nothing is a candidate", async () => {
-  expect(await runPortablePublicationRuntime({ ...ENV, INGEST_PUBLISH_BUCKET: "other-bucket" }, "publish", overrides())).toMatchObject({ enabled: true, examined: 0 });
-  expect(await runPortablePublicationRuntime({ ...ENV, INGEST_PUBLISH_S3_REGION: "us-east-1" }, "gc", overrides({ eraser: () => ({ eraseObjectExcept: async () => { throw new Error("no erase expected"); } }) }))).toMatchObject({ enabled: true, examined: 0 });
-});
+afterAll(async () => { await db?.close(); });
 
 test("disposable scoped v1 binds candidates, claim and final commit to one admitted stage and live authority", async () => {
   const { scopedPublicationCycle } = await import("../publication-scoped-rpc.ts");

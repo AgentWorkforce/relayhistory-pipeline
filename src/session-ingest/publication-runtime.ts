@@ -16,6 +16,7 @@ import{routedRawChunkSealerDeps}from'../../packages/pipeline/src/lib/scrub-engin
 import{publicationGcLedger,collectPublicationObject}from'./publication-gc.ts';
 import type{PublicationTarget}from'./publication-protocol.ts';
 import type{AwsCredentials}from'../../packages/object-store/src/sigv4.ts';
+import{s3PublicationOrigin}from'./publication-origin.ts';
 const no=(code:string):never=>{throw Object.assign(Error('publication_'+code),{code:'publication_'+code});};
 export interface PublicationRuntimeConfig{bucket:string;region:'us-east-1';accountId:string;supabaseProjectRef:string;instanceId:string;keyRoot:'96bulls';generation:string;secretArn:string;kmsKeyArn:string;instanceProfileArn:string;roleName:string;budgetMs:number;candidateLimit:number;gcLimit:number}
 // The AWS publisher uses EC2 instance-profile credentials. A pod must never
@@ -88,7 +89,7 @@ export async function runCanonicalPublicationRuntime(env:NodeJS.ProcessEnv,mode:
   if(who?.me!=='bulls96_session_ingest'||who.session!=='bulls96_session_ingest')no('database_role');
   await read.queryBounded("SET LOCAL hoopdb.db_mode='supabase';"+Object.values(assets.verifiers).join('\n'),[],context());
   // The hosted runtime always writes AWS S3 (KMS, us-east-1), which the hosted reader selects as s3.
-  const target:PublicationTarget={...config,provider:'s3'};
+  const target:PublicationTarget={...config,provider:'s3',origin:s3PublicationOrigin({provider:'s3',bucket:config.bucket,region:config.region,keyRoot:config.keyRoot})};
   const raw=scopedPublicationStore((overrides.store??createS3Store)({bucket:config.bucket,region:config.region,credentials,serverSideEncryption:'aws:kms',sseKmsKeyId:config.kmsKeyArn,fetch:fetcher}));
   if(mode==='publish')return await canonicalPublicationTick({target,rpc:publicationRpc(sql,target),store:()=>raw,...routedRawChunkSealerDeps()},{enabled:true,signal,maxJobMs:config.budgetMs,candidateLimit:config.candidateLimit});
   const eraser=(overrides.eraser??createS3Eraser)({bucket:config.bucket,region:config.region,credentials:await credentials(),fetch:fetcher});

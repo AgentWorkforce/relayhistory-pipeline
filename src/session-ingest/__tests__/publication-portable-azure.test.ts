@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { objectKey, rawChunkKey, uploadGenerationPrefix } from "../../../packages/object-store/src/index.ts";
 import { portablePublicationConfig, portablePublicationSecrets, portablePublicationStore, runPortablePublicationRuntime } from "../publication-portable.ts";
 import { azurePublicationEraser } from "../publication-portable-azure.ts";
-import { collectPublicationObject, type PublicationGcTicket } from "../publication-gc.ts";
+import { collectPublicationObject, publicationGcLedger, type PublicationGcTicket } from "../publication-gc.ts";
 import { FakeAzureBlob, FAKE_ENDPOINT, type FakeAzureOptions } from "../../migration/__tests__/fake-azure-blob.ts";
 import { INGEST_LOGIN_IDENTITY_SQL, INGEST_LOGIN_PG16_SQL } from "../ingest-login.ts";
 
@@ -196,6 +196,55 @@ test("disabled Azure runtime does not touch config, secret, pool or factories", 
   let calls = 0;
   expect(await runPortablePublicationRuntime({ LOCKER_PROVIDER: "azure" }, "publish", { assets: async () => { calls++;throw new Error("unexpected"); } })).toEqual({ enabled: false });
   expect(calls).toBe(0);
+});
+
+test("Azure GC refuses two physical accounts sharing a container/root before claims, markers or completion", async () => fixture(async ({ fake, env }) => {
+  const original = "original bytes in the first physical account";
+  fake.put(KEY, original);
+  const other = new FakeAzureBlob({ account: "otheracct", container: fake.container, accountKey: fake.accountKey });
+  const ticket: PublicationGcTicket = { key: KEY, sha256: sha(original), bytes: Buffer.byteLength(original), kind: "raw", uploadGeneration: GENERATION,
+    leaseToken: "20000000-0000-4000-8000-000000000002", rowVersion: "1", schemaGeneration: "a".repeat(64), bucket: fake.container, region: "eastus2", keyRoot: "96bulls" };
+  const before = structuredClone(fake.records);
+  const namespaces = new Set<string>();
+  // The second account deliberately has no original object. Before the fence, the
+  // container/root-only ticket could create a marker there and finish while A survived.
+  for (const selected of [other, fake]) {
+    const target = { ...env, LOCKER_AZURE_ACCOUNT: selected.account, INGEST_PUBLISH_AZURE_ACCOUNT: selected.account,
+      LOCKER_ENDPOINT: `http://127.0.0.1:1/${selected.account}`, INGEST_PUBLISH_AZURE_ENDPOINT: `http://127.0.0.1:1/${selected.account}`, INGEST_PUBLICATION_GC_ENABLED: "true" };
+    namespaces.add(portablePublicationConfig(target).storageNamespaceSha256!);
+    const calls = { assets: 0, pools: 0, queries: 0, claims: 0, finishes: 0, stores: 0, fetches: 0 };
+    const pool = () => {
+      calls.pools++;
+      return { options: { connectionTimeoutMillis: 1000 }, on() { return this; }, async end() {},
+        connect(cb: any) { cb(undefined, { on() {}, removeListener() {}, release() {}, query(q: any) { queueMicrotask(() => {
+          calls.queries++;
+          if (q.text === INGEST_LOGIN_IDENTITY_SQL) q.emit("row", { session_user: "bulls96_session_ingest", current_user: "bulls96_session_ingest", role_setting: "none", server_version: 160015, backend_user: "bulls96_session_ingest" });
+          else if (q.text === INGEST_LOGIN_PG16_SQL) q.emit("row", { system_user: "scram-sha-256:bulls96_session_ingest" });
+          else if (q.text.includes("ingest_publication_gc_claim")) { calls.claims++; q.emit("row", { result: { tickets: [ticket] } }); }
+          else if (q.text.includes("ingest_publication_gc_finish")) { calls.finishes++; q.emit("row", { result: { finished: true } }); }
+          q.emit("end");
+        }); } }); } } as any;
+    };
+    await expect(runPortablePublicationRuntime(target, "gc", {
+      assets: async () => { calls.assets++; return { expected: { names: ["fixture"], generation: "a".repeat(64) }, verifiers: { searchWorker: "SELECT 1", tokenVerifier: "SELECT 1", ingestSeeder: "SELECT 1", ingest: "SELECT 1" } } as any; },
+      pool,
+      azureStore: () => { calls.stores++; return portablePublicationStore(portablePublicationConfig(target), portablePublicationSecrets(portablePublicationConfig(target), target), selected.fetch); },
+      fetcher: (async (input, init) => { calls.fetches++; return selected.fetch(input, init); }) as typeof fetch,
+    })).rejects.toMatchObject({ code: "publication_azure_gc_unqualified" });
+    expect(calls).toEqual({ assets: 0, pools: 0, queries: 0, claims: 0, finishes: 0, stores: 0, fetches: 0 });
+    expect(fake.records).toEqual(before);
+    expect(other.records).toEqual([]);
+    expect(fake.requests).toEqual([]);
+    expect(other.requests).toEqual([]);
+  }
+  expect(namespaces.size).toBe(2);
+}));
+
+test("Azure publication GC ledger refuses before issuing a claim SQL call", async () => {
+  let queries = 0;
+  expect(code(() => publicationGcLedger({ queryBounded: async () => { queries++; return { rows: [] }; } } as any,
+    { bucket: "same-container", region: "eastus2", keyRoot: "96bulls", generation: "a".repeat(64), provider: "azure", storageNamespaceSha256: "b".repeat(64) }))).toBe("publication_azure_gc_unqualified");
+  expect(queries).toBe(0);
 });
 
 test("enabled runtime reaches only native Azure factory after ingest login verification, then closes its pool", async () => fixture(async ({ fake, env }) => {

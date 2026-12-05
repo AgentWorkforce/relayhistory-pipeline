@@ -6,6 +6,7 @@ import {parseReceiptSeatSnapshot,acceptedReceiptSeat}from "./publication-seats.t
 import {assertBufferedSpec}from "./buffered-gc.ts";
 import type {SemanticBoundedSql} from "../search-features/semantic-copy-postgres.ts";
 import type {PublicationRpc,PublicationTarget,PublicationTicket} from "./publication-protocol.ts";
+import {publicationStoreOrigin} from "./publication-origin.ts";
 const UUID=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const HEX=/^[a-f0-9]{64}$/;
 const bad=()=>Object.assign(Error("publication_rpc_invalid"),{code:"publication_rpc_invalid"});
@@ -57,6 +58,21 @@ export function publicationRpcCaller(db:SemanticBoundedSql,generation:string,opt
  };
 }
 
+const originFunctions=["claim","prepare","register_objects","gc_claim","gc_finish"]as const;
+/** Independent configured-origin arguments never travel inside caller image/event JSON. */
+export function publicationOriginRpcCaller(db:SemanticBoundedSql,target:PublicationTarget,options:CallOptions={}){
+ const origin=publicationStoreOrigin(target),generation=target.generation,now=options.now??Date.now,timeout=options.queryTimeoutMs??15000;
+ const bucket=target.bucket,region=target.region,keyRoot=target.keyRoot;
+ if(!origin||!HEX.test(generation)||!Number.isSafeInteger(timeout)||timeout<1||timeout>60000)throw bad();
+ return async(fn:typeof originFunctions[number],p:Record<string,unknown>,signal:AbortSignal)=>{
+  if(!originFunctions.includes(fn))throw bad();signal.throwIfAborted();
+  if((fn==='claim'||fn==='gc_claim'||fn==='gc_finish')&&(p.bucket!==bucket||p.region!==region||p.keyRoot!==keyRoot))throw bad();
+  const r=await db.queryBounded<{result:unknown}>("SELECT sessions.ingest_publication_"+fn+"_origin($1::jsonb,$2,$3) AS result",
+   [JSON.stringify({...p,generation}),origin.provider,origin.sha256],{signal,deadline:now()+timeout,now});
+  if(r.rows.length!==1||!r.rows[0]?.result||typeof r.rows[0].result!=="object")throw bad();return r.rows[0].result as any;
+ };
+}
+
 /** sessions.ingest_publication_prepare_azure(p, namespace): the one publication RPC with a second bound argument. */
 function publicationPrepareAzureCaller(db:SemanticBoundedSql,generation:string,options:CallOptions={}){
  const now=options.now??Date.now,timeout=options.queryTimeoutMs??15000;
@@ -70,21 +86,23 @@ function publicationPrepareAzureCaller(db:SemanticBoundedSql,generation:string,o
  };
 }
 
-export function publicationRpc(db:SemanticBoundedSql,target:PublicationTarget,options:{now?:()=>number;queryTimeoutMs?:number}={}):PublicationRpc{
+export function publicationRpc(db:SemanticBoundedSql,configuredTarget:PublicationTarget,options:{now?:()=>number;queryTimeoutMs?:number}={}):PublicationRpc{
+ const target:PublicationTarget=Object.freeze({...configuredTarget});
  if(!HEX.test(target.generation)||(target.provider!=="s3"&&target.provider!=="gcs"&&target.provider!=="azure")||!target.bucket||!target.region||!target.keyRoot)throw bad();
  // Azure: the configured store's namespace is required and travels only as prepare_azure's separate argument (174328).
  const namespace=target.storageNamespaceSha256;
  if(target.provider==="azure"?typeof namespace!=="string"||!HEX.test(namespace):namespace!==undefined)throw bad();
  const call=publicationRpcCaller(db,target.generation,options);
+ const origin=publicationStoreOrigin(target),originCall=origin?publicationOriginRpcCaller(db,target,options):undefined;
  const prepareAzure=publicationPrepareAzureCaller(db,target.generation,options);
  const attempt=(t:PublicationTicket)=>{if(t.schemaGeneration!==target.generation)throw bad();return {attemptToken:t.attemptToken,leaseToken:t.leaseToken};};
  return {
   async candidates(limit,signal){const r=await call("candidates",{limit,keyRoot:target.keyRoot,bucket:target.bucket,region:target.region},signal);if(!Array.isArray(r.stageTokens)||r.stageTokens.some((x:any)=>typeof x!=="string"||!UUID.test(x)))throw bad();return r.stageTokens;},
   async defer(stageToken,code,signal){const r=await call("defer",{stageToken,code},signal);if(typeof r.deferred!=="boolean")throw bad();},
-  async claim(stageToken,signal){return parsePublicationTicket(await call("claim",{stageToken,keyRoot:target.keyRoot,bucket:target.bucket,region:target.region},signal),target);},
+  async claim(stageToken,signal){return parsePublicationTicket(await(originCall??call)("claim",{stageToken,keyRoot:target.keyRoot,bucket:target.bucket,region:target.region},signal),target);},
   async heartbeat(t,signal){const r=await call("heartbeat",attempt(t),signal);if(typeof r.leaseUntil!=="string"||!Number.isFinite(Date.parse(r.leaseUntil)))throw bad();t.leaseUntil=r.leaseUntil;},
-  async prepare(t,images,signal){const r=namespace!==undefined?await prepareAzure({...attempt(t),images},namespace,signal):await call("prepare",{...attempt(t),images},signal);if(r.prepared!==true)throw bad();},
-  async register(t,objects,signal){if((await call("register_objects",{...attempt(t),objects},signal)).registered!==true)throw bad();},
+  async prepare(t,images,signal){const r=originCall?await originCall("prepare",{...attempt(t),images},signal):namespace!==undefined?await prepareAzure({...attempt(t),images},namespace,signal):await call("prepare",{...attempt(t),images},signal);if(r.prepared!==true)throw bad();},
+  async register(t,objects,signal){if((await(originCall??call)("register_objects",{...attempt(t),objects},signal)).registered!==true)throw bad();},
   async publish(t,messages,signal){const r=await call("publish",{...attempt(t),messages},signal);if(r.published!==true||typeof r.replay!=="boolean"||!Number.isInteger(r.images))throw bad();return r;},
   async abandon(t,signal){if(typeof(await call("abandon",attempt(t),signal)).abandoned!=="boolean")throw bad();}
  };

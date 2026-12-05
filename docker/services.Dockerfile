@@ -2,6 +2,8 @@
 # The pipeline framework and object store are workspace packages in this repo
 # (packages/pipeline, packages/object-store); no vendored sources are needed.
 FROM oven/bun:1.4.2-slim AS base
+# Receiver ownership uses kernel directory locks, never an unlinkable lockfile.
+RUN test -x /usr/bin/flock
 WORKDIR /app
 COPY LICENSE NOTICE ./
 COPY package.json bun.lock tsconfig.json ./

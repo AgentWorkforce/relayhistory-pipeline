@@ -31,9 +31,9 @@
  *   INGEST_PUBLISH_AZURE_AUTH=sas-socket + INGEST_PUBLISH_AZURE_SAS_SOCKET
  *                                      instead of the key file (never both): an expiring container
  *                                      SAS leased over the pod-local Unix socket (shared/locker.ts
- *                                      sasSocketLease). Publish mode only; GC refuses
- *                                      (azure_sas_gc_unqualified): it deletes versions and is not
- *                                      qualified under SAS.
+ *                                      sasSocketLease). Publish mode only; all Azure GC refuses
+ *                                      before claiming work: durable GC tickets are not yet bound
+ *                                      to the physical account/namespace, under either auth mode.
  *   LOCKER_REGION                     Azure target/frontier region, explicitly required;
  *                                      INGEST_PUBLISH_BUCKET, if set, must equal the container
  *   INGEST_PUBLISH_DATABASE_URL[_FILE] exactly one: postgresql://bulls96_session_ingest:<pw>@host[:port]/db
@@ -70,7 +70,8 @@ import{publicationGcLedger,collectPublicationObject}from'./publication-gc.ts';
 import type{PublicationTarget}from'./publication-protocol.ts';
 import{lockerProvider,type LockerProvider}from'../shared/locker-selection.ts';
 import{azureAccountKey,azureNoRedirectFetch,type AzureBlobSettings}from'../shared/azure-blob-settings.ts';
-import{publicationAzureSettings,azurePublicationEraser}from'./publication-portable-azure.ts';
+import{publicationAzureSettings}from'./publication-portable-azure.ts';
+import{s3PublicationOrigin,azurePublicationOrigin}from'./publication-origin.ts';
 const no=(code:string):never=>{throw Object.assign(Error('publication_'+code),{code:'publication_'+code});};
 const DB_MODES=['local','selfhosted','cloudsql','rds','supabase']as const;
 export type PortableDbMode=typeof DB_MODES[number];
@@ -215,8 +216,9 @@ export function portablePublicationStore(config:PortablePublicationConfig,secret
 export async function runPortablePublicationRuntime(env:NodeJS.ProcessEnv,mode:'publish'|'gc',overrides:PortablePublicationOverrides={},external?:AbortSignal){
  if(!publicationEnabled(env,mode))return{enabled:false as const};
  const config=portablePublicationConfig(env);
- // GC deletes object versions; under SAS it is not qualified, so it refuses before any database or store work.
- if(mode==='gc'&&config.azureSasSocket)no('azure_sas_gc_unqualified');
+ // GC claims/finish bind only container, region and root, not the physical Azure account.
+ // Refuse both auth modes before assets, secrets, database claims or Blob mutations.
+ if(mode==='gc'&&config.provider==='azure')no(config.azureSasSocket?'azure_sas_gc_unqualified':'azure_gc_unqualified');
  const assets=await(overrides.assets??derivedSchemaAssets)();
  if(assets.expected.generation!==config.generation||!assets.expected.names.length||Object.values(assets.verifiers).length!==4||Object.values(assets.verifiers).some(s=>!s?.trim()))no('compiled_generation_mismatch');
  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),config.budgetMs),signal=AbortSignal.any([controller.signal,...(external?[external]:[])]),deadline=Date.now()+config.budgetMs;
@@ -232,12 +234,12 @@ export async function runPortablePublicationRuntime(env:NodeJS.ProcessEnv,mode:'
   // dbMode is one of DB_MODES (a fixed allowlist), never free text.
   await read.queryBounded(`SET LOCAL hoopdb.db_mode='${config.dbMode}';`+Object.values(assets.verifiers).join('\n'),[],context());
   const target:PublicationTarget={bucket:config.bucket,region:config.region,keyRoot:config.keyRoot,generation:config.generation,provider:config.provider,
-   ...(config.storageNamespaceSha256?{storageNamespaceSha256:config.storageNamespaceSha256}:{})};
+   ...(config.storageNamespaceSha256?{storageNamespaceSha256:config.storageNamespaceSha256}:{}),
+   origin:config.provider==='azure'?azurePublicationOrigin(config.azure!,config.region,config.keyRoot,destinationPolicy(env))
+    :s3PublicationOrigin({provider:config.provider as 's3'|'gcs',bucket:config.bucket,region:config.region,keyRoot:config.keyRoot,endpoint:config.endpoint},destinationPolicy(env))};
   const raw=portablePublicationStore(config,secrets,fetcher,overrides);
   if(mode==='publish')return await canonicalPublicationTick({target,rpc:publicationRpc(sql,target),store:()=>raw,...routedRawChunkSealerDeps()},{enabled:true,signal,maxJobMs:config.budgetMs,candidateLimit:config.candidateLimit});
-  const eraser=config.provider==='azure'
-   ?azurePublicationEraser({settings:config.azure!,accountKey:secrets.accountKey!,store:raw,fetcher,signal,deadline})
-   :(overrides.eraser??createS3Eraser)({bucket:config.bucket,region:config.region,endpoint:config.endpoint,credentials:secrets.credentials!,fetch:fetcher});
+  const eraser=(overrides.eraser??createS3Eraser)({bucket:config.bucket,region:config.region,endpoint:config.endpoint,credentials:secrets.credentials!,fetch:fetcher});
   const ledger=publicationGcLedger(sql,target),tickets=await ledger.claim(config.gcLimit,signal);let finished=0;
   for(const ticket of tickets){signal.throwIfAborted();if(!publicationGenerationKey(ticket.key))no('eraser_scope');
    if(await collectPublicationObject(ticket,{ledger,target,store:raw,eraser:{eraseObjectExcept:async(key,version)=>{if(!publicationGenerationKey(key))no('eraser_scope');signal.throwIfAborted();return eraser.eraseObjectExcept(key,version);}}},signal))finished++;
