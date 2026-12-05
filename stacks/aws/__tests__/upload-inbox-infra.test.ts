@@ -1,8 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bucketNotificationConfiguration, sessionPipelineNames } from "../session-pipeline.ts";
 import {
@@ -133,8 +133,8 @@ describe("flag off renders the stack byte-identical", () => {
   // false, and absent with a control-role input present, and compare the full serialized output
   // (every declared resource's props, in declaration order, plus the stage's return value).
   // Keep the complete render matrix out of the child stdout pipe.
-  function readRenderMatrix(script: string): Record<string, unknown> {
-    const dir = mkdtempSync(join(tmpdir(), "upload-inbox-render-"));
+  function readRenderMatrix(script: string, parent: string = tmpdir()): Record<string, unknown> {
+    const dir = mkdtempSync(join(parent, "upload-inbox-render-"));
     const output = join(dir, "renders.json");
     try {
       const child = spawnSync(process.execPath, ["--eval", script], {
@@ -148,30 +148,37 @@ describe("flag off renders the stack byte-identical", () => {
     }
   }
   // The harness itself (D5 port onto main's 651f90472): a complete JSON file is the only accepted result; a failing
-  // child or partial output refuses; the temporary directory is removed on success and on every failure.
+  // child or partial output refuses; the invocation's own temporary directory is removed on success and on every
+  // failure. Each case runs under a PRIVATE parent directory, so another checkout's or CI job's render directory in
+  // the shared tmpdir can never be mistaken for a leak, and the harness provably never touches a sibling's directory.
   describe("render matrix harness", () => {
-    const renderDirs = () => new Set(readdirSync(tmpdir()).filter((n) => n.startsWith("upload-inbox-render-")));
-    const leftBehind = (before: Set<string>) => [...renderDirs()].filter((n) => !before.has(n));
     const W = "import { writeFileSync } from 'node:fs';";
-    it("a complete JSON file is read whole, and its directory is removed", () => {
-      const before = renderDirs();
+    /** Run `check` with a private parent holding one sibling run's directory; after it, only that sibling remains. */
+    const isolated = (check: (parent: string) => void) => {
+      const parent = mkdtempSync(join(tmpdir(), "render-harness-test-"));
+      try {
+        const sibling = mkdtempSync(join(parent, "upload-inbox-render-"));
+        writeFileSync(join(sibling, "renders.json"), "{}");
+        check(parent);
+        expect(readdirSync(parent), "only the sibling's directory may remain").toEqual([basename(sibling)]);
+        expect(readdirSync(sibling)).toEqual(["renders.json"]); // the sibling's contents are untouched
+      } finally {
+        rmSync(parent, { recursive: true, force: true });
+      }
+    };
+    it("a complete JSON file is read whole, and its directory is removed", () => isolated((parent) => {
       const big = "x".repeat(256 * 1024); // larger than one pipe buffer: the file path, not stdout, carries it
-      expect(readRenderMatrix(`${W} writeFileSync(process.env.RENDER_OUTPUT, JSON.stringify({ a: 1, big: 'x'.repeat(${big.length}) }));`)).toEqual({ a: 1, big });
-      expect(leftBehind(before)).toEqual([]);
-    });
-    it("a failing child refuses (even after writing complete output), and its directory is removed", () => {
-      const before = renderDirs();
-      expect(() => readRenderMatrix(`${W} writeFileSync(process.env.RENDER_OUTPUT, '{"a":1}'); process.exit(3);`)).toThrow(/exited with 3/);
-      expect(() => readRenderMatrix(`${W} console.error('render broke'); process.exit(1);`)).toThrow(/render broke/);
-      expect(leftBehind(before)).toEqual([]);
-    });
-    it("partial or missing output refuses (never a silently short matrix), and its directory is removed", () => {
-      const before = renderDirs();
-      expect(() => readRenderMatrix(`${W} writeFileSync(process.env.RENDER_OUTPUT, '{"a":{"b":');`)).toThrow(SyntaxError);
-      expect(() => readRenderMatrix(`${W} writeFileSync(process.env.RENDER_OUTPUT, '');`)).toThrow(SyntaxError);
-      expect(() => readRenderMatrix(`console.log('{"a":1}');`)).toThrow(/ENOENT/); // stdout is never read
-      expect(leftBehind(before)).toEqual([]);
-    });
+      expect(readRenderMatrix(`${W} writeFileSync(process.env.RENDER_OUTPUT, JSON.stringify({ a: 1, big: 'x'.repeat(${big.length}) }));`, parent)).toEqual({ a: 1, big });
+    }));
+    it("a failing child refuses (even after writing complete output), and its directory is removed", () => isolated((parent) => {
+      expect(() => readRenderMatrix(`${W} writeFileSync(process.env.RENDER_OUTPUT, '{"a":1}'); process.exit(3);`, parent)).toThrow(/exited with 3/);
+      expect(() => readRenderMatrix(`${W} console.error('render broke'); process.exit(1);`, parent)).toThrow(/render broke/);
+    }));
+    it("partial or missing output refuses (never a silently short matrix), and its directory is removed", () => isolated((parent) => {
+      expect(() => readRenderMatrix(`${W} writeFileSync(process.env.RENDER_OUTPUT, '{"a":{"b":');`, parent)).toThrow(SyntaxError);
+      expect(() => readRenderMatrix(`${W} writeFileSync(process.env.RENDER_OUTPUT, '');`, parent)).toThrow(SyntaxError);
+      expect(() => readRenderMatrix(`console.log('{"a":1}');`, parent)).toThrow(/ENOENT/); // stdout is never read
+    }));
   });
   const script = `import { writeFileSync } from 'node:fs'; import { mock } from 'bun:test'; import * as E from 'effect/Effect';
     const acct='${accountId}', region='${region}'; const seen=[];
