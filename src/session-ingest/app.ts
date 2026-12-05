@@ -48,7 +48,7 @@ import { AuthError, type VerifiedIdentity } from "../session-read-api/app.ts";
 import { batchIdConflict, BufferLockBusy, ClaimLockBusy, deliverBatch, deliverPrepared, IngestUnavailable, isOrgAdmissionHeld, lockRetryFieldsOf, OrgAdmissionHeld, orgAdmissionHeldFrom, type DeliverDeps } from "./deliver.ts";
 import { prepareForAdmission } from "./admission-core.ts";
 import { clientFields } from "./client-agent.ts";
-import { UPLOAD_DIRECT_OFF, uploadAdmissionStatus, type UploadDirectConfig } from "./upload-admission.ts";
+import { UPLOAD_DIRECT_OFF, uploadAdmissionStatus, uploadDirectAllows, type UploadDirectConfig } from "./upload-admission.ts";
 import { ADMISSION_ACCEPT_VALUE, ADMISSION_HEADER, ADMISSION_LEGACY_REPLAY, ADMISSION_QUEUED, abortPrivacyControl, admissionStatus, beginPrivacyControl, enqueueAdmission, settlePrivacyControl, witnessPrivacyJournal, type AdmissionMessage, type AsyncAdmissionMode, type SyncAdmissionFrozenReceiptMode } from "./async-admission.ts";
 import { LedgerUnavailableError, ORG_ADMISSION_HELD_CODE } from "./ledger.ts";
 import type { DbErrorDiagnosis } from "./db-error-class.ts";
@@ -223,6 +223,8 @@ export interface IngestAppDeps {
    * the upload-admission Lambda (hosted) or the self-host scan, never in this app.
    */
   uploadDirect?: UploadDirectConfig;
+  /** The same consumer's upload witness key passed the local format check. */
+  uploadWitnessConfigured?: boolean;
   /**
    * INGEST_HTTP_ADMISSION_STOPPED_ORGS (http-admission-stop.ts, decision 0005). Absent or empty: nothing
    * changes. A listed org's every HTTP admission entry (batches, turns, recovery) answers 503
@@ -797,7 +799,19 @@ export function createIngestApp(deps: IngestAppDeps) {
     }
   });
 
-  app.get("/v1/delivery/limits", (c) => c.json({ ...advertised, contentEncodings: contentEncodings() }));
+  app.get("/v1/delivery/limits", async (c) => {
+    const limits = { ...advertised, contentEncodings: contentEncodings() };
+    if (c.req.query("directUpload") !== "readiness") return c.json(limits);
+
+    const identity = c.get("identity");
+    const ready = deps.uploadWitnessConfigured === true && uploadDirectAllows(uploadDirect, identity)
+      && await deps.deliver.ledger.directUploadReady?.(identity) === true;
+    c.header("Cache-Control", "private, no-store");
+    return c.json({
+      ...limits,
+      directUpload: { ready, orgId: identity.orgId, workspaceId: identity.workspaceId },
+    });
+  });
 
   // Cloud's deployment-order interlock. This reads an RPC created atomically with the
   // turn-fence tables/functions, so new Worker code against old ingest code OR an old

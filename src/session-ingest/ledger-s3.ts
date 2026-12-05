@@ -958,17 +958,17 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
    * Fail closed: no admission for an org without a valid fence-authority marker (FenceAuthorityDoc): its own
    * per-org marker, or else the deployment-wide one. A present-but-invalid per-org marker refuses outright.
    */
-  async function requireFenceAuthority(orgId: string): Promise<void> {
+  async function requireFenceAuthority(orgId: string, readinessCheck = false): Promise<void> {
     if (opts.fenceAuthority !== "required") return;
     const now = nowMs();
-    if (now < (authorityUntil.get(orgId) ?? -Infinity)) return;
+    if (!readinessCheck && now < (authorityUntil.get(orgId) ?? -Infinity)) return;
     // The deployment-wide stop first: present (valid or not) refuses every org.
     if (await readDoc(store, fenceAuthorityStopKey(keyRoot), validFenceAuthorityStop, "ledger_fence_authority_stopped"))
       throw new LedgerUnavailableError("ledger_fence_authority_stopped");
     const org = await readDoc(store, orgFenceAuthorityKey(keyRoot, orgId), validOrgFenceAuthority, "ledger_fence_authority_invalid");
     if (org) {
       if (org.doc.orgId !== orgId) throw new LedgerUnavailableError("ledger_fence_authority_org_mismatch");
-    } else if (!(await readDoc(store, fenceAuthorityKey(keyRoot), validFenceAuthority, "ledger_fence_authority_invalid"))) {
+    } else if (readinessCheck || !(await readDoc(store, fenceAuthorityKey(keyRoot), validFenceAuthority, "ledger_fence_authority_invalid"))) {
       throw new LedgerUnavailableError("ledger_fence_authority_missing");
     }
     if (opts.ledgerHome) {
@@ -976,8 +976,10 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
       const verdict = ledgerHomeVerdict(home?.doc ?? null, opts.ledgerHome.expect, opts.ledgerHome.required);
       if (verdict !== "ok") throw new LedgerUnavailableError(verdict);
     }
-    if (authorityUntil.size >= 10_000) authorityUntil.clear();
-    authorityUntil.set(orgId, now + authorityTtl);
+    if (!readinessCheck) {
+      if (authorityUntil.size >= 10_000) authorityUntil.clear();
+      authorityUntil.set(orgId, now + authorityTtl);
+    }
   }
 
   const unsupported = (name: string) => async (): Promise<never> => { throw new LedgerUnavailableError(`ledger_s3_unsupported_${name}`); };
@@ -1162,6 +1164,19 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
   };
 
   return {
+    async directUploadReady({ orgId, workspaceId }) {
+      // The hosted HTTP bridge also needs a per-org marker. Use a fresh read so a
+      // warmed claim cache cannot advertise readiness after an operator stop.
+      if (opts.fenceAuthority !== "required") return false;
+      try {
+        assertTenantSegment(keyRoot, orgId);
+        assertTenantSegment(keyRoot, workspaceId);
+        await requireFenceAuthority(orgId, true);
+        return true;
+      } catch {
+        return false;
+      }
+    },
     frozenWitness: unsupported("frozen_witness"),
     frozenReceipt: unsupported("frozen_receipt"),
     sourceControlBegin: unsupported("source_control"),

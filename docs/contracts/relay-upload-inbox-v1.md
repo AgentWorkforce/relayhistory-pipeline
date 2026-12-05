@@ -14,6 +14,30 @@ Test vectors: [`relay-upload-inbox-v1.vectors.json`](relay-upload-inbox-v1.vecto
 
 "Upload inbox" is the name everywhere in this repository. The desktop's local `delivery_quarantine` table is a different thing. So is the `96bulls/upload-inbox/v1` candidate root in `stacks/aws/rhc-auth-store-policy.ts:5` and `stacks/aws/transcript-store.ts:93`, which has no leading dot and belongs to the RHC auth store.
 
+### Issuer readiness check
+
+An issuer can request `GET /v1/delivery/limits?directUpload=readiness` with the
+workspace's normal `rth:sync` credential before signing a direct upload. The
+response adds `directUpload: { ready, orgId, workspaceId }` using the verified
+identity and carries `Cache-Control: private, no-store`. The issuer must match
+both tenant values to its own verified workspace and require `ready: true`.
+A missing field, a false answer, an auth failure or an unavailable response
+gives no authority to sign.
+
+Point the hosted Cloud issuer at the S3-backed Node ingest edge that runs the
+direct upload consumer. The SQL-backed ingest Worker cannot verify that
+consumer's local readiness and does not qualify. The Node service's optional
+`INGEST_EDGE_RTH_VERIFIER=supabase` accepts hosted History credentials only
+on this readiness query. Other routes retain their existing auth.
+
+Readiness requires an enabled consumer scope, a usable local upload witness
+key and a fresh valid per-org fence-authority marker. It checks the deployment
+stop and the ledger home when configured. A deployment-wide marker alone
+does not qualify the per-org HTTP bridge. This is a point-in-time check.
+Promotion still verifies the witness and admission still checks the fence
+when the upload arrives. Ordinary limits requests keep their existing
+response and do no marker reads.
+
 ## 1. Keys
 
 ### Grammar
