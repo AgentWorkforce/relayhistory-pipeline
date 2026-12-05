@@ -121,21 +121,27 @@ describe("skip-current completion-owed guard", () => {
     });
   }, 120_000);
 
-  test("the locked completion-state reads use the invocation's remaining stream budget", async () => {
+  test("the locked completion-state reads use the remaining budget and cannot authorize a skip after expiry", async () => {
     const c = await recoveryRig(true);
     await seedCurrent(c);
     const timeouts: number[] = [];
     const select = c.r.fake.ch.select.bind(c.r.fake.ch);
     c.r.fake.ch.select = (async (query: string, options?: { timeoutMs?: number }) => {
-      if (query.includes(`FROM ${SESSION_STATE_TABLE}`)) timeouts.push(options?.timeoutMs ?? -1);
-      return select(query, options as never);
+      const result = await select(query, options as never);
+      if (query.includes(`FROM ${SESSION_STATE_TABLE}`) && timeouts.length < 2) {
+        timeouts.push(options?.timeoutMs ?? -1);
+        if (timeouts.length === 2) c.clock.ms += 1_235;
+      }
+      return result;
     }) as never;
 
-    const skipped = await c.send({ ...c.message, receiptHandle: "rh-a2" }, MARGIN + 1_234);
+    const expired = await c.send({ ...c.message, receiptHandle: "rh-a2" }, MARGIN + 1_234);
 
-    expect(skipped.result).toEqual({ batchItemFailures: [] });
     expect(timeouts).toEqual([1_234, 1_234]);
-    expect(skipped.lines.some((line) => line.message === "search index skipped")).toBe(true);
+    expect(expired.lines.some((line) => line.message === "search index skipped")).toBe(false);
+    expect(expired.lines.find((line) => line.message === "search index stream deferred, requeued")).toMatchObject({
+      reason: "stream_deferred",
+    });
   }, 120_000);
 
   test("flag off preserves the full no-op reconcile and omits skip telemetry", async () => {

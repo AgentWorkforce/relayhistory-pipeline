@@ -2008,6 +2008,13 @@ async function hostedCompletionStateMiss(
     } catch {
       return "completion_state_unreadable";
     }
+    // A response is not authority to acknowledge after the absolute stream deadline. The transport timeout
+    // bounds an individual request but can resolve at (or just beyond) that deadline; recheck the shared clock
+    // after every await before accepting either a clean row or the absence of a historical row.
+    if (state.deadline) {
+      const afterRead = state.deadline.at - (state.deadline.now ?? Date.now)();
+      if (!Number.isFinite(afterRead) || afterRead <= 0) return "completion_state_unreadable";
+    }
     if (!Array.isArray(rows)) return "completion_state_unreadable";
     const row = rows[0];
     if (row === undefined) continue;
