@@ -102,9 +102,10 @@ The eraser role needs (the administrator creates it; nothing here does):
   since Pod Identity sessions carry session tags);
 - S3: `s3:ListBucketVersions` on the bucket with `s3:prefix` `<keyRoot>/*`, and
   `s3:DeleteObjectVersion` on `<bucket>/<keyRoot>/*`. The verification listing needs nothing more;
-- OpenSearch: `es:ESHttpPost` on `domain/<name>/<prefix>-*` (the adapter sends only
-  `POST <index>/_delete_by_query?refresh=true&conflicts=proceed`), and an FGAC role mapped to
-  the role ARN with, on `<prefix>-*` only, `indices:data/write/delete/byquery`,
+- OpenSearch: `es:ESHttpPost` on `domain/<name>/<prefix>-*/_delete_by_query` only (the adapter
+  sends only `POST <index>/_delete_by_query?refresh=true&conflicts=proceed`; the endpoint-scoped
+  resource keeps the role from indexing or updating documents even without FGAC), and, with FGAC,
+  a role mapped to only the role ARN with, on `<prefix>-*` only, `indices:data/write/delete/byquery`,
   `indices:data/write/bulk*`, `indices:data/write/delete`, `indices:data/read/search*`,
   `indices:data/read/scroll*` and `indices:admin/refresh*`, plus cluster
   `indices:data/write/bulk`. Delete-by-query runs its own scrolled search and bulk deletes under
