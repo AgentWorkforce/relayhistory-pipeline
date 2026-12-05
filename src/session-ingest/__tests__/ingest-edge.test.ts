@@ -279,12 +279,21 @@ describe("hosted issuer readiness on the self-host ingest service", () => {
       });
       expect((await fetch(`${origin}/v1/delivery/limits`, { headers })).status).toBe(401);
       if (witnessKey === validKey) {
+        const limitsUrl = `${origin}/v1/delivery/limits`;
+        const forgedTenant = await fetch(`${limitsUrl}?directUpload=readiness&orgId=other-org&workspaceId=other-workspace`, { headers });
+        expect(forgedTenant.status).toBe(200);
+        expect((await json(forgedTenant)).directUpload).toEqual({
+          ready: true, orgId: TENANT.orgId, workspaceId: TENANT.workspaceId,
+        });
+        expect((await fetch(`${limitsUrl}?directUpload=off`, { headers })).status).toBe(401);
+        expect((await fetch(`${limitsUrl}?directUpload=readiness`, { headers, method: "POST" })).status).toBe(405);
+        expect((await fetch(`${origin}/v1/delivery/batches?directUpload=readiness`, { headers, method: "POST" })).status).toBe(401);
         await store.delete(markerKey);
         const unmarked = await fetch(`${origin}/v1/delivery/limits?directUpload=readiness`, { headers });
         expect((await json(unmarked)).directUpload).toMatchObject({ ready: false });
       }
     }
-    expect(verifier.calls).toHaveLength(4);
+    expect(verifier.calls).toHaveLength(5);
     expect(rc.calls).toHaveLength(0);
   });
 });
