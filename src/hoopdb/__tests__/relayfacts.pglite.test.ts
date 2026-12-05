@@ -352,7 +352,7 @@ describe("20261105062090 relayfacts operator erase", () => {
     // workspace readers) 20261105062180 (claims scheduler), 20261105062190 (the priority-first
     // advisories reader), 20261105062200 (session list readiness), 20261105062210 (T2 staged ACK) and 20261105062220 (the
     // advisory instance).
-    expect(Object.keys(MIGRATION_SENTINELS).filter((k) => k.startsWith("upstream:") && k > ERASE_STEP)).toEqual([USER_ERASE_STEP, STAGING_STEP, CUTOVER_STEP, CUTOVER_REVISION_STEP, STAGED_FACTS_STEP, CLAIMS_STEP, INTEL_CONTROLS_STEP, INTEL_WORKSPACE_STEP, SCHEDULER_STEP, ADVISORY_PRIORITY_STEP, LIST_READINESS_STEP, T2_STEP, ADVISORY_INSTANCE_STEP, SEARCH_STAGE_STEP, HOLD_STEP, CUSTOM_PLANS_STEP, HISTORY_STEP, PAGE_KEYSET_STEP, "upstream:20261204201052_transcript_search_relevance.sql", PUB_AZURE_STEP, OP_AZURE_STEP, NS_AZURE_STEP, ORIGIN_STEP]);
+    expect(Object.keys(MIGRATION_SENTINELS).filter((k) => k.startsWith("upstream:") && k > ERASE_STEP)).toEqual([USER_ERASE_STEP, STAGING_STEP, CUTOVER_STEP, CUTOVER_REVISION_STEP, STAGED_FACTS_STEP, CLAIMS_STEP, INTEL_CONTROLS_STEP, INTEL_WORKSPACE_STEP, SCHEDULER_STEP, ADVISORY_PRIORITY_STEP, LIST_READINESS_STEP, T2_STEP, ADVISORY_INSTANCE_STEP, SEARCH_STAGE_STEP, HOLD_STEP, CUSTOM_PLANS_STEP, HISTORY_STEP, PAGE_KEYSET_STEP, "upstream:20261204201052_transcript_search_relevance.sql", PUB_AZURE_STEP, OP_AZURE_STEP, NS_AZURE_STEP, ORIGIN_STEP, "upstream:20261205174330_publication_azure_gc.sql"]);
     expect(RUNTIME_APPLICATION_FUNCTIONS.filter((f) => f.startsWith("sessions.relayfacts_evidence_"))).toEqual([]);
     for (const fn of [ERASE, GUARD]) {
       const r = (await db.query<{ secdef: boolean; cfg: string[]; public_exec: boolean }>(
@@ -480,7 +480,7 @@ const NS_AZURE_DOWN = read("supabase/rollbacks/20261205174328_publication_azure_
 const ORIGIN_STEP = "upstream:20261205174329_publication_gc_origin.sql";
 const originOff = async (db: PGlite) => {
   if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", [ORIGIN_STEP])).rows.length)
-    await db.exec(read("supabase/rollbacks/20261205174329_publication_gc_origin.down.sql"));
+    { if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174330_publication_azure_gc.sql'")).rows.length) await db.exec(read("supabase/rollbacks/20261205174330_publication_azure_gc.down.sql")); await db.exec(read("supabase/rollbacks/20261205174329_publication_gc_origin.down.sql")); }
 };
 const PAGE_KEYSET_DOWN = read("supabase/rollbacks/20261105062350_buffered_search_feed_page_keyset.down.sql");
 // 20261105062340 (the per-org erasure history) sits above 062330: its down runs before 062330's.
@@ -535,7 +535,7 @@ describe("20261105062100 relayfacts user erase", () => {
     expect((await db.query<{ applied: boolean }>(MIGRATION_SENTINELS[USER_ERASE_STEP]!.sql)).rows[0]!.applied).toBe(true);
     // 20261105062110 (search reconcile staging), then 062120 and 062130 (analysis org S3 cutover), then 062140 (staged output
     // facts) 062150 (relayfacts claims), 062160 (session intel controls) 062170 (session intel workspace readers) 062180 (claims scheduler), 062190 (priority-first advisories reader), 062200 (session list readiness), 062210 (T2 staged ACK) and 062220 (the advisory instance), are the upstream steps later than 062100.
-    expect(Object.keys(MIGRATION_SENTINELS).filter((k) => k.startsWith("upstream:") && k > USER_ERASE_STEP)).toEqual([STAGING_STEP, CUTOVER_STEP, CUTOVER_REVISION_STEP, STAGED_FACTS_STEP, CLAIMS_STEP, INTEL_CONTROLS_STEP, INTEL_WORKSPACE_STEP, SCHEDULER_STEP, ADVISORY_PRIORITY_STEP, LIST_READINESS_STEP, T2_STEP, ADVISORY_INSTANCE_STEP, SEARCH_STAGE_STEP, HOLD_STEP, CUSTOM_PLANS_STEP, HISTORY_STEP, PAGE_KEYSET_STEP, "upstream:20261204201052_transcript_search_relevance.sql", PUB_AZURE_STEP, OP_AZURE_STEP, NS_AZURE_STEP, ORIGIN_STEP]);
+    expect(Object.keys(MIGRATION_SENTINELS).filter((k) => k.startsWith("upstream:") && k > USER_ERASE_STEP)).toEqual([STAGING_STEP, CUTOVER_STEP, CUTOVER_REVISION_STEP, STAGED_FACTS_STEP, CLAIMS_STEP, INTEL_CONTROLS_STEP, INTEL_WORKSPACE_STEP, SCHEDULER_STEP, ADVISORY_PRIORITY_STEP, LIST_READINESS_STEP, T2_STEP, ADVISORY_INSTANCE_STEP, SEARCH_STAGE_STEP, HOLD_STEP, CUSTOM_PLANS_STEP, HISTORY_STEP, PAGE_KEYSET_STEP, "upstream:20261204201052_transcript_search_relevance.sql", PUB_AZURE_STEP, OP_AZURE_STEP, NS_AZURE_STEP, ORIGIN_STEP, "upstream:20261205174330_publication_azure_gc.sql"]);
     expect(RUNTIME_APPLICATION_FUNCTIONS.filter((f) => f.startsWith("sessions.relayfacts_user_erase_"))).toEqual([]);
     for (const fn of [USER_ERASE, USER_ERASE_LOCK, USER_ERASE_GUARD]) {
       const r = (await db.query<{ secdef: boolean; cfg: string[]; public_exec: boolean }>(

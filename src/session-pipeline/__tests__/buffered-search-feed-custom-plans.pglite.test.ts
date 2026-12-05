@@ -34,7 +34,7 @@ const PAGE_KEYSET_DOWN = "supabase/rollbacks/20261105062350_buffered_search_feed
 const HISTORY_DOWN = "supabase/rollbacks/20261105062340_ingest_org_erasure_history.down.sql";
 const laterOff = async (db: PGlite) => {
   if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174329_publication_gc_origin.sql'")).rows.length)
-    await db.exec(read("supabase/rollbacks/20261205174329_publication_gc_origin.down.sql"));
+    { if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174330_publication_azure_gc.sql'")).rows.length) await db.exec(read("supabase/rollbacks/20261205174330_publication_azure_gc.down.sql")); await db.exec(read("supabase/rollbacks/20261205174329_publication_gc_origin.down.sql")); }
   if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174328_publication_azure_namespace.sql'")).rows.length)
     await db.exec(read("supabase/rollbacks/20261205174328_publication_azure_namespace.down.sql"));
   if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174327_operator_azure_namespace.sql'")).rows.length)

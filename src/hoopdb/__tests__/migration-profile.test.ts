@@ -2743,7 +2743,18 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
       const open = src.indexOf(tag, start) + tag.length;
       return src.slice(open, src.indexOf(tag, open));
     };
-    // 174329 is newest and this fixture has no retained publication generations or objects.
+    // 174330 is newest: 174329's down refuses (55000) while it is applied; its down restores the exact 174329 GC
+    // bodies (Azure publication GC refused again).
+    const AZGC = "upstream:20261205174330_publication_azure_gc.sql";
+    expect(await names()).toContain(AZGC);
+    expect((await failure(rollback("20261205174329_publication_gc_origin.down.sql")))?.code).toBe("55000");
+    await rollback("20261205174330_publication_azure_gc.down.sql");
+    expect(await names()).not.toContain(AZGC);
+    expect((await procSrc("sessions.ingest_publication_gc_claim_origin(jsonb,text,text)")).s)
+      .toBe(bodyOf("20261205174329_publication_gc_origin.sql", "ingest_publication_gc_claim_origin", "$gc_claim$"));
+    expect((await procSrc("sessions.ingest_publication_gc_finish_origin(jsonb,text,text)")).s)
+      .toBe(bodyOf("20261205174329_publication_gc_origin.sql", "ingest_publication_gc_finish_origin", "$gc_finish$"));
+    // 174329 is now newest and this fixture has no retained publication generations or objects.
     const ORIGIN = "upstream:20261205174329_publication_gc_origin.sql";
     expect(await names()).toContain(ORIGIN);
     expect((await failure(rollback("20261205174328_publication_azure_namespace.down.sql")))?.code).toBe("55000");

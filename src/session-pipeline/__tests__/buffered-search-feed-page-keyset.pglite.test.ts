@@ -39,7 +39,7 @@ const NS_AZURE_DOWN = read("supabase/rollbacks/20261205174328_publication_azure_
 const ORIGIN_STEP = "upstream:20261205174329_publication_gc_origin.sql";
 const originOff = async (db: PGlite) => {
   if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", [ORIGIN_STEP])).rows.length)
-    await db.exec(read("supabase/rollbacks/20261205174329_publication_gc_origin.down.sql"));
+    { if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174330_publication_azure_gc.sql'")).rows.length) await db.exec(read("supabase/rollbacks/20261205174330_publication_azure_gc.down.sql")); await db.exec(read("supabase/rollbacks/20261205174329_publication_gc_origin.down.sql")); }
 };
 const PUB_AZURE_DOWN = read("supabase/rollbacks/20261205174326_ingest_publication_azure_provider.down.sql");
 const ORIGINAL = read("supabase/migrations/20261105043870_buffered_search_feed_cursor.sql");

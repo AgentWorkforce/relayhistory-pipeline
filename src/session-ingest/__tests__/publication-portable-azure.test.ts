@@ -198,52 +198,60 @@ test("disabled Azure runtime does not touch config, secret, pool or factories", 
   expect(calls).toBe(0);
 });
 
-test("Azure GC refuses two physical accounts sharing a container/root before claims, markers or completion", async () => fixture(async ({ fake, env }) => {
+test("174330: Azure GC sends its own namespace origin; a second account sharing the container/root gets no ticket and is never touched", async () => fixture(async ({ fake, env }) => {
   const original = "original bytes in the first physical account";
   fake.put(KEY, original);
   const other = new FakeAzureBlob({ account: "otheracct", container: fake.container, accountKey: fake.accountKey });
   const ticket: PublicationGcTicket = { key: KEY, sha256: sha(original), bytes: Buffer.byteLength(original), kind: "raw", uploadGeneration: GENERATION,
     leaseToken: "20000000-0000-4000-8000-000000000002", rowVersion: "1", schemaGeneration: "a".repeat(64), bucket: fake.container, region: "eastus2", keyRoot: "96bulls" };
   const before = structuredClone(fake.records);
-  const namespaces = new Set<string>();
-  // The second account deliberately has no original object. Before the fence, the
-  // container/root-only ticket could create a marker there and finish while A survived.
-  for (const selected of [other, fake]) {
-    const target = { ...env, LOCKER_AZURE_ACCOUNT: selected.account, INGEST_PUBLISH_AZURE_ACCOUNT: selected.account,
-      LOCKER_ENDPOINT: `http://127.0.0.1:1/${selected.account}`, INGEST_PUBLISH_AZURE_ENDPOINT: `http://127.0.0.1:1/${selected.account}`, INGEST_PUBLICATION_GC_ENABLED: "true" };
-    namespaces.add(portablePublicationConfig(target).storageNamespaceSha256!);
-    const calls = { assets: 0, pools: 0, queries: 0, claims: 0, finishes: 0, stores: 0, fetches: 0 };
-    const pool = () => {
-      calls.pools++;
-      return { options: { connectionTimeoutMillis: 1000 }, on() { return this; }, async end() {},
-        connect(cb: any) { cb(undefined, { on() {}, removeListener() {}, release() {}, query(q: any) { queueMicrotask(() => {
-          calls.queries++;
-          if (q.text === INGEST_LOGIN_IDENTITY_SQL) q.emit("row", { session_user: "bulls96_session_ingest", current_user: "bulls96_session_ingest", role_setting: "none", server_version: 160015, backend_user: "bulls96_session_ingest" });
-          else if (q.text === INGEST_LOGIN_PG16_SQL) q.emit("row", { system_user: "scram-sha-256:bulls96_session_ingest" });
-          else if (q.text.includes("ingest_publication_gc_claim")) { calls.claims++; q.emit("row", { result: { tickets: [ticket] } }); }
-          else if (q.text.includes("ingest_publication_gc_finish")) { calls.finishes++; q.emit("row", { result: { finished: true } }); }
-          q.emit("end");
-        }); } }); } } as any;
-    };
-    await expect(runPortablePublicationRuntime(target, "gc", {
-      assets: async () => { calls.assets++; return { expected: { names: ["fixture"], generation: "a".repeat(64) }, verifiers: { searchWorker: "SELECT 1", tokenVerifier: "SELECT 1", ingestSeeder: "SELECT 1", ingest: "SELECT 1" } } as any; },
+  const targetOf = (selected: FakeAzureBlob) => ({ ...env, LOCKER_AZURE_ACCOUNT: selected.account, INGEST_PUBLISH_AZURE_ACCOUNT: selected.account,
+    LOCKER_ENDPOINT: `http://127.0.0.1:1/${selected.account}`, INGEST_PUBLISH_AZURE_ENDPOINT: `http://127.0.0.1:1/${selected.account}`, INGEST_PUBLICATION_GC_ENABLED: "true" });
+  // The generation was born in the FIRST account: its stored origin is that account's namespace digest.
+  const born = portablePublicationConfig(targetOf(fake)).storageNamespaceSha256!;
+  const sent: Array<[unknown, unknown]> = [];
+  const run = async (selected: FakeAzureBlob) => {
+    const target = targetOf(selected);
+    const calls = { claims: 0, finishes: 0 };
+    const pool = () => ({ options: { connectionTimeoutMillis: 1000 }, on() { return this; }, async end() {},
+      connect(cb: any) { cb(undefined, { on() {}, removeListener() {}, release() {}, query(q: any) { queueMicrotask(() => {
+        if (q.text === INGEST_LOGIN_IDENTITY_SQL) q.emit("row", { session_user: "bulls96_session_ingest", current_user: "bulls96_session_ingest", role_setting: "none", server_version: 160015, backend_user: "bulls96_session_ingest" });
+        else if (q.text === INGEST_LOGIN_PG16_SQL) q.emit("row", { system_user: "scram-sha-256:bulls96_session_ingest" });
+        else if (q.text.includes("ingest_publication_gc_claim")) {
+          // Emulates 174330: a ticket only when the caller's provider and origin equal the generation's stored origin.
+          calls.claims++; sent.push([q.values?.[1], q.values?.[2]]);
+          q.emit("row", { result: { tickets: q.values?.[1] === "azure" && q.values?.[2] === born ? [ticket] : [] } });
+        }
+        else if (q.text.includes("ingest_publication_gc_finish")) { calls.finishes++; q.emit("row", { result: { finished: true } }); }
+        q.emit("end");
+      }); } }); } } as any);
+    const result = await runPortablePublicationRuntime(target, "gc", {
+      assets: async () => ({ expected: { names: ["fixture"], generation: "a".repeat(64) }, verifiers: { searchWorker: "SELECT 1", tokenVerifier: "SELECT 1", ingestSeeder: "SELECT 1", ingest: "SELECT 1" } } as any),
       pool,
-      azureStore: () => { calls.stores++; return portablePublicationStore(portablePublicationConfig(target), portablePublicationSecrets(portablePublicationConfig(target), target), selected.fetch); },
-      fetcher: (async (input, init) => { calls.fetches++; return selected.fetch(input, init); }) as typeof fetch,
-    })).rejects.toMatchObject({ code: "publication_azure_gc_unqualified" });
-    expect(calls).toEqual({ assets: 0, pools: 0, queries: 0, claims: 0, finishes: 0, stores: 0, fetches: 0 });
-    expect(fake.records).toEqual(before);
-    expect(other.records).toEqual([]);
-    expect(fake.requests).toEqual([]);
-    expect(other.requests).toEqual([]);
-  }
-  expect(namespaces.size).toBe(2);
+      azureStore: () => portablePublicationStore(portablePublicationConfig(target), portablePublicationSecrets(portablePublicationConfig(target), target), selected.fetch),
+      fetcher: selected.fetch,
+    });
+    return { result, calls };
+  };
+  const b = await run(other);
+  expect(b.calls).toEqual({ claims: 1, finishes: 0 });
+  expect(b.result).toMatchObject({ enabled: true, examined: 0, finished: 0 });
+  expect(sent[0]![0]).toBe("azure");
+  expect(sent[0]![1]).toBe(portablePublicationConfig(targetOf(other)).storageNamespaceSha256);
+  expect(sent[0]![1]).not.toBe(born);
+  // Refused before any mutation: no Blob request in either account, the first account's object untouched.
+  expect(other.requests).toEqual([]);
+  expect(fake.requests).toEqual([]);
+  expect(fake.records).toEqual(before);
+  expect(other.records).toEqual([]);
 }));
 
-test("Azure publication GC ledger refuses before issuing a claim SQL call", async () => {
+test("publication GC ledger without a process-trusted origin refuses before issuing a claim SQL call (every provider)", async () => {
   let queries = 0;
-  expect(code(() => publicationGcLedger({ queryBounded: async () => { queries++; return { rows: [] }; } } as any,
-    { bucket: "same-container", region: "eastus2", keyRoot: "96bulls", generation: "a".repeat(64), provider: "azure", storageNamespaceSha256: "b".repeat(64) }))).toBe("publication_azure_gc_unqualified");
+  for (const provider of ["azure", "s3"] as const)
+    expect(code(() => publicationGcLedger({ queryBounded: async () => { queries++; return { rows: [] }; } } as any,
+      { bucket: "same-container", region: "eastus2", keyRoot: "96bulls", generation: "a".repeat(64), provider,
+        ...(provider === "azure" ? { storageNamespaceSha256: "b".repeat(64) } : {}) }))).toBe("publication_gc_origin_required");
   expect(queries).toBe(0);
 });
 

@@ -739,6 +739,10 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     evidence: "immutable generation-origin table and trigger, and all six origin-qualified publication/GC registration entry points",
     sql: "SELECT to_regclass('sessions.ingest_publication_generation_origins') IS NOT NULL AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('sessions.ingest_publication_generation_origins') AND tgname='ingest_publication_origin_immutable' AND tgenabled='O' AND NOT tgisinternal) AND to_regprocedure('sessions.ingest_publication_claim_origin(jsonb,text,text)') IS NOT NULL AND to_regprocedure('sessions.ingest_publication_prepare_origin(jsonb,text,text)') IS NOT NULL AND to_regprocedure('sessions.ingest_publication_register_objects_origin(jsonb,text,text)') IS NOT NULL AND to_regprocedure('sessions.ingest_publication_gc_claim_origin(jsonb,text,text)') IS NOT NULL AND to_regprocedure('sessions.ingest_publication_gc_finish_origin(jsonb,text,text)') IS NOT NULL AND to_regprocedure('sessions.session_publication_register_object_origin(jsonb,text,text)') IS NOT NULL AS applied",
   },
+  "upstream:20261205174330_publication_azure_gc.sql": {
+    evidence: "both origin-bound publication GC entry points present without the Azure refusal (Azure GC qualified on the stored origin)",
+    sql: "SELECT (SELECT count(*) FROM pg_proc WHERE oid IN(to_regprocedure('sessions.ingest_publication_gc_claim_origin(jsonb,text,text)'),to_regprocedure('sessions.ingest_publication_gc_finish_origin(jsonb,text,text)')) AND prosecdef AND prosrc NOT LIKE '%Azure GC is not qualified%')=2 AS applied",
+  },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",
     sql: "SELECT to_regprocedure('sessions.coordination_advisor_write_facts_v1(text,text,timestamptz,timestamptz,text,integer)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisories_recent_v1(text,text,timestamptz)') IS NOT NULL AS applied",

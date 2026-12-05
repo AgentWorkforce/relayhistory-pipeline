@@ -107,6 +107,7 @@ describe("unified sessions function-boundary generator", () => {
       "supabase/rollbacks/20261205174327_operator_azure_namespace.down.sql",
       "supabase/rollbacks/20261205174328_publication_azure_namespace.down.sql",
       "supabase/rollbacks/20261205174329_publication_gc_origin.down.sql",
+      "supabase/rollbacks/20261205174330_publication_azure_gc.down.sql",
     ]);
   });
 

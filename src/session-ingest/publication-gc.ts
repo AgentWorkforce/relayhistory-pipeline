@@ -27,9 +27,7 @@ export interface PublicationGcLedger{claim(limit:number,signal:AbortSignal):Prom
 const ledgerTargets=new WeakMap<PublicationGcLedger,Readonly<PublicationTarget>>();
 export function publicationGcLedger(db:SemanticBoundedSql,configuredTarget:PublicationTarget):PublicationGcLedger{
  const target:PublicationTarget=Object.freeze({...configuredTarget});
- // The durable GC protocol has no physical Azure namespace in its claim/finish binding.
- // Keep direct callers fail-closed as well as the portable process entrypoint.
- if(target.provider==='azure')throw Object.assign(Error('publication_azure_gc_unqualified'),{code:'publication_azure_gc_unqualified'});
+ // Azure (174330): claim/finish bind the stored origin, the 174328 namespace digest, like S3/GCS origins.
  if(!/^[a-f0-9]{64}$/.test(target.generation))no();
  if(!publicationStoreOrigin(target))throw Object.assign(Error('publication_gc_origin_required'),{code:'publication_gc_origin_required'});
  const originCall=publicationOriginRpcCaller(db,target);

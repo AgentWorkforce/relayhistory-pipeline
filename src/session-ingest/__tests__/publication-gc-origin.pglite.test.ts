@@ -14,6 +14,7 @@ import { batch, record, TENANT } from "./support.ts";
 import { orderedFixtureLedger, initializeFixtureSeatClock } from "./ordered-support.ts";
 import { createS3Store } from "../../../packages/object-store/src/index.ts";
 import { MinioShapedS3 } from "./portable-fakes.ts";
+import { azurePublicationOrigin } from "../publication-origin.ts";
 const root = join(import.meta.dir, "../../..");
 const read = (p: string) => readFileSync(join(root, p), "utf8");
 const GEN = "a".repeat(64), ORIGIN = "b".repeat(64), OTHER = "c".repeat(64), BUCKET = "fixture", REGION = "us-east-1";
@@ -143,15 +144,84 @@ test("legacy raw-before-prepare and late qualified prepare/register never create
     await expect(call("gc_finish", { generation: GEN })).rejects.toMatchObject({ code: "55000" });
     expect(await snapshot(t)).toEqual(before);
 }, 60000);
-test("Azure GC refuses even a bound imageless builder without changing its head, generation or object lease", async () => {
-    const t = await claim("azure");
-    await call("register_objects", { ...base(t), objects: [raw(t)] }, "azure");
+// 174330: the Azure origin is the 174328 namespace digest (account, container, normalized endpoint, key root). Two
+// accounts with the SAME container name, and the same account behind a private endpoint, are different origins.
+const AZ = {
+    a: azurePublicationOrigin({ account: "acctone", container: BUCKET }, REGION, "96bulls").sha256,
+    b: azurePublicationOrigin({ account: "accttwo", container: BUCKET }, REGION, "96bulls").sha256,
+    pe: azurePublicationOrigin({ account: "acctone", container: BUCKET, endpoint: "https://acctone.privatelink.blob.core.windows.net" }, REGION, "96bulls").sha256,
+};
+test("174330: Azure GC is qualified on the stored origin; another account or endpoint with the same container name is refused before any mutation", async () => {
+    expect(new Set(Object.values(AZ)).size).toBe(3);
+    const t = await claim("azure", AZ.a);
+    const g = t.heads[0].generation;
+    expect((await q("SELECT storage_provider,storage_origin_sha256 FROM sessions.ingest_publication_generation_origins WHERE generation=$1", [g])).rows).toEqual([{ storage_provider: "azure", storage_origin_sha256: AZ.a }]);
+    expect(await call("register_objects", { ...base(t), objects: [raw(t)] }, "azure", AZ.a)).toEqual({ registered: true });
+    await call("abandon", base(t));
+    const before = await snapshot(t);
+    // Same container name ("fixture"), other account / private endpoint, other provider: no ticket, nothing leased.
+    for (const [provider, origin] of [["azure", AZ.b], ["azure", AZ.pe], ["s3", AZ.a]] as const)
+        expect(await call("gc_claim", gc, provider, origin)).toEqual({ tickets: [] });
+    expect(await snapshot(t)).toEqual(before);
+    const tickets = (await call("gc_claim", gc, "azure", AZ.a)).tickets;
+    expect(tickets).toHaveLength(1);
+    expect(tickets[0]).toMatchObject({ provider: "azure", originSha256: AZ.a });
+    const o = tickets[0], finish = {
+        generation: GEN, key: o.key, leaseToken: o.leaseToken, rowVersion: o.rowVersion, barrierVersionId: "2026-12-05T00:00:00.0000000Z", bucket: BUCKET, region: REGION, keyRoot: "96bulls"
+    };
+    const leased = await snapshot(t);
+    // Finish refuses (40001) another account/endpoint and a foreign active target, with the row unchanged.
+    for (const [edit, origin] of [[{}, AZ.b], [{}, AZ.pe], [{ bucket: "foreign" }, AZ.a], [{ keyRoot: "foreign" }, AZ.a]] as const)
+        await expect(call("gc_finish", { ...finish, ...edit }, "azure", origin)).rejects.toMatchObject({ code: "40001" });
+    expect(await snapshot(t)).toEqual(leased);
+    // Lease fence preserved: a stale lease token is refused.
+    await expect(call("gc_finish", { ...finish, leaseToken: "00000000-0000-4000-8000-000000000000" }, "azure", AZ.a)).rejects.toMatchObject({ code: "40001" });
+    expect(await call("gc_finish", finish, "azure", AZ.a)).toEqual({ finished: true });
+    expect(await call("gc_finish", finish, "azure", AZ.a)).toEqual({ finished: true });
+    expect((await q("SELECT cleanup_state,barrier_version_id FROM sessions.ingest_publication_objects WHERE object_key=$1", [o.key])).rows).toEqual([{ cleanup_state: "redacted", barrier_version_id: finish.barrierVersionId }]);
+}, 60000);
+test("174330: an unknown (pre-origin) Azure builder stays quarantined: no ticket, head, generation and lease unchanged", async () => {
+    const t = await claim();
+    await call("register_objects", { ...base(t), objects: [raw(t)] });
     await q("UPDATE sessions.ingest_publication_heads SET build_lease_until=clock_timestamp()-interval'1 second' WHERE generation=$1", [t.heads[0].generation]);
     const before = await snapshot(t);
-    await expect(call("gc_claim", gc, "azure")).rejects.toMatchObject({ code: "55000" });
-    expect(await call("gc_claim", gc, "s3")).toEqual({ tickets: [] });
+    for (const origin of Object.values(AZ)) expect(await call("gc_claim", gc, "azure", origin)).toEqual({ tickets: [] });
     expect(await snapshot(t)).toEqual(before);
 }, 60000);
+test("174330 down: guarded (ledger, own checksum, no later step) and restores the exact 174329 bodies (Azure GC refused again)", async () => {
+    const original = db;
+    db = await database();
+    const STEP = "20261205174330_publication_azure_gc.sql", DOWN = read("supabase/rollbacks/20261205174330_publication_azure_gc.down.sql");
+    const sha = (f: string) => createHash("sha256").update(read("supabase/migrations/" + f)).digest("hex");
+    const source = async () => (await q("SELECT string_agg(prosrc,'|' ORDER BY proname) s FROM pg_proc WHERE oid IN(to_regprocedure('sessions.ingest_publication_gc_claim_origin(jsonb,text,text)'),to_regprocedure('sessions.ingest_publication_gc_finish_origin(jsonb,text,text)'))")).rows[0].s;
+    try {
+        await expect(db.exec(DOWN)).rejects.toMatchObject({ code: "55000" });
+        await db.exec("ROLLBACK");
+        await q("CREATE TABLE sessions.__96bulls_migrations(name text PRIMARY KEY,sha256 text NOT NULL)");
+        await q("INSERT INTO sessions.__96bulls_migrations VALUES($1,$2),($3,$4)", ["upstream:" + MIGRATION, sha(MIGRATION), "upstream:" + STEP, "0".repeat(64)]);
+        await expect(db.exec(DOWN)).rejects.toMatchObject({ code: "55000" });
+        await db.exec("ROLLBACK");
+        await q("UPDATE sessions.__96bulls_migrations SET sha256=$2 WHERE name=$1", ["upstream:" + STEP, sha(STEP)]);
+        await q("INSERT INTO sessions.__96bulls_migrations VALUES('upstream:20261205999999_later.sql',$1)", ["0".repeat(64)]);
+        await expect(db.exec(DOWN)).rejects.toMatchObject({ code: "55000" });
+        await db.exec("ROLLBACK");
+        await q("DELETE FROM sessions.__96bulls_migrations WHERE name='upstream:20261205999999_later.sql'");
+        expect(await source()).not.toContain("Azure GC is not qualified");
+        await db.exec(DOWN);
+        const restored = await source();
+        expect(restored.match(/Azure GC is not qualified/g)).toHaveLength(2);
+        // Byte-identical to the 174329 bodies (prosrc is the text between each body's dollar tags).
+        const m9 = read("supabase/migrations/" + MIGRATION);
+        const inner = (tag: string) => { const x = m9.match(new RegExp(`AS \\$${tag}\\$([\\s\\S]*?)\\$${tag}\\$;`, "g")); expect(x).toHaveLength(1); return x![0].replace(`AS $${tag}$`, "").replace(new RegExp(`\\$${tag}\\$;$`), ""); };
+        expect(restored).toBe(inner("gc_claim") + "|" + inner("gc_finish"));
+        expect((await q("SELECT name FROM sessions.__96bulls_migrations ORDER BY name")).rows.map((r: any) => r.name)).toEqual(["upstream:" + MIGRATION]);
+        await expect(call("gc_claim", gc, "azure", AZ.a)).rejects.toMatchObject({ code: "55000" });
+    }
+    finally {
+        await db.close();
+        db = original;
+    }
+}, 120000);
 test("origin table and private bodies are not runtime grants; role verifier requires the installed boundary", async () => {
     for (const role of ["bulls96_session_ingest", "service_role", "search_consumer_runtime"]) {
         expect((await q("SELECT has_table_privilege($1,'sessions.ingest_publication_generation_origins','SELECT,INSERT,UPDATE,DELETE')v", [role])).rows[0].v).toBe(false);

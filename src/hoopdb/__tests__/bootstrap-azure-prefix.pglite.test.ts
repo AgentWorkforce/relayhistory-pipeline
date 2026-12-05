@@ -84,7 +84,7 @@ test("exact Azure prefix/down boundaries accept valid ACLs and still reject miss
       await refused(`REVOKE EXECUTE ON FUNCTION sessions.${fn} FROM bulls96_session_ingest`, ingestVerify, "55000");
     }
 
-    await db.exec(read("supabase/rollbacks/20261205174329_publication_gc_origin.down.sql"));
+    { if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174330_publication_azure_gc.sql'")).rows.length) await db.exec(read("supabase/rollbacks/20261205174330_publication_azure_gc.down.sql")); await db.exec(read("supabase/rollbacks/20261205174329_publication_gc_origin.down.sql")); }
     await verify(); // Empty-fixture rollback restores the 174328 role boundary.
     await db.exec(read("supabase/rollbacks/20261205174328_publication_azure_namespace.down.sql"));
     await verify(); // Back to 174327 with stamp but no read grant.

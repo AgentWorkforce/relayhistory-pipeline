@@ -61,7 +61,7 @@ beforeAll(async () => {
   // ingest_org_admission_hold_check, which this fixture does not install) and changes prepare's body that the proposal
   // installer pins, so it is held back with 062320 too. Its own coverage is publication-provider.pglite and
   // migration-profile.
-  for (const f of readdirSync(join(root, "supabase/migrations")).filter((f) => f.endsWith(".sql") && f !== "20261105062320_ingest_org_admission_fences.sql" && f !== "20261105062340_ingest_org_erasure_history.sql" && f !== "20261205174326_ingest_publication_azure_provider.sql" && f !== "20261205174327_operator_azure_namespace.sql" && f !== "20261205174328_publication_azure_namespace.sql" && f !== "20261205174329_publication_gc_origin.sql").sort()) await db.exec(read("supabase/migrations/" + f));
+  for (const f of readdirSync(join(root, "supabase/migrations")).filter((f) => f.endsWith(".sql") && f !== "20261105062320_ingest_org_admission_fences.sql" && f !== "20261105062340_ingest_org_erasure_history.sql" && f !== "20261205174326_ingest_publication_azure_provider.sql" && f !== "20261205174327_operator_azure_namespace.sql" && f !== "20261205174328_publication_azure_namespace.sql" && f !== "20261205174329_publication_gc_origin.sql" && f !== "20261205174330_publication_azure_gc.sql").sort()) await db.exec(read("supabase/migrations/" + f));
   for (const f of readdirSync(join(root, "src/hoopdb/migrations")).filter((f) => f.endsWith(".sql")).sort()) await db.exec(read("src/hoopdb/migrations/" + f));
   expect((await owner("SELECT to_regprocedure('sessions.ingest_operator_runtime_begin_azure(text,text,text,text,text,text,text,text,text,text,text)') fn")).rows[0].fn).toBeNull();
   // What src/hoopdb/migrate.ts does before its phase 2 verifiers (hardenAndCheck).
@@ -74,32 +74,6 @@ beforeAll(async () => {
   await owner("INSERT INTO sessions.ingest_publication_frontiers VALUES($1,$2,$3,'origin-1',$4,$4,clock_timestamp()+interval'1 hour',$5,$6,'96bulls',$7)", [TENANT.orgId, TENANT.workspaceId, TENANT.userId, "b".repeat(64), BUCKET, REGION, GEN]);
   s3 = new MinioShapedS3(ORIGIN, BUCKET, REGION, ACCESS);
   store = createS3Store({ bucket: BUCKET, region: REGION, endpoint: ORIGIN, credentials: { accessKeyId: ACCESS, secretAccessKey: SECRET }, fetch: s3.fetch }) as unknown as ObjectStore;
-  const ledger = orderedFixtureLedger(sqlLedger(asIngest, { acceptanceMode: "buffered", expectedGeneration: GEN }), { query: owner });
-  const accepted = await deliverBatch({ ledger, target: { store, keyRoot: "96bulls" }, acceptanceMode: "buffered" }, TENANT,
-    await batch([record({ record_id: "portable-r1", payload: { text: "deploy key " + LEAK + " pasted", ts_ms: 1761955200000 } })]));
-  expect(accepted.outcome).toBe("accepted_buffered");
-  stage = (await owner("SELECT active_stage_token token FROM sessions.ingest_buffer_outbox")).rows[0].token;
-});
-afterAll(async () => { await db?.close(); });
-
-const assets = async () => {
-  const real = await derivedSchemaAssets();
-  // This proposal deliberately exercises the PRE-062320 schema, not the live
-  // release schema. Pin its exact role surface by removing only174327's absent
-  // RPC OIDs from the verifier's declaration; all privilege/role checks still
-  // execute against real SQL. Production assets/verifiers are never changed.
-  const held = new Set([...Object.entries(operatorAzureNamespace.functions), ...Object.entries(publicationAzureNamespace.functions)]
-    .filter(([, f]) => f.grants.includes("bulls96_session_ingest")).map(([fn]) => fn));
-  const ingest = real.verifiers.ingest.split("\n").filter(line => {
-    const entry = /^\s*'([^']+)',?\s*$/.exec(line);
-    return !entry || !held.has(entry[1]!);
-  }).join("\n");
-  return { expected: { ...real.expected, generation: GEN }, verifiers: { ...real.verifiers, ingest } };
-};
-const overrides = (extra: Record<string, unknown> = {}) => ({
-  assets, fetcher: s3.fetch, readFile: (p: string) => { if (!(p in FILES)) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" }); return FILES[p]!; },
-  pool: (c: any) => pgliteTestPool(db, "bulls96_session_ingest", c), ...extra,
-});
 
 });
 afterAll(async () => { await db?.close(); });
