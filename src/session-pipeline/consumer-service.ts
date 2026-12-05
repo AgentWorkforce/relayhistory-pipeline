@@ -94,6 +94,9 @@ export const MAX_ATTEMPTS = 24;
 export const MAX_PENDING_ROWS = 10_000;
 /** High-water margin: re-list this far before the last fully complete tick. */
 export const HIGH_WATER_MARGIN_MS = 5 * 60_000;
+/** A second poll may discover new uploads while one slow reconciliation runs. */
+export const MAX_ACTIVE_CONSUMER_TICKS = 2;
+export const BUSY_POLL_MS = 60_000;
 /** Dead-letter backoff ceiling. */
 const MAX_DELAY_MS = 60 * 60_000;
 
@@ -113,6 +116,36 @@ export interface ConsumerTickIo {
   pending: string[];
   requeued: string[];
   now?: () => number;
+}
+
+/**
+ * Keep one discovery lane available during a slow scope. Each launched tick
+ * owns its results; callers reserve its keys durably before consuming them.
+ * The generation lets an older, slower tick avoid overwriting a newer
+ * listing cursor or high-water decision.
+ */
+export function createConsumerPoller(
+  everyMs: number,
+  run: (generation: number) => Promise<void>,
+  now: () => number = Date.now,
+) {
+  const active = new Set<Promise<void>>();
+  let lastRun = 0;
+  let generation = 0;
+  let stopped = false;
+  return {
+    poll(): void {
+      if (stopped || active.size >= MAX_ACTIVE_CONSUMER_TICKS) return;
+      const at = now();
+      if (at - lastRun < (active.size ? BUSY_POLL_MS : everyMs)) return;
+      lastRun = at;
+      const task = Promise.resolve().then(() => run(++generation));
+      active.add(task);
+      void task.finally(() => active.delete(task)).catch(() => {});
+    },
+    stop(): void { stopped = true; },
+    active(): number { return active.size; },
+  };
 }
 
 export interface ConsumerTickSummary {
@@ -494,6 +527,45 @@ export async function storePending(
   }
 }
 
+/**
+ * Crash-safe handoff before consuming a batch. A running scope may outlive a
+ * poll; its key remains due after the lease window if the process exits. A
+ * new revision starts a fresh retry cycle; the same revision preserves its
+ * prior attempts. This also revives a dead key before a possible crash.
+ */
+export async function reservePending(
+  db: SqlExecutor, backendId: string, items: { key: string; etag?: string; version?: string }[], now: Date,
+): Promise<void> {
+  const retryAt = new Date(now.getTime() + 2 * BUSY_POLL_MS).toISOString();
+  for (let i = 0; i < items.length; i += 1000) {
+    await db.query(
+      `INSERT INTO sessions.search_consumer_pending
+         (backend_id,manifest_key,manifest_etag,manifest_version,attempts,next_at,last_error_code,dead,updated_at)
+       SELECT $1,e.key,e.etag,e.version,0,$3::timestamptz,'in_flight',false,$4::timestamptz
+         FROM jsonb_to_recordset($2::jsonb) AS e(key text,etag text,version text)
+       ON CONFLICT(backend_id,manifest_key) DO UPDATE SET
+         manifest_etag=CASE WHEN (excluded.manifest_etag IS NOT NULL OR excluded.manifest_version IS NOT NULL)
+           THEN excluded.manifest_etag ELSE sessions.search_consumer_pending.manifest_etag END,
+         manifest_version=CASE WHEN (excluded.manifest_etag IS NOT NULL OR excluded.manifest_version IS NOT NULL)
+           THEN excluded.manifest_version ELSE sessions.search_consumer_pending.manifest_version END,
+         attempts=CASE WHEN (excluded.manifest_etag IS NOT NULL OR excluded.manifest_version IS NOT NULL)
+           AND (sessions.search_consumer_pending.manifest_etag,sessions.search_consumer_pending.manifest_version)
+             IS DISTINCT FROM (excluded.manifest_etag,excluded.manifest_version)
+           THEN 0 ELSE sessions.search_consumer_pending.attempts END,
+         dead=CASE WHEN (excluded.manifest_etag IS NOT NULL OR excluded.manifest_version IS NOT NULL)
+           AND (sessions.search_consumer_pending.manifest_etag,sessions.search_consumer_pending.manifest_version)
+             IS DISTINCT FROM (excluded.manifest_etag,excluded.manifest_version)
+           THEN false ELSE sessions.search_consumer_pending.dead END,
+         next_at=CASE WHEN (excluded.manifest_etag IS NOT NULL OR excluded.manifest_version IS NOT NULL)
+           AND (sessions.search_consumer_pending.manifest_etag,sessions.search_consumer_pending.manifest_version)
+             IS DISTINCT FROM (excluded.manifest_etag,excluded.manifest_version)
+           THEN excluded.next_at ELSE GREATEST(sessions.search_consumer_pending.next_at,excluded.next_at) END,
+         updated_at=excluded.updated_at`,
+      [backendId, JSON.stringify(items.slice(i, i + 1000)), retryAt, now.toISOString()],
+    );
+  }
+}
+
 export interface KnownPending {
   attempts: number;
   dead: boolean;
@@ -622,6 +694,18 @@ export function selectResumeCursor(
   if (stored === null) return null;
   if (stored.lookbackMinutes !== lookbackMinutes || stored.keyPrefix !== keyPrefix) return null;
   return stored;
+}
+
+/** The overlap poll always lists the recent head, including uploads before an older cursor. */
+export function selectPollCursor(
+  stored: ReconcileCursor | null, lookbackMinutes: number, keyPrefix: string, busyDiscovery: boolean,
+): ReconcileCursor | null {
+  return busyDiscovery ? null : selectResumeCursor(stored, lookbackMinutes, keyPrefix);
+}
+
+/** A busy poll is a recent-head discovery pass, independent of an old backlog mark. */
+export function pollSince(now: number, lookbackMs: number, mark: Date | null, stored: ReconcileCursor | null, busyDiscovery: boolean): Date {
+  return stored?.since ?? (busyDiscovery ? new Date(now - lookbackMs) : computeSince(now, lookbackMs, mark));
 }
 
 export async function loadReconcileCursor(db: SqlExecutor, backendId: string): Promise<ReconcileCursor | null> {
@@ -1269,198 +1353,144 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
     ...(config.searchPreRead ? { preRead: true as const } : {}),
   };
 
-  let lastRun = 0;
   let consecutiveFailures = 0;
+  const inFlight = new Set<string>();
+  let latestProgressGeneration = 0;
+  let collectingCount = 0;
   const analytics = createAnalyticsSink(config.analytics ?? ANALYTICS_OFF, "session-pipeline-consumer", "service", {
     report: (counters) => log.warn("analytics export degraded", analyticsCounterFields(analytics.destination, counters)),
   });
   log.info("pipeline consumer starting", { service: "session-pipeline-consumer", generation: expected.generation });
 
+  const poller = createConsumerPoller(config.everyMinutes * 60_000, async (generation) => {
+        const now = Date.now();
+        const lookbackMs = config.lookbackMinutes * 60_000;
+        const ownedKeys = new Set<string>();
+        let collecting = true;
+        collectingCount++;
+        try {
+          const mark = await loadHighWaterMark(db, config.backendId);
+          // The overlap poll is for newly arrived manifests. A persisted
+          // listing cursor may sort past them, so leave that chain to its
+          // original tick and start this discovery listing at the lookback.
+          const busyDiscovery = poller.active() > 1;
+          const stored = selectPollCursor(await loadReconcileCursor(db, config.backendId),
+            config.lookbackMinutes, config.keyPrefix, busyDiscovery);
+          const since = pollSince(now, lookbackMs, mark, stored, busyDiscovery);
+          const due = await loadPendingDue(db, config.backendId, MAX_PENDING_ROWS, new Date(now));
+          const deferred = await loadPendingDeferred(db, config.backendId, new Date(now));
+          const pending: string[] = [];
+          const requeued: string[] = [];
+          let overlapSkipped = 0;
+          const dedupe = makeDedupe(db, config.backendId);
+          const summary = await runConsumerTick(
+            {
+              reconcile: async (send, _since) => {
+                for (const row of due) await send(reconcileBody(row.manifestKey, row.manifestEtag, row.manifestVersion));
+                const link = await reconcileRecent({ db, store: raw.store, keyPrefix: config.keyPrefix, send, since,
+                  ...(stored !== null ? { cursor: stored.cursor } : {}) });
+                return { enqueued: link.enqueued + due.length, complete: link.complete,
+                  ...(link.nextCursor === undefined ? {} : { nextCursor: link.nextCursor }) };
+              },
+              checkFreshness: async (send) => {
+                const collected = await collectFreshnessSend(
+                  db, config.backendId, config.keyPrefix,
+                  (tenant, after) => binding.state.partials(tenant, { limit: 1000, ...(after === undefined ? {} : { after }) }),
+                  tenantRunner, MAX_PENDING_ROWS, deferred, send, config.searchBackend === "postgres",
+                );
+                if (collected.deferredSkipped) log.info("pipeline consumer tick defers backoff retries", { deferredSkipped: collected.deferredSkipped });
+                return { stale: collected.stale, tombstoned: collected.tombstoned, overflow: collected.overflow };
+              },
+              dedupe: async (bodies) => {
+                const survivors = await dedupe(bodies);
+                return survivors.filter((body) => {
+                  const key = pendingKey(body);
+                  if (key && inFlight.has(key)) { overlapSkipped++; return false; }
+                  return true;
+                });
+              },
+              consume: async (records) => {
+                const items = records.map((r) => reconcileMeta(r.body)).filter((m): m is NonNullable<typeof m> => m !== null);
+                await reservePending(db, config.backendId, items, new Date(now));
+                for (const item of items) { inFlight.add(item.key); ownedKeys.add(item.key); }
+                collecting = false;
+                collectingCount--;
+                return processBatch(records, { pointer, search,
+                  requeue: async (key) => { requeued.push(JSON.stringify({ [RECONCILE_BODY_KEY]: { key } })); },
+                });
+              },
+              pending, requeued, now: () => now,
+            }, since,
+          );
+          if (overlapSkipped) { summary.complete = false; summary.overflow = true; }
+          const at = new Date(now);
+          const failedKeys = new Set(summary.failedKeys);
+          const requeuedKeys = new Set(summary.requeuedKeys);
+          const known = await loadPendingMap(db, config.backendId, [...new Set([...summary.failedKeys, ...summary.requeuedKeys])]);
+          const succeeded = summary.consumedKeys.filter((k) => !failedKeys.has(k) && !requeuedKeys.has(k));
+          await deletePending(db, config.backendId, succeeded);
+          const store: PendingOutcome[] = [];
+          for (const item of summary.failedItems) {
+            const prev = known.get(item.key);
+            const { attempts, dead } = scoreFailedAttempt(prev === undefined ? undefined :
+              { attempts: prev.attempts, etag: prev.etag, version: prev.version }, item);
+            store.push({ manifestKey: item.key, manifestEtag: item.etag, manifestVersion: item.version,
+              attempts, nextAt: new Date(now + retryDelayMs(attempts)), lastErrorCode: "consume_failed", dead });
+          }
+          for (const item of summary.requeuedItems) {
+            if (failedKeys.has(item.key)) continue;
+            const prev = known.get(item.key);
+            const { attempts, dead } = scoreRequeuedAttempt(prev === undefined ? undefined :
+              { attempts: prev.attempts, dead: prev.dead, etag: prev.etag, version: prev.version }, item);
+            store.push({ manifestKey: item.key, manifestEtag: item.etag, manifestVersion: item.version,
+              attempts, nextAt: new Date(now + BUSY_POLL_MS), lastErrorCode: "scope_busy", dead });
+          }
+          await storePending(db, config.backendId, store, at);
+          if (!busyDiscovery && generation >= latestProgressGeneration) {
+            if (summary.complete) {
+              await storeHighWaterMark(db, config.backendId, at);
+              await storeReconcileCursor(db, config.backendId, null, at);
+              latestProgressGeneration = generation;
+            } else if (summary.nextCursor !== undefined) {
+              await storeReconcileCursor(db, config.backendId,
+                { cursor: summary.nextCursor, since, lookbackMinutes: config.lookbackMinutes, keyPrefix: config.keyPrefix }, at);
+              latestProgressGeneration = generation;
+            }
+          }
+          if (summary.batchError !== undefined) throw summary.batchError;
+          consecutiveFailures = nextFailureCount(consecutiveFailures, false);
+          log.info("pipeline consumer tick", { collected: summary.collected, failed: summary.failed, requeued: summary.requeued,
+            stale: summary.stale, tombstoned: summary.tombstoned, overflow: summary.overflow, pending: summary.pending,
+            complete: summary.complete, overlap_skipped: overlapSkipped });
+          captureSafely(analytics, { kind: "session_pipeline.index_tick_completed", collected: summary.collected,
+            failed: summary.failed, requeued: summary.requeued, stale: summary.stale, tombstoned: summary.tombstoned,
+            complete: summary.complete, durationMs: Date.now() - now });
+        } catch (error) {
+          consecutiveFailures = nextFailureCount(consecutiveFailures, true);
+          log.error("pipeline consumer tick failed; next poll retries", {
+            error_code: (error as { code?: string })?.code ?? "tick_failed", consecutive_failures: consecutiveFailures,
+          });
+          if (consecutiveFailures >= MAX_CONSECUTIVE_TICK_FAILURES) {
+            try { writeFileSync(config.unhealthyFile, `${new Date(now).toISOString()} consecutive_failures=${consecutiveFailures}\n`); } catch {}
+            log.error("pipeline consumer giving up after consecutive tick failures", {
+              consecutive_failures: consecutiveFailures, unhealthy_file: config.unhealthyFile });
+            await analytics.shutdown();
+            try { await db.end(); } catch {}
+            process.exit(1);
+          }
+        } finally {
+          if (collecting) collectingCount--;
+          for (const key of ownedKeys) inFlight.delete(key);
+        }
+  });
   let exitCode = 0;
   try {
     await runWorker({
       ...CONSUMER_WORKER,
       handlers: () => ({}),
       // runWorker exits the process itself after a SIGTERM drain, so the flush rides its cleanup.
-      onShutdown: () => analytics.shutdown(),
-      tick: async () => {
-        const now = Date.now();
-        if (now - lastRun < config.everyMinutes * 60_000) return;
-        lastRun = now;
-        const lookbackMs = config.lookbackMinutes * 60_000;
-        try {
-          const mark = await loadHighWaterMark(db, config.backendId);
-          // An interrupted listing resumes its own fixed since/window instead
-          // of restarting: the stored cursor is only reused while the window
-          // AND the key prefix match, so a config change restarts the listing
-          // from scratch instead of skipping keys in a new namespace.
-          const stored = selectResumeCursor(await loadReconcileCursor(db, config.backendId), config.lookbackMinutes, config.keyPrefix);
-          const since = stored !== null ? stored.since : computeSince(now, lookbackMs, mark);
-          const due = await loadPendingDue(db, config.backendId, MAX_PENDING_ROWS, new Date(now));
-          // Freshness and tombstone re-sends skip keys still inside their
-          // backoff: without the gate every tick re-sent a failing key and
-          // next_at never slowed the retry loop.
-          const deferred = await loadPendingDeferred(db, config.backendId, new Date(now));
-          const pending: string[] = [];
-          const requeued: string[] = [];
-          // Dead letters stay dead unless a NEW etag/version arrives (a genuinely
-          // new revision revives the key; the same revision never resurrects,
-          // and an etag-less body never revives at all).
-          const dedupe = makeDedupe(db, config.backendId);
-          const summary = await runConsumerTick(
-            {
-              reconcile: async (send, _since) => {
-                for (const row of due) {
-                  await send(reconcileBody(row.manifestKey, row.manifestEtag, row.manifestVersion));
-                }
-                const link = await reconcileRecent({
-                  db,
-                  store: raw.store,
-                  keyPrefix: config.keyPrefix,
-                  send,
-                  since,
-                  ...(stored !== null ? { cursor: stored.cursor } : {}),
-                });
-                return { enqueued: link.enqueued + due.length, complete: link.complete, ...(link.nextCursor === undefined ? {} : { nextCursor: link.nextCursor }) };
-              },
-              checkFreshness: async (send) => {
-                const collected = await collectFreshnessSend(
-                  db,
-                  config.backendId,
-                  config.keyPrefix,
-                  (tenant, after) => binding.state.partials(tenant, { limit: 1000, ...(after === undefined ? {} : { after }) }),
-                  tenantRunner,
-                  MAX_PENDING_ROWS,
-                  deferred,
-                  send,
-                  config.searchBackend === "postgres",
-                );
-                if (collected.deferredSkipped) log.info("pipeline consumer tick defers backoff retries", { deferredSkipped: collected.deferredSkipped });
-                return { stale: collected.stale, tombstoned: collected.tombstoned, overflow: collected.overflow };
-              },
-              dedupe,
-              consume: (records) =>
-                processBatch(records, {
-                  pointer,
-                  search,
-                  requeue: async (key) => {
-                    requeued.push(JSON.stringify({ [RECONCILE_BODY_KEY]: { key } }));
-                  },
-                }),
-              pending,
-              requeued,
-              now: () => now,
-            },
-            since,
-          );
-          const at = new Date(now);
-          const failedKeys = new Set(summary.failedKeys);
-          const requeuedKeys = new Set(summary.requeuedKeys);
-          const known = await loadPendingMap(
-            db,
-            config.backendId,
-            [...new Set([...summary.failedKeys, ...summary.requeuedKeys])],
-          );
-          // Success is computed over exactly the keys actually consumed this
-          // tick: a body dedupe skipped was never consumed, so it stays (a
-          // successful consume is the only thing that may clear a row,
-          // including a dead letter).
-          const succeeded = summary.consumedKeys.filter((k) => !failedKeys.has(k) && !requeuedKeys.has(k));
-          await deletePending(db, config.backendId, succeeded);
-          const store: PendingOutcome[] = [];
-          for (const item of summary.failedItems) {
-            const prev = known.get(item.key);
-            const { attempts, dead } = scoreFailedAttempt(
-              prev === undefined ? undefined : { attempts: prev.attempts, etag: prev.etag, version: prev.version },
-              { etag: item.etag, version: item.version },
-            );
-            store.push({
-              manifestKey: item.key,
-              manifestEtag: item.etag,
-              manifestVersion: item.version,
-              attempts,
-              nextAt: new Date(now + retryDelayMs(attempts)),
-              lastErrorCode: "consume_failed",
-              dead: attempts > MAX_ATTEMPTS,
-            });
-          }
-          for (const item of summary.requeuedItems) {
-            if (failedKeys.has(item.key)) continue; // failure accounting already stored it
-            const prev = known.get(item.key);
-            const { attempts: requeuedAttempts, dead: requeuedDead } = scoreRequeuedAttempt(
-              prev === undefined
-                ? undefined
-                : { attempts: prev.attempts, dead: prev.dead, etag: prev.etag, version: prev.version },
-              { etag: item.etag, version: item.version },
-            );
-            store.push({
-              manifestKey: item.key,
-              manifestEtag: item.etag,
-              manifestVersion: item.version,
-              attempts: requeuedAttempts,
-              nextAt: new Date(now + 60_000),
-              lastErrorCode: "scope_busy",
-              dead: requeuedDead,
-            });
-          }
-          await storePending(db, config.backendId, store, at);
-          if (summary.complete) {
-            await storeHighWaterMark(db, config.backendId, at);
-            await storeReconcileCursor(db, config.backendId, null, at);
-          } else if (summary.nextCursor !== undefined) {
-            await storeReconcileCursor(
-              db,
-              config.backendId,
-              { cursor: summary.nextCursor, since, lookbackMinutes: config.lookbackMinutes, keyPrefix: config.keyPrefix },
-              at,
-            );
-          }
-          // Attempts are persisted above, so rethrowing still converges: the
-          // failure counter below counts this tick, and five in a row exit.
-          if (summary.batchError !== undefined) throw summary.batchError;
-          consecutiveFailures = nextFailureCount(consecutiveFailures, false);
-          log.info("pipeline consumer tick", {
-            collected: summary.collected,
-            failed: summary.failed,
-            requeued: summary.requeued,
-            stale: summary.stale,
-            tombstoned: summary.tombstoned,
-            overflow: summary.overflow,
-            pending: summary.pending,
-            complete: summary.complete,
-          });
-          // Installation-scoped and counts only: no tenant, session or manifest identity.
-          captureSafely(analytics, {
-            kind: "session_pipeline.index_tick_completed", collected: summary.collected, failed: summary.failed, requeued: summary.requeued,
-            stale: summary.stale, tombstoned: summary.tombstoned, complete: summary.complete, durationMs: Date.now() - now,
-          });
-        } catch (error) {
-          consecutiveFailures = nextFailureCount(consecutiveFailures, true);
-          log.error("pipeline consumer tick failed; next poll retries", {
-            error_code: (error as { code?: string })?.code ?? "tick_failed",
-            consecutive_failures: consecutiveFailures,
-          });
-          // A tick that keeps failing is a stuck worker, not a healthy idle
-          // one. runWorker swallows side-tick throws and health only tracks
-          // DB probes, so give up loudly here: mark the UNHEALTHY file for
-          // the compose healthcheck/watcher, close the pool, and exit
-          // non-zero so the restart is visible instead of looping forever.
-          if (consecutiveFailures >= MAX_CONSECUTIVE_TICK_FAILURES) {
-            try {
-              writeFileSync(config.unhealthyFile, `${new Date(now).toISOString()} consecutive_failures=${consecutiveFailures}\n`);
-            } catch {}
-            log.error("pipeline consumer giving up after consecutive tick failures", {
-              consecutive_failures: consecutiveFailures,
-              unhealthy_file: config.unhealthyFile,
-            });
-            await analytics.shutdown();
-            try {
-              await db.end();
-            } catch {}
-            process.exit(1);
-          }
-        }
-      },
+      onShutdown: async () => { poller.stop(); await analytics.shutdown(); },
+      tick: async () => { if (collectingCount === 0) poller.poll(); },
     });
   } catch (error) {
     log.error("pipeline consumer stopping with error", {

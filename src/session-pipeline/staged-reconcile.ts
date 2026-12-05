@@ -611,6 +611,14 @@ export async function runStagedReconcile<R>(
           complete, sourceComplete: ops.sourceComplete?.(r) ?? true, committedComplete: committed.complete, inserted: done, deleted, wanted,
         });
       await boundary("final:committed");
+      // The directory source fence can move while this pass runs. Keep the
+      // already staged want/have/write work and retry only the final source
+      // check and directory commit. A changed pointer stamp is caught at the
+      // start of that retry and abandons the obsolete stage safely.
+      if (committed.reasons.includes("directory_event_sources_changed")) {
+        await advance(tx, "final", null, { release: true });
+        return { status: "incomplete", reasons: committed.reasons, attempts };
+      }
       await tx.query("SELECT sessions.search_reconcile_finish_v1($1::bigint,$2::uuid)", [lease.runId, lease.nonce]);
       return {
         status: "done",

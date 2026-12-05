@@ -33,6 +33,7 @@ import {
   clearUnhealthyFile,
   collectFreshnessSend,
   computeSince,
+  createConsumerPoller,
   deletePending,
   gateDeferredSends,
   HIGH_WATER_MARGIN_MS,
@@ -46,6 +47,7 @@ import {
   MAX_CONSECUTIVE_TICK_FAILURES,
   nextFailureCount,
   pendingKey,
+  pollSince,
   reconcileMeta,
   reconcileStaleProjections,
   reconcileTombstonedScopes,
@@ -53,8 +55,10 @@ import {
   CONSUMER_RUNTIME_ROLE,
   refuseStartupOptions,
   retryDelayMs,
+  reservePending,
   runConsumerTick,
   selectResumeCursor,
+  selectPollCursor,
   shouldSkipDeadLetter,
   storeHighWaterMark,
   storePending,
@@ -460,6 +464,30 @@ function tickIo(
 const ok = () => Promise.resolve({ batchItemFailures: [] as { itemIdentifier: string }[] });
 
 describe("consumer tick", () => {
+  test("busy polls run after one minute and never exceed two active ticks", async () => {
+    let now = 1_000_000;
+    const releases: Array<() => void> = [];
+    const launched: number[] = [];
+    const poller = createConsumerPoller(5 * 60_000, async (generation) => {
+      launched.push(generation);
+      await new Promise<void>((resolve) => { releases.push(resolve); });
+    }, () => now);
+    poller.poll();
+    await Promise.resolve();
+    now += 59_000;
+    poller.poll();
+    expect(launched).toEqual([1]);
+    now += 1_000;
+    poller.poll();
+    await Promise.resolve();
+    expect(launched).toEqual([1, 2]);
+    now += 60_000;
+    poller.poll();
+    expect(launched).toEqual([1, 2]);
+    releases.forEach((release) => release());
+    for (let i = 0; i < 5 && poller.active(); i++) await Promise.resolve();
+    expect(poller.active()).toBe(0);
+  });
   test("collects reconcile bodies and consumes them once", async () => {
     const io = tickIo(ok, [`{"reconcile":{"key":"a"}}`, `{"reconcile":{"key":"b"}}`]);
     const summary = await runConsumerTick(io, new Date("2026-11-01T00:00:00Z"));
@@ -747,6 +775,13 @@ describe("dead-letter skip rule", () => {
     // Exact match resumes.
     expect(selectResumeCursor(stored, 30, "z")).toEqual(stored);
     expect(selectResumeCursor(null, 30, "z")).toBeNull();
+    // A fresh upload may sort before the stored page; the overlap poll must
+    // list from the recent head while the original chain keeps its cursor.
+    expect(selectPollCursor(stored, 30, "z", true)).toBeNull();
+    expect(selectPollCursor(stored, 30, "z", false)).toEqual(stored);
+    const now = new Date("2026-11-02T00:00:00Z").getTime();
+    expect(pollSince(now, 30 * 60_000, new Date("2026-10-01T00:00:00Z"), null, true))
+      .toEqual(new Date("2026-11-01T23:30:00Z"));
   });
 });
 
@@ -999,6 +1034,93 @@ async function ensureIndexSchema(db: SqlExecutor): Promise<void> {
 }
 
 describe("service tables and pending durability (PGlite, real migrations)", () => {
+  test("a slow scope leaves a durable retry while the next poll indexes a new small scope", async () => {
+    await withMigrated(async (_pg, db) => {
+      await ensureServiceTables(db);
+      let clock = new Date("2026-11-01T12:00:00Z").getTime();
+      const big = `{"reconcile":{"key":"big","etag":"e1"}}`;
+      const small = `{"reconcile":{"key":"small","etag":"e1"}}`;
+      let releaseBig!: () => void;
+      const bigGate = new Promise<void>((resolve) => { releaseBig = resolve; });
+      let bigStarted!: () => void;
+      const started = new Promise<void>((resolve) => { bigStarted = resolve; });
+      let smallIndexed!: () => void;
+      const searchable = new Promise<void>((resolve) => { smallIndexed = resolve; });
+      const inFlight = new Set<string>();
+      const indexed: string[] = [];
+      let listed = [big];
+      let polls = 0;
+      const poller = createConsumerPoller(5 * 60_000, async () => {
+        polls++;
+        const owned = new Set<string>();
+        try {
+          const due = await loadPendingDue(db, "b", 10, new Date(clock));
+          const summary = await runConsumerTick({
+            pending: [], requeued: [], now: () => clock,
+            reconcile: async (send) => {
+              for (const row of due) await send(JSON.stringify({ reconcile: { key: row.manifestKey, etag: row.manifestEtag } }));
+              for (const body of listed) await send(body);
+              return { enqueued: due.length + listed.length, complete: true };
+            },
+            checkFreshness: async () => ({ stale: 0, tombstoned: 0, overflow: false }),
+            dedupe: async (bodies) => bodies.filter((body) => !inFlight.has(pendingKey(body)!)),
+            consume: async (records) => {
+              const metas = records.map((r) => reconcileMeta(r.body)!);
+              await reservePending(db, "b", metas, new Date(clock));
+              for (const meta of metas) { inFlight.add(meta.key); owned.add(meta.key); }
+              for (const meta of metas) {
+                if (meta.key === "big") { bigStarted(); await bigGate; }
+                indexed.push(meta.key);
+                if (meta.key === "small") smallIndexed();
+              }
+              return { batchItemFailures: [] };
+            },
+          }, new Date(clock - 30 * 60_000));
+          await deletePending(db, "b", summary.consumedKeys);
+        } finally {
+          for (const key of owned) inFlight.delete(key);
+        }
+      }, () => clock);
+      poller.poll();
+      await started;
+      expect((await loadPendingMap(db, "b", ["big"])).get("big")).toMatchObject({ attempts: 0, dead: false, etag: "e1" });
+      // A new upload arrives while the 100k+ event scope is still reading.
+      listed = [big, small];
+      clock += 60_000;
+      poller.poll();
+      await searchable;
+      expect(polls).toBe(2);
+      expect(indexed).toEqual(["small"]);
+      expect((await loadPendingMap(db, "b", ["big", "small"])).has("big")).toBe(true);
+      expect((await loadPendingMap(db, "b", ["small"])).has("small")).toBe(false);
+      releaseBig();
+      for (let i = 0; i < 20 && poller.active(); i++) await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(indexed).toEqual(["small", "big"]);
+      expect(await loadPendingDue(db, "b", 10, new Date(clock + 120_000))).toEqual([]);
+    });
+  }, 120_000);
+
+  test("reservation preserves same-revision attempts and durably revives a changed source", async () => {
+    await withMigrated(async (_pg, db) => {
+      await ensureServiceTables(db);
+      const at = new Date("2026-11-01T12:00:00Z");
+      await storePending(db, "b", [{ manifestKey: "large", manifestEtag: "old", attempts: 4,
+        nextAt: at, lastErrorCode: "consume_failed", dead: false }], at);
+      await storeReconcileCursor(db, "b", { cursor: "page-2", since: at, lookbackMinutes: 30, keyPrefix: "p" }, at);
+      await reservePending(db, "b", [{ key: "large", etag: "old" }], at);
+      expect((await loadPendingMap(db, "b", ["large"])).get("large")).toMatchObject({ attempts: 4, etag: "old" });
+      await reservePending(db, "b", [{ key: "large", etag: "new" }], at);
+      expect((await loadPendingMap(db, "b", ["large"])).get("large")).toMatchObject({ attempts: 0, etag: "new", dead: false });
+      expect(await loadPendingDue(db, "b", 10, new Date(at.getTime() + 60_000))).toEqual([]);
+      expect((await loadPendingDue(db, "b", 10, new Date(at.getTime() + 120_000))).map((r) => r.manifestKey)).toEqual(["large"]);
+      expect(await loadReconcileCursor(db, "b")).toMatchObject({ cursor: "page-2", keyPrefix: "p" });
+      await storePending(db, "b", [{ manifestKey: "dead", manifestEtag: "old", attempts: MAX_ATTEMPTS + 1,
+        nextAt: at, lastErrorCode: "consume_failed", dead: true }], at);
+      await reservePending(db, "b", [{ key: "dead", etag: "new" }], at);
+      expect((await loadPendingMap(db, "b", ["dead"])).get("dead")).toMatchObject({ attempts: 0, etag: "new", dead: false });
+      expect(new Set((await loadPendingDue(db, "b", 10, new Date(at.getTime() + 120_000))).map((r) => r.manifestKey))).toEqual(new Set(["large", "dead"]));
+    });
+  }, 120_000);
   test("ensureServiceTables installs the writer tables idempotently", async () => {
     await withMigrated(async (pg, db) => {
       await ensureServiceTables(db);

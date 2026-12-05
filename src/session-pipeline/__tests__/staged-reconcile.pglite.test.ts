@@ -362,6 +362,34 @@ describe("20261105062110 search reconcile staging", () => {
     expect(await indexRows()).toEqual(expected);
   });
 
+  test("a changed directory fence retries final without restaging or duplicating index writes", async () => {
+    const f = fixture();
+    await reset(f);
+    const base = ops();
+    let commitsSeen = 0;
+    const guarded = {
+      ...base,
+      async commit(tx: SqlExecutor, r: Map<string, Want>, pass: { complete: boolean; inserted: number; deleted: number; wanted: number }) {
+        commitsSeen++;
+        if (commitsSeen === 1) return { complete: false, reasons: ["directory_event_sources_changed"] };
+        return base.commit(tx, r, pass);
+      },
+    };
+    const first = await runStagedReconcile(SCOPE, stamp, guarded, deps());
+    expect(first).toMatchObject({ status: "incomplete", reasons: ["directory_event_sources_changed"], attempts: 1 });
+    expect(await runs()).toBe(1);
+    const stagedCount = await staged_();
+    const indexAfterFirst = await indexRows();
+    calls.scanAfter = [];
+    const second = await runStagedReconcile(SCOPE, stamp, guarded, deps());
+    expect(second).toMatchObject({ status: "done", complete: true, attempts: 2, resumedFrom: { phase: "final", cursor: null } });
+    expect(calls.scanAfter).toEqual([]);
+    expect(await staged_()).toBe(0);
+    expect(stagedCount).toBeGreaterThan(0);
+    expect(await indexRows()).toEqual(indexAfterFirst);
+    expect(commitsSeen).toBe(2);
+  });
+
   test("a second physical index restarts an expired run instead of reusing its scanned inventory", async () => {
     const f = fixture();
     await reset(f);
