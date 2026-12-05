@@ -125,3 +125,23 @@ export function exactTrueFlag(raw: unknown): boolean {
 export function readApiRouteEnabled(raw: unknown): boolean {
   return typeof raw === "string" && raw.trim() === "1";
 }
+
+/**
+ * GET /v1/session-intel/work-groups (T629) on the read Worker: the designated workspace, or undefined (route not
+ * registered, the unserved-route 501 as before). All three must hold, otherwise off, never a throw, so a partial or
+ * malformed setting never stops the Worker starting:
+ *   READ_API_WORK_GROUPS_ENABLED     exactly "true";
+ *   READ_API_WORK_GROUPS_STAGE       exactly "staging" (no production value exists);
+ *   READ_API_WORK_GROUPS_WORKSPACES  exactly one workspace id (no list, no "*", no surrounding space).
+ * The route still fails closed (501 work_group_viewer_scope_unavailable) until an authoritative inventory exists.
+ */
+export const READ_API_WORK_GROUPS_ENABLED = "READ_API_WORK_GROUPS_ENABLED";
+export const READ_API_WORK_GROUPS_STAGE = "READ_API_WORK_GROUPS_STAGE";
+export const READ_API_WORK_GROUPS_WORKSPACES = "READ_API_WORK_GROUPS_WORKSPACES";
+const WORK_GROUPS_WORKSPACE_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+export function workGroupsStagingWorkspaces(env: Readonly<Record<string, unknown>>): ReadonlySet<string> | undefined {
+  if (!exactTrueFlag(env[READ_API_WORK_GROUPS_ENABLED]) || env[READ_API_WORK_GROUPS_STAGE] !== "staging") return undefined;
+  const raw = env[READ_API_WORK_GROUPS_WORKSPACES];
+  if (typeof raw !== "string" || !WORK_GROUPS_WORKSPACE_ID.test(raw)) return undefined;
+  return new Set([raw]);
+}

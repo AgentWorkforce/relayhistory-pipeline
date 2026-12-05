@@ -129,6 +129,37 @@ describe("entry and configuration", () => {
     expect((await get("/v1/events?workspace=w&q=x")).status).toBe(401);
   });
 
+  test("work groups (T629): off by default and on partial settings, the unserved-route 501; on in staging for one workspace, 409 for a bad cursor and 501 work_group_viewer_scope_unavailable otherwise", async () => {
+    const t = tenant();
+    const bearer = await token(t);
+    const call = async (path: string, over: Partial<Env>) => {
+      const ctx = createExecutionContext();
+      const r = await handle(new Request(`${ORIGIN}${path}`, { headers: { authorization: `Bearer ${bearer}` } }), { ...E, ...over }, ctx);
+      await waitOnExecutionContext(ctx);
+      return r;
+    };
+    const path = `/v1/session-intel/work-groups?workspace=${t.ws}`;
+    const on = {
+      READ_API_WORK_GROUPS_ENABLED: "true", READ_API_WORK_GROUPS_STAGE: "staging", READ_API_WORK_GROUPS_WORKSPACES: t.ws,
+      READ_API_SESSION_INTEL_ENABLED: "true", READ_API_DIRECTORY_WORKSPACES: t.ws,
+    };
+    for (const over of [{}, { ...on, READ_API_WORK_GROUPS_ENABLED: undefined }, { ...on, READ_API_WORK_GROUPS_STAGE: "production" },
+      { ...on, READ_API_WORK_GROUPS_WORKSPACES: "*" }, { ...on, READ_API_WORK_GROUPS_WORKSPACES: `${t.ws},other` }, { ...on, READ_API_WORK_GROUPS_WORKSPACES: "ws-someone-else" }]) {
+      const r = await call(path, over);
+      expect(r.status, JSON.stringify(over)).toBe(501);
+      expect((await body(r)).error.reason, JSON.stringify(over)).toBe("route");
+      // Normal startup: every other route is served as before.
+      expect((await call(`/v1/events?workspace=${t.ws}&q=x`, over)).status, JSON.stringify(over)).not.toBe(503);
+    }
+    const unavailable = await call(path, on);
+    expect(unavailable.status).toBe(501);
+    const b = await body(unavailable);
+    expect(b.error.reason).toBe("work_group_viewer_scope_unavailable");
+    expect(typeof b.correlationId).toBe("string");
+    expect((await call(`${path}&cursor=junk`, on)).status).toBe(409);
+    expect((await call(path.replace(t.ws, "ws-someone-else"), on)).status).toBe(403);
+  });
+
   test("GET only", async () => {
     const t = tenant();
     const r = await get(`/v1/events?workspace=${t.ws}&q=x`, await token(t), { method: "POST", body: "{}" });

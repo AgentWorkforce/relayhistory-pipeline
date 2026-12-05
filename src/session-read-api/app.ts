@@ -108,6 +108,10 @@ import { clickhouseDigestBackend, type DigestBackend } from "./digest-backend.ts
 import { COORDINATION_EVIDENCE_LOOKBACK_MS, clickhouseCoordinationBackend, type CoordinationBackend } from "./coordination-backend.ts";
 import { detectCoordination } from "../../packages/coordination-detect/src/index.ts";
 import { ADVISORIES_CONTRACT, ADVISORIES_INSTANCE_CONTRACT, advisoryItem, type AdvisoriesSource } from "./coordination-advisories.ts";
+import { workGroupPager } from "./work-groups.ts";
+import { StaleWorkGroupCursor, WorkGroupCursorUnavailable, type WorkGroupCursorProvider } from "./work-group-cursor.ts";
+import { viewerScopedWorkGroups, type WorkGroupAuthority } from "./work-group-source.ts";
+import { WorkGroupScopeUnavailable } from "./work-group-scope-error.ts";
 import { SessionIntelUnsupported, workspaceView, type SessionIntelSource } from "./session-intel-workspace.ts";
 import { MESSAGE_ORIGINS, isMessageOrigin, type MessageOrigin } from "../../packages/pipeline/src/lib/pipeline/message-origin.ts";
 import { READ_SETTINGS } from "./queries.ts";
@@ -339,6 +343,14 @@ export interface ReadApiDeps {
    * is read.
    */
   sessionIntel?: { enabled: boolean; source: SessionIntelSource };
+  /**
+   * GET /v1/session-intel/work-groups (T629), default off. Absent = the route is not registered and answers
+   * exactly like any unserved route (501 reason `route`). Present, it serves only the designated workspaces;
+   * any other token workspace gets that same `route` answer. Without an `authority` (no authoritative, complete
+   * evidence inventory exists yet) every authorized request ends in 501 `work_group_viewer_scope_unavailable`;
+   * a supplied cursor is still checked first, so a bad one is 409 `stale_cursor`. Never a partial page.
+   */
+  workGroups?: { workspaces: ReadonlySet<string>; authority?: WorkGroupAuthority; cursors?: WorkGroupCursorProvider };
   /**
    * READ_API_ADVISORY_NOTIFY_ROWS, parsed (advisory-priority.ts parseAdvisoryNotifyRows): the (kind, urgency) rows
    * whose advisories carry `notifyEligible: true` on both advisory routes. Absent = empty: none.
@@ -2432,6 +2444,50 @@ export function createReadApi(deps: ReadApiDeps) {
         return fail(c, error);
       }
     });
+
+  /**
+   * Work groups (T629; src/shared/work-groups): default off, see ReadApiDeps.workGroups. Order: the token (401),
+   * the designated-workspace gate (otherwise the unserved-route 501, as with the flag off), workspace attestation
+   * (400 duplicate, 403 cross-workspace, 501 org_scope), a viewer (403), the coordination canary and the session
+   * intel flag, the parameter allowlist, then the cursor (409 when it does not open, has expired or is bound to
+   * another org, workspace or viewer), and only then the inventory: none configured is 501
+   * work_group_viewer_scope_unavailable. Membership itself is Cloud/Control's check before and after this call.
+   */
+  const workGroups = deps.workGroups;
+  if (workGroups) app.get("/v1/session-intel/work-groups", async (c) => {
+    try {
+      const identity = c.get("identity");
+      if (!workGroups.workspaces.has(identity.workspaceId))
+        return c.json({ error: { code: "unsupported_by_backend", message: "route not served by this backend", reason: "route" }, correlationId: c.get("correlationId") }, 501);
+      attestWorkspace(c, identity);
+      if (!identity.userId) throw new HttpError(403, "forbidden", "viewer identity required");
+      requireCanary(identity, "coordination");
+      if (!deps.sessionIntel?.enabled) throw unsupported("session_intel_disabled");
+      for (const name of Object.keys(c.req.query())) {
+        if (name !== "workspace" && name !== "cursor") throw unsupported(`param_${name}`);
+      }
+      const cursor = single(c, "cursor");
+      const now = Date.now();
+      // A cursor this deployment cannot open (no key, wrong key, tampered) is stale, before any inventory read.
+      if (cursor !== undefined && !workGroups.cursors) throw new StaleWorkGroupCursor();
+      const saved = cursor === undefined ? undefined : workGroups.cursors!.open(cursor);
+      if (saved && (saved.expires <= now || saved.binding.viewer !== identity.userId ||
+          saved.binding.organization !== identity.orgId || saved.binding.workspace !== identity.workspaceId)) throw new StaleWorkGroupCursor();
+      if (!workGroups.authority) throw new WorkGroupScopeUnavailable();
+      const asOf = saved ? Date.parse(saved.binding.asOf) : now;
+      const snapshot = await viewerScopedWorkGroups(workGroups.authority)(identity, asOf);
+      if (saved && saved.expires <= Date.now()) throw new StaleWorkGroupCursor();
+      const page = workGroupPager(workGroups.cursors)(identity, identity.workspaceId, snapshot.groups, cursor, now, snapshot);
+      c.header("Cache-Control", "private, no-store");
+      return c.json(page);
+    } catch (error) {
+      c.header("Cache-Control", "private, no-store");
+      if (error instanceof WorkGroupScopeUnavailable) return fail(c, unsupported("work_group_viewer_scope_unavailable"));
+      if (error instanceof WorkGroupCursorUnavailable) return fail(c, unsupported("work_group_cursor_unavailable"));
+      if (error instanceof StaleWorkGroupCursor) return fail(c, new HttpError(409, "stale_cursor", "restart work-group pagination"));
+      return fail(c, error);
+    }
+  });
 
   /**
    * Session Intelligence, the workspace view (docs/session-intel-workspace-api.md): open advisories, active

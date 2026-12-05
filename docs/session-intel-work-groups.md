@@ -74,6 +74,29 @@ in the cursor binding are internal server values. Web's workspace default and De
 default can yield different results. With the same authorization, filter and snapshot they use the
 same fields, ordering and opaque continuation semantics.
 
+### Staging route (T629), default off
+
+The read Worker registers the endpoint only when `READ_API_WORK_GROUPS_ENABLED` is exactly `true`,
+`READ_API_WORK_GROUPS_STAGE` is exactly `staging` and `READ_API_WORK_GROUPS_WORKSPACES` is exactly one
+workspace id (`workGroupsStagingWorkspaces`, src/session-read-api/config.ts). Anything else, and any
+other token workspace, answers like an unserved route: `501`, reason `route`. The hosted Lambda and the
+self-host service never register it. When the route is on, it checks in this order:
+
+1. The token: `401`.
+2. Workspace attestation: `400` for a duplicate, `403` for another workspace, `501 org_scope` when the
+   workspace is missing.
+3. A viewer: `403`.
+4. The coordination canary and `READ_API_SESSION_INTEL_ENABLED`.
+5. The parameter allowlist (`workspace`, `cursor`).
+6. The cursor: `409 stale_cursor` when it does not open, has expired, or is bound to another
+   organization, workspace or viewer.
+7. The inventory. No authoritative, complete inventory is composed yet, so the route answers `501`,
+   reason `work_group_viewer_scope_unavailable`, with a correlation id.
+
+There is no partial page. An authorized key set over `MAX_WORK_GROUP_EVENT_KEYS`, or an event read
+that misses, adds or moves a granted key, is refused the same way. Live membership is checked before
+and after each Reader call by Cloud/Control, outside this repository.
+
 ## Evidence and rendering
 
 Prefer a declared task ID, explicit delegation or recorded handoff. A suggestion requires summary

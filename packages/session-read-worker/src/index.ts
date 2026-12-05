@@ -145,7 +145,7 @@ import type { AnalysisDeps } from "../../../src/session-read-api/app.ts";
 import { readApiVerifier, type AuthConfig } from "../../../src/session-read-api/auth.ts";
 import { assertDestinationUrl, destinationPolicy } from "../../../src/shared/destination-url.ts";
 import { repeatableReadEnabled, sqlLiveness, TENANT_SETTINGS_SQL, tenantBeginSql, type SqlQuery, type TenantRunner } from "../../../src/session-read-api/liveness.ts";
-import { coordinationOverlapsEnabled, exactTrueFlag, parseCompleteSince, parseSummarySearchBackend, sessionPartialRetryableFlag } from "../../../src/session-read-api/config.ts";
+import { coordinationOverlapsEnabled, exactTrueFlag, parseCompleteSince, parseSummarySearchBackend, sessionPartialRetryableFlag, workGroupsStagingWorkspaces } from "../../../src/session-read-api/config.ts";
 import { pendingV2Cache, sqlCoordinationAdvisories } from "../../../src/session-read-api/coordination-advisories.ts";
 import { AnalyticsConfigError, analyticsConfig, analyticsCounterFields, createAnalyticsSink, type AnalyticsConfig } from "../../../src/shared/analytics-config.ts";
 import {
@@ -203,6 +203,14 @@ export interface Env extends CanonicalEnv {
   READ_API_COORDINATION_ADVISORIES_ENABLED?: string;
   /** Exactly "true": serve GET /v1/session-intel/workspace (sqlSessionIntel and the directory). */
   READ_API_SESSION_INTEL_ENABLED?: string;
+  /**
+   * GET /v1/session-intel/work-groups (T629), staging only: all three or off (config.ts
+   * workGroupsStagingWorkspaces). On, it serves the one designated workspace and, with no authoritative
+   * inventory wired, answers 501 work_group_viewer_scope_unavailable (a bad cursor 409 first).
+   */
+  READ_API_WORK_GROUPS_ENABLED?: string;
+  READ_API_WORK_GROUPS_STAGE?: string;
+  READ_API_WORK_GROUPS_WORKSPACES?: string;
   /**
    * `<kind>:<urgency>` rows whose advisories are notifyEligible (advisory-priority.ts); default empty. Malformed: the
    * two advisory routes (GET /v1/coordination/advisories and GET /v1/session-intel/workspace) answer 503; every other
@@ -670,6 +678,8 @@ export async function handle(request: Request, env: Env, ctx: ExecutionContext, 
     ...(coordinationOverlapsEnabled(env.READ_API_COORDINATION_OVERLAPS_ENABLED) ? { coordination: { enabled: true as const } } : {}),
     ...workerAdvisoryDeps(env, tenant.run, advisoryNotifyRows),
     ...(exactTrueFlag(env.READ_API_SESSION_INTEL_ENABLED) ? { sessionIntel: { enabled: true as const, source: sqlSessionIntel(tenant.run) } } : {}),
+    // T629 staging: the route only, no inventory authority and no cursor key, so it always fails closed.
+    ...workGroupsDeps(env),
     // Parity with the hosted Lambda (src/session-read-api/lambda.ts): each only with the exact flag.
     ...(exactTrueFlag(env.READ_API_BRIEF_SUMMARY_ENABLED) ? { briefSummary: sqlBriefSummary(tenant.run) } : {}),
     ...(exactTrueFlag(env.READ_API_BRIEF_SUMMARY_ENABLED) && exactTrueFlag(env.READ_API_SUMMARY_FALLBACK_ENABLED)
@@ -1035,6 +1045,12 @@ function ownerBufferedStatementTimeoutFlag(env: Env): number {
   } catch {
     return 2000;
   }
+}
+
+/** The work-groups route's deps: the designated staging workspace only; never an authority (none is complete). */
+export function workGroupsDeps(env: Env): Pick<ReadApiDeps, "workGroups"> {
+  const workspaces = workGroupsStagingWorkspaces(env as unknown as Record<string, unknown>);
+  return workspaces ? { workGroups: { workspaces } } : {};
 }
 
 /** READ_API_OWNER_BUFFERED_STAGE_CONCURRENCY as a number; a refused value is 1, serial (handle() already answered 503 for it). */
