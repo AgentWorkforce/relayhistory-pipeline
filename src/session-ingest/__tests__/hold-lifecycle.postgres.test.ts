@@ -53,9 +53,12 @@ const harnessSession = (c: Conn): HoldSqlSession => {
 };
 const RC = "BEGIN ISOLATION LEVEL READ COMMITTED";
 const status = async (o: pg.Client) => (await o.query("SELECT sessions.ingest_org_admission_hold_status($1) s", [ORG])).rows[0].s;
-// SYNTHETIC fan-out proof (production has none, and every install refuses before _install without it).
+// SYNTHETIC fan-out proof and accepted-stage pre-flight pass (production has no fan-out proof, and every install refuses
+// before _install without it; without a pre-flight dep the install refuses preflight_evidence_unavailable before it
+// opens a session). These orderings exercise the key, so both are injected passes.
+const SYNTHETIC_PREFLIGHT_PASS = async () => ({ ok: true as const, counts: { acknowledged: 0, drained: 0, undrained: 0 } });
 const installVia = (c: Conn) => holdRun({ step: "install", orgs: [ORG], sha: SHA, dryRun: DRY, approved: [{ orgHash: evidenceHash("org", ORG), epochHash: null }],
-  withSession: (fn) => fn(harnessSession(c)), now: () => Date.now(), concurrency: 1, fanoutProof: async () => true });
+  withSession: (fn) => fn(harnessSession(c)), now: () => Date.now(), concurrency: 1, fanoutProof: async () => true, preflight: SYNTHETIC_PREFLIGHT_PASS });
 /** A canonical commit in flight: the admission entry check (shared key), then a committed canonical batch row. */
 const canonicalCommit = async (c: Conn) => {
   await c.query("SELECT sessions.ingest_org_admission_hold_check($1,'admission')", [ORG]);
