@@ -185,8 +185,6 @@ export interface SourceControlCompleteInput { epoch: string; tenant: LedgerTenan
 /** C3 Supabase-first privacy authority head: the mirror head plus Neon's reset count (null for a selection). */
 export interface PrivacyAuthorityHead extends SourceControlHead { deleted: string | null }
 export interface Ledger {
-  /** Read current per-org S3 upload authority without claiming or writing anything. */
-  directUploadReady?(tenant: Pick<LedgerTenant, "orgId" | "workspaceId">): Promise<boolean>;
   /** True only when the atomic turn-fence migration and its ingest-only RPC are installed. */
   turnFenceCapability?(): Promise<boolean>;
   /** Register relay-turn session writers and materialize any cross-origin erasure fence. */
@@ -211,6 +209,8 @@ export interface Ledger {
   commit(input: CommitInput): Promise<CommitResult>;
   acquireSlot(request: SlotRequest): Promise<SlotResult>;
   releaseSlot(tenant: LedgerTenant, holder: string): Promise<void>;
+  /** Read current per-org S3 upload authority without claiming or writing anything. */
+  directUploadReady?(tenant: Pick<LedgerTenant, "orgId" | "workspaceId">): Promise<boolean>;
   setSessionUploads(input: SelectionInput): Promise<void>;
   /** The number of sessions the reset tombstoned (a replayed request id answers its first count). */
   resetUploadedSessions(tenant: LedgerTenant, requestId: string): Promise<number>;
