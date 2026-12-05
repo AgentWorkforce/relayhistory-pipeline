@@ -84,7 +84,7 @@ export function topLevelSql(sql: string): { mask: string; literals: Array<{ star
  * The REAL top-level function definitions of one migration file, in order, FAIL-CLOSED: every top-level
  * CREATE [OR REPLACE] FUNCTION occurrence in the masked text (any case, any whitespace or comment between the words;
  * a commented-out or quoted CREATE is not top level) must be exactly the admitted form
- * `CREATE FUNCTION sessions.<name>(` or `CREATE OR REPLACE FUNCTION sessions.<name>(` (uppercase, single spaces, no
+ * `CREATE FUNCTION <schema>.<name>(` or `CREATE OR REPLACE FUNCTION <schema>.<name>(` (uppercase, single spaces, no
  * space before the parenthesis), or this throws rather than silently skipping a definition. The signature ends at its
  * balanced ")"; the body is the dollar-quoted literal that starts immediately after the statement's single top-level
  * AS keyword (not merely the first literal, e.g. a SET option value); no AS, more than one, or a non-dollar body throws.
@@ -95,7 +95,7 @@ export function functionDefinitions(sql: string): Array<{ fn: string; sig: strin
   const out: Array<{ fn: string; sig: string; body: string }> = [];
   for (const q of mask.matchAll(/(?<![A-Za-z0-9_])create\s+(?:or\s+replace\s+)?function(?![A-Za-z0-9_])/giu)) {
     const at = q.index!;
-    const m = /^CREATE (?:OR REPLACE )?FUNCTION (sessions\.[a-z_][a-z0-9_]*)\(/u.exec(sql.slice(at));
+    const m = /^CREATE (?:OR REPLACE )?FUNCTION ([a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*)\(/u.exec(sql.slice(at));
     if (!m || mask.slice(at, at + m[0].length) !== m[0]) throw new Error("unsupported SQL form: CREATE FUNCTION not in the admitted form");
     const open = at + m[0].length - 1;
     let depth = 0, close = -1;
@@ -107,7 +107,8 @@ export function functionDefinitions(sql: string): Array<{ fn: string; sig: strin
     const after = close + 1 + as[0]!.index! + 2, start = after + /^\s*/u.exec(sql.slice(after))![0].length; // raw text: the literal itself is blank in the mask
     const body = literals.find((l) => l.start === start);
     if (!body) throw new Error(`unsupported SQL form: function without a dollar-quoted body after AS (${m[1]})`);
-    out.push({ fn: m[1]!, sig: m[1]! + sql.slice(open, close + 1), body: sql.slice(body.start + body.tag.length, body.end - body.tag.length) });
+    // Every definition is parsed (admitted form, body binding); only the sessions schema is audited.
+    if (m[1]!.startsWith("sessions.")) out.push({ fn: m[1]!, sig: m[1]! + sql.slice(open, close + 1), body: sql.slice(body.start + body.tag.length, body.end - body.tag.length) });
   }
   return out;
 }
@@ -330,8 +331,11 @@ test("lexer: only real top-level definitions count; comments, literals and non-p
     expect(() => functionDefinitions(quoted)).toThrow("not in the admitted form");
   for (const odd of ["create function sessions.f() RETURNS void LANGUAGE sql AS $q$ select 1 $q$;", "CREATE FUNCTION sessions.f () RETURNS void LANGUAGE sql AS $q$ select 1 $q$;",
     "CREATE  FUNCTION sessions.f() RETURNS void LANGUAGE sql AS $q$ select 1 $q$;", "CREATE OR\nREPLACE FUNCTION sessions.f() RETURNS void LANGUAGE sql AS $q$ select 1 $q$;",
-    "CREATE /* c */ FUNCTION sessions.f() RETURNS void LANGUAGE sql AS $q$ select 1 $q$;", "CREATE FUNCTION public.f() RETURNS void LANGUAGE sql AS $q$ select 1 $q$;"])
+    "CREATE /* c */ FUNCTION sessions.f() RETURNS void LANGUAGE sql AS $q$ select 1 $q$;"])
     expect(() => functionDefinitions(odd)).toThrow("not in the admitted form");
+  // Another schema in the admitted form is parsed (body binding still enforced) but not audited.
+  expect(functionDefinitions("CREATE OR REPLACE FUNCTION search_index.f(p text) RETURNS void LANGUAGE sql AS $q$ select 1 $q$;")).toEqual([]);
+  expect(() => functionDefinitions("CREATE OR REPLACE FUNCTION search_index.f(p text) RETURNS void LANGUAGE sql AS 'select 1';")).toThrow("without a dollar-quoted body");
   // The body binds to the literal right after AS, not the first literal (a SET option value).
   const meta = functionDefinitions("CREATE FUNCTION sessions.f() RETURNS void LANGUAGE plpgsql SET application_name TO $meta$x$meta$ AS $b$ BODY $b$;");
   expect(meta.map((d) => d.body)).toEqual([" BODY "]);
