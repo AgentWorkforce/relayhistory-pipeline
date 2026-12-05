@@ -249,9 +249,9 @@ export interface SearchIndexPhaseMetrics {
   /** The probe's ClickHouse facts read failed (it ran, skipProbeFactsMs holds how long): `timeout`, `clickhouse_error` or `error`. */
   skipProbeFactsError?: SkipProbeFactsError;
   /**
-   * What the probe answered (the last one, when a pre-read pass repeats), kept here as well as on the result
-   * so that a pass which throws after probing, or a requeue that throws after a deferral, still has the
-   * verdict to log. A probe whose own failure reaches the pass is `{ current: false, miss: "probe_failed" }`.
+   * What the probe answered, kept here as well as on the result so that a pass which throws after probing, or
+   * a requeue that throws after a deferral, still has the verdict to log. At most one probe per consumer
+   * attempt: a pre-read pass that finds its source changed returns before the probe and only then repeats. A probe whose own failure reaches the pass is `{ current: false, miss: "probe_failed" }`.
    */
   skipProbe?: SkipCurrentProbe;
 }

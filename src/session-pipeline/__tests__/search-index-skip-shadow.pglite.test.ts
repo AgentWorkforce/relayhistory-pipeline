@@ -696,6 +696,120 @@ describe("skip-current shadow on (hosted ClickHouse binding)", () => {
     await one({}, "divergent"); // warns too
   }, 120_000);
 
+  describe("pre-read: a pass that repeats has not probed, so busy and skipped never follow a probe", () => {
+    const PRE = { ...SHADOW, preRead: true } as const;
+    const LOCK = "pg_try_advisory_xact_lock";
+    /**
+     * The rig's transact, numbering its transactions, with a hook before each one starts and an optional
+     * refusal of the scope lock in one of them. Transactions of one pre-read pass: 1 capture, 2 apply,
+     * and after a changed source 3 capture, 4 apply.
+     */
+    function traced(r: Rig, opts: { before?: (n: number) => Promise<unknown>; busyIn?: number } = {}) {
+      const trace: Array<{ tx: number; sql: string }> = [];
+      let n = 0;
+      const transact = async <T,>(work: (tx: SqlExecutor) => Promise<T>): Promise<T> => {
+        const id = ++n;
+        await opts.before?.(id);
+        return r.transact((tx) => work({
+          query: (sql: string, params?: unknown[]) => {
+            trace.push({ tx: id, sql: sql.includes(PROBE_SQL) ? "probe" : sql.includes(LOCK) ? "lock" : sql.includes("search_skip_probe") ? "savepoint" : "other" });
+            if (opts.busyIn === id && sql.includes(LOCK)) return Promise.resolve({ rows: [{ ok: false }] }) as never;
+            return tx.query(sql, params);
+          },
+        }));
+      };
+      const probes = () => trace.filter((t) => t.sql === "probe").map((t) => t.tx);
+      return { transact, trace, probes, count: () => n };
+    }
+    /** A source change after the first capture: the pointer revision moves while the pre-read is reading. */
+    const changeBefore = (r: Rig, at: number, more?: (n: number) => Promise<unknown>) => async (n: number) => {
+      if (n === at) await r.db.pg.query("UPDATE sessions.session_index SET revision = revision + 1 WHERE manifest_key = $1", [x.keys[0]]);
+      await more?.(n);
+    };
+
+    test("the pre-read path probes once, in its apply transaction, never in its capture", async () => {
+      const r = await indexed();
+      const t = traced(r);
+      const metrics = searchIndexPhaseMetrics();
+      const p = await pass(r, { ...PRE, metrics, transact: t.transact });
+      expect(p.result.skipProbe).toEqual({ current: true });
+      expect(t.count()).toBe(2);
+      expect(t.probes()).toEqual([2]);
+    }, 120_000);
+
+    test("source changed between capture and apply, then the repeat completes: one probe, in the last apply, one outcome", async () => {
+      const r = await indexed();
+      // The change lands before transaction 2 (the first apply), which then finds another stamp.
+      const t = traced(r, { before: changeBefore(r, 2) });
+      const logged = await tickLogged(r, { ...PRE, transact: t.transact });
+      // capture, apply (changed, returned before the probe), capture, apply.
+      expect(t.count()).toBe(4);
+      expect(t.probes()).toEqual([4]);
+      expect(t.trace.filter((e) => e.tx === 2).map((e) => e.sql)).not.toContain("savepoint");
+      expect(logged.response.batchItemFailures).toEqual([]);
+      const line = logged.named("search index reconciled");
+      expect(line.length).toBe(1);
+      expect(line[0]).toMatchObject({ would_skip: false, skip_miss: "sources_changed", skip_check: "miss" });
+      expect(logged.outcomes().length).toBe(1);
+    }, 120_000);
+
+    test("source changed, then the repeat is answered busy: no probe ran at all, and the busy line has no probe field", async () => {
+      const r = await indexed();
+      const t = traced(r, { before: changeBefore(r, 2), busyIn: 3 });
+      const logged = await tickLogged(r, { ...PRE, transact: t.transact });
+      // capture, apply (changed), capture (busy): the pass ends there.
+      expect(t.count()).toBe(3);
+      expect(t.probes()).toEqual([]);
+      expect(t.trace.some((e) => e.sql === "savepoint")).toBe(false);
+      expect(logged.response.batchItemFailures).toEqual([]);
+      expect(r.requeued.length).toBe(1);
+      const busy = logged.named("search index busy, requeued");
+      expect(busy.length).toBe(1);
+      expect(busy[0]).toMatchObject({ stage: "search-index", reason: "scope_busy" });
+      expect(Object.keys(busy[0]!).filter((k) => k.startsWith("skip_") || k === "would_skip")).toEqual([]);
+      expect(logged.outcomes()).toEqual([]);
+      expect(logged.named("search index reconciled")).toEqual([]);
+    }, 120_000);
+
+    test("source changed, then the repeat is answered skipped (both flags on): no probe ran, and the skipped line has no probe field", async () => {
+      const r = await indexed();
+      // Not current at the first capture, so the pass reads instead of skipping.
+      await r.db.pg.exec("UPDATE sessions.session_directory SET event_projection_ready = false");
+      // Before transaction 3 (the second capture) the change is undone and another worker's complete pass
+      // is in place: the directory is ready over the original revisions again.
+      const settle = async (n: number) => {
+        if (n !== 3) return;
+        await r.db.pg.query("UPDATE sessions.session_index SET revision = revision - 1 WHERE manifest_key = $1", [x.keys[0]]);
+        await r.db.pg.exec("UPDATE sessions.session_directory SET event_projection_ready = true");
+      };
+      const t = traced(r, { before: changeBefore(r, 2, settle) });
+      const logged = await tickLogged(r, { ...PRE, skipCurrent: true, transact: t.transact });
+      // capture, apply (changed), capture (already current): the pass ends there.
+      expect(t.count()).toBe(3);
+      expect(t.probes()).toEqual([]);
+      expect(t.trace.some((e) => e.sql === "savepoint")).toBe(false);
+      expect(logged.response.batchItemFailures).toEqual([]);
+      const skipped = logged.named("search index skipped");
+      expect(skipped.length).toBe(1);
+      expect(skipped[0]).toMatchObject({ stage: "search-index", reason: "already_current" });
+      expect(Object.keys(skipped[0]!).filter((k) => k.startsWith("skip_") || k === "would_skip")).toEqual([]);
+      expect(logged.outcomes()).toEqual([]);
+    }, 120_000);
+
+    test("sustained churn: after two changed attempts the pass falls back to the locked path and probes once there", async () => {
+      const r = await indexed();
+      const bump = async (n: number) => {
+        if (n === 2 || n === 4) await r.db.pg.query("UPDATE sessions.session_index SET revision = revision + 1 WHERE manifest_key = $1", [x.keys[0]]);
+      };
+      const t = traced(r, { before: bump });
+      const logged = await tickLogged(r, { ...PRE, transact: t.transact });
+      // capture, apply (changed), capture, apply (changed), then the unprepared locked pass.
+      expect(t.count()).toBe(5);
+      expect(t.probes()).toEqual([5]);
+      expect(logged.outcomes().length).toBe(1);
+    }, 120_000);
+  });
+
   test("the uncompleted outcome: positive is inconclusive, a miss stays a miss, no verdict is probe_failed, no probe is nothing", () => {
     expect(skipCheckUncompleted({ current: true })).toBe("inconclusive");
     expect(skipCheckUncompleted({ current: true, factsRead: true })).toBe("inconclusive");
@@ -703,7 +817,7 @@ describe("skip-current shadow on (hosted ClickHouse binding)", () => {
     expect(skipCheckUncompleted({ current: false, miss: "facts_incomplete", factsRead: true })).toBe("miss");
     expect(skipCheckUncompleted({ current: false, miss: "probe_failed" })).toBe("probe_failed");
     expect(skipCheckUncompleted({ current: false, miss: "facts_unreadable", factsRead: true })).toBe("probe_failed");
-    // What the busy, skipped and failed lines add: from the pass's metrics, nothing when no probe ran.
+    // What the failed line adds: from the pass's metrics, nothing when no probe ran.
     expect(uncompletedProbeVerdict(searchIndexPhaseMetrics())).toEqual({});
     expect(uncompletedProbeVerdict({ ...searchIndexPhaseMetrics(), skipProbe: { current: true } })).toEqual({ would_skip: true, skip_miss: undefined, skip_check: "inconclusive" });
     expect(uncompletedProbeVerdict({ ...searchIndexPhaseMetrics(), skipProbe: { current: false, miss: "probe_failed" } })).toEqual({ would_skip: false, skip_miss: "probe_failed", skip_check: "probe_failed" });

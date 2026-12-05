@@ -869,10 +869,14 @@ requeued event probes again when its pass does run.
 Every probed attempt also carries `skip_check`, exactly one of six outcomes, on exactly one log line: the line that
 ends the attempt. That is `search index reconciled` for a pass that ran, `search index stream deferred, requeued`
 for a deferred scope, and `search index failed` when the pass threw after its probe or the requeue of a deferred
-scope threw (and, for a pre-read pass that probed, found its source changed and was then answered busy or skipped,
-the `busy` or `skipped` line). The warnings never carry `skip_check`, so counting lines by it counts probed
-attempts, once each. On a failed, busy or skipped line no comparison was completed: a positive probe there is
-`inconclusive`, a miss stays `miss`, and a probe without a verdict is `probe_failed`.
+scope threw. The warnings never carry `skip_check`, so counting lines by it counts probed attempts, once each. On
+a failed line no comparison was completed: a positive probe there is `inconclusive`, a miss stays `miss`, and a
+probe without a verdict is `probe_failed`.
+
+A consumer attempt probes at most once. With `SEARCH_INDEX_PREREAD_ENABLED` a pass that finds its source changed
+between its capture and its apply returns at the stamp comparison, before the probe, and only then repeats; the
+probe runs in the apply that goes on. So the `search index busy, requeued` and `search index skipped` lines, which
+both end a pass before its probe, never carry a probe field, also after such a repeat.
 
 | `skip_check` | Meaning | Counts as |
 | --- | --- | --- |

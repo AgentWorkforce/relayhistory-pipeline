@@ -89,8 +89,9 @@ const skipWarningIds = (scope: SessionScope) => ({ stage: "search-index", org_id
 
 /**
  * The terminal fields of a probed attempt that ended with no result to compare: the pass threw after its probe,
- * the requeue of a deferred scope threw, or a pre-read pass probed, found its source changed and was then
- * answered busy or skipped. The verdict the probe gave, kept on the pass's metrics, and its outcome
+ * or the requeue of a deferred scope threw. (Busy and skipped never follow a probe: a pre-read pass that finds
+ * its source changed returns at the stamp comparison, before the probe, and only then repeats.) The verdict the
+ * probe gave, kept on the pass's metrics, and its outcome
  * (skipCheckUncompleted: a positive probe that was never compared is inconclusive). `{}` when no probe ran.
  */
 export function uncompletedProbeVerdict(phase: SearchIndexPhaseMetrics): Record<string, unknown> {
@@ -245,16 +246,16 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
           // The running pass may have read S3 before this event's write: run again later.
           if (!deps.requeue) throw new Error("scope busy and no requeue");
           await deps.requeue(manifestKey);
-          // Busy is answered before the probe; only a pre-read pass that probed, then repeated, has one to account for.
-          log.info("search index busy, requeued", { stage: "search-index", org_id: scope.orgId, session_id: scope.sessionId, reason: "scope_busy",
-            ...uncompletedProbeVerdict(phase), ...probeTiming() });
+          // Busy is answered before the shadow probe on every path (a pre-read pass that repeats returned before
+          // its probe too), so this line never has one to account for.
+          log.info("search index busy, requeued", { stage: "search-index", org_id: scope.orgId, session_id: scope.sessionId, reason: "scope_busy" });
           continue;
         }
         if (result.skipped) {
           // SEARCH_INDEX_SKIP_CURRENT_ENABLED: a complete pass already covers the live source set; done, not retried.
           log.info("search index skipped", {
             stage: "search-index", org_id: scope.orgId, workspace_id: scope.workspaceId, harness: scope.harness, session_id: scope.sessionId,
-            reason: result.reasons.join(","), ...uncompletedProbeVerdict(phase), ...phaseFields(), duration_ms: Date.now() - started,
+            reason: result.reasons.join(","), ...phaseFields(), duration_ms: Date.now() - started,
           });
           continue;
         }
