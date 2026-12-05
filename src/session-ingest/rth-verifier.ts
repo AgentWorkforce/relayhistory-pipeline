@@ -4,8 +4,8 @@
  * It checks a bearer against relayhistory's own session table through the existing SQL function
  * `sessions.auth_session_verify(p_access_token_hash text, p_now timestamptz)`
  * (supabase/migrations/20261104020100_auth_session_verify.sql), called over PostgREST as the NOLOGIN
- * role `session_token_verifier`. Nothing here is deployed or routed; it is only reachable through
- * ingest-edge.ts, which is itself default-off.
+ * role `session_token_verifier`. The standalone edge can use it for its routes;
+ * the self-host server can opt in for the direct upload readiness query only.
  *
  * Default off: INGEST_EDGE_RTH_VERIFIER (unset, "" or "off" = off; exactly "supabase" = on; anything
  * else refuses startup, naming the variable, never the value). Off, no other INGEST_EDGE_RTH_VERIFIER_*

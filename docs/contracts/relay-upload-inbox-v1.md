@@ -24,13 +24,21 @@ both tenant values to its own verified workspace and require `ready: true`.
 A missing field, a false answer, an auth failure or an unavailable response
 gives no authority to sign.
 
-Readiness requires an enabled upload scope and a fresh valid per-org
-fence-authority marker, including the existing deployment stop and ledger
-home checks. An enrolled org on a ledger that requires an org bridge also
-needs the bridge-complete record for its current generation. A
-deployment-wide marker alone does not qualify the per-org
-HTTP bridge. The check does not issue credentials or reserve an admission.
-Ordinary limits requests keep their existing response and do no marker reads.
+Point the hosted Cloud issuer at the S3-backed Node ingest edge that runs the
+direct upload consumer. The SQL-backed ingest Worker cannot verify that
+consumer's local readiness and does not qualify. The Node service's optional
+`INGEST_EDGE_RTH_VERIFIER=supabase` accepts hosted History credentials only
+on this readiness query. Other routes retain their existing auth.
+
+Readiness requires an enabled consumer scope, a usable local upload witness
+key and a fresh valid per-org fence-authority marker. It checks the deployment
+stop and the ledger home when configured. An enrolled org on a ledger that
+requires an org bridge also needs the bridge-complete record for its current
+generation. A deployment-wide marker alone does not qualify the per-org HTTP
+bridge. This is a point-in-time check.
+Promotion still verifies the witness and admission still checks the fence
+when the upload arrives. Ordinary limits requests keep their existing
+response and do no marker reads.
 
 ## 1. Keys
 
