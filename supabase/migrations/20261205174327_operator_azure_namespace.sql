@@ -1,4 +1,4 @@
--- Slot062550: private process-trusted Azure namespace stamping and isolated erase lifecycle.
+-- Slot 174327: private process-trusted Azure namespace stamping and isolated erase lifecycle.
 -- Source code only. No real database apply or cloud authorization is implied.
 -- Nullable provenance: never infer a legacy account from a container or eraser input.
 ALTER TABLE sessions.session_index ADD COLUMN storage_namespace_sha256 text

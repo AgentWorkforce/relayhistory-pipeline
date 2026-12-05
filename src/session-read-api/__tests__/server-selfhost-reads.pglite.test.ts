@@ -984,7 +984,7 @@ describe("self-host Bob summary fallback, packaged HTTP assembly + native Blob a
   /** The Azure pointer, written like the indexer writes it: the qualified RPC with the configured Locker's namespace
    *  (`stamp` "configured"), or a legacy unstamped row (null) / another account's stamp for the negatives. */
   async function seed(stamp: "configured" | null | string = "configured") {
-    // Test-only cleanup: a stamped pointer is retained outside an erase run (062550's trigger), so the fixture
+    // Test-only cleanup: a stamped pointer is retained outside an erase run (174327's trigger), so the fixture
     // reset disables that trigger around its own DELETE (superuser, isolated PGlite).
     await supa.exec("ALTER TABLE sessions.session_index DISABLE TRIGGER session_index_namespace_changed");
     await supa.query("DELETE FROM sessions.session_index WHERE session_id=$1", [BOB_SESSION]);

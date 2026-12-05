@@ -20,7 +20,7 @@ export interface PublicationTicket {
 /** provider is the Locker provider the read API selects for this install (src/shared/locker-selection.ts).
  * It is stamped on the pointer row and the landed message, so canonical reads (canonical.ts) accept the row. */
 /** storageNamespaceSha256: provider azure only, REQUIRED there: the configured store's physical namespace
- * (src/shared/storage-namespace.ts), bound at prepare as a separate argument (slot 062570). Absent for s3/gcs. */
+ * (src/shared/storage-namespace.ts), bound at prepare as a separate argument (slot 174328). Absent for s3/gcs. */
 export interface PublicationTarget {bucket:string;region:string;keyRoot:string;generation:string;provider:LockerProvider;storageNamespaceSha256?:string}
 export interface PublicationObjectSpec {groupIndex:number;key:string;sha256:string;bytes:number;kind:"raw"|"manifest"}
 export interface PublicationImageSpec {

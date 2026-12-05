@@ -36,7 +36,7 @@ export const SESSION_POINTERS_SQL = `SELECT p.org_id, p.workspace_id, p.harness,
  LIMIT 64`;
 
 /**
- * SESSION_POINTERS_SQL plus the physical Azure namespace stamp (slot 20261105062550). Only an Azure Locker reads it
+ * SESSION_POINTERS_SQL plus the physical Azure namespace stamp (slot 20261205174327). Only an Azure Locker reads it
  * (sqlCanonicalPointers(run, { namespace: true })), so S3/GCS installs and the hosted worker keep the unchanged
  * projection and never need the column.
  */

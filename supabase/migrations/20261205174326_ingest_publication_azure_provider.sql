@@ -1,136 +1,33 @@
--- SLOT 062570 (reserved by Pipeline in the lead ledger for S2c-b). Forward change to 20261105062530 (managed
--- publication on Azure) and 20261105062550 (physical Azure namespace): a managed Azure publication stamps its
--- pointer with the target's physical namespace, so the Azure canonical read (src/session-read-api/pointer-namespace.ts)
--- can serve it, and a second revision may move to its new attempt's manifest key.
+-- SLOT 174326 (reserved by Pipeline in the private migration registry). Forward fix to 20261105059000 (prepare) and 20261105062320 (publish): Azure Blob publication provider.
+-- The canonical publication RPCs accepted only storage providers 's3' and 'gcs'. An Azure Blob install
+-- (LOCKER_PROVIDER=azure) stamps 'azure' on the pointer row and on the landed message (the selected Locker's real
+-- provider, src/shared/locker-selection.ts), so sessions.ingest_publication_prepare refused its pointer row and
+-- sessions.ingest_publication_publish refused its landed message (22023), and a managed generation could not be
+-- published. The read API already selects 'azure' (src/session-read-api/service-canonical.ts).
 --
---   * sessions.ingest_publication_prepare_azure(p jsonb, p_namespace_sha256 text), new, EXECUTE to
---     bulls96_session_ingest: the trusted publisher passes its configured store's namespace as a SEPARATE argument
---     (src/shared/storage-namespace.ts); it is persisted on every image row (ingest_publication_images.
---     target_namespace_sha256), immutable for the attempt, and never read from p, images, pointerRow or a message.
---   * sessions.ingest_publication_prepare(p jsonb): unchanged contract for s3/gcs; an azure image is now refused
---     (22023) here and must use prepare_azure. Both share the private body ingest_publication_prepare_images.
---   * sessions.ingest_publication_publish(p jsonb): an azure image is written only through
---     sessions.upsert_session_index_azure(rows, the image's bound namespace); an azure image without one (prepared
---     before 062570) is refused 40001 and its attempt is retried as a new one. s3/gcs are byte-for-byte unchanged.
---   * Managed manifest-key move: a new attempt has a new manifest key (.../publications/<attempt>/manifest.json). A
---     stamped row admits that key change only through a transaction-scoped ticket written by the private
---     sessions.ingest_publication_namespace_move, and only for: the same physical PK, namespace, provider and
---     container; a live row; a strictly higher revision; unchanged non-null canonical aliases; and both keys valid
---     under the same trusted key root with identical identity segments. The generic upsert still refuses every
---     move and restamp (session_index_namespace_changed). A legacy NULL Azure pointer stays unqualified: a stamped
---     write over it is still refused (062550), never guessed.
---   * GRANT SELECT(storage_namespace_sha256) on sessions.session_index to bulls96_read_api (one non-secret digest
---     column; tenant-bound RLS unchanged).
+-- Each function changes in one predicate only:
+--   * prepare: storage_provider must be 's3', 'gcs' or 'azure' (coalesce(...,'') NOT IN(...), so NULL stays refused);
+--   * publish: payload.provider must be 's3', 'gcs' or 'azure' (NULL still refused) and must equal the prepared
+--     image's pointer_row storage_provider, so a message still cannot land a provider other than the one prepare
+--     admitted.
+-- Every other provider (r2, fs, NULL, anything else) is still refused with 22023, as before.
+--
+-- No flag: the provider comes from the install's Locker selection; 's3' and 'gcs' installs behave exactly as before.
+--
+-- Replacement only: each body is its latest landed body byte for byte (prepare from 20261105059000, publish from
+-- 20261105062320) except the predicate above; signature, VOLATILE, SECURITY DEFINER, search_path, owner and ACL are
+-- unchanged (CREATE OR REPLACE keeps them). Return shapes are unchanged.
+--
+-- Does not change: the other 's3'-only checks (history lineage claims, the operator erase runtime) and the
+-- self-host byte eraser, which still accepts only versioned s3/r2 rows; Azure erase stays refused in the charts.
 --
 -- Code only: applying this to any real database needs Khaliq's separate, explicit OK.
-ALTER TABLE sessions.ingest_publication_images ADD COLUMN target_namespace_sha256 text
- CHECK(target_namespace_sha256 IS NULL OR target_namespace_sha256~'^[0-9a-f]{64}$');
--- Transaction-scoped move tickets: written and read only by owner SECURITY DEFINER code in one transaction.
-CREATE TABLE sessions.session_index_namespace_moves(
- txid xid8 NOT NULL DEFAULT pg_current_xact_id(),
- org_id text NOT NULL,workspace_id text NOT NULL,harness text NOT NULL,session_id text NOT NULL,machine_id text NOT NULL,
- old_manifest_key text NOT NULL,new_manifest_key text NOT NULL,bucket text NOT NULL,
- storage_namespace_sha256 text NOT NULL CHECK(storage_namespace_sha256~'^[0-9a-f]{64}$'),
- PRIMARY KEY(txid,org_id,workspace_id,harness,session_id,machine_id));
-ALTER TABLE sessions.session_index_namespace_moves ENABLE ROW LEVEL SECURITY;
-REVOKE ALL ON sessions.session_index_namespace_moves FROM PUBLIC,anon,authenticated,service_role,bulls96_session_ingest,search_consumer_runtime;
--- The read API's Azure namespace check (src/session-read-api/pointer-namespace.ts): one non-secret digest column.
-GRANT SELECT(storage_namespace_sha256) ON sessions.session_index TO bulls96_read_api;
-
-CREATE OR REPLACE FUNCTION sessions.session_index_namespace_changed() RETURNS trigger
-LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $changed$
-DECLARE v_move boolean:=false;
-BEGIN
- IF TG_OP='DELETE' THEN
-  IF OLD.storage_namespace_sha256 IS NOT NULL AND NOT EXISTS(
-   SELECT 1 FROM sessions.session_erasure_runs q JOIN sessions.session_erasure_scopes s USING(org_id,workspace_id,source,session_id)
-    JOIN sessions.session_erasure_receipts r USING(org_id,workspace_id,source,session_id)
-   WHERE q.org_id=OLD.org_id AND q.workspace_id=OLD.workspace_id AND q.source=OLD.harness
-    AND q.storage_namespace_sha256=OLD.storage_namespace_sha256 AND q.bucket=OLD.bucket AND r.uploads_fenced
-    AND r.status='in_progress' AND q.lease_id IS NOT NULL AND q.lease_until>clock_timestamp()
-    AND s.target_session_id IN(OLD.session_id,OLD.canonical_session_id)) THEN
-   RAISE EXCEPTION USING ERRCODE='RH013',MESSAGE='pointer: qualified locator must be retained';END IF;
-  RETURN OLD;
- END IF;
- -- 062570: the one manifest-key change a stamped row admits is the managed publisher's ticketed move
- -- (ingest_publication_namespace_move, this transaction only): same physical key, namespace, provider and container,
- -- strictly higher revision; aliases are still checked below.
- IF OLD.storage_namespace_sha256 IS NOT NULL AND OLD.manifest_key IS DISTINCT FROM NEW.manifest_key THEN
-  SELECT EXISTS(SELECT 1 FROM sessions.session_index_namespace_moves t WHERE t.txid=pg_current_xact_id()
-    AND ROW(t.org_id,t.workspace_id,t.harness,t.session_id,t.machine_id)=ROW(OLD.org_id,OLD.workspace_id,OLD.harness,OLD.session_id,OLD.machine_id)
-    AND ROW(t.org_id,t.workspace_id,t.harness,t.session_id,t.machine_id)=ROW(NEW.org_id,NEW.workspace_id,NEW.harness,NEW.session_id,NEW.machine_id)
-    AND t.old_manifest_key=OLD.manifest_key AND t.new_manifest_key=NEW.manifest_key
-    AND t.storage_namespace_sha256=OLD.storage_namespace_sha256 AND t.storage_namespace_sha256=NEW.storage_namespace_sha256
-    AND OLD.storage_provider='azure' AND NEW.storage_provider='azure' AND t.bucket=OLD.bucket AND t.bucket=NEW.bucket
-    AND NEW.revision>OLD.revision AND OLD.deleted_at IS NULL AND NEW.deleted_at IS NULL) INTO v_move;
- END IF;
- IF OLD.storage_namespace_sha256 IS NOT NULL AND(
-  ROW(OLD.org_id,OLD.workspace_id,OLD.harness,OLD.session_id,OLD.machine_id)
-   IS DISTINCT FROM ROW(NEW.org_id,NEW.workspace_id,NEW.harness,NEW.session_id,NEW.machine_id)
-  OR NOT v_move AND OLD.manifest_key IS DISTINCT FROM NEW.manifest_key
-  OR OLD.canonical_session_id IS NOT NULL AND OLD.canonical_session_id IS DISTINCT FROM NEW.canonical_session_id
-  OR OLD.canonical_machine_id IS NOT NULL AND OLD.canonical_machine_id IS DISTINCT FROM NEW.canonical_machine_id) THEN
-  RAISE EXCEPTION USING ERRCODE='RH013',MESSAGE='pointer: qualified locator must be retained';END IF;
- IF OLD.storage_namespace_sha256 IS NOT NULL AND NEW.storage_namespace_sha256 IS NULL AND OLD.revision IS DISTINCT FROM NEW.revision THEN
-  RAISE EXCEPTION USING ERRCODE='RH013',MESSAGE='pointer: qualified replacement required';END IF;
- -- Check conflicts before invalidating the carried stamp. This check also
- -- runs under ON CONFLICT's row lock when concurrent INSERTs race.
- IF (
-  OLD.storage_namespace_sha256 IS NOT NULL AND(OLD.storage_provider IS DISTINCT FROM NEW.storage_provider OR OLD.bucket IS DISTINCT FROM NEW.bucket
-   OR NEW.storage_namespace_sha256 IS NOT NULL AND OLD.storage_namespace_sha256 IS DISTINCT FROM NEW.storage_namespace_sha256)
-  OR OLD.storage_namespace_sha256 IS NULL AND NEW.storage_namespace_sha256 IS NOT NULL AND OLD.revision IS DISTINCT FROM NEW.revision
-  OR OLD.deleted_at IS NULL AND NEW.storage_namespace_sha256 IS NOT NULL AND(OLD.storage_provider IS DISTINCT FROM 'azure' OR OLD.bucket IS DISTINCT FROM NEW.bucket)) THEN
-  RAISE EXCEPTION USING ERRCODE='RH013',MESSAGE='pointer: conflicting live destination';END IF;
- IF NOT v_move AND ROW(OLD.org_id,OLD.workspace_id,OLD.harness,OLD.session_id,OLD.machine_id,OLD.storage_provider,OLD.bucket,OLD.manifest_key)
- IS DISTINCT FROM ROW(NEW.org_id,NEW.workspace_id,NEW.harness,NEW.session_id,NEW.machine_id,NEW.storage_provider,NEW.bucket,NEW.manifest_key) THEN
-  NEW.storage_namespace_sha256:=NULL;
- END IF;
- RETURN NEW;
-END $changed$;
-CREATE FUNCTION sessions.ingest_publication_namespace_move(p_row jsonb,p_namespace_sha256 text,p_canonical text,p_canonical_machine text,p_prefix text)
-RETURNS void LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $move$
-DECLARE s sessions.session_index%ROWTYPE;v_old text[];v_new text[];v_root text;
- c_key constant text:='^(.*)/v1/ws=([^/]+)/m=([^/]+)/h=([^/]+)/d=(\d{4}/\d{2}/\d{2})/s=([^/]+)/(?:publications/[a-f0-9-]{36}/)?manifest\.json$';
-BEGIN
- -- Called only by ingest_publication_publish (no grant). No existing row, the same key, or an unstamped row (which the
- -- qualified upsert and the trigger handle as before): nothing to admit here. The pointer writers' shared lock first,
- -- then the row lock, in the same order as sessions.upsert_session_index_azure (no lock-order inversion).
- PERFORM pg_advisory_xact_lock_shared(961996,50000);
- SELECT*INTO s FROM sessions.session_index x WHERE x.org_id=p_row->>'org_id' AND x.workspace_id=p_row->>'workspace_id'
-  AND x.harness=p_row->>'harness' AND x.session_id=p_row->>'session_id' AND x.machine_id=p_row->>'machine_id' FOR UPDATE;
- IF NOT FOUND OR s.manifest_key=p_row->>'manifest_key' OR s.storage_namespace_sha256 IS NULL THEN RETURN;END IF;
- v_old:=regexp_match(s.manifest_key,c_key);v_new:=regexp_match(p_row->>'manifest_key',c_key);
- -- The trusted key root is <keyRoot>/<org> (the admitted head's prefix is <root>/upload-generations/g=<generation>).
- v_root:=(regexp_match(p_prefix,'^(.+)/upload-generations/g=[0-9a-f-]{36}$'))[1];
- -- Admitted only for: same physical PK (the lookup), namespace, provider and container; a live row; a strictly higher
- -- revision; unchanged non-null canonical aliases; both keys valid under that same root (the old one directly or under
- -- any of its generations) with identical identity segments (ws, m, h, d, s), so no locator component is lost.
- IF s.storage_namespace_sha256 IS DISTINCT FROM p_namespace_sha256 OR s.storage_provider IS DISTINCT FROM 'azure'
-  OR p_row->>'storage_provider' IS DISTINCT FROM 'azure' OR s.bucket IS DISTINCT FROM p_row->>'bucket' OR s.deleted_at IS NOT NULL
-  OR (p_row->>'revision')::bigint<=s.revision
-  OR s.canonical_session_id IS NOT NULL AND s.canonical_session_id IS DISTINCT FROM p_canonical
-  OR s.canonical_machine_id IS NOT NULL AND s.canonical_machine_id IS DISTINCT FROM p_canonical_machine
-  OR v_root IS NULL OR right(v_root,length(s.org_id)+1) IS DISTINCT FROM '/'||s.org_id
-  OR v_old IS NULL OR v_new IS NULL OR v_new[1] IS DISTINCT FROM p_prefix
-  OR NOT(v_old[1]=v_root OR left(v_old[1],length(v_root)+22)=v_root||'/upload-generations/g='
-   AND substr(v_old[1],length(v_root)+23)~'^[0-9a-f-]{36}$')
-  OR v_old[2:6] IS DISTINCT FROM v_new[2:6]
-  OR v_new[3] IS DISTINCT FROM s.machine_id OR v_new[4] IS DISTINCT FROM s.harness
-  OR v_new[6] IS DISTINCT FROM s.session_id
- THEN RAISE EXCEPTION USING ERRCODE='RH013',MESSAGE='pointer: managed manifest move refused';END IF;
- INSERT INTO sessions.session_index_namespace_moves(org_id,workspace_id,harness,session_id,machine_id,old_manifest_key,new_manifest_key,bucket,storage_namespace_sha256)
- VALUES(s.org_id,s.workspace_id,s.harness,s.session_id,s.machine_id,s.manifest_key,p_row->>'manifest_key',s.bucket,p_namespace_sha256);
-END $move$;
-CREATE FUNCTION sessions.ingest_publication_prepare_images(p jsonb,p_namespace_sha256 text) RETURNS jsonb
+CREATE OR REPLACE FUNCTION sessions.ingest_publication_prepare(p jsonb) RETURNS jsonb
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $prepare$
 DECLARE a sessions.ingest_publication_attempts%ROWTYPE;i jsonb;h jsonb;v_parts text[];v_key text;v_sha text;v_raw text;v_row jsonb;v_index int;
  existing sessions.ingest_publication_images%ROWTYPE;v_bytes int;v_started timestamptz;
 BEGIN
  PERFORM sessions.ingest_require_role('bulls96_session_ingest');
- -- 062570: the target namespace is a separate argument from the trusted publisher's configured store, never
- -- read from p, images or pointerRow. NULL for s3/gcs; required (and only) for azure.
- IF p_namespace_sha256 IS NOT NULL AND p_namespace_sha256!~'^[0-9a-f]{64}$'
- THEN RAISE EXCEPTION USING ERRCODE='22023',MESSAGE='publication: invalid target namespace';END IF;
  PERFORM sessions.ingest_exact_keys(p,ARRAY['attemptToken','leaseToken','images','generation']);
  PERFORM sessions.ingest_require_generation(p->>'generation');
  a:=sessions.ingest_publication_locked((p->>'attemptToken')::uuid,(p->>'leaseToken')::uuid,p->>'generation');
@@ -158,47 +55,26 @@ BEGIN
    OR v_row->>'session_id' IS DISTINCT FROM h->>'physicalSession' OR v_row->>'machine_id' IS DISTINCT FROM h->>'machineId'
    OR v_row->>'manifest_key' IS DISTINCT FROM v_key OR v_row->>'revision' IS DISTINCT FROM h->>'revision'
    OR v_row->>'content_sha256' IS DISTINCT FROM chr(92)||'x'||v_raw
-   OR coalesce(v_row->>'storage_provider','') NOT IN('s3','gcs','azure')
-   OR (v_row->>'storage_provider'='azure') IS DISTINCT FROM (p_namespace_sha256 IS NOT NULL) OR v_row->>'bucket' IS DISTINCT FROM a.frontier->>'target_bucket'
+   OR coalesce(v_row->>'storage_provider','') NOT IN('s3','gcs','azure') OR v_row->>'bucket' IS DISTINCT FROM a.frontier->>'target_bucket'
    OR v_row->>'raw_format' IS DISTINCT FROM'ndjson' OR v_row->>'scrubbed' IS DISTINCT FROM'true'
    OR v_row->>'deleted_at' IS NOT NULL OR v_row->>'manifest_etag' IS NOT NULL OR octet_length(v_row::text)>32768
   THEN RAISE EXCEPTION USING ERRCODE='22023',MESSAGE='publication: pointer metadata differs from admitted image';END IF;
   -- Type/constraint casts are performed before any canonical pointer changes.
   PERFORM 1 FROM jsonb_populate_record(NULL::sessions.session_index,v_row)q;
-  -- One attempt, one target: every image of it is bound to the same namespace (or none).
-  IF EXISTS(SELECT 1 FROM sessions.ingest_publication_images x WHERE x.attempt_token=a.attempt_token
-    AND x.target_namespace_sha256 IS DISTINCT FROM p_namespace_sha256)
-  THEN RAISE EXCEPTION USING ERRCODE='40001',MESSAGE='publication: immutable image plan changed';END IF;
   SELECT*INTO existing FROM sessions.ingest_publication_images WHERE attempt_token=a.attempt_token AND group_index=v_index FOR UPDATE;
   IF FOUND THEN
    IF ROW(existing.generation,existing.manifest_key,existing.manifest_sha256,existing.manifest_bytes,existing.raw_sha256,existing.pointer_revision,existing.pointer_row)
       IS DISTINCT FROM ROW((h->>'generation')::uuid,v_key,v_sha,v_bytes::bigint,v_raw,(h->>'revision')::bigint,v_row)
    THEN RAISE EXCEPTION USING ERRCODE='40001',MESSAGE='publication: immutable image plan changed';END IF;
   ELSE
-   INSERT INTO sessions.ingest_publication_images(attempt_token,group_index,generation,manifest_key,manifest_sha256,manifest_bytes,raw_sha256,
-    pointer_revision,pointer_row,target_namespace_sha256)
-   VALUES(a.attempt_token,v_index,(h->>'generation')::uuid,v_key,v_sha,v_bytes,v_raw,(h->>'revision')::bigint,v_row,p_namespace_sha256);
+   INSERT INTO sessions.ingest_publication_images VALUES(a.attempt_token,v_index,(h->>'generation')::uuid,v_key,v_sha,v_bytes,v_raw,(h->>'revision')::bigint,v_row);
   END IF;
  END LOOP;
  UPDATE sessions.ingest_publication_attempts SET state='prepared' WHERE attempt_token=a.attempt_token;
  IF a.lease_until<=clock_timestamp() THEN RAISE EXCEPTION USING ERRCODE='40001',MESSAGE='publication: prepare expired';END IF;
  RETURN jsonb_build_object('prepared',true);
 END $prepare$;
-CREATE OR REPLACE FUNCTION sessions.ingest_publication_prepare(p jsonb) RETURNS jsonb
-LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $prepare$
-BEGIN
- PERFORM sessions.ingest_require_role('bulls96_session_ingest');
- -- s3/gcs only: an azure image needs ingest_publication_prepare_azure's bound namespace (refused 22023 here).
- RETURN sessions.ingest_publication_prepare_images(p,NULL);
-END $prepare$;
-CREATE FUNCTION sessions.ingest_publication_prepare_azure(p jsonb,p_namespace_sha256 text) RETURNS jsonb
-LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $prepare$
-BEGIN
- PERFORM sessions.ingest_require_role('bulls96_session_ingest');
- IF p_namespace_sha256 IS NULL OR p_namespace_sha256!~'^[0-9a-f]{64}$'
- THEN RAISE EXCEPTION USING ERRCODE='22023',MESSAGE='publication: invalid target namespace';END IF;
- RETURN sessions.ingest_publication_prepare_images(p,p_namespace_sha256);
-END $prepare$;
+
 CREATE OR REPLACE FUNCTION sessions.ingest_publication_publish(p jsonb) RETURNS jsonb
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $publish$
 DECLARE a sessions.ingest_publication_attempts%ROWTYPE;v jsonb;i sessions.ingest_publication_images%ROWTYPE;message jsonb;
@@ -295,17 +171,7 @@ BEGIN
   IF NOT FOUND THEN RAISE EXCEPTION USING ERRCODE='40001',MESSAGE='publication: head CAS lost';END IF;
   IF message IS NOT NULL THEN
    v_row:=jsonb_set(i.pointer_row,'{manifest_etag}',to_jsonb(coalesce(message#>>'{payload,etag}',message#>>'{payload,version}')));
-   IF i.pointer_row->>'storage_provider'='azure' THEN
-    -- 062570: an azure image was bound to its target namespace at prepare (never from the message or pointerRow)
-    -- and is written only through the qualified upsert. An image prepared before 062570 carries none: refused.
-    IF i.target_namespace_sha256 IS NULL
-    THEN RAISE EXCEPTION USING ERRCODE='40001',MESSAGE='publication: azure image has no bound namespace';END IF;
-    PERFORM sessions.ingest_publication_namespace_move(i.pointer_row,i.target_namespace_sha256,v->>'sessionId',v->>'machineId',v->>'prefix');
-    SELECT*INTO v_result FROM sessions.upsert_session_index_azure(jsonb_build_array(v_row),i.target_namespace_sha256);
-    DELETE FROM sessions.session_index_namespace_moves WHERE txid=pg_current_xact_id();
-   ELSE
-    SELECT*INTO v_result FROM sessions.upsert_session_index(jsonb_build_array(v_row));
-   END IF;
+   SELECT*INTO v_result FROM sessions.upsert_session_index(jsonb_build_array(v_row));
    IF v_result.applied IS NOT TRUE THEN RAISE EXCEPTION USING ERRCODE='40001',MESSAGE='publication: pointer CAS did not apply';END IF;
    UPDATE sessions.session_index SET canonical_session_id=v->>'sessionId',canonical_machine_id=v->>'machineId'
     WHERE org_id=a.org_id AND workspace_id=a.workspace_id AND harness=v->>'physicalSource' AND session_id=v->>'physicalSession'
@@ -330,7 +196,3 @@ BEGIN
  THEN RAISE EXCEPTION USING ERRCODE='40001',MESSAGE='publication: final acknowledgement expired';END IF;
  RETURN jsonb_build_object('published',true,'replay',false,'images',jsonb_array_length(a.head_snapshots),'records',v_written,'eligibleSessions',v_notice_count);
 END $publish$;
-REVOKE ALL ON FUNCTION sessions.ingest_publication_namespace_move(jsonb,text,text,text,text) FROM PUBLIC,anon,authenticated,service_role,bulls96_session_ingest,search_consumer_runtime;
-REVOKE ALL ON FUNCTION sessions.ingest_publication_prepare_images(jsonb,text) FROM PUBLIC,anon,authenticated,service_role,bulls96_session_ingest,search_consumer_runtime;
-REVOKE ALL ON FUNCTION sessions.ingest_publication_prepare_azure(jsonb,text) FROM PUBLIC,anon,authenticated,service_role,bulls96_session_ingest,search_consumer_runtime;
-GRANT EXECUTE ON FUNCTION sessions.ingest_publication_prepare_azure(jsonb,text) TO bulls96_session_ingest;

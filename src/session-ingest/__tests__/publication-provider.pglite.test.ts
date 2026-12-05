@@ -280,7 +280,7 @@ test("operator UPDATE of a published row's storage_provider from s3 to gcs takes
   expect((await turns(S3_READ_ENV, TENANT)).status).toBe(501);
 });
 
-test("062530 + 062570: an azure image is refused by the generic prepare and admitted only by prepare_azure, whose separately bound namespace publish stamps", async () => {
+test("174326 + 174328: an azure image is refused by the generic prepare and admitted only by prepare_azure, whose separately bound namespace publish stamps", async () => {
   const accepted = await deliverBatch({ ledger: ledger(), target: { store, keyRoot: "96bulls" }, acceptanceMode: "buffered" }, TENANT_B,
     await batch([record({ record_id: "provider-az1", session_id: "sess-az1", payload: { text: "azure install", ts_ms: 1761955200000 } })], { batch_id: "batch-az", account_id: await deliveryAccount(TENANT_B) }));
   expect(accepted.outcome).toBe("accepted_buffered");
@@ -304,7 +304,7 @@ test("062530 + 062570: an azure image is refused by the generic prepare and admi
   expect(() => publicationRpc({} as never, { ...GCS_TARGET, storageNamespaceSha256: namespace })).toThrow();
 });
 
-test("integrated Azure (S2a 062530 + S2b): the real portable publisher on native Blob prepares and publishes through the real SQL, the pointer is managed and current, and the read API reads the same revision back from that container", async () => {
+test("integrated Azure (S2a 174326 + S2b): the real portable publisher on native Blob prepares and publishes through the real SQL, the pointer is managed and current, and the read API reads the same revision back from that container", async () => {
   // Synthetic only: the fake Blob server, a random in-memory key, PGlite. No network, cloud, live database or key file.
   // A fresh session: earlier tests published sess-1 into the S3 fake, and a real install has one store.
   const AZ_SESSION = "sess-az";
@@ -331,7 +331,7 @@ test("integrated Azure (S2a 062530 + S2b): the real portable publisher on native
       INGEST_PUBLISH_AZURE_ACCOUNT: fake.account, INGEST_PUBLISH_AZURE_CONTAINER: fake.container,
       INGEST_PUBLISH_AZURE_ENDPOINT: FAKE_ENDPOINT, INGEST_PUBLISH_AZURE_ACCOUNT_KEY_FILE: keyFile,
     };
-    // Publisher mode, the real runtime: Azure config (S2b), native Shared Key store over the fake, real 062530 SQL.
+    // Publisher mode, the real runtime: Azure config (S2b), native Shared Key store over the fake, real 174326 SQL.
     const run = await runPortablePublicationRuntime(AZ, "publish", { ...overrides(), fetcher: fake.fetch });
     expect(run).toMatchObject({ enabled: true, published: 1 });
     const azurePointers = (await pointersOf(TENANT_B.orgId)).filter((p: { session_id: string; deleted_at: unknown }) => p.session_id === AZ_SESSION && p.deleted_at === null);
@@ -356,7 +356,7 @@ test("integrated Azure (S2a 062530 + S2b): the real portable publisher on native
     expect(ok.status).toBe(200);
     const reads = fake.requests.slice(before).filter((r) => r.method === "GET").map((r) => decodeURIComponent(r.url.pathname));
     expect(reads.some((path) => path.endsWith(`/${fake.container}/${pointer.manifest_key}`))).toBe(true);
-    // 062570: the pointer carries exactly the configured target's physical namespace (account, endpoint, container, root).
+    // 174328: the pointer carries exactly the configured target's physical namespace (account, endpoint, container, root).
     const namespace = azureStorageNamespace({ account: fake.account, container: fake.container, endpoint: FAKE_ENDPOINT }, "96bulls").storageNamespaceSha256;
     expect(pointer.storage_namespace_sha256).toBe(namespace);
     // Target mismatch: another container, or the SAME container and keys under another storage account, is refused by
@@ -372,7 +372,7 @@ test("integrated Azure (S2a 062530 + S2b): the real portable publisher on native
     expect(s3Reader.status).toBe(501);
     expect(s3Reader.body.error.reason).toBe("turns_canonical_pointer_invalid");
     // A REAL second revision through the qualified path: a new stage and attempt publish a new manifest key for the same
-    // physical pointer; 062570's ticketed move keeps the stamp, raises the revision, and the read serves the new key.
+    // physical pointer; 174328's ticketed move keeps the stamp, raises the revision, and the read serves the new key.
     const second = await deliverBatch({ ledger: ledger(), target: { store: azureLocker, keyRoot: "96bulls" }, acceptanceMode: "buffered" }, TENANT_B,
       await batch([record({ record_id: "provider-az-int-2", session_id: AZ_SESSION, payload: { text: "azure integrated two", ts_ms: 1761955400000 } })], { batch_id: "batch-az-int-2", account_id: await deliveryAccount(TENANT_B) }));
     expect(second.outcome).toBe("accepted_buffered");

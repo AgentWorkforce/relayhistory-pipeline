@@ -1,6 +1,6 @@
 /**
  * Azure canonical read: the pointer's persisted physical namespace (sessions.session_index.storage_namespace_sha256,
- * slot 20261105062550) must equal the configured Locker's (shared/locker.ts lockerStorageNamespace) before any Blob
+ * slot 20261205174327) must equal the configured Locker's (shared/locker.ts lockerStorageNamespace) before any Blob
  * GET. A container name alone is not a destination: two storage accounts can hold the same container and key, so an
  * Azure pointer stamped for another account, or a legacy NULL (unqualified) one, is refused, never guessed.
  *

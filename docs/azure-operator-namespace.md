@@ -1,6 +1,6 @@
 # Azure operator namespace boundary
 
-Slot `20261105062550` adds source-only qualification support for the default-off
+Slot `20261205174327` adds source-only qualification support for the default-off
 self-host per-session operator erase. Applying it to a real database and running
 native Azure qualification remain separate deployment actions. Local PostgreSQL
 and fake Blob tests do not qualify a storage account.
@@ -119,7 +119,7 @@ exact previous batch function, effective 062320 begin (including org-admission
 hold), original claim/authorize/release bodies and their ACLs. No historical
 Azure qualification is inferred on reapply.
 
-## Writers and readers that carry the namespace (slot `20261105062570`)
+## Writers and readers that carry the namespace (slot `20261205174328`)
 
 The configured Locker builds its namespace once (`src/shared/locker.ts`
 `lockerStorageNamespace`, from `LOCKER_AZURE_ACCOUNT`, `LOCKER_BUCKET`,
@@ -138,7 +138,7 @@ pointer, manifest, notification or request.
   `bulls96_session_ingest`). It is persisted on every image row
   (`ingest_publication_images.target_namespace_sha256`), immutable for the
   attempt, and publish writes the pointer through the qualified upsert. The
-  generic prepare refuses an Azure image; an Azure image prepared before 062570
+  generic prepare refuses an Azure image; an Azure image prepared before 174328
   carries no namespace and its publish is refused (the attempt is retried).
 - **Managed manifest-key move.** Each attempt has its own manifest key, so a
   second revision changes the key of a stamped pointer. Publish admits that one
@@ -155,12 +155,12 @@ pointer, manifest, notification or request.
   `storage_namespace_sha256` and refuse any Azure pointer whose stamp differs
   from the configured namespace (`pointer_namespace_mismatch`) or is NULL
   (`pointer_namespace_unqualified`) before any Blob request. The read role has
-  `SELECT(storage_namespace_sha256)` (062570). S3, GCS and fs installs keep the
+  `SELECT(storage_namespace_sha256)` (174328). S3, GCS and fs installs keep the
   unchanged projection.
 
-Compatibility: a legacy NULL Azure pointer (written before 062550 or by a
+Compatibility: a legacy NULL Azure pointer (written before 174327 or by a
 pre-S2c binary) is no longer served on an Azure Locker, and a stamped write over
-it is refused (062550), so that session stops updating too. There is no inferred
+it is refused (174327), so that session stops updating too. There is no inferred
 backfill: an install with such rows needs a separately reviewed, operator-run
 qualification of those rows before upgrading the readers. Azure Blob support is
 new, so a fresh install has none.

@@ -72,7 +72,7 @@ export const ORG_ADMISSION_HOLD_CLASSES: Readonly<Record<string, HoldClassificat
   "sessions.ingest_operator_runtime_purge(text,text,text,text,uuid)": U("erasure deletes, after its checked begin"),
   "sessions.ingest_operator_runtime_release(text,text,text,text,uuid)": U("erasure run lease, after its checked begin"),
   "sessions.ingest_operator_runtime_step(text,text,text,text,uuid,text,text,bigint,text)": U("erasure step, after its checked begin"),
-  // 062550's namespace-qualified Azure variants: the same class as each S3 counterpart above.
+  // 174327's namespace-qualified Azure variants: the same class as each S3 counterpart above.
   "sessions.ingest_operator_runtime_authorize_azure(text,text,text,text,uuid,text,text)": U("erasure run lease, after its checked begin (Azure, namespace-bound)"),
   "sessions.ingest_operator_runtime_begin_azure(text,text,text,text,text,text,text,text,text,text,text)": E("session erase begin: records the erasure (Azure, namespace-bound)"),
   "sessions.ingest_operator_runtime_next_azure(uuid,text,text,text,text)": U("erasure queue, after its checked begin (Azure, namespace-bound)"),

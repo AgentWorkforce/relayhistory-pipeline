@@ -1,5 +1,5 @@
 /**
- * S2c: the Azure canonical read is bound to the configured Locker's physical namespace (slot 20261105062550).
+ * S2c: the Azure canonical read is bound to the configured Locker's physical namespace (slot 20261205174327).
  * Over PGlite (every migration, the real read role bulls96_read_api) with the real writer (deliverBatch) and the
  * consumer's indexPointer -> hoopDbSessionIndex, which now writes Azure pointers only through
  * sessions.upsert_session_index_azure with the namespace as a separate argument:
@@ -135,7 +135,7 @@ describe("Azure canonical read bound to the configured physical namespace", () =
   test("a legacy NULL Azure pointer is unqualified: refused before any object call, never guessed", async () => {
     const w = await world();
     await w.index(Object.assign(w.base, { storageNamespace: HERE }));
-    // A pre-062550 row: no stamp (simulated by clearing it with the namespace trigger off, as superuser).
+    // A pre-174327 row: no stamp (simulated by clearing it with the namespace trigger off, as superuser).
     await supa.exec("ALTER TABLE sessions.session_index DISABLE TRIGGER USER; UPDATE sessions.session_index SET storage_namespace_sha256 = NULL; ALTER TABLE sessions.session_index ENABLE TRIGGER USER");
     const [p] = (await readPointers().pointers(ID)) as NamespacedPointer[];
     expect(p!.storage_namespace_sha256).toBeNull();

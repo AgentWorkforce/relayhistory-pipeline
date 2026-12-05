@@ -45,7 +45,7 @@ export type SummaryFallbackReason =
   | "not_configured"
   | "tenant_mismatch"
   | "pointer_invalid"
-  /** Azure: the pointer's physical namespace stamp differs from the configured Locker's (slot 062550). */
+  /** Azure: the pointer's physical namespace stamp differs from the configured Locker's (slot 174327). */
   | "pointer_namespace_mismatch"
   /** Azure: a legacy NULL-stamp pointer; never guessed to be the configured account's. */
   | "pointer_namespace_unqualified"

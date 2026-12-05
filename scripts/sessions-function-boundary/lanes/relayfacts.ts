@@ -36,7 +36,7 @@ export const relayfactsErase: LaneManifest = {
   lane: "relayfacts-erase",
   owner: "relayfacts operator erase of decision evidence (slot 062090)",
   migration: ERASE_MIGRATION,
-  //062550 owns its distinct Azure lifecycle function; keep the old signatures here.
+  //174327 owns its distinct Azure lifecycle function; keep the old signatures here.
   prefixes: ["sessions.relayfacts_evidence_erase_session_v1(", "sessions.relayfacts_evidence_fence_guard_v1("],
   grantSources: [{ path: ERASE_MIGRATION, roles: ["bulls96_session_ingest"] }],
   functions: {
@@ -53,7 +53,7 @@ const USER_ERASE_MIGRATION = "supabase/migrations/20261105062100_relayfacts_user
  * The hosted operator per-user erase of decision evidence, run by the schema-owner login of the per-user erase
  * job before operator_user_erase_begin (owner-only: no EXECUTE grant), the statement triggers that serialize
  * relayfacts writes against it, and the trigger that refuses evidence for a user-erased session. Its own prefix:
- * The original evidence erase/fence signatures belong to relayfacts-erase;062550 owns its Azure variant.
+ * The original evidence erase/fence signatures belong to relayfacts-erase;174327 owns its Azure variant.
  */
 export const relayfactsUserErase: LaneManifest = {
   lane: "relayfacts-user-erase",

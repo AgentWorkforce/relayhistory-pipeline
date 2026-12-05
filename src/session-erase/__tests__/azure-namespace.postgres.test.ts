@@ -285,9 +285,9 @@ describe.skipIf(!url)("Azure namespace private SQL lifecycle on real PostgreSQL"
     await admin.query(`CREATE DATABASE ${name}`);
     const target = new URL(url!); target.pathname = `/${name}`;
     const c = new pg.Client({ connectionString: target.href }); await c.connect();
-    const migration = "20261105062550_operator_azure_namespace.sql";
+    const migration = "20261205174327_operator_azure_namespace.sql";
     const ledger = `upstream:${migration}`;
-    const down = read("supabase/rollbacks/20261105062550_operator_azure_namespace.down.sql");
+    const down = read("supabase/rollbacks/20261205174327_operator_azure_namespace.down.sql");
     const sha = createHash("sha256").update(read(`supabase/migrations/${migration}`)).digest("hex");
     const signatures = ["sessions.session_index_batch(jsonb)", "sessions.upsert_session_index(jsonb)", "sessions.ingest_operator_runtime_begin(text,text,text,text,text,text,text,text,text,text)",
       "sessions.ingest_operator_runtime_next(uuid)", "sessions.ingest_operator_runtime_authorize(text,text,text,text,uuid)", "sessions.ingest_operator_runtime_release(text,text,text,text,uuid)"];

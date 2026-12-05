@@ -43,7 +43,7 @@ export interface IndexDeps {
   /**
    * `storageNamespace`: the configured Azure Locker's physical namespace (shared/locker.ts lockerManifestReader). An
    * Azure pointer is written ONLY through the qualified RPCs with its digest as a separate argument (slot
-   * 20261105062550); an Azure pointer without it, or naming another container, is refused before any write.
+   * 20261205174327); an Azure pointer without it, or naming another container, is refused before any write.
    */
   reader: ManifestReader & { readonly storageNamespace?: AzureStorageNamespace };
   queue: PipelineQueue;

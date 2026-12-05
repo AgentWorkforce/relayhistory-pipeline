@@ -208,7 +208,7 @@ try {
           "old ledger rows mutated",
         );
         // Every old value must survive byte-for-byte. The only admitted difference is a column a later
-        // migration adds with a NULL value (20261105062550: storage_namespace_sha256); any other added,
+        // migration adds with a NULL value (20261205174327: storage_namespace_sha256); any other added,
         // removed or changed field, or a non-NULL added value, fails.
         const ADDED_NULL_COLUMNS = ["storage_namespace_sha256"];
         const canonical = (v: unknown): unknown =>

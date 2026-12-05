@@ -30,7 +30,7 @@ BEGIN
  -- Allowed, not required: the decision-records erase entry point (before 20261105062090 is applied, and after
  -- its guarded rollback).
  v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE to_regprocedure(fn) IS NOT NULL OR fn NOT LIKE 'sessions.relayfacts\_evidence\_%');
- -- Allowed, not required: the namespace-bound Azure prepare (before 20261105062570 is applied, and after its guarded
+ -- Allowed, not required: the namespace-bound Azure prepare (before 20261205174328 is applied, and after its guarded
  -- rollback).
  v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE to_regprocedure(fn) IS NOT NULL OR fn<>'sessions.ingest_publication_prepare_azure(jsonb,text)');
  -- Runtime RPCs are required once their table is installed, and absent on a validated prefix release.

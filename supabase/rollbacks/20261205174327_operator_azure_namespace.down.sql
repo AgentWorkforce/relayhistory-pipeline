@@ -1,4 +1,4 @@
--- Generated062550 rollback, source only; a real database apply requires separate authorization.
+-- Generated174327 rollback, source only; a real database apply requires separate authorization.
 -- UNUSED-ONLY: refuse while any stamped pointer or run exists, including completed history.
 -- Never discard provenance to allow an old binary to claim or resume an Azure run.
 -- Disable admission/drain binaries first. Refusal requires a separately reviewed recovery, not clearing stamps.
@@ -9,9 +9,9 @@ SELECT pg_advisory_xact_lock(961996,50000);
 DO $guard$ DECLARE v_sha text;BEGIN
  IF to_regclass('sessions.__96bulls_migrations')IS NULL OR to_regclass('sessions.__96bulls_role_validation')IS NULL THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='namespace rollback: ledger and marker required';END IF;
  LOCK TABLE sessions.__96bulls_migrations IN SHARE ROW EXCLUSIVE MODE;
- IF EXISTS(SELECT 1 FROM sessions.__96bulls_migrations WHERE name LIKE 'upstream:%' AND name COLLATE "C">'upstream:20261105062550_operator_azure_namespace.sql') THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='namespace rollback: later migration applied';END IF;
- SELECT sha256 INTO v_sha FROM sessions.__96bulls_migrations WHERE name='upstream:20261105062550_operator_azure_namespace.sql' FOR UPDATE;
- IF v_sha IS DISTINCT FROM '18331dc54d458f38c2fd2b26c6a86561016c842a5d11f8b72cbe0a631ac76698' THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='namespace rollback: own applied checksum required';END IF;
+ IF EXISTS(SELECT 1 FROM sessions.__96bulls_migrations WHERE name LIKE 'upstream:%' AND name COLLATE "C">'upstream:20261205174327_operator_azure_namespace.sql') THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='namespace rollback: later migration applied';END IF;
+ SELECT sha256 INTO v_sha FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174327_operator_azure_namespace.sql' FOR UPDATE;
+ IF v_sha IS DISTINCT FROM '099a2fd5d1fb64403f7ff51faf59f6d705c14f6a816652d1dd2496f774915ee1' THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='namespace rollback: own applied checksum required';END IF;
  IF EXISTS(SELECT 1 FROM sessions.session_index WHERE storage_namespace_sha256 IS NOT NULL) OR EXISTS(SELECT 1 FROM sessions.session_erasure_runs WHERE storage_namespace_sha256 IS NOT NULL) THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='namespace rollback: used provenance or work exists';END IF;
  UPDATE sessions.__96bulls_role_validation SET status='pending',updated_at=clock_timestamp();
 END $guard$;
@@ -274,5 +274,5 @@ DROP FUNCTION sessions.relayfacts_evidence_erase_session_azure_v1(text,text,text
  sessions.session_index_namespace_changed();
 ALTER TABLE sessions.session_index DROP COLUMN storage_namespace_sha256;
 ALTER TABLE sessions.session_erasure_runs DROP COLUMN storage_namespace_sha256;
-DELETE FROM sessions.__96bulls_migrations WHERE name='upstream:20261105062550_operator_azure_namespace.sql';
+DELETE FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174327_operator_azure_namespace.sql';
 COMMIT;

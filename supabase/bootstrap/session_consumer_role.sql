@@ -264,7 +264,7 @@ DO $operator_erase$ BEGIN
   GRANT EXECUTE ON FUNCTION sessions.ingest_operator_runtime_upsert(jsonb,text,text) TO search_consumer_runtime;
  END IF;
 END $operator_erase$;
---062550: qualified namespace stamping is private to this configured writer.
+--174327: qualified namespace stamping is private to this configured writer.
 DO $operator_azure$ BEGIN
  IF to_regprocedure('sessions.upsert_session_index_azure(jsonb,text)') IS NOT NULL THEN
   REVOKE ALL ON FUNCTION sessions.upsert_session_index_azure(jsonb,text) FROM search_consumer_runtime;

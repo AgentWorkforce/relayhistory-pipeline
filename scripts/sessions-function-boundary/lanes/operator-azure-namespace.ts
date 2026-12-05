@@ -1,8 +1,8 @@
-/** Slot062550: PRIVATE process-trusted namespace RPCs; never public attestation. */
+/** Slot174327: PRIVATE process-trusted namespace RPCs; never public attestation. */
 import { createHash } from "node:crypto";
 import type { LaneContext, LaneManifest } from "../types.ts";
-const MIGRATION = "supabase/migrations/20261105062550_operator_azure_namespace.sql";
-const NAME = "upstream:20261105062550_operator_azure_namespace.sql";
+const MIGRATION = "supabase/migrations/20261205174327_operator_azure_namespace.sql";
+const NAME = "upstream:20261205174327_operator_azure_namespace.sql";
 const BASE = "supabase/migrations/20261105050020_operator_session_erase_runtime.sql";
 const BEGIN = "supabase/migrations/20261105062320_ingest_org_admission_fences.sql";
 const BATCH = "supabase/migrations/20261025000000_sessions_index.sql";
@@ -29,8 +29,8 @@ async function rollback(ctx: LaneContext): Promise<Record<string, string>> {
     ...["next", "authorize", "release"].map(s => originalNamespaceBody(baseline, "ingest_operator_runtime_" + s)),
   ];
   const checksum = createHash("sha256").update(ctx.sql).digest("hex");
-  return { "supabase/rollbacks/20261105062550_operator_azure_namespace.down.sql": [
-    "-- Generated062550 rollback, source only; a real database apply requires separate authorization.",
+  return { "supabase/rollbacks/20261205174327_operator_azure_namespace.down.sql": [
+    "-- Generated174327 rollback, source only; a real database apply requires separate authorization.",
     "-- UNUSED-ONLY: refuse while any stamped pointer or run exists, including completed history.",
     "-- Never discard provenance to allow an old binary to claim or resume an Azure run.",
     "-- Disable admission/drain binaries first. Refusal requires a separately reviewed recovery, not clearing stamps.",
@@ -58,7 +58,7 @@ async function rollback(ctx: LaneContext): Promise<Record<string, string>> {
 }
 
 export const operatorAzureNamespace: LaneManifest = {
-  lane: "operator-azure-namespace", owner: "review/codex-azure-operator-namespace (slot062550)", migration: MIGRATION,
+  lane: "operator-azure-namespace", owner: "review/codex-azure-operator-namespace (slot174327)", migration: MIGRATION,
   prefixes: ["sessions.session_index_namespace_changed(", "sessions.upsert_session_index_azure(", "sessions.ingest_operator_runtime_upsert_azure(", "sessions.ingest_operator_runtime_begin_azure(", "sessions.ingest_operator_runtime_next_azure(", "sessions.ingest_operator_runtime_authorize_azure(", "sessions.ingest_operator_runtime_release_azure(", "sessions.ingest_operator_runtime_step_azure(", "sessions.ingest_operator_runtime_purge_azure(", "sessions.relayfacts_evidence_erase_session_azure_v1("], grantSources: [{ path: MIGRATION, roles: ["service_role", "search_consumer_runtime", "bulls96_session_ingest"] }],
   functions: {
     "sessions.session_index_namespace_changed()": { secdef: true, grants: [] },

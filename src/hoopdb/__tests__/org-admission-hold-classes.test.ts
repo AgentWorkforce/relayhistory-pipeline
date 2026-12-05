@@ -213,7 +213,7 @@ test("every checked class carries exactly its check, once, in each EFFECTIVE for
   // function has an effective body carrying exactly one marker of that class (all overloads: S3 and Azure begin).
   for (const [fn, classes] of got) expect([fn, classes]).toEqual([fn, classes.map(() => want.get(fn) ?? "unclassified")]);
   for (const [fn, c] of want) expect([fn, got.get(fn)?.every((x) => x === c) && (got.get(fn)?.length ?? 0) > 0]).toEqual([fn, true]);
-  // Two distinct functions (not overloads), each pinned by its exact signature: 062550 replaces the generic begin
+  // Two distinct functions (not overloads), each pinned by its exact signature: 174327 replaces the generic begin
   // (:418) and defines the Azure begin (:475); both check 'erasure' directly, once.
   const bodies = effectiveCheckedBodies();
   expect(bodies.get("sessions.ingest_operator_runtime_begin|sessions.ingest_operator_runtime_begin(p_org text,p_ws text,p_source text,p_session text,p_request text,p_actor_kind text,p_actor_id text,p_bucket text,p_key_root text,p_store_ref text)")).toBe("erasure");
@@ -230,7 +230,7 @@ test("every checked class carries exactly its check, once, in each EFFECTIVE for
 test("negative: dropping or misclassifying a later guard (Azure begin, replaced generic begin) is caught", () => {
   const files = readdirSync("supabase/migrations").filter((f) => f.endsWith(".sql") && f >= "20261105062320").sort()
     .map((f) => [f, readFileSync(`supabase/migrations/${f}`, "utf8")] as const);
-  const AZ = "20261105062550_operator_azure_namespace.sql";
+  const AZ = "20261205174327_operator_azure_namespace.sql";
   const edit = (from: string, to: string, nth: 0 | 1, base: ReadonlyArray<readonly [string, string]> = files) => base.map(([f, sql]) => {
     if (f !== AZ) return [f, sql] as const;
     let i = -1; for (let k = 0; k <= nth; k++) i = sql.indexOf(from, i + 1);
@@ -241,7 +241,7 @@ test("negative: dropping or misclassifying a later guard (Azure begin, replaced 
   const END_TAG = "END $runtime_begin$;";
   /** Remove the nth begin's real guard and put the marked call into a SET option literal just before its AS. */
   const setMeta = (nth: 0 | 1) => edit("SET search_path=pg_catalog,pg_temp AS $runtime_begin$", "SET search_path=pg_catalog,pg_temp SET application_name TO $auditmeta$\n" + MARK + "\n$auditmeta$ AS $runtime_begin$", nth, edit(MARK, "NULL;", nth));
-  /** Remove the nth begin's real guard, then append `wrap(original definition)` at the end of 062550. */
+  /** Remove the nth begin's real guard, then append `wrap(original definition)` at the end of 174327. */
   const appendCopy = (nth: 0 | 1, wrap: (definition: string) => string) => {
     const az = files.find(([f]) => f === AZ)![1];
     const starts = [az.indexOf("CREATE OR REPLACE FUNCTION sessions.ingest_operator_runtime_begin("), az.indexOf("CREATE FUNCTION sessions.ingest_operator_runtime_begin_azure(")];

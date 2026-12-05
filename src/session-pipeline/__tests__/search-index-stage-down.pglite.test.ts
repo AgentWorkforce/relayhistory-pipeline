@@ -56,14 +56,14 @@ const HISTORY_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/rollb
 const CUSTOM_PLANS_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261105062330_buffered_search_feed_custom_plans.down.sql"), "utf8");
 // 20261105062350 (the buffered feed page keyset) sits above 062330: its down runs first.
 const PAGE_KEYSET_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261105062350_buffered_search_feed_page_keyset.down.sql"), "utf8");
-const PUB_AZURE_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261105062530_ingest_publication_azure_provider.down.sql"), "utf8");
+const PUB_AZURE_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261205174326_ingest_publication_azure_provider.down.sql"), "utf8");
 const holdOff = async (pg: PGlite) => {
-  if ((await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261105062570_publication_azure_namespace.sql'")).rows.length)
-    await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261105062570_publication_azure_namespace.down.sql"), "utf8"));
-  if ((await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261105062550_operator_azure_namespace.sql'")).rows.length)
-    await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261105062550_operator_azure_namespace.down.sql"), "utf8"));
-  // 20261105062530 (the Azure publication provider) sits above 062350: it comes off first of all.
-  const azure = (await pg.query<{ n: number }>("SELECT count(*)::int AS n FROM sessions.__96bulls_migrations WHERE name = 'upstream:20261105062530_ingest_publication_azure_provider.sql'")).rows[0]!.n;
+  if ((await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174328_publication_azure_namespace.sql'")).rows.length)
+    await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261205174328_publication_azure_namespace.down.sql"), "utf8"));
+  if ((await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174327_operator_azure_namespace.sql'")).rows.length)
+    await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261205174327_operator_azure_namespace.down.sql"), "utf8"));
+  // 20261205174326 (the Azure publication provider) sits above 062350: it comes off first of all.
+  const azure = (await pg.query<{ n: number }>("SELECT count(*)::int AS n FROM sessions.__96bulls_migrations WHERE name = 'upstream:20261205174326_ingest_publication_azure_provider.sql'")).rows[0]!.n;
   if (azure) await pg.exec(PUB_AZURE_DOWN);
   // 20261105062350 (the feed page keyset) is rolled back first, then 20261105062340 (the erasure history).
   const relevance = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261204201052_transcript_search_relevance.sql"])).rows.length;

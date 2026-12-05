@@ -1,5 +1,5 @@
 /**
- * Slot 062570 over PGlite (every migration): the managed Azure manifest-key move, the namespace-bound prepare, and the
+ * Slot 174328 over PGlite (every migration): the managed Azure manifest-key move, the namespace-bound prepare, and the
  * rollback. The end-to-end publish (real publisher, real prepare/publish, native read) is in
  * src/session-ingest/__tests__/publication-provider.pglite.test.ts; this file pins each admission rule of
  * sessions.ingest_publication_namespace_move and the trigger's ticket, directly as the owner.
@@ -58,7 +58,7 @@ async function move(next: Record<string, unknown>, ns = NS, prefix = PREFIX(GEN_
 }
 const current = async () => (await q("SELECT manifest_key,revision::int revision,storage_namespace_sha256 ns FROM sessions.session_index")).rows[0];
 
-describe("062570 managed Azure manifest-key move", () => {
+describe("174328 managed Azure manifest-key move", () => {
   test("admitted: same PK/namespace/provider/container, higher revision, same root and identity segments (new generation too)", async () => {
     for (const from of [key(PREFIX(GEN_A), ATTEMPT_1), key("96bulls/fx-org")]) {
       await stamped(from, 1);
@@ -108,7 +108,7 @@ describe("062570 managed Azure manifest-key move", () => {
     await expect(q("SELECT * FROM sessions.upsert_session_index_azure($1::jsonb,$2)", [JSON.stringify([row(to, 2)]), NS])).rejects.toMatchObject({ code: "RH013" });
     await q("DELETE FROM sessions.session_index_namespace_moves");
     expect(await current()).toEqual({ manifest_key: from, revision: 1, ns: NS });
-    // Legacy NULL: the move function admits nothing, and the stamped write over it stays refused (062550).
+    // Legacy NULL: the move function admits nothing, and the stamped write over it stays refused (174327).
     await q("TRUNCATE sessions.session_index CASCADE");
     await q("SELECT * FROM sessions.upsert_session_index($1::jsonb)", [JSON.stringify([row(from, 1)])]);
     expect(await move(row(to, 2))).toMatchObject({ ok: false, code: "RH013" });
@@ -124,9 +124,9 @@ describe("062570 managed Azure manifest-key move", () => {
       expect([who, r.t, r.m, r.i, r.a]).toEqual([who, false, false, false, who === "bulls96_session_ingest"]);
     }
     expect((await q("SELECT has_column_privilege('bulls96_read_api','sessions.session_index','storage_namespace_sha256','SELECT') x")).rows[0].x).toBe(true);
-    const sentinel = MIGRATION_SENTINELS["upstream:20261105062570_publication_azure_namespace.sql"]!;
+    const sentinel = MIGRATION_SENTINELS["upstream:20261205174328_publication_azure_namespace.sql"]!;
     expect((await q(sentinel.sql)).rows[0].applied).toBe(true);
-    expect((await q(MIGRATION_SENTINELS["upstream:20261105062530_ingest_publication_azure_provider.sql"]!.sql)).rows[0].applied).toBe(true);
+    expect((await q(MIGRATION_SENTINELS["upstream:20261205174326_ingest_publication_azure_provider.sql"]!.sql)).rows[0].applied).toBe(true);
   });
 
   test("prepare_azure refuses an invalid namespace before any read of the payload", async () => {

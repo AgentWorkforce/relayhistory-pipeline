@@ -72,7 +72,7 @@ function publicationPrepareAzureCaller(db:SemanticBoundedSql,generation:string,o
 
 export function publicationRpc(db:SemanticBoundedSql,target:PublicationTarget,options:{now?:()=>number;queryTimeoutMs?:number}={}):PublicationRpc{
  if(!HEX.test(target.generation)||(target.provider!=="s3"&&target.provider!=="gcs"&&target.provider!=="azure")||!target.bucket||!target.region||!target.keyRoot)throw bad();
- // Azure: the configured store's namespace is required and travels only as prepare_azure's separate argument (062570).
+ // Azure: the configured store's namespace is required and travels only as prepare_azure's separate argument (174328).
  const namespace=target.storageNamespaceSha256;
  if(target.provider==="azure"?typeof namespace!=="string"||!HEX.test(namespace):namespace!==undefined)throw bad();
  const call=publicationRpcCaller(db,target.generation,options);

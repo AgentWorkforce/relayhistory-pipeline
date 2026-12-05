@@ -30,12 +30,12 @@ const FILE = "20261105062350_buffered_search_feed_page_keyset.sql";
 const STEP = `upstream:${FILE}`;
 const UP = read(`supabase/migrations/${FILE}`);
 const DOWN = read("supabase/rollbacks/20261105062350_buffered_search_feed_page_keyset.down.sql");
-// 20261105062530 (the Azure publication provider) sits above 062350: its down runs first.
-const OP_AZURE_DOWN = read("supabase/rollbacks/20261105062550_operator_azure_namespace.down.sql");
-//062570 follows 062550; no namespace-bound publication image exists in these fixtures.
-const NS_AZURE_STEP = "upstream:20261105062570_publication_azure_namespace.sql";
-const NS_AZURE_DOWN = read("supabase/rollbacks/20261105062570_publication_azure_namespace.down.sql");
-const PUB_AZURE_DOWN = read("supabase/rollbacks/20261105062530_ingest_publication_azure_provider.down.sql");
+// 20261205174326 (the Azure publication provider) sits above 062350: its down runs first.
+const OP_AZURE_DOWN = read("supabase/rollbacks/20261205174327_operator_azure_namespace.down.sql");
+//174328 follows 174327; no namespace-bound publication image exists in these fixtures.
+const NS_AZURE_STEP = "upstream:20261205174328_publication_azure_namespace.sql";
+const NS_AZURE_DOWN = read("supabase/rollbacks/20261205174328_publication_azure_namespace.down.sql");
+const PUB_AZURE_DOWN = read("supabase/rollbacks/20261205174326_ingest_publication_azure_provider.down.sql");
 const ORIGINAL = read("supabase/migrations/20261105043870_buffered_search_feed_cursor.sql");
 const LOCAL: MigrationProfile = { mode: "local", shim: true, bootstrap: true, verify: false, runtimeRole: "postgres" };
 const PAGE = "sessions.buffered_search_feed_page(jsonb)";

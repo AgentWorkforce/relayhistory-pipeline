@@ -133,7 +133,7 @@ describe("session_analysis_cutover_free", () => {
     expect(await free()).toBe(false);
     // A later revision of the same manifest claims a start after the cutover: least() keeps the original.
     const row = (await pg.query<Record<string, unknown>>("SELECT * FROM sessions.session_index WHERE org_id = $1 AND session_id = $2", [KEY.orgId, KEY.sessionId])).rows[0]!;
-    // The generic upsert's row JSON may not carry the namespace stamp, even as NULL (20261105062550's allowlist): it
+    // The generic upsert's row JSON may not carry the namespace stamp, even as NULL (20261205174327's allowlist): it
     // is only ever a separate argument of the qualified Azure RPC. Drop it from the copied row.
     const { storage_namespace_sha256: _stamp, ...copied } = row;
     const next = { ...copied, revision: Number(row.revision) + 1, created_at: new Date().toISOString(), last_activity_at: new Date().toISOString(),
