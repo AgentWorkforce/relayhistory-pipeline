@@ -737,6 +737,8 @@ describe("init and telemetry", () => {
     expect(sanitizeLogField("would_skip", false)).toBe(false);
     expect(sanitizeLogField("would_skip", "false")).toBeUndefined();
     expect(sanitizeLogField("skip_miss", "physical_incomplete")).toBe("physical_incomplete");
+    expect(sanitizeLogField("skip_miss", "completion_owed")).toBe("completion_owed");
+    expect(sanitizeLogField("skip_miss", "completion_state_unreadable")).toBe("completion_state_unreadable");
     expect(sanitizeLogField("skip_miss", "a/session/id")).toBeUndefined();
     expect(sanitizeLogField("s3_event_age_ms", 42)).toBe(42);
     expect(sanitizeLogField("s3_event_age_ms", -1)).toBeUndefined();

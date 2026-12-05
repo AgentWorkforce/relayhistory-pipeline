@@ -246,7 +246,8 @@ export interface SearchIndexDeps {
   /**
    * SEARCH_INDEX_SKIP_CURRENT_ENABLED=true only (the hosted Lambda, lambda.ts): a pass returns at once,
    * before any object read or index query, when the session directory proves that a COMPLETE pass already
-   * covered exactly the scope's live pointer set at its current revisions (alreadyCurrent): result
+   * covered exactly the scope's live pointer set at its current revisions (alreadyCurrent), and neither the
+   * physical nor canonical hosted state key still owes completion (`needs_full=1`): result
    * `skipped`, reason `already_current`, nothing written. Absent: every pass exactly as before.
    */
   skipCurrent?: boolean;
@@ -800,6 +801,11 @@ function recordPhysicalIncomplete(proof: SkipCurrentProof | undefined, physicall
     proof.record({ physicalEligible: false, miss: "physical_incomplete" });
 }
 
+interface HostedCompletionStateProbe {
+  ch: ClickHouseClient;
+  deadline?: StreamDeadline;
+}
+
 /** Read and report the actual logical would-skip verdict, after a complete physical proof, under both locks. */
 async function lockedSkipCurrentObservation(
   tx: SqlExecutor,
@@ -810,6 +816,7 @@ async function lockedSkipCurrentObservation(
   physicallyEligible: boolean | undefined,
   factsCh?: ClickHouseClient,
   unsupported = false,
+  completionState?: HostedCompletionStateProbe,
 ): Promise<SkipCurrentProofObservation | undefined> {
   if (!proof || physicallyEligible !== true) return undefined;
   if (unsupported) {
@@ -817,7 +824,7 @@ async function lockedSkipCurrentObservation(
     proof.record(observation);
     return observation;
   }
-  const logical = await skipCurrentProbe(tx, scope, snapshot, liveKeys, factsCh);
+  const logical = await skipCurrentProbe(tx, scope, snapshot, liveKeys, factsCh, completionState);
   const observation: SkipCurrentProofObservation = {
     physicalEligible: true,
     wouldSkip: logical.current,
@@ -1017,13 +1024,17 @@ async function indexSearchScopeBase(scope: SessionScope, deps: SearchIndexDeps, 
     }
     // SEARCH_INDEX_SKIP_CURRENT_ENABLED: under both locks, after every branch that must run (canonical
     // mismatch, alias still live, erase), before any object read or index query.
+    const completionState = hostedState ? { ch: deps.ch!, deadline: deps.streamDeadline } : undefined;
     const skipObservation = await lockedSkipCurrentObservation(
       tx, scope, pointerSnapshot, keys.length, deps.skipCurrentProof, physicallyEligible,
-      deps.outputFacts ? deps.ch : undefined, deps.outputFactsStore !== undefined,
+      deps.outputFacts ? deps.ch : undefined, deps.outputFactsStore !== undefined, completionState,
     );
+    const directCurrent = deps.skipCurrentProof || deps.skipCurrent !== true
+      ? false
+      : await alreadyCurrent(tx, scope, pointerSnapshot, keys.length, deps.outputFacts ? deps.ch : undefined);
     const wouldSkip = deps.skipCurrentProof
       ? skipObservation?.wouldSkip === true
-      : deps.skipCurrent === true && await alreadyCurrent(tx, scope, pointerSnapshot, keys.length, deps.outputFacts ? deps.ch : undefined);
+      : directCurrent && (!completionState || (await hostedCompletionStateMiss(completionState, scope, pointerSnapshot.canonicalId)) === undefined);
     if (deps.skipCurrent && wouldSkip)
       return { manifests: keys.length, rows: 0, inserted: 0, deleted: 0, complete: true, skipped: true, reasons: [ALREADY_CURRENT] };
     // SEARCH_INDEX_SKIP_OVER_BOUND_ENABLED=true: the same refusal as the read below would give, without a
@@ -1915,7 +1926,9 @@ export type SkipCurrentMiss =
   | "projection_version"
   | "sources_changed"
   | "not_ready"
-  | "facts_incomplete";
+  | "facts_incomplete"
+  | "completion_owed"
+  | "completion_state_unreadable";
 
 export interface SkipCurrentProbe {
   current: boolean;
@@ -1933,6 +1946,7 @@ export async function skipCurrentProbe(
   snapshot: { canonicalId: string },
   liveKeys: number,
   factsCh?: ClickHouseClient,
+  completionState?: HostedCompletionStateProbe,
 ): Promise<SkipCurrentProbe> {
   if (liveKeys === 0) return { current: false, miss: "sources_changed" };
   const { rows } = await tx.query<{ deleted: boolean; ready: boolean; version: number | string; sources_equal: boolean | null }>(
@@ -1958,7 +1972,50 @@ export async function skipCurrentProbe(
     harness: scope.harness,
     sessionId: snapshot.canonicalId,
   }))) return { current: false, miss: "facts_incomplete" };
+  if (completionState) {
+    const miss = await hostedCompletionStateMiss(completionState, scope, snapshot.canonicalId);
+    if (miss) return { current: false, miss };
+  }
   return { current: true };
+}
+
+/**
+ * The hosted stream writes completion state for both the physical and canonical ids. A current directory is not
+ * sufficient to skip when either latest row still says the committed pass is owed. Missing state preserves the
+ * historical fast path. A failed or malformed read fails closed: the caller reconciles, and premark will retryably
+ * refuse the pass if it cannot establish a sound marker.
+ */
+async function hostedCompletionStateMiss(
+  state: HostedCompletionStateProbe,
+  scope: SessionScope,
+  canonicalId: string,
+): Promise<Extract<SkipCurrentMiss, "completion_owed" | "completion_state_unreadable"> | undefined> {
+  for (const sessionId of new Set([scope.sessionId, canonicalId])) {
+    const remaining = state.deadline
+      ? state.deadline.at - (state.deadline.now ?? Date.now)()
+      : 5_000;
+    if (!Number.isFinite(remaining) || remaining <= 0) return "completion_state_unreadable";
+    let rows: Record<string, unknown>[];
+    try {
+      rows = await state.ch.select<Record<string, unknown>>(
+        `SELECT revision, needs_full, scanned_rows, toUnixTimestamp64Milli(synced_at) AS synced_ms
+           FROM ${SESSION_STATE_TABLE}
+          WHERE org_id = {org:String} AND session_id = {session:String}
+          ORDER BY synced_at DESC
+          LIMIT 1`,
+        { params: { org: scope.orgId, session: sessionId }, timeoutMs: Math.max(1, Math.min(5_000, Math.floor(remaining))) },
+      );
+    } catch {
+      return "completion_state_unreadable";
+    }
+    if (!Array.isArray(rows)) return "completion_state_unreadable";
+    const row = rows[0];
+    if (row === undefined) continue;
+    const latest = validStateRow(row);
+    if (latest.kind !== "row") return "completion_state_unreadable";
+    if (latest.needsFull === 1) return "completion_owed";
+  }
+  return undefined;
 }
 
 /**

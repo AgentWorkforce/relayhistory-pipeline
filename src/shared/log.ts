@@ -228,7 +228,8 @@ const ENUM_FIELDS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["queue_origin", new Set(["s3", "requeue", "sweep"])],
   ["skip_miss", new Set([
     "physical_incomplete", "observation_unsupported", "no_directory", "directory_deleted",
-    "projection_version", "sources_changed", "not_ready", "facts_incomplete",
+    "projection_version", "sources_changed", "not_ready", "facts_incomplete", "completion_owed",
+    "completion_state_unreadable",
   ])],
   // "unknown": a streamed pass's acceptance refusal, which main's streamed reader does not classify.
   ["contender_seats", new Set(["all_unseated", "seated_unseated", "both", "catalog_key", "unknown"])],
