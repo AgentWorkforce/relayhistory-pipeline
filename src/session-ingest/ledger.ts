@@ -1,3 +1,4 @@
+import type { DiscoveryManifest } from "./committed-discovery.ts";
 import type {CurrentCustodyPacket,CurrentCustodyAck} from "./custody-protocol.ts";
 import type {OrderedControl,OrderedControlResult} from "./control-protocol.ts";
 import type { BufferedStageSpec, BufferedStageIntent } from "./buffered-protocol.ts";
@@ -125,6 +126,8 @@ export interface ClaimAttempt {
 export type StagedAttempt = Pick<ClaimAttempt, "batchDigest" | "claimToken">;
 
 export interface CommitInput {
+  /** Server writer results only; used exclusively by an opted-in S3 ledger. */
+  discoveryManifests?: DiscoveryManifest[];
   tenant: LedgerTenant;
   originId: string;
   batchId: string;
@@ -185,6 +188,8 @@ export interface SourceControlCompleteInput { epoch: string; tenant: LedgerTenan
 /** C3 Supabase-first privacy authority head: the mirror head plus Neon's reset count (null for a selection). */
 export interface PrivacyAuthorityHead extends SourceControlHead { deleted: string | null }
 export interface Ledger {
+  /** Additive producer hints; absent by default. Not a consumer authority capability. */
+  readonly committedDiscovery?: true;
   /** True only when the atomic turn-fence migration and its ingest-only RPC are installed. */
   turnFenceCapability?(): Promise<boolean>;
   /** Register relay-turn session writers and materialize any cross-origin erasure fence. */

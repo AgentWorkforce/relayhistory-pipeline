@@ -14,6 +14,7 @@ import {
   consumerServiceEnabled,
   consumerSearchPreReadFromEnv,
   consumerSkipOriginBucketFromEnv,
+  consumerReconcileEverySeconds,
   parseConsumerSecret,
   strictMinutes,
 } from "../consumer-config.ts";
@@ -46,6 +47,7 @@ import {
   MAX_CONSECUTIVE_TICK_FAILURES,
   nextFailureCount,
   pendingKey,
+  reconcileCadenceGate,
   reconcileMeta,
   reconcileStaleProjections,
   reconcileTombstonedScopes,
@@ -71,6 +73,7 @@ import {
   INGEST_LOGIN_PG16_SQL,
 } from "../../session-ingest/ingest-login.ts";
 import { refuseEnvOptions, reconcileRecent, supabasePool } from "../lambda.ts";
+import { runWorkerLoop } from "../../shared/worker.ts";
 import type { SqlExecutor } from "@rhc/lib/pipeline/queue.ts";
 import type { TenantRunner } from "../../session-read-api/liveness.ts";
 import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts";
@@ -415,6 +418,148 @@ describe("consumer service config", () => {
   });
 });
 
+describe("reconcile cadence (minutes legacy, seconds opt-in)", () => {
+  const cadence = (overrides: Record<string, string | undefined>) => {
+    const config = consumerServiceConfig(env(overrides));
+    if (!config.enabled) throw new Error("consumer dormant");
+    return config.everySeconds;
+  };
+  test("the legacy minutes input behaves as before, defaults included", () => {
+    expect(cadence({})).toBe(300);
+    expect(cadence({ CONSUMER_RECONCILE_EVERY_MINUTES: "" })).toBe(300);
+    expect(cadence({ CONSUMER_RECONCILE_EVERY_MINUTES: "1" })).toBe(60);
+    expect(cadence({ CONSUMER_RECONCILE_EVERY_MINUTES: "29" })).toBe(29 * 60);
+    expect(cadence({ CONSUMER_RECONCILE_EVERY_SECONDS: "", CONSUMER_RECONCILE_EVERY_MINUTES: "2" })).toBe(120);
+    for (const bad of ["abc", "0", "-1", "5m", "1.5"]) {
+      expect(() => cadence({ CONSUMER_RECONCILE_EVERY_MINUTES: bad })).toThrow(
+        "CONSUMER_RECONCILE_EVERY_MINUTES must be an integer number of minutes, at least 1",
+      );
+    }
+    // Same legacy lookback refusal and message.
+    expect(() => cadence({ PIPELINE_RECONCILE_LOOKBACK_MINUTES: "5", CONSUMER_RECONCILE_EVERY_MINUTES: "5" })).toThrow(
+      "pipeline consumer: PIPELINE_RECONCILE_LOOKBACK_MINUTES must be greater than CONSUMER_RECONCILE_EVERY_MINUTES",
+    );
+    expect(cadence({ PIPELINE_RECONCILE_LOOKBACK_MINUTES: "6", CONSUMER_RECONCILE_EVERY_MINUTES: "5" })).toBe(300);
+    expect(consumerReconcileEverySeconds({})).toBe(300);
+  });
+  test("the seconds input sets the cadence inside 10..3600", () => {
+    expect(cadence({ CONSUMER_RECONCILE_EVERY_SECONDS: "10" })).toBe(10);
+    expect(cadence({ CONSUMER_RECONCILE_EVERY_SECONDS: "45" })).toBe(45);
+    expect(cadence({ PIPELINE_RECONCILE_LOOKBACK_MINUTES: "61", CONSUMER_RECONCILE_EVERY_SECONDS: "3600" })).toBe(3600);
+  });
+  test("the seconds range is 10..3600 inclusive at both ends", () => {
+    const parse = (v: string) => consumerReconcileEverySeconds({ CONSUMER_RECONCILE_EVERY_SECONDS: v });
+    const refusal = "pipeline consumer: CONSUMER_RECONCILE_EVERY_SECONDS must be an integer number of seconds, 10 to 3600";
+    expect(() => parse("9")).toThrow(refusal);
+    expect(parse("10")).toBe(10);
+    expect(parse("3600")).toBe(3600);
+    expect(() => parse("3601")).toThrow(refusal);
+  });
+  test("malformed or out-of-range seconds fail startup naming the variable only", () => {
+    for (const bad of ["9", "0", "3601", "10000", "010", "+30", "-30", "1e2", "30.0", " 30", "30 ", "30\n", "0x1e", "30s", "abc", "３０"]) {
+      let message = "";
+      try {
+        consumerReconcileEverySeconds({ CONSUMER_RECONCILE_EVERY_SECONDS: bad });
+      } catch (error) {
+        message = (error as Error).message;
+      }
+      expect(message).toBe("pipeline consumer: CONSUMER_RECONCILE_EVERY_SECONDS must be an integer number of seconds, 10 to 3600");
+    }
+  });
+  test("both inputs set is a conflict, refused naming the variables only", () => {
+    for (const minutes of ["5", "1"]) {
+      expect(() => cadence({ CONSUMER_RECONCILE_EVERY_MINUTES: minutes, CONSUMER_RECONCILE_EVERY_SECONDS: "30" })).toThrow(
+        "pipeline consumer: set only one of CONSUMER_RECONCILE_EVERY_MINUTES and CONSUMER_RECONCILE_EVERY_SECONDS",
+      );
+    }
+    // A malformed partner is still a conflict, not a silent pick.
+    expect(() => consumerReconcileEverySeconds({ CONSUMER_RECONCILE_EVERY_MINUTES: "x", CONSUMER_RECONCILE_EVERY_SECONDS: "30" })).toThrow(
+      "set only one of",
+    );
+  });
+  test("the lookback rule holds against the effective cadence in seconds", () => {
+    expect(() => cadence({ PIPELINE_RECONCILE_LOOKBACK_MINUTES: "1", CONSUMER_RECONCILE_EVERY_SECONDS: "60" })).toThrow(
+      "pipeline consumer: PIPELINE_RECONCILE_LOOKBACK_MINUTES must be greater than CONSUMER_RECONCILE_EVERY_SECONDS",
+    );
+    expect(cadence({ PIPELINE_RECONCILE_LOOKBACK_MINUTES: "1", CONSUMER_RECONCILE_EVERY_SECONDS: "59" })).toBe(59);
+    expect(() => cadence({ CONSUMER_RECONCILE_EVERY_SECONDS: "1800" })).toThrow("must be greater than CONSUMER_RECONCILE_EVERY_SECONDS");
+    expect(() => cadence({ CONSUMER_RECONCILE_EVERY_SECONDS: "3600" })).toThrow("must be greater than CONSUMER_RECONCILE_EVERY_SECONDS");
+    expect(cadence({ CONSUMER_RECONCILE_EVERY_SECONDS: "1799" })).toBe(1799);
+  });
+  test("the gate admits one reconcile per cadence, measured from the previous start", () => {
+    const due = reconcileCadenceGate(10_000);
+    const t0 = Date.parse("2026-11-01T12:00:00Z");
+    expect(due(t0)).toBe(true); // first turn always reconciles
+    expect(due(t0 + 1_000)).toBe(false);
+    expect(due(t0 + 9_999)).toBe(false);
+    expect(due(t0 + 10_000)).toBe(true);
+    expect(due(t0 + 19_999)).toBe(false);
+    expect(due(t0 + 35_000)).toBe(true); // a late turn is not made up twice
+    expect(due(t0 + 40_000)).toBe(false);
+    // Legacy cadence: same gate, 5 minutes.
+    const legacy = reconcileCadenceGate(300 * 1000);
+    expect(legacy(t0)).toBe(true);
+    expect(legacy(t0 + 299_999)).toBe(false);
+    expect(legacy(t0 + 300_000)).toBe(true);
+  });
+  test("ticks run serially through the real outer loop, even when a tick outlasts the cadence", async () => {
+    const everyMs = 20;
+    const tickMs = 50; // longer than the cadence
+    const due = reconcileCadenceGate(everyMs);
+    const controller = new AbortController();
+    const starts: number[] = [];
+    const ends: number[] = [];
+    let active = 0;
+    let maxActive = 0;
+    await runWorkerLoop({
+      signal: controller.signal,
+      idleMs: 1,
+      tick: async () => {
+        const now = Date.now();
+        if (!due(now)) return 0;
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        starts.push(now);
+        await new Promise((resolve) => setTimeout(resolve, tickMs));
+        ends.push(Date.now());
+        active -= 1;
+        if (starts.length === 4) controller.abort();
+        return 0;
+      },
+    });
+    expect(maxActive).toBe(1);
+    expect(starts).toHaveLength(4);
+    for (let i = 1; i < starts.length; i++) {
+      expect(starts[i]!).toBeGreaterThanOrEqual(ends[i - 1]!); // never alongside the previous tick
+      expect(starts[i]! - starts[i - 1]!).toBeGreaterThanOrEqual(everyMs);
+    }
+  });
+  test("late evidence inside the window is still listed by a seconds-cadence tick", () => {
+    const lookbackMs = 30 * 60_000;
+    const everyMs = 10_000;
+    const t0 = Date.parse("2026-11-01T12:00:00Z");
+    // A tick completed at t0 (high-water mark). Evidence stamped before t0
+    // lands late, after that tick listed: the next ticks must still list it.
+    const mark = new Date(t0);
+    for (const lateByMs of [1_000, 60_000, lookbackMs - everyMs - 1]) {
+      const stamped = t0 - lateByMs;
+      const nextTick = t0 + everyMs;
+      expect(computeSince(nextTick, lookbackMs, mark).getTime()).toBeLessThanOrEqual(stamped);
+    }
+    // Without a mark (first tick, or every listing interrupted) the window alone
+    // must cover it: evidence that becomes listable up to lookback - cadence after
+    // its stamp is listed by the first tick after it arrives. This is why the
+    // lookback must exceed the cadence.
+    for (const lateByMs of [0, 3_000, everyMs, 60_000, lookbackMs - everyMs]) {
+      const stamped = t0 + 4_321;
+      const arrives = stamped + lateByMs;
+      const firstTick = t0 + Math.ceil((arrives - t0) / everyMs) * everyMs;
+      expect(firstTick - arrives).toBeLessThan(everyMs);
+      expect(computeSince(firstTick, lookbackMs, null).getTime()).toBeLessThanOrEqual(stamped);
+    }
+  });
+});
+
 describe("writer composition", () => {
   test("valid backend id composes with the shared floor", () => {
     expect(writerComposition("selfhost-pg", 0).registry.registered()).toContain("postgres");
@@ -708,6 +853,27 @@ describe("dead-letter skip rule", () => {
         { manifestKey: "k", attempts: 4, nextAt: new Date(at.getTime() + 60_000), lastErrorCode: "y", dead: false },
       ], at);
       expect(await loadPendingMap(db, "b", ["k"])).toEqual(new Map([["k", { attempts: 4, dead: false, etag: "e9", version: "v9" }]]));
+    });
+  }, 120_000);
+  test("a 10 s cadence does not retry a failed key before its backoff is due", async () => {
+    await withMigrated(async (_pg, db) => {
+      await ensureServiceTables(db);
+      const t0 = Date.parse("2026-11-01T12:00:00Z");
+      const { attempts } = scoreFailedAttempt(undefined, {});
+      await storePending(db, "b", [
+        { manifestKey: "k", attempts, nextAt: new Date(t0 + retryDelayMs(attempts)), lastErrorCode: "consume_failed", dead: false },
+      ], new Date(t0));
+      const due = reconcileCadenceGate(10_000);
+      const retriedAt: number[] = [];
+      for (let now = t0; now <= t0 + 2 * retryDelayMs(attempts); now += 1_000) {
+        if (!due(now)) continue;
+        const at = new Date(now);
+        const rows = await loadPendingDue(db, "b", 10, at);
+        const deferred = await loadPendingDeferred(db, "b", at);
+        if (rows.some((r) => r.manifestKey === "k")) retriedAt.push(now);
+        else expect(deferred.has("k")).toBe(true);
+      }
+      expect(retriedAt[0]).toBe(t0 + retryDelayMs(attempts));
     });
   }, 120_000);
   test("deferred rows are gated from re-sends but still load", async () => {
@@ -1914,6 +2080,12 @@ describe("tombstone backstop and freshness (PGlite, real partials, real migratio
 });
 
 describe("backoff and high-water math", () => {
+  test("retry backoff is wall-clock, unchanged by a seconds cadence", () => {
+    // The schedule the pending rows carry; a faster tick only checks due-ness more often.
+    expect([0, 1, 2, 3, 4, 5, 6, 7].map(retryDelayMs)).toEqual([30_000, 60_000, 120_000, 240_000, 480_000, 960_000, 1_920_000, 3_600_000]);
+    expect(MAX_ATTEMPTS).toBe(24);
+    expect(MAX_CONSECUTIVE_TICK_FAILURES).toBe(5);
+  });
   test("retryDelayMs backs off to a one-hour ceiling", () => {
     expect(retryDelayMs(0)).toBe(30_000);
     expect(retryDelayMs(1)).toBe(60_000);
