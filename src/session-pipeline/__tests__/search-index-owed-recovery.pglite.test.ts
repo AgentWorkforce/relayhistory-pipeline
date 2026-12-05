@@ -135,10 +135,10 @@ describe("skip-current completion-owed guard", () => {
       return select(query, options as never);
     }) as never;
 
-    const skipped = await c.send({ ...c.message, receiptHandle: "rh-a2" }, MARGIN + 1_234);
+    const skipped = await c.send({ ...c.message, receiptHandle: "rh-a2" }, MARGIN + 1_233);
 
     expect(skipped.result).toEqual({ batchItemFailures: [] });
-    expect(timeouts).toEqual([1_234, 1_234]);
+    expect(timeouts).toEqual([1_233, 1_233]);
     expect(skipped.lines.some((line) => line.message === "search index skipped")).toBe(true);
   }, 120_000);
 
@@ -188,6 +188,62 @@ describe("skip-current completion-owed guard", () => {
     const expired = await c.send({ ...c.message, receiptHandle: "rh-a2" }, MARGIN + FINAL_PROOF_BUDGET);
 
     expect(timeouts).toEqual([5_000, 5_000]);
+    expect(expired.result).toEqual({ batchItemFailures: [{ itemIdentifier: "t211-owed-recovery-r1" }] });
+    expect(expired.lines.some((line) => line.message === "search index skipped")).toBe(false);
+    expect(expired.lines.find((line) => line.message === "search index failed")).toMatchObject({
+      error_code: "search_completion_proof_deadline",
+      retryable: true,
+    });
+    expect(c.r.reads.count).toBe(reads);
+    expect(c.latestNeedsByKey()).toEqual({ stream_parity: 1, "stream:parity": 1 });
+    expect(requeues).toEqual([]);
+  }, 120_000);
+
+  test("an in-budget final marker rejection remains the unreadable full-reconcile fallback", async () => {
+    const c = await recoveryRig(true);
+    await seedCurrent(c);
+    c.markOwed([SCOPE.sessionId, c.x.canonicalId]);
+    const requeues: Array<{ key: string; oldest?: string }> = [];
+    c.rt.deps.requeue = async (key, oldest) => { requeues.push({ key, ...(oldest ? { oldest } : {}) }); };
+    const select = c.r.fake.ch.select.bind(c.r.fake.ch);
+    let proofReads = 0;
+    c.r.fake.ch.select = (async (query: string, options?: { timeoutMs?: number }) => {
+      if (query.includes(`FROM ${SESSION_STATE_TABLE}`) && ++proofReads === 2)
+        throw new Error("synthetic in-budget final-marker refusal");
+      return select(query, options as never);
+    }) as never;
+
+    const recovered = await c.send({ ...c.message, receiptHandle: "rh-a2" }, MARGIN + FINAL_PROOF_BUDGET);
+
+    expect(recovered.result).toEqual({ batchItemFailures: [] });
+    expect(recovered.lines.some((line) => line.message === "search index skipped")).toBe(false);
+    expect(recovered.lines.find((line) => line.message === "search index reconciled")).toMatchObject({
+      skip_miss: "completion_state_unreadable",
+      ok: true,
+    });
+    expect(c.latestNeedsByKey()).toEqual({ stream_parity: 0, "stream:parity": 0 });
+    expect(requeues).toEqual([]);
+  }, 120_000);
+
+  test("a final marker rejection after expiry fails the original ID without an explicit requeue", async () => {
+    const c = await recoveryRig(true);
+    await seedCurrent(c);
+    c.markOwed([SCOPE.sessionId, c.x.canonicalId]);
+    const reads = c.r.reads.count;
+    const requeues: Array<{ key: string; oldest?: string }> = [];
+    c.rt.deps.requeue = async (key, oldest) => { requeues.push({ key, ...(oldest ? { oldest } : {}) }); };
+    const select = c.r.fake.ch.select.bind(c.r.fake.ch);
+    let proofReads = 0;
+    c.r.fake.ch.select = (async (query: string, options?: { timeoutMs?: number }) => {
+      if (query.includes(`FROM ${SESSION_STATE_TABLE}`) && ++proofReads === 2) {
+        c.clock.ms += 1_236;
+        throw new Error("synthetic expired final-marker refusal");
+      }
+      return select(query, options as never);
+    }) as never;
+
+    const expired = await c.send({ ...c.message, receiptHandle: "rh-a2" }, MARGIN + 1_234);
+
     expect(expired.result).toEqual({ batchItemFailures: [{ itemIdentifier: "t211-owed-recovery-r1" }] });
     expect(expired.lines.some((line) => line.message === "search index skipped")).toBe(false);
     expect(expired.lines.find((line) => line.message === "search index failed")).toMatchObject({

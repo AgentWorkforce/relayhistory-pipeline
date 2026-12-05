@@ -1995,12 +1995,15 @@ async function hostedCompletionStateMiss(
     "the hosted completion proof crossed its stream deadline",
     true,
   );
+  const remainingMs = () => {
+    if (!state.deadline) return 5_000;
+    const remaining = state.deadline.at - (state.deadline.now ?? Date.now)();
+    if (!Number.isFinite(remaining) || remaining <= 0) throw deadlineExpired();
+    return remaining;
+  };
   let owed = false;
   for (const sessionId of new Set([scope.sessionId, canonicalId])) {
-    const remaining = state.deadline
-      ? state.deadline.at - (state.deadline.now ?? Date.now)()
-      : 5_000;
-    if (!Number.isFinite(remaining) || remaining <= 0) throw deadlineExpired();
+    const remaining = remainingMs();
     let rows: Record<string, unknown>[];
     try {
       rows = await state.ch.select<Record<string, unknown>>(
@@ -2012,15 +2015,16 @@ async function hostedCompletionStateMiss(
         { params: { org: scope.orgId, session: sessionId }, timeoutMs: Math.max(1, Math.min(5_000, Math.floor(remaining))) },
       );
     } catch {
+      // A transport rejection remains an ordinary unreadable marker only while the proof's absolute budget is
+      // still live. A rejection delivered after expiry must fail the original queue record, not enter a reconcile
+      // path that can explicitly requeue and acknowledge it.
+      remainingMs();
       return "completion_state_unreadable";
     }
     // A response is not authority to acknowledge after the absolute stream deadline. The transport timeout
     // bounds an individual request but can resolve at (or just beyond) that deadline; recheck the shared clock
     // after every await before accepting either a clean row or the absence of a historical row.
-    if (state.deadline) {
-      const afterRead = state.deadline.at - (state.deadline.now ?? Date.now)();
-      if (!Number.isFinite(afterRead) || afterRead <= 0) throw deadlineExpired();
-    }
+    remainingMs();
     if (!Array.isArray(rows)) return "completion_state_unreadable";
     const row = rows[0];
     if (row === undefined) continue;
