@@ -17,7 +17,8 @@ The first producer tier is `SERVICE=work-groups-producer`, independently off unl
 workspace. Its side tick publishes only complete, singly rooted spawn trees whose relationship reference resolves
 to one readable projected tool-call event. Cycles, shared children, ambiguous evidence and truncated reads publish
 no guessed group. Storage writes go only through `sessions.work_groups_publish_v1`; the producer never blocks ingest
-or the read path.
+or the read path. The source relationship projector is owned by relayhistory-cloud and is not vendored by this
+slice; until that source exposes the recorded evidence reference, the fail-closed producer publishes no spawn tree.
 
 ## Isolation and pagination
 
