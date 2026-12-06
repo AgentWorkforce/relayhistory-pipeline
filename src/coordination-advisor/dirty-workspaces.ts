@@ -15,8 +15,7 @@ export function dirtyWorkspaceScanner(backstopEveryMs: number) {
   let nextBackstop = Number.NEGATIVE_INFINITY;
   let cursor: TenantRow | undefined;
   return async (db: SqlQuery, now: Date, allowed: string[] | null, scan: (workspace: AdvisorWorkspace) => Promise<boolean>) => {
-    if (allowed?.length === 0) return;
-    if (now.getTime() >= nextBackstop) {
+    if (allowed?.length !== 0 && now.getTime() >= nextBackstop) {
       try {
         const { rows } = await db.query<TenantRow>(BACKSTOP_SQL,
           [allowed, cursor?.org_id ?? null, cursor?.workspace_id ?? null, WORKSPACES_PER_TICK]);
@@ -27,6 +26,7 @@ export function dirtyWorkspaceScanner(backstopEveryMs: number) {
       }
     }
 
+    // An empty allowlist can still retire expired queue entries without running any scans.
     const { rows } = await db.query<Lease>(CLAIM_SQL, [allowed, WORKSPACES_PER_TICK]);
     for (const row of rows) {
       const { org_id, workspace_id, version, lease_id } = row;

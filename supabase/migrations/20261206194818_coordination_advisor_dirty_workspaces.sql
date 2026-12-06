@@ -23,18 +23,36 @@ SET search_path = pg_catalog, sessions, pg_temp
 SET lock_timeout = '250ms'
 AS $mark$
   INSERT INTO sessions.coordination_advisor_dirty_workspaces (org_id, workspace_id)
-  VALUES (p_org_id, p_workspace_id)
+  SELECT p_org_id, p_workspace_id
+  FROM sessions.session_intel_controls_v1(p_org_id, p_workspace_id) AS c
+  WHERE c.feature = 'advisor' AND c.enabled
   ON CONFLICT (org_id, workspace_id) DO UPDATE
     SET dirtied_at = clock_timestamp(), version = gen_random_uuid();
 $mark$;
 
 -- Lease the oldest available work without keeping a transaction open during facts reads or delivery.
+-- A scoped worker also retires a capped batch of excluded keys older than the candidate window.
+-- Use queue age so repeat marks cannot retain an excluded key indefinitely. Preserve live leases.
 CREATE FUNCTION sessions.coordination_advisor_dirty_claim_v1(p_workspaces text[], p_limit integer)
 RETURNS TABLE (org_id text, workspace_id text, version uuid, lease_id uuid)
 LANGUAGE sql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog, sessions, pg_temp
 AS $claim$
-  WITH picked AS (
+  WITH expired AS (
+    SELECT q.org_id, q.workspace_id
+    FROM sessions.coordination_advisor_dirty_workspaces AS q
+    WHERE p_workspaces IS NOT NULL
+      AND NOT (q.workspace_id = ANY (p_workspaces))
+      AND q.queued_at < statement_timestamp() - interval '2 hours'
+      AND q.available_at <= statement_timestamp()
+    ORDER BY q.queued_at, q.org_id, q.workspace_id
+    LIMIT least(greatest(p_limit, 0), 10)
+    FOR UPDATE SKIP LOCKED
+  ), pruned AS (
+    DELETE FROM sessions.coordination_advisor_dirty_workspaces AS q
+    USING expired AS e
+    WHERE (q.org_id, q.workspace_id) = (e.org_id, e.workspace_id)
+  ), picked AS (
     SELECT q.org_id, q.workspace_id
     FROM sessions.coordination_advisor_dirty_workspaces AS q
     WHERE q.available_at <= statement_timestamp()

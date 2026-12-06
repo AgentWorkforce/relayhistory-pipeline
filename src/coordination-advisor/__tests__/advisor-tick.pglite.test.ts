@@ -152,9 +152,7 @@ describe("coordination advisor tick (pglite)", () => {
     await mark("org", "ws1");
     await mark("other-org", "ws1");
     await mark("org", "ws-off");
-    expect(await queued()).toEqual([
-      { org_id: "org", workspace_id: "ws-off" }, { org_id: "org", workspace_id: "ws1" }, { org_id: "other-org", workspace_id: "ws1" },
-    ]);
+    expect(await queued()).toEqual([{ org_id: "org", workspace_id: "ws1" }]);
     markDuringScan = true;
     await run(20_000);
     expect(be.reads).toEqual(["org/ws1"]);
@@ -190,6 +188,43 @@ describe("coordination advisor tick (pglite)", () => {
     expect(retry?.version).toBe(first!.version);
     await finish(retry!, true);
     expect((await db.query("SELECT 1 FROM sessions.coordination_advisor_dirty_workspaces")).rows).toEqual([]);
+  });
+
+  test("scoped claims retire excluded marks in bounded batches and protect fresh marks and live leases", async () => {
+    const service = asService(db);
+    const mark = (workspace: string) => service.query(MARK_ADVISOR_DIRTY_SQL, ["org", workspace]);
+    const claim = async (allowed: string[]) => (await service.query<{ workspace_id: string }>(
+      "SELECT workspace_id FROM sessions.coordination_advisor_dirty_claim_v1($1,$2)", [allowed, 20])).rows.map((r) => r.workspace_id);
+    const queued = async () => (await db.query<{ workspace_id: string }>(
+      "SELECT workspace_id FROM sessions.coordination_advisor_dirty_workspaces ORDER BY workspace_id")).rows.map((r) => r.workspace_id);
+    await mark("outside-00");
+    expect(await claim(["ws1"])).toEqual([]);
+    expect(await queued()).toEqual([]); // The excluded workspace has no advisor control.
+
+    const old = Array.from({ length: 11 }, (_, i) => `outside-${String(i).padStart(2, "0")}`);
+    const excluded = [...old, "outside-fresh", "outside-lease"];
+    await db.query(`INSERT INTO sessions.session_intel_controls(scope,org_id,workspace_id,feature,enabled,updated_by)
+      SELECT 'workspace','org',w,'advisor',true,'fixture' FROM unnest($1::text[]) AS w`, [excluded]);
+    try {
+      for (const ws of [...excluded, "ws1"]) await mark(ws);
+      expect(await claim(["outside-lease"])).toEqual(["outside-lease"]);
+      await db.query(`UPDATE sessions.coordination_advisor_dirty_workspaces SET queued_at=now()-interval '3 hours'
+        WHERE workspace_id = ANY ($1::text[])`, [[...old, "outside-lease", "ws1"]]);
+      // Renewing the mark keeps the earliest queue time, so a busy excluded workspace can still expire.
+      await mark("outside-00");
+      expect(await claim(["ws1"])).toEqual(["ws1"]);
+      expect(await queued()).toEqual(["outside-10", "outside-fresh", "outside-lease", "ws1"]);
+
+      const sql: string[] = [];
+      const q: SqlQuery = { query: (text, params) => { sql.push(text); return service.query(text, params); } };
+      const tick = advisorTick((q) => ({ workspaces: new Set<string>(), store: sqlAdvisorStore(q), backend: backend({}),
+        limits: new AdvisorLimits({ pairCooldownMs: 0, sessionHourlyCap: 3 }) }), { intervalMs: 1, backstopEveryMs: 60_000 });
+      await tick(q, NOW);
+      expect(await queued()).toEqual(["outside-fresh", "outside-lease", "ws1"]);
+      expect(sql.some((text) => text.includes("sessions.session_directory"))).toBe(false);
+    } finally {
+      await db.query("DELETE FROM sessions.session_intel_controls WHERE org_id='org' AND workspace_id = ANY ($1::text[])", [excluded]);
+    }
   });
 
   test("the backstop advances past already queued tenants and caps each claim at ten workspaces", async () => {
