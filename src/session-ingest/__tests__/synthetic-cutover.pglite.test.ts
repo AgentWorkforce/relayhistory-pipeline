@@ -100,7 +100,7 @@ describe("synthetic per-org cutover qualification (PGlite)", () => {
   test("direct org: pre-install direct upload, writer parked before install completes in the hold, unrecorded direct controls", async () => {
     const r = await runCutoverQualification({ size: SIZE_CI, erasures: "direct" });
     expect(statuses(r)).toEqual({ seed: "PASS", "direct.enroll": "PASS", "rearm.list": "PASS", "hold.install": S3_OPEN, full: "PASS", "seal.bind": "PASS",
-      catchup: "PASS", "reshard.verify": "PASS", marker: "PASS", "marker.verify": S3_OPEN,
+      catchup: "PASS", "reshard.verify": "PASS", marker: "BLOCKED marker_adoption_unbound", "marker.verify": S3_OPEN,
       drain: "FAIL drain_reset_margin_pending+drain_not_materialized+s3_admits_before_bridge_complete",
       release: "FAIL direct_erasure_unrecorded", admission: "SKIP", publication: "SKIP", reads: "SKIP" });
     expect(r.direct).toMatchObject({
@@ -115,6 +115,7 @@ describe("synthetic per-org cutover qualification (PGlite)", () => {
     expect(r.direct!.parked_writer.effects).toEqual(["batch_record", "owner_stub", "canonical"]);
     // The landed marker tool answers `present` for the existing valid marker, before any of its proofs (counts all 0).
     expect(r.marker).toMatchObject({ tool: "landed", verdict: "present" });
+    expect(r.diagnostic_after).toBe("marker"); // blocked at adoption; release and later are diagnostics
     expect((r.marker!.summary as { population: { expected: number }; controls: { users: number } })).toMatchObject({ population: { expected: 0 }, controls: { users: 0 } });
     expect(r.timeline.release_committed_ms).toBeNull();
     expect(r.verdict).toBe("NOT_QUALIFIED");

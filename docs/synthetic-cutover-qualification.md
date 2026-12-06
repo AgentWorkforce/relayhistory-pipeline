@@ -222,6 +222,12 @@ setting `integration: "landed"`.
   catch-up margin. That is its contract (rerun the catch-up), and the run stops at the marker.
 - **direct:** for the pre-existing valid marker the tool answers `present` before any proof, with every count at 0.
   The S3 resets made during the hold are therefore never checked by the marker step.
+  - layered-sessions-pipeline's ruling (`255157094482616320`): `present` proves only that a valid marker exists. It
+    cannot satisfy the hold's marker step or authorize adoption or release. That would need evidence binding the
+    marker to the org's hold generation and request, and covering the resets since.
+  - So the step is BLOCKED with `marker_adoption_unbound`. The run goes on, and the report names the marker in
+    `diagnostic_after`: every later result, `direct_erasure_unrecorded` included, is a diagnostic, not
+    qualification evidence.
 
 The rest of this section describes the downstream steps, with the stand-in marker where the landed one refuses.
 

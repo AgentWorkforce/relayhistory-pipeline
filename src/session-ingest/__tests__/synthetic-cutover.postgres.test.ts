@@ -82,7 +82,8 @@ describe.skipIf(!pgUrl || !s3)("synthetic per-org cutover on PostgreSQL + MinIO"
 
   test("direct org: pre-install upload, parked writer, unrecorded direct controls refuse the release", async () => {
     const r = await run({ erasures: "direct" });
-    expect(statuses(r)).toMatchObject({ "direct.enroll": "PASS", "hold.install": S3_OPEN, marker: "PASS", release: "FAIL direct_erasure_unrecorded" });
+    expect(statuses(r)).toMatchObject({ "direct.enroll": "PASS", "hold.install": S3_OPEN, marker: "BLOCKED marker_adoption_unbound", release: "FAIL direct_erasure_unrecorded" });
+    expect(r.diagnostic_after).toBe("marker");
     expect(r.marker).toMatchObject({ tool: "landed", verdict: "present" });
     expect(r.direct).toMatchObject({ preinstall_upload: "accepted", parked_writer: { authority_read_before_park: true, outcome: "accepted" },
       mirrored_reset: { s3_applied: true, history_rows: 0 }, empty_window_release_would_commit: true });

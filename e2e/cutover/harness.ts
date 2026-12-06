@@ -105,6 +105,8 @@ export interface CutoverReport {
   first_failure: { step: string; status: StepStatus; code: string | null; assertion: string | null } | null;
   /** What this run does not cover, stated in every receipt (pending adapters and unbuilt checks). */
   uncovered: string[];
+  /** The step after which every result is a diagnostic only (a BlockedContinue step), or null. */
+  diagnostic_after: string | null;
   /** The marker step's tool, verdict (written, present, refused:<code>) and the landed tool's counts-only summary. */
   marker: { tool: string; verdict: string; summary: unknown } | null;
   /** direct scenario only: the pre-existing marker, the pre-install upload, the parked writer and the direct controls. */
@@ -121,6 +123,12 @@ export interface CutoverReport {
   wall_ms: number;
 }
 
+/**
+ * A step blocked on missing evidence whose later steps are still worth running as DIAGNOSTICS (layered ruling
+ * 255157094482616320: a pre-existing marker the no-hold tool calls PRESENT is blocked at adoption, and the downstream
+ * findings stay separately exercised). The step is BLOCKED; the run goes on; the report names it in diagnostic_after.
+ */
+class BlockedContinue extends Error { constructor(readonly code: string, msg: string) { super(msg); this.name = "BlockedContinue"; } }
 /** A failed assertion: the step FAILs and the run stops (what follows would build on a wrong state). */
 class StepFailure extends Error { constructor(readonly code: string, msg?: string, readonly soft = false) { super(msg ?? code); this.name = "StepFailure"; } }
 /** A failed check that leaves the state usable: the step FAILs, the run goes on so later steps are still measured. */
@@ -195,6 +203,7 @@ export async function runCutoverQualification(opts: RunOptions = {}): Promise<Cu
   /** Each planted in-hold erasure's own history rows (attribution: source|op|at|xid), by replay item index. */
   const attributed = new Map<number, Set<string>>();
   let blocked = false;
+  let diagnosticAfter: string | null = null;
 
   const scenario = opts.erasures ?? "injected";
   const fx: Fx = await openFixture(opts.backend ? await opts.backend() : undefined);
@@ -334,7 +343,10 @@ export async function runCutoverQualification(opts: RunOptions = {}): Promise<Cu
       } else steps.push({ id, status: "PASS", ms: Math.round(performance.now() - t0), startedMs, observed: obs, ...(integration ? { integration } : {}) });
     } catch (e) {
       const ms = Math.round(performance.now() - t0);
-      if (e instanceof HeadPending) {
+      if (e instanceof BlockedContinue) {
+        diagnosticAfter ??= id;
+        steps.push({ id, status: "BLOCKED", ms, startedMs, observed: [...obs, ...soft.map((f) => `${f.code}: ${f.msg}`), e.message, "later steps run as diagnostics only"], code: e.code, ...(integration ? { integration } : {}) });
+      } else if (e instanceof HeadPending) {
         blocked = true;
         steps.push({ id, status: "BLOCKED", ms, startedMs, observed: [...obs, ...soft.map((f) => `${f.code}: ${f.msg}`), `head pending: ${e.head}`], code: e.code, ...(integration ? { integration } : {}) });
       } else if (e instanceof StepFailure) {
@@ -545,6 +557,9 @@ export async function runCutoverQualification(opts: RunOptions = {}): Promise<Cu
           catchupCreatedMs, rearm: SWEEPER.expectation, rearmMaxAgeMs: 3_600_000 };
         const r = await heads.markerExecute.run(ctx, epoch, { catchupReceiptSha256: sha(enc.encode(catchupReceipt)), writtenAtMs: Date.now(), evidence });
         markerOutcome = { tool: heads.markerExecute.integration, verdict: r.verdict, summary: r.summary ?? null };
+        if (r.verdict === "present")
+          throw new BlockedContinue("marker_adoption_unbound",
+            "the no-hold tool found a valid existing marker (PRESENT): no evidence binds it to this org's hold generation and request, or covers the resets since; blocked at adoption (layered 255157094482616320)");
         obs.push(`marker_attempted committed; marker ${r.verdict} (${heads.markerExecute.integration === "landed" ? "landed runFenceAuthorityMarker" : "stand-in"})`);
       } catch (e) {
         if (e instanceof MarkerRefused) {
@@ -809,7 +824,7 @@ export async function runCutoverQualification(opts: RunOptions = {}): Promise<Cu
     simulated: opts.simulatePending === true, backend: fx.kind, scenario, size: sizeOut, steps,
     timeline: { install_committed_ms: installMs, first_s3_admit_started_ms: fs3?.startedMs ?? null, first_s3_admit_accepted_ms: fs3?.endedMs ?? null,
       release_committed_ms: releaseCommittedMs, first_admit_after_release_started_ms: firstAfterRelease },
-    inflight_barrier: inflightBarrier, direct, marker: markerOutcome,
+    inflight_barrier: inflightBarrier, direct, marker: markerOutcome, diagnostic_after: diagnosticAfter,
     first_failure: ((f) => f ? { step: f.id, status: f.status, code: f.code ?? null, assertion: f.observed.find((o) => /^[a-z0-9_]+: /.test(o) || o.startsWith("head pending")) ?? f.observed.at(-1) ?? null } : null)(steps.find((x) => x.status !== "PASS")),
     uncovered: [
       ...Object.entries(heads).filter(([, a]) => a.integration === "pending").map(([k, a]) => `adapter ${k} pending (${a.head})`),
@@ -843,6 +858,7 @@ export function reportMarkdown(r: CutoverReport): string {
     `In-flight barrier: ${JSON.stringify(r.inflight_barrier)}.`,
     ...(r.direct ? [`Direct scenario: ${JSON.stringify(r.direct)}.`] : []),
     `Not covered: ${r.uncovered.join("; ")}.`,
+    ...(r.diagnostic_after ? [`Diagnostics only after: ${r.diagnostic_after} (BLOCKED there; later results are not qualification evidence).`] : []),
     `Wall clock: ${r.wall_ms} ms.`, ``,
     `Uploads: ${r.uploads.length} (${r.uploads.filter((u) => u.queued).length} refused and queued).`,
     `Erasures before the hold ${JSON.stringify(r.erasures.before_hold)}, during ${JSON.stringify(r.erasures.during_hold)}, history since install ${JSON.stringify(r.erasures.history_since_install)}.`, ``,
