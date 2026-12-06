@@ -11,7 +11,10 @@ Request explicit approval per production step.
    this group into active outbox references, retired intents awaiting a
    barrier, and other non-redacted stages. Use separate publication and GC
    approvals to address any backlog through their existing lifecycle. A
-   cleanup canary will retain decisions for those claims.
+   cleanup canary will retain decisions for those claims. The production GC
+   history showed persistent claim timeouts followed by generation refusals,
+   and its schedule was subsequently disabled. Recover GC under the
+   prerequisite below before estimating cleanup throughput.
 2. Apply 20261206200000 in the normal migration path.
 3. Verify and, where needed, build each supporting index under the [index packet](ingest-bookkeeping-cleanup-indexes.md).
 4. Run count-only ticks on the target phase and sample the entire key range.
@@ -26,6 +29,67 @@ Request explicit approval per production step.
 7. Pause the schedule before a physical rewrite. Approve and validate one
    relation at a time, then measure reclaimed space and re-evaluate the next
    relation.
+
+## Buffered GC recovery prerequisite
+
+**Artifact and generation.** The single-ticket timeout fix landed in
+`4836b13f02032a6955f84633a49ca7ad61e08c64`. It calls `claim(1)` repeatedly,
+so a timeout rolls back a single claim transaction rather than the whole
+tick's rotation. The current database's claim function also has a
+four-candidate discovery window per call. Match the deployed Lambda
+`CodeSha256` to the immutable zip and the reviewed build manifest's
+`zipSha256`. Verify the manifest's source descends from the fix and its
+compiled generation equals both the configured generation and the database
+PASS generation. A matching environment value alone proves no bundle
+property. Rebind the artifact and config together if the chain cannot be
+proved. Applying a new sessions schema can change that generation, so the
+cleanup migration needs the usual coordinated consumer rollout. [Buffered GC runtime](../buffered-gc-runtime.md) · [AWS Lambda configuration](https://docs.aws.amazon.com/lambda/latest/api/API_FunctionConfiguration.html)
+
+**Backlog.** Census retired, unleased, non-current tickets and oldest age
+separately from active outboxes, prospective children and preparing stages.
+Use stage bytes as a database estimate. Count current and noncurrent object
+bytes separately from an approved all-versions S3 inventory for the buffered
+stage key grammar. An active stage whose payload is still retained rotates
+through GC without being redacted. If active outboxes dominate, verify the
+publication and privacy retention paths. [S3 Inventory](https://docs.aws.amazon.com/AmazonS3/latest/userguide/storage-inventory.html)
+
+**Capacity.** One invocation per minute at the current limit of five can
+finish at most 7,200 tickets per day. A busy or healthy scan can consume a
+call without finishing a ticket. The runtime accepts a maximum of 20 calls
+and 50 seconds, for at most 28,800 tickets per day at this cadence. Compare
+tickets to stage arrivals and actual terminal transitions. The measured
+roughly nine million seats per day at roughly 125 decisions per staged batch
+suggests a workload on the order of 70,000 stages per day, even allowing for
+different units and sampling. Increasing the batch limit alone cannot
+cycle through one new stage per incoming batch at that rate. Size an
+eligible-ticket service rate from canary `finished` and backlog deltas.
+Escalate sustained excess or a purge deadline miss to a separately reviewed
+capacity change.
+
+Request a separate production approval for each of the following actions.
+
+1. Bind a verified code package and generation if the existing package
+   cannot be proved. Keep the function and rule disabled.
+2. Arm the function for a one-invocation canary with the schedule still
+   disabled, limit 1 and budget 45 seconds. The current stack couples these
+   switches. Use a reviewed disabled-schedule override and reconcile it with
+   the stack before resuming recurrence.
+3. Invoke the canary once. Read back `Healthy`, phase, examined, finished,
+   deferred and duration. Check the retired count, lease and barrier progress,
+   ACK p99, SQL timeout/refusal signals and object-store errors. A healthy
+   zero-finish invocation alone does not prove purge progress.
+4. Approve recurring execution at limit 5 and 45 seconds after a
+   successful canary. Verify the one-minute rule, reserved concurrency one
+   and healthy consecutive invocations with bounded database impact.
+5. Approve a rate increase only with measured headroom. Rehearse limit 10
+   at 45 seconds first. Limit 20 at 50 seconds is a ceiling, with only
+   10 seconds of nominal margin against the Lambda timeout. Abort escalation
+   on sustained timeouts, rising eligible age, version-barrier deferrals or
+   an ingest/replica regression.
+6. Approve and record the stop action with the restart plan. Disable the
+   rule first and disarm the function. Let any in-flight invocation and
+   outstanding leases settle, then review the last committed barrier before
+   resuming.
 
 ## Scheduled tick
 
