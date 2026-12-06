@@ -134,7 +134,7 @@ export function portablePublicationConfig(env:NodeJS.ProcessEnv):PortablePublica
    if(env.INGEST_PUBLISH_AZURE_SAS_SOCKET!==undefined&&env.INGEST_PUBLISH_AZURE_SAS_SOCKET!=='')no('azure_auth_conflict');
    const keyFile=env.INGEST_PUBLISH_AZURE_ACCOUNT_KEY_FILE;
    // An explicit Entra identity takes no key file (no silent Shared Key fallback); shared-key needs one; the default
-   // chain (workload identity -> managed identity -> account key) takes one only if configured.
+   // chain (the key file if configured, else workload identity, else managed identity) uses one only if configured.
    if((auth==='workload-identity'||auth==='managed-identity')&&keyFile)no('azure_auth_conflict');
    if(auth==='shared-key'&&!keyFile)return no('azure_account_key_missing');
    if(keyFile&&!isAbsolute(keyFile))no('azure_account_key_invalid');

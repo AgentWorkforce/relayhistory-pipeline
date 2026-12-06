@@ -126,8 +126,10 @@ export function assertLockerSelection(env: NodeJS.ProcessEnv = process.env): voi
 }
 
 /**
- * LOCKER_AZURE_AUTH: unset or "shared-key" (LOCKER_AZURE_ACCOUNT_KEY, the default) or "sas-socket"
- * (LOCKER_AZURE_SAS_SOCKET). Any other value is refused; it is never read on another provider.
+ * LOCKER_AZURE_AUTH: unset / "default" (the chain: LOCKER_AZURE_ACCOUNT_KEY if configured, then LOCKER_AZURE_SAS_SOCKET,
+ * then workload identity, then managed identity; azure-credential.ts), "workload-identity" or "managed-identity" (no key
+ * allowed), "shared-key" (LOCKER_AZURE_ACCOUNT_KEY required) or "sas-socket" (LOCKER_AZURE_SAS_SOCKET). Any other value
+ * is refused; it is never read on another provider.
  */
 export function azureLockerAuth(env: NodeJS.ProcessEnv): AzureAuthMode {
   try { return azureAuthMode(env.LOCKER_AZURE_AUTH); }
