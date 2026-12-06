@@ -11,7 +11,7 @@ import { deliverBatch } from "../deliver.ts";
 import { sqlLedger } from "../ledger-sql.ts";
 import { deliveryAccount, prepareDelivery } from "../vendor/delivery/prepare.ts";
 import { batch, record, scratchStore, TENANT } from "./support.ts";
-import { runMigrations, type MigrationProfile } from "../../hoopdb/migrate.ts";
+import { runMigrations, sha256Text, type MigrationProfile } from "../../hoopdb/migrate.ts";
 import { derivedSchemaAssets } from "../../session-pipeline/derived-schema.ts";
 import { runBookkeepingCleanup } from "../bookkeeping-cleanup.ts";
 
@@ -23,7 +23,8 @@ if (url) {
 }
 const root = join(import.meta.dir, "../../..");
 const text = (path: string) => readFileSync(resolve(root, path), "utf8");
-const MIGRATION = "upstream:20261206200000_ingest_bookkeeping_cleanup_pages.sql";
+const MIGRATION_FILE = "20261206200000_ingest_bookkeeping_cleanup_pages.sql";
+const MIGRATION = `upstream:${MIGRATION_FILE}`;
 const DOWN = "supabase/rollbacks/20261206200000_ingest_bookkeeping_cleanup_pages.down.sql";
 const indexStatements = (path: string) => text(path).split("\n").filter((line) => !line.startsWith("--")).join("\n")
   .split(";").map((sql) => sql.trim()).filter((sql) => sql.startsWith("CREATE INDEX"));
@@ -60,6 +61,14 @@ describe.skipIf(!url)("ingest bookkeeping cleanup pages on owned PG17", () => {
   const allOn = () => configure({ enabled: true, dryRun: false, decisions: true, seats: true, custody: true });
   const one = async <T = any>(sql: string, params: unknown[] = []) => (await pool.query(sql, params as never)).rows[0] as T;
   const count = async (sql: string, params: unknown[] = []) => Number((await one<{ n: string }>(sql, params)).n);
+  const refuseDown = async (message: string) => {
+    const c = await connect();
+    try {
+      await expect(c.query(text(DOWN))).rejects.toMatchObject({ code: "55000", message: expect.stringContaining(message) });
+    } finally { await release(c); }
+  };
+  const ledger = "sessions.__96bulls_migrations";
+  const appliedDigest = async () => (await one<{ sha256: string } | undefined>(`SELECT sha256 FROM ${ledger} WHERE name=$1`, [MIGRATION]))?.sha256;
   const nativeKey = (t: typeof TENANT, origin: string, recordId: string) =>
     one<{ k: string }>("SELECT encode(sha256(convert_to(jsonb_build_array('global-native-custody-v1',$1::text,$2::text,$3::text,$4::text)::text,'UTF8')),'hex') k",
       [t.orgId, t.workspaceId, origin, recordId]).then((r) => r.k);
@@ -227,12 +236,68 @@ describe.skipIf(!url)("ingest bookkeeping cleanup pages on owned PG17", () => {
     await configure();
   }, 60000);
 
-  test("rollback before execution restores the previous Phase A and can be reapplied", async () => {
-    await pool.query(text(DOWN));
+  test("rollback refuses a later, mismatched or missing ledger row and an active page", async () => {
+    const checksum = sha256Text(text(`supabase/migrations/${MIGRATION_FILE}`));
+    const later = "upstream:20990101000000_cleanup_rollback_probe.sql";
+    expect(await appliedDigest()).toBe(checksum);
+    try {
+      await pool.query(`INSERT INTO ${ledger}(name,sha256) VALUES($1,$2)`, [later, checksum]);
+      await refuseDown("roll back later migrations first");
+      expect(await appliedDigest()).toBe(checksum);
+      await pool.query(`DELETE FROM ${ledger} WHERE name=$1`, [later]);
+
+      const wrong = "0".repeat(64);
+      await pool.query(`UPDATE ${ledger} SET sha256=$2 WHERE name=$1`, [MIGRATION, wrong]);
+      await refuseDown("own applied checksum required");
+      expect(await appliedDigest()).toBe(wrong);
+
+      await pool.query(`DELETE FROM ${ledger} WHERE name=$1`, [MIGRATION]);
+      await refuseDown("own applied checksum required");
+      expect(await appliedDigest()).toBeUndefined();
+    } finally {
+      await pool.query(`DELETE FROM ${ledger} WHERE name=$1`, [later]);
+      await pool.query(`INSERT INTO ${ledger}(name,sha256) VALUES($1,$2) ON CONFLICT(name) DO UPDATE SET sha256=excluded.sha256`, [MIGRATION, checksum]);
+    }
+
+    const activePage = await connect();
+    try {
+      for (const phase of ["decisions", "seats", "custody"]) {
+        await activePage.query("BEGIN");
+        expect((await activePage.query("SELECT sessions.ingest_bookkeeping_cleanup_try_lock($1) AS acquired", [phase])).rows[0].acquired).toBe(true);
+        await refuseDown("a page is active");
+        await activePage.query("ROLLBACK");
+      }
+    } finally { await release(activePage); }
+    expect(await appliedDigest()).toBe(checksum);
+    expect(await seats(false)).toMatchObject({ mode: "dry-run", scannedRows: 0 });
+  }, 60000);
+
+  test("rollback holds every phase lock through DDL, restores Phase A and can be reapplied", async () => {
+    const down = text(DOWN);
+    const guardEnd = "END $guard$;";
+    expect(down).toContain(guardEnd);
+    const boundary = down.indexOf(guardEnd) + guardEnd.length;
+    const checksum = await appliedDigest();
+    const rollback = await connect();
+    try {
+      // Split the calls as a statement-by-statement SQL client does at this boundary.
+      await rollback.query(down.slice(0, boundary));
+      expect(await one(`SELECT pg_try_advisory_xact_lock(961996,1) AS migrator,
+        sessions.ingest_bookkeeping_cleanup_try_lock('decisions') AS decisions,
+        sessions.ingest_bookkeeping_cleanup_try_lock('seats') AS seats,
+        sessions.ingest_bookkeeping_cleanup_try_lock('custody') AS custody`))
+        .toEqual({ migrator: false, decisions: false, seats: false, custody: false });
+      expect(await one(`SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid=$1 AND granted
+        AND relation='sessions.__96bulls_migrations'::regclass AND mode='ShareRowExclusiveLock') AS ledger_locked`,
+        [await pid(rollback)])).toEqual({ ledger_locked: true });
+      await rollback.query(down.slice(boundary));
+    } finally { await release(rollback); }
+    expect(await appliedDigest()).toBeUndefined();
     expect(await one("SELECT to_regprocedure('sessions.ingest_bookkeeping_cleanup_seats(jsonb)') AS phase_b")).toEqual({ phase_b: null });
     expect(await one("SELECT prosecdef FROM pg_proc WHERE oid='sessions.ingest_bookkeeping_cleanup_decisions(jsonb)'::regprocedure")).toEqual({ prosecdef: false });
     const c = await connect();
     try { await runMigrations(c, { profile }); } finally { await release(c); }
+    expect(await appliedDigest()).toBe(checksum);
     expect(await seats(false)).toMatchObject({ mode: "dry-run", scannedRows: 0 });
   }, 60000);
 
@@ -625,7 +690,7 @@ describe.skipIf(!url)("ingest bookkeeping cleanup pages on owned PG17", () => {
   }, 60000);
 
   test("the guarded down refuses after a page committed deletions", async () => {
-    await expect(pool.query(text(DOWN))).rejects.toMatchObject({ code: "55000", message: expect.stringContaining("a page deleted rows") });
+    await refuseDown("a page deleted rows");
   });
 
   test("every keyset window and reference probe is index-servable (no seq scan, no sort) once its indexes exist", async () => {

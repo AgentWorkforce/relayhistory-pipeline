@@ -131,7 +131,10 @@ or WAL pressure, or replication lag beyond the site's thresholds. To stop
 deletion, stop the timer and disable the SQL switch. An in-flight page can
 finish within its bounds. Markers and deleted rows are permanent at commit.
 The migration's down is available before the first committed delete by the
-new code and refuses afterward.
+new code and refuses afterward. For an approved rollback with the job
+disabled, run the down as a standalone script with `psql -v ON_ERROR_STOP=1`.
+The script holds the migration ledger and all three phase locks through
+the DDL and requires the exact applied migration checksum at the ledger tip.
 
 ## Separate phase for claim-attempt record archives
 
