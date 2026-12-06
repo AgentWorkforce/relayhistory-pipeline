@@ -221,6 +221,25 @@ describe("staged output facts through the consumer wiring", () => {
     expect(await r.facts()).toEqual(ref);
   }, 180_000);
 
+  test("explicit streaming and staged flags with output facts index a large scope end to end", async () => {
+    const flags = {
+      SEARCH_INDEX_STREAMING_ENABLED: "true",
+      SEARCH_INDEX_STAGED_RECONCILE_ENABLED: "true",
+      RELAYHISTORY_SELFHOST_OUTPUT_FACTS: "true",
+    };
+    const { stream } = searchIndexStreamStartup(flags, STAGED_LIMITS, true);
+    expect(stream).toBeDefined();
+    const started = searchIndexStagedStartup(flags, stream, true);
+    expect(started).toMatchObject({ state: "explicit_on", staged: { keyedRecordsCap: 500_000 } });
+    const r = await bare();
+    const out = await r.pass({ ...FACTS, limits: STAGED_LIMITS, stream: stream!,
+      staged: { ...started.staged!, run: { stageBatch: 7, writeKeys: 5, factsChunk: 7 } } });
+    expect(out).toMatchObject({ complete: true, reasons: [] });
+    expect(out.outputFacts).toMatchObject({ complete: true, deleted: 0 });
+    expect(await r.facts()).toEqual(ref);
+    expect([await r.count("search_reconcile_runs_v1"), await r.count("staged_facts_runs_v1"), await r.count("staged_facts_v1")]).toEqual([0, 0, 0]);
+  }, 180_000);
+
   test("facts that changed since the last pass: the staged run deletes what the source no longer has", async () => {
     const r = await withFacts();
     // A fact row the source does not carry (as if written by an earlier source): a complete staged pass removes it.

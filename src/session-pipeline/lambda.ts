@@ -698,6 +698,8 @@ export interface ReconcileDeps {
   since: Date;
   cursor?: string;
   maxPages?: number;
+  /** Self-host busy discovery's head probe: the main listing already checks old live pointers. */
+  skipPointerHeads?: boolean;
   deadlineMs?: number;
   now?: () => number;
 }
@@ -721,7 +723,7 @@ export async function reconcileRecent(deps: ReconcileDeps): Promise<ReconcileSum
   const deadline = now() + (deps.deadlineMs ?? RECONCILE_DEADLINE_MS);
   const summary: ReconcileSummary = { listed: 0, recent: 0, enqueued: 0, pages: 0, pointersChecked: 0, pointersGone: 0, complete: false };
 
-  if (deps.cursor === undefined) {
+  if (deps.cursor === undefined && !deps.skipPointerHeads) {
     const { rows } = await deps.db.query<{ manifest_key: string }>(
       `SELECT manifest_key FROM sessions.session_index
         WHERE deleted_at IS NULL AND indexed_at >= $1::timestamptz AND manifest_key LIKE $2

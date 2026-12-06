@@ -97,6 +97,8 @@ export const HIGH_WATER_MARGIN_MS = 5 * 60_000;
 /** A second poll may discover new uploads while one slow reconciliation runs. */
 export const MAX_ACTIVE_CONSUMER_TICKS = 2;
 export const BUSY_POLL_MS = 60_000;
+/** A busy listing yields after a bounded page walk and resumes from its own durable cursor. */
+export const DISCOVERY_PAGES_PER_TICK = 32;
 /** Dead-letter backoff ceiling. */
 const MAX_DELAY_MS = 60 * 60_000;
 
@@ -688,6 +690,11 @@ export interface ReconcileCursor {
   keyPrefix: string;
 }
 
+/** The discovery chain keeps its lower bound after reaching the tail, for another head sweep. */
+export interface DiscoveryProgress extends Omit<ReconcileCursor, "cursor"> {
+  cursor: string | null;
+}
+
 /**
  * Resume only when the stored chain matches this tick's listing namespace:
  * same key prefix and same window. Anything else restarts from scratch.
@@ -702,16 +709,25 @@ export function selectResumeCursor(
   return stored;
 }
 
-/** The overlap poll always lists the recent head, including uploads before an older cursor. */
+/** The overlap poll has its own listing chain; it never consumes the main backlog cursor. */
 export function selectPollCursor(
   stored: ReconcileCursor | null, lookbackMinutes: number, keyPrefix: string, busyDiscovery: boolean,
+  discovery: DiscoveryProgress | null = null,
 ): ReconcileCursor | null {
-  return busyDiscovery ? null : selectResumeCursor(stored, lookbackMinutes, keyPrefix);
+  if (!busyDiscovery) return selectResumeCursor(stored, lookbackMinutes, keyPrefix);
+  return discovery?.cursor ? selectResumeCursor({ ...discovery, cursor: discovery.cursor }, lookbackMinutes, keyPrefix) : null;
 }
 
-/** A busy poll is a recent-head discovery pass, independent of an old backlog mark. */
-export function pollSince(now: number, lookbackMs: number, mark: Date | null, stored: ReconcileCursor | null, busyDiscovery: boolean): Date {
-  return stored?.since ?? (busyDiscovery ? new Date(now - lookbackMs) : computeSince(now, lookbackMs, mark));
+/** A busy listing keeps its own lower bound until it reaches the tail. */
+export function pollSince(
+  now: number, lookbackMs: number, mark: Date | null, stored: ReconcileCursor | null, busyDiscovery: boolean,
+  discovery: DiscoveryProgress | null = null, lookbackMinutes?: number, keyPrefix?: string,
+): Date {
+  if (busyDiscovery) {
+    const matching = discovery && discovery.lookbackMinutes === lookbackMinutes && discovery.keyPrefix === keyPrefix;
+    return matching ? discovery.since : new Date(now - lookbackMs);
+  }
+  return stored?.since ?? computeSince(now, lookbackMs, mark);
 }
 
 export async function loadReconcileCursor(db: SqlExecutor, backendId: string): Promise<ReconcileCursor | null> {
@@ -739,6 +755,39 @@ export async function storeReconcileCursor(
        reconcile_since=excluded.reconcile_since,reconcile_window_minutes=excluded.reconcile_window_minutes,
        reconcile_key_prefix=excluded.reconcile_key_prefix,updated_at=excluded.updated_at`,
     [backendId, state?.cursor ?? null, state?.since.toISOString() ?? null, state?.lookbackMinutes ?? null, state?.keyPrefix ?? null, at.toISOString()],
+  );
+}
+
+/** The busy discovery listing is independent of the older normal listing chain. */
+export async function loadDiscoveryCursor(db: SqlExecutor, backendId: string): Promise<DiscoveryProgress | null> {
+  const { rows } = await db.query<{ cursor: string | null; since: string | null; window: number | null; prefix: string | null }>(
+    `SELECT discovery_cursor AS cursor, discovery_since AS since, discovery_window_minutes AS window,
+       discovery_key_prefix AS prefix
+     FROM sessions.search_consumer_progress WHERE backend_id=$1`,
+    [backendId],
+  );
+  const row = rows[0];
+  if (!row?.since || row.window === null || !row.prefix) return null;
+  return { cursor: row.cursor, since: new Date(row.since), lookbackMinutes: Number(row.window), keyPrefix: row.prefix };
+}
+
+/** Commit only after pending handoff; an older overlapping poll cannot rewind newer progress. */
+export async function storeDiscoveryCursor(
+  db: SqlExecutor, backendId: string, state: DiscoveryProgress | null, at: Date,
+): Promise<void> {
+  await db.query(
+    `INSERT INTO sessions.search_consumer_progress
+       (backend_id,updated_at,discovery_cursor,discovery_since,discovery_window_minutes,discovery_key_prefix,discovery_updated_at)
+     VALUES($1,$2,$3,$4,$5,$6,$2)
+     ON CONFLICT(backend_id) DO UPDATE SET
+       discovery_cursor=excluded.discovery_cursor,discovery_since=excluded.discovery_since,
+       discovery_window_minutes=excluded.discovery_window_minutes,discovery_key_prefix=excluded.discovery_key_prefix,
+       discovery_updated_at=excluded.discovery_updated_at,
+       updated_at=GREATEST(sessions.search_consumer_progress.updated_at,excluded.updated_at)
+     WHERE sessions.search_consumer_progress.discovery_updated_at IS NULL
+        OR sessions.search_consumer_progress.discovery_updated_at < excluded.discovery_updated_at`,
+    [backendId, at.toISOString(), state?.cursor ?? null, state?.since.toISOString() ?? null,
+      state?.lookbackMinutes ?? null, state?.keyPrefix ?? null],
   );
 }
 
@@ -1097,6 +1146,13 @@ export async function assertServiceSchema(db: SqlExecutor): Promise<void> {
         `pipeline consumer: ${table} is missing; run SERVICE=session-pipeline-consumer-bootstrap first`,
       );
   }
+  try {
+    await db.query(`SELECT discovery_cursor,discovery_since,discovery_window_minutes,
+       discovery_key_prefix,discovery_updated_at FROM sessions.search_consumer_progress LIMIT 0`);
+  } catch (error) {
+    if ((error as { code?: string })?.code !== "42703") throw error;
+    throw new Error("pipeline consumer: search_consumer_progress discovery columns are missing; run SERVICE=session-pipeline-consumer-bootstrap first");
+  }
 }
 
 /**
@@ -1376,13 +1432,15 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
         collectingCount++;
         try {
           const mark = await loadHighWaterMark(db, config.backendId);
-          // The overlap poll is for newly arrived manifests. A persisted
-          // listing cursor may sort past them, so leave that chain to its
-          // original tick and start this discovery listing at the lookback.
+          // The overlap poll has a separate durable listing chain. It never
+          // moves the original tick's cursor or high-water mark.
           const busyDiscovery = poller.active() > 1;
-          const stored = selectPollCursor(await loadReconcileCursor(db, config.backendId),
-            config.lookbackMinutes, config.keyPrefix, busyDiscovery);
-          const since = pollSince(now, lookbackMs, mark, stored, busyDiscovery);
+          const [mainCursor, discoveryCursor] = await Promise.all([
+            loadReconcileCursor(db, config.backendId), loadDiscoveryCursor(db, config.backendId),
+          ]);
+          const stored = selectPollCursor(mainCursor, config.lookbackMinutes, config.keyPrefix, busyDiscovery, discoveryCursor);
+          const since = pollSince(now, lookbackMs, mark, stored, busyDiscovery,
+            discoveryCursor, config.lookbackMinutes, config.keyPrefix);
           const due = await loadPendingDue(db, config.backendId, MAX_PENDING_ROWS, new Date(now));
           const deferred = await loadPendingDeferred(db, config.backendId, new Date(now));
           const pending: string[] = [];
@@ -1393,9 +1451,17 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
             {
               reconcile: async (send, _since) => {
                 for (const row of due) await send(reconcileBody(row.manifestKey, row.manifestEtag, row.manifestVersion));
+                // A new key can sort before the saved discovery cursor. Probe
+                // the recent head on each resumed busy poll while the separate
+                // cursor continues its bounded walk through the older tail.
+                const head = busyDiscovery && stored !== null ? await reconcileRecent({
+                  db, store: raw.store, keyPrefix: config.keyPrefix, send,
+                  since: new Date(now - lookbackMs), maxPages: 1, skipPointerHeads: true,
+                }) : null;
                 const link = await reconcileRecent({ db, store: raw.store, keyPrefix: config.keyPrefix, send, since,
-                  ...(stored !== null ? { cursor: stored.cursor } : {}) });
-                return { enqueued: link.enqueued + due.length, complete: link.complete,
+                  ...(stored !== null ? { cursor: stored.cursor } : {}),
+                  ...(busyDiscovery ? { maxPages: DISCOVERY_PAGES_PER_TICK } : {}) });
+                return { enqueued: link.enqueued + due.length + (head?.enqueued ?? 0), complete: link.complete,
                   ...(link.nextCursor === undefined ? {} : { nextCursor: link.nextCursor }) };
               },
               checkFreshness: async (send) => {
@@ -1452,6 +1518,10 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
               attempts, nextAt: new Date(now + BUSY_POLL_MS), lastErrorCode: "scope_busy", dead });
           }
           await storePending(db, config.backendId, store, at);
+          if (busyDiscovery) {
+            await storeDiscoveryCursor(db, config.backendId,
+              { cursor: summary.nextCursor ?? null, since, lookbackMinutes: config.lookbackMinutes, keyPrefix: config.keyPrefix }, at);
+          }
           if (!busyDiscovery && generation >= latestProgressGeneration) {
             if (summary.complete) {
               await storeHighWaterMark(db, config.backendId, at);

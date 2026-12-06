@@ -38,6 +38,7 @@ import {
   gateDeferredSends,
   HIGH_WATER_MARGIN_MS,
   loadHighWaterMark,
+  loadDiscoveryCursor,
   loadPendingDeferred,
   loadPendingDue,
   loadPendingMap,
@@ -61,6 +62,7 @@ import {
   selectPollCursor,
   shouldSkipDeadLetter,
   storeHighWaterMark,
+  storeDiscoveryCursor,
   storePending,
   storeReconcileCursor,
   scoreFailedAttempt,
@@ -773,6 +775,28 @@ describe("dead-letter skip rule", () => {
       expect(await loadReconcileCursor(db, "b")).toBeNull();
     });
   }, 120_000);
+  test("busy discovery cursor survives restart and an older poll cannot rewind it", async () => {
+    await withMigrated(async (_pg, db) => {
+      await ensureServiceTables(db);
+      const since = new Date("2026-11-01T11:30:00Z");
+      const first = new Date("2026-11-01T12:00:00Z");
+      const later = new Date("2026-11-01T12:01:00Z");
+      const done = new Date("2026-11-01T12:02:00Z");
+      const state = (cursor: string) => ({ cursor, since, lookbackMinutes: 30, keyPrefix: "p" });
+      await storeReconcileCursor(db, "b", state("main-page"), first);
+      await storeDiscoveryCursor(db, "b", state("discovery-1"), first);
+      expect(selectPollCursor(await loadReconcileCursor(db, "b"), 30, "p", true, await loadDiscoveryCursor(db, "b")))
+        .toEqual(state("discovery-1"));
+      await storeDiscoveryCursor(db, "b", state("discovery-2"), later);
+      await storeDiscoveryCursor(db, "b", state("stale"), first);
+      expect(await loadDiscoveryCursor(db, "b")).toEqual(state("discovery-2"));
+      expect(await loadReconcileCursor(db, "b")).toEqual(state("main-page"));
+      await storeDiscoveryCursor(db, "b", null, done);
+      await storeDiscoveryCursor(db, "b", state("stale"), later);
+      expect(await loadDiscoveryCursor(db, "b")).toBeNull();
+      expect(await loadReconcileCursor(db, "b")).toEqual(state("main-page"));
+    });
+  }, 120_000);
   test("a cursor from another key prefix or window never resumes", async () => {
     const stored = { cursor: "c1", since: new Date("2026-11-01T00:00:00Z"), lookbackMinutes: 30, keyPrefix: "z" };
     // Same window, different prefix: restart, or the new namespace's head is skipped.
@@ -782,9 +806,11 @@ describe("dead-letter skip rule", () => {
     // Exact match resumes.
     expect(selectResumeCursor(stored, 30, "z")).toEqual(stored);
     expect(selectResumeCursor(null, 30, "z")).toBeNull();
-    // A fresh upload may sort before the stored page; the overlap poll must
-    // list from the recent head while the original chain keeps its cursor.
+    // A fresh discovery chain starts at the head while the original chain
+    // keeps its cursor; later discovery polls resume their own cursor.
     expect(selectPollCursor(stored, 30, "z", true)).toBeNull();
+    expect(selectPollCursor(stored, 30, "z", true, { ...stored, cursor: "busy-page" }))
+      .toMatchObject({ cursor: "busy-page" });
     expect(selectPollCursor(stored, 30, "z", false)).toEqual(stored);
     const now = new Date("2026-11-02T00:00:00Z").getTime();
     expect(pollSince(now, 30 * 60_000, new Date("2026-10-01T00:00:00Z"), null, true))
@@ -793,6 +819,60 @@ describe("dead-letter skip rule", () => {
 });
 
 describe("reconcile listing resume", () => {
+  test("busy listing resumes its own page and probes a new small manifest before the cursor on poll two", async () => {
+    await withMigrated(async (_pg, db) => {
+      await ensureServiceTables(db);
+      const key = (session: string) => `p/testorg/v1/ws=w/m=m/h=h/d=2026/11/01/s=${session}/manifest.json`;
+      const item = (session: string, modified = "2026-11-02T00:00:00Z") => ({ key: key(session), size: 1,
+        lastModified: new Date(modified), version: { eTag: `"${session}"` }, metadata: {} });
+      const pages: Record<string, { items: unknown[]; nextCursor?: string }> = {
+        "": { items: [item("large")], nextCursor: "discovery-next" },
+        "discovery-next": { items: [] },
+      };
+      const calls: string[] = [];
+      const store = { list: async (_prefix: unknown, cursor?: string) => {
+        calls.push(cursor ?? "head");
+        return pages[cursor ?? ""] ?? { items: [] };
+      }, head: async () => undefined } as unknown as Parameters<typeof reconcileRecent>[0]["store"];
+      let queries = 0;
+      const emptyDb = { query: async <R>() => { queries++; return { rows: [] as R[] }; } };
+      const since = new Date("2026-11-01T23:30:00Z");
+      await storeReconcileCursor(db, "b", { cursor: "main-page", since, lookbackMinutes: 30, keyPrefix: "p/testorg" }, new Date("2026-11-02T00:00:00Z"));
+      const sent: string[] = [];
+      const first = await reconcileRecent({ db: emptyDb, store, keyPrefix: "p/testorg", since,
+        send: async (body) => { sent.push(body); }, maxPages: 1 });
+      expect(first).toMatchObject({ complete: false, nextCursor: "discovery-next" });
+      await storeDiscoveryCursor(db, "b", { cursor: first.nextCursor!, since, lookbackMinutes: 30, keyPrefix: "p/testorg" }, new Date("2026-11-02T00:01:00Z"));
+      // The process restarts. This upload arrived after the first listing and
+      // sorts before the saved cursor while the large scope is unfinished.
+      pages[""] = { items: [item("small"), item("large")], nextCursor: "discovery-next" };
+      const resumed = selectPollCursor(await loadReconcileCursor(db, "b"), 30, "p/testorg", true, await loadDiscoveryCursor(db, "b"))!;
+      const beforeHeadQueries = queries;
+      const head = await reconcileRecent({ db: emptyDb, store, keyPrefix: "p/testorg", since,
+        send: async (body) => { sent.push(body); }, maxPages: 1, skipPointerHeads: true });
+      expect(head.nextCursor).toBe("discovery-next");
+      expect(queries - beforeHeadQueries).toBe(1); // listing lookup only; no 5000-pointer HEAD sweep
+      const second = await reconcileRecent({ db: emptyDb, store, keyPrefix: "p/testorg", since: resumed.since,
+        cursor: resumed.cursor, send: async (body) => { sent.push(body); }, maxPages: 1 });
+      expect(second.complete).toBe(true);
+      expect(calls).toEqual(["head", "head", "discovery-next"]);
+      expect(sent.map((body) => pendingKey(body))).toEqual([key("large"), key("small"), key("large")]);
+      await storeDiscoveryCursor(db, "b", { cursor: null, since, lookbackMinutes: 30, keyPrefix: "p/testorg" }, new Date("2026-11-02T00:02:00Z"));
+      const completed = await loadDiscoveryCursor(db, "b");
+      expect(completed).toMatchObject({ cursor: null, since });
+      expect((await loadReconcileCursor(db, "b"))?.cursor).toBe("main-page");
+      // A second head sweep keeps the original lower bound. An upload from
+      // minute one is still found even if this sweep happens past minute 30.
+      pages[""] = { items: [item("late", "2026-11-02T00:01:00Z")] };
+      const thirdSince = pollSince(new Date("2026-11-02T00:32:00Z").getTime(), 30 * 60_000, null, null,
+        true, completed, 30, "p/testorg");
+      expect(thirdSince).toEqual(since);
+      const third = await reconcileRecent({ db: emptyDb, store, keyPrefix: "p/testorg", since: thirdSince,
+        send: async (body) => { sent.push(body); }, maxPages: 1 });
+      expect(third.complete).toBe(true);
+      expect(sent.map((body) => pendingKey(body)).at(-1)).toBe(key("late"));
+    });
+  }, 120_000);
   test("an interrupted listing resumes from its stored cursor without resending", async () => {
     await withMigrated(async (_pg, db) => {
       await ensureServiceTables(db);
@@ -1194,6 +1274,17 @@ describe("service tables and pending durability (PGlite, real migrations)", () =
          ORDER BY kcu.ordinal_position`,
       );
       expect(pk.rows.map((r: { column_name: string }) => r.column_name)).toEqual(["backend_id", "manifest_key"]);
+      // An already bootstrapped deployment gains the discovery columns on rerun.
+      await db.query("ALTER TABLE sessions.search_consumer_progress DROP COLUMN discovery_cursor");
+      await ensureServiceTables(db);
+      const columns = await pg.query<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_schema='sessions' AND table_name='search_consumer_progress'
+           AND column_name LIKE 'discovery_%' ORDER BY column_name`,
+      );
+      expect(columns.rows.map((r) => r.column_name)).toEqual([
+        "discovery_cursor", "discovery_key_prefix", "discovery_since", "discovery_updated_at", "discovery_window_minutes",
+      ]);
     });
   }, 120_000);
 
@@ -1254,6 +1345,10 @@ describe("service tables and pending durability (PGlite, real migrations)", () =
   test("service-table gate fails closed when the bootstrap never ran", async () => {
     await withMigrated(async (_pg, db) => {
       await expect(assertServiceSchema(db)).rejects.toThrow("session-pipeline-consumer-bootstrap");
+      await ensureServiceTables(db);
+      await expect(assertServiceSchema(db)).resolves.toBeUndefined();
+      await db.query("ALTER TABLE sessions.search_consumer_progress DROP COLUMN discovery_cursor");
+      await expect(assertServiceSchema(db)).rejects.toThrow("discovery columns are missing");
       await ensureServiceTables(db);
       await expect(assertServiceSchema(db)).resolves.toBeUndefined();
       // A dropped table fails the gate again by name: the gate checks the
