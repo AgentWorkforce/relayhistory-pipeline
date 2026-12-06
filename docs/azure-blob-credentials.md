@@ -28,9 +28,35 @@ or the account. The read API needs only **Storage Blob Data Reader**. Presigned 
 signed with a key from Get User Delegation Key (included in Storage Blob Data Contributor), so nothing needs Shared
 Key when the account has it disabled. With `shared-key`, presigned links stay service SAS.
 
-The runner and the erase jobs delete exact blob versions. Check that the identity can do that
-(`Microsoft.Storage/storageAccounts/blobServices/containers/blobs/deleteBlobVersion/action`) in your own account:
-their startup versioning probe proves it, or refuses.
+**Deleting exact blob versions needs more than Storage Blob Data Contributor.** The analysis runner, the erase jobs,
+publication GC and the self-check's probe cleanup delete exact versions. Contributor does not include
+`Microsoft.Storage/storageAccounts/blobServices/containers/blobs/deleteBlobVersion/action`, and Azure refuses the
+request with `403 OperationNotAllowedOnAutomaticSnapshot` (verified live, 2026-12-06: workload identity, Shared Key
+disabled, versioning on). Give the identities of those services either:
+
+- a custom role with Contributor's permissions plus that one data action (least privilege; verified live), or
+- **Storage Blob Data Owner** (broader; also verified live).
+
+```json
+{
+  "Name": "Agent Relay Blob Writer (version erase)",
+  "IsCustom": true,
+  "Actions": ["Microsoft.Storage/storageAccounts/blobServices/containers/delete", "Microsoft.Storage/storageAccounts/blobServices/containers/read", "Microsoft.Storage/storageAccounts/blobServices/containers/write", "Microsoft.Storage/storageAccounts/blobServices/generateUserDelegationKey/action"],
+  "DataActions": [
+    "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read",
+    "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write",
+    "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/delete",
+    "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/add/action",
+    "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/move/action",
+    "Microsoft.Storage/storageAccounts/blobServices/containers/blobs/deleteBlobVersion/action"
+  ],
+  "AssignableScopes": ["/subscriptions/<subscription>/resourceGroups/<group>"]
+}
+```
+
+Without it, those services refuse at startup: the versioning probe reports `auth_refused` (runner
+`blob_auth_refused`, erase `azure_blob_auth_refused`, exit 2). The self-check's own probe still passes, and its version
+purge is best effort. With the account key, version deletes are allowed whenever Shared Key is.
 
 Workload identity on AKS: annotate the ServiceAccount with `azure.workload.identity/client-id: <client id>`, label the
 pod `azure.workload.identity/use: "true"`, and add a federated credential for the ServiceAccount's subject on that
