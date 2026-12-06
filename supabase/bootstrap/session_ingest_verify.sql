@@ -83,6 +83,9 @@ DECLARE r pg_roles%ROWTYPE; m record;v record;v_mode text:=coalesce(current_sett
  'sessions.session_history_state_publish(jsonb)',
  'sessions.session_history_summary_get(jsonb)',
  'sessions.session_history_summary_publish(jsonb)',
+ 'sessions.session_pr_evidence_claim_v1(jsonb)',
+ 'sessions.session_pr_evidence_install_v1(jsonb)',
+ 'sessions.session_pr_evidence_release_v1(jsonb)',
  'sessions.upload_consent_apply_v1(text,text,text,jsonb,boolean,bigint)',
  'sessions.upload_consent_snapshot_v1(text,text,text,text,jsonb,bigint)'
  ]::text[];
@@ -110,6 +113,14 @@ BEGIN
  -- Runtime RPCs are required once their table is installed, and absent on a validated prefix release.
  IF to_regclass('sessions.session_erasure_writes') IS NULL THEN
   v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE fn NOT LIKE 'sessions.ingest\_operator\_runtime\_%');
+ END IF;
+ -- F3 RPCs are required when its schema is present. An older validated
+ -- release prefix or a guarded rollback has none of these relations.
+ IF to_regclass('sessions.session_pr_evidence_settings') IS NULL
+  AND to_regclass('sessions.session_pr_evidence_wakeups') IS NULL
+  AND to_regclass('sessions.session_pr_evidence_state') IS NULL
+  AND to_regclass('sessions.session_pr_evidence') IS NULL THEN
+  v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE fn NOT LIKE 'sessions.session\_pr\_evidence\_%');
  END IF;
  SELECT array_agg(to_regprocedure(fn)::oid) INTO v_oids FROM unnest(v_allowed) fn;
  IF cardinality(v_oids)<>cardinality(v_allowed) OR array_position(v_oids,NULL) IS NOT NULL

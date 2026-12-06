@@ -2723,7 +2723,16 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
       const open = src.indexOf(tag, start) + tag.length;
       return src.slice(open, src.indexOf(tag, open));
     };
+    const prEvidence = "upstream:20261206212500_pr_evidence.sql";
     const transcriptRelevance = "upstream:20261204201052_transcript_search_relevance.sql";
+    expect(await names()).toContain(prEvidence);
+    expect((await failure(rollback("20261204201052_transcript_search_relevance.down.sql")))?.code).toBe("55000");
+    await rollback("20261206212500_pr_evidence.down.sql");
+    expect(await names()).not.toContain(prEvidence);
+    expect(await relation("sessions.session_pr_evidence_state")).toBeNull();
+    for (const verifier of ["session_ingest_verify.sql", "canonical_project_events_verify.sql"])
+      await db.exec(readFileSync(join(root, "supabase/bootstrap", verifier), "utf8"));
+    expect((await failure(rollback("20261206212500_pr_evidence.down.sql")))?.code).toBe("55000");
     expect(await names()).toContain(transcriptRelevance);
     expect((await failure(rollback("20261105062350_buffered_search_feed_page_keyset.down.sql")))?.code).toBe("55000");
     await rollback("20261204201052_transcript_search_relevance.down.sql");
@@ -3748,9 +3757,11 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
     expect((await db.query<{ r: string | null }>("SELECT to_regclass('sessions.ingest_history_switch')::text r")).rows[0]?.r).toBe("sessions.ingest_history_switch");
     expect((await db.query<{ r: string | null }>("SELECT to_regclass('sessions.canonical_feature_copy_state')::text r")).rows[0]?.r).toBe("sessions.canonical_feature_copy_state");
     expect((await db.query<{ r: string | null }>("SELECT to_regclass('sessions.search_feature_copy_state')::text r")).rows[0]?.r).toBe("sessions.search_feature_copy_state");
+    expect(await names()).toContain(prEvidence);
+    expect(await relation("sessions.session_pr_evidence_state")).toBe("sessions.session_pr_evidence_state");
     // And a no-op rerun stays clean.
     expect(await failure(runMigrations(client(db), { profile: SUPA_A }))).toBeNull();
-  });
+  }, 180_000); // Exercises the full migration prefix three times and rolls back each later step.
 
   test("migrate, operator bootstrap, migrate: the claimed LOGIN converges; hand promotion and extra memberships refuse", async () => {
     const profile: MigrationProfile = {

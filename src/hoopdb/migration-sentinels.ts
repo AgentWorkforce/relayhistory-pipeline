@@ -723,6 +723,10 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",
     sql: "SELECT to_regprocedure('sessions.coordination_advisor_write_facts_v1(text,text,timestamptz,timestamptz,text,integer)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisories_recent_v1(text,text,timestamptz)') IS NOT NULL AS applied",
   },
+  "upstream:20261206212500_pr_evidence.sql": {
+    evidence: "PR evidence settings, wakeups, state and rows with the exact event-bound read RPC",
+    sql: "SELECT to_regclass('sessions.session_pr_evidence_settings') IS NOT NULL AND to_regclass('sessions.session_pr_evidence_wakeups') IS NOT NULL AND to_regclass('sessions.session_pr_evidence_state') IS NOT NULL AND to_regclass('sessions.session_pr_evidence') IS NOT NULL AND to_regprocedure('sessions.session_pr_evidence_read_v1(jsonb)') IS NOT NULL AS applied",
+  },
 };
 
 /** The ALTER-only and replacement steps the CREATE inventory alone can't see. */
