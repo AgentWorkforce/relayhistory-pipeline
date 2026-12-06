@@ -195,13 +195,13 @@ export interface StagedReconcileHooks<W = StagedFactsEvents, R = unknown> {
    */
   onWantDone?(tx: SqlExecutor, run: StagedRunRef, pass: { cursor: string | null }): Promise<void>;
   /**
-   * Once, in the final transaction, after `commit` and before the run is finished (its stage rows
+   * On each final attempt, after `commit` and before the run is finished (its stage rows
    * dropped). `complete` is the pass's own verdict (false: a refused write, nothing deleted);
    * `sourceComplete` is the source read's own completeness (ScopeRead.complete, what
    * outputFactsFromScope takes as `complete`). They can differ. `committedComplete` is what `commit`
    * returned as `complete` (false when the directory write was refused, directory_event_sources_changed,
-   * while `complete` stays true); the run still finishes then, so a hook must not send it round again
-   * for that alone.
+   * while `complete` stays true); the run stays at final for a later retry, so a hook must not
+   * send it round again for that alone.
    */
   onFinish?(
     tx: SqlExecutor,

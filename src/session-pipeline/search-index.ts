@@ -1168,6 +1168,13 @@ async function stagedSearchScopeRun(
       // A deterministic size refusal (a chunk, or the run's record bytes): the next pass of the same
       // source skips the claim and the read until it expires (StagedRefusals).
       if (reason === OUTPUT_FACTS_CHUNK_UNSTAGEABLE && deterministicAbandon) refusals.set(refusalKey, refusalStamp, reason, nowMs);
+      // The final transaction committed the incomplete facts acknowledgment before releasing
+      // this run. Surface it as the whole-set path does. Other incomplete outcomes may have
+      // rolled back their hooks, so only this committed final-phase refusal can use `facts`.
+      if (reason === "directory_event_sources_changed") {
+        const out = await owing(outcome.reasons, false);
+        return facts ? { ...out, outputFacts: facts } : out;
+      }
       return owing(outcome.reasons, false);
     }
     case "failed":

@@ -232,7 +232,7 @@ describe("staged output facts through the consumer wiring", () => {
     expect(await r.facts()).toEqual(ref);
   }, 180_000);
 
-  test("a refused directory write (directory_event_sources_changed): the staged facts insert what was read and delete nothing, as the whole-set path does; no restart, the run finishes", async () => {
+  test("a refused directory write acknowledges incomplete facts without deletion, then retries final without restaging", async () => {
     const refuse = { writeEvents: async () => ({ written: false }) } as unknown as Partial<SearchIndexDeps>;
     // A fact row the source does not carry: a pass that may delete removes it; this one must not.
     const gone = `INSERT INTO sessions.session_output_facts
@@ -253,9 +253,47 @@ describe("staged output facts through the consumer wiring", () => {
     expect(out.reasons).toContain("directory_event_sources_changed");
     expect(out.reasons).not.toContain("output_facts_stage_incomplete");
     expect(out.outputFacts).toMatchObject({ complete: false, deleted: 0 });
-    expect([await r.count("search_reconcile_runs_v1"), await r.count("staged_facts_runs_v1"), await r.count("staged_facts_v1")]).toEqual([0, 0, 0]);
+    expect([await r.count("search_reconcile_runs_v1"), await r.count("staged_facts_runs_v1")]).toEqual([1, 1]);
+    expect(await r.count("staged_facts_v1")).toBeGreaterThan(0);
     expect(await r.facts()).toEqual(await w.facts());
     expect((await r.facts()).facts.some((f) => JSON.parse(f).fact_key === "gone")).toBe(true);
+    const phases: string[] = [];
+    const again = await r.pass({ ...FACTS, limits: STAGED_LIMITS, stream: UNLIMITED, staged: stagedOn({ boundary: (p) => { phases.push(p); } }) });
+    expect(again).toMatchObject({ complete: true, reasons: [] });
+    expect(again.outputFacts).toMatchObject({ complete: true, deleted: 1 });
+    expect(phases).toContain("final:committed");
+    expect(phases.some((p) => p.startsWith("want:") || p.startsWith("have:") || p.startsWith("write:"))).toBe(false);
+    expect(await r.facts()).toEqual(ref);
+    expect([await r.count("search_reconcile_runs_v1"), await r.count("staged_facts_runs_v1"), await r.count("staged_facts_v1")]).toEqual([0, 0, 0]);
+  }, 180_000);
+
+  test("a new source stamp abandons a retained final-stage facts run and restages safely", async () => {
+    const r = await withFacts();
+    await r.hoop.pg.exec(`INSERT INTO sessions.session_output_facts
+      SELECT org_id, workspace_id, fact_kind, ts, scope_source, source, session_id, 'gone', origin, 'gone', added, removed, reverted, retention_days, repeat('f', 64), fingerprint, source_version
+        FROM sessions.session_output_facts LIMIT 1`);
+    const refuse = { writeEvents: async () => ({ written: false }) } as unknown as Partial<SearchIndexDeps>;
+    const first = await r.pass({ ...FACTS, ...refuse, limits: STAGED_LIMITS, stream: UNLIMITED, staged: stagedOn() });
+    expect(first.outputFacts).toMatchObject({ complete: false, deleted: 0 });
+    const prior = (await r.hoop.pg.query<{ run_id: string }>("SELECT run_id::text FROM sessions.search_reconcile_runs_v1")).rows[0]!.run_id;
+    await r.hoop.pg.exec("UPDATE sessions.session_directory SET event_projection_epoch = event_projection_epoch + 1");
+    const phases: string[] = [];
+    const changed = await r.pass({ ...FACTS, limits: STAGED_LIMITS, stream: UNLIMITED, staged: stagedOn({ boundary: async (p) => {
+      phases.push(p);
+      if (p === "claimed") {
+        const run = (await r.hoop.pg.query<{ run_id: string; phase: string }>("SELECT run_id::text, phase FROM sessions.search_reconcile_runs_v1")).rows[0]!;
+        // The claim reuses the run row while resetting its source-stamped stage.
+        expect(run.run_id).toBe(prior);
+        expect(run.phase).toBe("want");
+        expect(await r.count("staged_facts_runs_v1")).toBe(0);
+        expect(await r.count("staged_facts_v1")).toBe(0);
+      }
+    } }) });
+    expect(changed).toMatchObject({ complete: true, reasons: [] });
+    expect(changed.outputFacts).toMatchObject({ complete: true, deleted: 1 });
+    expect(phases).toContain("want:done");
+    expect(await r.facts()).toEqual(ref);
+    expect([await r.count("search_reconcile_runs_v1"), await r.count("staged_facts_runs_v1"), await r.count("staged_facts_v1")]).toEqual([0, 0, 0]);
   }, 180_000);
 
   test("a chunk that cannot be staged: the run abandons as output_facts_chunk_unstageable and writes no facts; with room again it converges", async () => {
