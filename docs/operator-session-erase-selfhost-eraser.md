@@ -144,6 +144,18 @@ erased**. The result's `verified: true` covers only the targets planned from
 the request. It says nothing about rows that were not passed, and that includes
 publication generations.
 
+**Unbound publication generations are retained (relayhistory-pipeline#617).** A
+retired generation created before 20261205174329, with no origin row, is erased by
+no path: publication GC skips it, this eraser refuses its rows, and the in-service
+worker and per-user erase refuse while its publication head exists. After a privacy
+reset its reads are tombstoned, but its raw, manifest and derived versions under
+`{keyRoot}/{org}/upload-generations/g=<uuid>/` may persist indefinitely. Record them
+as **retained, not erased**. To list them, use the read-only report in
+`src/session-ingest/publication-legacy-qualification.ts`: Azure generations from the
+174328 to 174329 window can be `qualified` by their images' namespace digest; every
+other one is unqualifiable. A `qualified` verdict deletes nothing. Design and source
+check: [publication-gc-origin.md](design/publication-gc-origin.md#unbound-generations-unqualifiable-bytes-preserved-m1-relayhistory-pipeline617).
+
 **Staged keys come from the orchestrator.** A staged key carries no session id.
 Attributing a staged object to a session needs either the DB ledger or a read
 of the object's header line (`groups: [source, sessionId][]`). The eraser key
