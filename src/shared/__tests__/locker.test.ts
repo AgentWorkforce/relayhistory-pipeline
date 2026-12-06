@@ -3,6 +3,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { credentialSource, podIdentityCredentials, trustedCredentialsUri } from "../locker.ts";
+import { cachedProvider } from "../../../packages/object-store/src/core.ts";
 
 describe("locker credentials", () => {
   test("static keys win when both are set", () => {
@@ -25,6 +26,24 @@ describe("locker credentials", () => {
     const c = await podIdentityCredentials({ AWS_CONTAINER_CREDENTIALS_FULL_URI: "http://169.254.170.23/v1/credentials", AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE: join(dir, "token") }, fake);
     expect(seenAuth).toBe("tok-123");
     expect(c).toEqual({ accessKeyId: "AK", secretAccessKey: "SK", sessionToken: "ST", expiresAt: new Date("2030-01-01T00:00:00Z") });
+  });
+  test("a stalled credential refresh settles and a cached provider retries after recovery", async () => {
+    const env = { AWS_CONTAINER_CREDENTIALS_FULL_URI: "http://169.254.170.23/v1/credentials" };
+    let calls = 0;
+    let stalledSignal: AbortSignal | undefined;
+    const fake = (async (_u: string | URL | Request, init?: RequestInit) => {
+      calls++;
+      if (calls === 1) {
+        stalledSignal = init?.signal ?? undefined;
+        return new Promise<Response>(() => {});
+      }
+      return new Response(JSON.stringify({ AccessKeyId: "AK", SecretAccessKey: "SK", Expiration: "2030-01-01T00:00:00Z" }));
+    }) as typeof fetch;
+    const credentials = cachedProvider(() => podIdentityCredentials(env, fake, 5));
+    await expect(credentials()).rejects.toMatchObject({ code: "credentials_unavailable", retryable: true });
+    expect(stalledSignal?.aborted).toBe(true);
+    expect((await credentials()).accessKeyId).toBe("AK");
+    expect(calls).toBe(2);
   });
 });
 

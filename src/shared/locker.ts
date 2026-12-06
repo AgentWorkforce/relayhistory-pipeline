@@ -63,22 +63,38 @@ export function trustedCredentialsUri(uri: string): boolean {
   }
 }
 
-/** EKS Pod Identity / container credentials endpoint (the same contract the AWS SDKs use). */
-export async function podIdentityCredentials(env: NodeJS.ProcessEnv = process.env, fetcher: typeof fetch = fetch): Promise<AwsCredentials> {
+/** EKS Pod Identity / container credentials endpoint (the same contract the AWS SDKs use).
+ * An optional deadline lets a caller bound a credential refresh that it caches. */
+export async function podIdentityCredentials(env: NodeJS.ProcessEnv = process.env, fetcher: typeof fetch = fetch, timeoutMs?: number): Promise<AwsCredentials> {
   const uri = env.AWS_CONTAINER_CREDENTIALS_FULL_URI;
   if (!uri) throw new Error("96bulls: AWS_CONTAINER_CREDENTIALS_FULL_URI is not set");
   if (!trustedCredentialsUri(uri)) throw new Error("96bulls: AWS_CONTAINER_CREDENTIALS_FULL_URI is not a trusted credentials endpoint; refusing to send the token");
-  const tokenFile = env.AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE;
-  const token = tokenFile ? (await readFile(tokenFile, "utf8")).trim() : env.AWS_CONTAINER_AUTHORIZATION_TOKEN;
-  const res = await fetcher(uri, { headers: token ? { authorization: token } : {} });
-  if (!res.ok) throw Object.assign(new Error(`96bulls: pod identity credentials: http ${res.status}`), { code: "credentials_unavailable", retryable: true });
-  const c = (await res.json()) as ContainerCredentials;
-  return {
-    accessKeyId: c.AccessKeyId,
-    secretAccessKey: c.SecretAccessKey,
-    ...(c.Token ? { sessionToken: c.Token } : {}),
-    ...(c.Expiration ? { expiresAt: new Date(c.Expiration) } : {}),
-  };
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = timeoutMs === undefined ? undefined : new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(Object.assign(new Error("96bulls: pod identity credentials: timeout"), { code: "credentials_unavailable", retryable: true }));
+      controller.abort();
+    }, timeoutMs);
+  });
+  try {
+    const credentials = (async () => {
+      const tokenFile = env.AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE;
+      const token = tokenFile ? (await readFile(tokenFile, "utf8")).trim() : env.AWS_CONTAINER_AUTHORIZATION_TOKEN;
+      const res = await fetcher(uri, { headers: token ? { authorization: token } : {}, signal: controller.signal });
+      if (!res.ok) throw Object.assign(new Error(`96bulls: pod identity credentials: http ${res.status}`), { code: "credentials_unavailable", retryable: true });
+      const c = (await res.json()) as ContainerCredentials;
+      return {
+        accessKeyId: c.AccessKeyId,
+        secretAccessKey: c.SecretAccessKey,
+        ...(c.Token ? { sessionToken: c.Token } : {}),
+        ...(c.Expiration ? { expiresAt: new Date(c.Expiration) } : {}),
+      };
+    })();
+    return await (timeout ? Promise.race([credentials, timeout]) : credentials);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 export function lockerCredentials(env: NodeJS.ProcessEnv = process.env): AwsCredentials | (() => Promise<AwsCredentials>) {

@@ -17,6 +17,10 @@ import { postgresSearchState } from "../session-pipeline/postgres-search-state.t
 import type { SearchComposition } from "./search-composition.ts";
 import { podIdentityCredentials } from "./locker.ts";
 
+/** Below the read API's 3 s page deadline. A stalled refresh must settle so
+ * the adapter's coalesced in-flight credential promise can be retried. */
+export const OPENSEARCH_CREDENTIAL_TIMEOUT_MS = 2_000;
+
 /** Separate the consumer progress and reader completeness from the v1 index. */
 export function openSearchProjectionId(env: NodeJS.ProcessEnv, backendId: string): string {
   if (env.SEARCH_INDEX_OPENSEARCH_INDEX_VERSION?.trim() !== "2") return backendId;
@@ -33,7 +37,7 @@ export function createOpenSearchSearchComposition(options: {
   const sigv4 = env.SEARCH_INDEX_OPENSEARCH_AUTH?.trim() === "sigv4";
   return {
     registry: createOpenSearchCapableSearchIndexRegistry(),
-    ...(sigv4 ? { extras: { awsCredentials: () => podIdentityCredentials(env) } } : {}),
+    ...(sigv4 ? { extras: { awsCredentials: () => podIdentityCredentials(env, fetch, OPENSEARCH_CREDENTIAL_TIMEOUT_MS) } } : {}),
     state(input) {
       return postgresSearchState({ schema: input.env.SEARCH_INDEX_POSTGRES_SCHEMA, backendId, fromMs, reader: input.tenantRunner });
     },
