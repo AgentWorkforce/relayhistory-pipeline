@@ -720,8 +720,8 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     sql: "SELECT coalesce(obj_description(to_regprocedure('search_index.transcript_search_vector_v1(text,text,text,text[],text[])'), 'pg_proc') = 'Transcript relevance migration 20261204201052', false) AS applied",
   },
   "upstream:20261206194818_coordination_advisor_dirty_workspaces.sql": {
-    evidence: "coordination advisor workspace queue, ordered claims, and settle/backstop functions",
-    sql: "SELECT to_regclass('sessions.coordination_advisor_dirty_workspaces') IS NOT NULL AND to_regclass('sessions.coordination_advisor_dirty_order_idx') IS NOT NULL AND to_regprocedure('sessions.coordination_advisor_dirty_mark_v1(text,text)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisor_dirty_claim_v1(text[],integer)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisor_dirty_finish_v1(text,text,uuid,uuid,boolean)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisor_dirty_backstop_v1(text[],text,text,integer)') IS NOT NULL AS applied",
+    evidence: "coordination advisor workspace queue, claim and expiry indexes, and queue functions",
+    sql: "SELECT to_regclass('sessions.coordination_advisor_dirty_workspaces') IS NOT NULL AND to_regclass('sessions.coordination_advisor_dirty_order_idx') IS NOT NULL AND to_regclass('sessions.coordination_advisor_dirty_workspace_order_idx') IS NOT NULL AND to_regclass('sessions.coordination_advisor_dirty_expiry_idx') IS NOT NULL AND to_regprocedure('sessions.coordination_advisor_dirty_mark_v1(text,text)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisor_dirty_claim_v1(text[],integer)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisor_dirty_finish_v1(text,text,uuid,uuid,boolean)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisor_dirty_backstop_v1(text[],text,text,integer)') IS NOT NULL AS applied",
   },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",

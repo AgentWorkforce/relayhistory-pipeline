@@ -12,6 +12,10 @@ CREATE TABLE sessions.coordination_advisor_dirty_workspaces (
 );
 CREATE INDEX coordination_advisor_dirty_order_idx
   ON sessions.coordination_advisor_dirty_workspaces (queued_at, org_id, workspace_id);
+CREATE INDEX coordination_advisor_dirty_workspace_order_idx
+  ON sessions.coordination_advisor_dirty_workspaces (workspace_id, queued_at, org_id);
+CREATE INDEX coordination_advisor_dirty_expiry_idx
+  ON sessions.coordination_advisor_dirty_workspaces (dirtied_at, org_id, workspace_id);
 ALTER TABLE sessions.coordination_advisor_dirty_workspaces ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE sessions.coordination_advisor_dirty_workspaces
   FROM PUBLIC, anon, authenticated, service_role, search_consumer_runtime, bulls96_read_api;
@@ -31,35 +35,66 @@ AS $mark$
 $mark$;
 
 -- Lease the oldest available work without keeping a transaction open during facts reads or delivery.
--- A scoped worker also retires a capped batch of excluded keys older than the candidate window.
--- Use queue age so repeat marks cannot retain an excluded key indefinitely. Preserve live leases.
+-- Every worker uses the same wake expiry, one day after the last publication. An allowlist
+-- controls claims only. Expiry and claims take disjoint sets of rows and skip live leases.
+-- Literal selection caps keep generic plan estimates small before applying the caller's limit.
 CREATE FUNCTION sessions.coordination_advisor_dirty_claim_v1(p_workspaces text[], p_limit integer)
 RETURNS TABLE (org_id text, workspace_id text, version uuid, lease_id uuid)
 LANGUAGE sql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog, sessions, pg_temp
 AS $claim$
-  WITH expired AS (
+  WITH bounds AS NOT MATERIALIZED (
+    SELECT statement_timestamp() - interval '1 day' AS cutoff, least(greatest(p_limit, 0), 10) AS batch_size
+  ), expired AS (
     SELECT q.org_id, q.workspace_id
     FROM sessions.coordination_advisor_dirty_workspaces AS q
-    WHERE p_workspaces IS NOT NULL
-      AND NOT (q.workspace_id = ANY (p_workspaces))
-      AND q.queued_at < statement_timestamp() - interval '2 hours'
+    WHERE p_limit > 0
+      AND q.dirtied_at < (SELECT cutoff FROM bounds)
       AND q.available_at <= statement_timestamp()
-    ORDER BY q.queued_at, q.org_id, q.workspace_id
-    LIMIT least(greatest(p_limit, 0), 10)
+    ORDER BY q.dirtied_at, q.org_id, q.workspace_id
+    LIMIT 10
     FOR UPDATE SKIP LOCKED
   ), pruned AS (
     DELETE FROM sessions.coordination_advisor_dirty_workspaces AS q
-    USING expired AS e
+    USING (SELECT e.org_id, e.workspace_id FROM expired AS e LIMIT (SELECT batch_size FROM bounds)) AS e
     WHERE (q.org_id, q.workspace_id) = (e.org_id, e.workspace_id)
-  ), picked AS (
-    SELECT q.org_id, q.workspace_id
+  ), global_picks AS (
+    SELECT q.org_id, q.workspace_id, q.queued_at
     FROM sessions.coordination_advisor_dirty_workspaces AS q
-    WHERE q.available_at <= statement_timestamp()
-      AND (p_workspaces IS NULL OR q.workspace_id = ANY (p_workspaces))
+    WHERE p_workspaces IS NULL
+      AND p_limit > 0
+      AND q.available_at <= statement_timestamp()
+      AND q.dirtied_at >= (SELECT cutoff FROM bounds)
     ORDER BY q.queued_at, q.org_id, q.workspace_id
-    LIMIT least(greatest(p_limit, 0), 10)
+    LIMIT 10
     FOR UPDATE SKIP LOCKED
+  ), scoped_picks AS (
+    -- The earliest global batch can only contain the earliest batch from each allowed
+    -- workspace. Seek into each workspace's index range before merging those candidates.
+    SELECT candidate.org_id, candidate.workspace_id, candidate.queued_at
+    FROM (SELECT DISTINCT unnest(p_workspaces) AS workspace_id) AS allowed
+    CROSS JOIN LATERAL (
+      SELECT q.org_id, q.workspace_id, q.queued_at
+      FROM sessions.coordination_advisor_dirty_workspaces AS q
+      WHERE q.workspace_id = allowed.workspace_id
+        AND p_limit > 0
+        AND q.available_at <= statement_timestamp()
+        AND q.dirtied_at >= (SELECT cutoff FROM bounds)
+      ORDER BY q.queued_at, q.org_id
+      LIMIT 10
+      FOR UPDATE SKIP LOCKED
+    ) AS candidate
+    ORDER BY candidate.queued_at, candidate.org_id, candidate.workspace_id
+    LIMIT 10
+  ), picked AS (
+    SELECT p.org_id, p.workspace_id
+    FROM (
+      SELECT g.org_id, g.workspace_id, g.queued_at FROM global_picks AS g
+      UNION ALL
+      SELECT s.org_id, s.workspace_id, s.queued_at FROM scoped_picks AS s
+    ) AS p
+    ORDER BY p.queued_at, p.org_id, p.workspace_id
+    LIMIT (SELECT batch_size FROM bounds)
   ), claimed AS (
     UPDATE sessions.coordination_advisor_dirty_workspaces AS q
     SET lease_id = gen_random_uuid(), available_at = statement_timestamp() + interval '15 minutes'
