@@ -719,6 +719,10 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     evidence: "transcript relevance migration marker on the vector function",
     sql: "SELECT coalesce(obj_description(to_regprocedure('search_index.transcript_search_vector_v1(text,text,text,text[],text[])'), 'pg_proc') = 'Transcript relevance migration 20261204201052', false) AS applied",
   },
+  "upstream:20261206120000_work_groups.sql": {
+    evidence: "table sessions.work_group_snapshots and function sessions.work_groups_page_v1",
+    sql: "SELECT to_regclass('sessions.work_group_snapshots') IS NOT NULL AND to_regprocedure('sessions.work_groups_page_v1(text,text,text,text,text,integer)') IS NOT NULL AS applied",
+  },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",
     sql: "SELECT to_regprocedure('sessions.coordination_advisor_write_facts_v1(text,text,timestamptz,timestamptz,text,integer)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisories_recent_v1(text,text,timestamptz)') IS NOT NULL AS applied",

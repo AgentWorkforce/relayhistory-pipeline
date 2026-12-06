@@ -264,6 +264,11 @@ on:
         type: choice
         options: ["off", "on"]
         default: "off"
+      work_groups:
+        description: GET /v1/session-intel/work-groups (READ_API_WORK_GROUPS_ENABLED=true; needs storage and READ_API_WORK_GROUPS_CURSOR_KEY secret); off = no var, 501 work_groups_disabled. Not preserved from live
+        type: choice
+        options: ["off", "on"]
+        default: "off"
       analysis:
         description: GET/POST /v1/sessions/:id/analysis (READ_API_ANALYSIS_ENABLED=true; POST needs SESSION_READ_ANALYSIS_HYPERDRIVE_ID); off = no var, refused if live has it on; disable = remove it. Not preserved from live; repeat on later dispatches
         type: choice
@@ -326,6 +331,7 @@ jobs:
       SUMMARY_SEARCH: ${{ inputs.summary_search }}
       RELAYFACTS: ${{ inputs.relayfacts }}
       SESSION_SOURCES: ${{ inputs.session_sources }}
+      WORK_GROUPS: ${{ inputs.work_groups }}
       # Session analysis (default off); on adds the exact "true" var on the deploy command only.
       ANALYSIS: ${{ inputs.analysis }}
       # The admission principal's Hyperdrive (optional); set = the ANALYSIS_ADMIT binding is rendered.
@@ -374,6 +380,7 @@ jobs:
           case "$SUMMARY_SEARCH" in off|on) ;; *) fail 'summary_search must be "off" or "on"' ;; esac
           case "$RELAYFACTS" in off|on) ;; *) fail 'relayfacts must be "off" or "on"' ;; esac
           case "$SESSION_SOURCES" in off|on) ;; *) fail 'session_sources must be "off" or "on"' ;; esac
+          case "$WORK_GROUPS" in off|on) ;; *) fail 'work_groups must be "off" or "on"' ;; esac
           case "$ANALYSIS" in off|on|disable) ;; *) fail 'analysis must be "off", "on" or "disable"' ;; esac
           if [ -n "$ANALYSIS_HYPERDRIVE_ID" ]; then
             [[ "$ANALYSIS_HYPERDRIVE_ID" =~ ^[0-9a-f]{32}$ ]] && [ "$ANALYSIS_HYPERDRIVE_ID" != "00000000000000000000000000000000" ] || fail "SESSION_READ_ANALYSIS_HYPERDRIVE_ID must be the admission role's Hyperdrive config id (32 hex)"
@@ -446,6 +453,16 @@ jobs:
           for n in PIPELINE_RAW_S3_ACCESS_KEY_ID PIPELINE_RAW_S3_SECRET_ACCESS_KEY; do
             case " $names " in *" $n "*) ;; *) echo "::error::Worker secret $n is not set; analysis reads would answer 501 analysis_not_configured. Refusing to deploy analysis=on"; exit 1 ;; esac
           done
+      - name: Check the work-groups cursor secret exists before deploying (name only; work_groups=on only)
+        if: env.WORK_GROUPS == 'on'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          names="$(bunx wrangler secret list --config wrangler.deploy.jsonc --format json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).map(x=>x.name).sort().join(" ")))')"
+          case " $names " in
+            *" READ_API_WORK_GROUPS_CURSOR_KEY "*) ;;
+            *) echo "::error::Worker secret READ_API_WORK_GROUPS_CURSOR_KEY is not set; work-groups reads would answer 404. Refusing to deploy work_groups=on"; exit 1 ;;
+          esac
       - name: Deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -458,6 +475,7 @@ jobs:
           summary_search=""; if [ "$SUMMARY_SEARCH" = "on" ]; then summary_search=true; fi
           relayfacts=""; if [ "$RELAYFACTS" = "on" ]; then relayfacts=true; fi
           session_sources=""; if [ "$SESSION_SOURCES" = "on" ]; then session_sources=true; fi
+          work_groups=""; if [ "$WORK_GROUPS" = "on" ]; then work_groups=true; fi
           analysis=""; if [ "$ANALYSIS" = "on" ]; then analysis=true; fi
           bunx wrangler deploy --config wrangler.deploy.jsonc \
             --var "READ_API_ORIGIN:$ORIGIN" \
@@ -472,6 +490,7 @@ jobs:
             ${summary_search:+--var "READ_API_SUMMARY_SEARCH_ENABLED:$summary_search"} \
             ${relayfacts:+--var "READ_API_RELAYFACTS_ENABLED:$relayfacts"} \
             ${session_sources:+--var "READ_API_SESSION_SOURCES_ENABLED:$session_sources"} \
+            ${work_groups:+--var "READ_API_WORK_GROUPS_ENABLED:$work_groups"} \
             ${analysis:+--var "READ_API_ANALYSIS_ENABLED:$analysis"} \
             --message "96BullSessions ${GITHUB_SHA}"
       - name: Check the Worker's secrets exist (names only)

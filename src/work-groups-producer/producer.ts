@@ -1,0 +1,254 @@
+/**
+ * Highest-precision work-group producer: clean explicit spawn trees only. Every membership and edge cites the
+ * readable parent tool-call event resolved by the directory projector. Later task-title, PR and suggestion tiers
+ * must remain separate inputs so they cannot weaken this tier's evidence rules.
+ */
+import { createHash } from "node:crypto";
+import {
+  WORK_GROUPS_CONTRACT,
+  compareWorkGroupIds,
+  workGroupsPageSchema,
+  type WorkGroup,
+  type WorkGroupEvidence,
+  type WorkGroupsPage,
+} from "../shared/work-groups/index.ts";
+import { errorFields, log } from "../shared/log.ts";
+import { sessionIntelControls } from "../shared/session-intel-controls.ts";
+import type { SqlQuery } from "../session-read-api/liveness.ts";
+
+export const WORK_GROUPS_MAX_WORKSPACES = 1_000;
+export const WORK_GROUPS_MAX_SPAWN_ROWS = 10_000;
+
+export interface ProducerWorkspace { orgId: string; workspaceId: string }
+
+export interface SpawnRow extends ProducerWorkspace {
+  source: string;
+  relationshipUid: string;
+  parentSessionId: string;
+  childSessionId: string;
+  relationshipKind: string;
+  evidenceKind: string;
+  evidenceEventId: string;
+  evidenceObservedAt: string;
+  parentDisplayName: string | null;
+  parentState: string | null;
+  childDisplayName: string | null;
+  childState: string | null;
+}
+
+export interface WorkGroupsProducerStore {
+  controls: { read(orgId: string, workspaceId: string): Promise<ReadonlyMap<string, boolean>> };
+  workspaces(allowed: ReadonlySet<string> | "*", limit: number): Promise<ProducerWorkspace[]>;
+  spawnRows(orgId: string, workspaceId: string, limit: number): Promise<SpawnRow[]>;
+  publish(orgId: string, workspaceId: string, page: WorkGroupsPage): Promise<void>;
+}
+
+export const WORKSPACES_SQL = "SELECT * FROM sessions.work_groups_workspaces_v1($1,$2)";
+
+export const SPAWN_ROWS_SQL = "SELECT * FROM sessions.work_groups_spawn_rows_v1($1,$2,$3)";
+
+export const PUBLISH_SQL = "SELECT sessions.work_groups_publish_v1($1,$2,$3::jsonb) AS snapshot_id";
+
+const text = (value: unknown, max = 2_048): string => {
+  if (typeof value !== "string" || value.length === 0 || value.length > max || /[\u0000-\u001f\u007f]/u.test(value))
+    throw new Error("work_groups_candidate_invalid");
+  return value;
+};
+const nullableText = (value: unknown, max = 200): string | null => value === null || value === undefined ? null : text(value, max);
+const iso = (value: unknown): string => {
+  const parsed = value instanceof Date ? value : new Date(String(value));
+  if (!Number.isFinite(parsed.getTime())) throw new Error("work_groups_candidate_invalid");
+  return parsed.toISOString();
+};
+
+export function sqlWorkGroupsProducerStore(db: SqlQuery): WorkGroupsProducerStore {
+  const controls = sessionIntelControls(db);
+  return {
+    controls: { read: async (orgId, workspaceId) =>
+      (await controls.read(orgId, workspaceId)) as ReadonlyMap<string, boolean> },
+    async workspaces(allowed, limit) {
+      const rows = (await db.query<Record<string, unknown>>(WORKSPACES_SQL, [allowed === "*" ? null : [...allowed], limit])).rows;
+      return rows.map((row) => ({ orgId: text(row.org_id, 255), workspaceId: text(row.workspace_id, 255) }));
+    },
+    async spawnRows(orgId, workspaceId, limit) {
+      const rows = (await db.query<Record<string, unknown>>(SPAWN_ROWS_SQL, [orgId, workspaceId, limit])).rows;
+      return rows.map((row): SpawnRow => {
+        const candidateOrgId = text(row.org_id, 255);
+        const candidateWorkspaceId = text(row.workspace_id, 255);
+        if (candidateOrgId !== orgId || candidateWorkspaceId !== workspaceId)
+          throw new Error("work_groups_cross_tenant_candidate");
+        return {
+          orgId: candidateOrgId, workspaceId: candidateWorkspaceId, source: text(row.source, 255),
+          relationshipUid: text(row.relationship_uid, 255), parentSessionId: text(row.parent_session_id, 255),
+          childSessionId: text(row.child_session_id, 255), relationshipKind: text(row.relationship_kind, 64),
+          evidenceKind: text(row.evidence_kind, 64), evidenceEventId: text(row.evidence_event_id),
+          evidenceObservedAt: iso(row.evidence_observed_at), parentDisplayName: nullableText(row.parent_display_name),
+          parentState: nullableText(row.parent_state, 64), childDisplayName: nullableText(row.child_display_name),
+          childState: nullableText(row.child_state, 64),
+        };
+      });
+    },
+    async publish(orgId, workspaceId, page) {
+      const { rows } = await db.query<{ snapshot_id: string }>(PUBLISH_SQL, [orgId, workspaceId, JSON.stringify(page)]);
+      if (rows.length !== 1 || rows[0]?.snapshot_id !== page.snapshotId) throw new Error("work_groups_publish_refused");
+    },
+  };
+}
+
+const ref = (source: string, sessionId: string) => `${source}\u0000${sessionId}`;
+const compareText = (a: string, b: string) => Buffer.compare(Buffer.from(a), Buffer.from(b));
+const evidenceKey = (e: WorkGroupEvidence) => `${e.session.source}\u0000${e.session.sessionId}\u0000${e.eventId}\u0000${e.observedAt}\u0000${e.kind}`;
+const evidenceOf = (row: SpawnRow): WorkGroupEvidence => ({
+  session: { source: row.source, sessionId: row.parentSessionId },
+  eventId: row.evidenceEventId,
+  observedAt: row.evidenceObservedAt,
+  kind: "spawn",
+});
+const lifecycle = (state: string | null): "unknown" | "running" | "ended" => {
+  if (state && ["active", "running"].includes(state.toLowerCase())) return "running";
+  if (state && ["done", "completed", "ended", "abandoned", "cancelled", "failed"].includes(state.toLowerCase())) return "ended";
+  return "unknown";
+};
+const groupId = (source: string, rootEventId: string) =>
+  `wg_explicit_spawn_${createHash("sha256").update(JSON.stringify([source, rootEventId])).digest("hex").slice(0, 32)}`;
+
+type Node = { source: string; sessionId: string; displayName: string | null; state: string | null };
+
+/** Build only rooted arborescences: one root, one incoming edge per other member, and n-1 edges. */
+export function explicitSpawnGroups(rows: readonly SpawnRow[]): WorkGroup[] {
+  const nodes = new Map<string, Node>();
+  const edges = new Map<string, SpawnRow>();
+  const neighbors = new Map<string, Set<string>>();
+  const incoming = new Map<string, SpawnRow[]>();
+  for (const row of rows) {
+    if (row.orgId !== rows[0]?.orgId || row.workspaceId !== rows[0]?.workspaceId)
+      throw new Error("work_groups_cross_tenant_candidate");
+    if (!["spawn", "subagent"].includes(row.relationshipKind) || row.evidenceKind !== "tool_use" ||
+        row.parentSessionId === row.childSessionId) continue;
+    const parent = ref(row.source, row.parentSessionId);
+    const child = ref(row.source, row.childSessionId);
+    nodes.set(parent, { source: row.source, sessionId: row.parentSessionId, displayName: row.parentDisplayName, state: row.parentState });
+    nodes.set(child, { source: row.source, sessionId: row.childSessionId, displayName: row.childDisplayName, state: row.childState });
+    edges.set(`${parent}\u0000${child}\u0000${row.relationshipUid}`, row);
+    (neighbors.get(parent) ?? neighbors.set(parent, new Set()).get(parent)!).add(child);
+    (neighbors.get(child) ?? neighbors.set(child, new Set()).get(child)!).add(parent);
+    (incoming.get(child) ?? incoming.set(child, []).get(child)!).push(row);
+  }
+  const seen = new Set<string>();
+  const groups: WorkGroup[] = [];
+  for (const start of [...nodes.keys()].sort(compareText)) {
+    if (seen.has(start)) continue;
+    const component = new Set<string>();
+    const queue = [start];
+    while (queue.length) {
+      const current = queue.pop()!;
+      if (component.has(current)) continue;
+      component.add(current); seen.add(current);
+      for (const next of neighbors.get(current) ?? []) queue.push(next);
+    }
+    const componentEdges = [...edges.values()].filter((edge) =>
+      component.has(ref(edge.source, edge.parentSessionId)) && component.has(ref(edge.source, edge.childSessionId)));
+    const roots = [...component].filter((key) => !(incoming.get(key)?.length));
+    if (roots.length !== 1 || componentEdges.length !== component.size - 1 ||
+        [...component].some((key) => key !== roots[0] && incoming.get(key)?.length !== 1)) continue;
+    const rootKey = roots[0]!;
+    const root = nodes.get(rootKey)!;
+    const rootAnchor = componentEdges
+      .filter((edge) => ref(edge.source, edge.parentSessionId) === rootKey)
+      .sort((a, b) => compareText(
+        `${a.evidenceObservedAt}\u0000${a.evidenceEventId}\u0000${a.relationshipUid}`,
+        `${b.evidenceObservedAt}\u0000${b.evidenceEventId}\u0000${b.relationshipUid}`,
+      ))[0];
+    if (!rootAnchor) continue;
+    const evidence = [...new Map(componentEdges.map((edge) => {
+      const value = evidenceOf(edge); return [evidenceKey(value), value];
+    })).values()].sort((a, b) => compareText(evidenceKey(a), evidenceKey(b)));
+    const members = [...component].sort(compareText).map((key) => {
+      const node = nodes.get(key)!;
+      const membership = key === rootKey
+        ? evidence.filter((item) => item.session.source === root.source && item.session.sessionId === root.sessionId).slice(0, 1)
+        : (incoming.get(key) ?? []).map(evidenceOf).slice(0, 1);
+      // A singleton cannot occur because components are formed by edges; a root always has an outgoing spawn.
+      return {
+        session: { source: node.source, sessionId: node.sessionId },
+        displayName: node.displayName,
+        registrationRef: null,
+        membershipEvidence: membership,
+        role: key === rootKey ? "owner" as const : "contributor" as const,
+        presence: null,
+        lifecycle: lifecycle(node.state),
+        outcome: "unknown" as const,
+        humanDecision: "unknown" as const,
+      };
+    });
+    groups.push({
+      id: groupId(root.source, rootAnchor.evidenceEventId), kind: "explicit", evidence, summary: null,
+      outcome: { state: "unknown", reason: null, evidence: [] }, decisions: [],
+      ownerSessions: [{ source: root.source, sessionId: root.sessionId }], state: "unknown",
+      memberCount: members.length, members,
+      edges: componentEdges.sort((a, b) => compareText(`${a.source}\u0000${a.parentSessionId}\u0000${a.childSessionId}\u0000${a.relationshipUid}`,
+        `${b.source}\u0000${b.parentSessionId}\u0000${b.childSessionId}\u0000${b.relationshipUid}`)).map((edge) => ({
+          kind: "spawn" as const,
+          from: { source: edge.source, sessionId: edge.parentSessionId },
+          to: { source: edge.source, sessionId: edge.childSessionId },
+          evidence: [evidenceOf(edge)],
+        })),
+      pullRequests: [],
+    });
+  }
+  return groups.sort(compareWorkGroupIds);
+}
+
+export function spawnSnapshot(workspaceId: string, rows: readonly SpawnRow[], now: Date, snapshotId = `wgs_${crypto.randomUUID()}`): WorkGroupsPage {
+  const sources = [...new Set(rows.map((row) => row.source))].sort(compareText);
+  return workGroupsPageSchema.parse({
+    contract: WORK_GROUPS_CONTRACT,
+    workspace: workspaceId,
+    snapshotId,
+    asOf: now.toISOString(),
+    sourceCoverage: sources.map((source) => ({ source, status: "complete", through: now.toISOString() })),
+    groups: explicitSpawnGroups(rows),
+    nextCursor: null,
+  });
+}
+
+export interface ProducerStats { workspaces: number; controlledOff: number; published: number; groups: number; truncated: number; failed: number }
+
+export async function produceWorkGroupsOnce(store: WorkGroupsProducerStore, allowed: ReadonlySet<string> | "*", now: Date): Promise<ProducerStats> {
+  const stats: ProducerStats = { workspaces: 0, controlledOff: 0, published: 0, groups: 0, truncated: 0, failed: 0 };
+  const workspaces = await store.workspaces(allowed, WORK_GROUPS_MAX_WORKSPACES + 1);
+  if (workspaces.length > WORK_GROUPS_MAX_WORKSPACES) {
+    stats.truncated++;
+    log.warn("work groups producer workspace census truncated; no snapshots published", { count: workspaces.length });
+    return stats;
+  }
+  stats.workspaces = workspaces.length;
+  for (const workspace of workspaces) {
+    try {
+      const controls = await store.controls.read(workspace.orgId, workspace.workspaceId);
+      if (controls.get("work_groups") !== true) { stats.controlledOff++; continue; }
+      const rows = await store.spawnRows(workspace.orgId, workspace.workspaceId, WORK_GROUPS_MAX_SPAWN_ROWS + 1);
+      if (rows.length > WORK_GROUPS_MAX_SPAWN_ROWS) { stats.truncated++; continue; }
+      const page = spawnSnapshot(workspace.workspaceId, rows, now);
+      await store.publish(workspace.orgId, workspace.workspaceId, page);
+      stats.published++; stats.groups += page.groups.length;
+    } catch (error) {
+      stats.failed++;
+      log.warn("work groups producer workspace failed", { org_id: workspace.orgId, workspace_id: workspace.workspaceId, ...errorFields(error) });
+    }
+  }
+  return stats;
+}
+
+/** A runWorker side tick, with interval state local to one worker process. */
+export function workGroupsProducerTick(make: (db: SqlQuery) => WorkGroupsProducerStore, opts: { intervalMs: number; workspaces: ReadonlySet<string> | "*" }) {
+  let last = Number.NEGATIVE_INFINITY;
+  let store: WorkGroupsProducerStore | undefined;
+  return async (db: SqlQuery, now: Date) => {
+    if (now.getTime() - last < opts.intervalMs) return;
+    last = now.getTime();
+    store ??= make(db);
+    const stats = await produceWorkGroupsOnce(store, opts.workspaces, now);
+    log.info(`work groups producer: ${Object.entries(stats).map(([key, value]) => `${key}=${value}`).join(" ")}`, { count: stats.published });
+  };
+}

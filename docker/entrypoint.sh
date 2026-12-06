@@ -11,6 +11,7 @@ case "${SERVICE:-}" in
   referee)          exec bun run /app/src/referee/main.ts ;;
   bob-costas)       exec bun run /app/src/bob-costas/main.ts ;;
   coordination-advisor) exec bun run /app/src/coordination-advisor/main.ts ;;
+  work-groups-producer) exec bun run /app/src/work-groups-producer/main.ts ;;
   session-brief)    exec bun run /app/src/session-brief/main.ts ;;
   acquisition)      exec bun run /app/src/acquisition/main.ts ;;
   session-read-api) exec bun run /app/src/session-read-api/server.ts ;;
