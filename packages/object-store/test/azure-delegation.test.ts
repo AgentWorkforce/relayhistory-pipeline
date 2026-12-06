@@ -110,3 +110,25 @@ test("getUserDelegationKey sends the KeyInfo window and parses every field", asy
     start: new Date("2026-12-05T10:00:00.500Z"), expiry: new Date("2026-12-05T11:00:00Z"), version: "2021-12-02", fetch: az.fetcher });
   expect([k.signedStart, k.signedExpiry, k.signedService, k.value]).toEqual(["2026-12-05T10:00:00Z", "2026-12-05T11:00:00Z", "b", KEY.value]);
 });
+
+test("presignGet refuses a TTL beyond the 7-day user delegation key maximum, or a non-positive one, before any request", async () => {
+  const az = fakeAzure();
+  const store = createAzureBlobStore({ account: "acct", container: "sessions", auth: { kind: "bearer", token: async () => ({ accessToken: "synthetic-access-token" }) }, fetch: az.fetcher });
+  // The base store refuses out-of-range values; the Azure transport adds the delegation-key margin (7 days exactly is
+  // refused: the key must outlive the SAS).
+  for (const ttl of [0, -1, Number.NaN, 7 * 24 * 3600]) await expect(store.presignGet("k" as never, ttl)).rejects.toThrow();
+  await expect(store.presignGet("k" as never, 7 * 24 * 3600)).rejects.toMatchObject({ code: "unsupported" });
+  expect(az.calls).toHaveLength(0);
+});
+
+test("cachedProvider: a failed refresh inside the pre-expiry window returns the still-valid token; an expired one rethrows", async () => {
+  const { cachedProvider } = await import("../src/core.ts");
+  let n = 0, fail = false, expiry = Date.now() + 60_000; // inside the 5-minute refresh window
+  const get = cachedProvider(async () => { n++; if (fail) throw new Error("identity endpoint down"); return { accessToken: `t${n}`, expiresAt: new Date(expiry) }; });
+  expect((await get()).accessToken).toBe("t1");
+  fail = true;
+  expect((await get()).accessToken).toBe("t1");
+  expiry = Date.now() - 1;
+  const expired = cachedProvider(async () => { throw new Error("down"); });
+  await expect(expired()).rejects.toThrow("down");
+});

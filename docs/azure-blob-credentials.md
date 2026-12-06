@@ -17,9 +17,9 @@ Each target has its own `<PREFIX>_AUTH` setting:
 
 | Value | Meaning |
 |---|---|
-| `default` (unset) | The first available, in order: workload identity (all of `AZURE_FEDERATED_TOKEN_FILE`, `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`), an explicit managed identity endpoint (`IDENTITY_ENDPOINT`), the account key, the SAS socket (Locker only), then IMDS managed identity |
+| `default` (unset) | An explicitly configured credential first: the account key, then the SAS socket (Locker only). With neither: workload identity (all of `AZURE_FEDERATED_TOKEN_FILE`, `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`), else managed identity (`IDENTITY_ENDPOINT` + `IDENTITY_HEADER`, else IMDS). A configured key always wins over identity variables a webhook or host injects for other purposes; pin `workload-identity` or `managed-identity` to use Entra while a key is still present |
 | `workload-identity` | AKS workload identity only. A key alongside is refused |
-| `managed-identity` | A managed identity only (App Service / Arc `IDENTITY_ENDPOINT` + `IDENTITY_HEADER`, else IMDS; `AZURE_CLIENT_ID` selects a user-assigned identity). A key alongside is refused |
+| `managed-identity` | A managed identity only (App Service / Container Apps `IDENTITY_ENDPOINT` + `IDENTITY_HEADER`, else IMDS; `AZURE_CLIENT_ID` selects a user-assigned identity). `IDENTITY_ENDPOINT` without `IDENTITY_HEADER` (Azure Arc's challenge flow) is refused. A key alongside is refused |
 | `shared-key` | The account key only (it must be configured) |
 | `sas-socket` | Locker only: a SAS leased from the local socket. The publisher refuses GC under it |
 
@@ -62,6 +62,8 @@ Workload identity on AKS: annotate the ServiceAccount with `azure.workload.ident
 pod `azure.workload.identity/use: "true"`, and add a federated credential for the ServiceAccount's subject on that
 identity. The webhook projects the token file and sets the three variables above. The token file is re-read on every
 refresh.
+
+Token requests to Microsoft Entra or the identity endpoint time out after 10 seconds (IMDS after 5), as a retryable startup failure that names the endpoint. A refresh that fails while the current token is still valid keeps using it.
 
 ## Endpoints and sovereign clouds
 

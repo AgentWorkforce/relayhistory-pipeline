@@ -2,15 +2,17 @@
  * DefaultAzureCredential for Azure Blob, without the Azure SDK: one credential chain every Azure caller resolves
  * the same way, so a deployment works whether or not the storage account allows Shared Key.
  *
- *   1. Workload identity (AKS): AZURE_FEDERATED_TOKEN_FILE + AZURE_CLIENT_ID + AZURE_TENANT_ID (set by the workload
+ * Default order (explicit before ambient, so an existing Shared Key deployment never switches identity because a
+ * webhook or host injected unrelated identity variables):
+ *   1. Account key (Shared Key), when one is configured.
+ *   2. Pod-local SAS socket (sas-socket), when configured.
+ *   3. Workload identity (AKS): AZURE_FEDERATED_TOKEN_FILE + AZURE_CLIENT_ID + AZURE_TENANT_ID (set by the workload
  *      identity webhook). The projected service-account token is re-read on every refresh (it rotates) and exchanged
  *      at {AZURE_AUTHORITY_HOST}/{tenant}/oauth2/v2.0/token (client_credentials + jwt-bearer client assertion).
- *   2. Managed identity: IDENTITY_ENDPOINT + IDENTITY_HEADER (App Service / Container Apps / Arc), else the Azure
- *      Instance Metadata Service (IMDS). Chosen when explicitly selected or when IDENTITY_ENDPOINT is set; and, only if
- *      no account key or SAS socket is configured, as the last resort (an absent identity then fails the startup
- *      self-check with a plain-English error, never silently).
- *   3. Account key (Shared Key), when one is configured.
- *   4. Pod-local SAS socket (sas-socket), when configured.
+ *   4. Managed identity: IDENTITY_ENDPOINT + IDENTITY_HEADER (App Service / Container Apps), else the Azure Instance
+ *      Metadata Service (IMDS). The last resort: an absent identity fails the startup self-check with a plain-English
+ *      error, never silently. Azure Arc's challenge flow (IDENTITY_ENDPOINT without IDENTITY_HEADER) is refused.
+ * Token requests time out (10 s; IMDS 5 s) as retryable errors that name the endpoint.
  *
  * LOCKER_AZURE_AUTH (or the caller's equivalent) pins one mode: default | workload-identity | managed-identity |
  * shared-key | sas-socket. Unset = default (the chain above).
@@ -112,15 +114,18 @@ export function workloadIdentityToken(inputs: AzureCredentialInputs): () => Prom
       throw new AzureCredentialError("azure_workload_identity_token_unreadable",
         "Could not read the workload identity token file. Is the pod's service account federated and the token volume mounted?");
     }
-    const res = await doFetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        client_id: clientId, scope, grant_type: "client_credentials",
-        client_assertion_type: "urn:ietf:params:oauth:client-assertion-type:jwt-bearer", client_assertion: assertion,
-      }).toString(),
-      redirect: "manual",
-    });
+    let res: Response;
+    try {
+      res = await doFetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          client_id: clientId, scope, grant_type: "client_credentials",
+          client_assertion_type: "urn:ietf:params:oauth:client-assertion-type:jwt-bearer", client_assertion: assertion,
+        }).toString(),
+        redirect: "manual", signal: AbortSignal.timeout(TOKEN_TIMEOUT_MS),
+      });
+    } catch { throw timedOut("Microsoft Entra token endpoint"); }
     if (!res.ok) {
       let code = `http_${res.status}`;
       try { const b = (await res.json()) as { error?: string; error_codes?: number[] }; code = b.error_codes?.length ? `AADSTS${b.error_codes[0]}` : b.error ?? code; } catch { /* body not JSON */ }
@@ -131,11 +136,15 @@ export function workloadIdentityToken(inputs: AzureCredentialInputs): () => Prom
   };
 }
 
-/** Managed identity: App Service / Arc identity endpoint, else IMDS. */
+/** Managed identity: the App Service / Container Apps identity endpoint (IDENTITY_ENDPOINT + IDENTITY_HEADER), else IMDS.
+ * Azure Arc's challenge flow is not supported: IDENTITY_ENDPOINT without IDENTITY_HEADER is refused, never sent to IMDS. */
 export function managedIdentityToken(inputs: AzureCredentialInputs): () => Promise<{ accessToken: string; expiresAt: Date }> {
   const env = inputs.env, doFetch = inputs.fetch ?? fetch, now = inputs.now ?? Date.now;
   const resource = scopeOf(env).replace(/\/?\.default$/, "/");
   const clientId = env.AZURE_CLIENT_ID?.trim();
+  if (env.IDENTITY_ENDPOINT && !env.IDENTITY_HEADER)
+    throw new AzureCredentialError("azure_managed_identity_unsupported",
+      "IDENTITY_ENDPOINT is set without IDENTITY_HEADER (the Azure Arc challenge flow), which is not supported. Use workload identity, an App Service / Container Apps managed identity, IMDS, or an account key.");
   return async () => {
     let res: Response;
     try {
@@ -144,7 +153,8 @@ export function managedIdentityToken(inputs: AzureCredentialInputs): () => Promi
         u.searchParams.set("api-version", "2019-08-01");
         u.searchParams.set("resource", resource);
         if (clientId) u.searchParams.set("client_id", clientId);
-        res = await doFetch(u, { headers: { "x-identity-header": env.IDENTITY_HEADER }, redirect: "manual" });
+        try { res = await doFetch(u, { headers: { "x-identity-header": env.IDENTITY_HEADER }, redirect: "manual", signal: AbortSignal.timeout(TOKEN_TIMEOUT_MS) }); }
+        catch { throw timedOut("managed identity endpoint (IDENTITY_ENDPOINT)"); }
       } else {
         const u = new URL(IMDS);
         u.searchParams.set("api-version", "2018-02-01");
@@ -152,7 +162,8 @@ export function managedIdentityToken(inputs: AzureCredentialInputs): () => Promi
         if (clientId) u.searchParams.set("client_id", clientId);
         res = await doFetch(u, { headers: { metadata: "true" }, redirect: "manual", signal: AbortSignal.timeout(5_000) });
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof AzureCredentialError) throw error;
       throw Object.assign(new AzureCredentialError("azure_managed_identity_unavailable",
         "No Azure credential worked: no workload identity is configured, no account key or SAS socket is set, and no managed identity endpoint answered. On AKS enable workload identity (pod label azure.workload.identity/use=true, service account annotation azure.workload.identity/client-id), or assign a managed identity, or configure an account key."), { retryable: true });
     }
@@ -164,18 +175,24 @@ export function managedIdentityToken(inputs: AzureCredentialInputs): () => Promi
 }
 
 /**
- * Which credential the chain selects, without building it (no I/O): the pinned mode, else workload identity, else an
- * explicit managed identity endpoint, else an account key, else a SAS socket, else (last resort) managed identity via
- * IMDS. If none exists, the first token request (and the startup self-check) fails with a plain-English error.
+ * Which credential the chain selects, without building it (no I/O): the pinned mode; else an EXPLICITLY configured
+ * credential (an account key, then a SAS socket) wins over ambient identity signals, so an existing Shared Key
+ * deployment never switches identity because a webhook or host injected unrelated identity variables; else workload
+ * identity, else an explicit managed identity endpoint, else (last resort) managed identity via IMDS. If none exists,
+ * the first token request (and the startup self-check) fails with a plain-English error.
  */
 export function pickAzureCredentialSource(a: { mode: AzureAuthMode; env: NodeJS.ProcessEnv; hasAccountKey: boolean; hasSas: boolean }): AzureCredentialSource {
   if (a.mode !== "default") return a.mode;
-  if (hasWorkloadIdentity(a.env)) return "workload-identity";
-  if (a.env.IDENTITY_ENDPOINT) return "managed-identity";
   if (a.hasAccountKey) return "shared-key";
   if (a.hasSas) return "sas-socket";
+  if (hasWorkloadIdentity(a.env)) return "workload-identity";
   return "managed-identity";
 }
+
+/** Token endpoints get a bounded wait: a blackholed egress must not hang startup with no sentence. */
+const TOKEN_TIMEOUT_MS = 10_000;
+const timedOut = (what: string) => Object.assign(new AzureCredentialError("azure_token_endpoint_unreachable",
+  `Could not reach the ${what} within ${TOKEN_TIMEOUT_MS / 1000} seconds. Check egress to it (private clusters: allow the Entra authority host or the identity endpoint).`), { retryable: true });
 
 /**
  * Resolve the credential once at startup. Bearer tokens are cached until five minutes before expiry

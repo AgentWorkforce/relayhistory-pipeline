@@ -637,7 +637,7 @@ export const productionRuntime: RuntimeBuilder = async (settings, env) => {
     // backend honours them, or refuse to start. Never run for sync (the default).
     await admissionStartupGate(settings, main, ledgerStore);
     // LOCKER_PROVIDER=azure: write / read / list / delete with this pod's credential, or refuse in plain English.
-    await assertLockerAzureReady("session-ingest", "read-write", env, main);
+    await assertLockerAzureReady("session-ingest", "read-write", env, main, settings.keyRoot);
     const verify = relaycontrolIngestIdentity(settings, selfhostIntrospector(settings, env));
     const analytics = createAnalyticsSink(settings.analytics ?? ANALYTICS_OFF, "session-ingest", "service", {
       report: (counters) => log.warn("analytics export degraded", analyticsCounterFields(analytics.destination, counters)),

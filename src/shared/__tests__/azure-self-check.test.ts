@@ -139,6 +139,29 @@ describe("services that delete exact versions (runner, erase, publication GC)", 
   });
 });
 
+describe("review fixes: empty key root, retryable vs refusal", () => {
+  test("an empty key root falls back to the default root (a key may not start with \".\"): the check passes", async () => {
+    const f = fakeBlob(), keys: string[] = [];
+    const st = f.store as any;
+    const spy = { put: async (k: string, b: Uint8Array) => { keys.push(k); return st.put(k, b); }, get: (k: string) => st.get(k), list: (p: string) => st.list(p), delete: (k: string) => st.delete(k) } as never;
+    await azureStorageSelfCheck(args(spy, { keyRoot: "" }));
+    expect(keys).toEqual(["96bulls/.self-check/consumer/probe-id.txt"]);
+    expect(f.objects.size).toBe(0);
+  });
+  test("a 5xx is azure_unavailable (retryable, never a refusal); an unclassified 4xx is a refusal; a retryable credential error is not", async () => {
+    const e5 = await failure(azureStorageSelfCheck(args(fakeBlob({ op: "PUT", status: 503 }).store)));
+    expect([e5.code, (e5 as { retryable?: boolean }).retryable, selfCheckRefusalKind(e5)]).toEqual(["azure_unavailable", true, undefined]);
+    const e4 = await failure(azureStorageSelfCheck(args(fakeBlob({ op: "PUT", status: 400, code: "InvalidHeaderValue" }).store)));
+    expect([e4.code, selfCheckRefusalKind(e4)]).toEqual(["azure_self_check_failed", "auth_refused"]);
+    const cred = Object.assign(new Error("No Azure credential worked"), { name: "AzureCredentialError", code: "azure_managed_identity_unavailable", retryable: true });
+    const ec = await failure(azureStorageSelfCheck(args(Object.assign(Object.create(fakeBlob().store), { put: async () => { throw cred; } }) as never)));
+    expect([ec.step, selfCheckRefusalKind(ec)]).toEqual(["credential", undefined]);
+    const fixed = Object.assign(new Error("Shared Key mode was selected but no account key is configured."), { name: "AzureCredentialError", code: "azure_account_key_missing" });
+    const ef = await failure(azureStorageSelfCheck(args(Object.assign(Object.create(fakeBlob().store), { put: async () => { throw fixed; } }) as never)));
+    expect(selfCheckRefusalKind(ef)).toBe("auth_refused");
+  });
+});
+
 describe("assertLockerAzureReady (the Locker services: workers, ingest, read API)", () => {
   test("a non-azure Locker is a no-op; on azure it checks the Locker container at PIPELINE_KEY_PREFIX", async () => {
     const f = fakeBlob();

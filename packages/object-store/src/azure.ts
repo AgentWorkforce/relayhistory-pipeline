@@ -35,6 +35,8 @@ import { xmlElements, xmlText } from "./xml.js";
 import { getUserDelegationKey, signUserDelegationSas, type UserDelegationKey } from "./azure-delegation.js";
 
 export const AZURE_API_VERSION = "2021-12-02";
+/** Longest presign: 7 days (the user delegation key maximum) minus the 10-minute key margin and a 5-minute skew. */
+export const PRESIGN_MAX_SECONDS = 7 * 24 * 3600 - 15 * 60;
 
 export type AzureAuth =
   /** Storage account key (customer config, Azurite). Enables presign. */
@@ -248,6 +250,9 @@ class AzureTransport implements Transport {
    */
   async presignGet(key: ObjectKey, ttlSeconds: number): Promise<URL> {
     const auth = this.#config.auth;
+    // A user delegation key lives at most 7 days and must outlive the SAS (we add 10 minutes): refuse early, plainly.
+    if (!Number.isFinite(ttlSeconds) || ttlSeconds <= 0 || ttlSeconds > PRESIGN_MAX_SECONDS)
+      throw new ObjectStoreError("unsupported", BACKEND, `presignGet ttlSeconds must be between 1 and ${PRESIGN_MAX_SECONDS} (a user delegation key lives at most 7 days)`);
     if (this.#bearer) {
       const now = Date.now();
       const expiry = new Date(now + ttlSeconds * 1000);

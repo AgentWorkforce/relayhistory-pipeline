@@ -278,7 +278,7 @@ export function lockerStore(): RawStore {
  * the pod never becomes ready). Any other provider: no-op. AZURE_STORAGE_SELF_CHECK=off skips it.
  */
 export async function assertLockerAzureReady(service: string, access: "read-write" | "read-only",
-  env: NodeJS.ProcessEnv = process.env, store?: ObjectStore): Promise<void> {
+  env: NodeJS.ProcessEnv = process.env, store?: ObjectStore, keyRoot?: string): Promise<void> {
   if (lockerProvider(env) !== "azure") return;
   const endpoint = env.LOCKER_ENDPOINT?.trim();
   const account = env.LOCKER_AZURE_ACCOUNT?.trim() ?? "", container = env.LOCKER_BUCKET ?? "";
@@ -287,7 +287,7 @@ export async function assertLockerAzureReady(service: string, access: "read-writ
     store: store ?? lockerStore().store,
     account, container, ...(endpoint ? { endpoint } : {}),
     source: credential.source,
-    keyRoot: env.PIPELINE_KEY_PREFIX ?? "",
+    keyRoot: keyRoot ?? env.PIPELINE_KEY_PREFIX ?? "",
     service, access, env,
     // The Locker container is versioned (the erase jobs require it): erase the probe's previous version, best effort.
     purge: async (key, prefix) => {

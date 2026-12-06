@@ -58,6 +58,8 @@ export interface AzureSelfCheckArgs {
   purge?: (key: string, prefix: string) => Promise<void>;
 }
 
+/** The key root used when none is configured: the repository default (INGEST_KEY_ROOT defaults to it too). */
+export const DEFAULT_KEY_ROOT = "96bulls";
 const ROLE = "Storage Blob Data Contributor";
 const ROLE_READ = "Storage Blob Data Reader";
 /** Services that delete exact blob versions (analysis runner, erase, publication GC): Contributor is not enough. */
@@ -90,7 +92,9 @@ export function explainSelfCheckFailure(a: AzureSelfCheckArgs, step: SelfCheckSt
   const where = `container "${a.container}" on storage account "${a.account}"`;
   const e = error as { code?: string; status?: number; message?: string; name?: string };
   // Credential errors from the chain are already plain English.
-  if (e?.name === "AzureCredentialError") return new AzureSelfCheckError(e.code ?? "azure_credential", "credential", String(e.message));
+  if (e?.name === "AzureCredentialError")
+    return Object.assign(new AzureSelfCheckError(e.code ?? "azure_credential", "credential", String(e.message)),
+      { retryable: (error as { retryable?: boolean }).retryable === true });
   const az = azureErrorCode(error);
   const status = e?.status ?? (error instanceof ObjectStoreError ? (error as ObjectStoreError & { status?: number }).status : undefined);
   if (az === "KeyBasedAuthenticationNotPermitted")
@@ -116,6 +120,9 @@ export function explainSelfCheckFailure(a: AzureSelfCheckArgs, step: SelfCheckSt
     return new AzureSelfCheckError("azure_unreachable", step,
       `Azure Blob self-check failed (${step}): could not reach the blob endpoint ${a.endpoint ?? `https://${a.account}.blob.core.windows.net`}. ` +
       `Check DNS and network access (for a private endpoint, the private DNS zone privatelink.blob.core.windows.net and the VNet link).`);
+  if (status !== undefined && status >= 500)
+    return Object.assign(new AzureSelfCheckError("azure_unavailable", step,
+      `Azure Blob self-check failed (${step}): the storage service answered HTTP ${status} for ${where}. This is usually temporary; the service will retry.`), { retryable: true });
   if (status === 403)
     return new AzureSelfCheckError("azure_forbidden", step,
       `Azure Blob self-check failed (${step}): access to ${where} was denied${az ? ` (${az})` : ""}. Check the identity's role ("${roleFor(a)}") and the storage firewall.`);
@@ -130,10 +137,11 @@ export function explainSelfCheckFailure(a: AzureSelfCheckArgs, step: SelfCheckSt
  */
 export function selfCheckRefusalKind(error: unknown): "auth_refused" | "container_missing" | undefined {
   if (!(error instanceof AzureSelfCheckError)) return undefined;
+  // Retryable failures (a token endpoint blip, IMDS unavailable, a 5xx, an unreachable endpoint) are never refusals.
+  if ((error as { retryable?: boolean }).retryable || error.code === "azure_unreachable" || error.code === "azure_unavailable") return undefined;
   if (error.code === "azure_container_missing") return "container_missing";
-  return ["azure_shared_key_disabled", "azure_permission_missing", "azure_authentication_failed", "azure_forbidden",
-    "azure_account_unavailable", "azure_read_mismatch", "azure_list_mismatch"].includes(error.code) || error.step === "credential"
-    ? "auth_refused" : undefined;
+  // Everything else is deterministic (configuration, permission, an unclassified 4xx): a rerun cannot fix it.
+  return "auth_refused";
 }
 
 /** Run the check; resolves when every required operation succeeded, else throws AzureSelfCheckError. */
@@ -147,7 +155,9 @@ export async function azureStorageSelfCheck(a: AzureSelfCheckArgs): Promise<void
 
 async function selfCheck(a: AzureSelfCheckArgs): Promise<void> {
   if ((a.env ?? process.env).AZURE_STORAGE_SELF_CHECK?.trim().toLowerCase() === "off") return;
-  const root = a.keyRoot.replace(/^\/+|\/+$/g, "");
+  // No configured root (PIPELINE_KEY_PREFIX unset): the repo's default key root (INGEST_KEY_ROOT's default). A key may not
+  // start with "." (reserved), so the probe stays under "<root>/.self-check/", never at the container top.
+  const root = a.keyRoot.replace(/^\/+|\/+$/g, "") || DEFAULT_KEY_ROOT;
   // The store refuses a trailing "/" in a list prefix (an empty key segment): list the directory name, match exactly.
   const prefix = a.probePrefix?.replace(/\/+$/, "") ?? `${root}/.self-check/${a.service}`;
   const key = `${prefix}/${(a.id ?? (() => crypto.randomUUID()))()}.txt`;

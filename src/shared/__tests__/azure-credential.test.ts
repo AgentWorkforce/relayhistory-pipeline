@@ -22,15 +22,19 @@ function recorder(answer: (u: URL, init: RequestInit) => Response) {
 }
 
 describe("pickAzureCredentialSource (no I/O)", () => {
-  test("default chain order: workload identity -> explicit managed identity -> account key -> SAS socket -> IMDS", () => {
+  test("default chain order: an explicit key, then a SAS socket, win over ambient identity; then workload identity; then managed identity", () => {
     const pick = (env: NodeJS.ProcessEnv, hasAccountKey = false, hasSas = false) => pickAzureCredentialSource({ mode: "default", env, hasAccountKey, hasSas });
-    expect(pick(WI, true, true)).toBe("workload-identity");
-    expect(pick({ IDENTITY_ENDPOINT: "http://127.0.0.1:41000/msi/token" }, true)).toBe("managed-identity");
-    expect(pick({}, true, true)).toBe("shared-key");
-    expect(pick({}, false, true)).toBe("sas-socket");
+    // Regression guard: an existing Shared Key deployment never switches identity because a webhook or host injected
+    // unrelated identity variables (workload identity for Key Vault CSI, an App Service / Container Apps identity).
+    expect(pick(WI, true, true)).toBe("shared-key");
+    expect(pick({ IDENTITY_ENDPOINT: "http://127.0.0.1:41000/msi/token", IDENTITY_HEADER: "h" }, true)).toBe("shared-key");
+    expect(pick(WI, false, true)).toBe("sas-socket");
+    // No explicit credential: ambient identity.
+    expect(pick(WI)).toBe("workload-identity");
+    expect(pick({ IDENTITY_ENDPOINT: "http://127.0.0.1:41000/msi/token", IDENTITY_HEADER: "h" })).toBe("managed-identity");
     expect(pick({})).toBe("managed-identity");
     // Partial workload identity settings never count as workload identity.
-    expect(pick({ AZURE_CLIENT_ID: CLIENT }, true)).toBe("shared-key");
+    expect(pick({ AZURE_CLIENT_ID: CLIENT })).toBe("managed-identity");
   });
   test("a pinned mode wins; an unknown mode is refused in plain English", () => {
     expect(pickAzureCredentialSource({ mode: "shared-key", env: WI, hasAccountKey: true, hasSas: false })).toBe("shared-key");
@@ -98,7 +102,10 @@ describe("resolveAzureCredential", () => {
   test("bearer for Entra sources (token cached), shared key and SAS passed through, missing inputs refused", async () => {
     let n = 0;
     const r = recorder(() => { n++; return Response.json({ access_token: `t${n}`, expires_in: 3600 }); });
-    const wi = resolveAzureCredential({ env: WI, fetch: r.f, readFile: async () => "a", accountKey: () => "k" });
+    const wi = resolveAzureCredential({ env: WI, fetch: r.f, readFile: async () => "a" });
+    // The same environment with a configured key resolves to the key (explicit beats ambient), unless pinned.
+    expect(resolveAzureCredential({ env: WI, accountKey: () => "a2V5" }).source).toBe("shared-key");
+    expect(resolveAzureCredential({ mode: "workload-identity", env: WI, fetch: r.f, readFile: async () => "a", accountKey: () => "a2V5" }).source).toBe("workload-identity");
     expect(wi.source).toBe("workload-identity");
     const tok = wi.auth.kind === "bearer" && typeof wi.auth.token === "function" ? wi.auth.token : null;
     expect([await tok!(), await tok!()].map((t) => t.accessToken)).toEqual(["t1", "t1"]);
@@ -106,5 +113,21 @@ describe("resolveAzureCredential", () => {
     expect(resolveAzureCredential({ env: {}, sas: async () => ({ sas: "x", expiresAt: new Date() }) }).source).toBe("sas-socket");
     expect(() => resolveAzureCredential({ mode: "shared-key", env: {} })).toThrow("no account key is configured");
     expect(() => resolveAzureCredential({ mode: "sas-socket", env: {} })).toThrow("no SAS socket is configured");
+  });
+});
+
+describe("bounded token requests and unsupported identity shapes", () => {
+  test("a blackholed Entra token endpoint or identity endpoint fails within the timeout as a retryable, plain error", async () => {
+    const hang = (async () => { throw Object.assign(new Error("The operation timed out."), { name: "TimeoutError" }); }) as unknown as typeof fetch;
+    const e1 = await workloadIdentityToken({ env: WI, fetch: hang, readFile: async () => "a" })().then(() => null, (e: AzureCredentialError & { retryable?: boolean }) => e);
+    expect([e1?.code, e1?.retryable, e1?.message.includes("Microsoft Entra token endpoint")]).toEqual(["azure_token_endpoint_unreachable", true, true]);
+    const e2 = await managedIdentityToken({ env: { IDENTITY_ENDPOINT: "http://127.0.0.1:41000/msi/token", IDENTITY_HEADER: "h" }, fetch: hang })().then(() => null, (e: AzureCredentialError & { retryable?: boolean }) => e);
+    expect([e2?.code, e2?.retryable]).toEqual(["azure_token_endpoint_unreachable", true]);
+  });
+  test("IDENTITY_ENDPOINT without IDENTITY_HEADER (Azure Arc's challenge flow) is refused, never sent to IMDS", () => {
+    let calls = 0;
+    expect(() => managedIdentityToken({ env: { IDENTITY_ENDPOINT: "http://127.0.0.1:40342/metadata/identity/oauth2/token" }, fetch: (async () => { calls++; return new Response(); }) as never }))
+      .toThrow("IDENTITY_ENDPOINT is set without IDENTITY_HEADER");
+    expect(calls).toBe(0);
   });
 });
