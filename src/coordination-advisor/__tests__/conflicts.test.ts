@@ -45,16 +45,36 @@ describe("the claims reader rows", () => {
 });
 
 describe("the live mapping onto the shared classifier", () => {
-  const claims = (): ClaimRow[] => parseClaimRows([row("c1", "constraint", CV, "owner")]);
+  const constraintOnly = (): ClaimRow[] => parseClaimRows([row("c1", "constraint", CV, "owner")]);
+  const currentClaims = (): ClaimRow[] => parseClaimRows([
+    row("c1", "constraint", CV, "owner", {
+      evidence: [{ id: 1, source: "claude", session_id: "owner", created_at: at(-45) }],
+    }),
+    row("m1", "decision", "Actor analysis is current.", "actor", {
+      topic: "analysis-current", created_at: at(-10),
+      evidence: [{ id: 2, source: "claude", session_id: "actor", created_at: at(-10) }],
+    }),
+  ]);
   test("a candidate with claims and no facts is still a session; a claim attaches to each session its evidence names", () => {
-    const s = liveSessions([cand("owner"), cand("actor")], [lane("actor", [["supabase/migrations/1.sql", -20]])], claims(), NOW);
+    const s = liveSessions([cand("owner"), cand("actor")], [lane("actor", [["supabase/migrations/1.sql", -20]])], constraintOnly(), NOW);
     expect(s.map((x) => [x.session.sessionId, x.claims.map((c) => c.id), x.writes.length])).toEqual([["actor", [], 1], ["owner", ["c1"], 0]]);
     // Facts at or after now are not visible (ts < now, as in the replay).
     expect(liveSessions([cand("actor")], [lane("actor", [["a/b/c.ts", 0], ["a/b/d.ts", 1]])], [], NOW)[0]!.writes).toEqual([]);
   });
 
+  test("the watermark is the latest current evidence even when one claim repeats the session", () => {
+    const claims = parseClaimRows([row("c1", "constraint", CV, "owner", { evidence: [
+      { id: 1, source: "claude", session_id: "owner", created_at: at(-45) },
+      { id: 2, source: "claude", session_id: "owner", created_at: at(-5) },
+      { id: 3, source: "claude", session_id: "owner", created_at: at(1) },
+    ] })]);
+    const session = liveSessions([cand("owner")], [], claims, NOW)[0]!;
+    expect(session.claims).toHaveLength(1);
+    expect(session.claimEvidenceWatermark).toBe(at(-5));
+  });
+
   test("the live path gives the shared classifier's answer", () => {
-    const sessions = liveSessions([cand("owner"), cand("actor")], [lane("actor", [["supabase/migrations/1.sql", -20]])], claims(), NOW);
+    const sessions = liveSessions([cand("owner"), cand("actor")], [lane("actor", [["supabase/migrations/1.sql", -20]])], currentClaims(), NOW);
     const { advisories } = liveConflictAdvisories("ws", sessions, NOW);
     expect(advisories.map((a) => [a.kind, a.urgency, a.artifact, a.rows.map((r) => r.recipient.sessionId)])).toEqual([
       ["constraint_violation", "high", "supabase-migrations", ["actor", "owner"]],
@@ -72,6 +92,52 @@ describe("the live mapping onto the shared classifier", () => {
     expect(low).toMatch(/^[0-9a-f]{32}$/);
     expect(conflictAdvisoryId("ws", "constraint_violation", actor, owner, c(["c1"]))).toBe(low);
     expect(conflictAdvisoryId("ws2", "constraint_violation", owner, actor, c(["c1"]))).not.toBe(low);
+  });
+});
+
+describe("the live HIGH currentness cap", () => {
+  const run = (actorEvidence: number | null, ownerEvidence = -45, lastActivity = -5) => {
+    const claims = [row("c1", "constraint", CV, "owner", {
+      evidence: [{ id: 1, source: "claude", session_id: "owner", created_at: at(ownerEvidence) }],
+    })];
+    if (actorEvidence !== null) claims.push(row("m1", "decision", "Actor analysis is current.", "actor", {
+      topic: "analysis-current", created_at: at(actorEvidence),
+      evidence: [{ id: 2, source: "claude", session_id: "actor", created_at: at(actorEvidence) }],
+    }));
+    const sessions = liveSessions([
+      cand("owner", { lastActivityAt: at(lastActivity) }), cand("actor", { lastActivityAt: at(lastActivity) }),
+    ], [lane("actor", [["supabase/migrations/1.sql", -20]])], parseClaimRows(claims), NOW);
+    return { sessions, result: liveConflictAdvisories("ws", sessions, NOW) };
+  };
+
+  test("missing or stale action-side proof caps HIGH to LOW and counts the reason", () => {
+    const missing = run(null).result;
+    expect(missing.advisories.map((a) => a.urgency)).toEqual(["low"]);
+    expect(missing.stats).toMatchObject({ cappedActionMissing: 1, cappedActionStale: 0, cappedClaimMissing: 0, cappedClaimStale: 0 });
+    const stale = run(-30).result;
+    expect(stale.advisories.map((a) => a.urgency)).toEqual(["low"]);
+    expect(stale.stats).toMatchObject({ cappedActionMissing: 0, cappedActionStale: 1, cappedClaimMissing: 0, cappedClaimStale: 0 });
+  });
+
+  test("missing or stale cited-claim-side proof caps HIGH to LOW and counts the reason", () => {
+    const stale = run(-10, -60);
+    expect(stale.result.advisories.map((a) => a.urgency)).toEqual(["low"]);
+    expect(stale.result.stats).toMatchObject({ cappedActionMissing: 0, cappedActionStale: 0, cappedClaimMissing: 0, cappedClaimStale: 1 });
+    const missing = run(-10);
+    missing.sessions.find((s) => s.session.sessionId === "owner")!.claimEvidenceWatermark = null;
+    const result = liveConflictAdvisories("ws", missing.sessions, NOW);
+    expect(result.advisories.map((a) => a.urgency)).toEqual(["low"]);
+    expect(result.stats).toMatchObject({ cappedActionMissing: 0, cappedActionStale: 0, cappedClaimMissing: 1, cappedClaimStale: 0 });
+  });
+
+  test("both sides current through the relevant evidence keep HIGH; unrelated activity neither supplies nor blocks proof", () => {
+    const fresh = run(-10, -45, -1).result;
+    expect(fresh.advisories.map((a) => a.urgency)).toEqual(["high"]);
+    expect(fresh.stats).toMatchObject({ cappedActionMissing: 0, cappedActionStale: 0, cappedClaimMissing: 0, cappedClaimStale: 0 });
+    const unrelated = run(null, -45, -1).result;
+    expect(unrelated.advisories.map((a) => a.urgency)).toEqual(["low"]);
+    expect(unrelated.stats).toMatchObject({ cappedActionMissing: 1 });
+    expect(unrelated.advisories[0]!.advisoryId).toBe(fresh.advisories[0]!.advisoryId);
   });
 });
 

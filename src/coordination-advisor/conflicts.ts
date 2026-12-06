@@ -51,6 +51,12 @@ export interface ClaimRow {
   evidence: ClaimEvidenceRow[];
 }
 
+/** Live-only state: the replay sessions do not need the ingest watermark used to cap HIGH. */
+export interface LiveAsOfSession extends AsOfSession {
+  /** Latest current claim-evidence ingest for this session, or null when currentness cannot be proved. */
+  claimEvidenceWatermark: string | null;
+}
+
 const KINDS: readonly string[] = ["decision", "intent", "constraint"];
 const SCOPES: readonly string[] = ["session", "project", "repo"];
 const CLAIM_ID = /^[A-Za-z0-9_.-]{1,128}$/;
@@ -114,15 +120,18 @@ export function claimTimeFor(row: ClaimRow, source: string, sessionId: string): 
  * every session its evidence names, at that session's own time (claimTimeFor); a decision has no scope
  * (`session`, which only matters for constraints). Facts at or after `now` are left out (ts < now, as in replay).
  */
-export function liveSessions(candidates: readonly CandidateLane[], facts: readonly LaneFacts[], claims: readonly ClaimRow[], now: Date): AsOfSession[] {
+export function liveSessions(candidates: readonly CandidateLane[], facts: readonly LaneFacts[], claims: readonly ClaimRow[], now: Date): LiveAsOfSession[] {
   const nowIso = now.toISOString();
   const byRef = new Map(candidates.map((c) => [refKey(c), c]));
   const claimsOf = new Map<string, SnapshotClaim[]>();
+  const watermarks = new Map<string, string>();
   for (const row of claims) {
     const seen = new Set<string>();
     for (const e of row.evidence) {
       const k = refKey({ harness: e.source, sessionId: e.sessionId });
-      if (!byRef.has(k) || seen.has(k)) continue;
+      if (!byRef.has(k)) continue;
+      if (e.createdAt <= nowIso && (watermarks.get(k) ?? "") < e.createdAt) watermarks.set(k, e.createdAt);
+      if (seen.has(k)) continue;
       seen.add(k);
       const mine = row.evidence.filter((x) => x.source === e.source && x.sessionId === e.sessionId).map((x) => x.id).filter(Boolean);
       claimsOf.set(k, [...(claimsOf.get(k) ?? []), {
@@ -132,7 +141,7 @@ export function liveSessions(candidates: readonly CandidateLane[], facts: readon
     }
   }
   const factsOf = new Map(facts.map((l) => [refKey({ harness: l.source, sessionId: l.sessionId }), l]));
-  const out: AsOfSession[] = [];
+  const out: LiveAsOfSession[] = [];
   for (const c of [...candidates].sort((x, y) => textCompare(refKey(x), refKey(y)))) {
     const l = factsOf.get(refKey(c));
     const visible = <T extends { ts: string }>(xs: readonly T[] | undefined) => (xs ?? []).filter((x) => x.ts < nowIso);
@@ -144,7 +153,8 @@ export function liveSessions(candidates: readonly CandidateLane[], facts: readon
       claims: (claimsOf.get(refKey(c)) ?? []).sort((a, b) => textCompare(a.at, b.at) || textCompare(a.id, b.id)),
     };
     out.push({ session, lastActivityAt: c.lastActivityAt, shortSummary: c.shortSummary, writes: session.writes, commits: session.commits,
-      outcomes: session.outcomes, usage: session.usage, claims: session.claims });
+      outcomes: session.outcomes, usage: session.usage, claims: session.claims,
+      claimEvidenceWatermark: watermarks.get(refKey(c)) ?? null });
   }
   return out;
 }
@@ -206,7 +216,18 @@ function evidenceOf(claims: JudgeClaim[], action: JudgeAction | null, sessionOf:
   return out.sort((x, y) => textCompare(x.ts, y.ts) || textCompare(x.eventId, y.eventId));
 }
 
-export interface LiveConflictStats { pairs: number; truncatedPairs: number; vetoed: number; silenced: number; steps: number }
+export interface LiveConflictStats {
+  pairs: number;
+  truncatedPairs: number;
+  vetoed: number;
+  silenced: number;
+  steps: number;
+  /** HIGH-to-LOW caps, one reason per decision in this precedence order. */
+  cappedActionMissing: number;
+  cappedActionStale: number;
+  cappedClaimMissing: number;
+  cappedClaimStale: number;
+}
 
 /**
  * The live path's CPU bounds per workspace per tick. The input cap: at most this many visible facts (writes,
@@ -225,10 +246,42 @@ export type LiveConflictResult =
 
 const sizeOf = (v: AsOfSession) => v.writes.length + v.commits.length + v.outcomes.length + v.claims.length;
 
+type HighCapReason = "actionMissing" | "actionStale" | "claimMissing" | "claimStale";
+
+/**
+ * A live HIGH needs current claims on both sides. The acting side must have been analysed after the conflicting
+ * action; the other side after the cited claim time. last_activity_at is deliberately not part of this proof:
+ * unrelated later activity must not hold a valid alert down. Missing evidence is conservative and caps to LOW.
+ */
+function highCapReason(d: Decision, cls: Classification, cand: { a: AsOfSession; b: AsOfSession },
+  watermarks: ReadonlyMap<string, string | null>): HighCapReason | null {
+  if (d.urgency !== "high") return null;
+  if (!d.acting || !d.action) return "actionMissing";
+  const actionWatermark = watermarks.get(refKey(cand[d.acting].session)) ?? null;
+  if (actionWatermark === null) return "actionMissing";
+  if (actionWatermark < d.action.ts) return "actionStale";
+  const citedSide: SideName = d.acting === "a" ? "b" : "a";
+  const citedAt = cls.claims.filter((c) => c.side === citedSide).map((c) => c.at).sort(textCompare).at(-1);
+  const claimWatermark = watermarks.get(refKey(cand[citedSide].session)) ?? null;
+  if (claimWatermark === null || citedAt === undefined) return "claimMissing";
+  return claimWatermark < citedAt ? "claimStale" : null;
+}
+
+const capHigh = (d: Decision): Decision => ({ ...d, urgency: "low", delivery: { ...d.delivery, dm: [] } });
+
+function countHighCap(stats: LiveConflictStats, reason: HighCapReason) {
+  if (reason === "actionMissing") stats.cappedActionMissing++;
+  else if (reason === "actionStale") stats.cappedActionStale++;
+  else if (reason === "claimMissing") stats.cappedClaimMissing++;
+  else stats.cappedClaimStale++;
+}
+
 /** The conflict advisories of one workspace as of `now`: the rule judge only, through the shared code. */
-export function liveConflictAdvisories(workspaceId: string, sessions: readonly AsOfSession[], now: Date, bounds: LiveConflictBounds = {}): LiveConflictResult {
+export function liveConflictAdvisories(workspaceId: string, sessions: readonly LiveAsOfSession[], now: Date, bounds: LiveConflictBounds = {}): LiveConflictResult {
   const maxInputs = bounds.maxInputs ?? CONFLICT_MAX_INPUTS, stepBudget = bounds.stepBudget ?? CONFLICT_STEP_BUDGET;
-  const stats: LiveConflictStats = { pairs: 0, truncatedPairs: 0, vetoed: 0, silenced: 0, steps: 0 };
+  const stats: LiveConflictStats = { pairs: 0, truncatedPairs: 0, vetoed: 0, silenced: 0, steps: 0,
+    cappedActionMissing: 0, cappedActionStale: 0, cappedClaimMissing: 0, cappedClaimStale: 0 };
+  const watermarks = new Map(sessions.map((s) => [refKey(s.session), s.claimEvidenceWatermark]));
   let inputs = 0;
   for (const v of sessions) inputs += sizeOf(v);
   if (inputs > maxInputs) return { advisories: [], stats, overBudget: "inputs" };
@@ -248,8 +301,10 @@ export function liveConflictAdvisories(workspaceId: string, sessions: readonly A
     const v = validateCitations(built, ruleClassify(built.input));
     if (!v.ok) { stats.vetoed++; continue; }
     if (v.verdict === "none") continue;
-    const d = decide(built.input, v.c, cand);
+    let d = decide(built.input, v.c, cand);
     if (!d) { stats.silenced++; continue; }
+    const cap = highCapReason(d, v.c, cand, watermarks);
+    if (cap) { countHighCap(stats, cap); d = capHigh(d); }
     const rows = rowsFor(d, cand.a, cand.b, d.acting);
     if (!rows.length) { stats.silenced++; continue; }
     const ra = ref(cand.a.session), rb = ref(cand.b.session);

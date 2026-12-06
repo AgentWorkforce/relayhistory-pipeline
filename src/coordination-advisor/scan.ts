@@ -195,6 +195,11 @@ export interface ScanStats {
   /** Conflicts on only: conflict advisories found, and workspaces whose conflicts were skipped (fail-open). */
   conflicts?: number;
   conflictsSkipped?: number;
+  /** Conflicts on only: live HIGH rows capped to LOW because one side's claims were not provably current. */
+  capAMiss?: number;
+  capAStale?: number;
+  capCMiss?: number;
+  capCStale?: number;
   /** Advisories skipped because their DM text could not be built; present only when one was. */
   messageFailed?: number;
 }
@@ -346,7 +351,11 @@ async function workspaceConflicts(deps: ScanDeps, orgId: string, workspaceId: st
   try {
     const result = liveConflictAdvisories(workspaceId, liveSessions(lanes, live, claims, now), now, deps.conflictBounds);
     if (result.overBudget) return skip(`conflict budget exceeded (${result.overBudget})`);
-    const { advisories } = result;
+    const { advisories, stats: conflictStats } = result;
+    stats.capAMiss = (stats.capAMiss ?? 0) + conflictStats.cappedActionMissing;
+    stats.capAStale = (stats.capAStale ?? 0) + conflictStats.cappedActionStale;
+    stats.capCMiss = (stats.capCMiss ?? 0) + conflictStats.cappedClaimMissing;
+    stats.capCStale = (stats.capCStale ?? 0) + conflictStats.cappedClaimStale;
     stats.conflicts = (stats.conflicts ?? 0) + advisories.length;
     return advisories;
   } catch (err) {
@@ -357,7 +366,8 @@ async function workspaceConflicts(deps: ScanDeps, orgId: string, workspaceId: st
 /** One full scan at `now`. A failing workspace is logged and does not stop the others. */
 export async function scanOnce(deps: ScanDeps, now: Date): Promise<ScanStats> {
   // With conflicts off the stats keep exactly their old keys (the scan log line is unchanged).
-  const stats: ScanStats = deps.conflicts === true ? { ...emptyStats(), conflicts: 0, conflictsSkipped: 0 } : emptyStats();
+  const stats: ScanStats = deps.conflicts === true ? { ...emptyStats(), conflicts: 0, conflictsSkipped: 0,
+    capAMiss: 0, capAStale: 0, capCMiss: 0, capCStale: 0 } : emptyStats();
   const nowMs = now.getTime();
   deps.limits.prune(nowMs);
   // No workspace enabled: nothing is read.
@@ -427,8 +437,14 @@ export function advisorTick(make: (db: SqlQuery) => ScanDeps, opts: { intervalMs
     lastScan = t;
     deps ??= make(db);
     const stats = await scanOnce(deps, now);
-    // Counts only, in the message: the log allowlist has no fields for them.
-    log.info(`coordination advisor scan: ${Object.entries(stats).map(([k, v]) => `${k}=${v}`).join(" ")}`, { count: stats.written });
+    // Counts only, in the message: the log allowlist has no fields for them. The shared logger bounds messages
+    // at 200 characters, so keep the four conflicts-only cap reasons on their own complete line.
+    const { capAMiss, capAStale = 0, capCMiss = 0, capCStale = 0, ...base } = stats;
+    log.info(`coordination advisor scan: ${Object.entries(base).map(([k, v]) => `${k}=${v}`).join(" ")}`, { count: stats.written });
+    if (capAMiss !== undefined) log.info(
+      `coordination advisor conflict caps: capAMiss=${capAMiss} capAStale=${capAStale} capCMiss=${capCMiss} capCStale=${capCStale}`,
+      { count: capAMiss + capAStale + capCMiss + capCStale },
+    );
     if (t - lastSweep >= (opts.sweepEveryMs ?? SWEEP_EVERY_MS)) {
       lastSweep = t;
       const swept = await deps.store.sweep();

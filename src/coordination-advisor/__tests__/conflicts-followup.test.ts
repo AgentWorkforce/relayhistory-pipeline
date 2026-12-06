@@ -31,6 +31,10 @@ const constraintRow = (holder: string, workspaceId = "ws", id = `c-${holder}`): 
   id, kind: "constraint", scope: "project", topic: "supabase-migrations", statement: CV, observed_at: at(-50), created_at: at(-50),
   evidence: [{ id: 1, source: "claude", session_id: holder, created_at: at(-50) }], workspaceId,
 });
+const currentRow = (holder: string, id = `m-${holder}`): Record<string, unknown> => ({
+  id, kind: "decision", scope: null, topic: "analysis-current", statement: "The session analysis is current.", observed_at: null, created_at: at(-5),
+  evidence: [{ id: 1, source: "claude", session_id: holder, created_at: at(-5) }],
+});
 
 /** A store mirroring 062000's upsert and 062070's recent rows (pair: latest per recipient, peer, urgency). */
 class DurableStore implements AdvisorStore {
@@ -127,7 +131,7 @@ describe("M1: the pair cooldown is per source class", () => {
 
   test("a tick-N conflict does not suppress a collision that first appears in tick N+1 on the same pair", async () => {
     const store = new DurableStore([cand("a"), cand("b")]);
-    store.claimRows.set("ws", parseClaimRows([constraintRow("a")]));
+    store.claimRows.set("ws", parseClaimRows([constraintRow("a"), currentRow("b")]));
     let tick = 0;
     // Tick N: b writes a migration against a's constraint (a conflict, no collision). Tick N+1: a writes the same file.
     const facts = () => tick === 0
@@ -165,7 +169,7 @@ describe("M3: the live conflict path is bounded per workspace", () => {
   const many = (sessionId: string, n: number, base = NOW) => lane(sessionId, Array.from({ length: n }, (_, i) => [`supabase/migrations/${i}.sql`, at(-60 + (i % 50), base)] as [string, string]));
   test("over the input cap or the step budget: no conflicts, counted; under them: unchanged", () => {
     const holders = Array.from({ length: 10 }, (_, i) => `h${i}`);
-    const claims = parseClaimRows(holders.map((h) => constraintRow(h)));
+    const claims = parseClaimRows([...holders.map((h) => constraintRow(h)), currentRow("actor")]);
     const sessions = (writes: number) => liveSessions([cand("actor"), ...holders.map((h) => cand(h))], [many("actor", writes)], claims, NOW);
     const t0 = performance.now();
     const huge = liveConflictAdvisories("ws", sessions(CONFLICT_MAX_INPUTS), NOW);
@@ -187,8 +191,8 @@ describe("M3: the live conflict path is bounded per workspace", () => {
   test("in the scan: the huge workspace's conflicts are skipped and counted; its collisions and the other workspace go on", async () => {
     const lanes = [cand("a"), cand("b"), cand("x", { workspaceId: "ws2" }), cand("y", { workspaceId: "ws2" })];
     const store = new DurableStore(lanes);
-    store.claimRows.set("ws", parseClaimRows([constraintRow("a")]));
-    store.claimRows.set("ws2", parseClaimRows([constraintRow("x", "ws2")]));
+    store.claimRows.set("ws", parseClaimRows([constraintRow("a"), currentRow("b")]));
+    store.claimRows.set("ws2", parseClaimRows([constraintRow("x", "ws2"), currentRow("y")]));
     const huge = { ...many("b", 300), writes: [...many("b", 300).writes, { path: "src/x/s.ts", ts: at(-20), eventId: "b-s", kind: "tool", branch: "b/b" }] };
     const be: CoordinationBackend = {
       kind: "clickhouse",

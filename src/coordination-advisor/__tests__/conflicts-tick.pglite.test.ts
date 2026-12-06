@@ -128,6 +128,7 @@ describe("conflict rows in the advisor tick (pglite, 062150 and 062160 applied)"
       d("src-retry", "Enable retry", "Enable the retry queue in src/retry.", "fl-1"),
       d("src-catalog", "Trigram search", "Search in src/catalog uses a trigram index.", "cat-b"),
       d("src-shared", "Enable x", "Enable the shared x helper in src/shared.", "col-a"),
+      d("analysis-current", "CV actor analysed", "The constraint-violation actor analysis is current.", "cv-actor"),
     ]);
     // (e): a superseded decision is never read: sup-a's intent is replaced, and the reader returns current claims only.
     await claim([c("intent", "project", "src-readpool", "Use pgbouncer", "Use pgbouncer for the read pool in src/readpool.", "sup-a", -60)]);
@@ -141,7 +142,8 @@ describe("conflict rows in the advisor tick (pglite, 062150 and 062160 applied)"
   test("each fixture case gives its rows", async () => {
     const sender = new ContractRelayFake();
     const stats = await scan({ sender });
-    expect(stats).toMatchObject({ failed: 0, rejected: 0, conflictsSkipped: 0 });
+    expect(stats).toMatchObject({ failed: 0, rejected: 0, conflictsSkipped: 0,
+      capAMiss: 0, capAStale: 0, capCMiss: 0, capCStale: 0 });
     const all = await rows();
     const by = (s: string) => all.filter((r) => r.session_id === s).map((r) => `${r.kind}/${r.urgency}/${r.status}/${r.peer_session_id}`);
     // (a) HIGH constraint_violation to the violator and the constraint's holder, DMed and delivered.
@@ -177,19 +179,44 @@ describe("conflict rows in the advisor tick (pglite, 062150 and 062160 applied)"
     expect(text.length).toBeLessThanOrEqual(600);
   });
 
+  test("a single-holder window without current action-side claims is LOW and counted by reason", async () => {
+    await db.exec(`DELETE FROM sessions.coordination_advisories; DELETE FROM sessions.session_directory_relationships;
+      DELETE FROM sessions.session_directory; DELETE FROM sessions.relayfacts_claims_v1; DELETE FROM sessions.relayfacts_v1;`);
+    for (const s of ["cap-owner", "cap-actor"]) await db.query(
+      `INSERT INTO sessions.session_directory (org_id, workspace_id, harness, session_id, created_at, last_activity_at, project_id)
+       VALUES ('org',$1,'claude',$2,$3,$4,'proj-cap')`, [WS, s, at(-120), at(-5)]);
+    await claim([{ kind: "constraint", scope: "project", topic: "supabase-migrations", title: "Cap migration", statement: CV,
+      observed_at: at(-50), evidence: [ev("cap-owner")] }]);
+    const store = sqlAdvisorStore(asService(db));
+    const stats = await scanOnce({ workspaces: "*", store,
+      backend: backend(() => [lane("cap-owner", "proj-cap"), lane("cap-actor", "proj-cap", [["supabase/migrations/062140_cap.sql", -20]])]),
+      conflicts: true, limits: new AdvisorLimits({ pairCooldownMs: 0, sessionHourlyCap: 10 }), sender: new ContractRelayFake() }, NOW);
+    expect(stats).toMatchObject({ conflicts: 1, capAMiss: 1, capAStale: 0, capCMiss: 0, capCStale: 0, dmSent: 0 });
+    expect((await rows()).map((r) => `${r.session_id}/${r.kind}/${r.urgency}/${r.status}`)).toEqual([
+      "cap-actor/constraint_violation/low/pending", "cap-owner/constraint_violation/low/pending",
+    ]);
+  });
+
   test("(h) a claim observed after now is not visible: no row until a later scan", async () => {
     await claim([{ kind: "constraint", scope: "project", topic: "src-ledger", title: "Ledger freeze", statement: "Don't edit src/ledger until the freeze ends.",
       observed_at: at(5), evidence: [ev("lk-owner")] }]);
+    await decide([{ topic: "analysis-current", title: "LK actor analysed", statement: "The leak-test actor analysis is current.", evidence: [ev("lk-actor")] }]);
+    await db.query("UPDATE sessions.relayfacts_claim_evidence_v1 SET created_at=$1 WHERE source='claude' AND session_id='lk-owner'", [at(6)]);
+    await db.query("UPDATE sessions.relayfacts_evidence_v1 SET created_at=$1 WHERE source='claude' AND session_id='lk-actor'", [at(8)]);
     for (const s of ["lk-owner", "lk-actor"]) await db.query(
       `INSERT INTO sessions.session_directory (org_id, workspace_id, harness, session_id, created_at, last_activity_at, project_id)
        VALUES ('org',$1,'claude',$2,$3,$4,'proj-leak')`, [WS, s, at(-120), at(-5)]);
     const withLeak = () => [...facts(), lane("lk-owner", "proj-leak"), lane("lk-actor", "proj-leak", [["src/ledger/post.ts", 7]])];
     const store = sqlAdvisorStore(asService(db));
+    const lk = (await store.claims!("org", WS, new Date(NOW.getTime() - 7 * 24 * 60 * 60_000), CLAIMS_LIMIT))
+      .find((r) => r.topic === "src-ledger")!;
+    expect(lk).toMatchObject({ observedAt: at(5), evidence: [{ sessionId: "lk-owner", createdAt: at(6) }] });
     const run = (now: Date) => scanOnce({ workspaces: "*", store, backend: backend(withLeak), conflicts: true,
       limits: new AdvisorLimits({ pairCooldownMs: 0, sessionHourlyCap: 10 }) }, now);
     await run(NOW);
     expect((await rows()).filter((r) => r.session_id.startsWith("lk-"))).toEqual([]);
-    await run(new Date(NOW.getTime() + 10 * 60_000));
+    const later = await run(new Date(NOW.getTime() + 10 * 60_000));
+    expect(later).toMatchObject({ capAMiss: 0, capAStale: 0, capCMiss: 0, capCStale: 0 });
     expect((await rows()).filter((r) => r.session_id.startsWith("lk-")).map((r) => `${r.session_id}/${r.kind}/${r.urgency}`).sort())
       .toEqual(["lk-actor/constraint_violation/high", "lk-owner/constraint_violation/high"]);
   });
@@ -228,6 +255,7 @@ describe("conflict rows in the advisor tick (pglite, 062150 and 062160 applied)"
        VALUES ('org',$1,'claude',$2,$3,$4,'proj-dup')`, [WS, s, at(-120), at(-5)]);
     await claim([{ kind: "constraint", scope: "project", topic: "supabase-migrations", title: "Hold migrations", statement: CV,
       observed_at: at(-50), evidence: [ev("dup-a")] }]);
+    await decide([{ topic: "analysis-current", title: "Dup actor analysed", statement: "The duplicate-work actor analysis is current.", evidence: [ev("dup-b")] }]);
     const withDup = () => [...facts(), lane("dup-a", "proj-dup", [["supabase/migrations/062170_a.sql", -40]]),
       lane("dup-b", "proj-dup", [["supabase/migrations/062170_b.sql", -20]])];
     const limits = new AdvisorLimits({ pairCooldownMs: 6 * 3_600_000, sessionHourlyCap: 10 });
@@ -250,6 +278,7 @@ describe("conflict rows in the advisor tick (pglite, 062150 and 062160 applied)"
        VALUES ('org',$1,'claude',$2,$3,$4,'proj-nx')`, [WS, s, at(-120), at(-5)]);
     await claim([{ kind: "constraint", scope: "project", topic: "supabase-migrations", title: "Hold nx migrations", statement: CV,
       observed_at: at(-50), evidence: [ev("nx-a")] }]);
+    await decide([{ topic: "analysis-current", title: "NX actor analysed", statement: "The next-tick actor analysis is current.", evidence: [ev("nx-b")] }]);
     let second = false;
     const withNx = () => [...facts(), lane("nx-a", "proj-nx", second ? [["supabase/migrations/062171_nx.sql", -1]] : []),
       lane("nx-b", "proj-nx", [["supabase/migrations/062171_nx.sql", -20]])];

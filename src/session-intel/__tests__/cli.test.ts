@@ -18,9 +18,9 @@ const at = (m: string) => `2026-11-01T09:${m}:00.000Z`;
 test("default replay CLI outputs match the pinned golden byte for byte (findings as at 74914c24; source hashes re-pinned)", async () => {
   const out = join(temp(), "out"), fixture = new URL("./fixtures/snapshot", import.meta.url).pathname;
   expect(await main(["replay", "--snapshot", fixture, "--out", out, "--allow-repo-out"], io())).toBe(0);
-  // Produced by running the baseline CLI against this same synthetic fixture and fixed clock. Re-pinned for 062220's
-  // writer flag: it edits coordination-advisor sources, so only the detector's sourceSha256 (and the hash over it) moved.
-  const expected = { "alerts.json": "c8af973122cd4313e064f97835631bf157abacd18bb9451d46db25dd86927c55", "report.json": "bba12068a02546fc6aad39fa6df0a040b6c41762ad66eb414aef3a8cfbdff9fe", "report.md": "c8a34a83deee57598bc1d84dbee4eb884b5e2badd8f0c6e77395f9e0da5ae356" };
+  // Produced by running the baseline CLI against this same synthetic fixture and fixed clock. Re-pinned for the
+  // live currentness gate: it edits coordination-advisor sources, so only sourceSha256 (and hashes over it) moved.
+  const expected = { "alerts.json": "16cbc9066f9e23ee50b317cb8e31c3f21863bf1e6ec614989b0b3d46c207de18", "report.json": "c2efc8bb740ad0a26f690e1842a3fb4ea2105b36545826492da695b71544e24b", "report.md": "4bb8278cffc2d8de40c9e4c1e2147da4bdb430d8b9a7f739ecd01b7d52fed546" };
   for (const [file, digest] of Object.entries(expected)) expect(sha256Hex(readFileSync(join(out, file)))).toBe(digest);
   expect(replayDetectors(undefined).map((d) => d.name)).toEqual(["coordination-advisor"]);
 });
