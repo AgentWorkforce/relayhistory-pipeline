@@ -23,6 +23,32 @@ Live precision will be poor until the facts carry relay-message evidence and nor
 
 A new worker, `SERVICE=coordination-advisor`, built on the same `runWorker` pattern as `bob-costas` (`src/bob-costas/main.ts`, `src/shared/worker.ts`). Its side `tick` runs every `COORDINATION_ADVISOR_INTERVAL_SECONDS` (default `120`) for each org and workspace. It inherits the worker's live gate (ledger, marker, phase 2 and the sessions-function boundary), so a closed gate stops the scan as it stops every claim path. It needs a new `docker/entrypoint.sh` case.
 
+### Workspace wakes
+
+`COORDINATION_ADVISOR_TRIGGERS_ENABLED=true` switches the advisor to a durable queue keyed by
+org and workspace. Set the same flag on the fact projectors (hosted pipeline Lambda or self-hosted
+consumer) and the analysis runtime that publishes Relayfacts decisions and claims. Only the exact
+string `true` enables the flag. With it unset, the advisor uses the existing full candidate scan
+and producers skip marking. The worker's own enable flag, workspace allowlist (`*` for all), and
+M3-1 global and workspace `advisor` controls still apply.
+
+Fact projectors mark after publishing changed ClickHouse, Postgres, or staged Postgres facts.
+Analysis marks after successful decision and claim writes, including claim supersession. Marks run
+asynchronously on a separate connection. They coalesce by workspace, and a failed or dropped mark
+emits a warning with a count. An interrupted process can lose an in-flight mark.
+
+Triggered mode checks the queue every 10 seconds by default, using
+`COORDINATION_ADVISOR_INTERVAL_SECONDS` as an override. A tick leases up to ten dirty workspaces
+in queue order and reads up to 200 recent candidates per workspace through the existing tenant
+directory index. A successful scan clears its version. A newer mark stays queued. A failed scan
+retries after two minutes, and an abandoned lease expires after 15 minutes. A slow backstop pages
+through enabled advisor control rows and queues any workspace without a pending mark. It starts at
+worker startup and waits `COORDINATION_ADVISOR_BACKSTOP_SECONDS` (default 1800) after completing
+each sweep. The backstop and claimed scans use no cross-workspace directory query.
+
+The queue schema is in migration `20261206194818`. It stores tenant keys, timestamps, and queue
+tokens. The worker also runs its hourly advisory retention sweep.
+
 Each scan:
 
 1. **Candidate lanes.** Sessions whose session-directory `last_activity_at` is within the last 2 hours, grouped by `project_id`. Only sessions in the same project are paired.

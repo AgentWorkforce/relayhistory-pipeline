@@ -65,7 +65,7 @@ export async function advisorMain(env: Record<string, string | undefined>, io: A
     ...ADVISOR_WORKER,
     handlers: () => ({}),
     tick: advisorTick((db) => ({ store: sqlAdvisorStore(db, cfg.incarnation ? { incarnation: true } : {}), backend: backendFor(db), limits, sender, workspaces: cfg.workspaces,
-      ...(cfg.conflicts ? { conflicts: true } : {}) }), { intervalMs: cfg.intervalMs }),
+      ...(cfg.conflicts ? { conflicts: true } : {}) }), cfg),
   });
   return "ran";
 }

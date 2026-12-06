@@ -205,6 +205,23 @@
       "<owner>:EXECUTE",
       "service_role:EXECUTE"
     ],
+    "sessions.coordination_advisor_dirty_backstop_v1(text[],text,text,integer)": [
+      "<owner>:EXECUTE",
+      "service_role:EXECUTE"
+    ],
+    "sessions.coordination_advisor_dirty_claim_v1(text[],integer)": [
+      "<owner>:EXECUTE",
+      "service_role:EXECUTE"
+    ],
+    "sessions.coordination_advisor_dirty_finish_v1(text,text,uuid,uuid,boolean)": [
+      "<owner>:EXECUTE",
+      "service_role:EXECUTE"
+    ],
+    "sessions.coordination_advisor_dirty_mark_v1(text,text)": [
+      "<owner>:EXECUTE",
+      "service_role:EXECUTE",
+      "search_consumer_runtime:EXECUTE"
+    ],
     "sessions.coordination_advisor_output_facts_v1(text,text,timestamp with time zone,timestamp with time zone,text,integer)": [
       "<owner>:EXECUTE",
       "service_role:EXECUTE"

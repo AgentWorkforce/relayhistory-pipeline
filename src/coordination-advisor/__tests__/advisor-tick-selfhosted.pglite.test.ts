@@ -12,6 +12,7 @@ import { btree_gin } from "../../../packages/pipeline/node_modules/@electric-sql
 import { pg_trgm } from "../../../packages/pipeline/node_modules/@electric-sql/pglite/dist/contrib/pg_trgm.js";
 import { runMigrations, type MigrationClient, type MigrationProfile } from "../../hoopdb/migrate.ts";
 import type { SqlQuery } from "../../session-read-api/liveness.ts";
+import { MARK_ADVISOR_DIRTY_SQL } from "../../shared/advisor-dirty-marker.ts";
 import { InMemoryRelaySender } from "../relay-sender.ts";
 import { AdvisorLimits } from "../rubric.ts";
 import { advisorTick, scanOnce, sqlAdvisorStore } from "../scan.ts";
@@ -100,7 +101,8 @@ describe("coordination advisor tick on a SELFHOSTED migrate as the runtime role 
     const sender = new InMemoryRelaySender();
     const deps = () => ({ workspaces: "*" as const, store: sqlAdvisorStore(q), backend: postgresAdvisorBackend(q),
       limits: new AdvisorLimits({ pairCooldownMs: 0, sessionHourlyCap: 3 }), sender, conflicts: true });
-    await withoutLocker(() => advisorTick(() => deps(), { intervalMs: 1 })(q, now));
+    await q.query(MARK_ADVISOR_DIRTY_SQL, [ORG, WS]);
+    await withoutLocker(() => advisorTick(() => deps(), { intervalMs: 1, backstopEveryMs: 1_800_000 })(q, now));
     expect(errors).toEqual([]);
     expect(await rows()).toEqual([["fx-a", "high", "delivered"], ["fx-b", "high", "delivered"]]);
     expect(sender.sent).toHaveLength(2);

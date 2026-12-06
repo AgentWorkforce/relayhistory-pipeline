@@ -61,6 +61,7 @@ export const STREAM_READ_CEILING: Readonly<StreamReadLimits> = Object.freeze({
 });
 export { manifestUserId, readManifestRecords, projectedToNeonRow } from "../session-read-api/canonical-projection.ts";
 import * as zlib from "node:zlib";
+import type { AdvisorDirtyMarker } from "../shared/advisor-dirty-marker.ts";
 import { layoutComponent } from "../shared/layout-component.ts";
 import { errorFields, log } from "../shared/log.ts";
 import { PipelineError, type ManifestReader, type ObjectStore } from "../shared/vendor.ts";
@@ -161,6 +162,8 @@ export interface SearchIndexDeps {
    * Absent: no output facts function is called.
    */
   outputFactsStore?: (tx: SqlExecutor) => OutputFactsStore;
+  /** Marks a workspace after its facts publication has committed. */
+  markAdvisorDirty?: AdvisorDirtyMarker;
   /**
    * SEARCH_INDEX_STREAMING_ENABLED on (the default) only, in the self-host consumer (adapter
    * binding, no output facts), or SEARCH_INDEX_STREAMING_CH=1 (the hosted consumer Lambda,
@@ -619,8 +622,13 @@ async function captureSearchPreRead(scope: SessionScope, deps: SearchIndexDeps, 
 export async function indexSearchScope(scope: SessionScope, deps: SearchIndexDeps): Promise<SearchIndexResult> {
   // These paths need their existing transaction-bound service/facts/stream contracts. The flag is
   // accepted but deliberately leaves them on the byte-identical base path.
-  if (!deps.preRead || !deps.ch || deps.adapter || deps.staged || deps.stream || deps.outputFacts || deps.outputFactsStore)
-    return indexSearchScopeBase(scope, deps);
+  if (!deps.preRead || !deps.ch || deps.adapter || deps.staged || deps.stream || deps.outputFacts || deps.outputFactsStore) {
+    const result = indexSearchScopeBase(scope, deps);
+    if (!deps.markAdvisorDirty) return result;
+    const published = await result;
+    if (published.outputFacts && (published.outputFacts.inserted > 0 || published.outputFacts.deleted > 0)) deps.markAdvisorDirty(scope);
+    return published;
+  }
   const limits = { ...SEARCH_INDEX_DEFAULT_LIMITS, ...deps.limits };
   for (let attempt = 0; attempt < 2; attempt++) {
     const captured = await captureSearchPreRead(scope, deps, limits);

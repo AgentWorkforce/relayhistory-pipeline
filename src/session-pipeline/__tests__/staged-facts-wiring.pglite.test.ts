@@ -208,16 +208,21 @@ describe("staged output facts through the consumer wiring", () => {
 
   test("flag and facts on: a too-large scope runs staged, its facts equal the whole read's, no stage is left", async () => {
     const r = await bare();
-    const out = await r.pass({ ...FACTS, limits: STAGED_LIMITS, stream: UNLIMITED, staged: stagedOn() });
+    const marks: Array<[string, string]> = [];
+    const options = { ...FACTS, limits: STAGED_LIMITS, stream: UNLIMITED, staged: stagedOn(),
+      markAdvisorDirty: ({ orgId, workspaceId }: { orgId: string; workspaceId: string }) => { marks.push([orgId, workspaceId]); } };
+    const out = await r.pass(options);
     expect(out).toMatchObject({ complete: true, reasons: [] });
     expect(out.stream?.passes).toBeGreaterThanOrEqual(4); // passes 1-3 and the facts pass
     expect(out.outputFacts).toMatchObject({ complete: true, deleted: 0 });
     expect(out.outputFacts!.inserted).toBe(ref.events.length + ref.facts.length);
+    expect(marks).toEqual([[SCOPE.orgId, SCOPE.workspaceId]]);
     expect(await r.facts()).toEqual(ref);
     expect([await r.count("search_reconcile_runs_v1"), await r.count("staged_facts_runs_v1"), await r.count("staged_facts_v1")]).toEqual([0, 0, 0]);
     // Up to date: the next staged pass writes and deletes no facts.
-    const again = await r.pass({ ...FACTS, limits: STAGED_LIMITS, stream: UNLIMITED, staged: stagedOn() });
+    const again = await r.pass(options);
     expect(again.outputFacts).toMatchObject({ complete: true, inserted: 0, deleted: 0 });
+    expect(marks).toEqual([[SCOPE.orgId, SCOPE.workspaceId]]);
     expect(await r.facts()).toEqual(ref);
   }, 180_000);
 
