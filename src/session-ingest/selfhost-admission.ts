@@ -59,7 +59,7 @@
  * (admitMessage onRecords). A key with neither (found by a scan, written before a restart or by another replica, or a
  * re-sent upload hand-off) is a WILDCARD: it conflicts with every key of its machine directory until its decode
  * narrows it. No extra request is made for them (no GET, no decode during a scan). A key with more than
- * SESSION_TOKENS_MAX groups is a wildcard too (bounded memory).
+ * SESSION_TOKENS_MAX distinct tokens is a wildcard too (bounded memory).
  * The check runs in the single-threaded pump, before any tenant count is taken: a blocked key is skipped without
  * starting, holds nothing and never waits inside a slot, and unrelated keys behind it still fill the free slots. A
  * blocked due key RESERVES its sessions for the rest of that pump pass, so a younger key that overlaps it waits behind
@@ -83,7 +83,7 @@ import { ADMISSION_PHASE_FIELDS, log as sharedLog } from "../shared/log.ts";
 import { objectKey, type ObjectStore } from "../shared/vendor.ts";
 import { admitMessage, backoffSeconds, type AdmissionAction } from "./admission-consumer.ts";
 import { INBOX_NAMESPACE, pendingAdmissions, type AdmissionTenantHint } from "./async-admission.ts";
-import { manifestConflictTokens } from "./writer.ts";
+import { manifestConflictTokens, MAX_MANIFEST_CONFLICT_TOKENS } from "./writer.ts";
 import { lockAlertFields } from "./app.ts";
 import type { LogStreams } from "./ledger-log-admit.ts";
 import type { LogMaterializer } from "./ledger-log-materialize.ts";
@@ -111,8 +111,8 @@ export const USER_HINT_MAX = 100_000;
 /** onePerReceipt: the longest a sibling attempt waits for the in-flight attempt of its batch (10 min). */
 export const ONE_PER_RECEIPT_MAX_WAIT_MS = 600_000;
 
-/** serializeSessions: more distinct (source, session) groups than this and a key is a wildcard for its directory. */
-export const SESSION_TOKENS_MAX = 64;
+/** serializeSessions: more distinct manifest tokens than this and a key is a wildcard for its directory. */
+export const SESSION_TOKENS_MAX = MAX_MANIFEST_CONFLICT_TOKENS;
 const TOKEN = /^[0-9a-f]{16}$/;
 
 /** The dead-letter marker for one inbox object: the same path under the DLQ namespace. */
@@ -640,7 +640,7 @@ export function selfhostAdmissionConsumer(opts: SelfhostAdmissionOptions): Selfh
     else waiting.sort((a, b) => a[1].receivedAtMs - b[1].receivedAtMs);
     let next = Infinity;
     /** serializeSessions: sessions of due keys blocked in this pass (a younger overlapping key waits behind them). */
-    const reserved = sessionHolds ? new Map<string, Sessions>() : undefined;
+    const reserved = sessionHolds ? new Map<string, Set<string> | "*">() : undefined;
     for (const [key, entry] of waiting) {
       if (entry.notBefore > at) { next = Math.min(next, entry.notBefore); continue; }
       if (inflight.size >= opts.concurrency) break;
@@ -671,7 +671,9 @@ export function selfhostAdmissionConsumer(opts: SelfhostAdmissionOptions): Selfh
           if (at - h.startedAt < sessionWaitMs) { blocked = true; next = Math.min(next, h.startedAt + sessionWaitMs); }
         }
         if (blocked) {
-          reserved!.set(sessionDir, ahead === undefined ? mine : ahead === "*" || mine === "*" ? "*" : new Set([...ahead, ...mine]));
+          if (ahead === undefined) reserved!.set(sessionDir, mine === "*" ? "*" : new Set(mine));
+          else if (mine === "*") reserved!.set(sessionDir, "*");
+          else if (ahead !== "*") for (const token of mine) ahead.add(token);
           overlapWaiting!.add(key);
           continue;
         }

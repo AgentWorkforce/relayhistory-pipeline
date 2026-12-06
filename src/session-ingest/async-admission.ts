@@ -254,6 +254,8 @@ export async function decodeInbox(keyRoot: string, key: string, raw: Uint8Array)
 export interface AsyncAdmissionTarget {
   store: ObjectStore;
   keyRoot: string;
+  /** Self-host session scheduling only. Hosted and flag-off targets leave this absent. */
+  sessionHints?: true;
   /**
    * The queue send (hosted) or the self-host consumer's notify. `hint` is in-process only (the self-host
    * consumer's per-user tenant-cap hint); it is never part of the message, so the wire format is unchanged.
@@ -278,7 +280,8 @@ export async function enqueueAdmission(target: AsyncAdmissionTarget, tenant: Led
   const key = inboxKey(target.keyRoot, tenant, prepared.originId, prepared.receipt.receiptId, receivedAtMs, nonce);
   await target.store.put(objectKey(key), encodeInbox(tenant, prepared, receivedAtMs, journalSeq, consentCap), { ifNoneMatch: true, contentType: "application/zstd" });
   try {
-    await target.enqueue({ v: 1, kind: "ingest-admission", key }, { orgId: tenant.orgId, userId: tenant.userId, sessions: manifestConflictTokens(prepared.records) });
+    await target.enqueue({ v: 1, kind: "ingest-admission", key }, { orgId: tenant.orgId, userId: tenant.userId,
+      ...(target.sessionHints ? { sessions: manifestConflictTokens(prepared.records) } : {}) });
   } catch (error) {
     // Unacknowledged: retire the content now (best effort; a 503 means the client retries with a new attempt).
     await target.store.put(objectKey(key), TOMBSTONE, { contentType: "application/zstd" }).catch(() => {});

@@ -91,7 +91,8 @@ function edge(opts: { serialize?: boolean; concurrency?: number; maxAttempts?: n
     const origin = o.origin ?? "origin-1";
     const prepared = await prepareDelivery(TENANT, await batch(sessions.map((sid, i) => record({ record_id: `${batchId}-${i}`, session_id: sid, origin_id: origin })), { batch_id: batchId, origin_id: origin }));
     let key = "";
-    await enqueueAdmission({ store: s.store, keyRoot: ROOT, enqueue: async (m, h?: AdmissionTenantHint) => { key = m.key; if (o.hint !== false) c().notify(m.key, h); } }, TENANT, prepared, o.at ?? T0, 0);
+    await enqueueAdmission({ store: s.store, keyRoot: ROOT, ...(opts.serialize !== false ? { sessionHints: true as const } : {}),
+      enqueue: async (m, h?: AdmissionTenantHint) => { key = m.key; if (o.hint !== false) c().notify(m.key, h); } }, TENANT, prepared, o.at ?? T0, 0);
     return key;
   };
   const admitted = () => logged.filter((f) => f.route === "ingest.admission" && f.outcome === "admitted");
@@ -127,6 +128,15 @@ describe("writer conflict identity (writer.ts manifestConflictToken)", () => {
     // Distinct groups, first-seen order, one token per group.
     const recs = [{ source: "claude", session_id: "s1" }, { source: "claude", session_id: "s2" }, { source: "claude", session_id: "s1" }];
     expect(manifestConflictTokens(recs)).toEqual([manifestConflictToken("claude", "s1"), manifestConflictToken("claude", "s2")]);
+  });
+
+  test("high fan-out stops at the 65th distinct token and uses a wildcard", () => {
+    let inspected = 0;
+    const records = Array.from({ length: 500 }, (_, i) => ({
+      get source() { inspected++; return "claude"; }, session_id: `session-${i}`,
+    }));
+    expect(manifestConflictTokens(records)).toBeUndefined();
+    expect(inspected).toBe(65);
   });
 });
 
@@ -334,6 +344,23 @@ describe("SELFHOST_ADMISSION_SERIALIZE_SESSIONS=on, the async consumer", () => {
     for (const b of ["batch-h", "batch-wide", "batch-s2-0", "batch-s2-3", "batch-free"]) await committed(e, b);
   });
 
+  test("a deep queue of overlapping reservations still reaches a disjoint session at concurrency 8", async () => {
+    const e = edge({ concurrency: 8 });
+    await writeAuthority(e.base);
+    await e.put("batch-holder", ["sess-A"], { at: T0 });
+    for (let i = 0; i < 96; i++) await e.put(`batch-wait-${i}`, ["sess-A", `sess-B${i}`], { at: T0 + 1 + i });
+    await e.put("batch-free", ["sess-C"], { at: T0 + 200 });
+    e.hold();
+    void e.c().settle();
+    await until(() => e.c().status().inFlight === 2, "the holder and disjoint admission to start");
+    await quiet();
+    expect(e.heldSessions()).toEqual(["sess-A", "sess-C"]);
+    const stopping = e.c().stop();
+    e.open();
+    await stopping;
+    expect(e.c().sessionHolds()).toEqual({ directories: 0, keys: 0 });
+  });
+
   test("a retry releases the hold: the waiting key starts at once, with no scan, and nothing is left held", async () => {
     const e = edge();
     await writeAuthority(e.base);
@@ -429,7 +456,7 @@ describe("SELFHOST_ADMISSION_SERIALIZE_SESSIONS=on, the async consumer", () => {
       expect(typeof line[f]).toBe("number");
     }
     const text = JSON.stringify(e.logged);
-    for (const secret of ["sess-secret", key, TENANT.userId, TENANT.workspaceId, ...manifestConflictTokens([{ source: "claude", session_id: "sess-secret" }])]) expect(text).not.toContain(secret);
+    for (const secret of ["sess-secret", key, TENANT.userId, TENANT.workspaceId, ...(manifestConflictTokens([{ source: "claude", session_id: "sess-secret" }]) ?? [])]) expect(text).not.toContain(secret);
     expect(JSON.parse(logLine("info", "x", { admission_overlap_waiting: "sess-secret" })).admission_overlap_waiting).toBeUndefined();
     await e.drain();
   });

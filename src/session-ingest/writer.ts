@@ -433,16 +433,23 @@ export function manifestConflictToken(source: string, sessionId: string): string
   return sha256Hex(`${layoutComponent(source)}/${layoutComponent(sessionId)}`).slice(0, 16);
 }
 
-/** The distinct manifest conflict tokens of a batch's records (groupRecords' groups), in first-seen order. */
-export function manifestConflictTokens(records: readonly Pick<PreparedDeliveryRecord, "source" | "session_id">[]): string[] {
-  // One hash per distinct group (the request path computes this for every batch, whatever the flag).
-  const groups = new Map<string, string>();
+/** Above this many manifest targets, an in-process scheduler holds the whole machine directory. */
+export const MAX_MANIFEST_CONFLICT_TOKENS = 64;
+
+/** The distinct manifest conflict tokens of a batch, or undefined when the bound is exceeded. */
+export function manifestConflictTokens(records: readonly Pick<PreparedDeliveryRecord, "source" | "session_id">[]): string[] | undefined {
+  const groups = new Set<string>();
+  const tokens = new Set<string>();
   for (const record of records) {
     const g = recordGroupOf(record);
     const k = `${g.source}\u0000${g.sessionId}`;
-    if (!groups.has(k)) groups.set(k, manifestConflictToken(g.source, g.sessionId));
+    if (groups.has(k)) continue;
+    groups.add(k);
+    const token = manifestConflictToken(g.source, g.sessionId);
+    if (!tokens.has(token) && tokens.size === MAX_MANIFEST_CONFLICT_TOKENS) return undefined;
+    tokens.add(token);
   }
-  return [...new Set(groups.values())];
+  return [...tokens];
 }
 
 /**

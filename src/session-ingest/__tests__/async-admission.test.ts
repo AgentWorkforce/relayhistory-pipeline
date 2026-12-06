@@ -151,6 +151,26 @@ describe("request path", () => {
 });
 
 describe("inbox object", () => {
+  test("session hints are derived only for an opted-in self-host target", async () => {
+    const s = store();
+    const prepared = await prepareDelivery(TENANT, await batch([record({ record_id: "hint-opt-in", session_id: "session-1" })]));
+    const source = prepared.records[0]!.source;
+    let sourceReads = 0;
+    Object.defineProperty(prepared.records[0]!, "source", { get() { sourceReads++; return source; } });
+    const hints: unknown[] = [];
+    const enqueue = async (_message: AdmissionMessage, hint?: unknown) => { hints.push(hint); };
+    await enqueueAdmission({ store: s, keyRoot: "96bulls", enqueue }, TENANT, prepared, T0, 0);
+    const disabledReads = sourceReads;
+    sourceReads = 0;
+    await enqueueAdmission({ store: s, keyRoot: "96bulls", enqueue }, TENANT, prepared, T0 + 1, 0);
+    expect(sourceReads).toBe(disabledReads);
+    expect(hints.slice(0, 2)).toEqual([{ orgId: TENANT.orgId, userId: TENANT.userId }, { orgId: TENANT.orgId, userId: TENANT.userId }]);
+    sourceReads = 0;
+    await enqueueAdmission({ store: s, keyRoot: "96bulls", enqueue, sessionHints: true }, TENANT, prepared, T0 + 2, 0);
+    expect(sourceReads).toBe(disabledReads + 1);
+    expect(hints[2]).toMatchObject({ orgId: TENANT.orgId, userId: TENANT.userId, sessions: [expect.stringMatching(/^[0-9a-f]{16}$/)] });
+  });
+
   test("is scrubbed at rest, bound to its key, and refuses a re-pointed or tampered object", async () => {
     const s = store();
     const b = await batch([record({ record_id: "r1", payload: { text: "export AWS_SECRET_ACCESS_KEY=abcdEFGHijklMNOPqrstUVWXyz0123456789abcd", ts_ms: 1_761_955_200_000 } })]);
