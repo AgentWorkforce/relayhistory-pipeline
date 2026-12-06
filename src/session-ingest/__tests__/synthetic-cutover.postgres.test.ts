@@ -19,6 +19,7 @@ import { fixtureS3 } from "./hold-harness/s3.ts";
 import { postgresBackend } from "../../../e2e/cutover/backend.ts";
 import { SIZE_CI, SIZE_REPRESENTATIVE } from "../../../e2e/cutover/fixture.ts";
 import { reportMarkdown, runCutoverQualification, type CutoverReport } from "../../../e2e/cutover/harness.ts";
+import { defaultHeads } from "../../../e2e/cutover/heads.ts";
 
 setDefaultTimeout(3_600_000);
 const pgUrl = fixturePgUrl(), s3 = fixtureS3();
@@ -36,8 +37,9 @@ afterAll(() => {
     writeFileSync(join(dir, `${name}.md`), reportMarkdown(r));
   }
 });
-const run = async (o: { erasures: "injected" | "empty" | "direct"; simulatePending?: boolean }) => {
-  const r = await runCutoverQualification({ size, ...o, backend: () => postgresBackend({ pgUrl: pgUrl!, s3: s3!, ...(major ? { expectMajor: major } : {}) }) });
+const run = async (o: { erasures: "injected" | "empty" | "direct"; simulatePending?: boolean; markerTool?: "landed" | "standin" }) => {
+  const { markerTool, ...rest } = o;
+  const r = await runCutoverQualification({ size, ...rest, heads: defaultHeads({ simulatePending: o.simulatePending, markerTool }), backend: () => postgresBackend({ pgUrl: pgUrl!, s3: s3!, ...(major ? { expectMajor: major } : {}) }) });
   reports.push(r);
   return r;
 };
@@ -47,8 +49,14 @@ const THROUGH_MARKER = { seed: "PASS", "rearm.list": "PASS", "hold.install": "PA
   "reshard.verify": "PASS", marker: "PASS", "marker.verify": S3_OPEN, drain: "FAIL drain_not_materialized+s3_admits_before_bridge_complete" };
 
 describe.skipIf(!pgUrl || !s3)("synthetic per-org cutover on PostgreSQL + MinIO", () => {
-  test("injected erasures: S3 open from the marker, backlog unmaterialized, release blocked on the generation proof", async () => {
+  test("injected erasures, landed marker: refused marker_sql_controls_moved", async () => {
     const r = await run({ erasures: "injected" });
+    expect(statuses(r)).toMatchObject({ marker: "FAIL marker_sql_controls_moved", drain: "SKIP", release: "SKIP" });
+    expect(r.verdict).toBe("NOT_QUALIFIED");
+  });
+
+  test("injected erasures, stand-in marker: S3 open from the marker, backlog unmaterialized, release blocked on the generation proof", async () => {
+    const r = await run({ erasures: "injected", markerTool: "standin" });
     expect(r.backend).toMatch(/^pg1[5-9]\+minio$/);
     expect(statuses(r)).toEqual({ ...THROUGH_MARKER, release: "BLOCKED erasure_generation_unproven", admission: "SKIP", publication: "SKIP", reads: "SKIP" });
     expect(r.verdict).toBe("NOT_QUALIFIED");
@@ -61,6 +69,7 @@ describe.skipIf(!pgUrl || !s3)("synthetic per-org cutover on PostgreSQL + MinIO"
 
   test("empty window: release commits through the stand-in bridge with an upload in flight still admitted", async () => {
     const r = await run({ erasures: "empty" });
+    expect(r.marker).toMatchObject({ tool: "landed", verdict: "written" });
     expect(statuses(r)).toEqual({ ...THROUGH_MARKER, release: S3_OPEN, admission: "PASS", publication: "FAIL publication_not_exercised", reads: "FAIL old_events_not_canonical" });
     expect(r.erasures.history_since_install).toEqual({});
     // Deterministic ordering: the in-flight writer was parked inside admission before the release committed.
@@ -73,14 +82,15 @@ describe.skipIf(!pgUrl || !s3)("synthetic per-org cutover on PostgreSQL + MinIO"
 
   test("direct org: pre-install upload, parked writer, unrecorded direct controls refuse the release", async () => {
     const r = await run({ erasures: "direct" });
-    expect(statuses(r)).toMatchObject({ "direct.enroll": "PASS", "hold.install": S3_OPEN, marker: "FAIL marker_conflict", release: "FAIL direct_erasure_unrecorded" });
+    expect(statuses(r)).toMatchObject({ "direct.enroll": "PASS", "hold.install": S3_OPEN, marker: "PASS", release: "FAIL direct_erasure_unrecorded" });
+    expect(r.marker).toMatchObject({ tool: "landed", verdict: "present" });
     expect(r.direct).toMatchObject({ preinstall_upload: "accepted", parked_writer: { authority_read_before_park: true, outcome: "accepted" },
       mirrored_reset: { s3_applied: true, history_rows: 0 }, empty_window_release_would_commit: true });
     expect(r.verdict).toBe("NOT_QUALIFIED");
   });
 
   test("injected erasures, simulated pending heads: timings only, NOT_QUALIFIED", async () => {
-    const r = await run({ erasures: "injected", simulatePending: true });
+    const r = await run({ erasures: "injected", simulatePending: true, markerTool: "standin" });
     expect(statuses(r)).toMatchObject({ release: S3_OPEN, admission: "PASS", publication: "FAIL publication_not_exercised", reads: "FAIL old_events_not_canonical" });
     expect(r.verdict).toBe("NOT_QUALIFIED");
   });

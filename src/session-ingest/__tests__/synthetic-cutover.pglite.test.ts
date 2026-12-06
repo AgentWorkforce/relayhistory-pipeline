@@ -27,8 +27,17 @@ const THROUGH_MARKER = { seed: "PASS", "rearm.list": "PASS", "hold.install": "PA
   "reshard.verify": "PASS", marker: "PASS", "marker.verify": S3_OPEN, drain: "FAIL drain_not_materialized+s3_admits_before_bridge_complete" };
 
 describe("synthetic per-org cutover qualification (PGlite)", () => {
-  test("injected erasures: S3 open from the marker, backlog unmaterialized, release blocked on the generation proof", async () => {
+  test("injected erasures, landed marker: the no-hold marker tool refuses the org (controls since the catch-up)", async () => {
     const r = await runCutoverQualification({ size: SIZE_CI });
+    expect(statuses(r)).toEqual({ seed: "PASS", "rearm.list": "PASS", "hold.install": "PASS", full: "PASS", "seal.bind": "PASS", catchup: "PASS",
+      "reshard.verify": "PASS", marker: "FAIL marker_sql_controls_moved", "marker.verify": "SKIP", drain: "SKIP", release: "SKIP", admission: "SKIP", publication: "SKIP", reads: "SKIP" });
+    expect(r.marker).toMatchObject({ tool: "landed", verdict: "refused:marker_sql_controls_moved" });
+    expect(r.verdict).toBe("NOT_QUALIFIED");
+    expect(r.first_failure).toMatchObject({ step: "marker", code: "marker_sql_controls_moved" });
+  });
+
+  test("injected erasures, stand-in marker: S3 open from the marker, backlog unmaterialized, release blocked on the generation proof", async () => {
+    const r = await runCutoverQualification({ size: SIZE_CI, heads: defaultHeads({ markerTool: "standin" }) });
     expect(statuses(r)).toEqual({ ...THROUGH_MARKER, release: "BLOCKED erasure_generation_unproven", admission: "SKIP", publication: "SKIP", reads: "SKIP" });
     expect(r.verdict).toBe("NOT_QUALIFIED");
     expect(r.first_failure).toMatchObject({ step: "marker.verify", code: "s3_admits_before_bridge_complete" });
@@ -54,6 +63,9 @@ describe("synthetic per-org cutover qualification (PGlite)", () => {
 
   test("empty window: release commits through the stand-in bridge with an upload in flight still admitted", async () => {
     const r = await runCutoverQualification({ size: SIZE_CI, erasures: "empty" });
+    // The landed no-hold marker tool wrote the marker after its full proof (SQL unchanged, population covered).
+    expect(r.marker).toMatchObject({ tool: "landed", verdict: "written" });
+    expect((r.marker!.summary as { sql: string; population: { missing: number; covered: number } })).toMatchObject({ sql: "unchanged", population: { missing: 0 } });
     expect(statuses(r)).toEqual({ ...THROUGH_MARKER, release: S3_OPEN, admission: "PASS", publication: "FAIL publication_not_exercised", reads: "FAIL old_events_not_canonical" });
     expect(r.erasures.history_since_install).toEqual({});
     // Deterministic ordering: the in-flight writer was parked inside admission before the release committed.
@@ -71,7 +83,7 @@ describe("synthetic per-org cutover qualification (PGlite)", () => {
   });
 
   test("simulated pending heads: timings only, still NOT_QUALIFIED", async () => {
-    const r = await runCutoverQualification({ size: SIZE_CI, simulatePending: true });
+    const r = await runCutoverQualification({ size: SIZE_CI, simulatePending: true, heads: defaultHeads({ simulatePending: true, markerTool: "standin" }) });
     expect(statuses(r)).toMatchObject({ release: S3_OPEN, admission: "PASS", publication: "FAIL publication_not_exercised", reads: "FAIL old_events_not_canonical" });
     expect(r.simulated).toBe(true);
     expect(r.verdict).toBe("NOT_QUALIFIED");
@@ -79,7 +91,7 @@ describe("synthetic per-org cutover qualification (PGlite)", () => {
   });
 
   test("an erasure the replay never saw refuses the release, though its kind is replayed (erasure_unaccounted)", async () => {
-    const r = await runCutoverQualification({ size: SIZE_CI, simulatePending: true, unreplayedErasure: true });
+    const r = await runCutoverQualification({ size: SIZE_CI, simulatePending: true, unreplayedErasure: true, heads: defaultHeads({ simulatePending: true, markerTool: "standin" }) });
     expect(statuses(r)).toMatchObject({ release: "FAIL erasure_unaccounted", admission: "SKIP" });
     expect(r.timeline.release_committed_ms).toBeNull();
     expect(r.inflight_barrier).toBeNull(); // the coverage check refuses before any in-flight probe
@@ -88,7 +100,7 @@ describe("synthetic per-org cutover qualification (PGlite)", () => {
   test("direct org: pre-install direct upload, writer parked before install completes in the hold, unrecorded direct controls", async () => {
     const r = await runCutoverQualification({ size: SIZE_CI, erasures: "direct" });
     expect(statuses(r)).toEqual({ seed: "PASS", "direct.enroll": "PASS", "rearm.list": "PASS", "hold.install": S3_OPEN, full: "PASS", "seal.bind": "PASS",
-      catchup: "PASS", "reshard.verify": "PASS", marker: "FAIL marker_conflict", "marker.verify": S3_OPEN,
+      catchup: "PASS", "reshard.verify": "PASS", marker: "PASS", "marker.verify": S3_OPEN,
       drain: "FAIL drain_reset_margin_pending+drain_not_materialized+s3_admits_before_bridge_complete",
       release: "FAIL direct_erasure_unrecorded", admission: "SKIP", publication: "SKIP", reads: "SKIP" });
     expect(r.direct).toMatchObject({
@@ -101,6 +113,9 @@ describe("synthetic per-org cutover qualification (PGlite)", () => {
       empty_window_release_would_commit: true,
     });
     expect(r.direct!.parked_writer.effects).toEqual(["batch_record", "owner_stub", "canonical"]);
+    // The landed marker tool answers `present` for the existing valid marker, before any of its proofs (counts all 0).
+    expect(r.marker).toMatchObject({ tool: "landed", verdict: "present" });
+    expect((r.marker!.summary as { population: { expected: number }; controls: { users: number } })).toMatchObject({ population: { expected: 0 }, controls: { users: 0 } });
     expect(r.timeline.release_committed_ms).toBeNull();
     expect(r.verdict).toBe("NOT_QUALIFIED");
   });
@@ -109,6 +124,8 @@ describe("synthetic per-org cutover qualification (PGlite)", () => {
     const h = defaultHeads();
     expect(allLanded(h)).toBe(false);
     for (const k of ["userEraseReplay", "sessionEraseReplay", "s3HoldRefusal", "publication"] as const) expect(h[k].integration).toBe("pending");
+    expect(h.markerExecute.integration).toBe("landed");
+    expect(defaultHeads({ markerTool: "standin" }).markerExecute.integration).toBe("standin");
     expect(defaultHeads({ simulatePending: true }).userEraseReplay.integration).toBe("simulated");
     expect(defaultHeads({ simulatePending: true }).s3HoldRefusal.integration).toBe("pending");
   });

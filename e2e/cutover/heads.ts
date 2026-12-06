@@ -25,6 +25,7 @@ import { createHash } from "node:crypto";
 import { objectKey, readAll, isObjectStoreError, type ObjectStore } from "../../src/shared/vendor.ts";
 import { orgFenceAuthorityKey, s3Ledger, s3LedgerObjects, s3LedgerKeys, validOrgFenceAuthority, isDeleted, type OrgFenceAuthorityDoc } from "../../src/session-ingest/ledger-s3.ts";
 import type { LedgerTenant } from "../../src/session-ingest/ledger.ts";
+import { MARKER_ATTESTATIONS, markerRunPassed, runFenceAuthorityMarker, type MarkerEvidence, type MarkerSummary } from "../../src/session-ingest/fence-authority-marker.ts";
 
 export type Integration = "landed" | "standin" | "pending" | "simulated";
 
@@ -51,6 +52,11 @@ export type ReplayItem =
 
 export interface ReplayReceipt { kind: ReplayItem["kind"]; outcome: "replayed" | "mirrored" | "simulated"; hash: string }
 
+/** The landed marker tool refused the org (its closed code): no marker written. */
+export class MarkerRefused extends Error {
+  constructor(readonly code: string, readonly summary: MarkerSummary | null) { super(code); this.name = "MarkerRefused"; }
+}
+
 /** marker-execute found a marker this epoch cannot own (no publication identity bound to it): never overwritten. */
 export class MarkerConflict extends Error {
   constructor(readonly code = "marker_conflict") { super(code); this.name = "MarkerConflict"; }
@@ -61,7 +67,7 @@ export interface Adapter<A extends unknown[], R> { head: string; integration: In
 export interface CutoverHeads {
   holdInstall: Adapter<[CutoverContext, string], { epoch: string }>;
   holdSealBind: Adapter<[CutoverContext, string, { run: string; startedMs: number; receiptSha256: string }], { fenceAtMs: number }>;
-  markerExecute: Adapter<[CutoverContext, string, { catchupReceiptSha256: string; writtenAtMs: number }], { markerKey: string }>;
+  markerExecute: Adapter<[CutoverContext, string, { catchupReceiptSha256: string; writtenAtMs: number; evidence: MarkerEvidence }], { markerKey: string; verdict: "written" | "present"; summary?: MarkerSummary }>;
   userEraseReplay: Adapter<[CutoverContext, string, Extract<ReplayItem, { kind: "user_erase" }>], ReplayReceipt>;
   sessionEraseReplay: Adapter<[CutoverContext, string, Extract<ReplayItem, { kind: "session_erase" }>], ReplayReceipt>;
   /** A user's own selection deletion: mirrored to the S3 fence at write time (controlMirror on); verified, not replayed. */
@@ -87,8 +93,28 @@ const S3HOLD = "release-path head: S3 admission fenced through bridge_complete (
 const PUBLICATION = "search publication (publication job / buffered search feed)";
 
 /** The default adapters: stand-ins where main has the primitives, refusals where only the head can prove it. */
-export function defaultHeads(opts: { simulatePending?: boolean } = {}): CutoverHeads {
+export function defaultHeads(opts: { simulatePending?: boolean; markerTool?: "landed" | "standin" } = {}): CutoverHeads {
   const sim = opts.simulatePending === true;
+  const landedMarker: CutoverHeads["markerExecute"] = {
+    head: "backlog-ops marker-execute: src/session-ingest/fence-authority-marker.ts runFenceAuthorityMarker (main 3e1ce0709, the no-hold marker)",
+    integration: "landed",
+    todo: "the landed tool is the NO-HOLD marker (owner decisions 253024802855415808, 253029345053110272); the harness still commits the hold's _marker_attempt first (stand-in, hold path)",
+    run: async (c, epoch, m) => {
+      // Hold path only (stand-in): the attempt the 062320 state machine needs before a release. The landed tool
+      // itself knows no hold.
+      await c.sql.query("SELECT sessions.ingest_org_admission_hold_marker_attempt($1, $2::uuid, $3)", [c.org, epoch, m.catchupReceiptSha256]);
+      let summary: MarkerSummary;
+      try {
+        summary = await runFenceAuthorityMarker({ store: c.store, keyRoot: c.keyRoot, orgs: [c.org], execute: true, attested: [...MARKER_ATTESTATIONS],
+          sql: c.sql, evidence: m.evidence });
+      } catch (e) { throw new MarkerRefused(String((e as { code?: unknown }).code ?? "marker_run_error"), null); }
+      if (!markerRunPassed(summary)) {
+        const code = Object.entries(summary.refused_codes).find(([, n]) => n > 0)?.[0] ?? `marker_sql_${summary.sql}`;
+        throw new MarkerRefused(code, summary);
+      }
+      return { markerKey: orgFenceAuthorityKey(c.keyRoot, c.org), verdict: summary.orgs_present > 0 ? "present" : "written", summary };
+    },
+  };
   return {
     holdInstall: {
       head: WAVE, integration: "standin",
@@ -108,7 +134,7 @@ export function defaultHeads(opts: { simulatePending?: boolean } = {}): CutoverH
         return { fenceAtMs: Number(r.rows[0]!.f) };
       },
     },
-    markerExecute: {
+    markerExecute: opts.markerTool === "standin" ? {
       head: WAVE, integration: "standin",
       todo: "replace with marker-execute (attestations, publication identity, the erasure-class SHARED key around the PUT, adoption on retry)",
       run: async (c, epoch, m) => {
@@ -125,9 +151,9 @@ export function defaultHeads(opts: { simulatePending?: boolean } = {}): CutoverH
         await c.store.put(objectKey(key), new TextEncoder().encode(JSON.stringify(doc)), { contentType: "application/json", ifNoneMatch: true });
         const back = JSON.parse(new TextDecoder().decode(await readAll(await c.store.get(objectKey(key)))));
         if (!validOrgFenceAuthority(back) || back.orgId !== c.org) throw new HeadPending("marker_readback_invalid", WAVE);
-        return { markerKey: key };
+        return { markerKey: key, verdict: "written" as const };
       },
-    },
+    } : landedMarker,
     userEraseReplay: {
       head: GEN, integration: sim ? "simulated" : "pending",
       todo: "call the generation-proof head: bytes_verified + userGenerationBoundary, then resetUploadedSessions + eraseLogPayloads with a create-only receipt",

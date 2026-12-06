@@ -26,7 +26,8 @@ import type { LedgerTenant } from "../../src/session-ingest/ledger.ts";
 import type { ObjectStore } from "../../src/shared/vendor.ts";
 
 export const KEY_ROOT = "96bulls";
-export const ORG = "org-synth-cutover";
+/** A synthetic lowercase-UUID org (the landed marker tool refuses any other org shape, marker_scope). */
+export const ORG = "5ce0a1e5-0005-4c00-8000-00000000c0de";
 export const WORKSPACE = "ws-synth-cutover";
 export const SOURCE = "claude";
 

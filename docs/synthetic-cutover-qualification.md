@@ -165,8 +165,10 @@ ledger with a valid per-org marker in place before the install. Every check of t
 - At `seal.bind`, the user reset goes through the real mirrored control (`withSqlControlMirror`, S3 first, then
   SQL). An S3-only reset is the negative control. For each, the harness records whether S3 applied it and how many
   062340 history rows it produced.
-- `marker` preserves the existing marker. The stand-in writes no publication identity, so the marker cannot be
-  adopted and the step fails with `marker_conflict`. It never overwrites the marker.
+- `marker` preserves the existing marker; nothing overwrites it.
+  - The landed tool answers `present` for any valid marker naming the org, whoever wrote it, and the step passes.
+  - The stand-in (`markerTool: "standin"`) writes no publication identity, so it cannot adopt the marker and fails
+    with `marker_conflict`.
 - `release` tries the empty-window release (`_release ... 'erasure_window_empty', 0`) inside a transaction that is
   rolled back. It then refuses fail-closed with `direct_erasure_unrecorded` when a direct control applied in S3 has
   no history row.
@@ -190,8 +192,18 @@ On main (pinned by both suites):
 Each head is one adapter. Integrating a head means replacing the adapter's `run` with the head's entry point and
 setting `integration: "landed"`.
 
-- `holdInstall`, `holdSealBind`, `markerExecute`, `bridgeRelease`: sessions-wave-tooling's held modes. Today each is
-  a stand-in that keeps to the documented contract over the SQL functions on main.
+- `markerExecute`: **landed**. It calls main's `runFenceAuthorityMarker`, the backlog-ops marker-execute from
+  `3e1ce0709`, with the evidence the credential step would bind:
+  - the catch-up's fingerprint and its created_at;
+  - the merged revision count;
+  - a fresh pass receipt from the serving re-arm sweeper. The harness writes this receipt with a real non-dry
+    `sweepRearmMarkers` pass and `writeRearmPassReceipt`, against a synthetic serving-sweeper expectation.
+
+  The landed tool is the no-hold marker (owner decisions `253024802855415808` and `253029345053110272`). The harness
+  still commits the hold's `_marker_attempt` first, because its hold path is a stand-in. `defaultHeads({ markerTool:
+  "standin" })` keeps the old stand-in for the release-path checks that must get past the marker.
+- `holdInstall`, `holdSealBind`, `bridgeRelease`: sessions-wave-tooling's held modes. Today each is a stand-in that
+  keeps to the documented contract over the SQL functions on main.
 - `userEraseReplay`: sessions-erase-generation-proof. Pending today: it refuses `erasure_generation_unproven`.
 - `sessionEraseReplay`: hard-delete-owner's 062360 manifest. Pending today: it refuses `session_manifest_missing`.
 - `selectionReplay`: checks that a user deletion made during the hold is in the S3 fence (controlMirror on).
@@ -202,6 +214,16 @@ setting `integration: "landed"`.
 - `publication`: a real publication of drained sessions. Pending today: it refuses `publication_not_exercised`.
 
 ## What main does today (pinned by both suites, PGlite and PostgreSQL)
+
+**With the landed marker** (`3e1ce0709`):
+- **empty:** the tool writes the marker after its full proof: SQL unchanged since the catch-up, the whole revision
+  population covered in the S3 index, a fresh sweeper pass and no pending controls.
+- **injected:** the tool refuses with `marker_sql_controls_moved`, because the in-hold controls are newer than the
+  catch-up margin. That is its contract (rerun the catch-up), and the run stops at the marker.
+- **direct:** for the pre-existing valid marker the tool answers `present` before any proof, with every count at 0.
+  The S3 resets made during the hold are therefore never checked by the marker step.
+
+The rest of this section describes the downstream steps, with the stand-in marker where the landed one refuses.
 
 - **S3 admission is open from the marker** through the committed `bridge_complete`. Every S3 probe is accepted,
   including the in-flight one. The S3 consumer serves an org as soon as its marker exists and never reads the SQL

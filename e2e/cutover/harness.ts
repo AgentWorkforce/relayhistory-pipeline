@@ -36,11 +36,12 @@ import { backfillUploadFences, type BackfillSummary } from "../../src/session-in
 import { exportAcceptedStages } from "../../src/session-ingest/accepted-stage-export.ts";
 import { drainBufferedBatches } from "../../src/session-ingest/buffered-drain.ts";
 import { reshardRevisions } from "../../src/session-ingest/revision-reshard.ts";
-import { sweepRearmMarkers, rearmScopes } from "../../src/session-ingest/rearm-sweeper.ts";
+import { sweepRearmMarkers, rearmScopes, rearmScopeHash } from "../../src/session-ingest/rearm-sweeper.ts";
+import { rearmBucketHash, writeRearmPassReceipt, type RearmPassExpectation } from "../../src/session-ingest/rearm-sweeper-receipt.ts";
 import { orgFenceAuthorityKey, s3Ledger, s3LedgerKeys, s3LedgerObjects, validOrgFenceAuthority, withSqlControlMirror } from "../../src/session-ingest/ledger-s3.ts";
 import { sqlLedger } from "../../src/session-ingest/ledger-sql.ts";
 import { generation } from "../../src/session-ingest/__tests__/privacy-authority-support.ts";
-import { HeadPending, MarkerConflict, allLanded, defaultHeads, integrationSummary, type CutoverContext, type CutoverHeads, type ReplayItem, type ReplayReceipt } from "./heads.ts";
+import { HeadPending, MarkerConflict, MarkerRefused, allLanded, defaultHeads, integrationSummary, type CutoverContext, type CutoverHeads, type ReplayItem, type ReplayReceipt } from "./heads.ts";
 import type { Backend } from "./backend.ts";
 import { KEY_ROOT, MIN_USERS, ORG, SIZE_CI, SOURCE, WORKSPACE, originOfSession, originsOf, openFixture, sessionOf, tenantOf, text, userId, type FixtureSize, type Fx } from "./fixture.ts";
 
@@ -104,6 +105,8 @@ export interface CutoverReport {
   first_failure: { step: string; status: StepStatus; code: string | null; assertion: string | null } | null;
   /** What this run does not cover, stated in every receipt (pending adapters and unbuilt checks). */
   uncovered: string[];
+  /** The marker step's tool, verdict (written, present, refused:<code>) and the landed tool's counts-only summary. */
+  marker: { tool: string; verdict: string; summary: unknown } | null;
   /** direct scenario only: the pre-existing marker, the pre-install upload, the parked writer and the direct controls. */
   direct: null | {
     preinstall_upload: string | null;
@@ -163,6 +166,15 @@ const PLAN = {
   live: [6, 7] as const,
   /** direct scenario: the user with the pre-install direct upload and the parked writer; the reset users. */
   directUser: 7, mirroredResetUser: 3, s3OnlyResetUser: 5,
+};
+
+/** The synthetic serving re-arm sweeper (the marker's expectation; protected variables in production). */
+const SWEEPER = {
+  bucket: "synthetic-bucket",
+  gitSha: "5ce0a1e500000000000000000000000000000005",
+  get expectation(): RearmPassExpectation {
+    return { orgs: [ORG], bucket: this.bucket, ledgerBucket: null, writer: { namespace: "synthetic", cronJobName: "rearm-sweeper" }, revisions: { gitShas: [this.gitSha] } };
+  },
 };
 
 export async function runCutoverQualification(opts: RunOptions = {}): Promise<CutoverReport> {
@@ -339,7 +351,8 @@ export async function runCutoverQualification(opts: RunOptions = {}): Promise<Cu
   }
 
   let epoch = "", fullStartedMs = 0, fullReceipt = "", catchupCreatedMs = 0, catchupReceipt = "";
-  let full: BackfillSummary | null = null;
+  let full: BackfillSummary | null = null, catchupSummary: BackfillSummary | null = null;
+  let markerOutcome: { tool: string; verdict: string; summary: unknown } | null = null;
   let drainAlreadyStored = 0, drainWritten = 0;
   let inflightBarrier: CutoverReport["inflight_barrier"] = null;
   let direct: CutoverReport["direct"] = null;
@@ -366,7 +379,12 @@ export async function runCutoverQualification(opts: RunOptions = {}): Promise<Cu
       await fx.selectionDeletion(...PLAN.preSelection); bump(before, "selection_deletion");
       await fx.sessionErasureFence(...PLAN.preSessionFence); bump(before, "session_erasure_fence");
       obs.push(`${sizeOut.batches} buffered batches, ${sizeOut.records} records, ${sizeOut.sessions} sessions, ${sizeOut.staged_bytes} staged bytes in ${sizeOut.buffered_stages} stages`);
-      obs.push(`pre-hold erasures: ${JSON.stringify(before)}`);
+      // The backlog's history: the pre-hold controls happened long before this cutover. Their SQL stamps are moved an hour
+      // back (the landed marker refuses a control stamped within BACKLOG_OPS_CATCHUP_MARGIN_MS of the catch-up, as it
+      // should for a real one), BEFORE the install, so the 062340 window never sees these updates.
+      await fx.db.query("UPDATE sessions.upload_deletions SET deleted_at = deleted_at - interval '1 hour' WHERE org_id = $1", [ORG]);
+      await fx.db.query("UPDATE sessions.upload_resets SET reset_at = reset_at - interval '1 hour' WHERE org_id = $1", [ORG]);
+      obs.push(`pre-hold erasures: ${JSON.stringify(before)} (their SQL control stamps moved 1 h back: backlog history)`);
       await liveUploads("seed", "sql");
     });
 
@@ -404,6 +422,19 @@ export async function runCutoverQualification(opts: RunOptions = {}): Promise<Cu
       const pass = await sweepRearmMarkers({ store: fx.store, eraser: { eraseStep: refuse, verifyErased: refuse } as never }, { keyRoot: KEY_ROOT, bucket: "synthetic-bucket", orgs: [ORG], dryRun: true });
       must(pass.complete && pass.counts.failed === 0, "rearm_pass_incomplete", `dry pass complete=${pass.complete} failed=${pass.counts.failed}`);
       obs.push(`${scopes.length} scope(s), ${markers} pending re-arm marker(s); dry pass listed ${pass.counts.listed}, would erase ${pass.counts.wouldErase}`);
+      // The serving sweeper's pass receipt the landed marker requires (rearmSweeper "live"): a real, complete, non-dry
+      // sweepRearmMarkers pass over the org, then the receipt built exactly as rearm-sweeper-main.ts builds it, with a
+      // synthetic serving workload (the expectation below). With no marker pending the eraser is never called.
+      const startedAtMs = Date.now();
+      const real = await sweepRearmMarkers({ store: fx.store, eraser: { eraseStep: refuse, verifyErased: refuse } as never }, { keyRoot: KEY_ROOT, bucket: SWEEPER.bucket, orgs: [ORG], dryRun: false });
+      must(real.complete && real.counts.failed === 0 && real.counts.listed === 0, "rearm_pass_not_clean", JSON.stringify(real.counts));
+      const write = await writeRearmPassReceipt(fx.store, { v: 1, kind: "rearm-sweeper-pass", enabled: true, dryRun: false, complete: true, fromStart: true, failures: 0,
+        startedAtMs, finishedAtMs: Math.max(Date.now(), startedAtMs), scopeHash: rearmScopeHash(scopes), scopes: scopes.length, keyRoot: KEY_ROOT,
+        bucketHash: rearmBucketHash(SWEEPER.bucket), revision: { gitSha: SWEEPER.gitSha }, org: ORG,
+        workload: { namespace: SWEEPER.expectation.writer.namespace, cronJobName: SWEEPER.expectation.writer.cronJobName, jobName: `${SWEEPER.expectation.writer.cronJobName}-29000001`, jobUid: "5ce0a1e5-0000-4000-8000-000000000b01" },
+        counts: real.counts });
+      must(write !== "contended", "rearm_receipt_contended");
+      obs.push(`sweeper pass (non-dry, complete) and its receipt written for the org (${write})`);
       // TODO(sessions-wave-tooling): bind freshSweeperPass / verifySweeperPass for the org (rearmSweeper "live" attestation).
     });
 
@@ -494,6 +525,7 @@ export async function runCutoverQualification(opts: RunOptions = {}): Promise<Cu
       const c = await backfillUploadFences({ sql: { query: (q, p) => fx.db.query(q, p as never) as never }, store: fx.store, keyRoot: KEY_ROOT, dryRun: false, orgs: [ORG], revisionsSinceMs: since });
       must(Object.values(c.sections).every((s) => s === "complete") && c.fences.failed + c.ownership.failed + c.revisions.failed === 0, "catchup_incomplete", JSON.stringify(c.sections));
       must(c.revisions_since_ms === since, "catchup_since_mismatch");
+      catchupSummary = c;
       catchupReceipt = JSON.stringify({ kind: "backfill-catchup-execute", run: "synthetic-catchup-1", created_ms: catchupCreatedMs, full_run: "synthetic-full-1", scope: [ORG], summary: c });
       obs.push(`since FULL start - 15 min; revision rows ${c.revisions.rows}, owned lazy slots ${c.revisions.slot_rows} (in full), merged ${c.revisions.merged}; fences ${c.fences.created + c.fences.updated + c.fences.unchanged}`);
       await liveUploads("catchup", "sql");
@@ -509,9 +541,17 @@ export async function runCutoverQualification(opts: RunOptions = {}): Promise<Cu
     // ---- marker ----------------------------------------------------------------------------------------------------
     await step("marker", async (obs, fail) => {
       try {
-        await heads.markerExecute.run(ctx, epoch, { catchupReceiptSha256: sha(enc.encode(catchupReceipt)), writtenAtMs: Date.now() });
-        obs.push("marker_attempted committed before the PUT; marker written create-only and read back");
+        const evidence = { fingerprint: catchupSummary!.fingerprint, revisionsWritten: full!.revisions.merged + catchupSummary!.revisions.merged,
+          catchupCreatedMs, rearm: SWEEPER.expectation, rearmMaxAgeMs: 3_600_000 };
+        const r = await heads.markerExecute.run(ctx, epoch, { catchupReceiptSha256: sha(enc.encode(catchupReceipt)), writtenAtMs: Date.now(), evidence });
+        markerOutcome = { tool: heads.markerExecute.integration, verdict: r.verdict, summary: r.summary ?? null };
+        obs.push(`marker_attempted committed; marker ${r.verdict} (${heads.markerExecute.integration === "landed" ? "landed runFenceAuthorityMarker" : "stand-in"})`);
       } catch (e) {
+        if (e instanceof MarkerRefused) {
+          markerOutcome = { tool: "landed", verdict: `refused:${e.code}`, summary: e.summary };
+          // No marker: the S3 path stays closed for the org, and the drain writes nothing of it. The run stops here.
+          throw new StepFailure(e.code, `the landed marker tool refused the org (${e.code}); no marker written`);
+        }
         if (!(e instanceof MarkerConflict)) throw e;
         // The attempt is committed (the point of no return), the existing marker is preserved: the org stays held.
         fail(e.code, "a marker this epoch cannot own is present (no publication identity binds it to this cutover); preserved, not overwritten");
@@ -769,7 +809,7 @@ export async function runCutoverQualification(opts: RunOptions = {}): Promise<Cu
     simulated: opts.simulatePending === true, backend: fx.kind, scenario, size: sizeOut, steps,
     timeline: { install_committed_ms: installMs, first_s3_admit_started_ms: fs3?.startedMs ?? null, first_s3_admit_accepted_ms: fs3?.endedMs ?? null,
       release_committed_ms: releaseCommittedMs, first_admit_after_release_started_ms: firstAfterRelease },
-    inflight_barrier: inflightBarrier, direct,
+    inflight_barrier: inflightBarrier, direct, marker: markerOutcome,
     first_failure: ((f) => f ? { step: f.id, status: f.status, code: f.code ?? null, assertion: f.observed.find((o) => /^[a-z0-9_]+: /.test(o) || o.startsWith("head pending")) ?? f.observed.at(-1) ?? null } : null)(steps.find((x) => x.status !== "PASS")),
     uncovered: [
       ...Object.entries(heads).filter(([, a]) => a.integration === "pending").map(([k, a]) => `adapter ${k} pending (${a.head})`),
