@@ -1054,7 +1054,6 @@ export function relayhistoryCatalogRows(
             child_model: catalogText(p.child_model),
             spawn_depth: catalogInteger(p.spawn_depth),
             evidence_kind: catalogText(p.evidence_kind),
-            evidence_ref: catalogText(p.evidence_ref),
             child_has_events:
               typeof p.child_has_events === "boolean"
                 ? p.child_has_events
