@@ -32,8 +32,11 @@ import {
   assertStagedStartupSchema,
   clearUnhealthyFile,
   collectFreshnessSend,
+  completedDiscoveryProgress,
   computeSince,
   createConsumerPoller,
+  DISCOVERY_PAGES_PER_TICK,
+  DISCOVERY_HEAD_PAGES_PER_TICK,
   deletePending,
   gateDeferredSends,
   HIGH_WATER_MARGIN_MS,
@@ -783,16 +786,17 @@ describe("dead-letter skip rule", () => {
       const later = new Date("2026-11-01T12:01:00Z");
       const done = new Date("2026-11-01T12:02:00Z");
       const state = (cursor: string) => ({ cursor, since, lookbackMinutes: 30, keyPrefix: "p" });
+      const discovery = (cursor: string) => ({ ...state(cursor), sweepStartedAt: first });
       await storeReconcileCursor(db, "b", state("main-page"), first);
-      await storeDiscoveryCursor(db, "b", state("discovery-1"), first);
+      await storeDiscoveryCursor(db, "b", discovery("discovery-1"), first);
       expect(selectPollCursor(await loadReconcileCursor(db, "b"), 30, "p", true, await loadDiscoveryCursor(db, "b")))
         .toEqual(state("discovery-1"));
-      await storeDiscoveryCursor(db, "b", state("discovery-2"), later);
-      await storeDiscoveryCursor(db, "b", state("stale"), first);
-      expect(await loadDiscoveryCursor(db, "b")).toEqual(state("discovery-2"));
+      await storeDiscoveryCursor(db, "b", discovery("discovery-2"), later);
+      await storeDiscoveryCursor(db, "b", discovery("stale"), first);
+      expect(await loadDiscoveryCursor(db, "b")).toEqual(discovery("discovery-2"));
       expect(await loadReconcileCursor(db, "b")).toEqual(state("main-page"));
       await storeDiscoveryCursor(db, "b", null, done);
-      await storeDiscoveryCursor(db, "b", state("stale"), later);
+      await storeDiscoveryCursor(db, "b", discovery("stale"), later);
       expect(await loadDiscoveryCursor(db, "b")).toBeNull();
       expect(await loadReconcileCursor(db, "b")).toEqual(state("main-page"));
     });
@@ -809,7 +813,7 @@ describe("dead-letter skip rule", () => {
     // A fresh discovery chain starts at the head while the original chain
     // keeps its cursor; later discovery polls resume their own cursor.
     expect(selectPollCursor(stored, 30, "z", true)).toBeNull();
-    expect(selectPollCursor(stored, 30, "z", true, { ...stored, cursor: "busy-page" }))
+    expect(selectPollCursor(stored, 30, "z", true, { ...stored, cursor: "busy-page", sweepStartedAt: new Date("2026-11-02T00:00:00Z") }))
       .toMatchObject({ cursor: "busy-page" });
     expect(selectPollCursor(stored, 30, "z", false)).toEqual(stored);
     const now = new Date("2026-11-02T00:00:00Z").getTime();
@@ -819,16 +823,18 @@ describe("dead-letter skip rule", () => {
 });
 
 describe("reconcile listing resume", () => {
-  test("busy listing resumes its own page and probes a new small manifest before the cursor on poll two", async () => {
+  test("a page-two arrival behind page 32 is found after restart, and the completed long sweep rotates its bound", async () => {
     await withMigrated(async (_pg, db) => {
       await ensureServiceTables(db);
       const key = (session: string) => `p/testorg/v1/ws=w/m=m/h=h/d=2026/11/01/s=${session}/manifest.json`;
       const item = (session: string, modified = "2026-11-02T00:00:00Z") => ({ key: key(session), size: 1,
         lastModified: new Date(modified), version: { eTag: `"${session}"` }, metadata: {} });
-      const pages: Record<string, { items: unknown[]; nextCursor?: string }> = {
-        "": { items: [item("large")], nextCursor: "discovery-next" },
-        "discovery-next": { items: [] },
-      };
+      const pages: Record<string, { items: unknown[]; nextCursor?: string }> = {};
+      for (let page = 0; page < DISCOVERY_PAGES_PER_TICK; page++)
+        pages[page === 0 ? "" : `page-${page}`] = {
+          items: [item(page === 0 ? "large" : `old-${page}`)], nextCursor: `page-${page + 1}`,
+        };
+      pages[`page-${DISCOVERY_PAGES_PER_TICK}`] = { items: [] };
       const calls: string[] = [];
       const store = { list: async (_prefix: unknown, cursor?: string) => {
         calls.push(cursor ?? "head");
@@ -836,39 +842,49 @@ describe("reconcile listing resume", () => {
       }, head: async () => undefined } as unknown as Parameters<typeof reconcileRecent>[0]["store"];
       let queries = 0;
       const emptyDb = { query: async <R>() => { queries++; return { rows: [] as R[] }; } };
-      const since = new Date("2026-11-01T23:30:00Z");
-      await storeReconcileCursor(db, "b", { cursor: "main-page", since, lookbackMinutes: 30, keyPrefix: "p/testorg" }, new Date("2026-11-02T00:00:00Z"));
+      const since = new Date("2026-10-28T00:00:00Z"); // an old bound from an earlier busy sweep
+      const sweepStartedAt = new Date("2026-11-02T00:00:00Z");
+      await storeReconcileCursor(db, "b", { cursor: "main-page", since, lookbackMinutes: 30, keyPrefix: "p/testorg" }, sweepStartedAt);
       const sent: string[] = [];
       const first = await reconcileRecent({ db: emptyDb, store, keyPrefix: "p/testorg", since,
-        send: async (body) => { sent.push(body); }, maxPages: 1 });
-      expect(first).toMatchObject({ complete: false, nextCursor: "discovery-next" });
-      await storeDiscoveryCursor(db, "b", { cursor: first.nextCursor!, since, lookbackMinutes: 30, keyPrefix: "p/testorg" }, new Date("2026-11-02T00:01:00Z"));
-      // The process restarts. This upload arrived after the first listing and
-      // sorts before the saved cursor while the large scope is unfinished.
-      pages[""] = { items: [item("small"), item("large")], nextCursor: "discovery-next" };
-      const resumed = selectPollCursor(await loadReconcileCursor(db, "b"), 30, "p/testorg", true, await loadDiscoveryCursor(db, "b"))!;
+        send: async (body) => { sent.push(body); }, maxPages: DISCOVERY_PAGES_PER_TICK, skipPointerHeads: true });
+      expect(first).toMatchObject({ complete: false, nextCursor: "page-32", pages: 32 });
+      expect(queries).toBe(DISCOVERY_PAGES_PER_TICK); // one index lookup per page; no pointer HEAD sweep
+      await storeDiscoveryCursor(db, "b", { cursor: first.nextCursor!, since, sweepStartedAt,
+        lookbackMinutes: 30, keyPrefix: "p/testorg" }, new Date("2026-11-02T00:30:00Z"));
+      // The process restarts after a long sweep. A small upload arrives on
+      // page two, behind the saved cursor at page 32.
+      pages["page-1"] = { items: [item("small", "2026-11-02T00:30:00Z")], nextCursor: "page-2" };
+      const progress = await loadDiscoveryCursor(db, "b");
+      const resumed = selectPollCursor(await loadReconcileCursor(db, "b"), 30, "p/testorg", true, progress)!;
+      expect(pollSince(new Date("2026-11-02T00:31:00Z").getTime(), 30 * 60_000,
+        null, resumed, true, progress, 30, "p/testorg")).toEqual(since); // fixed while resuming
       const beforeHeadQueries = queries;
-      const head = await reconcileRecent({ db: emptyDb, store, keyPrefix: "p/testorg", since,
-        send: async (body) => { sent.push(body); }, maxPages: 1, skipPointerHeads: true });
-      expect(head.nextCursor).toBe("discovery-next");
+      const head = await reconcileRecent({ db: emptyDb, store, keyPrefix: "p/testorg",
+        since: new Date("2026-11-02T00:01:00Z"), send: async (body) => { sent.push(body); },
+        maxPages: DISCOVERY_HEAD_PAGES_PER_TICK, skipPointerHeads: true });
+      expect(head.nextCursor).toBe("page-2");
       expect(queries - beforeHeadQueries).toBe(1); // listing lookup only; no 5000-pointer HEAD sweep
       const second = await reconcileRecent({ db: emptyDb, store, keyPrefix: "p/testorg", since: resumed.since,
-        cursor: resumed.cursor, send: async (body) => { sent.push(body); }, maxPages: 1 });
+        cursor: resumed.cursor, send: async (body) => { sent.push(body); }, maxPages: DISCOVERY_PAGES_PER_TICK });
       expect(second.complete).toBe(true);
-      expect(calls).toEqual(["head", "head", "discovery-next"]);
-      expect(sent.map((body) => pendingKey(body))).toEqual([key("large"), key("small"), key("large")]);
-      await storeDiscoveryCursor(db, "b", { cursor: null, since, lookbackMinutes: 30, keyPrefix: "p/testorg" }, new Date("2026-11-02T00:02:00Z"));
+      expect(calls.slice(-3)).toEqual(["head", "page-1", "page-32"]);
+      expect(sent.map((body) => pendingKey(body)).filter((manifestKey) => manifestKey === key("small"))).toHaveLength(1);
+      const rotated = completedDiscoveryProgress(sweepStartedAt, new Date("2026-11-02T00:31:00Z"),
+        30 * 60_000, 30, "p/testorg");
+      await storeDiscoveryCursor(db, "b", rotated, new Date("2026-11-02T00:31:00Z"));
       const completed = await loadDiscoveryCursor(db, "b");
-      expect(completed).toMatchObject({ cursor: null, since });
+      expect(completed).toEqual(rotated);
+      expect(completed!.since).toEqual(new Date("2026-11-01T23:55:00Z")); // 35 minutes old, not five days
       expect((await loadReconcileCursor(db, "b"))?.cursor).toBe("main-page");
-      // A second head sweep keeps the original lower bound. An upload from
-      // minute one is still found even if this sweep happens past minute 30.
-      pages[""] = { items: [item("late", "2026-11-02T00:01:00Z")] };
-      const thirdSince = pollSince(new Date("2026-11-02T00:32:00Z").getTime(), 30 * 60_000, null, null,
+      // This upload might have appeared behind the cursor during the prior
+      // sweep. The rotated bound still covers it on the next head sweep.
+      pages[""] = { items: [item("late", "2026-11-02T00:02:00Z")] };
+      const thirdSince = pollSince(new Date("2026-11-02T01:02:00Z").getTime(), 30 * 60_000, null, null,
         true, completed, 30, "p/testorg");
-      expect(thirdSince).toEqual(since);
+      expect(thirdSince).toEqual(rotated.since);
       const third = await reconcileRecent({ db: emptyDb, store, keyPrefix: "p/testorg", since: thirdSince,
-        send: async (body) => { sent.push(body); }, maxPages: 1 });
+        send: async (body) => { sent.push(body); }, maxPages: 1, skipPointerHeads: true });
       expect(third.complete).toBe(true);
       expect(sent.map((body) => pendingKey(body)).at(-1)).toBe(key("late"));
     });
@@ -1283,7 +1299,8 @@ describe("service tables and pending durability (PGlite, real migrations)", () =
            AND column_name LIKE 'discovery_%' ORDER BY column_name`,
       );
       expect(columns.rows.map((r) => r.column_name)).toEqual([
-        "discovery_cursor", "discovery_key_prefix", "discovery_since", "discovery_updated_at", "discovery_window_minutes",
+        "discovery_cursor", "discovery_key_prefix", "discovery_since", "discovery_sweep_started_at",
+        "discovery_updated_at", "discovery_window_minutes",
       ]);
     });
   }, 120_000);

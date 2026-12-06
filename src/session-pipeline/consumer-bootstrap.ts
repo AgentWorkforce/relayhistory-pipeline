@@ -161,12 +161,13 @@ export async function ensureServiceTables(owner: SqlExecutor): Promise<void> {
     reconcile_cursor text, reconcile_since timestamptz, reconcile_window_minutes integer,
     reconcile_key_prefix text,
     discovery_cursor text, discovery_since timestamptz, discovery_window_minutes integer,
-    discovery_key_prefix text, discovery_updated_at timestamptz)`);
+    discovery_key_prefix text, discovery_updated_at timestamptz,
+    discovery_sweep_started_at timestamptz)`);
   // A rerun against a table created before the cursor columns existed.
   for (const column of [
     "reconcile_cursor text", "reconcile_since timestamptz", "reconcile_window_minutes integer", "reconcile_key_prefix text",
     "discovery_cursor text", "discovery_since timestamptz", "discovery_window_minutes integer",
-    "discovery_key_prefix text", "discovery_updated_at timestamptz",
+    "discovery_key_prefix text", "discovery_updated_at timestamptz", "discovery_sweep_started_at timestamptz",
   ])
     await owner.query(`ALTER TABLE sessions.search_consumer_progress ADD COLUMN IF NOT EXISTS ${column}`);
 }
