@@ -84,6 +84,8 @@ environment, workspace, commit, and value.
 | `S0-FLAG-ADVISOR-ON` | set `COORDINATION_ADVISOR_ENABLED=true` in this stage |
 | `S0-FLAG-CONFLICTS-ON` | set `SESSION_INTEL_CONFLICTS_ENABLED=true` in this stage |
 | `S0-FLAG-ADVISORY-ROUTE-ON` | set `READ_API_COORDINATION_ADVISORIES_ENABLED=true` in this stage |
+| `S0-KILL-TEST-CONFLICTS-OFF` | update only the workspace `conflicts` control to disabled |
+| `S0-KILL-TEST-CONFLICTS-RESTORE` | restore only that workspace `conflicts` control to enabled |
 | `S0-KILL-TEST-ADVISOR-OFF` | update only the workspace `advisor` control to disabled |
 | `S0-KILL-TEST-ADVISOR-RESTORE` | restore only that workspace `advisor` control to enabled |
 | `S0-ROLLBACK-CONFLICTS-CONTROL-OFF` | conditionally disable the workspace `conflicts` control |
@@ -105,15 +107,15 @@ same weekday/traffic caveat if it is not representative. Baseline collection is
 read-only and does not count toward the soak.
 
 After the approved deploy, allowlist, controls, and flags are in place, perform
-the kill-switch proof below. T0 begins only after the approved restore is read
-back and the next successful tick observes it. Run continuously for 48 hours.
-Capture signed or immutable metric snapshots at T0, T+2h, T+12h, T+24h,
-T+36h, and T+48h.
+the kill-switch proofs below. T0 begins only after both approved restores are
+read back and the next successful tick observes them. Run continuously for 48
+hours. Capture signed or immutable metric snapshots at T0, T+2h, T+12h,
+T+24h, T+36h, and T+48h.
 
 Reset the 48-hour clock after any code deploy, model/classifier hash change,
 cap or threshold change, allowlist change, unplanned service restart that loses
 evidence, monitoring gap longer than one configured tick, or control/flag
-change other than the planned pre-T0 kill-switch proof. A stop does not resume
+change other than the planned pre-T0 kill-switch proofs. A stop does not resume
 the old clock.
 
 ## Kill-switch proof before T0
@@ -122,18 +124,27 @@ The normal advisor interval is two minutes unless the approved stage pins a
 different value. Use “one configured tick plus 30 seconds” below rather than
 assuming two minutes.
 
-1. Read back that global and workspace `advisor` controls are enabled and that
-   only `<stage-0-workspace>` is eligible. Confirm at least one successful tick
-   and record its aggregate counters.
-2. Execute only the approved `S0-KILL-TEST-ADVISOR-OFF` update. Read the row back
+1. Read back that global and workspace `advisor` and `conflicts` controls are
+   enabled and that only `<stage-0-workspace>` is eligible. Confirm at least one
+   successful tick and record its aggregate counters.
+2. Execute only the approved `S0-KILL-TEST-CONFLICTS-OFF` update. Read the row
+   back on a new connection.
+3. Within one configured tick plus 30 seconds, prove that the workspace reads no
+   claims and emits no conflict rows, classifier/model calls, or conflict
+   delivery attempt. The base collision/overlap advisor continues normally.
+   Leave conflicts off for one additional tick; any conflict work is a failed
+   kill switch and blocks the soak.
+4. Execute only the separately approved
+   `S0-KILL-TEST-CONFLICTS-RESTORE` update, read it back, and prove the next tick
+   resumes conflict evaluation.
+5. Execute only the approved `S0-KILL-TEST-ADVISOR-OFF` update. Read the row back
    on a new connection.
-3. Within one configured tick plus 30 seconds, prove that this workspace causes
-   no new advisory writes, classifier/model calls, or delivery attempt. Existing
-   advisory rows may remain readable. Ingest, summaries, and unrelated read API
-   routes must continue normally.
-4. Leave the control off and observe one additional tick. Any new advisor work
-   is a failed kill switch and blocks the soak.
-5. Execute only the separately approved
+6. Within one configured tick plus 30 seconds, prove that this workspace causes
+   no new advisory writes, claims read, classifier/model call, or delivery
+   attempt. Existing advisory rows may remain readable. Ingest, summaries, and
+   unrelated read API routes must continue normally. Leave the control off for
+   one additional tick; any advisor work is a failed kill switch.
+7. Execute only the separately approved
    `S0-KILL-TEST-ADVISOR-RESTORE` update, read it back, and prove the next tick
    resumes. That tick establishes T0.
 

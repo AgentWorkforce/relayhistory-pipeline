@@ -215,6 +215,11 @@ CREATE INDEX CONCURRENTLY session_directory_advisor_active_recent_idx
   WHERE deleted_at IS NULL AND project_id IS NOT NULL;
 ```
 
+Before the build, run the verification query below. If one exact valid, ready,
+live index already exists, the action is complete and the build must not run. If
+the name exists with another definition or state, stop; do not rename, replace,
+or drop it under the build approval.
+
 `CREATE INDEX CONCURRENTLY` takes `SHARE UPDATE EXCLUSIVE`; normal reads and
 writes continue, but it conflicts with another CIC, `VACUUM`, `ANALYZE`, and
 some DDL, and it can wait for old snapshots between phases. The 30-minute
@@ -243,8 +248,18 @@ WHERE i.indexrelid = to_regclass('sessions.session_directory_advisor_active_rece
 ```
 
 If a cancelled or failed build leaves an invalid index, do not retry with `IF
-NOT EXISTS`. After separate approval for the cleanup, use this exact autocommit
-statement, verify absence, diagnose the cause, and only then request a new build:
+NOT EXISTS`. First prove that this query returns no row; an invalid index with a
+progress row is still being built and must not be dropped:
+
+```sql
+SELECT pid, command, phase
+FROM pg_stat_progress_create_index
+WHERE index_relid = to_regclass('sessions.session_directory_advisor_active_recent_idx');
+```
+
+Only after that readback and separate approval for the cleanup, use this exact
+autocommit statement, verify absence, diagnose the cause, and then request a
+new build:
 
 ```sql
 DROP INDEX CONCURRENTLY IF EXISTS sessions.session_directory_advisor_active_recent_idx;
