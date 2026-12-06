@@ -1,8 +1,8 @@
 /**
  * Generation overlap on the private-ingest release contract: a dormant contract is byte-identical to the
  * no-overlap contract, and with a reviewed pair exactly G -> G+H -> H plus the rollback G+H -> G.
- * After the Nov 27 combined window (lifecycle step 3) the production contract is dormant at 756520cd..; the
- * window's reviewed pair {778af686.., 756520cd..} is retired. The synthetic tests below pass their contract explicitly.
+ * The December 6 candidate declares a forward pair at the baseline-drain phase.
+ * The synthetic tests below pass their contracts explicitly.
  */
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
@@ -31,7 +31,7 @@ const kmsKeyArn = "arn:aws:kms:us-east-1:000000000000:key/00000000-0000-0000-000
 const sha = "a".repeat(40), planRun = "90";
 const trackedFile = JSON.parse(readFileSync("config/cloudflare/private-ingest-production.json", "utf8"));
 // The tracked baseline base without the recovery overlap: the synthetic pair tests build on it.
-const trackedBase = trackedFile.sessionIngest;
+const { overlapGeneration: trackedH, ...trackedBase } = trackedFile.sessionIngest;
 const tracked = { ...trackedFile, sessionIngest: trackedBase };
 const G: string = tracked.sessionIngest.expectedGeneration;
 const DORMANT: PrivateIngestGenerationContract = { generation: G, overlap: null };
@@ -50,8 +50,8 @@ test("dormant profile: the tracked H-only baseline plans, confirms and reads bac
   // Digests capture the reviewed H-only baseline profile, with the test KMS target. The reviewed
   // G/H pair remains source-only transition authority; no overlap binding is rendered.
   const file = readFileSync("config/cloudflare/private-ingest-production.json", "utf8");
-  const baseFile = file;
-  expect(trackedFile.sessionIngest.overlapGeneration).toBeUndefined();
+  const baseFile = file.replace(/,\n {4}"overlapGeneration": "[0-9a-f]{64}"(?=\n {2}\})/u, "");
+  expect(baseFile).not.toBe(file);
   expect(sha256(baseFile)).toBe("4e600d8e6ceadf51ffcb0a1810256401039fcc23d81b6d5f958289e508b15b8d");
   const input = withTarget(tracked.sessionIngest);
   expect(inputsDigest(JSON.stringify(input, null, 2) + "\n"))
@@ -80,28 +80,28 @@ test("dormant profile: the tracked H-only baseline plans, confirms and reads bac
   }), DORMANT))).toBe("private_ingest_profile_overlap_unreviewed");
 });
 
-test("Nov 27 window lifecycle step (3): the reviewed pair is dormant and the tracked profile stays H-only", () => {
-  // The H-only deploy (plan 46082562988, deploy 46082684170) read back exactly 756520cd..., so the pair is
-  // retired: lifecycle step (3) of the Nov 27 combined window.
-  const realG = "778af6866b9b28b64ff5af46bc59b1d6c7de4b43e24302bf64321b222cdf23df";
-  const realH = "756520cd96fc321d91ac322d8ea5ba02602f7f25b87e0a5eb8ec6fe000a5ee6a";
-  expect(G).toBe(realH);
-  expect(PRIVATE_INGEST_OVERLAP).toBeNull();
-  expect(PRIVATE_INGEST_GENERATION_CONTRACT).toEqual({ generation: realH, overlap: null });
-  expect(trackedOverlapGeneration()).toBeUndefined();
-  const target = { ...trackedFile, sessionIngest: { ...trackedFile.sessionIngest, kmsKeyArn } } as CloudflareStageInputs;
-  expect(privateIngestReleasePhase(target)).toBe("baseline-drain");
-  expect(target).toEqual(privateIngestProfileForPhase("baseline-drain", kmsKeyArn));
-  const vars = sessionIngestVars(target.sessionIngest);
-  expect(vars.INGEST_EXPECT_GENERATION).toBe(realH);
-  expect(vars.INGEST_ACCEPT_GENERATIONS).toBeUndefined();
-  // The live H-only Worker reads back as the tracked baseline.
-  const liveH = liveFixture(target);
-  expect(privateIngestVersionReadback(target, liveH.active, liveH.version)).toMatchObject({ phase: "baseline-drain" });
-  // With the pair retired, a Worker still accepting {G, H} is no longer an authorized transition source.
-  const releaseAtG: PrivateIngestGenerationContract = { generation: realG, overlap: { from: realG, to: realH } };
-  const liveGH = liveFixture(privateIngestProfileForPhase("baseline-drain-overlap", kmsKeyArn, releaseAtG));
-  expect(code(() => privateIngestTransitionReadback(target, liveGH.active, liveGH.version))).toBe("private_ingest_live_undeclared_overlap");
+test("the tracked release offers G and H at the unchanged baseline-drain phase", () => {
+  expect(trackedOverlapGeneration()).toBe(trackedH);
+  expect(PRIVATE_INGEST_OVERLAP).toEqual({ from: G, to: trackedH });
+  expect(PRIVATE_INGEST_GENERATION_CONTRACT).toEqual({ generation: G, overlap: { from: G, to: trackedH } });
+  const target = withTarget(trackedFile.sessionIngest);
+  expect(target).toEqual(privateIngestProfileForPhase("baseline-drain-overlap", kmsKeyArn));
+  expect(privateIngestReleasePhase(target)).toBe("baseline-drain-overlap");
+  expect(sessionIngestVars(target.sessionIngest)).toMatchObject({
+    INGEST_EXPECT_GENERATION: G,
+    INGEST_ACCEPT_GENERATIONS: `${G},${trackedH}`,
+  });
+  const liveG = liveFixture(privateIngestProfileForPhase("baseline-drain", kmsKeyArn, DORMANT));
+  expect(privateIngestTransitionReadback(target, liveG.active, liveG.version)).toMatchObject({
+    status: "PRIVATE_INGEST_LIVE_TRANSITION_PASS",
+    from: "baseline-drain",
+    to: "baseline-drain-overlap",
+  });
+  const retiredG = "778af6866b9b28b64ff5af46bc59b1d6c7de4b43e24302bf64321b222cdf23df";
+  const retiredPair = { generation: retiredG, overlap: { from: retiredG, to: G } };
+  const retiredLive = liveFixture(privateIngestProfileForPhase("baseline-drain-overlap", kmsKeyArn, retiredPair));
+  expect(code(() => privateIngestTransitionReadback(target, retiredLive.active, retiredLive.version)))
+    .toBe("private_ingest_live_phase");
 });
 
 test("overlapGeneration: malformed, equal, non-buffered, unreviewed, stale and unexpected values are refused distinctly", () => {
@@ -190,8 +190,8 @@ const liveOverlap = (base = "step-1-custody" as const) =>
 test("live readback admits INGEST_ACCEPT_GENERATIONS only when declared; refuses undeclared, mismatched and unknown bindings", () => {
   const overlapInput = privateIngestProfileForPhase("step-1-custody-overlap", kmsKeyArn, atG);
   const live = liveOverlap();
-  // The production contract is dormant (no reviewed pair), so a profile declaring an overlap is unreviewed.
-  expect(() => privateIngestVersionReadback(overlapInput, live.active, live.version)).toThrow("private_ingest_profile_overlap_unreviewed");
+  // The synthetic target generation is outside the reviewed source pair.
+  expect(() => privateIngestVersionReadback(overlapInput, live.active, live.version)).toThrow("private_ingest_profile_overlap_unexpected");
   // Causal revert: the profile (and contract) dropped the overlap while the live Worker still accepts {G, H}.
   const single = privateIngestProfileForPhase("step-1-custody", kmsKeyArn, DORMANT);
   expect(code(() => privateIngestVersionReadback(single, live.active, live.version))).toBe("private_ingest_live_undeclared_overlap");
