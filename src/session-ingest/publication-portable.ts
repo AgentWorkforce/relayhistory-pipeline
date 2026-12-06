@@ -263,7 +263,7 @@ export async function runPortablePublicationRuntime(env:NodeJS.ProcessEnv,mode:'
   if(config.provider==='azure'){const id=`${config.azure!.account}/${config.azure!.container}`;if(!azureSelfChecked.has(id)){
    await azureStorageSelfCheck({store:portableAzureStore(config,secrets,fetcher,overrides),account:config.azure!.account,container:config.azure!.container,
     ...(config.azure!.endpoint?{endpoint:config.azure!.endpoint}:{}),source:secrets.entraSource??(secrets.sas?'sas-socket':'shared-key'),
-    keyRoot:config.keyRoot,service:'publication',access:'read-write',env,
+    keyRoot:config.keyRoot,service:'publication',access:'read-write',deletesVersions:true,env,
     // Versioned container: erase the probe's previous version through the strict eraser, best effort.
     purge:async(key,prefix)=>{const{purgeAzureBlobVersions}=await import('../session-analysis/blob-versioning.ts');
      await purgeAzureBlobVersions({...config.azure!,...(secrets.entra?{auth:secrets.entra}:secrets.sas?{auth:{kind:'sas' as const,token:secrets.sas}}:{accountKey:secrets.accountKey!}),fetch:azureNoRedirectFetch(fetcher)},prefix,key);}});

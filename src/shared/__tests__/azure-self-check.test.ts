@@ -5,7 +5,7 @@
 import { describe, expect, test } from "bun:test";
 import { createAzureBlobStore } from "../../../packages/object-store/src/azure.ts";
 import type { ObjectStore } from "../../../packages/object-store/src/index.ts";
-import { azureStorageSelfCheck, AzureSelfCheckError, selfCheckRefusalKind } from "../azure-self-check.ts";
+import { azureStorageSelfCheck, AzureSelfCheckError, selfCheckRefusalKind, versionEraseRefusedSentence, ROLE_VERSION_ERASE } from "../azure-self-check.ts";
 import { assertLockerAzureReady } from "../locker.ts";
 
 type Fault = { op: "PUT" | "GET" | "LIST" | "DELETE"; status: number; code?: string } | { op: "PUT"; network: true };
@@ -118,6 +118,24 @@ describe("azureStorageSelfCheck", () => {
     expect(lines).toHaveLength(1);
     expect(lines[0]).toStartWith("Azure Blob self-check failed (write): Shared Key access is disabled");
     expect(lines[0]).not.toContain("secret-token-value");
+  });
+});
+
+describe("services that delete exact versions (runner, erase, publication GC)", () => {
+  test("deletesVersions names Contributor + deleteBlobVersion/action or Data Owner; plain writers keep Contributor", async () => {
+    const e = await failure(azureStorageSelfCheck(args(fakeBlob({ op: "LIST", status: 403, code: "AuthorizationPermissionMismatch" }).store, { operations: "list-read", deletesVersions: true })));
+    expect(e.message).toContain(ROLE_VERSION_ERASE);
+    expect(ROLE_VERSION_ERASE).toContain("Microsoft.Storage/storageAccounts/blobServices/containers/blobs/deleteBlobVersion/action");
+    expect(ROLE_VERSION_ERASE).toContain("Storage Blob Data Owner");
+    const plain = await failure(azureStorageSelfCheck(args(fakeBlob({ op: "PUT", status: 403, code: "AuthorizationPermissionMismatch" }).store)));
+    expect(plain.message).toContain('"Storage Blob Data Contributor"');
+    expect(plain.message).not.toContain("deleteBlobVersion");
+  });
+  test("the versioning-refused sentence names the account, container and the role", () => {
+    const line = versionEraseRefusedSentence("acct", "sessions");
+    expect(line).toContain('container "sessions" on storage account "acct"');
+    expect(line).toContain("cannot delete exact blob versions");
+    expect(line).toContain(ROLE_VERSION_ERASE);
   });
 });
 

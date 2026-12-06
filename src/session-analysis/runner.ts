@@ -70,7 +70,7 @@ import type { AddressInfo } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { createS3Store, type ObjectStore } from "../../packages/object-store/src/index.ts";
 import { createAzureBlobStore, type AzureAuth, type AzureBlobConfig } from "../../packages/object-store/src/azure.ts";
-import { azureStorageSelfCheck, selfCheckRefusalKind } from "../shared/azure-self-check.ts";
+import { azureStorageSelfCheck, selfCheckRefusalKind, versionEraseRefusedSentence } from "../shared/azure-self-check.ts";
 import { azureAccountKey, azureBlobSettings, azurePrefixedCredential, azureNoRedirectFetch, envSecret, type AzureBlobSettings } from "../shared/azure-blob-settings.ts";
 import type { AzureCredentialSource } from "../shared/azure-credential.ts";
 import { createAzureBlobEraser, type AzureBlobEraserConfig } from "../migration/azure-blob-erasure/eraser.ts";
@@ -477,7 +477,11 @@ export async function assertRunnerBlobVersioned(cfg: Pick<AnalysisRunnerConfig, 
   if (verdict === "redirect") refuse("blob_versioning_redirect");
   if (verdict === "soft_delete_retained") refuse("blob_soft_delete_retained");
   if (verdict === "permanent_delete_forbidden") refuse("blob_permanent_delete_forbidden");
-  if (verdict === "auth_refused") refuse("blob_auth_refused");
+  if (verdict === "auth_refused") {
+    // The self-check (list + read) passed, so the identity authenticates: version erase is what was refused.
+    console.error(versionEraseRefusedSentence(target.account, target.container));
+    refuse("blob_auth_refused");
+  }
   if (verdict === "container_missing") refuse("blob_container_missing");
   refuse("blob_versioning_unverified");
 }
@@ -491,7 +495,7 @@ export async function runnerAzureSelfCheck(env: NodeJS.ProcessEnv, cfg: Analysis
   });
   try {
     await azureStorageSelfCheck({ store, account, container, ...endpoint, source: target.source, keyRoot: cfg.keyPrefix,
-      service: "session-analysis", access: "read-write", operations: "list-read", probePrefix: runnerProbePrefix(cfg.keyPrefix), env });
+      service: "session-analysis", access: "read-write", operations: "list-read", probePrefix: runnerProbePrefix(cfg.keyPrefix), deletesVersions: true, env });
   } catch (error) {
     // The sentence is already on stderr; the exit contract stays the probe's (2: refused, do not retry; 1: retry).
     const kind = selfCheckRefusalKind(error);

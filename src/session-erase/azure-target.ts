@@ -2,7 +2,7 @@ import type { AzureAuth } from "../../packages/object-store/src/azure.ts";
 import type { AzureCredentialSource } from "../shared/azure-credential.ts";
 import { createAzureBlobStore } from "../../packages/object-store/src/azure.ts";
 import type { ObjectStore } from "../../packages/object-store/src/index.ts";
-import { azureStorageSelfCheck, selfCheckRefusalKind } from "../shared/azure-self-check.ts";
+import { azureStorageSelfCheck, selfCheckRefusalKind, versionEraseRefusedSentence } from "../shared/azure-self-check.ts";
 /**
  * The operator erase jobs on LOCKER_PROVIDER=azure (selfhost-eraser-main.ts, user-erase-main.ts, selfhost-runtime.ts):
  * one target, one preflight and one error classification, so the three entries cannot differ.
@@ -136,7 +136,7 @@ export async function azureErasePreflight(target: AzureEraseTarget, keyRoot: str
     try {
       await azureStorageSelfCheck({
         store: createAzureBlobStore({ account, container, ...(endpoint ? { endpoint } : {}), auth: target.auth(), fetch: azureNoRedirectFetch(ports.fetch) }) as unknown as ObjectStore,
-        account, container, ...(endpoint ? { endpoint } : {}), source: target.source, keyRoot, service: "session-erase", access: "read-write", operations: "list-read", probePrefix: eraseProbePrefix(keyRoot),
+        account, container, ...(endpoint ? { endpoint } : {}), source: target.source, keyRoot, service: "session-erase", access: "read-write", operations: "list-read", probePrefix: eraseProbePrefix(keyRoot), deletesVersions: true,
       });
     } catch (error) {
       // The sentence is on stderr; the exit contract stays the probe's: a refusal (exit 2) or unavailable (exit 4).
@@ -156,6 +156,7 @@ export async function azureErasePreflight(target: AzureEraseTarget, keyRoot: str
       throw Object.assign(new Error("erase_blob_versioning_unavailable"), { code: "erase_blob_versioning_unavailable" });
     return fail("azure_blob_versioning_unverified");
   }
+  if (verdict === "auth_refused") console.error(versionEraseRefusedSentence(target.settings.account, target.settings.container));
   if (verdict !== "Enabled") fail(`azure_blob_${verdict === "redirect" ? "versioning_redirect" : verdict}`);
 }
 
