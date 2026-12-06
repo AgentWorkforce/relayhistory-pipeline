@@ -15,13 +15,13 @@ BEGIN
   IF EXISTS (
     SELECT 1 FROM sessions.__96bulls_migrations
      WHERE name LIKE 'upstream:%'
-       AND name COLLATE "C" > 'upstream:20261206121000_work_group_agent_identity.sql'
+       AND name COLLATE "C" > 'upstream:20261206211000_work_group_agent_identity.sql'
   ) THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='work group agent identity: a later migration is applied; roll it back first';
   END IF;
   SELECT sha256 INTO v_sha
     FROM sessions.__96bulls_migrations
-   WHERE name = 'upstream:20261206121000_work_group_agent_identity.sql'
+   WHERE name = 'upstream:20261206211000_work_group_agent_identity.sql'
    FOR UPDATE;
   IF NOT FOUND OR v_sha <> '85141d7f8319673778e57784cf53a6d46c2eaa7f2f90ab6577a49846565e6d30' THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='work group agent identity: own applied checksum required';
@@ -99,6 +99,6 @@ ALTER TABLE sessions.session_directory_agents
   DROP COLUMN registration_ref;
 
 DELETE FROM sessions.__96bulls_migrations
- WHERE name = 'upstream:20261206121000_work_group_agent_identity.sql'
+ WHERE name = 'upstream:20261206211000_work_group_agent_identity.sql'
    AND sha256 = '85141d7f8319673778e57784cf53a6d46c2eaa7f2f90ab6577a49846565e6d30';
 COMMIT;

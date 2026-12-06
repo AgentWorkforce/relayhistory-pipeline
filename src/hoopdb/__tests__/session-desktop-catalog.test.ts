@@ -329,8 +329,8 @@ test("pre-#182 writer runs on a schema without 20261105022000; the #182 writer c
   expect((await db.query("SELECT agent_name FROM sessions.session_directory_agents")).rows).toEqual([{ agent_name: "codex" }]);
   await expect(writeDirectoryCatalog(db as never, legacyKey, legacyCatalog(), { expectedEpoch: "0" })).rejects.toThrow();
 });
-test("identity input is ignored until 20261206121000 adds the opaque reference column", async () => {
-  const db = await database("20261206121000");
+test("identity input is ignored until 20261206211000 adds the opaque reference column", async () => {
+  const db = await database("20261206211000");
   await seedLegacy(db);
   const beforeIdentity = {
     ...legacyCatalog(),

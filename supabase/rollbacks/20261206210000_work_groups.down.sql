@@ -16,13 +16,13 @@ BEGIN
   IF EXISTS (
     SELECT 1 FROM sessions.__96bulls_migrations
      WHERE name LIKE 'upstream:%'
-       AND name COLLATE "C" > 'upstream:20261206120000_work_groups.sql'
+       AND name COLLATE "C" > 'upstream:20261206210000_work_groups.sql'
   ) THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='work groups: a later migration is applied; roll it back first';
   END IF;
   SELECT sha256 INTO v_sha
     FROM sessions.__96bulls_migrations
-   WHERE name = 'upstream:20261206120000_work_groups.sql'
+   WHERE name = 'upstream:20261206210000_work_groups.sql'
    FOR UPDATE;
   IF NOT FOUND OR v_sha <> '7dbaf5fc19c970ffa68126f199e7d4f61fcf228b7479a0c97e2f71d80f74a97b' THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='work groups: own applied checksum required';
@@ -82,6 +82,6 @@ END
 $controls$;
 
 DELETE FROM sessions.__96bulls_migrations
- WHERE name = 'upstream:20261206120000_work_groups.sql'
+ WHERE name = 'upstream:20261206210000_work_groups.sql'
    AND sha256 = '7dbaf5fc19c970ffa68126f199e7d4f61fcf228b7479a0c97e2f71d80f74a97b';
 COMMIT;

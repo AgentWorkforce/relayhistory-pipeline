@@ -58,10 +58,10 @@ const CUSTOM_PLANS_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/
 const PAGE_KEYSET_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261105062350_buffered_search_feed_page_keyset.down.sql"), "utf8");
 const holdOff = async (pg: PGlite) => {
   // 20261105062350 (the feed page keyset) is rolled back first, then 20261105062340 (the erasure history).
-  const workGroupIdentity = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261206121000_work_group_agent_identity.sql"])).rows.length;
-  if (workGroupIdentity) await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261206121000_work_group_agent_identity.down.sql"), "utf8"));
-  const workGroups = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261206120000_work_groups.sql"])).rows.length;
-  if (workGroups) await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261206120000_work_groups.down.sql"), "utf8"));
+  const workGroupIdentity = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261206211000_work_group_agent_identity.sql"])).rows.length;
+  if (workGroupIdentity) await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261206211000_work_group_agent_identity.down.sql"), "utf8"));
+  const workGroups = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261206210000_work_groups.sql"])).rows.length;
+  if (workGroups) await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261206210000_work_groups.down.sql"), "utf8"));
   const relevance = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261204201052_transcript_search_relevance.sql"])).rows.length;
   if (relevance) await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261204201052_transcript_search_relevance.down.sql"), "utf8"));
   const keyset = (await pg.query<{ n: number }>("SELECT count(*)::int AS n FROM sessions.__96bulls_migrations WHERE name = 'upstream:20261105062350_buffered_search_feed_page_keyset.sql'")).rows[0]!.n;

@@ -9,10 +9,10 @@ import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts
 
 const root = join(import.meta.dir, "../../..");
 const read = (path: string) => readFileSync(join(root, path), "utf8");
-const FILE = "20261206120000_work_groups.sql";
+const FILE = "20261206210000_work_groups.sql";
 const STEP = `upstream:${FILE}`;
 const UP = read(`supabase/migrations/${FILE}`);
-const DOWN = read("supabase/rollbacks/20261206120000_work_groups.down.sql");
+const DOWN = read("supabase/rollbacks/20261206210000_work_groups.down.sql");
 const SHA = createHash("sha256").update(UP).digest("hex");
 const open: PGlite[] = [];
 
@@ -25,7 +25,7 @@ async function database() {
   open.push(db);
   await db.exec(read("supabase/tests/supabase_shim.sql"));
   for (const file of SESSION_BOOTSTRAP_FILES) await db.exec(read(file));
-  for (const file of readdirSync(join(root, "supabase/migrations")).sort().filter((name) => name !== "20261206121000_work_group_agent_identity.sql"))
+  for (const file of readdirSync(join(root, "supabase/migrations")).sort().filter((name) => name !== "20261206211000_work_group_agent_identity.sql"))
     await db.exec(read(`supabase/migrations/${file}`));
   await db.exec("CREATE TABLE sessions.__96bulls_migrations(name text PRIMARY KEY,sha256 text NOT NULL,applied_at timestamptz NOT NULL DEFAULT now())");
   await db.query("INSERT INTO sessions.__96bulls_migrations(name,sha256) VALUES($1,$2)", [STEP, SHA]);

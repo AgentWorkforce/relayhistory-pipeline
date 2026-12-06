@@ -1,14 +1,14 @@
 /**
  * Frozen work-group snapshot publisher, viewer-filtered read API page and
- * conservative directory/user erasure trigger (slot 20261206120000).
+ * conservative directory/user erasure trigger (slot 20261206210000).
  */
 import type { LaneManifest } from "../types.ts";
 
-const MIGRATION = "supabase/migrations/20261206120000_work_groups.sql";
+const MIGRATION = "supabase/migrations/20261206210000_work_groups.sql";
 
 export const workGroups: LaneManifest = {
   lane: "work-groups",
-  owner: "work-groups producer and read API (slot 20261206120000)",
+  owner: "work-groups producer and read API (slot 20261206210000)",
   migration: MIGRATION,
   prefixes: ["sessions.work_groups_"],
   grantSources: [{ path: MIGRATION, roles: ["service_role", "bulls96_read_api"] }],

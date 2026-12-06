@@ -719,11 +719,11 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     evidence: "transcript relevance migration marker on the vector function",
     sql: "SELECT coalesce(obj_description(to_regprocedure('search_index.transcript_search_vector_v1(text,text,text,text[],text[])'), 'pg_proc') = 'Transcript relevance migration 20261204201052', false) AS applied",
   },
-  "upstream:20261206120000_work_groups.sql": {
+  "upstream:20261206210000_work_groups.sql": {
     evidence: "table sessions.work_group_snapshots and function sessions.work_groups_page_v1",
     sql: "SELECT to_regclass('sessions.work_group_snapshots') IS NOT NULL AND to_regprocedure('sessions.work_groups_page_v1(text,text,text,text,text,integer)') IS NOT NULL AS applied",
   },
-  "upstream:20261206121000_work_group_agent_identity.sql": {
+  "upstream:20261206211000_work_group_agent_identity.sql": {
     evidence: "column sessions.session_directory_agents.registration_ref and identity-bearing work_groups_spawn_rows_v1",
     sql: "SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('sessions.session_directory_agents') AND attname='registration_ref' AND NOT attisdropped) AND EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.work_groups_spawn_rows_v1(text,text,integer)') AND prosrc LIKE '%pa.registration_ref%') AS applied",
   },
