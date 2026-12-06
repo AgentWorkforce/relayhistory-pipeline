@@ -81,11 +81,15 @@ plan is approved. Re-grep `expectedGeneration|EXPECT_GENERATION|ingest_require_g
   and whether or not a hold exists. The checked entries are listed in the slot's header (claim, commit, prepare and
   revision entries; publication claim and publish, history plan claim; set_session_uploads, reset_uploaded_sessions,
   turn_register, seed_proven_records). The erasure entries (`operator_user_erase_begin`,
-  `ingest_operator_runtime_begin`) are exempt. A caller that runs one of these at a higher isolation level fails on
-  every call from the release on.
-  - Audit at `main` 7ee12610: no runtime caller does. The REPEATABLE READ transactions in `src/` and `scripts/` are
-    READ ONLY (operators, inspectors, the read worker). `frozen-source-copy-seal.ts`'s SERIALIZABLE transaction
-    calls only unchecked read functions.
+  `ingest_operator_runtime_begin`) are exempt. A caller that runs a checked non-erasure entry at a higher isolation
+  level fails on every call from the release on.
+  - Audit (audit pin `main` 7ee12610): no transaction opened at REPEATABLE READ or SERIALIZABLE in `src/`,
+    `scripts/` or `packages/` calls a 062320-checked entry, directly or through the helpers it imports (including
+    `sqlLedger`). This audit is about checked entries only. It does not claim those transactions are read-only.
+    - Some of them write without calling a checked entry. `owner-buffered-parity.ts` (REPEATABLE READ) writes
+      `sessions.owner_buffered_parity` through `writeProofRowCas`. `frozen-source-copy-seal.ts` (SERIALIZABLE)
+      inserts into `ingest_frozen_source_org_seals` and `ingest_frozen_source_completeness`.
+    - `window-rehearsal.ts` makes its ledger calls in separate READ COMMITTED transactions.
   - Any new caller of a checked entry must use READ COMMITTED.
 - **Rollback.** The generated down refuses while any hold is not released or a later slot is applied. It resets
   readiness to pending and retains the hold history.
