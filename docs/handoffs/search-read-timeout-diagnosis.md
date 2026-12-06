@@ -33,15 +33,28 @@ The PGlite plus mocked OpenSearch regression reproduces a first stalled
 refresh, a 503 with no `_search`, and a successful next search after the
 credential endpoint recovers.
 
-This mechanism explains a persistent read API timeout alongside a healthy
-OpenSearch domain, but it is **not yet confirmed as the active staging fault**.
-The read-only discriminator is to time the Pod Identity credentials endpoint
-from the read API pod without recording its response, and to check whether a
-failed `/v1/events` request reaches OpenSearch `_search`. If credentials are
-fast, inspect `pg_stat_activity` and an `EXPLAIN (ANALYZE, BUFFERS)` of the
-`postgresSearchState.partials` query for the affected tenant. An indexed
-120,000-pointer PGlite fixture completed that check in about 0.1 seconds on
-one local run; this does not predict the production RDS plan or load.
+The persistent credential-promise failure is **not the observed staging root
+cause**. Read-only follow-up found a successful matching `/v1/events` search
+in 807 ms on the same read API pod, with no restart. In six hours of that
+pod's logs, one `/v1/events` request failed with a 503 after 3,301 ms. Three
+fresh Pod Identity endpoint probes returned HTTP 200 in 0–1 ms; those probes
+alone could not test an earlier in-process promise, but the same-pod success
+does. The current evidence supports an intermittent deadline overrun, not a
+permanently stuck refresh.
+
+The failing phase remains unmeasured. The reader's two-connection Postgres
+pool is also used by the session refresh route, which ran just before the
+observed 503, but sequence alone does not prove contention. The portable
+search path separately gives `state.partials` and `index.query` up to 3,000 ms
+each. Its 503 log does not distinguish them. The available read-only database
+role could not see `projection_state` rows or `pg_stat_activity` state and
+wait fields. The next useful evidence is phase timing around one failure, or
+the OpenSearch `_stats/search` query-count delta and a privileged read-only
+`pg_stat_activity` sample during that request. An indexed, RLS-enabled
+120,000-pointer PGlite fixture completed the partials check in about 0.1
+seconds locally; this does not predict the staging RDS plan or load. Staging
+had about 17,000 pointer rows in the affected workspace at the time of the
+follow-up.
 
 The deployed chart generation selects the v1
 `<prefix>-transcript-events` index for both reader and writer by default.
@@ -51,6 +64,8 @@ values set the same prefix and backend ID for both workloads and do not select
 version 2, so an index or alias version mismatch is not supported by the
 source configuration. The v2 analyzer grant is not part of this read path.
 
-No chart timeout increase is indicated without measuring the failing stage.
+The credential deadline change is defensive hardening, not a demonstrated
+repair for the intermittent staging 503. No chart timeout increase is
+indicated without measuring the failing stage.
 Raising `SEARCH_INDEX_OPENSEARCH_REQUEST_TIMEOUT_MS` alone cannot extend the
 read API's 3,000 ms search deadline.
