@@ -10,7 +10,13 @@ export const workGroups: LaneManifest = {
   lane: "work-groups",
   owner: "work-groups producer and read API (slot 20261206210000)",
   migration: MIGRATION,
-  prefixes: ["sessions.work_groups_"],
+  prefixes: [
+    "sessions.work_groups_publish_v1(",
+    "sessions.work_groups_workspaces_v1(",
+    "sessions.work_groups_spawn_rows_v1(",
+    "sessions.work_groups_page_v1(",
+    "sessions.work_groups_erase_directory_v1(",
+  ],
   grantSources: [{ path: MIGRATION, roles: ["service_role", "bulls96_read_api"] }],
   functions: {
     "sessions.work_groups_publish_v1(text,text,jsonb)": { secdef: true, grants: ["service_role"] },

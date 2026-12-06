@@ -7,6 +7,7 @@ import { join } from "node:path";
 import pageOne from "../../shared/work-groups/fixtures/page-one.json";
 import { workGroupsPageSchema } from "../../shared/work-groups/index.ts";
 import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts";
+import { outputFactsFromScope } from "../../session-pipeline/output-facts.ts";
 import { produceWorkGroupsOnce, sqlWorkGroupsProducerStore } from "../producer.ts";
 
 const root = join(import.meta.dir, "../../..");
@@ -22,12 +23,13 @@ beforeAll(async () => {
   for (const file of SESSION_BOOTSTRAP_FILES) await db.exec(read(file));
   for (const file of readdirSync(join(root, "supabase/migrations")).sort())
     await db.exec(read(`supabase/migrations/${file}`));
+  await db.exec("GRANT USAGE ON SCHEMA sessions TO search_consumer_runtime");
   await db.exec(read("supabase/bootstrap/session_read_api_role.sql").split("\n").filter((line) => !line.startsWith("\\")).join("\n"));
 }, 120_000);
 afterAll(async () => { await db?.close(); });
 beforeEach(async () => {
   await db.exec(`TRUNCATE sessions.work_group_snapshots, sessions.session_directory CASCADE;
-    TRUNCATE sessions.session_intel_controls;`);
+    TRUNCATE sessions.session_intel_controls, sessions.session_event_facts;`);
 });
 
 async function seedDirectory() {
@@ -45,6 +47,31 @@ async function seedDirectory() {
        VALUES($1,$2,'synthetic',$3,$4,now())`,
       [ORG, WS, session, user],
     );
+}
+
+async function projectTaskFact(sessionId: string, eventId: string, ts: string) {
+  const scope = { orgId: ORG, workspaceId: WS, harness: "synthetic", sessionIds: [sessionId], canonicalId: sessionId };
+  const facts = outputFactsFromScope(scope, {
+    projectionRows: [{ table: "convergence_events", row: {
+      machine_id: "m", source: "synthetic", session_id: sessionId, event_id: eventId,
+      kind: "trajectory", type: "trajectory", ts, task_title: "Ship work groups", task_ref: {},
+      input_tokens: 0, output_tokens: 0, reasoning_tokens: 0, cache_read_tokens: 0, cache_create_tokens: 0,
+      files_touched: [], record: {},
+    } }],
+    records: [],
+    complete: true,
+  }, 1);
+  expect(facts.events).toHaveLength(1);
+  await db.exec("SET ROLE search_consumer_runtime");
+  try {
+    const result = await db.query<{ applied: boolean; inserted: bigint }>(
+      "SELECT * FROM sessions.output_facts_reconcile($1,$2,$3,$4::text[],$5,$6::jsonb,$7::jsonb,$8,$9)",
+      [ORG, WS, "synthetic", [sessionId], sessionId, JSON.stringify(facts.events), JSON.stringify(facts.facts), facts.complete, 1],
+    );
+    expect(result.rows[0]?.applied).toBe(true);
+  } finally {
+    await db.exec("RESET ROLE");
+  }
 }
 
 async function publish(snapshotId = "snapshot-a", groups = pageOne.groups) {
@@ -109,6 +136,61 @@ describe("work-groups storage and reader", () => {
     );
     expect(acl.rows).toHaveLength(3);
     expect(acl.rows.every((entry) => entry.allowed)).toBe(true);
+  });
+
+  test("convergence events reach a populated shared-task group through the normal facts writer, producer, storage and route", async () => {
+    await seedDirectory();
+    await db.exec(`UPDATE sessions.session_directory
+         SET task_title='Ship work groups',
+             agent_name=CASE session_id WHEN 'example-a' THEN 'relay-a' ELSE 'relay-child' END,
+             agent_name_normalized=CASE session_id WHEN 'example-a' THEN 'relay-a' ELSE 'relay-child' END
+       WHERE org_id='org-a' AND workspace_id='example-workspace'
+         AND session_id IN ('example-a','example-child');`);
+    await projectTaskFact("example-a", "task-event-a", "2026-12-06T12:00:00Z");
+    await projectTaskFact("example-child", "task-event-child", "2026-12-06T12:00:30Z");
+    await db.exec("INSERT INTO sessions.session_intel_controls(scope,feature,enabled,updated_by) VALUES('global','work_groups',true,'test')");
+    await db.query(
+      "INSERT INTO sessions.session_intel_controls(scope,org_id,workspace_id,feature,enabled,updated_by) VALUES('workspace',$1,$2,'work_groups',true,'test')",
+      [ORG, WS],
+    );
+
+    await db.exec("SET ROLE service_role");
+    try {
+      const candidates = (await db.query<{ session_id: string; evidence_event_id: string; display_name: string }>(
+        "SELECT session_id,evidence_event_id,display_name FROM sessions.work_groups_task_rows_v1($1,$2,10001) ORDER BY session_id",
+        [ORG, WS],
+      )).rows;
+      expect(candidates).toEqual([
+        { session_id: "example-a", evidence_event_id: "task-event-a", display_name: "relay-a" },
+        { session_id: "example-child", evidence_event_id: "task-event-child", display_name: "relay-child" },
+      ]);
+      expect((await db.query("SELECT * FROM sessions.work_groups_task_rows_v1('other-org',$1,10001)", [WS])).rows).toEqual([]);
+      await expect(db.query("SELECT * FROM sessions.work_groups_task_rows_v1($1,$2,10002)", [ORG, WS]))
+        .rejects.toMatchObject({ code: "22023" });
+      expect(await produceWorkGroupsOnce(sqlWorkGroupsProducerStore(db), new Set([WS]), new Date("2026-12-06T12:01:00Z")))
+        .toMatchObject({ workspaces: 1, published: 1, groups: 1, truncated: 0, failed: 0 });
+    } finally {
+      await db.exec("RESET ROLE");
+    }
+
+    const routed = await page(VIEWER);
+    const groups = routed?.groups as Array<Record<string, unknown>>;
+    expect(groups).toHaveLength(1);
+    expect(groups[0]).toMatchObject({
+      kind: "explicit",
+      summary: "Ship work groups",
+      memberCount: 2,
+      ownerSessions: [],
+      edges: [],
+      members: [
+        { session: { source: "synthetic", sessionId: "example-a" },
+          displayName: "relay-a",
+          membershipEvidence: [{ eventId: "task-event-a", observedAt: "2026-12-06T12:00:00.000Z", kind: "declaration" }] },
+        { session: { source: "synthetic", sessionId: "example-child" },
+          displayName: "relay-child",
+          membershipEvidence: [{ eventId: "task-event-child", observedAt: "2026-12-06T12:00:30.000Z", kind: "declaration" }] },
+      ],
+    });
   });
 
   test("publishes only through the definer boundary and filters every nested relation before counts", async () => {

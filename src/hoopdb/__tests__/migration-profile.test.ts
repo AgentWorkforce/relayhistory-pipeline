@@ -2725,10 +2725,15 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
     };
     const transcriptRelevance = "upstream:20261204201052_transcript_search_relevance.sql";
     const workGroups = "upstream:20261206210000_work_groups.sql";
+    const workGroupTaskTitles = "upstream:20261206212000_work_group_task_titles.sql";
+    expect(await names()).toContain(workGroupTaskTitles);
     expect(await names()).toContain(workGroups);
     expect(await names()).toContain(transcriptRelevance);
     expect((await failure(rollback("20261105062350_buffered_search_feed_page_keyset.down.sql")))?.code).toBe("55000");
     expect((await failure(rollback("20261204201052_transcript_search_relevance.down.sql")))?.code).toBe("55000");
+    expect((await failure(rollback("20261206210000_work_groups.down.sql")))?.code).toBe("55000");
+    await rollback("20261206212000_work_group_task_titles.down.sql");
+    expect(await names()).not.toContain(workGroupTaskTitles);
     await rollback("20261206210000_work_groups.down.sql");
     expect(await names()).not.toContain(workGroups);
     await rollback("20261204201052_transcript_search_relevance.down.sql");

@@ -723,6 +723,10 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     evidence: "table sessions.work_group_snapshots and function sessions.work_groups_page_v1",
     sql: "SELECT to_regclass('sessions.work_group_snapshots') IS NOT NULL AND to_regprocedure('sessions.work_groups_page_v1(text,text,text,text,text,integer)') IS NOT NULL AS applied",
   },
+  "upstream:20261206212000_work_group_task_titles.sql": {
+    evidence: "function sessions.work_groups_task_rows_v1 with projected convergence-event evidence",
+    sql: "SELECT EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.work_groups_task_rows_v1(text,text,integer)') AND prosecdef AND prosrc LIKE '%sessions.session_event_facts%') AS applied",
+  },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",
     sql: "SELECT to_regprocedure('sessions.coordination_advisor_write_facts_v1(text,text,timestamptz,timestamptz,text,integer)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisories_recent_v1(text,text,timestamptz)') IS NOT NULL AS applied",

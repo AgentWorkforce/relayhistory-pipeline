@@ -2,10 +2,13 @@ import { describe, expect, test } from "bun:test";
 import type { WorkerOptions } from "../../shared/worker.ts";
 import {
   explicitSpawnGroups,
+  explicitTaskTitleGroups,
   produceWorkGroupsOnce,
   sqlWorkGroupsProducerStore,
   spawnSnapshot,
+  workGroupsSnapshot,
   type SpawnRow,
+  type TaskRow,
   type WorkGroupsProducerStore,
 } from "../producer.ts";
 import {
@@ -31,6 +34,18 @@ const row = (parent: string, child: string, over: Partial<SpawnRow> = {}): Spawn
   parentState: "active",
   childDisplayName: `Agent ${child}`,
   childState: "done",
+  ...over,
+});
+const task = (sessionId: string, taskTitle: string | null, n: number, over: Partial<TaskRow> = {}): TaskRow => ({
+  orgId: "org-a",
+  workspaceId: "ws-a",
+  source: "codex",
+  sessionId,
+  eventId: `task-event-${n}`,
+  observedAt: `2026-12-06T12:${String(n).padStart(2, "0")}:00.000Z`,
+  taskTitle,
+  displayName: `Agent ${sessionId}`,
+  state: "active",
   ...over,
 });
 
@@ -98,6 +113,55 @@ describe("explicit spawn-tree groups", () => {
   });
 });
 
+describe("explicit task-title groups", () => {
+  test("two current exact declarations become a schema-valid group with their real event evidence", () => {
+    const page = workGroupsSnapshot("ws-a", [], [
+      task("session-a", "Ship work groups", 1),
+      task("session-b", "Ship work groups", 2, { source: "claude" }),
+      task("singleton", "Other work", 3),
+    ], new Date(at), "task-snapshot");
+    expect(page.sourceCoverage.map((entry) => entry.source)).toEqual(["claude", "codex"]);
+    expect(page.groups).toHaveLength(1);
+    expect(page.groups[0]).toMatchObject({
+      id: expect.stringMatching(/^wg_explicit_task_[0-9a-f]{32}$/u),
+      kind: "explicit",
+      summary: "Ship work groups",
+      memberCount: 2,
+      ownerSessions: [],
+      edges: [],
+      members: [
+        { session: { source: "claude", sessionId: "session-b" }, role: "unknown", displayName: "Agent session-b",
+          membershipEvidence: [{ eventId: "task-event-2", kind: "declaration" }] },
+        { session: { source: "codex", sessionId: "session-a" }, role: "unknown", displayName: "Agent session-a",
+          membershipEvidence: [{ eventId: "task-event-1", kind: "declaration" }] },
+      ],
+    });
+  });
+
+  test("uses each session's latest non-null declaration and keeps ids stable under row order and membership growth", () => {
+    const initial = explicitTaskTitleGroups([
+      task("a", "Shared", 1), task("b", "Shared", 2), task("a", null, 3),
+    ])[0]!;
+    const changed = explicitTaskTitleGroups([
+      task("c", "Shared", 5), task("b", "Shared", 2), task("a", null, 3), task("a", "Shared", 1),
+    ])[0]!;
+    expect(changed.id).toBe(initial.id);
+    expect(changed.members.map((member) => member.session.sessionId)).toEqual(["a", "b", "c"]);
+
+    expect(explicitTaskTitleGroups([
+      task("a", "Old", 1), task("b", "Old", 2),
+      task("a", "New", 4), task("b", "New", 5),
+    ]).map((group) => group.summary)).toEqual(["New"]);
+  });
+
+  test("singletons and case-different titles stay separate; cross-tenant input fails closed", () => {
+    expect(explicitTaskTitleGroups([task("a", "Shared", 1), task("b", "shared", 2)])).toEqual([]);
+    expect(() => explicitTaskTitleGroups([
+      task("a", "Shared", 1), task("b", "Shared", 2, { workspaceId: "ws-b" }),
+    ])).toThrow("work_groups_cross_tenant_candidate");
+  });
+});
+
 describe("producer gating and isolation", () => {
   test("the SQL adapter rejects an entirely mis-scoped tenant result", async () => {
     const db = { query: async <R>() => ({ rows: [{
@@ -110,6 +174,21 @@ describe("producer gating and isolation", () => {
       .rejects.toThrow("work_groups_cross_tenant_candidate");
   });
 
+  test("the task reader preserves tenant, event evidence and agent metadata and rejects cross-tenant rows", async () => {
+    const candidate = (workspaceId: string) => ({ query: async <R>() => ({ rows: [{
+      org_id: "org-a", workspace_id: workspaceId, source: "codex", session_id: "session-a",
+      evidence_event_id: "event-a", evidence_observed_at: at, task_title: "Shared",
+      display_name: "relay-agent", state: "active",
+    }] as R[] }) });
+    await expect(sqlWorkGroupsProducerStore(candidate("ws-other")).taskRows("org-a", "ws-a", 2))
+      .rejects.toThrow("work_groups_cross_tenant_candidate");
+    await expect(sqlWorkGroupsProducerStore(candidate("ws-a")).taskRows("org-a", "ws-a", 2))
+      .resolves.toEqual([{
+        orgId: "org-a", workspaceId: "ws-a", source: "codex", sessionId: "session-a",
+        eventId: "event-a", observedAt: at, taskTitle: "Shared", displayName: "relay-agent", state: "active",
+      }]);
+  });
+
   test("requires both the process flag and the per-workspace work_groups control", async () => {
     const published: Array<{ org: string; ws: string; groups: number }> = [];
     const readRows: string[] = [];
@@ -117,6 +196,7 @@ describe("producer gating and isolation", () => {
       controls: { read: async (_org, ws) => new Map([["work_groups", ws === "on"]]) },
       workspaces: async () => [{ orgId: "org", workspaceId: "off" }, { orgId: "org", workspaceId: "on" }],
       spawnRows: async (org, ws) => { readRows.push(`${org}/${ws}`); return [row("a", "b", { orgId: org, workspaceId: ws })]; },
+      taskRows: async () => [],
       publish: async (org, ws, page) => { published.push({ org, ws, groups: page.groups.length }); },
     };
     const stats = await produceWorkGroupsOnce(store, "*", new Date(at));
@@ -134,6 +214,7 @@ describe("producer gating and isolation", () => {
         if (ws === "bad") throw new Error("fixture failure");
         return [row("a", "b", { orgId: org, workspaceId: ws })];
       },
+      taskRows: async () => [],
       publish: async (_org, ws) => { published.push(ws); },
     };
     expect(await produceWorkGroupsOnce(store, "*", new Date(at))).toMatchObject({ published: 1, failed: 1 });

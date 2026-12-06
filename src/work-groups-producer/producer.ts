@@ -1,7 +1,7 @@
 /**
- * Highest-precision work-group producer: clean explicit spawn trees only. Every membership and edge cites the
- * readable parent tool-call event resolved by the directory projector. Later task-title, PR and suggestion tiers
- * must remain separate inputs so they cannot weaken this tier's evidence rules.
+ * Highest-precision work-group producer. Clean explicit spawn trees and exact shared task-title declarations are
+ * separate inputs, so task metadata can add a group without weakening the spawn tier's structural evidence rules.
+ * Every membership and edge cites a real event returned by a bounded, tenant-scoped definer reader.
  */
 import { createHash } from "node:crypto";
 import {
@@ -18,6 +18,7 @@ import type { SqlQuery } from "../session-read-api/liveness.ts";
 
 export const WORK_GROUPS_MAX_WORKSPACES = 1_000;
 export const WORK_GROUPS_MAX_SPAWN_ROWS = 10_000;
+export const WORK_GROUPS_MAX_TASK_ROWS = 10_000;
 
 export interface ProducerWorkspace { orgId: string; workspaceId: string }
 
@@ -36,16 +37,29 @@ export interface SpawnRow extends ProducerWorkspace {
   childState: string | null;
 }
 
+export interface TaskRow extends ProducerWorkspace {
+  source: string;
+  sessionId: string;
+  eventId: string;
+  observedAt: string;
+  taskTitle: string | null;
+  displayName: string | null;
+  state: string | null;
+}
+
 export interface WorkGroupsProducerStore {
   controls: { read(orgId: string, workspaceId: string): Promise<ReadonlyMap<string, boolean>> };
   workspaces(allowed: ReadonlySet<string> | "*", limit: number): Promise<ProducerWorkspace[]>;
   spawnRows(orgId: string, workspaceId: string, limit: number): Promise<SpawnRow[]>;
+  taskRows(orgId: string, workspaceId: string, limit: number): Promise<TaskRow[]>;
   publish(orgId: string, workspaceId: string, page: WorkGroupsPage): Promise<void>;
 }
 
 export const WORKSPACES_SQL = "SELECT * FROM sessions.work_groups_workspaces_v1($1,$2)";
 
 export const SPAWN_ROWS_SQL = "SELECT * FROM sessions.work_groups_spawn_rows_v1($1,$2,$3)";
+
+export const TASK_ROWS_SQL = "SELECT * FROM sessions.work_groups_task_rows_v1($1,$2,$3)";
 
 export const PUBLISH_SQL = "SELECT sessions.work_groups_publish_v1($1,$2,$3::jsonb) AS snapshot_id";
 
@@ -88,6 +102,26 @@ export function sqlWorkGroupsProducerStore(db: SqlQuery): WorkGroupsProducerStor
         };
       });
     },
+    async taskRows(orgId, workspaceId, limit) {
+      const rows = (await db.query<Record<string, unknown>>(TASK_ROWS_SQL, [orgId, workspaceId, limit])).rows;
+      return rows.map((row): TaskRow => {
+        const candidateOrgId = text(row.org_id, 255);
+        const candidateWorkspaceId = text(row.workspace_id, 255);
+        if (candidateOrgId !== orgId || candidateWorkspaceId !== workspaceId)
+          throw new Error("work_groups_cross_tenant_candidate");
+        return {
+          orgId: candidateOrgId,
+          workspaceId: candidateWorkspaceId,
+          source: text(row.source, 255),
+          sessionId: text(row.session_id, 255),
+          eventId: text(row.evidence_event_id),
+          observedAt: iso(row.evidence_observed_at),
+          taskTitle: nullableText(row.task_title),
+          displayName: nullableText(row.display_name),
+          state: nullableText(row.state, 64),
+        };
+      });
+    },
     async publish(orgId, workspaceId, page) {
       const { rows } = await db.query<{ snapshot_id: string }>(PUBLISH_SQL, [orgId, workspaceId, JSON.stringify(page)]);
       if (rows.length !== 1 || rows[0]?.snapshot_id !== page.snapshotId) throw new Error("work_groups_publish_refused");
@@ -111,6 +145,8 @@ const lifecycle = (state: string | null): "unknown" | "running" | "ended" => {
 };
 const groupId = (source: string, rootEventId: string) =>
   `wg_explicit_spawn_${createHash("sha256").update(JSON.stringify([source, rootEventId])).digest("hex").slice(0, 32)}`;
+const taskGroupId = (taskTitle: string) =>
+  `wg_explicit_task_${createHash("sha256").update(taskTitle).digest("hex").slice(0, 32)}`;
 
 type Node = { source: string; sessionId: string; displayName: string | null; state: string | null };
 
@@ -199,17 +235,84 @@ export function explicitSpawnGroups(rows: readonly SpawnRow[]): WorkGroup[] {
   return groups.sort(compareWorkGroupIds);
 }
 
-export function spawnSnapshot(workspaceId: string, rows: readonly SpawnRow[], now: Date, snapshotId = `wgs_${crypto.randomUUID()}`): WorkGroupsPage {
-  const sources = [...new Set(rows.map((row) => row.source))].sort(compareText);
+const taskEvidenceOf = (row: TaskRow): WorkGroupEvidence => ({
+  session: { source: row.source, sessionId: row.sessionId },
+  eventId: row.eventId,
+  observedAt: row.observedAt,
+  kind: "declaration",
+});
+
+/** Exact, current task-title declarations shared by at least two distinct sessions. */
+export function explicitTaskTitleGroups(rows: readonly TaskRow[]): WorkGroup[] {
+  const latestBySession = new Map<string, TaskRow>();
+  for (const row of rows) {
+    if (row.orgId !== rows[0]?.orgId || row.workspaceId !== rows[0]?.workspaceId)
+      throw new Error("work_groups_cross_tenant_candidate");
+    if (row.taskTitle === null) continue;
+    const key = ref(row.source, row.sessionId);
+    const previous = latestBySession.get(key);
+    if (!previous || compareText(`${previous.observedAt}\u0000${previous.eventId}`, `${row.observedAt}\u0000${row.eventId}`) < 0)
+      latestBySession.set(key, row);
+  }
+  const byTitle = new Map<string, TaskRow[]>();
+  for (const row of latestBySession.values())
+    (byTitle.get(row.taskTitle!) ?? byTitle.set(row.taskTitle!, []).get(row.taskTitle!)!).push(row);
+
+  const groups: WorkGroup[] = [];
+  for (const [taskTitle, titleRows] of [...byTitle].sort(([a], [b]) => compareText(a, b))) {
+    if (titleRows.length < 2) continue;
+    const orderedRows = titleRows.sort((a, b) => compareText(ref(a.source, a.sessionId), ref(b.source, b.sessionId)));
+    const evidence = orderedRows.map(taskEvidenceOf).sort((a, b) => compareText(evidenceKey(a), evidenceKey(b)));
+    const members = orderedRows.map((row) => ({
+      session: { source: row.source, sessionId: row.sessionId },
+      displayName: row.displayName,
+      registrationRef: null,
+      membershipEvidence: [taskEvidenceOf(row)],
+      role: "unknown" as const,
+      presence: null,
+      lifecycle: lifecycle(row.state),
+      outcome: "unknown" as const,
+      humanDecision: "unknown" as const,
+    }));
+    groups.push({
+      id: taskGroupId(taskTitle),
+      kind: "explicit",
+      evidence,
+      summary: taskTitle,
+      outcome: { state: "unknown", reason: null, evidence: [] },
+      decisions: [],
+      ownerSessions: [],
+      state: "unknown",
+      memberCount: members.length,
+      members,
+      edges: [],
+      pullRequests: [],
+    });
+  }
+  return groups.sort(compareWorkGroupIds);
+}
+
+export function workGroupsSnapshot(
+  workspaceId: string,
+  spawnRows: readonly SpawnRow[],
+  taskRows: readonly TaskRow[],
+  now: Date,
+  snapshotId = `wgs_${crypto.randomUUID()}`,
+): WorkGroupsPage {
+  const sources = [...new Set([...spawnRows.map((row) => row.source), ...taskRows.map((row) => row.source)])].sort(compareText);
   return workGroupsPageSchema.parse({
     contract: WORK_GROUPS_CONTRACT,
     workspace: workspaceId,
     snapshotId,
     asOf: now.toISOString(),
     sourceCoverage: sources.map((source) => ({ source, status: "complete", through: now.toISOString() })),
-    groups: explicitSpawnGroups(rows),
+    groups: [...explicitSpawnGroups(spawnRows), ...explicitTaskTitleGroups(taskRows)].sort(compareWorkGroupIds),
     nextCursor: null,
   });
+}
+
+export function spawnSnapshot(workspaceId: string, rows: readonly SpawnRow[], now: Date, snapshotId = `wgs_${crypto.randomUUID()}`): WorkGroupsPage {
+  return workGroupsSnapshot(workspaceId, rows, [], now, snapshotId);
 }
 
 export interface ProducerStats { workspaces: number; controlledOff: number; published: number; groups: number; truncated: number; failed: number }
@@ -229,7 +332,9 @@ export async function produceWorkGroupsOnce(store: WorkGroupsProducerStore, allo
       if (controls.get("work_groups") !== true) { stats.controlledOff++; continue; }
       const rows = await store.spawnRows(workspace.orgId, workspace.workspaceId, WORK_GROUPS_MAX_SPAWN_ROWS + 1);
       if (rows.length > WORK_GROUPS_MAX_SPAWN_ROWS) { stats.truncated++; continue; }
-      const page = spawnSnapshot(workspace.workspaceId, rows, now);
+      const taskRows = await store.taskRows(workspace.orgId, workspace.workspaceId, WORK_GROUPS_MAX_TASK_ROWS + 1);
+      if (taskRows.length > WORK_GROUPS_MAX_TASK_ROWS) { stats.truncated++; continue; }
+      const page = workGroupsSnapshot(workspace.workspaceId, rows, taskRows, now);
       await store.publish(workspace.orgId, workspace.workspaceId, page);
       stats.published++; stats.groups += page.groups.length;
     } catch (error) {
