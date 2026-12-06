@@ -190,7 +190,21 @@ describe("coordination advisor tick (pglite)", () => {
     expect((await db.query("SELECT 1 FROM sessions.coordination_advisor_dirty_workspaces")).rows).toEqual([]);
   });
 
-  test("scoped claims retire excluded marks in bounded batches and protect fresh marks and live leases", async () => {
+  test("a different allowlist cannot expire a freshly renewed wake with an old queue position", async () => {
+    const service = asService(db);
+    const mark = () => service.query(MARK_ADVISOR_DIRTY_SQL, ["org", "ws2"]);
+    const claim = async (workspace: string) => (await service.query<{ workspace_id: string }>(
+      "SELECT workspace_id FROM sessions.coordination_advisor_dirty_claim_v1($1,$2)", [[workspace], 10])).rows;
+    await mark();
+    await db.exec(`UPDATE sessions.coordination_advisor_dirty_workspaces
+      SET queued_at=now()-interval '2 days', dirtied_at=now()-interval '2 days'
+      WHERE org_id='org' AND workspace_id='ws2'`);
+    await mark();
+    expect(await claim("ws1")).toEqual([]);
+    expect(await claim("ws2")).toEqual([{ workspace_id: "ws2" }]);
+  });
+
+  test("wake expiry is bounded and protects fresh marks and live leases", async () => {
     const service = asService(db);
     const mark = (workspace: string) => service.query(MARK_ADVISOR_DIRTY_SQL, ["org", workspace]);
     const claim = async (allowed: string[]) => (await service.query<{ workspace_id: string }>(
@@ -208,10 +222,8 @@ describe("coordination advisor tick (pglite)", () => {
     try {
       for (const ws of [...excluded, "ws1"]) await mark(ws);
       expect(await claim(["outside-lease"])).toEqual(["outside-lease"]);
-      await db.query(`UPDATE sessions.coordination_advisor_dirty_workspaces SET queued_at=now()-interval '3 hours'
-        WHERE workspace_id = ANY ($1::text[])`, [[...old, "outside-lease", "ws1"]]);
-      // Renewing the mark keeps the earliest queue time, so a busy excluded workspace can still expire.
-      await mark("outside-00");
+      await db.query(`UPDATE sessions.coordination_advisor_dirty_workspaces SET dirtied_at=now()-interval '2 days'
+        WHERE workspace_id = ANY ($1::text[])`, [[...old, "outside-lease"]]);
       expect(await claim(["ws1"])).toEqual(["ws1"]);
       expect(await queued()).toEqual(["outside-10", "outside-fresh", "outside-lease", "ws1"]);
 
@@ -249,6 +261,44 @@ describe("coordination advisor tick (pglite)", () => {
     } finally {
       await db.query("DELETE FROM sessions.session_intel_controls WHERE org_id='org' AND workspace_id = ANY ($1::text[])", [workspaces]);
     }
+  });
+
+  test("EXPLAIN ANALYZE seeks into a scoped queue and its expiry range among 20,000 excluded wakes", async () => {
+    await db.exec(`INSERT INTO sessions.coordination_advisor_dirty_workspaces (org_id,workspace_id,queued_at,dirtied_at)
+      SELECT 'fixture-' || i, 'outside-' || (i % 100), now()-interval '3 hours', now() FROM generate_series(1,20000) AS i;
+      INSERT INTO sessions.coordination_advisor_dirty_workspaces (org_id,workspace_id)
+      SELECT 'fixture-' || i, 'pilot' FROM generate_series(1,20) AS i;
+      INSERT INTO sessions.coordination_advisor_dirty_workspaces (org_id,workspace_id,queued_at,dirtied_at)
+      SELECT 'fixture-' || i, 'stale', now()-interval '2 days', now()-interval '2 days' FROM generate_series(1,20) AS i;
+      ANALYZE sessions.coordination_advisor_dirty_workspaces;`);
+    // EXPLAIN the migrated function's actual statement because an RPC call only shows a Function Scan.
+    const { rows: source } = await db.query<{ prosrc: string }>(
+      "SELECT prosrc FROM pg_proc WHERE oid='sessions.coordination_advisor_dirty_claim_v1(text[],integer)'::regprocedure");
+    const sql = source[0]!.prosrc.replace(/\bp_workspaces\b/g, "$1").replace(/\bp_limit\b/g, "$2");
+    interface Plan {
+      "Node Type": string;
+      "Index Name"?: string;
+      "Relation Name"?: string;
+      "Actual Rows": number;
+      "Actual Loops": number;
+      "Rows Removed by Filter"?: number;
+      "Rows Removed by Index Recheck"?: number;
+      Plans?: Plan[];
+    }
+    await db.exec("SET plan_cache_mode = force_generic_plan; PREPARE advisor_queue_plan (text[],integer) AS " + sql);
+    const { rows } = await db.query<{ "QUERY PLAN": Array<{ Plan: Plan }> }>(
+      "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE advisor_queue_plan(ARRAY['pilot'], 10)")
+      .finally(() => db.exec("DEALLOCATE advisor_queue_plan; RESET plan_cache_mode"));
+    const nodes = (p: Plan): Plan[] => [p, ...(p.Plans ?? []).flatMap(nodes)];
+    const plans = nodes(rows[0]!["QUERY PLAN"][0]!.Plan);
+    const indexes = plans.map((p) => p["Index Name"]);
+    expect(indexes).toContain("coordination_advisor_dirty_workspace_order_idx");
+    expect(indexes).toContain("coordination_advisor_dirty_expiry_idx");
+    const queueScans = plans.filter((p) => p["Relation Name"] === "coordination_advisor_dirty_workspaces" && p["Node Type"].endsWith("Scan"));
+    const inspected = queueScans.reduce((n, p) =>
+      n + p["Actual Loops"] * (p["Actual Rows"] + (p["Rows Removed by Filter"] ?? 0) + (p["Rows Removed by Index Recheck"] ?? 0)), 0);
+    expect(inspected).toBeGreaterThanOrEqual(20);
+    expect(inspected).toBeLessThan(100);
   });
 
   test("EXPLAIN uses tenant indexes for both triggered directory reads", async () => {

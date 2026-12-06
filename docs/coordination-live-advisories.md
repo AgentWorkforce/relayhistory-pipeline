@@ -45,9 +45,10 @@ directory index. A successful scan clears its version. A newer mark stays queued
 retries after two minutes, and an abandoned lease expires after 15 minutes. A slow backstop pages
 through enabled advisor control rows and queues any workspace without a pending mark. It starts at
 worker startup and waits `COORDINATION_ADVISOR_BACKSTOP_SECONDS` (default 1800) after completing
-each sweep. A scoped worker also retires up to ten excluded queue entries per tick once they
-have waited two hours, even when its allowlist is empty. Cleanup skips live leases. The backstop
-and claimed scans use no cross-workspace directory query.
+each sweep. Each tick also retires up to ten wakes whose last mark was over a day ago.
+Expiry uses the database's wake timestamp across all workers and skips live leases.
+Each worker's allowlist controls which wakes it can lease. The backstop and claimed scans use no
+cross-workspace directory query.
 
 The queue schema is in migration `20261206194818`. It stores tenant keys, timestamps, and queue
 tokens. The worker also runs its hourly advisory retention sweep.

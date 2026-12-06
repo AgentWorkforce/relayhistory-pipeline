@@ -14,7 +14,7 @@ BEGIN
   END IF;
   IF NOT EXISTS (SELECT 1 FROM sessions.__96bulls_migrations
                  WHERE name = 'upstream:20261206194818_coordination_advisor_dirty_workspaces.sql'
-                   AND sha256 = '84294467be3f9f6ceec755ebb4b58a46d0b614dcb33fd5181647b86d9df987d9') THEN
+                   AND sha256 = 'dfb7dd835be099f435e377f1c1f67736d5606c6c6a52f03c15bdbed50f65a4ff') THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='advisor dirty workspaces: own applied checksum required';
   END IF;
 END
