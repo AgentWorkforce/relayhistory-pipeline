@@ -102,7 +102,9 @@ The pipeline accepts an authorized session-to-registration mapping only as the c
 `registration_name` plus `registration_id`. The registered name becomes `displayName`; the opaque immutable ID
 becomes `registrationRef`. Provider-native `agent_name` remains separate. A partial, malformed or contradictory
 pair is ignored or refused rather than guessed. An Agent Relay address is not an identity field here: neither field
-accepts `@`, and addresses or machine hostnames must never be inferred, copied or persisted in this path.
+accepts `@`, and addresses or machine hostnames must never be inferred, copied or persisted in this path. The source
+registration projector is owned by relayhistory-cloud and is not vendored by this slice; until it exposes the pair,
+the directory retains the provider-native display name and a null registration reference.
 
 Nest only on attributable spawn edges. Render a peer link laterally and a reports_to link only from
 explicit reporting evidence. Fork preserves session ancestry. Suppress repeated nodes and cycle-closing

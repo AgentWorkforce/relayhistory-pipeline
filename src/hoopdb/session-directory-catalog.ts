@@ -141,6 +141,15 @@ async function recordedTitleColumn(db: SqlExecutor): Promise<boolean> {
   return rows[0].supported;
 }
 
+/** Rollout compatibility: old directory schemas must keep the pre-identity writer working. */
+async function registrationRefColumn(db: SqlExecutor): Promise<boolean> {
+  const { rows } = await db.query<{ supported: boolean }>(
+    "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid=to_regclass('sessions.session_directory_agents') AND attname='registration_ref' AND NOT attisdropped) AS supported",
+  );
+  if (typeof rows[0]?.supported !== "boolean") throw new Error("directory_catalog_schema_unavailable");
+  return rows[0].supported;
+}
+
 /** Same native-brief then latest-live-pointer precedence as the directory projector.
  * Parameters are fixed by the two statements below, never supplied by a request.
  * The enclosing live CTE binds the physical source to this logical directory row.
@@ -395,6 +404,7 @@ export async function writeDirectoryCatalog(
   const expectedEpoch = options?.expectedEpoch;
   if (typeof expectedEpoch !== "string" || !/^(0|[1-9][0-9]{0,18})$/.test(expectedEpoch))
     throw new Error("directory_catalog_epoch_invalid");
+  const hasRegistrationRef = await registrationRefColumn(db);
   // Re-derive through the same bounds, so a caller cannot bypass them.
   const catalog = directoryCatalogFromProjection([
     {
@@ -416,7 +426,7 @@ export async function writeDirectoryCatalog(
       table: "session_catalog_agents",
       row: { agent_name },
     })),
-    ...(input.registrationIdentity ? [{
+    ...(hasRegistrationRef && input.registrationIdentity ? [{
       table: "session_catalog_agents",
       row: {
         agent_name: input.registrationIdentity.name,
@@ -463,7 +473,9 @@ export async function writeDirectoryCatalog(
     ? `CASE WHEN ${qualifiedTitle} THEN ${recordedTitlePrioritySql("$31", "$32")} ELSE d.title END`
     : "d.title";
   const { rows } = await db.query<{ written: boolean; stale_epoch: boolean }>(
-    `WITH live AS MATERIALIZED (
+    `WITH identity_input AS MATERIALIZED (
+       SELECT $29::text AS name, $30::text AS ref
+     ), live AS MATERIALIZED (
        SELECT d.org_id, d.workspace_id, d.harness, d.session_id, d.last_activity_at, d.event_projection_epoch
          FROM sessions.session_directory AS d
         WHERE d.org_id = $1 AND d.workspace_id = $2 AND d.harness = $3 AND d.session_id = $4
@@ -515,14 +527,14 @@ export async function writeDirectoryCatalog(
        RETURNING 1
      ), put_agents AS (
        INSERT INTO sessions.session_directory_agents
-         (org_id, workspace_id, harness, session_id, agent_name, agent_name_normalized, last_activity_at, registration_ref)
-       SELECT l.org_id, l.workspace_id, l.harness, l.session_id, x.name, lower(btrim(x.name)), l.last_activity_at,
-              CASE WHEN lower(btrim(x.name))=lower(btrim($29::text)) THEN $30::text ELSE NULL END
+         (org_id, workspace_id, harness, session_id, agent_name, agent_name_normalized, last_activity_at${hasRegistrationRef ? ", registration_ref" : ""})
+       SELECT l.org_id, l.workspace_id, l.harness, l.session_id, x.name, lower(btrim(x.name)), l.last_activity_at${hasRegistrationRef ? `,
+              CASE WHEN lower(btrim(x.name))=lower(btrim((SELECT name FROM identity_input)))
+                THEN (SELECT ref FROM identity_input) ELSE NULL END` : ""}
          FROM live AS l, unnest($5::text[]) AS x(name)
         WHERE (SELECT count(*) FROM drop_agents) >= 0
        ON CONFLICT (org_id, workspace_id, harness, session_id, agent_name_normalized)
-       DO UPDATE SET agent_name = excluded.agent_name, last_activity_at = excluded.last_activity_at,
-                     registration_ref = excluded.registration_ref
+       DO UPDATE SET agent_name = excluded.agent_name, last_activity_at = excluded.last_activity_at${hasRegistrationRef ? ",\n                     registration_ref = excluded.registration_ref" : ""}
      ), edges AS (
        SELECT l.org_id, l.workspace_id, l.harness, l.session_id, e.uid, e.child, e.model, e.name, e.agent_type,
               e.relationship_kind,e.evidence_kind,e.evidence_event_id,e.evidence_observed_at
@@ -613,6 +625,7 @@ export async function writeLegacyDirectoryCatalog(
   options?: { expectedEpoch: string; sourceSessionId?: string },
 ): Promise<{ written: boolean }> {
   // Re-derive through the same bounds, so a caller cannot bypass them.
+  const hasRegistrationRef = await registrationRefColumn(db);
   const catalog = directoryCatalogFromProjection([
     {
       table: "session_catalog",
@@ -633,7 +646,7 @@ export async function writeLegacyDirectoryCatalog(
       table: "session_catalog_agents",
       row: { agent_name },
     })),
-    ...(input.registrationIdentity ? [{
+    ...(hasRegistrationRef && input.registrationIdentity ? [{
       table: "session_catalog_agents",
       row: {
         agent_name: input.registrationIdentity.name,
@@ -669,7 +682,9 @@ export async function writeLegacyDirectoryCatalog(
     ? `CASE WHEN ${qualifiedTitle} THEN ${recordedTitlePrioritySql("$20", "$22")} ELSE d.title END`
     : "d.title";
   const { rows } = await db.query<{ written: boolean }>(
-    `WITH live AS MATERIALIZED (
+    `WITH identity_input AS MATERIALIZED (
+       SELECT $18::text AS name, $19::text AS ref
+     ), live AS MATERIALIZED (
        SELECT d.org_id, d.workspace_id, d.harness, d.session_id, d.last_activity_at
          FROM sessions.session_directory AS d
         WHERE d.org_id = $1 AND d.workspace_id = $2 AND d.harness = $3 AND d.session_id = $4
@@ -711,14 +726,14 @@ export async function writeLegacyDirectoryCatalog(
        RETURNING 1
      ), put_agents AS (
        INSERT INTO sessions.session_directory_agents
-         (org_id, workspace_id, harness, session_id, agent_name, agent_name_normalized, last_activity_at, registration_ref)
-       SELECT l.org_id, l.workspace_id, l.harness, l.session_id, x.name, lower(btrim(x.name)), l.last_activity_at,
-              CASE WHEN lower(btrim(x.name))=lower(btrim($18::text)) THEN $19::text ELSE NULL END
+         (org_id, workspace_id, harness, session_id, agent_name, agent_name_normalized, last_activity_at${hasRegistrationRef ? ", registration_ref" : ""})
+       SELECT l.org_id, l.workspace_id, l.harness, l.session_id, x.name, lower(btrim(x.name)), l.last_activity_at${hasRegistrationRef ? `,
+              CASE WHEN lower(btrim(x.name))=lower(btrim((SELECT name FROM identity_input)))
+                THEN (SELECT ref FROM identity_input) ELSE NULL END` : ""}
          FROM live AS l, unnest($5::text[]) AS x(name)
         WHERE (SELECT count(*) FROM drop_agents) >= 0
        ON CONFLICT (org_id, workspace_id, harness, session_id, agent_name_normalized)
-       DO UPDATE SET agent_name = excluded.agent_name, last_activity_at = excluded.last_activity_at,
-                     registration_ref = excluded.registration_ref
+       DO UPDATE SET agent_name = excluded.agent_name, last_activity_at = excluded.last_activity_at${hasRegistrationRef ? ",\n                     registration_ref = excluded.registration_ref" : ""}
      ), edges AS (
        SELECT l.org_id, l.workspace_id, l.harness, l.session_id, e.uid, e.child
          FROM live AS l, unnest($16::text[], $17::text[]) AS e(uid, child)

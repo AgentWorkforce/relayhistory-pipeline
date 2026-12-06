@@ -134,26 +134,6 @@ function catalogText(value: unknown): string | null {
     : null;
 }
 
-/**
- * Relaycast's immutable agent id. Unlike an address it has no `@` or machine
- * half; keeping the transport alphabet here prevents an address from ever
- * becoming a work-group registration reference by accident.
- */
-function catalogRegistrationId(value: unknown): string | null {
-  const candidate = catalogText(value);
-  return candidate !== null && /^[A-Za-z0-9_-]{1,128}$/u.test(candidate)
-    ? candidate
-    : null;
-}
-
-function catalogRegistrationName(value: unknown): string | null {
-  const candidate = catalogText(value);
-  return candidate !== null && candidate.length <= 48 &&
-    /^[a-z0-9][a-z0-9-]*[a-z0-9]$/u.test(candidate) && !candidate.includes("--")
-    ? candidate
-    : null;
-}
-
 /** sessions.delivery_catalog_integer */
 function catalogInteger(value: unknown): number | null {
   return typeof value === "number" &&
@@ -989,14 +969,6 @@ export function relayhistoryCatalogRows(
   switch (record.kind) {
     case "session": {
       const agent = catalogText(p.agent_name);
-      const registrationName = catalogRegistrationName(p.registration_name);
-      const registrationId = catalogRegistrationId(p.registration_id);
-      const hasRegistration = registrationName !== null && registrationId !== null;
-      const registration = {
-        registration_name: hasRegistration ? registrationName : null,
-        registration_id: hasRegistration ? registrationId : null,
-      };
-      const catalogAgent = agent ?? (hasRegistration ? registrationName : null);
       return [
         {
           table: "session_catalog",
@@ -1020,7 +992,7 @@ export function relayhistoryCatalogRows(
             last_activity_at: catalogTime(p.last_activity_ms),
           },
         },
-        ...(catalogAgent === null
+        ...(agent === null
           ? []
           : [
               {
@@ -1028,10 +1000,9 @@ export function relayhistoryCatalogRows(
                 row: {
                   source: context.source,
                   session_id: context.sessionId,
-                  agent_name: catalogAgent,
-                  ...registration,
+                  agent_name: agent,
                   // `last_ts` is left out: session_rollups owns it.
-                  agent_name_normalized: lowerAgentName(catalogAgent),
+                  agent_name_normalized: lowerAgentName(agent),
                   record_id: record.record_id,
                 },
               },
