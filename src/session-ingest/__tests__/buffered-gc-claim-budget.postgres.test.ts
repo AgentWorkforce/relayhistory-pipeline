@@ -26,6 +26,8 @@ const root=join(import.meta.dir,"../../.."),epoch="3".repeat(64);
 let generation:string;
 const text=(p:string)=>readFileSync(join(root,p),"utf8").split("\n").filter(l=>!l.startsWith("\\")).join("\n");
 const BATCHES=20,RECORDS=500,OPERATION_MS=1800;
+// A rotation case can make BATCHES bounded calls plus setup and assertion queries.
+const ROTATION_TEST_TIMEOUT_MS=BATCHES*OPERATION_MS+10_000;
 const claimDefinition=(sql:string)=>{
  const match=sql.match(/CREATE OR REPLACE FUNCTION sessions\.ingest_buffer_gc_claim\(p jsonb\)[\s\S]*?END \$claim\$;/);
  if(!match)throw Error("fixture_claim_definition_missing");return match[0];
@@ -142,7 +144,7 @@ describe.skipIf(!url)("buffered GC claim budget on a large lazy-current backlog"
   for(let i=1;i<=4;i++){
    expect(await bufferedGcTick(noIo(),5)).toEqual(emptyTick);expect(await rotated()).toBe(5*i);
   }
- });
+ },ROTATION_TEST_TIMEOUT_MS);
  test("039 reaches the actual privacy-fenced tail after nineteen healthy candidates within twenty bounded calls",async()=>{
   await unrotate();const last=(await pool.query("SELECT stage_token,claim_token FROM sessions.ingest_stage_intents WHERE batch_id=$1",["budget-"+(BATCHES-1)])).rows[0];
   const c=await pool.connect();
@@ -162,7 +164,7 @@ describe.skipIf(!url)("buffered GC claim budget on a large lazy-current backlog"
   expect(await rotated()).toBe(BATCHES);
   expect((await pool.query("SELECT buffer_receipt_kind,state FROM sessions.ingest_batches WHERE batch_id=$1",["budget-"+(BATCHES-1)])).rows[0]).toEqual({buffer_receipt_kind:"staged",state:"committed"});
   console.log(JSON.stringify({proof:"039-quiescent-tail-progress",operationMs:OPERATION_MS,calls:BATCHES,healthyRotations:BATCHES-1,leasedTail:true,retainedOrdinals:RECORDS-1}));
- });
+ },ROTATION_TEST_TIMEOUT_MS);
  test("one million slots for the same owner still require at most 500 native primary-key probes", async () => {
   await unrotate();
   // Use the same owner and origin as the real ACKs, but disjoint synthetic
