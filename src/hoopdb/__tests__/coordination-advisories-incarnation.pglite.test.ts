@@ -153,6 +153,7 @@ describe("20261105062220 coordination advisories: the advisory instance", () => 
     expect(SQL).not.toMatch(/ADD COLUMN incarnation uuid[^;]*DEFAULT/i);
     // Before: roll 062220 back, write pending, delivered and acked rows through 062000's v1, then re-apply 062220.
     await reset();
+    await db.exec(read("supabase/rollbacks/20261206121000_work_group_agent_identity.down.sql"));
     await db.exec(read("supabase/rollbacks/20261206120000_work_groups.down.sql"));
     await db.exec(read("supabase/rollbacks/20261204201052_transcript_search_relevance.down.sql"));
     await db.exec(PAGE_KEYSET_DOWN);    await db.exec(HISTORY_DOWN);
@@ -361,8 +362,9 @@ describe("20261105062220 rollback", () => {
     const h = harness(() => db);
     const message = async (sql: string) => { const m = await db.exec(sql).then(() => null, (e: Error) => e.message); await db.exec("ROLLBACK").catch(() => {}); return m; };
     try {
-      expect((await plan(LOCAL)).filter((s) => s.name.startsWith("upstream:") && s.name > STEP).map((s) => s.name)).toEqual([SEARCH_STAGE_STEP, HOLD_STEP, CUSTOM_PLANS_STEP, HISTORY_STEP, PAGE_KEYSET_STEP, "upstream:20261204201052_transcript_search_relevance.sql", "upstream:20261206120000_work_groups.sql"]);
+      expect((await plan(LOCAL)).filter((s) => s.name.startsWith("upstream:") && s.name > STEP).map((s) => s.name)).toEqual([SEARCH_STAGE_STEP, HOLD_STEP, CUSTOM_PLANS_STEP, HISTORY_STEP, PAGE_KEYSET_STEP, "upstream:20261204201052_transcript_search_relevance.sql", "upstream:20261206120000_work_groups.sql", "upstream:20261206121000_work_group_agent_identity.sql"]);
       expect(await message(DOWN)).toContain("a later migration is applied");
+      await db.exec(read("supabase/rollbacks/20261206121000_work_group_agent_identity.down.sql"));
       await db.exec(read("supabase/rollbacks/20261206120000_work_groups.down.sql"));
       await db.exec(read("supabase/rollbacks/20261204201052_transcript_search_relevance.down.sql"));
       await db.exec(PAGE_KEYSET_DOWN);

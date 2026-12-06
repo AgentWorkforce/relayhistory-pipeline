@@ -188,6 +188,7 @@ describe("20261105062190 coordination_advisories_pending_for_v2", () => {
     expect(warns).toEqual([]);
     // 20261105062200 (session list readiness), 062210 (T2 staged ACK) and 062220 (the advisory instance) sit above
     // 062190: their downs run first, newest first.
+    await db.exec(read("supabase/rollbacks/20261206121000_work_group_agent_identity.down.sql"));
     await db.exec(read("supabase/rollbacks/20261206120000_work_groups.down.sql"));
     await db.exec(read("supabase/rollbacks/20261204201052_transcript_search_relevance.down.sql"));
     await db.exec(PAGE_KEYSET_DOWN);    await db.exec(HISTORY_DOWN);
@@ -213,8 +214,9 @@ describe("20261105062190 rollback", () => {
     try {
       // 20261105062200 (session list readiness), 20261105062210 (T2 staged ACK) and 20261105062220 (the advisory
       // instance) are the later steps: this down refuses under them; they come off first, newest first.
-      expect((await plan(LOCAL)).filter((s) => s.name.startsWith("upstream:") && s.name > STEP).map((s) => s.name)).toEqual(["upstream:20261105062200_session_directory_list_readiness.sql", "upstream:20261105062210_lazy_ack_t2.sql", INSTANCE_STEP, SEARCH_STAGE_STEP, HOLD_STEP, CUSTOM_PLANS_STEP, HISTORY_STEP, PAGE_KEYSET_STEP, "upstream:20261204201052_transcript_search_relevance.sql", "upstream:20261206120000_work_groups.sql"]);
+      expect((await plan(LOCAL)).filter((s) => s.name.startsWith("upstream:") && s.name > STEP).map((s) => s.name)).toEqual(["upstream:20261105062200_session_directory_list_readiness.sql", "upstream:20261105062210_lazy_ack_t2.sql", INSTANCE_STEP, SEARCH_STAGE_STEP, HOLD_STEP, CUSTOM_PLANS_STEP, HISTORY_STEP, PAGE_KEYSET_STEP, "upstream:20261204201052_transcript_search_relevance.sql", "upstream:20261206120000_work_groups.sql", "upstream:20261206121000_work_group_agent_identity.sql"]);
       expect(await message(DOWN)).toContain("a later migration is applied");
+      await db.exec(read("supabase/rollbacks/20261206121000_work_group_agent_identity.down.sql"));
       await db.exec(read("supabase/rollbacks/20261206120000_work_groups.down.sql"));
       await db.exec(read("supabase/rollbacks/20261204201052_transcript_search_relevance.down.sql"));
       await db.exec(PAGE_KEYSET_DOWN);

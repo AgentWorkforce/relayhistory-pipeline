@@ -33,6 +33,8 @@ const PAGE_KEYSET_DOWN = "supabase/rollbacks/20261105062350_buffered_search_feed
 // 20261105062340 (the per-org erasure history) also sits above 062330 when present: its down runs next.
 const HISTORY_DOWN = "supabase/rollbacks/20261105062340_ingest_org_erasure_history.down.sql";
 const laterOff = async (db: PGlite) => {
+  if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261206121000_work_group_agent_identity.sql"])).rows.length)
+    await db.exec(read("supabase/rollbacks/20261206121000_work_group_agent_identity.down.sql"));
   if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261206120000_work_groups.sql"])).rows.length)
     await db.exec(read("supabase/rollbacks/20261206120000_work_groups.down.sql"));
   if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261204201052_transcript_search_relevance.sql"])).rows.length)

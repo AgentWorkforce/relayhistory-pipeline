@@ -824,6 +824,60 @@ describe("export projection equals the live projection", () => {
     expect(byTable(rows, "session_catalog_agents")).toEqual([]);
   });
 
+  it("projects a complete registration pair and structurally refuses addresses", () => {
+    const agents = (payload: Record<string, unknown>) => byTable(
+      projectRelayhistorySession([
+        parseRelayhistoryRecord(JSON.stringify(line("registration", "session", payload))),
+      ], context("codex")).rows,
+      "session_catalog_agents",
+    );
+    expect(agents({ registration_name: "relay-worker", registration_id: "agent_worker-1" }))
+      .toMatchObject([{ agent_name: "relay-worker", registration_name: "relay-worker", registration_id: "agent_worker-1" }]);
+    expect(agents({ registration_name: "relay-worker", registration_id: "relay-worker@machine" }))
+      .toEqual([]);
+    expect(agents({ registration_name: "relay-worker@machine", registration_id: "agent_worker" }))
+      .toEqual([]);
+    expect(agents({ registration_name: "relay_worker", registration_id: "agent_worker" }))
+      .toEqual([]);
+    expect(agents({ agent_name: "native-worker", registration_name: "relay-worker" }))
+      .toMatchObject([{ agent_name: "native-worker" }]);
+    expect(agents({ agent_name: "native-worker", registration_name: "relay-worker" })[0])
+      .toMatchObject({ registration_name: null, registration_id: null });
+  });
+
+  it("keeps provider and Relay registration identities separate in the live catalog", async () => {
+    const { rows } = await expectLiveEqual([
+      line("registration", "session", {
+        agent_name: "native-worker",
+        registration_name: "relay-worker",
+        registration_id: "agent_worker-1",
+      }),
+    ], "codex");
+    expect(byTable(rows, "session_catalog_agents")).toMatchObject([{
+      agent_name: "native-worker",
+      registration_name: "relay-worker",
+      registration_id: "agent_worker-1",
+    }]);
+  });
+
+  it("uses the Relay name only as the catalog fallback and clears incomplete pairs", async () => {
+    const { rows } = await expectLiveEqual([
+      line("registration-old", "session", {
+        registration_name: "relay-worker",
+        registration_id: "agent_worker-1",
+      }),
+      line("registration-new", "session", {
+        agent_name: "native-worker",
+        registration_name: "relay-worker",
+      }, { received_at: "2026-10-30 12:00:01+00" }),
+    ], "codex");
+    expect(byTable(rows, "session_catalog_agents")).toMatchObject([{
+      agent_name: "native-worker",
+      registration_name: null,
+      registration_id: null,
+    }]);
+  });
+
   it("keeps the latest revision whatever order the lines arrive in", async () => {
     const lines = [
       line("x", "session_event", { role: "user", text: "first", ts_ms: T }),
