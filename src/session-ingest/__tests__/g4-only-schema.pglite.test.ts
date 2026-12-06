@@ -261,7 +261,7 @@ describe("G4-only schema: the post-G4 objects are absent", () => {
       // Transcript relevance only changes derived search storage.
       "20261204201052_transcript_search_relevance.sql",
       // Work-group storage and producer/read functions are post-G4 derived state only.
-      "20261206120000_work_groups.sql",
+      "20261206210000_work_groups.sql",
     ]);
     expect(() => migrationFiles(REPO_ROOT, "20261105043800_typo.sql")).toThrow(/names no migration/);
     expect(OBJECTS.newFunctions.length).toBeGreaterThan(30);

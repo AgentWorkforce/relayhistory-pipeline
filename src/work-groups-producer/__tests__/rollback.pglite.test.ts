@@ -9,10 +9,10 @@ import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts
 
 const root = join(import.meta.dir, "../../..");
 const read = (path: string) => readFileSync(join(root, path), "utf8");
-const FILE = "20261206120000_work_groups.sql";
+const FILE = "20261206210000_work_groups.sql";
 const STEP = `upstream:${FILE}`;
 const UP = read(`supabase/migrations/${FILE}`);
-const DOWN = read("supabase/rollbacks/20261206120000_work_groups.down.sql");
+const DOWN = read("supabase/rollbacks/20261206210000_work_groups.down.sql");
 const SHA = createHash("sha256").update(UP).digest("hex");
 const open: PGlite[] = [];
 
