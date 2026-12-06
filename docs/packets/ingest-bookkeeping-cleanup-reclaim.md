@@ -6,7 +6,12 @@ Request explicit approval per production step.
 
 1. Verify the growth census and estimate how much each phase can actually
    delete. Record heap, index and TOAST bytes separately, along with current
-   disk free space, WAL and replication lag.
+   disk free space, WAL and replication lag. In the December 6 sample, 1,391
+   of 1,395 committed staged batches still had a non-redacted intent. Split
+   this group into active outbox references, retired intents awaiting a
+   barrier, and other non-redacted stages. Use separate publication and GC
+   approvals to address any backlog through their existing lifecycle. A
+   cleanup canary will retain decisions for those claims.
 2. Apply 20261206200000 in the normal migration path.
 3. Verify and, where needed, build each supporting index under the [index packet](ingest-bookkeeping-cleanup-indexes.md).
 4. Run count-only ticks on the target phase and sample the entire key range.
@@ -16,7 +21,9 @@ Request explicit approval per production step.
    `RH040` evidence check even after all of that user's live witnesses detach.
 5. Approve the SQL settings and scheduled deletion for one phase at a time.
    Start with decisions, then seats, then detached live-witness custody.
-6. Pause the schedule before a physical rewrite. Approve and validate one
+6. Census the separate claim-attempt archive phase before estimating
+   recoverable claim-attempt bytes.
+7. Pause the schedule before a physical rewrite. Approve and validate one
    relation at a time, then measure reclaimed space and re-evaluate the next
    relation.
 
@@ -61,6 +68,39 @@ deletion, stop the timer and disable the SQL switch. An in-flight page can
 finish within its bounds. Markers and deleted rows are permanent at commit.
 The migration's down is available before the first committed delete by the
 new code and refuses afterward.
+
+## Separate phase for claim-attempt record archives
+
+The December 6 sample found 33.5 million estimated live TOAST chunks, about
+88,000 dead chunks, and zero retired records across 6,151 sampled attempts.
+The records field accounted for about 97% of the sampled stored bytes across
+the four measured metadata columns. The observed TOAST allocation measures
+stored metadata. It cannot serve as an estimate of immediately reclaimable
+space.
+
+Use the 038000 eligibility predicate for a count-only sample and estimate
+stored bytes of the eligible records. A batch must be committed, all intent
+rows for its claim must be redacted, and no stage for the claim may have a
+publication attempt. Publication replay still reads the original records.
+Normal publication and GC can make a claim terminal for decision cleanup while
+its publication attempt continues to keep its records in SQL.
+
+Before approving archive writes, prove that the E3 eraser can discover the
+archive prefix and delete all associated object versions, including objects
+left by a PUT whose SQL retirement subsequently failed. The current per-user
+erase walks machine prefixes, while 038000 uses an org/workspace/date prefix
+without a machine component. This packet leaves archive writes pending that
+proof or a reviewed eraser change.
+
+After that proof and separate approval, the existing [archive operator](../../scripts/ops/claim-records-archive.ts)
+supports dry run by default. Start with `--limit 10 --max-pages 1`, the approved
+bucket, region and KMS key, and the owner connection streamed over stdin.
+Record the count and bytes. An approved execute canary writes each object
+create-only, reads it back to verify its hash, and asks SQL to recheck
+terminality under the claim's locks before clearing records. Follow the resume
+cursor in small pages. Confirm replay and erase on an approved test fixture.
+Measure the eligible and archived bytes before asking for a physical rewrite
+of the claim-attempt heap, TOAST and indexes.
 
 ## Physical rewrite
 
