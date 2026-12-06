@@ -120,9 +120,10 @@ export function explainSelfCheckFailure(a: AzureSelfCheckArgs, step: SelfCheckSt
     return new AzureSelfCheckError("azure_unreachable", step,
       `Azure Blob self-check failed (${step}): could not reach the blob endpoint ${a.endpoint ?? `https://${a.account}.blob.core.windows.net`}. ` +
       `Check DNS and network access (for a private endpoint, the private DNS zone privatelink.blob.core.windows.net and the VNet link).`);
-  if (status !== undefined && status >= 500)
+  // The store's own transient classes: 408 (timeout), 429 (throttling) and 5xx are retryable, never refusals.
+  if (status !== undefined && (status >= 500 || status === 408 || status === 429))
     return Object.assign(new AzureSelfCheckError("azure_unavailable", step,
-      `Azure Blob self-check failed (${step}): the storage service answered HTTP ${status} for ${where}. This is usually temporary; the service will retry.`), { retryable: true });
+      `Azure Blob self-check failed (${step}): the storage service answered HTTP ${status} for ${where} (${status === 429 ? "throttled" : status === 408 ? "request timeout" : "server error"}). This is usually temporary; the service will retry.`), { retryable: true });
   if (status === 403)
     return new AzureSelfCheckError("azure_forbidden", step,
       `Azure Blob self-check failed (${step}): access to ${where} was denied${az ? ` (${az})` : ""}. Check the identity's role ("${roleFor(a)}") and the storage firewall.`);

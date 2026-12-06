@@ -131,3 +131,12 @@ describe("bounded token requests and unsupported identity shapes", () => {
     expect(calls).toBe(0);
   });
 });
+
+test("token endpoints: 429 and 408 are retryable like 5xx; a 400 is not", async () => {
+  const answer = (status: number) => (async () => new Response(JSON.stringify({ error: "x" }), { status })) as unknown as typeof fetch;
+  for (const [status, retryable] of [[429, true], [408, true], [503, true], [400, false]] as const) {
+    const wi = await workloadIdentityToken({ env: WI, fetch: answer(status), readFile: async () => "a" })().then(() => null, (e: { retryable?: boolean }) => e);
+    const mi = await managedIdentityToken({ env: {}, fetch: answer(status) })().then(() => null, (e: { retryable?: boolean }) => e);
+    expect([status, wi?.retryable, mi?.retryable]).toEqual([status, retryable, retryable]);
+  }
+});

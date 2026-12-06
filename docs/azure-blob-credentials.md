@@ -17,7 +17,7 @@ Each target has its own `<PREFIX>_AUTH` setting:
 
 | Value | Meaning |
 |---|---|
-| `default` (unset) | An explicitly configured credential first: the account key, then the SAS socket (Locker only). With neither: workload identity (all of `AZURE_FEDERATED_TOKEN_FILE`, `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`), else managed identity (`IDENTITY_ENDPOINT` + `IDENTITY_HEADER`, else IMDS). A configured key always wins over identity variables a webhook or host injects for other purposes; pin `workload-identity` or `managed-identity` to use Entra while a key is still present |
+| `default` (unset) | An explicitly configured credential first: the account key, then the SAS socket (Locker only). With neither: workload identity (all of `AZURE_FEDERATED_TOKEN_FILE`, `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`), else managed identity (`IDENTITY_ENDPOINT` + `IDENTITY_HEADER`, else IMDS). A configured key always wins over identity variables a webhook or host injects for other purposes. To switch a key-based target to Entra, **remove its key setting** (the key Secret reference or `*_ACCOUNT_KEY_FILE`); `workload-identity` and `managed-identity` refuse a configured key (`azure_auth_conflict`) |
 | `workload-identity` | AKS workload identity only. A key alongside is refused |
 | `managed-identity` | A managed identity only (App Service / Container Apps `IDENTITY_ENDPOINT` + `IDENTITY_HEADER`, else IMDS; `AZURE_CLIENT_ID` selects a user-assigned identity). `IDENTITY_ENDPOINT` without `IDENTITY_HEADER` (Azure Arc's challenge flow) is refused. A key alongside is refused |
 | `shared-key` | The account key only (it must be configured) |

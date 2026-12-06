@@ -130,7 +130,7 @@ export function workloadIdentityToken(inputs: AzureCredentialInputs): () => Prom
       let code = `http_${res.status}`;
       try { const b = (await res.json()) as { error?: string; error_codes?: number[] }; code = b.error_codes?.length ? `AADSTS${b.error_codes[0]}` : b.error ?? code; } catch { /* body not JSON */ }
       throw Object.assign(new AzureCredentialError("azure_workload_identity_refused",
-        `Microsoft Entra refused the workload identity token exchange (${code}). Check the federated credential on the managed identity / app registration matches this cluster's OIDC issuer and service account subject.`), { retryable: res.status >= 500 });
+        `Microsoft Entra refused the workload identity token exchange (${code}). Check the federated credential on the managed identity / app registration matches this cluster's OIDC issuer and service account subject.`), { retryable: res.status >= 500 || res.status === 408 || res.status === 429 });
     }
     return tokenOf((await res.json()) as Record<string, unknown>, now());
   };
@@ -169,7 +169,7 @@ export function managedIdentityToken(inputs: AzureCredentialInputs): () => Promi
     }
     if (!res.ok)
       throw Object.assign(new AzureCredentialError("azure_managed_identity_refused",
-        `The managed identity endpoint refused the token request (http ${res.status}). Check the identity is assigned and, for a user-assigned identity, that AZURE_CLIENT_ID is its client id.`), { retryable: res.status >= 500 });
+        `The managed identity endpoint refused the token request (http ${res.status}). Check the identity is assigned and, for a user-assigned identity, that AZURE_CLIENT_ID is its client id.`), { retryable: res.status >= 500 || res.status === 408 || res.status === 429 });
     return tokenOf((await res.json()) as Record<string, unknown>, now());
   };
 }

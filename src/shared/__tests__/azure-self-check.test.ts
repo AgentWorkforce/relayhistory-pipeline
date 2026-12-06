@@ -162,6 +162,16 @@ describe("review fixes: empty key root, retryable vs refusal", () => {
   });
 });
 
+describe("Pipeline review: throttling and timeouts are retryable", () => {
+  test("429 and 408 from storage are azure_unavailable (retryable), never a refusal for the runner or erase", async () => {
+    for (const status of [429, 408]) {
+      const e = await failure(azureStorageSelfCheck(args(fakeBlob({ op: "PUT", status, code: status === 429 ? "ServerBusy" : "OperationTimedOut" }).store)));
+      expect([status, e.code, (e as { retryable?: boolean }).retryable, selfCheckRefusalKind(e)]).toEqual([status, "azure_unavailable", true, undefined]);
+      expect(e.message).toContain(status === 429 ? "throttled" : "request timeout");
+    }
+  });
+});
+
 describe("assertLockerAzureReady (the Locker services: workers, ingest, read API)", () => {
   test("a non-azure Locker is a no-op; on azure it checks the Locker container at PIPELINE_KEY_PREFIX", async () => {
     const f = fakeBlob();

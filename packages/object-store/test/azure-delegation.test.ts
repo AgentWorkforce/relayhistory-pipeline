@@ -132,3 +132,15 @@ test("cachedProvider: a failed refresh inside the pre-expiry window returns the 
   const expired = cachedProvider(async () => { throw new Error("down"); });
   await expect(expired()).rejects.toThrow("down");
 });
+
+test("the delegation-key margin applies to Entra only: a Shared Key service SAS keeps the full 7-day range", async () => {
+  const key = Buffer.from("k".repeat(32)).toString("base64");
+  const sk = createAzureBlobStore({ account: "acct", container: "c", auth: { kind: "sharedKey", accountKey: key } });
+  const url = await sk.presignGet("x" as never, 7 * 24 * 3600);
+  expect(url.searchParams.get("sr")).toBe("b");
+  expect(Date.parse(url.searchParams.get("se")!) - Date.now()).toBeGreaterThan(7 * 24 * 3600 * 1000 - 60_000);
+  const az = fakeAzure();
+  const entra = createAzureBlobStore({ account: "acct", container: "c", auth: { kind: "bearer", token: async () => ({ accessToken: "synthetic-access-token" }) }, fetch: az.fetcher });
+  await expect(entra.presignGet("x" as never, 7 * 24 * 3600)).rejects.toMatchObject({ code: "unsupported" });
+  expect(az.calls).toHaveLength(0);
+});
