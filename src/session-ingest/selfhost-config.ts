@@ -84,6 +84,11 @@
  *   SELFHOST_ADMISSION_ONE_PER_RECEIPT  on | off (default off: unchanged). on: never two attempts of one batch (one
  *                                    `r=<receipt>` inbox directory) in flight at once, so a desktop re-send never
  *                                    supersedes the attempt already writing (selfhost-admission.ts onePerReceipt)
+ *   SELFHOST_ADMISSION_SERIALIZE_SESSIONS  on | off (default off: unchanged). on: never start an inbox key while a key
+ *                                    in flight in this process may write one of its session manifests (same machine
+ *                                    directory and session layout path; a key whose sessions are unknown counts as all
+ *                                    of its directory), so concurrent batches of one session do not exhaust the
+ *                                    manifest CAS (selfhost-admission.ts serializeSessions)
  *
  *   HISTORY_UPLOAD_DIRECT            unset | "" | "off" (default) | "allowlist" | "on" (upload-admission.ts,
  *                                    relay-upload-inbox-v1): the in-process scan of <keyRoot>/.upload-inbox/
@@ -216,6 +221,8 @@ export interface SelfhostAdmissionSettings {
   learnUsers?: true;
   /** SELFHOST_ADMISSION_ONE_PER_RECEIPT=on only (selfhost-admission.ts onePerReceipt). Absent when off (unchanged). */
   onePerReceipt?: true;
+  /** SELFHOST_ADMISSION_SERIALIZE_SESSIONS=on only (selfhost-admission.ts serializeSessions). Absent when off (unchanged). */
+  serializeSessions?: true;
 }
 
 export interface SelfhostIngestSettings {
@@ -434,7 +441,7 @@ export function selfhostAdmissionSettings(env: NodeJS.ProcessEnv): SelfhostAdmis
   const raw = env[SELFHOST_INGEST_ADMISSION_VAR];
   if (raw === undefined || raw === "" || raw === "sync") {
     // The spread orders the async consumer's work: without one it would silently do nothing.
-    for (const name of [SELFHOST_ADMISSION_SPREAD_VAR, SELFHOST_ADMISSION_SPREAD_GRACE_VAR, SELFHOST_ADMISSION_LEARN_USERS_VAR, SELFHOST_ADMISSION_ONE_PER_RECEIPT_VAR]) {
+    for (const name of [SELFHOST_ADMISSION_SPREAD_VAR, SELFHOST_ADMISSION_SPREAD_GRACE_VAR, SELFHOST_ADMISSION_LEARN_USERS_VAR, SELFHOST_ADMISSION_ONE_PER_RECEIPT_VAR, SELFHOST_ADMISSION_SERIALIZE_SESSIONS_VAR]) {
       const v = env[name]?.trim();
       if (v && v !== "off") throw new Error(`96bulls: ${name} needs ${SELFHOST_INGEST_ADMISSION_VAR}=async or drain`);
     }
@@ -451,10 +458,12 @@ export function selfhostAdmissionSettings(env: NodeJS.ProcessEnv): SelfhostAdmis
     ...spreadSettings(env, scanIntervalMs),
     ...(learnUsersFlag(env) ? { learnUsers: true as const } : {}),
     ...(onOff(env, SELFHOST_ADMISSION_ONE_PER_RECEIPT_VAR) ? { onePerReceipt: true as const } : {}),
+    ...(onOff(env, SELFHOST_ADMISSION_SERIALIZE_SESSIONS_VAR) ? { serializeSessions: true as const } : {}),
   };
 }
 
 export const SELFHOST_ADMISSION_ONE_PER_RECEIPT_VAR = "SELFHOST_ADMISSION_ONE_PER_RECEIPT";
+export const SELFHOST_ADMISSION_SERIALIZE_SESSIONS_VAR = "SELFHOST_ADMISSION_SERIALIZE_SESSIONS";
 
 /** An on/off flag: on or off (unset / empty = off); anything else refuses startup. */
 function onOff(env: NodeJS.ProcessEnv, name: string): boolean {

@@ -223,6 +223,8 @@ export interface SelfhostRuntimeOptions {
   learnedUserMax?: number;
   /** Tests: SelfhostAdmissionOptions.onePerReceiptMaxWaitMs. */
   onePerReceiptMaxWaitMs?: number;
+  /** Tests: SelfhostAdmissionOptions.serializeSessionsMaxWaitMs. */
+  serializeSessionsMaxWaitMs?: number;
 }
 
 /**
@@ -385,9 +387,12 @@ export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "ke
     ...(admission.learnUsers ? { learnUsers: true } : {}),
     // SELFHOST_ADMISSION_ONE_PER_RECEIPT=on: one attempt of a batch in flight at a time (no self-supersede). Off: unchanged.
     ...(admission.onePerReceipt ? { onePerReceipt: true } : {}),
+    // SELFHOST_ADMISSION_SERIALIZE_SESSIONS=on: no two keys that may write one session manifest in flight at once. Off: unchanged.
+    ...(admission.serializeSessions ? { serializeSessions: true } : {}),
     ...(options.userHintMax !== undefined ? { userHintMax: options.userHintMax } : {}),
     ...(options.learnedUserMax !== undefined ? { learnedUserMax: options.learnedUserMax } : {}),
     ...(options.onePerReceiptMaxWaitMs !== undefined ? { onePerReceiptMaxWaitMs: options.onePerReceiptMaxWaitMs } : {}),
+    ...(options.serializeSessionsMaxWaitMs !== undefined ? { serializeSessionsMaxWaitMs: options.serializeSessionsMaxWaitMs } : {}),
     // INGEST_LEDGER_LOG_COMMIT=on (s3 only): a stream in log mode is admitted through its log; the rest stay legacy.
     // The materializer replays each logged batch through the legacy core on an UNGUARDED ledger (no tenant slots:
     // it is off the request path and serial per stream).

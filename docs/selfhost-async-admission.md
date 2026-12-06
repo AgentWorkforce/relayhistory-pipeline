@@ -150,6 +150,39 @@ There is no queue self-host. The consumer runs in the same Node process, and eve
     attempt as today. The operator sees the batch's backlog entry age past 10 minutes, then a
     `ledger_attempt_superseded` retry for the hung attempt if it ever ends, with the same `receipt_tag` as
     the sibling that committed.
+- **One admission per session manifest at a time (`SELFHOST_ADMISSION_SERIALIZE_SESSIONS=on`, default off).**
+  Different batches of one session write the same live-session manifest (writer.ts `resolveLocation`: the pointer
+  `live-sessions/v1/ws=…/m=…/h=<source>/s=<session>.json` of the batch's machine directory). Started together,
+  they race on its compare-and-swap. The loser re-reads, re-seals its chunk and backs off. Once the writer's
+  attempts run out, it fails as `manifest_contended`, and the whole admission retries. With the flag, the pump never starts a
+  key while another key in flight in this process may write one of its manifests. Unrelated keys still fill the
+  free slots.
+  - **Identity.** A key's conflict tokens are the first 16 hex of sha256 of the layout path components
+    `h=<source>/s=<session>` of each record group (`writer.ts manifestConflictTokens`, the same grouping as
+    `groupRecords`). Records with no session (`session_id` null or empty) are the origin's one `_none/_origin`
+    group. Ids that `layoutComponent` maps to one path share a token. The writer then refuses the second id as
+    `manifest_identity_mismatch`, as it does without the flag. Tokens are compared only within the key's machine
+    directory (`…/m=<id>`, the manifest pointer's own (org, workspace, machine)), so another directory never waits.
+  - **Missing metadata.** The request path hands the tokens to the consumer with its notify hint. A key found
+    only by a scan (written before a restart, or by another replica), a malformed or foreign-org hint, or a batch
+    of more than 64 sessions is a wildcard: it conflicts with every key of its machine directory. No scan decodes
+    or GETs an inbox object for this. Once an admission decodes its batch, its hold narrows to its real tokens and
+    waiting keys may start. A later notify also fills in an unknown key's tokens before it starts. A restart's
+    backlog therefore runs one key at a time per machine directory until each is decoded; other directories run
+    in parallel.
+  - **No starvation, no waiting in a slot.** A blocked key never occupies a slot or takes a tenant count: the
+    check runs after `ONE_PER_RECEIPT` and before the tenant cap hint. Within one pump pass, an older blocked key
+    reserves its sessions, so younger keys that overlap it wait behind it. Without that, a steady stream of
+    single-session keys could keep an older multi-session key waiting forever. Every end (admitted, retry,
+    deferral, dead letter, failure, stop) drops the hold in `finally` and re-pumps.
+  - **Bounded.** A holder blocks for at most 10 minutes after it started (`ONE_PER_RECEIPT_MAX_WAIT_MS`). Past
+    that, the waiting key starts as it would without the flag.
+  - **Scope.** The guard is per process. Across replicas, and for log-mode materializer writes, the manifest CAS
+    and the ledger claims remain the correctness guard, as before. The erase guard (`withSessionWrites`) is
+    unchanged.
+  - **Counters.** The scan line adds `admission_overlap_waiting` (keys that are blocked now),
+    `admission_overlap_waited` (starts since the last line that had waited) and `admission_overlap_unknown`
+    (backlog keys whose sessions are unknown). These are aggregate counts only, never a key, token or id.
   Every admission log line carries `receipt_tag` and `attempt_tag`, whatever the flag: the first 8 hex of a
   sha256 of the receipt directory and of the inbox key. Attempts of one batch share a `receipt_tag`, so a
   sample can show which supersedes came from a sibling attempt. Neither tag is the key.
@@ -314,6 +347,7 @@ anything else is off, and the code default is off. `e2e/selfhost/compose.yaml` s
 | `SELFHOST_ADMISSION_SPREAD` (`async`/`drain` only; set with `sync`: refused) | `on`, `off`; anything else refuses startup | off |
 | `SELFHOST_ADMISSION_SPREAD_GRACE_MS` (`SELFHOST_ADMISSION_SPREAD=on` only; set otherwise: refused) | 1000..86400000 | max(120000, 4 x `SELFHOST_ADMISSION_SCAN_MS`) |
 | `SELFHOST_ADMISSION_ONE_PER_RECEIPT` (`async`/`drain` only; set with `sync`: refused) | `on`, `off`; anything else refuses startup | off |
+| `SELFHOST_ADMISSION_SERIALIZE_SESSIONS` (`async`/`drain` only; set with `sync`: refused) | `on`, `off`; anything else refuses startup | off |
 | `SELFHOST_ADMISSION_LEARN_USERS` (`async`/`drain` only; set with `sync`: refused; acts only with the tenant limit) | `on`, `off`; anything else refuses startup | off |
 | `SELFHOST_UPLOAD_SCAN_BATCH` (`HISTORY_UPLOAD_DIRECT` allowlist/on) | 1..2000: upload-inbox objects promoted per scan, fair across uploading origins (`o=`), oldest first | 256 |
 | `SELFHOST_UPLOAD_PROMOTE_CONCURRENCY` (`HISTORY_UPLOAD_DIRECT` allowlist/on) | 1..64: promotions in flight at once within a scan | 8 |

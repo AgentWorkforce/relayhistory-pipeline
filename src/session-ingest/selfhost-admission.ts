@@ -48,6 +48,31 @@
  * CAS fences), unchanged. Within one hot machine directory the order is still oldest first; when the backlog is older
  * than `graceMs` everything is tier 1 and replicas contend as before, so the grace must exceed the normal backlog age.
  *
+ * Session serialization (SELFHOST_ADMISSION_SERIALIZE_SESSIONS=on, `serializeSessions`; default off = unchanged): never
+ * start an inbox key while another key in flight in this process may write the same session manifest. Two batches of
+ * one session admitted at once race on its manifest CAS (writer.ts writeGroup: CAS_ATTEMPTS per group, GROUP_ATTEMPTS
+ * per batch); enough concurrent ones exhaust it (`manifest_contended`), and the batch retries with backoff. The
+ * conflict identity is the writer's: the machine directory of the key (`<org>/v1/ws=<ws>/m=<liveMachineId>`, the same
+ * (org, workspace, machine) the manifest pointer is under) plus the layout components of each (source, session) group
+ * (writer.ts manifestConflictToken; a record with no session is the origin's `_none/_origin` group). The tokens come
+ * from notify's hint (enqueueAdmission computes them from the prepared records) or from the admission's own decode
+ * (admitMessage onRecords). A key with neither (found by a scan, written before a restart or by another replica, or a
+ * re-sent upload hand-off) is a WILDCARD: it conflicts with every key of its machine directory until its decode
+ * narrows it. No extra request is made for them (no GET, no decode during a scan). A key with more than
+ * SESSION_TOKENS_MAX groups is a wildcard too (bounded memory).
+ * The check runs in the single-threaded pump, before any tenant count is taken: a blocked key is skipped without
+ * starting, holds nothing and never waits inside a slot, and unrelated keys behind it still fill the free slots. A
+ * blocked due key RESERVES its sessions for the rest of that pump pass, so a younger key that overlaps it waits behind
+ * it (oldest first per session: a stream of narrow keys cannot starve an older wide or wildcard one). A key waits at
+ * most `serializeSessionsMaxWaitMs` (default ONE_PER_RECEIPT_MAX_WAIT_MS) after the conflicting start, then starts as
+ * without the flag (a hung admission never holds a session forever). Every end (ack, retry, deferral, dead letter, a
+ * throw) releases the hold and re-pumps. Per process only: across replicas the manifest CAS and the claims stay the
+ * correctness, unchanged. In log mode (INGEST_LEDGER_LOG_COMMIT) the manifest writes happen in the materializer,
+ * serial per stream, outside this scheduler. The scan line adds three aggregate counts: admission_overlap_waiting (keys
+ * that met a conflict and have not started since), admission_overlap_waited (starts after such a wait, since the last
+ * scan line) and admission_overlap_unknown (keys whose sessions are not known, wildcards); never a key, token, session
+ * or tenant id.
+ *
  * Logs: one `ingest.admission` line per attempt (the hosted fields), one `ingest.admission_consumer`
  * line per scan (backlog, oldest age, dead letters, in flight). Never a key, body, token or header value.
  */
@@ -58,6 +83,7 @@ import { ADMISSION_PHASE_FIELDS, log as sharedLog } from "../shared/log.ts";
 import { objectKey, type ObjectStore } from "../shared/vendor.ts";
 import { admitMessage, backoffSeconds, type AdmissionAction } from "./admission-consumer.ts";
 import { INBOX_NAMESPACE, pendingAdmissions, type AdmissionTenantHint } from "./async-admission.ts";
+import { manifestConflictTokens } from "./writer.ts";
 import { lockAlertFields } from "./app.ts";
 import type { LogStreams } from "./ledger-log-admit.ts";
 import type { LogMaterializer } from "./ledger-log-materialize.ts";
@@ -84,6 +110,10 @@ const ATTEMPT = /\/a=(\d{15})-[0-9a-f]{16}\.ndjson\.zst$/;
 export const USER_HINT_MAX = 100_000;
 /** onePerReceipt: the longest a sibling attempt waits for the in-flight attempt of its batch (10 min). */
 export const ONE_PER_RECEIPT_MAX_WAIT_MS = 600_000;
+
+/** serializeSessions: more distinct (source, session) groups than this and a key is a wildcard for its directory. */
+export const SESSION_TOKENS_MAX = 64;
+const TOKEN = /^[0-9a-f]{16}$/;
 
 /** The dead-letter marker for one inbox object: the same path under the DLQ namespace. */
 export function deadLetterKey(keyRoot: string, inboxKey: string): string {
@@ -169,6 +199,13 @@ export interface SelfhostAdmissionOptions {
   onePerReceipt?: boolean;
   /** With onePerReceipt: how long a sibling waits for the in-flight attempt of its batch (ms). Tests. */
   onePerReceiptMaxWaitMs?: number;
+  /**
+   * SELFHOST_ADMISSION_SERIALIZE_SESSIONS=on (header "Session serialization"): never start a key while a key in flight
+   * here may write one of its session manifests. Absent: no such check, unchanged.
+   */
+  serializeSessions?: boolean;
+  /** With serializeSessions: how long a key waits for a conflicting in-flight admission (ms). Tests. */
+  serializeSessionsMaxWaitMs?: number;
 }
 
 export interface SelfhostAdmissionStatus {
@@ -208,9 +245,18 @@ export interface SelfhostAdmissionConsumer {
   userHints(): number;
   /** learnUsers: machine directories with a learned user, and the tenant counters still held. Tests. */
   learnedUsers(): { directories: number; held: number; groups: number; orgs: number };
+  /** serializeSessions: machine directories and keys with an in-flight session hold. Tests. */
+  sessionHolds(): { directories: number; keys: number };
 }
 
-interface Entry { attempts: number; notBefore: number; addedAt: number; receivedAtMs: number; spreadRank?: string }
+/** A key's manifest conflict tokens, or "*" (its whole machine directory). */
+type Sessions = ReadonlySet<string> | "*";
+
+interface Entry {
+  attempts: number; notBefore: number; addedAt: number; receivedAtMs: number; spreadRank?: string;
+  /** serializeSessions: the key's conflict tokens once known (notify's hint or its decode); absent = wildcard. */
+  sessions?: Sessions;
+}
 
 /**
  * Log tags for one admission (log.ts receipt_tag / attempt_tag): the first 8 hex of sha256 of its receipt directory
@@ -293,7 +339,7 @@ export function selfhostAdmissionConsumer(opts: SelfhostAdmissionOptions): Selfh
     for (const h of held.values()) if (h.group === from) { bump(inflightGroup, from, -1); bump(inflightGroup, to, 1); h.group = to; }
   };
   /** Drop an entry and its user hint (a terminal outcome, a dead letter, or gone from the inbox). */
-  const forget = (key: string) => { entries.delete(key); userOf.delete(key); };
+  const forget = (key: string) => { entries.delete(key); userOf.delete(key); overlapWaiting?.delete(key); };
   const inflightOrg = new Map<string, number>(), inflightGroup = new Map<string, number>();
   /** User group -> no start before (ms): set by a tenant-limit deferral, cleared when one of its admissions ends. */
   const busyUntil = new Map<string, number>();
@@ -338,6 +384,44 @@ export function selfhostAdmissionConsumer(opts: SelfhostAdmissionOptions): Selfh
   const staleAfterMs = Math.max(3 * opts.scanIntervalMs, 60_000);
   /** Upload keys that returned `retry` (or `invalid`): attempts and the earliest next attempt. */
   const uploadBackoff = new Map<string, { attempts: number; notBefore: number }>();
+  // serializeSessions only (absent otherwise, so flag off creates nothing):
+  /** Machine directory -> in-flight key -> its held sessions and start time. At most `concurrency` keys in all. */
+  const sessionHolds = opts.serializeSessions ? new Map<string, Map<string, { sessions: Sessions; startedAt: number }>>() : undefined;
+  const sessionWaitMs = Math.max(0, Math.floor(opts.serializeSessionsMaxWaitMs ?? ONE_PER_RECEIPT_MAX_WAIT_MS));
+  /** Since the last scan line: starts that had waited on a session conflict (an aggregate count only). */
+  let overlapWaited = 0;
+  /** Keys that waited on a conflict at least once and have not started since (counted into overlapWaited on start). */
+  const overlapWaiting = opts.serializeSessions ? new Set<string>() : undefined;
+  const machineDirOf = (key: string): string | undefined => {
+    if (!key.startsWith(inboxPrefix)) return undefined;
+    const r = key.indexOf("/r=", inboxPrefix.length);
+    return r > inboxPrefix.length ? key.slice(0, r) : undefined;
+  };
+  const toSessions = (tokens: readonly unknown[] | undefined): Sessions | undefined => {
+    if (!Array.isArray(tokens) || tokens.length === 0) return undefined;
+    const set = new Set<string>();
+    for (const t of tokens) { if (typeof t !== "string" || !TOKEN.test(t)) return undefined; set.add(t); }
+    return set.size > SESSION_TOKENS_MAX ? "*" : set;
+  };
+  const overlaps = (a: Sessions, b: Sessions): boolean => {
+    if (a === "*" || b === "*") return true;
+    const [small, big] = a.size <= b.size ? [a, b] : [b, a];
+    for (const t of small) if (big.has(t)) return true;
+    return false;
+  };
+  /** A key's sessions became known (notify's hint, or its own decode): keep them, and narrow its in-flight hold. */
+  const learnSessions = (key: string, sessions: Sessions | undefined, decoded: boolean) => {
+    if (!sessionHolds || sessions === undefined) return;
+    const e = entries.get(key);
+    // The decode is the record (it replaces a hint); a hint only fills in an unknown key.
+    if (e && (decoded || e.sessions === undefined)) e.sessions = sessions;
+    if (!decoded) return;
+    const dir = machineDirOf(key);
+    const hold = dir !== undefined ? sessionHolds.get(dir)?.get(key) : undefined;
+    // An in-flight hold is narrowed only by its own decode (exactly the records this admission can write), and
+    // only from the wildcard. Keys waiting on it may start now: re-pump after the current call stack.
+    if (hold && hold.sessions === "*" && sessions !== "*") { hold.sessions = sessions; queueMicrotask(pump); }
+  };
   const spread = opts.spread ? { graceMs: opts.spread.graceMs, salt: opts.spread.salt ?? randomBytes(16).toString("hex") } : undefined;
   const newEntry = (key: string, addedAt: number): Entry => {
     const e: Entry = { attempts: 0, notBefore: 0, addedAt, receivedAtMs: receivedAtOf(key) };
@@ -440,7 +524,7 @@ export function selfhostAdmissionConsumer(opts: SelfhostAdmissionOptions): Selfh
       lastProgressAt = lastScanOkAt;
       const s = status();
       logger.info("session ingest admission consumer", { route: "ingest.admission_consumer", outcome: "ok", admission_backlog: s.backlog,
-        ...(s.oldestAgeMs !== null ? { admission_oldest_age_ms: s.oldestAgeMs } : {}), admission_dead_letters: s.deadLetters, admission_in_flight: s.inFlight, duration_ms: Date.now() - t0 });
+        ...(s.oldestAgeMs !== null ? { admission_oldest_age_ms: s.oldestAgeMs } : {}), admission_dead_letters: s.deadLetters, admission_in_flight: s.inFlight, ...overlapFields(), duration_ms: Date.now() - t0 });
     } catch (error) {
       // A failed scan never counts: withdraw its pages, and do not count the next scan's until one succeeds.
       lastScanFailed = true;
@@ -456,6 +540,16 @@ export function selfhostAdmissionConsumer(opts: SelfhostAdmissionOptions): Selfh
       // listed; the materializing runs in the background; a failure retries next scan).
       if (opts.logMaterializer) await opts.logMaterializer.sweep().catch(() => {});
     }
+  }
+
+  /** serializeSessions: the scan line's aggregate counts (never a key, token or id); resets the started count. */
+  function overlapFields(): Record<string, number> {
+    if (!sessionHolds) return {};
+    let unknown = 0;
+    for (const e of entries.values()) if (e.sessions === undefined || e.sessions === "*") unknown++;
+    const out = { admission_overlap_waiting: overlapWaiting!.size, admission_overlap_waited: overlapWaited, admission_overlap_unknown: unknown };
+    overlapWaited = 0;
+    return out;
   }
 
   function scan(): Promise<void> {
@@ -479,7 +573,8 @@ export function selfhostAdmissionConsumer(opts: SelfhostAdmissionOptions): Selfh
     const tags = admissionLogTags(key);
     const r: AdmissionAction = await admitMessage({ mode: opts.mode, deliver: opts.deliver, custodySource: "relayhistory", decompress, nowMs: now, ...(opts.uploadConsent ? { uploadConsent: opts.uploadConsent, log: (fields: Record<string, unknown>) => logger.warn("session ingest admission", fields) } : {}),
       ...(opts.logStreams ? { logStreams: opts.logStreams } : {}), ...(opts.logMaterializer ? { logMaterializer: opts.logMaterializer } : {}),
-      ...(learnUsers ? { onTenant: (tenant: { orgId: string; userId: string }) => learn(key, tenant) } : {}) }, { v: 1, kind: "ingest-admission", key }, entry.attempts)
+      ...(learnUsers ? { onTenant: (tenant: { orgId: string; userId: string }) => learn(key, tenant) } : {}),
+      ...(sessionHolds ? { onRecords: (records: Parameters<typeof manifestConflictTokens>[0]) => learnSessions(key, toSessions(manifestConflictTokens(records)), true) } : {}) }, { v: 1, kind: "ingest-admission", key }, entry.attempts)
       .catch((error: unknown): AdmissionAction => ({ action: "retry", delaySeconds: 300, code: "admission_failed", error }));
     if (r.action === "ack") {
       const timing: Record<string, number> = {};
@@ -544,6 +639,8 @@ export function selfhostAdmissionConsumer(opts: SelfhostAdmissionOptions): Selfh
     if (spread) waiting.sort(spreadOrder(at, spread.graceMs));
     else waiting.sort((a, b) => a[1].receivedAtMs - b[1].receivedAtMs);
     let next = Infinity;
+    /** serializeSessions: sessions of due keys blocked in this pass (a younger overlapping key waits behind them). */
+    const reserved = sessionHolds ? new Map<string, Sessions>() : undefined;
     for (const [key, entry] of waiting) {
       if (entry.notBefore > at) { next = Math.min(next, entry.notBefore); continue; }
       if (inflight.size >= opts.concurrency) break;
@@ -559,6 +656,26 @@ export function selfhostAdmissionConsumer(opts: SelfhostAdmissionOptions): Selfh
       const sibling = receipt !== undefined ? inflightReceipts!.get(receipt) : undefined;
       // Past the bound, start anyway (as without the flag): a hung attempt is superseded, never waited on forever.
       if (sibling && at - sibling.startedAt < receiptWaitMs) { next = Math.min(next, sibling.startedAt + receiptWaitMs); continue; }
+      // serializeSessions: a key in flight here (or an older due key blocked in this pass) may write one of this key's
+      // session manifests. Skip without starting (nothing is counted yet); its end re-pumps. Unrelated keys go on.
+      const sessionDir = sessionHolds ? machineDirOf(key) : undefined;
+      const mine: Sessions = entry.sessions ?? "*";
+      if (sessionDir !== undefined) {
+        let blocked = false;
+        const ahead = reserved!.get(sessionDir);
+        if (ahead !== undefined && overlaps(ahead, mine)) blocked = true;
+        for (const [other, h] of sessionHolds!.get(sessionDir) ?? []) {
+          if (blocked) break;
+          if (other === key || !overlaps(h.sessions, mine)) continue;
+          // Past the bound, the holder no longer blocks (as without the flag): a hung admission never holds forever.
+          if (at - h.startedAt < sessionWaitMs) { blocked = true; next = Math.min(next, h.startedAt + sessionWaitMs); }
+        }
+        if (blocked) {
+          reserved!.set(sessionDir, ahead === undefined ? mine : ahead === "*" || mine === "*" ? "*" : new Set([...ahead, ...mine]));
+          overlapWaiting!.add(key);
+          continue;
+        }
+      }
       const tenant = caps ? tenantOf(key) : undefined;
       if (tenant && caps) {
         // At (or just deferred by) the tenant cap: leave it due and go on to other tenants. An ending admission
@@ -578,6 +695,12 @@ export function selfhostAdmissionConsumer(opts: SelfhostAdmissionOptions): Selfh
       const probe = waitOrg !== undefined && authorityProbe.has(waitOrg);
       if (probe) { authorityProbe.delete(waitOrg!); probing.add(waitOrg!); }
       inflight.add(key);
+      if (sessionDir !== undefined) {
+        const holds = sessionHolds!.get(sessionDir) ?? new Map<string, { sessions: Sessions; startedAt: number }>();
+        holds.set(key, { sessions: mine, startedAt: at });
+        sessionHolds!.set(sessionDir, holds);
+        if (overlapWaiting!.delete(key)) overlapWaited++;
+      }
       if (receipt !== undefined) inflightReceipts!.set(receipt, { n: (inflightReceipts!.get(receipt)?.n ?? 0) + 1, startedAt: at });
       let deferred = false;
       const p: Promise<void> = admitOne(key, entry)
@@ -585,6 +708,10 @@ export function selfhostAdmissionConsumer(opts: SelfhostAdmissionOptions): Selfh
         .catch(() => { entry.notBefore = now() + 300_000; })
         .finally(() => {
           inflight.delete(key);
+          if (sessionDir !== undefined) {
+            const holds = sessionHolds!.get(sessionDir);
+            if (holds) { holds.delete(key); if (holds.size === 0) sessionHolds!.delete(sessionDir); }
+          }
           if (receipt !== undefined) { const r = inflightReceipts!.get(receipt); if (r && --r.n > 0) inflightReceipts!.set(receipt, r); else inflightReceipts!.delete(receipt); }
           if (probe) probing.delete(waitOrg!);
           if (tenant && !held) {
@@ -657,8 +784,10 @@ export function selfhostAdmissionConsumer(opts: SelfhostAdmissionOptions): Selfh
           if (userOf.size >= userHintMax) { const oldest = userOf.keys().next().value; if (oldest !== undefined) userOf.delete(oldest); }
           userOf.set(key, `${hint.orgId}\n${hint.userId}`);
         }
-        if (entries.has(key)) return;
-        entries.set(key, newEntry(key, now()));
+        if (!entries.has(key)) entries.set(key, newEntry(key, now()));
+        else if (!sessionHolds) return;
+        // serializeSessions: the writer's session tokens, also for a key a scan found first (never for one in flight).
+        if (sessionHolds && hint && typeof hint.orgId === "string" && key.startsWith(`${inboxPrefix}${hint.orgId}/`) && !inflight.has(key)) learnSessions(key, toSessions(hint.sessions as readonly unknown[] | undefined), false);
         if (started) pump();
       } catch {
         // A hint only: the next scan finds the object anyway.
@@ -672,6 +801,7 @@ export function selfhostAdmissionConsumer(opts: SelfhostAdmissionOptions): Selfh
     },
     status,
     userHints: () => userOf.size,
+    sessionHolds: () => ({ directories: sessionHolds?.size ?? 0, keys: [...(sessionHolds?.values() ?? [])].reduce((n, m) => n + m.size, 0) }),
     learnedUsers: () => ({ directories: userOfDir?.size ?? 0, held: held?.size ?? 0, groups: inflightGroup.size, orgs: inflightOrg.size }),
   };
 }

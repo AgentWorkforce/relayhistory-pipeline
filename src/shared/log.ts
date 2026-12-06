@@ -81,6 +81,8 @@ export const ALLOWED_LOG_FIELDS = new Set([
   "buffered_checked", "buffered_dropped",
   // Self-host async admission consumer (src/session-ingest/selfhost-admission.ts): bounded counts only.
   "admission_backlog", "admission_oldest_age_ms", "admission_dead_letters", "admission_in_flight",
+  // ...with SELFHOST_ADMISSION_SERIALIZE_SESSIONS=on: aggregate session-overlap counts (never a key, token or id).
+  "admission_overlap_waiting", "admission_overlap_waited", "admission_overlap_unknown",
   // ...its upload-inbox promotion pass: bounded counts, and `upload_results` (`code:n,...`, built from fixed
   // result codes by uploadResultsField, never a key or id).
   "promoted", "waiting", "upload_due", "upload_origins", "upload_results",
@@ -138,6 +140,9 @@ export const BOUNDED_COUNT_FIELDS: ReadonlyMap<string, number> = new Map([
   ["admission_oldest_age_ms", 10 * 365 * 24 * 3600 * 1000],
   ["admission_dead_letters", 10_000_000],
   ["admission_in_flight", 1_000],
+  ["admission_overlap_waiting", 10_000_000],
+  ["admission_overlap_waited", 10_000_000],
+  ["admission_overlap_unknown", 10_000_000],
   ["promoted", 100_000],
   ["waiting", 10_000_000],
   ["upload_due", 10_000_000],
