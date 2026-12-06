@@ -29,7 +29,7 @@ import { scrubRecords } from "@rhc/lib/scrub-engine/index.ts";
 import { isObjectStoreError, objectKey, readAll, type ObjectStore } from "../shared/vendor.ts";
 import { layoutComponent } from "../shared/layout-component.ts";
 import { fitForScrub } from "./oversize.ts";
-import { assertTenantSegment, liveMachineId } from "./writer.ts";
+import { assertTenantSegment, liveMachineId, manifestConflictTokens } from "./writer.ts";
 import type { LedgerTenant } from "./ledger.ts";
 import { DELIVERY_KINDS, DeliveryError, MAX_DELIVERY_RECORDS } from "./vendor/delivery/delivery-contracts.ts";
 import { digest, type PreparedDelivery, type PreparedDeliveryRecord } from "./vendor/delivery/prepare.ts";
@@ -254,6 +254,8 @@ export async function decodeInbox(keyRoot: string, key: string, raw: Uint8Array)
 export interface AsyncAdmissionTarget {
   store: ObjectStore;
   keyRoot: string;
+  /** Self-host session scheduling only. Hosted and flag-off targets leave this absent. */
+  sessionHints?: true;
   /**
    * The queue send (hosted) or the self-host consumer's notify. `hint` is in-process only (the self-host
    * consumer's per-user tenant-cap hint); it is never part of the message, so the wire format is unchanged.
@@ -262,8 +264,11 @@ export interface AsyncAdmissionTarget {
   nonce?: () => string;
 }
 
-/** The tenant an inbox key was written for, as known at the write (in-process hint only, never serialized). */
-export interface AdmissionTenantHint { orgId: string; userId: string }
+/**
+ * The tenant an inbox key was written for, as known at the write (in-process hint only, never serialized), and the
+ * manifest conflict tokens of its records (writer.ts manifestConflictTokens; selfhost-admission.ts serializeSessions).
+ */
+export interface AdmissionTenantHint { orgId: string; userId: string; sessions?: readonly string[] }
 
 /**
  * The request path: durable inbox PUT, then the queue send. Either failing is a retryable 503
@@ -275,7 +280,8 @@ export async function enqueueAdmission(target: AsyncAdmissionTarget, tenant: Led
   const key = inboxKey(target.keyRoot, tenant, prepared.originId, prepared.receipt.receiptId, receivedAtMs, nonce);
   await target.store.put(objectKey(key), encodeInbox(tenant, prepared, receivedAtMs, journalSeq, consentCap), { ifNoneMatch: true, contentType: "application/zstd" });
   try {
-    await target.enqueue({ v: 1, kind: "ingest-admission", key }, { orgId: tenant.orgId, userId: tenant.userId });
+    await target.enqueue({ v: 1, kind: "ingest-admission", key }, { orgId: tenant.orgId, userId: tenant.userId,
+      ...(target.sessionHints ? { sessions: manifestConflictTokens(prepared.records) } : {}) });
   } catch (error) {
     // Unacknowledged: retire the content now (best effort; a 503 means the client retries with a new attempt).
     await target.store.put(objectKey(key), TOMBSTONE, { contentType: "application/zstd" }).catch(() => {});

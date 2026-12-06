@@ -54,6 +54,11 @@ export interface AdmissionConsumerDeps {
    */
   onTenant?: (tenant: LedgerTenant) => void;
   /**
+   * The decoded inbox object's prepared records, before any claim (selfhost-admission.ts serializeSessions: the
+   * sessions its writes can touch). In-process only; a throw is ignored. Absent: nothing is called (unchanged).
+   */
+  onRecords?: (records: PreparedDelivery["records"]) => void;
+  /**
    * INGEST_LEDGER_LOG_COMMIT=on (ledger-log-admit.ts): a batch whose stream is in log mode (entry 0 exists) is
    * admitted through the stream's log; every other stream keeps the legacy path, unchanged. Absent: legacy only.
    */
@@ -148,6 +153,7 @@ export async function admitMessage(deps: AdmissionConsumerDeps, body: unknown, a
   if (!decoded) return { action: "ack", outcome: "already_terminal", code: "tombstoned" };
   const { tenant, prepared, receivedAtMs, journalSeq, consentCap } = decoded;
   if (deps.onTenant) { try { deps.onTenant(tenant); } catch { /* a hint only */ } }
+  if (deps.onRecords) { try { deps.onRecords(prepared.records); } catch { /* a hint only */ } }
   const now = (deps.nowMs ?? Date.now)();
   const lagMs = Math.max(0, now - receivedAtMs);
   const dir = receiptDir(keyRoot, tenant, prepared.originId, prepared.receipt.receiptId);

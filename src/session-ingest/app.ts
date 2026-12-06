@@ -206,7 +206,7 @@ export interface IngestAppDeps {
    * every reset / re-enable raises the privacy journal first. "drain": no new async ACK, the
    * journal is still raised (the consumer is still admitting). Buffered acceptance only.
    */
-  asyncAdmission?: { mode: AsyncAdmissionMode; enqueue: (message: AdmissionMessage, hint?: { orgId: string; userId: string }) => Promise<void>; nowMs?: () => number; selfhost?: SelfhostAdmissionHooks };
+  asyncAdmission?: { mode: AsyncAdmissionMode; enqueue: (message: AdmissionMessage, hint?: { orgId: string; userId: string }) => Promise<void>; sessionHints?: true; nowMs?: () => number; selfhost?: SelfhostAdmissionHooks };
   /**
    * INGEST_SYNC_ADMISSION_FROZEN_RECEIPT (async-admission.ts). Absent or "off": nothing changes. "on":
    * under frozen-supabase custody, a batch whose SIGNED identity carries `admission: queued-v1` but did
@@ -908,7 +908,8 @@ export function createIngestApp(deps: IngestAppDeps) {
       if (queued) {
         const prepared = await prepareForAdmission(deps.deliver, tenant, batch, receivedAtMs);
         try {
-          await enqueueAdmission({ store: deps.deliver.target.store, keyRoot: deps.deliver.target.keyRoot, enqueue: deps.asyncAdmission!.enqueue }, tenant, prepared, receivedAtMs, witness.seq, operator);
+          await enqueueAdmission({ store: deps.deliver.target.store, keyRoot: deps.deliver.target.keyRoot, enqueue: deps.asyncAdmission!.enqueue,
+            ...(deps.asyncAdmission!.sessionHints ? { sessionHints: true } : {}) }, tenant, prepared, receivedAtMs, witness.seq, operator);
         } catch (error) {
           if (error instanceof DeliveryError) throw error;
           throw new IngestUnavailable("admission_enqueue", "admission_enqueue_failed");

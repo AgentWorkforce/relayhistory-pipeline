@@ -223,6 +223,8 @@ export interface SelfhostRuntimeOptions {
   learnedUserMax?: number;
   /** Tests: SelfhostAdmissionOptions.onePerReceiptMaxWaitMs. */
   onePerReceiptMaxWaitMs?: number;
+  /** Tests: SelfhostAdmissionOptions.serializeSessionsMaxWaitMs. */
+  serializeSessionsMaxWaitMs?: number;
 }
 
 /**
@@ -356,7 +358,8 @@ export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "ke
   // HISTORY_UPLOAD_DIRECT allowlist|on (selfhost-config.ts): the consumer's scan also promotes the upload inbox.
   const upload = settings.uploadDirect;
   const uploadInbox = upload
-    ? { batchSize: upload.scanBatch, concurrency: upload.promoteConcurrency, promote: (key: string) => promoteUpload(key, { config: upload.config, deliver, witnessKey: upload.witnessKey, enqueue: notify, ...(options.nowMs ? { nowMs: options.nowMs } : {}) }) }
+    ? { batchSize: upload.scanBatch, concurrency: upload.promoteConcurrency, promote: (key: string) => promoteUpload(key, { config: upload.config, deliver, witnessKey: upload.witnessKey, enqueue: notify,
+        ...(admission.serializeSessions ? { sessionHints: true as const } : {}), ...(options.nowMs ? { nowMs: options.nowMs } : {}) }) }
     : undefined;
   // INGEST_S3_TENANT_LIMIT=on: the consumer has its OWN limiter pool (per replica), INGEST_MAX_PER_USER per user and
   // INGEST_ASYNC_MAX_PER_ORG (default half the consumer) per org, so one org's backlog never holds every consumer slot.
@@ -385,9 +388,12 @@ export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "ke
     ...(admission.learnUsers ? { learnUsers: true } : {}),
     // SELFHOST_ADMISSION_ONE_PER_RECEIPT=on: one attempt of a batch in flight at a time (no self-supersede). Off: unchanged.
     ...(admission.onePerReceipt ? { onePerReceipt: true } : {}),
+    // SELFHOST_ADMISSION_SERIALIZE_SESSIONS=on: no two keys that may write one session manifest in flight at once. Off: unchanged.
+    ...(admission.serializeSessions ? { serializeSessions: true } : {}),
     ...(options.userHintMax !== undefined ? { userHintMax: options.userHintMax } : {}),
     ...(options.learnedUserMax !== undefined ? { learnedUserMax: options.learnedUserMax } : {}),
     ...(options.onePerReceiptMaxWaitMs !== undefined ? { onePerReceiptMaxWaitMs: options.onePerReceiptMaxWaitMs } : {}),
+    ...(options.serializeSessionsMaxWaitMs !== undefined ? { serializeSessionsMaxWaitMs: options.serializeSessionsMaxWaitMs } : {}),
     // INGEST_LEDGER_LOG_COMMIT=on (s3 only): a stream in log mode is admitted through its log; the rest stay legacy.
     // The materializer replays each logged batch through the legacy core on an UNGUARDED ledger (no tenant slots:
     // it is off the request path and serial per stream).
@@ -409,6 +415,7 @@ export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "ke
     asyncAdmission: {
       mode,
       enqueue: notify,
+      ...(admission.serializeSessions ? { sessionHints: true as const } : {}),
       ...(options.nowMs ? { nowMs: options.nowMs } : {}),
       // The #392 erase ledger answers a re-enable with its own 400 before any SQL; let it, rather than the
       // journal's 503 (a disable needs no journal: the consumer's claim filters the session).

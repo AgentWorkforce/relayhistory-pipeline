@@ -416,6 +416,42 @@ async function writeGroup(
   throw new IngestWriteError("manifest_contended");
 }
 
+/** The (source, session) group a record is written to: a record with no session goes to the origin's `_none/_origin`. */
+export function recordGroupOf(record: Pick<PreparedDeliveryRecord, "source" | "session_id">): { none: boolean; source: string; sessionId: string } {
+  const none = record.session_id === null || record.session_id === "";
+  return { none, source: none ? NO_SESSION_HARNESS : record.source, sessionId: none ? NO_SESSION_ID : record.session_id! };
+}
+
+/**
+ * The manifest a group's writes contend on, within one machine directory (`<org>/…/ws=<ws>/m=<liveMachineId>`): the
+ * pointer `…/h=<layoutComponent(source)>/s=<layoutComponent(sessionId)>.json` fixes the manifest (resolveLocation), so
+ * two groups of one machine directory share a manifest exactly when these layout components are equal (including two
+ * raw ids that layoutComponent maps to one component). Returned as 16 hex of sha256: an in-process scheduling token
+ * (selfhost-admission.ts serializeSessions), never logged or stored. A hash collision only serializes more.
+ */
+export function manifestConflictToken(source: string, sessionId: string): string {
+  return sha256Hex(`${layoutComponent(source)}/${layoutComponent(sessionId)}`).slice(0, 16);
+}
+
+/** Above this many manifest targets, an in-process scheduler holds the whole machine directory. */
+export const MAX_MANIFEST_CONFLICT_TOKENS = 64;
+
+/** The distinct manifest conflict tokens of a batch, or undefined when the bound is exceeded. */
+export function manifestConflictTokens(records: readonly Pick<PreparedDeliveryRecord, "source" | "session_id">[]): string[] | undefined {
+  const groups = new Set<string>();
+  const tokens = new Set<string>();
+  for (const record of records) {
+    const g = recordGroupOf(record);
+    const k = `${g.source}\u0000${g.sessionId}`;
+    if (groups.has(k)) continue;
+    groups.add(k);
+    const token = manifestConflictToken(g.source, g.sessionId);
+    if (!tokens.has(token) && tokens.size === MAX_MANIFEST_CONFLICT_TOKENS) return undefined;
+    tokens.add(token);
+  }
+  return [...tokens];
+}
+
 /**
  * The batch's records as (source, session) groups of chunk lines. Records with
  * no session go to the origin's `_none/_origin` session. `index[g][l]` is the
@@ -425,9 +461,7 @@ export function groupRecords(records: PreparedDeliveryRecord[], receivedAt: Date
   const map = new Map<string, { group: Group; index: number[] }>();
   const stamp = receivedAt.toISOString();
   records.forEach((record, i) => {
-    const none = record.session_id === null || record.session_id === "";
-    const source = none ? NO_SESSION_HARNESS : record.source;
-    const sessionId = none ? NO_SESSION_ID : record.session_id!;
+    const { none, source, sessionId } = recordGroupOf(record);
     const key = JSON.stringify([source, sessionId]);
     const entry = map.get(key) ?? { group: { source, sessionId, lines: [], meta: [] }, index: [] };
     entry.group.lines.push(liveLine(fitForScrub(record), stamp));

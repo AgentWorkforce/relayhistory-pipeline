@@ -175,6 +175,8 @@ export interface PromoteUploadDeps {
   witnessKey: string | undefined;
   /** The admission queue send (hosted) or the self-host consumer's notify. */
   enqueue: AsyncAdmissionTarget["enqueue"];
+  /** Self-host session scheduling only. */
+  sessionHints?: true;
   nowMs?: () => number;
   nonce?: () => string;
 }
@@ -401,7 +403,8 @@ async function handOff(deps: PromoteUploadDeps, statusKey: string, tenant: Ledge
   try {
     // The witnessed seq is the inbox's journal seq: the consumer's post-claim gate refuses
     // delivery_privacy_superseded when a reset / re-enable completed after the witness was issued.
-    await enqueueAdmission({ store, keyRoot, enqueue: deps.enqueue, nonce: () => nonce }, tenant, prepared, now, witness.seq);
+    await enqueueAdmission({ store, keyRoot, enqueue: deps.enqueue, nonce: () => nonce,
+      ...(deps.sessionHints ? { sessionHints: true } : {}) }, tenant, prepared, now, witness.seq);
   } catch (error) {
     return retry("admission_enqueue_failed", error);
   }
