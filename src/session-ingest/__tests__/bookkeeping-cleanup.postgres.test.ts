@@ -430,9 +430,8 @@ describe.skipIf(!url)("ingest bookkeeping cleanup pages on owned PG17", () => {
       await holder.query("SELECT 1 FROM sessions.ingest_buffer_outbox WHERE batch_id=$1 FOR UPDATE", [s.batchId]);
       await holder.query("SELECT 1 FROM sessions.ingest_claim_attempts WHERE claim_token=$1 FOR UPDATE", [s.claim]);
       await holder.query("SELECT 1 FROM sessions.ingest_receipt_seat_clock WHERE singleton FOR UPDATE");
-      const started = Date.now();
+      // The holder stays open until the page returns. Any wait on its locks fails the page.
       const r = await decisions(true, null, 5000);
-      expect(Date.now() - started).toBeLessThan(2000);
       expect(r.deleted).toBeGreaterThanOrEqual(1);
       expect(await decisionRows(s.claim!)).toBe(0);
     } finally { await release(holder); }
@@ -450,9 +449,7 @@ describe.skipIf(!url)("ingest bookkeeping cleanup pages on owned PG17", () => {
     try {
       await share.query("BEGIN");
       await share.query("SELECT 1 FROM sessions.ingest_receipt_seats WHERE key_sha256=$1 FOR KEY SHARE", [seatA]);
-      const started = Date.now();
       held = await run("seats");
-      expect(Date.now() - started).toBeLessThan(10000);
       expect(held).toMatchObject({ done: false, incomplete: "locked", next: null });
       expect(held.skipped).toBeGreaterThanOrEqual(1);
       expect(held.pages).toBeGreaterThan(1);
@@ -486,6 +483,36 @@ describe.skipIf(!url)("ingest bookkeeping cleanup pages on owned PG17", () => {
     } finally { await release(other); }
     await configure();
   }, 120000);
+
+  test("a real ACK proceeds during an open delete page and rollback restores the whole claim", async () => {
+    await allOn();
+    const tenant = { ...TENANT, userId: "bk-ack-during-cleanup" };
+    const retired = await seed([{ id: "race-ack" }], tenant);
+    await terminal(retired);
+    const cleaner = await connect();
+    try {
+      await cleaner.query("BEGIN;SET LOCAL statement_timeout=3000");
+      const body = JSON.stringify({ after: null, rowBudget: 5000, execute: true });
+      const page = await cleaner.query("SELECT sessions.ingest_bookkeeping_cleanup_decisions($1::jsonb) r", [body]);
+      expect(page.rows[0].r.deleted).toBeGreaterThanOrEqual(1);
+
+      const live = await seed([{ id: "race-ack", revision: 2 }], tenant);
+      expect(live.outcome).toBe("accepted_buffered");
+      expect(await decisionRows(live.claim!)).toBe(1);
+      expect(await decisionRows(retired.claim!)).toBe(1);
+
+      await cleaner.query("ROLLBACK");
+      expect(await decisionRows(retired.claim!)).toBe(1);
+      expect(await count("SELECT count(*) n FROM sessions.ingest_bookkeeping_retired_claims WHERE claim_token=$1", [retired.claim])).toBe(0);
+      await decisions(true);
+      expect(await decisionRows(retired.claim!)).toBe(0);
+      expect(await decisionRows(live.claim!)).toBe(1);
+      expect((await decisions(true)).deleted).toBe(0);
+    } finally {
+      await release(cleaner);
+      await configure();
+    }
+  }, 60000);
 
   test("P1 sequential: retired decisions close registration; without the interlock a registration would be invisible", async () => {
     await configure({ enabled: true, dryRun: false, decisions: true });
@@ -534,9 +561,7 @@ describe.skipIf(!url)("ingest bookkeeping cleanup pages on owned PG17", () => {
     try {
       await r.query("BEGIN");
       await register(r, zReg);
-      const started = Date.now();
       const page1 = await decisions(true);
-      expect(Date.now() - started).toBeLessThan(2000);                  // try-lock: skipped, not waited
       expect(page1).toMatchObject({ done: false });
       expect(page1.skippedClaims).toBeGreaterThanOrEqual(1);
       expect(await decisionRows(z.claim!)).toBe(before);

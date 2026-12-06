@@ -72,12 +72,15 @@ the provider separately from PostgreSQL's relation sizes. [PostgreSQL VACUUM](ht
 Supabase documents `pg_repack` support on managed Postgres. Confirm this
 instance's installed and available versions from `pg_available_extensions`,
 provider permission to enable it, matching client version, supported direct
-connection, approved operator role, and a valid primary key on the target.
+connection, approved table-owner role, and a valid primary key on the target.
+Supabase's non-superuser repack requires extension version 1.5.2 or later and
+`--no-superuser-check` on CLI invocations.
 Rehearse on a representative restored copy with concurrent ACKs. Use one
 relation and one worker, a short lock-wait timeout, and `--no-kill-backend`.
 Start with `--dry-run` once the tool and extension have been approved.
-`pg_repack` takes short `ACCESS EXCLUSIVE` locks at setup and swap, and it
-adds change-capture writes during the online copy. A hot table can outpace
+`pg_repack` takes short `ACCESS EXCLUSIVE` locks at setup and swap. Version
+1.5.3 holds a `SHARE UPDATE EXCLUSIVE` lock during the copy and adds
+change-capture writes. A hot table can outpace
 catch-up. Reserve roughly twice the target relation's total bytes as free
 space, plus local margin for change capture, WAL, replication retention,
 and concurrent growth. [Supabase pg_repack](https://supabase.com/docs/guides/database/extensions/pg_repack) · [pg_repack manual](https://reorg.github.io/pg_repack/)
