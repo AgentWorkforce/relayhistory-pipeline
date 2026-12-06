@@ -44,6 +44,11 @@ export interface FakeAzureOptions {
   markerMode?: "after-last" | "next-item";
   /** Status of a refused permanent delete: 409 (retention, default) or 403 (permission). */
   permanentDeleteRefusal?: 403 | 409;
+  /** Accept `Authorization: Bearer <token>` (an Entra token from workload / managed identity). */
+  bearerToken?: string;
+  /** false: the account has Shared Key disabled (AllowSharedKeyAccess=false): Shared Key requests get Azure's 403
+   * KeyBasedAuthenticationNotPermitted (verified live 2026-12-06). Default true. */
+  sharedKey?: boolean;
 }
 
 export const FAKE_ENDPOINT = "http://127.0.0.1:1/fxacct";
@@ -128,9 +133,14 @@ export class FakeAzureBlob {
     const hooked = await this.hook?.(req);
     if (hooked) return hooked;
     const signedWith = headers.get("authorization") ?? "";
-    const expected = await azureSharedKeyAuthorization(this.account, this.accountKey, method, url, headers,
-      init?.body ? (init.body as Uint8Array).length : 0);
-    if (signedWith !== expected) return new Response("<Error><Code>AuthenticationFailed</Code></Error>", { status: 403 });
+    const bearerOk = this.#opts.bearerToken !== undefined && signedWith === `Bearer ${this.#opts.bearerToken}`;
+    if (!bearerOk) {
+      if (this.#opts.sharedKey === false && signedWith.startsWith("SharedKey "))
+        return new Response("<Error><Code>KeyBasedAuthenticationNotPermitted</Code></Error>", { status: 403, headers: { "x-ms-error-code": "KeyBasedAuthenticationNotPermitted" } });
+      const expected = await azureSharedKeyAuthorization(this.account, this.accountKey, method, url, headers,
+        init?.body ? (init.body as Uint8Array).length : 0);
+      if (signedWith !== expected) return new Response("<Error><Code>AuthenticationFailed</Code></Error>", { status: 403 });
+    }
     const base = `/${this.account}/${this.container}`;
     if (!url.pathname.startsWith(base)) return new Response(null, { status: 404 });
     const key = decodeURIComponent(url.pathname.slice(base.length + 1));

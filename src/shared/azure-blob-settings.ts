@@ -20,6 +20,8 @@
 import { readFileSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { fromBase64 } from "../../packages/object-store/src/crypto.ts";
+import { azureAuthMode, pickAzureCredentialSource, resolveAzureCredential, type AzureAuthMode, type AzureCredentialSource } from "./azure-credential.ts";
+import type { AzureAuth } from "../../packages/object-store/src/azure.ts";
 import { assertDestinationUrl, destinationPolicy } from "./destination-url.ts";
 
 export type SettingsFail = (code: string) => never;
@@ -115,4 +117,29 @@ export function azureNoRedirectFetch(inner?: typeof fetch): typeof fetch {
     }
     return res;
   }) as typeof fetch;
+}
+
+/**
+ * The credential for one Azure caller (`<prefix>_AUTH`: default | workload-identity | managed-identity | shared-key;
+ * the DefaultAzureCredential chain, azure-credential.ts). The key file is read only when Shared Key is selected (pinned,
+ * or chosen by the default chain because <prefix>_ACCOUNT_KEY_FILE is set and no workload identity is configured).
+ * An explicit Entra mode with a key file configured is refused (no silent Shared Key fallback). SAS sockets are not a
+ * mode for these callers. Errors are codes via `fail`, never a secret.
+ */
+export function azurePrefixedCredential(
+  env: NodeJS.ProcessEnv, fail: SettingsFail, prefix: AzureSettingsPrefix = DEFAULT_AZURE_SETTINGS_PREFIX,
+): { source: AzureCredentialSource; auth: () => AzureAuth; accountKey?: () => string } {
+  let mode: AzureAuthMode;
+  try { mode = azureAuthMode(env[`${prefix}_AUTH`]); } catch { return fail("azure_auth_invalid"); }
+  if (mode === "sas-socket") return fail("azure_auth_invalid");
+  const keyFile = !!env[`${prefix}_ACCOUNT_KEY_FILE`];
+  if ((mode === "workload-identity" || mode === "managed-identity") && keyFile) return fail("azure_auth_conflict");
+  const source = pickAzureCredentialSource({ mode, env, hasAccountKey: keyFile, hasSas: false });
+  if (source === "shared-key") {
+    const { accountKey } = azureAccountKey(env, fail, prefix);
+    // The key stays behind closures: a JSON or log of the result never carries it.
+    return { source, auth: () => ({ kind: "sharedKey", accountKey: accountKey() }), accountKey };
+  }
+  try { const { auth } = resolveAzureCredential({ mode: source, env }); return { source, auth: () => auth }; }
+  catch (e) { return fail((e as { code?: string }).code ?? "azure_credential_invalid"); }
 }

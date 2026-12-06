@@ -59,7 +59,12 @@ test("Azure config refuses mixed families, mismatched writer, malformed settings
     expect(code(() => portablePublicationConfig({ ...env, ...patch }))).toMatch(/^publication_azure_(account|container|endpoint)_invalid$/);
   expect(code(() => portablePublicationConfig({ ...env, INGEST_PUBLISH_AZURE_ACCOUNT_KEY: "do-not-echo" }))).toBe("publication_azure_account_key_plaintext");
   expect(code(() => portablePublicationConfig({ ...env, LOCKER_REGION: undefined }))).toBe("publication_config_required");
-  expect(code(() => portablePublicationConfig({ ...env, INGEST_PUBLISH_AZURE_ACCOUNT_KEY_FILE: undefined }))).toBe("publication_azure_account_key_missing");
+  // Credential-agnostic: no key file is fine for the default chain (workload / managed identity); shared-key needs one;
+  // an explicit Entra mode refuses one (no silent Shared Key fallback).
+  expect(code(() => portablePublicationConfig({ ...env, INGEST_PUBLISH_AZURE_ACCOUNT_KEY_FILE: undefined }))).toBe("none");
+  expect(code(() => portablePublicationConfig({ ...env, INGEST_PUBLISH_AZURE_AUTH: "shared-key", INGEST_PUBLISH_AZURE_ACCOUNT_KEY_FILE: undefined }))).toBe("publication_azure_account_key_missing");
+  for (const mode of ["workload-identity", "managed-identity"])
+    expect(code(() => portablePublicationConfig({ ...env, INGEST_PUBLISH_AZURE_AUTH: mode }))).toBe("publication_azure_auth_conflict");
   expect(code(() => portablePublicationConfig({ ...env, INGEST_PUBLISH_AZURE_ACCOUNT_KEY_FILE: "relative" }))).toBe("publication_azure_account_key_invalid");
 }));
 
@@ -180,6 +185,31 @@ test("collection creates a physical barrier version and finishes only after old 
   expect(new TextDecoder().decode(fake.copies(KEY)[0]!.bytes)).toContain("upload-generation-redaction");
 }));
 
+test("Shared Key DISABLED + workload identity: GC writes the barrier and erases old versions with an Entra bearer; the key is refused", async () => fixture(async ({ env }) => {
+  const TOKEN = "synthetic-entra-access-token";
+  const fake = new FakeAzureBlob({ sharedKey: false, bearerToken: TOKEN });
+  const original = "original synthetic data";
+  fake.put(KEY, original); fake.snapshot(KEY);
+  const config = portablePublicationConfig(env);
+  const entra = { kind: "bearer" as const, token: { accessToken: TOKEN } };
+  const store = portablePublicationStore(config, { entra, entraSource: "workload-identity", pool: {} } as any, fake.fetch);
+  const signal = new AbortController().signal;
+  const eraser = azurePublicationEraser({ settings: config.azure!, auth: entra, store, fetcher: fake.fetch, signal, deadline: Date.now() + 30_000 });
+  const ticket: PublicationGcTicket = { key: KEY, sha256: sha(original), bytes: Buffer.byteLength(original), kind: "raw", uploadGeneration: GENERATION,
+    leaseToken: "20000000-0000-4000-8000-000000000002", rowVersion: "1", schemaGeneration: "a".repeat(64), bucket: fake.container, region: "eastus2", keyRoot: "96bulls" };
+  let finished = "";
+  expect(await collectPublicationObject(ticket, { store, eraser, target: { bucket: fake.container, region: "eastus2", keyRoot: "96bulls", generation: "a".repeat(64), provider: "azure" },
+    ledger: { async claim() { return []; }, async finish(_t, version) { finished = version; return true; } } }, signal)).toBe(true);
+  expect(fake.copies(KEY)).toHaveLength(1);
+  expect(fake.copies(KEY)[0]?.id).toBe(finished);
+  expect(new TextDecoder().decode(fake.copies(KEY)[0]!.bytes)).toContain("upload-generation-redaction");
+  // Every request carried the bearer; none carried Shared Key.
+  expect(fake.requests.every((r) => r.headers.get("authorization") === `Bearer ${TOKEN}`)).toBe(true);
+  // The account key is refused on this account, with Azure's code.
+  const keyed = portablePublicationStore(config, portablePublicationSecrets(config, env), fake.fetch);
+  await expect(keyed.get(objectKey(KEY))).rejects.toThrow("KeyBasedAuthenticationNotPermitted");
+}));
+
 test("GC retention refusal remains incomplete and never finishes its ledger", async () => fixture(async ({ fake, env }) => {
   const original = "retained synthetic data";fake.put(KEY, original);
   const { store, eraser, signal } = gcFixture(fake, env);
@@ -206,7 +236,9 @@ test("174330: Azure GC sends its own namespace origin; a second account sharing 
     leaseToken: "20000000-0000-4000-8000-000000000002", rowVersion: "1", schemaGeneration: "a".repeat(64), bucket: fake.container, region: "eastus2", keyRoot: "96bulls" };
   const before = structuredClone(fake.records);
   const targetOf = (selected: FakeAzureBlob) => ({ ...env, LOCKER_AZURE_ACCOUNT: selected.account, INGEST_PUBLISH_AZURE_ACCOUNT: selected.account,
-    LOCKER_ENDPOINT: `http://127.0.0.1:1/${selected.account}`, INGEST_PUBLISH_AZURE_ENDPOINT: `http://127.0.0.1:1/${selected.account}`, INGEST_PUBLICATION_GC_ENABLED: "true" });
+    LOCKER_ENDPOINT: `http://127.0.0.1:1/${selected.account}`, INGEST_PUBLISH_AZURE_ENDPOINT: `http://127.0.0.1:1/${selected.account}`, INGEST_PUBLICATION_GC_ENABLED: "true",
+    // This test counts Blob requests exactly; the publisher's startup self-check has its own suite (azure-self-check.test.ts).
+    AZURE_STORAGE_SELF_CHECK: "off" });
   // The generation was born in the FIRST account: its stored origin is that account's namespace digest.
   const born = portablePublicationConfig(targetOf(fake)).storageNamespaceSha256!;
   const sent: Array<[unknown, unknown]> = [];

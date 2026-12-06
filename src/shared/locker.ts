@@ -23,7 +23,9 @@ import { createFsStore } from "../../packages/object-store/src/fs.ts";
 import { optional, required } from "./env.ts";
 import { assertLockerSelection, azureLockerAuth, gcsTokenUri, lockerProvider, trustedGcsTokenUri } from "./locker-selection.ts";
 import { azureSasSocketToken } from "./azure-sas-socket.ts";
+import { resolveAzureCredential, type ResolvedAzureCredential } from "./azure-credential.ts";
 import { azureStorageNamespace, type AzureStorageNamespace } from "./storage-namespace.ts";
+import { azureStorageSelfCheck } from "./azure-self-check.ts";
 import { destinationPolicy } from "./destination-url.ts";
 
 export type CredentialSource = "static" | "pod-identity";
@@ -150,9 +152,7 @@ export function buildLockerStore(env: NodeJS.ProcessEnv = process.env, options: 
         account: env.LOCKER_AZURE_ACCOUNT!.trim(),
         container: bucket,
         ...(env.LOCKER_ENDPOINT ? { endpoint: env.LOCKER_ENDPOINT } : {}),
-        auth: azureLockerAuth(env) === "sas-socket"
-          ? { kind: "sas", token: sasSocketLease(env.LOCKER_AZURE_SAS_SOCKET!) }
-          : { kind: "sharedKey", accountKey: env.LOCKER_AZURE_ACCOUNT_KEY!.trim() },
+        auth: lockerAzureCredential(env).auth,
         ...(options.fetch ? { fetch: options.fetch } : {}),
       }),
     };
@@ -233,6 +233,35 @@ export function sasSocketLease(
 /** Test-only: forget every process-wide lease source. */
 export function resetSasLeasesForTests(): void { sasLeases.clear(); }
 
+/**
+ * The Azure Locker's credential (DefaultAzureCredential chain, azure-credential.ts): workload identity, managed
+ * identity, account key or SAS socket, per LOCKER_AZURE_AUTH (unset = default chain). Entra credentials are resolved
+ * once per process and identity settings, so the per-request stores share one cached token (never one per request).
+ */
+const azureCredentials = new Map<string, ResolvedAzureCredential>();
+export function lockerAzureCredential(env: NodeJS.ProcessEnv = process.env): ResolvedAzureCredential {
+  const accountKey = env.LOCKER_AZURE_ACCOUNT_KEY?.trim() || undefined;
+  const inputs = {
+    mode: azureLockerAuth(env),
+    env,
+    ...(accountKey ? { accountKey: () => accountKey } : {}),
+    ...(env.LOCKER_AZURE_SAS_SOCKET ? { sas: sasSocketLease(env.LOCKER_AZURE_SAS_SOCKET) } : {}),
+  };
+  const id = JSON.stringify([inputs.mode, env.LOCKER_AZURE_ACCOUNT ?? "", !!accountKey, env.LOCKER_AZURE_SAS_SOCKET ?? "",
+    env.AZURE_FEDERATED_TOKEN_FILE ?? "", env.AZURE_CLIENT_ID ?? "", env.AZURE_TENANT_ID ?? "", env.AZURE_AUTHORITY_HOST ?? "",
+    env.IDENTITY_ENDPOINT ?? "", env.AZURE_STORAGE_TOKEN_SCOPE ?? ""]);
+  const resolved = resolveAzureCredential(inputs);
+  // Only Entra credentials are cached (they hold a token cache); a key or SAS lease source is already process-wide.
+  if (resolved.source !== "workload-identity" && resolved.source !== "managed-identity") return resolved;
+  const known = azureCredentials.get(id);
+  if (known) return known;
+  azureCredentials.set(id, resolved);
+  return resolved;
+}
+
+/** Test-only: forget every process-wide Azure credential. */
+export function resetAzureCredentialsForTests(): void { azureCredentials.clear(); }
+
 let cached: RawStore | undefined;
 
 /** The one Locker store for this process. */
@@ -240,6 +269,32 @@ export function lockerStore(): RawStore {
   if (cached) return cached;
   cached = buildLockerStore();
   return cached;
+}
+
+/**
+ * LOCKER_PROVIDER=azure only: the startup self-check (azure-self-check.ts) against the Locker container with this
+ * process's real credential, before the service reports ready. Writers prove write / read / list / delete; the read
+ * API proves list / read. A failure throws one plain-English AzureSelfCheckError (the entrypoint exits non-zero, so
+ * the pod never becomes ready). Any other provider: no-op. AZURE_STORAGE_SELF_CHECK=off skips it.
+ */
+export async function assertLockerAzureReady(service: string, access: "read-write" | "read-only",
+  env: NodeJS.ProcessEnv = process.env, store?: ObjectStore): Promise<void> {
+  if (lockerProvider(env) !== "azure") return;
+  const endpoint = env.LOCKER_ENDPOINT?.trim();
+  const account = env.LOCKER_AZURE_ACCOUNT?.trim() ?? "", container = env.LOCKER_BUCKET ?? "";
+  const credential = lockerAzureCredential(env);
+  await azureStorageSelfCheck({
+    store: store ?? lockerStore().store,
+    account, container, ...(endpoint ? { endpoint } : {}),
+    source: credential.source,
+    keyRoot: env.PIPELINE_KEY_PREFIX ?? "",
+    service, access, env,
+    // The Locker container is versioned (the erase jobs require it): erase the probe's previous version, best effort.
+    purge: async (key, prefix) => {
+      const { purgeAzureBlobVersions } = await import("../session-analysis/blob-versioning.ts");
+      await purgeAzureBlobVersions({ account, container, ...(endpoint ? { endpoint } : {}), auth: credential.auth }, prefix, key);
+    },
+  });
 }
 
 /** A Locker manifest reader; on azure it carries the configured namespace capability (lockerStorageNamespace). */

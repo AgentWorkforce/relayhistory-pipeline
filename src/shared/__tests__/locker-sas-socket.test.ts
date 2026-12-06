@@ -40,11 +40,11 @@ describe("selection", () => {
   test("sas-socket is exclusive with the account key and needs an absolute normalized socket path", () => {
     expect(() => assertLockerSelection(env())).not.toThrow();
     expect(azureLockerAuth(env())).toBe("sas-socket");
-    expect(azureLockerAuth({})).toBe("shared-key");
+    expect(azureLockerAuth({})).toBe("default");
     expect(() => assertLockerSelection(env({ LOCKER_AZURE_ACCOUNT_KEY: Buffer.from("k").toString("base64") }))).toThrow("takes no LOCKER_AZURE_ACCOUNT_KEY");
     for (const bad of [undefined, "", "lease.sock", "/run/../lease.sock", "/run//lease.sock", "/run/lease sock"])
       expect(() => assertLockerSelection(env({ LOCKER_AZURE_SAS_SOCKET: bad }))).toThrow("requires LOCKER_AZURE_SAS_SOCKET");
-    expect(() => assertLockerSelection(env({ LOCKER_AZURE_AUTH: "entra" }))).toThrow("must be shared-key or sas-socket");
+    expect(() => assertLockerSelection(env({ LOCKER_AZURE_AUTH: "entra" }))).toThrow("must be default, workload-identity, managed-identity, shared-key or sas-socket");
     // A socket path without the explicit mode is refused, not silently ignored.
     expect(() => assertLockerSelection(env({ LOCKER_AZURE_AUTH: undefined, LOCKER_AZURE_ACCOUNT_KEY: Buffer.from("k").toString("base64") }))).toThrow("needs LOCKER_AZURE_AUTH=sas-socket");
   });
@@ -60,7 +60,7 @@ describe("selection", () => {
     try {
       Object.assign(process.env, env(), { PIPELINE_ORG_FROM_PREFIX: "true" });
       delete process.env.LOCKER_AZURE_ACCOUNT_KEY;
-      expect(() => vendorBindings()).toThrow("sas-socket is not available to the vendored pipeline routes");
+      expect(() => vendorBindings()).toThrow("sas-socket credential is not available to the vendored pipeline routes");
       expect(() => vendorBindings({}, { ownLocker: true } as never)).not.toThrow();
     } finally {
       for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
