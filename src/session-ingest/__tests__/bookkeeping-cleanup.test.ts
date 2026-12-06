@@ -101,3 +101,48 @@ test("the ingest-bookkeeping-cleanup.ts CLI builds its owner client from the pin
   const src = readFileSync(new URL("../../../scripts/ops/ingest-bookkeeping-cleanup.ts", import.meta.url), "utf8").replace(/^\s*\/\/.*$/gm, "");
   expect({ conn: /connectionString/.test(src), helper: /ownerClientConfig\(/.test(src) }).toEqual({ conn: false, helper: true });
 });
+
+test("a tick lowers the next page limit to stay within its row cap", async () => {
+  const p = (scannedRows: number, next: string) => ({
+    phase: "seats", mode: "dry-run", scannedRows, skipped: 0,
+    eligibleRows: 1, deleted: 0, blocked: {}, next, end: false, done: false, lagSeconds: 800,
+  });
+  const f = fake([p(3, "3"), p(2, "5")]);
+  const report = await runBookkeepingCleanup({ ...base, phase: "seats", limit: 3, maxRows: 5, sql: f.sql });
+  expect(report).toMatchObject({ pages: 2, scannedRows: 5, incomplete: "row_cap", resumeFrom: "5", lagSeconds: 800 });
+  expect(f.txs[1]![1]).toContain('"limit":2');
+});
+
+test("the tick deadline bounds page timeouts and prevents another page after pacing would exceed it", async () => {
+  const f = fake([page({ next: u(1) })]);
+  const report = await runBookkeepingCleanup({
+    ...base, sql: f.sql, budgetMs: 100, pauseMs: 100, now: () => 0,
+  });
+  expect(f.txs[0]![0]).toBe("SET LOCAL statement_timeout=100");
+  expect(report).toMatchObject({ pages: 1, incomplete: "time_cap", resumeFrom: u(1) });
+});
+
+test("a later barrier preserves the earliest skipped cursor even when it is null", async () => {
+  const f = fake([
+    page({ mode: "execute", next: u(1), skipped: 2, skippedReasons: { registration: 1, rowLock: 1 } }),
+    { phase: "decisions", busy: true, reason: "user_erase_active" },
+  ]);
+  expect(await runBookkeepingCleanup({ ...base, sql: f.sql, execute: true })).toMatchObject({
+    incomplete: "busy", busyReason: "user_erase_active", resumeFrom: null,
+    skippedReasons: { registration: 1, rowLock: 1 },
+  });
+});
+
+test("a scheduled invocation with a non-exact flag exits before opening credentials", async () => {
+  const script = new URL("../../../scripts/ops/ingest-bookkeeping-cleanup.ts", import.meta.url);
+  for (const flag of ["", "TRUE", "true ", "1"]) {
+    const p = Bun.spawn([process.execPath, script.pathname, "--execute"], {
+      env: { INGEST_BOOKKEEPING_CLEANUP_ENABLED: flag },
+      stdin: "ignore", stdout: "pipe", stderr: "pipe",
+    });
+    expect(JSON.parse(await new Response(p.stdout).text())).toEqual({
+      event: "ingest_bookkeeping_cleanup", mode: "disabled",
+    });
+    expect(await p.exited).toBe(0);
+  }
+});

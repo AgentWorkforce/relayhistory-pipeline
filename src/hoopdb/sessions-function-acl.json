@@ -455,7 +455,13 @@
     "sessions.ingest_bookkeeping_cleanup_audit_guard()": [
       "<owner>:EXECUTE"
     ],
+    "sessions.ingest_bookkeeping_cleanup_barrier()": [
+      "<owner>:EXECUTE"
+    ],
     "sessions.ingest_bookkeeping_cleanup_configure(jsonb)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.ingest_bookkeeping_cleanup_custody(jsonb)": [
       "<owner>:EXECUTE"
     ],
     "sessions.ingest_bookkeeping_cleanup_decisions(jsonb)": [
@@ -465,6 +471,9 @@
       "<owner>:EXECUTE"
     ],
     "sessions.ingest_bookkeeping_cleanup_index_ok(text,text)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.ingest_bookkeeping_cleanup_seats(jsonb)": [
       "<owner>:EXECUTE"
     ],
     "sessions.ingest_bookkeeping_cleanup_try_lock(text)": [

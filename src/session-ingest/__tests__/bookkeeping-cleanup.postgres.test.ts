@@ -1,5 +1,5 @@
 /** Opt-in OWNED PG17 (SESSION_INGEST_TEST_PG_URL, loopback, user postgres, no password): every migration on
- * main through the real migrator, then the DRAFT docs/proposals/ingest-bookkeeping-cleanup.draft.sql.
+ * main including 20261206200000 through the real migrator.
  * Fixtures come from the real lazy-mode producer (deliverBatch, real witness, real ACK trigger). The
  * publication/GC lifecycle (outbox erased, stage redacted) is modelled exactly as the 038000 test does.
  * Design: docs/design/ingest-bookkeeping-cleanup.md §8. */
@@ -23,19 +23,19 @@ if (url) {
 }
 const root = join(import.meta.dir, "../../..");
 const text = (path: string) => readFileSync(resolve(root, path), "utf8");
-// Overridable only so a mutation run can prove each predicate is load-bearing (see the PR evidence).
-const DRAFT = process.env.BOOKKEEPING_CLEANUP_DRAFT_SQL ?? "docs/proposals/ingest-bookkeeping-cleanup.draft.sql";
-const INDEXES = "docs/proposals/ingest-bookkeeping-cleanup.indexes.draft.sql";
-const PHASE_A_DOWN = "supabase/rollbacks/20261105043880_ingest_bookkeeping_cleanup.down.sql";
-const GATE_RETIRED_DOWN = "supabase/rollbacks/20261105043890_buffered_search_gate_retired_witness.down.sql";
-const indexStatements = text(INDEXES).split("\n").filter((l) => !l.startsWith("--")).join("\n").split(";").map((s) => s.trim()).filter((s) => s.startsWith("CREATE INDEX"));
+const MIGRATION = "upstream:20261206200000_ingest_bookkeeping_cleanup_pages.sql";
+const DOWN = "supabase/rollbacks/20261206200000_ingest_bookkeeping_cleanup_pages.down.sql";
+const indexStatements = (path: string) => text(path).split("\n").filter((line) => !line.startsWith("--")).join("\n")
+  .split(";").map((sql) => sql.trim()).filter((sql) => sql.startsWith("CREATE INDEX"));
+const evidenceIndex = indexStatements("scripts/ops/ingest-bookkeeping-cleanup/phase_a_index.sql")[0]!;
+const custodyIndexes = indexStatements("scripts/ops/ingest-bookkeeping-cleanup/phase_b_custody_indexes.sql");
 const epoch = "3".repeat(64), identity = "c".repeat(64), hex = (c: string) => c.repeat(64);
 const profile: MigrationProfile = { mode: "local", shim: true, bootstrap: true, verify: true, runtimeRole: "postgres" };
 type Current = { revision: number; digest?: string };
 type Rec = { id: string; revision?: number; session?: string; payload?: string; current?: Current };
 type Seed = { tenant: typeof TENANT; batchId: string; stage: string | null; claim: string | null; outcome: string; again: () => Promise<string> };
 
-describe.skipIf(!url)("ingest bookkeeping cleanup (draft) on owned PG17", () => {
+describe.skipIf(!url)("ingest bookkeeping cleanup pages on owned PG17", () => {
   let admin: pg.Client, pool: pg.Pool, name: string, generation: string, serial = 0;
   let scratch: ReturnType<typeof scratchStore>;
   const open = new Set<PoolClient>();
@@ -178,14 +178,7 @@ describe.skipIf(!url)("ingest bookkeeping cleanup (draft) on owned PG17", () => 
       allocatedHighWater: "9007199254740993", generation, sourceIdentitySha256: identity, sourceProofSha256: hex("d") })]);
     // The read role's schema USAGE is its operator step (supabase/bootstrap/session_read_api_role.sql), not a migration.
     await pool.query("GRANT USAGE ON SCHEMA sessions TO bulls96_read_api");
-    // The draft is the full Phase A+B+C proposal; its Phase A is registered as 043880, which it supersedes on this
-    // scratch database. 043890 (the gate's tombstone witness, which reads 043880's table) is rolled back first, then
-    // 043880's own guarded down (a never-used install, 043880 then the latest) removes it, and the draft is loaded
-    // AFTER the real migrations, exactly as a registered slot would be.
-    await pool.query(text(GATE_RETIRED_DOWN));
-    await pool.query(text(PHASE_A_DOWN));
-    await pool.query(text(DRAFT));
-    console.log(JSON.stringify({ proof: "bookkeeping-cleanup-fixture", serverVersionNum: version, generation, draft: DRAFT }));
+    expect(await count("SELECT count(*) AS n FROM sessions.__96bulls_migrations WHERE name=$1", [MIGRATION])).toBe(1);
   }, 180000);
   afterAll(async () => {
     for (const c of open) await release(c);
@@ -205,9 +198,9 @@ describe.skipIf(!url)("ingest bookkeeping cleanup (draft) on owned PG17", () => 
     const probe = "SELECT 1 FROM sessions.babysitter_evidence_index WHERE claim_token='00000000-0000-0000-0000-000000000001'";
     expect(await plan(probe)).not.toContain("using babysitter_evidence_index_claim_idx");
     // The operator file has no IF NOT EXISTS: building over the drifted name fails loudly instead of keeping it.
-    await expect(pool.query(indexStatements[0]!)).rejects.toMatchObject({ code: "42P07" });
+    await expect(pool.query(evidenceIndex)).rejects.toMatchObject({ code: "42P07" });
     await pool.query("DROP INDEX sessions.babysitter_evidence_index_claim_idx");
-    await pool.query(indexStatements[0]!);
+    await pool.query(evidenceIndex);
     expect(await plan(probe)).toContain("using babysitter_evidence_index_claim_idx");
     expect((await decisions(false)).mode).toBe("dry-run");
     // statement_timeout must be bounded by the caller: unset (0) and >5s are refused.
@@ -219,11 +212,10 @@ describe.skipIf(!url)("ingest bookkeeping cleanup (draft) on owned PG17", () => 
     await expect(decisions(true)).rejects.toMatchObject({ code: "55000" });
     await configure({ enabled: true, dryRun: false, decisions: false });
     await expect(decisions(true)).rejects.toMatchObject({ code: "55000" });
-    // Phase B refuses (dry run included) while any FK-side index is missing.
-    await expect(seats(false)).rejects.toMatchObject({ code: "55000", message: expect.stringContaining("phase B indexes") });
+    // 058000's four receipt-side indexes are adopted, while the custody packet is still absent.
+    expect(await seats(false)).toMatchObject({ mode: "dry-run", scannedRows: 0 });
     await expect(custody(false)).rejects.toMatchObject({ code: "55000", message: expect.stringContaining("phase B indexes") });
-    // Frozen has no delete at all: execute is never permitted, census is read-only.
-    await expect(page("frozen_census", { after: null, limit: 10 })).resolves.toMatchObject({ mode: "census", scannedRows: 0 });
+    await expect(seats(true)).rejects.toMatchObject({ code: "55000", message: expect.stringContaining("disabled") });
     // Owner-only: the ingest runtime role can execute none of it.
     const c = await connect();
     try {
@@ -235,13 +227,25 @@ describe.skipIf(!url)("ingest bookkeeping cleanup (draft) on owned PG17", () => 
     await configure();
   }, 60000);
 
+  test("rollback before execution restores the previous Phase A and can be reapplied", async () => {
+    await pool.query(text(DOWN));
+    expect(await one("SELECT to_regprocedure('sessions.ingest_bookkeeping_cleanup_seats(jsonb)') AS phase_b")).toEqual({ phase_b: null });
+    expect(await one("SELECT prosecdef FROM pg_proc WHERE oid='sessions.ingest_bookkeeping_cleanup_decisions(jsonb)'::regprocedure")).toEqual({ prosecdef: false });
+    const c = await connect();
+    try { await runMigrations(c, { profile }); } finally { await release(c); }
+    expect(await seats(false)).toMatchObject({ mode: "dry-run", scannedRows: 0 });
+  }, 60000);
+
   test("Phase A: only terminal claims lose their decisions; each condition is causal", async () => {
-    // Five claims from the real producer, then exactly one condition varied per claim.
+    // Vary one lifecycle blocker at a time on real producer claims.
     const ok = await seed([{ id: "a-ok-1" }, { id: "a-ok-2" }]);
     const live = await seed([{ id: "a-live" }]);           // backlog: stage live, outbox buffered
     const retired = await seed([{ id: "a-retired" }]);     // retired, barrier not finished
     const young = await seed([{ id: "a-young" }]);         // redacted but committed inside min_age
     const sitter = await seed([{ id: "a-sitter" }]);       // a Babysitter evidence row names the claim
+    const pinned = await seed([{ id: "a-pinned" }]);       // redacted but still referenced by the buffered outbox
+    await pool.query("UPDATE sessions.ingest_stage_intents SET cleanup_state='redacted' WHERE claim_token=$1", [pinned.claim]);
+    await pool.query("UPDATE sessions.ingest_batches SET committed_at=clock_timestamp()-interval '8 days' WHERE batch_id=$1", [pinned.batchId]);
     for (const s of [ok, live, retired, young, sitter]) { expect(s.outcome).toBe("accepted_buffered"); expect(await decisionRows(s.claim!)).toBeGreaterThan(0); }
     await terminal(ok); await terminal(retired, { cleanup: "retired" }); await terminal(young, { age: "1 hour" }); await terminal(sitter);
     await pool.query(`INSERT INTO sessions.babysitter_evidence_index(org_id,workspace_id,origin_id,record_id,revision,revision_id,digest,operation,kind,claim_token,
@@ -252,7 +256,7 @@ describe.skipIf(!url)("ingest bookkeeping cleanup (draft) on owned PG17", () => 
 
     const dry = await decisions(false);
     expect(dry).toMatchObject({ mode: "dry-run", terminalClaims: 1, eligibleRows: 2, deleted: 0, done: true,
-      blocked: { liveStage: 2, uncommittedOrYoung: 2, babysitter: 1 } });
+      blocked: { liveStage: 3, uncommittedOrYoung: 2, babysitter: 1 } });
     expect(Object.fromEntries(await Promise.all(Object.keys(before).map(async (k) => [k, await decisionRows(k)])))).toEqual(before);
 
     await configure({ enabled: true, dryRun: false, decisions: true });
@@ -266,9 +270,10 @@ describe.skipIf(!url)("ingest bookkeeping cleanup (draft) on owned PG17", () => 
     await pool.query("UPDATE sessions.ingest_stage_intents SET cleanup_state='redacted' WHERE claim_token=$1", [retired.claim]);
     await pool.query("UPDATE sessions.ingest_batches SET committed_at=clock_timestamp()-interval '8 days' WHERE batch_id=$1", [young.batchId]);
     await pool.query("DELETE FROM sessions.babysitter_evidence_index WHERE claim_token=$1", [sitter.claim]);
-    expect(await decisions(true)).toMatchObject({ terminalClaims: 3, blocked: { liveStage: 1, uncommittedOrYoung: 1, babysitter: 0 } });
+    expect(await decisions(true)).toMatchObject({ terminalClaims: 3, blocked: { liveStage: 2, uncommittedOrYoung: 1, babysitter: 0 } });
     for (const s of [retired, young, sitter]) expect(await decisionRows(s.claim!)).toBe(0);
     expect(await decisionRows(live.claim!)).toBe(before[live.claim!]);
+    expect(await decisionRows(pinned.claim!)).toBe(1);
 
     // ACK/replay safety: the original batch replays exactly as before, and every slot is intact.
     expect(await ok.again()).toBe(replayBefore);
@@ -295,23 +300,13 @@ describe.skipIf(!url)("ingest bookkeeping cleanup (draft) on owned PG17", () => 
   }, 60000);
 
   test("Phase B seats: unreferenced, non-current, aged seats only; the current seat and FK stay authoritative", async () => {
-    // All other exact Phase B indexes plus ONE same-name wrong one: the gate refuses, and the RI/predicate
-    // probe that index should serve seq-scans (the hazard the definition check closes).
-    const wrong = "CREATE INDEX ingest_lazy_ack_decisions_seat_key_idx ON sessions.ingest_lazy_ack_decisions(ord)";
-    await pool.query(wrong);
-    for (const s of indexStatements.slice(2)) await pool.query(s);
+    // A same-name wrong 058000 index must fail before any count or FK scan.
+    const def = (await one("SELECT pg_get_indexdef('sessions.ingest_lazy_ack_decisions_seat_key_sha256_idx'::regclass) AS def")).def as string;
+    await pool.query("DROP INDEX sessions.ingest_lazy_ack_decisions_seat_key_sha256_idx");
+    await pool.query("CREATE INDEX ingest_lazy_ack_decisions_seat_key_sha256_idx ON sessions.ingest_lazy_ack_decisions(ord)");
     await expect(seats(false)).rejects.toMatchObject({ code: "55000", message: expect.stringContaining("phase B indexes") });
-    await expect(custody(false)).rejects.toMatchObject({ code: "55000", message: expect.stringContaining("phase B indexes") });
-    expect(await plan("SELECT 1 FROM sessions.ingest_lazy_ack_decisions WHERE seat_key_sha256=repeat('a',64)")).toContain("Seq Scan");
-    await pool.query("DROP INDEX sessions.ingest_lazy_ack_decisions_seat_key_idx");
-    await pool.query(indexStatements[1]!);
-    expect(await plan("SELECT 1 FROM sessions.ingest_lazy_ack_decisions WHERE seat_key_sha256=repeat('a',64)")).not.toContain("Seq Scan");
-    // A wrong PREDICATE on the same name is drift too.
-    await pool.query("DROP INDEX sessions.ingest_lazy_native_slots_current_seat_idx");
-    await pool.query("CREATE INDEX ingest_lazy_native_slots_current_seat_idx ON sessions.ingest_lazy_native_slots(current_seat_key) WHERE current_owner IS NOT NULL");
-    await expect(seats(false)).rejects.toMatchObject({ code: "55000" });
-    await pool.query("DROP INDEX sessions.ingest_lazy_native_slots_current_seat_idx");
-    await pool.query(indexStatements[2]!);
+    await pool.query("DROP INDEX sessions.ingest_lazy_ack_decisions_seat_key_sha256_idx");
+    await pool.query(def.replace("CREATE INDEX", "CREATE INDEX CONCURRENTLY"));
     const t = { ...TENANT, userId: "bk-seat-user" };
     const first = await seed([{ id: "s-rec", revision: 1 }], t);
     const firstSeat = (await one("SELECT seat_key_sha256 k FROM sessions.ingest_lazy_ack_decisions WHERE claim_token=$1", [first.claim])).k as string;
@@ -361,15 +356,28 @@ describe.skipIf(!url)("ingest bookkeeping cleanup (draft) on owned PG17", () => 
     await configure();
   }, 120000);
 
-  test("Phase B custody: detached live-witness rows only; current and imported custody are kept", async () => {
-    const t = { ...TENANT, userId: "bk-custody-user" };
+  test("Phase B custody keeps current custody, imports and the last erase witness", async () => {
+    for (const statement of custodyIndexes) await pool.query(statement);
+    const t = { ...TENANT, orgId: "bk-custody-org", userId: "bk-custody-user" };
     // r-up has a Neon current rev1 and is uploaded at rev2 (accepted: custody detaches at ACK);
     // r-stale has a Neon current rev3 and is uploaded at rev1 (stale: custody stays current).
-    const s = await seed([{ id: "c-up", revision: 2, current: { revision: 1 } }, { id: "c-stale", revision: 1, current: { revision: 3 } }], t);
+    const s = await seed([
+      { id: "c-up", revision: 2, current: { revision: 1 } },
+      { id: "c-up2", revision: 2, current: { revision: 1 } },
+      { id: "c-stale", revision: 1, current: { revision: 3 } },
+    ], t);
     expect(s.outcome).toBe("accepted_buffered");
     const up = await slot(t, "c-up"), stale = await slot(t, "c-stale");
     expect(up.current_legacy_key).toBeNull(); expect(stale.current_legacy_key).not.toBeNull();
     const detached = (await one("SELECT key_sha256 k FROM sessions.ingest_custody_records WHERE user_id=$1 AND record_id='c-up'", [t.userId])).k as string;
+    const userRows = async () => (await pool.query<{ k: string }>(
+      "SELECT key_sha256 k FROM sessions.ingest_custody_records WHERE org_id=$1 AND user_id=$2 ORDER BY key_sha256",
+      [t.orgId, t.userId])).rows.map((row) => row.k);
+    const keys = await userRows();
+    const eraseWitness = keys[0]!;
+    const erase = () => pool.query("SELECT sessions.operator_user_erase_begin('custody-proof',$1,$2,$3)",
+      [t.orgId, t.workspaceId, t.userId]);
+    await expect(erase()).rejects.toMatchObject({ code: "RH040" });
     const custodyRow = (k: string) => count("SELECT count(*) n FROM sessions.ingest_custody_records WHERE key_sha256=$1", [k]);
     // An imported-kind row (eager ceremony shape), unreferenced: excluded by kind, never deleted.
     const imp = (await one(`INSERT INTO sessions.ingest_custody_imports(org_id,generation,control_epoch,source_identity_sha256,source_proof_sha256,
@@ -377,7 +385,7 @@ describe.skipIf(!url)("ingest bookkeeping cleanup (draft) on owned PG17", () => 
     await pool.query(`INSERT INTO sessions.ingest_custody_records(key_sha256,import_token,page,source_key_sha256,org_id,workspace_id,user_id,origin_id,record_id,revision,
       digest,source,session_id,metadata,reset_epoch,fence_epoch,baseline_fingerprint) VALUES(repeat('9',64),$1,0,repeat('8',64),'bk-import-org','ws','u','o','r',1,
       repeat('7',64),'claude','s','{}',0,0,repeat('6',64))`, [imp]);
-    // Give it an old, unrelated slot so ONLY its kind keeps it (age and references would otherwise allow it).
+    // Give it an old slot so age cannot account for retaining it.
     await pool.query(`INSERT INTO sessions.ingest_lazy_native_slots(key_sha256,key_material,org_id,workspace_id,origin_id,record_id,source_identity_sha256,
       control_epoch,initialized_witness_sha256,initialized_at) SELECT encode(sha256(convert_to(m::text,'UTF8')),'hex'),m,'bk-import-org','ws','o','r',repeat('c',64),
       repeat('3',64),repeat('5',64),clock_timestamp()-interval '30 days' FROM (SELECT jsonb_build_array('global-native-custody-v1','bk-import-org','ws','o','r') m) q`);
@@ -391,14 +399,18 @@ describe.skipIf(!url)("ingest bookkeeping cleanup (draft) on owned PG17", () => 
     expect(run.blocked.currentSlot).toBeGreaterThanOrEqual(1); expect(run.blocked.imported).toBe(1);
     // Nothing is locked here, so every eligible row is deleted: an imported row may never count as eligible.
     expect(run.deleted).toBe(run.eligibleRows);
-    expect(await custodyRow(detached)).toBe(0);
+    expect(run.blocked.eraseWitness).toBeGreaterThanOrEqual(1);
+    expect(await userRows()).toEqual(keys.filter((k) => k === eraseWitness || k === stale.current_legacy_key));
     expect(await custodyRow(stale.current_legacy_key)).toBe(1);
     expect(await custodyRow("9".repeat(64))).toBe(1);
-    // A later accepted revision detaches the stale record's custody; the next page removes it.
+    // A later ACK detaches the final current custody. A complete sweep keeps one RH040 witness.
     await seed([{ id: "c-stale", revision: 5 }], t);
     expect((await slot(t, "c-stale")).current_legacy_key).toBeNull();
     await custody(true);
-    expect(await custodyRow(stale.current_legacy_key)).toBe(0);
+    expect(await userRows()).toEqual([eraseWitness]);
+    await expect(erase()).rejects.toMatchObject({ code: "RH040" });
+    await custody(true);
+    expect(await userRows()).toEqual([eraseWitness]);
     // Native slots are never touched by any phase.
     expect(await count("SELECT count(*) n FROM sessions.ingest_lazy_native_slots WHERE key_sha256 IN($1,$2)", [up.key_sha256, stale.key_sha256])).toBe(2);
     await configure();
@@ -459,7 +471,9 @@ describe.skipIf(!url)("ingest bookkeeping cleanup (draft) on owned PG17", () => 
       await lock.query("SELECT 1 FROM sessions.ingest_lazy_ack_decisions WHERE claim_token=$1 AND ord=0 FOR UPDATE", [d.claim]);
       heldD = await run("decisions");
       expect(heldD).toMatchObject({ done: false, incomplete: "locked" });
-      expect(await decisionRows(d.claim!)).toBe(1);
+      expect(heldD.skippedReasons.rowLock).toBeGreaterThanOrEqual(2);
+      expect(await decisionRows(d.claim!)).toBe(2);
+      expect(await count("SELECT count(*) n FROM sessions.ingest_bookkeeping_retired_claims WHERE claim_token=$1", [d.claim])).toBe(0);
     } finally { await release(lock); }
     expect(await run("decisions", heldD!.resumeFrom)).toMatchObject({ done: true, skipped: 0 });
     expect(await decisionRows(d.claim!)).toBe(0);
@@ -536,6 +550,11 @@ describe.skipIf(!url)("ingest bookkeeping cleanup (draft) on owned PG17", () => 
     // claim lock, then sees the committed retirement and fails. Nothing invisible is ever registered.
     const w = await seed([{ id: "p1-race-w" }]); await terminal(w);
     const wReg = await registration(w);
+    const rr = await connect();
+    try {
+      await rr.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+      await expect(register(rr, wReg)).rejects.toMatchObject({ code: "40001" });
+    } finally { await release(rr); }
     const cl = await connect(), rg = await connect();
     try {
       await cl.query("BEGIN;SET LOCAL statement_timeout=3000");
@@ -552,27 +571,43 @@ describe.skipIf(!url)("ingest bookkeeping cleanup (draft) on owned PG17", () => 
     await configure();
   }, 120000);
 
-  test("Phase C frozen census is read-only: counts slot-initialized and owned-covered rows, deletes nothing", async () => {
-    const t = { ...TENANT, userId: "bk-frozen-user" };
-    await seed([{ id: "f-slot" }], t);
-    await pool.query(`INSERT INTO sessions.ingest_frozen_source_records(org_id,workspace_id,origin_id,record_id,user_id,source,session_id,revision,digest,operation)
-      VALUES($1,$2,'origin-1','f-slot',$3,'claude','f-owned',1,repeat('1',64),'upsert'),($1,$2,'origin-1','f-noslot-owned',$3,'claude','f-owned',1,repeat('2',64),'upsert'),
-      ($1,$2,'origin-1','f-slot-unowned',$3,'claude','f-unowned',1,repeat('3',64),'upsert'),($1,$2,'origin-1','f-null-session',$3,'claude',NULL,1,repeat('4',64),'upsert')`,
-      [t.orgId, t.workspaceId, t.userId]);
-    await pool.query("INSERT INTO sessions.ingest_frozen_source_owned_sessions VALUES($1,$2,$3,'origin-1','claude','f-owned')", [t.orgId, t.workspaceId, t.userId]);
-    const before = await count("SELECT count(*) n FROM sessions.ingest_frozen_source_records");
-    const r = await page("frozen_census", { after: null, limit: 5000 });
-    expect(r).toMatchObject({ mode: "census", scannedRows: 4, slotInitialized: 1, ownedCovered: 3, bothConditions: 1, done: true });
-    expect(await count("SELECT count(*) n FROM sessions.ingest_frozen_source_records")).toBe(before);
-    await expect(page("frozen_census", { after: null, limit: 5000, execute: true })).rejects.toMatchObject({ code: "22023" });
+  test("an active user erase and the privacy authority barrier defer execute pages", async () => {
+    await allOn();
+    const c = await connect();
+    try {
+      await c.query("BEGIN");
+      await c.query("SELECT pg_advisory_xact_lock(1919249529,96)");
+      expect(await seats(true)).toMatchObject({ busy: true, reason: "privacy_lock" });
+      await c.query("ROLLBACK");
+      await c.query("BEGIN");
+      await c.query("SELECT pg_advisory_xact_lock(961996,50000)");
+      expect(await custody(true)).toMatchObject({ busy: true, reason: "erase_lock" });
+      await c.query("ROLLBACK");
+
+      const request = "cleanup-erase-proof";
+      await pool.query("SELECT sessions.operator_user_erase_begin($1,'cleanup-erase-org','','cleanup-erase-user')", [request]);
+      for (const run of [decisions, seats, custody]) {
+        expect(await run(true)).toMatchObject({ busy: true, reason: "user_erase_active" });
+        expect(await run(false)).toMatchObject({ mode: "dry-run", deleted: 0 });
+      }
+      await pool.query("SELECT sessions.operator_user_erase_step($1,10)", [request]);
+      await pool.query("SELECT sessions.operator_user_erase_complete($1)", [request]);
+      expect(await seats(true)).toMatchObject({ busy: false });
+    } finally {
+      await release(c);
+      await configure();
+    }
   }, 60000);
+
+  test("the guarded down refuses after a page committed deletions", async () => {
+    await expect(pool.query(text(DOWN))).rejects.toMatchObject({ code: "55000", message: expect.stringContaining("a page deleted rows") });
+  });
 
   test("every keyset window and reference probe is index-servable (no seq scan, no sort) once its indexes exist", async () => {
     const plans: Record<string, string> = {
       decisionsWindow: "SELECT claim_token FROM sessions.ingest_lazy_ack_decisions WHERE claim_token>'00000000-0000-0000-0000-000000000000' ORDER BY claim_token,ord LIMIT 5000",
       seatsWindow: "SELECT key_sha256 FROM sessions.ingest_receipt_seats WHERE seat>0 ORDER BY seat LIMIT 1000",
       custodyWindow: "SELECT key_sha256 FROM sessions.ingest_custody_records WHERE key_sha256>'' ORDER BY key_sha256 LIMIT 1000",
-      frozenWindow: "SELECT * FROM sessions.ingest_frozen_source_records WHERE (org_id,workspace_id,origin_id,record_id)>('a','b','c','d') ORDER BY org_id,workspace_id,origin_id,record_id LIMIT 10",
       stageProbe: "SELECT 1 FROM sessions.ingest_stage_intents WHERE claim_token='00000000-0000-0000-0000-000000000001' AND cleanup_state<>'redacted'",
       babysitterProbe: "SELECT 1 FROM sessions.babysitter_evidence_index WHERE claim_token='00000000-0000-0000-0000-000000000001'",
       seatByDecision: "SELECT 1 FROM sessions.ingest_lazy_ack_decisions WHERE seat_key_sha256=repeat('a',64)",
@@ -580,6 +615,7 @@ describe.skipIf(!url)("ingest bookkeeping cleanup (draft) on owned PG17", () => 
       custodyBySlot: "SELECT 1 FROM sessions.ingest_lazy_native_slots WHERE current_legacy_key=repeat('a',64)",
       seatByHead: "SELECT 1 FROM sessions.ingest_receipt_record_heads WHERE winner_key_sha256=repeat('a',64)",
       seatByOrd: "SELECT 1 FROM sessions.ingest_receipt_ord_seats WHERE key_sha256=repeat('a',64)",
+      eraseWitness: "SELECT 1 FROM sessions.ingest_custody_records WHERE (org_id,workspace_id,user_id)=('o','w','u') AND key_sha256<repeat('a',64)",
     };
     const c = await connect();
     try {

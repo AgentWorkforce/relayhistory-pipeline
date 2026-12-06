@@ -719,6 +719,10 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     evidence: "transcript relevance migration marker on the vector function",
     sql: "SELECT coalesce(obj_description(to_regprocedure('search_index.transcript_search_vector_v1(text,text,text,text[],text[])'), 'pg_proc') = 'Transcript relevance migration 20261204201052', false) AS applied",
   },
+  "upstream:20261206200000_ingest_bookkeeping_cleanup_pages.sql": {
+    evidence: "owner-only Phase B page functions and the Phase A retirement barrier",
+    sql: "SELECT count(*)=3 AS applied FROM pg_proc WHERE oid IN(to_regprocedure('sessions.ingest_bookkeeping_cleanup_decisions(jsonb)'),to_regprocedure('sessions.ingest_bookkeeping_cleanup_seats(jsonb)'),to_regprocedure('sessions.ingest_bookkeeping_cleanup_custody(jsonb)')) AND prosecdef AND 'lock_timeout=100ms'=ANY(proconfig)",
+  },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",
     sql: "SELECT to_regprocedure('sessions.coordination_advisor_write_facts_v1(text,text,timestamptz,timestamptz,text,integer)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisories_recent_v1(text,text,timestamptz)') IS NOT NULL AS applied",
