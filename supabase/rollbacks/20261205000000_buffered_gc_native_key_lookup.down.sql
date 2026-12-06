@@ -1,16 +1,23 @@
--- Reverse 20261205000000. Run in one transaction. The later schema
--- generation must be rolled back first.
+-- Reverse 20261205000000 after all later schema generations are rolled back.
+BEGIN ISOLATION LEVEL READ COMMITTED;
+SET LOCAL lock_timeout = '5s';
+SELECT pg_advisory_xact_lock(961996,1);
 DO $rollback_guard$
-DECLARE later boolean;
 BEGIN
- IF to_regclass('sessions.__96bulls_migrations') IS NOT NULL THEN
-  EXECUTE 'SELECT EXISTS(SELECT 1 FROM sessions.__96bulls_migrations WHERE name LIKE ''upstream:%'' AND name COLLATE "C">''upstream:20261205000000_buffered_gc_native_key_lookup.sql'')' INTO later;
-  IF later THEN
-   RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='native slot lookup: roll back later migrations first';
+  IF to_regclass('sessions.__96bulls_migrations') IS NULL THEN
+    RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='native slot lookup: migration ledger required';
   END IF;
- END IF;
+  LOCK TABLE sessions.__96bulls_migrations IN SHARE ROW EXCLUSIVE MODE;
+  IF EXISTS (SELECT 1 FROM sessions.__96bulls_migrations
+             WHERE name LIKE 'upstream:%' AND name COLLATE "C" > 'upstream:20261205000000_buffered_gc_native_key_lookup.sql') THEN
+    RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='native slot lookup: a later migration is applied';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM sessions.__96bulls_migrations
+                 WHERE name = 'upstream:20261205000000_buffered_gc_native_key_lookup.sql'
+                   AND sha256 = '2d27a48287daa8c1ac39a4a005ef58de4c1fd9a61035d57b876bfdd2d2e3426c') THEN
+    RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='native slot lookup: own applied checksum required';
+  END IF;
 END $rollback_guard$;
-
 
 DO $native_point_lookup$
 DECLARE
@@ -61,9 +68,7 @@ BEGIN
  END LOOP;
 END $native_point_lookup$;
 
-DO $ledger$
-BEGIN
- IF to_regclass('sessions.__96bulls_migrations') IS NOT NULL THEN
-  DELETE FROM sessions.__96bulls_migrations WHERE name='upstream:20261205000000_buffered_gc_native_key_lookup.sql';
- END IF;
-END $ledger$;
+DELETE FROM sessions.__96bulls_migrations
+WHERE name = 'upstream:20261205000000_buffered_gc_native_key_lookup.sql'
+  AND sha256 = '2d27a48287daa8c1ac39a4a005ef58de4c1fd9a61035d57b876bfdd2d2e3426c';
+COMMIT;

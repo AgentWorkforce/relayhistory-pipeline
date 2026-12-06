@@ -146,6 +146,11 @@ rollout. Arm the function alone for an approved canary while its rule stays
 disabled. Inspect the existing Healthy and Errors metrics along with the
 finished and deferred counts before approving recurrence.
 
+For an approved rollback, disarm the runtime and run the down script as a
+standalone transaction. It acquires the migrator lock and requires the exact
+applied checksum with this migration at the tip of the schema ledger. Rebind
+the runtime to the resulting generation before arming it again.
+
 Ordered dual-control epoch/version/digest contract: [ordered-ingest-controls.md](ordered-ingest-controls.md).
 
 ### Buffered GC scope correction (2026-11-04)
