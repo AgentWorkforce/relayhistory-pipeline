@@ -221,6 +221,7 @@ BEGIN
         ('sessions.session_directory_search_text(text,text,text,text,text,text,text,text)', 'EXECUTE'),
         -- 20261105045030: the project-text index helper.
         ('sessions.session_directory_project_text(text,text,text)', 'EXECUTE'),
+        ('sessions.coordination_advisor_dirty_mark_v1(text,text)', 'EXECUTE'),
         -- 20261105062110: the staged reconcile writers (SECURITY DEFINER, each checks the caller).
         ('sessions.search_reconcile_claim_v1(text,text,text,text,text,bigint,text,integer)', 'EXECUTE'),
         ('sessions.search_reconcile_stage_batch_v1(bigint,uuid,text,smallint,jsonb,text)', 'EXECUTE'),
@@ -304,6 +305,7 @@ BEGIN
         OR (p.pronamespace = to_regnamespace('sessions')
             AND p.oid::regprocedure::text IN (
               'sessions.ingest_operator_runtime_upsert(jsonb,text,text)',
+              'sessions.coordination_advisor_dirty_mark_v1(text,text)',
               'sessions.search_reconcile_claim_v1(text,text,text,text,text,bigint,text,integer)',
               'sessions.search_reconcile_stage_batch_v1(bigint,uuid,text,smallint,jsonb,text)',
               'sessions.search_reconcile_advance_v1(bigint,uuid,text,text,text[],bigint,bigint,boolean)',

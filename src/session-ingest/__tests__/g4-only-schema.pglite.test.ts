@@ -261,6 +261,8 @@ describe("G4-only schema: the post-G4 objects are absent", () => {
       // Transcript relevance only changes derived search storage.
       "20261204201052_transcript_search_relevance.sql",
       "20261205000000_buffered_gc_native_key_lookup.sql",
+      // Workspace wake queue for the optional coordination advisor.
+      "20261206194818_coordination_advisor_dirty_workspaces.sql",
     ]);
     expect(() => migrationFiles(REPO_ROOT, "20261105043800_typo.sql")).toThrow(/names no migration/);
     expect(OBJECTS.newFunctions.length).toBeGreaterThan(30);

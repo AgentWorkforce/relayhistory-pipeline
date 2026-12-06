@@ -74,6 +74,7 @@ import {
   type IngestLoginIdentityRefusal,
 } from "../session-ingest/ingest-login.ts";
 import { refuseEnvOptions, reconcileRecent, supabasePool, transaction } from "./lambda.ts";
+import { advisorTriggersEnabled, postgresAdvisorDirtyMarker } from "../shared/advisor-dirty-marker.ts";
 import {
   CONSUMER_BACKEND_ID_VAR,
   consumerServiceConfig,
@@ -1265,6 +1266,7 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
     ...(searchStream ? { stream: searchStream } : {}),
     ...(searchStaged ? { staged: searchStaged } : {}),
     ...outputFactsDeps(config),
+    ...(config.outputFacts && advisorTriggersEnabled(env) ? { markAdvisorDirty: postgresAdvisorDirtyMarker(config.secret.hoopdb_url, tls) } : {}),
     ...(config.originLabels ? { originLabels: true as const } : {}),
     ...(config.searchPreRead ? { preRead: true as const } : {}),
   };

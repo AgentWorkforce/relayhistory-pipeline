@@ -192,15 +192,18 @@ describe("postgresDecisionRecordsSink", () => {
       calls.push([text, params]);
       return { rows: [{ inserted: 1, merged: 0, evidence_added: 1 }] as R[] };
     } };
-    const sink = postgresDecisionRecordsSink(db);
+    const marks: Array<[string, string]> = [];
+    const sink = postgresDecisionRecordsSink(db, ({ orgId, workspaceId }) => { marks.push([orgId, workspaceId]); });
     expect(await sink({ orgId: "org-a", workspaceId: "ws-a" }, [])).toBeNull();
     expect(calls).toEqual([]);
+    expect(marks).toEqual([]);
     const records: DecisionRecordInput[] = [{ topic: "general", title: "T.", statement: "T.", status: "decided",
       evidence: [{ source: "claude", session_id: "s", turn_start: 0, turn_end: 0, claim: "T.", ref: null }] }];
     expect(await sink({ orgId: "org-a", workspaceId: "ws-a" }, records)).toEqual({ inserted: 1, merged: 0, evidence_added: 1 });
     expect(calls.length).toBe(1);
     expect(calls[0]![0]).toContain("sessions.relayfacts_insert_v1($1, $2, $3::jsonb)");
     expect(calls[0]![1]).toEqual(["org-a", "ws-a", JSON.stringify(records)]);
+    expect(marks).toEqual([["org-a", "ws-a"]]);
   });
 });
 

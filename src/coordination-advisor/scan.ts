@@ -23,6 +23,7 @@ import {
 } from "./conflicts.ts";
 import { conflictExcerpts } from "./excerpts.ts";
 import { advisoryMessage } from "./template.ts";
+import { dirtyWorkspaceScanner } from "./dirty-workspaces.ts";
 
 /** Directory rows read per scan; more is logged and the newest are kept. */
 export const CANDIDATE_LIMIT = 2_000;
@@ -57,6 +58,15 @@ export const CANDIDATES_SQL = `SELECT d.org_id, d.workspace_id, d.harness, d.ses
  ORDER BY d.last_activity_at DESC, d.org_id, d.workspace_id, d.harness, d.session_id
  LIMIT $2`;
 
+/** One tenant, served by the existing live directory workspace/recency index. */
+export const WORKSPACE_CANDIDATES_SQL = `SELECT d.org_id, d.workspace_id, d.harness, d.session_id, d.project_id, d.git_repo,
+       d.short_summary, d.last_activity_at, ${PARENTS_SQL} AS parent_session_ids
+  FROM sessions.session_directory AS d
+ WHERE d.org_id = $1 AND d.workspace_id = $2 AND d.deleted_at IS NULL
+   AND d.project_id IS NOT NULL AND d.last_activity_at >= $3
+ ORDER BY d.last_activity_at DESC, d.harness, d.session_id
+ LIMIT $4`;
+
 /** The directory rows normalizeCoordinationFacts reads (git_repo, branch, title, parents, times). */
 export const DIRECTORY_KEYS_SQL = `SELECT d.org_id, d.workspace_id, d.harness, d.session_id, d.created_at, d.last_activity_at,
        d.title, d.project_id, d.git_repo, d.git_branch, d.short_summary, ${PARENTS_SQL} AS parent_session_ids
@@ -73,6 +83,15 @@ export const RECENT_SQL = `SELECT row_kind, harness, session_id, peer_harness, p
   FROM sessions.coordination_advisories_recent_v1($1, $2, $3)`;
 
 const iso = (v: Date | string) => v instanceof Date ? v.toISOString() : new Date(v).toISOString();
+
+function candidateLane(r: Record<string, unknown>): CandidateLane {
+  return {
+    orgId: r.org_id as string, workspaceId: r.workspace_id as string, harness: r.harness as string,
+    sessionId: r.session_id as string, projectId: (r.project_id as string | null) ?? null,
+    repo: (r.git_repo as string | null) ?? null, parentSessionIds: ((r.parent_session_ids as string[] | null) ?? []).filter(Boolean),
+    shortSummary: (r.short_summary as string | null) ?? null, lastActivityAt: iso(r.last_activity_at as Date | string),
+  };
+}
 
 /** The worker's Directory: only `list` by session keys, the one call readFacts makes. */
 export function workerDirectory(db: SqlQuery): Directory {
@@ -132,12 +151,7 @@ export function sqlAdvisorStore(db: SqlQuery, opts: { incarnation?: boolean } = 
     controls: (orgId, workspaceId) => controls.read(orgId, workspaceId),
     async candidates(since, limit, workspaces) {
       const { rows } = await db.query<Record<string, unknown>>(CANDIDATES_SQL, [since, limit, workspaces, CANDIDATES_PER_WORKSPACE]);
-      return rows.map((r) => ({
-        orgId: r.org_id as string, workspaceId: r.workspace_id as string, harness: r.harness as string,
-        sessionId: r.session_id as string, projectId: (r.project_id as string | null) ?? null,
-        repo: (r.git_repo as string | null) ?? null, parentSessionIds: ((r.parent_session_ids as string[] | null) ?? []).filter(Boolean),
-        shortSummary: (r.short_summary as string | null) ?? null, lastActivityAt: iso(r.last_activity_at as Date | string),
-      }));
+      return rows.map(candidateLane);
     },
     directory: () => workerDirectory(db),
     async upsert(orgId, workspaceId, row) {
@@ -203,6 +217,8 @@ const emptyStats = (): ScanStats => ({
   candidates: 0, workspaces: 0, findings: 0, written: 0, existing: 0,
   cooldown: 0, capped: 0, dmSent: 0, dmFailed: 0, truncated: 0, failed: 0, rejected: 0,
 });
+const scanStats = (deps: ScanDeps): ScanStats =>
+  deps.conflicts === true ? { ...emptyStats(), conflicts: 0, conflictsSkipped: 0 } : emptyStats();
 
 /** The artifact clipped to the column's 512 characters, by code point (never splitting a surrogate pair). */
 export function boundedArtifact(artifact: string): string {
@@ -357,7 +373,7 @@ async function workspaceConflicts(deps: ScanDeps, orgId: string, workspaceId: st
 /** One full scan at `now`. A failing workspace is logged and does not stop the others. */
 export async function scanOnce(deps: ScanDeps, now: Date): Promise<ScanStats> {
   // With conflicts off the stats keep exactly their old keys (the scan log line is unchanged).
-  const stats: ScanStats = deps.conflicts === true ? { ...emptyStats(), conflicts: 0, conflictsSkipped: 0 } : emptyStats();
+  const stats = scanStats(deps);
   const nowMs = now.getTime();
   deps.limits.prune(nowMs);
   // No workspace enabled: nothing is read.
@@ -373,62 +389,92 @@ export async function scanOnce(deps: ScanDeps, now: Date): Promise<ScanStats> {
     byWorkspace.set(k, [...(byWorkspace.get(k) ?? []), row]);
   }
   stats.candidates = Math.min(rows.length, CANDIDATE_LIMIT);
-  for (const lanes of byWorkspace.values()) {
-    const { orgId, workspaceId } = lanes[0]!;
-    // A pair needs two sessions in one project.
-    const perProject = new Map<string, number>();
-    for (const l of lanes) perProject.set(l.projectId!, (perProject.get(l.projectId!) ?? 0) + 1);
-    if (![...perProject.values()].some((n) => n >= 2)) continue;
-    try {
-      const controls = await deps.store.controls(orgId, workspaceId);
-      if (controls.get("advisor") !== true) continue;
-      stats.workspaces++;
-      const candidates = new Map(lanes.map((l) => [refKey(l), l]));
-      const facts = await deps.backend.readFacts(deps.store.directory(),
-        { orgId, workspaceId, since, until: now }, { timeoutMs: FACTS_TIMEOUT_MS });
-      const truncated = truncatedStreams(facts.notes);
-      if (facts.sessionsTruncated) {
-        stats.truncated++;
-        // The notes are fixed text with numeric caps: no ids or content.
-        log.warn(`coordination advisor facts truncated: ${facts.notes.filter((n) => n.includes("stream cap")).join("; ")}`,
-          { org_id: orgId, workspace_id: workspaceId });
-      }
-      const live = facts.lanes.filter((l) => candidates.has(refKey({ harness: l.source, sessionId: l.sessionId })));
-      const output = detectCoordination({ workspaceId, window: { since: since.toISOString(), until: now.toISOString() }, lanes: live },
-        { params: ADVISOR_DETECTOR_PARAMS, limit: DETECTOR_LIMIT });
-      const high = highAdvisories(output, candidates, truncated);
-      const low = lowAdvisories(workspaceId, live, candidates, new Set(high.map((a) => pairKey(a.lanes[0], a.lanes[1]))),
-        since.toISOString(), truncated);
-      stats.findings += high.length + low.length;
-      let advisories: Array<Advisory | ConflictAdvisory> = [...high, ...low];
-      if (deps.conflicts === true && controls.get("conflicts") === true) {
-        const conflicts = await workspaceConflicts(deps, orgId, workspaceId, since, now, lanes, live,
-          Boolean(facts.sessionsTruncated) || truncated.writes || truncated.outputs, stats);
-        if (conflicts) advisories = mergeConflicts(high, low, conflicts);
-      }
-      if (advisories.length) await seedLimits(deps, orgId, workspaceId, nowMs);
-      await deliver({ ...deps, sender: controls.get("dm") === true ? deps.sender : undefined }, orgId, workspaceId, advisories, nowMs, stats);
-    } catch (err) {
-      stats.failed++;
-      log.warn("coordination advisor workspace scan failed", { org_id: orgId, workspace_id: workspaceId, ...errorFields(err) });
-    }
-  }
+  for (const lanes of byWorkspace.values()) await scanWorkspace(deps, now, since, lanes, stats);
   return stats;
 }
 
+async function scanWorkspace(deps: ScanDeps, now: Date, since: Date, lanes: CandidateLane[], stats: ScanStats): Promise<boolean> {
+  if (lanes.length < 2) return true;
+  const { orgId, workspaceId } = lanes[0]!;
+  const nowMs = now.getTime();
+  // A pair needs two sessions in one project.
+  const perProject = new Map<string, number>();
+  for (const l of lanes) perProject.set(l.projectId!, (perProject.get(l.projectId!) ?? 0) + 1);
+  if (![...perProject.values()].some((n) => n >= 2)) return true;
+  try {
+    const controls = await deps.store.controls(orgId, workspaceId);
+    if (controls.get("advisor") !== true) return true;
+    stats.workspaces++;
+    const candidates = new Map(lanes.map((l) => [refKey(l), l]));
+    const facts = await deps.backend.readFacts(deps.store.directory(),
+      { orgId, workspaceId, since, until: now }, { timeoutMs: FACTS_TIMEOUT_MS });
+    const truncated = truncatedStreams(facts.notes);
+    if (facts.sessionsTruncated) {
+      stats.truncated++;
+      // The notes are fixed text with numeric caps: no ids or content.
+      log.warn(`coordination advisor facts truncated: ${facts.notes.filter((n) => n.includes("stream cap")).join("; ")}`,
+        { org_id: orgId, workspace_id: workspaceId });
+    }
+    const live = facts.lanes.filter((l) => candidates.has(refKey({ harness: l.source, sessionId: l.sessionId })));
+    const output = detectCoordination({ workspaceId, window: { since: since.toISOString(), until: now.toISOString() }, lanes: live },
+      { params: ADVISOR_DETECTOR_PARAMS, limit: DETECTOR_LIMIT });
+    const high = highAdvisories(output, candidates, truncated);
+    const low = lowAdvisories(workspaceId, live, candidates, new Set(high.map((a) => pairKey(a.lanes[0], a.lanes[1]))),
+      since.toISOString(), truncated);
+    stats.findings += high.length + low.length;
+    let advisories: Array<Advisory | ConflictAdvisory> = [...high, ...low];
+    if (deps.conflicts === true && controls.get("conflicts") === true) {
+      const conflicts = await workspaceConflicts(deps, orgId, workspaceId, since, now, lanes, live,
+        Boolean(facts.sessionsTruncated) || truncated.writes || truncated.outputs, stats);
+      if (conflicts) advisories = mergeConflicts(high, low, conflicts);
+    }
+    if (advisories.length) await seedLimits(deps, orgId, workspaceId, nowMs);
+    await deliver({ ...deps, sender: controls.get("dm") === true ? deps.sender : undefined }, orgId, workspaceId, advisories, nowMs, stats);
+    return true;
+  } catch (err) {
+    stats.failed++;
+    log.warn("coordination advisor workspace scan failed", { org_id: orgId, workspace_id: workspaceId, ...errorFields(err) });
+    return false;
+  }
+}
+
 /** The runWorker side tick: a scan every `intervalMs`, a retention sweep every hour. */
-export function advisorTick(make: (db: SqlQuery) => ScanDeps, opts: { intervalMs: number; sweepEveryMs?: number }) {
+export function advisorTick(make: (db: SqlQuery) => ScanDeps, opts: { intervalMs: number; sweepEveryMs?: number; backstopEveryMs?: number }) {
   let lastScan = Number.NEGATIVE_INFINITY;
   let lastSweep = Number.NEGATIVE_INFINITY;
   let deps: ScanDeps | undefined;
+  const dirtyScan = opts.backstopEveryMs === undefined ? undefined : dirtyWorkspaceScanner(opts.backstopEveryMs);
+  async function scanDirty(db: SqlQuery, deps: ScanDeps, now: Date, scan: NonNullable<typeof dirtyScan>) {
+    const stats = scanStats(deps);
+    deps.limits.prune(now.getTime());
+    await scan(db, now, deps.workspaces === "*" ? null : [...deps.workspaces].sort(), async ({ orgId, workspaceId }) => {
+      // The mark may have arrived after the tick began (including during the backstop). Use
+      // the time of this workspace's scan so the facts window covers its claimed publication.
+      const scanAt = new Date(Math.max(now.getTime(), Date.now()));
+      const since = new Date(scanAt.getTime() - CANDIDATE_WINDOW_MS);
+      let lanes: CandidateLane[];
+      try {
+        const { rows } = await db.query<Record<string, unknown>>(WORKSPACE_CANDIDATES_SQL, [orgId, workspaceId, since, CANDIDATES_PER_WORKSPACE]);
+        lanes = rows.map(candidateLane);
+      } catch (err) {
+        stats.failed++;
+        log.warn("coordination advisor workspace candidates failed", { org_id: orgId, workspace_id: workspaceId, ...errorFields(err) });
+        return false;
+      }
+      stats.candidates += lanes.length;
+      return scanWorkspace(deps, scanAt, since, lanes, stats);
+    });
+    return stats;
+  }
   return async (db: SqlQuery, now: Date) => {
     const t = now.getTime();
     if (t - lastScan < opts.intervalMs) return;
     lastScan = t;
     deps ??= make(db);
-    const stats = await scanOnce(deps, now);
+    const stats = dirtyScan ? await scanDirty(db, deps, now, dirtyScan) : await scanOnce(deps, now);
     // Counts only, in the message: the log allowlist has no fields for them.
-    log.info(`coordination advisor scan: ${Object.entries(stats).map(([k, v]) => `${k}=${v}`).join(" ")}`, { count: stats.written });
+    if (!dirtyScan || stats.candidates > 0 || stats.failed > 0)
+      log.info(`coordination advisor scan: ${Object.entries(stats).map(([k, v]) => `${k}=${v}`).join(" ")}`, { count: stats.written });
     if (t - lastSweep >= (opts.sweepEveryMs ?? SWEEP_EVERY_MS)) {
       lastSweep = t;
       const swept = await deps.store.sweep();

@@ -58,6 +58,8 @@ const CUSTOM_PLANS_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/
 const PAGE_KEYSET_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261105062350_buffered_search_feed_page_keyset.down.sql"), "utf8");
 const holdOff = async (pg: PGlite) => {
   // 20261105062350 (the feed page keyset) is rolled back first, then 20261105062340 (the erasure history).
+  const dirtyWorkspaces = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261206194818_coordination_advisor_dirty_workspaces.sql"])).rows.length;
+  if (dirtyWorkspaces) await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261206194818_coordination_advisor_dirty_workspaces.down.sql"), "utf8"));
   const slotLookup = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261205000000_buffered_gc_native_key_lookup.sql"])).rows.length;
   if (slotLookup) await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261205000000_buffered_gc_native_key_lookup.down.sql"), "utf8"));
   const relevance = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261204201052_transcript_search_relevance.sql"])).rows.length;

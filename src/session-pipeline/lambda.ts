@@ -92,6 +92,7 @@ import { bufferedErasureConfig, runBufferedErasureDelete, type BufferedErasureCo
 import { RECONCILE_BODY_KEY } from "./s3-events.ts";
 import { BUFFERED_FEED_CA_FIELD, BUFFERED_FEED_URL_FIELD, bufferedFeedClientConfig, loginCheckedFeedExecutor } from "./buffered-feed-login.ts";
 import { postgresConnectionString, postgresTlsOptions } from "../shared/postgres-tls.ts";
+import { advisorTriggersEnabled, postgresAdvisorDirtyMarker } from "../shared/advisor-dirty-marker.ts";
 import { composeSearchService, searchSecret, type SearchComposition } from "../shared/search-composition.ts";
 import type { PipelineRuntimeRegistry } from "@rhc/adapters/defaults.ts";
 import { dispatchRegisteredLambda, type PipelineLambdaEvent } from "./lambda-runtime.ts";
@@ -152,6 +153,7 @@ export interface LambdaEnv {
   desktopCatalogEnabled: boolean;
   /** SEARCH_INDEX_OUTPUT_FACTS=1: the search stage also writes the Output/digest facts. */
   outputFactsEnabled?: boolean;
+  advisorTriggers?: true;
   /** MESSAGE_ORIGIN_LABELS_ENABLED=true: index rows label who wrote each event (message-origin.ts). Default off. */
   originLabelsEnabled?: boolean;
   /** SEARCH_INDEX_SKIP_CURRENT_ENABLED=true: skip a pass a complete pass already covers (search-index.ts alreadyCurrent). Default off. */
@@ -280,6 +282,7 @@ export function lambdaEnv(env: NodeJS.ProcessEnv = process.env, composition?: Se
     analysisCacheEnabled: env.SESSION_ANALYSIS_CACHE_ENABLED === "1",
     desktopCatalogEnabled: env.SESSION_DESKTOP_CATALOG_ENABLED === "1",
     outputFactsEnabled: env.SEARCH_INDEX_OUTPUT_FACTS === "1",
+    ...(advisorTriggersEnabled(env) ? { advisorTriggers: true } : {}),
     originLabelsEnabled: messageOriginLabelsEnabled(env[MESSAGE_ORIGIN_LABELS_VAR]),
     ...(skipCurrent ? { skipCurrentEnabled: true } : {}),
     ...(searchPreRead ? { searchPreReadEnabled: true } : {}),
@@ -492,7 +495,7 @@ async function init(composition?: SearchComposition): Promise<Runtime> {
  * (`ports.eraserFactory` is that test's port only; runtimeFromSecret never passes it).
  */
 export function lambdaAnalysisDeps(env: Pick<LambdaEnv, "bucket" | "region" | "keyPrefix" | "readerMaxRuleset">, db: HoopDb, store: ObjectStore, key: string | null,
-  ports: Pick<AnalysisRuntimeInputs, "eraserFactory"> = {}): AnalysisTickDeps {
+  ports: Pick<AnalysisRuntimeInputs, "eraserFactory" | "markAdvisorDirty"> = {}): AnalysisTickDeps {
   return analysisTickDeps({
     db,
     transact: (work) => transaction(db, work),
@@ -504,6 +507,7 @@ export function lambdaAnalysisDeps(env: Pick<LambdaEnv, "bucket" | "region" | "k
     modelKey: key,
     credentials: () => lambdaCredentials(),
     ...(ports.eraserFactory ? { eraserFactory: ports.eraserFactory } : {}),
+    ...(ports.markAdvisorDirty ? { markAdvisorDirty: ports.markAdvisorDirty } : {}),
   });
 }
 
@@ -513,7 +517,9 @@ export function lambdaAnalysisDeps(env: Pick<LambdaEnv, "bucket" | "region" | "k
  */
 export function runtimeFromSecret(env: LambdaEnv, secretText: string, schemaGeneration: string, composition?: SearchComposition): Runtime {
   const secret = parseSecret(secretText);
-  const db = supabasePool(secret.hoopdb_url, env.dbPoolMax, env.postgresTls ?? postgresTlsOptions());
+  const tls = env.postgresTls ?? postgresTlsOptions();
+  const db = supabasePool(secret.hoopdb_url, env.dbPoolMax, tls);
+  const markAdvisorDirty = env.advisorTriggers ? postgresAdvisorDirtyMarker(secret.hoopdb_url, tls) : undefined;
   const store = createS3Store({ bucket: env.bucket, region: env.region, credentials: async () => lambdaCredentials() });
   const reader = objectStoreManifestReader(store, { provider: "s3", bucket: env.bucket });
   const bindings = { PIPELINE_ORG_FROM_PREFIX: "true", PIPELINE_KEY_PREFIX: env.keyPrefix };
@@ -574,6 +580,7 @@ export function runtimeFromSecret(env: LambdaEnv, secretText: string, schemaGene
       ...(env.desktopCatalogEnabled ? { desktopCatalog: true as const } : {}),
       // Default off; the fact tables are owner-applied DDL (output-facts-schema.ts).
       ...(env.outputFactsEnabled ? { outputFacts: true as const } : {}),
+      ...(env.outputFactsEnabled && markAdvisorDirty ? { markAdvisorDirty } : {}),
       // Default off; on, each scope's next pass rewrites its labelled rows once (new fingerprints).
       ...(env.originLabelsEnabled ? { originLabels: true as const } : {}),
       // Default off; on, a pass the session directory proves current returns before any read (already_current).
@@ -628,7 +635,7 @@ export function runtimeFromSecret(env: LambdaEnv, secretText: string, schemaGene
   });
   // Session analysis (lane F1): the same secret-only model key; no key = no claim. The deps come from
   // the builder the EKS runner shares (src/session-analysis/runtime-deps.ts), so both run one path.
-  const sessionAnalysis = analysisTick(lambdaAnalysisDeps(env, db, store, key));
+  const sessionAnalysis = analysisTick(lambdaAnalysisDeps(env, db, store, key, markAdvisorDirty ? { markAdvisorDirty } : {}));
   log.info("session pipeline ready", { stage: "init", ok: true, state: env.searchEnabled ? "search_on" : "search_off" });
   // Semantic copier fields are carried raw and validated only in semanticCopyDeps().
   const semanticSecret = env.semanticCopyEnabled ? { hoopdbUrl: secret.hoopdb_url, clickhouse: secret.clickhouse, sourceUrl: secret.analysis_source_readonly_url } : undefined;

@@ -13,6 +13,7 @@
  * secret-like value. Whitespace (including line breaks) collapses to one space.
  */
 import type { SqlExecutor } from "@rhc/lib/pipeline/queue.ts";
+import type { AdvisorDirtyMarker } from "../shared/advisor-dirty-marker.ts";
 import { cutAt } from "../bob-costas/summarizer.ts";
 import { scrubText } from "../shared/vendor.ts";
 import type { SessionAnalysisSnapshot } from "./engine/session-analysis-result.ts";
@@ -247,13 +248,14 @@ export type DecisionRecordsSink = (
 ) => Promise<DecisionRecordsWrite | null>;
 
 /** The sink over the worker's HoopDb connection (service_role or the runtime role). */
-export function postgresDecisionRecordsSink(db: SqlExecutor): DecisionRecordsSink {
+export function postgresDecisionRecordsSink(db: SqlExecutor, markAdvisorDirty?: AdvisorDirtyMarker): DecisionRecordsSink {
   return async (scope, records) => {
     if (records.length === 0) return null;
     const { rows } = await db.query<DecisionRecordsWrite>(
       "SELECT inserted, merged, evidence_added FROM sessions.relayfacts_insert_v1($1, $2, $3::jsonb)",
       [scope.orgId, scope.workspaceId, JSON.stringify(records)],
     );
+    if (rows[0]) markAdvisorDirty?.(scope);
     return rows[0] ?? null;
   };
 }
