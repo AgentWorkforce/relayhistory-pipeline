@@ -14,7 +14,9 @@ import type { SessionEraseConfig } from "../session-ingest/session-erase.ts";
 import { INBOX_NAMESPACE } from "../session-ingest/async-admission.ts";
 import { INBOX_UPLOAD_NAMESPACE } from "../session-ingest/upload-inbox-contract.ts";
 import { eraseDiscoveredSessionBytes } from "./selfhost-eraser.ts";
-import { azureEraseConfig, sessionEraseConfig as bytesConfig, sessionEraseCredentials } from "./selfhost-eraser-main.ts";
+import { azureEraseConfig, sessionEraseConfig as bytesConfig, sessionEraseS3Credentials } from "./selfhost-eraser-main.ts";
+import { eraserRoleCredentials, refuseAwsRoleOnAzure, sessionEraseOpenSearchAuth, sessionEraseRole, sessionEraseS3Auth } from "./aws-role.ts";
+import type { AwsCredentials } from "../../packages/object-store/src/sigv4.ts";
 import { sessionEraseWorker, sqlDecisionRecordsErase, sqlEraseLedger, sqlSessionWriteGuard, type EraseDecisionRecordsPort, type EraseSearchPort, type EraseStoreIdentity, type EraseWork } from "./runtime.ts";
 import { SessionEraseServiceError } from "./receipt.ts";
 
@@ -151,22 +153,36 @@ async function postgresSearch(env: NodeJS.ProcessEnv, metadata: pg.PoolConfig): 
   } catch { await pool.end(); throw Error("96bulls: operator erase search startup refused"); }
 }
 
-async function searchPort(env: NodeJS.ProcessEnv, metadata: pg.PoolConfig) {
+/**
+ * OpenSearch eraser auth. basic (default): the dedicated SESSION_ERASE_OPENSEARCH_USERNAME/PASSWORD. sigv4: requests
+ * signed (service es, SEARCH_INDEX_OPENSEARCH_AWS_REGION) with the eraser ROLE's session (aws-role.ts), never the pod's
+ * own Pod Identity role, which is the writer's; with FGAC the role is mapped to a delete-only search role.
+ */
+async function searchPort(env: NodeJS.ProcessEnv, metadata: pg.PoolConfig, role?: () => Promise<AwsCredentials>) {
   if (env.SEARCH_INDEX_POSTGRES_SCHEMA && env.SEARCH_INDEX_POSTGRES_SCHEMA !== "search_index") throw Error("96bulls: operator erase requires the search_index schema");
   if (!env.SEARCH_INDEX_BACKEND || env.SEARCH_INDEX_BACKEND === "postgres") return postgresSearch(env, metadata);
   if (env.SEARCH_INDEX_BACKEND !== "opensearch") throw Error("96bulls: operator erase search backend unsupported");
   const url = env.SEARCH_INDEX_OPENSEARCH_URL;
   if (!url) throw Error("96bulls: SEARCH_INDEX_OPENSEARCH_URL required for operator erase");
   assertDestinationUrl("SEARCH_INDEX_OPENSEARCH_URL", url, destinationPolicy(env));
-  const username = env.SESSION_ERASE_OPENSEARCH_USERNAME, password = env.SESSION_ERASE_OPENSEARCH_PASSWORD;
-  if (!username || !password) throw Error("96bulls: dedicated operator erase OpenSearch credentials required");
+  let auth: { kind: "basic"; username: string; password: string } | { kind: "sigv4"; region: string; credentials: () => Promise<AwsCredentials> };
+  if (sessionEraseOpenSearchAuth(env) === "sigv4") {
+    const region = env.SEARCH_INDEX_OPENSEARCH_AWS_REGION?.trim() ?? "";
+    if (!/^[a-z]{2}(-[a-z]+)+-\d{1,2}$/.test(region)) throw Error("96bulls: operator erase OpenSearch sigv4 needs SEARCH_INDEX_OPENSEARCH_AWS_REGION");
+    if (!role) throw Error("96bulls: operator erase OpenSearch sigv4 needs SESSION_ERASE_AWS_ROLE_ARN");
+    auth = { kind: "sigv4", region, credentials: role };
+  } else {
+    const username = env.SESSION_ERASE_OPENSEARCH_USERNAME, password = env.SESSION_ERASE_OPENSEARCH_PASSWORD;
+    if (!username || !password) throw Error("96bulls: dedicated operator erase OpenSearch credentials required");
+    auth = { kind: "basic", username, password };
+  }
   const version = env.SEARCH_INDEX_OPENSEARCH_INDEX_VERSION?.trim();
   const eraseBoth = env.SEARCH_INDEX_OPENSEARCH_ERASE_BOTH_VERSIONS?.trim();
   if (version && version !== "1" && version !== "2") throw Error("96bulls: operator erase OpenSearch index version invalid");
   if (eraseBoth && eraseBoth !== "true" && eraseBoth !== "false") throw Error("96bulls: operator erase OpenSearch erase versions invalid");
   const adapter = createOpenSearchSearchIndex({ url, indexPrefix: env.SEARCH_INDEX_OPENSEARCH_INDEX_PREFIX,
     indexVersion: version === "2" ? 2 : 1, eraseBothVersions: eraseBoth === "true",
-    auth: { kind: "basic", username, password }, requestTimeoutMs: 10_000 });
+    auth, requestTimeoutMs: 10_000 });
   return { port: { async erase(key: EraseWork, sessionIds: readonly string[]) { await adapter.eraseScope({ ...key, sessionIds }); } } as EraseSearchPort,
     close: async () => {} };
 }
@@ -226,6 +242,20 @@ export async function buildSelfhostEraseRuntime(input: {
   let eraser: PagedEraser;
   // Azure: the data-plane preflight gates the worker's byte work, never this startup (azure-target.ts).
   let gate = <T>(work: () => Promise<T>) => work();
+  // The eraser role (aws-role.ts): one assumed session signs S3 (SESSION_ERASE_S3_AUTH=role) and OpenSearch
+  // (SESSION_ERASE_OPENSEARCH_AUTH=sigv4). Selection is validated here, before any I/O: an unknown mode, a role mode
+  // next to a static secret, a role ARN nothing uses, or a sigv4 mode on another search backend refuses startup.
+  // Azure never uses the AWS role (aws-role.ts refuseAwsRoleOnAzure): refused here, before any I/O.
+  if (eraseOnAzure(env)) {
+    try { refuseAwsRoleOnAzure(env); } catch (e) { throw Error(`96bulls: operator erase refused: ${(e as { code?: string }).code ?? "config_invalid"}`); }
+  }
+  const s3Auth = eraseOnAzure(env) ? "static" : sessionEraseS3Auth(env);
+  const openSearchAuth = sessionEraseOpenSearchAuth(env);
+  if (openSearchAuth === "sigv4" && env.SEARCH_INDEX_BACKEND !== "opensearch") throw Error("96bulls: SESSION_ERASE_OPENSEARCH_AUTH=sigv4 requires the opensearch search backend");
+  // On Azure the role is never built: its S3 settings (SESSION_ERASE_S3_AUTH, SESSION_ERASE_AWS_ROLE_ARN) are refused
+  // below as azure_s3_settings_conflict, and OpenSearch sigv4 was refused above.
+  const role = eraseOnAzure(env) ? undefined : sessionEraseRole(env, s3Auth === "role" || openSearchAuth === "sigv4");
+  let roleCredentials: (() => Promise<AwsCredentials>) | undefined;
   if (eraseOnAzure(env)) {
     // Pure checks only at startup (config errors, as on S3): this service's own root and the writer's store exactly.
     // A refusal is a startup error naming the code, never a value.
@@ -241,10 +271,19 @@ export async function buildSelfhostEraseRuntime(input: {
     config = bytesConfig(env);
     if (config.dryRun || config.bucket !== identity.bucket || config.keyRoot !== identity.keyRoot || config.region !== (env.LOCKER_REGION || "us-east-1")
       || (config.endpoint ?? null) !== writerEndpoint(env)) throw Error("96bulls: operator eraser must target the writer store, without dry run");
-    eraser = createS3Eraser({ bucket: config.bucket, region: config.region, endpoint: config.endpoint, credentials: sessionEraseCredentials(env), fetch: timed });
+    // STS is called in the store's region (SESSION_ERASE_S3_REGION, which must equal LOCKER_REGION).
+    roleCredentials = role ? eraserRoleCredentials(env, role, { region: config.region, fetch: timed }) : undefined;
+    eraser = createS3Eraser({ bucket: config.bucket, region: config.region, endpoint: config.endpoint, credentials: sessionEraseS3Credentials(env, roleCredentials), fetch: timed });
+  }
+  if (roleCredentials) {
+    // Not a startup gate (an STS outage must not stop ingest): one probe whose outcome code shows a wrong trust policy
+    // or a pod already running as the eraser role at rollout, not at the first erase. Codes only, never a value.
+    const probe = roleCredentials;
+    void probe().then(() => input.log?.({ event: "session_erase_aws_role", outcome: "assumed" }),
+      (e: unknown) => input.log?.({ event: "session_erase_aws_role", outcome: "failed", code: (e as { code?: unknown })?.code ?? "unknown" }));
   }
   const provider = config.azure ? { provider: "azure" as const } : {};
-  const search = await searchPort(env, input.metadata);
+  const search = await searchPort(env, input.metadata, roleCredentials);
   const worker = sessionEraseWorker({ ledger, identity, search: search.port, log: input.log, ...(decisionRecords ? { decisionRecords } : {}),
     bytes: {
       erase: (key, authorize) => gate(() => eraseDiscoveredSessionBytes(eraser, key, { keyRoot: config.keyRoot, bucket: config.bucket, concurrency: config.concurrency,

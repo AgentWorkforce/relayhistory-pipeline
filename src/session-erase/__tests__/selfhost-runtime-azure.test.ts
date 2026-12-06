@@ -104,6 +104,11 @@ test("pure misconfiguration still fails startup by code, with no request (a conf
     [{ SESSION_ERASE_KEY_ROOT: "fx-other-root" }, /operator erase refused: azure_key_root_not_writer/],
     [{ SESSION_ERASE_DRY_RUN: "1" }, /must target the writer store, without dry run/],
     [{ SESSION_ERASE_S3_BUCKET: "fx-bucket" }, /operator erase refused: azure_s3_settings_conflict/],
+    // The AWS eraser role is S3/OpenSearch-on-AWS only: on Azure it is refused explicitly, never half-built.
+    [{ SESSION_ERASE_OPENSEARCH_AUTH: "sigv4", SESSION_ERASE_OPENSEARCH_USERNAME: undefined, SESSION_ERASE_OPENSEARCH_PASSWORD: undefined,
+      SESSION_ERASE_AWS_ROLE_ARN: "arn:aws:iam::123456789012:role/session-eraser" }, /operator erase refused: aws_role_azure_unsupported/],
+    [{ SESSION_ERASE_S3_AUTH: "role" }, /operator erase refused: azure_s3_settings_conflict/],
+    [{ SESSION_ERASE_AWS_ROLE_ARN: "arn:aws:iam::123456789012:role/session-eraser" }, /operator erase refused: azure_s3_settings_conflict/],
   ];
   for (const [extra, want] of cases) {
     const { fake, server, endpoint } = serve();

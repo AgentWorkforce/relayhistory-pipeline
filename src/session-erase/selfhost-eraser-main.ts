@@ -8,7 +8,14 @@
  *   SESSION_ERASE_S3_REGION                  signing region
  *   SESSION_ERASE_S3_ENDPOINT                bare origin (MinIO etc.); unset = AWS S3. https, or
  *                                            loopback / ALLOW_IN_CLUSTER_HTTP Service http
- *   SESSION_ERASE_S3_ACCESS_KEY_ID[_FILE]    exactly one of the pair; the ERASER key
+ *   SESSION_ERASE_S3_AUTH                    unset / "static" (default): the static ERASER key below.
+ *                                            "role": no key; the pod's EKS Pod Identity credentials assume
+ *                                            SESSION_ERASE_AWS_ROLE_ARN through STS (in SESSION_ERASE_S3_REGION) and
+ *                                            every S3 request is signed with that role's session (aws-role.ts). The
+ *                                            pod's own identity never signs a store request; any static key setting
+ *                                            refuses (s3_auth_ambiguous)
+ *   SESSION_ERASE_AWS_ROLE_ARN               the dedicated eraser role; required with role auth, refused otherwise
+ *   SESSION_ERASE_S3_ACCESS_KEY_ID[_FILE]    static only: exactly one of the pair; the ERASER key
  *   SESSION_ERASE_S3_SECRET_ACCESS_KEY[_FILE] (ListBucketVersions + DeleteObjectVersion only)
  *   SESSION_ERASE_KEY_ROOT                   object key root, default "96bulls" (= INGEST_KEY_ROOT)
  *   SESSION_ERASE_DRY_RUN                    "1": list and count only
@@ -39,6 +46,8 @@ import { readFileSync, statSync } from "node:fs";
 import { initScrubEngine } from "../../packages/pipeline/src/lib/scrub-engine/index.ts";
 import { isAbsolute } from "node:path";
 import { createS3Eraser, type PagedEraser, type S3EraserConfig } from "../migration/neon-s3-erasure/eraser.ts";
+import type { AwsCredentials } from "../../packages/object-store/src/sigv4.ts";
+import { eraserRoleCredentials, refuseAwsRoleOnAzure, sessionEraseRole, sessionEraseRoleInUse, sessionEraseS3Auth } from "./aws-role.ts";
 import type { AzureBlobEraserConfig } from "../migration/azure-blob-erasure/eraser.ts";
 import type { AzureBlobSettings } from "../shared/azure-blob-settings.ts";
 import { azureEraseFailureCode, azureErasePreflight, azureEraseRefusal, azureEraseSettings, azureEraseTarget, createAzureEraseEraser, eraseOnAzure, type AzureErasePreflightPorts } from "./azure-target.ts";
@@ -143,7 +152,17 @@ function secret(env: NodeJS.ProcessEnv, name: string): string {
   return text;
 }
 
-export function sessionEraseCredentials(env: NodeJS.ProcessEnv): S3EraserConfig["credentials"] {
+/**
+ * The eraser's S3 signing credentials. Static (default): the dedicated key pair. Role: `role`, the eraser role's
+ * session provider (aws-role.ts; sessionEraseS3Auth refuses a static key alongside it).
+ */
+export function sessionEraseS3Credentials(env: NodeJS.ProcessEnv, role: (() => Promise<AwsCredentials>) | undefined): S3EraserConfig["credentials"] {
+  if (sessionEraseS3Auth(env) === "static") return sessionEraseCredentials(env);
+  if (!role) return refuse("aws_role_required");
+  return role;
+}
+
+export function sessionEraseCredentials(env: NodeJS.ProcessEnv): AwsCredentials {
   const accessKeyId = secret(env, "SESSION_ERASE_S3_ACCESS_KEY_ID"), secretAccessKey = secret(env, "SESSION_ERASE_S3_SECRET_ACCESS_KEY");
   if (!/^[A-Za-z0-9._~+=-]{3,128}$/.test(accessKeyId) || secretAccessKey.length < 8 || secretAccessKey.length > 256 || /\s/.test(secretAccessKey)) refuse("secret_invalid");
   return { accessKeyId, secretAccessKey };
@@ -163,6 +182,11 @@ export function parseRequest(text: string): SessionEraseBytesRequest {
 export interface SessionEraseOverrides {
   /** Test-only port; the process entry never takes it from input. */
   eraser?: (config: S3EraserConfig) => PagedEraser;
+  /** Test-only ports of role auth: the pod's ambient credentials and the STS fetch. */
+  ambient?: () => Promise<AwsCredentials>;
+  stsFetch?: typeof fetch;
+  /** Test-only: the role refresh bound (default SESSION_ERASE_ROLE_REFRESH_DEADLINE_MS). */
+  roleRefreshDeadlineMs?: number;
   /** LOCKER_PROVIDER=azure test ports: the eraser and the preflight (blob-versioning.ts). */
   azureEraser?: (config: AzureBlobEraserConfig) => PagedEraser;
   preflight?: AzureErasePreflightPorts;
@@ -182,8 +206,18 @@ export async function runSessionEraseBytes(
   if (!sessionEraseBytesEnabled(env)) return { enabled: false };
   const cfg = sessionEraseConfig(env);
   const req = parseRequest(await request());
-  if (cfg.azure) return runAzure(env, cfg, req, overrides);
-  const credentials = sessionEraseCredentials(env);
+  if (cfg.azure) {
+    refuseAwsRoleOnAzure(env);
+    return runAzure(env, cfg, req, overrides);
+  }
+  // The role is validated whenever any eraser store selects it (S3 role auth or OpenSearch sigv4), exactly as the
+  // in-service runtime does, so one shared configuration runs both. This CLI erases S3 bytes only: with a static S3 key
+  // the role (used by OpenSearch in the runtime) is checked but never assumed here.
+  const role = sessionEraseRole(env, sessionEraseRoleInUse(env));
+  const roleCredentials = role && sessionEraseS3Auth(env) === "role" ? eraserRoleCredentials(env, role, { region: cfg.region,
+    ...(overrides.ambient ? { ambient: overrides.ambient } : {}), ...(overrides.stsFetch ? { fetch: overrides.stsFetch } : {}),
+    ...(overrides.roleRefreshDeadlineMs ? { refreshDeadlineMs: overrides.roleRefreshDeadlineMs } : {}) }) : undefined;
+  const credentials = sessionEraseS3Credentials(env, roleCredentials);
   const s3: S3EraserConfig = { bucket: cfg.bucket, region: cfg.region, ...(cfg.endpoint ? { endpoint: cfg.endpoint } : {}), credentials };
   const eraser = (overrides.eraser ?? createS3Eraser)(s3);
   const result = await eraseSessionBytes(eraser, req, {

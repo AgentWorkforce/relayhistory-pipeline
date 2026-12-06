@@ -263,6 +263,11 @@ are already live, so the stack default is not dormancy.
   binds the additional app/consumer/read guards; function-boundary and native concurrency tests cover both.
 - **Self-host byte erasure.** The versioned S3 worker is implemented behind its default-off flag.
   Only configured, authorized activation can produce a completed self-host receipt after absence proofs.
+  The worker's S3 and OpenSearch identity is always a dedicated eraser identity: a static key and a
+  basic-auth user, or on EKS Pod Identity an assumed eraser role (`SESSION_ERASE_S3_AUTH=role`,
+  `SESSION_ERASE_OPENSEARCH_AUTH=sigv4`, `SESSION_ERASE_AWS_ROLE_ARN`). The writer's identity only
+  calls STS and never signs an erase request. A failed assume is a retryable `failure`, with the same
+  receipt shape (docs/operator-session-erase-runtime.md).
 - **Completion is async.** A stopped-writer proof or upstream drain can require operator intervention.
   Control must present `unreadable`, `failed` and `completed` as different states.
 - **Owner count is unbounded.** Capped with a retryable 503 (section 7).
