@@ -34,8 +34,9 @@ M3-1 global and workspace `advisor` controls still apply.
 
 Fact projectors mark after publishing changed ClickHouse, Postgres, or staged Postgres facts.
 Analysis marks after successful decision and claim writes, including claim supersession. Marks run
-asynchronously on a separate connection. They coalesce by workspace, and a failed or dropped mark
-emits a warning with a count. An interrupted process can lose an in-flight mark.
+asynchronously on a separate connection and coalesce by workspace when the global and workspace
+`advisor` controls are enabled. A failed or dropped mark emits a warning with a count. An
+interrupted process can lose an in-flight mark.
 
 Triggered mode checks the queue every 10 seconds by default, using
 `COORDINATION_ADVISOR_INTERVAL_SECONDS` as an override. A tick leases up to ten dirty workspaces
@@ -44,7 +45,9 @@ directory index. A successful scan clears its version. A newer mark stays queued
 retries after two minutes, and an abandoned lease expires after 15 minutes. A slow backstop pages
 through enabled advisor control rows and queues any workspace without a pending mark. It starts at
 worker startup and waits `COORDINATION_ADVISOR_BACKSTOP_SECONDS` (default 1800) after completing
-each sweep. The backstop and claimed scans use no cross-workspace directory query.
+each sweep. A scoped worker also retires up to ten excluded queue entries per tick once they
+have waited two hours, even when its allowlist is empty. Cleanup skips live leases. The backstop
+and claimed scans use no cross-workspace directory query.
 
 The queue schema is in migration `20261206194818`. It stores tenant keys, timestamps, and queue
 tokens. The worker also runs its hourly advisory retention sweep.
