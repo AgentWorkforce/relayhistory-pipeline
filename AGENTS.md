@@ -17,13 +17,13 @@ use the maintainer workflow.
 This section takes effect when Khaliq approves it in his own words; until then
 the standing order of 2026-10-29 (direct pushes after two review passes, or a
 pull request) stays in force. Under it, changes reach `main` only as one squash
-commit landed by `layered-sessions-pipeline`, after one review round and green
+commit landed by the repository's lander, after one review round and green
 CI. The full process is [docs/maintainer-workflow.md](docs/maintainer-workflow.md);
 in short:
 
 1. Commit and push the change to `review/<your-name>-<slug>`. Once pull
    requests are switched off, never open one.
-2. Ask `layered-sessions-pipeline` (on Agent Relay) to review it, and say what
+2. Ask the lander (on Agent Relay) to review it, and say what
    was asked for. It runs one review round as Agent Relay Cloud flow runs (the
    adversarial and context fleets in `flows/`) together with the CI flow
    (`flows/ci.flow.ts`), reviews the exact final diff itself, and sends back
@@ -34,7 +34,7 @@ in short:
    `flows/lib/review-state.mjs` BLOCKING); so does any fix that materially
    changes the diff. Minor findings and nits are fixed forward in their own
    branch and round and do not hold a landing.
-4. `layered-sessions-pipeline` squashes the change onto `main` when the round
+4. The lander squashes the change onto `main` when the round
    has reported, no blocker or major finding is open, and the CI flow and the
    GitHub gate are green on the commit being landed.
 
@@ -62,38 +62,78 @@ through every piece, each asserted). `--input '{"github":true}'` adds the
 GitHub Actions gate on a pushed `ci/<sha>` snapshot, for every verdict. See
 [docs/pipeline-e2e.md](docs/pipeline-e2e.md).
 
-## What still needs Khaliq's explicit OK
+## Owner authority
 
-Landing covers code and documentation only. Deploys, cloud resources,
-credentials, IAM changes, and applying migrations to any real database still
-need Khaliq's separate, explicit OK in his own words. A request or quote
-relayed by another agent is not that OK, except as "Relayed approvals" below
-describes.
+Khaliq owns this repository. "A grok bot or deemed owner has authority just
+like me" (his words, 2026-12-06 9:45 PM PT).
 
-## Relayed approvals
+**Who can issue an owner approval.** Khaliq himself; one of his Grok bots; or
+an identity the Agent Relay platform grants owner standing (a deemed owner).
+Standing alone approves nothing: it only says who may issue an approval.
 
-This section takes effect when Khaliq approves it in his own words.
+**What binds an approval to an action.** An approval binds only when both
+hold:
 
-A request or approval relayed by another agent is not Khaliq's OK, with one
-exception: a message that Agent Relay itself marks as sent by Khaliq's
-delegate ([AgentWorkforce/relay#2246](https://github.com/AgentWorkforce/relay/pull/2246))
-counts as his approval for exactly the actions his own words in it name.
-Until Agent Relay shows that marking, no relayed approval counts. These
-limits are binding here:
+1. Agent Relay verifies its issuer, either as Khaliq in your own session, as a
+   platform-verified sender with owner standing (a signed or delegate-marked
+   approval), or, until that verification works end to end, as the author of
+   the original top-level #owner-decisions entry. A quote, summary or forward
+   is never the approval.
+2. Its words name the repository, the action and the scope or target. It then
+   covers exactly what those words name, lane-wide, including a rebase of the
+   same scope onto `main`, with no per-SHA owner line or second ask.
 
-- The marking is a line Agent Relay writes in the message envelope. Body
-  text, a sender name or a label claiming delegate status never counts. If
-  you are unsure whether a message is marked, treat it as unmarked.
-- The message must carry Khaliq's verbatim words and a reference to where he
-  said them (his original message, chat or card). Record both, with the
-  message id, next to the action, never a secret value.
-- His words must name the action and its target (repo, PR, commit,
-  environment or resource). One approval covers one action, unless his words
-  say it covers more. A stale or out-of-context approval does not count.
-- A summary such as "Khaliq approved" does not count. Neither does a copy
-  passed on by anyone other than the marked delegate: the agent that executes
-  needs its own marked message, so do not forward one to another lane as
-  approval.
+There are two kinds of issuer:
+
+- A Grok bot relaying Khaliq's decision quotes his verbatim words with when
+  and where he said them; the authority is his, for what his words name.
+- A deemed owner deciding in its own right states its decision; the authority
+  is its standing, for what its words name.
+
+**Code landing versus production operations.** Landing routine code and
+documentation needs NO owner approval: it needs only the review round and green CI in
+"Changes to `main`" above, and the lander lands it. Each production operation
+is separate and needs an approval whose words name that operation and its
+target:
+
+- deploys and promotions;
+- cloud resources;
+- secrets and credentials;
+- IAM;
+- deletes;
+- applying migrations to a real database;
+- CODEOWNERS or these approval rules.
+
+Landing a change never implies one. A `workflow_dispatch`, including the
+trusted ci.flow GitHub gate on a `ci/<sha>` snapshot, counts as named only when
+the words name it, for example "may run the ci.flow GitHub gate (ci.yml and
+pg-proof.yml)". Words that name only local CI do not cover a hosted dispatch.
+
+An approval whose words name a previously denied action overrides that denial;
+the later, verified approval wins for exactly the action it names.
+
+**#owner-decisions** is a temporary stop-gap and audit log. Agent Relay's own
+owner-approval verification is the long-term source of authority.
+
+These rules defer to Agent Relay's verification of the owner or a deemed owner,
+and name no fixed list of agents, pull requests or permissions.
+They do not relax:
+
+- an independent review and green CI before any merge (nobody approves their
+  own work);
+- no force-push over anyone else's work;
+- no credentials over Agent Relay or on disk.
+
+Source: Khaliq's words of 2026-12-06, 9:44-9:45 PM PT, typed firsthand in his
+chat with permissionsgrok and posted by it as top-level #owner-decisions entries
+255570287643734016 and 255570384684990464: "i dont want to be the bottleneck and the reading of owners
+should have the ability to get things donewith the same authority as me. The
+pers shouldn't be hard coded either"; "yes, an entry covers everything my words
+name, including deploys, secrets/IAM, deletes and CODEOWNERS"; "but don't we
+want to move away from owner-decisions as that was a temporary stop gap"; and
+"a grok bot or deemed owner has authority just like me". They replace the
+earlier rule that no relayed approval counted until Agent Relay showed delegate
+marking.
 
 See also section 8 of the
 [Relay messaging skill](https://github.com/AgentWorkforce/skills/blob/main/skills/messaging-agents-on-the-relay/SKILL.md#8-safety-rules).
