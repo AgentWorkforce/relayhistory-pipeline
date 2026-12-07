@@ -260,6 +260,7 @@ describe("G4-only schema: the post-G4 objects are absent", () => {
       "20261105062350_buffered_search_feed_page_keyset.sql",
       // Transcript relevance only changes derived search storage.
       "20261204201052_transcript_search_relevance.sql",
+      "20261205000000_buffered_gc_native_key_lookup.sql",
       // The Azure publication provider: ingest_publication_prepare and _publish admit 'azure'; replacement only, no
       // G4 function.
       "20261205174326_ingest_publication_azure_provider.sql",

@@ -68,6 +68,8 @@ const holdOff = async (pg: PGlite) => {
   const azure = (await pg.query<{ n: number }>("SELECT count(*)::int AS n FROM sessions.__96bulls_migrations WHERE name = 'upstream:20261205174326_ingest_publication_azure_provider.sql'")).rows[0]!.n;
   if (azure) await pg.exec(PUB_AZURE_DOWN);
   // 20261105062350 (the feed page keyset) is rolled back first, then 20261105062340 (the erasure history).
+  const slotLookup = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261205000000_buffered_gc_native_key_lookup.sql"])).rows.length;
+  if (slotLookup) await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261205000000_buffered_gc_native_key_lookup.down.sql"), "utf8"));
   const relevance = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261204201052_transcript_search_relevance.sql"])).rows.length;
   if (relevance) await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261204201052_transcript_search_relevance.down.sql"), "utf8"));
   const keyset = (await pg.query<{ n: number }>("SELECT count(*)::int AS n FROM sessions.__96bulls_migrations WHERE name = 'upstream:20261105062350_buffered_search_feed_page_keyset.sql'")).rows[0]!.n;

@@ -722,6 +722,10 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     evidence: "transcript relevance migration marker on the vector function",
     sql: "SELECT coalesce(obj_description(to_regprocedure('search_index.transcript_search_vector_v1(text,text,text,text[],text[])'), 'pg_proc') = 'Transcript relevance migration 20261204201052', false) AS applied",
   },
+  "upstream:20261205000000_buffered_gc_native_key_lookup.sql": {
+    evidence: "GC and both owner-buffered readers carry the exact native-key lookup bodies",
+    sql: "SELECT count(*)=3 AS applied FROM (VALUES ('sessions.ingest_buffer_gc_ordinals(uuid)','9f4f8d5c73871b649f4dedc7f8bd3910b434d704539476ebe09ed119e8e756bc'),('sessions.buffered_sessions_for(text,timestamptz,text,text,integer,text,text,text,text,text,boolean,text)','d80d153f4960ef8c2fce68262fc3ee0bb93c7942c33d5049633bf931babb7ecd'),('sessions.buffered_session_stages_for(text,text,text,text,text,text,text,text,boolean,text)','ef33776e188c39394894247ffdf23db3fc9f6ac03c63300950d10fc973ce22c9')) v(sig,sha) JOIN pg_proc p ON p.oid=to_regprocedure(v.sig) WHERE encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')=v.sha",
+  },
   "upstream:20261205174326_ingest_publication_azure_provider.sql": {
     evidence: "replacement: ingest_publication_prepare and ingest_publication_publish admit storage provider 'azure' (s3/gcs/azure; NULL and others refused)",
     // After 174328 prepare is a wrapper over sessions.ingest_publication_prepare_images, which carries the predicate.
@@ -751,6 +755,7 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
 
 /** The ALTER-only and replacement steps the CREATE inventory alone can't see. */
 export const NON_CREATE_STEPS = [
+  "upstream:20261205000000_buffered_gc_native_key_lookup.sql",
   "upstream:20261105039000_buffered_gc_single_candidate.sql",
   "upstream:20261105043500_lazy_claim_clock_narrowing.sql",
   "upstream:20261105043800_lazy_ack_clock_no_key_update.sql",
