@@ -18,9 +18,9 @@ const at = (m: string) => `2026-11-01T09:${m}:00.000Z`;
 test("default replay CLI outputs match the pinned golden byte for byte (findings as at 74914c24; source hashes re-pinned)", async () => {
   const out = join(temp(), "out"), fixture = new URL("./fixtures/snapshot", import.meta.url).pathname;
   expect(await main(["replay", "--snapshot", fixture, "--out", out, "--allow-repo-out"], io())).toBe(0);
-  // The trigger scan refactor and default-on replay work_groups control change the detector source hash.
+  // The trigger scan refactor, default-on replay work_groups control, and live currentness gate change the detector source hash.
   // The same synthetic fixture and fixed clock reproduce the files byte for byte.
-  const expected = { "alerts.json": "e71106b95cd11548f67f5e7fcb348a671ecd92a383e81e792f399efcdd44ea46", "report.json": "ae780b486d2afeffbc1a44310691f35e10e1c9f28727211b8cf146f9b1285f41", "report.md": "828521348ea36efe94f0b42e8b0328eac79b814024893f58ff2097be2ad3edb7" };
+  const expected = { "alerts.json": "1ceb0b8078bbf3d0b56b572d67d871ede555532a0c23887842a48073a11a351f", "report.json": "a0e891e342edb1cf7d0ae8a62e1d25779bed4d776aa04a7073f40d79b4f7afc4", "report.md": "258d4bf6c5c6f3e10410f5cc39520e817e70e0ee5f8982e91ec890c705fb4176" };
   for (const [file, digest] of Object.entries(expected)) expect(sha256Hex(readFileSync(join(out, file)))).toBe(digest);
   expect(replayDetectors(undefined).map((d) => d.name)).toEqual(["coordination-advisor"]);
 });
