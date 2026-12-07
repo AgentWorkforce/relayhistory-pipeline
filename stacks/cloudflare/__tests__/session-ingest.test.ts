@@ -868,6 +868,14 @@ describe("session ingest: INGEST_HTTP_ADMISSION_STOPPED_ORGS (default none)", ()
     }
     expect(sessionIngestResources()).toBe(SESSION_INGEST_RESOURCES);
   });
+  it("renders the marker flag only when requested, alongside explicit stops", () => {
+    const p = { ...inputs, httpAdmissionStoppedOrgs: ["org-a"] };
+    const on = { ...p, httpAdmissionStoppedByMarker: true as const };
+    expect(() => assertSessionIngestInputs(on, refuse)).not.toThrow();
+    expect(sessionIngestVars(on)).toEqual({ ...sessionIngestVars(p), INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER: "true" });
+    expect(Object.hasOwn(sessionIngestVars(p), "INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER")).toBe(false);
+    expect(() => assertSessionIngestInputs({ ...p, httpAdmissionStoppedByMarker: "true" }, refuse)).toThrow(/httpAdmissionStoppedByMarker must be true/);
+  });
   it("anything but a non-empty list of distinct org ids refuses", () => {
     for (const bad of [[], "org-a", ["org-a", "org-a"], [""], [".x"], ["a,b"], ["org a"], [1], ["x".repeat(129)], null])
       expect(() => assertSessionIngestInputs({ ...inputs, httpAdmissionStoppedOrgs: bad as never }, refuse)).toThrow(/httpAdmissionStoppedOrgs must be a non-empty list of distinct org ids/);

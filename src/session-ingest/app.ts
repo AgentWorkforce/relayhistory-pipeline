@@ -230,6 +230,8 @@ export interface IngestAppDeps {
    * are untouched. It is the fence-authority marker's `workerHttpAdmission: "off"` precondition.
    */
   httpAdmissionStoppedOrgs?: ReadonlySet<string>;
+  /** When enabled, a valid own fence-authority marker also stops the org's HTTP admission. */
+  httpAdmissionStoppedByMarker?: (orgId: string) => Promise<boolean>;
   /**
    * INGEST_S3_FENCE_MIRROR=on (decision 0005 "Controls"): the S3 upload fence (ledger-s3.ts) mirrors the SQL
    * ledger's selection and reset fences, so the S3-native consumers and the backlog drain see every deletion.
@@ -599,7 +601,9 @@ export function createIngestApp(deps: IngestAppDeps) {
   const syncFrozenReceipt = deps.syncAdmissionFrozenReceipt === "on";
   const stoppedOrgs = deps.httpAdmissionStoppedOrgs;
   /** INGEST_HTTP_ADMISSION_STOPPED_ORGS: throws the retryable refusal for a stopped org, before the body is parsed and before any ledger call (the /v1 middleware's bounded body read, identity check and, with async admission on, privacy-journal read still run first). */
-  const assertHttpAdmissionOpen = (orgId: string) => { if (stoppedOrgs?.has(orgId)) throw new HttpAdmissionStopped(); };
+  const assertHttpAdmissionOpen = async (orgId: string) => {
+    if (stoppedOrgs?.has(orgId) || await deps.httpAdmissionStoppedByMarker?.(orgId)) throw new HttpAdmissionStopped();
+  };
   /**
    * A reset or re-enable, bracketed by the privacy journal (async-admission.ts) while async admission
    * may have uploads in flight (on / drain). Only ORDERED controls: buffered SQL refuses any other
@@ -869,7 +873,7 @@ export function createIngestApp(deps: IngestAppDeps) {
     });
     let lease: InflightGrant | undefined;
     try {
-      assertHttpAdmissionOpen(identity.orgId);
+      await assertHttpAdmissionOpen(identity.orgId);
       const batch = parse(await jsonOf(c, read), identity);
       // Capture policy (capture-policy.ts): self-host identities carry the org's policy. Report logs, enforce refuses.
       const violation = uploadPolicyViolation(identity, c.req.header(CAPTURE_POLICY_REVISION_HEADER), batch);
@@ -991,7 +995,7 @@ export function createIngestApp(deps: IngestAppDeps) {
     const identity = c.get("identity");
     const fields: Record<string, unknown> = { route: "delivery.recovery", org_id: identity.orgId, workspace_id: identity.workspaceId, correlation_id: c.get("correlationId") };
     try {
-      assertHttpAdmissionOpen(identity.orgId);
+      await assertHttpAdmissionOpen(identity.orgId);
       if (deps.deliver.acceptanceMode !== "buffered" || c.req.header("content-type")?.split(";")[0]?.trim() !== RECOVERY_CONTENT_TYPE)
         throw new IngestUnavailable("recovery", "recovery_wire_unavailable");
       const tenant = { orgId: identity.orgId, workspaceId: identity.workspaceId, userId: identity.userId };
