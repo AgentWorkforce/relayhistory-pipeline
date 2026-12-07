@@ -1005,8 +1005,14 @@ async function dispatchLambdaEvent(event: PipelineLambdaEvent, ready: () => Prom
       let catchUp: Awaited<ReturnType<typeof catchUpWorkGroupEvidence>> | undefined;
       let catchUpError: unknown;
       if (rt.env.searchJobs.evidenceCatchUp && !deadline?.()) {
+        const catchUpLimit = rt.env.searchJobs.evidenceCatchUp.limit;
         try {
-          catchUp = await catchUpWorkGroupEvidence(searchJobsSql(rt.deps.pointer.db), rt.env.searchJobs.evidenceCatchUp.limit);
+          // Arm the deadline before the outer SELECT starts. A function-level
+          // SET takes effect only after PostgreSQL has entered that SELECT.
+          catchUp = await transaction(rt.deps.pointer.db, async (tx) => {
+            await tx.query("SET LOCAL statement_timeout = '20s'");
+            return catchUpWorkGroupEvidence(tx, catchUpLimit);
+          });
         } catch (error) {
           catchUpError = error;
           // Catch-up has its own bounded statement budget. A refusal or
