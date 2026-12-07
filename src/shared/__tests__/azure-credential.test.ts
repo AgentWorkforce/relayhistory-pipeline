@@ -76,6 +76,36 @@ describe("workload identity", () => {
     const e2 = await unreadable().then(() => null, (e: AzureCredentialError) => e);
     expect([e2?.code, e2?.message.includes("ENOENT")]).toEqual(["azure_workload_identity_token_unreadable", false]);
   });
+
+  test("redaction: a refusal's message carries only the HTTP status and a validated numeric AADSTS code, never response text", async () => {
+    const SENSITIVE = "SENSITIVE-trace-7f3a eyJhbGciOi.secret.sig tenant=contoso.example user@example.com";
+    const refuse = async (body: string, status = 401) => {
+      const r = recorder(() => new Response(body, { status }));
+      const get = workloadIdentityToken({ env: WI, fetch: r.f, readFile: async () => "secret-assertion" });
+      return (await get().then(() => null, (e: AzureCredentialError) => e))!;
+    };
+    const cases: Array<[string, string]> = [
+      // free-text fields only: status alone
+      [JSON.stringify({ error: SENSITIVE, error_description: SENSITIVE, trace_id: SENSITIVE }), "(http 401)"],
+      // non-numeric or out-of-range error codes are ignored
+      [JSON.stringify({ error: SENSITIVE, error_codes: [SENSITIVE] }), "(http 401)"],
+      [JSON.stringify({ error_codes: ["70021"] }), "(http 401)"],
+      [JSON.stringify({ error_codes: [1.5] }), "(http 401)"],
+      [JSON.stringify({ error_codes: [-1] }), "(http 401)"],
+      [JSON.stringify({ error_codes: [1e12] }), "(http 401)"],
+      [JSON.stringify({ error_codes: { 0: 70021 } }), "(http 401)"],
+      [JSON.stringify(null), "(http 401)"],
+      [SENSITIVE, "(http 401)"],                                                   // not JSON
+      // a valid numeric code is kept, the free text beside it is not
+      [JSON.stringify({ error: SENSITIVE, error_description: SENSITIVE, error_codes: [700016, 1] }), "(http 401, AADSTS700016)"],
+    ];
+    for (const [body, want] of cases) {
+      const err = await refuse(body);
+      expect(err.code).toBe("azure_workload_identity_refused");
+      expect(err.message).toContain(want);
+      for (const leak of ["SENSITIVE", "eyJhbGciOi", "contoso", "@example.com", "secret-assertion", "invalid_client"]) expect(err.message).not.toContain(leak);
+    }
+  });
 });
 
 describe("managed identity", () => {

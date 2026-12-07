@@ -127,8 +127,14 @@ export function workloadIdentityToken(inputs: AzureCredentialInputs): () => Prom
       });
     } catch { throw timedOut("Microsoft Entra token endpoint"); }
     if (!res.ok) {
-      let code = `http_${res.status}`;
-      try { const b = (await res.json()) as { error?: string; error_codes?: number[] }; code = b.error_codes?.length ? `AADSTS${b.error_codes[0]}` : b.error ?? code; } catch { /* body not JSON */ }
+      // Only the HTTP status and a validated numeric AADSTS code reach the message: the response's free-text fields
+      // (error, error_description, trace ids) are never copied, so nothing the endpoint returns can leak through logs.
+      let code = `http ${res.status}`;
+      try {
+        const first = ((await res.json()) as { error_codes?: unknown })?.error_codes;
+        const n = Array.isArray(first) ? first[0] : undefined;
+        if (typeof n === "number" && Number.isSafeInteger(n) && n > 0 && n < 1e8) code += `, AADSTS${n}`;
+      } catch { /* body not JSON */ }
       throw Object.assign(new AzureCredentialError("azure_workload_identity_refused",
         `Microsoft Entra refused the workload identity token exchange (${code}). Check the federated credential on the managed identity / app registration matches this cluster's OIDC issuer and service account subject.`), { retryable: res.status >= 500 || res.status === 408 || res.status === 429 });
     }
