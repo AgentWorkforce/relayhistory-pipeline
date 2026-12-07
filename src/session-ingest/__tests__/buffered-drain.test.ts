@@ -1694,6 +1694,61 @@ describe("buffered drain materialization (FULL-seeded index)", () => {
     expect(proof).toMatchObject({ ok: true, superseded_later: 1, winners_digest_unproven: 0 });
   });
 
+  test("a later winner exempts only its own session: the same record and revision in another touched session is unexpected", async () => {
+    for (const dup of [false, true]) {
+      const store = await scratch();
+      await fullSlots(store, [{ id: "r", rev: 2 }, { id: "b", rev: 1, session: "sess-2" }]);
+      // The bound later winner (as above): r@7 in sess-1, its digest carried by a withheld staged line.
+      await writeGroups({ store, keyRoot: ROOT }, { ...TENANT, originId: ORIGIN, batchDigest: sha("live-7") }, [group("claude", "sess-1", [{ id: "r", rev: 7 }])], new Date(RECEIVED));
+      await seedIndex(store, [{ recordId: "r", revision: 7, revisionId: "r:r7", digest: sha("r:7"), sessionKey: SESS1, epoch: 0, resets: 0 }]);
+      // sess-2 is touched by the backlog (b), so the verifier judges its every canonical line.
+      await stage(store, [group("claude", "sess-1", [{ id: "r", rev: 2 }, { id: "r", rev: 7 }]), group("claude", "sess-2", [{ id: "b", rev: 1 }])], { keep: [[0], [0]] });
+      // The negative: an identical r@7 line in sess-2, after the baseline. Same record, same revision, same bytes.
+      const baseline = await snapshotCanonical({ store, keyRoot: ROOT, orgId: TENANT.orgId, decompress }, deps(store));
+      if (dup) await writeGroups({ store, keyRoot: ROOT }, { ...TENANT, originId: ORIGIN, batchDigest: sha("dup-7") }, [group("claude", "sess-2", [{ id: "r", rev: 7 }])], new Date(RECEIVED));
+      await run(store);
+      for (const proof of [await verify(store), await verifyDrainMaterialization({ store, keyRoot: ROOT, orgId: TENANT.orgId, decompress, baseline }, deps(store))]) {
+        expect(proof).toMatchObject({ superseded_later: 1, exact: 1 });
+        if (!dup) {
+          expect(proof.failures).toEqual([]);
+          expect(proof.ok).toBe(true);
+        } else {
+          expect(proof.ok).toBe(false);
+          expect(proof.failures).toEqual([{ kind: "unexpected", ref: sha(JSON.stringify([JSON.stringify([TENANT.orgId, TENANT.workspaceId, TENANT.userId, ORIGIN, "claude", "sess-2"]), "r", 7])) }]);
+        }
+      }
+    }
+  });
+
+  test("a live pointer naming another session's manifest is refused (unreadable), never followed to that session's bytes", async () => {
+    for (const forge of ["control", "manifest_key", "manifest_key_and_started_at"] as const) {
+      const store = await scratch();
+      await fullSlots(store, [{ id: "a", rev: 1 }, { id: "b", rev: 1, session: "sess-2" }]);
+      await stage(store, [group("claude", "sess-1", [{ id: "a", rev: 1 }]), group("claude", "sess-2", [{ id: "b", rev: 1 }])]);
+      await run(store);
+      expect(await verify(store)).toMatchObject({ ok: true, exact: 2 });
+      const pointers = (await allKeys(store, `${ROOT}/${TENANT.orgId}/live-sessions`)).filter((k) => k.endsWith(".json"));
+      const p1 = pointers.find((k) => k.endsWith("/s=sess-1.json"))!, p2 = pointers.find((k) => k.endsWith("/s=sess-2.json"))!;
+      const one = await readJson(store, p1), two = await readJson(store, p2);
+      expect(one.manifest_key).not.toEqual(two.manifest_key);
+      // sess-2's pointer redirected to sess-1's manifest (only the key, or the key and its started_at).
+      if (forge !== "control") {
+        const forged = { ...two, manifest_key: one.manifest_key, ...(forge === "manifest_key_and_started_at" ? { started_at: one.started_at } : {}) };
+        await store.put(objectKey(p2), enc.encode(JSON.stringify(forged)));
+      }
+      const proof = await verify(store);
+      if (forge === "control") {
+        expect(proof).toMatchObject({ ok: true, exact: 2 });
+        continue;
+      }
+      expect(proof.ok).toBe(false);
+      // sess-2 is unreadable (fails closed); sess-1's bytes never count as sess-2's.
+      expect(proof.counts.unreadable).toBe(1);
+      expect(proof.exact).toBe(1);
+      await expect(snapshotCanonical({ store, keyRoot: ROOT, orgId: TENANT.orgId, decompress }, deps(store))).rejects.toThrow("chunk_invalid");
+    }
+  });
+
   test("a slot-form winner with canonical bytes at its revision that no staged line binds to its digest is refused", async () => {
     const store = await scratch();
     // SQL's slot names (1, sha("w:1")); the only staged line for w carries another digest (a rejected candidate), and
