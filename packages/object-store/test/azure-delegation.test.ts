@@ -2,7 +2,7 @@
  * User delegation SAS and the shared request authorizer (offline). The signature is recomputed independently with
  * node:crypto over the 2020-12-06+ 24-field string-to-sign; a fake Get User Delegation Key endpoint stands in for Azure.
  */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vitest";
 import { createHmac } from "node:crypto";
 import { azureAuthorizeRequest, createAzureBlobStore } from "../src/azure.ts";
 import { getUserDelegationKey, signUserDelegationSas, type UserDelegationKey } from "../src/azure-delegation.ts";

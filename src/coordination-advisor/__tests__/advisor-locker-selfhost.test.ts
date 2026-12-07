@@ -21,6 +21,9 @@ const KEYS = [
   "LOCKER_AZURE_ACCOUNT", "LOCKER_AZURE_ACCOUNT_KEY", "RELAYHISTORY_SELFHOST_PIPELINE_CONSUMER", "RELAYHISTORY_SELFHOST_INGEST",
   "RELAYHISTORY_SELFHOST_READ_API", "PIPELINE_ORG_FROM_PREFIX", "PIPELINE_ORG_ID", "PIPELINE_KEY_PREFIX", "TENANT_ORG_ID",
   "AWS_LAMBDA_FUNCTION_NAME", "SEARCH_INDEX_BACKEND",
+  // Azure credential selection: cleared between cases so no ambient identity or SAS socket leaks into an expectation.
+  "LOCKER_AZURE_AUTH", "LOCKER_AZURE_SAS_SOCKET", "AZURE_FEDERATED_TOKEN_FILE", "AZURE_CLIENT_ID", "AZURE_TENANT_ID",
+  "IDENTITY_ENDPOINT", "IDENTITY_HEADER", "AZURE_AUTHORITY_HOST", "AZURE_STORAGE_TOKEN_SCOPE",
 ] as const;
 const saved = Object.fromEntries(KEYS.map((k) => [k, process.env[k]]));
 const roots: string[] = [];
@@ -117,9 +120,13 @@ describe("coordination advisor with an fs or azure Locker", () => {
     delete (fsNoBucket as Record<string, string | undefined>).LOCKER_BUCKET;
     setEnv(fsNoBucket);
     expect(() => workerBindings(opts)).toThrow();
+    // A missing account key is an error only when Shared Key is explicitly selected. Unset (default) falls through the
+    // credential chain to Entra (workload or managed identity), which needs no key: that positive is asserted below.
     const { LOCKER_AZURE_ACCOUNT_KEY: _, ...azureNoKey } = azureAdvisorEnv();
+    setEnv({ ...azureNoKey, LOCKER_AZURE_AUTH: "shared-key" });
+    expect(() => workerBindings(opts)).toThrow("LOCKER_AZURE_AUTH=shared-key requires LOCKER_AZURE_ACCOUNT_KEY");
     setEnv(azureNoKey);
-    expect(() => workerBindings(opts)).toThrow();
+    expect(() => workerBindings(opts)).not.toThrow();
     const { PIPELINE_ORG_FROM_PREFIX: __, ...azureNoTenant } = azureAdvisorEnv();
     setEnv(azureNoTenant);
     expect(() => workerBindings(opts)).toThrow("TENANT_ORG_ID");
