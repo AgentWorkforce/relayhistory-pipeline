@@ -4,12 +4,12 @@ import { PGlite } from "@electric-sql/pglite";
 import { btree_gin } from "@electric-sql/pglite/contrib/btree_gin";
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import { ObjectStoreError, objectKey, readAll, type ObjectStore } from "../../shared/vendor.ts";
-import { applyFenceChange, entryForgotten, fenceEpoch, isDeleted, isDeletedForAdmission, newFence, revisionShard, s3ControlMirror, s3LedgerKeys, s3LedgerObjects, sessionKeyHash, type FenceDoc } from "../ledger-s3.ts";
+import { applyFenceChange, entryForgotten, fenceEpoch, isDeleted, isDeletedForAdmission, newFence, orgFenceAuthorityKey, revisionShard, s3ControlMirror, s3LedgerKeys, s3LedgerObjects, sessionKeyHash, type FenceDoc } from "../ledger-s3.ts";
 import type { OrderedControlInput } from "../ledger.ts";
 import { SLOTS_ORG_READ_MAX_ROWS, backfillUploadFences, backfillUserQueries, readBackfillFingerprint, scopedSql, type BackfillOptions, type BackfillSql } from "../upload-fence-backfill.ts";
 import { DB_HEARTBEAT_MS, parseBackfillArgs, redactedReason, runBackfill } from "../../../scripts/upload-fence-backfill.ts";
 import { TOOL_HOME_RECHECK_MS, toolLedgerBucket } from "../ledger-tool-store.ts";
-import { MARKER_CONTROLS_SQL, MARKER_REVISION_ROWS_SQL, MARKER_SLOT_ROWS_SQL } from "../fence-authority-marker.ts";
+import { MARKER_ATTESTATIONS, MARKER_CONTROLS_SQL, MARKER_REVISION_ROWS_SQL, MARKER_SLOT_ROWS_SQL, markerRunPassed, runFenceAuthorityMarker } from "../fence-authority-marker.ts";
 import { applySupabaseSchema } from "./pglite-schema.ts";
 import { isLedgerKey, ledgerHomeKey, ledgerRoutedStore } from "../ledger-store.ts";
 import { scratchStore } from "./support.ts";
@@ -1561,4 +1561,102 @@ describe("a relocated ledger (INGEST_LEDGER_BUCKET, docs/ledger-relocation.md): 
     expect([await allKeys(locker), await allKeys(ledger)]).toEqual(before);
     expect(before[1]).toEqual([]);
   });
+});
+
+
+test("empty-ledger cohort reads migrated tables in one read-only snapshot and refuses mixed writes", async () => {
+  const empty = { ...A, orgId: "11111111-2222-4333-8444-555555555555" };
+  const other = { ...C, orgId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" };
+  const store = scratch();
+  const now = Date.now();
+  const statements: string[] = [];
+  const run = (execute: boolean) => {
+    statements.length = 0;
+    return runFenceAuthorityMarker({
+      orgs: [other.orgId, empty.orgId], keyRoot: ROOT, store, execute,
+      attested: execute ? MARKER_ATTESTATIONS : [], now: () => now,
+      sql: { query: async (text, params) => { statements.push(text); return q(text, params ?? []); } },
+      evidence: {
+        emptyLedger: true, rearmMaxAgeMs: 60_000,
+        rearm: { orgs: null, bucket: "synthetic-locker", ledgerBucket: null, writer: { namespace: "test", cronJobName: "test" },
+          revisions: { imageDigests: [`sha256:${hex("a")}`] } },
+      },
+      sweeperPass: async () => ({ ok: true, ageMs: 1, receipt: { finishedAtMs: now - 1 } as never }),
+    });
+  };
+  const verifyMixed = async () => {
+    expect(await run(true)).toMatchObject({
+      sql: "not_empty", orgs_written: 0,
+      org_results: {
+        org_0: { verdict: "refused", code: "marker_cohort_refused" },
+        org_1: { verdict: "refused", code: "marker_sql_not_empty" },
+      },
+    });
+    for (const org of [empty, other]) expect(await store.head(objectKey(orgFenceAuthorityKey(ROOT, org.orgId)))).toBeUndefined();
+  };
+
+  expect(markerRunPassed(await run(false))).toBe(true);
+  expect(statements.filter((statement) => statement.startsWith("BEGIN"))).toEqual(["BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"]);
+  expect(statements.at(-1)).toBe("ROLLBACK");
+
+  const origin = "origin-1", batchId = "empty-marker-test", claim = "00000000-0000-4000-8000-000000000001";
+  await batch(other, origin, batchId);
+  try {
+    await q("UPDATE sessions.ingest_batches SET publication_state = 'buffered' WHERE org_id = $1", [other.orgId]);
+    await verifyMixed();
+    await q("UPDATE sessions.ingest_batches SET publication_state = 'canonical' WHERE org_id = $1", [other.orgId]);
+    await q(`INSERT INTO sessions.ingest_claim_attempts (claim_token, org_id, workspace_id, user_id, origin_id, batch_id, digest, epochs)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,'[]')`, [claim, other.orgId, other.workspaceId, other.userId, origin, batchId, hex("a")]);
+    await q(`INSERT INTO sessions.ingest_stage_intents (stage_token, claim_token, org_id, workspace_id, user_id, origin_id, batch_id, digest,
+      stage_key, stage_sha256, stage_bytes, group_ordinals, reset_epoch, expires_at)
+      VALUES ($1,$1,$2,$3,$4,$5,$6,$7,'synthetic-stage',$7,42,'[]',0,now())`,
+      [claim, other.orgId, other.workspaceId, other.userId, origin, batchId, hex("a")]);
+    await verifyMixed();
+  } finally {
+    await q("DELETE FROM sessions.ingest_stage_intents WHERE claim_token = $1", [claim]);
+    await q("DELETE FROM sessions.ingest_claim_attempts WHERE claim_token = $1", [claim]);
+    await q("DELETE FROM sessions.ingest_batches WHERE org_id = $1", [other.orgId]);
+  }
+  await slot(other, origin, "empty-marker-unowned", null, null, null, null, null);
+  await verifyMixed();
+  await q("DELETE FROM sessions.ingest_lazy_native_slots WHERE org_id = $1", [other.orgId]);
+  await del(other, origin, "claude", "historical-deletion");
+  await verifyMixed();
+  await q("DELETE FROM sessions.upload_deletions WHERE org_id = $1", [other.orgId]);
+  const written = await run(true);
+  expect(markerRunPassed(written)).toBe(true);
+  expect(written.org_results).toEqual({ org_0: { verdict: "written" }, org_1: { verdict: "written" } });
+});
+
+
+test("buffered marker checks the revisions for each org even when their record identities are identical", async () => {
+  const first = { ...A, orgId: "11111111-2222-4333-8444-555555555555" };
+  const second = { ...A, orgId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" };
+  const orgs = [first.orgId, second.orgId];
+  const store = scratch();
+  const origin = "origin-1", record = "same-record", session = "same-session";
+  await rev(first, origin, record, 1, "claude", session);
+  await rev(second, origin, record, 2, "claude", session);
+  await run(store, { orgs: [first.orgId] });
+  const { fingerprint } = await readBackfillFingerprint(recordingSql([]), orgs);
+  const now = Date.now();
+  const marker = () => runFenceAuthorityMarker({
+    orgs, keyRoot: ROOT, store, execute: true, attested: MARKER_ATTESTATIONS, now: () => now,
+    sql: recordingSql([]),
+    evidence: {
+      catchupCreatedMs: now - 1000, fingerprint, revisionsWritten: 2, rearmMaxAgeMs: 60_000,
+      rearm: { orgs: null, bucket: "synthetic-locker", ledgerBucket: null, writer: { namespace: "test", cronJobName: "test" },
+        revisions: { imageDigests: [`sha256:${hex("a")}`] } },
+    },
+    sweeperPass: async () => ({ ok: true, ageMs: 1, receipt: { finishedAtMs: now - 1 } as never }),
+  });
+  expect((await marker()).org_results).toEqual({
+    org_0: { verdict: "refused", code: "marker_cohort_refused" },
+    org_1: { verdict: "refused", code: "revision_layout_incomplete" },
+  });
+  expect(await store.head(objectKey(orgFenceAuthorityKey(ROOT, first.orgId)))).toBeUndefined();
+  await run(store, { orgs: [second.orgId] });
+  const written = await marker();
+  expect(markerRunPassed(written)).toBe(true);
+  expect(written.population).toMatchObject({ revision_rows: 2, expected: 2, covered: 2 });
 });
