@@ -124,6 +124,39 @@ test("a window keeps only in-window rows wanted, and regenerates exactly those",
   await expectParity(f, T0 + 4000);
 }, 30_000);
 
+test("relationship evidence refs stay private in both whole and streamed raw output", async () => {
+  const at = new Date(T0).toISOString();
+  const f = await fixture([{
+    machine: "machine:0",
+    record: {
+      kind: "relationship",
+      origin_id: "capacity:machine:0",
+      record_id: "edge-1",
+      revision: "1",
+      operation: "upsert",
+      received_at: at,
+      payload: {
+        relationship_uid: "edge-1",
+        child_session_id: "child-1",
+        relationship: "subagent",
+        evidence_kind: "tool_use",
+        evidence_ref: "tool-use-private",
+        spawned_at_ms: T0,
+        updated_ms: T0,
+      },
+    },
+  }]);
+  const w = await whole(f);
+  const wholeRelationship = w.projectionRows.find((row) => row.table === "session_relationships");
+  expect(wholeRelationship?.row).not.toHaveProperty("evidence_ref");
+
+  const s = await streamCanonicalScope(SCOPE, await admitted(f), f.streamDeps, UNLIMITED, VERSION, 0);
+  const streamed: Array<{ table: string; row: Record<string, unknown> }> = [];
+  await s.facts(10, async ({ projectionRows }) => { streamed.push(...projectionRows); });
+  const streamedRelationship = streamed.find((row) => row.table === "session_relationships");
+  expect(streamedRelationship?.row).not.toHaveProperty("evidence_ref");
+}, 30_000);
+
 test("lead note 4: a cross-group (ts, event_id) tie orders by group, not by fold position", async () => {
   // machine:1's manifest owns the earliest direct line, so its group projects
   // first, although machine:0's tied line comes first in fold order.

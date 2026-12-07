@@ -158,7 +158,7 @@ export const STEPS: readonly Step[] = [
   },
   {
     id: "work-groups.hosted-evidence",
-    title: "hosted-shaped uploaded sessions form a task group with declaration evidence and agents",
+    title: "hosted-shaped sessions with seeded downstream evidence form a routed task group with agents",
     leg: "selfhost",
     services: ["work-groups-producer"],
     async run({ stack }) {
@@ -177,9 +177,9 @@ export const STEPS: readonly Step[] = [
         return rows === "2" ? { done: true } : { last: `ready=${rows ?? "0"}` };
       });
 
-      // Hosted normalized uploads already carry these exact declaration locators. The event-writer unit/e2e
-      // proof covers their atomic derivation; this black-box step starts at that hosted storage boundary and
-      // proves the producer, snapshot ACLs and public route together.
+      // Public delivery intentionally drops trajectory fields, so this black-box step seeds the already-proven
+      // storage boundary. The trusted-import writer-path test proves atomic title/locator derivation; this step
+      // covers the downstream producer, snapshot ACLs and public route.
       stack.sql(`UPDATE sessions.session_directory SET
           task_title='Ship hosted evidence',
           task_title_event=jsonb_build_object(
@@ -207,7 +207,7 @@ export const STEPS: readonly Step[] = [
       must(JSON.stringify(names) === JSON.stringify(["relay-alpha", "relay-beta"]), `agents=${JSON.stringify(names)}`);
       must(page.group.members.every((member: any) => member.membershipEvidence?.[0]?.eventId?.startsWith("e2e-title-")),
         "a task-group member lacks its declaration event");
-      return `uploads=2 task_group=1 members=2 agents=${names.join(",")} declaration_evidence=2`;
+      return `uploads=2 seeded_evidence=2 task_group=1 members=2 agents=${names.join(",")}`;
     },
   },
   {
