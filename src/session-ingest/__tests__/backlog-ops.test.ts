@@ -45,6 +45,7 @@ import {
   backlogOpsNoHeadParity,
   backlogOpsReceipt,
   backlogOpsRearm,
+  BACKLOG_OPS_REARM_MAX_AGE_LIMIT_SECONDS,
   backlogOpsRevisionsSince,
   backlogOpsRole,
   backlogOpsRunName,
@@ -671,10 +672,10 @@ test("workflow: dispatch inputs, gates, one credential step, OIDC, protected var
   // Only the operate job may mint an OIDC token.
   expect(code_.match(/id-token: write/g)?.length).toBe(1);
   expect(yml).toContain("id-token: write");
-  // Five secrets, all only in the one credential step: the owner URL (database tools only), the org scope (a
-  // secret, never a variable, so this public repository's logs mask the org ids), presence-dry's session id, Path B's
-  // allow-list (export and drain modes only) and the re-arm sweeper's org scope (marker modes only).
-  expect(yml.match(/secrets\./g)?.length).toBe(5);
+  // Four secrets, all only in the one credential step: the owner URL (database tools only), the org scope (a
+  // secret, never a variable, so this public repository's logs mask the org ids), presence-dry's session id and Path
+  // B's allow-list (export and drain modes only). The re-arm sweeper needs no org list, so no secret.
+  expect(yml.match(/secrets\./g)?.length).toBe(4);
   expect(yml).toContain("BACKLOG_OPS_ORGS: ${{ secrets.BACKLOG_OPS_ORGS }}");
   expect(yml).not.toContain("vars.BACKLOG_OPS_ORGS");
   expect(yml).toContain("SUPABASE_MIGRATION_OWNER_URL: ${{ (startsWith(inputs.mode, 'backfill-') || startsWith(inputs.mode, 'export-') || startsWith(inputs.mode, 'marker-') || inputs.mode == 'presence-dry') && secrets.SUPABASE_MIGRATION_OWNER_URL || '' }}");
@@ -1441,7 +1442,7 @@ test("marker argv: sorted orgs, the read-only database, the key and ATTEST token
 
 const REARM_ENV = {
   BACKLOG_OPS_REARM_NAMESPACE: "sessions", BACKLOG_OPS_REARM_CRONJOB: "rearm-sweeper", BACKLOG_OPS_REARM_IMAGE_DIGESTS: `sha256:${"a".repeat(64)}`,
-  BACKLOG_OPS_REARM_MAX_AGE_SECONDS: "3600", BACKLOG_OPS_REARM_ORGS: "all",
+  BACKLOG_OPS_REARM_MAX_AGE_SECONDS: "900",
 };
 
 test("marker catch-up created_at and the sweeper expectation: required for the marker modes, refused for every other", () => {
@@ -1452,9 +1453,14 @@ test("marker catch-up created_at and the sweeper expectation: required for the m
     for (const bad of ["", "0", "-1", "1.5", " 1", String(now), String(SINCE), String(SINCE - 1)])
       expect(codeSync(() => backlogOpsCatchupCreated({ BACKLOG_OPS_CATCHUP_CREATED_MS: bad }, d, SINCE, now))).toBe("backlog_ops_catchup_created");
     expect(codeSync(() => backlogOpsCatchupCreated({ BACKLOG_OPS_CATCHUP_CREATED_MS: String(CREATED) }, d, null, now))).toBe("backlog_ops_catchup_created");
-    expect(backlogOpsRearm(REARM_ENV, d)).toEqual({ orgs: null, namespace: "sessions", cronJobName: "rearm-sweeper", imageDigests: [`sha256:${"a".repeat(64)}`], maxAgeMs: 3_600_000 });
-    expect(backlogOpsRearm({ ...REARM_ENV, BACKLOG_OPS_REARM_ORGS: `${ORG2},${ORG1}` }, d)!.orgs).toEqual([ORG1, ORG2]);
-    for (const [k, bad] of [["BACKLOG_OPS_REARM_ORGS", ""], ["BACKLOG_OPS_REARM_ORGS", "ALL"], ["BACKLOG_OPS_REARM_ORGS", `${ORG1},${ORG1}`], ["BACKLOG_OPS_REARM_ORGS", "org-a"],
+    expect(backlogOpsRearm(REARM_ENV, d)).toEqual({ namespace: "sessions", cronJobName: "rearm-sweeper", imageDigests: [`sha256:${"a".repeat(64)}`], maxAgeMs: 900_000 });
+    // No org list: the expectation never carries one (the receipt's storage scope says which orgs a pass covered).
+    expect(backlogOpsRearm(REARM_ENV, d)).not.toHaveProperty("orgs");
+    // The max age is capped at BACKLOG_OPS_REARM_MAX_AGE_LIMIT_SECONDS (1800; production 900): the boundary is accepted.
+    expect(BACKLOG_OPS_REARM_MAX_AGE_LIMIT_SECONDS).toBe(1800);
+    expect(backlogOpsRearm({ ...REARM_ENV, BACKLOG_OPS_REARM_MAX_AGE_SECONDS: "1800" }, d)!.maxAgeMs).toBe(1_800_000);
+    expect(backlogOpsRearm({ ...REARM_ENV, BACKLOG_OPS_REARM_MAX_AGE_SECONDS: "60" }, d)!.maxAgeMs).toBe(60_000);
+    for (const [k, bad] of [["BACKLOG_OPS_REARM_MAX_AGE_SECONDS", "1801"], ["BACKLOG_OPS_REARM_MAX_AGE_SECONDS", "3600"], ["BACKLOG_OPS_REARM_MAX_AGE_SECONDS", "86400"],
       ["BACKLOG_OPS_REARM_NAMESPACE", ""], ["BACKLOG_OPS_REARM_NAMESPACE", "Sessions"], ["BACKLOG_OPS_REARM_CRONJOB", "-x"], ["BACKLOG_OPS_REARM_IMAGE_DIGESTS", ""],
       ["BACKLOG_OPS_REARM_IMAGE_DIGESTS", "sha256:abc"], ["BACKLOG_OPS_REARM_IMAGE_DIGESTS", `sha256:${"a".repeat(64)},sha256:${"a".repeat(64)}`],
       ["BACKLOG_OPS_REARM_MAX_AGE_SECONDS", "59"], ["BACKLOG_OPS_REARM_MAX_AGE_SECONDS", "86401"], ["BACKLOG_OPS_REARM_MAX_AGE_SECONDS", ""]] as const)
@@ -1465,7 +1471,7 @@ test("marker catch-up created_at and the sweeper expectation: required for the m
     expect(backlogOpsCatchupCreated({}, d, SINCE, now)).toBeNull();
     expect(codeSync(() => backlogOpsCatchupCreated({ BACKLOG_OPS_CATCHUP_CREATED_MS: String(CREATED) }, d, SINCE, now))).toBe("backlog_ops_catchup_created");
     expect(backlogOpsRearm({}, d)).toBeNull();
-    expect(codeSync(() => backlogOpsRearm({ BACKLOG_OPS_REARM_ORGS: "all" }, d))).toBe("backlog_ops_rearm_unexpected");
+    for (const k of Object.keys(REARM_ENV)) expect(codeSync(() => backlogOpsRearm({ [k]: (REARM_ENV as Record<string, string>)[k] }, d))).toBe("backlog_ops_rearm_unexpected");
   }
 });
 
@@ -1483,8 +1489,8 @@ test("the credential step, marker stdin: the catch-up's fingerprint, the revisio
   const d = backlogOpsDispatch(env, true);
   const got = backlogOpsMarkerStdin(env, d, read)!;
   expect(got).toEqual({ fingerprint: catchupOk.fingerprint, revisionsWritten: 2 * 4000,
-    rearm: { orgs: null, bucket: target.BACKLOG_OPS_BUCKET, ledgerBucket: null, namespace: "sessions", cronJobName: "rearm-sweeper",
-      imageDigests: [`sha256:${"a".repeat(64)}`], maxAgeMs: 3_600_000 } });
+    rearm: { bucket: target.BACKLOG_OPS_BUCKET, ledgerBucket: null, namespace: "sessions", cronJobName: "rearm-sweeper",
+      imageDigests: [`sha256:${"a".repeat(64)}`], maxAgeMs: 900_000 } });
   const ledgerEnv = { ...env, BACKLOG_OPS_LEDGER_BUCKET: "96bulls-ledger-000000000000", BACKLOG_OPS_LEDGER_REGION: "us-east-1" };
   expect(backlogOpsMarkerStdin(ledgerEnv, d, read)!.rearm.ledgerBucket).toBe("96bulls-ledger-000000000000");
   // The ATTEST clause names another scope than the run's: refused before any credential.
@@ -1720,6 +1726,15 @@ test("verify_after: drain-execute only, exactly 'on', never with max_objects; ty
   expect(backlogOpsToolArgs(off, t).args).not.toContain("--verify-after");
   const offReceipt = backlogOpsReceipt(off, "9", 0, JSON.stringify(drained));
   expect("verify_after" in offReceipt || "verified" in offReceipt).toBe(false);
+});
+
+test("the workflow passes the four re-arm variables to the marker modes only, and no re-arm secret at all", () => {
+  const yml = readFileSync(fileURLToPath(new URL("../../../.github/workflows/backlog-ops.yml", import.meta.url)), "utf8");
+  expect(yml).not.toContain("BACKLOG_OPS_REARM_ORGS");
+  expect(yml).not.toMatch(/secrets\.BACKLOG_OPS_REARM/u);
+  for (const k of ["NAMESPACE", "CRONJOB", "IMAGE_DIGESTS", "MAX_AGE_SECONDS"])
+    expect(yml).toContain(`BACKLOG_OPS_REARM_${k}: \${{ startsWith(inputs.mode, 'marker-') && vars.BACKLOG_OPS_REARM_${k} || '' }}`);
+  expect(yml.split("\n").filter((l) => /^\s+BACKLOG_OPS_REARM_[A-Z_]+:/u.test(l))).toHaveLength(4);
 });
 
 test("the workflow offers verify-dry and passes the verify_after input to the gate (and nowhere else)", () => {

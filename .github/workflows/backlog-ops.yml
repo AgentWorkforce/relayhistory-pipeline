@@ -322,13 +322,13 @@ jobs:
           BACKLOG_OPS_CATCHUP_CREATED_MS: ${{ steps.recheck.outputs.catchup_created_ms }}
           # The serving re-arm sweeper the marker proves live (src/session-ingest/backlog-ops.ts backlogOpsRearm), set on
           # BOTH protected environments from the deployed CronJob, never at repository scope: namespace, CronJob, trusted
-          # image digests and the receipt's maximum age (variables), and its effective INGEST_REARM_ORGS (a SECRET:
-          # `all`, or org UUIDs). Marker modes only; every other mode gets them empty and refuses them set.
+          # image digests and the receipt's maximum age (variables; at most 1800 s). No org list: the tool reads the
+          # target org's own pass receipt, or the every-org one when the org's own is absent or stale. Marker modes only;
+          # every other mode gets them empty and refuses them set.
           BACKLOG_OPS_REARM_NAMESPACE: ${{ startsWith(inputs.mode, 'marker-') && vars.BACKLOG_OPS_REARM_NAMESPACE || '' }}
           BACKLOG_OPS_REARM_CRONJOB: ${{ startsWith(inputs.mode, 'marker-') && vars.BACKLOG_OPS_REARM_CRONJOB || '' }}
           BACKLOG_OPS_REARM_IMAGE_DIGESTS: ${{ startsWith(inputs.mode, 'marker-') && vars.BACKLOG_OPS_REARM_IMAGE_DIGESTS || '' }}
           BACKLOG_OPS_REARM_MAX_AGE_SECONDS: ${{ startsWith(inputs.mode, 'marker-') && vars.BACKLOG_OPS_REARM_MAX_AGE_SECONDS || '' }}
-          BACKLOG_OPS_REARM_ORGS: ${{ startsWith(inputs.mode, 'marker-') && secrets.BACKLOG_OPS_REARM_ORGS || '' }}
         run: bun scripts/backlog-ops.ts
       - name: Publish the counts-only receipt
         if: always()

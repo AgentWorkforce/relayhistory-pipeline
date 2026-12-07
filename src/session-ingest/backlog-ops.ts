@@ -540,13 +540,20 @@ export function backlogOpsCatchupCreated(env: Record<string, string | undefined>
  * The serving re-arm sweeper the marker proves live (rearm-sweeper-receipt.ts RearmPassExpectation), from the execute
  * and dry environments' protected configuration, never from the store: the variables BACKLOG_OPS_REARM_NAMESPACE and
  * BACKLOG_OPS_REARM_CRONJOB (DNS names), BACKLOG_OPS_REARM_IMAGE_DIGESTS (comma-separated `sha256:<64 hex>`, at least
- * one), BACKLOG_OPS_REARM_MAX_AGE_SECONDS (digits, 60 to 86400), and the secret BACKLOG_OPS_REARM_ORGS, the sweeper's
- * effective INGEST_REARM_ORGS: `all` for every org, else lowercase org UUIDs (a secret, like BACKLOG_OPS_ORGS). Its
- * buckets are the run's: BACKLOG_OPS_BUCKET and, when set, BACKLOG_OPS_LEDGER_BUCKET. Marker modes require all of it
+ * one), and BACKLOG_OPS_REARM_MAX_AGE_SECONDS (digits, 60 to BACKLOG_OPS_REARM_MAX_AGE_LIMIT_SECONDS). No org list:
+ * freshSweeperPass reads which orgs a pass covered from where its receipt is stored (the org's own scope, else `.all`),
+ * and the short maximum age bounds how long a receipt outlives a narrowed sweeper. Its buckets are the run's:
+ * BACKLOG_OPS_BUCKET and, when set, BACKLOG_OPS_LEDGER_BUCKET. Marker modes require all of it
  * (backlog_ops_rearm_expectation); every other mode refuses any of it set (backlog_ops_rearm_unexpected).
  */
-export interface BacklogOpsRearm { orgs: string[] | null; namespace: string; cronJobName: string; imageDigests: string[]; maxAgeMs: number }
-const REARM_VARS = ["BACKLOG_OPS_REARM_NAMESPACE", "BACKLOG_OPS_REARM_CRONJOB", "BACKLOG_OPS_REARM_IMAGE_DIGESTS", "BACKLOG_OPS_REARM_MAX_AGE_SECONDS", "BACKLOG_OPS_REARM_ORGS"] as const;
+export interface BacklogOpsRearm { namespace: string; cronJobName: string; imageDigests: string[]; maxAgeMs: number }
+/**
+ * The longest BACKLOG_OPS_REARM_MAX_AGE_SECONDS accepted (production uses 900). A receipt proves only that its pass
+ * ran within the max age: a sweeper that stops covering an org stops writing that org's (or `.all`'s) receipt, so the
+ * last one ages out this long after the last covering pass (old-template Jobs: docs/backlog-ops-workflow.md).
+ */
+export const BACKLOG_OPS_REARM_MAX_AGE_LIMIT_SECONDS = 1800;
+const REARM_VARS = ["BACKLOG_OPS_REARM_NAMESPACE", "BACKLOG_OPS_REARM_CRONJOB", "BACKLOG_OPS_REARM_IMAGE_DIGESTS", "BACKLOG_OPS_REARM_MAX_AGE_SECONDS"] as const;
 const DNS = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/u;
 export function backlogOpsRearm(env: Record<string, string | undefined>, d: Pick<BacklogOpsDispatch, "mode">): BacklogOpsRearm | null {
   const v = Object.fromEntries(REARM_VARS.map((k) => [k, (env[k] ?? "").trim()])) as Record<(typeof REARM_VARS)[number], string>;
@@ -556,18 +563,11 @@ export function backlogOpsRearm(env: Record<string, string | undefined>, d: Pick
   }
   const digests = v.BACKLOG_OPS_REARM_IMAGE_DIGESTS.split(",");
   const age = v.BACKLOG_OPS_REARM_MAX_AGE_SECONDS;
-  let orgs: string[] | null = null;
-  if (v.BACKLOG_OPS_REARM_ORGS !== "all") {
-    const parts = v.BACKLOG_OPS_REARM_ORGS.split(",");
-    if (v.BACKLOG_OPS_REARM_ORGS === "" || parts.length > BACKLOG_OPS_MAX_ORGS || !parts.every((o) => ORG_UUID.test(o)) || new Set(parts).size !== parts.length)
-      refuse("backlog_ops_rearm_expectation");
-    orgs = [...parts].sort();
-  }
   if (!DNS.test(v.BACKLOG_OPS_REARM_NAMESPACE) || !DNS.test(v.BACKLOG_OPS_REARM_CRONJOB) || digests.length > 16 ||
       !digests.every((x) => /^sha256:[0-9a-f]{64}$/u.test(x)) || new Set(digests).size !== digests.length ||
-      !/^[1-9][0-9]{1,4}$/u.test(age) || Number(age) < 60 || Number(age) > 86_400)
+      !/^[1-9][0-9]{1,4}$/u.test(age) || Number(age) < 60 || Number(age) > BACKLOG_OPS_REARM_MAX_AGE_LIMIT_SECONDS)
     refuse("backlog_ops_rearm_expectation");
-  return { orgs, namespace: v.BACKLOG_OPS_REARM_NAMESPACE, cronJobName: v.BACKLOG_OPS_REARM_CRONJOB, imageDigests: digests, maxAgeMs: Number(age) * 1000 };
+  return { namespace: v.BACKLOG_OPS_REARM_NAMESPACE, cronJobName: v.BACKLOG_OPS_REARM_CRONJOB, imageDigests: digests, maxAgeMs: Number(age) * 1000 };
 }
 
 /** Fixed argv for the tool: the scope's validated orgs only, never a checkpoint, a start key or an unvalidated value. */
