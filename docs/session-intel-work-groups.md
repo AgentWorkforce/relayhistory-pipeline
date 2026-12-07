@@ -102,10 +102,13 @@ Leave uncertain sessions ungrouped. Corrections require authorized evidence. A c
 the ID. Record the dated membership evidence for each source-qualified participant. Duplicate display
 names are permitted. A verified registrationRef is optional. Desktop resolves chat against the selected
 account and current permission, suppressing ambiguous or unauthorized actions independently of the read.
-The initial pipeline fills `displayName` from the directory's recorded agent name and leaves `registrationRef`
-null. A relay registration name/address may replace or fill those fields only after Desktop supplies an authorized
-session-to-registration mapping. Registration addresses can contain machine hostnames and must not be inferred or
-copied from unrelated relay state.
+The pipeline accepts an authorized session-to-registration mapping only as the complete payload pair
+`registration_name` plus `registration_id`. The registered name becomes `displayName`; the opaque immutable ID
+becomes `registrationRef`. Provider-native `agent_name` remains separate. A partial, malformed or contradictory
+pair is ignored or refused rather than guessed. An Agent Relay address is not an identity field here: neither field
+accepts `@`, and addresses or machine hostnames must never be inferred, copied or persisted in this path. The source
+registration projector is owned by relayhistory-cloud and is not vendored by this slice; until it exposes the pair,
+the directory retains the provider-native display name and a null registration reference.
 
 Nest only on attributable spawn edges. Render a peer link laterally and a reports_to link only from
 explicit reporting evidence. Fork preserves session ancestry. Suppress repeated nodes and cycle-closing

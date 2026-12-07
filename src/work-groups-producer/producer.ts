@@ -31,8 +31,12 @@ export interface SpawnRow extends ProducerWorkspace {
   evidenceEventId: string;
   evidenceObservedAt: string;
   parentDisplayName: string | null;
+  parentRegistrationName: string | null;
+  parentRegistrationRef: string | null;
   parentState: string | null;
   childDisplayName: string | null;
+  childRegistrationName: string | null;
+  childRegistrationRef: string | null;
   childState: string | null;
 }
 
@@ -59,6 +63,19 @@ const text = (value: unknown, max = 2_048): string => {
   return value;
 };
 const nullableText = (value: unknown, max = 200): string | null => value === null || value === undefined ? null : text(value, max);
+const registrationRef = (value: unknown): string | null => {
+  if (value === null || value === undefined) return null;
+  const candidate = text(value, 128);
+  if (!/^[A-Za-z0-9_-]+$/u.test(candidate)) throw new Error("work_groups_candidate_invalid");
+  return candidate;
+};
+const registrationName = (value: unknown): string | null => {
+  if (value === null || value === undefined) return null;
+  const candidate = text(value, 48);
+  if (!/^[a-z0-9][a-z0-9-]*[a-z0-9]$/u.test(candidate) || candidate.includes("--"))
+    throw new Error("work_groups_candidate_invalid");
+  return candidate;
+};
 const iso = (value: unknown): string => {
   const parsed = value instanceof Date ? value : new Date(String(value));
   if (!Number.isFinite(parsed.getTime())) throw new Error("work_groups_candidate_invalid");
@@ -99,7 +116,11 @@ export function sqlWorkGroupsProducerStore(db: SqlQuery): WorkGroupsProducerStor
           childSessionId: text(row.child_session_id, 255), relationshipKind: text(row.relationship_kind, 64),
           evidenceKind: text(row.evidence_kind, 64), evidenceEventId: text(row.evidence_event_id),
           evidenceObservedAt: iso(row.evidence_observed_at), parentDisplayName: nullableText(row.parent_display_name),
+          parentRegistrationName: registrationName(row.parent_registration_name),
+          parentRegistrationRef: registrationRef(row.parent_registration_ref),
           parentState: nullableText(row.parent_state, 64), childDisplayName: nullableText(row.child_display_name),
+          childRegistrationName: registrationName(row.child_registration_name),
+          childRegistrationRef: registrationRef(row.child_registration_ref),
           childState: nullableText(row.child_state, 64),
         };
       });
@@ -127,7 +148,46 @@ const lifecycle = (state: string | null): "unknown" | "running" | "ended" => {
 const groupId = (source: string, rootEventId: string) =>
   `wg_explicit_spawn_${createHash("sha256").update(JSON.stringify([source, rootEventId])).digest("hex").slice(0, 32)}`;
 
-type Node = { source: string; sessionId: string; displayName: string | null; state: string | null };
+type Node = {
+  source: string;
+  sessionId: string;
+  displayName: string | null;
+  registrationRef: string | null;
+  state: string | null;
+};
+
+const node = (
+  source: string,
+  sessionId: string,
+  displayName: string | null,
+  registrationName: string | null,
+  opaqueRegistrationRef: string | null,
+  state: string | null,
+): Node => {
+  if ((registrationName === null) !== (opaqueRegistrationRef === null))
+    throw new Error("work_groups_candidate_invalid");
+  if (registrationName !== null && (!/^[a-z0-9][a-z0-9-]*[a-z0-9]$/u.test(registrationName) ||
+      registrationName.length > 48 || registrationName.includes("--")))
+    throw new Error("work_groups_candidate_invalid");
+  if (opaqueRegistrationRef !== null && !/^[A-Za-z0-9_-]{1,128}$/u.test(opaqueRegistrationRef))
+    throw new Error("work_groups_candidate_invalid");
+  return {
+    source,
+    sessionId,
+    displayName: registrationName ?? displayName,
+    registrationRef: opaqueRegistrationRef,
+    state,
+  };
+};
+
+const placeNode = (nodes: Map<string, Node>, key: string, candidate: Node): void => {
+  const previous = nodes.get(key);
+  if (previous && (previous.source !== candidate.source || previous.sessionId !== candidate.sessionId ||
+      previous.registrationRef !== candidate.registrationRef ||
+      (previous.registrationRef !== null && previous.displayName !== candidate.displayName)))
+    throw new Error("work_groups_candidate_invalid");
+  nodes.set(key, candidate);
+};
 
 /** Build only rooted arborescences: one root, one incoming edge per other member, and n-1 edges. */
 export function explicitSpawnGroups(rows: readonly SpawnRow[]): WorkGroup[] {
@@ -142,8 +202,10 @@ export function explicitSpawnGroups(rows: readonly SpawnRow[]): WorkGroup[] {
         row.parentSessionId === row.childSessionId) continue;
     const parent = ref(row.source, row.parentSessionId);
     const child = ref(row.source, row.childSessionId);
-    nodes.set(parent, { source: row.source, sessionId: row.parentSessionId, displayName: row.parentDisplayName, state: row.parentState });
-    nodes.set(child, { source: row.source, sessionId: row.childSessionId, displayName: row.childDisplayName, state: row.childState });
+    placeNode(nodes, parent, node(row.source, row.parentSessionId, row.parentDisplayName,
+      row.parentRegistrationName, row.parentRegistrationRef, row.parentState));
+    placeNode(nodes, child, node(row.source, row.childSessionId, row.childDisplayName,
+      row.childRegistrationName, row.childRegistrationRef, row.childState));
     edges.set(`${parent}\u0000${child}\u0000${row.relationshipUid}`, row);
     (neighbors.get(parent) ?? neighbors.set(parent, new Set()).get(parent)!).add(child);
     (neighbors.get(child) ?? neighbors.set(child, new Set()).get(child)!).add(parent);
@@ -187,7 +249,7 @@ export function explicitSpawnGroups(rows: readonly SpawnRow[]): WorkGroup[] {
       return {
         session: { source: node.source, sessionId: node.sessionId },
         displayName: node.displayName,
-        registrationRef: null,
+        registrationRef: node.registrationRef,
         membershipEvidence: membership,
         role: key === rootKey ? "owner" as const : "contributor" as const,
         presence: null,

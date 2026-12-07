@@ -2743,12 +2743,17 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
       const open = src.indexOf(tag, start) + tag.length;
       return src.slice(open, src.indexOf(tag, open));
     };
-    // 20261206210000 (work groups) is newest, above cleanup and advisor. It comes off first,
-    // then cleanup and advisor, before the Azure chain below.
+    // Agent identity is newest in the final stack. It comes off before work groups, cleanup,
+    // and advisor, then the Azure chain below.
     expect((await failure(rollback("20261205174330_publication_azure_gc.down.sql")))?.code).toBe("55000");
     expect((await failure(rollback("20261206200000_ingest_bookkeeping_cleanup_pages.down.sql")))?.code).toBe("55000");
     const workGroups = "upstream:20261206210000_work_groups.sql";
+    const workGroupIdentity = "upstream:20261206211000_work_group_agent_identity.sql";
+    expect(await names()).toContain(workGroupIdentity);
     expect(await names()).toContain(workGroups);
+    expect((await failure(rollback("20261206210000_work_groups.down.sql")))?.code).toBe("55000");
+    await rollback("20261206211000_work_group_agent_identity.down.sql");
+    expect(await names()).not.toContain(workGroupIdentity);
     await rollback("20261206210000_work_groups.down.sql");
     expect(await names()).not.toContain(workGroups);
     await rollback("20261206200000_ingest_bookkeeping_cleanup_pages.down.sql");
