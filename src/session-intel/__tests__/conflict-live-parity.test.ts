@@ -1,7 +1,8 @@
 /**
  * M2-4 replay parity: the advisor detector with conflicts enabled runs the LIVE wiring (scanOnce with the conflict
  * rows, the replay store's claims reader standing in for 062150) over the conflict fixture. Its conflict rows must
- * give the same classes, urgencies and times as the offline conflict-rule detector, case by case. The fleet case
+ * give the same classes, urgencies and times as the offline conflict-rule detector, case by case. True-HIGH
+ * fixture actors carry post-action analysis markers, satisfying the live-only currentness cap. The fleet case
  * differs only in its pair: the live row goes to the orchestrator.
  */
 import { describe, expect, test } from "bun:test";

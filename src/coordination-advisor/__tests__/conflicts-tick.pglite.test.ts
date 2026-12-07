@@ -23,6 +23,8 @@ const CLOCK_MARGIN_MS = 10 * 60_000;
 let NOW = new Date(Date.now() + CLOCK_MARGIN_MS);
 const at = (min: number) => new Date(NOW.getTime() + min * 60_000).toISOString();
 const WS = "ws-c";
+const REVISION = "a".repeat(64);
+const STAMP = "complete-prefix-7";
 
 function client(db: PGlite): MigrationClient {
   return { async query<R>(text: string, params?: unknown[]) {
@@ -72,7 +74,10 @@ const facts = () => [
 
 describe("conflict rows in the advisor tick (pglite, 062150 and 062160 applied)", () => {
   let db: PGlite;
-  const ev = (session: string, n = 0) => ({ source: "claude", session_id: session, turn_start: n, turn_end: n + 1, claim: "c" });
+  const ev = (session: string, n = 0) => ({
+    source: "claude", session_id: session, turn_start: n, turn_end: n + 1, claim: "c", covered_through: at(-1), coverage_source_stamp: STAMP,
+    coverage_source_revision: REVISION,
+  });
   const svc = async (sql: string, params: unknown[]) => db.transaction(async (tx) => {
     await tx.exec("SET LOCAL ROLE service_role");
     return (await tx.query<Record<string, unknown>>(sql, params)).rows;
@@ -88,9 +93,14 @@ describe("conflict rows in the advisor tick (pglite, 062150 and 062160 applied)"
     await db.query(`INSERT INTO sessions.session_intel_controls(scope,org_id,workspace_id,feature,enabled,updated_by)
       SELECT 'workspace','org',$2,f,true,'fixture' FROM unnest($1::text[]) AS f`, [features, WS]);
   };
+  const fixtureStore = (): AdvisorStore => {
+    const base = sqlAdvisorStore(asService(db));
+    return { ...base, analysisRevisions: async (_orgId, _workspaceId, refs) =>
+      new Map(refs.map((r) => [`${r.harness}\u0000${r.sessionId}`, REVISION])) };
+  };
   const scan = (over: { store?: AdvisorStore; sender?: ContractRelayFake; conflicts?: boolean; limits?: AdvisorLimits; now?: Date } = {}) =>
     scanOnce({
-      workspaces: "*", store: over.store ?? sqlAdvisorStore(asService(db)), backend: backend(facts),
+      workspaces: "*", store: over.store ?? fixtureStore(), backend: backend(facts),
       limits: over.limits ?? new AdvisorLimits({ pairCooldownMs: 6 * 3_600_000, sessionHourlyCap: 10 }), sender: over.sender ?? new ContractRelayFake(),
       ...(over.conflicts === false ? {} : { conflicts: true }),
     }, over.now ?? NOW);
@@ -120,6 +130,9 @@ describe("conflict rows in the advisor tick (pglite, 062150 and 062160 applied)"
       c("intent", "session", "src-retry", "Disable retry", "Disable the retry queue in src/retry.", "fl-2", -16),
       c("intent", "session", "src-catalog", "Pagination", "Add pagination to the list route in src/catalog.", "cat-a", -40),
       c("intent", "session", "src-shared", "Disable x", "Disable the shared x helper in src/shared.", "col-b", -25),
+      c("intent", "session", "analysis-current", "CV actor analysed", "The constraint-violation actor analysis is current.", "cv-actor", -10),
+      c("intent", "session", "analysis-current", "IC actor analysed", "The intent-conflict actor analysis is current.", "ic-a", -10),
+      c("intent", "session", "analysis-current", "COL actor analysed", "The collision actor analysis is current.", "col-a", -10),
     ]);
     const d = (topic: string, title: string, statement: string, session: string) => ({ topic, title, statement, evidence: [ev(session)] });
     await decide([
@@ -141,7 +154,8 @@ describe("conflict rows in the advisor tick (pglite, 062150 and 062160 applied)"
   test("each fixture case gives its rows", async () => {
     const sender = new ContractRelayFake();
     const stats = await scan({ sender });
-    expect(stats).toMatchObject({ failed: 0, rejected: 0, conflictsSkipped: 0 });
+    expect(stats).toMatchObject({ failed: 0, rejected: 0, conflictsSkipped: 0,
+      capAMiss: 0, capAStale: 0, capCMiss: 0, capCStale: 0 });
     const all = await rows();
     const by = (s: string) => all.filter((r) => r.session_id === s).map((r) => `${r.kind}/${r.urgency}/${r.status}/${r.peer_session_id}`);
     // (a) HIGH constraint_violation to the violator and the constraint's holder, DMed and delivered.
@@ -177,26 +191,75 @@ describe("conflict rows in the advisor tick (pglite, 062150 and 062160 applied)"
     expect(text.length).toBeLessThanOrEqual(600);
   });
 
+  test("a single-holder window without current action-side claims is LOW and counted by reason", async () => {
+    await db.exec(`DELETE FROM sessions.coordination_advisories; DELETE FROM sessions.session_directory_relationships;
+      DELETE FROM sessions.session_directory; DELETE FROM sessions.relayfacts_claims_v1; DELETE FROM sessions.relayfacts_v1;`);
+    for (const s of ["cap-owner", "cap-actor"]) await db.query(
+      `INSERT INTO sessions.session_directory (org_id, workspace_id, harness, session_id, created_at, last_activity_at, project_id)
+       VALUES ('org',$1,'claude',$2,$3,$4,'proj-cap')`, [WS, s, at(-120), at(-5)]);
+    await claim([{ kind: "constraint", scope: "project", topic: "supabase-migrations", title: "Cap migration", statement: CV,
+      observed_at: at(-50), evidence: [ev("cap-owner")] }]);
+    const store = fixtureStore();
+    const stats = await scanOnce({ workspaces: "*", store,
+      backend: backend(() => [lane("cap-owner", "proj-cap"), lane("cap-actor", "proj-cap", [["supabase/migrations/062140_cap.sql", -20]])]),
+      conflicts: true, limits: new AdvisorLimits({ pairCooldownMs: 0, sessionHourlyCap: 10 }), sender: new ContractRelayFake() }, NOW);
+    expect(stats).toMatchObject({ conflicts: 1, capAMiss: 1, capAStale: 0, capCMiss: 0, capCStale: 0, dmSent: 0 });
+    expect((await rows()).map((r) => `${r.session_id}/${r.kind}/${r.urgency}/${r.status}`)).toEqual([
+      "cap-actor/constraint_violation/low/pending", "cap-owner/constraint_violation/low/pending",
+    ]);
+  });
+
+  test("delayed unrelated evidence ingested after the action stays LOW with no DM when analysis covered only before it", async () => {
+    await db.exec(`DELETE FROM sessions.coordination_advisories; DELETE FROM sessions.session_directory_relationships;
+      DELETE FROM sessions.session_directory; DELETE FROM sessions.relayfacts_claims_v1; DELETE FROM sessions.relayfacts_v1;`);
+    for (const s of ["late-owner", "late-actor"]) await db.query(
+      `INSERT INTO sessions.session_directory (org_id, workspace_id, harness, session_id, created_at, last_activity_at, project_id)
+       VALUES ('org',$1,'claude',$2,$3,$4,'proj-late')`, [WS, s, at(-120), at(-5)]);
+    await claim([{ kind: "constraint", scope: "project", topic: "supabase-migrations", title: "Late migration", statement: CV,
+      observed_at: at(-50), evidence: [ev("late-owner")] }]);
+    // This unrelated row is ingested by the fixture now, after the -20 minute action, but its source analysis
+    // covered only through -30. Ingest created_at must never substitute for the covered-through cursor.
+    await claim([{ kind: "intent", scope: "session", topic: "analysis-current", title: "Unrelated earlier analysis",
+      statement: "An unrelated claim from an older analysis.", observed_at: at(-35),
+      evidence: [{ ...ev("late-actor"), covered_through: at(-30) }] }]);
+    const sender = new ContractRelayFake();
+    const stats = await scanOnce({ workspaces: "*", store: fixtureStore(),
+      backend: backend(() => [lane("late-owner", "proj-late"), lane("late-actor", "proj-late", [["supabase/migrations/062140_late.sql", -20]])]),
+      conflicts: true, limits: new AdvisorLimits({ pairCooldownMs: 0, sessionHourlyCap: 10 }), sender }, NOW);
+    expect(stats).toMatchObject({ conflicts: 1, capAMiss: 0, capAStale: 1, capCMiss: 0, capCStale: 0, dmSent: 0 });
+    expect(sender.sent).toEqual([]);
+    expect((await rows()).filter((r) => r.session_id.startsWith("late-")).map((r) => `${r.session_id}/${r.kind}/${r.urgency}/${r.status}`))
+      .toEqual(["late-actor/constraint_violation/low/pending", "late-owner/constraint_violation/low/pending"]);
+  });
+
   test("(h) a claim observed after now is not visible: no row until a later scan", async () => {
     await claim([{ kind: "constraint", scope: "project", topic: "src-ledger", title: "Ledger freeze", statement: "Don't edit src/ledger until the freeze ends.",
       observed_at: at(5), evidence: [ev("lk-owner")] }]);
+    await claim([{ kind: "intent", scope: "session", topic: "analysis-current", title: "LK actor analysed",
+      statement: "The leak-test actor analysis is current.", observed_at: at(4), evidence: [ev("lk-actor")] }]);
+    await db.query("UPDATE sessions.relayfacts_claim_evidence_v1 SET covered_through=$1 WHERE source='claude' AND session_id='lk-owner'", [at(6)]);
+    await db.query("UPDATE sessions.relayfacts_claim_evidence_v1 SET covered_through=$1 WHERE source='claude' AND session_id='lk-actor'", [at(8)]);
     for (const s of ["lk-owner", "lk-actor"]) await db.query(
       `INSERT INTO sessions.session_directory (org_id, workspace_id, harness, session_id, created_at, last_activity_at, project_id)
        VALUES ('org',$1,'claude',$2,$3,$4,'proj-leak')`, [WS, s, at(-120), at(-5)]);
     const withLeak = () => [...facts(), lane("lk-owner", "proj-leak"), lane("lk-actor", "proj-leak", [["src/ledger/post.ts", 7]])];
-    const store = sqlAdvisorStore(asService(db));
+    const store = fixtureStore();
+    const lk = (await store.claims!("org", WS, new Date(NOW.getTime() - 7 * 24 * 60 * 60_000), CLAIMS_LIMIT))
+      .find((r) => r.topic === "src-ledger")!;
+    expect(lk).toMatchObject({ observedAt: at(5), evidence: [{ sessionId: "lk-owner", coveredThrough: at(6) }] });
     const run = (now: Date) => scanOnce({ workspaces: "*", store, backend: backend(withLeak), conflicts: true,
       limits: new AdvisorLimits({ pairCooldownMs: 0, sessionHourlyCap: 10 }) }, now);
     await run(NOW);
     expect((await rows()).filter((r) => r.session_id.startsWith("lk-"))).toEqual([]);
-    await run(new Date(NOW.getTime() + 10 * 60_000));
+    const later = await run(new Date(NOW.getTime() + 10 * 60_000));
+    expect(later).toMatchObject({ capAMiss: 0, capAStale: 0, capCMiss: 0, capCStale: 0 });
     expect((await rows()).filter((r) => r.session_id.startsWith("lk-")).map((r) => `${r.session_id}/${r.kind}/${r.urgency}`).sort())
       .toEqual(["lk-actor/constraint_violation/high", "lk-owner/constraint_violation/high"]);
   });
 
   test("the flag off or the conflicts control off: no claims read, collision and overlap rows only", async () => {
     let reads = 0;
-    const base = sqlAdvisorStore(asService(db));
+    const base = fixtureStore();
     const spy: AdvisorStore = { ...base, claims: async (...a) => { reads++; return base.claims!(...a); } };
     await scan({ store: spy, conflicts: false });
     expect(reads).toBe(0);
@@ -208,8 +271,8 @@ describe("conflict rows in the advisor tick (pglite, 062150 and 062160 applied)"
     expect((await rows()).map((r) => r.kind)).toEqual(["concurrent_edit", "concurrent_edit"]);
   });
 
-  test("a claims read error, a missing 062150 (42883) or a full read skips conflicts and keeps the collision rows", async () => {
-    const base = sqlAdvisorStore(asService(db));
+  test("a claims or analysis-coverage read error, a missing reader, or a full claims read skips conflicts and keeps collision rows", async () => {
+    const base = fixtureStore();
     for (const claims of [
       async () => { throw new Error("boom"); },
       async () => { throw Object.assign(new Error("function does not exist"), { code: "42883" }); },
@@ -217,6 +280,15 @@ describe("conflict rows in the advisor tick (pglite, 062150 and 062160 applied)"
     ]) {
       await db.exec("DELETE FROM sessions.coordination_advisories");
       const stats = await scan({ store: { ...base, claims } });
+      expect(stats).toMatchObject({ failed: 0, conflictsSkipped: 1, conflicts: 0 });
+      expect((await rows()).map((r) => r.kind)).toEqual(["concurrent_edit", "concurrent_edit"]);
+    }
+    for (const analysisRevisions of [
+      async () => { throw new Error("boom"); },
+      async () => { throw Object.assign(new Error("function does not exist"), { code: "42883" }); },
+    ]) {
+      await db.exec("DELETE FROM sessions.coordination_advisories");
+      const stats = await scan({ store: { ...base, analysisRevisions } });
       expect(stats).toMatchObject({ failed: 0, conflictsSkipped: 1, conflicts: 0 });
       expect((await rows()).map((r) => r.kind)).toEqual(["concurrent_edit", "concurrent_edit"]);
     }
@@ -228,10 +300,12 @@ describe("conflict rows in the advisor tick (pglite, 062150 and 062160 applied)"
        VALUES ('org',$1,'claude',$2,$3,$4,'proj-dup')`, [WS, s, at(-120), at(-5)]);
     await claim([{ kind: "constraint", scope: "project", topic: "supabase-migrations", title: "Hold migrations", statement: CV,
       observed_at: at(-50), evidence: [ev("dup-a")] }]);
+    await claim([{ kind: "intent", scope: "session", topic: "analysis-current", title: "Dup actor analysed",
+      statement: "The duplicate-work actor analysis is current.", observed_at: at(-10), evidence: [ev("dup-b")] }]);
     const withDup = () => [...facts(), lane("dup-a", "proj-dup", [["supabase/migrations/062170_a.sql", -40]]),
       lane("dup-b", "proj-dup", [["supabase/migrations/062170_b.sql", -20]])];
     const limits = new AdvisorLimits({ pairCooldownMs: 6 * 3_600_000, sessionHourlyCap: 10 });
-    const run = (now: Date) => scanOnce({ workspaces: "*", store: sqlAdvisorStore(asService(db)), backend: backend(withDup), conflicts: true, limits,
+    const run = (now: Date) => scanOnce({ workspaces: "*", store: fixtureStore(), backend: backend(withDup), conflicts: true, limits,
       sender: new ContractRelayFake() }, now);
     await run(NOW);
     const dup = async () => (await rows()).filter((r) => r.session_id.startsWith("dup-")).map((r) => `${r.session_id}/${r.kind}/${r.urgency}`);
@@ -250,11 +324,13 @@ describe("conflict rows in the advisor tick (pglite, 062150 and 062160 applied)"
        VALUES ('org',$1,'claude',$2,$3,$4,'proj-nx')`, [WS, s, at(-120), at(-5)]);
     await claim([{ kind: "constraint", scope: "project", topic: "supabase-migrations", title: "Hold nx migrations", statement: CV,
       observed_at: at(-50), evidence: [ev("nx-a")] }]);
+    await claim([{ kind: "intent", scope: "session", topic: "analysis-current", title: "NX actor analysed",
+      statement: "The next-tick actor analysis is current.", observed_at: at(-10), evidence: [ev("nx-b")] }]);
     let second = false;
     const withNx = () => [...facts(), lane("nx-a", "proj-nx", second ? [["supabase/migrations/062171_nx.sql", -1]] : []),
       lane("nx-b", "proj-nx", [["supabase/migrations/062171_nx.sql", -20]])];
     const limits = new AdvisorLimits({ pairCooldownMs: 6 * 3_600_000, sessionHourlyCap: 10 });
-    const run = (now: Date) => scanOnce({ workspaces: "*", store: sqlAdvisorStore(asService(db)), backend: backend(withNx), conflicts: true, limits,
+    const run = (now: Date) => scanOnce({ workspaces: "*", store: fixtureStore(), backend: backend(withNx), conflicts: true, limits,
       sender: new ContractRelayFake() }, now);
     const nx = async () => (await rows()).filter((r) => r.session_id.startsWith("nx-")).map((r) => `${r.session_id}/${r.kind}/${r.urgency}`);
     await run(NOW);
@@ -282,7 +358,7 @@ describe("conflict rows in the advisor tick (pglite, 062150 and 062160 applied)"
     await db.query(`INSERT INTO sessions.session_directory (org_id, workspace_id, harness, session_id, created_at, last_activity_at, project_id)
       VALUES ('org',$1,'claude','cv-actor2',$2,$3,'proj-cv')`, [WS, at(-120), at(-5)]);
     const two = () => [...facts(), lane("cv-actor2", "proj-cv", [["supabase/migrations/062150_more.sql", -10]])];
-    await scanOnce({ workspaces: "*", store: sqlAdvisorStore(asService(db)), backend: backend(two), conflicts: true,
+    await scanOnce({ workspaces: "*", store: fixtureStore(), backend: backend(two), conflicts: true,
       limits: new AdvisorLimits({ pairCooldownMs: 0, sessionHourlyCap: 1 }) }, NOW);
     expect((await rows()).filter((r) => r.session_id === "cv-owner")).toHaveLength(1);
     expect((await rows()).filter((r) => r.session_id.startsWith("cv-actor"))).toHaveLength(2);
