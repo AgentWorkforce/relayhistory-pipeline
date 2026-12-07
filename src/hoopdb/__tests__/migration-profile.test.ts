@@ -2750,10 +2750,17 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
     const workGroups = "upstream:20261206210000_work_groups.sql";
     const workGroupIdentity = "upstream:20261206211000_work_group_agent_identity.sql";
     const workGroupTaskTitles = "upstream:20261206212000_work_group_task_titles.sql";
-    // 20261208000000 (buffered GC defer) is newest: 213000's down refuses (55000) while it is applied; its down restores
-    // the exact 058010 claim body (SECURITY DEFINER kept).
+    // 20261208010000 (hosted evidence) is newest. It must come off before the GC defer step,
+    // and both later steps keep 213000's down fail-closed until their own turn.
+    const workGroupHostedEvidence = "upstream:20261208010000_work_group_hosted_evidence.sql";
     const GC_DEFER = "upstream:20261208000000_buffered_gc_defer_over_budget.sql";
+    expect(await names()).toContain(workGroupHostedEvidence);
     expect(await names()).toContain(GC_DEFER);
+    expect((await failure(rollback("20261206213000_session_claim_analysis_coverage.down.sql")))?.code).toBe("55000");
+    expect((await failure(rollback("20261208000000_buffered_gc_defer_over_budget.down.sql")))?.code).toBe("55000");
+    await rollback("20261208010000_work_group_hosted_evidence.down.sql");
+    expect(await names()).not.toContain(workGroupHostedEvidence);
+    // GC defer is newest now; its down restores the exact 058010 claim body (SECURITY DEFINER kept).
     expect((await failure(rollback("20261206213000_session_claim_analysis_coverage.down.sql")))?.code).toBe("55000");
     expect((await procSrc("sessions.ingest_buffer_gc_claim(jsonb)")).s).toContain("'deferred',v_deferred");
     await rollback("20261208000000_buffered_gc_defer_over_budget.down.sql");
@@ -2762,16 +2769,12 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
     expect((await failure(rollback("20261208000000_buffered_gc_defer_over_budget.down.sql")))?.code).toBe("55000");
     const analysisCoverage = "upstream:20261206213000_session_claim_analysis_coverage.sql";
     expect(await names()).toContain(analysisCoverage);
-    const workGroupHostedEvidence = "upstream:20261208010000_work_group_hosted_evidence.sql";
-    expect(await names()).toContain(workGroupHostedEvidence);
     expect(await names()).toContain(workGroupTaskTitles);
     expect(await names()).toContain(workGroupIdentity);
     expect(await names()).toContain(workGroups);
     expect((await failure(rollback("20261206210000_work_groups.down.sql")))?.code).toBe("55000");
     expect((await failure(rollback("20261206211000_work_group_agent_identity.down.sql")))?.code).toBe("55000");
     expect((await failure(rollback("20261206212000_work_group_task_titles.down.sql")))?.code).toBe("55000");
-    await rollback("20261208010000_work_group_hosted_evidence.down.sql");
-    expect(await names()).not.toContain(workGroupHostedEvidence);
     await rollback("20261206213000_session_claim_analysis_coverage.down.sql");
     expect(await names()).not.toContain(analysisCoverage);
     await rollback("20261206212000_work_group_task_titles.down.sql");
