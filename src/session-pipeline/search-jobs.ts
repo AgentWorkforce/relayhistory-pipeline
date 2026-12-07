@@ -25,9 +25,8 @@
  * role: enqueueSearchWake, replaySearchDeadLetter, catchUpTick and parkSearchJobs (TypeScript over the guarded queue,
  * which admits search-index writes only from the schema owner) and archiveSearchStage (archive_search_stage_v1,
  * EXECUTE to service_role only). The hosted evidence bootstrap has its own narrow runtime-only boundary,
- * work_group_evidence_catch_up_v1: it selects persisted bootstrap membership and emits the existing managed
- * publish-clock wake or the ordinary trusted-import pointer-clock wake with a hard per-call cap; it does not expose
- * queue DML or the global catchUpTick.
+ * work_group_evidence_catch_up_run_v1: it invokes the owner-only bounded catch-up, then records its content-free
+ * success heartbeat for the operator bootstrap; it does not expose queue DML or the global catchUpTick.
  */
 import { deadLetterId, isStageMessage, type StageMessage } from "@rhc/lib/pipeline/dlq.ts";
 import { pipelineEventKey } from "@rhc/lib/pipeline/events.ts";
@@ -326,7 +325,7 @@ export async function catchUpWorkGroupEvidence(
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > SEARCH_JOBS_EVIDENCE_CATCH_UP_MAX_LIMIT)
     throw new Error(`work group evidence catch-up: limit must be an integer from 1 to ${SEARCH_JOBS_EVIDENCE_CATCH_UP_MAX_LIMIT}`);
   const { rows } = await sql.query<{ visited: number | string; enqueued: number | string; skipped: number | string }>(
-    "SELECT visited,enqueued,skipped FROM sessions.work_group_evidence_catch_up_v1($1::integer)",
+    "SELECT visited,enqueued,skipped FROM sessions.work_group_evidence_catch_up_run_v1($1::integer)",
     [limit],
   );
   const row = rows[0];

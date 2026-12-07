@@ -45,7 +45,7 @@ import { largeReadJobState, routeLargeRead } from "./large-read-worker.ts";
  * invocation claims (one at a time, through claim_search_jobs_v1) and runs up to SEARCH_JOBS_CLAIM (1-20, default 5)
  * open `search-index` jobs, settling each through settle_search_job_v1, then (time permitting) one extra probe of a
  * held scope (claim_search_probe_v1, fleet-bucket bounded); the {"searchJobs": true} schedule optionally calls the
- * runtime-only work_group_evidence_catch_up_v1 first when SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED is exactly "true",
+ * runtime-only work_group_evidence_catch_up_run_v1 first when SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED is exactly "true",
  * then probes and runs the same ordinary passes without SQS traffic. The catch-up limit is 1-500 (default 100), and
  * the RPC can only enqueue existing managed search jobs for persisted, unready bootstrap members. Those four RPCs
  * are its only search SQL. Hosted

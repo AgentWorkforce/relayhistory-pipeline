@@ -777,6 +777,7 @@ test("real tree: the prefix-scoped ACL check excuses only absent functions a hel
     "sessions.work_groups_workspaces_v1(text[],text,text,integer)",
     "sessions.session_directory_work_group_evidence_guard()",
     "sessions.work_group_evidence_catch_up_v1(integer)",
+    "sessions.work_group_evidence_catch_up_run_v1(integer)",
   ];
   const isMissingWorkGroups = (diagnostic: string) =>
     heldWorkGroupsFunctions.some((fn) => diagnostic.startsWith(`${fn}: missing (expected `));

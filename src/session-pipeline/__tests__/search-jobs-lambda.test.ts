@@ -20,9 +20,9 @@ function recordingDb(opts: { catchUpError?: boolean } = {}) {
   const sql: string[] = [];
   const tx: SqlExecutor = { async query<R>(text: string) {
     sql.push(text);
-    if (opts.catchUpError && text.includes("work_group_evidence_catch_up_v1"))
+    if (opts.catchUpError && text.includes("work_group_evidence_catch_up_run_v1"))
       throw Object.assign(new Error("catch-up denied"), { code: "42501" });
-    return { rows: (text.includes("work_group_evidence_catch_up_v1") ? [{ visited: 2, enqueued: 2, skipped: 0 }] : []) as R[] };
+    return { rows: (text.includes("work_group_evidence_catch_up_run_v1") ? [{ visited: 2, enqueued: 2, skipped: 0 }] : []) as R[] };
   } };
   const db = { ...tx, pool: undefined, end: async () => {} } as unknown as HoopDb;
   const transact: SearchIndexDeps["transact"] = (work) => work(tx);
@@ -123,7 +123,7 @@ describe("flags on: the stage-specific loop", () => {
     expect(claims()).toHaveLength(1);
     expect(await handler({ searchJobs: true } as never, context as never)).toEqual({ ok: true });
     expect(claims()).toHaveLength(2);
-    const catchUps = () => sql.filter((s) => s.includes("work_group_evidence_catch_up_v1"));
+    const catchUps = () => sql.filter((s) => s.includes("work_group_evidence_catch_up_run_v1"));
     expect(catchUps()).toHaveLength(1);
     expect(sql.indexOf(catchUps()[0]!)).toBeLessThan(sql.findLastIndex((s) => s.includes("claim_search_jobs_v1(")));
     // Past the deadline margin nothing is claimed.
@@ -144,7 +144,7 @@ describe("flags on: the stage-specific loop", () => {
 
     expect(await handler({ searchJobs: true } as never, { getRemainingTimeInMillis: () => 300_000 } as never))
       .toEqual({ ok: false });
-    expect(sql.filter((s) => s.includes("work_group_evidence_catch_up_v1"))).toHaveLength(1);
+    expect(sql.filter((s) => s.includes("work_group_evidence_catch_up_run_v1"))).toHaveLength(1);
     expect(sql.some((s) => s.includes("claim_search_probe_v1"))).toBe(true);
     expect(sql.some((s) => s.includes("claim_search_jobs_v1"))).toBe(true);
   });

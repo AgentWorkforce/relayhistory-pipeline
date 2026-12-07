@@ -3,7 +3,7 @@ import type { PGlite } from "@electric-sql/pglite";
 import { catchUpWorkGroupEvidence, catchUpTick, claimSearchJobs, searchWorkKey, settleSearchJob, SEARCH_JOB_MAX_ATTEMPTS } from "../search-jobs.ts";
 import { publishedHead, type PublishedHead } from "./search-jobs-publication.ts";
 
-const RPC = "sessions.work_group_evidence_catch_up_v1(integer)";
+const RPC = "sessions.work_group_evidence_catch_up_run_v1(integer)";
 const RUNTIME = "work_group_evidence_runtime";
 
 async function codeOf(work: () => Promise<unknown>): Promise<string> {
@@ -98,9 +98,10 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
       )),
       update: await codeOf(() => db.query("UPDATE sessions.pipeline_jobs SET attempts=0 WHERE stage='search-index'")),
       membership: await codeOf(() => db.query("UPDATE sessions.work_group_evidence_bootstrap_members SET erased=false")),
+      health: await codeOf(() => db.query("UPDATE sessions.work_group_evidence_catch_up_health SET visited=0")),
       ownerCatchUp: await codeOf(() => catchUpTick({ sql: db, pageSize: 1 })),
     }));
-    expect(denied).toEqual({ insert: "42501", update: "42501", membership: "42501", ownerCatchUp: "42501" });
+    expect(denied).toEqual({ insert: "42501", update: "42501", membership: "42501", health: "42501", ownerCatchUp: "42501" });
 
     const summary = await asRuntime(() => catchUpWorkGroupEvidence(db, 1));
     expect(summary).toEqual({ visited: 1, enqueued: 1, skipped: 0 });
@@ -115,6 +116,9 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
       harness: head.scope.harness, sessionId: head.scope.canonicalSessionId,
     }), epoch, source: "publish", at: expect.any(String) }]);
     expect(Number.isFinite(Date.parse(jobs[0]!.at))).toBe(true);
+    expect((await db.query<{ healthy: boolean }>(
+      "SELECT last_success_at >= clock_timestamp()-interval '5 minutes' AS healthy FROM sessions.work_group_evidence_catch_up_health",
+    )).rows).toEqual([{ healthy: true }]);
   }, 180_000);
 
   test("two concurrent calls coalesce to one same-epoch job, and both client and server enforce the hard cap", async () => {
@@ -135,7 +139,7 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
     await expect(catchUpWorkGroupEvidence(db, 0)).rejects.toThrow(/limit must be an integer from 1 to 500/);
     await expect(catchUpWorkGroupEvidence(db, 501)).rejects.toThrow(/limit must be an integer from 1 to 500/);
     expect(await asRuntime(() => codeOf(() => db.query(
-      "SELECT * FROM sessions.work_group_evidence_catch_up_v1(501)",
+      "SELECT * FROM sessions.work_group_evidence_catch_up_run_v1(501)",
     )))).toBe("22023");
   }, 180_000);
 
@@ -209,7 +213,7 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
       public_exec: boolean; grantees: string[];
     }>(
       `SELECT pg_get_userbyid(p.proowner) AS owner,
-              (SELECT tableowner FROM pg_tables WHERE schemaname='sessions' AND tablename='work_group_evidence_bootstrap_members') AS table_owner,
+              (SELECT tableowner FROM pg_tables WHERE schemaname='sessions' AND tablename='work_group_evidence_catch_up_health') AS table_owner,
               p.prosecdef AS secdef,p.proconfig AS config,
               EXISTS(SELECT 1 FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
                       WHERE a.grantee=0 AND a.privilege_type='EXECUTE') AS public_exec,
@@ -223,7 +227,7 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
       owner: row.table_owner,
       table_owner: row.table_owner,
       secdef: true,
-      config: ["search_path=pg_catalog, pg_temp", "lock_timeout=250ms", "statement_timeout=15s"],
+      config: ["search_path=pg_catalog, pg_temp", "lock_timeout=250ms", "statement_timeout=20s"],
       public_exec: false,
       grantees: [RUNTIME],
     });
