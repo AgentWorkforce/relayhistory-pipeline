@@ -19,6 +19,9 @@
  * (docs/selfhost-composition.md, "Stopping the Worker's HTTP admission for an org").
  *
  * Order: stop (this var, deployed) -> admission queue drained -> backfills (#579) -> marker.
+ * INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER=true lets an existing marker carry that stop after cutover.
+ * The Worker's Locker credential needs GetObject on per-org markers and KMS decrypt. A missing marker
+ * must read as 404 (S3 requires bucket ListBucket permission for that); unreadable storage refuses admission.
  *
  * Value: a comma-separated list of org ids, each `[A-Za-z0-9._-]{1,128}` not starting with a dot (the
  * HISTORY_UPLOAD_DIRECT_ALLOWLIST segment rule). Unset or blank: none (byte-for-byte as before). Anything else
@@ -26,8 +29,11 @@
  * never silently off. The HTTP answer never names the org; the route log line carries `org_id` as every route
  * log does. Org ids match exactly (case-sensitive) against the signed identity's org id.
  */
+import { isObjectStoreError, objectKey, readAll, type ObjectStore } from "../shared/vendor.ts";
 import { IngestUnavailable } from "./deliver.ts";
+import { orgFenceAuthorityKey, validOrgFenceAuthority } from "./ledger-s3.ts";
 
+export const HTTP_ADMISSION_STOPPED_BY_MARKER_VAR = "INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER";
 export const HTTP_ADMISSION_STOPPED_ORGS_VAR = "INGEST_HTTP_ADMISSION_STOPPED_ORGS";
 /** How long the desktop is asked to wait: the cutover is operator-paced, so retrying sooner only adds load. */
 export const HTTP_ADMISSION_STOPPED_RETRY_AFTER_SECONDS = 300;
@@ -52,4 +58,30 @@ export class HttpAdmissionStopped extends IngestUnavailable {
   constructor() {
     super("http_admission", "http_admission_stopped");
   }
+}
+
+const MARKER_MAX_BYTES = 64 * 1024;
+const markerDecoder = new TextDecoder("utf-8", { fatal: true });
+
+/** The authenticated org's own marker in the Locker. Read it on each admission so marker changes take effect immediately. */
+export async function httpAdmissionStoppedByMarker(store: ObjectStore, keyRoot: string, orgId: string): Promise<boolean> {
+  if (!ORG.test(orgId)) return false;
+  let bytes: Uint8Array;
+  try {
+    const { body, meta } = await store.getObject(objectKey(orgFenceAuthorityKey(keyRoot, orgId)));
+    if (meta.size > MARKER_MAX_BYTES) {
+      await body.cancel().catch(() => {});
+      return false;
+    }
+    // The store's size comes from the same GET as the body. A short or interrupted read cannot prove absence.
+    bytes = await readAll(body);
+    if (bytes.byteLength !== meta.size) throw new Error("marker_size_mismatch");
+  } catch (error) {
+    if (isObjectStoreError(error, "not_found")) return false;
+    // A transient storage failure cannot authorize SQL admission for an org already served by S3.
+    throw new IngestUnavailable("http_admission", "http_admission_marker_unreadable");
+  }
+  let doc: unknown;
+  try { doc = JSON.parse(markerDecoder.decode(bytes)); } catch { return false; }
+  return validOrgFenceAuthority(doc) && doc.orgId === orgId;
 }
