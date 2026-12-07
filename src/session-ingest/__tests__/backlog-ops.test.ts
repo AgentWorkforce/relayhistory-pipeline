@@ -1359,7 +1359,7 @@ test("workflow: Path B comes from a secret and a variable for export and drain m
   expect(yml).not.toContain("vars.BACKLOG_OPS_NO_HEAD_PARITY_ORGS");
   expect(yml).not.toMatch(/inputs\.[a-z_]*(parity|head)/u);
   const inputs = yml.slice(yml.indexOf("    inputs:"), yml.indexOf("  pull_request:"));
-  expect(inputs.match(/^      [a-z_]+:$/gmu)?.length).toBe(10);
+  expect(inputs.match(/^      [a-z_]+:$/gmu)?.length).toBe(11); // 10 + rematerialize (T97 gap a)
 });
 
 // ---- marker: marker-dry / marker-execute (the no-hold fence-authority marker, after the catch-up, before the drain) ----
@@ -1623,4 +1623,44 @@ test("gate, marker: a fresh catch-up as BACKFILL after FULL; an execute's DRY af
   // The execute's DRY: a marker-dry, created after the catch-up.
   expect(await catchupGate("marker-execute", (f) => { f.bound[DRY].created_at = hoursAgo(2.5); })).toBe("backlog_ops_gate_order");
   expect(await catchupGate("marker-execute", (f) => { f.bound[DRY].display_title = backlogOpsRunName("backfill-catchup-dry", sha); })).toBe("backlog_ops_gate_dry_run");
+});
+
+// ---- rematerialize (T97 gap a; Khaliq "overdrive", relayed): the drain's --rematerialize recovery through the workflow ----
+test("rematerialize: drain modes only, exactly 'on'; argv, receipt and confirmation byte-identical when off", () => {
+  const t = backlogOpsTarget(target);
+  const on = (mode: BacklogOpsMode, v: string, extra: Record<string, string> = {}) =>
+    codeSync(() => backlogOpsDispatch(dispatchEnv(mode, { BACKLOG_OPS_REMATERIALIZE: v, ...extra }), true));
+  expect(on("drain-dry", "on")).toBeNull();
+  for (const v of ["ON", "true", "1", " on", "on "]) expect(on("drain-dry", v)).toBe("backlog_ops_rematerialize");
+  for (const mode of ["backfill-dry", "export-dry", "export-execute", "backfill-catchup-dry", "marker-dry"] as BacklogOpsMode[])
+    expect(on(mode, "on")).toBe("backlog_ops_rematerialize");
+  // drain-dry: the flag on the argv, the field on the receipt.
+  const dry = backlogOpsDispatch(dispatchEnv("drain-dry", { BACKLOG_OPS_REMATERIALIZE: "on" }), true);
+  expect(backlogOpsToolArgs(dry, t).args).toContain("--rematerialize");
+  expect(JSON.parse(JSON.stringify(backlogOpsReceipt(dry, DRY, 0, '{"mode":"dry_run"}'))).rematerialize).toBe(true);
+  // Off: no flag, no receipt field, the confirmation unchanged.
+  const off = backlogOpsDispatch(dispatchEnv("drain-dry"), true);
+  expect(backlogOpsToolArgs(off, t).args).not.toContain("--rematerialize");
+  expect("rematerialize" in backlogOpsReceipt(off, DRY, 0, '{"mode":"dry_run"}')).toBe(false);
+  expect(backlogOpsDispatch(dispatchEnv("drain-execute"), true).confirmation).toBe(`DRAIN-EXECUTE ${sha} DRY ${DRY} BACKFILL ${BACKFILL} EXPORT ${EXPORT}`);
+  // drain-execute with it on: the confirmation must end with REMATERIALIZE (typed by the dispatcher).
+  const plain = `DRAIN-EXECUTE ${sha} DRY ${DRY} BACKFILL ${BACKFILL} EXPORT ${EXPORT}`;
+  expect(on("drain-execute", "on", { BACKLOG_OPS_CONFIRMATION: plain })).toBe("backlog_ops_confirmation");
+  expect(on("drain-execute", "on", { BACKLOG_OPS_CONFIRMATION: `${plain} REMATERIALIZE` })).toBeNull();
+  const exec = backlogOpsDispatch(dispatchEnv("drain-execute", { BACKLOG_OPS_REMATERIALIZE: "on", BACKLOG_OPS_CONFIRMATION: `${plain} REMATERIALIZE` }), true);
+  expect(backlogOpsToolArgs(exec, t).args).toContain("--rematerialize");
+  // The DRY binding: a drain-execute requires its dry run to have recorded the same setting (absent field = off).
+  const dryOn = JSON.stringify({ contract: BACKLOG_OPS_RECEIPT_CONTRACT, mode: "drain-dry", sha, run: DRY, exitCode: 0, rematerialize: true, summary: { mode: "dry_run", listed: 10 } });
+  const dryOff = JSON.stringify({ contract: BACKLOG_OPS_RECEIPT_CONTRACT, mode: "drain-dry", sha, run: DRY, exitCode: 0, summary: { mode: "dry_run", listed: 10 } });
+  const bind = (raw: string, want: boolean) => codeSync(() => checkBoundReceipt(raw, { mode: "drain-dry", sha, run: DRY, kind: "dry", rematerialize: want }));
+  expect(bind(dryOn, true)).toBeNull();
+  expect(bind(dryOff, false)).toBeNull();
+  expect(bind(dryOff, true)).toBe("backlog_ops_bound_dry_rematerialize");
+  expect(bind(dryOn, false)).toBe("backlog_ops_bound_dry_rematerialize");
+});
+
+test("the workflow passes the rematerialize input to the gate (and nowhere else)", () => {
+  const yml = readFileSync(fileURLToPath(new URL("../../../.github/workflows/backlog-ops.yml", import.meta.url)), "utf8");
+  expect(yml).toContain("      rematerialize:\n");
+  expect(yml.match(/BACKLOG_OPS_REMATERIALIZE: \$\{\{ inputs\.rematerialize \}\}/g)?.length).toBe(1);
 });

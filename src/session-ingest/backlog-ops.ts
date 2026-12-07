@@ -252,15 +252,23 @@ export interface BacklogOpsDispatch {
   slotPaceMs: number | null;
   /** marker-execute only: the scope id its ATTEST clause names (checked against the run's scope by the credential step). */
   attestScope: string | null;
+  /**
+   * Drain modes only (BACKLOG_OPS_REMATERIALIZE, input rematerialize = "on"): pass --rematerialize, the recovery of a
+   * drain that ran before materialization (buffered-drain.ts `rematerialize`). Absent or false: no flag, argv, receipt
+   * and confirmation byte-identical to before. A drain-execute's DRY must have recorded the same setting.
+   */
+  rematerialize?: boolean;
   confirmation: string;
 }
 
 /** The typed binding an execute must carry, exactly. */
 export function backlogOpsConfirmation(d: Pick<BacklogOpsDispatch, "mode" | "sha" | "dryRun" | "backfillRun" | "exportRun"> &
-  Partial<Pick<BacklogOpsDispatch, "fullBackfillRun" | "attestScope">>): string {
+  Partial<Pick<BacklogOpsDispatch, "fullBackfillRun" | "attestScope" | "rematerialize">>): string {
   return [d.mode.toUpperCase(), d.sha, "DRY", d.dryRun,
     ...(d.backfillRun ? ["BACKFILL", d.backfillRun] : []), ...(d.fullBackfillRun ? ["FULL", d.fullBackfillRun] : []),
     ...(d.exportRun ? ["EXPORT", d.exportRun] : []),
+    // The rematerialize recovery is typed by the dispatcher too (a drain-execute only).
+    ...(d.rematerialize === true && d.mode === "drain-execute" ? ["REMATERIALIZE"] : []),
     // The marker's deployment attestations, typed by the dispatcher (fence-authority-marker.ts MARKER_ATTESTATIONS).
     ...(d.mode === "marker-execute" ? ["ATTEST", d.attestScope ?? "", MARKER_ATTEST_CLAUSE] : [])].join(" ");
 }
@@ -276,7 +284,8 @@ export function backlogOpsDispatch(
   const dryRun = env.BACKLOG_OPS_DRY_RUN ?? "", backfillRun = env.BACKLOG_OPS_BACKFILL_RUN ?? "",
     exportRun = env.BACKLOG_OPS_EXPORT_RUN ?? "", maxObjects = env.BACKLOG_OPS_MAX_OBJECTS ?? "",
     fullBackfillRun = env.BACKLOG_OPS_FULL_BACKFILL_RUN ?? "", confirmation = env.BACKLOG_OPS_CONFIRMATION ?? "",
-    slotsReadRaw = env.BACKLOG_OPS_SLOTS_READ ?? "", slotPaceRaw = env.BACKLOG_OPS_SLOT_PACE_MS ?? "";
+    slotsReadRaw = env.BACKLOG_OPS_SLOTS_READ ?? "", slotPaceRaw = env.BACKLOG_OPS_SLOT_PACE_MS ?? "",
+    rematerializeRaw = env.BACKLOG_OPS_REMATERIALIZE ?? "";
   if (!(BACKLOG_OPS_MODES as readonly string[]).includes(mode) || !SHA40.test(sha)) refuse("backlog_ops_inputs");
   const m = mode as BacklogOpsMode, tool = toolOf(m), execute = isExecute(m);
   if (execute && enabled !== true) refuse("backlog_ops_dormant");
@@ -301,6 +310,9 @@ export function backlogOpsDispatch(
   if (slotPaceRaw !== "" && (slotsRead !== "org" || !/^(0|[1-9][0-9]{0,3})$/u.test(slotPaceRaw) || Number(slotPaceRaw) > BACKLOG_OPS_SLOT_PACE_MAX_MS))
     refuse("backlog_ops_slot_pace_ms");
   const slotPaceMs = slotPaceRaw === "" || slotPaceRaw === "0" ? null : Number(slotPaceRaw);
+  // "on" (exactly) or empty, and "on" only for the drain's modes.
+  if (!(rematerializeRaw === "" || (rematerializeRaw === "on" && tool === "drain"))) refuse("backlog_ops_rematerialize");
+  const rematerialize = rematerializeRaw === "on";
   const runs = [dryRun, backfillRun, exportRun, fullBackfillRun].filter((r) => r !== "");
   if (new Set(runs).size !== runs.length) refuse("backlog_ops_bindings");
   // marker-execute: the ATTEST clause's scope id, read from the confirmation (the gate has no scope secret); the whole
@@ -313,7 +325,7 @@ export function backlogOpsDispatch(
   }
   const d: BacklogOpsDispatch = { mode: m, sha, dryRun: execute ? dryRun : null, backfillRun: wantsBackfill ? backfillRun : null,
     exportRun: wantsExport ? exportRun : null, fullBackfillRun: fullBackfillRun === "" ? null : fullBackfillRun, maxObjects: budget, slotsRead, slotPaceMs,
-    attestScope, confirmation };
+    attestScope, confirmation, ...(rematerialize ? { rematerialize: true } : {}) };
   if (execute ? confirmation !== backlogOpsConfirmation(d) : confirmation !== "") refuse("backlog_ops_confirmation");
   return d;
 }
@@ -572,6 +584,7 @@ export function backlogOpsToolArgs(d: BacklogOpsDispatch, t: BacklogOpsTarget, s
     // Opt-in (slot_pace_ms, with slots_read=org only): the paced org slot read.
     ...(tool === "backfill" && d.slotsRead === "org" && d.slotPaceMs !== null ? ["--slot-pace-ms", String(d.slotPaceMs)] : []),
     ...(tool === "drain" && d.maxObjects !== null ? ["--max-objects", String(d.maxObjects)] : []),
+    ...(tool === "drain" && d.rematerialize === true ? ["--rematerialize"] : []),
     ...(scope.orgs ?? []).flatMap((o) => ["--org", o]),
     ...(noHeadParity !== null ? ["--no-head-parity-max-age", String(noHeadParity.maxAgeSeconds)] : [])];
   return { script, args, needsDb: tool !== "drain" };
@@ -656,6 +669,8 @@ export function backlogOpsReceipt(d: BacklogOpsDispatch, run: string, exitCode: 
   // Unset: no field at all, so the receipt is byte-identical to one from before Path B.
   return { contract: BACKLOG_OPS_RECEIPT_CONTRACT, mode: d.mode, sha: d.sha, run, scope, ledger,
     ...(noHeadParity !== BACKLOG_OPS_NO_HEAD_PARITY_NONE ? { no_head_parity: noHeadParity } : {}),
+    // Only when on: a receipt without rematerialize is byte-identical to before.
+    ...(d.rematerialize === true && toolOf(d.mode) === "drain" ? { rematerialize: true } : {}),
     // The marker's bound pair (run ids, digits only), so its execute can require the same pair.
     ...(isMarker(d.mode) && d.backfillRun && d.fullBackfillRun ? { bound_runs: { backfill: d.backfillRun, full: d.fullBackfillRun } } : {}), exitCode, summary };
 }
@@ -671,7 +686,7 @@ const obj = (v: unknown): Record<string, any> | null => (v && typeof v === "obje
  */
 export type BacklogOpsBindingKind = "dry" | "backfill" | "full" | "export";
 export function checkBoundReceipt(raw: string, expect: { mode: BacklogOpsMode; sha: string; run: string; scope?: string; kind?: BacklogOpsBindingKind; exact?: boolean; ledger?: string;
-  noHeadParity?: string; boundRuns?: { backfill: string; full: string } }): void {
+  noHeadParity?: string; boundRuns?: { backfill: string; full: string }; rematerialize?: boolean }): void {
   // A presence receipt never feeds an execute (presence binds nothing and nothing binds it).
   if (toolOf(expect.mode) === "presence") refuse("backlog_ops_bound_presence_receipt");
   let r: Record<string, any> | null;
@@ -698,6 +713,10 @@ export function checkBoundReceipt(raw: string, expect: { mode: BacklogOpsMode; s
     if (typeof gotNhp !== "string" || !NHP_ID.test(gotNhp) || !NHP_ID.test(expect.noHeadParity) || gotNhp !== expect.noHeadParity)
       refuse(`backlog_ops_bound_${expect.kind ?? "dry"}_no_head_parity`);
   }
+  // The rematerialize setting (only where the caller binds it: a drain-execute's DRY). A receipt without the field had
+  // it off.
+  if (expect.rematerialize !== undefined && (r.rematerialize === true) !== expect.rematerialize)
+    refuse(`backlog_ops_bound_${expect.kind ?? "dry"}_rematerialize`);
   const s = obj(r.summary);
   if (!s || s.refused !== undefined) refuse(`backlog_ops_bound_${toolOf(expect.mode)}_refused`);
   const wantMode = isExecute(expect.mode) ? "execute" : "dry_run";

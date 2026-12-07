@@ -56,6 +56,10 @@ on:
         description: backfill-catchup-dry/-execute and marker-dry/-execute (required) - the full backfill-execute (under 24h old) the catch-up follows; drain-execute (optional) - the one backfill_run, then a refresh or catch-up execute, follows; empty otherwise
         type: string
         default: ""
+      rematerialize:
+        description: 'Drain modes only - "on" passes --rematerialize (recovery of a drain that ran before materialization; the execute''s DRY must have it too, and its confirmation ends with REMATERIALIZE); empty otherwise'
+        type: string
+        default: ""
       max_objects:
         description: Drain modes only - per-run object budget (empty = unbounded)
         type: string
@@ -143,6 +147,7 @@ env:
   BACKLOG_OPS_EXPORT_RUN: ${{ inputs.export_run }}
   BACKLOG_OPS_FULL_BACKFILL_RUN: ${{ inputs.full_backfill_run }}
   BACKLOG_OPS_MAX_OBJECTS: ${{ inputs.max_objects }}
+  BACKLOG_OPS_REMATERIALIZE: ${{ inputs.rematerialize }}
   BACKLOG_OPS_SLOTS_READ: ${{ inputs.slots_read }}
   BACKLOG_OPS_SLOT_PACE_MS: ${{ inputs.slot_pace_ms }}
   BACKLOG_OPS_CONFIRMATION: ${{ inputs.confirmation }}
