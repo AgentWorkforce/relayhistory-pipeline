@@ -9,7 +9,7 @@ import type { CoordinationBackend, CoordinationFacts } from "../../session-read-
 import type { Directory } from "../../session-read-api/directory.ts";
 import { SESSION_INTEL_FEATURES, type SessionIntelControls } from "../../shared/session-intel-controls.ts";
 import {
-  CONFLICT_MAX_INPUTS, CONFLICT_STEP_BUDGET, liveConflictAdvisories, liveSessions, parseClaimRows, type ClaimRow, type ConflictAdvisory,
+  CONFLICT_MAX_INPUTS, CONFLICT_STEP_BUDGET, liveConflictAdvisories, liveSessions as rawLiveSessions, parseClaimRows, type ClaimRow, type ConflictAdvisory,
 } from "../conflicts.ts";
 import { InMemoryRelaySender } from "../relay-sender.ts";
 import { AdvisorLimits, pairKey, type Advisory, type CandidateLane, type RecentAdvisory } from "../rubric.ts";
@@ -18,6 +18,8 @@ import { deliver, scanOnce, type AdvisorStore, type AdvisoryRowInput, type ScanS
 const NOW = new Date(Date.UTC(2026, 10, 17, 12));
 const at = (min: number, base = NOW) => new Date(base.getTime() + min * 60_000).toISOString();
 const CV = "No new migrations under supabase/migrations until the 062 renumber lands.";
+const REVISION = "a".repeat(64);
+const STAMP = "complete-prefix-7";
 const cand = (sessionId: string, over: Partial<CandidateLane> = {}): CandidateLane => ({
   orgId: "org", workspaceId: "ws", harness: "claude", sessionId, projectId: "proj", repo: "o/r",
   parentSessionIds: [], shortSummary: null, lastActivityAt: at(-5), ...over,
@@ -27,9 +29,17 @@ const lane = (sessionId: string, writes: Array<[string, string]>): LaneFacts => 
   parentSessionId: null, startedAt: at(-90), lastActionAt: at(-5), commits: [], outcomes: [], usage: [],
   writes: writes.map(([path, ts], i) => ({ path, ts, eventId: `${sessionId}-${i}`, kind: "tool", branch: `b/${sessionId}` })),
 });
+const liveSessions: typeof rawLiveSessions = (candidates, facts, claims, now) => rawLiveSessions(candidates, facts, claims, now,
+  new Map(candidates.map((c) => [`${c.harness}\u0000${c.sessionId}`, REVISION])));
 const constraintRow = (holder: string, workspaceId = "ws", id = `c-${holder}`): Record<string, unknown> => ({
   id, kind: "constraint", scope: "project", topic: "supabase-migrations", statement: CV, observed_at: at(-50), created_at: at(-50),
-  evidence: [{ id: 1, source: "claude", session_id: holder, created_at: at(-50) }], workspaceId,
+  evidence: [{ id: 1, source: "claude", session_id: holder, created_at: at(-50), covered_through: at(-1),
+    coverage_source_stamp: STAMP, coverage_source_revision: REVISION }], workspaceId,
+});
+const currentRow = (holder: string, id = `m-${holder}`): Record<string, unknown> => ({
+  id, kind: "intent", scope: "session", topic: "analysis-current", statement: "The session analysis is current.", observed_at: at(-5), created_at: at(-5),
+  evidence: [{ id: 1, source: "claude", session_id: holder, created_at: at(-5), covered_through: at(-1),
+    coverage_source_stamp: STAMP, coverage_source_revision: REVISION }],
 });
 
 /** A store mirroring 062000's upsert and 062070's recent rows (pair: latest per recipient, peer, urgency). */
@@ -62,6 +72,9 @@ class DurableStore implements AdvisorStore {
     return [...out.values()];
   }
   async claims(_o: string, workspaceId: string) { return this.claimRows.get(workspaceId) ?? []; }
+  async analysisRevisions(_o: string, _w: string, refs: readonly { harness: string; sessionId: string }[]) {
+    return new Map(refs.map((r) => [`${r.harness}\u0000${r.sessionId}`, REVISION]));
+  }
   kinds = () => [...this.rows.values()].map((r) => `${r.session_id}/${r.kind}/${r.urgency}`).sort();
 }
 const backend = (lanes: () => LaneFacts[]): CoordinationBackend => ({
@@ -127,7 +140,7 @@ describe("M1: the pair cooldown is per source class", () => {
 
   test("a tick-N conflict does not suppress a collision that first appears in tick N+1 on the same pair", async () => {
     const store = new DurableStore([cand("a"), cand("b")]);
-    store.claimRows.set("ws", parseClaimRows([constraintRow("a")]));
+    store.claimRows.set("ws", parseClaimRows([constraintRow("a"), currentRow("b")]));
     let tick = 0;
     // Tick N: b writes a migration against a's constraint (a conflict, no collision). Tick N+1: a writes the same file.
     const facts = () => tick === 0
@@ -165,7 +178,7 @@ describe("M3: the live conflict path is bounded per workspace", () => {
   const many = (sessionId: string, n: number, base = NOW) => lane(sessionId, Array.from({ length: n }, (_, i) => [`supabase/migrations/${i}.sql`, at(-60 + (i % 50), base)] as [string, string]));
   test("over the input cap or the step budget: no conflicts, counted; under them: unchanged", () => {
     const holders = Array.from({ length: 10 }, (_, i) => `h${i}`);
-    const claims = parseClaimRows(holders.map((h) => constraintRow(h)));
+    const claims = parseClaimRows([...holders.map((h) => constraintRow(h)), currentRow("actor")]);
     const sessions = (writes: number) => liveSessions([cand("actor"), ...holders.map((h) => cand(h))], [many("actor", writes)], claims, NOW);
     const t0 = performance.now();
     const huge = liveConflictAdvisories("ws", sessions(CONFLICT_MAX_INPUTS), NOW);
@@ -187,8 +200,8 @@ describe("M3: the live conflict path is bounded per workspace", () => {
   test("in the scan: the huge workspace's conflicts are skipped and counted; its collisions and the other workspace go on", async () => {
     const lanes = [cand("a"), cand("b"), cand("x", { workspaceId: "ws2" }), cand("y", { workspaceId: "ws2" })];
     const store = new DurableStore(lanes);
-    store.claimRows.set("ws", parseClaimRows([constraintRow("a")]));
-    store.claimRows.set("ws2", parseClaimRows([constraintRow("x", "ws2")]));
+    store.claimRows.set("ws", parseClaimRows([constraintRow("a"), currentRow("b")]));
+    store.claimRows.set("ws2", parseClaimRows([constraintRow("x", "ws2"), currentRow("y")]));
     const huge = { ...many("b", 300), writes: [...many("b", 300).writes, { path: "src/x/s.ts", ts: at(-20), eventId: "b-s", kind: "tool", branch: "b/b" }] };
     const be: CoordinationBackend = {
       kind: "clickhouse",

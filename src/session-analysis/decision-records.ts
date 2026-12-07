@@ -47,6 +47,12 @@ export interface DecisionEvidence {
   turn_end: number;
   claim: string;
   ref: string | null;
+  /** Latest event time covered by the analysis that produced this evidence; absent on legacy writers. */
+  covered_through?: string;
+  /** Source-owned stamp attesting that covered_through is a complete prefix, not only a maximum event time. */
+  coverage_source_stamp?: string;
+  /** Fenced pointer-set revision processed by that analysis; paired with covered_through. */
+  coverage_source_revision?: string;
 }
 
 export interface DecisionRecordInput {
@@ -235,6 +241,39 @@ export function extractDecisionRecords(snapshot: SessionAnalysisSnapshot): Decis
   return [...records.values()];
 }
 
+/**
+ * The snapshot's honest analysis-coverage boundary. The cursor is usable only when a full hydration provides a
+ * source-owned stamp for its complete prefix and the successfully completed job names the same fenced pointer-set
+ * generation. A partial hydration's last event is only a maximum over what happened to arrive, so it is never
+ * stamped. Missing, fractional, future, or otherwise invalid proof is omitted: the live advisor then caps a
+ * proposed HIGH rather than guessing currentness. Proof is attached only to the analysed root session; references
+ * to related sessions were not independently analysed by this job.
+ */
+export function stampEvidenceCoverage<T extends { evidence: DecisionEvidence[] }>(
+  records: readonly T[],
+  snapshot: SessionAnalysisSnapshot,
+  sourceRevision?: string,
+): T[] {
+  const raw = snapshot.evidence?.indexedThroughMs;
+  const sourceStamp = snapshot.evidence?.sourceStamp;
+  const analyzedAt = Date.parse(snapshot.analyzedAt);
+  const cursor = Number.isSafeInteger(raw) && raw! >= 0 && Number.isFinite(analyzedAt) && raw! <= analyzedAt
+    && snapshot.evidence?.capability === "full" && snapshot.evidence?.discoveryState === "complete"
+    && typeof sourceStamp === "string" && sourceStamp.length > 0 && sourceStamp.length <= 2_048 && !/[\r\n]/u.test(sourceStamp)
+    && typeof sourceRevision === "string" && /^[0-9a-f]{64}$/.test(sourceRevision)
+    ? new Date(raw!).toISOString()
+    : null;
+  return records.map((record) => ({
+    ...record,
+    evidence: record.evidence.map((e) => ({
+      ...e,
+      ...(cursor !== null && e.source === snapshot.source && e.session_id === snapshot.sessionId
+        ? { covered_through: cursor, coverage_source_stamp: sourceStamp, coverage_source_revision: sourceRevision }
+        : {}),
+    })),
+  }));
+}
+
 export interface DecisionRecordsWrite {
   inserted: number;
   merged: number;
@@ -265,8 +304,9 @@ export async function recordDecisions(
   sink: DecisionRecordsSink,
   scope: { orgId: string; workspaceId: string },
   snapshot: SessionAnalysisSnapshot,
+  sourceRevision?: string,
 ): Promise<number> {
-  const records = extractDecisionRecords(snapshot);
+  const records = stampEvidenceCoverage(extractDecisionRecords(snapshot), snapshot, sourceRevision);
   if (records.length === 0) return 0;
   await sink(scope, records);
   return records.length;
@@ -285,7 +325,7 @@ export function decisionRecordsHook(
 ): (job: AnalysisJob, output: AnalysisJobOutput) => Promise<void> {
   return async (job, output) => {
     try {
-      const sent = await recordDecisions(sink, { orgId: job.orgId, workspaceId: job.workspaceId }, output.result.analysis);
+      const sent = await recordDecisions(sink, { orgId: job.orgId, workspaceId: job.workspaceId }, output.result.analysis, job.sourceRevision);
       counts.decision_records = (counts.decision_records ?? 0) + sent;
     } catch (e) {
       const key = (e as { code?: unknown } | null)?.code === "RH016" ? "decision_records_fenced" : "decision_records_failed";

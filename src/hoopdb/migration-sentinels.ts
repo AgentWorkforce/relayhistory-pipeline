@@ -767,6 +767,10 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     evidence: "function sessions.work_groups_task_rows_v1 with projected convergence-event evidence",
     sql: "SELECT EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.work_groups_task_rows_v1(text,text,integer)') AND prosecdef AND prosrc LIKE '%sessions.session_event_facts%') AS applied",
   },
+  "upstream:20261206213000_session_claim_analysis_coverage.sql": {
+    evidence: "source-backed relayfacts evidence coverage columns and the advisor analysis-revision reader",
+    sql: "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='sessions' AND table_name='relayfacts_evidence_v1' AND column_name='coverage_source_revision') AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='sessions' AND table_name='relayfacts_claim_evidence_v1' AND column_name='coverage_source_revision') AND to_regprocedure('sessions.coordination_advisor_analysis_revisions_v1(text,text,jsonb)') IS NOT NULL AS applied",
+  },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",
     sql: "SELECT to_regprocedure('sessions.coordination_advisor_write_facts_v1(text,text,timestamptz,timestamptz,text,integer)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisories_recent_v1(text,text,timestamptz)') IS NOT NULL AS applied",
