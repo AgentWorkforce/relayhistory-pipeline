@@ -182,7 +182,7 @@ marker `<root>/.ledger/fence-authority/<org>.json` is written by these two modes
   confirmation binds that exact sorted org set using the scope digest. The dry run and execute must have the same scope.
 - **Empty SQL ledger.** Leave both `backfill_run` and `full_backfill_run` blank. After the same HTTP admission stop,
   drained queue and control-mirror attestation, the marker checks every org in one read-only repeatable-read SQL snapshot.
-  Buffered batches, any stage intents, slots, revisions, ownership or SQL deletion/reset rows refuse this path.
+  Any batch rows (including canonical receipts), stage intents, slots, revisions, ownership or SQL deletion/reset rows refuse this path.
   The execute repeats the proof. It binds its successful empty-ledger dry and uses
   `MARKER-EXECUTE <sha> DRY <dry_run> EMPTY-LEDGER ATTEST <scope> worker_http_admission_off,control_mirror_on`.
   A mixed scope writes no markers. Orgs with an empty SQL ledger need only their markers.

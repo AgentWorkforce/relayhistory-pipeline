@@ -102,7 +102,7 @@
  *
  * A run is scoped to at most 64 orgs. For a buffered scope the catch-up fingerprint covers the exact set, and
  * the layout, population and controls checks run separately per org. An empty-ledger run substitutes one SQL
- * snapshot proving no scoped org has buffered batches, stage intents or state needing backfill. Both paths
+ * snapshot proving no scoped org has batch rows, stage intents or state needing backfill. Both paths
  * preflight the full scope before the first create-only PUT and keep the same stop, sweeper and readback checks.
  *
  * Counts and closed codes only in the summary: no org id, key or bucket (the receipt is echoed to a public log).
@@ -494,13 +494,14 @@ SELECT coalesce(floor(extract(epoch FROM (SELECT max(deleted_at) FROM sessions.u
        coalesce(floor(extract(epoch FROM (SELECT max(reset_at) FROM sessions.upload_resets WHERE org_id = ANY($1::text[]))) * 1000), 0)::bigint AS reset_ms`;
 
 /**
- * A zero upstream ledger and no history needing an S3 backfill. Check even unowned slots and any stage intent
- * (including preparing/retired). Historical SQL-only resets or deletions must go through the full backfill too.
+ * The fence backfill enumerates every user with an ingest_batches row, including canonical receipts.
+ * Check every batch state, even unowned slots and any stage intent (including preparing/retired).
+ * Historical SQL-only resets or deletions must go through the full backfill too.
  * Every EXISTS can stop at the first match and uses the org-scoped indexes.
  */
 export const MARKER_EMPTY_ORGS_SQL = `
 SELECT NOT (
-  EXISTS (SELECT 1 FROM sessions.ingest_batches WHERE org_id = o.org_id AND publication_state = 'buffered')
+  EXISTS (SELECT 1 FROM sessions.ingest_batches WHERE org_id = o.org_id)
   OR EXISTS (SELECT 1 FROM sessions.ingest_stage_intents WHERE org_id = o.org_id)
   OR EXISTS (SELECT 1 FROM sessions.ingest_lazy_native_slots WHERE org_id = o.org_id)
   OR EXISTS (SELECT 1 FROM sessions.ingest_record_revisions WHERE org_id = o.org_id)
