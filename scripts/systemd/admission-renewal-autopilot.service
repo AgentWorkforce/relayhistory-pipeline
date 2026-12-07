@@ -1,0 +1,22 @@
+# User unit: one admission renewal autopilot tick (scripts/admission-renewal-autopilot.ts).
+# Install: clone the repository to %h/.local/share/admission-renewal-autopilot/repo (a dedicated clone the
+# unit resets to origin/main each tick; never point it at a working checkout), copy both units to ~/.config/systemd/user/, set the Environment lines in a drop-in
+# (systemctl --user edit admission-renewal-autopilot.service), then
+#   systemctl --user enable --now admission-renewal-autopilot.timer
+# Needs a gh login of a pinned dispatcher of ingest-admission-renewal.yml and agent-relay-probe for alerts.
+# No database credential is used on the host: every read and write goes through the gated workflow.
+[Unit]
+Description=Admission renewal autopilot tick
+After=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0022
+WorkingDirectory=%h/.local/share/admission-renewal-autopilot/repo
+# Set in a drop-in: AUTOPILOT_ALERT_TO=<relay names, comma-separated>, AUTOPILOT_RELAY_PROBE=<probe path>,
+# AUTOPILOT_RELAY_SOCKET=<socket path>; optional AUTOPILOT_STATE_DIR (default ~/.local/state/admission-renewal-autopilot).
+ExecStartPre=/usr/bin/git fetch --quiet origin main
+ExecStartPre=/usr/bin/git checkout --quiet --force --detach origin/main
+ExecStartPre=/usr/bin/env bun install --frozen-lockfile
+ExecStart=/usr/bin/env bun scripts/admission-renewal-autopilot.ts
+TimeoutStartSec=3h

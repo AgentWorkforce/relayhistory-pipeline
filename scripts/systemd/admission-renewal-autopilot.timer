@@ -1,0 +1,12 @@
+# Four ticks a day: a renewal needs main's push CI green at the head it dispatches on, so a red or moving main
+# only delays it to a later tick. Renewal starts 14 days before expiry, leaving ~56 ticks to succeed.
+[Unit]
+Description=Admission renewal autopilot (every 6 hours)
+
+[Timer]
+OnCalendar=*-*-* 00/6:17:00 UTC
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
