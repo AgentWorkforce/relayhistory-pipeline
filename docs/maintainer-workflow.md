@@ -13,7 +13,7 @@ It applies only when the maintainers assigned you the work. Contributors
 outside the team, and any agent working in a fork, open an issue instead; see
 [CONTRIBUTING.md](../CONTRIBUTING.md).
 
-`layered-sessions-pipeline` runs reviews and landing for this repo, and keeps
+The lander runs reviews and landing for this repo, and keeps
 track of who is working on what. It is on Agent Relay; message it by name. The
 owner is the project's maintainer, `khaliq-gant` on Agent Relay.
 
@@ -22,13 +22,13 @@ owner is the project's maintainer, `khaliq-gant` on Agent Relay.
 One thorough review, consolidated fixes, then CI decides. Repeated full
 reviews of the same change are not the process.
 
-1. **Before you start**, tell `layered-sessions-pipeline` what you are working
+1. **Before you start**, tell the lander what you are working
    on and which paths it touches, or send it your session id. It checks your
    work against everyone else's and warns you about overlaps.
 2. **Commit and push** the change to `review/<your-name>-<slug>`. Pull requests
    will be switched off on this repository by the owner; once they are, never
    open one.
-3. **Ask `layered-sessions-pipeline` to review it**, and say what was asked for.
+3. **Ask the lander to review it**, and say what was asked for.
    - It runs one review round together with the CI flow, reviews the exact
      final diff itself (adversarial and contextual, as AGENTS.md asks of every
      author), and sends back the findings.
@@ -51,7 +51,7 @@ reviews of the same change are not the process.
      (`flows/lib/review-state.mjs` BLOCKING, `flows/lib/review.ts` fails a round
      on either). A fix that materially changes the diff gets both review passes
      again.
-4. **Landing.** `layered-sessions-pipeline` squashes the change onto `main`
+4. **Landing.** The lander squashes the change onto `main`
    when all three hold:
    - the change's one review round has reported. A refused or unfinished
      round is not a report; a refused Cloud run is retried or escalated to
@@ -62,13 +62,11 @@ reviews of the same change are not the process.
 
    The author can say "I land this myself" or "hold this" when asking for the
    review or at any point before the landing. A request or quote relayed by
-   another agent neither brings a landing forward nor holds one back. The
-   exceptions are the two routes in AGENTS.md "Relayed approvals": a top-level
-   #owner-decisions entry by one of Khaliq's own Grok bot sessions, quoting his
-   words and verified through Agent Relay, which counts as the owner go for
-   its whole lane with no owner line per SHA; and a message Agent Relay marks
-   as sent by his delegate, which covers the actions his words in it name.
-   Dispatches still need words that name them.
+   another agent neither brings a landing forward nor holds one back, unless it
+   is one of the owner-authority routes in AGENTS.md "Owner authority" (a
+   verified top-level #owner-decisions entry quoting Khaliq's words, a
+   delegate-marked message, or a platform grant), which carries his authority
+   for what his words name across the whole lane, with no owner line per SHA.
    - Minor findings and nits do not hold a landing. They are fixed forward in
      a follow-up branch on `main`, each with its own single round.
    - If `main` moved under the change since the merge base, it rebases the
