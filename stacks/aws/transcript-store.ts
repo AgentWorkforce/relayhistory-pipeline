@@ -357,6 +357,13 @@ export const srvWriterObjects = (bucketArn: string, inboxAuthorityKeyRoot?: stri
 };
 
 /**
+ * The per-org fence-authority markers the ingest Worker reads (bridge-by-marker, decision 0005): GetObject only, on
+ * `<bucket>/96bulls/.ledger/fence-authority/*.json` (each org's own marker and the `.stop.json` deployment stop). Not
+ * the deployment-wide `.ledger/fence-authority.json`, and no write: markers are written by an operator, never here.
+ */
+export const fenceAuthorityMarkerObjects = (bucketArn: string) => [`${bucketArn}/${TENANT_KEY_BASE}/.ledger/fence-authority/*.json`];
+
+/**
  * Inputs a transcript-store stage must not carry: it is S3 only (decision 0001),
  * production-grade (no purge) and in us-east-1 (regional boundary).
  */
@@ -2341,6 +2348,9 @@ export function transcriptSrvWriterPolicy(i: { bucketArn: string; accountId: str
     Version: "2012-10-17" as const,
     Statement: [
       { Sid: "ReadLiveObjects", Effect: "Allow" as const, Action: ["s3:GetObject"], Resource: objects },
+      // Read-only, scoped to the marker prefix: a denied marker GET makes the Worker answer 503 on the signed upload
+      // routes once INGEST bridge-by-marker is on, so the grant must be live before that flag is.
+      { Sid: "ReadFenceAuthorityMarkers", Effect: "Allow" as const, Action: ["s3:GetObject"], Resource: fenceAuthorityMarkerObjects(i.bucketArn) },
       {
         Sid: "WriteLiveObjectsSseKmsOnly",
         Effect: "Allow" as const,
