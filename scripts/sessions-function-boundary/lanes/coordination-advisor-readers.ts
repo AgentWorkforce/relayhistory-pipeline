@@ -13,7 +13,10 @@ export const coordinationAdvisorReaders: LaneManifest = {
   lane: "coordination-advisor-readers",
   owner: "coordination advisor worker readers (slot 062070)",
   migration: MIGRATION,
-  prefixes: ["sessions.coordination_advisor_", "sessions.coordination_advisories_recent_v1("],
+  prefixes: [
+    "sessions.coordination_advisor_write_", "sessions.coordination_advisor_output_", "sessions.coordination_advisor_usage_",
+    "sessions.coordination_advisories_recent_v1(",
+  ],
   grantSources: [{ path: MIGRATION, roles: ["service_role"] }],
   functions: {
     [`sessions.coordination_advisor_write_facts_v1${FACTS}`]: { secdef: true, grants: ["service_role"] },

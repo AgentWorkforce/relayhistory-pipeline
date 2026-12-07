@@ -19,6 +19,7 @@ import type { AwsCredentials } from "../../packages/object-store/src/sigv4.ts";
 import { createS3Eraser, type PagedEraser, type S3EraserConfig } from "../migration/neon-s3-erasure/eraser.ts";
 import { createAnalysisTransport } from "../session-brief/engine/transport.ts";
 import { sessionIntelControls } from "../shared/session-intel-controls.ts";
+import type { AdvisorDirtyMarker } from "../shared/advisor-dirty-marker.ts";
 import { postgresClaimsPort, sessionIntelClaimsEnabled } from "./claims.ts";
 import { scheduledJobGate } from "./claims-scheduler.ts";
 import { decisionRecordsEnabled, postgresDecisionRecordsSink } from "./decision-records.ts";
@@ -29,6 +30,8 @@ export type AnalysisTickDeps = Parameters<typeof analysisTick>[0];
 export interface AnalysisRuntimeInputs {
   /** The worker's HoopDb connection (service_role or the configured runtime role). */
   db: SqlExecutor;
+  /** Optional detached mark, published after successful decision and claim writes. */
+  markAdvisorDirty?: AdvisorDirtyMarker;
   /** One transaction on that connection (the pipeline's `transaction(db, work)`). */
   transact: <T>(work: (tx: SqlExecutor) => Promise<T>) => Promise<T>;
   /** The pipeline bucket's store: canonical reads and normalized/session-analysis-v2/* puts. */
@@ -101,9 +104,9 @@ export function analysisTickDeps(inputs: AnalysisRuntimeInputs): AnalysisTickDep
     // inside it adds the claims port (claims.ts) next to it.
     ...(decisionRecordsEnabled(env)
       ? {
-          decisionRecords: postgresDecisionRecordsSink(inputs.db),
+          decisionRecords: postgresDecisionRecordsSink(inputs.db, inputs.markAdvisorDirty),
           ...(sessionIntelClaimsEnabled(env)
-            ? { claims: postgresClaimsPort(inputs.db, sessionIntelControls(inputs.db)) }
+            ? { claims: postgresClaimsPort(inputs.db, sessionIntelControls(inputs.db), inputs.markAdvisorDirty) }
             : {}),
         }
       : {}),
