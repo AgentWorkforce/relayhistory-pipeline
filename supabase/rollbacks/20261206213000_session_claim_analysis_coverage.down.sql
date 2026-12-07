@@ -1,7 +1,7 @@
 -- Roll back prepared slot 20261206213000. This removes analysis-coverage proof; code then skips live conflicts
 -- when the revision reader is absent. Applying this to any real database needs Khaliq's separate, explicit OK.
 
-BEGIN;
+BEGIN ISOLATION LEVEL READ COMMITTED;
 SET LOCAL lock_timeout = '5s';
 SELECT pg_advisory_xact_lock(961996, 1);
 DO $rollback_guard$

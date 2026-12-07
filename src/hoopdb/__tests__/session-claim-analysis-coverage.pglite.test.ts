@@ -62,6 +62,7 @@ describe("20261206213000 session claim analysis coverage", () => {
 
   test("the prepared DDL fails fast and defers existing-row scans", async () => {
     expect(UP).toContain("SET LOCAL lock_timeout='5s';");
+    expect(DOWN).toMatch(/^--[\s\S]*\nBEGIN ISOLATION LEVEL READ COMMITTED;/);
     expect(UP.match(/\) NOT VALID;/g)).toHaveLength(2);
     const constraints = (await db.query<{ conrelid: string; convalidated: boolean }>(`
       SELECT conrelid::regclass::text, convalidated
