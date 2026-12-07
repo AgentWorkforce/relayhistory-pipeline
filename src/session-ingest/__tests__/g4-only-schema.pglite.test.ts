@@ -272,9 +272,11 @@ describe("G4-only schema: the post-G4 objects are absent", () => {
       "20261205174329_publication_gc_origin.sql",
       // G4 impact reviewed: replaces only 174329's two GC entry points (post-G4); no table, column or grant.
       "20261205174330_publication_azure_gc.sql",
+      // Work-group storage and producer/read functions are post-G4 derived state only.
       // Workspace wake queue for the optional coordination advisor.
       "20261206194818_coordination_advisor_dirty_workspaces.sql",
       "20261206200000_ingest_bookkeeping_cleanup_pages.sql",
+      "20261206210000_work_groups.sql",
     ]);
     expect(() => migrationFiles(REPO_ROOT, "20261105043800_typo.sql")).toThrow(/names no migration/);
     expect(OBJECTS.newFunctions.length).toBeGreaterThan(30);

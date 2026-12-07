@@ -318,6 +318,38 @@ describe("session intelligence workspace wiring (READ_API_SESSION_INTEL_ENABLED)
   });
 });
 
+describe("work-groups wiring (READ_API_WORK_GROUPS_ENABLED)", () => {
+  const cursorKey = "test-work-groups-cursor-key-at-least-32-bytes";
+  const LAMBDA_SECRET = JSON.stringify({
+    supabase_url: PG_URL,
+    work_groups_cursor_key: cursorKey,
+    clickhouse: { url: "https://ch.example.invalid:8443", user: "reader", password: "p", database: "relay_search" },
+  });
+  const buildLambda = (env: NodeJS.ProcessEnv) => readApiDepsFromSecret(LAMBDA_SECRET, { READ_API_COMPLETE_SINCE: "epoch", ...env }, undefined, { entry: "lambda" });
+
+  test("neither entry wires it unless the flag is exactly true; the source is read-only and the key stays optional", async () => {
+    for (const value of [undefined, "", "1", "TRUE", "yes", " true"]) {
+      const env = value === undefined ? {} : { READ_API_WORK_GROUPS_ENABLED: value };
+      for (const built of [await buildLambda(env), await build({ ...ENV, ...env })]) {
+        try { expect([value, built.deps.workGroups]).toEqual([value, undefined]); }
+        finally { await built.close(); }
+      }
+    }
+    const lambda = await buildLambda({ READ_API_WORK_GROUPS_ENABLED: "true" });
+    const service = await build({ ...ENV, READ_API_WORK_GROUPS_ENABLED: "true" });
+    try {
+      expect(lambda.deps.workGroups?.enabled).toBe(true);
+      expect(lambda.deps.workGroups?.cursorKey).toBe(cursorKey);
+      expect(typeof lambda.deps.workGroups?.source.page).toBe("function");
+      expect(service.deps.workGroups?.enabled).toBe(true);
+      expect(service.deps.workGroups?.cursorKey).toBeUndefined();
+    } finally {
+      await lambda.close();
+      await service.close();
+    }
+  });
+});
+
 describe("summary search backend selector (READ_API_SUMMARY_SEARCH_BACKEND)", () => {
   const LAMBDA_SECRET = JSON.stringify({
     supabase_url: PG_URL,
