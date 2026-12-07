@@ -197,7 +197,7 @@ export interface MarkerStdin {
   fingerprint?: Record<string, number>;
   /** The FULL's and catch-up's revision merges, for the buffered path only. */
   revisionsWritten?: number;
-  rearm: { orgs: string[] | null; bucket: string; ledgerBucket: string | null; namespace: string; cronJobName: string; imageDigests: string[]; maxAgeMs: number };
+  rearm: { bucket: string; ledgerBucket: string | null; namespace: string; cronJobName: string; imageDigests: string[]; maxAgeMs: number };
 }
 
 /**
@@ -213,7 +213,7 @@ export function backlogOpsMarkerStdin(env: Record<string, string | undefined>, d
   const scope = backlogOpsScope(env);
   if (d.mode === "marker-execute" && d.attestScope !== scope.id) refuse("backlog_ops_marker_attest_scope");
   const t = backlogOpsTarget(env), ledger = backlogOpsLedgerTarget(env, t);
-  const sweeper = { orgs: rearm!.orgs, bucket: t.bucket, ledgerBucket: ledger?.bucket ?? null, namespace: rearm!.namespace, cronJobName: rearm!.cronJobName,
+  const sweeper = { bucket: t.bucket, ledgerBucket: ledger?.bucket ?? null, namespace: rearm!.namespace, cronJobName: rearm!.cronJobName,
     imageDigests: rearm!.imageDigests, maxAgeMs: rearm!.maxAgeMs };
   if (isEmptyLedgerMarker(d)) return { rearm: sweeper };
   let s: Record<string, any> | undefined;
@@ -304,8 +304,7 @@ export async function backlogOpsRun(
   const since = backlogOpsRevisionsSince(env, d);
   const catchupCreated = backlogOpsCatchupCreated(env, d, since);
   // The sweeper expectation's shape (and, for every other mode, that none was passed), before any credential.
-  const rearm = backlogOpsRearm(env, d);
-  for (const org of rearm?.orgs ?? []) console.log(`::add-mask::${org}`);
+  backlogOpsRearm(env, d);
   const t = backlogOpsTarget(env), spec = backlogOpsToolArgs(d, t, scope, isCatchup(d.mode) ? since : null, toolOf(d.mode) === "export" ? nhp : null, catchupCreated);
   // The ledger target's shape, before any credential (backlog_ops_target_ledger_bucket / _region), and its receipt id.
   const ledger = backlogOpsLedgerId(d, backlogOpsLedgerTarget(env, t));

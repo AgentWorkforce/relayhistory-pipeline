@@ -42,8 +42,8 @@ import { isAccessDenied, RearmSweepRefused, rearmScopeHash, rearmScopes, type Re
 
 /** The scope segment of a sweeper that covers every org (INGEST_REARM_ORGS unset). */
 export const REARM_ALL_ORGS = ".all";
-/** A receipt finished more than this far in the reader's future is refused (clock skew allowance). */
-export const REARM_RECEIPT_FUTURE_SKEW_MS = 2 * 60_000;
+/** A receipt that started or finished more than this far in the reader's future is refused (clock skew allowance). */
+export const REARM_RECEIPT_FUTURE_SKEW_MS = 30_000;
 /** The longest freshness window a caller may ask for. */
 export const REARM_RECEIPT_MAX_AGE_LIMIT_MS = 7 * 24 * 60 * 60_000;
 
@@ -260,11 +260,11 @@ export async function writeRearmPassReceipt(store: ObjectStore, receipt: RearmPa
 
 /**
  * What the CURRENT serving sweeper is, obtained by the caller independently of the store (the deployed manifest / the
- * CronJob's live spec), never from a receipt. A receipt is evidence only when it matches all of it.
+ * CronJob's live spec), never from a receipt. A receipt is evidence only when it matches all of it. The sweeper's org
+ * list is deliberately not part of it: which orgs a pass covered is read from where its receipt is stored (the org's
+ * own scope segment, or `.all`), and freshness (`maxAgeMs`) stands in for "the serving sweeper still covers it".
  */
 export interface RearmPassExpectation {
-  /** The serving sweeper's effective INGEST_REARM_ORGS, or null when it is scoped to every org. */
-  orgs: readonly string[] | null;
   /** Its INGEST_REARM_BUCKET (the transcripts home). */
   bucket: string;
   /** Its INGEST_REARM_LEDGER_BUCKET, or null when the ledger is in `bucket`. */
@@ -279,13 +279,18 @@ export interface RearmPassExpectation {
   revisions: { imageDigests?: readonly string[]; gitShas?: readonly string[] };
 }
 
-export type FreshSweeperPassRefusal = "invalid_request" | "out_of_scope" | "missing" | "malformed" | "mismatch" | "stale" | "future";
+/**
+ * `not_covered`: neither the org's own scope nor `.all` holds a receipt (the sweeper's pass does not cover the org).
+ * Every other refusal is the deciding scope's: the org's own when its latest pointer exists, else `.all`.
+ */
+export type FreshSweeperPassRefusal = "invalid_request" | "not_covered" | "malformed" | "mismatch" | "stale" | "future";
 export type FreshSweeperPass =
-  | { ok: true; ageMs: number; receipt: RearmPassReceipt }
+  | { ok: true; ageMs: number; scope: string; receipt: RearmPassReceipt }
   | { ok: false; reason: FreshSweeperPassRefusal };
 
 type ScopeVerdict = { ok: true; receipt: RearmPassReceipt } | { ok: false; reason: "missing" | "malformed" };
 
+/** The latest receipt stored under `scope`, bound to it: its pointer, key and `org` field all name `scope`. */
 async function readScope(store: ObjectStore, keyRoot: string, scope: string): Promise<ScopeVerdict> {
   const latest = await fetchObject(store, rearmPassLatestKey(keyRoot, scope));
   if (!latest) return { ok: false, reason: "missing" };
@@ -307,7 +312,7 @@ function validExpectation(e: unknown): e is RearmPassExpectation {
   if (!isObj(e)) return false;
   const x = e as unknown as RearmPassExpectation;
   const list = (l: unknown, re: RegExp) => l === undefined || (Array.isArray(l) && l.every((v) => typeof v === "string" && re.test(v)));
-  return (x.orgs === null || (Array.isArray(x.orgs) && x.orgs.length > 0 && x.orgs.every(validOrg)))
+  return onlyKeys(e, ["bucket", "ledgerBucket", "writer", "revisions"], ["bucket", "ledgerBucket", "writer", "revisions"])
     && typeof x.bucket === "string" && BUCKET.test(x.bucket)
     && (x.ledgerBucket === null || (typeof x.ledgerBucket === "string" && BUCKET.test(x.ledgerBucket) && x.ledgerBucket !== x.bucket))
     && isObj(x.writer) && typeof x.writer.namespace === "string" && DNS_NAME.test(x.writer.namespace)
@@ -316,15 +321,18 @@ function validExpectation(e: unknown): e is RearmPassExpectation {
     && ((x.revisions.imageDigests?.length ?? 0) + (x.revisions.gitShas?.length ?? 0)) > 0;
 }
 
-/** Does a valid receipt describe a pass of exactly the expected sweeper? */
-function matches(r: RearmPassReceipt, keyRoot: string, e: RearmPassExpectation): boolean {
-  const scopes = rearmScopes(keyRoot, e.orgs);
+/**
+ * Does a valid receipt, read from `scope`, describe a pass of exactly the expected sweeper? Its `scopeHash` and
+ * `scopes` stay recorded evidence (validRearmPassReceipt pins the `.all` pair to the every-org scope set); they are not
+ * compared with a configured org list.
+ */
+function matches(r: RearmPassReceipt, keyRoot: string, scope: string, e: RearmPassExpectation): boolean {
   const w = r.workload;
   // Every revision list the caller asserts must be matched (AND): a pinned image is never satisfied by the same source
   // built differently. Git-sha-only is an explicit mode (no imageDigests given).
   const pinned = (list: readonly string[] | undefined, got: string | undefined) => list === undefined || list.length === 0 || (got !== undefined && list.includes(got));
   const rev = pinned(e.revisions.imageDigests, r.revision.imageDigest) && pinned(e.revisions.gitShas, r.revision.gitSha);
-  return r.scopeHash === rearmScopeHash(scopes) && r.scopes === scopes.length
+  return r.org === scope && r.keyRoot === keyRoot
     && r.bucketHash === rearmBucketHash(e.bucket)
     && (e.ledgerBucket === null ? r.ledgerBucketHash === undefined : r.ledgerBucketHash === rearmBucketHash(e.ledgerBucket))
     && w.namespace === e.writer.namespace && w.cronJobName === e.writer.cronJobName
@@ -333,13 +341,46 @@ function matches(r: RearmPassReceipt, keyRoot: string, e: RearmPassExpectation):
 }
 
 /**
- * Is there a fresh, clean, full pass of the CURRENT serving sweeper over `org`? Reads (never writes) exactly one scope:
- * `.all` when `expected.orgs` is null, else the org's own (an org outside `expected.orgs` is `out_of_scope`; a past
- * every-org receipt never counts for a narrowed sweeper). The latest receipt there must be well formed (`malformed`),
- * match `expected` in scope hash and size, transcript and ledger homes, writer namespace / CronJob / Job, and a trusted
- * revision, every asserted revision list matched (`mismatch`), and have finished within `maxAgeMs` of `nowMs` (`stale`) and not more than
- * REARM_RECEIPT_FUTURE_SKEW_MS after it (`future`). Denied access throws RearmSweepRefused("access_denied"); any other
- * store error propagates (fail closed).
+ * A receipt's freshness at `nowMs`: BOTH its pass's start and its finish within `maxAgeMs` before `nowMs` (else
+ * `stale`), and neither more than REARM_RECEIPT_FUTURE_SKEW_MS after it (else `future`); null when fresh; `malformed`
+ * when either is not a positive safe integer or `nowMs` is not one. The guarantee is exactly "the receipt's pass ran
+ * within `maxAgeMs`": startedAtMs is the pass's in-process start, not its Job's creation, so a pending or retried Job
+ * of an old (wider) CronJob template can still run, and receipt, after a narrowing. Whoever narrows the sweeper's org
+ * scope deletes the old template's outstanding Jobs and Pods first and waits `maxAgeMs` before a marker run for a
+ * removed org (docs/backlog-ops-workflow.md).
+ */
+export function rearmReceiptAge(r: { startedAtMs?: unknown; finishedAtMs?: unknown } | null | undefined, nowMs: number, maxAgeMs: number): "stale" | "future" | "malformed" | null {
+  const started = r?.startedAtMs, finished = r?.finishedAtMs;
+  if (!ms(started) || !ms(finished) || !ms(nowMs) || !Number.isSafeInteger(maxAgeMs)) return "malformed";
+  if (started - nowMs > REARM_RECEIPT_FUTURE_SKEW_MS || finished - nowMs > REARM_RECEIPT_FUTURE_SKEW_MS) return "future";
+  if (nowMs - started > maxAgeMs || nowMs - finished > maxAgeMs) return "stale";
+  return null;
+}
+
+type ScopeJudgement = { ok: true; ageMs: number; scope: string; receipt: RearmPassReceipt } | { ok: false; reason: "missing" | Exclude<FreshSweeperPassRefusal, "invalid_request" | "not_covered"> };
+
+async function judgeScope(store: ObjectStore, keyRoot: string, scope: string, nowMs: number, maxAgeMs: number, e: RearmPassExpectation): Promise<ScopeJudgement> {
+  const got = await readScope(store, keyRoot, scope);
+  if (!got.ok) return got;
+  if (!matches(got.receipt, keyRoot, scope, e)) return { ok: false, reason: "mismatch" };
+  const verdict = rearmReceiptAge(got.receipt, nowMs, maxAgeMs);
+  if (verdict !== null) return { ok: false, reason: verdict };
+  return { ok: true, ageMs: Math.max(0, nowMs - got.receipt.finishedAtMs), scope, receipt: got.receipt };
+}
+
+/**
+ * Is there a fresh, clean, full pass of the CURRENT serving sweeper over `org`? Reads (never writes) at most two scopes,
+ * and only these: the org's own (`passes/<org>/`), and `.all` (`passes/.all/`) ONLY when the org's own latest pointer
+ * is absent (a present one decides, proving or refusing; `.all` never overrides it). A receipt is read only through its
+ * scope's latest pointer and must name that scope (validRearmPassReceipt binds key, pointer and `org`), so another
+ * org's receipt never counts. The scope proves the org when its latest receipt is well formed (`malformed`: enabled, not a dry run, from the scope's start, complete, no failure), matches
+ * `expected` in transcript and ledger homes, key root, writer namespace / CronJob / Job, and a trusted revision, every
+ * asserted revision list matched (`mismatch`), and both started and finished within `maxAgeMs` before `nowMs`
+ * (`stale`) and neither more than REARM_RECEIPT_FUTURE_SKEW_MS after it (`future`; rearmReceiptAge). `ageMs` is the
+ * finish's age. Neither scope holding a receipt is `not_covered`. Freshness is what binds the receipt to the serving
+ * sweeper's current scope: an org dropped from INGEST_REARM_ORGS (or a sweeper narrowed from every org) stops proving
+ * `maxAgeMs` after the last pass that covered it, so keep that short (and see rearmReceiptAge on old-template Jobs). Denied access throws
+ * RearmSweepRefused("access_denied"); any other store error propagates (fail closed).
  *
  * The receipt's fields are written by whoever can PutObject under `.ledger/rearm-sweeper/`: they are self-reported.
  * They attest the sweeper's pass only where the store admits no other writer there (a bucket-policy deny for every
@@ -351,12 +392,11 @@ export async function freshSweeperPass(store: ObjectStore, keyRoot: string, org:
     || !validExpectation(expected)) {
     return { ok: false, reason: "invalid_request" };
   }
-  if (expected.orgs !== null && !expected.orgs.includes(org)) return { ok: false, reason: "out_of_scope" };
-  const got = await readScope(store, keyRoot, expected.orgs === null ? REARM_ALL_ORGS : org);
-  if (!got.ok) return got;
-  if (!matches(got.receipt, keyRoot, expected)) return { ok: false, reason: "mismatch" };
-  const ageMs = nowMs - got.receipt.finishedAtMs;
-  if (ageMs < -REARM_RECEIPT_FUTURE_SKEW_MS) return { ok: false, reason: "future" };
-  if (ageMs > maxAgeMs) return { ok: false, reason: "stale" };
-  return { ok: true, ageMs: Math.max(0, ageMs), receipt: got.receipt };
+  // The org's own receipt when its latest pointer exists, proving or not; `.all` only when it is absent.
+  for (const scope of [org, REARM_ALL_ORGS]) {
+    const got = await judgeScope(store, keyRoot, scope, nowMs, maxAgeMs, expected);
+    if (got.ok) return got;
+    if (got.reason !== "missing") return { ok: false, reason: got.reason };
+  }
+  return { ok: false, reason: "not_covered" };
 }

@@ -40,8 +40,11 @@
  *       (PopulationRows: per row only what the proof uses), then judged one shard at a time; above
  *       MARKER_POPULATION_MAX_ROWS rows of either kind in the scope refuses `revision_population_too_large`.
  *   rearmSweeper "live"   PROVEN here: rearm-sweeper-receipt.ts freshSweeperPass per org, against the serving sweeper's
- *       expectation from the execute environment's protected variables (never from the store): `rearm_sweeper_unproven`
- *       otherwise. Caveat (freshSweeperPass): a receipt is evidence only where no other principal can write
+ *       expectation from the execute environment's protected variables (never from the store): a fresh receipt in the
+ *       org's own scope, or in `.all` only when the org's own is absent; `rearm_sweeper_org_not_covered` when neither
+ *       holds one, `rearm_sweeper_unproven` otherwise. Fresh: the pass both started and finished within rearmMaxAgeMs
+ *       (at most BACKLOG_OPS_REARM_MAX_AGE_LIMIT_SECONDS): the guarantee is that the receipt's pass ran within that age
+ *       (rearm-sweeper-receipt.ts rearmReceiptAge). Caveat (freshSweeperPass): a receipt is evidence only where no other principal can write
  *       `.ledger/rearm-sweeper/`; the backlog-ops write role's PutObject on `96bulls/*` is such a principal. Residual.
  *   workerHttpAdmission "off", controlMirror "on"   ATTESTED by the pinned human dispatcher in the execute's
  *       confirmation (`ATTEST <scope id> worker_http_admission_off,control_mirror_on`): the Worker's HTTP admission
@@ -64,10 +67,11 @@
  *      `revision_population_mismatch`, `revision_population_too_large`, `revision_layout_unreadable`.
  *   4. dry run: `ready`. Execute: past the deadline (the catch-up's created_at plus BACKLOG_OPS_FRESH_BACKFILL_MS, the
  *      drain's own freshness bound) -> `marker_deadline_passed`; the stop re-read -> `fence_authority_stopped`; the
- *      freshSweeperPass again at write time (the receipt may have aged while steps 2-3 ran) -> `rearm_sweeper_unproven`;
- *      then ONE clock reading `writeAt`, taken after all of those reads, re-checks both time bounds: the deadline
- *      (`marker_deadline_passed`) and the late receipt's finishedAtMs against rearmMaxAgeMs and the future skew
- *      (`rearm_sweeper_unproven` stale / future; no valid finishedAtMs is malformed). freshSweeperPass judges age at a
+ *      freshSweeperPass again at write time (re-read from the store: the receipt may have aged, or the scope moved, while
+ *      steps 2-3 ran) -> `rearm_sweeper_unproven` / `rearm_sweeper_org_not_covered`; then ONE clock reading `writeAt`,
+ *      taken after all of those reads, re-checks both time bounds: the deadline (`marker_deadline_passed`) and the late
+ *      receipt's startedAtMs and finishedAtMs against rearmMaxAgeMs and the future skew (`rearm_sweeper_unproven`
+ *      stale / future; no valid startedAtMs or finishedAtMs is malformed). freshSweeperPass judges age at a
  *      clock read before its own store reads, so step 2's receipt is re-judged after its read the same way. Nothing is
  *      awaited between that check and the PUT, and the doc's writtenAtMs is writeAt. Then PUT
  *      create-only (If-None-Match: *) of the exact doc, read it back and require it byte-equal to what was written
@@ -112,9 +116,9 @@ import { checkIndexEntryInput, fenceAuthorityStopKey, hasPendingReset, isDeleted
   s3LedgerObjects, validOrgFenceAuthority, type FenceDoc, type OrgFenceAuthorityDoc } from "./ledger-s3.ts";
 import type { LedgerRecord } from "./ledger.ts";
 import { reshardRevisions, type ReshardSummary } from "./revision-reshard.ts";
-import { freshSweeperPass, REARM_RECEIPT_FUTURE_SKEW_MS, type FreshSweeperPassRefusal, type RearmPassExpectation, type RearmPassReceipt } from "./rearm-sweeper-receipt.ts";
+import { freshSweeperPass, rearmReceiptAge, type FreshSweeperPassRefusal, type RearmPassExpectation, type RearmPassReceipt } from "./rearm-sweeper-receipt.ts";
 import { backfillUserQueries, readBackfillFingerprint, inBackfillReadSnapshot, type BackfillFingerprint, type BackfillSql } from "./upload-fence-backfill.ts";
-import { BACKLOG_OPS_CATCHUP_MARGIN_MS, BACKLOG_OPS_FINGERPRINT_FIELDS, BACKLOG_OPS_MAX_ORGS, BACKLOG_OPS_FRESH_BACKFILL_MS, MARKER_ATTESTATIONS, MARKER_ATTEST_CLAUSE,
+import { BACKLOG_OPS_CATCHUP_MARGIN_MS, BACKLOG_OPS_FINGERPRINT_FIELDS, BACKLOG_OPS_MAX_ORGS, BACKLOG_OPS_FRESH_BACKFILL_MS, BACKLOG_OPS_REARM_MAX_AGE_LIMIT_SECONDS, MARKER_ATTESTATIONS, MARKER_ATTEST_CLAUSE,
   type MarkerAttestation } from "./backlog-ops.ts";
 
 /** The deployment facts the dispatcher attests on an execute (the contract owns them: backlogOpsConfirmation `ATTEST`). */
@@ -123,12 +127,12 @@ export { MARKER_ATTESTATIONS, MARKER_ATTEST_CLAUSE, type MarkerAttestation };
 export const MARKER_ORG_CODES = [
   "marker_sql_not_empty", "marker_cohort_refused", "marker_prewrite_failed",
   "fence_authority_stopped", "marker_sql_moved", "marker_sql_controls_moved", "marker_invalid_present", "marker_unreadable",
-  "rearm_sweeper_unproven", "marker_controls_pending", "marker_controls_unreadable", "revision_layout_unverified", "revision_layout_unreadable", "revision_layout_incomplete",
+  "rearm_sweeper_unproven", "rearm_sweeper_org_not_covered", "marker_controls_pending", "marker_controls_unreadable", "revision_layout_unverified", "revision_layout_unreadable", "revision_layout_incomplete",
   "revision_population_mismatch", "revision_population_too_large", "revision_population_invalid",
   "marker_deadline_passed", "marker_write_failed", "marker_write_unconfirmed", "marker_readback_mismatch", "marker_conflict",
 ] as const;
 export type MarkerOrgCode = (typeof MARKER_ORG_CODES)[number];
-const REARM_REASONS = ["invalid_request", "out_of_scope", "missing", "malformed", "mismatch", "stale", "future", "unreadable"] as const;
+const REARM_REASONS = ["invalid_request", "not_covered", "malformed", "mismatch", "stale", "future", "unreadable"] as const;
 type RearmReason = (typeof REARM_REASONS)[number];
 
 /** A marker object larger than this is not a marker (the drain's orgAuthority reads at most the same). */
@@ -556,7 +560,8 @@ export type OrgVerdict = { verdict: "ready" | "present" | "written" } | { verdic
 type SweeperProof = { ok: true; receipt: RearmPassReceipt } | { ok: false; refused: OrgVerdict };
 
 /**
- * The org's freshSweeperPass at `now()`: the validated receipt when proven, else the refusal (any throw is `unreadable`).
+ * The org's freshSweeperPass at `now()`: the validated receipt when proven, else the refusal (any throw is `unreadable`;
+ * no receipt in the org's own scope or `.all` is `rearm_sweeper_org_not_covered`, every other `rearm_sweeper_unproven`).
  * freshSweeperPass judges the receipt's age at the clock it is given, which is read BEFORE its store reads: the caller
  * re-judges the returned receipt with sweeperReceiptAged at a clock read after them.
  */
@@ -565,24 +570,21 @@ async function sweeperProof(o: MarkerRunOptions, org: string, now: () => number)
   try { pass = await (o.sweeperPass ?? freshSweeperPass)(o.store, o.keyRoot, org, now(), o.evidence.rearmMaxAgeMs, o.evidence.rearm); }
   catch { return { ok: false, refused: { verdict: "refused", code: "rearm_sweeper_unproven", rearm: "unreadable" } }; }
   if (pass.ok) return { ok: true, receipt: pass.receipt };
-  return { ok: false, refused: { verdict: "refused", code: "rearm_sweeper_unproven",
-    rearm: (REARM_REASONS as readonly string[]).includes(pass.reason) ? pass.reason as FreshSweeperPassRefusal : "unreadable" } };
+  const rearm: RearmReason = (REARM_REASONS as readonly string[]).includes(pass.reason) ? pass.reason as FreshSweeperPassRefusal : "unreadable";
+  // Neither the org's own scope nor `.all` holds a receipt: the serving sweeper does not cover the org.
+  return { ok: false, refused: { verdict: "refused", code: rearm === "not_covered" ? "rearm_sweeper_org_not_covered" : "rearm_sweeper_unproven", rearm } };
 }
 
 /**
  * A proven receipt re-judged at `atMs` (a clock read after the reads that proved it), with freshSweeperPass's own
- * bounds: finished more than rearmMaxAgeMs before `atMs` is `stale`, more than REARM_RECEIPT_FUTURE_SKEW_MS after it
- * `future`. Fails closed: a receipt without a valid finishedAtMs (a positive safe integer, as validRearmPassReceipt
- * requires) is `malformed`. Undefined when still fresh.
+ * bounds (rearm-sweeper-receipt.ts rearmReceiptAge): started or finished more than rearmMaxAgeMs before `atMs` is
+ * `stale`, either more than REARM_RECEIPT_FUTURE_SKEW_MS after it `future`. Fails closed: a receipt without valid
+ * startedAtMs and finishedAtMs (positive safe integers, as validRearmPassReceipt requires) is `malformed`. Undefined
+ * when still fresh.
  */
 function sweeperReceiptAged(o: MarkerRunOptions, receipt: RearmPassReceipt, atMs: number): OrgVerdict | undefined {
-  const finished = (receipt as { finishedAtMs?: unknown } | null | undefined)?.finishedAtMs;
-  const refused = (rearm: RearmReason): OrgVerdict => ({ verdict: "refused", code: "rearm_sweeper_unproven", rearm });
-  if (typeof finished !== "number" || !Number.isSafeInteger(finished) || finished <= 0 || !Number.isSafeInteger(atMs)) return refused("malformed");
-  const ageMs = atMs - finished;
-  if (ageMs < -REARM_RECEIPT_FUTURE_SKEW_MS) return refused("future");
-  if (ageMs > o.evidence.rearmMaxAgeMs) return refused("stale");
-  return undefined;
+  const verdict = rearmReceiptAge(receipt, atMs, o.evidence.rearmMaxAgeMs);
+  return verdict === null ? undefined : { verdict: "refused", code: "rearm_sweeper_unproven", rearm: verdict };
 }
 
 /** Readback GETs after the marker PUT: a failed GET is retried, a read that returns anything is final. */
@@ -713,7 +715,8 @@ export async function runFenceAuthorityMarker(o: MarkerRunOptions): Promise<Mark
   if (o.execute ? (o.attested.length !== MARKER_ATTESTATIONS.length || !MARKER_ATTESTATIONS.every((a) => attested[a])) : o.attested.length !== 0)
     refuseRun("marker_attestation");
   const e = o.evidence;
-  if (!e || (e.emptyLedger !== undefined && typeof e.emptyLedger !== "boolean") || !Number.isSafeInteger(e.rearmMaxAgeMs) || e.rearmMaxAgeMs < 1 || !e.rearm || typeof e.rearm !== "object" ||
+  if (!e || (e.emptyLedger !== undefined && typeof e.emptyLedger !== "boolean") || !Number.isSafeInteger(e.rearmMaxAgeMs) || e.rearmMaxAgeMs < 1 ||
+      e.rearmMaxAgeMs > BACKLOG_OPS_REARM_MAX_AGE_LIMIT_SECONDS * 1000 || !e.rearm || typeof e.rearm !== "object" ||
       (e.emptyLedger !== true && (!validFingerprint(e.fingerprint) || typeof e.revisionsWritten !== "number" ||
         num(e.revisionsWritten) === undefined || num(e.catchupCreatedMs) === undefined || e.catchupCreatedMs < 1)))
     refuseRun("marker_evidence");

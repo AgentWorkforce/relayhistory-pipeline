@@ -9,7 +9,9 @@ import { ObjectStoreError, objectKey, readAll, type ObjectStore } from "../../sh
 import { fenceAuthorityStopKey, newFence, orgFenceAuthorityKey, recordGeneration, s3LedgerObjects, validOrgFenceAuthority } from "../ledger-s3.ts";
 import { ledgerHomeKey, ledgerRoutedStore } from "../ledger-store.ts";
 import type { BackfillFingerprint, BackfillSql } from "../upload-fence-backfill.ts";
-import { REARM_RECEIPT_FUTURE_SKEW_MS, type freshSweeperPass, type RearmPassExpectation } from "../rearm-sweeper-receipt.ts";
+import { rearmBucketHash, REARM_ALL_ORGS, REARM_RECEIPT_FUTURE_SKEW_MS, rearmPassLatestKey, writeRearmPassReceipt, type freshSweeperPass, type RearmPassExpectation,
+  type RearmPassReceipt } from "../rearm-sweeper-receipt.ts";
+import { rearmScopeHash, rearmScopes } from "../rearm-sweeper.ts";
 import {
   MARKER_ATTESTATIONS,
   MARKER_ATTEST_CLAUSE,
@@ -29,7 +31,7 @@ import {
   type MarkerRunOptions,
 } from "../fence-authority-marker.ts";
 import { parseMarkerArgs, parseMarkerStdin, runMarkerTool } from "../../../scripts/fence-authority-marker.ts";
-import { BACKLOG_OPS_CATCHUP_MARGIN_MS, BACKLOG_OPS_FRESH_BACKFILL_MS, backlogOpsScope, countsOnly } from "../backlog-ops.ts";
+import { BACKLOG_OPS_CATCHUP_MARGIN_MS, BACKLOG_OPS_FRESH_BACKFILL_MS, BACKLOG_OPS_REARM_MAX_AGE_LIMIT_SECONDS, backlogOpsScope, countsOnly } from "../backlog-ops.ts";
 import { fakeCursors, scratchStore } from "./support.ts";
 
 const ROOT = "96bulls";
@@ -39,12 +41,12 @@ const NOW = CREATED + 3600_000;
 const ATTESTED = [...MARKER_ATTESTATIONS];
 const FP: BackfillFingerprint = { revisions_count: 5, revisions_max_updated_ms: CREATED - 9e6, revisions_hash: 77, ownership_count: 2, ownership_hash: 88,
   slots_owned_count: 3, slots_revision_sum: 12, slots_hash: 99 };
-const REARM: RearmPassExpectation = { orgs: null, bucket: "96bulls-locker-000000000000", ledgerBucket: null, writer: { namespace: "sessions", cronJobName: "rearm-sweeper" },
+const REARM: RearmPassExpectation = { bucket: "96bulls-locker-000000000000", ledgerBucket: null, writer: { namespace: "sessions", cronJobName: "rearm-sweeper" },
   revisions: { imageDigests: [`sha256:${"a".repeat(64)}`] } };
-const EVIDENCE: MarkerEvidence = { fingerprint: FP, revisionsWritten: 0, catchupCreatedMs: CREATED, rearm: REARM, rearmMaxAgeMs: 3600_000 };
+const EVIDENCE: MarkerEvidence = { fingerprint: FP, revisionsWritten: 0, catchupCreatedMs: CREATED, rearm: REARM, rearmMaxAgeMs: 900_000 };
 const cleanVerify = async () => ({ listed: 3, legacy_shards: 0, entries: 0, merged: 0, would_merge: 0, shards: 0, invalid: 0, failed: 0, verified: 0, missing: 0 });
-/** A proven pass whose receipt finished 1 ms before the clock it was asked at (the marker re-judges finishedAtMs). */
-const passOk: typeof freshSweeperPass = async (_store, _root, _org, nowMs) => ({ ok: true, ageMs: 1, receipt: { finishedAtMs: nowMs - 1 } as never });
+/** A proven pass whose receipt started and finished 1 ms before the clock it was asked at (the marker re-judges both). */
+const passOk: typeof freshSweeperPass = async (_store, _root, _org, nowMs) => ({ ok: true, ageMs: 1, receipt: { startedAtMs: nowMs - 1, finishedAtMs: nowMs - 1 } as never });
 
 /** A read-only SQL client answering the fingerprint's and the controls' reads, recording every statement. The population
  * rows come through cursors (DECLARE / FETCH / CLOSE), each LIMITed by its $2 as the SQL is. */
@@ -153,16 +155,16 @@ test("the SQL proof: any fingerprint field moved, or a control at or after the c
   expect(await codeOf(exec(fresh(), { sql: fakeSql({ readOnly: "off" }).sql }))).toBe("marker_sql_unreadable");
 });
 
-test("rearmSweeper live is proven per org by freshSweeperPass against the expectation; any refusal is rearm_sweeper_unproven", async () => {
+test("rearmSweeper live is proven per org by freshSweeperPass against the expectation; not covered is its own code, any other refusal rearm_sweeper_unproven", async () => {
   const seen: unknown[][] = [];
-  const spy: typeof freshSweeperPass = async (...a) => { seen.push(a.slice(1)); return { ok: true, ageMs: 1, receipt: { finishedAtMs: NOW - 1 } as never }; };
+  const spy: typeof freshSweeperPass = async (...a) => { seen.push(a.slice(1)); return { ok: true, ageMs: 1, receipt: { startedAtMs: NOW - 1, finishedAtMs: NOW - 1 } as never }; };
   await exec(fresh(), { sweeperPass: spy });
   // Execute proves it twice: at the start and again at write time.
-  expect(seen).toEqual([[ROOT, ORG1, NOW, 3600_000, REARM], [ROOT, ORG1, NOW, 3600_000, REARM]]);
+  expect(seen).toEqual([[ROOT, ORG1, NOW, 900_000, REARM], [ROOT, ORG1, NOW, 900_000, REARM]]);
   seen.length = 0;
   await run(fresh(), { sweeperPass: spy });
-  expect(seen).toEqual([[ROOT, ORG1, NOW, 3600_000, REARM]]);
-  for (const reason of ["missing", "malformed", "mismatch", "stale", "future", "out_of_scope", "invalid_request"] as const) {
+  expect(seen).toEqual([[ROOT, ORG1, NOW, 900_000, REARM]]);
+  for (const reason of ["malformed", "mismatch", "stale", "future", "invalid_request"] as const) {
     const store = fresh();
     const s = await exec(store, { sweeperPass: async () => ({ ok: false, reason }) });
     expect(s).toMatchObject({ orgs_refused: 1, orgs_written: 0, refused_codes: { rearm_sweeper_unproven: 1 }, rearm_refusals: { [reason]: 1 } });
@@ -170,10 +172,14 @@ test("rearmSweeper live is proven per org by freshSweeperPass against the expect
   }
   expect(await exec(fresh(), { sweeperPass: async () => { throw new Error("access_denied"); } }))
     .toMatchObject({ refused_codes: { rearm_sweeper_unproven: 1 }, rearm_refusals: { unreadable: 1 } });
-  // The real freshSweeperPass over a store with no receipt: missing.
+  const notCovered = fresh();
+  expect(await exec(notCovered, { sweeperPass: async () => ({ ok: false, reason: "not_covered" }) })).toMatchObject({ orgs_refused: 1, orgs_written: 0,
+    refused_codes: { rearm_sweeper_org_not_covered: 1, rearm_sweeper_unproven: 0 }, rearm_refusals: { not_covered: 1 } });
+  expect(await get(notCovered, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+  // The real freshSweeperPass over a store with no receipt: the org is not covered.
   const real = await runFenceAuthorityMarker({ store: fresh(), keyRoot: ROOT, orgs: [ORG1], execute: false, attested: [], sql: fakeSql().sql, evidence: EVIDENCE,
     now: () => NOW, verify: cleanVerify });
-  expect(real).toMatchObject({ orgs_refused: 1, refused_codes: { rearm_sweeper_unproven: 1 }, rearm_refusals: { missing: 1 } });
+  expect(real).toMatchObject({ orgs_refused: 1, refused_codes: { rearm_sweeper_org_not_covered: 1 }, rearm_refusals: { not_covered: 1 } });
 });
 
 test("a present marker: valid for the org is a no-op; anything else at the key refuses that org and is never overwritten", async () => {
@@ -225,7 +231,7 @@ test("the sweeper receipt is re-proven at write time: one that aged out during v
     let calls = 0;
     const pass: typeof freshSweeperPass = async () => {
       calls++;
-      if (calls === 1) return { ok: true, ageMs: 1, receipt: { finishedAtMs: NOW - 1 } as never };
+      if (calls === 1) return { ok: true, ageMs: 1, receipt: { startedAtMs: NOW - 1, finishedAtMs: NOW - 1 } as never };
       if (late === "throw") throw new Error("access_denied");
       return late;
     };
@@ -237,7 +243,7 @@ test("the sweeper receipt is re-proven at write time: one that aged out during v
   }
   // A dry run proves it once and reports ready.
   let dryCalls = 0;
-  expect(await run(fresh(), { sweeperPass: async () => { dryCalls++; return { ok: true, ageMs: 1, receipt: { finishedAtMs: NOW - 1 } as never }; } }))
+  expect(await run(fresh(), { sweeperPass: async () => { dryCalls++; return { ok: true, ageMs: 1, receipt: { startedAtMs: NOW - 1, finishedAtMs: NOW - 1 } as never }; } }))
     .toMatchObject({ orgs_ready: 1 });
   expect(dryCalls).toBe(1);
 });
@@ -701,7 +707,7 @@ test("the fork guard: a ledger bucket the Locker bucket's marker does not name r
   const { sql, log } = fakeSql();
   let passes = 0;
   const err = await codeOf(runMarkerTool(toolArgs("exec"), { env: routedEnv, credentials: { accessKeyId: "AKIA0000000000000000", secretAccessKey: "x" }, create: b.create,
-    sql, evidence: EVIDENCE, now: () => NOW, sweeperPass: async () => { passes++; return { ok: true, ageMs: 1, receipt: { finishedAtMs: NOW - 1 } as never }; } } as never));
+    sql, evidence: EVIDENCE, now: () => NOW, sweeperPass: async () => { passes++; return { ok: true, ageMs: 1, receipt: { startedAtMs: NOW - 1, finishedAtMs: NOW - 1 } as never }; } } as never));
   expect(err).toBe("ledger_home_mismatch");
   expect(log).toEqual([]);
   expect(passes).toBe(0);
@@ -712,7 +718,7 @@ test("execute re-runs the ledger-home guard right before the marker PUT: a home 
   const setup = async () => { const b = twoBuckets(); await put(b.locker, ledgerHomeKey(ROOT), homeDoc(LEDGER)); await put(b.ledger, ledgerHomeKey(ROOT), homeDoc(LEDGER)); return b; };
   // The Locker bucket's marker moves to another ledger after the start-up guard passed (here, during the sweeper check).
   const moveMidRun = (b: ReturnType<typeof twoBuckets>) => (async () => { await put(b.locker, ledgerHomeKey(ROOT), homeDoc("96bulls-other-000000000000"));
-    return { ok: true, ageMs: 1, receipt: { finishedAtMs: NOW - 1 } as never }; }) as never;
+    return { ok: true, ageMs: 1, receipt: { startedAtMs: NOW - 1, finishedAtMs: NOW - 1 } as never }; }) as never;
   const deps = (b: ReturnType<typeof twoBuckets>) => ({ env: routedEnv, credentials: { accessKeyId: "AKIA0000000000000000", secretAccessKey: "x" }, create: b.create,
     sql: fakeSql().sql, evidence: EVIDENCE, now: () => NOW, sweeperPass: moveMidRun(b) });
   // No clock moves: the guard runs before EVERY write, not once a minute.
@@ -792,7 +798,7 @@ test("the final pre-write check: a deadline crossed DURING the late reads (stop 
     const sb = await exec(b.store, { now: b.now, sweeperPass: async () => {
       calls++;
       if (calls === 2) b.clock.t = at;
-      return { ok: true, ageMs: 1, receipt: { finishedAtMs: b.clock.t - 1 } as never };
+      return { ok: true, ageMs: 1, receipt: { startedAtMs: b.clock.t - 1, finishedAtMs: b.clock.t - 1 } as never };
     } });
     expect(calls).toBe(2);
     expect(sb).toMatchObject({ orgs_refused: 1, orgs_written: 0, refused_codes: { marker_deadline_passed: 1 }, rearm_refusals: { stale: 0 } });
@@ -808,7 +814,7 @@ test("the final pre-write check: a receipt that ages past rearmMaxAgeMs during t
   let calls = 0;
   const sa = await exec(a.store, { now: a.now, sweeperPass: async (_s, _r, _o, nowMs) => {
     calls++;
-    const receipt = { finishedAtMs: nowMs - 1 } as never;
+    const receipt = { startedAtMs: nowMs - 1, finishedAtMs: nowMs - 1 } as never;
     if (calls === 2) a.clock.t = nowMs + maxAge;
     return { ok: true, ageMs: 1, receipt };
   } });
@@ -823,7 +829,7 @@ test("the final pre-write check: a receipt that ages past rearmMaxAgeMs during t
   const sb = await exec(b.store, { now: b.now, verify: async () => { verified++; return cleanVerify(); }, sweeperPass: async (_s, _r, _o, nowMs) => {
     firstCalls++;
     b.clock.t = nowMs + maxAge;
-    return { ok: true, ageMs: 1, receipt: { finishedAtMs: nowMs - 1 } as never };
+    return { ok: true, ageMs: 1, receipt: { startedAtMs: nowMs - 1, finishedAtMs: nowMs - 1 } as never };
   } });
   expect(sb).toMatchObject({ orgs_refused: 1, orgs_written: 0, refused_codes: { rearm_sweeper_unproven: 1 }, rearm_refusals: { stale: 1 } });
   expect(firstCalls).toBe(1);
@@ -834,20 +840,23 @@ test("the final pre-write check: a receipt that ages past rearmMaxAgeMs during t
   let cCalls = 0;
   const sc = await exec(c.store, { now: c.now, sweeperPass: async (_s, _r, _o, nowMs) => {
     cCalls++;
-    return { ok: true, ageMs: 0, receipt: { finishedAtMs: cCalls === 2 ? nowMs + REARM_RECEIPT_FUTURE_SKEW_MS + 1 : nowMs - 1 } as never };
+    return { ok: true, ageMs: 0, receipt: { startedAtMs: cCalls === 2 ? nowMs + REARM_RECEIPT_FUTURE_SKEW_MS + 1 : nowMs - 1, finishedAtMs: cCalls === 2 ? nowMs + REARM_RECEIPT_FUTURE_SKEW_MS + 1 : nowMs - 1 } as never };
   } });
   expect(sc).toMatchObject({ orgs_refused: 1, orgs_written: 0, refused_codes: { rearm_sweeper_unproven: 1 }, rearm_refusals: { future: 1 } });
   expect(c.counts.puts).toBe(0);
 });
 
-test("the final pre-write check fails closed: a proven pass whose receipt has no valid finishedAtMs refuses malformed, zero PUT", async () => {
-  for (const receipt of [{}, undefined, null, { finishedAtMs: "1800000000000" }, { finishedAtMs: NOW - 0.5 }, { finishedAtMs: 0 }, { finishedAtMs: Number.NaN }]) {
+test("the final pre-write check fails closed: a proven pass whose receipt has no valid startedAtMs or finishedAtMs refuses malformed, zero PUT", async () => {
+  const S = NOW - 1;
+  for (const receipt of [{}, undefined, null, { startedAtMs: S, finishedAtMs: "1800000000000" }, { startedAtMs: S, finishedAtMs: NOW - 0.5 },
+    { startedAtMs: S, finishedAtMs: 0 }, { startedAtMs: S, finishedAtMs: Number.NaN }, { startedAtMs: S }, { finishedAtMs: S },
+    { startedAtMs: "1800000000000", finishedAtMs: S }, { startedAtMs: 0, finishedAtMs: S }, { startedAtMs: Number.NaN, finishedAtMs: S }]) {
     for (const which of [1, 2]) {
       const a = clocked();
       let calls = 0, verified = 0;
       const s = await exec(a.store, { now: a.now, verify: async () => { verified++; return cleanVerify(); }, sweeperPass: async (_s, _r, _o, nowMs) => {
         calls++;
-        return { ok: true, ageMs: 1, receipt: (calls === which ? receipt : { finishedAtMs: nowMs - 1 }) as never };
+        return { ok: true, ageMs: 1, receipt: (calls === which ? receipt : { startedAtMs: nowMs - 1, finishedAtMs: nowMs - 1 }) as never };
       } });
       expect(s).toMatchObject({ orgs_refused: 1, orgs_written: 0, refused_codes: { rearm_sweeper_unproven: 1 }, rearm_refusals: { malformed: 1 } });
       expect(calls).toBe(which);
@@ -871,7 +880,7 @@ test("the final pre-write check, control: no clock advance writes once at NOW; a
   let calls = 0;
   const sb = await exec(b.store, { now: b.now, sweeperPass: async (_s, _r, _o, nowMs) => {
     calls++;
-    const receipt = { finishedAtMs: nowMs - 1 } as never;
+    const receipt = { startedAtMs: nowMs - 1, finishedAtMs: nowMs - 1 } as never;
     if (calls === 2) b.clock.t += 5;
     return { ok: true, ageMs: 1, receipt };
   } });
@@ -1021,7 +1030,8 @@ test("run refusals before any read: scope, attestations, evidence, key root", as
     expect(await codeOf(exec(store, { attested }))).toBe("marker_attestation");
   expect(await codeOf(run(store, { attested: ATTESTED }))).toBe("marker_attestation");
   for (const evidence of [{ ...EVIDENCE, fingerprint: { ...FP, slots_hash: -1 } }, { ...EVIDENCE, fingerprint: { ...FP, extra: 1 } as never },
-    { ...EVIDENCE, revisionsWritten: -1 }, { ...EVIDENCE, revisionsWritten: "5" as never }, { ...EVIDENCE, catchupCreatedMs: 0 }, { ...EVIDENCE, rearmMaxAgeMs: 0 }, { ...EVIDENCE, rearm: null as never }])
+    { ...EVIDENCE, revisionsWritten: -1 }, { ...EVIDENCE, revisionsWritten: "5" as never }, { ...EVIDENCE, catchupCreatedMs: 0 }, { ...EVIDENCE, rearmMaxAgeMs: 0 }, { ...EVIDENCE, rearm: null as never },
+    { ...EVIDENCE, rearmMaxAgeMs: BACKLOG_OPS_REARM_MAX_AGE_LIMIT_SECONDS * 1000 + 1 }])
     expect(await codeOf(exec(store, { evidence }))).toBe("marker_evidence");
   expect(await codeOf(run(store, { keyRoot: "../x" }))).toBe("marker_key_root");
   expect(await get(store, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
@@ -1041,17 +1051,17 @@ test("the CLI: strict argv; the attest clause on --execute only; the stdin evide
     ["--dry-run", "--bucket", BUCKET, "--region", "us-east-1", "--org", ORG1], ["--dry-run", "--bucket", BUCKET, "--region", "us-east-1", "--org", ORG1, "--catchup-created-ms", "0"],
   ]) expect(() => parseMarkerArgs(argv)).toThrow();
   // The stdin evidence (scripts/backlog-ops.ts MarkerStdin) maps onto the library's.
-  const stdin = { fingerprint: FP, revisionsWritten: 4, rearm: { orgs: null, bucket: BUCKET, ledgerBucket: null, namespace: "sessions", cronJobName: "rearm-sweeper",
-    imageDigests: [`sha256:${"a".repeat(64)}`], maxAgeMs: 3600_000 } };
-  expect(parseMarkerStdin(stdin, CREATED)).toEqual({ fingerprint: FP, revisionsWritten: 4, catchupCreatedMs: CREATED, rearmMaxAgeMs: 3600_000,
-    rearm: { orgs: null, bucket: BUCKET, ledgerBucket: null, writer: { namespace: "sessions", cronJobName: "rearm-sweeper" }, revisions: { imageDigests: [`sha256:${"a".repeat(64)}`] } } });
+  const stdin = { fingerprint: FP, revisionsWritten: 4, rearm: { bucket: BUCKET, ledgerBucket: null, namespace: "sessions", cronJobName: "rearm-sweeper",
+    imageDigests: [`sha256:${"a".repeat(64)}`], maxAgeMs: 900_000 } };
+  expect(parseMarkerStdin(stdin, CREATED)).toEqual({ fingerprint: FP, revisionsWritten: 4, catchupCreatedMs: CREATED, rearmMaxAgeMs: 900_000,
+    rearm: { bucket: BUCKET, ledgerBucket: null, writer: { namespace: "sessions", cronJobName: "rearm-sweeper" }, revisions: { imageDigests: [`sha256:${"a".repeat(64)}`] } } });
   for (const bad of [null, {}, { ...stdin, extra: 1 }, { ...stdin, rearm: undefined }, { ...stdin, revisionsWritten: "4" }, { ...stdin, rearm: { ...stdin.rearm, maxAgeMs: 1.5 } }])
     expect(() => parseMarkerStdin(bad, CREATED)).toThrow();
   const store = fresh();
   const s = await runMarkerTool(toolArgs("exec"), { env: {}, credentials: { accessKeyId: "AKIA0000000000000000", secretAccessKey: "x" }, create: () => store,
     sql: fakeSql().sql, evidence: EVIDENCE, now: () => NOW });
-  // Without an injected check the real freshSweeperPass runs: no receipt in this store, so no marker.
-  expect(s).toMatchObject({ orgs_refused: 1, refused_codes: { rearm_sweeper_unproven: 1 }, rearm_refusals: { missing: 1 } });
+  // Without an injected check the real freshSweeperPass runs: no receipt in this store (the org is not covered), so no marker.
+  expect(s).toMatchObject({ orgs_refused: 1, refused_codes: { rearm_sweeper_org_not_covered: 1 }, rearm_refusals: { not_covered: 1 } });
   expect(await get(store, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
 });
 
@@ -1060,7 +1070,7 @@ test("preWrite (the tool's home guard) runs after the late reads and BEFORE the 
   // The guard's own reads carry the clock past the catch-up deadline: refused, nothing written.
   const a = clocked();
   let guardCalls = 0;
-  const sa = await exec(a.store, { now: a.now, sweeperPass: async (_s, _r, _o, nowMs) => ({ ok: true, ageMs: 1, receipt: { finishedAtMs: nowMs - 1 } as never }),
+  const sa = await exec(a.store, { now: a.now, sweeperPass: async (_s, _r, _o, nowMs) => ({ ok: true, ageMs: 1, receipt: { startedAtMs: nowMs - 1, finishedAtMs: nowMs - 1 } as never }),
     preWrite: async () => { guardCalls++; a.clock.t = deadline; } });
   expect(guardCalls).toBe(1);
   expect(sa).toMatchObject({ orgs_refused: 1, orgs_written: 0, refused_codes: { marker_deadline_passed: 1 } });
@@ -1068,7 +1078,7 @@ test("preWrite (the tool's home guard) runs after the late reads and BEFORE the 
   expect(await get(a.base, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
   // ... or past the late receipt's max age: refused stale, nothing written.
   const b = clocked();
-  const sb = await exec(b.store, { now: b.now, sweeperPass: async (_s, _r, _o, nowMs) => ({ ok: true, ageMs: 1, receipt: { finishedAtMs: nowMs - 1 } as never }),
+  const sb = await exec(b.store, { now: b.now, sweeperPass: async (_s, _r, _o, nowMs) => ({ ok: true, ageMs: 1, receipt: { startedAtMs: nowMs - 1, finishedAtMs: nowMs - 1 } as never }),
     preWrite: async () => { b.clock.t += EVIDENCE.rearmMaxAgeMs; } });
   expect(sb).toMatchObject({ orgs_refused: 1, orgs_written: 0, refused_codes: { rearm_sweeper_unproven: 1 }, rearm_refusals: { stale: 1 } });
   expect(b.counts.puts).toBe(0);
@@ -1079,7 +1089,7 @@ test("preWrite (the tool's home guard) runs after the late reads and BEFORE the 
   // Ordering: the guard runs after both sweeper proofs, once, and a dry run never calls it.
   const order: string[] = [];
   const d = clocked();
-  expect(await exec(d.store, { now: d.now, sweeperPass: async (_s, _r, _o, nowMs) => { order.push("sweeper"); return { ok: true, ageMs: 1, receipt: { finishedAtMs: nowMs - 1 } as never }; },
+  expect(await exec(d.store, { now: d.now, sweeperPass: async (_s, _r, _o, nowMs) => { order.push("sweeper"); return { ok: true, ageMs: 1, receipt: { startedAtMs: nowMs - 1, finishedAtMs: nowMs - 1 } as never }; },
     preWrite: async () => { order.push("preWrite"); } })).toMatchObject({ orgs_written: 1 });
   expect(order).toEqual(["sweeper", "sweeper", "preWrite"]);
   let dryGuard = 0;
@@ -1108,7 +1118,7 @@ test("full guarded execute path: time the pre-PUT home-guard reads take is judge
     const summary = await runMarkerTool(toolArgs("exec"), { env: routedEnv, credentials: { accessKeyId: "AKIA0000000000000000", secretAccessKey: "x" },
       create: (c: { bucket: string }) => (c.bucket === LEDGER ? ledger : locker), sql: fakeSql().sql, evidence: EVIDENCE, now: () => clock.t,
       // Arm after the late (second) sweeper proof: only the pre-PUT home guard's reads move the clock.
-      sweeperPass: async (_s, _r, _o, nowMs) => { if (++sweeperCalls === 2) armed = true; return { ok: true, ageMs: 1, receipt: { finishedAtMs: nowMs - 1 } as never }; } });
+      sweeperPass: async (_s, _r, _o, nowMs) => { if (++sweeperCalls === 2) armed = true; return { ok: true, ageMs: 1, receipt: { startedAtMs: nowMs - 1, finishedAtMs: nowMs - 1 } as never }; } });
     return { summary, markerPuts, homeReadsArmed, clock, b };
   };
   // The guard's reads carry the clock to the catch-up deadline: refused at the PUT, no physical PUT.
@@ -1180,4 +1190,99 @@ test("a cohort preserves indexed results after a late guard failure and can retr
   const retried = await exec(store, { orgs });
   expect(retried.org_results).toEqual({ org_0: { verdict: "present" }, org_1: { verdict: "written" } });
   expect(markerRunPassed(retried)).toBe(true);
+});
+
+// ---- the real freshSweeperPass against real pass receipts in the marker's store ----
+
+const JOB_UID = "0f0e0d0c-0b0a-4908-8706-050403020100";
+const sweeperReceipt = (org: string, startedAtMs: number, finishedAtMs = startedAtMs + 1000, over: Partial<RearmPassReceipt> = {}): RearmPassReceipt => ({
+  v: 1, kind: "rearm-sweeper-pass", org, enabled: true, dryRun: false, complete: true, fromStart: true, failures: 0, startedAtMs, finishedAtMs,
+  scopeHash: rearmScopeHash(rearmScopes(ROOT, org === REARM_ALL_ORGS ? null : [org])), scopes: 1, keyRoot: ROOT, bucketHash: rearmBucketHash(REARM.bucket),
+  revision: { imageDigest: `sha256:${"a".repeat(64)}` }, workload: { namespace: "sessions", cronJobName: "rearm-sweeper", jobName: "rearm-sweeper-1", jobUid: JOB_UID },
+  counts: { listed: 0, erased: 0, superseded: 0, alreadyDone: 0, pending: 0, resetRunning: 0, reenabled: 0, fenceAbsent: 0, fenceUnreadable: 0, corrupt: 0,
+    ownerMissing: 0, machineMismatch: 0, machineUnbound: 0, layoutCollision: 0, layoutScanTooLarge: 0, machineDerived: 0, emptyUnbound: 0, deferred: 0, gone: 0,
+    failed: 0, wouldErase: 0, wouldSupersede: 0, versions: 0 },
+  ...over,
+});
+/** An execute with the real sweeper check (no sweeperPass injected). */
+const execReal = (store: ObjectStore, over: Partial<MarkerRunOptions> = {}) => exec(store, { sweeperPass: undefined, ...over });
+
+test("real receipts: an org with its own fresh receipt, or covered only by .all, is written; neither is rearm_sweeper_org_not_covered", async () => {
+  const own = clocked();
+  await writeRearmPassReceipt(own.base, sweeperReceipt(ORG1, NOW - 60_000));
+  expect(await execReal(own.store, { now: own.now })).toMatchObject({ orgs_written: 1, orgs_refused: 0 });
+  const all = clocked();
+  await writeRearmPassReceipt(all.base, sweeperReceipt(REARM_ALL_ORGS, NOW - 60_000));
+  expect(await execReal(all.store, { now: all.now })).toMatchObject({ orgs_written: 1, orgs_refused: 0 });
+  // Another org's receipt does not cover ORG1.
+  const other = clocked();
+  await writeRearmPassReceipt(other.base, sweeperReceipt(ORG2, NOW - 60_000));
+  expect(await execReal(other.store, { now: other.now })).toMatchObject({ orgs_written: 0, orgs_refused: 1,
+    refused_codes: { rearm_sweeper_org_not_covered: 1 }, rearm_refusals: { not_covered: 1 } });
+  expect(other.counts.puts).toBe(0);
+  // ORG1's own stale receipt decides even with a fresh .all beside it.
+  const both = clocked();
+  await writeRearmPassReceipt(both.base, sweeperReceipt(ORG1, NOW - EVIDENCE.rearmMaxAgeMs - 1));
+  await writeRearmPassReceipt(both.base, sweeperReceipt(REARM_ALL_ORGS, NOW - 60_000));
+  expect(await execReal(both.store, { now: both.now })).toMatchObject({ orgs_written: 0, refused_codes: { rearm_sweeper_unproven: 1 }, rearm_refusals: { stale: 1 } });
+  expect(both.counts.puts).toBe(0);
+  // Wrong CronJob, namespace or image: mismatch, never written.
+  for (const over of [{ workload: { namespace: "sessions", cronJobName: "impostor", jobName: "impostor-1", jobUid: JOB_UID } },
+    { workload: { namespace: "other", cronJobName: "rearm-sweeper", jobName: "rearm-sweeper-1", jobUid: JOB_UID } },
+    { revision: { imageDigest: `sha256:${"c".repeat(64)}` } }] as Partial<RearmPassReceipt>[]) {
+    const c = clocked();
+    await writeRearmPassReceipt(c.base, sweeperReceipt(ORG1, NOW - 60_000, NOW - 59_000, over));
+    expect(await execReal(c.store, { now: c.now })).toMatchObject({ orgs_written: 0, rearm_refusals: { mismatch: 1 } });
+    expect(c.counts.puts).toBe(0);
+  }
+});
+
+test("real receipts, the pre-PUT boundary: valid at the pre-check, expired before the PUT, refuses with zero PUT", async () => {
+  const maxAge = EVIDENCE.rearmMaxAgeMs;
+  // The receipt's pass started exactly maxAge before the pre-check (inclusive: still fresh); verification takes 1 ms.
+  const a = clocked();
+  await writeRearmPassReceipt(a.base, sweeperReceipt(ORG1, NOW - maxAge, NOW - maxAge + 1000));
+  let verified = 0;
+  const sa = await execReal(a.store, { now: a.now, verify: async () => { verified++; a.clock.t += 1; return cleanVerify(); } });
+  expect(verified).toBe(1);
+  expect(sa).toMatchObject({ orgs_written: 0, orgs_refused: 1, refused_codes: { rearm_sweeper_unproven: 1 }, rearm_refusals: { stale: 1 } });
+  expect(a.counts.puts).toBe(0);
+  expect(await get(a.base, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+  // Control: the same receipt without the 1 ms is written (the boundary is inclusive).
+  const b = clocked();
+  await writeRearmPassReceipt(b.base, sweeperReceipt(ORG1, NOW - maxAge, NOW - maxAge + 1000));
+  expect(await execReal(b.store, { now: b.now })).toMatchObject({ orgs_written: 1 });
+  // An .all receipt the same way.
+  const c = clocked();
+  await writeRearmPassReceipt(c.base, sweeperReceipt(REARM_ALL_ORGS, NOW - maxAge, NOW - maxAge + 1000));
+  expect(await execReal(c.store, { now: c.now, verify: async () => { c.clock.t += 1; return cleanVerify(); } }))
+    .toMatchObject({ orgs_written: 0, rearm_refusals: { stale: 1 } });
+  expect(c.counts.puts).toBe(0);
+});
+
+test("real receipts are re-read from the store right before the PUT: a scope change after the pre-check refuses, zero PUT", async () => {
+  // Between the pre-check and the PUT the covering receipt goes away (here: its pointer replaced by garbage).
+  const a = clocked();
+  await writeRearmPassReceipt(a.base, sweeperReceipt(ORG1, NOW - 60_000));
+  const sa = await execReal(a.store, { now: a.now, verify: async () => { await put(a.base, rearmPassLatestKey(ROOT, ORG1), "{nope"); return cleanVerify(); } });
+  expect(sa).toMatchObject({ orgs_written: 0, refused_codes: { rearm_sweeper_unproven: 1 }, rearm_refusals: { malformed: 1 } });
+  expect(a.counts.puts).toBe(0);
+  // Covered by .all at the pre-check; a stale per-org receipt appears before the PUT and now decides.
+  const b = clocked();
+  await writeRearmPassReceipt(b.base, sweeperReceipt(REARM_ALL_ORGS, NOW - 60_000));
+  const sb = await execReal(b.store, { now: b.now, verify: async () => {
+    await writeRearmPassReceipt(b.base, sweeperReceipt(ORG1, NOW - EVIDENCE.rearmMaxAgeMs - 10_000)); return cleanVerify(); } });
+  expect(sb).toMatchObject({ orgs_written: 0, refused_codes: { rearm_sweeper_unproven: 1 }, rearm_refusals: { stale: 1 } });
+  expect(b.counts.puts).toBe(0);
+  // A future-dated start beyond the 30 s skew refuses at the pre-check.
+  const c = clocked();
+  await writeRearmPassReceipt(c.base, sweeperReceipt(ORG1, NOW + REARM_RECEIPT_FUTURE_SKEW_MS + 1, NOW + REARM_RECEIPT_FUTURE_SKEW_MS + 2));
+  expect(await execReal(c.store, { now: c.now })).toMatchObject({ orgs_written: 0, rearm_refusals: { future: 1 } });
+  expect(c.counts.puts).toBe(0);
+});
+
+test("the receipt max age is capped in the library too: above BACKLOG_OPS_REARM_MAX_AGE_LIMIT_SECONDS refuses marker_evidence; at it runs", async () => {
+  expect(BACKLOG_OPS_REARM_MAX_AGE_LIMIT_SECONDS).toBe(1800);
+  expect(await codeOf(exec(fresh(), { evidence: { ...EVIDENCE, rearmMaxAgeMs: 1_800_001 } }))).toBe("marker_evidence");
+  expect(await exec(fresh(), { evidence: { ...EVIDENCE, rearmMaxAgeMs: 1_800_000 } })).toMatchObject({ orgs_written: 1 });
 });

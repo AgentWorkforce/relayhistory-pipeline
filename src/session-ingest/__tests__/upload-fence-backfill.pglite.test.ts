@@ -1578,10 +1578,10 @@ test("empty-ledger cohort reads migrated tables in one read-only snapshot and re
       sql: { query: async (text, params) => { statements.push(text); return q(text, params ?? []); } },
       evidence: {
         emptyLedger: true, rearmMaxAgeMs: 60_000,
-        rearm: { orgs: null, bucket: "synthetic-locker", ledgerBucket: null, writer: { namespace: "test", cronJobName: "test" },
+        rearm: { bucket: "synthetic-locker", ledgerBucket: null, writer: { namespace: "test", cronJobName: "test" },
           revisions: { imageDigests: [`sha256:${hex("a")}`] } },
       },
-      sweeperPass: async () => ({ ok: true, ageMs: 1, receipt: { finishedAtMs: now - 1 } as never }),
+      sweeperPass: async () => ({ ok: true, ageMs: 1, receipt: { startedAtMs: now - 1, finishedAtMs: now - 1 } as never }),
     });
   };
   const verifyMixed = async () => {
@@ -1650,10 +1650,10 @@ test("buffered marker checks the revisions for each org even when their record i
     sql: recordingSql([]),
     evidence: {
       catchupCreatedMs: now - 1000, fingerprint, revisionsWritten: 2, rearmMaxAgeMs: 60_000,
-      rearm: { orgs: null, bucket: "synthetic-locker", ledgerBucket: null, writer: { namespace: "test", cronJobName: "test" },
+      rearm: { bucket: "synthetic-locker", ledgerBucket: null, writer: { namespace: "test", cronJobName: "test" },
         revisions: { imageDigests: [`sha256:${hex("a")}`] } },
     },
-    sweeperPass: async () => ({ ok: true, ageMs: 1, receipt: { finishedAtMs: now - 1 } as never }),
+    sweeperPass: async () => ({ ok: true, ageMs: 1, receipt: { startedAtMs: now - 1, finishedAtMs: now - 1 } as never }),
   });
   expect((await marker()).org_results).toEqual({
     org_0: { verdict: "refused", code: "marker_cohort_refused" },

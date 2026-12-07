@@ -264,17 +264,51 @@ marker `<root>/.ledger/fence-authority/<org>.json` is written by these two modes
       refuses `revision_population_too_large`. At that cap, both kinds full and all in one user and origin, the
       measured peak is about 5 GB, inside the GitHub-hosted runner's 16 GB.
   - The re-arm sweeper: `freshSweeperPass` (`rearm-sweeper-receipt.ts`) per org against the serving sweeper's
-    expectation, else `rearm_sweeper_unproven` (the receipt's `rearm_refusals` counts why). An execute proves it twice:
-    before the layout and population checks and again at write time, right before the PUT, so a receipt that aged past
-    `BACKLOG_OPS_REARM_MAX_AGE_SECONDS` while a large org was verified refuses instead of being written as "live". Each
-    proof's receipt age is judged again at a clock read after its own store reads (`freshSweeperPass` reads the clock
-    before them); the write-time one at the same single clock reading that re-checks the deadline, after the last read
-    and with nothing awaited before the PUT. A receipt without a valid `finishedAtMs` refuses. The expectation comes from
-    both protected environments, never from the store: variables `BACKLOG_OPS_REARM_NAMESPACE`,
-    `BACKLOG_OPS_REARM_CRONJOB`, `BACKLOG_OPS_REARM_IMAGE_DIGESTS` (comma-separated `sha256:<64 hex>`) and
-    `BACKLOG_OPS_REARM_MAX_AGE_SECONDS` (60 to 86400), and the secret `BACKLOG_OPS_REARM_ORGS` (the sweeper's effective
-    `INGEST_REARM_ORGS`: `all`, or org UUIDs). Its buckets are the run's (`BACKLOG_OPS_BUCKET`, and
-    `BACKLOG_OPS_LEDGER_BUCKET` when set). Take every value from the deployed CronJob.
+    expectation. It reads only two scopes: the org's own pass receipt (`.ledger/rearm-sweeper/passes/<org>/`), and the
+    every-org one (`passes/.all/`) only when the org's own latest pointer is absent; a present one decides, proving or
+    refusing. A receipt is read only through its scope's pointer and must name that scope, so another org's receipt
+    never counts. Neither scope holding a receipt refuses `rearm_sweeper_org_not_covered` (the sweeper's scope does
+    not include the org); any other failure refuses `rearm_sweeper_unproven` (the receipt's `rearm_refusals` counts
+    why: `not_covered`, `malformed`, `mismatch`, `stale`, `future`, `invalid_request`, `unreadable`). The receipt must
+    be well formed (enabled, not a dry run, a pass from its scope's start, complete, no failure: the sweeper writes no
+    receipt otherwise), name the expected namespace and CronJob with a Job of it, carry an image digest in
+    `BACKLOG_OPS_REARM_IMAGE_DIGESTS`, match the run's buckets and key root, and be fresh: the pass both STARTED and
+    FINISHED within `BACKLOG_OPS_REARM_MAX_AGE_SECONDS` of the check, and neither more than 30 s in the future. The
+    receipt's scope hash and scope count stay recorded evidence; they are not compared with a configured org list.
+    An execute proves it twice: before the layout and population checks and again at write time, re-read from the
+    store right before the PUT, so a receipt that aged past the max age while a large org was verified refuses instead
+    of being written as "live". Each proof's receipt age is judged again at a clock read after its own store reads
+    (`freshSweeperPass` reads the clock before them); the write-time one at the same single clock reading that
+    re-checks the deadline, after the last read and with nothing awaited before the PUT. A receipt without a valid
+    `startedAtMs` and `finishedAtMs` refuses. The expectation comes from both protected environments, never from the
+    store: variables `BACKLOG_OPS_REARM_NAMESPACE`, `BACKLOG_OPS_REARM_CRONJOB`, `BACKLOG_OPS_REARM_IMAGE_DIGESTS`
+    (comma-separated `sha256:<64 hex>`) and `BACKLOG_OPS_REARM_MAX_AGE_SECONDS` (60 to 1800; production 900; larger
+    values refuse `backlog_ops_rearm_expectation`). No org list and no secret: which orgs a pass covered is where its
+    receipt is stored. Its buckets are the run's (`BACKLOG_OPS_BUCKET`, and `BACKLOG_OPS_LEDGER_BUCKET` when set).
+    Take every value from the deployed CronJob.
+  - What "live" guarantees, precisely: **the receipt's pass ran within the max age** (started and finished inside
+    it, the boundary inclusive: a pass exactly the max age old still counts). It does not say the CronJob's current
+    template still covers the org. A sweeper narrowed away from an org stops writing that org's (or `.all`'s) receipt,
+    so the last covering receipt ages out the max age after the last covering pass; that residual is bounded and short
+    by design (the cap is 1800 s, production 900 s). But `startedAtMs` is the pass's in-process start, not its Job's
+    creation: a Job of the old (wider) template that was pending or retrying can start after the narrowing and write a
+    fresh receipt, which is then accepted (the guarantee is pass age only; there is no cluster check). Receipt expiry
+    also never revokes a marker already written: a marker is permanent once issued. So **whoever narrows the sweeper's
+    org scope** (removes an org from `INGEST_REARM_ORGS`, or narrows it from every org) follows this sequence:
+    1. Hold marker writes (no `marker-dry` or `marker-execute` dispatch for the removed orgs) BEFORE narrowing.
+    2. Stop the creation of further old-template Jobs before draining: suspend the CronJob, or apply the narrowed
+       template first.
+    3. Delete the old template's outstanding Jobs (`kubectl delete jobs -l <the CronJob's job selector>`, which removes
+       their Pods) and verify that ALL old Jobs and Pods, pending and retrying ones included, have terminated.
+    4. Start the wait at that verified cutoff, and wait MORE than the max age plus the 30 s future-skew allowance
+       (`BACKLOG_OPS_REARM_MAX_AGE_SECONDS` + 30 s; the max-age boundary is inclusive, so exactly that long is not
+       enough) before resuming marker writes for a removed org.
+  - Availability: a marker run needs a receipt whose pass started within the max age, so the CronJob's schedule
+    interval plus one clean full pass must fit inside it (a pass that runs out of `INGEST_REARM_MAX_MARKERS` erases or
+    its deadline is incomplete and writes no receipt; the next pass resumes and writes none either, until a pass from
+    the scope's start completes). Keep 900 s while the interval plus a full pass's duration stays well under it
+    (for example a 5-minute schedule and passes of a few minutes); if receipts age out between passes
+    (`rearm_refusals.stale`), raise it toward the 1800 s cap rather than slowing the schedule.
   - The deployment-wide stop (`.stop.json`, valid or not) refuses every org, read at the start and again just before
     each org's write.
 - **What the dispatcher attests.** Two facts the tool cannot read, typed into the confirmation as
@@ -305,9 +339,12 @@ marker `<root>/.ledger/fence-authority/<org>.json` is written by these two modes
     the catch-up was dispatched. "Since when" is that deploy run's finish time. The marker's controls check shows no
     control in SQL since the catch-up (with a 15-minute margin).
   - *Re-arm sweeper live* (proven): the tool runs `freshSweeperPass` against `BACKLOG_OPS_REARM_NAMESPACE`,
-    `BACKLOG_OPS_REARM_CRONJOB`, `BACKLOG_OPS_REARM_IMAGE_DIGESTS`, `BACKLOG_OPS_REARM_MAX_AGE_SECONDS` and the secret
-    `BACKLOG_OPS_REARM_ORGS`. Set them from the deployed CronJob (namespace, name, the image digest it runs, its
-    `INGEST_REARM_ORGS`), on both protected environments. The receipt's `rearm_refusals` shows why it refused.
+    `BACKLOG_OPS_REARM_CRONJOB`, `BACKLOG_OPS_REARM_IMAGE_DIGESTS` and `BACKLOG_OPS_REARM_MAX_AGE_SECONDS`. Set them
+    from the deployed CronJob (namespace, name, the image digest it runs), on both protected environments; no org list
+    is configured (the org must be in the CronJob's `INGEST_REARM_ORGS`, or that must be unset, for a receipt to
+    exist). The receipt's `rearm_refusals` shows why it refused; `rearm_sweeper_org_not_covered` means no receipt for
+    the org at all. If the sweeper's org scope was narrowed recently, confirm the old template's Jobs were deleted and
+    the max age has passed (above).
   - *Backfills and revision layout* (proven): the bound FULL and catch-up receipts (sections, failed 0, t), the
     marker-dry receipt (`sql: unchanged`, `reshard` counts, `orgs_ready`) and its `bound_runs`, which the execute must
     bind exactly (`backlog_ops_marker_dry_bindings` otherwise).

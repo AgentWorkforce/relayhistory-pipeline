@@ -35,8 +35,8 @@ const hex = (v: string) => createHash("sha256").update(v).digest("hex");
 const FP: BackfillFingerprint = { revisions_count: 1, revisions_max_updated_ms: 1, revisions_hash: 1, ownership_count: 1, ownership_hash: 1, slots_owned_count: 0,
   slots_revision_sum: 0, slots_hash: 0 };
 const EVIDENCE: MarkerEvidence = { fingerprint: FP, revisionsWritten: 2, catchupCreatedMs: NOW - 3600_000,
-  rearm: { orgs: null, bucket: "96bulls-locker-000000000000", ledgerBucket: null, writer: { namespace: "sessions", cronJobName: "rearm-sweeper" },
-    revisions: { imageDigests: [`sha256:${"a".repeat(64)}`] } }, rearmMaxAgeMs: 3600_000 };
+  rearm: { bucket: "96bulls-locker-000000000000", ledgerBucket: null, writer: { namespace: "sessions", cronJobName: "rearm-sweeper" },
+    revisions: { imageDigests: [`sha256:${"a".repeat(64)}`] } }, rearmMaxAgeMs: 900_000 };
 
 const cleanups: (() => void)[] = [];
 afterEach(() => cleanups.splice(0).forEach((f) => f()));
@@ -95,7 +95,7 @@ async function marker(store: ObjectStore, inWindow?: () => Promise<void>) {
     } };
   const s = await runFenceAuthorityMarker({ store: hooked, keyRoot: ROOT, orgs: [ORG], execute: true, attested: [...MARKER_ATTESTATIONS], sql: fakeSql(),
     evidence: EVIDENCE, now: () => NOW, verify: async () => ({ listed: 1, legacy_shards: 0, entries: 0, merged: 0, would_merge: 0, shards: 0, invalid: 0, failed: 0, verified: 0, missing: 0 }),
-    sweeperPass: async () => ({ ok: true, ageMs: 1, receipt: { finishedAtMs: NOW - 1 } as never }) });
+    sweeperPass: async () => ({ ok: true, ageMs: 1, receipt: { startedAtMs: NOW - 1, finishedAtMs: NOW - 1 } as never }) });
   return { s, stopReads };
 }
 

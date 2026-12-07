@@ -90,7 +90,7 @@ export function parseMarkerStdin(v: unknown, catchupCreatedMs: number | null): M
       (catchupCreatedMs === null ? Object.keys(o).length !== 1 :
         Object.keys(o).length !== 3 || typeof o.fingerprint !== "object" || typeof o.revisionsWritten !== "number"))
     throw new Error("marker_stdin_invalid");
-  const rearm: RearmPassExpectation = { orgs: r.orgs, bucket: r.bucket, ledgerBucket: r.ledgerBucket, writer: { namespace: r.namespace, cronJobName: r.cronJobName },
+  const rearm: RearmPassExpectation = { bucket: r.bucket, ledgerBucket: r.ledgerBucket, writer: { namespace: r.namespace, cronJobName: r.cronJobName },
     revisions: { imageDigests: r.imageDigests } };
   if (catchupCreatedMs === null) return { emptyLedger: true, rearm, rearmMaxAgeMs: r.maxAgeMs };
   return { fingerprint: o.fingerprint, revisionsWritten: o.revisionsWritten, catchupCreatedMs, rearm, rearmMaxAgeMs: r.maxAgeMs };
