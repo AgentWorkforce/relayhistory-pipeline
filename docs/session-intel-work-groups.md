@@ -2,8 +2,27 @@
 
 Reserved endpoint: `GET /v1/session-intel/work-groups?workspace=<id>[&cursor=<opaque>]`.
 The [typed contract](../src/shared/work-groups/index.ts), [JSON Schema](../src/shared/work-groups/work-groups-v1.schema.json)
-and [synthetic fixtures](../src/shared/work-groups/fixtures/) specify a future reader.
+and [synthetic fixtures](../src/shared/work-groups/fixtures/) specify the reader.
 The existing [workspace view](session-intel-workspace-api.md) retains its own contract and null cursor.
+
+The self-host service, hosted Lambda and read Worker register the route behind
+`READ_API_WORK_GROUPS_ENABLED=true` (exact string). Off returns the standard 501 envelope with reason
+`work_groups_disabled`. On still returns 404 `work_groups_not_configured` until both the storage reader and a
+cursor signing key are present. The key is secret material: `work_groups_cursor_key` in the read API secret or the
+Worker secret binding `READ_API_WORK_GROUPS_CURSOR_KEY`, at least 32 UTF-8 bytes; it is never a stack input or a
+committed value. Invalid or authorization-stale cursors return 409; expired cursors return 410.
+
+The first producer tier is `SERVICE=work-groups-producer`, independently off unless
+`WORK_GROUPS_PRODUCER_ENABLED=true`. Even then, it requires the effective M3-1 `work_groups` control for each
+workspace. Its side tick publishes only complete, singly rooted spawn trees whose relationship reference resolves
+to one readable projected tool-call event. Cycles, shared children, ambiguous evidence and truncated reads publish
+no guessed group. Storage writes go only through `sessions.work_groups_publish_v1`; the producer never blocks ingest
+or the read path. The source relationship projector is owned by relayhistory-cloud and is not vendored by this
+slice; until that source exposes the recorded evidence reference, the fail-closed producer publishes no spawn tree.
+
+The workspace census is a bytewise `(org_id, workspace_id)` keyset page, bounded to 1,000 published workspaces per
+tick. The worker retains the last processed pair for the next tick and starts a new cycle after the final page, so
+`READ_API_DIRECTORY_WORKSPACES=*` reaches directories larger than 1,000 without making one tick unbounded.
 
 ## Isolation and pagination
 
@@ -23,7 +42,8 @@ Invalidate the traversal on visibility changes. Return null at exhaustion, inclu
 
 ## Group and evidence semantics
 
-IDs are scoped to the tenant/workspace. Explicit IDs use a durable declared task/group key.
+IDs are scoped to the tenant/workspace. Explicit IDs use a durable declared task/group key; the spawn-tree tier
+uses the root's earliest evidenced spawn event as its immutable anchor.
 Suggestions use a separate ID namespace and a persisted or deterministic immutable evidence anchor.
 Changes in membership, display name, project label or sort position cannot rename a group.
 Promotion creates a separate explicit identity. Declarations support explicit groups, inference evidence
@@ -82,6 +102,10 @@ Leave uncertain sessions ungrouped. Corrections require authorized evidence. A c
 the ID. Record the dated membership evidence for each source-qualified participant. Duplicate display
 names are permitted. A verified registrationRef is optional. Desktop resolves chat against the selected
 account and current permission, suppressing ambiguous or unauthorized actions independently of the read.
+The initial pipeline fills `displayName` from the directory's recorded agent name and leaves `registrationRef`
+null. A relay registration name/address may replace or fill those fields only after Desktop supplies an authorized
+session-to-registration mapping. Registration addresses can contain machine hostnames and must not be inferred or
+copied from unrelated relay state.
 
 Nest only on attributable spawn edges. Render a peer link laterally and a reports_to link only from
 explicit reporting evidence. Fork preserves session ancestry. Suppress repeated nodes and cycle-closing

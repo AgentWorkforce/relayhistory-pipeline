@@ -77,7 +77,7 @@ describe("replay of the fixture", () => {
 describe("the M3-1 controls in replay", () => {
   test("controls default ON within the eval, are hashed, and the advisor feature off gives no alerts", async () => {
     const on = await replaySnapshot(await fixture(), { detectors: [advisorDetector()] });
-    expect(on.detectors[0]!.params.controls).toEqual({ advisor: true, conflicts: true, dm: true, claims: true, regen: true });
+    expect(on.detectors[0]!.params.controls).toEqual({ advisor: true, conflicts: true, dm: true, claims: true, regen: true, work_groups: true });
     const off = await replaySnapshot(await fixture(), { detectors: [advisorDetector({ controls: { advisor: false } })] });
     expect(off.alerts).toEqual([]);
     expect(off.detectors[0]!.diagnostics).toMatchObject({ workspaces: 0, written: 0, dmSent: 0 });

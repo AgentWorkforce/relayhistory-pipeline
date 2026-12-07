@@ -2743,9 +2743,14 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
       const open = src.indexOf(tag, start) + tag.length;
       return src.slice(open, src.indexOf(tag, open));
     };
-    // 20261206200000 (bookkeeping cleanup pages) is newest (above advisor 20261206194818): 174330's down refuses (55000) while it is applied; the
-    // cleanup down rolls back first, then the Azure chain below.
+    // 20261206210000 (work groups) is newest, above cleanup and advisor. It comes off first,
+    // then cleanup and advisor, before the Azure chain below.
     expect((await failure(rollback("20261205174330_publication_azure_gc.down.sql")))?.code).toBe("55000");
+    expect((await failure(rollback("20261206200000_ingest_bookkeeping_cleanup_pages.down.sql")))?.code).toBe("55000");
+    const workGroups = "upstream:20261206210000_work_groups.sql";
+    expect(await names()).toContain(workGroups);
+    await rollback("20261206210000_work_groups.down.sql");
+    expect(await names()).not.toContain(workGroups);
     await rollback("20261206200000_ingest_bookkeeping_cleanup_pages.down.sql");
     await rollback("20261206194818_coordination_advisor_dirty_workspaces.down.sql");
     // 174330 is now newest: 174329's down refuses (55000) while it is applied; its down restores the exact 174329 GC
