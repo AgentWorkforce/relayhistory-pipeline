@@ -448,7 +448,11 @@ function receiptOf(input: AdmissionRenewalInput, ledger: AdmissionRenewalLedger 
 /** Run one mode. The caller has already proved the owner identity and the dispatch gates. */
 export async function runAdmissionRenewal(client: MigrationClient, input: AdmissionRenewalInput): Promise<AdmissionRenewalResult> {
   const readOnly = input.mode !== "renew";
-  await client.query(readOnly ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN");
+  // The write transaction pins READ COMMITTED: under an inherited REPEATABLE READ default, a new admission committed
+  // while renew waited on its locks would be invisible to the post-lock roster read, so the stale snapshot would
+  // renew only the planned rows and leave the new org at the old expiry (review MAJOR, native PG17). READ COMMITTED
+  // re-reads after each lock, so the roster digest check refuses instead.
+  await client.query(readOnly ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN ISOLATION LEVEL READ COMMITTED");
   try {
     await client.query("SET LOCAL statement_timeout = '30s'");
     await client.query("SET LOCAL lock_timeout = '5s'");

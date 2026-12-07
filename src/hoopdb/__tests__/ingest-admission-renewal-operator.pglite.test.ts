@@ -127,7 +127,7 @@ test("renew moves the policy and every admission row together through ingest_laz
   // Lock order (the ingest admission path's: marker, policy, admission table, admission rows), the owner-only
   // setter (no raw policy UPDATE), then the CAS update, in one transaction.
   const at = (s: string) => { const i = seen.findIndex((t) => t.includes(s)); expect(i).toBeGreaterThanOrEqual(0); return i; };
-  expect(seen[0]).toBe("BEGIN");
+  expect(seen[0]).toBe("BEGIN ISOLATION LEVEL READ COMMITTED");
   expect(seen.at(-1)).toBe("COMMIT");
   expect(at("pg_advisory_xact_lock(961996, 1)")).toBeLessThan(at("FROM sessions.__96bulls_migrations"));
   expect(at("FROM sessions.__96bulls_migrations")).toBeLessThan(at("WHERE name=$1 FOR SHARE"));
@@ -137,7 +137,7 @@ test("renew moves the policy and every admission row together through ingest_laz
   expect(at('COLLATE "C" FOR UPDATE')).toBeLessThan(at("ingest_lazy_policy_set"));
   expect(at("ingest_lazy_policy_set")).toBeLessThan(at(ADMISSION_UPDATE));
   expect(seen.some((t) => /UPDATE sessions\.ingest_lazy_policy\b/u.test(t))).toBe(false);
-  expect(seen.filter((t) => t === "COMMIT" || t === "BEGIN").length).toBe(2);
+  expect(seen.filter((t) => t === "COMMIT" || t.startsWith("BEGIN")).length).toBe(2);
   expect(seen).toContain("SET LOCAL lock_timeout = '5s'");
   expect(seen).toContain("SET LOCAL statement_timeout = '30s'");
   // Replaying the same plan after commit refuses: the old expiry is gone.
@@ -270,6 +270,22 @@ test("a concurrent new-org insert between plan and renew refuses, and renew hold
   // SHARE ROW EXCLUSIVE conflicts with ROW EXCLUSIVE (INSERT/UPDATE/DELETE) and with itself; reads proceed.
   expect(locks).toContainEqual({ mode: "ShareRowExclusiveLock", granted: true });
   expect(advisory).toBe(1);
+}, 120_000);
+
+test("renew pins READ COMMITTED even when the session default is REPEATABLE READ (stale-snapshot regression)", async () => {
+  const f = await fixture();
+  const p = (await f.op("plan")).plan!;
+  await f.client.query("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+  const seen: string[] = [];
+  const { receipt } = await f.op("renew", { plan: p, client: hooked(f, async (t, _p, next) => {
+    if (t.includes("ingest_lazy_guard") || t.startsWith("UPDATE sessions.ingest_buffer_admission"))
+      seen.push((await f.client.query<{ i: string }>("SELECT current_setting('transaction_isolation') AS i")).rows[0]!.i);
+    return next();
+  }) });
+  expect(receipt.committed).toBe(true);
+  expect(seen.length).toBeGreaterThan(0);
+  expect(new Set(seen)).toEqual(new Set(["read committed"]));
+  await f.client.query("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED");
 }, 120_000);
 
 test("mixed expiry refuses; a lapsed roster reads back expired and a pre-expiry plan cannot renew it; sub-millisecond is non-canonical", async () => {
