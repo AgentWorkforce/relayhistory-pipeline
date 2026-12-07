@@ -1,0 +1,14 @@
+# User unit: the autopilot's watchdog, deliberately outside the tick. No gh, no git fetch, no ExecStartPre: it only
+# reads the tick's heartbeat (state.json) and alerts on Agent Relay when no tick ran for 12 hours or no read-back
+# succeeded for 48 hours (a dead timer, a failing ExecStartPre, a run parked for approval, a lost gh login).
+# Uses the same drop-in Environment as admission-renewal-autopilot.service. It cannot see the host itself dying;
+# an off-host check (an SNS-backed alarm) remains a follow-up.
+[Unit]
+Description=Admission renewal autopilot watchdog
+
+[Service]
+Type=oneshot
+UMask=0022
+WorkingDirectory=%h/.local/share/admission-renewal-autopilot/repo
+ExecStart=/usr/bin/env bun scripts/admission-renewal-autopilot.ts --watchdog
+TimeoutStartSec=5min
