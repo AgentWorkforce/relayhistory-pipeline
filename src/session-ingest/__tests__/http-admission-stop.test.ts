@@ -4,12 +4,13 @@
  * every control or read route are unchanged; a malformed list refuses Worker startup. */
 import { afterEach, describe, expect, test } from "bun:test";
 import { objectKey } from "../../shared/vendor.ts";
+import { WORKER_LIMITS } from "../../shared/analytics-export.ts";
 import { bindingIdentity, createIngestApp, encodeIdentity, IDENTITY_HEADER, SIGNATURE_HEADER, signRequest, SYNC_SCOPE } from "../app.ts";
 import { sqlLedger } from "../ledger-sql.ts";
 import { HTTP_ADMISSION_STOPPED_ORGS_VAR, HTTP_ADMISSION_STOPPED_RETRY_AFTER_SECONDS, httpAdmissionStoppedOrgs } from "../http-admission-stop.ts";
 import { orgMarkerDoc } from "../fence-authority-marker.ts";
 import { fenceAuthorityKey, orgFenceAuthorityKey } from "../ledger-s3.ts";
-import { ingestApp, ingestSettings, type IngestWorkerEnv } from "../worker.ts";
+import worker, { ingestApp, ingestSettings, type IngestWorkerEnv } from "../worker.ts";
 import { prepareDelivery } from "../vendor/delivery/prepare.ts";
 import { RECOVERY_CONTENT_TYPE, RECOVERY_PROTOCOL } from "../recovery-protocol.ts";
 import { batch, record, scratchStore, TENANT } from "./support.ts";
@@ -108,6 +109,54 @@ describe("the Worker settings", () => {
     await post("unrelated-org");
     expect(sql.length).toBeGreaterThan(0);
   });
+  test("marker admission never disables retention when its GET would exhaust the budget", async () => {
+    const s = scratchStore();
+    cleanups.push(s.done);
+    const sql: string[] = [];
+    const run = async (text: string) => { sql.push(text); throw new Error("unexpected SQL"); };
+    const retentionEnv = {
+      ...full,
+      INGEST_BABYSITTER_RETENTION_ROUTING: "on",
+      INGEST_EXPECT_GENERATION: "e".repeat(64),
+      INGEST_SUBREQUEST_CAP: "1",
+    };
+    const enabled = { ...retentionEnv, INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER: "true" };
+    const body = new TextEncoder().encode(JSON.stringify({ protocolVersion: 1, batch: await batch([record({
+      record_id: "retention-receipt", kind: "turn_receipt",
+      payload: {
+        id: "receipt", lineage_id: "lineage", delivery_id: "delivery", status: "delivered", head_sha: "a".repeat(40),
+        sequence: 1, queued_at_ms: 1, delivered_at_ms: 2, completed_at_ms: 3, coding_session_harness: "claude",
+        coding_session_id: "session", retention_class: "standard_30d", expires_at_ms: Date.now() + 3_600_000,
+      },
+    })]) }));
+    const request = () => {
+      const identity = encodeIdentity({ ...TENANT, scopes: [SYNC_SCOPE] });
+      const path = "/v1/delivery/batches";
+      return new Request(`https://x${path}`, { method: "POST", body, headers: {
+        "content-type": "application/json", [IDENTITY_HEADER]: identity,
+        [SIGNATURE_HEADER]: signRequest("synthetic", Math.floor(Date.now() / 1000), "POST", path, identity, body),
+      } });
+    };
+
+    // The same routed delivery is refused before a claim at cap=1, with or without a marker GET accounted for.
+    for (const env of [retentionEnv, { ...enabled, INGEST_SUBREQUEST_CAP: "2" }]) {
+      const settings = (await ingestSettings(env))!;
+      const response = await ingestApp(env, settings, run, { store: s.store, keyRoot: settings.keyRoot }).fetch(request());
+      expect(response.status).toBe(422);
+      expect(await response.json()).toMatchObject({ error: { code: "delivery_budget_exceeded" } });
+    }
+    // The actual Worker refuses the configuration before it can read S3 or connect to SQL.
+    for (const env of [enabled, { ...enabled, INGEST_SUBREQUEST_CAP: String(WORKER_LIMITS.maxRequestsPerDrain + 1),
+      ANALYTICS_SINK: "posthog", ANALYTICS_DEPLOYMENT_ID: "synthetic-test",
+      ANALYTICS_POSTHOG_HOST: "https://analytics.example.invalid", ANALYTICS_POSTHOG_KEY: "phc_testkey123",
+    }]) {
+      const response = await worker.fetch(request(), env, { waitUntil: () => { throw new Error("unexpected work"); } });
+      expect(response.status).toBe(503);
+      expect(await response.json()).toMatchObject({ error: { code: "not_configured" } });
+    }
+    expect(sql).toEqual([]);
+  });
+
   test("signed HTTP admission stops only for a valid own marker when the flag is exactly true", async () => {
     const s = scratchStore();
     cleanups.push(s.done);

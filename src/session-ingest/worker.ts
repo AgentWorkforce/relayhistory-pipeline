@@ -131,7 +131,7 @@ import { HTTP_ADMISSION_STOPPED_BY_MARKER_VAR, httpAdmissionStoppedByMarker, htt
 import { CLAIM_LOCK_WAIT_MS_MAX, CLAIM_LOCK_WAIT_MS_MIN, sqlLedger } from "./ledger-sql.ts";
 import type { ReplicaMode, ReplicaSink, NeonReplicaMessage } from "./replica.ts";
 import { fanout, type FanoutMessage } from "./staging.ts";
-import { LOCK_RETRY_BUDGET_MS_MAX, LOCK_RETRY_BUDGET_MS_MIN, lockRetryBudgetRefusal, type StageLatencyFields } from "./deliver.ts";
+import { babysitterRoutingActive, LOCK_RETRY_BUDGET_MS_MAX, LOCK_RETRY_BUDGET_MS_MIN, lockRetryBudgetRefusal, type StageLatencyFields } from "./deliver.ts";
 import type { WriteTarget } from "./writer.ts";
 import { routingFlag } from "./babysitter-retention.ts";
 import { createInflightLease, inflightLeaseMode, type InflightLease, type InflightLeaseMode } from "./inflight-lease.ts";
@@ -663,15 +663,19 @@ export function ingestApp(env: IngestWorkerEnv, settings: IngestSettings, run: R
   if (settings.babysitterRetention && replica) log.warn("babysitter retention routing inactive", { error_code: "replica_on" });
   if (settings.babysitterRetention && settings.subrequestCap === undefined) log.warn("babysitter retention routing inactive", { error_code: "subrequest_cap_unset" });
   if (settings.babysitterRetention && settings.retentionGeneration === undefined) log.warn("babysitter retention routing inactive", { error_code: "generation_unset" });
+  const delivery = deliverDepsFor(settings, run, target, replica);
+  if (settings.httpAdmissionStoppedByMarker && delivery.subrequestCap !== undefined) {
+    // A zero cap disables routing. Check against the active routing configuration before reserving the GET.
+    if (delivery.subrequestCap <= 1 && babysitterRoutingActive(delivery))
+      throw new Error("session ingest: INGEST_SUBREQUEST_CAP must leave room for the HTTP admission marker read while Babysitter routing is on");
+    delivery.subrequestCap = Math.max(0, delivery.subrequestCap - 1);
+  }
   return createIngestApp({
     custodySource,
     privacyAuthority,
     signingKey: settings.signingKey,
     deliver: {
-      ...deliverDepsFor(settings, run, target, replica),
-      ...(settings.httpAdmissionStoppedByMarker && settings.subrequestCap !== undefined
-        ? { subrequestCap: Math.max(0, settings.subrequestCap - 1) }
-        : {}),
+      ...delivery,
       // HTTP path only: the admission queue consumer keeps one call per stage and its own queue retry.
       ...(settings.lockRetryBudgetMs !== undefined ? { lockRetryBudgetMs: settings.lockRetryBudgetMs } : {}),
       fanout: (messages) => env.INGEST_FANOUT!.sendBatch(messages.map((body) => ({ body }))),
@@ -831,7 +835,13 @@ export default {
       await controlConnected;
       return (await control.query(text, params as unknown[])) as unknown as { rows: Record<string, unknown>[] };
     } : undefined;
-    const app = ingestApp(env, settings, run, { store: store(settings), keyRoot: settings.keyRoot }, analyticsSelection.sink !== "noop" ? analytics : undefined, controlRun);
+    let app: ReturnType<typeof ingestApp>;
+    try {
+      app = ingestApp(env, settings, run, { store: store(settings), keyRoot: settings.keyRoot }, analyticsSelection.sink !== "noop" ? analytics : undefined, controlRun);
+    } catch (error) {
+      logSettingsInvalid(error);
+      return NOT_CONFIGURED();
+    }
     try {
       return await app.fetch(request);
     } finally {
