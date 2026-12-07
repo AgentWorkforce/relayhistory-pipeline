@@ -138,10 +138,18 @@ export function canonicalMs(value: unknown): number | null {
   return Number.isFinite(ms) && new Date(ms).toISOString() === value ? ms : null;
 }
 
+/**
+ * Expired recovery: a plan captured at or after the live expiry (the admissions had already lapsed, as on
+ * 2026-12-05) renews the same rows under a distinct typed phrase, RECOVER-ADMISSION. Every other gate is
+ * unchanged. A plan captured before expiry stays a RENEW-ADMISSION, and its renew still refuses once expired.
+ */
+export const admissionRenewalIsRecovery = (plan: AdmissionRenewalPlan): boolean =>
+  Date.parse(plan.oldValidUntil) <= Date.parse(plan.capturedAt);
+
 /** The exact typed confirmation for renew; plan and readback take "". */
 export function admissionRenewalConfirmation(mode: AdmissionRenewalMode, project: string, plan: AdmissionRenewalPlan | null): string {
   if (mode !== "renew" || plan === null) return "";
-  return `RENEW-ADMISSION ${project} ${plan.sha} GENERATION ${plan.generation} TAIL ${plan.ledgerTail}` +
+  return `${admissionRenewalIsRecovery(plan) ? "RECOVER-ADMISSION" : "RENEW-ADMISSION"} ${project} ${plan.sha} GENERATION ${plan.generation} TAIL ${plan.ledgerTail}` +
     ` FROM ${plan.oldValidUntil} TO ${plan.renewTo}` +
     ` ROWS ${plan.admissionCount} ORGS ${plan.orgsSha256} DESCRIPTOR ${plan.descriptorSha256} PLAN ${plan.planRun}`;
 }
@@ -158,7 +166,8 @@ export function admissionRenewalDispatch(
   if (mode !== "readback" && enabled !== true) refuse("admission_renewal_dormant");
   if (mode === "renew" ? !RUN_ID.test(planRun) : planRun !== "") refuse("admission_renewal_plan_run");
   if (mode !== "renew" && confirmation !== "") refuse("admission_renewal_confirmation");
-  if (mode === "renew" && !confirmation.startsWith("RENEW-ADMISSION ")) refuse("admission_renewal_confirmation");
+  if (mode === "renew" && !confirmation.startsWith("RENEW-ADMISSION ") && !confirmation.startsWith("RECOVER-ADMISSION "))
+    refuse("admission_renewal_confirmation");
   return { mode, sha, planRun: mode === "renew" ? planRun : null, confirmation };
 }
 
@@ -339,7 +348,7 @@ export const admissionRenewalOrgsDigest = (orgs: readonly string[]) => sha256(or
  * SHARE ROW EXCLUSIVE, the admission rows FOR UPDATE, in the ingest path's order (see the header).
  */
 async function snapshot(client: MigrationClient, ledger: AdmissionRenewalLedger | null, ledgerDrift: string | null,
-  lock: boolean): Promise<AdmissionRenewalSnapshot> {
+  lock: boolean, allowExpired = false): Promise<AdmissionRenewalSnapshot> {
   const clock = (await client.query<{ now: string; now_us: string }>(NOW_SQL)).rows[0]!;
   const nowUs = BigInt(clock.now_us);
   const marker = (await client.query<{ generation: string; status: string }>(
@@ -374,7 +383,7 @@ async function snapshot(client: MigrationClient, ledger: AdmissionRenewalLedger 
     : !v.identityMatches ? "admission_renewal_identity_drift"
     : !v.canonicalExpiry ? "admission_renewal_timestamp_precision"
     : !v.uniformExpiry ? "admission_renewal_mixed_expiry"
-    : !v.unexpired ? "admission_renewal_expired"
+    : !v.unexpired && !allowExpired ? "admission_renewal_expired"
     : null;
   const sorted = rows.map((r) => r.valid_until_us).sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : BigInt(a) > BigInt(b) ? 1 : 0));
   const byUs = (u: string | undefined) => rows.find((r) => r.valid_until_us === u)?.valid_until ?? null;
@@ -458,7 +467,8 @@ export async function runAdmissionRenewal(client: MigrationClient, input: Admiss
     }
     const ledger = await admissionRenewalLedger(client);
     if (input.mode === "plan") {
-      const s = await snapshot(client, ledger, null, false);
+      // An already-expired roster may be planned (expired recovery); the phrase then reads RECOVER-ADMISSION.
+      const s = await snapshot(client, ledger, null, false, true);
       if (s.drift !== null) refuse(s.drift);
       const capturedMs = canonicalMs(s.now);
       if (capturedMs === null || BigInt(capturedMs) * 1000n !== s.nowUs) refuse("admission_renewal_timestamp_precision");
@@ -478,7 +488,8 @@ export async function runAdmissionRenewal(client: MigrationClient, input: Admiss
     if (plan.ledgerTail !== ledger.ledgerTail || plan.stepCount !== ledger.stepCount ||
         plan.ledgerPrefixDigest !== ledger.ledgerPrefixDigest)
       refuse("admission_renewal_ledger_drift");
-    const before = await snapshot(client, ledger, null, true);
+    // Only a recovery plan (captured at or after expiry) may act on an expired roster.
+    const before = await snapshot(client, ledger, null, true, admissionRenewalIsRecovery(plan));
     if (before.drift !== null) refuse(before.drift);
     if (before.generation !== plan.generation) refuse("admission_renewal_generation_stale");
     const capturedUs = BigInt(Date.parse(plan.capturedAt)) * 1000n, renewToUs = BigInt(Date.parse(plan.renewTo)) * 1000n;

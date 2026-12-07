@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 import { renewalFixture, RENEWAL_FIXTURE as F, type RenewalFixture } from "../../../scripts/ingest-admission-renewal-ci.ts";
 import {
   admissionRenewalConfirmation,
+  admissionRenewalIsRecovery,
   admissionRenewalDispatch,
   admissionRenewalInputs,
   admissionRenewalLedger,
@@ -271,7 +272,7 @@ test("a concurrent new-org insert between plan and renew refuses, and renew hold
   expect(advisory).toBe(1);
 }, 120_000);
 
-test("mixed or expired expiry refuses; a sub-millisecond expiry is refused as non-canonical", async () => {
+test("mixed expiry refuses; a lapsed roster reads back expired and a pre-expiry plan cannot renew it; sub-millisecond is non-canonical", async () => {
   const f = await fixture();
   const p = (await f.op("plan")).plan!;
   await f.db.query("UPDATE sessions.ingest_buffer_admission SET valid_until=valid_until+interval '1 millisecond' WHERE org_id=$1", [F.orgs[2]]);
@@ -285,8 +286,39 @@ test("mixed or expired expiry refuses; a sub-millisecond expiry is refused as no
   await refusesUnchanged(f, () => f.op("renew", { plan: p }), "admission_renewal_timestamp_precision");
   const g = await fixture({ validUntil: new Date(Math.floor(Date.now() / 1000) * 1000 - 3600_000).toISOString() });
   expect((await g.op("readback")).receipt.drift).toBe("admission_renewal_expired");
-  expect(await code(() => g.op("plan"))).toBe("admission_renewal_expired");
+  // A plan captured before expiry (p) is a RENEW-ADMISSION plan: it can never act on a lapsed roster.
+  expect(admissionRenewalIsRecovery(p)).toBe(false);
   await refusesUnchanged(g, () => g.op("renew", { plan: p }), "admission_renewal_expired");
+}, 120_000);
+
+test("expired recovery: a lapsed roster plans as RECOVER-ADMISSION, refuses the RENEW phrase, and renews every row once", async () => {
+  const lapsed = new Date(Math.floor(Date.now() / 1000) * 1000 - 3600_000).toISOString();
+  const g = await fixture({ validUntil: lapsed });
+  const { plan: p, receipt: planned } = await g.op("plan");
+  expect(planned.status).toBe("ADMISSION_RENEWAL_PLANNED");
+  expect(p!.oldValidUntil).toBe(lapsed);
+  expect(admissionRenewalIsRecovery(p!)).toBe(true);
+  const phrase = admissionRenewalConfirmation("renew", F.project, p);
+  expect(phrase.startsWith(`RECOVER-ADMISSION ${F.project} ${F.sha} GENERATION ${F.generation} `)).toBe(true);
+  expect(phrase).toContain(` FROM ${lapsed} TO ${p!.renewTo} ROWS ${F.orgs.length} `);
+  // The ordinary phrase for the same plan, a forged prefix and an empty phrase all refuse without writing.
+  await refusesUnchanged(g, () => g.op("renew", { plan: p!, confirmation: phrase.replace(/^RECOVER-ADMISSION /u, "RENEW-ADMISSION ") }),
+    "admission_renewal_confirmation");
+  await refusesUnchanged(g, () => g.op("renew", { plan: p!, confirmation: phrase.replace(/^RECOVER-ADMISSION /u, "RECOVER-ADMISSIONS ") }),
+    "admission_renewal_confirmation");
+  // Every other gate still applies to a recovery: a roster change after the plan refuses.
+  await g.db.query("DELETE FROM sessions.ingest_buffer_admission WHERE org_id=$1", [F.orgs[1]]);
+  await refusesUnchanged(g, () => g.op("renew", { plan: p! }), "admission_renewal_plan_roster_mismatch");
+  await g.db.query(`INSERT INTO sessions.ingest_buffer_admission SELECT $1,privacy_baseline_sha256,retention_contract_sha256,
+    schema_generation,valid_until,control_epoch FROM sessions.ingest_buffer_admission WHERE org_id=$2`, [F.orgs[1], F.orgs[0]]);
+  const { receipt } = await g.op("renew", { plan: p! });
+  expect(receipt.committed).toBe(true);
+  const after = await g.op("readback");
+  expect(after.receipt.drift).toBeNull();
+  const s = await g.state();
+  expect(s.rows.length).toBe(F.orgs.length);
+  // Replay of the consumed recovery plan refuses: the lapsed expiry is gone.
+  await refusesUnchanged(g, () => g.op("renew", { plan: p! }), "admission_renewal_plan_expiry_mismatch");
 }, 120_000);
 
 test("epoch, privacy, retention, source or updated_at drift refuses", async () => {

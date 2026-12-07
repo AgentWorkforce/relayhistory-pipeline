@@ -70,6 +70,13 @@ test("dormant gate: plan and renew refuse while disabled; readback passes every 
   expect(await gate(renewEnv, githubFixture())).toBeNull();
 });
 
+test("gate accepts the expired-recovery RECOVER-ADMISSION prefix and refuses any other prefix", async () => {
+  const withPrefix = (prefix: string) => env("renew", { RENEWAL_PLAN_RUN: planRun, RENEWAL_CONFIRMATION: phrase.replace(/^RENEW-ADMISSION /u, prefix) });
+  expect(await gate(withPrefix("RECOVER-ADMISSION "), githubFixture())).toBeNull();
+  expect(await gate(withPrefix("RESTORE-ADMISSION "), githubFixture())).toBe("admission_renewal_confirmation");
+  expect(await gate(withPrefix("recover-admission "), githubFixture())).toBe("admission_renewal_confirmation");
+});
+
 test("stale main, CI, plan, attempt, artifact, dispatcher, environment and approval refuse the gate", async () => {
   const failures: Array<[Record<string, string>, (f: Fixture) => void, string]> = [
     [renewEnv, (f) => { f.ref.object.sha = "b".repeat(40); }, "admission_renewal_gate_main_moved"],
