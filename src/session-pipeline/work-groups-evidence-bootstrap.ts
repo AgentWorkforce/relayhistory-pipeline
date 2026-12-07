@@ -69,6 +69,10 @@ interface ResumeState {
 const safeKey = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0 && value.length <= 512 &&
   !/[\u0000-\u001f\u007f]/u.test(value);
+const validScopeKey = (key: unknown): key is ScopeKey =>
+  Array.isArray(key) && key.length === 4 && key.every(safeKey);
+const validRunId = (run: unknown): run is string =>
+  typeof run === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(run);
 const keyOf = (row: Candidate): ScopeKey => [
   row.org_id,
   row.workspace_id,
@@ -88,15 +92,11 @@ export function decodeEvidenceCursor(value: string): ResumeState {
     return refuse("after_invalid");
   }
   const state = parsed as Partial<ResumeState>;
-  const validKey = (key: unknown): key is ScopeKey =>
-    Array.isArray(key) && key.length === 4 && key.every(safeKey);
-  const validRun = (run: unknown): run is string =>
-    typeof run === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(run);
-  if (state.v !== 1 || !(state.after === null || validKey(state.after)) ||
+  if (state.v !== 1 || !(state.after === null || validScopeKey(state.after)) ||
       !(state.pending === undefined ||
         (!!state.pending && typeof state.pending === "object" &&
-          validRun((state.pending as { run?: unknown }).run) &&
-          validKey((state.pending as { through?: unknown }).through) &&
+          validRunId((state.pending as { run?: unknown }).run) &&
+          validScopeKey((state.pending as { through?: unknown }).through) &&
           Number.isSafeInteger((state.pending as { count?: unknown }).count) &&
           Number((state.pending as { count?: unknown }).count) >= 1 &&
           Number((state.pending as { count?: unknown }).count) <= MAX_PAGE_SIZE)))
@@ -328,6 +328,44 @@ export async function incompleteEvidenceBatch(
   };
 }
 
+/** Discover the oldest committed page after a process exits before it can
+ * print its cursor. The exact rows remain the membership table's authority;
+ * the terminal key is only where a live process can continue after clearing. */
+export async function discoverEvidenceBatch(
+  db: SqlExecutor,
+): Promise<NonNullable<ResumeState["pending"]> | null> {
+  const { rows } = await db.query<{
+    run: string;
+    count: number | string;
+    org_id: string;
+    workspace_id: string;
+    harness: string;
+    session_id: string;
+  }>(
+    `WITH oldest AS (
+       SELECT run_id
+         FROM sessions.work_group_evidence_bootstrap_members
+        GROUP BY run_id
+        ORDER BY min(created_at),run_id
+        LIMIT 1
+     )
+     SELECT m.run_id::text AS run,count(*) OVER () AS count,
+            m.org_id,m.workspace_id,m.harness,m.session_id
+       FROM sessions.work_group_evidence_bootstrap_members AS m
+       JOIN oldest AS o USING(run_id)
+      ORDER BY m.org_id DESC,m.workspace_id DESC,m.harness DESC,m.session_id DESC
+      LIMIT 1`,
+  );
+  const row = rows[0];
+  if (!row) return null;
+  const count = Number(row.count);
+  const through: ScopeKey = [row.org_id, row.workspace_id, row.harness, row.session_id];
+  if (!validRunId(row.run) || !validScopeKey(through) ||
+      !Number.isSafeInteger(count) || count < 1 || count > MAX_PAGE_SIZE)
+    refuse("pending_membership_invalid");
+  return { run: row.run, through, count };
+}
+
 export async function clearEvidenceBatch(db: SqlExecutor, runId: string): Promise<number> {
   return (await db.query(
     "DELETE FROM sessions.work_group_evidence_bootstrap_members WHERE run_id=$1::uuid RETURNING 1",
@@ -406,6 +444,26 @@ export async function runEvidenceBootstrap(
       await sleep(Math.min(pollMs, left));
     }
   };
+
+  // A committed mark can outlive the process before any cursor reaches the
+  // operator. Always reconcile exact durable membership before marking another
+  // page. After a clear, retaining the caller's prior key (or null) is replay
+  // safe: a crash before the next cursor is printed simply rescans current
+  // candidates, while completed rows no longer qualify.
+  if (options.apply && !state.pending) {
+    for (;;) {
+      if (deadlineReached()) return stop(state);
+      const discovered = await discoverEvidenceBatch(db);
+      if (!discovered) break;
+      const incomplete = await wait(discovered);
+      if (incomplete !== null)
+        return stop({ v: 1, after: state.after, pending: discovered }, incomplete);
+      if (deadlineReached())
+        return stop({ v: 1, after: state.after, pending: discovered });
+      if (await clearEvidenceBatch(db, discovered.run) !== discovered.count)
+        refuse("pending_membership_invalid");
+    }
+  }
 
   if (options.apply && state.pending) {
     const incomplete = await wait(state.pending);

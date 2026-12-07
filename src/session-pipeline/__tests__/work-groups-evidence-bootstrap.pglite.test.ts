@@ -6,8 +6,10 @@ import { btree_gin } from "@electric-sql/pglite/contrib/btree_gin";
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts";
 import {
+  clearEvidenceBatch,
   decodeEvidenceCursor,
   evidenceBootstrapArgs,
+  markEvidenceBatch,
   runEvidenceBootstrap,
   WorkGroupsEvidenceBootstrapRefused,
 } from "../work-groups-evidence-bootstrap.ts";
@@ -131,7 +133,9 @@ describe("hosted work-groups evidence bootstrap", () => {
     let tick = 0;
     const first = await runEvidenceBootstrap(db as never, {
       apply: true, pageSize: 1, deadlineMs: 1, pollMs: 0,
-    }, { now: () => tick++ < 2 ? 0 : 2 });
+    // Startup first checks for an orphaned committed page, then checks again
+    // before marking. Expire only after that first mark commits.
+    }, { now: () => tick++ < 3 ? 0 : 2 });
     expect(first).toMatchObject({ marked: 1, complete: false });
     expect(first.next_after!.length).toBeLessThan(8_192);
     const cursor = decodeEvidenceCursor(first.next_after!);
@@ -172,6 +176,70 @@ describe("hosted work-groups evidence bootstrap", () => {
     expect((await db.query(
       "SELECT count(*)::int AS count FROM sessions.work_group_evidence_bootstrap_members",
     )).rows).toEqual([{ count: 0 }]);
+  });
+
+  test("a restart without a returned cursor discovers and clears exact committed membership", async () => {
+    await db.exec(
+      "TRUNCATE sessions.work_group_evidence_bootstrap_members, sessions.session_directory CASCADE",
+    );
+    await seed("crash-marked");
+    await expect(runEvidenceBootstrap(db as never, {
+      apply: true, pageSize: 1, deadlineMs: 1_000, pollMs: 0,
+    }, {
+      sleep: async () => { throw new Error("injected_process_exit"); },
+    })).rejects.toThrow("injected_process_exit");
+    expect((await db.query(
+      "SELECT session_id FROM sessions.work_group_evidence_bootstrap_members",
+    )).rows).toEqual([{ session_id: "crash-marked" }]);
+
+    await db.query(
+      `UPDATE sessions.session_directory SET event_projection_ready=true,
+         task_title_event=$1::jsonb WHERE session_id='crash-marked'`,
+      [locator("crash-marked")],
+    );
+    const restarted = await runEvidenceBootstrap(db as never, {
+      apply: true, pageSize: 1, deadlineMs: 1_000, pollMs: 0,
+    });
+    expect(restarted).toMatchObject({ pages: 0, marked: 0, outstanding: 0, complete: true });
+    expect((await db.query(
+      "SELECT count(*)::int AS count FROM sessions.work_group_evidence_bootstrap_members",
+    )).rows).toEqual([{ count: 0 }]);
+  });
+
+  test("a restart after membership clear safely rescans instead of skipping the next candidate", async () => {
+    await db.exec(
+      "TRUNCATE sessions.work_group_evidence_bootstrap_members, sessions.session_directory CASCADE",
+    );
+    await seed("clear-a");
+    await seed("clear-b");
+    const run = crypto.randomUUID();
+    expect(await markEvidenceBatch(db as never, null, 1, run)).toHaveLength(1);
+    await db.query(
+      `UPDATE sessions.session_directory SET event_projection_ready=true,
+         task_title_event=$1::jsonb WHERE session_id='clear-a'`,
+      [locator("clear-a")],
+    );
+    expect(await clearEvidenceBatch(db as never, run)).toBe(1);
+
+    let repaired = false;
+    const restarted = await runEvidenceBootstrap(db as never, {
+      apply: true, pageSize: 1, deadlineMs: 1_000, pollMs: 0,
+    }, { sleep: async () => {
+      if (repaired) return;
+      repaired = true;
+      await db.query(
+        `UPDATE sessions.session_directory SET event_projection_ready=true,
+           task_title_event=$1::jsonb WHERE session_id='clear-b'`,
+        [locator("clear-b")],
+      );
+    } });
+    expect(restarted).toMatchObject({ pages: 1, marked: 1, outstanding: 0, complete: true });
+    expect((await db.query(
+      "SELECT session_id,task_title_event->>'event_id' AS event_id FROM sessions.session_directory ORDER BY session_id",
+    )).rows).toEqual([
+      { session_id: "clear-a", event_id: "event-clear-a" },
+      { session_id: "clear-b", event_id: "event-clear-b" },
+    ]);
   });
 
   test("an unrelated already-not-ready row cannot wedge the exact marked page", async () => {

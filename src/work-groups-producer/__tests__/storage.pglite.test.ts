@@ -182,6 +182,16 @@ describe("work-groups storage and reader", () => {
         WHERE org_id=$2 AND workspace_id=$3 AND session_id='example-b'`,
       [JSON.stringify({ ts: "2026-12-06T12:00:00.000Z" }), ORG, WS],
     )).rejects.toMatchObject({ code: "23514" });
+    await expect(db.query(
+      `UPDATE sessions.session_directory
+          SET task_title='Invalid event id',event_projection_ready=true,
+              task_title_event=jsonb_build_object(
+                'session_id','example-b','event_id',$1::text,
+                'machine_id','machine','kind','trajectory','source','synthetic',
+                'ts','2026-12-06T12:00:00.000Z','fingerprint','s30123456789abcd')
+        WHERE org_id=$2 AND workspace_id=$3 AND session_id='example-b'`,
+      ["event-with-control\n", ORG, WS],
+    )).rejects.toMatchObject({ code: "23514" });
     await db.exec(`UPDATE sessions.session_directory
          SET event_projection_ready=true,task_title='Ship work groups',
              task_title_event=jsonb_build_object(

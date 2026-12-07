@@ -217,6 +217,10 @@ function fakeSupabase(live: () => string[], busy: () => boolean = () => false, c
       if (text.includes("pg_catalog.pg_attribute") &&
           (text.includes("recorded_catalog_title") || text.includes("registration_ref")))
         return { rows: [{ supported: false }] as R[] };
+      if (text.includes("pg_catalog.pg_attribute") && text.includes("task_title_event"))
+        return { rows: [{ supported: false }] as R[] };
+      if (text.includes("pg_catalog.pg_attribute") && text.includes("work_group_spawn_evidence_version"))
+        return { rows: [{ version: false, projected_at: false }] as R[] };
       if (text.includes("pg_try_advisory_xact_lock")) return { rows: [{ ok: !busy() }] as R[] };
       if (text.includes("event_projection_sources")) return { rows: [{ written: true }] as R[] };
       if (text.includes("FROM sessions.session_index") && text.includes("deleted_at IS NULL"))
@@ -890,6 +894,10 @@ describe("streamed reconcile on the Lambda: one streamed scope per invocation, w
         if (text.includes("pg_catalog.pg_attribute") &&
             (text.includes("recorded_catalog_title") || text.includes("registration_ref")))
           return { rows: [{ supported: false }] as R[] };
+        if (text.includes("pg_catalog.pg_attribute") && text.includes("task_title_event"))
+          return { rows: [{ supported: false }] as R[] };
+        if (text.includes("pg_catalog.pg_attribute") && text.includes("work_group_spawn_evidence_version"))
+          return { rows: [{ version: false, projected_at: false }] as R[] };
         if (text.includes("pg_try_advisory_xact_lock")) return { rows: [{ ok: true }] as R[] };
         if (text.includes("event_projection_sources")) return { rows: [{ written: true }] as R[] };
         const session = String(params[3]);

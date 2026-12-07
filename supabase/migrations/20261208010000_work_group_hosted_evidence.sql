@@ -27,6 +27,7 @@ ALTER TABLE sessions.session_directory
       AND char_length(task_title_event->>'session_id') BETWEEN 1 AND 255
       AND jsonb_typeof(task_title_event->'event_id') IS NOT DISTINCT FROM 'string'
       AND char_length(task_title_event->>'event_id') BETWEEN 1 AND 2048
+      AND task_title_event->>'event_id' !~ '[[:cntrl:]]'
       AND jsonb_typeof(task_title_event->'machine_id') IS NOT DISTINCT FROM 'string'
       AND char_length(task_title_event->>'machine_id') BETWEEN 1 AND 1024
       AND jsonb_typeof(task_title_event->'kind') IS NOT DISTINCT FROM 'string'

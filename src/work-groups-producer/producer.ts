@@ -71,8 +71,13 @@ export const TASK_ROWS_SQL = "SELECT * FROM sessions.work_groups_task_rows_v1($1
 
 export const PUBLISH_SQL = "SELECT sessions.work_groups_publish_v1($1,$2,$3::jsonb) AS snapshot_id";
 
+const nonEmptyCodePointsAtMost = (value: string, max: number): boolean => {
+  let count = 0;
+  for (const _point of value) if (++count > max) return false;
+  return count > 0;
+};
 const text = (value: unknown, max = 2_048): string => {
-  if (typeof value !== "string" || value.length === 0 || value.length > max || /[\u0000-\u001f\u007f]/u.test(value))
+  if (typeof value !== "string" || !nonEmptyCodePointsAtMost(value, max) || /[\u0000-\u001f\u007f]/u.test(value))
     throw new Error("work_groups_candidate_invalid");
   return value;
 };
@@ -89,11 +94,6 @@ const registrationName = (value: unknown): string | null => {
   if (!/^[a-z0-9][a-z0-9-]*[a-z0-9]$/u.test(candidate) || candidate.includes("--"))
     throw new Error("work_groups_candidate_invalid");
   return candidate;
-};
-const nonEmptyCodePointsAtMost = (value: string, max: number): boolean => {
-  let count = 0;
-  for (const _point of value) if (++count > max) return false;
-  return count > 0;
 };
 const taskTitleText = (
   value: unknown,
