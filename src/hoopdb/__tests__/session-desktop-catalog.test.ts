@@ -168,8 +168,15 @@ test("writer atomically publishes real review metadata and marks complete source
         child_model: "codex-auto-review",
         child_agent_name: "guardian",
         child_agent_type: "guardian",
+        relationship: "subagent",
+        evidence_kind: "tool_use",
+        evidence_ref: "tool-call-edge",
       },
     },
+    { table: "convergence_events", row: {
+      kind: "tool_call", event_id: "delivery:machine:edge", ts: "2026-12-06T11:12:13.456Z",
+      record: { payload: { tool_use_id: "tool-call-edge" } },
+    } },
   ]);
   expect(projected.metadataVersion).toBe(1);
   expect(projected.modelsComplete).toBe(true);
@@ -197,6 +204,62 @@ test("writer atomically publishes real review metadata and marks complete source
     "gpt-model",
     "same",
   ]);
+  const evidenceRow = (await db.query<Record<string, unknown>>(
+    "SELECT relationship_kind,evidence_kind,evidence_event_id,evidence_observed_at FROM sessions.session_directory_relationships WHERE relationship_uid='edge'",
+  )).rows[0]!;
+  expect({ ...evidenceRow, evidence_observed_at: (evidenceRow.evidence_observed_at as Date).toISOString() }).toEqual({
+    relationship_kind: "subagent",
+    evidence_kind: "tool_use",
+    evidence_event_id: "delivery:machine:edge",
+    evidence_observed_at: "2026-12-06T11:12:13.456Z",
+  });
+});
+test("relationship evidence resolves only to one readable projected tool-call event", () => {
+  const relationship = {
+    table: "session_relationships",
+    row: {
+      relationship_uid: "spawn-1",
+      child_session_id: "child",
+      child_model: null,
+      child_agent_name: null,
+      child_agent_type: null,
+      relationship: "subagent",
+      evidence_kind: "tool_use",
+      evidence_ref: "tool-use-1",
+    },
+  };
+  const event = {
+    table: "convergence_events",
+    row: {
+      kind: "tool_call",
+      event_id: "delivery:machine:record-1",
+      ts: "2026-12-06T11:12:13.456Z",
+      record: { payload: { tool_use_id: "tool-use-1" } },
+    },
+  };
+  expect(directoryCatalogFromProjection([relationship, event]).relationships).toEqual([{
+    relationshipUid: "spawn-1",
+    childSessionId: "child",
+    childModel: null,
+    childAgentName: null,
+    childAgentType: null,
+    relationshipKind: "subagent",
+    evidenceKind: "tool_use",
+    evidenceEventId: "delivery:machine:record-1",
+    evidenceObservedAt: "2026-12-06T11:12:13.456Z",
+  }]);
+
+  // No matching event, the wrong event kind, or two different events for one ref never fabricates evidence.
+  expect(directoryCatalogFromProjection([relationship]).relationships[0]).not.toHaveProperty("evidenceEventId");
+  expect(directoryCatalogFromProjection([relationship, { ...event, row: { ...event.row, kind: "message" } }]).relationships[0])
+    .not.toHaveProperty("evidenceEventId");
+  const ambiguous = directoryCatalogFromProjection([
+    relationship,
+    event,
+    { ...event, row: { ...event.row, event_id: "delivery:machine:record-2" } },
+  ]).relationships[0];
+  expect(ambiguous).not.toHaveProperty("evidenceEventId");
+  expect(ambiguous).not.toHaveProperty("evidenceObservedAt");
 });
 test("projector never calls truncated model or relationship metadata complete", () => {
   const models = directoryCatalogFromProjection([

@@ -106,11 +106,12 @@ import {
   coordinationOverlapsEnabled, exactTrueFlag, parseCompleteSince, parseFactsBackend, parseSummarySearchBackend, readApiRouteEnabled,
   type SummarySearchBackendKind,
   READ_API_BRIEF_SUMMARY_ENABLED, READ_API_COORDINATION_ADVISORIES_ENABLED, READ_API_COORDINATION_OVERLAPS_BACKEND, READ_API_COORDINATION_OVERLAPS_ENABLED,
-  READ_API_LIST_READINESS_ENABLED, READ_API_LIST_SHORT_SUMMARY_ENABLED, READ_API_RELAYFACTS_ENABLED, READ_API_SESSION_INTEL_ENABLED, READ_API_SESSION_SOURCES_ENABLED, READ_API_SUMMARY_SEARCH_ENABLED,
+  READ_API_LIST_READINESS_ENABLED, READ_API_LIST_SHORT_SUMMARY_ENABLED, READ_API_RELAYFACTS_ENABLED, READ_API_SESSION_INTEL_ENABLED, READ_API_SESSION_SOURCES_ENABLED, READ_API_SUMMARY_SEARCH_ENABLED, READ_API_WORK_GROUPS_ENABLED,
   READ_API_DIGEST_BACKEND, READ_API_OUTPUT_BACKEND, READ_API_ADVISORY_PRIORITY_ENABLED, READ_API_ADVISORY_INSTANCE_ENABLED,
   READ_API_SESSION_PARTIAL_RETRYABLE, sessionPartialRetryableFlag,
 } from "./config.ts";
 import { sqlSessionIntel } from "./session-intel-workspace.ts";
+import { sqlWorkGroups } from "./work-groups.ts";
 import { parseAdvisoryNotifyRows, READ_API_ADVISORY_NOTIFY_ROWS } from "./advisory-priority.ts";
 import { poolTenantRunner, sqlLiveness, sqlOperatorErased, type SqlQuery } from "./liveness.ts";
 import { ERASE_FENCE_FLAG, eraseRuntimeFlag } from "../session-erase/flags.ts";
@@ -142,6 +143,8 @@ export interface ReadApiSecret {
   search?: unknown;
   /** The session-analysis admission principal (bulls96_analysis_admit); optional. */
   analysis_admit_url?: string;
+  /** Encryption/signing key for opaque work-group cursors; provisioned separately, optional while the route is off. */
+  work_groups_cursor_key?: string;
 }
 
 /** Parse and check the secret's shape. Never echoes a value. */
@@ -157,6 +160,9 @@ export function parseReadApiSecret(text: string, requireClickHouse = true): Read
     throw new Error("session read api secret has no supabase_url");
   if (v.analysis_admit_url !== undefined && (typeof v.analysis_admit_url !== "string" || !/^postgres(ql)?:\/\//.test(v.analysis_admit_url)))
     throw new Error("session read api secret analysis_admit_url is not a postgres URL");
+  if (v.work_groups_cursor_key !== undefined &&
+    (typeof v.work_groups_cursor_key !== "string" || Buffer.byteLength(v.work_groups_cursor_key, "utf8") < 32))
+    throw new Error("session read api secret work_groups_cursor_key is invalid");
   const c = v.clickhouse;
   if (requireClickHouse || c !== undefined) for (const k of ["url", "user", "password", "database"] as const)
     if (!c || typeof c[k] !== "string" || !c[k]) throw new Error(`session read api secret clickhouse.${k} is missing`);
@@ -810,6 +816,12 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
     ...(advisoryInstance ? { advisoryInstance: true } : {}),
     // The Session Intelligence workspace view: the 062170 readers and the directory, READ ONLY on the read-role pool.
     ...(exactTrueFlag(env[READ_API_SESSION_INTEL_ENABLED]) ? { sessionIntel: { enabled: true as const, source: sqlSessionIntel(poolTenantRunner(pool as never)) } } : {}),
+    // The key is deliberately optional in the secret shape: an enabled but unprovisioned route fails closed as 404.
+    ...(exactTrueFlag(env[READ_API_WORK_GROUPS_ENABLED]) ? { workGroups: {
+      enabled: true as const,
+      source: sqlWorkGroups(poolTenantRunner(pool as never)),
+      cursorKey: secret.work_groups_cursor_key,
+    } } : {}),
     ...(authConfig.selfIssued ? { selfIssued: { ...authConfig.selfIssued, store: sqlTokenStore(pool as never) } } : {}),
     ...(corsAllowedOrigins?.size ? { corsAllowedOrigins } : {}),
     ...(selfhostReadApi ? { selfhost: { ...(authConfig.mode === "self_issued" ? {} : { login: relaycontrolLogin(authConfig) }), ...(canonical ? { catalog: canonical.catalog } : {}), ...(loginSync ? { syncServed: true as const } : {}) } } : {}),

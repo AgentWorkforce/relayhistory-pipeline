@@ -43,6 +43,8 @@ export const READ_API_ADVISORY_PRIORITY_ENABLED = "READ_API_ADVISORY_PRIORITY_EN
 export const READ_API_ADVISORY_INSTANCE_ENABLED = "READ_API_ADVISORY_INSTANCE_ENABLED";
 /** Exactly "true" (exactTrueFlag): GET /v1/session-intel/workspace; anything else = 501 `unsupported_by_backend`, reason `session_intel_disabled`. */
 export const READ_API_SESSION_INTEL_ENABLED = "READ_API_SESSION_INTEL_ENABLED";
+/** Exactly "true": GET /v1/session-intel/work-groups; anything else = 501 `work_groups_disabled`. */
+export const READ_API_WORK_GROUPS_ENABLED = "READ_API_WORK_GROUPS_ENABLED";
 
 /**
  * READ_API_OUTPUT_BACKEND / READ_API_DIGEST_BACKEND: unset or "" = "clickhouse" (the default,
