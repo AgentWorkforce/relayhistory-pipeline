@@ -5,6 +5,7 @@
  * main filter shapes, and up/down/up. In-process PGlite with every supabase migration.
  */
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
@@ -26,6 +27,10 @@ const UP = read("supabase/migrations/20261101050000_session_directory_list.sql")
 const DOWN = read(
   "supabase/rollbacks/20261101050000_session_directory_list.down.sql",
 );
+const HOSTED_EVIDENCE_FILE = "20261208010000_work_group_hosted_evidence.sql";
+const HOSTED_EVIDENCE_STEP = `upstream:${HOSTED_EVIDENCE_FILE}`;
+const HOSTED_EVIDENCE_UP = read(`supabase/migrations/${HOSTED_EVIDENCE_FILE}`);
+const HOSTED_EVIDENCE_DOWN = read("supabase/rollbacks/20261208010000_work_group_hosted_evidence.down.sql");
 const TOKEN_ISSUER = "https://issuer.test/session-directory";
 
 const open: PGlite[] = [];
@@ -809,9 +814,10 @@ describe("catalog writer and projector", () => {
     const counting = {
       query: (text: string, params?: unknown[]) => {
         if (text.includes("pg_catalog.pg_attribute") &&
-            (text.includes("recorded_catalog_title") || text.includes("registration_ref"))) {
+            (text.includes("recorded_catalog_title") || text.includes("registration_ref") ||
+             text.includes("work_group_spawn_evidence_version"))) {
           metadataReads++;
-          expect(text).toMatch(/^SELECT EXISTS/);
+          expect(text).toMatch(/^SELECT\s+EXISTS/);
           expect(text).not.toMatch(/FOR UPDATE/);
           return db.query(text, params);
         }
@@ -823,7 +829,7 @@ describe("catalog writer and projector", () => {
     const write = { ...EMPTY, agentNames: ["bot"], relationships: [{ relationshipUid: "r", childSessionId: "c" }] };
     expect((await writeDirectoryCatalog(counting as never, dirKey("p"), write, await at(db, "p"))).written).toBe(true);
     expect(statements).toBe(1);
-    expect(metadataReads).toBe(2);
+    expect(metadataReads).toBe(3);
     // Tombstone after the write: its triggers remove the agents and edges.
     await db.exec("UPDATE sessions.session_directory SET deleted_at = now() WHERE session_id = 'p'");
     const left = async () =>
@@ -948,6 +954,16 @@ describe("migration up/down/up", () => {
     const db = await database();
     await seed(db, FIXTURE);
     // Newer migrations depending on catalog columns must roll back first.
+    // database() applies raw migration bodies without the migrator's ledger,
+    // so supply the minimal ledger contract while exercising the exact
+    // checksum-pinned newest down, then remove the fixture-only table.
+    await db.exec("CREATE TABLE sessions.__96bulls_migrations(name text PRIMARY KEY,sha256 text NOT NULL)");
+    await db.query(
+      "INSERT INTO sessions.__96bulls_migrations(name,sha256) VALUES($1,$2)",
+      [HOSTED_EVIDENCE_STEP, createHash("sha256").update(HOSTED_EVIDENCE_UP).digest("hex")],
+    );
+    await db.exec(HOSTED_EVIDENCE_DOWN);
+    await db.exec("DROP TABLE sessions.__96bulls_migrations");
     await db.exec(read("supabase/rollbacks/20261105031000_desktop_catalog_forget_reproject.down.sql"));
     await db.exec(read("supabase/rollbacks/20261105023000_session_analysis_publications.down.sql"));
     await db.exec(read("supabase/rollbacks/20261105022000_session_desktop_catalog.down.sql"));
@@ -966,6 +982,7 @@ describe("migration up/down/up", () => {
     await db.exec(read("supabase/migrations/20261105022000_session_desktop_catalog.sql"));
     await db.exec(read("supabase/migrations/20261105023000_session_analysis_publications.sql"));
     await db.exec(read("supabase/migrations/20261105031000_desktop_catalog_forget_reproject.sql"));
+    await db.exec(HOSTED_EVIDENCE_UP);
     expect(ids(await list(db, {}))).toEqual(["s1", "s2", "s3", "s4"]);
   });
 });
