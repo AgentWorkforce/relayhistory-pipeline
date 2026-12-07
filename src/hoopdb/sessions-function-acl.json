@@ -858,7 +858,15 @@
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
     ],
+    "sessions.ingest_operator_runtime_authorize_azure(text,text,text,text,uuid,text,text)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
     "sessions.ingest_operator_runtime_begin(text,text,text,text,text,text,text,text,text,text)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.ingest_operator_runtime_begin_azure(text,text,text,text,text,text,text,text,text,text,text)": [
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
     ],
@@ -882,7 +890,15 @@
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
     ],
+    "sessions.ingest_operator_runtime_next_azure(uuid,text,text,text,text)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
     "sessions.ingest_operator_runtime_purge(text,text,text,text,uuid)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.ingest_operator_runtime_purge_azure(text,text,text,text,uuid,text,text)": [
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
     ],
@@ -890,11 +906,23 @@
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
     ],
+    "sessions.ingest_operator_runtime_release_azure(text,text,text,text,uuid,text,text)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
     "sessions.ingest_operator_runtime_step(text,text,text,text,uuid,text,text,bigint,text)": [
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
     ],
+    "sessions.ingest_operator_runtime_step_azure(text,text,text,text,uuid,text,text,bigint,text,text,text)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
     "sessions.ingest_operator_runtime_upsert(jsonb,text,text)": [
+      "<owner>:EXECUTE",
+      "search_consumer_runtime:EXECUTE"
+    ],
+    "sessions.ingest_operator_runtime_upsert_azure(jsonb,text,text,text)": [
       "<owner>:EXECUTE",
       "search_consumer_runtime:EXECUTE"
     ],
@@ -1055,6 +1083,10 @@
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
     ],
+    "sessions.ingest_publication_claim_origin(jsonb,text,text)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
     "sessions.ingest_publication_component(text)": [
       "<owner>:EXECUTE"
     ],
@@ -1066,7 +1098,15 @@
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
     ],
+    "sessions.ingest_publication_gc_claim_origin(jsonb,text,text)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
     "sessions.ingest_publication_gc_finish(jsonb)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.ingest_publication_gc_finish_origin(jsonb,text,text)": [
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
     ],
@@ -1080,7 +1120,36 @@
     "sessions.ingest_publication_locked(uuid,uuid,text)": [
       "<owner>:EXECUTE"
     ],
+    "sessions.ingest_publication_namespace_move(jsonb,text,text,text,text)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.ingest_publication_origin_attempt(jsonb,text,text,boolean)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.ingest_publication_origin_check(uuid,text,text)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.ingest_publication_origin_derived(jsonb,text,text,boolean)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.ingest_publication_origin_immutable()": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.ingest_publication_origin_validate(text,text)": [
+      "<owner>:EXECUTE"
+    ],
     "sessions.ingest_publication_prepare(jsonb)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.ingest_publication_prepare_azure(jsonb,text)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.ingest_publication_prepare_images(jsonb,text)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.ingest_publication_prepare_origin(jsonb,text,text)": [
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
     ],
@@ -1091,6 +1160,13 @@
     "sessions.ingest_publication_register_objects(jsonb)": [
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.ingest_publication_register_objects_origin(jsonb,text,text)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.ingest_publication_register_objects_unbound_062590(jsonb)": [
+      "<owner>:EXECUTE"
     ],
     "sessions.ingest_publication_retire_fence()": [
       "<owner>:EXECUTE"
@@ -1469,6 +1545,10 @@
     "sessions.relayfacts_claims_v1(text,text,text,text,timestamp with time zone,integer)": [
       "<owner>:EXECUTE",
       "service_role:EXECUTE"
+    ],
+    "sessions.relayfacts_evidence_erase_session_azure_v1(text,text,text,text,uuid,text,text)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
     ],
     "sessions.relayfacts_evidence_erase_session_v1(text,text,text,text,uuid)": [
       "<owner>:EXECUTE",
@@ -1855,6 +1935,9 @@
       "service_role:EXECUTE",
       "search_consumer_runtime:EXECUTE"
     ],
+    "sessions.session_index_namespace_changed()": [
+      "<owner>:EXECUTE"
+    ],
     "sessions.session_index_scrub_sticky()": [
       "<owner>:EXECUTE",
       "service_role:EXECUTE"
@@ -1888,6 +1971,13 @@
     "sessions.session_publication_register_object(jsonb)": [
       "<owner>:EXECUTE",
       "service_role:EXECUTE"
+    ],
+    "sessions.session_publication_register_object_origin(jsonb,text,text)": [
+      "<owner>:EXECUTE",
+      "service_role:EXECUTE"
+    ],
+    "sessions.session_publication_register_object_unbound_062590(jsonb)": [
+      "<owner>:EXECUTE"
     ],
     "sessions.session_replay_directory_changed()": [
       "<owner>:EXECUTE"
@@ -1976,6 +2066,11 @@
       "service_role:EXECUTE"
     ],
     "sessions.upsert_session_index(jsonb)": [
+      "<owner>:EXECUTE",
+      "service_role:EXECUTE",
+      "search_consumer_runtime:EXECUTE"
+    ],
+    "sessions.upsert_session_index_azure(jsonb,text)": [
       "<owner>:EXECUTE",
       "service_role:EXECUTE",
       "search_consumer_runtime:EXECUTE"

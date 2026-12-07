@@ -33,6 +33,7 @@ const regen = bobCostasRegenFromEnv();
 // SUMMARY_SWEEP_BOUNDED (default off: null keeps the legacy sweep); a malformed value refuses startup.
 const bounded = boundedSweepFromEnv();
 await runWorker({
+  nodeLocker: "custom-stages",
   service: "bob-costas",
   stages: ["summary-short", "summary-long"],
   attests: ["summaries"],

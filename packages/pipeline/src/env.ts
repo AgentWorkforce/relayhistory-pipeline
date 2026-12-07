@@ -126,6 +126,16 @@ export interface Bindings {
   PIPELINE_RAW_S3_SECRET_ACCESS_KEY?: string;
   /** `AES256` | `aws:kms`: server-side encryption for stores that need it requested (MinIO + KMS). */
   PIPELINE_RAW_S3_SSE?: string;
+  /**
+   * PIPELINE_RAW_PROVIDER=azure: Azure Blob Storage. PIPELINE_RAW_S3_BUCKET names the container (the one bucket
+   * binding every provider shares). Shared Key only today. The key is a runtime secret value, never a path this
+   * Worker-safe code opens: on self-host, src/shared/env.ts vendorBindings copies the process's LOCKER_AZURE_ACCOUNT_KEY
+   * env value (the Locker's own key, from a Secret) into this binding. No file is read for it.
+   */
+  PIPELINE_RAW_AZURE_ACCOUNT?: string;
+  PIPELINE_RAW_AZURE_ACCOUNT_KEY?: string;
+  /** Optional blob endpoint: https anywhere, http only to loopback (Azurite). Default https://<account>.blob.core.windows.net. */
+  PIPELINE_RAW_AZURE_ENDPOINT?: string;
   /** Owner of every raw object (single tenant). */
   PIPELINE_ORG_ID?: string;
   /** "true": the org is the last segment of the key's deployment prefix. */

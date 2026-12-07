@@ -43,7 +43,8 @@ export async function admissionRenewalGithubGate(
       env.GITHUB_SHA !== input.sha || env.GITHUB_RUN_ATTEMPT !== "1" ||
       !/^[1-9][0-9]*$/u.test(env.GITHUB_RUN_ID ?? ""))
     refuse("admission_renewal_gate_context");
-  if (input.mode === "renew" && !(input.confirmation.startsWith(`RENEW-ADMISSION ${S.project} ${input.sha} GENERATION `) &&
+  if (input.mode === "renew" && !((input.confirmation.startsWith(`RENEW-ADMISSION ${S.project} ${input.sha} GENERATION `) ||
+      input.confirmation.startsWith(`RECOVER-ADMISSION ${S.project} ${input.sha} GENERATION `)) &&
       input.confirmation.endsWith(` PLAN ${input.planRun}`)))
     refuse("admission_renewal_confirmation");
   const base = `/repos/${S.repository}`;

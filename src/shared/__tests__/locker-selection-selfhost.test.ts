@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { vendorBindings } from "../env.ts";
+import { rawStoreFromEnv } from "../vendor.ts";
 import { buildLockerStore } from "../locker.ts";
 import { assertLockerSelection, lockerProvider } from "../locker-selection.ts";
 
@@ -92,9 +93,14 @@ describe("LOCKER_PROVIDER fs and azure (self-host, only when named)", () => {
     expect(() => buildLockerStore(azureEnv({ LOCKER_ENDPOINT: "ftp://127.0.0.1" }))).toThrow("azure LOCKER_ENDPOINT must be an https URL");
     let message = "";
     try { buildLockerStore(azureEnv({ LOCKER_AZURE_ACCOUNT_KEY: "not base64 secret!" })); } catch (e) { message = (e as Error).message; }
-    expect(message).toContain("requires LOCKER_AZURE_ACCOUNT_KEY");
+    expect(message).toContain("LOCKER_AZURE_ACCOUNT_KEY must be base64");
     expect(message).not.toContain("secret!");
-    expect(() => buildLockerStore(azureEnv({ LOCKER_AZURE_ACCOUNT_KEY: undefined }))).toThrow("requires LOCKER_AZURE_ACCOUNT_KEY");
+    // Credential-agnostic: with no key the default chain uses an Entra identity (managed identity as last resort).
+    expect(buildLockerStore(azureEnv({ LOCKER_AZURE_ACCOUNT_KEY: undefined })).provider).toBe("azure");
+    // Pinned modes: shared-key needs its key; an Entra mode refuses one (no silent Shared Key fallback).
+    expect(() => buildLockerStore(azureEnv({ LOCKER_AZURE_AUTH: "shared-key", LOCKER_AZURE_ACCOUNT_KEY: undefined }))).toThrow("LOCKER_AZURE_AUTH=shared-key requires LOCKER_AZURE_ACCOUNT_KEY");
+    for (const mode of ["workload-identity", "managed-identity"])
+      expect(() => buildLockerStore(azureEnv({ LOCKER_AZURE_AUTH: mode }))).toThrow(`LOCKER_AZURE_AUTH=${mode} takes no LOCKER_AZURE_ACCOUNT_KEY`);
   });
 
   const azureMessage = (over: Record<string, string | undefined>) => {
@@ -110,7 +116,7 @@ describe("LOCKER_PROVIDER fs and azure (self-host, only when named)", () => {
   });
 
   test("azure: the account key must be padded base64 (length a multiple of 4), never echoed", () => {
-    const refused = "96bulls: LOCKER_PROVIDER=azure requires LOCKER_AZURE_ACCOUNT_KEY (base64)";
+    const refused = "96bulls: LOCKER_AZURE_ACCOUNT_KEY must be base64";
     for (const key of ["abc", "abcde", "abcd=", "ab=c", "abc==", "a===", "secretkey!!!", "====", ACCOUNT_KEY.slice(0, -1)]) {
       const message = azureMessage({ LOCKER_AZURE_ACCOUNT_KEY: key });
       expect([key, message]).toEqual([key, refused]);
@@ -135,12 +141,40 @@ describe("LOCKER_PROVIDER fs and azure (self-host, only when named)", () => {
     ]) expect([endpoint, azureMessage({ LOCKER_ENDPOINT: endpoint })]).toEqual([endpoint, "no_throw"]);
   });
 
-  test("the vendored pipeline routes refuse fs and azure instead of reading them as not configured", () => {
+  test("azure key parity: every key the Locker accepts reaches a vendored raw store; empty and malformed are refused by both", () => {
+    const cases: [string, boolean][] = [
+      ["ab==", true], ["abc=", true], [Buffer.alloc(64, 7).toString("base64"), true], [ACCOUNT_KEY, true],
+      ["", false], ["a", false], ["ab=", false], ["abcd=", false], ["not base64!", false], ["ab==cd==", false],
+    ];
+    for (const [key, ok] of cases) {
+      const env = azureEnv({ LOCKER_AZURE_ACCOUNT_KEY: key, PIPELINE_ORG_FROM_PREFIX: "true" });
+      const saved = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
+      for (const [k, v] of Object.entries(env)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      try {
+        if (!ok) { expect(() => vendorBindings(), `key ${JSON.stringify(key)}`).toThrow(); continue; }
+        const raw = rawStoreFromEnv(vendorBindings());
+        expect([key, raw?.provider]).toEqual([key, "azure"]);
+      } finally { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } }
+    }
+  });
+
+  test("the vendored pipeline routes refuse fs, and map azure onto the Locker's own Azure settings", () => {
     withRoot((root) => {
-      for (const env of [fsEnv({ LOCKER_FS_ROOT: root }), azureEnv({})]) {
+      for (const env of [fsEnv({ LOCKER_FS_ROOT: root }), azureEnv({ PIPELINE_ORG_FROM_PREFIX: "true" })]) {
         const saved = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
         Object.assign(process.env, env);
-        try { expect(() => vendorBindings()).toThrow(`LOCKER_PROVIDER=${env.LOCKER_PROVIDER} is not available to the vendored pipeline routes`); }
+        try {
+          if (env.LOCKER_PROVIDER === "fs") {
+            expect(() => vendorBindings()).toThrow("LOCKER_PROVIDER=fs is not available to the vendored pipeline routes");
+          } else {
+            const bound = vendorBindings();
+            expect(bound.PIPELINE_RAW_PROVIDER).toBe("azure");
+            expect(bound.PIPELINE_RAW_S3_BUCKET).toBe(env.LOCKER_BUCKET);
+            expect(bound.PIPELINE_RAW_AZURE_ACCOUNT).toBe(env.LOCKER_AZURE_ACCOUNT);
+            expect(bound.PIPELINE_RAW_AZURE_ACCOUNT_KEY).toBe(env.LOCKER_AZURE_ACCOUNT_KEY);
+            expect(bound.PIPELINE_RAW_S3_ACCESS_KEY_ID).toBeUndefined();
+          }
+        }
         finally { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } }
       }
     });

@@ -82,14 +82,27 @@ describe("self-host pipeline consumer with an fs or azure Locker", () => {
       expect([raw.provider, raw.bucket, raw.store.backend]).toEqual([backend, envOf === fsConsumerEnv ? "x" : "sessions", backend]);
     });
 
-    test(`${name}: every other vendorBindings caller still refuses (indexer, alleyoop, stage workers)`, () => {
+    test(`${name}: every other vendorBindings caller (indexer, alleyoop, stage workers): fs refuses, azure gets the Locker's own Azure raw store`, () => {
       setEnv(envOf());
-      const refusal = `LOCKER_PROVIDER=${name} is not available to the vendored pipeline routes`;
-      expect(() => vendorBindings()).toThrow(refusal);
-      expect(() => vendorBindings({ EXTRA: "1" })).toThrow(refusal);
-      expect(() => workerBindings({ stages: ["object-landed"] })).toThrow(refusal);
-      expect(() => workerBindings({ stages: [] })).toThrow(refusal);
       expect(() => workerBindings({ ownLocker: true, stages: ["object-landed"] })).toThrow("only for a worker that claims no stage");
+      if (name === "fs") {
+        const refusal = "LOCKER_PROVIDER=fs is not available to the vendored pipeline routes";
+        expect(() => vendorBindings()).toThrow(refusal);
+        expect(() => vendorBindings({ EXTRA: "1" })).toThrow(refusal);
+        expect(() => workerBindings({ stages: ["object-landed"] })).toThrow(refusal);
+        expect(() => workerBindings({ stages: [] })).toThrow(refusal);
+        return;
+      }
+      for (const env of [vendorBindings(), vendorBindings({ EXTRA: "1" }), workerBindings({ stages: ["object-landed"] }), workerBindings({ stages: [] })]) {
+        expect(env.PIPELINE_RAW_PROVIDER).toBe("azure");
+        expect(env.PIPELINE_RAW_S3_BUCKET).toBe("sessions");
+        expect(env.PIPELINE_RAW_AZURE_ACCOUNT).toBe("devstoreaccount1");
+        expect(env.PIPELINE_RAW_AZURE_ACCOUNT_KEY).toBe(ACCOUNT_KEY);
+        expect(env.PIPELINE_RAW_S3_ACCESS_KEY_ID).toBeUndefined();
+        expect(env.PIPELINE_RAW_S3_SECRET_ACCESS_KEY).toBeUndefined();
+        const raw = rawStoreFromEnv(env);
+        expect([raw?.provider, raw?.bucket, raw?.store.backend]).toEqual(["azure", "sessions", "azure"]);
+      }
     });
   }
 

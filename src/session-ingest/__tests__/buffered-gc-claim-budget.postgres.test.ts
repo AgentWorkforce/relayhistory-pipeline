@@ -26,6 +26,8 @@ const root=join(import.meta.dir,"../../.."),epoch="3".repeat(64);
 let generation:string;
 const text=(p:string)=>readFileSync(join(root,p),"utf8").split("\n").filter(l=>!l.startsWith("\\")).join("\n");
 const BATCHES=20,RECORDS=500,OPERATION_MS=1800;
+// A rotation case can make BATCHES bounded calls plus setup and assertion queries.
+const ROTATION_TEST_TIMEOUT_MS=BATCHES*OPERATION_MS+10_000;
 const claimDefinition=(sql:string)=>{
  const match=sql.match(/CREATE OR REPLACE FUNCTION sessions\.ingest_buffer_gc_claim\(p jsonb\)[\s\S]*?END \$claim\$;/);
  if(!match)throw Error("fixture_claim_definition_missing");return match[0];
@@ -142,7 +144,7 @@ describe.skipIf(!url)("buffered GC claim budget on a large lazy-current backlog"
   for(let i=1;i<=4;i++){
    expect(await bufferedGcTick(noIo(),5)).toEqual(emptyTick);expect(await rotated()).toBe(5*i);
   }
- });
+ },ROTATION_TEST_TIMEOUT_MS);
  test("039 reaches the actual privacy-fenced tail after nineteen healthy candidates within twenty bounded calls",async()=>{
   await unrotate();const last=(await pool.query("SELECT stage_token,claim_token FROM sessions.ingest_stage_intents WHERE batch_id=$1",["budget-"+(BATCHES-1)])).rows[0];
   const c=await pool.connect();
@@ -162,5 +164,58 @@ describe.skipIf(!url)("buffered GC claim budget on a large lazy-current backlog"
   expect(await rotated()).toBe(BATCHES);
   expect((await pool.query("SELECT buffer_receipt_kind,state FROM sessions.ingest_batches WHERE batch_id=$1",["budget-"+(BATCHES-1)])).rows[0]).toEqual({buffer_receipt_kind:"staged",state:"committed"});
   console.log(JSON.stringify({proof:"039-quiescent-tail-progress",operationMs:OPERATION_MS,calls:BATCHES,healthyRotations:BATCHES-1,leasedTail:true,retainedOrdinals:RECORDS-1}));
- });
+ },ROTATION_TEST_TIMEOUT_MS);
+ test("one million slots for the same owner still require at most 500 native primary-key probes", async () => {
+  await unrotate();
+  // Use the same owner and origin as the real ACKs, but disjoint synthetic
+  // identities. The owner index is now capable of returning a million rows.
+  await pool.query(`
+   INSERT INTO sessions.ingest_lazy_native_slots(
+    key_sha256,key_material,org_id,workspace_id,origin_id,record_id,source_identity_sha256,
+    control_epoch,initialized_witness_sha256,current_owner,current_source,current_revision,
+    current_digest,current_reset_epoch,current_fence_epoch
+   )
+   SELECT lpad(to_hex(i),64,'0'),jsonb_build_array('synthetic-other',i),$1,$2,'origin-1','other-'||i,
+    repeat('c',64),repeat('3',64),repeat('d',64),$3,'claude',1,repeat('a',64),0,0
+   FROM generate_series(1,1000000) i
+  `, [TENANT.orgId,TENANT.workspaceId,TENANT.userId]);
+  await pool.query("ANALYZE sessions.ingest_lazy_native_slots");
+  expect(Number((await pool.query(`
+   SELECT count(*) FROM sessions.ingest_lazy_native_slots
+   WHERE org_id=$1 AND workspace_id=$2 AND current_owner=$3
+  `, [TENANT.orgId,TENANT.workspaceId,TENANT.userId])).rows[0].count)).toBeGreaterThanOrEqual(1_000_000);
+
+  // Explain the actual kept query using one real stage as its bound input.
+  const proc = (await pool.query(`
+   SELECT prosrc,proconfig FROM pg_proc
+   WHERE oid='sessions.ingest_buffer_gc_ordinals(uuid)'::regprocedure
+  `)).rows[0];
+  expect(proc.proconfig).toContain("plan_cache_mode=force_custom_plan");
+  const start = (proc.prosrc as string).indexOf(" SELECT coalesce(jsonb_agg(r.ord ORDER BY r.ord),'[]') INTO v_result");
+  const end = (proc.prosrc as string).indexOf(";\n RETURN v_result;", start);
+  expect(start).toBeGreaterThan(0);
+  expect(end).toBeGreaterThan(start);
+  const keptQuery = (proc.prosrc as string).slice(start, end)
+    .replace(" INTO v_result", "").replace("FROM wanted r", "FROM candidate s CROSS JOIN wanted r");
+  const explain = await pool.query(`
+   EXPLAIN (ANALYZE, FORMAT JSON)
+   WITH candidate AS MATERIALIZED (
+    SELECT * FROM sessions.ingest_stage_intents WHERE batch_id='budget-0'
+   ), wanted AS MATERIALIZED (
+    SELECT r.* FROM candidate s
+    CROSS JOIN LATERAL sessions.ingest_receipt_seat_records(s.claim_token,s.group_ordinals) r
+   )
+   ${keptQuery}
+  `);
+  type Plan = { "Index Name"?: string; "Actual Loops"?: number; "Actual Rows"?: number; Plans?: Plan[] };
+  const nodes = (plan: Plan): Plan[] => [plan, ...(plan.Plans ?? []).flatMap(nodes)];
+  const plans = nodes(explain.rows[0]["QUERY PLAN"][0].Plan);
+  const slotProbes = plans.filter((plan) => plan["Index Name"] === "ingest_lazy_native_slots_pkey");
+  expect(slotProbes).toHaveLength(1);
+  expect(slotProbes[0]?.["Actual Loops"]).toBe(RECORDS);
+  expect(slotProbes[0]?.["Actual Rows"]).toBe(1);
+  expect(plans.some((plan) => plan["Index Name"] === "ingest_lazy_native_current_owner")).toBe(false);
+  expect(await jobLedger().claim(1)).toEqual([]);
+  expect(await rotated()).toBe(1);
+ }, 300000);
 });

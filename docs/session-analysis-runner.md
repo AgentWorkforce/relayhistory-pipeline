@@ -148,7 +148,8 @@ reads none of the settings below.
 | `SESSION_ANALYSIS_AZURE_ACCOUNT` | yes | The storage account: 3-24 lowercase letters or digits (`azure_account_invalid`) |
 | `SESSION_ANALYSIS_AZURE_CONTAINER` | yes | The container, an Azure container name (`azure_container_invalid`). It is the canonical pointers' bucket (`session_index.bucket`), as the Azure Locker writes it |
 | `SESSION_ANALYSIS_AZURE_ENDPOINT` | no | Blob endpoint. Unset: `https://<account>.blob.core.windows.net`. The shared destination policy, as for `SESSION_ANALYSIS_S3_ENDPOINT` (https; loopback http; in-cluster http only with `ALLOW_IN_CLUSTER_HTTP=true`); no credentials, query or fragment; the path is empty or exactly `/<account>` (Azurite's path style). Refusals `azure_endpoint_invalid`, `allow_in_cluster_http_invalid` |
-| `SESSION_ANALYSIS_AZURE_ACCOUNT_KEY_FILE` | yes | Absolute path to a mounted Secret file holding the account key (one trailing newline dropped): strict padded base64 of at least 32 bytes. The only source: a plaintext `SESSION_ANALYSIS_AZURE_ACCOUNT_KEY` refuses (`azure_account_key_plaintext`). Refusals `azure_account_key_missing`, `_unreadable`, `_invalid`. The key is kept behind a closure and never appears in a config object, an error or a log line |
+| `SESSION_ANALYSIS_AZURE_AUTH` | no | Credential mode (`src/shared/azure-credential.ts`): unset or `default` (the key file when configured; otherwise workload identity, else managed identity), `workload-identity`, `managed-identity` or `shared-key` (`azure_auth_invalid` otherwise; `sas-socket` is refused here). An Entra identity needs Storage Blob Data Contributor plus `deleteBlobVersion/action`, or Storage Blob Data Owner: the sweeper and the startup probe delete exact versions ([azure-blob-credentials.md](azure-blob-credentials.md)) |
+| `SESSION_ANALYSIS_AZURE_ACCOUNT_KEY_FILE` | with `shared-key` | Absolute path to a mounted Secret file holding the account key (one trailing newline dropped): strict padded base64 of at least 32 bytes. The only source: a plaintext `SESSION_ANALYSIS_AZURE_ACCOUNT_KEY` refuses (`azure_account_key_plaintext`). Refusals `azure_account_key_missing`, `_unreadable`, `_invalid`. The key is kept behind a closure and never appears in a config object, an error or a log line |
 
 With `LOCKER_PROVIDER=azure`, every `SESSION_ANALYSIS_S3_*` setting must be unset (`azure_s3_settings_conflict`), and
 `SUMMARY_DECISION_RECORDS_ENABLED=true` refuses startup (`azure_decision_records_unsupported`) until the self-host
@@ -237,8 +238,8 @@ meets one fails as `analysis_store_redirect`, non-retryable, rather than burning
 
 On `LOCKER_PROVIDER=azure` the read API builds its analysis store with **the runner's own settings parser**
 (`src/shared/azure-blob-settings.ts`: `SESSION_ANALYSIS_AZURE_ACCOUNT`, `_CONTAINER`, optional `_ENDPOINT`, and
-`_ACCOUNT_KEY_FILE`), so the account, container, endpoint and key rules are the runner's. The read API never reads
-`SESSION_ANALYSIS_S3_*`, so unlike the runner it does not refuse them. It uses Shared Key and never follows a redirect. `READ_API_ANALYSIS_BUCKET` switches analysis on,
+`_ACCOUNT_KEY_FILE` or `SESSION_ANALYSIS_AZURE_AUTH`), so the account, container, endpoint and credential rules are the runner's. The read API never reads
+`SESSION_ANALYSIS_S3_*`, so unlike the runner it does not refuse them. It authenticates through the same credential chain (an Entra bearer or the key; reads need only Storage Blob Data Reader) and never follows a redirect. `READ_API_ANALYSIS_BUCKET` switches analysis on,
 exactly as on S3, and must name that same container. Admission (`POST`) uses the existing admission pool. Default
 off: with `READ_API_ANALYSIS_BUCKET` unset, the routes answer 501 `analysis_not_configured` as before.
 

@@ -35,6 +35,17 @@ const HISTORY_DOWN = "supabase/rollbacks/20261105062340_ingest_org_erasure_histo
 const laterOff = async (db: PGlite) => {
   if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261206200000_ingest_bookkeeping_cleanup_pages.sql"])).rows.length)
     await db.exec(read("supabase/rollbacks/20261206200000_ingest_bookkeeping_cleanup_pages.down.sql"));
+  if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174329_publication_gc_origin.sql'")).rows.length)
+    { if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174330_publication_azure_gc.sql'")).rows.length) await db.exec(read("supabase/rollbacks/20261205174330_publication_azure_gc.down.sql")); await db.exec(read("supabase/rollbacks/20261205174329_publication_gc_origin.down.sql")); }
+  if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174328_publication_azure_namespace.sql'")).rows.length)
+    await db.exec(read("supabase/rollbacks/20261205174328_publication_azure_namespace.down.sql"));
+  if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174327_operator_azure_namespace.sql'")).rows.length)
+    await db.exec(read("supabase/rollbacks/20261205174327_operator_azure_namespace.down.sql"));
+  // 20261205174326 (the Azure publication provider) sits above 062350 when present: its down runs first of all.
+  if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='" + "upstream:20261205174326_ingest_publication_azure_provider.sql" + "'")).rows.length)
+    await db.exec(read("supabase/rollbacks/20261205174326_ingest_publication_azure_provider.down.sql"));
+  if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261205000000_buffered_gc_native_key_lookup.sql"])).rows.length)
+    await db.exec(read("supabase/rollbacks/20261205000000_buffered_gc_native_key_lookup.down.sql"));
   if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261204201052_transcript_search_relevance.sql"])).rows.length)
     await db.exec(read("supabase/rollbacks/20261204201052_transcript_search_relevance.down.sql"));
   if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261105062350_buffered_search_feed_page_keyset.sql'")).rows.length)
@@ -69,6 +80,57 @@ const config = async (db: PGlite, sig: string) =>
   (await db.query<{ c: string[] | null }>("SELECT proconfig c FROM pg_proc WHERE oid=$1::regprocedure", [sig])).rows[0]!.c;
 const applied = async (db: PGlite) => (await db.query<{ applied: boolean }>(MIGRATION_SENTINELS[STEP]!.sql)).rows[0]!.applied;
 const failure = (p: Promise<unknown>) => p.then(() => null, async (e: { code?: string; message?: string }) => ({ code: e.code, message: String(e.message) }));
+
+test("native-key rollback requires the latest exact ledger row and can reapply", async () => {
+  const db = await migrated();
+  // The Azure slots (174326-174330) sort after 000000 and are applied by migrated(): take them off first, newest first,
+  // so 000000 is the latest step this test reasons about. The final runMigrations reapplies them.
+  // 20261206200000 (bookkeeping cleanup pages) is newer still: its down runs before the Azure downs.
+  for (const f of ["20261206200000_ingest_bookkeeping_cleanup_pages", "20261205174330_publication_azure_gc", "20261205174329_publication_gc_origin", "20261205174328_publication_azure_namespace",
+    "20261205174327_operator_azure_namespace", "20261205174326_ingest_publication_azure_provider"])
+    await db.exec(read(`supabase/rollbacks/${f}.down.sql`));
+  const file = "20261205000000_buffered_gc_native_key_lookup.sql";
+  const step = `upstream:${file}`;
+  const down = read("supabase/rollbacks/20261205000000_buffered_gc_native_key_lookup.down.sql");
+  const digest = sha(read(`supabase/migrations/${file}`));
+  const ledger = "sessions.__96bulls_migrations";
+  const appliedDigest = async () => (await db.query<{ sha256: string }>(`SELECT sha256 FROM ${ledger} WHERE name=$1`, [step])).rows[0]?.sha256;
+  const definitions = async () => (await db.query<{ prosrc: string }>(
+    `SELECT oid::regprocedure::text AS signature, prosrc, proowner, proconfig, proacl::text, prosecdef
+       FROM pg_proc WHERE pronamespace='sessions'::regnamespace AND proname=ANY($1) ORDER BY signature`,
+    [["ingest_buffer_gc_ordinals", "buffered_sessions_for", "buffered_session_stages_for"]],
+  )).rows;
+  const afterUp = await definitions();
+  expect(await appliedDigest()).toBe(digest);
+  const refuses = async (message: string) => {
+    const result = await failure(db.exec(down));
+    await db.exec("ROLLBACK");
+    expect(result).toMatchObject({ code: "55000", message: expect.stringContaining(message) });
+    expect(await definitions()).toEqual(afterUp);
+  };
+
+  const later = "upstream:20990101000000_native_key_lookup_rollback_probe.sql";
+  await db.query(`INSERT INTO ${ledger}(name, sha256) VALUES($1,$2)`, [later, digest]);
+  await refuses("a later migration is applied");
+  expect(await appliedDigest()).toBe(digest);
+  await db.query(`DELETE FROM ${ledger} WHERE name=$1`, [later]);
+
+  const wrong = "0".repeat(64);
+  await db.query(`UPDATE ${ledger} SET sha256=$2 WHERE name=$1`, [step, wrong]);
+  await refuses("own applied checksum required");
+  expect(await appliedDigest()).toBe(wrong);
+  await db.query(`DELETE FROM ${ledger} WHERE name=$1`, [step]);
+  await refuses("own applied checksum required");
+  expect(await appliedDigest()).toBeUndefined();
+
+  await db.query(`INSERT INTO ${ledger}(name, sha256) VALUES($1,$2)`, [step, digest]);
+  await db.exec(down);
+  expect(await appliedDigest()).toBeUndefined();
+  expect((await definitions()).map(({ prosrc }) => prosrc)).not.toEqual(afterUp.map(({ prosrc }) => prosrc));
+  await runMigrations(client(db), { profile: LOCAL });
+  expect(await appliedDigest()).toBe(digest);
+  expect(await definitions()).toEqual(afterUp);
+});
 
 describe("20261105062330 buffered search feed custom plans", () => {
   test("after every migration both functions carry force_custom_plan on top of their prior proconfig; nothing else changes", async () => {
