@@ -910,6 +910,8 @@ function searchJobsDeadline(env: LambdaEnv, context?: LambdaInvocationContext): 
 
 export interface SearchJobsSummary {
   claimed: number; acked: number; retried: number; exhausted: number; busy: number; lost: number; failed: number;
+  /** The projection itself threw, even when its durable retry/park settlement succeeded. */
+  jobFailed: number;
   /** Probes admitted (the probe lane); counted in claimed and settled like any job, never an ordinary pass. */
   probes: number;
   /** The invocation stopped because the remaining time reached the margin. */
@@ -926,7 +928,7 @@ export interface SearchJobsSummary {
  * stack change with its own go); this loop only defines what an invocation does.
  */
 export async function drainSearchJobs(deps: { sql: SearchSql; search: SearchIndexDeps; claim: number; deadline?: () => boolean; probeFirst?: boolean }): Promise<SearchJobsSummary> {
-  const summary: SearchJobsSummary = { claimed: 0, acked: 0, retried: 0, exhausted: 0, busy: 0, lost: 0, failed: 0, probes: 0, deadlineExit: false };
+  const summary: SearchJobsSummary = { claimed: 0, acked: 0, retried: 0, exhausted: 0, busy: 0, lost: 0, failed: 0, jobFailed: 0, probes: 0, deadlineExit: false };
   const pass = async (job: ClaimedSearchJob) => {
     summary.claimed += 1;
     const started = Date.now();
@@ -934,6 +936,7 @@ export async function drainSearchJobs(deps: { sql: SearchSql; search: SearchInde
       let result: Awaited<ReturnType<typeof runSearchJob>> | { error: unknown };
       try { result = await runSearchJob(job.claimedMessage, { search: deps.search }); }
       catch (error) { result = { error }; }
+      if ("error" in result) summary.jobFailed += 1;
       const outcome = searchSettlementFor(result, job.attempts);
       const settled = await settleSearchJob(deps.sql, job, outcome);
       // The server decides retry vs exhaustion (settle_search_job_v1): count what it did, not what was asked.
@@ -1014,7 +1017,7 @@ async function dispatchLambdaEvent(event: PipelineLambdaEvent, ready: () => Prom
       // ordinary drain completed without a failed job or deadline exit, then
       // the bounded catch-up RPC committed. An idle drain is healthy; a
       // candidate-level catch-up skip is not an infrastructure failure.
-      const drainHealthy = s.failed === 0 && !s.deadlineExit;
+      const drainHealthy = s.failed === 0 && s.jobFailed === 0 && !s.deadlineExit;
       if (rt.env.searchJobs.evidenceCatchUp && drainHealthy && !deadline?.()) {
         const catchUpLimit = rt.env.searchJobs.evidenceCatchUp.limit;
         try {
@@ -1031,7 +1034,7 @@ async function dispatchLambdaEvent(event: PipelineLambdaEvent, ready: () => Prom
           log.error("work group evidence catch-up failed", { stage: "search-index", ...errorFields(error) });
         }
       }
-      log.info("search jobs run", { stage: "search-index", claimed: s.claimed, acked: s.acked, retried: s.retried, exhausted: s.exhausted, skipped: s.lost, failed: s.failed,
+      log.info("search jobs run", { stage: "search-index", claimed: s.claimed, acked: s.acked, retried: s.retried, exhausted: s.exhausted, skipped: s.lost, failed: s.failed, job_failed: s.jobFailed,
         count: s.probes, catch_up_visited: catchUp?.visited ?? 0, catch_up_enqueued: catchUp?.enqueued ?? 0, catch_up_skipped: catchUp?.skipped ?? 0,
         state: s.deadlineExit ? "deadline" : "complete", ok: s.failed === 0 && catchUpError === undefined, duration_ms: Date.now() - started });
       return { ok: s.failed === 0 && catchUpError === undefined };

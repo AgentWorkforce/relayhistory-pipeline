@@ -148,6 +148,40 @@ describe("hosted work-groups evidence bootstrap", () => {
     ]);
   });
 
+  test("a heartbeat crossing the age limit during the fenced mark rolls the whole page back", async () => {
+    const expected = await activationExpected();
+    await db.exec(
+      "TRUNCATE sessions.work_group_evidence_bootstrap_members, sessions.session_directory CASCADE",
+    );
+    await seed("health-crossing");
+    await db.exec("DELETE FROM sessions.work_group_evidence_catch_up_health");
+    await db.exec(`INSERT INTO sessions.work_group_evidence_catch_up_health
+      (singleton,last_success_at,visited,enqueued,skipped)
+      VALUES(true,clock_timestamp()-interval '299 seconds',0,0,0)`);
+    let delayed = false;
+    const crossing = {
+      query: async <R>(text: string, params?: unknown[]) => {
+        if (!delayed && text.includes("WITH candidates AS MATERIALIZED")) {
+          delayed = true;
+          await Bun.sleep(1_500);
+        }
+        return db.query<R>(text, params);
+      },
+    };
+
+    await expect(markEvidenceBatchIfHealthy(
+      crossing as never, expected, null, 1, crypto.randomUUID(),
+    )).rejects.toMatchObject({ code: "hosted_drain_unavailable" });
+    expect(delayed).toBe(true);
+    expect((await db.query(
+      `SELECT event_projection_epoch::int AS epoch,event_projection_ready AS ready
+         FROM sessions.session_directory WHERE session_id='health-crossing'`,
+    )).rows).toEqual([{ epoch: 0, ready: true }]);
+    expect((await db.query(
+      "SELECT count(*)::int AS count FROM sessions.work_group_evidence_bootstrap_members",
+    )).rows).toEqual([{ count: 0 }]);
+  });
+
   test("stale health permits orphan recovery but refuses the first new mark afterward", async () => {
     const expected = await activationExpected();
     await db.exec(

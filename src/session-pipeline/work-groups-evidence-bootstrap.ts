@@ -373,6 +373,10 @@ export async function markEvidenceBatchIfHealthy(
     transactionOpen = true;
     await assertEvidenceCatchUpHealthy(db, expected);
     const batch = await markEvidenceBatch(db, after, limit, runId);
+    // READ COMMITTED takes a new snapshot per statement. Recheck immediately
+    // before commit so a heartbeat that expires while the fenced mark runs
+    // rolls the directory update and membership insert back together.
+    await assertEvidenceCatchUpHealthy(db, expected);
     await db.query("COMMIT");
     transactionOpen = false;
     return batch;

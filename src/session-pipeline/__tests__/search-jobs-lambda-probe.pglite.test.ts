@@ -74,6 +74,50 @@ describe("drainSearchJobs: ordinary capacity is K passes; a probe is extra", () 
 });
 
 describe("the real handler: SQS invocations that never reach the probe step, and the scheduled probe-first path", () => {
+  test("a projection error may durably retry or park, but neither outcome records catch-up health", async () => {
+    process.env.SEARCH_JOBS_ENABLED = "1";
+    const BASE = {
+      AWS_REGION: "us-east-1", PIPELINE_RAW_S3_BUCKET: "bucket", PIPELINE_KEY_PREFIX: "96bulls", PIPELINE_ORG_FROM_PREFIX: "true",
+      SESSION_PIPELINE_SECRET_ARN: "arn", SESSION_PIPELINE_QUEUE_URL: "https://sqs",
+    };
+    for (const scenario of [
+      { sessionId: "projection-retry", attempts: 0, jobs: 1, letters: 0 },
+      { sessionId: "projection-park", attempts: 11, jobs: 0, letters: 1 },
+    ]) {
+      const { pg } = await db();
+      const message = wake(scenario.sessionId);
+      await enqueueSearchWake(pg, message);
+      await pg.query(
+        "UPDATE sessions.pipeline_jobs SET attempts=$2 WHERE stage='search-index' AND work_key=$1",
+        [message.workKey, scenario.attempts],
+      );
+      await pg.exec("DELETE FROM sessions.work_group_evidence_catch_up_health");
+      const search = {
+        transact: async () => { throw new Error("synthetic projection failure"); },
+      } as unknown as SearchIndexDeps;
+      const hoop = { query: (text: string, params?: unknown[]) => pg.query(text, params), end: async () => {},
+        pool: { connect: async () => ({ query: (text: string, params?: unknown[]) => pg.query(text, params), release() {} }) } } as unknown as HoopDb;
+      const rt = {
+        env: lambdaEnv({ ...BASE, SEARCH_INDEX_ENABLED: "1", SEARCH_JOBS_ENABLED: "1", SEARCH_JOBS_CLAIM: "1",
+          SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED: "true" }),
+        deps: { pointer: { db: hoop, reader: { provider: "s3" } }, search },
+      } as unknown as Runtime;
+      const handler = createPipelineLambdaHandler({ loadRuntime: async () => rt });
+
+      // Retrying or parking the failed pass is successful queue accounting, so
+      // the invocation stays successful; it is not proof of a healthy drain.
+      expect(await handler(
+        { searchJobs: true } as never,
+        { getRemainingTimeInMillis: () => 300_000 } as never,
+      )).toEqual({ ok: true });
+      expect((await pg.query<{ jobs: number; letters: number; health: number }>(
+        `SELECT (SELECT count(*)::int FROM sessions.pipeline_jobs WHERE stage='search-index') AS jobs,
+                (SELECT count(*)::int FROM sessions.pipeline_dead_letters WHERE stage='search-index') AS letters,
+                (SELECT count(*)::int FROM sessions.work_group_evidence_catch_up_health) AS health`,
+      )).rows).toEqual([{ jobs: scenario.jobs, letters: scenario.letters, health: 0 }]);
+    }
+  }, 120_000);
+
   test("continuous ordinary backlog and low remaining time: every SQS invocation completes K ordinary passes; the held scope recovers through the scheduled invocation", async () => {
     const { pg, search, counts } = await db();
     process.env.SEARCH_JOBS_ENABLED = "1";
