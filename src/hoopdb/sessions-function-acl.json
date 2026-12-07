@@ -2107,6 +2107,10 @@
       "<owner>:EXECUTE",
       "service_role:EXECUTE"
     ],
+    "sessions.work_groups_task_rows_v1(text,text,integer)": [
+      "<owner>:EXECUTE",
+      "service_role:EXECUTE"
+    ],
     "sessions.work_groups_workspaces_v1(text[],text,text,integer)": [
       "<owner>:EXECUTE",
       "service_role:EXECUTE"
