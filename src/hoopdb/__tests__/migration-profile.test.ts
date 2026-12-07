@@ -2743,6 +2743,18 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
       const open = src.indexOf(tag, start) + tag.length;
       return src.slice(open, src.indexOf(tag, open));
     };
+    const DIRECT_CANDIDATES = "upstream:20261207054021_direct_turns_origin_candidates.sql";
+    expect(await names()).toContain(DIRECT_CANDIDATES);
+    expect(await relation("sessions.ingest_direct_turn_candidates")).toBe("sessions.ingest_direct_turn_candidates");
+    expect((await failure(rollback("20261207050751_hosted_turns_neon_free.down.sql")))?.code).toBe("55000");
+    await rollback("20261207054021_direct_turns_origin_candidates.down.sql");
+    expect(await names()).not.toContain(DIRECT_CANDIDATES);
+    expect(await relation("sessions.ingest_direct_turn_candidates")).toBeNull();
+    expect((await procSrc("sessions.ingest_publication_gc_claim_origin(jsonb,text,text)")).s)
+      .toBe(bodyOf("20261205174330_publication_azure_gc.sql", "ingest_publication_gc_claim_origin", "$gc_claim$"));
+    expect((await procSrc("sessions.ingest_publication_gc_finish_origin(jsonb,text,text)")).s)
+      .toBe(bodyOf("20261205174330_publication_azure_gc.sql", "ingest_publication_gc_finish_origin", "$gc_finish$"));
+
     const TURNS_NEON_FREE = "upstream:20261207050751_hosted_turns_neon_free.sql";
     const TURNS_NEON_FREE_DOWN = "20261207050751_hosted_turns_neon_free.down.sql";
     const turnsNeonFree = async () => (await db.query(`SELECT
@@ -3842,6 +3854,8 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
     expect(await failure(runMigrations(client(db), { profile: SUPA_A }))).toBeNull();
     expect(await names()).toContain(TURNS_NEON_FREE);
     expect(await turnsNeonFree()).toEqual({ rpc: true, etag: true });
+    expect(await names()).toContain(DIRECT_CANDIDATES);
+    expect(await relation("sessions.ingest_direct_turn_candidates")).toBe("sessions.ingest_direct_turn_candidates");
     // Up again: 041000's exact source-table list is back in both lazy functions, 043500's lazy claim
     // narrowing is back, 043700's four functions and parity table, 043800's staged-ACK NO KEY UPDATE,
     // 043860's gate reader (with 043890's retired witness), 043870's feed functions and cursor table and 044030's overlap fence.

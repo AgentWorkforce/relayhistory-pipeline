@@ -563,6 +563,45 @@
     "sessions.ingest_digest(jsonb)": [
       "<owner>:EXECUTE"
     ],
+    "sessions.ingest_direct_turn_arm_scope(jsonb)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.ingest_direct_turn_base_origin(jsonb,text,text)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.ingest_direct_turn_capability(jsonb)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.ingest_direct_turn_check_scope(jsonb)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.ingest_direct_turn_fanout_capture()": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.ingest_direct_turn_fanout_claim(jsonb)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.ingest_direct_turn_fanout_finish(jsonb)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.ingest_direct_turn_publish_origin(jsonb,text,text)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.ingest_direct_turn_register_objects_origin(jsonb,text,text)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.ingest_direct_turn_snapshot(jsonb)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
     "sessions.ingest_erase_fence_extend(text,text,text,text,jsonb)": [
       "<owner>:EXECUTE"
     ],

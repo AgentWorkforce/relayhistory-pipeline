@@ -306,13 +306,17 @@ export interface BodyRead {
   encoding: ContentEncoding | "identity";
 }
 
-async function readBounded(stream: ReadableStream<Uint8Array>, limit: number): Promise<Uint8Array> {
+export async function readBounded(stream: ReadableStream<Uint8Array>, limit: number, signal?: AbortSignal): Promise<Uint8Array> {
+  signal?.throwIfAborted();
   const reader = stream.getReader();
+  const abort = () => { void reader.cancel(signal?.reason).catch(() => {}); };
+  signal?.addEventListener("abort", abort, { once: true });
   const chunks: Uint8Array[] = [];
   let size = 0;
   try {
     for (;;) {
       const chunk = await reader.read();
+      signal?.throwIfAborted();
       if (chunk.done) break;
       size += chunk.value.byteLength;
       if (size > limit) {
@@ -322,6 +326,7 @@ async function readBounded(stream: ReadableStream<Uint8Array>, limit: number): P
       chunks.push(chunk.value);
     }
   } finally {
+    signal?.removeEventListener("abort", abort);
     reader.releaseLock();
   }
   const out = new Uint8Array(size);

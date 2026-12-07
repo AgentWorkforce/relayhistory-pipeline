@@ -19,6 +19,15 @@ DECLARE r pg_roles%ROWTYPE; m record;v record;v_mode text:=coalesce(current_sett
  'sessions.ingest_commit_batch(jsonb)',
  'sessions.ingest_commit_buffered_batch(jsonb)',
  'sessions.ingest_commit_revisions(jsonb)',
+ 'sessions.ingest_direct_turn_arm_scope(jsonb)',
+ 'sessions.ingest_direct_turn_base_origin(jsonb,text,text)',
+ 'sessions.ingest_direct_turn_capability(jsonb)',
+ 'sessions.ingest_direct_turn_check_scope(jsonb)',
+ 'sessions.ingest_direct_turn_fanout_claim(jsonb)',
+ 'sessions.ingest_direct_turn_fanout_finish(jsonb)',
+ 'sessions.ingest_direct_turn_publish_origin(jsonb,text,text)',
+ 'sessions.ingest_direct_turn_register_objects_origin(jsonb,text,text)',
+ 'sessions.ingest_direct_turn_snapshot(jsonb)',
  'sessions.ingest_fanout_fence(jsonb)',
  'sessions.ingest_frozen_source_receipt(jsonb)',
  'sessions.ingest_frozen_source_witness(jsonb)',
@@ -140,6 +149,10 @@ BEGIN
  -- Generic runtime RPCs are required once their 050020 table is installed.
  IF to_regclass('sessions.session_erasure_writes') IS NULL THEN
   v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE fn NOT LIKE 'sessions.ingest\_operator\_runtime\_%');
+ END IF;
+ -- The candidate table and registration RPC are installed and removed together.
+ IF to_regclass('sessions.ingest_direct_turn_candidates') IS NULL THEN
+  v_allowed:=array_remove(v_allowed,'sessions.ingest_direct_turn_register_objects_origin(jsonb,text,text)');
  END IF;
  SELECT array_agg(to_regprocedure(fn)::oid) INTO v_oids FROM unnest(v_allowed) fn;
  IF cardinality(v_oids)<>cardinality(v_allowed) OR array_position(v_oids,NULL) IS NOT NULL

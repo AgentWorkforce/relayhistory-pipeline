@@ -20,14 +20,15 @@ const read = (p: string) => readFileSync(join(root, p), "utf8");
 const GEN = "a".repeat(64), ORIGIN = "b".repeat(64), OTHER = "c".repeat(64), BUCKET = "fixture", REGION = "us-east-1";
 const MIGRATION = "20261205174329_publication_gc_origin.sql";
 let db: PGlite;
-async function database() {
+async function database(through?: string) {
     const d = new PGlite({ extensions: { btree_gin, pg_trgm } });
     await d.exec(read("supabase/tests/supabase_shim.sql"));
     for (const f of SESSION_BOOTSTRAP_FILES)
         await d.exec(read(f));
     for (const path of ["supabase/migrations", "src/hoopdb/migrations"])
         for (const f of readdirSync(join(root, path)).filter(f => f.endsWith(".sql")).sort())
-            await d.exec(read(path + "/" + f));
+            if (path !== "supabase/migrations" || through === undefined || f <= through)
+                await d.exec(read(path + "/" + f));
     await d.exec("REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA sessions FROM PUBLIC");
     return d;
 }
@@ -190,8 +191,8 @@ test("174330: an unknown (pre-origin) Azure builder stays quarantined: no ticket
 }, 60000);
 test("174330 down: guarded (ledger, own checksum, no later step) and restores the exact 174329 bodies (Azure GC refused again)", async () => {
     const original = db;
-    db = await database();
     const STEP = "20261205174330_publication_azure_gc.sql", DOWN = read("supabase/rollbacks/20261205174330_publication_azure_gc.down.sql");
+    db = await database(STEP);
     const sha = (f: string) => createHash("sha256").update(read("supabase/migrations/" + f)).digest("hex");
     const source = async () => (await q("SELECT string_agg(prosrc,'|' ORDER BY proname) s FROM pg_proc WHERE oid IN(to_regprocedure('sessions.ingest_publication_gc_claim_origin(jsonb,text,text)'),to_regprocedure('sessions.ingest_publication_gc_finish_origin(jsonb,text,text)'))")).rows[0].s;
     try {
@@ -335,7 +336,7 @@ test("normal new S3 publication and origin-qualified derived registration work; 
 }, 60000);
 test("guarded UNUSED down restores exact old contracts and the prefix verifier only with empty generations", async () => {
     const original = db;
-    db = await database();
+    db = await database(MIGRATION);
     try {
         await q("CREATE TABLE sessions.__96bulls_migrations(name text PRIMARY KEY,sha256 text NOT NULL)");
         await q("INSERT INTO sessions.__96bulls_migrations VALUES($1,$2)", ["upstream:" + MIGRATION, createHash("sha256").update(read("supabase/migrations/" + MIGRATION)).digest("hex")]);

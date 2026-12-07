@@ -22,7 +22,7 @@ function fail(): never {
 }
 
 /** Live turn records of this scope as Neon-shaped rows; any record outside the scope or shape fails the read. */
-export function canonicalLiveTurns(records: RelayhistoryStreamRecord[], identity: CanonicalIdentity): Row[] {
+export function canonicalLiveTurns(records: RelayhistoryStreamRecord[], identity: CanonicalIdentity, turnsProof = false): Row[] {
   const rows: Row[] = [];
   for (const record of records) {
     if (record.kind !== TURN_KIND) continue;
@@ -41,7 +41,10 @@ export function canonicalLiveTurns(records: RelayhistoryStreamRecord[], identity
     }
     if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) fail();
     const { metadata_json: _m, ...rest } = p;
-    rows.push({ table: "conversation_turns", row: { ...rest, metadata, live_revision: String(record.revision) } });
+    rows.push({ table: "conversation_turns", row: {
+      ...rest, metadata, live_revision: String(record.revision),
+      ...(turnsProof && record.turn_revision_proof ? { turn_revision_proof: record.turn_revision_proof } : {}),
+    } });
   }
   return rows;
 }

@@ -49,6 +49,28 @@ const authority = {
 } as const;
 const bindings = { HYPERDRIVE: Cloudflare.Hyperdrive.lookup("HYPERDRIVE", { hyperdriveId: hex("b") }), INGEST_FANOUT: { Type: "Cloudflare.Queues.Queue", queueName: "96bulls-session-ingest-fanout" } };
 const props = (p: SessionIngestInputs = inputs) => sessionIngestWorkerProps(p, bindings) as unknown as Record<string, unknown> & { env: Record<string, unknown> };
+
+test("the direct turns entrypoint is private and requires exact opt-in and its existing controls", () => {
+  const refuse = (why: string): never => { throw new Error(why); };
+  expect(props().env.INGEST_DIRECT_TURNS_ENABLED).toBeUndefined();
+  const configured: SessionIngestInputs = {
+    ...inputs, acceptanceMode: "buffered", expectedGeneration: "a".repeat(64), inlineMaxSessions: 0,
+    asyncAdmission: "off", s3FenceMirror: "on", httpAdmissionStoppedOrgs: ["fixture-org"], subrequestCap: 2_000,
+  };
+  for (const bad of [
+    { ...configured, directTurnsEnabled: "TRUE" },
+    { ...configured, directTurnsEnabled: "true", s3FenceMirror: undefined },
+    { ...configured, directTurnsEnabled: "true", httpAdmissionStoppedOrgs: [] },
+    { ...configured, directTurnsEnabled: "true", subrequestCap: 49 },
+  ]) expect(() => assertSessionIngestInputs(bad, refuse)).toThrow("directTurnsEnabled");
+  const optedIn = { ...configured, directTurnsEnabled: "true" as const };
+  assertSessionIngestInputs(optedIn, refuse);
+  assertSessionIngestInputs({ ...optedIn, httpAdmissionStoppedOrgs: undefined, httpAdmissionStoppedByMarker: true }, refuse);
+  assertPrivateWorker(props(optedIn), refuse);
+  expect(props(optedIn).env).toMatchObject({ INGEST_DIRECT_TURNS_ENABLED: "true", INGEST_SUBREQUEST_CAP: "2000" });
+  expect(props(optedIn).routes).toEqual([]);
+  expect(props(optedIn).crons).toBeUndefined();
+});
 const src = (rel: string) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8");
 
 describe("session ingest worker: reachable only through relayhistory's service binding", () => {
@@ -59,7 +81,7 @@ describe("session ingest worker: reachable only through relayhistory's service b
     expect(p.workersDev).toBe(false);
     expect(p.routes).toEqual([]);
     expect(p.domain).toBeNull();
-    expect(p.main).toBe("src/session-ingest/worker.ts");
+    expect(p.main).toBe("src/session-ingest/cloudflare-worker.ts");
   });
 
   it("refuses any public surface", () => {

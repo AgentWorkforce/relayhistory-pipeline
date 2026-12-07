@@ -70,6 +70,8 @@ export interface RelayhistoryStreamRecord {
    * projection settles contenders in. Absent on records with no such ledger.
    */
   accepted_seq?: string;
+  /** Private receipt evidence on records written through the direct turns binding. */
+  turn_revision_proof?: string;
 }
 
 export type ZstdDecompress = (stored: Uint8Array) => Uint8Array;
@@ -210,6 +212,10 @@ export function parseRelayhistoryRecord(
       "RelayHistory record received_at is invalid",
     );
   const acceptedSeq = record.accepted_seq;
+  const turnRevisionProof = record.turn_revision_proof;
+  if (turnRevisionProof !== undefined &&
+    (record.kind !== "conversation_turn" || typeof turnRevisionProof !== "string" || !/^[0-9a-f]{64}$/.test(turnRevisionProof)))
+    fail("relayhistory_record_invalid", "RelayHistory turn receipt evidence is invalid");
   if (
     acceptedSeq !== undefined &&
     (typeof acceptedSeq !== "string" ||
@@ -244,6 +250,7 @@ export function parseRelayhistoryRecord(
     received_at: receivedAt,
     payload: payload as Record<string, unknown> | null,
     ...(acceptedSeq !== undefined ? { accepted_seq: acceptedSeq } : {}),
+    ...(turnRevisionProof !== undefined ? { turn_revision_proof: turnRevisionProof } : {}),
   };
 }
 
@@ -323,7 +330,7 @@ function sameRecord(
 }
 /** Exact same-revision content domain, shared by proof indexes without retaining payloads. */
 export function relayhistoryRevisionContent(record: RelayhistoryStreamRecord): string {
-  const { received_at: _at, accepted_seq: _seq, ...rest } = record;
+  const { received_at: _at, accepted_seq: _seq, turn_revision_proof: _proof, ...rest } = record;
   return encoded(canonical(rest));
 }
 

@@ -163,7 +163,7 @@ export function derivedUuidV7(seed: string, ms: number): string {
 const TIME_FIELDS = ["ts_ms", "timestamp_ms", "created_ms", "spawned_at_ms", "updated_ms", "first_activity_ms", "last_activity_ms"];
 
 /** One chunk line: the courier's record shape (relayhistory's `liveLine`). */
-export function liveLine(record: PreparedDeliveryRecord, receivedAt: string): string {
+export function liveLine(record: PreparedDeliveryRecord, receivedAt: string, turnRevisionProof?: string): string {
   return JSON.stringify({
     kind: record.kind,
     origin_id: record.origin_id,
@@ -172,6 +172,7 @@ export function liveLine(record: PreparedDeliveryRecord, receivedAt: string): st
     operation: record.operation,
     received_at: receivedAt,
     payload: record.operation === "upsert" ? record.payload : null,
+    ...(turnRevisionProof ? { turn_revision_proof: turnRevisionProof } : {}),
   });
 }
 

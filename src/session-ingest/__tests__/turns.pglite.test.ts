@@ -5,7 +5,7 @@ import {pg_trgm} from "@electric-sql/pglite/contrib/pg_trgm";
 import {readFileSync} from "node:fs";
 import {join} from "node:path";
 import {zstdDecompressSync} from "node:zlib";
-import {sqlLedger} from "../ledger-sql.ts";
+import {sqlLedger,sqlTurnFence} from "../ledger-sql.ts";
 import {LedgerUnavailableError} from "../ledger.ts";
 import {prepareDelivery,deliveryAccount} from "../vendor/delivery/prepare.ts";
 import {DELIVERY_MAPPING_VERSION} from "../vendor/delivery/delivery-contracts.ts";
@@ -16,7 +16,11 @@ import {TURN_KIND,TURN_ORIGIN_ID,parseTurnBatch,turnRecordId} from "../turns.ts"
 import {liveMachineId} from "../writer.ts";
 import {normalizeRelayhistoryRecords,type RelayhistoryStreamRecord} from "../../../packages/pipeline/src/lib/pipeline/relayhistory-transform.ts";
 import {projectRelayhistorySession} from "../../../packages/pipeline/src/lib/pipeline/relayhistory-projection.ts";
-import {TENANT,batch,record,scratchStore} from "./support.ts";
+import {TENANT,batch,record,scratchStore,SIGNING_KEY,signedHeaders} from "./support.ts";
+import {DIRECT_TURNS_BATCH_PATH,receiveDirectTurns} from "../direct-turns.ts";
+import {orgFenceAuthorityKey} from "../ledger-s3.ts";
+import {sqlUploadConsentStore} from "../upload-consent-sql.ts";
+import {objectKey} from "../../shared/vendor.ts";
 import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts";
 import {migrationFiles} from "./pglite-schema.ts";
 setDefaultTimeout(30000);
@@ -47,7 +51,7 @@ async function fixture(until?:string|null){
    candidates:p.records.map((r,i)=>({preparedOrd:i,recordId:r.record_id,revision:String(r.revision),revisionId:r.revision_id,candidateDigest:r.digest,source:r.source,sessionId:r.session_id}))}) as Promise<CurrentCustodyPacket>;
  }
  const stages=async()=>(await db.query("SELECT stage_key AS key,stage_sha256 AS sha256,stage_bytes::int AS bytes,group_ordinals AS \"groupOrdinals\" FROM sessions.ingest_stage_intents ORDER BY created_at")).rows as any[];
- return{db,deps,witnessFor,stages,store:fs.store};
+ return{db,deps,run,witnessFor,stages,store:fs.store};
 }
 
 const SESSION="7b0f5a8e-1c2d-4e3f-8a9b-0c1d2e3f4a5b";
@@ -205,6 +209,44 @@ test("cross-origin erasure fences registered turns whether erasure or registrati
  await f.db.query("INSERT INTO sessions.upload_deletions(org_id,workspace_id,user_id,origin_id,source,session_id) VALUES($1,$2,'another-user','desktop-origin','claude',$3)",[TENANT.orgId,TENANT.workspaceId,later]);
  expect(await f.deps.ledger.registerTurnSessions!({tenant:TENANT,sessions:[["claude",later]]})).toEqual([["claude",later]]);
  expect((await f.db.query("SELECT count(*)::int AS n FROM sessions.upload_deletions WHERE org_id=$1 AND workspace_id=$2 AND user_id=$3 AND origin_id=$4 AND session_id=$5",[TENANT.orgId,TENANT.workspaceId,TENANT.userId,TURN_ORIGIN_ID,later])).rows).toEqual([{n:1}]);
+});
+
+test("the signed direct receiver refuses an imported SQL turn fence before any evidence write", async () => {
+  const f = await fixture(null);
+  await f.db.exec("BEGIN; SET LOCAL ROLE service_role");
+  await f.db.query("SELECT sessions.ingest_turn_fences_import($1::jsonb)", [JSON.stringify([{
+    org_id: TENANT.orgId, workspace_id: TENANT.workspaceId, source: "claude", session_id: SESSION,
+  }])]);
+  await f.db.exec("COMMIT");
+
+  const keyRoot = "fixture-root";
+  await f.store.put(objectKey(orgFenceAuthorityKey(keyRoot, TENANT.orgId)), new TextEncoder().encode(JSON.stringify({
+    v: 1, orgId: TENANT.orgId, fenceBackfill: "complete", revisionBackfill: "complete", ownershipBackfill: "complete",
+    controlMirror: "on", rearmSweeper: "live", revisionLayout: "4096", workerHttpAdmission: "off", writtenAtMs: 1,
+  })));
+  const consent = sqlUploadConsentStore(f.run);
+  await consent.apply(TENANT, { mode: "all", confirmOrigins: [TURN_ORIGIN_ID] }, { trusted: true, nowMs: Date.now() });
+  const bytes = new TextEncoder().encode(body(await turnBatch([turn(0)])));
+  const req = new Request(new URL(DIRECT_TURNS_BATCH_PATH, "https://turns-direct.internal"), {
+    method: "POST",
+    body: bytes,
+    headers: {
+      "content-type": "application/json",
+      ...signedHeaders({ ...TENANT, scopes: ["rth:sync"] }, "POST", DIRECT_TURNS_BATCH_PATH, bytes),
+    },
+  });
+  const result = await receiveDirectTurns(req, "true", async () => ({
+    signingKey: SIGNING_KEY,
+    deliver: { target: { store: f.store, keyRoot } },
+    turnFence: sqlTurnFence(f.run),
+    uploadConsent: { store: consent },
+    assertReady: async () => {},
+    accept: async () => { throw new Error("fenced turns reached acceptance"); },
+  }));
+  expect(result.status).toBe(409);
+  expect(result.headers.has("x-relay-turn-storage")).toBe(false);
+  const tenantObjects = await f.store.list(objectKey(`${keyRoot}/${TENANT.orgId}`));
+  expect(tenantObjects.items).toEqual([]);
 });
 
 test("operator user erase removes writer ids and refuses re-registration",async()=>{

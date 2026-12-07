@@ -274,6 +274,8 @@ describe("G4-only schema: the post-G4 objects are absent", () => {
       "20261205174330_publication_azure_gc.sql",
       // The hosted turns reader adds a read-only RPC and manifest ETag grant. G4 ingest uses neither.
       "20261207050751_hosted_turns_neon_free.sql",
+      // The G6 candidate and publisher are reachable only from the direct turn path.
+      "20261207054021_direct_turns_origin_candidates.sql",
     ]);
     expect(() => migrationFiles(REPO_ROOT, "20261105043800_typo.sql")).toThrow(/names no migration/);
     expect(OBJECTS.newFunctions.length).toBeGreaterThan(30);

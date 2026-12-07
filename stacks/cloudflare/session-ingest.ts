@@ -230,6 +230,10 @@ export interface SessionIngestInputs {
   originClaimFence?: "on";
   /** INGEST_TURN_FENCE_REGISTER: buffered-only turn writer registration and capability receipt. Omit for off. */
   turnFenceRegister?: "on";
+  /** Private TurnsDirectIngest binding. Omit to keep its routes disabled. */
+  directTurnsEnabled?: "true";
+  /** Effective Worker subrequest limit verified for this deployment. */
+  subrequestCap?: number;
   /**
    * INGEST_UPLOAD_CONSENT (src/session-ingest/upload-consent.ts, docs/upload-consent.md): server-owned upload
    * consent. "report" logs what would be held and never refuses an upload (also when the consent store is
@@ -295,7 +299,7 @@ const AUTHORITY_ENV_KEYS = [
   "INGEST_AUTHORITY_EXPECT_AUTH_EPOCH",
   "INGEST_AUTHORITY_EXPECT_SOURCE_IDENTITY",
 ] as const;
-const KEYS = ["custodySource", "privacyAuthority", "expectedGeneration", "overlapGeneration", "acceptanceMode", "accountId", "hyperdriveId", "secretsStoreId", "kmsKeyArn", "maxPerUser", "maxPerOrg", "inlineMaxSessions", "replicaMode", "neonReplicaQueue", "authority", "asyncAdmission", "syncAdmissionFrozenReceipt", "claimLockBusy", "claimTimeoutBusy", "bufferLockBusy", "bufferLockRetry", "inflightLease", "claimLockWaitMs", "lockRetryBudgetMs", "advertisedMaxRecords", "originClaimFence", "turnFenceRegister", "neonExit", "uploadConsent", "s3FenceMirror", "httpAdmissionStoppedOrgs", "httpAdmissionStoppedByMarker"];
+const KEYS = ["custodySource", "privacyAuthority", "expectedGeneration", "overlapGeneration", "acceptanceMode", "accountId", "hyperdriveId", "secretsStoreId", "kmsKeyArn", "maxPerUser", "maxPerOrg", "inlineMaxSessions", "replicaMode", "neonReplicaQueue", "authority", "asyncAdmission", "syncAdmissionFrozenReceipt", "claimLockBusy", "claimTimeoutBusy", "bufferLockBusy", "bufferLockRetry", "inflightLease", "claimLockWaitMs", "lockRetryBudgetMs", "advertisedMaxRecords", "originClaimFence", "turnFenceRegister", "directTurnsEnabled", "subrequestCap", "neonExit", "uploadConsent", "s3FenceMirror", "httpAdmissionStoppedOrgs", "httpAdmissionStoppedByMarker"];
 
 function validAuthorityKeyRoot(value: unknown): value is string {
   if (typeof value !== "string" || !/^96bulls\/[A-Za-z0-9][A-Za-z0-9_/-]{0,151}$/.test(value) || value.endsWith("/")) return false;
@@ -375,6 +379,12 @@ export function assertSessionIngestInputs(p: unknown, refuse: (why: string) => n
   };
   int("maxPerUser", 1, 64);
   int("maxPerOrg", 1, 1024);
+  int("subrequestCap", 1, 10_000_000);
+  if (v.directTurnsEnabled !== undefined && (v.directTurnsEnabled !== "true" || v.acceptanceMode !== "buffered"
+    || v.s3FenceMirror !== "on" || (v.httpAdmissionStoppedByMarker !== true
+      && (!Array.isArray(v.httpAdmissionStoppedOrgs) || v.httpAdmissionStoppedOrgs.length === 0))
+    || typeof v.subrequestCap !== "number" || v.subrequestCap < 50))
+    refuse('sessionIngest.directTurnsEnabled must be "true" and requires buffered mode, the S3 fence mirror, stopped HTTP admission and a verified subrequest cap');
   // Before the generic mode checks, so a Neon edge under the profile is refused by name. Mirrors the
   // Worker's own refusal (worker.ts ingestSettings) so a deploy never ships a Worker that refuses every request.
   if (v.neonExit !== undefined) {
@@ -479,6 +489,8 @@ export function sessionIngestVars(p: SessionIngestInputs) {
     ...(p.advertisedMaxRecords !== undefined ? { INGEST_ADVERTISED_MAX_RECORDS: String(p.advertisedMaxRecords) } : {}),
     ...(p.originClaimFence === "on" ? { INGEST_ORIGIN_CLAIM_FENCE: "on" } : {}),
     ...(p.turnFenceRegister === "on" ? { INGEST_TURN_FENCE_REGISTER: "on" } : {}),
+    ...(p.directTurnsEnabled === "true" ? { INGEST_DIRECT_TURNS_ENABLED: "true" } : {}),
+    ...(p.subrequestCap !== undefined ? { INGEST_SUBREQUEST_CAP: String(p.subrequestCap) } : {}),
     ...(p.neonExit === "on" ? { SESSIONS_NEON_EXIT: "true" } : {}),
     ...(p.uploadConsent ? { INGEST_UPLOAD_CONSENT: p.uploadConsent } : {}),
     ...(p.s3FenceMirror === "on" ? { INGEST_S3_FENCE_MIRROR: "on" } : {}),
@@ -502,7 +514,7 @@ export function sessionIngestWorkerProps(p: SessionIngestInputs, bindings: { HYP
     throw new Error('sessionIngest.neonExit "on" never renders the NEON_REPLICA binding');
   return {
     name: SESSION_INGEST_WORKER,
-    main: "src/session-ingest/worker.ts",
+    main: "src/session-ingest/cloudflare-worker.ts",
     compatibility: { date: COMPATIBILITY_DATE, flags: [...COMPATIBILITY_FLAGS] },
     // Smart placement runs the Worker near what it calls most (S3 and Supabase,
     // both us-east-1), not near relayhistory's edge PoP: one service-binding hop

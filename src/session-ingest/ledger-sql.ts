@@ -130,6 +130,21 @@ function pairs(v: unknown): [string, string][] {
   });
 }
 
+/** The SQL logical-turn fence is shared by the buffered path and direct S3 admission. */
+export function sqlTurnFence(run: SqlRun): Required<Pick<Ledger, "turnFenceCapability" | "registerTurnSessions">> {
+  return {
+    async turnFenceCapability() {
+      const r = (await call(run, "ingest_turn_capability", {})) as Record<string, unknown>;
+      if (Object.keys(r).length !== 1 || r.turnFence !== "registered-v1") throw new LedgerUnavailableError("ledger_bad_result");
+      return true;
+    },
+    async registerTurnSessions(input) {
+      const r = (await call(run, "ingest_turn_register", input)) as Record<string, unknown>;
+      return pairs(r.fenced);
+    },
+  };
+}
+
 /** Strictly increasing record indexes (`ord` order, as the function returns them). */
 function indexes(v: unknown): number[] {
   if (!Array.isArray(v)) throw new LedgerUnavailableError("ledger_bad_result");
@@ -332,17 +347,15 @@ export function sqlLedger(run: SqlRun, options: { acceptanceMode?: IngestAccepta
     throw real??last;
   }
   const hex64 = (v: unknown) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
+  const turnFence = sqlTurnFence(run);
   return {
     async turnFenceCapability() {
       if (options.acceptanceMode !== "buffered") throw new LedgerUnavailableError("ledger_mode_refused");
-      const r = (await call(run, "ingest_turn_capability", {})) as Record<string, unknown>;
-      if (Object.keys(r).length !== 1 || r.turnFence !== "registered-v1") throw new LedgerUnavailableError("ledger_bad_result");
-      return true;
+      return turnFence.turnFenceCapability();
     },
     async registerTurnSessions(input) {
       if (options.acceptanceMode !== "buffered") throw new LedgerUnavailableError("ledger_mode_refused");
-      const r = (await call(run, "ingest_turn_register", input)) as Record<string, unknown>;
-      return pairs(r.fenced);
+      return turnFence.registerTurnSessions(input);
     },
     async frozenWitness(input) {
       if (options.acceptanceMode !== "buffered") throw new LedgerUnavailableError("ledger_mode_refused");

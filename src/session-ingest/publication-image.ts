@@ -5,16 +5,21 @@ import type { BoundRawChunkSealer } from "../../packages/pipeline/src/lib/pipeli
 import {createHash} from "node:crypto";
 import {
  objectKey,parseManifest,parseSessionKey,rawChunkKey,computeContentSha256,publicationManifestKey,isObjectStoreError,
- META_CONTENT_SHA256,type ObjectStore,type PutOpts,type PutAck,type ManifestV1,type ObjectVersion,
+ META_CONTENT_SHA256,uploadGenerationPrefix,type ObjectStore,type PutOpts,type PutAck,type ManifestV1,type ObjectVersion,
 } from "../../packages/object-store/src/index.ts";
 import {sealRawChunk} from "../../packages/pipeline/src/lib/scrub-engine/index.ts";
-import {readCapped,buildObjectLandedMessage} from "../../packages/pipeline/src/lib/pipeline/adapter.ts";
+import {readCapped,buildObjectLandedMessage,normalizeEtag} from "../../packages/pipeline/src/lib/pipeline/adapter.ts";
 import {canonicalManifestIdentity,manifestUserId} from "../shared/manifest-identity.ts";
-import {nextManifest,lineTimeMs,admittedIdentity,LIVE_OWNER,derivedUuidV7} from "./writer.ts";
+import {nextManifest,lineTimeMs,admittedIdentity,LIVE_OWNER,derivedUuidV7,liveLine,liveMachineId} from "./writer.ts";
 import {acceptedReceiptSeat,injectReceiptSeat}from "./publication-seats.ts";
-import {fitLine} from "./oversize.ts";
+import {fitForScrub,fitLine} from "./oversize.ts";
 import type {PublicationHead,PublicationTicket,PublicationRpc,PublicationImageSpec,PublicationObjectSpec,PublicationTarget} from "./publication-protocol.ts";
 import type {DecodedBufferedStage} from "./staging.ts";
+import { publicationStoreOrigin } from "./publication-origin.ts";
+import { directTurnRevisionProof, TURN_KIND, TURN_ORIGIN_ID } from "./turns.ts";
+import type { PreparedDeliveryRecord } from "./vendor/delivery/prepare.ts";
+import type { LedgerTenant } from "./ledger.ts";
+import { layoutComponent } from "../shared/layout-component.ts";
 const MAX_CHUNK=16*1024*1024,MAX_MANIFEST=16*1024*1024;
 const bytesSha=(bytes:Uint8Array)=>createHash("sha256").update(bytes).digest("hex");
 const enc=new TextEncoder(),dec=new TextDecoder();
@@ -56,7 +61,13 @@ export async function putPublicationObject(store:ObjectStore,spec:Pick<Publicati
   return {key:objectKey(spec.key),version:object.meta.version,contentSha256:spec.sha256,size:spec.bytes,created:false};
  }
 }
-async function readPrevious(ticket:PublicationTicket,head:PublicationHead,target:PublicationTarget,store:ObjectStore,signal:AbortSignal){
+type ImageTicket = Pick<PublicationTicket, "tenant" | "attemptToken" | "claimToken" | "batchDigest">;
+interface ManagedBase {
+  generation: string;
+  originSha256: string;
+}
+
+async function readPrevious(ticket:ImageTicket,head:PublicationHead,target:PublicationTarget,store:ObjectStore,signal:AbortSignal,managedBase?: ManagedBase){
  const key=head.previousKey??(typeof head.basePointer?.manifest_key==="string"?head.basePointer.manifest_key:null);
  if(!key)return null;
  signal.throwIfAborted();
@@ -80,9 +91,17 @@ async function readPrevious(ticket:PublicationTicket,head:PublicationHead,target
    throw refused("publication_previous_snapshot_mismatch");
  }else{
   const base=head.basePointer!;
-  if(at.prefix!==target.keyRoot+"/"+ticket.tenant.orgId||base.storage_provider!==target.provider||base.bucket!==target.bucket||
+  const root=target.keyRoot+"/"+ticket.tenant.orgId;
+  const basePrefix=managedBase?uploadGenerationPrefix(root,managedBase.generation):root;
+  if(at.prefix!==basePrefix||base.storage_provider!==target.provider||base.bucket!==target.bucket||
    manifest.raw.content_sha256!==rawDigest(base.content_sha256)||String(manifest.revision)!==String(base.revision)||base.deleted_at!==null)
    throw refused("publication_legacy_base_mismatch");
+  if(managedBase){
+   const etag=normalizeEtag(object.meta.version.eTag);
+   if(!etag||typeof base.manifest_etag!=="string"||etag!==base.manifest_etag||
+    String(manifest.revision)!==String(BigInt(head.revision)-1n))
+    throw refused("publication_previous_snapshot_mismatch");
+  }
  }
  return {key,manifest,etag:object.meta.version};
 }
@@ -91,7 +110,6 @@ export async function preparePublicationImage(
  now:()=>Date=()=>new Date(),
  rawChunkSealer?:BoundRawChunkSealer,
 ):Promise<PreparedPublicationImage>{
- const rawSealer=rawChunkSealer??sealRawChunk;
  signal.throwIfAborted();
  assertTargetProvider(target);
  const header=decoded.header,group=decoded.groups[head.groupIndex],ordinals=decoded.spec.groupOrdinals[head.groupIndex];
@@ -104,8 +122,65 @@ export async function preparePublicationImage(
   return [injectReceiptSeat(fitLine(line),slot,ticket.originId)];
  });
  if(lines.length!==head.ordinals.length)throw refused("publication_stage_ordinals_mismatch");
- const previous=await readPrevious(ticket,head,target,store,signal),prev=previous?.manifest??null;
- const received=new Date(header.received_at);
+ return buildPublicationImage(ticket,head,lines,new Date(header.received_at),target,store,signal,now,rawChunkSealer);
+}
+
+interface DirectTurnsImageInput {
+  tenant: LedgerTenant;
+  batchDigest: string;
+  claimToken: string;
+  records: PreparedDeliveryRecord[];
+  receivedAt: Date;
+  /** The already-published base captured under the SQL publication fence. */
+  managedBase?: ManagedBase;
+}
+
+/** Build a separately collectable candidate from the exact current managed image. */
+export async function prepareDirectTurnsImage(
+  batch: DirectTurnsImageInput,
+  head: PublicationHead,
+  target: PublicationTarget,
+  store: ObjectStore,
+  signal: AbortSignal,
+  rawChunkSealer?: BoundRawChunkSealer,
+): Promise<PreparedPublicationImage> {
+  signal.throwIfAborted();
+  const origin = publicationStoreOrigin(target);
+  const revision = Number(head.revision);
+  const base = head.basePointer;
+  if (origin?.provider !== "s3" || !Number.isFinite(batch.receivedAt.getTime()) ||
+      !Number.isSafeInteger(revision) || revision < 1 || String(revision) !== head.revision ||
+      head.physicalWorkspace !== layoutComponent(batch.tenant.workspaceId) ||
+      head.physicalSource !== layoutComponent(head.source) || head.physicalSession !== layoutComponent(head.sessionId) ||
+      head.machineId !== liveMachineId(batch.tenant.workspaceId, TURN_ORIGIN_ID, batch.tenant.userId) ||
+      head.prefix !== uploadGenerationPrefix(target.keyRoot + "/" + batch.tenant.orgId, head.generation) ||
+      head.previousKey !== null ||
+      (!!base !== !!batch.managedBase) ||
+      (base && (base.org_id !== batch.tenant.orgId || base.workspace_id !== batch.tenant.workspaceId ||
+        base.user_id !== batch.tenant.userId || base.machine_id !== head.machineId ||
+        base.harness !== head.physicalSource || base.session_id !== head.physicalSession)) ||
+      (batch.managedBase
+        ? batch.managedBase.generation === head.generation || batch.managedBase.originSha256 !== origin.sha256
+        : revision !== 1) ||
+      !batch.records.length ||
+      // The private turn kind is absent from the public delivery kind union.
+      batch.records.some((record) => String(record.kind) !== TURN_KIND || record.origin_id !== TURN_ORIGIN_ID ||
+        record.source !== head.source || record.session_id !== head.sessionId))
+    throw refused("publication_direct_scope_mismatch");
+
+  const stamp = batch.receivedAt.toISOString();
+  const lines = batch.records.map((record) => liveLine(fitForScrub(record), stamp, directTurnRevisionProof(record)));
+  const ticket = { ...batch, attemptToken: head.generation };
+  return buildPublicationImage(ticket, head, lines, batch.receivedAt, target, store, signal,
+    () => batch.receivedAt, rawChunkSealer, batch.managedBase);
+}
+
+async function buildPublicationImage(
+ ticket:ImageTicket,head:PublicationHead,lines:string[],received:Date,target:PublicationTarget,store:ObjectStore,signal:AbortSignal,
+ now:()=>Date,rawChunkSealer?:BoundRawChunkSealer,managedBase?:ManagedBase,
+):Promise<PreparedPublicationImage>{
+ const rawSealer=rawChunkSealer??sealRawChunk;
+ const previous=await readPrevious(ticket,head,target,store,signal,managedBase),prev=previous?.manifest??null;
  if(!Number.isFinite(received.getTime()))throw refused("publication_stage_clock_invalid");
  const startedAt=prev?.session.started_at??new Date(Math.min(...lines.map(l=>lineTimeMs(l,received.getTime())),received.getTime())).toISOString();
  const location={prefix:head.prefix,workspaceId:head.physicalWorkspace,machineId:head.machineId,harness:head.physicalSource,sessionId:head.physicalSession,startDate:startedAt.slice(0,10)};
@@ -152,6 +227,22 @@ export async function preparePublicationImage(
  return {head,manifest,body,spec:{groupIndex:head.groupIndex,manifestKey:key,manifestSha256:bytesSha(body),manifestBytes:body.byteLength,rawSha256:manifest.raw.content_sha256,startedAt,pointerRow:row},
   newChunk:{spec:{groupIndex:head.groupIndex,key:packed.key,sha256:bytesSha(packed.body),bytes:packed.body.byteLength,kind:"raw"},body:packed.body,options:packed.options},baseCopies};
 }
+/** Copy a registered raw object. The exact hash ties a source read to the candidate's base manifest. */
+export async function copyPublicationChunk(
+ store:ObjectStore,spec:Pick<PublicationObjectSpec,"key"|"sha256"|"bytes">,sourceKey:string,signal:AbortSignal,
+):Promise<PutAck>{
+ signal.throwIfAborted();
+ const existing=await store.head(objectKey(spec.key));
+ if(existing&&existing.size===spec.bytes&&existing.metadata[META_CONTENT_SHA256]===spec.sha256)
+  return {key:objectKey(spec.key),version:existing.version,contentSha256:spec.sha256,size:spec.bytes,created:false};
+ const source=await store.getObject(objectKey(sourceKey));
+ const bytes=await readCapped(source.body,spec.bytes);signal.throwIfAborted();
+ if(!bytes||bytes.byteLength!==spec.bytes||bytesSha(bytes)!==spec.sha256)throw refused("publication_legacy_chunk_digest");
+ // Independently verified by putPublicationObject, not replayed as user metadata.
+ const{[META_CONTENT_SHA256]:_reserved,...metadata}=source.meta.metadata;
+ return putPublicationObject(store,spec,bytes,signal,{metadata});
+}
+
 export async function writePublicationImage(
  ticket:PublicationTicket,image:PreparedPublicationImage,rpc:PublicationRpc,store:ObjectStore,signal:AbortSignal,target:PublicationTarget,
 ):Promise<unknown|null>{
@@ -160,19 +251,7 @@ export async function writePublicationImage(
  const specs=[...image.baseCopies.map(c=>c.spec),image.newChunk.spec,
   {groupIndex:image.head.groupIndex,key:image.spec.manifestKey,sha256:image.spec.manifestSha256,bytes:image.body.byteLength,kind:"manifest" as const}];
  for(let i=0;i<specs.length;i+=128)await rpc.register(ticket,specs.slice(i,i+128),signal);
- // One bounded source object at a time. Exact immutable prior copies can be reused.
- for(const copy of image.baseCopies){
-  signal.throwIfAborted();
-  const existing=await store.head(objectKey(copy.spec.key));
-  if(existing&&existing.size===copy.spec.bytes&&existing.metadata[META_CONTENT_SHA256]===copy.spec.sha256)continue;
-  const source=await store.getObject(objectKey(copy.sourceKey));
-  const bytes=await readCapped(source.body,copy.spec.bytes);signal.throwIfAborted();
-  if(!bytes||bytes.byteLength!==copy.spec.bytes||bytesSha(bytes)!==copy.spec.sha256)throw refused("publication_legacy_chunk_digest");
-  // The destination adapter writes its reserved stored-body hash from the
-  // independently verified contentSha256 option; never replay it as user metadata.
-  const{[META_CONTENT_SHA256]:_reserved,...metadata}=source.meta.metadata;
-  await putPublicationObject(store,copy.spec,bytes,signal,{metadata});
- }
+ for(const copy of image.baseCopies)await copyPublicationChunk(store,copy.spec,copy.sourceKey,signal);
  await putPublicationObject(store,image.newChunk.spec,image.newChunk.body,signal,image.newChunk.options);
  const ack=await putPublicationObject(store,{key:image.spec.manifestKey,sha256:image.spec.manifestSha256,bytes:image.body.byteLength},image.body,signal,{contentType:"application/json"});
  if(image.head.source==="_none"&&image.head.sessionId==="_origin")return null;

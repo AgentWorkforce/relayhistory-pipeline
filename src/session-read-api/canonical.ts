@@ -343,7 +343,7 @@ async function snapshotWithLimits(
     : null;
   const legacy = canonicalLegacy(result.records, identity);
   // Live relay session turns (canonical-turns.ts) replace the legacy row of the same key.
-  const live = canonicalLiveTurns(result.records, identity);
+  const live = canonicalLiveTurns(result.records, identity, turnsProof);
   return {
     generation: version,
     exists: true,

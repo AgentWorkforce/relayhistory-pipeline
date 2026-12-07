@@ -108,6 +108,45 @@ describe("claim kinds (ingest_claim_batch_mode, canonical)", () => {
     expect(await ledger.commit(commitOf(input, second.claimToken))).toEqual({ rearmed: 0 });
   });
 
+  test("publication recovery can name only the exact committed unfenced write attempt", async () => {
+    const store = fresh();
+    const ledger = ledgerOn(store);
+    const turns = [["claude", "sess-1"], ["claude", "sess-2"]] as [string, string][];
+    const input = claimInput("publication", [rec("r1", 1), rec("r2", 1, { sessionId: "sess-2" })], { sessions: turns });
+    const losing = await claimed(ledger, input);
+    const winner = await claimed(ledger, input);
+    expect(await ledger.committedWriteToken(input)).toBeNull();
+    await expect(ledger.commit(commitOf(input, losing.claimToken))).rejects.toMatchObject({ code: "ledger_attempt_superseded" });
+    await ledger.commit(commitOf(input, winner.claimToken));
+
+    const restarted = ledgerOn(store);
+    expect(await restarted.committedWriteToken(input)).toBe(winner.claimToken);
+    expect(await restarted.committedWriteToken({ ...input, batchDigest: hex("other batch") })).toBeNull();
+    expect(await restarted.committedWriteToken({ ...input, receiptId: `rhr_${hex("other receipt")}` })).toBeNull();
+    expect(await restarted.committedWriteToken({ ...input, tenant: { ...TENANT, workspaceId: "other-workspace" } })).toBeNull();
+    expect(await restarted.committedWriteToken({ ...input, sessions: [turns[0]!], records: [input.records[0]!] })).toBeNull();
+
+    const fast = claimInput("already-stored", input.records, { sessions: turns });
+    expect((await restarted.claim(fast)).kind).toBe("replay_fast");
+    expect(await restarted.committedWriteToken(fast)).toBeNull();
+
+    const unrelated: [string, string][] = [["claude", "unrelated"]];
+    await restarted.setSessionUploads({ tenant: TENANT, originId: ORIGIN, sessions: unrelated, enabled: false });
+    expect(await restarted.committedWriteToken(input)).toBe(winner.claimToken);
+
+    await restarted.setSessionUploads({ tenant: TENANT, originId: ORIGIN, sessions: [turns[0]!], enabled: false });
+    expect(await restarted.committedWriteToken(input)).toBeNull();
+    await restarted.setSessionUploads({ tenant: TENANT, originId: ORIGIN, sessions: [turns[0]!], enabled: true });
+    expect(await restarted.committedWriteToken(input)).toBeNull();
+
+    const next = claimInput("new-generation", [rec("r1", 2)]);
+    const nextClaim = await claimed(restarted, next);
+    await restarted.commit(commitOf(next, nextClaim.claimToken));
+    expect(await restarted.committedWriteToken(next)).toBe(nextClaim.claimToken);
+    await restarted.resetUploadedSessions(TENANT, "publication-reset");
+    expect(await restarted.committedWriteToken(next)).toBeNull();
+  });
+
   test("batch_conflict: a reused batch id with other content, pending or committed", async () => {
     const store = fresh();
     const ledger = ledgerOn(store);

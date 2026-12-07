@@ -51,6 +51,10 @@ BEGIN
  IF to_regclass('sessions.session_erasure_writes') IS NULL THEN
   v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE fn NOT LIKE 'sessions.ingest\_operator\_runtime\_%');
  END IF;
+ -- The candidate table and registration RPC are installed and removed together.
+ IF to_regclass('sessions.ingest_direct_turn_candidates') IS NULL THEN
+  v_allowed:=array_remove(v_allowed,'sessions.ingest_direct_turn_register_objects_origin(jsonb,text,text)');
+ END IF;
  SELECT array_agg(to_regprocedure(fn)::oid) INTO v_oids FROM unnest(v_allowed) fn;
  IF cardinality(v_oids)<>cardinality(v_allowed) OR array_position(v_oids,NULL) IS NOT NULL
  THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='acquisition installer RPC missing';END IF;

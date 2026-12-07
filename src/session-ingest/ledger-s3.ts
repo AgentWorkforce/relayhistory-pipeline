@@ -532,7 +532,7 @@ function storeFailure(error: unknown): LedgerUnavailableError {
   return new LedgerUnavailableError("ledger_store_error");
 }
 
-async function readDoc<T>(store: ObjectStore, key: string, valid: (v: unknown) => v is T, invalidCode: string): Promise<{ doc: T; version: ObjectVersion } | null> {
+async function readDoc<T>(store: Pick<ObjectStore, "getObject">, key: string, valid: (v: unknown) => v is T, invalidCode: string): Promise<{ doc: T; version: ObjectVersion } | null> {
   let raw: Uint8Array, version: ObjectVersion;
   try {
     const got = await store.getObject(objectKey(key));
@@ -547,6 +547,28 @@ async function readDoc<T>(store: ObjectStore, key: string, valid: (v: unknown) =
   // Fail closed: an unreadable ledger object is a retry, never an empty one.
   if (!valid(value)) throw new LedgerUnavailableError(invalidCode);
   return { doc: value, version };
+}
+
+/** Only object reads are needed to establish authority. The Worker's Locker store implements this port. */
+export type MarkerReader = Pick<ObjectStore, "getObject">;
+
+async function readOrgFenceAuthority(store: MarkerReader, keyRoot: string, orgId: string): Promise<boolean> {
+  if (await readDoc(store, fenceAuthorityStopKey(keyRoot), validFenceAuthorityStop, "ledger_fence_authority_stopped"))
+    throw new LedgerUnavailableError("ledger_fence_authority_stopped");
+  const org = await readDoc(store, orgFenceAuthorityKey(keyRoot, orgId), validOrgFenceAuthority, "ledger_fence_authority_invalid");
+  if (org && org.doc.orgId !== orgId) throw new LedgerUnavailableError("ledger_fence_authority_org_mismatch");
+  return org !== null;
+}
+
+/** Direct turns require a fresh check of their own org marker, including on a replay. */
+export async function requireOrgFenceAuthority(store: MarkerReader, keyRoot: string, orgId: string): Promise<void> {
+  try {
+    assertTenantSegment(keyRoot, orgId);
+  } catch {
+    throw new LedgerUnavailableError("ledger_tenant_not_a_segment");
+  }
+  if (!(await readOrgFenceAuthority(store, keyRoot, orgId)))
+    throw new LedgerUnavailableError("ledger_fence_authority_missing");
 }
 
 /** Create-only (no version) or compare-and-swap. false: lost the race (re-read and retry). */
@@ -668,6 +690,8 @@ export interface S3LedgerOptions {
    * reads, so it adds a request but no serial round trip. Default false: no extra request, byte-identical to before.
    */
   logModeGuard?: boolean;
+  /** Direct publication can recover an exact pending attempt whose indexes landed before its batch CAS. */
+  recoverPendingWrite?: true;
   /**
    * true: a reset only BEGINS (records the request id, resets + 1, lastResetAtMs: one fence CAS) and answers at
    * once; it never lists owner stubs. For a caller with a hard subrequest budget (the Worker's fence mirror,
@@ -931,7 +955,12 @@ export function s3LedgerObjects(store: ObjectStore, keyRoot: string, opts: Omit<
   return { attempts, parallel, backoff, nowMs, keysFor, readFence, editFence, readIndex, mergeIndex, mergeIndexBatches, readOwner, registerOwner, listOwners, writeRearm, readBatch, readShards };
 }
 
-export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOptions = {}): Ledger {
+export interface S3IngestLedger extends Ledger {
+  /** The exact committed write attempt, if its S3 fence generation is still eligible for recovery. */
+  committedWriteToken(input: ClaimInput): Promise<string | null>;
+}
+
+export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOptions = {}): S3IngestLedger {
   if (opts.acceptanceMode === "buffered") throw new LedgerUnavailableError("ledger_s3_mode_refused");
   const io = s3LedgerObjects(store, keyRoot, opts);
   const { attempts, parallel, backoff, nowMs, keysFor, readFence, editFence, readIndex, mergeIndex, readOwner, registerOwner, writeRearm } = io;
@@ -962,13 +991,8 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
     if (opts.fenceAuthority !== "required") return;
     const now = nowMs();
     if (now < (authorityUntil.get(orgId) ?? -Infinity)) return;
-    // The deployment-wide stop first: present (valid or not) refuses every org.
-    if (await readDoc(store, fenceAuthorityStopKey(keyRoot), validFenceAuthorityStop, "ledger_fence_authority_stopped"))
-      throw new LedgerUnavailableError("ledger_fence_authority_stopped");
-    const org = await readDoc(store, orgFenceAuthorityKey(keyRoot, orgId), validOrgFenceAuthority, "ledger_fence_authority_invalid");
-    if (org) {
-      if (org.doc.orgId !== orgId) throw new LedgerUnavailableError("ledger_fence_authority_org_mismatch");
-    } else if (!(await readDoc(store, fenceAuthorityKey(keyRoot), validFenceAuthority, "ledger_fence_authority_invalid"))) {
+    if (!(await readOrgFenceAuthority(store, keyRoot, orgId))
+      && !(await readDoc(store, fenceAuthorityKey(keyRoot), validFenceAuthority, "ledger_fence_authority_invalid"))) {
       throw new LedgerUnavailableError("ledger_fence_authority_missing");
     }
     if (opts.ledgerHome) {
@@ -1213,7 +1237,8 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
           try { await finishResets(keys); finished = true; } catch (error) { if (!(error instanceof LedgerUnavailableError)) throw error; }
           if (finished) { await backoff(attempt); continue; }
         }
-        const judged = judge(input, keys, fence, await readShards(input, keys, liveRecords(input, fence)));
+        const shards = await readShards(input, keys, liveRecords(input, fence));
+        const judged = judge(input, keys, fence, shards);
         if (judged.twins > 0) return { kind: "revision_conflict", conflicts: judged.conflicts, count: judged.twins };
         const pairs = batchPairs(input.sessions, input.records);
         if (!judged.fast) {
@@ -1237,9 +1262,24 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
           })) { await backoff(attempt); continue; }
         }
         // (d) The claim; committed at once when nothing needs writing (replay_fast).
-        const token = judged.fast ? null : newToken();
         const epochs: Record<string, number> = {};
         for (const [s, id] of pairs) { const k = sessionKeyHash(s, id); epochs[k] = fenceEpoch(fence, input.originId, k); }
+        const prior = stored?.doc;
+        // A lost batch CAS after the index merges must retain its staged SQL
+        // candidate. Higher or merely equal numeric revisions are insufficient.
+        const recoverPrior = opts.recoverPendingWrite === true && judged.fast && judged.deleted.length === 0
+          && prior?.claimToken && prior.receiptId === input.receiptId
+          && prior.resets === fence.resets && fence.resetsCompleted === fence.resets
+          && fence.version >= prior.fenceVersion && (prior.fenceInstance === null || prior.fenceInstance === instanceOf(read))
+          && Object.keys(prior.epochs).length === pairs.length
+          && Object.entries(epochs).every(([key, epoch]) => Object.hasOwn(prior.epochs, key) && prior.epochs[key] === epoch)
+          && input.records.every((record) => {
+            const shard = shards.get(keys.revisions(input.originId, record.recordId))!;
+            const row = own(shard, record.recordId);
+            return row && !entryForgotten(fence, input.originId, row)
+              && row[0] === record.revision && row[1] === record.revisionId && row[2] === record.digest;
+          });
+        const token = judged.fast ? recoverPrior ? prior!.claimToken : null : newToken();
         const doc: BatchDoc = { v: 1, originId: input.originId, batchId: input.batchId, digest: input.batchDigest, receiptId: input.receiptId,
           state: judged.fast ? "committed" : "pending", claimToken: token, fenceVersion: fence.version, fenceInstance: instanceOf(read), resets: fence.resets, epochs };
         // A lost create or CAS is a concurrent claim of this batch id: answer as a retry would.
@@ -1249,6 +1289,35 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
         return { kind: stored ? "resume" : "claimed", claimToken: token!, ...base };
       }
       throw new LedgerUnavailableError("ledger_batch_contended");
+    },
+
+    async committedWriteToken(input) {
+      checkClaimInput(input);
+      const keys = keysFor(input.tenant);
+      await requireFenceAuthority(input.tenant.orgId);
+      const [stored, mode] = await Promise.all([
+        io.readBatch(keys.batch(input.originId, input.batchId)),
+        logModeRead(input.tenant, input.originId),
+      ]);
+      if (mode) throw new LedgerUnavailableError("ledger_stream_log_mode");
+      const claim = stored?.doc;
+      if (!claim || claim.state !== "committed" || !claim.claimToken) return null;
+      if (claim.originId !== input.originId || claim.batchId !== input.batchId
+        || claim.digest !== input.batchDigest || claim.receiptId !== input.receiptId) return null;
+      const read = await readFence(keys.fence);
+      const fence = admissionView(read);
+      if (fence.version < claim.fenceVersion || claim.resets !== fence.resets
+        || fence.resetsCompleted !== fence.resets || hasPendingReset(fence)
+        || (claim.fenceInstance !== null && claim.fenceInstance !== instanceOf(read))) return null;
+      const pairs = batchPairs(input.sessions, input.records);
+      if (pairs.length !== Object.keys(claim.epochs).length) return null;
+      const deleted = new Set(admissionDeletedPairs(fence, input.originId).map(([source, sessionId]) => pairId(source, sessionId)));
+      for (const [source, sessionId] of pairs) {
+        const key = sessionKeyHash(source, sessionId);
+        if (!Object.hasOwn(claim.epochs, key) || claim.epochs[key] !== fenceEpoch(fence, input.originId, key)
+          || deleted.has(pairId(source, sessionId))) return null;
+      }
+      return claim.claimToken;
     },
 
     async commit(input: CommitInput): Promise<CommitResult> {

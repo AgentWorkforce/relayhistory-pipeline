@@ -29,7 +29,15 @@
  * another tenant nor make one row's record replace another's.
  */
 import { createHash } from "node:crypto";
+import { canonicalJson, type PreparedDeliveryRecord } from "./vendor/delivery/prepare.ts";
 import { DeliveryError, DELIVERY_MAPPING_VERSION, MAX_DELIVERY_RECORDS, type HistoryExportBatch } from "./vendor/delivery/delivery-contracts.ts";
+
+/** A receipt binds the revision ID as well as the already-scrubbed record. */
+export function directTurnRevisionProof(record: PreparedDeliveryRecord): string {
+  return createHash("sha256").update(canonicalJson([
+    record.origin_id, record.record_id, record.revision, record.revision_id, record.payload,
+  ])).digest("hex");
+}
 
 export const TURN_KIND = "conversation_turn";
 export const TURN_ORIGIN_ID = "relayhistory:conversation_turns:v1";

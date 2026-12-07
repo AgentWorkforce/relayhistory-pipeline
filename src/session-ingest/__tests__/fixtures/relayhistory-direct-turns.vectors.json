@@ -1,0 +1,39 @@
+{
+  "batchFixture": "relayhistory-turn-batch.json",
+  "senderCommit": "5797b277765234412245120bd6f64ae2050c079c",
+  "testOnlySigningKey": "test-only-g6-signing-key",
+  "signedAtSeconds": 1793000000,
+  "identity": {
+    "userId": "user-a",
+    "orgId": "org-a",
+    "workspaceId": "ws-a",
+    "scopes": ["rth:sync"]
+  },
+  "identityHeader": "eyJ1c2VySWQiOiJ1c2VyLWEiLCJvcmdJZCI6Im9yZy1hIiwid29ya3NwYWNlSWQiOiJ3cy1hIiwic2NvcGVzIjpbInJ0aDpzeW5jIl19",
+  "capability": {
+    "method": "GET",
+    "path": "/v1/turns/capabilities",
+    "signature": "t=1793000000,v1=121eb5594a16202d14468ea15b2ddd80be4136cb15419dfdd3e8b2197ee6cc5e",
+    "status": 204,
+    "headers": {
+      "x-relay-turn-fence": "registered-v1",
+      "x-relay-turn-storage": "s3-canonical-v1"
+    }
+  },
+  "write": {
+    "method": "POST",
+    "path": "/v1/turns/batches",
+    "signature": "t=1793000000,v1=1247da3b2b66aa3be492aa69a581e7488168b09676444ff8e487934f4832f54c",
+    "receipt": {
+      "protocolVersion": 1,
+      "receiptId": "rhr_1128bd590e1580523187fabe844308cf8a650adaf975937fb917ed60d644d1fa",
+      "batchId": "turns:fixture",
+      "acceptedRevisionIds": [
+        "turnrev:50e10b1e2d96145aaa8e3e88d2c82055:1793000000000001",
+        "turnrev:0e7c19a00ecc7173fcd7f3a851ae053e:1793000000000002"
+      ],
+      "unsupportedRevisionIds": [],
+      "acceptanceLevel": "durable"
+    }
+  }
+}

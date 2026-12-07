@@ -751,6 +751,10 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     evidence: "function sessions.session_neon_free_for(text,text) for the hosted turns frozen-source proof",
     sql: "SELECT to_regprocedure('sessions.session_neon_free_for(text,text)') IS NOT NULL AS applied",
   },
+  "upstream:20261207054021_direct_turns_origin_candidates.sql": {
+    evidence: "origin-bound direct-turn candidates and their scoped base, registration and publication functions",
+    sql: "SELECT to_regclass('sessions.ingest_direct_turn_candidates') IS NOT NULL AND to_regclass('sessions.ingest_direct_turn_fanout') IS NOT NULL AND to_regprocedure('sessions.ingest_direct_turn_arm_scope(jsonb)') IS NOT NULL AND to_regprocedure('sessions.ingest_direct_turn_fanout_claim(jsonb)') IS NOT NULL AND to_regprocedure('sessions.ingest_direct_turn_fanout_finish(jsonb)') IS NOT NULL AND to_regprocedure('sessions.ingest_direct_turn_snapshot(jsonb)') IS NOT NULL AND to_regprocedure('sessions.ingest_direct_turn_check_scope(jsonb)') IS NOT NULL AND to_regprocedure('sessions.ingest_direct_turn_capability(jsonb)') IS NOT NULL AND to_regprocedure('sessions.ingest_direct_turn_base_origin(jsonb,text,text)') IS NOT NULL AND to_regprocedure('sessions.ingest_direct_turn_register_objects_origin(jsonb,text,text)') IS NOT NULL AND to_regprocedure('sessions.ingest_direct_turn_publish_origin(jsonb,text,text)') IS NOT NULL AS applied",
+  },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",
     sql: "SELECT to_regprocedure('sessions.coordination_advisor_write_facts_v1(text,text,timestamptz,timestamptz,text,integer)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisories_recent_v1(text,text,timestamptz)') IS NOT NULL AS applied",

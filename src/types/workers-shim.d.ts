@@ -21,6 +21,12 @@ declare interface ExecutionContext {
   passThroughOnException(): void;
   props: unknown;
 }
+declare module "cloudflare:workers" {
+  export abstract class WorkerEntrypoint<Env> {
+    protected env: Env;
+    protected ctx: ExecutionContext;
+  }
+}
 declare interface MessageBatch<Body = unknown> {
   readonly queue: string;
   readonly messages: readonly Message<Body>[];

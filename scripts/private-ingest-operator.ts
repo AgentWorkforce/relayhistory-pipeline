@@ -950,7 +950,7 @@ export function assertOperatorSnapshot(
       refuse("native_resource_props");
     if (id === "session-ingest") {
       assertPrivateWorker(props, () => refuse("native_private_worker"));
-      if (props.main !== "src/session-ingest/worker.ts")
+      if (props.main !== "src/session-ingest/cloudflare-worker.ts")
         refuse("native_worker_entrypoint");
       assertNoSecretLiterals(props.env, () =>
         refuse("native_secret_literal"),

@@ -146,6 +146,10 @@ import type { AnalyticsPort } from "../shared/analytics.ts";
 import { WORKER_LIMITS } from "../shared/analytics-export.ts";
 import { ingestLedgerMode, s3ControlMirror } from "./ledger-s3.ts";
 import { AnalyticsConfigError, analyticsConfig, analyticsCounterFields, createAnalyticsSink, type AnalyticsConfig } from "../shared/analytics-config.ts";
+import { SemanticPostgresExecutor } from "../search-features/semantic-copy-postgres.ts";
+import { directTurnsRuntime } from "./direct-turns-runtime.ts";
+import { DIRECT_TURNS_FLAG, receiveDirectTurns } from "./direct-turns.ts";
+import { s3PublicationOrigin } from "./publication-origin.ts";
 
 interface QueueLike<T> {
   send(body: T): Promise<void>;
@@ -153,6 +157,8 @@ interface QueueLike<T> {
 }
 
 export interface IngestWorkerEnv {
+  /** Private service entrypoint only. Exactly "true" enables direct turns. */
+  [DIRECT_TURNS_FLAG]?: string;
   /** Unset / "ts" (default): the TypeScript scrubber. "wasm": the pinned relayscrubber module only (docs/scrub-engine.md). */
   SCRUB_ENGINE?: string;
   HYPERDRIVE?: { connectionString: string };
@@ -532,13 +538,14 @@ function custodySourceOf(env: IngestWorkerEnv): string {
   return env.INGEST_CUSTODY_SOURCE?.trim() || "relayhistory";
 }
 
-function store(s: IngestSettings): ObjectStore {
+function store(s: IngestSettings, fetcher?: typeof fetch): ObjectStore {
   return createS3Store({
     bucket: s.bucket,
     region: s.region,
     credentials: { accessKeyId: s.accessKeyId, secretAccessKey: s.secretAccessKey },
     serverSideEncryption: "aws:kms",
     sseKmsKeyId: s.kmsKeyArn,
+    ...(fetcher ? { fetch: fetcher } : {}),
   });
 }
 
@@ -796,6 +803,45 @@ const NOT_CONFIGURED = () =>
   Response.json({ error: { code: "not_configured", message: "the session ingest is not configured yet" }, correlationId: "" }, { status: 503, headers: { "retry-after": "60" } });
 
 const zstd = (bytes: Uint8Array) => new Uint8Array(zstdDecompressSync(bytes));
+
+/** The named service binding shares the existing hosted writer identity. */
+export async function hostedDirectTurnsFetch(request: Request, env: IngestWorkerEnv, ctx: Ctx): Promise<Response> {
+  const signal = AbortSignal.any([request.signal, AbortSignal.timeout(24_000)]);
+  const deadline = Date.now() + 24_000;
+  let pool: pg.Pool | undefined;
+  try {
+    return await receiveDirectTurns(request, env[DIRECT_TURNS_FLAG], async () => {
+      const settings = await ingestSettings(env);
+      if (!settings?.expectedGeneration || !settings.s3FenceMirror
+        || (!settings.httpAdmissionStoppedOrgs && !settings.httpAdmissionStoppedByMarker)
+        || settings.subrequestCap === undefined || settings.subrequestCap < 50 || !(await scrubEngineReady(env))) return null;
+      signal.throwIfAborted();
+      // Leave room for the three Secrets Store reads, Hyperdrive and a bounded cancel.
+      let remaining = settings.subrequestCap - 6;
+      const fetcher = ((input, init) => {
+        signal.throwIfAborted();
+        if (--remaining < 0) throw new Error("direct_turns_subrequest_budget");
+        return fetch(input, {
+          ...init, redirect: "error", signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal,
+        });
+      }) as typeof fetch;
+      pool = new pg.Pool({ connectionString: env.HYPERDRIVE!.connectionString, max: 1, connectionTimeoutMillis: 1000 });
+      pool.on("error", (error: Error) => log.error("session ingest direct turns db error", dbClientErrorFields(error)));
+      const sql = new SemanticPostgresExecutor(pool);
+      const run: Run = (text, params) => sql.queryBounded(text, params, {
+        signal, deadline: Math.min(deadline, Date.now() + 1800),
+      });
+      const origin = s3PublicationOrigin({ provider: "s3", bucket: settings.bucket, region: settings.region, keyRoot: settings.keyRoot });
+      return directTurnsRuntime({
+        signingKey: settings.signingKey, run, signal, store: store(settings, fetcher),
+        stoppedOrgs: settings.httpAdmissionStoppedOrgs, stoppedByMarker: settings.httpAdmissionStoppedByMarker,
+        target: { ...origin, origin, generation: settings.expectedGeneration },
+      });
+    }, signal);
+  } finally {
+    if (pool) ctx.waitUntil(pool.end().catch(() => {}));
+  }
+}
 
 export default {
   async fetch(request: Request, env: IngestWorkerEnv, ctx: Ctx): Promise<Response> {
