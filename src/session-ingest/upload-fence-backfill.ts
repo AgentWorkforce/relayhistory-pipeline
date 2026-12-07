@@ -489,20 +489,28 @@ const int = (v: unknown): number | undefined => {
  * it runs. A throw from it fails the read like any other.
  */
 export interface FingerprintCursor { text: string; params: unknown[]; fetchRows: number; onRows: (rows: Record<string, unknown>[]) => void }
-export async function readBackfillFingerprint(sql: BackfillSql, orgs: readonly string[],
-  opts: { statementTimeoutMs?: number; extra?: [string, unknown[]][]; cursors?: readonly FingerprintCursor[] } = {}):
-  Promise<{ fingerprint: BackfillFingerprint; extra: Record<string, unknown>[][] }> {
-  const timeout = opts.statementTimeoutMs ?? 600_000;
+/** The backfill and marker tools use the same bounded, read-only snapshot. */
+export async function inBackfillReadSnapshot<T>(sql: BackfillSql, read: () => Promise<T>, timeout = 600_000): Promise<T> {
   if (!Number.isInteger(timeout) || timeout < 1_000 || timeout > 600_000) throw new Error("backfill_statement_timeout_invalid");
-  if (orgs.length === 0 || !orgs.every((o) => ORG.test(o))) throw new Error("backfill_org_invalid");
-  if ((opts.cursors ?? []).some((c) => !Number.isInteger(c.fetchRows) || c.fetchRows < 1 || c.fetchRows > SLOT_FETCH_ROWS_MAX))
-    throw new Error("backfill_fetch_rows_invalid");
-  const list = [...orgs];
   await sql.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
   try {
     if ((await sql.query("SHOW transaction_read_only")).rows[0]?.transaction_read_only !== "on") throw new Error("backfill_not_read_only");
     await sql.query(`SET LOCAL statement_timeout = ${timeout}`);
     await sql.query("SET LOCAL plan_cache_mode = force_custom_plan");
+    return await read();
+  } finally {
+    await sql.query("ROLLBACK").catch(() => {});
+  }
+}
+
+export async function readBackfillFingerprint(sql: BackfillSql, orgs: readonly string[],
+  opts: { statementTimeoutMs?: number; extra?: [string, unknown[]][]; cursors?: readonly FingerprintCursor[] } = {}):
+  Promise<{ fingerprint: BackfillFingerprint; extra: Record<string, unknown>[][] }> {
+  if (orgs.length === 0 || !orgs.every((o) => ORG.test(o))) throw new Error("backfill_org_invalid");
+  if ((opts.cursors ?? []).some((c) => !Number.isInteger(c.fetchRows) || c.fetchRows < 1 || c.fetchRows > SLOT_FETCH_ROWS_MAX))
+    throw new Error("backfill_fetch_rows_invalid");
+  const list = [...orgs];
+  return inBackfillReadSnapshot(sql, async () => {
     const q = async (text: string, params: unknown[]) => (await sql.query(scopedSql(text, true), params)).rows;
     const revs = await q(FINGERPRINT_REVISIONS, [list]), owns = await q(FINGERPRINT_OWNERSHIP, [list]), slots = await q(FINGERPRINT_SLOTS, [list]);
     const extra: Record<string, unknown>[][] = [];
@@ -522,9 +530,7 @@ export async function readBackfillFingerprint(sql: BackfillSql, orgs: readonly s
     const [rc, mx, rh, oc, oh, sc, sr, sh] = v as number[];
     return { fingerprint: { revisions_count: rc!, revisions_max_updated_ms: mx!, revisions_hash: rh!, ownership_count: oc!, ownership_hash: oh!,
       slots_owned_count: sc!, slots_revision_sum: sr!, slots_hash: sh! }, extra };
-  } finally {
-    await sql.query("ROLLBACK").catch(() => {});
-  }
+  }, opts.statementTimeoutMs);
 }
 
 async function mapLimit<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {

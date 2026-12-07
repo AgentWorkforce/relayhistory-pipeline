@@ -7,7 +7,7 @@
  *
  * Writes `<keyRoot>/.ledger/fence-authority/<org>.json` (ledger-s3.ts OrgFenceAuthorityDoc), the object admission
  * (ledger-s3 requireFenceAuthority) and the drain (buffered-drain.ts step 0b) read first for the org. Order: the
- * marker comes AFTER the org's catch-up and BEFORE its drain-execute, because the drain writes nothing of an org
+ * buffered marker comes AFTER the org's catch-up and BEFORE its drain-execute, because the drain writes nothing of an org
  * without a valid marker (buffered-drain.ts:18-21, :539-556) and the drain's catch-up must still be under 3 h old.
  *
  * What makes each marker field true (ledger-s3.ts:284-310), and how this tool knows it:
@@ -20,7 +20,7 @@
  *       (`marker_sql_moved` otherwise), and no upload_deletions / upload_resets row of the scope is stamped at or after
  *       the catch-up's created_at minus BACKLOG_OPS_CATCHUP_MARGIN_MS (`marker_sql_controls_moved`), both in one
  *       read-only snapshot. A control, an admission or any other SQL writer after the stop therefore refuses, and the
- *       operator reruns the catch-up.
+ *       operator reruns the catch-up. Empty-ledger runs instead prove there is no SQL history to backfill.
  *   revisionLayout "4096"   PROVEN here, two ways, through the same routed store the backfill and the drain use:
  *       (a) revision-reshard.ts verify (read-only): every LEGACY (64-shard) entry is in the new layout (missing,
  *       invalid and failed 0, else `revision_layout_unverified`); and (b) the revision POPULATION (verifyRevisionPopulation):
@@ -35,10 +35,10 @@
  *       the backfill would call invalid: `revision_population_invalid`. A genuine zero passes with no shard read.
  *       Cross-check with the receipts: the distinct population may not exceed what the FULL and the catch-up merged
  *       (`revisions.merged`, entry inputs: duplicates per record collapse into one entry), else
- *       `revision_population_mismatch`. One org per run (`marker_scope_multi`): the receipts' counts are scope-wide.
+ *       `revision_population_mismatch`. The sum of per-org populations must fit the receipts' scope-wide counts.
  *       Memory: the rows are read through server-side cursors in that snapshot (FETCH batches) and kept compact
  *       (PopulationRows: per row only what the proof uses), then judged one shard at a time; above
- *       MARKER_POPULATION_MAX_ROWS rows of either kind the org refuses `revision_population_too_large`.
+ *       MARKER_POPULATION_MAX_ROWS rows of either kind in the scope refuses `revision_population_too_large`.
  *   rearmSweeper "live"   PROVEN here: rearm-sweeper-receipt.ts freshSweeperPass per org, against the serving sweeper's
  *       expectation from the execute environment's protected variables (never from the store): `rearm_sweeper_unproven`
  *       otherwise. Caveat (freshSweeperPass): a receipt is evidence only where no other principal can write
@@ -53,8 +53,8 @@
  *       second (no control after the catch-up). The receipt records the attestation.
  *
  * Run: the deployment-wide stop `.ledger/fence-authority/.stop.json` present, valid or not, refuses every org; then the
- * SQL proof once (a scope-wide refusal refuses every org with its code). Per org, in order (a refusal stops that org
- * only, with a closed code; the run exits nonzero if any org refused):
+ * SQL proof once, then preflight each org before publishing. A preflight refusal blocks all PUTs. Late refusals
+ * and confirmed writes are recorded by org index. The run exits nonzero if any org refused.
  *   1. read the org's marker (at most 64 KB): absent -> continue; present, valid and naming the org -> `present`
  *      (nothing to do, not a refusal); present otherwise (not JSON, wrong shape, another org, too large) ->
  *      `marker_invalid_present`.
@@ -100,6 +100,11 @@
  * conservative-S3 argument above. With the mirror OFF a narrowing control would land in SQL alone, but then the
  * marker's controlMirror field is false from the start, which is the attestation, not the race.
  *
+ * A run is scoped to at most 64 orgs. For a buffered scope the catch-up fingerprint covers the exact set, and
+ * the layout, population and controls checks run separately per org. An empty-ledger run substitutes one SQL
+ * snapshot proving no scoped org has batch rows, stage intents or state needing backfill. Both paths
+ * preflight the full scope before the first create-only PUT and keep the same stop, sweeper and readback checks.
+ *
  * Counts and closed codes only in the summary: no org id, key or bucket (the receipt is echoed to a public log).
  */
 import { isObjectStoreError, objectKey, type ObjectStore } from "../shared/vendor.ts";
@@ -108,14 +113,15 @@ import { checkIndexEntryInput, fenceAuthorityStopKey, hasPendingReset, isDeleted
 import type { LedgerRecord } from "./ledger.ts";
 import { reshardRevisions, type ReshardSummary } from "./revision-reshard.ts";
 import { freshSweeperPass, REARM_RECEIPT_FUTURE_SKEW_MS, type FreshSweeperPassRefusal, type RearmPassExpectation, type RearmPassReceipt } from "./rearm-sweeper-receipt.ts";
-import { backfillUserQueries, readBackfillFingerprint, type BackfillFingerprint, type BackfillSql } from "./upload-fence-backfill.ts";
-import { BACKLOG_OPS_CATCHUP_MARGIN_MS, BACKLOG_OPS_FINGERPRINT_FIELDS, BACKLOG_OPS_FRESH_BACKFILL_MS, MARKER_ATTESTATIONS, MARKER_ATTEST_CLAUSE,
+import { backfillUserQueries, readBackfillFingerprint, inBackfillReadSnapshot, type BackfillFingerprint, type BackfillSql } from "./upload-fence-backfill.ts";
+import { BACKLOG_OPS_CATCHUP_MARGIN_MS, BACKLOG_OPS_FINGERPRINT_FIELDS, BACKLOG_OPS_MAX_ORGS, BACKLOG_OPS_FRESH_BACKFILL_MS, MARKER_ATTESTATIONS, MARKER_ATTEST_CLAUSE,
   type MarkerAttestation } from "./backlog-ops.ts";
 
 /** The deployment facts the dispatcher attests on an execute (the contract owns them: backlogOpsConfirmation `ATTEST`). */
 export { MARKER_ATTESTATIONS, MARKER_ATTEST_CLAUSE, type MarkerAttestation };
 
 export const MARKER_ORG_CODES = [
+  "marker_sql_not_empty", "marker_cohort_refused", "marker_prewrite_failed",
   "fence_authority_stopped", "marker_sql_moved", "marker_sql_controls_moved", "marker_invalid_present", "marker_unreadable",
   "rearm_sweeper_unproven", "marker_controls_pending", "marker_controls_unreadable", "revision_layout_unverified", "revision_layout_unreadable", "revision_layout_incomplete",
   "revision_population_mismatch", "revision_population_too_large", "revision_population_invalid",
@@ -138,11 +144,13 @@ export interface MarkerSummary {
   /** Execute: markers this run wrote. */
   orgs_written: number;
   orgs_refused: number;
+  /** Results in sorted scope order, named org_0 through org_63. Contains no org ids. */
+  org_results: Record<string, OrgVerdict>;
   refused_codes: Record<MarkerOrgCode, number>;
   /** The deployment-wide stop at the run's start: always `absent` on a run that reached the orgs. */
   stop: "absent" | "present";
-  /** The SQL proof: `unchanged` (fingerprint equal, no control since the catch-up), or why not. */
-  sql: "unchanged" | "moved" | "controls_moved" | "not_run";
+  /** The SQL proof: unchanged since the catch-up, empty on the fast path, or why it refused. */
+  sql: "unchanged" | "moved" | "controls_moved" | "empty" | "not_empty" | "not_run";
   /** What the dispatcher attested (execute: all true, or the run refuses before any read). */
   attested: Record<MarkerAttestation, boolean>;
   /** Why freshSweeperPass refused, per reason (counts). */
@@ -227,7 +235,14 @@ export interface PopulationSummary {
 }
 
 /** What the credential step proved from the bound catch-up's receipt, and the serving sweeper's expectation. */
+export interface EmptyMarkerEvidence {
+  emptyLedger: true;
+  rearm: RearmPassExpectation;
+  rearmMaxAgeMs: number;
+}
+
 export interface MarkerEvidence {
+  emptyLedger?: false;
   /** The catch-up receipt's input fingerprint (every BACKLOG_OPS_FINGERPRINT_FIELDS a non-negative safe integer). */
   fingerprint: BackfillFingerprint;
   /** The revision entries the FULL and the catch-up merged (their receipts' `revisions.merged`, summed). */
@@ -249,16 +264,16 @@ export interface MarkerRunOptions {
   attested: readonly string[];
   /** Read-only owner database (default_transaction_read_only on); the SQL proof runs in one READ ONLY transaction. */
   sql: BackfillSql;
-  evidence: MarkerEvidence;
+  evidence: MarkerEvidence | EmptyMarkerEvidence;
   now?: () => number;
   /** The read-only reshard verify for one org (tests); default revision-reshard.ts reshardRevisions with verify. */
   verify?: (org: string) => Promise<ReshardSummary>;
   /** freshSweeperPass (tests); default rearm-sweeper-receipt.ts. */
   sweeperPass?: typeof freshSweeperPass;
   /**
-   * Execute only: awaited after every other pre-write read and BEFORE the final freshness check (writeAt), so nothing it
+   * Execute only: awaited after the stop and sweeper reads and BEFORE the final freshness check (writeAt), so nothing it
    * awaits can carry the clock past the deadline or the receipt's age unnoticed. The tool passes its ledger-home fork
-   * guard here. A throw aborts the run (nothing written) with that error.
+   * guard here. A failure stops the remaining PUTs. Earlier cohort writes stay recorded in the receipt.
    */
   preWrite?: () => Promise<void>;
   concurrency?: number;
@@ -478,6 +493,26 @@ export const MARKER_CONTROLS_SQL = `
 SELECT coalesce(floor(extract(epoch FROM (SELECT max(deleted_at) FROM sessions.upload_deletions WHERE org_id = ANY($1::text[]))) * 1000), 0)::bigint AS deletion_ms,
        coalesce(floor(extract(epoch FROM (SELECT max(reset_at) FROM sessions.upload_resets WHERE org_id = ANY($1::text[]))) * 1000), 0)::bigint AS reset_ms`;
 
+/**
+ * The fence backfill enumerates every user with an ingest_batches row, including canonical receipts.
+ * Check every batch state, even unowned slots and any stage intent (including preparing/retired).
+ * Historical SQL-only resets or deletions must go through the full backfill too.
+ * Every EXISTS can stop at the first match and uses the org-scoped indexes.
+ */
+export const MARKER_EMPTY_ORGS_SQL = `
+SELECT NOT (
+  EXISTS (SELECT 1 FROM sessions.ingest_batches WHERE org_id = o.org_id)
+  OR EXISTS (SELECT 1 FROM sessions.ingest_stage_intents WHERE org_id = o.org_id)
+  OR EXISTS (SELECT 1 FROM sessions.ingest_lazy_native_slots WHERE org_id = o.org_id)
+  OR EXISTS (SELECT 1 FROM sessions.ingest_record_revisions WHERE org_id = o.org_id)
+  OR EXISTS (SELECT 1 FROM sessions.ingest_session_ownership WHERE org_id = o.org_id)
+  OR EXISTS (SELECT 1 FROM sessions.upload_deletions WHERE org_id = o.org_id)
+  OR EXISTS (SELECT 1 FROM sessions.upload_resets WHERE org_id = o.org_id)
+) AS empty
+FROM unnest($1::text[]) WITH ORDINALITY AS o(org_id, position)
+ORDER BY o.position`;
+
+
 type Read = { kind: "absent" } | { kind: "present"; bytes: Uint8Array } | { kind: "too_large" };
 /** A key, at most MARKER_READ_MAX_BYTES (more is `too_large`, never read further). */
 async function readKey(store: ObjectStore, key: string): Promise<Read> {
@@ -516,7 +551,7 @@ const validFingerprint = (f: unknown): f is BackfillFingerprint => !!f && typeof
   Object.keys(f).length === BACKLOG_OPS_FINGERPRINT_FIELDS.length &&
   BACKLOG_OPS_FINGERPRINT_FIELDS.every((k) => num((f as Record<string, unknown>)[k]) !== undefined && typeof (f as Record<string, unknown>)[k] === "number");
 
-type OrgVerdict = { verdict: "ready" | "present" | "written" } | { verdict: "refused"; code: MarkerOrgCode; rearm?: RearmReason };
+export type OrgVerdict = { verdict: "ready" | "present" | "written" } | { verdict: "refused"; code: MarkerOrgCode; rearm?: RearmReason };
 
 type SweeperProof = { ok: true; receipt: RearmPassReceipt } | { ok: false; refused: OrgVerdict };
 
@@ -565,7 +600,7 @@ async function readBack(o: MarkerRunOptions, key: string): Promise<Read | undefi
   return undefined;
 }
 
-async function oneOrg(o: MarkerRunOptions, org: string, now: () => number, summary: MarkerSummary,
+async function proveOrg(o: MarkerRunOptions, org: string, now: () => number, summary: MarkerSummary,
   rows: { population: PopulationRows; maxRows: number; users: Record<string, unknown>[] }): Promise<OrgVerdict> {
   const key = orgFenceAuthorityKey(o.keyRoot, org);
   let existing: Read;
@@ -594,7 +629,7 @@ async function oneOrg(o: MarkerRunOptions, org: string, now: () => number, summa
   let controls: ControlsSummary;
   try { controls = await checkOrgControls(o.store, o.keyRoot, org, rows.users, o.concurrency ?? 8); }
   catch { return { verdict: "refused", code: "marker_controls_unreadable" }; }
-  summary.controls = controls;
+  for (const k of Object.keys(controls) as (keyof ControlsSummary)[]) summary.controls[k] += controls[k];
   if (controls.unreadable !== 0) return { verdict: "refused", code: "marker_controls_unreadable" };
   if (controls.pending !== 0) return { verdict: "refused", code: "marker_controls_pending" };
   // The revision population: every record the backfill writes for the org is in its 4096-layout shard.
@@ -604,18 +639,23 @@ async function oneOrg(o: MarkerRunOptions, org: string, now: () => number, summa
   let pop: PopulationSummary;
   try { pop = await verifyRevisionPopulation(o.store, o.keyRoot, org, rows.population, o.concurrency ?? 8); }
   catch { return { verdict: "refused", code: "revision_layout_unreadable" }; }
-  summary.population = pop;
+  for (const k of Object.keys(pop) as (keyof PopulationSummary)[]) summary.population[k] += pop[k];
   // An unresolved control anywhere in the population's fences: the population is not final yet. Wait and rerun.
   if (pop.users_with_pending_controls !== 0) return { verdict: "refused", code: "marker_controls_pending" };
   // The backfill leaves its revisions section incomplete on any invalid row (upload-fence-backfill.ts: revisions complete
   // only with skipped_no_fence + invalid + failed = 0), and the bound FULL and catch-up are complete with SQL unchanged
   // since: a row the backfill would call invalid now means SQL moved or the rules disagree. Either way, refuse.
   if (pop.invalid_rows !== 0) return { verdict: "refused", code: "revision_population_invalid" };
-  if (pop.expected > o.evidence.revisionsWritten) return { verdict: "refused", code: "revision_population_mismatch" };
+  if (!o.evidence.emptyLedger && pop.expected > o.evidence.revisionsWritten)
+    return { verdict: "refused", code: "revision_population_mismatch" };
   if (pop.missing !== 0 || pop.covered !== pop.expected) return { verdict: "refused", code: "revision_layout_incomplete" };
-  if (!o.execute) return { verdict: "ready" };
+  return { verdict: "ready" };
+}
+
+async function writeOrg(o: MarkerRunOptions, org: string, now: () => number): Promise<OrgVerdict> {
+  const key = orgFenceAuthorityKey(o.keyRoot, org);
   // Past the drain's freshness bound the drain could no longer bind this catch-up: never write a marker for it.
-  const deadline = o.evidence.catchupCreatedMs + BACKLOG_OPS_FRESH_BACKFILL_MS;
+  const deadline = o.evidence.emptyLedger ? Infinity : o.evidence.catchupCreatedMs + BACKLOG_OPS_FRESH_BACKFILL_MS;
   // A cheap early check (no further read once it has passed); the binding one is at writeAt below.
   if (now() >= deadline) return { verdict: "refused", code: "marker_deadline_passed" };
   // The stop again, right before the write (it may have been written since the run began).
@@ -665,18 +705,17 @@ async function oneOrg(o: MarkerRunOptions, org: string, now: () => number, summa
 /** The run (header). Throws MarkerRunRefusal for a run-level refusal before any org is touched. */
 export async function runFenceAuthorityMarker(o: MarkerRunOptions): Promise<MarkerSummary> {
   if (!KEY_ROOT.test(o.keyRoot)) refuseRun("marker_key_root");
-  if (o.orgs.length === 0 || o.orgs.length > 64 || !o.orgs.every((g) => ORG_UUID.test(g)) || new Set(o.orgs).size !== o.orgs.length)
+  if (o.orgs.length === 0 || o.orgs.length > BACKLOG_OPS_MAX_ORGS || !o.orgs.every((g) => ORG_UUID.test(g)) || new Set(o.orgs).size !== o.orgs.length)
     refuseRun("marker_scope");
-  // One org per run: the population cross-check binds scope-wide receipt counts to one org's records.
-  if (o.orgs.length !== 1) refuseRun("marker_scope_multi");
+  const orgs = [...o.orgs].sort();
   const attested = Object.fromEntries(MARKER_ATTESTATIONS.map((a) => [a, o.attested.includes(a)])) as Record<MarkerAttestation, boolean>;
   // Exactly the tokens on an execute; none on a dry run (it attests nothing and writes nothing).
   if (o.execute ? (o.attested.length !== MARKER_ATTESTATIONS.length || !MARKER_ATTESTATIONS.every((a) => attested[a])) : o.attested.length !== 0)
     refuseRun("marker_attestation");
   const e = o.evidence;
-  if (!e || !validFingerprint(e.fingerprint) || typeof e.revisionsWritten !== "number" || num(e.revisionsWritten) === undefined ||
-      num(e.catchupCreatedMs) === undefined || e.catchupCreatedMs < 1 ||
-      !Number.isSafeInteger(e.rearmMaxAgeMs) || e.rearmMaxAgeMs < 1 || !e.rearm || typeof e.rearm !== "object")
+  if (!e || (e.emptyLedger !== undefined && typeof e.emptyLedger !== "boolean") || !Number.isSafeInteger(e.rearmMaxAgeMs) || e.rearmMaxAgeMs < 1 || !e.rearm || typeof e.rearm !== "object" ||
+      (e.emptyLedger !== true && (!validFingerprint(e.fingerprint) || typeof e.revisionsWritten !== "number" ||
+        num(e.revisionsWritten) === undefined || num(e.catchupCreatedMs) === undefined || e.catchupCreatedMs < 1)))
     refuseRun("marker_evidence");
   const maxRows = o.populationMaxRows ?? MARKER_POPULATION_MAX_ROWS, fetchRows = o.populationFetchRows ?? MARKER_POPULATION_FETCH_ROWS;
   if (!Number.isSafeInteger(maxRows) || maxRows < 1 || maxRows > MARKER_POPULATION_MAX_ROWS || !Number.isSafeInteger(fetchRows) || fetchRows < 1 ||
@@ -686,53 +725,117 @@ export async function runFenceAuthorityMarker(o: MarkerRunOptions): Promise<Mark
   const summary: MarkerSummary = {
     mode: o.execute ? "execute" : "dry_run", orgs: o.orgs.length, orgs_ready: 0, orgs_present: 0, orgs_written: 0, orgs_refused: 0,
     refused_codes: Object.fromEntries(MARKER_ORG_CODES.map((c) => [c, 0])) as Record<MarkerOrgCode, number>,
-    stop: "absent", sql: "not_run", attested,
+    stop: "absent", sql: "not_run", attested, org_results: {},
     rearm_refusals: Object.fromEntries(REARM_REASONS.map((r) => [r, 0])) as Record<RearmReason, number>,
     reshard: { listed: 0, legacy_shards: 0, entries: 0, verified: 0, missing: 0, invalid: 0, failed: 0 },
     population: { revision_rows: 0, slot_rows: 0, invalid_rows: 0, deleted_rows: 0, expected: 0, covered: 0, missing: 0, users_without_fence: 0,
       users_with_pending_controls: 0, shards_read: 0, shards_found: 0, shards_mismatched: 0 },
     controls: { sql_users: 0, fence_objects: 0, users: 0, absent: 0, pending: 0, unreadable: 0 },
   };
-  const refuseAll = (code: MarkerOrgCode) => { summary.orgs_refused = o.orgs.length; summary.refused_codes[code] = o.orgs.length; return summary; };
-  let stop: Read;
-  try { stop = await readKey(o.store, fenceAuthorityStopKey(o.keyRoot)); } catch { return refuseRun("marker_stop_unreadable"); }
-  if (stop.kind !== "absent") {
-    // Present, valid or not, stops every org (admission's own rule): nothing further is read or written.
-    summary.stop = "present";
-    return refuseAll("fence_authority_stopped");
-  }
-  // The SQL proof, once, one snapshot: the fingerprint unchanged since the catch-up, and no control since it began.
-  // The population rows through cursors in the same snapshot, compacted batch by batch (PopulationRows), each kind
-  // LIMITed to the cap plus one so a larger org is seen and refused, never truncated into a pass.
-  let read;
-  const lim = maxRows + 1, population = new PopulationRows();
-  const userQueries = backfillUserQueries(o.orgs[0]!);
-  const into = (kind: "revision" | "slot") => (rows: Record<string, unknown>[]) => { for (const r of rows) population.add(r, kind); };
-  try {
-    read = await readBackfillFingerprint(o.sql, o.orgs, { extra: [[MARKER_CONTROLS_SQL, [[...o.orgs]]], ...userQueries],
-      cursors: [{ text: MARKER_REVISION_ROWS_SQL, params: [[...o.orgs], lim], fetchRows, onRows: into("revision") },
-        { text: MARKER_SLOT_ROWS_SQL, params: [[...o.orgs], lim], fetchRows, onRows: into("slot") }] });
-  } catch { return refuseRun("marker_sql_unreadable"); }
-  if (BACKLOG_OPS_FINGERPRINT_FIELDS.some((k) => read.fingerprint[k] !== e.fingerprint[k])) { summary.sql = "moved"; return refuseAll("marker_sql_moved"); }
-  const c = read.extra[0]?.[0], deletionMs = num(c?.deletion_ms), resetMs = num(c?.reset_ms);
-  if (deletionMs === undefined || resetMs === undefined) return refuseRun("marker_sql_unreadable");
-  const floor = e.catchupCreatedMs - BACKLOG_OPS_CATCHUP_MARGIN_MS;
-  if (deletionMs >= floor || resetMs >= floor) { summary.sql = "controls_moved"; return refuseAll("marker_sql_controls_moved"); }
-  summary.sql = "unchanged";
-  // One org at a time: a marker is one small object, and the verify already runs its own concurrency.
-  for (const org of o.orgs) {
-    const r = await oneOrg(o, org, now, summary, { population, maxRows, users: read.extra.slice(1).flat() });
+  const record = (i: number, r: OrgVerdict) => {
+    summary.org_results[`org_${i}`] = r;
     if (r.verdict === "refused") {
-      summary.orgs_refused++; summary.refused_codes[r.code]++;
+      summary.orgs_refused++;
+      summary.refused_codes[r.code]++;
       if (r.rearm) summary.rearm_refusals[r.rearm]++;
     } else if (r.verdict === "ready") summary.orgs_ready++;
     else if (r.verdict === "present") summary.orgs_present++;
     else summary.orgs_written++;
+  };
+  const refuse = (code: MarkerOrgCode): OrgVerdict => ({ verdict: "refused", code });
+  const refuseAll = (code: MarkerOrgCode) => {
+    orgs.forEach((_, i) => record(i, refuse(code)));
+    return summary;
+  };
+  let stop: Read;
+  try { stop = await readKey(o.store, fenceAuthorityStopKey(o.keyRoot)); } catch { return refuseRun("marker_stop_unreadable"); }
+  if (stop.kind !== "absent") {
+    summary.stop = "present";
+    return refuseAll("fence_authority_stopped");
+  }
+
+  const populations = orgs.map(() => new PopulationRows());
+  const users: Record<string, unknown>[][] = orgs.map(() => []);
+  const sqlRefusals = new Map<number, OrgVerdict>();
+  if (e.emptyLedger) {
+    let proof;
+    try {
+      proof = await inBackfillReadSnapshot(o.sql, async () => (await o.sql.query(MARKER_EMPTY_ORGS_SQL, [orgs])).rows, 60_000);
+    } catch { return refuseRun("marker_sql_unreadable"); }
+    if (proof.length !== orgs.length || proof.some((row) => typeof row.empty !== "boolean")) return refuseRun("marker_sql_unreadable");
+    proof.forEach((row, i) => { if (!row.empty) sqlRefusals.set(i, refuse("marker_sql_not_empty")); });
+    summary.sql = sqlRefusals.size ? "not_empty" : "empty";
+  } else {
+    // Recheck the catch-up's aggregate fingerprint over exactly the bound scope in one snapshot.
+    // Controls, user rows and revision population stay separated by org in that same snapshot.
+    const controls: [string, unknown[]][] = orgs.map((org) => [MARKER_CONTROLS_SQL, [[org]]]);
+    const userQueries = orgs.map(backfillUserQueries);
+    const totals = { revision: 0, slot: 0 };
+    const limit = maxRows + 1;
+    const cursors = orgs.flatMap((org, i) => (["revision", "slot"] as const).map((kind) => ({
+      text: kind === "revision" ? MARKER_REVISION_ROWS_SQL : MARKER_SLOT_ROWS_SQL,
+      params: [[org], limit], fetchRows,
+      onRows(rows: Record<string, unknown>[]) {
+        totals[kind] += rows.length;
+        // Bound memory for the whole scope, including when individual orgs would fit.
+        if (orgs.length > 1 && totals[kind] > maxRows) refuseRun("revision_population_too_large");
+        for (const row of rows) populations[i]!.add(row, kind);
+      },
+    })));
+    let read;
+    try {
+      read = await readBackfillFingerprint(o.sql, orgs, { extra: [...controls, ...userQueries.flat()], cursors });
+    } catch (error) {
+      if (error instanceof MarkerRunRefusal && error.code === "revision_population_too_large") return refuseAll(error.code);
+      return refuseRun("marker_sql_unreadable");
+    }
+    if (BACKLOG_OPS_FINGERPRINT_FIELDS.some((k) => read.fingerprint[k] !== e.fingerprint[k])) {
+      summary.sql = "moved";
+      return refuseAll("marker_sql_moved");
+    }
+    const floor = e.catchupCreatedMs - BACKLOG_OPS_CATCHUP_MARGIN_MS;
+    let userStart = controls.length;
+    for (const i of orgs.keys()) {
+      const c = read.extra[i]?.[0], deletionMs = num(c?.deletion_ms), resetMs = num(c?.reset_ms);
+      if (deletionMs === undefined || resetMs === undefined) return refuseRun("marker_sql_unreadable");
+      if (deletionMs >= floor || resetMs >= floor) sqlRefusals.set(i, refuse("marker_sql_controls_moved"));
+      const next = userStart + userQueries[i]!.length;
+      users[i] = read.extra.slice(userStart, next).flat();
+      userStart = next;
+    }
+    summary.sql = sqlRefusals.size ? "controls_moved" : "unchanged";
+  }
+
+  const results: OrgVerdict[] = [];
+  for (const [i, org] of orgs.entries()) {
+    results.push(sqlRefusals.get(i) ?? await proveOrg(o, org, now, summary, { population: populations[i]!, maxRows, users: users[i]! }));
+  }
+  // The receipt counts only prove a cohort-wide write bound. Compare the sum before any PUT.
+  if (!e.emptyLedger && summary.population.expected > e.revisionsWritten) {
+    for (const i of orgs.keys()) if (results[i]?.verdict === "ready") results[i] = refuse("revision_population_mismatch");
+  }
+  const preflightRefused = results.some((r) => r.verdict === "refused");
+  let writeGuardFailed = false;
+  for (const [i, org] of orgs.entries()) {
+    const result = results[i]!;
+    if (!o.execute || result.verdict !== "ready") {
+      record(i, result);
+    } else if (preflightRefused || writeGuardFailed) {
+      record(i, refuse("marker_cohort_refused"));
+    } else {
+      try { record(i, await writeOrg(o, org, now)); }
+      catch (error) {
+        // Keep the original single-org tool refusal. A cohort receipt must retain any earlier writes.
+        if (orgs.length === 1) throw error;
+        writeGuardFailed = true;
+        record(i, refuse("marker_prewrite_failed"));
+      }
+    }
   }
   return summary;
 }
 
 /** The run passed: no org refused, and every org is ready (dry run) or present / written (execute). */
 export const markerRunPassed = (s: MarkerSummary) =>
-  s.orgs_refused === 0 && s.stop === "absent" && s.sql === "unchanged" &&
+  s.orgs_refused === 0 && s.stop === "absent" && (s.sql === "unchanged" || s.sql === "empty") &&
   (s.mode === "dry_run" ? s.orgs_ready + s.orgs_present === s.orgs && s.orgs_written === 0 : s.orgs_written + s.orgs_present === s.orgs && s.orgs_ready === 0);

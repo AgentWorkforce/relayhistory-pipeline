@@ -17,6 +17,7 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && format('backlog ops {0
 # catch-up and before its drain (bound to that catch-up and its FULL; the execute's confirmation ends with the
 # dispatcher's ATTEST clause naming the scope id; the tool proves SQL unmoved, the revision layout and the re-arm
 # sweeper from the BACKLOG_OPS_REARM_* configuration; docs/backlog-ops-workflow.md "The marker without the hold").
+# Empty-ledger marker runs omit both backfills and prove the scoped SQL ledger has no backlog or backfill state.
 # The optional org scope is the
 # environment SECRET BACKLOG_OPS_ORGS (a secret, not a variable, so this public repository's logs mask it): unset or
 # empty runs every org; an execute refuses unless its bound runs carry the same scope (src/session-ingest/backlog-ops.ts).
@@ -49,7 +50,7 @@ on:
         type: string
         default: ""
       backfill_run:
-        description: export-execute and drain-execute - a successful backfill-execute run at the same sha (the drain's under 3h old); marker-dry/-execute - the backfill-catchup-execute (under 3h old); empty otherwise
+        description: export-execute and drain-execute - a successful backfill-execute run at the same sha (the drain's under 3h old); marker-dry/-execute with backlog - the backfill-catchup-execute (under 3h old); empty for empty-ledger markers
         type: string
         default: ""
       export_run:
@@ -57,7 +58,7 @@ on:
         type: string
         default: ""
       full_backfill_run:
-        description: backfill-catchup-dry/-execute and marker-dry/-execute (required) - the full backfill-execute (under 24h old) the catch-up follows; drain-execute (optional) - the one backfill_run, then a refresh or catch-up execute, follows; empty otherwise
+        description: backfill-catchup-dry/-execute and marker-dry/-execute with backlog (required) - the full backfill-execute (under 24h old) the catch-up follows; drain-execute (optional) - the one backfill_run, then a refresh or catch-up execute, follows; empty otherwise
         type: string
         default: ""
       rematerialize:
@@ -81,7 +82,7 @@ on:
         type: string
         default: ""
       confirmation:
-        description: 'Execute: <MODE uppercase> <sha> DRY <dry_run> [BACKFILL <backfill_run>] [FULL <full_backfill_run>] [EXPORT <export_run>] [REMATERIALIZE] [VERIFY_AFTER] (catch-up: BACKFILL-CATCHUP-EXECUTE <sha> DRY <dry_run> FULL <full_backfill_run>; marker: MARKER-EXECUTE <sha> DRY <dry_run> BACKFILL <backfill_run> FULL <full_backfill_run> ATTEST <scope id from the marker-dry receipt> worker_http_admission_off,control_mirror_on). Dry modes: empty'
+        description: 'Execute: <MODE uppercase> <sha> DRY <dry_run> [BACKFILL <backfill_run>] [FULL <full_backfill_run>] [EXPORT <export_run>] [REMATERIALIZE] [VERIFY_AFTER] (catch-up: BACKFILL-CATCHUP-EXECUTE <sha> DRY <dry_run> FULL <full_backfill_run>; marker: MARKER-EXECUTE <sha> DRY <dry_run> BACKFILL <backfill_run> FULL <full_backfill_run> ATTEST <scope id from the marker-dry receipt> worker_http_admission_off,control_mirror_on; empty-ledger marker: omit BACKFILL and FULL, add EMPTY-LEDGER before ATTEST). Dry modes: empty'
         type: string
         default: ""
   pull_request:
@@ -258,7 +259,7 @@ jobs:
           run-id: ${{ inputs.dry_run }}
           github-token: ${{ github.token }}
       - name: Download the bound backfill's receipt (export-execute, drain-execute; the marker modes' catch-up)
-        if: inputs.mode == 'export-execute' || inputs.mode == 'drain-execute' || startsWith(inputs.mode, 'marker-')
+        if: inputs.mode == 'export-execute' || inputs.mode == 'drain-execute' || (startsWith(inputs.mode, 'marker-') && inputs.backfill_run != '')
         uses: actions/download-artifact@v4
         with:
           name: backlog-ops-receipt
