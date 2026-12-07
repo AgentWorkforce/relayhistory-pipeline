@@ -7,6 +7,7 @@
 import { describe, expect, test } from "bun:test";
 import { zstdCompressSync } from "node:zlib";
 import { rawChunkKey } from "../../shared/vendor.ts";
+import { handlerBeat, serveHealth } from "../../shared/worker.ts";
 import { DEFAULT_SUMMARY_INPUT_CAPS, readSessionDigest, type SummaryInputCaps } from "../session-input.ts";
 import { deliveredSession } from "./fixtures/delivery-envelopes.ts";
 
@@ -53,6 +54,51 @@ describe("event loop stays live during a large read", () => {
     // Without yielding, feeding the chunk is ONE synchronous block of nearly the whole read.
     expect(maxGapMs).toBeLessThan(totalMs / 4);
   });
+});
+
+describe("the worker's real /healthz stays 200 while a 32 MiB chunk is read", () => {
+  test("probes every 5 ms during a ~31 MiB chunk all answer 200 within 1 s", async () => {
+    // Just under the 32 MiB per-chunk cap (DEFAULT_SUMMARY_INPUT_CAPS.maxChunkBytes), so the chunk is read, not refused.
+    const line = user("y".repeat(200));
+    const count = Math.floor((DEFAULT_SUMMARY_INPUT_CAPS.maxChunkBytes - 1024 * 1024) / (Buffer.byteLength(line) + 1));
+    const body = Array.from({ length: count }, () => line).join("\n") + "\n";
+    expect(Buffer.byteLength(body)).toBeLessThan(DEFAULT_SUMMARY_INPUT_CAPS.maxChunkBytes);
+    expect(Buffer.byteLength(body)).toBeGreaterThan(30 * 1024 * 1024);
+    const s = session(1, () => body);
+    const health = { ready: true, lastTickAt: Date.now(), consecutiveDbFailures: 0 };
+    const server = serveHealth(health, 0);
+    await new Promise<void>((r) => (server.listening ? r() : server.once("listening", () => r())));
+    const port = (server.address() as { port: number }).port;
+    const stopBeat = handlerBeat(health, 10 * 60_000, 1_000); // as the worker beats while a handler runs
+    const probes: Array<{ status: number; ms: number }> = [];
+    let reading = true;
+    let duringRead = 0;
+    const prober = (async () => {
+      while (reading) {
+        const t0 = performance.now();
+        const status = await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(1_000) })
+          .then((r) => r.status).catch(() => 0);
+        probes.push({ status, ms: performance.now() - t0 });
+        await new Promise((r) => setTimeout(r, 5));
+      }
+    })();
+    try {
+      while (probes.length === 0) await new Promise((r) => setTimeout(r, 1)); // the probe loop is live before the read
+      const before = probes.length;
+      const result = await readSessionDigest({ manifest: s.manifest, location: loc, store: s.store });
+      duringRead = probes.length - before;
+      expect(result.userTurnCount).toBe(count);
+    } finally {
+      reading = false;
+      await prober;
+      stopBeat();
+      server.close();
+    }
+    expect(duringRead).toBeGreaterThanOrEqual(1); // at least one probe was answered while the read ran
+    // 0 = the 1 s probe timeout fired: the read starved /healthz, as in the 2026-11-28 incident.
+    expect(probes.filter((p) => p.status !== 200)).toEqual([]);
+    expect(Math.max(...probes.map((p) => p.ms))).toBeLessThan(1_000);
+  }, 120_000);
 });
 
 describe("read deadline", () => {
