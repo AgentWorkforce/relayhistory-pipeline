@@ -509,8 +509,11 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     sql: "SELECT to_regclass('sessions.operator_user_erasures') IS NOT NULL AND EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.ingest_lock_fences(text,text,text)') AND NOT prosecdef AND prosrc LIKE '%operator_user_erasures%') AS applied",
   },
   "upstream:20261105059000_ingest_publication_gcs_provider.sql": {
+    // Prefix match: 174326 extends the same predicate to NOT IN('s3','gcs','azure'), which still contains 059000's gcs
+    // admission; bodies before 059000 never contain the prefix. After 174328 prepare is a wrapper and the predicate is in
+    // sessions.ingest_publication_prepare_images.
     evidence: "replacement: ingest_publication_prepare and ingest_publication_publish admit storage provider gcs",
-    sql: "SELECT EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.ingest_publication_prepare(jsonb)') AND prosecdef AND prosrc LIKE '%NOT IN(''s3'',''gcs'')%') AND EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.ingest_publication_publish(jsonb)') AND prosecdef AND prosrc LIKE '%NOT IN(''s3'',''gcs'')%') AS applied",
+    sql: "SELECT EXISTS(SELECT 1 FROM pg_proc WHERE oid IN (to_regprocedure('sessions.ingest_publication_prepare(jsonb)'),to_regprocedure('sessions.ingest_publication_prepare_images(jsonb,text)')) AND prosecdef AND prosrc LIKE '%NOT IN(''s3'',''gcs''%') AND EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.ingest_publication_publish(jsonb)') AND prosecdef AND prosrc LIKE '%NOT IN(''s3'',''gcs''%') AS applied",
   },
   "upstream:20261105062000_coordination_advisories.sql": {
     evidence: "function sessions.coordination_advisories_upsert_v1 and table sessions.coordination_advisories",
@@ -722,6 +725,27 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
   "upstream:20261205000000_buffered_gc_native_key_lookup.sql": {
     evidence: "GC and both owner-buffered readers carry the exact native-key lookup bodies",
     sql: "SELECT count(*)=3 AS applied FROM (VALUES ('sessions.ingest_buffer_gc_ordinals(uuid)','9f4f8d5c73871b649f4dedc7f8bd3910b434d704539476ebe09ed119e8e756bc'),('sessions.buffered_sessions_for(text,timestamptz,text,text,integer,text,text,text,text,text,boolean,text)','d80d153f4960ef8c2fce68262fc3ee0bb93c7942c33d5049633bf931babb7ecd'),('sessions.buffered_session_stages_for(text,text,text,text,text,text,text,text,boolean,text)','ef33776e188c39394894247ffdf23db3fc9f6ac03c63300950d10fc973ce22c9')) v(sig,sha) JOIN pg_proc p ON p.oid=to_regprocedure(v.sig) WHERE encode(sha256(convert_to(p.prosrc,'UTF8')),'hex')=v.sha",
+  },
+  "upstream:20261205174326_ingest_publication_azure_provider.sql": {
+    evidence: "replacement: ingest_publication_prepare and ingest_publication_publish admit storage provider 'azure' (s3/gcs/azure; NULL and others refused)",
+    // After 174328 prepare is a wrapper over sessions.ingest_publication_prepare_images, which carries the predicate.
+    sql: "SELECT EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.ingest_publication_publish(jsonb)') AND prosecdef AND prosrc LIKE '%NOT IN(''s3'',''gcs'',''azure'')%') AND EXISTS(SELECT 1 FROM pg_proc WHERE oid IN (to_regprocedure('sessions.ingest_publication_prepare(jsonb)'),to_regprocedure('sessions.ingest_publication_prepare_images(jsonb,text)')) AND prosecdef AND prosrc LIKE '%NOT IN(''s3'',''gcs'',''azure'')%') AS applied",
+  },
+  "upstream:20261205174327_operator_azure_namespace.sql": {
+    evidence: "nullable namespace columns, distinct qualified Azure begin, and the enabled locator-retention trigger",
+    sql: "SELECT (SELECT count(*) FROM pg_attribute WHERE attrelid IN(to_regclass('sessions.session_index'),to_regclass('sessions.session_erasure_runs')) AND attname='storage_namespace_sha256' AND atttypid='text'::regtype AND NOT attnotnull AND NOT atthasdef AND NOT attisdropped)=2 AND to_regprocedure('sessions.ingest_operator_runtime_begin_azure(text,text,text,text,text,text,text,text,text,text,text)') IS NOT NULL AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('sessions.session_index') AND tgname='session_index_namespace_changed' AND tgenabled='O' AND NOT tgisinternal) AS applied",
+  },
+  "upstream:20261205174328_publication_azure_namespace.sql": {
+    evidence: "prepare_azure, the namespace-bound image column, the move-ticket table and publish's qualified Azure upsert",
+    sql: "SELECT to_regprocedure('sessions.ingest_publication_prepare_azure(jsonb,text)') IS NOT NULL AND to_regclass('sessions.session_index_namespace_moves') IS NOT NULL AND EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('sessions.ingest_publication_images') AND attname='target_namespace_sha256' AND NOT attisdropped) AND EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.ingest_publication_publish(jsonb)') AND prosecdef AND prosrc LIKE '%upsert_session_index_azure(jsonb_build_array(v_row),i.target_namespace_sha256)%') AS applied",
+  },
+  "upstream:20261205174329_publication_gc_origin.sql": {
+    evidence: "immutable generation-origin table and trigger, and all six origin-qualified publication/GC registration entry points",
+    sql: "SELECT to_regclass('sessions.ingest_publication_generation_origins') IS NOT NULL AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('sessions.ingest_publication_generation_origins') AND tgname='ingest_publication_origin_immutable' AND tgenabled='O' AND NOT tgisinternal) AND to_regprocedure('sessions.ingest_publication_claim_origin(jsonb,text,text)') IS NOT NULL AND to_regprocedure('sessions.ingest_publication_prepare_origin(jsonb,text,text)') IS NOT NULL AND to_regprocedure('sessions.ingest_publication_register_objects_origin(jsonb,text,text)') IS NOT NULL AND to_regprocedure('sessions.ingest_publication_gc_claim_origin(jsonb,text,text)') IS NOT NULL AND to_regprocedure('sessions.ingest_publication_gc_finish_origin(jsonb,text,text)') IS NOT NULL AND to_regprocedure('sessions.session_publication_register_object_origin(jsonb,text,text)') IS NOT NULL AS applied",
+  },
+  "upstream:20261205174330_publication_azure_gc.sql": {
+    evidence: "both origin-bound publication GC entry points present without the Azure refusal (Azure GC qualified on the stored origin)",
+    sql: "SELECT (SELECT count(*) FROM pg_proc WHERE oid IN(to_regprocedure('sessions.ingest_publication_gc_claim_origin(jsonb,text,text)'),to_regprocedure('sessions.ingest_publication_gc_finish_origin(jsonb,text,text)')) AND prosecdef AND prosrc NOT LIKE '%Azure GC is not qualified%')=2 AS applied",
   },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",

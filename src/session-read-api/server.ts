@@ -34,6 +34,7 @@ import { exactTrueFlag, parseCompleteSince, READ_API_COORDINATION_ADVISORIES_ENA
 import { readApiAuthMode, readApiCorsOrigins, readAppFromSecret, serviceSearchBackend } from "./lambda.ts";
 import { TOKEN_ROUTE_PATHS } from "./self-issued.ts";
 import { readApiServiceConfig, SEARCH_BACKEND_ID_VAR } from "./service-config.ts";
+import { assertLockerAzureReady } from "../shared/locker.ts";
 
 type FetchApp = { fetch(req: Request): Response | Promise<Response> };
 export type ReadAppBuilder = (secret: string, env: NodeJS.ProcessEnv) => Promise<{ app: FetchApp; close(): Promise<void> }>;
@@ -233,6 +234,8 @@ export async function startReadApiService(
 }
 
 export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  // LOCKER_PROVIDER=azure: list / read with this pod's credential (read-only: the read API never writes) before serving.
+  await assertLockerAzureReady("session-read-api", "read-only", env);
   const service = await startReadApiService(env);
   const stop = () => {
     // Bounded: a client holding a connection open cannot block the pod's termination.

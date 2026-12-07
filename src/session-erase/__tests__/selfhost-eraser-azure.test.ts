@@ -194,7 +194,10 @@ describe("refusals before any destructive work", () => {
       [{ SESSION_ERASE_S3_BUCKET: "fx-bucket" }, "azure_s3_settings_conflict"],
       [{ SESSION_ERASE_S3_ACCESS_KEY_ID_FILE: "/x" }, "azure_s3_settings_conflict"],
       [{ SESSION_ERASE_AZURE_ACCOUNT_KEY: KEY }, "azure_account_key_plaintext"],
-      [{ SESSION_ERASE_AZURE_ACCOUNT_KEY_FILE: undefined }, "azure_account_key_missing"],
+      // A pinned shared-key mode without its key file refuses before any request; with no pin, the default chain would
+      // use an Entra identity instead (covered by the credential tests).
+      [{ SESSION_ERASE_AZURE_ACCOUNT_KEY_FILE: undefined, SESSION_ERASE_AZURE_AUTH: "shared-key" }, "azure_account_key_missing"],
+      [{ SESSION_ERASE_AZURE_AUTH: "workload-identity" }, "azure_auth_conflict"],
       [{ SESSION_ERASE_AZURE_CONTAINER: "Fx_Bad" }, "azure_container_invalid"],
       // The writer's key root, exactly: required explicitly, and the erase root must equal it.
       [{ INGEST_KEY_ROOT: undefined }, "azure_writer_key_root_missing"],

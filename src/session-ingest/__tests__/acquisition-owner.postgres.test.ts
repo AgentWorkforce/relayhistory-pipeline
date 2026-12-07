@@ -89,7 +89,7 @@ async function database(prefix:string,withAcquisition=true):Promise<Db>{
  // Single-sourced bootstrap chain: the grant migration FAILs closed without the bare consumer grantee.
  for(const f of SESSION_BOOTSTRAP_FILES)await pool.query(read(f));
  // 062340 replaces 062320's release and status, so it cannot apply without 062320 (which the baseline omits, below).
- const ON_ACQUISITION_DEPENDENTS=["20261105062340_ingest_org_erasure_history.sql"];
+ const ON_ACQUISITION_DEPENDENTS=["20261105062340_ingest_org_erasure_history.sql","20261205174327_operator_azure_namespace.sql","20261205174328_publication_azure_namespace.sql","20261205174329_publication_gc_origin.sql"];
  for(const f of readdirSync(join(root,"supabase/migrations")).sort())if(withAcquisition||(f!==MIGRATION&&!ON_ACQUISITION.includes(f)&&!ON_ACQUISITION_DEPENDENTS.includes(f)))await pool.query(read("supabase/migrations/"+f));
  for(const f of readdirSync(join(root,"src/hoopdb/migrations")).sort())await pool.query(read("src/hoopdb/migrations/"+f));
  return d;
@@ -652,8 +652,12 @@ describe.skipIf(!url)("flag off, and flag on with unenrolled sources, are byte-i
    const pointers=[(await f.pointer({harness:"claude",session:"legacy-1"})).rows,(await f.pointer({harness:"claude",session:"legacy-1",revision:2})).rows,
     (await f.pointer({harness:"claude",session:"legacy-1",revision:1})).rows];
    const tables:Record<string,unknown>={ticket,pointers};
+   //174327 is held with062320 in the baseline. Its inactive nullable pointer
+   // column is schema only; prove it is NULL before comparing the old workload.
+   if((await f.pool.query("SELECT 1 FROM pg_attribute WHERE attrelid='sessions.session_index'::regclass AND attname='storage_namespace_sha256' AND NOT attisdropped")).rows.length)
+    expect((await f.pool.query("SELECT count(*)::int n FROM sessions.session_index WHERE storage_namespace_sha256 IS NOT NULL")).rows[0].n).toBe(0);
    for(const t of["ingest_batches","ingest_claim_attempts","ingest_session_ownership","ingest_record_revisions","ingest_publication_heads","session_index","ingest_stage_intents","ingest_buffer_outbox"])
-    tables[t]=(await f.pool.query(`SELECT coalesce(jsonb_agg(to_jsonb(x)-'acquisition'-'acquisition_epoch' ORDER BY (to_jsonb(x)-'acquisition'-'acquisition_epoch')::text),'[]') j FROM sessions.${t} x`)).rows[0].j;
+    tables[t]=(await f.pool.query(`SELECT coalesce(jsonb_agg(to_jsonb(x)-'acquisition'-'acquisition_epoch'-'storage_namespace_sha256' ORDER BY (to_jsonb(x)-'acquisition'-'acquisition_epoch'-'storage_namespace_sha256')::text),'[]') j FROM sessions.${t} x`)).rows[0].j;
    return normalize({calls:f.calls,tables});
   };
   // Drift alarm: a new migration built on 043850 is reviewed here before the baseline silently drops it.
@@ -661,8 +665,14 @@ describe.skipIf(!url)("flag off, and flag on with unenrolled sources, are byte-i
   // widening the provider predicate to admit gcs; it cannot apply without 043850, so the baseline omits it too.
   // 062320 (the org admission hold) re-replaces 043850's claim, stage and publication-claim bodies verbatim plus one
   // hold check, inert with no hold installed; the baseline omits it (and 062340, which builds on it) for the same reason.
+  // 174326 (the Azure publication provider) re-replaces prepare and publish with 059000's and 062320's bodies, only
+  // widening the provider predicate to admit azure; it cannot apply without them, so the baseline omits it too.
+  // 174328 copies publication prepare/publish with acquisition hooks; 174329 copies publication claim with
+  // those hooks and adds origin-qualified entry points. Both depend on 043850 and are omitted by the baseline.
   expect(ON_ACQUISITION).toEqual(["20261105050010_operator_session_erase_fence_check.sql",
-   "20261105059000_ingest_publication_gcs_provider.sql","20261105062320_ingest_org_admission_fences.sql"]);
+   "20261105059000_ingest_publication_gcs_provider.sql","20261105062320_ingest_org_admission_fences.sql",
+   "20261205174326_ingest_publication_azure_provider.sql","20261205174328_publication_azure_namespace.sql",
+   "20261205174329_publication_gc_origin.sql"]);
   const withMigration=await workload(await ingest("acq_identity_a",true));
   const armed=await ingest("acq_identity_c",true);await armed.pool.query("SELECT sessions.ingest_acquisition_set_hooks(true)");
   const withFlag=await workload(armed);

@@ -1,0 +1,16 @@
+{
+  "receiverDerivedFrom": {
+    "repository": "AgentWorkforce/infra",
+    "commit": "c52f4115976cd83cd6a663f7930b223155eb5581",
+    "path": "components/azure-proof-receiver/receiver.mjs",
+    "sha256": "45a822d30218fa6d6449b0eb5503f7a2cb0eeecb53b531f7e0bbd0b778a17647"
+  },
+  "envelopeCopiedByteIdentical": {
+    "repository": "AgentWorkforce/layered-agents",
+    "commit": "346b1fe834210004e299782577dba7e997889e83",
+    "path": "src/broker/envelope.ts",
+    "sha256": "5464ef5920743b3c02b31152cbe7ed44e2f3963d9c3758f7db603fe0f1367d6f"
+  },
+  "runtimeDependencyOnLayeredBroker": false,
+  "proofAuthorityCopied": false
+}

@@ -26,6 +26,7 @@ import { projectSessionDirectory } from "./session-directory-projector.ts";
 import { briefConfig } from "../session-brief/config.ts";
 import { armWakeup } from "../session-brief/store.ts";
 import { ERASE_FENCE_FLAG, eraseRuntimeFlag } from "../session-erase/flags.ts";
+import type { AzureStorageNamespace } from "../shared/storage-namespace.ts";
 import {
   canonicalManifestIdentity,
   manifestUserId,
@@ -39,7 +40,12 @@ export const FAN_OUT_STAGES = [
 
 export interface IndexDeps {
   db: HoopDb;
-  reader: ManifestReader;
+  /**
+   * `storageNamespace`: the configured Azure Locker's physical namespace (shared/locker.ts lockerManifestReader). An
+   * Azure pointer is written ONLY through the qualified RPCs with its digest as a separate argument (slot
+   * 20261205174327); an Azure pointer without it, or naming another container, is refused before any write.
+   */
+  reader: ManifestReader & { readonly storageNamespace?: AzureStorageNamespace };
   queue: PipelineQueue;
   /** The message being handled, so fan-out continues its trace and ids. */
   current: () => StageMessage | undefined;
@@ -112,14 +118,29 @@ function sessionIndex(deps:IndexDeps,authorized:boolean,managedSearch?:ManagedSe
         machine_id: pointer.machineId ?? ctx.machineId ?? "unknown",
       };
       if (pointer.deleted) {
+        // Notifications cannot select a different provider's deletion path. Readers
+        // without an explicit provider retain the legacy S3 default.
+        const provider = deps.reader.provider ?? "s3";
+        if (pointer.provider !== undefined && pointer.provider !== provider)
+          throw Object.assign(new Error("96bulls: pointer provider differs from configured reader"), { code: "storage_namespace_invalid" });
+        const bucket = pointer.bucket ?? deps.reader.bucket ?? "";
+        // A delete has no manifest to hydrate: carry the configured reader's physical
+        // namespace into the UPDATE itself, never a stamp supplied by the message.
+        const namespace = provider === "azure" ? deps.reader.storageNamespace : undefined;
+        if (provider === "azure" && (namespace?.provider !== "azure" || namespace.container !== bucket
+          || !/^[a-f0-9]{64}$/.test(namespace.storageNamespaceSha256)))
+          throw Object.assign(new Error("96bulls: Azure pointer has no configured storage namespace"), { code: "storage_namespace_invalid" });
         // Fenced on the deleted key: one row (org, ws, harness, session, machine)
         // can be fed by two keys when a session's start date moves (the d=
         // segment is in the key, not in the row's identity). Deleting the old
         // key must not tombstone a row that already names the new one.
+        // Non-Azure callers also support schema prefixes before the Azure stamp
+        // column was added; do not mention that column in their SQL at all.
         const { rows: tombstoned } = await deps.db.query(
           `UPDATE sessions.session_index SET deleted_at = now(), indexed_at = now()
             WHERE org_id = $1 AND workspace_id = $2 AND harness = $3 AND session_id = $4 AND machine_id = $5
-              AND manifest_key = $6
+              AND manifest_key = $6 AND storage_provider = $7
+              ${provider === "azure" ? "AND bucket = $8 AND storage_namespace_sha256 IS NOT DISTINCT FROM $9::text" : ""}
             RETURNING 1`,
           [
             pk.org_id,
@@ -128,6 +149,8 @@ function sessionIndex(deps:IndexDeps,authorized:boolean,managedSearch?:ManagedSe
             pk.session_id,
             pk.machine_id,
             pointer.manifestKey,
+            provider,
+            ...(namespace ? [bucket, namespace.storageNamespaceSha256] : []),
           ],
         );
         if (tombstoned.length === 0) {
@@ -157,7 +180,9 @@ function sessionIndex(deps:IndexDeps,authorized:boolean,managedSearch?:ManagedSe
           throw Object.assign(Error("publication_pointer_identity"),{code:"publication_pointer_identity"});
         const evidence=publicationEvidence(ctx.orgId,pointer.manifestKey,m,config.schemaGeneration);
         // Hydration above; all later reads use the same immutable RAM manifest.
-        const cached:ManifestReader={provider:deps.reader.provider,bucket:deps.reader.bucket,async read(key){
+        // The configured store's namespace capability travels with the cached reader (never from the message or manifest).
+        const cached:IndexDeps["reader"]={provider:deps.reader.provider,bucket:deps.reader.bucket,
+          ...(deps.reader.storageNamespace?{storageNamespace:deps.reader.storageNamespace}:{}),async read(key){
           if(key!==pointer.manifestKey)throw new Error("publication_cached_manifest_key");return read;
         }};
         const final=await withPublicationAuthority(config.transact,evidence,async (tx,authority)=>{
@@ -239,6 +264,10 @@ function sessionIndex(deps:IndexDeps,authorized:boolean,managedSearch?:ManagedSe
         trace_id: f.traceId,
         deleted_at: null,
       };
+      // Azure: bind the row to the configured physical namespace before anything is written (the move's delete too).
+      const azureNamespace = row.storage_provider === "azure" ? deps.reader.storageNamespace : undefined;
+      if (row.storage_provider === "azure" && (azureNamespace === undefined || azureNamespace.container !== row.bucket))
+        throw Object.assign(new Error("96bulls: Azure pointer has no configured storage namespace"), { code: "storage_namespace_invalid" });
       if (opts.rekeyFrom) {
         // The move's delete, in this upsert's transaction; the new row keeps the older first-seen.
         const removed = await deps.db.query<{ created_at: unknown }>(
@@ -258,9 +287,15 @@ function sessionIndex(deps:IndexDeps,authorized:boolean,managedSearch?:ManagedSe
         revision: string;
         fenced?: boolean;
       }>(
-        operatorErase ? "SELECT applied,revision,fenced FROM sessions.ingest_operator_runtime_upsert($1::jsonb,$2,$3)"
-          : "SELECT applied, revision FROM sessions.upsert_session_index($1::jsonb)",
-        operatorErase ? [JSON.stringify([row]), canonical.sessionId, canonical.machineId] : [JSON.stringify([row])],
+        azureNamespace
+          ? operatorErase ? "SELECT applied,revision,fenced FROM sessions.ingest_operator_runtime_upsert_azure($1::jsonb,$2,$3,$4)"
+            : "SELECT applied, revision FROM sessions.upsert_session_index_azure($1::jsonb,$2)"
+          : operatorErase ? "SELECT applied,revision,fenced FROM sessions.ingest_operator_runtime_upsert($1::jsonb,$2,$3)"
+            : "SELECT applied, revision FROM sessions.upsert_session_index($1::jsonb)",
+        azureNamespace
+          ? operatorErase ? [JSON.stringify([row]), canonical.sessionId, canonical.machineId, azureNamespace.storageNamespaceSha256]
+            : [JSON.stringify([row]), azureNamespace.storageNamespaceSha256]
+          : operatorErase ? [JSON.stringify([row]), canonical.sessionId, canonical.machineId] : [JSON.stringify([row])],
       );
       // A move (opts.rekeyFrom) has already deleted the old-key row in this transaction. Every outcome
       // that does not insert the new row must THROW, so the transaction rolls the delete back and the old

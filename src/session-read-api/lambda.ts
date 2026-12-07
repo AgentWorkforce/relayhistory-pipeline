@@ -1,4 +1,5 @@
 import { sqlBriefSummary } from "./brief-summary.ts";
+import { serviceSummaryFallback } from "./service-summary.ts";
 import { sqlRelayfacts } from "./relayfacts.ts";
 /**
  * AWS Lambda entry for the session read API (Function URL, payload v2;
@@ -116,7 +117,7 @@ import { ERASE_FENCE_FLAG, eraseRuntimeFlag } from "../session-erase/flags.ts";
 import { createS3Store } from "../shared/vendor.ts";
 import { createAzureBlobStore, type AzureBlobConfig } from "../../packages/object-store/src/azure.ts";
 import type { ObjectStore } from "../../packages/object-store/src/index.ts";
-import { azureAccountKey, azureBlobSettings, azureNoRedirectFetch } from "../shared/azure-blob-settings.ts";
+import { azureBlobSettings, azureNoRedirectFetch, azurePrefixedCredential } from "../shared/azure-blob-settings.ts";
 import { sqlAnalysisSource } from "./analysis-source.ts";
 import { sqlNarrativeCache, type DigestNarrativeDeps } from "./digest-narrative.ts";
 import { postgresOutputBackend } from "./postgres/output-query.ts";
@@ -745,6 +746,7 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
   // metadata and catalog. The hosted Lambda never builds it (those routes keep
   // their 501 `*_not_configured` there).
   const canonical = entry === "service" ? await serviceCanonicalDeps(env, poolTenantRunner(pool as never)) : undefined;
+  const summaryFallback = entry === "service" ? await serviceSummaryFallback(env, poolTenantRunner(pool as never)) : undefined;
   const liveness = sqlLiveness(poolTenantRunner(pool as never));
   const operatorErased = entry === "service" && eraseRuntimeFlag(env, ERASE_FENCE_FLAG)
     ? sqlOperatorErased(poolTenantRunner(pool as never)) : undefined;
@@ -783,6 +785,7 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
     directoryWorkspaces: parseDirectoryWorkspaces(env.READ_API_DIRECTORY_WORKSPACES),
     ...(analysis ? { analysis } : {}),
     ...(briefSummaryWired ? { briefSummary: sqlBriefSummary(poolTenantRunner(pool as never)) } : {}),
+    ...(summaryFallback ? { summaryFallback } : {}),
     ...(exactTrueFlag(env[READ_API_RELAYFACTS_ENABLED]) ? { relayfacts: sqlRelayfacts(poolTenantRunner(pool as never)) } : {}),
     ...(listShortSummary ? { listShortSummary: true } : {}),
     ...(listReadiness ? { listReadiness: true } : {}),
@@ -905,8 +908,8 @@ export function readApiAnalysisBucket(env: NodeJS.ProcessEnv): string | undefine
 /**
  * The read API's analysis source, or undefined (the routes answer 501 analysis_not_configured):
  *   - unset LOCKER_PROVIDER, s3, gcs, fs: the S3 result store over READ_API_ANALYSIS_BUCKET, exactly as before;
- *   - LOCKER_PROVIDER=azure: the Azure store over the runner's settings (azureBlobSettings, azureAccountKey), Shared
- *     Key, never following a redirect; READ_API_ANALYSIS_BUCKET must name that container. A settings failure or
+ *   - LOCKER_PROVIDER=azure: the Azure store over the runner's settings (azureBlobSettings, azurePrefixedCredential), Shared
+ *     Key or an Entra identity per SESSION_ANALYSIS_AZURE_AUTH, never following a redirect; READ_API_ANALYSIS_BUCKET must name that container. A settings failure or
  *     another container logs one coded warning and leaves analysis unconfigured, so reads still start.
  * Results are the CURRENT object at the job's result key, verified against its recorded sha256 and size
  * (readAnalysisResult); reading the exact owned version (analysis_read_v2 + a versioned get) is slice S2c.
@@ -924,10 +927,12 @@ export function readApiAnalysisSource(
   if (env.LOCKER_PROVIDER?.trim() !== "azure")
     return sqlAnalysisSource(run, makeStore({ bucket, region: env.AWS_REGION ?? "", credentials: async () => lambdaCredentials() }), admit);
   const fail = (code: string): never => { throw Object.assign(new Error(code), { code }); };
-  let settings: ReturnType<typeof azureBlobSettings>, key: ReturnType<typeof azureAccountKey>;
+  let settings: ReturnType<typeof azureBlobSettings>, credential: ReturnType<typeof azurePrefixedCredential>;
   try {
     settings = azureBlobSettings(env, fail);
-    key = azureAccountKey(env, fail);
+    // The runner's credential chain (SESSION_ANALYSIS_AZURE_AUTH): workload / managed identity with RBAC, or the key
+    // file; nothing here needs Shared Key (reads are bearer GETs).
+    credential = azurePrefixedCredential(env, fail);
   } catch (error) {
     log.warn("read api analysis not configured", { reason: "read_api_analysis_azure_settings_invalid", error_code: (error as { code?: string }).code ?? "invalid" });
     return undefined;
@@ -938,7 +943,7 @@ export function readApiAnalysisSource(
   }
   const store = makeAzureStore({
     account: settings.account, container: settings.container, ...(settings.endpoint ? { endpoint: settings.endpoint } : {}),
-    auth: { kind: "sharedKey", accountKey: key.accountKey() }, fetch: azureNoRedirectFetch(),
+    auth: credential.auth(), fetch: azureNoRedirectFetch(),
   });
   return sqlAnalysisSource(run, store, admit);
 }

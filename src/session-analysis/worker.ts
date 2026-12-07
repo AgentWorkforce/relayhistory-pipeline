@@ -27,7 +27,9 @@ import {
 import { SESSION_HARNESSES_SQL } from "../session-read-api/session-turns-source.ts";
 import { isUuid } from "../shared/ids.ts";
 import { NEON_FREE_SQL } from "../shared/never-in-neon.ts";
-import { SESSION_POINTERS_SQL } from "../session-read-api/session-timing-source.ts";
+import { SESSION_POINTERS_NAMESPACED_SQL, SESSION_POINTERS_SQL } from "../session-read-api/session-timing-source.ts";
+import { namespaceCheckedPointers } from "../session-read-api/pointer-namespace.ts";
+import type { AzureStorageNamespace } from "../shared/storage-namespace.ts";
 import type { AnalysisModelTransport } from "./engine/model.ts";
 import type { AnalysisEvidenceDeps } from "./evidence.ts";
 import { type ClaimsPort, claimsHook } from "./claims.ts";
@@ -74,8 +76,8 @@ const hex = (value: unknown) =>
   value instanceof Uint8Array ? Buffer.from(value).toString("hex") : String(value).replace(/^\\x/u, "");
 
 /** Canonical pointers of one identity, read with the worker's connection. */
-async function pointers(db: SqlExecutor, identity: CanonicalIdentity): Promise<CanonicalPointer[]> {
-  const { rows } = await db.query<Record<string, unknown>>(WORKER_POINTERS_SQL, [
+async function pointers(db: SqlExecutor, identity: CanonicalIdentity, namespaced = false): Promise<CanonicalPointer[]> {
+  const { rows } = await db.query<Record<string, unknown>>(namespaced ? WORKER_POINTERS_NAMESPACED_SQL : WORKER_POINTERS_SQL, [
     identity.orgId,
     identity.workspaceId,
     identity.source,
@@ -93,14 +95,19 @@ export { neonDerivedManifest } from "../shared/never-in-neon.ts";
  * manifest_mismatch) and the never-in-Neon verdict is bound to that exact version.
  */
 export const WORKER_POINTERS_SQL = SESSION_POINTERS_SQL.replace("p.manifest_key, p.content_sha256,", "p.manifest_key, p.manifest_etag, p.content_sha256,");
+/** WORKER_POINTERS_SQL plus storage_namespace_sha256: the Azure runner only (pointer-namespace.ts). */
+export const WORKER_POINTERS_NAMESPACED_SQL = SESSION_POINTERS_NAMESPACED_SQL.replace("p.manifest_key, p.content_sha256,", "p.manifest_key, p.manifest_etag, p.content_sha256,");
 
 export function canonicalEvidenceDeps(
   db: SqlExecutor,
   canonical: Omit<CanonicalDeps, "pointers">,
   /** The trusted producer read; injectable for tests only. */
   producer: typeof canonicalProducerSnapshot = canonicalProducerSnapshot,
+  /** The Azure runner's configured Locker namespace: every pointer lookup is checked before any Blob GET. */
+  storageNamespace?: AzureStorageNamespace,
 ): AnalysisEvidenceDeps & { anchorManifestKey(identity: CanonicalIdentity): Promise<string> } {
-  const deps: CanonicalDeps = { ...canonical, pointers: (identity) => pointers(db, identity) };
+  const namespaced = storageNamespace !== undefined;
+  const deps: CanonicalDeps = { ...canonical, pointers: namespaceCheckedPointers((identity) => pointers(db, identity, namespaced), storageNamespace) };
   return {
     async harnesses(scope) {
       const { rows } = await db.query<{ harness: string; live: number }>(SESSION_HARNESSES_SQL, [
@@ -167,6 +174,8 @@ export function analysisTick(deps: {
   db: SqlExecutor;
   store: ObjectStore;
   canonical: Omit<CanonicalDeps, "pointers">;
+  /** LOCKER_PROVIDER=azure (runner.ts): the configured container's physical namespace; absent elsewhere. */
+  storageNamespace?: AzureStorageNamespace;
   transport: AnalysisModelTransport | null;
   /** One HoopDb transaction (the pipeline's `transaction(db, work)`); absent = no sweep. */
   transact?: <T>(work: (tx: SqlExecutor) => Promise<T>) => Promise<T>;
@@ -201,7 +210,7 @@ export function analysisTick(deps: {
     const counts: Record<string, number> = { completed: 0, failed: 0, "lease-lost": 0, idle: 0 };
     // Never claim (spend an attempt) without a model.
     if (!deps.config.enabled || !deps.transport) return counts;
-    const evidence = canonicalEvidenceDeps(deps.db, deps.canonical);
+    const evidence = canonicalEvidenceDeps(deps.db, deps.canonical, canonicalProducerSnapshot, deps.storageNamespace);
     const store = postgresAnalysisJobStore({
       workspaceId: deps.config.workspaceId,
       db: deps.db,

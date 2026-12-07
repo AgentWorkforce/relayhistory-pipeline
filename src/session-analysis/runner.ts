@@ -69,8 +69,10 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { createS3Store, type ObjectStore } from "../../packages/object-store/src/index.ts";
-import { createAzureBlobStore, type AzureBlobConfig } from "../../packages/object-store/src/azure.ts";
-import { azureAccountKey, azureBlobSettings, azureNoRedirectFetch, envSecret, type AzureBlobSettings } from "../shared/azure-blob-settings.ts";
+import { createAzureBlobStore, type AzureAuth, type AzureBlobConfig } from "../../packages/object-store/src/azure.ts";
+import { azureStorageSelfCheck, selfCheckRefusalKind, versionEraseRefusedSentence } from "../shared/azure-self-check.ts";
+import { azureAccountKey, azureBlobSettings, azurePrefixedCredential, azureNoRedirectFetch, envSecret, type AzureBlobSettings } from "../shared/azure-blob-settings.ts";
+import type { AzureCredentialSource } from "../shared/azure-credential.ts";
 import { createAzureBlobEraser, type AzureBlobEraserConfig } from "../migration/azure-blob-erasure/eraser.ts";
 import { probeBlobVersioning, runnerProbePrefix, type BlobVersioningCheck, type BlobVersioningVerdict } from "./blob-versioning.ts";
 import { cachedProvider } from "../../packages/object-store/src/core.ts";
@@ -81,6 +83,7 @@ import { lambdaCredentials } from "../session-pipeline/aws-json.ts";
 import { supabasePool, transaction } from "../session-pipeline/lambda.ts";
 import { modelKey } from "../session-brief/config.ts";
 import { assertDestinationUrl, destinationPolicy } from "../shared/destination-url.ts";
+import { azureStorageNamespace } from "../shared/storage-namespace.ts";
 import { readBucketVersioning, type BucketVersioningCheck, type BucketVersioningVerdict } from "./bucket-versioning.ts";
 import { podIdentityCredentials, trustedCredentialsUri } from "../shared/locker.ts";
 import { postgresConnectionString, postgresTlsOptions } from "../shared/postgres-tls.ts";
@@ -304,8 +307,12 @@ export interface RunnerSecrets {
   modelKey: string | null;
   /** SESSION_ANALYSIS_S3_CREDENTIALS=static only: the store's and the eraser's keys. */
   s3?: AwsCredentials;
-  /** LOCKER_PROVIDER=azure only: the Shared Key, behind a closure (never a field a log or JSON could print). */
-  azure?: { accountKey: () => string };
+  /**
+   * LOCKER_PROVIDER=azure only: the resolved credential (SESSION_ANALYSIS_AZURE_AUTH, DefaultAzureCredential chain):
+   * an Entra bearer from workload / managed identity, or the Shared Key behind a closure (never a field a log or JSON
+   * could print).
+   */
+  azure?: { auth: () => AzureAuth; source: AzureCredentialSource; accountKey?: () => string };
 }
 
 export function runnerSecrets(env: NodeJS.ProcessEnv): RunnerSecrets {
@@ -313,7 +320,7 @@ export function runnerSecrets(env: NodeJS.ProcessEnv): RunnerSecrets {
   try { postgresConnectionString(databaseUrl); } catch { refuse("database_url_invalid"); }
   const key = runnerSecret(env, "SESSION_ANALYSIS_OPENAI_API_KEY", "model_key");
   const s3 = env.SESSION_ANALYSIS_S3_CREDENTIALS === "static" ? runnerStaticKeys(env) : undefined;
-  const azure = env.LOCKER_PROVIDER?.trim() === "azure" ? runnerAzureKey(env) : undefined;
+  const azure = env.LOCKER_PROVIDER?.trim() === "azure" ? azurePrefixedCredential(env, refuse, "SESSION_ANALYSIS_AZURE") : undefined;
   return { databaseUrl, modelKey: modelKey({ OPENAI_API_KEY: key }), ...(s3 ? { s3 } : {}), ...(azure ? { azure } : {}) };
 }
 
@@ -421,13 +428,25 @@ export interface RunnerAzureTarget {
   readonly account: string;
   readonly container: string;
   readonly endpoint?: string;
-  readonly accountKey: () => string;
+  /** The credential (Entra bearer or Shared Key), behind a closure so a JSON or log of the target never carries a key. */
+  readonly auth: () => AzureAuth;
+  readonly source: AzureCredentialSource;
+  readonly accountKey?: () => string;
 }
 
 export function runnerAzureTarget(cfg: AnalysisRunnerConfig, secrets: Pick<RunnerSecrets, "azure">): RunnerAzureTarget {
-  if (!cfg.azure || !secrets.azure) return refuse("azure_account_key_missing");
+  if (!cfg.azure || !secrets.azure) return refuse("azure_credential_missing");
   const { account, container, endpoint } = cfg.azure;
-  return Object.freeze({ provider: "azure" as const, account, container, ...(endpoint ? { endpoint } : {}), accountKey: secrets.azure.accountKey });
+  return Object.freeze({ provider: "azure" as const, account, container, ...(endpoint ? { endpoint } : {}),
+    auth: secrets.azure.auth, source: secrets.azure.source, ...(secrets.azure.accountKey ? { accountKey: secrets.azure.accountKey } : {}) });
+}
+
+/**
+ * The eraser's / probe's credential: Shared Key keeps the key-reading closure (the key is never a config field);
+ * an Entra identity passes its bearer auth (a token provider, no secret value).
+ */
+function runnerEraserCredential(target: RunnerAzureTarget): { accountKey: () => string } | { auth: AzureAuth } {
+  return target.source === "shared-key" && target.accountKey ? { accountKey: target.accountKey } : { auth: target.auth() };
 }
 
 const transient = (code: string) => Object.assign(new Error(code), { code });
@@ -444,7 +463,7 @@ export async function assertRunnerBlobVersioned(cfg: Pick<AnalysisRunnerConfig, 
   try {
     verdict = await (ports.blobVersioning ?? probeBlobVersioning)({
       account: target.account, container: target.container, ...(target.endpoint ? { endpoint: target.endpoint } : {}),
-      accountKey: target.accountKey, prefix: runnerProbePrefix(cfg.keyPrefix),
+      ...runnerEraserCredential(target), prefix: runnerProbePrefix(cfg.keyPrefix),
       ...(ports.fetcher ? { fetch: ports.fetcher } : {}),
       ...(ports.azureEraserFactory ? { eraserFactory: ports.azureEraserFactory } : {}),
     });
@@ -458,9 +477,31 @@ export async function assertRunnerBlobVersioned(cfg: Pick<AnalysisRunnerConfig, 
   if (verdict === "redirect") refuse("blob_versioning_redirect");
   if (verdict === "soft_delete_retained") refuse("blob_soft_delete_retained");
   if (verdict === "permanent_delete_forbidden") refuse("blob_permanent_delete_forbidden");
-  if (verdict === "auth_refused") refuse("blob_auth_refused");
+  if (verdict === "auth_refused") {
+    // The self-check (list + read) passed, so the identity authenticates: version erase is what was refused.
+    console.error(versionEraseRefusedSentence(target.account, target.container));
+    refuse("blob_auth_refused");
+  }
   if (verdict === "container_missing") refuse("blob_container_missing");
   refuse("blob_versioning_unverified");
+}
+
+/** The startup self-check on the runner's container, under <keyPrefix>/.self-check/session-analysis/. */
+export async function runnerAzureSelfCheck(env: NodeJS.ProcessEnv, cfg: AnalysisRunnerConfig, target: RunnerAzureTarget, ports: RunnerPorts = {}): Promise<void> {
+  const { account, container } = target;
+  const endpoint = target.endpoint ? { endpoint: target.endpoint } : {};
+  const store = (ports.azureStore ?? ((c: AzureBlobConfig) => createAzureBlobStore(c) as unknown as ObjectStore))({
+    account, container, ...endpoint, auth: target.auth(), fetch: azureNoRedirectFetch(ports.fetcher),
+  });
+  try {
+    await azureStorageSelfCheck({ store, account, container, ...endpoint, source: target.source, keyRoot: cfg.keyPrefix,
+      service: "session-analysis", access: "read-write", operations: "list-read", probePrefix: runnerProbePrefix(cfg.keyPrefix), deletesVersions: true, env });
+  } catch (error) {
+    // The sentence is already on stderr; the exit contract stays the probe's (2: refused, do not retry; 1: retry).
+    const kind = selfCheckRefusalKind(error);
+    if (kind) refuse(kind === "container_missing" ? "blob_container_missing" : "blob_auth_refused");
+    throw error;
+  }
 }
 
 /** LOCKER_PROVIDER=azure's analysisTick deps: the same builder over the Azure store and the strict Azure eraser. */
@@ -470,7 +511,7 @@ export function runnerAzureAnalysisDeps(env: NodeJS.ProcessEnv, cfg: AnalysisRun
   const { account, container } = target;
   const endpoint = target.endpoint ? { endpoint: target.endpoint } : {};
   const store = (ports.azureStore ?? ((c: AzureBlobConfig) => createAzureBlobStore(c) as unknown as ObjectStore))({
-    account, container, ...endpoint, auth: { kind: "sharedKey", accountKey: target.accountKey() },
+    account, container, ...endpoint, auth: target.auth(),
     // Shared Key signed requests never follow a redirect (the eraser and the probe enforce the same).
     fetch: azureNoRedirectFetch(ports.fetcher),
     // The exact version a result put created (x-ms-version-id): the sweeper keeps exactly that one. Only this
@@ -483,12 +524,14 @@ export function runnerAzureAnalysisDeps(env: NodeJS.ProcessEnv, cfg: AnalysisRun
     transact: (work) => transaction(db, work),
     store,
     provider: "azure",
+    // The pointers' physical namespace: this container under this account and endpoint, at the writer key root.
+    storageNamespace: azureStorageNamespace({ account, container, ...endpoint }, cfg.keyPrefix, destinationPolicy(env)),
     bucket: container,
     region: "",
     keyPrefix: cfg.keyPrefix,
     readerMaxRuleset: cfg.readerMaxRuleset,
     modelKey: secrets.modelKey,
-    pagedEraser: () => makeEraser({ account, container, ...endpoint, accountKey: target.accountKey, ...(ports.fetcher ? { fetch: ports.fetcher } : {}) }),
+    pagedEraser: () => makeEraser({ account, container, ...endpoint, ...runnerEraserCredential(target), ...(ports.fetcher ? { fetch: ports.fetcher } : {}) }),
     env,
   });
   return { deps, db, target };
@@ -660,6 +703,11 @@ export async function analysisRunnerService(env: NodeJS.ProcessEnv = process.env
       let built: { deps: AnalysisTickDeps; db: HoopDb };
       if (cfg.azure) {
         const target = runnerAzureTarget(cfg, secrets);
+        // First a read-only self-check (list + read) with this credential: a Shared-Key-disabled account, a missing
+        // Storage Blob Data Contributor role or an unreachable private endpoint is one plain-English refusal here,
+        // not a probe verdict code. The versioning probe then proves write and version-delete.
+        // (An injected probe port is a verdict-mapping test: no self-check against its fake.)
+        if (!options.ports?.blobVersioning) await runnerAzureSelfCheck(env, cfg, target, options.ports);
         await assertRunnerBlobVersioned(cfg, target, options.ports);
         built = runnerAzureAnalysisDeps(env, cfg, secrets, options.ports, target);
       } else {
