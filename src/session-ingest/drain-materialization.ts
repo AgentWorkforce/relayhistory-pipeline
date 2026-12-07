@@ -24,8 +24,10 @@
  * line AT that revision: the index is never trusted on its own word; without one it is `unrecoverable` (no staged
  * bytes, no canonical bytes). Every canonical line of a touched session must be allowed, the winner beyond the backlog,
  * or in the pre-drain `baseline` (preserved); else `unexpected`, or `erased_present` for an excluded line. An accepted,
- * live stage without its marker is `undrained`; an org without its export completion is `export_missing`. `ok` only
- * when every list is empty.
+ * live stage without its marker is `undrained`; an org without its export completion is `export_missing`. A listed
+ * stage whose bytes cannot be read is never an exclusion: `stage_corrupt`, `stage_key_mismatch` or `stage_vanished`
+ * (only a verified redaction barrier excludes a stage, counted in `stages_redacted`). `ok` only when every list is
+ * empty.
  *
  * Nothing here logs. Records in the result are named by sha256 of their identity tuple, never by id or content.
  */
@@ -180,7 +182,8 @@ export function canonicalHolds(canonical: readonly CanonicalLine[] | null, stage
 // ---- verification ----
 
 export type VerifyFailure =
-  | "export_missing" | "missing" | "mismatch" | "index_missing" | "unrecoverable" | "unexpected" | "erased_present" | "baseline_lost" | "undrained" | "marker_invalid" | "no_verdict" | "winner_unbound" | "winner_digest_unproven" | "winner_digest_mismatch" | "winner_session_mismatch" | "unreadable";
+  | "export_missing" | "missing" | "mismatch" | "index_missing" | "unrecoverable" | "unexpected" | "erased_present" | "baseline_lost" | "undrained" | "marker_invalid" | "no_verdict" | "winner_unbound" | "winner_digest_unproven" | "winner_digest_mismatch" | "winner_session_mismatch" | "unreadable"
+  | "stage_corrupt" | "stage_key_mismatch" | "stage_vanished";
 
 export interface VerifyResult {
   ok: boolean;
@@ -201,6 +204,8 @@ export interface VerifyResult {
   excluded_absent: number;
   /** Canonical lines in the baseline (before the drain) that the backlog does not account for: preserved, not judged. */
   baseline_preserved: number;
+  /** Listed stages replaced by a verified redaction barrier (bound to the key): excluded by policy, not a failure. */
+  stages_redacted: number;
   counts: Record<VerifyFailure, number>;
   /** Per record (or per stage for `undrained`, per org for `export_missing`): sha256 of its identity tuple. */
   failures: { kind: VerifyFailure; ref: string }[];
@@ -229,8 +234,11 @@ export interface StagedForVerify {
 export interface VerifyDeps {
   /** List every key under a prefix (S3 key order). */
   list(prefix: string): Promise<string[]>;
-  /** The live staged object at `key`, or null when it is not live (redacted, vanished, corrupt). */
-  readStaged(key: string): Promise<StagedForVerify | null>;
+  /**
+   * The staged object at `key` (buffered-drain.ts readLiveStaged): live with its content, a verified redaction, or why
+   * its bytes are unavailable. Only `redacted` excludes the stage; `corrupt`, `key_mismatch` and `vanished` fail.
+   */
+  readStaged(key: string): Promise<{ kind: "live"; decoded: StagedForVerify } | { kind: "redacted" | "vanished" | "corrupt" | "key_mismatch" }>;
   /** buffered-drain.ts parseStagedKey: only exact staged keys of this org are read. */
   parseStagedKey(key: string): { orgId: string } | null;
 }
@@ -259,6 +267,10 @@ interface Backlog {
   origins: Map<string, { tenant: LedgerTenant; origin: string }>;
   fences: Map<string, FenceDoc | null>;
   undrained: string[];
+  /** Listed stages whose bytes are unavailable: never an exclusion. */
+  unavailable: { key: string; kind: "stage_corrupt" | "stage_key_mismatch" | "stage_vanished" }[];
+  /** Listed stages replaced by a verified redaction barrier. */
+  redacted: number;
   /** Stages whose sidecar or marker is malformed, bound to other bytes, or carries an unknown outcome: refused. */
   invalid: string[];
   /** Live stages without an exported verdict (no sidecar): refused, never assumed unacknowledged. */
@@ -275,7 +287,7 @@ async function collectBacklog(opts: VerifyOptions, deps: VerifyDeps): Promise<Ba
   const keys = await deps.list(`${keyRoot}/${orgId}/buffered-batches/v1`);
   const all = new Set(keys);
   const staged = keys.filter((k) => k.endsWith(".staged.ndjson.zst") && deps.parseStagedKey(k)?.orgId === orgId);
-  const b: Backlog = { allowed: [], erased: [], withheld: [], sessions: new Map(), origins: new Map(), fences: new Map(), undrained: [], invalid: [], noVerdict: [], exportComplete: complete !== null && parseAcceptedComplete(complete) !== null, deleted: new Set() };
+  const b: Backlog = { allowed: [], erased: [], withheld: [], sessions: new Map(), origins: new Map(), fences: new Map(), undrained: [], unavailable: [], redacted: 0, invalid: [], noVerdict: [], exportComplete: complete !== null && parseAcceptedComplete(complete) !== null, deleted: new Set() };
   const fenceOf = async (t: LedgerTenant): Promise<FenceDoc | null> => {
     const k = userKey(t);
     if (!b.fences.has(k)) {
@@ -298,8 +310,12 @@ async function collectBacklog(opts: VerifyOptions, deps: VerifyDeps): Promise<Ba
     if (fence === null || (sessionId !== NO_SESSION_ID && isDeletedForAdmission(fence, origin, source, sessionId))) b.deleted.add(sessionKey(t, origin, source, sessionId));
   };
   for (const key of staged) {
-    const s = await deps.readStaged(key);
-    if (!s) continue; // not live: nothing of it can be canonical through the drain
+    const read = await deps.readStaged(key);
+    // A verified redaction is the only exclusion: nothing of it can be canonical through the drain.
+    if (read.kind === "redacted") { b.redacted++; continue; }
+    // Bytes the proof cannot read are never an exclusion: the stage may owe records, so the proof fails.
+    if (read.kind !== "live") { b.unavailable.push({ key, kind: `stage_${read.kind}` }); continue; }
+    const s = read.decoded;
     const tenant: LedgerTenant = { orgId: s.header.org_id, workspaceId: s.header.workspace_id, userId: s.header.user_id };
     const origin = s.header.origin_id;
     b.origins.set(JSON.stringify([userKey(tenant), origin]), { tenant, origin });
@@ -434,8 +450,8 @@ export async function snapshotCanonical(opts: Omit<VerifyOptions, "baseline">, d
  */
 export async function verifyDrainMaterialization(opts: VerifyOptions, deps: VerifyDeps): Promise<VerifyResult> {
   const result: VerifyResult = {
-    ok: false, exact: 0, superseded_later: 0, index_winners_canonical: 0, winners_digest_unproven: 0, excluded_absent: 0, baseline_preserved: 0,
-    counts: { export_missing: 0, missing: 0, mismatch: 0, index_missing: 0, unrecoverable: 0, unexpected: 0, erased_present: 0, baseline_lost: 0, undrained: 0, marker_invalid: 0, no_verdict: 0, winner_unbound: 0, winner_digest_unproven: 0, winner_digest_mismatch: 0, winner_session_mismatch: 0, unreadable: 0 },
+    ok: false, exact: 0, superseded_later: 0, index_winners_canonical: 0, winners_digest_unproven: 0, excluded_absent: 0, baseline_preserved: 0, stages_redacted: 0,
+    counts: { export_missing: 0, missing: 0, mismatch: 0, index_missing: 0, unrecoverable: 0, unexpected: 0, erased_present: 0, baseline_lost: 0, undrained: 0, marker_invalid: 0, no_verdict: 0, winner_unbound: 0, winner_digest_unproven: 0, winner_digest_mismatch: 0, winner_session_mismatch: 0, unreadable: 0, stage_corrupt: 0, stage_key_mismatch: 0, stage_vanished: 0 },
     failures: [],
   };
   const fail = (kind: VerifyFailure, r: string) => {
@@ -446,6 +462,8 @@ export async function verifyDrainMaterialization(opts: VerifyOptions, deps: Veri
   const b = await collectBacklog(opts, deps);
   if (!b.exportComplete) fail("export_missing", ref(opts.orgId));
   for (const k of b.undrained) fail("undrained", ref(k));
+  for (const u of b.unavailable) fail(u.kind, ref(u.key));
+  result.stages_redacted = b.redacted;
   for (const k of b.invalid) fail("marker_invalid", ref(k));
   for (const k of b.noVerdict) fail("no_verdict", ref(k));
   let idx: Awaited<ReturnType<typeof collectIndex>> = [];
