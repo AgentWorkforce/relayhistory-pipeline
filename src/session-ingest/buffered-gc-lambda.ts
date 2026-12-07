@@ -8,8 +8,8 @@ export async function handler(_event:unknown={},_context?:unknown){
  const diagnostics=new BufferedGcDiagnostics();
  const name=process.env.AWS_LAMBDA_FUNCTION_NAME??"buffered-gc";
  const metric=(healthy:number,counts:Record<string,number>,phase?:BufferedGcPhase)=>console.log(JSON.stringify({
-  _aws:{Timestamp:Date.now(),CloudWatchMetrics:[{Namespace:"96Bulls/BufferedGc",Dimensions:[["FunctionName"]],Metrics:[{Name:"Healthy",Unit:"Count"}]}]},
-  FunctionName:/^[A-Za-z0-9_-]{1,64}$/.test(name)?name:"buffered-gc",Healthy:healthy,...counts,...(phase?{GcPhase:phase}:{})}));
+  _aws:{Timestamp:Date.now(),CloudWatchMetrics:[{Namespace:"96Bulls/BufferedGc",Dimensions:[["FunctionName"]],Metrics:[{Name:"Healthy",Unit:"Count"},{Name:"OverBudget",Unit:"Count"}]}]},
+  FunctionName:/^[A-Za-z0-9_-]{1,64}$/.test(name)?name:"buffered-gc",Healthy:healthy,OverBudget:counts.overBudget??0,...counts,...(phase?{GcPhase:phase}:{})}));
  try{
   const {runBufferedGcJob}=await import("./buffered-gc-job.ts");
   const result=await runBufferedGcJob(process.env,{},diagnostics);metric(1,result);return{enabled:true,...result};

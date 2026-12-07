@@ -274,6 +274,9 @@ describe("G4-only schema: the post-G4 objects are absent", () => {
       "20261205174330_publication_azure_gc.sql",
       // Workspace wake queue for the optional coordination advisor.
       "20261206194818_coordination_advisor_dirty_workspaces.sql",
+      // G4 impact reviewed: re-emits only the buffered GC claim (post-G4) with an optional defer input; no table,
+      // column or grant.
+      "20261208000000_buffered_gc_defer_over_budget.sql",
     ]);
     expect(() => migrationFiles(REPO_ROOT, "20261105043800_typo.sql")).toThrow(/names no migration/);
     expect(OBJECTS.newFunctions.length).toBeGreaterThan(30);

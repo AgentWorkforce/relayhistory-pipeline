@@ -58,6 +58,8 @@ const CUSTOM_PLANS_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/
 const PAGE_KEYSET_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261105062350_buffered_search_feed_page_keyset.down.sql"), "utf8");
 const PUB_AZURE_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261205174326_ingest_publication_azure_provider.down.sql"), "utf8");
 const holdOff = async (pg: PGlite) => {
+  const gcDefer = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261208000000_buffered_gc_defer_over_budget.sql"])).rows.length;
+  if (gcDefer) await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261208000000_buffered_gc_defer_over_budget.down.sql"), "utf8"));
   const dirtyWorkspaces = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261206194818_coordination_advisor_dirty_workspaces.sql"])).rows.length;
   if (dirtyWorkspaces) await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261206194818_coordination_advisor_dirty_workspaces.down.sql"), "utf8"));
   if ((await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174329_publication_gc_origin.sql'")).rows.length)

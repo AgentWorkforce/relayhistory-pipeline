@@ -58,6 +58,9 @@ export function assertBufferedTicket(v: unknown): asserts v is BufferedGcTicket 
 export interface BufferedGcSql { query(sql: string, params: unknown[]): Promise<{ rows: Record<string, unknown>[] }> }
 export interface BufferedGcLedger {
   claim(limit: number): Promise<BufferedGcTicket[]>;
+  /** Rotate the first acquirable candidate without evaluating it (20261208000000).
+   * True when one stage was rotated, false when every candidate was busy. */
+  defer(): Promise<boolean>;
   prepare(ticket: BufferedGcTicket, spec: BufferedStageSpec): Promise<string>;
   swap(ticket: BufferedGcTicket, replacementStageToken: string | null): Promise<boolean>;
   finish(ticket: BufferedGcTicket, barrierVersionId: string): Promise<boolean>;
@@ -80,6 +83,11 @@ export function sqlBufferedGcLedger(db: BufferedGcSql,expectedGeneration:string,
       if (!Array.isArray(r.tickets) || r.tickets.length > limit) no('sql_tickets');
       r.tickets.forEach(assertBufferedTicket);
       return r.tickets;
+    },
+    async defer() {
+      const r = await call('ingest_buffer_gc_claim', { limit: 1, generation: expectedGeneration, defer: true });
+      if (!Array.isArray(r.tickets) || r.tickets.length !== 0 || (r.deferred !== 0 && r.deferred !== 1)) no('sql_defer');
+      return r.deferred === 1;
     },
     async prepare(t, spec) {
       assertBufferedSpec(spec);
@@ -165,19 +173,33 @@ export async function collectBufferedTicket(t: BufferedGcTicket, deps: BufferedG
  * most one ticket, after up to four nonblocking acquisition probes. Healthy
  * candidates also end that claim after their durable checked rotation. Thus a
  * five-call tick checks at most five healthy objects; persistent busy heads can
- * prevent progress. Claim failures still fail the tick, preserving earlier RPC
- * commits; collection errors keep their existing deferral rules. */
+ * prevent progress. A claim that exceeds its statement budget (sql_57014) rolls
+ * back its own rotation, so the tick sends one {"defer":true} claim that rotates
+ * that head unevaluated in its own transaction, counts it, and ends (20261208000000).
+ * Every other claim failure, and a failed deferral, still fails the tick,
+ * preserving earlier RPC commits; collection errors keep their existing deferral
+ * rules. */
 export async function bufferedGcTick(deps: BufferedGcDeps, limit = 10) {
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) no('claim_limit');
-  let examined = 0, finished = 0, deferred = 0;
+  let examined = 0, finished = 0, deferred = 0, overBudget = 0;
   for (let call = 0; call < limit; call++) {
     deps.diagnostics?.phase('claim');
-    const tickets = await deps.ledger.claim(1);
+    let tickets: BufferedGcTicket[];
+    try { tickets = await deps.ledger.claim(1); }
+    catch (e) {
+      if (!(e instanceof BufferedGcError) || e.code !== 'sql_57014') throw e;
+      // At most one unevaluated skip per tick. OverBudget counts the timed-out
+      // claim even when no candidate was acquirable for the deferral.
+      overBudget++;
+      deps.diagnostics?.phase('claim');
+      if (await deps.ledger.defer()) deferred++;
+      break;
+    }
     examined += tickets.length;
     for (const t of tickets) {
       try { if (await collectBufferedTicket(t, deps) === 'finished') finished++; else deferred++; }
       catch (e) { if (e instanceof BufferedGcError && ['sql_40001', 'sql_55P03', 'sql_57014', 'sql_RH041'].includes(e.code)) deferred++; else throw e; }
     }
   }
-  return { examined, finished, deferred };
+  return { examined, finished, deferred, overBudget };
 }

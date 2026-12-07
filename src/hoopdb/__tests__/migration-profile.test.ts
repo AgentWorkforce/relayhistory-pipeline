@@ -2743,6 +2743,16 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
       const open = src.indexOf(tag, start) + tag.length;
       return src.slice(open, src.indexOf(tag, open));
     };
+    // 20261208000000 (buffered GC defer) is newest: 194818's down refuses (55000) while it is applied; its down restores
+    // the exact 058010 claim body (SECURITY DEFINER kept).
+    const GC_DEFER = "upstream:20261208000000_buffered_gc_defer_over_budget.sql";
+    expect(await names()).toContain(GC_DEFER);
+    expect((await failure(rollback("20261206194818_coordination_advisor_dirty_workspaces.down.sql")))?.code).toBe("55000");
+    expect((await procSrc("sessions.ingest_buffer_gc_claim(jsonb)")).s).toContain("'deferred',v_deferred");
+    await rollback("20261208000000_buffered_gc_defer_over_budget.down.sql");
+    expect(await names()).not.toContain(GC_DEFER);
+    expect(await procSrc("sessions.ingest_buffer_gc_claim(jsonb)")).toEqual({ s: bodyOf("20261105058010_operator_user_erase.sql", "ingest_buffer_gc_claim", "$claim$"), d: true });
+    expect((await failure(rollback("20261208000000_buffered_gc_defer_over_budget.down.sql")))?.code).toBe("55000");
     await rollback("20261206194818_coordination_advisor_dirty_workspaces.down.sql");
     // 174330 is now newest: 174329's down refuses (55000) while it is applied; its down restores the exact 174329 GC
     // bodies (Azure publication GC refused again).

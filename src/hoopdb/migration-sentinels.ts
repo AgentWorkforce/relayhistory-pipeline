@@ -751,6 +751,10 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     evidence: "coordination advisor workspace queue, claim and expiry indexes, and queue functions",
     sql: "SELECT to_regclass('sessions.coordination_advisor_dirty_workspaces') IS NOT NULL AND to_regclass('sessions.coordination_advisor_dirty_order_idx') IS NOT NULL AND to_regclass('sessions.coordination_advisor_dirty_workspace_order_idx') IS NOT NULL AND to_regclass('sessions.coordination_advisor_dirty_expiry_idx') IS NOT NULL AND to_regprocedure('sessions.coordination_advisor_dirty_mark_v1(text,text)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisor_dirty_claim_v1(text[],integer)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisor_dirty_finish_v1(text,text,uuid,uuid,boolean)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisor_dirty_backstop_v1(text[],text,text,integer)') IS NOT NULL AS applied",
   },
+  "upstream:20261208000000_buffered_gc_defer_over_budget.sql": {
+    evidence: "the buffered GC claim carries the exact defer-over-budget body",
+    sql: "SELECT EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.ingest_buffer_gc_claim(jsonb)') AND prosecdef AND encode(sha256(convert_to(prosrc,'UTF8')),'hex')='3d4ed27bd6aa606ee5d1a86c5f0b224d77d96ff32afe34a639902aa9bd641d95') AS applied",
+  },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",
     sql: "SELECT to_regprocedure('sessions.coordination_advisor_write_facts_v1(text,text,timestamptz,timestamptz,text,integer)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisories_recent_v1(text,text,timestamptz)') IS NOT NULL AS applied",
@@ -759,6 +763,7 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
 
 /** The ALTER-only and replacement steps the CREATE inventory alone can't see. */
 export const NON_CREATE_STEPS = [
+  "upstream:20261208000000_buffered_gc_defer_over_budget.sql",
   "upstream:20261205000000_buffered_gc_native_key_lookup.sql",
   "upstream:20261105039000_buffered_gc_single_candidate.sql",
   "upstream:20261105043500_lazy_claim_clock_narrowing.sql",

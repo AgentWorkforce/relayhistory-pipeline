@@ -233,3 +233,68 @@ test("prospective ownership ends when original kept groups shrink and orphan cle
  expect(await f.rpc("finish",{...lease(orphan),barrierVersionId:"barrier-orphan"})).toEqual({finished:true});
  expect(await f.rpc("finish",{...lease(t),barrierVersionId:"barrier-retired-parent"})).toEqual({finished:true});
 });
+// 20261208000000: {"defer":true} rotates the first acquirable candidate without evaluating it.
+const stageRow=async(f:Awaited<ReturnType<typeof fixture>>,token:string)=>(await f.db.query("SELECT gc_checked_at,gc_lease_token,gc_lease_until,gc_lease_version,gc_generation,gc_keep_ordinals,gc_keep_groups,gc_replacement_stage_token,row_version::text,cleanup_state,receipt_state FROM sessions.ingest_stage_intents WHERE stage_token=$1",[token])).rows[0] as Record<string,unknown>;
+const gcOrder=async(f:Awaited<ReturnType<typeof fixture>>)=>(await f.db.query<{stage_token:string}>("SELECT stage_token FROM sessions.ingest_stage_intents WHERE cleanup_state<>'redacted' ORDER BY coalesce(gc_checked_at,created_at),stage_token")).rows.map(r=>r.stage_token);
+const createdAt=(f:Awaited<ReturnType<typeof fixture>>,token:string,day:number)=>f.db.query("UPDATE sessions.ingest_stage_intents SET created_at='2026-01-01'::timestamptz+$2::int*interval '1 day' WHERE stage_token=$1",[token,day]);
+test("defer rotates the first acquirable stage without evaluating, leasing or versioning it; the default claim is unchanged",async()=>{
+ const f=await fixture();
+ expect(await f.rpc("claim",{limit:1})).toEqual({tickets:[]});
+ expect(await f.rpc("claim",{limit:1,defer:true})).toEqual({tickets:[],deferred:0});
+ // Both stages need cleanup, so a default claim would lease the head.
+ const a=await f.stage(),b=await f.stage();await f.disable();
+ await createdAt(f,a.token,0);await createdAt(f,b.token,1);
+ const beforeA=await stageRow(f,a.token),beforeB=await stageRow(f,b.token);
+ expect(await gcOrder(f)).toEqual([a.token,b.token]);
+ expect(await f.rpc("claim",{limit:1,defer:true})).toEqual({tickets:[],deferred:1});
+ const afterA=await stageRow(f,a.token);
+ expect(afterA.gc_checked_at).toBeInstanceOf(Date);
+ expect({...afterA,gc_checked_at:null}).toEqual({...beforeA,gc_checked_at:null});
+ expect(await stageRow(f,b.token)).toEqual(beforeB);
+ expect(await gcOrder(f)).toEqual([b.token,a.token]);
+ // The default claim now evaluates and leases the next head; its output keeps the exact {tickets} shape.
+ const r=await f.rpc("claim",{limit:1});
+ expect(Object.keys(r)).toEqual(["tickets"]);expect(r.tickets).toHaveLength(1);expect(r.tickets[0].stageToken).toBe(b.token);
+ // A leased stage is not a candidate; the deferral rotates the next acquirable one.
+ expect(await f.rpc("claim",{limit:1,defer:true})).toEqual({tickets:[],deferred:1});
+ expect((await stageRow(f,b.token)).gc_lease_token).toBe(r.tickets[0].leaseToken);
+});
+test("a deferred privacy-prioritised stage keeps one more turn ahead of every ordinary stage; a second deferral sends it to the tail",async()=>{
+ const f=await fixture();
+ const o=await f.stage({groups:[[1]]}),p1=await f.stage({groups:[[1]]}),p2=await f.stage({groups:[[1]]});
+ await createdAt(f,o.token,0);await createdAt(f,p1.token,1);await createdAt(f,p2.token,2);
+ // What ingest_privacy_authority_complete writes for a reset or a disabled origin.
+ await f.db.query("UPDATE sessions.ingest_stage_intents SET gc_checked_at='-infinity' WHERE stage_token=ANY($1::uuid[])",[[p1.token,p2.token]]);
+ const [P,Q]=[p1.token,p2.token].sort();
+ expect(await gcOrder(f)).toEqual([P,Q,o.token]);
+ const defer=async(expected:string)=>{
+  expect(await gcOrder(f).then(x=>x[0])).toBe(expected);
+  expect(await f.rpc("claim",{limit:1,defer:true})).toEqual({tickets:[],deferred:1});
+  return (await stageRow(f,expected)).gc_checked_at as Date;
+ };
+ const firstP=await defer(P);
+ expect(firstP.getTime()).toBeLessThan(Date.parse("1950-01-01"));expect(Number.isFinite(firstP.getTime())).toBe(true);
+ expect(await gcOrder(f)).toEqual([Q,P,o.token]);
+ await defer(Q);
+ expect(await gcOrder(f)).toEqual([P,Q,o.token]);
+ const secondP=await defer(P);
+ expect(secondP.getTime()).toBeGreaterThan(Date.parse("2026-01-01"));
+ expect(await gcOrder(f)).toEqual([Q,o.token,P]);
+ await defer(Q);await defer(o.token);
+ expect(await gcOrder(f)).toEqual([P,Q,o.token]);
+ // A healthy default check of a still-prioritised stage sends it to the tail, as before.
+ await f.db.query("UPDATE sessions.ingest_stage_intents SET gc_checked_at='-infinity' WHERE stage_token=$1",[o.token]);
+ expect(await f.rpc("claim",{limit:1})).toEqual({tickets:[]});
+ expect(await gcOrder(f)).toEqual([P,Q,o.token]);
+});
+test("defer input is exact: only true, only with limit and generation, the generation still checked, the role still required",async()=>{
+ const f=await fixture(),s=await f.stage();
+ const before=await stageRow(f,s.token);
+ for(const p of [{defer:false},{defer:"true"},{defer:1},{defer:null},{defer:true,extra:1},{defer:true,limit:undefined}])
+  await expect(f.rpc("claim",{limit:1,...p})).rejects.toMatchObject({code:"22023"});
+ await expect(f.as("bulls96_session_ingest","SELECT sessions.ingest_buffer_gc_claim($1::jsonb)",[JSON.stringify({limit:1,defer:true})])).rejects.toMatchObject({code:"22023"});
+ await expect(f.rpc("claim",{limit:0,defer:true})).rejects.toMatchObject({code:"22023"});
+ await expect(f.rpc("claim",{limit:1,generation:"f".repeat(64),defer:true})).rejects.toMatchObject({code:"55000"});
+ await expect(f.as("bulls96_session_ingest_seeder","SELECT sessions.ingest_buffer_gc_claim($1::jsonb)",[JSON.stringify({limit:1,generation,defer:true})])).rejects.toMatchObject({code:"42501"});
+ expect(await stageRow(f,s.token)).toEqual(before);
+});
