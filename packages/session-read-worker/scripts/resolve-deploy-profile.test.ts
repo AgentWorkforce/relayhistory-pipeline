@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, test } from "vitest";
 import ts from "typescript";
-import { apiRoot, checkPreservedVersion, parseCommittedProfile, preservedProfile, profileInputs, resolveProfile, workflowEnvironment } from "./resolve-deploy-profile.ts";
+import { apiRoot, checkPreservedVersion, parseCommittedProfile, preservedProfile, profileInputs, resolveProfile, SUMMARY_FLAGS, workflowEnvironment } from "./resolve-deploy-profile.ts";
 import { CANONICAL_EVENTS_HOSTED_VAR, CANONICAL_EVENTS_WORKSPACES_VAR, RAW_STORE_VARS, renderDeployConfig } from "./render-deploy-config.ts";
 import { TENANT_KEY_BASE } from "../../../stacks/aws/tenants.ts";
 
@@ -118,6 +118,32 @@ describe("preserve the deployed Reader profile", () => {
       for (const flag of [undefined, "off"]) await expect(resolveProfile({ ...env, [key]: flag }, template, live), `${key}=${flag}`).rejects.toThrow(new RegExp(`change or drop live setting ${name}`));
       // Only off/on are inputs; nothing else is passed through as a value.
       for (const bad of ["true", "1", "ON", " on", "yes"]) await expect(resolveProfile({ ...env, [key]: bad }, template, get()), `${key}=${bad}`).rejects.toThrow(key === "ANALYSIS" ? /must be off, on or disable/ : /must be off or on/);
+    }
+  });
+  test("work_groups / session_intel / coordination_advisories: first activation, repeated on and a refused drop, in profile and preserve modes", async () => {
+    for (const mode of ["profile", "preserve"]) {
+      const base = { ...env, OWNER_BUFFERED: mode };
+      for (const [key, name] of [["WORK_GROUPS", "READ_API_WORK_GROUPS_ENABLED"], ["SESSION_INTEL", "READ_API_SESSION_INTEL_ENABLED"], ["COORDINATION_ADVISORIES", "READ_API_COORDINATION_ADVISORIES_ENABLED"]] as const) {
+        expect(SUMMARY_FLAGS[key]).toBe(name);
+        // Not live: off is unchanged and on is a new variable, not a collateral change.
+        for (const flag of [undefined, "", "off", "on"]) await expect(resolveProfile({ ...base, [key]: flag }, template, get()), `${mode} ${key}=${flag}`).resolves.toHaveProperty("OWNER_BUFFERED", "on");
+        // Live "true": a later deploy that repeats on is accepted; one that omits it is refused by name.
+        const live = get(version({ ...values, [name]: "true" }));
+        await expect(resolveProfile({ ...base, [key]: "on" }, template, live), `${mode} ${key} repeated`).resolves.toHaveProperty("OWNER_BUFFERED", "on");
+        for (const flag of [undefined, "off"]) await expect(resolveProfile({ ...base, [key]: flag }, template, live), `${mode} ${key}=${flag}`).rejects.toThrow(new RegExp(`change or drop live setting ${name}`));
+        for (const bad of ["true", "1", "ON", "yes"]) await expect(resolveProfile({ ...base, [key]: bad }, template, get()), `${mode} ${key}=${bad}`).rejects.toThrow(/must be off or on/);
+      }
+      // All three live together: every one must be repeated.
+      const all = get(version({ ...values, READ_API_WORK_GROUPS_ENABLED: "true", READ_API_SESSION_INTEL_ENABLED: "true", READ_API_COORDINATION_ADVISORIES_ENABLED: "true" }));
+      await expect(resolveProfile({ ...base, WORK_GROUPS: "on", SESSION_INTEL: "on", COORDINATION_ADVISORIES: "on" }, template, all)).resolves.toHaveProperty("OWNER_BUFFERED", "on");
+      await expect(resolveProfile({ ...base, WORK_GROUPS: "on", SESSION_INTEL: "on" }, template, all)).rejects.toThrow(/change or drop live setting READ_API_COORDINATION_ADVISORIES_ENABLED/);
+    }
+    // Explicit owner_buffered=on|off skips the live-settings guard (the workflow header says so for every
+    // deploy-only flag): a default-off dispatch is accepted and the command, which renders only "on" inputs,
+    // removes the live flag. That is the documented removal path, not a silent one in profile/preserve.
+    for (const mode of ["on", "off"]) {
+      const all = get(version({ ...values, READ_API_WORK_GROUPS_ENABLED: "true", READ_API_SESSION_INTEL_ENABLED: "true", READ_API_COORDINATION_ADVISORIES_ENABLED: "true" }));
+      await expect(resolveProfile({ ...env, OWNER_BUFFERED: mode, ...(mode === "on" ? { OWNER_BUFFERED_WORKSPACES: "*", OWNER_BUFFERED_S3_BUCKET: values.INGEST_S3_BUCKET, OWNER_BUFFERED_S3_REGION: values.INGEST_S3_REGION } : {}) }, template, all), `explicit ${mode}`).resolves.toHaveProperty("OWNER_BUFFERED", mode);
     }
   });
   test("the ANALYSIS_ADMIT Hyperdrive binding: added with SESSION_READ_ANALYSIS_HYPERDRIVE_ID, kept when repeated, never silently dropped or changed", async () => {
