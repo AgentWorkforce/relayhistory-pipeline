@@ -20,9 +20,9 @@ function recordingDb(opts: { catchUpError?: string } = {}) {
   const sql: string[] = [];
   const tx: SqlExecutor = { async query<R>(text: string) {
     sql.push(text);
-    if (opts.catchUpError && text.includes("work_group_evidence_catch_up_v1"))
+    if (opts.catchUpError && text.includes("work_group_evidence_catch_up_run_v1"))
       throw Object.assign(new Error("catch-up failed"), { code: opts.catchUpError });
-    return { rows: (text.includes("work_group_evidence_catch_up_v1") ? [{ visited: 2, enqueued: 2, skipped: 0 }] : []) as R[] };
+    return { rows: (text.includes("work_group_evidence_catch_up_run_v1") ? [{ visited: 2, enqueued: 2, skipped: 0 }] : []) as R[] };
   } };
   const client = {
     query: async (text: string, params?: unknown[]) => tx.query(text, params),
@@ -127,7 +127,7 @@ describe("flags on: the stage-specific loop", () => {
     expect(claims()).toHaveLength(1);
     expect(await handler({ searchJobs: true } as never, context as never)).toEqual({ ok: true });
     expect(claims()).toHaveLength(2);
-    const catchUps = () => sql.filter((s) => s.includes("work_group_evidence_catch_up_v1"));
+    const catchUps = () => sql.filter((s) => s.includes("work_group_evidence_catch_up_run_v1"));
     expect(catchUps()).toHaveLength(1);
     expect(sql.findLastIndex((s) => s.includes("claim_search_jobs_v1("))).toBeLessThan(sql.indexOf(catchUps()[0]!));
     expect(sql.indexOf("SET LOCAL statement_timeout = '15s'")).toBeLessThan(sql.indexOf(catchUps()[0]!));
@@ -149,7 +149,7 @@ describe("flags on: the stage-specific loop", () => {
 
     expect(await handler({ searchJobs: true } as never, { getRemainingTimeInMillis: () => 300_000 } as never))
       .toEqual({ ok: false });
-    const catchUp = sql.findIndex((s) => s.includes("work_group_evidence_catch_up_v1"));
+    const catchUp = sql.findIndex((s) => s.includes("work_group_evidence_catch_up_run_v1"));
     const probe = sql.findIndex((s) => s.includes("claim_search_probe_v1"));
     const claim = sql.findIndex((s) => s.includes("claim_search_jobs_v1"));
     expect(catchUp).toBeGreaterThan(probe);
@@ -174,6 +174,6 @@ describe("flags on: the stage-specific loop", () => {
     } as never)).toEqual({ ok: true });
     expect(sql.some((s) => s.includes("claim_search_probe_v1"))).toBe(true);
     expect(sql.some((s) => s.includes("claim_search_jobs_v1"))).toBe(true);
-    expect(sql.some((s) => s.includes("work_group_evidence_catch_up_v1"))).toBe(false);
+    expect(sql.some((s) => s.includes("work_group_evidence_catch_up_run_v1"))).toBe(false);
   });
 });
