@@ -12,6 +12,14 @@ export const SCHEMA_RELEASE = {
   owner: "postgres",
   runtime: "bulls96_runtime",
   dispatcher: { login: "khaliqgant", id: 1724137 },
+  /**
+   * The automation dispatcher (Khaliq, 2026-12-07T01:36Z and later in Claude Code session 9fbdb5ec: the direct-S3
+   * move and the Supabase cleanup must run "autonomously without any human intervention"). Its runs pass the same
+   * pinned-dispatcher gates as the human dispatcher: exact main, first attempt, protected environment, green CI,
+   * bound receipts and typed confirmations all still apply. Remove this entry to return every gated workflow to
+   * human-only dispatch.
+   */
+  automationDispatcher: { login: "AgentRelayBot", id: 311762608 },
   workflow: ".github/workflows/apply-session-schema.yml",
 } as const;
 /** One schema step name exactly as the migrator ledgers it (migrate.ts schemaSteps). */
