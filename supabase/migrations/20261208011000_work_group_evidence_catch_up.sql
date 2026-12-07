@@ -28,6 +28,27 @@ REVOKE ALL ON TABLE sessions.work_group_evidence_catch_up_cursor
   FROM PUBLIC, anon, authenticated, service_role,
        search_consumer_runtime, bulls96_read_api,
        bulls96_session_ingest, bulls96_session_ingest_seeder;
+-- A schema-owner default ACL can name an unexpected custom role. Strip every
+-- effective non-owner grantee, not only the known application roles above.
+DO $cursor_acl$
+DECLARE v_grantee text;
+BEGIN
+  FOR v_grantee IN
+    SELECT DISTINCT r.rolname
+      FROM pg_class AS c
+      CROSS JOIN LATERAL
+        aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) AS a
+      JOIN pg_roles AS r ON r.oid=a.grantee
+     WHERE c.oid='sessions.work_group_evidence_catch_up_cursor'::regclass
+       AND a.grantee<>c.relowner
+  LOOP
+    EXECUTE format(
+      'REVOKE ALL ON sessions.work_group_evidence_catch_up_cursor FROM %I',
+      v_grantee
+    );
+  END LOOP;
+END
+$cursor_acl$;
 
 CREATE FUNCTION sessions.work_group_evidence_catch_up_v1(p_limit integer)
 RETURNS TABLE (visited integer, enqueued integer, skipped integer)

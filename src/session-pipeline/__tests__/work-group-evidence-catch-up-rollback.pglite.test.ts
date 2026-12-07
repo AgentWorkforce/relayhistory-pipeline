@@ -30,6 +30,26 @@ async function database() {
   return db;
 }
 
+async function databaseWithPoisonedDefaultAcl() {
+  const db = new PGlite({ extensions: { btree_gin, pg_trgm } });
+  open.push(db);
+  await db.exec(read("supabase/tests/supabase_shim.sql"));
+  for (const file of SESSION_BOOTSTRAP_FILES) await db.exec(read(file));
+  for (const file of readdirSync(join(root, "supabase/migrations"))
+    .filter((f) => f.endsWith(".sql") && f !== FILE).sort())
+    await db.exec(read(`supabase/migrations/${file}`));
+  await db.exec(`CREATE ROLE catch_up_acl_probe NOLOGIN;
+    ALTER DEFAULT PRIVILEGES IN SCHEMA sessions
+      GRANT SELECT,UPDATE,TRUNCATE ON TABLES TO catch_up_acl_probe;
+    CREATE TABLE sessions.catch_up_acl_control(n integer);`);
+  expect((await db.query<{ allowed: boolean }>(
+    "SELECT has_table_privilege('catch_up_acl_probe','sessions.catch_up_acl_control','SELECT') AS allowed",
+  )).rows).toEqual([{ allowed: true }]);
+  await db.exec("DROP TABLE sessions.catch_up_acl_control");
+  await db.exec(UP);
+  return db;
+}
+
 async function rollback(db: PGlite) {
   try { await db.exec(DOWN); return "accepted" as const; }
   catch (error) { await db.exec("ROLLBACK"); return error as { code?: string; message?: string }; }
@@ -60,4 +80,30 @@ test("evidence catch-up rollback is checksum/newest guarded and cleanly reapplie
     .toEqual([{ present: true }]);
   expect((await db.query("SELECT to_regclass('sessions.work_group_evidence_catch_up_cursor') IS NOT NULL AS present")).rows)
     .toEqual([{ present: true }]);
+});
+
+test("evidence catch-up cursor strips an unexpected schema-owner default table ACL", async () => {
+  const db = await databaseWithPoisonedDefaultAcl();
+  expect((await db.query<{
+    select_allowed: boolean; update_allowed: boolean; truncate_allowed: boolean;
+  }>(
+    `SELECT has_table_privilege('catch_up_acl_probe',
+                                'sessions.work_group_evidence_catch_up_cursor','SELECT') AS select_allowed,
+            has_table_privilege('catch_up_acl_probe',
+                                'sessions.work_group_evidence_catch_up_cursor','UPDATE') AS update_allowed,
+            has_table_privilege('catch_up_acl_probe',
+                                'sessions.work_group_evidence_catch_up_cursor','TRUNCATE') AS truncate_allowed`,
+  )).rows).toEqual([{
+    select_allowed: false,
+    update_allowed: false,
+    truncate_allowed: false,
+  }]);
+  expect((await db.query<{ grants: number }>(
+    `SELECT count(*)::int AS grants
+       FROM pg_class AS c
+       CROSS JOIN LATERAL
+         aclexplode(coalesce(c.relacl,acldefault('r',c.relowner))) AS a
+      WHERE c.oid='sessions.work_group_evidence_catch_up_cursor'::regclass
+        AND a.grantee<>c.relowner`,
+  )).rows).toEqual([{ grants: 0 }]);
 });

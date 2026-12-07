@@ -356,6 +356,7 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
 
   test("the opaque cursor reaches a healthy eighteenth member after a fully refused window", async () => {
     await resetMarked();
+    await db.exec("CREATE TEMP TABLE IF NOT EXISTS catch_up_xid_noise(n bigint)");
     await db.query(
       `DELETE FROM sessions.work_group_evidence_bootstrap_members
         WHERE (org_id,workspace_id,harness,session_id)=($1,$2,$3,$4)`,
