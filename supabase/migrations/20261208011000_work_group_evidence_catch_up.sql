@@ -15,6 +15,15 @@ SET statement_timeout = '15s'
 AS $catch_up$
 DECLARE
   candidate record;
+  v_authority jsonb;
+  v_authority_schema_generation text;
+  v_head sessions.ingest_publication_heads%ROWTYPE;
+  v_epoch bigint;
+  v_canonical_id text;
+  v_provenance_schema_generation text;
+  v_publication_time timestamptz;
+  v_trace uuid;
+  v_work_key text;
   v_message jsonb;
   v_rows integer;
   v_visited integer := 0;
@@ -48,7 +57,8 @@ BEGIN
                        marked.harness,marked.session_id) AS work_key,
              live.managed,live.pointer_at,live.trace_id,live.revision,
              head.physical_session,head.machine_id,head.current_key,
-             head.pointer_revision,head.schema_generation,head.managed_trace_id
+             head.pointer_revision,head.generation,
+             clocks.publication_time AS managed_publication_time
         FROM marked
         JOIN sessions.session_directory AS d
           ON (d.org_id,d.workspace_id,d.harness,d.session_id)=
@@ -75,7 +85,7 @@ BEGIN
         ) AS live
         LEFT JOIN LATERAL (
           SELECT h.physical_session,h.machine_id,h.current_key,h.pointer_revision,
-                 a.schema_generation,p.trace_id AS managed_trace_id
+                 h.generation
             FROM sessions.ingest_publication_heads AS h
             JOIN sessions.session_index AS p
               ON (p.org_id,p.workspace_id,p.harness,p.session_id,p.machine_id,
@@ -99,24 +109,71 @@ BEGIN
            ORDER BY h.current_key COLLATE "C"
            LIMIT 1
         ) AS head ON live.managed
+        LEFT JOIN LATERAL (
+          SELECT max(a.published_at) AS publication_time
+            FROM sessions.ingest_publication_heads AS sibling
+            JOIN sessions.session_index AS p
+              ON (p.org_id,p.workspace_id,p.harness,p.session_id,p.machine_id,
+                  p.manifest_key,p.revision)=
+                 (sibling.org_id,sibling.workspace_id,sibling.physical_source,
+                  sibling.physical_session,sibling.machine_id,
+                  sibling.current_key,sibling.pointer_revision)
+            LEFT JOIN sessions.ingest_publication_images AS i
+              ON (i.manifest_key,i.generation,i.pointer_revision,i.raw_sha256)=
+                 (sibling.current_key,sibling.generation,
+                  sibling.pointer_revision,sibling.current_raw_sha256)
+            LEFT JOIN sessions.ingest_publication_attempts AS a
+              ON a.attempt_token=i.attempt_token AND a.state='published'
+             AND (a.org_id,a.workspace_id,a.user_id,a.origin_id)=
+                 (sibling.org_id,sibling.workspace_id,
+                  sibling.user_id,sibling.origin_id)
+           WHERE sibling.state='live'
+             AND p.deleted_at IS NULL AND p.scrubbed IS TRUE
+             AND NOT p.scrub_quarantined
+             AND (p.org_id,p.workspace_id,p.harness,
+                  coalesce(p.canonical_session_id,p.session_id))=
+                 (marked.org_id,marked.workspace_id,
+                  marked.harness,marked.session_id)
+          HAVING count(*)>0 AND count(*)=count(a.published_at)
+        ) AS clocks ON live.managed
+    ), eligible AS MATERIALIZED (
+      SELECT projected.*,
+             row_number() OVER (
+               ORDER BY projected.created_at,projected.run_id,projected.member_no,
+                        projected.org_id,projected.workspace_id,
+                        projected.harness,projected.session_id
+             ) - 1 AS ordinal,
+             count(*) OVER () AS candidate_count
+        FROM projected
+       WHERE (NOT projected.managed
+              OR (projected.current_key IS NOT NULL
+                  AND projected.managed_publication_time IS NOT NULL))
+         AND NOT EXISTS (
+           SELECT 1 FROM sessions.pipeline_jobs AS j
+            WHERE j.stage='search-index'
+              AND j.work_key=projected.work_key
+              AND (j.message->'payload'->>'epoch')::bigint >= projected.epoch
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM sessions.pipeline_dead_letters AS l
+            WHERE l.stage='search-index' AND l.state<>'resolved'
+              AND l.message->>'workKey'=projected.work_key
+              AND (l.message->'payload'->>'epoch')::bigint >= projected.epoch
+         )
     )
-    SELECT projected.*
-      FROM projected
-     WHERE (NOT projected.managed OR projected.current_key IS NOT NULL)
-       AND NOT EXISTS (
-         SELECT 1 FROM sessions.pipeline_jobs AS j
-          WHERE j.stage='search-index'
-            AND j.work_key=projected.work_key
-            AND (j.message->'payload'->>'epoch')::bigint >= projected.epoch
-       )
-       AND NOT EXISTS (
-         SELECT 1 FROM sessions.pipeline_dead_letters AS l
-          WHERE l.stage='search-index' AND l.state<>'resolved'
-            AND l.message->>'workKey'=projected.work_key
-            AND (l.message->'payload'->>'epoch')::bigint >= projected.epoch
-       )
-     ORDER BY projected.created_at,projected.run_id,projected.member_no,
-              projected.org_id,projected.workspace_id,projected.harness,projected.session_id
+    SELECT eligible.*
+      FROM eligible
+     -- Distinct transactions advance the starting point through a stable
+     -- candidate set. A scope whose authority is temporarily unavailable can
+     -- therefore be retried without pinning every healthy scope behind it,
+     -- and the bound remains exactly p_limit with no retry-state DML.
+     ORDER BY mod(
+                eligible.ordinal
+                - mod(txid_current(),eligible.candidate_count)
+                + eligible.candidate_count,
+                eligible.candidate_count
+              ),
+              eligible.ordinal
      LIMIT least(p_limit,500)
   LOOP
     v_visited := v_visited + 1;
@@ -128,32 +185,158 @@ BEGIN
     END IF;
     BEGIN
       IF candidate.managed THEN
-        -- A statement snapshot sees either the queue row or the committed
-        -- letter while a concurrent attempt parks, never a gap between them.
-        PERFORM sessions.enqueue_managed_search_wake_v1(
-          jsonb_build_object(
-            'orgId',candidate.org_id,
-            'workspaceId',candidate.workspace_id,
-            'harness',candidate.harness,
-            'sessionId',candidate.physical_session,
-            'machineId',candidate.machine_id,
-            'manifestKey',candidate.current_key,
-            'revision',candidate.pointer_revision::text,
-            'schemaGeneration',candidate.schema_generation
+        -- Authority is the currently admitted schema generation, while the
+        -- publish provenance is the historical generation that produced the
+        -- still-live image. A schema cutover must not rewrite that history or
+        -- make a valid live head unwakeable.
+        SELECT generation INTO STRICT v_authority_schema_generation
+          FROM sessions.__96bulls_role_validation
+         WHERE name='session_directory_search_worker' AND status='pass'
+         FOR SHARE;
+        v_authority := sessions.session_publication_lock(jsonb_build_object(
+          'orgId',candidate.org_id,
+          'workspaceId',candidate.workspace_id,
+          'harness',candidate.harness,
+          'sessionId',candidate.physical_session,
+          'machineId',candidate.machine_id,
+          'manifestKey',candidate.current_key,
+          'revision',candidate.pointer_revision::text,
+          'schemaGeneration',v_authority_schema_generation
+        ));
+        IF v_authority->'managed' IS DISTINCT FROM 'true'::jsonb
+           OR v_authority->'current' IS DISTINCT FROM 'true'::jsonb
+           OR (v_authority->>'generation')::uuid IS DISTINCT FROM candidate.generation
+           OR (v_authority->>'revision')::bigint IS DISTINCT FROM candidate.pointer_revision THEN
+          RAISE no_data_found;
+        END IF;
+
+        SELECT * INTO STRICT v_head
+          FROM sessions.ingest_publication_heads
+         WHERE generation=(v_authority->>'generation')::uuid
+           AND current_key=candidate.current_key AND state='live';
+        IF v_head.source='_none' AND v_head.session_id='_origin' THEN
+          RAISE no_data_found;
+        END IF;
+
+        SELECT d.event_projection_epoch,d.session_id,p.trace_id
+          INTO STRICT v_epoch,v_canonical_id,v_trace
+          FROM sessions.session_index AS p
+          JOIN sessions.session_directory AS d
+            ON (d.org_id,d.workspace_id,d.harness,d.session_id)=
+               (p.org_id,p.workspace_id,p.harness,
+                coalesce(p.canonical_session_id,p.session_id))
+         WHERE (p.org_id,p.workspace_id,p.harness,p.session_id,p.machine_id)=
+               (v_head.org_id,v_head.workspace_id,v_head.physical_source,
+                v_head.physical_session,v_head.machine_id)
+           AND p.manifest_key=v_head.current_key
+           AND p.revision=v_head.pointer_revision
+           AND p.deleted_at IS NULL AND p.scrubbed IS TRUE
+           AND NOT p.scrub_quarantined AND d.deleted_at IS NULL;
+
+        -- Preserve the exact image/attempt generation that supplied the
+        -- publish timestamp. The current PASS marker above only proves that
+        -- this still-live head may act now.
+        SELECT a.published_at,a.schema_generation
+          INTO STRICT v_publication_time,v_provenance_schema_generation
+          FROM sessions.ingest_publication_images AS i
+          JOIN sessions.ingest_publication_attempts AS a
+            ON a.attempt_token=i.attempt_token
+          JOIN sessions.ingest_stage_intents AS s
+            ON s.stage_token=a.stage_token
+         WHERE i.manifest_key=v_head.current_key
+           AND i.generation=v_head.generation
+           AND i.pointer_revision=v_head.pointer_revision
+           AND i.raw_sha256=v_head.current_raw_sha256
+           AND (a.org_id,a.workspace_id,a.user_id,a.origin_id)=
+               (v_head.org_id,v_head.workspace_id,v_head.user_id,v_head.origin_id)
+           AND (s.org_id,s.workspace_id,s.user_id,s.origin_id,s.batch_id,s.digest)=
+               (a.org_id,a.workspace_id,a.user_id,a.origin_id,a.batch_id,a.digest)
+           AND a.state='published' AND a.published_at IS NOT NULL;
+
+        -- Every live sibling of the canonical scope must still carry its own
+        -- published attempt. MAX alone would silently accept a missing clock.
+        SELECT max(a.published_at) INTO STRICT v_publication_time
+          FROM sessions.ingest_publication_heads AS sibling
+          JOIN sessions.session_index AS p
+            ON (p.org_id,p.workspace_id,p.harness,p.session_id,p.machine_id,
+                p.manifest_key,p.revision)=
+               (sibling.org_id,sibling.workspace_id,sibling.physical_source,
+                sibling.physical_session,sibling.machine_id,
+                sibling.current_key,sibling.pointer_revision)
+          LEFT JOIN sessions.ingest_publication_images AS i
+            ON (i.manifest_key,i.generation,i.pointer_revision,i.raw_sha256)=
+               (sibling.current_key,sibling.generation,
+                sibling.pointer_revision,sibling.current_raw_sha256)
+          LEFT JOIN sessions.ingest_publication_attempts AS a
+            ON a.attempt_token=i.attempt_token AND a.state='published'
+           AND (a.org_id,a.workspace_id,a.user_id,a.origin_id)=
+               (sibling.org_id,sibling.workspace_id,
+                sibling.user_id,sibling.origin_id)
+         WHERE sibling.state='live'
+           AND p.deleted_at IS NULL AND p.scrubbed IS TRUE
+           AND NOT p.scrub_quarantined
+           AND (p.org_id,p.workspace_id,p.harness,
+                coalesce(p.canonical_session_id,p.session_id))=
+               (v_head.org_id,v_head.workspace_id,
+                v_head.physical_source,v_canonical_id)
+        HAVING count(*)>0 AND count(*)=count(a.published_at);
+
+        IF v_epoch NOT BETWEEN 0 AND 9007199254740991
+           OR v_head.pointer_revision>9007199254740991
+           OR v_canonical_id<>v_head.session_id
+           OR v_trace IS NULL
+           OR v_trace='00000000-0000-0000-0000-000000000000'::uuid
+           OR position(chr(31) IN concat(v_head.org_id,v_head.workspace_id,
+                                         v_head.physical_source,v_canonical_id))>0 THEN
+          RAISE no_data_found;
+        END IF;
+        v_work_key := concat_ws(chr(31),'search',v_head.org_id,
+                                v_head.workspace_id,v_head.physical_source,
+                                v_canonical_id);
+        v_message := jsonb_build_object(
+          'v',1,'stage','search-index','workKey',v_work_key,
+          'revision',v_head.pointer_revision,
+          'ctx',jsonb_build_object(
+            'traceId',v_trace,'orgId',v_head.org_id,
+            'workspaceId',v_head.workspace_id,
+            'harness',v_head.physical_source,'sessionId',v_canonical_id
           ),
-          candidate.managed_trace_id
-        )
-        WHERE NOT EXISTS (
-                SELECT 1 FROM sessions.pipeline_jobs AS j
-                 WHERE j.stage='search-index' AND j.work_key=candidate.work_key
-                   AND (j.message->'payload'->>'epoch')::bigint >= candidate.epoch
-              )
-          AND NOT EXISTS (
-                SELECT 1 FROM sessions.pipeline_dead_letters AS l
-                 WHERE l.stage='search-index' AND l.state<>'resolved'
-                   AND l.message->>'workKey'=candidate.work_key
-                   AND (l.message->'payload'->>'epoch')::bigint >= candidate.epoch
-              );
+          'payload',jsonb_build_object(
+            'epoch',v_epoch,'generation',v_head.generation,
+            'schema_generation',v_provenance_schema_generation,
+            'clock',jsonb_build_object(
+              'source','publish',
+              'at',to_char(v_publication_time AT TIME ZONE 'UTC',
+                           'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+            )
+          )
+        );
+
+        -- One statement sees either a concurrent queue row or its committed
+        -- letter while an attempt parks, never a gap between them.
+        INSERT INTO sessions.pipeline_jobs AS jobs
+          (stage,work_key,trace_id,org_id,workspace_id,session_id,message,visible_at)
+        SELECT 'search-index',v_work_key,v_trace,v_head.org_id,
+               v_head.workspace_id,v_canonical_id,v_message,now()
+         WHERE NOT EXISTS (
+                 SELECT 1 FROM sessions.pipeline_jobs AS j
+                  WHERE j.stage='search-index' AND j.work_key=v_work_key
+                    AND (j.message->'payload'->>'epoch')::bigint>=v_epoch
+               )
+           AND NOT EXISTS (
+                 SELECT 1 FROM sessions.pipeline_dead_letters AS l
+                  WHERE l.stage='search-index' AND l.state<>'resolved'
+                    AND l.message->>'workKey'=v_work_key
+                    AND (l.message->'payload'->>'epoch')::bigint>=v_epoch
+               )
+        ON CONFLICT (work_key) WHERE stage='search-index'
+        DO UPDATE SET message=EXCLUDED.message,trace_id=EXCLUDED.trace_id,
+          attempts=0,dlq=false,
+          visible_at=CASE WHEN jobs.lease_id IS NULL
+                          THEN least(jobs.visible_at,EXCLUDED.visible_at)
+                          ELSE jobs.visible_at END
+        WHERE (EXCLUDED.message->'payload'->>'epoch')::bigint>
+              (jobs.message->'payload'->>'epoch')::bigint;
         GET DIAGNOSTICS v_rows = ROW_COUNT;
       ELSE
         v_message := jsonb_build_object(
@@ -206,7 +389,8 @@ BEGIN
       -- Publication currency can change between discovery and its existing
       -- authority lock. A busy or retired row is retried by a later tick; one
       -- row never aborts the rest of the bounded page.
-      WHEN serialization_failure OR lock_not_available OR no_data_found OR raise_exception THEN
+      WHEN serialization_failure OR lock_not_available OR no_data_found
+           OR object_not_in_prerequisite_state OR raise_exception THEN
         v_skipped := v_skipped + 1;
     END;
   END LOOP;

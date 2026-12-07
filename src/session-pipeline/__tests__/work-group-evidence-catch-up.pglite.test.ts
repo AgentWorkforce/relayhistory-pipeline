@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { PGlite } from "@electric-sql/pglite";
 import { catchUpWorkGroupEvidence, catchUpTick, claimSearchJobs, searchWorkKey, settleSearchJob, SEARCH_JOB_MAX_ATTEMPTS } from "../search-jobs.ts";
-import { publishedHead, type PublishedHead } from "./search-jobs-publication.ts";
+import { publishedHead, siblingHead, type PublishedHead } from "./search-jobs-publication.ts";
 
 const RPC = "sessions.work_group_evidence_catch_up_v1(integer)";
 const RUNTIME = "work_group_evidence_runtime";
@@ -25,7 +25,7 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
   afterAll(async () => { await head?.close(); });
 
   async function resetMarked(): Promise<{ run: string; epoch: string }> {
-    await db.exec("DELETE FROM sessions.pipeline_jobs WHERE stage='search-index'; TRUNCATE sessions.work_group_evidence_bootstrap_members");
+    await db.exec("DELETE FROM sessions.pipeline_jobs WHERE stage='search-index'; DELETE FROM sessions.pipeline_dead_letters WHERE stage='search-index'; TRUNCATE sessions.work_group_evidence_bootstrap_members");
     const run = crypto.randomUUID();
     const epoch = (await db.query<{ epoch: string }>(
       `UPDATE sessions.session_directory
@@ -179,6 +179,38 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
     )).rows).toEqual([{ count: 0 }]);
   }, 180_000);
 
+  test("a current PASS generation can authorize a still-live publication while its historical provenance stays unchanged", async () => {
+    const { epoch } = await resetMarked();
+    const original = (await db.query<{ generation: string }>(
+      "SELECT generation FROM sessions.__96bulls_role_validation WHERE name='session_directory_search_worker' AND status='pass'",
+    )).rows[0]!.generation;
+    const successor = "b".repeat(64);
+    expect(original).not.toBe(successor);
+    await db.query(
+      "UPDATE sessions.__96bulls_role_validation SET generation=$1 WHERE name='session_directory_search_worker'",
+      [successor],
+    );
+    try {
+      expect(await asRuntime(() => catchUpWorkGroupEvidence(db, 1)))
+        .toEqual({ visited: 1, enqueued: 1, skipped: 0 });
+      expect((await db.query<{ epoch: string; provenance: string; live_generation: string }>(
+        `SELECT message->'payload'->>'epoch' AS epoch,
+                message->'payload'->>'schema_generation' AS provenance,
+                message->'payload'->>'generation' AS live_generation
+           FROM sessions.pipeline_jobs WHERE stage='search-index'`,
+      )).rows).toEqual([{
+        epoch,
+        provenance: original,
+        live_generation: expect.stringMatching(/^[0-9a-f-]{36}$/),
+      }]);
+    } finally {
+      await db.query(
+        "UPDATE sessions.__96bulls_role_validation SET generation=$1 WHERE name='session_directory_search_worker'",
+        [original],
+      );
+    }
+  }, 180_000);
+
   test("an exhausted same-epoch letter stays parked instead of being silently restarted", async () => {
     await resetMarked();
     expect(await asRuntime(() => catchUpWorkGroupEvidence(db, 1)))
@@ -201,6 +233,50 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
               (SELECT count(*)::int FROM sessions.pipeline_dead_letters
                 WHERE stage='search-index' AND state='dead') AS letters`,
     )).rows).toEqual([{ jobs: 0, letters: 1 }]);
+  }, 180_000);
+
+  test("a skipped candidate rotates so a healthy scope reaches a limit-one page on the next transaction", async () => {
+    await resetMarked();
+    const invalid = await addTrustedMarked("invalid-epoch");
+    await db.query(
+      `UPDATE sessions.session_directory
+          SET event_projection_epoch=9007199254740992
+        WHERE (org_id,workspace_id,harness,session_id)=($1,$2,$3,$4)`,
+      [head.scope.orgId, head.scope.workspaceId, head.scope.harness, "invalid-epoch"],
+    );
+    const healthy = await addTrustedMarked("healthy-after-skip");
+
+    const first = await asRuntime(() => catchUpWorkGroupEvidence(db, 1));
+    const second = await asRuntime(() => catchUpWorkGroupEvidence(db, 1));
+    expect(first.visited + second.visited).toBe(2);
+    expect(first.enqueued + second.enqueued).toBe(1);
+    expect(first.skipped + second.skipped).toBe(1);
+    expect((await db.query<{ work_key: string }>(
+      "SELECT work_key FROM sessions.pipeline_jobs WHERE stage='search-index'",
+    )).rows).toEqual([{ work_key: healthy.workKey }]);
+    expect((await db.query<{ count: number }>(
+      "SELECT count(*)::int AS count FROM sessions.pipeline_jobs WHERE work_key=$1",
+      [invalid.workKey],
+    )).rows).toEqual([{ count: 0 }]);
+  }, 180_000);
+
+  test("a persistently unclocked managed scope does not consume the cap ahead of a healthy trusted import", async () => {
+    await resetMarked();
+    await siblingHead(db, head.key, "unclocked-catch-up", {
+      publishedAt: head.publishedAt,
+      attemptOrigin: "mismatched-origin",
+    });
+    const trusted = await addTrustedMarked("trusted-after-unclocked");
+
+    expect(await asRuntime(() => catchUpWorkGroupEvidence(db, 1)))
+      .toEqual({ visited: 1, enqueued: 1, skipped: 0 });
+    expect(await asRuntime(() => catchUpWorkGroupEvidence(db, 1)))
+      .toEqual({ visited: 0, enqueued: 0, skipped: 0 });
+    expect((await db.query<{ work_key: string; epoch: string; source: string }>(
+      `SELECT work_key,message->'payload'->>'epoch' AS epoch,
+              message->'payload'->'clock'->>'source' AS source
+         FROM sessions.pipeline_jobs WHERE stage='search-index'`,
+    )).rows).toEqual([{ work_key: trusted.workKey, epoch: trusted.epoch, source: "pointer" }]);
   }, 180_000);
 
   test("catalog pins the owner, SECURITY DEFINER boundary, search path, timeout and runtime-only grant", async () => {

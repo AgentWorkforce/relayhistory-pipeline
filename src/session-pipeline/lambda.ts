@@ -45,8 +45,8 @@ import { largeReadJobState, routeLargeRead } from "./large-read-worker.ts";
  * invocation claims (one at a time, through claim_search_jobs_v1) and runs up to SEARCH_JOBS_CLAIM (1-20, default 5)
  * open `search-index` jobs, settling each through settle_search_job_v1, then (time permitting) one extra probe of a
  * held scope (claim_search_probe_v1, fleet-bucket bounded); the {"searchJobs": true} schedule optionally calls the
- * runtime-only work_group_evidence_catch_up_v1 first when SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED is exactly "true",
- * then probes and runs the same ordinary passes without SQS traffic. The catch-up limit is 1-500 (default 100), and
+ * probes and runs the ordinary passes first, then calls the runtime-only work_group_evidence_catch_up_v1 when
+ * SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED is exactly "true" and time remains. The catch-up limit is 1-500 (default 100), and
  * the RPC can only enqueue existing managed search jobs for persisted, unready bootstrap members. Those four RPCs
  * are its only search SQL. Hosted
  * once-a-minute recovery of held scopes depends on that schedule rule being provisioned and enabled (its own go). SEARCH_WAKE_ENQUEUE=1 (only "1"; default off)
@@ -1002,21 +1002,29 @@ async function dispatchLambdaEvent(event: PipelineLambdaEvent, ready: () => Prom
       const rt = await ready();
       if (!rt.env.searchJobs || !rt.deps.search) throw new Error("search jobs unavailable");
       const deadline = searchJobsDeadline(rt.env, context);
+      // Drain already-admitted work before catch-up obtains a pool client or
+      // starts its independently timed RPC. A slow pool or timed-out catch-up
+      // therefore cannot consume the ordinary lane's deadline reserve.
+      const s = await drainSearchJobs({ sql: searchJobsSql(rt.deps.pointer.db), search: rt.deps.search, claim: rt.env.searchJobs.claim,
+        deadline, probeFirst: true });
       let catchUp: Awaited<ReturnType<typeof catchUpWorkGroupEvidence>> | undefined;
       let catchUpError: unknown;
       if (rt.env.searchJobs.evidenceCatchUp && !deadline?.()) {
+        const catchUpLimit = rt.env.searchJobs.evidenceCatchUp.limit;
         try {
-          catchUp = await catchUpWorkGroupEvidence(searchJobsSql(rt.deps.pointer.db), rt.env.searchJobs.evidenceCatchUp.limit);
+          // Arm the timeout before the outer SELECT begins. The function's
+          // own SET cannot time the already-running caller statement.
+          catchUp = await transaction(rt.deps.pointer.db, async (tx) => {
+            await tx.query("SET LOCAL statement_timeout = '15s'");
+            return catchUpWorkGroupEvidence(tx, catchUpLimit);
+          });
         } catch (error) {
           catchUpError = error;
-          // Catch-up has its own bounded statement budget. A refusal or
-          // timeout never starves the ordinary queue drain in this invocation.
+          // Catch-up has its own bounded statement budget and runs after the
+          // ordinary drain, so a refusal cannot starve admitted work.
           log.error("work group evidence catch-up failed", { stage: "search-index", ...errorFields(error) });
         }
       }
-      // The scheduled invocation probes FIRST (independently budgeted probe opportunity), then its ordinary passes.
-      const s = await drainSearchJobs({ sql: searchJobsSql(rt.deps.pointer.db), search: rt.deps.search, claim: rt.env.searchJobs.claim,
-        deadline, probeFirst: true });
       log.info("search jobs run", { stage: "search-index", claimed: s.claimed, acked: s.acked, retried: s.retried, exhausted: s.exhausted, skipped: s.lost, failed: s.failed,
         count: s.probes, catch_up_visited: catchUp?.visited ?? 0, catch_up_enqueued: catchUp?.enqueued ?? 0, catch_up_skipped: catchUp?.skipped ?? 0,
         state: s.deadlineExit ? "deadline" : "complete", ok: s.failed === 0 && catchUpError === undefined, duration_ms: Date.now() - started });

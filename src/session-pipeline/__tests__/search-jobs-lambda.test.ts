@@ -16,15 +16,19 @@ const BASE = {
 const SECRET = JSON.stringify({ hoopdb_url: "postgresql://synthetic.invalid/fixture", clickhouse: { url: "https://ch.invalid", user: "u", password: "p", database: "d" } });
 
 /** Every statement any path sends, through the pool and through transactions. */
-function recordingDb(opts: { catchUpError?: boolean } = {}) {
+function recordingDb(opts: { catchUpError?: string } = {}) {
   const sql: string[] = [];
   const tx: SqlExecutor = { async query<R>(text: string) {
     sql.push(text);
     if (opts.catchUpError && text.includes("work_group_evidence_catch_up_v1"))
-      throw Object.assign(new Error("catch-up denied"), { code: "42501" });
+      throw Object.assign(new Error("catch-up failed"), { code: opts.catchUpError });
     return { rows: (text.includes("work_group_evidence_catch_up_v1") ? [{ visited: 2, enqueued: 2, skipped: 0 }] : []) as R[] };
   } };
-  const db = { ...tx, pool: undefined, end: async () => {} } as unknown as HoopDb;
+  const client = {
+    query: async (text: string, params?: unknown[]) => tx.query(text, params),
+    release: () => {},
+  };
+  const db = { ...tx, pool: { connect: async () => client }, end: async () => {} } as unknown as HoopDb;
   const transact: SearchIndexDeps["transact"] = (work) => work(tx);
   return { sql, db, transact };
 }
@@ -125,17 +129,18 @@ describe("flags on: the stage-specific loop", () => {
     expect(claims()).toHaveLength(2);
     const catchUps = () => sql.filter((s) => s.includes("work_group_evidence_catch_up_v1"));
     expect(catchUps()).toHaveLength(1);
-    expect(sql.indexOf(catchUps()[0]!)).toBeLessThan(sql.findLastIndex((s) => s.includes("claim_search_jobs_v1(")));
+    expect(sql.findLastIndex((s) => s.includes("claim_search_jobs_v1("))).toBeLessThan(sql.indexOf(catchUps()[0]!));
+    expect(sql.indexOf("SET LOCAL statement_timeout = '15s'")).toBeLessThan(sql.indexOf(catchUps()[0]!));
     // Past the deadline margin nothing is claimed.
     expect(await drainSearchJobs({ sql: db, search: rt.deps.search!, claim: 3, deadline: () => true })).toMatchObject({ claimed: 0 });
     expect(claims()).toHaveLength(2);
     expect(direct()).toEqual([]);
   });
 
-  test("a catch-up refusal reports failure but never prevents the ordinary drain", async () => {
+  test("a catch-up timeout rolls back after the ordinary probe and drain have run", async () => {
     process.env.SEARCH_JOBS_ENABLED = "1";
     process.env.SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED = "true";
-    const { sql, db, transact } = recordingDb({ catchUpError: true });
+    const { sql, db, transact } = recordingDb({ catchUpError: "57014" });
     const rt = {
       env: lambdaEnv({ ...BASE, SEARCH_INDEX_ENABLED: "1", SEARCH_JOBS_ENABLED: "1", SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED: "true" }),
       deps: { pointer: { db, reader: { provider: "s3" } }, search: { transact } },
@@ -144,8 +149,31 @@ describe("flags on: the stage-specific loop", () => {
 
     expect(await handler({ searchJobs: true } as never, { getRemainingTimeInMillis: () => 300_000 } as never))
       .toEqual({ ok: false });
-    expect(sql.filter((s) => s.includes("work_group_evidence_catch_up_v1"))).toHaveLength(1);
+    const catchUp = sql.findIndex((s) => s.includes("work_group_evidence_catch_up_v1"));
+    const probe = sql.findIndex((s) => s.includes("claim_search_probe_v1"));
+    const claim = sql.findIndex((s) => s.includes("claim_search_jobs_v1"));
+    expect(catchUp).toBeGreaterThan(probe);
+    expect(catchUp).toBeGreaterThan(claim);
+    expect(sql).toContain("SET LOCAL statement_timeout = '15s'");
+    expect(sql).toContain("ROLLBACK");
+  });
+
+  test("a near-deadline invocation drains first and does not start catch-up after the reserve is crossed", async () => {
+    process.env.SEARCH_JOBS_ENABLED = "1";
+    process.env.SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED = "true";
+    const { sql, db, transact } = recordingDb();
+    const rt = {
+      env: lambdaEnv({ ...BASE, SEARCH_INDEX_ENABLED: "1", SEARCH_JOBS_ENABLED: "1", SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED: "true" }),
+      deps: { pointer: { db, reader: { provider: "s3" } }, search: { transact } },
+    } as unknown as Runtime;
+    let checks = 0;
+    const handler = createPipelineLambdaHandler({ loadRuntime: async () => rt });
+
+    expect(await handler({ searchJobs: true } as never, {
+      getRemainingTimeInMillis: () => ++checks <= 2 ? 65_000 : 50_000,
+    } as never)).toEqual({ ok: true });
     expect(sql.some((s) => s.includes("claim_search_probe_v1"))).toBe(true);
     expect(sql.some((s) => s.includes("claim_search_jobs_v1"))).toBe(true);
+    expect(sql.some((s) => s.includes("work_group_evidence_catch_up_v1"))).toBe(false);
   });
 });
