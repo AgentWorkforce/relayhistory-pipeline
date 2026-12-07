@@ -6,6 +6,17 @@
 -- 174328 is applied with this exact checksum, and while a later migration is applied. Never applied by this lane:
 -- applying it to any real database needs Khaliq's separate, explicit OK.
 BEGIN;
+-- Read committed only: every guard statement below then takes a fresh snapshot AFTER the locks are granted.
+DO $writer_isolation$ BEGIN
+ IF current_setting('transaction_isolation') IS DISTINCT FROM 'read committed'
+ THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='publication azure namespace: rollback requires read committed';END IF;
+END $writer_isolation$;
+-- Fence every writer before the emptiness check and hold it through COMMIT: first the pointer writers' gate
+-- (174328 takes it shared before its row locks), exclusively; then the image and move-ticket tables, so an in-flight
+-- prepare commits (and is refused below) or waits and then fails on the dropped column. A lock error or deadlock is
+-- terminal; this rollback has no automatic retry.
+SELECT pg_advisory_xact_lock(961996,50000);
+LOCK TABLE sessions.ingest_publication_images,sessions.session_index_namespace_moves IN ACCESS EXCLUSIVE MODE;
 DO $rollback_guard$ DECLARE v_sha text; BEGIN
  IF to_regclass('sessions.__96bulls_migrations')IS NULL
  THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='publication azure namespace: migration ledger required';END IF;

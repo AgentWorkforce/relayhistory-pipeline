@@ -63,8 +63,13 @@ export async function getUserDelegationKey(args: {
   });
   const text = await res.text();
   if (res.status !== 200) {
-    const code = res.headers.get("x-ms-error-code") ?? xmlText(text, "Code") ?? `http_${res.status}`;
-    throw new ObjectStoreError(res.status === 401 || res.status === 403 ? "unauthorized" : res.status >= 500 || res.status === 429 ? "transient" : "backend", "azure", `user delegation key refused (${code})`);
+    // Only the status and a validated Azure error code (letters only, e.g. AuthorizationPermissionMismatch) reach the
+    // message: the header or XML body is never copied as free text. Kinds follow errorForStatus (408/429/5xx retry).
+    const raw = res.headers.get("x-ms-error-code") ?? xmlText(text, "Code") ?? "";
+    const code = /^[A-Za-z]{1,64}$/.test(raw) ? `, ${raw}` : "";
+    const status = res.status;
+    const kind = status === 401 || status === 403 ? "unauthorized" : status === 408 || status === 429 || status >= 500 ? "transient" : "backend";
+    throw new ObjectStoreError(kind, "azure", `user delegation key refused (HTTP ${status}${code})`, { status });
   }
   const field = (name: string) => {
     const v = xmlText(text, name);

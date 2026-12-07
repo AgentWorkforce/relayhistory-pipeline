@@ -42,14 +42,17 @@ describe("signUserDelegationSas", () => {
 });
 
 /** A fake Azure endpoint: Get User Delegation Key (bearer only) and blob GETs. */
-function fakeAzure(opts: { refuse?: number } = {}) {
+function fakeAzure(opts: { refuse?: number; refusal?: { header?: string; body?: string } } = {}) {
   const calls: Array<{ method: string; path: string; auth: string | null; query: string }> = [];
   const fetcher = (async (input: Parameters<typeof fetch>[0], init: RequestInit = {}) => {
     const u = new URL(String(input instanceof Request ? input.url : input));
     const h = new Headers(init.headers);
     calls.push({ method: init.method ?? "GET", path: u.pathname, auth: h.get("authorization"), query: u.search });
     if (u.searchParams.get("comp") === "userdelegationkey") {
-      if (opts.refuse) return new Response("<Error><Code>AuthorizationPermissionMismatch</Code></Error>", { status: opts.refuse, headers: { "x-ms-error-code": "AuthorizationPermissionMismatch" } });
+      if (opts.refuse) {
+        const r = opts.refusal ?? { header: "AuthorizationPermissionMismatch", body: "<Error><Code>AuthorizationPermissionMismatch</Code></Error>" };
+        return new Response(r.body ?? "", { status: opts.refuse, headers: r.header === undefined ? {} : { "x-ms-error-code": r.header } });
+      }
       expect(h.get("authorization")).toBe("Bearer synthetic-access-token");
       const body = String(init.body);
       const start = /<Start>([^<]+)<\/Start>/.exec(body)![1]!, expiry = /<Expiry>([^<]+)<\/Expiry>/.exec(body)![1]!;
@@ -81,6 +84,30 @@ describe("presignGet", () => {
     expect(err?.code).toBe("unauthorized");
     expect(String(err?.message)).toContain("AuthorizationPermissionMismatch");
     expect(String(err?.message)).not.toContain("synthetic-access-token");
+  });
+
+  test("refusal redaction and kinds: only the status and a letters-only Azure code reach the message; 408 is retryable", async () => {
+    const SENSITIVE = "SENSITIVE trace=7f3a user@example.com eyJhbGciOi.sig";
+    const refuse = async (status: number, refusal: { header?: string; body?: string }) => {
+      const az = fakeAzure({ refuse: status, refusal });
+      const store = createAzureBlobStore({ account: "acct", container: "sessions", auth: { kind: "bearer", token: async () => ({ accessToken: "synthetic-access-token" }) }, fetch: az.fetcher });
+      return (await store.presignGet("k" as never, 60).then(() => null, (e: Error & { code?: string; status?: number; retryable?: boolean }) => e))!;
+    };
+    const cases: Array<[number, { header?: string; body?: string }, string, string]> = [
+      [403, { header: SENSITIVE }, "unauthorized", "(HTTP 403)"],                                         // free-text header dropped
+      [403, { body: `<Error><Code>${SENSITIVE}</Code><Message>${SENSITIVE}</Message></Error>` }, "unauthorized", "(HTTP 403)"],
+      [400, { body: SENSITIVE }, "backend", "(HTTP 400)"],                                                // not XML
+      [400, { header: "InvalidHeaderValue", body: `<Error><Message>${SENSITIVE}</Message></Error>` }, "backend", "(HTTP 400, InvalidHeaderValue)"],
+      [408, { header: "OperationTimedOut" }, "transient", "(HTTP 408, OperationTimedOut)"],
+      [429, {}, "transient", "(HTTP 429)"],
+      [503, { body: `<Error><Code>ServerBusy</Code><Message>${SENSITIVE}</Message></Error>` }, "transient", "(HTTP 503, ServerBusy)"],
+    ];
+    for (const [status, refusal, kind, want] of cases) {
+      const err = await refuse(status, refusal);
+      expect([err.code, err.status, err.retryable]).toEqual([kind, status, kind === "transient"]);
+      expect(err.message).toContain(want);
+      for (const leak of ["SENSITIVE", "example.com", "eyJhbGciOi", "synthetic-access-token"]) expect(err.message).not.toContain(leak);
+    }
   });
 
   test("shared key keeps the service SAS; a vended SAS cannot presign", async () => {
