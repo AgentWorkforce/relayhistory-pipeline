@@ -225,6 +225,7 @@ function overlapShape(profile: Record<string, unknown>): string | undefined {
  *                             controlMirror precondition.
  *   httpAdmissionStoppedOrgs  a non-empty list of distinct lowercase org UUIDs (omit for none):
  *                             INGEST_HTTP_ADMISSION_STOPPED_ORGS, the marker's workerHttpAdmission "off" precondition.
+ *   httpAdmissionStoppedByMarker  true only (omit for off): a valid per-org marker carries the Worker's HTTP stop.
  *   claimTimeoutBusy          "on" only (omit for off): INGEST_CLAIM_TIMEOUT_BUSY, a 57014 claim timeout answers the
  *                             429 ClaimLockBusy (deliver.ts).
  *   bufferLockBusy            "on" only (omit for off): INGEST_BUFFER_LOCK_BUSY, a buffer_intent / buffer_receipt lock
@@ -259,11 +260,12 @@ function overlapShape(profile: Record<string, unknown>): string | undefined {
  * These controls are never tracked in config/cloudflare/private-ingest-production.json (public repository): CI supplies them
  * from the protected environment's variables (privateIngestCutoverFromEnv), as it supplies kmsKeyArn.
  */
-export const PRIVATE_INGEST_CUTOVER_KEYS = ["s3FenceMirror", "httpAdmissionStoppedOrgs", "claimTimeoutBusy", "bufferLockBusy", "bufferLockRetry", "claimLockWaitMs", "lockRetryBudgetMs", "originClaimFence", "turnFenceRegister", "advertisedMaxRecords", "inflightLease"] as const;
+export const PRIVATE_INGEST_CUTOVER_KEYS = ["s3FenceMirror", "httpAdmissionStoppedOrgs", "httpAdmissionStoppedByMarker", "claimTimeoutBusy", "bufferLockBusy", "bufferLockRetry", "claimLockWaitMs", "lockRetryBudgetMs", "originClaimFence", "turnFenceRegister", "advertisedMaxRecords", "inflightLease"] as const;
 export type PrivateIngestCutover = {
   s3FenceMirror?: "on"; httpAdmissionStoppedOrgs?: string[]; claimTimeoutBusy?: "on"; bufferLockBusy?: "on"; bufferLockRetry?: "on";
   claimLockWaitMs?: number; lockRetryBudgetMs?: number; originClaimFence?: "on"; turnFenceRegister?: "on"; advertisedMaxRecords?: number;
   inflightLease?: "observe" | "on";
+  httpAdmissionStoppedByMarker?: true;
 };
 const inflightLeaseOk = (v: unknown): v is "observe" | "on" => v === "observe" || v === "on";
 const ADVERTISED_DIGITS = /^[1-9][0-9]{0,2}$/u;
@@ -280,6 +282,7 @@ const STOPPED_ORG = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 
 function checkedCutover(profile: Record<string, unknown>, live = false): PrivateIngestCutover {
   const mirror = profile.s3FenceMirror, orgs = profile.httpAdmissionStoppedOrgs;
+  const stoppedByMarker = profile.httpAdmissionStoppedByMarker;
   const timeoutBusy = profile.claimTimeoutBusy, lockWait = profile.claimLockWaitMs, originFence = profile.originClaimFence;
   const turnFenceRegister = profile.turnFenceRegister, retryBudget = profile.lockRetryBudgetMs;
   const bufferBusy = profile.bufferLockBusy, bufferRetry = profile.bufferLockRetry;
@@ -305,12 +308,15 @@ function checkedCutover(profile: Record<string, unknown>, live = false): Private
     privateIngestRefuse(live ? "private_ingest_live_cutover" : "private_ingest_profile_origin_claim_fence");
   if (turnFenceRegister !== undefined && turnFenceRegister !== "on")
     privateIngestRefuse(live ? "private_ingest_live_cutover" : "private_ingest_profile_turn_fence_register");
+  if (stoppedByMarker !== undefined && stoppedByMarker !== true)
+    privateIngestRefuse(live ? "private_ingest_live_cutover" : "private_ingest_profile_stopped_by_marker");
   if (orgs !== undefined && (!Array.isArray(orgs) || orgs.length === 0 || new Set(orgs).size !== orgs.length ||
       orgs.some((org) => typeof org !== "string" || !STOPPED_ORG.test(org))))
     privateIngestRefuse(live ? "private_ingest_live_cutover" : "private_ingest_profile_stopped_orgs");
   return {
     ...(mirror === "on" ? { s3FenceMirror: "on" as const } : {}),
     ...(orgs === undefined ? {} : { httpAdmissionStoppedOrgs: [...(orgs as string[])] }),
+    ...(stoppedByMarker === true ? { httpAdmissionStoppedByMarker: true as const } : {}),
     ...(timeoutBusy === "on" ? { claimTimeoutBusy: "on" as const } : {}),
     ...(bufferBusy === "on" ? { bufferLockBusy: "on" as const } : {}),
     ...(bufferRetry === "on" ? { bufferLockRetry: "on" as const } : {}),
@@ -328,6 +334,7 @@ function checkedCutover(profile: Record<string, unknown>, live = false): Private
  *   PRIVATE_INGEST_S3_FENCE_MIRROR             "on" or unset/empty; anything else refuses.
  *   PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_ORGS comma-separated org UUIDs or unset/empty; whitespace around an
  *                                              entry is not accepted, so a typo never silently drops an org.
+ *   PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER  "true" or unset/empty.
  *   PRIVATE_INGEST_CLAIM_TIMEOUT_BUSY          "on" or unset/empty; anything else refuses.
  *   PRIVATE_INGEST_BUFFER_LOCK_BUSY            "on" or unset/empty; anything else refuses.
  *   PRIVATE_INGEST_BUFFER_LOCK_RETRY           "on" or unset/empty; anything else refuses.
@@ -344,6 +351,8 @@ function checkedCutover(profile: Record<string, unknown>, live = false): Private
  */
 export function privateIngestCutoverFromEnv(env: Record<string, string | undefined>): PrivateIngestCutover {
   const mirror = env.PRIVATE_INGEST_S3_FENCE_MIRROR ?? "", orgs = env.PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_ORGS ?? "";
+  const stoppedByMarker = env.PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER ?? "";
+  if (stoppedByMarker !== "" && stoppedByMarker !== "true") privateIngestRefuse("private_ingest_profile_stopped_by_marker");
   const timeoutBusy = env.PRIVATE_INGEST_CLAIM_TIMEOUT_BUSY ?? "", lockWait = env.PRIVATE_INGEST_CLAIM_LOCK_WAIT_MS ?? "";
   if (mirror !== "" && mirror !== "on") privateIngestRefuse("private_ingest_profile_fence_mirror");
   if (timeoutBusy !== "" && timeoutBusy !== "on") privateIngestRefuse("private_ingest_profile_claim_timeout_busy");
@@ -364,6 +373,7 @@ export function privateIngestCutoverFromEnv(env: Record<string, string | undefin
   return checkedCutover({
     ...(mirror === "on" ? { s3FenceMirror: "on" } : {}),
     ...(orgs === "" ? {} : { httpAdmissionStoppedOrgs: orgs.split(",") }),
+    ...(stoppedByMarker === "true" ? { httpAdmissionStoppedByMarker: true } : {}),
     ...(timeoutBusy === "on" ? { claimTimeoutBusy: "on" } : {}),
     ...(bufferBusy === "on" ? { bufferLockBusy: "on" } : {}),
     ...(bufferRetry === "on" ? { bufferLockRetry: "on" } : {}),
@@ -387,6 +397,8 @@ function liveCutover(version: CloudflareWorkerVersion): PrivateIngestCutover {
     return rows[0]!.text as string;
   };
   const mirror = text("INGEST_S3_FENCE_MIRROR"), orgs = text("INGEST_HTTP_ADMISSION_STOPPED_ORGS");
+  const stoppedByMarker = text("INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER");
+  if (stoppedByMarker !== undefined && stoppedByMarker !== "true") privateIngestRefuse("private_ingest_live_cutover");
   const timeoutBusy = text("INGEST_CLAIM_TIMEOUT_BUSY"), lockWait = text("INGEST_CLAIM_LOCK_WAIT_MS");
   const bufferBusy = text("INGEST_BUFFER_LOCK_BUSY"), bufferRetry = text("INGEST_BUFFER_LOCK_RETRY");
   const originFence = text("INGEST_ORIGIN_CLAIM_FENCE");
@@ -400,6 +412,7 @@ function liveCutover(version: CloudflareWorkerVersion): PrivateIngestCutover {
   return checkedCutover({
     ...(mirror === undefined ? {} : { s3FenceMirror: mirror }),
     ...(orgs === undefined ? {} : { httpAdmissionStoppedOrgs: orgs.split(",") }),
+    ...(stoppedByMarker === "true" ? { httpAdmissionStoppedByMarker: true } : {}),
     ...(timeoutBusy === undefined ? {} : { claimTimeoutBusy: timeoutBusy }),
     ...(bufferBusy === undefined ? {} : { bufferLockBusy: bufferBusy }),
     ...(bufferRetry === undefined ? {} : { bufferLockRetry: bufferRetry }),

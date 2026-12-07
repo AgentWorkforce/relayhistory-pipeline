@@ -255,6 +255,8 @@ export interface SessionIngestInputs {
    * marker. A non-empty list of distinct org ids; omit for none (no var rendered, vars byte-identical to before).
    */
   httpAdmissionStoppedOrgs?: string[];
+  /** Render INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER=true. Omit for off. */
+  httpAdmissionStoppedByMarker?: true;
   /**
    * SESSIONS_NEON_EXIT: the Neon-exit release profile (src/shared/neon-exit.ts, docs/neon-exit-edge-map.md).
    * The Worker then refuses every request while any Neon edge is configured, so the stack refuses the
@@ -293,7 +295,7 @@ const AUTHORITY_ENV_KEYS = [
   "INGEST_AUTHORITY_EXPECT_AUTH_EPOCH",
   "INGEST_AUTHORITY_EXPECT_SOURCE_IDENTITY",
 ] as const;
-const KEYS = ["custodySource", "privacyAuthority", "expectedGeneration", "overlapGeneration", "acceptanceMode", "accountId", "hyperdriveId", "secretsStoreId", "kmsKeyArn", "maxPerUser", "maxPerOrg", "inlineMaxSessions", "replicaMode", "neonReplicaQueue", "authority", "asyncAdmission", "syncAdmissionFrozenReceipt", "claimLockBusy", "claimTimeoutBusy", "bufferLockBusy", "bufferLockRetry", "inflightLease", "claimLockWaitMs", "lockRetryBudgetMs", "advertisedMaxRecords", "originClaimFence", "turnFenceRegister", "neonExit", "uploadConsent", "s3FenceMirror", "httpAdmissionStoppedOrgs"];
+const KEYS = ["custodySource", "privacyAuthority", "expectedGeneration", "overlapGeneration", "acceptanceMode", "accountId", "hyperdriveId", "secretsStoreId", "kmsKeyArn", "maxPerUser", "maxPerOrg", "inlineMaxSessions", "replicaMode", "neonReplicaQueue", "authority", "asyncAdmission", "syncAdmissionFrozenReceipt", "claimLockBusy", "claimTimeoutBusy", "bufferLockBusy", "bufferLockRetry", "inflightLease", "claimLockWaitMs", "lockRetryBudgetMs", "advertisedMaxRecords", "originClaimFence", "turnFenceRegister", "neonExit", "uploadConsent", "s3FenceMirror", "httpAdmissionStoppedOrgs", "httpAdmissionStoppedByMarker"];
 
 function validAuthorityKeyRoot(value: unknown): value is string {
   if (typeof value !== "string" || !/^96bulls\/[A-Za-z0-9][A-Za-z0-9_/-]{0,151}$/.test(value) || value.endsWith("/")) return false;
@@ -427,6 +429,8 @@ export function assertSessionIngestInputs(p: unknown, refuse: (why: string) => n
     refuse('sessionIngest.uploadConsent must be "report", "hold-only" or "enforce" (omit for off)');
   if (v.s3FenceMirror !== undefined && v.s3FenceMirror !== "on")
     refuse('sessionIngest.s3FenceMirror must be "on" (omit for off)');
+  if (v.httpAdmissionStoppedByMarker !== undefined && v.httpAdmissionStoppedByMarker !== true)
+    refuse("sessionIngest.httpAdmissionStoppedByMarker must be true (omit for off)");
   if (v.httpAdmissionStoppedOrgs !== undefined) {
     const orgs: unknown = v.httpAdmissionStoppedOrgs;
     // The runtime parser's rule (http-admission-stop.ts), so a list the stack accepts never refuses Worker startup.
@@ -479,6 +483,7 @@ export function sessionIngestVars(p: SessionIngestInputs) {
     ...(p.uploadConsent ? { INGEST_UPLOAD_CONSENT: p.uploadConsent } : {}),
     ...(p.s3FenceMirror === "on" ? { INGEST_S3_FENCE_MIRROR: "on" } : {}),
     ...(p.httpAdmissionStoppedOrgs?.length ? { INGEST_HTTP_ADMISSION_STOPPED_ORGS: p.httpAdmissionStoppedOrgs.join(",") } : {}),
+    ...(p.httpAdmissionStoppedByMarker === true ? { INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER: "true" } : {}),
   };
 }
 
