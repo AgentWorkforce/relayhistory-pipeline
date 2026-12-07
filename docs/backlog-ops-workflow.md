@@ -178,7 +178,17 @@ Owner decisions (Khaliq, 2026-11-30, #owner-decisions): 253024802855415808, skip
 253029345053110272, build the no-hold marker tool. For the orgs in `BACKLOG_OPS_ORGS`, the per-org fence-authority
 marker `<root>/.ledger/fence-authority/<org>.json` is written by these two modes, without the W2 admission hold. The tool is `scripts/fence-authority-marker.ts` (library `src/session-ingest/fence-authority-marker.ts`).
 
-- **Two-phase cutover only.** The marker binds a catch-up, so the refresh order above (no catch-up) cannot use it.
+- **Scope.** Use 1–64 orgs. The receipt maps `org_0` through `org_63` to results in sorted scope order. The execute
+  confirmation binds that exact sorted org set using the scope digest. The dry run and execute must have the same scope.
+- **Empty SQL ledger.** Leave both `backfill_run` and `full_backfill_run` blank. After the same HTTP admission stop,
+  drained queue and control-mirror attestation, the marker checks every org in one read-only repeatable-read SQL snapshot.
+  Buffered batches, any stage intents, slots, revisions, ownership or SQL deletion/reset rows refuse this path.
+  The execute repeats the proof. It binds its successful empty-ledger dry and uses
+  `MARKER-EXECUTE <sha> DRY <dry_run> EMPTY-LEDGER ATTEST <scope> worker_http_admission_off,control_mirror_on`.
+  A mixed scope writes no markers. Orgs with an empty SQL ledger need only their markers.
+- **Buffered backlog.** Bind a catch-up and FULL. The refresh order above cannot supply the catch-up. Scope both backfills
+  to the marker's exact org set. The marker compares the scope-wide SQL fingerprint and revision-merge count and checks
+  each org's controls, layout, coverage and sweeper proof separately.
 - **Run time.** The layout verify lists the org's whole admission directory, in the dry run and again in the execute,
   inside the catch-up's 3-hour window that the drain also needs: for a large org, run them right after the catch-up.
   An execute writes no marker at or after the catch-up's created_at plus 3 hours (`marker_deadline_passed`): past that
@@ -189,10 +199,10 @@ marker `<root>/.ledger/fence-authority/<org>.json` is written by these two modes
   the phase A `backfill-execute` under 24 hours old and created before it. Both have exactly the run's scope, and the
   same ledger target. An execute's `dry_run` is a `marker-dry` created after the catch-up whose receipt shows every
   org ready or already present (`orgs_refused` 0) and records, in `bound_runs`, exactly the execute's catch-up and
-  FULL (checked by the credential step before any credential: a different fresh, valid pair refuses). Exactly ONE org
-  per run: an unscoped run refuses `backlog_ops_marker_scope`, more than one org `backlog_ops_marker_scope_multi` (the
-  receipts' counts are scope-wide, and the population below binds them to one org). Set `BACKLOG_OPS_ORGS` to the one
-  org for its whole sequence (FULL, catch-up, export, marker, drain).
+  FULL (checked by the credential step before any credential: a different fresh, valid pair refuses). Keep the same
+  `BACKLOG_OPS_ORGS` for FULL, catch-up, export, marker and drain. All orgs must pass preflight before any marker
+  can be written. Each write still uses create-only and readback. If a late failure interrupts a cohort, the receipt
+  reports the indexed results so the same scope can be rerun safely.
   The gate hands the catch-up's created_at to the tool (`catchup_created_ms`, from the GitHub API, never an input).
 - **What the tool proves.**
   - The fence, revision and ownership backfills: the bound receipts (checked before any credential), and SQL unmoved
