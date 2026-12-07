@@ -6,7 +6,7 @@
  *     (CloudShell / a role session; never a file).
  *   bun run scripts/buffered-drain.ts --dry-run  --bucket <name> [--region us-east-1] [--org <org> ...]
  *       [--concurrency 4] [--max-objects N] [--start-after <key> | --checkpoint-file <path> (execute only)]
- *       [--assume-empty-fence] [--reset-margin-seconds 300]
+ *       [--assume-empty-fence] [--reset-margin-seconds 300] [--rematerialize]
  *   bun run scripts/buffered-drain.ts --execute  --bucket <name> --kms-key-arn <arn> [same flags, never
  *       --assume-empty-fence]
  *
@@ -25,11 +25,21 @@
  *
  * A user without a backfilled `upload-fences.json` (0005 step 0) is always refused (`fence_absent`):
  * the backlog's deletions and resets were recorded in SQL, and the drain reads S3 alone.
+ * --rematerialize: recovery of a drain that ran before materialization (buffered-drain.ts `rematerialize`): stages whose
+ * `drained` marker predates it are drained again; only lines the canonical session does not hold are written.
  * --assume-empty-fence (dry run only; refused with --execute) classifies such a user as if the fence
  * were empty, counted in `fence_assumed_empty`, so a dry run before the backfill still measures the
  * backlog.
  *
- * Exactly one of --dry-run / --execute is required. --dry-run needs only s3:ListBucket and s3:GetObject
+ * --verify (read-only, its own mode): the record-level proof (src/session-ingest/drain-materialization.ts) of each org,
+ * with no drain and no baseline, so a canonical line the backlog does not account for fails (fail closed). Not with
+ * --rematerialize, --assume-empty-fence, --max-objects, --start-after or --checkpoint-file. Every write is refused.
+ * --verify-after (--execute only, whole drains only: not with --max-objects, --start-after or --checkpoint-file):
+ * snapshots each org's canonical lines before the drain (in memory, never written), then runs the same proof against
+ * that baseline after it. Both add `verify` to the summary: counts only, summed over the orgs (ok, orgs_failed, exact,
+ * counts per failure kind); never a key, an org or a record ref. A failed verification exits 1.
+ *
+ * Exactly one of --dry-run / --execute / --verify is required. --dry-run needs only s3:ListBucket and s3:GetObject
  * (and kms:Decrypt); every put/delete is refused in code as well. With INGEST_LEDGER_HOME_GUARD=on (default off) both
  * modes first GET `96bulls/.ledger/fence-authority/.ledger-home.json` and refuse a relocated ledger (ledger-store.ts
  * assertLedgerHomeHere: ledger_home_moved | ledger_home_invalid | access_denied | ledger_home_unavailable |
@@ -61,7 +71,9 @@ import { assertToolLedgerHome, homeGuardedToolStore, toolLedgerBucket, toolStore
 import { signRequest, type AwsCredentials } from "../packages/object-store/src/sigv4.ts";
 import { xmlElements, xmlText } from "../packages/object-store/src/xml.ts";
 import { BUFFER_STAGE_MAX_BYTES } from "../src/session-ingest/staging.ts";
-import { ACCEPTED_SUFFIX, DRAIN_LEASE_RELEASE_FAILED, DRAINED_SUFFIX, MAX_DRAIN_CONCURRENCY, SUPERSEDED_SUFFIX, drainBufferedBatches, parseDrainCheckpoint, parseStagedKey, type DrainCheckpoint, type DrainSummary } from "../src/session-ingest/buffered-drain.ts";
+import { ACCEPTED_SUFFIX, DRAIN_LEASE_RELEASE_FAILED, DRAINED_SUFFIX, MAX_DRAIN_CONCURRENCY, SUPERSEDED_SUFFIX, drainBufferedBatches, parseDrainCheckpoint, parseStagedKey, readLiveStaged, type DrainCheckpoint, type DrainSummary } from "../src/session-ingest/buffered-drain.ts";
+import { snapshotCanonical, verifyDrainMaterialization, type CanonicalSnapshot, type VerifyDeps, type VerifyFailure, type VerifyResult } from "../src/session-ingest/drain-materialization.ts";
+import { listKeysUnder } from "../src/session-ingest/ledger-log.ts";
 
 export const KEY_ROOT = "96bulls";
 const REGION = /^[a-z]{2}(-[a-z]+)+-\d$/;
@@ -70,13 +82,17 @@ const ORG = /^(?!\.)[A-Za-z0-9._-]{1,128}$/;
 const KMS = /^arn:aws:kms:[a-z0-9-]+:\d{12}:key\/[0-9a-f-]{36}$/;
 
 export interface DrainArgs {
-  mode: "dry_run" | "execute";
+  /** `verify`: read-only record-level proof (drain-materialization.ts) with no drain and no baseline. */
+  mode: "dry_run" | "execute" | "verify";
+  /** Execute only: snapshot each org's canonical lines (in memory) before the drain, then verify against them. */
+  verifyAfter?: true;
   bucket: string;
   region: string;
   orgs: string[];
   concurrency: number;
   /** Dry run only (refused with --execute here and in drainBufferedBatches). */
   assumeEmptyFence?: true;
+  rematerialize?: true;
   maxObjects?: number;
   /** Default 5 minutes in the drain; floor 1 minute. */
   resetMarginMs?: number;
@@ -86,7 +102,7 @@ export interface DrainArgs {
 }
 
 const VALUE_FLAGS = new Set(["--bucket", "--region", "--org", "--concurrency", "--max-objects", "--start-after", "--checkpoint-file", "--kms-key-arn", "--reset-margin-seconds"]);
-const BOOL_FLAGS = new Set(["--dry-run", "--execute", "--assume-empty-fence"]);
+const BOOL_FLAGS = new Set(["--dry-run", "--execute", "--verify", "--assume-empty-fence", "--rematerialize", "--verify-after"]);
 
 /** Strict parsing: nothing unvalidated reaches the S3 host, and the mode is never implied. */
 export function parseDrainArgs(argv: string[]): DrainArgs {
@@ -103,8 +119,8 @@ export function parseDrainArgs(argv: string[]): DrainArgs {
     else if (one.has(a)) throw new Error(`${a} given twice`);
     else one.set(a, v);
   }
-  if (bools.has("--dry-run") === bools.has("--execute")) throw new Error("exactly one of --dry-run / --execute is required");
-  const mode = bools.has("--execute") ? "execute" : "dry_run";
+  if (["--dry-run", "--execute", "--verify"].filter((m) => bools.has(m)).length !== 1) throw new Error("exactly one of --dry-run / --execute / --verify is required");
+  const mode = bools.has("--execute") ? "execute" : bools.has("--verify") ? "verify" : "dry_run";
   const bucket = one.get("--bucket") ?? "", region = one.get("--region") ?? "us-east-1";
   if (!BUCKET.test(bucket)) throw new Error("--bucket must be a plain S3 bucket name");
   if (!REGION.test(region)) throw new Error("--region must be an AWS region name like us-east-1");
@@ -124,12 +140,25 @@ export function parseDrainArgs(argv: string[]): DrainArgs {
   if (checkpointFile !== undefined && mode === "dry_run") throw new Error("--checkpoint-file is only for --execute (use --start-after to page a dry run)");
   if (startAfter !== undefined && !validResumeKey(startAfter)) throw new Error("--start-after must be a buffered staged key or its drained marker");
   if (mode === "execute" && (kmsKeyArn === undefined || !KMS.test(kmsKeyArn))) throw new Error("--execute requires --kms-key-arn (the bucket's KMS key ARN)");
-  if (mode === "dry_run" && kmsKeyArn !== undefined) throw new Error("--kms-key-arn is only for --execute");
+  if (mode !== "execute" && kmsKeyArn !== undefined) throw new Error("--kms-key-arn is only for --execute");
+  // A verification judges a whole org: a paged or bounded run would leave stages undrained, and a resumed run has no
+  // baseline from before its first part. Refused rather than reported as a failure.
+  if (mode === "verify") {
+    for (const f of ["--rematerialize", "--assume-empty-fence", "--verify-after", "--max-objects", "--start-after", "--checkpoint-file"]) {
+      if (bools.has(f) || one.has(f)) throw new Error(`${f} is not for --verify`);
+    }
+  }
+  if (bools.has("--verify-after")) {
+    if (mode !== "execute") throw new Error("--verify-after is only for --execute (use --verify for a read-only check)");
+    for (const f of ["--max-objects", "--start-after", "--checkpoint-file"]) if (one.has(f)) throw new Error(`--verify-after needs a whole drain: not with ${f}`);
+  }
   const assumeEmptyFence = bools.has("--assume-empty-fence");
   if (assumeEmptyFence && mode !== "dry_run") throw new Error("--assume-empty-fence is only for --dry-run");
   return {
     mode, bucket, region, orgs, concurrency,
     ...(assumeEmptyFence ? { assumeEmptyFence: true as const } : {}),
+    ...(bools.has("--rematerialize") ? { rematerialize: true as const } : {}),
+    ...(bools.has("--verify-after") ? { verifyAfter: true as const } : {}),
     ...(maxObjects !== undefined ? { maxObjects } : {}),
     ...(resetMarginSeconds !== undefined ? { resetMarginMs: resetMarginSeconds * 1000 } : {}),
     ...(startAfter !== undefined ? { startAfter } : {}),
@@ -174,11 +203,80 @@ export async function discoverOrgs(args: { bucket: string; region: string; crede
 const progressLine = (s: DrainSummary) =>
   JSON.stringify({ progress: true, listed: s.listed, ...Object.fromEntries(Object.entries(s.objects).filter(([, n]) => n > 0)), lines_written: s.lines.written });
 
+const decompressStage = (bytes: Uint8Array) => new Uint8Array(zstdDecompressSync(bytes, { maxOutputLength: BUFFER_STAGE_MAX_BYTES }));
+
+/**
+ * The verification's output: counts only, summed over the orgs. Never a key, an org, a ref or content (the per-record
+ * refs are hashes of tenant identity tuples). `ok` only when every org verified with no failure.
+ */
+export interface VerifySummary {
+  ok: boolean;
+  orgs: number;
+  orgs_failed: number;
+  /** `true` when every org was judged against a canonical snapshot taken right before the drain (--verify-after). */
+  baseline: boolean;
+  exact: number;
+  superseded_later: number;
+  index_winners_canonical: number;
+  winners_digest_unproven: number;
+  excluded_absent: number;
+  baseline_preserved: number;
+  counts: Record<VerifyFailure, number>;
+}
+
+/** The verifier's reads through `store` (the routed tool store: the revision index may live in the ledger bucket). */
+export function drainVerifyDeps(store: ObjectStore): VerifyDeps {
+  return {
+    list: (prefix) => listKeysUnder(store, prefix.endsWith("/") ? prefix : `${prefix}/`),
+    readStaged: (key) => readLiveStaged(store, key, decompressStage),
+    parseStagedKey,
+  };
+}
+
+/** A store that refuses every write: verification needs only reads, and is held to it in code as well as in IAM. */
+export function verifyReadOnlyStore(store: ObjectStore): ObjectStore {
+  return new Proxy(store, {
+    get(target, prop) {
+      if (prop === "put" || prop === "delete") return () => Promise.reject(new Error("verify_write_refused"));
+      const v = Reflect.get(target, prop, target);
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  });
+}
+
+/** Verifies each org in turn (against its baseline when given) and sums the results. */
+export async function verifyOrgs(store: ObjectStore, orgs: string[], baselines?: Map<string, CanonicalSnapshot>): Promise<VerifySummary> {
+  const deps = drainVerifyDeps(store);
+  const sum: VerifySummary = {
+    ok: true, orgs: orgs.length, orgs_failed: 0, baseline: baselines !== undefined, exact: 0, superseded_later: 0, index_winners_canonical: 0,
+    winners_digest_unproven: 0, excluded_absent: 0, baseline_preserved: 0, counts: {} as Record<VerifyFailure, number>,
+  };
+  for (const orgId of orgs) {
+    const baseline = baselines?.get(orgId);
+    if (baselines !== undefined && baseline === undefined) throw new Error("verify_baseline_missing");
+    const r: VerifyResult = await verifyDrainMaterialization({ store, keyRoot: KEY_ROOT, orgId, decompress: decompressStage, ...(baseline ? { baseline } : {}) }, deps);
+    if (!r.ok) { sum.ok = false; sum.orgs_failed++; }
+    for (const k of ["exact", "superseded_later", "index_winners_canonical", "winners_digest_unproven", "excluded_absent", "baseline_preserved"] as const) sum[k] += r[k];
+    for (const [k, n] of Object.entries(r.counts) as [VerifyFailure, number][]) sum.counts[k] = (sum.counts[k] ?? 0) + n;
+  }
+  // No org judged proves nothing.
+  if (orgs.length === 0) sum.ok = false;
+  return sum;
+}
+
+/** --verify: the read-only proof with no baseline (fail closed: a canonical line the backlog does not explain fails). */
+export async function runVerify(args: DrainArgs, deps: { store: ObjectStore; orgs: () => Promise<string[]> }): Promise<{ mode: "verify"; verify: VerifySummary }> {
+  if (args.mode !== "verify") throw new Error("verify_mode_required");
+  const orgs = args.orgs.length ? args.orgs : await deps.orgs();
+  return { mode: "verify", verify: await verifyOrgs(verifyReadOnlyStore(deps.store), orgs) };
+}
+
 /**
  * Everything the CLI does after building its store: the checkpoint (read, validated, resumed from, rewritten
  * atomically after every group), the drain and its progress. The process entry below only builds the S3 store.
  */
-export async function runDrain(args: DrainArgs, deps: { store: ObjectStore; orgs: () => Promise<string[]>; stderr?: (line: string) => void; halt?: () => unknown }): Promise<DrainSummary> {
+export async function runDrain(args: DrainArgs, deps: { store: ObjectStore; orgs: () => Promise<string[]>; stderr?: (line: string) => void; halt?: () => unknown }): Promise<DrainSummary & { verify?: VerifySummary }> {
+  if (args.mode === "verify") throw new Error("verify_mode_not_a_drain");
   const startAfter = args.startAfter;
   // The checkpoint file holds a DrainCheckpoint: the watermark and the export generation of every org up to it. The
   // drain uses it only under the same generations (else it restarts from the beginning: summary.resume).
@@ -189,13 +287,23 @@ export async function runDrain(args: DrainArgs, deps: { store: ObjectStore; orgs
     resume = saved;
   }
   const orgs = args.orgs.length ? args.orgs : await deps.orgs();
+  // --verify-after: every org's canonical lines BEFORE the drain, held in memory only (customer content: never written
+  // anywhere). An unreadable session throws here, before the drain starts.
+  let baselines: Map<string, CanonicalSnapshot> | undefined;
+  if (args.verifyAfter) {
+    if (args.mode !== "execute") throw new Error("verify_after_requires_execute");
+    baselines = new Map();
+    const ro = verifyReadOnlyStore(deps.store), vdeps = drainVerifyDeps(ro);
+    for (const orgId of orgs) baselines.set(orgId, await snapshotCanonical({ store: ro, keyRoot: KEY_ROOT, orgId, decompress: decompressStage }, vdeps));
+  }
   let lastProgress = 0;
-  return drainBufferedBatches({
+  const summary = await drainBufferedBatches({
     store: deps.store, keyRoot: KEY_ROOT, orgs, dryRun: args.mode === "dry_run", concurrency: args.concurrency,
     ...(deps.halt ? { halt: deps.halt } : {}),
     ...(args.assumeEmptyFence ? { assumeEmptyFence: true } : {}),
+    ...(args.rematerialize ? { rematerialize: true } : {}),
     ...(args.resetMarginMs !== undefined ? { resetMarginMs: args.resetMarginMs } : {}),
-    decompress: (bytes) => new Uint8Array(zstdDecompressSync(bytes, { maxOutputLength: BUFFER_STAGE_MAX_BYTES })),
+    decompress: decompressStage,
     ...(args.maxObjects !== undefined ? { maxObjects: args.maxObjects } : {}),
     ...(startAfter !== undefined ? { startAfter } : {}),
     ...(resume ? { resume } : {}),
@@ -212,6 +320,8 @@ export async function runDrain(args: DrainArgs, deps: { store: ObjectStore; orgs
       (deps.stderr ?? ((l) => process.stderr.write(l)))(progressLine(s) + "\n");
     },
   });
+  if (!baselines) return summary;
+  return { ...summary, verify: await verifyOrgs(verifyReadOnlyStore(deps.store), orgs, baselines) };
 }
 
 /**
@@ -244,13 +354,30 @@ export async function runDrainTool(args: DrainArgs, deps: {
   create?: (config: Parameters<typeof createS3Store>[0]) => unknown;
   stderr?: (line: string) => void;
   recheck?: { intervalMs?: number; now?: () => number };
-}): Promise<DrainSummary> {
+}): Promise<DrainSummary & { verify?: VerifySummary }> {
   const stores = drainStores(args, deps.env, deps.credentials, deps.create, toolLedgerBucket(deps.env, args));
   await assertToolLedgerHome(stores, KEY_ROOT, args.bucket, deps.env);
   const store = homeGuardedToolStore(stores, KEY_ROOT, args.bucket, deps.env, deps.recheck);
+  if (args.mode === "verify") throw new Error("verify_mode_not_a_drain");
   // A sticky refusal mid-run stops the drain at its next batch group, releases the lease (a Locker write the guard lets
   // through) and fails the run with the closed code, never a green summary with write_failed counts.
   return runDrain(args, { store, orgs: deps.orgs, halt: () => store.homeRefusal(), ...(deps.stderr ? { stderr: deps.stderr } : {}) });
+}
+
+/**
+ * --verify's process entry: the same stores and fork guard as the drain (the revision index may live in the ledger
+ * bucket), then runVerify through a store that refuses every write.
+ */
+export async function runVerifyTool(args: DrainArgs, deps: {
+  env: Record<string, string | undefined>;
+  credentials: Parameters<typeof createS3Store>[0]["credentials"];
+  orgs: () => Promise<string[]>;
+  create?: (config: Parameters<typeof createS3Store>[0]) => unknown;
+}): Promise<{ mode: "verify"; verify: VerifySummary }> {
+  if (args.mode !== "verify") throw new Error("verify_mode_required");
+  const stores = drainStores(args, deps.env, deps.credentials, deps.create, toolLedgerBucket(deps.env, args));
+  await assertToolLedgerHome(stores, KEY_ROOT, args.bucket, deps.env);
+  return runVerify(args, { store: homeGuardedToolStore(stores, KEY_ROOT, args.bucket, deps.env), orgs: deps.orgs });
 }
 
 /**
@@ -271,7 +398,7 @@ if (import.meta.main) {
   try {
     args = parseDrainArgs(process.argv.slice(2));
   } catch (error) {
-    console.error(`${(error as Error).message}\nusage: (--dry-run | --execute --kms-key-arn <arn>) --bucket <name> [--region r] [--org o ...] [--concurrency n] [--max-objects n] [--start-after key | --checkpoint-file path (execute only)] [--assume-empty-fence (dry run only)] [--reset-margin-seconds n (default 300, min 60)]; --execute only after controls dual-write is live and a fresh backfill rerun; one drain process at a time (lease at 96bulls/.drain/lock.json); AWS_* credentials in the environment`);
+    console.error(`${(error as Error).message}\nusage: (--dry-run | --execute --kms-key-arn <arn> [--verify-after] | --verify) --bucket <name> [--region r] [--org o ...] [--concurrency n] [--max-objects n] [--start-after key | --checkpoint-file path (execute only)] [--assume-empty-fence (dry run only)] [--reset-margin-seconds n (default 300, min 60)] [--rematerialize]; --execute only after controls dual-write is live and a fresh backfill rerun; one drain process at a time (lease at 96bulls/.drain/lock.json); AWS_* credentials in the environment`);
     process.exit(2);
   }
   const accessKeyId = process.env.AWS_ACCESS_KEY_ID, secretAccessKey = process.env.AWS_SECRET_ACCESS_KEY;
@@ -282,9 +409,12 @@ if (import.meta.main) {
   const credentials: AwsCredentials = { accessKeyId, secretAccessKey, ...(process.env.AWS_SESSION_TOKEN ? { sessionToken: process.env.AWS_SESSION_TOKEN } : {}) };
   try {
     assertLedgerHomeGuardValid();
-    const summary = await runDrainTool(args, { env: process.env, credentials, orgs: () => discoverOrgs({ bucket: args.bucket, region: args.region, credentials }) });
-    if (summary.lease_release !== undefined) process.stderr.write(summary.lease_release + "\n");
+    const toolDeps = { env: process.env, credentials, orgs: () => discoverOrgs({ bucket: args.bucket, region: args.region, credentials }) };
+    const summary = args.mode === "verify" ? await runVerifyTool(args, toolDeps) : await runDrainTool(args, toolDeps);
+    if ("lease_release" in summary && summary.lease_release !== undefined) process.stderr.write(summary.lease_release + "\n");
     process.stdout.write(JSON.stringify(summary) + "\n");
+    // A failed verification is a failed run: the summary still prints (counts only).
+    if (summary.verify && !summary.verify.ok) process.exitCode = 1;
   } catch (error) {
     // A closed reason only: an S3 error message can carry a key.
     process.stdout.write(JSON.stringify(drainRefusal(error)) + "\n");
