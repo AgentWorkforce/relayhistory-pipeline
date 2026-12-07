@@ -22,6 +22,7 @@ import {
 import {
   githubGet,
   isPinnedOrAutomationDispatcher,
+  isSameDispatcher,
   requireGreenPushRuns,
   requireHumanApproval,
   requireProtectedEnvironment,
@@ -67,7 +68,7 @@ export async function admissionRenewalGithubGate(
     if (String(plan.id) !== input.planRun || String(plan.id) === env.GITHUB_RUN_ID ||
         plan.path !== ADMISSION_RENEWAL_WORKFLOW || plan.head_sha !== input.sha || plan.head_branch !== "main" ||
         plan.event !== "workflow_dispatch" || plan.run_attempt !== 1 || plan.status !== "completed" ||
-        plan.conclusion !== "success" || !isPinnedOrAutomationDispatcher(plan) || !Number.isFinite(created) ||
+        plan.conclusion !== "success" || !isPinnedOrAutomationDispatcher(plan) || !isSameDispatcher(run, plan) || !Number.isFinite(created) ||
         now - created >= ADMISSION_RENEWAL_PLAN_MAX_AGE_MS || created > now)
       refuse("admission_renewal_gate_plan_run");
     const artifacts = await get(base + "/actions/runs/" + input.planRun + "/artifacts?per_page=100");

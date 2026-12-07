@@ -43,6 +43,10 @@ export async function overlapGithubGate(
     actor?.type === "User" && actor?.id === d.id && actor?.login === d.login;
   const pinnedRun = (r: Obj) =>
     [S.dispatcher, S.automationDispatcher].some((d) => pinnedBy(r.actor, d) && pinnedBy(r.triggering_actor, d));
+  // The bound dry run and this run were dispatched by the SAME pinned identity, never one each.
+  const sameRunDispatcher = (a: Obj, b: Obj) =>
+    [S.dispatcher, S.automationDispatcher].some((d) =>
+      pinnedBy(a.actor, d) && pinnedBy(a.triggering_actor, d) && pinnedBy(b.actor, d) && pinnedBy(b.triggering_actor, d));
   if (run.head_sha !== input.sha || run.event !== "workflow_dispatch" || run.head_branch !== "main" ||
       run.path !== OVERLAP_WORKFLOW || run.run_attempt !== 1 || !pinnedRun(run))
     refuse("overlap_gate_run");
@@ -65,7 +69,7 @@ export async function overlapGithubGate(
         dry.head_sha !== input.sha || dry.head_branch !== "main" || dry.event !== "workflow_dispatch" ||
         dry.run_attempt !== 1 || dry.status !== "completed" || dry.conclusion !== "success" ||
         dry.display_title !== `ingest overlap rebind-dry-run ${input.sha}` ||
-        !pinnedRun(dry) ||
+        !pinnedRun(dry) || !sameRunDispatcher(run, dry) ||
         !Number.isFinite(created) || created > now || now - created >= REBIND_DRY_RUN_MAX_AGE_MS)
       refuse("overlap_gate_dry_run");
     const artifacts = await get(base + "/actions/runs/" + input.dryRunId + "/artifacts?per_page=100");

@@ -75,6 +75,8 @@ export async function privateIngestGithubGate(
     if (String(plan.id) === env.GITHUB_RUN_ID || plan.path !== P.workflow || plan.head_sha !== input.sha ||
         plan.head_branch !== "main" || plan.event !== "workflow_dispatch" || plan.run_attempt !== 1 ||
         plan.status !== "completed" || plan.conclusion !== "success" ||
+        // The plan and this deploy were dispatched by the same release actor (never one each).
+        plan.actor?.id !== run.actor?.id || plan.triggering_actor?.id !== run.triggering_actor?.id ||
         !Number.isFinite(Date.parse(plan.created_at)) || Date.parse(plan.created_at) > Date.now() ||
         Date.now() - Date.parse(plan.created_at) > 24 * 60 * 60 * 1000)
       privateIngestRefuse("private_ingest_release_plan_run");

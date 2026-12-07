@@ -150,6 +150,9 @@ export async function githubReleaseGate(
       plan.run_attempt !== 1 ||
       plan.status !== "completed" ||
       plan.conclusion !== "success" ||
+      // A pinned-dispatcher apply consumes only a plan by the same pinned identity (human or automation, never one
+      // each). An environment-reviewer-approved run keeps its existing plan binding.
+      (trustedDispatcher && !isSameDispatcher(run, plan)) ||
       !Number.isFinite(Date.parse(plan.created_at)) ||
       Date.now() - Date.parse(plan.created_at) > 24 * 60 * 60 * 1000 ||
       Date.parse(plan.created_at) > Date.now()
@@ -187,6 +190,14 @@ export function isPinnedDispatcher(
 export const AUTOMATION_PINNED_DISPATCHERS: readonly { login: string; id: number }[] = [P.dispatcher, P.automationDispatcher];
 export function isPinnedOrAutomationDispatcher(run: Obj): boolean {
   return AUTOMATION_PINNED_DISPATCHERS.some((d) => dispatchedBy(run, d));
+}
+/**
+ * A paired run (a plan, census, dry run or bound run that an execute consumes) was dispatched by the SAME pinned
+ * identity as the execute: each is accepted individually by isPinnedOrAutomationDispatcher, and this binds the two,
+ * so a run by the automation account can never consume one by the human owner or the other way round.
+ */
+export function isSameDispatcher(run: Obj, paired: Obj): boolean {
+  return AUTOMATION_PINNED_DISPATCHERS.some((d) => dispatchedBy(run, d) && dispatchedBy(paired, d));
 }
 export interface EnvironmentGate {
   environment: Obj;

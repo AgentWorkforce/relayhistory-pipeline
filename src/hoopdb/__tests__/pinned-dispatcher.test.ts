@@ -9,6 +9,7 @@ import {
   AUTOMATION_PINNED_DISPATCHERS,
   isPinnedDispatcher,
   isPinnedOrAutomationDispatcher,
+  isSameDispatcher,
 } from "../../../scripts/schema-release-github.ts";
 import { SCHEMA_RELEASE } from "../schema-release-contract.ts";
 
@@ -39,4 +40,16 @@ test("a mixed actor/triggering pair, a wrong id or login, a Bot type or any othe
   expect(isPinnedOrAutomationDispatcher(run({ ...user(bot), type: "Bot" }))).toBe(false);
   expect(isPinnedOrAutomationDispatcher(run({ type: "User", login: "someone", id: 42 }))).toBe(false);
   expect(isPinnedOrAutomationDispatcher({})).toBe(false);
+});
+
+test("a paired plan/census/dry/bound run must share the execute run's dispatcher identity", () => {
+  expect(isSameDispatcher(run(user(human)), run(user(human)))).toBe(true);
+  expect(isSameDispatcher(run(user(bot)), run(user(bot)))).toBe(true);
+  // Each run alone is an accepted identity, but they differ: refused.
+  expect(isSameDispatcher(run(user(bot)), run(user(human)))).toBe(false);
+  expect(isSameDispatcher(run(user(human)), run(user(bot)))).toBe(false);
+  // A mixed pair on either side, or an unpinned paired run, refuses.
+  expect(isSameDispatcher(run(user(bot)), run(user(bot), user(human)))).toBe(false);
+  expect(isSameDispatcher(run(user(bot)), run({ type: "User", login: "someone", id: 42 }))).toBe(false);
+  expect(isSameDispatcher(run(user(bot)), {})).toBe(false);
 });

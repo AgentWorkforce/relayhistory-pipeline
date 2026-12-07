@@ -57,6 +57,7 @@ import {
 import {
   githubGet,
   isPinnedOrAutomationDispatcher,
+  isSameDispatcher,
   requireGreenPushRuns,
   requireHumanApproval,
   requireProtectedEnvironment,
@@ -101,7 +102,7 @@ export async function backlogOpsGithubGate(
     if (String(bound.id) !== b.run || String(bound.id) === env.GITHUB_RUN_ID || bound.path !== BACKLOG_OPS_WORKFLOW ||
         bound.head_sha !== input.sha || bound.head_branch !== "main" || bound.event !== "workflow_dispatch" ||
         bound.run_attempt !== 1 || bound.status !== "completed" || bound.conclusion !== "success" ||
-        !isPinnedOrAutomationDispatcher(bound) ||
+        !isPinnedOrAutomationDispatcher(bound) || !isSameDispatcher(run, bound) ||
         (bound.display_title !== backlogOpsRunName(b.mode, input.sha) && (b.altMode === undefined || bound.display_title !== backlogOpsRunName(b.altMode, input.sha))) ||
         !Number.isFinite(at) || at > now || now - at >= maxAge)
       refuse(`backlog_ops_gate_${b.kind}_run`);

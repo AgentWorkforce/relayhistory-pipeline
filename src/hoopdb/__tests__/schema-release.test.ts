@@ -2179,3 +2179,29 @@ test("post-apply ingest check: workflow uploads the apply evidence even when the
   expect(upload.env).toBeUndefined();
   expect(steps.indexOf(upload)).toBeGreaterThan(steps.indexOf(secretSteps[0]));
 });
+
+test("a pinned-dispatcher apply consumes only a plan run by the SAME pinned identity", async () => {
+  const env = {
+    ...base,
+    RELEASE_MODE: "apply",
+    RELEASE_PLAN_RUN: "90",
+    RELEASE_TARGET_GENERATION: targetGeneration,
+    RELEASE_APPROVAL: `APPLY ${P.project} ${sha} ${generation} TARGET ${target} ${targetSha} ${targetGeneration} MANIFEST ${manifestDigest} PLAN 90`,
+  };
+  const withActors = (runBy: { login: string; id: number }, planBy: { login: string; id: number }) => {
+    const f = api();
+    f.env.protection_rules = [];
+    f.run.actor = { type: "User", ...runBy };
+    f.run.triggering_actor = { type: "User", ...runBy };
+    f.plan.actor = { type: "User", ...planBy };
+    f.plan.triggering_actor = { type: "User", ...planBy };
+    return f;
+  };
+  const outcome = async (f: ReturnType<typeof api>) => {
+    try { return (await githubReleaseGate(env, get(f), true)).mode; } catch (e) { return (e as { code?: string }).code; }
+  };
+  expect(await outcome(withActors(P.automationDispatcher, P.automationDispatcher))).toBe("apply");
+  expect(await outcome(withActors(P.dispatcher, P.dispatcher))).toBe("apply");
+  expect(await outcome(withActors(P.automationDispatcher, P.dispatcher))).toBe("release_plan_run");
+  expect(await outcome(withActors(P.dispatcher, P.automationDispatcher))).toBe("release_plan_run");
+});
