@@ -10,7 +10,7 @@
  * The generation is likewise never an input: plan discovers the live PASS marker generation, and binds a
  * separate proof that the live migration ledger is a checksum-equal prefix of the dispatched SHA's steps.
  */
-export const ADMISSION_RENEWAL_ENABLED: boolean = false;
+export const ADMISSION_RENEWAL_ENABLED: boolean = true;
 
 /** renewTo = plan capturedAt + exactly 30 days (canonical UTC milliseconds). */
 export const ADMISSION_RENEWAL_HORIZON_MS = 30 * 24 * 60 * 60 * 1000;

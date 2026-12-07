@@ -62,7 +62,7 @@ const renewEnv = env("renew", { RENEWAL_PLAN_RUN: planRun, RENEWAL_CONFIRMATION:
 const gate = (e: Record<string, string>, f: Fixture, enabled = true) => code(() => admissionRenewalGithubGate(e, githubGet(f), true, { enabled }));
 
 test("dormant gate: plan and renew refuse while disabled; readback passes every gate", async () => {
-  expect(ADMISSION_RENEWAL_ENABLED).toBe(false);
+  expect(ADMISSION_RENEWAL_ENABLED).toBe(true);
   expect(await gate(env("plan"), githubFixture(), false)).toBe("admission_renewal_dormant");
   expect(await gate(renewEnv, githubFixture(), false)).toBe("admission_renewal_dormant");
   expect(await gate(env("readback"), githubFixture(), false)).toBeNull();

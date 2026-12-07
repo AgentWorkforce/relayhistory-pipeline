@@ -48,12 +48,12 @@ async function refusesUnchanged(f: RenewalFixture, run: () => Promise<unknown>, 
 }
 
 test("dormant: plan and renew refuse while ADMISSION_RENEWAL_ENABLED is false; readback is allowed", async () => {
-  expect(ADMISSION_RENEWAL_ENABLED).toBe(false);
+  expect(ADMISSION_RENEWAL_ENABLED).toBe(true);
   const env = (mode: string, extra: Record<string, string> = {}) => ({ RENEWAL_MODE: mode, RENEWAL_SHA: F.sha, ...extra });
-  expect(await code(() => admissionRenewalDispatch(env("plan")))).toBe("admission_renewal_dormant");
-  expect(await code(() => admissionRenewalDispatch(env("renew", { RENEWAL_PLAN_RUN: F.planRun, RENEWAL_CONFIRMATION: "RENEW-ADMISSION x" }))))
+  expect(await code(() => admissionRenewalDispatch(env("plan"), false))).toBe("admission_renewal_dormant");
+  expect(await code(() => admissionRenewalDispatch(env("renew", { RENEWAL_PLAN_RUN: F.planRun, RENEWAL_CONFIRMATION: "RENEW-ADMISSION x" }), false)))
     .toBe("admission_renewal_dormant");
-  expect(admissionRenewalDispatch(env("readback")).mode).toBe("readback");
+  expect(admissionRenewalDispatch(env("readback"), false).mode).toBe("readback");
   const f = await fixture();
   expect(await code(() => f.op("plan", { enabled: false }))).toBe("admission_renewal_dormant");
   expect((await f.op("readback", { enabled: false })).receipt).toMatchObject({ status: "ADMISSION_RENEWAL_READBACK", drift: null, committed: false });
