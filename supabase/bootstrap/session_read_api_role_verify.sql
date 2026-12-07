@@ -95,7 +95,14 @@ BEGIN
   LOOP
     IF v_row.sel <> (v_row.attname IN ('org_id', 'workspace_id', 'harness', 'session_id', 'created_at', 'deleted_at',
                                        'canonical_session_id', 'machine_id', 'canonical_machine_id', 'user_id',
-                                       'storage_provider', 'bucket', 'manifest_key', 'content_sha256', 'raw_format', 'revision')) THEN
+                                       'storage_provider', 'bucket', 'manifest_key', 'content_sha256', 'raw_format', 'revision')
+      -- 174327 adds the stamp, but only 174328 grants this read. Its image
+      -- column is installed/dropped in the same transaction as that grant.
+      OR (v_row.attname = 'storage_namespace_sha256' AND EXISTS (
+        SELECT 1 FROM pg_attribute
+         WHERE attrelid = to_regclass('sessions.ingest_publication_images')
+           AND attname = 'target_namespace_sha256' AND attnum > 0 AND NOT attisdropped
+      ))) THEN
       v_problems := array_append(v_problems, (format('column %s: SELECT is %s', v_row.attname, CASE WHEN v_row.sel THEN 'granted' ELSE 'missing' END))::text);
     END IF;
   END LOOP;

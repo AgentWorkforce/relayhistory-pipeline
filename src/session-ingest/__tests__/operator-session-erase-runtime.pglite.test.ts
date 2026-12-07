@@ -84,6 +84,9 @@ describe("operator runtime SQL", () => {
   test("the enforced indexer installs canonical identity atomically and refuses a new alias after erase", async () => {
     const d = await database(); await d.pointer();
     const row = (await d.db.query<{ row: Record<string, unknown> }>("SELECT to_jsonb(s) row FROM sessions.session_index s")).rows[0]!.row;
+    // Generic JSON is not trusted namespace authority, including a NULL copied
+    // from a database row. The old alias protocol uses only its old row fields.
+    delete row.storage_namespace_sha256;
     const upsert = async (session: string) => {
       const value = { ...row, session_id: session, manifest_key: String(row.manifest_key).replace("s=s-1/", `s=${session}/`) };
       await d.db.exec("SET ROLE search_consumer_runtime");

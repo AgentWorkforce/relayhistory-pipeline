@@ -1,0 +1,20 @@
+{
+  "schema": "azure-native-sas-issuer-policy/v1",
+  "tenantId": "<customer tenant UUID>",
+  "principalId": "<customer issuer object UUID>",
+  "subscriptionId": "<customer subscription UUID>",
+  "profiles": [
+    {
+      "account": "yourstorageaccount",
+      "container": "sessions",
+      "permissions": "r",
+      "maxMinutes": 15
+    },
+    {
+      "account": "yourstorageaccount",
+      "container": "sessions",
+      "permissions": "racw",
+      "maxMinutes": 15
+    }
+  ]
+}

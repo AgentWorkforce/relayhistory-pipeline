@@ -95,15 +95,15 @@ test("portable config: provider follows the read API's Locker selection (LOCKER_
   expect(portablePublicationConfig({ ...GOOD, LOCKER_PROVIDER: "s3" }).provider).toBe("s3");
   expect(portablePublicationConfig({ ...GOOD, LOCKER_PROVIDER: "gcs" }).provider).toBe("gcs");
   expect(portablePublicationConfig({ ...GOOD, LOCKER_PROVIDER: " gcs " }).provider).toBe("gcs");
-  for (const v of ["GCS", "azure", "r2", "fs"]) expect(codeOf(() => portablePublicationConfig({ ...GOOD, LOCKER_PROVIDER: v }))).toBe("publication_target_invalid");
+  for (const v of ["GCS", "r2", "fs"]) expect(codeOf(() => portablePublicationConfig({ ...GOOD, LOCKER_PROVIDER: v }))).toBe("publication_target_invalid");
 });
 
-test("portable config: a valid fs or azure Locker is refused (the publication RPCs admit s3 and gcs only)", () => {
+test("portable config: fs or a mixed S3/Azure target is refused", () => {
   // lockerProvider accepts both names, so the refusal is the publisher's own guard, not an unknown provider.
   const fsLocker = { LOCKER_PROVIDER: "fs", LOCKER_BUCKET: "local", LOCKER_FS_ROOT: "/srv/locker", RELAYHISTORY_SELFHOST_INGEST: "true" };
   const azureLocker = { LOCKER_PROVIDER: "azure", LOCKER_BUCKET: "sessions", LOCKER_AZURE_ACCOUNT: "devstoreaccount1", LOCKER_AZURE_ACCOUNT_KEY: "YWJjZA==" };
   for (const locker of [fsLocker, azureLocker, { ...fsLocker, LOCKER_PROVIDER: " fs " }]) {
-    expect([locker.LOCKER_PROVIDER, codeOf(() => portablePublicationConfig({ ...GOOD, ...locker }))]).toEqual([locker.LOCKER_PROVIDER, "publication_target_invalid"]);
+    expect([locker.LOCKER_PROVIDER, codeOf(() => portablePublicationConfig({ ...GOOD, ...locker }))]).toEqual([locker.LOCKER_PROVIDER, locker.LOCKER_PROVIDER === "azure" ? "publication_azure_s3_settings_conflict" : "publication_target_invalid"]);
   }
 });
 

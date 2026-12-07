@@ -18,6 +18,9 @@ import {
   postgresReadinessStore,
   selfCheckManifestEpochs,
   type ManifestReaderName,
+  STAGE_REGISTRY,
+  type PipelineQueue,
+  type DeadLetterStore,
 } from "./vendor.ts";
 import {
   inTransaction,
@@ -29,6 +32,8 @@ import {
 } from "./db.ts";
 import { ctxOf, enrichMessage } from "./enrich.ts";
 import { vendorBindings, integer } from "./env.ts";
+import { azureNeedsNodeLocker } from "./locker-selection.ts";
+import { assertLockerAzureReady } from "./locker.ts";
 import { liveDataPathVerdict, workloadReadyLive } from "./data-path.ts";
 import { errorFields, log } from "./log.ts";
 import { initScrubEngine } from "@rhc/lib/scrub-engine/index.ts";
@@ -53,6 +58,7 @@ export interface WorkerOptions {
   handlers: (
     db: HoopDb,
     current: () => StageMessage | undefined,
+    ports: { queue: PipelineQueue; deadLetters: DeadLetterStore },
   ) => Partial<Record<QueuedStage, StageHandler>>;
   /** Extra vendored implementations (e.g. the session index). */
   impl?: (
@@ -65,7 +71,7 @@ export interface WorkerOptions {
   /** Manifest readers in this process. They attest at startup, once the key exists. */
   attests?: ManifestReaderName[];
   /** Runs once per loop tick, for side loops such as reconcile. */
-  tick?: (db: HoopDb, now: Date) => Promise<void>;
+  tick?: (db: HoopDb, now: Date, bindings: Record<string, string | undefined>) => Promise<void>;
   /** Runs once after the schema check, before the worker reports ready; a throw refuses startup. */
   startup?: (db: HoopDb) => Promise<void>;
   /** Bounded best-effort flushes (product analytics) run with the telemetry shutdown, before the exit. */
@@ -75,15 +81,53 @@ export interface WorkerOptions {
    * consumer) and runs no stage: LOCKER_PROVIDER=fs|azure is then admitted (vendorBindings `ownLocker`).
    */
   ownLocker?: true;
+  /** Every claimed stage is explicitly implemented with the Node Locker; no default/raw-env route is exposed. */
+  nodeLocker?: "custom-stages";
 }
 
-/**
- * The vendored bindings runWorker builds its queue deps from. `ownLocker` is honoured only for a worker
- * that claims no stage, so no vendored stage handler can run against bindings without a raw store.
- */
-export function workerBindings(opts: Pick<WorkerOptions, "ownLocker" | "stages">): Record<string, string | undefined> {
+/** Validate the complete handler boundary before omitting Worker-safe raw bindings. */
+function completeNodeStages(
+  opts: Pick<WorkerOptions, "ownLocker" | "nodeLocker" | "impl" | "stages">,
+  handlers?: Partial<Record<QueuedStage, StageHandler>>,
+): boolean {
+  if (opts.nodeLocker === undefined) return false;
+  if (opts.nodeLocker !== "custom-stages" || opts.ownLocker || opts.impl)
+    throw new Error("96bulls: node Locker stages cannot mix ownLocker or default implementations");
+  const stages = opts.stages;
+  if (!stages.length || new Set(stages).size !== stages.length || !handlers ||
+      Object.keys(handlers).length !== stages.length ||
+      stages.some(stage => !Object.hasOwn(STAGE_REGISTRY, stage) ||
+        !Object.hasOwn(handlers, stage) || typeof handlers[stage] !== "function"))
+    throw new Error("96bulls: node Locker needs an explicit handler for exactly every claimed stage");
+  return true;
+}
+
+/** Generic workers keep their raw-env guard. The separate Node path requires complete custom handlers. */
+export function workerBindings(
+  opts: Pick<WorkerOptions, "ownLocker" | "nodeLocker" | "impl" | "stages">,
+  handlers?: Partial<Record<QueuedStage, StageHandler>>,
+): Record<string, string | undefined> {
   if (opts.ownLocker && opts.stages.length) throw new Error("96bulls: worker ownLocker is only for a worker that claims no stage");
-  return vendorBindings({}, opts.ownLocker ? { ownLocker: true } : {});
+  const node = completeNodeStages(opts, handlers);
+  // Raw bindings are omitted only for an Azure credential the Worker-safe adapter cannot use (Entra or SAS socket).
+  const socketNode = node && azureNeedsNodeLocker(process.env);
+  return vendorBindings({}, opts.ownLocker || socketNode ? { ownLocker: true } : {});
+}
+
+/** Common queue/reporting adapters, with no unclaimed vendored handler reachable in the Node-only path. */
+export function workerStageDeps(
+  opts: WorkerOptions, db: HoopDb, current: () => StageMessage | undefined,
+  queue: PipelineQueue,
+): StageQueueDeps {
+  // Preserve generic startup ordering: validate raw bindings, then build impl, then handlers.
+  const legacyEnv = opts.nodeLocker === undefined ? workerBindings(opts) : undefined;
+  const impl = opts.nodeLocker === undefined ? opts.impl?.(db, current) ?? {} : {};
+  const deadLetters = postgresDeadLetterStore(db);
+  const handlers = opts.handlers(db, current, { queue, deadLetters });
+  const env = (legacyEnv ?? workerBindings(opts, handlers)) as Parameters<typeof pipelineQueueDeps>[0];
+  const deps = pipelineQueueDeps(env, { ...impl, queue, deadLetters, sink: sqlPipelineEventSink(db), handlers });
+  // Do not leave object-landed, search-index, or any other vendored fallback behind this capability.
+  return opts.nodeLocker ? { ...deps, handlers: { ...handlers } } : deps;
 }
 
 /**
@@ -397,14 +441,14 @@ export async function runWorker(opts: WorkerOptions): Promise<never> {
   await waitForHoopDb(db);
   const expected = await expectedSchema();
   await waitForSchema(db, expected);
+  // LOCKER_PROVIDER=azure: prove write / read / list / delete with this pod's credential before ready (plain-English
+  // refusal, e.g. Shared Key disabled or a missing Storage Blob Data Contributor role). No-op on other providers.
+  await assertLockerAzureReady(opts.service, "read-write");
   await opts.startup?.(db);
   // Live on every /readyz probe and before every claim: ledger, marker AND phase 2 now.
   health.schemaReady = async () =>
     (await schemaVerdict(expected, (work) => inTransaction(db, work))).ok;
   clearInterval(startupBeat);
-  health.ready = true;
-  health.lastTickAt = Date.now();
-  const env = workerBindings(opts) as Parameters<typeof pipelineQueueDeps>[0];
   const rawQueue = postgresPipelineQueue(db);
   let current: StageMessage | undefined;
   const currentRef = () => current;
@@ -424,15 +468,10 @@ export async function runWorker(opts: WorkerOptions): Promise<never> {
         options,
       ),
   };
-  const impl = opts.impl?.(db, currentRef) ?? {};
-  const handlers = opts.handlers(db, currentRef);
-  const deps: StageQueueDeps = pipelineQueueDeps(env, {
-    ...impl,
-    queue,
-    deadLetters: postgresDeadLetterStore(db),
-    sink: sqlPipelineEventSink(db),
-    handlers,
-  });
+  const deps = workerStageDeps(opts, db, currentRef, queue);
+  const bindings = workerBindings(opts, deps.handlers);
+  health.ready = true;
+  health.lastTickAt = Date.now();
   // Every handler, ours or vendored, runs in a span on the message's trace, and
   // the message in flight is tracked so fan-out continues that trace.
   const leaseSeconds = integer("WORKER_LEASE_SECONDS", 300);
@@ -526,7 +565,7 @@ export async function runWorker(opts: WorkerOptions): Promise<never> {
                     10_000,
                   );
                   try {
-                    await opts.tick!(db, new Date());
+                    await opts.tick!(db, new Date(), bindings);
                   } catch (err) {
                     log.error("tick failed", errorFields(err));
                   } finally {

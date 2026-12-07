@@ -43,8 +43,11 @@ const tick = briefTick({
   regen: briefRegenFromEnv(config.model, key),
 }, analytics);
 await runWorker({
+  // No stage, and the Locker is read only through this process's Node store (lockerStore above): ownLocker, so an
+  // Entra (workload / managed identity) or SAS-socket Azure Locker works with Shared Key disabled.
   service: "session-brief",
   stages: [],
+  ownLocker: true,
   handlers: () => ({}),
   tick: async (db, now) => {
     await tick(db, now);

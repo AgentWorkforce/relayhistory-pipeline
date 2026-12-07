@@ -352,7 +352,13 @@ export function cachedProvider<T extends Expiring>(
     inflight ??= (provider as () => Promise<T>)().finally(() => {
       inflight = undefined;
     });
-    cached = await inflight;
+    try {
+      cached = await inflight;
+    } catch (error) {
+      // Inside the pre-expiry window a failed refresh must not fail requests the cached token still authorizes.
+      if (cached?.expiresAt && cached.expiresAt.getTime() > Date.now()) return cached;
+      throw error;
+    }
     return cached;
   };
 }

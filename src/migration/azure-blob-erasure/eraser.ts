@@ -28,7 +28,7 @@
  * prefix and skips, at most AZURE_RESUME_MAX_PAGES provider pages, then `azure_resume_unbounded`.
  * The sweeper runs exact-key mode (the prefix is one key), so that is one or two pages.
  */
-import { azureSharedKeyAuthorization, AZURE_API_VERSION } from "../../../packages/object-store/src/azure.ts";
+import { azureAuthorizeRequest, AZURE_API_VERSION, type AzureAuth } from "../../../packages/object-store/src/azure.ts";
 import { encodeKeyPath, rfc3986 } from "../../../packages/object-store/src/crypto.ts";
 import { xmlElements, xmlText } from "../../../packages/object-store/src/xml.ts";
 import { assertInventoryXml, coded, createPagedEraser, type ListedVersion, type PagedEraser, type StrictPage } from "../neon-s3-erasure/eraser.ts";
@@ -38,8 +38,13 @@ export interface AzureBlobEraserConfig {
   container: string;
   /** Blob endpoint (Azurite: http://127.0.0.1:10000/<account>). Unset: https://<account>.blob.core.windows.net. */
   endpoint?: string;
-  /** The account key, read per request (never stored on the eraser object). */
-  accountKey: () => string;
+  /**
+   * The credential. `auth`: any Azure credential (Entra bearer from workload/managed identity, a SAS, or a shared key),
+   * authorized per request by the store's shared authorizer; with Entra the identity needs Storage Blob Data
+   * Contributor (list + delete). `accountKey` (legacy): the account key, read per request; used when `auth` is unset.
+   */
+  auth?: AzureAuth;
+  accountKey?: () => string;
   fetch?: typeof fetch;
   /** Per request (default 30 s). */
   timeoutMs?: number;
@@ -66,6 +71,9 @@ export function azureEraserLabel(account: string, container: string): string {
 interface RawPage { entries: ListedVersion[]; nextMarker: string | null }
 
 export function createAzureBlobEraser(cfg: AzureBlobEraserConfig): PagedEraser {
+  if (!cfg.auth && !cfg.accountKey) throw coded("erasure_config", "Azure eraser needs a credential (auth or accountKey)");
+  // The key is still read per request (never kept on the eraser); an explicit auth wins.
+  const credential = (): AzureAuth => cfg.auth ?? { kind: "sharedKey", accountKey: cfg.accountKey!() };
   const doFetch = cfg.fetch ?? ((...a: Parameters<typeof fetch>) => fetch(...a));
   const base = (cfg.endpoint ?? `https://${cfg.account}.blob.core.windows.net`).replace(/\/+$/, "");
   const pageSize = Math.min(Math.max(1, Math.floor(cfg.pageSize ?? 1000)), 1000);
@@ -78,7 +86,7 @@ export function createAzureBlobEraser(cfg: AzureBlobEraserConfig): PagedEraser {
     const headers = new Headers(extra);
     headers.set("x-ms-version", AZURE_API_VERSION);
     headers.set("x-ms-date", new Date().toUTCString());
-    headers.set("authorization", await azureSharedKeyAuthorization(cfg.account, cfg.accountKey(), method, url, headers, 0));
+    await azureAuthorizeRequest(cfg.account, credential(), method, url, headers, 0);
     let res: Response;
     try {
       res = await doFetch(url, { method, headers, redirect: "manual", signal: AbortSignal.timeout(cfg.timeoutMs ?? 30_000) });

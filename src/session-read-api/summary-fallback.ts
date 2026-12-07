@@ -45,6 +45,10 @@ export type SummaryFallbackReason =
   | "not_configured"
   | "tenant_mismatch"
   | "pointer_invalid"
+  /** Azure: the pointer's physical namespace stamp differs from the configured Locker's (slot 174327). */
+  | "pointer_namespace_mismatch"
+  /** Azure: a legacy NULL-stamp pointer; never guessed to be the configured account's. */
+  | "pointer_namespace_unqualified"
   | "parse"
   | "unavailable"
   /** The object claims this exact kind, revision and key id but fails the AES-GCM tag. */
@@ -115,6 +119,11 @@ export const SUMMARY_POINTERS_SQL = `SELECT p.org_id, p.workspace_id, p.harness,
  ORDER BY p.session_id, p.machine_id
  LIMIT 2`;
 
+/** SUMMARY_POINTERS_SQL plus the Azure physical namespace stamp (an Azure Locker only; see SummaryFallbackDeps). */
+export const SUMMARY_POINTERS_NAMESPACED_SQL = SUMMARY_POINTERS_SQL.replace(
+  "encode(p.content_sha256, 'hex') AS content_sha256\n", "encode(p.content_sha256, 'hex') AS content_sha256, p.storage_namespace_sha256\n");
+if (SUMMARY_POINTERS_NAMESPACED_SQL === SUMMARY_POINTERS_SQL) throw new Error("summary pointers: namespaced projection anchor missing");
+
 /**
  * Code-point bounds on served text. short = the brief ready variant's 320 (live consumers
  * parse it strictly); long = a documented higher bound. Longer text is cut on a word
@@ -142,6 +151,12 @@ export interface SummaryFallbackDeps {
   keyring: () => Promise<WorkspaceKeyring>;
   /** PIPELINE_KEY_PREFIX / PIPELINE_ORG_FROM_PREFIX, as canonical reads check them. */
   prefix: { PIPELINE_KEY_PREFIX?: string; PIPELINE_ORG_FROM_PREFIX?: string };
+  /**
+   * Azure Locker only: the configured store's physical namespace (shared/locker.ts lockerStorageNamespace). Set, the
+   * lookup also selects storage_namespace_sha256 and every Azure row must carry exactly this stamp before any Blob GET.
+   * Absent (S3, GCS, hosted): the SQL and the checks are unchanged.
+   */
+  storageNamespaceSha256?: string;
 }
 
 /** The object key for one checked pointer row, or a refusal. Exported for tests. */
@@ -252,14 +267,22 @@ export function pointerSummaryFallback(deps: SummaryFallbackDeps): SummaryFallba
       } catch {
         throw new SummaryFallbackError("not_configured");
       }
+      const namespace = deps.storageNamespaceSha256;
+      if (namespace !== undefined && !/^[0-9a-f]{64}$/.test(namespace)) throw new SummaryFallbackError("not_configured");
       const rows = await deps.run(scope.orgId, scope.workspaceId, async (q) =>
-        (await q.query<SummaryPointerRow>(SUMMARY_POINTERS_SQL, [scope.orgId, scope.workspaceId, scope.source, scope.sessionId])).rows,
+        (await q.query<SummaryPointerRow & { storage_namespace_sha256?: string | null }>(namespace === undefined ? SUMMARY_POINTERS_SQL : SUMMARY_POINTERS_NAMESPACED_SQL, [scope.orgId, scope.workspaceId, scope.source, scope.sessionId])).rows,
       );
       // Any row outside the scope is a tenant failure, whatever the count.
       for (const row of rows)
         if (row.org_id !== scope.orgId || row.workspace_id !== scope.workspaceId)
           throw new SummaryFallbackError("tenant_mismatch");
       if (rows.length !== 1) return null;
+      // Before any Blob request: an Azure pointer must carry exactly the configured physical namespace.
+      if (namespace !== undefined && rows[0]!.storage_provider === "azure") {
+        const stamp = rows[0]!.storage_namespace_sha256;
+        if (stamp === null || stamp === undefined) throw new SummaryFallbackError("pointer_namespace_unqualified");
+        if (stamp !== namespace) throw new SummaryFallbackError("pointer_namespace_mismatch");
+      }
       const { key, revision, contentSha256 } = summaryKeyForPointer(rows[0]!, scope, raw, deps.prefix, kind);
       let record: SummaryRecord | null;
       try {

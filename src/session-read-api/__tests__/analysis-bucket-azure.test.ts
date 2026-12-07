@@ -63,7 +63,10 @@ test("azure: the Azure store is built from the shared settings (Shared Key, no-r
 test("azure: invalid settings or another container leave analysis unconfigured with one coded warning (no store, no key in the log)", () => {
   const cases: [Record<string, string | undefined>, string, string | undefined][] = [
     [{ SESSION_ANALYSIS_AZURE_ACCOUNT: "Fx-Acct" }, "read_api_analysis_azure_settings_invalid", "azure_account_invalid"],
-    [{ SESSION_ANALYSIS_AZURE_ACCOUNT_KEY_FILE: undefined }, "read_api_analysis_azure_settings_invalid", "azure_account_key_missing"],
+    // Shared Key pinned (SESSION_ANALYSIS_AZURE_AUTH=shared-key) and no key file: refused. Unpinned, no key is the
+    // default chain (workload / managed identity), covered below.
+    [{ SESSION_ANALYSIS_AZURE_AUTH: "shared-key", SESSION_ANALYSIS_AZURE_ACCOUNT_KEY_FILE: undefined }, "read_api_analysis_azure_settings_invalid", "azure_account_key_missing"],
+    [{ SESSION_ANALYSIS_AZURE_AUTH: "entra" }, "read_api_analysis_azure_settings_invalid", "azure_auth_invalid"],
     [{ SESSION_ANALYSIS_AZURE_ACCOUNT_KEY: "AAAA" }, "read_api_analysis_azure_settings_invalid", "azure_account_key_plaintext"],
     [{ SESSION_ANALYSIS_AZURE_ENDPOINT: "http://fxacct.blob.example.test" }, "read_api_analysis_azure_settings_invalid", "azure_endpoint_invalid"],
     [{ READ_API_ANALYSIS_BUCKET: "fx-other-container" }, "read_api_analysis_container_mismatch", undefined],
@@ -214,4 +217,14 @@ test("composition on the self-host service with LOCKER_PROVIDER=azure: the Azure
   } finally {
     pg.Pool = RealPool;
   }
+});
+
+test("azure: no key and workload identity (Shared Key disabled on the account): the reader authenticates with an Entra bearer", () => {
+  const made: AzureBlobConfig[] = [];
+  const env = azureEnv({ SESSION_ANALYSIS_AZURE_ACCOUNT_KEY_FILE: undefined, AZURE_FEDERATED_TOKEN_FILE: "/var/run/secrets/azure/tokens/azure-identity-token",
+    AZURE_CLIENT_ID: "00000000-1111-2222-3333-444444444444", AZURE_TENANT_ID: "tenant-guid-like" });
+  const { value, lines } = capture(() => readApiAnalysisSource(env, noRun, undefined, noS3, (c) => { made.push(c); return {} as ObjectStore; }));
+  expect([value !== undefined, lines]).toEqual([true, []]);
+  expect(made[0]!.auth.kind).toBe("bearer");
+  expect(JSON.stringify(made[0])).not.toContain(KEY);
 });

@@ -14,14 +14,20 @@
  * _publish to admit 's3' or 'gcs' (NULL and every other provider still 22023; publish also requires
  * the landed provider to equal the prepared pointer row's). Both providers publish end to end here.
  */
-import { beforeAll, afterAll, expect, test, setDefaultTimeout } from "bun:test";
+import { beforeAll, afterAll, expect, test, setDefaultTimeout, spyOn } from "bun:test";
 import { PGlite } from "@electric-sql/pglite";
 import { btree_gin } from "@electric-sql/pglite/contrib/btree_gin";
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
+import * as fs from "node:fs";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { FakeAzureBlob, FAKE_ENDPOINT } from "../../migration/__tests__/fake-azure-blob.ts";
+import { azureStorageNamespace } from "../../shared/storage-namespace.ts";
+import { hoopDbSessionIndex } from "../../hoopdb/index.ts";
+import type { HoopDb } from "../../shared/db.ts";
+import { objectStoreManifestReader } from "../../shared/vendor.ts";
 import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts";
-import { createS3Store, type ObjectStore } from "../../../packages/object-store/src/index.ts";
+import { createAzureBlobStore, createS3Store, type ObjectStore } from "../../../packages/object-store/src/index.ts";
 import { derivedSchemaAssets } from "../../session-pipeline/derived-schema.ts";
 import { sqlLedger } from "../ledger-sql.ts";
 import { deliverBatch } from "../deliver.ts";
@@ -140,8 +146,10 @@ const gcsFetch = (async (input: Parameters<typeof fetch>[0], init: RequestInit =
   return new Response(method === "GET" ? (o.body as Uint8Array<ArrayBuffer>) : null, { status: 200, headers: h });
 }) as typeof fetch;
 
+/** The fake Azure Blob server the integrated Azure case reads from (set by that test only). */
+let azureReadFetch: typeof fetch | undefined;
 /** GET /turns through the read API's real canonical assembly for the Locker env given. */
-async function turns(env: Record<string, string>, tenant: { orgId: string; workspaceId: string; userId: string }) {
+async function turns(env: Record<string, string>, tenant: { orgId: string; workspaceId: string; userId: string }, session: string = SESSION) {
   const gcs = env.LOCKER_PROVIDER === "gcs";
   // gcsMetadataToken reads the token with the global fetch; answer only the trusted loopback token URI.
   const realFetch = globalThis.fetch;
@@ -151,7 +159,7 @@ async function turns(env: Record<string, string>, tenant: { orgId: string; works
     return Response.json({ access_token: GCS_TOKEN, expires_in: 3600, token_type: "Bearer" });
   }) as typeof fetch;
   try {
-    const canonical = await serviceCanonicalDeps(env, poolTenantRunner(readPool), gcs ? gcsFetch : s3.fetch);
+    const canonical = await serviceCanonicalDeps(env, poolTenantRunner(readPool), azureReadFetch && env.LOCKER_PROVIDER === "azure" ? azureReadFetch : gcs ? gcsFetch : s3.fetch);
     const app = createReadApi({
       verify: async () => ({ ...tenant, scopes: ["rth:read"] }),
       ch: { database: "fixture", async command() {}, async insert() {}, async select<T>() { return [] as T[]; } },
@@ -161,7 +169,7 @@ async function turns(env: Record<string, string>, tenant: { orgId: string; works
       directory: { async list() { return []; }, async activity() { return []; }, async query() { return []; }, async queryActivity() { return []; } },
       turns: canonical!.turns,
     });
-    const response = await app.request(`/v1/sessions/${SESSION}/turns?workspace=${tenant.workspaceId}&source=${SOURCE}`, { headers: { authorization: "Bearer fixture" } });
+    const response = await app.request(`/v1/sessions/${session}/turns?workspace=${tenant.workspaceId}&source=${SOURCE}`, { headers: { authorization: "Bearer fixture" } });
     return { status: response.status, body: (await response.json()) as Record<string, any> };
   } finally {
     globalThis.fetch = realFetch;
@@ -188,9 +196,9 @@ test("S3 Locker: the real portable publish stamps s3 and /turns serves it; a GCS
 
 /** Runs the real publication job for tenant B's stage with the gcs target; `tamper` may rewrite what reaches the real SQL.
  *  Returns the raw SQL error of the first refused RPC (the job itself re-throws a sanitized code), or null. */
-async function publishTenantB(tamper: { images?: (i: PublicationImageSpec[]) => PublicationImageSpec[]; messages?: (m: unknown[]) => unknown[] }) {
+async function publishTenantB(tamper: { images?: (i: PublicationImageSpec[]) => PublicationImageSpec[]; messages?: (m: unknown[]) => unknown[] }, target: PublicationTarget = GCS_TARGET) {
   const stage = (await owner("SELECT o.active_stage_token token FROM sessions.ingest_buffer_outbox o WHERE o.org_id=$1", [TENANT_B.orgId])).rows[0].token;
-  const real = publicationRpc({ queryBounded: async (q: string, p: unknown[], ctx: { signal: AbortSignal }) => { ctx.signal.throwIfAborted(); return asIngest(q, p); } } as never, GCS_TARGET);
+  const real = publicationRpc({ queryBounded: async (q: string, p: unknown[], ctx: { signal: AbortSignal }) => { ctx.signal.throwIfAborted(); return asIngest(q, p); } } as never, target);
   let ticket: Awaited<ReturnType<PublicationRpc["claim"]>> | undefined;
   let sqlError: { code?: string; message?: string; leg?: string } | null = null;
   const seen = async <T,>(leg: string, run: () => Promise<T>) => {
@@ -203,7 +211,7 @@ async function publishTenantB(tamper: { images?: (i: PublicationImageSpec[]) => 
     publish: (t, messages, signal) => seen("publish", () => real.publish(t, tamper.messages ? tamper.messages(messages) : messages, signal)),
   };
   try {
-    await publishBufferedStage({ rpc, target: GCS_TARGET, store: () => store }, stage, { enabled: true, maxJobMs: 60_000 });
+    await publishBufferedStage({ rpc, target, store: () => store }, stage, { enabled: true, maxJobMs: 60_000 });
     expect(sqlError).toBeNull();
     return null;
   } catch (error) {
@@ -217,17 +225,17 @@ const GCS_TARGET: PublicationTarget = { bucket: BUCKET, region: REGION, keyRoot:
 const landed = async (orgId: string) =>
   (await owner("SELECT message FROM sessions.pipeline_jobs WHERE org_id=$1 AND message->>'stage'='object-landed' ORDER BY message->>'workKey'", [orgId])).rows.map((r) => r.message);
 
-test("the SQL still refuses a provider outside s3/gcs (22023) and a landed provider that differs from the prepared row", async () => {
+test("the SQL still refuses a provider outside s3/gcs/azure (22023) and a landed provider that differs from the prepared row", async () => {
   const accepted = await deliverBatch({ ledger: ledger(), target: { store, keyRoot: "96bulls" }, acceptanceMode: "buffered" }, TENANT_B,
     await batch([record({ record_id: "provider-b1", payload: { text: "gcs install", ts_ms: 1761955200000 } })], { batch_id: "batch-b", account_id: await deliveryAccount(TENANT_B) }));
   expect(accepted.outcome).toBe("accepted_buffered");
-  // The TypeScript guards admit only s3/gcs, so the pointer row is rewritten between the job and the real prepare.
-  for (const provider of ["azure", null]) {
+  // The TypeScript guards admit only s3/gcs/azure, so the pointer row is rewritten between the job and the real prepare.
+  for (const provider of ["r2", "fs", null]) {
     const refused = await publishTenantB({ images: (images) => images.map((i) => ({ ...i, pointerRow: { ...i.pointerRow, storage_provider: provider } })) });
     expect(refused).toMatchObject({ leg: "prepare", code: "22023", message: "publication: pointer metadata differs from admitted image" });
   }
-  // Real gcs prepare and register; the landed messages claim another provider (an allowed one, and one outside the set).
-  for (const provider of ["s3", "azure"]) {
+  // Real gcs prepare and register; the landed messages claim another provider (allowed ones, and one outside the set).
+  for (const provider of ["s3", "azure", "r2"]) {
     const refused = await publishTenantB({ messages: (messages) => messages.map((m: any) => ({ ...m, payload: { ...m.payload, provider } })) });
     expect(refused).toMatchObject({ leg: "publish", code: "22023", message: "publication: notification differs from current image" });
   }
@@ -270,4 +278,133 @@ test("operator UPDATE of a published row's storage_provider from s3 to gcs takes
   expect(ok.status).toBe(200);
   expect(gcsRequests).toContain(`GET /${BUCKET}/${after.manifest_key}`);
   expect((await turns(S3_READ_ENV, TENANT)).status).toBe(501);
+});
+
+test("174326 + 174328: an azure image is refused by the generic prepare and admitted only by prepare_azure, whose separately bound namespace publish stamps", async () => {
+  const accepted = await deliverBatch({ ledger: ledger(), target: { store, keyRoot: "96bulls" }, acceptanceMode: "buffered" }, TENANT_B,
+    await batch([record({ record_id: "provider-az1", session_id: "sess-az1", payload: { text: "azure install", ts_ms: 1761955200000 } })], { batch_id: "batch-az", account_id: await deliveryAccount(TENANT_B) }));
+  expect(accepted.outcome).toBe("accepted_buffered");
+  const azure = { images: (images: PublicationImageSpec[]) => images.map((i) => ({ ...i, pointerRow: { ...i.pointerRow, storage_provider: "azure" } })),
+    messages: (messages: unknown[]) => messages.map((m: any) => ({ ...m, payload: { ...m.payload, provider: "azure" } })) };
+  // The generic prepare carries no namespace: an azure image is refused there (22023), before anything is written.
+  expect(await publishTenantB(azure)).toMatchObject({ code: "22023", leg: "prepare" });
+  // The configured target's namespace (the same helper the publisher's config uses), never a pointerRow field.
+  const namespace = azureStorageNamespace({ account: "fxacct", container: BUCKET }, "96bulls").storageNamespaceSha256;
+  // A pointerRow that tries to carry a stamp is refused by prepare's exact-key check.
+  const smuggled = { ...azure, images: (images: PublicationImageSpec[]) => azure.images(images).map((i) => ({ ...i, pointerRow: { ...i.pointerRow, storage_namespace_sha256: namespace } })) };
+  expect(await publishTenantB(smuggled, { ...GCS_TARGET, provider: "azure", storageNamespaceSha256: namespace })).toMatchObject({ code: "22023", leg: "prepare" });
+  expect(await publishTenantB(azure, { ...GCS_TARGET, provider: "azure", storageNamespaceSha256: namespace })).toBeNull();
+  const pointers = (await pointersOf(TENANT_B.orgId)).filter((p: { storage_provider: string }) => p.storage_provider === "azure");
+  expect(pointers.map((p: { storage_namespace_sha256: string }) => p.storage_namespace_sha256)).toEqual([namespace]);
+  const images = (await owner("SELECT DISTINCT target_namespace_sha256 t FROM sessions.ingest_publication_images WHERE pointer_row->>'manifest_key'=$1", [pointers[0].manifest_key])).rows;
+  expect(images).toEqual([{ t: namespace }]);
+  expect((await landed(TENANT_B.orgId)).map((m) => m.payload.provider)).toContain("azure");
+  // The TS client refuses an azure target without a namespace, and any namespace on s3/gcs.
+  expect(() => publicationRpc({} as never, { ...GCS_TARGET, provider: "azure" })).toThrow();
+  expect(() => publicationRpc({} as never, { ...GCS_TARGET, storageNamespaceSha256: namespace })).toThrow();
+});
+
+test("integrated Azure (S2a 174326 + S2b): the real portable publisher on native Blob prepares and publishes through the real SQL, the pointer is managed and current, and the read API reads the same revision back from that container", async () => {
+  // Synthetic only: the fake Blob server, a random in-memory key, PGlite. No network, cloud, live database or key file.
+  // A fresh session: earlier tests published sess-1 into the S3 fake, and a real install has one store.
+  const AZ_SESSION = "sess-az";
+  // The container is the install's Locker bucket, the frontier the buffered stage was admitted under.
+  const fake = new FakeAzureBlob({ account: "fxacct", container: BUCKET });
+  // The repo keeps nothing credential-like on disk, even in tests: the mounted Secret file is a VIRTUAL path whose two
+  // fs reads (the shared strict parser's statSync and readFileSync) are answered from memory; every other path is real.
+  const keyFile = "/run/secrets/publication/azure-account-key";
+  const realStat = fs.statSync, realRead = fs.readFileSync;
+  const statSpy = spyOn(fs, "statSync").mockImplementation(((path: unknown, opts?: unknown) =>
+    path === keyFile ? ({ isFile: () => true, size: fake.accountKey.length + 1 } as fs.Stats) : (realStat as (p: unknown, o?: unknown) => fs.Stats)(path, opts)) as typeof fs.statSync);
+  const readSpy = spyOn(fs, "readFileSync").mockImplementation(((path: unknown, opts?: unknown) =>
+    path === keyFile ? fake.accountKey + "\n" : (realRead as (p: unknown, o?: unknown) => string | Buffer)(path, opts)) as typeof fs.readFileSync);
+  try {
+    // The ingest edge writes the staged batch to the install's one Locker: the same Azure container the publisher reads.
+    const azureLocker = createAzureBlobStore({ account: fake.account, container: fake.container, endpoint: FAKE_ENDPOINT, auth: { kind: "sharedKey", accountKey: fake.accountKey }, fetch: fake.fetch }) as unknown as ObjectStore;
+    const accepted = await deliverBatch({ ledger: ledger(), target: { store: azureLocker, keyRoot: "96bulls" }, acceptanceMode: "buffered" }, TENANT_B,
+      await batch([record({ record_id: "provider-az-int", session_id: AZ_SESSION, payload: { text: "azure integrated", ts_ms: 1761955300000 } })], { batch_id: "batch-az-int", account_id: await deliveryAccount(TENANT_B) }));
+    expect(accepted.outcome).toBe("accepted_buffered");
+    const { INGEST_PUBLISH_BUCKET: _b, INGEST_PUBLISH_S3_ENDPOINT: _e, INGEST_PUBLISH_S3_REGION: _r, INGEST_PUBLISH_S3_ACCESS_KEY_ID_FILE: _a, INGEST_PUBLISH_S3_SECRET_ACCESS_KEY_FILE: _s, ...common } = ENV;
+    const AZ = {
+      ...common,
+      LOCKER_PROVIDER: "azure", LOCKER_REGION: REGION, LOCKER_BUCKET: fake.container, LOCKER_AZURE_ACCOUNT: fake.account, LOCKER_ENDPOINT: FAKE_ENDPOINT,
+      INGEST_PUBLISH_AZURE_ACCOUNT: fake.account, INGEST_PUBLISH_AZURE_CONTAINER: fake.container,
+      INGEST_PUBLISH_AZURE_ENDPOINT: FAKE_ENDPOINT, INGEST_PUBLISH_AZURE_ACCOUNT_KEY_FILE: keyFile,
+    };
+    // Publisher mode, the real runtime: Azure config (S2b), native Shared Key store over the fake, real 174326 SQL.
+    const run = await runPortablePublicationRuntime(AZ, "publish", { ...overrides(), fetcher: fake.fetch });
+    expect(run).toMatchObject({ enabled: true, published: 1 });
+    const azurePointers = (await pointersOf(TENANT_B.orgId)).filter((p: { session_id: string; deleted_at: unknown }) => p.session_id === AZ_SESSION && p.deleted_at === null);
+    expect(azurePointers).toHaveLength(1);
+    const pointer = azurePointers[0];
+    expect(pointer).toMatchObject({ storage_provider: "azure", bucket: fake.container, workspace_id: TENANT_B.workspaceId });
+    expect(pointer.manifest_key).toStartWith(`96bulls/${TENANT_B.orgId}/upload-generations/g=`);
+    // Managed and current: the generation head is live and names this exact pointer key.
+    const head = (await owner("SELECT state, current_key FROM sessions.ingest_publication_heads WHERE current_key=$1", [pointer.manifest_key])).rows;
+    expect(head).toEqual([{ state: "live", current_key: pointer.manifest_key }]);
+    // The landed message agrees with the prepared row (provider, container, key).
+    const msgs = (await landed(TENANT_B.orgId)).filter((m) => m.payload.key === pointer.manifest_key);
+    expect(msgs.map((m) => [m.payload.provider, m.payload.bucket])).toEqual([["azure", fake.container]]);
+    // The bytes are in the Azure container (not the S3 fake), Shared Key signed.
+    expect(fake.records.some((r) => r.key === pointer.manifest_key && !r.deleted)).toBe(true);
+    expect(s3.objects.has(pointer.manifest_key)).toBe(false);
+    // Native canonical read of the same revision from the expected Azure destination.
+    const AZ_READ = { ...READ_COMMON, LOCKER_PROVIDER: "azure", LOCKER_BUCKET: fake.container, LOCKER_AZURE_ACCOUNT: fake.account, LOCKER_AZURE_ACCOUNT_KEY: fake.accountKey, LOCKER_ENDPOINT: FAKE_ENDPOINT };
+    azureReadFetch = fake.fetch;
+    const before = fake.requests.length;
+    const ok = await turns(AZ_READ, TENANT_B, AZ_SESSION);
+    expect(ok.status).toBe(200);
+    const reads = fake.requests.slice(before).filter((r) => r.method === "GET").map((r) => decodeURIComponent(r.url.pathname));
+    expect(reads.some((path) => path.endsWith(`/${fake.container}/${pointer.manifest_key}`))).toBe(true);
+    // 174328: the pointer carries exactly the configured target's physical namespace (account, endpoint, container, root).
+    const namespace = azureStorageNamespace({ account: fake.account, container: fake.container, endpoint: FAKE_ENDPOINT }, "96bulls").storageNamespaceSha256;
+    expect(pointer.storage_namespace_sha256).toBe(namespace);
+    // Target mismatch: another container, or the SAME container and keys under another storage account, is refused by
+    // the namespace check before any Blob request; an S3 Locker still refuses the azure-stamped row.
+    for (const wrong of [{ LOCKER_BUCKET: "fx-other" }, { LOCKER_AZURE_ACCOUNT: "fxother", LOCKER_ENDPOINT: "http://127.0.0.1:1/fxother" }]) {
+      const quiet = fake.requests.length;
+      const refused = await turns({ ...AZ_READ, ...wrong }, TENANT_B, AZ_SESSION);
+      expect(refused.status).toBe(501);
+      expect(refused.body.error.reason).toBe("turns_canonical_pointer_namespace_mismatch");
+      expect(fake.requests.length).toBe(quiet);
+    }
+    const s3Reader = await turns(S3_READ_ENV, TENANT_B, AZ_SESSION);
+    expect(s3Reader.status).toBe(501);
+    expect(s3Reader.body.error.reason).toBe("turns_canonical_pointer_invalid");
+    // A REAL second revision through the qualified path: a new stage and attempt publish a new manifest key for the same
+    // physical pointer; 174328's ticketed move keeps the stamp, raises the revision, and the read serves the new key.
+    const second = await deliverBatch({ ledger: ledger(), target: { store: azureLocker, keyRoot: "96bulls" }, acceptanceMode: "buffered" }, TENANT_B,
+      await batch([record({ record_id: "provider-az-int-2", session_id: AZ_SESSION, payload: { text: "azure integrated two", ts_ms: 1761955400000 } })], { batch_id: "batch-az-int-2", account_id: await deliveryAccount(TENANT_B) }));
+    expect(second.outcome).toBe("accepted_buffered");
+    expect(await runPortablePublicationRuntime(AZ, "publish", { ...overrides(), fetcher: fake.fetch })).toMatchObject({ enabled: true, published: 1 });
+    const [next] = (await pointersOf(TENANT_B.orgId)).filter((p: { session_id: string; deleted_at: unknown }) => p.session_id === AZ_SESSION && p.deleted_at === null);
+    expect(next.manifest_key).not.toBe(pointer.manifest_key);
+    expect(Number(next.revision)).toBeGreaterThan(Number(pointer.revision));
+    expect([next.storage_provider, next.bucket, next.storage_namespace_sha256]).toEqual(["azure", fake.container, namespace]);
+    expect((await owner("SELECT count(*)::int n FROM sessions.session_index_namespace_moves")).rows[0].n).toBe(0);
+    const beforeNext = fake.requests.length;
+    expect((await turns(AZ_READ, TENANT_B, AZ_SESSION)).status).toBe(200);
+    expect(fake.requests.slice(beforeNext).some((r) => r.method === "GET" && decodeURIComponent(r.url.pathname).endsWith(`/${fake.container}/${next.manifest_key}`))).toBe(true);
+    // The consumer's object-landed path for a MANAGED key: the indexer re-reads under final publication authority with a
+    // cached reader. It must carry the configured store's namespace capability (never one from the message or
+    // manifest), write through the qualified path, and keep the stamp; without the capability it refuses.
+    const capability = azureStorageNamespace({ account: fake.account, container: fake.container, endpoint: FAKE_ENDPOINT }, "96bulls");
+    const base = objectStoreManifestReader(azureLocker, { provider: "azure", bucket: fake.container });
+    const m = (await base.read(next.manifest_key))!.manifest;
+    const idb = { query: (t: string, a?: unknown[]) => owner(t, a) } as unknown as HoopDb;
+    const managedIndex = (reader: typeof base) => hoopDbSessionIndex({ db: idb, reader, current: () => undefined, brief: null,
+      queue: { backend: "memory", send: async () => {}, sendBatch: async () => {} } as never,
+      publication: { schemaGeneration: GEN, transact: (work) => db.transaction((tx) => work({ query: (t: string, a?: unknown[]) => tx.query(t, a as never) } as never)) as never } });
+    const landedPointer = { traceId: m.trace_id, workspaceId: next.workspace_id, harness: next.harness, sessionId: next.session_id, machineId: next.machine_id, manifestKey: next.manifest_key, provider: "azure", bucket: fake.container };
+    const landedCtx = { traceId: m.trace_id, orgId: next.org_id, workspaceId: next.workspace_id, harness: next.harness, sessionId: next.session_id, machineId: next.machine_id };
+    await expect(managedIndex(base).upsertRawPointer(landedPointer as never, landedCtx as never)).rejects.toMatchObject({ code: "storage_namespace_invalid" });
+    // With the capability: no throw (before the fix the cached reader dropped it and this threw storage_namespace_invalid).
+    await managedIndex(Object.assign(objectStoreManifestReader(azureLocker, { provider: "azure", bucket: fake.container }), { storageNamespace: capability })).upsertRawPointer(landedPointer as never, landedCtx as never);
+    const [after] = (await pointersOf(TENANT_B.orgId)).filter((p: { session_id: string; deleted_at: unknown }) => p.session_id === AZ_SESSION && p.deleted_at === null);
+    expect([after.manifest_key, after.storage_namespace_sha256]).toEqual([next.manifest_key, namespace]);
+  } finally {
+    azureReadFetch = undefined;
+    statSpy.mockRestore();
+    readSpy.mockRestore();
+  }
 });

@@ -81,7 +81,7 @@ import pg from "pg";
 import { errorFields, log } from "../shared/log.ts";
 import { initScrubEngine, routedRawChunkSealerDeps, scrubEngineReady } from "@rhc/lib/scrub-engine/index.ts";
 import { sealPoolDeps, sealPoolLogFields } from "./seal-pool.ts";
-import { assertConditionalWrites, buildLockerStore } from "../shared/locker.ts";
+import { assertConditionalWrites, assertLockerAzureReady, buildLockerStore } from "../shared/locker.ts";
 import { ledgerRoutedStore } from "./ledger-store.ts";
 import type { ObjectStore } from "../shared/vendor.ts";
 import { AuthError } from "../session-read-api/app.ts";
@@ -636,6 +636,8 @@ export const productionRuntime: RuntimeBuilder = async (settings, env) => {
     // Async admission needs create-only and compare-and-swap PUTs (the inbox, the privacy journal): prove the
     // backend honours them, or refuse to start. Never run for sync (the default).
     await admissionStartupGate(settings, main, ledgerStore);
+    // LOCKER_PROVIDER=azure: write / read / list / delete with this pod's credential, or refuse in plain English.
+    await assertLockerAzureReady("session-ingest", "read-write", env, main, settings.keyRoot);
     const verify = relaycontrolIngestIdentity(settings, selfhostIntrospector(settings, env));
     const analytics = createAnalyticsSink(settings.analytics ?? ANALYTICS_OFF, "session-ingest", "service", {
       report: (counters) => log.warn("analytics export degraded", analyticsCounterFields(analytics.destination, counters)),

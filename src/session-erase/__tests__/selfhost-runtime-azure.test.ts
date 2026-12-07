@@ -40,7 +40,13 @@ test("the S3 store identity is unchanged (pinned by its formula)", () => {
 test("azure: the writer's store; storeRef binds account, container, endpoint, root and search; the key never enters it", () => {
   const base = { LOCKER_PROVIDER: "azure", LOCKER_AZURE_ACCOUNT: "fxacct", LOCKER_BUCKET: "fx-container", LOCKER_AZURE_ACCOUNT_KEY: KEY };
   const host = eraseStoreIdentity(base, "root");
-  expect(host).toEqual({ bucket: "fx-container", keyRoot: "root", storeRef: sha(["azure", "fxacct", "fx-container", null, "root", SEARCH]) });
+  expect(host).toEqual({ bucket: "fx-container", keyRoot: "root", storeRef: sha(["azure", "fxacct", "fx-container", null, "root", SEARCH]),
+    storageNamespaceSha256: sha(["relay.storage.namespace", 1, "azure", "fxacct", "https://fxacct.blob.core.windows.net", "fx-container", "root"]) });
+  const explicit = eraseStoreIdentity({ ...base, LOCKER_ENDPOINT: "https://fxacct.blob.core.windows.net/" }, "root");
+  expect(explicit.storageNamespaceSha256).toBe(host.storageNamespaceSha256);
+  expect(explicit.storeRef).not.toBe(host.storeRef);
+  expect(() => eraseStoreIdentity({ ...base, LOCKER_ENDPOINT: "https://fxacct.blob.core.windows.net/\u0000" }, "root"))
+    .toThrow("storage_namespace_invalid");
   const azurite = eraseStoreIdentity({ ...base, LOCKER_ENDPOINT: "http://127.0.0.1:10000/fxacct" }, "root");
   expect(azurite.storeRef).toBe(sha(["azure", "fxacct", "fx-container", "http://127.0.0.1:10000/fxacct", "root", SEARCH]));
   // Two endpoints of the same account and container are two identities (a receipt never moves endpoint).

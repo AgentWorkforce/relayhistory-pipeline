@@ -4,6 +4,7 @@
  */
 import { ingestOrgAdmissionHold, lastBody as holdLastBody } from "../../../scripts/sessions-function-boundary/lanes/ingest-org-admission-hold.ts";
 import { ingestOrgErasureHistory } from "../../../scripts/sessions-function-boundary/lanes/ingest-org-erasure-history.ts";
+import { publicationGcOrigin } from "../../../scripts/sessions-function-boundary/lanes/publication-gc-origin.ts";
 import { afterEach, describe, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -184,6 +185,10 @@ function previousReleaseAcl(laterSteps: ReadonlyArray<{ path: string; name?: str
   const laterFns = new Set(laterSteps.flatMap((s) => [
     ...[...readFileSync(s.path, "utf8").matchAll(/\bCREATE\s+FUNCTION\s+(sessions\.\w+)\s*\(/gi)].map((m) => m[1]!.toLowerCase()),
     ...(RETAINED_BY_ROLLBACK[s.name ?? ""] ?? []).filter((k) => k.startsWith("function:")).map((k) => k.slice("function:".length)),
+    // 174329 declares a NEW claim_origin with CREATE OR REPLACE. The lane's new-function
+    // inventory excludes only its introduced functions, never its seven legacy replacements.
+    ...(s.name === "upstream:20261205174329_publication_gc_origin.sql"
+      ? Object.keys(publicationGcOrigin.functions).map((fn) => fn.slice(0, fn.indexOf("("))) : []),
   ]));
   const laterRels = new Set(laterSteps.flatMap((s) =>
     [...readFileSync(s.path, "utf8").matchAll(
@@ -243,6 +248,21 @@ async function previousReleaseModel(
     },
   };
 }
+
+test("previous-release ACL projection excludes only 174329 introduced functions, preserving all legacy replacements", async () => {
+  const current = await migrateGuards.sessionsFunctionAclManifest();
+  const catalog = migrateGuards.runtimeApplicationAclCatalog();
+  const projected = previousReleaseAcl([{ name: "upstream:20261205174329_publication_gc_origin.sql", path: join(root, "supabase/migrations/20261205174329_publication_gc_origin.sql") }], current, catalog);
+  for (const fn of Object.keys(publicationGcOrigin.functions)) {
+    expect(projected.laterFns.has(fn.slice(0, fn.indexOf("(")))).toBe(true);
+    expect(projected.previousManifest[fn]).toBeUndefined();
+    expect(projected.previousCatalog.functions).not.toContain(fn);
+  }
+  for (const fn of Object.keys(publicationGcOrigin.replaces!)) {
+    expect(projected.laterFns.has(fn.slice(0, fn.indexOf("(")))).toBe(false);
+    expect(projected.previousManifest[fn]).toEqual(current[fn]);
+  }
+});
 
 describe("HOOPDB_DB_MODE profile (no default, no host inference)", () => {
   const base = {
@@ -2723,6 +2743,66 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
       const open = src.indexOf(tag, start) + tag.length;
       return src.slice(open, src.indexOf(tag, open));
     };
+    // 174330 is newest: 174329's down refuses (55000) while it is applied; its down restores the exact 174329 GC
+    // bodies (Azure publication GC refused again).
+    const AZGC = "upstream:20261205174330_publication_azure_gc.sql";
+    expect(await names()).toContain(AZGC);
+    expect((await failure(rollback("20261205174329_publication_gc_origin.down.sql")))?.code).toBe("55000");
+    await rollback("20261205174330_publication_azure_gc.down.sql");
+    expect(await names()).not.toContain(AZGC);
+    expect((await procSrc("sessions.ingest_publication_gc_claim_origin(jsonb,text,text)")).s)
+      .toBe(bodyOf("20261205174329_publication_gc_origin.sql", "ingest_publication_gc_claim_origin", "$gc_claim$"));
+    expect((await procSrc("sessions.ingest_publication_gc_finish_origin(jsonb,text,text)")).s)
+      .toBe(bodyOf("20261205174329_publication_gc_origin.sql", "ingest_publication_gc_finish_origin", "$gc_finish$"));
+    // 174329 is now newest and this fixture has no retained publication generations or objects.
+    const ORIGIN = "upstream:20261205174329_publication_gc_origin.sql";
+    expect(await names()).toContain(ORIGIN);
+    expect((await failure(rollback("20261205174328_publication_azure_namespace.down.sql")))?.code).toBe("55000");
+    await rollback("20261205174329_publication_gc_origin.down.sql");
+    expect(await names()).not.toContain(ORIGIN);
+    // 174328 is now the newest slot: 174327's down refuses (55000) while it is applied; its unused-only, lane-generated
+    // down restores 174326's exact prepare and publish (SECURITY DEFINER) and 174327's trigger function.
+    const NAZ = "upstream:20261205174328_publication_azure_namespace.sql";
+    expect(await names()).toContain(NAZ);
+    expect((await failure(rollback("20261205174327_operator_azure_namespace.down.sql")))?.code).toBe("55000");
+    await rollback("20261205174328_publication_azure_namespace.down.sql");
+    expect(await names()).not.toContain(NAZ);
+    expect(await procSrc("sessions.ingest_publication_publish(jsonb)")).toEqual({ s: bodyOf("20261205174326_ingest_publication_azure_provider.sql", "ingest_publication_publish", "$publish$"), d: true });
+    expect((await db.query<{ x: unknown }>("SELECT to_regprocedure('sessions.ingest_publication_prepare_azure(jsonb,text)') x")).rows[0]!.x).toBeNull();
+    //174327 is then the newest slot. Its unused-only rollback must precede174326;
+    // this fixture has no qualified pointer/run and retains the prior begin/ACL.
+    const OAZ = "upstream:20261205174327_operator_azure_namespace.sql";
+    expect(await names()).toContain(OAZ);
+    expect((await failure(rollback("20261205174326_ingest_publication_azure_provider.down.sql")))?.code).toBe("55000");
+    await rollback("20261205174327_operator_azure_namespace.down.sql");
+    expect(await names()).not.toContain(OAZ);
+    expect(await procSrc("sessions.ingest_operator_runtime_begin(text,text,text,text,text,text,text,text,text,text)"))
+      .toEqual({ s: bodyOf("20261105062320_ingest_org_admission_fences.sql", "ingest_operator_runtime_begin", "$runtime_begin$"), d: true });
+    // 20261205174326 (the Azure publication provider) is now newest: 062350's down refuses (55000) while it is applied; its
+    // lane-generated, checksum-pinned down restores 059000's exact ingest_publication_prepare and 062320's exact
+    // ingest_publication_publish (both SECURITY DEFINER), removes its ledger row, and refuses on a rerun.
+    const PAZ = "upstream:20261205174326_ingest_publication_azure_provider.sql";
+    expect(await names()).toContain(PAZ);
+    expect(await procSrc("sessions.ingest_publication_prepare(jsonb)")).toEqual({ s: bodyOf("20261205174326_ingest_publication_azure_provider.sql", "ingest_publication_prepare", "$prepare$"), d: true });
+    expect(await procSrc("sessions.ingest_publication_publish(jsonb)")).toEqual({ s: bodyOf("20261205174326_ingest_publication_azure_provider.sql", "ingest_publication_publish", "$publish$"), d: true });
+    expect((await failure(rollback("20261105062350_buffered_search_feed_page_keyset.down.sql")))?.code).toBe("55000");
+    // The immediate boundary: 20261204201052 (transcript relevance) is the step just below 174326, so its own down must
+    // refuse (55000) while 174326 is applied, leaving the ledger exactly as it was.
+    const ledgerAt174326 = (await names()).sort();
+    expect((await failure(rollback("20261204201052_transcript_search_relevance.down.sql")))?.code).toBe("55000");
+    expect((await names()).sort()).toEqual(ledgerAt174326);
+    await rollback("20261205174326_ingest_publication_azure_provider.down.sql");
+    expect(await names()).not.toContain(PAZ);
+    expect(await procSrc("sessions.ingest_publication_prepare(jsonb)")).toEqual({ s: bodyOf("20261105059000_ingest_publication_gcs_provider.sql", "ingest_publication_prepare", "$prepare$"), d: true });
+    const publish062320 = (() => {
+      const src = readFileSync(join(root, "supabase/migrations/20261105062320_ingest_org_admission_fences.sql"), "utf8");
+      const start = src.lastIndexOf("CREATE OR REPLACE FUNCTION sessions.ingest_publication_publish(");
+      const open = src.indexOf("$publish$", start) + "$publish$".length;
+      return src.slice(open, src.indexOf("$publish$", open));
+    })();
+    expect(await procSrc("sessions.ingest_publication_publish(jsonb)")).toEqual({ s: publish062320, d: true });
+    expect((await failure(rollback("20261205174326_ingest_publication_azure_provider.down.sql")))?.code).toBe("55000");
+    // 20261204201052 (transcript relevance) is now newest: its down refused while 174326 was applied.
     const transcriptRelevance = "upstream:20261204201052_transcript_search_relevance.sql";
     expect(await names()).toContain(transcriptRelevance);
     expect((await failure(rollback("20261105062350_buffered_search_feed_page_keyset.down.sql")))?.code).toBe("55000");
