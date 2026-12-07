@@ -372,6 +372,20 @@ synthetic PGlite proof.
 Any refusal or postcondition failure rolls the transaction back; that rollback is the only inverse. Emergency
 fail-closed expiry is a separate typed operation outside this workflow.
 
+#### 3.3.1 Autopilot (keeps admission from lapsing)
+
+Admission lapsed on 2026-12-05 because the cutover set a fixed 30-day `valid_until` and no one ran this
+workflow. `scripts/admission-renewal-autopilot.ts` runs it unattended from a timer on an always-on host
+(`scripts/systemd/`, every 6 hours) under a gh login of a pinned dispatcher. Each tick dispatches `readback` on
+the live main head. With more than 14 days left it does nothing. Inside 14 days it dispatches `plan`, checks the
+plan against that read-back (same SHA, run, rows, roster digest and old expiry, capture under 2 hours old, renewTo
+= capturedAt + 30 days, not a recovery plan), dispatches `renew` with the exact `RENEW-ADMISSION` phrase and
+reads back again. A drifted, mixed or expired roster, a failed run, a rejected plan or a read-back that does not
+show the renewal alerts on Agent Relay and stops: an expired roster takes the reviewed `RECOVER-ADMISSION` path.
+Under 7 days left every tick alerts. No successful read-back for 2 days alerts. Every gate of the workflow still
+applies to each dispatch; the autopilot removes only the human typing the phrase. It cannot detect its own
+timer dying; an external watcher (an SNS-backed alarm) is a follow-up.
+
 ### 3.4 Org admission repair (dormant, CI-only)
 
 `ingest_lazy_begin` (041000) admits an org on its first claim only when no other `sessions.ingest_%`/`upload_%`
