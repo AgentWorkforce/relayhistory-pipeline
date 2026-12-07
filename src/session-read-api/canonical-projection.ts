@@ -374,7 +374,7 @@ export function projectEventRows(
       sessionId: identity.sessionId,
       machineId: identity.machineId,
       userId: identity.userId,
-    });
+    }, { relationshipEvidenceRef: true });
   } catch (error) {
     return { error };
   }
@@ -404,6 +404,16 @@ export function projectEventRows(
     events.push({ row: canonicalRow, indexRow });
   }
   return { catalogRows, events };
+}
+
+/** The evidence ref exists only while the private catalog/event resolver joins
+ * rows. It is not a canonical projection field and must never reach raw reads. */
+function publicCatalogProjectionRow(input: CatalogProjectionRow): CatalogProjectionRow {
+  if (input.table !== "session_relationships" || !Object.hasOwn(input.row, "evidence_ref"))
+    return input;
+  const row = { ...input.row };
+  delete row.evidence_ref;
+  return { table: input.table, row };
 }
 
 export interface ScopeRead {
@@ -727,7 +737,7 @@ export async function readCanonicalScope(
   return {
     records: canonicalRecords,
     projectionRows: [
-      ...catalogRows,
+      ...catalogRows.map(publicCatalogProjectionRow),
       ...[...metadataByKey.values()].map(
         ({ _index_fingerprint: _fingerprint, ...row }) => ({
           table: "convergence_events",

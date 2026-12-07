@@ -77,6 +77,15 @@ import {
   legacyProvenanceGate,
 } from "./legacy-provenance.ts";
 
+/** Keep relationship evidence refs inside the private catalog/event join. */
+function publicCatalogProjectionRow(input: CatalogProjectionRow): CatalogProjectionRow {
+  if (input.table !== "session_relationships" || !Object.hasOwn(input.row, "evidence_ref"))
+    return input;
+  const row = { ...input.row };
+  delete row.evidence_ref;
+  return { table: input.table, row };
+}
+
 type Json = Record<string, unknown>;
 const SEP = "\u001f";
 
@@ -737,7 +746,11 @@ export async function streamCanonicalScope(
     try {
       catalogRows = [...catalog.values()]
         .sort((a, b) => a.minPos - b.minPos)
-        .flatMap((held) => relayhistoryCatalogRows(held.best, activityCtx));
+        .flatMap((held) => relayhistoryCatalogRows(
+          held.best,
+          activityCtx,
+          { relationshipEvidenceRef: true },
+        ));
     } catch (error) {
       failGroup(D, 2 * W, error);
     }
@@ -949,8 +962,14 @@ export async function streamCanonicalScope(
       };
       // The whole read's catalog rows come first (readCanonicalScope: catalogRows, then convergence_events),
       // counted and sized like every other input; emitted raw, before the pass, as the last chunk is.
-      for (const r of projErr.has(D) ? [] : catalogRows)
-        await add(() => projectionRows.push({ table: r.table, row: r.row as Json }), size(r.row), emit);
+      for (const r of projErr.has(D) ? [] : catalogRows) {
+        const visible = publicCatalogProjectionRow(r);
+        await add(
+          () => projectionRows.push({ table: visible.table, row: visible.row as Json }),
+          size(visible.row),
+          emit,
+        );
+      }
       // Inside the pass: a hook error is the caller's, not the source's (pass() unwraps it).
       const inPass = (events: ReturnType<typeof take>) => emit(events).catch((error: unknown) => { throw new CallerFailed(error); });
       try {

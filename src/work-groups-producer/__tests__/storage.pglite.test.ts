@@ -28,11 +28,19 @@ beforeAll(async () => {
 afterAll(async () => { await db?.close(); });
 beforeEach(async () => {
   await db.exec(`TRUNCATE sessions.work_group_snapshots, sessions.session_directory CASCADE;
-    TRUNCATE sessions.session_intel_controls, sessions.session_event_facts;`);
+    TRUNCATE sessions.session_index, sessions.session_intel_controls, sessions.session_event_facts;`);
 });
 
 async function seedDirectory() {
-  for (const session of ["example-a", "example-b", "example-child"])
+  for (const session of ["example-a", "example-b", "example-child"]) {
+    await db.query(
+      `INSERT INTO sessions.session_index
+       (org_id,workspace_id,harness,session_id,machine_id,user_id,created_at,last_activity_at,
+        storage_provider,bucket,manifest_key,raw_format,trace_id,revision,event_count)
+       VALUES($1,$2,'synthetic',$3,'machine','user',now(),now(),
+              's3','bucket','manifest-'||$3,'ndjson','019a1f3c-8e2b-7c41-9d3a-5b6f0e2a7c18',1,1)`,
+      [ORG, WS, session],
+    );
     await db.query(
       `INSERT INTO sessions.session_directory
        (org_id,workspace_id,harness,session_id,created_at,last_activity_at,
@@ -41,6 +49,7 @@ async function seedDirectory() {
        VALUES($1,$2,'synthetic',$3,now(),now(),1,true,now(),'{"fixture":1}'::jsonb,1,now())`,
       [ORG, WS, session],
     );
+  }
   for (const [session, user] of [["example-a", VIEWER], ["example-child", VIEWER], ["example-b", "viewer-b"]])
     await db.query(
       `INSERT INTO sessions.session_directory_users
@@ -157,17 +166,56 @@ describe("work-groups storage and reader", () => {
 
   test("hosted declaration locators reach a populated shared-task group through producer, storage and route with no fact rows", async () => {
     await seedDirectory();
+    // The winning event may name a physical alias. It remains evidence only
+    // while that live pointer resolves uniquely to this directory identity.
+    await db.query(
+      `INSERT INTO sessions.session_index
+       (org_id,workspace_id,harness,session_id,canonical_session_id,machine_id,user_id,
+        created_at,last_activity_at,storage_provider,bucket,manifest_key,raw_format,trace_id,revision,event_count)
+       VALUES($1,$2,'synthetic','example-a-alias','example-a','machine-alias','user',now(),now(),
+              's3','bucket','manifest-example-a-alias','ndjson','019a1f3c-8e2b-7c41-9d3a-5b6f0e2a7c18',1,1)`,
+      [ORG, WS],
+    );
+    await expect(db.query(
+      `UPDATE sessions.session_directory
+          SET task_title='Incomplete locator',task_title_event=$1::jsonb
+        WHERE org_id=$2 AND workspace_id=$3 AND session_id='example-b'`,
+      [JSON.stringify({ ts: "2026-12-06T12:00:00.000Z" }), ORG, WS],
+    )).rejects.toMatchObject({ code: "23514" });
     await db.exec(`UPDATE sessions.session_directory
-         SET task_title='Ship work groups',
+         SET event_projection_ready=true,task_title='Ship work groups',
              task_title_event=jsonb_build_object(
-               'session_id',session_id,'event_id','task-event-'||session_id,
-               'machine_id','m','kind','trajectory','source','synthetic',
+               'session_id',CASE session_id WHEN 'example-a' THEN 'example-a-alias' ELSE session_id END,
+               'event_id','task-event-'||session_id,
+               'machine_id',CASE session_id WHEN 'example-a' THEN 'machine-alias' ELSE 'machine' END,
+               'kind','trajectory','source','synthetic',
                'ts',CASE session_id WHEN 'example-a' THEN '2026-12-06T12:00:00.000Z' ELSE '2026-12-06T12:00:30.000Z' END,
                'fingerprint','s30123456789abcd'),
              agent_name=CASE session_id WHEN 'example-a' THEN 'relay-a' ELSE 'relay-child' END,
              agent_name_normalized=CASE session_id WHEN 'example-a' THEN 'relay-a' ELSE 'relay-child' END
        WHERE org_id='org-a' AND workspace_id='example-workspace'
          AND session_id IN ('example-a','example-child');`);
+    // Complete but foreign locators may be stored for fail-closed repair, but
+    // never cross the definer export boundary or poison this workspace tick.
+    await db.exec(`UPDATE sessions.session_directory
+         SET task_title='Poisoned title',
+             task_title_event=jsonb_build_object(
+               'session_id','example-b','event_id','poisoned-event',
+               'machine_id','machine','kind','trajectory','source','other-source',
+               'ts','2026-12-06T12:00:15.000Z','fingerprint','s30123456789abcd')
+       WHERE org_id='org-a' AND workspace_id='example-workspace' AND session_id='example-b';`);
+    await db.exec("SET ROLE service_role");
+    try {
+      expect((await db.query<{ session_id: string }>(
+        "SELECT session_id FROM sessions.work_groups_task_rows_v1($1,$2,10001) ORDER BY session_id",
+        [ORG, WS],
+      )).rows).toEqual([{ session_id: "example-a" }, { session_id: "example-child" }]);
+    } finally {
+      await db.exec("RESET ROLE");
+    }
+    await db.exec(`UPDATE sessions.session_directory
+         SET task_title_event=jsonb_set(jsonb_set(task_title_event,'{source}','"synthetic"'),'{session_id}','"example-a"')
+       WHERE org_id='org-a' AND workspace_id='example-workspace' AND session_id='example-b';`);
     expect((await db.query("SELECT count(*)::int AS n FROM sessions.session_event_facts")).rows).toEqual([{ n: 0 }]);
     await db.exec("INSERT INTO sessions.session_intel_controls(scope,feature,enabled,updated_by) VALUES('global','work_groups',true,'test')");
     await db.query(
