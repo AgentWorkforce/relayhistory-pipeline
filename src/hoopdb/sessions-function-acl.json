@@ -1907,6 +1907,9 @@
       "<owner>:EXECUTE",
       "bulls96_read_api:EXECUTE"
     ],
+    "sessions.session_directory_work_group_evidence_guard()": [
+      "<owner>:EXECUTE"
+    ],
     "sessions.session_directory_worker_scope(text)": [
       "<owner>:EXECUTE"
     ],

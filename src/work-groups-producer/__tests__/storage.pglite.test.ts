@@ -7,7 +7,6 @@ import { join } from "node:path";
 import pageOne from "../../shared/work-groups/fixtures/page-one.json";
 import { workGroupsPageSchema } from "../../shared/work-groups/index.ts";
 import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts";
-import { outputFactsFromScope } from "../../session-pipeline/output-facts.ts";
 import { produceWorkGroupsOnce, sqlWorkGroupsProducerStore } from "../producer.ts";
 
 const root = join(import.meta.dir, "../../..");
@@ -29,17 +28,28 @@ beforeAll(async () => {
 afterAll(async () => { await db?.close(); });
 beforeEach(async () => {
   await db.exec(`TRUNCATE sessions.work_group_snapshots, sessions.session_directory CASCADE;
-    TRUNCATE sessions.session_intel_controls, sessions.session_event_facts;`);
+    TRUNCATE sessions.session_index, sessions.session_intel_controls, sessions.session_event_facts;`);
 });
 
 async function seedDirectory() {
-  for (const session of ["example-a", "example-b", "example-child"])
+  for (const session of ["example-a", "example-b", "example-child"]) {
     await db.query(
-      `INSERT INTO sessions.session_directory
-       (org_id,workspace_id,harness,session_id,created_at,last_activity_at)
-       VALUES($1,$2,'synthetic',$3,now(),now())`,
+      `INSERT INTO sessions.session_index
+       (org_id,workspace_id,harness,session_id,machine_id,user_id,created_at,last_activity_at,
+        storage_provider,bucket,manifest_key,raw_format,trace_id,revision,event_count)
+       VALUES($1,$2,'synthetic',$3,'machine','user',now(),now(),
+              's3','bucket','manifest-'||$3,'ndjson','019a1f3c-8e2b-7c41-9d3a-5b6f0e2a7c18',1,1)`,
       [ORG, WS, session],
     );
+    await db.query(
+      `INSERT INTO sessions.session_directory
+       (org_id,workspace_id,harness,session_id,created_at,last_activity_at,
+        event_projection_version,event_projection_ready,event_projected_at,event_projection_sources,
+        work_group_spawn_evidence_version,work_group_spawn_evidence_projected_at)
+       VALUES($1,$2,'synthetic',$3,now(),now(),1,true,now(),'{"fixture":1}'::jsonb,1,now())`,
+      [ORG, WS, session],
+    );
+  }
   for (const [session, user] of [["example-a", VIEWER], ["example-child", VIEWER], ["example-b", "viewer-b"]])
     await db.query(
       `INSERT INTO sessions.session_directory_users
@@ -47,31 +57,6 @@ async function seedDirectory() {
        VALUES($1,$2,'synthetic',$3,$4,now())`,
       [ORG, WS, session, user],
     );
-}
-
-async function projectTaskFact(sessionId: string, eventId: string, ts: string) {
-  const scope = { orgId: ORG, workspaceId: WS, harness: "synthetic", sessionIds: [sessionId], canonicalId: sessionId };
-  const facts = outputFactsFromScope(scope, {
-    projectionRows: [{ table: "convergence_events", row: {
-      machine_id: "m", source: "synthetic", session_id: sessionId, event_id: eventId,
-      kind: "trajectory", type: "trajectory", ts, task_title: "Ship work groups", task_ref: {},
-      input_tokens: 0, output_tokens: 0, reasoning_tokens: 0, cache_read_tokens: 0, cache_create_tokens: 0,
-      files_touched: [], record: {},
-    } }],
-    records: [],
-    complete: true,
-  }, 1);
-  expect(facts.events).toHaveLength(1);
-  await db.exec("SET ROLE search_consumer_runtime");
-  try {
-    const result = await db.query<{ applied: boolean; inserted: bigint }>(
-      "SELECT * FROM sessions.output_facts_reconcile($1,$2,$3,$4::text[],$5,$6::jsonb,$7::jsonb,$8,$9)",
-      [ORG, WS, "synthetic", [sessionId], sessionId, JSON.stringify(facts.events), JSON.stringify(facts.facts), facts.complete, 1],
-    );
-    expect(result.rows[0]?.applied).toBe(true);
-  } finally {
-    await db.exec("RESET ROLE");
-  }
 }
 
 async function publish(snapshotId = "snapshot-a", groups = pageOne.groups) {
@@ -179,16 +164,69 @@ describe("work-groups storage and reader", () => {
     }
   });
 
-  test("convergence events reach a populated shared-task group through the normal facts writer, producer, storage and route", async () => {
+  test("hosted declaration locators reach a populated shared-task group through producer, storage and route with no fact rows", async () => {
     await seedDirectory();
+    // The winning event may name a physical alias. It remains evidence only
+    // while that live pointer resolves uniquely to this directory identity.
+    await db.query(
+      `INSERT INTO sessions.session_index
+       (org_id,workspace_id,harness,session_id,canonical_session_id,machine_id,user_id,
+        created_at,last_activity_at,storage_provider,bucket,manifest_key,raw_format,trace_id,revision,event_count)
+       VALUES($1,$2,'synthetic','example-a-alias','example-a','machine-alias','user',now(),now(),
+              's3','bucket','manifest-example-a-alias','ndjson','019a1f3c-8e2b-7c41-9d3a-5b6f0e2a7c18',1,1)`,
+      [ORG, WS],
+    );
+    await expect(db.query(
+      `UPDATE sessions.session_directory
+          SET task_title='Incomplete locator',task_title_event=$1::jsonb
+        WHERE org_id=$2 AND workspace_id=$3 AND session_id='example-b'`,
+      [JSON.stringify({ ts: "2026-12-06T12:00:00.000Z" }), ORG, WS],
+    )).rejects.toMatchObject({ code: "23514" });
+    await expect(db.query(
+      `UPDATE sessions.session_directory
+          SET task_title='Invalid event id',event_projection_ready=true,
+              task_title_event=jsonb_build_object(
+                'session_id','example-b','event_id',$1::text,
+                'machine_id','machine','kind','trajectory','source','synthetic',
+                'ts','2026-12-06T12:00:00.000Z','fingerprint','s30123456789abcd')
+        WHERE org_id=$2 AND workspace_id=$3 AND session_id='example-b'`,
+      ["event-with-control\n", ORG, WS],
+    )).rejects.toMatchObject({ code: "23514" });
     await db.exec(`UPDATE sessions.session_directory
-         SET task_title='Ship work groups',
+         SET event_projection_ready=true,task_title='Ship work groups',
+             task_title_event=jsonb_build_object(
+               'session_id',CASE session_id WHEN 'example-a' THEN 'example-a-alias' ELSE session_id END,
+               'event_id','task-event-'||session_id,
+               'machine_id',CASE session_id WHEN 'example-a' THEN 'machine-alias' ELSE 'machine' END,
+               'kind','trajectory','source','synthetic',
+               'ts',CASE session_id WHEN 'example-a' THEN '2026-12-06T12:00:00.000Z' ELSE '2026-12-06T12:00:30.000Z' END,
+               'fingerprint','s30123456789abcd'),
              agent_name=CASE session_id WHEN 'example-a' THEN 'relay-a' ELSE 'relay-child' END,
              agent_name_normalized=CASE session_id WHEN 'example-a' THEN 'relay-a' ELSE 'relay-child' END
        WHERE org_id='org-a' AND workspace_id='example-workspace'
          AND session_id IN ('example-a','example-child');`);
-    await projectTaskFact("example-a", "task-event-a", "2026-12-06T12:00:00Z");
-    await projectTaskFact("example-child", "task-event-child", "2026-12-06T12:00:30Z");
+    // Complete but foreign locators may be stored for fail-closed repair, but
+    // never cross the definer export boundary or poison this workspace tick.
+    await db.exec(`UPDATE sessions.session_directory
+         SET task_title='Poisoned title',
+             task_title_event=jsonb_build_object(
+               'session_id','example-b','event_id','poisoned-event',
+               'machine_id','machine','kind','trajectory','source','other-source',
+               'ts','2026-12-06T12:00:15.000Z','fingerprint','s30123456789abcd')
+       WHERE org_id='org-a' AND workspace_id='example-workspace' AND session_id='example-b';`);
+    await db.exec("SET ROLE service_role");
+    try {
+      expect((await db.query<{ session_id: string }>(
+        "SELECT session_id FROM sessions.work_groups_task_rows_v1($1,$2,10001) ORDER BY session_id",
+        [ORG, WS],
+      )).rows).toEqual([{ session_id: "example-a" }, { session_id: "example-child" }]);
+    } finally {
+      await db.exec("RESET ROLE");
+    }
+    await db.exec(`UPDATE sessions.session_directory
+         SET task_title_event=jsonb_set(jsonb_set(task_title_event,'{source}','"synthetic"'),'{session_id}','"example-a"')
+       WHERE org_id='org-a' AND workspace_id='example-workspace' AND session_id='example-b';`);
+    expect((await db.query("SELECT count(*)::int AS n FROM sessions.session_event_facts")).rows).toEqual([{ n: 0 }]);
     await db.exec("INSERT INTO sessions.session_intel_controls(scope,feature,enabled,updated_by) VALUES('global','work_groups',true,'test')");
     await db.query(
       "INSERT INTO sessions.session_intel_controls(scope,org_id,workspace_id,feature,enabled,updated_by) VALUES('workspace',$1,$2,'work_groups',true,'test')",
@@ -202,8 +240,8 @@ describe("work-groups storage and reader", () => {
         [ORG, WS],
       )).rows;
       expect(candidates).toEqual([
-        { session_id: "example-a", evidence_event_id: "task-event-a", display_name: "relay-a" },
-        { session_id: "example-child", evidence_event_id: "task-event-child", display_name: "relay-child" },
+        { session_id: "example-a", evidence_event_id: "task-event-example-a", display_name: "relay-a" },
+        { session_id: "example-child", evidence_event_id: "task-event-example-child", display_name: "relay-child" },
       ]);
       expect((await db.query("SELECT * FROM sessions.work_groups_task_rows_v1('other-org',$1,10001)", [WS])).rows).toEqual([]);
       await expect(db.query("SELECT * FROM sessions.work_groups_task_rows_v1($1,$2,10002)", [ORG, WS]))
@@ -226,10 +264,10 @@ describe("work-groups storage and reader", () => {
       members: [
         { session: { source: "synthetic", sessionId: "example-a" },
           displayName: "relay-a",
-          membershipEvidence: [{ eventId: "task-event-a", observedAt: "2026-12-06T12:00:00.000Z", kind: "declaration" }] },
+          membershipEvidence: [{ eventId: "task-event-example-a", observedAt: "2026-12-06T12:00:00.000Z", kind: "declaration" }] },
         { session: { source: "synthetic", sessionId: "example-child" },
           displayName: "relay-child",
-          membershipEvidence: [{ eventId: "task-event-child", observedAt: "2026-12-06T12:00:30.000Z", kind: "declaration" }] },
+          membershipEvidence: [{ eventId: "task-event-example-child", observedAt: "2026-12-06T12:00:30.000Z", kind: "declaration" }] },
       ],
     });
   });

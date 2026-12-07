@@ -150,6 +150,21 @@ async function registrationRefColumn(db: SqlExecutor): Promise<boolean> {
   return rows[0].supported;
 }
 
+/** Rollout compatibility: only the evidence-aware catalog writer marks a
+ * parent scope projected, and only after the migration has added both fields. */
+async function workGroupSpawnEvidenceColumns(db: SqlExecutor): Promise<boolean> {
+  const { rows } = await db.query<{ version: boolean; projected_at: boolean }>(
+    `SELECT
+       EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid=to_regclass('sessions.session_directory') AND attname='work_group_spawn_evidence_version' AND NOT attisdropped) AS version,
+       EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid=to_regclass('sessions.session_directory') AND attname='work_group_spawn_evidence_projected_at' AND NOT attisdropped) AS projected_at`,
+  );
+  if (typeof rows[0]?.version !== "boolean" || typeof rows[0]?.projected_at !== "boolean")
+    throw new Error("directory_catalog_schema_unavailable");
+  if (rows[0].version !== rows[0].projected_at)
+    throw new Error("directory_catalog_schema_incomplete");
+  return rows[0].version;
+}
+
 /** Same native-brief then latest-live-pointer precedence as the directory projector.
  * Parameters are fixed by the two statements below, never supplied by a request.
  * The enclosing live CTE binds the physical source to this logical directory row.
@@ -405,6 +420,7 @@ export async function writeDirectoryCatalog(
   if (typeof expectedEpoch !== "string" || !/^(0|[1-9][0-9]{0,18})$/.test(expectedEpoch))
     throw new Error("directory_catalog_epoch_invalid");
   const hasRegistrationRef = await registrationRefColumn(db);
+  const hasWorkGroupSpawnEvidence = await workGroupSpawnEvidenceColumns(db);
   // Re-derive through the same bounds, so a caller cannot bypass them.
   const catalog = directoryCatalogFromProjection([
     {
@@ -513,6 +529,7 @@ export async function writeDirectoryCatalog(
               catalog_projected_at = now(), catalog_read_projected_at = now(),
               catalog_read_version=$25::smallint,catalog_read_epoch=l.event_projection_epoch,
               catalog_models_complete=$26::boolean,catalog_relationships_complete=$27::boolean,
+              ${hasWorkGroupSpawnEvidence ? "work_group_spawn_evidence_version=CASE WHEN d.event_projection_ready AND $27::boolean THEN 1 ELSE 0 END,work_group_spawn_evidence_projected_at=CASE WHEN d.event_projection_ready AND $27::boolean THEN now() ELSE NULL END," : ""}
               catalog_forgotten_child_edges = EXISTS (SELECT 1 FROM children AS k WHERE k.gone)
          FROM live AS l
         WHERE d.org_id = l.org_id AND d.workspace_id = l.workspace_id

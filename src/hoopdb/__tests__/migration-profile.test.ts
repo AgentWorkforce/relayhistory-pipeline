@@ -2743,17 +2743,24 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
       const open = src.indexOf(tag, start) + tag.length;
       return src.slice(open, src.indexOf(tag, open));
     };
-    // Analysis coverage is newest in the final stack. It comes off before task-title grouping,
-    // agent identity, work groups, cleanup, and advisor, then the Azure chain below.
+    // Hosted evidence is newest in the final stack. It comes off before analysis coverage,
+    // task-title grouping, agent identity, work groups, cleanup, and advisor, then the Azure chain below.
     expect((await failure(rollback("20261205174330_publication_azure_gc.down.sql")))?.code).toBe("55000");
     expect((await failure(rollback("20261206200000_ingest_bookkeeping_cleanup_pages.down.sql")))?.code).toBe("55000");
     const workGroups = "upstream:20261206210000_work_groups.sql";
     const workGroupIdentity = "upstream:20261206211000_work_group_agent_identity.sql";
     const workGroupTaskTitles = "upstream:20261206212000_work_group_task_titles.sql";
-    // 20261208000000 (buffered GC defer) is newest: 213000's down refuses (55000) while it is applied; its down restores
-    // the exact 058010 claim body (SECURITY DEFINER kept).
+    // 20261208010000 (hosted evidence) is newest. It must come off before the GC defer step,
+    // and both later steps keep 213000's down fail-closed until their own turn.
+    const workGroupHostedEvidence = "upstream:20261208010000_work_group_hosted_evidence.sql";
     const GC_DEFER = "upstream:20261208000000_buffered_gc_defer_over_budget.sql";
+    expect(await names()).toContain(workGroupHostedEvidence);
     expect(await names()).toContain(GC_DEFER);
+    expect((await failure(rollback("20261206213000_session_claim_analysis_coverage.down.sql")))?.code).toBe("55000");
+    expect((await failure(rollback("20261208000000_buffered_gc_defer_over_budget.down.sql")))?.code).toBe("55000");
+    await rollback("20261208010000_work_group_hosted_evidence.down.sql");
+    expect(await names()).not.toContain(workGroupHostedEvidence);
+    // GC defer is newest now; its down restores the exact 058010 claim body (SECURITY DEFINER kept).
     expect((await failure(rollback("20261206213000_session_claim_analysis_coverage.down.sql")))?.code).toBe("55000");
     expect((await procSrc("sessions.ingest_buffer_gc_claim(jsonb)")).s).toContain("'deferred',v_deferred");
     await rollback("20261208000000_buffered_gc_defer_over_budget.down.sql");
