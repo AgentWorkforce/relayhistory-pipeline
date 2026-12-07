@@ -16,6 +16,8 @@ setDefaultTimeout(300_000);
 const root = join(import.meta.dir, "../../..");
 const LOCAL: MigrationProfile = { mode: "local", shim: true, bootstrap: true, verify: true, runtimeRole: "postgres" };
 const RELEVANCE = "upstream:20261204201052_transcript_search_relevance.sql";
+// The last main step before the Azure slots: the populated "main" prefix ends here, and the Azure steps follow it directly.
+const MAIN_TIP = "upstream:20261205000000_buffered_gc_native_key_lookup.sql";
 const AZURE = [
   "upstream:20261205174326_ingest_publication_azure_provider.sql",
   "upstream:20261205174327_operator_azure_namespace.sql",
@@ -57,17 +59,18 @@ async function mainPrefix(): Promise<PGlite> {
   const db = new PGlite({ extensions: { btree_gin, pg_trgm } });
   open.push(db);
   const all = (await plan(LOCAL)).filter((s) => !s.name.startsWith("verify:"));
-  const steps = all.filter((s) => !(s.name.startsWith("upstream:") && s.name > RELEVANCE));
+  const steps = all.filter((s) => !(s.name.startsWith("upstream:") && s.name > MAIN_TIP));
   expect(steps.some((s) => s.name === RELEVANCE)).toBe(true);
+  expect(steps.some((s) => s.name === MAIN_TIP)).toBe(true);
   expect(steps.some((s) => AZURE.includes(s.name))).toBe(false);
   expect(await failure(runMigrations(client(db), { profile: { ...LOCAL, verify: false }, steps }))).toBeNull();
   return db;
 }
 
-describe("Azure slots 174326/174327/174328/174329/174330: upgrade from a populated 20261204201052 database", () => {
-  test("fresh-install order: the Azure steps sort directly after 20261204201052, in slot order", async () => {
+describe("Azure slots 174326/174327/174328/174329/174330: upgrade from a populated main prefix (through 20261205000000)", () => {
+  test("fresh-install order: the Azure steps sort directly after main's 20261205000000, in slot order", async () => {
     const names = (await plan(LOCAL)).map((s) => s.name).filter((n) => n.startsWith("upstream:"));
-    const at = names.indexOf(RELEVANCE);
+    const at = names.indexOf(MAIN_TIP);
     expect(at).toBeGreaterThan(-1);
     expect(names.slice(at + 1, at + 1 + AZURE.length)).toEqual(AZURE);
   });

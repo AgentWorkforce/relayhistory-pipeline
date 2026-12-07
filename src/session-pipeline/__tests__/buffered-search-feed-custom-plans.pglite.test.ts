@@ -81,6 +81,11 @@ const failure = (p: Promise<unknown>) => p.then(() => null, async (e: { code?: s
 
 test("native-key rollback requires the latest exact ledger row and can reapply", async () => {
   const db = await migrated();
+  // The Azure slots (174326-174330) sort after 000000 and are applied by migrated(): take them off first, newest first,
+  // so 000000 is the latest step this test reasons about. The final runMigrations reapplies them.
+  for (const f of ["20261205174330_publication_azure_gc", "20261205174329_publication_gc_origin", "20261205174328_publication_azure_namespace",
+    "20261205174327_operator_azure_namespace", "20261205174326_ingest_publication_azure_provider"])
+    await db.exec(read(`supabase/rollbacks/${f}.down.sql`));
   const file = "20261205000000_buffered_gc_native_key_lookup.sql";
   const step = `upstream:${file}`;
   const down = read("supabase/rollbacks/20261205000000_buffered_gc_native_key_lookup.down.sql");
