@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 import { renewalFixture, RENEWAL_FIXTURE as F, type RenewalFixture } from "../../../scripts/ingest-admission-renewal-ci.ts";
 import {
   admissionRenewalConfirmation,
+  admissionRenewalIsRecovery,
   admissionRenewalDispatch,
   admissionRenewalInputs,
   admissionRenewalLedger,
@@ -48,12 +49,12 @@ async function refusesUnchanged(f: RenewalFixture, run: () => Promise<unknown>, 
 }
 
 test("dormant: plan and renew refuse while ADMISSION_RENEWAL_ENABLED is false; readback is allowed", async () => {
-  expect(ADMISSION_RENEWAL_ENABLED).toBe(false);
+  expect(ADMISSION_RENEWAL_ENABLED).toBe(true);
   const env = (mode: string, extra: Record<string, string> = {}) => ({ RENEWAL_MODE: mode, RENEWAL_SHA: F.sha, ...extra });
-  expect(await code(() => admissionRenewalDispatch(env("plan")))).toBe("admission_renewal_dormant");
-  expect(await code(() => admissionRenewalDispatch(env("renew", { RENEWAL_PLAN_RUN: F.planRun, RENEWAL_CONFIRMATION: "RENEW-ADMISSION x" }))))
+  expect(await code(() => admissionRenewalDispatch(env("plan"), false))).toBe("admission_renewal_dormant");
+  expect(await code(() => admissionRenewalDispatch(env("renew", { RENEWAL_PLAN_RUN: F.planRun, RENEWAL_CONFIRMATION: "RENEW-ADMISSION x" }), false)))
     .toBe("admission_renewal_dormant");
-  expect(admissionRenewalDispatch(env("readback")).mode).toBe("readback");
+  expect(admissionRenewalDispatch(env("readback"), false).mode).toBe("readback");
   const f = await fixture();
   expect(await code(() => f.op("plan", { enabled: false }))).toBe("admission_renewal_dormant");
   expect((await f.op("readback", { enabled: false })).receipt).toMatchObject({ status: "ADMISSION_RENEWAL_READBACK", drift: null, committed: false });
@@ -126,7 +127,7 @@ test("renew moves the policy and every admission row together through ingest_laz
   // Lock order (the ingest admission path's: marker, policy, admission table, admission rows), the owner-only
   // setter (no raw policy UPDATE), then the CAS update, in one transaction.
   const at = (s: string) => { const i = seen.findIndex((t) => t.includes(s)); expect(i).toBeGreaterThanOrEqual(0); return i; };
-  expect(seen[0]).toBe("BEGIN");
+  expect(seen[0]).toBe("BEGIN ISOLATION LEVEL READ COMMITTED");
   expect(seen.at(-1)).toBe("COMMIT");
   expect(at("pg_advisory_xact_lock(961996, 1)")).toBeLessThan(at("FROM sessions.__96bulls_migrations"));
   expect(at("FROM sessions.__96bulls_migrations")).toBeLessThan(at("WHERE name=$1 FOR SHARE"));
@@ -136,7 +137,7 @@ test("renew moves the policy and every admission row together through ingest_laz
   expect(at('COLLATE "C" FOR UPDATE')).toBeLessThan(at("ingest_lazy_policy_set"));
   expect(at("ingest_lazy_policy_set")).toBeLessThan(at(ADMISSION_UPDATE));
   expect(seen.some((t) => /UPDATE sessions\.ingest_lazy_policy\b/u.test(t))).toBe(false);
-  expect(seen.filter((t) => t === "COMMIT" || t === "BEGIN").length).toBe(2);
+  expect(seen.filter((t) => t === "COMMIT" || t.startsWith("BEGIN")).length).toBe(2);
   expect(seen).toContain("SET LOCAL lock_timeout = '5s'");
   expect(seen).toContain("SET LOCAL statement_timeout = '30s'");
   // Replaying the same plan after commit refuses: the old expiry is gone.
@@ -271,7 +272,23 @@ test("a concurrent new-org insert between plan and renew refuses, and renew hold
   expect(advisory).toBe(1);
 }, 120_000);
 
-test("mixed or expired expiry refuses; a sub-millisecond expiry is refused as non-canonical", async () => {
+test("renew pins READ COMMITTED even when the session default is REPEATABLE READ (stale-snapshot regression)", async () => {
+  const f = await fixture();
+  const p = (await f.op("plan")).plan!;
+  await f.client.query("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+  const seen: string[] = [];
+  const { receipt } = await f.op("renew", { plan: p, client: hooked(f, async (t, _p, next) => {
+    if (t.includes("ingest_lazy_guard") || t.startsWith("UPDATE sessions.ingest_buffer_admission"))
+      seen.push((await f.client.query<{ i: string }>("SELECT current_setting('transaction_isolation') AS i")).rows[0]!.i);
+    return next();
+  }) });
+  expect(receipt.committed).toBe(true);
+  expect(seen.length).toBeGreaterThan(0);
+  expect(new Set(seen)).toEqual(new Set(["read committed"]));
+  await f.client.query("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED");
+}, 120_000);
+
+test("mixed expiry refuses; a lapsed roster reads back expired and a pre-expiry plan cannot renew it; sub-millisecond is non-canonical", async () => {
   const f = await fixture();
   const p = (await f.op("plan")).plan!;
   await f.db.query("UPDATE sessions.ingest_buffer_admission SET valid_until=valid_until+interval '1 millisecond' WHERE org_id=$1", [F.orgs[2]]);
@@ -285,8 +302,39 @@ test("mixed or expired expiry refuses; a sub-millisecond expiry is refused as no
   await refusesUnchanged(f, () => f.op("renew", { plan: p }), "admission_renewal_timestamp_precision");
   const g = await fixture({ validUntil: new Date(Math.floor(Date.now() / 1000) * 1000 - 3600_000).toISOString() });
   expect((await g.op("readback")).receipt.drift).toBe("admission_renewal_expired");
-  expect(await code(() => g.op("plan"))).toBe("admission_renewal_expired");
+  // A plan captured before expiry (p) is a RENEW-ADMISSION plan: it can never act on a lapsed roster.
+  expect(admissionRenewalIsRecovery(p)).toBe(false);
   await refusesUnchanged(g, () => g.op("renew", { plan: p }), "admission_renewal_expired");
+}, 120_000);
+
+test("expired recovery: a lapsed roster plans as RECOVER-ADMISSION, refuses the RENEW phrase, and renews every row once", async () => {
+  const lapsed = new Date(Math.floor(Date.now() / 1000) * 1000 - 3600_000).toISOString();
+  const g = await fixture({ validUntil: lapsed });
+  const { plan: p, receipt: planned } = await g.op("plan");
+  expect(planned.status).toBe("ADMISSION_RENEWAL_PLANNED");
+  expect(p!.oldValidUntil).toBe(lapsed);
+  expect(admissionRenewalIsRecovery(p!)).toBe(true);
+  const phrase = admissionRenewalConfirmation("renew", F.project, p);
+  expect(phrase.startsWith(`RECOVER-ADMISSION ${F.project} ${F.sha} GENERATION ${F.generation} `)).toBe(true);
+  expect(phrase).toContain(` FROM ${lapsed} TO ${p!.renewTo} ROWS ${F.orgs.length} `);
+  // The ordinary phrase for the same plan, a forged prefix and an empty phrase all refuse without writing.
+  await refusesUnchanged(g, () => g.op("renew", { plan: p!, confirmation: phrase.replace(/^RECOVER-ADMISSION /u, "RENEW-ADMISSION ") }),
+    "admission_renewal_confirmation");
+  await refusesUnchanged(g, () => g.op("renew", { plan: p!, confirmation: phrase.replace(/^RECOVER-ADMISSION /u, "RECOVER-ADMISSIONS ") }),
+    "admission_renewal_confirmation");
+  // Every other gate still applies to a recovery: a roster change after the plan refuses.
+  await g.db.query("DELETE FROM sessions.ingest_buffer_admission WHERE org_id=$1", [F.orgs[1]]);
+  await refusesUnchanged(g, () => g.op("renew", { plan: p! }), "admission_renewal_plan_roster_mismatch");
+  await g.db.query(`INSERT INTO sessions.ingest_buffer_admission SELECT $1,privacy_baseline_sha256,retention_contract_sha256,
+    schema_generation,valid_until,control_epoch FROM sessions.ingest_buffer_admission WHERE org_id=$2`, [F.orgs[1], F.orgs[0]]);
+  const { receipt } = await g.op("renew", { plan: p! });
+  expect(receipt.committed).toBe(true);
+  const after = await g.op("readback");
+  expect(after.receipt.drift).toBeNull();
+  const s = await g.state();
+  expect(s.rows.length).toBe(F.orgs.length);
+  // Replay of the consumed recovery plan refuses: the lapsed expiry is gone.
+  await refusesUnchanged(g, () => g.op("renew", { plan: p! }), "admission_renewal_plan_expiry_mismatch");
 }, 120_000);
 
 test("epoch, privacy, retention, source or updated_at drift refuses", async () => {
