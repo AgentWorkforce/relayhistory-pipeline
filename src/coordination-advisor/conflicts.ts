@@ -37,7 +37,18 @@ export type ConflictKind = typeof CONFLICT_KINDS[number];
 const CONFLICT_CLASSES: ReadonlySet<string> = new Set(["constraint_violation", "intent_conflict"]);
 export const isConflictKind = (kind: string): kind is ConflictKind => (CONFLICT_KINDS as readonly string[]).includes(kind);
 
-export interface ClaimEvidenceRow { id: string; source: string; sessionId: string; createdAt: string }
+export interface ClaimEvidenceRow {
+  id: string;
+  source: string;
+  sessionId: string;
+  createdAt: string;
+  /** The latest event time covered by the analysis that wrote/refreshed this evidence row. */
+  coveredThrough?: string | null;
+  /** Source-owned complete-prefix stamp paired with coveredThrough. */
+  coverageSourceStamp?: string | null;
+  /** The fenced pointer-set revision that analysis processed; paired with coveredThrough. */
+  coverageSourceRevision?: string | null;
+}
 export interface ClaimRow {
   id: string;
   kind: ClaimKind;
@@ -51,10 +62,16 @@ export interface ClaimRow {
   evidence: ClaimEvidenceRow[];
 }
 
-/** Live-only state: the replay sessions do not need the ingest watermark used to cap HIGH. */
+/** Advisor-only state; the replay store supplies equivalent proof for its frozen, complete snapshots. */
 export interface LiveAsOfSession extends AsOfSession {
-  /** Latest current claim-evidence ingest for this session, or null when currentness cannot be proved. */
-  claimEvidenceWatermark: string | null;
+  /** Latest covered-through cursor on current intent/constraint evidence published by the claims hook. */
+  analysisCoveredThrough: string | null;
+  /** True when coverage metadata exists but may be stale against the live source revision. */
+  analysisCoverageSeen: boolean;
+  /** Latest covered-through cursor for each current claim this session evidences. */
+  claimCoveredThrough: ReadonlyMap<string, string>;
+  /** Claims with coverage metadata, including metadata stale against the live source revision. */
+  claimCoverageSeen: ReadonlySet<string>;
 }
 
 const KINDS: readonly string[] = ["decision", "intent", "constraint"];
@@ -86,7 +103,22 @@ export function parseClaimRows(rows: ReadonlyArray<Record<string, unknown>>): Cl
     const evidence = raw.map((e): ClaimEvidenceRow => {
       const x = e as Record<string, unknown>;
       if (!x || typeof x.source !== "string" || typeof x.session_id !== "string" || !x.session_id) throw new Error("claims: claim evidence is malformed");
-      return { id: String(x.id ?? ""), source: x.source, sessionId: x.session_id, createdAt: iso(x.created_at) };
+      const coveredThrough = x.covered_through === null || x.covered_through === undefined ? null : iso(x.covered_through);
+      const coverageSourceStamp = x.coverage_source_stamp === null || x.coverage_source_stamp === undefined
+        ? null
+        : typeof x.coverage_source_stamp === "string" && x.coverage_source_stamp.length > 0
+          && x.coverage_source_stamp.length <= 2_048 && !/[\r\n]/u.test(x.coverage_source_stamp)
+          ? x.coverage_source_stamp
+          : (() => { throw new Error("claims: claim evidence is malformed"); })();
+      const coverageSourceRevision = x.coverage_source_revision === null || x.coverage_source_revision === undefined
+        ? null
+        : typeof x.coverage_source_revision === "string" && /^[0-9a-f]{64}$/.test(x.coverage_source_revision)
+          ? x.coverage_source_revision
+          : (() => { throw new Error("claims: claim evidence is malformed"); })();
+      if (new Set([coveredThrough === null, coverageSourceStamp === null, coverageSourceRevision === null]).size !== 1)
+        throw new Error("claims: claim evidence is malformed");
+      return { id: String(x.id ?? ""), source: x.source, sessionId: x.session_id, createdAt: iso(x.created_at),
+        coveredThrough, coverageSourceStamp, coverageSourceRevision };
     });
     return {
       id, kind: r.kind as ClaimKind, scope: (r.scope as ClaimScope | null) ?? null, topic: r.topic, statement: r.statement.slice(0, 200),
@@ -120,17 +152,37 @@ export function claimTimeFor(row: ClaimRow, source: string, sessionId: string): 
  * every session its evidence names, at that session's own time (claimTimeFor); a decision has no scope
  * (`session`, which only matters for constraints). Facts at or after `now` are left out (ts < now, as in replay).
  */
-export function liveSessions(candidates: readonly CandidateLane[], facts: readonly LaneFacts[], claims: readonly ClaimRow[], now: Date): LiveAsOfSession[] {
+export function liveSessions(candidates: readonly CandidateLane[], facts: readonly LaneFacts[], claims: readonly ClaimRow[], now: Date,
+  sourceRevisions: ReadonlyMap<string, string | null> = new Map()): LiveAsOfSession[] {
   const nowIso = now.toISOString();
   const byRef = new Map(candidates.map((c) => [refKey(c), c]));
   const claimsOf = new Map<string, SnapshotClaim[]>();
-  const watermarks = new Map<string, string>();
+  const covered = new Map<string, string>();
+  const claimCovered = new Map<string, Map<string, string>>();
+  const coverageSeen = new Set<string>();
+  const claimCoverageSeen = new Map<string, Set<string>>();
   for (const row of claims) {
     const seen = new Set<string>();
     for (const e of row.evidence) {
       const k = refKey({ harness: e.source, sessionId: e.sessionId });
       if (!byRef.has(k)) continue;
-      if (e.createdAt <= nowIso && (watermarks.get(k) ?? "") < e.createdAt) watermarks.set(k, e.createdAt);
+      const cursor = e.coveredThrough ?? null;
+      const sourceStamp = e.coverageSourceStamp ?? null;
+      const revision = e.coverageSourceRevision ?? null;
+      if (cursor !== null && sourceStamp !== null && revision !== null) {
+        // Only intent/constraint evidence is published by the claims hook. A decision write can succeed while
+        // claim publication fails, so it cannot prove that the acting session's claims were published.
+        if (row.kind !== "decision") coverageSeen.add(k);
+        const perClaimSeen = claimCoverageSeen.get(k) ?? new Set<string>();
+        perClaimSeen.add(row.id);
+        claimCoverageSeen.set(k, perClaimSeen);
+      }
+      if (cursor !== null && sourceStamp !== null && revision !== null && cursor < nowIso && sourceRevisions.get(k) === revision) {
+        if (row.kind !== "decision" && (covered.get(k) ?? "") < cursor) covered.set(k, cursor);
+        const perClaim = claimCovered.get(k) ?? new Map<string, string>();
+        if ((perClaim.get(row.id) ?? "") < cursor) perClaim.set(row.id, cursor);
+        claimCovered.set(k, perClaim);
+      }
       if (seen.has(k)) continue;
       seen.add(k);
       const mine = row.evidence.filter((x) => x.source === e.source && x.sessionId === e.sessionId).map((x) => x.id).filter(Boolean);
@@ -154,7 +206,10 @@ export function liveSessions(candidates: readonly CandidateLane[], facts: readon
     };
     out.push({ session, lastActivityAt: c.lastActivityAt, shortSummary: c.shortSummary, writes: session.writes, commits: session.commits,
       outcomes: session.outcomes, usage: session.usage, claims: session.claims,
-      claimEvidenceWatermark: watermarks.get(refKey(c)) ?? null });
+      analysisCoveredThrough: covered.get(refKey(c)) ?? null,
+      analysisCoverageSeen: coverageSeen.has(refKey(c)),
+      claimCoveredThrough: claimCovered.get(refKey(c)) ?? new Map(),
+      claimCoverageSeen: claimCoverageSeen.get(refKey(c)) ?? new Set() });
   }
   return out;
 }
@@ -249,22 +304,26 @@ const sizeOf = (v: AsOfSession) => v.writes.length + v.commits.length + v.outcom
 type HighCapReason = "actionMissing" | "actionStale" | "claimMissing" | "claimStale";
 
 /**
- * A live HIGH needs current claims on both sides. The acting side must have been analysed after the conflicting
- * action; the other side after the cited claim time. last_activity_at is deliberately not part of this proof:
- * unrelated later activity must not hold a valid alert down. Missing evidence is conservative and caps to LOW.
+ * A live HIGH needs analysis coverage on both sides. The acting side's latest root-evidence cursor must cover the
+ * conflicting action; every exact claim cited from the other side must have a cursor covering its cited time.
+ * Evidence ingest time and last_activity_at are deliberately not part of this proof. Missing coverage is
+ * conservative and caps to LOW.
  */
-function highCapReason(d: Decision, cls: Classification, cand: { a: AsOfSession; b: AsOfSession },
-  watermarks: ReadonlyMap<string, string | null>): HighCapReason | null {
+function highCapReason(d: Decision, cls: Classification, cand: { a: LiveAsOfSession; b: LiveAsOfSession }): HighCapReason | null {
   if (d.urgency !== "high") return null;
   if (!d.acting || !d.action) return "actionMissing";
-  const actionWatermark = watermarks.get(refKey(cand[d.acting].session)) ?? null;
-  if (actionWatermark === null) return "actionMissing";
-  if (actionWatermark < d.action.ts) return "actionStale";
+  const actionCoverage = cand[d.acting].analysisCoveredThrough;
+  if (actionCoverage === null) return cand[d.acting].analysisCoverageSeen ? "actionStale" : "actionMissing";
+  if (actionCoverage < d.action.ts) return "actionStale";
   const citedSide: SideName = d.acting === "a" ? "b" : "a";
-  const citedAt = cls.claims.filter((c) => c.side === citedSide).map((c) => c.at).sort(textCompare).at(-1);
-  const claimWatermark = watermarks.get(refKey(cand[citedSide].session)) ?? null;
-  if (claimWatermark === null || citedAt === undefined) return "claimMissing";
-  return claimWatermark < citedAt ? "claimStale" : null;
+  const cited = cls.claims.filter((c) => c.side === citedSide);
+  if (cited.length === 0) return "claimMissing";
+  for (const claim of cited) {
+    const id = rawClaimId(claim.id);
+    if (!cand[citedSide].claimCoveredThrough.has(id)) return cand[citedSide].claimCoverageSeen.has(id) ? "claimStale" : "claimMissing";
+  }
+  for (const claim of cited) if (cand[citedSide].claimCoveredThrough.get(rawClaimId(claim.id))! < claim.at) return "claimStale";
+  return null;
 }
 
 const capHigh = (d: Decision): Decision => ({ ...d, urgency: "low", delivery: { ...d.delivery, dm: [] } });
@@ -281,7 +340,6 @@ export function liveConflictAdvisories(workspaceId: string, sessions: readonly L
   const maxInputs = bounds.maxInputs ?? CONFLICT_MAX_INPUTS, stepBudget = bounds.stepBudget ?? CONFLICT_STEP_BUDGET;
   const stats: LiveConflictStats = { pairs: 0, truncatedPairs: 0, vetoed: 0, silenced: 0, steps: 0,
     cappedActionMissing: 0, cappedActionStale: 0, cappedClaimMissing: 0, cappedClaimStale: 0 };
-  const watermarks = new Map(sessions.map((s) => [refKey(s.session), s.claimEvidenceWatermark]));
   let inputs = 0;
   for (const v of sessions) inputs += sizeOf(v);
   if (inputs > maxInputs) return { advisories: [], stats, overBudget: "inputs" };
@@ -303,7 +361,8 @@ export function liveConflictAdvisories(workspaceId: string, sessions: readonly L
     if (v.verdict === "none") continue;
     let d = decide(built.input, v.c, cand);
     if (!d) { stats.silenced++; continue; }
-    const cap = highCapReason(d, v.c, cand, watermarks);
+    // conflictCandidates preserves the session objects but its shared return type is AsOfSession.
+    const cap = highCapReason(d, v.c, cand as unknown as { a: LiveAsOfSession; b: LiveAsOfSession });
     if (cap) { countHighCap(stats, cap); d = capHigh(d); }
     const rows = rowsFor(d, cand.a, cand.b, d.acting);
     if (!rows.length) { stats.silenced++; continue; }

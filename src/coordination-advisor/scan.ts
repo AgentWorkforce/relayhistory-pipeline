@@ -71,6 +71,9 @@ export const MARK_DELIVERED_SQL = "SELECT sessions.coordination_advisories_mark_
 export const SWEEP_SQL = "SELECT expired, deleted FROM sessions.coordination_advisories_sweep_v1()";
 export const RECENT_SQL = `SELECT row_kind, harness, session_id, peer_harness, peer_session_id, urgency, latest_at, sent_last_hour
   FROM sessions.coordination_advisories_recent_v1($1, $2, $3)`;
+/** Prepared migration 20261206194817: source-backed revisions for live coverage proof, at most 200 refs. */
+export const ANALYSIS_REVISIONS_SQL = `SELECT source, session_id, source_revision
+  FROM sessions.coordination_advisor_analysis_revisions_v1($1, $2, $3::jsonb)`;
 
 const iso = (v: Date | string) => v instanceof Date ? v.toISOString() : new Date(v).toISOString();
 
@@ -122,6 +125,8 @@ export interface AdvisorStore {
    * with SESSION_INTEL_CONFLICTS_ENABLED and the `conflicts` control on; a store without it skips conflicts.
    */
   claims?(orgId: string, workspaceId: string, since: Date, limit: number): Promise<ClaimRow[]>;
+  /** Current fenced pointer-set revision for each conflict candidate (20261206194817). */
+  analysisRevisions?(orgId: string, workspaceId: string, refs: readonly SessionRef[]): Promise<ReadonlyMap<string, string | null>>;
 }
 
 /** `incarnation` (COORDINATION_ADVISOR_INCARNATION_ENABLED): upsert through 062220's v2; otherwise 062000's v1, as before. */
@@ -158,6 +163,11 @@ export function sqlAdvisorStore(db: SqlQuery, opts: { incarnation?: boolean } = 
     async claims(orgId, workspaceId, since, limit) {
       const { rows } = await db.query<Record<string, unknown>>(CLAIMS_SQL, [orgId, workspaceId, since, limit]);
       return parseClaimRows(rows);
+    },
+    async analysisRevisions(orgId, workspaceId, refs) {
+      const { rows } = await db.query<{ source: string; session_id: string; source_revision: string | null }>(ANALYSIS_REVISIONS_SQL,
+        [orgId, workspaceId, JSON.stringify(refs.map((r) => ({ source: r.harness, session_id: r.sessionId })))]);
+      return new Map(rows.map((r) => [refKey({ harness: r.source, sessionId: r.session_id }), r.source_revision]));
     },
     async recent(orgId, workspaceId, pairSince) {
       const { rows } = await db.query<Record<string, unknown>>(RECENT_SQL, [orgId, workspaceId, pairSince]);
@@ -341,7 +351,9 @@ async function workspaceConflicts(deps: ScanDeps, orgId: string, workspaceId: st
   };
   if (factsTruncated) return skip("facts truncated");
   if (!deps.store.claims) return skip("no claims reader");
+  if (!deps.store.analysisRevisions) return skip("no analysis coverage reader");
   let claims: ClaimRow[];
+  let sourceRevisions: ReadonlyMap<string, string | null>;
   try {
     claims = await deps.store.claims(orgId, workspaceId, claimsSince(since), CLAIMS_LIMIT);
   } catch (err) {
@@ -349,7 +361,15 @@ async function workspaceConflicts(deps: ScanDeps, orgId: string, workspaceId: st
   }
   if (claims.length >= CLAIMS_LIMIT) return skip(`claims read truncated at ${CLAIMS_LIMIT}`);
   try {
-    const result = liveConflictAdvisories(workspaceId, liveSessions(lanes, live, claims, now), now, deps.conflictBounds);
+    sourceRevisions = await deps.store.analysisRevisions(orgId, workspaceId,
+      lanes.map((l) => ({ harness: l.harness, sessionId: l.sessionId })));
+  } catch (err) {
+    return skip((err as { code?: unknown } | null)?.code === "42883"
+      ? "analysis coverage reader missing (20261206194817 not applied)"
+      : "analysis coverage read failed", err);
+  }
+  try {
+    const result = liveConflictAdvisories(workspaceId, liveSessions(lanes, live, claims, now, sourceRevisions), now, deps.conflictBounds);
     if (result.overBudget) return skip(`conflict budget exceeded (${result.overBudget})`);
     const { advisories, stats: conflictStats } = result;
     stats.capAMiss = (stats.capAMiss ?? 0) + conflictStats.cappedActionMissing;

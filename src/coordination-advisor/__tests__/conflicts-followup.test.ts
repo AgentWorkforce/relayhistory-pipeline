@@ -9,7 +9,7 @@ import type { CoordinationBackend, CoordinationFacts } from "../../session-read-
 import type { Directory } from "../../session-read-api/directory.ts";
 import { SESSION_INTEL_FEATURES, type SessionIntelControls } from "../../shared/session-intel-controls.ts";
 import {
-  CONFLICT_MAX_INPUTS, CONFLICT_STEP_BUDGET, liveConflictAdvisories, liveSessions, parseClaimRows, type ClaimRow, type ConflictAdvisory,
+  CONFLICT_MAX_INPUTS, CONFLICT_STEP_BUDGET, liveConflictAdvisories, liveSessions as rawLiveSessions, parseClaimRows, type ClaimRow, type ConflictAdvisory,
 } from "../conflicts.ts";
 import { InMemoryRelaySender } from "../relay-sender.ts";
 import { AdvisorLimits, pairKey, type Advisory, type CandidateLane, type RecentAdvisory } from "../rubric.ts";
@@ -18,6 +18,8 @@ import { deliver, scanOnce, type AdvisorStore, type AdvisoryRowInput, type ScanS
 const NOW = new Date(Date.UTC(2026, 10, 17, 12));
 const at = (min: number, base = NOW) => new Date(base.getTime() + min * 60_000).toISOString();
 const CV = "No new migrations under supabase/migrations until the 062 renumber lands.";
+const REVISION = "a".repeat(64);
+const STAMP = "complete-prefix-7";
 const cand = (sessionId: string, over: Partial<CandidateLane> = {}): CandidateLane => ({
   orgId: "org", workspaceId: "ws", harness: "claude", sessionId, projectId: "proj", repo: "o/r",
   parentSessionIds: [], shortSummary: null, lastActivityAt: at(-5), ...over,
@@ -27,13 +29,17 @@ const lane = (sessionId: string, writes: Array<[string, string]>): LaneFacts => 
   parentSessionId: null, startedAt: at(-90), lastActionAt: at(-5), commits: [], outcomes: [], usage: [],
   writes: writes.map(([path, ts], i) => ({ path, ts, eventId: `${sessionId}-${i}`, kind: "tool", branch: `b/${sessionId}` })),
 });
+const liveSessions: typeof rawLiveSessions = (candidates, facts, claims, now) => rawLiveSessions(candidates, facts, claims, now,
+  new Map(candidates.map((c) => [`${c.harness}\u0000${c.sessionId}`, REVISION])));
 const constraintRow = (holder: string, workspaceId = "ws", id = `c-${holder}`): Record<string, unknown> => ({
   id, kind: "constraint", scope: "project", topic: "supabase-migrations", statement: CV, observed_at: at(-50), created_at: at(-50),
-  evidence: [{ id: 1, source: "claude", session_id: holder, created_at: at(-50) }], workspaceId,
+  evidence: [{ id: 1, source: "claude", session_id: holder, created_at: at(-50), covered_through: at(-1),
+    coverage_source_stamp: STAMP, coverage_source_revision: REVISION }], workspaceId,
 });
 const currentRow = (holder: string, id = `m-${holder}`): Record<string, unknown> => ({
-  id, kind: "decision", scope: null, topic: "analysis-current", statement: "The session analysis is current.", observed_at: null, created_at: at(-5),
-  evidence: [{ id: 1, source: "claude", session_id: holder, created_at: at(-5) }],
+  id, kind: "intent", scope: "session", topic: "analysis-current", statement: "The session analysis is current.", observed_at: at(-5), created_at: at(-5),
+  evidence: [{ id: 1, source: "claude", session_id: holder, created_at: at(-5), covered_through: at(-1),
+    coverage_source_stamp: STAMP, coverage_source_revision: REVISION }],
 });
 
 /** A store mirroring 062000's upsert and 062070's recent rows (pair: latest per recipient, peer, urgency). */
@@ -66,6 +72,9 @@ class DurableStore implements AdvisorStore {
     return [...out.values()];
   }
   async claims(_o: string, workspaceId: string) { return this.claimRows.get(workspaceId) ?? []; }
+  async analysisRevisions(_o: string, _w: string, refs: readonly { harness: string; sessionId: string }[]) {
+    return new Map(refs.map((r) => [`${r.harness}\u0000${r.sessionId}`, REVISION]));
+  }
   kinds = () => [...this.rows.values()].map((r) => `${r.session_id}/${r.kind}/${r.urgency}`).sort();
 }
 const backend = (lanes: () => LaneFacts[]): CoordinationBackend => ({

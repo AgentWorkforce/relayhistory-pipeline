@@ -20,7 +20,7 @@ test("default replay CLI outputs match the pinned golden byte for byte (findings
   expect(await main(["replay", "--snapshot", fixture, "--out", out, "--allow-repo-out"], io())).toBe(0);
   // Produced by running the baseline CLI against this same synthetic fixture and fixed clock. Re-pinned for the
   // live currentness gate: it edits coordination-advisor sources, so only sourceSha256 (and hashes over it) moved.
-  const expected = { "alerts.json": "16cbc9066f9e23ee50b317cb8e31c3f21863bf1e6ec614989b0b3d46c207de18", "report.json": "c2efc8bb740ad0a26f690e1842a3fb4ea2105b36545826492da695b71544e24b", "report.md": "4bb8278cffc2d8de40c9e4c1e2147da4bdb430d8b9a7f739ecd01b7d52fed546" };
+  const expected = { "alerts.json": "9bdaf83bdb16a065c3a54f75563a0a62607de44af97c6c2f7453b75eea3a22e0", "report.json": "5a0703838f76f003410c88f8d612c09dccc944985848895e6f4ad9033cb5fea7", "report.md": "7dd604b8d77c21f9b3220c90b0300dd0c84550c7f75ccc29f2908c7ed2f53cdc" };
   for (const [file, digest] of Object.entries(expected)) expect(sha256Hex(readFileSync(join(out, file)))).toBe(digest);
   expect(replayDetectors(undefined).map((d) => d.name)).toEqual(["coordination-advisor"]);
 });

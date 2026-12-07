@@ -31,6 +31,7 @@ import {
   decisionTopic,
   mergeSpans,
   referencePositions,
+  stampEvidenceCoverage,
 } from "./decision-records.ts";
 
 /** SESSION_INTEL_CLAIMS_ENABLED, "true" only. */
@@ -294,7 +295,7 @@ export function claimsHook(
     let records: ClaimRecordInput[];
     try {
       const extracted = extractClaims(snapshot);
-      records = extracted.records;
+      records = stampEvidenceCoverage(extracted.records, snapshot, job.sourceRevision);
       if (extracted.badTime > 0) {
         counts.claim_records_bad_time = (counts.claim_records_bad_time ?? 0) + extracted.badTime;
         log.warn("claim records dropped", { stage: "claims", reason: "observed_at_out_of_range", count: extracted.badTime });

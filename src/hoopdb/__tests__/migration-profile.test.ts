@@ -2723,9 +2723,13 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
       const open = src.indexOf(tag, start) + tag.length;
       return src.slice(open, src.indexOf(tag, open));
     };
+    const analysisCoverage = "upstream:20261206194817_session_claim_analysis_coverage.sql";
     const transcriptRelevance = "upstream:20261204201052_transcript_search_relevance.sql";
+    expect(await names()).toContain(analysisCoverage);
     expect(await names()).toContain(transcriptRelevance);
     expect((await failure(rollback("20261105062350_buffered_search_feed_page_keyset.down.sql")))?.code).toBe("55000");
+    await rollback("20261206194817_session_claim_analysis_coverage.down.sql");
+    expect(await names()).not.toContain(analysisCoverage);
     await rollback("20261204201052_transcript_search_relevance.down.sql");
     expect(await names()).not.toContain(transcriptRelevance);
     // 20261105062350 (the buffered feed page keyset) is now newest: 062340's down refuses (55000) while it is applied; its
