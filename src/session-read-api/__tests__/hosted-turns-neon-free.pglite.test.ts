@@ -42,7 +42,6 @@ const env = {
 const hash = (bytes: Uint8Array, algorithm = "sha256") => createHash(algorithm).update(bytes).digest("hex");
 const roleSql = (file: string) => read(`supabase/bootstrap/${file}.sql`).split("\n").filter((l) => !l.startsWith("\\")).join("\n");
 const proofCall = "SELECT sessions.session_neon_free_for($1,$2) AS free";
-const migration = "20261207050751_hosted_turns_neon_free";
 let db: PGlite;
 let token: string;
 let objects: Map<string, Buffer>;
@@ -372,17 +371,6 @@ test("proof RPC pins org and workspace and is read-role only", async () => {
   }
 });
 
-test("role boundary verification and rollback recognize the RPC and its column grant", async () => {
+test("the role boundary verifier accepts the installed RPC and column grant", async () => {
   await db.exec(roleSql("session_read_api_role_verify"));
-  await db.exec("BEGIN");
-  try {
-    await db.exec(read(`supabase/rollbacks/${migration}.down.sql`));
-    const { rows } = await db.query(`SELECT
-      to_regprocedure('sessions.session_neon_free_for(text,text)') AS rpc,
-      has_column_privilege('bulls96_read_api','sessions.session_index','manifest_etag','SELECT') AS etag`);
-    expect(rows).toEqual([{ rpc: null, etag: false }]);
-    await db.exec(roleSql("session_read_api_role_verify"));
-  } finally {
-    await db.exec("ROLLBACK");
-  }
 });

@@ -2743,8 +2743,45 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
       const open = src.indexOf(tag, start) + tag.length;
       return src.slice(open, src.indexOf(tag, open));
     };
-    // 174330 is newest: 174329's down refuses (55000) while it is applied; its down restores the exact 174329 GC
-    // bodies (Azure publication GC refused again).
+    const TURNS_NEON_FREE = "upstream:20261207050751_hosted_turns_neon_free.sql";
+    const TURNS_NEON_FREE_DOWN = "20261207050751_hosted_turns_neon_free.down.sql";
+    const turnsNeonFree = async () => (await db.query(`SELECT
+      to_regprocedure('sessions.session_neon_free_for(text,text)') IS NOT NULL AS rpc,
+      has_column_privilege('bulls96_read_api','sessions.session_index','manifest_etag','SELECT') AS etag`)).rows[0];
+    expect(await names()).toContain(TURNS_NEON_FREE);
+    expect(await turnsNeonFree()).toEqual({ rpc: true, etag: true });
+    expect((await failure(rollback("20261205174330_publication_azure_gc.down.sql")))?.code).toBe("55000");
+
+    await db.query(
+      "INSERT INTO sessions.__96bulls_migrations (name, sha256) SELECT $2, sha256 FROM sessions.__96bulls_migrations WHERE name = $1",
+      [TURNS_NEON_FREE, LATER],
+    );
+    expect((await failure(rollback(TURNS_NEON_FREE_DOWN)))?.message).toContain("a later migration is applied");
+    await db.query("DELETE FROM sessions.__96bulls_migrations WHERE name = $1", [LATER]);
+
+    await db.exec("SET default_transaction_isolation TO 'repeatable read'");
+    try {
+      expect((await failure(rollback(TURNS_NEON_FREE_DOWN)))?.message).toContain("rollback requires read committed");
+    } finally {
+      await db.exec("RESET default_transaction_isolation");
+    }
+
+    const appliedChecksum = (await db.query<{ sha256: string }>(
+      "SELECT sha256 FROM sessions.__96bulls_migrations WHERE name = $1", [TURNS_NEON_FREE],
+    )).rows[0]!.sha256;
+    await db.query("UPDATE sessions.__96bulls_migrations SET sha256 = $2 WHERE name = $1", [TURNS_NEON_FREE, "0".repeat(64)]);
+    expect((await failure(rollback(TURNS_NEON_FREE_DOWN)))?.message).toContain("own applied checksum required");
+    expect(await turnsNeonFree()).toEqual({ rpc: true, etag: true });
+    expect(await names()).toContain(TURNS_NEON_FREE);
+    await db.query("UPDATE sessions.__96bulls_migrations SET sha256 = $2 WHERE name = $1", [TURNS_NEON_FREE, appliedChecksum]);
+
+    await rollback(TURNS_NEON_FREE_DOWN);
+    expect(await names()).not.toContain(TURNS_NEON_FREE);
+    expect(await turnsNeonFree()).toEqual({ rpc: false, etag: false });
+    expect((await failure(rollback(TURNS_NEON_FREE_DOWN)))?.message).toContain("own applied checksum required");
+
+    // 174330 is now newest: 174329's down refuses (55000) while it is applied.
+    // Its down restores the exact 174329 GC bodies (Azure publication GC refused again).
     const AZGC = "upstream:20261205174330_publication_azure_gc.sql";
     expect(await names()).toContain(AZGC);
     expect((await failure(rollback("20261205174329_publication_gc_origin.down.sql")))?.code).toBe("55000");
@@ -3803,6 +3840,8 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
     // 035000 through 039000, 040000 (lazy source tables) and 041000 (privacy authority); the post-validation
     // exact-ACL check finds no drift.
     expect(await failure(runMigrations(client(db), { profile: SUPA_A }))).toBeNull();
+    expect(await names()).toContain(TURNS_NEON_FREE);
+    expect(await turnsNeonFree()).toEqual({ rpc: true, etag: true });
     // Up again: 041000's exact source-table list is back in both lazy functions, 043500's lazy claim
     // narrowing is back, 043700's four functions and parity table, 043800's staged-ACK NO KEY UPDATE,
     // 043860's gate reader (with 043890's retired witness), 043870's feed functions and cursor table and 044030's overlap fence.
