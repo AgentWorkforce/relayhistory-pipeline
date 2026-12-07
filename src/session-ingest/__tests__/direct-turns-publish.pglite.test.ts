@@ -1,9 +1,7 @@
 import { expect, mock, test } from "bun:test";
 import { zstdDecompressSync } from "node:zlib";
 import { isObjectStoreError, objectKey, ObjectStoreError, type ObjectStore } from "../../../packages/object-store/src/index.ts";
-import { handle, type Env } from "../../../packages/session-read-worker/src/index.ts";
 import type { SemanticBoundedSql } from "../../search-features/semantic-copy-postgres.ts";
-import { database, read } from "../../session-brief/__tests__/harness.ts";
 import { canonicalSnapshot, type CanonicalPointer } from "../../session-read-api/canonical.ts";
 import { SYNC_SCOPE, TURN_FENCE_CAPABILITY_PATH, TURN_FENCE_HEADER } from "../app.ts";
 import { directTurnPublisher } from "../direct-turns-candidate.ts";
@@ -13,29 +11,24 @@ import { directTurnsRuntime } from "../direct-turns-runtime.ts";
 import { directTurnReadback } from "../direct-turns-readback.ts";
 import { acceptDirectTurns, type DirectTurnPublication } from "../direct-turns-commit.ts";
 import { DIRECT_TURNS_BATCH_PATH, receiveDirectTurns } from "../direct-turns.ts";
-import { isDeleted, orgFenceAuthorityKey, s3ControlMirror, s3Ledger, s3LedgerKeys, s3LedgerObjects } from "../ledger-s3.ts";
-import { sqlLedger, sqlTurnFence, type SqlRun } from "../ledger-sql.ts";
+import { isDeleted, s3ControlMirror, s3Ledger, s3LedgerKeys, s3LedgerObjects } from "../ledger-s3.ts";
+import { sqlLedger, sqlTurnFence } from "../ledger-sql.ts";
 import { collectPublicationObject, publicationGcLedger } from "../publication-gc.ts";
 import { s3PublicationOrigin } from "../publication-origin.ts";
-import type { PublicationTarget } from "../publication-protocol.ts";
 import { parseTurnBatch, turnRecordId, TURN_ORIGIN_ID } from "../turns.ts";
-import { sqlUploadConsentStore } from "../upload-consent-sql.ts";
 import { prepareDelivery } from "../vendor/delivery/prepare.ts";
 import vector from "./fixtures/relayhistory-turn-batch.json";
-import { VersionedMemoryStore } from "./versioned-store.ts";
+import { directTurnsFixture } from "./direct-turns-fixture.ts";
 import { signedHeaders, SIGNING_KEY } from "./support.ts";
 
 const tenant = { orgId: "org-a", workspaceId: "ws-a", userId: "user-a" };
 const scope = { ...tenant, source: "claude", sessionId: "sess-fixture" };
 const receivedAt = new Date("2026-11-07T10:00:00.000Z");
-const origin = s3PublicationOrigin({ provider: "s3", bucket: "fixture-bucket", region: "us-east-1", keyRoot: "fixture-root" });
-const target: PublicationTarget = { ...origin, origin, generation: "a".repeat(64) };
 
-async function authenticatedReader(db: Awaited<ReturnType<typeof database>>, store: ObjectStore) {
+async function authenticatedReader(fixture: Awaited<ReturnType<typeof directTurnsFixture>>) {
   const audience = "https://g6-read.example.test";
   const issuer = "https://g6-relayauth.example.test";
   const jwks = issuer + "/jwks";
-  const endpoint = "https://g6-objects.example.test";
   const algorithm = { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" };
   const keys = await crypto.subtle.generateKey(algorithm, true, ["sign", "verify"]) as CryptoKeyPair;
   const jwk = { ...await crypto.subtle.exportKey("jwk", keys.publicKey), alg: "RS256", kid: "g6-fixture", use: "sig" };
@@ -46,32 +39,6 @@ async function authenticatedReader(db: Awaited<ReturnType<typeof database>>, sto
   const encoded = base64({ alg: jwk.alg, kid: jwk.kid }) + "." + base64(claims);
   const signature = await crypto.subtle.sign(algorithm.name, keys.privateKey, new TextEncoder().encode(encoded));
   const token = encoded + "." + Buffer.from(signature).toString("base64url");
-  const env = {
-    READ_API_ORIGIN: audience, READ_API_DIRECTORY_WORKSPACES: tenant.workspaceId, READ_API_COMPLETE_SINCE: "epoch",
-    RELAYAUTH_JWKS_URL: jwks, RELAYAUTH_ISSUER: issuer,
-    CLICKHOUSE_URL: "https://ch.example.test", CLICKHOUSE_USER: "reader", CLICKHOUSE_PASSWORD: "fixture", CLICKHOUSE_DATABASE: "test",
-    PIPELINE_RAW_S3_BUCKET: origin.bucket, PIPELINE_RAW_S3_ENDPOINT: endpoint, PIPELINE_RAW_S3_REGION: origin.region,
-    PIPELINE_RAW_S3_ACCESS_KEY_ID: "test", PIPELINE_RAW_S3_SECRET_ACCESS_KEY: "fixture",
-    PIPELINE_KEY_PREFIX: origin.keyRoot, PIPELINE_ORG_FROM_PREFIX: "true",
-  } as Env;
-  const fetcher: typeof fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = new URL(input instanceof Request ? input.url : input.toString());
-    const prefix = `/${origin.bucket}/`;
-    if (url.origin !== endpoint || !url.pathname.startsWith(prefix)) throw new Error("unexpected fixture request");
-    const key = objectKey(decodeURIComponent(url.pathname.slice(prefix.length)));
-    try {
-      const got = await store.getObject(key);
-      const { meta } = got;
-      const head = init?.method === "HEAD";
-      if (head) await got.body.cancel();
-      return new Response(head ? null : got.body, { headers: {
-        etag: meta.version.eTag!, "content-length": String(meta.size), "last-modified": meta.lastModified.toUTCString(),
-      } });
-    } catch (error) {
-      if ((error as { code?: unknown }).code === "not_found") return new Response(null, { status: 404 });
-      throw error;
-    }
-  }) as typeof fetch;
   return async (sessionId = scope.sessionId) => {
     const network = globalThis.fetch;
     globalThis.fetch = (async (url: RequestInfo | URL) => {
@@ -79,21 +46,9 @@ async function authenticatedReader(db: Awaited<ReturnType<typeof database>>, sto
       return Response.json({ keys: [jwk] });
     }) as typeof fetch;
     try {
-      return await handle(new Request(`${audience}/v1/sessions/${sessionId}/turns?workspace=${scope.workspaceId}`, {
+      return await fixture.read(new Request(`${audience}/v1/sessions/${sessionId}/turns?workspace=${scope.workspaceId}`, {
         headers: { authorization: `Bearer ${token}` },
-      }), env, { waitUntil() {}, passThroughOnException() {} } as never, {
-        fetcher,
-        connect: async () => ({
-          query: async (text: string, params?: unknown[]) => {
-            if (text === "BEGIN READ ONLY") {
-              await db.exec("BEGIN READ ONLY; SET LOCAL ROLE bulls96_read_api");
-              return { rows: [] };
-            }
-            return db.query(text, params);
-          },
-          async end() {},
-        }) as never,
-      });
+      }), { audience, issuer, jwks });
     } finally {
       globalThis.fetch = network;
     }
@@ -101,37 +56,11 @@ async function authenticatedReader(db: Awaited<ReturnType<typeof database>>, sto
 }
 
 test("an S3 commit can resume its original SQL publication and update the exact indexed pointer", async () => {
-  const db = await database();
-  const store = new VersionedMemoryStore();
+  const fixture = await directTurnsFixture(tenant);
+  const { db, store, origin, target, inRole, run, consent } = fixture;
   try {
-    await db.exec(read("supabase/bootstrap/session_read_api_role.sql").split("\n").filter((line) => !line.startsWith("\\")).join("\n"));
-    await db.exec(`CREATE TABLE IF NOT EXISTS sessions.__96bulls_role_validation
-      (name text PRIMARY KEY, generation text, status text, updated_at timestamptz DEFAULT now())`);
-    await db.query(`INSERT INTO sessions.__96bulls_role_validation (name,generation,status)
-      VALUES ('session_directory_search_worker',$1,'pass')`, [target.generation]);
-    await db.exec(`INSERT INTO sessions.ingest_frozen_source_completeness
-      (source_identity_sha256,control_epoch,privacy_baseline_sha256,org_count,record_rows,manifest_sha256,neon_snapshot,sealed_at)
-      VALUES (repeat('a',64),repeat('b',64),repeat('c',64),1,0,repeat('d',64),'{}','2026-10-01T00:00:00Z');
-      INSERT INTO sessions.session_neon_census_seal (census_rows,census_sha256,neon_snapshot)
-      VALUES (0,repeat('e',64),'{}')`);
-    const inRole = async (role: "bulls96_session_ingest" | "service_role", statement: string, args: unknown[]) => {
-      await db.exec(`BEGIN; SET LOCAL ROLE ${role}`);
-      try {
-        const result = await db.query<Record<string, unknown>>(statement, args);
-        await db.exec("COMMIT");
-        return result;
-      } catch (error) {
-        await db.exec("ROLLBACK");
-        throw error;
-      }
-    };
-    const run: SqlRun = (statement, args) => inRole("bulls96_session_ingest", statement, args);
-    const turnFence = sqlTurnFence(run);
-    await turnFence.registerTurnSessions({ tenant, sessions: [[scope.source, scope.sessionId]] });
-    const consent = sqlUploadConsentStore(run);
-    const setConsent = (mode: "all" | "selected") => consent.apply(tenant, {
-      mode, ...(mode === "all" ? { confirmOrigins: [TURN_ORIGIN_ID] } : {}),
-    }, { trusted: true, nowMs: receivedAt.getTime() });
+    await sqlTurnFence(run).registerTurnSessions({ tenant, sessions: [[scope.source, scope.sessionId]] });
+    const setConsent = (mode: "all" | "selected") => fixture.setConsent(mode, receivedAt.getTime());
     await setConsent("all");
 
     const signal = new AbortController().signal;
@@ -217,11 +146,6 @@ test("an S3 commit can resume its original SQL publication and update the exact 
       return generation;
     };
     const encoder = new TextEncoder();
-    const marker = orgFenceAuthorityKey(origin.keyRoot, tenant.orgId);
-    await store.put(objectKey(marker), encoder.encode(JSON.stringify({
-      v: 1, orgId: tenant.orgId, fenceBackfill: "complete", revisionBackfill: "complete", ownershipBackfill: "complete",
-      controlMirror: "on", rearmSweeper: "live", revisionLayout: "4096", workerHttpAdmission: "off", writtenAtMs: 1,
-    })));
     const send = (wire?: typeof vector, accept = ingest(), writer = tenant) => {
       const body = wire ? encoder.encode(JSON.stringify(wire)) : new Uint8Array();
       const method = wire ? "POST" : "GET";
@@ -240,7 +164,7 @@ test("an S3 commit can resume its original SQL publication and update the exact 
     expect(cleanupUnavailable.status).toBe(503);
     expect(cleanupUnavailable.headers.has(TURN_FENCE_HEADER)).toBe(false);
     expect(await drainDirectTurnFences(run, store, target, signal, 10)).toBe(0);
-    const get = await authenticatedReader(db, store);
+    const get = await authenticatedReader(fixture);
     const preflight = await get();
     expect(preflight.status).toBe(501);
     expect(preflight.headers.get("x-relayhistory-workspace-id")).toBe(tenant.workspaceId);
@@ -488,6 +412,6 @@ test("an S3 commit can resume its original SQL publication and update the exact 
     expect(afterReset.status).toBe(200);
     expect(await afterReset.json()).toMatchObject({ sessionId: resetSession, turns: [] });
   } finally {
-    await db.close();
+    await fixture.close();
   }
 }, 30_000);

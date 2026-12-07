@@ -158,8 +158,11 @@ the receipt. The hosted issuer's authority needs its own policy review.
   signed batch with `409 turn_revision_superseded` and withhold its receipt.
   Check the canonical winner under the publication barrier before any recovery
   write. Exact current replays reuse the receipt after revalidation. The private
-  refusal applies to the same signed batch. History currently maps it to a
-  generic public 503. Decide how clients should handle retries before activation.
+  refusal applies to the same signed batch. History maps it to a generic public
+  503. An explicit public re-POST creates a new upsert and can supersede an
+  intervening write. SessionClient 17 reports a lost POST through
+  `onWriteError` without resending it. Verify enrolled producer behavior
+  before activation.
 - The pipeline owns hosted cleanup through SQL write obligations and the
   existing eraser and re-arm sweeper. Keep obligations through ambiguous
   outcomes so the eraser can verify version purge and no pointer resurgence.
@@ -177,8 +180,9 @@ the receipt. The hosted issuer's authority needs its own policy review.
 
 ## Upload consent
 
-Keep History's direct-mode hold under `UPLOAD_CONSENT_REQUIRES_INGEST=on`
-until the receiver enforces the ingest policy through
+Keep History's consent-on and Supabase-authority holds until the protected
+route can prove both enforced consent and ordering against active privacy
+authority controls. The receiver enforces the ingest consent policy through
 `sqlUploadConsentStore` and `checkUploadConsent`. Check the verified
 principal, reserved origin, and sessions before writing evidence and recheck
 after claim and on replay. Order commit and publication against changes to
@@ -209,3 +213,19 @@ backend selection for the verified org, as implemented for #356 at
 `10253c20c` and extended to direct mode at `3442a561b`. In a mixed-cohort test, the
 direct-writing org reads its new turn from canonical while the Neon-writing
 org reads its own turns from Neon.
+
+Run the joined local contract against an installed History checkout at
+`0b41bceab60f8fa5e3e11ac2aaa18db22f1ee7ed`.
+
+```sh
+bun scripts/check-direct-turns-history-contract.ts /path/to/relayhistory-cloud
+```
+
+The fixture uses History's full app with a synthetic caller assertion and
+an in-process adapter for `TURNS_DIRECT_INGEST`. It exercises private HMAC,
+SQL consent, canonical publication and the authenticated reader with an
+immediate SessionClient GET. It checks the two History holds and compares
+same-batch replay with a new public upsert. It measures each successful
+public POST against the SDK's 15-second default and the app's forwarding
+interval against the 25-second forwarding budget. Serving runtimes need
+their own binding, authority and timing proof.
