@@ -71,7 +71,7 @@ export const MARK_DELIVERED_SQL = "SELECT sessions.coordination_advisories_mark_
 export const SWEEP_SQL = "SELECT expired, deleted FROM sessions.coordination_advisories_sweep_v1()";
 export const RECENT_SQL = `SELECT row_kind, harness, session_id, peer_harness, peer_session_id, urgency, latest_at, sent_last_hour
   FROM sessions.coordination_advisories_recent_v1($1, $2, $3)`;
-/** Prepared migration 20261206194817: source-backed revisions for live coverage proof, at most 200 refs. */
+/** Prepared migration 20261206213000: source-backed revisions for live coverage proof, at most 200 refs. */
 export const ANALYSIS_REVISIONS_SQL = `SELECT source, session_id, source_revision
   FROM sessions.coordination_advisor_analysis_revisions_v1($1, $2, $3::jsonb)`;
 
@@ -125,7 +125,7 @@ export interface AdvisorStore {
    * with SESSION_INTEL_CONFLICTS_ENABLED and the `conflicts` control on; a store without it skips conflicts.
    */
   claims?(orgId: string, workspaceId: string, since: Date, limit: number): Promise<ClaimRow[]>;
-  /** Current fenced pointer-set revision for each conflict candidate (20261206194817). */
+  /** Current fenced pointer-set revision for each conflict candidate (20261206213000). */
   analysisRevisions?(orgId: string, workspaceId: string, refs: readonly SessionRef[]): Promise<ReadonlyMap<string, string | null>>;
 }
 
@@ -365,7 +365,7 @@ async function workspaceConflicts(deps: ScanDeps, orgId: string, workspaceId: st
       lanes.map((l) => ({ harness: l.harness, sessionId: l.sessionId })));
   } catch (err) {
     return skip((err as { code?: unknown } | null)?.code === "42883"
-      ? "analysis coverage reader missing (20261206194817 not applied)"
+      ? "analysis coverage reader missing (20261206213000 not applied)"
       : "analysis coverage read failed", err);
   }
   try {

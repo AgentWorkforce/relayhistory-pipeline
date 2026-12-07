@@ -1,4 +1,4 @@
--- Roll back prepared slot 20261206194817. This removes analysis-coverage proof; code then skips live conflicts
+-- Roll back prepared slot 20261206213000. This removes analysis-coverage proof; code then skips live conflicts
 -- when the revision reader is absent. Applying this to any real database needs Khaliq's separate, explicit OK.
 
 BEGIN;
@@ -11,12 +11,12 @@ BEGIN
   END IF;
   LOCK TABLE sessions.__96bulls_migrations IN SHARE ROW EXCLUSIVE MODE;
   IF EXISTS (SELECT 1 FROM sessions.__96bulls_migrations
-             WHERE name LIKE 'upstream:%' AND name COLLATE "C" > 'upstream:20261206194817_session_claim_analysis_coverage.sql') THEN
+             WHERE name LIKE 'upstream:%' AND name COLLATE "C" > 'upstream:20261206213000_session_claim_analysis_coverage.sql') THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='session claim analysis coverage: a later migration is applied';
   END IF;
   IF NOT EXISTS (SELECT 1 FROM sessions.__96bulls_migrations
-                 WHERE name='upstream:20261206194817_session_claim_analysis_coverage.sql'
-                   AND sha256='599c3d4e20d447c227462d943131e28ba7c950f7920c236217eaa14ef26d9d03') THEN
+                 WHERE name='upstream:20261206213000_session_claim_analysis_coverage.sql'
+                   AND sha256='0e9aaeef9370df2061cde2b07d466b148910b42b72d2755907973a2820797f06') THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='session claim analysis coverage: own applied checksum required';
   END IF;
 END
@@ -249,6 +249,6 @@ ALTER TABLE sessions.relayfacts_claim_evidence_v1
   DROP COLUMN covered_through;
 
 DELETE FROM sessions.__96bulls_migrations
- WHERE name='upstream:20261206194817_session_claim_analysis_coverage.sql'
-   AND sha256='599c3d4e20d447c227462d943131e28ba7c950f7920c236217eaa14ef26d9d03';
+ WHERE name='upstream:20261206213000_session_claim_analysis_coverage.sql'
+   AND sha256='0e9aaeef9370df2061cde2b07d466b148910b42b72d2755907973a2820797f06';
 COMMIT;

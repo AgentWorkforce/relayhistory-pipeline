@@ -1,4 +1,4 @@
-/** 20261206194817: source-backed claim evidence coverage, bounded live revision reads and rollback. */
+/** 20261206213000: source-backed claim evidence coverage, bounded live revision reads and rollback. */
 import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -12,8 +12,8 @@ setDefaultTimeout(300_000);
 const root = join(import.meta.dir, "../../..");
 const read = (path: string) => readFileSync(join(root, path), "utf8");
 const sqlFile = (path: string) => read(path).split("\n").filter((line) => !line.startsWith("\\")).join("\n");
-const UP = read("supabase/migrations/20261206194817_session_claim_analysis_coverage.sql");
-const DOWN = sqlFile("supabase/rollbacks/20261206194817_session_claim_analysis_coverage.down.sql");
+const UP = read("supabase/migrations/20261206213000_session_claim_analysis_coverage.sql");
+const DOWN = sqlFile("supabase/rollbacks/20261206213000_session_claim_analysis_coverage.down.sql");
 const LOCAL: MigrationProfile = { mode: "local", shim: true, bootstrap: true, verify: false, runtimeRole: "postgres" };
 const REV1 = "a".repeat(64), REV2 = "b".repeat(64), STAMP = "source-complete-prefix-7";
 const covered = () => new Date(Date.now() - 60_000).toISOString();
@@ -33,7 +33,7 @@ async function migrated() {
 const code = async (p: Promise<unknown>) =>
   ((await p.then(() => null, (e: unknown) => e)) as { code?: string } | null)?.code ?? null;
 
-describe("20261206194817 session claim analysis coverage", () => {
+describe("20261206213000 session claim analysis coverage", () => {
   let db: PGlite;
   const as = <R,>(role: string, run: (tx: Transaction) => Promise<R>) => db.transaction(async (tx) => {
     await tx.exec(`SET LOCAL ROLE ${role}`);

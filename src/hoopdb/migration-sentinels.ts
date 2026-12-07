@@ -719,7 +719,7 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     evidence: "transcript relevance migration marker on the vector function",
     sql: "SELECT coalesce(obj_description(to_regprocedure('search_index.transcript_search_vector_v1(text,text,text,text[],text[])'), 'pg_proc') = 'Transcript relevance migration 20261204201052', false) AS applied",
   },
-  "upstream:20261206194817_session_claim_analysis_coverage.sql": {
+  "upstream:20261206213000_session_claim_analysis_coverage.sql": {
     evidence: "source-backed relayfacts evidence coverage columns and the advisor analysis-revision reader",
     sql: "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='sessions' AND table_name='relayfacts_evidence_v1' AND column_name='coverage_source_revision') AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='sessions' AND table_name='relayfacts_claim_evidence_v1' AND column_name='coverage_source_revision') AND to_regprocedure('sessions.coordination_advisor_analysis_revisions_v1(text,text,jsonb)') IS NOT NULL AS applied",
   },

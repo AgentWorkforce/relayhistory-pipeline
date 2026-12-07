@@ -1,4 +1,4 @@
--- Prepared-only slot 20261206194817. Source-backed analysis coverage for the live conflict advisor.
+-- Prepared-only slot 20261206213000. Source-backed analysis coverage for the live conflict advisor.
 -- Applying this to any real database needs Khaliq's separate, explicit OK.
 --
 -- covered_through is not an ingest watermark. It is accepted only as a triple with the source-owned

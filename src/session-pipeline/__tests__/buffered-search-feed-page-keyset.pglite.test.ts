@@ -231,7 +231,7 @@ describe("20261105062350 buffered search feed page keyset", () => {
   });
 
   test("rollback: 043870's exact page function and proconfig come back, the ledger row goes, a rerun refuses; re-migrate re-applies", async () => {
-    await db.exec(read("supabase/rollbacks/20261206194817_session_claim_analysis_coverage.down.sql"));
+    await db.exec(read("supabase/rollbacks/20261206213000_session_claim_analysis_coverage.down.sql"));
     await db.exec(read("supabase/rollbacks/20261204201052_transcript_search_relevance.down.sql"));
     await db.exec(DOWN);
     const live = (await db.query<{ s: string; c: string[]; d: boolean }>("SELECT prosrc s, proconfig c, prosecdef d FROM pg_proc WHERE oid=$1::regprocedure", [PAGE])).rows[0]!;

@@ -472,8 +472,8 @@ const PAGE_KEYSET_DOWN = read("supabase/rollbacks/20261105062350_buffered_search
 // 20261105062340 (the per-org erasure history) sits above 062330: its down runs before 062330's.
 const HISTORY_STEP = "upstream:20261105062340_ingest_org_erasure_history.sql";
 const HISTORY_DOWN = read("supabase/rollbacks/20261105062340_ingest_org_erasure_history.down.sql");
-const COVERAGE_STEP = "upstream:20261206194817_session_claim_analysis_coverage.sql";
-const COVERAGE_DOWN = read("supabase/rollbacks/20261206194817_session_claim_analysis_coverage.down.sql");
+const COVERAGE_STEP = "upstream:20261206213000_session_claim_analysis_coverage.sql";
+const COVERAGE_DOWN = read("supabase/rollbacks/20261206213000_session_claim_analysis_coverage.down.sql");
 const USER_ERASE = "sessions.relayfacts_user_erase_v1(text,text,text,text)";
 const USER_ERASE_LOCK = "sessions.relayfacts_user_erase_lock_v1()";
 const USER_ERASE_GUARD = "sessions.relayfacts_user_erase_guard_v1()";

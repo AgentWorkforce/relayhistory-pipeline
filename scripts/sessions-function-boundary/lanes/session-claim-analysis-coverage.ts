@@ -5,11 +5,11 @@
  */
 import type { LaneManifest } from "../types.ts";
 
-const MIGRATION = "supabase/migrations/20261206194817_session_claim_analysis_coverage.sql";
+const MIGRATION = "supabase/migrations/20261206213000_session_claim_analysis_coverage.sql";
 
 export const sessionClaimAnalysisCoverage: LaneManifest = {
   lane: "session-claim-analysis-coverage",
-  owner: "source-backed relayfacts claim coverage and live revision reader (slot 20261206194817)",
+  owner: "source-backed relayfacts claim coverage and live revision reader (slot 20261206213000)",
   migration: MIGRATION,
   prefixes: ["sessions.relayfacts_validate_coverage_", "sessions.coordination_advisor_analysis_revisions_"],
   grantSources: [{ path: MIGRATION, roles: ["service_role"] }],

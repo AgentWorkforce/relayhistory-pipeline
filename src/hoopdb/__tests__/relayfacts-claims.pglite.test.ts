@@ -31,7 +31,7 @@ const DOWN = read("supabase/rollbacks/20261105062150_relayfacts_claims.down.sql"
 const MEMORY = read("supabase/migrations/20261105062080_memory_documents.sql");
 const ERASE_SQL = read("supabase/migrations/20261105062090_relayfacts_erase.sql");
 const USER_ERASE_SQL = read("supabase/migrations/20261105062100_relayfacts_user_erase.sql");
-const COVERAGE_SQL = read("supabase/migrations/20261206194817_session_claim_analysis_coverage.sql");
+const COVERAGE_SQL = read("supabase/migrations/20261206213000_session_claim_analysis_coverage.sql");
 const LOCAL: MigrationProfile = { mode: "local", shim: true, bootstrap: true, verify: false, runtimeRole: "postgres" };
 
 const INSERT = "sessions.relayfacts_claims_insert_v1(text,text,jsonb)";
