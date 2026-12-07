@@ -948,6 +948,46 @@ describe("session pipeline: SUMMARY_DECISION_RECORDS_ENABLED (relayfacts, defaul
   });
 });
 
+describe("session pipeline: COORDINATION_ADVISOR_TRIGGERS_ENABLED (advisorTriggers, default off)", () => {
+  const withPipeline = (sessionPipeline: unknown) =>
+    ({ ...example, transcriptStore: { ...example.transcriptStore, sessionPipeline } }) as unknown as AwsInputs & Record<string, unknown>;
+  const validate = (i: AwsInputs & Record<string, unknown>) => assertTranscriptStoreInputs(STAGE, i);
+  const env = (sp: SessionPipelineInputs) => sessionPipelineEnv({ stage: STAGE, bucket: t.bucket, names: p, p: sp }) as Record<string, string>;
+
+  it("absent or false: no COORDINATION_ADVISOR_TRIGGERS_ENABLED key; the env is byte-identical to a stack without the input", () => {
+    for (const sp of [{}, { searchIndex: true }, { analysisJobs: { enabled: true } }, { neonExit: true }] as SessionPipelineInputs[]) {
+      expect(Object.hasOwn(env(sp), "COORDINATION_ADVISOR_TRIGGERS_ENABLED")).toBe(false);
+      expect(JSON.stringify(env({ ...sp, advisorTriggers: false }))).toBe(JSON.stringify(env(sp)));
+      expect(JSON.stringify(env({ ...sp, advisorTriggers: undefined }))).toBe(JSON.stringify(env(sp)));
+    }
+  });
+
+  it("true: exactly one more var, COORDINATION_ADVISOR_TRIGGERS_ENABLED \"true\", and the validator accepts it", () => {
+    for (const sp of [{}, { searchIndex: true }, { neonExit: true }] as SessionPipelineInputs[]) {
+      expect(() => validate(withPipeline({ ...sp, advisorTriggers: true }))).not.toThrow(/sessionPipeline/);
+      expect(() => validate(withPipeline({ ...sp, advisorTriggers: false }))).not.toThrow(/sessionPipeline/);
+      expect(env({ ...sp, advisorTriggers: true })).toEqual({ ...env(sp), COORDINATION_ADVISOR_TRIGGERS_ENABLED: "true" });
+    }
+  });
+
+  it("the runtime reads the rendered value as on, and nothing else", async () => {
+    const { advisorTriggersEnabled, COORDINATION_ADVISOR_TRIGGERS_ENABLED } = await import("../../../src/shared/advisor-dirty-marker.ts");
+    expect(COORDINATION_ADVISOR_TRIGGERS_ENABLED).toBe("COORDINATION_ADVISOR_TRIGGERS_ENABLED");
+    expect(advisorTriggersEnabled(env({ advisorTriggers: true }))).toBe(true);
+    expect(advisorTriggersEnabled(env({ advisorTriggers: false }))).toBe(false);
+    expect(advisorTriggersEnabled(env({}))).toBe(false);
+  });
+
+  it("refuses the env var name as an input key", () => {
+    expect(() => validate(withPipeline({ COORDINATION_ADVISOR_TRIGGERS_ENABLED: "true" }))).toThrow(/sessionPipeline.COORDINATION_ADVISOR_TRIGGERS_ENABLED is not a known setting/);
+  });
+
+  it("refuses a non-boolean", () => {
+    for (const bad of ["true", 1, null, {}, "on"])
+      expect(() => validate(withPipeline({ advisorTriggers: bad }))).toThrow("transcriptStore.sessionPipeline.advisorTriggers must be a boolean");
+  });
+});
+
 describe("session pipeline: analysisJobs.cutoverProof (SESSION_ANALYSIS_CUTOVER_PROOF, default off)", () => {
   const withPipeline = (sessionPipeline: unknown) =>
     ({ ...example, transcriptStore: { ...example.transcriptStore, sessionPipeline } }) as unknown as AwsInputs & Record<string, unknown>;
