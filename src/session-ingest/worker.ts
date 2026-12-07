@@ -131,7 +131,7 @@ import { HTTP_ADMISSION_STOPPED_BY_MARKER_VAR, httpAdmissionStoppedByMarker, htt
 import { CLAIM_LOCK_WAIT_MS_MAX, CLAIM_LOCK_WAIT_MS_MIN, sqlLedger } from "./ledger-sql.ts";
 import type { ReplicaMode, ReplicaSink, NeonReplicaMessage } from "./replica.ts";
 import { fanout, type FanoutMessage } from "./staging.ts";
-import { babysitterRoutingActive, LOCK_RETRY_BUDGET_MS_MAX, LOCK_RETRY_BUDGET_MS_MIN, lockRetryBudgetRefusal, type StageLatencyFields } from "./deliver.ts";
+import { babysitterRoutingActive, IngestUnavailable, LOCK_RETRY_BUDGET_MS_MAX, LOCK_RETRY_BUDGET_MS_MIN, lockRetryBudgetRefusal, type StageLatencyFields } from "./deliver.ts";
 import type { WriteTarget } from "./writer.ts";
 import { routingFlag } from "./babysitter-retention.ts";
 import { createInflightLease, inflightLeaseMode, type InflightLease, type InflightLeaseMode } from "./inflight-lease.ts";
@@ -664,10 +664,9 @@ export function ingestApp(env: IngestWorkerEnv, settings: IngestSettings, run: R
   if (settings.babysitterRetention && settings.subrequestCap === undefined) log.warn("babysitter retention routing inactive", { error_code: "subrequest_cap_unset" });
   if (settings.babysitterRetention && settings.retentionGeneration === undefined) log.warn("babysitter retention routing inactive", { error_code: "generation_unset" });
   const delivery = deliverDepsFor(settings, run, target, replica);
-  if (settings.httpAdmissionStoppedByMarker && delivery.subrequestCap !== undefined) {
-    // A zero cap disables routing. Check against the active routing configuration before reserving the GET.
-    if (delivery.subrequestCap <= 1 && babysitterRoutingActive(delivery))
-      throw new Error("session ingest: INGEST_SUBREQUEST_CAP must leave room for the HTTP admission marker read while Babysitter routing is on");
+  // A zero cap disables retention routing. Refuse admission if the marker GET would consume its last subrequest.
+  const markerBudgetExhausted = delivery.subrequestCap === 1 && babysitterRoutingActive(delivery);
+  if (settings.httpAdmissionStoppedByMarker && delivery.subrequestCap !== undefined && !markerBudgetExhausted) {
     delivery.subrequestCap = Math.max(0, delivery.subrequestCap - 1);
   }
   return createIngestApp({
@@ -690,7 +689,10 @@ export function ingestApp(env: IngestWorkerEnv, settings: IngestSettings, run: R
     ...(settings.uploadDirect ? { uploadDirect: settings.uploadDirect } : {}),
     ...(settings.httpAdmissionStoppedOrgs ? { httpAdmissionStoppedOrgs: settings.httpAdmissionStoppedOrgs } : {}),
     ...(settings.httpAdmissionStoppedByMarker
-      ? { httpAdmissionStoppedByMarker: (orgId: string) => httpAdmissionStoppedByMarker(target.store, target.keyRoot, orgId) }
+      ? { httpAdmissionStoppedByMarker: async (orgId: string) => {
+        if (markerBudgetExhausted) throw new IngestUnavailable("http_admission", "http_admission_marker_budget_exhausted");
+        return httpAdmissionStoppedByMarker(target.store, target.keyRoot, orgId);
+      } }
       : {}),
     ...(settings.uploadConsent ? { uploadConsent: { enforcement: settings.uploadConsent, store: sqlUploadConsentStore(run) } } : {}),
     ...(settings.turnFenceRegister ? { turnFenceRegister: true as const } : {}),
@@ -835,13 +837,7 @@ export default {
       await controlConnected;
       return (await control.query(text, params as unknown[])) as unknown as { rows: Record<string, unknown>[] };
     } : undefined;
-    let app: ReturnType<typeof ingestApp>;
-    try {
-      app = ingestApp(env, settings, run, { store: store(settings), keyRoot: settings.keyRoot }, analyticsSelection.sink !== "noop" ? analytics : undefined, controlRun);
-    } catch (error) {
-      logSettingsInvalid(error);
-      return NOT_CONFIGURED();
-    }
+    const app = ingestApp(env, settings, run, { store: store(settings), keyRoot: settings.keyRoot }, analyticsSelection.sink !== "noop" ? analytics : undefined, controlRun);
     try {
       return await app.fetch(request);
     } finally {
