@@ -34,6 +34,10 @@ export const MAX_PAGE_SIZE = 500;
 export const DEFAULT_DEADLINE_SECONDS = 1800;
 export const DEFAULT_POLL_MS = 5_000;
 export const EXIT = { ok: 0, failed: 1, refused: 2, incomplete: 3 } as const;
+/** The repository has no hosted catch-up scheduler/enqueuer yet. Keep the
+ * published mutating entry sealed until that runtime is reviewed and wired in
+ * a separate layer; direct executor tests still prove the resumable protocol. */
+export const HOSTED_EVIDENCE_APPLY_QUALIFIED = false;
 
 export class WorkGroupsEvidenceBootstrapRefused extends Error {
   override name = "WorkGroupsEvidenceBootstrapRefused";
@@ -432,10 +436,17 @@ export async function runEvidenceBootstrap(
     result.next_after = encodeEvidenceCursor(cursor);
     return result;
   };
-  const wait = async (pending: NonNullable<ResumeState["pending"]>): Promise<number | null> => {
+  const wait = async (
+    pending: NonNullable<ResumeState["pending"]>,
+  ): Promise<number | "already_cleared" | null> => {
     for (;;) {
       if (deadlineReached()) return pending.count;
       const observed = await incompleteEvidenceBatch(db, pending.run);
+      // Clearing is the last committed operation for a completed page. A
+      // process may exit before returning its successor cursor, so replaying
+      // the saved pending cursor must treat an absent run as already complete
+      // and rescan from the cursor's original source position.
+      if (observed.members === 0) return "already_cleared";
       if (observed.members !== pending.count) refuse("pending_membership_invalid");
       if (deadlineReached()) return observed.incomplete;
       if (observed.incomplete === 0) return null;
@@ -456,22 +467,29 @@ export async function runEvidenceBootstrap(
       const discovered = await discoverEvidenceBatch(db);
       if (!discovered) break;
       const incomplete = await wait(discovered);
-      if (incomplete !== null)
+      if (typeof incomplete === "number")
         return stop({ v: 1, after: state.after, pending: discovered }, incomplete);
-      if (deadlineReached())
-        return stop({ v: 1, after: state.after, pending: discovered });
-      if (await clearEvidenceBatch(db, discovered.run) !== discovered.count)
-        refuse("pending_membership_invalid");
+      if (incomplete !== "already_cleared") {
+        if (deadlineReached())
+          return stop({ v: 1, after: state.after, pending: discovered });
+        if (await clearEvidenceBatch(db, discovered.run) !== discovered.count)
+          refuse("pending_membership_invalid");
+      }
     }
   }
 
   if (options.apply && state.pending) {
     const incomplete = await wait(state.pending);
-    if (incomplete !== null) return stop(state, incomplete);
-    if (deadlineReached()) return stop(state);
-    if (await clearEvidenceBatch(db, state.pending.run) !== state.pending.count)
-      refuse("pending_membership_invalid");
-    state = { v: 1, after: state.pending.through };
+    if (typeof incomplete === "number") return stop(state, incomplete);
+    if (incomplete !== "already_cleared") {
+      if (deadlineReached()) return stop(state);
+      if (await clearEvidenceBatch(db, state.pending.run) !== state.pending.count)
+        refuse("pending_membership_invalid");
+    }
+    // Resume from exactly the same source key the pending page used. Its
+    // completed members no longer qualify, while an earlier candidate that
+    // appeared beside a recovered orphan cannot be skipped.
+    state = { v: 1, after: state.after };
   }
 
   for (;;) {
@@ -490,10 +508,12 @@ export async function runEvidenceBootstrap(
       } };
       if (deadlineReached()) return stop(pending, batch.length);
       const incomplete = await wait(pending.pending!);
-      if (incomplete !== null) return stop(pending, incomplete);
-      if (deadlineReached()) return stop(pending);
-      if (await clearEvidenceBatch(db, runId!) !== batch.length)
-        refuse("pending_membership_invalid");
+      if (typeof incomplete === "number") return stop(pending, incomplete);
+      if (incomplete !== "already_cleared") {
+        if (deadlineReached()) return stop(pending);
+        if (await clearEvidenceBatch(db, runId!) !== batch.length)
+          refuse("pending_membership_invalid");
+      }
     }
     state = { v: 1, after: keyOf(batch.at(-1)!) };
     io.log?.({
@@ -526,6 +546,8 @@ export async function runEvidenceBootstrapMain(
   argv: readonly string[],
 ): Promise<BootstrapResult> {
   const options = evidenceBootstrapArgs(argv);
+  if (options.apply && !HOSTED_EVIDENCE_APPLY_QUALIFIED)
+    refuse("hosted_drain_unavailable");
   const pool = supabasePool(
     evidenceBootstrapDatabaseUrl(env),
     1,

@@ -18,7 +18,7 @@ if (url) {
 const root = join(import.meta.dir, "../../..");
 const DOWN = readFileSync(join(root, "supabase/rollbacks/20261208010000_work_group_hosted_evidence.down.sql"), "utf8");
 const STEP = "upstream:20261208010000_work_group_hosted_evidence.sql";
-const LATER = "upstream:20261207055500_concurrent_fixture.sql";
+const LATER = "upstream:20261208020000_concurrent_fixture.sql";
 const SHA = "39d1ee0e825482c6d06f557fb900205166286618da605d1142bee314f058ac64";
 const cleanup: Array<() => Promise<void>> = [];
 

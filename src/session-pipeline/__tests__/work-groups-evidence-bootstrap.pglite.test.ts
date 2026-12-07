@@ -11,6 +11,7 @@ import {
   evidenceBootstrapArgs,
   markEvidenceBatch,
   runEvidenceBootstrap,
+  runEvidenceBootstrapMain,
   WorkGroupsEvidenceBootstrapRefused,
 } from "../work-groups-evidence-bootstrap.ts";
 
@@ -56,7 +57,7 @@ async function seed(sessionId: string) {
 }
 
 describe("hosted work-groups evidence bootstrap", () => {
-  test("arguments and cursors fail closed", () => {
+  test("arguments, cursors and the unqualified mutating entry fail closed", async () => {
     expect(evidenceBootstrapArgs([])).toMatchObject({ apply: false, pageSize: 100 });
     expect(evidenceBootstrapArgs(["--apply", "--page", "2", "--max-pages", "1"]))
       .toMatchObject({ apply: true, pageSize: 2, maxPages: 1 });
@@ -67,6 +68,8 @@ describe("hosted work-groups evidence bootstrap", () => {
       after: null,
       pending: { through: ["org", "workspace", "codex", "session"] },
     })).toString("base64url"))).toThrow(WorkGroupsEvidenceBootstrapRefused);
+    await expect(runEvidenceBootstrapMain({}, ["--apply"]))
+      .rejects.toMatchObject({ code: "hosted_drain_unavailable" });
   });
 
   test("plan is read-only and a bounded apply resumes after the last completed page", async () => {
@@ -239,6 +242,95 @@ describe("hosted work-groups evidence bootstrap", () => {
     )).rows).toEqual([
       { session_id: "clear-a", event_id: "event-clear-a" },
       { session_id: "clear-b", event_id: "event-clear-b" },
+    ]);
+  });
+
+  test("a saved pending cursor replays after its membership clear committed", async () => {
+    await db.exec(
+      "TRUNCATE sessions.work_group_evidence_bootstrap_members, sessions.session_directory CASCADE",
+    );
+    await seed("saved-a");
+    await seed("saved-b");
+    let tick = 0;
+    const first = await runEvidenceBootstrap(db as never, {
+      apply: true, pageSize: 1, deadlineMs: 1, pollMs: 0,
+    }, { now: () => tick++ < 3 ? 0 : 2 });
+    const saved = decodeEvidenceCursor(first.next_after!);
+    expect(saved.pending?.through).toEqual(["org", "workspace", "codex", "saved-a"]);
+
+    await db.query(
+      `UPDATE sessions.session_directory SET event_projection_ready=true,
+         task_title_event=$1::jsonb WHERE session_id='saved-a'`,
+      [locator("saved-a")],
+    );
+    expect(await clearEvidenceBatch(db as never, saved.pending!.run)).toBe(1);
+
+    let repaired = false;
+    const replayed = await runEvidenceBootstrap(db as never, {
+      apply: true, pageSize: 1, deadlineMs: 1_000, pollMs: 0, after: saved,
+    }, { sleep: async () => {
+      if (repaired) return;
+      repaired = true;
+      await db.query(
+        `UPDATE sessions.session_directory SET event_projection_ready=true,
+           task_title_event=$1::jsonb WHERE session_id='saved-b'`,
+        [locator("saved-b")],
+      );
+    } });
+    expect(replayed).toMatchObject({ pages: 1, marked: 1, outstanding: 0, complete: true });
+  });
+
+  test("an orphan timeout resumes from its original source and does not strand an earlier candidate", async () => {
+    await db.exec(
+      "TRUNCATE sessions.work_group_evidence_bootstrap_members, sessions.session_directory CASCADE",
+    );
+    await seed("a-earlier");
+    await seed("z-orphan");
+    const run = crypto.randomUUID();
+    await db.query(
+      `UPDATE sessions.session_directory SET event_projection_ready=false,
+         event_projection_epoch=event_projection_epoch+1 WHERE session_id='z-orphan'`,
+    );
+    await db.query(
+      `INSERT INTO sessions.work_group_evidence_bootstrap_members
+         (run_id,org_id,workspace_id,harness,session_id)
+       VALUES($1::uuid,'org','workspace','codex','z-orphan')`,
+      [run],
+    );
+
+    let clock = 0;
+    const timedOut = await runEvidenceBootstrap(db as never, {
+      apply: true, pageSize: 1, deadlineMs: 100, pollMs: 0,
+    }, { now: () => clock, sleep: async () => { clock = 100; } });
+    const saved = decodeEvidenceCursor(timedOut.next_after!);
+    expect(saved).toMatchObject({
+      after: null,
+      pending: { run, through: ["org", "workspace", "codex", "z-orphan"], count: 1 },
+    });
+
+    await db.query(
+      `UPDATE sessions.session_directory SET event_projection_ready=true,
+         task_title_event=$1::jsonb WHERE session_id='z-orphan'`,
+      [locator("z-orphan")],
+    );
+    let repaired = false;
+    const resumed = await runEvidenceBootstrap(db as never, {
+      apply: true, pageSize: 1, deadlineMs: 1_000, pollMs: 0, after: saved,
+    }, { sleep: async () => {
+      if (repaired) return;
+      repaired = true;
+      await db.query(
+        `UPDATE sessions.session_directory SET event_projection_ready=true,
+           task_title_event=$1::jsonb WHERE session_id='a-earlier'`,
+        [locator("a-earlier")],
+      );
+    } });
+    expect(resumed).toMatchObject({ pages: 1, marked: 1, outstanding: 0, complete: true });
+    expect((await db.query(
+      "SELECT session_id,task_title_event->>'event_id' AS event_id FROM sessions.session_directory ORDER BY session_id",
+    )).rows).toEqual([
+      { session_id: "a-earlier", event_id: "event-a-earlier" },
+      { session_id: "z-orphan", event_id: "event-z-orphan" },
     ]);
   });
 
