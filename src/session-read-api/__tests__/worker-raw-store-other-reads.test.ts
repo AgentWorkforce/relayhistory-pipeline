@@ -27,11 +27,11 @@ describe("rawStoreOtherReadsEnabled", () => {
 });
 
 describe("timingDeps / turnsDeps", () => {
-  test("unset or empty with the raw store: built as before; without the raw store: undefined", () => {
+  test("unset or empty with the raw store builds timing and turns with the census proof", () => {
     for (const value of [undefined, ""]) {
       const env = { ...rawStore, [SWITCH]: value } as Env;
       expect(Object.keys(timingDeps(env, noPointers, noFetch)!).sort()).toEqual(["assumeNoTurns", "source", "state"]);
-      expect(Object.keys(turnsDeps(env, noPointers, noFetch)!).sort()).toEqual(["harnesses", "source"]);
+      expect(Object.keys(turnsDeps(env, noPointers, noFetch)!).sort()).toEqual(["harnesses", "neonFree", "source"]);
       expect(timingDeps({ [SWITCH]: value } as Env, noPointers, noFetch)).toBeUndefined();
       expect(turnsDeps({ [SWITCH]: value } as Env, noPointers, noFetch)).toBeUndefined();
     }

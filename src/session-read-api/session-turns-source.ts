@@ -19,9 +19,10 @@
  * relayhistory orders them (turn_index, workspace, stored source, id).
  */
 import { comparePublicTurnRows } from "../shared/legacy-turn-source.ts";
-import type { CanonicalIdentity } from "./canonical.ts";
+import { NEON_FREE_FOR_READ_SQL } from "../shared/never-in-neon.ts";
+import { CANONICAL_SCOPE_POINTER_LIMIT, canonicalTurnsProofGeneration, type CanonicalIdentity, type CanonicalPointer } from "./canonical.ts";
 import type { TenantRunner } from "./liveness.ts";
-import type { CanonicalRows } from "./session-timing-source.ts";
+import { SESSION_POINTER_COLUMNS, sqlCanonicalPointer, type CanonicalRows } from "./session-timing-source.ts";
 
 export class TurnsInputError extends Error {
   constructor(readonly reason: string) {
@@ -55,6 +56,64 @@ export function sqlSessionHarnesses(run: TenantRunner) {
       q.query<HarnessState>(SESSION_HARNESSES_SQL, [scope.orgId, scope.workspaceId, scope.sessionId]),
     );
     return rows.map((r) => ({ harness: String(r.harness), pointers: Number(r.pointers), live: Number(r.live) }));
+  };
+}
+
+export interface TurnSnapshotProof {
+  source: string;
+  generation: string;
+}
+
+const TURN_PROOF_POINTER_LIMIT = MAX_TURN_HARNESSES * CANONICAL_SCOPE_POINTER_LIMIT + 1;
+/** Read the census result and the current pointers in one database statement snapshot. */
+export const TURNS_NEON_FREE_PROOF_SQL = `
+WITH pointers AS (
+  SELECT ${SESSION_POINTER_COLUMNS}, p.manifest_etag
+  FROM sessions.session_index AS p
+  WHERE p.org_id = $3 AND p.workspace_id = $1
+    AND (coalesce(p.canonical_session_id, p.session_id) = $2 OR p.session_id = $2)
+    AND p.deleted_at IS NULL AND ($4::text IS NULL OR p.harness = $4)
+  LIMIT ${TURN_PROOF_POINTER_LIMIT}
+)
+SELECT proof.free, (SELECT coalesce(jsonb_agg(to_jsonb(p)), '[]'::jsonb) FROM pointers AS p) AS pointers
+FROM (${NEON_FREE_FOR_READ_SQL}) AS proof`;
+
+export function sqlTurnsNeonFree(run: TenantRunner) {
+  return async (
+    scope: Omit<CanonicalIdentity, "source">,
+    source: string | undefined,
+    observed: readonly TurnSnapshotProof[],
+    signal: AbortSignal,
+  ): Promise<boolean> => {
+    signal.throwIfAborted();
+    let proof;
+    try {
+      const { rows } = await run(scope.orgId, scope.workspaceId, (q) => {
+        signal.throwIfAborted();
+        return q.query<{ free: boolean; pointers: Record<string, unknown>[] }>(
+          TURNS_NEON_FREE_PROOF_SQL, [scope.workspaceId, scope.sessionId, scope.orgId, source ?? null],
+        );
+      });
+      proof = rows[0];
+    } catch (error) {
+      // A Worker rollout or migration rollback may leave the proof RPC or
+      // its column grant unavailable. Legacy coverage is checked separately.
+      const code = (error as { code?: string } | null)?.code;
+      if (code === "42883" || code === "42501") return false;
+      throw error;
+    }
+    signal.throwIfAborted();
+    if (proof?.free !== true || !Array.isArray(proof.pointers) || proof.pointers.length >= TURN_PROOF_POINTER_LIMIT) return false;
+    const bySource = new Map<string, CanonicalPointer[]>();
+    for (const row of proof.pointers) {
+      const pointer = sqlCanonicalPointer(row);
+      const group = bySource.get(pointer.harness) ?? [];
+      group.push(pointer);
+      bySource.set(pointer.harness, group);
+    }
+    return bySource.size === observed.length && observed.every(({ source: harness, generation }) =>
+      canonicalTurnsProofGeneration(bySource.get(harness) ?? [], { ...scope, source: harness }) === generation,
+    );
   };
 }
 

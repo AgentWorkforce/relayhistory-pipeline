@@ -102,7 +102,7 @@ import { timingFromCanonical, type CanonicalRows } from "./session-timing-source
 import { TimingInputError } from "./timing.ts";
 import { EvidenceRequestError, readBabysitterEvidence, type EvidenceDeps } from "./babysitter-evidence.ts";
 import { SESSION_SOURCES_MAX, type SessionSources } from "./session-sources.ts";
-import { MAX_TURN_HARNESSES, TurnsInputError, mergeTurnRows, metadataResponse, turnRows, turnsResponse, type HarnessState } from "./session-turns-source.ts";
+import { MAX_TURN_HARNESSES, TurnsInputError, mergeTurnRows, metadataResponse, turnRows, turnsResponse, type HarnessState, type TurnSnapshotProof } from "./session-turns-source.ts";
 import { clickhouseOutputBackend, type OutputBackend } from "./output-backend.ts";
 import { clickhouseDigestBackend, type DigestBackend } from "./digest-backend.ts";
 import { COORDINATION_EVIDENCE_LOOKBACK_MS, clickhouseCoordinationBackend, type CoordinationBackend } from "./coordination-backend.ts";
@@ -448,6 +448,13 @@ export interface TurnsDeps {
   deadlineMs?: number;
   /** READ_API_TURNS_ASSUME_NO_LEGACY: this deployment has no Neon source, so no legacy coverage marker is required. */
   assumeNoLegacy?: boolean;
+  /** Tenant-bound census proof for the observed live pointer set. */
+  neonFree?(
+    scope: Omit<CanonicalIdentity, "source">,
+    source: string | undefined,
+    observed: readonly TurnSnapshotProof[],
+    signal: AbortSignal,
+  ): Promise<boolean>;
 }
 
 export interface TimingDeps {
@@ -2106,8 +2113,25 @@ export function createReadApi(deps: ReadApiDeps) {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const snapshots = await Promise.race([
-        Promise.all(live.map(async (h) => ({ harness: h.harness, snapshot: await turns.source({ ...scope, source: h.harness }, controller.signal) }))),
+      const rowsFromCanonical = async () => {
+        const snapshots = await Promise.all(live.map(async (h) => ({
+          harness: h.harness,
+          snapshot: await turns.source({ ...scope, source: h.harness }, controller.signal),
+        })));
+        let assumeNoLegacy = turns.assumeNoLegacy === true;
+        if (!assumeNoLegacy && turns.neonFree && snapshots.some(({ snapshot }) => !snapshot.legacyCoverage)) {
+          const observed: TurnSnapshotProof[] = [];
+          for (const { harness, snapshot } of snapshots) {
+            if (snapshot.neonDerived !== false || !snapshot.turnsProofGeneration) break;
+            observed.push({ source: harness, generation: snapshot.turnsProofGeneration });
+          }
+          if (observed.length === snapshots.length)
+            assumeNoLegacy = await turns.neonFree(scope, source, observed, controller.signal);
+        }
+        return turnRows(scope, snapshots, source, { assumeNoLegacy });
+      };
+      let rows = await Promise.race([
+        rowsFromCanonical(),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
             reject(new CanonicalReadError("deadline"));
@@ -2115,7 +2139,6 @@ export function createReadApi(deps: ReadApiDeps) {
           }, turns.deadlineMs ?? 3000);
         }),
       ]);
-      let rows = turnRows(scope, snapshots, source, { assumeNoLegacy: turns.assumeNoLegacy === true });
       let buffered = false;
       if (ob) {
         for (const bufferedSource of bufferedSources) {
