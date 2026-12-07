@@ -105,7 +105,7 @@ export function privateIngestReleaseInputs(env: Record<string, string | undefine
 const COMMON_PROFILE = {
   acceptanceMode: "buffered",
   accountId: PRIVATE_INGEST_RELEASE.accountId,
-  expectedGeneration: "756520cd96fc321d91ac322d8ea5ba02602f7f25b87e0a5eb8ec6fe000a5ee6a",
+  expectedGeneration: "7d7a395fc9c18f0b2b98958062981c3f2286acf047a62f013af65bcdb41ce88b",
   hyperdriveId: "0fcc0265e96f43a39976b5aa4263f4a6",
   secretsStoreId: "59e0dcc52f0a4bd7863730548299fb2f",
   maxPerUser: 4,
@@ -195,6 +195,13 @@ const COMMON_PROFILE = {
  * December 7 schema window, step (1): keep the live baseline phase at G and add H to the tracked
  * accept set before opening the overlap window. H covers transcript-search relevance, buffered GC
  * native-key lookup, and the five Azure publication migrations on the full main tree.
+ * Done: the G+H deploy at 0b5f897f (baseline-drain-overlap), the guarded apply and the rebind made H =
+ * 7d7a395f... live on 2026-12-07 at 09:35Z: the marker is PASS at H, the lazy policy is at H, every
+ * admission row is rebound to H and the window is closed. This is lifecycle step (2) (step 6 of the
+ * required order): deploy H-only at the same baseline phase while retaining the pair solely to
+ * authorize the G+H -> H transition. The pair cannot be null yet: a dormant contract refuses the live
+ * {G, H} accept set as private_ingest_live_undeclared_overlap. The next reviewed source change replaces
+ * it only after the live Worker reads back exactly H.
  */
 export const PRIVATE_INGEST_OVERLAP: PrivateIngestOverlap | null = {
   from: "756520cd96fc321d91ac322d8ea5ba02602f7f25b87e0a5eb8ec6fe000a5ee6a",
