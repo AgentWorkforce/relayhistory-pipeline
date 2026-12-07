@@ -1,7 +1,14 @@
 # Ingest bookkeeping cleanup (design, DRAFT)
 
-Status: design plus default-off scaffolding. **Nothing here is applied, scheduled or enabled.**
-No migration slot is taken. The draft SQL is at
+This document records the original draft. Phase A landed in 20261105043880.
+Migration 20261206200000 extends it with whole-claim retirement and Phase B.
+The cleanup runner defaults off. The current implementation preserves one
+custody witness per org, workspace and user for the later user-erase `RH040`
+probe. Use the [index packet](../packets/ingest-bookkeeping-cleanup-indexes.md)
+and [space-reclaim packet](../packets/ingest-bookkeeping-cleanup-reclaim.md)
+for activation and operations.
+
+At the time of this draft, no migration slot was taken. The draft SQL is at
 `docs/proposals/ingest-bookkeeping-cleanup.draft.sql`, and the supporting-index operator file is at
 `docs/proposals/ingest-bookkeeping-cleanup.indexes.draft.sql`. The registry (layered-sessions-pipeline)
 assigns a slot later. It must land after pipeline-lead's 043500 claim-lock fix.
