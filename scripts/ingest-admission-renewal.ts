@@ -25,6 +25,47 @@ const write = (path: string, value: unknown) => {
 };
 const stamp = () => ({ at: new Date().toISOString(), sourceCommit: process.env.GITHUB_SHA ?? null, credentialsPersisted: false });
 
+/**
+ * What is known about the owner transaction when reporting fails. "committed" is set only from the operator's own
+ * result (its receipt says committed: true after COMMIT returned). A failure after that point must never be reported
+ * as committed: false.
+ */
+export interface RenewalOutcome { committed: boolean }
+
+/** Persist the plan artifact and receipt; a write failure after a known COMMIT keeps that commit state. */
+export function reportRenewalResult(
+  result: { plan: unknown; receipt: Record<string, unknown> },
+  outcome: RenewalOutcome,
+  sink: { write: (path: string, value: unknown) => void; log: (line: string) => void } = { write, log: (l) => console.log(l) },
+  paths: { plan: string; receipt: string } = { plan: PLAN, receipt: RECEIPT },
+  now: () => Record<string, unknown> = stamp,
+): void {
+  outcome.committed = result.receipt.committed === true;
+  try {
+    if (result.plan) sink.write(paths.plan, result.plan);
+    const receipt = { ...result.receipt, ...now() };
+    sink.write(paths.receipt, receipt);
+    sink.log(JSON.stringify(receipt));
+  } catch {
+    throw Object.assign(new Error("admission_renewal_report_failed"), { code: "admission_renewal_report_failed" });
+  }
+}
+
+/**
+ * The fallback receipt for any thrown error. A known COMMIT is reported as committed: true with its own status, an
+ * unknown COMMIT (the operator's admission_renewal_commit_unknown) as committed: null, everything else false.
+ */
+export function failureReceipt(code: string, mode: string | undefined, outcome: RenewalOutcome, now: () => Record<string, unknown> = stamp) {
+  const committed = outcome.committed ? true : code === "admission_renewal_commit_unknown" ? null : false;
+  return {
+    status: committed === true ? "ADMISSION_RENEWAL_COMMITTED_REPORT_FAILED" : "ADMISSION_RENEWAL_REFUSED",
+    mode: mode === "plan" || mode === "renew" || mode === "readback" ? mode : null,
+    code, committed, ...now(),
+  };
+}
+
+const outcome: RenewalOutcome = { committed: false };
+
 async function main() {
   const dispatch = admissionRenewalDispatch(process.env);
   let plan: unknown;
@@ -41,10 +82,7 @@ async function main() {
   try {
     await requireReleaseOwner(client);
     const result = await runAdmissionRenewal(client, input);
-    if (result.plan) write(PLAN, result.plan);
-    const receipt = { ...result.receipt, ...stamp() };
-    write(RECEIPT, receipt);
-    console.log(JSON.stringify(receipt));
+    reportRenewalResult(result as unknown as { plan: unknown; receipt: Record<string, unknown> }, outcome);
   } finally {
     await client.end().catch(() => {});
   }
@@ -53,11 +91,13 @@ async function main() {
 if (import.meta.main)
   main().catch((error) => {
     const code = releaseErrorCode(error);
-    write(RECEIPT, {
-      status: "ADMISSION_RENEWAL_REFUSED", mode: process.env.RENEWAL_MODE === "plan" || process.env.RENEWAL_MODE === "renew" ||
-        process.env.RENEWAL_MODE === "readback" ? process.env.RENEWAL_MODE : null,
-      code, committed: code === "admission_renewal_commit_unknown" ? null : false, ...stamp(),
-    });
-    console.error("ingest_admission_renewal_refused " + code);
+    const receipt = failureReceipt(code, process.env.RENEWAL_MODE, outcome);
+    try {
+      write(RECEIPT, receipt);
+    } catch {
+      // The receipt file could not be written either: the stderr line below still carries the commit state.
+    }
+    console.error((receipt.committed === true ? "ingest_admission_renewal_committed_report_failed " : "ingest_admission_renewal_refused ") +
+      code + " committed=" + String(receipt.committed));
     process.exitCode = 1;
   });

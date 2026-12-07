@@ -347,6 +347,15 @@ synthetic PGlite proof.
   current source prefix; it is not the historical preimage of the marker generation.
 - **renew** needs a same-SHA plan run under 24 h old and this typed confirmation, byte for byte:
   `RENEW-ADMISSION <project> <sha> GENERATION <livePassGeneration> TAIL <ledgerTail> FROM <oldValidUntil> TO <renewTo> ROWS <admissionCount> ORGS <orgsSha256> DESCRIPTOR <descriptorSha256> PLAN <planRun>`.
+- **Expired recovery.** Renewal is meant to run before expiry, but production admission lapsed on
+  2026-12-05T05:49:28Z with renewal still dormant, which refused every buffered upload. A plan may therefore be
+  captured on an already-expired, uniform roster. Such a plan (`oldValidUntil <= capturedAt`) is a recovery
+  plan, and its renew needs the same phrase with the prefix `RECOVER-ADMISSION` instead of `RENEW-ADMISSION`.
+  Every other gate is unchanged: the pinned dispatcher, exact main, PASS marker, generation, ledger proof,
+  roster digest, descriptor, canonical uniform expiry, the 24 h plan age and the one owner transaction. A plan
+  captured before expiry stays a `RENEW-ADMISSION` plan, and its renew still refuses `admission_renewal_expired`
+  once the roster lapses, so a stale pre-expiry plan can never act on a lapsed roster. Readback keeps reporting
+  `admission_renewal_expired` while lapsed.
   In one owner transaction (`lock_timeout` 5 s) it takes `pg_advisory_xact_lock(961996, 1)`, re-proves the
   ledger (a different tail, count or digest refuses as `admission_renewal_ledger_drift`), then locks in the
   ingest admission path's order: the readiness marker `FOR SHARE`, the policy `FOR UPDATE`, then
