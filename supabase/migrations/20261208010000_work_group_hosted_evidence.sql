@@ -67,12 +67,26 @@ REVOKE ALL ON TABLE sessions.work_group_evidence_bootstrap_members
 -- Every readiness invalidation makes both evidence tiers unreadable. This
 -- covers pointer triggers, incomplete passes, repair tools and tombstones; the
 -- normal writer later restores the locator/version under its existing epoch
--- and complete-source fence.
+-- and complete-source fence. Tombstone and hard-delete paths also purge exact
+-- bootstrap membership so privacy erasure retains no session identifiers.
 CREATE FUNCTION sessions.session_directory_work_group_evidence_guard()
 RETURNS trigger
-LANGUAGE plpgsql
+LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, sessions, pg_temp AS $guard$
 BEGIN
+  IF TG_OP = 'DELETE' THEN
+    DELETE FROM sessions.work_group_evidence_bootstrap_members AS m
+     WHERE (m.org_id,m.workspace_id,m.harness,m.session_id)=
+           (OLD.org_id,OLD.workspace_id,OLD.harness,OLD.session_id);
+    RETURN OLD;
+  END IF;
+
+  IF NEW.deleted_at IS NOT NULL THEN
+    DELETE FROM sessions.work_group_evidence_bootstrap_members AS m
+     WHERE (m.org_id,m.workspace_id,m.harness,m.session_id)=
+           (NEW.org_id,NEW.workspace_id,NEW.harness,NEW.session_id);
+  END IF;
+
   IF NEW.deleted_at IS NOT NULL OR NOT NEW.event_projection_ready THEN
     NEW.task_title_event := NULL;
     NEW.work_group_spawn_evidence_version := 0;
@@ -91,7 +105,7 @@ END
 $guard$;
 
 CREATE TRIGGER session_directory_work_group_evidence_guard
-BEFORE INSERT OR UPDATE OF deleted_at,event_projection_ready,task_title,task_title_event
+BEFORE INSERT OR UPDATE OF deleted_at,event_projection_ready,task_title,task_title_event OR DELETE
 ON sessions.session_directory
 FOR EACH ROW EXECUTE FUNCTION sessions.session_directory_work_group_evidence_guard();
 

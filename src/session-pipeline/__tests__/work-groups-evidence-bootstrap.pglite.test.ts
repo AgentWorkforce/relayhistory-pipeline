@@ -334,6 +334,41 @@ describe("hosted work-groups evidence bootstrap", () => {
     ]);
   });
 
+  test("tombstone and hard-delete erasure purge durable membership identifiers", async () => {
+    await db.exec(
+      "TRUNCATE sessions.work_group_evidence_bootstrap_members, sessions.session_directory CASCADE",
+    );
+    await seed("erase-tombstone");
+    await seed("erase-delete");
+    await db.query(
+      `UPDATE sessions.session_directory SET task_title_event=$1::jsonb
+        WHERE session_id='erase-tombstone'`,
+      [locator("erase-tombstone")],
+    );
+    await db.query(
+      `INSERT INTO sessions.work_group_evidence_bootstrap_members
+         (run_id,org_id,workspace_id,harness,session_id)
+       VALUES($1::uuid,'org','workspace','codex','erase-tombstone'),
+             ($2::uuid,'org','workspace','codex','erase-delete')`,
+      [crypto.randomUUID(), crypto.randomUUID()],
+    );
+
+    await db.query(
+      "UPDATE sessions.session_directory SET deleted_at=now() WHERE session_id='erase-tombstone'",
+    );
+    await db.query(
+      "DELETE FROM sessions.session_directory WHERE session_id='erase-delete'",
+    );
+
+    expect((await db.query(
+      "SELECT count(*)::int AS count FROM sessions.work_group_evidence_bootstrap_members",
+    )).rows).toEqual([{ count: 0 }]);
+    expect((await db.query(
+      `SELECT task_title_event FROM sessions.session_directory
+        WHERE session_id='erase-tombstone'`,
+    )).rows).toEqual([{ task_title_event: null }]);
+  });
+
   test("an unrelated already-not-ready row cannot wedge the exact marked page", async () => {
     await db.exec(
       "TRUNCATE sessions.work_group_evidence_bootstrap_members, sessions.session_directory CASCADE",

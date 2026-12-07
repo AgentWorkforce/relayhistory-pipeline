@@ -399,6 +399,7 @@ DECLARE
     'sessions.session_directory_record_fences()',
     'sessions.session_directory_replay_pages(text,text,text)',
     'sessions.session_directory_users_for(text,timestamp with time zone,timestamp with time zone,integer)',
+    'sessions.session_directory_work_group_evidence_guard()',
     'sessions.session_history_capture(jsonb)',
     'sessions.session_history_large_job(jsonb)',
     'sessions.session_history_mask_page(jsonb)',

@@ -12,7 +12,7 @@ export const workGroupsHostedEvidence: LaneManifest = {
   // grant contract, so this lane does not claim a new grant.
   grantSources: [],
   functions: {
-    "sessions.session_directory_work_group_evidence_guard()": { secdef: false, grants: [] },
+    "sessions.session_directory_work_group_evidence_guard()": { secdef: true, grants: [] },
   },
   replaces: {
     "sessions.work_groups_task_rows_v1(text,text,integer)": {
