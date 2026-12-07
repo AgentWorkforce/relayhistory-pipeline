@@ -4,6 +4,9 @@ import {
   checkRenewalPlan,
   decideRenewal,
   READBACK_STALE_MS,
+  WATCHDOG_READBACK_MS,
+  WATCHDOG_TICK_MS,
+  watchdogVerdict,
   RECEIPT_ARTIFACT,
   type AutopilotDeps,
   type AutopilotState,
@@ -72,7 +75,8 @@ test("plan check: a recovery plan (captured at or after expiry) is never renewed
 });
 
 /** A scripted fake of GitHub + the database: readback/plan/renew behave like the workflow. */
-function fake(opts: { expiry: number; rows?: number; failMode?: string; planOver?: Partial<AdmissionRenewalPlan>; renewSkip?: boolean; state?: AutopilotState }) {
+function fake(opts: { expiry: number; rows?: number; failMode?: string; planOver?: Partial<AdmissionRenewalPlan>; renewSkip?: boolean;
+  state?: AutopilotState; readbackOver?: (n: number) => Partial<RenewalReceipt>; alertThrows?: boolean }) {
   let expiry = opts.expiry;
   let runSeq = 100;
   const runs = new Map<string, unknown>();
@@ -80,6 +84,7 @@ function fake(opts: { expiry: number; rows?: number; failMode?: string; planOver
   const alerts: string[] = [];
   let state: AutopilotState = opts.state ?? {};
   let lastPlan: AdmissionRenewalPlan | null = null;
+  let readbacks = 0;
   const d: AutopilotDeps = {
     now: () => NOW,
     mainHead: async () => SHA,
@@ -87,7 +92,10 @@ function fake(opts: { expiry: number; rows?: number; failMode?: string; planOver
       dispatched.push(inputs);
       const runId = String(++runSeq);
       if (inputs.mode === opts.failMode) return { runId, conclusion: "failure" };
-      if (inputs.mode === "readback") runs.set(runId, receipt(expiry, { admissionRows: opts.rows ?? 3 }));
+      if (inputs.mode === "readback") {
+        readbacks++;
+        runs.set(runId, receipt(expiry, { admissionRows: opts.rows ?? 3, ...(opts.readbackOver?.(readbacks) ?? {}) }));
+      }
       if (inputs.mode === "plan") {
         lastPlan = { ...planFor(receipt(expiry, { admissionRows: opts.rows ?? 3 }), runId), ...opts.planOver };
         runs.set(runId, lastPlan);
@@ -104,7 +112,7 @@ function fake(opts: { expiry: number; rows?: number; failMode?: string; planOver
       if ((artifact === ADMISSION_RENEWAL_PLAN_ARTIFACT) !== isPlan || (artifact === RECEIPT_ARTIFACT) === isPlan) throw new Error("wrong artifact");
       return v;
     },
-    alert: async (t) => { alerts.push(t); },
+    alert: async (t) => { alerts.push(t); if (opts.alertThrows) throw new Error("relay down"); },
     loadState: () => state,
     saveState: (s) => { state = s; },
     log: () => {},
@@ -178,4 +186,67 @@ test("tick: a failed read-back alerts only once the last good read-back is stale
   expect(await autopilotTick(never.d, "proj")).toBe("readback_failed");
   expect(never.alerts).toHaveLength(1);
   expect(never.state().lastReadbackAt).toBeUndefined();
+});
+
+test("binding: a read-back receipt from another SHA or mode is never used", async () => {
+  const f = fake({ expiry: NOW + 20 * DAY, readbackOver: () => ({ sha: "b".repeat(40) }) });
+  expect(await autopilotTick(f.d, "proj")).toBe("readback_failed");
+  const g = fake({ expiry: NOW + 20 * DAY, readbackOver: () => ({ status: "ADMISSION_RENEWAL_PLANNED", mode: "plan" }) });
+  expect(await autopilotTick(g.d, "proj")).toBe("readback_failed");
+});
+
+test("binding: a same-count replacement roster after renew is a verify failure, not a renewal", async () => {
+  const f = fake({ expiry: NOW + 10 * DAY, readbackOver: (n) => (n === 2 ? { orgsSha256: "9".repeat(64) } : {}) });
+  expect(await autopilotTick(f.d, "proj")).toBe("verify_failed");
+  expect(f.state().lastRenewedAt).toBeUndefined();
+});
+
+test("alerts: a failing alert channel never blocks renewal or aborts the tick", async () => {
+  const f = fake({ expiry: NOW + 3 * DAY, alertThrows: true });
+  expect(await autopilotTick(f.d, "proj")).toBe("renewed");
+  expect(f.dispatched.map((x) => x.mode)).toEqual(["readback", "plan", "renew", "readback"]);
+  const g = fake({ expiry: NOW - DAY, alertThrows: true });
+  expect(await autopilotTick(g.d, "proj")).toBe("alerted");
+});
+
+test("tick: a run parked for approval or past its deadline is reported and never bypassed", async () => {
+  const f = fake({ expiry: NOW + 10 * DAY });
+  const inner = f.d.dispatch;
+  f.d.dispatch = async (i) => (i.mode === "renew" ? { runId: "999", conclusion: "waiting_for_approval" } : inner(i));
+  expect(await autopilotTick(f.d, "proj")).toBe("renew_failed");
+  expect(f.alerts.at(-1)).toContain("waiting_for_approval");
+  expect(f.dispatched.filter((x) => x.mode === "renew")).toHaveLength(0);
+});
+
+test("watchdog: healthy, stale tick, stale read-back and never-ran are distinguished", () => {
+  expect(watchdogVerdict({ lastTickAt: iso(NOW - 3600_000), lastReadbackAt: iso(NOW - DAY) }, NOW)).toBeNull();
+  expect(watchdogVerdict({}, NOW)).toContain("never completed");
+  expect(watchdogVerdict({ lastTickAt: iso(NOW - WATCHDOG_TICK_MS - 1), lastReadbackAt: iso(NOW - 3600_000) }, NOW)).toContain("no autopilot tick");
+  expect(watchdogVerdict({ lastTickAt: iso(NOW - 3600_000), lastReadbackAt: iso(NOW - WATCHDOG_READBACK_MS - 1) }, NOW)).toContain("no successful read-back");
+  expect(watchdogVerdict({ lastTickAt: iso(NOW - 3600_000) }, NOW)).toContain("no successful read-back");
+});
+
+import { offHostVerdict, validatedReadbackExpiry, type ObservedRun } from "../../../scripts/admission-renewal-offhost-watchdog.ts";
+
+test("off-host: only a validated successful read-back counts; plan and renew receipts never do", () => {
+  const ok = receipt(NOW + 20 * DAY);
+  expect(validatedReadbackExpiry(ok)).toBe(NOW + 20 * DAY);
+  expect(validatedReadbackExpiry({ ...ok, status: "ADMISSION_RENEWED", mode: "renew", committed: true })).toBeNull();
+  expect(validatedReadbackExpiry({ ...ok, status: "ADMISSION_RENEWAL_PLANNED", mode: "plan" })).toBeNull();
+  expect(validatedReadbackExpiry({ ...ok, drift: "admission_renewal_mixed_expiry" })).toBeNull();
+  expect(validatedReadbackExpiry({ ...ok, admissionMaxValidUntil: iso(NOW + 21 * DAY) })).toBeNull();
+  expect(validatedReadbackExpiry({ ...ok, admissionRows: 0 })).toBeNull();
+  expect(validatedReadbackExpiry({ ...ok, admissionMinValidUntil: "2027-01-01", admissionMaxValidUntil: "2027-01-01" })).toBeNull();
+  expect(validatedReadbackExpiry(null)).toBeNull();
+});
+
+test("off-host: fresh read-back with time left is healthy; stale, near-expiry or missing read-backs fail", () => {
+  const run = (hoursAgo: number, r: unknown, id = "1"): ObservedRun => ({ runId: id, createdAt: iso(NOW - hoursAgo * 3600_000), receipt: r });
+  expect(offHostVerdict([run(5, receipt(NOW + 20 * DAY))], NOW)).toBeNull();
+  // A newer renew receipt is skipped; the older read-back still decides.
+  expect(offHostVerdict([run(1, { ...receipt(NOW + 30 * DAY), status: "ADMISSION_RENEWED", mode: "renew" }, "2"), run(5, receipt(NOW + 20 * DAY))], NOW)).toBeNull();
+  expect(offHostVerdict([run(49, receipt(NOW + 20 * DAY))], NOW)).toContain("older than 48 hours");
+  expect(offHostVerdict([run(5, receipt(NOW + 6 * DAY))], NOW)).toContain("under 7 days");
+  expect(offHostVerdict([run(5, null), run(6, { status: "ADMISSION_RENEWAL_PLANNED" })], NOW)).toContain("no validated");
+  expect(offHostVerdict([], NOW)).toContain("no validated");
 });

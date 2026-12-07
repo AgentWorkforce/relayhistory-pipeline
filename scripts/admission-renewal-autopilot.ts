@@ -41,6 +41,9 @@ export const PLAN_FRESH_MS = 2 * 60 * 60 * 1000;
 /** No successful read-back for this long alerts (main CI red for days, gh login gone, workflow broken). */
 export const READBACK_STALE_MS = 2 * DAY;
 export const RECEIPT_ARTIFACT = "ingest-admission-renewal";
+/** Watchdog (a separate unit, outside the tick): no good read-back for this long, or no tick at all, alerts. */
+export const WATCHDOG_READBACK_MS = 2 * DAY;
+export const WATCHDOG_TICK_MS = 12 * 60 * 60 * 1000;
 
 /** The fields of the workflow's sanitized receipt the autopilot reads. */
 export interface RenewalReceipt {
@@ -125,7 +128,10 @@ export type TickOutcome =
 async function readback(d: AutopilotDeps, sha: string): Promise<{ runId: string; receipt: RenewalReceipt } | null> {
   const run = await d.dispatch({ mode: "readback", sha });
   if (run.conclusion !== "success") return null;
-  return { runId: run.runId, receipt: (await d.artifactJson(run.runId, RECEIPT_ARTIFACT)) as RenewalReceipt };
+  const receipt = (await d.artifactJson(run.runId, RECEIPT_ARTIFACT)) as RenewalReceipt;
+  // The receipt must be this dispatch's own read-back at this SHA, never another run's.
+  if (receipt?.status !== "ADMISSION_RENEWAL_READBACK" || receipt.mode !== "readback" || receipt.sha !== sha) return null;
+  return { runId: run.runId, receipt };
 }
 
 /** One tick. Never throws for an expected refusal; returns what happened and records it in the state. */
@@ -137,12 +143,16 @@ export async function autopilotTick(d: AutopilotDeps, project: string = S.projec
     d.log(`admission_renewal_autopilot ${outcome}`);
     return outcome;
   };
+  // Alert delivery is best effort and independent of the guarded renewal: a failed send is logged, never fatal.
+  const say = async (text: string) => {
+    try { await d.alert(text); } catch (error) { d.log(`admission_renewal_autopilot alert_failed ${error instanceof Error ? error.message : String(error)}`); }
+  };
   const sha = await d.mainHead();
   const before = await readback(d, sha);
   if (before === null) {
     const last = ms(state.lastReadbackAt);
     if (!Number.isFinite(last) || d.now() - last > READBACK_STALE_MS)
-      await d.alert(`Admission renewal autopilot: no successful read-back since ${state.lastReadbackAt ?? "never"} ` +
+      await say(`Admission renewal autopilot: no successful read-back since ${state.lastReadbackAt ?? "never"} ` +
         `(main ${sha.slice(0, 12)}). Check main CI, the gh login and the renewal workflow.`);
     return finish("readback_failed");
   }
@@ -150,41 +160,52 @@ export async function autopilotTick(d: AutopilotDeps, project: string = S.projec
   const seen = { lastReadbackAt: at(), lastExpiry: before.receipt.admissionMinValidUntil ?? undefined };
   if (decision.action === "noop") return finish("noop", seen);
   if (decision.action === "alert") {
-    await d.alert(`Admission renewal autopilot STOPPED: ${decision.reason} (read-back run ${before.runId}). ` +
+    await say(`Admission renewal autopilot STOPPED: ${decision.reason} (read-back run ${before.runId}). ` +
       `No renewal attempted; an expired or drifted roster needs the reviewed path.`);
     return finish("alerted", seen);
   }
   if (decision.urgent)
-    await d.alert(`Admission renewal autopilot: admission expires ${decision.expiresAt} (under 7 days); renewing now.`);
+    await say(`Admission renewal autopilot: admission expires ${decision.expiresAt} (under 7 days); renewing now.`);
   const plan = await d.dispatch({ mode: "plan", sha });
   if (plan.conclusion !== "success") {
-    await d.alert(`Admission renewal autopilot: plan run ${plan.runId} concluded ${plan.conclusion}; not renewing. Expires ${decision.expiresAt}.`);
+    await say(`Admission renewal autopilot: plan run ${plan.runId} concluded ${plan.conclusion}; not renewing. Expires ${decision.expiresAt}.`);
     return finish("plan_failed", seen);
   }
   const p = (await d.artifactJson(plan.runId, ADMISSION_RENEWAL_PLAN_ARTIFACT)) as AdmissionRenewalPlan;
   const bad = checkRenewalPlan(p, before.receipt, sha, plan.runId, d.now());
   if (bad.length) {
-    await d.alert(`Admission renewal autopilot: plan run ${plan.runId} rejected (${bad.join(", ")}); not renewing. Expires ${decision.expiresAt}.`);
+    await say(`Admission renewal autopilot: plan run ${plan.runId} rejected (${bad.join(", ")}); not renewing. Expires ${decision.expiresAt}.`);
     return finish("plan_rejected", seen);
   }
   const confirmation = admissionRenewalConfirmation("renew", project, p);
   const renew = await d.dispatch({ mode: "renew", sha, plan_run: plan.runId, confirmation });
   if (renew.conclusion !== "success") {
-    await d.alert(`Admission renewal autopilot: renew run ${renew.runId} concluded ${renew.conclusion} (plan ${plan.runId}). Expires ${decision.expiresAt}.`);
+    await say(`Admission renewal autopilot: renew run ${renew.runId} concluded ${renew.conclusion} (plan ${plan.runId}). Expires ${decision.expiresAt}.`);
     return finish("renew_failed", seen);
   }
-  // The gate reads back only at the live main head; main may have moved while plan and renew ran.
+  // The gate reads back only at the live main head; main may have moved while plan and renew ran. readback() binds
+  // the receipt to that head and to its own run; here it must also show the planned roster (digest and rows) renewed.
   const after = await readback(d, await d.mainHead());
   const r = after?.receipt;
-  if (!r || r.drift !== null || r.admissionMinValidUntil !== p.renewTo || r.admissionMaxValidUntil !== p.renewTo ||
-      (r.policyValidUntilBefore ?? r.policyValidUntilAfter) !== p.renewTo || r.admissionRows !== p.admissionCount) {
-    await d.alert(`Admission renewal autopilot: renew run ${renew.runId} succeeded but the read-back ${after?.runId ?? "failed"} ` +
+  if (!r || r.drift !== null || r.orgsSha256 !== p.orgsSha256 || r.admissionRows !== p.admissionCount ||
+      r.admissionMinValidUntil !== p.renewTo || r.admissionMaxValidUntil !== p.renewTo ||
+      (r.policyValidUntilAfter ?? r.policyValidUntilBefore) !== p.renewTo) {
+    await say(`Admission renewal autopilot: renew run ${renew.runId} succeeded but the read-back ${after?.runId ?? "failed"} ` +
       `does not show ${p.admissionCount} rows at ${p.renewTo}. Investigate.`);
     return finish("verify_failed", seen);
   }
-  await d.alert(`Admission renewal autopilot: renewed ${p.admissionCount} admissions from ${p.oldValidUntil} to ${p.renewTo} ` +
+  await say(`Admission renewal autopilot: renewed ${p.admissionCount} admissions from ${p.oldValidUntil} to ${p.renewTo} ` +
     `(plan ${plan.runId}, renew ${renew.runId}, read-back ${after!.runId}).`);
   return finish("renewed", { lastReadbackAt: at(), lastExpiry: p.renewTo, lastRenewedAt: at() });
+}
+
+/** Pure: the watchdog's verdict on the tick's heartbeat (null = healthy). Runs outside the tick. */
+export function watchdogVerdict(s: AutopilotState, now: number): string | null {
+  const tick = ms(s.lastTickAt), good = ms(s.lastReadbackAt);
+  if (!Number.isFinite(tick)) return "autopilot has never completed a tick";
+  if (now - tick > WATCHDOG_TICK_MS) return `no autopilot tick since ${s.lastTickAt}`;
+  if (!Number.isFinite(good) || now - good > WATCHDOG_READBACK_MS) return `no successful read-back since ${s.lastReadbackAt ?? "never"}`;
+  return null;
 }
 
 // ---- Real dependencies: gh CLI, agent-relay-probe, a state file. ----
@@ -194,6 +215,8 @@ function run(argv: string[], input?: string): string {
   if (p.exitCode !== 0) throw new Error(`${argv[0]} ${argv[1] ?? ""} exited ${p.exitCode}: ${p.stderr.toString().slice(0, 400)}`);
   return p.stdout.toString();
 }
+/** One dispatched run may take at most this long (the workflow's jobs time out well before). */
+const RUN_DEADLINE_MS = 60 * 60 * 1000;
 const sleep = (n: number) => new Promise((r) => setTimeout(r, n));
 const WORKFLOW_FILE = ADMISSION_RENEWAL_WORKFLOW.split("/").pop()!;
 
@@ -204,26 +227,24 @@ export function realDeps(env: Record<string, string | undefined> = process.env):
   const probe = env.AUTOPILOT_RELAY_PROBE ?? "agent-relay-probe";
   const socket = env.AUTOPILOT_RELAY_SOCKET;
   const to = (env.AUTOPILOT_ALERT_TO ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  if (!to.length || to.some((n) => !/^[A-Za-z0-9][A-Za-z0-9._@-]{0,255}$/u.test(n)))
+    throw new Error("AUTOPILOT_ALERT_TO must list at least one valid relay name");
   return {
     now: () => Date.now(),
     mainHead: async () => JSON.parse(run(["gh", "api", `repos/${repo}/git/ref/heads/main`])).object.sha,
     dispatch: async (inputs) => {
-      const since = Date.now() - 5000;
-      run(["gh", "workflow", "run", WORKFLOW_FILE, "-R", repo, "--ref", "main",
+      // Bind the run to this dispatch: gh prints the created run's URL; never search runs by SHA or time.
+      const out = run(["gh", "workflow", "run", WORKFLOW_FILE, "-R", repo, "--ref", "main",
         ...Object.entries(inputs).flatMap(([k, v]) => ["-f", `${k}=${v}`])]);
-      let runId = "";
-      for (let i = 0; i < 40 && !runId; i++) {
-        await sleep(6000);
-        const runs = JSON.parse(run(["gh", "api",
-          `repos/${repo}/actions/workflows/${WORKFLOW_FILE}/runs?event=workflow_dispatch&head_sha=${inputs.sha}&per_page=10`]));
-        const mine = (runs.workflow_runs ?? []).filter((r: any) => Date.parse(r.created_at) >= since)
-          .sort((a: any, b: any) => Date.parse(a.created_at) - Date.parse(b.created_at));
-        if (mine.length) runId = String(mine[0].id);
-      }
-      if (!runId) throw new Error("dispatched run not found");
+      const runId = out.match(new RegExp(`/${repo}/actions/runs/([0-9]+)`))?.[1];
+      if (!runId) throw new Error("dispatch did not report its run id");
+      const deadline = Date.now() + RUN_DEADLINE_MS;
       for (;;) {
         const r = JSON.parse(run(["gh", "api", `repos/${repo}/actions/runs/${runId}`]));
         if (r.status === "completed") return { runId, conclusion: String(r.conclusion) };
+        // A protected environment that gains required reviewers parks the run; report it, never bypass it.
+        if (r.status === "waiting") return { runId, conclusion: "waiting_for_approval" };
+        if (Date.now() > deadline) return { runId, conclusion: "deadline_exceeded" };
         await sleep(15000);
       }
     },
@@ -243,8 +264,13 @@ export function realDeps(env: Record<string, string | undefined> = process.env):
     },
     alert: async (text) => {
       console.log(`alert: ${text}`);
-      for (const name of to)
-        run([probe, "send", ...(socket ? ["--socket", socket] : []), "--to", name, "--body", text]);
+      // Each recipient independently; report every failure after trying all of them.
+      const failed: string[] = [];
+      for (const name of to) {
+        try { run([probe, "send", ...(socket ? ["--socket", socket] : []), "--to", name, "--body", text]); }
+        catch (error) { failed.push(`${name}: ${error instanceof Error ? error.message : String(error)}`); }
+      }
+      if (failed.length) throw new Error(`alert not delivered to ${failed.join("; ")}`);
     },
     loadState: () => { try { return JSON.parse(readFileSync(stateFile, "utf8")); } catch { return {}; } },
     saveState: (s) => {
@@ -258,10 +284,23 @@ export function realDeps(env: Record<string, string | undefined> = process.env):
 
 if (import.meta.main) {
   const d = realDeps();
-  autopilotTick(d).then((o) => { if (o !== "noop" && o !== "renewed") process.exitCode = 1; }).catch(async (error) => {
-    const msg = error instanceof Error ? error.message : String(error);
-    console.error(`admission_renewal_autopilot crashed: ${msg}`);
-    await d.alert(`Admission renewal autopilot crashed: ${msg.slice(0, 300)}`).catch(() => {});
-    process.exitCode = 1;
-  });
+  const mode = process.argv[2] ?? "tick";
+  if (mode === "--test-alert") {
+    // Install-time proof that the service identity can deliver to every recipient.
+    d.alert("Admission renewal autopilot: test alert from the installed service (no action needed).")
+      .then(() => console.log("test alert delivered to every recipient"))
+      .catch((e) => { console.error(String(e)); process.exitCode = 1; });
+  } else if (mode === "--watchdog") {
+    const verdict = watchdogVerdict(d.loadState(), d.now());
+    if (verdict === null) console.log("admission_renewal_autopilot watchdog ok");
+    else d.alert(`Admission renewal autopilot WATCHDOG: ${verdict}. The renewal timer may be dead; check the service on its host.`)
+      .catch((e) => console.error(String(e))).finally(() => { process.exitCode = 1; });
+  } else {
+    autopilotTick(d).then((o) => { if (o !== "noop" && o !== "renewed") process.exitCode = 1; }).catch(async (error) => {
+      const msg = error instanceof Error ? error.message : String(error);
+      console.error(`admission_renewal_autopilot crashed: ${msg}`);
+      await d.alert(`Admission renewal autopilot crashed: ${msg.slice(0, 300)}`).catch(() => {});
+      process.exitCode = 1;
+    });
+  }
 }

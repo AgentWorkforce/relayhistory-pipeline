@@ -1,0 +1,30 @@
+# Off-host dead-man for the admission renewal autopilot (scripts/admission-renewal-offhost-watchdog.ts).
+# Read-only by construction: GITHUB_TOKEN with actions:read + contents:read only, no secret, no environment, never
+# dispatches or writes. It fails when the newest validated successful read-back receipt of ingest-admission-renewal.yml
+# is over 48 hours old or shows under 7 days to expiry. GitHub mails scheduled-run failures to the account that last
+# edited the cron line below; record who that is in the landing commit.
+name: admission renewal watchdog
+on:
+  schedule:
+    - cron: "40 */6 * * *"
+permissions:
+  actions: read
+  contents: read
+jobs:
+  watchdog:
+    if: github.repository_id == '1437714333'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/admission-renewal-offhost-watchdog.ts
+          sparse-checkout-cone-mode: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - name: Check the newest validated read-back receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bun scripts/admission-renewal-offhost-watchdog.ts

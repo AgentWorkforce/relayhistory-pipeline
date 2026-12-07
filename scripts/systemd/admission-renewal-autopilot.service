@@ -2,7 +2,8 @@
 # Install: clone the repository to %h/.local/share/admission-renewal-autopilot/repo (a dedicated clone the
 # unit resets to origin/main each tick; never point it at a working checkout), copy both units to ~/.config/systemd/user/, set the Environment lines in a drop-in
 # (systemctl --user edit admission-renewal-autopilot.service), then
-#   systemctl --user enable --now admission-renewal-autopilot.timer
+#   bun scripts/admission-renewal-autopilot.ts --test-alert   (proves delivery from this identity; must pass)
+#   systemctl --user enable --now admission-renewal-autopilot.timer admission-renewal-watchdog.timer
 # Needs a gh login of a pinned dispatcher of ingest-admission-renewal.yml and agent-relay-probe for alerts.
 # No database credential is used on the host: every read and write goes through the gated workflow.
 [Unit]
