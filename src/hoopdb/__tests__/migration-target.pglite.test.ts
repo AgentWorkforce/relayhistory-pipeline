@@ -766,11 +766,25 @@ test("real tree: the prefix-scoped ACL check excuses only absent functions a hel
   ];
   const isMissingCleanup = (diagnostic: string) =>
     heldCleanupFunctions.some((fn) => diagnostic.startsWith(`${fn}: missing (expected `));
-  expect(unscoped.every((d) => /^sessions\.(buffered_session_stages_for_target|ingest_operator_erase_|operator_user_erase_|ingest_operator_runtime_|ingest_erase_fence_|session_summary_activity_for|session_directory_users_for|upload_consent_|coordination_advisories_|coordination_advisor_|ingest_origin_|ingest_turn_|ingest_set_session_uploads_internal|buffered_turn_sources_for|aa_session_directory_hide_turn_only|ingest_legacy_export_scope_authority_register|legacy_export_privacy_|summary_regeneration_audit_|read_api_token_issue_v2|relayfacts_|relayfacts_evidence_|search_reconcile_|session_analysis_cutover_free|session_analysis_first_seen_v1|org_s3_cutover_|staged_facts_|session_intel_controls_v1|session_intel_workspace_|session_analysis_schedule_|session_analysis_admit_live_v1|session_analysis_admit_job_v1|list_session_directory_readiness_for|query_session_directory_readiness_for|lazy_ack_t2_|enqueue_managed_search_wake_v1|managed_search_wake_v1|guard_managed_search_|archive_search_stage_v1|search_stage_archive_seal_v1|claim_search_jobs_v1|settle_search_job_v1|search_job_claim_attempts_v1|search_letter_id_v1|resume_search_contention_v1|claim_search_probe_v1|search_job_lease_v1|ingest_org_admission_hold_|ingest_org_erasure_history_|work_groups_|ingest_publication_prepare_azure|ingest_publication_prepare_images|ingest_publication_namespace_move|session_index_namespace_changed|upsert_session_index_azure)\w*\(.*\): missing/.test(d) || isMissingPublicationOrigin(d) || isMissingCleanup(d))).toBe(true);
+  // 20261206210000-212000 (work groups, agent identity, task titles) create these exact signatures in held
+  // steps. Closed inventory, like the two above: a different name suffix or arity is not excused.
+  const heldWorkGroupsFunctions = [
+    "sessions.work_groups_erase_directory_v1()",
+    "sessions.work_groups_page_v1(text,text,text,text,text,integer)",
+    "sessions.work_groups_publish_v1(text,text,jsonb)",
+    "sessions.work_groups_spawn_rows_v1(text,text,integer)",
+    "sessions.work_groups_task_rows_v1(text,text,integer)",
+    "sessions.work_groups_workspaces_v1(text[],text,text,integer)",
+  ];
+  const isMissingWorkGroups = (diagnostic: string) =>
+    heldWorkGroupsFunctions.some((fn) => diagnostic.startsWith(`${fn}: missing (expected `));
+  expect(unscoped.every((d) => /^sessions\.(buffered_session_stages_for_target|ingest_operator_erase_|operator_user_erase_|ingest_operator_runtime_|ingest_erase_fence_|session_summary_activity_for|session_directory_users_for|upload_consent_|coordination_advisories_|coordination_advisor_|ingest_origin_|ingest_turn_|ingest_set_session_uploads_internal|buffered_turn_sources_for|aa_session_directory_hide_turn_only|ingest_legacy_export_scope_authority_register|legacy_export_privacy_|summary_regeneration_audit_|read_api_token_issue_v2|relayfacts_|relayfacts_evidence_|search_reconcile_|session_analysis_cutover_free|session_analysis_first_seen_v1|org_s3_cutover_|staged_facts_|session_intel_controls_v1|session_intel_workspace_|session_analysis_schedule_|session_analysis_admit_live_v1|session_analysis_admit_job_v1|list_session_directory_readiness_for|query_session_directory_readiness_for|lazy_ack_t2_|enqueue_managed_search_wake_v1|managed_search_wake_v1|guard_managed_search_|archive_search_stage_v1|search_stage_archive_seal_v1|claim_search_jobs_v1|settle_search_job_v1|search_job_claim_attempts_v1|search_letter_id_v1|resume_search_contention_v1|claim_search_probe_v1|search_job_lease_v1|ingest_org_admission_hold_|ingest_org_erasure_history_|ingest_publication_prepare_azure|ingest_publication_prepare_images|ingest_publication_namespace_move|session_index_namespace_changed|upsert_session_index_azure)\w*\(.*\): missing/.test(d) || isMissingPublicationOrigin(d) || isMissingCleanup(d) || isMissingWorkGroups(d))).toBe(true);
   expect(unscoped.filter(isMissingPublicationOrigin).map((d) => d.slice(0, d.indexOf(": missing"))).sort())
     .toEqual([...heldPublicationOriginFunctions].sort());
   expect(unscoped.filter(isMissingCleanup).map((d) => d.slice(0, d.indexOf(": missing"))).sort())
     .toEqual([...heldCleanupFunctions].sort());
+  expect(unscoped.filter(isMissingWorkGroups).map((d) => d.slice(0, d.indexOf(": missing"))).sort())
+    .toEqual([...heldWorkGroupsFunctions].sort());
   expect(unscoped.some((d) => d.startsWith("sessions.ingest_operator_runtime_upsert(jsonb,text,text): missing"))).toBe(true);
   expect(unscoped.some((d) => d.startsWith("sessions.buffered_session_stages_for_target("))).toBe(true);
   // A function a held step only replaces (it exists) is still compared exactly.
