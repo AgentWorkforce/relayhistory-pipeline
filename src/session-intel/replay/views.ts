@@ -86,6 +86,8 @@ export class ReplayView {
 }
 
 const refKey = (harness: string, sessionId: string) => `${harness}\u0000${sessionId}`;
+const replaySourceRevision = (harness: string, sessionId: string) =>
+  sha256Hex(`replay-source-revision-v1\u0000${harness}\u0000${sessionId}`);
 
 function directoryRow(v: AsOfSession): DirectoryListRow {
   const s = v.session;
@@ -226,7 +228,13 @@ export class ReplayAdvisorStore implements AdvisorStore {
         if (!(c.at < nowIso) || (c.supersededAt !== undefined && c.supersededAt < nowIso) || c.at < sinceIso) continue;
         const ids = c.evidenceIds.length ? c.evidenceIds : [""];
         const id = sha256Hex(c.recordId !== undefined ? `record\u0000${c.recordId}` : `${s.harness}\u0000${s.sessionId}\u0000${c.id}`).slice(0, 32);
-        const evidence = ids.map((e) => ({ id: e, source: s.harness, sessionId: s.sessionId, createdAt: c.at }));
+        // A validated replay snapshot is a frozen, complete source. Each visible claim therefore stands in for a
+        // successful claims publication over that source through the claim's event time. Later claims advance the
+        // root cursor exactly as later completed live analyses do; decision rows remain ineligible on the action side.
+        const evidence = ids.map((e) => ({
+          id: e, source: s.harness, sessionId: s.sessionId, createdAt: c.at, coveredThrough: c.at,
+          coverageSourceStamp: "replay-complete-prefix-v1", coverageSourceRevision: replaySourceRevision(s.harness, s.sessionId),
+        }));
         const have = byId.get(id);
         if (have) { have.evidence.push(...evidence); continue; }
         byId.set(id, {
@@ -237,6 +245,10 @@ export class ReplayAdvisorStore implements AdvisorStore {
     }
     const rows = [...byId.values()];
     return rows.sort((a, b) => textCompare(b.createdAt, a.createdAt) || textCompare(a.id, b.id)).slice(0, limit);
+  }
+
+  async analysisRevisions(_orgId: string, _workspaceId: string, refs: readonly SessionRef[]) {
+    return new Map(refs.map((r) => [refKey(r.harness, r.sessionId), replaySourceRevision(r.harness, r.sessionId)]));
   }
 
   async recent(orgId: string, workspaceId: string, pairSince: Date): Promise<RecentAdvisory[]> {

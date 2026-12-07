@@ -2743,18 +2743,23 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
       const open = src.indexOf(tag, start) + tag.length;
       return src.slice(open, src.indexOf(tag, open));
     };
-    // Task-title grouping is newest in the final stack. It comes off before agent identity,
-    // work groups, cleanup, and advisor, then the Azure chain below.
+    // Analysis coverage is newest in the final stack. It comes off before task-title grouping,
+    // agent identity, work groups, cleanup, and advisor, then the Azure chain below.
     expect((await failure(rollback("20261205174330_publication_azure_gc.down.sql")))?.code).toBe("55000");
     expect((await failure(rollback("20261206200000_ingest_bookkeeping_cleanup_pages.down.sql")))?.code).toBe("55000");
     const workGroups = "upstream:20261206210000_work_groups.sql";
     const workGroupIdentity = "upstream:20261206211000_work_group_agent_identity.sql";
     const workGroupTaskTitles = "upstream:20261206212000_work_group_task_titles.sql";
+    const analysisCoverage = "upstream:20261206213000_session_claim_analysis_coverage.sql";
+    expect(await names()).toContain(analysisCoverage);
     expect(await names()).toContain(workGroupTaskTitles);
     expect(await names()).toContain(workGroupIdentity);
     expect(await names()).toContain(workGroups);
     expect((await failure(rollback("20261206210000_work_groups.down.sql")))?.code).toBe("55000");
     expect((await failure(rollback("20261206211000_work_group_agent_identity.down.sql")))?.code).toBe("55000");
+    expect((await failure(rollback("20261206212000_work_group_task_titles.down.sql")))?.code).toBe("55000");
+    await rollback("20261206213000_session_claim_analysis_coverage.down.sql");
+    expect(await names()).not.toContain(analysisCoverage);
     await rollback("20261206212000_work_group_task_titles.down.sql");
     expect(await names()).not.toContain(workGroupTaskTitles);
     await rollback("20261206211000_work_group_agent_identity.down.sql");

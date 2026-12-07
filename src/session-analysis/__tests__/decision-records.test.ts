@@ -11,6 +11,7 @@ import {
   extractDecisionRecords,
   postgresDecisionRecordsSink,
   recordDecisions,
+  stampEvidenceCoverage,
   type DecisionRecordInput,
 } from "../decision-records.ts";
 
@@ -182,6 +183,31 @@ describe("extractDecisionRecords", () => {
     expect(r!.evidence.length).toBe(10);
     const many = extractDecisionRecords(snapshot(Array.from({ length: 130 }, (_, i) => claim(`Decision number ${i}.`, ["e0"]))));
     expect(many.length).toBe(100);
+  });
+});
+
+describe("analysis coverage on evidence", () => {
+  test("stamps only the analysed root session; missing or future cursors remain absent", () => {
+    const revision = "a".repeat(64);
+    const snap = snapshot([claim("Use keyset paging.", ["e0", "c0"])]);
+    snap.analyzedAt = "2026-12-06T12:00:00.000Z";
+    snap.evidence.capability = "full";
+    snap.evidence.discoveryState = "complete";
+    snap.evidence.sourceStamp = "complete-prefix-7";
+    snap.evidence.indexedThroughMs = Date.parse("2026-12-06T11:59:00.000Z");
+    const [record] = stampEvidenceCoverage(extractDecisionRecords(snap), snap, revision);
+    expect(record!.evidence.map((e) => [e.session_id, e.covered_through ?? null, e.coverage_source_stamp ?? null, e.coverage_source_revision ?? null])).toEqual([
+      ["sess-root", "2026-12-06T11:59:00.000Z", "complete-prefix-7", revision], ["sess-child", null, null, null],
+    ]);
+    snap.evidence.indexedThroughMs = Date.parse("2026-12-06T12:01:00.000Z");
+    expect(stampEvidenceCoverage(extractDecisionRecords(snap), snap, revision)[0]!.evidence.every((e) => e.covered_through === undefined)).toBe(true);
+    snap.evidence.indexedThroughMs = Date.parse("2026-12-06T11:59:00.000Z");
+    expect(stampEvidenceCoverage(extractDecisionRecords(snap), snap, "bad")[0]!.evidence.every((e) => e.covered_through === undefined)).toBe(true);
+    snap.evidence.sourceStamp = null;
+    expect(stampEvidenceCoverage(extractDecisionRecords(snap), snap, revision)[0]!.evidence.every((e) => e.covered_through === undefined)).toBe(true);
+    snap.evidence.sourceStamp = "complete-prefix-7";
+    snap.evidence.capability = "partial";
+    expect(stampEvidenceCoverage(extractDecisionRecords(snap), snap, revision)[0]!.evidence.every((e) => e.covered_through === undefined)).toBe(true);
   });
 });
 
