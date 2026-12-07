@@ -1025,6 +1025,9 @@ export function relayhistoryCatalogRows(
             child_model: catalogText(p.child_model),
             spawn_depth: catalogInteger(p.spawn_depth),
             evidence_kind: catalogText(p.evidence_kind),
+            // Ephemeral join key only: the directory catalog resolver matches it to one
+            // projected tool-call event and persists that event's id/time, never this ref.
+            evidence_ref: catalogText(p.evidence_ref),
             child_has_events:
               typeof p.child_has_events === "boolean"
                 ? p.child_has_events

@@ -32,6 +32,8 @@ export interface DirectoryEvents {
   kinds: string[];
   taskRefs: unknown[];
   taskTitle: string | null;
+  /** The exact canonical event whose non-null declaration currently wins taskTitle. */
+  taskTitleEvent: EventLocator | null;
   inputTokens: string;
   outputTokens: string;
   reasoningTokens: string;
@@ -236,7 +238,7 @@ export class DirectoryEventsBuilder {
     row: LocatorFields;
   } | null = null;
   #work: { at: Position; status: NonNullable<DirectoryEvents["workStatus"]> } | null = null;
-  #title: { at: Position; value: unknown } | null = null;
+  #title: { at: Position; value: unknown; row: LocatorFields } | null = null;
   /** Earliest row whose split check is false, and earliest whose check fails. */
   #splitFalse: Position | null = null;
   #splitThrows: Position | null = null;
@@ -386,7 +388,7 @@ export class DirectoryEventsBuilder {
       row.task_title != null &&
       (!this.#title || comparePosition(at, this.#title.at) > 0)
     )
-      this.#title = { at, value: row.task_title };
+      this.#title = { at, value: row.task_title, row: locatorFields(row, ts) };
   }
 
   finish(): DirectoryEvents {
@@ -447,6 +449,7 @@ export class DirectoryEventsBuilder {
       kinds: sorted(this.#kinds),
       taskRefs,
       taskTitle: taskTitle as string | null,
+      taskTitleEvent: this.#title ? locator(this.#title.row) : null,
       inputTokens: total("input_tokens"),
       outputTokens: total("output_tokens"),
       reasoningTokens: total("reasoning_tokens"),
@@ -473,6 +476,17 @@ export function directoryEventsFromProjection(
   for (const row of input) builder.add(row);
   return builder.finish();
 }
+
+/** Rollout compatibility: the event writer must keep working while the evidence
+ * migration is being applied ahead of the new image. */
+async function taskTitleEventColumn(db: SqlExecutor): Promise<boolean> {
+  const { rows } = await db.query<{ supported: boolean }>(
+    "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid=to_regclass('sessions.session_directory') AND attname='task_title_event' AND NOT attisdropped) AS supported",
+  );
+  if (typeof rows[0]?.supported !== "boolean")
+    throw new Error("directory_event_schema_unavailable");
+  return rows[0].supported;
+}
 /** Lock/fence against tombstones and compare the entire live source set. A
  * concurrent pointer change invalidates readiness in its own transaction. */
 export async function writeDirectoryEvents(
@@ -488,6 +502,7 @@ export async function writeDirectoryEvents(
     Object.keys(expected).length !== input.sources.length
   )
     invalid();
+  const hasTaskTitleEvent = await taskTitleEventColumn(db);
   const e = input.events;
   const { rows } = await db.query<{ written: boolean }>(
     `WITH captured AS MATERIALIZED (
@@ -513,7 +528,7 @@ export async function writeDirectoryEvents(
   ), updated AS (
     UPDATE sessions.session_directory d SET
       event_count=$7::bigint,event_first_ts=$8::timestamptz,event_last_ts=$9::timestamptz,
-      kinds=$10::text[],task_refs=$11::jsonb,task_title=$12,
+      kinds=$10::text[],task_refs=$11::jsonb,task_title=$12,${hasTaskTitleEvent ? "task_title_event=$33::jsonb," : ""}
       event_user_ids=$26::text[],event_machine_ids=$27::text[],event_models=$28::text[],event_project_id=$29,opening_event=$30::jsonb,event_project_event=$31::jsonb,project_requires_hydration=$32::boolean,
       input_tokens=$13::bigint,output_tokens=$14::bigint,reasoning_tokens=$15::bigint,
       cache_read_tokens=$16::bigint,cache_create_tokens=$17::bigint,cache_create_5m_tokens=$18::bigint,cache_create_1h_tokens=$19::bigint,cost_usd_micros=$20::bigint,
@@ -568,6 +583,7 @@ export async function writeDirectoryEvents(
       e.openingEvent ? JSON.stringify(e.openingEvent) : null,
       e.projectEvent ? JSON.stringify(e.projectEvent) : null,
       e.projectEvent !== null,
+      ...(hasTaskTitleEvent ? [e.taskTitleEvent ? JSON.stringify(e.taskTitleEvent) : null] : []),
     ],
   );
   return { written: rows[0]?.written === true };

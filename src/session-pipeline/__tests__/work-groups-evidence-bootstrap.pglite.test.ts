@@ -1,0 +1,161 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { PGlite } from "@electric-sql/pglite";
+import { btree_gin } from "@electric-sql/pglite/contrib/btree_gin";
+import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
+import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts";
+import {
+  decodeEvidenceCursor,
+  evidenceBootstrapArgs,
+  runEvidenceBootstrap,
+  WorkGroupsEvidenceBootstrapRefused,
+} from "../work-groups-evidence-bootstrap.ts";
+
+const root = join(import.meta.dir, "../../..");
+const read = (path: string) => readFileSync(join(root, path), "utf8");
+let db: PGlite;
+
+beforeAll(async () => {
+  db = new PGlite({ extensions: { btree_gin, pg_trgm } });
+  await db.exec(read("supabase/tests/supabase_shim.sql"));
+  for (const file of SESSION_BOOTSTRAP_FILES) await db.exec(read(file));
+  for (const file of readdirSync(join(root, "supabase/migrations")).sort())
+    await db.exec(read(`supabase/migrations/${file}`));
+}, 120_000);
+afterAll(async () => { await db?.close(); });
+
+const locator = (sessionId: string) => JSON.stringify({
+  session_id: sessionId,
+  event_id: `event-${sessionId}`,
+  machine_id: "machine",
+  kind: "trajectory",
+  source: "codex",
+  ts: "2026-12-07T00:00:00.000Z",
+  fingerprint: "s30123456789abcd",
+});
+
+async function seed(sessionId: string) {
+  await db.query(
+    `INSERT INTO sessions.session_index
+       (org_id,workspace_id,harness,session_id,machine_id,user_id,created_at,last_activity_at,
+        storage_provider,bucket,manifest_key,raw_format,trace_id,revision,event_count)
+     VALUES('org','workspace','codex',$1,'machine','user',now(),now(),
+            's3','bucket',$2,'ndjson','019a1f3c-8e2b-7c41-9d3a-5b6f0e2a7c18',1,1)`,
+    [sessionId, `manifest-${sessionId}`],
+  );
+  await db.query(
+    `INSERT INTO sessions.session_directory
+       (org_id,workspace_id,harness,session_id,created_at,last_activity_at,
+        task_title,event_projection_version,event_projection_ready,event_projected_at,event_projection_sources)
+     VALUES('org','workspace','codex',$1,now(),now(),'Hosted task',1,true,now(),'{"fixture":1}'::jsonb)`,
+    [sessionId],
+  );
+}
+
+describe("hosted work-groups evidence bootstrap", () => {
+  test("arguments and cursors fail closed", () => {
+    expect(evidenceBootstrapArgs([])).toMatchObject({ apply: false, pageSize: 100 });
+    expect(evidenceBootstrapArgs(["--apply", "--page", "2", "--max-pages", "1"]))
+      .toMatchObject({ apply: true, pageSize: 2, maxPages: 1 });
+    expect(() => evidenceBootstrapArgs(["--apply", "--plan"])).toThrow(WorkGroupsEvidenceBootstrapRefused);
+    expect(() => decodeEvidenceCursor("bad")).toThrow(WorkGroupsEvidenceBootstrapRefused);
+  });
+
+  test("plan is read-only and a bounded apply resumes after the last completed page", async () => {
+    await db.exec("TRUNCATE sessions.session_directory CASCADE");
+    await seed("a");
+    await seed("b");
+    const plan = await runEvidenceBootstrap(db as never, {
+      apply: false, pageSize: 1, deadlineMs: 1_000,
+    });
+    expect(plan).toMatchObject({ mode: "plan", pages: 2, candidates: 2, marked: 0, outstanding: 2, complete: true });
+    expect((await db.query("SELECT bool_and(event_projection_ready) AS ready FROM sessions.session_directory")).rows)
+      .toEqual([{ ready: true }]);
+
+    let repaired = false;
+    const first = await runEvidenceBootstrap(db as never, {
+      apply: true, pageSize: 1, maxPages: 1, deadlineMs: 1_000, pollMs: 0,
+    }, {
+      sleep: async () => {
+        if (repaired) return;
+        repaired = true;
+        await db.query(
+          `UPDATE sessions.session_directory SET event_projection_ready=true,
+             task_title_event=$1::jsonb WHERE session_id='a'`,
+          [locator("a")],
+        );
+      },
+    });
+    expect(first).toMatchObject({ pages: 1, candidates: 1, marked: 1, outstanding: 1, complete: false });
+    expect(first.next_after).toBeString();
+    const resumed = decodeEvidenceCursor(first.next_after!);
+    expect(resumed.after).toEqual(["org", "workspace", "codex", "a"]);
+
+    let repairedSecond = false;
+    const second = await runEvidenceBootstrap(db as never, {
+      apply: true, pageSize: 1, deadlineMs: 1_000, pollMs: 0, after: resumed,
+    }, {
+      sleep: async () => {
+        if (repairedSecond) return;
+        repairedSecond = true;
+        await db.query(
+          `UPDATE sessions.session_directory SET event_projection_ready=true,
+             task_title_event=$1::jsonb WHERE session_id='b'`,
+          [locator("b")],
+        );
+      },
+    });
+    expect(second).toMatchObject({ pages: 1, candidates: 1, marked: 1, outstanding: 0, complete: true });
+    expect((await db.query(
+      "SELECT session_id,event_projection_epoch::int AS epoch,task_title_event->>'event_id' AS event_id FROM sessions.session_directory ORDER BY session_id",
+    )).rows).toEqual([
+      { session_id: "a", epoch: 1, event_id: "event-a" },
+      { session_id: "b", epoch: 1, event_id: "event-b" },
+    ]);
+  });
+
+  test("a timed-out page resumes from a bounded key range, not an embedded row list", async () => {
+    await db.exec("TRUNCATE sessions.session_directory CASCADE");
+    await seed("pending");
+    let tick = 0;
+    const first = await runEvidenceBootstrap(db as never, {
+      apply: true, pageSize: 500, deadlineMs: 1, pollMs: 0,
+    }, { now: () => tick++ === 0 ? 0 : 2 });
+    expect(first).toMatchObject({ marked: 1, complete: false });
+    expect(first.next_after!.length).toBeLessThan(8_192);
+    const cursor = decodeEvidenceCursor(first.next_after!);
+    expect(cursor).toEqual({
+      v: 1, after: null, pending: { through: ["org", "workspace", "codex", "pending"] },
+    });
+
+    let repaired = false;
+    const resumed = await runEvidenceBootstrap(db as never, {
+      apply: true, pageSize: 500, deadlineMs: 1_000, pollMs: 0, after: cursor,
+    }, { sleep: async () => {
+      if (repaired) return;
+      repaired = true;
+      await db.query(
+        `UPDATE sessions.session_directory SET event_projection_ready=true,
+           task_title_event=$1::jsonb WHERE session_id='pending'`,
+        [locator("pending")],
+      );
+    } });
+    expect(resumed).toMatchObject({ pages: 0, marked: 0, outstanding: 0, complete: true });
+  });
+
+  test("ignores directory rows without a live index pointer", async () => {
+    await db.exec("TRUNCATE sessions.session_directory CASCADE");
+    await seed("stale");
+    await db.query(
+      "UPDATE sessions.session_index SET deleted_at=now() WHERE session_id='stale'",
+    );
+
+    const plan = await runEvidenceBootstrap(db as never, {
+      apply: false, pageSize: 1, deadlineMs: 1_000,
+    });
+    expect(plan).toMatchObject({
+      pages: 0, candidates: 0, marked: 0, outstanding: 0, complete: true,
+    });
+  });
+});
