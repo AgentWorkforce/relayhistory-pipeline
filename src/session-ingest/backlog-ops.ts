@@ -692,15 +692,21 @@ export function backlogOpsReceipt(d: BacklogOpsDispatch, run: string, exitCode: 
     try { parsed = JSON.parse(last); } catch { parsed = undefined; }
     summary = parsed === undefined ? { refused: "summary_unparsed" } : countsOnly(parsed);
   }
+  // A run whose job IS a proof (verify-dry, or drain-execute with verify_after) succeeds only on an affirmative
+  // verify.ok === true in the tool's summary. Anything else (no summary, an unparsed one, no verify field, ok false or
+  // not a boolean) is a failed run whatever the child's exit code, and the receipt records that effective exit.
+  const proofRun = toolOf(d.mode) === "verify" || (d.verifyAfter === true && d.mode === "drain-execute");
+  const proven = obj(obj(summary)?.verify)?.ok === true;
+  const effectiveExit = proofRun && !proven && exitCode === 0 ? 1 : exitCode;
   // Unset: no field at all, so the receipt is byte-identical to one from before Path B.
   return { contract: BACKLOG_OPS_RECEIPT_CONTRACT, mode: d.mode, sha: d.sha, run, scope, ledger,
     ...(noHeadParity !== BACKLOG_OPS_NO_HEAD_PARITY_NONE ? { no_head_parity: noHeadParity } : {}),
     // Only when on: a receipt without rematerialize is byte-identical to before.
     ...(d.rematerialize === true && toolOf(d.mode) === "drain" ? { rematerialize: true } : {}),
     // The post-drain proof's verdict, bound into the drain's own receipt: true only when the summary's verify.ok is.
-    ...(d.verifyAfter === true && d.mode === "drain-execute" ? { verify_after: true as const, verified: obj(obj(summary)?.verify)?.ok === true } : {}),
+    ...(d.verifyAfter === true && d.mode === "drain-execute" ? { verify_after: true as const, verified: proven } : {}),
     // The marker's bound pair (run ids, digits only), so its execute can require the same pair.
-    ...(isMarker(d.mode) && d.backfillRun && d.fullBackfillRun ? { bound_runs: { backfill: d.backfillRun, full: d.fullBackfillRun } } : {}), exitCode, summary };
+    ...(isMarker(d.mode) && d.backfillRun && d.fullBackfillRun ? { bound_runs: { backfill: d.backfillRun, full: d.fullBackfillRun } } : {}), exitCode: effectiveExit, summary };
 }
 
 const obj = (v: unknown): Record<string, any> | null => (v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, any> : null);

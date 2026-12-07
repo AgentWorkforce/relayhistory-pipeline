@@ -5,7 +5,8 @@
  * nothing reaches the network or a database.
  */
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { backlogOpsGithubGate } from "../../../scripts/backlog-ops-github.ts";
 import {
@@ -13,8 +14,10 @@ import {
   assumeRole,
   backlogOpsChildSpawn,
   backlogOpsMarkerStdin,
+  backlogOpsRun,
   checkBoundReceipts,
   toolDbUrl,
+  type ChildSpec,
 } from "../../../scripts/backlog-ops.ts";
 import { SCHEMA_RELEASE as P } from "../../hoopdb/schema-release-contract.ts";
 import { PRIVATE_INGEST_RELEASE } from "../private-ingest-release.ts";
@@ -1738,4 +1741,62 @@ test("verify-dry's child: no database (refused if given), no stdin, the guard on
   expect(child.args[0]).toEndWith("scripts/buffered-drain.ts");
   expect(child.args.slice(1)).toEqual(["--verify", "--bucket", target.BACKLOG_OPS_BUCKET, "--region", "us-east-1"]);
   expect(Object.keys(child.env).sort()).toEqual(["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "HOME", "INGEST_LEDGER_HOME_GUARD", "PATH"]);
+});
+
+test("a proof run is green only on an affirmative verify.ok: backlogOpsRun end to end (mocked STS and child, no credentials)", async () => {
+  const xml = "<AssumeRoleWithWebIdentityResponse><Credentials><AccessKeyId>ASIAAAAAAAAAAAAAAAAA</AccessKeyId><SecretAccessKey>secret</SecretAccessKey>" +
+    `<SessionToken>token</SessionToken><Expiration>${new Date(Date.now() + 6 * 3600_000).toISOString()}</Expiration></Credentials></AssumeRoleWithWebIdentityResponse>`;
+  const fetcher = (async (url: string) => url.startsWith("https://token.example/") ? new Response(JSON.stringify({ value: "a.b.c" })) : new Response(xml)) as unknown as typeof fetch;
+  const temps: string[] = [];
+  const plain = `DRAIN-EXECUTE ${sha} DRY ${DRY} BACKFILL ${BACKFILL} EXPORT ${EXPORT}`;
+  const run = async (mode: "verify-dry" | "drain-execute", code: number, stdout: string) => {
+    const temp = mkdtempSync(join(process.env.TMPDIR ?? ".", "backlog-ops-proof-")); temps.push(temp);
+    if (mode === "drain-execute") {
+      for (const [kind, raw] of [["dry", receipt("drain-dry", DRY, { mode: "dry_run", listed: 1 })], ["backfill", receipt("backfill-execute", BACKFILL, backfillOk)],
+        ["export", receipt("export-execute", EXPORT, exportOk)]] as const) {
+        mkdirSync(join(temp, "backlog-ops-bound", kind), { recursive: true });
+        writeFileSync(join(temp, "backlog-ops-bound", kind, "backlog-ops-receipt.json"), raw);
+      }
+    }
+    const env: Record<string, string> = {
+      ...target, ...dispatchEnv(mode, mode === "drain-execute" ? { BACKLOG_OPS_VERIFY_AFTER: "on", BACKLOG_OPS_CONFIRMATION: `${plain} VERIFY_AFTER` } : {}),
+      GITHUB_SHA: sha, GITHUB_RUN_ID: "77", RUNNER_TEMP: temp, PATH: "/usr/bin",
+      ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.example/x", ACTIONS_ID_TOKEN_REQUEST_TOKEN: "req",
+    };
+    let spawned: ChildSpec | null = null;
+    const exit = await backlogOpsRun(env, { fetcher, runChild: async (c) => { spawned = c; return { code, stdout }; } });
+    const saved = JSON.parse(readFileSync(join(temp, "backlog-ops-out", "backlog-ops-receipt.json"), "utf8"));
+    return { exit, saved, spawned: spawned as ChildSpec | null };
+  };
+  const ok = JSON.stringify({ mode: "verify", verify: { ok: true, orgs: 1, orgs_failed: 0, exact: 2, counts: { missing: 0 } } });
+  const drained = { mode: "execute", listed: 1, objects: { drained: 1 } };
+  const saved = { log: console.log };
+  console.log = () => {};
+  try {
+    // verify-dry: green only with verify.ok true; empty stdout, no verify field, ok false or a non-boolean ok all fail,
+    // and the persisted receipt carries the effective nonzero exit.
+    const green = await run("verify-dry", 0, ok + "\n");
+    expect(green.spawned!.args.slice(1, 2)).toEqual(["--verify"]);
+    expect([green.exit, green.saved.exitCode]).toEqual([0, 0]);
+    for (const out of ["", JSON.stringify({ mode: "verify" }), JSON.stringify({ mode: "verify", verify: { ok: false, orgs: 1 } }), JSON.stringify({ mode: "verify", verify: { ok: 1 } }), "not json"]) {
+      const r = await run("verify-dry", 0, out);
+      expect([r.exit, r.saved.exitCode]).toEqual([1, 1]);
+    }
+    // A child failure keeps its own code.
+    expect((await run("verify-dry", 2, ok)).saved.exitCode).toBe(2);
+    // drain-execute with verify_after: green only with verify.ok true; a missing proof is a failed run, verified false.
+    const dg = await run("drain-execute", 0, JSON.stringify({ ...drained, verify: { ok: true, orgs: 1, counts: { missing: 0 } } }));
+    expect(dg.spawned!.args).toContain("--verify-after");
+    expect([dg.exit, dg.saved.exitCode, dg.saved.verified]).toEqual([0, 0, true]);
+    for (const out of ["", JSON.stringify(drained), JSON.stringify({ ...drained, verify: { ok: false, orgs: 1 } })]) {
+      const r = await run("drain-execute", 0, out);
+      expect([r.exit, r.saved.exitCode, r.saved.verify_after, r.saved.verified]).toEqual([1, 1, true, false]);
+    }
+  } finally {
+    console.log = saved.log;
+    for (const t of temps) rmSync(t, { recursive: true, force: true });
+  }
+  // Not a proof run: a plain drain-execute's receipt and exit are as before (no verify field needed).
+  const d = backlogOpsDispatch(dispatchEnv("drain-execute"), true);
+  expect(backlogOpsReceipt(d, "9", 0, JSON.stringify(drained)).exitCode).toBe(0);
 });
