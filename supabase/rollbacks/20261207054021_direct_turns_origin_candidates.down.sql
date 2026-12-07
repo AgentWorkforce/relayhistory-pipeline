@@ -11,7 +11,7 @@ DO $rollback_guard$ DECLARE v_sha text; BEGIN
  LOCK TABLE sessions.__96bulls_migrations IN SHARE ROW EXCLUSIVE MODE;
  IF EXISTS(SELECT 1 FROM sessions.__96bulls_migrations WHERE name LIKE 'upstream:%' AND name COLLATE "C">'upstream:20261207054021_direct_turns_origin_candidates.sql') THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='direct turns: later migration applied';END IF;
  SELECT sha256 INTO v_sha FROM sessions.__96bulls_migrations WHERE name='upstream:20261207054021_direct_turns_origin_candidates.sql' FOR UPDATE;
- IF v_sha IS DISTINCT FROM '5fc6514bd6a6372a699672bd63b26f2fcd996e4f48f0bd3c1dfe1c49e75f7b61' THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='direct turns: own checksum required';END IF;
+ IF v_sha IS DISTINCT FROM 'e694580b1ef607205a9647c578937622a711d3a86a8f2dc5dfcd40e8a06e27ac' THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='direct turns: own checksum required';END IF;
  LOCK TABLE sessions.ingest_direct_turn_candidates IN ACCESS EXCLUSIVE MODE;
  IF EXISTS(SELECT 1 FROM sessions.ingest_direct_turn_candidates) THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='direct turns: candidate cleanup authority must be preserved';END IF;
  LOCK TABLE sessions.ingest_direct_turn_fanout,sessions.turn_writers IN ACCESS EXCLUSIVE MODE;

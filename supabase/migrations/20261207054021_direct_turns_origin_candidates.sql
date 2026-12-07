@@ -214,7 +214,9 @@ CREATE TABLE sessions.ingest_direct_turn_fanout (
   lease_token uuid, lease_until timestamptz,
   UNIQUE (org_id,workspace_id,user_id,source,session_id)
 );
-CREATE INDEX ingest_direct_turn_fanout_due ON sessions.ingest_direct_turn_fanout(origin_sha256,queued_at,id);
+CREATE INDEX ingest_direct_turn_fanout_due ON sessions.ingest_direct_turn_fanout
+  (origin_sha256,(coalesce(lease_until,queued_at)),id);
+CREATE INDEX ingest_direct_turn_fanout_age ON sessions.ingest_direct_turn_fanout(origin_sha256,queued_at);
 ALTER TABLE sessions.ingest_direct_turn_fanout ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON sessions.ingest_direct_turn_fanout
   FROM PUBLIC,anon,authenticated,service_role,bulls96_session_ingest,bulls96_session_ingest_seeder,search_consumer_runtime,bulls96_read_api;
@@ -279,19 +281,21 @@ BEGIN
   PERFORM sessions.ingest_require_generation(p->>'generation');
   PERFORM sessions.ingest_publication_origin_validate('s3',p->>'originSha256');
   v_limit:=sessions.ingest_bounded(p->'limit',1,50);
+  -- An expired lease counts as newly eligible. A denied writer must not
+  -- repeatedly take a slot before work that has been eligible for longer.
   WITH due AS (
-    SELECT q.id FROM sessions.ingest_direct_turn_fanout q
-    WHERE q.origin_sha256=p->>'originSha256' AND (q.lease_until IS NULL OR q.lease_until<=v_now)
-    ORDER BY q.queued_at,q.id LIMIT v_limit FOR UPDATE SKIP LOCKED
+    SELECT q.id,coalesce(q.lease_until,q.queued_at) AS eligible_at FROM sessions.ingest_direct_turn_fanout q
+    WHERE q.origin_sha256=p->>'originSha256' AND coalesce(q.lease_until,q.queued_at)<=v_now
+    ORDER BY eligible_at,q.id LIMIT v_limit FOR UPDATE SKIP LOCKED
   ), leased AS (
     UPDATE sessions.ingest_direct_turn_fanout q SET
       lease_token=gen_random_uuid(),lease_until=v_now+interval '60 seconds'
-    FROM due WHERE q.id=due.id RETURNING q.*
+    FROM due WHERE q.id=due.id RETURNING q.*,due.eligible_at
   )
   SELECT coalesce(jsonb_agg(jsonb_build_object(
     'id',q.id,'token',q.lease_token,'orgId',q.org_id,'workspaceId',q.workspace_id,
     'userId',q.user_id,'source',q.source,'sessionId',q.session_id
-  ) ORDER BY q.queued_at,q.id),'[]'::jsonb) INTO v_result FROM leased q;
+  ) ORDER BY q.eligible_at,q.id),'[]'::jsonb) INTO v_result FROM leased q;
   RETURN v_result;
 END
 $direct_fanout_claim$;

@@ -84,7 +84,9 @@ the receipt. The hosted issuer's authority needs its own policy review.
   deletion to each writer's S3 fence, ensures the ownership stub, and arms the
   existing re-arm sweeper. An interrupted attempt leaves the SQL job available
   after lease expiry. A denied writer keeps its lease while healthy writers
-  can finish. A partially failed batch skips its readiness checkpoint.
+  can finish. The retry joins the queue at lease expiry, behind work that has
+  been eligible longer. Its original enqueue timestamp still determines
+  cleanup age. A partially failed batch skips its readiness checkpoint.
   Hosted cleanup must run the handoff even when writers
   are idle or direct admission is disabled.
   The existing buffered GC Lambda runs the drain on its minute schedule with
