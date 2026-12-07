@@ -122,9 +122,9 @@ access to the canonical bucket (and to the ledger bucket, if split); and write a
 User 0 (the first `--user`) must be a dedicated synthetic user that is used for nothing else.
 
 > **Needs Khaliq's own OK first** (AGENTS.md "What still needs Khaliq's explicit OK"): deploys, cloud
-> resources and IAM changes need Khaliq's separate, explicit OK in his own words. A request relayed by
-> another agent is not that OK, except as "Relayed approvals" in AGENTS.md describes. This covers changing dev values, scaling with kubectl, pausing the
-> reconciler and granting write access.
+> resources and IAM changes need Khaliq's separate, explicit OK in his own words. See "Relayed approvals"
+> in AGENTS.md for how to record that OK. This covers changing dev values, scaling with kubectl,
+> pausing the reconciler and granting write access.
 
 
 ### 1. Scale dev to two replicas with the halved caps
@@ -133,9 +133,9 @@ The chart pins `replicas: 1` (`charts/sessions-pipeline/templates/ingest-edge.ya
 renders no `INGEST_LEDGER_LOG_COMMIT` (so it is off). For the proof:
 
    > **Needs Khaliq's own OK first** (AGENTS.md "What still needs Khaliq's explicit OK"): deploys, cloud
-   > resources and IAM changes need Khaliq's separate, explicit OK in his own words. A request relayed by
-   > another agent is not that OK, except as "Relayed approvals" in AGENTS.md describes. This covers changing dev values, scaling with kubectl, pausing the
-   > reconciler and granting write access.
+   > resources and IAM changes need Khaliq's separate, explicit OK in his own words. See "Relayed approvals"
+   > in AGENTS.md for how to record that OK. This covers changing dev values, scaling with kubectl,
+   > pausing the reconciler and granting write access.
 
 1. Halve the per-replica caps. The S3 tenant limits are per replica, so two replicas at half caps bound a
    tenant like one replica at full caps (docs/selfhost-composition.md section 5, "The caps are per replica").

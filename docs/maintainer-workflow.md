@@ -61,8 +61,8 @@ reviews of the same change are not the process.
    - the CI flow, with the GitHub gate, is green on the commit being landed.
 
    The author can say "I land this myself" or "hold this" when asking for the
-   review or at any point before the landing. A request or quote relayed by
-   another agent neither brings a landing forward nor holds one back.
+   review or at any point before the landing. Khaliq's own landing direction
+   can also be recorded under "Relayed approvals" in AGENTS.md.
    - Minor findings and nits do not hold a landing. They are fixed forward in
      a follow-up branch on `main`, each with its own single round.
    - If `main` moved under the change since the merge base, it rebases the

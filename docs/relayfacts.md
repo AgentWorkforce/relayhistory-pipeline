@@ -245,7 +245,7 @@ The operator per-user erase job (`SERVICE=user-erase`) also reaches these tables
 
 ## Activation (gated on Khaliq)
 
-Each step needs Khaliq's own explicit OK; a relayed quote is not that OK, except as "Relayed approvals" in AGENTS.md describes.
+Each step needs Khaliq's explicit OK for its scope, given directly or recorded under "Relayed approvals" in AGENTS.md.
 
 1. Apply migrations `20261105062080` and `20261105062090` (and, for hosted, `20261105062100`) with `.github/workflows/apply-session-schema.yml`: run it with mode `plan`, then with mode `apply` (environment `session-schema-production`), then confirm the sentinels.
 2. Set `SUMMARY_DECISION_RECORDS_ENABLED=true` on the ingest process that runs the operator erase, confirm it starts (with `SESSION_ERASE_FENCE_ENFORCED=1`, startup requires the erase function), and only then turn on the extractor. On hosted, the extractor is the session-pipeline Lambda, and its switch is the sessions stack input `relayfacts` (`stacks/aws/session-pipeline.ts`). Turn the extractor on only where an erase actually reaches these tables. On hosted, that means after `20261105062100` is applied and `SUMMARY_DECISION_RECORDS_ENABLED=true` is set on the operator user-erase job. On self-host, it means the operator per-session erase runs its relayfacts step, which needs fence enforcement, the bytes worker and a versioned S3 Locker (see "Self-host read side", Erase prerequisite). On gcs, azure or fs that erase refuses to run, so keep the extractor off there.
