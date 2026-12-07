@@ -56,7 +56,8 @@ import {
 } from "../src/session-ingest/backlog-ops.ts";
 import {
   githubGet,
-  isPinnedDispatcher,
+  isPinnedOrAutomationDispatcher,
+  isSameDispatcher,
   requireGreenPushRuns,
   requireHumanApproval,
   requireProtectedEnvironment,
@@ -82,7 +83,7 @@ export async function backlogOpsGithubGate(
   if ((await get(base + "/git/ref/heads/main")).object?.sha !== input.sha) refuse("backlog_ops_gate_main_moved");
   const run = await get(base + "/actions/runs/" + env.GITHUB_RUN_ID);
   if (run.head_sha !== input.sha || run.event !== "workflow_dispatch" || run.head_branch !== "main" ||
-      run.path !== BACKLOG_OPS_WORKFLOW || run.run_attempt !== 1 || !isPinnedDispatcher(run) ||
+      run.path !== BACKLOG_OPS_WORKFLOW || run.run_attempt !== 1 || !isPinnedOrAutomationDispatcher(run) ||
       run.display_title !== backlogOpsRunName(input.mode, input.sha))
     refuse("backlog_ops_gate_run");
   // Dry modes: the schema release environment. Executes: their own environment, which alone the write role trusts.
@@ -101,7 +102,7 @@ export async function backlogOpsGithubGate(
     if (String(bound.id) !== b.run || String(bound.id) === env.GITHUB_RUN_ID || bound.path !== BACKLOG_OPS_WORKFLOW ||
         bound.head_sha !== input.sha || bound.head_branch !== "main" || bound.event !== "workflow_dispatch" ||
         bound.run_attempt !== 1 || bound.status !== "completed" || bound.conclusion !== "success" ||
-        !isPinnedDispatcher(bound) ||
+        !isPinnedOrAutomationDispatcher(bound) || !isSameDispatcher(run, bound) ||
         (bound.display_title !== backlogOpsRunName(b.mode, input.sha) && (b.altMode === undefined || bound.display_title !== backlogOpsRunName(b.altMode, input.sha))) ||
         !Number.isFinite(at) || at > now || now - at >= maxAge)
       refuse(`backlog_ops_gate_${b.kind}_run`);

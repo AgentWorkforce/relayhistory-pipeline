@@ -97,7 +97,9 @@ export async function githubReleaseGate(
     run.run_attempt !== 1
   )
     refuse("release_run");
-  const trustedDispatcher = isPinnedDispatcher(run);
+  // The automation account is trusted for plan and apply only. Bootstrap (cluster-wide roles) stays human-only:
+  // Khaliq's grant names dispatching the workflow, and bootstrap was outside its stated scope.
+  const trustedDispatcher = input.mode === "bootstrap" ? isPinnedDispatcher(run) : isPinnedOrAutomationDispatcher(run);
   const gate = await requireProtectedEnvironment(get, base, P.environment, trustedDispatcher, {
     environment: "release_environment",
     branch: "release_environment_branch",
@@ -150,6 +152,9 @@ export async function githubReleaseGate(
       plan.run_attempt !== 1 ||
       plan.status !== "completed" ||
       plan.conclusion !== "success" ||
+      // A pinned-dispatcher apply consumes only a plan by the same pinned identity (human or automation, never one
+      // each). An environment-reviewer-approved run keeps its existing plan binding.
+      (trustedDispatcher && !isSameDispatcher(run, plan)) ||
       !Number.isFinite(Date.parse(plan.created_at)) ||
       Date.now() - Date.parse(plan.created_at) > 24 * 60 * 60 * 1000 ||
       Date.parse(plan.created_at) > Date.now()
@@ -164,19 +169,37 @@ export async function githubReleaseGate(
     });
   return input;
 }
-/** Both the actor and the triggering actor of the run are the pinned human dispatcher (login, id, type User). */
+const dispatchedBy = (run: Obj, d: { login: string; id: number }) =>
+  run.actor?.type === "User" &&
+  run.actor?.login === d.login &&
+  run.actor?.id === d.id &&
+  run.triggering_actor?.type === "User" &&
+  run.triggering_actor?.login === d.login &&
+  run.triggering_actor?.id === d.id;
+/** Both the actor and the triggering actor of the run are the pinned HUMAN dispatcher (login, id, type User). */
 export function isPinnedDispatcher(
   run: Obj,
   dispatcher: { login: string; id: number } = P.dispatcher,
 ): boolean {
-  return (
-    run.actor?.type === "User" &&
-    run.actor?.login === dispatcher.login &&
-    run.actor?.id === dispatcher.id &&
-    run.triggering_actor?.type === "User" &&
-    run.triggering_actor?.login === dispatcher.login &&
-    run.triggering_actor?.id === dispatcher.id
-  );
+  return dispatchedBy(run, dispatcher);
+}
+/**
+ * The workflows Khaliq directed to run without him (direct-S3 move and Supabase cleanup; schema-release-contract.ts
+ * automationDispatcher): backlog-ops, admission renewal, the guarded schema release, the generation overlap/rebind and
+ * the index prebuild. ONLY those gates call this. Both the actor and the triggering actor are ONE of the human owner or
+ * the automation account; a mixed pair refuses. Every other gated workflow stays human-only (isPinnedDispatcher).
+ */
+export const AUTOMATION_PINNED_DISPATCHERS: readonly { login: string; id: number }[] = [P.dispatcher, P.automationDispatcher];
+export function isPinnedOrAutomationDispatcher(run: Obj): boolean {
+  return AUTOMATION_PINNED_DISPATCHERS.some((d) => dispatchedBy(run, d));
+}
+/**
+ * A paired run (a plan, census, dry run or bound run that an execute consumes) was dispatched by the SAME pinned
+ * identity as the execute: each is accepted individually by isPinnedOrAutomationDispatcher, and this binds the two,
+ * so a run by the automation account can never consume one by the human owner or the other way round.
+ */
+export function isSameDispatcher(run: Obj, paired: Obj): boolean {
+  return AUTOMATION_PINNED_DISPATCHERS.some((d) => dispatchedBy(run, d) && dispatchedBy(paired, d));
 }
 export interface EnvironmentGate {
   environment: Obj;

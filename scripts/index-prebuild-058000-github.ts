@@ -22,7 +22,8 @@ import {
 } from "../src/hoopdb/index-prebuild-058000.ts";
 import {
   githubGet,
-  isPinnedDispatcher,
+  isPinnedOrAutomationDispatcher,
+  isSameDispatcher,
   requireGreenPushRuns,
   requireHumanApproval,
   requireProtectedEnvironment,
@@ -52,7 +53,7 @@ export async function indexPrebuildGithubGate(
   if ((await get(base + "/git/ref/heads/main")).object?.sha !== input.sha) refuse("index_prebuild_gate_main_moved");
   const run = await get(base + "/actions/runs/" + env.GITHUB_RUN_ID);
   if (run.head_sha !== input.sha || run.event !== "workflow_dispatch" || run.head_branch !== "main" ||
-      run.path !== INDEX_PREBUILD_WORKFLOW || run.run_attempt !== 1 || !isPinnedDispatcher(run))
+      run.path !== INDEX_PREBUILD_WORKFLOW || run.run_attempt !== 1 || !isPinnedOrAutomationDispatcher(run))
     refuse("index_prebuild_gate_run");
   const gate = await requireProtectedEnvironment(get, base, S.environment, true, {
     environment: "index_prebuild_gate_environment",
@@ -69,7 +70,7 @@ export async function indexPrebuildGithubGate(
     if (String(census.id) !== input.censusRun || String(census.id) === env.GITHUB_RUN_ID ||
         census.path !== INDEX_PREBUILD_WORKFLOW || census.head_sha !== input.sha || census.head_branch !== "main" ||
         census.event !== "workflow_dispatch" || census.run_attempt !== 1 || census.status !== "completed" ||
-        census.conclusion !== "success" || !isPinnedDispatcher(census) || !Number.isFinite(created) ||
+        census.conclusion !== "success" || !isPinnedOrAutomationDispatcher(census) || !isSameDispatcher(run, census) || !Number.isFinite(created) ||
         now - created >= INDEX_PREBUILD_CENSUS_MAX_AGE_MS || created > now)
       refuse("index_prebuild_gate_census_run");
     const artifacts = await get(base + "/actions/runs/" + input.censusRun + "/artifacts?per_page=100");
