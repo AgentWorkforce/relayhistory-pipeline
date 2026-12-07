@@ -528,6 +528,28 @@ describe("deploy workflow wiring", () => {
     expect(TEMPLATE).not.toContain("READ_API_WORK_GROUPS_ENABLED");
     expect(TEMPLATE).not.toContain("READ_API_WORK_GROUPS_CURSOR_KEY");
   });
+
+  test("session_intel: default off; on adds the exact flag and no secret or binding", () => {
+    expect(WORKFLOW).toMatch(/session_intel:\n\s+description:[^\n]*\n\s+type: choice\n\s+options: \["off", "on"\]\n\s+default: "off"/);
+    expect(WORKFLOW).toContain("SESSION_INTEL: ${{ inputs.session_intel }}");
+    expect(WORKFLOW).toContain(`case "$SESSION_INTEL" in off|on) ;; *) fail 'session_intel must be "off" or "on"' ;; esac`);
+    expect(WORKFLOW).toContain('session_intel=""; if [ "$SESSION_INTEL" = "on" ]; then session_intel=true; fi');
+    expect(WORKFLOW).toContain('${session_intel:+--var "READ_API_SESSION_INTEL_ENABLED:$session_intel"}');
+    // Named twice only: the header comment and the deploy command. Never a committed or templated default.
+    expect(WORKFLOW.split("READ_API_SESSION_INTEL_ENABLED:").length - 1).toBe(2);
+    expect(TEMPLATE).not.toContain("READ_API_SESSION_INTEL_ENABLED");
+  });
+
+  test("coordination_advisories: default off; on adds the exact flag and no secret or binding", () => {
+    expect(WORKFLOW).toMatch(/coordination_advisories:\n\s+description:[^\n]*\n\s+type: choice\n\s+options: \["off", "on"\]\n\s+default: "off"/);
+    expect(WORKFLOW).toContain("COORDINATION_ADVISORIES: ${{ inputs.coordination_advisories }}");
+    expect(WORKFLOW).toContain(`case "$COORDINATION_ADVISORIES" in off|on) ;; *) fail 'coordination_advisories must be "off" or "on"' ;; esac`);
+    expect(WORKFLOW).toContain('coordination_advisories=""; if [ "$COORDINATION_ADVISORIES" = "on" ]; then coordination_advisories=true; fi');
+    expect(WORKFLOW).toContain('${coordination_advisories:+--var "READ_API_COORDINATION_ADVISORIES_ENABLED:$coordination_advisories"}');
+    // Named twice only: the header comment and the deploy command. Never a committed or templated default.
+    expect(WORKFLOW.split("READ_API_COORDINATION_ADVISORIES_ENABLED:").length - 1).toBe(2);
+    expect(TEMPLATE).not.toContain("READ_API_COORDINATION_ADVISORIES_ENABLED");
+  });
 });
 
 

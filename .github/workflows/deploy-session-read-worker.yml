@@ -132,6 +132,13 @@ name: deploy session-read-worker
 # /v1/sessions/:sessionId/sources, the live harnesses of one session id from session_index through
 # the read role's existing columns (no migration, no grant, no secret). off (the default) renders
 # no var: 501 sources_not_configured. Same not-preserved rule; dispatch is Khaliq's call.
+# session_intel=on adds --var READ_API_SESSION_INTEL_ENABLED:true: GET /v1/session-intel/workspace
+# through the 20261105062170 read functions and the directory (no new secret). off (the default)
+# renders no var: 501 session_intel_disabled. Same not-preserved rule; dispatch is Khaliq's call.
+# coordination_advisories=on adds --var READ_API_COORDINATION_ADVISORIES_ENABLED:true: GET
+# /v1/coordination/advisories through the 20261105062000 read functions (no new secret; the POST
+# ack stays a 405 here). off (the default) renders no var: 501 advisories_disabled. It serves rows
+# only where an advisor writes them. Same not-preserved rule; dispatch is Khaliq's call.
 # The live-settings guard behind that rule runs only in profile/preserve mode (owner_buffered unset,
 # profile or preserve): with an explicit owner_buffered=on|off, an off summary/sources input drops a
 # live var without a refusal (true of every input above).
@@ -269,6 +276,16 @@ on:
         type: choice
         options: ["off", "on"]
         default: "off"
+      session_intel:
+        description: GET /v1/session-intel/workspace (READ_API_SESSION_INTEL_ENABLED=true; needs the 20261105062170 read functions); off = no var, 501 session_intel_disabled. Not preserved from live; repeat it on later dispatches
+        type: choice
+        options: ["off", "on"]
+        default: "off"
+      coordination_advisories:
+        description: GET /v1/coordination/advisories (READ_API_COORDINATION_ADVISORIES_ENABLED=true; needs the 20261105062000 read functions); off = no var, 501 advisories_disabled. Not preserved from live; repeat it on later dispatches
+        type: choice
+        options: ["off", "on"]
+        default: "off"
       analysis:
         description: GET/POST /v1/sessions/:id/analysis (READ_API_ANALYSIS_ENABLED=true; POST needs SESSION_READ_ANALYSIS_HYPERDRIVE_ID); off = no var, refused if live has it on; disable = remove it. Not preserved from live; repeat on later dispatches
         type: choice
@@ -332,6 +349,8 @@ jobs:
       RELAYFACTS: ${{ inputs.relayfacts }}
       SESSION_SOURCES: ${{ inputs.session_sources }}
       WORK_GROUPS: ${{ inputs.work_groups }}
+      SESSION_INTEL: ${{ inputs.session_intel }}
+      COORDINATION_ADVISORIES: ${{ inputs.coordination_advisories }}
       # Session analysis (default off); on adds the exact "true" var on the deploy command only.
       ANALYSIS: ${{ inputs.analysis }}
       # The admission principal's Hyperdrive (optional); set = the ANALYSIS_ADMIT binding is rendered.
@@ -381,6 +400,8 @@ jobs:
           case "$RELAYFACTS" in off|on) ;; *) fail 'relayfacts must be "off" or "on"' ;; esac
           case "$SESSION_SOURCES" in off|on) ;; *) fail 'session_sources must be "off" or "on"' ;; esac
           case "$WORK_GROUPS" in off|on) ;; *) fail 'work_groups must be "off" or "on"' ;; esac
+          case "$SESSION_INTEL" in off|on) ;; *) fail 'session_intel must be "off" or "on"' ;; esac
+          case "$COORDINATION_ADVISORIES" in off|on) ;; *) fail 'coordination_advisories must be "off" or "on"' ;; esac
           case "$ANALYSIS" in off|on|disable) ;; *) fail 'analysis must be "off", "on" or "disable"' ;; esac
           if [ -n "$ANALYSIS_HYPERDRIVE_ID" ]; then
             [[ "$ANALYSIS_HYPERDRIVE_ID" =~ ^[0-9a-f]{32}$ ]] && [ "$ANALYSIS_HYPERDRIVE_ID" != "00000000000000000000000000000000" ] || fail "SESSION_READ_ANALYSIS_HYPERDRIVE_ID must be the admission role's Hyperdrive config id (32 hex)"
@@ -476,6 +497,8 @@ jobs:
           relayfacts=""; if [ "$RELAYFACTS" = "on" ]; then relayfacts=true; fi
           session_sources=""; if [ "$SESSION_SOURCES" = "on" ]; then session_sources=true; fi
           work_groups=""; if [ "$WORK_GROUPS" = "on" ]; then work_groups=true; fi
+          session_intel=""; if [ "$SESSION_INTEL" = "on" ]; then session_intel=true; fi
+          coordination_advisories=""; if [ "$COORDINATION_ADVISORIES" = "on" ]; then coordination_advisories=true; fi
           analysis=""; if [ "$ANALYSIS" = "on" ]; then analysis=true; fi
           bunx wrangler deploy --config wrangler.deploy.jsonc \
             --var "READ_API_ORIGIN:$ORIGIN" \
@@ -491,6 +514,8 @@ jobs:
             ${relayfacts:+--var "READ_API_RELAYFACTS_ENABLED:$relayfacts"} \
             ${session_sources:+--var "READ_API_SESSION_SOURCES_ENABLED:$session_sources"} \
             ${work_groups:+--var "READ_API_WORK_GROUPS_ENABLED:$work_groups"} \
+            ${session_intel:+--var "READ_API_SESSION_INTEL_ENABLED:$session_intel"} \
+            ${coordination_advisories:+--var "READ_API_COORDINATION_ADVISORIES_ENABLED:$coordination_advisories"} \
             ${analysis:+--var "READ_API_ANALYSIS_ENABLED:$analysis"} \
             --message "96BullSessions ${GITHUB_SHA}"
       - name: Check the Worker's secrets exist (names only)
