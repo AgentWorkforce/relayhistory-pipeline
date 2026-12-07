@@ -12,13 +12,17 @@ cursor signing key are present. The key is secret material: `work_groups_cursor_
 Worker secret binding `READ_API_WORK_GROUPS_CURSOR_KEY`, at least 32 UTF-8 bytes; it is never a stack input or a
 committed value. Invalid or authorization-stale cursors return 409; expired cursors return 410.
 
-The first producer tier is `SERVICE=work-groups-producer`, independently off unless
+The producer is `SERVICE=work-groups-producer`, independently off unless
 `WORK_GROUPS_PRODUCER_ENABLED=true`. Even then, it requires the effective M3-1 `work_groups` control for each
-workspace. Its side tick publishes only complete, singly rooted spawn trees whose relationship reference resolves
-to one readable projected tool-call event. Cycles, shared children, ambiguous evidence and truncated reads publish
-no guessed group. Storage writes go only through `sessions.work_groups_publish_v1`; the producer never blocks ingest
-or the read path. The source relationship projector is owned by relayhistory-cloud and is not vendored by this
-slice; until that source exposes the recorded evidence reference, the fail-closed producer publishes no spawn tree.
+workspace. The functioning first tier groups two or more sessions whose current, non-null `task_title` declarations
+match exactly within a workspace. `sessions.work_groups_task_rows_v1` returns only the latest projected
+convergence-event fact that declared that exact current title, together with the directory's agent label and lifecycle
+state. Each member cites the original event ID and timestamp; case-different titles and singletons remain ungrouped. The producer also publishes only
+complete, singly rooted spawn trees whose relationship reference resolves to one readable projected tool-call event.
+Cycles, shared children, ambiguous evidence and truncated reads publish no guessed group. Storage writes go only
+through `sessions.work_groups_publish_v1`; the producer never blocks ingest or the read path. The source relationship
+projector is owned by relayhistory-cloud and is not vendored by this slice; until that source exposes the recorded
+evidence reference, the fail-closed producer publishes task-title groups but no spawn tree.
 
 ## Isolation and pagination
 

@@ -58,6 +58,8 @@ const CUSTOM_PLANS_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/
 const PAGE_KEYSET_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261105062350_buffered_search_feed_page_keyset.down.sql"), "utf8");
 const PUB_AZURE_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261205174326_ingest_publication_azure_provider.down.sql"), "utf8");
 const holdOff = async (pg: PGlite) => {
+  const workGroupTaskTitles = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261206212000_work_group_task_titles.sql"])).rows.length;
+  if (workGroupTaskTitles) await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261206212000_work_group_task_titles.down.sql"), "utf8"));
   const workGroupIdentity = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261206211000_work_group_agent_identity.sql"])).rows.length;
   if (workGroupIdentity) await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261206211000_work_group_agent_identity.down.sql"), "utf8"));
   const workGroups = (await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261206210000_work_groups.sql"])).rows.length;
