@@ -34,7 +34,7 @@ async function rollback(ctx: LaneContext): Promise<Record<string, string>> {
     " LOCK TABLE sessions.__96bulls_migrations IN SHARE ROW EXCLUSIVE MODE;",
     " IF EXISTS (SELECT 1 FROM sessions.__96bulls_migrations WHERE name LIKE 'upstream:%'",
     `            AND name COLLATE "C">'upstream:${migration}') THEN`,
-    "  RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='bookkeeping cleanup: roll back later migrations first';",
+    "  RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='bookkeeping cleanup: later migration is applied (roll it back first)';",
     " END IF;",
     ` IF NOT EXISTS (SELECT 1 FROM sessions.__96bulls_migrations WHERE ${ledgerEntry}) THEN`,
     "  RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='bookkeeping cleanup: own applied checksum required';",

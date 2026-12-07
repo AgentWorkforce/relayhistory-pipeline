@@ -10,7 +10,7 @@ DO $guard$ BEGIN
  LOCK TABLE sessions.__96bulls_migrations IN SHARE ROW EXCLUSIVE MODE;
  IF EXISTS (SELECT 1 FROM sessions.__96bulls_migrations WHERE name LIKE 'upstream:%'
             AND name COLLATE "C">'upstream:20261206200000_ingest_bookkeeping_cleanup_pages.sql') THEN
-  RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='bookkeeping cleanup: roll back later migrations first';
+  RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='bookkeeping cleanup: later migration is applied (roll it back first)';
  END IF;
  IF NOT EXISTS (SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261206200000_ingest_bookkeeping_cleanup_pages.sql' AND sha256='934691065c21a30d30c94905763d906b7230382d4e5239584be1d55ffa7beb3c') THEN
   RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='bookkeeping cleanup: own applied checksum required';

@@ -242,7 +242,7 @@ describe.skipIf(!url)("ingest bookkeeping cleanup pages on owned PG17", () => {
     expect(await appliedDigest()).toBe(checksum);
     try {
       await pool.query(`INSERT INTO ${ledger}(name,sha256) VALUES($1,$2)`, [later, checksum]);
-      await refuseDown("roll back later migrations first");
+      await refuseDown("later migration is applied (roll it back first)");
       expect(await appliedDigest()).toBe(checksum);
       await pool.query(`DELETE FROM ${ledger} WHERE name=$1`, [later]);
 
