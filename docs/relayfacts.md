@@ -31,13 +31,14 @@ Mapping:
 | evidence `claim` | The decision text, at most 300 characters. |
 | evidence `turn_start`, `turn_end` | The lowest and highest 0-based position, among the snapshot's references for that session, of the references the decision cites. These are reference positions, not transcript turn numbers, so they do not address `/v1/sessions/{id}/turns`; the markdown prints them as `refs a-b`. The column names are kept from the shipped migration. |
 | evidence `ref` | The first GitHub commit, pull request or issue URL in the decision text, if any. |
+| evidence coverage triple | For the analysed root session only: `covered_through` from `evidence.indexedThroughMs`, `coverage_source_stamp` from the source-owned complete-prefix stamp, and `coverage_source_revision` from the successfully completed job's fenced pointer set. The extractor emits the all-present triple only for `full`/`complete` hydration; partial hydration, a null source stamp (including current RelayHistory hydration), an invalid/future cursor, or a related session emits none. |
 
 Only decisions with `confidence` `high` or `medium` and at least one cited reference become records. Records are deduplicated by workspace, topic and normalized title (lowercase, whitespace collapsed, trailing punctuation removed). A repeated decision adds evidence to the existing record instead of creating a second one. Within one analysis snapshot a record gets at most one evidence row per session: a repeated decision widens that session's range instead of adding a row.
 
 Deduplication limits (best effort, accepted for this slice):
 
 - The title is the model's first sentence, so a re-analysis that words a decision differently creates a new record. Nothing merges near-duplicates.
-- Across snapshots, evidence is deduplicated only on the exact (`source`, `session_id`, `turn_start`, `turn_end`). A re-analysis of the same session whose reference positions shift adds another row for that session, up to the 50-row cap per record.
+- Across snapshots, evidence is deduplicated on the exact (`source`, `session_id`, `turn_start`, `turn_end`). A re-analysis of the same root-session range refreshes its nullable coverage triple without changing `created_at` or the evidence count; shifted reference positions add another row, up to the 50-row cap per record. An out-of-order older publication can replace the stored triple, but its revision then differs from the live pointer-set revision and the advisor treats it as stale (LOW), never HIGH.
 - `sessions.relayfacts_supersede_v1` has no caller in this repository. Every record stays `decided` until a follow-up (for example the coordination advisor) marks one superseded.
 
 ## Data model
@@ -74,6 +75,9 @@ A unique index on (`org_id`, `workspace_id`, `topic`, `title_key`) enforces dedu
 | `turn_start`, `turn_end` | `integer` | `0 <= turn_start <= turn_end` |
 | `claim` | `text` | 1 to 300 characters |
 | `ref` | `text`, nullable | `https://github.com/` commit, pull or issue URL, at most 500 characters |
+| `covered_through` | `timestamptz`, nullable | complete-prefix event-time boundary; internal, not returned by the public relayfacts page |
+| `coverage_source_stamp` | `text`, nullable | source-owned complete-prefix stamp, 1 to 2,048 characters and no line break |
+| `coverage_source_revision` | `text`, nullable | 64-lowercase-hex fenced pointer-set revision; the three coverage columns are all-null or all-present |
 | `created_at` | `timestamptz` | |
 
 Evidence is unique on (`decision_id`, `source`, `session_id`, `turn_start`, `turn_end`), so rerunning the extractor on the same snapshot adds nothing. A record holds at most 50 evidence rows; further evidence is dropped by the insert function. The extractor sends at most one row per session per record in one call (see Deduplication limits).
@@ -102,7 +106,7 @@ The extractor runs in the session-analysis tick (`src/session-analysis/worker.ts
 
 - No transcript text and no message bodies. The reference `summary` and `detail` fields of the analysis evidence are never read by the extractor.
 - No secrets. The full decision text and each stored cut of it (title, statement, claim) pass through `scrubText` (the relayscrubber engine via `src/shared/vendor.ts`). A decision the scrubber would change in any way is not recorded at all, so no stored string holds a secret-like value or a redaction marker.
-- Evidence is limited to the source, session id, a reference-position range, a claim of at most 300 characters and an optional GitHub URL.
+- Evidence is limited to the source, session id, a reference-position range, a claim of at most 300 characters, an optional GitHub URL, and the nullable internal analysis-coverage triple.
 - No people's names beyond what a decision statement itself says, no file contents and no tool output.
 
 ## Flags
@@ -119,14 +123,14 @@ The extractor runs in the session-analysis tick (`src/session-analysis/worker.ts
 
 Session Intelligence M1 (`docs/proposals/session-intelligence.md`). Migration slot `20261105062150` (`supabase/migrations/20261105062150_relayfacts_claims.sql`), with a checksum-pinned rollback. Code only: applying it to any real database needs Khaliq's explicit OK.
 
-Intents and constraints live in two new tables; `relayfacts_v1`, `relayfacts_evidence_v1` and the 062080 functions are untouched, so decisions, `GET /v1/relayfacts`, `GET /v1/relayfacts/{topic}`, their counts and markdown, and everything built on them stay decisions only by construction.
+Intents and constraints live in two new tables. Prepared migration `20261206213000` adds the same nullable internal coverage triple to both evidence tables and teaches the two insert functions to refresh it, but decisions, `GET /v1/relayfacts`, `GET /v1/relayfacts/{topic}`, their counts and markdown, and everything built on them stay decisions only by construction. It is prepared only; applying it to any real database needs Khaliq's separate, explicit OK. Its DDL uses a 5-second lock timeout and adds both all-or-none checks `NOT VALID`, so the metadata lock does not include a table scan; they still enforce every new or updated row. Validating either constraint later is a separate `ALTER TABLE ... VALIDATE CONSTRAINT` operator action and needs its own approval.
 
 - **`sessions.relayfacts_claims_v1`**: the 062080 record columns and bounds, plus `kind` (`intent` or `constraint`), `scope` (`session`, `project`, `repo`; default `session`) and `observed_at` (nullable), without `decided_at` and the `implemented_*` columns. Status `open` or `decided` (current), then `superseded`. A unique index on (`org_id`, `workspace_id`, `kind`, `topic`, `title_key`), with the 062080 `title_key` expression, enforces deduplication: a constraint and an intent with the same title are two claims.
-- **`sessions.relayfacts_claim_evidence_v1`** mirrors `relayfacts_evidence_v1` (unique on claim, source, session and range; at most 50 rows per claim).
+- **`sessions.relayfacts_claim_evidence_v1`** mirrors `relayfacts_evidence_v1`, including the nullable coverage triple (unique on claim, source, session and range; at most 50 rows per claim).
 - Both have row-level security and no table privilege for any role; the three functions are SECURITY DEFINER with `search_path` pinned and PUBLIC revoked, EXECUTE to `service_role` (and the runtime role).
-- **Merge.** A known claim keeps its title and statement and gains only new evidence; only when it gains a row does its scope widen (`session` < `project` < `repo`) and its `observed_at` move earlier, so a write whose evidence is all known, or dropped at the 50-row cap, changes nothing.
+- **Merge.** A known claim keeps its title and statement and gains new evidence. An exact root-session evidence range may also refresh the coverage triple; that refresh moves the claim's `updated_at` but does not count as evidence added. Scope widens (`session` < `project` < `repo`) and `observed_at` moves earlier only with a newly inserted evidence row. Evidence dropped at the 50-row cap changes nothing.
 - **Refusals.** Before any write, the writer refuses (`RH016`) a batch any of whose evidence sessions is fenced by either erase (`session_erasure_fences`, `relayfacts_erasure_fences`), after taking the 062100 shared lock; the row guard alone would miss a merge that adds no row. It refuses (`22023`) an `observed_at` that is not a finite ISO 8601 timestamp with a zone (no `now`, `infinity` or `epoch`). The extractor drops a single claim whose earliest cited time is before 1970 or more than a day ahead (`claim_records_bad_time`, one warning line with the count) instead of failing the batch.
-- **Reader.** `relayfacts_claims_v1(org, workspace, topic?, kind?, since?, limit 1..500)` returns current claims and current decisions (from `relayfacts_v1`, with kind `decision` and scope and `observed_at` null), newest first, with the stored scrub-clean statement cut to 200 characters and evidence pointers (no evidence claim text).
+- **Reader.** `relayfacts_claims_v1(org, workspace, topic?, kind?, since?, limit 1..500)` returns current claims and current decisions (from `relayfacts_v1`, with kind `decision` and scope and `observed_at` null), newest first, with the stored scrub-clean statement cut to 200 characters and evidence pointers plus the nullable coverage triple (no evidence claim text).
 - **Extractor** (`src/session-analysis/claims.ts`, with the flag): `understanding.constraints`, then `understanding.intents`, under every rule above (confidence, a cited reference, scrub-clean text, bounds, topic); at most 100 claims. Decisions keep going through `relayfacts_insert_v1`, first, exactly as with the flag off. Before any claim write the extractor reads the M3-1 `claims` control for the job's workspace (`src/shared/session-intel-controls.ts`, global AND workspace row, fail-closed): off, or any error, timeout or malformed answer, writes no claim and counts `claim_records_control_off`; decisions are not affected (they stay governed by `SUMMARY_DECISION_RECORDS_ENABLED` alone). Counts: `claim_records`, `claim_records_control_off`, `claim_records_fenced`, `claim_records_failed`, `claim_records_superseded`, `claim_supersede_failed`.
 - **Scope**, first rule wins (`SCOPE_RULES`), else `session`:
 

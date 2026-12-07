@@ -39,7 +39,11 @@ describe("the conflicts gate", () => {
     const r = await runGoldenScenario({ extra, store });
     expect(store.claimCalls).toBe(0);
     const stats = extra.conflicts === true
-      ? (r.stats as Array<Record<string, unknown>>).map(({ conflicts, conflictsSkipped, ...rest }) => { expect([conflicts, conflictsSkipped]).toEqual([0, 0]); return rest; })
+      ? (r.stats as Array<Record<string, unknown>>).map(({ conflicts, conflictsSkipped,
+        capAMiss, capAStale, capCMiss, capCStale, ...rest }) => {
+        expect([conflicts, conflictsSkipped, capAMiss, capAStale, capCMiss, capCStale]).toEqual([0, 0, 0, 0, 0, 0]);
+        return rest;
+      })
       : r.stats;
     expect(canon(r.log)).toEqual(GOLDEN.log);
     expect(canon(stats)).toEqual(GOLDEN.stats);

@@ -31,6 +31,7 @@ const DOWN = read("supabase/rollbacks/20261105062150_relayfacts_claims.down.sql"
 const MEMORY = read("supabase/migrations/20261105062080_memory_documents.sql");
 const ERASE_SQL = read("supabase/migrations/20261105062090_relayfacts_erase.sql");
 const USER_ERASE_SQL = read("supabase/migrations/20261105062100_relayfacts_user_erase.sql");
+const COVERAGE_SQL = read("supabase/migrations/20261206213000_session_claim_analysis_coverage.sql");
 const LOCAL: MigrationProfile = { mode: "local", shim: true, bootstrap: true, verify: false, runtimeRole: "postgres" };
 
 const INSERT = "sessions.relayfacts_claims_insert_v1(text,text,jsonb)";
@@ -129,7 +130,8 @@ describe("20261105062150 relayfacts claims", () => {
       "SELECT column_name FROM information_schema.columns WHERE table_schema='sessions' AND table_name=$1 ORDER BY ordinal_position", [t])).rows.map((c) => c.column_name);
     expect(await cols("relayfacts_v1")).toEqual(["id", "org_id", "workspace_id", "topic", "title", "title_key", "statement", "status", "supersedes", "decided_at", "implemented_at", "implemented_ref", "created_at", "updated_at"]);
     expect(await cols("relayfacts_claims_v1")).toEqual(["id", "org_id", "workspace_id", "kind", "scope", "topic", "title", "title_key", "statement", "status", "supersedes", "observed_at", "created_at", "updated_at"]);
-    expect(await cols("relayfacts_claim_evidence_v1")).toEqual(["id", "claim_id", "source", "session_id", "turn_start", "turn_end", "claim", "ref", "created_at"]);
+    expect(await cols("relayfacts_claim_evidence_v1")).toEqual(["id", "claim_id", "source", "session_id", "turn_start", "turn_end", "claim", "ref", "created_at",
+      "covered_through", "coverage_source_stamp", "coverage_source_revision"]);
     const defs = async (t: string) => (await db.query<{ d: string }>("SELECT indexdef d FROM pg_indexes WHERE schemaname='sessions' AND tablename=$1 ORDER BY indexname", [t])).rows.map((r) => r.d);
     expect(await defs("relayfacts_v1")).toContain("CREATE UNIQUE INDEX relayfacts_v1_dedupe ON sessions.relayfacts_v1 USING btree (org_id, workspace_id, topic, title_key)");
     expect(await defs("relayfacts_claims_v1")).toContain("CREATE UNIQUE INDEX relayfacts_claims_v1_dedupe ON sessions.relayfacts_claims_v1 USING btree (org_id, workspace_id, kind, topic, title_key)");
@@ -137,8 +139,8 @@ describe("20261105062150 relayfacts claims", () => {
     const key = async (t: string) => (await db.query<{ e: string }>(
       "SELECT pg_get_expr(d.adbin, d.adrelid) e FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid=d.adrelid AND a.attnum=d.adnum WHERE d.adrelid=$1::regclass AND a.attname='title_key'", [t])).rows[0]!.e;
     expect(await key("sessions.relayfacts_claims_v1")).toBe(await key("sessions.relayfacts_v1"));
-    for (const [name, tag] of [["relayfacts_insert_v1", "$relayfacts_insert$"], ["relayfacts_supersede_v1", "$relayfacts_supersede$"], ["relayfacts_topics_v1", "$relayfacts_topics$"], ["relayfacts_list_v1", "$relayfacts_list$"]] as const)
-      expect((await db.query<{ s: string }>("SELECT prosrc s FROM pg_proc WHERE pronamespace='sessions'::regnamespace AND proname=$1", [name])).rows.map((r) => r.s)).toEqual([bodyOf(MEMORY, name, tag)]);
+    for (const [src, name, tag] of [[COVERAGE_SQL, "relayfacts_insert_v1", "$relayfacts_insert$"], [MEMORY, "relayfacts_supersede_v1", "$relayfacts_supersede$"], [MEMORY, "relayfacts_topics_v1", "$relayfacts_topics$"], [MEMORY, "relayfacts_list_v1", "$relayfacts_list$"]] as const)
+      expect((await db.query<{ s: string }>("SELECT prosrc s FROM pg_proc WHERE pronamespace='sessions'::regnamespace AND proname=$1", [name])).rows.map((r) => r.s)).toEqual([bodyOf(src, name, tag)]);
     for (const t of ["relayfacts_claims_v1", "relayfacts_claim_evidence_v1"])
       expect((await db.query<{ rls: boolean }>("SELECT relrowsecurity rls FROM pg_class WHERE oid=$1::regclass", [`sessions.${t}`])).rows[0]!.rls).toBe(true);
   });
@@ -260,7 +262,9 @@ describe("20261105062150 relayfacts claims", () => {
     expect((await reader("org-a", "ws-a", { topic: "general" })).map((r) => r.title)).toEqual(["I other topic"]);
     expect((await reader("org-a", "ws-a", { limit: 2 })).map((r) => r.title)).toEqual(["C one", "D one"]);
     expect((await reader("org-a", "ws-a", { since: all[2]!.updated_at })).map((r) => r.title)).toEqual(["C one", "D one", "I one"]);
-    for (const r of all) for (const e of r.evidence) expect(Object.keys(e).sort()).toEqual(["created_at", "id", "ref", "session_id", "source", "turn_end", "turn_start"]);
+    for (const r of all) for (const e of r.evidence) expect(Object.keys(e).sort()).toEqual([
+      "coverage_source_revision", "coverage_source_stamp", "covered_through", "created_at", "id", "ref", "session_id", "source", "turn_end", "turn_start",
+    ]);
     for (const f of [{ limit: 0 }, { limit: 501 }, { kind: "goal" }, { topic: "Bad Topic" }]) expect(await code(reader("org-a", "ws-a", f))).toBe("22023");
   });
 
@@ -502,8 +506,8 @@ describe("20261105062150 rollback", () => {
       expect(later[0]).toBe(LATER_STEP);
       expect(await message(DOWN)).toContain("a later migration is applied");
       for (let i = later.length - 1; i >= 0; i--) {
-        // 174327's generated down words it "later migration applied"; every other down "a later migration is applied".
-        if (i > 0) expect(await message(laterDown(later[i - 1]!))).toMatch(/later migration (is )?applied/);
+        // 174327's generated down words it "later migration applied"; cleanup pages says to roll back later migrations first.
+        if (i > 0) expect(await message(laterDown(later[i - 1]!))).toMatch(/later migration (is )?applied|roll back later migrations first/);
         await db.exec(laterDown(later[i]!));
       }
       expect(await message(read("supabase/rollbacks/20261105062140_staged_output_facts.down.sql"))).toContain("a later migration is applied");

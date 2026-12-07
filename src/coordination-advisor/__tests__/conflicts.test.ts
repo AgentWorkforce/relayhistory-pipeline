@@ -9,7 +9,7 @@ import { buildJudgeInput } from "../../session-intel/conflict/classify.ts";
 import { conflictCandidates } from "../../session-intel/conflict/candidates.ts";
 import { ruleClassify } from "../../session-intel/conflict/judges.ts";
 import {
-  claimTimeFor, conflictAdvisoryId, liveConflictAdvisories, liveSessions, mergeConflicts, parseClaimRows, rowsFor, type ClaimRow, type ConflictAdvisory,
+  claimTimeFor, conflictAdvisoryId, liveConflictAdvisories, liveSessions as rawLiveSessions, mergeConflicts, parseClaimRows, rowsFor, type ClaimRow, type ConflictAdvisory,
 } from "../conflicts.ts";
 import { conflictExcerpts, scrubCleanExcerpt } from "../excerpts.ts";
 import type { Advisory, CandidateLane } from "../rubric.ts";
@@ -17,6 +17,8 @@ import { ADVISORY_MESSAGE_MAX, advisoryMessage } from "../template.ts";
 
 const NOW = new Date("2026-11-17T12:00:00.000Z");
 const at = (min: number) => new Date(NOW.getTime() + min * 60_000).toISOString();
+const REVISION = "a".repeat(64);
+const STAMP = "complete-prefix-7";
 const cand = (sessionId: string, over: Partial<CandidateLane> = {}): CandidateLane => ({
   orgId: "org", workspaceId: "ws", harness: "claude", sessionId, projectId: "proj", repo: "o/r", parentSessionIds: [], shortSummary: null,
   lastActivityAt: at(-5), ...over,
@@ -26,35 +28,67 @@ const lane = (sessionId: string, writes: Array<[string, number]> = []) => ({
   startedAt: at(-90), lastActionAt: at(-5), commits: [], outcomes: [], usage: [],
   writes: writes.map(([path, min]) => ({ path, ts: at(min), eventId: `${sessionId}-${min}`, kind: "tool_result", branch: null })),
 });
+const liveSessions: typeof rawLiveSessions = (candidates, facts, claims, now) => rawLiveSessions(candidates, facts, claims, now,
+  new Map(candidates.map((c) => [`${c.harness}\u0000${c.sessionId}`, REVISION])));
 const row = (id: string, kind: string, statement: string, session: string, over: Partial<Record<string, unknown>> = {}): Record<string, unknown> => ({
   id, kind, scope: kind === "decision" ? null : "project", topic: "supabase-migrations", statement, observed_at: kind === "decision" ? null : at(-50),
-  created_at: at(-60), evidence: [{ id: 1, source: "claude", session_id: session, created_at: at(-60), turn_start: 0, turn_end: 1, ref: null }], ...over,
+  created_at: at(-60), evidence: [{ id: 1, source: "claude", session_id: session, created_at: at(-60), covered_through: at(-1), coverage_source_stamp: STAMP, coverage_source_revision: REVISION, turn_start: 0, turn_end: 1, ref: null }], ...over,
 });
 const CV = "No new migrations under supabase/migrations until the 062 renumber lands.";
 
 describe("the claims reader rows", () => {
   test("parses the reader's columns; decisions have no scope; a malformed row fails the whole read", () => {
     const rows = parseClaimRows([row("c1", "constraint", CV, "owner"), row("d1", "decision", "Use 062 numbering.", "owner")]);
-    expect(rows.map((r) => [r.id, r.kind, r.scope, r.observedAt, r.evidence[0]!.sessionId])).toEqual([
-      ["c1", "constraint", "project", at(-50), "owner"], ["d1", "decision", null, null, "owner"],
+    expect(rows.map((r) => [r.id, r.kind, r.scope, r.observedAt, r.evidence[0]!.sessionId, r.evidence[0]!.coveredThrough])).toEqual([
+      ["c1", "constraint", "project", at(-50), "owner", at(-1)], ["d1", "decision", null, null, "owner", at(-1)],
     ]);
     for (const bad of [{ kind: "wish" }, { scope: "team" }, { topic: "Not A Slug" }, { statement: " " }, { evidence: "nope" }, { id: "a#b" },
-      { evidence: [{ source: "claude" }] }, { created_at: "soon" }])
+      { evidence: [{ source: "claude" }] }, { evidence: [{ id: 1, source: "claude", session_id: "owner", created_at: at(-1), covered_through: "later" }] },
+      { created_at: "soon" }])
       expect(() => parseClaimRows([row("c1", "constraint", CV, "owner", bad)])).toThrow("claims:");
   });
 });
 
 describe("the live mapping onto the shared classifier", () => {
-  const claims = (): ClaimRow[] => parseClaimRows([row("c1", "constraint", CV, "owner")]);
+  const constraintOnly = (): ClaimRow[] => parseClaimRows([row("c1", "constraint", CV, "owner")]);
+  const currentClaims = (): ClaimRow[] => parseClaimRows([
+    row("c1", "constraint", CV, "owner", {
+      evidence: [{ id: 1, source: "claude", session_id: "owner", created_at: at(-45), covered_through: at(-1), coverage_source_stamp: STAMP, coverage_source_revision: REVISION }],
+    }),
+    row("m1", "intent", "Actor analysis is current.", "actor", {
+      topic: "analysis-current", created_at: at(-10),
+      evidence: [{ id: 2, source: "claude", session_id: "actor", created_at: at(-10), covered_through: at(-1), coverage_source_stamp: STAMP, coverage_source_revision: REVISION }],
+    }),
+  ]);
   test("a candidate with claims and no facts is still a session; a claim attaches to each session its evidence names", () => {
-    const s = liveSessions([cand("owner"), cand("actor")], [lane("actor", [["supabase/migrations/1.sql", -20]])], claims(), NOW);
+    const s = liveSessions([cand("owner"), cand("actor")], [lane("actor", [["supabase/migrations/1.sql", -20]])], constraintOnly(), NOW);
     expect(s.map((x) => [x.session.sessionId, x.claims.map((c) => c.id), x.writes.length])).toEqual([["actor", [], 1], ["owner", ["c1"], 0]]);
     // Facts at or after now are not visible (ts < now, as in the replay).
     expect(liveSessions([cand("actor")], [lane("actor", [["a/b/c.ts", 0], ["a/b/d.ts", 1]])], [], NOW)[0]!.writes).toEqual([]);
   });
 
+  test("coverage is the latest pre-now claim-publication cursor even when one claim repeats the session", () => {
+    const claims = parseClaimRows([row("c1", "constraint", CV, "owner", { evidence: [
+      { id: 1, source: "claude", session_id: "owner", created_at: at(-45), covered_through: at(-45), coverage_source_stamp: STAMP, coverage_source_revision: REVISION },
+      { id: 2, source: "claude", session_id: "owner", created_at: at(-5), covered_through: at(-5), coverage_source_stamp: STAMP, coverage_source_revision: REVISION },
+      { id: 3, source: "claude", session_id: "owner", created_at: at(-1), covered_through: at(1), coverage_source_stamp: STAMP, coverage_source_revision: REVISION },
+    ] })]);
+    const session = liveSessions([cand("owner")], [], claims, NOW)[0]!;
+    expect(session.claims).toHaveLength(1);
+    expect(session.analysisCoveredThrough).toBe(at(-5));
+    expect(session.claimCoveredThrough.get("c1")).toBe(at(-5));
+  });
+
+  test("a successful decision write cannot substitute for successful claim publication", () => {
+    const decision = parseClaimRows([row("d1", "decision", "An unrelated decision was published.", "actor")]);
+    const session = liveSessions([cand("actor")], [], decision, NOW)[0]!;
+    expect(session.analysisCoveredThrough).toBeNull();
+    expect(session.analysisCoverageSeen).toBe(false);
+    expect(session.claimCoveredThrough.get("d1")).toBe(at(-1));
+  });
+
   test("the live path gives the shared classifier's answer", () => {
-    const sessions = liveSessions([cand("owner"), cand("actor")], [lane("actor", [["supabase/migrations/1.sql", -20]])], claims(), NOW);
+    const sessions = liveSessions([cand("owner"), cand("actor")], [lane("actor", [["supabase/migrations/1.sql", -20]])], currentClaims(), NOW);
     const { advisories } = liveConflictAdvisories("ws", sessions, NOW);
     expect(advisories.map((a) => [a.kind, a.urgency, a.artifact, a.rows.map((r) => r.recipient.sessionId)])).toEqual([
       ["constraint_violation", "high", "supabase-migrations", ["actor", "owner"]],
@@ -75,8 +109,75 @@ describe("the live mapping onto the shared classifier", () => {
   });
 });
 
+describe("the live HIGH currentness cap", () => {
+  const run = (actorCoverage: number | null, ownerCoverage = -45, lastActivity = -5) => {
+    const claims = [row("c1", "constraint", CV, "owner", {
+      evidence: [{ id: 1, source: "claude", session_id: "owner", created_at: at(-45), covered_through: at(ownerCoverage), coverage_source_stamp: STAMP, coverage_source_revision: REVISION }],
+    })];
+    if (actorCoverage !== null) claims.push(row("m1", "intent", "Actor analysis is current.", "actor", {
+      topic: "analysis-current", created_at: at(-10),
+      evidence: [{ id: 2, source: "claude", session_id: "actor", created_at: at(-10), covered_through: at(actorCoverage), coverage_source_stamp: STAMP, coverage_source_revision: REVISION }],
+    }));
+    const sessions = liveSessions([
+      cand("owner", { lastActivityAt: at(lastActivity) }), cand("actor", { lastActivityAt: at(lastActivity) }),
+    ], [lane("actor", [["supabase/migrations/1.sql", -20]])], parseClaimRows(claims), NOW);
+    return { sessions, result: liveConflictAdvisories("ws", sessions, NOW) };
+  };
+
+  test("missing or stale action-side proof caps HIGH to LOW and counts the reason", () => {
+    const missing = run(null).result;
+    expect(missing.advisories.map((a) => a.urgency)).toEqual(["low"]);
+    expect(missing.stats).toMatchObject({ cappedActionMissing: 1, cappedActionStale: 0, cappedClaimMissing: 0, cappedClaimStale: 0 });
+    const stale = run(-30).result;
+    expect(stale.advisories.map((a) => a.urgency)).toEqual(["low"]);
+    expect(stale.stats).toMatchObject({ cappedActionMissing: 0, cappedActionStale: 1, cappedClaimMissing: 0, cappedClaimStale: 0 });
+  });
+
+  test("missing or stale cited-claim-side proof caps HIGH to LOW and counts the reason", () => {
+    const stale = run(-10, -60);
+    expect(stale.result.advisories.map((a) => a.urgency)).toEqual(["low"]);
+    expect(stale.result.stats).toMatchObject({ cappedActionMissing: 0, cappedActionStale: 0, cappedClaimMissing: 0, cappedClaimStale: 1 });
+    const missing = run(-10);
+    missing.sessions.find((s) => s.session.sessionId === "owner")!.claimCoveredThrough = new Map();
+    missing.sessions.find((s) => s.session.sessionId === "owner")!.claimCoverageSeen = new Set();
+    const result = liveConflictAdvisories("ws", missing.sessions, NOW);
+    expect(result.advisories.map((a) => a.urgency)).toEqual(["low"]);
+    expect(result.stats).toMatchObject({ cappedActionMissing: 0, cappedActionStale: 0, cappedClaimMissing: 1, cappedClaimStale: 0 });
+  });
+
+  test("both sides current through the relevant evidence keep HIGH; unrelated activity neither supplies nor blocks proof", () => {
+    const fresh = run(-10, -45, -1).result;
+    expect(fresh.advisories.map((a) => a.urgency)).toEqual(["high"]);
+    expect(fresh.stats).toMatchObject({ cappedActionMissing: 0, cappedActionStale: 0, cappedClaimMissing: 0, cappedClaimStale: 0 });
+    const unrelated = run(null, -45, -1).result;
+    expect(unrelated.advisories.map((a) => a.urgency)).toEqual(["low"]);
+    expect(unrelated.stats).toMatchObject({ cappedActionMissing: 1 });
+    expect(unrelated.advisories[0]!.advisoryId).toBe(fresh.advisories[0]!.advisoryId);
+  });
+
+  test("an out-of-order older claim publication is stale when its stored revision no longer matches the live source", () => {
+    const claims = parseClaimRows([
+      row("c1", "constraint", CV, "owner", { evidence: [{ id: 1, source: "claude", session_id: "owner", created_at: at(-45),
+        covered_through: at(-1), coverage_source_stamp: STAMP, coverage_source_revision: REVISION }] }),
+      row("m1", "intent", "Actor analysis is current.", "actor", { topic: "analysis-current", evidence: [{ id: 2,
+        source: "claude", session_id: "actor", created_at: at(-10), covered_through: at(-1), coverage_source_stamp: STAMP,
+        coverage_source_revision: REVISION }] }),
+    ]);
+    const revisions = new Map([
+      ["claude\u0000owner", REVISION], ["claude\u0000actor", "b".repeat(64)],
+    ]);
+    const sessions = rawLiveSessions([cand("owner"), cand("actor")],
+      [lane("actor", [["supabase/migrations/1.sql", -20]])], claims, NOW, revisions);
+    const result = liveConflictAdvisories("ws", sessions, NOW);
+    expect(result.advisories.map((a) => a.urgency)).toEqual(["low"]);
+    expect(result.stats).toMatchObject({ cappedActionMissing: 0, cappedActionStale: 1, cappedClaimMissing: 0, cappedClaimStale: 0 });
+  });
+});
+
 describe("a claim shared by both sessions (live)", () => {
-  const evidence = (...xs: Array<[string, number]>) => xs.map(([session, min], i) => ({ id: i + 1, source: "claude", session_id: session, created_at: at(min) }));
+  const evidence = (...xs: Array<[string, number]>) => xs.map(([session, min], i) => ({
+    id: i + 1, source: "claude", session_id: session, created_at: at(min), covered_through: at(-1), coverage_source_stamp: STAMP, coverage_source_revision: REVISION,
+  }));
   test("a shared intent is agreement: excluded from both sides as shared, never cited", () => {
     const both = row("i1", "intent", "Add pagination to the list route in supabase/migrations.", "owner", { evidence: evidence(["owner", -60], ["actor", -55]) });
     const sessions = liveSessions([cand("owner"), cand("actor")], [lane("owner", [["supabase/migrations/0.sql", -40]]), lane("actor", [["supabase/migrations/1.sql", -20]])],
@@ -114,7 +215,9 @@ describe("a claim shared by both sessions (live)", () => {
 });
 
 describe("a claim's time is per session (H1)", () => {
-  const ev = (session: string, min: number, id = 1) => ({ id, source: "claude", session_id: session, created_at: at(min) });
+  const ev = (session: string, min: number, id = 1) => ({
+    id, source: "claude", session_id: session, created_at: at(min), covered_through: at(-1), coverage_source_stamp: STAMP, coverage_source_revision: REVISION,
+  });
   test("a sole holder keeps observed_at; on a record with several holders each session gets its own evidence time", () => {
     const [solo] = parseClaimRows([row("s1", "intent", "x in supabase/migrations", "fnd", { observed_at: at(-50), evidence: [ev("fnd", -45), ev("fnd", -30, 2)] })]);
     expect(claimTimeFor(solo!, "claude", "fnd")).toBe(at(-50));
