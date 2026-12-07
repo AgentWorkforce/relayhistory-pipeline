@@ -395,3 +395,27 @@ test("turn-fence registration control is strict and independently default-off", 
       .toBe("private_ingest_live_cutover");
   }
 });
+
+
+test("the guarded release accepts and reads back the marker stop at the current rollout phase", () => {
+  const env = "PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER";
+  const name = "INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER";
+  expect(PRIVATE_INGEST_CUTOVER_KEYS).toContain("httpAdmissionStoppedByMarker");
+  expect(privateIngestCutoverFromEnv({ [env]: "" })).toEqual({});
+  for (const bad of ["TRUE", " true", "false", "1"])
+    expect(code(() => privateIngestCutoverFromEnv({ [env]: bad }))).toBe("private_ingest_profile_stopped_by_marker");
+
+  const phase = "baseline-drain";
+  const explicit = { httpAdmissionStoppedOrgs: [ORG_A] };
+  const off = at(phase, explicit);
+  const on = at(phase, { ...explicit, ...privateIngestCutoverFromEnv({ [env]: "true" }) });
+  expect(privateIngestReleasePhase(on)).toBe(phase);
+  expect(sessionIngestVars(on.sessionIngest)).toEqual({ ...sessionIngestVars(off.sessionIngest), [name]: "true" });
+  const before = live(off), after = live(on);
+  expect(privateIngestTransitionReadback(on, before.active, before.version)).toMatchObject({ from: phase, to: phase });
+  expect(privateIngestTransitionReadback(on, after.active, after.version)).toMatchObject({ from: phase, to: phase });
+  expect(privateIngestVersionReadback(on, after.active, after.version)).toMatchObject({ phase });
+  const invalid = live(off, [{ name, type: "plain_text", text: "TRUE" }]);
+  expect(code(() => privateIngestTransitionReadback(on, invalid.active, invalid.version))).toBe("private_ingest_live_cutover");
+  expect(readFileSync(".github/workflows/deploy-private-ingest-worker.yml", "utf8")).toContain(`${env}: \${{ vars.${env} }}`);
+});
