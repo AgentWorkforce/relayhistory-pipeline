@@ -95,6 +95,8 @@ describe("presignGet", () => {
     };
     const cases: Array<[number, { header?: string; body?: string }, string, string]> = [
       [403, { header: SENSITIVE }, "unauthorized", "(HTTP 403)"],                                         // free-text header dropped
+      [403, { header: "SensitiveLettersOnlyValue" }, "unauthorized", "(HTTP 403)"],                       // unknown letters-only header dropped
+      [403, { body: "<Error><Code>SensitiveLettersOnlyValue</Code></Error>" }, "unauthorized", "(HTTP 403)"],  // unknown letters-only XML dropped
       [403, { body: `<Error><Code>${SENSITIVE}</Code><Message>${SENSITIVE}</Message></Error>` }, "unauthorized", "(HTTP 403)"],
       [400, { body: SENSITIVE }, "backend", "(HTTP 400)"],                                                // not XML
       [400, { header: "InvalidHeaderValue", body: `<Error><Message>${SENSITIVE}</Message></Error>` }, "backend", "(HTTP 400, InvalidHeaderValue)"],
@@ -106,7 +108,7 @@ describe("presignGet", () => {
       const err = await refuse(status, refusal);
       expect([err.code, err.status, err.retryable]).toEqual([kind, status, kind === "transient"]);
       expect(err.message).toContain(want);
-      for (const leak of ["SENSITIVE", "example.com", "eyJhbGciOi", "synthetic-access-token"]) expect(err.message).not.toContain(leak);
+      for (const leak of ["SENSITIVE", "Sensitive", "example.com", "eyJhbGciOi", "synthetic-access-token"]) expect(err.message).not.toContain(leak);
     }
   });
 
