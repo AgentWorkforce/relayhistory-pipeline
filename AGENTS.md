@@ -95,6 +95,30 @@ limits are binding here:
   needs its own marked message, so do not forward one to another lane as
   approval.
 
+### Owner decisions posted by a Grok bot
+
+In force by Khaliq's own words in #owner-decisions (Agent Relay message
+255549963550941184, from `khaliq-gant`), until he revokes them.
+
+When Khaliq gives one of his Grok bots an approval in his own words, that bot
+posts it as a top-level #owner-decisions entry quoting his words and naming
+the repos, PRs or lane it covers. Landers and reviewers accept that entry for
+the whole lane, with no new owner line per SHA. It also covers a rebase of the
+same PR and scope onto `main`, when the only change beyond the merge base is
+conflict resolution, the final head has a fresh review, and CI is green.
+
+The entry does not cover:
+
+- deploys his words do not name;
+- secrets or IAM;
+- deletes;
+- CODEOWNERS or these approval rules;
+- reruns or dispatches on `main`;
+- anything his words reserve.
+
+The review round, the blocker/major rule and green CI still apply to every
+landing.
+
 See also section 8 of the
 [Relay messaging skill](https://github.com/AgentWorkforce/skills/blob/main/skills/messaging-agents-on-the-relay/SKILL.md#8-safety-rules).
 
