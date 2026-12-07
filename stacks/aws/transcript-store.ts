@@ -14,7 +14,8 @@
  *                        into its own SSE-KMS bucket (the trail key policy from hardening.ts)
  *   IAM users            writer (the RelayHistory Worker), reader (the indexer), eraser (the purge job),
  *                        srv-writer (the relayhistory-api Worker's live writer: `m=srv_*` sessions,
- *                        live-sessions/, live-batches/, SSE-KMS headers required, no delete, no list).
+ *                        live-sessions/, live-batches/, SSE-KMS headers required, no delete, no list;
+ *                        reads, never writes, the fence-authority markers: fenceAuthorityMarkerObjects).
  *                        Users, not roles: a Cloudflare Worker cannot assume a role. No access keys
  *                        are declared here: Alchemy state is plaintext, so keys are created out of
  *                        band straight into 1Password (sessions-pipeline-cloud:hosted-ops/preserved/runbooks/sessions-prod-transcript-store.md).
@@ -358,10 +359,34 @@ export const srvWriterObjects = (bucketArn: string, inboxAuthorityKeyRoot?: stri
 
 /**
  * The per-org fence-authority markers the ingest Worker reads (bridge-by-marker, decision 0005): GetObject only, on
- * `<bucket>/96bulls/.ledger/fence-authority/*.json` (each org's own marker and the `.stop.json` deployment stop). Not
- * the deployment-wide `.ledger/fence-authority.json`, and no write: markers are written by an operator, never here.
+ * `<bucket>/96bulls/.ledger/fence-authority/*.json`. The Worker GETs exactly `fence-authority/<org>.json` for the
+ * signed org, an org id that never starts with a dot (http-admission-stop.ts ORG and httpAdmissionStoppedByMarker;
+ * ledger-s3.ts orgFenceAuthorityKey). It never reads `.stop.json` or `.ledger-home.json`, but the pattern also matches
+ * those two dot-named operator markers: IAM cannot exclude a leading dot without a Deny statement, and the srv-writer
+ * is an IAM user whose inline policies share a 2,048-character cap with no room for one (SRV_WRITER_POLICY_MAX_CHARS).
+ * Reading them is harmless: they hold no tenant data or secret (ledger-s3.ts FenceAuthorityStopDoc, ledger-store.ts
+ * LedgerHomeDoc), the prefix was laid out for every ledger reader to GET (ledger-store.ts ledgerHomeKey, ledger-s3.ts
+ * fenceAuthorityStopKey), and the user's ListBucket already shows their names. Not the deployment-wide
+ * `.ledger/fence-authority.json`, nothing else under `.ledger`, and no write: markers are written by an operator.
  */
 export const fenceAuthorityMarkerObjects = (bucketArn: string) => [`${bucketArn}/${TENANT_KEY_BASE}/.ledger/fence-authority/*.json`];
+
+/** How many of srvWriterObjects are the live prefixes (srv_ machines, live-sessions, live-batches); the rest are inbox roots. */
+const SRV_WRITER_LIVE_PREFIXES = 3;
+/**
+ * The srv-writer's ReadLiveObjects resources: its live objects (srvWriterObjects) with the fence-authority markers
+ * inserted after the three live prefixes and before any inbox authority roots, so the dormant-to-enabled inbox
+ * expansion still only appends. Reads only: WriteLiveObjectsSseKmsOnly keeps srvWriterObjects.
+ */
+export const srvWriterReadObjects = (bucketArn: string, inboxAuthorityKeyRoot?: string) => {
+  const objects = srvWriterObjects(bucketArn, inboxAuthorityKeyRoot);
+  return [...objects.slice(0, SRV_WRITER_LIVE_PREFIXES), ...fenceAuthorityMarkerObjects(bucketArn), ...objects.slice(SRV_WRITER_LIVE_PREFIXES)];
+};
+/**
+ * IAM's cap on an IAM user's inline policies, in characters without whitespace, summed over the user's inline
+ * policies (PutUserPolicy answers LimitExceeded above it). The srv-writer holds one inline policy (`transcripts`).
+ */
+export const SRV_WRITER_POLICY_MAX_CHARS = 2048;
 
 /**
  * Inputs a transcript-store stage must not carry: it is S3 only (decision 0001),
@@ -441,6 +466,7 @@ export type TranscriptStorePlanPhase =
   | "srv-writer addition"
   | "srv-writer propagation recovery"
   | "srv-writer inbox policy update"
+  | "srv-writer marker read update"
   | "post-apply"
   | "session pipeline rollout"
   | "session pipeline update"
@@ -728,6 +754,8 @@ const TRANSCRIPT_PLAN_PHASES: ReadonlyArray<{ name: TranscriptStorePlanPhase; ac
   { name: "srv-writer propagation recovery", actions: { "transcripts-key": "update" } },
   // Default-off inbox authority activation changes only the existing srv-writer's inline policy.
   // The detailed plan must add exactly the two reviewed object roots to both Get and Put.
+  // The same lone update is also the fence-authority marker read ("srv-writer marker read update"):
+  // srvWriterPolicyUpdatePhase tells the two apart and holds each to its exact diff.
   { name: "srv-writer inbox policy update", actions: { "transcript-srv-writer": "update" } },
   { name: "post-apply", actions: {} },
 ];
@@ -1006,10 +1034,8 @@ export function assertTranscriptStorePlanContract(planText: string, capture: Tra
   }
   const withPipeline = SESSION_PIPELINE_RESOURCES.some((r) => compact.operations.has(r));
   const changes = [...compact.operations].filter(([, action]) => action !== "noop");
-  if (withPipeline && changes.length === 1 && changes[0]![0] === "transcript-srv-writer" && changes[0]![1] === "update") {
-    assertSrvWriterInboxPolicyDiff(capture.detailedPlanText, refuse);
-    return "srv-writer inbox policy update";
-  }
+  if (withPipeline && changes.length === 1 && changes[0]![0] === "transcript-srv-writer" && changes[0]![1] === "update")
+    return srvWriterPolicyUpdatePhase(capture.detailedPlanText, refuse);
   if (withPipeline) {
     if (SESSION_PIPELINE_RESOURCES.every((r) => compact.operations.get(r) === "noop") && TRANSCRIPT_RESOURCES.every((r) => compact.operations.get(r) === "noop"))
       return "post-apply";
@@ -1028,7 +1054,7 @@ export function assertTranscriptStorePlanContract(planText: string, capture: Tra
     return refuse(`action set does not match initial, recovery, exact two-policy remediation, srv-writer addition/recovery/inbox-policy update, or post-apply phase: ${changes.join(", ") || "(none)"}`);
   }
   if (phase.name === "srv-writer propagation recovery") assertSrvWriterRecoveryDiff(capture.detailedPlanText, capture.stateSnapshotText, refuse);
-  if (phase.name === "srv-writer inbox policy update") assertSrvWriterInboxPolicyDiff(capture.detailedPlanText, refuse);
+  if (phase.name === "srv-writer inbox policy update") return srvWriterPolicyUpdatePhase(capture.detailedPlanText, refuse);
   return phase.name;
 }
 
@@ -1637,15 +1663,12 @@ function detailedBlock(lines: readonly string[], resource: string): string[] {
   return end < 0 ? rest : rest.slice(0, end);
 }
 
-/**
- * The one permitted srv-writer policy expansion. The rendered diff must add the
- * same reviewed authority and candidate object ARNs once to Get and once to
- * Put, without removing or changing any other property/action/condition.
- */
-function assertSrvWriterInboxPolicyDiff(detailedPlanText: string, refuse: (why: string) => never): void {
-  const label = "srv-writer inbox policy update";
+type SrvWriterStatementLine = { index: number; value: string };
+type SrvWriterStatementShape = { sid: string; effect: string; actions: string[]; resources: SrvWriterStatementLine[] };
+
+/** The srv-writer update's rendered old (`  - `) and new (`  + `) policy lines, from Alchemy's native diff. */
+function srvWriterPolicyDiffSides(detailedPlanText: string, label: string, refuse: (why: string) => never): { oldLines: string[]; newLines: string[] } {
   const block = detailedBlock(detailedPlanText.split(/\r?\n/), "transcript-srv-writer");
-  const indent = (line: string) => line.search(/\S|$/);
   const marked = block.map((line, index) => {
     const change = /^  ([+-]) (.*)$/.exec(line);
     return change ? { index, kind: change[1]!, payload: change[2]! } : undefined;
@@ -1654,74 +1677,98 @@ function assertSrvWriterInboxPolicyDiff(detailedPlanText: string, refuse: (why: 
   const newLines = marked.filter(({ kind }) => kind === "+").map(({ payload }) => payload);
   if (oldLines.length === 0 || newLines.length === 0)
     refuse(`${label}: expected Alchemy's native old/new policy statement diff`);
+  return { oldLines, newLines };
+}
 
-  type StatementLine = { index: number; value: string };
-  type StatementShape = {
-    sid: string;
-    effect: string;
-    actions: string[];
-    resources: StatementLine[];
-  };
-  const parseStatements = (lines: string[], side: "old" | "new"): StatementShape[] => {
-    const starts = lines.map((line, index) => {
-      const action = /^(\s*)-\s+Action:\s*$/.exec(line);
-      return action ? { index, indent: action[1]!.length } : undefined;
-    }).filter((entry): entry is { index: number; indent: number } => entry !== undefined);
-    const statementIndent = Math.min(...starts.map(({ indent: width }) => width));
-    if (!Number.isFinite(statementIndent)) refuse(`${label}: ${side} policy has no native Statement array`);
-    if (starts.some(({ indent: width }) => width !== statementIndent))
-      refuse(`${label}: ${side} policy has a nested Action masquerading as a statement`);
-    const propertyIndent = statementIndent + 2;
-    const statements = starts.map((start, ordinal): StatementShape => {
-      const end = starts[ordinal + 1]?.index ?? lines.length;
-      const body = lines.slice(start.index, end).map((line, offset) => ({ line, index: start.index + offset }));
-      const direct = (pattern: RegExp) => body.filter(({ line }) => indent(line) === propertyIndent && pattern.test(line));
-      const sidFields = body.filter(({ line }) => /^\s*Sid:\s+/.test(line));
-      if (sidFields.some(({ line }) => indent(line) !== propertyIndent))
-        refuse(`${label}: ${side} policy has a nested Sid field`);
-      const sids = direct(/^\s*Sid:\s+([A-Za-z][A-Za-z0-9]*)\s*$/);
-      if (sids.length !== 1) refuse(`${label}: ${side} statement must have exactly one direct Sid`);
-      const sid = /^\s*Sid:\s+([A-Za-z][A-Za-z0-9]*)\s*$/.exec(sids[0]!.line)![1]!;
-      const effects = direct(/^\s*Effect:\s+(Allow|Deny)\s*$/);
-      if (effects.length !== 1) refuse(`${label}: ${side} ${sid} must have exactly one direct Effect`);
-      const effect = /^\s*Effect:\s+(Allow|Deny)\s*$/.exec(effects[0]!.line)![1]!;
-      const actionEndOffset = lines.slice(start.index + 1, end).findIndex((line) => indent(line) <= propertyIndent);
-      const actionEnd = actionEndOffset < 0 ? end : start.index + 1 + actionEndOffset;
-      const actions = lines.slice(start.index + 1, actionEnd)
-        .filter((line) => indent(line) === propertyIndent + 2)
-        .map((line) => /^\s*-\s+(\S+)\s*$/.exec(line)?.[1])
-        .filter((value): value is string => value !== undefined);
-      if (actions.length === 0) refuse(`${label}: ${side} ${sid} has no direct Action values`);
-      const resources = direct(/^\s*Resource:\s*$/);
-      if (resources.length !== 1) refuse(`${label}: ${side} ${sid} must have exactly one direct Resource`);
-      const resourceStart = resources[0]!.index;
-      const resourceEndOffset = lines.slice(resourceStart + 1, end).findIndex((line) => indent(line) <= propertyIndent);
-      const resourceEnd = resourceEndOffset < 0 ? end : resourceStart + 1 + resourceEndOffset;
-      const resourceValues = lines.slice(resourceStart + 1, resourceEnd).map((line, offset) => ({ line, index: resourceStart + 1 + offset }))
-        .filter(({ line }) => indent(line) === propertyIndent + 2)
-        .map(({ line, index }) => ({ index, value: /^\s*-\s+(\S+)\s*$/.exec(line)?.[1] }))
-        .filter((entry): entry is StatementLine => entry.value !== undefined);
-      if (resourceValues.length === 0) refuse(`${label}: ${side} ${sid} has no direct Resource values`);
-      return { sid, effect, actions, resources: resourceValues };
-    });
-    if (new Set(statements.map(({ sid }) => sid)).size !== statements.length)
-      refuse(`${label}: ${side} policy statement Sids must be unique`);
-    return statements;
-  };
+/** One side's statements: each one's direct Sid, Effect, Action values and Resource values (with their line indexes). */
+function parseSrvWriterStatements(lines: string[], side: "old" | "new", label: string, refuse: (why: string) => never): SrvWriterStatementShape[] {
+  const indent = (line: string) => line.search(/\S|$/);
+  const starts = lines.map((line, index) => {
+    const action = /^(\s*)-\s+Action:\s*$/.exec(line);
+    return action ? { index, indent: action[1]!.length } : undefined;
+  }).filter((entry): entry is { index: number; indent: number } => entry !== undefined);
+  const statementIndent = Math.min(...starts.map(({ indent: width }) => width));
+  if (!Number.isFinite(statementIndent)) refuse(`${label}: ${side} policy has no native Statement array`);
+  if (starts.some(({ indent: width }) => width !== statementIndent))
+    refuse(`${label}: ${side} policy has a nested Action masquerading as a statement`);
+  const propertyIndent = statementIndent + 2;
+  const statements = starts.map((start, ordinal): SrvWriterStatementShape => {
+    const end = starts[ordinal + 1]?.index ?? lines.length;
+    const body = lines.slice(start.index, end).map((line, offset) => ({ line, index: start.index + offset }));
+    const direct = (pattern: RegExp) => body.filter(({ line }) => indent(line) === propertyIndent && pattern.test(line));
+    const sidFields = body.filter(({ line }) => /^\s*Sid:\s+/.test(line));
+    if (sidFields.some(({ line }) => indent(line) !== propertyIndent))
+      refuse(`${label}: ${side} policy has a nested Sid field`);
+    const sids = direct(/^\s*Sid:\s+([A-Za-z][A-Za-z0-9]*)\s*$/);
+    if (sids.length !== 1) refuse(`${label}: ${side} statement must have exactly one direct Sid`);
+    const sid = /^\s*Sid:\s+([A-Za-z][A-Za-z0-9]*)\s*$/.exec(sids[0]!.line)![1]!;
+    const effects = direct(/^\s*Effect:\s+(Allow|Deny)\s*$/);
+    if (effects.length !== 1) refuse(`${label}: ${side} ${sid} must have exactly one direct Effect`);
+    const effect = /^\s*Effect:\s+(Allow|Deny)\s*$/.exec(effects[0]!.line)![1]!;
+    const actionEndOffset = lines.slice(start.index + 1, end).findIndex((line) => indent(line) <= propertyIndent);
+    const actionEnd = actionEndOffset < 0 ? end : start.index + 1 + actionEndOffset;
+    const actions = lines.slice(start.index + 1, actionEnd)
+      .filter((line) => indent(line) === propertyIndent + 2)
+      .map((line) => /^\s*-\s+(\S+)\s*$/.exec(line)?.[1])
+      .filter((value): value is string => value !== undefined);
+    if (actions.length === 0) refuse(`${label}: ${side} ${sid} has no direct Action values`);
+    const resources = direct(/^\s*Resource:\s*$/);
+    if (resources.length !== 1) refuse(`${label}: ${side} ${sid} must have exactly one direct Resource`);
+    const resourceStart = resources[0]!.index;
+    const resourceEndOffset = lines.slice(resourceStart + 1, end).findIndex((line) => indent(line) <= propertyIndent);
+    const resourceEnd = resourceEndOffset < 0 ? end : resourceStart + 1 + resourceEndOffset;
+    const resourceValues = lines.slice(resourceStart + 1, resourceEnd).map((line, offset) => ({ line, index: resourceStart + 1 + offset }))
+      .filter(({ line }) => indent(line) === propertyIndent + 2)
+      .map(({ line, index }) => ({ index, value: /^\s*-\s+(\S+)\s*$/.exec(line)?.[1] }))
+      .filter((entry): entry is SrvWriterStatementLine => entry.value !== undefined);
+    if (resourceValues.length === 0) refuse(`${label}: ${side} ${sid} has no direct Resource values`);
+    return { sid, effect, actions, resources: resourceValues };
+  });
+  if (new Set(statements.map(({ sid }) => sid)).size !== statements.length)
+    refuse(`${label}: ${side} policy statement Sids must be unique`);
+  return statements;
+}
 
-  const oldStatements = parseStatements(oldLines, "old");
-  const newStatements = parseStatements(newLines, "new");
-  const one = (statements: StatementShape[], sid: string, side: "old" | "new") => {
+/**
+ * A lone srv-writer policy update is one of two reviewed changes, each judged alone and exactly. The dormant-to-enabled
+ * inbox expansion always appends the fixed candidate root, so a diff whose new side names that root more often than its
+ * old side is the inbox expansion (assertSrvWriterInboxPolicyDiff, unchanged). Every other srv-writer update is held to
+ * the fence-authority marker read (assertSrvWriterMarkerReadDiff), which admits one appended resource and nothing else.
+ */
+function srvWriterPolicyUpdatePhase(detailedPlanText: string, refuse: (why: string) => never): "srv-writer inbox policy update" | "srv-writer marker read update" {
+  const lines = detailedBlock(detailedPlanText.split(/\r?\n/), "transcript-srv-writer");
+  const candidate = `${transcriptNames(TRANSCRIPT_STAGE, TRANSCRIPT_ACCOUNT_ID).bucketArn}/${INBOX_CANDIDATE_KEY_ROOT}/*`;
+  const mentions = (mark: "+" | "-") => lines.filter((line) => line.startsWith(`  ${mark} `) && line.includes(candidate)).length;
+  if (mentions("+") > mentions("-")) {
+    assertSrvWriterInboxPolicyDiff(detailedPlanText, refuse);
+    return "srv-writer inbox policy update";
+  }
+  assertSrvWriterMarkerReadDiff(detailedPlanText, refuse);
+  return "srv-writer marker read update";
+}
+
+/**
+ * The one permitted srv-writer policy expansion. The rendered diff must add the
+ * same reviewed authority and candidate object ARNs once to Get and once to
+ * Put, without removing or changing any other property/action/condition.
+ * ReadLiveObjects' baseline carries the fence-authority markers (srvWriterReadObjects):
+ * the marker read lands first, alone (assertSrvWriterMarkerReadDiff).
+ */
+function assertSrvWriterInboxPolicyDiff(detailedPlanText: string, refuse: (why: string) => never): void {
+  const label = "srv-writer inbox policy update";
+  const { oldLines, newLines } = srvWriterPolicyDiffSides(detailedPlanText, label, refuse);
+  const oldStatements = parseSrvWriterStatements(oldLines, "old", label, refuse);
+  const newStatements = parseSrvWriterStatements(newLines, "new", label, refuse);
+  const one = (statements: SrvWriterStatementShape[], sid: string, side: "old" | "new") => {
     const matches = statements.filter((statement) => statement.sid === sid);
     if (matches.length !== 1) refuse(`${label}: expected exactly one ${side} ${sid} statement`);
     return matches[0]!;
   };
 
   const bucketArn = transcriptNames(TRANSCRIPT_STAGE, TRANSCRIPT_ACCOUNT_ID).bucketArn;
-  const baseline = srvWriterObjects(bucketArn);
   const addedResourceIndexes = new Set<number>();
   let authority: string | undefined;
-  const verifyTarget = (sid: string, action: string) => {
+  const verifyTarget = (sid: string, action: string, baseline: readonly string[]) => {
     const oldStatement = one(oldStatements, sid, "old");
     const newStatement = one(newStatements, sid, "new");
     if (oldStatement.effect !== "Allow" || newStatement.effect !== "Allow")
@@ -1744,8 +1791,8 @@ function assertSrvWriterInboxPolicyDiff(detailedPlanText: string, refuse: (why: 
     addedResourceIndexes.add(newStatement.resources[baseline.length]!.index);
     addedResourceIndexes.add(newStatement.resources[baseline.length + 1]!.index);
   };
-  verifyTarget("ReadLiveObjects", "s3:GetObject");
-  verifyTarget("WriteLiveObjectsSseKmsOnly", "s3:PutObject");
+  verifyTarget("ReadLiveObjects", "s3:GetObject", srvWriterReadObjects(bucketArn));
+  verifyTarget("WriteLiveObjectsSseKmsOnly", "s3:PutObject", srvWriterObjects(bucketArn));
   if (addedResourceIndexes.size !== 4)
     refuse(`${label}: expected exactly four appended resource lines`);
   const newWithoutAdditions = newLines.filter((_, index) => !addedResourceIndexes.has(index));
@@ -1758,6 +1805,47 @@ function assertSrvWriterInboxPolicyDiff(detailedPlanText: string, refuse: (why: 
   const keyRoot = line.slice(prefix.length, -2);
   if (!validInboxAuthorityKeyRoot(keyRoot))
     refuse(`${label}: the authority resource is not an isolated reviewed key root`);
+}
+
+/**
+ * The srv-writer's fence-authority marker read (bridge-by-marker, decision 0005), alone. The rendered diff must add
+ * exactly one line: the marker resource (fenceAuthorityMarkerObjects, `<bucket>/96bulls/.ledger/fence-authority/*.json`)
+ * into ReadLiveObjects (Allow, exactly s3:GetObject before and after), right after its three live prefixes, the place
+ * srvWriterReadObjects puts it. The old policy must not grant it anywhere, the statements and their order are the same
+ * on both sides, and the new policy with that one line removed is the old policy line for line: no other statement,
+ * action, resource, condition, Sid or Version changes, whether the inbox expansion is dormant or already enabled.
+ * Any other srv-writer update (a wider pattern, another action, an extra resource, the marker in the write statement)
+ * is refused here. Another principal cannot ride along: the phase is a lone `transcript-srv-writer` update.
+ */
+function assertSrvWriterMarkerReadDiff(detailedPlanText: string, refuse: (why: string) => never): void {
+  const label = "srv-writer marker read update";
+  const { oldLines, newLines } = srvWriterPolicyDiffSides(detailedPlanText, label, refuse);
+  const oldStatements = parseSrvWriterStatements(oldLines, "old", label, refuse);
+  const newStatements = parseSrvWriterStatements(newLines, "new", label, refuse);
+  if (JSON.stringify(oldStatements.map(({ sid }) => sid)) !== JSON.stringify(newStatements.map(({ sid }) => sid)))
+    refuse(`${label}: the policy must keep exactly the same statements in the same order`);
+  const bucketArn = transcriptNames(TRANSCRIPT_STAGE, TRANSCRIPT_ACCOUNT_ID).bucketArn;
+  const [marker] = fenceAuthorityMarkerObjects(bucketArn) as [string];
+  if (oldLines.some((line) => line.includes("/.ledger/")))
+    refuse(`${label}: the live policy already grants a .ledger resource`);
+  const [oldRead] = oldStatements.filter(({ sid }) => sid === "ReadLiveObjects");
+  const [newRead] = newStatements.filter(({ sid }) => sid === "ReadLiveObjects");
+  if (!oldRead || !newRead) return refuse(`${label}: expected exactly one ReadLiveObjects statement on both sides`);
+  for (const statement of [oldRead, newRead]) {
+    if (statement.effect !== "Allow") refuse(`${label}: ReadLiveObjects must remain Effect Allow`);
+    if (statement.actions.length !== 1 || statement.actions[0] !== "s3:GetObject") refuse(`${label}: ReadLiveObjects must remain exactly action s3:GetObject`);
+  }
+  const live = srvWriterObjects(bucketArn);
+  const oldResources = oldRead.resources.map(({ value }) => value);
+  const newResources = newRead.resources.map(({ value }) => value);
+  if (JSON.stringify(oldResources.slice(0, live.length)) !== JSON.stringify(live))
+    refuse(`${label}: old ReadLiveObjects resources do not start with the srv-writer live prefixes`);
+  const expected = [...oldResources.slice(0, live.length), marker, ...oldResources.slice(live.length)];
+  if (JSON.stringify(newResources) !== JSON.stringify(expected))
+    refuse(`${label}: new ReadLiveObjects must insert exactly ${marker} after the live prefixes`);
+  const added = newRead.resources[live.length]!.index;
+  if (newLines.length !== oldLines.length + 1 || JSON.stringify(newLines.filter((_, index) => index !== added)) !== JSON.stringify(oldLines))
+    refuse(`${label}: the policy changes more than the one reviewed Resource addition`);
 }
 
 /** Whether the detailed plan's `session-pipeline` update block is exactly "no declared property changes". */
@@ -2347,10 +2435,12 @@ export function transcriptSrvWriterPolicy(i: { bucketArn: string; accountId: str
   return {
     Version: "2012-10-17" as const,
     Statement: [
-      { Sid: "ReadLiveObjects", Effect: "Allow" as const, Action: ["s3:GetObject"], Resource: objects },
-      // Read-only, scoped to the marker prefix: a denied marker GET makes the Worker answer 503 on the signed upload
-      // routes once INGEST bridge-by-marker is on, so the grant must be live before that flag is.
-      { Sid: "ReadFenceAuthorityMarkers", Effect: "Allow" as const, Action: ["s3:GetObject"], Resource: fenceAuthorityMarkerObjects(i.bucketArn) },
+      // Reads also cover the per-org fence-authority markers (fenceAuthorityMarkerObjects): a denied marker GET makes the
+      // Worker answer 503 on the signed upload routes once INGEST bridge-by-marker is on, so the grant must be live
+      // before that flag is. One appended resource, not its own statement: a separate statement does not fit the IAM
+      // user's 2,048-character inline policy cap (SRV_WRITER_POLICY_MAX_CHARS). The plan contract admits the change
+      // alone (assertSrvWriterMarkerReadDiff).
+      { Sid: "ReadLiveObjects", Effect: "Allow" as const, Action: ["s3:GetObject"], Resource: srvWriterReadObjects(i.bucketArn, i.inboxAuthorityKeyRoot) },
       {
         Sid: "WriteLiveObjectsSseKmsOnly",
         Effect: "Allow" as const,
