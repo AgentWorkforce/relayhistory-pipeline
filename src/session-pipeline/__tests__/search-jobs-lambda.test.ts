@@ -18,7 +18,10 @@ const SECRET = JSON.stringify({ hoopdb_url: "postgresql://synthetic.invalid/fixt
 /** Every statement any path sends, through the pool and through transactions. */
 function recordingDb() {
   const sql: string[] = [];
-  const tx: SqlExecutor = { async query<R>(text: string) { sql.push(text); return { rows: [] as R[] }; } };
+  const tx: SqlExecutor = { async query<R>(text: string) {
+    sql.push(text);
+    return { rows: (text.includes("work_group_evidence_catch_up_v1") ? [{ visited: 2, enqueued: 2, skipped: 0 }] : []) as R[] };
+  } };
   const db = { ...tx, pool: undefined, end: async () => {} } as unknown as HoopDb;
   const transact: SearchIndexDeps["transact"] = (work) => work(tx);
   return { sql, db, transact };
@@ -77,6 +80,18 @@ describe("flag parsing", () => {
       expect(() => lambdaEnv({ ...BASE, SEARCH_INDEX_ENABLED: "1", SEARCH_JOBS_ENABLED: "1", SEARCH_JOBS_CLAIM: claim })).toThrow("SEARCH_JOBS_CLAIM");
   });
 
+  test("the evidence catch-up is exact-true, bounded, and requires the normal search-job mode", () => {
+    expect(lambdaEnv({ ...BASE, SEARCH_INDEX_ENABLED: "1", SEARCH_JOBS_ENABLED: "1", SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED: "true" }).searchJobs)
+      .toEqual({ claim: 5, evidenceCatchUp: { limit: 100 } });
+    expect(lambdaEnv({ ...BASE, SEARCH_INDEX_ENABLED: "1", SEARCH_JOBS_ENABLED: "1", SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED: "true", SEARCH_JOBS_EVIDENCE_CATCH_UP_LIMIT: "500" }).searchJobs)
+      .toEqual({ claim: 5, evidenceCatchUp: { limit: 500 } });
+    for (const value of ["1", "TRUE", " true ", "yes"])
+      expect(() => lambdaEnv({ ...BASE, SEARCH_INDEX_ENABLED: "1", SEARCH_JOBS_ENABLED: "1", SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED: value })).toThrow("must be true or false");
+    expect(() => lambdaEnv({ ...BASE, SEARCH_INDEX_ENABLED: "1", SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED: "true" })).toThrow("needs SEARCH_JOBS_ENABLED=1");
+    for (const limit of ["0", "501", "2.5", "x"])
+      expect(() => lambdaEnv({ ...BASE, SEARCH_INDEX_ENABLED: "1", SEARCH_JOBS_ENABLED: "1", SEARCH_JOBS_EVIDENCE_CATCH_UP_LIMIT: limit })).toThrow("SEARCH_JOBS_EVIDENCE_CATCH_UP_LIMIT");
+  });
+
   test("SEARCH_WAKE_ENQUEUE=1 turns the writer on; anything but 1/0/unset refuses init", () => {
     const env = lambdaEnv({ ...BASE, SEARCH_WAKE_ENQUEUE: "1" });
     expect(env.searchWakeEnqueue).toBe(true);
@@ -88,9 +103,10 @@ describe("flag parsing", () => {
 describe("flags on: the stage-specific loop", () => {
   test("the batch's follow-on claims search-index jobs once after the batch; the schedule does the same", async () => {
     process.env.SEARCH_JOBS_ENABLED = "1";
+    process.env.SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED = "true";
     const { sql, db, transact } = recordingDb();
     const rt = {
-      env: lambdaEnv({ ...BASE, SEARCH_INDEX_ENABLED: "1", SEARCH_JOBS_ENABLED: "1", SEARCH_JOBS_CLAIM: "3" }),
+      env: lambdaEnv({ ...BASE, SEARCH_INDEX_ENABLED: "1", SEARCH_JOBS_ENABLED: "1", SEARCH_JOBS_CLAIM: "3", SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED: "true", SEARCH_JOBS_EVIDENCE_CATCH_UP_LIMIT: "7" }),
       deps: { pointer: { db, reader: { provider: "s3" } }, search: { transact } },
     } as unknown as Runtime;
     const context = { getRemainingTimeInMillis: () => 300_000 };
@@ -105,6 +121,9 @@ describe("flags on: the stage-specific loop", () => {
     expect(claims()).toHaveLength(1);
     expect(await handler({ searchJobs: true } as never, context as never)).toEqual({ ok: true });
     expect(claims()).toHaveLength(2);
+    const catchUps = () => sql.filter((s) => s.includes("work_group_evidence_catch_up_v1"));
+    expect(catchUps()).toHaveLength(1);
+    expect(sql.indexOf(catchUps()[0]!)).toBeLessThan(sql.findLastIndex((s) => s.includes("claim_search_jobs_v1(")));
     // Past the deadline margin nothing is claimed.
     expect(await drainSearchJobs({ sql: db, search: rt.deps.search!, claim: 3, deadline: () => true })).toMatchObject({ claimed: 0 });
     expect(claims()).toHaveLength(2);
