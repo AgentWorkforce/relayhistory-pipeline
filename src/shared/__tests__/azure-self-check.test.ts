@@ -140,6 +140,29 @@ describe("services that delete exact versions (runner, erase, publication GC)", 
 });
 
 describe("review fixes: empty key root, retryable vs refusal", () => {
+  test("list paging: the new probe on a continuation page passes; absent from every page still fails (bounded)", async () => {
+    const f = fakeBlob();
+    const st = f.store as any;
+    const filler = Array.from({ length: 3 }, (_, i) => ({ key: `96bulls/.self-check/consumer/older-${i}.txt` }));
+    const calls: Array<string | undefined> = [];
+    // Two pages: page 1 holds only older probes and a cursor; the new key is on page 2.
+    const twoPage = { put: (k: string, b: Uint8Array) => st.put(k, b), get: (k: string) => st.get(k), delete: (k: string) => st.delete(k),
+      list: async (p: string, cursor?: string) => {
+        calls.push(cursor);
+        const real = await st.list(p);
+        return cursor === undefined ? { items: filler, nextCursor: "page-2" } : { items: real.items };
+      } } as never;
+    await azureStorageSelfCheck(args(twoPage));
+    expect(calls).toEqual([undefined, "page-2"]);
+    expect(f.objects.size).toBe(0);
+    // A listing that never contains the key, with an endless cursor: a list failure after a bounded number of pages.
+    let pages = 0;
+    const never = { put: (k: string, b: Uint8Array) => st.put(k, b), get: (k: string) => st.get(k), delete: (k: string) => st.delete(k),
+      list: async () => { pages++; return { items: filler, nextCursor: `c${pages}` }; } } as never;
+    const e = await failure(azureStorageSelfCheck(args(never)));
+    expect([e.code, e.step]).toEqual(["azure_list_mismatch", "list"]);
+    expect(pages).toBe(50);
+  });
   test("an empty key root falls back to the default root (a key may not start with \".\"): the check passes", async () => {
     const f = fakeBlob(), keys: string[] = [];
     const st = f.store as any;

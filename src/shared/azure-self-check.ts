@@ -15,6 +15,9 @@ import { ObjectStoreError } from "../../packages/object-store/src/errors.ts";
 import type { ObjectStore } from "../../packages/object-store/src/index.ts";
 import type { AzureCredentialSource } from "./azure-credential.ts";
 
+/** Upper bound on list pages the self-check follows to find its own probe. */
+const SELF_CHECK_MAX_LIST_PAGES = 50;
+
 export type SelfCheckStep = "credential" | "write" | "read" | "list" | "delete";
 
 export class AzureSelfCheckError extends Error {
@@ -178,8 +181,17 @@ async function selfCheck(a: AzureSelfCheckArgs): Promise<void> {
     const bytes = new Uint8Array(await new Response(stream).arrayBuffer());
     if (bytes.length !== body.length || bytes.some((x, i) => x !== body[i]))
       throw new AzureSelfCheckError("azure_read_mismatch", "read", `Azure Blob self-check failed (read): the probe blob read back from container "${a.container}" did not match what was written.`);
-    const page = await run("list", () => a.store.list(prefix as never));
-    if (!page.items.some((o) => String(o.key) === key))
+    // Follow continuation pages: other probes (or a busy prefix) can push the new key past the first page. Bounded, so
+    // a misbehaving listing cannot loop forever; not finding the key within the bound is the list failure.
+    let listed = false;
+    let cursor: string | undefined;
+    for (let pages = 0; pages < SELF_CHECK_MAX_LIST_PAGES && !listed; pages++) {
+      const page = await run("list", () => a.store.list(prefix as never, cursor));
+      listed = page.items.some((o) => String(o.key) === key);
+      cursor = page.nextCursor;
+      if (!cursor) break;
+    }
+    if (!listed)
       throw new AzureSelfCheckError("azure_list_mismatch", "list", `Azure Blob self-check failed (list): the probe blob was not listed in container "${a.container}".`);
   } catch (error) {
     failure = error;
