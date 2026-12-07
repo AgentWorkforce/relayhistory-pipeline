@@ -9,9 +9,11 @@ import { handle, type Env } from "../../../packages/session-read-worker/src/inde
 import { database, read } from "../../session-brief/__tests__/harness.ts";
 import vector from "../../session-ingest/__tests__/fixtures/relayhistory-turn-batch.json";
 import { admittedIdentity, nextManifest } from "../../session-ingest/writer.ts";
-import { TENANT_SETTINGS_SQL } from "../liveness.ts";
+import { TENANT_SETTINGS_SQL, type TenantRunner } from "../liveness.ts";
+import { canonicalTurnsProofGeneration } from "../canonical.ts";
+import { sqlTurnsNeonFree, TURNS_NEON_FREE_PROOF_SQL } from "../session-turns-source.ts";
 import { legacyMachineId } from "../../shared/legacy-export-machine.ts";
-import { SESSION_POINTERS_SQL } from "../session-timing-source.ts";
+import { SESSION_POINTERS_SQL, sqlCanonicalPointer } from "../session-timing-source.ts";
 
 const { payload, ...record } = vector.batch.records[0]!;
 const ORG = payload.org_id;
@@ -88,20 +90,27 @@ const s3: typeof fetch = (async (input: RequestInfo | URL, init?: RequestInit) =
   return new Response(init?.method === "HEAD" ? null : new Uint8Array(bytes), { headers });
 }) as typeof fetch;
 
-async function get(route = "turns", query = "") {
+async function get(route = "turns", query = "", stalledProof?: {
+  query(): Promise<never>;
+  end(): void;
+  waitUntil(pending: Promise<unknown>): void;
+}) {
   let pointerReads = 0;
+  let closed = false;
   return handle(
     new Request(`${ORIGIN}/v1/sessions/${SESSION}/${route}?workspace=${WS}${query}`, { headers: { authorization: `Bearer ${token}` } }),
     env,
-    { waitUntil: () => {}, passThroughOnException: () => {} } as never,
+    { waitUntil: (pending: Promise<unknown>) => stalledProof?.waitUntil(pending), passThroughOnException: () => {} } as never,
     {
       fetcher: s3,
       connect: async () => ({
         async query(sql: string, params?: unknown[]) {
+          if (closed) throw new Error("fixture connection closed");
           if (sql === "BEGIN READ ONLY") {
             await db.exec("BEGIN READ ONLY; SET LOCAL ROLE bulls96_read_api");
             return { rows: [] };
           }
+          if (sql === TURNS_NEON_FREE_PROOF_SQL && stalledProof) return stalledProof.query();
           const result = await db.query(sql, params);
           if (sql === SESSION_POINTERS_SQL) pointerReads++;
           if (sql === "COMMIT" && pointerReads === 2 && beforeProof) {
@@ -111,7 +120,13 @@ async function get(route = "turns", query = "") {
           }
           return result;
         },
-        end: async () => {},
+        async end() {
+          closed = true;
+          if (stalledProof) {
+            await db.exec("ROLLBACK");
+            stalledProof.end();
+          }
+        },
       }) as never,
     },
   );
@@ -245,6 +260,84 @@ test("a pointer moved between the S3 snapshot and the census check refuses the o
   beforeProof = async () => { await db.exec("UPDATE sessions.session_index SET manifest_etag = 'moved'"); };
   await expectUnknown(await get());
   expect(beforeProof).toBeUndefined();
+});
+
+test("the hosted Worker closes its connection when the proof outlives the turns deadline", async () => {
+  await seal();
+  await publish();
+  const stalled = Promise.withResolvers<never>();
+  const closed: Promise<unknown>[] = [];
+  let timeoutMs = 0;
+  let ended = false;
+  const response = await get("turns", "", {
+    async query() {
+      const { rows } = await db.query<{ setting: string }>(
+        "SELECT setting FROM pg_catalog.pg_settings WHERE name='statement_timeout'",
+      );
+      timeoutMs = Number(rows[0]?.setting);
+      return stalled.promise;
+    },
+    end() {
+      ended = true;
+      stalled.reject(new Error("fixture connection ended during the proof"));
+    },
+    waitUntil(pending) { closed.push(pending); },
+  });
+  await expectUnknown(response, "turns_canonical_deadline");
+  expect(timeoutMs).toBeGreaterThan(0);
+  expect(timeoutMs).toBeLessThan(3000);
+  expect(closed).toHaveLength(1);
+  await Promise.all(closed);
+  expect(ended).toBe(true);
+  const { rows } = await db.query("SELECT current_setting('transaction_read_only') AS read_only, current_user AS login");
+  expect(rows).toEqual([{ read_only: "off", login: "postgres" }]);
+}, 10000);
+
+test("the SQL proof uses the remaining budget and distinguishes adjacent bigint revisions", async () => {
+  await seal();
+  await publish();
+  const exact = "9007199254740993";
+  await db.query("UPDATE sessions.ingest_publication_heads SET pointer_revision=$1::bigint", [exact]);
+  await db.query("UPDATE sessions.session_index SET revision=$1::bigint", [exact]);
+  const pointerRow = (await db.query<Record<string, unknown>>(
+    "SELECT *, revision::text AS revision FROM sessions.session_index",
+  )).rows[0]!;
+  expect(pointerRow.revision).toBe(exact);
+  const observed = sqlCanonicalPointer(pointerRow);
+  let timeoutMs = 0;
+  let configuredTimeout = 0;
+  const runner: TenantRunner = async (orgId, workspaceId, work) => {
+    await db.exec("BEGIN READ ONLY; SET LOCAL ROLE bulls96_read_api");
+    try {
+      await db.query(TENANT_SETTINGS_SQL, [orgId, workspaceId]);
+      await db.query("SELECT set_config('statement_timeout', $1, true)", [String(configuredTimeout)]);
+      return await work({
+        async query<R>(sql: string, params?: unknown[]) {
+          if (sql === TURNS_NEON_FREE_PROOF_SQL) {
+            const { rows } = await db.query<{ setting: string }>(
+              "SELECT setting FROM pg_catalog.pg_settings WHERE name='statement_timeout'",
+            );
+            timeoutMs = Number(rows[0]?.setting);
+          }
+          return db.query<R>(sql, params);
+        },
+      });
+    } finally {
+      await db.exec("ROLLBACK");
+    }
+  };
+  const proof = sqlTurnsNeonFree(runner);
+  const scope = { orgId: ORG, workspaceId: WS, sessionId: SESSION };
+  const identity = { ...scope, source: SOURCE };
+  for (const revision of [exact, "9007199254740992"]) {
+    configuredTimeout = revision === exact ? 0 : 75;
+    const generation = canonicalTurnsProofGeneration([{ ...observed, revision }], identity)!;
+    const budget = { signal: new AbortController().signal, deadline: performance.now() + 500 };
+    expect(await proof(scope, SOURCE, [{ source: SOURCE, generation }], budget)).toBe(revision === exact);
+    expect(timeoutMs).toBeGreaterThan(0);
+    expect(timeoutMs).toBeLessThan(500);
+    if (configuredTimeout) expect(timeoutMs).toBe(configuredTimeout);
+  }
 });
 
 test("existing legacy coverage still works without the census or indexed manifest ETag", async () => {

@@ -20,7 +20,7 @@
  */
 import { comparePublicTurnRows } from "../shared/legacy-turn-source.ts";
 import { NEON_FREE_FOR_READ_SQL } from "../shared/never-in-neon.ts";
-import { CANONICAL_SCOPE_POINTER_LIMIT, canonicalTurnsProofGeneration, type CanonicalIdentity, type CanonicalPointer } from "./canonical.ts";
+import { CANONICAL_SCOPE_POINTER_LIMIT, CanonicalReadError, canonicalTurnsProofGeneration, type CanonicalIdentity, type CanonicalPointer } from "./canonical.ts";
 import type { TenantRunner } from "./liveness.ts";
 import { SESSION_POINTER_COLUMNS, sqlCanonicalPointer, type CanonicalRows } from "./session-timing-source.ts";
 
@@ -75,21 +75,35 @@ WITH pointers AS (
     AND p.deleted_at IS NULL AND ($4::text IS NULL OR p.harness = $4)
   LIMIT ${TURN_PROOF_POINTER_LIMIT}
 )
-SELECT proof.free, (SELECT coalesce(jsonb_agg(to_jsonb(p)), '[]'::jsonb) FROM pointers AS p) AS pointers
+SELECT proof.free, (
+  SELECT coalesce(jsonb_agg(to_jsonb(p) || jsonb_build_object('revision', p.revision::text)), '[]'::jsonb)
+  FROM pointers AS p
+) AS pointers
 FROM (${NEON_FREE_FOR_READ_SQL}) AS proof`;
+
+/** Tighten the current transaction's SQL limit without extending a shorter role default. */
+export const TURNS_PROOF_TIMEOUT_SQL = `SELECT set_config('statement_timeout', least(
+  $1::integer, coalesce(nullif((SELECT setting::integer FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'), 0), $1::integer)
+)::text, true)`;
 
 export function sqlTurnsNeonFree(run: TenantRunner) {
   return async (
     scope: Omit<CanonicalIdentity, "source">,
     source: string | undefined,
     observed: readonly TurnSnapshotProof[],
-    signal: AbortSignal,
+    budget: { signal: AbortSignal; deadline: number },
   ): Promise<boolean> => {
+    const { signal, deadline } = budget;
     signal.throwIfAborted();
     let proof;
     try {
-      const { rows } = await run(scope.orgId, scope.workspaceId, (q) => {
+      const { rows } = await run(scope.orgId, scope.workspaceId, async (q) => {
         signal.throwIfAborted();
+        const remaining = Math.floor(deadline - performance.now());
+        if (remaining < 1) throw new CanonicalReadError("deadline");
+        await q.query(TURNS_PROOF_TIMEOUT_SQL, [remaining]);
+        signal.throwIfAborted();
+        if (performance.now() >= deadline) throw new CanonicalReadError("deadline");
         return q.query<{ free: boolean; pointers: Record<string, unknown>[] }>(
           TURNS_NEON_FREE_PROOF_SQL, [scope.workspaceId, scope.sessionId, scope.orgId, source ?? null],
         );
@@ -100,9 +114,11 @@ export function sqlTurnsNeonFree(run: TenantRunner) {
       // its column grant unavailable. Legacy coverage is checked separately.
       const code = (error as { code?: string } | null)?.code;
       if (code === "42883" || code === "42501") return false;
+      if (code === "57014") throw new CanonicalReadError("deadline");
       throw error;
     }
     signal.throwIfAborted();
+    if (performance.now() >= deadline) throw new CanonicalReadError("deadline");
     if (proof?.free !== true || !Array.isArray(proof.pointers) || proof.pointers.length >= TURN_PROOF_POINTER_LIMIT) return false;
     const bySource = new Map<string, CanonicalPointer[]>();
     for (const row of proof.pointers) {
