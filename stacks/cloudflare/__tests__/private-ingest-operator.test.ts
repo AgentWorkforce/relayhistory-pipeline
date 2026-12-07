@@ -26,12 +26,35 @@ import {
 } from "../../../scripts/private-ingest-operator.ts";
 import { inputsDigest } from "../../aws/deploy-guard.ts";
 import { createHash } from "node:crypto";
+import { SESSION_INGEST_WORKER } from "../session-ingest.ts";
 const secrets: OperatorSecrets = {
   accountId: "a".repeat(32),
   apiToken: "synthetic-api-token-not-authorized",
   stateUrl: "https://alchemy-state-store-96bulls.fixture.workers.dev",
   stateToken: "synthetic-state-token-not-authorized",
 };
+
+test("the operator permits only the exact opted-in fence drain schedule during deploy", async () => {
+  const endpoint = `https://api.cloudflare.com/client/v4/accounts/${secrets.accountId}/workers/scripts/${SESSION_INGEST_WORKER}/schedules`;
+  const calls: string[] = [];
+  const transport = (async (input: RequestInfo | URL) => {
+    calls.push(String(input));
+    return Response.json({ success: true });
+  }) as typeof fetch;
+  const put = (cron: unknown) => ({ method: "PUT", body: JSON.stringify(cron) });
+  const schedule = [{ cron: "* * * * *" }];
+  const deploy = guardOperatorFetch(secrets, "deploy", transport, "buffered", true, true);
+  const plan = guardOperatorFetch(secrets, "plan", transport, "buffered", true, true);
+  const off = guardOperatorFetch(secrets, "deploy", transport, "buffered", true);
+  await expect(off(endpoint, put(schedule))).rejects.toMatchObject({ code: "worker_schedule_scope" });
+  await expect(plan(endpoint, put(schedule))).rejects.toMatchObject({ code: "plan_cloudflare_write" });
+  await expect(deploy(endpoint, put([]))).rejects.toMatchObject({ code: "worker_schedule_scope" });
+  await expect(deploy(endpoint, put([{ cron: "*/2 * * * *" }]))).rejects.toMatchObject({ code: "worker_schedule_scope" });
+  await expect(deploy(endpoint.replace(SESSION_INGEST_WORKER, "fixture-other"), put(schedule))).rejects.toBeInstanceOf(OperatorRefusal);
+  expect(calls).toEqual([]);
+  expect((await deploy(endpoint, put(schedule))).ok).toBe(true);
+  expect(calls).toEqual([endpoint]);
+});
 
 test("separate GitHub-hosted plan and deploy runners share one capture host identity", () => {
   expect(operatorExecutionHost({ GITHUB_ACTIONS: "true" }, "runner-a")).toBe("github-actions");

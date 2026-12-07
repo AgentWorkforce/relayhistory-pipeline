@@ -2,6 +2,8 @@ import type { ObjectStore } from "../../packages/object-store/src/index.ts";
 import type { LedgerTenant } from "./ledger.ts";
 import { s3ControlMirror, s3LedgerObjects } from "./ledger-s3.ts";
 import type { SqlRun } from "./ledger-sql.ts";
+import { publicationStoreOrigin } from "./publication-origin.ts";
+import type { PublicationTarget } from "./publication-protocol.ts";
 import { TURN_ORIGIN_ID } from "./turns.ts";
 import { liveMachineId } from "./writer.ts";
 
@@ -18,12 +20,16 @@ const unavailable = () => new Error("direct_turn_fanout_unavailable");
 
 /** Carry durable SQL writer deletions to the S3 fence and existing version sweeper. */
 export async function drainDirectTurnFences(
-  run: SqlRun, store: ObjectStore, keyRoot: string, generation: string, signal: AbortSignal, limit: number,
+  run: SqlRun, store: ObjectStore, target: PublicationTarget, signal: AbortSignal, limit: number,
 ): Promise<number> {
+  const { generation, keyRoot } = target;
+  const origin = publicationStoreOrigin(target);
+  if (origin?.provider !== "s3") throw unavailable();
   if (!/^[0-9a-f]{64}$/.test(generation) || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw unavailable();
+  const scope = { generation, originSha256: origin.sha256 };
   signal.throwIfAborted();
   const claim = await run("SELECT sessions.ingest_direct_turn_fanout_claim($1::jsonb) AS jobs", [
-    JSON.stringify({ generation, limit }),
+    JSON.stringify({ ...scope, limit }),
   ]);
   const jobs = claim.rows[0]?.jobs as FanoutJob[] | undefined;
   if (claim.rows.length !== 1 || !Array.isArray(jobs) || jobs.length > limit || !jobs.every((job) =>
@@ -47,9 +53,12 @@ export async function drainDirectTurnFences(
     });
     signal.throwIfAborted();
     const finish = await run("SELECT sessions.ingest_direct_turn_fanout_finish($1::jsonb) AS done", [
-      JSON.stringify({ generation, id, token }),
+      JSON.stringify({ ...scope, id, token }),
     ]);
     if (finish.rows.length !== 1 || finish.rows[0]?.done !== true) throw unavailable();
   }
+  signal.throwIfAborted();
+  const checkpoint = await run("SELECT sessions.ingest_direct_turn_fanout_checkpoint($1::jsonb) AS ready", [JSON.stringify(scope)]);
+  if (checkpoint.rows.length !== 1 || checkpoint.rows[0]?.ready !== true) throw unavailable();
   return jobs.length;
 }

@@ -1,6 +1,6 @@
 # Hosted direct S3 turns receiver
 
-HOLD for hosted cleanup composition and implementation review.
+HOLD for implementation review and hosted timing qualification.
 
 ## Wire and binding
 
@@ -85,6 +85,11 @@ the receipt. The hosted issuer's authority needs its own policy review.
   existing re-arm sweeper. An interrupted attempt leaves the SQL job available
   after lease expiry. Hosted cleanup must run the handoff even when writers
   are idle or direct admission is disabled.
+  The same private Worker can run the drain once per minute with
+  `INGEST_DIRECT_TURNS_FENCE_DRAIN=true`. This is a separate default-off
+  setting. The receiver requires a fresh drain checkpoint for its configured
+  physical origin and schema generation. Keep the drain and the existing
+  publication collector and re-arm sweeper running during a write stop.
 - Use the S3 canonical ledger for claim and commit and the existing S3 writer
   for payloads. Fence the raw manifest's event-driven index path as well as
   the direct publisher. Once the ledger commits, publish
@@ -118,9 +123,10 @@ the receipt. The hosted issuer's authority needs its own policy review.
   A replay can resume only that attempt, then return the same receipt after
   visibility and current checks. Readback compares the indexed manifest
   version and receipt evidence tied to the signed revision ID and scrubbed
-  record. If index merges completed but the S3 batch CAS failed, recovery
-  retains the original write token when the exact S3 index entries and
-  fence generation still match. The SQL transaction checks the existing
+  record. If an S3 index merge or the final batch CAS failed, recovery can
+  finish the same staged write. It checks the persisted staging witness,
+  the current fence generation, and every S3 revision that already landed.
+  The SQL transaction checks the existing
   sharing snapshot and operator, logical, and acquisition fences before it
   advances the managed head and index together. A sealed candidate can
   finish after its write lease expires if publication obtains the writer

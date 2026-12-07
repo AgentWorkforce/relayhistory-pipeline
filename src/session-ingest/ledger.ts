@@ -101,7 +101,7 @@ type BaseClaimResult =
   /** First sight of this batch: claimed `pending`. */
   | { kind: "claimed"; claimToken: string; deleted: [string, string][]; stale: number[]; resets: number }
   /** A pending claim with this digest (an earlier attempt stopped part way): re-run, every step is idempotent. */
-  | { kind: "resume"; claimToken: string; deleted: [string, string][]; stale: number[]; resets: number }
+  | { kind: "resume"; claimToken: string; deleted: [string, string][]; stale: number[]; resets: number; staged?: true }
   /**
    * Every record is stale or deleted: the claim committed the batch itself in
    * the same round trip. Nothing is written to S3 and commit is not called.

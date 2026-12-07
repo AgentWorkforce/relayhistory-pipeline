@@ -11,11 +11,11 @@ DO $rollback_guard$ DECLARE v_sha text; BEGIN
  LOCK TABLE sessions.__96bulls_migrations IN SHARE ROW EXCLUSIVE MODE;
  IF EXISTS(SELECT 1 FROM sessions.__96bulls_migrations WHERE name LIKE 'upstream:%' AND name COLLATE "C">'upstream:20261207054021_direct_turns_origin_candidates.sql') THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='direct turns: later migration applied';END IF;
  SELECT sha256 INTO v_sha FROM sessions.__96bulls_migrations WHERE name='upstream:20261207054021_direct_turns_origin_candidates.sql' FOR UPDATE;
- IF v_sha IS DISTINCT FROM 'a580c43189b04b36689184ff4dda0499ac2b2f8c7691348e39733680a6cba438' THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='direct turns: own checksum required';END IF;
+ IF v_sha IS DISTINCT FROM 'b2e592cb70ee5e34dbf825a437daab0c5ce2ec8277e1dc5b63c8449c20022bc5' THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='direct turns: own checksum required';END IF;
  LOCK TABLE sessions.ingest_direct_turn_candidates IN ACCESS EXCLUSIVE MODE;
  IF EXISTS(SELECT 1 FROM sessions.ingest_direct_turn_candidates) THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='direct turns: candidate cleanup authority must be preserved';END IF;
  LOCK TABLE sessions.ingest_direct_turn_fanout,sessions.turn_writers IN ACCESS EXCLUSIVE MODE;
- IF EXISTS(SELECT 1 FROM sessions.ingest_direct_turn_fanout) OR EXISTS(SELECT 1 FROM sessions.turn_writers WHERE direct_s3) THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='direct turns: fence handoff authority must be preserved';END IF;
+ IF EXISTS(SELECT 1 FROM sessions.ingest_direct_turn_fanout) OR EXISTS(SELECT 1 FROM sessions.turn_writers WHERE direct_s3_origin_sha256 IS NOT NULL) THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='direct turns: fence handoff authority must be preserved';END IF;
 END $rollback_guard$;
 CREATE OR REPLACE FUNCTION sessions.ingest_publication_gc_claim_origin(p jsonb,p_provider text,p_origin_sha256 text) RETURNS jsonb
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $gc_claim$
@@ -131,6 +131,7 @@ BEGIN
           AND (c.session_id = p_session_id OR c.session_id IN (SELECT ptr.session_id FROM ptr))));
 END
 $neon_free$;
+DROP FUNCTION sessions.ingest_direct_turn_stage_state(jsonb);
 DROP FUNCTION sessions.ingest_direct_turn_check_scope(jsonb);
 DROP FUNCTION sessions.ingest_direct_turn_capability(jsonb);
 DROP TRIGGER ingest_direct_turn_fanout_capture ON sessions.upload_deletions;
@@ -138,8 +139,9 @@ DROP FUNCTION sessions.ingest_direct_turn_arm_scope(jsonb);
 DROP FUNCTION sessions.ingest_direct_turn_fanout_claim(jsonb);
 DROP FUNCTION sessions.ingest_direct_turn_fanout_finish(jsonb);
 DROP FUNCTION sessions.ingest_direct_turn_fanout_capture();
-DROP TABLE sessions.ingest_direct_turn_fanout;
-ALTER TABLE sessions.turn_writers DROP COLUMN direct_s3;
+DROP FUNCTION sessions.ingest_direct_turn_fanout_checkpoint(jsonb);
+DROP TABLE sessions.ingest_direct_turn_fanout_checkpoint,sessions.ingest_direct_turn_fanout;
+ALTER TABLE sessions.turn_writers DROP COLUMN direct_s3_origin_sha256;
 DROP TABLE sessions.ingest_direct_turn_candidates;
 DELETE FROM sessions.__96bulls_migrations WHERE name='upstream:20261207054021_direct_turns_origin_candidates.sql';
 COMMIT;

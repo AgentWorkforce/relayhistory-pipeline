@@ -582,6 +582,10 @@
     "sessions.ingest_direct_turn_fanout_capture()": [
       "<owner>:EXECUTE"
     ],
+    "sessions.ingest_direct_turn_fanout_checkpoint(jsonb)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
     "sessions.ingest_direct_turn_fanout_claim(jsonb)": [
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
@@ -599,6 +603,10 @@
       "bulls96_session_ingest:EXECUTE"
     ],
     "sessions.ingest_direct_turn_snapshot(jsonb)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.ingest_direct_turn_stage_state(jsonb)": [
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
     ],

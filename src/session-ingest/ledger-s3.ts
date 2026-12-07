@@ -690,8 +690,8 @@ export interface S3LedgerOptions {
    * reads, so it adds a request but no serial round trip. Default false: no extra request, byte-identical to before.
    */
   logModeGuard?: boolean;
-  /** Direct publication can recover an exact pending attempt whose indexes landed before its batch CAS. */
-  recoverPendingWrite?: true;
+  /** Verify that all managed bytes of this pending attempt reached durable staging. */
+  resumeStagedWrite?: (input: ClaimInput, claimToken: string) => Promise<boolean>;
   /**
    * true: a reset only BEGINS (records the request id, resets + 1, lastResetAtMs: one fence CAS) and answers at
    * once; it never lists owner stubs. For a caller with a hard subrequest budget (the Worker's fence mirror,
@@ -1265,9 +1265,9 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
         const epochs: Record<string, number> = {};
         for (const [s, id] of pairs) { const k = sessionKeyHash(s, id); epochs[k] = fenceEpoch(fence, input.originId, k); }
         const prior = stored?.doc;
-        // A lost batch CAS after the index merges must retain its staged SQL
-        // candidate. Higher or merely equal numeric revisions are insufficient.
-        const recoverPrior = opts.recoverPendingWrite === true && judged.fast && judged.deleted.length === 0
+        // Resume the same fully staged candidate after some or all revision
+        // shards landed before the batch CAS. A competing revision refuses it.
+        const recoverPrior = opts.resumeStagedWrite && judged.deleted.length === 0
           && prior?.claimToken && prior.receiptId === input.receiptId
           && prior.resets === fence.resets && fence.resetsCompleted === fence.resets
           && fence.version >= prior.fenceVersion && (prior.fenceInstance === null || prior.fenceInstance === instanceOf(read))
@@ -1276,15 +1276,17 @@ export function s3Ledger(store: ObjectStore, keyRoot: string, opts: S3LedgerOpti
           && input.records.every((record) => {
             const shard = shards.get(keys.revisions(input.originId, record.recordId))!;
             const row = own(shard, record.recordId);
-            return row && !entryForgotten(fence, input.originId, row)
-              && row[0] === record.revision && row[1] === record.revisionId && row[2] === record.digest;
-          });
+            return !row || entryForgotten(fence, input.originId, row) || row[0] < record.revision
+              || (row[0] === record.revision && row[1] === record.revisionId && row[2] === record.digest);
+          }) && await opts.resumeStagedWrite(input, prior.claimToken);
+        const base = { deleted: judged.deleted, stale: judged.stale, resets: fence.resets };
+        if (recoverPrior && !judged.fast)
+          return { kind: "resume", claimToken: prior!.claimToken!, staged: true, ...base };
         const token = judged.fast ? recoverPrior ? prior!.claimToken : null : newToken();
         const doc: BatchDoc = { v: 1, originId: input.originId, batchId: input.batchId, digest: input.batchDigest, receiptId: input.receiptId,
           state: judged.fast ? "committed" : "pending", claimToken: token, fenceVersion: fence.version, fenceInstance: instanceOf(read), resets: fence.resets, epochs };
         // A lost create or CAS is a concurrent claim of this batch id: answer as a retry would.
         if (!(await casPut(store, batchKey, doc, stored?.version))) { await backoff(attempt); continue; }
-        const base = { deleted: judged.deleted, stale: judged.stale, resets: fence.resets };
         if (judged.fast) return { kind: "replay_fast", ...base };
         return { kind: stored ? "resume" : "claimed", claimToken: token!, ...base };
       }

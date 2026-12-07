@@ -8,13 +8,13 @@ import { canonicalSnapshot, type CanonicalPointer } from "../../session-read-api
 import { SYNC_SCOPE, TURN_FENCE_CAPABILITY_PATH, TURN_FENCE_HEADER } from "../app.ts";
 import { directTurnPublisher } from "../direct-turns-candidate.ts";
 import { drainDirectTurnFences } from "../direct-turns-fanout.ts";
-import { directTurnStager } from "../direct-turns-stage.ts";
+import { directTurnStager, directTurnStageWitness } from "../direct-turns-stage.ts";
 import { directTurnsRuntime } from "../direct-turns-runtime.ts";
 import { directTurnReadback } from "../direct-turns-readback.ts";
 import { acceptDirectTurns, type DirectTurnPublication } from "../direct-turns-commit.ts";
 import { DIRECT_TURNS_BATCH_PATH, receiveDirectTurns } from "../direct-turns.ts";
-import { isDeleted, orgFenceAuthorityKey, s3Ledger, s3LedgerKeys, s3LedgerObjects } from "../ledger-s3.ts";
-import { sqlTurnFence, type SqlRun } from "../ledger-sql.ts";
+import { isDeleted, orgFenceAuthorityKey, s3ControlMirror, s3Ledger, s3LedgerKeys, s3LedgerObjects } from "../ledger-s3.ts";
+import { sqlLedger, sqlTurnFence, type SqlRun } from "../ledger-sql.ts";
 import { collectPublicationObject, publicationGcLedger } from "../publication-gc.ts";
 import { s3PublicationOrigin } from "../publication-origin.ts";
 import type { PublicationTarget } from "../publication-protocol.ts";
@@ -72,14 +72,14 @@ async function authenticatedReader(db: Awaited<ReturnType<typeof database>>, sto
       throw error;
     }
   }) as typeof fetch;
-  return async () => {
+  return async (sessionId = scope.sessionId) => {
     const network = globalThis.fetch;
     globalThis.fetch = (async (url: RequestInfo | URL) => {
       if (String(url) !== jwks) throw new Error("unexpected external request");
       return Response.json({ keys: [jwk] });
     }) as typeof fetch;
     try {
-      return await handle(new Request(`${audience}/v1/sessions/${scope.sessionId}/turns?workspace=${scope.workspaceId}`, {
+      return await handle(new Request(`${audience}/v1/sessions/${sessionId}/turns?workspace=${scope.workspaceId}`, {
         headers: { authorization: `Bearer ${token}` },
       }), env, { waitUntil() {}, passThroughOnException() {} } as never, {
         fetcher,
@@ -181,9 +181,15 @@ test("an S3 commit can resume its original SQL publication and update the exact 
       },
     };
     const initial = await prepareDelivery(tenant, parseTurnBatch(vector, tenant));
+    let lostRevision = true;
     let lostBatchCas = true;
+    const stagedWitness = directTurnStageWitness(run, target, signal);
     const ledgerStore = new Proxy(store, { get(target, property) {
       if (property === "put") return async (...args: Parameters<ObjectStore["put"]>) => {
+        if (lostRevision && String(args[0]).includes("/ledger/revisions/")) {
+          lostRevision = false;
+          throw Error("fixture: only one revision shard landed");
+        }
         if (lostBatchCas && String(args[0]).includes("/ledger/batches/") &&
           JSON.parse(new TextDecoder().decode(args[1])).state === "committed") {
           lostBatchCas = false;
@@ -194,7 +200,9 @@ test("an S3 commit can resume its original SQL publication and update the exact 
       const method = Reflect.get(target, property);
       return typeof method === "function" ? method.bind(target) : method;
     } });
-    const ingest = () => acceptDirectTurns(s3Ledger(ledgerStore, origin.keyRoot, { recoverPendingWrite: true }), publication);
+    const ingest = () => acceptDirectTurns(s3Ledger(ledgerStore, origin.keyRoot, {
+      resumeStagedWrite: (input, token) => stagedWitness(input, token, false),
+    }), publication);
     const runtime = directTurnsRuntime({
       signingKey: SIGNING_KEY, run, target, store, signal, stoppedByMarker: true,
     });
@@ -228,6 +236,10 @@ test("an S3 commit can resume its original SQL publication and update the exact 
         accept, nowMs: () => receivedAt.getTime(),
       }));
     };
+    const cleanupUnavailable = await send();
+    expect(cleanupUnavailable.status).toBe(503);
+    expect(cleanupUnavailable.headers.has(TURN_FENCE_HEADER)).toBe(false);
+    expect(await drainDirectTurnFences(run, store, target, signal, 10)).toBe(0);
     const get = await authenticatedReader(db, store);
     const preflight = await get();
     expect(preflight.status).toBe(501);
@@ -261,6 +273,7 @@ test("an S3 commit can resume its original SQL publication and update the exact 
       expect(response.headers.get("x-relayhistory-workspace-id")).toBe(tenant.workspaceId);
       expect(await response.json()).toMatchObject({ sessionId: scope.sessionId, turns: content.map((value) => ({ content: value })) });
     };
+    await expect(ingest()(tenant, initial)).rejects.toMatchObject({ name: "LedgerUnavailableError" });
     await expect(ingest()(tenant, initial)).rejects.toMatchObject({ name: "LedgerUnavailableError" });
     expect(await ingest()(tenant, initial)).toBe("pending");
     expect(await pointers()).toEqual([]);
@@ -391,6 +404,10 @@ test("an S3 commit can resume its original SQL publication and update the exact 
         expect((await db.query("SELECT user_id FROM sessions.turn_writers")).rows).toEqual([]);
         expect((await db.query("SELECT user_id FROM sessions.ingest_direct_turn_fanout ORDER BY user_id")).rows)
           .toEqual([secondWriter, tenant].map(({ userId }) => ({ user_id: userId })));
+        const otherTarget = { ...target, origin: wrongOrigin };
+        expect(await drainDirectTurnFences(run, store, otherTarget, signal, 10)).toBe(0);
+        expect((await db.query("SELECT count(*)::int AS pending FROM sessions.ingest_direct_turn_fanout")).rows)
+          .toEqual([{ pending: 2 }]);
         const stalledStore = new Proxy(store, { get(target, property) {
           if (property === "put") return async (...args: Parameters<ObjectStore["put"]>) => {
             if (String(args[0]).includes("/ledger/rearm/")) throw Error("fixture: rearm temporarily failed");
@@ -399,16 +416,16 @@ test("an S3 commit can resume its original SQL publication and update the exact 
           const method = Reflect.get(target, property);
           return typeof method === "function" ? method.bind(target) : method;
         } });
-        await expect(drainDirectTurnFences(run, stalledStore, origin.keyRoot, target.generation, signal, 10)).rejects.toThrow();
-        expect(await drainDirectTurnFences(run, store, origin.keyRoot, target.generation, signal, 10)).toBe(0);
+        await expect(drainDirectTurnFences(run, stalledStore, target, signal, 10)).rejects.toThrow();
+        expect(await drainDirectTurnFences(run, store, target, signal, 10)).toBe(0);
         await db.exec("UPDATE sessions.ingest_direct_turn_fanout SET lease_until=clock_timestamp()-interval '1 second'");
-        expect(await drainDirectTurnFences(run, store, origin.keyRoot, target.generation, signal, 10)).toBe(2);
+        expect(await drainDirectTurnFences(run, store, target, signal, 10)).toBe(2);
       },
     }), secondWriter);
     expect(erasedInFlight.status).toBe(409);
     expect(erasedInFlight.headers.has(TURN_FENCE_HEADER)).toBe(false);
     expect(await erasedInFlight.json()).toMatchObject({ error: { code: "operator_session_erased" } });
-    expect(await drainDirectTurnFences(run, store, origin.keyRoot, target.generation, signal, 10)).toBe(0);
+    expect(await drainDirectTurnFences(run, store, target, signal, 10)).toBe(0);
     for (const writer of [tenant, secondWriter]) {
       const ledgerKeys = s3LedgerKeys(origin.keyRoot, writer);
       const fence = await s3LedgerObjects(store, origin.keyRoot).readFence(ledgerKeys.fence);
@@ -439,6 +456,25 @@ test("an S3 commit can resume its original SQL publication and update the exact 
     expect(remaining[0]!.id).not.toBe(beforeErase[0]!.id);
     expect(JSON.parse(new TextDecoder().decode(remaining[0]!.body!))).toMatchObject({ kind: "upload-generation-redaction" });
     expect(await gc.claim(100, signal)).toEqual([]);
+
+    const resetSession = "fixture-reset-session";
+    const resetWire = updateWire(first.revision + 8, "published before a user reset");
+    const beforeReset = resetWire.batch.records[0]!;
+    beforeReset.session_id = resetSession;
+    beforeReset.payload.session_id = resetSession;
+    beforeReset.record_id = turnRecordId(tenant.workspaceId, scope.source, resetSession, beforeReset.payload.turn_index);
+    await receipt(resetWire, runtime.accept);
+    const beforeResetRead = await get(resetSession);
+    expect(beforeResetRead.status).toBe(200);
+    expect(await beforeResetRead.json()).toMatchObject({ turns: [{ content: "published before a user reset" }] });
+    await s3ControlMirror(store, origin.keyRoot).resetUploadedSessions(tenant, "fixture-reset");
+    await sqlLedger(run).resetUploadedSessions(tenant, "fixture-reset");
+    const replayAfterReset = await send(resetWire, runtime.accept);
+    expect(replayAfterReset.status).toBe(503);
+    expect(replayAfterReset.headers.has(TURN_FENCE_HEADER)).toBe(false);
+    const afterReset = await get(resetSession);
+    expect(afterReset.status).toBe(200);
+    expect(await afterReset.json()).toMatchObject({ sessionId: resetSession, turns: [] });
   } finally {
     await db.close();
   }

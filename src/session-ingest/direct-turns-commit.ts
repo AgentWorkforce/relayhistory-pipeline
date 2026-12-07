@@ -81,9 +81,10 @@ export function acceptDirectTurns(
     } else {
       if (claim.deleted.length > 0) throw erased();
       if (claim.kind !== "replay_fast") {
+        const staged = claim.kind === "resume" && claim.staged === true;
         const stale = new Set(claim.stale);
-        const accepted = prepared.records.filter((_, index) => !stale.has(index));
-        await publication.stage(batch, accepted, claim.claimToken);
+        const accepted = staged ? prepared.records : prepared.records.filter((_, index) => !stale.has(index));
+        if (!staged) await publication.stage(batch, accepted, claim.claimToken);
         await publication.authorizeCommit(batch);
         const committed = await ledger.commit({
           ...envelope, claimToken: claim.claimToken, machineId: batch.machineId,

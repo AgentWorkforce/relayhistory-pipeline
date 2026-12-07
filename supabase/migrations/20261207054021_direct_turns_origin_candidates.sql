@@ -10,6 +10,7 @@ CREATE TABLE sessions.ingest_direct_turn_candidates (
   base_head_version bigint NOT NULL,
   base_manifest_etag text,
   lease_until timestamptz,
+  staged boolean NOT NULL DEFAULT false,
   pointer_row jsonb CHECK (jsonb_typeof(pointer_row) = 'object')
 );
 CREATE INDEX ingest_direct_turn_candidate_expiry_idx
@@ -153,17 +154,67 @@ REVOKE ALL ON FUNCTION sessions.ingest_direct_turn_check_scope(jsonb)
   FROM PUBLIC,anon,authenticated,service_role,bulls96_session_ingest,bulls96_session_ingest_seeder,search_consumer_runtime,bulls96_read_api;
 GRANT EXECUTE ON FUNCTION sessions.ingest_direct_turn_check_scope(jsonb) TO bulls96_session_ingest;
 
-ALTER TABLE sessions.turn_writers ADD COLUMN direct_s3 boolean NOT NULL DEFAULT false;
+CREATE FUNCTION sessions.ingest_direct_turn_stage_state(p jsonb) RETURNS boolean
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp
+AS $direct_stage_state$
+DECLARE
+  v_token uuid; v_digest text; v_origin text; v_mark boolean;
+  v_active integer; v_total integer; v_ready integer; v_committed integer;
+BEGIN
+  PERFORM sessions.ingest_exact_keys(p,ARRAY['generation','tenant','sessions','claimToken','batchDigest','originSha256','mark']);
+  PERFORM sessions.ingest_direct_turn_check_scope(p-ARRAY['claimToken','batchDigest','originSha256','mark']);
+  v_token:=(p->>'claimToken')::uuid; v_digest:=sessions.ingest_digest(p->'batchDigest'); v_origin:=p->>'originSha256';
+  PERFORM sessions.ingest_publication_origin_validate('s3',v_origin);
+  IF v_token IS NULL OR jsonb_typeof(p->'mark') IS DISTINCT FROM 'boolean'
+  THEN RAISE EXCEPTION USING ERRCODE='22023', MESSAGE='direct turns: invalid staging witness request'; END IF;
+  v_mark:=(p->>'mark')::boolean;
+
+  SELECT count(*), count(*) FILTER (WHERE q.active),
+    count(*) FILTER (WHERE q.active AND q.landed), count(*) FILTER (WHERE q.active AND q.landed AND q.staged)
+    INTO v_total,v_active,v_ready,v_committed
+  FROM (
+    SELECT c.staged,c.pointer_row IS NOT NULL AS landed,
+      g.state='building' AND c.lease_until IS NOT NULL
+      AND (c.staged OR c.lease_until>clock_timestamp()) AND h.build_attempt_token=g.generation
+      AND (g.source,g.session_id) IN (SELECT source,session_id FROM sessions.ingest_session_pairs(p->'sessions'))
+      AND sessions.ingest_publication_origin_check(g.generation,'s3',v_origin) AS active
+    FROM sessions.ingest_direct_turn_candidates c
+    JOIN sessions.ingest_publication_generations g USING(generation)
+    LEFT JOIN sessions.ingest_publication_heads h USING(org_id,workspace_id,user_id,origin_id,source,session_id)
+    WHERE c.claim_token=v_token AND c.batch_digest=v_digest AND
+      (g.org_id,g.workspace_id,g.user_id,g.origin_id)=
+        (p#>>'{tenant,orgId}',p#>>'{tenant,workspaceId}',p#>>'{tenant,userId}','relayhistory:conversation_turns:v1')
+  ) q;
+  IF NOT v_mark AND v_active=0 THEN RETURN false; END IF;
+  IF v_active=0 OR v_ready<>v_total OR (NOT v_mark AND v_committed<>v_total)
+  THEN RAISE EXCEPTION USING ERRCODE='40001', MESSAGE='direct turns: staging attempt incomplete'; END IF;
+  IF v_mark THEN
+    UPDATE sessions.ingest_direct_turn_candidates c SET staged=true
+    FROM sessions.ingest_publication_generations g
+    WHERE c.generation=g.generation AND c.claim_token=v_token AND c.batch_digest=v_digest AND
+      (g.org_id,g.workspace_id,g.user_id,g.origin_id)=
+        (p#>>'{tenant,orgId}',p#>>'{tenant,workspaceId}',p#>>'{tenant,userId}','relayhistory:conversation_turns:v1');
+  END IF;
+  RETURN true;
+END
+$direct_stage_state$;
+REVOKE ALL ON FUNCTION sessions.ingest_direct_turn_stage_state(jsonb)
+  FROM PUBLIC,anon,authenticated,service_role,bulls96_session_ingest,bulls96_session_ingest_seeder,search_consumer_runtime,bulls96_read_api;
+GRANT EXECUTE ON FUNCTION sessions.ingest_direct_turn_stage_state(jsonb) TO bulls96_session_ingest;
+
+ALTER TABLE sessions.turn_writers ADD COLUMN direct_s3_origin_sha256 text
+  CHECK (direct_s3_origin_sha256 ~ '^[0-9a-f]{64}$');
 
 CREATE TABLE sessions.ingest_direct_turn_fanout (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   org_id text NOT NULL, workspace_id text NOT NULL, user_id text NOT NULL,
   source text NOT NULL, session_id text NOT NULL,
+  origin_sha256 text NOT NULL CHECK (origin_sha256 ~ '^[0-9a-f]{64}$'),
   queued_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   lease_token uuid, lease_until timestamptz,
   UNIQUE (org_id,workspace_id,user_id,source,session_id)
 );
-CREATE INDEX ingest_direct_turn_fanout_due ON sessions.ingest_direct_turn_fanout(queued_at,id);
+CREATE INDEX ingest_direct_turn_fanout_due ON sessions.ingest_direct_turn_fanout(origin_sha256,queued_at,id);
 ALTER TABLE sessions.ingest_direct_turn_fanout ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON sessions.ingest_direct_turn_fanout
   FROM PUBLIC,anon,authenticated,service_role,bulls96_session_ingest,bulls96_session_ingest_seeder,search_consumer_runtime,bulls96_read_api;
@@ -174,12 +225,18 @@ CREATE FUNCTION sessions.ingest_direct_turn_arm_scope(p jsonb) RETURNS boolean
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp
 AS $direct_arm_scope$
 BEGIN
-  PERFORM sessions.ingest_direct_turn_check_scope(p);
-  UPDATE sessions.turn_writers w SET direct_s3=true
+  PERFORM sessions.ingest_publication_origin_validate('s3',p->>'originSha256');
+  PERFORM sessions.ingest_direct_turn_check_scope(p-'originSha256');
+  IF EXISTS (SELECT 1 FROM sessions.turn_writers w JOIN sessions.ingest_session_pairs(p->'sessions') x
+    ON (w.org_id,w.workspace_id,w.user_id,w.source,w.session_id)=
+      (p#>>'{tenant,orgId}',p#>>'{tenant,workspaceId}',p#>>'{tenant,userId}',x.source,x.session_id)
+    WHERE w.direct_s3_origin_sha256 IS NOT NULL AND w.direct_s3_origin_sha256<>p->>'originSha256')
+  THEN RAISE EXCEPTION USING ERRCODE='40001', MESSAGE='direct turns: writer origin changed'; END IF;
+  UPDATE sessions.turn_writers w SET direct_s3_origin_sha256=p->>'originSha256'
   FROM sessions.ingest_session_pairs(p->'sessions') x
   WHERE (w.org_id,w.workspace_id,w.user_id,w.source,w.session_id)=
     (p#>>'{tenant,orgId}',p#>>'{tenant,workspaceId}',p#>>'{tenant,userId}',x.source,x.session_id)
-    AND NOT w.direct_s3;
+    AND w.direct_s3_origin_sha256 IS NULL;
   RETURN true;
 END
 $direct_arm_scope$;
@@ -192,15 +249,17 @@ GRANT EXECUTE ON FUNCTION sessions.ingest_direct_turn_arm_scope(jsonb) TO bulls9
 CREATE FUNCTION sessions.ingest_direct_turn_fanout_capture() RETURNS trigger
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp
 AS $direct_fanout_capture$
+DECLARE v_origin text;
 BEGIN
-  IF NEW.origin_id='relayhistory:conversation_turns:v1' AND EXISTS (
-    SELECT 1 FROM sessions.turn_writers w WHERE w.direct_s3
-      AND (w.org_id,w.workspace_id,w.user_id,w.source,w.session_id)=
-        (NEW.org_id,NEW.workspace_id,NEW.user_id,NEW.source,NEW.session_id)
-  ) THEN
-    INSERT INTO sessions.ingest_direct_turn_fanout(org_id,workspace_id,user_id,source,session_id)
-    VALUES (NEW.org_id,NEW.workspace_id,NEW.user_id,NEW.source,NEW.session_id)
-    ON CONFLICT (org_id,workspace_id,user_id,source,session_id) DO NOTHING;
+  IF NEW.origin_id='relayhistory:conversation_turns:v1' THEN
+    SELECT w.direct_s3_origin_sha256 INTO v_origin FROM sessions.turn_writers w WHERE
+      (w.org_id,w.workspace_id,w.user_id,w.source,w.session_id)=
+      (NEW.org_id,NEW.workspace_id,NEW.user_id,NEW.source,NEW.session_id);
+    IF v_origin IS NOT NULL THEN
+      INSERT INTO sessions.ingest_direct_turn_fanout(org_id,workspace_id,user_id,source,session_id,origin_sha256)
+      VALUES (NEW.org_id,NEW.workspace_id,NEW.user_id,NEW.source,NEW.session_id,v_origin)
+      ON CONFLICT (org_id,workspace_id,user_id,source,session_id) DO NOTHING;
+    END IF;
   END IF;
   RETURN NEW;
 END
@@ -216,12 +275,13 @@ AS $direct_fanout_claim$
 DECLARE v_limit integer; v_result jsonb; v_now timestamptz:=clock_timestamp();
 BEGIN
   PERFORM sessions.ingest_require_role('bulls96_session_ingest');
-  PERFORM sessions.ingest_exact_keys(p,ARRAY['generation','limit']);
+  PERFORM sessions.ingest_exact_keys(p,ARRAY['generation','originSha256','limit']);
   PERFORM sessions.ingest_require_generation(p->>'generation');
+  PERFORM sessions.ingest_publication_origin_validate('s3',p->>'originSha256');
   v_limit:=sessions.ingest_bounded(p->'limit',1,50);
   WITH due AS (
     SELECT q.id FROM sessions.ingest_direct_turn_fanout q
-    WHERE q.lease_until IS NULL OR q.lease_until<=v_now
+    WHERE q.origin_sha256=p->>'originSha256' AND (q.lease_until IS NULL OR q.lease_until<=v_now)
     ORDER BY q.queued_at,q.id LIMIT v_limit FOR UPDATE SKIP LOCKED
   ), leased AS (
     UPDATE sessions.ingest_direct_turn_fanout q SET
@@ -244,9 +304,10 @@ LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp
 AS $direct_fanout_finish$
 BEGIN
   PERFORM sessions.ingest_require_role('bulls96_session_ingest');
-  PERFORM sessions.ingest_exact_keys(p,ARRAY['generation','id','token']);
+  PERFORM sessions.ingest_exact_keys(p,ARRAY['generation','originSha256','id','token']);
   PERFORM sessions.ingest_require_generation(p->>'generation');
-  DELETE FROM sessions.ingest_direct_turn_fanout WHERE id=(p->>'id')::uuid
+  PERFORM sessions.ingest_publication_origin_validate('s3',p->>'originSha256');
+  DELETE FROM sessions.ingest_direct_turn_fanout WHERE id=(p->>'id')::uuid AND origin_sha256=p->>'originSha256'
     AND lease_token=(p->>'token')::uuid AND lease_until>clock_timestamp();
   RETURN FOUND;
 END
@@ -255,23 +316,57 @@ REVOKE ALL ON FUNCTION sessions.ingest_direct_turn_fanout_finish(jsonb)
   FROM PUBLIC,anon,authenticated,service_role,bulls96_session_ingest,bulls96_session_ingest_seeder,search_consumer_runtime,bulls96_read_api;
 GRANT EXECUTE ON FUNCTION sessions.ingest_direct_turn_fanout_finish(jsonb) TO bulls96_session_ingest;
 
+CREATE TABLE sessions.ingest_direct_turn_fanout_checkpoint (
+  origin_sha256 text PRIMARY KEY CHECK (origin_sha256 ~ '^[0-9a-f]{64}$'),
+  generation text NOT NULL CHECK (generation ~ '^[0-9a-f]{64}$'),
+  completed_at timestamptz NOT NULL
+);
+ALTER TABLE sessions.ingest_direct_turn_fanout_checkpoint ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON sessions.ingest_direct_turn_fanout_checkpoint
+  FROM PUBLIC,anon,authenticated,service_role,bulls96_session_ingest,bulls96_session_ingest_seeder,search_consumer_runtime,bulls96_read_api;
+
+CREATE FUNCTION sessions.ingest_direct_turn_fanout_checkpoint(p jsonb) RETURNS boolean
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp
+AS $direct_fanout_checkpoint$
+BEGIN
+  PERFORM sessions.ingest_require_role('bulls96_session_ingest');
+  PERFORM sessions.ingest_exact_keys(p,ARRAY['generation','originSha256']);
+  PERFORM sessions.ingest_require_generation(p->>'generation');
+  PERFORM sessions.ingest_publication_origin_validate('s3',p->>'originSha256');
+  IF EXISTS (SELECT 1 FROM sessions.ingest_direct_turn_fanout q
+    WHERE q.origin_sha256=p->>'originSha256' AND q.queued_at<clock_timestamp()-interval '5 minutes')
+  THEN RETURN false; END IF;
+  INSERT INTO sessions.ingest_direct_turn_fanout_checkpoint (origin_sha256,generation,completed_at)
+  VALUES (p->>'originSha256',p->>'generation',clock_timestamp())
+  ON CONFLICT (origin_sha256) DO UPDATE SET generation=excluded.generation,completed_at=excluded.completed_at;
+  RETURN true;
+END
+$direct_fanout_checkpoint$;
+REVOKE ALL ON FUNCTION sessions.ingest_direct_turn_fanout_checkpoint(jsonb)
+  FROM PUBLIC,anon,authenticated,service_role,bulls96_session_ingest,bulls96_session_ingest_seeder,search_consumer_runtime,bulls96_read_api;
+GRANT EXECUTE ON FUNCTION sessions.ingest_direct_turn_fanout_checkpoint(jsonb) TO bulls96_session_ingest;
+
 CREATE FUNCTION sessions.ingest_direct_turn_capability(p jsonb) RETURNS boolean
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp
 AS $direct_capability$
 DECLARE v_org text; v_ws text; v_user text;
 BEGIN
   PERFORM sessions.ingest_require_role('bulls96_session_ingest');
-  PERFORM sessions.ingest_exact_keys(p,ARRAY['generation','tenant']);
+  PERFORM sessions.ingest_exact_keys(p,ARRAY['generation','originSha256','tenant']);
   PERFORM sessions.ingest_exact_keys(p->'tenant',ARRAY['orgId','workspaceId','userId']);
   PERFORM sessions.ingest_require_generation(p->>'generation');
+  PERFORM sessions.ingest_publication_origin_validate('s3',p->>'originSha256');
   v_org:=sessions.ingest_identifier(p#>'{tenant,orgId}',false);
   v_ws:=sessions.ingest_identifier(p#>'{tenant,workspaceId}',false);
   v_user:=sessions.ingest_identifier(p#>'{tenant,userId}',false);
-  PERFORM sessions.ingest_org_admission_hold_check(v_org,'publication');
+  PERFORM sessions.ingest_org_admission_hold_check(v_org,'admission');
   PERFORM sessions.operator_user_erase_control_gate(v_org,v_ws,v_user);
   RETURN to_regprocedure('sessions.session_neon_free_for(text,text)') IS NOT NULL
      AND EXISTS (SELECT 1 FROM sessions.ingest_frozen_source_completeness WHERE singleton)
-     AND EXISTS (SELECT 1 FROM sessions.session_neon_census_seal WHERE singleton);
+     AND EXISTS (SELECT 1 FROM sessions.session_neon_census_seal WHERE singleton)
+     AND EXISTS (SELECT 1 FROM sessions.ingest_direct_turn_fanout_checkpoint c
+       WHERE c.origin_sha256=p->>'originSha256' AND c.generation=p->>'generation'
+         AND c.completed_at>clock_timestamp()-interval '3 minutes');
 END
 $direct_capability$;
 REVOKE ALL ON FUNCTION sessions.ingest_direct_turn_capability(jsonb)
@@ -626,7 +721,7 @@ BEGIN
 
   SELECT count(*) INTO v_resets FROM sessions.upload_resets WHERE (org_id,workspace_id,user_id)=(v_org,v_ws,v_user);
   FOR v_candidate IN
-    SELECT g.*,c.base_generation,c.base_head_version,c.base_manifest_etag,c.pointer_row,c.lease_until
+    SELECT g.*,c.base_generation,c.base_head_version,c.base_manifest_etag,c.pointer_row,c.lease_until,c.staged
     FROM sessions.ingest_direct_turn_candidates c JOIN sessions.ingest_publication_generations g USING(generation)
     WHERE c.claim_token=v_token AND c.batch_digest=v_digest
       AND (g.org_id,g.workspace_id,g.user_id,g.origin_id)=(v_org,v_ws,v_user,v_origin)
@@ -636,7 +731,7 @@ BEGIN
     v_pair:=jsonb_build_array(jsonb_build_array(v_candidate.source,v_candidate.session_id));
     SELECT coalesce(max(epoch),0) INTO v_fence FROM sessions.ingest_fence_versions
       WHERE (org_id,workspace_id,user_id,origin_id,source,session_id)=(v_org,v_ws,v_user,v_origin,v_candidate.source,v_candidate.session_id);
-    IF NOT ((p->'sessions') @> v_pair) OR v_seen @> v_pair
+    IF NOT ((p->'sessions') @> v_pair) OR v_seen @> v_pair OR NOT v_candidate.staged
       OR v_row IS NULL OR v_candidate.reset_epoch<>v_resets OR v_candidate.fence_epoch<>v_fence
       OR NOT sessions.ingest_publication_origin_check(v_candidate.generation,p_provider,p_origin_sha256)
     THEN RAISE EXCEPTION USING ERRCODE='40001', MESSAGE='direct turns: landed candidate fenced or unavailable'; END IF;

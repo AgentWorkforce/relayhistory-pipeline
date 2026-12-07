@@ -47,6 +47,7 @@ import {
   sessionIngestStage,
   SESSION_INGEST_STAGE,
   SESSION_INGEST_WORKER,
+  DIRECT_TURN_FENCE_DRAIN_CRON,
   FANOUT_QUEUE,
   FANOUT_DLQ,
   ADMISSION_QUEUE,
@@ -540,10 +541,12 @@ export function guardOperatorFetch(
   base: typeof fetch,
   acceptanceMode: "canonical" | "buffered" = "canonical",
   asyncAdmission = false,
+  directTurnsFenceDrain = false,
 ): typeof fetch {
   // Admission queues exist only for a buffered capture whose resolved async admission is on/drain
   // (the caller passes resolvedAsyncAdmission(...) !== "off").
   if (asyncAdmission && acceptanceMode !== "buffered") refuse("admission_scope");
+  if (directTurnsFenceDrain && acceptanceMode !== "buffered") refuse("worker_schedule_scope");
   const state = operatorStateUrl(secrets.stateUrl),
     queueIds = new Map<string, string>(),
     resources = sessionIngestResources(asyncAdmission),
@@ -628,6 +631,15 @@ export function guardOperatorFetch(
     if (mode !== "deploy") refuse("plan_cloudflare_write");
     if (path === "workers/scripts/" + SESSION_INGEST_WORKER && method === "PUT")
       return send();
+    if (path === "workers/scripts/" + SESSION_INGEST_WORKER + "/schedules" && method === "PUT") {
+      if (!directTurnsFenceDrain || url.search) refuse("worker_schedule_scope");
+      const body = init?.body === undefined && input instanceof Request
+        ? await input.clone().json()
+        : await new Response(init?.body).json();
+      if (JSON.stringify(body) !== JSON.stringify([{ cron: DIRECT_TURN_FENCE_DRAIN_CRON }]))
+        refuse("worker_schedule_scope");
+      return send();
+    }
     if (
       path === "workers/scripts/" + SESSION_INGEST_WORKER + "/settings" &&
       method === "PATCH"
@@ -950,6 +962,8 @@ export function assertOperatorSnapshot(
       refuse("native_resource_props");
     if (id === "session-ingest") {
       assertPrivateWorker(props, () => refuse("native_private_worker"));
+      if ((input.sessionIngest.directTurnsFenceDrain === "true") !== (props.env?.INGEST_DIRECT_TURNS_FENCE_DRAIN === "true"))
+        refuse("native_worker_schedule");
       if (props.main !== "src/session-ingest/cloudflare-worker.ts")
         refuse("native_worker_entrypoint");
       assertNoSecretLiterals(props.env, () =>
@@ -1046,6 +1060,14 @@ export function assertOperatorSnapshot(
                 proposedEnv?.INGEST_SYNC_ADMISSION_FROZEN_RECEIPT !== undefined)
               refuse("native_binding_target");
             deletedValue = "on";
+          } else if (b.sid === "INGEST_DIRECT_TURNS_ENABLED") {
+            if (input.sessionIngest.directTurnsEnabled !== undefined ||
+                currentEnv?.INGEST_DIRECT_TURNS_ENABLED !== "true" ||
+                currentEnv?.INGEST_DIRECT_TURNS_FENCE_DRAIN !== "true" ||
+                proposedEnv?.INGEST_DIRECT_TURNS_ENABLED !== undefined ||
+                proposedEnv?.INGEST_DIRECT_TURNS_FENCE_DRAIN !== "true")
+              refuse("native_binding_target");
+            deletedValue = currentEnv.INGEST_DIRECT_TURNS_ENABLED;
           } else if (b.sid === "INGEST_ADVERTISED_MAX_RECORDS") {
             // Removing the advertised limit (back to the default 500): only a validated live value.
             if (!advertisedMaxRecordsDeletionAllowed(input.sessionIngest, currentEnv, proposedEnv))
@@ -1351,6 +1373,7 @@ export async function retainedOperatorPlan(
               runtime.fetcher,
               input.sessionIngest.acceptanceMode,
               resolvedAsyncAdmission(input.sessionIngest) !== "off",
+              input.sessionIngest.directTurnsFenceDrain === "true",
             ),
             mode,
           ),

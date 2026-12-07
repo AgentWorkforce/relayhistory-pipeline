@@ -168,6 +168,55 @@ describe.skipIf(!url)("turn fence registration on real PostgreSQL", () => {
         "SELECT session_id FROM sessions.turn_session_fences WHERE org_id=$1 AND workspace_id=$2 AND session_id=ANY($3::text[]) ORDER BY session_id",
         [tenant.orgId, tenant.workspaceId, [ea, eb]],
       )).rows.map((row) => row.session_id)).toEqual([ea, eb]);
+
+      const generation = "a".repeat(64);
+      const originSha256 = "b".repeat(64);
+      await pool.query(`CREATE TABLE IF NOT EXISTS sessions.__96bulls_role_validation
+        (name text PRIMARY KEY, generation text, status text, updated_at timestamptz DEFAULT now())`);
+      await pool.query(`INSERT INTO sessions.__96bulls_role_validation (name,generation,status)
+        VALUES ('session_directory_search_worker',$1,'pass')`, [generation]);
+      const direct = "direct-writer-first";
+      const arm = (sessionId: string) => writer.query<{ armed: boolean }>(
+        "SELECT sessions.ingest_direct_turn_arm_scope($1::jsonb) AS armed", [
+          JSON.stringify({ tenant, generation, originSha256, sessions: [["claude", sessionId]] }),
+        ],
+      );
+      const writerBegin = () => writer.query("BEGIN;SET LOCAL ROLE bulls96_session_ingest;SET LOCAL statement_timeout='10s'");
+      await writerBegin();
+      await register(writer, direct);
+      expect((await arm(direct)).rows).toEqual([{ armed: true }]);
+      await eraser.query("BEGIN;SET LOCAL statement_timeout='10s'");
+      const directErase = erase(eraser, direct);
+      await waitForLock(eraserPid, writerPid);
+      await writer.query("COMMIT");
+      await directErase;
+      await eraser.query("COMMIT");
+      expect((await pool.query(
+        "SELECT user_id,origin_sha256 FROM sessions.ingest_direct_turn_fanout WHERE org_id=$1 AND session_id=$2",
+        [tenant.orgId, direct],
+      )).rows).toEqual([{ user_id: tenant.userId, origin_sha256: originSha256 }]);
+
+      const racing = "direct-fence-first";
+      await writerBegin();
+      await register(writer, racing);
+      await writer.query("COMMIT");
+      await eraser.query("BEGIN;SET LOCAL statement_timeout='10s'");
+      await eraser.query(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1||chr(31)||$2||chr(31)||'claude'||chr(31)||$3,0))",
+        [tenant.orgId, tenant.workspaceId, racing],
+      );
+      await writerBegin();
+      await expect(arm(racing)).rejects.toMatchObject({ code: "40001" });
+      await writer.query("ROLLBACK");
+      await erase(eraser, racing);
+      await eraser.query("COMMIT");
+      await writerBegin();
+      await expect(arm(racing)).rejects.toMatchObject({ code: "40001" });
+      await writer.query("ROLLBACK");
+      expect((await pool.query(
+        "SELECT id FROM sessions.ingest_direct_turn_fanout WHERE org_id=$1 AND session_id=$2",
+        [tenant.orgId, racing],
+      )).rows).toEqual([]);
     } finally {
       for (const client of held) {
         await client.query("ROLLBACK").catch(() => {});

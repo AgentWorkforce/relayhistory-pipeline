@@ -4,6 +4,7 @@ import type { CanonicalPointer } from "../session-read-api/canonical.ts";
 import { layoutComponent } from "../shared/layout-component.ts";
 import { directTurnCandidateWriter, writeDirectTurnsImage } from "./direct-turns-candidate.ts";
 import type { DirectTurnPublication } from "./direct-turns-commit.ts";
+import type { ClaimInput } from "./ledger.ts";
 import type { SqlRun } from "./ledger-sql.ts";
 import { prepareDirectTurnsImage } from "./publication-image.ts";
 import { publicationStoreOrigin } from "./publication-origin.ts";
@@ -22,6 +23,20 @@ const BASE = "SELECT sessions.ingest_direct_turn_base_origin($1::jsonb,$2,$3) AS
 const unavailable = () => Object.assign(Error("direct_turn_stage_unavailable"), { code: "direct_turn_stage_unavailable" });
 const positive = (value: unknown): value is string => typeof value === "string" && /^[1-9][0-9]{0,18}$/.test(value);
 
+export function directTurnStageWitness(run: SqlRun, target: PublicationTarget, signal: AbortSignal) {
+  const origin = publicationStoreOrigin(target);
+  if (origin?.provider !== "s3") throw unavailable();
+  return async ({ tenant, sessions, batchDigest }: Pick<ClaimInput, "tenant" | "sessions" | "batchDigest">, claimToken: string, mark: boolean) => {
+    signal.throwIfAborted();
+    const { rows } = await run("SELECT sessions.ingest_direct_turn_stage_state($1::jsonb) AS ready", [
+      JSON.stringify({ generation: target.generation, originSha256: origin.sha256, tenant, sessions, claimToken, batchDigest, mark }),
+    ]);
+    signal.throwIfAborted();
+    if (rows.length !== 1 || typeof rows[0]?.ready !== "boolean" || (mark && !rows[0].ready)) throw unavailable();
+    return rows[0].ready;
+  };
+}
+
 /** Stage each accepted logical scope from the managed head held by the signed writer. */
 export function directTurnStager(
   run: SqlRun,
@@ -34,7 +49,8 @@ export function directTurnStager(
   if (origin?.provider !== "s3" || !/^[0-9a-f]{64}$/.test(target.generation)) throw unavailable();
   const store = boundedPublicationStore(sourceStore, signal);
   const writer = directTurnCandidateWriter(run, target, sourceStore);
-  return async ({ tenant, prepared, machineId }, records, claimToken) => {
+  const witness = directTurnStageWitness(run, target, signal);
+  return async ({ tenant, prepared, machineId, sessions }, records, claimToken) => {
     const receivedAt = now();
     const groups = new Map<string, { source: string; sessionId: string; records: PreparedDelivery["records"] }>();
     for (const record of records) {
@@ -72,5 +88,6 @@ export function directTurnStager(
       }, head, target, store, signal);
       await writeDirectTurnsImage(writer, candidate, image, signal);
     }
+    await witness({ tenant, sessions, batchDigest: prepared.batchDigest }, claimToken, true);
   };
 }
