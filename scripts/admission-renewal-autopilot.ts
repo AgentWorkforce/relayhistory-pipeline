@@ -222,9 +222,9 @@ export function watchdogVerdict(s: AutopilotState, now: number): string | null {
 
 /** Every child call is bounded: a hung gh or relay send is killed and fails like any other error. */
 export const CHILD_TIMEOUT_MS = 60_000;
-export type Exec = (argv: string[]) => string;
-export const boundedExec: Exec = (argv) => {
-  const p = spawnSync(argv[0]!, argv.slice(1), { encoding: "utf8", timeout: CHILD_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024 });
+export type Exec = (argv: string[], timeoutMs?: number) => string;
+export const boundedExec: Exec = (argv, timeoutMs = CHILD_TIMEOUT_MS) => {
+  const p = spawnSync(argv[0]!, argv.slice(1), { encoding: "utf8", timeout: Math.max(1, Math.min(CHILD_TIMEOUT_MS, timeoutMs)), killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024 });
   if (p.error || p.status !== 0)
     throw new Error(`${argv[0]} ${argv[1] ?? ""} failed: ${p.error?.message ?? `exit ${p.status}: ${p.stderr?.slice(0, 400)}`}`);
   return p.stdout;
@@ -235,7 +235,7 @@ const sleep = (n: number) => new Promise((r) => setTimeout(r, n));
 const WORKFLOW_FILE = ADMISSION_RENEWAL_WORKFLOW.split("/").pop()!;
 
 export function realDeps(env: Record<string, string | undefined> = process.env, run: Exec = boundedExec,
-  pause: (ms: number) => Promise<void> = sleep): AutopilotDeps {
+  pause: (ms: number) => Promise<void> = sleep, clock: () => number = Date.now): AutopilotDeps {
   const repo = S.repository;
   const stateDir = env.AUTOPILOT_STATE_DIR ?? join(env.HOME ?? ".", ".local/state/admission-renewal-autopilot");
   const stateFile = join(stateDir, "state.json");
@@ -253,15 +253,19 @@ export function realDeps(env: Record<string, string | undefined> = process.env, 
         ...Object.entries(inputs).flatMap(([k, v]) => ["-f", `${k}=${v}`])]);
       const runId = out.match(new RegExp(`/${repo}/actions/runs/([0-9]+)`))?.[1];
       if (!runId) throw new Error("dispatch did not report its run id");
-      const deadline = Date.now() + RUN_DEADLINE_MS;
+      const deadline = clock() + RUN_DEADLINE_MS;
       for (;;) {
+        // The budget is checked before each poll, caps the poll's own timeout and the sleep, and is checked again
+        // before a result is accepted: a run that completes after its deadline is deadline_exceeded, never success.
+        const left = deadline - clock();
+        if (left <= 0) return { runId, conclusion: "deadline_exceeded" };
         let r: { status?: string; conclusion?: string } | null = null;
-        try { r = JSON.parse(run(["gh", "api", `repos/${repo}/actions/runs/${runId}`])); } catch { /* a failed or hung poll: poll again */ }
+        try { r = JSON.parse(run(["gh", "api", `repos/${repo}/actions/runs/${runId}`], left)); } catch { /* a failed or hung poll: poll again */ }
+        if (clock() > deadline) return { runId, conclusion: "deadline_exceeded" };
         if (r?.status === "completed") return { runId, conclusion: String(r.conclusion) };
         // A protected environment that gains required reviewers parks the run; report it, never bypass it.
         if (r?.status === "waiting") return { runId, conclusion: "waiting_for_approval" };
-        if (Date.now() > deadline) return { runId, conclusion: "deadline_exceeded" };
-        await pause(15000);
+        await pause(Math.min(15000, Math.max(0, deadline - clock())));
       }
     },
     artifactJson: async (runId, artifact) => {

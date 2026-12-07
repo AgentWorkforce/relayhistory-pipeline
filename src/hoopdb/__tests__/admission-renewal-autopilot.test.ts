@@ -304,3 +304,30 @@ test("dispatch refuses when gh does not report the created run (never searches b
   const d = realDeps({ AUTOPILOT_ALERT_TO: "x", HOME: "/tmp" }, () => "", async () => {});
   await expect(d.dispatch({ mode: "readback", sha: SHA })).rejects.toThrow("did not report its run id");
 });
+
+test("run deadline: a success that arrives after the deadline is deadline_exceeded, and the budget caps poll and sleep", async () => {
+  let t = 0;
+  const timeouts: number[] = [];
+  const sleeps: number[] = [];
+  let polls = 0;
+  const exec: Exec = (argv, timeoutMs) => {
+    if (argv[1] === "workflow") return "https://github.com/AgentWorkforce/relayhistory-pipeline/actions/runs/99\n";
+    timeouts.push(timeoutMs ?? -1);
+    polls++;
+    if (polls < 3) { t += 20 * 60_000; return JSON.stringify({ status: "in_progress" }); }
+    t += 20 * 60_000 + 14_900; // the poll itself runs past the 60 min deadline, then reports success
+    return JSON.stringify({ status: "completed", conclusion: "success" });
+  };
+  const d = realDeps({ AUTOPILOT_ALERT_TO: "x", HOME: "/tmp" }, exec, async (ms) => { sleeps.push(ms); }, () => t);
+  expect(await d.dispatch({ mode: "plan", sha: SHA })).toEqual({ runId: "99", conclusion: "deadline_exceeded" });
+  expect(timeouts[0]).toBe(60 * 60_000);
+  expect(timeouts[2]).toBe(20 * 60_000); // the third poll may use only what is left
+  expect(Math.max(...sleeps)).toBeLessThanOrEqual(15_000);
+  // Already past the deadline: no poll at all.
+  let polled = false;
+  const late = realDeps({ AUTOPILOT_ALERT_TO: "x", HOME: "/tmp" }, (a) => { if (a[1] === "api") polled = true;
+    return a[1] === "workflow" ? "https://github.com/AgentWorkforce/relayhistory-pipeline/actions/runs/5\n" : ""; },
+    async () => {}, (() => { let n = 0; return () => (n++ === 0 ? 0 : 61 * 60_000); })());
+  expect(await late.dispatch({ mode: "plan", sha: SHA })).toEqual({ runId: "5", conclusion: "deadline_exceeded" });
+  expect(polled).toBe(false);
+});
