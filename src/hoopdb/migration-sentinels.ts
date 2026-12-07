@@ -759,6 +759,10 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     evidence: "table sessions.work_group_snapshots and function sessions.work_groups_page_v1",
     sql: "SELECT to_regclass('sessions.work_group_snapshots') IS NOT NULL AND to_regprocedure('sessions.work_groups_page_v1(text,text,text,text,text,integer)') IS NOT NULL AS applied",
   },
+  "upstream:20261206211000_work_group_agent_identity.sql": {
+    evidence: "column sessions.session_directory_agents.registration_ref and identity-bearing work_groups_spawn_rows_v1",
+    sql: "SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('sessions.session_directory_agents') AND attname='registration_ref' AND NOT attisdropped) AND EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.work_groups_spawn_rows_v1(text,text,integer)') AND prosrc LIKE '%pa.registration_ref%') AS applied",
+  },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",
     sql: "SELECT to_regprocedure('sessions.coordination_advisor_write_facts_v1(text,text,timestamptz,timestamptz,text,integer)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisories_recent_v1(text,text,timestamptz)') IS NOT NULL AS applied",

@@ -28,8 +28,12 @@ const row = (parent: string, child: string, over: Partial<SpawnRow> = {}): Spawn
   evidenceEventId: `event-${parent}-${child}`,
   evidenceObservedAt: at,
   parentDisplayName: `Agent ${parent}`,
+  parentRegistrationName: null,
+  parentRegistrationRef: null,
   parentState: "active",
   childDisplayName: `Agent ${child}`,
+  childRegistrationName: null,
+  childRegistrationRef: null,
   childState: "done",
   ...over,
 });
@@ -96,6 +100,31 @@ describe("explicit spawn-tree groups", () => {
     ])[0]!;
     expect(laterChild.id).toBe(oneChild.id);
   });
+
+  test("registration identity overrides the directory label and carries only the opaque immutable id", () => {
+    const group = explicitSpawnGroups([row("root", "child", {
+      parentRegistrationName: "relay-root",
+      parentRegistrationRef: "agent_root-1",
+      childRegistrationName: "relay-child",
+      childRegistrationRef: "agent_child-2",
+    })])[0]!;
+    expect(group.members.map((member) => [member.session.sessionId, member.displayName, member.registrationRef]))
+      .toEqual([
+        ["child", "relay-child", "agent_child-2"],
+        ["root", "relay-root", "agent_root-1"],
+      ]);
+  });
+
+  test("partial, address-shaped and contradictory registration identities fail closed", () => {
+    expect(() => explicitSpawnGroups([row("root", "child", { parentRegistrationName: "relay-root" })]))
+      .toThrow("work_groups_candidate_invalid");
+    expect(() => explicitSpawnGroups([row("root", "child", { childRegistrationRef: "agent_child" })]))
+      .toThrow("work_groups_candidate_invalid");
+    expect(() => explicitSpawnGroups([
+      row("root", "child-a", { parentRegistrationName: "relay-root", parentRegistrationRef: "agent_root" }),
+      row("root", "child-b", { parentRegistrationName: "renamed", parentRegistrationRef: "agent_root" }),
+    ])).toThrow("work_groups_candidate_invalid");
+  });
 });
 
 describe("producer gating and isolation", () => {
@@ -104,10 +133,33 @@ describe("producer gating and isolation", () => {
       org_id: "org-other", workspace_id: "ws-other", source: "codex", relationship_uid: "rel-1",
       parent_session_id: "parent", child_session_id: "child", relationship_kind: "spawn",
       evidence_kind: "tool_use", evidence_event_id: "event-1", evidence_observed_at: at,
-      parent_display_name: null, parent_state: null, child_display_name: null, child_state: null,
+      parent_display_name: null, parent_registration_name: null, parent_registration_ref: null, parent_state: null,
+      child_display_name: null, child_registration_name: null, child_registration_ref: null, child_state: null,
     }] as R[] }) };
     await expect(sqlWorkGroupsProducerStore(db).spawnRows("org-a", "ws-a", 2))
       .rejects.toThrow("work_groups_cross_tenant_candidate");
+  });
+
+  test("an address is refused at the adapter and a half registration identity at grouping", async () => {
+    const candidate = (over: Record<string, unknown>) => ({ query: async <R>() => ({ rows: [{
+      org_id: "org-a", workspace_id: "ws-a", source: "codex", relationship_uid: "rel-1",
+      parent_session_id: "parent", child_session_id: "child", relationship_kind: "spawn",
+      evidence_kind: "tool_use", evidence_event_id: "event-1", evidence_observed_at: at,
+      parent_display_name: null, parent_registration_name: "relay-parent", parent_registration_ref: "agent_parent",
+      parent_state: null, child_display_name: null, child_registration_name: null, child_registration_ref: null,
+      child_state: null, ...over,
+    }] as R[] }) });
+    await expect(sqlWorkGroupsProducerStore(candidate({ parent_registration_ref: "relay-parent@machine" }))
+      .spawnRows("org-a", "ws-a", 2)).rejects.toThrow("work_groups_candidate_invalid");
+    await expect(sqlWorkGroupsProducerStore(candidate({ parent_registration_name: "relay-parent@machine" }))
+      .spawnRows("org-a", "ws-a", 2)).rejects.toThrow("work_groups_candidate_invalid");
+    await expect(sqlWorkGroupsProducerStore(candidate({ parent_registration_name: "relay_parent" }))
+      .spawnRows("org-a", "ws-a", 2)).rejects.toThrow("work_groups_candidate_invalid");
+    await expect(sqlWorkGroupsProducerStore(candidate({ parent_registration_ref: null }))
+      .spawnRows("org-a", "ws-a", 2)).resolves.toHaveLength(1);
+    const half = await sqlWorkGroupsProducerStore(candidate({ parent_registration_ref: null }))
+      .spawnRows("org-a", "ws-a", 2);
+    expect(() => explicitSpawnGroups(half)).toThrow("work_groups_candidate_invalid");
   });
 
   test("requires both the process flag and the per-workspace work_groups control", async () => {
