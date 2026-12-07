@@ -387,6 +387,23 @@ export const srvWriterReadObjects = (bucketArn: string, inboxAuthorityKeyRoot?: 
  * policies (PutUserPolicy answers LimitExceeded above it). The srv-writer holds one inline policy (`transcripts`).
  */
 export const SRV_WRITER_POLICY_MAX_CHARS = 2048;
+/** The refusal code when the srv-writer's inline policies would exceed SRV_WRITER_POLICY_MAX_CHARS. */
+export const SRV_WRITER_POLICY_OVER_CAP = "srv_writer_policy_over_cap";
+/** One policy document's size as IAM counts it: its JSON, whitespace excluded. */
+export const iamPolicyChars = (document: unknown) => JSON.stringify(document).replace(/\s/g, "").length;
+/**
+ * Fail closed: the srv-writer user's inline policies (every one, summed) must fit IAM's user cap, or PutUserPolicy
+ * fails mid-apply. Called on the rendered plan by the lone srv-writer update phases (assertSrvWriterPlannedPoliciesFit).
+ * Not yet where the stack declares the user: the upload-inbox wall (historyUploadDirectInfra) and the inbox authority
+ * root already take the declared policy over the cap, so a declaration-time refusal would refuse every such stage.
+ */
+export function assertSrvWriterInlinePoliciesFit(documents: readonly unknown[], refuse: (why: string) => never): number {
+  if (documents.length === 0) refuse(`${SRV_WRITER_POLICY_OVER_CAP}: no srv-writer inline policy document to size`);
+  const total = documents.reduce<number>((sum, document) => sum + iamPolicyChars(document), 0);
+  if (total > SRV_WRITER_POLICY_MAX_CHARS)
+    refuse(`${SRV_WRITER_POLICY_OVER_CAP}: the srv-writer inline policies are ${total} characters (whitespace excluded), over IAM's ${SRV_WRITER_POLICY_MAX_CHARS} per user; PutUserPolicy would refuse them`);
+  return total;
+}
 
 /**
  * Inputs a transcript-store stage must not carry: it is S3 only (decision 0001),
@@ -1741,10 +1758,144 @@ function srvWriterPolicyUpdatePhase(detailedPlanText: string, refuse: (why: stri
   const mentions = (mark: "+" | "-") => lines.filter((line) => line.startsWith(`  ${mark} `) && line.includes(candidate)).length;
   if (mentions("+") > mentions("-")) {
     assertSrvWriterInboxPolicyDiff(detailedPlanText, refuse);
+    assertSrvWriterPlannedPoliciesFit(detailedPlanText, "srv-writer inbox policy update", refuse);
     return "srv-writer inbox policy update";
   }
   assertSrvWriterMarkerReadDiff(detailedPlanText, refuse);
+  assertSrvWriterPlannedPoliciesFit(detailedPlanText, "srv-writer marker read update", refuse);
   return "srv-writer marker read update";
+}
+
+/**
+ * The planned srv-writer user's inline policies must fit IAM's user cap (assertSrvWriterInlinePoliciesFit). The
+ * planned side of the user's update block is every unchanged context line plus every `+` line; it is parsed back
+ * (parsePlanYaml) and every policy document in it (each mapping with a Statement), changed or not, is summed. Anything
+ * the parser does not recognise refuses (`srv_writer_policy_unparsed`): a size that cannot be computed is not admitted.
+ */
+function assertSrvWriterPlannedPoliciesFit(detailedPlanText: string, label: string, refuse: (why: string) => never): void {
+  const say = (why: string): never => refuse(`${label}: ${why}`);
+  const planned: string[] = [];
+  for (const line of detailedBlock(detailedPlanText.split(/\r?\n/), "transcript-srv-writer")) {
+    if (line.trim() === "") continue;
+    const marked = /^  ([+-]) (.*)$/.exec(line);
+    if (marked) { if (marked[1] === "+") planned.push(marked[2]!); continue; }
+    if (!line.startsWith("  ")) say("srv_writer_policy_unparsed: an unmarked line outside the rendered properties");
+    planned.push(line.slice(2));
+  }
+  const tree = parsePlanYaml(planned, (why) => say(`srv_writer_policy_unparsed: ${why}`));
+  const documents: unknown[] = [];
+  const collect = (value: unknown): void => {
+    if (Array.isArray(value)) { value.forEach(collect); return; }
+    if (value === null || typeof value !== "object") return;
+    if (Object.hasOwn(value, "Statement")) { documents.push(value); return; }
+    Object.values(value).forEach(collect);
+  };
+  collect(tree);
+  assertSrvWriterInlinePoliciesFit(documents, say);
+}
+
+type PlanYaml = string | number | boolean | null | PlanYaml[] | { [key: string]: PlanYaml };
+
+/**
+ * The block YAML Alchemy renders in a detailed plan (yaml `stringify`, lineWidth 0: block mappings and sequences,
+ * plain, single- and double-quoted scalars, `[]` and `{}`), parsed back with the YAML 1.2 core schema. Anything else
+ * (flow collections with content, block scalars, anchors, aliases, tags, comments, tabs, duplicate keys) refuses.
+ */
+function parsePlanYaml(source: readonly string[], refuse: (why: string) => never): PlanYaml {
+  const lines = source.map((text) => {
+    if (/\t/.test(text)) refuse("tab");
+    const indent = text.search(/\S/);
+    return { indent, content: text.slice(indent) };
+  });
+  if (lines.length === 0) refuse("empty document");
+  const isSeq = (content: string) => content === "-" || content.startsWith("- ");
+  const scalar = (text: string): PlanYaml => {
+    if (text.startsWith("\"")) {
+      if (!/^"(?:[^"\\]|\\.)*"$/.test(text)) refuse("unterminated double-quoted scalar");
+      try { return JSON.parse(text) as string; } catch { return refuse("double-quoted scalar"); }
+    }
+    if (text.startsWith("'")) {
+      const quoted = /^'((?:[^']|'')*)'$/.exec(text);
+      if (!quoted) refuse("unterminated single-quoted scalar");
+      return quoted![1]!.replace(/''/g, "'");
+    }
+    if (text === "[]") return [];
+    if (text === "{}") return {};
+    if (/^[[\]{}&*!|>%@`#,?]/.test(text) || / #/.test(text) || text.startsWith(": ")) refuse("unsupported scalar");
+    if (/^(?:~|null|Null|NULL)$/.test(text)) return null;
+    if (/^(?:true|True|TRUE)$/.test(text)) return true;
+    if (/^(?:false|False|FALSE)$/.test(text)) return false;
+    if (/^[-+]?[0-9]+$/.test(text) || /^[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?$/.test(text)) return Number(text);
+    if (/^(?:0o[0-7]+|0x[0-9a-fA-F]+|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$/.test(text)) refuse("unsupported number");
+    return text;
+  };
+  /** `key: value` or `key:`; undefined when the text is not a mapping entry. */
+  const entry = (text: string): { key: string; value?: string } | undefined => {
+    let key: string, rest: string;
+    if (text.startsWith("\"")) {
+      const m = /^("(?:[^"\\]|\\.)*"):(.*)$/.exec(text);
+      if (!m) return undefined;
+      try { key = JSON.parse(m[1]!) as string; } catch { return refuse("double-quoted key"); }
+      rest = m[2]!;
+    } else if (text.startsWith("'")) {
+      const m = /^'((?:[^']|'')*)':(.*)$/.exec(text);
+      if (!m) return undefined;
+      key = m[1]!.replace(/''/g, "'"); rest = m[2]!;
+    } else {
+      const at = text.indexOf(": ");
+      if (at >= 0) { key = text.slice(0, at); rest = text.slice(at + 1); }
+      else if (text.endsWith(":")) { key = text.slice(0, -1); rest = ""; }
+      else return undefined;
+      if (key === "" || /^[-?:,[\]{}#&*!|>'"%@`]/.test(key)) refuse("unsupported key");
+    }
+    if (rest !== "" && !rest.startsWith(" ")) return undefined;
+    const value = rest.trim();
+    return value === "" ? { key } : { key, value };
+  };
+  let i = 0;
+  const node = (indent: number): PlanYaml => {
+    if (i >= lines.length || lines[i]!.indent !== indent) refuse("indentation");
+    return isSeq(lines[i]!.content) ? seq(indent) : map(indent);
+  };
+  const seq = (indent: number): PlanYaml[] => {
+    const items: PlanYaml[] = [];
+    while (i < lines.length && lines[i]!.indent === indent && isSeq(lines[i]!.content)) {
+      const rest = lines[i]!.content === "-" ? "" : lines[i]!.content.slice(2).replace(/^ +/, "");
+      const inner = indent + (lines[i]!.content.length - lines[i]!.content.slice(1).trimStart().length);
+      if (rest === "") {
+        i++;
+        if (i < lines.length && lines[i]!.indent > indent) items.push(node(lines[i]!.indent));
+        else items.push(null);
+      } else if (isSeq(rest) || entry(rest)) {
+        lines[i] = { indent: inner, content: rest };
+        items.push(node(inner));
+      } else {
+        items.push(scalar(rest));
+        i++;
+      }
+    }
+    if (i < lines.length && lines[i]!.indent > indent) refuse("indentation");
+    return items;
+  };
+  const map = (indent: number): { [key: string]: PlanYaml } => {
+    const out: { [key: string]: PlanYaml } = {};
+    while (i < lines.length && lines[i]!.indent === indent && !isSeq(lines[i]!.content)) {
+      const e = entry(lines[i]!.content);
+      if (!e) return refuse("not a mapping entry");
+      if (Object.hasOwn(out, e.key) || e.key === "__proto__") refuse("duplicate or reserved key");
+      i++;
+      let value: PlanYaml;
+      if (e.value !== undefined) value = scalar(e.value);
+      else if (i < lines.length && (lines[i]!.indent > indent || (lines[i]!.indent === indent && isSeq(lines[i]!.content)))) value = node(lines[i]!.indent);
+      else value = null;
+      Object.defineProperty(out, e.key, { value, enumerable: true, writable: true, configurable: true });
+    }
+    if (i < lines.length && lines[i]!.indent > indent) refuse("indentation");
+    return out;
+  };
+  const root = node(lines[0]!.indent);
+  if (i !== lines.length) refuse("trailing content");
+  return root;
 }
 
 /**
