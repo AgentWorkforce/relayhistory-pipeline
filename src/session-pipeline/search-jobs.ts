@@ -25,8 +25,9 @@
  * role: enqueueSearchWake, replaySearchDeadLetter, catchUpTick and parkSearchJobs (TypeScript over the guarded queue,
  * which admits search-index writes only from the schema owner) and archiveSearchStage (archive_search_stage_v1,
  * EXECUTE to service_role only). The hosted evidence bootstrap has its own narrow runtime-only boundary,
- * work_group_evidence_catch_up_v1: it selects persisted bootstrap membership and invokes the existing managed-wake
- * authority path with a hard per-call cap; it does not expose queue DML or the global catchUpTick.
+ * work_group_evidence_catch_up_v1: it selects persisted bootstrap membership and emits the existing managed
+ * publish-clock wake or the ordinary trusted-import pointer-clock wake with a hard per-call cap; it does not expose
+ * queue DML or the global catchUpTick.
  */
 import { deadLetterId, isStageMessage, type StageMessage } from "@rhc/lib/pipeline/dlq.ts";
 import { pipelineEventKey } from "@rhc/lib/pipeline/events.ts";
@@ -315,8 +316,8 @@ export interface EvidenceCatchUpSummary {
 /**
  * Hosted runtime boundary for an explicit work-group evidence bootstrap page.
  * The SECURITY DEFINER RPC selects only persisted bootstrap members that are
- * still unready and performs the existing managed-wake enqueue. The runtime
- * never receives table DML or access to the owner-only catchUpTick below.
+ * still unready and performs the normal managed or trusted-import enqueue. The
+ * runtime never receives table DML or access to the owner-only catchUpTick below.
  */
 export async function catchUpWorkGroupEvidence(
   sql: SqlExecutor,

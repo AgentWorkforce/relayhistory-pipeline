@@ -1002,16 +1002,25 @@ async function dispatchLambdaEvent(event: PipelineLambdaEvent, ready: () => Prom
       const rt = await ready();
       if (!rt.env.searchJobs || !rt.deps.search) throw new Error("search jobs unavailable");
       const deadline = searchJobsDeadline(rt.env, context);
-      const catchUp = rt.env.searchJobs.evidenceCatchUp && !deadline?.()
-        ? await catchUpWorkGroupEvidence(searchJobsSql(rt.deps.pointer.db), rt.env.searchJobs.evidenceCatchUp.limit)
-        : undefined;
+      let catchUp: Awaited<ReturnType<typeof catchUpWorkGroupEvidence>> | undefined;
+      let catchUpError: unknown;
+      if (rt.env.searchJobs.evidenceCatchUp && !deadline?.()) {
+        try {
+          catchUp = await catchUpWorkGroupEvidence(searchJobsSql(rt.deps.pointer.db), rt.env.searchJobs.evidenceCatchUp.limit);
+        } catch (error) {
+          catchUpError = error;
+          // Catch-up has its own bounded statement budget. A refusal or
+          // timeout never starves the ordinary queue drain in this invocation.
+          log.error("work group evidence catch-up failed", { stage: "search-index", ...errorFields(error) });
+        }
+      }
       // The scheduled invocation probes FIRST (independently budgeted probe opportunity), then its ordinary passes.
       const s = await drainSearchJobs({ sql: searchJobsSql(rt.deps.pointer.db), search: rt.deps.search, claim: rt.env.searchJobs.claim,
         deadline, probeFirst: true });
       log.info("search jobs run", { stage: "search-index", claimed: s.claimed, acked: s.acked, retried: s.retried, exhausted: s.exhausted, skipped: s.lost, failed: s.failed,
         count: s.probes, catch_up_visited: catchUp?.visited ?? 0, catch_up_enqueued: catchUp?.enqueued ?? 0, catch_up_skipped: catchUp?.skipped ?? 0,
-        state: s.deadlineExit ? "deadline" : "complete", ok: s.failed === 0, duration_ms: Date.now() - started });
-      return { ok: s.failed === 0 };
+        state: s.deadlineExit ? "deadline" : "complete", ok: s.failed === 0 && catchUpError === undefined, duration_ms: Date.now() - started });
+      return { ok: s.failed === 0 && catchUpError === undefined };
     } catch (error) {
       log.error("search jobs run failed", { stage: "search-index", ...errorFields(error), duration_ms: Date.now() - started });
       return { ok: false };

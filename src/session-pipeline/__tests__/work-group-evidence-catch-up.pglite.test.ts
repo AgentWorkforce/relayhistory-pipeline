@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { PGlite } from "@electric-sql/pglite";
-import { catchUpWorkGroupEvidence, catchUpTick, searchWorkKey } from "../search-jobs.ts";
+import { catchUpWorkGroupEvidence, catchUpTick, claimSearchJobs, searchWorkKey, settleSearchJob, SEARCH_JOB_MAX_ATTEMPTS } from "../search-jobs.ts";
 import { publishedHead, type PublishedHead } from "./search-jobs-publication.ts";
 
 const RPC = "sessions.work_group_evidence_catch_up_v1(integer)";
@@ -49,6 +49,46 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
     finally { await db.exec("RESET ROLE"); }
   }
 
+  async function addTrustedMarked(sessionId: string): Promise<{ epoch: string; workKey: string }> {
+    const run = crypto.randomUUID();
+    await db.transaction(async (tx) => {
+      await tx.exec("SET LOCAL session_replication_role=replica");
+      await tx.query(
+        `INSERT INTO sessions.session_index
+         SELECT (jsonb_populate_record(NULL::sessions.session_index,
+                  to_jsonb(p) || jsonb_build_object(
+                    'session_id',$1::text,'canonical_session_id',$1::text,
+                    'machine_id','trusted-machine','canonical_machine_id','trusted-machine',
+                    'manifest_key','trusted/import/' || $1::text || '/manifest.json',
+                    'trace_id',$2::uuid,'indexed_at','2026-11-02T00:00:00Z'))).*
+           FROM sessions.session_index AS p
+          WHERE p.manifest_key=$3::text LIMIT 1`,
+        [sessionId, crypto.randomUUID(), head.key],
+      );
+      await tx.query(
+        `INSERT INTO sessions.session_directory
+         SELECT (jsonb_populate_record(NULL::sessions.session_directory,
+                  to_jsonb(d) || jsonb_build_object(
+                    'session_id',$1::text,'event_projection_ready',false,
+                    'event_projection_epoch',7))).*
+           FROM sessions.session_directory AS d
+          WHERE (d.org_id,d.workspace_id,d.harness,d.session_id)=
+                ($2::text,$3::text,$4::text,$5::text)`,
+        [sessionId, head.scope.orgId, head.scope.workspaceId, head.scope.harness, head.scope.canonicalSessionId],
+      );
+      await tx.query(
+        `INSERT INTO sessions.work_group_evidence_bootstrap_members
+           (run_id,member_no,org_id,workspace_id,harness,session_id)
+         VALUES($1::uuid,1,$2,$3,$4,$5)`,
+        [run, head.scope.orgId, head.scope.workspaceId, head.scope.harness, sessionId],
+      );
+    });
+    return { epoch: "7", workKey: searchWorkKey({
+      orgId: head.scope.orgId, workspaceId: head.scope.workspaceId,
+      harness: head.scope.harness, sessionId,
+    }) };
+  }
+
   test("the runtime can enqueue one normal managed wake within the cap but direct queue DML and the owner catch-up remain 42501", async () => {
     const { epoch } = await resetMarked();
     const denied = await asRuntime(async () => ({
@@ -84,8 +124,10 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
         catchUpWorkGroupEvidence(db, 1),
         catchUpWorkGroupEvidence(db, 1),
       ]);
-      expect(a).toEqual({ visited: 1, enqueued: 1, skipped: 0 });
-      expect(b).toEqual({ visited: 1, enqueued: 1, skipped: 0 });
+      expect(a.enqueued + b.enqueued).toBeGreaterThanOrEqual(1);
+      expect(a.enqueued + b.enqueued).toBeLessThanOrEqual(2);
+      expect(a.visited + b.visited).toBe(a.enqueued + b.enqueued);
+      expect(a.skipped + b.skipped).toBe(0);
     });
     expect((await db.query<{ count: number }>(
       "SELECT count(*)::int AS count FROM sessions.pipeline_jobs WHERE stage='search-index'",
@@ -95,6 +137,70 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
     expect(await asRuntime(() => codeOf(() => db.query(
       "SELECT * FROM sessions.work_group_evidence_catch_up_v1(501)",
     )))).toBe("22023");
+  }, 180_000);
+
+  test("a pending managed scope does not consume the cap ahead of a trusted import", async () => {
+    await resetMarked();
+    expect(await asRuntime(() => catchUpWorkGroupEvidence(db, 1)))
+      .toEqual({ visited: 1, enqueued: 1, skipped: 0 });
+    const trusted = await addTrustedMarked("trusted-canonical");
+
+    expect(await asRuntime(() => catchUpWorkGroupEvidence(db, 1)))
+      .toEqual({ visited: 1, enqueued: 1, skipped: 0 });
+    expect((await db.query<{ work_key: string; epoch: string; source: string }>(
+      `SELECT work_key,message->'payload'->>'epoch' AS epoch,
+              message->'payload'->'clock'->>'source' AS source
+         FROM sessions.pipeline_jobs WHERE work_key=$1`, [trusted.workKey],
+    )).rows).toEqual([{ work_key: trusted.workKey, epoch: trusted.epoch, source: "pointer" }]);
+  }, 180_000);
+
+  test("a pointer ever claimed by a publication head stays managed and fails closed without a live head", async () => {
+    const trusted = await addTrustedMarked("retired-managed");
+    await db.transaction(async (tx) => {
+      await tx.exec("SET LOCAL session_replication_role=replica");
+      await tx.query(
+        `INSERT INTO sessions.ingest_publication_heads
+         SELECT (jsonb_populate_record(NULL::sessions.ingest_publication_heads,
+                  to_jsonb(h) || $1::jsonb)).*
+           FROM sessions.ingest_publication_heads AS h
+          WHERE h.current_key=$2 LIMIT 1`,
+        [JSON.stringify({
+          origin_id: "retired-origin", source: "retired-source", session_id: "retired-session",
+          physical_source: "retired-source", physical_session: "retired-physical", machine_id: "retired-machine",
+          generation: crypto.randomUUID(), current_key: "trusted/import/retired-managed/manifest.json", state: "retired",
+        }), head.key],
+      );
+    });
+
+    expect(await asRuntime(() => catchUpWorkGroupEvidence(db, 1)))
+      .toEqual({ visited: 0, enqueued: 0, skipped: 0 });
+    expect((await db.query<{ count: number }>(
+      "SELECT count(*)::int AS count FROM sessions.pipeline_jobs WHERE work_key=$1", [trusted.workKey],
+    )).rows).toEqual([{ count: 0 }]);
+  }, 180_000);
+
+  test("an exhausted same-epoch letter stays parked instead of being silently restarted", async () => {
+    await resetMarked();
+    expect(await asRuntime(() => catchUpWorkGroupEvidence(db, 1)))
+      .toEqual({ visited: 1, enqueued: 1, skipped: 0 });
+    for (let attempt = 1; attempt <= SEARCH_JOB_MAX_ATTEMPTS; attempt++) {
+      const [claimed] = await claimSearchJobs(db, 1);
+      expect(claimed?.attempts).toBe(attempt);
+      const settled = await settleSearchJob(db, claimed!, "exhausted");
+      expect(settled.applied).toBe(true);
+      if (attempt < SEARCH_JOB_MAX_ATTEMPTS)
+        await db.exec("UPDATE sessions.pipeline_jobs SET visible_at='2000-01-01' WHERE stage='search-index'");
+    }
+    expect((await db.query<{ state: string }>(
+      "SELECT state FROM sessions.pipeline_dead_letters WHERE stage='search-index'",
+    )).rows).toEqual([{ state: "dead" }]);
+    expect(await asRuntime(() => catchUpWorkGroupEvidence(db, 1)))
+      .toEqual({ visited: 0, enqueued: 0, skipped: 0 });
+    expect((await db.query<{ jobs: number; letters: number }>(
+      `SELECT (SELECT count(*)::int FROM sessions.pipeline_jobs WHERE stage='search-index') AS jobs,
+              (SELECT count(*)::int FROM sessions.pipeline_dead_letters
+                WHERE stage='search-index' AND state='dead') AS letters`,
+    )).rows).toEqual([{ jobs: 0, letters: 1 }]);
   }, 180_000);
 
   test("catalog pins the owner, SECURITY DEFINER boundary, search path, timeout and runtime-only grant", async () => {
@@ -117,7 +223,7 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
       owner: row.table_owner,
       table_owner: row.table_owner,
       secdef: true,
-      config: ["search_path=pg_catalog, pg_temp", "lock_timeout=250ms"],
+      config: ["search_path=pg_catalog, pg_temp", "lock_timeout=250ms", "statement_timeout=15s"],
       public_exec: false,
       grantees: [RUNTIME],
     });

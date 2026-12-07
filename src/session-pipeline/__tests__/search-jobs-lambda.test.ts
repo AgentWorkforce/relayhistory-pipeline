@@ -16,10 +16,12 @@ const BASE = {
 const SECRET = JSON.stringify({ hoopdb_url: "postgresql://synthetic.invalid/fixture", clickhouse: { url: "https://ch.invalid", user: "u", password: "p", database: "d" } });
 
 /** Every statement any path sends, through the pool and through transactions. */
-function recordingDb() {
+function recordingDb(opts: { catchUpError?: boolean } = {}) {
   const sql: string[] = [];
   const tx: SqlExecutor = { async query<R>(text: string) {
     sql.push(text);
+    if (opts.catchUpError && text.includes("work_group_evidence_catch_up_v1"))
+      throw Object.assign(new Error("catch-up denied"), { code: "42501" });
     return { rows: (text.includes("work_group_evidence_catch_up_v1") ? [{ visited: 2, enqueued: 2, skipped: 0 }] : []) as R[] };
   } };
   const db = { ...tx, pool: undefined, end: async () => {} } as unknown as HoopDb;
@@ -128,5 +130,22 @@ describe("flags on: the stage-specific loop", () => {
     expect(await drainSearchJobs({ sql: db, search: rt.deps.search!, claim: 3, deadline: () => true })).toMatchObject({ claimed: 0 });
     expect(claims()).toHaveLength(2);
     expect(direct()).toEqual([]);
+  });
+
+  test("a catch-up refusal reports failure but never prevents the ordinary drain", async () => {
+    process.env.SEARCH_JOBS_ENABLED = "1";
+    process.env.SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED = "true";
+    const { sql, db, transact } = recordingDb({ catchUpError: true });
+    const rt = {
+      env: lambdaEnv({ ...BASE, SEARCH_INDEX_ENABLED: "1", SEARCH_JOBS_ENABLED: "1", SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED: "true" }),
+      deps: { pointer: { db, reader: { provider: "s3" } }, search: { transact } },
+    } as unknown as Runtime;
+    const handler = createPipelineLambdaHandler({ loadRuntime: async () => rt });
+
+    expect(await handler({ searchJobs: true } as never, { getRemainingTimeInMillis: () => 300_000 } as never))
+      .toEqual({ ok: false });
+    expect(sql.filter((s) => s.includes("work_group_evidence_catch_up_v1"))).toHaveLength(1);
+    expect(sql.some((s) => s.includes("claim_search_probe_v1"))).toBe(true);
+    expect(sql.some((s) => s.includes("claim_search_jobs_v1"))).toBe(true);
   });
 });
