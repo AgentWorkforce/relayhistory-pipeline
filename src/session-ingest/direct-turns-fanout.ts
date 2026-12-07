@@ -18,6 +18,25 @@ const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const identifier = (value: unknown) => typeof value === "string" && value.length > 0 && value.length <= 255;
 const unavailable = () => new Error("direct_turn_fanout_unavailable");
 
+function writerFenceStore(store: ObjectStore, keys: readonly string[], signal: AbortSignal): ObjectStore {
+  const check = (key: string) => {
+    signal.throwIfAborted();
+    if (!keys.includes(key)) throw unavailable();
+  };
+  const refuse = async (): Promise<never> => { throw unavailable(); };
+  return {
+    backend: store.backend,
+    async getObject(key) { check(key); return store.getObject(key); },
+    async head(key) { check(key); return store.head(key); },
+    async put(key, body, options) {
+      check(key);
+      if (!options?.ifMatch && !options?.ifNoneMatch) throw unavailable();
+      return store.put(key, body, { ...options, signal });
+    },
+    get: refuse, list: refuse, delete: refuse, presignGet: refuse,
+  };
+}
+
 /** Carry durable SQL writer deletions to the S3 fence and existing version sweeper. */
 export async function drainDirectTurnFences(
   run: SqlRun, store: ObjectStore, target: PublicationTarget, signal: AbortSignal, limit: number,
@@ -35,20 +54,24 @@ export async function drainDirectTurnFences(
   if (claim.rows.length !== 1 || !Array.isArray(jobs) || jobs.length > limit || !jobs.every((job) =>
     job && typeof job.id === "string" && uuid.test(job.id) && typeof job.token === "string" && uuid.test(job.token)
     && [job.orgId, job.workspaceId, job.userId, job.source, job.sessionId].every(identifier))) throw unavailable();
-  const mirror = s3ControlMirror(store, keyRoot);
-  const objects = s3LedgerObjects(store, keyRoot);
   for (const { id, token, orgId, workspaceId, userId, source, sessionId } of jobs) {
     signal.throwIfAborted();
     const tenant = { orgId, workspaceId, userId };
-    const keys = objects.keysFor(tenant);
+    const keys = s3LedgerObjects(store, keyRoot).keysFor(tenant);
+    const ownerKey = keys.owner(TURN_ORIGIN_ID, source, sessionId);
+    const rearmKey = keys.rearm(TURN_ORIGIN_ID, source, sessionId);
+    const scoped = writerFenceStore(store, [keys.fence, ownerKey, rearmKey], signal);
+    const options = { createOnForbiddenRead: true } as const;
+    const mirror = s3ControlMirror(scoped, keyRoot, options);
+    const objects = s3LedgerObjects(scoped, keyRoot, options);
     const machineId = liveMachineId(workspaceId, TURN_ORIGIN_ID, userId);
     await mirror.setSessionUploads({ tenant, originId: TURN_ORIGIN_ID, sessions: [[source, sessionId]], enabled: false });
     signal.throwIfAborted();
     // A logical fence can win before the S3 claim creates its stub.
-    await objects.registerOwner(keys.owner(TURN_ORIGIN_ID, source, sessionId), {
+    await objects.registerOwner(ownerKey, {
       v: 1, originId: TURN_ORIGIN_ID, source, sessionId, epoch: 0, resets: 0, machineId,
     });
-    await objects.writeRearm(keys.rearm(TURN_ORIGIN_ID, source, sessionId), {
+    await objects.writeRearm(rearmKey, {
       originId: TURN_ORIGIN_ID, source, sessionId, machineId, workspaceId,
     });
     signal.throwIfAborted();

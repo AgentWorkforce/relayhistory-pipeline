@@ -427,26 +427,23 @@ test("the guarded release accepts and reads back the marker stop at the current 
   expect(readFileSync(".github/workflows/deploy-private-ingest-worker.yml", "utf8")).toContain(`${env}: \${{ vars.${env} }}`);
 });
 
-test("the guarded release supports a running direct fence drain with write admission stopped", () => {
+test("the guarded release stops direct writes independently of the external fence drain", () => {
   const env = {
     PRIVATE_INGEST_S3_FENCE_MIRROR: "on",
     PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER: "true",
     PRIVATE_INGEST_SUBREQUEST_CAP: "2000",
-    PRIVATE_INGEST_DIRECT_TURNS_FENCE_DRAIN: "true",
     PRIVATE_INGEST_DIRECT_TURNS_ENABLED: "true",
   };
   for (const bad of [
-    { ...env, PRIVATE_INGEST_DIRECT_TURNS_FENCE_DRAIN: "TRUE" },
-    { ...env, PRIVATE_INGEST_DIRECT_TURNS_FENCE_DRAIN: "" },
+    { ...env, PRIVATE_INGEST_DIRECT_TURNS_ENABLED: "TRUE" },
     { ...env, PRIVATE_INGEST_SUBREQUEST_CAP: "049" },
     { ...env, PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER: "" },
   ]) expect(code(() => privateIngestCutoverFromEnv(bad))).toBe("private_ingest_profile_direct_turns");
   const phase = "baseline-drain";
   const on = at(phase, privateIngestCutoverFromEnv(env));
-  const drain = at(phase, privateIngestCutoverFromEnv({ ...env, PRIVATE_INGEST_DIRECT_TURNS_ENABLED: "" }));
+  const off = at(phase, privateIngestCutoverFromEnv({ ...env, PRIVATE_INGEST_DIRECT_TURNS_ENABLED: "" }));
   const { active, version } = live(on);
   expect(privateIngestVersionReadback(on, active, version)).toMatchObject({ phase });
-  expect(privateIngestTransitionReadback(drain, active, version)).toMatchObject({ from: phase, to: phase });
-  expect(sessionIngestVars(drain.sessionIngest)).toMatchObject({ INGEST_DIRECT_TURNS_FENCE_DRAIN: "true" });
-  expect(sessionIngestVars(drain.sessionIngest).INGEST_DIRECT_TURNS_ENABLED).toBeUndefined();
+  expect(privateIngestTransitionReadback(off, active, version)).toMatchObject({ from: phase, to: phase });
+  expect(sessionIngestVars(off.sessionIngest).INGEST_DIRECT_TURNS_ENABLED).toBeUndefined();
 });

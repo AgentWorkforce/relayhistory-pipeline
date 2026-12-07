@@ -34,26 +34,12 @@ const secrets: OperatorSecrets = {
   stateToken: "synthetic-state-token-not-authorized",
 };
 
-test("the operator permits only the exact opted-in fence drain schedule during deploy", async () => {
+test("the operator refuses an ingest Worker schedule PUT", async () => {
   const endpoint = `https://api.cloudflare.com/client/v4/accounts/${secrets.accountId}/workers/scripts/${SESSION_INGEST_WORKER}/schedules`;
-  const calls: string[] = [];
-  const transport = (async (input: RequestInfo | URL) => {
-    calls.push(String(input));
-    return Response.json({ success: true });
-  }) as typeof fetch;
-  const put = (cron: unknown) => ({ method: "PUT", body: JSON.stringify(cron) });
-  const schedule = [{ cron: "* * * * *" }];
-  const deploy = guardOperatorFetch(secrets, "deploy", transport, "buffered", true, true);
-  const plan = guardOperatorFetch(secrets, "plan", transport, "buffered", true, true);
-  const off = guardOperatorFetch(secrets, "deploy", transport, "buffered", true);
-  await expect(off(endpoint, put(schedule))).rejects.toMatchObject({ code: "worker_schedule_scope" });
-  await expect(plan(endpoint, put(schedule))).rejects.toMatchObject({ code: "plan_cloudflare_write" });
-  await expect(deploy(endpoint, put([]))).rejects.toMatchObject({ code: "worker_schedule_scope" });
-  await expect(deploy(endpoint, put([{ cron: "*/2 * * * *" }]))).rejects.toMatchObject({ code: "worker_schedule_scope" });
-  await expect(deploy(endpoint.replace(SESSION_INGEST_WORKER, "fixture-other"), put(schedule))).rejects.toBeInstanceOf(OperatorRefusal);
-  expect(calls).toEqual([]);
-  expect((await deploy(endpoint, put(schedule))).ok).toBe(true);
-  expect(calls).toEqual([endpoint]);
+  const transport = async () => { throw Error("unexpected network call"); };
+  const deploy = guardOperatorFetch(secrets, "deploy", transport as typeof fetch, "buffered", true);
+  await expect(deploy(endpoint, { method: "PUT", body: JSON.stringify([{ cron: "* * * * *" }]) }))
+    .rejects.toBeInstanceOf(OperatorRefusal);
 });
 
 test("separate GitHub-hosted plan and deploy runners share one capture host identity", () => {

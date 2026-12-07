@@ -11,6 +11,11 @@ import {awsJsonCall,lambdaCredentials} from "../session-pipeline/aws-json.ts";
 import {SUPABASE_PROD_CA_2021} from "../session-pipeline/supabase-ca.ts";
 import {deployTargetValue,AWS_ACCOUNT_ID,SUPABASE_PROJECT_REF} from "../shared/deploy-target.ts";
 import {bufferedGcTick,sqlBufferedGcLedger,BufferedGcError,BufferedGcDiagnostics} from "./buffered-gc.ts";
+import { drainDirectTurnFences } from "./direct-turns-fanout.ts";
+import { s3PublicationOrigin } from "./publication-origin.ts";
+
+export const directTurnFenceDrainEnabled = (env: NodeJS.ProcessEnv): boolean =>
+  env.INGEST_DIRECT_TURNS_FENCE_DRAIN === "true";
 export interface GcJobConfig {region:"us-east-1";accountId:string;supabaseProjectRef:string;bucket:string;kmsKeyArn:string;secretArn:string;expectedGeneration:string;limit:number;budgetMs:number}
 function no(code:string):never{throw new BufferedGcError(code)}
 export function gcJobConfig(env:NodeJS.ProcessEnv):GcJobConfig{
@@ -67,7 +72,7 @@ export interface GcJobOverrides{
  fetcher?:typeof fetch;
 }
 /** Test factories can point at owned PG/MinIO; production entry supplies none. */
-export async function runBufferedGcJob(env:NodeJS.ProcessEnv,overrides:GcJobOverrides={},diagnostics=new BufferedGcDiagnostics()){
+export async function runBufferedGcJob(env:NodeJS.ProcessEnv,overrides:GcJobOverrides={},diagnostics=new BufferedGcDiagnostics(),buffered=true){
  diagnostics.phase("config");
  try{
  const config=gcJobConfig(env);
@@ -77,10 +82,11 @@ export async function runBufferedGcJob(env:NodeJS.ProcessEnv,overrides:GcJobOver
   Object.values(assets.verifiers).length!==4||Object.values(assets.verifiers).some(s=>typeof s!=="string"||!s.trim()))no("compiled_generation_mismatch");
  const deadline=Date.now()+config.budgetMs,controller=new AbortController(),timer=setTimeout(()=>controller.abort(),config.budgetMs);
  const actualFetch=overrides.fetcher??fetch;
- const boundedFetch=(async(input:Parameters<typeof fetch>[0],init?:RequestInit)=>{
-  controller.signal.throwIfAborted();
-  return actualFetch(input,{...init,signal:AbortSignal.any([controller.signal,...(init?.signal?[init.signal]:[])])});
+ const fetchWithin = (signal: AbortSignal) => ((input, init) => {
+  signal.throwIfAborted();
+  return actualFetch(input, {...init, signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal});
  }) as typeof fetch;
+ const boundedFetch = fetchWithin(controller.signal);
  let pool:pg.Pool|undefined;
  try{
   const credentials=()=>{const c=lambdaCredentials();if(!/^ASIA[A-Z0-9]{16}$/.test(c.accessKeyId)||!c.sessionToken)no("managed_credentials_required");return c};
@@ -101,15 +107,37 @@ export async function runBufferedGcJob(env:NodeJS.ProcessEnv,overrides:GcJobOver
   diagnostics.phase("readiness");
   await read.queryBounded("SET LOCAL hoopdb.db_mode='supabase';"+Object.values(assets.verifiers).join("\n"),[],context());
   diagnostics.phase("store_setup");
-  const rawStore=(overrides.store??createS3Store)({bucket:config.bucket,region:config.region,credentials:async()=>credentials(),
-   serverSideEncryption:"aws:kms",sseKmsKeyId:config.kmsKeyArn,fetch:boundedFetch});
+  const makeStore = (fetcher: typeof fetch) => (overrides.store ?? createS3Store)({
+    bucket: config.bucket, region: config.region, credentials: async () => credentials(),
+    serverSideEncryption: "aws:kms", sseKmsKeyId: config.kmsKeyArn, fetch: fetcher,
+  });
+  let fanoutCounts: { directTurnFences: number; directTurnFenceFailures: number } | undefined;
+  if (directTurnFenceDrainEnabled(env)) {
+    // Reserve a bounded portion of the existing job budget so buffered cleanup still gets a turn.
+    const drainBudget = Math.min(10_000, Math.floor(config.budgetMs / 4));
+    const drainDeadline = Date.now() + drainBudget;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(drainBudget)]);
+    const origin = s3PublicationOrigin({ provider: "s3", bucket: config.bucket, region: config.region, keyRoot: "96bulls" });
+    try {
+      const directTurnFences = await drainDirectTurnFences(
+        (text, params) => sql.queryBounded(text, params, { signal, deadline: Math.min(drainDeadline, Date.now() + 1800) }),
+        makeStore(fetchWithin(signal)), { ...origin, origin, generation: config.expectedGeneration }, signal, 5,
+      );
+      fanoutCounts = { directTurnFences, directTurnFenceFailures: 0 };
+    } catch {
+      // The outstanding lease can retry. Emit counts only and keep buffered GC independent of this failure.
+      fanoutCounts = { directTurnFences: 0, directTurnFenceFailures: 1 };
+    }
+  }
+  if (!buffered) return { examined: 0, finished: 0, deferred: 0, ...fanoutCounts };
+  const rawStore = makeStore(boundedFetch);
   const eraser=(overrides.eraser??createS3Eraser)({bucket:config.bucket,region:config.region,credentials:credentials(),fetch:boundedFetch});
   diagnostics.phase("tick");
   const result=await bufferedGcTick({keyRoot:"96bulls",store:scopedGcStore(rawStore),
    eraser:{eraseObjectExcept:async(key,version)=>{if(!bufferedKeyAllowed(key))no("eraser_scope");controller.signal.throwIfAborted();return eraser.eraseObjectExcept(key,version)}},
    ledger:sqlBufferedGcLedger({query:(s,p)=>sql.queryBounded(s,p,context())},config.expectedGeneration,diagnostics),diagnostics},config.limit);
   diagnostics.phase("tick");
-  controller.signal.throwIfAborted();return result;
+  controller.signal.throwIfAborted();return {...result, ...fanoutCounts};
  }catch(error){
   diagnostics.capture(error);throw error;
  }finally{

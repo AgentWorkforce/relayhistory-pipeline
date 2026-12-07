@@ -53,16 +53,13 @@ const props = (p: SessionIngestInputs = inputs) => sessionIngestWorkerProps(p, b
 it("the direct turns entrypoint is private and requires exact opt-in and its existing controls", () => {
   const refuse = (why: string): never => { throw new Error(why); };
   expect(props().env.INGEST_DIRECT_TURNS_ENABLED).toBeUndefined();
-  expect(props().env.INGEST_DIRECT_TURNS_FENCE_DRAIN).toBeUndefined();
   expect(props().crons).toBeUndefined();
   const configured: SessionIngestInputs = {
     ...inputs, acceptanceMode: "buffered", expectedGeneration: "a".repeat(64), inlineMaxSessions: 0,
     asyncAdmission: "off", s3FenceMirror: "on", httpAdmissionStoppedOrgs: ["fixture-org"], subrequestCap: 2_000,
-    directTurnsFenceDrain: "true",
   };
   for (const bad of [
     { ...configured, directTurnsEnabled: "TRUE" },
-    { ...configured, directTurnsEnabled: "true", directTurnsFenceDrain: undefined },
     { ...configured, directTurnsEnabled: "true", s3FenceMirror: undefined },
     { ...configured, directTurnsEnabled: "true", httpAdmissionStoppedOrgs: [] },
     { ...configured, directTurnsEnabled: "true", subrequestCap: 49 },
@@ -73,9 +70,8 @@ it("the direct turns entrypoint is private and requires exact opt-in and its exi
   assertPrivateWorker(props(optedIn), refuse);
   expect(props(optedIn).env).toMatchObject({ INGEST_DIRECT_TURNS_ENABLED: "true", INGEST_SUBREQUEST_CAP: "2000" });
   expect(props(optedIn).routes).toEqual([]);
-  expect(props(optedIn).crons).toEqual(["* * * * *"]);
+  expect(props(optedIn).crons).toBeUndefined();
   expect(props(configured).env.INGEST_DIRECT_TURNS_ENABLED).toBeUndefined();
-  expect(props(configured).crons).toEqual(["* * * * *"]);
   expect(() => assertPrivateWorker({ ...props(optedIn), crons: ["*/5 * * * *"] }, refuse)).toThrow();
 });
 const src = (rel: string) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8");

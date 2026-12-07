@@ -10,6 +10,11 @@
         "true"
       ]
     },
+    "EnableDirectTurnFenceDrain": {
+      "Type": "String",
+      "Default": "false",
+      "AllowedValues": ["false", "true"]
+    },
     "FunctionName": {
       "Type": "String",
       "Default": "sessions-buffered-gc",
@@ -61,11 +66,9 @@
   },
   "Conditions": {
     "Armed": {
-      "Fn::Equals": [
-        {
-          "Ref": "EnableGc"
-        },
-        "true"
+      "Fn::Or": [
+        { "Fn::Equals": [{ "Ref": "EnableGc" }, "true"] },
+        { "Fn::Equals": [{ "Ref": "EnableDirectTurnFenceDrain" }, "true"] }
       ]
     }
   },
@@ -274,6 +277,9 @@
             "INGEST_GC_ENABLED": {
               "Ref": "EnableGc"
             },
+            "INGEST_DIRECT_TURNS_FENCE_DRAIN": {
+              "Ref": "EnableDirectTurnFenceDrain"
+            },
             "HOOPDB_DB_MODE": "supabase",
             "INGEST_GC_BUCKET": {
               "Ref": "BufferBucket"
@@ -358,7 +364,7 @@
     "HealthyAlarm": {
       "Type": "AWS::CloudWatch::Alarm",
       "Properties": {
-        "AlarmDescription": "Armed permanent buffered GC must report completion every minute; investigate before admission.",
+        "AlarmDescription": "Armed buffered GC or direct turn fence drain must report healthy completion every minute.",
         "Namespace": "96Bulls/BufferedGc",
         "MetricName": "Healthy",
         "Dimensions": [

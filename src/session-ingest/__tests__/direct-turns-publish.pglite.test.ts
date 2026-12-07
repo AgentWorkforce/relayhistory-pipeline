@@ -1,6 +1,6 @@
 import { expect, mock, test } from "bun:test";
 import { zstdDecompressSync } from "node:zlib";
-import { objectKey, type ObjectStore } from "../../../packages/object-store/src/index.ts";
+import { isObjectStoreError, objectKey, ObjectStoreError, type ObjectStore } from "../../../packages/object-store/src/index.ts";
 import { handle, type Env } from "../../../packages/session-read-worker/src/index.ts";
 import type { SemanticBoundedSql } from "../../search-features/semantic-copy-postgres.ts";
 import { database, read } from "../../session-brief/__tests__/harness.ts";
@@ -419,7 +419,19 @@ test("an S3 commit can resume its original SQL publication and update the exact 
         await expect(drainDirectTurnFences(run, stalledStore, target, signal, 10)).rejects.toThrow();
         expect(await drainDirectTurnFences(run, store, target, signal, 10)).toBe(0);
         await db.exec("UPDATE sessions.ingest_direct_turn_fanout SET lease_until=clock_timestamp()-interval '1 second'");
-        expect(await drainDirectTurnFences(run, store, target, signal, 10)).toBe(2);
+        const noListBucket = new Proxy(store, { get(target, property) {
+          if (property === "getObject") return async (key: Parameters<ObjectStore["getObject"]>[0]) => {
+            try {
+              return await target.getObject(key);
+            } catch (error) {
+              if (isObjectStoreError(error, "not_found")) throw new ObjectStoreError("unauthorized", "s3", "fixture 403", { status: 403 });
+              throw error;
+            }
+          };
+          const method = Reflect.get(target, property);
+          return typeof method === "function" ? method.bind(target) : method;
+        } });
+        expect(await drainDirectTurnFences(run, noListBucket, target, signal, 10)).toBe(2);
       },
     }), secondWriter);
     expect(erasedInFlight.status).toBe(409);

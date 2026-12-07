@@ -27,9 +27,15 @@ const key = stagedKey("96bulls", { org_id: "org", workspace_id: "ws/escaped", or
 const arn = (key: string) => `arn:aws:s3:::${parameters.BufferBucket}/${key}`;
 const canonical = "96bulls/org/upload-generations/g=11111111-1111-4111-8111-111111111111/v1/ws=w/m=srv_1/h=h/d=d/s=s/publications/22222222-2222-4222-8222-222222222222/derived/";
 
-test("one dormant switch arms the permanent job and schedule", () => {
+test("either optional cleanup mode can arm the existing minute schedule", () => {
   expect(t.Parameters.EnableGc.Default).toBe("false");
+  expect(t.Parameters.EnableDirectTurnFenceDrain).toMatchObject({ Default: "false", AllowedValues: ["false", "true"] });
+  expect(t.Conditions.Armed).toEqual({ "Fn::Or": [
+    { "Fn::Equals": [{ Ref: "EnableGc" }, "true"] },
+    { "Fn::Equals": [{ Ref: "EnableDirectTurnFenceDrain" }, "true"] },
+  ] });
   expect(t.Resources.Function.Properties.Environment.Variables.INGEST_GC_ENABLED).toEqual({ Ref: "EnableGc" });
+  expect(t.Resources.Function.Properties.Environment.Variables.INGEST_DIRECT_TURNS_FENCE_DRAIN).toEqual({ Ref: "EnableDirectTurnFenceDrain" });
   expect(t.Resources.Schedule.Properties.State).toEqual({ "Fn::If": ["Armed", "ENABLED", "DISABLED"] });
   expect(t.Resources.Schedule.Properties.ScheduleExpression).toBe("rate(1 minute)");
   expect(t.Resources.Function.Properties.Timeout).toBe(60);

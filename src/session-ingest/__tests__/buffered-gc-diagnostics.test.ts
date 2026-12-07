@@ -1,6 +1,6 @@
 import {afterEach,beforeEach,expect,spyOn,test} from 'bun:test';
 import {BufferedGcDiagnostics,BufferedGcError,bufferedGcTick,collectBufferedTicket,sqlBufferedGcLedger} from '../buffered-gc.ts';
-import {runBufferedGcJob,type GcJobOverrides} from '../buffered-gc-job.ts';
+import {directTurnFenceDrainEnabled,runBufferedGcJob,type GcJobOverrides} from '../buffered-gc-job.ts';
 import {handler} from '../buffered-gc-lambda.ts';
 import {SemanticPostgresExecutor} from '../../search-features/semantic-copy-postgres.ts';
 import {derivedSchemaAssets} from '../../session-pipeline/derived-schema.ts';
@@ -27,14 +27,37 @@ function queries(failAt?:string,failure=error()){
  const calls:string[]=[];
  const query=spyOn(SemanticPostgresExecutor.prototype,'queryBounded').mockImplementation(async(sql:string)=>{
   calls.push(sql);
-  const phase=sql.startsWith('SELECT current_user')?'role_check':sql.startsWith('SET LOCAL hoopdb.db_mode')?'readiness':sql.includes('ingest_buffer_gc_claim')?'claim':'other';
+  const phase=sql.startsWith('SELECT current_user')?'role_check':sql.startsWith('SET LOCAL hoopdb.db_mode')?'readiness':sql.includes('ingest_buffer_gc_claim')?'claim':
+    sql.includes('ingest_direct_turn_fanout_claim')?'fanout':sql.includes('ingest_direct_turn_fanout_checkpoint')?'checkpoint':'other';
   if(phase===failAt)throw failure;
-  return {rows:phase==='role_check'?[{me:'bulls96_session_ingest',session:'bulls96_session_ingest'}]:phase==='claim'?[{result:{tickets:[]}}]:[]};
+  return {rows:phase==='role_check'?[{me:'bulls96_session_ingest',session:'bulls96_session_ingest'}]:
+    phase==='claim'?[{result:{tickets:[]}}]:phase==='fanout'?[{jobs:[]}]:phase==='checkpoint'?[{ready:true}]:[]};
  });restore.push(()=>query.mockRestore());return calls;
 }
 function factories(end:()=>Promise<void>=async()=>{}):GcJobOverrides{
  return {assets,secret:async()=>JSON.stringify({hoopdb_url:url}),pool:()=>({options:{connectionTimeoutMillis:1000},on(){},end} as never),store:()=>({} as never),eraser:()=>({} as never)};
 }
+
+test('the fence drain requires exact opt-in and can run without buffered GC', async () => {
+ for (const flag of [undefined, "false", "1", "TRUE", " true"]) {
+  expect(directTurnFenceDrainEnabled({...env, INGEST_DIRECT_TURNS_FENCE_DRAIN:flag})).toBe(false);
+ }
+ const calls=queries();
+ const f=factories();
+ f.eraser=()=>{throw Error("unexpected buffered eraser")};
+ expect(await runBufferedGcJob({...env,INGEST_DIRECT_TURNS_FENCE_DRAIN:"true"},f,undefined,false))
+   .toEqual({examined:0,finished:0,deferred:0,directTurnFences:0,directTurnFenceFailures:0});
+ expect(calls.some(s=>s.includes('ingest_direct_turn_fanout_checkpoint'))).toBe(true);
+ expect(calls.some(s=>s.includes('ingest_buffer_gc_claim'))).toBe(false);
+});
+
+test('a fence drain failure leaves buffered GC running and reports an unhealthy count', async () => {
+ const calls=queries('fanout');
+ expect(await runBufferedGcJob({...env,INGEST_DIRECT_TURNS_FENCE_DRAIN:"true"},factories()))
+   .toEqual({examined:0,finished:0,deferred:0,directTurnFences:0,directTurnFenceFailures:1});
+ expect(calls.some(s=>s.includes('ingest_direct_turn_fanout_checkpoint'))).toBe(false);
+ expect(calls.some(s=>s.includes('ingest_buffer_gc_claim'))).toBe(true);
+});
 
 test('phase is invocation-owned, finite, ignores hostile error metadata and survives normal cleanup',()=>{
  const first=new BufferedGcDiagnostics(),second=new BufferedGcDiagnostics(),e=error();

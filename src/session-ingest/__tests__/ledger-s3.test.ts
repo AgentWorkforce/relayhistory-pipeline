@@ -33,6 +33,30 @@ function fresh() {
 const noSleep = { sleep: async () => {} };
 const ledgerOn = (store: ObjectStore, opts = {}) => s3Ledger(store, ROOT, { ...noSleep, ...opts });
 
+test("a write-only fence read can create an absent object but cannot replace an unreadable fence", async () => {
+  const store = fresh();
+  const denied = {
+    ...store,
+    getObject: async () => { throw new ObjectStoreError("unauthorized", "s3", "fixture 403", { status: 403 }); },
+    put: async (...args: Parameters<ObjectStore["put"]>) => {
+      expect(args[2]).toMatchObject({ ifNoneMatch: true });
+      return store.put(...args);
+    },
+  };
+  const io = s3LedgerObjects(denied, ROOT, { ...noSleep, casAttempts: 2, createOnForbiddenRead: true });
+  const disable = (sessionId: string) => io.editFence(keys.fence, (f) => {
+    applyFenceChange(f, { deletions: [{ originId: ORIGIN, sessions: [["claude", sessionId]] }] });
+    return { next: f, result: undefined };
+  });
+  await disable("first");
+  const original = await json(store, keys.fence);
+  await expect(disable("second")).rejects.toBeInstanceOf(LedgerUnavailableError);
+  expect(await json(store, keys.fence)).toEqual(original);
+  await expect(io.editFence(keys.fence, () => ({ next: null, result: undefined }))).rejects.toMatchObject({
+    code: "ledger_store_unauthorized",
+  });
+});
+
 function rec(recordId: string, revision: number, o: Partial<LedgerRecord> = {}): LedgerRecord {
   return { source: "claude", sessionId: "sess-1", recordId, revisionId: `${recordId}:r${revision}`, revision, digest: hex(`${recordId}:${revision}`), ...o };
 }

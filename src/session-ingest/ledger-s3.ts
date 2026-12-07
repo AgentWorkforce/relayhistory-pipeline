@@ -692,6 +692,8 @@ export interface S3LedgerOptions {
   logModeGuard?: boolean;
   /** Verify that all managed bytes of this pending attempt reached durable staging. */
   resumeStagedWrite?: (input: ClaimInput, claimToken: string) => Promise<boolean>;
+  /** Mutation helpers may try a create-only PUT after a 403 GET when the role lacks ListBucket. */
+  createOnForbiddenRead?: true;
   /**
    * true: a reset only BEGINS (records the request id, resets + 1, lastResetAtMs: one fence CAS) and answers at
    * once; it never lists owner stubs. For a caller with a hard subrequest budget (the Worker's fence mirror,
@@ -782,6 +784,8 @@ export function s3LedgerObjects(store: ObjectStore, keyRoot: string, opts: Omit<
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const random = opts.random ?? Math.random;
   const backoff = (attempt: number) => sleep(backoffMs(attempt, random));
+  const mayCreate = (error: unknown) => opts.createOnForbiddenRead === true &&
+    error instanceof LedgerUnavailableError && error.code === "ledger_store_unauthorized" && error.storeStatus === 403;
 
   const keysFor = (tenant: LedgerTenant) => {
     try { assertTenantSegment(keyRoot, tenant.orgId); } catch { throw new LedgerUnavailableError("ledger_tenant_not_a_segment"); }
@@ -796,11 +800,19 @@ export function s3LedgerObjects(store: ObjectStore, keyRoot: string, opts: Omit<
   /** CAS edit of the fence, as async-admission.ts editJournal. `edit` returns null for "no change". */
   async function editFence<T>(key: string, edit: (f: FenceDoc) => { next: FenceDoc | null; result: T }): Promise<T> {
     for (let attempt = 0; attempt < attempts; attempt++) {
-      const read = await readFence(key);
+      let denied: unknown;
+      const read = await readFence(key).catch((error: unknown): FenceRead => {
+        if (!mayCreate(error)) throw error;
+        denied = error;
+        return { state: "absent" };
+      });
       const base = read.state === "present" ? structuredClone(read.fence) : newFence(opts.newFenceId);
       const prior = base.version;
       const { next, result } = edit(base);
-      if (!next) return result;
+      if (!next) {
+        if (denied) throw denied;
+        return result;
+      }
       next.version = prior + 1;
       next.v = next.pending && Object.keys(next.pending).length > 0 ? 2 : 1;
       if (await casPut(store, key, next, read.state === "present" ? read.version : undefined)) return result;
@@ -874,7 +886,10 @@ export function s3LedgerObjects(store: ObjectStore, keyRoot: string, opts: Omit<
    */
   async function registerOwner(key: string, doc: OwnerDoc): Promise<void> {
     for (let attempt = 0; attempt < attempts; attempt++) {
-      const got = await readOwner(key);
+      const got = await readOwner(key).catch((error: unknown) => {
+        if (!mayCreate(error)) throw error;
+        return null;
+      });
       if (got) {
         if (got.doc.originId !== doc.originId || got.doc.source !== doc.source || got.doc.sessionId !== doc.sessionId) throw new LedgerUnavailableError("ledger_owner_invalid");
         if (got.doc.machineId !== undefined && doc.machineId !== undefined && got.doc.machineId !== doc.machineId) throw new LedgerUnavailableError("ledger_owner_invalid");
@@ -905,6 +920,11 @@ export function s3LedgerObjects(store: ObjectStore, keyRoot: string, opts: Omit<
       try {
         got = await readDoc(store, key, validRearm, "ledger_rearm_invalid");
       } catch (error) {
+        if (mayCreate(error)) {
+          if (await casPut(store, key, { v: 1, ...marker, atMs: nowMs() }, undefined)) return;
+          await backoff(attempt);
+          continue;
+        }
         if (!(error instanceof LedgerUnavailableError) || error.code !== "ledger_rearm_invalid") throw error;
         // A corrupt marker (the sweeper reports it, `corrupt`) is replaced by a valid one, so it is erased again and
         // never wedges this session's commits. Still If-Match on the version just seen.

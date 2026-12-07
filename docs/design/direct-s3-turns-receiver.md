@@ -85,11 +85,29 @@ the receipt. The hosted issuer's authority needs its own policy review.
   existing re-arm sweeper. An interrupted attempt leaves the SQL job available
   after lease expiry. Hosted cleanup must run the handoff even when writers
   are idle or direct admission is disabled.
-  The same private Worker can run the drain once per minute with
-  `INGEST_DIRECT_TURNS_FENCE_DRAIN=true`. This is a separate default-off
-  setting. The receiver requires a fresh drain checkpoint for its configured
-  physical origin and schema generation. Keep the drain and the existing
-  publication collector and re-arm sweeper running during a write stop.
+  The existing buffered GC Lambda runs the drain on its minute schedule with
+  `INGEST_DIRECT_TURNS_FENCE_DRAIN=true`. This separate default-off mode reuses
+  the Lambda's ingest SQL login. Each pass claims at most five handoffs and
+  spends at most ten seconds draining them. The receiver requires a fresh
+  checkpoint for its physical origin and schema generation. Keep the drain,
+  publication collector, and re-arm sweeper running during a write stop.
+  The drain and direct write admission both require a separately reviewed IAM grant.
+  Give the existing Lambda role `s3:GetObject` and SSE-KMS-conditioned
+  `s3:PutObject` on these three suffixes below the transcript bucket's
+  `96bulls/.admission-inbox/*/v1/ws=*/m=srv_????????????????????????????????/`
+  prefix. The suffixes are `upload-fences.json`,
+  `ledger/owners/o=<turn-origin-hash>/s=????????????????????????????????.json`,
+  and `ledger/rearm/o=<turn-origin-hash>/????????????????????????????????.json`.
+  The turn-origin hash is `2912d4aa081b95555a65b237ecabaadd6`, the first 32
+  hex characters of SHA-256 of `relayhistory:conversation_turns:v1`. Add `kms:Decrypt` and `kms:GenerateDataKey` on the same
+  existing transcript key, conditioned on S3 in the configured region and
+  those object encryption contexts, in the role and key policies. The scope
+  requires no bucket listing or version deletion. A 403 read can lead only to
+  a create-only PUT. An existing unreadable object keeps its contents and
+  prevents the handoff from completing. Keep the default off until a reviewed
+  host proves both missing-key creation and reads of existing keys.
+  [S3 GetObject permissions](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
+  and [conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html).
 - Use the S3 canonical ledger for claim and commit and the existing S3 writer
   for payloads. Fence the raw manifest's event-driven index path as well as
   the direct publisher. Once the ledger commits, publish

@@ -147,7 +147,6 @@ import { WORKER_LIMITS } from "../shared/analytics-export.ts";
 import { ingestLedgerMode, s3ControlMirror } from "./ledger-s3.ts";
 import { AnalyticsConfigError, analyticsConfig, analyticsCounterFields, createAnalyticsSink, type AnalyticsConfig } from "../shared/analytics-config.ts";
 import { SemanticPostgresExecutor } from "../search-features/semantic-copy-postgres.ts";
-import { drainDirectTurnFences } from "./direct-turns-fanout.ts";
 import { directTurnsRuntime } from "./direct-turns-runtime.ts";
 import { DIRECT_TURNS_FLAG, receiveDirectTurns } from "./direct-turns.ts";
 import { s3PublicationOrigin } from "./publication-origin.ts";
@@ -160,8 +159,6 @@ interface QueueLike<T> {
 export interface IngestWorkerEnv {
   /** Private service entrypoint only. Exactly "true" enables direct turns. */
   [DIRECT_TURNS_FLAG]?: string;
-  /** Allow only the hosted cleanup event to drain the SQL erasure handoff. */
-  INGEST_DIRECT_TURNS_FENCE_DRAIN?: string;
   /** Unset / "ts" (default): the TypeScript scrubber. "wasm": the pinned relayscrubber module only (docs/scrub-engine.md). */
   SCRUB_ENGINE?: string;
   HYPERDRIVE?: { connectionString: string };
@@ -837,7 +834,6 @@ export async function hostedDirectTurnsFetch(request: Request, env: IngestWorker
   let transport: ReturnType<typeof directTurnTransport> | undefined;
   try {
     return await receiveDirectTurns(request, env[DIRECT_TURNS_FLAG], async () => {
-      if (env.INGEST_DIRECT_TURNS_FENCE_DRAIN !== "true") return null;
       const settings = await ingestSettings(env);
       if (!settings?.expectedGeneration || !settings.s3FenceMirror
         || (!settings.httpAdmissionStoppedOrgs && !settings.httpAdmissionStoppedByMarker)
@@ -851,24 +847,6 @@ export async function hostedDirectTurnsFetch(request: Request, env: IngestWorker
     }, signal);
   } finally {
     if (transport) ctx.waitUntil(transport.close().catch(() => {}));
-  }
-}
-
-/** Maintenance uses the same writer binding and continues during a write stop. */
-export async function hostedDirectTurnCleanup(env: IngestWorkerEnv): Promise<number> {
-  const signal = AbortSignal.timeout(24_000);
-  const deadline = Date.now() + 24_000;
-  const settings = await ingestSettings(env);
-  if (!settings?.s3FenceMirror) throw new Error("direct_turns_cleanup_not_configured");
-  signal.throwIfAborted();
-  const { run, store: targetStore, target, close } = directTurnTransport(env, settings, signal, deadline);
-  try {
-    // A ticket needs at least six object requests. Do not lease more jobs
-    // than the configured subrequest budget can reach in a healthy pass.
-    const limit = Math.min(20, Math.floor((settings.subrequestCap! - 6) / 10));
-    return await drainDirectTurnFences(run, targetStore, target, signal, limit);
-  } finally {
-    await close().catch(() => {});
   }
 }
 

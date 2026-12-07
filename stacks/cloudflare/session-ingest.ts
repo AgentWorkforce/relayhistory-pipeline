@@ -45,7 +45,6 @@ export const SESSION_INGEST_STAGE = "cf-sessions-prod";
 /** Pinned: a later date changes runtime behaviour, so it moves only in a reviewed update. */
 export const COMPATIBILITY_DATE = "2026-10-01";
 export const COMPATIBILITY_FLAGS = ["nodejs_compat"] as const;
-export const DIRECT_TURN_FENCE_DRAIN_CRON = "* * * * *";
 export const TRANSCRIPT_BUCKET = "96bulls-aws-sessions-prod-transcripts-941433935742";
 export const TRANSCRIPT_REGION = "us-east-1";
 export const KEY_ROOT = "96bulls";
@@ -233,8 +232,6 @@ export interface SessionIngestInputs {
   turnFenceRegister?: "on";
   /** Private TurnsDirectIngest binding. Omit to keep its routes disabled. */
   directTurnsEnabled?: "true";
-  /** Enable the bounded fence handoff on the same Worker, independent of write admission. */
-  directTurnsFenceDrain?: "true";
   /** Effective Worker subrequest limit verified for this deployment. */
   subrequestCap?: number;
   /**
@@ -302,7 +299,7 @@ const AUTHORITY_ENV_KEYS = [
   "INGEST_AUTHORITY_EXPECT_AUTH_EPOCH",
   "INGEST_AUTHORITY_EXPECT_SOURCE_IDENTITY",
 ] as const;
-const KEYS = ["custodySource", "privacyAuthority", "expectedGeneration", "overlapGeneration", "acceptanceMode", "accountId", "hyperdriveId", "secretsStoreId", "kmsKeyArn", "maxPerUser", "maxPerOrg", "inlineMaxSessions", "replicaMode", "neonReplicaQueue", "authority", "asyncAdmission", "syncAdmissionFrozenReceipt", "claimLockBusy", "claimTimeoutBusy", "bufferLockBusy", "bufferLockRetry", "inflightLease", "claimLockWaitMs", "lockRetryBudgetMs", "advertisedMaxRecords", "originClaimFence", "turnFenceRegister", "directTurnsEnabled", "directTurnsFenceDrain", "subrequestCap", "neonExit", "uploadConsent", "s3FenceMirror", "httpAdmissionStoppedOrgs", "httpAdmissionStoppedByMarker"];
+const KEYS = ["custodySource", "privacyAuthority", "expectedGeneration", "overlapGeneration", "acceptanceMode", "accountId", "hyperdriveId", "secretsStoreId", "kmsKeyArn", "maxPerUser", "maxPerOrg", "inlineMaxSessions", "replicaMode", "neonReplicaQueue", "authority", "asyncAdmission", "syncAdmissionFrozenReceipt", "claimLockBusy", "claimTimeoutBusy", "bufferLockBusy", "bufferLockRetry", "inflightLease", "claimLockWaitMs", "lockRetryBudgetMs", "advertisedMaxRecords", "originClaimFence", "turnFenceRegister", "directTurnsEnabled", "subrequestCap", "neonExit", "uploadConsent", "s3FenceMirror", "httpAdmissionStoppedOrgs", "httpAdmissionStoppedByMarker"];
 
 function validAuthorityKeyRoot(value: unknown): value is string {
   if (typeof value !== "string" || !/^96bulls\/[A-Za-z0-9][A-Za-z0-9_/-]{0,151}$/.test(value) || value.endsWith("/")) return false;
@@ -383,14 +380,11 @@ export function assertSessionIngestInputs(p: unknown, refuse: (why: string) => n
   int("maxPerUser", 1, 64);
   int("maxPerOrg", 1, 1024);
   int("subrequestCap", 1, 10_000_000);
-  if (v.directTurnsFenceDrain !== undefined && (v.directTurnsFenceDrain !== "true" || v.acceptanceMode !== "buffered"
-    || v.s3FenceMirror !== "on" || typeof v.subrequestCap !== "number" || v.subrequestCap < 50))
-    refuse('sessionIngest.directTurnsFenceDrain must be "true" and requires buffered mode, the S3 fence mirror and a verified subrequest cap');
   if (v.directTurnsEnabled !== undefined && (v.directTurnsEnabled !== "true" || v.acceptanceMode !== "buffered"
-    || v.directTurnsFenceDrain !== "true" || v.s3FenceMirror !== "on" || (v.httpAdmissionStoppedByMarker !== true
+    || v.s3FenceMirror !== "on" || (v.httpAdmissionStoppedByMarker !== true
       && (!Array.isArray(v.httpAdmissionStoppedOrgs) || v.httpAdmissionStoppedOrgs.length === 0))
     || typeof v.subrequestCap !== "number" || v.subrequestCap < 50))
-    refuse('sessionIngest.directTurnsEnabled must be "true" and requires the direct turn fence drain and stopped HTTP admission');
+    refuse('sessionIngest.directTurnsEnabled must be "true" and requires the S3 fence mirror, stopped HTTP admission and a verified subrequest cap');
   // Before the generic mode checks, so a Neon edge under the profile is refused by name. Mirrors the
   // Worker's own refusal (worker.ts ingestSettings) so a deploy never ships a Worker that refuses every request.
   if (v.neonExit !== undefined) {
@@ -496,7 +490,6 @@ export function sessionIngestVars(p: SessionIngestInputs) {
     ...(p.originClaimFence === "on" ? { INGEST_ORIGIN_CLAIM_FENCE: "on" } : {}),
     ...(p.turnFenceRegister === "on" ? { INGEST_TURN_FENCE_REGISTER: "on" } : {}),
     ...(p.directTurnsEnabled === "true" ? { INGEST_DIRECT_TURNS_ENABLED: "true" } : {}),
-    ...(p.directTurnsFenceDrain === "true" ? { INGEST_DIRECT_TURNS_FENCE_DRAIN: "true" } : {}),
     ...(p.subrequestCap !== undefined ? { INGEST_SUBREQUEST_CAP: String(p.subrequestCap) } : {}),
     ...(p.neonExit === "on" ? { SESSIONS_NEON_EXIT: "true" } : {}),
     ...(p.uploadConsent ? { INGEST_UPLOAD_CONSENT: p.uploadConsent } : {}),
@@ -532,7 +525,6 @@ export function sessionIngestWorkerProps(p: SessionIngestInputs, bindings: { HYP
     routes: [] as never[],
     // null (not omitted): Alchemy then detaches any custom domain attached out of band.
     domain: null,
-    ...(p.directTurnsFenceDrain === "true" ? { crons: [DIRECT_TURN_FENCE_DRAIN_CRON] } : {}),
     env: {
       ...sessionIngestVars(p),
       HYPERDRIVE: bindings.HYPERDRIVE,
@@ -558,13 +550,8 @@ export function assertPrivateWorker(props: Record<string, unknown>, refuse: (why
   if (props.workersDev !== false) refuse("workers.dev must be disabled (workersDev: false): the only way in is relayhistory's service binding");
   if (!Array.isArray(props.routes) || props.routes.length !== 0) refuse("the ingest Worker must have no routes");
   if (props.domain !== null) refuse("the ingest Worker must have no custom domain (domain: null detaches any)");
-  for (const k of ["url", "preview", "version", "access", "namespace", "assets"])
+  for (const k of ["url", "preview", "version", "access", "namespace", "assets", "crons"])
     if (props[k] !== undefined) refuse(`the ingest Worker must not set ${k}`);
-  const drain = (props.env as Record<string, unknown> | undefined)?.INGEST_DIRECT_TURNS_FENCE_DRAIN;
-  if (drain === "true") {
-    if (!Array.isArray(props.crons) || props.crons.length !== 1 || props.crons[0] !== DIRECT_TURN_FENCE_DRAIN_CRON)
-      refuse("the ingest Worker must use the fixed direct turn fence drain schedule");
-  } else if (props.crons !== undefined) refuse("the ingest Worker must not set crons without the direct turn fence drain");
   const compat = props.compatibility as { date?: unknown; flags?: unknown } | undefined;
   if (compat?.date !== COMPATIBILITY_DATE) refuse(`the compatibility date must be pinned to ${COMPATIBILITY_DATE}`);
   if (!Array.isArray(compat?.flags) || !compat.flags.includes("nodejs_compat") || compat.flags.includes("no_nodejs_compat"))

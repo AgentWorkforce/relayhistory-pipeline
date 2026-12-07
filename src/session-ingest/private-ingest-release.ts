@@ -233,7 +233,6 @@ function overlapShape(profile: Record<string, unknown>): string | undefined {
  *   httpAdmissionStoppedOrgs  a non-empty list of distinct lowercase org UUIDs (omit for none):
  *                             INGEST_HTTP_ADMISSION_STOPPED_ORGS, the marker's workerHttpAdmission "off" precondition.
  *   httpAdmissionStoppedByMarker  true only (omit for off): a valid per-org marker carries the Worker's HTTP stop.
- *   directTurnsFenceDrain     "true" only: periodically mirror durable logical deletions to the existing S3 sweeper.
  *   directTurnsEnabled        "true" only: allow the named direct turns binding once its cleanup checkpoint is fresh.
  *   subrequestCap             integer 1..10000000: the effective, verified Worker subrequest cap.
  *   claimTimeoutBusy          "on" only (omit for off): INGEST_CLAIM_TIMEOUT_BUSY, a 57014 claim timeout answers the
@@ -270,13 +269,12 @@ function overlapShape(profile: Record<string, unknown>): string | undefined {
  * These controls are never tracked in config/cloudflare/private-ingest-production.json (public repository): CI supplies them
  * from the protected environment's variables (privateIngestCutoverFromEnv), as it supplies kmsKeyArn.
  */
-export const PRIVATE_INGEST_CUTOVER_KEYS = ["s3FenceMirror", "httpAdmissionStoppedOrgs", "httpAdmissionStoppedByMarker", "directTurnsFenceDrain", "directTurnsEnabled", "subrequestCap", "claimTimeoutBusy", "bufferLockBusy", "bufferLockRetry", "claimLockWaitMs", "lockRetryBudgetMs", "originClaimFence", "turnFenceRegister", "advertisedMaxRecords", "inflightLease"] as const;
+export const PRIVATE_INGEST_CUTOVER_KEYS = ["s3FenceMirror", "httpAdmissionStoppedOrgs", "httpAdmissionStoppedByMarker", "directTurnsEnabled", "subrequestCap", "claimTimeoutBusy", "bufferLockBusy", "bufferLockRetry", "claimLockWaitMs", "lockRetryBudgetMs", "originClaimFence", "turnFenceRegister", "advertisedMaxRecords", "inflightLease"] as const;
 export type PrivateIngestCutover = {
   s3FenceMirror?: "on"; httpAdmissionStoppedOrgs?: string[]; claimTimeoutBusy?: "on"; bufferLockBusy?: "on"; bufferLockRetry?: "on";
   claimLockWaitMs?: number; lockRetryBudgetMs?: number; originClaimFence?: "on"; turnFenceRegister?: "on"; advertisedMaxRecords?: number;
   inflightLease?: "observe" | "on";
   httpAdmissionStoppedByMarker?: true;
-  directTurnsFenceDrain?: "true";
   directTurnsEnabled?: "true";
   subrequestCap?: number;
 };
@@ -297,13 +295,12 @@ const SUBREQUEST_CAP_DIGITS = /^[1-9][0-9]{0,7}$/u;
 function checkedCutover(profile: Record<string, unknown>, live = false): PrivateIngestCutover {
   const mirror = profile.s3FenceMirror, orgs = profile.httpAdmissionStoppedOrgs;
   const stoppedByMarker = profile.httpAdmissionStoppedByMarker;
-  const { directTurnsEnabled, directTurnsFenceDrain, subrequestCap } = profile;
+  const { directTurnsEnabled, subrequestCap } = profile;
   const invalidDirectTurns = () => privateIngestRefuse(live ? "private_ingest_live_cutover" : "private_ingest_profile_direct_turns");
   if (subrequestCap !== undefined && (typeof subrequestCap !== "number" || !Number.isSafeInteger(subrequestCap)
     || subrequestCap < 1 || subrequestCap > 10_000_000)) invalidDirectTurns();
-  if (directTurnsFenceDrain !== undefined && (directTurnsFenceDrain !== "true" || mirror !== "on"
-    || typeof subrequestCap !== "number" || subrequestCap < 50)) invalidDirectTurns();
-  if (directTurnsEnabled !== undefined && (directTurnsEnabled !== "true" || directTurnsFenceDrain !== "true"
+  if (directTurnsEnabled !== undefined && (directTurnsEnabled !== "true" || mirror !== "on"
+    || typeof subrequestCap !== "number" || subrequestCap < 50
     || (stoppedByMarker !== true && !Array.isArray(orgs)))) invalidDirectTurns();
   const timeoutBusy = profile.claimTimeoutBusy, lockWait = profile.claimLockWaitMs, originFence = profile.originClaimFence;
   const turnFenceRegister = profile.turnFenceRegister, retryBudget = profile.lockRetryBudgetMs;
@@ -339,7 +336,6 @@ function checkedCutover(profile: Record<string, unknown>, live = false): Private
     ...(mirror === "on" ? { s3FenceMirror: "on" as const } : {}),
     ...(orgs === undefined ? {} : { httpAdmissionStoppedOrgs: [...(orgs as string[])] }),
     ...(stoppedByMarker === true ? { httpAdmissionStoppedByMarker: true as const } : {}),
-    ...(directTurnsFenceDrain === "true" ? { directTurnsFenceDrain: "true" as const } : {}),
     ...(directTurnsEnabled === "true" ? { directTurnsEnabled: "true" as const } : {}),
     ...(typeof subrequestCap === "number" ? { subrequestCap } : {}),
     ...(timeoutBusy === "on" ? { claimTimeoutBusy: "on" as const } : {}),
@@ -377,7 +373,6 @@ function checkedCutover(profile: Record<string, unknown>, live = false): Private
 export function privateIngestCutoverFromEnv(env: Record<string, string | undefined>): PrivateIngestCutover {
   const mirror = env.PRIVATE_INGEST_S3_FENCE_MIRROR ?? "", orgs = env.PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_ORGS ?? "";
   const stoppedByMarker = env.PRIVATE_INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER ?? "";
-  const directTurnsFenceDrain = env.PRIVATE_INGEST_DIRECT_TURNS_FENCE_DRAIN || undefined;
   const directTurnsEnabled = env.PRIVATE_INGEST_DIRECT_TURNS_ENABLED || undefined;
   const subrequestCap = env.PRIVATE_INGEST_SUBREQUEST_CAP || undefined;
   if (subrequestCap !== undefined && !SUBREQUEST_CAP_DIGITS.test(subrequestCap))
@@ -404,7 +399,6 @@ export function privateIngestCutoverFromEnv(env: Record<string, string | undefin
     ...(mirror === "on" ? { s3FenceMirror: "on" } : {}),
     ...(orgs === "" ? {} : { httpAdmissionStoppedOrgs: orgs.split(",") }),
     ...(stoppedByMarker === "true" ? { httpAdmissionStoppedByMarker: true } : {}),
-    ...(directTurnsFenceDrain === undefined ? {} : { directTurnsFenceDrain }),
     ...(directTurnsEnabled === undefined ? {} : { directTurnsEnabled }),
     ...(subrequestCap === undefined ? {} : { subrequestCap: Number(subrequestCap) }),
     ...(timeoutBusy === "on" ? { claimTimeoutBusy: "on" } : {}),
@@ -431,7 +425,6 @@ function liveCutover(version: CloudflareWorkerVersion): PrivateIngestCutover {
   };
   const mirror = text("INGEST_S3_FENCE_MIRROR"), orgs = text("INGEST_HTTP_ADMISSION_STOPPED_ORGS");
   const stoppedByMarker = text("INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER");
-  const directTurnsFenceDrain = text("INGEST_DIRECT_TURNS_FENCE_DRAIN");
   const directTurnsEnabled = text("INGEST_DIRECT_TURNS_ENABLED");
   const subrequestCap = text("INGEST_SUBREQUEST_CAP");
   if (subrequestCap !== undefined && !SUBREQUEST_CAP_DIGITS.test(subrequestCap)) privateIngestRefuse("private_ingest_live_cutover");
@@ -450,7 +443,6 @@ function liveCutover(version: CloudflareWorkerVersion): PrivateIngestCutover {
     ...(mirror === undefined ? {} : { s3FenceMirror: mirror }),
     ...(orgs === undefined ? {} : { httpAdmissionStoppedOrgs: orgs.split(",") }),
     ...(stoppedByMarker === "true" ? { httpAdmissionStoppedByMarker: true } : {}),
-    ...(directTurnsFenceDrain === undefined ? {} : { directTurnsFenceDrain }),
     ...(directTurnsEnabled === undefined ? {} : { directTurnsEnabled }),
     ...(subrequestCap === undefined ? {} : { subrequestCap: Number(subrequestCap) }),
     ...(timeoutBusy === undefined ? {} : { claimTimeoutBusy: timeoutBusy }),
