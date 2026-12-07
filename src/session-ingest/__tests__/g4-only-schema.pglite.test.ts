@@ -279,6 +279,8 @@ describe("G4-only schema: the post-G4 objects are absent", () => {
       "20261206210000_work_groups.sql",
       // Work-group registration identity is post-G4 derived catalog state only.
       "20261206211000_work_group_agent_identity.sql",
+      // Task-title group evidence is post-G4 derived catalog state only.
+      "20261206212000_work_group_task_titles.sql",
     ]);
     expect(() => migrationFiles(REPO_ROOT, "20261105043800_typo.sql")).toThrow(/names no migration/);
     expect(OBJECTS.newFunctions.length).toBeGreaterThan(30);
