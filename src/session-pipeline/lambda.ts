@@ -910,7 +910,7 @@ function searchJobsDeadline(env: LambdaEnv, context?: LambdaInvocationContext): 
 
 export interface SearchJobsSummary {
   claimed: number; acked: number; retried: number; exhausted: number; busy: number; lost: number; failed: number;
-  /** The projection itself threw, even when its durable retry/park settlement succeeded. */
+  /** The projection threw or remained incomplete, even when its durable retry/park settlement succeeded. */
   jobFailed: number;
   /** Probes admitted (the probe lane); counted in claimed and settled like any job, never an ordinary pass. */
   probes: number;
@@ -936,7 +936,7 @@ export async function drainSearchJobs(deps: { sql: SearchSql; search: SearchInde
       let result: Awaited<ReturnType<typeof runSearchJob>> | { error: unknown };
       try { result = await runSearchJob(job.claimedMessage, { search: deps.search }); }
       catch (error) { result = { error }; }
-      if ("error" in result) summary.jobFailed += 1;
+      if ("error" in result || result.outcome === "held") summary.jobFailed += 1;
       const outcome = searchSettlementFor(result, job.attempts);
       const settled = await settleSearchJob(deps.sql, job, outcome);
       // The server decides retry vs exhaustion (settle_search_job_v1): count what it did, not what was asked.
@@ -1014,9 +1014,10 @@ async function dispatchLambdaEvent(event: PipelineLambdaEvent, ready: () => Prom
       let catchUp: Awaited<ReturnType<typeof catchUpWorkGroupEvidence>> | undefined;
       let catchUpError: unknown;
       // A fresh heartbeat proves both halves of the deployed path: the
-      // ordinary drain completed without a failed job or deadline exit, then
-      // the bounded catch-up RPC committed. An idle drain is healthy; a
-      // candidate-level catch-up skip is not an infrastructure failure.
+      // ordinary drain completed without a failed or incomplete projection
+      // or deadline exit, then the bounded catch-up RPC committed. An idle
+      // drain is healthy; a candidate-level catch-up skip is not an
+      // infrastructure failure.
       const drainHealthy = s.failed === 0 && s.jobFailed === 0 && !s.deadlineExit;
       if (rt.env.searchJobs.evidenceCatchUp && drainHealthy && !deadline?.()) {
         const catchUpLimit = rt.env.searchJobs.evidenceCatchUp.limit;
