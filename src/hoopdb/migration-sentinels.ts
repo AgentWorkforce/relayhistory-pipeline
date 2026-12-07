@@ -771,6 +771,10 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     evidence: "source-backed relayfacts evidence coverage columns and the advisor analysis-revision reader",
     sql: "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='sessions' AND table_name='relayfacts_evidence_v1' AND column_name='coverage_source_revision') AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='sessions' AND table_name='relayfacts_claim_evidence_v1' AND column_name='coverage_source_revision') AND to_regprocedure('sessions.coordination_advisor_analysis_revisions_v1(text,text,jsonb)') IS NOT NULL AS applied",
   },
+  "upstream:20261207055000_work_group_hosted_evidence.sql": {
+    evidence: "session-directory task declaration locators, completed spawn-evidence marker, and hosted task reader",
+    sql: "SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('sessions.session_directory') AND attname='task_title_event' AND NOT attisdropped) AND EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('sessions.session_directory') AND attname='work_group_spawn_evidence_version' AND NOT attisdropped) AND EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.work_groups_task_rows_v1(text,text,integer)') AND prosrc LIKE '%task_title_event%') AS applied",
+  },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",
     sql: "SELECT to_regprocedure('sessions.coordination_advisor_write_facts_v1(text,text,timestamptz,timestamptz,text,integer)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisories_recent_v1(text,text,timestamptz)') IS NOT NULL AS applied",
@@ -779,6 +783,7 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
 
 /** The ALTER-only and replacement steps the CREATE inventory alone can't see. */
 export const NON_CREATE_STEPS = [
+  "upstream:20261207055000_work_group_hosted_evidence.sql",
   "upstream:20261205000000_buffered_gc_native_key_lookup.sql",
   "upstream:20261105039000_buffered_gc_single_candidate.sql",
   "upstream:20261105043500_lazy_claim_clock_narrowing.sql",

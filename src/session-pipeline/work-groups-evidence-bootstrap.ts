@@ -1,0 +1,465 @@
+/**
+ * Operator-only hosted work-groups evidence bootstrap.
+ *
+ * The migration adds storage and the deployed writer fills it on every normal
+ * complete pass. This job is the explicit backfill for already-live sessions:
+ * keyset-select a bounded page, mark each selected directory row not-ready and
+ * bump its event epoch, then wait for the hosted search-jobs catch-up path to
+ * run the normal fenced event+catalog writers. It never reads an object or
+ * invents evidence, and it never enables the producer or route.
+ *
+ * Plan is the default; both modes require the schema-owner URL, while `--apply`
+ * also requires a deployed, enabled hosted search-jobs consumer. Every completed page advances an opaque
+ * cursor; an incomplete page is embedded in the cursor so a rerun waits for it
+ * before marking anything else. Logs and the final result contain counts only.
+ */
+import { readFileSync, statSync } from "node:fs";
+import { isAbsolute } from "node:path";
+import type { SqlExecutor } from "@rhc/lib/pipeline/queue.ts";
+import { expectedSchema } from "../hoopdb/migrate.ts";
+import {
+  migrationChecksumMatches,
+  resolveRenamedLedger,
+} from "../hoopdb/migrate-guards.ts";
+import { postgresTlsOptions } from "../shared/postgres-tls.ts";
+import { supabasePool } from "./lambda.ts";
+
+export const HOSTED_EVIDENCE_MIGRATION =
+  "upstream:20261207055000_work_group_hosted_evidence.sql";
+export const DEFAULT_PAGE_SIZE = 100;
+export const MAX_PAGE_SIZE = 500;
+export const DEFAULT_DEADLINE_SECONDS = 1800;
+export const DEFAULT_POLL_MS = 5_000;
+export const EXIT = { ok: 0, failed: 1, refused: 2, incomplete: 3 } as const;
+
+export class WorkGroupsEvidenceBootstrapRefused extends Error {
+  override name = "WorkGroupsEvidenceBootstrapRefused";
+  constructor(readonly code: string) {
+    super(`work groups evidence bootstrap refused: ${code}`);
+  }
+}
+const refuse = (code: string): never => {
+  throw new WorkGroupsEvidenceBootstrapRefused(code);
+};
+
+export type ScopeKey = [
+  orgId: string,
+  workspaceId: string,
+  harness: string,
+  sessionId: string,
+];
+export interface Candidate {
+  org_id: string;
+  workspace_id: string;
+  harness: string;
+  session_id: string;
+  needs_title: boolean;
+  needs_spawn: boolean;
+}
+interface ResumeState {
+  v: 1;
+  after: ScopeKey | null;
+  /** Inclusive end of a marked page that must finish before `after` advances. */
+  pending?: { through: ScopeKey };
+}
+
+const safeKey = (value: unknown): value is string =>
+  typeof value === "string" && value.length > 0 && value.length <= 512 &&
+  !/[\u0000-\u001f\u007f]/u.test(value);
+const keyOf = (row: Candidate): ScopeKey => [
+  row.org_id,
+  row.workspace_id,
+  row.harness,
+  row.session_id,
+];
+
+export function encodeEvidenceCursor(state: ResumeState): string {
+  return Buffer.from(JSON.stringify(state), "utf8").toString("base64url");
+}
+export function decodeEvidenceCursor(value: string): ResumeState {
+  if (!/^[A-Za-z0-9_-]{1,65536}$/u.test(value)) refuse("after_invalid");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(value, "base64url").toString("utf8"));
+  } catch {
+    return refuse("after_invalid");
+  }
+  const state = parsed as Partial<ResumeState>;
+  const validKey = (key: unknown): key is ScopeKey =>
+    Array.isArray(key) && key.length === 4 && key.every(safeKey);
+  if (state.v !== 1 || !(state.after === null || validKey(state.after)) ||
+      !(state.pending === undefined ||
+        (!!state.pending && typeof state.pending === "object" &&
+          validKey((state.pending as { through?: unknown }).through))))
+    refuse("after_invalid");
+  return state as ResumeState;
+}
+
+export interface BootstrapOptions {
+  apply: boolean;
+  pageSize: number;
+  maxPages?: number;
+  after?: ResumeState;
+  deadlineMs: number;
+  pollMs?: number;
+}
+
+export function evidenceBootstrapArgs(argv: readonly string[]): BootstrapOptions {
+  const out: BootstrapOptions = {
+    apply: false,
+    pageSize: DEFAULT_PAGE_SIZE,
+    deadlineMs: DEFAULT_DEADLINE_SECONDS * 1000,
+  };
+  const takesValue = new Set([
+    "--page",
+    "--max-pages",
+    "--after",
+    "--deadline-seconds",
+  ]);
+  const known = new Set(["--apply", "--plan", ...takesValue]);
+  const seen = new Set<string>();
+  let plan = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (!known.has(arg) || seen.has(arg)) refuse("args_invalid");
+    seen.add(arg);
+    if (arg === "--apply") out.apply = true;
+    else if (arg === "--plan") plan = true;
+    else {
+      const value = argv[++i];
+      if (value === undefined) refuse("args_invalid");
+      if (arg === "--after") out.after = decodeEvidenceCursor(value);
+      else {
+        if (!/^[0-9]+$/u.test(value)) refuse("args_invalid");
+        const number = Number(value);
+        if (!Number.isSafeInteger(number) || number < 1) refuse("args_invalid");
+        if (arg === "--page") {
+          if (number > MAX_PAGE_SIZE) refuse("args_invalid");
+          out.pageSize = number;
+        } else if (arg === "--max-pages") out.maxPages = number;
+        else if (number > 86_400) refuse("args_invalid");
+        else out.deadlineMs = number * 1000;
+      }
+    }
+  }
+  if (plan && out.apply) refuse("args_invalid");
+  return out;
+}
+
+const MAX_FILE = 1 << 16;
+export function evidenceBootstrapDatabaseUrl(env: NodeJS.ProcessEnv): string {
+  const value = env.WORK_GROUPS_EVIDENCE_BOOTSTRAP_DATABASE_URL;
+  const file = env.WORK_GROUPS_EVIDENCE_BOOTSTRAP_DATABASE_URL_FILE;
+  if (value !== undefined && file !== undefined) refuse("secret_source_ambiguous");
+  let text = value ?? "";
+  if (file !== undefined) {
+    if (!isAbsolute(file)) refuse("file_invalid");
+    try {
+      const stat = statSync(file);
+      if (!stat.isFile() || stat.size < 1 || stat.size > MAX_FILE)
+        refuse("file_invalid");
+      text = readFileSync(file, "utf8").replace(/\r?\n$/u, "");
+    } catch (error) {
+      if (error instanceof WorkGroupsEvidenceBootstrapRefused) throw error;
+      refuse("file_invalid");
+    }
+  }
+  if (!text) refuse("database_url_missing");
+  return text;
+}
+
+interface ExpectedSchema {
+  names: string[];
+  shas?: Record<string, string>;
+}
+
+/** Refuse an old image, an unapplied/wrong migration, or a non-owner login. */
+export async function assertEvidenceBootstrapReady(
+  db: SqlExecutor,
+  expected: ExpectedSchema,
+): Promise<void> {
+  if (!expected.names.includes(HOSTED_EVIDENCE_MIGRATION))
+    refuse("migration_not_planned");
+  const relations = await db.query<{ missing: number | string; denied: number | string }>(
+    `SELECT count(*) FILTER (WHERE c.oid IS NULL) AS missing,
+            count(*) FILTER (WHERE c.oid IS NOT NULL AND NOT
+              (r.rolsuper OR (c.relowner=r.oid AND NOT c.relforcerowsecurity))) AS denied
+       FROM unnest(ARRAY['sessions.session_directory','sessions.session_directory_relationships',
+                         'sessions.session_index','sessions.search_catchup_cursor']) AS n(name)
+       CROSS JOIN pg_roles AS r
+       LEFT JOIN pg_namespace AS ns ON ns.nspname=split_part(n.name,'.',1)
+       LEFT JOIN pg_class AS c ON c.relnamespace=ns.oid
+                              AND c.relname=split_part(n.name,'.',2)
+                              AND c.relkind IN ('r','p')
+      WHERE r.rolname=current_user`,
+  );
+  if (!relations.rows.length || Number(relations.rows[0]!.missing) !== 0)
+    refuse("required_relation_missing");
+  if (Number(relations.rows[0]!.denied) !== 0) refuse("owner_required");
+
+  const physical = new Map(
+    (await db.query<{ name: string; sha256: string }>(
+      "SELECT name,sha256 FROM sessions.__96bulls_migrations",
+    )).rows.map((row) => [row.name, row.sha256]),
+  );
+  const shas = expected.shas ?? {};
+  const { effective } = resolveRenamedLedger(
+    physical,
+    (name) => Object.hasOwn(shas, name) ? shas[name] : undefined,
+  );
+  const planned = shas[HOSTED_EVIDENCE_MIGRATION];
+  const recorded = effective.get(HOSTED_EVIDENCE_MIGRATION);
+  if (recorded === undefined ||
+      (planned !== undefined &&
+        !migrationChecksumMatches(HOSTED_EVIDENCE_MIGRATION, recorded, planned)))
+    refuse("migration_not_applied");
+}
+
+const QUALIFYING_RELATIONSHIP = `EXISTS (
+  SELECT 1 FROM sessions.session_directory_relationships AS r
+   WHERE r.org_id=d.org_id AND r.workspace_id=d.workspace_id
+     AND r.harness=d.harness AND r.parent_session_id=d.session_id
+     AND r.relationship_kind IN ('spawn','subagent')
+     AND r.evidence_kind='tool_use')`;
+const NEEDS_TITLE = "d.task_title IS NOT NULL AND d.task_title_event IS NULL";
+const NEEDS_SPAWN =
+  `d.work_group_spawn_evidence_version=0 AND ${QUALIFYING_RELATIONSHIP}`;
+
+export async function evidenceCandidatePage(
+  db: SqlExecutor,
+  after: ScopeKey | null,
+  limit: number,
+): Promise<Candidate[]> {
+  return (await db.query<Candidate>(
+    `SELECT d.org_id,d.workspace_id,d.harness,d.session_id,
+            (${NEEDS_TITLE}) AS needs_title,(${NEEDS_SPAWN}) AS needs_spawn
+       FROM sessions.session_directory AS d
+      WHERE d.deleted_at IS NULL AND d.event_projection_ready
+        AND (${NEEDS_TITLE} OR ${NEEDS_SPAWN})
+        AND ($1::text IS NULL OR (d.org_id,d.workspace_id,d.harness,d.session_id) > ($1,$2,$3,$4))
+        AND EXISTS (SELECT 1 FROM sessions.session_index AS i
+                     WHERE i.org_id=d.org_id AND i.workspace_id=d.workspace_id
+                       AND i.harness=d.harness
+                       AND coalesce(i.canonical_session_id,i.session_id)=d.session_id
+                       AND i.deleted_at IS NULL)
+      ORDER BY d.org_id,d.workspace_id,d.harness,d.session_id
+      LIMIT $5`,
+    [...(after ?? [null, null, null, null]), limit],
+  )).rows;
+}
+
+/** One autocommit batch. The epoch bump fences an already-running old pass. */
+export async function markEvidenceBatch(
+  db: SqlExecutor,
+  after: ScopeKey | null,
+  limit: number,
+): Promise<Candidate[]> {
+  return (await db.query<Candidate>(
+    `WITH candidates AS MATERIALIZED (
+       SELECT d.org_id,d.workspace_id,d.harness,d.session_id,
+              (${NEEDS_TITLE}) AS needs_title,(${NEEDS_SPAWN}) AS needs_spawn
+         FROM sessions.session_directory AS d
+        WHERE d.deleted_at IS NULL AND d.event_projection_ready
+          AND (${NEEDS_TITLE} OR ${NEEDS_SPAWN})
+          AND ($1::text IS NULL OR (d.org_id,d.workspace_id,d.harness,d.session_id) > ($1,$2,$3,$4))
+          AND EXISTS (SELECT 1 FROM sessions.session_index AS i
+                       WHERE i.org_id=d.org_id AND i.workspace_id=d.workspace_id
+                         AND i.harness=d.harness
+                         AND coalesce(i.canonical_session_id,i.session_id)=d.session_id
+                         AND i.deleted_at IS NULL)
+        ORDER BY d.org_id,d.workspace_id,d.harness,d.session_id
+        LIMIT $5
+        FOR UPDATE),
+     marked AS (
+       UPDATE sessions.session_directory AS d
+          SET event_projection_ready=false,
+              event_projection_epoch=d.event_projection_epoch+1
+         FROM candidates AS c
+        WHERE (d.org_id,d.workspace_id,d.harness,d.session_id)=
+              (c.org_id,c.workspace_id,c.harness,c.session_id)
+        RETURNING d.org_id,d.workspace_id,d.harness,d.session_id)
+     SELECT c.* FROM candidates AS c JOIN marked AS m
+       USING(org_id,workspace_id,harness,session_id)
+      ORDER BY c.org_id,c.workspace_id,c.harness,c.session_id`,
+    [...(after ?? [null, null, null, null]), limit],
+  )).rows;
+}
+
+export async function incompleteEvidenceBatch(
+  db: SqlExecutor,
+  after: ScopeKey | null,
+  through: ScopeKey,
+): Promise<number> {
+  const { rows } = await db.query<{ incomplete: number | string }>(
+    `SELECT count(*) AS incomplete
+       FROM sessions.session_directory AS d
+      WHERE d.deleted_at IS NULL
+        AND ($1::text IS NULL OR (d.org_id,d.workspace_id,d.harness,d.session_id) > ($1,$2,$3,$4))
+        AND (d.org_id,d.workspace_id,d.harness,d.session_id) <= ($5,$6,$7,$8)
+        AND EXISTS (SELECT 1 FROM sessions.session_index AS i
+                     WHERE i.org_id=d.org_id AND i.workspace_id=d.workspace_id
+                       AND i.harness=d.harness
+                       AND coalesce(i.canonical_session_id,i.session_id)=d.session_id
+                       AND i.deleted_at IS NULL)
+        AND (NOT d.event_projection_ready OR ${NEEDS_TITLE} OR ${NEEDS_SPAWN})`,
+    [...(after ?? [null, null, null, null]), ...through],
+  );
+  return Number(rows[0]?.incomplete ?? 0);
+}
+
+export async function outstandingEvidence(db: SqlExecutor): Promise<number> {
+  const { rows } = await db.query<{ outstanding: number | string }>(
+    `SELECT count(*) AS outstanding FROM sessions.session_directory AS d
+      WHERE d.deleted_at IS NULL AND (${NEEDS_TITLE} OR ${NEEDS_SPAWN})
+        AND EXISTS (SELECT 1 FROM sessions.session_index AS i
+                     WHERE i.org_id=d.org_id AND i.workspace_id=d.workspace_id
+                       AND i.harness=d.harness
+                       AND coalesce(i.canonical_session_id,i.session_id)=d.session_id
+                       AND i.deleted_at IS NULL)`,
+  );
+  return Number(rows[0]?.outstanding ?? 0);
+}
+
+export async function hasEvidenceCandidateAfter(
+  db: SqlExecutor,
+  after: ScopeKey | null,
+): Promise<boolean> {
+  return (await evidenceCandidatePage(db, after, 1)).length === 1;
+}
+
+export interface BootstrapResult {
+  mode: "plan" | "apply";
+  pages: number;
+  candidates: number;
+  marked: number;
+  outstanding: number;
+  complete: boolean;
+  next_after?: string;
+}
+
+export async function runEvidenceBootstrap(
+  db: SqlExecutor,
+  options: BootstrapOptions,
+  io: {
+    now?: () => number;
+    sleep?: (ms: number) => Promise<void>;
+    log?: (event: Record<string, unknown>) => void;
+  } = {},
+): Promise<BootstrapResult> {
+  const now = io.now ?? Date.now;
+  const sleep = io.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const pollMs = options.pollMs ?? DEFAULT_POLL_MS;
+  const started = now();
+  let state = options.after ?? { v: 1 as const, after: null };
+  const result: BootstrapResult = {
+    mode: options.apply ? "apply" : "plan",
+    pages: 0,
+    candidates: 0,
+    marked: 0,
+    outstanding: 0,
+    complete: false,
+  };
+
+  const wait = async (after: ScopeKey | null, through: ScopeKey): Promise<boolean> => {
+    for (;;) {
+      const incomplete = await incompleteEvidenceBatch(db, after, through);
+      if (incomplete === 0) return true;
+      const left = options.deadlineMs - (now() - started);
+      if (left <= 0) return false;
+      io.log?.({ event: "work_groups_evidence_bootstrap_wait", count: incomplete });
+      await sleep(Math.min(pollMs, left));
+    }
+  };
+
+  if (options.apply && state.pending) {
+    if (!(await wait(state.after, state.pending.through))) {
+      result.outstanding = await outstandingEvidence(db);
+      result.next_after = encodeEvidenceCursor(state);
+      return result;
+    }
+    state = { v: 1, after: state.pending.through };
+  }
+
+  for (;;) {
+    const batch = options.apply
+      ? await markEvidenceBatch(db, state.after, options.pageSize)
+      : await evidenceCandidatePage(db, state.after, options.pageSize);
+    if (!batch.length) break;
+    result.pages++;
+    result.candidates += batch.length;
+    if (options.apply) {
+      result.marked += batch.length;
+      const pending: ResumeState = { v: 1, after: state.after, pending: { through: keyOf(batch.at(-1)!) } };
+      if (!(await wait(state.after, pending.pending!.through))) {
+        result.outstanding = await outstandingEvidence(db);
+        result.next_after = encodeEvidenceCursor(pending);
+        return result;
+      }
+    }
+    state = { v: 1, after: keyOf(batch.at(-1)!) };
+    io.log?.({
+      event: "work_groups_evidence_bootstrap_page",
+      page: result.pages,
+      count: batch.length,
+    });
+    if (batch.length < options.pageSize) break;
+    if (options.maxPages !== undefined && result.pages >= options.maxPages) {
+      result.outstanding = await outstandingEvidence(db);
+      const more = await hasEvidenceCandidateAfter(db, state.after);
+      result.complete = !more && (!options.apply || result.outstanding === 0);
+      if (!result.complete) result.next_after = encodeEvidenceCursor(state);
+      return result;
+    }
+  }
+  result.outstanding = await outstandingEvidence(db);
+  // Plan proves it reached the end of the keyset without writing; outstanding
+  // is the count an apply run would repair, not a reason for plan to exit 3.
+  result.complete = !options.apply || result.outstanding === 0;
+  if (!result.complete) result.next_after = encodeEvidenceCursor(state);
+  return result;
+}
+
+export async function runEvidenceBootstrapMain(
+  env: NodeJS.ProcessEnv,
+  argv: readonly string[],
+): Promise<BootstrapResult> {
+  const options = evidenceBootstrapArgs(argv);
+  const pool = supabasePool(
+    evidenceBootstrapDatabaseUrl(env),
+    1,
+    postgresTlsOptions(env),
+  );
+  const client = await pool.pool.connect();
+  const db: SqlExecutor = {
+    query: async <R>(text: string, params?: unknown[]) => ({
+      rows: (await client.query(text, params as unknown[])).rows as R[],
+    }),
+  };
+  try {
+    await db.query("SET statement_timeout='30s'");
+    await db.query("SET lock_timeout='1s'");
+    await assertEvidenceBootstrapReady(db, await expectedSchema());
+    return await runEvidenceBootstrap(db, options, {
+      log: (event) => console.error(JSON.stringify(event)),
+    });
+  } finally {
+    client.release();
+    await pool.end().catch(() => {});
+  }
+}
+
+if (import.meta.main) {
+  runEvidenceBootstrapMain(process.env, process.argv.slice(2))
+    .then((result) => {
+      console.log(JSON.stringify({ event: "work_groups_evidence_bootstrap", ...result }));
+      process.exit(result.complete ? EXIT.ok : EXIT.incomplete);
+    })
+    .catch((error) => {
+      const refused = error instanceof WorkGroupsEvidenceBootstrapRefused;
+      const code = refused ? error.code
+        : typeof (error as { code?: unknown })?.code === "string"
+          ? String((error as { code: string }).code) : "bootstrap_failed";
+      console.error(JSON.stringify({ event: "work_groups_evidence_bootstrap", error: code }));
+      process.exit(refused ? EXIT.refused : EXIT.failed);
+    });
+}

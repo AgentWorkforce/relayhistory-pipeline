@@ -157,6 +157,60 @@ export const STEPS: readonly Step[] = [
     },
   },
   {
+    id: "work-groups.hosted-evidence",
+    title: "hosted-shaped uploaded sessions form a task group with declaration evidence and agents",
+    leg: "selfhost",
+    services: ["work-groups-producer"],
+    async run({ stack }) {
+      const fixtures = [FIXTURES.workGroupA, FIXTURES.workGroupB] as const;
+      for (const [index, fixture] of fixtures.entries()) {
+        const uploaded = await upload(stack, "sql", stack.tokens.a, await deliveryBatch(TENANT_A, fixture, {
+          batch: `work-groups-${index + 1}`, revision: 1, agentName: index === 0 ? "relay-alpha" : "relay-beta",
+        }));
+        must(admitted(uploaded), `work-group upload ${index + 1}: ${outcome(uploaded)}`);
+      }
+      await until(120_000, 1_000, async () => {
+        const rows = stack.sql(`SELECT count(*) FROM sessions.session_directory
+          WHERE org_id='${TENANT_A.org}' AND workspace_id='${TENANT_A.workspace}'
+            AND session_id IN ('${fixtures[0].sessionId}','${fixtures[1].sessionId}')
+            AND event_projection_ready`)[0]?.[0];
+        return rows === "2" ? { done: true } : { last: `ready=${rows ?? "0"}` };
+      });
+
+      // Hosted normalized uploads already carry these exact declaration locators. The event-writer unit/e2e
+      // proof covers their atomic derivation; this black-box step starts at that hosted storage boundary and
+      // proves the producer, snapshot ACLs and public route together.
+      stack.sql(`UPDATE sessions.session_directory SET
+          task_title='Ship hosted evidence',
+          task_title_event=jsonb_build_object(
+            'session_id',session_id,'event_id','e2e-title-'||session_id,'machine_id','e2e-machine',
+            'kind','trajectory','source',harness,'ts','2026-12-07T00:00:00.000Z',
+            'fingerprint','s30123456789abcd')
+        WHERE org_id='${TENANT_A.org}' AND workspace_id='${TENANT_A.workspace}'
+          AND session_id IN ('${fixtures[0].sessionId}','${fixtures[1].sessionId}');
+        DELETE FROM sessions.session_intel_controls WHERE feature='work_groups'
+          AND (scope='global' OR (org_id='${TENANT_A.org}' AND workspace_id='${TENANT_A.workspace}'));
+        INSERT INTO sessions.session_intel_controls(scope,feature,enabled,updated_by)
+          VALUES('global','work_groups',true,'pipeline-e2e');
+        INSERT INTO sessions.session_intel_controls(scope,org_id,workspace_id,feature,enabled,updated_by)
+          VALUES('workspace','${TENANT_A.org}','${TENANT_A.workspace}','work_groups',true,'pipeline-e2e');`);
+
+      const page = await until(120_000, 1_000, async () => {
+        const response = await call(stack.readUrl, `/v1/session-intel/work-groups?workspace=${TENANT_A.workspace}`, { token: stack.tokens.a });
+        const group = response.json?.groups?.find((candidate: any) => candidate.summary === "Ship hosted evidence");
+        return response.status === 200 && group?.memberCount === 2
+          ? { done: { response, group } }
+          : { last: `status=${response.status} groups=${response.json?.groups?.length ?? 0}` };
+      });
+      must(page !== undefined, "work-groups route returned no page");
+      const names = page.group.members.map((member: any) => member.displayName).sort();
+      must(JSON.stringify(names) === JSON.stringify(["relay-alpha", "relay-beta"]), `agents=${JSON.stringify(names)}`);
+      must(page.group.members.every((member: any) => member.membershipEvidence?.[0]?.eventId?.startsWith("e2e-title-")),
+        "a task-group member lacks its declaration event");
+      return `uploads=2 task_group=1 members=2 agents=${names.join(",")} declaration_evidence=2`;
+    },
+  },
+  {
     id: "upload.s3_ledger", title: "a. upload over the S3 ledger (INGEST_LEDGER=s3): refused until the fence-authority marker, then admitted", leg: "selfhost",
     async run({ stack }) {
       const body = await deliveryBatch(TENANT_B, FIXTURES.s3, { batch: "1", revision: 1 });

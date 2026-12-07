@@ -84,6 +84,19 @@ describe("canonical directory event aggregates", () => {
     expect(result.workStatus).toBe("finished");
     expect(result.workStatusAt).toBe("2026-10-01T00:00:00.000002Z");
   });
+  test("task title and declaration locator come from the same canonical winning event", () => {
+    const fp = "s3" + "b".repeat(14);
+    const result = directoryEventsFromProjection([
+      row({ event_id: "older", task_title: "Older", _index_fingerprint: fp }),
+      row({ event_id: "winner", ts: "2026-10-02T00:00:00Z", task_title: "Current", _index_fingerprint: fp }),
+      row({ event_id: "newest-null", ts: "2026-10-03T00:00:00Z", task_title: null, _index_fingerprint: fp }),
+    ]);
+    expect(result.taskTitle).toBe("Current");
+    expect(result.taskTitleEvent).toEqual({
+      session_id: "s1", event_id: "winner", machine_id: "m1", kind: "assistant",
+      source: "codex", ts: "2026-10-02T00:00:00.000000Z", fingerprint: fp,
+    });
+  });
   test("opening locator follows earliest qualifying event without storing its text", () => {
     const fp = "s3" + "a".repeat(14);
     const result = directoryEventsFromProjection([
@@ -193,7 +206,7 @@ describe("directory event writer fencing", () => {
   const sources = [{ manifestKey: "key1", revision: "1" }];
   test("writes complete source aggregates; pointer refresh preserves them and invalidates readiness", async () => {
     await seed();
-    const events = directoryEventsFromProjection([row()]);
+    const events = directoryEventsFromProjection([row({ task_title: "Hosted work", _index_fingerprint: "s3" + "c".repeat(14) })]);
     expect(
       await writeDirectoryEvents(db as never, key, {
         sourceSessionId: "s1",
@@ -206,13 +219,15 @@ describe("directory event writer fencing", () => {
     expect(
       (
         await db.query(
-          "SELECT event_count,event_projection_ready,event_projection_version FROM sessions.session_directory",
+          "SELECT event_count,event_projection_ready,event_projection_version,task_title,task_title_event->>'event_id' AS title_event FROM sessions.session_directory",
         )
       ).rows[0],
     ).toMatchObject({
       event_count: 1,
       event_projection_ready: true,
       event_projection_version: 1,
+      task_title: "Hosted work",
+      title_event: "e1",
     });
     await db.exec(
       "UPDATE sessions.session_index SET revision=2,event_count=400 WHERE session_id='s1'",
@@ -221,10 +236,10 @@ describe("directory event writer fencing", () => {
     expect(
       (
         await db.query(
-          "SELECT event_count,event_projection_ready FROM sessions.session_directory",
+          "SELECT event_count,event_projection_ready,task_title_event FROM sessions.session_directory",
         )
       ).rows[0],
-    ).toMatchObject({ event_count: 1, event_projection_ready: false });
+    ).toMatchObject({ event_count: 1, event_projection_ready: false, task_title_event: null });
     expect(
       await writeDirectoryEvents(db as never, key, {
         sourceSessionId: "s1",

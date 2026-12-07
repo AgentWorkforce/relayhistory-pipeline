@@ -270,6 +270,29 @@ describe("streaming fold parity", () => {
 });
 
 describe("two-pass settlement parity", () => {
+  it("carries relationship evidence_ref only as ephemeral catalog metadata", () => {
+    const record = parseRelayhistoryRecord(JSON.stringify({
+      kind: "relationship",
+      origin_id: "origin-a",
+      record_id: "relationship-1",
+      revision: "1",
+      received_at: "2026-10-30T12:00:00Z",
+      payload: {
+        relationship_uid: "edge-1",
+        child_session_id: "child-1",
+        relationship: "subagent",
+        evidence_kind: "tool_use",
+        evidence_ref: "tool-use-1",
+      },
+    }));
+    expect(relayhistoryCatalogRows(record, context("claude"))).toEqual([
+      expect.objectContaining({
+        table: "session_relationships",
+        row: expect.objectContaining({ evidence_ref: "tool-use-1" }),
+      }),
+    ]);
+  });
+
   for (const source of ["claude", "codex"])
     it(`projects the same rows as projectRelayhistorySession (${source})`, () => {
       let compared = 0;

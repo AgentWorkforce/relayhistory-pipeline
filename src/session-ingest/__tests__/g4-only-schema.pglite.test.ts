@@ -283,6 +283,8 @@ describe("G4-only schema: the post-G4 objects are absent", () => {
       "20261206212000_work_group_task_titles.sql",
       // Analysis coverage is post-G4 derived claim evidence only.
       "20261206213000_session_claim_analysis_coverage.sql",
+      // Hosted work-group evidence is post-G4 derived directory metadata only.
+      "20261207055000_work_group_hosted_evidence.sql",
     ]);
     expect(() => migrationFiles(REPO_ROOT, "20261105043800_typo.sql")).toThrow(/names no migration/);
     expect(OBJECTS.newFunctions.length).toBeGreaterThan(30);
