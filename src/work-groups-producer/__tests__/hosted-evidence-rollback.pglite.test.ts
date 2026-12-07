@@ -37,6 +37,7 @@ async function rollback(db: PGlite) {
 
 test("hosted-evidence rollback is checksum/newest/data guarded and restores the fact-backed readers", async () => {
   expect(DOWN).toContain("BEGIN ISOLATION LEVEL READ COMMITTED;");
+  expect(DOWN).toContain("sessions.work_group_evidence_bootstrap_members\n    IN ACCESS EXCLUSIVE MODE;");
   expect(DOWN).toContain(SHA);
   const db = await database();
   await db.query("UPDATE sessions.__96bulls_migrations SET sha256=repeat('0',64) WHERE name=$1", [STEP]);
@@ -49,6 +50,14 @@ test("hosted-evidence rollback is checksum/newest/data guarded and restores the 
   await db.query("UPDATE sessions.session_directory SET work_group_spawn_evidence_version=1,work_group_spawn_evidence_projected_at=now() WHERE session_id='session'");
   expect(await rollback(db)).toMatchObject({ code: "55000", message: expect.stringContaining("projected evidence remains") });
   await db.query("UPDATE sessions.session_directory SET work_group_spawn_evidence_version=0,work_group_spawn_evidence_projected_at=NULL WHERE session_id='session'");
+
+  await db.exec(`INSERT INTO sessions.work_group_evidence_bootstrap_members
+    (run_id,org_id,workspace_id,harness,session_id)
+    VALUES('019b023d-e900-7000-8000-000000000001','org','workspace','codex','session')`);
+  expect(await rollback(db)).toMatchObject({
+    code: "55000", message: expect.stringContaining("projected evidence remains"),
+  });
+  await db.exec("TRUNCATE sessions.work_group_evidence_bootstrap_members");
 
   expect(await rollback(db)).toBe("accepted");
   expect((await db.query(
