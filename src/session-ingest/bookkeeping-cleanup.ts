@@ -1,4 +1,4 @@
-/** Operator-only driver for the DRAFT ingest bookkeeping cleanup (docs/design/ingest-bookkeeping-cleanup.md).
+/** Operator-only driver for the ingest bookkeeping cleanup (docs/design/ingest-bookkeeping-cleanup.md).
  *
  * Each page is ONE short transaction: BEGIN; SET LOCAL statement_timeout (1..5000 ms, which the SQL
  * also requires); one sessions.ingest_bookkeeping_cleanup_<phase>(...) call; COMMIT. Between pages it
@@ -17,12 +17,17 @@ export type CleanupQuery = (sql: string, params: unknown[]) => Promise<{ rows: R
 export interface CleanupSql { transaction<T>(work: (query: CleanupQuery) => Promise<T>): Promise<T> }
 export interface CleanupOptions {
   sql: CleanupSql; phase: CleanupPhase; limit: number; maxPages: number; execute: boolean;
-  pauseMs: number; statementTimeoutMs: number; after?: unknown; sleep?: (ms: number) => Promise<void>;
+  pauseMs: number; statementTimeoutMs: number; after?: unknown;
+  maxRows?: number; budgetMs?: number; now?: () => number; sleep?: (ms: number) => Promise<void>;
 }
 export interface CleanupReport {
   phase: CleanupPhase; mode: "dry-run" | "execute" | "census"; pages: number; scannedRows: number; eligibleRows: number;
-  deleted: number; skipped: number; busy: boolean; done: boolean; incomplete: null | "locked" | "busy" | "max_pages";
+  deleted: number; skipped: number; busy: boolean; done: boolean;
+  incomplete: null | "locked" | "busy" | "max_pages" | "row_cap" | "time_cap" | "sql_retry";
+  busyReason: null | "cleanup_lock" | "erase_lock" | "privacy_lock" | "user_erase_active";
+  retrySqlstate: string | null;
   next: unknown; resumeFrom: unknown; blocked: Record<string, number>;
+  skippedReasons: { registration: number; rowLock: number }; lagSeconds: number;
 }
 export class BookkeepingCleanupError extends Error { constructor(readonly code: string) { super("bookkeeping cleanup refused: " + code); } }
 const no = (code: string): never => { throw new BookkeepingCleanupError(code); };
@@ -33,7 +38,7 @@ const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/, SEAT = /^(0|[1-9][0-
 export function assertCursor(phase: CleanupPhase, v: unknown): void {
   if (v === null || v === undefined) return;
   if (phase === "decisions" && (typeof v !== "string" || !UUID.test(v))) no("cursor");
-  if (phase === "seats" && (typeof v !== "string" || !SEAT.test(v))) no("cursor");
+  if (phase === "seats" && (typeof v !== "string" || !SEAT.test(v) || BigInt(v) > 9223372036854775807n)) no("cursor");
   if (phase === "custody" && (typeof v !== "string" || !HEX.test(v))) no("cursor");
   if (phase === "frozen" && (!Array.isArray(v) || v.length !== 4 || v.some((x) => typeof x !== "string"))) no("cursor");
 }
@@ -44,53 +49,122 @@ function advanced(phase: CleanupPhase, prev: unknown, next: unknown): boolean {
   if (phase === "frozen") return JSON.stringify(next) !== JSON.stringify(prev);
   return (next as string) > (prev as string);
 }
-function body(o: CleanupOptions, after: unknown): Record<string, unknown> {
+function body(o: CleanupOptions, after: unknown, limit: number): Record<string, unknown> {
   const a = after === undefined ? null : after;
-  if (o.phase === "decisions") return { after: a, rowBudget: o.limit, execute: o.execute };
-  if (o.phase === "frozen") return { after: a, limit: o.limit };
-  return { after: a, limit: o.limit, execute: o.execute };
+  if (o.phase === "decisions") return { after: a, rowBudget: limit, execute: o.execute };
+  if (o.phase === "frozen") return { after: a, limit };
+  return { after: a, limit, execute: o.execute };
 }
 const nat = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 
 export async function runBookkeepingCleanup(o: CleanupOptions): Promise<CleanupReport> {
-  const bounds = o.phase === "decisions" ? [500, 5000] : o.phase === "frozen" ? [1, 5000] : [1, 1000];
-  if (!(o.phase in FN) || !Number.isInteger(o.limit) || o.limit < bounds[0]! || o.limit > bounds[1]! || !Number.isInteger(o.maxPages) || o.maxPages < 1
-    || o.maxPages > 100000 || !Number.isInteger(o.pauseMs) || o.pauseMs < 0 || o.pauseMs > 60000 || !Number.isInteger(o.statementTimeoutMs)
-    || o.statementTimeoutMs < 1 || o.statementTimeoutMs > 5000 || (o.phase === "frozen" && o.execute)) no("options");
+  const minRows = o.phase === "decisions" ? 500 : 1;
+  const maxPageRows = o.phase === "seats" || o.phase === "custody" ? 1000 : 5000;
+  if (!Object.hasOwn(FN, o.phase) || !Number.isInteger(o.limit) || o.limit < minRows || o.limit > maxPageRows
+    || !Number.isInteger(o.maxPages) || o.maxPages < 1 || o.maxPages > 100000
+    || !Number.isInteger(o.pauseMs) || o.pauseMs < 0 || o.pauseMs > 60000
+    || !Number.isInteger(o.statementTimeoutMs) || o.statementTimeoutMs < 1 || o.statementTimeoutMs > 5000
+    || (o.maxRows !== undefined && (!Number.isSafeInteger(o.maxRows) || o.maxRows < minRows))
+    || (o.budgetMs !== undefined && (!Number.isSafeInteger(o.budgetMs) || o.budgetMs < 1))
+    || (o.phase === "frozen" && o.execute)) no("options");
   assertCursor(o.phase, o.after);
   const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-  const report: CleanupReport = { phase: o.phase, mode: o.phase === "frozen" ? "census" : o.execute ? "execute" : "dry-run", pages: 0, scannedRows: 0,
-    eligibleRows: 0, deleted: 0, skipped: 0, busy: false, done: false, incomplete: null, next: o.after ?? null, resumeFrom: null, blocked: {} };
-  let skippedAt: { cursor: unknown } | null = null, reachedEnd = false;
+  const now = o.now ?? (() => performance.now());
+  const deadline = now() + (o.budgetMs ?? Infinity);
+  const report: CleanupReport = {
+    phase: o.phase, mode: o.phase === "frozen" ? "census" : o.execute ? "execute" : "dry-run", pages: 0, scannedRows: 0,
+    eligibleRows: 0, deleted: 0, skipped: 0, busy: false, done: false, incomplete: null, busyReason: null, retrySqlstate: null,
+    next: o.after ?? null, resumeFrom: null, blocked: {}, skippedReasons: { registration: 0, rowLock: 0 }, lagSeconds: 0,
+  };
+  let skippedAt: { cursor: unknown } | null = null;
+  let reachedEnd = false;
   for (let i = 0; i < o.maxPages; i++) {
-    if (i > 0 && o.pauseMs > 0) await sleep(o.pauseMs);
-    const r = await o.sql.transaction(async (q) => {
-      await q(`SET LOCAL statement_timeout=${o.statementTimeoutMs}`, []);
-      return (await q(`SELECT sessions.ingest_bookkeeping_cleanup_${FN[o.phase]}($1::jsonb) AS r`, [JSON.stringify(body(o, report.next))])).rows[0]?.r;
-    }) as Record<string, unknown> | undefined;
-    if (!r || typeof r !== "object" || r.phase !== o.phase) no("result_shape");
-    if (r!.busy === true) { report.busy = true; report.incomplete = "busy"; break; }
-    if (r!.busy !== undefined && r!.busy !== false) no("result_shape");
-    if (r!.mode !== report.mode || !nat(r!.scannedRows) || typeof r!.done !== "boolean" || typeof r!.end !== "boolean" || !nat(r!.skipped)
-      || r!.done !== (r!.end === true && r!.skipped === 0) || (!o.execute && r!.skipped !== 0)) no("result_shape");
-    const eligible = o.phase === "frozen" ? r!.bothConditions : r!.eligibleRows, deleted = o.phase === "frozen" ? 0 : r!.deleted;
-    if (!nat(eligible) || !nat(deleted) || (!o.execute && deleted !== 0) || (deleted as number) > (eligible as number)) no("result_counts");
-    if (r!.next !== null) { assertCursor(o.phase, r!.next); if (!advanced(o.phase, report.next, r!.next)) no("cursor_order"); }
-    if ((r!.skipped as number) > 0 && skippedAt === null) skippedAt = { cursor: report.next };
-    report.pages++; report.scannedRows += r!.scannedRows as number; report.eligibleRows += eligible as number; report.deleted += deleted as number;
-    report.skipped += r!.skipped as number;
-    const blocked = (o.phase === "frozen" ? { slotInitialized: r!.slotInitialized, ownedCovered: r!.ownedCovered } : r!.blocked) as Record<string, unknown> | undefined;
-    for (const [k, v] of Object.entries(blocked ?? {})) { if (!nat(v)) no("result_counts"); report.blocked[k] = (report.blocked[k] ?? 0) + (v as number); }
-    // SQL guarantees next=null only at the end of the keyset; anything else would restart from the start.
-    if (r!.next === null && r!.end !== true) no("result_shape");
-    if (r!.end === true) { reachedEnd = true; report.next = null; break; }
-    report.next = r!.next;
+    const limit = Math.min(o.limit, (o.maxRows ?? Infinity) - report.scannedRows);
+    if (limit < minRows) {
+      report.incomplete = "row_cap";
+      break;
+    }
+    const pause = i > 0 ? o.pauseMs : 0;
+    if (Math.floor(deadline - now()) <= pause) {
+      report.incomplete = "time_cap";
+      break;
+    }
+    if (pause > 0) await sleep(pause);
+    const timeout = Math.min(o.statementTimeoutMs, Math.floor(deadline - now()));
+    if (timeout < 1) {
+      report.incomplete = "time_cap";
+      break;
+    }
+    let r: Record<string, unknown> | undefined;
+    try {
+      r = await o.sql.transaction(async (q) => {
+        await q(`SET LOCAL statement_timeout=${timeout}`, []);
+        return (await q(`SELECT sessions.ingest_bookkeeping_cleanup_${FN[o.phase]}($1::jsonb) AS r`,
+          [JSON.stringify(body(o, report.next, limit))])).rows[0]?.r;
+      }) as Record<string, unknown> | undefined;
+    } catch (e) {
+      const code = (e as { code?: string } | null)?.code;
+      if (code !== "55P03" && code !== "57014" && code !== "40001" && code !== "40P01") throw e;
+      report.incomplete = "sql_retry";
+      report.retrySqlstate = code;
+      break;
+    }
+    if (!r || r.phase !== o.phase) return no("result_shape");
+    if (r.busy === true) {
+      const reason = r.reason ?? "cleanup_lock";
+      if (reason !== "cleanup_lock" && reason !== "erase_lock" && reason !== "privacy_lock" && reason !== "user_erase_active") {
+        return no("result_shape");
+      }
+      report.busy = true;
+      report.busyReason = reason;
+      report.incomplete = "busy";
+      break;
+    }
+    if (r.busy !== undefined && r.busy !== false) no("result_shape");
+    if (r.mode !== report.mode || !nat(r.scannedRows) || Number(r.scannedRows) > limit
+      || typeof r.done !== "boolean" || typeof r.end !== "boolean" || !nat(r.skipped)
+      || r.done !== (r.end && r.skipped === 0) || (!o.execute && r.skipped !== 0)) no("result_shape");
+    const eligible = o.phase === "frozen" ? r.bothConditions : r.eligibleRows;
+    const deleted = o.phase === "frozen" ? 0 : r.deleted;
+    const lag = r.lagSeconds ?? 0;
+    if (!nat(eligible) || !nat(deleted) || !nat(lag) || (!o.execute && deleted !== 0)
+      || Number(deleted) > Number(eligible) || Number(eligible) > Number(r.scannedRows)) no("result_counts");
+    if (r.next === undefined) no("result_shape");
+    if (r.next !== null) {
+      assertCursor(o.phase, r.next);
+      if (!advanced(o.phase, report.next, r.next)) no("cursor_order");
+    }
+    if (Number(r.skipped) > 0 && skippedAt === null) skippedAt = { cursor: report.next };
+    report.pages++;
+    report.scannedRows += Number(r.scannedRows);
+    report.eligibleRows += Number(eligible);
+    report.deleted += Number(deleted);
+    report.skipped += Number(r.skipped);
+    report.lagSeconds = Math.max(report.lagSeconds, Number(lag));
+    const blocked = o.phase === "frozen" ? { slotInitialized: r.slotInitialized, ownedCovered: r.ownedCovered } : r.blocked;
+    for (const [k, v] of Object.entries(blocked ?? {})) {
+      if (!nat(v) || !/^[a-z][A-Za-z]+$/.test(k) || Object.hasOwn(Object.prototype, k)) no("result_counts");
+      report.blocked[k] = (report.blocked[k] ?? 0) + Number(v);
+    }
+    const reasons = r.skippedReasons as { registration?: unknown; rowLock?: unknown } | undefined;
+    const registration = reasons?.registration ?? 0;
+    const rowLock = reasons?.rowLock ?? r.skipped;
+    if (!nat(registration) || !nat(rowLock) || Number(registration) + Number(rowLock) !== r.skipped) no("result_counts");
+    report.skippedReasons.registration += Number(registration);
+    report.skippedReasons.rowLock += Number(rowLock);
+    if (r.next === null && !r.end) no("result_shape");
+    if (r.end) {
+      reachedEnd = true;
+      report.next = null;
+      break;
+    }
+    report.next = r.next;
   }
-  if (!report.busy) {
-    if (skippedAt !== null) { report.incomplete = "locked"; report.resumeFrom = skippedAt.cursor; }
-    else if (!reachedEnd) { report.incomplete = "max_pages"; report.resumeFrom = report.next; }
-    else report.done = true;
-  } else report.resumeFrom = skippedAt?.cursor ?? report.next;
+  if (report.incomplete === null) {
+    report.incomplete = skippedAt ? "locked" : reachedEnd ? null : "max_pages";
+  }
+  report.done = report.incomplete === null;
+  if (!report.done) report.resumeFrom = skippedAt ? skippedAt.cursor : report.next;
   return report;
 }
 
@@ -110,7 +184,7 @@ export function parseCleanupArgs(argv: string[]): CleanupArgs {
     got.set(k, v!); i++;
   }
   const phase = got.get("phase") as CleanupPhase | undefined;
-  if (!phase || !(phase in FN)) no("args_phase");
+  if (!phase || !Object.hasOwn(FN, phase)) no("args_phase");
   const int = (k: string, d: string) => { const v = got.get(k) ?? d; if (!/^[0-9]{1,6}$/.test(v)) no("args_" + k); return Number(v); };
   let after: unknown = null;
   if (got.has("after")) { try { after = JSON.parse(got.get("after")!); } catch { no("args_after"); } assertCursor(phase!, after); }
