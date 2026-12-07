@@ -190,8 +190,10 @@ export interface SessionPipelineInputs {
   /**
    * Event-driven coordination-advisor wakes (src/shared/advisor-dirty-marker.ts,
    * docs/coordination-live-advisories.md "Workspace wakes"). `true` renders
-   * COORDINATION_ADVISOR_TRIGGERS_ENABLED="true": the fact projector and the analysis jobs this function
-   * runs mark a workspace dirty after they publish facts, decisions or claims. Needs migration
+   * COORDINATION_ADVISOR_TRIGGERS_ENABLED="true": the analysis jobs this function runs mark a workspace
+   * dirty after they publish decisions or claims. The fact projector marks only when output facts are on
+   * (SEARCH_INDEX_OUTPUT_FACTS=1), which this stack does not render and which cannot be combined with
+   * streamReconcile, so on a streaming stage only analysis publications mark. Needs migration
    * 20261206194818 and the same flag on the advisor worker. Absent or `false`: no var rendered, env
    * byte-identical to before.
    */
