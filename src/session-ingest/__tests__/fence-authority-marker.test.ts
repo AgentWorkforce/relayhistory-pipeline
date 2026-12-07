@@ -13,6 +13,8 @@ import { rearmBucketHash, REARM_ALL_ORGS, REARM_RECEIPT_FUTURE_SKEW_MS, rearmPas
   type RearmPassReceipt } from "../rearm-sweeper-receipt.ts";
 import { rearmScopeHash, rearmScopes } from "../rearm-sweeper.ts";
 import {
+  MARKER_ERROR_CLASSES,
+  markerErrorClass,
   MARKER_ATTESTATIONS,
   MARKER_ATTEST_CLAUSE,
   MARKER_POPULATION_FETCH_ROWS,
@@ -1297,4 +1299,78 @@ test("the receipt max age is capped in the library too: above BACKLOG_OPS_REARM_
   expect(BACKLOG_OPS_REARM_MAX_AGE_LIMIT_SECONDS).toBe(1800);
   expect(await codeOf(exec(fresh(), { evidence: { ...EVIDENCE, rearmMaxAgeMs: 1_800_001 } }))).toBe("marker_evidence");
   expect(await exec(fresh(), { evidence: { ...EVIDENCE, rearmMaxAgeMs: 1_800_000 } })).toMatchObject({ orgs_written: 1 });
+});
+
+
+test("unreadable causes: each swallowed throw is counted by closed class, the refusal is unchanged, stderr names only stage and class", async () => {
+  // The class matrix: AWS SDK metadata, S3 codes, KMS, throttling, timeouts, network, memory, SQL and fallthrough.
+  const cases: [unknown, string][] = [
+    [Object.assign(new Error("Access Denied"), { name: "AccessDenied", $metadata: { httpStatusCode: 403 } }), "access_denied"],
+    [Object.assign(new Error("x"), { name: "NoSuchKey", $metadata: { httpStatusCode: 404 } }), "not_found"],
+    [Object.assign(new Error("The ciphertext refers to a customer master key that does not exist"), { name: "KMS.NotFoundException", $metadata: { httpStatusCode: 403 } }), "kms"],
+    [Object.assign(new Error("x"), { name: "SlowDown", $metadata: { httpStatusCode: 503 } }), "throttled"],
+    [Object.assign(new Error("The operation was aborted"), { name: "AbortError" }), "timeout"],
+    [Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }), "network"],
+    [new RangeError("Invalid array length"), "memory"],
+    [Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014", severity: "ERROR" }), "timeout"],
+    [Object.assign(new Error("relation does not exist"), { code: "42P01", severity: "ERROR" }), "sql"],
+    [new SyntaxError("Unexpected token n in JSON"), "other"],
+    ["a string", "other"], [null, "other"],
+    [new ObjectStoreError("unauthorized", "s3", "x", { status: 403 }), "access_denied"],
+    [new ObjectStoreError("transient", "s3", "x", { status: 503 }), "throttled"],
+  ];
+  for (const [e, want] of cases) expect([String((e as any)?.name ?? e), markerErrorClass(e)]).toEqual([String((e as any)?.name ?? e), want]);
+  for (const [, want] of cases) expect(MARKER_ERROR_CLASSES).toContain(want as never);
+
+  const lines: string[] = [];
+  const orig = console.error;
+  console.error = (...a: unknown[]) => { lines.push(a.map(String).join(" ")); };
+  try {
+    // The legacy layout verify throws a 403: refused revision_layout_unreadable, counted under layout_verify.access_denied.
+    const denied = Object.assign(new Error("Access Denied for 96bulls/.admission-inbox/secret-org/"), { name: "AccessDenied", $metadata: { httpStatusCode: 403 } });
+    const a = await exec(fresh(), { verify: (async () => { throw denied; }) as MarkerRunOptions["verify"] });
+    expect(a).toMatchObject({ orgs_refused: 1, refused_codes: { revision_layout_unreadable: 1 },
+      unreadable_causes: { layout_verify: { access_denied: 1 }, population: { other: 0 }, controls: { other: 0 } } });
+    // The population read throws (a revision shard GET denied by KMS): refused revision_layout_unreadable, counted under population.kms.
+    const u = fresh();
+    const fu = await fence(u);
+    await backfillWrites(u, fu, [slotRow("origin-1", "rec-1", 3)]);
+    const kms = Object.assign(new Error("KMS.KMSInvalidStateException"), { name: "KMS.KMSInvalidStateException", $metadata: { httpStatusCode: 400 } });
+    const shardDenied = wrap(u, { getObject: (async (key: any, ...rest: any[]) => {
+      if (String(key).includes("/ledger/revisions/")) throw kms;
+      return (u as any).getObject(key, ...rest);
+    }) as ObjectStore["getObject"] });
+    // The legacy layout verify is stubbed clean so the throw lands in the population read (the real verify also reads shards).
+    const b = await popRun(shardDenied, { slotRows: [slotRow("origin-1", "rec-1", 3)] }, 1, { verify: cleanVerify as MarkerRunOptions["verify"] });
+    // The ledger reader wraps a non-store throw as ledger_store_error (storeFailure), so the population reports it
+    // through its closed ledger code; a store 403 through the ledger is access_denied (below).
+    expect(b).toMatchObject({ orgs_written: 0, refused_codes: { revision_layout_unreadable: 1 },
+      unreadable_causes: { layout_verify: { kms: 0 } }, unreadable_ledger_codes: { ledger_store_error: 1 } });
+    const denied403 = wrap(u, { getObject: (async (key: any, ...rest: any[]) => {
+      if (String(key).includes("/ledger/revisions/")) throw new ObjectStoreError("unauthorized", "s3", "denied", { status: 403 });
+      return (u as any).getObject(key, ...rest);
+    }) as ObjectStore["getObject"] });
+    const b3 = await popRun(denied403, { slotRows: [slotRow("origin-1", "rec-1", 3)] }, 1, { verify: cleanVerify as MarkerRunOptions["verify"] });
+    expect(b3).toMatchObject({ refused_codes: { revision_layout_unreadable: 1 }, unreadable_causes: { population: { access_denied: 1 } },
+      unreadable_ledger_codes: { ledger_store_unauthorized: 1 } });
+    // Without the stub the real layout verify runs first; whichever stage hits the failing read, exactly one cause is
+    // recorded, through the ledger's wrapped code (a non-store throw becomes ledger_store_error in storeFailure).
+    const b2 = await popRun(shardDenied, { slotRows: [slotRow("origin-1", "rec-1", 3)] }, 1);
+    expect(b2).toMatchObject({ refused_codes: { revision_layout_unreadable: 1 }, unreadable_ledger_codes: { ledger_store_error: 1 } });
+    expect(Object.values(b2.unreadable_causes).flatMap((c) => Object.values(c)).reduce((x, y) => x + y, 0)).toBe(1);
+    // A malformed shard body still refuses the same way; its cause is "other".
+    const m = fresh();
+    const fm = await fence(m);
+    const [k] = await backfillWrites(m, fm, [slotRow("origin-1", "rec-1", 3)]);
+    await put(m, k!, "{not an index");
+    const c = await popRun(m, { slotRows: [slotRow("origin-1", "rec-1", 3)] }, 1, { verify: cleanVerify as MarkerRunOptions["verify"] });
+    expect(c).toMatchObject({ refused_codes: { revision_layout_unreadable: 1 }, unreadable_causes: { population: { invalid_object: 1 } },
+      unreadable_ledger_codes: { ledger_revision_index_invalid: 1 } });
+  } finally { console.error = orig; }
+  const diag = lines.filter((l) => l.startsWith("fence_authority_marker_unreadable "));
+  expect(diag).toContain("fence_authority_marker_unreadable stage=layout_verify class=access_denied error=AccessDenied");
+  expect(diag).toContain("fence_authority_marker_unreadable stage=population class=access_denied error=LedgerUnavailableError code=ledger_store_unauthorized");
+  expect(diag).toContain("fence_authority_marker_unreadable stage=population class=invalid_object error=LedgerUnavailableError code=ledger_revision_index_invalid");
+  // No key, org id or message text ever reaches the line.
+  for (const l of diag) expect(l).not.toMatch(/secret-org|96bulls|admission-inbox|Access Denied/u);
 });

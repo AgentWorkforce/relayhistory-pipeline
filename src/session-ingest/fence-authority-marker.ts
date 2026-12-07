@@ -165,6 +165,66 @@ export interface MarkerSummary {
   population: PopulationSummary;
   /** Every user of the org, checked for unresolved controls (checkOrgControls). */
   controls: ControlsSummary;
+  /**
+   * Why a stage that refuses `revision_layout_unreadable` or `marker_controls_unreadable` THREW, as closed error classes
+   * (markerErrorClass), counted per stage. Diagnostic only: the refusal itself is unchanged. Holds no keys, ids or messages.
+   */
+  unreadable_causes: Record<MarkerUnreadableStage, Record<MarkerErrorClass, number>>;
+  /** The closed `ledger_*` codes of those throws (LedgerUnavailableError), counted: e.g. ledger_revision_index_invalid. */
+  unreadable_ledger_codes: Record<string, number>;
+}
+
+/** The stages whose throw is reported in `unreadable_causes`. */
+export const MARKER_UNREADABLE_STAGES = ["layout_verify", "controls", "population"] as const;
+export type MarkerUnreadableStage = (typeof MARKER_UNREADABLE_STAGES)[number];
+/** Closed classes for a thrown error (markerErrorClass). */
+export const MARKER_ERROR_CLASSES = ["access_denied", "not_found", "kms", "throttled", "timeout", "network", "memory", "sql", "invalid_object", "other"] as const;
+export type MarkerErrorClass = (typeof MARKER_ERROR_CLASSES)[number];
+
+/**
+ * A thrown error's closed class, from its name, code, SQLSTATE and HTTP status only (never its message text beyond
+ * fixed keyword matches, never keys or ids). Order matters: KMS before access_denied (a KMS denial is also a 403).
+ */
+export function markerErrorClass(e: unknown): MarkerErrorClass {
+  if (e instanceof RangeError) return "memory";
+  const o = (typeof e === "object" && e !== null ? e : {}) as Record<string, unknown>;
+  const meta = (typeof o.$metadata === "object" && o.$metadata !== null ? o.$metadata : {}) as Record<string, unknown>;
+  const name = String(o.name ?? ""), code = String(o.code ?? o.Code ?? "");
+  const status = Number(o.status ?? o.statusCode ?? meta.httpStatusCode ?? NaN);
+  const text = `${name} ${code} ${e instanceof Error ? e.message : ""}`;
+  if (/kms|KMS\.|KMSAccessDenied|kms:Decrypt/u.test(text)) return "kms";
+  // LedgerUnavailableError (ledger.ts), as the ledger's readDoc/storeFailure throw it: a closed `ledger_*` code, with the
+  // store's HTTP status or transport cause for `ledger_store_*`, and `*_invalid` for an object that does not parse.
+  const ledgerCode = ledgerErrorCode(e);
+  if (ledgerCode) {
+    if (/_invalid$/u.test(ledgerCode)) return "invalid_object";
+    if (ledgerCode.startsWith("ledger_store_")) {
+      const st = Number(o.storeStatus ?? NaN), cause = String(o.storeCause ?? "");
+      if (ledgerCode === "ledger_store_unauthorized" || st === 401 || st === 403) return "access_denied";
+      if (ledgerCode === "ledger_store_not_found" || st === 404) return "not_found";
+      if (st === 429 || st === 503) return "throttled";
+      if (st === 408 || /timeout/u.test(cause)) return "timeout";
+      if (cause) return "network";
+    }
+  }
+  // ObjectStoreError (packages/object-store errors.ts): its closed code, HTTP status and transport cause.
+  if (o instanceof Error && typeof o.backend === "string" && typeof o.code === "string") {
+    if (o.code === "unauthorized") return "access_denied";
+    if (o.code === "not_found") return "not_found";
+    if (o.code === "transient") {
+      if (status === 429 || status === 503) return "throttled";
+      if (status === 408 || /timeout/u.test(String(o.transportCause ?? ""))) return "timeout";
+      if (Number.isNaN(status)) return "network";
+    }
+  }
+  if (/heap|out of memory|Invalid array length|Maximum call stack/iu.test(text)) return "memory";
+  if (status === 403 || /AccessDenied|Forbidden|access_denied/u.test(text)) return "access_denied";
+  if (status === 404 || /NoSuchKey|NotFound|not_found/u.test(text)) return "not_found";
+  if (status === 429 || status === 503 || /SlowDown|Throttl|TooManyRequests|RequestLimitExceeded/u.test(text)) return "throttled";
+  if (/Timeout|ETIMEDOUT|AbortError|TimeoutError|timed out/iu.test(text)) return "timeout";
+  if (/ECONNRESET|ECONNREFUSED|EPIPE|ENOTFOUND|EAI_AGAIN|socket hang up|fetch failed/u.test(text)) return "network";
+  if (/^[0-9A-Z]{5}$/u.test(code) && typeof o.severity === "string") return "sql";
+  return "other";
 }
 export interface ControlsSummary {
   /** Users from the backfill's own SQL enumeration (the fences section's users). */
@@ -602,6 +662,23 @@ async function readBack(o: MarkerRunOptions, key: string): Promise<Read | undefi
   return undefined;
 }
 
+/** A LedgerUnavailableError's closed `ledger_*` code, or undefined (never free text). */
+function ledgerErrorCode(e: unknown): string | undefined {
+  const code = typeof e === "object" && e !== null ? (e as { code?: unknown }).code : undefined;
+  return typeof code === "string" && /^ledger_[a-z0-9_]{1,60}$/u.test(code) ? code : undefined;
+}
+
+/** Counts a stage's thrown error by class, and writes ONE stderr line (stage, class, error name only: no keys, ids or message). */
+function noteUnreadable(summary: MarkerSummary, stage: MarkerUnreadableStage, e: unknown): void {
+  const cls = markerErrorClass(e);
+  summary.unreadable_causes[stage][cls]++;
+  const ledgerCode = ledgerErrorCode(e);
+  if (ledgerCode) summary.unreadable_ledger_codes[ledgerCode] = (summary.unreadable_ledger_codes[ledgerCode] ?? 0) + 1;
+  const name = typeof e === "object" && e !== null && typeof (e as { name?: unknown }).name === "string" ? (e as { name: string }).name : typeof e;
+  console.error(`fence_authority_marker_unreadable stage=${stage} class=${cls} error=${/^[A-Za-z0-9_.$-]{1,64}$/u.test(name) ? name : "unnamed"}` +
+    (ledgerCode ? ` code=${ledgerCode}` : ""));
+}
+
 async function proveOrg(o: MarkerRunOptions, org: string, now: () => number, summary: MarkerSummary,
   rows: { population: PopulationRows; maxRows: number; users: Record<string, unknown>[] }): Promise<OrgVerdict> {
   const key = orgFenceAuthorityKey(o.keyRoot, org);
@@ -620,7 +697,7 @@ async function proveOrg(o: MarkerRunOptions, org: string, now: () => number, sum
   try {
     v = await (o.verify ?? ((g: string) => reshardRevisions(o.store, o.keyRoot,
       { prefix: `${o.keyRoot}/.admission-inbox/${g}/`, execute: false, verify: true, concurrency: o.concurrency ?? 8 })))(org);
-  } catch { return { verdict: "refused", code: "revision_layout_unreadable" }; }
+  } catch (e) { noteUnreadable(summary, "layout_verify", e); return { verdict: "refused", code: "revision_layout_unreadable" }; }
   for (const k of ["listed", "legacy_shards", "entries", "verified", "missing", "invalid", "failed"] as const) {
     const n = v[k];
     if (!Number.isSafeInteger(n) || n < 0) return { verdict: "refused", code: "revision_layout_unreadable" };
@@ -630,7 +707,7 @@ async function proveOrg(o: MarkerRunOptions, org: string, now: () => number, sum
   // Every user of the org (SQL's and the store's), whatever rows they have: no unresolved control, every fence readable.
   let controls: ControlsSummary;
   try { controls = await checkOrgControls(o.store, o.keyRoot, org, rows.users, o.concurrency ?? 8); }
-  catch { return { verdict: "refused", code: "marker_controls_unreadable" }; }
+  catch (e) { noteUnreadable(summary, "controls", e); return { verdict: "refused", code: "marker_controls_unreadable" }; }
   for (const k of Object.keys(controls) as (keyof ControlsSummary)[]) summary.controls[k] += controls[k];
   if (controls.unreadable !== 0) return { verdict: "refused", code: "marker_controls_unreadable" };
   if (controls.pending !== 0) return { verdict: "refused", code: "marker_controls_pending" };
@@ -640,7 +717,7 @@ async function proveOrg(o: MarkerRunOptions, org: string, now: () => number, sum
     return { verdict: "refused", code: "revision_population_too_large" };
   let pop: PopulationSummary;
   try { pop = await verifyRevisionPopulation(o.store, o.keyRoot, org, rows.population, o.concurrency ?? 8); }
-  catch { return { verdict: "refused", code: "revision_layout_unreadable" }; }
+  catch (e) { noteUnreadable(summary, "population", e); return { verdict: "refused", code: "revision_layout_unreadable" }; }
   for (const k of Object.keys(pop) as (keyof PopulationSummary)[]) summary.population[k] += pop[k];
   // An unresolved control anywhere in the population's fences: the population is not final yet. Wait and rerun.
   if (pop.users_with_pending_controls !== 0) return { verdict: "refused", code: "marker_controls_pending" };
@@ -734,6 +811,9 @@ export async function runFenceAuthorityMarker(o: MarkerRunOptions): Promise<Mark
     population: { revision_rows: 0, slot_rows: 0, invalid_rows: 0, deleted_rows: 0, expected: 0, covered: 0, missing: 0, users_without_fence: 0,
       users_with_pending_controls: 0, shards_read: 0, shards_found: 0, shards_mismatched: 0 },
     controls: { sql_users: 0, fence_objects: 0, users: 0, absent: 0, pending: 0, unreadable: 0 },
+    unreadable_causes: Object.fromEntries(MARKER_UNREADABLE_STAGES.map((st) => [st,
+      Object.fromEntries(MARKER_ERROR_CLASSES.map((c) => [c, 0])) as Record<MarkerErrorClass, number>])) as MarkerSummary["unreadable_causes"],
+    unreadable_ledger_codes: {},
   };
   const record = (i: number, r: OrgVerdict) => {
     summary.org_results[`org_${i}`] = r;
