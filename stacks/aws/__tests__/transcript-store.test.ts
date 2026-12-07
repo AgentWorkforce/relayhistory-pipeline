@@ -32,6 +32,7 @@ import {
   transcriptNames,
   transcriptReaderPolicy,
   srvWriterObjects,
+  fenceAuthorityMarkerObjects,
   transcriptSrvWriterPolicy,
   transcriptStoreStage,
   transcriptTrailSelectors,
@@ -352,7 +353,7 @@ describe("transcript store: srv-writer (relayhistory-api live writer) is least p
   });
 
   it("allows exactly s3:GetObject and s3:PutObject on the srv_ machine, live-sessions and live-batches prefixes, ListBucket for 404s, plus key use", () => {
-    expect(allow.map((s) => s.Sid)).toEqual(["ReadLiveObjects", "WriteLiveObjectsSseKmsOnly", "UseTranscriptKeyViaS3", "ListForMissingKeySemantics"]);
+    expect(allow.map((s) => s.Sid)).toEqual(["ReadLiveObjects", "ReadFenceAuthorityMarkers", "WriteLiveObjectsSseKmsOnly", "UseTranscriptKeyViaS3", "ListForMissingKeySemantics"]);
     // A missing key must 404 (the Worker's create-only reads), which S3
     // decides by s3:ListBucket on the bucket; no prefix condition can apply.
     expect(sid("ListForMissingKeySemantics").Action).toEqual(["s3:ListBucket"]);
@@ -365,6 +366,23 @@ describe("transcript store: srv-writer (relayhistory-api live writer) is least p
     expect(res(sid("WriteLiveObjectsSseKmsOnly"))).toEqual(objects);
     expect(res(sid("UseTranscriptKeyViaS3"))).toEqual([`arn:aws:kms:${REGION}:${ACCOUNT}:key/*`]);
     expect([...new Set(allowedActions(p))].sort()).toEqual(["kms:Decrypt", "kms:GenerateDataKey", "s3:GetObject", "s3:ListBucket", "s3:PutObject"]);
+  });
+
+  it("reads only the per-org fence-authority markers and the stop marker, never writes them or anything else under .ledger", () => {
+    expect(sid("ReadFenceAuthorityMarkers").Action).toEqual(["s3:GetObject"]);
+    expect(res(sid("ReadFenceAuthorityMarkers"))).toEqual([`${n.bucketArn}/${TENANT_KEY_BASE}/.ledger/fence-authority/*.json`]);
+    expect(fenceAuthorityMarkerObjects(n.bucketArn)).toEqual(res(sid("ReadFenceAuthorityMarkers")));
+    for (const key of [`${TENANT_KEY_BASE}/.ledger/fence-authority/org_abc.json`, `${TENANT_KEY_BASE}/.ledger/fence-authority/.stop.json`]) {
+      expect(decide(p, "s3:GetObject", obj(key))).toBe("allow");
+      expect(decide(p, "s3:PutObject", obj(key))).not.toBe("allow");
+    }
+    for (const key of [
+      `${TENANT_KEY_BASE}/.ledger/fence-authority.json`,
+      `${TENANT_KEY_BASE}/.ledger/log/org_abc/x.json`,
+      `${TENANT_KEY_BASE}/.ledger/fence-authority-other/org_abc.json`,
+      `${TENANT_KEY_BASE}/.upload-inbox/org_abc/v1/x`,
+      `outside/.ledger/fence-authority/org_abc.json`,
+    ]) expect(decide(p, "s3:GetObject", obj(key))).not.toBe("allow");
   });
 
   it("keeps inbox authority grants dormant by default and scopes an enabled grant to exactly the reviewed roots", () => {
