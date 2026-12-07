@@ -62,12 +62,19 @@ const renewEnv = env("renew", { RENEWAL_PLAN_RUN: planRun, RENEWAL_CONFIRMATION:
 const gate = (e: Record<string, string>, f: Fixture, enabled = true) => code(() => admissionRenewalGithubGate(e, githubGet(f), true, { enabled }));
 
 test("dormant gate: plan and renew refuse while disabled; readback passes every gate", async () => {
-  expect(ADMISSION_RENEWAL_ENABLED).toBe(false);
+  expect(ADMISSION_RENEWAL_ENABLED).toBe(true);
   expect(await gate(env("plan"), githubFixture(), false)).toBe("admission_renewal_dormant");
   expect(await gate(renewEnv, githubFixture(), false)).toBe("admission_renewal_dormant");
   expect(await gate(env("readback"), githubFixture(), false)).toBeNull();
   expect(await gate(env("plan"), githubFixture())).toBeNull();
   expect(await gate(renewEnv, githubFixture())).toBeNull();
+});
+
+test("gate accepts the expired-recovery RECOVER-ADMISSION prefix and refuses any other prefix", async () => {
+  const withPrefix = (prefix: string) => env("renew", { RENEWAL_PLAN_RUN: planRun, RENEWAL_CONFIRMATION: phrase.replace(/^RENEW-ADMISSION /u, prefix) });
+  expect(await gate(withPrefix("RECOVER-ADMISSION "), githubFixture())).toBeNull();
+  expect(await gate(withPrefix("RESTORE-ADMISSION "), githubFixture())).toBe("admission_renewal_confirmation");
+  expect(await gate(withPrefix("recover-admission "), githubFixture())).toBe("admission_renewal_confirmation");
 });
 
 test("stale main, CI, plan, attempt, artifact, dispatcher, environment and approval refuse the gate", async () => {
