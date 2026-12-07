@@ -203,6 +203,7 @@ describe("20261105062190 coordination_advisories_pending_for_v2", () => {
     expect(warns).toEqual([]);
     // 20261105062200 (session list readiness), 062210 (T2 staged ACK) and 062220 (the advisory instance) sit above
     // 062190: their downs run first, newest first.
+    await db.exec(read("supabase/rollbacks/20261208000000_buffered_gc_defer_over_budget.down.sql"));
     await db.exec(read("supabase/rollbacks/20261206213000_session_claim_analysis_coverage.down.sql"));
     await db.exec(read("supabase/rollbacks/20261206212000_work_group_task_titles.down.sql"));
     await db.exec(read("supabase/rollbacks/20261206211000_work_group_agent_identity.down.sql"));
@@ -232,8 +233,9 @@ describe("20261105062190 rollback", () => {
     try {
       // 20261105062200 (session list readiness), 20261105062210 (T2 staged ACK) and 20261105062220 (the advisory
       // instance) are the later steps: this down refuses under them; they come off first, newest first.
-      expect((await plan(LOCAL)).filter((s) => s.name.startsWith("upstream:") && s.name > STEP).map((s) => s.name)).toEqual(["upstream:20261105062200_session_directory_list_readiness.sql", "upstream:20261105062210_lazy_ack_t2.sql", INSTANCE_STEP, SEARCH_STAGE_STEP, HOLD_STEP, CUSTOM_PLANS_STEP, HISTORY_STEP, PAGE_KEYSET_STEP, "upstream:20261204201052_transcript_search_relevance.sql", "upstream:20261205000000_buffered_gc_native_key_lookup.sql", PUB_AZURE_STEP, OP_AZURE_STEP, NS_AZURE_STEP, ORIGIN_STEP, "upstream:20261205174330_publication_azure_gc.sql", "upstream:20261206194818_coordination_advisor_dirty_workspaces.sql", "upstream:20261206200000_ingest_bookkeeping_cleanup_pages.sql", "upstream:20261206210000_work_groups.sql", "upstream:20261206211000_work_group_agent_identity.sql", "upstream:20261206212000_work_group_task_titles.sql", "upstream:20261206213000_session_claim_analysis_coverage.sql"]);
+      expect((await plan(LOCAL)).filter((s) => s.name.startsWith("upstream:") && s.name > STEP).map((s) => s.name)).toEqual(["upstream:20261105062200_session_directory_list_readiness.sql", "upstream:20261105062210_lazy_ack_t2.sql", INSTANCE_STEP, SEARCH_STAGE_STEP, HOLD_STEP, CUSTOM_PLANS_STEP, HISTORY_STEP, PAGE_KEYSET_STEP, "upstream:20261204201052_transcript_search_relevance.sql", "upstream:20261205000000_buffered_gc_native_key_lookup.sql", PUB_AZURE_STEP, OP_AZURE_STEP, NS_AZURE_STEP, ORIGIN_STEP, "upstream:20261205174330_publication_azure_gc.sql", "upstream:20261206194818_coordination_advisor_dirty_workspaces.sql", "upstream:20261206200000_ingest_bookkeeping_cleanup_pages.sql", "upstream:20261206210000_work_groups.sql", "upstream:20261206211000_work_group_agent_identity.sql", "upstream:20261206212000_work_group_task_titles.sql", "upstream:20261206213000_session_claim_analysis_coverage.sql", "upstream:20261208000000_buffered_gc_defer_over_budget.sql"]);
       expect(await message(DOWN)).toContain("a later migration is applied");
+      await db.exec(read("supabase/rollbacks/20261208000000_buffered_gc_defer_over_budget.down.sql"));
       await db.exec(read("supabase/rollbacks/20261206213000_session_claim_analysis_coverage.down.sql"));
       await db.exec(read("supabase/rollbacks/20261206212000_work_group_task_titles.down.sql"));
       await db.exec(read("supabase/rollbacks/20261206211000_work_group_agent_identity.down.sql"));

@@ -23,13 +23,16 @@ beforeEach(()=>{
  const fetcher=spyOn(globalThis,'fetch').mockImplementation(async()=>{throw Error('network forbidden')});restore.push(()=>fetcher.mockRestore());
 });
 afterEach(()=>{for(const reset of restore.reverse())reset();restore=[]});
-function queries(failAt?:string,failure=error()){
+function queries(failAt?:string,failure=error(),deferFailure=failure){
  const calls:string[]=[];
- const query=spyOn(SemanticPostgresExecutor.prototype,'queryBounded').mockImplementation(async(sql:string)=>{
+ const query=spyOn(SemanticPostgresExecutor.prototype,'queryBounded').mockImplementation(async(sql:string,args?:unknown[])=>{
   calls.push(sql);
-  const phase=sql.startsWith('SELECT current_user')?'role_check':sql.startsWith('SET LOCAL hoopdb.db_mode')?'readiness':sql.includes('ingest_buffer_gc_claim')?'claim':'other';
-  if(phase===failAt)throw failure;
-  return {rows:phase==='role_check'?[{me:'bulls96_session_ingest',session:'bulls96_session_ingest'}]:phase==='claim'?[{result:{tickets:[]}}]:[]};
+  const phase=sql.startsWith('SELECT current_user')?'role_check':sql.startsWith('SET LOCAL hoopdb.db_mode')?'readiness':
+   sql.startsWith('SELECT sessions.ingest_buffer_gc_claim(')?(JSON.parse(String(args?.[0])).defer===true?'defer':'claim'):'other';
+  // 'claim' fails every claim RPC, the deferral included; 'claim-only' fails only the evaluating claim.
+  if(failAt==='claim'&&phase==='defer')throw deferFailure;
+  if(phase===failAt||(failAt==='claim-only'&&phase==='claim'))throw failure;
+  return {rows:phase==='role_check'?[{me:'bulls96_session_ingest',session:'bulls96_session_ingest'}]:phase==='claim'?[{result:{tickets:[]}}]:phase==='defer'?[{result:{tickets:[],deferred:1}}]:[]};
  });restore.push(()=>query.mockRestore());return calls;
 }
 function factories(end:()=>Promise<void>=async()=>{}):GcJobOverrides{
@@ -69,11 +72,17 @@ test('job preserves raw role/readiness errors and captures their phase before po
   expect(e.message).toBe(privateMarker);expect(e.code).toBe('57014');expect(d.failurePhase(e)).toBe(phase);expect(closed).toBe(1);
  }
 });
-test('job claim timeout propagates with claim phase and the original wrapping',async()=>{
+test('job claim timeout whose deferral also times out propagates with claim phase and the original wrapping',async()=>{
  const d=new BufferedGcDiagnostics();const calls=queries('claim');
  try{await runBufferedGcJob(env,factories(),d);throw Error('must fail')}
  catch(e){expect(e).toMatchObject({code:'sql_57014',message:'buffer gc refused: sql_57014'});expect(d.failurePhase(e)).toBe('claim')}
- expect(calls.filter(s=>s.includes('ingest_buffer_gc_claim'))).toHaveLength(1);
+ // The timed-out claim, then exactly one deferral.
+ expect(calls.filter(s=>s.startsWith('SELECT sessions.ingest_buffer_gc_claim('))).toHaveLength(2);
+});
+test('job claim timeout defers the head once and ends the tick',async()=>{
+ const calls=queries('claim-only');
+ expect(await runBufferedGcJob(env,factories(),new BufferedGcDiagnostics())).toEqual({examined:0,finished:0,deferred:1,overBudget:1});
+ expect(calls.filter(s=>s.startsWith('SELECT sessions.ingest_buffer_gc_claim('))).toHaveLength(2);
 });
 test('config/assets/secret/pool/store setup failures do not become readiness or claim failures',async()=>{
  for(const phase of ['config','assets','secret','pool','store_setup'] as const){
@@ -99,13 +108,17 @@ test('collection returns to collect phase after successful swap; object errors a
  try{await collectBufferedTicket(t,{ledger,diagnostics:d,keyRoot:'96bulls',store:{getObject:async()=>{throw e}} as never,eraser:{} as never});throw Error('must fail')}
  catch(caught){expect(caught).toBe(e);d.capture(caught);expect(d.failurePhase(caught)).toBe('collect')}
 });
-test('tick still defers known collect errors and fails every claim error; all claims stay one ticket',async()=>{
+test('tick still defers known collect errors and fails every other claim error; all claims stay one ticket',async()=>{
  const d=new BufferedGcDiagnostics(),limits:number[]=[],t=ticket();
- const ledger={claim:async(n:number)=>{limits.push(n);return[t]},prepare:async()=>'',swap:async()=>true,finish:async()=>true};
+ const ledger={claim:async(n:number)=>{limits.push(n);return[t]},defer:async()=>true,prepare:async()=>'',swap:async()=>true,finish:async()=>true};
  const deps={ledger,diagnostics:d,keyRoot:'96bulls' as const,store:{getObject:async()=>{throw new BufferedGcError('sql_57014')}} as never,eraser:{} as never};
- expect(await bufferedGcTick(deps,2)).toEqual({examined:2,finished:0,deferred:2});expect(limits).toEqual([1,1]);
- const e=new BufferedGcError('sql_57014');ledger.claim=async()=>{throw e};
+ expect(await bufferedGcTick(deps,2)).toEqual({examined:2,finished:0,deferred:2,overBudget:0});expect(limits).toEqual([1,1]);
+ const e=new BufferedGcError('sql_40001');ledger.claim=async()=>{throw e};
  await expect(bufferedGcTick(deps,2)).rejects.toBe(e);d.capture(e);expect(d.failurePhase(e)).toBe('claim');
+ // A claim timeout whose deferral fails keeps the claim phase for the deferral's error.
+ const timeout=new BufferedGcError('sql_57014'),deferral=new BufferedGcError('sql_55P03');ledger.claim=async()=>{throw timeout};
+ ledger.defer=async()=>{throw deferral};
+ await expect(bufferedGcTick(deps,2)).rejects.toBe(deferral);d.capture(deferral);expect(d.failurePhase(deferral)).toBe('claim');
 });
 async function handlerEnv(){
  const generation=(await derivedSchemaAssets()).expected.generation;
@@ -118,15 +131,25 @@ test('actual handler logs only a fixed phase and preserves raw/wrapped terminal 
  await handlerEnv();const logs:string[]=[];const log=spyOn(console,'log').mockImplementation((s:string)=>{logs.push(s)});restore.push(()=>log.mockRestore());
  for(const phase of ['role_check','readiness','claim']){
   queries(phase);await expect(handler({diagnostics:{phase:privateMarker},overrides:{}})).rejects.toThrow(phase==='claim'?'buffered_gc_sql_57014':'buffered_gc_57014');
-  const entry=JSON.parse(logs.at(-1)!);expect(entry).toMatchObject({Healthy:0,failed:1,GcPhase:phase});
+  // The claim timed out and its deferral timed out too: the head was over budget, so OverBudget=1 with Healthy=0.
+  const entry=JSON.parse(logs.at(-1)!);expect(entry).toMatchObject({Healthy:0,OverBudget:phase==='claim'?1:0,failed:1,GcPhase:phase});
   expect(entry._aws.CloudWatchMetrics[0].Dimensions).toEqual([['FunctionName']]);
   expect(logs.at(-1)).not.toContain(privateMarker);expect(logs.at(-1)).not.toContain('SELECT');expect(logs.at(-1)).not.toContain('hoopdb_url');
  }
 });
+test('actual handler: a claim timeout whose deferral is refused busy (55P03) emits OverBudget=1, Healthy=0 and the deferral error',async()=>{
+ await handlerEnv();const logs:string[]=[];const log=spyOn(console,'log').mockImplementation((s:string)=>{logs.push(s)});restore.push(()=>log.mockRestore());
+ const calls=queries('claim',error(),Object.assign(new Error(privateMarker),{code:'55P03'}));
+ await expect(handler()).rejects.toThrow('buffered_gc_sql_55P03');
+ const entry=JSON.parse(logs.at(-1)!);expect(entry).toMatchObject({Healthy:0,OverBudget:1,overBudget:1,failed:1,GcPhase:'claim'});
+ expect(calls.filter(s=>s.startsWith('SELECT sessions.ingest_buffer_gc_claim('))).toHaveLength(2);
+ expect(logs.at(-1)).not.toContain(privateMarker);
+});
 test('successful handler keeps the old return/count shape without a failure phase',async()=>{
  const fetcher=await handlerEnv();queries();const logs:string[]=[];const log=spyOn(console,'log').mockImplementation((s:string)=>logs.push(s));restore.push(()=>log.mockRestore());
- expect(await handler()).toEqual({enabled:true,examined:0,finished:0,deferred:0});
- const entry=JSON.parse(logs.at(-1)!);expect(entry).toMatchObject({Healthy:1,examined:0,finished:0,deferred:0});expect(entry.GcPhase).toBeUndefined();expect(fetcher).toHaveBeenCalledTimes(1);
+ expect(await handler()).toEqual({enabled:true,examined:0,finished:0,deferred:0,overBudget:0});
+ const entry=JSON.parse(logs.at(-1)!);expect(entry).toMatchObject({Healthy:1,OverBudget:0,examined:0,finished:0,deferred:0,overBudget:0});
+ expect(entry._aws.CloudWatchMetrics[0].Metrics).toEqual([{Name:'Healthy',Unit:'Count'},{Name:'OverBudget',Unit:'Count'}]);expect(entry.GcPhase).toBeUndefined();expect(fetcher).toHaveBeenCalledTimes(1);
 });
 test('default-off handler does not accept invocation phase/factory controls or emit telemetry',async()=>{
  const old=process.env.INGEST_GC_ENABLED;delete process.env.INGEST_GC_ENABLED;restore.push(()=>{if(old!==undefined)process.env.INGEST_GC_ENABLED=old});

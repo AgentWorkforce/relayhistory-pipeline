@@ -2750,6 +2750,16 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
     const workGroups = "upstream:20261206210000_work_groups.sql";
     const workGroupIdentity = "upstream:20261206211000_work_group_agent_identity.sql";
     const workGroupTaskTitles = "upstream:20261206212000_work_group_task_titles.sql";
+    // 20261208000000 (buffered GC defer) is newest: 213000's down refuses (55000) while it is applied; its down restores
+    // the exact 058010 claim body (SECURITY DEFINER kept).
+    const GC_DEFER = "upstream:20261208000000_buffered_gc_defer_over_budget.sql";
+    expect(await names()).toContain(GC_DEFER);
+    expect((await failure(rollback("20261206213000_session_claim_analysis_coverage.down.sql")))?.code).toBe("55000");
+    expect((await procSrc("sessions.ingest_buffer_gc_claim(jsonb)")).s).toContain("'deferred',v_deferred");
+    await rollback("20261208000000_buffered_gc_defer_over_budget.down.sql");
+    expect(await names()).not.toContain(GC_DEFER);
+    expect(await procSrc("sessions.ingest_buffer_gc_claim(jsonb)")).toEqual({ s: bodyOf("20261105058010_operator_user_erase.sql", "ingest_buffer_gc_claim", "$claim$"), d: true });
+    expect((await failure(rollback("20261208000000_buffered_gc_defer_over_budget.down.sql")))?.code).toBe("55000");
     const analysisCoverage = "upstream:20261206213000_session_claim_analysis_coverage.sql";
     expect(await names()).toContain(analysisCoverage);
     expect(await names()).toContain(workGroupTaskTitles);
