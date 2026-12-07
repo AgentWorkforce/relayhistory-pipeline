@@ -266,8 +266,10 @@ marker `<root>/.ledger/fence-authority/<org>.json` is written by these two modes
   - The re-arm sweeper: `freshSweeperPass` (`rearm-sweeper-receipt.ts`) per org against the serving sweeper's
     expectation. It reads only two scopes: the org's own pass receipt (`.ledger/rearm-sweeper/passes/<org>/`), and the
     every-org one (`passes/.all/`) only when the org's own latest pointer is absent or its receipt is merely stale.
-    An own receipt that is malformed, mismatched or future-dated decides (refuses); `.all` never overrides it. An own
-    stale receipt falls through safely: a sweeper now scoped to every org proves the org with a fresh `.all`, and one
+    Checks run in order: structure (malformed, wrong org or scope), then future-dated, then age, then writer. An own
+    receipt that is malformed, future-dated, or FRESH but mismatched decides (refuses); `.all` never overrides it. An
+    own receipt past the max age is `stale` whatever its writer, and falls through safely (the expired receipt itself
+    is never accepted): a sweeper now scoped to every org proves the org with a fresh `.all`, and one
     narrowed from every org to a list stops writing `.all`, which goes stale too, so nothing new proves a removed org
     (stale own and stale or absent `.all` refuse `stale`). A receipt is read only through its scope's pointer and must
     name that scope, so another org's receipt never counts. Neither scope holding a receipt refuses `rearm_sweeper_org_not_covered` (the sweeper's scope does
@@ -332,9 +334,10 @@ marker `<root>/.ledger/fence-authority/<org>.json` is written by these two modes
       written. Until it is older than the max age it still proves B; after that B refuses `stale` (stale `.all`, no
       fresh own receipt), while the orgs still in the list keep proving with their own receipts. That residual window
       is what the sequence above waits out.
-    Integrity failures never fall through: an own receipt that is malformed, mismatched (another CronJob, namespace,
-    image or bucket), future-dated or for another org or scope refuses even beside a fresh `.all`. Only `stale` (past
-    the max age) falls through.
+    Integrity failures never fall through: an own receipt that is malformed, future-dated, for another org or scope,
+    or FRESH and mismatched (another CronJob, namespace, image or bucket) refuses even beside a fresh `.all`. Only an
+    own receipt past the max age falls through, and it does so whatever its writer, because age is judged before the
+    writer; the expired receipt itself is never accepted, only a fully valid fresh `.all` can prove the org.
   - Availability: a marker run needs a receipt whose pass started within the max age, so the CronJob's schedule
     interval plus one clean full pass must fit inside it (a pass that runs out of `INGEST_REARM_MAX_MARKERS` erases or
     its deadline is incomplete and writes no receipt; the next pass resumes and writes none either, until a pass from
