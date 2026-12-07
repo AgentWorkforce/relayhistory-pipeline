@@ -43,6 +43,10 @@ async function rollback(db: PGlite) {
 }
 
 test("agent-identity rollback is checksum/newest/data guarded and restores the first spawn-row contract", async () => {
+  // The ACCESS EXCLUSIVE lock only closes the check/drop race if the post-lock emptiness read gets a fresh
+  // READ COMMITTED snapshot. A caller's REPEATABLE READ default must not leak into this rollback.
+  expect(DOWN).toContain("BEGIN ISOLATION LEVEL READ COMMITTED;");
+  expect(DOWN).not.toMatch(/\nBEGIN;\n/);
   const lock = DOWN.indexOf("LOCK TABLE sessions.session_directory_agents IN ACCESS EXCLUSIVE MODE");
   const emptyCheck = DOWN.indexOf("SELECT 1 FROM sessions.session_directory_agents WHERE registration_ref IS NOT NULL");
   expect(lock).toBeGreaterThan(-1);

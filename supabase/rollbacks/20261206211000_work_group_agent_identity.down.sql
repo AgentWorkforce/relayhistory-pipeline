@@ -1,7 +1,7 @@
 -- Remove opaque registration references and restore the first work-groups
 -- spawn-row shape. Refused unless this exact migration is newest. Code only:
 -- applying this rollback to a real database requires separate owner approval.
-BEGIN;
+BEGIN ISOLATION LEVEL READ COMMITTED;
 SET LOCAL lock_timeout = '5s';
 SELECT pg_advisory_xact_lock(961996,1);
 DO $rollback_guard$
