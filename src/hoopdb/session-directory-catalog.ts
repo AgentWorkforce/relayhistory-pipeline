@@ -523,7 +523,15 @@ export async function writeDirectoryCatalog(
         USING live AS l
         WHERE a.org_id = l.org_id AND a.workspace_id = l.workspace_id
           AND a.harness = l.harness AND a.session_id = l.session_id
-          AND NOT (a.agent_name_normalized = ANY ($15::text[]))
+          AND (
+            NOT (a.agent_name_normalized = ANY ($15::text[]))${hasRegistrationRef ? `
+            -- A registration rename may leave the old name in the ordinary agent set. Remove its
+            -- unique identity row before put_agents inserts the new identity (then reinsert the old
+            -- name below with a NULL ref), or the partial one-registration index raises 23505.
+            OR (a.registration_ref IS NOT NULL
+                AND a.agent_name_normalized IS DISTINCT FROM
+                    lower(btrim((SELECT name FROM identity_input))))` : ""}
+          )
        RETURNING 1
      ), put_agents AS (
        INSERT INTO sessions.session_directory_agents
@@ -722,7 +730,12 @@ export async function writeLegacyDirectoryCatalog(
         USING live AS l
         WHERE a.org_id = l.org_id AND a.workspace_id = l.workspace_id
           AND a.harness = l.harness AND a.session_id = l.session_id
-          AND NOT (a.agent_name_normalized = ANY ($15::text[]))
+          AND (
+            NOT (a.agent_name_normalized = ANY ($15::text[]))${hasRegistrationRef ? `
+            OR (a.registration_ref IS NOT NULL
+                AND a.agent_name_normalized IS DISTINCT FROM
+                    lower(btrim((SELECT name FROM identity_input))))` : ""}
+          )
        RETURNING 1
      ), put_agents AS (
        INSERT INTO sessions.session_directory_agents

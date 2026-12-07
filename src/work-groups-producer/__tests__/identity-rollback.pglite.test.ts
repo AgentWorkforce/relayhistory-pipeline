@@ -43,6 +43,10 @@ async function rollback(db: PGlite) {
 }
 
 test("agent-identity rollback is checksum/newest/data guarded and restores the first spawn-row contract", async () => {
+  const lock = DOWN.indexOf("LOCK TABLE sessions.session_directory_agents IN ACCESS EXCLUSIVE MODE");
+  const emptyCheck = DOWN.indexOf("SELECT 1 FROM sessions.session_directory_agents WHERE registration_ref IS NOT NULL");
+  expect(lock).toBeGreaterThan(-1);
+  expect(emptyCheck).toBeGreaterThan(lock);
   const db = await database();
   await db.query("UPDATE sessions.__96bulls_migrations SET sha256=repeat('0',64) WHERE name=$1", [STEP]);
   expect(await rollback(db)).toMatchObject({ code: "55000", message: expect.stringContaining("own applied checksum required") });

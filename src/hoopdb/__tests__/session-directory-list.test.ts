@@ -14,6 +14,7 @@ import { SESSION_DIRECTORY_SEARCH_RPC } from "../search-index-contract.ts";
 import {
   directoryCatalogFromProjection,
   writeDirectoryCatalog,
+  writeLegacyDirectoryCatalog,
 } from "../session-directory-catalog.ts";
 import { projectSessionDirectory } from "../session-directory-projector.ts";
 import { SESSION_BOOTSTRAP_FILES } from "../session-bootstrap-chain.ts";
@@ -740,20 +741,31 @@ describe("catalog writer and projector", () => {
   };
   const dirKey = (sessionId: string) => ({ orgId: "org-a", workspaceId: "ws-a", harness: "codex", sessionId });
 
-  test("a registration rename deletes the prior unique identity row before inserting its replacement", async () => {
-    const db = await database();
-    await pointer(db, "m1");
-    await projectSessionDirectory(db as never, key);
-    const publish = async (name: string, ref: string) => writeDirectoryCatalog(db as never, key, {
-      ...EMPTY,
-      registrationIdentity: { name, ref },
-    }, await at(db, "s-1"));
-    expect(await publish("relay-old", "agent_old")).toEqual({ written: true });
-    expect(await publish("relay-new", "agent_new")).toEqual({ written: true });
-    expect((await db.query(
-      "SELECT agent_name,registration_ref FROM sessions.session_directory_agents WHERE session_id='s-1' AND registration_ref IS NOT NULL",
-    )).rows).toEqual([{ agent_name: "relay-new", registration_ref: "agent_new" }]);
-  });
+  for (const [writerName, writer] of [
+    ["current", writeDirectoryCatalog],
+    ["legacy", writeLegacyDirectoryCatalog],
+  ] as const) {
+    test(`${writerName} writer: a registration rename keeps the old name only as an ordinary agent`, async () => {
+      const db = await database();
+      await pointer(db, "m1");
+      await projectSessionDirectory(db as never, key);
+      const publish = async (name: string, ref: string, agentNames: string[] = []) => writer(db as never, key, {
+        ...EMPTY,
+        agentNames,
+        registrationIdentity: { name, ref },
+      }, await at(db, "s-1"));
+      expect(await publish("relay-old", "agent_old")).toEqual({ written: true });
+      // relay-new sorts before relay-old. Before the explicit identity-row delete, inserting it first
+      // hit the one-registration partial index while relay-old still held agent_old (23505).
+      expect(await publish("relay-new", "agent_new", ["relay-old"])).toEqual({ written: true });
+      expect((await db.query(
+        "SELECT agent_name,registration_ref FROM sessions.session_directory_agents WHERE session_id='s-1' ORDER BY agent_name",
+      )).rows).toEqual([
+        { agent_name: "relay-new", registration_ref: "agent_new" },
+        { agent_name: "relay-old", registration_ref: null },
+      ]);
+    });
+  }
 
   test("an erased child leaves no edge, id or count on a live parent, by tombstone or by delete (M2)", async () => {
     const db = await database();
@@ -796,7 +808,8 @@ describe("catalog writer and projector", () => {
     let statements = 0, metadataReads = 0;
     const counting = {
       query: (text: string, params?: unknown[]) => {
-        if (text.includes("pg_catalog.pg_attribute") && text.includes("recorded_catalog_title")) {
+        if (text.includes("pg_catalog.pg_attribute") &&
+            (text.includes("recorded_catalog_title") || text.includes("registration_ref"))) {
           metadataReads++;
           expect(text).toMatch(/^SELECT EXISTS/);
           expect(text).not.toMatch(/FOR UPDATE/);
@@ -810,7 +823,7 @@ describe("catalog writer and projector", () => {
     const write = { ...EMPTY, agentNames: ["bot"], relationships: [{ relationshipUid: "r", childSessionId: "c" }] };
     expect((await writeDirectoryCatalog(counting as never, dirKey("p"), write, await at(db, "p"))).written).toBe(true);
     expect(statements).toBe(1);
-    expect(metadataReads).toBe(1);
+    expect(metadataReads).toBe(2);
     // Tombstone after the write: its triggers remove the agents and edges.
     await db.exec("UPDATE sessions.session_directory SET deleted_at = now() WHERE session_id = 'p'");
     const left = async () =>

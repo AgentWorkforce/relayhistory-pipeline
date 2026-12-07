@@ -26,6 +26,9 @@ BEGIN
   IF NOT FOUND OR v_sha <> '85141d7f8319673778e57784cf53a6d46c2eaa7f2f90ab6577a49846565e6d30' THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='work group agent identity: own applied checksum required';
   END IF;
+  -- Serialize the emptiness decision with every catalog write until DROP COLUMN commits. Without this lock,
+  -- a writer could add a reference after the check and have the rollback silently discard it.
+  LOCK TABLE sessions.session_directory_agents IN ACCESS EXCLUSIVE MODE;
   IF EXISTS (
     SELECT 1 FROM sessions.session_directory_agents WHERE registration_ref IS NOT NULL
   ) THEN
