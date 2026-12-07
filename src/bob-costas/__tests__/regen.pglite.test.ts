@@ -568,4 +568,3 @@ describe("read deadline on the coverage-stamp path (review HOLD f01380f8, Major 
     expect(await w.row("legacy")).toMatchObject({ status: "ready", covered_turns: null });
   });
 });
-

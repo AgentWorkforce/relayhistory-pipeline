@@ -139,7 +139,8 @@ export interface ManifestRead {
 export interface ManifestReader {
   readonly provider: StorageProvider;
   readonly bucket?: string;
-  read(key: string): Promise<ManifestRead | null>;
+  /** `signal`, when given and aborted, cancels the GET's body drain and rejects. */
+  read(key: string, options?: { signal?: AbortSignal }): Promise<ManifestRead | null>;
 }
 
 /** The largest manifest read; a v1 manifest with 100k chunks is ~40 MB. */
@@ -152,13 +153,31 @@ const MAX_MANIFEST_BYTES = 64 * 1024 * 1024;
 export async function readCapped(
   stream: ReadableStream<Uint8Array> | null,
   limit: number,
+  signal?: AbortSignal,
 ): Promise<Uint8Array | null> {
   if (!stream) return new Uint8Array();
   const reader = stream.getReader();
+  // An abort cancels the stream (releasing a stalled body) and the pending read rejects.
+  const onAbort = () => { void reader.cancel(signal?.reason).catch(() => undefined); };
+  if (signal?.aborted) { onAbort(); throw signal.reason ?? new Error("aborted"); }
+  signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    return await drainCapped(reader, limit, signal);
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+async function drainCapped(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  limit: number,
+  signal?: AbortSignal,
+): Promise<Uint8Array | null> {
   const chunks: Uint8Array[] = [];
   let size = 0;
   while (true) {
     const next = await reader.read();
+    if (signal?.aborted) throw signal.reason ?? new Error("aborted");
     if (next.done) break;
     size += next.value.byteLength;
     if (size > limit) {
@@ -184,7 +203,7 @@ export function objectStoreManifestReader(
   return {
     provider: options.provider,
     ...(options.bucket ? { bucket: options.bucket } : {}),
-    async read(key) {
+    async read(key, readOptions) {
       let object;
       try {
         object = await store.getObject(objectKey(key));
@@ -199,6 +218,7 @@ export function objectStoreManifestReader(
       const bytes = await readCapped(
         object.body,
         options.maxBytes ?? MAX_MANIFEST_BYTES,
+        readOptions?.signal,
       );
       if (!bytes)
         throw new ObjectStoreError(

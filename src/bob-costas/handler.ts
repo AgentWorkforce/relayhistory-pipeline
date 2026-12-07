@@ -393,7 +393,21 @@ export function bobCostasHandler(
     // stall is real time whatever clock the digest uses.
     const nowMs = deps.now ? () => deps.now!().getTime() : Date.now;
     const deadlineAt = nowMs() + readDeadlineMs(deps);
-    const read = await boundedByReadDeadline(deps.reader.read(pointer.manifestKey), { deadlineAt, attempt, now: nowMs });
+    // The deadline cancels the manifest read itself (a stalled body is released, not left locked), and the
+    // budget is checked again once the read resolves: a result (even null) that lands after deadlineAt is a
+    // retryable timeout, never consumed as manifest_missing or a manifest.
+    const abort = new AbortController();
+    let read;
+    try {
+      read = await boundedByReadDeadline(deps.reader.read(pointer.manifestKey, { signal: abort.signal }), { deadlineAt, attempt, now: nowMs });
+    } catch (err) {
+      abort.abort(err);
+      throw err;
+    }
+    if (nowMs() > deadlineAt) {
+      abort.abort();
+      throw new PipelineError("summary_read_deadline", "the summary input read passed its deadline", true);
+    }
     if (!read) return { status: "skipped", reason: "manifest_missing" };
     const m = read.manifest;
     const s = m.session;
@@ -753,7 +767,10 @@ export function bobCostasHandler(
             [...pk, kind],
           );
           const r0 = now.rows[0];
-          if (!r0 || r0.status !== "ready") await publishShortSummary(directory, dirKey, null, m.trace_id);
+          // The clear runs on this locked transaction's own connection (a one-slot pool must not deadlock), unless a
+          // directory was injected.
+          const lockedDirectory = deps.directory ?? sqlShortSummaryDirectory(guard as unknown as HoopDb);
+          if (!r0 || r0.status !== "ready") await publishShortSummary(lockedDirectory, dirKey, null, m.trace_id);
           await guard.query("COMMIT");
         } catch (err) {
           await guard.query("ROLLBACK").catch(() => undefined);

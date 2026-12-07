@@ -293,6 +293,36 @@ describe("Bob Costas stores summaries as encrypted Locker objects, pointers in H
     }
   }, 30_000);
 
+  it("without an injected directory, the guarded clear runs on the locked transaction's own connection (a one-slot pool cannot deadlock)", async () => {
+    const { db } = await setup();
+    const store = createFsStore({ root: mkdtempSync(join(tmpdir(), "bcd3-")) });
+    const env = (uid: string, text: string) => JSON.stringify({
+      kind: "session_event", origin_id: "o1", record_id: uid, revision: "1", operation: "upsert",
+      received_at: "2026-11-16T00:00:00Z", payload: { kind: "text", role: "user", text, ts_ms: 1_763_251_200_000 },
+    });
+    await store.put(rawChunkKey(loc, 0, 0, "abcdef12", "jsonl"), zstdCompressSync(Buffer.from(env("r1", "hello") + "\n")));
+    await store.put(rawChunkKey(loc, 1, 100, "abcdef13", "jsonl"), zstdCompressSync(Buffer.from(env("r2", "z".repeat(200 * 1024)) + "\n")));
+    const keyring = await masterKeyring(parseMasterKeys(`k1:${"a".repeat(64)}`));
+    const m3 = { ...manifest(true, [{ seq: 0, start_offset: 0, sha256_8: "abcdef12" }, { seq: 1, start_offset: 100, sha256_8: "abcdef13" }]), revision: 3 };
+    const byClient: string[][] = [];
+    let connects = 0;
+    const pool = new Proxy(db.pool, { get: (t, k) => k !== "connect" ? Reflect.get(t, k) : async () => {
+      const c = await (t.connect as () => Promise<{ query: (q: string, p?: unknown[]) => Promise<unknown> }>).call(t);
+      const texts: string[] = []; byClient[connects++] = texts;
+      return new Proxy(c, { get: (ct, ck) => ck !== "query" ? Reflect.get(ct, ck) : (q: string, p?: unknown[]) => { texts.push(q); return ct.query(q, p); } });
+    } });
+    const tracked = new Proxy(db, { get: (t, k) => (k === "pool" ? pool : Reflect.get(t, k)) }) as typeof db;
+    await expect(bobCostasHandler("short", {
+      db: tracked, store, summarizer: extractiveSummarizer, keyring,
+      reader: { provider: "fs", read: async () => ({ manifest: m3 }) } as never,
+      inputCaps: { sampling: true, maxChunks: 512, maxInputBytes: 1 << 20, maxChunkBytes: 64 * 1024 },
+    })(message, recorder)).rejects.toBeDefined(); // this fixture has no session_directory table; the clear's own error surfaces
+    // The guard connection (the second) took the publication lock AND ran the directory clear.
+    const guard = byClient[1]!.join("\n");
+    expect(guard).toContain("pg_advisory_xact_lock");
+    expect(guard).toMatch(/session_directory/);
+  }, 30_000);
+
   it("an envelope session that cannot be read whole has its summary cleared, then fails non-retryably", async () => {
     const { pg, db } = await setup();
     const store = createFsStore({ root: mkdtempSync(join(tmpdir(), "bch-")) });
@@ -707,6 +737,29 @@ describe("Bob Costas read deadline (summary-worker liveness incident 2026-11-28)
     expect(after).toMatchObject({ status: "ready" });
     expect(Number(after.revision)).toBe(2);
   }, 30_000);
+});
+
+describe("the manifest read is cancelled at the deadline and re-checked after it resolves (review HOLD f9244b25)", () => {
+  it("a stalled manifest body is cancelled (its signal aborts), and a null that lands after the deadline is a retryable timeout, not manifest_missing", async () => {
+    const { pg, db } = await setup();
+    const store = createFsStore({ root: mkdtempSync(join(tmpdir(), "bcm2-")) });
+    const keyring = await masterKeyring(parseMasterKeys(`k1:${"a".repeat(64)}`));
+    const signals: AbortSignal[] = [];
+    const stalled = { provider: "fs", read: (_k: string, o?: { signal?: AbortSignal }) => { signals.push(o!.signal!); return new Promise(() => undefined); } } as never;
+    const clock = () => { let n = 0; const t0 = Date.parse("2026-12-07T00:00:00Z"); return () => new Date(t0 + (n++ === 0 ? 0 : 10_001)); };
+    await expect((bobCostasHandler("long", { db, store, summarizer: extractiveSummarizer, directory: noDirectory, keyring, reader: stalled,
+      readDeadlineMs: 10_000, now: clock() }) as (m: unknown, r: unknown, a?: number) => Promise<unknown>)(message, recorder, 3))
+      .rejects.toMatchObject({ code: "summary_read_deadline", retryable: true });
+    expect(signals).toHaveLength(1);
+    expect(signals[0]!.aborted).toBe(true);
+    // A read that resolves null after deadlineAt (the clock moved past it while the GET ran).
+    let t = Date.parse("2026-12-07T00:00:00Z");
+    const lateNull = { provider: "fs", read: async () => { t += 10_001; return null; } } as never;
+    await expect((bobCostasHandler("long", { db, store, summarizer: extractiveSummarizer, directory: noDirectory, keyring, reader: lateNull,
+      readDeadlineMs: 10_000, now: () => new Date(t) }) as (m: unknown, r: unknown, a?: number) => Promise<unknown>)(message, recorder, 1))
+      .rejects.toMatchObject({ code: "summary_read_deadline", retryable: true });
+    expect((await pg.query(`SELECT 1 FROM sessions.session_summaries`)).rows).toHaveLength(0);
+  });
 });
 
 describe("the manifest GET is bounded by the read deadline (review HOLD b61a4812e)", () => {
