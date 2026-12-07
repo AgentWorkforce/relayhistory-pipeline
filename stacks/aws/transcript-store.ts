@@ -1773,10 +1773,11 @@ function srvWriterPolicyUpdatePhase(detailedPlanText: string, refuse: (why: stri
  * planned side of the user's update block is every unchanged context line plus every `+` line; it is parsed back
  * (parsePlanYaml) and read as the user's declared props: `properties.inlinePolicies`, a non-empty map, and every entry
  * in it, changed or not, is sized. An entry is a structured policy document (a mapping of Version, Statement and
- * optionally Id, Statement a non-empty list of mappings), or that document as JSON text (parsed, then sized as the
- * larger of its compact JSON and its own text without whitespace). Anything else refuses as `srv_writer_policy_unparsed`:
- * text the parser does not know, a missing or empty map, an opaque, placeholder or non-JSON entry, and a Statement
- * anywhere outside the map (never counted as a policy). A size that cannot be computed is not admitted.
+ * optionally Id; isResolvedIdentityPolicyDocument), or that document as JSON text (parsed, then sized as the larger of
+ * its compact JSON and its own text without whitespace). Anything else refuses as `srv_writer_policy_unparsed`: text
+ * the parser does not know, a missing or empty map, an opaque or non-JSON entry, a statement outside the strict shape,
+ * and any unknown plan value inside a document. Other properties are ignored: only inlinePolicies is sized, and a
+ * Statement elsewhere is never counted. A size that cannot be computed is not admitted.
  */
 function assertSrvWriterPlannedPoliciesFit(detailedPlanText: string, label: string, refuse: (why: string) => never): void {
   const say = (why: string): never => refuse(`${label}: ${why}`);
@@ -1796,28 +1797,62 @@ function assertSrvWriterPlannedPoliciesFit(detailedPlanText: string, label: stri
   const properties = (tree as { properties: { [key: string]: PlanYaml } }).properties;
   const policies = properties.inlinePolicies;
   if (!isMap(policies) || Object.keys(policies).length === 0) return unparsed("no inlinePolicies map on the planned user");
-  // A Statement outside the inline policies is never a policy of this user's cap: refuse rather than guess.
-  const statementOutside = (value: unknown): boolean =>
-    Array.isArray(value) ? value.some(statementOutside) : isMap(value) && (Object.hasOwn(value, "Statement") || Object.values(value).some(statementOutside));
-  if (Object.entries(properties).some(([key, value]) => key !== "inlinePolicies" && statementOutside(value)))
-    unparsed("a Statement outside inlinePolicies");
-  const isDocument = (value: unknown) => isMap(value)
-    && Object.keys(value).every((key) => key === "Version" || key === "Statement" || key === "Id")
-    && typeof value.Version === "string" && Array.isArray(value.Statement) && value.Statement.length > 0 && value.Statement.every(isMap);
+  // Only inlinePolicies counts toward the cap: every other property (tags, path, a key or value named Statement) is
+  // ignored, never sized and never taken as a policy.
   let total = 0;
   for (const [name, entry] of Object.entries(policies)) {
     if (typeof entry === "string") {
       let parsed: unknown;
       try { parsed = JSON.parse(entry); } catch { return unparsed(`inline policy ${JSON.stringify(name)} is not JSON`); }
-      if (!isDocument(parsed)) unparsed(`inline policy ${JSON.stringify(name)} is not a policy document`);
+      if (!isResolvedIdentityPolicyDocument(parsed)) unparsed(`inline policy ${JSON.stringify(name)} is not a policy document`);
       total += Math.max(iamPolicyChars(parsed), entry.replace(/\s/g, "").length);
-    } else if (isDocument(entry)) {
+    } else if (isResolvedIdentityPolicyDocument(entry)) {
       total += iamPolicyChars(entry);
     } else {
       unparsed(`inline policy ${JSON.stringify(name)} is not a policy document`);
     }
   }
   assertSrvWriterPolicyCharsFit(total, say);
+}
+
+/**
+ * The values Alchemy's plan renderer (alchemy/Cli/PropertyDiff toYamlDisplayValue) prints in place of a value it does
+ * not know at plan time: a secret, an output, an effect or function, undefined, non-plain data, a cycle. A document
+ * holding one has an unknown real size, so it is never sized.
+ */
+const PLAN_UNKNOWN_MARKERS = ["(redacted)", "(known after apply)", "(computed)", "(undefined)", "(opaque)", "(circular)"] as const;
+
+/**
+ * A fully resolved IAM identity policy document, typed strictly: Version ("2012-10-17" or "2008-10-17"), optional Id,
+ * and Statement, a non-empty list of statements, each with exactly the keys Effect (Allow | Deny), Action or NotAction,
+ * Resource or NotResource, and optionally Sid and Condition. Action, NotAction, Resource and NotResource are a string or
+ * a non-empty list of strings; Condition maps operators to maps of keys to a string, number or boolean, or a non-empty
+ * list of them. No Principal (an identity policy names none), nothing else, and no string anywhere carrying a plan
+ * renderer's unknown marker (PLAN_UNKNOWN_MARKERS).
+ */
+function isResolvedIdentityPolicyDocument(value: unknown): boolean {
+  const isMap = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
+  const resolved = (v: string) => !PLAN_UNKNOWN_MARKERS.some((marker) => v.includes(marker));
+  const text = (v: unknown): v is string => typeof v === "string" && v !== "" && resolved(v);
+  const texts = (v: unknown) => text(v) || (Array.isArray(v) && v.length > 0 && v.every(text));
+  const conditionScalar = (v: unknown) => text(v) || typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v));
+  const onlyKeys = (v: Record<string, unknown>, allowed: readonly string[]) => Object.keys(v).every((key) => allowed.includes(key));
+  const exactlyOne = (v: Record<string, unknown>, a: string, b: string) => Object.hasOwn(v, a) !== Object.hasOwn(v, b);
+  const condition = (v: unknown) => isMap(v) && Object.keys(v).length > 0 && Object.entries(v).every(([operator, keys]) =>
+    resolved(operator) && isMap(keys) && Object.keys(keys).length > 0 && Object.entries(keys).every(([key, values]) =>
+      resolved(key) && (conditionScalar(values) || (Array.isArray(values) && values.length > 0 && values.every(conditionScalar)))));
+  const statement = (v: unknown) => isMap(v)
+    && onlyKeys(v, ["Sid", "Effect", "Action", "NotAction", "Resource", "NotResource", "Condition"])
+    && (v.Effect === "Allow" || v.Effect === "Deny")
+    && exactlyOne(v, "Action", "NotAction") && texts(v.Action ?? v.NotAction)
+    && exactlyOne(v, "Resource", "NotResource") && texts(v.Resource ?? v.NotResource)
+    && (!Object.hasOwn(v, "Sid") || (typeof v.Sid === "string" && /^[A-Za-z0-9]*$/.test(v.Sid)))
+    && (!Object.hasOwn(v, "Condition") || condition(v.Condition));
+  return isMap(value)
+    && onlyKeys(value, ["Version", "Id", "Statement"])
+    && (value.Version === "2012-10-17" || value.Version === "2008-10-17")
+    && (!Object.hasOwn(value, "Id") || text(value.Id))
+    && Array.isArray(value.Statement) && value.Statement.length > 0 && value.Statement.every(statement);
 }
 
 type PlanYaml = string | number | boolean | null | PlanYaml[] | { [key: string]: PlanYaml };

@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { formatDeclaredPropertyYaml } from "alchemy/Cli/PropertyDiff";
 import * as Effect from "effect/Effect";
+import * as Output from "alchemy/Output";
 import { manifestKey, rawChunkKey, type SessionLocation } from "../../../packages/object-store/src/layout.ts";
 import { NON_DESTROYABLE } from "../deploy-guard.ts";
 import { isProductionLike, trailKeyPolicy } from "../hardening.ts";
@@ -821,17 +822,71 @@ describe("transcript store: deploy plan contract", () => {
     it("an opaque, placeholder, non-JSON or non-policy entry refuses", () => {
       const { old, next } = sides(true);
       for (const other of ["(opaque)", "(known after apply)", "(redacted)", "not json", "{\"Version\":\"2012-10-17\"}", "[]", "42", 42, true, null, [],
-        { Version: "2012-10-17" }, { Version: "2012-10-17", Statement: [] }, { Version: "2012-10-17", Statement: ["x"] }, { Version: "2012-10-17", Statement: [{}], Extra: "x" }, { Statement: [{}] }])
+        { Version: "2012-10-17" }, { Version: "2012-10-17", Statement: [] }, { Version: "2012-10-17", Statement: ["x"] }, { Version: "2012-10-17", Statement: [{}], Extra: "x" }, { Statement: [{}] },
+        ...[
+          { Effect: "Allow", Action: "s3:GetObject", Resource: "*", Principal: "*" },
+          { Effect: "Maybe", Action: "s3:GetObject", Resource: "*" },
+          { Effect: "Allow", Action: "s3:GetObject", NotAction: "s3:PutObject", Resource: "*" },
+          { Effect: "Allow", Resource: "*" },
+          { Effect: "Allow", Action: "s3:GetObject" },
+          { Effect: "Allow", Action: [], Resource: "*" },
+          { Effect: "Allow", Action: [7], Resource: "*" },
+          { Effect: "Allow", Action: "s3:GetObject", Resource: "*", Condition: {} },
+          { Effect: "Allow", Action: "s3:GetObject", Resource: "*", Condition: { StringEquals: { k: { nested: "x" } } } },
+          { Sid: "Not-alnum", Effect: "Allow", Action: "s3:GetObject", Resource: "*" },
+        ].map((statement) => ({ Version: "2012-10-17", Statement: [statement] })),
+        { Version: "2020-01-01", Statement: [{ Effect: "Allow", Action: "s3:GetObject", Resource: "*" }] }])
         expect(run(userProps({ other, transcripts: old }), userProps({ other, transcripts: next })))
           .toThrow(/srv-writer marker read update: srv_writer_policy_unparsed: inline policy "other" is not/);
     });
 
-    it("a Statement outside inlinePolicies is never counted as a policy: it refuses", () => {
-      const { old, next } = sides(true);
-      const stray = { Version: "2012-10-17", Statement: [{ Sid: "Stray", Effect: "Allow", Action: "s3:GetObject", Resource: "*" }] };
-      for (const extra of [{ boundary: stray }, { tags: { nested: stray } }, { list: [stray] }])
-        expect(run(userProps({ transcripts: old }, extra), userProps({ transcripts: next }, extra)))
-          .toThrow(/srv-writer marker read update: srv_writer_policy_unparsed: a Statement outside inlinePolicies/);
+    it("a value the plan cannot know inside a counted document refuses: in a Resource, a Condition value or a sibling's statement", () => {
+      const unknown = /srv-writer marker read update: srv_writer_policy_unparsed: inline policy "(transcripts|other)" is not a policy document/;
+      const key = (p: PolicyFixture) => policyStatement(p, "UseTranscriptKeyViaS3");
+      // A computed key Resource (rendered "(computed)") on the changed policy.
+      {
+        const { old, next } = sides();
+        for (const p of [old, next]) key(p).Resource = [Effect.succeed(KEY) as never];
+        expect(run(userProps({ transcripts: old }), userProps({ transcripts: next }))).toThrow(unknown);
+      }
+      // An output in a Condition value (rendered "(known after apply)"); resolved, the policy would be 2,084 characters.
+      {
+        const alias = `${n.keyAlias}-${"x".repeat(2084 - 2021 - 1)}`;
+        const resolved = detach(structuredClone(markerPolicy()));
+        (key(resolved).Condition as Record<string, Record<string, unknown>>)["ForAnyValue:StringEquals"]!["kms:ResourceAliases"] = alias;
+        expect(iamPolicyChars(resolved)).toBe(2084);
+        const { old, next } = sides();
+        for (const p of [old, next]) (key(p).Condition as Record<string, Record<string, unknown>>)["ForAnyValue:StringEquals"]!["kms:ResourceAliases"] = Output.literal(alias);
+        const full = render(userProps({ transcripts: old }), userProps({ transcripts: next }));
+        expect(full).toContain("kms:ResourceAliases: (known after apply)");
+        expect(() => check(compact, full, provenance(compact, full))).toThrow(unknown);
+      }
+      // An output in an unchanged sibling policy's statement, structured or as text carrying the marker.
+      {
+        const { old, next } = sides(true);
+        const other = { Version: "2012-10-17", Statement: [{ Sid: "S", Effect: "Allow", Action: "s3:GetObject", Resource: [Output.literal(KEY)] }] };
+        expect(run(userProps({ other, transcripts: old }), userProps({ other, transcripts: next }))).toThrow(unknown);
+        const text = JSON.stringify({ Version: "2012-10-17", Statement: [{ Effect: "Allow", Action: "s3:GetObject", Resource: "(known after apply)" }] });
+        expect(run(userProps({ other: text, transcripts: old }), userProps({ other: text, transcripts: next }))).toThrow(unknown);
+      }
+      // A fully resolved KMS key ARN is admitted.
+      {
+        const { old, next } = sides();
+        for (const p of [old, next]) key(p).Resource = [KEY];
+        expect(iamPolicyChars(next)).toBeLessThanOrEqual(SRV_WRITER_POLICY_MAX_CHARS);
+        expect(run(userProps({ transcripts: old }), userProps({ transcripts: next }))()).toBe("srv-writer marker read update");
+      }
+    });
+
+    it("other properties are ignored: a tag named Statement, or a policy-shaped value outside inlinePolicies, is never counted", () => {
+      // The full dormant policy (2,021): counting any of these would take the user over the cap.
+      const { old, next } = sides();
+      const stray = JSON.parse(siblingText(200));
+      for (const extra of [
+        { tags: { "96bulls:component": "transcripts", Statement: "x" } },
+        { tags: { "96bulls:component": "transcripts", Statement: JSON.stringify(stray) } },
+        { boundary: stray }, { nested: { deeper: stray } }, { list: [stray] },
+      ]) expect(run(userProps({ transcripts: old }, extra), userProps({ transcripts: next }, extra))()).toBe("srv-writer marker read update");
       // No inlinePolicies map at all: the same policy under another key is not evidence.
       const renamed = render({ userName: n.srvWriter, policies: { transcripts: old } }, { userName: n.srvWriter, policies: { transcripts: next } });
       expect(() => check(compact, renamed, provenance(compact, renamed))).toThrow(/srv-writer marker read update: srv_writer_policy_unparsed: no inlinePolicies map/);
