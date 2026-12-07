@@ -10,7 +10,7 @@ import { sqlLedger } from "../ledger-sql.ts";
 import { HTTP_ADMISSION_STOPPED_ORGS_VAR, HTTP_ADMISSION_STOPPED_RETRY_AFTER_SECONDS, httpAdmissionStoppedOrgs } from "../http-admission-stop.ts";
 import { orgMarkerDoc } from "../fence-authority-marker.ts";
 import { fenceAuthorityKey, orgFenceAuthorityKey } from "../ledger-s3.ts";
-import worker, { ingestApp, ingestSettings, type IngestWorkerEnv } from "../worker.ts";
+import worker, { ingestApp, ingestSettings, reserveAnalyticsSubrequests, type IngestWorkerEnv } from "../worker.ts";
 import { prepareDelivery } from "../vendor/delivery/prepare.ts";
 import { RECOVERY_CONTENT_TYPE, RECOVERY_PROTOCOL } from "../recovery-protocol.ts";
 import { batch, record, scratchStore, TENANT } from "./support.ts";
@@ -109,7 +109,7 @@ describe("the Worker settings", () => {
     await post("unrelated-org");
     expect(sql.length).toBeGreaterThan(0);
   });
-  test("marker admission never disables retention when its GET would exhaust the budget", async () => {
+  test("a marker GET that would exhaust the retention budget refuses only HTTP admission", async () => {
     const s = scratchStore();
     cleanups.push(s.done);
     const sql: string[] = [];
@@ -121,20 +121,20 @@ describe("the Worker settings", () => {
       INGEST_SUBREQUEST_CAP: "1",
     };
     const enabled = { ...retentionEnv, INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER: "true" };
-    const body = new TextEncoder().encode(JSON.stringify({ protocolVersion: 1, batch: await batch([record({
+    const receipt = JSON.stringify({ protocolVersion: 1, batch: await batch([record({
       record_id: "retention-receipt", kind: "turn_receipt",
       payload: {
         id: "receipt", lineage_id: "lineage", delivery_id: "delivery", status: "delivered", head_sha: "a".repeat(40),
         sequence: 1, queued_at_ms: 1, delivered_at_ms: 2, completed_at_ms: 3, coding_session_harness: "claude",
         coding_session_id: "session", retention_class: "standard_30d", expires_at_ms: Date.now() + 3_600_000,
       },
-    })]) }));
-    const request = () => {
+    })]) });
+    const request = (path = "/v1/delivery/batches", method = "POST", raw = receipt) => {
       const identity = encodeIdentity({ ...TENANT, scopes: [SYNC_SCOPE] });
-      const path = "/v1/delivery/batches";
-      return new Request(`https://x${path}`, { method: "POST", body, headers: {
+      const body = new TextEncoder().encode(method === "GET" ? "" : raw);
+      return new Request(`https://x${path}`, { method, ...(method === "POST" ? { body } : {}), headers: {
         "content-type": "application/json", [IDENTITY_HEADER]: identity,
-        [SIGNATURE_HEADER]: signRequest("synthetic", Math.floor(Date.now() / 1000), "POST", path, identity, body),
+        [SIGNATURE_HEADER]: signRequest("synthetic", Math.floor(Date.now() / 1000), method, path, identity, body),
       } });
     };
 
@@ -145,15 +145,29 @@ describe("the Worker settings", () => {
       expect(response.status).toBe(422);
       expect(await response.json()).toMatchObject({ error: { code: "delivery_budget_exceeded" } });
     }
-    // The actual Worker refuses the configuration before it can read S3 or connect to SQL.
-    for (const env of [enabled, { ...enabled, INGEST_SUBREQUEST_CAP: String(WORKER_LIMITS.maxRequestsPerDrain + 1),
-      ANALYTICS_SINK: "posthog", ANALYTICS_DEPLOYMENT_ID: "synthetic-test",
-      ANALYTICS_POSTHOG_HOST: "https://analytics.example.invalid", ANALYTICS_POSTHOG_KEY: "phc_testkey123",
-    }]) {
-      const response = await worker.fetch(request(), env, { waitUntil: () => { throw new Error("unexpected work"); } });
+    const fetch = (req: Request) => worker.fetch(req, enabled, { waitUntil: () => { throw new Error("unexpected work"); } });
+    expect((await fetch(new Request("https://x/healthz"))).status).toBe(200);
+    expect((await fetch(request("/v1/delivery/limits", "GET"))).status).toBe(200);
+    expect((await fetch(request("/v1/delivery/sessions/selection", "POST", "{"))).status).toBe(400);
+    for (const path of ["/v1/delivery/batches", "/v1/turns/batches", "/v1/delivery/recovery"]) {
+      const response = await fetch(request(path));
       expect(response.status).toBe(503);
-      expect(await response.json()).toMatchObject({ error: { code: "not_configured" } });
+      expect(await response.json()).toMatchObject({ error: { code: "delivery_unavailable" } });
     }
+
+    // The same protection applies when analytics leaves only one subrequest.
+    const analyticsEnv = { ...enabled, INGEST_SUBREQUEST_CAP: String(WORKER_LIMITS.maxRequestsPerDrain + 1) };
+    const settings = reserveAnalyticsSubrequests((await ingestSettings(analyticsEnv))!, {
+      sink: "posthog", deploymentId: "synthetic-test", host: "https://analytics.example.invalid", apiKey: "phc_testkey123",
+    });
+    let markerReads = 0;
+    const store = { ...s.store, getObject: async () => { markerReads++; throw new Error("unexpected marker read"); } };
+    const app = ingestApp(analyticsEnv, settings, run, { store, keyRoot: settings.keyRoot });
+    expect((await app.fetch(request("/v1/delivery/limits", "GET"))).status).toBe(200);
+    const response = await app.fetch(request());
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ error: { code: "delivery_unavailable" } });
+    expect(markerReads).toBe(0);
     expect(sql).toEqual([]);
   });
 
