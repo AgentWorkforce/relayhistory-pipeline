@@ -257,6 +257,14 @@ describe("committed production profile (DEPLOY_TARGET=production)", () => {
   test("the committed file is exactly the known production profile, with no workspace id", () => {
     expect(committed).toEqual({ OWNER_BUFFERED: "on", OWNER_BUFFERED_WORKSPACES: "*", OWNER_BUFFERED_EVENTS: "on", OWNER_BUFFERED_STATEMENT_TIMEOUT_MS: "6000" });
   });
+  test("work_groups / session_intel / coordination_advisories under the true committed profile: first activation, repeat-on, refused drop", async () => {
+    for (const [key, name] of [["WORK_GROUPS", "READ_API_WORK_GROUPS_ENABLED"], ["SESSION_INTEL", "READ_API_SESSION_INTEL_ENABLED"], ["COORDINATION_ADVISORIES", "READ_API_COORDINATION_ADVISORIES_ENABLED"]] as const) {
+      await expect(resolveProfile({ ...prod, [key]: "on" }, template, get()), `${key} first`).resolves.toHaveProperty("OWNER_BUFFERED", "on");
+      const live = get(version({ ...values, [name]: "true" }));
+      await expect(resolveProfile({ ...prod, [key]: "on" }, template, live), `${key} repeated`).resolves.toHaveProperty("OWNER_BUFFERED", "on");
+      for (const flag of [undefined, "", "off"]) await expect(resolveProfile({ ...prod, [key]: flag }, template, live), `${key}=${flag}`).rejects.toThrow(new RegExp(`change or drop live setting ${name}`));
+    }
+  });
   test("a default dispatch (workflow defaults, no inputs) renders the committed profile", async () => {
     for (const base of [prod, { ...env, OWNER_BUFFERED: "", DEPLOY_TARGET: "production" }]) {
       const resolved = await resolveProfile(base, template, get());
