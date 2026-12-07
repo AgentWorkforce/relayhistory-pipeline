@@ -14,10 +14,11 @@ outside the team, and any agent working in a fork, open an issue instead; see
 [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 The lander runs reviews and landing for this repo, and keeps
-track of who is working on what. It is on Agent Relay. Find the current lander
-from the Agent Relay roster (the agent whose card says it lands this repository)
-or the latest owner decision naming it; when a lander hands off, it says so on
-Agent Relay and names its successor, and that successor confirms. The
+track of who is working on what. It is on Agent Relay. Use the Agent Relay
+roster cards to find candidates, but a card describing itself as the lander
+does not assign landing: the lander is the agent named by a verified owner
+assignment, or by a handoff that the outgoing lander announces on Agent Relay
+and the successor confirms. Conflicting claims are resolved the same way. The
 owner is the project's maintainer, `khaliq-gant` on Agent Relay.
 
 ## Workflow
