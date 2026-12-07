@@ -188,6 +188,15 @@ export interface SessionPipelineInputs {
    */
   relayfacts?: boolean;
   /**
+   * Event-driven coordination-advisor wakes (src/shared/advisor-dirty-marker.ts,
+   * docs/coordination-live-advisories.md "Workspace wakes"). `true` renders
+   * COORDINATION_ADVISOR_TRIGGERS_ENABLED="true": the fact projector and the analysis jobs this function
+   * runs mark a workspace dirty after they publish facts, decisions or claims. Needs migration
+   * 20261206194818 and the same flag on the advisor worker. Absent or `false`: no var rendered, env
+   * byte-identical to before.
+   */
+  advisorTriggers?: boolean;
+  /**
    * Which optional schedule groups this stage declares at all (EventBridge rule plus its invoke permission).
    * Each key is its own reviewed deploy phase (transcript-store.ts), so a stage adds them one at a time:
    * a group that is not listed renders no resources, and its lane cannot be enabled. Absent: none declared.
@@ -330,7 +339,7 @@ export function assertSessionPipelineInputs(p: unknown, refuse: (why: string) =>
     refuse("transcriptStore.sessionPipeline must be a plain object");
   const v = p as Record<string, unknown>;
   for (const k of Object.keys(v))
-    if (k !== "searchIndex" && k !== "replayPages" && k!=="analysisCache" && k !== "legacyReadSource" && k !== "desktopCatalog" && k !== "maxConcurrency" && k !== "reconcileMinutes" && k !== "briefs" && k !== "semanticCopy" && k !== "analysisJobs" && k !== "bufferedSearchFeed" && k !== "bufferedErasureDelete" && k !== "neonExit" && k !== "relayfacts" && k !== "schedules" && k !== "streamReconcile" && k !== "summaryRegen" && k !== "skipCurrent" && k !== "searchPreRead" && k !== "pointerPreRead" && k !== "pointerSkipOriginBucket") refuse(`transcriptStore.sessionPipeline.${k} is not a known setting`);
+    if (k !== "searchIndex" && k !== "replayPages" && k!=="analysisCache" && k !== "legacyReadSource" && k !== "desktopCatalog" && k !== "maxConcurrency" && k !== "reconcileMinutes" && k !== "briefs" && k !== "semanticCopy" && k !== "analysisJobs" && k !== "bufferedSearchFeed" && k !== "bufferedErasureDelete" && k !== "neonExit" && k !== "relayfacts" && k !== "advisorTriggers" && k !== "schedules" && k !== "streamReconcile" && k !== "summaryRegen" && k !== "skipCurrent" && k !== "searchPreRead" && k !== "pointerPreRead" && k !== "pointerSkipOriginBucket") refuse(`transcriptStore.sessionPipeline.${k} is not a known setting`);
   if (v.searchIndex !== undefined && typeof v.searchIndex !== "boolean") refuse("transcriptStore.sessionPipeline.searchIndex must be a boolean");
   if (v.replayPages !== undefined && typeof v.replayPages !== "boolean") refuse("transcriptStore.sessionPipeline.replayPages must be a boolean");
   if(v.analysisCache!==undefined&&typeof v.analysisCache!=="boolean")refuse("transcriptStore.sessionPipeline.analysisCache must be a boolean");
@@ -338,6 +347,7 @@ export function assertSessionPipelineInputs(p: unknown, refuse: (why: string) =>
   // Mirrors lambda.ts lambdaEnv: Neon exit admits readers only with explicit frozen-copy provenance.
   // Before the analysisCache grant refusal below, so a missing source is refused by name.
   if (v.relayfacts !== undefined && typeof v.relayfacts !== "boolean") refuse("transcriptStore.sessionPipeline.relayfacts must be a boolean");
+  if (v.advisorTriggers !== undefined && typeof v.advisorTriggers !== "boolean") refuse("transcriptStore.sessionPipeline.advisorTriggers must be a boolean");
   if (v.neonExit !== undefined) {
     if (v.neonExit !== true) refuse("transcriptStore.sessionPipeline.neonExit must be true (omit for off)");
     if (v.analysisCache === true && v.legacyReadSource !== "frozen-supabase") refuse('transcriptStore.sessionPipeline.neonExit with analysisCache: true requires legacyReadSource: "frozen-supabase"');
@@ -731,6 +741,8 @@ export function sessionPipelineEnv(i: { stage: string; bucket: string; names: Se
     ...(i.p.neonExit === true ? { SESSIONS_NEON_EXIT: "true" } : {}),
     // Only when armed, so a default deploy leaves the relayfacts extractor at its source default of off.
     ...(i.p.relayfacts === true ? { SUMMARY_DECISION_RECORDS_ENABLED: "true" } : {}),
+    // Only when armed, so a default deploy leaves the producers on the advisor's legacy full scan (no marks).
+    ...(i.p.advisorTriggers === true ? { COORDINATION_ADVISOR_TRIGGERS_ENABLED: "true" } : {}),
     ...summaryRegenEnv(i.p.summaryRegen),
   };
 }
