@@ -463,14 +463,27 @@ export class DigestBuilder {
    * (subagent prompts), which the projection skips too; `model` from any record.
    */
   private digestEnvelopes(): void {
+    const it = this.digestEnvelopeSteps(Number.POSITIVE_INFINITY);
+    while (!it.next().done);
+  }
+
+  /**
+   * The envelope digest as steps: yields after every `every` settled records, so finishCooperative can give
+   * the event loop (probes, the lease heartbeat) a turn during a large fold. The sort in settled() stays one
+   * synchronous step, bounded by the input caps.
+   */
+  private *digestEnvelopeSteps(every: number): Generator<void, void, void> {
     const d = this.d;
     const settled = this.settled();
+    yield;
     this.strict = null;
     this.fallback.clear();
     d.records += settled.length;
     let first: number | undefined;
     let last: number | undefined;
+    let n = 0;
     for (const record of settled) {
+      if (++n % every === 0) yield;
       const p = record.payload!;
       const ms = relayhistoryEventTime(record);
       if (Number.isFinite(ms)) {
@@ -502,8 +515,18 @@ export class DigestBuilder {
   }
 
   finish(): SessionDigest {
-    const d = this.d;
     if (this.sawEnvelopes) this.digestEnvelopes();
+    return this.complete();
+  }
+
+  /** finish(), giving `pause` a turn between settle steps (every `every` records); the same digest. */
+  async finishCooperative(pause: () => Promise<void>, every = 2_000): Promise<SessionDigest> {
+    if (this.sawEnvelopes) for (const _ of this.digestEnvelopeSteps(every)) await pause();
+    return this.complete();
+  }
+
+  private complete(): SessionDigest {
+    const d = this.d;
     d.userTurns = this.turns.turns();
     d.userTurnCount = this.turns.count;
     if (d.userTurns.length < d.userTurnCount || this.textDropped > 0) d.userTurnsSampled = true;

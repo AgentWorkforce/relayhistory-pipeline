@@ -27,7 +27,7 @@ import { log } from "../shared/log.ts";
 import { assertReaderScrubMarker } from "../../packages/pipeline/src/lib/scrub-engine/reader-policy.ts";
 import { canonicalManifestIdentity } from "../shared/manifest-identity.ts";
 import type { DigestInputTruncation, SessionDigest, Summarizer } from "./summarizer.ts";
-import { readSessionDigest, type SummaryInputCaps } from "./session-input.ts";
+import { boundedByReadDeadline, readSessionDigest, type SummaryInputCaps } from "./session-input.ts";
 import { hasColumns, SUMMARY_COVERAGE_COLUMNS } from "../summary-regen/detect.ts";
 import { regenActive, type RegenReason } from "../summary-regen/settings.ts";
 import { clampAttempts, maxDueAttempts, nextRetryAt } from "../summary-regen/backoff.ts";
@@ -197,7 +197,10 @@ function sessionLocation(m: ManifestV1, manifestKey: string) {
 }
 
 /** Reads the scrubbed chunks and digests them; no model call. */
-async function loadDigest(m: ManifestV1, deps: BobCostasDeps, manifestKey: string, attempt: number): Promise<Digested> {
+async function loadDigest(
+  m: ManifestV1, deps: BobCostasDeps, manifestKey: string, attempt: number,
+  deadlineAt: number = (deps.now ? deps.now().getTime() : Date.now()) + readDeadlineMs(deps),
+): Promise<Digested> {
   // Scrub quarantine: an unscrubbed session is never read.
   if (!m.raw.scrub) return { status: "quarantined" };
   // A set maximum refuses a ruleset newer than this reader supports before any chunk GET.
@@ -213,7 +216,7 @@ async function loadDigest(m: ManifestV1, deps: BobCostasDeps, manifestKey: strin
       store: deps.store,
       ...(deps.readerMaxRuleset === undefined ? {} : { readerMaxRuleset: deps.readerMaxRuleset }),
       ...(deps.inputCaps ? { caps: deps.inputCaps } : {}),
-      deadlineAt: (deps.now ? deps.now().getTime() : Date.now()) + readDeadlineMs(deps),
+      deadlineAt,
       attempt,
       ...(deps.now ? { now: () => deps.now!().getTime() } : {}),
     });
@@ -221,11 +224,9 @@ async function loadDigest(m: ManifestV1, deps: BobCostasDeps, manifestKey: strin
     // Privacy first: clear the envelope session's summary, then dead-letter.
     if (err instanceof PipelineError && err.code === "summary_input_incomplete")
       return { status: "quarantined", failAfterPublish: err.code };
-    // A redelivered read that again could not finish in time: clear any earlier summary (it may
-    // describe content this read could not verify) and dead-letter now, instead of re-running a
-    // read that cannot complete until liveness kills the pod. A first-delivery deadline retries.
-    if (err instanceof PipelineError && err.code === "summary_read_deadline" && !err.retryable)
-      return { status: "quarantined", failAfterPublish: err.code };
+    // summary_read_deadline is always retryable: it propagates, and the stage queue retries with
+    // backoff and dead-letters at maxAttempts. A timeout never clears the summary (it proves nothing
+    // about the content), so a timed-out duplicate cannot undo a concurrent success.
     throw err;
   }
   if (digest.records === 0) {
@@ -244,9 +245,10 @@ async function buildOutcome(
   manifestKey: string,
   orgId: string,
   attempt: number,
+  deadlineAt?: number,
 ): Promise<Outcome> {
   const none = { tokensIn: 0, tokensOut: 0, records: 0 };
-  const read = await loadDigest(m, deps, manifestKey, attempt);
+  const read = await loadDigest(m, deps, manifestKey, attempt, deadlineAt);
   if (read.status === "quarantined" && read.failAfterPublish) return { status: "quarantined", ...none, failAfterPublish: read.failAfterPublish };
   if (read.status !== "digest") return { status: read.status, ...none, ...(read.status === "empty" ? { turns: 0 } : {}) };
   const digest = read.digest;
@@ -315,6 +317,7 @@ async function regenDue(
   kind: SummaryKind,
   now: Date,
   attempt: number,
+  deadlineAt?: number,
 ): Promise<{ reason: RegenReason } | { quarantine: string } | null> {
   if (row.status !== "ready") return null;
   const { turns, retry } = regen.settings;
@@ -332,11 +335,8 @@ async function regenDue(
   // Same revision and content: a stamped row covers exactly the turns it was built from. Only a row
   // written before the migration (covered_turns NULL, "uncovered") needs the digest.
   if (!turns.enabled || row.covered_turns !== null) return null;
-  // The delivery's own attempt: a first-delivery timeout retries (row kept ready); a redelivered one
-  // must reach the guarded quarantine, never a zero stamp that leaves the row ready.
-  const digest = await loadDigest(m, deps, manifestKey, attempt);
-  if (digest.status === "quarantined" && digest.failAfterPublish === "summary_read_deadline")
-    return { quarantine: digest.failAfterPublish };
+  // A read timeout throws (retryable) and leaves the row as it is; it never reaches a zero stamp.
+  const digest = await loadDigest(m, deps, manifestKey, attempt, deadlineAt);
   // No digest (empty, or a manifest no longer readable): nothing to regenerate from; the stamp of 0
   // below keeps the sweep's "uncovered" branch from queueing the row again every tick.
   const turnsNow = digest.status === "digest" ? digest.digest.userTurnCount : 0;
@@ -387,7 +387,13 @@ export function bobCostasHandler(
         `summary-${kind} payload is not a raw pointer`,
         false,
       );
-    const read = await deps.reader.read(pointer.manifestKey);
+    // The manifest GET runs before any chunk read: bound it by BOB_COSTAS_READ_DEADLINE_MS of elapsed
+    // wall time, so a stalled manifest read fails as summary_read_deadline (retryable) instead of holding
+    // the delivery until liveness kills the pod. A timer, not deps.now: the GET's
+    // stall is real time whatever clock the digest uses.
+    const nowMs = deps.now ? () => deps.now!().getTime() : Date.now;
+    const deadlineAt = nowMs() + readDeadlineMs(deps);
+    const read = await boundedByReadDeadline(deps.reader.read(pointer.manifestKey), { deadlineAt, attempt, now: nowMs });
     if (!read) return { status: "skipped", reason: "manifest_missing" };
     const m = read.manifest;
     const s = m.session;
@@ -444,10 +450,10 @@ export function bobCostasHandler(
     // Flags (1), (2), (2b): a current row may still be due (uncovered turns, a retry, a config change).
     const due =
       isCurrent && regen
-        ? await regenDue(regen, row as PointerRow & CoverageRow, m, deps, pointer.manifestKey, pk, kind, deps.now?.() ?? new Date(), attempt ?? 1)
+        ? await regenDue(regen, row as PointerRow & CoverageRow, m, deps, pointer.manifestKey, pk, kind, deps.now?.() ?? new Date(), attempt ?? 1, deadlineAt)
         : null;
-    // A redelivered read deadline found by the coverage check: the same guarded quarantine as a delivery
-    // read (clear any earlier summary, then dead-letter), without a second read.
+    // A quarantined read found by the coverage check (an envelope session not readable whole, or a capped
+    // read with no record): the same guarded quarantine as a delivery read, without a second read.
     const forcedQuarantine = due && "quarantine" in due ? due.quarantine : null;
     if (isCurrent && !due) {
       // The encrypted object and pointer are current, but a previous run may have
@@ -559,7 +565,7 @@ export function bobCostasHandler(
 
     const outcome: Outcome = forcedQuarantine
       ? { status: "quarantined", tokensIn: 0, tokensOut: 0, records: 0, failAfterPublish: forcedQuarantine }
-      : await buildOutcome(kind, m, deps, pointer.manifestKey, message.ctx.orgId, attempt ?? 1);
+      : await buildOutcome(kind, m, deps, pointer.manifestKey, message.ctx.orgId, attempt ?? 1, deadlineAt);
     const loc = sessionLocation(m, pointer.manifestKey);
     const key = summaryObjectKey(loc, kind);
     const current = { revision: m.revision, manifestSha256: manifestSha256(m) };
@@ -605,6 +611,22 @@ export function bobCostasHandler(
       if (locked.rows[0] && Number(locked.rows[0].revision) > m.revision) {
         await client.query("ROLLBACK");
         return { status: "skipped", reason: "stale_revision" };
+      }
+      // A content quarantine from a read (summary_input_incomplete / summary_input_unreadable) never undoes a
+      // concurrent success: if a ready summary of this same revision was published after this delivery's pre-read
+      // snapshot (it was not there, or it is a different object), that publication stands and nothing changes.
+      // Only these outcomes run the extra read, so every other path's queries are byte-identical to main.
+      if (outcome.failAfterPublish && locked.rows[0] && Number(locked.rows[0].revision) === m.revision) {
+        const cur = (await client.query<{ status: string; object_sha256: string | null }>(
+          `SELECT status, object_sha256 FROM sessions.session_summaries
+            WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
+          [...pk, kind],
+        )).rows[0];
+        if (cur?.status === "ready" &&
+            (!row || row.status !== "ready" || Number(row.revision) !== m.revision || row.object_sha256 !== cur.object_sha256)) {
+          await client.query("ROLLBACK");
+          return { status: "skipped", reason: "summary_current" };
+        }
       }
       if (outcome.status === "ready") {
         const written = await writeSummaryObject({
@@ -717,7 +739,29 @@ export function bobCostasHandler(
         harness: s.harness,
         sessionId: canonicalManifestIdentity(m).sessionId,
       };
-      await publishShortSummary(
+      // A content quarantine's clear runs under the same publication lock and only if the row is still not ready:
+      // a ready summary published after this delivery committed keeps its directory projection. Every other
+      // outcome publishes or clears as on main.
+      if (outcome.failAfterPublish) {
+        const guard = await deps.db.pool.connect();
+        try {
+          await guard.query("BEGIN");
+          await guard.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`96bulls:summary:${key}`]);
+          const now = await guard.query<{ status: string; revision: string }>(
+            `SELECT status, revision FROM sessions.session_summaries
+              WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
+            [...pk, kind],
+          );
+          const r0 = now.rows[0];
+          if (!r0 || r0.status !== "ready") await publishShortSummary(directory, dirKey, null, m.trace_id);
+          await guard.query("COMMIT");
+        } catch (err) {
+          await guard.query("ROLLBACK").catch(() => undefined);
+          throw err;
+        } finally {
+          guard.release();
+        }
+      } else await publishShortSummary(
         directory,
         dirKey,
         outcome.status === "ready"

@@ -109,11 +109,11 @@ describe("read deadline", () => {
       .rejects.toMatchObject({ code: "summary_read_deadline", retryable: true });
     expect(s.fetched).toEqual([]);
   });
-  test("passed mid-read on a REDELIVERY: non-retryable, and the read stops early", async () => {
+  test("passed mid-read on a REDELIVERY: still retryable (the queue backs off and dead-letters at maxAttempts), and the read stops early", async () => {
     const s = many();
     let t = 0;
     await expect(readSessionDigest({ manifest: s.manifest, location: loc, store: s.store, deadlineAt: 50, now: () => t++, attempt: 2 }))
-      .rejects.toMatchObject({ code: "summary_read_deadline", retryable: false });
+      .rejects.toMatchObject({ code: "summary_read_deadline", retryable: true });
     expect(s.fetched.length).toBeGreaterThan(0);
     expect(s.fetched.length).toBeLessThan(400);
   });
@@ -128,7 +128,7 @@ describe("read deadline", () => {
     const s = session(300, () => deliveredSession.join("\n") + "\n");
     let t = 0;
     await expect(readSessionDigest({ manifest: s.manifest, location: loc, store: s.store, caps: { ...ON, maxChunks: 2 }, deadlineAt: 40, now: () => t++, attempt: 2 }))
-      .rejects.toMatchObject({ code: "summary_read_deadline", retryable: false });
+      .rejects.toMatchObject({ code: "summary_read_deadline", retryable: true });
     expect(s.fetched.length).toBeGreaterThan(2); // past the 2-chunk sample: read whole
     expect(s.fetched.length).toBeLessThan(300);  // but stopped by the deadline
   });
@@ -143,7 +143,7 @@ describe("read deadline bounds the GET and the body drain (review HOLD f01380f8)
     };
     const t0 = performance.now();
     await expect(readSessionDigest({ manifest: manifestOf(3), location: loc, store: store as never, deadlineAt: Date.now() + 20, attempt: 2 }))
-      .rejects.toMatchObject({ code: "summary_read_deadline", retryable: false });
+      .rejects.toMatchObject({ code: "summary_read_deadline", retryable: true });
     expect(performance.now() - t0).toBeLessThan(1_000);
     // The GET settles after the read gave up: nothing drains it, so its stream is cancelled.
     release(new ReadableStream({ start() {}, cancel() { cancelled++; } }));
@@ -154,7 +154,7 @@ describe("read deadline bounds the GET and the body drain (review HOLD f01380f8)
     let cancelled = 0;
     const store = { get: async () => new ReadableStream({ start() {}, cancel() { cancelled++; } }) }; // body never ends
     await expect(readSessionDigest({ manifest: manifestOf(2), location: loc, store: store as never, deadlineAt: Date.now() + 20, attempt: 2 }))
-      .rejects.toMatchObject({ code: "summary_read_deadline", retryable: false });
+      .rejects.toMatchObject({ code: "summary_read_deadline", retryable: true });
     await new Promise((r) => setTimeout(r, 10));
     expect(cancelled).toBe(1);
   });
@@ -163,7 +163,7 @@ describe("read deadline bounds the GET and the body drain (review HOLD f01380f8)
     let clock = 0;
     const store = { get: async (k: unknown) => { const body = await (s.store as unknown as { get: (k: unknown) => Promise<unknown> }).get(k); clock = 200; return body; } };
     await expect(readSessionDigest({ manifest: s.manifest, location: loc, store: store as never, deadlineAt: 100, now: () => clock, attempt: 2 }))
-      .rejects.toMatchObject({ code: "summary_read_deadline", retryable: false });
+      .rejects.toMatchObject({ code: "summary_read_deadline", retryable: true });
   });
 });
 
@@ -206,5 +206,40 @@ describe("BOB_COSTAS_READ_DEADLINE_MS parsing (d5 review)", () => {
     expect(readDeadlineMs({}, { BOB_COSTAS_READ_DEADLINE_MS: "1" })).toBe(10_000);
     expect(readDeadlineMs({}, { BOB_COSTAS_READ_DEADLINE_MS: "999999" })).toBe(240_000);
     expect(readDeadlineMs({}, { BOB_COSTAS_READ_DEADLINE_MS: "soon" })).toBe(150_000);
+  });
+});
+
+describe("deadline covers finalization (review HOLD b61a4812e)", () => {
+  test("a read whose clock crosses the deadline inside DigestBuilder.finish() returns no digest", async () => {
+    const { DigestBuilder } = await import("../summarizer.ts");
+    const s = session(2, (i) => user(`turn ${i}`) + "\n");
+    let t = 1_000_000;
+    const finish = DigestBuilder.prototype.finishCooperative;
+    DigestBuilder.prototype.finishCooperative = function (this: InstanceType<typeof DigestBuilder>, ...a: unknown[]) {
+      t += 60_000; // finalization runs past the deadline
+      return (finish as (...x: unknown[]) => unknown).apply(this, a) as never;
+    } as never;
+    try {
+      await expect(readSessionDigest({ manifest: s.manifest, location: loc, store: s.store, deadlineAt: t + 10_000, attempt: 2, now: () => t }))
+        .rejects.toMatchObject({ code: "summary_read_deadline", retryable: true });
+    } finally {
+      DigestBuilder.prototype.finishCooperative = finish;
+    }
+  });
+});
+
+describe("cooperative finalization (review HOLD b61a4812e)", () => {
+  test("finishCooperative yields during a large envelope fold and returns exactly finish()'s digest", async () => {
+    const { DigestBuilder } = await import("../summarizer.ts");
+    const { envelope, sessionEvent } = await import("./fixtures/delivery-envelopes.ts");
+    const lines = Array.from({ length: 9_000 }, (_, i) => envelope("session_event", `u${i}`, sessionEvent(i, i % 2 ? "assistant" : "user", `turn ${i}`)));
+    const sync = new DigestBuilder("claude");
+    const coop = new DigestBuilder("claude");
+    for (const l of lines) { sync.addLine(l); coop.addLine(l); }
+    let pauses = 0;
+    const digest = await coop.finishCooperative(async () => { pauses += 1; }, 2_000);
+    expect(digest).toEqual(sync.finish());
+    // One pause after the settle (the sort), then one per 2,000 settled records.
+    expect(pauses).toBe(1 + Math.floor(9_000 / 2_000));
   });
 });

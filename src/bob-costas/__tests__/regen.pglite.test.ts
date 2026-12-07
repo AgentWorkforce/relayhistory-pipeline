@@ -551,7 +551,7 @@ describe("read deadline on the coverage-stamp path (review HOLD f01380f8, Major 
   // 20 s per clock reading against a 10 s read deadline: the coverage-check read passes it.
   const slowClock = () => { let t = T0.getTime(); return () => new Date((t += 20_000)); };
 
-  test("a current legacy row (covered_turns NULL, turns on): a first-delivery timeout retries with the row left ready and UNSTAMPED; a redelivery quarantines and dead-letters, never stamping 0", async () => {
+  test("a current legacy row (covered_turns NULL, turns on): a timeout on ANY queue attempt retries with the row left ready and UNSTAMPED, never stamping 0 and never quarantining", async () => {
     const w = await world();
     await w.session("legacy", 4, 2);
     await w.handle("legacy", { regen: null }); // written before the flag: covered_turns NULL
@@ -559,11 +559,13 @@ describe("read deadline on the coverage-stamp path (review HOLD f01380f8, Major 
     const first = await w.attempt("legacy", { regen: TURNS, deliveryAttempt: 1, readDeadlineMs: 10_000, clock: slowClock() });
     expect(first.error).toMatchObject({ code: "summary_read_deadline", retryable: true });
     expect(await w.row("legacy")).toMatchObject({ status: "ready", covered_turns: null });
-    const again = await w.attempt("legacy", { regen: TURNS, deliveryAttempt: 2, readDeadlineMs: 10_000, clock: slowClock() });
-    expect(again.error).toMatchObject({ code: "summary_read_deadline", retryable: false });
-    const r = (await w.row("legacy"))!;
-    expect(r.status).toBe("quarantined");
-    expect(r.covered_turns).not.toBe(0);
+    const before = await w.row("legacy");
+    for (const deliveryAttempt of [2, 4]) {
+      const again = await w.attempt("legacy", { regen: TURNS, deliveryAttempt, readDeadlineMs: 10_000, clock: slowClock() });
+      expect(again.error).toMatchObject({ code: "summary_read_deadline", retryable: true });
+      expect(await w.row("legacy")).toEqual(before);
+    }
+    expect(await w.row("legacy")).toMatchObject({ status: "ready", covered_turns: null });
   });
 });
 

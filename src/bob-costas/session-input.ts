@@ -164,8 +164,8 @@ interface ReadArgs {
   /**
    * Epoch ms by which the read must finish (BOB_COSTAS_READ_DEADLINE_MS from the handler's
    * start). Checked before each chunk and between line batches; past it the read throws
-   * `summary_read_deadline`, retryable on a first delivery and non-retryable on a redelivery,
-   * so a read that cannot finish is never re-run until the worker's liveness kills it.
+   * `summary_read_deadline` (always retryable; the stage queue backs off and dead-letters at
+   * maxAttempts), so a read that cannot finish fails in-process instead of tripping liveness.
    */
   deadlineAt?: number;
   /** The stage delivery attempt (1 = first). */
@@ -173,13 +173,27 @@ interface ReadArgs {
   now?: () => number;
 }
 
-function deadlineError(args: ReadArgs): PipelineError {
-  const first = (args.attempt ?? 1) <= 1;
-  return new PipelineError(
-    "summary_read_deadline",
-    first ? "the summary input read passed its deadline; retried once" : "the summary input read passed its deadline on a redelivery",
-    first,
-  );
+/**
+ * Always retryable. The deadline exists so a read fails IN-PROCESS before liveness kills the pod; the
+ * stage queue then retries with backoff (30 s doubling, capped) and dead-letters the job at the stage's
+ * maxAttempts. This supersedes f01380f8's escalation (a redelivered deadline quarantined the summary and
+ * dead-lettered at once): it used the queue's TOTAL attempt count as timeout history, so one unrelated
+ * earlier retry turned a first timeout into a summary clear (review HOLD b61a4812e, MAJOR 4), and a
+ * timed-out duplicate could clear a concurrent same-revision success (MAJOR 3).
+ */
+function deadlineError(_args: ReadArgs): PipelineError {
+  return new PipelineError("summary_read_deadline", "the summary input read passed its deadline", true);
+}
+
+/**
+ * `work` (for example the manifest GET, which runs before any chunk), bounded by the same read deadline
+ * as the chunk reads: rejects with `summary_read_deadline` (retryable).
+ */
+export function boundedByReadDeadline<T>(
+  work: Promise<T>,
+  opts: { deadlineAt: number; attempt?: number; now?: () => number },
+): Promise<T> {
+  return bounded(work, { deadlineAt: opts.deadlineAt, attempt: opts.attempt, now: opts.now } as ReadArgs);
 }
 
 /** Throws `summary_read_deadline` once `args.deadlineAt` has passed. */
@@ -269,7 +283,12 @@ export async function readSessionDigest(args: ReadArgs): Promise<SessionDigest> 
   // A read that crossed its deadline on its last step never returns a digest.
   checkDeadline(args);
   const { builder } = pass;
-  const digest = builder.finish();
+  // Cooperative: the envelope fold yields to the event loop so /healthz and the lease heartbeat keep
+  // answering, and the deadline is checked between steps as well as after.
+  const digest = await builder.finishCooperative(async () => { checkDeadline(args); await yieldLoop(); });
+  // finish() folds and sorts the whole input synchronously (an envelope session can be large): a read
+  // that crossed its deadline inside finalization never returns a digest either.
+  checkDeadline(args);
   // Only caps that make the counts lower bounds; turn sampling is `digest.userTurnsSampled`.
   if (pass.chunksSkipped > 0 || builder.namesDropped > 0)
     digest.input = {
