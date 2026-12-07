@@ -13,6 +13,7 @@ import {
   type CloudflareWorkerVersion,
 } from "../../../src/session-ingest/private-ingest-release.ts";
 import { privateIngestGithubGate } from "../../../scripts/private-ingest-release-github.ts";
+import { SCHEMA_RELEASE } from "../../../src/hoopdb/schema-release-contract.ts";
 
 const sha = "a".repeat(40), planRun = "90";
 const kmsKeyArn = "arn:aws:kms:us-east-1:000000000000:key/00000000-0000-0000-0000-000000000000";
@@ -261,7 +262,7 @@ test("live transition gate preserves baseline idempotency and requires an indepe
 });
 
 function githubFixture() {
-  const actor = { id: P.releaseActorGithubUserId, type: "User" };
+  const actor = { id: P.releaseActorGithubUserId, login: SCHEMA_RELEASE.dispatcher.login, type: "User" };
   const run = { id: 100, head_sha: sha, head_branch: "main", event: "workflow_dispatch", path: P.workflow,
     run_attempt: 1, actor, triggering_actor: actor, created_at: new Date().toISOString() };
   return {
@@ -316,6 +317,10 @@ test("GitHub gate requires exact main, green CI, exact Khaliq dispatch identity,
     (f) => { f.environment.protection_rules.push({ type: "required_reviewers" }); },
     (f) => { f.run.actor.id = 42; },
     (f) => { f.run.triggering_actor.id = 42; },
+    // Login pinned as well as id, and the plan must share the deploy's release actor.
+    (f) => { f.run.actor = { ...f.run.actor, login: "someone-else" }; },
+    (f) => { f.run.triggering_actor = { ...f.run.triggering_actor, login: "someone-else" }; },
+    (f) => { f.plan.actor = { type: "User", ...SCHEMA_RELEASE.automationDispatcher }; f.plan.triggering_actor = f.plan.actor; },
     (f) => { f.artifacts.artifacts = []; f.artifacts.total_count = 0; },
     (f) => { f.plan.head_sha = "b".repeat(40); },
   ];
@@ -341,4 +346,19 @@ test("workflow is CI-only and binds production credentials only after install", 
   expect(workflow.match(/bun scripts\/private-ingest-ci\.ts preflight/gu)).toHaveLength(2);
   expect(workflow.indexOf("run: rm -- docs/plans/cf-sessions-prod.custody-evidence.json"))
     .toBeLessThan(workflow.indexOf("- name: Download the exact prior plan"));
+});
+
+test("the automation account may deploy only with its own pinned login, id and type on both runs", async () => {
+  const bot = { type: "User", ...SCHEMA_RELEASE.automationDispatcher };
+  const botRun = () => { const f = githubFixture(); f.run.actor = bot; f.run.triggering_actor = bot; f.plan.actor = bot; f.plan.triggering_actor = bot; return f; };
+  expect((await privateIngestGithubGate(githubBase, githubGet(botRun()), true)).mode).toBe("deploy");
+  for (const mutate of [
+    (f: ReturnType<typeof githubFixture>) => { f.run.actor = { ...bot, login: "agentrelaybot2" }; },
+    (f: ReturnType<typeof githubFixture>) => { f.run.triggering_actor = { ...bot, type: "Bot" }; },
+    (f: ReturnType<typeof githubFixture>) => { f.plan.actor = { type: "User", ...SCHEMA_RELEASE.dispatcher }; f.plan.triggering_actor = f.plan.actor; },
+  ]) {
+    const f = botRun();
+    mutate(f);
+    await expect(privateIngestGithubGate(githubBase, githubGet(f), true)).rejects.toThrow();
+  }
 });

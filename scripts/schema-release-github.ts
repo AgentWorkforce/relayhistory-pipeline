@@ -97,7 +97,9 @@ export async function githubReleaseGate(
     run.run_attempt !== 1
   )
     refuse("release_run");
-  const trustedDispatcher = isPinnedOrAutomationDispatcher(run);
+  // The automation account is trusted for plan and apply only. Bootstrap (cluster-wide roles) stays human-only:
+  // Khaliq's grant names dispatching the workflow, and bootstrap was outside its stated scope.
+  const trustedDispatcher = input.mode === "bootstrap" ? isPinnedDispatcher(run) : isPinnedOrAutomationDispatcher(run);
   const gate = await requireProtectedEnvironment(get, base, P.environment, trustedDispatcher, {
     environment: "release_environment",
     branch: "release_environment_branch",

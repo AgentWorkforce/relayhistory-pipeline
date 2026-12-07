@@ -2205,3 +2205,24 @@ test("a pinned-dispatcher apply consumes only a plan run by the SAME pinned iden
   expect(await outcome(withActors(P.automationDispatcher, P.dispatcher))).toBe("release_plan_run");
   expect(await outcome(withActors(P.dispatcher, P.automationDispatcher))).toBe("release_plan_run");
 });
+
+test("bootstrap stays human-only: the automation account is not a trusted dispatcher for it", async () => {
+  const env = {
+    ...base,
+    RELEASE_MODE: "bootstrap",
+    RELEASE_PLAN_RUN: "90",
+    RELEASE_TARGET_GENERATION: targetGeneration,
+    RELEASE_APPROVAL: bootstrapApproval({ project: P.project, sha, target, targetSha, chainDigest: "c".repeat(64), willCreate: [admit], planRun: "90" }),
+  };
+  const by = (d: { login: string; id: number }) => {
+    const f = api();
+    f.env.protection_rules = [];
+    for (const r of [f.run, f.plan]) { r.actor = { type: "User", ...d }; r.triggering_actor = { type: "User", ...d }; }
+    return f;
+  };
+  const outcome = async (f: ReturnType<typeof api>) => {
+    try { return (await githubReleaseGate(env, get(f), true)).mode; } catch (e) { return (e as { code?: string }).code ?? "thrown"; }
+  };
+  expect(await outcome(by(P.dispatcher))).toBe("bootstrap");
+  expect(await outcome(by(P.automationDispatcher))).not.toBe("bootstrap");
+});
