@@ -862,6 +862,16 @@ describe("lambda adapter and configuration", () => {
   test("secret and floor parsing never echo values and refuse junk", () => {
     expect(() => parseReadApiSecret("not json")).toThrow("not JSON");
     expect(() => parseReadApiSecret(JSON.stringify({ supabase_url: "postgresql://x", clickhouse: { url: "u", user: "u" } }))).toThrow("clickhouse.password");
+    expect(() => parseReadApiSecret(JSON.stringify({
+      supabase_url: "postgresql://x",
+      work_groups_cursor_key: "short",
+      clickhouse: { url: "u", user: "u", password: "p", database: "d" },
+    }))).toThrow("work_groups_cursor_key is invalid");
+    expect(parseReadApiSecret(JSON.stringify({
+      supabase_url: "postgresql://x",
+      work_groups_cursor_key: "a-valid-work-groups-cursor-key-32-bytes",
+      clickhouse: { url: "u", user: "u", password: "p", database: "d" },
+    })).work_groups_cursor_key).toBe("a-valid-work-groups-cursor-key-32-bytes");
     try {
       parseReadApiSecret(JSON.stringify({ supabase_url: "mysql://hunter2", clickhouse: {} }));
     } catch (e) {
