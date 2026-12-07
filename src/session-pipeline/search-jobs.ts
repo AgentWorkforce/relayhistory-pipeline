@@ -26,8 +26,8 @@
  * which admits search-index writes only from the schema owner) and archiveSearchStage (archive_search_stage_v1,
  * EXECUTE to service_role only). The hosted evidence bootstrap has its own narrow runtime-only boundary,
  * work_group_evidence_catch_up_v1: it selects persisted bootstrap membership and emits the existing managed
- * publish-clock wake or the ordinary trusted-import pointer-clock wake with a hard per-call cap; it does not expose
- * queue DML or the global catchUpTick.
+ * publish-clock wake or the ordinary trusted-import pointer-clock wake with a hard enqueue cap and a sealed opaque
+ * keyset cursor; it does not expose queue/cursor DML or the global catchUpTick.
  */
 import { deadLetterId, isStageMessage, type StageMessage } from "@rhc/lib/pipeline/dlq.ts";
 import { pipelineEventKey } from "@rhc/lib/pipeline/events.ts";
@@ -54,7 +54,7 @@ export const SEARCH_JOB_MAX_ATTEMPTS = STAGE_REGISTRY[SEARCH_INDEX_STAGE].maxAtt
 export const SEARCH_JOBS_DEFAULT_CLAIM = 5;
 /** §6: scopes one catch-up tick visits. */
 export const SEARCH_CATCHUP_DEFAULT_PAGE = 500;
-/** Hosted evidence catch-up: conservative default and the RPC's hard per-call cap. */
+/** Hosted evidence catch-up: conservative default and the RPC's hard enqueue cap. */
 export const SEARCH_JOBS_EVIDENCE_CATCH_UP_DEFAULT_LIMIT = 100;
 export const SEARCH_JOBS_EVIDENCE_CATCH_UP_MAX_LIMIT = 500;
 export const SEARCH_JOBS_EVIDENCE_CATCH_UP_RETRY_HEADROOM = 16;
@@ -319,8 +319,9 @@ export interface EvidenceCatchUpSummary {
  * The SECURITY DEFINER RPC selects only persisted bootstrap members that are
  * still unready and performs the normal managed or trusted-import enqueue. The
  * limit caps enqueues; the server may inspect a fixed bounded retry headroom
- * when a candidate loses authority during revalidation. The runtime never
- * receives table DML or access to the owner-only catchUpTick below.
+ * when a candidate loses authority during revalidation. Its sealed cursor
+ * advances by opaque bootstrap ordinal only. The runtime never receives table
+ * DML or access to the owner-only catchUpTick below.
  */
 export async function catchUpWorkGroupEvidence(
   sql: SqlExecutor,

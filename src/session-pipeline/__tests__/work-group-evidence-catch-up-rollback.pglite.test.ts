@@ -50,10 +50,14 @@ test("evidence catch-up rollback is checksum/newest guarded and cleanly reapplie
   expect(await rollback(db)).toBe("accepted");
   expect((await db.query("SELECT to_regprocedure('sessions.work_group_evidence_catch_up_v1(integer)') IS NULL AS gone")).rows)
     .toEqual([{ gone: true }]);
+  expect((await db.query("SELECT to_regclass('sessions.work_group_evidence_catch_up_cursor') IS NULL AS gone")).rows)
+    .toEqual([{ gone: true }]);
   expect((await db.query("SELECT name FROM sessions.__96bulls_migrations WHERE name=$1", [STEP])).rows).toEqual([]);
 
   await db.exec(UP);
   await db.query("INSERT INTO sessions.__96bulls_migrations(name,sha256) VALUES($1,$2)", [STEP, SHA]);
   expect((await db.query("SELECT to_regprocedure('sessions.work_group_evidence_catch_up_v1(integer)') IS NOT NULL AS present")).rows)
+    .toEqual([{ present: true }]);
+  expect((await db.query("SELECT to_regclass('sessions.work_group_evidence_catch_up_cursor') IS NOT NULL AS present")).rows)
     .toEqual([{ present: true }]);
 });

@@ -25,7 +25,11 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
   afterAll(async () => { await head?.close(); });
 
   async function resetMarked(): Promise<{ run: string; epoch: string }> {
-    await db.exec("DELETE FROM sessions.pipeline_jobs WHERE stage='search-index'; DELETE FROM sessions.pipeline_dead_letters WHERE stage='search-index'; TRUNCATE sessions.work_group_evidence_bootstrap_members");
+    await db.exec(`DELETE FROM sessions.pipeline_jobs WHERE stage='search-index';
+      DELETE FROM sessions.pipeline_dead_letters WHERE stage='search-index';
+      TRUNCATE sessions.work_group_evidence_bootstrap_members;
+      UPDATE sessions.work_group_evidence_catch_up_cursor
+         SET created_at=NULL,run_id=NULL,member_no=NULL`);
     const run = crypto.randomUUID();
     const epoch = (await db.query<{ epoch: string }>(
       `UPDATE sessions.session_directory
@@ -89,6 +93,50 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
     }) };
   }
 
+  async function addAuthorityRefusedManaged(sessionId: string, ordinal: number): Promise<void> {
+    await addTrustedMarked(sessionId);
+    const generation = crypto.randomUUID();
+    const attempt = crypto.randomUUID();
+    const origin = `catchup-refused-${ordinal}`;
+    const key = `trusted/import/${sessionId}/manifest.json`;
+    await db.transaction(async (tx) => {
+      await tx.exec("SET LOCAL session_replication_role=replica");
+      const clone = (table: string, where: string, patch: Record<string, unknown>, args: unknown[] = []) => tx.query(
+        `INSERT INTO sessions.${table}
+         SELECT (jsonb_populate_record(NULL::sessions.${table},to_jsonb(t) || $1::jsonb)).*
+           FROM sessions.${table} AS t WHERE ${where}`,
+        [JSON.stringify(patch), ...args],
+      );
+      await clone("ingest_publication_generations",
+        "generation=(SELECT generation FROM sessions.ingest_publication_heads WHERE current_key=$2)", {
+          generation, prefix: `catchup-refused-${ordinal}-${generation}`,
+          origin_id: origin, state: "live",
+        }, [head.key]);
+      await clone("ingest_publication_attempts",
+        "attempt_token=(SELECT attempt_token FROM sessions.ingest_publication_images WHERE manifest_key=$2)", {
+          attempt_token: attempt, origin_id: origin,
+        }, [head.key]);
+      await clone("ingest_publication_images", "manifest_key=$2", {
+        attempt_token: attempt, generation, manifest_key: key,
+      }, [head.key]);
+      // reset_epoch is deliberately stale. Discovery can prove the live image
+      // and clock, but the fresh authority lock must refuse it.
+      await clone("ingest_publication_heads", "current_key=$2", {
+        origin_id: origin, source: `catchup-refused-source-${ordinal}`,
+        session_id: sessionId, physical_source: head.scope.harness,
+        physical_session: sessionId, machine_id: "trusted-machine",
+        generation, current_key: key, state: "live", reset_epoch: 99_000 + ordinal,
+      }, [head.key]);
+      await tx.query(
+        `UPDATE sessions.work_group_evidence_bootstrap_members
+            SET created_at='2026-01-01T00:00:00Z'::timestamptz
+                           + ($1::int * interval '1 second')
+          WHERE session_id=$2`,
+        [ordinal, sessionId],
+      );
+    });
+  }
+
   test("the runtime can enqueue one normal managed wake within the cap but direct queue DML and the owner catch-up remain 42501", async () => {
     const { epoch } = await resetMarked();
     const denied = await asRuntime(async () => ({
@@ -98,9 +146,12 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
       )),
       update: await codeOf(() => db.query("UPDATE sessions.pipeline_jobs SET attempts=0 WHERE stage='search-index'")),
       membership: await codeOf(() => db.query("UPDATE sessions.work_group_evidence_bootstrap_members SET erased=false")),
+      cursorRead: await codeOf(() => db.query("SELECT * FROM sessions.work_group_evidence_catch_up_cursor")),
+      cursor: await codeOf(() => db.query("UPDATE sessions.work_group_evidence_catch_up_cursor SET member_no=1")),
       ownerCatchUp: await codeOf(() => catchUpTick({ sql: db, pageSize: 1 })),
     }));
-    expect(denied).toEqual({ insert: "42501", update: "42501", membership: "42501", ownerCatchUp: "42501" });
+    expect(denied).toEqual({ insert: "42501", update: "42501", membership: "42501",
+      cursorRead: "42501", cursor: "42501", ownerCatchUp: "42501" });
 
     const summary = await asRuntime(() => catchUpWorkGroupEvidence(db, 1));
     expect(summary).toEqual({ visited: 1, enqueued: 1, skipped: 0 });
@@ -119,19 +170,19 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
 
   test("two concurrent calls coalesce to one same-epoch job, and both client and server enforce the hard enqueue cap", async () => {
     await resetMarked();
+    await addTrustedMarked("cursor-race-successor");
     await asRuntime(async () => {
       const [a, b] = await Promise.all([
         catchUpWorkGroupEvidence(db, 1),
         catchUpWorkGroupEvidence(db, 1),
       ]);
-      expect(a.enqueued + b.enqueued).toBeGreaterThanOrEqual(1);
-      expect(a.enqueued + b.enqueued).toBeLessThanOrEqual(2);
+      expect(a.enqueued + b.enqueued).toBe(2);
       expect(a.visited + b.visited).toBe(a.enqueued + b.enqueued);
       expect(a.skipped + b.skipped).toBe(0);
     });
     expect((await db.query<{ count: number }>(
       "SELECT count(*)::int AS count FROM sessions.pipeline_jobs WHERE stage='search-index'",
-    )).rows).toEqual([{ count: 1 }]);
+    )).rows).toEqual([{ count: 2 }]);
     await expect(catchUpWorkGroupEvidence(db, 0)).rejects.toThrow(/limit must be an integer from 1 to 500/);
     await expect(catchUpWorkGroupEvidence(db, 501)).rejects.toThrow(/limit must be an integer from 1 to 500/);
     expect(await asRuntime(() => codeOf(() => db.query(
@@ -272,7 +323,7 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
     )).rows).toEqual([{ count: 0 }]);
   }, 180_000);
 
-  test("a candidate that loses managed authority uses bounded retry headroom instead of pinning a limit-one call", async () => {
+  test("a retired managed generation is known stale and stays outside the cap", async () => {
     await resetMarked();
     const trusted = await addTrustedMarked("trusted-after-authority-loss");
     await db.query(
@@ -291,7 +342,7 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
     );
     try {
       expect(await asRuntime(() => catchUpWorkGroupEvidence(db, 1)))
-        .toEqual({ visited: 2, enqueued: 1, skipped: 1 });
+        .toEqual({ visited: 1, enqueued: 1, skipped: 0 });
       expect((await db.query<{ work_key: string }>(
         "SELECT work_key FROM sessions.pipeline_jobs WHERE stage='search-index'",
       )).rows).toEqual([{ work_key: trusted.workKey }]);
@@ -301,6 +352,37 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
         [generation],
       );
     }
+  }, 180_000);
+
+  test("the opaque cursor reaches a healthy eighteenth member after a fully refused window", async () => {
+    await resetMarked();
+    await db.query(
+      `DELETE FROM sessions.work_group_evidence_bootstrap_members
+        WHERE (org_id,workspace_id,harness,session_id)=($1,$2,$3,$4)`,
+      [head.scope.orgId, head.scope.workspaceId, head.scope.harness, head.scope.canonicalSessionId],
+    );
+    for (let n = 1; n <= 17; n++)
+      await addAuthorityRefusedManaged(`authority-refused-${n}`, n);
+    const healthy = await addTrustedMarked("healthy-eighteenth");
+    await db.query(
+      "UPDATE sessions.work_group_evidence_bootstrap_members SET created_at='2026-01-02T00:00:00Z' WHERE session_id=$1",
+      ["healthy-eighteenth"],
+    );
+
+    expect(await asRuntime(() => catchUpWorkGroupEvidence(db, 1)))
+      .toEqual({ visited: 17, enqueued: 0, skipped: 17 });
+    await db.query("INSERT INTO catch_up_xid_noise VALUES(1000)");
+    expect(await asRuntime(() => catchUpWorkGroupEvidence(db, 1)))
+      .toEqual({ visited: 1, enqueued: 1, skipped: 0 });
+    expect((await db.query<{ work_key: string }>(
+      "SELECT work_key FROM sessions.pipeline_jobs WHERE stage='search-index'",
+    )).rows).toEqual([{ work_key: healthy.workKey }]);
+    expect(await asRuntime(() => catchUpWorkGroupEvidence(db, 1)))
+      .toEqual({ visited: 0, enqueued: 0, skipped: 0 });
+    expect((await db.query<{ created_at: string | null; run_id: string | null; member_no: number | null }>(
+      `SELECT created_at::text,run_id::text,member_no
+         FROM sessions.work_group_evidence_catch_up_cursor`,
+    )).rows).toEqual([{ created_at: null, run_id: null, member_no: null }]);
   }, 180_000);
 
   test("a persistently unclocked managed scope does not consume the cap ahead of a healthy trusted import", async () => {
@@ -345,6 +427,25 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
       config: ["search_path=pg_catalog, pg_temp", "lock_timeout=250ms", "statement_timeout=15s"],
       public_exec: false,
       grantees: [RUNTIME],
+    });
+    const cursor = (await db.query<{
+      owner: string; rls: boolean; columns: string[]; ambient_grants: number;
+    }>(
+      `SELECT pg_get_userbyid(c.relowner) AS owner,c.relrowsecurity AS rls,
+              ARRAY(SELECT a.attname FROM pg_attribute AS a
+                     WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
+                     ORDER BY a.attnum) AS columns,
+              count(x.*) FILTER (WHERE x.grantee<>c.relowner)::int AS ambient_grants
+         FROM pg_class AS c
+         LEFT JOIN LATERAL aclexplode(c.relacl) AS x ON true
+        WHERE c.oid='sessions.work_group_evidence_catch_up_cursor'::regclass
+        GROUP BY c.oid,c.relowner,c.relrowsecurity`,
+    )).rows[0]!;
+    expect(cursor).toEqual({
+      owner: row.table_owner,
+      rls: true,
+      columns: ["singleton", "created_at", "run_id", "member_no"],
+      ambient_grants: 0,
     });
   });
 });

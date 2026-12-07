@@ -4,9 +4,30 @@
 -- import, when the explicit evidence bootstrap marked that directory row not
 -- ready. It never reopens the same epoch after its dead-letter boundary. It
 -- does not mark rows, clear membership, project evidence, or mutate any other
--- table. p_limit caps enqueues; a fixed sixteen-candidate retry headroom lets
--- a healthy scope progress past authority races while the total scan remains
--- capped at 500. The Lambda mode and its schedule remain default-off in code.
+-- table other than its sealed, opaque keyset cursor. p_limit caps enqueues; a
+-- fixed sixteen-candidate retry headroom bounds authority revalidation and the
+-- total scan remains capped at 500. The cursor advances past every visited
+-- window, so a refused prefix cannot strand healthy members, and stores no
+-- tenant/session identifier. The Lambda mode and schedule remain default-off.
+
+CREATE TABLE sessions.work_group_evidence_catch_up_cursor (
+  singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+  created_at timestamptz,
+  run_id uuid,
+  member_no smallint,
+  CHECK (
+    (created_at IS NULL AND run_id IS NULL AND member_no IS NULL)
+    OR
+    (created_at IS NOT NULL AND run_id IS NOT NULL
+      AND member_no BETWEEN 1 AND 500)
+  )
+);
+INSERT INTO sessions.work_group_evidence_catch_up_cursor DEFAULT VALUES;
+ALTER TABLE sessions.work_group_evidence_catch_up_cursor ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE sessions.work_group_evidence_catch_up_cursor
+  FROM PUBLIC, anon, authenticated, service_role,
+       search_consumer_runtime, bulls96_read_api,
+       bulls96_session_ingest, bulls96_session_ingest_seeder;
 
 CREATE FUNCTION sessions.work_group_evidence_catch_up_v1(p_limit integer)
 RETURNS TABLE (visited integer, enqueued integer, skipped integer)
@@ -17,6 +38,11 @@ SET statement_timeout = '15s'
 AS $catch_up$
 DECLARE
   candidate record;
+  v_cursor sessions.work_group_evidence_catch_up_cursor%ROWTYPE;
+  v_last_created_at timestamptz;
+  v_last_run_id uuid;
+  v_last_member_no smallint;
+  v_scan_limit integer;
   v_authority jsonb;
   v_authority_schema_generation text;
   v_head sessions.ingest_publication_heads%ROWTYPE;
@@ -36,6 +62,14 @@ BEGIN
     RAISE EXCEPTION USING ERRCODE='22023',
       MESSAGE='work group evidence catch-up: limit must be an integer from 1 to 500';
   END IF;
+
+  -- The sealed row serializes cursor movement across racing runtime calls.
+  -- Its position is an opaque bootstrap ordinal, never a tenant/session key.
+  SELECT * INTO STRICT v_cursor
+    FROM sessions.work_group_evidence_catch_up_cursor
+   WHERE singleton
+   FOR UPDATE;
+  v_scan_limit := least(500,p_limit+16);
 
   FOR candidate IN
     WITH marked AS MATERIALIZED (
@@ -89,6 +123,8 @@ BEGIN
           SELECT h.physical_session,h.machine_id,h.current_key,h.pointer_revision,
                  h.generation
             FROM sessions.ingest_publication_heads AS h
+            JOIN sessions.ingest_publication_generations AS g
+              ON g.generation=h.generation AND g.state='live'
             JOIN sessions.session_index AS p
               ON (p.org_id,p.workspace_id,p.harness,p.session_id,p.machine_id,
                   p.manifest_key,p.revision)=
@@ -155,6 +191,11 @@ BEGIN
                AND projected.trace_id IS NOT NULL
                AND projected.trace_id<>'00000000-0000-0000-0000-000000000000'::uuid
              END
+         AND (
+           v_cursor.created_at IS NULL
+           OR (projected.created_at,projected.run_id,projected.member_no)>
+              (v_cursor.created_at,v_cursor.run_id,v_cursor.member_no)
+         )
          AND NOT EXISTS (
            SELECT 1 FROM sessions.pipeline_jobs AS j
             WHERE j.stage='search-index'
@@ -174,11 +215,14 @@ BEGIN
               eligible.org_id,eligible.workspace_id,
               eligible.harness,eligible.session_id
      -- p_limit caps enqueues. Sixteen extra candidates are a fixed retry
-     -- budget for authority races between discovery and the fresh lock; they
-     -- add no cursor/state DML and the absolute server-side scan cap stays 500.
-     LIMIT least(500,p_limit+16)
+     -- budget for authority races between discovery and the fresh lock; the
+     -- opaque cursor is the only non-job DML and the absolute scan cap is 500.
+     LIMIT v_scan_limit
   LOOP
     v_visited := v_visited + 1;
+    v_last_created_at := candidate.created_at;
+    v_last_run_id := candidate.run_id;
+    v_last_member_no := candidate.member_no;
     IF candidate.epoch NOT BETWEEN 0 AND 9007199254740991
        OR position(chr(31) IN concat(candidate.org_id,candidate.workspace_id,
                                      candidate.harness,candidate.session_id)) > 0 THEN
@@ -397,6 +441,21 @@ BEGIN
     END;
     EXIT WHEN v_enqueued>=p_limit;
   END LOOP;
+
+  -- Reaching the end without filling the enqueue cap wraps the next tick to
+  -- the minimum. A full refused window advances to its last opaque member;
+  -- the following tick therefore starts after it. Enqueues and cursor motion
+  -- commit atomically in the caller's one transaction.
+  IF v_visited=0 OR (v_enqueued<p_limit AND v_visited<v_scan_limit) THEN
+    UPDATE sessions.work_group_evidence_catch_up_cursor
+       SET created_at=NULL,run_id=NULL,member_no=NULL
+     WHERE singleton;
+  ELSE
+    UPDATE sessions.work_group_evidence_catch_up_cursor
+       SET created_at=v_last_created_at,run_id=v_last_run_id,
+           member_no=v_last_member_no
+     WHERE singleton;
+  END IF;
 
   RETURN QUERY SELECT v_visited,v_enqueued,v_skipped;
 END
