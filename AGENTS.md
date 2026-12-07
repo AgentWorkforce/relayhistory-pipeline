@@ -91,9 +91,10 @@ There are two kinds of issuer:
   is its standing, for what its words name.
 
 **Code landing versus production operations.** Landing code and documentation
-needs an approval that names the change or its lane, plus the review and CI
-below. Each production operation is separate and needs an approval whose words
-name that operation and its target:
+needs NO owner approval: it needs only the review round and green CI in
+"Changes to `main`" above, and the lander lands it. Each production operation
+is separate and needs an approval whose words name that operation and its
+target:
 
 - deploys and promotions;
 - cloud resources;
@@ -103,7 +104,7 @@ name that operation and its target:
 - applying migrations to a real database;
 - CODEOWNERS or these approval rules.
 
-A landing approval never implies one. A `workflow_dispatch`, including the
+Landing a change never implies one. A `workflow_dispatch`, including the
 trusted ci.flow GitHub gate on a `ci/<sha>` snapshot, counts as named only when
 the words name it, for example "may run the ci.flow GitHub gate (ci.yml and
 pg-proof.yml)". Words that name only local CI do not cover a hosted dispatch.
