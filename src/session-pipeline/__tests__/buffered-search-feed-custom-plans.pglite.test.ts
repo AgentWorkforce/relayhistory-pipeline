@@ -34,6 +34,7 @@ const PAGE_KEYSET_DOWN = "supabase/rollbacks/20261105062350_buffered_search_feed
 const HISTORY_DOWN = "supabase/rollbacks/20261105062340_ingest_org_erasure_history.down.sql";
 const afterNativeKeyOff = async (db: PGlite) => {
   for (const migration of [
+    "20261206200000_ingest_bookkeeping_cleanup_pages",
     "20261206194818_coordination_advisor_dirty_workspaces",
     "20261205174330_publication_azure_gc",
     "20261205174329_publication_gc_origin",

@@ -28,6 +28,8 @@ const AZURE = [
   "upstream:20261205174330_publication_azure_gc.sql",
 ];
 const ADVISOR = "upstream:20261206194818_coordination_advisor_dirty_workspaces.sql";
+// The bookkeeping cleanup pages (20261206200000) sort after the advisor and are applied by the same upgrade.
+const CLEANUP = "upstream:20261206200000_ingest_bookkeeping_cleanup_pages.sql";
 const scratch = () => {
   const base = join(process.env.HOME ?? ".", ".agent-tmp", "tmp");
   mkdirSync(base, { recursive: true });
@@ -90,7 +92,7 @@ describe("Azure slots 174326/174327/174328/174329/174330: upgrade from a populat
     // The full upgrade preserves old rows and ledgers every planned slot after the main prefix.
     expect(afterLedger.filter((r) => beforeLedger.some((b) => b.name === r.name))).toEqual(beforeLedger);
     const planned = (await plan(LOCAL)).map((s) => s.name).filter((n) => n.startsWith("upstream:") && n > MAIN_TIP);
-    expect(planned.slice(0, AZURE.length + 1)).toEqual([...AZURE, ADVISOR]);
+    expect(planned.slice(0, AZURE.length + 2)).toEqual([...AZURE, ADVISOR, CLEANUP]);
     const added = afterLedger.filter((r) => !beforeLedger.some((b) => b.name === r.name)).map((r) => r.name);
     expect(added.filter((n) => n.startsWith("upstream:"))).toEqual(planned);
     for (const name of planned)
