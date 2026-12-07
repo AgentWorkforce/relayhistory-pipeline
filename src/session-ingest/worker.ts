@@ -127,11 +127,11 @@ import type { ReadBindgenArtifact } from "@rhc/lib/scrub-engine/bindgen-engine.t
 import { dbClientErrorFields } from "./db-error-class.ts";
 import { assertNoNeonEdge, neonExitProfile, NeonExitRefusal } from "../shared/neon-exit.ts";
 import { createIngestApp } from "./app.ts";
-import { httpAdmissionStoppedOrgs } from "./http-admission-stop.ts";
+import { HTTP_ADMISSION_STOPPED_BY_MARKER_VAR, httpAdmissionStoppedByMarker, httpAdmissionStoppedOrgs } from "./http-admission-stop.ts";
 import { CLAIM_LOCK_WAIT_MS_MAX, CLAIM_LOCK_WAIT_MS_MIN, sqlLedger } from "./ledger-sql.ts";
 import type { ReplicaMode, ReplicaSink, NeonReplicaMessage } from "./replica.ts";
 import { fanout, type FanoutMessage } from "./staging.ts";
-import { LOCK_RETRY_BUDGET_MS_MAX, LOCK_RETRY_BUDGET_MS_MIN, lockRetryBudgetRefusal, type StageLatencyFields } from "./deliver.ts";
+import { babysitterRoutingActive, IngestUnavailable, LOCK_RETRY_BUDGET_MS_MAX, LOCK_RETRY_BUDGET_MS_MIN, lockRetryBudgetRefusal, type StageLatencyFields } from "./deliver.ts";
 import type { WriteTarget } from "./writer.ts";
 import { routingFlag } from "./babysitter-retention.ts";
 import { createInflightLease, inflightLeaseMode, type InflightLease, type InflightLeaseMode } from "./inflight-lease.ts";
@@ -183,6 +183,8 @@ export interface IngestWorkerEnv {
   HYPERDRIVE_CONTROL_MIRROR?: { connectionString: string };
   /** Comma-separated org ids whose HTTP upload admission is stopped (http-admission-stop.ts). Unset: none. */
   INGEST_HTTP_ADMISSION_STOPPED_ORGS?: string;
+  /** Exact "true": a valid own marker also stops HTTP admission (http-admission-stop.ts). */
+  [HTTP_ADMISSION_STOPPED_BY_MARKER_VAR]?: string;
   /** off (default) | allowlist | on (upload-admission.ts): the ?uploadKey= admission status only. */
   HISTORY_UPLOAD_DIRECT?: string;
   /** HISTORY_UPLOAD_DIRECT=allowlist: comma-separated org:<id> / ws:<id>. */
@@ -362,8 +364,10 @@ export interface IngestSettings {
   uploadConsent?: Exclude<UploadConsentEnforcement, "off">;
   /** INGEST_S3_FENCE_MIRROR=on (decision 0005 "Controls"). Absent (the default): no S3 fence write. */
   s3FenceMirror?: true;
-  /** INGEST_HTTP_ADMISSION_STOPPED_ORGS (http-admission-stop.ts). Absent (the default): no org is stopped. */
+  /** Explicit HTTP admission stops (http-admission-stop.ts). */
   httpAdmissionStoppedOrgs?: ReadonlySet<string>;
+  /** Exact-true marker-based HTTP admission stops. Defaults to off. */
+  httpAdmissionStoppedByMarker?: true;
   /** INGEST_CONTROL_MIRROR_ROLE=on, with s3FenceMirror and HYPERDRIVE_CONTROL_MIRROR. Absent (the default): off. */
   controlMirrorRole?: true;
 }
@@ -502,6 +506,7 @@ export async function ingestSettings(env: IngestWorkerEnv): Promise<IngestSettin
     ...(uploadConsent !== "off" ? { uploadConsent } : {}),
     ...(fenceMirror ? { s3FenceMirror: true as const } : {}),
     ...(stoppedOrgs ? { httpAdmissionStoppedOrgs: stoppedOrgs } : {}),
+    ...(env[HTTP_ADMISSION_STOPPED_BY_MARKER_VAR] === "true" ? { httpAdmissionStoppedByMarker: true as const } : {}),
     ...(controlMirrorRole ? { controlMirrorRole: true as const } : {}),
   };
 }
@@ -658,12 +663,18 @@ export function ingestApp(env: IngestWorkerEnv, settings: IngestSettings, run: R
   if (settings.babysitterRetention && replica) log.warn("babysitter retention routing inactive", { error_code: "replica_on" });
   if (settings.babysitterRetention && settings.subrequestCap === undefined) log.warn("babysitter retention routing inactive", { error_code: "subrequest_cap_unset" });
   if (settings.babysitterRetention && settings.retentionGeneration === undefined) log.warn("babysitter retention routing inactive", { error_code: "generation_unset" });
+  const delivery = deliverDepsFor(settings, run, target, replica);
+  // A zero cap disables retention routing. Refuse admission if the marker GET would consume its last subrequest.
+  const markerBudgetExhausted = delivery.subrequestCap === 1 && babysitterRoutingActive(delivery);
+  if (settings.httpAdmissionStoppedByMarker && delivery.subrequestCap !== undefined && !markerBudgetExhausted) {
+    delivery.subrequestCap = Math.max(0, delivery.subrequestCap - 1);
+  }
   return createIngestApp({
     custodySource,
     privacyAuthority,
     signingKey: settings.signingKey,
     deliver: {
-      ...deliverDepsFor(settings, run, target, replica),
+      ...delivery,
       // HTTP path only: the admission queue consumer keeps one call per stage and its own queue retry.
       ...(settings.lockRetryBudgetMs !== undefined ? { lockRetryBudgetMs: settings.lockRetryBudgetMs } : {}),
       fanout: (messages) => env.INGEST_FANOUT!.sendBatch(messages.map((body) => ({ body }))),
@@ -677,6 +688,12 @@ export function ingestApp(env: IngestWorkerEnv, settings: IngestSettings, run: R
     ...(settings.sessionErase ? { sessionErase: settings.sessionErase } : {}),
     ...(settings.uploadDirect ? { uploadDirect: settings.uploadDirect } : {}),
     ...(settings.httpAdmissionStoppedOrgs ? { httpAdmissionStoppedOrgs: settings.httpAdmissionStoppedOrgs } : {}),
+    ...(settings.httpAdmissionStoppedByMarker
+      ? { httpAdmissionStoppedByMarker: async (orgId: string) => {
+        if (markerBudgetExhausted) throw new IngestUnavailable("http_admission", "http_admission_marker_budget_exhausted");
+        return httpAdmissionStoppedByMarker(target.store, target.keyRoot, orgId);
+      } }
+      : {}),
     ...(settings.uploadConsent ? { uploadConsent: { enforcement: settings.uploadConsent, store: sqlUploadConsentStore(run) } } : {}),
     ...(settings.turnFenceRegister ? { turnFenceRegister: true as const } : {}),
     ...(settings.inflightLease ? { inflightLease: { mode: settings.inflightLease, lease: inflightLeaseForIsolate() } } : {}),
