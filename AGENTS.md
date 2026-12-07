@@ -90,8 +90,8 @@ There are two kinds of issuer:
 - A deemed owner deciding in its own right states its decision; the authority
   is its standing, for what its words name.
 
-**Code landing versus production operations.** Landing code and documentation
-needs NO owner approval: it needs only the review round and green CI in
+**Code landing versus production operations.** Landing routine code and
+documentation needs NO owner approval: it needs only the review round and green CI in
 "Changes to `main`" above, and the lander lands it. Each production operation
 is separate and needs an approval whose words name that operation and its
 target:

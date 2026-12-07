@@ -84,9 +84,8 @@ reviews of the same change are not the process.
 
 Landing is code and documentation only. Deploys, cloud resources, credentials,
 IAM changes, deletes and applying migrations to a real database each need a
-separate owner approval whose words name that operation and its target, under
-the same verified-authority rule as landing (AGENTS.md, "Owner authority"),
-however green a change is.
+separate owner approval whose words name that operation and its target, as
+AGENTS.md "Owner authority" defines, however green a change is.
 
 `land.config.json` names the review flows, the CI flow, the base branch and the
 runner's commands and setup for the lander. Its paths (`reviewFlows`, `ciFlow`,
