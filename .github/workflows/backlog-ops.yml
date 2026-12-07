@@ -27,13 +27,17 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && format('backlog ops {0
 # default_transaction_read_only=on and a READ ONLY transaction. Its session id is the dry environment's SECRET
 # SESSION_PRESENCE_SESSION, set by the owner before the dispatch and removed after it, passed only to the tool step
 # and only for this mode; it never reaches argv, a log line or the receipt (docs/backlog-ops-workflow.md).
+# verify-dry is DRY ONLY (no verify-execute exists or is accepted): the drain tool's read-only record-level proof
+# (scripts/buffered-drain.ts --verify) over the scope's orgs, with the dry role and no key, no database and no
+# baseline (fail closed); its receipt is counts only. drain-execute with verify_after=on runs the same proof against a
+# snapshot taken right before the drain and binds its verdict into the drain's receipt (verified).
 # Push and pull_request run only the credential-free tests (no secrets, no environment).
 on:
   workflow_dispatch:
     inputs:
       mode:
         type: choice
-        options: [backfill-dry, backfill-execute, export-dry, export-execute, drain-dry, drain-execute, presence-dry, backfill-refresh-dry, backfill-refresh-execute, backfill-catchup-dry, backfill-catchup-execute, marker-dry, marker-execute]
+        options: [backfill-dry, backfill-execute, export-dry, export-execute, drain-dry, drain-execute, presence-dry, backfill-refresh-dry, backfill-refresh-execute, backfill-catchup-dry, backfill-catchup-execute, marker-dry, marker-execute, verify-dry]
         default: backfill-dry
         required: true
       sha:
@@ -60,6 +64,10 @@ on:
         description: 'Drain modes only - "on" passes --rematerialize (recovery of a drain that ran before materialization; the execute''s DRY must have it too, and its confirmation ends with REMATERIALIZE); empty otherwise'
         type: string
         default: ""
+      verify_after:
+        description: 'drain-execute only - "on" passes --verify-after (the record-level proof against a pre-drain canonical snapshot; not with max_objects; the confirmation ends with VERIFY_AFTER and the receipt records verify_after and verified); empty otherwise'
+        type: string
+        default: ""
       max_objects:
         description: Drain modes only - per-run object budget (empty = unbounded)
         type: string
@@ -73,7 +81,7 @@ on:
         type: string
         default: ""
       confirmation:
-        description: 'Execute: <MODE uppercase> <sha> DRY <dry_run> [BACKFILL <backfill_run>] [FULL <full_backfill_run>] [EXPORT <export_run>] (catch-up: BACKFILL-CATCHUP-EXECUTE <sha> DRY <dry_run> FULL <full_backfill_run>; marker: MARKER-EXECUTE <sha> DRY <dry_run> BACKFILL <backfill_run> FULL <full_backfill_run> ATTEST <scope id from the marker-dry receipt> worker_http_admission_off,control_mirror_on). Dry modes: empty'
+        description: 'Execute: <MODE uppercase> <sha> DRY <dry_run> [BACKFILL <backfill_run>] [FULL <full_backfill_run>] [EXPORT <export_run>] [REMATERIALIZE] [VERIFY_AFTER] (catch-up: BACKFILL-CATCHUP-EXECUTE <sha> DRY <dry_run> FULL <full_backfill_run>; marker: MARKER-EXECUTE <sha> DRY <dry_run> BACKFILL <backfill_run> FULL <full_backfill_run> ATTEST <scope id from the marker-dry receipt> worker_http_admission_off,control_mirror_on). Dry modes: empty'
         type: string
         default: ""
   pull_request:
@@ -148,6 +156,7 @@ env:
   BACKLOG_OPS_FULL_BACKFILL_RUN: ${{ inputs.full_backfill_run }}
   BACKLOG_OPS_MAX_OBJECTS: ${{ inputs.max_objects }}
   BACKLOG_OPS_REMATERIALIZE: ${{ inputs.rematerialize }}
+  BACKLOG_OPS_VERIFY_AFTER: ${{ inputs.verify_after }}
   BACKLOG_OPS_SLOTS_READ: ${{ inputs.slots_read }}
   BACKLOG_OPS_SLOT_PACE_MS: ${{ inputs.slot_pace_ms }}
   BACKLOG_OPS_CONFIRMATION: ${{ inputs.confirmation }}

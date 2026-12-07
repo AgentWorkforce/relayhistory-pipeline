@@ -97,9 +97,9 @@ const dispatchEnv = (mode: BacklogOpsMode, extra: Record<string, string> = {}) =
 
 // ---- dispatch ----
 
-test("thirteen modes (presence dry only; the backfill refresh's and catch-up's own two; the marker's two); executes are enabled, and refuse before anything else while disabled", () => {
+test("fourteen modes (presence and verify dry only; the backfill refresh's and catch-up's own two; the marker's two); executes are enabled, and refuse before anything else while disabled", () => {
   expect([...BACKLOG_OPS_MODES]).toEqual(["backfill-dry", "backfill-execute", "export-dry", "export-execute", "drain-dry", "drain-execute", "presence-dry",
-    "backfill-refresh-dry", "backfill-refresh-execute", "backfill-catchup-dry", "backfill-catchup-execute", "marker-dry", "marker-execute"]);
+    "backfill-refresh-dry", "backfill-refresh-execute", "backfill-catchup-dry", "backfill-catchup-execute", "marker-dry", "marker-execute", "verify-dry"]);
   expect(BACKLOG_OPS_EXECUTE_ENABLED).toBe(true);
   for (const mode of BACKLOG_OPS_MODES) {
     const exec = mode.endsWith("-execute");
@@ -215,7 +215,7 @@ test("target variables are shape-checked: key in region, roles in the key's acco
 test("argv is fixed: no org unless scoped, never a checkpoint or start key; dry runs omit the key; execute names it; drain gets no database", () => {
   const t = backlogOpsTarget(target);
   // presence-dry's argv has its own test (session-presence.test.ts); the marker's too (scoped only, below).
-  for (const mode of BACKLOG_OPS_MODES.filter((m) => !m.startsWith("presence-") && !m.startsWith("marker-"))) {
+  for (const mode of BACKLOG_OPS_MODES.filter((m) => !m.startsWith("presence-") && !m.startsWith("marker-") && !m.startsWith("verify-"))) {
     const d = backlogOpsDispatch(dispatchEnv(mode, mode.startsWith("drain") ? { BACKLOG_OPS_MAX_OBJECTS: "500" } : {}), true);
     const spec = backlogOpsToolArgs(d, t, undefined, mode.startsWith("backfill-catchup-") ? SINCE : null);
     const exec = mode.endsWith("-execute");
@@ -634,7 +634,7 @@ test("workflow: the proof job runs the presence tests, and every presence file i
 test("workflow: dispatch inputs, gates, one credential step, OIDC, protected vars, counts-only receipt, one op at a time", () => {
   const yml = readFileSync(fileURLToPath(new URL("../../../" + BACKLOG_OPS_WORKFLOW, import.meta.url)), "utf8");
   const code_ = yml.split("\n").filter((l) => !l.trimStart().startsWith("#")).join("\n");
-  expect(yml).toContain("options: [backfill-dry, backfill-execute, export-dry, export-execute, drain-dry, drain-execute, presence-dry, backfill-refresh-dry, backfill-refresh-execute, backfill-catchup-dry, backfill-catchup-execute, marker-dry, marker-execute]");
+  expect(yml).toContain("options: [backfill-dry, backfill-execute, export-dry, export-execute, drain-dry, drain-execute, presence-dry, backfill-refresh-dry, backfill-refresh-execute, backfill-catchup-dry, backfill-catchup-execute, marker-dry, marker-execute, verify-dry]");
   // The FULL binding: an input, its env, and its receipt downloaded (drain-execute with FULL, a catch-up) before the tool step.
   expect(yml).toContain("BACKLOG_OPS_FULL_BACKFILL_RUN: ${{ inputs.full_backfill_run }}");
   expect(yml).toContain("BACKLOG_OPS_SLOTS_READ: ${{ inputs.slots_read }}");
@@ -1359,7 +1359,7 @@ test("workflow: Path B comes from a secret and a variable for export and drain m
   expect(yml).not.toContain("vars.BACKLOG_OPS_NO_HEAD_PARITY_ORGS");
   expect(yml).not.toMatch(/inputs\.[a-z_]*(parity|head)/u);
   const inputs = yml.slice(yml.indexOf("    inputs:"), yml.indexOf("  pull_request:"));
-  expect(inputs.match(/^      [a-z_]+:$/gmu)?.length).toBe(11); // 10 + rematerialize (T97 gap a)
+  expect(inputs.match(/^      [a-z_]+:$/gmu)?.length).toBe(12); // 10 + rematerialize (T97 gap a) + verify_after
 });
 
 // ---- marker: marker-dry / marker-execute (the no-hold fence-authority marker, after the catch-up, before the drain) ----
@@ -1663,4 +1663,79 @@ test("the workflow passes the rematerialize input to the gate (and nowhere else)
   const yml = readFileSync(fileURLToPath(new URL("../../../.github/workflows/backlog-ops.yml", import.meta.url)), "utf8");
   expect(yml).toContain("      rematerialize:\n");
   expect(yml.match(/BACKLOG_OPS_REMATERIALIZE: \$\{\{ inputs\.rematerialize \}\}/g)?.length).toBe(1);
+});
+
+// ---- verify (T97 gap b): the drain's record-level proof through the workflow ----
+test("verify-dry: dry only, the dry role and environment, read-only argv with no key or budget, the ledger routed, no database", () => {
+  const t = backlogOpsTarget(target);
+  const d = backlogOpsDispatch(dispatchEnv("verify-dry"), true);
+  expect(backlogOpsEnvironment("verify-dry")).toBe(BACKLOG_OPS_DRY_ENVIRONMENT);
+  expect(backlogOpsRole(d, t)).toBe(target.BACKLOG_OPS_DRY_ROLE_ARN);
+  expect(backlogOpsToolArgs(d, t)).toEqual({ script: "scripts/buffered-drain.ts", args: ["--verify", "--bucket", target.BACKLOG_OPS_BUCKET, "--region", "us-east-1"], needsDb: false });
+  expect(backlogOpsToolArgs(d, t, { orgs: [ORG1], id: "x" }).args).toEqual(["--verify", "--bucket", target.BACKLOG_OPS_BUCKET, "--region", "us-east-1", "--org", ORG1]);
+  // The proof reads the revision index, which may live in the relocated ledger bucket.
+  const ledger = { bucket: "example-ledger-bucket", region: "eu-west-1" };
+  expect(backlogOpsLedgerEnv(d, ledger)).toEqual({ INGEST_LEDGER_HOME_GUARD: "on", INGEST_LEDGER_BUCKET: ledger.bucket, INGEST_LEDGER_REGION: ledger.region });
+  expect(backlogOpsLedgerId(d, ledger)).toMatch(/^ledger_[0-9a-f]{32}$/u);
+  // No execute exists; it refuses with its own code before anything else, even while executes are dormant.
+  for (const enabled of [true, false]) expect(codeSync(() => backlogOpsDispatch({ BACKLOG_OPS_MODE: "verify-execute", BACKLOG_OPS_SHA: sha }, enabled))).toBe("backlog_ops_verify_dry_only");
+  expect(codeSync(() => backlogOpsDispatch({ BACKLOG_OPS_MODE: "presence-execute", BACKLOG_OPS_SHA: sha }, true))).toBe("backlog_ops_presence_dry_only");
+  // It binds nothing and takes none of the drain's options.
+  for (const [k, v, code] of [["BACKLOG_OPS_DRY_RUN", DRY, "backlog_ops_dry_run"], ["BACKLOG_OPS_MAX_OBJECTS", "5", "backlog_ops_max_objects"],
+    ["BACKLOG_OPS_REMATERIALIZE", "on", "backlog_ops_rematerialize"], ["BACKLOG_OPS_VERIFY_AFTER", "on", "backlog_ops_verify_after"],
+    ["BACKLOG_OPS_CONFIRMATION", "VERIFY-DRY", "backlog_ops_confirmation"]] as const)
+    expect(codeSync(() => backlogOpsDispatch(dispatchEnv("verify-dry", { [k]: v }), true))).toBe(code);
+  // Its receipt is the tool's counts-only summary.
+  const out = JSON.stringify({ mode: "verify", verify: { ok: false, orgs: 1, orgs_failed: 1, baseline: false, exact: 3, counts: { missing: 2, unexpected: 0 } } });
+  expect(backlogOpsReceipt(d, "9", 1, out).summary).toEqual(JSON.parse(out));
+});
+
+test("verify_after: drain-execute only, exactly 'on', never with max_objects; typed, on the argv, and its verdict bound into the receipt", () => {
+  const t = backlogOpsTarget(target);
+  const plain = `DRAIN-EXECUTE ${sha} DRY ${DRY} BACKFILL ${BACKFILL} EXPORT ${EXPORT}`;
+  const on = (mode: BacklogOpsMode, v: string, extra: Record<string, string> = {}) =>
+    codeSync(() => backlogOpsDispatch(dispatchEnv(mode, { BACKLOG_OPS_VERIFY_AFTER: v, ...extra }), true));
+  expect(on("drain-execute", "on", { BACKLOG_OPS_CONFIRMATION: `${plain} VERIFY_AFTER` })).toBeNull();
+  expect(on("drain-execute", "on", { BACKLOG_OPS_CONFIRMATION: plain })).toBe("backlog_ops_confirmation");
+  for (const v of ["ON", "true", "1", " on", "on "]) expect(on("drain-execute", v, { BACKLOG_OPS_CONFIRMATION: `${plain} VERIFY_AFTER` })).toBe("backlog_ops_verify_after");
+  for (const mode of ["drain-dry", "backfill-dry", "export-execute", "marker-dry", "presence-dry"] as BacklogOpsMode[]) expect(on(mode, "on")).toBe("backlog_ops_verify_after");
+  expect(on("drain-execute", "on", { BACKLOG_OPS_MAX_OBJECTS: "10", BACKLOG_OPS_CONFIRMATION: `${plain} VERIFY_AFTER` })).toBe("backlog_ops_verify_after");
+  // With rematerialize too: both typed, in that order.
+  expect(on("drain-execute", "on", { BACKLOG_OPS_REMATERIALIZE: "on", BACKLOG_OPS_CONFIRMATION: `${plain} REMATERIALIZE VERIFY_AFTER` })).toBeNull();
+  const d = backlogOpsDispatch(dispatchEnv("drain-execute", { BACKLOG_OPS_VERIFY_AFTER: "on", BACKLOG_OPS_CONFIRMATION: `${plain} VERIFY_AFTER` }), true);
+  expect(backlogOpsToolArgs(d, t).args).toContain("--verify-after");
+  const drained = { mode: "execute", listed: 2, objects: { drained: 2 } };
+  const pass = backlogOpsReceipt(d, "9", 0, JSON.stringify({ ...drained, verify: { ok: true, orgs: 1, orgs_failed: 0, exact: 4, counts: { missing: 0 } } }));
+  expect(pass).toMatchObject({ verify_after: true, verified: true, exitCode: 0 });
+  // A failed proof (the tool exits 1), a missing one, or a refused run: never verified.
+  expect(backlogOpsReceipt(d, "9", 1, JSON.stringify({ ...drained, verify: { ok: false, orgs: 1, orgs_failed: 1, counts: { missing: 2 } } }))).toMatchObject({ verify_after: true, verified: false });
+  expect(backlogOpsReceipt(d, "9", 0, JSON.stringify(drained))).toMatchObject({ verify_after: true, verified: false });
+  expect(backlogOpsReceipt(d, "9", 1, JSON.stringify({ refused: "chunk_invalid" }))).toMatchObject({ verify_after: true, verified: false });
+  // Off: argv, receipt and confirmation byte-identical to before.
+  const off = backlogOpsDispatch(dispatchEnv("drain-execute"), true);
+  expect(off.confirmation).toBe(plain);
+  expect(backlogOpsToolArgs(off, t).args).not.toContain("--verify-after");
+  const offReceipt = backlogOpsReceipt(off, "9", 0, JSON.stringify(drained));
+  expect("verify_after" in offReceipt || "verified" in offReceipt).toBe(false);
+});
+
+test("the workflow offers verify-dry and passes the verify_after input to the gate (and nowhere else)", () => {
+  const yml = readFileSync(fileURLToPath(new URL("../../../.github/workflows/backlog-ops.yml", import.meta.url)), "utf8");
+  expect(yml).toContain("      verify_after:\n");
+  expect(yml.match(/BACKLOG_OPS_VERIFY_AFTER: \$\{\{ inputs\.verify_after \}\}/g)?.length).toBe(1);
+  // verify-dry gets no database URL, no presence session, no Path B and no re-arm configuration (none of its prefixes match).
+  for (const l of yml.split("\n").filter((l) => /^\s+(SUPABASE_MIGRATION_OWNER_URL|SESSION_PRESENCE_SESSION|BACKLOG_OPS_NO_HEAD_PARITY_|BACKLOG_OPS_REARM_)/u.test(l)))
+    expect(l).not.toMatch(/verify/u);
+});
+
+test("verify-dry's child: no database (refused if given), no stdin, the guard on, the drain tool in --verify mode", () => {
+  const env = { ...target, PATH: "/usr/bin", HOME: "/h", GITHUB_TOKEN: "ghs_x" };
+  const aws = { accessKeyId: "ASIAEXAMPLEEXAMPLE", secretAccessKey: "s", sessionToken: "t" };
+  const d = backlogOpsDispatch(dispatchEnv("verify-dry"));
+  expect(codeSync(() => backlogOpsChildSpawn(env, d, aws, "postgresql://x"))).toBe("backlog_ops_db_binding");
+  const child = backlogOpsChildSpawn(env, d, aws, null);
+  expect(child.input).toBeNull();
+  expect(child.args[0]).toEndWith("scripts/buffered-drain.ts");
+  expect(child.args.slice(1)).toEqual(["--verify", "--bucket", target.BACKLOG_OPS_BUCKET, "--region", "us-east-1"]);
+  expect(Object.keys(child.env).sort()).toEqual(["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "HOME", "INGEST_LEDGER_HOME_GUARD", "PATH"]);
 });

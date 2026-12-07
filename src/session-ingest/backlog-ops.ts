@@ -139,7 +139,7 @@ export const BACKLOG_OPS_WORKFLOW = ".github/workflows/backlog-ops.yml";
 export const BACKLOG_OPS_MODES = [
   "backfill-dry", "backfill-execute", "export-dry", "export-execute", "drain-dry", "drain-execute", "presence-dry",
   "backfill-refresh-dry", "backfill-refresh-execute", "backfill-catchup-dry", "backfill-catchup-execute",
-  "marker-dry", "marker-execute",
+  "marker-dry", "marker-execute", "verify-dry",
 ] as const;
 export type BacklogOpsMode = (typeof BACKLOG_OPS_MODES)[number];
 /** The backfill's fences+ownership refresh (its tool is `backfill`; see the header). */
@@ -159,9 +159,14 @@ export const BACKLOG_OPS_FINGERPRINT_FIELDS = [
   "revisions_count", "revisions_max_updated_ms", "revisions_hash", "ownership_count", "ownership_hash",
   "slots_owned_count", "slots_revision_sum", "slots_hash",
 ] as const;
-export type BacklogOpsTool = "backfill" | "export" | "drain" | "presence" | "marker";
-/** Tools with a dry mode only: no `<tool>-execute` exists, is accepted or can be enabled. */
-export const BACKLOG_OPS_DRY_ONLY_TOOLS: readonly BacklogOpsTool[] = ["presence"];
+export type BacklogOpsTool = "backfill" | "export" | "drain" | "presence" | "marker" | "verify";
+/**
+ * Tools with a dry mode only: no `<tool>-execute` exists, is accepted or can be enabled. `verify` is the drain's
+ * read-only record-level proof (scripts/buffered-drain.ts --verify): it writes nothing, so it has no execute.
+ */
+export const BACKLOG_OPS_DRY_ONLY_TOOLS: readonly BacklogOpsTool[] = ["presence", "verify"];
+/** A dry-only tool's execute: `backlog_ops_<tool>_dry_only` (presence's code unchanged). */
+const dryOnlyCode = (tool: string) => `backlog_ops_${tool}_dry_only`;
 /** The receipt artifact of every run (retention 30 days) and its single file. */
 export const BACKLOG_OPS_RECEIPT_ARTIFACT = "backlog-ops-receipt";
 export const BACKLOG_OPS_RECEIPT_FILE = "backlog-ops-receipt.json";
@@ -258,17 +263,26 @@ export interface BacklogOpsDispatch {
    * and confirmation byte-identical to before. A drain-execute's DRY must have recorded the same setting.
    */
   rematerialize?: boolean;
+  /**
+   * drain-execute only (BACKLOG_OPS_VERIFY_AFTER, input verify_after = "on"): pass --verify-after, the record-level proof
+   * against a pre-drain canonical snapshot (buffered-drain.ts). Refused with max_objects (a bounded drain leaves stages
+   * undrained). Its confirmation ends with VERIFY_AFTER and its receipt records verify_after and the proof's verdict
+   * (`verified`). Absent or false: argv, receipt and confirmation byte-identical to before.
+   */
+  verifyAfter?: boolean;
   confirmation: string;
 }
 
 /** The typed binding an execute must carry, exactly. */
 export function backlogOpsConfirmation(d: Pick<BacklogOpsDispatch, "mode" | "sha" | "dryRun" | "backfillRun" | "exportRun"> &
-  Partial<Pick<BacklogOpsDispatch, "fullBackfillRun" | "attestScope" | "rematerialize">>): string {
+  Partial<Pick<BacklogOpsDispatch, "fullBackfillRun" | "attestScope" | "rematerialize" | "verifyAfter">>): string {
   return [d.mode.toUpperCase(), d.sha, "DRY", d.dryRun,
     ...(d.backfillRun ? ["BACKFILL", d.backfillRun] : []), ...(d.fullBackfillRun ? ["FULL", d.fullBackfillRun] : []),
     ...(d.exportRun ? ["EXPORT", d.exportRun] : []),
     // The rematerialize recovery is typed by the dispatcher too (a drain-execute only).
     ...(d.rematerialize === true && d.mode === "drain-execute" ? ["REMATERIALIZE"] : []),
+    // So is the post-drain proof.
+    ...(d.verifyAfter === true && d.mode === "drain-execute" ? ["VERIFY_AFTER"] : []),
     // The marker's deployment attestations, typed by the dispatcher (fence-authority-marker.ts MARKER_ATTESTATIONS).
     ...(d.mode === "marker-execute" ? ["ATTEST", d.attestScope ?? "", MARKER_ATTEST_CLAUSE] : [])].join(" ");
 }
@@ -280,12 +294,12 @@ export function backlogOpsDispatch(
 ): BacklogOpsDispatch {
   const mode = env.BACKLOG_OPS_MODE ?? "", sha = env.BACKLOG_OPS_SHA ?? "";
   // A dry-only tool's execute is not a mode: refused with its own code, before the dormant switch is even read.
-  if (BACKLOG_OPS_DRY_ONLY_TOOLS.some((t) => mode === `${t}-execute`)) refuse("backlog_ops_presence_dry_only");
+  for (const t of BACKLOG_OPS_DRY_ONLY_TOOLS) if (mode === `${t}-execute`) refuse(dryOnlyCode(t));
   const dryRun = env.BACKLOG_OPS_DRY_RUN ?? "", backfillRun = env.BACKLOG_OPS_BACKFILL_RUN ?? "",
     exportRun = env.BACKLOG_OPS_EXPORT_RUN ?? "", maxObjects = env.BACKLOG_OPS_MAX_OBJECTS ?? "",
     fullBackfillRun = env.BACKLOG_OPS_FULL_BACKFILL_RUN ?? "", confirmation = env.BACKLOG_OPS_CONFIRMATION ?? "",
     slotsReadRaw = env.BACKLOG_OPS_SLOTS_READ ?? "", slotPaceRaw = env.BACKLOG_OPS_SLOT_PACE_MS ?? "",
-    rematerializeRaw = env.BACKLOG_OPS_REMATERIALIZE ?? "";
+    rematerializeRaw = env.BACKLOG_OPS_REMATERIALIZE ?? "", verifyAfterRaw = env.BACKLOG_OPS_VERIFY_AFTER ?? "";
   if (!(BACKLOG_OPS_MODES as readonly string[]).includes(mode) || !SHA40.test(sha)) refuse("backlog_ops_inputs");
   const m = mode as BacklogOpsMode, tool = toolOf(m), execute = isExecute(m);
   if (execute && enabled !== true) refuse("backlog_ops_dormant");
@@ -313,6 +327,9 @@ export function backlogOpsDispatch(
   // "on" (exactly) or empty, and "on" only for the drain's modes.
   if (!(rematerializeRaw === "" || (rematerializeRaw === "on" && tool === "drain"))) refuse("backlog_ops_rematerialize");
   const rematerialize = rematerializeRaw === "on";
+  // "on" (exactly) or empty; "on" only for drain-execute, and never with a bounded drain.
+  if (!(verifyAfterRaw === "" || (verifyAfterRaw === "on" && m === "drain-execute" && budget === null))) refuse("backlog_ops_verify_after");
+  const verifyAfter = verifyAfterRaw === "on";
   const runs = [dryRun, backfillRun, exportRun, fullBackfillRun].filter((r) => r !== "");
   if (new Set(runs).size !== runs.length) refuse("backlog_ops_bindings");
   // marker-execute: the ATTEST clause's scope id, read from the confirmation (the gate has no scope secret); the whole
@@ -325,7 +342,7 @@ export function backlogOpsDispatch(
   }
   const d: BacklogOpsDispatch = { mode: m, sha, dryRun: execute ? dryRun : null, backfillRun: wantsBackfill ? backfillRun : null,
     exportRun: wantsExport ? exportRun : null, fullBackfillRun: fullBackfillRun === "" ? null : fullBackfillRun, maxObjects: budget, slotsRead, slotPaceMs,
-    attestScope, confirmation, ...(rematerialize ? { rematerialize: true } : {}) };
+    attestScope, confirmation, ...(rematerialize ? { rematerialize: true } : {}), ...(verifyAfter ? { verifyAfter: true } : {}) };
   if (execute ? confirmation !== backlogOpsConfirmation(d) : confirmation !== "") refuse("backlog_ops_confirmation");
   return d;
 }
@@ -362,7 +379,7 @@ export function backlogOpsLedgerTarget(env: Record<string, string | undefined>, 
  * The tools that take the ledger bucket: the backfill and the drain (they write ledger/**), and the marker (it reads
  * the revision shards for its layout verify).
  */
-export const BACKLOG_OPS_LEDGER_TOOLS: readonly BacklogOpsTool[] = ["backfill", "drain", "marker"];
+export const BACKLOG_OPS_LEDGER_TOOLS: readonly BacklogOpsTool[] = ["backfill", "drain", "marker", "verify"];
 
 /**
  * The ledger variables every S3 tool child gets (the backfill, the export and the drain; never presence-dry, which
@@ -557,7 +574,7 @@ export function backlogOpsToolArgs(d: BacklogOpsDispatch, t: BacklogOpsTarget, s
     refuse("backlog_ops_revisions_since");
   if (tool === "presence") {
     // Dry only, no bucket, region or key (it reads no S3): the per-statement timeout, the budget and the scope's orgs.
-    if (execute) refuse("backlog_ops_presence_dry_only");
+    if (execute) refuse(dryOnlyCode("presence"));
     return { script: "scripts/session-presence.ts", args: ["--dry-run", ...BACKLOG_OPS_PRESENCE_TIMEOUT, ...(scope.orgs ?? []).flatMap((o) => ["--org", o])], needsDb: true };
   }
   if (tool === "marker") {
@@ -571,6 +588,11 @@ export function backlogOpsToolArgs(d: BacklogOpsDispatch, t: BacklogOpsTarget, s
       ...scope.orgs.flatMap((o) => ["--org", o])], needsDb: true };
   }
   if (catchupCreatedMs !== null) refuse("backlog_ops_catchup_created");
+  if (tool === "verify") {
+    // Read-only, no key, no budget: the drain tool's own --verify mode over the scope's orgs (every org when unscoped).
+    if (execute) refuse(dryOnlyCode("verify"));
+    return { script: "scripts/buffered-drain.ts", args: ["--verify", "--bucket", t.bucket, "--region", t.region, ...(scope.orgs ?? []).flatMap((o) => ["--org", o])], needsDb: false };
+  }
   const script = { backfill: "scripts/upload-fence-backfill.ts", export: "scripts/accepted-stage-export.ts", drain: "scripts/buffered-drain.ts" }[tool];
   const args = [execute ? "--execute" : "--dry-run", "--bucket", t.bucket, "--region", t.region,
     ...(execute ? ["--kms-key-arn", t.kmsKeyArn] : []),
@@ -585,6 +607,7 @@ export function backlogOpsToolArgs(d: BacklogOpsDispatch, t: BacklogOpsTarget, s
     ...(tool === "backfill" && d.slotsRead === "org" && d.slotPaceMs !== null ? ["--slot-pace-ms", String(d.slotPaceMs)] : []),
     ...(tool === "drain" && d.maxObjects !== null ? ["--max-objects", String(d.maxObjects)] : []),
     ...(tool === "drain" && d.rematerialize === true ? ["--rematerialize"] : []),
+    ...(d.mode === "drain-execute" && d.verifyAfter === true ? ["--verify-after"] : []),
     ...(scope.orgs ?? []).flatMap((o) => ["--org", o]),
     ...(noHeadParity !== null ? ["--no-head-parity-max-age", String(noHeadParity.maxAgeSeconds)] : [])];
   return { script, args, needsDb: tool !== "drain" };
@@ -592,7 +615,7 @@ export function backlogOpsToolArgs(d: BacklogOpsDispatch, t: BacklogOpsTarget, s
 
 /** The role for a mode: dry modes get the read-only role, executes the writer role. */
 export const backlogOpsRole = (d: BacklogOpsDispatch, t: BacklogOpsTarget) => {
-  if (isExecute(d.mode) && BACKLOG_OPS_DRY_ONLY_TOOLS.includes(toolOf(d.mode))) refuse("backlog_ops_presence_dry_only");
+  if (isExecute(d.mode) && BACKLOG_OPS_DRY_ONLY_TOOLS.includes(toolOf(d.mode))) refuse(dryOnlyCode(toolOf(d.mode)));
   return isExecute(d.mode) ? t.executeRoleArn : t.dryRoleArn;
 };
 
@@ -646,6 +669,9 @@ export interface BacklogOpsReceipt {
   ledger: string;
   /** Path B's id (backlogOpsNoHeadParity): present only when its allow-list is set; never an org id. */
   no_head_parity?: string;
+  /** drain-execute with verify_after only: the flag, and whether the tool's summary carried a passing proof. */
+  verify_after?: true;
+  verified?: boolean;
   /** Marker modes only: the catch-up and FULL runs this run bound (a marker-execute must bind exactly its dry's pair). */
   bound_runs?: { backfill: string; full: string };
   exitCode: number;
@@ -671,6 +697,8 @@ export function backlogOpsReceipt(d: BacklogOpsDispatch, run: string, exitCode: 
     ...(noHeadParity !== BACKLOG_OPS_NO_HEAD_PARITY_NONE ? { no_head_parity: noHeadParity } : {}),
     // Only when on: a receipt without rematerialize is byte-identical to before.
     ...(d.rematerialize === true && toolOf(d.mode) === "drain" ? { rematerialize: true } : {}),
+    // The post-drain proof's verdict, bound into the drain's own receipt: true only when the summary's verify.ok is.
+    ...(d.verifyAfter === true && d.mode === "drain-execute" ? { verify_after: true as const, verified: obj(obj(summary)?.verify)?.ok === true } : {}),
     // The marker's bound pair (run ids, digits only), so its execute can require the same pair.
     ...(isMarker(d.mode) && d.backfillRun && d.fullBackfillRun ? { bound_runs: { backfill: d.backfillRun, full: d.fullBackfillRun } } : {}), exitCode, summary };
 }
