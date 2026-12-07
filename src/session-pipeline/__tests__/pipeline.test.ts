@@ -211,9 +211,11 @@ function fakeSupabase(live: () => string[], busy: () => boolean = () => false, c
   const tx: SqlExecutor = {
     async query<R>(text: string) {
       calls.push(text.trim().replace(/\s+/g, " "));
-      // This fake models the pre-recorded-title catalog schema explicitly. Metadata
-      // denial/malformed rows remain production errors, not a legacy fallback.
-      if (text.includes("pg_catalog.pg_attribute") && text.includes("recorded_catalog_title"))
+      // This fake models the pre-recorded-title and pre-registration-ref catalog
+      // schemas explicitly. Metadata denial/malformed rows remain production
+      // errors, not a legacy fallback.
+      if (text.includes("pg_catalog.pg_attribute") &&
+          (text.includes("recorded_catalog_title") || text.includes("registration_ref")))
         return { rows: [{ supported: false }] as R[] };
       if (text.includes("pg_try_advisory_xact_lock")) return { rows: [{ ok: !busy() }] as R[] };
       if (text.includes("event_projection_sources")) return { rows: [{ written: true }] as R[] };
@@ -885,7 +887,9 @@ describe("streamed reconcile on the Lambda: one streamed scope per invocation, w
     // As fakeSupabase, but each scope sees only its own live pointer ($4 is the session).
     const tx: SqlExecutor = {
       async query<R>(text: string, params: unknown[] = []) {
-        if (text.includes("pg_catalog.pg_attribute") && text.includes("recorded_catalog_title")) return { rows: [{ supported: false }] as R[] };
+        if (text.includes("pg_catalog.pg_attribute") &&
+            (text.includes("recorded_catalog_title") || text.includes("registration_ref")))
+          return { rows: [{ supported: false }] as R[] };
         if (text.includes("pg_try_advisory_xact_lock")) return { rows: [{ ok: true }] as R[] };
         if (text.includes("event_projection_sources")) return { rows: [{ written: true }] as R[] };
         const session = String(params[3]);
@@ -1087,8 +1091,8 @@ describe("SQS consumer", () => {
       expect(w.relationships).toEqual(PRE_182_RELATIONSHIP_COLUMNS);
       expect(w.sql).toContain("DO UPDATE SET child_session_id = excluded.child_session_id\n");
       for (const column of [...MIGRATION_022000_DIRECTORY_COLUMNS, ...MIGRATION_022000_RELATIONSHIP_COLUMNS, "event_projection_epoch"]) expect(w.sql).not.toContain(column);
-      // The pre-#182 parameters: key, agents, models, project key/method, commit, originator, version, id, repo, branch, normalized agents, edge uids, edge children.
-      expect(w.params).toEqual(["org_1", "ws_1", "claude", "sess_1", ["codex"], ["gpt-5"], "github.com/acme/widgets", "git_remote", null, null, null, "acme/widgets", "git@github.com:acme/widgets.git", "main", ["codex"], [], []]);
+      // The pre-#182 parameters, followed by the identity migration's null name/ref compatibility slots.
+      expect(w.params).toEqual(["org_1", "ws_1", "claude", "sess_1", ["codex"], ["gpt-5"], "github.com/acme/widgets", "git_remote", null, null, null, "acme/widgets", "git@github.com:acme/widgets.git", "main", ["codex"], [], [], null, null]);
     }
   });
 
@@ -1103,12 +1107,12 @@ describe("SQS consumer", () => {
     expect(w.directory).toEqual([...PRE_182_DIRECTORY_COLUMNS, ...MIGRATION_022000_DIRECTORY_COLUMNS, ...MIGRATION_031000_DIRECTORY_COLUMNS]);
     expect(w.agents).toEqual(PRE_182_AGENT_COLUMNS);
     expect(w.relationships).toEqual([...PRE_182_RELATIONSHIP_COLUMNS, ...MIGRATION_022000_RELATIONSHIP_COLUMNS, ...WORK_GROUP_RELATIONSHIP_COLUMNS]);
-    expect(w.params).toHaveLength(28);
+    expect(w.params).toHaveLength(30);
     expect(w.params.slice(0, 17)).toEqual(["org_1", "ws_1", "claude", "sess_1", ["codex"], ["gpt-5"], "github.com/acme/widgets", "git_remote", null, null, null, "acme/widgets", "git@github.com:acme/widgets.git", "main", ["codex"], [], []]);
     // The catalog writer's $28 epoch is the same value as writeDirectoryEvents' $24 fence.
     const events = raw.filter((q) => q.text.includes("d.event_projection_epoch=$24::bigint") && q.text.includes("session_directory_event_times"));
     expect(events).toHaveLength(1);
-    expect(w.params.slice(17)).toEqual([[], [], [], [], [], [], [], 1, true, true, events[0]!.params[23]]);
+    expect(w.params.slice(17)).toEqual([[], [], [], [], [], [], [], 1, true, true, events[0]!.params[23], null, null]);
     expect(w.sql).toContain("d.event_projection_epoch = $28::bigint");
   });
 
