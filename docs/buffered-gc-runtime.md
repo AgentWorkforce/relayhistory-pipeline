@@ -106,8 +106,8 @@ reviewed and measured before admission attestation. Source is default off.
 Default batch5 (configurable1..20),45s budget and reservedConcurrency1 bound work;
 they do not establish an erasure/backlog SLO. Measure healthy-prefix scans,
 preparing expiry, mixed replacement and version-delete latency at expected load.
-Each successful invocation emits only sanitized examined/finished/deferred counts
-and Healthy; no payload, tenant, key, URL, credentials or raw exception is logged.
+Each successful invocation emits only sanitized examined/finished/deferred/overBudget
+counts, Healthy and OverBudget; no payload, tenant, key, URL, credentials or raw exception is logged.
 The missing-heartbeat alarm breaches after the configured enabled window. Alarm
 notification/response ownership and backlog coverage remain operator duties.
 
@@ -125,7 +125,7 @@ The existing transcript-store K-45 objective is immediate logical deletion and p
 
 ### Claim timeout correction (2026-11-05)
 
-From about 06Z on 2026-11-05 the production function failed every run with `buffered_gc_sql_57014`. The `sql_` prefix comes only from the SQL ledger, and `bufferedGcTick` defers collect-phase `sql_57014`, so the error that escaped was the claim RPC. `ingest_buffer_gc_claim` scans `4*limit` candidates (20 at the template's limit of 5). For each candidate it does the full retention computation in one statement: two original-record normalizations of up to 500 records, plus the ACK-decision and native-slot joins. The job caps that statement at 1.8 s. A healthy backlog of 500-record batches costs about 25 ms per candidate on owned PG17, about 490 ms for 20. That cost grows linearly with the candidate count and slower hosts multiply it. The timeout also rolls back every `gc_checked_at` rotation, so the next run rescans the same head of the queue and fails again. The tick now makes `limit` single-ticket claims. Each claim scans at most four candidates and commits its rotation. Per-tick coverage (`4*limit` candidates), the ticket bound, lease semantics and SQL are unchanged, and any claim error still fails the tick. This change has no schema change, so it does not change the compiled generation. `buffered-gc-claim-budget.postgres.test.ts` reproduces the stuck `claim(5)` against the actual lazy-current producer and shows that the tick makes progress under the same bounded executor and budget.
+From about 06Z on 2026-11-05 the production function failed every run with `buffered_gc_sql_57014`. The `sql_` prefix comes only from the SQL ledger, and `bufferedGcTick` defers collect-phase `sql_57014`, so the error that escaped was the claim RPC. `ingest_buffer_gc_claim` scans `4*limit` candidates (20 at the template's limit of 5). For each candidate it does the full retention computation in one statement: two original-record normalizations of up to 500 records, plus the ACK-decision and native-slot joins. The job caps that statement at 1.8 s. A healthy backlog of 500-record batches costs about 25 ms per candidate on owned PG17, about 490 ms for 20. That cost grows linearly with the candidate count and slower hosts multiply it. The timeout also rolls back every `gc_checked_at` rotation, so the next run rescans the same head of the queue and fails again. The tick now makes `limit` single-ticket claims. Each claim scans at most four candidates and commits its rotation. Per-tick coverage (`4*limit` candidates), the ticket bound, lease semantics and SQL are unchanged, and any claim error still fails the tick (the 2026-12-07 claim deferral correction below changes this for `sql_57014` only). This change has no schema change, so it does not change the compiled generation. `buffered-gc-claim-budget.postgres.test.ts` reproduces the stuck `claim(5)` against the actual lazy-current producer and shows that the tick makes progress under the same bounded executor and budget.
 
 ### Native slot lookup correction
 
@@ -150,6 +150,65 @@ For an approved rollback, disarm the runtime and run the down script as a
 standalone transaction. It acquires the migrator lock and requires the exact
 applied checksum with this migration at the tip of the schema ledger. Rebind
 the runtime to the resulting generation before arming it again.
+
+### Claim deferral correction (2026-12-07)
+
+After the native-slot lookup, one claim still costs up to about 0.6 s on a
+cold 500-record candidate: one native-slot primary-key probe per ordinal,
+mostly physical reads, plus the global seat clock taken `FOR SHARE` behind
+in-flight ingest ACKs. Both grow with ingest load, so during an ingest burst
+a claim can exceed its 1.8 s budget (`sql_57014`). The timeout rolls back
+the claim's `gc_checked_at` rotation, so every later tick evaluated the same
+head, failed on its first claim, and GC made no progress.
+
+Migration `20261208000000_buffered_gc_defer_over_budget.sql` re-emits
+`sessions.ingest_buffer_gc_claim` (preimage and result bodies pinned by
+sha256; owner, SECURITY DEFINER, settings and ACL kept) with an optional
+`{"defer":true}` input. A deferral selects and acquires candidates exactly as
+a claim does, with the same nonblocking probes, then only rotates the first
+acquirable one. It does not evaluate it, take the seat clock, lease it, or
+change its state or `row_version`. It returns `{"tickets":[],"deferred":0|1}`.
+A privacy-prioritised stage (`gc_checked_at='-infinity'`, or one already
+deferred into the priority band, which is any value more than 50 years old)
+never leaves the band: each deferral sets it to `clock_timestamp()-100
+years`. That sorts behind the other priority stages and ahead of every
+ordinary stage, whose keys are at least its `created_at`, so deferred
+priority stages take turns among themselves and are always evaluated before
+any ordinary stage. An evaluated priority stage leaves the band as before. Without
+`defer`, the input, behaviour and `{"tickets":[...]}` output are unchanged.
+
+When a claim fails with `sql_57014`, `bufferedGcTick` sends one deferral and
+ends the tick. It counts `overBudget` once, and `deferred` once when a stage
+was rotated. The Lambda emits `OverBudget` as a second EMF metric next to
+`Healthy`, so skipped heads are never silent. A timed-out claim counts in
+`OverBudget` even when every candidate was busy for the deferral and nothing
+moved; a rotated head also counts in `deferred`. Every other claim error,
+and a failed deferral, still fails the tick; a failed deferral still reports
+`OverBudget=1` (with `Healthy=0`), because the timeout is recorded before
+the deferral runs. The 1.8 s budget is unchanged:
+the claim holds the seat clock that every ingest ACK waits on, and the
+ingest role's lock timeout is 2 s. A deferred head is evaluated again on its
+next turn, and deferred again if it is still over budget, so unless every
+candidate is busy the queue advances by at least one stage per tick. A
+deferred ordinary stage waits a full round before it is evaluated again; a
+deferred priority stage waits only for the other priority stages. A priority
+stage that stays over budget keeps the ordinary queue waiting while it holds
+the band, so watch `OverBudget` against the purge objective.
+
+The migration changes the compiled generation. Release it like the native
+slot lookup above: the guarded schema release, a Lambda rebuilt at the
+resulting generation, and both bindings at live PASS. Inside the release's
+generation overlap window, a Lambda built for the previous generation keeps
+working against the new function, because the default input is unchanged;
+it never sends `defer`, so it can still stall on an over-budget head until
+the rebuilt Lambda is bound.
+
+For an approved rollback, disarm the runtime first (the restored claim
+refuses `defer` with 22023, which would fail every over-budget tick) and run
+the down script as a standalone transaction. It takes the migrator lock,
+refuses while a later migration is applied, and requires the exact applied
+checksum. Rows a deferral moved keep their `gc_checked_at`; the restored
+claim treats them as ordinary checked rows.
 
 Ordered dual-control epoch/version/digest contract: [ordered-ingest-controls.md](ordered-ingest-controls.md).
 

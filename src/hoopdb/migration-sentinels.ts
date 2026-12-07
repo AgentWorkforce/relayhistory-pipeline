@@ -771,6 +771,10 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     evidence: "source-backed relayfacts evidence coverage columns and the advisor analysis-revision reader",
     sql: "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='sessions' AND table_name='relayfacts_evidence_v1' AND column_name='coverage_source_revision') AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='sessions' AND table_name='relayfacts_claim_evidence_v1' AND column_name='coverage_source_revision') AND to_regprocedure('sessions.coordination_advisor_analysis_revisions_v1(text,text,jsonb)') IS NOT NULL AS applied",
   },
+  "upstream:20261208000000_buffered_gc_defer_over_budget.sql": {
+    evidence: "the buffered GC claim carries the exact defer-over-budget body",
+    sql: "SELECT EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.ingest_buffer_gc_claim(jsonb)') AND prosecdef AND encode(sha256(convert_to(prosrc,'UTF8')),'hex')='978dd079df1101125b64fee277671e40552797f6396d4f465c9fafae38561bfe') AS applied",
+  },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",
     sql: "SELECT to_regprocedure('sessions.coordination_advisor_write_facts_v1(text,text,timestamptz,timestamptz,text,integer)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisories_recent_v1(text,text,timestamptz)') IS NOT NULL AS applied",
@@ -779,6 +783,7 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
 
 /** The ALTER-only and replacement steps the CREATE inventory alone can't see. */
 export const NON_CREATE_STEPS = [
+  "upstream:20261208000000_buffered_gc_defer_over_budget.sql",
   "upstream:20261205000000_buffered_gc_native_key_lookup.sql",
   "upstream:20261105039000_buffered_gc_single_candidate.sql",
   "upstream:20261105043500_lazy_claim_clock_narrowing.sql",

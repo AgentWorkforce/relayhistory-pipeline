@@ -36,7 +36,7 @@ const advisory = "SELECT pg_advisory_xact_lock(hashtextextended(jsonb_build_arra
 type Seed = { tenant: typeof TENANT; stage: string; batchId: string; records: ReturnType<typeof record>[] };
 
 describe.skipIf(!url)("offline one-candidate GC SQL prototype", () => {
-  let admin: pg.Client, pool: pg.Pool, runtime: pg.Pool, name: string;
+  let admin: pg.Client, pool: pg.Pool, runtime: pg.Pool, name: string, liveClaim: string;
   let scratch: ReturnType<typeof scratchStore>, serial = 0;
   const sessions = new Set<PoolClient>();
   const connect = async () => { const c = await pool.connect(); sessions.add(c); return c; };
@@ -121,6 +121,9 @@ describe.skipIf(!url)("offline one-candidate GC SQL prototype", () => {
     scratch = scratchStore();
     await pool.query("CREATE EXTENSION pg_trgm;CREATE EXTENSION btree_gin");
     await migrate();
+    // Every test starts from the migrated claim (039 plus later replacements such as 058010 and 20261208000000), not
+    // the bare 039 file: later checksum-pinned downs refuse a claim body they did not install.
+    liveClaim = (await pool.query("SELECT pg_get_functiondef('sessions.ingest_buffer_gc_claim(jsonb)'::regprocedure) AS d")).rows[0].d;
     const assets = await derivedSchemaAssets(); generation = assets.expected.generation;
     expect(assets.expected.names).toContain(migrationName);
     expect(await schemaVerdict({ ...assets.expected, dbMode: "local" }, transact)).toEqual({ ok: true });
@@ -135,7 +138,7 @@ describe.skipIf(!url)("offline one-candidate GC SQL prototype", () => {
       capturedAt: "2026-11-04T00:00:00.000000Z", sourceSequences: ["sessions.delivery_catalog_acceptance_seq", "sessions.delivery_projection_acceptance_seq"].map((sequenceRegclass, i) => ({ sequenceRegclass, sequenceOid: String(i + 1), allocatedHighWater: "9007199254740993", isCalled: true, incrementBy: "1", cycle: false })),
       allocatedHighWater: "9007199254740993", generation, sourceIdentitySha256: identity, sourceProofSha256: "d".repeat(64) })]);
   }, 120000);
-  beforeEach(async () => { await pool.query(text(fixturePath)); });
+  beforeEach(async () => { await pool.query(liveClaim); });
   afterAll(async () => {
     for (const c of sessions) await release(c);
     await runtime?.end(); await pool?.end(); scratch?.done();
@@ -201,7 +204,7 @@ describe.skipIf(!url)("offline one-candidate GC SQL prototype", () => {
       const cycle = await Promise.all([legacy, write]);
       expect(cycle).toContain("40P01");
       console.log(JSON.stringify({ proof: "unmodified-g2-gc-deadlock", gcAndProducerOutcomes: cycle, fixtureDeadlockTimeoutMs: 100 }));
-      await pool.query(text(fixturePath));
+      await pool.query(liveClaim);
       await prioritize(a, b);
       await producer.query("BEGIN;SET LOCAL statement_timeout='5s'"); await fence(producer, b);
       await gc.query("BEGIN;SET LOCAL statement_timeout='5s';SET LOCAL ROLE bulls96_session_ingest");
