@@ -15,13 +15,13 @@ BEGIN
   IF EXISTS (
     SELECT 1 FROM sessions.__96bulls_migrations
      WHERE name LIKE 'upstream:%'
-       AND name COLLATE "C" > 'upstream:20261207055000_work_group_hosted_evidence.sql'
+       AND name COLLATE "C" > 'upstream:20261208010000_work_group_hosted_evidence.sql'
   ) THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='work group hosted evidence: a later migration is applied; roll it back first';
   END IF;
   SELECT sha256 INTO v_sha
     FROM sessions.__96bulls_migrations
-   WHERE name = 'upstream:20261207055000_work_group_hosted_evidence.sql'
+   WHERE name = 'upstream:20261208010000_work_group_hosted_evidence.sql'
    FOR UPDATE;
   IF NOT FOUND OR v_sha <> '272e0d62658e8cdf4bd91b5c68db0347e5d102a202e38ec86e71b31a6f256b14' THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='work group hosted evidence: own applied checksum required';
@@ -137,6 +137,6 @@ ALTER TABLE sessions.session_directory
   DROP COLUMN work_group_spawn_evidence_projected_at;
 
 DELETE FROM sessions.__96bulls_migrations
- WHERE name = 'upstream:20261207055000_work_group_hosted_evidence.sql'
+ WHERE name = 'upstream:20261208010000_work_group_hosted_evidence.sql'
    AND sha256 = '272e0d62658e8cdf4bd91b5c68db0347e5d102a202e38ec86e71b31a6f256b14';
 COMMIT;

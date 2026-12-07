@@ -16,8 +16,8 @@ if (url) {
 }
 
 const root = join(import.meta.dir, "../../..");
-const DOWN = readFileSync(join(root, "supabase/rollbacks/20261207055000_work_group_hosted_evidence.down.sql"), "utf8");
-const STEP = "upstream:20261207055000_work_group_hosted_evidence.sql";
+const DOWN = readFileSync(join(root, "supabase/rollbacks/20261208010000_work_group_hosted_evidence.down.sql"), "utf8");
+const STEP = "upstream:20261208010000_work_group_hosted_evidence.sql";
 const LATER = "upstream:20261207055500_concurrent_fixture.sql";
 const SHA = "272e0d62658e8cdf4bd91b5c68db0347e5d102a202e38ec86e71b31a6f256b14";
 const cleanup: Array<() => Promise<void>> = [];

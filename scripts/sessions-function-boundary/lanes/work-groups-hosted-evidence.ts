@@ -1,11 +1,11 @@
-/** Hosted declaration/spawn evidence for work-group readers (slot 20261207055000). */
+/** Hosted declaration/spawn evidence for work-group readers (slot 20261208010000). */
 import type { LaneManifest } from "../types.ts";
 
-const MIGRATION = "supabase/migrations/20261207055000_work_group_hosted_evidence.sql";
+const MIGRATION = "supabase/migrations/20261208010000_work_group_hosted_evidence.sql";
 
 export const workGroupsHostedEvidence: LaneManifest = {
   lane: "work-groups-hosted-evidence",
-  owner: "hosted work-group evidence and reprojection bootstrap (slot 20261207055000)",
+  owner: "hosted work-group evidence and reprojection bootstrap (slot 20261208010000)",
   migration: MIGRATION,
   prefixes: ["sessions.session_directory_work_group_evidence_guard("],
   // CREATE OR REPLACE keeps both reader ACLs. Their owning lanes retain the

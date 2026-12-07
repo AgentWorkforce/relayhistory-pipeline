@@ -28,7 +28,7 @@ import { postgresTlsOptions } from "../shared/postgres-tls.ts";
 import { supabasePool } from "./lambda.ts";
 
 export const HOSTED_EVIDENCE_MIGRATION =
-  "upstream:20261207055000_work_group_hosted_evidence.sql";
+  "upstream:20261208010000_work_group_hosted_evidence.sql";
 export const DEFAULT_PAGE_SIZE = 100;
 export const MAX_PAGE_SIZE = 500;
 export const DEFAULT_DEADLINE_SECONDS = 1800;

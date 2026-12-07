@@ -766,7 +766,7 @@ test("real tree: the prefix-scoped ACL check excuses only absent functions a hel
   ];
   const isMissingCleanup = (diagnostic: string) =>
     heldCleanupFunctions.some((fn) => diagnostic.startsWith(`${fn}: missing (expected `));
-  // 20261206210000-20261207055000 (work groups through hosted evidence) create these exact signatures in held
+  // 20261206210000-20261208010000 (work groups through hosted evidence) create these exact signatures in held
   // steps. Closed inventory, like the two above: a different name suffix or arity is not excused.
   const heldWorkGroupsFunctions = [
     "sessions.work_groups_erase_directory_v1()",
