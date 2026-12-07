@@ -329,6 +329,21 @@ test("pre-#182 writer runs on a schema without 20261105022000; the #182 writer c
   expect((await db.query("SELECT agent_name FROM sessions.session_directory_agents")).rows).toEqual([{ agent_name: "codex" }]);
   await expect(writeDirectoryCatalog(db as never, legacyKey, legacyCatalog(), { expectedEpoch: "0" })).rejects.toThrow();
 });
+test("identity input is ignored until 20261206211000 adds the opaque reference column", async () => {
+  const db = await database("20261206211000");
+  await seedLegacy(db);
+  const beforeIdentity = {
+    ...legacyCatalog(),
+    registrationIdentity: { name: "relay-worker", ref: "agent_worker-1" },
+  };
+  expect(await writeDirectoryCatalog(db as never, legacyKey, beforeIdentity, { expectedEpoch: "0" }))
+    .toEqual({ written: true });
+  expect((await db.query("SELECT agent_name FROM sessions.session_directory_agents ORDER BY agent_name")).rows)
+    .toEqual([{ agent_name: "codex" }]);
+  expect((await db.query(
+    "SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid='sessions.session_directory_agents'::regclass AND attname='registration_ref' AND NOT attisdropped) AS present",
+  )).rows).toEqual([{ present: false }]);
+});
 test("pre-#182 writer on the full schema leaves every 20261105022000 column untouched", async () => {
   const db = await database();
   await seedLegacy(db);

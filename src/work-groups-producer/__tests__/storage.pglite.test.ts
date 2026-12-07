@@ -84,6 +84,14 @@ describe("work-groups storage and reader", () => {
               'subagent','tool_use','event-spawn-1','2026-12-06T12:00:00Z')`,
       [ORG, WS],
     );
+    await db.query(
+      `INSERT INTO sessions.session_directory_agents
+       (org_id,workspace_id,harness,session_id,agent_name,agent_name_normalized,last_activity_at,registration_ref)
+       VALUES
+         ($1,$2,'synthetic','example-a','relay-parent','relay-parent',now(),'agent_parent-1'),
+         ($1,$2,'synthetic','example-child','relay-child','relay-child',now(),'agent_child-2')`,
+      [ORG, WS],
+    );
     await db.exec("INSERT INTO sessions.session_intel_controls(scope,feature,enabled,updated_by) VALUES('global','work_groups',true,'test')");
     await db.query(
       "INSERT INTO sessions.session_intel_controls(scope,org_id,workspace_id,feature,enabled,updated_by) VALUES('workspace',$1,$2,'work_groups',true,'test')",
@@ -99,6 +107,9 @@ describe("work-groups storage and reader", () => {
     }
     const row = await page(VIEWER);
     expect((row?.groups as Array<{ memberCount: number }>)[0]?.memberCount).toBe(2);
+    expect((row?.groups as Array<{ members: Array<{ displayName: string; registrationRef: string }> }>)[0]?.members
+      .map((member) => [member.displayName, member.registrationRef]))
+      .toEqual([["relay-parent", "agent_parent-1"], ["relay-child", "agent_child-2"]]);
     const acl = await db.query<{ fn: string; allowed: boolean }>(
       `SELECT p.oid::regprocedure::text AS fn,has_function_privilege('service_role',p.oid,'EXECUTE') AS allowed
          FROM pg_proc AS p WHERE p.oid IN (
