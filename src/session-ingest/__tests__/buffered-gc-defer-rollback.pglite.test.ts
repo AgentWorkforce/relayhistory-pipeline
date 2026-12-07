@@ -22,7 +22,7 @@ const DOWN = read("supabase/rollbacks/20261208000000_buffered_gc_defer_over_budg
 const LOCAL: MigrationProfile = { mode: "local", shim: true, bootstrap: true, verify: false, runtimeRole: "postgres" };
 const CLAIM = "sessions.ingest_buffer_gc_claim(jsonb)";
 const PREIMAGE = "897cf68a127dc331dfbf2170aae11a1405d515641349ae5ba30092bdc0fdfcfc";
-const RESULT = "3d4ed27bd6aa606ee5d1a86c5f0b224d77d96ff32afe34a639902aa9bd641d95";
+const RESULT = "978dd079df1101125b64fee277671e40552797f6396d4f465c9fafae38561bfe";
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 const ledger = "sessions.__96bulls_migrations";
 

@@ -753,7 +753,7 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
   },
   "upstream:20261208000000_buffered_gc_defer_over_budget.sql": {
     evidence: "the buffered GC claim carries the exact defer-over-budget body",
-    sql: "SELECT EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.ingest_buffer_gc_claim(jsonb)') AND prosecdef AND encode(sha256(convert_to(prosrc,'UTF8')),'hex')='3d4ed27bd6aa606ee5d1a86c5f0b224d77d96ff32afe34a639902aa9bd641d95') AS applied",
+    sql: "SELECT EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.ingest_buffer_gc_claim(jsonb)') AND prosecdef AND encode(sha256(convert_to(prosrc,'UTF8')),'hex')='978dd079df1101125b64fee277671e40552797f6396d4f465c9fafae38561bfe') AS applied",
   },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",

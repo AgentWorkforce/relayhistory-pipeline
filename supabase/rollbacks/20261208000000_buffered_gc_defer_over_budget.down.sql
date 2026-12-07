@@ -19,7 +19,7 @@ BEGIN
   END IF;
   IF NOT EXISTS (SELECT 1 FROM sessions.__96bulls_migrations
                  WHERE name = 'upstream:20261208000000_buffered_gc_defer_over_budget.sql'
-                   AND sha256 = 'b2604ce2f76b192d2635b0d4ec80fd056d49db57a84ee9684897c337604bc768') THEN
+                   AND sha256 = '9dddf398da7a934f958e9b72b1cd83b9aaea100c80227b7aea5b632be47de7dc') THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='buffer gc defer: own applied checksum required';
   END IF;
 END $rollback_guard$;
@@ -27,7 +27,7 @@ END $rollback_guard$;
 DO $gc_defer$
 DECLARE
  fn constant regprocedure:=to_regprocedure('sessions.ingest_buffer_gc_claim(jsonb)');
- original_sha constant text:='3d4ed27bd6aa606ee5d1a86c5f0b224d77d96ff32afe34a639902aa9bd641d95';
+ original_sha constant text:='978dd079df1101125b64fee277671e40552797f6396d4f465c9fafae38561bfe';
  replacement_sha constant text:='897cf68a127dc331dfbf2170aae11a1405d515641349ae5ba30092bdc0fdfcfc';
  e record;
  src text;
@@ -61,10 +61,10 @@ $k_new$),
   (3,$i_old$  THEN RAISE EXCEPTION USING ERRCODE='40001',MESSAGE='buffer gc: identity changed';END IF;
   IF v_defer THEN
    -- Same rotation as a healthy check; no lease, state or row_version change, and no
-   -- seat-clock lock. A privacy-prioritised ('-infinity') stage gets one more turn ahead
-   -- of every ordinary stage (keys >= created_at, 2026+); a second deferral sends it
-   -- to the ordinary tail.
-   UPDATE sessions.ingest_stage_intents SET gc_checked_at=CASE WHEN s.gc_checked_at='-infinity'
+   -- seat-clock lock. A privacy-prioritised stage ('-infinity', or already deferred into
+   -- the priority band) never leaves the band: it moves behind the other priority stages,
+   -- still ahead of every ordinary key (>= created_at, 2026+). Others go to the tail.
+   UPDATE sessions.ingest_stage_intents SET gc_checked_at=CASE WHEN s.gc_checked_at<clock_timestamp()-interval '50 years'
      THEN clock_timestamp()-interval '100 years' ELSE clock_timestamp() END
     WHERE stage_token=s.stage_token;
    v_deferred:=1;
@@ -92,5 +92,5 @@ END $gc_defer$;
 
 DELETE FROM sessions.__96bulls_migrations
 WHERE name = 'upstream:20261208000000_buffered_gc_defer_over_budget.sql'
-  AND sha256 = 'b2604ce2f76b192d2635b0d4ec80fd056d49db57a84ee9684897c337604bc768';
+  AND sha256 = '9dddf398da7a934f958e9b72b1cd83b9aaea100c80227b7aea5b632be47de7dc';
 COMMIT;

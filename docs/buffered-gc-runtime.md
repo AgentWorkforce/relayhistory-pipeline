@@ -168,9 +168,13 @@ sha256; owner, SECURITY DEFINER, settings and ACL kept) with an optional
 a claim does, with the same nonblocking probes, then only rotates the first
 acquirable one. It does not evaluate it, take the seat clock, lease it, or
 change its state or `row_version`. It returns `{"tickets":[],"deferred":0|1}`.
-A privacy-prioritised stage (`gc_checked_at='-infinity'`) is moved to
-`clock_timestamp()-100 years`, which keeps it ahead of every ordinary stage
-for one more turn; a second deferral sends it to the ordinary tail. Without
+A privacy-prioritised stage (`gc_checked_at='-infinity'`, or one already
+deferred into the priority band, which is any value more than 50 years old)
+never leaves the band: each deferral sets it to `clock_timestamp()-100
+years`. That sorts behind the other priority stages and ahead of every
+ordinary stage, whose keys are at least its `created_at`, so deferred
+priority stages take turns among themselves and are always evaluated before
+any ordinary stage. An evaluated priority stage leaves the band as before. Without
 `defer`, the input, behaviour and `{"tickets":[...]}` output are unchanged.
 
 When a claim fails with `sql_57014`, `bufferedGcTick` sends one deferral and
@@ -183,10 +187,11 @@ and a failed deferral, still fails the tick. The 1.8 s budget is unchanged:
 the claim holds the seat clock that every ingest ACK waits on, and the
 ingest role's lock timeout is 2 s. A deferred head is evaluated again on its
 next turn, and deferred again if it is still over budget, so unless every
-candidate is busy the queue advances by at least one stage per tick. The
-cost is that a deferred stage waits a full round before it is evaluated:
-for a privacy-prioritised stage deferred twice, that is the whole backlog.
-Watch `OverBudget` against the purge objective.
+candidate is busy the queue advances by at least one stage per tick. A
+deferred ordinary stage waits a full round before it is evaluated again; a
+deferred priority stage waits only for the other priority stages. A priority
+stage that stays over budget keeps the ordinary queue waiting while it holds
+the band, so watch `OverBudget` against the purge objective.
 
 The migration changes the compiled generation. Release it like the native
 slot lookup above: the guarded schema release, a Lambda rebuilt at the

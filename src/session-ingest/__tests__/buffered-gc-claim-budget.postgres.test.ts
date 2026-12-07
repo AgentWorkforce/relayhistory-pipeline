@@ -255,21 +255,25 @@ describe.skipIf(!url)("buffered GC claim budget on a large lazy-current backlog"
   expect(await rotated()).toBe(2);expect((await order()).slice(-2)).toEqual(["budget-0","budget-1"]);
   console.log(JSON.stringify({proof:"gc-defer-over-budget",operationMs:OPERATION_MS,cause:"seat-clock-held",deferred:1,nextTickHealthy:1}));
  },30000);
- test("defer: an over-budget privacy-prioritised head gets one more turn ahead of every ordinary stage, then goes to the tail",async()=>{
+ test("defer: an over-budget privacy-prioritised head stays in the priority band and, twice deferred, is still claimed before any ordinary stage",async()=>{
   await unrotate();const leased=await leases();
   await pool.query("UPDATE sessions.ingest_stage_intents SET gc_checked_at='-infinity' WHERE batch_id='budget-7'");
   expect((await order())[0]).toBe("budget-7");
+  const inBand=async()=>(await pool.query("SELECT gc_checked_at<'1950-01-01'::timestamptz AND gc_checked_at>'-infinity' AS band FROM sessions.ingest_stage_intents WHERE batch_id='budget-7'")).rows[0].band as boolean;
   const release=await holdClock();
   try{
-   let n=failures.length;
-   expect(await bufferedGcTick(noIo(),5)).toEqual({examined:0,finished:0,deferred:1,overBudget:1});overBudget(n);
-   expect((await order())[0]).toBe("budget-7");
-   expect((await pool.query("SELECT gc_checked_at<'1950-01-01'::timestamptz AND gc_checked_at>'-infinity' AS lane FROM sessions.ingest_stage_intents WHERE batch_id='budget-7'")).rows[0].lane).toBe(true);
-   n=failures.length;
-   expect(await bufferedGcTick(noIo(),5)).toEqual({examined:0,finished:0,deferred:1,overBudget:1});overBudget(n);
-   expect((await order()).at(-1)).toBe("budget-7");
-   expect((await order())[0]).toBe("budget-0");
+   for(let i=0;i<2;i++){
+    const n=failures.length;
+    expect(await bufferedGcTick(noIo(),5)).toEqual({examined:0,finished:0,deferred:1,overBudget:1});overBudget(n);
+    expect(await inBand()).toBe(true);expect((await order())[0]).toBe("budget-7");
+   }
+   expect(await rotated()).toBe(1);
   }finally{await release()}
+  // Clock free: the next evaluating claim takes the twice-deferred privacy head before any ordinary stage.
+  expect(await bufferedGcTick(noIo(),1)).toEqual(emptyTick);
+  expect(await rotated()).toBe(1);
+  expect(await inBand()).toBe(false);
+  expect((await order()).at(-1)).toBe("budget-7");expect((await order())[0]).toBe("budget-0");
   expect(await leases()).toEqual(leased);
  },30000);
  test("defer: busy candidates are skipped, never waited on; all busy reports deferred=0 and rotates nothing",async()=>{
