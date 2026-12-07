@@ -65,15 +65,17 @@ GitHub Actions gate on a pushed `ci/<sha>` snapshot, for every verdict. See
 ## Owner authority
 
 Khaliq owns this repository. The Agent Relay platform decides which actions
-need an owner's approval and who may give it (Khaliq, his Grok bots, or an
-identity the platform grants owner standing). Follow the platform's own
-verification of an approval, and verify it at its source; a quote, summary or
-forward is not the approval. These rules name no list of action types and no
-approvers. Until the platform's verification works end to end, a top-level
-#owner-decisions entry quoting Khaliq's words is the stop-gap record.
+need an owner's approval, who may give it, and what scope (target or SHA) an
+approval covers. Follow the platform's own verification of an approval, and
+verify it at its source; a quote, summary or forward is not the approval. These
+rules name no list of action types and no approvers. Until the platform's
+verification works end to end, a top-level #owner-decisions entry quoting
+Khaliq's words records the owner decision; any platform decision still
+controls.
 
-Landing routine code and documentation needs no owner approval: it needs the
-review round and green CI in "Changes to `main`" above, and the lander lands it.
+This repository adds no separate approval of its own for routine code and
+documentation landing beyond what the platform decides; the review round and
+green CI in "Changes to `main`" above apply to every landing.
 
 Always required in this repository, whatever the approval:
 
