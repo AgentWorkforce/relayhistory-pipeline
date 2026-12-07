@@ -1,6 +1,6 @@
 -- Remove the shared-task-title producer reader. Refused unless this exact migration is the newest applied
 -- upstream migration. Code only: hosted execution needs Khaliq's separate explicit approval.
-BEGIN;
+BEGIN ISOLATION LEVEL READ COMMITTED;
 SET LOCAL lock_timeout = '5s';
 SELECT pg_advisory_xact_lock(961996,1);
 DO $rollback_guard$

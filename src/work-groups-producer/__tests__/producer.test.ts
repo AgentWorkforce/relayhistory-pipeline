@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import type { WorkerOptions } from "../../shared/worker.ts";
 import {
   explicitSpawnGroups,
@@ -17,6 +17,10 @@ import {
   WORK_GROUPS_PRODUCER_DEFAULT_INTERVAL_SECONDS,
 } from "../config.ts";
 import { workGroupsProducerMain } from "../main.ts";
+import { log } from "../../shared/log.ts";
+import type { WorkGroupsPage } from "../../shared/work-groups/index.ts";
+
+afterEach(() => { (log.warn as { mockRestore?: () => void }).mockRestore?.(); });
 
 const at = "2026-12-06T12:00:00.000Z";
 const row = (parent: string, child: string, over: Partial<SpawnRow> = {}): SpawnRow => ({
@@ -187,6 +191,48 @@ describe("producer gating and isolation", () => {
         orgId: "org-a", workspaceId: "ws-a", source: "codex", sessionId: "session-a",
         eventId: "event-a", observedAt: at, taskTitle: "Shared", displayName: "relay-agent", state: "active",
       }]);
+  });
+
+  test("task-title validation counts Unicode code points and an invalid title cannot fail the workspace tick", async () => {
+    const warn = spyOn(log, "warn").mockImplementation(() => {});
+    const supplementary = "\u{1f680}".repeat(150);
+    expect(supplementary.length).toBe(300);
+    expect([...supplementary]).toHaveLength(150);
+    const candidates = [{
+      org_id: "org-a", workspace_id: "ws-a", source: "codex", session_id: "unicode",
+      evidence_event_id: "unicode-event", evidence_observed_at: at, task_title: supplementary,
+      display_name: "Unicode agent", state: "active",
+    }, {
+      org_id: "org-a", workspace_id: "ws-a", source: "codex", session_id: "invalid-a",
+      evidence_event_id: "invalid-event-a", evidence_observed_at: at, task_title: "x".repeat(201),
+      display_name: "Invalid A", state: "active",
+    }, {
+      org_id: "org-a", workspace_id: "ws-a", source: "codex", session_id: "shared-a",
+      evidence_event_id: "shared-event-a", evidence_observed_at: at, task_title: "Unrelated shared task",
+      display_name: "Shared A", state: "active",
+    }, {
+      org_id: "org-a", workspace_id: "ws-a", source: "claude", session_id: "shared-b",
+      evidence_event_id: "shared-event-b", evidence_observed_at: at, task_title: "Unrelated shared task",
+      display_name: "Shared B", state: "active",
+    }];
+    const adapter = sqlWorkGroupsProducerStore({ query: async <R>() => ({ rows: candidates as R[] }) });
+    const parsed = await adapter.taskRows("org-a", "ws-a", 10);
+    expect(parsed.find((candidate) => candidate.sessionId === "unicode")?.taskTitle).toBe(supplementary);
+    expect(parsed.find((candidate) => candidate.sessionId === "invalid-a")?.taskTitle).toBeNull();
+
+    warn.mockClear();
+    const published: WorkGroupsPage[] = [];
+    const store: WorkGroupsProducerStore = {
+      controls: { read: async () => new Map([["work_groups", true]]) },
+      workspaces: async () => [{ orgId: "org-a", workspaceId: "ws-a" }],
+      spawnRows: async () => [],
+      taskRows: async () => adapter.taskRows("org-a", "ws-a", 10),
+      publish: async (_org, _workspace, page) => { published.push(page); },
+    };
+    expect(await produceWorkGroupsOnce(store, "*", new Date(at))).toMatchObject({ published: 1, groups: 1, failed: 0 });
+    expect(published[0]?.groups.map((group) => group.summary)).toEqual(["Unrelated shared task"]);
+    expect(warn.mock.calls.map(([message, fields]) => [message, (fields as Record<string, unknown>).reason]))
+      .toEqual([["work groups producer task title skipped", "task_title_invalid"]]);
   });
 
   test("requires both the process flag and the per-workspace work_groups control", async () => {

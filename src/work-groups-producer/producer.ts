@@ -69,6 +69,30 @@ const text = (value: unknown, max = 2_048): string => {
   return value;
 };
 const nullableText = (value: unknown, max = 200): string | null => value === null || value === undefined ? null : text(value, max);
+const nonEmptyCodePointsAtMost = (value: string, max: number): boolean => {
+  let count = 0;
+  for (const _point of value) if (++count > max) return false;
+  return count > 0;
+};
+const taskTitleText = (
+  value: unknown,
+  fields: Pick<TaskRow, "orgId" | "workspaceId" | "source" | "sessionId">,
+): string | null => {
+  if (value === null || value === undefined) return null;
+  // PostgreSQL char_length(text) counts Unicode code points, not UTF-16 code units. Keep this boundary identical to
+  // storage so supplementary characters cannot turn one bad candidate into a failed workspace tick.
+  const valid = typeof value === "string" && nonEmptyCodePointsAtMost(value, 200) &&
+    !/[\u0000-\u001f\u007f]/u.test(value);
+  if (valid) return value;
+  log.warn("work groups producer task title skipped", {
+    org_id: fields.orgId,
+    workspace_id: fields.workspaceId,
+    harness: fields.source,
+    session_id: fields.sessionId,
+    reason: "task_title_invalid",
+  });
+  return null;
+};
 const iso = (value: unknown): string => {
   const parsed = value instanceof Date ? value : new Date(String(value));
   if (!Number.isFinite(parsed.getTime())) throw new Error("work_groups_candidate_invalid");
@@ -109,14 +133,17 @@ export function sqlWorkGroupsProducerStore(db: SqlQuery): WorkGroupsProducerStor
         const candidateWorkspaceId = text(row.workspace_id, 255);
         if (candidateOrgId !== orgId || candidateWorkspaceId !== workspaceId)
           throw new Error("work_groups_cross_tenant_candidate");
-        return {
+        const identity = {
           orgId: candidateOrgId,
           workspaceId: candidateWorkspaceId,
           source: text(row.source, 255),
           sessionId: text(row.session_id, 255),
+        };
+        return {
+          ...identity,
           eventId: text(row.evidence_event_id),
           observedAt: iso(row.evidence_observed_at),
-          taskTitle: nullableText(row.task_title),
+          taskTitle: taskTitleText(row.task_title, identity),
           displayName: nullableText(row.display_name),
           state: nullableText(row.state, 64),
         };

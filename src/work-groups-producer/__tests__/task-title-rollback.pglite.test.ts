@@ -43,6 +43,10 @@ async function rollback(db: PGlite) {
 }
 
 test("task-title reader rollback is checksum/newest guarded and removes only its function", async () => {
+  // The ledger lock closes the later-migration race only when the read after it gets a fresh snapshot. Do not inherit
+  // a caller's REPEATABLE READ default; the native PostgreSQL test exercises the actual two-connection interleaving.
+  expect(DOWN).toContain("BEGIN ISOLATION LEVEL READ COMMITTED;");
+  expect(DOWN).not.toMatch(/\nBEGIN;\n/);
   const db = await database();
   await db.query("UPDATE sessions.__96bulls_migrations SET sha256=repeat('0',64) WHERE name=$1", [STEP]);
   expect(await rollback(db)).toMatchObject({ code: "55000", message: expect.stringContaining("own applied checksum required") });
