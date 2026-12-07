@@ -399,7 +399,9 @@ export const iamPolicyChars = (document: unknown) => JSON.stringify(document).re
  */
 export function assertSrvWriterInlinePoliciesFit(documents: readonly unknown[], refuse: (why: string) => never): number {
   if (documents.length === 0) refuse(`${SRV_WRITER_POLICY_OVER_CAP}: no srv-writer inline policy document to size`);
-  const total = documents.reduce<number>((sum, document) => sum + iamPolicyChars(document), 0);
+  return assertSrvWriterPolicyCharsFit(documents.reduce<number>((sum, document) => sum + iamPolicyChars(document), 0), refuse);
+}
+function assertSrvWriterPolicyCharsFit(total: number, refuse: (why: string) => never): number {
   if (total > SRV_WRITER_POLICY_MAX_CHARS)
     refuse(`${SRV_WRITER_POLICY_OVER_CAP}: the srv-writer inline policies are ${total} characters (whitespace excluded), over IAM's ${SRV_WRITER_POLICY_MAX_CHARS} per user; PutUserPolicy would refuse them`);
   return total;
@@ -1769,8 +1771,12 @@ function srvWriterPolicyUpdatePhase(detailedPlanText: string, refuse: (why: stri
 /**
  * The planned srv-writer user's inline policies must fit IAM's user cap (assertSrvWriterInlinePoliciesFit). The
  * planned side of the user's update block is every unchanged context line plus every `+` line; it is parsed back
- * (parsePlanYaml) and every policy document in it (each mapping with a Statement), changed or not, is summed. Anything
- * the parser does not recognise refuses (`srv_writer_policy_unparsed`): a size that cannot be computed is not admitted.
+ * (parsePlanYaml) and read as the user's declared props: `properties.inlinePolicies`, a non-empty map, and every entry
+ * in it, changed or not, is sized. An entry is a structured policy document (a mapping of Version, Statement and
+ * optionally Id, Statement a non-empty list of mappings), or that document as JSON text (parsed, then sized as the
+ * larger of its compact JSON and its own text without whitespace). Anything else refuses as `srv_writer_policy_unparsed`:
+ * text the parser does not know, a missing or empty map, an opaque, placeholder or non-JSON entry, and a Statement
+ * anywhere outside the map (never counted as a policy). A size that cannot be computed is not admitted.
  */
 function assertSrvWriterPlannedPoliciesFit(detailedPlanText: string, label: string, refuse: (why: string) => never): void {
   const say = (why: string): never => refuse(`${label}: ${why}`);
@@ -1782,16 +1788,36 @@ function assertSrvWriterPlannedPoliciesFit(detailedPlanText: string, label: stri
     if (!line.startsWith("  ")) say("srv_writer_policy_unparsed: an unmarked line outside the rendered properties");
     planned.push(line.slice(2));
   }
-  const tree = parsePlanYaml(planned, (why) => say(`srv_writer_policy_unparsed: ${why}`));
-  const documents: unknown[] = [];
-  const collect = (value: unknown): void => {
-    if (Array.isArray(value)) { value.forEach(collect); return; }
-    if (value === null || typeof value !== "object") return;
-    if (Object.hasOwn(value, "Statement")) { documents.push(value); return; }
-    Object.values(value).forEach(collect);
-  };
-  collect(tree);
-  assertSrvWriterInlinePoliciesFit(documents, say);
+  const unparsed = (why: string): never => say(`srv_writer_policy_unparsed: ${why}`);
+  const tree = parsePlanYaml(planned, unparsed);
+  const isMap = (value: unknown): value is { [key: string]: PlanYaml } => value !== null && typeof value === "object" && !Array.isArray(value);
+  if (!isMap(tree) || JSON.stringify(Object.keys(tree)) !== JSON.stringify(["properties"]) || !isMap(tree.properties))
+    unparsed("the user's update block is not one properties mapping");
+  const properties = (tree as { properties: { [key: string]: PlanYaml } }).properties;
+  const policies = properties.inlinePolicies;
+  if (!isMap(policies) || Object.keys(policies).length === 0) return unparsed("no inlinePolicies map on the planned user");
+  // A Statement outside the inline policies is never a policy of this user's cap: refuse rather than guess.
+  const statementOutside = (value: unknown): boolean =>
+    Array.isArray(value) ? value.some(statementOutside) : isMap(value) && (Object.hasOwn(value, "Statement") || Object.values(value).some(statementOutside));
+  if (Object.entries(properties).some(([key, value]) => key !== "inlinePolicies" && statementOutside(value)))
+    unparsed("a Statement outside inlinePolicies");
+  const isDocument = (value: unknown) => isMap(value)
+    && Object.keys(value).every((key) => key === "Version" || key === "Statement" || key === "Id")
+    && typeof value.Version === "string" && Array.isArray(value.Statement) && value.Statement.length > 0 && value.Statement.every(isMap);
+  let total = 0;
+  for (const [name, entry] of Object.entries(policies)) {
+    if (typeof entry === "string") {
+      let parsed: unknown;
+      try { parsed = JSON.parse(entry); } catch { return unparsed(`inline policy ${JSON.stringify(name)} is not JSON`); }
+      if (!isDocument(parsed)) unparsed(`inline policy ${JSON.stringify(name)} is not a policy document`);
+      total += Math.max(iamPolicyChars(parsed), entry.replace(/\s/g, "").length);
+    } else if (isDocument(entry)) {
+      total += iamPolicyChars(entry);
+    } else {
+      unparsed(`inline policy ${JSON.stringify(name)} is not a policy document`);
+    }
+  }
+  assertSrvWriterPolicyCharsFit(total, say);
 }
 
 type PlanYaml = string | number | boolean | null | PlanYaml[] | { [key: string]: PlanYaml };

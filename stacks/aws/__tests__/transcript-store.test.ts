@@ -585,7 +585,7 @@ describe("transcript store: deploy plan contract", () => {
         ...(statement.Condition ? { Condition: structuredClone(statement.Condition) } : {}),
       }));
     mutate?.(oldPolicy, newPolicy);
-    const document = formatDeclaredPropertyYaml({ policy: oldPolicy }, { policy: newPolicy }, "update");
+    const document = formatDeclaredPropertyYaml({ inlinePolicies: { transcripts: oldPolicy } }, { inlinePolicies: { transcripts: newPolicy } }, "update");
     if (!document) throw new Error("native inbox policy fixture unexpectedly has no diff");
     const rendered = document.lines.map((line) => `  ${line}`).join("\n");
     return detailed(compact).replace("  [transcript-srv-writer] update", `  [transcript-srv-writer] update\n${rendered}`);
@@ -705,7 +705,7 @@ describe("transcript store: deploy plan contract", () => {
     const read = policyStatement(oldPolicy, "ReadLiveObjects");
     read.Resource = read.Resource.filter((r) => r !== MARKER);
     mutate?.(oldPolicy, newPolicy);
-    const document = formatDeclaredPropertyYaml({ policy: oldPolicy }, { policy: newPolicy }, "update");
+    const document = formatDeclaredPropertyYaml({ inlinePolicies: { transcripts: oldPolicy } }, { inlinePolicies: { transcripts: newPolicy } }, "update");
     if (!document) throw new Error("native marker policy fixture unexpectedly has no diff");
     const rendered = document.lines.map((line) => `  ${line}`).join("\n");
     return detailed(compact).replace("  [transcript-srv-writer] update", `  [transcript-srv-writer] update\n${rendered}`);
@@ -717,7 +717,7 @@ describe("transcript store: deploy plan contract", () => {
     // Exactly one rendered line differs between the two sides: the marker resource.
     const block = full.split("\n");
     expect(block.filter((l) => l.startsWith("  + ")).length).toBe(block.filter((l) => l.startsWith("  - ")).length + 1);
-    expect(block.filter((l) => l.startsWith("  + ") && l.includes("/.ledger/"))).toEqual([`  +           - ${MARKER}`]);
+    expect(block.filter((l) => l.startsWith("  + ") && l.includes("/.ledger/"))).toEqual([`  +             - ${MARKER}`]);
     expect(iamPolicyChars(markerPolicy())).toBe(2021);
     expect(check(compact, full, provenance(compact, full))).toBe("srv-writer marker read update");
     // Also with every deployed pipeline resource present as noop (the pipeline-aware dispatch).
@@ -767,6 +767,75 @@ describe("transcript store: deploy plan contract", () => {
       const bad = full.replace("  [transcript-srv-writer] update\n", `  [transcript-srv-writer] update\n${junk}\n`);
       expect(() => check(compact, bad, provenance(compact, bad))).toThrow(/srv-writer marker read update: srv_writer_policy_unparsed/);
     }
+  });
+
+  describe("the planned user's inlinePolicies map, entry by entry", () => {
+    const compact = plan({ "transcript-srv-writer": "update" });
+    const userProps = (inlinePolicies: unknown, extra: Record<string, unknown> = {}) => ({
+      userName: n.srvWriter, path: n.userPath, inlinePolicies,
+      tags: { "96bulls:component": "transcripts", "96bulls:purpose": "relayhistory-api-worker-writes-live-transcripts" }, ...extra,
+    });
+    const render = (oldProps: object, newProps: object) => detailed(compact).replace("  [transcript-srv-writer] update",
+      `  [transcript-srv-writer] update\n${formatDeclaredPropertyYaml(oldProps, newProps, "update")!.lines.map((l) => `  ${l}`).join("\n")}`);
+    /** The marker read on the transcripts policy (optionally without its deny statement, to leave room for a sibling). */
+    const sides = (withoutDeny = false) => {
+      const next = detach(structuredClone(markerPolicy()));
+      const old = detach(structuredClone(markerPolicy()));
+      policyStatement(old, "ReadLiveObjects").Resource = policyStatement(old, "ReadLiveObjects").Resource.filter((r) => r !== MARKER);
+      if (withoutDeny) for (const p of [old, next]) p.Statement = p.Statement.filter((st) => st.Sid !== "NoDeleteNoHistoryNoAdmin");
+      return { old, next };
+    };
+    /** A sibling policy as serialized JSON text whose compact size is exactly `chars`. */
+    const siblingText = (chars: number) => {
+      const doc = (pad: string) => ({ Version: "2012-10-17", Statement: [{ Sid: "S", Effect: "Allow", Action: "s3:GetObject", Resource: `${n.bucketArn}/s/${pad}` }] });
+      const base = iamPolicyChars(doc(""));
+      expect(chars).toBeGreaterThanOrEqual(base);
+      const text = JSON.stringify(doc("x".repeat(chars - base)));
+      expect(iamPolicyChars(JSON.parse(text))).toBe(chars);
+      return text;
+    };
+    const run = (oldProps: object, newProps: object) => { const full = render(oldProps, newProps); return () => check(compact, full, provenance(compact, full)); };
+    const overCap = (total: number) => new RegExp(`srv-writer marker read update: ${SRV_WRITER_POLICY_OVER_CAP}: the srv-writer inline policies are ${total} characters`);
+
+    it("a string-JSON sibling over the remaining budget is counted and refused", () => {
+      const { old, next } = sides();
+      expect(iamPolicyChars(next)).toBe(2021);
+      for (const chars of [200, 400]) {
+        const other = siblingText(chars);
+        expect(run(userProps({ other, transcripts: old }), userProps({ other, transcripts: next }))).toThrow(overCap(2021 + chars));
+      }
+    });
+
+    it("a string-JSON sibling within the remaining budget is counted and admitted, and one character more refuses", () => {
+      const { old, next } = sides(true);
+      const room = SRV_WRITER_POLICY_MAX_CHARS - iamPolicyChars(next);
+      const fits = siblingText(room), over = siblingText(room + 1);
+      expect(run(userProps({ other: fits, transcripts: old }), userProps({ other: fits, transcripts: next }))()).toBe("srv-writer marker read update");
+      expect(run(userProps({ other: over, transcripts: old }), userProps({ other: over, transcripts: next }))).toThrow(overCap(SRV_WRITER_POLICY_MAX_CHARS + 1));
+      // Structured, the same sibling is counted the same.
+      const fitsDoc = JSON.parse(fits), overDoc = JSON.parse(over);
+      expect(run(userProps({ other: fitsDoc, transcripts: old }), userProps({ other: fitsDoc, transcripts: next }))()).toBe("srv-writer marker read update");
+      expect(run(userProps({ other: overDoc, transcripts: old }), userProps({ other: overDoc, transcripts: next }))).toThrow(overCap(SRV_WRITER_POLICY_MAX_CHARS + 1));
+    });
+
+    it("an opaque, placeholder, non-JSON or non-policy entry refuses", () => {
+      const { old, next } = sides(true);
+      for (const other of ["(opaque)", "(known after apply)", "(redacted)", "not json", "{\"Version\":\"2012-10-17\"}", "[]", "42", 42, true, null, [],
+        { Version: "2012-10-17" }, { Version: "2012-10-17", Statement: [] }, { Version: "2012-10-17", Statement: ["x"] }, { Version: "2012-10-17", Statement: [{}], Extra: "x" }, { Statement: [{}] }])
+        expect(run(userProps({ other, transcripts: old }), userProps({ other, transcripts: next })))
+          .toThrow(/srv-writer marker read update: srv_writer_policy_unparsed: inline policy "other" is not/);
+    });
+
+    it("a Statement outside inlinePolicies is never counted as a policy: it refuses", () => {
+      const { old, next } = sides(true);
+      const stray = { Version: "2012-10-17", Statement: [{ Sid: "Stray", Effect: "Allow", Action: "s3:GetObject", Resource: "*" }] };
+      for (const extra of [{ boundary: stray }, { tags: { nested: stray } }, { list: [stray] }])
+        expect(run(userProps({ transcripts: old }, extra), userProps({ transcripts: next }, extra)))
+          .toThrow(/srv-writer marker read update: srv_writer_policy_unparsed: a Statement outside inlinePolicies/);
+      // No inlinePolicies map at all: the same policy under another key is not evidence.
+      const renamed = render({ userName: n.srvWriter, policies: { transcripts: old } }, { userName: n.srvWriter, policies: { transcripts: next } });
+      expect(() => check(compact, renamed, provenance(compact, renamed))).toThrow(/srv-writer marker read update: srv_writer_policy_unparsed: no inlinePolicies map/);
+    });
   });
 
   it("sizes a srv-writer inline policy set against the IAM user cap, failing closed", () => {
