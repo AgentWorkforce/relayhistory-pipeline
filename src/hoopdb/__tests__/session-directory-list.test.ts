@@ -14,6 +14,7 @@ import { SESSION_DIRECTORY_SEARCH_RPC } from "../search-index-contract.ts";
 import {
   directoryCatalogFromProjection,
   writeDirectoryCatalog,
+  writeLegacyDirectoryCatalog,
 } from "../session-directory-catalog.ts";
 import { projectSessionDirectory } from "../session-directory-projector.ts";
 import { SESSION_BOOTSTRAP_FILES } from "../session-bootstrap-chain.ts";
@@ -633,6 +634,27 @@ describe("catalog writer and projector", () => {
       ).toBeNull();
   });
 
+  test("derives one complete opaque registration identity and refuses partial, conflicting or address-shaped values", () => {
+    const identity = (rows: Array<Record<string, unknown>>) => directoryCatalogFromProjection(
+      rows.map((row) => ({ table: "session_catalog_agents", row })),
+    ).registrationIdentity;
+    expect(identity([{ agent_name: "native", registration_name: "relay-worker", registration_id: "agent_worker-1" }]))
+      .toEqual({ name: "relay-worker", ref: "agent_worker-1" });
+    expect(identity([{ agent_name: "native", registration_name: "relay-worker" }])).toBeNull();
+    expect(identity([{ agent_name: "native", registration_name: "relay-worker", registration_id: "relay-worker@machine" }]))
+      .toBeNull();
+    expect(identity([{ agent_name: "native", registration_name: "relay-worker@machine", registration_id: "agent_worker" }]))
+      .toBeNull();
+    expect(identity([
+      { agent_name: "native", registration_name: null, registration_id: null },
+      { agent_name: "native", registration_name: "relay-worker", registration_id: "agent_worker-1" },
+    ])).toEqual({ name: "relay-worker", ref: "agent_worker-1" });
+    expect(identity([
+      { agent_name: "native", registration_name: "relay-worker", registration_id: "agent_worker-1" },
+      { agent_name: "native", registration_name: "other-worker", registration_id: "agent_worker-2" },
+    ])).toBeNull();
+  });
+
   test("the writer feeds the list's agent filter, models, project key and parent/child counts", async () => {
     const db = await database();
     await pointer(db, "m1");
@@ -649,6 +671,7 @@ describe("catalog writer and projector", () => {
     expect(
       await writeDirectoryCatalog(db as never, key, {
         agentNames: ["Helm-Chief"],
+        registrationIdentity: { name: "relay-worker", ref: "agent_worker-1" },
         models: ["o4"],
         projectKey: "github.com/acme/widgets",
         projectKeyMethod: "git_remote",
@@ -671,6 +694,9 @@ describe("catalog writer and projector", () => {
     expect(rows[0]!.git_repo).toBe("git@github.com:acme/widgets.git");
     expect(rows[0]!.git_branch).toBe("main");
     expect(rows[0]!.child_session_count).toBe(2);
+    expect((await db.query(
+      "SELECT agent_name,registration_ref FROM sessions.session_directory_agents WHERE session_id='s-1' AND registration_ref IS NOT NULL",
+    )).rows).toEqual([{ agent_name: "relay-worker", registration_ref: "agent_worker-1" }]);
     expect(ids(await list(db, { projectContains: "acme" }))).toEqual(["s-1"]);
     const child = (await list(db, {})).find((row) => row.session_id === "child-1")!;
     expect(child.parent_session_ids).toEqual(["s-1"]);
@@ -715,6 +741,32 @@ describe("catalog writer and projector", () => {
   };
   const dirKey = (sessionId: string) => ({ orgId: "org-a", workspaceId: "ws-a", harness: "codex", sessionId });
 
+  for (const [writerName, writer] of [
+    ["current", writeDirectoryCatalog],
+    ["legacy", writeLegacyDirectoryCatalog],
+  ] as const) {
+    test(`${writerName} writer: a registration rename keeps the old name only as an ordinary agent`, async () => {
+      const db = await database();
+      await pointer(db, "m1");
+      await projectSessionDirectory(db as never, key);
+      const publish = async (name: string, ref: string, agentNames: string[] = []) => writer(db as never, key, {
+        ...EMPTY,
+        agentNames,
+        registrationIdentity: { name, ref },
+      }, await at(db, "s-1"));
+      expect(await publish("relay-old", "agent_old")).toEqual({ written: true });
+      // relay-new sorts before relay-old. Before the explicit identity-row delete, inserting it first
+      // hit the one-registration partial index while relay-old still held agent_old (23505).
+      expect(await publish("relay-new", "agent_new", ["relay-old"])).toEqual({ written: true });
+      expect((await db.query(
+        "SELECT agent_name,registration_ref FROM sessions.session_directory_agents WHERE session_id='s-1' ORDER BY agent_name",
+      )).rows).toEqual([
+        { agent_name: "relay-new", registration_ref: "agent_new" },
+        { agent_name: "relay-old", registration_ref: null },
+      ]);
+    });
+  }
+
   test("an erased child leaves no edge, id or count on a live parent, by tombstone or by delete (M2)", async () => {
     const db = await database();
     await seed(db, [
@@ -756,7 +808,8 @@ describe("catalog writer and projector", () => {
     let statements = 0, metadataReads = 0;
     const counting = {
       query: (text: string, params?: unknown[]) => {
-        if (text.includes("pg_catalog.pg_attribute") && text.includes("recorded_catalog_title")) {
+        if (text.includes("pg_catalog.pg_attribute") &&
+            (text.includes("recorded_catalog_title") || text.includes("registration_ref"))) {
           metadataReads++;
           expect(text).toMatch(/^SELECT EXISTS/);
           expect(text).not.toMatch(/FOR UPDATE/);
@@ -770,7 +823,7 @@ describe("catalog writer and projector", () => {
     const write = { ...EMPTY, agentNames: ["bot"], relationships: [{ relationshipUid: "r", childSessionId: "c" }] };
     expect((await writeDirectoryCatalog(counting as never, dirKey("p"), write, await at(db, "p"))).written).toBe(true);
     expect(statements).toBe(1);
-    expect(metadataReads).toBe(1);
+    expect(metadataReads).toBe(2);
     // Tombstone after the write: its triggers remove the agents and edges.
     await db.exec("UPDATE sessions.session_directory SET deleted_at = now() WHERE session_id = 'p'");
     const left = async () =>
