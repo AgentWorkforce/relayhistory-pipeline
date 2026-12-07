@@ -5,6 +5,8 @@ import {handler} from '../buffered-gc-lambda.ts';
 import {SemanticPostgresExecutor,type SemanticQueryContext} from '../../search-features/semantic-copy-postgres.ts';
 import {derivedSchemaAssets} from '../../session-pipeline/derived-schema.ts';
 import type {BufferedGcTicket} from '../buffered-protocol.ts';
+import {MinioShapedS3} from './portable-fakes.ts';
+import {VersionedMemoryStore} from './versioned-store.ts';
 
 const uuid=(n:number)=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0');
 const ticket=():BufferedGcTicket=>({key:'96bulls/synthetic/buffered-batches/v1/ws=w/m=srv_'+'0'.repeat(32)+'/b='+'1'.repeat(32)+'-'+'2'.repeat(16)+'-'+'3'.repeat(32)+'.staged.ndjson.zst',sha256:'a'.repeat(64),bytes:10,groupOrdinals:[[0]],stageToken:uuid(1),claimToken:uuid(2),leaseToken:uuid(3),rowVersion:'2',resetEpoch:'0',receiptState:'acknowledged',phase:'cleanup',cleanupState:'retired',keepOrdinals:[],keepGroupIndexes:[]});
@@ -28,15 +30,17 @@ function queries(failAt?:string,failure=error(),onCall?:(phase:string,context:Se
  const query=spyOn(SemanticPostgresExecutor.prototype,'queryBounded').mockImplementation(async(sql:string,_args:unknown[]|undefined,context:SemanticQueryContext)=>{
   calls.push(sql);
   const phase=sql.startsWith('SELECT current_user')?'role_check':sql.startsWith('SET LOCAL hoopdb.db_mode')?'readiness':sql.includes('ingest_buffer_gc_claim')?'claim':
-    sql.includes('ingest_direct_turn_fanout_claim')?'fanout':sql.includes('ingest_direct_turn_fanout_checkpoint')?'checkpoint':'other';
+    sql.includes('ingest_direct_turn_fanout_claim')?'fanout':sql.includes('ingest_direct_turn_fanout_checkpoint')?'checkpoint':
+    sql.includes('ingest_direct_turn_cleanup_age')?'age':'other';
   if(phase===failAt)throw failure;
   await onCall?.(phase,context);
   return {rows:phase==='role_check'?[{me:'bulls96_session_ingest',session:'bulls96_session_ingest'}]:
-    phase==='claim'?[{result:{tickets:[]}}]:phase==='fanout'?[{jobs:[]}]:phase==='checkpoint'?[{ready:true}]:[]};
+    phase==='claim'?[{result:{tickets:[]}}]:phase==='fanout'?[{jobs:[]}]:phase==='checkpoint'?[{ready:true}]:
+    phase==='age'?[{seconds:321}]:[]};
  });restore.push(()=>query.mockRestore());return calls;
 }
 function factories(end:()=>Promise<void>=async()=>{}):GcJobOverrides{
- return {assets,secret:async()=>JSON.stringify({hoopdb_url:url}),pool:()=>({options:{connectionTimeoutMillis:1000},on(){},end} as never),store:()=>({} as never),eraser:()=>({} as never)};
+ return {assets,secret:async()=>JSON.stringify({hoopdb_url:url}),pool:()=>({options:{connectionTimeoutMillis:1000},on(){},end} as never),store:()=>new VersionedMemoryStore(),eraser:()=>({} as never)};
 }
 const cleanupClaims=(calls:string[])=>calls.flatMap((sql)=>{
  const claim=/^SELECT sessions\.(ingest_buffer_gc_claim|ingest_direct_turn_fanout_claim)\(/.exec(sql);
@@ -77,15 +81,39 @@ test('a timed out fence drain preserves the completed buffered tick', async () =
  expect(fanoutContext?.signal.reason).toMatchObject({name:'TimeoutError'});
 });
 
-test('the drain is deferred when buffered GC uses the remaining job budget', async () => {
+test('the drain defers when shared setup exhausts the invocation budget', async () => {
  const now=spyOn(Date,'now').mockReturnValue(1000);restore.push(()=>now.mockRestore());
- let claims=0;
  const calls=queries(undefined,undefined,(phase)=>{
-  if(phase==='claim'&&++claims===bufferedClaims.length)now.mockReturnValue(6000);
+  if(phase==='readiness')now.mockReturnValue(6000);
  });
- expect(await runBufferedGcJob({...env,INGEST_GC_BUDGET_MS:'5000',INGEST_DIRECT_TURNS_FENCE_DRAIN:'true'},factories()))
+ expect(await runBufferedGcJob({...env,INGEST_GC_BUDGET_MS:'5000',INGEST_DIRECT_TURNS_FENCE_DRAIN:'true'},factories(),undefined,false))
    .toEqual({examined:0,finished:0,deferred:0,directTurnFences:0,directTurnFenceFailures:1});
- expect(cleanupClaims(calls)).toEqual(bufferedClaims);
+ expect(cleanupClaims(calls)).toEqual([]);
+});
+
+test('the buffered deadline reserves about eight seconds for enabled G6', async () => {
+ const now=spyOn(Date,'now').mockReturnValue(1000);restore.push(()=>now.mockRestore());
+ const cap = new AbortController();
+ const original = AbortSignal.timeout.bind(AbortSignal);
+ const timeout=spyOn(AbortSignal,'timeout').mockImplementation(ms=>ms===36_500?cap.signal:original(ms));
+ restore.push(()=>timeout.mockRestore());
+ const diagnostics=new BufferedGcDiagnostics();
+ let bufferedDeadline:number|undefined;
+ const calls=queries(undefined,undefined,(phase,context)=>{
+  if(phase==='readiness')now.mockReturnValue(36_000);
+  if(phase==='claim'){
+   bufferedDeadline=context.deadline;
+   cap.abort();
+   now.mockReturnValue(37_500);
+   throw error();
+  }
+ });
+ await expect(runBufferedGcJob({...env,INGEST_DIRECT_TURNS_FENCE_DRAIN:'true'},factories(),diagnostics))
+  .rejects.toMatchObject({code:'sql_57014'});
+ expect(bufferedDeadline).toBe(37_500);
+ expect(timeout.mock.calls.map(([ms])=>ms)).toEqual([36_500,8_500]);
+ expect(calls.at(-1)).toContain('ingest_direct_turn_fanout_checkpoint');
+ expect(diagnostics.directTurnFenceHealthy).toBe(true);
 });
 
 test('phase is invocation-owned, finite, ignores hostile error metadata and survives normal cleanup',()=>{
@@ -164,7 +192,21 @@ async function handlerEnv({buffered=true,direct=false}={}){
  for(const [key,value]of Object.entries({...env,INGEST_GC_EXPECT_GENERATION:generation,INGEST_GC_ENABLED:String(buffered),INGEST_DIRECT_TURNS_FENCE_DRAIN:String(direct)})){
   const old=process.env[key];process.env[key]=value;restore.push(()=>{if(old===undefined)delete process.env[key];else process.env[key]=old});
  }
- const f=spyOn(globalThis,'fetch').mockImplementation(async()=>new Response(JSON.stringify({SecretString:JSON.stringify({hoopdb_url:url})})));restore.push(()=>f.mockRestore());return f;
+ const s3=new MinioShapedS3('https://synthetic-store.test',env.INGEST_GC_BUCKET,env.AWS_REGION,'ASIA'+'A'.repeat(16));
+ const f=spyOn(globalThis,'fetch').mockImplementation(async(input,init)=>{
+  const host=new URL(input instanceof Request ? input.url : String(input));
+  if(host.hostname==='secretsmanager.us-east-1.amazonaws.com'){
+   return new Response(JSON.stringify({SecretString:JSON.stringify({hoopdb_url:url})}));
+  }
+  if(host.hostname!==`${env.INGEST_GC_BUCKET}.s3.${env.AWS_REGION}.amazonaws.com`)throw Error('network forbidden');
+  const headers=new Headers(init?.headers);
+  if(init?.method==='PUT'){
+   expect(headers.get('x-amz-server-side-encryption')).toBe('aws:kms');
+   expect(headers.get('x-amz-server-side-encryption-aws-kms-key-id')).toBe(env.INGEST_GC_KMS_KEY_ARN);
+   headers.delete('x-amz-server-side-encryption');
+  }
+  return s3.fetch(`${s3.origin}/${s3.bucket}${host.pathname}${host.search}`,{...init,headers});
+ });restore.push(()=>f.mockRestore());return f;
 }
 test('actual handler logs only a fixed phase and preserves raw/wrapped terminal messages',async()=>{
  await handlerEnv();const logs:string[]=[];const log=spyOn(console,'log').mockImplementation((s:string)=>{logs.push(s)});restore.push(()=>log.mockRestore());
@@ -187,8 +229,9 @@ test('actual handler reports Healthy when a G6 drain throws after buffered GC',a
  expect(await handler()).toEqual({enabled:true,examined:0,finished:0,deferred:0,directTurnFences:0,directTurnFenceFailures:1});
  expect(cleanupClaims(calls)).toEqual([...bufferedClaims,'ingest_direct_turn_fanout_claim']);
  const entry=JSON.parse(logs.at(-1)!);
- expect(entry).toMatchObject({Healthy:1,DirectTurnFenceHealthy:0,directTurnFenceFailures:1});
+ expect(entry).toMatchObject({Healthy:1,DirectTurnFenceHealthy:0,DirectTurnFenceOldestPendingSeconds:321,directTurnFenceFailures:1});
  expect(entry._aws.CloudWatchMetrics[0].Metrics).toContainEqual({Name:'DirectTurnFenceHealthy',Unit:'Count'});
+ expect(entry._aws.CloudWatchMetrics[0].Metrics).toContainEqual({Name:'DirectTurnFenceOldestPendingSeconds',Unit:'Seconds'});
  expect(logs.at(-1)).not.toContain(privateMarker);
 });
 test('a buffered claim error still allows the G6 drain to checkpoint',async()=>{

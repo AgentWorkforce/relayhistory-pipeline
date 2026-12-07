@@ -89,12 +89,22 @@ the receipt. The hosted issuer's authority needs its own policy review.
   are idle or direct admission is disabled.
   The existing buffered GC Lambda runs the drain on its minute schedule with
   `INGEST_DIRECT_TURNS_FENCE_DRAIN=true`. This separate default-off mode reuses
-  the Lambda's ingest SQL login. Buffered GC runs first with its full budget.
-  The drain claims at most five handoffs and uses at most ten seconds of the
-  remaining time, including after an early buffered error. A deferred or
-  failed drain reports `DirectTurnFenceHealthy=0`
-  independently of the buffered GC health metric. The receiver requires a fresh
-  checkpoint for its physical origin and schema generation. Keep the drain,
+  the Lambda's ingest SQL login. When both modes run, the 45-second budget
+  gives buffered GC a 36.5-second deadline so G6 has about eight seconds
+  even after SQL cancellation. The drain claims at most five handoffs and
+  uses at most ten seconds, including after an early buffered error. A
+  deferred or failed drain reports `DirectTurnFenceHealthy=0`
+  independently of buffered GC health. The direct alarms cover unhealthy
+  or missing drain reports and an oldest pending age of five minutes.
+  Age includes outstanding handoffs and origin-bound turn objects waiting
+  for the managed version collector's verified cleanup. An overdue item
+  remains measurable after the handoff row is removed.
+  The receiver requires a fresh checkpoint for its physical origin and schema
+  generation. Before each checkpoint the Lambda conditionally creates or
+  replaces and reads back one probe in each of the three control key families,
+  even when the queue is empty. The probes use a reserved leading-dot
+  namespace excluded from tenant keys and re-arm scans. The SQL checkpoint
+  records the probe digest. Keep the drain,
   publication collector, and re-arm sweeper running during a write stop.
   The drain and direct write admission both require a separately reviewed IAM grant.
   Give the existing Lambda role `s3:GetObject` and SSE-KMS-conditioned

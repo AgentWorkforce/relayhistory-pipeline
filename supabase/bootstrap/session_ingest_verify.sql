@@ -23,6 +23,7 @@ DECLARE r pg_roles%ROWTYPE; m record;v record;v_mode text:=coalesce(current_sett
  'sessions.ingest_direct_turn_base_origin(jsonb,text,text)',
  'sessions.ingest_direct_turn_capability(jsonb)',
  'sessions.ingest_direct_turn_check_scope(jsonb)',
+ 'sessions.ingest_direct_turn_cleanup_age(jsonb)',
  'sessions.ingest_direct_turn_fanout_checkpoint(jsonb)',
  'sessions.ingest_direct_turn_fanout_claim(jsonb)',
  'sessions.ingest_direct_turn_fanout_finish(jsonb)',

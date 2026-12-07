@@ -59,6 +59,10 @@ test("an S3 commit can resume its original SQL publication and update the exact 
   const fixture = await directTurnsFixture(tenant);
   const { db, store, origin, target, inRole, run, consent } = fixture;
   try {
+    const cleanupAge = async (originSha256 = origin.sha256) => (await run(
+      "SELECT sessions.ingest_direct_turn_cleanup_age($1::jsonb) AS seconds",
+      [JSON.stringify({ generation: target.generation, originSha256 })],
+    )).rows[0]?.seconds as number;
     await sqlTurnFence(run).registerTurnSessions({ tenant, sessions: [[scope.source, scope.sessionId]] });
     const setConsent = (mode: "all" | "selected") => fixture.setConsent(mode, receivedAt.getTime());
     await setConsent("all");
@@ -163,6 +167,10 @@ test("an S3 commit can resume its original SQL publication and update the exact 
     const cleanupUnavailable = await send();
     expect(cleanupUnavailable.status).toBe(503);
     expect(cleanupUnavailable.headers.has(TURN_FENCE_HEADER)).toBe(false);
+    expect(await cleanupAge()).toBe(0);
+    await expect(run("SELECT sessions.ingest_direct_turn_fanout_checkpoint($1::jsonb)", [
+      JSON.stringify({ generation: target.generation, originSha256: origin.sha256 }),
+    ])).rejects.toMatchObject({ code: "22023" });
     expect(await drainDirectTurnFences(run, store, target, signal, 10)).toBe(0);
     const get = await authenticatedReader(fixture);
     const preflight = await get();
@@ -328,7 +336,11 @@ test("an S3 commit can resume its original SQL publication and update the exact 
         expect((await db.query("SELECT user_id FROM sessions.turn_writers")).rows).toEqual([]);
         expect((await db.query("SELECT user_id FROM sessions.ingest_direct_turn_fanout ORDER BY user_id")).rows)
           .toEqual([secondWriter, tenant].map(({ userId }) => ({ user_id: userId })));
+        await db.query("UPDATE sessions.upload_deletions SET deleted_at=clock_timestamp()-interval '120 seconds' WHERE user_id=$1",
+          [tenant.userId]);
+        expect(await cleanupAge()).toBeGreaterThanOrEqual(120);
         const otherTarget = { ...target, origin: wrongOrigin };
+        expect(await cleanupAge(wrongOrigin.sha256)).toBe(0);
         expect(await drainDirectTurnFences(run, store, otherTarget, signal, 10)).toBe(0);
         expect((await db.query("SELECT count(*)::int AS pending FROM sessions.ingest_direct_turn_fanout")).rows)
           .toEqual([{ pending: 2 }]);
@@ -377,6 +389,7 @@ test("an S3 commit can resume its original SQL publication and update the exact 
     expect(erasedInFlight.headers.has(TURN_FENCE_HEADER)).toBe(false);
     expect(await erasedInFlight.json()).toMatchObject({ error: { code: "operator_session_erased" } });
     expect(await drainDirectTurnFences(run, store, target, signal, 10)).toBe(0);
+    expect(await cleanupAge()).toBeGreaterThanOrEqual(120);
     for (const writer of [tenant, secondWriter]) {
       const ledgerKeys = s3LedgerKeys(origin.keyRoot, writer);
       const fence = await s3LedgerObjects(store, origin.keyRoot).readFence(ledgerKeys.fence);
@@ -407,6 +420,16 @@ test("an S3 commit can resume its original SQL publication and update the exact 
     expect(remaining[0]!.id).not.toBe(beforeErase[0]!.id);
     expect(JSON.parse(new TextDecoder().decode(remaining[0]!.body!))).toMatchObject({ kind: "upload-generation-redaction" });
     expect(await gc.claim(100, signal)).toEqual([]);
+    // The earlier collector race leased objects but never purged them.
+    expect(await cleanupAge()).toBeGreaterThanOrEqual(120);
+    await db.exec(`UPDATE sessions.ingest_publication_objects
+      SET lease_until=clock_timestamp()-interval '1 second' WHERE lease_token IS NOT NULL`);
+    const retriedCleanup = await gc.claim(100, signal);
+    expect(retriedCleanup.length).toBeGreaterThan(0);
+    for (const ticket of retriedCleanup) {
+      expect(await collectPublicationObject(ticket, { ledger: gc, target, store, eraser: store.eraser() }, signal)).toBe(true);
+    }
+    expect(await cleanupAge()).toBe(0);
 
     const resetSession = "fixture-reset-session";
     const resetWire = updateWire(first.revision + 8, "published before a user reset");

@@ -136,7 +136,10 @@ export const LEGACY_REVISION_SHARDS = 64;
 export const LEGACY_SHARD_KEY = /\/ledger\/revisions\/o=([0-9a-f]{32})\/r=([0-9a-f]{2})\.json$/;
 
 export function s3LedgerKeys(keyRoot: string, tenant: LedgerTenant) {
-  const dir = admissionUserDir(keyRoot, tenant);
+  return s3LedgerKeysIn(admissionUserDir(keyRoot, tenant));
+}
+
+export function s3LedgerKeysIn(dir: string) {
   return {
     dir,
     fence: `${dir}/upload-fences.json`,

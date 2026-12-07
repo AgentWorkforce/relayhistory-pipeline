@@ -16,6 +16,8 @@ import { s3PublicationOrigin } from "./publication-origin.ts";
 
 export const directTurnFenceDrainEnabled = (env: NodeJS.ProcessEnv): boolean =>
   env.INGEST_DIRECT_TURNS_FENCE_DRAIN === "true";
+// The extra half second covers the owned SQL executor's connection cancellation.
+const DIRECT_TURN_FENCE_RESERVE_MS = 8_500;
 export interface GcJobConfig {region:"us-east-1";accountId:string;supabaseProjectRef:string;bucket:string;kmsKeyArn:string;secretArn:string;expectedGeneration:string;limit:number;budgetMs:number}
 function no(code:string):never{throw new BufferedGcError(code)}
 export function gcJobConfig(env:NodeJS.ProcessEnv):GcJobConfig{
@@ -81,6 +83,12 @@ export async function runBufferedGcJob(env:NodeJS.ProcessEnv,overrides:GcJobOver
  if(assets.expected.generation!==config.expectedGeneration||!assets.expected.names.length||
   Object.values(assets.verifiers).length!==4||Object.values(assets.verifiers).some(s=>typeof s!=="string"||!s.trim()))no("compiled_generation_mismatch");
  const deadline=Date.now()+config.budgetMs,controller=new AbortController(),timer=setTimeout(()=>controller.abort(),config.budgetMs);
+ const direct = directTurnFenceDrainEnabled(env);
+ const drainReserve = direct && buffered ? Math.min(DIRECT_TURN_FENCE_RESERVE_MS, Math.floor(config.budgetMs / 2)) : 0;
+ const bufferedDeadline = deadline - drainReserve;
+ const bufferedSignal = drainReserve
+   ? AbortSignal.any([controller.signal, AbortSignal.timeout(config.budgetMs - drainReserve)])
+   : controller.signal;
  const actualFetch=overrides.fetcher??fetch;
  const fetchWithin = (signal: AbortSignal) => ((input, init) => {
   signal.throwIfAborted();
@@ -119,9 +127,21 @@ export async function runBufferedGcJob(env:NodeJS.ProcessEnv,overrides:GcJobOver
      if (drainDeadline <= now || controller.signal.aborted) return deferred;
      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(drainDeadline - now)]);
      const origin = s3PublicationOrigin({ provider: "s3", bucket: config.bucket, region: config.region, keyRoot: "96bulls" });
+     const run = (text: string, params: unknown[]) => sql.queryBounded<Record<string, unknown>>(
+       text, params, { signal, deadline: Math.min(drainDeadline, Date.now() + 1800) },
+     );
+     try {
+       const age = await run("SELECT sessions.ingest_direct_turn_cleanup_age($1::jsonb) AS seconds", [
+         JSON.stringify({ generation: config.expectedGeneration, originSha256: origin.sha256 }),
+       ]);
+       const seconds = age.rows[0]?.seconds;
+       if (age.rows.length === 1 && typeof seconds === "number" && Number.isSafeInteger(seconds) && seconds >= 0)
+         diagnostics.recordDirectTurnFenceAge(seconds);
+     } catch {
+       // Missing telemetry alarms independently of the handoff.
+     }
      const directTurnFences = await drainDirectTurnFences(
-       (text, params) => sql.queryBounded(text, params, { signal, deadline: Math.min(drainDeadline, Date.now() + 1800) }),
-       makeStore(fetchWithin(signal)), { ...origin, origin, generation: config.expectedGeneration }, signal, 5,
+       run, makeStore(fetchWithin(signal)), { ...origin, origin, generation: config.expectedGeneration }, signal, 5,
      );
      diagnostics.directTurnFenceCompleted();
      return { directTurnFences, directTurnFenceFailures: 0 };
@@ -134,18 +154,21 @@ export async function runBufferedGcJob(env:NodeJS.ProcessEnv,overrides:GcJobOver
   let directResult: Awaited<ReturnType<typeof drain>> | undefined;
   try {
    if (buffered) {
-     const rawStore = makeStore(boundedFetch);
-     const eraser=(overrides.eraser??createS3Eraser)({bucket:config.bucket,region:config.region,credentials:credentials(),fetch:boundedFetch});
+     bufferedSignal.throwIfAborted();
+     const bufferedFetch = fetchWithin(bufferedSignal);
+     const rawStore = makeStore(bufferedFetch);
+     const bufferedContext = () => ({ signal: bufferedSignal, deadline: Math.min(bufferedDeadline, Date.now() + 1800) });
+     const eraser=(overrides.eraser??createS3Eraser)({bucket:config.bucket,region:config.region,credentials:credentials(),fetch:bufferedFetch});
      diagnostics.phase("tick");
      result=await bufferedGcTick({keyRoot:"96bulls",store:scopedGcStore(rawStore),
-      eraser:{eraseObjectExcept:async(key,version)=>{if(!bufferedKeyAllowed(key))no("eraser_scope");controller.signal.throwIfAborted();return eraser.eraseObjectExcept(key,version)}},
-      ledger:sqlBufferedGcLedger({query:(s,p)=>sql.queryBounded(s,p,context())},config.expectedGeneration,diagnostics),diagnostics},config.limit);
+      eraser:{eraseObjectExcept:async(key,version)=>{if(!bufferedKeyAllowed(key))no("eraser_scope");bufferedSignal.throwIfAborted();return eraser.eraseObjectExcept(key,version)}},
+      ledger:sqlBufferedGcLedger({query:(s,p)=>sql.queryBounded(s,p,bufferedContext())},config.expectedGeneration,diagnostics),diagnostics},config.limit);
      diagnostics.phase("tick");
-     controller.signal.throwIfAborted();
+     bufferedSignal.throwIfAborted();
    }
   } finally {
-   // A failed buffered tick also leaves the optional drain its remaining time.
-   if (directTurnFenceDrainEnabled(env)) directResult = await drain();
+   // Whether or not the buffered tick succeeded, the drain has its own deadline.
+   if (direct) directResult = await drain();
   }
   return { ...result, ...directResult };
  }catch(error){

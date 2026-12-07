@@ -65,6 +65,9 @@
     }
   },
   "Conditions": {
+    "DirectTurnFenceDrainArmed": {
+      "Fn::Equals": [{ "Ref": "EnableDirectTurnFenceDrain" }, "true"]
+    },
     "Armed": {
       "Fn::Or": [
         { "Fn::Equals": [{ "Ref": "EnableGc" }, "true"] },
@@ -388,6 +391,38 @@
             "notBreaching"
           ]
         }
+      }
+    },
+    "DirectTurnFenceHealthyAlarm": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Condition": "DirectTurnFenceDrainArmed",
+      "Properties": {
+        "AlarmDescription": "The direct turn fence drain or its conditional S3 probe failed.",
+        "Namespace": "96Bulls/BufferedGc",
+        "MetricName": "DirectTurnFenceHealthy",
+        "Dimensions": [{ "Name": "FunctionName", "Value": { "Ref": "FunctionName" } }],
+        "Statistic": "Minimum",
+        "Period": 60,
+        "EvaluationPeriods": 1,
+        "Threshold": 1,
+        "ComparisonOperator": "LessThanThreshold",
+        "TreatMissingData": "breaching"
+      }
+    },
+    "DirectTurnFenceCleanupAgeAlarm": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Condition": "DirectTurnFenceDrainArmed",
+      "Properties": {
+        "AlarmDescription": "A direct turn fence handoff or managed version purge has waited five minutes.",
+        "Namespace": "96Bulls/BufferedGc",
+        "MetricName": "DirectTurnFenceOldestPendingSeconds",
+        "Dimensions": [{ "Name": "FunctionName", "Value": { "Ref": "FunctionName" } }],
+        "Statistic": "Maximum",
+        "Period": 60,
+        "EvaluationPeriods": 1,
+        "Threshold": 300,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "breaching"
       }
     },
     "ErrorsAlarm": {

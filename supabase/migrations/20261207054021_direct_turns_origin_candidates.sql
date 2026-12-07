@@ -319,6 +319,7 @@ GRANT EXECUTE ON FUNCTION sessions.ingest_direct_turn_fanout_finish(jsonb) TO bu
 CREATE TABLE sessions.ingest_direct_turn_fanout_checkpoint (
   origin_sha256 text PRIMARY KEY CHECK (origin_sha256 ~ '^[0-9a-f]{64}$'),
   generation text NOT NULL CHECK (generation ~ '^[0-9a-f]{64}$'),
+  probe_sha256 text NOT NULL CHECK (probe_sha256 ~ '^[0-9a-f]{64}$'),
   completed_at timestamptz NOT NULL
 );
 ALTER TABLE sessions.ingest_direct_turn_fanout_checkpoint ENABLE ROW LEVEL SECURITY;
@@ -328,23 +329,60 @@ REVOKE ALL ON sessions.ingest_direct_turn_fanout_checkpoint
 CREATE FUNCTION sessions.ingest_direct_turn_fanout_checkpoint(p jsonb) RETURNS boolean
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp
 AS $direct_fanout_checkpoint$
+DECLARE v_probe text;
 BEGIN
   PERFORM sessions.ingest_require_role('bulls96_session_ingest');
-  PERFORM sessions.ingest_exact_keys(p,ARRAY['generation','originSha256']);
+  PERFORM sessions.ingest_exact_keys(p,ARRAY['generation','originSha256','probeSha256']);
   PERFORM sessions.ingest_require_generation(p->>'generation');
   PERFORM sessions.ingest_publication_origin_validate('s3',p->>'originSha256');
+  v_probe:=sessions.ingest_digest(p->'probeSha256');
   IF EXISTS (SELECT 1 FROM sessions.ingest_direct_turn_fanout q
     WHERE q.origin_sha256=p->>'originSha256' AND q.queued_at<clock_timestamp()-interval '5 minutes')
   THEN RETURN false; END IF;
-  INSERT INTO sessions.ingest_direct_turn_fanout_checkpoint (origin_sha256,generation,completed_at)
-  VALUES (p->>'originSha256',p->>'generation',clock_timestamp())
-  ON CONFLICT (origin_sha256) DO UPDATE SET generation=excluded.generation,completed_at=excluded.completed_at;
+  INSERT INTO sessions.ingest_direct_turn_fanout_checkpoint (origin_sha256,generation,probe_sha256,completed_at)
+  VALUES (p->>'originSha256',p->>'generation',v_probe,clock_timestamp())
+  ON CONFLICT (origin_sha256) DO UPDATE SET generation=excluded.generation,
+    probe_sha256=excluded.probe_sha256,completed_at=excluded.completed_at;
   RETURN true;
 END
 $direct_fanout_checkpoint$;
 REVOKE ALL ON FUNCTION sessions.ingest_direct_turn_fanout_checkpoint(jsonb)
   FROM PUBLIC,anon,authenticated,service_role,bulls96_session_ingest,bulls96_session_ingest_seeder,search_consumer_runtime,bulls96_read_api;
 GRANT EXECUTE ON FUNCTION sessions.ingest_direct_turn_fanout_checkpoint(jsonb) TO bulls96_session_ingest;
+
+-- Keep measuring a managed object after the handoff row disappears, until
+-- the origin-bound collector has verified deletion of its prior versions.
+CREATE FUNCTION sessions.ingest_direct_turn_cleanup_age(p jsonb) RETURNS integer
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp
+AS $direct_cleanup_age$
+DECLARE v_origin_sha256 text:=p->>'originSha256'; v_oldest timestamptz;
+BEGIN
+  PERFORM sessions.ingest_require_role('bulls96_session_ingest');
+  PERFORM sessions.ingest_exact_keys(p,ARRAY['generation','originSha256']);
+  PERFORM sessions.ingest_require_generation(p->>'generation');
+  PERFORM sessions.ingest_publication_origin_validate('s3',v_origin_sha256);
+  SELECT min(pending.since) INTO v_oldest FROM (
+    SELECT min(q.queued_at) AS since FROM sessions.ingest_direct_turn_fanout q WHERE q.origin_sha256=v_origin_sha256
+    UNION ALL
+    SELECT min(least(d.deleted_at,g.retired_at))
+    FROM sessions.ingest_publication_generations g
+    JOIN sessions.ingest_publication_generation_origins z USING(generation)
+    LEFT JOIN sessions.upload_deletions d ON
+      (d.org_id,d.workspace_id,d.user_id,d.origin_id,d.source,d.session_id)=
+      (g.org_id,g.workspace_id,g.user_id,g.origin_id,g.source,g.session_id)
+    WHERE g.origin_id='relayhistory:conversation_turns:v1'
+      AND z.storage_provider='s3' AND z.storage_origin_sha256=v_origin_sha256
+      AND (d.deleted_at IS NOT NULL OR g.state='retired')
+      AND EXISTS (
+        SELECT 1 FROM sessions.ingest_publication_objects o WHERE o.generation=g.generation AND o.cleanup_state<>'redacted'
+      )
+  ) pending;
+  RETURN least(2147483647,greatest(0,floor(extract(epoch FROM clock_timestamp()-v_oldest))))::integer;
+END
+$direct_cleanup_age$;
+REVOKE ALL ON FUNCTION sessions.ingest_direct_turn_cleanup_age(jsonb)
+  FROM PUBLIC,anon,authenticated,service_role,bulls96_session_ingest,bulls96_session_ingest_seeder,search_consumer_runtime,bulls96_read_api;
+GRANT EXECUTE ON FUNCTION sessions.ingest_direct_turn_cleanup_age(jsonb) TO bulls96_session_ingest;
 
 CREATE FUNCTION sessions.ingest_direct_turn_capability(p jsonb) RETURNS boolean
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp

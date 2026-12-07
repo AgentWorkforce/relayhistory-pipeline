@@ -43,6 +43,19 @@ test("either optional cleanup mode can arm the existing minute schedule", () => 
   expect(t.Resources.Function.Properties.Code.S3ObjectVersion).toEqual({ Ref: "CodeVersion" });
   expect(t.Resources.HealthyAlarm.Properties.TreatMissingData).toEqual({ "Fn::If": ["Armed", "breaching", "notBreaching"] });
 });
+test("direct alarms exist only when the drain is enabled and alarm independently", () => {
+  expect(t.Conditions.DirectTurnFenceDrainArmed).toEqual({ "Fn::Equals": [{ Ref: "EnableDirectTurnFenceDrain" }, "true"] });
+  expect(t.Resources.DirectTurnFenceHealthyAlarm).toMatchObject({
+    Type: "AWS::CloudWatch::Alarm", Condition: "DirectTurnFenceDrainArmed",
+    Properties: { MetricName: "DirectTurnFenceHealthy", Statistic: "Minimum", Threshold: 1,
+      ComparisonOperator: "LessThanThreshold", TreatMissingData: "breaching" },
+  });
+  expect(t.Resources.DirectTurnFenceCleanupAgeAlarm).toMatchObject({
+    Type: "AWS::CloudWatch::Alarm", Condition: "DirectTurnFenceDrainArmed",
+    Properties: { MetricName: "DirectTurnFenceOldestPendingSeconds", Statistic: "Maximum", Threshold: 300,
+      ComparisonOperator: "GreaterThanOrEqualToThreshold", TreatMissingData: "breaching" },
+  });
+});
 test("deployment identity is a required stack input wired to the job, never defaulted", () => {
   const vars = t.Resources.Function.Properties.Environment.Variables;
   expect(vars.INGEST_GC_AWS_ACCOUNT_ID).toEqual({ Ref: "AwsAccountId" });

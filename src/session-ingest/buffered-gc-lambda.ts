@@ -10,12 +10,24 @@ export async function handler(_event:unknown={},_context?:unknown){
  if(!buffered && !direct)return{enabled:false};
  const diagnostics=new BufferedGcDiagnostics();
  const name=process.env.AWS_LAMBDA_FUNCTION_NAME??"buffered-gc";
- const metrics=[{Name:"Healthy",Unit:"Count"},...(direct?[{Name:"DirectTurnFenceHealthy",Unit:"Count"}]:[])];
- const metric=(healthy:number,counts:Record<string,number>,phase?:BufferedGcPhase)=>console.log(JSON.stringify({
-  _aws:{Timestamp:Date.now(),CloudWatchMetrics:[{Namespace:"96Bulls/BufferedGc",Dimensions:[["FunctionName"]],Metrics:metrics}]},
-  FunctionName:/^[A-Za-z0-9_-]{1,64}$/.test(name)?name:"buffered-gc",Healthy:healthy,
-  ...(direct?{DirectTurnFenceHealthy:Number(diagnostics.directTurnFenceHealthy)}:{}),
-  ...counts,...(phase?{GcPhase:phase}:{})}));
+ const metric=(healthy:number,counts:Record<string,number>,phase?:BufferedGcPhase)=>{
+  const metrics=[{Name:"Healthy",Unit:"Count"}];
+  const directMetrics:Record<string,number>={};
+  if(direct){
+   metrics.push({Name:"DirectTurnFenceHealthy",Unit:"Count"});
+   directMetrics.DirectTurnFenceHealthy=Number(diagnostics.directTurnFenceHealthy);
+   const age=diagnostics.directTurnFenceOldestPendingSeconds;
+   if(age!==undefined){
+    metrics.push({Name:"DirectTurnFenceOldestPendingSeconds",Unit:"Seconds"});
+    directMetrics.DirectTurnFenceOldestPendingSeconds=age;
+   }
+  }
+  console.log(JSON.stringify({
+   _aws:{Timestamp:Date.now(),CloudWatchMetrics:[{Namespace:"96Bulls/BufferedGc",Dimensions:[["FunctionName"]],Metrics:metrics}]},
+   FunctionName:/^[A-Za-z0-9_-]{1,64}$/.test(name)?name:"buffered-gc",Healthy:healthy,
+   ...directMetrics,...counts,...(phase?{GcPhase:phase}:{}),
+  }));
+ };
  try{
   const {runBufferedGcJob}=await import("./buffered-gc-job.ts");
   const result=await runBufferedGcJob(process.env,{},diagnostics,buffered);
