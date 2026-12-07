@@ -52,6 +52,7 @@ import {
   backlogOpsRunName,
   isCatchup,
   isMarker,
+  isEmptyLedgerMarker,
   refuseBacklogOps as refuse,
 } from "../src/session-ingest/backlog-ops.ts";
 import {
@@ -121,8 +122,9 @@ export async function backlogOpsGithubGate(
   if (input.mode === "backfill-catchup-execute" && !(created.full! < created.dry!)) refuse("backlog_ops_gate_full_order");
   // The marker: FULL before its catch-up (which followed it: the credential step checks the catch-up's t), and an
   // execute's DRY after that catch-up, so the dry looked at the org after the stop and the catch-up.
-  if (isMarker(input.mode) && !(created.full! < created.backfill!)) refuse("backlog_ops_gate_full_order");
-  if (input.mode === "marker-execute" && !(created.backfill! < created.dry!)) refuse("backlog_ops_gate_order");
+  const markerBackfill = isMarker(input.mode) && !isEmptyLedgerMarker(input);
+  if (markerBackfill && !(created.full! < created.backfill!)) refuse("backlog_ops_gate_full_order");
+  if (input.mode === "marker-execute" && markerBackfill && !(created.backfill! < created.dry!)) refuse("backlog_ops_gate_order");
   // t: FULL's created_at minus the margin, from this API only. Every run binding FULL gets it (a drain's BACKFILL may be
   // a catch-up; the credential step uses it only then).
   let revisionsSinceMs: number | null = null;
@@ -137,7 +139,7 @@ export async function backlogOpsGithubGate(
       dispatch: "backlog_ops_gate_human_dispatch",
     });
   // The marker's catch-up created_at (its deadline and its controls floor), from this API only.
-  const catchupCreatedMs = isMarker(input.mode) ? created.backfill! : null;
+  const catchupCreatedMs = markerBackfill ? created.backfill! : null;
   return { ...input, environment, revisionsSinceMs, catchupCreatedMs };
 }
 
