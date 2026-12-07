@@ -126,8 +126,9 @@ The entry does not cover:
 
 Every `workflow_dispatch` still needs owner words that name it, including the
 trusted ci.flow GitHub gate on a `ci/<sha>` snapshot. An entry covers a
-dispatch only when its quoted words name it, for example "may run CI" for the
-lane. Excluding dispatches on `main` does not turn a landing approval into a
+dispatch only when its quoted words name it, for example "may run the
+ci.flow GitHub gate (ci.yml and pg-proof.yml)" for the lane. Words that name
+only local CI do not cover a hosted dispatch. Excluding dispatches on `main` does not turn a landing approval into a
 go for dispatches anywhere else.
 
 The review round, the blocker/major rule and green CI still apply to every
