@@ -59,6 +59,9 @@ BEGIN
  IF to_regclass('sessions.ingest_direct_turn_candidates') IS NULL THEN
   v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE fn NOT LIKE 'sessions.ingest\_direct\_turn\_%');
  END IF;
+ IF to_regclass('sessions.ingest_managed_turn_purge_generations') IS NULL THEN
+  v_allowed:=array_remove(v_allowed,'sessions.ingest_managed_turn_purge_age(jsonb)');
+ END IF;
  -- Allowed, not required before 20261105062030 installs the durable legacy-owner mapping.
  -- Once the table exists both RPCs remain mandatory, so a partial or edited migration fails closed.
  IF to_regclass('sessions.legacy_export_scope_authority') IS NULL THEN

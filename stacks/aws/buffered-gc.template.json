@@ -425,6 +425,22 @@
         "TreatMissingData": "breaching"
       }
     },
+    "DirectTurnManagedPurgeAgeAlarm": {
+      "Type": "AWS::CloudWatch::Alarm",
+      "Condition": "DirectTurnFenceDrainArmed",
+      "Properties": {
+        "AlarmDescription": "The oldest managed direct-turn S3 purge has waited five minutes.",
+        "Namespace": "96Bulls/BufferedGc",
+        "MetricName": "DirectTurnManagedPurgeAgeSeconds",
+        "Dimensions": [{ "Name": "FunctionName", "Value": { "Ref": "FunctionName" } }],
+        "Statistic": "Maximum",
+        "Period": 60,
+        "EvaluationPeriods": 1,
+        "Threshold": 300,
+        "ComparisonOperator": "GreaterThanOrEqualToThreshold",
+        "TreatMissingData": "breaching"
+      }
+    },
     "ErrorsAlarm": {
       "Type": "AWS::CloudWatch::Alarm",
       "Properties": {

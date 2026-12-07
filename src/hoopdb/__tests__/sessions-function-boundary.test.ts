@@ -110,6 +110,7 @@ describe("unified sessions function-boundary generator", () => {
       "supabase/rollbacks/20261205174330_publication_azure_gc.down.sql",
       "supabase/rollbacks/20261207050751_hosted_turns_neon_free.down.sql",
       "supabase/rollbacks/20261207054021_direct_turns_origin_candidates.down.sql",
+      "supabase/rollbacks/20261207111039_direct_turn_managed_purge_age.down.sql",
     ]);
   });
 

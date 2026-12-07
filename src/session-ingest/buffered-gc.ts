@@ -24,6 +24,7 @@ export class BufferedGcDiagnostics {
   #current: BufferedGcPhase = 'unknown';
   #directTurnFenceHealthy = false;
   #directTurnFenceHandoffAgeSeconds: number | undefined;
+  #directTurnManagedPurgeAgeSeconds: number | undefined;
   readonly #failures = new Map<unknown, BufferedGcPhase>();
   phase(value: unknown): void {
     this.#current = typeof value === 'string' && (GC_PHASES as readonly string[]).includes(value) ? value as BufferedGcPhase : 'unknown';
@@ -36,6 +37,8 @@ export class BufferedGcDiagnostics {
   get directTurnFenceHealthy(): boolean { return this.#directTurnFenceHealthy; }
   recordDirectTurnFenceHandoffAge(seconds: number): void { this.#directTurnFenceHandoffAgeSeconds = seconds; }
   get directTurnFenceHandoffAgeSeconds(): number | undefined { return this.#directTurnFenceHandoffAgeSeconds; }
+  recordDirectTurnManagedPurgeAge(seconds: number): void { this.#directTurnManagedPurgeAgeSeconds = seconds; }
+  get directTurnManagedPurgeAgeSeconds(): number | undefined { return this.#directTurnManagedPurgeAgeSeconds; }
 }
 function no(code: string): never { throw new BufferedGcError(code); }
 export function assertBufferedSpec(v: unknown): asserts v is BufferedStageSpec {

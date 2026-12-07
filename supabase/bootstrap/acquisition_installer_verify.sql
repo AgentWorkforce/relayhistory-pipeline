@@ -55,6 +55,9 @@ BEGIN
  IF to_regclass('sessions.ingest_direct_turn_candidates') IS NULL THEN
   v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE fn NOT LIKE 'sessions.ingest\_direct\_turn\_%');
  END IF;
+ IF to_regclass('sessions.ingest_managed_turn_purge_generations') IS NULL THEN
+  v_allowed:=array_remove(v_allowed,'sessions.ingest_managed_turn_purge_age(jsonb)');
+ END IF;
  SELECT array_agg(to_regprocedure(fn)::oid) INTO v_oids FROM unnest(v_allowed) fn;
  IF cardinality(v_oids)<>cardinality(v_allowed) OR array_position(v_oids,NULL) IS NOT NULL
  THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='acquisition installer RPC missing';END IF;

@@ -49,6 +49,7 @@ DECLARE r pg_roles%ROWTYPE; m record;v record;v_mode text:=coalesce(current_sett
  'sessions.ingest_history_scope_build_keys(jsonb)',
  'sessions.ingest_history_scope_capture(jsonb)',
  'sessions.ingest_history_scope_install(jsonb)',
+ 'sessions.ingest_managed_turn_purge_age(jsonb)',
  'sessions.ingest_operator_erase_receipt(text,text,text,text)',
  'sessions.ingest_operator_runtime_authorize(text,text,text,text,uuid)',
  'sessions.ingest_operator_runtime_authorize_azure(text,text,text,text,uuid,text,text)',
@@ -156,6 +157,9 @@ BEGIN
  -- The direct turn RPCs are required as a group once their migration is installed.
  IF to_regclass('sessions.ingest_direct_turn_candidates') IS NULL THEN
   v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE fn NOT LIKE 'sessions.ingest\_direct\_turn\_%');
+ END IF;
+ IF to_regclass('sessions.ingest_managed_turn_purge_generations') IS NULL THEN
+  v_allowed:=array_remove(v_allowed,'sessions.ingest_managed_turn_purge_age(jsonb)');
  END IF;
  SELECT array_agg(to_regprocedure(fn)::oid) INTO v_oids FROM unnest(v_allowed) fn;
  IF cardinality(v_oids)<>cardinality(v_allowed) OR array_position(v_oids,NULL) IS NOT NULL

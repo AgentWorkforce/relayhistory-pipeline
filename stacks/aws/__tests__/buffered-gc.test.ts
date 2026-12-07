@@ -55,6 +55,11 @@ test("direct alarms exist only when the drain is enabled and alarm independently
     Properties: { MetricName: "DirectTurnFenceHandoffAgeSeconds", Statistic: "Maximum", Threshold: 300,
       ComparisonOperator: "GreaterThanOrEqualToThreshold", TreatMissingData: "breaching" },
   });
+  expect(t.Resources.DirectTurnManagedPurgeAgeAlarm).toMatchObject({
+    Type: "AWS::CloudWatch::Alarm", Condition: "DirectTurnFenceDrainArmed",
+    Properties: { MetricName: "DirectTurnManagedPurgeAgeSeconds", Statistic: "Maximum", Threshold: 300,
+      ComparisonOperator: "GreaterThanOrEqualToThreshold", TreatMissingData: "breaching" },
+  });
 });
 test("deployment identity is a required stack input wired to the job, never defaulted", () => {
   const vars = t.Resources.Function.Properties.Environment.Variables;

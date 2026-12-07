@@ -2744,14 +2744,26 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
       return src.slice(open, src.indexOf(tag, open));
     };
     const DIRECT_CANDIDATES = "upstream:20261207054021_direct_turns_origin_candidates.sql";
+    const MANAGED_PURGE_AGE = "upstream:20261207111039_direct_turn_managed_purge_age.sql";
+    const ingestVerifier = readFileSync(join(root, "supabase/bootstrap/session_ingest_verify.sql"), "utf8");
+    const verifyIngest = () => db.exec(`BEGIN; SET LOCAL hoopdb.db_mode='supabase';\n${ingestVerifier}\nCOMMIT;`);
+    expect(await names()).toContain(MANAGED_PURGE_AGE);
+    await verifyIngest();
+    const purgeAcl = await db.query(`SELECT
+      has_function_privilege('bulls96_session_ingest','sessions.ingest_managed_turn_purge_age(jsonb)','EXECUTE') AS ingest,
+      has_function_privilege('service_role','sessions.ingest_managed_turn_purge_age(jsonb)','EXECUTE') AS runtime`);
+    expect(purgeAcl.rows).toEqual([{ ingest: true, runtime: false }]);
     expect(await names()).toContain(DIRECT_CANDIDATES);
     expect(await relation("sessions.ingest_direct_turn_candidates")).toBe("sessions.ingest_direct_turn_candidates");
     expect((await failure(rollback("20261207050751_hosted_turns_neon_free.down.sql")))?.code).toBe("55000");
+    expect((await failure(rollback("20261207054021_direct_turns_origin_candidates.down.sql")))?.code).toBe("55000");
+    await rollback("20261207111039_direct_turn_managed_purge_age.down.sql");
+    expect(await names()).not.toContain(MANAGED_PURGE_AGE);
+    await verifyIngest();
     await rollback("20261207054021_direct_turns_origin_candidates.down.sql");
     expect(await names()).not.toContain(DIRECT_CANDIDATES);
     expect(await relation("sessions.ingest_direct_turn_candidates")).toBeNull();
-    const ingestVerifier = readFileSync(join(root, "supabase/bootstrap/session_ingest_verify.sql"), "utf8");
-    await db.exec(`BEGIN; SET LOCAL hoopdb.db_mode='supabase';\n${ingestVerifier}\nCOMMIT;`);
+    await verifyIngest();
     expect((await procSrc("sessions.ingest_publication_gc_claim_origin(jsonb,text,text)")).s)
       .toBe(bodyOf("20261205174330_publication_azure_gc.sql", "ingest_publication_gc_claim_origin", "$gc_claim$"));
     expect((await procSrc("sessions.ingest_publication_gc_finish_origin(jsonb,text,text)")).s)

@@ -31,12 +31,12 @@ function queries(failAt?:string,failure=error(),onCall?:(phase:string,context:Se
   calls.push(sql);
   const phase=sql.startsWith('SELECT current_user')?'role_check':sql.startsWith('SET LOCAL hoopdb.db_mode')?'readiness':sql.includes('ingest_buffer_gc_claim')?'claim':
     sql.includes('ingest_direct_turn_fanout_claim')?'fanout':sql.includes('ingest_direct_turn_fanout_checkpoint')?'checkpoint':
-    sql.includes('ingest_direct_turn_handoff_age')?'age':'other';
+    sql.includes('ingest_direct_turn_handoff_age')?'age':sql.includes('ingest_managed_turn_purge_age')?'purge_age':'other';
   if(phase===failAt)throw failure;
   await onCall?.(phase,context);
   return {rows:phase==='role_check'?[{me:'bulls96_session_ingest',session:'bulls96_session_ingest'}]:
     phase==='claim'?[{result:{tickets:[]}}]:phase==='fanout'?[{jobs:[]}]:phase==='checkpoint'?[{ready:true}]:
-    phase==='age'?[{seconds:321}]:[]};
+    phase==='age'?[{seconds:321}]:phase==='purge_age'?[{seconds:420}]:[]};
  });restore.push(()=>query.mockRestore());return calls;
 }
 function factories(end:()=>Promise<void>=async()=>{}):GcJobOverrides{
@@ -112,7 +112,8 @@ test('the buffered deadline reserves about eight seconds for enabled G6', async 
   .rejects.toMatchObject({code:'sql_57014'});
  expect(bufferedDeadline).toBe(37_500);
  expect(timeout.mock.calls.map(([ms])=>ms)).toEqual([36_500,8_500]);
- expect(calls.at(-1)).toContain('ingest_direct_turn_fanout_checkpoint');
+ expect(calls.at(-2)).toContain('ingest_direct_turn_fanout_checkpoint');
+ expect(calls.at(-1)).toContain('ingest_managed_turn_purge_age');
  expect(diagnostics.directTurnFenceHealthy).toBe(true);
 });
 
@@ -229,9 +230,10 @@ test('actual handler reports Healthy when a G6 drain throws after buffered GC',a
  expect(await handler()).toEqual({enabled:true,examined:0,finished:0,deferred:0,directTurnFences:0,directTurnFenceFailures:1});
  expect(cleanupClaims(calls)).toEqual([...bufferedClaims,'ingest_direct_turn_fanout_claim']);
  const entry=JSON.parse(logs.at(-1)!);
- expect(entry).toMatchObject({Healthy:1,DirectTurnFenceHealthy:0,DirectTurnFenceHandoffAgeSeconds:321,directTurnFenceFailures:1});
+ expect(entry).toMatchObject({Healthy:1,DirectTurnFenceHealthy:0,DirectTurnFenceHandoffAgeSeconds:321,DirectTurnManagedPurgeAgeSeconds:420,directTurnFenceFailures:1});
  expect(entry._aws.CloudWatchMetrics[0].Metrics).toContainEqual({Name:'DirectTurnFenceHealthy',Unit:'Count'});
  expect(entry._aws.CloudWatchMetrics[0].Metrics).toContainEqual({Name:'DirectTurnFenceHandoffAgeSeconds',Unit:'Seconds'});
+ expect(entry._aws.CloudWatchMetrics[0].Metrics).toContainEqual({Name:'DirectTurnManagedPurgeAgeSeconds',Unit:'Seconds'});
  expect(logs.at(-1)).not.toContain(privateMarker);
 });
 test('a buffered claim error still allows the G6 drain to checkpoint',async()=>{
@@ -240,8 +242,20 @@ test('a buffered claim error still allows the G6 drain to checkpoint',async()=>{
  const log=spyOn(console,'log').mockImplementation((s:string)=>logs.push(s));restore.push(()=>log.mockRestore());
  await expect(handler()).rejects.toThrow('buffered_gc_sql_57014');
  expect(cleanupClaims(calls)).toEqual(['ingest_buffer_gc_claim','ingest_direct_turn_fanout_claim']);
- expect(calls.at(-1)).toContain('ingest_direct_turn_fanout_checkpoint');
+ expect(calls.at(-2)).toContain('ingest_direct_turn_fanout_checkpoint');
+ expect(calls.at(-1)).toContain('ingest_managed_turn_purge_age');
  expect(JSON.parse(logs.at(-1)!)).toMatchObject({Healthy:0,DirectTurnFenceHealthy:1,failed:1,GcPhase:'claim'});
+});
+test('failed purge telemetry is omitted and leaves both cleanup lanes healthy',async()=>{
+ await handlerEnv({direct:true});
+ const calls=queries('purge_age'),logs:string[]=[];
+ const log=spyOn(console,'log').mockImplementation((s:string)=>logs.push(s));restore.push(()=>log.mockRestore());
+ expect(await handler()).toMatchObject({enabled:true,directTurnFenceFailures:0});
+ expect(calls.at(-2)).toContain('ingest_direct_turn_fanout_checkpoint');
+ const entry=JSON.parse(logs.at(-1)!);
+ expect(entry).toMatchObject({Healthy:1,DirectTurnFenceHealthy:1,DirectTurnFenceHandoffAgeSeconds:321});
+ expect(entry.DirectTurnManagedPurgeAgeSeconds).toBeUndefined();
+ expect(entry._aws.CloudWatchMetrics[0].Metrics).not.toContainEqual({Name:'DirectTurnManagedPurgeAgeSeconds',Unit:'Seconds'});
 });
 test('drain-only handler reports unhealthy when its only cleanup step throws',async()=>{
  await handlerEnv({buffered:false,direct:true});

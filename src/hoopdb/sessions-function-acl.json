@@ -853,6 +853,10 @@
     "sessions.ingest_lock_fences(text,text,text)": [
       "<owner>:EXECUTE"
     ],
+    "sessions.ingest_managed_turn_purge_age(jsonb)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
     "sessions.ingest_operator_erase_append_only()": [
       "<owner>:EXECUTE"
     ],

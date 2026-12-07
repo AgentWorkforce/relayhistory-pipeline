@@ -276,6 +276,7 @@ describe("G4-only schema: the post-G4 objects are absent", () => {
       "20261207050751_hosted_turns_neon_free.sql",
       // The G6 candidate and publisher are reachable only from the direct turn path.
       "20261207054021_direct_turns_origin_candidates.sql",
+      "20261207111039_direct_turn_managed_purge_age.sql",
     ]);
     expect(() => migrationFiles(REPO_ROOT, "20261105043800_typo.sql")).toThrow(/names no migration/);
     expect(OBJECTS.newFunctions.length).toBeGreaterThan(30);

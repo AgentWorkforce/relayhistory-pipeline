@@ -63,6 +63,10 @@ test("an S3 commit can resume its original SQL publication and update the exact 
       "SELECT sessions.ingest_direct_turn_handoff_age($1::jsonb) AS seconds",
       [JSON.stringify({ generation: target.generation, originSha256 })],
     )).rows[0]?.seconds as number;
+    const managedPurgeAge = async (originSha256 = origin.sha256) => (await run(
+      "SELECT sessions.ingest_managed_turn_purge_age($1::jsonb) AS seconds",
+      [JSON.stringify({ generation: target.generation, originSha256 })],
+    )).rows[0]?.seconds as number;
     await sqlTurnFence(run).registerTurnSessions({ tenant, sessions: [[scope.source, scope.sessionId]] });
     const setConsent = (mode: "all" | "selected") => fixture.setConsent(mode, receivedAt.getTime());
     await setConsent("all");
@@ -391,6 +395,14 @@ test("an S3 commit can resume its original SQL publication and update the exact 
     expect(await drainDirectTurnFences(run, store, target, signal, 10)).toBe(0);
     expect(await handoffAge()).toBe(0);
     expect(store.versions(currentPointer.manifest_key)).toEqual(beforeErase);
+    await db.query(`UPDATE sessions.upload_deletions SET deleted_at=now()-interval '6 minutes'
+      WHERE (org_id,workspace_id,source,session_id)=($1,$2,$3,$4)`,
+      [tenant.orgId, tenant.workspaceId, scope.source, scope.sessionId]);
+    // Simulate the earlier collector's five-minute leases expiring during the stall.
+    await db.exec(`UPDATE sessions.ingest_publication_objects SET lease_until=now()-interval '1 second'
+      WHERE lease_token IS NOT NULL`);
+    expect(await managedPurgeAge()).toBeGreaterThanOrEqual(360);
+    expect(await managedPurgeAge(wrongOrigin.sha256)).toBe(0);
     for (const writer of [tenant, secondWriter]) {
       const ledgerKeys = s3LedgerKeys(origin.keyRoot, writer);
       const fence = await s3LedgerObjects(store, origin.keyRoot).readFence(ledgerKeys.fence);
@@ -413,6 +425,13 @@ test("an S3 commit can resume its original SQL publication and update the exact 
     const gc = publicationGcLedger({ query: run, queryBounded: run } as unknown as SemanticBoundedSql, target);
     const retired = await gc.claim(100, signal);
     expect(retired).toEqual(expect.arrayContaining([expect.objectContaining({ key: currentPointer.manifest_key })]));
+    const currentTicket = retired.find((ticket) => ticket.key === currentPointer.manifest_key)!;
+    await expect(collectPublicationObject(currentTicket, { ledger: gc, target, store, eraser: {
+      async eraseObjectExcept() { throw new Error("fixture purge denied"); },
+    } }, signal)).rejects.toThrow("fixture purge denied");
+    expect(await handoffAge()).toBe(0);
+    expect(await managedPurgeAge()).toBeGreaterThanOrEqual(360);
+    expect(store.versions(currentPointer.manifest_key).map((version) => version.id)).toContain(beforeErase[0]!.id);
     for (const ticket of retired) {
       expect(await collectPublicationObject(ticket, { ledger: gc, target, store, eraser: store.eraser() }, signal)).toBe(true);
     }
@@ -421,6 +440,7 @@ test("an S3 commit can resume its original SQL publication and update the exact 
     expect(remaining[0]!.id).not.toBe(beforeErase[0]!.id);
     expect(JSON.parse(new TextDecoder().decode(remaining[0]!.body!))).toMatchObject({ kind: "upload-generation-redaction" });
     expect(await gc.claim(100, signal)).toEqual([]);
+    expect(await managedPurgeAge()).toBe(0);
 
     const resetSession = "fixture-reset-session";
     const resetWire = updateWire(first.revision + 8, "published before a user reset");

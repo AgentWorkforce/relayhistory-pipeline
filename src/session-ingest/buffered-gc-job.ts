@@ -130,21 +130,32 @@ export async function runBufferedGcJob(env:NodeJS.ProcessEnv,overrides:GcJobOver
      const run = (text: string, params: unknown[]) => sql.queryBounded<Record<string, unknown>>(
        text, params, { signal, deadline: Math.min(drainDeadline, Date.now() + 1800) },
      );
+     const ageScope = JSON.stringify({ generation: config.expectedGeneration, originSha256: origin.sha256 });
      try {
-       const age = await run("SELECT sessions.ingest_direct_turn_handoff_age($1::jsonb) AS seconds", [
-         JSON.stringify({ generation: config.expectedGeneration, originSha256: origin.sha256 }),
-       ]);
+       const age = await run("SELECT sessions.ingest_direct_turn_handoff_age($1::jsonb) AS seconds", [ageScope]);
        const seconds = age.rows[0]?.seconds;
        if (age.rows.length === 1 && typeof seconds === "number" && Number.isSafeInteger(seconds) && seconds >= 0)
          diagnostics.recordDirectTurnFenceHandoffAge(seconds);
      } catch {
        // Missing telemetry alarms independently of the handoff.
      }
-     const directTurnFences = await drainDirectTurnFences(
-       run, makeStore(fetchWithin(signal)), { ...origin, origin, generation: config.expectedGeneration }, signal, 5,
-     );
-     diagnostics.directTurnFenceCompleted();
-     return { directTurnFences, directTurnFenceFailures: 0 };
+     try {
+       const directTurnFences = await drainDirectTurnFences(
+         run, makeStore(fetchWithin(signal)), { ...origin, origin, generation: config.expectedGeneration }, signal, 5,
+       );
+       diagnostics.directTurnFenceCompleted();
+       return { directTurnFences, directTurnFenceFailures: 0 };
+     } finally {
+       try {
+         signal.throwIfAborted();
+         const age = await run("SELECT sessions.ingest_managed_turn_purge_age($1::jsonb) AS seconds", [ageScope]);
+         const seconds = age.rows[0]?.seconds;
+         if (age.rows.length === 1 && typeof seconds === "number" && Number.isSafeInteger(seconds) && seconds >= 0)
+           diagnostics.recordDirectTurnManagedPurgeAge(seconds);
+       } catch {
+         // Missing purge telemetry breaches its own alarm.
+       }
+     }
    } catch {
      // The existing lease expires. Report the drain failure separately from buffered GC.
      return deferred;

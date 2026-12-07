@@ -100,7 +100,12 @@ the receipt. The hosted issuer's authority needs its own policy review.
   independently of buffered GC health. The direct alarms cover unhealthy
   or missing drain reports and an oldest pending handoff age of five
   minutes. Age includes denied and leased jobs until their handoff is
-  completed. The collectors verify physical version purge separately.
+  completed. The separate `DirectTurnManagedPurgeAgeSeconds` alarm
+  covers retired or erased, origin-bound managed S3 publications that
+  still have versions pending purge. Age continues after a handoff finishes
+  and clears when the origin collector verifies purge. The hosted rollout
+  requires proof that this alarm breaches after five minutes of a stalled
+  purge or when its metric is missing, and clears after verified purge.
   The receiver requires a fresh checkpoint for its physical origin and schema
   generation. Before each checkpoint the Lambda conditionally creates or
   replaces and reads back one probe in each of the three control key families,

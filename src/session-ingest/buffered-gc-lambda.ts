@@ -21,6 +21,11 @@ export async function handler(_event:unknown={},_context?:unknown){
     metrics.push({Name:"DirectTurnFenceHandoffAgeSeconds",Unit:"Seconds"});
     directMetrics.DirectTurnFenceHandoffAgeSeconds=age;
    }
+   const purgeAge=diagnostics.directTurnManagedPurgeAgeSeconds;
+   if(purgeAge!==undefined){
+    metrics.push({Name:"DirectTurnManagedPurgeAgeSeconds",Unit:"Seconds"});
+    directMetrics.DirectTurnManagedPurgeAgeSeconds=purgeAge;
+   }
   }
   console.log(JSON.stringify({
    _aws:{Timestamp:Date.now(),CloudWatchMetrics:[{Namespace:"96Bulls/BufferedGc",Dimensions:[["FunctionName"]],Metrics:metrics}]},
