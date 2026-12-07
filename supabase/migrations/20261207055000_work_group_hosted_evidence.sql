@@ -1,7 +1,8 @@
 -- Hosted work-group evidence. The task-title tier cites the exact canonical
--- declaration event selected by DirectoryEventsBuilder; the spawn tier is
--- readable only after the evidence-aware catalog writer has processed the
--- parent at its current event epoch. No transcript text is stored here.
+-- declaration event selected by DirectoryEventsBuilder. Spawn storage remains
+-- fail-closed: a completed catalog pass is necessary, but the reader still
+-- requires a resolved event id/time and the current catalog-only projection
+-- cannot supply them. No transcript text is stored here.
 --
 -- This enables nothing. The route and producer remain default-off and retain
 -- their existing process flags, control rows and secret gate. Reprojection is
@@ -19,22 +20,23 @@ ALTER TABLE sessions.session_directory
     task_title_event IS NULL OR (
       jsonb_typeof(task_title_event) = 'object'
       AND octet_length(task_title_event::text) <= 8192
+      AND task_title_event ?& ARRAY['session_id','event_id','machine_id','kind','source','ts','fingerprint']
       AND task_title_event - ARRAY['session_id','event_id','machine_id','kind','source','ts','fingerprint'] = '{}'::jsonb
       AND task_title IS NOT NULL AND deleted_at IS NULL AND event_projection_ready
-      AND jsonb_typeof(task_title_event->'session_id') = 'string'
+      AND jsonb_typeof(task_title_event->'session_id') IS NOT DISTINCT FROM 'string'
       AND char_length(task_title_event->>'session_id') BETWEEN 1 AND 255
-      AND jsonb_typeof(task_title_event->'event_id') = 'string'
+      AND jsonb_typeof(task_title_event->'event_id') IS NOT DISTINCT FROM 'string'
       AND char_length(task_title_event->>'event_id') BETWEEN 1 AND 2048
-      AND jsonb_typeof(task_title_event->'machine_id') = 'string'
+      AND jsonb_typeof(task_title_event->'machine_id') IS NOT DISTINCT FROM 'string'
       AND char_length(task_title_event->>'machine_id') BETWEEN 1 AND 1024
-      AND jsonb_typeof(task_title_event->'kind') = 'string'
+      AND jsonb_typeof(task_title_event->'kind') IS NOT DISTINCT FROM 'string'
       AND char_length(task_title_event->>'kind') BETWEEN 1 AND 128
-      AND jsonb_typeof(task_title_event->'source') = 'string'
+      AND jsonb_typeof(task_title_event->'source') IS NOT DISTINCT FROM 'string'
       AND char_length(task_title_event->>'source') BETWEEN 1 AND 255
-      AND jsonb_typeof(task_title_event->'ts') = 'string'
+      AND jsonb_typeof(task_title_event->'ts') IS NOT DISTINCT FROM 'string'
       AND char_length(task_title_event->>'ts') BETWEEN 20 AND 64
       AND (task_title_event->>'ts')::timestamptz IS NOT NULL
-      AND jsonb_typeof(task_title_event->'fingerprint') = 'string'
+      AND jsonb_typeof(task_title_event->'fingerprint') IS NOT DISTINCT FROM 'string'
       AND (task_title_event->>'fingerprint') ~ '^s3[0-9a-f]{14}$'
     )
   ),
@@ -105,6 +107,18 @@ BEGIN
      WHERE d.org_id=p_org_id AND d.workspace_id=p_workspace_id
        AND d.deleted_at IS NULL AND d.event_projection_ready
        AND d.task_title IS NOT NULL AND d.task_title_event IS NOT NULL
+       -- A row is exportable only when the complete locator still names a live
+       -- physical pointer in this tenant/source whose canonical identity is d.
+       AND d.task_title_event ?& ARRAY['session_id','event_id','machine_id','kind','source','ts','fingerprint']
+       AND d.task_title_event->>'source'=d.harness
+       AND EXISTS (
+         SELECT 1 FROM sessions.session_index AS p
+          WHERE p.org_id=d.org_id AND p.workspace_id=d.workspace_id
+            AND p.harness=d.harness AND p.deleted_at IS NULL
+            AND (p.session_id=d.task_title_event->>'session_id'
+                 OR coalesce(p.canonical_session_id,p.session_id)=d.task_title_event->>'session_id')
+            AND coalesce(p.canonical_session_id,p.session_id)=d.session_id
+       )
      ORDER BY d.harness COLLATE "C", d.session_id COLLATE "C"
      LIMIT p_limit;
 END

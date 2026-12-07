@@ -10,8 +10,9 @@
  *
  * Plan is the default; both modes require the schema-owner URL, while `--apply`
  * also requires a deployed, enabled hosted search-jobs consumer. Every completed page advances an opaque
- * cursor; an incomplete page is embedded in the cursor so a rerun waits for it
- * before marking anything else. Logs and the final result contain counts only.
+ * cursor; an incomplete page stores only its bounded terminal key so a rerun
+ * re-reads and waits for that range before marking anything else. Logs and the
+ * final result contain counts only.
  */
 import { readFileSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
