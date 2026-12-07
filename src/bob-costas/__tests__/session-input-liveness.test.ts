@@ -239,7 +239,26 @@ describe("cooperative finalization (review HOLD b61a4812e)", () => {
     let pauses = 0;
     const digest = await coop.finishCooperative(async () => { pauses += 1; }, 2_000);
     expect(digest).toEqual(sync.finish());
-    // One pause after the settle (the sort), then one per 2,000 settled records.
-    expect(pauses).toBe(1 + Math.floor(9_000 / 2_000));
+    // Stepped throughout: the settle's runs and merges and the digest loop each pause.
+    expect(pauses).toBeGreaterThan(Math.floor(9_000 / 2_000));
   });
+
+  test("the stepped settle keeps every synchronous block bounded at 200,000 envelopes, with output identical to finish()", async () => {
+    const { DigestBuilder } = await import("../summarizer.ts");
+    const { envelope, sessionEvent } = await import("./fixtures/delivery-envelopes.ts");
+    // Out-of-order event times and duplicate times exercise the merge's ordering and tie stability.
+    const lines = Array.from({ length: 200_000 }, (_, i) =>
+      envelope("session_event", `u${i}`, sessionEvent((i * 7919) % 50_000, i % 2 ? "assistant" : "user", `turn ${i}`)));
+    const sync = new DigestBuilder("claude");
+    const coop = new DigestBuilder("claude");
+    for (const l of lines) { sync.addLine(l); coop.addLine(l); }
+    let last = performance.now();
+    let maxGap = 0;
+    const digest = await coop.finishCooperative(async () => {
+      const t = performance.now(); maxGap = Math.max(maxGap, t - last); await new Promise((r) => setImmediate(r)); last = performance.now();
+    }, 2_000);
+    maxGap = Math.max(maxGap, performance.now() - last);
+    expect(digest).toEqual(sync.finish());
+    expect(maxGap).toBeLessThan(250);
+  }, 60_000);
 });

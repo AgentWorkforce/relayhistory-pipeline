@@ -165,6 +165,8 @@ export async function readCapped(
     return await drainCapped(reader, limit, signal);
   } finally {
     signal?.removeEventListener("abort", onAbort);
+    // Release the lock on every exit (done, over the cap, aborted), so no stream is left locked.
+    try { reader.releaseLock(); } catch { /* a pending read on some runtimes; the stream is cancelled */ }
   }
 }
 
@@ -206,7 +208,8 @@ export function objectStoreManifestReader(
     async read(key, readOptions) {
       let object;
       try {
-        object = await store.getObject(objectKey(key));
+        // The signal reaches the GET itself, so a request stalled before its response headers is aborted too.
+        object = await store.getObject(objectKey(key), undefined, readOptions?.signal ? { signal: readOptions.signal } : undefined);
       } catch (error) {
         if (error instanceof ObjectStoreError && error.code === "not_found")
           return null;

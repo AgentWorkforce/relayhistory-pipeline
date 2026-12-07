@@ -456,6 +456,48 @@ export class DigestBuilder {
       .sort((a, b) => relayhistoryEventTime(a) - relayhistoryEventTime(b));
   }
 
+  /** settled(), in steps: the same records in the same order (a stable sort of runs, then stable pairwise merges). */
+  private *settledSteps(every: number): Generator<void, RelayhistoryStreamRecord[], void> {
+    const sortStepped = function* <T>(items: T[], cmp: (a: T, b: T) => number): Generator<void, T[], void> {
+      let runs: T[][] = [];
+      for (let i = 0; i < items.length; i += every) { runs.push(items.slice(i, i + every).sort(cmp)); yield; }
+      while (runs.length > 1) {
+        const next: T[][] = [];
+        for (let r = 0; r < runs.length; r += 2) {
+          const a = runs[r]!, b = runs[r + 1];
+          if (!b) { next.push(a); continue; }
+          const out: T[] = [];
+          let i = 0, j = 0;
+          // Ties take the left run first, which keeps the merge stable (as one stable sort of the whole list would be).
+          while (i < a.length && j < b.length) {
+            out.push(cmp(b[j]!, a[i]!) < 0 ? b[j++]! : a[i++]!);
+            if (out.length % every === 0) yield;
+          }
+          while (i < a.length) out.push(a[i++]!);
+          while (j < b.length) out.push(b[j++]!);
+          next.push(out);
+          yield;
+        }
+        runs = next;
+      }
+      return runs[0] ?? [];
+    };
+    if (this.strict) {
+      try {
+        const survivors = relayhistoryNewestAcrossOrigins(this.strict.values())
+          .filter((record) => record.operation === "upsert" && record.payload !== null);
+        yield;
+        return yield* sortStepped(survivors, (left, right) => compareRelayhistoryOrder(
+          relayhistoryEventTime(left), left, relayhistoryEventTime(right), right));
+      } catch {
+        // Fall through to the fallback fold.
+      }
+    }
+    const survivors = [...this.fallback.values()].filter((record) => record.operation === "upsert" && record.payload !== null);
+    yield;
+    return yield* sortStepped(survivors, (a, b) => relayhistoryEventTime(a) - relayhistoryEventTime(b));
+  }
+
   /**
    * Settled delivery records into the digest, as the projection reads them
    * (`relayhistory-projection.ts`): tool_call `name` is a tool; a session_event `text` row is
@@ -474,7 +516,9 @@ export class DigestBuilder {
    */
   private *digestEnvelopeSteps(every: number): Generator<void, void, void> {
     const d = this.d;
-    const settled = this.settled();
+    // The settle itself is stepped too: survivors are sorted in runs of `every` and merged stably, so no single
+    // synchronous block grows with the session (envelope sessions are read whole, past the per-chunk caps).
+    const settled = Number.isFinite(every) ? yield* this.settledSteps(every) : this.settled();
     yield;
     this.strict = null;
     this.fallback.clear();
