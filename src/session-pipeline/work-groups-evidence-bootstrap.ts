@@ -9,11 +9,13 @@
  * invents evidence, and it never enables the producer or route.
  *
  * Plan is the default; both modes require the schema-owner URL, while `--apply`
- * also requires a deployed, enabled hosted search-jobs consumer. Every completed page advances an opaque
- * cursor; an incomplete page stores only its bounded terminal key so a rerun
- * re-reads and waits for that range before marking anything else. Logs and the
- * final result contain counts only.
+ * also requires a deployed, enabled hosted search-jobs consumer. Every
+ * completed page advances an opaque cursor; an incomplete page stores an
+ * opaque run id whose owner-only table records exactly the rows marked by that
+ * page. A rerun waits only for those rows before marking anything else. Logs
+ * and the final result contain counts only.
  */
+import { randomUUID } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import type { SqlExecutor } from "@rhc/lib/pipeline/queue.ts";
@@ -60,8 +62,8 @@ export interface Candidate {
 interface ResumeState {
   v: 1;
   after: ScopeKey | null;
-  /** Inclusive end of a marked page that must finish before `after` advances. */
-  pending?: { through: ScopeKey };
+  /** Exact owner-only membership is stored under run; through advances the keyset only after it finishes. */
+  pending?: { run: string; through: ScopeKey; count: number };
 }
 
 const safeKey = (value: unknown): value is string =>
@@ -88,10 +90,16 @@ export function decodeEvidenceCursor(value: string): ResumeState {
   const state = parsed as Partial<ResumeState>;
   const validKey = (key: unknown): key is ScopeKey =>
     Array.isArray(key) && key.length === 4 && key.every(safeKey);
+  const validRun = (run: unknown): run is string =>
+    typeof run === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(run);
   if (state.v !== 1 || !(state.after === null || validKey(state.after)) ||
       !(state.pending === undefined ||
         (!!state.pending && typeof state.pending === "object" &&
-          validKey((state.pending as { through?: unknown }).through))))
+          validRun((state.pending as { run?: unknown }).run) &&
+          validKey((state.pending as { through?: unknown }).through) &&
+          Number.isSafeInteger((state.pending as { count?: unknown }).count) &&
+          Number((state.pending as { count?: unknown }).count) >= 1 &&
+          Number((state.pending as { count?: unknown }).count) <= MAX_PAGE_SIZE)))
     refuse("after_invalid");
   return state as ResumeState;
 }
@@ -186,7 +194,8 @@ export async function assertEvidenceBootstrapReady(
             count(*) FILTER (WHERE c.oid IS NOT NULL AND NOT
               (r.rolsuper OR (c.relowner=r.oid AND NOT c.relforcerowsecurity))) AS denied
        FROM unnest(ARRAY['sessions.session_directory','sessions.session_directory_relationships',
-                         'sessions.session_index','sessions.search_catchup_cursor']) AS n(name)
+                         'sessions.session_index','sessions.search_catchup_cursor',
+                         'sessions.work_group_evidence_bootstrap_members']) AS n(name)
        CROSS JOIN pg_roles AS r
        LEFT JOIN pg_namespace AS ns ON ns.nspname=split_part(n.name,'.',1)
        LEFT JOIN pg_class AS c ON c.relnamespace=ns.oid
@@ -254,6 +263,7 @@ export async function markEvidenceBatch(
   db: SqlExecutor,
   after: ScopeKey | null,
   limit: number,
+  runId: string,
 ): Promise<Candidate[]> {
   return (await db.query<Candidate>(
     `WITH candidates AS MATERIALIZED (
@@ -278,34 +288,51 @@ export async function markEvidenceBatch(
          FROM candidates AS c
         WHERE (d.org_id,d.workspace_id,d.harness,d.session_id)=
               (c.org_id,c.workspace_id,c.harness,c.session_id)
-        RETURNING d.org_id,d.workspace_id,d.harness,d.session_id)
-     SELECT c.* FROM candidates AS c JOIN marked AS m
+        RETURNING d.org_id,d.workspace_id,d.harness,d.session_id),
+     persisted AS (
+       INSERT INTO sessions.work_group_evidence_bootstrap_members
+         (run_id,org_id,workspace_id,harness,session_id)
+       SELECT $6::uuid,c.org_id,c.workspace_id,c.harness,c.session_id
+         FROM candidates AS c JOIN marked AS m
+         USING(org_id,workspace_id,harness,session_id)
+       RETURNING org_id,workspace_id,harness,session_id)
+     SELECT c.* FROM candidates AS c JOIN persisted AS m
        USING(org_id,workspace_id,harness,session_id)
       ORDER BY c.org_id,c.workspace_id,c.harness,c.session_id`,
-    [...(after ?? [null, null, null, null]), limit],
+    [...(after ?? [null, null, null, null]), limit, runId],
   )).rows;
 }
 
 export async function incompleteEvidenceBatch(
   db: SqlExecutor,
-  after: ScopeKey | null,
-  through: ScopeKey,
-): Promise<number> {
-  const { rows } = await db.query<{ incomplete: number | string }>(
-    `SELECT count(*) AS incomplete
-       FROM sessions.session_directory AS d
-      WHERE d.deleted_at IS NULL
-        AND ($1::text IS NULL OR (d.org_id,d.workspace_id,d.harness,d.session_id) > ($1,$2,$3,$4))
-        AND (d.org_id,d.workspace_id,d.harness,d.session_id) <= ($5,$6,$7,$8)
-        AND EXISTS (SELECT 1 FROM sessions.session_index AS i
-                     WHERE i.org_id=d.org_id AND i.workspace_id=d.workspace_id
-                       AND i.harness=d.harness
-                       AND coalesce(i.canonical_session_id,i.session_id)=d.session_id
-                       AND i.deleted_at IS NULL)
-        AND (NOT d.event_projection_ready OR ${NEEDS_TITLE} OR ${NEEDS_SPAWN})`,
-    [...(after ?? [null, null, null, null]), ...through],
+  runId: string,
+): Promise<{ members: number; incomplete: number }> {
+  const { rows } = await db.query<{ members: number | string; incomplete: number | string }>(
+    `SELECT count(*) AS members,
+            count(*) FILTER (WHERE d.deleted_at IS NULL
+              AND EXISTS (SELECT 1 FROM sessions.session_index AS i
+                           WHERE i.org_id=d.org_id AND i.workspace_id=d.workspace_id
+                             AND i.harness=d.harness
+                             AND coalesce(i.canonical_session_id,i.session_id)=d.session_id
+                             AND i.deleted_at IS NULL)
+              AND (NOT d.event_projection_ready OR ${NEEDS_TITLE} OR ${NEEDS_SPAWN})) AS incomplete
+       FROM sessions.work_group_evidence_bootstrap_members AS m
+       LEFT JOIN sessions.session_directory AS d
+         USING(org_id,workspace_id,harness,session_id)
+      WHERE m.run_id=$1::uuid`,
+    [runId],
   );
-  return Number(rows[0]?.incomplete ?? 0);
+  return {
+    members: Number(rows[0]?.members ?? 0),
+    incomplete: Number(rows[0]?.incomplete ?? 0),
+  };
+}
+
+export async function clearEvidenceBatch(db: SqlExecutor, runId: string): Promise<number> {
+  return (await db.query(
+    "DELETE FROM sessions.work_group_evidence_bootstrap_members WHERE run_id=$1::uuid RETURNING 1",
+    [runId],
+  )).rows.length;
 }
 
 export async function outstandingEvidence(db: SqlExecutor): Promise<number> {
@@ -361,41 +388,54 @@ export async function runEvidenceBootstrap(
     complete: false,
   };
 
-  const wait = async (after: ScopeKey | null, through: ScopeKey): Promise<boolean> => {
+  const deadlineReached = () => now() - started >= options.deadlineMs;
+  const stop = (cursor: ResumeState, outstanding = 0): BootstrapResult => {
+    result.outstanding = outstanding;
+    result.next_after = encodeEvidenceCursor(cursor);
+    return result;
+  };
+  const wait = async (pending: NonNullable<ResumeState["pending"]>): Promise<number | null> => {
     for (;;) {
-      const incomplete = await incompleteEvidenceBatch(db, after, through);
-      if (incomplete === 0) return true;
+      if (deadlineReached()) return pending.count;
+      const observed = await incompleteEvidenceBatch(db, pending.run);
+      if (observed.members !== pending.count) refuse("pending_membership_invalid");
+      if (deadlineReached()) return observed.incomplete;
+      if (observed.incomplete === 0) return null;
       const left = options.deadlineMs - (now() - started);
-      if (left <= 0) return false;
-      io.log?.({ event: "work_groups_evidence_bootstrap_wait", count: incomplete });
+      io.log?.({ event: "work_groups_evidence_bootstrap_wait", count: observed.incomplete });
       await sleep(Math.min(pollMs, left));
     }
   };
 
   if (options.apply && state.pending) {
-    if (!(await wait(state.after, state.pending.through))) {
-      result.outstanding = await outstandingEvidence(db);
-      result.next_after = encodeEvidenceCursor(state);
-      return result;
-    }
+    const incomplete = await wait(state.pending);
+    if (incomplete !== null) return stop(state, incomplete);
+    if (deadlineReached()) return stop(state);
+    if (await clearEvidenceBatch(db, state.pending.run) !== state.pending.count)
+      refuse("pending_membership_invalid");
     state = { v: 1, after: state.pending.through };
   }
 
   for (;;) {
+    if (deadlineReached()) return stop(state);
+    const runId = options.apply ? randomUUID() : undefined;
     const batch = options.apply
-      ? await markEvidenceBatch(db, state.after, options.pageSize)
+      ? await markEvidenceBatch(db, state.after, options.pageSize, runId!)
       : await evidenceCandidatePage(db, state.after, options.pageSize);
     if (!batch.length) break;
     result.pages++;
     result.candidates += batch.length;
     if (options.apply) {
       result.marked += batch.length;
-      const pending: ResumeState = { v: 1, after: state.after, pending: { through: keyOf(batch.at(-1)!) } };
-      if (!(await wait(state.after, pending.pending!.through))) {
-        result.outstanding = await outstandingEvidence(db);
-        result.next_after = encodeEvidenceCursor(pending);
-        return result;
-      }
+      const pending: ResumeState = { v: 1, after: state.after, pending: {
+        run: runId!, through: keyOf(batch.at(-1)!), count: batch.length,
+      } };
+      if (deadlineReached()) return stop(pending, batch.length);
+      const incomplete = await wait(pending.pending!);
+      if (incomplete !== null) return stop(pending, incomplete);
+      if (deadlineReached()) return stop(pending);
+      if (await clearEvidenceBatch(db, runId!) !== batch.length)
+        refuse("pending_membership_invalid");
     }
     state = { v: 1, after: keyOf(batch.at(-1)!) };
     io.log?.({
@@ -405,13 +445,16 @@ export async function runEvidenceBootstrap(
     });
     if (batch.length < options.pageSize) break;
     if (options.maxPages !== undefined && result.pages >= options.maxPages) {
+      if (deadlineReached()) return stop(state);
       result.outstanding = await outstandingEvidence(db);
+      if (deadlineReached()) return stop(state, result.outstanding);
       const more = await hasEvidenceCandidateAfter(db, state.after);
       result.complete = !more && (!options.apply || result.outstanding === 0);
       if (!result.complete) result.next_after = encodeEvidenceCursor(state);
       return result;
     }
   }
+  if (deadlineReached()) return stop(state);
   result.outstanding = await outstandingEvidence(db);
   // Plan proves it reached the end of the keyset without writing; outstanding
   // is the count an apply run would repair, not a reason for plan to exit 3.

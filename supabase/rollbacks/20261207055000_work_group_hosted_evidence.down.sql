@@ -23,18 +23,23 @@ BEGIN
     FROM sessions.__96bulls_migrations
    WHERE name = 'upstream:20261207055000_work_group_hosted_evidence.sql'
    FOR UPDATE;
-  IF NOT FOUND OR v_sha <> '7c37ca0b21de23042c64b86b899273c2f9ccd10637c9a3b68e1401a52f1d7030' THEN
+  IF NOT FOUND OR v_sha <> '272e0d62658e8cdf4bd91b5c68db0347e5d102a202e38ec86e71b31a6f256b14' THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='work group hosted evidence: own applied checksum required';
   END IF;
 
-  -- Serialize the emptiness decision with the event and catalog writers until
-  -- DROP COLUMN commits. A concurrent writer cannot add evidence after it.
-  LOCK TABLE sessions.session_directory IN ACCESS EXCLUSIVE MODE;
+  -- Serialize the emptiness decision with the event/catalog writers and the
+  -- explicit bootstrap until both DROP operations commit. A concurrent writer
+  -- cannot add projected evidence or marked-page membership after this check.
+  LOCK TABLE sessions.session_directory,
+             sessions.work_group_evidence_bootstrap_members
+    IN ACCESS EXCLUSIVE MODE;
   IF EXISTS (
     SELECT 1 FROM sessions.session_directory
      WHERE task_title_event IS NOT NULL
         OR work_group_spawn_evidence_version <> 0
         OR work_group_spawn_evidence_projected_at IS NOT NULL
+  ) OR EXISTS (
+    SELECT 1 FROM sessions.work_group_evidence_bootstrap_members
   ) THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='work group hosted evidence: projected evidence remains';
   END IF;
@@ -122,6 +127,7 @@ $spawn_rows$;
 
 DROP TRIGGER session_directory_work_group_evidence_guard ON sessions.session_directory;
 DROP FUNCTION sessions.session_directory_work_group_evidence_guard();
+DROP TABLE sessions.work_group_evidence_bootstrap_members;
 
 ALTER TABLE sessions.session_directory
   DROP CONSTRAINT session_directory_task_title_event_shape,
@@ -132,5 +138,5 @@ ALTER TABLE sessions.session_directory
 
 DELETE FROM sessions.__96bulls_migrations
  WHERE name = 'upstream:20261207055000_work_group_hosted_evidence.sql'
-   AND sha256 = '7c37ca0b21de23042c64b86b899273c2f9ccd10637c9a3b68e1401a52f1d7030';
+   AND sha256 = '272e0d62658e8cdf4bd91b5c68db0347e5d102a202e38ec86e71b31a6f256b14';
 COMMIT;

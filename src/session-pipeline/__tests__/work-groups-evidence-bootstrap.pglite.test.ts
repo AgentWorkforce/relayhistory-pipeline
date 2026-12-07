@@ -60,10 +60,17 @@ describe("hosted work-groups evidence bootstrap", () => {
       .toMatchObject({ apply: true, pageSize: 2, maxPages: 1 });
     expect(() => evidenceBootstrapArgs(["--apply", "--plan"])).toThrow(WorkGroupsEvidenceBootstrapRefused);
     expect(() => decodeEvidenceCursor("bad")).toThrow(WorkGroupsEvidenceBootstrapRefused);
+    expect(() => decodeEvidenceCursor(Buffer.from(JSON.stringify({
+      v: 1,
+      after: null,
+      pending: { through: ["org", "workspace", "codex", "session"] },
+    })).toString("base64url"))).toThrow(WorkGroupsEvidenceBootstrapRefused);
   });
 
   test("plan is read-only and a bounded apply resumes after the last completed page", async () => {
-    await db.exec("TRUNCATE sessions.session_directory CASCADE");
+    await db.exec(
+      "TRUNCATE sessions.work_group_evidence_bootstrap_members, sessions.session_directory CASCADE",
+    );
     await seed("a");
     await seed("b");
     const plan = await runEvidenceBootstrap(db as never, {
@@ -115,19 +122,39 @@ describe("hosted work-groups evidence bootstrap", () => {
     ]);
   });
 
-  test("a timed-out page resumes from a bounded key range, not an embedded row list", async () => {
-    await db.exec("TRUNCATE sessions.session_directory CASCADE");
-    await seed("pending");
+  test("a timed-out page resumes from exact durable membership and starts no later page", async () => {
+    await db.exec(
+      "TRUNCATE sessions.work_group_evidence_bootstrap_members, sessions.session_directory CASCADE",
+    );
+    await seed("pending-a");
+    await seed("pending-b");
     let tick = 0;
     const first = await runEvidenceBootstrap(db as never, {
-      apply: true, pageSize: 500, deadlineMs: 1, pollMs: 0,
-    }, { now: () => tick++ === 0 ? 0 : 2 });
+      apply: true, pageSize: 1, deadlineMs: 1, pollMs: 0,
+    }, { now: () => tick++ < 2 ? 0 : 2 });
     expect(first).toMatchObject({ marked: 1, complete: false });
     expect(first.next_after!.length).toBeLessThan(8_192);
     const cursor = decodeEvidenceCursor(first.next_after!);
-    expect(cursor).toEqual({
-      v: 1, after: null, pending: { through: ["org", "workspace", "codex", "pending"] },
+    expect(cursor).toMatchObject({
+      v: 1,
+      after: null,
+      pending: {
+        through: ["org", "workspace", "codex", "pending-a"],
+        count: 1,
+      },
     });
+    expect(cursor.pending?.run).toMatch(/^[0-9a-f-]{36}$/u);
+    expect((await db.query(
+      "SELECT session_id,event_projection_epoch::int AS epoch FROM sessions.session_directory ORDER BY session_id",
+    )).rows).toEqual([
+      { session_id: "pending-a", epoch: 1 },
+      { session_id: "pending-b", epoch: 0 },
+    ]);
+    await db.query(
+      `UPDATE sessions.session_directory SET task_title_event=$1::jsonb
+        WHERE session_id='pending-b'`,
+      [locator("pending-b")],
+    );
 
     let repaired = false;
     const resumed = await runEvidenceBootstrap(db as never, {
@@ -137,15 +164,56 @@ describe("hosted work-groups evidence bootstrap", () => {
       repaired = true;
       await db.query(
         `UPDATE sessions.session_directory SET event_projection_ready=true,
-           task_title_event=$1::jsonb WHERE session_id='pending'`,
-        [locator("pending")],
+          task_title_event=$1::jsonb WHERE session_id='pending-a'`,
+        [locator("pending-a")],
       );
     } });
     expect(resumed).toMatchObject({ pages: 0, marked: 0, outstanding: 0, complete: true });
+    expect((await db.query(
+      "SELECT count(*)::int AS count FROM sessions.work_group_evidence_bootstrap_members",
+    )).rows).toEqual([{ count: 0 }]);
+  });
+
+  test("an unrelated already-not-ready row cannot wedge the exact marked page", async () => {
+    await db.exec(
+      "TRUNCATE sessions.work_group_evidence_bootstrap_members, sessions.session_directory CASCADE",
+    );
+    await seed("a-unrelated");
+    await seed("b-marked");
+    await db.query(
+      "UPDATE sessions.session_directory SET event_projection_ready=false WHERE session_id='a-unrelated'",
+    );
+    let clock = 0;
+    let repaired = false;
+    const result = await runEvidenceBootstrap(db as never, {
+      apply: true, pageSize: 1, maxPages: 1, deadlineMs: 100, pollMs: 0,
+    }, {
+      now: () => clock,
+      sleep: async () => {
+        clock += 20;
+        if (repaired) return;
+        repaired = true;
+        await db.query(
+          `UPDATE sessions.session_directory SET event_projection_ready=true,
+             task_title_event=$1::jsonb WHERE session_id='b-marked'`,
+          [locator("b-marked")],
+        );
+      },
+    });
+    expect(result).toMatchObject({ pages: 1, marked: 1, outstanding: 1, complete: false });
+    const completedCursor = decodeEvidenceCursor(result.next_after!);
+    expect(completedCursor).toEqual({
+      v: 1, after: ["org", "workspace", "codex", "b-marked"],
+    });
+    expect((await db.query(
+      "SELECT count(*)::int AS count FROM sessions.work_group_evidence_bootstrap_members",
+    )).rows).toEqual([{ count: 0 }]);
   });
 
   test("ignores directory rows without a live index pointer", async () => {
-    await db.exec("TRUNCATE sessions.session_directory CASCADE");
+    await db.exec(
+      "TRUNCATE sessions.work_group_evidence_bootstrap_members, sessions.session_directory CASCADE",
+    );
     await seed("stale");
     await db.query(
       "UPDATE sessions.session_index SET deleted_at=now() WHERE session_id='stale'",

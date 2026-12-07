@@ -764,16 +764,16 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     sql: "SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('sessions.session_directory_agents') AND attname='registration_ref' AND NOT attisdropped) AND EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.work_groups_spawn_rows_v1(text,text,integer)') AND prosrc LIKE '%pa.registration_ref%') AS applied",
   },
   "upstream:20261206212000_work_group_task_titles.sql": {
-    evidence: "function sessions.work_groups_task_rows_v1 with projected convergence-event evidence",
-    sql: "SELECT EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.work_groups_task_rows_v1(text,text,integer)') AND prosecdef AND prosrc LIKE '%sessions.session_event_facts%') AS applied",
+    evidence: "function sessions.work_groups_task_rows_v1 with projected fact or declaration-locator evidence",
+    sql: "SELECT EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.work_groups_task_rows_v1(text,text,integer)') AND prosecdef AND (prosrc LIKE '%sessions.session_event_facts%' OR (prosrc LIKE '%task_title_event%' AND EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('sessions.session_directory') AND attname='task_title_event' AND NOT attisdropped)))) AS applied",
   },
   "upstream:20261206213000_session_claim_analysis_coverage.sql": {
     evidence: "source-backed relayfacts evidence coverage columns and the advisor analysis-revision reader",
     sql: "SELECT EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='sessions' AND table_name='relayfacts_evidence_v1' AND column_name='coverage_source_revision') AND EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema='sessions' AND table_name='relayfacts_claim_evidence_v1' AND column_name='coverage_source_revision') AND to_regprocedure('sessions.coordination_advisor_analysis_revisions_v1(text,text,jsonb)') IS NOT NULL AS applied",
   },
   "upstream:20261207055000_work_group_hosted_evidence.sql": {
-    evidence: "session-directory task declaration locators, completed spawn-evidence marker, and hosted task reader",
-    sql: "SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('sessions.session_directory') AND attname='task_title_event' AND NOT attisdropped) AND EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('sessions.session_directory') AND attname='work_group_spawn_evidence_version' AND NOT attisdropped) AND EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.work_groups_task_rows_v1(text,text,integer)') AND prosrc LIKE '%task_title_event%') AS applied",
+    evidence: "session-directory task declaration locators, completed spawn-evidence marker, exact bootstrap membership, and hosted task reader",
+    sql: "SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('sessions.session_directory') AND attname='task_title_event' AND NOT attisdropped) AND EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('sessions.session_directory') AND attname='work_group_spawn_evidence_version' AND NOT attisdropped) AND to_regclass('sessions.work_group_evidence_bootstrap_members') IS NOT NULL AND EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.work_groups_task_rows_v1(text,text,integer)') AND prosrc LIKE '%task_title_event%') AS applied",
   },
   "upstream:20261208000000_buffered_gc_defer_over_budget.sql": {
     evidence: "the buffered GC claim carries the exact defer-over-budget body",

@@ -46,6 +46,23 @@ ALTER TABLE sessions.session_directory
         (work_group_spawn_evidence_projected_at IS NULL)
   );
 
+-- An operator bootstrap page records exactly the rows it invalidated. The
+-- opaque resume cursor carries only the run id and terminal key; a restarted
+-- process polls this owner-only membership instead of every row in the key
+-- range, so unrelated catch-up work cannot wedge the page.
+CREATE TABLE sessions.work_group_evidence_bootstrap_members (
+  run_id uuid NOT NULL,
+  org_id text NOT NULL,
+  workspace_id text NOT NULL,
+  harness text NOT NULL,
+  session_id text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (run_id,org_id,workspace_id,harness,session_id)
+);
+ALTER TABLE sessions.work_group_evidence_bootstrap_members ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE sessions.work_group_evidence_bootstrap_members
+  FROM PUBLIC, anon, authenticated, service_role;
+
 -- Every readiness invalidation makes both evidence tiers unreadable. This
 -- covers pointer triggers, incomplete passes, repair tools and tombstones; the
 -- normal writer later restores the locator/version under its existing epoch
