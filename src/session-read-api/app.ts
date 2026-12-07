@@ -453,7 +453,7 @@ export interface TurnsDeps {
     scope: Omit<CanonicalIdentity, "source">,
     source: string | undefined,
     observed: readonly TurnSnapshotProof[],
-    signal: AbortSignal,
+    budget: { signal: AbortSignal; deadline: number },
   ): Promise<boolean>;
 }
 
@@ -2111,6 +2111,8 @@ export function createReadApi(deps: ReadApiDeps) {
     const live = selected.filter((h) => h.live > 0);
     if (live.length === 0) return { rows: [] as Record<string, unknown>[], erased: true, buffered: false };
     const controller = new AbortController();
+    const timeoutMs = turns.deadlineMs ?? 3000;
+    const deadline = performance.now() + timeoutMs;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const rowsFromCanonical = async () => {
@@ -2126,18 +2128,18 @@ export function createReadApi(deps: ReadApiDeps) {
             observed.push({ source: harness, generation: snapshot.turnsProofGeneration });
           }
           if (observed.length === snapshots.length)
-            assumeNoLegacy = await turns.neonFree(scope, source, observed, controller.signal);
+            assumeNoLegacy = await turns.neonFree(scope, source, observed, { signal: controller.signal, deadline });
         }
         return turnRows(scope, snapshots, source, { assumeNoLegacy });
       };
       let rows = await Promise.race([
-        rowsFromCanonical(),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
             reject(new CanonicalReadError("deadline"));
             controller.abort();
-          }, turns.deadlineMs ?? 3000);
+          }, timeoutMs);
         }),
+        rowsFromCanonical(),
       ]);
       let buffered = false;
       if (ob) {
