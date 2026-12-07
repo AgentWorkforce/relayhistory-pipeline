@@ -38,10 +38,12 @@ export async function overlapGithubGate(
   const base = `/repos/${S.repository}`;
   if ((await get(base + "/git/ref/heads/main")).object?.sha !== input.sha) refuse("overlap_gate_main_moved");
   const run = await get(base + "/actions/runs/" + env.GITHUB_RUN_ID);
-  const pinned = (actor: Obj | undefined) =>
-    actor?.type === "User" && actor?.id === S.dispatcher.id && actor?.login === S.dispatcher.login;
+  // One pinned dispatcher (the human owner or the automation account) for both actor and triggering actor.
+  const pinnedBy = (actor: Obj | undefined, d: { login: string; id: number }) =>
+    actor?.type === "User" && actor?.id === d.id && actor?.login === d.login;
+  const pinned = [S.dispatcher, S.automationDispatcher].some((d) => pinnedBy(run.actor, d) && pinnedBy(run.triggering_actor, d));
   if (run.head_sha !== input.sha || run.event !== "workflow_dispatch" || run.head_branch !== "main" ||
-      run.path !== OVERLAP_WORKFLOW || run.run_attempt !== 1 || !pinned(run.actor) || !pinned(run.triggering_actor))
+      run.path !== OVERLAP_WORKFLOW || run.run_attempt !== 1 || !pinned)
     refuse("overlap_gate_run");
   const environment = await get(base + "/environments/" + S.environment);
   if (environment.name !== S.environment || !Number.isSafeInteger(environment.id) ||

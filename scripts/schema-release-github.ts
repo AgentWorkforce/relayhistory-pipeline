@@ -164,19 +164,25 @@ export async function githubReleaseGate(
     });
   return input;
 }
-/** Both the actor and the triggering actor of the run are the pinned human dispatcher (login, id, type User). */
+/** The pinned dispatchers: the human owner and the named automation account (schema-release-contract.ts). */
+export const PINNED_DISPATCHERS: readonly { login: string; id: number }[] = [P.dispatcher, P.automationDispatcher];
+/**
+ * Both the actor and the triggering actor of the run are ONE pinned dispatcher (login, id, type User): the human owner
+ * or the automation account. A run whose actor and triggering actor are different accounts is refused. Passing an
+ * explicit `dispatcher` checks that single identity only.
+ */
 export function isPinnedDispatcher(
   run: Obj,
-  dispatcher: { login: string; id: number } = P.dispatcher,
+  dispatcher?: { login: string; id: number },
 ): boolean {
-  return (
+  const is = (d: { login: string; id: number }) =>
     run.actor?.type === "User" &&
-    run.actor?.login === dispatcher.login &&
-    run.actor?.id === dispatcher.id &&
+    run.actor?.login === d.login &&
+    run.actor?.id === d.id &&
     run.triggering_actor?.type === "User" &&
-    run.triggering_actor?.login === dispatcher.login &&
-    run.triggering_actor?.id === dispatcher.id
-  );
+    run.triggering_actor?.login === d.login &&
+    run.triggering_actor?.id === d.id;
+  return dispatcher ? is(dispatcher) : PINNED_DISPATCHERS.some(is);
 }
 export interface EnvironmentGate {
   environment: Obj;
