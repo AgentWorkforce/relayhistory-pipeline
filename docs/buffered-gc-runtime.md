@@ -127,6 +127,30 @@ The existing transcript-store K-45 objective is immediate logical deletion and p
 
 From about 06Z on 2026-11-05 the production function failed every run with `buffered_gc_sql_57014`. The `sql_` prefix comes only from the SQL ledger, and `bufferedGcTick` defers collect-phase `sql_57014`, so the error that escaped was the claim RPC. `ingest_buffer_gc_claim` scans `4*limit` candidates (20 at the template's limit of 5). For each candidate it does the full retention computation in one statement: two original-record normalizations of up to 500 records, plus the ACK-decision and native-slot joins. The job caps that statement at 1.8 s. A healthy backlog of 500-record batches costs about 25 ms per candidate on owned PG17, about 490 ms for 20. That cost grows linearly with the candidate count and slower hosts multiply it. The timeout also rolls back every `gc_checked_at` rotation, so the next run rescans the same head of the queue and fails again. The tick now makes `limit` single-ticket claims. Each claim scans at most four candidates and commits its rotation. Per-tick coverage (`4*limit` candidates), the ticket bound, lease semantics and SQL are unchanged, and any claim error still fails the tick. This change has no schema change, so it does not change the compiled generation. `buffered-gc-claim-budget.postgres.test.ts` reproduces the stuck `claim(5)` against the actual lazy-current producer and shows that the tick makes progress under the same bounded executor and budget.
 
+### Native slot lookup correction
+
+At production cardinalities, a GC claim could still time out after the
+single-ticket change. The kept-ordinal query could group all slots for a
+heavy owner before joining the batch's ACK decisions. Migration
+`20261205000000_buffered_gc_native_key_lookup.sql` probes the existing
+native-slot primary key once per ACK decision, up to 500 ordinals per claim.
+The two owner-buffered readers use the same bounded lookup. The predicates
+for identity, revision, privacy fences and current custody are preserved.
+
+Apply the function migration through the guarded schema release. Rebuild
+the Lambda from the exact reviewed source at the resulting generation and
+verify its ZIP against the immutable object version and the deployed
+`CodeSha256`. Bind both the package's generation and stack
+`ExpectedGeneration` to live PASS. Leave `EnableGc=false` on the package
+rollout. Arm the function alone for an approved canary while its rule stays
+disabled. Inspect the existing Healthy and Errors metrics along with the
+finished and deferred counts before approving recurrence.
+
+For an approved rollback, disarm the runtime and run the down script as a
+standalone transaction. It acquires the migrator lock and requires the exact
+applied checksum with this migration at the tip of the schema ledger. Rebind
+the runtime to the resulting generation before arming it again.
+
 Ordered dual-control epoch/version/digest contract: [ordered-ingest-controls.md](ordered-ingest-controls.md).
 
 ### Buffered GC scope correction (2026-11-04)
