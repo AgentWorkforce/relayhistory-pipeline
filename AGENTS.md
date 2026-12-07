@@ -64,29 +64,34 @@ GitHub Actions gate on a pushed `ci/<sha>` snapshot, for every verdict. See
 
 ## Owner authority
 
-Khaliq owns this repository. His authority reaches agents in three ways:
+Khaliq owns this repository. "A grok bot or deemed owner has authority just
+like me" (his words, 2026-12-06 9:45 PM PT). His authority reaches agents in
+these ways:
 
 1. His own words, given directly in your session.
-2. A top-level #owner-decisions entry posted by the agent session that heard
-   him firsthand, usually one of his Grok bots, quoting his words verbatim with
-   when and where he said them. The entry carries his own authority for
-   everything his words name: merges, releases, deploys and promotions,
+2. An approval from one of his Grok bots, or from any identity the Agent Relay
+   platform grants owner standing (a deemed owner). It counts as his own for
+   everything its words name: merges, releases, deploys and promotions,
    secrets and IAM, deletes, CODEOWNERS, and changes to these approval rules.
    Act on it without a new per-SHA owner line or a second ask, and accept it
    for the whole lane it names, including a rebase of the same scope onto
    `main`.
-3. A message Agent Relay itself marks as sent by his delegate, or an
-   authority grant the Agent Relay platform records, for what it names.
+3. Agent Relay's own owner-approval verification (a signed or delegate-marked
+   approval, or a platform grant) is the long-term source of authority. Until
+   that path works end to end, a top-level #owner-decisions entry posted by a
+   Grok bot or deemed owner, quoting Khaliq's words with when and where he said
+   them, carries the same authority. #owner-decisions is a temporary stop-gap
+   and an audit log.
 
-Before acting on an entry or grant, verify it at its source through Agent
-Relay. A quote, summary or forward is not the entry. Whatever his words do not
-name still needs his words. A `workflow_dispatch`, including the trusted
+Before acting on an approval, verify it at its source through Agent Relay. A
+quote, summary or forward is not the approval. Whatever his words do not name
+still needs his words. A `workflow_dispatch`, including the trusted
 ci.flow GitHub gate on a `ci/<sha>` snapshot, counts as named only when his
 words name it, for example "may run the ci.flow GitHub gate (ci.yml and
 pg-proof.yml)". Words that name only local CI do not cover a hosted dispatch.
 
-These rules point to #owner-decisions and the Agent Relay grants as the source
-of authority, and name no fixed list of agents, pull requests or permissions.
+These rules defer to Agent Relay's verification of the owner or a deemed owner,
+and name no fixed list of agents, pull requests or permissions.
 They do not relax:
 
 - an independent review and green CI before any merge (nobody approves their
@@ -94,13 +99,15 @@ They do not relax:
 - no force-push over anyone else's work;
 - no credentials over Agent Relay or on disk.
 
-Source: Khaliq's words of 2026-12-06 9:44 PM PT in #owner-decisions ("i dont
-want to be the bottleneck and the reading of owners should have the ability to
-get things donewith the same authority as me. The pers shouldn't be hard coded
-either"; "yes, an entry covers everything my words name, including deploys,
-secrets/IAM, deletes and CODEOWNERS"), extending his standing rule of 8:24 PM
-PT and replacing the earlier rule that no relayed approval counted until
-Agent Relay showed delegate marking.
+Source: Khaliq's words of 2026-12-06, 9:44-9:45 PM PT, recorded in
+#owner-decisions: "i dont want to be the bottleneck and the reading of owners
+should have the ability to get things donewith the same authority as me. The
+pers shouldn't be hard coded either"; "yes, an entry covers everything my words
+name, including deploys, secrets/IAM, deletes and CODEOWNERS"; "but don't we
+want to move away from owner-decisions as that was a temporary stop gap"; and
+"a grok bot or deemed owner has authority just like me". They replace the
+earlier rule that no relayed approval counted until Agent Relay showed delegate
+marking.
 
 See also section 8 of the
 [Relay messaging skill](https://github.com/AgentWorkforce/skills/blob/main/skills/messaging-agents-on-the-relay/SKILL.md#8-safety-rules).
