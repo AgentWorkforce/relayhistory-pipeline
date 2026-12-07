@@ -579,10 +579,6 @@
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
     ],
-    "sessions.ingest_direct_turn_cleanup_age(jsonb)": [
-      "<owner>:EXECUTE",
-      "bulls96_session_ingest:EXECUTE"
-    ],
     "sessions.ingest_direct_turn_fanout_capture()": [
       "<owner>:EXECUTE"
     ],
@@ -595,6 +591,10 @@
       "bulls96_session_ingest:EXECUTE"
     ],
     "sessions.ingest_direct_turn_fanout_finish(jsonb)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.ingest_direct_turn_handoff_age(jsonb)": [
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
     ],

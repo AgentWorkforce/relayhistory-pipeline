@@ -66,7 +66,7 @@ test("an empty queue needs successful scoped conditional S3 writes and readback 
   expect(checkpoints[1]!.probeSha256).not.toBe(checkpoints[0]!.probeSha256);
 });
 
-test("five denied leases retry behind a healthy writer already waiting for a slot", async () => {
+test("five denied jobs back off while a healthy writer finishes on the next tick", async () => {
   const tenant = { orgId: "fixture-org", workspaceId: "fixture-workspace", userId: "healthy-writer" };
   const fixture = await directTurnsFixture(tenant);
   const { db, store, target, origin, run } = fixture;
@@ -78,6 +78,12 @@ test("five denied leases retry behind a healthy writer already waiting for a slo
     `, [tenant.orgId, tenant.workspaceId, userId, origin.sha256, ageSeconds]);
     const pending = () => db.query(`SELECT user_id,queued_at,lease_token IS NOT NULL AS leased
       FROM sessions.ingest_direct_turn_fanout ORDER BY user_id`);
+    const retryDelay = async () => (await db.query(`SELECT DISTINCT
+      extract(epoch FROM retry_at-lease_until)::int AS seconds
+      FROM sessions.ingest_direct_turn_fanout WHERE lease_token IS NOT NULL`)).rows;
+    const handoffAge = async () => (await run("SELECT sessions.ingest_direct_turn_handoff_age($1::jsonb) AS seconds", [
+      JSON.stringify({ generation: target.generation, originSha256: origin.sha256 }),
+    ])).rows[0]?.seconds as number;
     const writers = Array.from({ length: 5 }, (_, i) => ({ ...tenant, userId: `denied-writer-${i+1}` }));
     const denied = new Set(writers.map((writer) => s3LedgerObjects(store, target.keyRoot).keysFor(writer).fence));
     for (const writer of writers) await enqueue(writer.userId, 180);
@@ -102,17 +108,32 @@ test("five denied leases retry behind a healthy writer already waiting for a slo
     const leased = (await pending()).rows;
     expect(leased).toHaveLength(5);
     expect(leased.every((row) => row.leased === true)).toBe(true);
+    expect(await retryDelay()).toEqual([{ seconds: 60 }]);
+    expect(await handoffAge()).toBeGreaterThanOrEqual(180);
+    expect((await db.query("SELECT 1 FROM sessions.ingest_direct_turn_fanout_checkpoint")).rows).toEqual([]);
 
-    // Simulate a healthy job arriving during the failed writers' 60-second leases.
+    // The minute tick can run after the lease expires and before backoff ends.
     await enqueue(tenant.userId, 30);
     await db.exec(`UPDATE sessions.ingest_direct_turn_fanout
-      SET lease_until=clock_timestamp()-interval '1 second' WHERE lease_token IS NOT NULL`);
-    await expect(drain()).rejects.toThrow("direct_turn_fanout_unavailable");
-    expect(attempted).toHaveLength(10);
-    expect(attempted[5]).toBe(healthyKeys.fence);
+      SET lease_until=lease_until-interval '61 seconds',retry_at=retry_at-interval '61 seconds'
+      WHERE lease_token IS NOT NULL`);
+    expect(await drain()).toBe(1);
+    expect(attempted.slice(5)).toEqual([healthyKeys.fence]);
     expect((await pending()).rows).toEqual(leased);
+    expect(await handoffAge()).toBeGreaterThanOrEqual(180);
     expect(await store.head(objectKey(healthyKeys.rearm(TURN_ORIGIN_ID, "codex", "fixture-session")))).toBeDefined();
-    expect((await db.query("SELECT 1 FROM sessions.ingest_direct_turn_fanout_checkpoint")).rows).toEqual([]);
+
+    const checkpoint = () => db.query("SELECT completed_at FROM sessions.ingest_direct_turn_fanout_checkpoint");
+    const ready = (await checkpoint()).rows;
+    expect(ready).toHaveLength(1);
+    for (const seconds of [180, 420, 420]) {
+      await db.exec(`UPDATE sessions.ingest_direct_turn_fanout
+        SET lease_until=now()-interval '2 seconds',retry_at=now()-interval '1 second'`);
+      await expect(drain()).rejects.toThrow("direct_turn_fanout_unavailable");
+      expect(await retryDelay()).toEqual([{ seconds }]);
+      expect((await pending()).rows).toEqual(leased);
+      expect((await checkpoint()).rows).toEqual(ready);
+    }
   } finally {
     await fixture.close();
   }

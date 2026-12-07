@@ -409,13 +409,13 @@
         "TreatMissingData": "breaching"
       }
     },
-    "DirectTurnFenceCleanupAgeAlarm": {
+    "DirectTurnFenceHandoffAgeAlarm": {
       "Type": "AWS::CloudWatch::Alarm",
       "Condition": "DirectTurnFenceDrainArmed",
       "Properties": {
-        "AlarmDescription": "A direct turn fence handoff or managed version purge has waited five minutes.",
+        "AlarmDescription": "The oldest pending direct turn fence handoff has waited five minutes.",
         "Namespace": "96Bulls/BufferedGc",
-        "MetricName": "DirectTurnFenceOldestPendingSeconds",
+        "MetricName": "DirectTurnFenceHandoffAgeSeconds",
         "Dimensions": [{ "Name": "FunctionName", "Value": { "Ref": "FunctionName" } }],
         "Statistic": "Maximum",
         "Period": 60,

@@ -11,7 +11,7 @@ DO $rollback_guard$ DECLARE v_sha text; BEGIN
  LOCK TABLE sessions.__96bulls_migrations IN SHARE ROW EXCLUSIVE MODE;
  IF EXISTS(SELECT 1 FROM sessions.__96bulls_migrations WHERE name LIKE 'upstream:%' AND name COLLATE "C">'upstream:20261207054021_direct_turns_origin_candidates.sql') THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='direct turns: later migration applied';END IF;
  SELECT sha256 INTO v_sha FROM sessions.__96bulls_migrations WHERE name='upstream:20261207054021_direct_turns_origin_candidates.sql' FOR UPDATE;
- IF v_sha IS DISTINCT FROM 'e694580b1ef607205a9647c578937622a711d3a86a8f2dc5dfcd40e8a06e27ac' THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='direct turns: own checksum required';END IF;
+ IF v_sha IS DISTINCT FROM '1e23f3e2f94111fd413eeee41d0aa60f0f6521ca6fb60a51c8ace74a2246b5e7' THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='direct turns: own checksum required';END IF;
  LOCK TABLE sessions.ingest_direct_turn_candidates IN ACCESS EXCLUSIVE MODE;
  IF EXISTS(SELECT 1 FROM sessions.ingest_direct_turn_candidates) THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='direct turns: candidate cleanup authority must be preserved';END IF;
  LOCK TABLE sessions.ingest_direct_turn_fanout,sessions.turn_writers IN ACCESS EXCLUSIVE MODE;
@@ -140,7 +140,7 @@ DROP FUNCTION sessions.ingest_direct_turn_fanout_claim(jsonb);
 DROP FUNCTION sessions.ingest_direct_turn_fanout_finish(jsonb);
 DROP FUNCTION sessions.ingest_direct_turn_fanout_capture();
 DROP FUNCTION sessions.ingest_direct_turn_fanout_checkpoint(jsonb);
-DROP FUNCTION sessions.ingest_direct_turn_cleanup_age(jsonb);
+DROP FUNCTION sessions.ingest_direct_turn_handoff_age(jsonb);
 DROP TABLE sessions.ingest_direct_turn_fanout_checkpoint,sessions.ingest_direct_turn_fanout;
 ALTER TABLE sessions.turn_writers DROP COLUMN direct_s3_origin_sha256;
 DROP TABLE sessions.ingest_direct_turn_candidates;

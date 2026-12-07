@@ -16,10 +16,10 @@ export async function handler(_event:unknown={},_context?:unknown){
   if(direct){
    metrics.push({Name:"DirectTurnFenceHealthy",Unit:"Count"});
    directMetrics.DirectTurnFenceHealthy=Number(diagnostics.directTurnFenceHealthy);
-   const age=diagnostics.directTurnFenceOldestPendingSeconds;
+   const age=diagnostics.directTurnFenceHandoffAgeSeconds;
    if(age!==undefined){
-    metrics.push({Name:"DirectTurnFenceOldestPendingSeconds",Unit:"Seconds"});
-    directMetrics.DirectTurnFenceOldestPendingSeconds=age;
+    metrics.push({Name:"DirectTurnFenceHandoffAgeSeconds",Unit:"Seconds"});
+    directMetrics.DirectTurnFenceHandoffAgeSeconds=age;
    }
   }
   console.log(JSON.stringify({

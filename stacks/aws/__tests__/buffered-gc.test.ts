@@ -50,9 +50,9 @@ test("direct alarms exist only when the drain is enabled and alarm independently
     Properties: { MetricName: "DirectTurnFenceHealthy", Statistic: "Minimum", Threshold: 1,
       ComparisonOperator: "LessThanThreshold", TreatMissingData: "breaching" },
   });
-  expect(t.Resources.DirectTurnFenceCleanupAgeAlarm).toMatchObject({
+  expect(t.Resources.DirectTurnFenceHandoffAgeAlarm).toMatchObject({
     Type: "AWS::CloudWatch::Alarm", Condition: "DirectTurnFenceDrainArmed",
-    Properties: { MetricName: "DirectTurnFenceOldestPendingSeconds", Statistic: "Maximum", Threshold: 300,
+    Properties: { MetricName: "DirectTurnFenceHandoffAgeSeconds", Statistic: "Maximum", Threshold: 300,
       ComparisonOperator: "GreaterThanOrEqualToThreshold", TreatMissingData: "breaching" },
   });
 });

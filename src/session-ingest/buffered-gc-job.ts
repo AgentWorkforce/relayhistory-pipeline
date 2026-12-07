@@ -131,12 +131,12 @@ export async function runBufferedGcJob(env:NodeJS.ProcessEnv,overrides:GcJobOver
        text, params, { signal, deadline: Math.min(drainDeadline, Date.now() + 1800) },
      );
      try {
-       const age = await run("SELECT sessions.ingest_direct_turn_cleanup_age($1::jsonb) AS seconds", [
+       const age = await run("SELECT sessions.ingest_direct_turn_handoff_age($1::jsonb) AS seconds", [
          JSON.stringify({ generation: config.expectedGeneration, originSha256: origin.sha256 }),
        ]);
        const seconds = age.rows[0]?.seconds;
        if (age.rows.length === 1 && typeof seconds === "number" && Number.isSafeInteger(seconds) && seconds >= 0)
-         diagnostics.recordDirectTurnFenceAge(seconds);
+         diagnostics.recordDirectTurnFenceHandoffAge(seconds);
      } catch {
        // Missing telemetry alarms independently of the handoff.
      }

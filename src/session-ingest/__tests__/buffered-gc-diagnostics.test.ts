@@ -31,7 +31,7 @@ function queries(failAt?:string,failure=error(),onCall?:(phase:string,context:Se
   calls.push(sql);
   const phase=sql.startsWith('SELECT current_user')?'role_check':sql.startsWith('SET LOCAL hoopdb.db_mode')?'readiness':sql.includes('ingest_buffer_gc_claim')?'claim':
     sql.includes('ingest_direct_turn_fanout_claim')?'fanout':sql.includes('ingest_direct_turn_fanout_checkpoint')?'checkpoint':
-    sql.includes('ingest_direct_turn_cleanup_age')?'age':'other';
+    sql.includes('ingest_direct_turn_handoff_age')?'age':'other';
   if(phase===failAt)throw failure;
   await onCall?.(phase,context);
   return {rows:phase==='role_check'?[{me:'bulls96_session_ingest',session:'bulls96_session_ingest'}]:
@@ -229,9 +229,9 @@ test('actual handler reports Healthy when a G6 drain throws after buffered GC',a
  expect(await handler()).toEqual({enabled:true,examined:0,finished:0,deferred:0,directTurnFences:0,directTurnFenceFailures:1});
  expect(cleanupClaims(calls)).toEqual([...bufferedClaims,'ingest_direct_turn_fanout_claim']);
  const entry=JSON.parse(logs.at(-1)!);
- expect(entry).toMatchObject({Healthy:1,DirectTurnFenceHealthy:0,DirectTurnFenceOldestPendingSeconds:321,directTurnFenceFailures:1});
+ expect(entry).toMatchObject({Healthy:1,DirectTurnFenceHealthy:0,DirectTurnFenceHandoffAgeSeconds:321,directTurnFenceFailures:1});
  expect(entry._aws.CloudWatchMetrics[0].Metrics).toContainEqual({Name:'DirectTurnFenceHealthy',Unit:'Count'});
- expect(entry._aws.CloudWatchMetrics[0].Metrics).toContainEqual({Name:'DirectTurnFenceOldestPendingSeconds',Unit:'Seconds'});
+ expect(entry._aws.CloudWatchMetrics[0].Metrics).toContainEqual({Name:'DirectTurnFenceHandoffAgeSeconds',Unit:'Seconds'});
  expect(logs.at(-1)).not.toContain(privateMarker);
 });
 test('a buffered claim error still allows the G6 drain to checkpoint',async()=>{

@@ -212,10 +212,15 @@ CREATE TABLE sessions.ingest_direct_turn_fanout (
   origin_sha256 text NOT NULL CHECK (origin_sha256 ~ '^[0-9a-f]{64}$'),
   queued_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   lease_token uuid, lease_until timestamptz,
+  retry_at timestamptz, lease_attempt smallint NOT NULL DEFAULT 0 CHECK (lease_attempt BETWEEN 0 AND 3),
+  CHECK ((lease_token IS NULL)=(lease_until IS NULL)),
+  CHECK ((lease_token IS NULL)=(retry_at IS NULL)),
+  CHECK ((lease_token IS NULL)=(lease_attempt=0)),
+  CHECK (retry_at>=lease_until),
   UNIQUE (org_id,workspace_id,user_id,source,session_id)
 );
 CREATE INDEX ingest_direct_turn_fanout_due ON sessions.ingest_direct_turn_fanout
-  (origin_sha256,(coalesce(lease_until,queued_at)),id);
+  (origin_sha256,(coalesce(retry_at,queued_at)),id);
 CREATE INDEX ingest_direct_turn_fanout_age ON sessions.ingest_direct_turn_fanout(origin_sha256,queued_at);
 ALTER TABLE sessions.ingest_direct_turn_fanout ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON sessions.ingest_direct_turn_fanout
@@ -281,15 +286,17 @@ BEGIN
   PERFORM sessions.ingest_require_generation(p->>'generation');
   PERFORM sessions.ingest_publication_origin_validate('s3',p->>'originSha256');
   v_limit:=sessions.ingest_bounded(p->'limit',1,50);
-  -- An expired lease counts as newly eligible. A denied writer must not
-  -- repeatedly take a slot before work that has been eligible for longer.
+  -- Successful claims are deleted. Reserve retry time at claim so a denied
+  -- writer or a crashed drain backs off without a second write to SQL.
   WITH due AS (
-    SELECT q.id,coalesce(q.lease_until,q.queued_at) AS eligible_at FROM sessions.ingest_direct_turn_fanout q
-    WHERE q.origin_sha256=p->>'originSha256' AND coalesce(q.lease_until,q.queued_at)<=v_now
+    SELECT q.id,coalesce(q.retry_at,q.queued_at) AS eligible_at FROM sessions.ingest_direct_turn_fanout q
+    WHERE q.origin_sha256=p->>'originSha256' AND coalesce(q.retry_at,q.queued_at)<=v_now
     ORDER BY eligible_at,q.id LIMIT v_limit FOR UPDATE SKIP LOCKED
   ), leased AS (
     UPDATE sessions.ingest_direct_turn_fanout q SET
-      lease_token=gen_random_uuid(),lease_until=v_now+interval '60 seconds'
+      lease_token=gen_random_uuid(),lease_until=v_now+interval '60 seconds',
+      retry_at=v_now+interval '2 minutes'*(1<<least(q.lease_attempt,2)),
+      lease_attempt=least(q.lease_attempt+1,3)
     FROM due WHERE q.id=due.id RETURNING q.*,due.eligible_at
   )
   SELECT coalesce(jsonb_agg(jsonb_build_object(
@@ -354,39 +361,24 @@ REVOKE ALL ON FUNCTION sessions.ingest_direct_turn_fanout_checkpoint(jsonb)
   FROM PUBLIC,anon,authenticated,service_role,bulls96_session_ingest,bulls96_session_ingest_seeder,search_consumer_runtime,bulls96_read_api;
 GRANT EXECUTE ON FUNCTION sessions.ingest_direct_turn_fanout_checkpoint(jsonb) TO bulls96_session_ingest;
 
--- Keep measuring a managed object after the handoff row disappears, until
--- the origin-bound collector has verified deletion of its prior versions.
-CREATE FUNCTION sessions.ingest_direct_turn_cleanup_age(p jsonb) RETURNS integer
+-- The original enqueue timestamp includes leased and backing-off handoffs.
+CREATE FUNCTION sessions.ingest_direct_turn_handoff_age(p jsonb) RETURNS integer
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp
-AS $direct_cleanup_age$
+AS $direct_handoff_age$
 DECLARE v_origin_sha256 text:=p->>'originSha256'; v_oldest timestamptz;
 BEGIN
   PERFORM sessions.ingest_require_role('bulls96_session_ingest');
   PERFORM sessions.ingest_exact_keys(p,ARRAY['generation','originSha256']);
   PERFORM sessions.ingest_require_generation(p->>'generation');
   PERFORM sessions.ingest_publication_origin_validate('s3',v_origin_sha256);
-  SELECT min(pending.since) INTO v_oldest FROM (
-    SELECT min(q.queued_at) AS since FROM sessions.ingest_direct_turn_fanout q WHERE q.origin_sha256=v_origin_sha256
-    UNION ALL
-    SELECT min(least(d.deleted_at,g.retired_at))
-    FROM sessions.ingest_publication_generations g
-    JOIN sessions.ingest_publication_generation_origins z USING(generation)
-    LEFT JOIN sessions.upload_deletions d ON
-      (d.org_id,d.workspace_id,d.user_id,d.origin_id,d.source,d.session_id)=
-      (g.org_id,g.workspace_id,g.user_id,g.origin_id,g.source,g.session_id)
-    WHERE g.origin_id='relayhistory:conversation_turns:v1'
-      AND z.storage_provider='s3' AND z.storage_origin_sha256=v_origin_sha256
-      AND (d.deleted_at IS NOT NULL OR g.state='retired')
-      AND EXISTS (
-        SELECT 1 FROM sessions.ingest_publication_objects o WHERE o.generation=g.generation AND o.cleanup_state<>'redacted'
-      )
-  ) pending;
+  SELECT min(q.queued_at) INTO v_oldest
+    FROM sessions.ingest_direct_turn_fanout q WHERE q.origin_sha256=v_origin_sha256;
   RETURN least(2147483647,greatest(0,floor(extract(epoch FROM clock_timestamp()-v_oldest))))::integer;
 END
-$direct_cleanup_age$;
-REVOKE ALL ON FUNCTION sessions.ingest_direct_turn_cleanup_age(jsonb)
+$direct_handoff_age$;
+REVOKE ALL ON FUNCTION sessions.ingest_direct_turn_handoff_age(jsonb)
   FROM PUBLIC,anon,authenticated,service_role,bulls96_session_ingest,bulls96_session_ingest_seeder,search_consumer_runtime,bulls96_read_api;
-GRANT EXECUTE ON FUNCTION sessions.ingest_direct_turn_cleanup_age(jsonb) TO bulls96_session_ingest;
+GRANT EXECUTE ON FUNCTION sessions.ingest_direct_turn_handoff_age(jsonb) TO bulls96_session_ingest;
 
 CREATE FUNCTION sessions.ingest_direct_turn_capability(p jsonb) RETURNS boolean
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp

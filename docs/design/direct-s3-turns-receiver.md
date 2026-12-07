@@ -83,10 +83,11 @@ the receipt. The hosted issuer's authority needs its own policy review.
   corresponding registry row still exists. The leased handoff mirrors the
   deletion to each writer's S3 fence, ensures the ownership stub, and arms the
   existing re-arm sweeper. An interrupted attempt leaves the SQL job available
-  after lease expiry. A denied writer keeps its lease while healthy writers
-  can finish. The retry joins the queue at lease expiry, behind work that has
-  been eligible longer. Its original enqueue timestamp still determines
-  cleanup age. A partially failed batch skips its readiness checkpoint.
+  after backoff. A denied writer keeps its lease while healthy writers can
+  finish. Claims schedule retries at two, four, then eight minutes, capped
+  at eight minutes. A waiting healthy writer can run on the next minute
+  tick. Its original enqueue timestamp still determines handoff age.
+  A partially failed batch skips its readiness checkpoint.
   Hosted cleanup must run the handoff even when writers
   are idle or direct admission is disabled.
   The existing buffered GC Lambda runs the drain on its minute schedule with
@@ -97,10 +98,9 @@ the receipt. The hosted issuer's authority needs its own policy review.
   uses at most ten seconds, including after an early buffered error. A
   deferred or failed drain reports `DirectTurnFenceHealthy=0`
   independently of buffered GC health. The direct alarms cover unhealthy
-  or missing drain reports and an oldest pending age of five minutes.
-  Age includes outstanding handoffs and origin-bound turn objects waiting
-  for the managed version collector's verified cleanup. An overdue item
-  remains measurable after the handoff row is removed.
+  or missing drain reports and an oldest pending handoff age of five
+  minutes. Age includes denied and leased jobs until their handoff is
+  completed. The collectors verify physical version purge separately.
   The receiver requires a fresh checkpoint for its physical origin and schema
   generation. Before each checkpoint the Lambda conditionally creates or
   replaces and reads back one probe in each of the three control key families,
