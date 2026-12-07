@@ -22,6 +22,23 @@ canonical visibility. The Desktop upload inbox has its own queued-status
 contract and segment grammar. The colon-bearing turns origin uses the
 existing S3 ledger's hashed origin and the server-derived writer machine.
 
+## Authentication
+
+History authenticates writes with the existing HMAC-SHA256 protocol. The
+signature binds the timestamp, method, path, caller identity header, and
+exact body digest. The private `TURNS_DIRECT_INGEST` binding selects the
+receiver. The current signature carries no host or audience field. Require
+the signed caller's org, workspace, user, and `rth:sync` at that entrypoint.
+
+For the canonical GET, History mints an RS256 RelayAuth
+`relayhistory_assertion` for the verified caller. Its sole audience is
+the exact `READ_API_ORIGIN`, and `org`, `wks`, and `sponsorId` identify
+that caller's org, workspace, and user, with `rth:read`. History sends the
+auth-bound workspace to the turns route and checks the workspace response
+header and session ID. The sender owner confirmed this contract. The HS256
+directory token used at the held head is valid for the directory's
+`/v1/canonical/*` route family. The turns route uses the RelayAuth verifier.
+
 ## Authority, visibility, and erasure
 
 - Require the verified org's own S3 fence-authority marker and check the
@@ -66,6 +83,10 @@ refuses before evidence writes and in-flight revocation returns no final
 receipt, exposes no revision, and cleans up provisional writes.
 
 Read a just-acknowledged turn-only session through SessionClient GET without
-a source or workspace query. History owns backend selection for the verified
-org. In a mixed-cohort test, the direct-writing org reads its new turn from
-canonical while the Neon-writing org reads its own turns from Neon.
+a source or workspace query, then repeat after an update. Exercise the real
+read Worker verifier with a fixture issuer and JWKS. Assert the exact
+workspace and session in the response, and reject the directory token,
+wrong audience, foreign workspace, and missing read scope. History owns
+backend selection for the verified org. In a mixed-cohort test, the
+direct-writing org reads its new turn from canonical while the Neon-writing
+org reads its own turns from Neon.
