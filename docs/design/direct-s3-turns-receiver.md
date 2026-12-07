@@ -217,7 +217,7 @@ backend selection for the verified org, as implemented for #356 at
 direct-writing org reads its new turn from canonical while the Neon-writing
 org reads its own turns from Neon.
 
-Run the joined local contract against an installed History checkout at
+Run the joined local contract against a clean, installed History checkout at
 `0b41bceab60f8fa5e3e11ac2aaa18db22f1ee7ed`.
 
 ```sh
@@ -231,4 +231,5 @@ immediate SessionClient GET. It checks the two History holds and compares
 same-batch replay with a new public upsert. It measures each successful
 public POST against the SDK's 15-second default and the app's forwarding
 interval against the 25-second forwarding budget. Serving runtimes need
-their own binding, authority and timing proof.
+their own binding, authority and timing proof. The result includes the
+resolved History commit and the installed SessionClient version.

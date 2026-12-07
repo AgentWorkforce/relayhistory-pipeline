@@ -4,16 +4,28 @@
  * read Worker through History's real app and the published SessionClient.
  */
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { directTurnsFixture } from "../src/session-ingest/__tests__/direct-turns-fixture.ts";
 
 const historyRoot = process.argv[2];
 assert.ok(historyRoot, "pass an installed relayhistory-cloud checkout");
+const historyGit = (...args: string[]) => execFileSync("git", ["-C", historyRoot, ...args], { encoding: "utf8" }).trim();
+assert.equal(historyGit("rev-parse", "--show-prefix"), "", "pass the History worktree root");
+const historySha = historyGit("rev-parse", "HEAD");
+assert.equal(historyGit("status", "--porcelain"), "", "History worktree must be clean");
+
 const historyImport = (file: string) => import(pathToFileURL(resolve(historyRoot, file)).href);
-const requireHistory = createRequire(resolve(historyRoot, "packages/relayhistory/package.json"));
+const historyPackage = resolve(historyRoot, "packages/relayhistory/package.json");
+const requireHistory = createRequire(historyPackage);
 const sessionResolve = requireHistory.resolve("@agent-relay/session");
+const sessionPackage = await Bun.file(resolve(dirname(sessionResolve), "../package.json")).json();
+const { devDependencies } = await Bun.file(historyPackage).json();
+assert.equal(sessionPackage.name, "@agent-relay/session");
+const sessionClientVersion: string = sessionPackage.version;
+assert.equal(sessionClientVersion, devDependencies["@agent-relay/session"], "install the SDK pinned by History");
 const { SessionClient } = await import(pathToFileURL(sessionResolve).href);
 const { createApp } = await historyImport("packages/relayhistory/src/app.ts");
 const {
@@ -136,6 +148,10 @@ try {
   assert.equal((await client.resumeSession(sessionId)).turns.at(-1)?.content, "newer B");
   const replay = await fixture.receive(aRequest.clone(), signingKey);
   assert.equal(replay.status, 409);
+  const refusedReplay = await replay.json() as { error: { code: string }; receiptId?: unknown };
+  assert.equal(refusedReplay.error.code, "turn_revision_superseded");
+  assert.equal("receiptId" in refusedReplay, false);
+  assert.equal(replay.headers.has("x-relay-turn-storage"), false);
   assert.equal((await client.resumeSession(sessionId)).turns.at(-1)?.content, "newer B");
   assert.equal((await post(aBody)).status, 200);
   assert.equal((await client.resumeSession(sessionId)).turns.at(-1)?.content, "original A");
@@ -159,7 +175,7 @@ try {
   assert.equal(forwardMs.length, 4);
   assert.ok(clientPostMs.every((ms) => ms < 15_000), JSON.stringify(clientPostMs));
   assert.ok(forwardMs.every((ms) => ms < 25_000), JSON.stringify(forwardMs));
-  console.log(JSON.stringify({ clientPostMs, forwardMs }));
+  console.log(JSON.stringify({ historySha, historyClean: true, sessionClientVersion, clientPostMs, forwardMs }));
 } finally {
   console.log = log;
   globalThis.fetch = network;
