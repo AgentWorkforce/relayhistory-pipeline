@@ -170,8 +170,8 @@ export interface MarkerSummary {
    * (markerErrorClass), counted per stage. Diagnostic only: the refusal itself is unchanged. Holds no keys, ids or messages.
    */
   unreadable_causes: Record<MarkerUnreadableStage, Record<MarkerErrorClass, number>>;
-  /** The closed `ledger_*` codes of those throws (LedgerUnavailableError), counted: e.g. ledger_revision_index_invalid. */
-  unreadable_ledger_codes: Record<string, number>;
+  /** Those throws' ledger codes (MARKER_LEDGER_CODES; `ledger_other` for an unlisted one), counted. */
+  unreadable_ledger_codes: Partial<Record<MarkerLedgerCode, number>>;
 }
 
 /** The stages whose throw is reported in `unreadable_causes`. */
@@ -181,50 +181,75 @@ export type MarkerUnreadableStage = (typeof MARKER_UNREADABLE_STAGES)[number];
 export const MARKER_ERROR_CLASSES = ["access_denied", "not_found", "kms", "throttled", "timeout", "network", "memory", "sql", "invalid_object", "other"] as const;
 export type MarkerErrorClass = (typeof MARKER_ERROR_CLASSES)[number];
 
+/** Error names reported as themselves; any other name is reported as `other` (a name can carry an id, so never echo it). */
+export const MARKER_ERROR_NAMES = ["Error", "TypeError", "RangeError", "SyntaxError", "AbortError", "TimeoutError", "ObjectStoreError",
+  "LedgerUnavailableError", "AccessDenied", "NoSuchKey", "NotFound", "SlowDown", "Throttling", "ThrottlingException", "RequestTimeout",
+  "InternalError", "ServiceUnavailable", "KMS"] as const;
 /**
- * A thrown error's closed class, from its name, code, SQLSTATE and HTTP status only (never its message text beyond
- * fixed keyword matches, never keys or ids). Order matters: KMS before access_denied (a KMS denial is also a 403).
+ * The ledger codes the marker's reads can throw (LedgerUnavailableError: ledger.ts, ledger-s3.ts, revision-reshard.ts, and
+ * `ledger_store_<ObjectStoreErrorCode>` from storeFailure). Any other `ledger_*` value is reported as `ledger_other`.
+ */
+export const MARKER_LEDGER_CODES = ["ledger_attempt_mismatch", "ledger_attempt_superseded", "ledger_batch_contended",
+  "ledger_batch_record_invalid", "ledger_control_conflict", "ledger_control_mirror_unstable", "ledger_control_pending",
+  "ledger_fence_authority_invalid", "ledger_fence_authority_missing", "ledger_fence_authority_org_mismatch",
+  "ledger_fence_authority_stopped", "ledger_fence_contended", "ledger_fence_instance_invalid", "ledger_fence_invalid",
+  "ledger_home_invalid", "ledger_input_refused", "ledger_log_mode_unreadable", "ledger_no_claim", "ledger_org_admission_held",
+  "ledger_owner_contended", "ledger_owner_invalid", "ledger_parallel_invalid", "ledger_rearm_contended", "ledger_rearm_invalid",
+  "ledger_reset_owner_invalid", "ledger_revision_contended", "ledger_revision_index_invalid", "ledger_s3_acquisition_unsupported",
+  "ledger_s3_custody_unsupported", "ledger_s3_mode_refused", "ledger_s3_options_refused", "ledger_stream_log_mode",
+  "ledger_tenant_not_a_segment", "ledger_store_error", "ledger_store_not_found", "ledger_store_already_exists",
+  "ledger_store_precondition_failed", "ledger_store_content_mismatch", "ledger_store_invalid_key", "ledger_store_invalid_argument",
+  "ledger_store_unsupported", "ledger_store_unauthorized", "ledger_store_transient", "ledger_store_backend", "ledger_other"] as const;
+export type MarkerLedgerCode = (typeof MARKER_LEDGER_CODES)[number];
+
+/** A field read only if it is already the expected primitive: no getters invoked beyond one property read, no coercion. */
+function field(e: unknown, k: string): unknown {
+  if (typeof e !== "object" || e === null) return undefined;
+  try { return (e as Record<string, unknown>)[k]; } catch { return undefined; }
+}
+const diagStr = (v: unknown): string => (typeof v === "string" ? v : "");
+const diagNum = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) ? v : Number.NaN);
+
+/** The fixed label for an error's name (MARKER_ERROR_NAMES, `KMS` for any KMS.* name, else `other`). */
+export function markerErrorName(e: unknown): string {
+  const name = diagStr(field(e, "name"));
+  if (/^KMS(\.|$)/u.test(name)) return "KMS";
+  return (MARKER_ERROR_NAMES as readonly string[]).includes(name) ? name : "other";
+}
+
+/** A LedgerUnavailableError's code as a member of MARKER_LEDGER_CODES (`ledger_other` for an unlisted ledger_*), or undefined. */
+export function markerLedgerCode(e: unknown): MarkerLedgerCode | undefined {
+  const code = diagStr(field(e, "code"));
+  if (!code.startsWith("ledger_")) return undefined;
+  return (MARKER_LEDGER_CODES as readonly string[]).includes(code) ? (code as MarkerLedgerCode) : "ledger_other";
+}
+
+/**
+ * A thrown error's closed class, from STRUCTURED fields only: its constructor (RangeError), name, code, HTTP status,
+ * the ledger's storeStatus/storeCause and SQLSTATE. Never message text, keys or ids. Never throws.
  */
 export function markerErrorClass(e: unknown): MarkerErrorClass {
-  if (e instanceof RangeError) return "memory";
-  const o = (typeof e === "object" && e !== null ? e : {}) as Record<string, unknown>;
-  const meta = (typeof o.$metadata === "object" && o.$metadata !== null ? o.$metadata : {}) as Record<string, unknown>;
-  const name = String(o.name ?? ""), code = String(o.code ?? o.Code ?? "");
-  const status = Number(o.status ?? o.statusCode ?? meta.httpStatusCode ?? NaN);
-  const text = `${name} ${code} ${e instanceof Error ? e.message : ""}`;
-  if (/kms|KMS\.|KMSAccessDenied|kms:Decrypt/u.test(text)) return "kms";
-  // LedgerUnavailableError (ledger.ts), as the ledger's readDoc/storeFailure throw it: a closed `ledger_*` code, with the
-  // store's HTTP status or transport cause for `ledger_store_*`, and `*_invalid` for an object that does not parse.
-  const ledgerCode = ledgerErrorCode(e);
-  if (ledgerCode) {
-    if (/_invalid$/u.test(ledgerCode)) return "invalid_object";
-    if (ledgerCode.startsWith("ledger_store_")) {
-      const st = Number(o.storeStatus ?? NaN), cause = String(o.storeCause ?? "");
-      if (ledgerCode === "ledger_store_unauthorized" || st === 401 || st === 403) return "access_denied";
-      if (ledgerCode === "ledger_store_not_found" || st === 404) return "not_found";
-      if (st === 429 || st === 503) return "throttled";
-      if (st === 408 || /timeout/u.test(cause)) return "timeout";
-      if (cause) return "network";
-    }
-  }
-  // ObjectStoreError (packages/object-store errors.ts): its closed code, HTTP status and transport cause.
-  if (o instanceof Error && typeof o.backend === "string" && typeof o.code === "string") {
-    if (o.code === "unauthorized") return "access_denied";
-    if (o.code === "not_found") return "not_found";
-    if (o.code === "transient") {
-      if (status === 429 || status === 503) return "throttled";
-      if (status === 408 || /timeout/u.test(String(o.transportCause ?? ""))) return "timeout";
-      if (Number.isNaN(status)) return "network";
-    }
-  }
-  if (/heap|out of memory|Invalid array length|Maximum call stack/iu.test(text)) return "memory";
-  if (status === 403 || /AccessDenied|Forbidden|access_denied/u.test(text)) return "access_denied";
-  if (status === 404 || /NoSuchKey|NotFound|not_found/u.test(text)) return "not_found";
-  if (status === 429 || status === 503 || /SlowDown|Throttl|TooManyRequests|RequestLimitExceeded/u.test(text)) return "throttled";
-  if (/Timeout|ETIMEDOUT|AbortError|TimeoutError|timed out/iu.test(text)) return "timeout";
-  if (/ECONNRESET|ECONNREFUSED|EPIPE|ENOTFOUND|EAI_AGAIN|socket hang up|fetch failed/u.test(text)) return "network";
-  if (/^[0-9A-Z]{5}$/u.test(code) && typeof o.severity === "string") return "sql";
-  return "other";
+  try {
+    if (e instanceof RangeError) return "memory";
+    const name = diagStr(field(e, "name")), code = diagStr(field(e, "code"));
+    const meta = field(e, "$metadata");
+    const status = [diagNum(field(e, "status")), diagNum(field(e, "statusCode")), diagNum(field(meta, "httpStatusCode")), diagNum(field(e, "storeStatus"))]
+      .find((n) => !Number.isNaN(n)) ?? Number.NaN;
+    const cause = diagStr(field(e, "storeCause")) || diagStr(field(e, "transportCause"));
+    if (/^KMS(\.|$)/u.test(name) || /^KMS(\.|[A-Z])/u.test(code)) return "kms";
+    if (/_invalid$/u.test(code) && code.startsWith("ledger_")) return "invalid_object";
+    if (code === "unauthorized" || code === "ledger_store_unauthorized" || status === 401 || status === 403 || name === "AccessDenied")
+      return "access_denied";
+    if (code === "not_found" || code === "ledger_store_not_found" || status === 404 || name === "NoSuchKey" || name === "NotFound")
+      return "not_found";
+    if (status === 429 || status === 503 || name === "SlowDown" || name === "Throttling" || name === "ThrottlingException") return "throttled";
+    if (status === 408 || name === "AbortError" || name === "TimeoutError" || name === "RequestTimeout" || code === "57014" ||
+        code === "ETIMEDOUT" || cause === "etimedout" || cause === "timeout" || cause === "abort") return "timeout";
+    if (/^(ECONNRESET|ECONNREFUSED|EPIPE|ENOTFOUND|EAI_AGAIN)$/u.test(code) ||
+        ["econnreset", "econnrefused", "epipe", "dns", "tls", "socket", "other"].includes(cause)) return "network";
+    if (/^[0-9A-Z]{5}$/u.test(code) && typeof field(e, "severity") === "string") return "sql";
+    return "other";
+  } catch { return "other"; }
 }
 export interface ControlsSummary {
   /** Users from the backfill's own SQL enumeration (the fences section's users). */
@@ -662,21 +687,19 @@ async function readBack(o: MarkerRunOptions, key: string): Promise<Read | undefi
   return undefined;
 }
 
-/** A LedgerUnavailableError's closed `ledger_*` code, or undefined (never free text). */
-function ledgerErrorCode(e: unknown): string | undefined {
-  const code = typeof e === "object" && e !== null ? (e as { code?: unknown }).code : undefined;
-  return typeof code === "string" && /^ledger_[a-z0-9_]{1,60}$/u.test(code) ? code : undefined;
-}
-
-/** Counts a stage's thrown error by class, and writes ONE stderr line (stage, class, error name only: no keys, ids or message). */
+/**
+ * Counts a stage's thrown error by class and ledger code, and writes ONE stderr line of fixed labels (stage, class, the
+ * error-name label, the ledger code): never a key, an id or message text. Contained: a diagnostic failure is swallowed,
+ * so it can never change the refusal the caller returns.
+ */
 function noteUnreadable(summary: MarkerSummary, stage: MarkerUnreadableStage, e: unknown): void {
-  const cls = markerErrorClass(e);
-  summary.unreadable_causes[stage][cls]++;
-  const ledgerCode = ledgerErrorCode(e);
-  if (ledgerCode) summary.unreadable_ledger_codes[ledgerCode] = (summary.unreadable_ledger_codes[ledgerCode] ?? 0) + 1;
-  const name = typeof e === "object" && e !== null && typeof (e as { name?: unknown }).name === "string" ? (e as { name: string }).name : typeof e;
-  console.error(`fence_authority_marker_unreadable stage=${stage} class=${cls} error=${/^[A-Za-z0-9_.$-]{1,64}$/u.test(name) ? name : "unnamed"}` +
-    (ledgerCode ? ` code=${ledgerCode}` : ""));
+  try {
+    const cls = markerErrorClass(e);
+    summary.unreadable_causes[stage][cls]++;
+    const ledgerCode = markerLedgerCode(e);
+    if (ledgerCode) summary.unreadable_ledger_codes[ledgerCode] = (summary.unreadable_ledger_codes[ledgerCode] ?? 0) + 1;
+    console.error(`fence_authority_marker_unreadable stage=${stage} class=${cls} error=${markerErrorName(e)}` + (ledgerCode ? ` code=${ledgerCode}` : ""));
+  } catch { /* diagnostic only */ }
 }
 
 async function proveOrg(o: MarkerRunOptions, org: string, now: () => number, summary: MarkerSummary,

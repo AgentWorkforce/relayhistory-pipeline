@@ -15,6 +15,8 @@ import { rearmScopeHash, rearmScopes } from "../rearm-sweeper.ts";
 import {
   MARKER_ERROR_CLASSES,
   markerErrorClass,
+  markerErrorName,
+  markerLedgerCode,
   MARKER_ATTESTATIONS,
   MARKER_ATTEST_CLAUSE,
   MARKER_POPULATION_FETCH_ROWS,
@@ -1373,4 +1375,48 @@ test("unreadable causes: each swallowed throw is counted by closed class, the re
   expect(diag).toContain("fence_authority_marker_unreadable stage=population class=invalid_object error=LedgerUnavailableError code=ledger_revision_index_invalid");
   // No key, org id or message text ever reaches the line.
   for (const l of diag) expect(l).not.toMatch(/secret-org|96bulls|admission-inbox|Access Denied/u);
+});
+
+
+test("unreadable diagnostics are closed and contained (review HOLD fd2c94aa): no echoed ids, structured fields only, never alters the refusal", async () => {
+  const UUID = "0d3f5b1a-9c2e-4e8b-8f00-123456789abc";
+  // Structured fields win over message text: a 403 whose message (a key) contains "kms" is access_denied, not kms.
+  expect(markerErrorClass(Object.assign(new Error(`Access Denied for 96bulls/kms-archive/${UUID}`), { name: "AccessDenied", $metadata: { httpStatusCode: 403 } })))
+    .toBe("access_denied");
+  // The ledger's closed transport cause etimedout is a timeout; econnreset is network.
+  expect(markerErrorClass(Object.assign(new Error("x"), { name: "LedgerUnavailableError", code: "ledger_store_transient", storeCause: "etimedout" }))).toBe("timeout");
+  expect(markerErrorClass(Object.assign(new Error("x"), { name: "LedgerUnavailableError", code: "ledger_store_transient", storeCause: "econnreset" }))).toBe("network");
+  // Hostile shapes never throw from the classifier.
+  const hostile = Object.assign(new Error("x"), { status: Symbol("s"), code: Symbol("c") });
+  const getterBomb = Object.defineProperty(new Error("x"), "name", { get() { throw new Error("boom"); } });
+  for (const e of [hostile, getterBomb, Object.create(null), 42, undefined])
+    expect(() => markerErrorClass(e)).not.toThrow();
+  expect(markerErrorClass(hostile)).toBe("other");
+  // Names and ledger codes are fixed labels: an id-shaped name is "other"; an unlisted ledger_ code is ledger_other.
+  expect(markerErrorName(Object.assign(new Error("x"), { name: UUID }))).toBe("other");
+  expect(markerErrorName(Object.assign(new Error("x"), { name: "KMS.KMSInvalidStateException" }))).toBe("KMS");
+  expect(markerLedgerCode(Object.assign(new Error("x"), { code: `ledger_${UUID.replaceAll("-", "_")}` }))).toBe("ledger_other");
+  expect(markerLedgerCode(Object.assign(new Error("x"), { code: "ledger_revision_index_invalid" }))).toBe("ledger_revision_index_invalid");
+
+  const lines: string[] = [];
+  const orig = console.error;
+  console.error = (...a: unknown[]) => { lines.push(a.map(String).join(" ")); };
+  try {
+    // An id in the error name and an unregistered ledger_ code reach neither stderr nor the receipt.
+    const leaky = Object.assign(new Error(`read failed for ${UUID}`), { name: UUID, code: `ledger_${UUID.replaceAll("-", "_")}` });
+    const a = await exec(fresh(), { verify: (async () => { throw leaky; }) as MarkerRunOptions["verify"] });
+    expect(a).toMatchObject({ orgs_refused: 1, refused_codes: { revision_layout_unreadable: 1 }, unreadable_ledger_codes: { ledger_other: 1 } });
+    expect(JSON.stringify(a)).not.toContain(UUID);
+    expect(JSON.stringify(a)).not.toContain(UUID.replaceAll("-", "_"));
+    // A symbol-valued status (and a throwing name getter) still refuses revision_layout_unreadable; the run never aborts.
+    const b = await exec(fresh(), { verify: (async () => { throw hostile; }) as MarkerRunOptions["verify"] });
+    expect(b).toMatchObject({ orgs_refused: 1, refused_codes: { revision_layout_unreadable: 1 } });
+    const c = await exec(fresh(), { verify: (async () => { throw getterBomb; }) as MarkerRunOptions["verify"] });
+    expect(c).toMatchObject({ orgs_refused: 1, refused_codes: { revision_layout_unreadable: 1 } });
+  } finally { console.error = orig; }
+  for (const l of lines.filter((x) => x.startsWith("fence_authority_marker_unreadable "))) {
+    expect(l).not.toContain(UUID);
+    expect(l).not.toContain(UUID.replaceAll("-", "_"));
+    expect(l).toMatch(/^fence_authority_marker_unreadable stage=(layout_verify|controls|population) class=[a-z_]+ error=[A-Za-z.]+( code=ledger_[a-z0-9_]+)?$/u);
+  }
 });
