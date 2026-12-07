@@ -72,6 +72,9 @@ DECLARE
   v_provenance_schema_generation text;
   v_publication_time timestamptz;
   v_trace uuid;
+  v_pointer_at text;
+  v_pointer_revision bigint;
+  v_pointer_managed boolean;
   v_work_key text;
   v_message jsonb;
   v_rows integer;
@@ -406,38 +409,117 @@ BEGIN
               (jobs.message->'payload'->>'epoch')::bigint;
         GET DIAGNOSTICS v_rows = ROW_COUNT;
       ELSE
+        -- Discovery is only a bounded candidate scan. Re-admit the trusted
+        -- pointer immediately before enqueue, under the same pointer ->
+        -- directory -> membership lock order used by erasure. The first
+        -- pointer lock serializes with a tombstone already in flight. The
+        -- directory lock then closes the gap for a pointer that committed
+        -- after discovery; a second pointer lock includes that committed row.
+        PERFORM 1
+          FROM sessions.session_index AS p
+         WHERE p.org_id=candidate.org_id
+           AND p.workspace_id=candidate.workspace_id
+           AND p.harness=candidate.harness
+           AND coalesce(p.canonical_session_id,p.session_id)=candidate.session_id
+           AND p.deleted_at IS NULL
+         ORDER BY p.indexed_at DESC,p.manifest_key COLLATE "C"
+         FOR SHARE;
+        IF NOT FOUND THEN RAISE no_data_found; END IF;
+
+        SELECT d.event_projection_epoch INTO STRICT v_epoch
+          FROM sessions.session_directory AS d
+         WHERE (d.org_id,d.workspace_id,d.harness,d.session_id)=
+               (candidate.org_id,candidate.workspace_id,
+                candidate.harness,candidate.session_id)
+           AND d.deleted_at IS NULL
+           AND d.event_projection_ready IS NOT TRUE
+           AND d.event_projection_epoch=candidate.epoch
+         FOR SHARE;
+
+        PERFORM 1
+          FROM sessions.session_index AS p
+         WHERE p.org_id=candidate.org_id
+           AND p.workspace_id=candidate.workspace_id
+           AND p.harness=candidate.harness
+           AND coalesce(p.canonical_session_id,p.session_id)=candidate.session_id
+           AND p.deleted_at IS NULL
+         ORDER BY p.indexed_at DESC,p.manifest_key COLLATE "C"
+         FOR SHARE;
+        IF NOT FOUND THEN RAISE no_data_found; END IF;
+
+        SELECT to_char(max(p.indexed_at) AT TIME ZONE 'UTC',
+                       'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+               (array_agg(p.trace_id ORDER BY p.indexed_at DESC,
+                                             p.manifest_key COLLATE "C"))[1],
+               max(p.revision),
+               bool_or(
+                 p.manifest_key LIKE '%/upload-generations/%'
+                 OR EXISTS (
+                   SELECT 1 FROM sessions.ingest_publication_heads AS h
+                    WHERE h.current_key=p.manifest_key
+                 ))
+          INTO STRICT v_pointer_at,v_trace,v_pointer_revision,v_pointer_managed
+          FROM sessions.session_index AS p
+         WHERE p.org_id=candidate.org_id
+           AND p.workspace_id=candidate.workspace_id
+           AND p.harness=candidate.harness
+           AND coalesce(p.canonical_session_id,p.session_id)=candidate.session_id
+           AND p.deleted_at IS NULL
+        HAVING count(*)>0;
+
+        PERFORM 1
+          FROM sessions.work_group_evidence_bootstrap_members AS m
+         WHERE m.run_id=candidate.run_id
+           AND m.member_no=candidate.member_no
+           AND NOT m.erased
+           AND (m.org_id,m.workspace_id,m.harness,m.session_id)=
+               (candidate.org_id,candidate.workspace_id,
+                candidate.harness,candidate.session_id)
+         FOR SHARE;
+        IF NOT FOUND
+           OR v_epoch IS DISTINCT FROM candidate.epoch
+           OR v_pointer_managed
+           OR v_pointer_at IS NULL
+           OR v_trace IS NULL
+           OR v_trace='00000000-0000-0000-0000-000000000000'::uuid THEN
+          RAISE no_data_found;
+        END IF;
+
+        v_work_key := concat_ws(chr(31),'search',candidate.org_id,
+                                candidate.workspace_id,candidate.harness,
+                                candidate.session_id);
         v_message := jsonb_build_object(
-          'v',1,'stage','search-index','workKey',candidate.work_key,
+          'v',1,'stage','search-index','workKey',v_work_key,
           'ctx',jsonb_build_object(
-            'traceId',candidate.trace_id,
+            'traceId',v_trace,
             'orgId',candidate.org_id,
             'workspaceId',candidate.workspace_id,
             'harness',candidate.harness,
             'sessionId',candidate.session_id
           ),
           'payload',jsonb_build_object(
-            'epoch',candidate.epoch,
-            'clock',jsonb_build_object('source','pointer','at',candidate.pointer_at)
+            'epoch',v_epoch,
+            'clock',jsonb_build_object('source','pointer','at',v_pointer_at)
           )
-        ) || CASE WHEN candidate.revision BETWEEN 0 AND 9007199254740991
-                  THEN jsonb_build_object('revision',candidate.revision)
+        ) || CASE WHEN v_pointer_revision BETWEEN 0 AND 9007199254740991
+                  THEN jsonb_build_object('revision',v_pointer_revision)
                   ELSE '{}'::jsonb END;
 
         INSERT INTO sessions.pipeline_jobs AS jobs
           (stage,work_key,trace_id,org_id,workspace_id,session_id,message,visible_at)
-        SELECT 'search-index',candidate.work_key,candidate.trace_id,
+        SELECT 'search-index',v_work_key,v_trace,
                candidate.org_id,candidate.workspace_id,candidate.session_id,
                v_message,now()
          WHERE NOT EXISTS (
                  SELECT 1 FROM sessions.pipeline_jobs AS j
-                  WHERE j.stage='search-index' AND j.work_key=candidate.work_key
-                    AND (j.message->'payload'->>'epoch')::bigint >= candidate.epoch
+                  WHERE j.stage='search-index' AND j.work_key=v_work_key
+                    AND (j.message->'payload'->>'epoch')::bigint >= v_epoch
                )
            AND NOT EXISTS (
                  SELECT 1 FROM sessions.pipeline_dead_letters AS l
                   WHERE l.stage='search-index' AND l.state<>'resolved'
-                    AND l.message->>'workKey'=candidate.work_key
-                    AND (l.message->'payload'->>'epoch')::bigint >= candidate.epoch
+                    AND l.message->>'workKey'=v_work_key
+                    AND (l.message->'payload'->>'epoch')::bigint >= v_epoch
                )
         ON CONFLICT (work_key) WHERE stage='search-index'
         DO UPDATE SET message=EXCLUDED.message,trace_id=EXCLUDED.trace_id,
