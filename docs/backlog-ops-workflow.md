@@ -298,19 +298,27 @@ marker `<root>/.ledger/fence-authority/<org>.json` is written by these two modes
     fresh receipt, which is then accepted (the guarantee is pass age only; there is no cluster check). Receipt expiry
     also never revokes a marker already written: a marker is permanent once issued. So **whoever narrows the sweeper's
     org scope** (removes an org from `INGEST_REARM_ORGS`, or narrows it from every org) follows this sequence:
-    1. Make the marker writer verifiably QUIESCENT before changing the scope: block new `marker-dry` and
-       `marker-execute` dispatches, then wait until no backlog-ops `marker-*` run is queued or in progress (a run
-       already queued or running can still write a permanent marker during the narrowing). Check with
-       `gh run list --workflow backlog-ops.yml --status queued` and `--status in_progress`; the list does not show a
-       run's mode, so treat every run it returns as a marker run until `gh run view <id>` shows otherwise. Record the
-       check (time, command and the empty result) with the narrowing.
-    2. Stop the creation of further old-template Jobs before draining: suspend the CronJob, or apply the narrowed
-       template first.
+    1. Make the marker writer verifiably QUIESCENT before changing the scope: hold new `marker-dry` and
+       `marker-execute` dispatches, then wait until EVERY backlog-ops run is in a terminal state. A run that is
+       queued, in progress, waiting on the protected environment's approval, pending in the concurrency group or
+       requested can still write a permanent marker later, so checking only `queued` and `in_progress` is not enough.
+       List the runs with no status filter, `gh run list --workflow backlog-ops.yml --limit 1000 --json
+       databaseId,status,conclusion,createdAt --jq '.[] | select(.status != "completed")'`, and require it to print
+       nothing: every run `completed` (concluded success, failure, cancelled, skipped or timed_out). The list must reach
+       back past the oldest run that could still be waiting (an environment approval waits up to 30 days); raise
+       `--limit` until it does. The list does not show a run's mode, so any non-terminal run blocks the narrowing until
+       it ends, whatever its mode. Record the check (time, command and the empty result) with the narrowing, and keep
+       the dispatch hold until step 4 is done.
+    2. Stop the creation of further old-template Jobs before draining, one of two ways: apply the narrowed template
+       first; or suspend the CronJob, then INSTALL the narrowed template and VERIFY it (the CronJob's live spec shows
+       the new `INGEST_REARM_ORGS`) BEFORE unsuspending it. Either way, marker dispatch stays held until both that
+       verification and the cutoff wait in step 4 are done.
     3. Delete the old template's outstanding Jobs (`kubectl delete jobs -l <the CronJob's job selector>`, which removes
        their Pods) and verify that ALL old Jobs and Pods, pending and retrying ones included, have terminated.
     4. Start the wait at that verified cutoff, and wait MORE than the max age plus the 30 s future-skew allowance
        (`BACKLOG_OPS_REARM_MAX_AGE_SECONDS` + 30 s; the max-age boundary is inclusive, so exactly that long is not
-       enough) before resuming marker writes for a removed org.
+       enough), and confirm the narrowed template is verified (step 2), before releasing the dispatch hold for a
+       removed org.
   - Scope transitions, end to end (the real sweeper writer, `rearm-sweeper-receipt.test.ts`):
     - Widening (a list to every org): the orgs' own receipts age out, and from the first clean every-org pass that
       started at its scope's start (the first pass of a new scope only initialises its cursor, so usually the second)
