@@ -55,9 +55,9 @@ BEGIN
  IF to_regclass('sessions.session_erasure_writes') IS NULL THEN
   v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE fn NOT LIKE 'sessions.ingest\_operator\_runtime\_%');
  END IF;
- -- The candidate table and registration RPC are installed and removed together.
+ -- The direct turn RPCs are required as a group once their migration is installed.
  IF to_regclass('sessions.ingest_direct_turn_candidates') IS NULL THEN
-  v_allowed:=array_remove(v_allowed,'sessions.ingest_direct_turn_register_objects_origin(jsonb,text,text)');
+  v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE fn NOT LIKE 'sessions.ingest\_direct\_turn\_%');
  END IF;
  -- Allowed, not required before 20261105062030 installs the durable legacy-owner mapping.
  -- Once the table exists both RPCs remain mandatory, so a partial or edited migration fails closed.

@@ -230,12 +230,14 @@ test("origin table and private bodies are not runtime grants; role verifier requ
             expect((await q("SELECT has_function_privilege($1,$2,'EXECUTE')v", [role, sig])).rows[0].v).toBe(false);
     }
     await db.exec(read("supabase/bootstrap/session_ingest_verify.sql"));
-    await db.exec("REVOKE EXECUTE ON FUNCTION sessions.ingest_publication_claim_origin(jsonb,text,text) FROM bulls96_session_ingest");
-    try {
-        await expect(db.exec(read("supabase/bootstrap/session_ingest_verify.sql"))).rejects.toThrow();
-    }
-    finally {
-        await db.exec("GRANT EXECUTE ON FUNCTION sessions.ingest_publication_claim_origin(jsonb,text,text) TO bulls96_session_ingest");
+    for (const sig of ["sessions.ingest_publication_claim_origin(jsonb,text,text)", "sessions.ingest_direct_turn_capability(jsonb)"]) {
+        await db.exec(`REVOKE EXECUTE ON FUNCTION ${sig} FROM bulls96_session_ingest`);
+        try {
+            await expect(db.exec(read("supabase/bootstrap/session_ingest_verify.sql"))).rejects.toThrow();
+        }
+        finally {
+            await db.exec(`GRANT EXECUTE ON FUNCTION ${sig} TO bulls96_session_ingest`);
+        }
     }
 }, 60000);
 test("guarded down refuses retained unknown/Azure generations instead of restoring unsafe GC", async () => {

@@ -51,9 +51,9 @@ BEGIN
  IF to_regclass('sessions.session_erasure_writes') IS NULL THEN
   v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE fn NOT LIKE 'sessions.ingest\_operator\_runtime\_%');
  END IF;
- -- The candidate table and registration RPC are installed and removed together.
+ -- The direct turn RPCs are required as a group once their migration is installed.
  IF to_regclass('sessions.ingest_direct_turn_candidates') IS NULL THEN
-  v_allowed:=array_remove(v_allowed,'sessions.ingest_direct_turn_register_objects_origin(jsonb,text,text)');
+  v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE fn NOT LIKE 'sessions.ingest\_direct\_turn\_%');
  END IF;
  SELECT array_agg(to_regprocedure(fn)::oid) INTO v_oids FROM unnest(v_allowed) fn;
  IF cardinality(v_oids)<>cardinality(v_allowed) OR array_position(v_oids,NULL) IS NOT NULL
