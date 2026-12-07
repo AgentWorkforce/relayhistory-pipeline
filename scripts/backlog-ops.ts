@@ -171,8 +171,11 @@ export function checkBoundReceipts(env: Record<string, string | undefined>, d: B
     const bindsNhp = (d.mode === "export-execute" && b.kind === "dry") || (d.mode === "drain-execute" && b.kind === "export");
     // A marker-execute's DRY: it must have bound exactly this run's catch-up and FULL.
     const bindsPair = d.mode === "marker-execute" && b.kind === "dry";
+    // A drain-execute's DRY: it must have recorded the same rematerialize setting.
+    const bindsRemat = d.mode === "drain-execute" && b.kind === "dry";
     checkBoundReceipt(raw, { mode, sha: d.sha, run: b.run, scope, kind: b.kind, exact, ...(bindsLedger ? { ledger: ledger() } : {}),
-      ...(bindsNhp ? { noHeadParity: nhpId } : {}), ...(bindsPair ? { boundRuns: { backfill: d.backfillRun!, full: d.fullBackfillRun! } } : {}) });
+      ...(bindsNhp ? { noHeadParity: nhpId } : {}), ...(bindsPair ? { boundRuns: { backfill: d.backfillRun!, full: d.fullBackfillRun! } } : {}),
+      ...(bindsRemat ? { rematerialize: d.rematerialize === true } : {}) });
     if (isCatchup(mode) && (revisionsSinceMs === null || JSON.parse(raw).summary.revisions_since_ms !== revisionsSinceMs))
       refuse(`backlog_ops_bound_${b.kind}_since`);
     raws[b.kind] = raw;

@@ -28,16 +28,22 @@ See [decision 0005](decisions/0005-s3-native-upload-ledger.md), "The buffered ba
 | `drain-dry` | nothing | none |
 | `drain-execute` | canonical layout, index, re-arm and drained markers | `DRY <drain-dry run> BACKFILL <backfill-execute run> EXPORT <export-execute run>`, or with a refresh `DRY <drain-dry run> BACKFILL <backfill-refresh-execute run> FULL <backfill-execute run> EXPORT <export-execute run>` |
 | `presence-dry` | nothing (dry only; there is no `presence-execute`) | none |
+| `verify-dry` | nothing (dry only; there is no `verify-execute`) | none |
 | `marker-dry` | nothing | `backfill_run` (the catch-up) and `full_backfill_run` (no confirmation) |
 | `marker-execute` | the per-org fence-authority markers, create-only | `DRY <marker-dry run> BACKFILL <backfill-catchup-execute run> FULL <backfill-execute run> ATTEST <scope id> worker_http_admission_off,control_mirror_on` |
 
 The confirmation is exactly `<MODE uppercase> <sha> DRY <id> [BACKFILL <id>] [FULL <id>] [EXPORT <id>]`, for example
 `DRAIN-EXECUTE <sha> DRY 111 BACKFILL 222 FULL 444 EXPORT 333`, `BACKFILL-REFRESH-EXECUTE <sha> DRY 555` or
 `BACKFILL-CATCHUP-EXECUTE <sha> DRY 666 FULL 444`. `FULL` is the `full_backfill_run` input: optional on
-`drain-execute`, required on both catch-up modes, refused on every other mode.
+`drain-execute`, required on both catch-up modes, refused on every other mode. A `drain-execute` with
+`rematerialize=on` or `verify_after=on` appends `REMATERIALIZE` and then `VERIFY_AFTER`, in that order, for example
+`DRAIN-EXECUTE <sha> DRY 111 BACKFILL 222 EXPORT 333 REMATERIALIZE VERIFY_AFTER` (see
+[Drain verification and recovery](#drain-verification-and-recovery-verify-dry-verify_after-rematerialize)).
 
 `presence-dry` is outside the sequence: a diagnostic for one session, described in
-[Session presence (presence-dry)](#session-presence-presence-dry).
+[Session presence (presence-dry)](#session-presence-presence-dry). So is `verify-dry`, the drain's read-only
+record-level proof, described in
+[Drain verification and recovery](#drain-verification-and-recovery-verify-dry-verify_after-rematerialize).
 
 Run them in this order, all at the same `main` commit, after the scope's Worker HTTP admission stop:
 
@@ -598,6 +604,61 @@ The hash is a plain SHA-256 of a fixed tag, the bucket name and the region, trun
 salt would be one more secret to hold and rotate). It hides the name from a casual reader of the logs but does not
 protect it from anyone who can guess it: a guessed name and region can be confirmed against a receipt. Treat the
 ledger bucket's name as discoverable, as bucket names are generally; nothing relies on it being secret.
+
+## Drain verification and recovery (verify-dry, verify_after, rematerialize)
+
+The drain's record-level proof is `verifyDrainMaterialization` (`src/session-ingest/drain-materialization.ts`). For
+one org it judges every record the backlog owes against the canonical layout and the revision index:
+
+- the bytes of each expected record;
+- index winners beyond the backlog;
+- excluded lines (erased, not kept, not live, pre-reset), which must not be canonical;
+- every canonical line of every touched session.
+
+It reports counts per failure kind (`missing`, `mismatch`, `unexpected`, `erased_present`, `undrained`,
+`unreadable`, and others) and never a key, an org id or content. The drain tool runs it in two ways, and the workflow
+exposes both.
+
+**`verify-dry`** is a dry-only mode. There is no `verify-execute`: it refuses with `backlog_ops_verify_dry_only`
+before anything else, even while executes are dormant.
+
+- **Where it runs.** It runs `scripts/buffered-drain.ts --verify` over the run's org scope (every org when unscoped).
+  It uses the dry environment and the dry role, with the same S3 reads as `drain-dry`: list, get and `kms:Decrypt`,
+  including the revision index in the relocated ledger bucket when `BACKLOG_OPS_LEDGER_*` is set.
+- **What it does not get.** It gets no KMS key, no database, no budget and no bound runs. It refuses `max_objects`,
+  `rematerialize`, `verify_after` and a confirmation.
+- **Writes.** The tool refuses every write in code.
+- **No baseline.** It has no pre-drain baseline, so a canonical line the backlog does not account for fails the
+  proof (fail closed).
+- **Its receipt** is the tool's counts-only summary: `{"mode": "verify", "verify": {"ok", "orgs", "orgs_failed",
+  "exact", …, "counts": {…}}}`. The run exits 1 when `ok` is false.
+- **When to use it.** Use it before a drain, to see what a past drain left (an old false success shows as `missing`).
+  Use it after one, as an independent check.
+
+**`verify_after`** is an input: empty, or exactly `on`. It applies to `drain-execute` only and is refused with
+`max_objects` (`backlog_ops_verify_after`), because a bounded drain leaves stages undrained.
+
+- **What it does.** It passes `--verify-after`. The drain snapshots each org's canonical lines before it starts,
+  holds them in memory only (they are customer content, never written anywhere), drains, and then runs the proof
+  against that snapshot. Lines that were already canonical are preserved rather than judged.
+- **Unreadable baseline.** An unreadable baseline refuses before the drain writes anything.
+- **Confirmation and receipt.** The confirmation must end with `VERIFY_AFTER`. The receipt adds `"verify_after":
+  true` and `"verified"`, which is true only when the summary's `verify.ok` is. A refused run, a missing proof or a
+  failed one gives `"verified": false`, and the run exits 1.
+- **Not bound to the DRY.** A `drain-dry` cannot verify after; `verify-dry` is the read-only check.
+- **Off.** With it off, the argv, the receipt and the confirmation are byte-identical to before.
+
+**`rematerialize`** is an input: empty, or exactly `on`. It applies to the drain modes only.
+
+- **What it is for.** It passes `--rematerialize`, the recovery from a drain that ran before materialization: one
+  that marked a stage `drained` while writing no canonical bytes.
+- **What it does.** Stages whose `drained` marker predates materialization are drained again, and only lines the
+  canonical session does not hold are written. Erasures are honoured as in any drain.
+- **Binding.** A `drain-execute`'s confirmation must end with `REMATERIALIZE`, and its bound `drain-dry` must have
+  recorded the same setting (`backlog_ops_bound_dry_rematerialize`).
+- **Receipt.** The receipt records `"rematerialize": true` only when it is on.
+- **When to use it.** It is needed only where a drain ran on a build without materialization. Check first with
+  `verify-dry` (`missing` > 0 with the stages already drained).
 
 ## Session presence (presence-dry)
 
