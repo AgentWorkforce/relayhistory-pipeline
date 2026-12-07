@@ -10,12 +10,17 @@
  * Dependency-free on purpose: the workflow runs it with bun and the gh CLI, without installing the repository.
  */
 
+import { spawnSync } from "node:child_process";
+
 const DAY = 24 * 60 * 60 * 1000;
 export const OFFHOST_READBACK_MAX_AGE_MS = 2 * DAY;
 export const OFFHOST_MIN_REMAINING_MS = 7 * DAY;
 
-/** One successful renewal-workflow run and its downloaded receipt (null when the artifact was missing or unreadable). */
-export interface ObservedRun { runId: string; createdAt: string; receipt: unknown }
+/** One renewal-workflow run as GitHub lists it, and its downloaded receipt (null when missing or unreadable). */
+export interface ObservedRun {
+  runId: string; createdAt: string; receipt: unknown;
+  headBranch?: string; headSha?: string; event?: string; conclusion?: string;
+}
 
 const iso = (v: unknown) => (typeof v === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u.test(v) ? Date.parse(v) : Number.NaN);
 
@@ -34,6 +39,9 @@ export function validatedReadbackExpiry(receipt: unknown): number | null {
 /** Pure: null when healthy, otherwise the reason the watchdog fails. Runs are newest first. */
 export function offHostVerdict(runs: readonly ObservedRun[], now: number): string | null {
   for (const run of runs) {
+    // Provenance: only a successful workflow_dispatch run on main counts, and its receipt must name that run's SHA.
+    if (run.headBranch !== "main" || run.event !== "workflow_dispatch" || run.conclusion !== "success") continue;
+    if (typeof run.headSha !== "string" || (run.receipt as { sha?: unknown } | null)?.sha !== run.headSha) continue;
     const expiry = validatedReadbackExpiry(run.receipt);
     if (expiry === null) continue;
     const created = Date.parse(run.createdAt);
@@ -47,15 +55,15 @@ export function offHostVerdict(runs: readonly ObservedRun[], now: number): strin
 }
 
 function gh(args: string[]): string {
-  const p = Bun.spawnSync(["gh", ...args], { stdout: "pipe", stderr: "pipe" });
-  if (p.exitCode !== 0) throw new Error(`gh ${args[0]} exited ${p.exitCode}: ${p.stderr.toString().slice(0, 300)}`);
-  return p.stdout.toString();
+  const p = spawnSync("gh", args, { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024 });
+  if (p.error || p.status !== 0) throw new Error(`gh ${args[0]} failed: ${p.error?.message ?? p.stderr?.slice(0, 300)}`);
+  return p.stdout;
 }
 
 if (import.meta.main) {
   const repo = process.env.GITHUB_REPOSITORY ?? "";
   const listed = JSON.parse(gh(["api",
-    `repos/${repo}/actions/workflows/ingest-admission-renewal.yml/runs?event=workflow_dispatch&status=success&per_page=30`]));
+    `repos/${repo}/actions/workflows/ingest-admission-renewal.yml/runs?branch=main&event=workflow_dispatch&status=success&per_page=30`]));
   const runs: ObservedRun[] = [];
   for (const r of listed.workflow_runs ?? []) {
     let receipt: unknown = null;
@@ -64,7 +72,8 @@ if (import.meta.main) {
       gh(["run", "download", String(r.id), "-R", repo, "-n", "ingest-admission-renewal", "-D", dir]);
       receipt = JSON.parse(await Bun.file(`${dir}/ingest-admission-renewal.json`).text());
     } catch { /* an expired or missing artifact is simply not a validated read-back */ }
-    runs.push({ runId: String(r.id), createdAt: String(r.created_at), receipt });
+    runs.push({ runId: String(r.id), createdAt: String(r.created_at), receipt,
+      headBranch: String(r.head_branch), headSha: String(r.head_sha), event: String(r.event), conclusion: String(r.conclusion) });
   }
   runs.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
   const verdict = offHostVerdict(runs, Date.now());

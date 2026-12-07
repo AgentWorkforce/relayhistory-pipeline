@@ -16,6 +16,7 @@
  * writes a heartbeat to AUTOPILOT_STATE_DIR/state.json; a tick that cannot read back for more than
  * READBACK_STALE_MS alerts. The timer cannot detect its own death: that needs an external watcher (follow-up).
  */
+import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync, renameSync, mkdtempSync, rmSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -125,13 +126,19 @@ export interface AutopilotState {
 export type TickOutcome =
   | "noop" | "renewed" | "alerted" | "readback_failed" | "plan_failed" | "plan_rejected" | "renew_failed" | "verify_failed";
 
-async function readback(d: AutopilotDeps, sha: string): Promise<{ runId: string; receipt: RenewalReceipt } | null> {
+/** A run that is parked for an environment approval or passed its deadline: reported at once, in every phase. */
+export const isStuck = (conclusion: string) => conclusion === "waiting_for_approval" || conclusion === "deadline_exceeded";
+
+type Readback = { ok: true; runId: string; receipt: RenewalReceipt } | { ok: false; runId: string; conclusion: string };
+
+async function readback(d: AutopilotDeps, sha: string): Promise<Readback> {
   const run = await d.dispatch({ mode: "readback", sha });
-  if (run.conclusion !== "success") return null;
+  if (run.conclusion !== "success") return { ok: false, runId: run.runId, conclusion: run.conclusion };
   const receipt = (await d.artifactJson(run.runId, RECEIPT_ARTIFACT)) as RenewalReceipt;
   // The receipt must be this dispatch's own read-back at this SHA, never another run's.
-  if (receipt?.status !== "ADMISSION_RENEWAL_READBACK" || receipt.mode !== "readback" || receipt.sha !== sha) return null;
-  return { runId: run.runId, receipt };
+  if (receipt?.status !== "ADMISSION_RENEWAL_READBACK" || receipt.mode !== "readback" || receipt.sha !== sha)
+    return { ok: false, runId: run.runId, conclusion: "receipt_unbound" };
+  return { ok: true, runId: run.runId, receipt };
 }
 
 /** One tick. Never throws for an expected refusal; returns what happened and records it in the state. */
@@ -149,21 +156,24 @@ export async function autopilotTick(d: AutopilotDeps, project: string = S.projec
   };
   const sha = await d.mainHead();
   const before = await readback(d, sha);
-  if (before === null) {
+  if (!before.ok) {
     const last = ms(state.lastReadbackAt);
-    if (!Number.isFinite(last) || d.now() - last > READBACK_STALE_MS)
+    if (isStuck(before.conclusion))
+      await say(`Admission renewal autopilot: read-back run ${before.runId} is ${before.conclusion}; nothing bypassed. Check the renewal workflow.`);
+    else if (!Number.isFinite(last) || d.now() - last > READBACK_STALE_MS)
       await say(`Admission renewal autopilot: no successful read-back since ${state.lastReadbackAt ?? "never"} ` +
-        `(main ${sha.slice(0, 12)}). Check main CI, the gh login and the renewal workflow.`);
+        `(main ${sha.slice(0, 12)}, run ${before.runId}: ${before.conclusion}). Check main CI, the gh login and the renewal workflow.`);
     return finish("readback_failed");
   }
   const decision = decideRenewal(before.receipt, d.now());
-  const seen = { lastReadbackAt: at(), lastExpiry: before.receipt.admissionMinValidUntil ?? undefined };
-  if (decision.action === "noop") return finish("noop", seen);
   if (decision.action === "alert") {
+    // A refused read-back is not a validated one: the heartbeat keeps its last validated time.
     await say(`Admission renewal autopilot STOPPED: ${decision.reason} (read-back run ${before.runId}). ` +
       `No renewal attempted; an expired or drifted roster needs the reviewed path.`);
-    return finish("alerted", seen);
+    return finish("alerted");
   }
+  const seen = { lastReadbackAt: at(), lastExpiry: before.receipt.admissionMinValidUntil ?? undefined };
+  if (decision.action === "noop") return finish("noop", seen);
   if (decision.urgent)
     await say(`Admission renewal autopilot: admission expires ${decision.expiresAt} (under 7 days); renewing now.`);
   const plan = await d.dispatch({ mode: "plan", sha });
@@ -186,16 +196,16 @@ export async function autopilotTick(d: AutopilotDeps, project: string = S.projec
   // The gate reads back only at the live main head; main may have moved while plan and renew ran. readback() binds
   // the receipt to that head and to its own run; here it must also show the planned roster (digest and rows) renewed.
   const after = await readback(d, await d.mainHead());
-  const r = after?.receipt;
+  const r = after.ok ? after.receipt : undefined;
   if (!r || r.drift !== null || r.orgsSha256 !== p.orgsSha256 || r.admissionRows !== p.admissionCount ||
       r.admissionMinValidUntil !== p.renewTo || r.admissionMaxValidUntil !== p.renewTo ||
       (r.policyValidUntilAfter ?? r.policyValidUntilBefore) !== p.renewTo) {
-    await say(`Admission renewal autopilot: renew run ${renew.runId} succeeded but the read-back ${after?.runId ?? "failed"} ` +
+    await say(`Admission renewal autopilot: renew run ${renew.runId} succeeded but the read-back ${after.runId}${after.ok ? "" : ` (${after.conclusion})`} ` +
       `does not show ${p.admissionCount} rows at ${p.renewTo}. Investigate.`);
     return finish("verify_failed", seen);
   }
   await say(`Admission renewal autopilot: renewed ${p.admissionCount} admissions from ${p.oldValidUntil} to ${p.renewTo} ` +
-    `(plan ${plan.runId}, renew ${renew.runId}, read-back ${after!.runId}).`);
+    `(plan ${plan.runId}, renew ${renew.runId}, read-back ${after.runId}).`);
   return finish("renewed", { lastReadbackAt: at(), lastExpiry: p.renewTo, lastRenewedAt: at() });
 }
 
@@ -210,17 +220,22 @@ export function watchdogVerdict(s: AutopilotState, now: number): string | null {
 
 // ---- Real dependencies: gh CLI, agent-relay-probe, a state file. ----
 
-function run(argv: string[], input?: string): string {
-  const p = Bun.spawnSync(argv, { stdin: input === undefined ? "ignore" : new TextEncoder().encode(input), stdout: "pipe", stderr: "pipe" });
-  if (p.exitCode !== 0) throw new Error(`${argv[0]} ${argv[1] ?? ""} exited ${p.exitCode}: ${p.stderr.toString().slice(0, 400)}`);
-  return p.stdout.toString();
-}
+/** Every child call is bounded: a hung gh or relay send is killed and fails like any other error. */
+export const CHILD_TIMEOUT_MS = 60_000;
+export type Exec = (argv: string[]) => string;
+export const boundedExec: Exec = (argv) => {
+  const p = spawnSync(argv[0]!, argv.slice(1), { encoding: "utf8", timeout: CHILD_TIMEOUT_MS, killSignal: "SIGKILL", maxBuffer: 64 * 1024 * 1024 });
+  if (p.error || p.status !== 0)
+    throw new Error(`${argv[0]} ${argv[1] ?? ""} failed: ${p.error?.message ?? `exit ${p.status}: ${p.stderr?.slice(0, 400)}`}`);
+  return p.stdout;
+};
 /** One dispatched run may take at most this long (the workflow's jobs time out well before). */
 const RUN_DEADLINE_MS = 60 * 60 * 1000;
 const sleep = (n: number) => new Promise((r) => setTimeout(r, n));
 const WORKFLOW_FILE = ADMISSION_RENEWAL_WORKFLOW.split("/").pop()!;
 
-export function realDeps(env: Record<string, string | undefined> = process.env): AutopilotDeps {
+export function realDeps(env: Record<string, string | undefined> = process.env, run: Exec = boundedExec,
+  pause: (ms: number) => Promise<void> = sleep): AutopilotDeps {
   const repo = S.repository;
   const stateDir = env.AUTOPILOT_STATE_DIR ?? join(env.HOME ?? ".", ".local/state/admission-renewal-autopilot");
   const stateFile = join(stateDir, "state.json");
@@ -240,12 +255,13 @@ export function realDeps(env: Record<string, string | undefined> = process.env):
       if (!runId) throw new Error("dispatch did not report its run id");
       const deadline = Date.now() + RUN_DEADLINE_MS;
       for (;;) {
-        const r = JSON.parse(run(["gh", "api", `repos/${repo}/actions/runs/${runId}`]));
-        if (r.status === "completed") return { runId, conclusion: String(r.conclusion) };
+        let r: { status?: string; conclusion?: string } | null = null;
+        try { r = JSON.parse(run(["gh", "api", `repos/${repo}/actions/runs/${runId}`])); } catch { /* a failed or hung poll: poll again */ }
+        if (r?.status === "completed") return { runId, conclusion: String(r.conclusion) };
         // A protected environment that gains required reviewers parks the run; report it, never bypass it.
-        if (r.status === "waiting") return { runId, conclusion: "waiting_for_approval" };
+        if (r?.status === "waiting") return { runId, conclusion: "waiting_for_approval" };
         if (Date.now() > deadline) return { runId, conclusion: "deadline_exceeded" };
-        await sleep(15000);
+        await pause(15000);
       }
     },
     artifactJson: async (runId, artifact) => {

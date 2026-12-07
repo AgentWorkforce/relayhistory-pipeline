@@ -227,6 +227,7 @@ test("watchdog: healthy, stale tick, stale read-back and never-ran are distingui
 });
 
 import { offHostVerdict, validatedReadbackExpiry, type ObservedRun } from "../../../scripts/admission-renewal-offhost-watchdog.ts";
+import { realDeps, type Exec } from "../../../scripts/admission-renewal-autopilot.ts";
 
 test("off-host: only a validated successful read-back counts; plan and renew receipts never do", () => {
   const ok = receipt(NOW + 20 * DAY);
@@ -241,7 +242,8 @@ test("off-host: only a validated successful read-back counts; plan and renew rec
 });
 
 test("off-host: fresh read-back with time left is healthy; stale, near-expiry or missing read-backs fail", () => {
-  const run = (hoursAgo: number, r: unknown, id = "1"): ObservedRun => ({ runId: id, createdAt: iso(NOW - hoursAgo * 3600_000), receipt: r });
+  const run = (hoursAgo: number, r: unknown, id = "1"): ObservedRun => ({ runId: id, createdAt: iso(NOW - hoursAgo * 3600_000), receipt: r,
+    headBranch: "main", headSha: SHA, event: "workflow_dispatch", conclusion: "success" });
   expect(offHostVerdict([run(5, receipt(NOW + 20 * DAY))], NOW)).toBeNull();
   // A newer renew receipt is skipped; the older read-back still decides.
   expect(offHostVerdict([run(1, { ...receipt(NOW + 30 * DAY), status: "ADMISSION_RENEWED", mode: "renew" }, "2"), run(5, receipt(NOW + 20 * DAY))], NOW)).toBeNull();
@@ -249,4 +251,56 @@ test("off-host: fresh read-back with time left is healthy; stale, near-expiry or
   expect(offHostVerdict([run(5, receipt(NOW + 6 * DAY))], NOW)).toContain("under 7 days");
   expect(offHostVerdict([run(5, null), run(6, { status: "ADMISSION_RENEWAL_PLANNED" })], NOW)).toContain("no validated");
   expect(offHostVerdict([], NOW)).toContain("no validated");
+});
+
+
+test("off-host provenance: only successful main dispatch runs whose receipt names the run's SHA count", () => {
+  const good: ObservedRun = { runId: "1", createdAt: iso(NOW - 3600_000), receipt: receipt(NOW + 20 * DAY),
+    headBranch: "main", headSha: SHA, event: "workflow_dispatch", conclusion: "success" };
+  expect(offHostVerdict([good], NOW)).toBeNull();
+  expect(offHostVerdict([{ ...good, headBranch: "ci/abc" }], NOW)).toContain("no validated");
+  expect(offHostVerdict([{ ...good, event: "push" }], NOW)).toContain("no validated");
+  expect(offHostVerdict([{ ...good, headSha: "b".repeat(40) }], NOW)).toContain("no validated");
+  const { sha: _drop, ...noSha } = receipt(NOW + 20 * DAY);
+  expect(offHostVerdict([{ ...good, receipt: noSha }], NOW)).toContain("no validated");
+  expect(offHostVerdict([{ ...good, conclusion: "failure" }], NOW)).toContain("no validated");
+});
+
+test("heartbeat: a refused (drifted) read-back never refreshes the last validated read-back", async () => {
+  const f = fake({ expiry: NOW + 20 * DAY, state: { lastReadbackAt: iso(NOW - 3 * DAY) }, readbackOver: () => ({ drift: "admission_renewal_mixed_expiry" }) });
+  expect(await autopilotTick(f.d, "proj")).toBe("alerted");
+  expect(f.state().lastReadbackAt).toBe(iso(NOW - 3 * DAY));
+  expect(watchdogVerdict({ ...f.state() }, NOW)).toContain("no successful read-back");
+});
+
+test("stuck runs: a read-back parked for approval or past its deadline alerts at once, even with a fresh heartbeat", async () => {
+  for (const conclusion of ["waiting_for_approval", "deadline_exceeded"]) {
+    const f = fake({ expiry: NOW + 20 * DAY, state: { lastReadbackAt: iso(NOW - 3600_000) } });
+    f.d.dispatch = async () => ({ runId: "77", conclusion });
+    expect(await autopilotTick(f.d, "proj")).toBe("readback_failed");
+    expect(f.alerts).toHaveLength(1);
+    expect(f.alerts[0]).toContain(conclusion);
+  }
+});
+
+test("bounded children: a stalled poll is retried, and a stalled relay send never blocks the other recipients", async () => {
+  let polls = 0;
+  const calls: string[][] = [];
+  const exec: Exec = (argv) => {
+    calls.push(argv);
+    if (argv[1] === "workflow") return "https://github.com/AgentWorkforce/relayhistory-pipeline/actions/runs/4242\n";
+    if (argv[1] === "api") { if (++polls === 1) throw new Error("gh api failed: spawnSync gh ETIMEDOUT"); return JSON.stringify({ status: "completed", conclusion: "success" }); }
+    if (argv[1] === "send" && argv.includes("first")) throw new Error("probe failed: spawnSync ETIMEDOUT");
+    return "";
+  };
+  const d = realDeps({ AUTOPILOT_ALERT_TO: "first,second", HOME: "/tmp" }, exec, async () => {});
+  expect(await d.dispatch({ mode: "readback", sha: SHA })).toEqual({ runId: "4242", conclusion: "success" });
+  expect(polls).toBe(2);
+  await expect(d.alert("hello")).rejects.toThrow("first");
+  expect(calls.filter((c) => c[1] === "send").map((c) => c[c.indexOf("--to") + 1])).toEqual(["first", "second"]);
+});
+
+test("dispatch refuses when gh does not report the created run (never searches by SHA or time)", async () => {
+  const d = realDeps({ AUTOPILOT_ALERT_TO: "x", HOME: "/tmp" }, () => "", async () => {});
+  await expect(d.dispatch({ mode: "readback", sha: SHA })).rejects.toThrow("did not report its run id");
 });
