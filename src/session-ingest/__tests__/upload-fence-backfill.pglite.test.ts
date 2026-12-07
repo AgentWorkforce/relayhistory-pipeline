@@ -1602,6 +1602,11 @@ test("empty-ledger cohort reads migrated tables in one read-only snapshot and re
   const origin = "origin-1", batchId = "empty-marker-test", claim = "00000000-0000-4000-8000-000000000001";
   await batch(other, origin, batchId);
   try {
+    // A canonical receipt still makes its user part of the fence backfill.
+    const dry = await run(false);
+    expect(dry.org_results).toMatchObject({ org_0: { verdict: "ready" }, org_1: { verdict: "refused", code: "marker_sql_not_empty" } });
+    expect(markerRunPassed(dry)).toBe(false);
+    await verifyMixed();
     await q("UPDATE sessions.ingest_batches SET publication_state = 'buffered' WHERE org_id = $1", [other.orgId]);
     await verifyMixed();
     await q("UPDATE sessions.ingest_batches SET publication_state = 'canonical' WHERE org_id = $1", [other.orgId]);
