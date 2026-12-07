@@ -116,7 +116,7 @@ const COMMON_PROFILE = {
 } as const;
 
 /**
- * Reviewed generation overlap pair, pinned in source like expectedGeneration. null (today) means the
+ * Reviewed generation overlap pair, pinned in source like expectedGeneration. null means the
  * contract is dormant: any tracked overlapGeneration is refused and a live INGEST_ACCEPT_GENERATIONS
  * binding is refused as undeclared.
  *
@@ -191,8 +191,15 @@ const COMMON_PROFILE = {
  * back exactly H. Done: the H-only deploy (plan 46082562988, deploy 46082684170 at 1b0bf2cf, READBACK_PASS
  * baseline-drain, version 4e771fe6) read back exactly 756520cd..., so lifecycle step (3) returns the contract
  * to dormant (null).
+ *
+ * December 7 schema window, step (1): keep the live baseline phase at G and add H to the tracked
+ * accept set before opening the overlap window. H covers transcript-search relevance, buffered GC
+ * native-key lookup, and the five Azure publication migrations on the full main tree.
  */
-export const PRIVATE_INGEST_OVERLAP: PrivateIngestOverlap | null = null;
+export const PRIVATE_INGEST_OVERLAP: PrivateIngestOverlap | null = {
+  from: "756520cd96fc321d91ac322d8ea5ba02602f7f25b87e0a5eb8ec6fe000a5ee6a",
+  to: "7d7a395fc9c18f0b2b98958062981c3f2286acf047a62f013af65bcdb41ce88b",
+};
 
 export const PRIVATE_INGEST_GENERATION_CONTRACT: PrivateIngestGenerationContract = {
   generation: COMMON_PROFILE.expectedGeneration,
