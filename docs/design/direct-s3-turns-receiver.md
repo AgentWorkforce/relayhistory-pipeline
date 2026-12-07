@@ -83,7 +83,9 @@ the receipt. The hosted issuer's authority needs its own policy review.
   corresponding registry row still exists. The leased handoff mirrors the
   deletion to each writer's S3 fence, ensures the ownership stub, and arms the
   existing re-arm sweeper. An interrupted attempt leaves the SQL job available
-  after lease expiry. Hosted cleanup must run the handoff even when writers
+  after lease expiry. A denied writer keeps its lease while healthy writers
+  can finish. A partially failed batch skips its readiness checkpoint.
+  Hosted cleanup must run the handoff even when writers
   are idle or direct admission is disabled.
   The existing buffered GC Lambda runs the drain on its minute schedule with
   `INGEST_DIRECT_TURNS_FENCE_DRAIN=true`. This separate default-off mode reuses

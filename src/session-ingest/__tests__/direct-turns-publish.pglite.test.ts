@@ -332,17 +332,6 @@ test("an S3 commit can resume its original SQL publication and update the exact 
         expect(await drainDirectTurnFences(run, store, otherTarget, signal, 10)).toBe(0);
         expect((await db.query("SELECT count(*)::int AS pending FROM sessions.ingest_direct_turn_fanout")).rows)
           .toEqual([{ pending: 2 }]);
-        const stalledStore = new Proxy(store, { get(target, property) {
-          if (property === "put") return async (...args: Parameters<ObjectStore["put"]>) => {
-            if (String(args[0]).includes("/ledger/rearm/")) throw Error("fixture: rearm temporarily failed");
-            return target.put(...args);
-          };
-          const method = Reflect.get(target, property);
-          return typeof method === "function" ? method.bind(target) : method;
-        } });
-        await expect(drainDirectTurnFences(run, stalledStore, target, signal, 10)).rejects.toThrow();
-        expect(await drainDirectTurnFences(run, store, target, signal, 10)).toBe(0);
-        await db.exec("UPDATE sessions.ingest_direct_turn_fanout SET lease_until=clock_timestamp()-interval '1 second'");
         const noListBucket = new Proxy(store, { get(target, property) {
           if (property === "getObject") return async (key: Parameters<ObjectStore["getObject"]>[0]) => {
             try {
@@ -355,7 +344,33 @@ test("an S3 commit can resume its original SQL publication and update the exact 
           const method = Reflect.get(target, property);
           return typeof method === "function" ? method.bind(target) : method;
         } });
-        expect(await drainDirectTurnFences(run, noListBucket, target, signal, 10)).toBe(2);
+        const rearm = (writer: typeof tenant) => s3LedgerKeys(origin.keyRoot, writer).rearm(TURN_ORIGIN_ID, scope.source, scope.sessionId);
+        const deniedRearm = rearm(secondWriter);
+        const healthyRearm = rearm(tenant);
+        const rearmAttempts: string[] = [];
+        let denyRearm = true;
+        const partiallyDenied = new Proxy(noListBucket, { get(target, property) {
+          if (property === "put") return async (...args: Parameters<ObjectStore["put"]>) => {
+            if (args[0] === deniedRearm || args[0] === healthyRearm) rearmAttempts.push(args[0]);
+            if (denyRearm && args[0] === deniedRearm) throw new ObjectStoreError("unauthorized", "s3", "fixture 403", { status: 403 });
+            return target.put(...args);
+          };
+          return Reflect.get(target, property);
+        } });
+        await db.query("UPDATE sessions.ingest_direct_turn_fanout SET queued_at=queued_at-interval '1 second' WHERE user_id=$1",
+          [secondWriter.userId]);
+        const checkpoint = () => db.query("SELECT completed_at::text FROM sessions.ingest_direct_turn_fanout_checkpoint ORDER BY origin_sha256");
+        const readyBeforeDenial = (await checkpoint()).rows;
+        await expect(drainDirectTurnFences(run, partiallyDenied, target, signal, 10)).rejects.toThrow("direct_turn_fanout_unavailable");
+        expect(rearmAttempts).toEqual([deniedRearm, healthyRearm]);
+        expect(await store.head(objectKey(healthyRearm))).toBeDefined();
+        expect((await db.query("SELECT user_id,lease_until>clock_timestamp() AS leased FROM sessions.ingest_direct_turn_fanout")).rows)
+          .toEqual([{ user_id: secondWriter.userId, leased: true }]);
+        expect((await checkpoint()).rows).toEqual(readyBeforeDenial);
+        await db.exec("UPDATE sessions.ingest_direct_turn_fanout SET lease_until=clock_timestamp()-interval '1 second'");
+        denyRearm = false;
+        expect(await drainDirectTurnFences(run, partiallyDenied, target, signal, 10)).toBe(1);
+        expect(rearmAttempts).toEqual([deniedRearm, healthyRearm, deniedRearm]);
       },
     }), secondWriter);
     expect(erasedInFlight.status).toBe(409);

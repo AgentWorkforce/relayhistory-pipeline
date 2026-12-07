@@ -54,33 +54,41 @@ export async function drainDirectTurnFences(
   if (claim.rows.length !== 1 || !Array.isArray(jobs) || jobs.length > limit || !jobs.every((job) =>
     job && typeof job.id === "string" && uuid.test(job.id) && typeof job.token === "string" && uuid.test(job.token)
     && [job.orgId, job.workspaceId, job.userId, job.source, job.sessionId].every(identifier))) throw unavailable();
+  let deferred = false;
   for (const { id, token, orgId, workspaceId, userId, source, sessionId } of jobs) {
     signal.throwIfAborted();
-    const tenant = { orgId, workspaceId, userId };
-    const keys = s3LedgerObjects(store, keyRoot).keysFor(tenant);
-    const ownerKey = keys.owner(TURN_ORIGIN_ID, source, sessionId);
-    const rearmKey = keys.rearm(TURN_ORIGIN_ID, source, sessionId);
-    const scoped = writerFenceStore(store, [keys.fence, ownerKey, rearmKey], signal);
-    const options = { createOnForbiddenRead: true } as const;
-    const mirror = s3ControlMirror(scoped, keyRoot, options);
-    const objects = s3LedgerObjects(scoped, keyRoot, options);
-    const machineId = liveMachineId(workspaceId, TURN_ORIGIN_ID, userId);
-    await mirror.setSessionUploads({ tenant, originId: TURN_ORIGIN_ID, sessions: [[source, sessionId]], enabled: false });
-    signal.throwIfAborted();
-    // A logical fence can win before the S3 claim creates its stub.
-    await objects.registerOwner(ownerKey, {
-      v: 1, originId: TURN_ORIGIN_ID, source, sessionId, epoch: 0, resets: 0, machineId,
-    });
-    await objects.writeRearm(rearmKey, {
-      originId: TURN_ORIGIN_ID, source, sessionId, machineId, workspaceId,
-    });
-    signal.throwIfAborted();
-    const finish = await run("SELECT sessions.ingest_direct_turn_fanout_finish($1::jsonb) AS done", [
-      JSON.stringify({ ...scope, id, token }),
-    ]);
-    if (finish.rows.length !== 1 || finish.rows[0]?.done !== true) throw unavailable();
+    try {
+      const tenant = { orgId, workspaceId, userId };
+      const keys = s3LedgerObjects(store, keyRoot).keysFor(tenant);
+      const ownerKey = keys.owner(TURN_ORIGIN_ID, source, sessionId);
+      const rearmKey = keys.rearm(TURN_ORIGIN_ID, source, sessionId);
+      const scoped = writerFenceStore(store, [keys.fence, ownerKey, rearmKey], signal);
+      const options = { createOnForbiddenRead: true } as const;
+      const mirror = s3ControlMirror(scoped, keyRoot, options);
+      const objects = s3LedgerObjects(scoped, keyRoot, options);
+      const machineId = liveMachineId(workspaceId, TURN_ORIGIN_ID, userId);
+      await mirror.setSessionUploads({ tenant, originId: TURN_ORIGIN_ID, sessions: [[source, sessionId]], enabled: false });
+      signal.throwIfAborted();
+      // A logical fence can win before the S3 claim creates its stub.
+      await objects.registerOwner(ownerKey, {
+        v: 1, originId: TURN_ORIGIN_ID, source, sessionId, epoch: 0, resets: 0, machineId,
+      });
+      await objects.writeRearm(rearmKey, {
+        originId: TURN_ORIGIN_ID, source, sessionId, machineId, workspaceId,
+      });
+      signal.throwIfAborted();
+      const finish = await run("SELECT sessions.ingest_direct_turn_fanout_finish($1::jsonb) AS done", [
+        JSON.stringify({ ...scope, id, token }),
+      ]);
+      if (finish.rows.length !== 1 || finish.rows[0]?.done !== true) throw unavailable();
+    } catch {
+      // Let this writer's lease expire and give the other writers their turn.
+      signal.throwIfAborted();
+      deferred = true;
+    }
   }
   signal.throwIfAborted();
+  if (deferred) throw unavailable();
   const checkpoint = await run("SELECT sessions.ingest_direct_turn_fanout_checkpoint($1::jsonb) AS ready", [JSON.stringify(scope)]);
   if (checkpoint.rows.length !== 1 || checkpoint.rows[0]?.ready !== true) throw unavailable();
   return jobs.length;
