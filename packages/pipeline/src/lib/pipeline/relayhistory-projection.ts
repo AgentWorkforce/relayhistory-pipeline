@@ -50,6 +50,11 @@ export interface ProjectionContext {
   userId: string;
 }
 
+export interface ProjectionOptions {
+  /** Internal catalog/event join input; never part of the shared canonical rows. */
+  relationshipEvidenceRef?: boolean;
+}
+
 export const CONVERGENCE_EVENT_KIND = "convergence_event";
 /** Kinds projected by project_delivery_activity_row. */
 export const RELAYHISTORY_ACTIVITY_KINDS: ReadonlySet<string> = new Set([
@@ -958,6 +963,7 @@ export function relayhistoryCatalogKey(record: RelayhistoryStreamRecord): string
 export function relayhistoryCatalogRows(
   record: RelayhistoryStreamRecord,
   context: ProjectionContext,
+  options: ProjectionOptions = {},
 ): ProjectionRow[] {
   const p = record.payload!;
   const identity = {
@@ -1025,6 +1031,11 @@ export function relayhistoryCatalogRows(
             child_model: catalogText(p.child_model),
             spawn_depth: catalogInteger(p.spawn_depth),
             evidence_kind: catalogText(p.evidence_kind),
+            // Ephemeral join key only: opt in at the private catalog/event join.
+            // Shared canonical rows must not expose this source reference.
+            ...(options.relationshipEvidenceRef
+              ? { evidence_ref: catalogText(p.evidence_ref) }
+              : {}),
             child_has_events:
               typeof p.child_has_events === "boolean"
                 ? p.child_has_events
@@ -1167,6 +1178,7 @@ export function relayhistoryActivityEvent(
 export function projectRelayhistorySession(
   records: readonly RelayhistoryStreamRecord[],
   context: ProjectionContext,
+  options: ProjectionOptions = {},
 ): SessionProjection {
   const events: Json[] = [];
   const direct: Json[] = [];
@@ -1195,7 +1207,7 @@ export function projectRelayhistorySession(
   return {
     rows: [
       ...[...catalog.values()].flatMap((record) =>
-        relayhistoryCatalogRows(record, context),
+        relayhistoryCatalogRows(record, context, options),
       ),
       ...ordered.map((row) => ({ table: "convergence_events" as const, row })),
     ],

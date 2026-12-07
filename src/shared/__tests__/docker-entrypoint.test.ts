@@ -23,6 +23,7 @@ const EXPECTED: Record<string, string[]> = {
   "bob-costas": ["run", "/app/src/bob-costas/main.ts"],
   "coordination-advisor": ["run", "/app/src/coordination-advisor/main.ts"],
   "work-groups-producer": ["run", "/app/src/work-groups-producer/main.ts"],
+  "work-groups-evidence-bootstrap": ["run", "/app/src/session-pipeline/work-groups-evidence-bootstrap.ts"],
   "session-brief": ["run", "/app/src/session-brief/main.ts"],
   "session-read-api": ["run", "/app/src/session-read-api/server.ts"],
   "session-ingest": ["run", "/app/src/session-ingest/selfhost-server.ts"],

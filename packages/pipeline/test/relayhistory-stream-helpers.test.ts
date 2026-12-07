@@ -270,6 +270,36 @@ describe("streaming fold parity", () => {
 });
 
 describe("two-pass settlement parity", () => {
+  it("carries relationship evidence_ref only in the private catalog/event join", () => {
+    const record = parseRelayhistoryRecord(JSON.stringify({
+      kind: "relationship",
+      origin_id: "origin-a",
+      record_id: "relationship-1",
+      revision: "1",
+      received_at: "2026-10-30T12:00:00Z",
+      payload: {
+        relationship_uid: "edge-1",
+        child_session_id: "child-1",
+        relationship: "subagent",
+        evidence_kind: "tool_use",
+        evidence_ref: "tool-use-1",
+      },
+    }));
+    const shared = relayhistoryCatalogRows(record, context("claude"));
+    expect(shared).toEqual([expect.objectContaining({ table: "session_relationships" })]);
+    expect(shared[0]!.row).not.toHaveProperty("evidence_ref");
+    expect(relayhistoryCatalogRows(
+      record,
+      context("claude"),
+      { relationshipEvidenceRef: true },
+    )).toEqual([
+      expect.objectContaining({
+        table: "session_relationships",
+        row: expect.objectContaining({ evidence_ref: "tool-use-1" }),
+      }),
+    ]);
+  });
+
   for (const source of ["claude", "codex"])
     it(`projects the same rows as projectRelayhistorySession (${source})`, () => {
       let compared = 0;

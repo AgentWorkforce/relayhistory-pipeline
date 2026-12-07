@@ -254,9 +254,10 @@ describe("producer gating and isolation", () => {
   });
 
   test("the task reader preserves tenant, event evidence and agent metadata and rejects cross-tenant rows", async () => {
+    const supplementaryEventId = "🚀".repeat(1_500);
     const candidate = (workspaceId: string) => ({ query: async <R>() => ({ rows: [{
       org_id: "org-a", workspace_id: workspaceId, source: "codex", session_id: "session-a",
-      evidence_event_id: "event-a", evidence_observed_at: at, task_title: "Shared",
+      evidence_event_id: supplementaryEventId, evidence_observed_at: at, task_title: "Shared",
       display_name: "relay-agent", state: "active",
     }] as R[] }) });
     await expect(sqlWorkGroupsProducerStore(candidate("ws-other")).taskRows("org-a", "ws-a", 2))
@@ -264,7 +265,7 @@ describe("producer gating and isolation", () => {
     await expect(sqlWorkGroupsProducerStore(candidate("ws-a")).taskRows("org-a", "ws-a", 2))
       .resolves.toEqual([{
         orgId: "org-a", workspaceId: "ws-a", source: "codex", sessionId: "session-a",
-        eventId: "event-a", observedAt: at, taskTitle: "Shared", displayName: "relay-agent", state: "active",
+        eventId: supplementaryEventId, observedAt: at, taskTitle: "Shared", displayName: "relay-agent", state: "active",
       }]);
   });
 

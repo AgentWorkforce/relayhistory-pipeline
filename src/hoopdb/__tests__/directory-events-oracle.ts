@@ -2,8 +2,9 @@
  * Test oracle: `directoryEventsFromProjection` exactly as it was on main at
  * 1452b6ac, before it was rebuilt on DirectoryEventsBuilder (issue 610 Phase 2).
  * The builder parity test requires equal output, and a failure on exactly the
- * same inputs, for every generated input. Do not edit this to follow a change
- * in the builder: a deliberate change to the metadata needs its own oracle.
+ * same inputs, for every generated input. The task-title declaration locator
+ * below is the deliberate hosted-evidence extension; every other field remains
+ * the pre-builder oracle.
  */
 import { canonicalTimestamp } from "@rhc/lib/pipeline/relayhistory-projection.ts";
 import type { DirectoryEvents, EventLocator } from "../session-directory-events.ts";
@@ -209,11 +210,8 @@ export function legacyDirectoryEventsFromProjection(
           count(row.cache_create_tokens)),
   );
   const work = [...rows].reverse().find((row) => status(row) !== null);
-  const taskTitle =
-    [...rows]
-      .reverse()
-      .map((r) => r.task_title)
-      .find((t) => t != null) ?? null;
+  const taskTitleRow = [...rows].reverse().find((r) => r.task_title != null);
+  const taskTitle = taskTitleRow?.task_title ?? null;
   if (
     taskTitle !== null &&
     (typeof taskTitle !== "string" || [...taskTitle].length > 200)
@@ -233,6 +231,7 @@ export function legacyDirectoryEventsFromProjection(
     kinds,
     taskRefs,
     taskTitle: taskTitle as string | null,
+    taskTitleEvent: taskTitleRow ? locator(taskTitleRow) : null,
     inputTokens: totals("input_tokens"),
     outputTokens: totals("output_tokens"),
     reasoningTokens: totals("reasoning_tokens"),

@@ -15,14 +15,15 @@ committed value. Invalid or authorization-stale cursors return 409; expired curs
 The producer is `SERVICE=work-groups-producer`, independently off unless
 `WORK_GROUPS_PRODUCER_ENABLED=true`. Even then, it requires the effective M3-1 `work_groups` control for each
 workspace. The functioning first tier groups two or more sessions whose current, non-null `task_title` declarations
-match exactly within a workspace. `sessions.work_groups_task_rows_v1` returns only the latest projected
-convergence-event fact that declared that exact current title, together with the directory's agent label and lifecycle
+match exactly within a workspace. `sessions.work_groups_task_rows_v1` returns only a complete declaration locator
+written atomically with that exact current title by the fenced event writer, together with the directory's agent label and lifecycle
 state. Each member cites the original event ID and timestamp; case-different titles and singletons remain ungrouped. The producer also publishes only
 complete, singly rooted spawn trees whose relationship reference resolves to one readable projected tool-call event.
 Cycles, shared children, ambiguous evidence and truncated reads publish no guessed group. Storage writes go only
 through `sessions.work_groups_publish_v1`; the producer never blocks ingest or the read path. The source relationship
-projector is owned by relayhistory-cloud and is not vendored by this slice; until that source exposes the recorded
-evidence reference, the fail-closed producer publishes task-title groups but no spawn tree.
+reference is retained only as ephemeral input to the private catalog/event join and is absent from shared canonical
+rows. The current canonical readers give the resolver catalog rows without projected tool calls, so the spawn tier
+remains fail-closed in this slice: it publishes task-title groups but no spawn tree.
 
 The workspace census is a bytewise `(org_id, workspace_id)` keyset page, bounded to 1,000 published workspaces per
 tick. The worker retains the last processed pair for the next tick and starts a new cycle after the final page, so

@@ -28,6 +28,24 @@ services:
   session-read-api:
     environment:
       READ_API_COORDINATION_ADVISORIES_ENABLED: "true"
+      READ_API_WORK_GROUPS_ENABLED: "true"
+      RELAYHISTORY_READ_API_SECRET: '{"supabase_url":"postgresql://bulls96_read_api:${E2E_READ_PASSWORD:?}@db:5432/postgres","work_groups_cursor_key":"e2e-work-groups-cursor-key-32-bytes-only"}'
+  work-groups-producer:
+    <<: *services-image
+    environment:
+      <<: *hoop-env
+      SERVICE: work-groups-producer
+      SESSION_POSTGRES_TLS_PROFILE: custom-ca
+      SESSION_POSTGRES_CA_FILE: /certs/ca.crt
+      SESSION_POSTGRES_CA_SHA256: ${E2E_CA_SHA256:?}
+      WORK_GROUPS_PRODUCER_ENABLED: "true"
+      WORK_GROUPS_PRODUCER_INTERVAL_SECONDS: "1"
+      READ_API_DIRECTORY_WORKSPACES: ws_a
+    volumes:
+      - ${E2E_CERTS_DIR:?}:/certs:ro
+    depends_on:
+      roles: { condition: service_completed_successfully }
+    restart: on-failure:5
   coordination-advisor:
     <<: *services-image
     # Share only this fixture's network namespace so the sender uses permitted loopback HTTP.
