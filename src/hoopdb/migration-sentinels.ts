@@ -755,6 +755,10 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     evidence: "owner-only Phase B page functions and the Phase A retirement barrier",
     sql: "SELECT count(*)=3 AS applied FROM pg_proc WHERE oid IN(to_regprocedure('sessions.ingest_bookkeeping_cleanup_decisions(jsonb)'),to_regprocedure('sessions.ingest_bookkeeping_cleanup_seats(jsonb)'),to_regprocedure('sessions.ingest_bookkeeping_cleanup_custody(jsonb)')) AND prosecdef AND 'lock_timeout=100ms'=ANY(proconfig)",
   },
+  "upstream:20261206210000_work_groups.sql": {
+    evidence: "table sessions.work_group_snapshots and function sessions.work_groups_page_v1",
+    sql: "SELECT to_regclass('sessions.work_group_snapshots') IS NOT NULL AND to_regprocedure('sessions.work_groups_page_v1(text,text,text,text,text,integer)') IS NOT NULL AS applied",
+  },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",
     sql: "SELECT to_regprocedure('sessions.coordination_advisor_write_facts_v1(text,text,timestamptz,timestamptz,text,integer)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisories_recent_v1(text,text,timestamptz)') IS NOT NULL AS applied",

@@ -2,7 +2,7 @@
 import type { SqlQuery } from "../session-read-api/liveness.ts";
 import { log } from "./log.ts";
 
-export const SESSION_INTEL_FEATURES = ["advisor", "conflicts", "dm", "claims", "regen"] as const;
+export const SESSION_INTEL_FEATURES = ["advisor", "conflicts", "dm", "claims", "regen", "work_groups"] as const;
 export type SessionIntelFeature = typeof SESSION_INTEL_FEATURES[number];
 export type SessionIntelControls = ReadonlyMap<SessionIntelFeature, boolean>;
 export const CONTROLS_SQL = "SELECT feature, enabled FROM sessions.session_intel_controls_v1($1,$2)";

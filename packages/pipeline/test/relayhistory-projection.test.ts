@@ -781,6 +781,7 @@ describe("export projection equals the live projection", () => {
         child_session_id: "child",
         relationship: "subagent",
         spawn_depth: 1,
+        evidence_kind: "tool_use",
         child_has_events: 1,
         spawned_at_ms: T,
         updated_ms: T + 1,
