@@ -2750,6 +2750,8 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
     await rollback("20261207054021_direct_turns_origin_candidates.down.sql");
     expect(await names()).not.toContain(DIRECT_CANDIDATES);
     expect(await relation("sessions.ingest_direct_turn_candidates")).toBeNull();
+    const ingestVerifier = readFileSync(join(root, "supabase/bootstrap/session_ingest_verify.sql"), "utf8");
+    await db.exec(`BEGIN; SET LOCAL hoopdb.db_mode='supabase';\n${ingestVerifier}\nCOMMIT;`);
     expect((await procSrc("sessions.ingest_publication_gc_claim_origin(jsonb,text,text)")).s)
       .toBe(bodyOf("20261205174330_publication_azure_gc.sql", "ingest_publication_gc_claim_origin", "$gc_claim$"));
     expect((await procSrc("sessions.ingest_publication_gc_finish_origin(jsonb,text,text)")).s)

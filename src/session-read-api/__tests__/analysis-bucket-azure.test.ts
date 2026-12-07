@@ -162,6 +162,19 @@ test("end to end on azure: a completed result is served from the Azure store; a 
   expect(fake.requests.every((r) => r.redirect === "manual")).toBe(true);
 });
 
+test("Azure manual fetch rejects and cancels an opaque redirect with status zero", async () => {
+  let cancelled = false;
+  const body = new ReadableStream({ cancel() { cancelled = true; } });
+  const redirect = new Response(body);
+  Object.defineProperties(redirect, { type: { value: "opaqueredirect" }, status: { value: 0 } });
+  const fetchAzure = azureNoRedirectFetch((async (_input, init) => {
+    expect(init?.redirect).toBe("manual");
+    return redirect;
+  }) as typeof fetch);
+  await expect(fetchAzure("https://fixture.example.test/blob")).rejects.toMatchObject({ code: "azure_redirect" });
+  expect(cancelled).toBe(true);
+});
+
 test("the DEFAULT Azure store wiring never follows a redirect (real fetch, two local origins): nothing reaches the second origin", async () => {
   let reachedB = 0, reachedA = 0;
   const b = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => { reachedB++; return new Response("fx-foreign"); } });

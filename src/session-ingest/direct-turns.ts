@@ -22,7 +22,7 @@ const attestations = {
   [TURN_FENCE_HEADER]: TURN_FENCE_REGISTERED,
   "x-relay-turn-storage": "s3-canonical-v1",
 };
-const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
+const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
 
 export type DirectTurnsAcceptance = "visible" | "pending" | "superseded";
 

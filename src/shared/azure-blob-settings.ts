@@ -111,7 +111,7 @@ export function azureNoRedirectFetch(inner?: typeof fetch): typeof fetch {
   const doFetch = inner ?? ((...a: Parameters<typeof fetch>) => fetch(...a));
   return (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     const res = await doFetch(input, { ...init, redirect: "manual" });
-    if (res.type === "opaqueredirect" || res.redirected || (res.status >= 300 && res.status < 400)) {
+    if (String(res.type) === "opaqueredirect" || res.redirected || (res.status >= 300 && res.status < 400)) {
       await res.body?.cancel().catch(() => {});
       throw Object.assign(new Error("Azure answered a redirect"), { code: "azure_redirect" });
     }
