@@ -109,6 +109,9 @@ trusted ci.flow GitHub gate on a `ci/<sha>` snapshot, counts as named only when
 the words name it, for example "may run the ci.flow GitHub gate (ci.yml and
 pg-proof.yml)". Words that name only local CI do not cover a hosted dispatch.
 
+An approval whose words name a previously denied action overrides that denial;
+the later, verified approval wins for exactly the action it names.
+
 **#owner-decisions** is a temporary stop-gap and audit log. Agent Relay's own
 owner-approval verification is the long-term source of authority.
 
