@@ -348,7 +348,7 @@ describe("rearm sweeper pass receipts: freshSweeperPass", () => {
     expect(await freshSweeperPass(store, ROOT, ORG_A, NARROW + 20 * 60_000 + TTL + 1, TTL, EXP)).toEqual({ ok: false, reason: "stale" });
   });
 
-  test("coverage: the org's own receipt, else .all only when the org's own pointer is absent, else not covered", async () => {
+  test("coverage: the org's own receipt, else .all when the org's own pointer is absent or only stale, else not covered", async () => {
     // Only a per-org receipt.
     const own = fresh();
     await writeRearmPassReceipt(own, receiptFor(ORG_A, T0));
@@ -360,12 +360,31 @@ describe("rearm sweeper pass receipts: freshSweeperPass", () => {
     expect(await freshSweeperPass(all, ROOT, ORG_B, T0 + 10_000, HOUR, EXP)).toMatchObject({ ok: true, scope: REARM_ALL_ORGS });
     // Neither.
     expect(await freshSweeperPass(fresh(), ROOT, ORG_A, T0 + 10_000, HOUR, EXP)).toEqual({ ok: false, reason: "not_covered" });
-    // The org's own pointer present decides, even refusing: a fresh `.all` never overrides a stale or bad per-org one.
+    // Stale own plus fresh `.all`: falls through, `.all` proves it (a sweeper widened to every org).
     const both = fresh();
     await writeRearmPassReceipt(both, receiptFor(ORG_A, T0));
     await writeRearmPassReceipt(both, receiptFor(REARM_ALL_ORGS, T0 + 2 * HOUR));
-    expect(await freshSweeperPass(both, ROOT, ORG_A, T0 + 2 * HOUR + 10_000, HOUR, EXP)).toEqual({ ok: false, reason: "stale" });
+    expect(await freshSweeperPass(both, ROOT, ORG_A, T0 + 2 * HOUR + 10_000, HOUR, EXP)).toMatchObject({ ok: true, scope: REARM_ALL_ORGS });
     expect(await freshSweeperPass(both, ROOT, ORG_B, T0 + 2 * HOUR + 10_000, HOUR, EXP)).toMatchObject({ ok: true, scope: REARM_ALL_ORGS });
+    // Stale own plus stale `.all` (a sweeper narrowed from every org): stale.
+    expect(await freshSweeperPass(both, ROOT, ORG_A, T0 + 4 * HOUR, HOUR, EXP)).toEqual({ ok: false, reason: "stale" });
+    // Stale own and no `.all`: stale (the own verdict stands).
+    expect(await freshSweeperPass(own, ROOT, ORG_A, T0 + 2 * HOUR, HOUR, EXP)).toEqual({ ok: false, reason: "stale" });
+    // Stale own plus a refusing `.all`: `.all`'s reason.
+    const staleBadAll = fresh();
+    await writeRearmPassReceipt(staleBadAll, receiptFor(ORG_A, T0));
+    await writeRearmPassReceipt(staleBadAll, receiptFor(REARM_ALL_ORGS, T0 + 2 * HOUR, { revision: { imageDigest: `sha256:${"c".repeat(64)}` } }));
+    expect(await freshSweeperPass(staleBadAll, ROOT, ORG_A, T0 + 2 * HOUR + 10_000, HOUR, EXP)).toEqual({ ok: false, reason: "mismatch" });
+    // Mismatched own plus fresh `.all`: mismatch; `.all` never overrides it. Likewise future-dated and malformed own.
+    const mis = fresh();
+    await writeRearmPassReceipt(mis, receiptFor(ORG_A, T0, { revision: { imageDigest: `sha256:${"c".repeat(64)}` } }));
+    await writeRearmPassReceipt(mis, receiptFor(REARM_ALL_ORGS, T0));
+    expect(await freshSweeperPass(mis, ROOT, ORG_A, T0 + 10_000, HOUR, EXP)).toEqual({ ok: false, reason: "mismatch" });
+    expect(await freshSweeperPass(mis, ROOT, ORG_B, T0 + 10_000, HOUR, EXP)).toMatchObject({ ok: true, scope: REARM_ALL_ORGS });
+    const fut = fresh();
+    await writeRearmPassReceipt(fut, receiptFor(ORG_A, T0 + HOUR));
+    await writeRearmPassReceipt(fut, receiptFor(REARM_ALL_ORGS, T0));
+    expect(await freshSweeperPass(fut, ROOT, ORG_A, T0 + 10_000, HOUR, EXP)).toEqual({ ok: false, reason: "future" });
     await putJson(both, rearmPassLatestKey(ROOT, ORG_A), "{nope");
     expect(await freshSweeperPass(both, ROOT, ORG_A, T0 + 2 * HOUR + 10_000, HOUR, EXP)).toEqual({ ok: false, reason: "malformed" });
     // A refusing `.all` (no per-org pointer) reports its own reason.
@@ -374,6 +393,37 @@ describe("rearm sweeper pass receipts: freshSweeperPass", () => {
     expect(await freshSweeperPass(badAll, ROOT, ORG_A, T0 + 10_000, HOUR, EXP)).toEqual({ ok: false, reason: "mismatch" });
     // Stale, dry-run, incomplete and failed: no receipt is accepted (the last three never validate).
     expect(await freshSweeperPass(own, ROOT, ORG_A, T0 + HOUR + 1, HOUR, EXP)).toEqual({ ok: false, reason: "stale" });
+  });
+
+  test("lander regression, real writer: scoped A ages out; two clean every-org passes; A and B are then accepted via .all", async () => {
+    const store = fresh();
+    let t = T0;
+    const now = () => (t += 1000);
+    const TTL = 15 * 60_000;
+    const pass = async (env: NodeJS.ProcessEnv) => (await runRearmSweeperPass(env, [], overridesFor(store, storeEraser(store), now))).output;
+    // Org A under a scoped sweeper: its own receipt (the first pass of a new scope only initialises its cursor).
+    for (let i = 0; i < 2; i++) await pass({ ...ENV, INGEST_REARM_ORGS: ORG_A });
+    expect(await freshSweeperPass(store, ROOT, ORG_A, now(), TTL, EXP)).toMatchObject({ ok: true, scope: ORG_A });
+    // It ages out.
+    t += TTL + 60_000;
+    expect(await freshSweeperPass(store, ROOT, ORG_A, now(), TTL, EXP)).toEqual({ ok: false, reason: "stale" });
+    // Widened to every org: two clean passes, the second from the scope's start writes `.all`.
+    const first = await pass(ENV), second = await pass(ENV);
+    expect([first, second].map((o) => (o as { receipt?: string }).receipt)).toContain("written");
+    // A's own receipt is stale, so `.all` decides: accepted. B has none of its own: accepted via `.all`.
+    expect(await freshSweeperPass(store, ROOT, ORG_A, now(), TTL, EXP)).toMatchObject({ ok: true, scope: REARM_ALL_ORGS });
+    expect(await freshSweeperPass(store, ROOT, ORG_B, now(), TTL, EXP)).toMatchObject({ ok: true, scope: REARM_ALL_ORGS });
+
+    // Rollback: from every org back to a scoped list without B. A's own receipts resume; `.all` is no longer written.
+    for (let i = 0; i < 2; i++) await pass({ ...ENV, INGEST_REARM_ORGS: ORG_A });
+    expect(await freshSweeperPass(store, ROOT, ORG_A, now(), TTL, EXP)).toMatchObject({ ok: true, scope: ORG_A });
+    // Inside max age the last `.all` still proves B (the bounded residual the narrowing procedure waits out) ...
+    expect(await freshSweeperPass(store, ROOT, ORG_B, now(), TTL, EXP)).toMatchObject({ ok: true, scope: REARM_ALL_ORGS });
+    // ... and after it, B refuses: `.all` is stale and B has no fresh receipt of its own. A stays proven by its own.
+    t += TTL + 60_000;
+    await pass({ ...ENV, INGEST_REARM_ORGS: ORG_A });
+    expect(await freshSweeperPass(store, ROOT, ORG_B, now(), TTL, EXP)).toEqual({ ok: false, reason: "stale" });
+    expect(await freshSweeperPass(store, ROOT, ORG_A, now(), TTL, EXP)).toMatchObject({ ok: true, scope: ORG_A });
   });
 
   test("another org's receipt never counts: the key scope is bound to the target org", async () => {

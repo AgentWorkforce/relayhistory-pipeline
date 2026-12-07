@@ -323,7 +323,7 @@ jobs:
           # The serving re-arm sweeper the marker proves live (src/session-ingest/backlog-ops.ts backlogOpsRearm), set on
           # BOTH protected environments from the deployed CronJob, never at repository scope: namespace, CronJob, trusted
           # image digests and the receipt's maximum age (variables; at most 1800 s). No org list: the tool reads the
-          # target org's own pass receipt, or the every-org one only when the org's own is absent. Marker modes only;
+          # target org's own pass receipt, or the every-org one when the org's own is absent or stale. Marker modes only;
           # every other mode gets them empty and refuses them set.
           BACKLOG_OPS_REARM_NAMESPACE: ${{ startsWith(inputs.mode, 'marker-') && vars.BACKLOG_OPS_REARM_NAMESPACE || '' }}
           BACKLOG_OPS_REARM_CRONJOB: ${{ startsWith(inputs.mode, 'marker-') && vars.BACKLOG_OPS_REARM_CRONJOB || '' }}

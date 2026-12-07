@@ -41,7 +41,7 @@
  *       MARKER_POPULATION_MAX_ROWS rows of either kind in the scope refuses `revision_population_too_large`.
  *   rearmSweeper "live"   PROVEN here: rearm-sweeper-receipt.ts freshSweeperPass per org, against the serving sweeper's
  *       expectation from the execute environment's protected variables (never from the store): a fresh receipt in the
- *       org's own scope, or in `.all` only when the org's own is absent; `rearm_sweeper_org_not_covered` when neither
+ *       org's own scope, or in `.all` when the org's own is absent or only stale; `rearm_sweeper_org_not_covered` when neither
  *       holds one, `rearm_sweeper_unproven` otherwise. Fresh: the pass both started and finished within rearmMaxAgeMs
  *       (at most BACKLOG_OPS_REARM_MAX_AGE_LIMIT_SECONDS): the guarantee is that the receipt's pass ran within that age
  *       (rearm-sweeper-receipt.ts rearmReceiptAge). Caveat (freshSweeperPass): a receipt is evidence only where no other principal can write

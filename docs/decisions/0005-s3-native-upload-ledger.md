@@ -79,7 +79,8 @@ All of these sit under the per-user admission directory that already holds `priv
   expected)` reads it for a later authority mode, against the CURRENT serving sweeper's configuration
   that the caller obtains independently (transcript and ledger homes, namespace and CronJob, trusted
   image digests or git shas; no org list): it reads the org's own receipt, or the `.all` one only
-  when the org's own pointer is absent; not covered, malformed, mismatched, stale (the pass started
+  when the org's own pointer is absent or its receipt is merely stale (a malformed, mismatched or
+  future-dated own receipt decides); not covered, malformed, mismatched, stale (the pass started
   or finished more than `maxAgeMs` ago) or future-dated is a refusal. Freshness, not a configured
   org list, bounds a receipt's life after the sweeper is narrowed: it proves only that its pass ran
   within `maxAgeMs` (docs/backlog-ops-workflow.md, for the old-template Job rule). Receipt fields are self-reported; they attest a sweeper pass only where a bucket-policy

@@ -281,7 +281,8 @@ export interface RearmPassExpectation {
 
 /**
  * `not_covered`: neither the org's own scope nor `.all` holds a receipt (the sweeper's pass does not cover the org).
- * Every other refusal is the deciding scope's: the org's own when its latest pointer exists, else `.all`.
+ * Every other refusal is the deciding scope's: the org's own when it is `malformed`, `mismatch` or `future`; else
+ * `.all`'s when `.all` holds a receipt; else the org's own `stale`.
  */
 export type FreshSweeperPassRefusal = "invalid_request" | "not_covered" | "malformed" | "mismatch" | "stale" | "future";
 export type FreshSweeperPass =
@@ -370,8 +371,11 @@ async function judgeScope(store: ObjectStore, keyRoot: string, scope: string, no
 
 /**
  * Is there a fresh, clean, full pass of the CURRENT serving sweeper over `org`? Reads (never writes) at most two scopes,
- * and only these: the org's own (`passes/<org>/`), and `.all` (`passes/.all/`) ONLY when the org's own latest pointer
- * is absent (a present one decides, proving or refusing; `.all` never overrides it). A receipt is read only through its
+ * and only these: the org's own (`passes/<org>/`) first, and `.all` (`passes/.all/`) only when the org's own latest
+ * pointer is absent or its receipt is merely `stale`. An own receipt that is `malformed`, `mismatch` or `future`
+ * decides (refuses) and `.all` never overrides it. Falling through on `stale` is safe: a sweeper now scoped to every org
+ * proves the org with a fresh `.all`; one narrowed from every org to a list stops writing `.all`, which goes stale too,
+ * so nothing new proves a removed org. A receipt is read only through its
  * scope's latest pointer and must name that scope (validRearmPassReceipt binds key, pointer and `org`), so another
  * org's receipt never counts. The scope proves the org when its latest receipt is well formed (`malformed`: enabled, not a dry run, from the scope's start, complete, no failure), matches
  * `expected` in transcript and ledger homes, key root, writer namespace / CronJob / Job, and a trusted revision, every
@@ -392,11 +396,13 @@ export async function freshSweeperPass(store: ObjectStore, keyRoot: string, org:
     || !validExpectation(expected)) {
     return { ok: false, reason: "invalid_request" };
   }
-  // The org's own receipt when its latest pointer exists, proving or not; `.all` only when it is absent.
-  for (const scope of [org, REARM_ALL_ORGS]) {
-    const got = await judgeScope(store, keyRoot, scope, nowMs, maxAgeMs, expected);
-    if (got.ok) return got;
-    if (got.reason !== "missing") return { ok: false, reason: got.reason };
-  }
-  return { ok: false, reason: "not_covered" };
+  // The org's own receipt first: proving, or refusing as malformed / mismatch / future, it decides. Absent or merely
+  // stale, `.all` is read: proving, or refusing for its own reason, it decides; absent, the own verdict stands.
+  const own = await judgeScope(store, keyRoot, org, nowMs, maxAgeMs, expected);
+  if (own.ok) return own;
+  if (own.reason !== "missing" && own.reason !== "stale") return { ok: false, reason: own.reason };
+  const all = await judgeScope(store, keyRoot, REARM_ALL_ORGS, nowMs, maxAgeMs, expected);
+  if (all.ok) return all;
+  if (all.reason !== "missing") return { ok: false, reason: all.reason };
+  return { ok: false, reason: own.reason === "stale" ? "stale" : "not_covered" };
 }

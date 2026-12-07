@@ -1220,12 +1220,23 @@ test("real receipts: an org with its own fresh receipt, or covered only by .all,
   expect(await execReal(other.store, { now: other.now })).toMatchObject({ orgs_written: 0, orgs_refused: 1,
     refused_codes: { rearm_sweeper_org_not_covered: 1 }, rearm_refusals: { not_covered: 1 } });
   expect(other.counts.puts).toBe(0);
-  // ORG1's own stale receipt decides even with a fresh .all beside it.
+  // ORG1's own stale receipt falls through to a fresh .all: written.
   const both = clocked();
   await writeRearmPassReceipt(both.base, sweeperReceipt(ORG1, NOW - EVIDENCE.rearmMaxAgeMs - 1));
   await writeRearmPassReceipt(both.base, sweeperReceipt(REARM_ALL_ORGS, NOW - 60_000));
-  expect(await execReal(both.store, { now: both.now })).toMatchObject({ orgs_written: 0, refused_codes: { rearm_sweeper_unproven: 1 }, rearm_refusals: { stale: 1 } });
-  expect(both.counts.puts).toBe(0);
+  expect(await execReal(both.store, { now: both.now })).toMatchObject({ orgs_written: 1, orgs_refused: 0 });
+  // Stale own and stale .all: refused stale, zero PUT.
+  const bothStale = clocked();
+  await writeRearmPassReceipt(bothStale.base, sweeperReceipt(ORG1, NOW - EVIDENCE.rearmMaxAgeMs - 1));
+  await writeRearmPassReceipt(bothStale.base, sweeperReceipt(REARM_ALL_ORGS, NOW - EVIDENCE.rearmMaxAgeMs - 1));
+  expect(await execReal(bothStale.store, { now: bothStale.now })).toMatchObject({ orgs_written: 0, refused_codes: { rearm_sweeper_unproven: 1 }, rearm_refusals: { stale: 1 } });
+  expect(bothStale.counts.puts).toBe(0);
+  // A mismatched own receipt decides even with a fresh .all beside it.
+  const misOwn = clocked();
+  await writeRearmPassReceipt(misOwn.base, sweeperReceipt(ORG1, NOW - 60_000, NOW - 59_000, { revision: { imageDigest: `sha256:${"c".repeat(64)}` } }));
+  await writeRearmPassReceipt(misOwn.base, sweeperReceipt(REARM_ALL_ORGS, NOW - 60_000));
+  expect(await execReal(misOwn.store, { now: misOwn.now })).toMatchObject({ orgs_written: 0, refused_codes: { rearm_sweeper_unproven: 1 }, rearm_refusals: { mismatch: 1 } });
+  expect(misOwn.counts.puts).toBe(0);
   // Wrong CronJob, namespace or image: mismatch, never written.
   for (const over of [{ workload: { namespace: "sessions", cronJobName: "impostor", jobName: "impostor-1", jobUid: JOB_UID } },
     { workload: { namespace: "other", cronJobName: "rearm-sweeper", jobName: "rearm-sweeper-1", jobUid: JOB_UID } },
@@ -1267,12 +1278,13 @@ test("real receipts are re-read from the store right before the PUT: a scope cha
   const sa = await execReal(a.store, { now: a.now, verify: async () => { await put(a.base, rearmPassLatestKey(ROOT, ORG1), "{nope"); return cleanVerify(); } });
   expect(sa).toMatchObject({ orgs_written: 0, refused_codes: { rearm_sweeper_unproven: 1 }, rearm_refusals: { malformed: 1 } });
   expect(a.counts.puts).toBe(0);
-  // Covered by .all at the pre-check; a stale per-org receipt appears before the PUT and now decides.
+  // Covered by .all at the pre-check; a mismatched per-org receipt appears before the PUT and now decides.
   const b = clocked();
   await writeRearmPassReceipt(b.base, sweeperReceipt(REARM_ALL_ORGS, NOW - 60_000));
   const sb = await execReal(b.store, { now: b.now, verify: async () => {
-    await writeRearmPassReceipt(b.base, sweeperReceipt(ORG1, NOW - EVIDENCE.rearmMaxAgeMs - 10_000)); return cleanVerify(); } });
-  expect(sb).toMatchObject({ orgs_written: 0, refused_codes: { rearm_sweeper_unproven: 1 }, rearm_refusals: { stale: 1 } });
+    await writeRearmPassReceipt(b.base, sweeperReceipt(ORG1, NOW - 30_000, NOW - 29_000, { revision: { imageDigest: `sha256:${"c".repeat(64)}` } }));
+    return cleanVerify(); } });
+  expect(sb).toMatchObject({ orgs_written: 0, refused_codes: { rearm_sweeper_unproven: 1 }, rearm_refusals: { mismatch: 1 } });
   expect(b.counts.puts).toBe(0);
   // A future-dated start beyond the 30 s skew refuses at the pre-check.
   const c = clocked();

@@ -265,9 +265,12 @@ marker `<root>/.ledger/fence-authority/<org>.json` is written by these two modes
       measured peak is about 5 GB, inside the GitHub-hosted runner's 16 GB.
   - The re-arm sweeper: `freshSweeperPass` (`rearm-sweeper-receipt.ts`) per org against the serving sweeper's
     expectation. It reads only two scopes: the org's own pass receipt (`.ledger/rearm-sweeper/passes/<org>/`), and the
-    every-org one (`passes/.all/`) only when the org's own latest pointer is absent; a present one decides, proving or
-    refusing. A receipt is read only through its scope's pointer and must name that scope, so another org's receipt
-    never counts. Neither scope holding a receipt refuses `rearm_sweeper_org_not_covered` (the sweeper's scope does
+    every-org one (`passes/.all/`) only when the org's own latest pointer is absent or its receipt is merely stale.
+    An own receipt that is malformed, mismatched or future-dated decides (refuses); `.all` never overrides it. An own
+    stale receipt falls through safely: a sweeper now scoped to every org proves the org with a fresh `.all`, and one
+    narrowed from every org to a list stops writing `.all`, which goes stale too, so nothing new proves a removed org
+    (stale own and stale or absent `.all` refuse `stale`). A receipt is read only through its scope's pointer and must
+    name that scope, so another org's receipt never counts. Neither scope holding a receipt refuses `rearm_sweeper_org_not_covered` (the sweeper's scope does
     not include the org); any other failure refuses `rearm_sweeper_unproven` (the receipt's `rearm_refusals` counts
     why: `not_covered`, `malformed`, `mismatch`, `stale`, `future`, `invalid_request`, `unreadable`). The receipt must
     be well formed (enabled, not a dry run, a pass from its scope's start, complete, no failure: the sweeper writes no
@@ -295,7 +298,12 @@ marker `<root>/.ledger/fence-authority/<org>.json` is written by these two modes
     fresh receipt, which is then accepted (the guarantee is pass age only; there is no cluster check). Receipt expiry
     also never revokes a marker already written: a marker is permanent once issued. So **whoever narrows the sweeper's
     org scope** (removes an org from `INGEST_REARM_ORGS`, or narrows it from every org) follows this sequence:
-    1. Hold marker writes (no `marker-dry` or `marker-execute` dispatch for the removed orgs) BEFORE narrowing.
+    1. Make the marker writer verifiably QUIESCENT before changing the scope: block new `marker-dry` and
+       `marker-execute` dispatches, then wait until no backlog-ops `marker-*` run is queued or in progress (a run
+       already queued or running can still write a permanent marker during the narrowing). Check with
+       `gh run list --workflow backlog-ops.yml --status queued` and `--status in_progress`; the list does not show a
+       run's mode, so treat every run it returns as a marker run until `gh run view <id>` shows otherwise. Record the
+       check (time, command and the empty result) with the narrowing.
     2. Stop the creation of further old-template Jobs before draining: suspend the CronJob, or apply the narrowed
        template first.
     3. Delete the old template's outstanding Jobs (`kubectl delete jobs -l <the CronJob's job selector>`, which removes
@@ -303,6 +311,18 @@ marker `<root>/.ledger/fence-authority/<org>.json` is written by these two modes
     4. Start the wait at that verified cutoff, and wait MORE than the max age plus the 30 s future-skew allowance
        (`BACKLOG_OPS_REARM_MAX_AGE_SECONDS` + 30 s; the max-age boundary is inclusive, so exactly that long is not
        enough) before resuming marker writes for a removed org.
+  - Scope transitions, end to end (the real sweeper writer, `rearm-sweeper-receipt.test.ts`):
+    - Widening (a list to every org): the orgs' own receipts age out, and from the first clean every-org pass that
+      started at its scope's start (the first pass of a new scope only initialises its cursor, so usually the second)
+      `.all` proves every org: an org with a stale own receipt falls through to it, an org with none uses it directly.
+      Nothing needs deleting.
+    - Narrowing (every org, or a wider list, to a list without org B): `.all` (or B's own receipt) is no longer
+      written. Until it is older than the max age it still proves B; after that B refuses `stale` (stale `.all`, no
+      fresh own receipt), while the orgs still in the list keep proving with their own receipts. That residual window
+      is what the sequence above waits out.
+    Integrity failures never fall through: an own receipt that is malformed, mismatched (another CronJob, namespace,
+    image or bucket), future-dated or for another org or scope refuses even beside a fresh `.all`. Only `stale` (past
+    the max age) falls through.
   - Availability: a marker run needs a receipt whose pass started within the max age, so the CronJob's schedule
     interval plus one clean full pass must fit inside it (a pass that runs out of `INGEST_REARM_MAX_MARKERS` erases or
     its deadline is incomplete and writes no receipt; the next pass resumes and writes none either, until a pass from
