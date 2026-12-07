@@ -2,7 +2,7 @@
   "sessionIngest": {
     "acceptanceMode": "buffered",
     "accountId": "f7232cb80f6fab86a95426302af243e4",
-    "expectedGeneration": "756520cd96fc321d91ac322d8ea5ba02602f7f25b87e0a5eb8ec6fe000a5ee6a",
+    "expectedGeneration": "7d7a395fc9c18f0b2b98958062981c3f2286acf047a62f013af65bcdb41ce88b",
     "hyperdriveId": "0fcc0265e96f43a39976b5aa4263f4a6",
     "secretsStoreId": "59e0dcc52f0a4bd7863730548299fb2f",
     "maxPerUser": 4,
@@ -10,7 +10,6 @@
     "inlineMaxSessions": 0,
     "replicaMode": "off",
     "claimLockBusy": "on",
-    "asyncAdmission": "drain",
-    "overlapGeneration": "7d7a395fc9c18f0b2b98958062981c3f2286acf047a62f013af65bcdb41ce88b"
+    "asyncAdmission": "drain"
   }
 }
