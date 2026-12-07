@@ -11,8 +11,7 @@
  * Plan is the default; both modes require the schema-owner URL, while `--apply`
  * also requires the session-pipeline catch-up wrapper to have recorded a
  * successful run in the last five minutes. Apply defaults to one page of 100.
- * Every
- * completed page advances an opaque cursor; an incomplete page stores an
+ * Every completed page advances an opaque cursor; an incomplete page stores an
  * opaque run id whose owner-only table records exactly the rows marked by that
  * page. Erasure scrubs a member's identifiers but preserves its opaque ordinal
  * so a rerun retains the exact count. Logs and the final result contain counts
@@ -357,6 +356,32 @@ export async function markEvidenceBatch(
   )).rows;
 }
 
+/** The public operator path may recover an already-marked page while runtime
+ * health is stale, but it must never start a new page on that stale proof.
+ * Keep the freshness check and the fenced mark in one transaction so a page
+ * cannot be admitted after a startup-only check has expired. */
+export async function markEvidenceBatchIfHealthy(
+  db: SqlExecutor,
+  expected: ExpectedSchema,
+  after: ScopeKey | null,
+  limit: number,
+  runId: string,
+): Promise<Candidate[]> {
+  let transactionOpen = false;
+  try {
+    await db.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+    transactionOpen = true;
+    await assertEvidenceCatchUpHealthy(db, expected);
+    const batch = await markEvidenceBatch(db, after, limit, runId);
+    await db.query("COMMIT");
+    transactionOpen = false;
+    return batch;
+  } catch (error) {
+    if (transactionOpen) await db.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  }
+}
+
 export async function incompleteEvidenceBatch(
   db: SqlExecutor,
   runId: string,
@@ -450,6 +475,7 @@ export async function runEvidenceBootstrap(
     now?: () => number;
     sleep?: (ms: number) => Promise<void>;
     log?: (event: Record<string, unknown>) => void;
+    markPage?: (after: ScopeKey | null, limit: number, runId: string) => Promise<Candidate[]>;
   } = {},
 ): Promise<BootstrapResult> {
   const now = io.now ?? Date.now;
@@ -532,7 +558,9 @@ export async function runEvidenceBootstrap(
     if (deadlineReached()) return stop(state);
     const runId = options.apply ? randomUUID() : undefined;
     const batch = options.apply
-      ? await markEvidenceBatch(db, state.after, options.pageSize, runId!)
+      ? await (io.markPage ?? ((after, limit, run) => markEvidenceBatch(db, after, limit, run)))(
+        state.after, options.pageSize, runId!,
+      )
       : await evidenceCandidatePage(db, state.after, options.pageSize);
     if (!batch.length) break;
     result.pages++;
@@ -598,9 +626,11 @@ export async function runEvidenceBootstrapMain(
     await db.query("SET lock_timeout='1s'");
     const expected = await expectedSchema();
     await assertEvidenceBootstrapReady(db, expected);
-    if (options.apply) await assertEvidenceCatchUpHealthy(db, expected);
     return await runEvidenceBootstrap(db, options, {
       log: (event) => console.error(JSON.stringify(event)),
+      markPage: (after, limit, runId) => markEvidenceBatchIfHealthy(
+        db, expected, after, limit, runId,
+      ),
     });
   } finally {
     client.release();

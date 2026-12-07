@@ -785,7 +785,7 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
   },
   "upstream:20261208012000_work_group_evidence_bootstrap_activation.sql": {
     evidence: "runtime catch-up heartbeat wrapper for the explicit work-group evidence bootstrap",
-    sql: "SELECT to_regclass('sessions.work_group_evidence_catch_up_health') IS NOT NULL AND EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.work_group_evidence_catch_up_run_v1(integer)') AND prosecdef AND proconfig=ARRAY['search_path=pg_catalog, pg_temp','lock_timeout=250ms','statement_timeout=20s']) AS applied",
+    sql: "SELECT to_regclass('sessions.work_group_evidence_catch_up_health') IS NOT NULL AND EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.work_group_evidence_catch_up_run_v1(integer)') AND prosecdef AND proconfig=ARRAY['search_path=pg_catalog, pg_temp','lock_timeout=250ms']) AS applied",
   },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",

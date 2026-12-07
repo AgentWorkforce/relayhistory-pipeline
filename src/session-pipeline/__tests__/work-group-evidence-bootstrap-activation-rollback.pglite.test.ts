@@ -30,6 +30,34 @@ async function database() {
   return db;
 }
 
+async function databaseWithPoisonedDefaultAcl() {
+  const db = new PGlite({ extensions: { btree_gin, pg_trgm } });
+  open.push(db);
+  await db.exec(read("supabase/tests/supabase_shim.sql"));
+  for (const file of SESSION_BOOTSTRAP_FILES) await db.exec(read(file));
+  for (const file of readdirSync(join(root, "supabase/migrations"))
+    .filter((file) => file.endsWith(".sql") && file !== FILE).sort())
+    await db.exec(read(`supabase/migrations/${file}`));
+  await db.exec(`CREATE ROLE activation_acl_probe NOLOGIN;
+    ALTER DEFAULT PRIVILEGES IN SCHEMA sessions
+      GRANT SELECT,UPDATE,TRUNCATE ON TABLES TO activation_acl_probe;
+    ALTER DEFAULT PRIVILEGES IN SCHEMA sessions
+      GRANT EXECUTE ON FUNCTIONS TO activation_acl_probe;
+    CREATE TABLE sessions.activation_acl_control(n integer);
+    CREATE FUNCTION sessions.activation_acl_control() RETURNS integer
+      LANGUAGE sql AS 'SELECT 1'`);
+  expect((await db.query<{ table_allowed: boolean; function_allowed: boolean }>(
+    `SELECT has_table_privilege('activation_acl_probe',
+                                'sessions.activation_acl_control','SELECT') AS table_allowed,
+            has_function_privilege('activation_acl_probe',
+                                   'sessions.activation_acl_control()','EXECUTE') AS function_allowed`,
+  )).rows).toEqual([{ table_allowed: true, function_allowed: true }]);
+  await db.exec(`DROP TABLE sessions.activation_acl_control;
+    DROP FUNCTION sessions.activation_acl_control()`);
+  await db.exec(UP);
+  return db;
+}
+
 async function rollback(db: PGlite) {
   try { await db.exec(DOWN); return "accepted" as const; }
   catch (error) { await db.exec("ROLLBACK"); return error as { code?: string; message?: string }; }
@@ -60,4 +88,25 @@ test("evidence bootstrap activation rollback is checksum/newest guarded and clea
     `SELECT to_regprocedure('sessions.work_group_evidence_catch_up_run_v1(integer)') IS NOT NULL AS wrapper_present,
             to_regclass('sessions.work_group_evidence_catch_up_health') IS NOT NULL AS health_present`,
   )).rows).toEqual([{ wrapper_present: true, health_present: true }]);
+});
+
+test("activation strips unexpected schema-owner default ACLs from its table and wrapper", async () => {
+  const db = await databaseWithPoisonedDefaultAcl();
+  expect((await db.query<{
+    select_allowed: boolean; update_allowed: boolean; truncate_allowed: boolean; execute_allowed: boolean;
+  }>(
+    `SELECT has_table_privilege('activation_acl_probe',
+                                'sessions.work_group_evidence_catch_up_health','SELECT') AS select_allowed,
+            has_table_privilege('activation_acl_probe',
+                                'sessions.work_group_evidence_catch_up_health','UPDATE') AS update_allowed,
+            has_table_privilege('activation_acl_probe',
+                                'sessions.work_group_evidence_catch_up_health','TRUNCATE') AS truncate_allowed,
+            has_function_privilege('activation_acl_probe',
+                                   'sessions.work_group_evidence_catch_up_run_v1(integer)','EXECUTE') AS execute_allowed`,
+  )).rows).toEqual([{
+    select_allowed: false,
+    update_allowed: false,
+    truncate_allowed: false,
+    execute_allowed: false,
+  }]);
 });

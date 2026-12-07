@@ -2743,7 +2743,7 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
       const open = src.indexOf(tag, start) + tag.length;
       return src.slice(open, src.indexOf(tag, open));
     };
-    // Hosted evidence is newest in the final stack. It comes off before analysis coverage,
+    // Hosted evidence comes off after its newer activation and catch-up layers, then before analysis coverage,
     // task-title grouping, agent identity, work groups, cleanup, and advisor, then the Azure chain below.
     expect((await failure(rollback("20261205174330_publication_azure_gc.down.sql")))?.code).toBe("55000");
     expect((await failure(rollback("20261206200000_ingest_bookkeeping_cleanup_pages.down.sql")))?.code).toBe("55000");

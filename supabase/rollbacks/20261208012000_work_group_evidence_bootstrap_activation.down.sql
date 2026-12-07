@@ -15,7 +15,7 @@ BEGIN
     FROM sessions.__96bulls_migrations
    WHERE name='upstream:20261208012000_work_group_evidence_bootstrap_activation.sql'
    FOR UPDATE;
-  IF NOT FOUND OR v_sha <> 'c7f1d60697e20d0dc3d28203c66ce5323a561c1ae4a2e0c9cb8fc665545840b2' THEN
+  IF NOT FOUND OR v_sha <> 'fb39253bfa757a260c7c6873b560725156a43b40b7f5c7f7246c704f14746695' THEN
     RAISE EXCEPTION USING ERRCODE='55000',
       MESSAGE='work group evidence bootstrap activation: own applied checksum required';
   END IF;
@@ -27,5 +27,5 @@ DROP TABLE sessions.work_group_evidence_catch_up_health;
 
 DELETE FROM sessions.__96bulls_migrations
  WHERE name='upstream:20261208012000_work_group_evidence_bootstrap_activation.sql'
-   AND sha256='c7f1d60697e20d0dc3d28203c66ce5323a561c1ae4a2e0c9cb8fc665545840b2';
+   AND sha256='fb39253bfa757a260c7c6873b560725156a43b40b7f5c7f7246c704f14746695';
 COMMIT;

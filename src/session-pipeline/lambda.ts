@@ -1010,7 +1010,12 @@ async function dispatchLambdaEvent(event: PipelineLambdaEvent, ready: () => Prom
         deadline, probeFirst: true });
       let catchUp: Awaited<ReturnType<typeof catchUpWorkGroupEvidence>> | undefined;
       let catchUpError: unknown;
-      if (rt.env.searchJobs.evidenceCatchUp && !deadline?.()) {
+      // A fresh heartbeat proves both halves of the deployed path: the
+      // ordinary drain completed without a failed job or deadline exit, then
+      // the bounded catch-up RPC committed. An idle drain is healthy; a
+      // candidate-level catch-up skip is not an infrastructure failure.
+      const drainHealthy = s.failed === 0 && !s.deadlineExit;
+      if (rt.env.searchJobs.evidenceCatchUp && drainHealthy && !deadline?.()) {
         const catchUpLimit = rt.env.searchJobs.evidenceCatchUp.limit;
         try {
           // Arm the timeout before the outer SELECT begins. The function's

@@ -409,7 +409,7 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
     )).rows).toEqual([{ work_key: trusted.workKey, epoch: trusted.epoch, source: "pointer" }]);
   }, 180_000);
 
-  test("catalog pins the owner, SECURITY DEFINER boundary, search path, timeout and runtime-only grant", async () => {
+  test("catalog pins the owner, SECURITY DEFINER boundary, search path, lock timeout and runtime-only grant", async () => {
     const row = (await db.query<{
       owner: string; table_owner: string; secdef: boolean; config: string[];
       public_exec: boolean; grantees: string[];
@@ -429,7 +429,7 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
       owner: row.table_owner,
       table_owner: row.table_owner,
       secdef: true,
-      config: ["search_path=pg_catalog, pg_temp", "lock_timeout=250ms", "statement_timeout=20s"],
+      config: ["search_path=pg_catalog, pg_temp", "lock_timeout=250ms"],
       public_exec: false,
       grantees: [RUNTIME],
     });
