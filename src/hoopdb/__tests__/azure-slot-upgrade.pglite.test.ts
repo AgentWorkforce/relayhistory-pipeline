@@ -86,10 +86,11 @@ describe("Azure slots 174326/174327/174328/174329/174330: upgrade from a populat
 
     expect(await failure(runMigrations(client(db), { profile: LOCAL }))).toBeNull();
     const afterLedger = await ledger(db);
-    // Old rows byte-identical; exactly the three Azure rows added, each with its file's sha256.
+    // Old rows stay byte-identical. The Azure range contains exactly its reviewed slots and file checksums.
     expect(afterLedger.filter((r) => beforeLedger.some((b) => b.name === r.name))).toEqual(beforeLedger);
+    const azureTip = AZURE.at(-1)!;
     const added = afterLedger.filter((r) => !beforeLedger.some((b) => b.name === r.name)).map((r) => r.name);
-    expect(added.filter((n) => n.startsWith("upstream:"))).toEqual(AZURE);
+    expect(added.filter((n) => n.startsWith("upstream:") && n <= azureTip)).toEqual(AZURE);
     for (const name of AZURE)
       expect(afterLedger.find((r) => r.name === name)!.sha256).toBe(sha256Text(readFileSync(join(root, "supabase/migrations", name.slice("upstream:".length)), "utf8")));
     // The populated pointer keeps every old value; the only added field is the NULL namespace stamp.

@@ -3,6 +3,7 @@
  * read API's advisoryPriority agree on a shared fixture; the limit clamp; grants; tenant isolation; v1 unchanged; the
  * read API's fallback to v1 on 42883; and the checksum-pinned rollback.
  */
+import { rollbackPgliteMigrationsAfter } from "../../session-ingest/__tests__/pglite-schema.ts";
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -52,6 +53,7 @@ const NS_AZURE_DOWN = read("supabase/rollbacks/20261205174328_publication_azure_
 // 174329 is unused here; its guarded rollback must precede earlier publication steps.
 const ORIGIN_STEP = "upstream:20261205174329_publication_gc_origin.sql";
 const originOff = async (db: PGlite) => {
+  await rollbackPgliteMigrationsAfter(db, "20261205174330_publication_azure_gc.sql");
   if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", [ORIGIN_STEP])).rows.length)
     { if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174330_publication_azure_gc.sql'")).rows.length) await db.exec(read("supabase/rollbacks/20261205174330_publication_azure_gc.down.sql")); await db.exec(read("supabase/rollbacks/20261205174329_publication_gc_origin.down.sql")); }
 };
@@ -226,7 +228,7 @@ describe("20261105062190 rollback", () => {
     try {
       // 20261105062200 (session list readiness), 20261105062210 (T2 staged ACK) and 20261105062220 (the advisory
       // instance) are the later steps: this down refuses under them; they come off first, newest first.
-      expect((await plan(LOCAL)).filter((s) => s.name.startsWith("upstream:") && s.name > STEP).map((s) => s.name)).toEqual(["upstream:20261105062200_session_directory_list_readiness.sql", "upstream:20261105062210_lazy_ack_t2.sql", INSTANCE_STEP, SEARCH_STAGE_STEP, HOLD_STEP, CUSTOM_PLANS_STEP, HISTORY_STEP, PAGE_KEYSET_STEP, "upstream:20261204201052_transcript_search_relevance.sql", "upstream:20261205000000_buffered_gc_native_key_lookup.sql", PUB_AZURE_STEP, OP_AZURE_STEP, NS_AZURE_STEP, ORIGIN_STEP, "upstream:20261205174330_publication_azure_gc.sql"]);
+      expect((await plan(LOCAL)).filter((s) => s.name.startsWith("upstream:") && s.name > STEP).map((s) => s.name)).toEqual(["upstream:20261105062200_session_directory_list_readiness.sql", "upstream:20261105062210_lazy_ack_t2.sql", INSTANCE_STEP, SEARCH_STAGE_STEP, HOLD_STEP, CUSTOM_PLANS_STEP, HISTORY_STEP, PAGE_KEYSET_STEP, "upstream:20261204201052_transcript_search_relevance.sql", "upstream:20261205000000_buffered_gc_native_key_lookup.sql", PUB_AZURE_STEP, OP_AZURE_STEP, NS_AZURE_STEP, ORIGIN_STEP, "upstream:20261205174330_publication_azure_gc.sql", "upstream:20261207050751_hosted_turns_neon_free.sql"]);
       expect(await message(DOWN)).toContain("a later migration is applied");
       await originOff(db); await db.exec(NS_AZURE_DOWN); await db.exec(OP_AZURE_DOWN); await db.exec(PUB_AZURE_DOWN); await db.exec(read("supabase/rollbacks/20261205000000_buffered_gc_native_key_lookup.down.sql")); await db.exec(read("supabase/rollbacks/20261204201052_transcript_search_relevance.down.sql")); await db.exec(PAGE_KEYSET_DOWN);
       await db.exec(HISTORY_DOWN);

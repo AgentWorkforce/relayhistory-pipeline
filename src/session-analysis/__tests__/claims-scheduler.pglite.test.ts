@@ -5,6 +5,7 @@
  * live-session candidates (round-robin across workspaces, failed sessions wait) and the grants; the worker's
  * scheduled-job gate; the rollback's refusal and override, executed; plus the TS tick against the real functions.
  */
+import { rollbackPgliteMigrationsAfter } from "../../session-ingest/__tests__/pglite-schema.ts";
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { PGlite } from "@electric-sql/pglite";
 import { mkdtempSync } from "node:fs";
@@ -542,9 +543,10 @@ describe("062180 rollback", () => {
     try {
       await runMigrations(client, { profile: LOCAL });
       const later = (await plan(LOCAL)).filter((x) => x.name.startsWith("upstream:") && x.name > STEP).map((x) => x.name);
-      expect(later).toEqual(["upstream:20261105062190_coordination_advisories_pending_priority.sql", "upstream:20261105062200_session_directory_list_readiness.sql", "upstream:20261105062210_lazy_ack_t2.sql", "upstream:20261105062220_coordination_advisories_incarnation.sql", "upstream:20261105062300_search_index_stage.sql", "upstream:20261105062320_ingest_org_admission_fences.sql", "upstream:20261105062330_buffered_search_feed_custom_plans.sql", "upstream:20261105062340_ingest_org_erasure_history.sql", "upstream:20261105062350_buffered_search_feed_page_keyset.sql", "upstream:20261204201052_transcript_search_relevance.sql", "upstream:20261205000000_buffered_gc_native_key_lookup.sql", "upstream:20261205174326_ingest_publication_azure_provider.sql", "upstream:20261205174327_operator_azure_namespace.sql", "upstream:20261205174328_publication_azure_namespace.sql", "upstream:20261205174329_publication_gc_origin.sql", "upstream:20261205174330_publication_azure_gc.sql"]);
+      expect(later).toEqual(["upstream:20261105062190_coordination_advisories_pending_priority.sql", "upstream:20261105062200_session_directory_list_readiness.sql", "upstream:20261105062210_lazy_ack_t2.sql", "upstream:20261105062220_coordination_advisories_incarnation.sql", "upstream:20261105062300_search_index_stage.sql", "upstream:20261105062320_ingest_org_admission_fences.sql", "upstream:20261105062330_buffered_search_feed_custom_plans.sql", "upstream:20261105062340_ingest_org_erasure_history.sql", "upstream:20261105062350_buffered_search_feed_page_keyset.sql", "upstream:20261204201052_transcript_search_relevance.sql", "upstream:20261205000000_buffered_gc_native_key_lookup.sql", "upstream:20261205174326_ingest_publication_azure_provider.sql", "upstream:20261205174327_operator_azure_namespace.sql", "upstream:20261205174328_publication_azure_namespace.sql", "upstream:20261205174329_publication_gc_origin.sql", "upstream:20261205174330_publication_azure_gc.sql", "upstream:20261207050751_hosted_turns_neon_free.sql"]);
       expect((await refusal(DOWN))?.message).toContain("a later migration is applied");
       // 062350, 062340, 062330 and 062320 come off first, then 062300, 062220, 062210, 062200 and 062190.
+      await rollbackPgliteMigrationsAfter(db, "20261205174330_publication_azure_gc.sql");
       if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174329_publication_gc_origin.sql'")).rows.length)
         { if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174330_publication_azure_gc.sql'")).rows.length) await db.exec(read("supabase/rollbacks/20261205174330_publication_azure_gc.down.sql")); await db.exec(read("supabase/rollbacks/20261205174329_publication_gc_origin.down.sql")); }
       await db.exec(read("supabase/rollbacks/20261205174328_publication_azure_namespace.down.sql"));

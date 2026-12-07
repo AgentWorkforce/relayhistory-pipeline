@@ -6,6 +6,7 @@
  * whose shape is not the stage's.
  * Synthetic, secret-free data only.
  */
+import { rollbackPgliteMigrationsAfter } from "../../session-ingest/__tests__/pglite-schema.ts";
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import type { PGlite } from "@electric-sql/pglite";
 import { readFileSync } from "node:fs";
@@ -58,6 +59,7 @@ const CUSTOM_PLANS_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/
 const PAGE_KEYSET_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261105062350_buffered_search_feed_page_keyset.down.sql"), "utf8");
 const PUB_AZURE_DOWN = readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261205174326_ingest_publication_azure_provider.down.sql"), "utf8");
 const holdOff = async (pg: PGlite) => {
+  await rollbackPgliteMigrationsAfter(pg, "20261205174330_publication_azure_gc.sql");
   if ((await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174329_publication_gc_origin.sql'")).rows.length)
     { if ((await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174330_publication_azure_gc.sql'")).rows.length) await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261205174330_publication_azure_gc.down.sql"), "utf8")); await pg.exec(readFileSync(join(import.meta.dir, "../../../supabase/rollbacks/20261205174329_publication_gc_origin.down.sql"), "utf8")); }
   if ((await pg.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174328_publication_azure_namespace.sql'")).rows.length)
