@@ -87,8 +87,10 @@ the receipt. The hosted issuer's authority needs its own policy review.
   are idle or direct admission is disabled.
   The existing buffered GC Lambda runs the drain on its minute schedule with
   `INGEST_DIRECT_TURNS_FENCE_DRAIN=true`. This separate default-off mode reuses
-  the Lambda's ingest SQL login. Each pass claims at most five handoffs and
-  spends at most ten seconds draining them. The receiver requires a fresh
+  the Lambda's ingest SQL login. Buffered GC runs first with its full budget.
+  The drain claims at most five handoffs and uses at most ten seconds of the
+  remaining time. A deferred or failed drain reports `DirectTurnFenceHealthy=0`
+  independently of the buffered GC health metric. The receiver requires a fresh
   checkpoint for its physical origin and schema generation. Keep the drain,
   publication collector, and re-arm sweeper running during a write stop.
   The drain and direct write admission both require a separately reviewed IAM grant.

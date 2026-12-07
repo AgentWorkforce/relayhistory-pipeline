@@ -364,7 +364,7 @@
     "HealthyAlarm": {
       "Type": "AWS::CloudWatch::Alarm",
       "Properties": {
-        "AlarmDescription": "Armed buffered GC or direct turn fence drain must report healthy completion every minute.",
+        "AlarmDescription": "Alarm on buffered GC health, or direct turn fence drain health in drain-only mode.",
         "Namespace": "96Bulls/BufferedGc",
         "MetricName": "Healthy",
         "Dimensions": [

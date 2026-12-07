@@ -2,14 +2,14 @@ import {afterEach,beforeEach,expect,spyOn,test} from 'bun:test';
 import {BufferedGcDiagnostics,BufferedGcError,bufferedGcTick,collectBufferedTicket,sqlBufferedGcLedger} from '../buffered-gc.ts';
 import {directTurnFenceDrainEnabled,runBufferedGcJob,type GcJobOverrides} from '../buffered-gc-job.ts';
 import {handler} from '../buffered-gc-lambda.ts';
-import {SemanticPostgresExecutor} from '../../search-features/semantic-copy-postgres.ts';
+import {SemanticPostgresExecutor,type SemanticQueryContext} from '../../search-features/semantic-copy-postgres.ts';
 import {derivedSchemaAssets} from '../../session-pipeline/derived-schema.ts';
 import type {BufferedGcTicket} from '../buffered-protocol.ts';
 
 const uuid=(n:number)=>'00000000-0000-4000-8000-'+String(n).padStart(12,'0');
 const ticket=():BufferedGcTicket=>({key:'96bulls/synthetic/buffered-batches/v1/ws=w/m=srv_'+'0'.repeat(32)+'/b='+'1'.repeat(32)+'-'+'2'.repeat(16)+'-'+'3'.repeat(32)+'.staged.ndjson.zst',sha256:'a'.repeat(64),bytes:10,groupOrdinals:[[0]],stageToken:uuid(1),claimToken:uuid(2),leaseToken:uuid(3),rowVersion:'2',resetEpoch:'0',receiptState:'acknowledged',phase:'cleanup',cleanupState:'retired',keepOrdinals:[],keepGroupIndexes:[]});
 const ACCOUNT='111122223333',REF='abcdefghijklmnopqrst';
-const env={INGEST_GC_AWS_ACCOUNT_ID:ACCOUNT,INGEST_GC_SUPABASE_PROJECT_REF:REF,AWS_REGION:'us-east-1',HOOPDB_DB_MODE:'supabase',INGEST_GC_BUCKET:'synthetic-bucket',INGEST_GC_KMS_KEY_ARN:`arn:aws:kms:us-east-1:${ACCOUNT}:key/11111111-1111-4111-8111-111111111111`,INGEST_GC_SECRET_ARN:`arn:aws:secretsmanager:us-east-1:${ACCOUNT}:secret:96bulls/prod/buffered-gc-abcdef`,INGEST_GC_EXPECT_GENERATION:'a'.repeat(64)};
+const env={INGEST_GC_AWS_ACCOUNT_ID:ACCOUNT,INGEST_GC_SUPABASE_PROJECT_REF:REF,AWS_REGION:'us-east-1',HOOPDB_DB_MODE:'supabase',INGEST_GC_BUCKET:'synthetic-bucket',INGEST_GC_KMS_KEY_ARN:`arn:aws:kms:us-east-1:${ACCOUNT}:key/11111111-1111-4111-8111-111111111111`,INGEST_GC_SECRET_ARN:`arn:aws:secretsmanager:us-east-1:${ACCOUNT}:secret:96bulls/prod/buffered-gc-abcdef`,INGEST_GC_EXPECT_GENERATION:'a'.repeat(64),INGEST_GC_BATCH_LIMIT:'5'};
 const privateMarker='synthetic-private-diagnostic-canary';
 const url=`postgresql://bulls96_session_ingest.${REF}:${privateMarker}@aws-0-us-east-1.pooler.supabase.com:5432/postgres?sslmode=require`;
 const assets=async()=>({expected:{names:['synthetic'],generation:env.INGEST_GC_EXPECT_GENERATION},verifiers:{searchWorker:'SELECT 1;',tokenVerifier:'SELECT 2;',ingestSeeder:'SELECT 3;',ingest:'SELECT 4;'}});
@@ -23,13 +23,14 @@ beforeEach(()=>{
  const fetcher=spyOn(globalThis,'fetch').mockImplementation(async()=>{throw Error('network forbidden')});restore.push(()=>fetcher.mockRestore());
 });
 afterEach(()=>{for(const reset of restore.reverse())reset();restore=[]});
-function queries(failAt?:string,failure=error()){
+function queries(failAt?:string,failure=error(),onCall?:(phase:string,context:SemanticQueryContext)=>void|Promise<void>){
  const calls:string[]=[];
- const query=spyOn(SemanticPostgresExecutor.prototype,'queryBounded').mockImplementation(async(sql:string)=>{
+ const query=spyOn(SemanticPostgresExecutor.prototype,'queryBounded').mockImplementation(async(sql:string,_args:unknown[]|undefined,context:SemanticQueryContext)=>{
   calls.push(sql);
   const phase=sql.startsWith('SELECT current_user')?'role_check':sql.startsWith('SET LOCAL hoopdb.db_mode')?'readiness':sql.includes('ingest_buffer_gc_claim')?'claim':
     sql.includes('ingest_direct_turn_fanout_claim')?'fanout':sql.includes('ingest_direct_turn_fanout_checkpoint')?'checkpoint':'other';
   if(phase===failAt)throw failure;
+  await onCall?.(phase,context);
   return {rows:phase==='role_check'?[{me:'bulls96_session_ingest',session:'bulls96_session_ingest'}]:
     phase==='claim'?[{result:{tickets:[]}}]:phase==='fanout'?[{jobs:[]}]:phase==='checkpoint'?[{ready:true}]:[]};
  });restore.push(()=>query.mockRestore());return calls;
@@ -37,6 +38,11 @@ function queries(failAt?:string,failure=error()){
 function factories(end:()=>Promise<void>=async()=>{}):GcJobOverrides{
  return {assets,secret:async()=>JSON.stringify({hoopdb_url:url}),pool:()=>({options:{connectionTimeoutMillis:1000},on(){},end} as never),store:()=>({} as never),eraser:()=>({} as never)};
 }
+const cleanupClaims=(calls:string[])=>calls.flatMap((sql)=>{
+ const claim=/^SELECT sessions\.(ingest_buffer_gc_claim|ingest_direct_turn_fanout_claim)\(/.exec(sql);
+ return claim ? [claim[1]] : [];
+});
+const bufferedClaims=Array<string>(5).fill('ingest_buffer_gc_claim');
 
 test('the fence drain requires exact opt-in and can run without buffered GC', async () => {
  for (const flag of [undefined, "false", "1", "TRUE", " true"]) {
@@ -51,12 +57,35 @@ test('the fence drain requires exact opt-in and can run without buffered GC', as
  expect(calls.some(s=>s.includes('ingest_buffer_gc_claim'))).toBe(false);
 });
 
-test('a fence drain failure leaves buffered GC running and reports an unhealthy count', async () => {
- const calls=queries('fanout');
- expect(await runBufferedGcJob({...env,INGEST_DIRECT_TURNS_FENCE_DRAIN:"true"},factories()))
+test('a timed out fence drain preserves the completed buffered tick', async () => {
+ const now=spyOn(Date,'now').mockReturnValue(1000);restore.push(()=>now.mockRestore());
+ let fanoutContext:SemanticQueryContext|undefined;
+ let claims=0;
+ const calls=queries(undefined,undefined,async(phase,context)=>{
+  if(phase==='claim'&&++claims===bufferedClaims.length)now.mockReturnValue(5980);
+  if(phase==='fanout'){
+   fanoutContext=context;
+   await new Promise<never>((_,reject)=>{
+    context.signal.addEventListener('abort',()=>reject(context.signal.reason),{once:true});
+   });
+  }
+ });
+ expect(await runBufferedGcJob({...env,INGEST_GC_BUDGET_MS:'5000',INGEST_DIRECT_TURNS_FENCE_DRAIN:'true'},factories()))
    .toEqual({examined:0,finished:0,deferred:0,directTurnFences:0,directTurnFenceFailures:1});
- expect(calls.some(s=>s.includes('ingest_direct_turn_fanout_checkpoint'))).toBe(false);
- expect(calls.some(s=>s.includes('ingest_buffer_gc_claim'))).toBe(true);
+ expect(cleanupClaims(calls)).toEqual([...bufferedClaims,'ingest_direct_turn_fanout_claim']);
+ expect(fanoutContext?.deadline).toBe(6000);
+ expect(fanoutContext?.signal.reason).toMatchObject({name:'TimeoutError'});
+});
+
+test('the drain is deferred when buffered GC uses the remaining job budget', async () => {
+ const now=spyOn(Date,'now').mockReturnValue(1000);restore.push(()=>now.mockRestore());
+ let claims=0;
+ const calls=queries(undefined,undefined,(phase)=>{
+  if(phase==='claim'&&++claims===bufferedClaims.length)now.mockReturnValue(6000);
+ });
+ expect(await runBufferedGcJob({...env,INGEST_GC_BUDGET_MS:'5000',INGEST_DIRECT_TURNS_FENCE_DRAIN:'true'},factories()))
+   .toEqual({examined:0,finished:0,deferred:0,directTurnFences:0,directTurnFenceFailures:1});
+ expect(cleanupClaims(calls)).toEqual(bufferedClaims);
 });
 
 test('phase is invocation-owned, finite, ignores hostile error metadata and survives normal cleanup',()=>{
@@ -130,9 +159,9 @@ test('tick still defers known collect errors and fails every claim error; all cl
  const e=new BufferedGcError('sql_57014');ledger.claim=async()=>{throw e};
  await expect(bufferedGcTick(deps,2)).rejects.toBe(e);d.capture(e);expect(d.failurePhase(e)).toBe('claim');
 });
-async function handlerEnv(){
+async function handlerEnv({buffered=true,direct=false}={}){
  const generation=(await derivedSchemaAssets()).expected.generation;
- for(const [key,value]of Object.entries({...env,INGEST_GC_EXPECT_GENERATION:generation,INGEST_GC_ENABLED:'true'})){
+ for(const [key,value]of Object.entries({...env,INGEST_GC_EXPECT_GENERATION:generation,INGEST_GC_ENABLED:String(buffered),INGEST_DIRECT_TURNS_FENCE_DRAIN:String(direct)})){
   const old=process.env[key];process.env[key]=value;restore.push(()=>{if(old===undefined)delete process.env[key];else process.env[key]=old});
  }
  const f=spyOn(globalThis,'fetch').mockImplementation(async()=>new Response(JSON.stringify({SecretString:JSON.stringify({hoopdb_url:url})})));restore.push(()=>f.mockRestore());return f;
@@ -150,6 +179,25 @@ test('successful handler keeps the old return/count shape without a failure phas
  const fetcher=await handlerEnv();queries();const logs:string[]=[];const log=spyOn(console,'log').mockImplementation((s:string)=>logs.push(s));restore.push(()=>log.mockRestore());
  expect(await handler()).toEqual({enabled:true,examined:0,finished:0,deferred:0});
  const entry=JSON.parse(logs.at(-1)!);expect(entry).toMatchObject({Healthy:1,examined:0,finished:0,deferred:0});expect(entry.GcPhase).toBeUndefined();expect(fetcher).toHaveBeenCalledTimes(1);
+});
+test('actual handler reports Healthy when a G6 drain throws after buffered GC',async()=>{
+ await handlerEnv({direct:true});
+ const calls=queries('fanout'),logs:string[]=[];
+ const log=spyOn(console,'log').mockImplementation((s:string)=>logs.push(s));restore.push(()=>log.mockRestore());
+ expect(await handler()).toEqual({enabled:true,examined:0,finished:0,deferred:0,directTurnFences:0,directTurnFenceFailures:1});
+ expect(cleanupClaims(calls)).toEqual([...bufferedClaims,'ingest_direct_turn_fanout_claim']);
+ const entry=JSON.parse(logs.at(-1)!);
+ expect(entry).toMatchObject({Healthy:1,DirectTurnFenceHealthy:0,directTurnFenceFailures:1});
+ expect(entry._aws.CloudWatchMetrics[0].Metrics).toContainEqual({Name:'DirectTurnFenceHealthy',Unit:'Count'});
+ expect(logs.at(-1)).not.toContain(privateMarker);
+});
+test('drain-only handler reports unhealthy when its only cleanup step throws',async()=>{
+ await handlerEnv({buffered:false,direct:true});
+ const calls=queries('fanout'),logs:string[]=[];
+ const log=spyOn(console,'log').mockImplementation((s:string)=>logs.push(s));restore.push(()=>log.mockRestore());
+ expect(await handler()).toMatchObject({enabled:true,directTurnFenceFailures:1});
+ expect(cleanupClaims(calls)).toEqual(['ingest_direct_turn_fanout_claim']);
+ expect(JSON.parse(logs.at(-1)!)).toMatchObject({Healthy:0,DirectTurnFenceHealthy:0});
 });
 test('default-off handler does not accept invocation phase/factory controls or emit telemetry',async()=>{
  const old=process.env.INGEST_GC_ENABLED;delete process.env.INGEST_GC_ENABLED;restore.push(()=>{if(old!==undefined)process.env.INGEST_GC_ENABLED=old});

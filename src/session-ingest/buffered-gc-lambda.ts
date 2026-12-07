@@ -6,16 +6,21 @@ export function gcEnabled(env:NodeJS.ProcessEnv):boolean{
 }
 export async function handler(_event:unknown={},_context?:unknown){
  const buffered = gcEnabled(process.env);
- if(!buffered && !directTurnFenceDrainEnabled(process.env))return{enabled:false};
+ const direct = directTurnFenceDrainEnabled(process.env);
+ if(!buffered && !direct)return{enabled:false};
  const diagnostics=new BufferedGcDiagnostics();
  const name=process.env.AWS_LAMBDA_FUNCTION_NAME??"buffered-gc";
+ const metrics=[{Name:"Healthy",Unit:"Count"},...(direct?[{Name:"DirectTurnFenceHealthy",Unit:"Count"}]:[])];
  const metric=(healthy:number,counts:Record<string,number>,phase?:BufferedGcPhase)=>console.log(JSON.stringify({
-  _aws:{Timestamp:Date.now(),CloudWatchMetrics:[{Namespace:"96Bulls/BufferedGc",Dimensions:[["FunctionName"]],Metrics:[{Name:"Healthy",Unit:"Count"}]}]},
-  FunctionName:/^[A-Za-z0-9_-]{1,64}$/.test(name)?name:"buffered-gc",Healthy:healthy,...counts,...(phase?{GcPhase:phase}:{})}));
+  _aws:{Timestamp:Date.now(),CloudWatchMetrics:[{Namespace:"96Bulls/BufferedGc",Dimensions:[["FunctionName"]],Metrics:metrics}]},
+  FunctionName:/^[A-Za-z0-9_-]{1,64}$/.test(name)?name:"buffered-gc",Healthy:healthy,
+  ...(direct?{DirectTurnFenceHealthy:Number(counts.directTurnFenceFailures===0)}:{}),
+  ...counts,...(phase?{GcPhase:phase}:{})}));
  try{
   const {runBufferedGcJob}=await import("./buffered-gc-job.ts");
   const result=await runBufferedGcJob(process.env,{},diagnostics,buffered);
-  metric(result.directTurnFenceFailures ? 0 : 1,result);return{enabled:true,...result};
+  const healthy=buffered || ("directTurnFenceFailures" in result && result.directTurnFenceFailures===0);
+  metric(Number(healthy),result);return{enabled:true,...result};
  }catch(e){
   const code=typeof(e as any)?.code==="string"&&/^[A-Za-z0-9_]{1,64}$/.test((e as any).code)?(e as any).code:"gc_failed";
   metric(0,{failed:1},diagnostics.failurePhase(e));throw Error("buffered_gc_"+code);
