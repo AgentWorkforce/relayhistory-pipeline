@@ -46,7 +46,8 @@ import { largeReadJobState, routeLargeRead } from "./large-read-worker.ts";
  * open `search-index` jobs, settling each through settle_search_job_v1, then (time permitting) one extra probe of a
  * held scope (claim_search_probe_v1, fleet-bucket bounded); the {"searchJobs": true} schedule optionally calls the
  * probes and runs the ordinary passes first, then calls the runtime-only work_group_evidence_catch_up_v1 when
- * SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED is exactly "true" and time remains. The catch-up limit is 1-500 (default 100), and
+ * SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED is exactly "true" and time remains. The catch-up enqueue limit is 1-500
+ * (default 100), with a fixed 16-candidate retry headroom capped by the same server maximum, and
  * the RPC can only enqueue existing managed search jobs for persisted, unready bootstrap members. Those four RPCs
  * are its only search SQL. Hosted
  * once-a-minute recovery of held scopes depends on that schedule rule being provisioned and enabled (its own go). SEARCH_WAKE_ENQUEUE=1 (only "1"; default off)

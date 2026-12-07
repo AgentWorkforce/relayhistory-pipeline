@@ -117,7 +117,7 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
     expect(Number.isFinite(Date.parse(jobs[0]!.at))).toBe(true);
   }, 180_000);
 
-  test("two concurrent calls coalesce to one same-epoch job, and both client and server enforce the hard cap", async () => {
+  test("two concurrent calls coalesce to one same-epoch job, and both client and server enforce the hard enqueue cap", async () => {
     await resetMarked();
     await asRuntime(async () => {
       const [a, b] = await Promise.all([
@@ -235,8 +235,13 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
     )).rows).toEqual([{ jobs: 0, letters: 1 }]);
   }, 180_000);
 
-  test("a skipped candidate rotates so a healthy scope reaches a limit-one page on the next transaction", async () => {
+  test("known-invalid rows stay outside the cap despite interleaved write transactions", async () => {
     await resetMarked();
+    await db.query(
+      `DELETE FROM sessions.work_group_evidence_bootstrap_members
+        WHERE (org_id,workspace_id,harness,session_id)=($1,$2,$3,$4)`,
+      [head.scope.orgId, head.scope.workspaceId, head.scope.harness, head.scope.canonicalSessionId],
+    );
     const invalid = await addTrustedMarked("invalid-epoch");
     await db.query(
       `UPDATE sessions.session_directory
@@ -245,12 +250,19 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
       [head.scope.orgId, head.scope.workspaceId, head.scope.harness, "invalid-epoch"],
     );
     const healthy = await addTrustedMarked("healthy-after-skip");
+    await db.exec("CREATE TEMP TABLE IF NOT EXISTS catch_up_xid_noise(n bigint)");
 
-    const first = await asRuntime(() => catchUpWorkGroupEvidence(db, 1));
-    const second = await asRuntime(() => catchUpWorkGroupEvidence(db, 1));
-    expect(first.visited + second.visited).toBe(2);
-    expect(first.enqueued + second.enqueued).toBe(1);
-    expect(first.skipped + second.skipped).toBe(1);
+    const calls = [];
+    for (let n = 0; n < 4; n++) {
+      calls.push(await asRuntime(() => catchUpWorkGroupEvidence(db, 1)));
+      await db.query("INSERT INTO catch_up_xid_noise VALUES($1)", [n]);
+    }
+    expect(calls).toEqual([
+      { visited: 1, enqueued: 1, skipped: 0 },
+      { visited: 0, enqueued: 0, skipped: 0 },
+      { visited: 0, enqueued: 0, skipped: 0 },
+      { visited: 0, enqueued: 0, skipped: 0 },
+    ]);
     expect((await db.query<{ work_key: string }>(
       "SELECT work_key FROM sessions.pipeline_jobs WHERE stage='search-index'",
     )).rows).toEqual([{ work_key: healthy.workKey }]);
@@ -258,6 +270,37 @@ describe("hosted work-group evidence catch-up runtime boundary", () => {
       "SELECT count(*)::int AS count FROM sessions.pipeline_jobs WHERE work_key=$1",
       [invalid.workKey],
     )).rows).toEqual([{ count: 0 }]);
+  }, 180_000);
+
+  test("a candidate that loses managed authority uses bounded retry headroom instead of pinning a limit-one call", async () => {
+    await resetMarked();
+    const trusted = await addTrustedMarked("trusted-after-authority-loss");
+    await db.query(
+      `UPDATE sessions.work_group_evidence_bootstrap_members
+          SET created_at=CASE WHEN session_id=$1 THEN '2026-01-01T00:00:00Z'::timestamptz
+                              ELSE '2026-01-02T00:00:00Z'::timestamptz END`,
+      [head.scope.canonicalSessionId],
+    );
+    const generation = (await db.query<{ generation: string }>(
+      "SELECT generation::text FROM sessions.ingest_publication_heads WHERE current_key=$1",
+      [head.key],
+    )).rows[0]!.generation;
+    await db.query(
+      "UPDATE sessions.ingest_publication_generations SET state='retired' WHERE generation=$1::uuid",
+      [generation],
+    );
+    try {
+      expect(await asRuntime(() => catchUpWorkGroupEvidence(db, 1)))
+        .toEqual({ visited: 2, enqueued: 1, skipped: 1 });
+      expect((await db.query<{ work_key: string }>(
+        "SELECT work_key FROM sessions.pipeline_jobs WHERE stage='search-index'",
+      )).rows).toEqual([{ work_key: trusted.workKey }]);
+    } finally {
+      await db.query(
+        "UPDATE sessions.ingest_publication_generations SET state='live' WHERE generation=$1::uuid",
+        [generation],
+      );
+    }
   }, 180_000);
 
   test("a persistently unclocked managed scope does not consume the cap ahead of a healthy trusted import", async () => {

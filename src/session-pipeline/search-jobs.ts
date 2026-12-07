@@ -57,6 +57,7 @@ export const SEARCH_CATCHUP_DEFAULT_PAGE = 500;
 /** Hosted evidence catch-up: conservative default and the RPC's hard per-call cap. */
 export const SEARCH_JOBS_EVIDENCE_CATCH_UP_DEFAULT_LIMIT = 100;
 export const SEARCH_JOBS_EVIDENCE_CATCH_UP_MAX_LIMIT = 500;
+export const SEARCH_JOBS_EVIDENCE_CATCH_UP_RETRY_HEADROOM = 16;
 /** The server's lease (claim_search_jobs_v1); a worker that dies leaves its rows to be reclaimed after it. Mirrors SQL. */
 export const SEARCH_JOB_LEASE_SECONDS = 300;
 /** `scope_busy`: retried after this short delay (coalesced into the one row). */
@@ -317,7 +318,9 @@ export interface EvidenceCatchUpSummary {
  * Hosted runtime boundary for an explicit work-group evidence bootstrap page.
  * The SECURITY DEFINER RPC selects only persisted bootstrap members that are
  * still unready and performs the normal managed or trusted-import enqueue. The
- * runtime never receives table DML or access to the owner-only catchUpTick below.
+ * limit caps enqueues; the server may inspect a fixed bounded retry headroom
+ * when a candidate loses authority during revalidation. The runtime never
+ * receives table DML or access to the owner-only catchUpTick below.
  */
 export async function catchUpWorkGroupEvidence(
   sql: SqlExecutor,
@@ -335,8 +338,11 @@ export async function catchUpWorkGroupEvidence(
     enqueued: Number(row.enqueued),
     skipped: Number(row.skipped),
   };
+  const maxVisited = Math.min(SEARCH_JOBS_EVIDENCE_CATCH_UP_MAX_LIMIT,
+    limit + SEARCH_JOBS_EVIDENCE_CATCH_UP_RETRY_HEADROOM);
   if (rows.length !== 1 || !summary || !Object.values(summary).every((n) => Number.isSafeInteger(n) && n >= 0)
-      || summary.visited > limit || summary.enqueued + summary.skipped !== summary.visited)
+      || summary.visited > maxVisited || summary.enqueued > limit
+      || summary.enqueued + summary.skipped !== summary.visited)
     throw new Error("work group evidence catch-up: invalid RPC response");
   return summary;
 }

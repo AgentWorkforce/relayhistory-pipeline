@@ -4,7 +4,9 @@
 -- import, when the explicit evidence bootstrap marked that directory row not
 -- ready. It never reopens the same epoch after its dead-letter boundary. It
 -- does not mark rows, clear membership, project evidence, or mutate any other
--- table. The Lambda mode and its schedule remain default-off in code.
+-- table. p_limit caps enqueues; a fixed sixteen-candidate retry headroom lets
+-- a healthy scope progress past authority races while the total scan remains
+-- capped at 500. The Lambda mode and its schedule remain default-off in code.
 
 CREATE FUNCTION sessions.work_group_evidence_catch_up_v1(p_limit integer)
 RETURNS TABLE (visited integer, enqueued integer, skipped integer)
@@ -137,17 +139,22 @@ BEGIN
           HAVING count(*)>0 AND count(*)=count(a.published_at)
         ) AS clocks ON live.managed
     ), eligible AS MATERIALIZED (
-      SELECT projected.*,
-             row_number() OVER (
-               ORDER BY projected.created_at,projected.run_id,projected.member_no,
-                        projected.org_id,projected.workspace_id,
-                        projected.harness,projected.session_id
-             ) - 1 AS ordinal,
-             count(*) OVER () AS candidate_count
+      SELECT projected.*
         FROM projected
-       WHERE (NOT projected.managed
-              OR (projected.current_key IS NOT NULL
-                  AND projected.managed_publication_time IS NOT NULL))
+       WHERE projected.epoch BETWEEN 0 AND 9007199254740991
+         AND position(chr(31) IN concat(projected.org_id,
+                                         projected.workspace_id,
+                                         projected.harness,
+                                         projected.session_id))=0
+         AND CASE WHEN projected.managed THEN
+               projected.current_key IS NOT NULL
+               AND projected.pointer_revision BETWEEN 1 AND 9007199254740991
+               AND projected.managed_publication_time IS NOT NULL
+             ELSE
+               projected.pointer_at IS NOT NULL
+               AND projected.trace_id IS NOT NULL
+               AND projected.trace_id<>'00000000-0000-0000-0000-000000000000'::uuid
+             END
          AND NOT EXISTS (
            SELECT 1 FROM sessions.pipeline_jobs AS j
             WHERE j.stage='search-index'
@@ -163,18 +170,13 @@ BEGIN
     )
     SELECT eligible.*
       FROM eligible
-     -- Distinct transactions advance the starting point through a stable
-     -- candidate set. A scope whose authority is temporarily unavailable can
-     -- therefore be retried without pinning every healthy scope behind it,
-     -- and the bound remains exactly p_limit with no retry-state DML.
-     ORDER BY mod(
-                eligible.ordinal
-                - mod(txid_current(),eligible.candidate_count)
-                + eligible.candidate_count,
-                eligible.candidate_count
-              ),
-              eligible.ordinal
-     LIMIT least(p_limit,500)
+     ORDER BY eligible.created_at,eligible.run_id,eligible.member_no,
+              eligible.org_id,eligible.workspace_id,
+              eligible.harness,eligible.session_id
+     -- p_limit caps enqueues. Sixteen extra candidates are a fixed retry
+     -- budget for authority races between discovery and the fresh lock; they
+     -- add no cursor/state DML and the absolute server-side scan cap stays 500.
+     LIMIT least(500,p_limit+16)
   LOOP
     v_visited := v_visited + 1;
     IF candidate.epoch NOT BETWEEN 0 AND 9007199254740991
@@ -393,6 +395,7 @@ BEGIN
            OR object_not_in_prerequisite_state OR raise_exception THEN
         v_skipped := v_skipped + 1;
     END;
+    EXIT WHEN v_enqueued>=p_limit;
   END LOOP;
 
   RETURN QUERY SELECT v_visited,v_enqueued,v_skipped;

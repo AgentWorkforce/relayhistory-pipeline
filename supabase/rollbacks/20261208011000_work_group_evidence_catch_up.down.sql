@@ -22,7 +22,7 @@ BEGIN
     FROM sessions.__96bulls_migrations
    WHERE name = 'upstream:20261208011000_work_group_evidence_catch_up.sql'
    FOR UPDATE;
-  IF NOT FOUND OR v_sha <> '0c8e4995e1933cc1d6eca4fb169e714dfb346d26136f3369c12726807432ac6b' THEN
+  IF NOT FOUND OR v_sha <> 'bdd3f5ffc494e545dbf5ae99e4df0d2ed6757fe9b2bf9b8a1b082c0634e27761' THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='work group evidence catch-up: own applied checksum required';
   END IF;
 END
@@ -32,5 +32,5 @@ DROP FUNCTION sessions.work_group_evidence_catch_up_v1(integer);
 
 DELETE FROM sessions.__96bulls_migrations
  WHERE name = 'upstream:20261208011000_work_group_evidence_catch_up.sql'
-   AND sha256 = '0c8e4995e1933cc1d6eca4fb169e714dfb346d26136f3369c12726807432ac6b';
+   AND sha256 = 'bdd3f5ffc494e545dbf5ae99e4df0d2ed6757fe9b2bf9b8a1b082c0634e27761';
 COMMIT;
