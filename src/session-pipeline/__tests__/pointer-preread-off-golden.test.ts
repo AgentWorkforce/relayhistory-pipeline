@@ -1,17 +1,19 @@
 /**
- * SESSION_POINTER_PREREAD_ENABLED unset must leave the pointer stage byte-identical to the base commit: every
+ * SESSION_POINTER_PREREAD_ENABLED unset must preserve the pointer stage's historical trace: every
  * object-store call, every SQL statement (with its parameters, normalized for trace ids), whether each ran inside
  * the scope lock, the batch results and the stage's log records, for a put, the same put again, a newer revision,
  * a moved session, a move in progress and a delete, compared to a golden captured at the base commit before the
- * pre-read existed (pointer-lock-harness.ts).
+ * pre-read existed (pointer-lock-harness.ts). The one explicitly checked exception is the later reviewed
+ * provider-bound delete fence (1d87a14a / 6ca20e50): this S3 reader adds its provider to the tombstone SQL.
+ * All other calls, parameters, lock placement, results and logs still compare exactly.
  *
- * Regenerate (only on purpose, from the base commit):
- *   UPDATE_POINTER_PREREAD_OFF_GOLDEN=1 bun test ./src/session-pipeline/__tests__/pointer-preread-off-golden.test.ts
+ * The checked-in golden remains the original base capture. Reproduce it only in that historical checkout;
+ * never regenerate it from this implementation and silently absorb unrelated behavior changes.
  *
  * Synthetic, secret-free data only.
  */
 import { afterEach, expect, test } from "bun:test";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { objectKey } from "../../shared/vendor.ts";
 import { loc, pointerRig } from "./pointer-lock-harness.ts";
@@ -82,13 +84,34 @@ async function record(): Promise<Record<string, Entry>> {
   return out;
 }
 
-test("pointer pre-read unset: object-store calls, SQL, lock placement, results and logs equal the base commit's golden", async () => {
+test("pointer pre-read unset: historical trace is unchanged except the reviewed S3 delete provider fence", async () => {
+  if (process.env.UPDATE_POINTER_PREREAD_OFF_GOLDEN === "1")
+    throw new Error("The historical golden is immutable here; reproduce it only in its original base checkout");
   const got = await record();
-  if (process.env.UPDATE_POINTER_PREREAD_OFF_GOLDEN === "1") writeFileSync(GOLDEN, JSON.stringify(got, null, 1) + "\n");
   const golden = JSON.parse(readFileSync(GOLDEN, "utf8")) as Record<string, Entry>;
+  const expected = structuredClone(golden);
+  const calls = expected["delete (no sibling left)"]!.calls as unknown[];
+  type SqlCall = { at: "lock"; kind: "sql"; detail: { sql: string; params: unknown[] } };
+  const deletion = calls[97] as SqlCall;
+  // Check the exact original shape before admitting this single security change. This is not SQL normalization.
+  expect(deletion).toEqual({
+    at: "lock",
+    kind: "sql",
+    detail: {
+      sql: "UPDATE sessions.session_index SET deleted_at = now(), indexed_at = now() WHERE org_id = $1 AND workspace_id = $2 AND harness = $3 AND session_id = $4 AND machine_id = $5 AND manifest_key = $6 RETURNING 1",
+      params: ["org_1", "ws_1", "claude", "sess_1", "srv_bb", "96bulls/org_1/v1/ws=ws_1/m=srv_bb/h=claude/d=2026/10/31/s=sess_1/manifest.json"],
+    },
+  });
+  calls[97] = {
+    ...deletion,
+    detail: {
+      sql: "UPDATE sessions.session_index SET deleted_at = now(), indexed_at = now() WHERE org_id = $1 AND workspace_id = $2 AND harness = $3 AND session_id = $4 AND machine_id = $5 AND manifest_key = $6 AND storage_provider = $7 RETURNING 1",
+      params: [...deletion.detail.params, "s3"],
+    },
+  };
   expect(Object.keys(got)).toEqual(Object.keys(golden));
-  for (const k of Object.keys(golden)) expect(got[k]).toEqual(golden[k]!);
-  // The golden shows today's problem: object-store calls inside the lock (the reads, and the probe on delete).
+  for (const k of Object.keys(golden)) expect(got[k]).toEqual(expected[k]!);
+  // The historical trace includes object-store calls inside the lock (the reads, and the probe on delete).
   const inLock = (k: string) => ((golden[k]!.calls as Array<{ at: string; kind: string }>).filter((c) => c.at === "lock" && c.kind.startsWith("s3.")).length);
   expect(inLock("put revision 1")).toBeGreaterThan(0);
   expect(inLock("delete (no sibling left)")).toBeGreaterThan(90);

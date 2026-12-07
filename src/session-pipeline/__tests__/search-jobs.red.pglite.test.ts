@@ -316,7 +316,7 @@ describe("R6: closed stage surfaces and the consumer wiring (design §7, §3.3, 
       return [f, { stages, handlerKeys }];
     }));
     // Fixture soundness: the scan finds the indexer worker and reads its stage list and its handler keys.
-    expect(registrations["src/hoopdb/indexer.ts"]).toEqual({ stages: ["object-landed", "session-indexed", "backfill-activation"], handlerKeys: ["backfill-activation"] });
+    expect(registrations["src/hoopdb/indexer.ts"]).toEqual({ stages: ["object-landed", "session-indexed", "backfill-activation"], handlerKeys: ["object-landed", "session-indexed", "backfill-activation"] });
     expect(Object.keys(registrations).length).toBeGreaterThanOrEqual(2);
     for (const [f, r] of Object.entries(registrations)) {
       expect({ f, stage: r.stages.includes(STAGE) }).toEqual({ f, stage: false });

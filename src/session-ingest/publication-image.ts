@@ -20,7 +20,8 @@ const bytesSha=(bytes:Uint8Array)=>createHash("sha256").update(bytes).digest("he
 const enc=new TextEncoder(),dec=new TextDecoder();
 const refused=(code:string)=>Object.assign(Error(code),{code});
 /** The stamped provider must be one the read API can select; anything else would publish an unreadable row. */
-const assertTargetProvider=(target:PublicationTarget)=>{if(target.provider!=="s3"&&target.provider!=="gcs")throw refused("publication_target_provider_invalid");};
+const PUBLISHABLE_PROVIDERS:ReadonlySet<string>=new Set(["s3","gcs","azure"]);
+const assertTargetProvider=(target:PublicationTarget)=>{if(!PUBLISHABLE_PROVIDERS.has(target.provider))throw refused("publication_target_provider_invalid");};
 const rawDigest=(value:unknown)=>typeof value==="string"?value.replace(/^\\x/,""):"";
 export interface PreparedPublicationImage {
  spec:PublicationImageSpec;manifest:ManifestV1;body:Uint8Array;head:PublicationHead;

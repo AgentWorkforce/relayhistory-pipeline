@@ -15,9 +15,13 @@
  *                          (AWS_LAMBDA_FUNCTION_NAME set).
  *   LOCKER_PROVIDER=azure  Azure Blob, Shared Key: LOCKER_AZURE_ACCOUNT, LOCKER_AZURE_ACCOUNT_KEY (secret
  *                          store), container LOCKER_BUCKET, optional LOCKER_ENDPOINT (e.g. Azurite).
+ *                          Or LOCKER_AZURE_AUTH=sas-socket: an expiring container SAS leased over the pod-local
+ *                          Unix socket LOCKER_AZURE_SAS_SOCKET (azure-sas-socket.ts), with NO account key present;
+ *                          own-Locker callers only (vendored pipeline routes refuse it), no presign.
  * Neither takes LOCKER_ACCESS_KEY_ID/LOCKER_SECRET_ACCESS_KEY. Errors never echo a setting's value.
  */
 import { isAbsolute, normalize } from "node:path";
+import { azureAuthMode, pickAzureCredentialSource, type AzureAuthMode, type AzureCredentialSource } from "./azure-credential.ts";
 
 export type LockerProvider = "s3" | "gcs" | "fs" | "azure";
 
@@ -121,6 +125,26 @@ export function assertLockerSelection(env: NodeJS.ProcessEnv = process.env): voi
   if (provider === "fs" || provider === "azure") assertSelfhostLocker(provider, env);
 }
 
+/**
+ * LOCKER_AZURE_AUTH: unset / "default" (the chain: LOCKER_AZURE_ACCOUNT_KEY if configured, then LOCKER_AZURE_SAS_SOCKET,
+ * then workload identity, then managed identity; azure-credential.ts), "workload-identity" or "managed-identity" (no key
+ * allowed), "shared-key" (LOCKER_AZURE_ACCOUNT_KEY required) or "sas-socket" (LOCKER_AZURE_SAS_SOCKET). Any other value
+ * is refused; it is never read on another provider.
+ */
+export function azureLockerAuth(env: NodeJS.ProcessEnv): AzureAuthMode {
+  try { return azureAuthMode(env.LOCKER_AZURE_AUTH); }
+  catch { throw new Error("96bulls: LOCKER_AZURE_AUTH must be default, workload-identity, managed-identity, shared-key or sas-socket"); }
+}
+
+/** The credential the Azure Locker's chain selects (no I/O); see azure-credential.ts. */
+export function azureLockerCredentialSource(env: NodeJS.ProcessEnv): AzureCredentialSource {
+  return pickAzureCredentialSource({ mode: azureLockerAuth(env), env, hasAccountKey: !!env.LOCKER_AZURE_ACCOUNT_KEY?.trim(), hasSas: !!env.LOCKER_AZURE_SAS_SOCKET });
+}
+/** An Azure Locker whose credential the Worker-safe vendored adapter cannot use (anything but an account key). */
+export function azureNeedsNodeLocker(env: NodeJS.ProcessEnv): boolean {
+  return lockerProvider(env) === "azure" && azureLockerCredentialSource(env) !== "shared-key";
+}
+
 function assertSelfhostLocker(provider: "fs" | "azure", env: NodeJS.ProcessEnv): void {
   if (env.LOCKER_ACCESS_KEY_ID || env.LOCKER_SECRET_ACCESS_KEY) {
     throw new Error(
@@ -149,10 +173,28 @@ function assertSelfhostLocker(provider: "fs" | "azure", env: NodeJS.ProcessEnv):
   if (!/^(?=.{3,63}$)[a-z0-9]+(?:-[a-z0-9]+)*$/.test(env.LOCKER_BUCKET ?? "")) {
     throw new Error("96bulls: LOCKER_PROVIDER=azure requires LOCKER_BUCKET to be an Azure container name");
   }
-  // Base64, padded to a multiple of 4.
-  const accountKey = env.LOCKER_AZURE_ACCOUNT_KEY?.trim() ?? "";
-  if (!accountKey || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(accountKey)) {
-    throw new Error("96bulls: LOCKER_PROVIDER=azure requires LOCKER_AZURE_ACCOUNT_KEY (base64)");
+  const auth = azureLockerAuth(env);
+  if (auth === "sas-socket") {
+    // An expiring, container-scoped SAS leased per pod over a local Unix socket (azure-sas-socket.ts). Exclusive: no
+    // account key may be present, so nothing can fall back to Shared Key.
+    if (env.LOCKER_AZURE_ACCOUNT_KEY !== undefined && env.LOCKER_AZURE_ACCOUNT_KEY !== "") {
+      throw new Error("96bulls: LOCKER_AZURE_AUTH=sas-socket takes no LOCKER_AZURE_ACCOUNT_KEY");
+    }
+    const socket = env.LOCKER_AZURE_SAS_SOCKET ?? "";
+    if (!isAbsolute(socket) || normalize(socket) !== socket || /[\0\s]/.test(socket)) {
+      throw new Error("96bulls: LOCKER_AZURE_AUTH=sas-socket requires LOCKER_AZURE_SAS_SOCKET (an absolute, normalized path)");
+    }
+  } else {
+    if (env.LOCKER_AZURE_SAS_SOCKET) throw new Error("96bulls: LOCKER_AZURE_SAS_SOCKET needs LOCKER_AZURE_AUTH=sas-socket");
+    const accountKey = env.LOCKER_AZURE_ACCOUNT_KEY?.trim() ?? "";
+    // An explicit Entra mode takes no key, so nothing can silently fall back to Shared Key.
+    if ((auth === "workload-identity" || auth === "managed-identity") && accountKey)
+      throw new Error(`96bulls: LOCKER_AZURE_AUTH=${auth} takes no LOCKER_AZURE_ACCOUNT_KEY`);
+    if (auth === "shared-key" && !accountKey) throw new Error("96bulls: LOCKER_AZURE_AUTH=shared-key requires LOCKER_AZURE_ACCOUNT_KEY (base64)");
+    // Base64, padded to a multiple of 4 (only when a key is configured: the default chain may use an Entra identity).
+    if (accountKey && !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(accountKey)) {
+      throw new Error("96bulls: LOCKER_AZURE_ACCOUNT_KEY must be base64");
+    }
   }
   if (env.LOCKER_ENDPOINT && !trustedAzureEndpoint(env.LOCKER_ENDPOINT)) {
     throw new Error("96bulls: azure LOCKER_ENDPOINT must be an https URL (http only to loopback) with no credentials, query or fragment");

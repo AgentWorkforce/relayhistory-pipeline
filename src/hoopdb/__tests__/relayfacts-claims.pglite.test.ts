@@ -502,7 +502,8 @@ describe("20261105062150 rollback", () => {
       expect(later[0]).toBe(LATER_STEP);
       expect(await message(DOWN)).toContain("a later migration is applied");
       for (let i = later.length - 1; i >= 0; i--) {
-        if (i > 0) expect(await message(laterDown(later[i - 1]!))).toContain("a later migration is applied");
+        // 174327's generated down words it "later migration applied"; every other down "a later migration is applied".
+        if (i > 0) expect(await message(laterDown(later[i - 1]!))).toMatch(/later migration (is )?applied/);
         await db.exec(laterDown(later[i]!));
       }
       expect(await message(read("supabase/rollbacks/20261105062140_staged_output_facts.down.sql"))).toContain("a later migration is applied");

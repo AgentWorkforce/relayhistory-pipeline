@@ -16,6 +16,12 @@ production use. Contact founders@agentrelay.com.
 
 First-party source provenance:
 
+- The optional Azure SAS receiver derives from AgentWorkforce/infra's proof
+  receiver without its proof controller or authority. Its generic encrypted
+  envelope module is copied from AgentWorkforce/layered-agents. Exact source
+  revisions and hashes are in src/azure-sas-receiver/SOURCE.json. No deployed
+  broker or credential grant is included.
+
 - Portions originally developed in AgentWorkforce/relayhistory-cloud, including
   vendored migrations and ported delivery, authentication and raw-chunk modules,
   are distributed under this product's Apache License, Version 2.0. Their SOURCE,

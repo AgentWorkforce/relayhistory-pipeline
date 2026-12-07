@@ -27,7 +27,7 @@ whole table.
 | `alleyoop-courier`, `hoopdb-indexer`, `referee`, `bob-costas`, `session-brief` | Deployment (worker) | `src/<name>/...` | `WORKER_HEALTH_PORT`, default 8081, probes only | `GET /healthz`, `GET /readyz` (`src/shared/worker.ts` `serveHealth`) |
 | `session-read-api` | Deployment (HTTP) | `src/session-read-api/server.ts` | `RELAYHISTORY_READ_API_PORT`, default 8080 | `GET /healthz` (200 `{"ok":true,"enabled":false\|true}`) |
 | `session-publication` | Deployment (worker) | `src/session-ingest/publication-service.ts --continuous` | `WORKER_HEALTH_PORT`, default 8081, probes only | `GET /healthz`, `GET /readyz` (below) |
-| `session-analysis` | Deployment (worker, default off; `SESSION_ANALYSIS_ENABLED=true`) | `src/session-analysis/runner.ts` | `WORKER_HEALTH_PORT`, default 8081, probes only | `GET /healthz`, `GET /readyz`; exits 2 on a refused config. S3 and S3-compatible stores (bundled MinIO via `SESSION_ANALYSIS_S3_ENDPOINT`), Pod Identity or static keys; the bucket must be versioned (startup check); `LOCKER_PROVIDER` unset or `s3`, or `azure` (Azure Blob, Shared Key from a mounted key file; a data-plane versioning probe at startup); gcs and fs are refused pending S3, any other value is refused ([session-analysis-runner.md](session-analysis-runner.md)) |
+| `session-analysis` | Deployment (worker, default off; `SESSION_ANALYSIS_ENABLED=true`) | `src/session-analysis/runner.ts` | `WORKER_HEALTH_PORT`, default 8081, probes only | `GET /healthz`, `GET /readyz`; exits 2 on a refused config. S3 and S3-compatible stores (bundled MinIO via `SESSION_ANALYSIS_S3_ENDPOINT`), Pod Identity or static keys; the bucket must be versioned (startup check); `LOCKER_PROVIDER` unset or `s3`, or `azure` (Azure Blob, credential per `SESSION_ANALYSIS_AZURE_AUTH`: workload or managed identity, or the mounted key file; the identity needs Contributor plus `deleteBlobVersion/action` or Data Owner; a data-plane versioning probe at startup; [azure-blob-credentials.md](azure-blob-credentials.md)); gcs and fs are refused pending S3, any other value is refused ([session-analysis-runner.md](session-analysis-runner.md)) |
 | `coordination-advisor` | Deployment (worker, default off; `COORDINATION_ADVISOR_ENABLED=true`) | `src/coordination-advisor/main.ts` | `WORKER_HEALTH_PORT`, default 8081, probes only (enabled only) | enabled: `GET /healthz`, `GET /readyz`; disabled, the process logs that it is off and idles with no health server and no HoopDb, ClickHouse or relay connection. Env and gates in section 5 and [coordination-live-advisories.md](coordination-live-advisories.md) |
 | `session-ingest` | Deployment (HTTP) | `src/session-ingest/selfhost-server.ts` | `RELAYHISTORY_INGEST_PORT`, default 8081 | `GET /healthz` (200 `{"ok":true,"enabled":false\|true}`), `GET /readyz` (section 3) |
 | `session-erase-bytes` | Job (one-shot, operator-run, default off) | `src/session-erase/selfhost-eraser-main.ts` | none | exit code (0 verified / disabled / dry run, 3 not verified (rerun), 2 refused or misconfigured (do not retry unchanged), 4 failed, may be partial (rerun)) |
@@ -93,9 +93,12 @@ dormant; any other value fails startup.
   `_PIPELINE_CONSUMER` to `true`, and on Lambda. Writes are serialized per
   process only, so run one session-ingest replica (the only Locker writer), and
   the ledger stays in `LOCKER_FS_ROOT`: `INGEST_LEDGER_BUCKET` is refused.
-  `azure` takes `LOCKER_AZURE_ACCOUNT`, `LOCKER_AZURE_ACCOUNT_KEY` (secret
-  store), the container in `LOCKER_BUCKET` and an optional `LOCKER_ENDPOINT`
-  (https, or http to loopback only). With either, drop the `locker-init` Job
+  `azure` takes `LOCKER_AZURE_ACCOUNT`, the container in `LOCKER_BUCKET`, an
+  optional `LOCKER_ENDPOINT` (https, or http to loopback only) and a credential
+  per `LOCKER_AZURE_AUTH`: workload or managed identity with RBAC (no key; works
+  with Shared Key disabled), `LOCKER_AZURE_ACCOUNT_KEY` (secret store), or the
+  SAS socket. Every Azure service runs a startup self-check. See
+  [azure-blob-credentials.md](azure-blob-credentials.md). With either, drop the `locker-init` Job
   (`src/locker/init.ts` signs S3 only). Session ingest, the read API and the
   pipeline consumer work, and so does the coordination advisor, which reads no
   Locker object but still passes the same startup Locker check (for `fs`, one of
@@ -128,8 +131,11 @@ EKS Pod Identity (the default) or static keys (`SESSION_ANALYSIS_S3_CREDENTIALS=
 the orphan-result sweeper's eraser use the same endpoint and keys. Versioning is required: with an endpoint
 or static keys the runner checks `GetBucketVersioning` at startup and refuses `bucket_not_versioned`
 otherwise (checked at startup only). `LOCKER_PROVIDER` unset or `s3` is this path. `azure` is the Azure Blob
-path (slice S2): `SESSION_ANALYSIS_AZURE_ACCOUNT`, `_CONTAINER`, optional `_ENDPOINT` and the key from a mounted
-file, `SESSION_ANALYSIS_AZURE_ACCOUNT_KEY_FILE`, with a data-plane versioning probe at startup. On Azure the read API
+path (slice S2): `SESSION_ANALYSIS_AZURE_ACCOUNT`, `_CONTAINER`, optional `_ENDPOINT` and a credential per
+`SESSION_ANALYSIS_AZURE_AUTH` (workload or managed identity, or the key from a mounted file,
+`SESSION_ANALYSIS_AZURE_ACCOUNT_KEY_FILE`), with a startup self-check and a data-plane versioning probe. An Entra
+identity needs Storage Blob Data Contributor plus `deleteBlobVersion/action`, or Storage Blob Data Owner
+([azure-blob-credentials.md](azure-blob-credentials.md)). On Azure the read API
 (S2b) admits jobs and serves their results from the same container, with the same settings; the claims scheduler
 stays off there (decision records are refused until the operator-erase slice). `gcs` or `fs` is refused
 (`provider_unsupported`) until their versioned erasers land (S3), and any other value is refused

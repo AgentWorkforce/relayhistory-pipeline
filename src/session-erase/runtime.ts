@@ -8,7 +8,7 @@ import { erasureReceipt, SessionEraseServiceError, type ArtifactKey, type EraseK
 import type { SessionEraseBytesResult } from "./selfhost-eraser.ts";
 
 export type SessionWriteGuard = <T>(tenant: { orgId: string; workspaceId: string }, sessions: readonly [string, string][], work: () => Promise<T>) => Promise<T>;
-export interface EraseStoreIdentity { bucket: string; keyRoot: string; storeRef: string }
+export interface EraseStoreIdentity { bucket: string; keyRoot: string; storeRef: string; storageNamespaceSha256?: string }
 export interface EraseWork extends EraseKey, EraseStoreIdentity { sessionIds: string[] }
 export interface EraseLedger extends SessionEraseService {
   next(lease: string): Promise<EraseWork | null>;
@@ -24,7 +24,17 @@ const fn = {
   step: "ingest_operator_runtime_step", writeBegin: "ingest_operator_runtime_write_begin", writeFinish: "ingest_operator_runtime_write_finish", writeFailed: "ingest_operator_runtime_write_failed",
   decisionEvidenceErase: "relayfacts_evidence_erase_session_v1",
 } as const;
-async function call(run: SqlRun, name: typeof fn[keyof typeof fn], values: unknown[]): Promise<unknown> {
+const azureFn = {
+  begin: "ingest_operator_runtime_begin_azure", next: "ingest_operator_runtime_next_azure",
+  authorize: "ingest_operator_runtime_authorize_azure", release: "ingest_operator_runtime_release_azure", purge: "ingest_operator_runtime_purge_azure",
+  step: "ingest_operator_runtime_step_azure", decisionEvidenceErase: "relayfacts_evidence_erase_session_azure_v1",
+} as const;
+function namespace(identity?: EraseStoreIdentity): string | undefined {
+  const value = identity?.storageNamespaceSha256;
+  if (value !== undefined && (typeof value !== "string" || !/^[0-9a-f]{64}$/.test(value))) throw new SessionEraseServiceError("unsupported_storage");
+  return value;
+}
+async function call(run: SqlRun, name: typeof fn[keyof typeof fn] | typeof azureFn[keyof typeof azureFn], values: unknown[]): Promise<unknown> {
   try {
     const { rows } = await run(`SELECT sessions.${name}(${values.map((_, i) => `$${i + 1}`).join(",")}) AS result`, values);
     if (rows.length !== 1) throw new SessionEraseServiceError();
@@ -66,11 +76,16 @@ export function sqlSessionWriteGuard(run: SqlRun): SessionWriteGuard {
   };
 }
 
-export function sqlEraseLedger(run: SqlRun, identity: EraseStoreIdentity): EraseLedger {
+export function sqlEraseLedger(run: SqlRun, configuredIdentity: EraseStoreIdentity): EraseLedger {
+  const identity = Object.freeze({ ...configuredIdentity });
+  const digest = namespace(identity);
+  const bound = (name: "authorize" | "release" | "purge" | "step", values: unknown[]) =>
+    call(run, digest === undefined ? fn[name] : azureFn[name], digest === undefined ? values : [...values, digest, identity.storeRef]);
   return {
     async erase(key: EraseKey, request: SessionEraseRequest) {
-      const r = erasureReceipt(await call(run, fn.begin, [...params(key), request.requestId, request.actor.kind, request.actor.id,
-        identity.bucket, identity.keyRoot, identity.storeRef]), key);
+      const values = [...params(key), request.requestId, request.actor.kind, request.actor.id, identity.bucket, identity.keyRoot, identity.storeRef];
+      const r = erasureReceipt(await call(run, digest === undefined ? fn.begin : azureFn.begin,
+        digest === undefined ? values : [...values, digest]), key);
       if (r.failure?.step === "fence" && r.failure.code === "RH010") throw new SessionEraseServiceError("too_many_owners");
       return r;
     },
@@ -79,7 +94,8 @@ export function sqlEraseLedger(run: SqlRun, identity: EraseStoreIdentity): Erase
       return value === null ? null : erasureReceipt(value, key);
     },
     async next(lease) {
-      const value = await call(run, fn.next, [lease]);
+      const value = await call(run, digest === undefined ? fn.next : azureFn.next,
+        digest === undefined ? [lease] : [lease, digest, identity.bucket, identity.keyRoot, identity.storeRef]);
       if (value === null) return null;
       if (!value || typeof value !== "object") throw new SessionEraseServiceError();
       const work = value as EraseWork;
@@ -87,12 +103,13 @@ export function sqlEraseLedger(run: SqlRun, identity: EraseStoreIdentity): Erase
         if (typeof work[field] !== "string" || !work[field] || work[field].length > 512) throw new SessionEraseServiceError();
       if (!Array.isArray(work.sessionIds) || !work.sessionIds.length || work.sessionIds.length > 256
         || work.sessionIds.some(id => typeof id !== "string" || !id || id.length > 512) || !work.sessionIds.includes(work.sessionId)) throw new SessionEraseServiceError();
+      if (work.storageNamespaceSha256 !== digest) throw new SessionEraseServiceError("unsupported_storage");
       return work;
     },
-    async authorize(work, lease) { return await call(run, fn.authorize, [...params(work), lease]) === true; },
-    async release(work, lease) { await call(run, fn.release, [...params(work), lease]); },
-    async purge(work, lease) { await call(run, fn.purge, [...params(work), lease]); },
-    async step(work, lease, artifact, state, count, code) { await call(run, fn.step, [...params(work), lease, artifact, state, count, code ?? null]); },
+    async authorize(work, lease) { return await bound("authorize", [...params(work), lease]) === true; },
+    async release(work, lease) { await bound("release", [...params(work), lease]); },
+    async purge(work, lease) { await bound("purge", [...params(work), lease]); },
+    async step(work, lease, artifact, state, count, code) { await bound("step", [...params(work), lease, artifact, state, count, code ?? null]); },
   };
 }
 
@@ -110,10 +127,14 @@ export interface EraseSearchPort {
 export interface EraseDecisionRecordsPort {
   erase(work: EraseWork, lease: string): Promise<void>;
 }
-export function sqlDecisionRecordsErase(run: SqlRun): EraseDecisionRecordsPort {
+export function sqlDecisionRecordsErase(run: SqlRun, configuredIdentity?: EraseStoreIdentity): EraseDecisionRecordsPort {
+  const identity = configuredIdentity === undefined ? undefined : Object.freeze({ ...configuredIdentity });
+  const digest = namespace(identity);
   return {
     async erase(work, lease) {
-      const value = await call(run, fn.decisionEvidenceErase, [...params(work), lease]);
+      const values = [...params(work), lease];
+      const value = await call(run, digest === undefined ? fn.decisionEvidenceErase : azureFn.decisionEvidenceErase,
+        digest === undefined ? values : [...values, digest, identity!.storeRef]);
       if (!value || typeof value !== "object" || Array.isArray(value)) throw new SessionEraseServiceError();
     },
   };
@@ -143,7 +164,8 @@ export function sessionEraseWorker(options: EraseWorkerOptions) {
     const authorize = async () => { if (!await ledger.authorize(work, lease)) throw new ErasePending(); };
     try {
       await authorize();
-      if (work.bucket !== identity.bucket || work.keyRoot !== identity.keyRoot || work.storeRef !== identity.storeRef)
+      if (work.bucket !== identity.bucket || work.keyRoot !== identity.keyRoot || work.storeRef !== identity.storeRef
+        || work.storageNamespaceSha256 !== identity.storageNamespaceSha256)
         throw new SessionEraseServiceError("unsupported_storage");
       if (!await options.bytes.stagesAbsent(work, authorize)) {
         await ledger.step(work, lease, "stagedObjects", "failed_retryable", 0, "staged_objects_require_drain");

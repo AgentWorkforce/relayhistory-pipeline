@@ -132,7 +132,11 @@ describe("azure config", () => {
     const junk = join(dir, "junk"); writeFileSync(junk, "not*base64*at*all");
     const unpadded = join(dir, "unpadded"); writeFileSync(unpadded, KEY.replace(/=+$/, ""));
     const cases: [Record<string, string | undefined>, string][] = [
-      [{ SESSION_ANALYSIS_AZURE_ACCOUNT_KEY_FILE: undefined }, "azure_account_key_missing"],
+      // No key file: the default chain uses an Entra identity (no refusal here); a pinned shared-key mode needs one.
+      [{ SESSION_ANALYSIS_AZURE_ACCOUNT_KEY_FILE: undefined }, "no_refusal"],
+      [{ SESSION_ANALYSIS_AZURE_ACCOUNT_KEY_FILE: undefined, SESSION_ANALYSIS_AZURE_AUTH: "shared-key" }, "azure_account_key_missing"],
+      [{ SESSION_ANALYSIS_AZURE_AUTH: "workload-identity" }, "azure_auth_conflict"],
+      [{ SESSION_ANALYSIS_AZURE_AUTH: "sas-socket" }, "azure_auth_invalid"],
       [{ SESSION_ANALYSIS_AZURE_ACCOUNT_KEY_FILE: join(dir, "absent") }, "azure_account_key_unreadable"],
       [{ SESSION_ANALYSIS_AZURE_ACCOUNT_KEY_FILE: "relative/key" }, "azure_account_key_invalid"],
       [{ SESSION_ANALYSIS_AZURE_ACCOUNT_KEY_FILE: short }, "azure_account_key_invalid"],
