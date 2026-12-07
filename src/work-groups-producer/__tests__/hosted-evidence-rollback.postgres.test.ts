@@ -19,7 +19,7 @@ const root = join(import.meta.dir, "../../..");
 const DOWN = readFileSync(join(root, "supabase/rollbacks/20261208010000_work_group_hosted_evidence.down.sql"), "utf8");
 const STEP = "upstream:20261208010000_work_group_hosted_evidence.sql";
 const LATER = "upstream:20261208020000_concurrent_fixture.sql";
-const SHA = "ed609bb913e2d38b59e8878bfe175b88252f741e6de2b6b7e9e73c0b4089e6f0";
+const SHA = "69684c9ad2346255626928f369d9aedf774ffc60723d49f8a06d4c02435532b0";
 const cleanup: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
@@ -58,11 +58,13 @@ async function database() {
     INSERT INTO sessions.session_directory(id) VALUES(1);
     CREATE TABLE sessions.work_group_evidence_bootstrap_members(
       run_id uuid NOT NULL,
-      org_id text NOT NULL,
-      workspace_id text NOT NULL,
-      harness text NOT NULL,
-      session_id text NOT NULL,
-      PRIMARY KEY(run_id,org_id,workspace_id,harness,session_id)
+      member_no smallint NOT NULL,
+      org_id text,
+      workspace_id text,
+      harness text,
+      session_id text,
+      erased boolean NOT NULL DEFAULT false,
+      PRIMARY KEY(run_id,member_no)
     );
     CREATE FUNCTION sessions.work_groups_task_rows_v1(text,text,integer)
       RETURNS integer LANGUAGE sql AS 'SELECT 1';
@@ -117,8 +119,8 @@ describe.skipIf(!url)("hosted-evidence rollback ledger arrival on actual Postgre
     await writer.query("SET statement_timeout='30s'; BEGIN");
     await writer.query("LOCK TABLE sessions.session_directory IN ROW EXCLUSIVE MODE");
     await writer.query(`INSERT INTO sessions.work_group_evidence_bootstrap_members
-      (run_id,org_id,workspace_id,harness,session_id)
-      VALUES('019b023d-e900-7000-8000-000000000002','org','workspace','codex','session')`);
+      (run_id,member_no,org_id,workspace_id,harness,session_id)
+      VALUES('019b023d-e900-7000-8000-000000000002',1,'org','workspace','codex','session')`);
     await rollback.query("SET default_transaction_isolation='repeatable read'; SET statement_timeout='30s'");
 
     const outcome = rollback.query(DOWN).then(

@@ -52,8 +52,8 @@ test("hosted-evidence rollback is checksum/newest/data guarded and restores the 
   await db.query("UPDATE sessions.session_directory SET work_group_spawn_evidence_version=0,work_group_spawn_evidence_projected_at=NULL WHERE session_id='session'");
 
   await db.exec(`INSERT INTO sessions.work_group_evidence_bootstrap_members
-    (run_id,org_id,workspace_id,harness,session_id)
-    VALUES('019b023d-e900-7000-8000-000000000001','org','workspace','codex','session')`);
+    (run_id,member_no,org_id,workspace_id,harness,session_id)
+    VALUES('019b023d-e900-7000-8000-000000000001',1,'org','workspace','codex','session')`);
   expect(await rollback(db)).toMatchObject({
     code: "55000", message: expect.stringContaining("projected evidence remains"),
   });

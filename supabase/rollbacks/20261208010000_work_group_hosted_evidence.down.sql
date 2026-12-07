@@ -23,7 +23,7 @@ BEGIN
     FROM sessions.__96bulls_migrations
    WHERE name = 'upstream:20261208010000_work_group_hosted_evidence.sql'
    FOR UPDATE;
-  IF NOT FOUND OR v_sha <> 'ed609bb913e2d38b59e8878bfe175b88252f741e6de2b6b7e9e73c0b4089e6f0' THEN
+  IF NOT FOUND OR v_sha <> '69684c9ad2346255626928f369d9aedf774ffc60723d49f8a06d4c02435532b0' THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='work group hosted evidence: own applied checksum required';
   END IF;
 
@@ -138,5 +138,5 @@ ALTER TABLE sessions.session_directory
 
 DELETE FROM sessions.__96bulls_migrations
  WHERE name = 'upstream:20261208010000_work_group_hosted_evidence.sql'
-   AND sha256 = 'ed609bb913e2d38b59e8878bfe175b88252f741e6de2b6b7e9e73c0b4089e6f0';
+   AND sha256 = '69684c9ad2346255626928f369d9aedf774ffc60723d49f8a06d4c02435532b0';
 COMMIT;

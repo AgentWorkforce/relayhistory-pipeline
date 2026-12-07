@@ -48,18 +48,32 @@ ALTER TABLE sessions.session_directory
   );
 
 -- An operator bootstrap page records exactly the rows it invalidated. The
--- opaque resume cursor carries only the run id and terminal key; a restarted
--- process polls this owner-only membership instead of every row in the key
--- range, so unrelated catch-up work cannot wedge the page.
+-- opaque resume cursor carries its prior keyset position and run id; a
+-- restarted process polls this owner-only membership instead of every row in
+-- the key range, so unrelated catch-up work cannot wedge the page. Erasure
+-- keeps only the run and ordinal needed to preserve the page count.
 CREATE TABLE sessions.work_group_evidence_bootstrap_members (
   run_id uuid NOT NULL,
-  org_id text NOT NULL,
-  workspace_id text NOT NULL,
-  harness text NOT NULL,
-  session_id text NOT NULL,
+  member_no smallint NOT NULL CHECK (member_no BETWEEN 1 AND 500),
+  org_id text,
+  workspace_id text,
+  harness text,
+  session_id text,
+  erased boolean NOT NULL DEFAULT false,
   created_at timestamptz NOT NULL DEFAULT now(),
-  PRIMARY KEY (run_id,org_id,workspace_id,harness,session_id)
+  PRIMARY KEY (run_id,member_no),
+  CHECK (
+    (NOT erased AND org_id IS NOT NULL AND workspace_id IS NOT NULL
+      AND harness IS NOT NULL AND session_id IS NOT NULL)
+    OR
+    (erased AND org_id IS NULL AND workspace_id IS NULL
+      AND harness IS NULL AND session_id IS NULL)
+  )
 );
+CREATE UNIQUE INDEX work_group_evidence_bootstrap_live_member
+  ON sessions.work_group_evidence_bootstrap_members
+  (run_id,org_id,workspace_id,harness,session_id)
+  WHERE NOT erased;
 ALTER TABLE sessions.work_group_evidence_bootstrap_members ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON TABLE sessions.work_group_evidence_bootstrap_members
   FROM PUBLIC, anon, authenticated, service_role;
@@ -67,7 +81,7 @@ REVOKE ALL ON TABLE sessions.work_group_evidence_bootstrap_members
 -- Every readiness invalidation makes both evidence tiers unreadable. This
 -- covers pointer triggers, incomplete passes, repair tools and tombstones; the
 -- normal writer later restores the locator/version under its existing epoch
--- and complete-source fence. Tombstone and hard-delete paths also purge exact
+-- and complete-source fence. Tombstone and hard-delete paths also scrub exact
 -- bootstrap membership so privacy erasure retains no session identifiers.
 CREATE FUNCTION sessions.session_directory_work_group_evidence_guard()
 RETURNS trigger
@@ -75,15 +89,21 @@ LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = pg_catalog, sessions, pg_temp AS $guard$
 BEGIN
   IF TG_OP = 'DELETE' THEN
-    DELETE FROM sessions.work_group_evidence_bootstrap_members AS m
-     WHERE (m.org_id,m.workspace_id,m.harness,m.session_id)=
+    -- Preserve the opaque batch cardinality used by a saved cursor while
+    -- removing every tenant/session identifier as part of the erase.
+    UPDATE sessions.work_group_evidence_bootstrap_members AS m
+       SET erased=true,org_id=NULL,workspace_id=NULL,harness=NULL,session_id=NULL
+     WHERE NOT m.erased
+       AND (m.org_id,m.workspace_id,m.harness,m.session_id)=
            (OLD.org_id,OLD.workspace_id,OLD.harness,OLD.session_id);
     RETURN OLD;
   END IF;
 
   IF NEW.deleted_at IS NOT NULL THEN
-    DELETE FROM sessions.work_group_evidence_bootstrap_members AS m
-     WHERE (m.org_id,m.workspace_id,m.harness,m.session_id)=
+    UPDATE sessions.work_group_evidence_bootstrap_members AS m
+       SET erased=true,org_id=NULL,workspace_id=NULL,harness=NULL,session_id=NULL
+     WHERE NOT m.erased
+       AND (m.org_id,m.workspace_id,m.harness,m.session_id)=
            (NEW.org_id,NEW.workspace_id,NEW.harness,NEW.session_id);
   END IF;
 

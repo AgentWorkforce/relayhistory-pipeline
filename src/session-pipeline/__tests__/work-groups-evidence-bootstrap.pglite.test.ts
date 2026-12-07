@@ -146,7 +146,6 @@ describe("hosted work-groups evidence bootstrap", () => {
       v: 1,
       after: null,
       pending: {
-        through: ["org", "workspace", "codex", "pending-a"],
         count: 1,
       },
     });
@@ -256,7 +255,7 @@ describe("hosted work-groups evidence bootstrap", () => {
       apply: true, pageSize: 1, deadlineMs: 1, pollMs: 0,
     }, { now: () => tick++ < 3 ? 0 : 2 });
     const saved = decodeEvidenceCursor(first.next_after!);
-    expect(saved.pending?.through).toEqual(["org", "workspace", "codex", "saved-a"]);
+    expect(saved.pending?.count).toBe(1);
 
     await db.query(
       `UPDATE sessions.session_directory SET event_projection_ready=true,
@@ -293,8 +292,8 @@ describe("hosted work-groups evidence bootstrap", () => {
     );
     await db.query(
       `INSERT INTO sessions.work_group_evidence_bootstrap_members
-         (run_id,org_id,workspace_id,harness,session_id)
-       VALUES($1::uuid,'org','workspace','codex','z-orphan')`,
+         (run_id,member_no,org_id,workspace_id,harness,session_id)
+       VALUES($1::uuid,1,'org','workspace','codex','z-orphan')`,
       [run],
     );
 
@@ -305,7 +304,7 @@ describe("hosted work-groups evidence bootstrap", () => {
     const saved = decodeEvidenceCursor(timedOut.next_after!);
     expect(saved).toMatchObject({
       after: null,
-      pending: { run, through: ["org", "workspace", "codex", "z-orphan"], count: 1 },
+      pending: { run, count: 1 },
     });
 
     await db.query(
@@ -334,24 +333,18 @@ describe("hosted work-groups evidence bootstrap", () => {
     ]);
   });
 
-  test("tombstone and hard-delete erasure purge durable membership identifiers", async () => {
+  test("tombstone and hard-delete erasure scrub identifiers while preserving resume count", async () => {
     await db.exec(
       "TRUNCATE sessions.work_group_evidence_bootstrap_members, sessions.session_directory CASCADE",
     );
     await seed("erase-tombstone");
     await seed("erase-delete");
-    await db.query(
-      `UPDATE sessions.session_directory SET task_title_event=$1::jsonb
-        WHERE session_id='erase-tombstone'`,
-      [locator("erase-tombstone")],
-    );
-    await db.query(
-      `INSERT INTO sessions.work_group_evidence_bootstrap_members
-         (run_id,org_id,workspace_id,harness,session_id)
-       VALUES($1::uuid,'org','workspace','codex','erase-tombstone'),
-             ($2::uuid,'org','workspace','codex','erase-delete')`,
-      [crypto.randomUUID(), crypto.randomUUID()],
-    );
+    let tick = 0;
+    const first = await runEvidenceBootstrap(db as never, {
+      apply: true, pageSize: 2, deadlineMs: 1, pollMs: 0,
+    }, { now: () => tick++ < 3 ? 0 : 2 });
+    const saved = decodeEvidenceCursor(first.next_after!);
+    expect(saved).toMatchObject({ after: null, pending: { count: 2 } });
 
     await db.query(
       "UPDATE sessions.session_directory SET deleted_at=now() WHERE session_id='erase-tombstone'",
@@ -361,12 +354,20 @@ describe("hosted work-groups evidence bootstrap", () => {
     );
 
     expect((await db.query(
+      `SELECT count(*)::int AS count,
+              count(*) FILTER (WHERE erased)::int AS erased,
+              count(*) FILTER (WHERE org_id IS NOT NULL OR workspace_id IS NOT NULL
+                                OR harness IS NOT NULL OR session_id IS NOT NULL)::int AS identified
+         FROM sessions.work_group_evidence_bootstrap_members`,
+    )).rows).toEqual([{ count: 2, erased: 2, identified: 0 }]);
+
+    const resumed = await runEvidenceBootstrap(db as never, {
+      apply: true, pageSize: 2, deadlineMs: 1_000, pollMs: 0, after: saved,
+    });
+    expect(resumed).toMatchObject({ pages: 0, marked: 0, outstanding: 0, complete: true });
+    expect((await db.query(
       "SELECT count(*)::int AS count FROM sessions.work_group_evidence_bootstrap_members",
     )).rows).toEqual([{ count: 0 }]);
-    expect((await db.query(
-      `SELECT task_title_event FROM sessions.session_directory
-        WHERE session_id='erase-tombstone'`,
-    )).rows).toEqual([{ task_title_event: null }]);
   });
 
   test("an unrelated already-not-ready row cannot wedge the exact marked page", async () => {

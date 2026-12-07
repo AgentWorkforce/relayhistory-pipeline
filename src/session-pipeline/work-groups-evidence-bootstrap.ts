@@ -12,8 +12,9 @@
  * also requires a deployed, enabled hosted search-jobs consumer. Every
  * completed page advances an opaque cursor; an incomplete page stores an
  * opaque run id whose owner-only table records exactly the rows marked by that
- * page. A rerun waits only for those rows before marking anything else. Logs
- * and the final result contain counts only.
+ * page. Erasure scrubs a member's identifiers but preserves its opaque ordinal
+ * so a rerun retains the exact count. Logs and the final result contain counts
+ * only.
  */
 import { randomUUID } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
@@ -66,8 +67,8 @@ export interface Candidate {
 interface ResumeState {
   v: 1;
   after: ScopeKey | null;
-  /** Exact owner-only membership is stored under run; through advances the keyset only after it finishes. */
-  pending?: { run: string; through: ScopeKey; count: number };
+  /** Exact owner-only membership is stored under run; count includes scrubbed erased members. */
+  pending?: { run: string; count: number };
 }
 
 const safeKey = (value: unknown): value is string =>
@@ -100,7 +101,6 @@ export function decodeEvidenceCursor(value: string): ResumeState {
       !(state.pending === undefined ||
         (!!state.pending && typeof state.pending === "object" &&
           validRunId((state.pending as { run?: unknown }).run) &&
-          validScopeKey((state.pending as { through?: unknown }).through) &&
           Number.isSafeInteger((state.pending as { count?: unknown }).count) &&
           Number((state.pending as { count?: unknown }).count) >= 1 &&
           Number((state.pending as { count?: unknown }).count) <= MAX_PAGE_SIZE)))
@@ -295,8 +295,10 @@ export async function markEvidenceBatch(
         RETURNING d.org_id,d.workspace_id,d.harness,d.session_id),
      persisted AS (
        INSERT INTO sessions.work_group_evidence_bootstrap_members
-         (run_id,org_id,workspace_id,harness,session_id)
-       SELECT $6::uuid,c.org_id,c.workspace_id,c.harness,c.session_id
+         (run_id,member_no,org_id,workspace_id,harness,session_id)
+       SELECT $6::uuid,
+              row_number() OVER (ORDER BY c.org_id,c.workspace_id,c.harness,c.session_id)::smallint,
+              c.org_id,c.workspace_id,c.harness,c.session_id
          FROM candidates AS c JOIN marked AS m
          USING(org_id,workspace_id,harness,session_id)
        RETURNING org_id,workspace_id,harness,session_id)
@@ -313,7 +315,7 @@ export async function incompleteEvidenceBatch(
 ): Promise<{ members: number; incomplete: number }> {
   const { rows } = await db.query<{ members: number | string; incomplete: number | string }>(
     `SELECT count(*) AS members,
-            count(*) FILTER (WHERE d.deleted_at IS NULL
+            count(*) FILTER (WHERE NOT m.erased AND d.deleted_at IS NULL
               AND EXISTS (SELECT 1 FROM sessions.session_index AS i
                            WHERE i.org_id=d.org_id AND i.workspace_id=d.workspace_id
                              AND i.harness=d.harness
@@ -333,41 +335,27 @@ export async function incompleteEvidenceBatch(
 }
 
 /** Discover the oldest committed page after a process exits before it can
- * print its cursor. The exact rows remain the membership table's authority;
- * the terminal key is only where a live process can continue after clearing. */
+ * print its cursor. The exact rows, including identifier-free erased ordinals,
+ * remain the membership table's authority. */
 export async function discoverEvidenceBatch(
   db: SqlExecutor,
 ): Promise<NonNullable<ResumeState["pending"]> | null> {
   const { rows } = await db.query<{
     run: string;
     count: number | string;
-    org_id: string;
-    workspace_id: string;
-    harness: string;
-    session_id: string;
   }>(
-    `WITH oldest AS (
-       SELECT run_id
-         FROM sessions.work_group_evidence_bootstrap_members
-        GROUP BY run_id
-        ORDER BY min(created_at),run_id
-        LIMIT 1
-     )
-     SELECT m.run_id::text AS run,count(*) OVER () AS count,
-            m.org_id,m.workspace_id,m.harness,m.session_id
-       FROM sessions.work_group_evidence_bootstrap_members AS m
-       JOIN oldest AS o USING(run_id)
-      ORDER BY m.org_id DESC,m.workspace_id DESC,m.harness DESC,m.session_id DESC
+    `SELECT run_id::text AS run,count(*) AS count
+       FROM sessions.work_group_evidence_bootstrap_members
+      GROUP BY run_id
+      ORDER BY min(created_at),run_id
       LIMIT 1`,
   );
   const row = rows[0];
   if (!row) return null;
   const count = Number(row.count);
-  const through: ScopeKey = [row.org_id, row.workspace_id, row.harness, row.session_id];
-  if (!validRunId(row.run) || !validScopeKey(through) ||
-      !Number.isSafeInteger(count) || count < 1 || count > MAX_PAGE_SIZE)
+  if (!validRunId(row.run) || !Number.isSafeInteger(count) || count < 1 || count > MAX_PAGE_SIZE)
     refuse("pending_membership_invalid");
-  return { run: row.run, through, count };
+  return { run: row.run, count };
 }
 
 export async function clearEvidenceBatch(db: SqlExecutor, runId: string): Promise<number> {
@@ -504,7 +492,7 @@ export async function runEvidenceBootstrap(
     if (options.apply) {
       result.marked += batch.length;
       const pending: ResumeState = { v: 1, after: state.after, pending: {
-        run: runId!, through: keyOf(batch.at(-1)!), count: batch.length,
+        run: runId!, count: batch.length,
       } };
       if (deadlineReached()) return stop(pending, batch.length);
       const incomplete = await wait(pending.pending!);
