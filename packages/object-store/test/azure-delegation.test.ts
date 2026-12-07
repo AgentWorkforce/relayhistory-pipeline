@@ -4,8 +4,8 @@
  */
 import { describe, expect, test } from "vitest";
 import { createHmac } from "node:crypto";
-import { azureAuthorizeRequest, createAzureBlobStore } from "../src/azure.ts";
-import { getUserDelegationKey, signUserDelegationSas, type UserDelegationKey } from "../src/azure-delegation.ts";
+import { azureAuthorizeRequest, createAzureBlobStore } from "../src/azure.js";
+import { getUserDelegationKey, signUserDelegationSas, type UserDelegationKey } from "../src/azure-delegation.js";
 
 const KEY: UserDelegationKey = {
   signedOid: "11111111-2222-3333-4444-555555555555", signedTid: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
@@ -151,7 +151,7 @@ test("presignGet refuses a TTL beyond the 7-day user delegation key maximum, or 
 });
 
 test("cachedProvider: a failed refresh inside the pre-expiry window returns the still-valid token; an expired one rethrows", async () => {
-  const { cachedProvider } = await import("../src/core.ts");
+  const { cachedProvider } = await import("../src/core.js");
   let n = 0, fail = false, expiry = Date.now() + 60_000; // inside the 5-minute refresh window
   const get = cachedProvider(async () => { n++; if (fail) throw new Error("identity endpoint down"); return { accessToken: `t${n}`, expiresAt: new Date(expiry) }; });
   expect((await get()).accessToken).toBe("t1");
