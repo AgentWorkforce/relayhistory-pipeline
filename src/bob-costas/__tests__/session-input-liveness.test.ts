@@ -300,6 +300,41 @@ describe("stepped settle: deterministic per-step bounds (review HOLD a0fb9f09 MA
     expect(result).toEqual(relayhistoryNewestAcrossOrigins(records));
   });
 
+  test("relayhistoryNewestAcrossOriginsSteps folds ONE record_id with 32,000 contenders in steps (<= every comparisons per step), same winner as sync", async () => {
+    const transform = await import("@rhc/lib/pipeline/relayhistory-transform.ts");
+    // Equal acceptance on a pair keeps first-wins; the highest acceptance is in the middle, so the winner is not trivial.
+    const records = Array.from({ length: 32_000 }, (_, i) => ({
+      kind: "session_event", record_id: "one", accepted_seq: String(i === 16_000 ? 999_999 : i - (i % 2)), origin: `o${i}`,
+    })) as unknown as Parameters<typeof transform.relayhistoryNewestAcrossOrigins>[0] extends Iterable<infer T> ? T[] : never;
+    // Count acceptance reads (two per lastAccepted comparison) through a getter, per step.
+    let reads = 0;
+    const counted = records.map((r) => {
+      const seq = (r as { accepted_seq: string }).accepted_seq;
+      return Object.defineProperty({ ...r }, "accepted_seq", { get() { reads += 1; return seq; }, enumerable: true });
+    }) as typeof records;
+    const gen = transform.relayhistoryNewestAcrossOriginsSteps(counted, 2_000);
+    let before = 0, maxReads = 0;
+    let next = gen.next();
+    for (;;) { maxReads = Math.max(maxReads, reads - before); before = reads; if (next.done) break; next = gen.next(); }
+    reads = 0;
+    const sync = transform.relayhistoryNewestAcrossOrigins(records);
+    expect(next.value).toEqual(sync);
+    expect((next.value[0] as { origin: string }).origin).toBe("o16000");
+    // lastAccepted reads accepted_seq at most 4 times per comparison; at most `every` comparisons per step.
+    expect(maxReads).toBeLessThanOrEqual(4 * 2_000);
+  });
+
+  test("relayhistoryNewestAcrossOriginsSteps keeps refusing a contended id with a missing acceptance", async () => {
+    const transform = await import("@rhc/lib/pipeline/relayhistory-transform.ts");
+    const records = [
+      { kind: "session_event", record_id: "x", accepted_seq: "1", origin: "a" },
+      { kind: "session_event", record_id: "x", origin: "b" },
+    ] as unknown as Parameters<typeof transform.relayhistoryNewestAcrossOrigins>[0] extends Iterable<infer T> ? T[] : never;
+    expect(() => transform.relayhistoryNewestAcrossOrigins(records)).toThrow();
+    const gen = transform.relayhistoryNewestAcrossOriginsSteps(records, 1);
+    expect(() => { while (!gen.next().done); }).toThrow();
+  });
+
   test("stableSortSteps places at most `every` items per merge step on ORDERED input (tails included), equal to a stable sort", async () => {
     const { stableSortSteps } = await import("../summarizer.ts");
     const every = 2_000;

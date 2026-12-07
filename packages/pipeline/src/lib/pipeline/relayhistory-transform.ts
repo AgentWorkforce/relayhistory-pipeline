@@ -385,9 +385,17 @@ export function* relayhistoryNewestAcrossOriginsSteps<T extends RelayhistoryCont
     if (group) group.push(record);
     else contenders.set(record.record_id, [record]);
   }
+  // Each contender is one visit, so a single record_id with many origins is folded in steps too. The fold is the
+  // same left-to-right reduce as Array.prototype.reduce: the first wins on equal acceptance, and a contended id
+  // with a missing acceptance still refuses (lastAccepted).
   for (const group of contenders.values()) {
+    let winner = group[0]!;
+    for (let i = 1; i < group.length; i++) {
+      if (++visited % every === 0) yield;
+      winner = lastAccepted(winner, group[i]!);
+    }
     if (++visited % every === 0) yield;
-    out.push(group.reduce((left, right) => lastAccepted(left, right)));
+    out.push(winner);
   }
   return out;
 }
