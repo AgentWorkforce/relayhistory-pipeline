@@ -13,9 +13,10 @@ import type { CoordinationBackend, CoordinationFacts } from "../../session-read-
 import type { SqlQuery } from "../../session-read-api/liveness.ts";
 import { InMemoryRelaySender } from "../relay-sender.ts";
 import { AdvisorLimits } from "../rubric.ts";
-import { advisorTick, CANDIDATES_PER_WORKSPACE, scanOnce, sqlAdvisorStore } from "../scan.ts";
+import { advisorTick, CANDIDATES_PER_WORKSPACE, CANDIDATES_SQL, DIRECTORY_KEYS_SQL, scanOnce, sqlAdvisorStore, WORKSPACE_CANDIDATES_SQL } from "../scan.ts";
 import { postgresAdvisorBackend, productionIo } from "../main.ts";
 import { advisorConfig } from "../config.ts";
+import { COORDINATION_ADVISOR_TRIGGERS_ENABLED, MARK_ADVISOR_DIRTY_SQL } from "../../shared/advisor-dirty-marker.ts";
 
 setDefaultTimeout(300_000);
 const LOCAL: MigrationProfile = { mode: "local", shim: true, bootstrap: true, verify: false, runtimeRole: "postgres" };
@@ -80,7 +81,7 @@ describe("coordination advisor tick (pglite)", () => {
   afterAll(async () => { await db?.close(); });
   beforeEach(async () => {
     NOW = new Date(Date.now() + CLOCK_MARGIN_MS);
-    await db.exec("DELETE FROM sessions.coordination_advisories; DELETE FROM sessions.session_directory_relationships; DELETE FROM sessions.session_directory");
+    await db.exec("DELETE FROM sessions.coordination_advisor_dirty_workspaces; DELETE FROM sessions.coordination_advisories; DELETE FROM sessions.session_directory_relationships; DELETE FROM sessions.session_directory");
   });
 
   test("a tick reads candidates as service_role, writes HIGH rows through upsert_v1, DMs and marks them delivered", async () => {
@@ -91,8 +92,15 @@ describe("coordination advisor tick (pglite)", () => {
     const be = backend({ ws1: shared() });
     const sender = new InMemoryRelaySender();
     const limits = new AdvisorLimits({ pairCooldownMs: 0, sessionHourlyCap: 3 });
-    const tick = advisorTick((q) => ({ workspaces: "*", store: sqlAdvisorStore(q), backend: be, limits, sender }), { intervalMs: 1 });
-    await tick(asService(db), NOW);
+    const sql: string[] = [];
+    const service = asService(db);
+    const q: SqlQuery = { query: (text, params) => { sql.push(text); return service.query(text, params); } };
+    const cfg = advisorConfig({ [COORDINATION_ADVISOR_TRIGGERS_ENABLED]: "TRUE", COORDINATION_ADVISOR_BACKSTOP_SECONDS: "disabled" });
+    expect(cfg).toMatchObject({ intervalMs: 120_000 });
+    const tick = advisorTick((q) => ({ workspaces: "*", store: sqlAdvisorStore(q), backend: be, limits, sender }), { ...cfg, intervalMs: 1 });
+    await tick(q, NOW);
+    expect(sql).toContain(CANDIDATES_SQL);
+    expect(sql.some((s) => s.includes("coordination_advisor_dirty_") || s === WORKSPACE_CANDIDATES_SQL)).toBe(false);
     expect(be.reads).toEqual(["org/ws1"]);
     expect(await rows()).toEqual([
       { workspace_id: "ws1", session_id: "a", urgency: "high", status: "delivered", kind: "concurrent_edit" },
@@ -102,6 +110,214 @@ describe("coordination advisor tick (pglite)", () => {
     // Next tick: the rows exist, nothing is resent.
     await tick(asService(db), new Date(NOW.getTime() + 1_000));
     expect(sender.sent).toHaveLength(2);
+  });
+
+  test("triggered scans use only leased org/workspace keys and recover a lost mark on the next backstop", async () => {
+    for (const ws of ["ws1", "ws2", "ws-off"]) {
+      for (const id of ["a", "b"]) await dir("org", ws, id, "proj", -10);
+    }
+    for (const id of ["a", "b"]) await dir("other-org", "ws1", id, "proj", -10);
+    const service = asService(db);
+    const sql: string[] = [];
+    const q: SqlQuery = { query: (text, params) => { sql.push(text); return service.query(text, params); } };
+    const mark = (org: string, ws: string) => service.query(MARK_ADVISOR_DIRTY_SQL, [org, ws]);
+    const be = backend({});
+    let markDuringScan = false;
+    const originalRead = be.readFacts;
+    be.readFacts = async (directory, tenant, opts) => {
+      if (markDuringScan && tenant.workspaceId === "ws1") {
+        markDuringScan = false;
+        await mark(tenant.orgId, tenant.workspaceId);
+      }
+      return originalRead(directory, tenant, opts);
+    };
+    const cfg = advisorConfig({ [COORDINATION_ADVISOR_TRIGGERS_ENABLED]: "true", COORDINATION_ADVISOR_BACKSTOP_SECONDS: "60" });
+    expect(cfg).toMatchObject({ intervalMs: 10_000, backstopEveryMs: 60_000 });
+    const tick = advisorTick((q) => ({ workspaces: "*", store: sqlAdvisorStore(q), backend: be,
+      limits: new AdvisorLimits({ pairCooldownMs: 0, sessionHourlyCap: 3 }) }), cfg);
+    const queued = async () => (await db.query<{ org_id: string; workspace_id: string }>(
+      "SELECT org_id,workspace_id FROM sessions.coordination_advisor_dirty_workspaces ORDER BY org_id,workspace_id")).rows;
+    const run = (ms: number) => tick(q, new Date(NOW.getTime() + ms));
+
+    await run(0); // Initial backstop.
+    expect(be.reads).toEqual(["org/ws1", "org/ws2"]);
+    expect(await queued()).toEqual([]);
+    be.reads.length = 0;
+    sql.length = 0;
+    await run(10_000);
+    expect(be.reads).toEqual([]);
+    expect(sql).toHaveLength(1); // Empty queue. No directory query.
+
+    await mark("org", "ws1");
+    await mark("org", "ws1");
+    await mark("other-org", "ws1");
+    await mark("org", "ws-off");
+    expect(await queued()).toEqual([{ org_id: "org", workspace_id: "ws1" }]);
+    markDuringScan = true;
+    await run(20_000);
+    expect(be.reads).toEqual(["org/ws1"]);
+    expect(await queued()).toEqual([{ org_id: "org", workspace_id: "ws1" }]);
+    await run(30_000);
+    expect(be.reads).toEqual(["org/ws1", "org/ws1"]);
+    expect(await queued()).toEqual([]);
+    await run(60_000);
+    expect(be.reads).toEqual(["org/ws1", "org/ws1", "org/ws1", "org/ws2"]);
+    expect(sql).toContain(WORKSPACE_CANDIDATES_SQL);
+    expect(sql).not.toContain(CANDIDATES_SQL);
+  });
+
+  test("an expired lease can be reclaimed, and neither its old token nor a failed scan can clear it", async () => {
+    const service = asService(db);
+    const claim = async () => (await service.query<{ version: string; lease_id: string }>(
+      "SELECT * FROM sessions.coordination_advisor_dirty_claim_v1($1, $2)", [["ws1"], 1])).rows;
+    const finish = (lease: { version: string; lease_id: string }, succeeded: boolean) => service.query(
+      "SELECT sessions.coordination_advisor_dirty_finish_v1($1,$2,$3,$4,$5)", ["org", "ws1", lease.version, lease.lease_id, succeeded]);
+    await service.query(MARK_ADVISOR_DIRTY_SQL, ["org", "ws1"]);
+    const [first] = await claim();
+    expect(first).toBeDefined();
+    expect(await claim()).toEqual([]);
+    await db.exec("UPDATE sessions.coordination_advisor_dirty_workspaces SET available_at = '-infinity'");
+    const [takeover] = await claim();
+    expect(takeover).toBeDefined();
+    expect(takeover!.lease_id).not.toBe(first!.lease_id);
+    await finish(first!, true);
+    await finish(takeover!, false);
+    expect(await claim()).toEqual([]);
+    await db.exec("UPDATE sessions.coordination_advisor_dirty_workspaces SET available_at = '-infinity'");
+    const [retry] = await claim();
+    expect(retry?.version).toBe(first!.version);
+    await finish(retry!, true);
+    expect((await db.query("SELECT 1 FROM sessions.coordination_advisor_dirty_workspaces")).rows).toEqual([]);
+  });
+
+  test("a different allowlist cannot expire a freshly renewed wake with an old queue position", async () => {
+    const service = asService(db);
+    const mark = () => service.query(MARK_ADVISOR_DIRTY_SQL, ["org", "ws2"]);
+    const claim = async (workspace: string) => (await service.query<{ workspace_id: string }>(
+      "SELECT workspace_id FROM sessions.coordination_advisor_dirty_claim_v1($1,$2)", [[workspace], 10])).rows;
+    await mark();
+    await db.exec(`UPDATE sessions.coordination_advisor_dirty_workspaces
+      SET queued_at=now()-interval '2 days', dirtied_at=now()-interval '2 days'
+      WHERE org_id='org' AND workspace_id='ws2'`);
+    await mark();
+    expect(await claim("ws1")).toEqual([]);
+    expect(await claim("ws2")).toEqual([{ workspace_id: "ws2" }]);
+  });
+
+  test("wake expiry is bounded and protects fresh marks and live leases", async () => {
+    const service = asService(db);
+    const mark = (workspace: string) => service.query(MARK_ADVISOR_DIRTY_SQL, ["org", workspace]);
+    const claim = async (allowed: string[]) => (await service.query<{ workspace_id: string }>(
+      "SELECT workspace_id FROM sessions.coordination_advisor_dirty_claim_v1($1,$2)", [allowed, 20])).rows.map((r) => r.workspace_id);
+    const queued = async () => (await db.query<{ workspace_id: string }>(
+      "SELECT workspace_id FROM sessions.coordination_advisor_dirty_workspaces ORDER BY workspace_id")).rows.map((r) => r.workspace_id);
+    await mark("outside-00");
+    expect(await claim(["ws1"])).toEqual([]);
+    expect(await queued()).toEqual([]); // The excluded workspace has no advisor control.
+
+    const old = Array.from({ length: 11 }, (_, i) => `outside-${String(i).padStart(2, "0")}`);
+    const excluded = [...old, "outside-fresh", "outside-lease"];
+    await db.query(`INSERT INTO sessions.session_intel_controls(scope,org_id,workspace_id,feature,enabled,updated_by)
+      SELECT 'workspace','org',w,'advisor',true,'fixture' FROM unnest($1::text[]) AS w`, [excluded]);
+    try {
+      for (const ws of [...excluded, "ws1"]) await mark(ws);
+      expect(await claim(["outside-lease"])).toEqual(["outside-lease"]);
+      await db.query(`UPDATE sessions.coordination_advisor_dirty_workspaces SET dirtied_at=now()-interval '2 days'
+        WHERE workspace_id = ANY ($1::text[])`, [[...old, "outside-lease"]]);
+      expect(await claim(["ws1"])).toEqual(["ws1"]);
+      expect(await queued()).toEqual(["outside-10", "outside-fresh", "outside-lease", "ws1"]);
+
+      const sql: string[] = [];
+      const q: SqlQuery = { query: (text, params) => { sql.push(text); return service.query(text, params); } };
+      const tick = advisorTick((q) => ({ workspaces: new Set<string>(), store: sqlAdvisorStore(q), backend: backend({}),
+        limits: new AdvisorLimits({ pairCooldownMs: 0, sessionHourlyCap: 3 }) }), { intervalMs: 1, backstopEveryMs: 60_000 });
+      await tick(q, NOW);
+      expect(await queued()).toEqual(["outside-fresh", "outside-lease", "ws1"]);
+      expect(sql.some((text) => text.includes("sessions.session_directory"))).toBe(false);
+    } finally {
+      await db.query("DELETE FROM sessions.session_intel_controls WHERE org_id='org' AND workspace_id = ANY ($1::text[])", [excluded]);
+    }
+  });
+
+  test("the backstop advances past already queued tenants and caps each claim at ten workspaces", async () => {
+    const workspaces = Array.from({ length: 11 }, (_, i) => `sweep-${String(i).padStart(2, "0")}`);
+    const q = asService(db);
+    const backstop = async (after: string | null) => (await q.query<{ workspace_id: string }>(
+      "SELECT * FROM sessions.coordination_advisor_dirty_backstop_v1($1,$2,$3,$4)",
+      [workspaces, after === null ? null : "org", after, 20])).rows.map((r) => r.workspace_id);
+    await db.query(`INSERT INTO sessions.session_intel_controls(scope,org_id,workspace_id,feature,enabled,updated_by)
+      SELECT 'workspace','org',w,'advisor',true,'fixture' FROM unnest($1::text[]) AS w`, [workspaces]);
+    try {
+      // The oldest mark stays first even though the sweep also visits the same tenant.
+      await q.query(MARK_ADVISOR_DIRTY_SQL, ["org", workspaces[9]]);
+      await db.query("UPDATE sessions.coordination_advisor_dirty_workspaces SET queued_at=now()-interval '1 minute' WHERE org_id=$1 AND workspace_id=$2",
+        ["org", workspaces[9]]);
+      expect(await backstop(null)).toEqual(workspaces.slice(0, 10));
+      expect(await backstop(workspaces[9]!)).toEqual(workspaces.slice(10));
+      const claim = async () => (await q.query<{ workspace_id: string }>(
+        "SELECT * FROM sessions.coordination_advisor_dirty_claim_v1($1,$2)", [workspaces, 20])).rows.map((r) => r.workspace_id);
+      expect(await claim()).toEqual([workspaces[9]!, ...workspaces.slice(0, 9)]);
+      expect(await claim()).toEqual(workspaces.slice(10));
+    } finally {
+      await db.query("DELETE FROM sessions.session_intel_controls WHERE org_id='org' AND workspace_id = ANY ($1::text[])", [workspaces]);
+    }
+  });
+
+  test("EXPLAIN ANALYZE seeks into a scoped queue and its expiry range among 20,000 excluded wakes", async () => {
+    await db.exec(`INSERT INTO sessions.coordination_advisor_dirty_workspaces (org_id,workspace_id,queued_at,dirtied_at)
+      SELECT 'fixture-' || i, 'outside-' || (i % 100), now()-interval '3 hours', now() FROM generate_series(1,20000) AS i;
+      INSERT INTO sessions.coordination_advisor_dirty_workspaces (org_id,workspace_id)
+      SELECT 'fixture-' || i, 'pilot' FROM generate_series(1,20) AS i;
+      INSERT INTO sessions.coordination_advisor_dirty_workspaces (org_id,workspace_id,queued_at,dirtied_at)
+      SELECT 'fixture-' || i, 'stale', now()-interval '2 days', now()-interval '2 days' FROM generate_series(1,20) AS i;
+      ANALYZE sessions.coordination_advisor_dirty_workspaces;`);
+    // EXPLAIN the migrated function's actual statement because an RPC call only shows a Function Scan.
+    const { rows: source } = await db.query<{ prosrc: string }>(
+      "SELECT prosrc FROM pg_proc WHERE oid='sessions.coordination_advisor_dirty_claim_v1(text[],integer)'::regprocedure");
+    const sql = source[0]!.prosrc.replace(/\bp_workspaces\b/g, "$1").replace(/\bp_limit\b/g, "$2");
+    interface Plan {
+      "Node Type": string;
+      "Index Name"?: string;
+      "Relation Name"?: string;
+      "Actual Rows": number;
+      "Actual Loops": number;
+      "Rows Removed by Filter"?: number;
+      "Rows Removed by Index Recheck"?: number;
+      Plans?: Plan[];
+    }
+    await db.exec("SET plan_cache_mode = force_generic_plan; PREPARE advisor_queue_plan (text[],integer) AS " + sql);
+    const { rows } = await db.query<{ "QUERY PLAN": Array<{ Plan: Plan }> }>(
+      "EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE advisor_queue_plan(ARRAY['pilot'], 10)")
+      .finally(() => db.exec("DEALLOCATE advisor_queue_plan; RESET plan_cache_mode"));
+    const nodes = (p: Plan): Plan[] => [p, ...(p.Plans ?? []).flatMap(nodes)];
+    const plans = nodes(rows[0]!["QUERY PLAN"][0]!.Plan);
+    const indexes = plans.map((p) => p["Index Name"]);
+    expect(indexes).toContain("coordination_advisor_dirty_workspace_order_idx");
+    expect(indexes).toContain("coordination_advisor_dirty_expiry_idx");
+    const queueScans = plans.filter((p) => p["Relation Name"] === "coordination_advisor_dirty_workspaces" && p["Node Type"].endsWith("Scan"));
+    const inspected = queueScans.reduce((n, p) =>
+      n + p["Actual Loops"] * (p["Actual Rows"] + (p["Rows Removed by Filter"] ?? 0) + (p["Rows Removed by Index Recheck"] ?? 0)), 0);
+    expect(inspected).toBeGreaterThanOrEqual(20);
+    expect(inspected).toBeLessThan(100);
+  });
+
+  test("EXPLAIN uses tenant indexes for both triggered directory reads", async () => {
+    await db.query(`INSERT INTO sessions.session_directory
+      (org_id, workspace_id, harness, session_id, created_at, last_activity_at, project_id)
+      SELECT 'fixture-' || o, 'ws-' || w, 'claude', 'session-' || s, $1, $2, 'project'
+      FROM generate_series(1, 30) o CROSS JOIN generate_series(1, 20) w CROSS JOIN generate_series(1, 30) s`,
+      [at(-120), at(-10)]);
+    await db.exec("ANALYZE sessions.session_directory");
+    const q = asService(db);
+    for (const [sql, params] of [
+      [WORKSPACE_CANDIDATES_SQL, ["fixture-1", "ws-2", at(-60), CANDIDATES_PER_WORKSPACE]],
+      [DIRECTORY_KEYS_SQL, ["fixture-1", "ws-2", ["claude", "claude"], ["session-1", "session-2"]]],
+    ] as const) {
+      const { rows } = await q.query<{ "QUERY PLAN": string }>("EXPLAIN " + sql, [...params]);
+      const plan = rows.map((r) => r["QUERY PLAN"]).join("\n");
+      expect(plan).not.toMatch(/Seq Scan on session_directory\b/);
+      expect(plan).toMatch(/Index Cond: .*org_id.*workspace_id/);
+    }
   });
 
   test("acked rows are never resent; a planned fleet gets no row", async () => {

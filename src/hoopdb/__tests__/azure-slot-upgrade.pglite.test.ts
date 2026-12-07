@@ -27,6 +27,7 @@ const AZURE = [
   // Azure publication GC qualified on the stored origin (registry v3 slot 174330).
   "upstream:20261205174330_publication_azure_gc.sql",
 ];
+const ADVISOR = "upstream:20261206194818_coordination_advisor_dirty_workspaces.sql";
 const scratch = () => {
   const base = join(process.env.HOME ?? ".", ".agent-tmp", "tmp");
   mkdirSync(base, { recursive: true });
@@ -86,11 +87,13 @@ describe("Azure slots 174326/174327/174328/174329/174330: upgrade from a populat
 
     expect(await failure(runMigrations(client(db), { profile: LOCAL }))).toBeNull();
     const afterLedger = await ledger(db);
-    // Old rows byte-identical; exactly the three Azure rows added, each with its file's sha256.
+    // The full upgrade preserves old rows and ledgers every planned slot after the main prefix.
     expect(afterLedger.filter((r) => beforeLedger.some((b) => b.name === r.name))).toEqual(beforeLedger);
+    const planned = (await plan(LOCAL)).map((s) => s.name).filter((n) => n.startsWith("upstream:") && n > MAIN_TIP);
+    expect(planned.slice(0, AZURE.length + 1)).toEqual([...AZURE, ADVISOR]);
     const added = afterLedger.filter((r) => !beforeLedger.some((b) => b.name === r.name)).map((r) => r.name);
-    expect(added.filter((n) => n.startsWith("upstream:"))).toEqual(AZURE);
-    for (const name of AZURE)
+    expect(added.filter((n) => n.startsWith("upstream:"))).toEqual(planned);
+    for (const name of planned)
       expect(afterLedger.find((r) => r.name === name)!.sha256).toBe(sha256Text(readFileSync(join(root, "supabase/migrations", name.slice("upstream:".length)), "utf8")));
     // The populated pointer keeps every old value; the only added field is the NULL namespace stamp.
     const afterRows = (await db.query<{ row: Record<string, unknown> }>("SELECT to_jsonb(i) AS row FROM sessions.session_index i")).rows;

@@ -32,16 +32,21 @@ const DOWN = read("supabase/rollbacks/20261105062330_buffered_search_feed_custom
 const PAGE_KEYSET_DOWN = "supabase/rollbacks/20261105062350_buffered_search_feed_page_keyset.down.sql";
 // 20261105062340 (the per-org erasure history) also sits above 062330 when present: its down runs next.
 const HISTORY_DOWN = "supabase/rollbacks/20261105062340_ingest_org_erasure_history.down.sql";
+const afterNativeKeyOff = async (db: PGlite) => {
+  for (const migration of [
+    "20261206194818_coordination_advisor_dirty_workspaces",
+    "20261205174330_publication_azure_gc",
+    "20261205174329_publication_gc_origin",
+    "20261205174328_publication_azure_namespace",
+    "20261205174327_operator_azure_namespace",
+    "20261205174326_ingest_publication_azure_provider",
+  ]) {
+    const applied = await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", [`upstream:${migration}.sql`]);
+    if (applied.rows.length) await db.exec(read(`supabase/rollbacks/${migration}.down.sql`));
+  }
+};
 const laterOff = async (db: PGlite) => {
-  if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174329_publication_gc_origin.sql'")).rows.length)
-    { if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174330_publication_azure_gc.sql'")).rows.length) await db.exec(read("supabase/rollbacks/20261205174330_publication_azure_gc.down.sql")); await db.exec(read("supabase/rollbacks/20261205174329_publication_gc_origin.down.sql")); }
-  if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174328_publication_azure_namespace.sql'")).rows.length)
-    await db.exec(read("supabase/rollbacks/20261205174328_publication_azure_namespace.down.sql"));
-  if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174327_operator_azure_namespace.sql'")).rows.length)
-    await db.exec(read("supabase/rollbacks/20261205174327_operator_azure_namespace.down.sql"));
-  // 20261205174326 (the Azure publication provider) sits above 062350 when present: its down runs first of all.
-  if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='" + "upstream:20261205174326_ingest_publication_azure_provider.sql" + "'")).rows.length)
-    await db.exec(read("supabase/rollbacks/20261205174326_ingest_publication_azure_provider.down.sql"));
+  await afterNativeKeyOff(db);
   if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261205000000_buffered_gc_native_key_lookup.sql"])).rows.length)
     await db.exec(read("supabase/rollbacks/20261205000000_buffered_gc_native_key_lookup.down.sql"));
   if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261204201052_transcript_search_relevance.sql"])).rows.length)
@@ -81,11 +86,6 @@ const failure = (p: Promise<unknown>) => p.then(() => null, async (e: { code?: s
 
 test("native-key rollback requires the latest exact ledger row and can reapply", async () => {
   const db = await migrated();
-  // The Azure slots (174326-174330) sort after 000000 and are applied by migrated(): take them off first, newest first,
-  // so 000000 is the latest step this test reasons about. The final runMigrations reapplies them.
-  for (const f of ["20261205174330_publication_azure_gc", "20261205174329_publication_gc_origin", "20261205174328_publication_azure_namespace",
-    "20261205174327_operator_azure_namespace", "20261205174326_ingest_publication_azure_provider"])
-    await db.exec(read(`supabase/rollbacks/${f}.down.sql`));
   const file = "20261205000000_buffered_gc_native_key_lookup.sql";
   const step = `upstream:${file}`;
   const down = read("supabase/rollbacks/20261205000000_buffered_gc_native_key_lookup.down.sql");
@@ -106,11 +106,10 @@ test("native-key rollback requires the latest exact ledger row and can reapply",
     expect(await definitions()).toEqual(afterUp);
   };
 
-  const later = "upstream:20990101000000_native_key_lookup_rollback_probe.sql";
-  await db.query(`INSERT INTO ${ledger}(name, sha256) VALUES($1,$2)`, [later, digest]);
   await refuses("a later migration is applied");
   expect(await appliedDigest()).toBe(digest);
-  await db.query(`DELETE FROM ${ledger} WHERE name=$1`, [later]);
+  // Keep the real later steps for the refusal check, then unwind to the native-key migration.
+  await afterNativeKeyOff(db);
 
   const wrong = "0".repeat(64);
   await db.query(`UPDATE ${ledger} SET sha256=$2 WHERE name=$1`, [step, wrong]);

@@ -17,6 +17,7 @@
  * onCompleted). Its failures are counted and contained.
  */
 import type { SqlExecutor } from "@rhc/lib/pipeline/queue.ts";
+import type { AdvisorDirtyMarker } from "../shared/advisor-dirty-marker.ts";
 import { log } from "../shared/log.ts";
 import type { SessionIntelControlsReader } from "../shared/session-intel-controls.ts";
 import type { SessionAnalysisSnapshot } from "./engine/session-analysis-result.ts";
@@ -192,7 +193,7 @@ export interface ClaimsPort {
 }
 
 /** The port over the worker's HoopDb connection (service_role or the runtime role) and the controls reader. */
-export function postgresClaimsPort(db: SqlExecutor, controls: SessionIntelControlsReader): ClaimsPort {
+export function postgresClaimsPort(db: SqlExecutor, controls: SessionIntelControlsReader, markAdvisorDirty?: AdvisorDirtyMarker): ClaimsPort {
   return {
     async enabled(scope) {
       try { return (await controls.read(scope.orgId, scope.workspaceId)).get("claims") === true; }
@@ -204,6 +205,7 @@ export function postgresClaimsPort(db: SqlExecutor, controls: SessionIntelContro
         "SELECT inserted, merged, evidence_added FROM sessions.relayfacts_claims_insert_v1($1, $2, $3::jsonb)",
         [scope.orgId, scope.workspaceId, JSON.stringify(records)],
       );
+      if (rows[0]) markAdvisorDirty?.(scope);
       return rows[0] ?? null;
     },
     async current(scope, filter) {
@@ -218,6 +220,7 @@ export function postgresClaimsPort(db: SqlExecutor, controls: SessionIntelContro
         "SELECT sessions.relayfacts_claims_supersede_v1($1, $2, $3::uuid, $4::uuid) AS ok",
         [scope.orgId, scope.workspaceId, oldId, newId],
       );
+      if (rows[0]?.ok === true) markAdvisorDirty?.(scope);
       return rows[0]?.ok === true;
     },
   };

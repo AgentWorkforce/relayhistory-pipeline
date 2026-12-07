@@ -380,12 +380,16 @@ describe("postgresClaimsPort", () => {
   test("the claims writer, the claims reader and the claims supersede, bound parameters only", async () => {
     const calls: [string, unknown[]][] = [];
     const db = { query: async (text: string, params: unknown[]) => { calls.push([text, params]); return { rows: [{ inserted: 1, merged: 0, evidence_added: 1, ok: true }] }; } } as never;
-    const port = postgresClaimsPort(db, { read: async () => new Map([["claims", true]]) } as never);
+    const marks: Array<[string, string]> = [];
+    const port = postgresClaimsPort(db, { read: async () => new Map([["claims", true]]) } as never,
+      ({ orgId, workspaceId }) => { marks.push([orgId, workspaceId]); });
     expect(await port.insert(SCOPE, [])).toBeNull();
+    expect(marks).toEqual([]);
     const records = extractClaimRecords(snapshot({ intents: [claim("Add the reader.", ["a0"])] }));
     await port.insert(SCOPE, records);
     await port.current(SCOPE, { topic: "general", kind: "intent" });
     expect(await port.supersede(SCOPE, "o", "n")).toBe(true);
+    expect(marks).toEqual([["org-a", "ws-a"], ["org-a", "ws-a"]]);
     expect(calls).toEqual([
       ["SELECT inserted, merged, evidence_added FROM sessions.relayfacts_claims_insert_v1($1, $2, $3::jsonb)", ["org-a", "ws-a", JSON.stringify(records)]],
       ["SELECT id, kind, title, supersedes, evidence FROM sessions.relayfacts_claims_v1($1, $2, $3, $4, NULL, $5)", ["org-a", "ws-a", "general", "intent", CLAIMS_READ_MAX]],

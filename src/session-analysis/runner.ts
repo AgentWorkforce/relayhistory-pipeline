@@ -81,6 +81,7 @@ import { readerMaxRuleset } from "../../packages/pipeline/src/lib/scrub-engine/r
 import type { PagedEraser, S3EraserConfig } from "../migration/neon-s3-erasure/eraser.ts";
 import { lambdaCredentials } from "../session-pipeline/aws-json.ts";
 import { supabasePool, transaction } from "../session-pipeline/lambda.ts";
+import { advisorTriggersEnabled, postgresAdvisorDirtyMarker } from "../shared/advisor-dirty-marker.ts";
 import { modelKey } from "../session-brief/config.ts";
 import { assertDestinationUrl, destinationPolicy } from "../shared/destination-url.ts";
 import { azureStorageNamespace } from "../shared/storage-namespace.ts";
@@ -521,6 +522,7 @@ export function runnerAzureAnalysisDeps(env: NodeJS.ProcessEnv, cfg: AnalysisRun
   const makeEraser = ports.azureEraserFactory ?? createAzureBlobEraser;
   const deps = analysisTickDeps({
     db,
+    ...(advisorTriggersEnabled(env) ? { markAdvisorDirty: postgresAdvisorDirtyMarker(secrets.databaseUrl, postgresTlsOptions(env)) } : {}),
     transact: (work) => transaction(db, work),
     store,
     provider: "azure",
@@ -546,6 +548,7 @@ export function runnerAnalysisDeps(env: NodeJS.ProcessEnv, cfg: AnalysisRunnerCo
   const store = (ports.store ?? createS3Store)({ bucket, region, ...endpoint, credentials }) as unknown as ObjectStore;
   const deps = analysisTickDeps({
     db,
+    ...(advisorTriggersEnabled(env) ? { markAdvisorDirty: postgresAdvisorDirtyMarker(secrets.databaseUrl, postgresTlsOptions(env)) } : {}),
     transact: (work) => transaction(db, work),
     store,
     bucket,
