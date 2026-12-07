@@ -31,7 +31,7 @@
  */
 import { createHash } from "node:crypto";
 import {
-  chunkKeys, isObjectStoreError, objectKey, parseManifest, readAll, type ManifestV1, type ObjectStore,
+  chunkKeys, isObjectStoreError, manifestKey, objectKey, parseManifest, readAll, type ManifestV1, type ObjectStore,
 } from "../shared/vendor.ts";
 import { layoutComponent } from "../shared/layout-component.ts";
 import { scrubRecords } from "../../packages/pipeline/src/lib/scrub-engine/index.ts";
@@ -95,23 +95,34 @@ export async function readCanonicalSession(
   decompress: (bytes: Uint8Array) => Uint8Array,
 ): Promise<CanonicalLine[] | null> {
   const prefix = `${ref.keyRoot}/${ref.orgId}`;
-  const pointerKey = `${prefix}/live-sessions/v1/ws=${layoutComponent(ref.workspaceId)}/m=${ref.machineId}/h=${layoutComponent(ref.source)}/s=${layoutComponent(ref.sessionId)}.json`;
+  const base = {
+    prefix, workspaceId: layoutComponent(ref.workspaceId), machineId: ref.machineId,
+    harness: layoutComponent(ref.source), sessionId: layoutComponent(ref.sessionId),
+  };
+  const pointerKey = `${prefix}/live-sessions/v1/ws=${base.workspaceId}/m=${base.machineId}/h=${base.harness}/s=${base.sessionId}.json`;
   const pointerText = await getText(store, pointerKey, 64 * 1024);
   if (pointerText === null) return null;
-  let manifestKey: string;
+  // The pointer's target is bound to the REQUESTED session: the manifest key is derived, as the writer derives it
+  // (writer.ts resolveLocation: the session's location plus the pointer's started_at), and the pointer's own
+  // manifest_key must equal it. A pointer naming any other manifest (another session, org or root) is invalid, never
+  // followed: parseManifest checks a manifest only against the key it was read from.
+  let manifestKeyOfSession: string;
   try {
-    const p = JSON.parse(pointerText) as { v?: unknown; manifest_key?: unknown };
-    if (p.v !== 1 || typeof p.manifest_key !== "string") throw new Error();
-    manifestKey = p.manifest_key;
+    const p = JSON.parse(pointerText) as { v?: unknown; manifest_key?: unknown; started_at?: unknown };
+    const started = typeof p.started_at === "string" ? Date.parse(p.started_at) : NaN;
+    if (p.v !== 1 || typeof p.manifest_key !== "string" || !Number.isFinite(started)) throw new Error();
+    manifestKeyOfSession = manifestKey({ ...base, startDate: new Date(started) });
+    if (p.manifest_key !== manifestKeyOfSession) throw new Error();
   } catch {
     throw new CanonicalReadError("pointer_invalid");
   }
+  const manifestKeyRead = manifestKeyOfSession;
   // The pointer is written before the manifest's first CAS: a pointer without a manifest holds nothing yet.
-  const manifestText = await getText(store, manifestKey, 8 * 1024 * 1024);
+  const manifestText = await getText(store, manifestKeyRead, 8 * 1024 * 1024);
   if (manifestText === null) return [];
   let manifest: ManifestV1;
   try {
-    manifest = await parseManifest(manifestText, manifestKey);
+    manifest = await parseManifest(manifestText, manifestKeyRead);
   } catch {
     throw new CanonicalReadError("manifest_invalid");
   }
@@ -507,6 +518,12 @@ export async function verifyDrainMaterialization(opts: VerifyOptions, deps: Veri
   }
 
   // Every index winner the backlog does not hold at its revision: canonical must hold it, else nothing can recover it.
+  /**
+   * Winners beyond the backlog judged here: their own session and revision. Every canonical line of the record at that
+   * revision IN THAT SESSION is judged by this loop (bound, or failed winner_unbound / winner_digest_unproven), so only
+   * those lines are exempt from the per-line judgment below. A copy in any other session is not the winner.
+   */
+  const judgedWinner = new Map<string, { sk: string; revision: number }>();
   for (const [rk, w] of winners) {
     const e = expected.get(rk);
     if (e && e.revision === w.entry[0]) continue; // judged above
@@ -522,6 +539,7 @@ export async function verifyDrainMaterialization(opts: VerifyOptions, deps: Veri
     // record (prepare.ts digest), which a canonical line cannot reproduce. It is bound only through a staged line of
     // the backlog (kept or withheld, any stage) with this record, revision and the winner's digest whose canonical form
     // is exactly what canonical holds, and nothing else at that revision.
+    judgedWinner.set(rk, { sk: sk!, revision: w.entry[0] });
     const forms = new Set(stagedByDigest.get(JSON.stringify([rk, w.entry[0], w.entry[2]])) ?? []);
     const bound = forms.size > 0 && at.every((c) => forms.has(c.text));
     if (bound) {
@@ -579,11 +597,12 @@ export async function verifyDrainMaterialization(opts: VerifyOptions, deps: Veri
         continue;
       }
       const rk = recordKey(s.tenant, c.originId, c.recordId);
-      const w = winners.get(rk);
       // The index's current, unforgotten winner beyond the backlog's expected revision (a later admission, or a
-      // withheld line whose custody is another writer's): canonical may hold it. At an expected revision only the
-      // expected bytes count.
-      if (w && w.entry[0] === c.revision && (expected.get(rk)?.revision ?? -1) < c.revision) continue;
+      // withheld line whose custody is another writer's): canonical may hold it, but only in the winner's own session
+      // (its bytes judged above). A copy at the same record and revision in any other touched session is not the
+      // winner. At an expected revision only the expected bytes count.
+      const jw = judgedWinner.get(rk);
+      if (jw && jw.sk === sk && jw.revision === c.revision && (expected.get(rk)?.revision ?? -1) < c.revision) continue;
       // A withheld line that is not the index's winner: excluded, yet readable.
       if (withheldHere.has(c.text)) {
         fail("erased_present", ref(JSON.stringify([sk, c.recordId, c.revision])));
