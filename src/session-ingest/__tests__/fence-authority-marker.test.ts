@@ -29,7 +29,7 @@ import {
   type MarkerRunOptions,
 } from "../fence-authority-marker.ts";
 import { parseMarkerArgs, parseMarkerStdin, runMarkerTool } from "../../../scripts/fence-authority-marker.ts";
-import { BACKLOG_OPS_CATCHUP_MARGIN_MS, BACKLOG_OPS_FRESH_BACKFILL_MS, countsOnly } from "../backlog-ops.ts";
+import { BACKLOG_OPS_CATCHUP_MARGIN_MS, BACKLOG_OPS_FRESH_BACKFILL_MS, backlogOpsScope, countsOnly } from "../backlog-ops.ts";
 import { fakeCursors, scratchStore } from "./support.ts";
 
 const ROOT = "96bulls";
@@ -1016,8 +1016,6 @@ test("run refusals before any read: scope, attestations, evidence, key root", as
   const store = fresh();
   for (const orgs of [[], [ORG1, ORG1], [ORG2.toUpperCase()], ["org-1"], Array.from({ length: 65 }, (_, i) => `${String(i).padStart(8, "0")}-2222-4333-8444-555555555555`)])
     expect(await codeOf(run(store, { orgs }))).toBe("marker_scope");
-  // Exactly one org: the population evidence is scope-wide.
-  expect(await codeOf(run(store, { orgs: [ORG1, ORG2] }))).toBe("marker_scope_multi");
   // An execute needs exactly the two tokens (rearm_sweeper_live is proven, never attested); a dry run none.
   for (const attested of [[], ["worker_http_admission_off"], [...ATTESTED, "rearm_sweeper_live"], [ATTESTED[0]!, ATTESTED[0]!], ["Worker_http_admission_off", ATTESTED[1]!]])
     expect(await codeOf(exec(store, { attested }))).toBe("marker_attestation");
@@ -1036,7 +1034,7 @@ test("the CLI: strict argv; the attest clause on --execute only; the stdin evide
     .toEqual({ mode: "execute", bucket: BUCKET, region: "us-east-1", orgs: [ORG1], kmsKeyArn: KMS, attested: ATTESTED, catchupCreatedMs: CREATED });
   for (const argv of [
     base, ["--dry-run", "--execute", ...base], ["--dry-run", "--dry-run", ...base], ["--dry-run", "--bucket", BUCKET, "--region", "us-east-1", "--catchup-created-ms", "1"],
-    ["--dry-run", ...base, "--org", ORG1], ["--dry-run", ...base, "--org", ORG2], ["--dry-run", ...base, "--org", "ORG"], ["--dry-run", ...base, "--kms-key-arn", KMS],
+    ["--dry-run", ...base, "--org", ORG1], ["--dry-run", ...base, "--org", "ORG"], ["--dry-run", ...base, "--kms-key-arn", KMS],
     ["--dry-run", ...base, "--attest", MARKER_ATTEST_CLAUSE], ["--execute", ...base, "--kms-key-arn", KMS],
     ["--execute", ...base, "--kms-key-arn", KMS, "--attest", `${MARKER_ATTEST_CLAUSE},rearm_sweeper_live`], ["--execute", ...base, "--attest", MARKER_ATTEST_CLAUSE],
     ["--dry-run", ...base, "--checkpoint-file", "x"], ["--dry-run", ...base, "positional"],
@@ -1132,4 +1130,54 @@ test("full guarded execute path: time the pre-PUT home-guard reads take is judge
   const doc = JSON.parse(typeof raw === "string" ? raw : new TextDecoder().decode(raw as Uint8Array));
   expect(doc.writtenAtMs).toBe(c.clock.t);
   expect(c.clock.t).toBeGreaterThan(NOW);
+});
+
+
+test("a buffered cohort preflights each org before writing, with results in the sorted scope order", async () => {
+  const store = fresh();
+  const orgs = [ORG2, ORG1];
+  await put(store, orgFenceAuthorityKey(ROOT, ORG2), {});
+  const refused = await exec(store, { orgs });
+  expect(refused.org_results).toEqual({
+    org_0: { verdict: "refused", code: "marker_cohort_refused" },
+    org_1: { verdict: "refused", code: "marker_invalid_present" },
+  });
+  expect(await get(store, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+  await store.delete(objectKey(orgFenceAuthorityKey(ROOT, ORG2)));
+  const written = await exec(store, { orgs });
+  expect(markerRunPassed(written)).toBe(true);
+  expect(written.org_results).toEqual({ org_0: { verdict: "written" }, org_1: { verdict: "written" } });
+  const receipt = JSON.stringify(countsOnly(written));
+  expect(receipt).not.toContain(ORG1);
+  expect(receipt).not.toContain(ORG2);
+  expect((await exec(store, { orgs })).orgs_present).toBe(2);
+});
+
+test("empty-ledger and multi-org CLI execution require a digest for the exact org set", () => {
+  const argv = ["--execute", "--bucket", BUCKET, "--region", "us-east-1", "--kms-key-arn", KMS,
+    "--attest", MARKER_ATTEST_CLAUSE, "--org", ORG2, "--org", ORG1, "--empty-ledger"];
+  const digest = backlogOpsScope({ BACKLOG_OPS_ORGS: `${ORG1},${ORG2}` }).id;
+  expect(() => parseMarkerArgs(argv)).toThrow(/attest-scope/);
+  expect(() => parseMarkerArgs([...argv, "--attest-scope", backlogOpsScope({ BACKLOG_OPS_ORGS: ORG1 }).id])).toThrow(/attest-scope/);
+  expect(parseMarkerArgs([...argv, "--attest-scope", digest]).catchupCreatedMs).toBeNull();
+  const tooMany = Array.from({ length: 64 }, (_, i) => ["--org", `${String(i).padStart(8, "0")}-2222-4333-8444-555555555555`]).flat();
+  expect(() => parseMarkerArgs([...argv, ...tooMany, "--attest-scope", digest])).toThrow(/one to 64/);
+});
+
+
+test("a cohort preserves indexed results after a late guard failure and can retry create-only", async () => {
+  const store = fresh();
+  const orgs = [ORG1, ORG2];
+  let writes = 0;
+  const result = await exec(store, { orgs, preWrite: async () => {
+    if (++writes === 2) throw new Error("synthetic guard refusal");
+  } });
+  expect(result.org_results).toEqual({
+    org_0: { verdict: "written" },
+    org_1: { verdict: "refused", code: "marker_prewrite_failed" },
+  });
+  expect(markerRunPassed(result)).toBe(false);
+  const retried = await exec(store, { orgs });
+  expect(retried.org_results).toEqual({ org_0: { verdict: "present" }, org_1: { verdict: "written" } });
+  expect(markerRunPassed(retried)).toBe(true);
 });

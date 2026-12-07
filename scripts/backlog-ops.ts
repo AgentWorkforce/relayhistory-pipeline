@@ -71,6 +71,7 @@ import {
   checkStsExpiration,
   isCatchup,
   isMarker,
+  isEmptyLedgerMarker,
   parseStsCredentials,
   toolOf,
   refuseBacklogOps as refuse,
@@ -170,9 +171,10 @@ export function checkBoundReceipts(env: Record<string, string | undefined>, d: B
     const bindsLedger = ledgerTool && BACKLOG_OPS_LEDGER_TOOLS.includes(toolOf(mode));
     const bindsNhp = (d.mode === "export-execute" && b.kind === "dry") || (d.mode === "drain-execute" && b.kind === "export");
     // A marker-execute's DRY: it must have bound exactly this run's catch-up and FULL.
-    const bindsPair = d.mode === "marker-execute" && b.kind === "dry";
+    const markerDry = d.mode === "marker-execute" && b.kind === "dry";
+    const bindsPair = markerDry && !isEmptyLedgerMarker(d);
     checkBoundReceipt(raw, { mode, sha: d.sha, run: b.run, scope, kind: b.kind, exact, ...(bindsLedger ? { ledger: ledger() } : {}),
-      ...(bindsNhp ? { noHeadParity: nhpId } : {}), ...(bindsPair ? { boundRuns: { backfill: d.backfillRun!, full: d.fullBackfillRun! } } : {}) });
+      ...(bindsNhp ? { noHeadParity: nhpId } : {}), ...(markerDry ? { markerScopeSize: scopeFull.orgs?.length ?? 0 } : {}), ...(bindsPair ? { boundRuns: { backfill: d.backfillRun!, full: d.fullBackfillRun! } } : {}) });
     if (isCatchup(mode) && (revisionsSinceMs === null || JSON.parse(raw).summary.revisions_since_ms !== revisionsSinceMs))
       refuse(`backlog_ops_bound_${b.kind}_since`);
     raws[b.kind] = raw;
@@ -187,9 +189,9 @@ export function checkBoundReceipts(env: Record<string, string | undefined>, d: B
 
 /** What the marker tool gets on stdin beside the URL (fence-authority-marker.ts MarkerEvidence, less catchupCreatedMs). */
 export interface MarkerStdin {
-  fingerprint: Record<string, number>;
-  /** The FULL's and the catch-up's `revisions.merged`, summed: entries written (the population cross-check). */
-  revisionsWritten: number;
+  fingerprint?: Record<string, number>;
+  /** The FULL's and catch-up's revision merges, for the buffered path only. */
+  revisionsWritten?: number;
   rearm: { orgs: string[] | null; bucket: string; ledgerBucket: string | null; namespace: string; cronJobName: string; imageDigests: string[]; maxAgeMs: number };
 }
 
@@ -205,6 +207,10 @@ export function backlogOpsMarkerStdin(env: Record<string, string | undefined>, d
   if (!isMarker(d.mode)) return null;
   const scope = backlogOpsScope(env);
   if (d.mode === "marker-execute" && d.attestScope !== scope.id) refuse("backlog_ops_marker_attest_scope");
+  const t = backlogOpsTarget(env), ledger = backlogOpsLedgerTarget(env, t);
+  const sweeper = { orgs: rearm!.orgs, bucket: t.bucket, ledgerBucket: ledger?.bucket ?? null, namespace: rearm!.namespace, cronJobName: rearm!.cronJobName,
+    imageDigests: rearm!.imageDigests, maxAgeMs: rearm!.maxAgeMs };
+  if (isEmptyLedgerMarker(d)) return { rearm: sweeper };
   let s: Record<string, any> | undefined;
   try { s = JSON.parse(read(backlogOpsPaths(env).bound("backfill")))?.summary; } catch { s = undefined; }
   const f = s?.fingerprint;
@@ -214,12 +220,10 @@ export function backlogOpsMarkerStdin(env: Record<string, string | undefined>, d
   try { full = JSON.parse(read(backlogOpsPaths(env).bound("full")))?.summary; } catch { full = undefined; }
   const merged = [s!.revisions?.merged, full?.revisions?.merged];
   if (!merged.every(n)) refuse("backlog_ops_bound_backfill_population");
-  const t = backlogOpsTarget(env), ledger = backlogOpsLedgerTarget(env, t);
   return {
     fingerprint: Object.fromEntries(BACKLOG_OPS_FINGERPRINT_FIELDS.map((k) => [k, f[k] as number])),
     revisionsWritten: (merged as number[]).reduce((a, b) => a + b, 0),
-    rearm: { orgs: rearm!.orgs, bucket: t.bucket, ledgerBucket: ledger?.bucket ?? null, namespace: rearm!.namespace, cronJobName: rearm!.cronJobName,
-      imageDigests: rearm!.imageDigests, maxAgeMs: rearm!.maxAgeMs },
+    rearm: sweeper,
   };
 }
 
