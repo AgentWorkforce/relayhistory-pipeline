@@ -81,6 +81,9 @@ export const MARK_DELIVERED_SQL = "SELECT sessions.coordination_advisories_mark_
 export const SWEEP_SQL = "SELECT expired, deleted FROM sessions.coordination_advisories_sweep_v1()";
 export const RECENT_SQL = `SELECT row_kind, harness, session_id, peer_harness, peer_session_id, urgency, latest_at, sent_last_hour
   FROM sessions.coordination_advisories_recent_v1($1, $2, $3)`;
+/** Prepared migration 20261206213000: source-backed revisions for live coverage proof, at most 200 refs. */
+export const ANALYSIS_REVISIONS_SQL = `SELECT source, session_id, source_revision
+  FROM sessions.coordination_advisor_analysis_revisions_v1($1, $2, $3::jsonb)`;
 
 const iso = (v: Date | string) => v instanceof Date ? v.toISOString() : new Date(v).toISOString();
 
@@ -141,6 +144,8 @@ export interface AdvisorStore {
    * with SESSION_INTEL_CONFLICTS_ENABLED and the `conflicts` control on; a store without it skips conflicts.
    */
   claims?(orgId: string, workspaceId: string, since: Date, limit: number): Promise<ClaimRow[]>;
+  /** Current fenced pointer-set revision for each conflict candidate (20261206213000). */
+  analysisRevisions?(orgId: string, workspaceId: string, refs: readonly SessionRef[]): Promise<ReadonlyMap<string, string | null>>;
 }
 
 /** `incarnation` (COORDINATION_ADVISOR_INCARNATION_ENABLED): upsert through 062220's v2; otherwise 062000's v1, as before. */
@@ -172,6 +177,11 @@ export function sqlAdvisorStore(db: SqlQuery, opts: { incarnation?: boolean } = 
     async claims(orgId, workspaceId, since, limit) {
       const { rows } = await db.query<Record<string, unknown>>(CLAIMS_SQL, [orgId, workspaceId, since, limit]);
       return parseClaimRows(rows);
+    },
+    async analysisRevisions(orgId, workspaceId, refs) {
+      const { rows } = await db.query<{ source: string; session_id: string; source_revision: string | null }>(ANALYSIS_REVISIONS_SQL,
+        [orgId, workspaceId, JSON.stringify(refs.map((r) => ({ source: r.harness, session_id: r.sessionId })))]);
+      return new Map(rows.map((r) => [refKey({ harness: r.source, sessionId: r.session_id }), r.source_revision]));
     },
     async recent(orgId, workspaceId, pairSince) {
       const { rows } = await db.query<Record<string, unknown>>(RECENT_SQL, [orgId, workspaceId, pairSince]);
@@ -209,6 +219,11 @@ export interface ScanStats {
   /** Conflicts on only: conflict advisories found, and workspaces whose conflicts were skipped (fail-open). */
   conflicts?: number;
   conflictsSkipped?: number;
+  /** Conflicts on only: live HIGH rows capped to LOW because one side's claims were not provably current. */
+  capAMiss?: number;
+  capAStale?: number;
+  capCMiss?: number;
+  capCStale?: number;
   /** Advisories skipped because their DM text could not be built; present only when one was. */
   messageFailed?: number;
 }
@@ -218,7 +233,8 @@ const emptyStats = (): ScanStats => ({
   cooldown: 0, capped: 0, dmSent: 0, dmFailed: 0, truncated: 0, failed: 0, rejected: 0,
 });
 const scanStats = (deps: ScanDeps): ScanStats =>
-  deps.conflicts === true ? { ...emptyStats(), conflicts: 0, conflictsSkipped: 0 } : emptyStats();
+  deps.conflicts === true ? { ...emptyStats(), conflicts: 0, conflictsSkipped: 0,
+    capAMiss: 0, capAStale: 0, capCMiss: 0, capCStale: 0 } : emptyStats();
 
 /** The artifact clipped to the column's 512 characters, by code point (never splitting a surrogate pair). */
 export function boundedArtifact(artifact: string): string {
@@ -352,7 +368,9 @@ async function workspaceConflicts(deps: ScanDeps, orgId: string, workspaceId: st
   };
   if (factsTruncated) return skip("facts truncated");
   if (!deps.store.claims) return skip("no claims reader");
+  if (!deps.store.analysisRevisions) return skip("no analysis coverage reader");
   let claims: ClaimRow[];
+  let sourceRevisions: ReadonlyMap<string, string | null>;
   try {
     claims = await deps.store.claims(orgId, workspaceId, claimsSince(since), CLAIMS_LIMIT);
   } catch (err) {
@@ -360,9 +378,21 @@ async function workspaceConflicts(deps: ScanDeps, orgId: string, workspaceId: st
   }
   if (claims.length >= CLAIMS_LIMIT) return skip(`claims read truncated at ${CLAIMS_LIMIT}`);
   try {
-    const result = liveConflictAdvisories(workspaceId, liveSessions(lanes, live, claims, now), now, deps.conflictBounds);
+    sourceRevisions = await deps.store.analysisRevisions(orgId, workspaceId,
+      lanes.map((l) => ({ harness: l.harness, sessionId: l.sessionId })));
+  } catch (err) {
+    return skip((err as { code?: unknown } | null)?.code === "42883"
+      ? "analysis coverage reader missing (20261206213000 not applied)"
+      : "analysis coverage read failed", err);
+  }
+  try {
+    const result = liveConflictAdvisories(workspaceId, liveSessions(lanes, live, claims, now, sourceRevisions), now, deps.conflictBounds);
     if (result.overBudget) return skip(`conflict budget exceeded (${result.overBudget})`);
-    const { advisories } = result;
+    const { advisories, stats: conflictStats } = result;
+    stats.capAMiss = (stats.capAMiss ?? 0) + conflictStats.cappedActionMissing;
+    stats.capAStale = (stats.capAStale ?? 0) + conflictStats.cappedActionStale;
+    stats.capCMiss = (stats.capCMiss ?? 0) + conflictStats.cappedClaimMissing;
+    stats.capCStale = (stats.capCStale ?? 0) + conflictStats.cappedClaimStale;
     stats.conflicts = (stats.conflicts ?? 0) + advisories.length;
     return advisories;
   } catch (err) {
@@ -472,9 +502,16 @@ export function advisorTick(make: (db: SqlQuery) => ScanDeps, opts: { intervalMs
     lastScan = t;
     deps ??= make(db);
     const stats = dirtyScan ? await scanDirty(db, deps, now, dirtyScan) : await scanOnce(deps, now);
-    // Counts only, in the message: the log allowlist has no fields for them.
-    if (!dirtyScan || stats.candidates > 0 || stats.failed > 0)
-      log.info(`coordination advisor scan: ${Object.entries(stats).map(([k, v]) => `${k}=${v}`).join(" ")}`, { count: stats.written });
+    // Counts only, in the message: the log allowlist has no fields for them. The shared logger bounds messages
+    // at 200 characters, so keep the four conflicts-only cap reasons on their own complete line.
+    const { capAMiss, capAStale = 0, capCMiss = 0, capCStale = 0, ...base } = stats;
+    if (!dirtyScan || stats.candidates > 0 || stats.failed > 0) {
+      log.info(`coordination advisor scan: ${Object.entries(base).map(([k, v]) => `${k}=${v}`).join(" ")}`, { count: stats.written });
+      if (capAMiss !== undefined) log.info(
+        `coordination advisor conflict caps: capAMiss=${capAMiss} capAStale=${capAStale} capCMiss=${capCMiss} capCStale=${capCStale}`,
+        { count: capAMiss + capAStale + capCMiss + capCStale },
+      );
+    }
     if (t - lastSweep >= (opts.sweepEveryMs ?? SWEEP_EVERY_MS)) {
       lastSweep = t;
       const swept = await deps.store.sweep();
