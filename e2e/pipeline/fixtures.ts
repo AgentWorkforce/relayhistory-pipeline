@@ -24,13 +24,15 @@ export const FIXTURES = {
   s3AfterReset: { sessionId: "0195f000-0000-7000-8000-00000000b003", originId: "origin-e2e-s3", marker: "pipesthreeafter" },
   s3Rearm: { sessionId: "0195f000-0000-7000-8000-00000000b004", originId: "origin-e2e-s3", marker: "pipesthreerearm" },
   buffered: { sessionId: "0195f000-0000-7000-8000-00000000b005", originId: "origin-e2e-buffered", marker: "pipebufferedmarker" },
+  workGroupA: { sessionId: "0195f000-0000-7000-8000-00000000c001", originId: "origin-e2e-work-groups", marker: "pipeworkgroupalpha" },
+  workGroupB: { sessionId: "0195f000-0000-7000-8000-00000000c002", originId: "origin-e2e-work-groups", marker: "pipeworkgroupbeta" },
 } as const satisfies Record<string, Fixture>;
 
 /**
  * One Desktop-shaped delivery batch (the shape e2e/selfhost/acceptance.ts sends), with an explicit batch id and
  * record revision so a test can send the same records again under a new batch (stale) or a newer revision.
  */
-export async function deliveryBatch(tenant: Tenant, f: Fixture, opts: { batch: string; revision: number }) {
+export async function deliveryBatch(tenant: Tenant, f: Fixture, opts: { batch: string; revision: number; agentName?: string }) {
   const project = `/e2e/${f.marker}`;
   const base = { git_branch: null, project, session_id: f.sessionId, source: SOURCE };
   const event = (id: number, role: string, text: string, ts: number) => ({
@@ -45,7 +47,7 @@ export async function deliveryBatch(tenant: Tenant, f: Fixture, opts: { batch: s
   });
   const payloads: [DeliveryKind, Record<string, unknown>][] = [
     ["session", {
-      agent_version: null, cwd: project, discovery_state: "full", first_activity_ms: STARTED_MS,
+      agent_name: opts.agentName ?? null, agent_version: null, cwd: project, discovery_state: "full", first_activity_ms: STARTED_MS,
       first_prompt: `${f.marker} first prompt`, git_branch: null, initial_commit: null,
       last_activity_ms: STARTED_MS + 2000, last_assistant_text: `${f.marker} assistant answer`,
       models_json: null, originator: null, parser_version: 1, project_key: null,

@@ -283,6 +283,8 @@ describe("G4-only schema: the post-G4 objects are absent", () => {
       "20261206212000_work_group_task_titles.sql",
       // Analysis coverage is post-G4 derived claim evidence only.
       "20261206213000_session_claim_analysis_coverage.sql",
+      // Hosted work-group evidence is post-G4 derived directory metadata only.
+      "20261207055000_work_group_hosted_evidence.sql",
       // G4 impact reviewed: re-emits only the buffered GC claim (post-G4) with an optional defer input; no table,
       // column or grant.
       "20261208000000_buffered_gc_defer_over_budget.sql",

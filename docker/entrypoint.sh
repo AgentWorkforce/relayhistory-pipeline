@@ -12,6 +12,7 @@ case "${SERVICE:-}" in
   bob-costas)       exec bun run /app/src/bob-costas/main.ts ;;
   coordination-advisor) exec bun run /app/src/coordination-advisor/main.ts ;;
   work-groups-producer) exec bun run /app/src/work-groups-producer/main.ts ;;
+  work-groups-evidence-bootstrap) exec bun run /app/src/session-pipeline/work-groups-evidence-bootstrap.ts "$@" ;;
   session-brief)    exec bun run /app/src/session-brief/main.ts ;;
   acquisition)      exec bun run /app/src/acquisition/main.ts ;;
   session-read-api) exec bun run /app/src/session-read-api/server.ts ;;

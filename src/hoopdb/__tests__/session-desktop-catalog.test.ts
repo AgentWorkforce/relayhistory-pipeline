@@ -213,6 +213,9 @@ test("writer atomically publishes real review metadata and marks complete source
     evidence_event_id: "delivery:machine:edge",
     evidence_observed_at: "2026-12-06T11:12:13.456Z",
   });
+  expect((await db.query(
+    "SELECT work_group_spawn_evidence_version,work_group_spawn_evidence_projected_at IS NOT NULL AS projected FROM sessions.session_directory WHERE session_id='session'",
+  )).rows[0]).toEqual({ work_group_spawn_evidence_version: 1, projected: true });
 });
 test("relationship evidence resolves only to one readable projected tool-call event", () => {
   const relationship = {
@@ -284,6 +287,23 @@ test("projector never calls truncated model or relationship metadata complete", 
   );
   expect(edges.relationships).toHaveLength(500);
   expect(edges.relationshipsComplete).toBe(false);
+});
+test("an incomplete relationship projection never marks hosted spawn evidence complete", async () => {
+  const db = await database();
+  await seed(db);
+  const catalog = directoryCatalogFromProjection(
+    Array.from({ length: 501 }, (_, i) => ({ table: "session_relationships" as const, row: {
+      relationship_uid: `r${i}`, child_session_id: `child${i}`, child_model: null,
+      child_agent_name: null, child_agent_type: null,
+    } })),
+  );
+  expect(catalog.relationshipsComplete).toBe(false);
+  await writeDirectoryCatalog(db as never, {
+    orgId: "org-a", workspaceId: "ws-a", harness: "codex", sessionId: "session",
+  }, catalog, { expectedEpoch: "1", sourceSessionId: "session" });
+  expect((await db.query(
+    "SELECT work_group_spawn_evidence_version,work_group_spawn_evidence_projected_at FROM sessions.session_directory WHERE session_id='session'",
+  )).rows[0]).toEqual({ work_group_spawn_evidence_version: 0, work_group_spawn_evidence_projected_at: null });
 });
 test("worker has no direct table grant; missing/tombstoned sessions are not live metadata", async () => {
   const db = await database();
