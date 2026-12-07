@@ -5,9 +5,11 @@
  * enables; "1", "on", "TRUE" and every other value leave it off. Values are never echoed.
  */
 import { exactTrueFlag, parseDirectoryWorkspaces, type FactsBackendKind } from "../session-read-api/config.ts";
+import { advisorTriggersEnabled } from "../shared/advisor-dirty-marker.ts";
 
 export const COORDINATION_ADVISOR_ENABLED = "COORDINATION_ADVISOR_ENABLED";
 export const COORDINATION_ADVISOR_INTERVAL_SECONDS = "COORDINATION_ADVISOR_INTERVAL_SECONDS";
+export const COORDINATION_ADVISOR_BACKSTOP_SECONDS = "COORDINATION_ADVISOR_BACKSTOP_SECONDS";
 export const COORDINATION_ADVISOR_PAIR_COOLDOWN_SECONDS = "COORDINATION_ADVISOR_PAIR_COOLDOWN_SECONDS";
 export const COORDINATION_ADVISOR_SESSION_HOURLY_CAP = "COORDINATION_ADVISOR_SESSION_HOURLY_CAP";
 export const COORDINATION_ADVISOR_RELAY_DM_ENABLED = "COORDINATION_ADVISOR_RELAY_DM_ENABLED";
@@ -36,11 +38,15 @@ export const SESSION_INTEL_CONFLICTS_ENABLED = "SESSION_INTEL_CONFLICTS_ENABLED"
 export const READ_API_DIRECTORY_WORKSPACES = "READ_API_DIRECTORY_WORKSPACES";
 
 export const DEFAULT_INTERVAL_SECONDS = 120;
+const DEFAULT_TRIGGER_INTERVAL_SECONDS = 10;
+const DEFAULT_BACKSTOP_SECONDS = 30 * 60;
 export const DEFAULT_PAIR_COOLDOWN_SECONDS = 21_600;
 export const DEFAULT_SESSION_HOURLY_CAP = 3;
 
 export interface AdvisorConfig {
   intervalMs: number;
+  /** Present in triggered mode. Each completed backstop sweep waits this long before starting again. */
+  backstopEveryMs?: number;
   pairCooldownMs: number;
   sessionHourlyCap: number;
   factsBackend: FactsBackendKind;
@@ -95,6 +101,7 @@ export function advisorConfig(env: Record<string, unknown>): AdvisorConfig {
   else throw new Error(`coordination advisor: ${COORDINATION_ADVISOR_FACTS_BACKEND} must be unset, "", "clickhouse" or "postgres"`);
   const dmOn = exactTrueFlag(env[COORDINATION_ADVISOR_RELAY_DM_ENABLED]);
   const incarnation = exactTrueFlag(env[COORDINATION_ADVISOR_INCARNATION_ENABLED]);
+  const triggers = advisorTriggersEnabled(env);
   // DMs fail closed in instance mode: mark_delivered_v1 is fenced to legacy rows, so an instance row would never be
   // marked delivered (delivered_at, delivery.dm and the pending -> delivered step would be wrong for every DM sent).
   // A DM itself is sent only when the upsert inserted or upgraded a row, so it would not repeat; the refusal stands
@@ -112,7 +119,9 @@ export function advisorConfig(env: Record<string, unknown>): AdvisorConfig {
     relayDm = { enabled: true, token: token.trim(), url: relayUrl(url.trim()) };
   }
   return {
-    intervalMs: positiveInteger(env, COORDINATION_ADVISOR_INTERVAL_SECONDS, DEFAULT_INTERVAL_SECONDS, 1) * 1_000,
+    intervalMs: positiveInteger(env, COORDINATION_ADVISOR_INTERVAL_SECONDS,
+      triggers ? DEFAULT_TRIGGER_INTERVAL_SECONDS : DEFAULT_INTERVAL_SECONDS, 1) * 1_000,
+    ...(triggers ? { backstopEveryMs: positiveInteger(env, COORDINATION_ADVISOR_BACKSTOP_SECONDS, DEFAULT_BACKSTOP_SECONDS, 1) * 1_000 } : {}),
     pairCooldownMs: positiveInteger(env, COORDINATION_ADVISOR_PAIR_COOLDOWN_SECONDS, DEFAULT_PAIR_COOLDOWN_SECONDS, 0) * 1_000,
     sessionHourlyCap: positiveInteger(env, COORDINATION_ADVISOR_SESSION_HOURLY_CAP, DEFAULT_SESSION_HOURLY_CAP, 0),
     factsBackend,

@@ -16,7 +16,7 @@ import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import pg from "pg";
 import { readFileSync } from "node:fs";
 import { fixturePgUrl, migrateAsOwner, rollBackLaterSlots, scratchDatabase, type ScratchDatabase } from "./hold-harness/pg.ts";
-import { expectBlocks, expectNotBlocked, openPair, type Pair } from "./hold-harness/two-conn.ts";
+import { expectBlocks, expectNotBlocked, openPair, start, waitUntilBlocked, type Pair } from "./hold-harness/two-conn.ts";
 
 setDefaultTimeout(300_000);
 const url = fixturePgUrl();
@@ -51,6 +51,39 @@ const install = (c: { query: pg.Client["query"] }, org = ORG) =>
 const insertBatch = (state: "pending" | "committed", id: string, org = ORG) =>
   `INSERT INTO sessions.ingest_batches(org_id,workspace_id,origin_id,batch_id,user_id,digest,receipt_id,state${state === "committed" ? ",committed_at" : ""})
    VALUES('${org}','ws','o','${id}','u','${"d".repeat(64)}','rhr_${"f".repeat(64)}','${state}'${state === "committed" ? ",clock_timestamp()" : ""})`;
+
+test.skipIf(!url)("advisor rollback sees a later ledger row committed while it waits for the migrator lock", async () => {
+  const db = await scratchDatabase(url!, { bootstrap: true, prefix: "advisor_down" });
+  cleanups.push(() => db.drop());
+  const slot = "20261206194818_coordination_advisor_dirty_workspaces";
+  const advisor = `upstream:${slot}.sql`;
+  const later = "upstream:20990101000000_advisor_down_race_probe.sql";
+  const down = readFileSync(`supabase/rollbacks/${slot}.down.sql`, "utf8");
+  await migrateAsOwner(db.ownerUrl);
+  await rollBackLaterSlots(db.ownerUrl, slot);
+  const p = await pair(db);
+  await p.a.query("INSERT INTO sessions.coordination_advisor_dirty_workspaces (org_id, workspace_id) VALUES ('org-advisor', 'ws')");
+  await p.b.query("SET default_transaction_isolation = 'repeatable read'");
+  await p.a.query("BEGIN; SELECT pg_advisory_xact_lock(961996,1)");
+
+  const pending = start(p.b, (c) => c.query(down));
+  const block = await waitUntilBlocked(p.observer, p.b, p.a, pending);
+  expect(block.waiting).toContainEqual(expect.objectContaining({
+    locktype: "advisory", mode: "ExclusiveLock", classid: 961996, objid: 1, objsubid: 2,
+  }));
+  await p.a.query("INSERT INTO sessions.__96bulls_migrations (name, sha256) VALUES ($1, $2)", [later, "f".repeat(64)]);
+  await p.a.query("COMMIT");
+
+  expect(await pending.promise).toMatchObject({ ok: false, error: {
+    code: "55000", message: "advisor dirty workspaces: a later migration is applied",
+  } });
+  const names = (await p.a.query<{ name: string }>(
+    "SELECT name FROM sessions.__96bulls_migrations WHERE name = ANY($1::text[]) ORDER BY name", [[advisor, later]],
+  )).rows.map((r) => r.name);
+  expect(names).toEqual([advisor, later]);
+  expect((await p.a.query("SELECT org_id, workspace_id FROM sessions.coordination_advisor_dirty_workspaces")).rows)
+    .toEqual([{ org_id: "org-advisor", workspace_id: "ws" }]);
+});
 
 describe.skipIf(!url)("062320 two-connection orderings (real PostgreSQL)", () => {
   test("1. install waits for an in-flight admission; then refuses on its pending batch, or proceeds once it committed", async () => {

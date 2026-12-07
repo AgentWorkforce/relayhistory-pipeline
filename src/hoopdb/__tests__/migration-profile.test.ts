@@ -2743,7 +2743,8 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
       const open = src.indexOf(tag, start) + tag.length;
       return src.slice(open, src.indexOf(tag, open));
     };
-    // 174330 is newest: 174329's down refuses (55000) while it is applied; its down restores the exact 174329 GC
+    await rollback("20261206194818_coordination_advisor_dirty_workspaces.down.sql");
+    // 174330 is now newest: 174329's down refuses (55000) while it is applied; its down restores the exact 174329 GC
     // bodies (Azure publication GC refused again).
     const AZGC = "upstream:20261205174330_publication_azure_gc.sql";
     expect(await names()).toContain(AZGC);
