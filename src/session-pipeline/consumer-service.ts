@@ -55,6 +55,7 @@ import {
   type SearchComposition,
 } from "../shared/search-composition.ts";
 import type { SearchProjectionState } from "./search-adapter.ts";
+import type { SearchSchemaStep } from "@rhc/search-index/contracts.ts";
 import type { TenantRunner } from "../session-read-api/liveness.ts";
 import type { SqlExecutor } from "@rhc/lib/pipeline/queue.ts";
 import { writerTransactionSql } from "./transaction-sql.ts";
@@ -86,7 +87,9 @@ import {
  * service only ever builds `createPostgresSearchComposition`, whose state is
  * always `postgresSearchState`.
  */
-export type WriterProjectionState = SearchProjectionState & { ensureSchema(owner: SqlExecutor): Promise<void> };
+export type WriterProjectionState = SearchProjectionState & {
+  ensureSchema(owner: SqlExecutor, onStep?: (step: SearchSchemaStep) => void): Promise<void>;
+};
 
 /** Attempts past this mark the pending row dead (dead-letter state) instead of retrying it. */
 export const MAX_ATTEMPTS = 24;

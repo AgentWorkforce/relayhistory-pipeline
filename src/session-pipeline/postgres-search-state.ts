@@ -8,6 +8,21 @@
 import type { SqlExecutor } from "@rhc/lib/pipeline/queue.ts";
 import type { TenantRunner } from "../session-read-api/liveness.ts";
 import type { SearchProjectionState } from "./search-adapter.ts";
+import type { SearchSchemaStep } from "@rhc/search-index/contracts.ts";
+import {
+  columnGrantsMissing,
+  columnMismatches,
+  namespaceExists,
+  policyExists,
+  primaryKeyColumns,
+  readColumns,
+  relationKind,
+  relationOwnedByCaller,
+  rowSecurity,
+  schemaGrantHeld,
+  tableGrantHeld,
+  type ColumnSpec,
+} from "@rhc/search-index/postgres-catalog.ts";
 
 /** A pg_policy-shaped row, as read from pg_policy or pg_policies. */
 export interface TenantPolicyRow {
@@ -35,15 +50,44 @@ export function isTenantOnlyPolicy(row: TenantPolicyRow): boolean {
   );
 }
 
-export function postgresSearchState(options: { reader?: TenantRunner; backendId: string; fromMs: number; schema?: string }): SearchProjectionState & { ensureSchema(owner: SqlExecutor): Promise<void> } {
+/** The projection_state columns, as the catalog reports them (extra columns are a newer release's). */
+const STATE_COLUMNS: readonly ColumnSpec[] = [
+  ...["backend_id", "org_id", "workspace_id", "source", "session_id", "canonical_session_id"].map((name) => ({ name, type: "text", notNull: true })),
+  ...["source_epoch", "coverage_from_ms", "revision", "row_count"].map((name) => ({ name, type: "bigint", notNull: true })),
+  { name: "complete", type: "boolean", notNull: true },
+  { name: "updated_at", type: "timestamp with time zone", notNull: true },
+];
+const STATE_KEY = ["backend_id", "org_id", "workspace_id", "source", "session_id"];
+/** The projection_state columns the read API's completeness check (partials) reads. */
+const READER_COLUMNS = ["backend_id", "org_id", "workspace_id", "source", "session_id", "canonical_session_id", "source_epoch", "coverage_from_ms", "complete"];
+const READER_ROLE = "bulls96_read_api";
+
+export type SchemaStepListener = (step: SearchSchemaStep) => void;
+
+export function postgresSearchState(options: { reader?: TenantRunner; backendId: string; fromMs: number; schema?: string }): SearchProjectionState & { ensureSchema(owner: SqlExecutor, onStep?: SchemaStepListener): Promise<void> } {
   const schema = options.schema ?? "search_index";
   const { backendId, fromMs, reader } = options;
   if (!/^[a-z_][a-z0-9_]{0,62}$/.test(schema) || !/^[a-zA-Z0-9._-]{1,128}$/.test(options.backendId) || !Number.isSafeInteger(options.fromMs) || options.fromMs < 0) throw new Error("search state configuration invalid");
   const table = `"${schema}".projection_state`;
   return {
-    async ensureSchema(owner) {
-      await owner.query(`CREATE SCHEMA IF NOT EXISTS "${schema}"`);
-      await owner.query(`CREATE TABLE IF NOT EXISTS ${table} (
+    /**
+     * Catalog first, then only the missing work (postgres-catalog.ts): a
+     * rerun against a converged database issues no DDL and no GRANT, so it
+     * takes no lock on projection_state or transcript_events. A present table
+     * with another shape is refused, never altered.
+     */
+    async ensureSchema(owner, onStep) {
+      const step = (object: string, action: SearchSchemaStep["action"]) => onStep?.({ object, action });
+      const label = `${schema}.projection_state`;
+      if (await namespaceExists(owner, schema)) step(`schema ${schema}`, "present");
+      else {
+        await owner.query(`CREATE SCHEMA IF NOT EXISTS "${schema}"`);
+        step(`schema ${schema}`, "created");
+      }
+      const kind = await relationKind(owner, table);
+      const created = kind === null;
+      if (created) {
+        await owner.query(`CREATE TABLE IF NOT EXISTS ${table} (
         backend_id text NOT NULL, org_id text NOT NULL, workspace_id text NOT NULL,
         source text NOT NULL, session_id text NOT NULL, canonical_session_id text NOT NULL,
         source_epoch bigint NOT NULL, coverage_from_ms bigint NOT NULL,
@@ -51,15 +95,38 @@ export function postgresSearchState(options: { reader?: TenantRunner; backendId:
         complete boolean NOT NULL, updated_at timestamptz NOT NULL,
         PRIMARY KEY(backend_id,org_id,workspace_id,source,session_id)
       )`);
-      await owner.query(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`);
-      await owner.query(`ALTER TABLE ${table} FORCE ROW LEVEL SECURITY`);
-      await owner.query(`DO $policy$ BEGIN
+        step(`table ${label}`, "created");
+      } else {
+        if ((kind !== "r" && kind !== "p") || !(await relationOwnedByCaller(owner, table)) ||
+            columnMismatches(await readColumns(owner, table), STATE_COLUMNS).length > 0 ||
+            JSON.stringify(await primaryKeyColumns(owner, table)) !== JSON.stringify(STATE_KEY))
+          throw new Error("search state schema drift: projection_state shape or owner");
+        step(`table ${label}`, "present");
+      }
+      // Each flag only while it is off: ALTER TABLE takes ACCESS EXCLUSIVE even as a no-op.
+      const fixed = created ? "created" : "repaired";
+      const security = await rowSecurity(owner, table);
+      if (security?.enabled === true) step(`row security ${label}`, "present");
+      else {
+        await owner.query(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`);
+        step(`row security ${label}`, fixed);
+      }
+      if (security?.forced === true) step(`forced row security ${label}`, "present");
+      else {
+        await owner.query(`ALTER TABLE ${table} FORCE ROW LEVEL SECURITY`);
+        step(`forced row security ${label}`, fixed);
+      }
+      if (await policyExists(owner, table, "tenant_only")) step(`policy ${label}.tenant_only`, "present");
+      else {
+        await owner.query(`DO $policy$ BEGIN
         IF NOT EXISTS(SELECT 1 FROM pg_policies WHERE schemaname='${schema}' AND tablename='projection_state' AND policyname='tenant_only') THEN
           CREATE POLICY tenant_only ON ${table}
             USING(org_id=current_setting('bulls96_read.org_id',true) AND workspace_id=current_setting('bulls96_read.workspace_id',true))
             WITH CHECK(org_id=current_setting('bulls96_read.org_id',true) AND workspace_id=current_setting('bulls96_read.workspace_id',true));
         END IF;
       END $policy$`);
+        step(`policy ${label}.tenant_only`, fixed);
+      }
       const { rows } = await owner.query<{ name: string; command: string; roles: string; permissive: boolean; qual: string | null; check: string | null }>(
         `SELECT polname AS name,polcmd::text AS command,
           CASE WHEN polroles = '{0}' THEN '{0}'
@@ -106,11 +173,27 @@ export function postgresSearchState(options: { reader?: TenantRunner; backendId:
         // bootstrap has run, so the grant lives here. Without it every /events read is a 503
         // ("permission denied for schema"). Only the columns partials reads; no writes. If the events
         // table exists, its SELECT grant is issued only after its forced tenant_only policy verifies.
-        await owner.query(`GRANT USAGE ON SCHEMA "${schema}" TO bulls96_read_api`);
-        await owner.query(`GRANT SELECT (backend_id,org_id,workspace_id,source,session_id,canonical_session_id,source_epoch,coverage_from_ms,complete)
+        // Each grant is issued only while the reader lacks it as a direct ACL entry (a GRANT
+        // rewrites the catalog row and races live sessions even when it changes nothing).
+        if (await schemaGrantHeld(owner, schema, READER_ROLE, "USAGE")) step(`grant ${schema} USAGE to ${READER_ROLE}`, "present");
+        else {
+          await owner.query(`GRANT USAGE ON SCHEMA "${schema}" TO bulls96_read_api`);
+          step(`grant ${schema} USAGE to ${READER_ROLE}`, "created");
+        }
+        if ((await columnGrantsMissing(owner, table, READER_COLUMNS, READER_ROLE, "SELECT")).length === 0)
+          step(`grant ${label} SELECT(columns) to ${READER_ROLE}`, "present");
+        else {
+          await owner.query(`GRANT SELECT (backend_id,org_id,workspace_id,source,session_id,canonical_session_id,source_epoch,coverage_from_ms,complete)
           ON ${table} TO bulls96_read_api`);
-        if (eventRelation.rows[0]?.present)
-          await owner.query(`GRANT SELECT ON ${eventTable} TO bulls96_read_api`);
+          step(`grant ${label} SELECT(columns) to ${READER_ROLE}`, "created");
+        }
+        if (eventRelation.rows[0]?.present) {
+          if (await tableGrantHeld(owner, eventTable, READER_ROLE, "SELECT")) step(`grant ${schema}.transcript_events SELECT to ${READER_ROLE}`, "present");
+          else {
+            await owner.query(`GRANT SELECT ON ${eventTable} TO bulls96_read_api`);
+            step(`grant ${schema}.transcript_events SELECT to ${READER_ROLE}`, "created");
+          }
+        }
       }
     },
     async fromMs() { return fromMs; },

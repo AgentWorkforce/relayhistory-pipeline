@@ -180,8 +180,21 @@ export interface SearchIndexHealth {
   readonly code: string;
 }
 
+/**
+ * One `ensureSchema` step outcome: the object was already exactly right and
+ * left alone (`present`), was absent and created (`created`), or held a
+ * missing security flag or grant that was added (`repaired`). `object` names
+ * a schema object only (never data, credentials or backend text).
+ */
+export interface SearchSchemaStep {
+  readonly object: string;
+  readonly action: "present" | "created" | "repaired";
+}
+
 export interface SearchCallContext {
   readonly signal?: AbortSignal;
+  /** `ensureSchema` only: told each step's outcome (an adapter may ignore it). */
+  readonly onSchemaStep?: (step: SearchSchemaStep) => void;
 }
 
 export interface SearchIndexAdapter {

@@ -36,8 +36,13 @@
 -- bootstrap holds the advisory lock and rolls everything back on failure).
 -- This file holds no BEGIN/COMMIT of its own: its own COMMIT would end the
 -- outer transaction early, drop the lock and lock_timeout, and leave a
--- partial commit behind when verify later fails. Grants converge on rerun:
--- every grant below is revoked first, then granted exactly.
+-- partial commit behind when verify later fails. Grants and writer policies
+-- converge on rerun, per object and only where the catalog differs: an object
+-- whose writer ACL (or policy) is already exact is left untouched; a drifted
+-- one is revoked first, then granted exactly (or its policy recreated). A
+-- converged rerun therefore issues no GRANT, REVOKE or policy DDL at all and
+-- reports one "unchanged" NOTICE per object, then section counts (object
+-- names and counts only).
 --
 -- Authority: creating the role, or promoting the migrate-provisioned bare
 -- NOLOGIN role, needs CREATEROLE (PostgreSQL 16+: plus the creator ADMIN
@@ -230,165 +235,179 @@ BEGIN
 END
 $claim$;
 
--- Schema access (revoke-first so a rerun converges drift).
-REVOKE ALL ON SCHEMA sessions FROM search_consumer_runtime;
-REVOKE ALL ON SCHEMA search_index FROM search_consumer_runtime;
-GRANT USAGE ON SCHEMA sessions TO search_consumer_runtime;
-GRANT USAGE ON SCHEMA search_index TO search_consumer_runtime;
-
--- Ledger + marker reads the runWorker readiness gate needs (read-only, no
--- membership borrowed).
-REVOKE ALL ON sessions.__96bulls_migrations FROM search_consumer_runtime;
-REVOKE ALL ON sessions.__96bulls_role_validation FROM search_consumer_runtime;
-GRANT SELECT ON sessions.__96bulls_migrations TO search_consumer_runtime;
-GRANT SELECT ON sessions.__96bulls_role_validation TO search_consumer_runtime;
-
--- Pointer surface (revoke-first, then exactly what the tick issues).
-REVOKE ALL ON sessions.session_index FROM search_consumer_runtime;
-REVOKE ALL ON sessions.session_index_ext FROM search_consumer_runtime;
-GRANT SELECT, INSERT, UPDATE, DELETE ON sessions.session_index TO search_consumer_runtime;
-GRANT SELECT, INSERT, UPDATE ON sessions.session_index_ext TO search_consumer_runtime;
-REVOKE ALL ON FUNCTION sessions.upsert_session_index(jsonb) FROM search_consumer_runtime;
-REVOKE ALL ON FUNCTION sessions.session_index_batch(jsonb) FROM search_consumer_runtime;
-REVOKE ALL ON FUNCTION sessions.session_publication_is_managed(text, text, text, text, text) FROM search_consumer_runtime;
-REVOKE ALL ON FUNCTION sessions.session_publication_lock(jsonb) FROM search_consumer_runtime;
-GRANT EXECUTE ON FUNCTION sessions.upsert_session_index(jsonb) TO search_consumer_runtime;
-GRANT EXECUTE ON FUNCTION sessions.session_index_batch(jsonb) TO search_consumer_runtime;
-GRANT EXECUTE ON FUNCTION sessions.session_publication_is_managed(text, text, text, text, text) TO search_consumer_runtime;
-GRANT EXECUTE ON FUNCTION sessions.session_publication_lock(jsonb) TO search_consumer_runtime;
--- A recreated writer loses migration-time grants. Reconcile this narrow capability on
--- every bootstrap too; older schema prefixes remain supported while enforcement is off.
-DO $operator_erase$ BEGIN
- IF to_regprocedure('sessions.ingest_operator_runtime_upsert(jsonb,text,text)') IS NOT NULL THEN
-  REVOKE ALL ON FUNCTION sessions.ingest_operator_runtime_upsert(jsonb,text,text) FROM search_consumer_runtime;
-  GRANT EXECUTE ON FUNCTION sessions.ingest_operator_runtime_upsert(jsonb,text,text) TO search_consumer_runtime;
- END IF;
-END $operator_erase$;
---174327: qualified namespace stamping is private to this configured writer.
-DO $operator_azure$ BEGIN
- IF to_regprocedure('sessions.upsert_session_index_azure(jsonb,text)') IS NOT NULL THEN
-  REVOKE ALL ON FUNCTION sessions.upsert_session_index_azure(jsonb,text) FROM search_consumer_runtime;
-  GRANT EXECUTE ON FUNCTION sessions.upsert_session_index_azure(jsonb,text) TO search_consumer_runtime;
- END IF;
- IF to_regprocedure('sessions.ingest_operator_runtime_upsert_azure(jsonb,text,text,text)') IS NOT NULL THEN
-  REVOKE ALL ON FUNCTION sessions.ingest_operator_runtime_upsert_azure(jsonb,text,text,text) FROM search_consumer_runtime;
-  GRANT EXECUTE ON FUNCTION sessions.ingest_operator_runtime_upsert_azure(jsonb,text,text,text) TO search_consumer_runtime;
- END IF;
-END $operator_azure$;
-
-
--- Repo catalog the pointer upsert maintains through these invoker helpers
--- (upsert_session_index calls them as the writer, so they need EXECUTE plus
--- the table DML below, not SECURITY DEFINER). resolve_repo reads repo_live,
--- and the directory project_name trigger reads legacy_remote, so both are
--- in the set: a direct upsert carrying git fields 42501s without the
--- lock/resolve/live trio (the composed e2e seeds carry no git fields, so
--- resolve_repo returns before the catalog lock).
-REVOKE ALL ON FUNCTION sessions.applied_repo_evidence(jsonb, jsonb) FROM search_consumer_runtime;
-REVOKE ALL ON FUNCTION sessions.canonical_remote(text) FROM search_consumer_runtime;
-REVOKE ALL ON FUNCTION sessions.clean_root_commit(text) FROM search_consumer_runtime;
-REVOKE ALL ON FUNCTION sessions.lock_repo_catalog(text) FROM search_consumer_runtime;
-REVOKE ALL ON FUNCTION sessions.resolve_repo(text, text, text, timestamp with time zone) FROM search_consumer_runtime;
-REVOKE ALL ON FUNCTION sessions.repo_live(text, uuid) FROM search_consumer_runtime;
-REVOKE ALL ON FUNCTION sessions.legacy_remote(text) FROM search_consumer_runtime;
--- The directory projector rebuilds search_text inline through this immutable
--- SQL helper (not SECURITY DEFINER); without EXECUTE every pointer upsert
--- fails 42501 after the lock succeeds.
-REVOKE ALL ON FUNCTION sessions.session_directory_search_text(text, text, text, text, text, text, text, text) FROM search_consumer_runtime;
--- The partial expression index session_directory_tenant_project_text_trgm_idx
--- evaluates this immutable SQL helper as the writing role on every live
--- session_directory write carrying a project id, project key or repository;
--- without EXECUTE those writes fail 42501 (migration 20261105045030).
-REVOKE ALL ON FUNCTION sessions.session_directory_project_text(text, text, text) FROM search_consumer_runtime;
-GRANT EXECUTE ON FUNCTION sessions.applied_repo_evidence(jsonb, jsonb) TO search_consumer_runtime;
-GRANT EXECUTE ON FUNCTION sessions.canonical_remote(text) TO search_consumer_runtime;
-GRANT EXECUTE ON FUNCTION sessions.clean_root_commit(text) TO search_consumer_runtime;
-GRANT EXECUTE ON FUNCTION sessions.lock_repo_catalog(text) TO search_consumer_runtime;
-GRANT EXECUTE ON FUNCTION sessions.resolve_repo(text, text, text, timestamp with time zone) TO search_consumer_runtime;
-GRANT EXECUTE ON FUNCTION sessions.repo_live(text, uuid) TO search_consumer_runtime;
-GRANT EXECUTE ON FUNCTION sessions.legacy_remote(text) TO search_consumer_runtime;
-GRANT EXECUTE ON FUNCTION sessions.session_directory_search_text(text, text, text, text, text, text, text, text) TO search_consumer_runtime;
-GRANT EXECUTE ON FUNCTION sessions.session_directory_project_text(text, text, text) TO search_consumer_runtime;
-REVOKE ALL ON sessions.repos FROM search_consumer_runtime;
-REVOKE ALL ON sessions.repo_names FROM search_consumer_runtime;
-GRANT SELECT, INSERT, UPDATE ON sessions.repos TO search_consumer_runtime;
-GRANT SELECT, INSERT, UPDATE ON sessions.repo_names TO search_consumer_runtime;
-
--- Directory projection + tombstone propagation (direct DML, not functions).
--- The projector reads resurrection fences to gate stale resurrections, so the
--- writer holds SELECT plus the transparent policy there (same trusted model
--- as the other directory tables: the writer sees every tenant's fences, and
--- must, or a stale manifest resurrects a fenced tombstone).
-REVOKE ALL ON sessions.session_directory_resurrection_fences FROM search_consumer_runtime;
-GRANT SELECT ON sessions.session_directory_resurrection_fences TO search_consumer_runtime;
-REVOKE ALL ON sessions.session_directory FROM search_consumer_runtime;
-REVOKE ALL ON sessions.session_directory_users FROM search_consumer_runtime;
-REVOKE ALL ON sessions.session_directory_machines FROM search_consumer_runtime;
-REVOKE ALL ON sessions.session_briefs FROM search_consumer_runtime;
-GRANT SELECT, INSERT, UPDATE, DELETE ON sessions.session_directory TO search_consumer_runtime;
-GRANT SELECT, INSERT, UPDATE, DELETE ON sessions.session_directory_users TO search_consumer_runtime;
-GRANT SELECT, INSERT, UPDATE, DELETE ON sessions.session_directory_machines TO search_consumer_runtime;
-REVOKE ALL ON sessions.session_directory_agents FROM search_consumer_runtime;
-REVOKE ALL ON sessions.session_directory_relationships FROM search_consumer_runtime;
--- The catalog write diffs existing edges first (INSERT ... SELECT and the
--- drop CTEs read the tables they maintain), so the writer holds SELECT too.
-GRANT SELECT, INSERT, UPDATE, DELETE ON sessions.session_directory_agents TO search_consumer_runtime;
-GRANT SELECT, INSERT, UPDATE, DELETE ON sessions.session_directory_relationships TO search_consumer_runtime;
-GRANT SELECT ON sessions.session_briefs TO search_consumer_runtime;
-
--- Fanout enqueue: the publication-authority retry runs the pointer upsert with a
--- real Postgres queue (not the dropped fanout), so every upsert INSERTs its
--- fanout stages into sessions.pipeline_jobs. INSERT-only: the writer never
--- reads, claims or deletes queue rows.
-REVOKE ALL ON sessions.pipeline_jobs FROM search_consumer_runtime;
-GRANT INSERT ON sessions.pipeline_jobs TO search_consumer_runtime;
-
--- Directory event watermarks (the erased and live-complete branches). INSERT on
--- event_pending is required because the AFTER trigger on session_index
--- (sessions.session_directory_events_changed, SECURITY INVOKER) inserts the
--- dirty marker as the writer: without INSERT every pointer write fails 42501.
--- Only that invoker trigger writes extra tables from the writer's statements;
--- every other trigger reachable from the writer's writes is SECURITY DEFINER
--- (replay, history sync, seed, publication guard, brief documents) or touches
--- only the NEW row (project_name, tombstone), except event_times_forget,
--- whose DELETE the writer is already granted below.
-REVOKE ALL ON sessions.session_directory_event_pending FROM search_consumer_runtime;
-REVOKE ALL ON sessions.session_directory_event_times FROM search_consumer_runtime;
-GRANT SELECT, INSERT, UPDATE ON sessions.session_directory_event_pending TO search_consumer_runtime;
-GRANT SELECT, INSERT, DELETE ON sessions.session_directory_event_times TO search_consumer_runtime;
-
--- Search write surface. DELETE on transcript_events is required: the adapter
--- erases a scope's rows there (synchronousErasure). DELETE on
--- projection_state is required: the tombstone backstop retires erasure
--- residue atomically (a complete row_count=0 state with no transcript rows
--- left), in one statement, so the same tombstones are not re-sent forever.
-REVOKE ALL ON search_index.transcript_events FROM search_consumer_runtime;
-REVOKE ALL ON search_index.projection_state FROM search_consumer_runtime;
-GRANT SELECT, INSERT, UPDATE, DELETE ON search_index.transcript_events TO search_consumer_runtime;
-GRANT SELECT, INSERT, UPDATE, DELETE ON search_index.projection_state TO search_consumer_runtime;
-
--- New and old writers both evaluate the stored search vector on writes.
-DO $search_vector$
+-- Grants, catalog-checked per object. Each object's direct ACL entries for
+-- the writer are read first (aclexplode; column ACLs too for tables). When
+-- they already equal exactly the privileges below, with no grant option and
+-- no column grant, the object is left alone: no REVOKE, no GRANT, so a rerun
+-- against a converged database rewrites no catalog row and contends with no
+-- live session (an upgrade's rerun otherwise raced the previous release's
+-- writers). Any difference (a missing grant, an extra privilege, a grant
+-- option, a column grant) converges that object exactly as before: REVOKE ALL
+-- (which also clears its column grants), then GRANT exactly the list.
+-- Spec rows are kind|object|privileges|mode:
+--   exact     revoke-first convergence; the object must exist (a missing one
+--             fails with the same 3F000/42P01/42883 a plain GRANT raises);
+--   optional  the same, skipped when the function does not exist (older schema
+--             prefixes remain supported while enforcement is off);
+--   ensure    grant only when absent, never revoke (the search vector, which
+--             a migration may also grant).
+-- What each privilege is for:
+--   * schema USAGE on sessions and search_index (without it every sessions.*
+--     call fails 42501);
+--   * ledger + marker reads the runWorker readiness gate needs (read-only, no
+--     membership borrowed);
+--   * the pointer surface: exactly what the tick issues, including the
+--     SECURITY DEFINER session_publication_is_managed and its lock;
+--   * the operator erase and Azure namespace writers (#174327: qualified
+--     namespace stamping is private to this configured writer), when the
+--     applied schema has them;
+--   * the repo catalog the pointer upsert maintains through invoker helpers
+--     (resolve_repo reads repo_live, the directory project_name trigger reads
+--     legacy_remote); session_directory_search_text rebuilds search_text
+--     inline, and the partial expression index
+--     session_directory_tenant_project_text_trgm_idx evaluates
+--     session_directory_project_text as the writing role (migration
+--     20261105045030);
+--   * directory projection + tombstone propagation (direct DML). The
+--     projector reads resurrection fences to gate stale resurrections; the
+--     catalog write diffs existing edges first, so agents/relationships carry
+--     SELECT too;
+--   * fanout enqueue: INSERT-only on pipeline_jobs (the writer never reads,
+--     claims or deletes queue rows);
+--   * directory event watermarks: INSERT on event_pending is required because
+--     the AFTER trigger on session_index (session_directory_events_changed,
+--     SECURITY INVOKER) inserts the dirty marker as the writer;
+--   * the search write surface: DELETE on transcript_events (synchronous
+--     erasure) and on projection_state (the tombstone backstop retires erasure
+--     residue atomically);
+--   * the writer's own durable tables (owner-created by the bootstrap Job).
+DO $grants$
+DECLARE
+  v_role constant oid := 'search_consumer_runtime'::regrole;
+  v_spec constant text[] := ARRAY[
+    'schema|sessions|USAGE|exact',
+    'schema|search_index|USAGE|exact',
+    'table|sessions.__96bulls_migrations|SELECT|exact',
+    'table|sessions.__96bulls_role_validation|SELECT|exact',
+    'table|sessions.session_index|SELECT,INSERT,UPDATE,DELETE|exact',
+    'table|sessions.session_index_ext|SELECT,INSERT,UPDATE|exact',
+    'function|sessions.upsert_session_index(jsonb)|EXECUTE|exact',
+    'function|sessions.session_index_batch(jsonb)|EXECUTE|exact',
+    'function|sessions.session_publication_is_managed(text, text, text, text, text)|EXECUTE|exact',
+    'function|sessions.session_publication_lock(jsonb)|EXECUTE|exact',
+    'function|sessions.ingest_operator_runtime_upsert(jsonb,text,text)|EXECUTE|optional',
+    'function|sessions.upsert_session_index_azure(jsonb,text)|EXECUTE|optional',
+    'function|sessions.ingest_operator_runtime_upsert_azure(jsonb,text,text,text)|EXECUTE|optional',
+    'function|sessions.applied_repo_evidence(jsonb, jsonb)|EXECUTE|exact',
+    'function|sessions.canonical_remote(text)|EXECUTE|exact',
+    'function|sessions.clean_root_commit(text)|EXECUTE|exact',
+    'function|sessions.lock_repo_catalog(text)|EXECUTE|exact',
+    'function|sessions.resolve_repo(text, text, text, timestamp with time zone)|EXECUTE|exact',
+    'function|sessions.repo_live(text, uuid)|EXECUTE|exact',
+    'function|sessions.legacy_remote(text)|EXECUTE|exact',
+    'function|sessions.session_directory_search_text(text, text, text, text, text, text, text, text)|EXECUTE|exact',
+    'function|sessions.session_directory_project_text(text, text, text)|EXECUTE|exact',
+    'table|sessions.repos|SELECT,INSERT,UPDATE|exact',
+    'table|sessions.repo_names|SELECT,INSERT,UPDATE|exact',
+    'table|sessions.session_directory_resurrection_fences|SELECT|exact',
+    'table|sessions.session_directory|SELECT,INSERT,UPDATE,DELETE|exact',
+    'table|sessions.session_directory_users|SELECT,INSERT,UPDATE,DELETE|exact',
+    'table|sessions.session_directory_machines|SELECT,INSERT,UPDATE,DELETE|exact',
+    'table|sessions.session_briefs|SELECT|exact',
+    'table|sessions.session_directory_agents|SELECT,INSERT,UPDATE,DELETE|exact',
+    'table|sessions.session_directory_relationships|SELECT,INSERT,UPDATE,DELETE|exact',
+    'table|sessions.pipeline_jobs|INSERT|exact',
+    'table|sessions.session_directory_event_pending|SELECT,INSERT,UPDATE|exact',
+    'table|sessions.session_directory_event_times|SELECT,INSERT,DELETE|exact',
+    'table|search_index.transcript_events|SELECT,INSERT,UPDATE,DELETE|exact',
+    'table|search_index.projection_state|SELECT,INSERT,UPDATE,DELETE|exact',
+    'function|search_index.transcript_search_vector_v1(text,text,text,text[],text[])|EXECUTE|ensure',
+    'table|sessions.search_consumer_pending|SELECT,INSERT,UPDATE,DELETE|exact',
+    'table|sessions.search_consumer_progress|SELECT,INSERT,UPDATE|exact'
+  ];
+  v_item text;
+  v_kind text;
+  v_obj text;
+  v_want text;
+  v_mode text;
+  v_wanted text;
+  v_have text;
+  v_oid oid;
+  v_acl aclitem[];
+  v_target text;
+  v_column_grant boolean;
+  v_unchanged integer := 0;
+  v_converged integer := 0;
 BEGIN
-  IF to_regprocedure('search_index.transcript_search_vector_v1(text,text,text,text[],text[])') IS NOT NULL THEN
-    GRANT EXECUTE ON FUNCTION search_index.transcript_search_vector_v1(text,text,text,text[],text[]) TO search_consumer_runtime;
-  END IF;
-END $search_vector$;
-
--- The writer's own durable tables (owner-created by the bootstrap Job).
-REVOKE ALL ON sessions.search_consumer_pending FROM search_consumer_runtime;
-REVOKE ALL ON sessions.search_consumer_progress FROM search_consumer_runtime;
-GRANT SELECT, INSERT, UPDATE, DELETE ON sessions.search_consumer_pending TO search_consumer_runtime;
-GRANT SELECT, INSERT, UPDATE ON sessions.search_consumer_progress TO search_consumer_runtime;
+  FOREACH v_item IN ARRAY v_spec LOOP
+    v_kind := split_part(v_item, '|', 1);
+    v_obj := split_part(v_item, '|', 2);
+    v_want := split_part(v_item, '|', 3);
+    v_mode := split_part(v_item, '|', 4);
+    v_column_grant := false;
+    IF v_kind = 'schema' THEN
+      SELECT n.oid, n.nspacl INTO v_oid, v_acl FROM pg_catalog.pg_namespace n WHERE n.nspname = v_obj;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION USING ERRCODE = '3F000', MESSAGE = format('schema "%s" does not exist', v_obj);
+      END IF;
+      v_target := 'SCHEMA ' || quote_ident(v_obj);
+    ELSIF v_kind = 'table' THEN
+      v_oid := v_obj::regclass;  -- 42P01 when missing, as the plain GRANT raised
+      SELECT c.relacl INTO v_acl FROM pg_catalog.pg_class c WHERE c.oid = v_oid;
+      v_column_grant := EXISTS (
+        SELECT 1 FROM pg_catalog.pg_attribute a CROSS JOIN pg_catalog.aclexplode(a.attacl) x
+         WHERE a.attrelid = v_oid AND a.attnum > 0 AND NOT a.attisdropped AND x.grantee = v_role);
+      v_target := 'TABLE ' || v_oid::regclass::text;
+    ELSE
+      v_oid := to_regprocedure(v_obj);
+      IF v_oid IS NULL THEN
+        IF v_mode IN ('optional', 'ensure') THEN CONTINUE; END IF;
+        v_oid := v_obj::regprocedure;  -- 42883 when missing, as the plain GRANT raised
+      END IF;
+      SELECT p.proacl INTO v_acl FROM pg_catalog.pg_proc p WHERE p.oid = v_oid;
+      v_target := 'FUNCTION ' || v_oid::regprocedure::text;
+    END IF;
+    SELECT coalesce(string_agg(w, ',' ORDER BY w), '') INTO v_wanted
+      FROM unnest(string_to_array(v_want, ',')) AS w;
+    -- aclexplode(NULL) yields no rows: a default ACL never names the writer.
+    SELECT coalesce(string_agg(p, ',' ORDER BY p), '') INTO v_have
+      FROM (SELECT DISTINCT x.privilege_type || CASE WHEN x.is_grantable THEN '*' ELSE '' END AS p
+              FROM pg_catalog.aclexplode(v_acl) x WHERE x.grantee = v_role) AS held;
+    IF v_mode = 'ensure' THEN
+      IF v_have LIKE '%' || v_wanted || '%' THEN
+        v_unchanged := v_unchanged + 1;
+        RAISE NOTICE 'search_consumer_runtime bootstrap: unchanged grant on %', v_obj;
+      ELSE
+        EXECUTE format('GRANT %s ON %s TO search_consumer_runtime', v_want, v_target);
+        v_converged := v_converged + 1;
+        RAISE NOTICE 'search_consumer_runtime bootstrap: converged grant on %', v_obj;
+      END IF;
+    ELSIF v_have = v_wanted AND NOT v_column_grant THEN
+      v_unchanged := v_unchanged + 1;
+      RAISE NOTICE 'search_consumer_runtime bootstrap: unchanged grant on %', v_obj;
+    ELSE
+      EXECUTE format('REVOKE ALL ON %s FROM search_consumer_runtime', v_target);
+      EXECUTE format('GRANT %s ON %s TO search_consumer_runtime', v_want, v_target);
+      v_converged := v_converged + 1;
+      RAISE NOTICE 'search_consumer_runtime bootstrap: converged grant on %', v_obj;
+    END IF;
+  END LOOP;
+  RAISE NOTICE 'search_consumer_runtime bootstrap: grants unchanged=% converged=%', v_unchanged, v_converged;
+END
+$grants$;
 
 -- Transparent RLS for the writer: PERMISSIVE FOR ALL USING (true), one policy
 -- per RLS-enabled table the tick touches. Without these the member-read
 -- policies (TO authenticated only) leave the writer blind: reconcile, the
 -- freshness self-check and the tombstone backstop all return empty and the
--- tick wrongly reports complete. Recreated on rerun so definition drift
--- converges; verify fails on any other writer-targeted policy.
+-- tick wrongly reports complete. Catalog-checked: a table whose
+-- search_consumer_trusted policy is already exactly this definition is left
+-- alone (DROP/CREATE POLICY take ACCESS EXCLUSIVE on the table even when
+-- nothing changes); a missing or drifted one is dropped and recreated. Verify
+-- fails on any other writer-targeted policy.
 DO $policies$
 DECLARE
+  v_role constant oid := 'search_consumer_runtime'::regrole;
   v_tables text[] := ARRAY[
     'sessions.session_index',
     'sessions.session_index_ext',
@@ -410,15 +429,39 @@ DECLARE
     'search_index.projection_state'
   ];
   v_table text;
+  v_rel oid;
+  v_unchanged integer := 0;
+  v_converged integer := 0;
 BEGIN
   FOREACH v_table IN ARRAY v_tables LOOP
-    EXECUTE format('DROP POLICY IF EXISTS search_consumer_trusted ON %s', v_table);
-    EXECUTE format('CREATE POLICY search_consumer_trusted ON %s AS PERMISSIVE FOR ALL TO search_consumer_runtime USING (true) WITH CHECK (true)', v_table);
+    v_rel := v_table::regclass;
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_policy p
+                WHERE p.polrelid = v_rel AND p.polname = 'search_consumer_trusted'
+                  AND p.polcmd = '*' AND p.polpermissive AND p.polroles = ARRAY[v_role]::oid[]
+                  AND pg_catalog.pg_get_expr(p.polqual, p.polrelid) = 'true'
+                  AND pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) = 'true') THEN
+      v_unchanged := v_unchanged + 1;
+      RAISE NOTICE 'search_consumer_runtime bootstrap: unchanged policy on %', v_table;
+    ELSE
+      EXECUTE format('DROP POLICY IF EXISTS search_consumer_trusted ON %s', v_rel::regclass);
+      EXECUTE format('CREATE POLICY search_consumer_trusted ON %s AS PERMISSIVE FOR ALL TO search_consumer_runtime USING (true) WITH CHECK (true)', v_rel::regclass);
+      v_converged := v_converged + 1;
+      RAISE NOTICE 'search_consumer_runtime bootstrap: converged policy on %', v_table;
+    END IF;
   END LOOP;
   -- A previous install may have left a writer policy on the search tables;
   -- drop it so the tenant_only policies are the only gate. None is created.
   FOREACH v_table IN ARRAY v_search_tables LOOP
-    EXECUTE format('DROP POLICY IF EXISTS search_consumer_trusted ON %s', v_table);
+    v_rel := v_table::regclass;
+    IF EXISTS (SELECT 1 FROM pg_catalog.pg_policy WHERE polrelid = v_rel AND polname = 'search_consumer_trusted') THEN
+      EXECUTE format('DROP POLICY search_consumer_trusted ON %s', v_rel::regclass);
+      v_converged := v_converged + 1;
+      RAISE NOTICE 'search_consumer_runtime bootstrap: converged policy on %', v_table;
+    ELSE
+      v_unchanged := v_unchanged + 1;
+      RAISE NOTICE 'search_consumer_runtime bootstrap: unchanged policy on %', v_table;
+    END IF;
   END LOOP;
+  RAISE NOTICE 'search_consumer_runtime bootstrap: policies unchanged=% converged=%', v_unchanged, v_converged;
 END
 $policies$;

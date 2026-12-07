@@ -19,6 +19,7 @@ import {
 } from "../consumer-config.ts";
 import {
   bootstrapCheckOwner,
+  bootstrapStepLog,
   bootstrapLock,
   ensureServiceTables,
   runBootstrap,
@@ -831,6 +832,42 @@ describe("failure counter", () => {
   });
 });
 
+describe("bootstrap step log", () => {
+  test("one line per step, role objects included, each counted once; section totals never added", () => {
+    const lines: { message: string; fields: Record<string, unknown> }[] = [];
+    const steps = bootstrapStepLog((message, fields) => lines.push({ message, fields }));
+    steps.record({ object: "table search_index.transcript_events", action: "present" });
+    steps.record({ object: "index search_index.transcript_events_scope_idx", action: "created" });
+    for (const notice of [
+      "search_consumer_runtime bootstrap: unchanged grant on search_index",
+      "search_consumer_runtime bootstrap: unchanged grant on sessions.upsert_session_index(jsonb)",
+      "search_consumer_runtime bootstrap: converged grant on sessions.repo_names",
+      "search_consumer_runtime bootstrap: grants unchanged=2 converged=1",
+      "search_consumer_runtime bootstrap: unchanged policy on sessions.session_index",
+      "search_consumer_runtime bootstrap: policies unchanged=1 converged=0",
+      "verify search_consumer_runtime: PASS",
+      "search_consumer_runtime bootstrap: converged grant on sessions.x; DROP TABLE y",
+    ]) steps.roleNotice(notice);
+    steps.roleNotice(undefined);
+    expect(steps.counts()).toEqual({ present: 4, created: 1, repaired: 1 });
+    const perStep = lines.filter((l) => l.message === "pipeline consumer bootstrap step");
+    expect(perStep.map((l) => [l.fields.stage, l.fields.outcome])).toEqual([
+      ["table search_index.transcript_events", "present"],
+      ["index search_index.transcript_events_scope_idx", "created"],
+      ["role grant search_index", "present"],
+      ["role grant sessions.upsert_session_index(jsonb)", "present"],
+      ["role grant sessions.repo_names", "repaired"],
+      ["role policy sessions.session_index", "present"],
+    ]);
+    expect(lines.filter((l) => l.message === "pipeline consumer bootstrap role step").map((l) => l.fields)).toEqual([
+      { stage: "role grants", skipped: 2, count: 1 },
+      { stage: "role policies", skipped: 1, count: 0 },
+    ]);
+    steps.summary();
+    expect(lines.at(-1)).toEqual({ message: "pipeline consumer bootstrap steps", fields: { skipped: 4, inserted: 1, count: 1 } });
+  });
+});
+
 describe("bootstrap ordering", () => {
   test("runBootstrap runs owner steps in order", async () => {
     const calls: string[] = [];
@@ -842,6 +879,9 @@ describe("bootstrap ordering", () => {
       },
       checkOwner: async () => {
         calls.push("owner");
+      },
+      checkSchema: async () => {
+        calls.push("schema");
       },
       ensureIndexSchema: async () => {
         calls.push("index");
@@ -864,7 +904,7 @@ describe("bootstrap ordering", () => {
       },
       generation: "abc",
     });
-    expect(calls).toEqual(["owner", "lock", "index", "state", "tables", "role", "verify"]);
+    expect(calls).toEqual(["owner", "lock", "schema", "index", "state", "tables", "role", "verify"]);
     expect(out).toEqual({ generation: "abc" });
   });
   test("runBootstrap refuses a non-owner role", async () => {
@@ -877,6 +917,9 @@ describe("bootstrap ordering", () => {
         lock: async () => {},
         checkOwner: async () => {
           throw Object.assign(new Error("pipeline consumer bootstrap: current role may not create roles or grant"), { code: "42501" });
+        },
+        checkSchema: async () => {
+          throw new Error("must not run");
         },
         ensureIndexSchema: async () => {
           throw new Error("must not run");

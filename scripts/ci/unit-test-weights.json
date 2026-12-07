@@ -326,6 +326,7 @@
     "src/session-pipeline/__tests__/buffered-feed-version.clickhouse.test.ts": 2,
     "src/session-pipeline/__tests__/buffered-search-feed.pglite.test.ts": 20,
     "src/session-pipeline/__tests__/buffered-search-feed.test.ts": 1,
+    "src/session-pipeline/__tests__/consumer-bootstrap-idempotence.postgres.test.ts": 1,
     "src/session-pipeline/__tests__/consumer-credential-probe.postgres.test.ts": 1,
     "src/session-pipeline/__tests__/consumer-large.test.ts": 79,
     "src/session-pipeline/__tests__/consumer-service.test.ts": 157,

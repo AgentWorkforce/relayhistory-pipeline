@@ -137,6 +137,20 @@ row. Its log records `folded_content_backfill_required`. The indexed readiness
 check and search share a PostgreSQL snapshot. Cut over after the backfill has
 finished for the served workspaces.
 
+Every run of `session-pipeline-consumer-bootstrap` reads the live catalog
+before each step and changes only what is missing: an absent schema, table,
+column, index, trigger, function, row-security flag, policy or grant. Against a
+converged database it issues no DDL, `GRANT` or `REVOKE`, so a rerun during an
+upgrade does not wait on, or deadlock with, the running writer and indexer. It
+refuses without changing anything when the HoopDb ledger lacks a step this
+image plans (run `hoopdb-migrate` first), or when an object it manages exists
+with another definition (`search index: schema_missing (..._mismatch)`, or
+`... exists with an incompatible shape`). Columns, indexes and ledger steps
+added by a newer release are left alone. Each step is logged as
+`pipeline consumer bootstrap step` with `stage` (the object) and `outcome`
+(`present`, `created` or `repaired`); the role file's per-object results are
+logged as `pipeline consumer bootstrap role step` with counts.
+
 The new writer stores the full search fold. When an old writer changes
 searchable content, a trigger invalidates any stale extended fold. The
 generated vector is recomputed on writes and the legacy prefix is maintained

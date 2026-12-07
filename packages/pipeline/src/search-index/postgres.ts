@@ -60,9 +60,30 @@ import {
   type SearchIndexHealth,
   type SearchPage,
   type SearchQuery,
+  type SearchSchemaStep,
   type SearchScope,
   type SearchTenant,
 } from "./contracts.js";
+import {
+  columnMatches,
+  columnMismatches,
+  namespaceExists,
+  canonicalSql,
+  externalDependencies,
+  functionRef,
+  opclassRef,
+  policyExists,
+  primaryKeyColumns,
+  readColumns,
+  readFunction,
+  readIndex,
+  readTrigger,
+  relationKind,
+  relationOwnedByCaller,
+  rowSecurity,
+  type CatalogClient,
+  type ColumnSpec,
+} from "./postgres-catalog.js";
 
 export interface SqlClient {
   query<T = Record<string, unknown>>(text: string, params?: unknown[]): Promise<{ rows: T[] }>;
@@ -125,6 +146,32 @@ const COLUMNS = [
 ] as const;
 
 const KEY = "ts_ms, session_id, source, machine_id, kind, event_id";
+
+/**
+ * The columns `ensureSchema`'s CREATE TABLE declares, as the catalog reports
+ * them, plus the later ADD COLUMN `content_search_folded` (nullable). The
+ * generated `content_search_vector` is checked separately. A present table is
+ * accepted only when it carries each of these exactly; extra columns (a newer
+ * release's) are left alone.
+ */
+const C_TEXT_KEY = { type: "text", collation: "C", notNull: true } as const;
+const TEXT = { type: "text", notNull: true } as const;
+const TABLE_COLUMNS: readonly ColumnSpec[] = [
+  { name: "org_id", ...C_TEXT_KEY }, { name: "workspace_id", ...C_TEXT_KEY },
+  { name: "ts_ms", type: "bigint", notNull: true },
+  { name: "session_id", ...C_TEXT_KEY }, { name: "source", ...C_TEXT_KEY }, { name: "machine_id", ...C_TEXT_KEY },
+  { name: "kind", ...C_TEXT_KEY }, { name: "event_id", ...C_TEXT_KEY },
+  ...["type", "user_id", "actor_name", "actor_role", "subagent_id", "project_id", "task_title", "task_ref", "task_ref_id"]
+    .map((name) => ({ name, ...TEXT })),
+  { name: "tags", type: "text[]", notNull: true }, { name: "files_touched", type: "text[]", notNull: true },
+  ...["tool_name", "tool_status", "delivery_record_id", "content"].map((name) => ({ name, ...TEXT })),
+  { name: "content_bytes", type: "integer", notNull: true },
+  { name: "content_prefix_folded", ...C_TEXT_KEY }, { name: "task_title_folded", ...C_TEXT_KEY },
+  { name: "fingerprint", ...TEXT }, { name: "version", type: "bigint", notNull: true },
+  { name: "indexed_at", type: "timestamp with time zone", notNull: true },
+];
+const FOLDED_COLUMN: ColumnSpec = { name: "content_search_folded", type: "text", collation: "C", notNull: false };
+const PRIMARY_KEY = ["org_id", "workspace_id", ...KEY.split(", ")];
 
 interface Row {
   org_id: string;
@@ -309,9 +356,36 @@ export function createPostgresSearchIndex(config: PostgresSearchIndexConfig): Po
       if (!trgmSchema || !IDENT.test(trgmSchema)) throw new SearchIndexError("schema_missing", false, "pg_trgm");
       const ops = `"${trgmSchema}".gin_trgm_ops`;
       const text = `text COLLATE "C" NOT NULL`;
-      const statements = [
-        `CREATE SCHEMA IF NOT EXISTS "${schema}"`,
-        `CREATE TABLE IF NOT EXISTS ${table} (
+      // Every step reads the live catalog first (postgres-catalog.ts) and runs
+      // its DDL only when the object is absent, or a security flag is off. An
+      // object already exactly right is left alone, so a rerun issues no DDL
+      // and takes none of the table locks CREATE INDEX / ADD COLUMN / CREATE
+      // TRIGGER / ALTER TABLE take even as no-ops (an upgrade's bootstrap
+      // otherwise deadlocks with the previous release's live writers). A
+      // present object with another shape is refused, never replaced: a newer
+      // release's definition is not downgraded and hand drift is surfaced.
+      const catalog: CatalogClient = {
+        query: async <T>(sql: string, params?: unknown[]) => ({ rows: await run<T>(sql, params ?? [], context) }),
+      };
+      const exec = async (statement: string) => { await run(statement, [], context); };
+      const step = (object: string, action: SearchSchemaStep["action"]) => context?.onSchemaStep?.({ object, action });
+      const drift = (detail: string) => new SearchIndexError("schema_missing", false, detail);
+      // Deparse qualifies names only when they are off the caller's search_path.
+      const qualifiers = [schema, trgmSchema, "pg_catalog"];
+      const same = (actual: string, expected: string) =>
+        canonicalSql(actual, qualifiers) === canonicalSql(expected, qualifiers);
+      const label = `${schema}.${tableName}`;
+
+      if (await namespaceExists(catalog, schema)) step(`schema ${schema}`, "present");
+      else {
+        await exec(`CREATE SCHEMA IF NOT EXISTS "${schema}"`);
+        step(`schema ${schema}`, "created");
+      }
+
+      const kind = await relationKind(catalog, table);
+      const tableCreated = kind === null;
+      if (tableCreated) {
+        await exec(`CREATE TABLE IF NOT EXISTS ${table} (
           org_id ${text}, workspace_id ${text}, ts_ms bigint NOT NULL,
           session_id ${text}, source ${text}, machine_id ${text}, kind ${text}, event_id ${text},
           type text NOT NULL, user_id text NOT NULL, actor_name text NOT NULL, actor_role text NOT NULL,
@@ -324,55 +398,173 @@ export function createPostgresSearchIndex(config: PostgresSearchIndexConfig): Po
           fingerprint text NOT NULL, version bigint NOT NULL,
           indexed_at timestamptz NOT NULL DEFAULT now(),
           PRIMARY KEY (org_id, workspace_id, ${KEY})
-        )`,
-        `ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS content_search_folded text COLLATE "C"`,
-        `CREATE OR REPLACE FUNCTION ${vectorFunction}(body text, title text, tool text, files text[], labels text[])
-           RETURNS tsvector LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE SET search_path = pg_catalog AS $vector$
+        )`);
+        step(`table ${label}`, "created");
+      } else {
+        if (kind !== "r" && kind !== "p") throw drift("table_shape_mismatch");
+        if (!(await relationOwnedByCaller(catalog, table))) throw drift("owner_mismatch");
+        const columns = await readColumns(catalog, table);
+        const key = await primaryKeyColumns(catalog, table);
+        if (columnMismatches(columns, TABLE_COLUMNS).length > 0 || JSON.stringify(key) !== JSON.stringify(PRIMARY_KEY))
+          throw drift("table_shape_mismatch");
+        step(`table ${label}`, "present");
+      }
+
+      const foldedColumn = (await readColumns(catalog, table)).get(FOLDED_COLUMN.name);
+      if (foldedColumn === undefined) {
+        await exec(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS content_search_folded text COLLATE "C"`);
+        step(`column ${label}.content_search_folded`, "created");
+      } else if (!columnMatches(foldedColumn, FOLDED_COLUMN)) throw drift("column_shape_mismatch");
+      else step(`column ${label}.content_search_folded`, "present");
+
+      /** Created (and PUBLIC EXECUTE revoked) when absent; refused when present with another definition. */
+      const ensureFunction = async (
+        signature: string,
+        create: string,
+        want: { src: string; language: string; volatility: string; strict: boolean; parallel: string; returns: string },
+      ) => {
+        const found = await readFunction(catalog, signature);
+        const revoke = `REVOKE EXECUTE ON FUNCTION ${signature} FROM PUBLIC`;
+        if (found === null) {
+          await exec(create);
+          await exec(revoke);
+          step(`function ${signature}`, "created");
+          return;
+        }
+        if (!found.owned) throw drift("owner_mismatch");
+        if (canonicalSql(found.src) !== canonicalSql(want.src) || found.language !== want.language ||
+            found.volatility !== want.volatility || found.strict !== want.strict || found.parallel !== want.parallel ||
+            found.returns !== want.returns || found.securityDefiner || found.returnsSet ||
+            JSON.stringify(found.config) !== JSON.stringify(["search_path=pg_catalog"]))
+          throw drift("function_definition_mismatch");
+        if (found.publicExecute) {
+          await exec(revoke);
+          step(`function ${signature}`, "repaired");
+        } else step(`function ${signature}`, "present");
+      };
+
+      const vectorBody = `
            SELECT setweight(to_tsvector('pg_catalog.simple', left(title, ${SEARCH_CONTENT_CHARS})), 'A')
                || setweight(to_tsvector('pg_catalog.simple', left(body, ${SEARCH_CONTENT_CHARS})), 'B')
                || setweight(to_tsvector('pg_catalog.simple', left(regexp_replace(
                     tool || ' ' || array_to_string(files, ' ') || ' ' || array_to_string(labels, ' '),
                     '[^[:alnum:]]+', ' ', 'g'), ${SEARCH_CONTENT_CHARS})), 'C')
-           $vector$`,
-        `REVOKE EXECUTE ON FUNCTION ${vectorFunction}(text,text,text,text[],text[]) FROM PUBLIC`,
-        `ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${vector} tsvector GENERATED ALWAYS AS
-           (${vectorFunction}(content, task_title, tool_name, files_touched, tags)) STORED`,
-        `CREATE OR REPLACE FUNCTION ${invalidateFunction}()
-           RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $invalidate$
+           `;
+      await ensureFunction(
+        `${vectorFunction}(text,text,text,text[],text[])`,
+        `CREATE OR REPLACE FUNCTION ${vectorFunction}(body text, title text, tool text, files text[], labels text[])
+           RETURNS tsvector LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE SET search_path = pg_catalog AS $vector$${vectorBody}$vector$`,
+        { src: vectorBody, language: "sql", volatility: "i", strict: true, parallel: "s", returns: "tsvector" },
+      );
+
+      // Identity, not just shape: each deparsed definition below must also
+      // depend on exactly the expected non-pg_catalog objects (catalog, OID).
+      const vectorRef = await functionRef(catalog, `${vectorFunction}(text,text,text,text[],text[])`);
+      const sameRefs = async (kind: "pg_class" | "pg_trigger" | "pg_attrdef", oid: string | null, want: readonly (string | null)[]) =>
+        oid !== null && !want.includes(null) &&
+        JSON.stringify(await externalDependencies(catalog, kind, oid)) === JSON.stringify([...want].sort());
+      const vectorExpr = `${vectorFunction}(content, task_title, tool_name, files_touched, tags)`;
+      const vectorColumn = (await readColumns(catalog, table)).get(vector);
+      if (vectorColumn === undefined) {
+        await exec(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${vector} tsvector GENERATED ALWAYS AS
+           (${vectorExpr}) STORED`);
+        step(`column ${label}.${vector}`, "created");
+      } else if (vectorColumn.type !== "tsvector" || vectorColumn.generated !== "s" || !same(vectorColumn.expr ?? "", vectorExpr) ||
+                 !(await sameRefs("pg_attrdef", vectorColumn.defOid, [vectorRef])))
+        throw drift("column_shape_mismatch");
+      else step(`column ${label}.${vector}`, "present");
+
+      const invalidateBody = `
            BEGIN
              NEW.content_search_folded := NULL;
              RETURN NEW;
            END;
-           $invalidate$`,
-        `REVOKE EXECUTE ON FUNCTION ${invalidateFunction}() FROM PUBLIC`,
-        `CREATE OR REPLACE TRIGGER invalidate_transcript_search_folded
+           `;
+      await ensureFunction(
+        `${invalidateFunction}()`,
+        `CREATE OR REPLACE FUNCTION ${invalidateFunction}()
+           RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $invalidate$${invalidateBody}$invalidate$`,
+        { src: invalidateBody, language: "plpgsql", volatility: "v", strict: false, parallel: "u", returns: "trigger" },
+      );
+
+      // Written exactly as pg_get_triggerdef prints it (fully parenthesized,
+      // implicit ::text casts, `x IS NOT DISTINCT FROM y` as
+      // NOT (x IS DISTINCT FROM y)), so the one text both creates the trigger
+      // and is compared token for token with its deparse, grouping and
+      // literals included. The migration's spelling stores the same expression.
+      const triggerDef = `CREATE TRIGGER invalidate_transcript_search_folded
            BEFORE UPDATE OF content ON ${table} FOR EACH ROW
-           WHEN (OLD.content_search_folded IS NOT NULL AND
-                 OLD.content_search_folded IS NOT DISTINCT FROM NEW.content_search_folded AND
-                 left(OLD.content, ${SEARCH_CONTENT_CHARS}) IS DISTINCT FROM left(NEW.content, ${SEARCH_CONTENT_CHARS}) AND
-                 current_setting('bulls96_write.search_folded', true) IS DISTINCT FROM 'on')
-           EXECUTE FUNCTION ${invalidateFunction}()`,
-        `CREATE INDEX IF NOT EXISTS "${tableName}_search_folded_trgm" ON ${table} USING gin ((${folded}) ${ops})`,
-        `CREATE INDEX IF NOT EXISTS "${tableName}_search_fold_pending" ON ${table} (org_id, workspace_id, ${KEY}) WHERE ${legacy}`,
-        `CREATE INDEX IF NOT EXISTS "${tableName}_search_vector_gin" ON ${table} USING gin (${vector})`,
-        `CREATE INDEX IF NOT EXISTS "${tableName}_session_idx" ON ${table} (org_id, workspace_id, session_id, ${KEY})`,
-        `CREATE INDEX IF NOT EXISTS "${tableName}_scope_idx" ON ${table} (org_id, workspace_id, source, session_id)`,
-        `CREATE INDEX IF NOT EXISTS "${tableName}_content_trgm" ON ${table} USING gin (content_prefix_folded ${ops})`,
-        `CREATE INDEX IF NOT EXISTS "${tableName}_title_trgm" ON ${table} USING gin (task_title_folded ${ops})`,
+           WHEN (((old.content_search_folded IS NOT NULL)
+                 AND (NOT (old.content_search_folded IS DISTINCT FROM new.content_search_folded))
+                 AND ("left"(old.content, ${SEARCH_CONTENT_CHARS}) IS DISTINCT FROM "left"(new.content, ${SEARCH_CONTENT_CHARS}))
+                 AND (current_setting('bulls96_write.search_folded'::text, true) IS DISTINCT FROM 'on'::text)))
+           EXECUTE FUNCTION ${invalidateFunction}()`;
+      const invalidateRef = await functionRef(catalog, `${invalidateFunction}()`);
+      const trigger = await readTrigger(catalog, table, "invalidate_transcript_search_folded");
+      if (trigger === null) {
+        await exec(triggerDef.replace(/^CREATE TRIGGER /, "CREATE OR REPLACE TRIGGER "));
+        step(`trigger ${label}.invalidate_transcript_search_folded`, "created");
+      } else if (trigger.enabled !== "O" || !same(trigger.def, triggerDef) || `pg_proc:${trigger.fn}` !== invalidateRef ||
+                 !(await sameRefs("pg_trigger", trigger.oid, [invalidateRef])))
+        throw drift("trigger_definition_mismatch");
+      else step(`trigger ${label}.invalidate_transcript_search_folded`, "present");
+
+      // [name, creating body, the body as pg_get_indexdef prints it]: the
+      // deparsed form keeps its grouping and casts, and is compared token for
+      // token (canonicalSql), so a changed predicate or expression is drift.
+      const indexes: readonly (readonly [string, string, string])[] = [
+        [`${tableName}_search_folded_trgm`, `USING gin ((${folded}) ${ops})`,
+          `USING gin (COALESCE(content_search_folded, content_prefix_folded) ${ops})`],
+        [`${tableName}_search_fold_pending`, `USING btree (org_id, workspace_id, ${KEY}) WHERE ${legacy}`,
+          `USING btree (org_id, workspace_id, ${KEY}) WHERE ((content_search_folded IS NULL) AND (char_length(content) > ${LEGACY_CONTENT_PREFIX_CHARS}))`],
+        [`${tableName}_search_vector_gin`, `USING gin (${vector})`, `USING gin (${vector})`],
+        [`${tableName}_session_idx`, `USING btree (org_id, workspace_id, session_id, ${KEY})`,
+          `USING btree (org_id, workspace_id, session_id, ${KEY})`],
+        [`${tableName}_scope_idx`, `USING btree (org_id, workspace_id, source, session_id)`,
+          `USING btree (org_id, workspace_id, source, session_id)`],
+        [`${tableName}_content_trgm`, `USING gin (content_prefix_folded ${ops})`, `USING gin (content_prefix_folded ${ops})`],
+        [`${tableName}_title_trgm`, `USING gin (task_title_folded ${ops})`, `USING gin (task_title_folded ${ops})`],
       ];
+      const trgmRef = await opclassRef(catalog, trgmSchema, "gin_trgm_ops", "gin");
+      for (const [name, body, deparsed] of indexes) {
+        const def = `CREATE INDEX "${name}" ON ${table} ${deparsed}`;
+        const wantRefs = deparsed.includes(ops) ? [trgmRef] : [];
+        const probe = await readIndex(catalog, `"${schema}"."${name}"`, table);
+        if (probe.state === "absent") {
+          await exec(`CREATE INDEX IF NOT EXISTS "${name}" ON ${table} ${body}`);
+          step(`index ${schema}.${name}`, "created");
+        } else if (probe.state !== "index" || !probe.onTable || !same(probe.def, def) ||
+                   !(await sameRefs("pg_class", probe.oid, wantRefs))) throw drift("index_definition_mismatch");
+        else if (!probe.valid || !probe.ready) throw drift("index_invalid");
+        else step(`index ${schema}.${name}`, "present");
+      }
+
       // Forced RLS binds the owner too; the policy is created once and then
       // verified exactly, so a tampered or added policy refuses the bootstrap.
+      // Each flag is set only while it is off (ALTER TABLE takes ACCESS
+      // EXCLUSIVE even when the flag already holds).
       const tenantExpr = `org_id=current_setting('bulls96_read.org_id',true) AND workspace_id=current_setting('bulls96_read.workspace_id',true)`;
-      statements.push(
-        `ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`,
-        `ALTER TABLE ${table} FORCE ROW LEVEL SECURITY`,
-        `DO $policy$ BEGIN
+      const fixed = tableCreated ? "created" : "repaired";
+      const security = await rowSecurity(catalog, table);
+      if (security?.enabled === true) step(`row security ${label}`, "present");
+      else {
+        await exec(`ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY`);
+        step(`row security ${label}`, fixed);
+      }
+      if (security?.forced === true) step(`forced row security ${label}`, "present");
+      else {
+        await exec(`ALTER TABLE ${table} FORCE ROW LEVEL SECURITY`);
+        step(`forced row security ${label}`, fixed);
+      }
+      if (await policyExists(catalog, table, "tenant_only")) step(`policy ${label}.tenant_only`, "present");
+      else {
+        await exec(`DO $policy$ BEGIN
           IF NOT EXISTS(SELECT 1 FROM pg_policies WHERE schemaname='${schema}' AND tablename='${tableName}' AND policyname='tenant_only') THEN
             CREATE POLICY tenant_only ON ${table} USING(${tenantExpr}) WITH CHECK(${tenantExpr});
           END IF;
-        END $policy$`,
-      );
-      for (const statement of statements) await run(statement, [], context);
+        END $policy$`);
+        step(`policy ${label}.tenant_only`, fixed);
+      }
       const flags = await run<{ enabled: boolean; forced: boolean }>(
         `SELECT relrowsecurity AS enabled, relforcerowsecurity AS forced FROM pg_class WHERE oid=$1::regclass`,
         [table],

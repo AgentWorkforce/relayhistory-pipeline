@@ -639,6 +639,15 @@ jobs:
           SESSION_PIPELINE_TEST_PG_URL: postgres://hoop@127.0.0.1:5432/consumer336
           SESSION_PIPELINE_TEST_WRITER_PG_URL: postgres://search_consumer_runtime@127.0.0.1:5432/consumer336
         run: bun test --timeout 300000 src/session-pipeline/__tests__/session-consumer-writer.postgres.test.ts
+      - name: Prove the owner bootstrap is idempotent by catalog (no DDL/GRANT on a converged rerun)
+        env:
+          # After the writer proof (its operator ceremony needs the bare role);
+          # this suite drops and recreates the writer install itself, audits
+          # every DDL/GRANT/REVOKE with a superuser event trigger on this
+          # disposable database, and removes the trigger when done.
+          SESSION_PIPELINE_TEST_OPERATOR_PG_URL: postgres://postgres@127.0.0.1:5432/consumer336
+          SESSION_PIPELINE_TEST_PG_URL: postgres://hoop@127.0.0.1:5432/consumer336
+        run: bun test --timeout 300000 src/session-pipeline/__tests__/consumer-bootstrap-idempotence.postgres.test.ts
   consumer-lease:
     name: canonical consumer lease proof (PG ${{ matrix.pg }})
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}

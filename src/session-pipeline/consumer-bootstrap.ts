@@ -3,13 +3,24 @@
  * (SERVICE=session-pipeline-consumer-bootstrap).
  *
  * This is the ONLY entrypoint that uses the schema-owner/migrator identity.
- * In one transaction it runs, in order: an owner check, an advisory lock, the
- * adapter `ensureSchema`, the projection-state `ensureSchema`, the service
- * tables, the dedicated writer role SQL, and the role verify SQL. Then it
- * commits and exits zero. Any failure rolls back and exits non-zero. The
- * role SQL holds no transaction statements of its own, so a failed verify
- * rolls back role, grants, policies and tables together. The dormant path
- * exits zero without touching the database.
+ * In one transaction it runs, in order: an owner check, an advisory lock, a
+ * schema-ledger check (every HoopDb step this image plans is recorded; a newer
+ * ledger passes), the adapter `ensureSchema`, the projection-state
+ * `ensureSchema`, the service tables, the dedicated writer role SQL, and the
+ * role verify SQL. Then it commits and exits zero. Any failure rolls back and
+ * exits non-zero. The role SQL holds no transaction statements of its own, so
+ * a failed verify rolls back role, grants, policies and tables together. The
+ * dormant path exits zero without touching the database.
+ *
+ * Idempotent by catalog, not by IF NOT EXISTS: every step reads the live
+ * catalog first and issues DDL or a GRANT only for what is missing or has
+ * drifted (search-index/postgres-catalog.ts, and the per-object ACL and policy
+ * checks in session_consumer_role.sql). A rerun against a converged database
+ * issues no DDL and no GRANT/REVOKE, so it takes no lock that a live writer or
+ * indexer from the previous release holds or waits on (an upgrade's rerun
+ * otherwise deadlocked, 40P01, on staging). A present object with an
+ * incompatible shape is refused, never replaced, so a newer release's schema
+ * is preserved. Each step's outcome is logged (object names and counts only).
  *
  * The long-running reconciler (SERVICE=session-pipeline-consumer) never
  * holds owner credentials: it connects as the dedicated `search_consumer_runtime`
@@ -24,6 +35,21 @@ import { fileURLToPath } from "node:url";
 import { log } from "../shared/log.ts";
 import { initScrubEngine } from "@rhc/lib/scrub-engine/index.ts";
 import { expectedSchema } from "../hoopdb/migrate.ts";
+import { migrationChecksumMatches, resolveRenamedLedger } from "../hoopdb/migrate-guards.ts";
+import { isPrerequisiteStep } from "../shared/db.ts";
+import type { SearchIndexAdapter, SearchSchemaStep } from "@rhc/search-index/contracts.ts";
+import {
+  columnMatches,
+  columnMismatches,
+  primaryKeyColumns,
+  readColumns,
+  readIndex,
+  canonicalSql,
+  externalDependencies,
+  relationKind,
+  relationOwnedByCaller,
+  type ColumnSpec,
+} from "@rhc/search-index/postgres-catalog.ts";
 import { postgresTlsOptions } from "../shared/postgres-tls.ts";
 import {
   composeSearchService,
@@ -60,6 +86,8 @@ export interface BootstrapIo {
   owner: SqlExecutor;
   lock: () => Promise<void>;
   checkOwner: () => Promise<void>;
+  /** The HoopDb ledger is at or above this image's target (bootstrapCheckSchema). */
+  checkSchema: () => Promise<void>;
   ensureIndexSchema: () => Promise<void>;
   ensureProjectionState: (owner: SqlExecutor) => Promise<void>;
   ensureServiceTables: (owner: SqlExecutor) => Promise<void>;
@@ -130,6 +158,7 @@ export async function bootstrapCheckOwner(owner: SqlExecutor): Promise<void> {
 export async function runBootstrap(io: BootstrapIo): Promise<{ generation: string }> {
   await io.checkOwner();
   await io.lock();
+  await io.checkSchema();
   await io.ensureIndexSchema();
   await io.ensureProjectionState(io.owner);
   await io.ensureServiceTables(io.owner);
@@ -138,31 +167,137 @@ export async function runBootstrap(io: BootstrapIo): Promise<{ generation: strin
   return { generation: io.generation };
 }
 
+/** What bootstrapCheckSchema needs of expectedSchema(). */
+export interface LedgerTarget {
+  names: readonly string[];
+  shas?: Record<string, string>;
+}
+
+/**
+ * The configured HoopDb schema is at or above this image's target: every
+ * schema step the image plans is recorded in sessions.__96bulls_migrations
+ * with a checksum the migrator accepts (the same rename-alias and checksum
+ * rules as readiness, schemaVerdict). Steps the image does not know are a
+ * newer release's and pass untouched; nothing here writes the ledger. A
+ * missing ledger or a pending step refuses (55000) before any DDL: the role
+ * SQL grants on objects the migrations create, and the bootstrap must never
+ * stand in for the migrator. Refusals carry counts only.
+ */
+export async function bootstrapCheckSchema(owner: SqlExecutor, expected: LedgerTarget): Promise<void> {
+  const refuse = (message: string) =>
+    Object.assign(new Error(`pipeline consumer bootstrap: ${message}; run SERVICE=hoopdb-migrate first`), { code: "55000" });
+  const { rows: ledger } = await owner.query<{ t: string | null }>("SELECT to_regclass('sessions.__96bulls_migrations')::text AS t");
+  if (!ledger[0]?.t) throw refuse("the HoopDb migration ledger is missing");
+  const physical = new Map(
+    (await owner.query<{ name: string; sha256: string }>("SELECT name, sha256 FROM sessions.__96bulls_migrations")).rows
+      .map((r) => [r.name, r.sha256]),
+  );
+  const shas = expected.shas ?? {};
+  const { effective } = resolveRenamedLedger(physical, (n) => (Object.hasOwn(shas, n) ? shas[n] : undefined));
+  const missing = expected.names.filter((n) => {
+    if (isPrerequisiteStep(n)) return false;
+    const recorded = effective.get(n);
+    return recorded === undefined || (Object.hasOwn(shas, n) && !migrationChecksumMatches(n, recorded, shas[n]!));
+  });
+  if (missing.length > 0) throw refuse(`the HoopDb schema is behind this image (${missing.length} step(s) pending)`);
+}
+
+const PENDING_TABLE = "sessions.search_consumer_pending";
+const PROGRESS_TABLE = "sessions.search_consumer_progress";
+const PENDING_DUE_INDEX = "search_consumer_pending_due_idx";
+const PENDING_COLUMNS: readonly ColumnSpec[] = [
+  { name: "backend_id", type: "text", notNull: true }, { name: "manifest_key", type: "text", notNull: true },
+  { name: "manifest_etag", type: "text", notNull: false }, { name: "manifest_version", type: "text", notNull: false },
+  { name: "attempts", type: "integer", notNull: true }, { name: "next_at", type: "timestamp with time zone", notNull: true },
+  { name: "last_error_code", type: "text", notNull: true }, { name: "dead", type: "boolean", notNull: true },
+  { name: "updated_at", type: "timestamp with time zone", notNull: true },
+];
+const PROGRESS_COLUMNS: readonly ColumnSpec[] = [
+  { name: "backend_id", type: "text", notNull: true },
+  { name: "last_complete_at", type: "timestamp with time zone", notNull: false },
+  { name: "updated_at", type: "timestamp with time zone", notNull: true },
+];
+/** Added after the table first shipped: a rerun against an older table adds each missing one. */
+const PROGRESS_CURSOR_COLUMNS: readonly ColumnSpec[] = [
+  { name: "reconcile_cursor", type: "text", notNull: false },
+  { name: "reconcile_since", type: "timestamp with time zone", notNull: false },
+  { name: "reconcile_window_minutes", type: "integer", notNull: false },
+  { name: "reconcile_key_prefix", type: "text", notNull: false },
+];
+const DDL_TYPE: Record<string, string> = { "timestamp with time zone": "timestamptz" };
+
+function serviceDrift(object: string): Error {
+  return Object.assign(new Error(`pipeline consumer bootstrap: ${object} exists with an incompatible shape; nothing was changed`), {
+    code: "55000",
+  });
+}
+
 /**
  * Owner-created service tables plus, via the role SQL, the least-privilege
  * runtime grants. Pending rows are keyed by (backend_id, manifest_key): the
  * manifest key is unique per reconciliation unit, so no scope columns are
  * needed and the ON CONFLICT target always matches the primary key.
- * Idempotent; safe to re-run on every deploy.
+ * Idempotent by catalog: each table, index and column is created only when
+ * absent (CREATE INDEX IF NOT EXISTS still takes SHARE on the live queue, and
+ * ADD COLUMN IF NOT EXISTS takes ACCESS EXCLUSIVE); a present one with another
+ * shape is refused. Safe to re-run on every deploy.
  */
-export async function ensureServiceTables(owner: SqlExecutor): Promise<void> {
-  await owner.query(`CREATE TABLE IF NOT EXISTS sessions.search_consumer_pending(
+export async function ensureServiceTables(owner: SqlExecutor, onStep?: (step: SearchSchemaStep) => void): Promise<void> {
+  const step = (object: string, action: SearchSchemaStep["action"]) => onStep?.({ object, action });
+  const pendingKind = await relationKind(owner, PENDING_TABLE);
+  if (pendingKind === null) {
+    await owner.query(`CREATE TABLE IF NOT EXISTS sessions.search_consumer_pending(
     backend_id text NOT NULL, manifest_key text NOT NULL,
     manifest_etag text, manifest_version text,
     attempts integer NOT NULL DEFAULT 0 CHECK(attempts>=0),
     next_at timestamptz NOT NULL, last_error_code text NOT NULL DEFAULT '',
     dead boolean NOT NULL DEFAULT false, updated_at timestamptz NOT NULL,
     PRIMARY KEY(backend_id,manifest_key))`);
-  await owner.query(`CREATE INDEX IF NOT EXISTS search_consumer_pending_due_idx
+    step(`table ${PENDING_TABLE}`, "created");
+  } else {
+    if ((pendingKind !== "r" && pendingKind !== "p") || !(await relationOwnedByCaller(owner, PENDING_TABLE)) ||
+        columnMismatches(await readColumns(owner, PENDING_TABLE), PENDING_COLUMNS).length > 0 ||
+        JSON.stringify(await primaryKeyColumns(owner, PENDING_TABLE)) !== JSON.stringify(["backend_id", "manifest_key"]))
+      throw serviceDrift(PENDING_TABLE);
+    step(`table ${PENDING_TABLE}`, "present");
+  }
+  const indexDef = `CREATE INDEX ${PENDING_DUE_INDEX} ON ${PENDING_TABLE} USING btree (backend_id, next_at)`;
+  const index = await readIndex(owner, `sessions.${PENDING_DUE_INDEX}`, PENDING_TABLE);
+  if (index.state === "absent") {
+    await owner.query(`CREATE INDEX IF NOT EXISTS ${PENDING_DUE_INDEX}
     ON sessions.search_consumer_pending(backend_id,next_at)`);
-  await owner.query(`CREATE TABLE IF NOT EXISTS sessions.search_consumer_progress(
+    step(`index sessions.${PENDING_DUE_INDEX}`, "created");
+  } else if (index.state !== "index" || !index.onTable || !index.valid || !index.ready ||
+             canonicalSql(index.def, ["sessions"]) !== canonicalSql(indexDef, ["sessions"]) ||
+             (await externalDependencies(owner, "pg_class", index.oid)).length > 0)
+    throw serviceDrift(`sessions.${PENDING_DUE_INDEX}`);
+  else step(`index sessions.${PENDING_DUE_INDEX}`, "present");
+
+  const progressKind = await relationKind(owner, PROGRESS_TABLE);
+  if (progressKind === null) {
+    await owner.query(`CREATE TABLE IF NOT EXISTS sessions.search_consumer_progress(
     backend_id text NOT NULL PRIMARY KEY,
     last_complete_at timestamptz, updated_at timestamptz NOT NULL,
     reconcile_cursor text, reconcile_since timestamptz, reconcile_window_minutes integer,
     reconcile_key_prefix text)`);
+    step(`table ${PROGRESS_TABLE}`, "created");
+    return;
+  }
+  if ((progressKind !== "r" && progressKind !== "p") || !(await relationOwnedByCaller(owner, PROGRESS_TABLE)) ||
+      columnMismatches(await readColumns(owner, PROGRESS_TABLE), PROGRESS_COLUMNS).length > 0 ||
+      JSON.stringify(await primaryKeyColumns(owner, PROGRESS_TABLE)) !== JSON.stringify(["backend_id"]))
+    throw serviceDrift(PROGRESS_TABLE);
+  step(`table ${PROGRESS_TABLE}`, "present");
   // A rerun against a table created before the cursor columns existed.
-  for (const column of ["reconcile_cursor text", "reconcile_since timestamptz", "reconcile_window_minutes integer", "reconcile_key_prefix text"])
-    await owner.query(`ALTER TABLE sessions.search_consumer_progress ADD COLUMN IF NOT EXISTS ${column}`);
+  const columns = await readColumns(owner, PROGRESS_TABLE);
+  for (const column of PROGRESS_CURSOR_COLUMNS) {
+    const found = columns.get(column.name);
+    if (found === undefined) {
+      await owner.query(`ALTER TABLE sessions.search_consumer_progress ADD COLUMN IF NOT EXISTS ${column.name} ${DDL_TYPE[column.type] ?? column.type}`);
+      step(`column ${PROGRESS_TABLE}.${column.name}`, "created");
+    } else if (!columnMatches(found, column)) throw serviceDrift(`${PROGRESS_TABLE}.${column.name}`);
+    else step(`column ${PROGRESS_TABLE}.${column.name}`, "present");
+  }
 }
 
 async function backfillContentFolds(owner: SqlExecutor, tenant: SearchTenant): Promise<number> {
@@ -187,6 +322,85 @@ async function backfillContentFolds(owner: SqlExecutor, tenant: SearchTenant): P
     const batch = await index.backfillFoldedContent(tenant);
     if (batch === 0) return total;
     total += batch;
+  }
+}
+
+/** Role SQL NOTICE lines this job turns into log lines (session_consumer_role.sql). */
+const ROLE_NOTICE_SECTION = /^search_consumer_runtime bootstrap: (grants|policies) unchanged=(\d+) converged=(\d+)$/;
+const ROLE_NOTICE_OBJECT = /^search_consumer_runtime bootstrap: (unchanged|converged) (grant|policy) on ([A-Za-z0-9_.,() \[\]]{1,200})$/;
+
+/**
+ * One log line per bootstrap step, the role file's per-object grants and
+ * policies included (`stage` = the schema object, `outcome` = present |
+ * created | repaired), each counted once; the role file's section totals are
+ * logged as a cross-check and never added to the counts; a closing summary
+ * carries the counts. Object names only: never a credential, a connection
+ * string or backend text. Exported for tests.
+ */
+export function bootstrapStepLog(sink: (message: string, fields: Record<string, unknown>) => void = (m, f) => log.info(m, f)) {
+  const counts = { present: 0, created: 0, repaired: 0 };
+  const record = (step: SearchSchemaStep) => {
+    counts[step.action] += 1;
+    sink("pipeline consumer bootstrap step", { stage: step.object, outcome: step.action });
+  };
+  return {
+    record,
+    roleNotice: (message: string | undefined) => {
+      if (message === undefined) return;
+      const object = ROLE_NOTICE_OBJECT.exec(message);
+      if (object) {
+        record({ object: `role ${object[2]} ${object[3]}`, action: object[1] === "unchanged" ? "present" : "repaired" });
+        return;
+      }
+      const section = ROLE_NOTICE_SECTION.exec(message);
+      if (section)
+        sink("pipeline consumer bootstrap role step", { stage: `role ${section[1]}`, skipped: Number(section[2]), count: Number(section[3]) });
+    },
+    summary: () =>
+      sink("pipeline consumer bootstrap steps", { skipped: counts.present, inserted: counts.created, count: counts.repaired }),
+    counts: () => ({ ...counts }),
+  };
+}
+
+export type BootstrapStepLog = ReturnType<typeof bootstrapStepLog>;
+
+/**
+ * The one owner transaction serve() runs (exported so the real-Postgres proofs
+ * drive exactly this wiring): BEGIN, every runBootstrap step, COMMIT; any
+ * failure rolls everything back and rethrows. `owner` is one connection.
+ */
+export async function ownerBootstrap(input: {
+  owner: SqlExecutor;
+  index: SearchIndexAdapter;
+  remoteIndex?: SearchIndexAdapter;
+  state: WriterProjectionState;
+  expected: LedgerTarget & { generation: string };
+  roleSql: string;
+  verifySql: string;
+  steps: BootstrapStepLog;
+}): Promise<void> {
+  const { owner, steps } = input;
+  await owner.query("BEGIN");
+  try {
+    await runBootstrap({
+      owner,
+      lock: () => bootstrapLock(owner),
+      checkOwner: () => bootstrapCheckOwner(owner),
+      checkSchema: () => bootstrapCheckSchema(owner, input.expected),
+      ensureIndexSchema: async () => {
+        await input.index.ensureSchema({ onSchemaStep: steps.record });
+        await input.remoteIndex?.ensureSchema();
+      },
+      ensureProjectionState: (o) => input.state.ensureSchema(o, steps.record),
+      ensureServiceTables: (o) => ensureServiceTables(o, steps.record),
+      ensureRole: (o) => o.query(stripPsqlMeta(input.roleSql)).then(() => {}),
+      verifyRole: (o) => o.query(stripPsqlMeta(input.verifySql)).then(() => {}),
+      generation: input.expected.generation,
+    });
+    await owner.query("COMMIT");
+  } catch (error) {
+    await owner.query("ROLLBACK").catch(() => {});
+    throw error;
   }
 }
 
@@ -241,28 +455,26 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
           { env: writerSearchEnv(config, env), sql: writerSql.sql, secrets: searchSecret(config.secret.search) },
           "writer",
         ).index;
-    const state = binding.state as WriterProjectionState;
-    await owner.query("BEGIN");
+    const steps = bootstrapStepLog();
+    // The role SQL reports its per-object outcome as NOTICEs (object names and
+    // counts only); they become log lines here.
+    const onNotice = (notice: { message?: string }) => steps.roleNotice(notice.message);
+    client.on("notice", onNotice);
     try {
-      await runBootstrap({
+      await ownerBootstrap({
         owner,
-        lock: () => bootstrapLock(owner),
-        checkOwner: () => bootstrapCheckOwner(owner),
-        ensureIndexSchema: async () => {
-          await binding.index.ensureSchema();
-          await remoteIndex?.ensureSchema();
-        },
-        ensureProjectionState: (o) => state.ensureSchema(o),
-        ensureServiceTables: (o) => ensureServiceTables(o),
-        ensureRole: (o) => o.query(stripPsqlMeta(roleSql)).then(() => {}),
-        verifyRole: (o) => o.query(stripPsqlMeta(roleVerifySql)).then(() => {}),
-        generation: expected.generation,
+        index: binding.index,
+        remoteIndex,
+        state: binding.state as WriterProjectionState,
+        expected,
+        roleSql,
+        verifySql: roleVerifySql,
+        steps,
       });
-      await owner.query("COMMIT");
-    } catch (error) {
-      await owner.query("ROLLBACK").catch(() => {});
-      throw error;
+    } finally {
+      client.off("notice", onNotice);
     }
+    steps.summary();
     if (foldTenant) {
       const rows = await backfillContentFolds(owner, foldTenant);
       log.info("pipeline consumer folded content backfill complete", { rows });
