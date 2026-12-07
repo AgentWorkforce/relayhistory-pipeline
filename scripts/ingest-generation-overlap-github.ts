@@ -38,12 +38,13 @@ export async function overlapGithubGate(
   const base = `/repos/${S.repository}`;
   if ((await get(base + "/git/ref/heads/main")).object?.sha !== input.sha) refuse("overlap_gate_main_moved");
   const run = await get(base + "/actions/runs/" + env.GITHUB_RUN_ID);
-  // One pinned dispatcher (the human owner or the automation account) for both actor and triggering actor.
+  // One pinned dispatcher (the human owner or the automation account) for both actor and triggering actor of a run.
   const pinnedBy = (actor: Obj | undefined, d: { login: string; id: number }) =>
     actor?.type === "User" && actor?.id === d.id && actor?.login === d.login;
-  const pinned = [S.dispatcher, S.automationDispatcher].some((d) => pinnedBy(run.actor, d) && pinnedBy(run.triggering_actor, d));
+  const pinnedRun = (r: Obj) =>
+    [S.dispatcher, S.automationDispatcher].some((d) => pinnedBy(r.actor, d) && pinnedBy(r.triggering_actor, d));
   if (run.head_sha !== input.sha || run.event !== "workflow_dispatch" || run.head_branch !== "main" ||
-      run.path !== OVERLAP_WORKFLOW || run.run_attempt !== 1 || !pinned)
+      run.path !== OVERLAP_WORKFLOW || run.run_attempt !== 1 || !pinnedRun(run))
     refuse("overlap_gate_run");
   const environment = await get(base + "/environments/" + S.environment);
   if (environment.name !== S.environment || !Number.isSafeInteger(environment.id) ||
@@ -64,7 +65,7 @@ export async function overlapGithubGate(
         dry.head_sha !== input.sha || dry.head_branch !== "main" || dry.event !== "workflow_dispatch" ||
         dry.run_attempt !== 1 || dry.status !== "completed" || dry.conclusion !== "success" ||
         dry.display_title !== `ingest overlap rebind-dry-run ${input.sha}` ||
-        !pinned(dry.actor) || !pinned(dry.triggering_actor) ||
+        !pinnedRun(dry) ||
         !Number.isFinite(created) || created > now || now - created >= REBIND_DRY_RUN_MAX_AGE_MS)
       refuse("overlap_gate_dry_run");
     const artifacts = await get(base + "/actions/runs/" + input.dryRunId + "/artifacts?per_page=100");

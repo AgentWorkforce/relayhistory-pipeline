@@ -1,5 +1,6 @@
 /** Read-only GitHub Actions/environment gate for the private-ingest production release. */
 import { appendFileSync, readFileSync } from "node:fs";
+import { SCHEMA_RELEASE } from "../src/hoopdb/schema-release-contract.ts";
 import {
   PRIVATE_INGEST_RELEASE as P,
   privateIngestRefuse,
@@ -35,11 +36,14 @@ export async function privateIngestGithubGate(
   const base = `/repos/${P.repository}`;
   if ((await get(base + "/git/ref/heads/main")).object?.sha !== input.sha)
     privateIngestRefuse("private_ingest_release_main_moved");
+  const PRIVATE_INGEST_RELEASE_ACTORS = [P.releaseActorGithubUserId, SCHEMA_RELEASE.automationDispatcher.id];
   const run = await get(base + "/actions/runs/" + env.GITHUB_RUN_ID);
   if (run.head_sha !== input.sha || run.event !== "workflow_dispatch" || run.head_branch !== "main" ||
       run.path !== P.workflow || run.run_attempt !== 1 ||
-      run.actor?.id !== P.releaseActorGithubUserId || run.actor?.type !== "User" ||
-      run.triggering_actor?.id !== P.releaseActorGithubUserId || run.triggering_actor?.type !== "User")
+      // One release actor for both actor and triggering actor: the human owner or the automation account
+      // (SCHEMA_RELEASE.automationDispatcher; Khaliq directed the Supabase cleanup's guarded release to run without him).
+      !PRIVATE_INGEST_RELEASE_ACTORS.some((id) =>
+        run.actor?.id === id && run.actor?.type === "User" && run.triggering_actor?.id === id && run.triggering_actor?.type === "User"))
     privateIngestRefuse("private_ingest_release_run");
   const environment = await get(base + "/environments/" + P.environment);
   const protectionRules = environment.protection_rules ?? [];

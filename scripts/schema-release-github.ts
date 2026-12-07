@@ -97,7 +97,7 @@ export async function githubReleaseGate(
     run.run_attempt !== 1
   )
     refuse("release_run");
-  const trustedDispatcher = isPinnedDispatcher(run);
+  const trustedDispatcher = isPinnedOrAutomationDispatcher(run);
   const gate = await requireProtectedEnvironment(get, base, P.environment, trustedDispatcher, {
     environment: "release_environment",
     branch: "release_environment_branch",
@@ -164,25 +164,29 @@ export async function githubReleaseGate(
     });
   return input;
 }
-/** The pinned dispatchers: the human owner and the named automation account (schema-release-contract.ts). */
-export const PINNED_DISPATCHERS: readonly { login: string; id: number }[] = [P.dispatcher, P.automationDispatcher];
-/**
- * Both the actor and the triggering actor of the run are ONE pinned dispatcher (login, id, type User): the human owner
- * or the automation account. A run whose actor and triggering actor are different accounts is refused. Passing an
- * explicit `dispatcher` checks that single identity only.
- */
+const dispatchedBy = (run: Obj, d: { login: string; id: number }) =>
+  run.actor?.type === "User" &&
+  run.actor?.login === d.login &&
+  run.actor?.id === d.id &&
+  run.triggering_actor?.type === "User" &&
+  run.triggering_actor?.login === d.login &&
+  run.triggering_actor?.id === d.id;
+/** Both the actor and the triggering actor of the run are the pinned HUMAN dispatcher (login, id, type User). */
 export function isPinnedDispatcher(
   run: Obj,
-  dispatcher?: { login: string; id: number },
+  dispatcher: { login: string; id: number } = P.dispatcher,
 ): boolean {
-  const is = (d: { login: string; id: number }) =>
-    run.actor?.type === "User" &&
-    run.actor?.login === d.login &&
-    run.actor?.id === d.id &&
-    run.triggering_actor?.type === "User" &&
-    run.triggering_actor?.login === d.login &&
-    run.triggering_actor?.id === d.id;
-  return dispatcher ? is(dispatcher) : PINNED_DISPATCHERS.some(is);
+  return dispatchedBy(run, dispatcher);
+}
+/**
+ * The workflows Khaliq directed to run without him (direct-S3 move and Supabase cleanup; schema-release-contract.ts
+ * automationDispatcher): backlog-ops, admission renewal, the guarded schema release, the generation overlap/rebind and
+ * the index prebuild. ONLY those gates call this. Both the actor and the triggering actor are ONE of the human owner or
+ * the automation account; a mixed pair refuses. Every other gated workflow stays human-only (isPinnedDispatcher).
+ */
+export const AUTOMATION_PINNED_DISPATCHERS: readonly { login: string; id: number }[] = [P.dispatcher, P.automationDispatcher];
+export function isPinnedOrAutomationDispatcher(run: Obj): boolean {
+  return AUTOMATION_PINNED_DISPATCHERS.some((d) => dispatchedBy(run, d));
 }
 export interface EnvironmentGate {
   environment: Obj;
