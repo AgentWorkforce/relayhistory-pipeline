@@ -24,7 +24,7 @@ import {
 } from "../buffered-drain.ts";
 import { snapshotCanonical, verifyDrainMaterialization } from "../drain-materialization.ts";
 import { writeGroups } from "../writer.ts";
-import { drainRefusal, parseDrainArgs, runDrain, runDrainTool, validResumeKey } from "../../../scripts/buffered-drain.ts";
+import { drainRefusal, parseDrainArgs, verifyReadOnlyStore, runDrain, runDrainTool, runVerify, runVerifyTool, validResumeKey } from "../../../scripts/buffered-drain.ts";
 import { isLedgerKey, ledgerHomeKey } from "../ledger-store.ts";
 import { TOOL_HOME_RECHECK_MS } from "../ledger-tool-store.ts";
 import { mkdtempSync, readFileSync as readFileSyncFs, rmSync, writeFileSync as writeFileSyncFs } from "node:fs";
@@ -1768,6 +1768,110 @@ describe("buffered drain materialization (FULL-seeded index)", () => {
     const again = await run(store, { rematerialize: true });
     expect(again).toMatchObject({ rematerialize_revisited: 1, lines: { written: 0, materialized: 0, already_stored: 2 } });
     expect(await verify(store)).toMatchObject({ ok: true, exact: 2 });
+  });
+
+  describe("CLI verification (--verify, --verify-after)", () => {
+    const KMS_ARN = `arn:aws:kms:us-east-1:000000000000:key/${"0".repeat(8)}-0000-0000-0000-${"0".repeat(12)}`;
+    const cli = (more: string[]) => parseDrainArgs([...more, "--bucket", "my-bucket", "--org", TENANT.orgId, "--concurrency", "1"]);
+    const exec = (more: string[] = []) => cli(["--execute", "--kms-key-arn", KMS_ARN, ...more]);
+    const cliDeps = (store: ObjectStore) => ({ store, orgs: async () => [TENANT.orgId], stderr: () => {} });
+    /** A FULL-seeded backlog whose stage main's drain marked drained with no canonical byte (the false success). */
+    const falseSuccess = async () => {
+      const store = await scratch();
+      await fullSlots(store, [{ id: "a1", rev: 1 }, { id: "a2", rev: 1 }]);
+      const key = await stage(store, [group("claude", "sess-1", [{ id: "a1", rev: 1 }, { id: "a2", rev: 1 }])]);
+      await refreshVerdicts(store);
+      const legacy = { v: 1, kind: "buffered-drained", outcome: "drained", at: RECEIVED, staged_sha256: sha(await readAll(await store.get(objectKey(key)))), sessions_written: 0,
+        lines: { candidate: 2, written: 0, fenced: 0, stale: 0, already_stored: 2, revision_conflict: 0, not_kept: 0 } };
+      await store.put(objectKey(key + DRAINED_SUFFIX), enc.encode(JSON.stringify(legacy)));
+      return store;
+    };
+    /** Counts only: no org, key, record, session or content in the printed summary. */
+    const countsOnly = (summary: unknown) => {
+      const text = JSON.stringify(summary);
+      for (const leak of [TENANT.orgId, TENANT.workspaceId, TENANT.userId, ORIGIN, "sess-1", "a1", ROOT, "failures"]) expect(text).not.toContain(leak);
+    };
+
+    test("parsing: --verify is its own read-only mode; --verify-after is for whole executes only", () => {
+      expect(cli(["--verify"])).toEqual({ mode: "verify", bucket: "my-bucket", region: "us-east-1", orgs: [TENANT.orgId], concurrency: 1 });
+      expect(exec(["--verify-after"]).verifyAfter).toBe(true);
+      expect(exec([]).verifyAfter).toBeUndefined();
+      expect(() => cli(["--verify", "--dry-run"])).toThrow("exactly one of");
+      expect(() => cli(["--verify", "--execute", "--kms-key-arn", KMS_ARN])).toThrow("exactly one of");
+      expect(() => cli(["--verify", "--kms-key-arn", KMS_ARN])).toThrow("--kms-key-arn is only for --execute");
+      for (const f of [["--rematerialize"], ["--assume-empty-fence"], ["--verify-after"], ["--max-objects", "5"], ["--checkpoint-file", "cp"]]) {
+        expect(() => cli(["--verify", ...f])).toThrow(`${f[0]} is not for --verify`);
+      }
+      expect(() => cli(["--dry-run", "--verify-after"])).toThrow("only for --execute");
+      for (const f of [["--max-objects", "5"], ["--checkpoint-file", "cp"]]) expect(() => exec(["--verify-after", ...f])).toThrow(`not with ${f[0]}`);
+    });
+
+    test("--verify catches main's false success read-only; --execute --rematerialize --verify-after recovers it with a passing proof", async () => {
+      const store = await falseSuccess();
+      const before = await allKeys(store);
+      const caught = await runVerify(cli(["--verify"]), cliDeps(store));
+      expect(caught.verify).toMatchObject({ ok: false, orgs: 1, orgs_failed: 1, baseline: false, exact: 0 });
+      expect(caught.verify.counts.missing).toBe(2);
+      countsOnly(caught);
+      // Read-only: nothing written, not even a lease.
+      expect(await allKeys(store)).toEqual(before);
+      // A plain drain (as on main) leaves the false success standing, and its verification says so (exit 1 in the CLI).
+      const plain = await runDrain(exec(["--verify-after"]), cliDeps(store));
+      expect(plain.objects.already_drained).toBe(1);
+      expect(plain.verify).toMatchObject({ ok: false, baseline: true, orgs_failed: 1 });
+      expect(plain.verify!.counts.missing).toBe(2);
+      const recovered = await runDrain(exec(["--rematerialize", "--verify-after"]), cliDeps(store));
+      expect(recovered).toMatchObject({ rematerialize_revisited: 1, lines: { materialized: 2, written: 2 } });
+      expect(recovered.verify).toMatchObject({ ok: true, orgs: 1, orgs_failed: 0, baseline: true, exact: 2 });
+      expect(Object.values(recovered.verify!.counts).every((n) => n === 0)).toBe(true);
+      countsOnly(recovered.verify);
+      expect((await runVerify(cli(["--verify"]), cliDeps(store))).verify).toMatchObject({ ok: true, exact: 2 });
+    });
+
+    test("--verify-after judges against the pre-drain canonical set: preserved lines pass, standalone --verify fails closed on them", async () => {
+      const store = await scratch();
+      await writeGroups({ store, keyRoot: ROOT }, { ...TENANT, originId: ORIGIN, batchDigest: sha("legacy") }, [group("claude", "sess-1", [{ id: "old", rev: 1 }])], new Date(RECEIVED));
+      await seedIndex(store, [{ recordId: "old", revision: 1, revisionId: null, digest: null, sessionKey: SESS1, epoch: 0, resets: 0 }]);
+      await fullSlots(store, [{ id: "a1", rev: 1 }]);
+      await stage(store, [group("claude", "sess-1", [{ id: "a1", rev: 1 }])]);
+      await refreshVerdicts(store);
+      const summary = await runDrain(exec(["--verify-after"]), cliDeps(store));
+      expect(summary.objects.drained).toBe(1);
+      expect(summary.verify).toMatchObject({ ok: true, exact: 1, baseline_preserved: 1 });
+      const closed = await runVerify(cli(["--verify"]), cliDeps(store));
+      expect(closed.verify).toMatchObject({ ok: false, exact: 1 });
+      expect(closed.verify.counts.unexpected).toBe(1);
+    });
+
+    test("an unreadable baseline refuses before the drain writes anything; no org judged is not a pass", async () => {
+      const store = await scratch();
+      await writeGroups({ store, keyRoot: ROOT }, { ...TENANT, originId: ORIGIN, batchDigest: sha("legacy") }, [group("claude", "sess-1", [{ id: "old", rev: 1 }])], new Date(RECEIVED));
+      await fullSlots(store, [{ id: "a1", rev: 1 }]);
+      await stage(store, [group("claude", "sess-1", [{ id: "a1", rev: 1 }])]);
+      await refreshVerdicts(store);
+      const chunk = (await allKeys(store, `${ROOT}/${TENANT.orgId}/v1`)).find((k) => k.includes("/raw/"))!;
+      await store.delete(objectKey(chunk));
+      const before = await allKeys(store);
+      await expect(runDrain(exec(["--verify-after"]), cliDeps(store))).rejects.toThrow();
+      expect(await allKeys(store)).toEqual(before);
+      const none = await runVerify(parseDrainArgs(["--verify", "--bucket", "my-bucket"]), { store, orgs: async () => [] });
+      expect(none.verify).toMatchObject({ ok: false, orgs: 0 });
+    });
+
+    test("verification is read-only in code: writes are refused, and the drain entries refuse the verify mode", async () => {
+      const store = await scratch();
+      const ro = verifyReadOnlyStore(store);
+      await expect(ro.put(objectKey(`${ROOT}/x`), enc.encode("x"))).rejects.toThrow("verify_write_refused");
+      await expect(ro.delete(objectKey(`${ROOT}/x`))).rejects.toThrow("verify_write_refused");
+      expect(await ro.head(objectKey(`${ROOT}/x`))).toBeUndefined();
+      await expect(runDrain(cli(["--verify"]), cliDeps(store))).rejects.toThrow("verify_mode_not_a_drain");
+      const toolDeps = { env: {}, credentials: { accessKeyId: "AKIAEXAMPLE", secretAccessKey: "secret" }, orgs: async () => [TENANT.orgId], create: () => store };
+      await expect(runDrainTool(cli(["--verify"]), toolDeps)).rejects.toThrow("verify_mode_not_a_drain");
+      await expect(runVerifyTool(exec([]), toolDeps)).rejects.toThrow("verify_mode_required");
+      const before = await allKeys(store);
+      expect((await runVerifyTool(cli(["--verify"]), toolDeps)).verify).toMatchObject({ ok: true, orgs: 1, exact: 0 });
+      expect(await allKeys(store)).toEqual(before);
+    });
   });
 
   test("legacy repair over a batch-digest dedupe entry whose chunk is gone: verified before success, refused, idempotent", async () => {
