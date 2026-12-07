@@ -468,6 +468,7 @@ export const RUNTIME_APPLICATION_FUNCTIONS = [
   "sessions.upsert_session_index(jsonb)",
   "sessions.work_groups_publish_v1(text,text,jsonb)",
   "sessions.work_groups_spawn_rows_v1(text,text,integer)",
+  "sessions.work_groups_task_rows_v1(text,text,integer)",
   "sessions.work_groups_workspaces_v1(text[],text,text,integer)",
 ] as const;
 
@@ -1692,7 +1693,7 @@ export const SESSIONS_FUNCTION_EVENT_TRIGGER_TAGS: readonly string[] =
  * `__RUNTIME_ROLE__`: exactly the reviewed body in the bootstrap file.
  */
 export const SESSIONS_FUNCTION_EVENT_TRIGGER_PROSRC_SHA256 =
-  "114c85f621ba40e4ad6c547f8abe6ce3076daa2325b4dbb23d7cecea31282082";
+  "098da1882c848f4faac94e42a209f7636caf268af0e093094dd8759febf084c9";
 export const SESSIONS_FUNCTION_EVENT_TRIGGER_PROCONFIG: readonly string[] =
   Object.freeze(["search_path=pg_catalog, pg_temp"]);
 const RUNTIME_LITERAL = /v_runtime text := '([a-z_][a-z0-9_]{0,62})';/g;
