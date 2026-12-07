@@ -426,6 +426,56 @@ describe("rearm sweeper pass receipts: freshSweeperPass", () => {
     expect(await freshSweeperPass(store, ROOT, ORG_A, now(), TTL, EXP)).toMatchObject({ ok: true, scope: ORG_A });
   });
 
+  test("lander control, real writer: widen AND move the trusted image; A's expired old-image receipt is stale and A is accepted via .all", async () => {
+    const store = fresh();
+    let t = T0;
+    const now = () => (t += 1000);
+    const TTL = 15 * 60_000;
+    const NEW = `sha256:${"e".repeat(64)}`;
+    const EXP_NEW = expectFor({ revisions: { imageDigests: [NEW] } });
+    const pass = async (env: NodeJS.ProcessEnv) => (await runRearmSweeperPass(env, [], overridesFor(store, storeEraser(store), now))).output as { receipt?: string };
+    // A under the scoped sweeper on the OLD image.
+    for (let i = 0; i < 2; i++) await pass({ ...ENV, INGEST_REARM_ORGS: ORG_A });
+    expect(await freshSweeperPass(store, ROOT, ORG_A, now(), TTL, EXP)).toMatchObject({ ok: true, scope: ORG_A });
+    // Fresh, the old-image receipt is a writer mismatch under the new expectation (decisive: .all is not consulted).
+    expect(await freshSweeperPass(store, ROOT, ORG_A, now(), TTL, EXP_NEW)).toEqual({ ok: false, reason: "mismatch" });
+    t += TTL + 60_000;
+    // Widened to every org on the NEW image: at least two fresh `.all` receipts from it.
+    const outs = [await pass({ ...ENV, INGEST_REARM_IMAGE_DIGEST: NEW }), await pass({ ...ENV, INGEST_REARM_IMAGE_DIGEST: NEW }),
+      await pass({ ...ENV, INGEST_REARM_IMAGE_DIGEST: NEW })];
+    expect(outs.filter((o) => o.receipt === "written").length).toBeGreaterThanOrEqual(2);
+    // A's expired old-image own receipt is `stale` (age before writer), so `.all` proves A; B via `.all` too.
+    expect(await freshSweeperPass(store, ROOT, ORG_A, now(), TTL, EXP_NEW)).toMatchObject({ ok: true, scope: REARM_ALL_ORGS,
+      receipt: { revision: { imageDigest: NEW } } });
+    expect(await freshSweeperPass(store, ROOT, ORG_B, now(), TTL, EXP_NEW)).toMatchObject({ ok: true, scope: REARM_ALL_ORGS });
+    // A FRESH old-image own receipt (an old-template Job still running) refuses `mismatch`, decisively, beside the fresh `.all`.
+    await pass({ ...ENV, INGEST_REARM_ORGS: ORG_A });
+    expect(await freshSweeperPass(store, ROOT, ORG_A, now(), TTL, EXP_NEW)).toEqual({ ok: false, reason: "mismatch" });
+    expect(await freshSweeperPass(store, ROOT, ORG_B, now(), TTL, EXP_NEW)).toMatchObject({ ok: true, scope: REARM_ALL_ORGS });
+  });
+
+  test("judging order: structure, then time, then the writer: an expired wrong-writer receipt is stale, a fresh one mismatch", async () => {
+    const OTHER = `sha256:${"c".repeat(64)}`;
+    const wrong: Partial<RearmPassReceipt>[] = [{ revision: { imageDigest: OTHER } }, { bucketHash: rearmBucketHash("unrelated-home") },
+      { workload: { namespace: "other", cronJobName: "rearm-sweeper", jobName: "rearm-sweeper-1", jobUid: JOB_UID } },
+      { workload: { namespace: "ingest", cronJobName: "impostor", jobName: "impostor-1", jobUid: JOB_UID } }];
+    for (const [i, over] of wrong.entries()) {
+      for (const scope of [ORG_A, REARM_ALL_ORGS]) {
+        const store = fresh();
+        await writeRearmPassReceipt(store, receiptFor(scope, T0, over));
+        expect({ i, scope, got: await freshSweeperPass(store, ROOT, ORG_A, T0 + 10_000, HOUR, EXP) }).toEqual({ i, scope, got: { ok: false, reason: "mismatch" } });
+        expect({ i, scope, got: await freshSweeperPass(store, ROOT, ORG_A, T0 + HOUR + 1, HOUR, EXP) }).toEqual({ i, scope, got: { ok: false, reason: "stale" } });
+        expect({ i, scope, got: await freshSweeperPass(store, ROOT, ORG_A, T0 - REARM_RECEIPT_FUTURE_SKEW_MS - 1, HOUR, EXP) })
+          .toEqual({ i, scope, got: { ok: false, reason: "future" } });
+      }
+      // An expired wrong-writer own receipt falls through to a good fresh `.all`.
+      const s2 = fresh();
+      await writeRearmPassReceipt(s2, receiptFor(ORG_A, T0, over));
+      await writeRearmPassReceipt(s2, receiptFor(REARM_ALL_ORGS, T0 + 2 * HOUR));
+      expect({ i, got: await freshSweeperPass(s2, ROOT, ORG_A, T0 + 2 * HOUR + 10_000, HOUR, EXP) }).toMatchObject({ i, got: { ok: true, scope: REARM_ALL_ORGS } });
+    }
+  });
+
   test("another org's receipt never counts: the key scope is bound to the target org", async () => {
     // Org B's receipt planted under org A's keys, with a pointer whose hash agrees: refused, never accepted for A.
     const store = fresh();

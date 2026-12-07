@@ -299,16 +299,18 @@ marker `<root>/.ledger/fence-authority/<org>.json` is written by these two modes
     also never revokes a marker already written: a marker is permanent once issued. So **whoever narrows the sweeper's
     org scope** (removes an org from `INGEST_REARM_ORGS`, or narrows it from every org) follows this sequence:
     1. Make the marker writer verifiably QUIESCENT before changing the scope: hold new `marker-dry` and
-       `marker-execute` dispatches, then wait until EVERY backlog-ops run is in a terminal state. A run that is
-       queued, in progress, waiting on the protected environment's approval, pending in the concurrency group or
-       requested can still write a permanent marker later, so checking only `queued` and `in_progress` is not enough.
-       List the runs with no status filter, `gh run list --workflow backlog-ops.yml --limit 1000 --json
-       databaseId,status,conclusion,createdAt --jq '.[] | select(.status != "completed")'`, and require it to print
-       nothing: every run `completed` (concluded success, failure, cancelled, skipped or timed_out). The list must reach
-       back past the oldest run that could still be waiting (an environment approval waits up to 30 days); raise
-       `--limit` until it does. The list does not show a run's mode, so any non-terminal run blocks the narrowing until
-       it ends, whatever its mode. Record the check (time, command and the empty result) with the narrowing, and keep
-       the dispatch hold until step 4 is done.
+       `marker-execute` dispatches, then verify from a COMPLETE inventory that no backlog-ops run (`workflow_dispatch`,
+       whatever its mode: the run list does not show it) is non-terminal in ANY status: `waiting` (on the protected
+       environment's approval), `pending` (held in the guarded concurrency group), `requested`, `queued` or
+       `in_progress`. Any of those can still write a permanent marker later. Query each status server-side and page
+       through every result, so nothing is cut off by a list limit:
+       `for s in waiting pending requested queued in_progress; do gh api --paginate
+       "repos/<owner>/<repo>/actions/workflows/backlog-ops.yml/runs?status=$s" --jq '.workflow_runs[].id'; done`
+       must print nothing. As a cross-check, `gh run list --workflow backlog-ops.yml --limit 1000 --json
+       databaseId,status,conclusion,createdAt --jq '.[] | select(.status != "completed")'` must print nothing too
+       (every run `completed`: concluded success, failure, cancelled, skipped or timed_out). A non-terminal run blocks
+       the narrowing until it ends. Record the check (time, commands and the empty results) with the narrowing, and
+       keep the dispatch hold until step 4 is done.
     2. Stop the creation of further old-template Jobs before draining, one of two ways: apply the narrowed template
        first; or suspend the CronJob, then INSTALL the narrowed template and VERIFY it (the CronJob's live spec shows
        the new `INGEST_REARM_ORGS`) BEFORE unsuspending it. Either way, marker dispatch stays held until both that
@@ -323,7 +325,9 @@ marker `<root>/.ledger/fence-authority/<org>.json` is written by these two modes
     - Widening (a list to every org): the orgs' own receipts age out, and from the first clean every-org pass that
       started at its scope's start (the first pass of a new scope only initialises its cursor, so usually the second)
       `.all` proves every org: an org with a stale own receipt falls through to it, an org with none uses it directly.
-      Nothing needs deleting.
+      Nothing needs deleting. This holds across an image or writer change made with the widening: a receipt is judged
+      for age BEFORE the writer expectation, so an expired own receipt from the former image or CronJob is `stale` and
+      falls through, while a FRESH own receipt from a writer no longer trusted refuses `mismatch` (decisive).
     - Narrowing (every org, or a wider list, to a list without org B): `.all` (or B's own receipt) is no longer
       written. Until it is older than the max age it still proves B; after that B refuses `stale` (stale `.all`, no
       fresh own receipt), while the orgs still in the list keep proving with their own receipts. That residual window

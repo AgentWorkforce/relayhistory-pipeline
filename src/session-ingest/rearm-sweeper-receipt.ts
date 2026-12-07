@@ -361,18 +361,24 @@ export function rearmReceiptAge(r: { startedAtMs?: unknown; finishedAtMs?: unkno
 type ScopeJudgement = { ok: true; ageMs: number; scope: string; receipt: RearmPassReceipt } | { ok: false; reason: "missing" | Exclude<FreshSweeperPassRefusal, "invalid_request" | "not_covered"> };
 
 async function judgeScope(store: ObjectStore, keyRoot: string, scope: string, nowMs: number, maxAgeMs: number, e: RearmPassExpectation): Promise<ScopeJudgement> {
+  // Order: structure (well formed, bound to this key root and scope: `malformed`), then time (`future`, then `stale`),
+  // and only then the writer expectation (`mismatch`). So an EXPIRED receipt is `stale` whatever wrote it (an old
+  // trusted image, a former CronJob) and may fall through to `.all`, while a FRESH one from the wrong writer is a
+  // decisive `mismatch`.
   const got = await readScope(store, keyRoot, scope);
   if (!got.ok) return got;
-  if (!matches(got.receipt, keyRoot, scope, e)) return { ok: false, reason: "mismatch" };
+  if (got.receipt.org !== scope || got.receipt.keyRoot !== keyRoot) return { ok: false, reason: "malformed" };
   const verdict = rearmReceiptAge(got.receipt, nowMs, maxAgeMs);
   if (verdict !== null) return { ok: false, reason: verdict };
+  if (!matches(got.receipt, keyRoot, scope, e)) return { ok: false, reason: "mismatch" };
   return { ok: true, ageMs: Math.max(0, nowMs - got.receipt.finishedAtMs), scope, receipt: got.receipt };
 }
 
 /**
  * Is there a fresh, clean, full pass of the CURRENT serving sweeper over `org`? Reads (never writes) at most two scopes,
  * and only these: the org's own (`passes/<org>/`) first, and `.all` (`passes/.all/`) only when the org's own latest
- * pointer is absent or its receipt is merely `stale`. An own receipt that is `malformed`, `mismatch` or `future`
+ * pointer is absent or its receipt is merely `stale` (judged before the writer expectation, so an expired receipt from
+ * a former image or CronJob is `stale`, not `mismatch`). An own receipt that is `malformed`, `mismatch` or `future`
  * decides (refuses) and `.all` never overrides it. Falling through on `stale` is safe: a sweeper now scoped to every org
  * proves the org with a fresh `.all`; one narrowed from every org to a list stops writing `.all`, which goes stale too,
  * so nothing new proves a removed org. A receipt is read only through its
