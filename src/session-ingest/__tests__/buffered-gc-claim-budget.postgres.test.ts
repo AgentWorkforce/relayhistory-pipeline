@@ -34,8 +34,10 @@ const claimDefinition=(sql:string)=>{
 };
 const originalClaim=claimDefinition(text("supabase/migrations/20261104055000_lazy_current_custody.sql"));
 const currentClaim=claimDefinition(text("supabase/migrations/20261105039000_buffered_gc_single_candidate.sql"));
+// The claim at the previous generation (H): 058010's body, before 20261208000000's defer input.
+const previousClaim=claimDefinition(text("supabase/migrations/20261105058010_operator_user_erase.sql"));
 describe.skipIf(!url)("buffered GC claim budget on a large lazy-current backlog",()=>{
- let admin:pg.Client,pool:pg.Pool,gcPool:pg.Pool,name:string,done:()=>void;
+ let admin:pg.Client,pool:pg.Pool,gcPool:pg.Pool,name:string,done:()=>void,liveClaim:string;
  const failures:Array<{code?:string;where?:string}>=[];
  const transact:Transact=async work=>{const c=await pool.connect();try{await c.query("BEGIN");const r=await work(c as never);await c.query("COMMIT");return r}finally{await c.query("ROLLBACK").catch(()=>{});c.release()}};
  beforeAll(async()=>{
@@ -52,6 +54,8 @@ describe.skipIf(!url)("buffered GC claim budget on a large lazy-current backlog"
   const migrationClient=await pool.connect();
   try{await runMigrations(migrationClient,{profile:{mode:"local",shim:true,bootstrap:true,verify:true,runtimeRole:"postgres"}})}finally{migrationClient.release()}
   const assets=await derivedSchemaAssets();generation=assets.expected.generation;
+  // Fixture swaps of older claim bodies restore the migrated definition, not an older one.
+  liveClaim=(await pool.query("SELECT pg_get_functiondef('sessions.ingest_buffer_gc_claim(jsonb)'::regprocedure) AS d")).rows[0].d;
   expect(await schemaVerdict({...assets.expected,dbMode:"local"},transact)).toEqual({ok:true});
   await new SemanticPostgresExecutor(gcPool,true).queryBounded("SET LOCAL hoopdb.db_mode='local';"+Object.values(assets.verifiers).join("\n"),[],{signal:new AbortController().signal,deadline:Date.now()+OPERATION_MS});
   console.log(JSON.stringify({proof:"gc-budget-current-generation",generation,migrations:assets.expected.names.length,operationMs:OPERATION_MS,fourConsumerVerifiers:"pass"}));
@@ -111,7 +115,7 @@ describe.skipIf(!url)("buffered GC claim budget on a large lazy-current backlog"
  };
  const noIo=()=>({ledger:jobLedger(),store:new Proxy({},{get(){throw Error("store_not_expected")}}) as never,
   eraser:{eraseObjectExcept:async()=>{throw Error("eraser_not_expected")}},keyRoot:"96bulls" as const});
- const emptyTick={examined:0,finished:0,deferred:0};
+ const emptyTick={examined:0,finished:0,deferred:0,overBudget:0};
  test("historical #264: exact G2 bulk claim times out and rolls back; five separate claims durably rotate twenty at the same 1800 ms bound",async()=>{
   expect((await pool.query("SELECT count(*)::int AS n,min(jsonb_array_length(group_ordinals))::int AS g FROM sessions.ingest_stage_intents WHERE cleanup_state='live' AND receipt_state='acknowledged'")).rows[0]).toEqual({n:BATCHES,g:RECORDS});
   try{
@@ -121,7 +125,7 @@ describe.skipIf(!url)("buffered GC claim budget on a large lazy-current backlog"
    // claim(5). The released #264 loop makes five independent claim(1) commits.
    expect(await bufferedGcTick(noIo(),5)).toEqual(emptyTick);
    expect(await rotated()).toBe(BATCHES);
-  }finally{await dropGate();await pool.query(currentClaim)}
+  }finally{await dropGate();await pool.query(liveClaim)}
   console.log(JSON.stringify({proof:"historical-264-controlled-g2",operationMs:OPERATION_MS,bulkTimeouts:3,bulkCommittedRotations:0,separateCommittedRotations:BATCHES,noObjectIo:true}));
  },30000);
  test("039 claim limits1/5/100 each commit one rotation; old G2 and a missing healthy EXIT fail the causal second-rotation gate",async()=>{
@@ -136,7 +140,7 @@ describe.skipIf(!url)("buffered GC claim budget on a large lazy-current backlog"
    expect(currentClaim.split(healthyExit)).toHaveLength(2);
    const missingExit=currentClaim.replace(healthyExit,"     CONTINUE;\n    ELSE v_phase:='plan';END IF;");
    await pool.query(missingExit);await unrotate();await gateTimeout(()=>jobLedger().claim(1));
-  }finally{await dropGate();await pool.query(currentClaim)}
+  }finally{await dropGate();await pool.query(liveClaim)}
   console.log(JSON.stringify({proof:"039-one-candidate-causal-controls",operationMs:OPERATION_MS,limits:[1,5,100],rotationsPerCall:1,oldG2AndMissingExitRefused:true}));
  },20000);
  test("039 default-five tick commits five healthy checks; four ticks cover twenty with zero object IO",async()=>{
@@ -218,4 +222,91 @@ describe.skipIf(!url)("buffered GC claim budget on a large lazy-current backlog"
   expect(await jobLedger().claim(1)).toEqual([]);
   expect(await rotated()).toBe(1);
  }, 300000);
+ // 20261208000000: an over-budget head is deferred instead of pinning the queue. The causal gate is the real
+ // one: an in-flight ACK holds the global seat clock FOR NO KEY UPDATE, so the evaluating claim waits on its
+ // FOR SHARE until the 1800 ms statement budget cancels it. The deferral never takes the clock.
+ const holdClock=async()=>{
+  const c=await pool.connect();await c.query("BEGIN");
+  expect((await c.query("SELECT 1 FROM sessions.ingest_receipt_seat_clock WHERE singleton FOR NO KEY UPDATE")).rowCount).toBe(1);
+  return async()=>{try{await c.query("ROLLBACK")}finally{c.release()}};
+ };
+ const order=async()=>(await pool.query("SELECT batch_id FROM sessions.ingest_stage_intents ORDER BY coalesce(gc_checked_at,created_at),stage_token")).rows.map(r=>r.batch_id as string);
+ // The privacy-fenced tail test above leaves budget-19 leased; a deferral never adds or changes a lease.
+ const leases=async()=>(await pool.query("SELECT batch_id,gc_lease_token,gc_lease_until FROM sessions.ingest_stage_intents WHERE gc_lease_token IS NOT NULL ORDER BY batch_id")).rows;
+ const versions=async()=>(await pool.query("SELECT batch_id,row_version::text AS v,cleanup_state,gc_keep_ordinals FROM sessions.ingest_stage_intents ORDER BY batch_id")).rows;
+ const overBudget=(before:number)=>{
+  expect(failures.length).toBe(before+1);
+  expect(failures.at(-1)?.code).toBe("57014");
+  expect(failures.at(-1)?.where).toContain("ingest_buffer_gc_ordinals"); // cancelled inside the evaluation
+ };
+ test("defer: a claim over its 1800 ms budget rotates that head unevaluated in its own commit; the next tick reaches the next stage",async()=>{
+  await unrotate();const before=await versions(),leased=await leases(),release=await holdClock();
+  try{
+   const n=failures.length,started=Date.now();
+   expect(await bufferedGcTick(noIo(),5)).toEqual({examined:0,finished:0,deferred:1,overBudget:1});
+   overBudget(n);
+   // One timed-out claim plus a deferral that did not wait on the held clock.
+   expect(Date.now()-started).toBeLessThan(OPERATION_MS+1500);
+   // Committed, visible to another session while the clock is still held.
+   expect(await rotated()).toBe(1);expect((await order()).at(-1)).toBe("budget-0");
+  }finally{await release()}
+  expect(await leases()).toEqual(leased);expect(await versions()).toEqual(before);
+  expect(await bufferedGcTick(noIo(),1)).toEqual(emptyTick);
+  expect(await rotated()).toBe(2);expect((await order()).slice(-2)).toEqual(["budget-0","budget-1"]);
+  console.log(JSON.stringify({proof:"gc-defer-over-budget",operationMs:OPERATION_MS,cause:"seat-clock-held",deferred:1,nextTickHealthy:1}));
+ },30000);
+ test("defer: an over-budget privacy-prioritised head stays in the priority band and, twice deferred, is still claimed before any ordinary stage",async()=>{
+  await unrotate();const leased=await leases();
+  await pool.query("UPDATE sessions.ingest_stage_intents SET gc_checked_at='-infinity' WHERE batch_id='budget-7'");
+  expect((await order())[0]).toBe("budget-7");
+  const inBand=async()=>(await pool.query("SELECT gc_checked_at<'1950-01-01'::timestamptz AND gc_checked_at>'-infinity' AS band FROM sessions.ingest_stage_intents WHERE batch_id='budget-7'")).rows[0].band as boolean;
+  const release=await holdClock();
+  try{
+   for(let i=0;i<2;i++){
+    const n=failures.length;
+    expect(await bufferedGcTick(noIo(),5)).toEqual({examined:0,finished:0,deferred:1,overBudget:1});overBudget(n);
+    expect(await inBand()).toBe(true);expect((await order())[0]).toBe("budget-7");
+   }
+   expect(await rotated()).toBe(1);
+  }finally{await release()}
+  // Clock free: the next evaluating claim takes the twice-deferred privacy head before any ordinary stage.
+  expect(await bufferedGcTick(noIo(),1)).toEqual(emptyTick);
+  expect(await rotated()).toBe(1);
+  expect(await inBand()).toBe(false);
+  expect((await order()).at(-1)).toBe("budget-7");expect((await order())[0]).toBe("budget-0");
+  expect(await leases()).toEqual(leased);
+ },30000);
+ test("defer: busy candidates are skipped, never waited on; all busy reports deferred=0 and rotates nothing",async()=>{
+  await unrotate();const ledger=jobLedger(),leased=await leases();
+  const c=await pool.connect();
+  try{
+   await c.query("BEGIN");
+   // The producer's user fence row: every fixture stage belongs to this one user.
+   expect((await c.query("SELECT 1 FROM sessions.ingest_fence_owners WHERE org_id=$1 AND workspace_id=$2 AND user_id=$3 FOR UPDATE",[TENANT.orgId,TENANT.workspaceId,TENANT.userId])).rowCount).toBe(1);
+   expect(await ledger.defer()).toBe(false);expect(await rotated()).toBe(0);
+  }finally{await c.query("ROLLBACK");c.release()}
+  // Only the head's batch busy: the deferral rotates the next acquirable stage instead.
+  const b=await pool.connect();
+  try{
+   await b.query("BEGIN");
+   await b.query("SELECT 1 FROM sessions.ingest_batches WHERE batch_id='budget-0' FOR UPDATE");
+   expect(await ledger.defer()).toBe(true);
+   expect((await pool.query("SELECT batch_id FROM sessions.ingest_stage_intents WHERE gc_checked_at IS NOT NULL")).rows).toEqual([{batch_id:"budget-1"}]);
+  }finally{await b.query("ROLLBACK");b.release()}
+  expect(await leases()).toEqual(leased);
+ },20000);
+ test("counterfactual at the previous generation: the same held clock pins the head; this job's deferral is refused (22023) and rotates nothing",async()=>{
+  try{
+   await pool.query(previousClaim);await unrotate();
+   expect((await pool.query("SELECT encode(sha256(convert_to(prosrc,'UTF8')),'hex') AS s FROM pg_proc WHERE oid='sessions.ingest_buffer_gc_claim(jsonb)'::regprocedure")).rows[0].s).toBe("897cf68a127dc331dfbf2170aae11a1405d515641349ae5ba30092bdc0fdfcfc");
+   const release=await holdClock();
+   try{
+    for(let i=0;i<2;i++){const n=failures.length;await expect(jobLedger().claim(1)).rejects.toMatchObject({code:"sql_57014"});overBudget(n);expect(await rotated()).toBe(0)}
+    await expect(bufferedGcTick(noIo(),5)).rejects.toMatchObject({code:"sql_22023"});
+    expect(await rotated()).toBe(0);expect((await order())[0]).toBe("budget-0");
+   }finally{await release()}
+  }finally{await pool.query(liveClaim)}
+  expect(await jobLedger().defer()).toBe(true);expect(await rotated()).toBe(1);
+  console.log(JSON.stringify({proof:"gc-defer-counterfactual",previousClaimPinned:true,deferralRefusedAtPrevious:"22023"}));
+ },30000);
 });

@@ -138,6 +138,8 @@ describe("20261206213000 session claim analysis coverage", () => {
   test("the matching rollback restores the old writers and removes only the coverage surface", async () => {
     const rollbackDb = await migrated();
     try {
+      // Full-tree sequence: 20261208000000 (buffered GC defer) is newer and comes off first.
+      await rollbackDb.exec(sqlFile("supabase/rollbacks/20261208000000_buffered_gc_defer_over_budget.down.sql"));
       await rollbackDb.exec(DOWN);
       const columns = (await rollbackDb.query<{ column_name: string }>(
         "SELECT column_name FROM information_schema.columns WHERE table_schema='sessions' AND table_name='relayfacts_evidence_v1' ORDER BY ordinal_position")).rows;
