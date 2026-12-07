@@ -202,10 +202,24 @@ const COMMON_PROFILE = {
  * authorize the G+H -> H transition. The pair cannot be null yet: a dormant contract refuses the live
  * {G, H} accept set as private_ingest_live_undeclared_overlap. The next reviewed source change replaces
  * it only after the live Worker reads back exactly H.
+ *
+ * Next guarded schema release (H -> H2), step (1) of the required order: Worker H+H2 before the window
+ * opens. `from` is H = 7d7a395f..., the live policy/expected generation; `to` is H2 = 6d6890ec..., i.e.
+ * `bun src/hoopdb/migrate.ts --generation` at landing stack L18 736cc681 (eight pending steps:
+ * 20261206194818, 20261206200000, 20261206210000, 20261206211000, 20261206212000, 20261206213000,
+ * 20261208000000 and 20261208010000).
+ * This pair also retires the December 7 pair {756520cd..., 7d7a395f...} (lifecycle step (3) of that
+ * window, with no separate dormant commit). It is deployable only once the H-only deploy has read back
+ * exactly 7d7a395f...: a Worker still accepting {756520cd..., 7d7a395f...} is refused
+ * private_ingest_live_phase. The tracked profile carries overlapGeneration H2 and expectedGeneration stays
+ * at 7d7a395f...; deploy H+H2, then open the window, apply, rebind H -> H2, H2-only, then null.
+ * Re-pin before the H+H2 deploy if the release target moves again (a later migration changes H2): `to` here and overlapGeneration in config/cloudflare/private-ingest-production.json, one line each;
+ * the tests derive H2 from the tracked profile. After the H+H2 deploy a re-pin needs the H+H2 -> H rollback
+ * deploy first, because a {7d7a395f..., H2'} contract does not admit a live {7d7a395f..., H2} Worker.
  */
 export const PRIVATE_INGEST_OVERLAP: PrivateIngestOverlap | null = {
-  from: "756520cd96fc321d91ac322d8ea5ba02602f7f25b87e0a5eb8ec6fe000a5ee6a",
-  to: "7d7a395fc9c18f0b2b98958062981c3f2286acf047a62f013af65bcdb41ce88b",
+  from: "7d7a395fc9c18f0b2b98958062981c3f2286acf047a62f013af65bcdb41ce88b",
+  to: "6d6890ecf5631132b8fcead6f555fb1c5a5c3430a5dd8de79f0f2ad5ffa7a0e4",
 };
 
 export const PRIVATE_INGEST_GENERATION_CONTRACT: PrivateIngestGenerationContract = {
