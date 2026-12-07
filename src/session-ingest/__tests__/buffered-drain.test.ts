@@ -1749,6 +1749,50 @@ describe("buffered drain materialization (FULL-seeded index)", () => {
     }
   });
 
+  test("a listed stage whose bytes cannot be read fails the proof (corrupt, key mismatch, vanished); only a bound redaction excludes it", async () => {
+    const REF = (key: string) => sha(key);
+    for (const kase of ["control", "corrupt", "key_mismatch", "vanished", "redacted", "redacted_unbound"] as const) {
+      const store = await scratch();
+      await fullSlots(store, [{ id: "a1", rev: 1 }]);
+      const key = await stage(store, [group("claude", "sess-1", [{ id: "a1", rev: 1 }])]);
+      await refreshVerdicts(store);
+      const packed = await readAll(await store.get(objectKey(key)));
+      const listed = await allKeys(store, `${ROOT}/${TENANT.orgId}/buffered-batches/v1`);
+      // The repro: one live accepted stage, export complete, not drained: undrained, never ok.
+      const before = await verify(store);
+      expect(before).toMatchObject({ ok: false, counts: { undrained: 1 } });
+      if (kase === "corrupt") await store.put(objectKey(key), enc.encode("not a staged object"));
+      if (kase === "key_mismatch") {
+        // A well-formed staged object, but not the one its key names (other content, so another sha256).
+        const other = await scratch();
+        const otherKey = await stage(other, [group("claude", "sess-1", [{ id: "zz", rev: 1 }])]);
+        await store.put(objectKey(key), await readAll(await other.get(objectKey(otherKey))));
+      }
+      if (kase === "vanished") await store.delete(objectKey(key));
+      if (kase === "redacted" || kase === "redacted_unbound") {
+        const original = kase === "redacted" ? sha(packed) : "f".repeat(64);
+        await store.put(objectKey(key), enc.encode(JSON.stringify({ v: 1, kind: "buffered-redaction", stage_token: "t", claim_token: "c", original_sha256: original })));
+      }
+      // vanished: listed by this run, gone when read.
+      const d = kase === "vanished" ? { ...deps(store), list: async (p: string) => (p.endsWith("buffered-batches/v1") ? listed : allKeys(store, p)) } : deps(store);
+      const proof = await verifyDrainMaterialization({ store, keyRoot: ROOT, orgId: TENANT.orgId, decompress }, d);
+      if (kase === "control") {
+        expect(proof).toMatchObject({ ok: false, counts: { undrained: 1 }, stages_redacted: 0 });
+        continue;
+      }
+      if (kase === "redacted") {
+        // A barrier bound to this key (its original sha256 prefix is the key's content16): excluded by policy.
+        expect(proof.failures).toEqual([]);
+        expect(proof).toMatchObject({ ok: true, stages_redacted: 1, exact: 0 });
+        continue;
+      }
+      const kind = kase === "redacted_unbound" ? "stage_corrupt" : `stage_${kase}`;
+      expect(proof.ok).toBe(false);
+      expect(proof.stages_redacted).toBe(0);
+      expect(proof.failures).toEqual([{ kind, ref: REF(key) }]);
+    }
+  });
+
   test("a slot-form winner with canonical bytes at its revision that no staged line binds to its digest is refused", async () => {
     const store = await scratch();
     // SQL's slot names (1, sha("w:1")); the only staged line for w carries another digest (a rejected candidate), and

@@ -466,7 +466,7 @@ function emptySummary(mode: DrainSummary["mode"]): DrainSummary {
 }
 
 type Decoded = { header: StagedHeader; groups: Group[]; sha256: string };
-type Read = { kind: "live"; decoded: Decoded } | { kind: "redacted" | "vanished" | "corrupt" | "key_mismatch" | "internal_error" };
+type Read = { kind: "live"; decoded: Decoded } | { kind: "redacted"; barrier: Record<string, unknown> } | { kind: "vanished" | "corrupt" | "key_mismatch" | "internal_error" };
 
 /** Validate a decoded staged object against its key and the buffered line contract. */
 export function validateStaged(key: StagedKeyParts, packedSha256: string, header: StagedHeader, groups: Group[]): "ok" | "corrupt" | "key_mismatch" {
@@ -518,7 +518,7 @@ async function readStagedObject(store: ObjectStore, key: string, parts: StagedKe
   if (packed[0] === 0x7b) {
     try {
       const v = JSON.parse(decoder.decode(packed)) as { kind?: unknown };
-      return { kind: isObject(v) && v.kind === "buffered-redaction" ? "redacted" : "corrupt" };
+      return isObject(v) && v.kind === "buffered-redaction" ? { kind: "redacted", barrier: v } : { kind: "corrupt" };
     } catch {
       return { kind: "corrupt" };
     }
@@ -536,14 +536,26 @@ async function readStagedObject(store: ObjectStore, key: string, parts: StagedKe
 }
 
 /**
- * The live decoded staged object at `key` (validated against its key), or null when it is not live: the verifier's
- * reader (drain-materialization.ts verifyDrainMaterialization). Throws on a storage failure.
+ * The verifier's view of one staged object (drain-materialization.ts verifyDrainMaterialization): `live` with its
+ * decoded content (validated against its key), `redacted` only for a VERIFIED redaction barrier (buffered-gc.ts
+ * ensureBufferedBarrier: v 1, kind buffered-redaction, and an original_sha256 whose first 16 hex characters are the
+ * key's content16, so the barrier is bound to the stage it replaced), else why its bytes are unavailable: `vanished`
+ * (listed, then gone), `corrupt` (undecodable, oversized, or a barrier that does not bind this key) or `key_mismatch`
+ * (decoded, but not the object its key names). Only `redacted` is an exclusion; the others fail the proof.
+ * Throws on a storage failure.
  */
-export async function readLiveStaged(store: ObjectStore, key: string, decompress: (b: Uint8Array) => Uint8Array): Promise<Decoded | null> {
+export type StagedRead = { kind: "live"; decoded: Decoded } | { kind: "redacted" | "vanished" | "corrupt" | "key_mismatch" };
+export async function readLiveStaged(store: ObjectStore, key: string, decompress: (b: Uint8Array) => Uint8Array): Promise<StagedRead> {
   const parts = parseStagedKey(key);
-  if (!parts) return null;
+  if (!parts) return { kind: "key_mismatch" };
   const read = await readStagedObject(store, key, parts, decompress);
-  return read.kind === "live" ? read.decoded : null;
+  if (read.kind === "live") return read;
+  if (read.kind === "redacted") {
+    const b = read.barrier;
+    const bound = b.v === 1 && typeof b.original_sha256 === "string" && /^[0-9a-f]{64}$/.test(b.original_sha256) && b.original_sha256.slice(0, 16) === parts.content16;
+    return { kind: bound ? "redacted" : "corrupt" };
+  }
+  return { kind: read.kind === "vanished" || read.kind === "key_mismatch" ? read.kind : "corrupt" };
 }
 
 // ---- listing ----
