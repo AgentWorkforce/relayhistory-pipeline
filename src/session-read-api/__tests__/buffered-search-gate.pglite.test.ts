@@ -414,6 +414,10 @@ test("043890 retired witness: a claim the REAL 043880 Phase A retires stays hidd
  // intents redacted, no Babysitter evidence. S(2)'s batch stays young, so Phase A blocks it.
  await raw(f,"UPDATE sessions.ingest_batches SET committed_at=clock_timestamp()-interval '2 days' WHERE "+BATCH_OF,[h.claim_token]);
  await raw(f,"UPDATE sessions.ingest_stage_intents SET cleanup_state='redacted' WHERE claim_token=$1::uuid",[h.claim_token]);
+ // 20261206200000's Phase A also treats a redacted stage that is still the ACTIVE buffered stage of an outbox row as
+ // live (the buffer still holds it). A terminal claim's buffer has moved on, so release S(1)'s outbox row too. The
+ // search gate under test never reads the outbox, so this changes no verdict.
+ await raw(f,"UPDATE sessions.ingest_buffer_outbox SET state='erased',active_stage_token=NULL WHERE active_stage_token IN (SELECT stage_token FROM sessions.ingest_stage_intents WHERE claim_token=$1::uuid)",[h.claim_token]);
  // The operator's Phase A index (scripts/ops/ingest-bookkeeping-cleanup/phase_a_index.sql, without CONCURRENTLY) and
  // the owner switch, then one REAL execute page of sessions.ingest_bookkeeping_cleanup_decisions as the owner.
  await f.db.exec("CREATE INDEX babysitter_evidence_index_claim_idx ON sessions.babysitter_evidence_index(claim_token)");

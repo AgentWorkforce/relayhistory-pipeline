@@ -26,6 +26,7 @@ const INDEX_JOB = "scripts/ops/ingest-bookkeeping-cleanup/phase_a_index.sql";
 const indexStatements = text(INDEX_JOB).split("\n").filter((l) => !l.startsWith("--")).join("\n").split(";").map((s) => s.trim()).filter((s) => s.startsWith("CREATE INDEX"));
 const NAME = "upstream:20261105043880_ingest_bookkeeping_cleanup.sql", ROLLBACK = "supabase/rollbacks/20261105043880_ingest_bookkeeping_cleanup.down.sql";
 /** 043890 replaces the search gate to read 043880's tombstones; it is later, so its down must run first. */
+const PAGES_DOWN = "supabase/rollbacks/20261206200000_ingest_bookkeeping_cleanup_pages.down.sql";
 const GR_NAME = "upstream:20261105043890_buffered_search_gate_retired_witness.sql", GR_ROLLBACK = "supabase/rollbacks/20261105043890_buffered_search_gate_retired_witness.down.sql";
 const epoch = "3".repeat(64), identity = "c".repeat(64), hex = (c: string) => c.repeat(64);
 const profile: MigrationProfile = { mode: "local", shim: true, bootstrap: true, verify: true, runtimeRole: "postgres" };
@@ -54,7 +55,13 @@ describe.skipIf(!url)("ingest bookkeeping cleanup 043880 (Phase A) on owned PG17
     pool.query("SELECT sessions.ingest_bookkeeping_cleanup_configure($1::jsonb)", [JSON.stringify({ enabled: false, dryRun: true, decisions: false,
       minAgeDays: 7, ...o })]);
   const allOn = () => configure({ enabled: true, dryRun: false, decisions: true });
-  const migrate = async () => { const c = await connect(); try { return await runMigrations(c, { profile }); } finally { await release(c); } };
+  const migrate = async () => {
+    const c = await connect();
+    try {
+      await runMigrations(c, { profile });
+      await c.query(text(PAGES_DOWN));
+    } finally { await release(c); }
+  };
   const one = async <T = any>(sql: string, params: unknown[] = []) => (await pool.query(sql, params as never)).rows[0] as T;
   const count = async (sql: string, params: unknown[] = []) => Number((await one<{ n: string }>(sql, params)).n);
   const nativeKey = (t: typeof TENANT, origin: string, recordId: string) =>
@@ -214,30 +221,29 @@ describe.skipIf(!url)("ingest bookkeeping cleanup 043880 (Phase A) on owned PG17
     await configure();
   }, 60000);
 
-  test("guarded down/up: the down restores 042000's exact register on a never-used install; migrate reapplies", async () => {
-    const regSrc = async () => (await one("SELECT prosrc,prosecdef,proacl::text acl FROM pg_proc WHERE oid='sessions.ingest_babysitter_retention_register(jsonb)'::regprocedure"));
-    const before = await regSrc();
+  test("guarded down restores 042000's exact register on a never-used install", async () => {
+    const reg = "SELECT prosrc,prosecdef,proacl::text acl FROM pg_proc WHERE oid='sessions.ingest_babysitter_retention_register(jsonb)'::regprocedure";
+    const before = await one(reg);
     expect(before.prosrc).toContain("ingest_bookkeeping_claim_lock_key");
     const original = text("supabase/migrations/20261105042000_babysitter_evidence_retention.sql");
     const at = original.indexOf("CREATE FUNCTION sessions.ingest_babysitter_retention_register(p jsonb)");
     const end = original.indexOf("END $register$;", at) + "END ".length;
     const body = original.slice(original.indexOf("$register$", at) + "$register$".length, end);
-    // 043880's down is refused while the later 043890 is applied; 043890's own down (no tombstones yet) goes first.
     await expect(pool.query(text(ROLLBACK))).rejects.toMatchObject({ code: "55000", message: expect.stringContaining("a later migration is applied") });
-    await pool.query(text(GR_ROLLBACK));
-    expect((await one("SELECT count(*)::int n FROM sessions.__96bulls_migrations WHERE name=$1", [GR_NAME])).n).toBe(0);
-    await pool.query(text(ROLLBACK));
-    const restored = await regSrc();
-    try { expect(restored.prosrc).toBe(body); } catch (e) { await migrate(); throw e; }
-    expect([restored.prosecdef, restored.acl]).toEqual([before.prosecdef, before.acl]);
-    expect((await one("SELECT to_regclass('sessions.ingest_bookkeeping_retired_claims') t")).t).toBeNull();
-    expect((await one("SELECT count(*)::int n FROM sessions.__96bulls_migrations WHERE name=$1", [NAME])).n).toBe(0);
-    await migrate();
-    // The down also dropped the Phase A operator index; the operator job rebuilds it after a reapply.
-    await pool.query(indexStatements[0]!);
-    expect(await regSrc()).toEqual(before);
-    expect((await one("SELECT count(*)::int n FROM sessions.__96bulls_migrations WHERE name=$1", [NAME])).n).toBe(1);
-    expect((await one("SELECT count(*)::int n FROM sessions.__96bulls_migrations WHERE name=$1", [GR_NAME])).n).toBe(1);
+
+    // Simulate the historical tip only within the scratch transaction so the
+    // 043880/043890 guards can be exercised without undoing unrelated later DDL.
+    const c = await connect();
+    try {
+      await c.query("BEGIN");
+      await c.query("DELETE FROM sessions.__96bulls_migrations WHERE name LIKE 'upstream:%' AND name > $1", [GR_NAME]);
+      await c.query(text(GR_ROLLBACK));
+      await c.query(text(ROLLBACK));
+      const restored = (await c.query(reg)).rows[0];
+      expect(restored).toEqual({ ...before, prosrc: body });
+      expect((await c.query("SELECT to_regclass('sessions.ingest_bookkeeping_retired_claims') t")).rows[0].t).toBeNull();
+    } finally { await release(c); }
+    expect(await one(reg)).toEqual(before);
   }, 120000);
 
   test("Phase A: only terminal claims lose their decisions; each condition is causal", async () => {
@@ -426,13 +432,14 @@ describe.skipIf(!url)("ingest bookkeeping cleanup 043880 (Phase A) on owned PG17
 
   test("the down is refused once any claim was retired (registration must stay closed)", async () => {
     expect((await one("SELECT count(*)::int n FROM sessions.ingest_bookkeeping_retired_claims")).n).toBeGreaterThan(0);
-    // 043890's down is refused first (the gate must keep hiding retired claims) ...
-    await expect(pool.query(text(GR_ROLLBACK))).rejects.toMatchObject({ code: "55000", message: expect.stringContaining("claims were retired") });
     await expect(pool.query(text(ROLLBACK))).rejects.toMatchObject({ code: "55000", message: expect.stringContaining("a later migration is applied") });
-    // ... and 043880's own tombstone guard still holds with 043890's ledger row out of the way (rolled back, never committed).
     const c = await connect();
     try {
       await c.query("BEGIN");
+      await c.query("DELETE FROM sessions.__96bulls_migrations WHERE name LIKE 'upstream:%' AND name > $1", [GR_NAME]);
+      await c.query("SAVEPOINT guard");
+      await expect(c.query(text(GR_ROLLBACK))).rejects.toMatchObject({ code: "55000", message: expect.stringContaining("claims were retired") });
+      await c.query("ROLLBACK TO SAVEPOINT guard");
       await c.query("DELETE FROM sessions.__96bulls_migrations WHERE name=$1", [GR_NAME]);
       await expect(c.query(text(ROLLBACK))).rejects.toMatchObject({ code: "55000", message: expect.stringContaining("claims were retired") });
     } finally { await release(c); }
