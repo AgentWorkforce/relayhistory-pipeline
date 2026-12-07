@@ -63,9 +63,11 @@ reviews of the same change are not the process.
    The author can say "I land this myself" or "hold this" when asking for the
    review or at any point before the landing. A request or quote relayed by
    another agent neither brings a landing forward nor holds one back. The
-   exception is a Grok bot's top-level #owner-decisions entry quoting Khaliq's
-   words: it counts as the owner go for its whole lane, with no owner line per
-   SHA (AGENTS.md, "Owner decisions posted by a Grok bot").
+   exception is a top-level #owner-decisions entry by one of Khaliq's own Grok
+   bot sessions, quoting his words and verified through Agent Relay: it counts
+   as the owner go for its whole lane, with no owner line per SHA. Dispatches
+   still need words that name them (AGENTS.md, "Owner decisions posted by a
+   Grok bot").
    - Minor findings and nits do not hold a landing. They are fixed forward in
      a follow-up branch on `main`, each with its own single round.
    - If `main` moved under the change since the merge base, it rebases the
