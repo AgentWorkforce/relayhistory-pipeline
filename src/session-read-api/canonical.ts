@@ -15,7 +15,7 @@ import { canonicalLiveTurns, mergeTurnRows } from "./canonical-turns.ts";
 import { createHash } from "node:crypto";
 import { readCanonicalScope, manifestUserId } from "./canonical-projection.ts";
 import { canonicalManifestIdentity } from "../shared/manifest-identity.ts";
-import { neonDerivedManifest } from "../shared/never-in-neon.ts";
+import { liveManifestProvenance, neonDerivedManifest } from "../shared/never-in-neon.ts";
 import {
   objectStoreManifestReader,
   prefixAllowed,
@@ -92,7 +92,7 @@ export interface CanonicalDeps {
   fetchConcurrency?: number;
 }
 export const CANONICAL_SCOPE_BYTES = 16 * 1024 * 1024;
-const MAX_POINTERS = 64; // RPC has LIMIT 64 without a sentinel: refuse the boundary.
+export const CANONICAL_SCOPE_POINTER_LIMIT = 64; // RPC has LIMIT 64 without a sentinel: refuse the boundary.
 const digest = (value: string) => value.replace(/^\\x/u, "").toLowerCase();
 /**
  * `m` cut back to the generation a lagging pointer indexed, or null (the caller
@@ -143,7 +143,7 @@ export function checkedCanonicalPointers(
   pointers: CanonicalPointer[],
   identity: CanonicalIdentity,
   deps: CanonicalDeps,
-  maxPointersExclusive = MAX_POINTERS,
+  maxPointersExclusive = CANONICAL_SCOPE_POINTER_LIMIT,
   format: "ndjson" | "jsonl" = "ndjson",
 ): CanonicalPointer[] {
   if (!Array.isArray(pointers) || pointers.length >= maxPointersExclusive)
@@ -198,6 +198,16 @@ export function canonicalSourceGeneration(
     )
     .digest("hex");
 }
+
+/** Bind the proof to the actual indexed manifest version as well as the canonical source. */
+export function canonicalTurnsProofGeneration(pointers: CanonicalPointer[], identity: CanonicalIdentity): string | null {
+  if (!pointers.length || pointers.length >= CANONICAL_SCOPE_POINTER_LIMIT) return null;
+  if (pointers.some((p) => typeof p.manifest_etag !== "string" || !p.manifest_etag)) return null;
+  return createHash("sha256").update(JSON.stringify([
+    canonicalSourceGeneration(pointers, identity),
+    pointers.map((p) => [p.manifest_key, p.manifest_etag]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+  ])).digest("hex");
+}
 /**
  * Live raw read (/canonical raw, timing, turns). Display values are projected only when the
  * caller asks for them (`directoryValues: true`, i.e. table=session_directory_event_values);
@@ -213,12 +223,12 @@ export function canonicalSnapshot(
    * READ_API_CANONICAL_SCOPE_BYTES / _EVENTS, validated there at startup).
    * Absent: CANONICAL_SCOPE_BYTES / CANONICAL_SCOPE_EVENTS, as before.
    */
-  options: { directoryValues?: boolean; scopeBytes?: number; scopeEvents?: number } = {},
+  options: { directoryValues?: boolean; scopeBytes?: number; scopeEvents?: number; turnsProof?: boolean } = {},
 ) {
   return snapshotWithLimits(
     deps, identity,
     options.scopeBytes ?? CANONICAL_SCOPE_BYTES, options.scopeEvents ?? CANONICAL_SCOPE_EVENTS,
-    MAX_POINTERS, 500000, options.directoryValues === true ? "optional" : undefined,
+    CANONICAL_SCOPE_POINTER_LIMIT, 500000, options.directoryValues === true ? "optional" : undefined, options.turnsProof === true,
   );
 }
 /** Trusted Node producer only. Never called by the raw Worker request path. */
@@ -230,6 +240,7 @@ async function snapshotWithLimits(
   deps: CanonicalDeps, identity: CanonicalIdentity,
   maxScopeBytes: number, maxScopeEvents: number, maxPointersExclusive: number, maxRows: number,
   directoryValues: "required" | "optional" | undefined,
+  turnsProof = false,
 ) {
   const pointers = checkedCanonicalPointers(await deps.pointers(identity), identity, deps, maxPointersExclusive),
     version = canonicalSourceGeneration(pointers, identity);
@@ -245,6 +256,7 @@ async function snapshotWithLimits(
   const byKey = new Map(pointers.map((p) => [p.manifest_key, p]));
   // Whether any manifest of the scope was written by the Neon export/sync (never-in-Neon proof).
   let neonDerived = false;
+  const turnsEtags = new Map<string, string>();
   const reader = objectStoreManifestReader(deps.store, {
     provider: deps.provider as "s3",
     bucket: deps.bucket,
@@ -281,6 +293,8 @@ async function snapshotWithLimits(
             m = (await pinnedToPointer(m, digest(p.content_sha256), Number(p.revision))) ?? m;
           const canonical = canonicalManifestIdentity(m);
           if (neonDerivedManifest(m)) neonDerived = true;
+          if (turnsProof && m === read.manifest && read.etag && liveManifestProvenance(m))
+            turnsEtags.set(key, read.etag);
           // content_sha256 is the RAW CHUNK HASH CHAIN, not SHA256(manifest bytes).
           if (
             m.raw.content_sha256 !== digest(p.content_sha256) ||
@@ -321,6 +335,12 @@ async function snapshotWithLimits(
   const fresh = checkedCanonicalPointers(await deps.pointers(identity), identity, deps, maxPointersExclusive);
   if (canonicalSourceGeneration(fresh, identity) !== version)
     throw new CanonicalReadError("source_generation_changed");
+  const turnsProofGeneration = turnsProof
+    ? canonicalTurnsProofGeneration(pointers.map((pointer) => ({
+        ...pointer,
+        manifest_etag: turnsEtags.get(pointer.manifest_key),
+      })), identity)
+    : null;
   const legacy = canonicalLegacy(result.records, identity);
   // Live relay session turns (canonical-turns.ts) replace the legacy row of the same key.
   const live = canonicalLiveTurns(result.records, identity);
@@ -337,6 +357,7 @@ async function snapshotWithLimits(
     rows: [...result.projectionRows, ...mergeTurnRows(legacy.rows, live)],
     // Always present: the never-in-Neon objects half fails closed on absence (evidence.ts).
     neonDerived,
+    ...(turnsProofGeneration ? { turnsProofGeneration } : {}),
     /** Bounded directory_display_* code when display rows were omitted (raw read only). */
     ...(result.displayOmitted ? { displayOmitted: result.displayOmitted } : {}),
   };

@@ -35,6 +35,18 @@ export function neonDerivedManifest(manifest: Pick<ManifestV1, "extensions" | "r
   );
 }
 
+/** A live ingest manifest carries provenance from its trusted canonical writer. */
+export function liveManifestProvenance(
+  manifest: Pick<ManifestV1, "extensions" | "raw" | "writer">,
+): boolean {
+  const live = manifest.extensions?.relayhistory_live;
+  return !neonDerivedManifest(manifest) &&
+    manifest.raw.owner === "relayhistory-api:delivery" &&
+    manifest.writer.delivery_instance_id === "96bulls-session-ingest" &&
+    !!live && typeof live === "object" && "batches" in live &&
+    Array.isArray(live.batches) && live.batches.length > 0;
+}
+
 /** Both halves: the database proved it AND no manifest is Neon-derived. */
 export function neverInNeon(databaseProof: boolean, anyNeonDerivedManifest: boolean): boolean {
   return databaseProof === true && anyNeonDerivedManifest === false;

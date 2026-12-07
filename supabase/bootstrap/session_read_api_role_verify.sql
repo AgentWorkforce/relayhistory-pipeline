@@ -96,6 +96,8 @@ BEGIN
     IF v_row.sel <> (v_row.attname IN ('org_id', 'workspace_id', 'harness', 'session_id', 'created_at', 'deleted_at',
                                        'canonical_session_id', 'machine_id', 'canonical_machine_id', 'user_id',
                                        'storage_provider', 'bucket', 'manifest_key', 'content_sha256', 'raw_format', 'revision')
+      OR (v_row.attname = 'manifest_etag'
+          AND to_regprocedure('sessions.session_neon_free_for(text,text)') IS NOT NULL)
       -- 174327 adds the stamp, but only 174328 grants this read. Its image
       -- column is installed/dropped in the same transaction as that grant.
       OR (v_row.attname = 'storage_namespace_sha256' AND EXISTS (
@@ -162,6 +164,7 @@ BEGIN
          'sessions.session_directory_users_for(text,timestamp with time zone,timestamp with time zone,integer)',
          'sessions.session_intel_workspace_alerts_v1(text,text,integer)',
          'sessions.session_intel_workspace_claims_v1(text,text,text[],integer)',
+         'sessions.session_neon_free_for(text,text)',
          'sessions.session_summary_activity_for(text,timestamp with time zone,timestamp with time zone)')
   LOOP
     v_problems := array_append(v_problems, (format('EXECUTE on security definer %s', v_row.fn))::text);

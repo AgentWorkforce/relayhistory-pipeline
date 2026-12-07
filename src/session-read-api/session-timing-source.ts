@@ -23,11 +23,12 @@ import {
   type TimingTurnRow,
 } from "./timing.ts";
 
-export const SESSION_POINTERS_SQL = `SELECT p.org_id, p.workspace_id, p.harness,
+export const SESSION_POINTER_COLUMNS = `p.org_id, p.workspace_id, p.harness,
        coalesce(p.canonical_session_id, p.session_id) AS session_id,
        coalesce(p.canonical_machine_id, p.machine_id) AS machine_id, p.user_id,
        p.storage_provider, p.bucket, p.manifest_key, p.content_sha256,
-       p.raw_format, p.revision, p.deleted_at
+       p.raw_format, p.revision, p.deleted_at`;
+export const SESSION_POINTERS_SQL = `SELECT ${SESSION_POINTER_COLUMNS}
   FROM sessions.session_index AS p
  WHERE p.org_id = $1 AND p.workspace_id = $2 AND p.harness = $3
    AND (coalesce(p.canonical_session_id, p.session_id) = $4 OR p.session_id = $4)
@@ -58,6 +59,10 @@ function hexDigest(value: unknown): string {
   return "";
 }
 
+export function sqlCanonicalPointer(row: Record<string, unknown>): CanonicalPointer {
+  return { ...(row as unknown as CanonicalPointer), content_sha256: hexDigest(row.content_sha256), deleted_at: null };
+}
+
 /** `namespace`: also return storage_namespace_sha256 (an Azure Locker; see pointer-namespace.ts). */
 export function sqlCanonicalPointers(run: TenantRunner, options: { namespace?: boolean } = {}) {
   const sql = options.namespace === true ? SESSION_POINTERS_NAMESPACED_SQL : SESSION_POINTERS_SQL;
@@ -66,7 +71,7 @@ export function sqlCanonicalPointers(run: TenantRunner, options: { namespace?: b
       const { rows } = await run(identity.orgId, identity.workspaceId, (q) =>
         q.query<Record<string, unknown>>(sql, [identity.orgId, identity.workspaceId, identity.source, identity.sessionId]),
       );
-      return rows.map((r) => ({ ...(r as unknown as CanonicalPointer), content_sha256: hexDigest(r.content_sha256), deleted_at: null }));
+      return rows.map(sqlCanonicalPointer);
     },
     async state(identity: CanonicalIdentity): Promise<{ pointers: number; live: number }> {
       const { rows } = await run(identity.orgId, identity.workspaceId, (q) =>
@@ -80,6 +85,8 @@ export function sqlCanonicalPointers(run: TenantRunner, options: { namespace?: b
 export interface CanonicalRows {
   rows: Array<{ table: string; row: Record<string, unknown> }>;
   legacyCoverage: { version: 1; tables: string[] } | null;
+  neonDerived?: boolean;
+  turnsProofGeneration?: string;
 }
 
 export interface TimingOptions {

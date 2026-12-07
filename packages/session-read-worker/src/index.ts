@@ -122,7 +122,7 @@ import { AnalysisResultError } from "../../../src/session-analysis/results.ts";
 import { canonicalSnapshot, CanonicalReadError } from "../../../src/session-read-api/canonical.ts";
 import type { CanonicalEventsDeps } from "../../../src/session-read-api/canonical-events.ts";
 import { sqlCanonicalPointers } from "../../../src/session-read-api/session-timing-source.ts";
-import { sqlSessionHarnesses } from "../../../src/session-read-api/session-turns-source.ts";
+import { sqlSessionHarnesses, sqlTurnsNeonFree } from "../../../src/session-read-api/session-turns-source.ts";
 import { sqlSessionSources } from "../../../src/session-read-api/session-sources.ts";
 import type { TimingDeps, TurnsDeps } from "../../../src/session-read-api/app.ts";
 import { sqlEvidenceDeps, type EvidenceDeps } from "../../../src/session-read-api/babysitter-evidence.ts";
@@ -849,7 +849,7 @@ export function analysisDeps(env: Env, run: TenantRunner, admit: AdmitPool | und
  * route uses (PIPELINE_RAW_S3_*), every fetch bounded by the caller's signal. Shared by timing,
  * turns and the hosted canonical events read.
  */
-function workerCanonicalSource(env: Env, pointers: ReturnType<typeof sqlCanonicalPointers>, fetcher: typeof fetch) {
+function workerCanonicalSource(env: Env, pointers: ReturnType<typeof sqlCanonicalPointers>, fetcher: typeof fetch, turnsProof = false) {
   const maximum = readerMaxRuleset(env);
   return async (identity: Parameters<typeof canonicalSnapshot>[1], signal: AbortSignal) => {
     const bounded: typeof fetch = (input, init) => fetcher(input, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal });
@@ -868,6 +868,7 @@ function workerCanonicalSource(env: Env, pointers: ReturnType<typeof sqlCanonica
         },
       },
       identity,
+      { turnsProof },
     );
   };
 }
@@ -951,9 +952,12 @@ export function workerCanonicalEventsHosted(env: Env, run: TenantRunner, fetcher
  * secrets as timing. Without the secrets the routes answer 501 `turns_not_configured`.
  */
 export function turnsDeps(env: Env, run: Parameters<typeof sqlCanonicalPointers>[0], fetcher: typeof fetch = (input, init) => fetch(input, init)): TurnsDeps | undefined {
-  const timing = timingDeps(env, run, fetcher);
-  if (!timing) return undefined;
-  return { harnesses: sqlSessionHarnesses(run), source: timing.source };
+  if (!rawStoreOtherReadsEnabled(env.READ_API_RAW_STORE_OTHER_READS) || !rawStoreFromEnv(env, fetcher)) return undefined;
+  return {
+    harnesses: sqlSessionHarnesses(run),
+    source: workerCanonicalSource(env, sqlCanonicalPointers(run), fetcher, true),
+    neonFree: sqlTurnsNeonFree(run),
+  };
 }
 
 /**
