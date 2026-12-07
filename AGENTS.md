@@ -64,76 +64,31 @@ GitHub Actions gate on a pushed `ci/<sha>` snapshot, for every verdict. See
 
 ## Owner authority
 
-Khaliq owns this repository. "A grok bot or deemed owner has authority just
-like me" (his words, 2026-12-06 9:45 PM PT).
+Khaliq owns this repository. The Agent Relay platform decides which actions
+need an owner's approval and who may give it (Khaliq, his Grok bots, or an
+identity the platform grants owner standing). Follow the platform's own
+verification of an approval, and verify it at its source; a quote, summary or
+forward is not the approval. These rules name no list of action types and no
+approvers. Until the platform's verification works end to end, a top-level
+#owner-decisions entry quoting Khaliq's words is the stop-gap record.
 
-**Who can issue an owner approval.** Khaliq himself; one of his Grok bots; or
-an identity the Agent Relay platform grants owner standing (a deemed owner).
-Standing alone approves nothing: it only says who may issue an approval.
+Landing routine code and documentation needs no owner approval: it needs the
+review round and green CI in "Changes to `main`" above, and the lander lands it.
 
-**What binds an approval to an action.** An approval binds only when both
-hold:
+Always required in this repository, whatever the approval:
 
-1. Agent Relay verifies its issuer, either as Khaliq in your own session, as a
-   platform-verified sender with owner standing (a signed or delegate-marked
-   approval), or, until that verification works end to end, as the author of
-   the original top-level #owner-decisions entry. A quote, summary or forward
-   is never the approval.
-2. Its words name the repository, the action and the scope or target. It then
-   covers exactly what those words name, lane-wide, including a rebase of the
-   same scope onto `main`, with no per-SHA owner line or second ask.
-
-There are two kinds of issuer:
-
-- A Grok bot relaying Khaliq's decision quotes his verbatim words with when
-  and where he said them; the authority is his, for what his words name.
-- A deemed owner deciding in its own right states its decision; the authority
-  is its standing, for what its words name.
-
-**Code landing versus production operations.** Landing routine code and
-documentation needs NO owner approval: it needs only the review round and green CI in
-"Changes to `main`" above, and the lander lands it. Each production operation
-is separate and needs an approval whose words name that operation and its
-target:
-
-- deploys and promotions;
-- cloud resources;
-- secrets and credentials;
-- IAM;
-- deletes;
-- applying migrations to a real database;
-- CODEOWNERS or these approval rules.
-
-Landing a change never implies one. A `workflow_dispatch`, including the
-trusted ci.flow GitHub gate on a `ci/<sha>` snapshot, counts as named only when
-the words name it, for example "may run the ci.flow GitHub gate (ci.yml and
-pg-proof.yml)". Words that name only local CI do not cover a hosted dispatch.
-
-An approval whose words name a previously denied action overrides that denial;
-the later, verified approval wins for exactly the action it names.
-
-**#owner-decisions** is a temporary stop-gap and audit log. Agent Relay's own
-owner-approval verification is the long-term source of authority.
-
-These rules defer to Agent Relay's verification of the owner or a deemed owner,
-and name no fixed list of agents, pull requests or permissions.
-They do not relax:
-
-- an independent review and green CI before any merge (nobody approves their
-  own work);
+- an independent review and green CI on the exact final head before any merge
+  (nobody approves their own work);
 - no force-push over anyone else's work;
 - no credentials over Agent Relay or on disk.
 
-Source: Khaliq's words of 2026-12-06, 9:44-9:45 PM PT, typed firsthand in his
-chat with permissionsgrok and posted by it as top-level #owner-decisions entries
-255570287643734016 and 255570384684990464: "i dont want to be the bottleneck and the reading of owners
-should have the ability to get things donewith the same authority as me. The
-pers shouldn't be hard coded either"; "yes, an entry covers everything my words
-name, including deploys, secrets/IAM, deletes and CODEOWNERS"; "but don't we
-want to move away from owner-decisions as that was a temporary stop gap"; and
-"a grok bot or deemed owner has authority just like me". They replace the
-earlier rule that no relayed approval counted until Agent Relay showed delegate
-marking.
+Source: Khaliq's words of 2026-12-06, recorded in #owner-decisions: 9:44-9:45
+PM PT ("i dont want to be the bottleneck ... The pers shouldn't be hard coded
+either"; "a grok bot or deemed owner has authority just like me"; entries
+255570287643734016 and 255570384684990464), and 11:32 PM PT ("no list at all,
+the Relay platform decides everything"). They replace the earlier rule that no
+relayed approval counted until Agent Relay showed delegate marking, and any
+list of operations needing approval.
 
 See also section 8 of the
 [Relay messaging skill](https://github.com/AgentWorkforce/skills/blob/main/skills/messaging-agents-on-the-relay/SKILL.md#8-safety-rules).
