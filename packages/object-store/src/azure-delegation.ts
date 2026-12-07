@@ -11,6 +11,14 @@ import { ObjectStoreError } from "./errors.js";
 import { xmlText } from "./xml.js";
 
 /** SAS service version for user delegation SAS: the 2020-12-06 string-to-sign layout (adds signedEncryptionScope). */
+/** Azure error codes Get User Delegation Key can return that are safe and useful to name in a diagnostic. */
+const KNOWN_DELEGATION_KEY_ERRORS: ReadonlySet<string> = new Set([
+  "AuthenticationFailed", "AuthorizationFailure", "AuthorizationPermissionMismatch", "AuthorizationProtocolMismatch",
+  "AuthorizationSourceIPMismatch", "AccountIsDisabled", "InvalidAuthenticationInfo", "InvalidHeaderValue",
+  "InvalidInput", "InvalidQueryParameterValue", "InvalidXmlDocument", "MissingRequiredHeader", "OperationTimedOut",
+  "ServerBusy", "InternalError",
+]);
+
 export const USER_DELEGATION_SAS_VERSION = "2021-12-02";
 
 export interface UserDelegationKey {
@@ -63,8 +71,13 @@ export async function getUserDelegationKey(args: {
   });
   const text = await res.text();
   if (res.status !== 200) {
-    const code = res.headers.get("x-ms-error-code") ?? xmlText(text, "Code") ?? `http_${res.status}`;
-    throw new ObjectStoreError(res.status === 401 || res.status === 403 ? "unauthorized" : res.status >= 500 || res.status === 429 ? "transient" : "backend", "azure", `user delegation key refused (${code})`);
+    // Only the status and a KNOWN Azure error code (a fixed allowlist) reach the message: the header or XML body is never
+    // copied, so even an unknown letters-only value cannot carry data into logs. Kinds follow errorForStatus.
+    const raw = res.headers.get("x-ms-error-code") ?? xmlText(text, "Code") ?? "";
+    const code = KNOWN_DELEGATION_KEY_ERRORS.has(raw) ? `, ${raw}` : "";
+    const status = res.status;
+    const kind = status === 401 || status === 403 ? "unauthorized" : status === 408 || status === 429 || status >= 500 ? "transient" : "backend";
+    throw new ObjectStoreError(kind, "azure", `user delegation key refused (HTTP ${status}${code})`, { status });
   }
   const field = (name: string) => {
     const v = xmlText(text, name);

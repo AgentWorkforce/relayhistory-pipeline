@@ -450,6 +450,87 @@ describe.skipIf(!url)("publication origin rollback concurrent writer exclusion",
  },30000);
 });
 
+describe.skipIf(!url)("publication azure namespace rollback (174328) concurrent writer exclusion",()=>{
+ const NS="20261205174328_publication_azure_namespace";
+ const down=(n:string)=>read("supabase/rollbacks/"+n+".down.sql");
+ const sha=(n:string)=>createHash("sha256").update(read("supabase/migrations/"+n+".sql")).digest("hex");
+ // A disposable database at 174328: the later Azure steps (174330, then 174329) are rolled back through their own
+ // generated downs first, so 174328 is the latest ledgered step, exactly as an operator would reach it.
+ async function nsFixture(){
+  const d=await fixture(true,undefined,false,[],true);
+  await d.pool.query("CREATE TABLE IF NOT EXISTS sessions.__96bulls_migrations(name text PRIMARY KEY,sha256 text NOT NULL)");
+  for(const n of [NS,"20261205174329_publication_gc_origin","20261205174330_publication_azure_gc"])
+   await d.pool.query("INSERT INTO sessions.__96bulls_migrations(name,sha256) VALUES($1,$2) ON CONFLICT(name) DO UPDATE SET sha256=excluded.sha256",["upstream:"+n+".sql",sha(n)]);
+  for(const n of ["20261205174330_publication_azure_gc","20261205174329_publication_gc_origin"]){
+   await d.pool.query(down(n));
+   await d.pool.query("DELETE FROM sessions.__96bulls_migrations WHERE name=$1",["upstream:"+n+".sql"]);
+  }
+  return d;
+ }
+ // A competing writer stamping provenance on an image (FKs off: only the stamp matters to the guard).
+ const stamp=(c:pg.PoolClient)=>c.query(`SET LOCAL session_replication_role=replica;
+  INSERT INTO sessions.ingest_publication_images(attempt_token,group_index,generation,manifest_key,manifest_sha256,manifest_bytes,raw_sha256,pointer_revision,pointer_row,target_namespace_sha256)
+  VALUES(gen_random_uuid(),0,gen_random_uuid(),'96bulls/org/ns-race/manifest.json',repeat('a',64),1,repeat('b',64),1,'{}'::jsonb,repeat('c',64))`);
+ async function waitForLock(d:Awaited<ReturnType<typeof fixture>>,pid:number){
+  const end=Date.now()+5000;
+  while(Date.now()<end){
+   if((await d.pool.query("SELECT wait_event_type='Lock' waiting FROM pg_stat_activity WHERE pid=$1",[pid])).rows[0]?.waiting)return;
+   await new Promise(r=>setTimeout(r,10));
+  }
+  throw new Error("174328 rollback concurrency fixture did not reach a database lock");
+ }
+ test("rollback waits for an in-flight stamped image, then refuses it: the provenance column survives",async()=>{
+  const d=await nsFixture(),writer=await d.pool.connect(),rollback=await d.pool.connect();
+  const pid=(await rollback.query("SELECT pg_backend_pid() pid")).rows[0].pid;
+  let pending:Promise<{error?:any}>|undefined;
+  try{
+   await writer.query("BEGIN");await stamp(writer);              // uncommitted: invisible to a plain emptiness SELECT
+   pending=rollback.query(down(NS)).then(()=>({}),error=>({error}));
+   await waitForLock(d,pid);
+   await writer.query("COMMIT");
+   expect((await pending).error).toMatchObject({code:"55000",message:"publication azure namespace: namespace-bound images exist"});
+   await rollback.query("ROLLBACK");
+   expect((await d.pool.query("SELECT count(*)::int n FROM sessions.ingest_publication_images WHERE target_namespace_sha256 IS NOT NULL")).rows[0].n).toBe(1);
+  }finally{
+   await writer.query("ROLLBACK");await rollback.query("ROLLBACK");await pending;writer.release();rollback.release();
+  }
+ },60000);
+ test("an unused rollback holds writer exclusion through COMMIT; a waiting stamp then fails on the dropped column",async()=>{
+  const d=await nsFixture(),gate=await d.pool.connect(),rollback=await d.pool.connect(),writer=await d.pool.connect();
+  const rollbackPid=(await rollback.query("SELECT pg_backend_pid() pid")).rows[0].pid,writerPid=(await writer.query("SELECT pg_backend_pid() pid")).rows[0].pid;
+  const lockId=96174328;
+  let pendingDown:Promise<unknown>|undefined,pendingStamp:Promise<{error?:any}>|undefined;
+  try{
+   await gate.query("BEGIN");await gate.query("SELECT pg_advisory_xact_lock($1)",[lockId]);
+   const sql=down(NS);
+   expect(sql.trimEnd().endsWith("COMMIT;")).toBe(true);
+   // Pause the real rollback just before its COMMIT, with its locks held.
+   pendingDown=rollback.query(sql.replace(/COMMIT;\s*$/,"SELECT pg_advisory_xact_lock("+lockId+");COMMIT;"));
+   await waitForLock(d,rollbackPid);
+   const held=(await d.pool.query("SELECT count(*)::int n FROM pg_locks WHERE pid=$1 AND locktype='relation' AND mode='AccessExclusiveLock' AND granted AND relation='sessions.ingest_publication_images'::regclass",[rollbackPid])).rows[0].n;
+   expect(held).toBe(1);
+   const gateHeld=(await d.pool.query("SELECT count(*)::int n FROM pg_locks WHERE pid=$1 AND locktype='advisory' AND mode='ExclusiveLock' AND granted AND classid=961996 AND objid=50000",[rollbackPid])).rows[0].n;
+   expect(gateHeld).toBe(1);
+   await writer.query("BEGIN");
+   pendingStamp=stamp(writer).then(()=>({}),error=>({error}));
+   await waitForLock(d,writerPid);
+   await gate.query("COMMIT");await pendingDown;
+   expect((await pendingStamp).error).toBeDefined();
+   await writer.query("ROLLBACK");
+   expect((await d.pool.query("SELECT count(*)::int n FROM information_schema.columns WHERE table_schema='sessions' AND table_name='ingest_publication_images' AND column_name='target_namespace_sha256'")).rows[0].n).toBe(0);
+  }finally{
+   await gate.query("ROLLBACK");await pendingDown;await pendingStamp;await writer.query("ROLLBACK");await rollback.query("ROLLBACK");gate.release();writer.release();rollback.release();
+  }
+ },60000);
+ test("rollback refuses a repeatable-read snapshot before it can hide a newly committed stamp",async()=>{
+  const d=await nsFixture(),rollback=await d.pool.connect();
+  try{
+   await rollback.query("BEGIN ISOLATION LEVEL REPEATABLE READ;SELECT count(*) FROM sessions.ingest_publication_images");
+   await expect(rollback.query(down(NS))).rejects.toMatchObject({code:"55000",message:"publication azure namespace: rollback requires read committed"});
+  }finally{await rollback.query("ROLLBACK");rollback.release();}
+ },60000);
+});
+
 describe.skipIf(!url)("scoped v1 real PostgreSQL qualification", () => {
   async function scopedFixture() {
     const d = await fixture();
