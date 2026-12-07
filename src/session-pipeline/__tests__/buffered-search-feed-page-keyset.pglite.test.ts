@@ -11,6 +11,7 @@
  * the production shape (hash join estimated at ~1 row, Seq Scan of the outbox, Sort, keyset only a Filter). Rollback: the lane-generated down restores 043870's exact body and proconfig.
  * Synthetic, secret-free data only.
  */
+import { rollbackPgliteMigrationsAfter } from "../../session-ingest/__tests__/pglite-schema.ts";
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -38,6 +39,7 @@ const NS_AZURE_DOWN = read("supabase/rollbacks/20261205174328_publication_azure_
 // 174329 is unused here; its guarded rollback must precede earlier publication steps.
 const ORIGIN_STEP = "upstream:20261205174329_publication_gc_origin.sql";
 const originOff = async (db: PGlite) => {
+  await rollbackPgliteMigrationsAfter(db, "20261205174330_publication_azure_gc.sql");
   if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", [ORIGIN_STEP])).rows.length)
     { if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261205174330_publication_azure_gc.sql'")).rows.length) await db.exec(read("supabase/rollbacks/20261205174330_publication_azure_gc.down.sql")); await db.exec(read("supabase/rollbacks/20261205174329_publication_gc_origin.down.sql")); }
 };

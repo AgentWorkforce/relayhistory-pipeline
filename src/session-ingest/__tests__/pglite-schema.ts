@@ -11,7 +11,7 @@
  * so a typo can never silently run the full set.
  *
  * Production never reads it: src/hoopdb/migrate.ts has no cutoff, and its plan / generation are
- * unchanged. Nothing outside src/session-ingest/__tests__ imports this file.
+ * unchanged. Only test fixtures import this file.
  */
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -61,6 +61,22 @@ export async function applySupabaseSchema(db: Pick<PGlite, "exec">, options: { u
   const files = migrationFiles(root, options.until);
   for (const f of files) await db.exec(read(`supabase/migrations/${f}`));
   return files;
+}
+
+/** Back a migrated fixture down to a known prefix by executing the real downs newest first. */
+export async function rollbackPgliteMigrationsAfter(db: Pick<PGlite, "query" | "exec">, cutoff: string): Promise<void> {
+  const migrations = sortedMigrations();
+  if (!migrations.includes(cutoff)) throw new Error(`Unknown fixture migration cutoff: ${cutoff}`);
+  const { rows } = await db.query<{ filename: string }>(
+    "SELECT substr(name, 10) AS filename FROM sessions.__96bulls_migrations " +
+    "WHERE name LIKE 'upstream:%' AND name COLLATE \"C\" > $1 ORDER BY name COLLATE \"C\" DESC",
+    [`upstream:${cutoff}`],
+  );
+  for (const { filename } of rows) {
+    if (!migrations.includes(filename)) throw new Error(`Unknown applied fixture migration: ${filename}`);
+    const down = readFileSync(join(REPO_ROOT, "supabase/rollbacks", filename.replace(/\.sql$/, ".down.sql")), "utf8");
+    await db.exec(down);
+  }
 }
 
 /** undefined_function, undefined_table, undefined_column, undefined_object. */
