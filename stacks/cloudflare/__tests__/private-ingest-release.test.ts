@@ -18,11 +18,11 @@ import { SCHEMA_RELEASE } from "../../../src/hoopdb/schema-release-contract.ts";
 const sha = "a".repeat(40), planRun = "90";
 const kmsKeyArn = "arn:aws:kms:us-east-1:000000000000:key/00000000-0000-0000-0000-000000000000";
 
-test("tracked production config is H-only baseline drain; only the rollout phases and baseline rollback are representable", () => {
+test("tracked production config opens the H -> H2 generation overlap at baseline drain", () => {
   const tracked = JSON.parse(readFileSync("config/cloudflare/private-ingest-production.json", "utf8"));
-  // December 7 window, step (6): the live baseline-drain phase is held while the Worker returns from
-  // temporary {G, H} acceptance to exactly H.
-  const expected = privateIngestProfileForPhase("baseline-drain", kmsKeyArn);
+  // H -> H2 release, step (1): the live baseline-drain phase is held while the Worker temporarily
+  // accepts {H, H2} (baseline-drain-overlap) before the window opens.
+  const expected = privateIngestProfileForPhase("baseline-drain-overlap", kmsKeyArn);
   const { kmsKeyArn: _target, ...expectedTracked } = expected.sessionIngest;
   expect(tracked).toEqual({ sessionIngest: expectedTracked });
   for (const phase of ["baseline-drain", "step-0-shadow", "step-1-custody", "step-2-frozen-receipt", "step-4-async-on"] as const)

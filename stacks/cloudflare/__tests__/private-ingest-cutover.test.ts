@@ -252,8 +252,8 @@ test("buffer lock controls: absent renders nothing, on renders, anything else re
   // as protected-environment variables (like PRIVATE_INGEST_CLAIM_TIMEOUT_BUSY), never as a dispatch input.
   const tracked = JSON.parse(readFileSync("config/cloudflare/private-ingest-production.json", "utf8"));
   const production = { ...tracked, sessionIngest: { ...tracked.sessionIngest, kmsKeyArn, ...privateIngestCutoverFromEnv({}) } };
-  // The tracked profile is at step (6) of the December 7 window (H-only at the baseline-drain phase).
-  expect(privateIngestReleasePhase(production)).toBe("baseline-drain");
+  // The tracked profile is at step (1) of the H -> H2 release (H+H2 at the baseline-drain phase).
+  expect(privateIngestReleasePhase(production)).toBe("baseline-drain-overlap");
   for (const name of Object.values(keys)) expect(Object.hasOwn(sessionIngestVars(production.sessionIngest), name)).toBe(false);
   const workflow = readFileSync(".github/workflows/deploy-private-ingest-worker.yml", "utf8");
   for (const name of Object.values(envName)) {
@@ -308,8 +308,8 @@ test("inflight lease control: absent renders nothing, observe / on render, anyth
   }
   const tracked = JSON.parse(readFileSync("config/cloudflare/private-ingest-production.json", "utf8"));
   const production = { ...tracked, sessionIngest: { ...tracked.sessionIngest, kmsKeyArn, ...privateIngestCutoverFromEnv({}) } };
-  // The tracked profile is at step (6) of the December 7 window (H-only at the baseline-drain phase).
-  expect(privateIngestReleasePhase(production)).toBe("baseline-drain");
+  // The tracked profile is at step (1) of the H -> H2 release (H+H2 at the baseline-drain phase).
+  expect(privateIngestReleasePhase(production)).toBe("baseline-drain-overlap");
   expect(Object.hasOwn(sessionIngestVars(production.sessionIngest), name)).toBe(false);
   const workflow = readFileSync(".github/workflows/deploy-private-ingest-worker.yml", "utf8");
   expect(workflow).toContain(`${envName}: \${{ vars.${envName} }}`);
@@ -417,16 +417,16 @@ test("the guarded release accepts and reads back the marker stop at the current 
   expect(privateIngestTransitionReadback(on, before.active, before.version)).toMatchObject({ from: phase, to: phase });
   expect(privateIngestTransitionReadback(on, after.active, after.version)).toMatchObject({ from: phase, to: phase });
   expect(privateIngestVersionReadback(on, after.active, after.version)).toMatchObject({ phase });
-  // The stop survives the step-6 cleanup: the live G+H Worker (still bound to the pair's G) returns to H-only.
+  // The stop rides the H -> H+H2 open of the tracked pair unchanged.
   const overlapPhase = "baseline-drain-overlap";
-  const releaseAtG = { generation: PRIVATE_INGEST_OVERLAP!.from, overlap: PRIVATE_INGEST_OVERLAP };
-  const overlapBase = privateIngestProfileForPhase(overlapPhase, kmsKeyArn, releaseAtG);
-  const overlap = { ...overlapBase, sessionIngest: { ...overlapBase.sessionIngest, ...stopped } } as CloudflareStageInputs;
+  expect(PRIVATE_INGEST_OVERLAP).not.toBeNull();
+  const overlap = at(overlapPhase, stopped);
+  expect(privateIngestTransitionReadback(overlap, after.active, after.version)).toMatchObject({
+    from: phase, to: overlapPhase, generationFrom: "G", generationTo: "G+H",
+  });
   expect(sessionIngestVars(overlap.sessionIngest)[name]).toBe("true");
   const overlapping = live(overlap);
-  expect(privateIngestTransitionReadback(on, overlapping.active, overlapping.version)).toMatchObject({
-    from: overlapPhase, to: phase, generationFrom: "G+H", generationTo: "H",
-  });
+  expect(privateIngestVersionReadback(overlap, overlapping.active, overlapping.version)).toMatchObject({ phase: overlapPhase });
   const invalid = live(off, [{ name, type: "plain_text", text: "TRUE" }]);
   expect(code(() => privateIngestTransitionReadback(on, invalid.active, invalid.version))).toBe("private_ingest_live_cutover");
   expect(readFileSync(".github/workflows/deploy-private-ingest-worker.yml", "utf8")).toContain(`${env}: \${{ vars.${env} }}`);
