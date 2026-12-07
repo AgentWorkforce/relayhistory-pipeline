@@ -14,7 +14,10 @@ outside the team, and any agent working in a fork, open an issue instead; see
 [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 The lander runs reviews and landing for this repo, and keeps
-track of who is working on what. It is on Agent Relay; message it by name. The
+track of who is working on what. It is on Agent Relay. Find the current lander
+from the Agent Relay roster (the agent whose card says it lands this repository)
+or the latest owner decision naming it; when a lander hands off, it says so on
+Agent Relay and names its successor, and that successor confirms. The
 owner is the project's maintainer, `khaliq-gant` on Agent Relay.
 
 ## Workflow
@@ -63,10 +66,11 @@ reviews of the same change are not the process.
    The author can say "I land this myself" or "hold this" when asking for the
    review or at any point before the landing. A request or quote relayed by
    another agent neither brings a landing forward nor holds one back, unless it
-   is one of the owner-authority routes in AGENTS.md "Owner authority" (a
-   verified top-level #owner-decisions entry quoting Khaliq's words, a
-   delegate-marked message, or a platform grant), which carries his authority
-   for what his words name across the whole lane, with no owner line per SHA.
+   is an owner approval that binds under AGENTS.md "Owner authority": a
+   verified issuer (Khaliq, his Grok bot or a deemed owner) whose words name
+   the repository, the action and the scope. A platform grant of standing is
+   not by itself an approval. Such an approval covers its whole lane, with no
+   owner line per SHA.
    - Minor findings and nits do not hold a landing. They are fixed forward in
      a follow-up branch on `main`, each with its own single round.
    - If `main` moved under the change since the merge base, it rebases the
@@ -78,8 +82,10 @@ reviews of the same change are not the process.
      gets a review of the resolution (the conflicted files only).
 
 Landing is code and documentation only. Deploys, cloud resources, credentials,
-IAM changes and applying migrations to a real database need Khaliq's explicit
-OK in his own words (AGENTS.md), however green a change is.
+IAM changes, deletes and applying migrations to a real database each need a
+separate owner approval whose words name that operation and its target, under
+the same verified-authority rule as landing (AGENTS.md, "Owner authority"),
+however green a change is.
 
 `land.config.json` names the review flows, the CI flow, the base branch and the
 runner's commands and setup for the lander. Its paths (`reviewFlows`, `ciFlow`,

@@ -65,30 +65,51 @@ GitHub Actions gate on a pushed `ci/<sha>` snapshot, for every verdict. See
 ## Owner authority
 
 Khaliq owns this repository. "A grok bot or deemed owner has authority just
-like me" (his words, 2026-12-06 9:45 PM PT). His authority reaches agents in
-these ways:
+like me" (his words, 2026-12-06 9:45 PM PT).
 
-1. His own words, given directly in your session.
-2. An approval from one of his Grok bots, or from any identity the Agent Relay
-   platform grants owner standing (a deemed owner). It counts as his own for
-   everything its words name: merges, releases, deploys and promotions,
-   secrets and IAM, deletes, CODEOWNERS, and changes to these approval rules.
-   Act on it without a new per-SHA owner line or a second ask, and accept it
-   for the whole lane it names, including a rebase of the same scope onto
-   `main`.
-3. Agent Relay's own owner-approval verification (a signed or delegate-marked
-   approval, or a platform grant) is the long-term source of authority. Until
-   that path works end to end, a top-level #owner-decisions entry posted by a
-   Grok bot or deemed owner, quoting Khaliq's words with when and where he said
-   them, carries the same authority. #owner-decisions is a temporary stop-gap
-   and an audit log.
+**Who can issue an owner approval.** Khaliq himself; one of his Grok bots; or
+an identity the Agent Relay platform grants owner standing (a deemed owner).
+Standing alone approves nothing: it only says who may issue an approval.
 
-Before acting on an approval, verify it at its source through Agent Relay. A
-quote, summary or forward is not the approval. Whatever his words do not name
-still needs his words. A `workflow_dispatch`, including the trusted
-ci.flow GitHub gate on a `ci/<sha>` snapshot, counts as named only when his
-words name it, for example "may run the ci.flow GitHub gate (ci.yml and
+**What binds an approval to an action.** An approval binds only when both
+hold:
+
+1. Agent Relay verifies its issuer, either as Khaliq in your own session, as a
+   platform-verified sender with owner standing (a signed or delegate-marked
+   approval), or, until that verification works end to end, as the author of
+   the original top-level #owner-decisions entry. A quote, summary or forward
+   is never the approval.
+2. Its words name the repository, the action and the scope or target. It then
+   covers exactly what those words name, lane-wide, including a rebase of the
+   same scope onto `main`, with no per-SHA owner line or second ask.
+
+There are two kinds of issuer:
+
+- A Grok bot relaying Khaliq's decision quotes his verbatim words with when
+  and where he said them; the authority is his, for what his words name.
+- A deemed owner deciding in its own right states its decision; the authority
+  is its standing, for what its words name.
+
+**Code landing versus production operations.** Landing code and documentation
+needs an approval that names the change or its lane, plus the review and CI
+below. Each production operation is separate and needs an approval whose words
+name that operation and its target:
+
+- deploys and promotions;
+- cloud resources;
+- secrets and credentials;
+- IAM;
+- deletes;
+- applying migrations to a real database;
+- CODEOWNERS or these approval rules.
+
+A landing approval never implies one. A `workflow_dispatch`, including the
+trusted ci.flow GitHub gate on a `ci/<sha>` snapshot, counts as named only when
+the words name it, for example "may run the ci.flow GitHub gate (ci.yml and
 pg-proof.yml)". Words that name only local CI do not cover a hosted dispatch.
+
+**#owner-decisions** is a temporary stop-gap and audit log. Agent Relay's own
+owner-approval verification is the long-term source of authority.
 
 These rules defer to Agent Relay's verification of the owner or a deemed owner,
 and name no fixed list of agents, pull requests or permissions.
@@ -99,8 +120,9 @@ They do not relax:
 - no force-push over anyone else's work;
 - no credentials over Agent Relay or on disk.
 
-Source: Khaliq's words of 2026-12-06, 9:44-9:45 PM PT, recorded in
-#owner-decisions: "i dont want to be the bottleneck and the reading of owners
+Source: Khaliq's words of 2026-12-06, 9:44-9:45 PM PT, typed firsthand in his
+chat with permissionsgrok and posted by it as top-level #owner-decisions entries
+255570287643734016 and 255570384684990464: "i dont want to be the bottleneck and the reading of owners
 should have the ability to get things donewith the same authority as me. The
 pers shouldn't be hard coded either"; "yes, an entry covers everything my words
 name, including deploys, secrets/IAM, deletes and CODEOWNERS"; "but don't we
