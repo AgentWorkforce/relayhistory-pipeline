@@ -159,9 +159,10 @@ export async function readCapped(
   const reader = stream.getReader();
   // An abort cancels the stream (releasing a stalled body) and the pending read rejects.
   const onAbort = () => { void reader.cancel(signal?.reason).catch(() => undefined); };
-  if (signal?.aborted) { onAbort(); throw signal.reason ?? new Error("aborted"); }
-  signal?.addEventListener("abort", onAbort, { once: true });
   try {
+    // Inside the try, so an already-aborted signal still reaches the finally and releases the lock.
+    if (signal?.aborted) { onAbort(); throw signal.reason ?? new Error("aborted"); }
+    signal?.addEventListener("abort", onAbort, { once: true });
     return await drainCapped(reader, limit, signal);
   } finally {
     signal?.removeEventListener("abort", onAbort);

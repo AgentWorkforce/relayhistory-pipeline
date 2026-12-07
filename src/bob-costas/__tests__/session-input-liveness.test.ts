@@ -262,3 +262,75 @@ describe("cooperative finalization (review HOLD b61a4812e)", () => {
     expect(maxGap).toBeLessThan(250);
   }, 60_000);
 });
+
+describe("stepped settle: deterministic per-step bounds (review HOLD a0fb9f09 MAJOR 2)", () => {
+  /** Steps a generator to completion, returning how many input items were read between consecutive yields. */
+  function readsPerStep<R>(gen: Generator<void, R, void>, reads: () => number): { perStep: number[]; result: R } {
+    const perStep: number[] = [];
+    let before = reads();
+    for (;;) {
+      const next = gen.next();
+      perStep.push(reads() - before);
+      before = reads();
+      if (next.done) return { perStep, result: next.value };
+    }
+  }
+  function counted<T>(items: readonly T[]) {
+    let n = 0;
+    return { iter: { *[Symbol.iterator]() { for (const x of items) { n += 1; yield x; } } }, reads: () => n };
+  }
+
+  test("filterSteps reads at most `every` items per step and keeps exactly filter()'s items", async () => {
+    const { filterSteps } = await import("../summarizer.ts");
+    const items = Array.from({ length: 32_000 }, (_, i) => i);
+    const { iter, reads } = counted(items);
+    const { perStep, result } = readsPerStep(filterSteps(iter, (x) => x % 3 !== 0, 2_000), reads);
+    expect(Math.max(...perStep)).toBeLessThanOrEqual(2_000);
+    expect(result).toEqual(items.filter((x) => x % 3 !== 0));
+  });
+
+  test("relayhistoryNewestAcrossOriginsSteps reads at most `every` records per step, same result as the sync fold", async () => {
+    const { relayhistoryNewestAcrossOrigins, relayhistoryNewestAcrossOriginsSteps } = await import("@rhc/lib/pipeline/relayhistory-transform.ts");
+    const records = Array.from({ length: 32_000 }, (_, i) => ({
+      kind: "session_event", record_id: `r${i % 16_000}`, accepted_seq: String(i), origin: i < 16_000 ? "a" : "b",
+    })) as unknown as Parameters<typeof relayhistoryNewestAcrossOrigins>[0] extends Iterable<infer T> ? T[] : never;
+    const { iter, reads } = counted(records);
+    const { perStep, result } = readsPerStep(relayhistoryNewestAcrossOriginsSteps(iter, 2_000), reads);
+    expect(Math.max(...perStep)).toBeLessThanOrEqual(2_000);
+    expect(result).toEqual(relayhistoryNewestAcrossOrigins(records));
+  });
+
+  test("stableSortSteps places at most `every` items per merge step on ORDERED input (tails included), equal to a stable sort", async () => {
+    const { stableSortSteps } = await import("../summarizer.ts");
+    const every = 2_000;
+    for (const [label, items] of [
+      ["ordered", Array.from({ length: 32_000 }, (_, i) => ({ k: i, i }))],
+      ["reversed", Array.from({ length: 32_000 }, (_, i) => ({ k: 32_000 - i, i }))],
+      ["ties", Array.from({ length: 32_000 }, (_, i) => ({ k: i % 7, i }))],
+    ] as const) {
+      const cmp = (a: { k: number }, b: { k: number }) => a.k - b.k;
+      let yields = 0;
+      const gen = stableSortSteps(items, cmp, every);
+      let next = gen.next();
+      while (!next.done) { yields += 1; next = gen.next(); }
+      expect(next.value, label).toEqual(items.slice().sort(cmp));
+      // 16 run sorts, then 4 merge levels each placing all 32,000 items: at least 16 yields per level when every
+      // tail copy is stepped too. Before the fix an ordered merge copied the whole right run in one block.
+      expect(yields, label).toBeGreaterThanOrEqual(16 + 4 * 16);
+    }
+  });
+
+  test("finishCooperative pauses through every settle phase on ordered input (fold, filter, sort, digest)", async () => {
+    const { DigestBuilder } = await import("../summarizer.ts");
+    const { envelope, sessionEvent } = await import("./fixtures/delivery-envelopes.ts");
+    const lines = Array.from({ length: 32_000 }, (_, i) => envelope("session_event", `u${i}`, sessionEvent(i, i % 2 ? "assistant" : "user", `turn ${i}`)));
+    const sync = new DigestBuilder("claude");
+    const coop = new DigestBuilder("claude");
+    for (const l of lines) { sync.addLine(l); coop.addLine(l); }
+    let pauses = 0;
+    const digest = await coop.finishCooperative(async () => { pauses += 1; }, 2_000);
+    expect(digest).toEqual(sync.finish());
+    // fold (32k records + 32k groups) 32, filter 16, run sorts 16, merges 4 x 16, digest loop 16 = 144.
+    expect(pauses).toBeGreaterThanOrEqual(144);
+  }, 60_000);
+});

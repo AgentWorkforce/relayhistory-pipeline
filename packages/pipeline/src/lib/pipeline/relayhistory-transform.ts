@@ -354,9 +354,27 @@ export interface RelayhistoryContender {
 export function relayhistoryNewestAcrossOrigins<T extends RelayhistoryContender>(
   records: Iterable<T>,
 ): T[] {
+  const steps = relayhistoryNewestAcrossOriginsSteps(records, Number.POSITIVE_INFINITY);
+  for (;;) {
+    const next = steps.next();
+    if (next.done) return next.value;
+  }
+}
+
+/**
+ * relayhistoryNewestAcrossOrigins as steps: the same records in the same order, yielding after every
+ * `every` records visited (input records, then contender groups), so a caller can give the event loop a
+ * turn during a large fold. `every` = Infinity never yields.
+ */
+export function* relayhistoryNewestAcrossOriginsSteps<T extends RelayhistoryContender>(
+  records: Iterable<T>,
+  every: number,
+): Generator<void, T[], void> {
   const out: T[] = [];
   const contenders = new Map<string, T[]>();
+  let visited = 0;
   for (const record of records) {
+    if (++visited % every === 0) yield;
     // Server-exported legacy tables have independent primary-key domains and
     // no delivery acceptance ledger. Never make them contend with delivery IDs.
     if (record.kind === CONVERGENCE_EVENT_KIND || isLegacyRelayhistoryRecord(record)) {
@@ -367,7 +385,10 @@ export function relayhistoryNewestAcrossOrigins<T extends RelayhistoryContender>
     if (group) group.push(record);
     else contenders.set(record.record_id, [record]);
   }
-  for (const group of contenders.values()) out.push(group.reduce((left, right) => lastAccepted(left, right)));
+  for (const group of contenders.values()) {
+    if (++visited % every === 0) yield;
+    out.push(group.reduce((left, right) => lastAccepted(left, right)));
+  }
   return out;
 }
 

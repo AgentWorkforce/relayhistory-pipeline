@@ -20,6 +20,7 @@ import {
   parseRelayhistoryRecord,
   relayhistoryEventTime,
   relayhistoryNewestAcrossOrigins,
+  relayhistoryNewestAcrossOriginsSteps,
   relayhistoryRecordKey,
   relayhistoryRevisionContent,
   type RelayhistoryStreamRecord,
@@ -456,46 +457,26 @@ export class DigestBuilder {
       .sort((a, b) => relayhistoryEventTime(a) - relayhistoryEventTime(b));
   }
 
-  /** settled(), in steps: the same records in the same order (a stable sort of runs, then stable pairwise merges). */
+  /**
+   * settled(), in steps: the same records in the same order. Every phase yields after at most `every` records:
+   * the across-origins fold, the survivor filter, the run sorts and each merge (both tails included), so no
+   * synchronous block grows with the session.
+   */
   private *settledSteps(every: number): Generator<void, RelayhistoryStreamRecord[], void> {
-    const sortStepped = function* <T>(items: T[], cmp: (a: T, b: T) => number): Generator<void, T[], void> {
-      let runs: T[][] = [];
-      for (let i = 0; i < items.length; i += every) { runs.push(items.slice(i, i + every).sort(cmp)); yield; }
-      while (runs.length > 1) {
-        const next: T[][] = [];
-        for (let r = 0; r < runs.length; r += 2) {
-          const a = runs[r]!, b = runs[r + 1];
-          if (!b) { next.push(a); continue; }
-          const out: T[] = [];
-          let i = 0, j = 0;
-          // Ties take the left run first, which keeps the merge stable (as one stable sort of the whole list would be).
-          while (i < a.length && j < b.length) {
-            out.push(cmp(b[j]!, a[i]!) < 0 ? b[j++]! : a[i++]!);
-            if (out.length % every === 0) yield;
-          }
-          while (i < a.length) out.push(a[i++]!);
-          while (j < b.length) out.push(b[j++]!);
-          next.push(out);
-          yield;
-        }
-        runs = next;
-      }
-      return runs[0] ?? [];
-    };
+    const isSurvivor = (record: RelayhistoryStreamRecord) => record.operation === "upsert" && record.payload !== null;
     if (this.strict) {
+      // The same try as settled(): a refusal anywhere in the fold, filter or sort falls through to the fallback.
       try {
-        const survivors = relayhistoryNewestAcrossOrigins(this.strict.values())
-          .filter((record) => record.operation === "upsert" && record.payload !== null);
-        yield;
-        return yield* sortStepped(survivors, (left, right) => compareRelayhistoryOrder(
-          relayhistoryEventTime(left), left, relayhistoryEventTime(right), right));
+        const newest = yield* relayhistoryNewestAcrossOriginsSteps(this.strict.values(), every);
+        const survivors = yield* filterSteps(newest, isSurvivor, every);
+        return yield* stableSortSteps(survivors, (left, right) => compareRelayhistoryOrder(
+          relayhistoryEventTime(left), left, relayhistoryEventTime(right), right), every);
       } catch {
         // Fall through to the fallback fold.
       }
     }
-    const survivors = [...this.fallback.values()].filter((record) => record.operation === "upsert" && record.payload !== null);
-    yield;
-    return yield* sortStepped(survivors, (a, b) => relayhistoryEventTime(a) - relayhistoryEventTime(b));
+    const survivors = yield* filterSteps(this.fallback.values(), isSurvivor, every);
+    return yield* stableSortSteps(survivors, (a, b) => relayhistoryEventTime(a) - relayhistoryEventTime(b), every);
   }
 
   /**
@@ -658,3 +639,43 @@ export const extractiveSummarizer: Summarizer = {
     return { text: scrubText(text), modelId: this.id, tokensIn: 0, tokensOut: 0 };
   },
 };
+
+/** The kept items of `items`, in order, yielding after every `every` items visited. */
+export function* filterSteps<T>(items: Iterable<T>, keep: (item: T) => boolean, every: number): Generator<void, T[], void> {
+  const out: T[] = [];
+  let visited = 0;
+  for (const item of items) {
+    if (keep(item)) out.push(item);
+    if (++visited % every === 0) yield;
+  }
+  return out;
+}
+
+/**
+ * The same result as a stable `items.slice().sort(cmp)`, in steps: runs of `every` are sorted (each run is
+ * one step), then merged pairwise, yielding after every `every` items placed, the leftover tails included.
+ * Ties take the left run first, which keeps every merge stable.
+ */
+export function* stableSortSteps<T>(items: readonly T[], cmp: (a: T, b: T) => number, every: number): Generator<void, T[], void> {
+  let runs: T[][] = [];
+  for (let i = 0; i < items.length; i += every) { runs.push(items.slice(i, i + every).sort(cmp)); yield; }
+  while (runs.length > 1) {
+    const next: T[][] = [];
+    for (let r = 0; r < runs.length; r += 2) {
+      const a = runs[r]!, b = runs[r + 1];
+      if (!b) { next.push(a); continue; }
+      const out: T[] = [];
+      let i = 0, j = 0;
+      while (i < a.length && j < b.length) {
+        out.push(cmp(b[j]!, a[i]!) < 0 ? b[j++]! : a[i++]!);
+        if (out.length % every === 0) yield;
+      }
+      while (i < a.length) { out.push(a[i++]!); if (out.length % every === 0) yield; }
+      while (j < b.length) { out.push(b[j++]!); if (out.length % every === 0) yield; }
+      next.push(out);
+      yield;
+    }
+    runs = next;
+  }
+  return runs[0] ?? [];
+}
