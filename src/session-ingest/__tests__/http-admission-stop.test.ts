@@ -3,9 +3,12 @@
  * batches, turns and recovery POSTs are a retryable 503 with Retry-After and no ledger call; an unlisted org and
  * every control or read route are unchanged; a malformed list refuses Worker startup. */
 import { afterEach, describe, expect, test } from "bun:test";
+import { objectKey } from "../../shared/vendor.ts";
 import { bindingIdentity, createIngestApp, encodeIdentity, IDENTITY_HEADER, SIGNATURE_HEADER, signRequest, SYNC_SCOPE } from "../app.ts";
 import { sqlLedger } from "../ledger-sql.ts";
 import { HTTP_ADMISSION_STOPPED_ORGS_VAR, HTTP_ADMISSION_STOPPED_RETRY_AFTER_SECONDS, httpAdmissionStoppedOrgs } from "../http-admission-stop.ts";
+import { orgMarkerDoc } from "../fence-authority-marker.ts";
+import { fenceAuthorityKey, orgFenceAuthorityKey } from "../ledger-s3.ts";
 import { ingestApp, ingestSettings, type IngestWorkerEnv } from "../worker.ts";
 import { prepareDelivery } from "../vendor/delivery/prepare.ts";
 import { RECOVERY_CONTENT_TYPE, RECOVERY_PROTOCOL } from "../recovery-protocol.ts";
@@ -105,6 +108,86 @@ describe("the Worker settings", () => {
     await post("unrelated-org");
     expect(sql.length).toBeGreaterThan(0);
   });
+  test("signed HTTP admission stops only for a valid own marker when the flag is exactly true", async () => {
+    const s = scratchStore();
+    cleanups.push(s.done);
+    const ledgerCalls: string[] = [];
+    const markerReads: string[] = [];
+    let unreadable = false;
+    const store = {
+      ...s.store,
+      getObject: async (...args: Parameters<typeof s.store.getObject>) => {
+        markerReads.push(String(args[0]));
+        if (unreadable) throw new Error("synthetic storage outage");
+        return s.store.getObject(...args);
+      },
+    };
+    const run = async (sql: string) => { ledgerCalls.push(sql); throw Object.assign(new Error("db down"), { code: "08006" }); };
+    const send = async ({
+      flag = "true", path = "/v1/delivery/batches", stoppedOrgs,
+    }: { flag?: string; path?: string; stoppedOrgs?: string } = {}) => {
+      const env = {
+        ...full, INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER: flag,
+        ...(stoppedOrgs ? { INGEST_HTTP_ADMISSION_STOPPED_ORGS: stoppedOrgs } : {}),
+      };
+      const settings = (await ingestSettings(env))!;
+      const target = { store, keyRoot: settings.keyRoot } as never;
+      const app = ingestApp(env, settings, run, target);
+      const identity = encodeIdentity({ ...TENANT, scopes: [SYNC_SCOPE] });
+      const method = path === "/v1/delivery/limits" ? "GET" : "POST";
+      const body = new TextEncoder().encode(method === "GET" ? "" : await deliveryBody());
+      return app.request(path, {
+        method, ...(method === "POST" ? { body } : {}),
+        headers: { "content-type": "application/json", [IDENTITY_HEADER]: identity,
+          [SIGNATURE_HEADER]: signRequest(settings.signingKey, Math.floor(Date.now() / 1000), method, path, identity, body) },
+      });
+    };
+    const { keyRoot } = (await ingestSettings(full))!;
+    const ownKey = orgFenceAuthorityKey(keyRoot, TENANT.orgId);
+    const own = orgMarkerDoc(TENANT.orgId, 1);
+    const { orgId: _orgId, ...deployment } = own;
+    const put = (key: string, doc: unknown) => s.store.put(objectKey(key), new TextEncoder().encode(JSON.stringify(doc)));
+    await put(fenceAuthorityKey(keyRoot), deployment);
+    await put(orgFenceAuthorityKey(keyRoot, "different-org"), orgMarkerDoc("different-org", 1));
+
+    const expectSqlAdmission = async (flag?: string) => {
+      const before = ledgerCalls.length;
+      expect((await send(flag === undefined ? {} : { flag })).headers.get("retry-after")).toBeNull();
+      expect(ledgerCalls.length).toBeGreaterThan(before);
+    };
+    await expectSqlAdmission();
+    for (const invalid of [{ ...own, orgId: "different-org" }, { ...own, rearmSweeper: "off" }, "x".repeat(64 * 1024)]) {
+      await put(ownKey, invalid);
+      await expectSqlAdmission();
+    }
+    await put(ownKey, own);
+    markerReads.length = 0;
+    for (const flag of ["", "TRUE", " true", "1"]) await expectSqlAdmission(flag);
+    expect(markerReads).toEqual([]);
+    expect((await ingestSettings(full))?.httpAdmissionStoppedByMarker).toBeUndefined();
+
+    ledgerCalls.length = 0;
+    for (const path of ["/v1/delivery/batches", "/v1/turns/batches", "/v1/delivery/recovery"]) {
+      const response = await send({ path });
+      expect(response.status).toBe(503);
+      expect(response.headers.get("retry-after")).toBe(String(HTTP_ADMISSION_STOPPED_RETRY_AFTER_SECONDS));
+      expect(await response.json()).toMatchObject({ error: { code: "delivery_unavailable" } });
+    }
+    expect(ledgerCalls).toEqual([]);
+    expect(markerReads).toEqual([ownKey, ownKey, ownKey]);
+
+    markerReads.length = 0;
+    expect((await send({ path: "/v1/delivery/limits" })).status).toBe(200);
+    expect((await send({ stoppedOrgs: TENANT.orgId })).headers.get("retry-after")).toBe(String(HTTP_ADMISSION_STOPPED_RETRY_AFTER_SECONDS));
+    expect(markerReads).toEqual([]);
+    unreadable = true;
+    expect((await send()).status).toBe(503);
+    expect(ledgerCalls).toEqual([]);
+    unreadable = false;
+    await s.store.delete(objectKey(ownKey));
+    await expectSqlAdmission();
+  });
+
 });
 
 describe("a stopped org's HTTP admission", () => {
