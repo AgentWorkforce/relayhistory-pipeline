@@ -28,13 +28,14 @@ const FILE = "20261105062330_buffered_search_feed_custom_plans.sql";
 const STEP = `upstream:${FILE}`;
 const UP = read(`supabase/migrations/${FILE}`);
 const DOWN = read("supabase/rollbacks/20261105062330_buffered_search_feed_custom_plans.down.sql");
+const ADVISOR_DOWN = "supabase/rollbacks/20261206194818_coordination_advisor_dirty_workspaces.down.sql";
 // 20261105062350 (the page keyset) sits above 062330 when present: its down runs first.
 const PAGE_KEYSET_DOWN = "supabase/rollbacks/20261105062350_buffered_search_feed_page_keyset.down.sql";
 // 20261105062340 (the per-org erasure history) also sits above 062330 when present: its down runs next.
 const HISTORY_DOWN = "supabase/rollbacks/20261105062340_ingest_org_erasure_history.down.sql";
 const laterOff = async (db: PGlite) => {
   if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261206194818_coordination_advisor_dirty_workspaces.sql"])).rows.length)
-    await db.exec(read("supabase/rollbacks/20261206194818_coordination_advisor_dirty_workspaces.down.sql"));
+    await db.exec(read(ADVISOR_DOWN));
   if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261205000000_buffered_gc_native_key_lookup.sql"])).rows.length)
     await db.exec(read("supabase/rollbacks/20261205000000_buffered_gc_native_key_lookup.down.sql"));
   if ((await db.query("SELECT 1 FROM sessions.__96bulls_migrations WHERE name=$1", ["upstream:20261204201052_transcript_search_relevance.sql"])).rows.length)
@@ -94,11 +95,9 @@ test("native-key rollback requires the latest exact ledger row and can reapply",
     expect(await definitions()).toEqual(afterUp);
   };
 
-  const later = "upstream:20990101000000_native_key_lookup_rollback_probe.sql";
-  await db.query(`INSERT INTO ${ledger}(name, sha256) VALUES($1,$2)`, [later, digest]);
   await refuses("a later migration is applied");
   expect(await appliedDigest()).toBe(digest);
-  await db.query(`DELETE FROM ${ledger} WHERE name=$1`, [later]);
+  await db.exec(read(ADVISOR_DOWN));
 
   const wrong = "0".repeat(64);
   await db.query(`UPDATE ${ledger} SET sha256=$2 WHERE name=$1`, [step, wrong]);
