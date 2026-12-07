@@ -203,6 +203,20 @@ describe("session read api: inputs, grants and env", () => {
     for (const bad of ["true", 1, null, "on"])
       expect(() => assertSessionReadApiInputs({ completeSince: "epoch", relayfacts: bad }, refuse)).toThrow(/relayfacts must be a boolean/);
   });
+
+  it("work groups: env present only when switched on; the cursor key never enters stack state", () => {
+    const names = sessionReadApiNames(STAGE);
+    const base = sessionReadApiEnv({ stage: STAGE, names, p: { completeSince: "epoch" } }) as Record<string, string>;
+    expect("READ_API_WORK_GROUPS_ENABLED" in base).toBe(false);
+    expect(sessionReadApiEnv({ stage: STAGE, names, p: { completeSince: "epoch", workGroups: false } })).toEqual(base);
+    const on = sessionReadApiEnv({ stage: STAGE, names, p: { completeSince: "epoch", workGroups: true } }) as Record<string, string>;
+    expect(on).toEqual({ ...base, READ_API_WORK_GROUPS_ENABLED: "true" });
+    expect(Object.keys(on).some((key) => key.includes("CURSOR_KEY"))).toBe(false);
+    assertSessionReadApiInputs({ completeSince: "epoch", workGroups: true }, refuse);
+    assertSessionReadApiInputs({ completeSince: "epoch", workGroups: false }, refuse);
+    for (const bad of ["true", 1, null, "on"])
+      expect(() => assertSessionReadApiInputs({ completeSince: "epoch", workGroups: bad }, refuse)).toThrow(/workGroups must be a boolean/);
+  });
 });
 
 describe("session read api: reserved concurrency and alarms", () => {
@@ -268,6 +282,7 @@ describe("session read api: Function URL (public by design, application auth)", 
       "/v1/delivery/records",
       "/v1/digest/daily",
       "/v1/events",
+      "/v1/session-intel/work-groups",
       "/v1/session-intel/workspace",
       "/v1/sessions",
       // Lane F1: GET and POST (rth:sync + the admission principal), both behind the bearer auth.

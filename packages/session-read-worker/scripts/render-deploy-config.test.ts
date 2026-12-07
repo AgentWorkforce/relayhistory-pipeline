@@ -514,6 +514,20 @@ describe("deploy workflow wiring", () => {
     expect(WORKFLOW).toContain('${session_sources:+--var "READ_API_SESSION_SOURCES_ENABLED:$session_sources"}');
     expect(TEMPLATE).not.toContain("READ_API_SESSION_SOURCES_ENABLED");
   });
+
+  test("work_groups: default off; on adds the exact flag only after checking its secret name", () => {
+    expect(WORKFLOW).toMatch(/work_groups:\n\s+description:[^\n]*\n\s+type: choice\n\s+options: \["off", "on"\]\n\s+default: "off"/);
+    expect(WORKFLOW).toContain("WORK_GROUPS: ${{ inputs.work_groups }}");
+    expect(WORKFLOW).toContain(`case "$WORK_GROUPS" in off|on) ;; *) fail 'work_groups must be "off" or "on"' ;; esac`);
+    expect(WORKFLOW).toContain('work_groups=""; if [ "$WORK_GROUPS" = "on" ]; then work_groups=true; fi');
+    expect(WORKFLOW).toContain('${work_groups:+--var "READ_API_WORK_GROUPS_ENABLED:$work_groups"}');
+    expect(WORKFLOW).toContain("if: env.WORK_GROUPS == 'on'");
+    expect(WORKFLOW).toContain("Worker secret READ_API_WORK_GROUPS_CURSOR_KEY is not set");
+    expect(WORKFLOW.indexOf("Check the work-groups cursor secret exists before deploying"))
+      .toBeLessThan(WORKFLOW.indexOf("      - name: Deploy"));
+    expect(TEMPLATE).not.toContain("READ_API_WORK_GROUPS_ENABLED");
+    expect(TEMPLATE).not.toContain("READ_API_WORK_GROUPS_CURSOR_KEY");
+  });
 });
 
 

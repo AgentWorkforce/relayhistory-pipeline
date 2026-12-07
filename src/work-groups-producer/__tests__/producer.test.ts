@@ -1,0 +1,168 @@
+import { describe, expect, test } from "bun:test";
+import type { WorkerOptions } from "../../shared/worker.ts";
+import {
+  explicitSpawnGroups,
+  produceWorkGroupsOnce,
+  sqlWorkGroupsProducerStore,
+  spawnSnapshot,
+  type SpawnRow,
+  type WorkGroupsProducerStore,
+} from "../producer.ts";
+import {
+  workGroupsProducerConfig,
+  workGroupsProducerEnabled,
+  WORK_GROUPS_PRODUCER_DEFAULT_INTERVAL_SECONDS,
+} from "../config.ts";
+import { workGroupsProducerMain } from "../main.ts";
+
+const at = "2026-12-06T12:00:00.000Z";
+const row = (parent: string, child: string, over: Partial<SpawnRow> = {}): SpawnRow => ({
+  orgId: "org-a",
+  workspaceId: "ws-a",
+  source: "codex",
+  relationshipUid: `${parent}-${child}`,
+  parentSessionId: parent,
+  childSessionId: child,
+  relationshipKind: "subagent",
+  evidenceKind: "tool_use",
+  evidenceEventId: `event-${parent}-${child}`,
+  evidenceObservedAt: at,
+  parentDisplayName: `Agent ${parent}`,
+  parentState: "active",
+  childDisplayName: `Agent ${child}`,
+  childState: "done",
+  ...over,
+});
+
+describe("explicit spawn-tree groups", () => {
+  test("a clean rooted tree becomes one schema-valid explicit group with attributable membership and edges", () => {
+    const rows = [row("root", "child-1"), row("child-1", "child-2")];
+    const page = spawnSnapshot("ws-a", rows, new Date(at), "snapshot-1");
+    expect(page).toMatchObject({
+      contract: "session-intel-work-groups/1",
+      workspace: "ws-a",
+      snapshotId: "snapshot-1",
+      asOf: at,
+      sourceCoverage: [{ source: "codex", status: "complete", through: at }],
+      nextCursor: null,
+    });
+    expect(page.groups).toHaveLength(1);
+    const group = page.groups[0]!;
+    expect(group.id).toMatch(/^wg_explicit_spawn_[0-9a-f]{32}$/u);
+    expect(group).toMatchObject({
+      kind: "explicit",
+      summary: null,
+      state: "unknown",
+      memberCount: 3,
+      ownerSessions: [{ source: "codex", sessionId: "root" }],
+      outcome: { state: "unknown", reason: null, evidence: [] },
+      decisions: [],
+      pullRequests: [],
+    });
+    expect(group.members.map((member) => [member.session.sessionId, member.role, member.lifecycle, member.registrationRef]))
+      .toEqual([
+        ["child-1", "contributor", "running", null],
+        ["child-2", "contributor", "ended", null],
+        ["root", "owner", "running", null],
+      ]);
+    expect(group.members.every((member) => member.membershipEvidence.length === 1)).toBe(true);
+    expect(group.edges.map((edge) => [edge.kind, edge.from.sessionId, edge.to?.sessionId, edge.evidence[0]?.eventId]))
+      .toEqual([
+        ["spawn", "child-1", "child-2", "event-child-1-child-2"],
+        ["spawn", "root", "child-1", "event-root-child-1"],
+      ]);
+  });
+
+  test("cycles, a shared child, duplicate parallel edges and cross-tenant rows fail closed", () => {
+    expect(explicitSpawnGroups([row("a", "b"), row("b", "a")])).toEqual([]);
+    expect(explicitSpawnGroups([row("a", "c"), row("b", "c")])).toEqual([]);
+    expect(explicitSpawnGroups([row("a", "b"), row("a", "b", { relationshipUid: "second" })])).toEqual([]);
+    expect(() => explicitSpawnGroups([row("a", "b"), row("b", "c", { workspaceId: "ws-b" })]))
+      .toThrow("work_groups_cross_tenant_candidate");
+  });
+
+  test("IDs use the root event anchor and stay stable under row order, metadata and later membership", () => {
+    const first = explicitSpawnGroups([row("z", "z-child"), row("a", "a-child")]);
+    const second = explicitSpawnGroups([
+      row("a", "a-child", { childDisplayName: "Renamed" }),
+      row("z", "z-child"),
+    ]);
+    expect(first.map((group) => group.id)).toEqual(second.map((group) => group.id));
+    expect(first.map((group) => group.id)).toEqual([...first.map((group) => group.id)].sort());
+    const oneChild = explicitSpawnGroups([row("root", "first")])[0]!;
+    const laterChild = explicitSpawnGroups([
+      row("root", "first"),
+      row("root", "later", { evidenceObservedAt: "2026-12-06T12:01:00.000Z" }),
+    ])[0]!;
+    expect(laterChild.id).toBe(oneChild.id);
+  });
+});
+
+describe("producer gating and isolation", () => {
+  test("the SQL adapter rejects an entirely mis-scoped tenant result", async () => {
+    const db = { query: async <R>() => ({ rows: [{
+      org_id: "org-other", workspace_id: "ws-other", source: "codex", relationship_uid: "rel-1",
+      parent_session_id: "parent", child_session_id: "child", relationship_kind: "spawn",
+      evidence_kind: "tool_use", evidence_event_id: "event-1", evidence_observed_at: at,
+      parent_display_name: null, parent_state: null, child_display_name: null, child_state: null,
+    }] as R[] }) };
+    await expect(sqlWorkGroupsProducerStore(db).spawnRows("org-a", "ws-a", 2))
+      .rejects.toThrow("work_groups_cross_tenant_candidate");
+  });
+
+  test("requires both the process flag and the per-workspace work_groups control", async () => {
+    const published: Array<{ org: string; ws: string; groups: number }> = [];
+    const readRows: string[] = [];
+    const store: WorkGroupsProducerStore = {
+      controls: { read: async (_org, ws) => new Map([["work_groups", ws === "on"]]) },
+      workspaces: async () => [{ orgId: "org", workspaceId: "off" }, { orgId: "org", workspaceId: "on" }],
+      spawnRows: async (org, ws) => { readRows.push(`${org}/${ws}`); return [row("a", "b", { orgId: org, workspaceId: ws })]; },
+      publish: async (org, ws, page) => { published.push({ org, ws, groups: page.groups.length }); },
+    };
+    const stats = await produceWorkGroupsOnce(store, "*", new Date(at));
+    expect(stats).toEqual({ workspaces: 2, controlledOff: 1, published: 1, groups: 1, truncated: 0, failed: 0 });
+    expect(readRows).toEqual(["org/on"]);
+    expect(published).toEqual([{ org: "org", ws: "on", groups: 1 }]);
+  });
+
+  test("one workspace failure does not block another workspace's frozen snapshot", async () => {
+    const published: string[] = [];
+    const store: WorkGroupsProducerStore = {
+      controls: { read: async () => new Map([["work_groups", true]]) },
+      workspaces: async () => [{ orgId: "org", workspaceId: "bad" }, { orgId: "org", workspaceId: "good" }],
+      spawnRows: async (org, ws) => {
+        if (ws === "bad") throw new Error("fixture failure");
+        return [row("a", "b", { orgId: org, workspaceId: ws })];
+      },
+      publish: async (_org, ws) => { published.push(ws); },
+    };
+    expect(await produceWorkGroupsOnce(store, "*", new Date(at))).toMatchObject({ published: 1, failed: 1 });
+    expect(published).toEqual(["good"]);
+  });
+});
+
+describe("producer entry and configuration", () => {
+  test("only exact true enables; interval and workspace allowlist are strict", () => {
+    for (const value of [undefined, "", "1", "TRUE", " true", false])
+      expect(workGroupsProducerEnabled({ WORK_GROUPS_PRODUCER_ENABLED: value })).toBe(false);
+    expect(workGroupsProducerEnabled({ WORK_GROUPS_PRODUCER_ENABLED: "true" })).toBe(true);
+    expect(workGroupsProducerConfig({})).toEqual({ intervalMs: WORK_GROUPS_PRODUCER_DEFAULT_INTERVAL_SECONDS * 1_000, workspaces: new Set() });
+    expect(workGroupsProducerConfig({ WORK_GROUPS_PRODUCER_INTERVAL_SECONDS: "5", READ_API_DIRECTORY_WORKSPACES: "a,b" }))
+      .toEqual({ intervalMs: 5_000, workspaces: new Set(["a", "b"]) });
+    expect(() => workGroupsProducerConfig({ WORK_GROUPS_PRODUCER_INTERVAL_SECONDS: "0" })).toThrow("integer >= 1");
+  });
+
+  test("disabled opens no worker; enabled supplies a stage-free gated side tick", async () => {
+    let idled = 0;
+    let worker: WorkerOptions | undefined;
+    const io = {
+      idle: async () => { idled++; },
+      runWorker: async (opts: WorkerOptions) => { worker = opts; },
+    };
+    expect(await workGroupsProducerMain({}, io)).toBe("disabled");
+    expect([idled, worker]).toEqual([1, undefined]);
+    expect(await workGroupsProducerMain({ WORK_GROUPS_PRODUCER_ENABLED: "true" }, io)).toBe("ran");
+    expect(worker).toMatchObject({ service: "work-groups-producer", stages: [], ownLocker: true });
+    expect(typeof worker?.tick).toBe("function");
+  });
+});

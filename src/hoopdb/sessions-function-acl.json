@@ -2091,6 +2091,25 @@
       "<owner>:EXECUTE",
       "service_role:EXECUTE",
       "search_consumer_runtime:EXECUTE"
+    ],
+    "sessions.work_groups_erase_directory_v1()": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.work_groups_page_v1(text,text,text,text,text,integer)": [
+      "<owner>:EXECUTE",
+      "bulls96_read_api:EXECUTE"
+    ],
+    "sessions.work_groups_publish_v1(text,text,jsonb)": [
+      "<owner>:EXECUTE",
+      "service_role:EXECUTE"
+    ],
+    "sessions.work_groups_spawn_rows_v1(text,text,integer)": [
+      "<owner>:EXECUTE",
+      "service_role:EXECUTE"
+    ],
+    "sessions.work_groups_workspaces_v1(text[],integer)": [
+      "<owner>:EXECUTE",
+      "service_role:EXECUTE"
     ]
   }
 }

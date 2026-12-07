@@ -109,6 +109,12 @@ import { COORDINATION_EVIDENCE_LOOKBACK_MS, clickhouseCoordinationBackend, type 
 import { detectCoordination } from "../../packages/coordination-detect/src/index.ts";
 import { ADVISORIES_CONTRACT, ADVISORIES_INSTANCE_CONTRACT, advisoryItem, type AdvisoriesSource } from "./coordination-advisories.ts";
 import { SessionIntelUnsupported, workspaceView, type SessionIntelSource } from "./session-intel-workspace.ts";
+import {
+  WorkGroupsCursorError,
+  WorkGroupsNotConfigured,
+  workGroupsView,
+  type WorkGroupsSource,
+} from "./work-groups.ts";
 import { MESSAGE_ORIGINS, isMessageOrigin, type MessageOrigin } from "../../packages/pipeline/src/lib/pipeline/message-origin.ts";
 import { READ_SETTINGS } from "./queries.ts";
 import {
@@ -339,6 +345,12 @@ export interface ReadApiDeps {
    * is read.
    */
   sessionIntel?: { enabled: boolean; source: SessionIntelSource };
+  /**
+   * READ_API_WORK_GROUPS_ENABLED=true: GET /v1/session-intel/work-groups. The SQL source applies
+   * current person-level visibility before forming counts; cursorKey authenticates the frozen traversal.
+   * Absent or not enabled = 501 `work_groups_disabled`; missing source/key = 404 not configured.
+   */
+  workGroups?: { enabled: boolean; source: WorkGroupsSource; cursorKey?: string; now?: () => number; cursorTtlMs?: number };
   /**
    * READ_API_ADVISORY_NOTIFY_ROWS, parsed (advisory-priority.ts parseAdvisoryNotifyRows): the (kind, urgency) rows
    * whose advisories carry `notifyEligible: true` on both advisory routes. Absent = empty: none.
@@ -2464,6 +2476,57 @@ export function createReadApi(deps: ReadApiDeps) {
       return c.json(view);
     } catch (error) {
       if (error instanceof SessionIntelUnsupported) return fail(c, unsupported(error.reason));
+      return directoryFail(c, error);
+    }
+  });
+
+  /**
+   * Work groups v1: a snapshot-pinned, viewer-filtered graph. Authorization and the coordination canary are
+   * rechecked on every page; the authenticated cursor binds the current authorization revision and snapshot.
+   */
+  app.get("/v1/session-intel/work-groups", async (c) => {
+    const groups = deps.workGroups;
+    if (groups?.enabled !== true) return fail(c, unsupported("work_groups_disabled"));
+    try {
+      const identity = c.get("identity");
+      attestWorkspace(c, identity);
+      requireCanary(identity, "coordination");
+      rejectUnsupported(c, ["cursor"]);
+      for (const name of Object.keys(c.req.query())) if (name !== "workspace" && name !== "cursor") throw unsupported(`param_${name}`);
+      const cursor = single(c, "cursor");
+      if (cursor === "") throw bad("cursor must not be empty");
+      const view = await workGroupsView({
+        orgId: identity.orgId,
+        workspaceId: identity.workspaceId,
+        viewer: identity.userId,
+        scope: [...new Set(identity.scopes)].sort().join(" "),
+        ...(cursor ? { cursor } : {}),
+        source: groups.source,
+        cursorKey: groups.cursorKey,
+        now: (groups.now ?? Date.now)(),
+        ...(groups.cursorTtlMs === undefined ? {} : { cursorTtlMs: groups.cursorTtlMs }),
+      });
+      log({
+        route: c.req.routePath,
+        reason: "work_groups_served",
+        groups: view.groups.length,
+        continued: cursor !== undefined,
+        has_more: view.nextCursor !== null,
+        correlation_id: c.get("correlationId"),
+      });
+      return c.json(view);
+    } catch (error) {
+      if (error instanceof WorkGroupsNotConfigured)
+        return fail(c, new HttpError(404, "not_found", "work groups are not configured", "work_groups_not_configured"));
+      if (error instanceof WorkGroupsCursorError) {
+        const expired = error.reason === "expired";
+        return fail(c, new HttpError(
+          expired ? 410 : 409,
+          expired ? "cursor_expired" : "cursor_conflict",
+          expired ? "work groups cursor has expired" : "work groups cursor is not valid for this traversal",
+          `work_groups_cursor_${error.reason}`,
+        ));
+      }
       return directoryFail(c, error);
     }
   });
