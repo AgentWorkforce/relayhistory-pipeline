@@ -191,6 +191,15 @@ test('actual handler reports Healthy when a G6 drain throws after buffered GC',a
  expect(entry._aws.CloudWatchMetrics[0].Metrics).toContainEqual({Name:'DirectTurnFenceHealthy',Unit:'Count'});
  expect(logs.at(-1)).not.toContain(privateMarker);
 });
+test('a buffered claim error still allows the G6 drain to checkpoint',async()=>{
+ await handlerEnv({direct:true});
+ const calls=queries('claim'),logs:string[]=[];
+ const log=spyOn(console,'log').mockImplementation((s:string)=>logs.push(s));restore.push(()=>log.mockRestore());
+ await expect(handler()).rejects.toThrow('buffered_gc_sql_57014');
+ expect(cleanupClaims(calls)).toEqual(['ingest_buffer_gc_claim','ingest_direct_turn_fanout_claim']);
+ expect(calls.at(-1)).toContain('ingest_direct_turn_fanout_checkpoint');
+ expect(JSON.parse(logs.at(-1)!)).toMatchObject({Healthy:0,DirectTurnFenceHealthy:1,failed:1,GcPhase:'claim'});
+});
 test('drain-only handler reports unhealthy when its only cleanup step throws',async()=>{
  await handlerEnv({buffered:false,direct:true});
  const calls=queries('fanout'),logs:string[]=[];

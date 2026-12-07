@@ -89,7 +89,8 @@ the receipt. The hosted issuer's authority needs its own policy review.
   `INGEST_DIRECT_TURNS_FENCE_DRAIN=true`. This separate default-off mode reuses
   the Lambda's ingest SQL login. Buffered GC runs first with its full budget.
   The drain claims at most five handoffs and uses at most ten seconds of the
-  remaining time. A deferred or failed drain reports `DirectTurnFenceHealthy=0`
+  remaining time, including after an early buffered error. A deferred or
+  failed drain reports `DirectTurnFenceHealthy=0`
   independently of the buffered GC health metric. The receiver requires a fresh
   checkpoint for its physical origin and schema generation. Keep the drain,
   publication collector, and re-arm sweeper running during a write stop.

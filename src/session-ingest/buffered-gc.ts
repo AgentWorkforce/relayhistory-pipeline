@@ -22,6 +22,7 @@ const GC_SQL_PHASE: Readonly<Record<string, BufferedGcPhase>> = Object.freeze({
 /** Invocation-owned diagnostics only. Never inspect error fields or change the thrown value. */
 export class BufferedGcDiagnostics {
   #current: BufferedGcPhase = 'unknown';
+  #directTurnFenceHealthy = false;
   readonly #failures = new Map<unknown, BufferedGcPhase>();
   phase(value: unknown): void {
     this.#current = typeof value === 'string' && (GC_PHASES as readonly string[]).includes(value) ? value as BufferedGcPhase : 'unknown';
@@ -30,6 +31,8 @@ export class BufferedGcDiagnostics {
     if (!this.#failures.has(error)) this.#failures.set(error, this.#current);
   }
   failurePhase(error: unknown): BufferedGcPhase { return this.#failures.get(error) ?? 'unknown'; }
+  directTurnFenceCompleted(): void { this.#directTurnFenceHealthy = true; }
+  get directTurnFenceHealthy(): boolean { return this.#directTurnFenceHealthy; }
 }
 function no(code: string): never { throw new BufferedGcError(code); }
 export function assertBufferedSpec(v: unknown): asserts v is BufferedStageSpec {

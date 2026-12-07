@@ -14,12 +14,12 @@ export async function handler(_event:unknown={},_context?:unknown){
  const metric=(healthy:number,counts:Record<string,number>,phase?:BufferedGcPhase)=>console.log(JSON.stringify({
   _aws:{Timestamp:Date.now(),CloudWatchMetrics:[{Namespace:"96Bulls/BufferedGc",Dimensions:[["FunctionName"]],Metrics:metrics}]},
   FunctionName:/^[A-Za-z0-9_-]{1,64}$/.test(name)?name:"buffered-gc",Healthy:healthy,
-  ...(direct?{DirectTurnFenceHealthy:Number(counts.directTurnFenceFailures===0)}:{}),
+  ...(direct?{DirectTurnFenceHealthy:Number(diagnostics.directTurnFenceHealthy)}:{}),
   ...counts,...(phase?{GcPhase:phase}:{})}));
  try{
   const {runBufferedGcJob}=await import("./buffered-gc-job.ts");
   const result=await runBufferedGcJob(process.env,{},diagnostics,buffered);
-  const healthy=buffered || ("directTurnFenceFailures" in result && result.directTurnFenceFailures===0);
+  const healthy=buffered || diagnostics.directTurnFenceHealthy;
   metric(Number(healthy),result);return{enabled:true,...result};
  }catch(e){
   const code=typeof(e as any)?.code==="string"&&/^[A-Za-z0-9_]{1,64}$/.test((e as any).code)?(e as any).code:"gc_failed";

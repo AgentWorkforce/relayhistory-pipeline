@@ -111,36 +111,43 @@ export async function runBufferedGcJob(env:NodeJS.ProcessEnv,overrides:GcJobOver
     bucket: config.bucket, region: config.region, credentials: async () => credentials(),
     serverSideEncryption: "aws:kms", sseKmsKeyId: config.kmsKeyArn, fetch: fetcher,
   });
+  const drain = async () => {
+   const deferred = { directTurnFences: 0, directTurnFenceFailures: 1 };
+   try {
+     const now = Date.now();
+     const drainDeadline = Math.min(deadline, now + 10_000);
+     if (drainDeadline <= now || controller.signal.aborted) return deferred;
+     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(drainDeadline - now)]);
+     const origin = s3PublicationOrigin({ provider: "s3", bucket: config.bucket, region: config.region, keyRoot: "96bulls" });
+     const directTurnFences = await drainDirectTurnFences(
+       (text, params) => sql.queryBounded(text, params, { signal, deadline: Math.min(drainDeadline, Date.now() + 1800) }),
+       makeStore(fetchWithin(signal)), { ...origin, origin, generation: config.expectedGeneration }, signal, 5,
+     );
+     diagnostics.directTurnFenceCompleted();
+     return { directTurnFences, directTurnFenceFailures: 0 };
+   } catch {
+     // The existing lease expires. Report the drain failure separately from buffered GC.
+     return deferred;
+   }
+  };
   let result = { examined: 0, finished: 0, deferred: 0 };
-  if (buffered) {
-    const rawStore = makeStore(boundedFetch);
-    const eraser=(overrides.eraser??createS3Eraser)({bucket:config.bucket,region:config.region,credentials:credentials(),fetch:boundedFetch});
-    diagnostics.phase("tick");
-    result=await bufferedGcTick({keyRoot:"96bulls",store:scopedGcStore(rawStore),
-     eraser:{eraseObjectExcept:async(key,version)=>{if(!bufferedKeyAllowed(key))no("eraser_scope");controller.signal.throwIfAborted();return eraser.eraseObjectExcept(key,version)}},
-     ledger:sqlBufferedGcLedger({query:(s,p)=>sql.queryBounded(s,p,context())},config.expectedGeneration,diagnostics),diagnostics},config.limit);
-    diagnostics.phase("tick");
-    controller.signal.throwIfAborted();
-  }
-  if (!directTurnFenceDrainEnabled(env)) return result;
-
-  // Buffered GC completes with its original deadline before the optional drain uses any time.
-  const now = Date.now();
-  const drainDeadline = Math.min(deadline, now + 10_000);
-  const deferred = { ...result, directTurnFences: 0, directTurnFenceFailures: 1 };
-  if (drainDeadline <= now || controller.signal.aborted) return deferred;
+  let directResult: Awaited<ReturnType<typeof drain>> | undefined;
   try {
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(drainDeadline - now)]);
-    const origin = s3PublicationOrigin({ provider: "s3", bucket: config.bucket, region: config.region, keyRoot: "96bulls" });
-    const directTurnFences = await drainDirectTurnFences(
-      (text, params) => sql.queryBounded(text, params, { signal, deadline: Math.min(drainDeadline, Date.now() + 1800) }),
-      makeStore(fetchWithin(signal)), { ...origin, origin, generation: config.expectedGeneration }, signal, 5,
-    );
-    return { ...result, directTurnFences, directTurnFenceFailures: 0 };
-  } catch {
-    // The existing lease expires. Report the drain failure separately from buffered GC.
-    return deferred;
+   if (buffered) {
+     const rawStore = makeStore(boundedFetch);
+     const eraser=(overrides.eraser??createS3Eraser)({bucket:config.bucket,region:config.region,credentials:credentials(),fetch:boundedFetch});
+     diagnostics.phase("tick");
+     result=await bufferedGcTick({keyRoot:"96bulls",store:scopedGcStore(rawStore),
+      eraser:{eraseObjectExcept:async(key,version)=>{if(!bufferedKeyAllowed(key))no("eraser_scope");controller.signal.throwIfAborted();return eraser.eraseObjectExcept(key,version)}},
+      ledger:sqlBufferedGcLedger({query:(s,p)=>sql.queryBounded(s,p,context())},config.expectedGeneration,diagnostics),diagnostics},config.limit);
+     diagnostics.phase("tick");
+     controller.signal.throwIfAborted();
+   }
+  } finally {
+   // A failed buffered tick also leaves the optional drain its remaining time.
+   if (directTurnFenceDrainEnabled(env)) directResult = await drain();
   }
+  return { ...result, ...directResult };
  }catch(error){
   diagnostics.capture(error);throw error;
  }finally{
