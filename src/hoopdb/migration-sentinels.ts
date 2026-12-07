@@ -751,6 +751,10 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     evidence: "coordination advisor workspace queue, claim and expiry indexes, and queue functions",
     sql: "SELECT to_regclass('sessions.coordination_advisor_dirty_workspaces') IS NOT NULL AND to_regclass('sessions.coordination_advisor_dirty_order_idx') IS NOT NULL AND to_regclass('sessions.coordination_advisor_dirty_workspace_order_idx') IS NOT NULL AND to_regclass('sessions.coordination_advisor_dirty_expiry_idx') IS NOT NULL AND to_regprocedure('sessions.coordination_advisor_dirty_mark_v1(text,text)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisor_dirty_claim_v1(text[],integer)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisor_dirty_finish_v1(text,text,uuid,uuid,boolean)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisor_dirty_backstop_v1(text[],text,text,integer)') IS NOT NULL AS applied",
   },
+  "upstream:20261206200000_ingest_bookkeeping_cleanup_pages.sql": {
+    evidence: "owner-only Phase B page functions and the Phase A retirement barrier",
+    sql: "SELECT count(*)=3 AS applied FROM pg_proc WHERE oid IN(to_regprocedure('sessions.ingest_bookkeeping_cleanup_decisions(jsonb)'),to_regprocedure('sessions.ingest_bookkeeping_cleanup_seats(jsonb)'),to_regprocedure('sessions.ingest_bookkeeping_cleanup_custody(jsonb)')) AND prosecdef AND 'lock_timeout=100ms'=ANY(proconfig)",
+  },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",
     sql: "SELECT to_regprocedure('sessions.coordination_advisor_write_facts_v1(text,text,timestamptz,timestamptz,text,integer)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisories_recent_v1(text,text,timestamptz)') IS NOT NULL AS applied",

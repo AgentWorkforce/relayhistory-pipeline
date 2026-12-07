@@ -62,7 +62,12 @@ export const ingestBookkeepingCleanup: LaneManifest = {
   lane: "ingest-bookkeeping-cleanup",
   owner: "feat/ingest-bookkeeping-cleanup-043600 (Phase A of #323, slot 043880; re-slotted from 043600)",
   migration: MIGRATION,
-  prefixes: ["sessions.ingest_bookkeeping_"],
+  prefixes: [
+    "sessions.ingest_bookkeeping_cleanup_audit_", "sessions.ingest_bookkeeping_retired_claims_",
+    "sessions.ingest_bookkeeping_claim_lock_key(", "sessions.ingest_bookkeeping_cleanup_index_ok(",
+    "sessions.ingest_bookkeeping_cleanup_gate(", "sessions.ingest_bookkeeping_cleanup_try_lock(",
+    "sessions.ingest_bookkeeping_cleanup_configure(", "sessions.ingest_bookkeeping_cleanup_decisions(",
+  ],
   grantSources: [],
   functions: {
     "sessions.ingest_bookkeeping_cleanup_audit_guard()": owner,
