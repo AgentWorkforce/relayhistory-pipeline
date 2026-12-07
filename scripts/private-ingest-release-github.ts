@@ -1,5 +1,6 @@
 /** Read-only GitHub Actions/environment gate for the private-ingest production release. */
 import { appendFileSync, readFileSync } from "node:fs";
+import { SCHEMA_RELEASE } from "../src/hoopdb/schema-release-contract.ts";
 import {
   PRIVATE_INGEST_RELEASE as P,
   privateIngestRefuse,
@@ -35,11 +36,18 @@ export async function privateIngestGithubGate(
   const base = `/repos/${P.repository}`;
   if ((await get(base + "/git/ref/heads/main")).object?.sha !== input.sha)
     privateIngestRefuse("private_ingest_release_main_moved");
+  // Release actors pinned by login, id and User type: the human owner (P.releaseActorGithubUserId, the same account as
+  // SCHEMA_RELEASE.dispatcher) and the automation account. Actor and triggering actor are ONE of them.
+  if (SCHEMA_RELEASE.dispatcher.id !== P.releaseActorGithubUserId) privateIngestRefuse("private_ingest_release_actor_pin");
+  const RELEASE_ACTORS = [SCHEMA_RELEASE.dispatcher, SCHEMA_RELEASE.automationDispatcher];
+  const isActor = (a: Obj | undefined, d: { login: string; id: number }) => a?.type === "User" && a?.id === d.id && a?.login === d.login;
+  const releaseActor = (r: Obj) => RELEASE_ACTORS.find((d) => isActor(r.actor, d) && isActor(r.triggering_actor, d));
   const run = await get(base + "/actions/runs/" + env.GITHUB_RUN_ID);
   if (run.head_sha !== input.sha || run.event !== "workflow_dispatch" || run.head_branch !== "main" ||
       run.path !== P.workflow || run.run_attempt !== 1 ||
-      run.actor?.id !== P.releaseActorGithubUserId || run.actor?.type !== "User" ||
-      run.triggering_actor?.id !== P.releaseActorGithubUserId || run.triggering_actor?.type !== "User")
+      // One release actor for both actor and triggering actor: the human owner or the automation account
+      // (SCHEMA_RELEASE.automationDispatcher; Khaliq directed the Supabase cleanup's guarded release to run without him).
+      !releaseActor(run))
     privateIngestRefuse("private_ingest_release_run");
   const environment = await get(base + "/environments/" + P.environment);
   const protectionRules = environment.protection_rules ?? [];
@@ -71,6 +79,8 @@ export async function privateIngestGithubGate(
     if (String(plan.id) === env.GITHUB_RUN_ID || plan.path !== P.workflow || plan.head_sha !== input.sha ||
         plan.head_branch !== "main" || plan.event !== "workflow_dispatch" || plan.run_attempt !== 1 ||
         plan.status !== "completed" || plan.conclusion !== "success" ||
+        // The plan and this deploy were dispatched by the same release actor (never one each).
+        releaseActor(plan) === undefined || releaseActor(plan) !== releaseActor(run) ||
         !Number.isFinite(Date.parse(plan.created_at)) || Date.parse(plan.created_at) > Date.now() ||
         Date.now() - Date.parse(plan.created_at) > 24 * 60 * 60 * 1000)
       privateIngestRefuse("private_ingest_release_plan_run");
