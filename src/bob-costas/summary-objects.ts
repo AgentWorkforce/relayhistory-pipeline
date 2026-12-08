@@ -186,7 +186,8 @@ const MAX_SUMMARY_OBJECT_BYTES = 1024 * 1024;
  * (an earlier attempt's object whose pointer never committed, or a duplicate
  * delivery's) is replaced, on its version, so the object, the row and the
  * directory projection always carry the same completion; unless a committed
- * pointer still names it (`mayReplace`): that is a same-revision winner, kept. The same manifest
+ * pointer still names it (`onMismatch`): a same-revision winner is kept, and
+ * the caller's own committed object is reused as it is, never overwritten. The same manifest
  * with another status (an opt-out after a summary) is overwritten.
  */
 export async function writeSummaryObject(args: {
@@ -199,11 +200,13 @@ export async function writeSummaryObject(args: {
   current: { revision: number; manifestSha256: string };
   storeTimeoutMs?: number;
   /**
-   * Asked, under the caller's lock, before an object of this same manifest, revision and status but another
-   * completion is replaced, with that object's SHA-256: false when a committed pointer still names those bytes
-   * (a same-revision winner), and the write then returns `live` without writing. Absent: it is replaced.
+   * Asked, under the caller's lock, when an object of this same manifest, revision and status holds another
+   * completion, with that object's SHA-256: `replace` it (an orphan no committed pointer names), `live` (a
+   * committed same-revision winner names it: the write returns `live` without writing), or `reuse` those bytes
+   * as they are (the caller's own committed pointer names them: overwriting them in place could strand that
+   * pointer if the caller's upsert then failed). Absent: it is replaced.
    */
-  mayReplace?: (storedSha256: string) => Promise<boolean>;
+  onMismatch?: (storedSha256: string) => Promise<"replace" | "live" | "reuse">;
 }): Promise<WrittenSummary | { outcome: "stale"; storedRevision: number } | { outcome: "live" }> {
   const { store, record } = args;
   if (record.revision !== args.current.revision)
@@ -247,7 +250,11 @@ export async function writeSummaryObject(args: {
       if (stored?.same)
         return { outcome: "written", key: args.key, sha256: stored.sha256, keyId };
       // Another completion: replaced only as a genuine orphan, never under a committed pointer that names it.
-      if (stored && args.mayReplace && !(await args.mayReplace(stored.sha256))) return { outcome: "live" };
+      if (stored && args.onMismatch) {
+        const decision = await args.onMismatch(stored.sha256);
+        if (decision === "live") return { outcome: "live" };
+        if (decision === "reuse") return { outcome: "written", key: args.key, sha256: stored.sha256, keyId };
+      }
     }
     try {
       await call(() =>
