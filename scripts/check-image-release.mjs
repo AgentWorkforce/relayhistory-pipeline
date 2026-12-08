@@ -17,9 +17,9 @@ const MAIN_SOURCE = Object.freeze({ ref: MAIN_REF, branch: "main", anchor: null 
 // publish:false keeps an already-signed release verifiable after retirement
 // (docs/services-image-release.md, "One-off release-branch source").
 export const RELEASE_BRANCH_SOURCES = Object.freeze([Object.freeze({
-  ref: "refs/heads/release/schema-cut1-c96fd08f",
-  sha: "c96fd08f8d08eb3dd2e6680373657218c0c934e2",
-  tree: "7d53f8e5f592c0626b16742e0db8e20130d44dcb",
+  ref: "refs/heads/release/schema-cut1-36d1e3d4",
+  sha: "36d1e3d43c3be41a3074b5738122fc7cebcd72b9",
+  tree: "848a6b01edf117cbcb3972c648dfd100958c0fbb",
   base: "947387dfb5021ac8fb1f71fae1e9eae878097bcd",
   publish: true,
 })]);

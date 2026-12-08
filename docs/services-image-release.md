@@ -149,9 +149,9 @@ scripts/copy-reviewed-image.py:
 
 | field  | value |
 | ------ | ----- |
-| ref    | `refs/heads/release/schema-cut1-c96fd08f` |
-| commit | `c96fd08f8d08eb3dd2e6680373657218c0c934e2` |
-| tree   | `7d53f8e5f592c0626b16742e0db8e20130d44dcb` |
+| ref    | `refs/heads/release/schema-cut1-36d1e3d4` |
+| commit | `36d1e3d43c3be41a3074b5738122fc7cebcd72b9` |
+| tree   | `848a6b01edf117cbcb3972c648dfd100958c0fbb` |
 | base   | `947387dfb5021ac8fb1f71fae1e9eae878097bcd` (on main) |
 
 Every other rule above is unchanged. The same `publish-image` workflow runs from
@@ -191,7 +191,7 @@ branch, not main. Verify the release with the documented script and
 `SOURCE_REF` set:
 
 ```sh
-export SOURCE_REF=refs/heads/release/schema-cut1-c96fd08f
+export SOURCE_REF=refs/heads/release/schema-cut1-36d1e3d4
 node scripts/image-release-provenance.mjs verify   # with the variables above
 ```
 

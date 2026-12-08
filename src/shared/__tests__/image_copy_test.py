@@ -98,8 +98,8 @@ class ImageCopyTests(unittest.TestCase):
         self.assertIn(sensitive.encode(),caught.exception.stdout)
         self.assertIn(sensitive.encode(),caught.exception.stderr)
     # One-off release-branch source: preflight both destinations before any write.
-    PIN_REF = "refs/heads/release/schema-cut1-c96fd08f"
-    PIN_SHA = "c96fd08f8d08eb3dd2e6680373657218c0c934e2"
+    PIN_REF = "refs/heads/release/schema-cut1-36d1e3d4"
+    PIN_SHA = "36d1e3d43c3be41a3074b5738122fc7cebcd72b9"
 
     def branch_env(self):
         return {**self.env, "SOURCE_SHA": self.PIN_SHA, "SOURCE_REF": self.PIN_REF}
@@ -177,6 +177,14 @@ class ImageCopyTests(unittest.TestCase):
                       {"GITHUB_ACTOR": "another-actor"}):
             with self.assertRaises(RuntimeError):
                 module.copy_image({**self.branch_env(), **patch}, unexpected, self.auth)
+
+    def test_superseded_c96fd08f_source_never_calls_registry(self):
+        def unexpected(*args, **kwargs):
+            self.fail("Registry reached before validation")
+        for ref in ("refs/heads/release/schema-cut1-c96fd08f", self.PIN_REF):
+            with self.assertRaises(RuntimeError):
+                module.copy_image({**self.env, "SOURCE_SHA": "c96fd08f8d08eb3dd2e6680373657218c0c934e2",
+                                   "SOURCE_REF": ref}, unexpected, self.auth)
 
     def test_release_branch_pin_matches_the_release_checker(self):
         checker = (Path(__file__).parents[3] / "scripts/check-image-release.mjs").read_text()

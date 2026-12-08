@@ -23,7 +23,7 @@ MAIN_REF = "refs/heads/main"
 # already at the signed digest is kept (a safe retry), a tag at any other digest
 # refuses with nothing written.
 RELEASE_BRANCH_SOURCES = {
-    "refs/heads/release/schema-cut1-c96fd08f": "c96fd08f8d08eb3dd2e6680373657218c0c934e2",
+    "refs/heads/release/schema-cut1-36d1e3d4": "36d1e3d43c3be41a3074b5738122fc7cebcd72b9",
 }
 
 

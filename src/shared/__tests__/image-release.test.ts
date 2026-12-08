@@ -140,8 +140,8 @@ const branchApi = (refs: any = [exactRef(), { ref: `${pin.ref}-other`, object: {
  return { get, paths };
 };
 test("pins exactly one dedicated release branch source: exact ref, commit, tree and main base", () => {
- expect(RELEASE_BRANCH_SOURCES).toEqual([{ ref: "refs/heads/release/schema-cut1-c96fd08f",
-  sha: "c96fd08f8d08eb3dd2e6680373657218c0c934e2", tree: "7d53f8e5f592c0626b16742e0db8e20130d44dcb",
+ expect(RELEASE_BRANCH_SOURCES).toEqual([{ ref: "refs/heads/release/schema-cut1-36d1e3d4",
+  sha: "36d1e3d43c3be41a3074b5738122fc7cebcd72b9", tree: "848a6b01edf117cbcb3972c648dfd100958c0fbb",
   base: "947387dfb5021ac8fb1f71fae1e9eae878097bcd", publish: true }]);
  expect(Object.isFrozen(RELEASE_BRANCH_SOURCES) && Object.isFrozen(pin)).toBe(true);
  // Under the existing ci.yml push trigger, but never a schema-release slot anchor name.
@@ -168,12 +168,20 @@ for (const [label, patch] of [
  ["review branch of the same commit", { SOURCE_REF: "refs/heads/review/selfhost-erase-worker-fence-cut1" }],
  ["longer branch name", { SOURCE_REF: `${pin.ref}-x` }],
  ["glob", { SOURCE_REF: "refs/heads/release/schema-*" }],
- ["tag", { SOURCE_REF: "refs/tags/release/schema-cut1-c96fd08f" }],
+ ["tag", { SOURCE_REF: "refs/tags/release/schema-cut1-36d1e3d4" }],
  ["unqualified branch", { SOURCE_REF: branch }],
  ["empty", { SOURCE_REF: "" }],
  ["trailing newline", { SOURCE_REF: `${pin.ref}\n` }],
  ["upper case main", { SOURCE_REF: "REFS/HEADS/MAIN" }],
 ] as const) test(`refuses wrong source: ${label}`, () => expect(() => validateRequest({ ...anchorEnv(), ...patch })).toThrow("exact pinned release branch source"));
+test("the superseded c96fd08f source (failed CI) is ineligible under any ref", () => {
+ const old = "c96fd08f8d08eb3dd2e6680373657218c0c934e2";
+ for (const ref of ["refs/heads/release/schema-cut1-c96fd08f", pin.ref]) {
+  expect(() => validateRequest({ ...anchorEnv(), SOURCE_SHA: old, SOURCE_REF: ref })).toThrow("exact pinned release branch source");
+  expect(() => releaseSource(ref, old, { publishing: false })).toThrow("exact pinned release branch source");
+ }
+ expect(RELEASE_BRANCH_SOURCES.some(entry => entry.sha === old || entry.ref.endsWith("c96fd08f"))).toBe(false);
+});
 test("a retired (verify-only) release branch can no longer publish but still names its source", () => {
  const retired = [{ ...pin, publish: false }];
  expect(() => releaseSource(pin.ref, pin.sha, { sources: retired })).toThrow("exact pinned release branch source");

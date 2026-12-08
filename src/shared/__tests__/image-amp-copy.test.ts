@@ -88,6 +88,6 @@ for (const change of [ { id: 124 }, { status: "in_progress" }, { conclusion: "fa
   });
 }
 test("the Amp copy consumer stays main-only: a one-off release branch receipt is refused", () => {
-  for (const source_ref of ["refs/heads/release/schema-cut1-c96fd08f", "refs/heads/release/schema-047000", "refs/heads/review/selfhost-erase-worker-fence-cut1"])
+  for (const source_ref of ["refs/heads/release/schema-cut1-36d1e3d4", "refs/heads/release/schema-cut1-c96fd08f", "refs/heads/release/schema-047000", "refs/heads/review/selfhost-erase-worker-fence-cut1"])
     expect(() => validatePublication(env, { ...receipt, source_ref }, run)).toThrow("publication receipt does not match approval");
 });
