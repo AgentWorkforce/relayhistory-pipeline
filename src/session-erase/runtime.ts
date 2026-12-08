@@ -28,7 +28,7 @@ export interface EraseLedger extends SessionEraseService {
   sweepClaim(lease: string): Promise<SweepPass | null>;
   sweepSettle(pass: SweepPass, outcome: { lateObjects: number } | { errorCode: string }): Promise<void>;
 }
-export interface SweepPass extends EraseWork { requestId: string; passNo: number; leaseToken: string }
+export interface SweepPass extends EraseWork { requestId: string; passNo: number; leaseToken: string; hardStopAt: string }
 export interface EraseAdmissionPolicy {
   /** SESSION_ERASE_UNVERIFIED_OUTCOME=1: compatible Control and Web are deployed. */
   unverifiedOutcome: boolean;
@@ -123,7 +123,7 @@ export function sqlEraseLedger(run: SqlRun, configuredIdentity: EraseStoreIdenti
       const value = await call(run, fn.sweepClaim, [lease, identity.storeRef, digest ?? null]);
       if (value === null) return null;
       const pass = value as SweepPass & { sessionIds: unknown };
-      for (const field of ["orgId", "workspaceId", "source", "sessionId", "requestId", "bucket", "keyRoot", "storeRef"] as const)
+      for (const field of ["orgId", "workspaceId", "source", "sessionId", "requestId", "bucket", "keyRoot", "storeRef", "hardStopAt"] as const)
         if (typeof pass[field] !== "string" || !pass[field]) throw new SessionEraseServiceError();
       if (!Number.isSafeInteger(pass.passNo) || pass.leaseToken !== lease || !Array.isArray(pass.sessionIds) || !pass.sessionIds.length
         || pass.sessionIds.length > 256 || pass.sessionIds.some(id => typeof id !== "string" || !id)) throw new SessionEraseServiceError();
@@ -167,7 +167,11 @@ export function sqlEraseLedger(run: SqlRun, configuredIdentity: EraseStoreIdenti
 }
 
 export interface EraseBytesPort {
-  erase(key: EraseKey, authorize: () => Promise<void>): Promise<SessionEraseBytesResult>;
+  /**
+   * `summarySentinels` only for a worker-transition install (review R1): a preexisting (qualified zero-worker) erase
+   * runs exactly today's byte erase, with no sentinel preflight, Put or extra store permission.
+   */
+  erase(key: EraseKey, authorize: () => Promise<void>, opts?: { summarySentinels: boolean }): Promise<SessionEraseBytesResult>;
   /** Absence of mixed-session staged/buffered/inbox payloads must be proven independently. */
   stagesAbsent(key: EraseKey, authorize: () => Promise<void>): Promise<boolean>;
 }
@@ -231,7 +235,8 @@ export function sessionEraseWorker(options: EraseWorkerOptions) {
       let objects = 0;
       for (const sessionId of work.sessionIds) {
         await authorize();
-        const result = await options.bytes.erase({ orgId: work.orgId, workspaceId: work.workspaceId, source: work.source, sessionId }, authorize);
+        const result = await options.bytes.erase({ orgId: work.orgId, workspaceId: work.workspaceId, source: work.source, sessionId }, authorize,
+          { summarySentinels: mode === "worker_transition" });
         objects += result.transcriptObjects + result.pointerObjects;
         if (!result.verified) { await ledger.step(work, lease, artifact, "pending", objects); return true; }
       }
@@ -283,7 +288,9 @@ export function sessionEraseWorker(options: EraseWorkerOptions) {
     const lease = crypto.randomUUID();
     const pass = await ledger.sweepClaim(lease);
     if (!pass) return false;
-    const deadline = Date.now() + 14 * 60_000;
+    // Work stops before the 15-minute lease and before the immutable hard stop, whichever is first (review R3).
+    const hardStop = Date.parse(pass.hardStopAt);
+    const deadline = Math.min(Date.now() + 14 * 60_000, Number.isFinite(hardStop) ? hardStop - 60_000 : 0);
     const authorize = async () => { if (Date.now() > deadline) throw new ErasePending(); };
     try {
       if (pass.bucket !== identity.bucket || pass.keyRoot !== identity.keyRoot || pass.storeRef !== identity.storeRef
@@ -291,7 +298,8 @@ export function sessionEraseWorker(options: EraseWorkerOptions) {
       let late = 0;
       for (const sessionId of pass.sessionIds) {
         await authorize();
-        const result = await options.bytes.erase({ orgId: pass.orgId, workspaceId: pass.workspaceId, source: pass.source, sessionId }, authorize);
+        const result = await options.bytes.erase({ orgId: pass.orgId, workspaceId: pass.workspaceId, source: pass.source, sessionId }, authorize,
+          { summarySentinels: true });
         late += result.versionsDeleted;
         if (!result.verified) throw new ErasePending();
       }

@@ -159,14 +159,41 @@ export function assertNoExpiryUnderRoot(read: LifecycleRead, keyRoot: string): v
   if (read.status !== "rules") refuse("lifecycle_unreadable");
   const xml = (read as { xml: string }).xml;
   const root = `${keyRoot}/`;
-  for (const m of xml.matchAll(/<Rule>([\s\S]*?)<\/Rule>/g)) {
+  // Strict shape (review R4): an optional XML declaration, then exactly one LifecycleConfiguration document element.
+  // Anything else (another root element, a trailing document, a DOCTYPE or a processing instruction) fails closed.
+  const doc = /^\s*(?:<\?xml[^?<>]*\?>\s*)?<LifecycleConfiguration(?:\s+xmlns="[^"<>&]*")?\s*>([\s\S]*)<\/LifecycleConfiguration>\s*$/.exec(xml);
+  if (!doc || /<!|<\?/.test(doc[1]!)) refuse("lifecycle_unreadable");
+  const body = doc![1]!;
+  const rules = [...body.matchAll(/<Rule>([\s\S]*?)<\/Rule>/g)];
+  // Every Rule opening tag must be one of the parsed rules (no attributes, no nesting tricks).
+  if ((body.match(/<Rule[\s>/]/g) ?? []).length !== rules.length) refuse("lifecycle_unreadable");
+  for (const m of rules) {
     const rule = m[1]!;
-    if (/<Status>\s*Disabled\s*<\/Status>/.test(rule)) continue;
-    if (!/<(Expiration|NoncurrentVersionExpiration)>|<ExpiredObjectDeleteMarker>/.test(rule)) continue;
-    const prefixes = [...rule.matchAll(/<Prefix>([^<]*)<\/Prefix>/g)].map((p) => p[1]!);
+    const status = [...rule.matchAll(/<Status>([^<]*)<\/Status>/g)].map((x) => decodeXmlText(x[1]!).trim());
+    if (status.length !== 1 || (status[0] !== "Enabled" && status[0] !== "Disabled")) refuse("lifecycle_unreadable");
+    if (status[0] === "Disabled") continue;
+    if (!/<(Expiration|NoncurrentVersionExpiration)[\s>]|<ExpiredObjectDeleteMarker[\s>]/.test(rule)) continue;
+    // A self-closing or empty Prefix is the whole bucket; entity-encoded prefixes are decoded before comparison.
+    if (/<Prefix\s*\/>/.test(rule)) refuse("lifecycle_expires_key_root");
+    const prefixes = [...rule.matchAll(/<Prefix>([^<]*)<\/Prefix>/g)].map((p) => decodeXmlText(p[1]!));
     const scoped = prefixes.length > 0 && prefixes.every((p) => p !== "" && !root.startsWith(p) && !p.startsWith(root));
     if (!scoped) refuse("lifecycle_expires_key_root");
   }
+}
+
+/** XML character data: the five predefined entities and numeric references only; anything else fails closed. */
+function decodeXmlText(text: string): string {
+  return text.replace(/&(#x[0-9A-Fa-f]{1,6}|#[0-9]{1,7}|[A-Za-z]+);?/g, (whole, ref: string) => {
+    if (!whole.endsWith(";")) refuse("lifecycle_unreadable");
+    const named: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+    if (ref.startsWith("#")) {
+      const code = ref[1] === "x" ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10);
+      if (!Number.isInteger(code) || code < 1 || code > 0x10ffff) refuse("lifecycle_unreadable");
+      return String.fromCodePoint(code);
+    }
+    if (!(ref in named)) refuse("lifecycle_unreadable");
+    return named[ref]!;
+  });
 }
 
 /**
@@ -488,7 +515,10 @@ async function executeTargets(eraser: PagedEraser, key: SessionEraseKey, targets
   if (sentinels) {
     await sentinels.preflight?.();
     const dirs = await sessionDirs(eraser, key, targets, { authorize, now, maxRuns }, opts.knownSessionDirs ?? []);
-    await pool(dirs, width, async (dir) => {
+    // ONE directory at a time (review R2): each directory's fence holds a dedicated lock transaction, and the
+    // authorize/lease RPCs inside it need another pool connection; `width` concurrent lock transactions could take
+    // every connection and starve authorization.
+    await pool(dirs, 1, async (dir) => {
       if (!await fenceSummaryDir(eraser, sentinels, targets, dir, pinned, { authorize, now, maxRuns, settled, scope: (suffix) => `${scopeOf(key, { kind: "transcript", prefix: dir })}:${suffix}`,
         deleted: (n, keysDeleted) => { versions += n; for (const k of keysDeleted) keys.transcript.add(k); } })) unsettledDirs++;
     });

@@ -444,6 +444,45 @@ describe("summary sentinel: known dirs and preflight", () => {
     expect(code(() => ok(rule("<AbortIncompleteMultipartUpload><DaysAfterInitiation>1</DaysAfterInitiation></AbortIncompleteMultipartUpload>")))).toBe("ok");
   });
 
+  test("review R4: lifecycle XML fails CLOSED on a malformed document and on entity-encoded overlapping prefixes", () => {
+    const code = (f: () => void) => { try { f(); return "ok"; } catch (e) { return (e as SessionEraseRefused).code; } };
+    const exp = "<Expiration><Days>30</Days></Expiration>";
+    const doc = (rules: string, rootTag = "LifecycleConfiguration") => `<?xml version="1.0" encoding="UTF-8"?><${rootTag} xmlns="http://s3.amazonaws.com/doc/2006-03-01/">${rules}</${rootTag}>`;
+    const rule = (prefixXml: string) => `<Rule><ID>r</ID><Filter>${prefixXml}</Filter><Status>Enabled</Status>${exp}</Rule>`;
+    const run = (xml: string) => code(() => assertNoExpiryUnderRoot({ status: "rules", xml }, ROOT));
+    // Malformed or foreign roots: the old regex scan found no <Rule> and passed; now refused.
+    expect(run(doc(rule(`<Prefix>${ROOT}/</Prefix>`), "Error"))).toBe("lifecycle_unreadable");
+    expect(run(`<LifecycleConfiguration>${rule(`<Prefix>${ROOT}/</Prefix>`)}`)).toBe("lifecycle_unreadable");
+    expect(run(`<Wrapper>${doc(rule(`<Prefix>${ROOT}/</Prefix>`))}</Wrapper>`)).toBe("lifecycle_unreadable");
+    expect(run(`<!DOCTYPE x>${doc("")}`)).toBe("lifecycle_unreadable");
+    expect(run("<Error><Code>AccessDenied</Code></Error>")).toBe("lifecycle_unreadable");
+    expect(run("")).toBe("lifecycle_unreadable");
+    expect(run(doc(`<Rule id="x">${rule("<Prefix>other/</Prefix>").slice(6)}`))).toBe("lifecycle_unreadable");
+    // Entity-encoded prefixes are decoded before comparison: each of these covers the key root.
+    const encoded = ROOT.replace(ROOT[2]!, `&#${ROOT.charCodeAt(2)};`);
+    expect(run(doc(rule(`<Prefix>${encoded}/</Prefix>`)))).toBe("lifecycle_expires_key_root");
+    expect(run(doc(rule(`<Prefix>${ROOT.slice(0, 2)}&#x${ROOT.charCodeAt(2).toString(16)};</Prefix>`)))).toBe("lifecycle_expires_key_root");
+    expect(run(doc(rule("<Prefix/>")))).toBe("lifecycle_expires_key_root");
+    expect(run(doc(rule(`<Prefix>${ROOT}&unknown;</Prefix>`)))).toBe("lifecycle_unreadable");
+    // Still accepted: a disjoint prefix (also when entity-encoded), and an empty configuration document.
+    expect(run(doc(rule("<Prefix>other&#47;</Prefix>")))).toBe("ok");
+    expect(run(doc(""))).toBe("ok");
+  });
+
+  test("review R2: directory fences run one at a time, so lock transactions never take every pool connection", async () => {
+    const s = seed();
+    let held = 0, peak = 0;
+    const l = locks();
+    const p = port(s, l, {
+      summaryLocks: async (keys, work) => {
+        held++; peak = Math.max(peak, held);
+        try { return await l.withAll(keys.map((k) => `96bulls:summary:${k}`), work); } finally { held--; }
+      },
+    });
+    expect((await erase(s, p, { concurrency: 4 })).verified).toBe(true);
+    expect(peak).toBe(1);
+  });
+
   test("encryption preflight: only no default or SSE-S3 (AES256), and no writer KMS; KMS or unreadable refuses", async () => {
     const code = (f: () => void) => { try { f(); return "ok"; } catch (e) { return (e as SessionEraseRefused).code; } };
     expect(code(() => assertSentinelEncryption({ status: "none" }, false))).toBe("ok");

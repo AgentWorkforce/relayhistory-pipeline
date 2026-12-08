@@ -313,7 +313,9 @@ CREATE FUNCTION sessions.operator_erase_record_unverified_core(p_org text, p_ws 
 LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, pg_temp AS $record_core$
 DECLARE r sessions.session_erasure_receipts%ROWTYPE;q sessions.session_erasure_runs%ROWTYPE;
   v_now timestamptz := clock_timestamp();v_stop timestamptz;
-  c_offsets CONSTANT interval[] := ARRAY['1 hour','6 hours','24 hours','3 days','7 days','14 days','30 days','60 days','90 days']::interval[];
+  -- Pass 9 is the explicit final pass, due 6 hours BEFORE the hard stop (room for its 5 attempts: 1m+5m+30m+2h of
+  -- backoff and 15-minute leases), never at it. review R3.
+  c_offsets CONSTANT interval[] := ARRAY['1 hour','6 hours','24 hours','3 days','7 days','14 days','30 days','60 days','89 days 18 hours']::interval[];
 BEGIN
   SELECT * INTO r FROM sessions.session_erasure_receipts
    WHERE org_id=p_org AND workspace_id=p_ws AND source=p_source AND session_id=p_session FOR UPDATE;
@@ -432,7 +434,8 @@ BEGIN
     -- At most one leased pass per org.
     IF NOT pg_try_advisory_xact_lock(hashtextextended('96bulls:operator-erase-sweep-org:' || s.org_id, 0)) THEN CONTINUE; END IF;
     IF EXISTS(SELECT 1 FROM sessions.session_erasure_sweeps AS o WHERE o.org_id=s.org_id AND o.lease_until>v_now) THEN CONTINUE; END IF;
-    UPDATE sessions.session_erasure_sweeps SET lease_id=p_lease, lease_until=v_now + interval '15 minutes',
+    -- The lease never outlives the hard stop (review R3).
+    UPDATE sessions.session_erasure_sweeps SET lease_id=p_lease, lease_until=least(v_now + interval '15 minutes', s.hard_stop_at),
       attempts=attempts+1, next_attempt_at=NULL
      WHERE org_id=s.org_id AND workspace_id=s.workspace_id AND source=s.source AND session_id=s.session_id AND pass_no=s.pass_no;
     RETURN jsonb_build_object('orgId',s.org_id,'workspaceId',s.workspace_id,'source',s.source,'sessionId',s.session_id,
@@ -460,6 +463,10 @@ BEGIN
   END IF;
   SELECT * INTO s FROM sessions.session_erasure_sweeps
    WHERE org_id=p_org AND workspace_id=p_ws AND source=p_source AND session_id=p_session AND pass_no=p_pass FOR UPDATE;
+  -- Nothing settles at or after the immutable hard stop; the window closes with the pass unprocessed (review R3).
+  IF FOUND AND v_now >= s.hard_stop_at THEN
+    RAISE EXCEPTION USING ERRCODE='RH014', MESSAGE='operator erase: the sweep window has closed';
+  END IF;
   IF NOT FOUND OR p_lease IS NULL OR s.lease_id IS DISTINCT FROM p_lease OR s.lease_until<=v_now THEN
     RAISE EXCEPTION USING ERRCODE='RH014', MESSAGE='operator erase: stale or foreign sweep lease';
   END IF;

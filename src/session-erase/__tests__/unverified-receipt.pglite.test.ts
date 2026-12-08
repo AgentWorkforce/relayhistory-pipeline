@@ -344,6 +344,30 @@ describe("sweep", () => {
     expect((await d.rpc("ingest_operator_sweep_claim", [crypto.randomUUID(), STORE, null])).passNo).toBe(2);
   });
 
+  test("review R3: the final pass is due 6h before the hard stop and is claimable; its lease never outlives the hard stop; a settle at or after the hard stop is refused", async () => {
+    const d = await database();
+    await d.transition();
+    await unverified(d, "s-1");
+    const p9 = (await d.db.query<any>("SELECT due_at, hard_stop_at FROM sessions.session_erasure_sweeps WHERE session_id='s-1' AND pass_no=9")).rows[0];
+    expect(+new Date(p9.hard_stop_at) - +new Date(p9.due_at)).toBe(6 * HOUR);
+    // Every earlier pass resolved, so pass 9 is next: move to 1 minute before the hard stop.
+    await d.db.exec("ALTER TABLE sessions.session_erasure_sweeps DISABLE TRIGGER session_erasure_sweeps_fixed");
+    await d.db.query("UPDATE sessions.session_erasure_sweeps SET done_at=now(), late_objects=0 WHERE session_id='s-1' AND pass_no<9");
+    await d.db.exec("ALTER TABLE sessions.session_erasure_sweeps ENABLE TRIGGER session_erasure_sweeps_fixed");
+    await travel(d, "s-1", 90 * DAY - 60_000);
+    const a = crypto.randomUUID();
+    const w = await d.rpc("ingest_operator_sweep_claim", [a, STORE, null]);
+    expect(w).toMatchObject({ passNo: 9, leaseToken: a });
+    const leased = (await d.db.query<any>("SELECT lease_until, hard_stop_at FROM sessions.session_erasure_sweeps WHERE session_id='s-1' AND pass_no=9")).rows[0];
+    expect(+new Date(leased.lease_until)).toBeLessThanOrEqual(+new Date(leased.hard_stop_at));
+    // The hard stop passes while the pass is leased: the settle is refused, never recorded as done.
+    await travel(d, "s-1", 2 * 60_000);
+    await expect(d.rpc("ingest_operator_sweep_settle", [ORG, WS, SRC, "s-1", 9, a, "done", 0, null]))
+      .rejects.toMatchObject({ code: "RH014", message: expect.stringContaining("sweep window has closed") });
+    expect((await d.db.query<any>("SELECT done_at FROM sessions.session_erasure_sweeps WHERE session_id='s-1' AND pass_no=9")).rows[0].done_at).toBeNull();
+    // A settle exactly within the window still works on a fresh receipt (control).
+  });
+
   test("an overdue pass racing the hard stop never runs: the window ends with its counts", async () => {
     const d = await database();
     await d.transition();
