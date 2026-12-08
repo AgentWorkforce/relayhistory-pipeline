@@ -351,6 +351,20 @@ describe("retry backoff (SUMMARY_RETRY_BACKOFF_ENABLED)", () => {
     expect(reasons).toEqual([["retry_backoff", "model_failed"], ["retry_backoff", "model_failed"], ["retry_backoff", "model_failed"]]);
   });
 
+  test("summary first ready: the degraded first publish logs it once; a same-revision retry_backoff regeneration does not", async () => {
+    const w = await world();
+    await w.session("lat", 2);
+    const first = await w.handle("lat", { regen: RETRY, summarizer: failing(), now: T0 });
+    expect(first.lines.filter((l) => l.message === "summary first ready")).toMatchObject([
+      { kind: "long", summary_path: "dedicated", revision: 2, ready_ts_ms: T0.getTime() },
+    ]);
+    const { jobs } = await w.sweep(RETRY, at(300));
+    expect(jobs).toHaveLength(1);
+    const retry = await w.handle("lat", { regen: RETRY, summarizer: extractiveSummarizer, now: at(300), workKey: jobs[0]!.work_key });
+    expect(summaryLine(retry.lines)?.regeneration_reason).toBe("retry_backoff");
+    expect(retry.lines.filter((l) => l.message === "summary first ready")).toEqual([]);
+  });
+
   test("a successful retry clears the retry state", async () => {
     const w = await world();
     await w.session("ok", 2);

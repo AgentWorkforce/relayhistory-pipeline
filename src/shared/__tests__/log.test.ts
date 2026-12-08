@@ -130,6 +130,19 @@ describe("telemetry allowlist", () => {
     expect(JSON.parse(logLine("info", "request", { route: "ingest.inflight_lease", age_ms: 1_234 })).age_ms).toBe(1_234);
   });
 
+  test("the summary latency line's fields: summary_path and upload_ts_source are closed sets, the times bounded integers", () => {
+    expect(sanitizeLogField("summary_path", "dedicated")).toBe("dedicated");
+    expect(sanitizeLogField("summary_path", "shared_sibling")).toBe("shared_sibling");
+    expect(sanitizeLogField("upload_ts_source", "manifest_updated_at")).toBe("manifest_updated_at");
+    expect(sanitizeLogField("upload_ts_source", "none")).toBe("none");
+    for (const f of ["summary_path", "upload_ts_source"])
+      for (const bad of ["v1/ws=w/manifest.json", "org_123", "", 1, null]) expect(sanitizeLogField(f, bad)).toBeUndefined();
+    for (const f of ["upload_ts_ms", "ready_ts_ms"]) {
+      expect(sanitizeLogField(f, 1_796_716_800_000)).toBe(1_796_716_800_000);
+      for (const bad of ["2026-12-08T08:00:00Z", -1, 1.5, Number.NaN, null]) expect(sanitizeLogField(f, bad)).toBeUndefined();
+    }
+  });
+
   test("same_origin (the in-flight lease line's overlap label) is a boolean only, never an id", () => {
     expect(ALLOWED_LOG_FIELDS.has("same_origin")).toBe(true);
     expect(BOOLEAN_FIELDS.has("same_origin")).toBe(true);
