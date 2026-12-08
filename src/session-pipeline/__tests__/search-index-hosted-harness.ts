@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import type { SqlExecutor } from "@rhc/lib/pipeline/queue.ts";
 import { objectKey, type ObjectStore } from "../../../packages/object-store/src/index.ts";
 import { prefixAllowed, prefixOrgResolver } from "../../shared/vendor.ts";
-import { processBatch, type ConsumerDeps } from "../consumer.ts";
+import { processBatch, type ConsumerDeps, type QueueRecord, type RequeueOptions } from "../consumer.ts";
 import { droppedFanout } from "../pointer.ts";
 import type { SearchIndexDeps } from "../search-index.ts";
 import type { ClickHouseClient } from "../vendor/search-index/clickhouse.ts";
@@ -123,7 +123,9 @@ export async function hostedRig(x: ExportedScope, cleanup: Array<() => Promise<u
     ...extra,
   });
   const requeued: string[] = [];
-  const consumer = (extra: Partial<SearchIndexDeps> = {}): ConsumerDeps => ({
+  /** Every requeue with the options it was given (none for a plain busy/deferred requeue). */
+  const requeuedWith: Array<{ key: string; options?: RequeueOptions }> = [];
+  const consumer = (extra: Partial<SearchIndexDeps> = {}, consumerExtra: Partial<ConsumerDeps> = {}): ConsumerDeps => ({
     pointer: {
       db: { ...db.db, pool: undefined, end: async () => {} } as never,
       lock: (async (_s: unknown, work: () => Promise<unknown>) => work()) as never,
@@ -134,12 +136,15 @@ export async function hostedRig(x: ExportedScope, cleanup: Array<() => Promise<u
       fanout: droppedFanout,
     } as never,
     search: search(extra),
-    requeue: async (key: string) => {
+    requeue: async (key: string, ...options: [RequeueOptions?]) => {
       requeued.push(key);
+      requeuedWith.push({ key, ...(options.length ? { options: options[0] } : {}) });
     },
+    ...consumerExtra,
   });
   const messages = x.keys.map((key, n) => ({ messageId: `m-${n}`, body: JSON.stringify({ reconcile: { key } }) }));
   /** One consumer pass over the scope's manifests (what a tick or a redelivered event sends). */
-  const tick = (extra: Partial<SearchIndexDeps> = {}) => processBatch(messages, consumer(extra));
-  return { db, fake, sql, reads, store, transact, search, tick, requeued, messages };
+  const tick = (extra: Partial<SearchIndexDeps> = {}, consumerExtra: Partial<ConsumerDeps> = {}, batch: readonly QueueRecord[] = messages) =>
+    processBatch(batch, consumer(extra, consumerExtra));
+  return { db, fake, sql, reads, store, transact, search, consumer, tick, requeued, requeuedWith, messages };
 }

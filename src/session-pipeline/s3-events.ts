@@ -25,6 +25,13 @@ import type { ObjectLanded, StorageProvider } from "@rhc/lib/pipeline/adapter.ts
 
 export const RECONCILE_BODY_KEY = "reconcile";
 
+/**
+ * A search debounce check instant as the database renders it (UTC, microseconds). The consumer's debounced requeue
+ * (SEARCH_INDEX_DEBOUNCE_SECONDS) carries it as the reconcile body's `debounced_at`; any other shape is ignored, so
+ * the event counts as a fresh one.
+ */
+export const DEBOUNCE_AT_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
+
 interface S3Record {
   eventSource?: unknown;
   eventName?: unknown;
@@ -38,6 +45,8 @@ interface S3Record {
 export interface LandedEvent extends ObjectLanded {
   /** S3's per-key ordering token (hex, compare by length then value). */
   sequencer?: string;
+  /** A reconcile body the search debounce requeued: its check instant (DEBOUNCE_AT_PATTERN). Absent on every other event. */
+  debouncedAt?: string;
 }
 
 export type ParsedBody =
@@ -89,7 +98,7 @@ export function parseQueueBody(body: string, provider: StorageProvider = "s3"): 
   if (!value || typeof value !== "object" || Array.isArray(value)) return { kind: "invalid" };
   const v = value as Record<string, unknown>;
   if (v.Event === "s3:TestEvent") return { kind: "test" };
-  const reconcile = v[RECONCILE_BODY_KEY] as { key?: unknown; etag?: unknown; version?: unknown } | undefined;
+  const reconcile = v[RECONCILE_BODY_KEY] as { key?: unknown; etag?: unknown; version?: unknown; debounced_at?: unknown } | undefined;
   if (reconcile && typeof reconcile === "object") {
     if (typeof reconcile.key !== "string" || !reconcile.key) return { kind: "invalid" };
     return {
@@ -100,6 +109,7 @@ export function parseQueueBody(body: string, provider: StorageProvider = "s3"): 
           key: reconcile.key,
           ...(typeof reconcile.etag === "string" && reconcile.etag ? { etag: reconcile.etag } : {}),
           ...(typeof reconcile.version === "string" && reconcile.version ? { version: reconcile.version } : {}),
+          ...(typeof reconcile.debounced_at === "string" && DEBOUNCE_AT_PATTERN.test(reconcile.debounced_at) ? { debouncedAt: reconcile.debounced_at } : {}),
         },
       ],
     };

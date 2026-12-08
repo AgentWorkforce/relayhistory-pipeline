@@ -39,7 +39,7 @@ import { assertTranscriptStoreInputs, assertTranscriptStorePlanContract, transcr
 import { bufferedFeedConfig, bufferedFeedGateRefusal, BUFFERED_SEARCH_GATE_CONTRACT } from "../../../src/session-pipeline/buffered-search-feed.ts";
 import { bufferedErasureConfig } from "../../../src/session-pipeline/buffered-erasure-delete.ts";
 import { searchIndexLimits, searchIndexStreamChFromEnv, searchIndexStreamFloor, SEARCH_INDEX_STREAM_CH_CEILING } from "../../../src/session-pipeline/search-index.ts";
-import { lambdaEnv, pointerPreReadFromEnv, pointerSkipOriginBucketFromEnv, searchIndexPreReadFromEnv, searchIndexSkipCurrentFromEnv } from "../../../src/session-pipeline/lambda.ts";
+import { lambdaEnv, pointerPreReadFromEnv, pointerSkipOriginBucketFromEnv, searchIndexDebounceFromEnv, searchIndexPreReadFromEnv, searchIndexSkipCurrentFromEnv } from "../../../src/session-pipeline/lambda.ts";
 import { NeonExitRefusal } from "../../../src/shared/neon-exit.ts";
 import { analysisConfig } from "../../../src/session-analysis/worker.ts";
 
@@ -1083,6 +1083,39 @@ describe("session pipeline: search pre-read (SEARCH_INDEX_PREREAD_ENABLED)", () 
     for (const bad of ["true", 1, null, {}]) expect(refusedBy({ searchIndex: true, searchPreRead: bad })).toMatch(/searchPreRead must be a boolean/);
     for (const bad of ["1", "TRUE", " true", "on"]) expect(() => searchIndexPreReadFromEnv({ SEARCH_INDEX_PREREAD_ENABLED: bad })).toThrow("SEARCH_INDEX_PREREAD_ENABLED must be true or false");
     expect(searchIndexPreReadFromEnv({ SEARCH_INDEX_PREREAD_ENABLED: "" })).toBe(false);
+  });
+});
+
+describe("session pipeline: search debounce (SEARCH_INDEX_DEBOUNCE_SECONDS)", () => {
+  const envOf = (cfg: SessionPipelineInputs) => sessionPipelineEnv({ stage: STAGE, bucket: t.bucket, names: p, p: cfg });
+  const refusedBy = (v: unknown) => { let why = ""; try { assertSessionPipelineInputs(v, (w: string) => { throw new Error(w); }); } catch (e) { why = (e as Error).message; } return why; };
+  it("absent renders nothing (byte-identical env) and the Lambda reads it as off", () => {
+    const base = envOf({ searchIndex: true });
+    expect(Object.keys(base)).not.toContain("SEARCH_INDEX_DEBOUNCE_SECONDS");
+    for (const cfg of [{ searchIndex: true }, {}, { searchIndex: true, skipCurrent: true }] as SessionPipelineInputs[]) {
+      expect(refusedBy(cfg)).toBe("");
+      expect(JSON.stringify(envOf({ ...cfg, searchDebounceSeconds: undefined } as SessionPipelineInputs))).toBe(JSON.stringify(envOf(cfg)));
+      expect(searchIndexDebounceFromEnv(envOf(cfg))).toBeUndefined();
+    }
+  });
+  it("an integer 1..900 renders exactly the variable, which the Lambda parses back", () => {
+    const base = Object.keys(envOf({ searchIndex: true })).sort();
+    for (const n of [1, 300, 900]) {
+      const cfg = { searchIndex: true, searchDebounceSeconds: n } as SessionPipelineInputs;
+      expect(refusedBy(cfg)).toBe("");
+      const env = envOf(cfg);
+      expect(Object.keys(env).sort()).toEqual([...base, "SEARCH_INDEX_DEBOUNCE_SECONDS"].sort());
+      expect(env.SEARCH_INDEX_DEBOUNCE_SECONDS).toBe(String(n));
+      expect(searchIndexDebounceFromEnv(env)).toBe(n);
+      const { SEARCH_INDEX_DEBOUNCE_SECONDS: _d, ...rest } = env;
+      expect(rest).toEqual(envOf({ searchIndex: true }));
+    }
+  });
+  it("refuses a value outside 1..900, a non-integer, and the debounce without the search stage", () => {
+    for (const bad of [0, -1, 901, 1.5, "300", true, null, {}])
+      expect(refusedBy({ searchIndex: true, searchDebounceSeconds: bad })).toMatch(/searchDebounceSeconds must be an integer from 1 to 900/);
+    expect(refusedBy({ searchDebounceSeconds: 300 })).toMatch(/searchDebounceSeconds requires searchIndex: true/);
+    expect(refusedBy({ searchIndex: false, searchDebounceSeconds: 300 })).toMatch(/searchDebounceSeconds requires searchIndex: true/);
   });
 });
 

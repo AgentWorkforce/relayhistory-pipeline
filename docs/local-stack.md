@@ -155,6 +155,7 @@ keep their path unchanged either way.
 | `SEARCH_INDEX_STREAM_MAX_READ_EVENTS` | session-pipeline consumer (streaming on only) | Records read for one streamed scope, summed over every pass, a positive integer. Default 2000000 (scopes up to 500000 records stream; size the pod for about 2 GB on top of its usual limit, about 3 KB per record, measured); accepted from four times the effective `SEARCH_INDEX_MAX_SCOPE_EVENTS` (capped at 2000000) to 2000000. Past it the scope stays partial with `stream_read_events_budget`. Same startup rules. |
 | `SEARCH_INDEX_STAGED_RECONCILE_ENABLED` | session-pipeline consumer (self-host SERVICE only, enabled) | Default on since Phase 3 slice 4 (unset or `""`; off with `false`, or unset with `SEARCH_INDEX_STREAMING_ENABLED=false`, one info line; see "Upgrading to the default-on image (Phase 3)" below). On, the staged reconcile, Phase 3 slice 1: paged index scans (past the cap the reason is `stream_keyed_records_cap`, not `search_index_truncated`; at the defaults no more rows are read than before), streaming budgets per pass instead of summed, and an interim cap of 500000 records read per pass or index rows per scan (never below `SEARCH_INDEX_MAX_ROWS`), so sessions above 500000 records stay incomplete until a later slice; see "Staged reconcile (Phase 3), slice 1" below. A scope that would stream runs as a staged run instead (migration 20261105062110 required; startup refuses without it; see "Staged reconcile (Phase 3), staged runs"). `true` fails startup unless streaming resolves on; with `RELAYHISTORY_SELFHOST_OUTPUT_FACTS=true` it starts and stages the facts of a too-large scope ("Staged output facts" below; migration `20261105062140` required); any other value fails startup. Never read by the hosted Lambda or the large-read worker. |
 | `SEARCH_INDEX_PREREAD_ENABLED` | hosted session-pipeline Lambda and enabled self-host consumer | Default off: unset, `""` or `false` changes nothing; exactly `true` requests the search pre-read; any other value fails startup. In this slice only the hosted legacy ClickHouse whole-read path, without streaming or output facts, uses it. Portable adapters (including self-host), staged reconcile, streaming and output-facts paths remain on their base locked path; see "Hosted Lambda: search reads before its lock" below. The stack renders it only from `transcriptStore.sessionPipeline.searchPreRead: true`, which requires `searchIndex: true`. |
+| `SEARCH_INDEX_DEBOUNCE_SECONDS` | hosted session-pipeline Lambda only | Default off: unset, `""` or `0` changes nothing (no query, no log line); a plain integer from `1` to `900` is the per-session window; any other value fails Lambda init naming the variable. A session whose last complete search pass started less than the window ago is not passed again on each event: the event is requeued for the rest of the window. The pointer stage is never debounced. The stack renders it only from `transcriptStore.sessionPipeline.searchDebounceSeconds`, which requires `searchIndex: true`; see "Hosted Lambda: debounce search passes" below. |
 | `SESSION_POINTER_SKIP_ORIGIN_BUCKET_ENABLED` | hosted session-pipeline Lambda and enabled self-host consumer | Default off: unset, `""` or `false` changes nothing; exactly `true` makes the pointer stage ignore put and delete events for the sessionless per-origin bucket (`h=_none/s=_origin`, reason `no_session_origin`) before any lookup; any other value fails startup. Existing rows and dead-letter messages are not touched; keep it off while the seed proof or the history lineage still read such rows. The stack renders it only from `transcriptStore.sessionPipeline.pointerSkipOriginBucket: true`. See "Pointer stage: skip the sessionless per-origin bucket" below. |
 
 - **Dual accept.** A bearer starting `sh_at_` goes to relaycontrol and never to
@@ -810,6 +811,49 @@ With the flag on, an unchanged session keeps whatever its index holds until its 
 the flag off (`false`): every event then re-reads its session as before. Any re-projection or backfill of old
 sessions needs the flag off for its whole run; there is no version to bump instead
 (`event_projection_version` is fixed at 1).
+
+### Hosted Lambda: debounce search passes
+
+`SEARCH_INDEX_DEBOUNCE_SECONDS` (hosted session-pipeline Lambda only; stack input
+`transcriptStore.sessionPipeline.searchDebounceSeconds`, an integer from 1 to 900, which needs `searchIndex: true`)
+is **default off**: unset, `""` and `0` are off and change nothing (no query, no log line, the requeue body is
+unchanged); `1` to `900` is the window in seconds; any other value (`901`, `05`, `+5`, ` 60`, `1.5`, `true`) fails
+Lambda init naming the variable. The self-host consumer and the search-jobs pass do not read it.
+
+It is for a session whose manifest is rewritten many times in a short time (a desktop re-uploading its history):
+without it every rewrite costs a full search pass of the session, and skip-current cannot help, because each
+rewrite changes the live pointer set. On, a search pass for a scope whose last complete pass started less than the
+window ago does not run. Under the same locks and at the same point as the skip-current proof (after the erase,
+canonical mismatch and still-live alias branches, after the skip, before any object read or index query), one
+Postgres statement reads the canonical session's directory row: `event_projected_at`, which only the directory write
+of a complete pass sets (to its transaction start; a pointer change leaves it, a tombstone clears it). No new column
+or table. All times are the database's own clock.
+
+- Held: the consumer requeues the event (the scope's manifest key, as a busy requeue does) with SQS `DelaySeconds`
+  set to the rest of the window, rounded up (1 to 900), and a `debounced_at` mark (the check instant) in the
+  reconcile body, and logs `search index debounced` (stage `search-index`, reason `debounced`, `remaining_s`, the
+  phase fields and `duration_ms`). The message is acknowledged; nothing is read, written or failed.
+- When it comes back, the window is over unless another pass completed meanwhile, so either a pass runs (covering
+  every rewrite of the window), or skip-current proves the scope current, or a complete pass has started more than
+  a second after the mark: then the event is acknowledged as `search index skipped` with the reason
+  `debounce_covered`, with no read. (The second absorbs a small step back of the database clock; a last pass stamped
+  after the database clock is never held on, the pass runs.)
+  The mark counts only when every event of the scope in the batch carries one and the pointer stage found each of
+  their manifests unchanged; a fresh event, or a pointer the requeued event changed, makes the scope fresh. A busy
+  or deferred scope requeues with the mark it carried. So the requeued events of a burst collapse into the next pass
+  instead of circling: no event waits more than about one window plus the busy delays, and none is lost.
+- Never held: a scope with no complete pass yet (first index), no live pointer (erase), a manifest of the batch the
+  pointer stage found removed or moved (its rows leave the index on this pass, not a window later), a canonical
+  mismatch or a still-live alias, a scope skip-current proves current, or a consumer without a requeue binding.
+- A requeue failure fails the scope's messages as a busy requeue failure does: SQS redelivers them after the
+  visibility timeout.
+
+The cost: search lags a rewritten session by up to the window. Keep the window well under the queue's 900-second
+backlog-age alarm (a few minutes, e.g. 300): a held event can wait a window plus a busy delay. Turn it off by removing the input (the variable is
+no longer rendered); a requeued body with a mark is then an ordinary reconcile event. It works alone (the
+`debounce_covered` acknowledgement does not need skip-current), and pairs with
+`SEARCH_INDEX_SKIP_CURRENT_ENABLED=true`, which also skips, rather than holds, a fresh duplicate event of a session
+that has not changed.
 
 ### Hosted Lambda: search reads before its lock
 

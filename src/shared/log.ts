@@ -124,6 +124,9 @@ export const ALLOWED_LOG_FIELDS = new Set([
   // The ingest bounded lock retry (src/session-ingest/deliver.ts LockRetryFields, INGEST_LOCK_RETRY_BUDGET_MS): retries
   // issued for one delivery (a bounded integer) and how they ended (LOCK_RETRY_OUTCOME_VALUES).
   "lock_retry_attempts", "lock_retry_outcome",
+  // The consumer's search debounce line (session-pipeline/consumer.ts, SEARCH_INDEX_DEBOUNCE_SECONDS): the requeue
+  // delay in seconds; a bounded integer.
+  "remaining_s",
 ]);
 
 /**
@@ -149,6 +152,7 @@ export const BOUNDED_COUNT_FIELDS: ReadonlyMap<string, number> = new Map([
   ["skipped_control", 100_000],
   ["age_ms", 3_600_000],
   ["lock_retry_attempts", 100],
+  ["remaining_s", 900],
   ...ADMISSION_PHASE_FIELDS_LIST.map((f): [string, number] => [f, 3_600_000]),
   ...ANALYTICS_COUNTER_FIELDS.map((f): [string, number] => [f, Number.MAX_SAFE_INTEGER]),
   ...SEAL_POOL_LOG_FIELDS.map((f): [string, number] => [f, Number.MAX_SAFE_INTEGER]),

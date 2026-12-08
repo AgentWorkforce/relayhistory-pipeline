@@ -83,9 +83,9 @@ import type { HoopDb } from "../shared/db.ts";
 import { errorFields, log } from "../shared/log.ts";
 import { awsJsonCall, invokeAsync, lambdaCredentials } from "./aws-json.ts";
 import { createClickHouseClient } from "./vendor/search-index/clickhouse.ts";
-import { processBatch, type BatchResponse, type ConsumerDeps, type QueueRecord } from "./consumer.ts";
+import { processBatch, type BatchResponse, type ConsumerDeps, type QueueRecord, type RequeueOptions } from "./consumer.ts";
 import { droppedFanout, scopeLockKey, type ScopeLock } from "./pointer.ts";
-import { searchIndexLimits, searchIndexStreamChFromEnv, type SearchIndexDeps, type SearchIndexStreamCh } from "./search-index.ts";
+import { SEARCH_DEBOUNCE_MAX_SECONDS, searchIndexLimits, searchIndexStreamChFromEnv, type SearchIndexDeps, type SearchIndexStreamCh } from "./search-index.ts";
 import { claimSearchJobs, claimSearchProbe, runSearchJob, searchJobLogFields, searchSettlementFor, settleSearchJob, SEARCH_JOBS_DEFAULT_CLAIM, type ClaimedSearchJob, type SearchSql } from "./search-jobs.ts";
 import { BufferedFeedError, bufferedFeedConfig, bufferedFeedGateRefusal, bufferedFeedVersionRefusal, clickhouseTieLedger, runBufferedFeed, sqlBufferedFeedSource, type BufferedFeedConfig } from "./buffered-search-feed.ts";
 import { bufferedErasureConfig, runBufferedErasureDelete, type BufferedErasureConfig, type BufferedErasureDeps } from "./buffered-erasure-delete.ts";
@@ -160,6 +160,8 @@ export interface LambdaEnv {
   skipCurrentEnabled?: boolean;
   /** SEARCH_INDEX_PREREAD_ENABLED=true: read a legacy ClickHouse whole scope before its search lock. Default off. */
   searchPreReadEnabled?: boolean;
+  /** SEARCH_INDEX_DEBOUNCE_SECONDS=1..900: the consumer's per-scope search debounce window (consumer.ts). Absent (default): off. */
+  searchDebounceSeconds?: number;
   /** SESSION_POINTER_PREREAD_ENABLED=true: the pointer stage reads before its scope lock (pointer.ts indexPreRead). Default off. */
   pointerPreReadEnabled?: boolean;
   /** SESSION_POINTER_SKIP_ORIGIN_BUCKET_ENABLED=true: the pointer stage ignores h=_none/s=_origin keys (pointer.ts). Default off. */
@@ -254,6 +256,10 @@ export function lambdaEnv(env: NodeJS.ProcessEnv = process.env, composition?: Se
   const searchPreRead = searchIndexPreReadFromEnv(env);
   if (searchPreRead && env.SEARCH_INDEX_ENABLED !== "1")
     throw new Error("session pipeline: SEARCH_INDEX_PREREAD_ENABLED=true needs SEARCH_INDEX_ENABLED=1");
+  // SEARCH_INDEX_DEBOUNCE_SECONDS: strict grammar, default off; on needs the search stage.
+  const searchDebounce = searchIndexDebounceFromEnv(env);
+  if (searchDebounce !== undefined && env.SEARCH_INDEX_ENABLED !== "1")
+    throw new Error("session pipeline: SEARCH_INDEX_DEBOUNCE_SECONDS needs SEARCH_INDEX_ENABLED=1");
   // SESSION_POINTER_PREREAD_ENABLED: strict grammar, default off.
   const pointerPreRead = pointerPreReadFromEnv(env);
   // SESSION_POINTER_SKIP_ORIGIN_BUCKET_ENABLED: strict grammar, default off.
@@ -286,6 +292,7 @@ export function lambdaEnv(env: NodeJS.ProcessEnv = process.env, composition?: Se
     originLabelsEnabled: messageOriginLabelsEnabled(env[MESSAGE_ORIGIN_LABELS_VAR]),
     ...(skipCurrent ? { skipCurrentEnabled: true } : {}),
     ...(searchPreRead ? { searchPreReadEnabled: true } : {}),
+    ...(searchDebounce !== undefined ? { searchDebounceSeconds: searchDebounce } : {}),
     ...(pointerPreRead ? { pointerPreReadEnabled: true } : {}),
     ...(pointerSkipOriginBucket ? { pointerSkipOriginBucketEnabled: true } : {}),
     ...(searchStreamCh ? { searchStreamCh } : {}),
@@ -454,6 +461,20 @@ export async function transaction<T>(db: HoopDb, work: (tx: SqlExecutor) => Prom
 /** A search pass that found its session busy runs again this much later. */
 export const BUSY_REQUEUE_DELAY_SECONDS = 60;
 
+/**
+ * The SendMessage body of a consumer requeue: a reconcile body for the key. Without options (busy, deferred,
+ * pointer liveness, buffered stage) exactly as before: the key alone, the busy delay. The search debounce adds its
+ * delay (an integer clamped to 1..900, the SQS range) and its `debounced_at` mark.
+ */
+export function requeueMessage(queueUrl: string, manifestKey: string, options?: RequeueOptions): { QueueUrl: string; MessageBody: string; DelaySeconds: number } {
+  const delay = options?.delaySeconds;
+  return {
+    QueueUrl: queueUrl,
+    MessageBody: JSON.stringify({ [RECONCILE_BODY_KEY]: { key: manifestKey, ...(options?.debouncedAt ? { debounced_at: options.debouncedAt } : {}) } }),
+    DelaySeconds: delay === undefined || !Number.isFinite(delay) ? BUSY_REQUEUE_DELAY_SECONDS : Math.min(SEARCH_DEBOUNCE_MAX_SECONDS, Math.max(1, Math.ceil(delay))),
+  };
+}
+
 export interface Runtime {
   env: LambdaEnv;
   deps: ConsumerDeps;
@@ -548,16 +569,18 @@ export function runtimeFromSecret(env: LambdaEnv, secretText: string, schemaGene
       // Default off; on, a sessionless per-origin bucket key (h=_none/s=_origin) is ignored before any lookup.
       ...(env.pointerSkipOriginBucketEnabled ? { skipOriginBucket: true as const } : {}),
     },
-    requeue: async (manifestKey) => {
+    requeue: async (manifestKey, options) => {
       await awsJsonCall({
         service: "sqs",
         target: "AmazonSQS.SendMessage",
         region: env.region,
-        body: { QueueUrl: env.queueUrl, MessageBody: JSON.stringify({ [RECONCILE_BODY_KEY]: { key: manifestKey } }), DelaySeconds: BUSY_REQUEUE_DELAY_SECONDS },
+        body: requeueMessage(env.queueUrl, manifestKey, options),
         credentials: lambdaCredentials(),
       });
     },
   };
+  // Default off (SEARCH_INDEX_DEBOUNCE_SECONDS); only with the search stage, whose passes it holds.
+  if (env.searchEnabled && env.searchDebounceSeconds !== undefined) deps.searchDebounceSeconds = env.searchDebounceSeconds;
   if (env.searchEnabled) {
     const portable = env.searchBackend && env.searchBackend !== "clickhouse";
     if (portable && !composition) throw new Error("search service composition is not registered");
@@ -1177,6 +1200,18 @@ export function searchIndexSkipCurrentFromEnv(env: Record<string, string | undef
   if (value === undefined || value === "" || value === "false") return false;
   if (value === "true") return true;
   throw new Error("session pipeline: SEARCH_INDEX_SKIP_CURRENT_ENABLED must be true or false");
+}
+
+/**
+ * SEARCH_INDEX_DEBOUNCE_SECONDS for the hosted Lambda: unset, "" and "0" are off (undefined); a plain decimal
+ * integer from 1 to 900 (no sign, no leading zero, no padding) is the window in seconds; anything else fails init
+ * naming the variable, never the value.
+ */
+export function searchIndexDebounceFromEnv(env: Record<string, string | undefined>): number | undefined {
+  const value = env.SEARCH_INDEX_DEBOUNCE_SECONDS;
+  if (value === undefined || value === "" || value === "0") return undefined;
+  if (/^[1-9][0-9]{0,2}$/.test(value) && Number(value) <= SEARCH_DEBOUNCE_MAX_SECONDS) return Number(value);
+  throw new Error("session pipeline: SEARCH_INDEX_DEBOUNCE_SECONDS must be an integer from 0 to 900");
 }
 
 /**
