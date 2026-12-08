@@ -140,10 +140,16 @@ async function upload(store: ReturnType<typeof createFsStore>, records: Relayhis
 function fakeMetadata(live: () => string[]) {
   const tx: SqlExecutor = {
     async query<R>(text: string) {
-      // The pre-recorded-title catalog schema (044100 absent), as pipeline.test.ts models it:
-      // the directory catalog probe needs a boolean row, never an empty reply.
-      if (text.includes("pg_catalog.pg_attribute") && text.includes("recorded_catalog_title"))
+      // This fake models the pre-recorded-title, pre-agent-identity and pre-work-group
+      // directory schemas explicitly. Capability probes need typed boolean rows;
+      // an empty reply represents unavailable metadata, not an older schema.
+      if (text.includes("pg_catalog.pg_attribute") &&
+          (text.includes("recorded_catalog_title") || text.includes("registration_ref")))
         return { rows: [{ supported: false }] as R[] };
+      if (text.includes("pg_catalog.pg_attribute") && text.includes("task_title_event"))
+        return { rows: [{ supported: false }] as R[] };
+      if (text.includes("pg_catalog.pg_attribute") && text.includes("work_group_spawn_evidence_version"))
+        return { rows: [{ version: false, projected_at: false }] as R[] };
       if (text.includes("pg_try_advisory_xact_lock")) return { rows: [{ ok: true }] as R[] };
       if (text.includes("event_projection_sources")) return { rows: [{ written: true }] as R[] };
       if (text.includes("FROM sessions.session_index") && text.includes("deleted_at IS NULL"))
