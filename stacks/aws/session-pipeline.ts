@@ -776,10 +776,15 @@ export function sessionPipelineEnv(i: { stage: string; bucket: string; names: Se
     ...(i.p.relayfacts === true ? { SUMMARY_DECISION_RECORDS_ENABLED: "true" } : {}),
     // Only when armed, so a default deploy leaves the producers on the advisor's legacy full scan (no marks).
     ...(i.p.advisorTriggers === true ? { COORDINATION_ADVISOR_TRIGGERS_ENABLED: "true" } : {}),
-    SEARCH_JOBS_ENABLED: i.p.searchJobs?.enabled === true ? "1" : "0",
-    ...(i.p.searchJobs?.claim !== undefined ? { SEARCH_JOBS_CLAIM: String(i.p.searchJobs.claim) } : {}),
-    SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED: i.p.searchJobs?.evidenceCatchUp === true ? "true" : "false",
-    ...(i.p.searchJobs?.evidenceCatchUpLimit !== undefined ? { SEARCH_JOBS_EVIDENCE_CATCH_UP_LIMIT: String(i.p.searchJobs.evidenceCatchUpLimit) } : {}),
+    // An undeclared search-jobs component renders nothing, preserving the pre-component
+    // Lambda environment exactly. Once declared, render the complete strict flag pair so
+    // an explicit disabled deployment can also turn off a previously enabled component.
+    ...(i.p.searchJobs !== undefined ? {
+      SEARCH_JOBS_ENABLED: i.p.searchJobs.enabled === true ? "1" : "0",
+      ...(i.p.searchJobs.claim !== undefined ? { SEARCH_JOBS_CLAIM: String(i.p.searchJobs.claim) } : {}),
+      SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED: i.p.searchJobs.evidenceCatchUp === true ? "true" : "false",
+      ...(i.p.searchJobs.evidenceCatchUpLimit !== undefined ? { SEARCH_JOBS_EVIDENCE_CATCH_UP_LIMIT: String(i.p.searchJobs.evidenceCatchUpLimit) } : {}),
+    } : {}),
     ...summaryRegenEnv(i.p.summaryRegen),
   };
 }
