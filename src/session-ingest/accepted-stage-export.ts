@@ -135,6 +135,8 @@ export interface ExportOptions {
    * run ends (also on a throw). None when progressEvery is 0. Default stderr.
    */
   phaseLine?: (line: string) => void;
+  /** Tests only: called once as the run ends, with the size of the per-page verdict bookkeeping still held. */
+  phaseProbe?: (state: { pendingPages: number; distinctUsers: number }) => void;
   /**
    * Read the NEXT page's S3 fences while this page's sidecars are read and written (one page ahead; never its SQL
    * verdict, which is read at the page's own turn as before), so up to twice `concurrency` object-store calls can be in
@@ -183,11 +185,6 @@ export const EXPORT_PHASES = [
 export type ExportPhase = (typeof EXPORT_PHASES)[number];
 export type PhaseTotals = Record<ExportPhase, { ms: number; calls: number }>;
 
-/**
- * The phase line: `accepted-stage-export phases at=<page|end> elapsed_ms=<n>` then, for every label of
- * EXPORT_PHASES in order, ` <label>=<ms>ms/<calls>c/<pct>%` (ms whole, pct of elapsed with one decimal). Fixed labels
- * and numbers only.
- */
 /** One verdict page: its keys, its distinct users, and its VERDICT_PAGE statement's own time (ms). */
 export interface VerdictPageRecord { keys: number; users: number; ms: number }
 
@@ -203,6 +200,11 @@ export function formatVerdictPagesLine(from: number, records: VerdictPageRecord[
   return `accepted-stage-export verdict_pages from=${from} keys_sum=${sums.keys} users_sum=${sums.users} ms_sum=${Math.round(sums.ms)} distinct_users=${distinctUsers} pages=${pages}`;
 }
 
+/**
+ * The phase line: `accepted-stage-export phases at=<page|end> elapsed_ms=<n>` then, for every label of
+ * EXPORT_PHASES in order, ` <label>=<ms>ms/<calls>c/<pct>%` (ms whole, pct of elapsed with one decimal). Fixed labels
+ * and numbers only.
+ */
 export function formatPhaseLine(at: "page" | "end", elapsedMs: number, totals: PhaseTotals): string {
   const elapsed = Math.max(0, Math.round(elapsedMs));
   const fields = EXPORT_PHASES.map((label) => {
@@ -731,7 +733,13 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
   let verdictFrom = 1;
   const verdictSums = { keys: 0, users: 0, ms: 0 };
   const runUsers = new Set<string>();
+  let ended = false;
   const emitPhases = (at: "page" | "end") => {
+    if (at === "end") {
+      if (ended) return;
+      ended = true;
+      try { opts.phaseProbe?.({ pendingPages: verdictRecords.length, distinctUsers: runUsers.size }); } catch { /* tests only */ }
+    }
     if (progressEvery === 0) return;
     try {
       if (at === "page") {
@@ -768,7 +776,6 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
   const perOrg = new Map<string, { stages: number; bad: boolean }>();
   const { sql } = opts;
 
-  /** One short, verified read-only transaction (finding 8's rule here too): never one long snapshot. */
   /** One SQL round trip, timed under its statement class. */
   const query = (label: ExportPhase, text: string, params?: unknown[]) => timed(label, () => sql.query(text, params));
   /** One short, verified read-only transaction (finding 8's rule here too): never one long snapshot. */
@@ -788,10 +795,16 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
   // One export at a time (finding 9): the drain's fenced lease, under its own key. Never beside a drain (third
   // review): both modes refuse while the drain's lease is live (drain_peer_locked).
   let lease: DrainLease | undefined;
-  if (opts.dryRun) {
-    await timed("lease", () => assertDrainUnlocked(timedStore, opts.keyRoot, nowMs(), exportLockKey(opts.keyRoot)));
-    await timed("lease", () => assertPeerUnlocked(timedStore, drainLockKey(opts.keyRoot), nowMs()));
-  } else lease = await timed("lease", () => acquireExclusiveLock(base, opts.keyRoot, { holder: `export-${randomUUID()}`, ttlMs: opts.lockTtlMs ?? DRAIN_LOCK_TTL_MS, now: nowMs, key: exportLockKey(opts.keyRoot), peerKey: drainLockKey(opts.keyRoot) }));
+  try {
+    if (opts.dryRun) {
+      await timed("lease", () => assertDrainUnlocked(timedStore, opts.keyRoot, nowMs(), exportLockKey(opts.keyRoot)));
+      await timed("lease", () => assertPeerUnlocked(timedStore, drainLockKey(opts.keyRoot), nowMs()));
+    } else lease = await timed("lease", () => acquireExclusiveLock(base, opts.keyRoot, { holder: `export-${randomUUID()}`, ttlMs: opts.lockTtlMs ?? DRAIN_LOCK_TTL_MS, now: nowMs, key: exportLockKey(opts.keyRoot), peerKey: drainLockKey(opts.keyRoot) }));
+  } catch (error) {
+    // A refusal at the start (a live lease, either mode) still ends with its terminal phase line; the error wins.
+    emitPhases("end");
+    throw error;
+  }
   const ttl = opts.lockTtlMs ?? DRAIN_LOCK_TTL_MS;
   // A renewal that fails transiently is tried again (bounded) before the next tick: one missed renewal is the safety
   // margin alive() keeps, so a single 503 used to end the run (export_lock_lost). A renewal that lost the lock (its CAS
@@ -1042,21 +1055,26 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
       const fences = await timed("wall_fences", () => nextFences!);
       nextFences = undefined;
       const page = pageKeys(p);
+      // ONE sample of the VERDICT_PAGE statement (whole ms) feeds both sql_verdict and this page's verdict record.
       let verdictMs = 0;
       const rows = (await timed("wall_verdict", () => readOnly(async () => {
         const t0 = clock();
         try {
-          return await query("sql_verdict", scopedExportSql(VERDICT_PAGE, orgScope !== null), [orgScope, page.map((r) => String(r.stage_key)), nhpOrgs, nhpAge]);
+          return await sql.query(scopedExportSql(VERDICT_PAGE, orgScope !== null), [orgScope, page.map((r) => String(r.stage_key)), nhpOrgs, nhpAge]);
         } finally {
-          verdictMs = clock() - t0;
+          verdictMs = Math.round(clock() - t0);
+          addPhase("sql_verdict", verdictMs);
         }
       }))).rows;
-      const pageUsers = new Set(page.map(userKey));
-      for (const u of pageUsers) runUsers.add(u);
-      verdictRecords.push({ keys: page.length, users: pageUsers.size, ms: verdictMs });
-      verdictSums.keys += page.length;
-      verdictSums.users += pageUsers.size;
-      verdictSums.ms += verdictMs;
+      if (progressEvery > 0) {
+        // Kept only when it is printed (progressEvery 0: no per-page records, no user set).
+        const pageUsers = new Set(page.map(userKey));
+        for (const u of pageUsers) runUsers.add(u);
+        verdictRecords.push({ keys: page.length, users: pageUsers.size, ms: verdictMs });
+        verdictSums.keys += page.length;
+        verdictSums.users += pageUsers.size;
+        verdictSums.ms += verdictMs;
+      }
       // The v2 gate turned off mid-export: stop before writing this page.
       if (rows.some((r) => r.v2 !== true)) throw new ExportError("export_claim_sessions_gate_off");
       if (prefetch && p + 1 < totalPages) {
@@ -1120,11 +1138,15 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
       }
     }
   } finally {
-    stopped = true;
-    if (renew) clearInterval(renew);
-    await inFlight;
-    if (lease) await timed("wall_release", () => timed("lease", () => lease!.release()));
-    emitPhases("end");
+    try {
+      stopped = true;
+      if (renew) clearInterval(renew);
+      await inFlight;
+      if (lease) await timed("wall_release", () => timed("lease", () => lease!.release()));
+    } finally {
+      // Once, best-effort, whatever the cleanup threw (the error precedence is unchanged).
+      emitPhases("end");
+    }
   }
   return summary;
 

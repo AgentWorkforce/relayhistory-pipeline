@@ -1475,8 +1475,10 @@ describe("export throughput: concurrent stale pass, bounded reads, progress, one
     expect(vparsed.map((v) => [v.from, v.keys, v.users, v.pages.length])).toEqual([[1, 2, 2, 2], [3, 4, 4, 2], [5, 6, 6, 2]]);
     expect(vparsed.at(-1)!.distinct).toBe(2);
     for (const v of vparsed) for (const [k, u, ms] of v.pages) expect([k, u, ms! >= 0]).toEqual([1, 1, true]);
-    // The summed page ms is the VERDICT_PAGE statement's own time (sql_verdict), not the transaction's.
-    expect(Math.abs(vparsed.at(-1)!.ms - end.phase.sql_verdict!.ms)).toBeLessThanOrEqual(2);
+    // One statement sample feeds both: at every emission ms_sum IS sql_verdict's ms, and the pages add up to it.
+    for (const [i, v] of vparsed.entries()) expect(v.ms).toBe(parsed[i]!.phase.sql_verdict!.ms);
+    expect(vparsed.flatMap((v) => v.pages.map((pg) => pg[2]!)).reduce((a, b) => a + b, 0)).toBe(end.phase.sql_verdict!.ms);
+    expect(vparsed.at(-1)!.ms).toBe(end.phase.sql_verdict!.ms);
     const text = allLines.join("\n");
     for (const needle of ["org-a", "ws-a", "user-1", "user-2", ORIGIN, "96bulls", "claude", ...keys]) expect(text).not.toContain(needle);
     // One page of all six keys: 6 keys, 2 users.
@@ -1489,6 +1491,80 @@ describe("export throughput: concurrent stale pass, bounded reads, progress, one
     expect(none).toEqual([]);
     expect(Object.keys(summary).sort()).toEqual(["already", "failed", "failed_codes", "fence_absent", "fence_late", "gated", "invalid", "live", "mode", "not_live", "orgs",
       "rows", "superseded", "updated", "would_supersede", "would_write", "written"]);
+  });
+
+  /** The phase lines of `lines` (the terminal ones: at=end). */
+  const endLines = (lines: string[]) => lines.filter((l) => l.startsWith("accepted-stage-export phases at=end "));
+
+  test("lander HOLD 1: a live-lease refusal at the start (execute and dry run) ends with exactly one terminal phase line; drain_locked wins", async () => {
+    for (const dryRun of [false, true]) {
+      const store = scratch();
+      await backfillFence(store, A);
+      await seed(A, one);
+      await acquireDrainLock(store, ROOT, { holder: "another-export", ttlMs: 3_600_000, now: () => 1_893_542_400_000, key: exportLockKey(ROOT) });
+      const lines: string[] = [];
+      await expect(run(store, { dryRun, progress: () => {}, phaseLine: (l) => lines.push(l) })).rejects.toThrow("drain_locked");
+      expect([dryRun, lines.length, endLines(lines).length]).toEqual([dryRun, 1, 1]);
+      expect(lines[0]).toMatch(/ lease=\d+ms\/1c\//);
+      await db.exec("SET session_replication_role = replica; DELETE FROM sessions.ingest_buffer_outbox; SET session_replication_role = origin;");
+    }
+  });
+
+  test("lander HOLD 1/4c: a release that throws still ends with exactly one terminal phase line (its error as before)", async () => {
+    const inner = scratch();
+    await backfillFence(inner, A);
+    await seed(A, one);
+    const lockKey = objectKey(exportLockKey(ROOT));
+    const store = new Proxy(inner, {
+      get(target, prop) {
+        if (prop !== "put") return passThrough(target, prop);
+        // Not async: a synchronous throw escapes the release's own catch, so the release itself throws.
+        return (key: unknown, body: Uint8Array, ...rest: unknown[]) => {
+          if (String(key) === lockKey && JSON.parse(dec.decode(body)).expiresAtMs === 0) throw new Error("release_injected");
+          return (target.put as (...a: unknown[]) => unknown).call(target, key, body, ...rest);
+        };
+      },
+    });
+    const lines: string[] = [];
+    await expect(run(store, { progress: () => {}, phaseLine: (l) => lines.push(l) })).rejects.toThrow("release_injected");
+    expect(endLines(lines)).toHaveLength(1);
+    expect(lines.at(-1)).toBe(endLines(lines)[0]);
+  });
+
+  test("lander HOLD 2: with a slow SQL connection the verdict ms of both lines stay exactly equal", async () => {
+    for (let i = 0; i < 4; i++) await seed(A, [{ source: "claude", session: `v${i}`, records: [{ id: `v${i}`, rev: 1 }] }]);
+    const store = scratch();
+    await backfillFence(store, A);
+    const lines: string[] = [];
+    const slow: ExportSql = {
+      async query(text, params) {
+        const rows = (await db.query(text, params as unknown[])).rows as Record<string, unknown>[];
+        if (text.trim().startsWith("WITH pol") || text === "ROLLBACK") await pause(5);
+        return { rows };
+      },
+    };
+    await exportAcceptedStages({ sql: slow, store, keyRoot: ROOT, dryRun: false, nowMs: () => 1_893_542_400_000, pageSize: 1, progressEvery: 1, progress: () => {}, phaseLine: (l) => lines.push(l) });
+    const sums = lines.filter((l) => l.includes(" verdict_pages ")).map((l) => Number(/ ms_sum=(\d+) /.exec(l)![1]));
+    const pages = lines.filter((l) => l.includes(" verdict_pages ")).map((l) => Number(/ pages=\d+:\d+:(\d+)$/.exec(l)![1]));
+    const phase = lines.filter((l) => l.includes(" phases at=page ")).map((l) => Number(/ sql_verdict=(\d+)ms\//.exec(l)![1]));
+    expect(sums).toHaveLength(4);
+    expect(sums).toEqual(phase);
+    expect(pages.every((ms) => ms >= 5)).toBe(true);
+    expect(pages.map((_, i) => pages.slice(0, i + 1).reduce((a, b) => a + b, 0))).toEqual(sums);
+  });
+
+  test("lander HOLD 3: progressEvery 0 keeps no per-page verdict records or user set (and prints nothing)", async () => {
+    for (let i = 0; i < 4; i++) await seed(A, [{ source: "claude", session: `z${i}`, records: [{ id: `z${i}`, rev: 1 }] }]);
+    const probes: { pendingPages: number; distinctUsers: number }[] = [];
+    const lines: string[] = [];
+    for (const progressEvery of [0, 3]) {
+      const store = scratch();
+      await backfillFence(store, A);
+      await run(store, { pageSize: 1, progressEvery, progress: () => {}, phaseLine: (l) => lines.push(l), phaseProbe: (p) => probes.push(p) });
+      if (progressEvery === 0) expect(lines).toEqual([]);
+    }
+    // Off: nothing kept. On (every 3 of 4 pages): everything flushed at the last page, one user seen.
+    expect(probes).toEqual([{ pendingPages: 0, distinctUsers: 0 }, { pendingPages: 0, distinctUsers: 1 }]);
   });
 
   test("progress: a counts-only line every N pages and after the last; none with 0", async () => {
