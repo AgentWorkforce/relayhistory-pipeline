@@ -173,3 +173,83 @@ every version is gone and fenced in each.
 Durable worker obligations (`writer_kind`, sticky `failed_at`, total settlement
 table), claim proofs and modes. They add deterministic completion without 412
 loops, but they are not needed for the guarantee above.
+
+---
+
+# Revision 7 delta: owner option 2 (00:38Z Dec 8, relayed by infra-e3; record locator: Skip DM 255855689018294272)
+
+Revision 6 above (statement gates, privilege cutover, lock-first sentinel) stays. Revision 7 changes **what a
+receipt may claim**.
+
+## R7.1 Outcome classes
+
+| Class | Who | Byte work | Terminal SQL status | `bytes_erased` / completed |
+| --- | --- | --- | --- | --- |
+| `verified` | every alias pair in scope eligible (R7.4) **and** every listed version in every dir has `LastModified >= cutover_at` | rev 6 full | `completed` (unchanged meaning) | yes |
+| `legacy_unverified` | **default** for anything else: pre-cutover, unknown, reused, old alias, mixed history, missing eligibility row | rev 6 full (all discoverable current and historical versions and markers, sentinels, search, metadata purge) | new `erased_unverified` | `bytes_erased` stays **false**, `completed_at` NULL, `legacyResidual: "unverified"` |
+| partial / failure | either | as far as it got | `in_progress` / `failed` (unchanged) | no |
+
+Transitions: `in_progress → completed` only for `verified`. `in_progress → erased_unverified` only after
+the full rev 6 pass succeeded. `failed → in_progress` by repeat DELETE (unchanged). `erased_unverified` is
+terminal for status: sweeps never change it, expiry never changes it, and **nothing promotes it**. A late
+object found by a sweep is purged and counted; status unchanged. New CHECKs: `erased_unverified ⇒ NOT
+bytes_erased AND completed_at IS NULL`, and `completed ⇒ verification_class = 'verified'`.
+
+## R7.2 Consumers (all must render `erased_unverified` as "deleted, residual unverified", never "verified")
+
+| Consumer | Path | Change |
+| --- | --- | --- |
+| SQL | `session_erasure_receipts.status` CHECK, `ingest_operator_erase_render`, `_record_step`, purge completion | new status, new column `verification_class`, `legacy_residual` |
+| Pipeline receipt parser | `src/session-erase/receipt.ts` `erasureReceipt` | accept the new status and fields, keep invariants |
+| Internal API | `src/session-ingest/session-erase.ts` route (GET observes, DELETE repeats) | passes through; repeat DELETE on `erased_unverified` returns it unchanged |
+| Control + UI | relay-control `GET /erasure` and dashboard | **cross-repo**: must map the new status. Until it does, an unknown status must render as not completed (to verify in relay-control) |
+| Audit | `session_erasure_events` | `erased_unverified`, `sweep_pass`, `sweep_late_object`, `sweep_expired` (counts only) |
+| Logs | `operator_session_erase_pass` | outcome `erased_unverified` |
+
+## R7.3 Re-verify sweep (request-bound, durable, restart-safe)
+
+- Schedule rows `session_erasure_sweeps(org, ws, source, session, pass_no, due_at, done_at, late_objects)`
+  are created in the same transaction that records `erased_unverified`. Offsets after the first pass: +1h, +6h,
+  +24h, +3d, +7d, +14d, +30d, +60d, +90d (9 passes). A late find re-arms from +1h; at most 3 re-arms per
+  receipt, then the remaining offsets are kept.
+- A pass uses the existing lease (`ingest_operator_runtime_next`-style claim on due rows). It runs lock-first:
+  summary locks, then re-list every recorded dir plus fresh discovery (newly visible aliases included), purge
+  non-sentinel versions and markers by id, confirm the sentinel is current, then the search re-check. Neighbours
+  stay protected by the existing allow-list.
+- Cursor: a pass is idempotent and resumes by re-listing. A failed pass is retried with backoff and stays due.
+  Load is bounded by one pass per tick and the per-target run caps.
+- Expiry: after the last pass, `sweep_expired` is recorded and visible on the receipt (`sweepEndsAt`, `sweepExpired`).
+  A late object after expiry is not seen, and the receipt says unverified throughout.
+
+## R7.4 Post-cutover eligibility (verified path; disabled until reviewed)
+
+- The cutover op creates `session_erase_eligibility(org, ws, source, physical_session, eligible, first_seen_at)`
+  and stamps `cutover_at`.
+- `ingest_operator_runtime_write_begin` (the first writer of any physical pair) inserts the row exactly once.
+  The row is `eligible = true` only if at that moment no `session_index` row, alias, erase fence, reservation or
+  pipeline job exists for the pair or its aliases. Otherwise it is `false`. It is never updated to true.
+- The eraser additionally requires every listed version's `LastModified >= cutover_at` in every dir, and
+  otherwise downgrades to `legacy_unverified`.
+- Old queued jobs, replays and rollbacks reference pre-cutover dirs, so they fail the LastModified rule. Alias
+  reuse is blocked by the permanent physical-prefix reservation. A restore that brings back pre-cutover rows
+  without eligibility rows gives `legacy_unverified`.
+- Behind a flag that stays off until the reviewer accepts R7.4. With it off, every erase is `legacy_unverified`.
+
+## R7.5 Ownership, paths, estimate
+
+All in this lane (`sessions-erase-worker-fence`), branch `review/selfhost-erase-worker-fence`, base 93f2b2df.
+An in-process fork does the eraser files; I commit everything.
+
+- SQL:
+  - `src/hoopdb/migrations/0007_summary_erase_cutover.sql` (gates, view, definer functions)
+  - new upstream slot for receipts, sweeps and eligibility, with its down
+  - `supabase/operations/operator_erase_summary_cutover.sql`
+  - `src/hoopdb/{migrate-guards.ts, migrate.ts, migration-sentinels.ts, sessions-function-acl.json}`
+- Eraser: `src/session-erase/{selfhost-eraser.ts, selfhost-runtime.ts, runtime.ts, summary-sentinel.ts, receipt.ts}`
+  and `src/migration/{neon-s3-erasure,azure-blob-erasure}/eraser.ts`
+- Bob: `src/bob-costas/{handler.ts, summary-objects.ts, sweep.ts, sweep-bounded.ts}`, rebased on Pipeline-4's
+  liveness pin.
+- Tests: section 6 above, plus mixed-history, alias replay, late arrival, sweep expiry, retry, the state
+  matrix and API mapping.
+- Estimate: reviewable local diff for rev 6 plus R7.1–R7.3 around Dec 9 06:00Z. R7.4 after that, about
+  Dec 9 12:00Z. The 22:00Z Dec 8 CI hold will be released unless a reviewed pin exists.
