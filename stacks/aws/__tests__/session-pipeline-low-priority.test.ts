@@ -21,6 +21,7 @@ import {
 } from "../session-pipeline.ts";
 import { TRANSCRIPT_STAGE, assertTranscriptStorePlanContract } from "../transcript-store.ts";
 import { lambdaEnv } from "../../../src/session-pipeline/lambda.ts";
+import { formatPlanLines } from "alchemy/Cli/LoggingCli";
 
 // Synthetic identifiers only.
 const accountId = "111111111111", region = "us-east-1", stage = "aws-synthetic";
@@ -228,27 +229,85 @@ describe("sessionPipeline.lowPriorityQueue: deploy plan contract", () => {
     expect(() => check(plan({ ...creates, "session-events-low-mapping": "update" }))).toThrow(/unsafe action combination/);
   });
 
-  it("the mapping's detailed diff is bound to enable/disable and a 2-10 cap, whatever the typed inputs said", () => {
-    const update = { "session-events-low-mapping": "update" };
-    // Allowed: enable, disable, a cap change within 2-10 (also with the scalingConfig object re-rendered), and both.
-    expect(check(plan(update), updateBlock("  -   enabled: true", "  +   enabled: false"))).toBe("session low priority queue update");
-    expect(check(plan(update), ["  properties:", "    enabled: true", "    scalingConfig:", "  -     MaximumConcurrency: 5", "  +     MaximumConcurrency: 10"])).toBe("session low priority queue update");
-    expect(check(plan(update), ["  properties:", "  -   scalingConfig:", "  -     MaximumConcurrency: 5", "  +   scalingConfig:", "  +     MaximumConcurrency: 2", ...enable])).toBe("session low priority queue update");
-    // The lander's control: a hash-matched 5 -> 20 cap change is refused; so is any cap outside 2-10.
-    for (const bad of ["20", "11", "1", "0", "5.5", "-3"])
-      expect(() => check(plan(update), ["  properties:", "    scalingConfig:", "  -     MaximumConcurrency: 5", `  +     MaximumConcurrency: ${bad}`])).toThrow(new RegExp(`MaximumConcurrency ${bad.replace(".", "\\.")} is outside 2-10`));
-    // Any other property refuses: the queue it reads, the function, the batch shape, tags, an inline cap.
-    for (const line of ["  +   eventSourceArn: arn:aws:sqs:us-east-1:111111111111:96bulls-aws-sessions-prod-session-events", "  +   functionName: other",
-      "  +   batchSize: 100", "  +   maximumBatchingWindow: 0 seconds", "  +     owner: x", "  +   scalingConfig: { MaximumConcurrency: 5 }", "  +   functionResponseTypes: []"])
-      expect(() => check(plan(update), ["  properties:", ...enable, line])).toThrow(/may change only enabled and MaximumConcurrency/);
-    // An update with no declared change, or a missing block, refuses.
-    expect(() => check(plan(update), ["  no declared property changes"])).toThrow(/declares no enabled or MaximumConcurrency change/);
-    expect(() => check(plan(update), [])).toThrow(/declares no enabled or MaximumConcurrency change/);
-    // Rollout: the created mapping's cap is rendered once and within 2-10.
-    expect(() => check(plan(creates), createBlock("20"))).toThrow(/MaximumConcurrency 20 is outside 2-10/);
-    expect(() => check(plan(creates), ["  properties:", "    enabled: false"])).toThrow(/must render MaximumConcurrency exactly once/);
-    expect(() => check(plan(creates), [...createBlock("5"), "      MaximumConcurrency: 20"])).toThrow(/exactly once/);
-    expect(check(plan(creates), createBlock("10"))).toBe("session low priority queue rollout");
+  // Plans rendered by the pinned Alchemy renderer itself (formatPlanLines, as the capture writes them), so the guard
+  // is held to what a real plan of this mapping looks like, not to hand-written diff text.
+  type Planned = { action: string; old?: unknown; props?: unknown };
+  const mapping = (over: Record<string, unknown> = {}) => ({
+    ...lowPriorityMappingProps({ functionName: names.function, queueArn: names.lowQueueArn, p: { lowPriorityQueue: { enabled: false } }, tags: { "96bulls:component": "session-pipeline" } }),
+    ...over,
+  });
+  const rendered = (planned: Record<string, Planned>, resources: readonly string[] = withLow) => {
+    const plan = {
+      resources: Object.fromEntries(resources.map((r) => [r, {
+        action: planned[r]?.action ?? "noop", resource: { LogicalId: r, FQN: r }, bindings: [], state: { props: planned[r]?.old ?? {} }, props: planned[r]?.props ?? {},
+      }])),
+      deletions: {},
+    };
+    return { compact: `${formatPlanLines(plan as never).join("\n")}\n`, detailed: `${formatPlanLines(plan as never, { detailed: true }).join("\n")}\n` };
+  };
+  const checkRendered = (r: { compact: string; detailed: string }) => assertTranscriptStorePlanContract(r.compact, {
+    detailedPlanText: r.detailed,
+    provenanceText: JSON.stringify({
+      schema: 1,
+      stage: TRANSCRIPT_STAGE,
+      outputs: { plan: { path: `docs/plans/${TRANSCRIPT_STAGE}.plan.txt`, sha256: h(r.compact) }, detailed: { path: `docs/plans/${TRANSCRIPT_STAGE}.plan.detailed.txt`, sha256: h(r.detailed) } },
+      summary: r.compact.split("\n")[0],
+    }),
+  });
+  const update = (old: Record<string, unknown>, next: Record<string, unknown>) => rendered({ "session-events-low-mapping": { action: "update", old, props: next } });
+  const createAt = (props: Record<string, unknown>) =>
+    rendered(Object.fromEntries(SESSION_LOW_PRIORITY_RESOURCES.map((r) => [r, r === "session-events-low-mapping" ? { action: "create", props } : { action: "create", props: { name: r } }])));
+  const cap = (n: unknown) => ({ scalingConfig: { MaximumConcurrency: n } });
+
+  it("rendered plans: create at 5, enable at 5, disable, and a 5 -> 10 or 5 -> 2 cap change are accepted", () => {
+    expect(createAt(mapping()).detailed).toContain("MaximumConcurrency: 5");
+    expect(checkRendered(createAt(mapping()))).toBe("session low priority queue rollout");
+    expect(checkRendered(createAt(mapping({ enabled: true, ...cap(10) })))).toBe("session low priority queue rollout");
+    const enable = update(mapping(), mapping({ enabled: true }));
+    expect(enable.detailed).toMatch(/\n {2}- {3}enabled: false\n {2}\+ {3}enabled: true\n/);
+    expect(checkRendered(enable)).toBe("session low priority queue update");
+    expect(checkRendered(update(mapping({ enabled: true }), mapping()))).toBe("session low priority queue update");
+    expect(checkRendered(update(mapping({ enabled: true }), mapping({ enabled: true, ...cap(10) })))).toBe("session low priority queue update");
+    expect(checkRendered(update(mapping(), mapping({ enabled: true, ...cap(2) })))).toBe("session low priority queue update");
+  });
+
+  it("rendered plans: the PLANNED cap must be one number within 2-10, whether changed, unchanged or removed", () => {
+    // A changed cap outside 2-10.
+    for (const bad of [20, 11, 1, 0, 5.5, -3])
+      expect(() => checkRendered(update(mapping(), mapping({ ...cap(bad) })))).toThrow(/MaximumConcurrency .* is outside 2-10/);
+    // (a) Enabling a mapping whose UNCHANGED cap is 20 (the provider forwards ScalingConfig on the enable update).
+    const unchanged20 = update(mapping({ ...cap(20) }), mapping({ enabled: true, ...cap(20) }));
+    expect(unchanged20.detailed).not.toMatch(/[+-] +MaximumConcurrency/);
+    expect(() => checkRendered(unchanged20)).toThrow(/MaximumConcurrency 20 is outside 2-10/);
+    // (b) Enabling a mapping that declares no cap at all.
+    const { scalingConfig: _s, ...noCap } = mapping();
+    expect(() => checkRendered(update(noCap, { ...noCap, enabled: true }))).toThrow(/must plan exactly one scalingConfig.MaximumConcurrency \(found none\)/);
+    // (c) Removing the declared scalingConfig (two `-` lines).
+    const removed = update(mapping({ enabled: true }), noCap);
+    expect(removed.detailed).toMatch(/- {3}scalingConfig:\n {2}- {5}MaximumConcurrency: 5/);
+    expect(() => checkRendered(removed)).toThrow(/found none/);
+    // A non-numeric cap, an extra scalingConfig key, a non-boolean or missing enabled.
+    expect(() => checkRendered(update(mapping(), mapping({ ...cap("5") })))).toThrow(/MaximumConcurrency "5" is outside 2-10/);
+    expect(() => checkRendered(update(mapping(), mapping({ scalingConfig: { MaximumConcurrency: 5, Other: 1 } })))).toThrow(/exactly one scalingConfig.MaximumConcurrency/);
+    expect(() => checkRendered(update(mapping(), mapping({ enabled: "true" })))).toThrow(/boolean enabled|may change only/);
+    const { enabled: _e, ...noEnabled } = mapping();
+    expect(() => checkRendered(update(mapping(), noEnabled))).toThrow(/boolean enabled \(found none\)/);
+    // Create: the same planned-cap rule.
+    expect(() => checkRendered(createAt(mapping({ ...cap(20) })))).toThrow(/MaximumConcurrency 20 is outside 2-10/);
+    expect(() => checkRendered(createAt(noCap))).toThrow(/found none/);
+  });
+
+  it("rendered plans: an update may change only enabled and the cap, compared path by path", () => {
+    for (const over of [{ eventSourceArn: `${names.queueArn}` }, { functionName: "other" }, { batchSize: 100 }, { maximumBatchingWindow: "0 seconds" },
+      { functionResponseTypes: [] }, { tags: { "96bulls:component": "other" } }, { tags: { "96bulls:component": "session-pipeline", owner: "x" } }])
+      expect(() => checkRendered(update(mapping(), mapping({ enabled: true, ...over })))).toThrow(/may change only enabled and MaximumConcurrency, not properties\./);
+    // Nothing changed in the declared props: Alchemy renders "no declared property changes".
+    const same = update(mapping(), mapping());
+    expect(same.detailed).toContain("no declared property changes");
+    expect(() => checkRendered(same)).toThrow(/declares no property changes/);
+    // Text the renderer never emits is refused, not guessed at: a key planned twice (a forged second cap).
+    expect(() => check(plan({ "session-events-low-mapping": "update" }), ["  properties:", "  -   enabled: false", "  +   enabled: true", "    scalingConfig:",
+      "      MaximumConcurrency: 5", "  +     MaximumConcurrency: 20"])).toThrow(/planned properties cannot be read/);
   });
 
   it("refuses deletes and replacements, a partial resource list, and mixing with another phase or the store", () => {

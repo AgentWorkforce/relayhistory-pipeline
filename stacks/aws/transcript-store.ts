@@ -799,39 +799,80 @@ function sessionLowPriorityQueuePhase(operations: ReadonlyMap<string, string>, d
 const LOW_PRIORITY_MIN_CONCURRENCY = 2, LOW_PRIORITY_MAX_CONCURRENCY = 10;
 
 /**
- * The low mapping's detailed block, held to the lane's intent whatever the typed inputs said. Create: its cap is
- * rendered exactly once, within 2-10. Update: every changed line is `enabled`, `scalingConfig` or
- * `MaximumConcurrency`, a new cap is within 2-10, and at least one line changes; any other property (the queue it
- * reads, the function, the batch shape, tags) refuses, and so does an update with no declared change.
+ * One side of Alchemy's rendered property document (PropertyDiff.ts formatYamlLines: two-space indent, `key: value`,
+ * `key:` over nested lines, `- item` list items) as path -> scalar text, e.g. `properties.scalingConfig.MaximumConcurrency`
+ * or `properties.functionResponseTypes[0]`. Undefined when a line does not fit that shape (list items holding
+ * objects included), so an unexpected rendering is refused rather than guessed at.
+ */
+function renderedProperties(lines: readonly string[]): Map<string, string> | undefined {
+  const out = new Map<string, string>();
+  const parents: { indent: number; path: string; items: number }[] = [];
+  const seen = new Set<string>();
+  for (const line of lines) {
+    if (line.trim() === "") continue;
+    const indent = line.length - line.trimStart().length;
+    const text = line.trimStart();
+    while (parents.length > 0 && parents.at(-1)!.indent >= indent) parents.pop();
+    const parent = parents.at(-1);
+    if (text.startsWith("- ")) {
+      const item = text.slice(2);
+      if (!parent || /^\S.*?:(?: |$)/.test(item)) return undefined;
+      out.set(`${parent.path}[${parent.items++}]`, item);
+      continue;
+    }
+    const m = /^(.*?)(?:: (.*)|:)$/.exec(text);
+    if (!m || m[1] === "") return undefined;
+    const path = parent ? `${parent.path}.${m[1]}` : m[1]!;
+    // A key rendered twice on one side is not something the renderer emits: refuse rather than pick one.
+    if (seen.has(path)) return undefined;
+    seen.add(path);
+    if (m[2] === undefined) parents.push({ indent, path, items: 0 });
+    else out.set(path, m[2]);
+  }
+  return out;
+}
+
+/**
+ * The low mapping's detailed block, held to the lane's intent whatever the typed inputs said. The PLANNED
+ * properties (create: the document; update: its unchanged and `+` lines) must hold exactly one numeric
+ * scalingConfig.MaximumConcurrency within 2-10, whether it was added, changed or left as it was, nothing else
+ * under scalingConfig, and a boolean `enabled`. An update must also change something, and only those two property
+ * paths (compared path by path against its unchanged and `-` lines): never the queue it reads, the function, the
+ * batch shape or tags. An update with no declared change, or a rendering this cannot read, refuses.
  */
 function assertLowPriorityMappingDiff(detailedPlanText: string, action: string, refuse: (why: string) => never) {
   const label = "low priority queue: session-events-low-mapping";
-  const lines = detailedPlanText.split(/\r?\n/);
+  const lines = detailedPlanText.split(/\r?\n/).map((line) => line.replace(/\x1b\[[0-9;]*m/g, ""));
   const start = lines.findIndex((line) => line.trim() === `[session-events-low-mapping] ${action}`);
   if (start < 0) return refuse(`${label} ${action} is missing from the detailed plan`);
   const rest = lines.slice(start + 1);
   const end = rest.findIndex((line) => /^\s*\[[^\]]+\]\s+\S+\s*$/.test(line));
-  const block = end < 0 ? rest : rest.slice(0, end);
-  const cap = (value: string) => {
-    const n = Number(value);
-    if (!/^\d+$/.test(value) || n < LOW_PRIORITY_MIN_CONCURRENCY || n > LOW_PRIORITY_MAX_CONCURRENCY)
-      refuse(`${label}: MaximumConcurrency ${value} is outside ${LOW_PRIORITY_MIN_CONCURRENCY}-${LOW_PRIORITY_MAX_CONCURRENCY}`);
-  };
-  if (action === "create") {
-    const caps = block.map((line) => /^\s*MaximumConcurrency:\s*(\S+)\s*$/.exec(line)?.[1]).filter((v): v is string => v !== undefined);
-    if (caps.length !== 1) return refuse(`${label} create must render MaximumConcurrency exactly once`);
-    cap(caps[0]!);
-    return;
-  }
-  const changed = block.map((line) => /^  ([+-]) (.*)$/.exec(line)).filter((m): m is RegExpExecArray => m !== null);
+  // formatPlanLines indents every document line by two spaces; a change line is `- ` or `+ ` after that margin.
+  const block = (end < 0 ? rest : rest.slice(0, end)).filter((line) => line.trim() !== "").map((line) => line.replace(/^  /, ""));
+  if (block.length === 1 && block[0]!.trim() === "no declared property changes")
+    return refuse(`${label} ${action} declares no property changes`);
+  const side = (keep: "-" | "+") => block.flatMap((line) => {
+    const change = /^([+-]) (.*)$/.exec(line);
+    return change ? (change[1] === keep ? [change[2]!] : []) : [line];
+  });
+  const planned = renderedProperties(side("+"));
+  if (!planned || planned.size === 0) return refuse(`${label} ${action}: the planned properties cannot be read`);
+  const capPath = "properties.scalingConfig.MaximumConcurrency";
+  const scaling = [...planned.keys()].filter((k) => k === "properties.scalingConfig" || k.startsWith("properties.scalingConfig."));
+  if (scaling.length !== 1 || scaling[0] !== capPath)
+    return refuse(`${label} ${action} must plan exactly one scalingConfig.MaximumConcurrency (found ${scaling.join(", ") || "none"})`);
+  const cap = planned.get(capPath)!;
+  if (!/^\d+$/.test(cap) || Number(cap) < LOW_PRIORITY_MIN_CONCURRENCY || Number(cap) > LOW_PRIORITY_MAX_CONCURRENCY)
+    return refuse(`${label}: MaximumConcurrency ${cap} is outside ${LOW_PRIORITY_MIN_CONCURRENCY}-${LOW_PRIORITY_MAX_CONCURRENCY}`);
+  const enabled = planned.get("properties.enabled");
+  if (enabled !== "true" && enabled !== "false") return refuse(`${label} ${action} must plan a boolean enabled (found ${enabled ?? "none"})`);
+  if (action === "create") return;
+  const prior = renderedProperties(side("-"));
+  if (!prior) return refuse(`${label} update: the prior properties cannot be read`);
+  const changed = [...new Set([...prior.keys(), ...planned.keys()])].filter((k) => prior.get(k) !== planned.get(k));
   if (changed.length === 0) return refuse(`${label} update declares no enabled or MaximumConcurrency change`);
-  for (const [, sign, payload] of changed) {
-    const text = payload!.trim();
-    const max = /^MaximumConcurrency:\s*(\S+)$/.exec(text);
-    if (max) { if (sign === "+") cap(max[1]!); continue; }
-    if (/^enabled:\s*(true|false)$/.test(text) || text === "scalingConfig:") continue;
-    refuse(`${label} may change only enabled and MaximumConcurrency, not "${text}"`);
-  }
+  const other = changed.filter((k) => k !== "properties.enabled" && k !== capPath);
+  if (other.length > 0) refuse(`${label} may change only enabled and MaximumConcurrency, not ${other.join(", ")}`);
 }
 
 const TRANSCRIPT_PLAN_PHASES: ReadonlyArray<{ name: TranscriptStorePlanPhase; actions: Readonly<Record<string, "create" | "update">> }> = [
