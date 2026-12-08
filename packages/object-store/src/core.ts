@@ -39,7 +39,8 @@ export interface Transport {
     contentType: string,
     signal?: AbortSignal,
   ): Promise<ObjectVersion>;
-  head(key: ObjectKey): Promise<ObjectMeta | undefined>;
+  /** `signal` aborts the HEAD where the transport supports it. */
+  head(key: ObjectKey, options?: { signal?: AbortSignal }): Promise<ObjectMeta | undefined>;
   /** `signal` aborts the GET itself (before or after the response headers), where the transport supports it. */
   getObject(key: ObjectKey, range?: ByteRange, options?: { signal?: AbortSignal }): Promise<GetObject>;
   delete(key: ObjectKey): Promise<void>;
@@ -53,11 +54,12 @@ export interface Transport {
     metadata: Metadata,
     contentType: string,
   ): Promise<void>;
-  /** `prefix` ends with `/`. Results are in key order. */
+  /** `prefix` ends with `/`. Results are in key order. `signal` aborts the listing request where supported. */
   list(
     prefix: string,
     cursor: string | undefined,
     pageSize: number,
+    options?: { signal?: AbortSignal },
   ): Promise<{ items: ObjectMeta[]; nextCursor?: string }>;
   presignGet(key: ObjectKey, ttlSeconds: number): Promise<URL>;
 }
@@ -82,8 +84,8 @@ export class BaseStore implements ObjectStore {
     );
   }
 
-  async head(key: ObjectKey): Promise<ObjectMeta | undefined> {
-    return this.#transport.head(objectKey(key));
+  async head(key: ObjectKey, options?: { signal?: AbortSignal }): Promise<ObjectMeta | undefined> {
+    return this.#transport.head(objectKey(key), options);
   }
 
   async get(key: ObjectKey, range?: ByteRange): Promise<ByteStream> {
@@ -106,11 +108,12 @@ export class BaseStore implements ObjectStore {
     return this.#transport.getObject(objectKey(key), range, options);
   }
 
-  async list(prefix: ObjectKey, cursor?: string): Promise<Page<ObjectMeta>> {
+  async list(prefix: ObjectKey, cursor?: string, options?: { signal?: AbortSignal }): Promise<Page<ObjectMeta>> {
     const page = await this.#transport.list(
       `${objectKey(prefix)}/`,
       cursor,
       this.#pageSize,
+      options,
     );
     // Objects written by other tools that the contract cannot address are
     // skipped rather than failing the whole listing.
