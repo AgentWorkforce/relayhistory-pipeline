@@ -9,8 +9,9 @@
  * invents evidence, and it never enables the producer or route.
  *
  * Plan is the default; both modes require the schema-owner URL, while `--apply`
- * also requires a deployed, enabled hosted search-jobs consumer. Every
- * completed page advances an opaque cursor; an incomplete page stores an
+ * also requires the session-pipeline catch-up wrapper to have recorded a
+ * successful run in the last five minutes. Apply defaults to one page of 100.
+ * Every completed page advances an opaque cursor; an incomplete page stores an
  * opaque run id whose owner-only table records exactly the rows marked by that
  * page. Erasure scrubs a member's identifiers but preserves its opaque ordinal
  * so a rerun retains the exact count. Logs and the final result contain counts
@@ -30,15 +31,15 @@ import { supabasePool } from "./lambda.ts";
 
 export const HOSTED_EVIDENCE_MIGRATION =
   "upstream:20261208010000_work_group_hosted_evidence.sql";
+export const HOSTED_EVIDENCE_ACTIVATION_MIGRATION =
+  "upstream:20261208012000_work_group_evidence_bootstrap_activation.sql";
 export const DEFAULT_PAGE_SIZE = 100;
+export const DEFAULT_MAX_PAGES = 1;
 export const MAX_PAGE_SIZE = 500;
+export const CATCH_UP_HEALTH_MAX_AGE_SECONDS = 300;
 export const DEFAULT_DEADLINE_SECONDS = 1800;
 export const DEFAULT_POLL_MS = 5_000;
 export const EXIT = { ok: 0, failed: 1, refused: 2, incomplete: 3 } as const;
-/** The repository has no hosted catch-up scheduler/enqueuer yet. Keep the
- * published mutating entry sealed until that runtime is reviewed and wired in
- * a separate layer; direct executor tests still prove the resumable protocol. */
-export const HOSTED_EVIDENCE_APPLY_QUALIFIED = false;
 
 export class WorkGroupsEvidenceBootstrapRefused extends Error {
   override name = "WorkGroupsEvidenceBootstrapRefused";
@@ -156,6 +157,7 @@ export function evidenceBootstrapArgs(argv: readonly string[]): BootstrapOptions
     }
   }
   if (plan && out.apply) refuse("args_invalid");
+  if (out.apply && out.maxPages === undefined) out.maxPages = DEFAULT_MAX_PAGES;
   return out;
 }
 
@@ -227,6 +229,51 @@ export async function assertEvidenceBootstrapReady(
       (planned !== undefined &&
         !migrationChecksumMatches(HOSTED_EVIDENCE_MIGRATION, recorded, planned)))
     refuse("migration_not_applied");
+}
+
+/** `--apply` runtime precondition. The content-free singleton is owner-only;
+ * only the runtime wrapper updates it, after the bounded catch-up has returned
+ * successfully. Database time avoids trusting the operator host's clock. */
+export async function assertEvidenceCatchUpHealthy(
+  db: SqlExecutor,
+  expected: ExpectedSchema,
+): Promise<void> {
+  if (!expected.names.includes(HOSTED_EVIDENCE_ACTIVATION_MIGRATION))
+    refuse("catch_up_health_migration_not_planned");
+
+  const relation = (await db.query<{ present: boolean; owner_ok: boolean }>(
+    `SELECT c.oid IS NOT NULL AS present,
+            coalesce(r.rolsuper OR (c.relowner=r.oid AND NOT c.relforcerowsecurity),false) AS owner_ok
+       FROM pg_roles AS r
+       LEFT JOIN pg_namespace AS ns ON ns.nspname='sessions'
+       LEFT JOIN pg_class AS c ON c.relnamespace=ns.oid
+                              AND c.relname='work_group_evidence_catch_up_health'
+                              AND c.relkind IN ('r','p')
+      WHERE r.rolname=current_user`,
+  )).rows[0];
+  if (!relation?.present) refuse("catch_up_health_relation_missing");
+  if (!relation.owner_ok) refuse("owner_required");
+
+  const recorded = (await db.query<{ sha256: string }>(
+    "SELECT sha256 FROM sessions.__96bulls_migrations WHERE name=$1",
+    [HOSTED_EVIDENCE_ACTIVATION_MIGRATION],
+  )).rows[0]?.sha256;
+  const planned = expected.shas?.[HOSTED_EVIDENCE_ACTIVATION_MIGRATION];
+  if (recorded === undefined ||
+      (planned !== undefined &&
+       !migrationChecksumMatches(HOSTED_EVIDENCE_ACTIVATION_MIGRATION, recorded, planned)))
+    refuse("catch_up_health_migration_not_applied");
+
+  const healthy = (await db.query<{ healthy: boolean }>(
+    `SELECT EXISTS(
+       SELECT 1 FROM sessions.work_group_evidence_catch_up_health
+        WHERE singleton
+          AND last_success_at >= clock_timestamp() - ($1::integer * interval '1 second')
+          AND last_success_at <= clock_timestamp() + interval '1 minute'
+     ) AS healthy`,
+    [CATCH_UP_HEALTH_MAX_AGE_SECONDS],
+  )).rows[0]?.healthy;
+  if (healthy !== true) refuse("hosted_drain_unavailable");
 }
 
 const QUALIFYING_RELATIONSHIP = `EXISTS (
@@ -307,6 +354,36 @@ export async function markEvidenceBatch(
       ORDER BY c.org_id,c.workspace_id,c.harness,c.session_id`,
     [...(after ?? [null, null, null, null]), limit, runId],
   )).rows;
+}
+
+/** The public operator path may recover an already-marked page while runtime
+ * health is stale, but it must never start a new page on that stale proof.
+ * Keep the freshness check and the fenced mark in one transaction so a page
+ * cannot be admitted after a startup-only check has expired. */
+export async function markEvidenceBatchIfHealthy(
+  db: SqlExecutor,
+  expected: ExpectedSchema,
+  after: ScopeKey | null,
+  limit: number,
+  runId: string,
+): Promise<Candidate[]> {
+  let transactionOpen = false;
+  try {
+    await db.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+    transactionOpen = true;
+    await assertEvidenceCatchUpHealthy(db, expected);
+    const batch = await markEvidenceBatch(db, after, limit, runId);
+    // READ COMMITTED takes a new snapshot per statement. Recheck immediately
+    // before commit so a heartbeat that expires while the fenced mark runs
+    // rolls the directory update and membership insert back together.
+    await assertEvidenceCatchUpHealthy(db, expected);
+    await db.query("COMMIT");
+    transactionOpen = false;
+    return batch;
+  } catch (error) {
+    if (transactionOpen) await db.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  }
 }
 
 export async function incompleteEvidenceBatch(
@@ -402,6 +479,7 @@ export async function runEvidenceBootstrap(
     now?: () => number;
     sleep?: (ms: number) => Promise<void>;
     log?: (event: Record<string, unknown>) => void;
+    markPage?: (after: ScopeKey | null, limit: number, runId: string) => Promise<Candidate[]>;
   } = {},
 ): Promise<BootstrapResult> {
   const now = io.now ?? Date.now;
@@ -484,7 +562,9 @@ export async function runEvidenceBootstrap(
     if (deadlineReached()) return stop(state);
     const runId = options.apply ? randomUUID() : undefined;
     const batch = options.apply
-      ? await markEvidenceBatch(db, state.after, options.pageSize, runId!)
+      ? await (io.markPage ?? ((after, limit, run) => markEvidenceBatch(db, after, limit, run)))(
+        state.after, options.pageSize, runId!,
+      )
       : await evidenceCandidatePage(db, state.after, options.pageSize);
     if (!batch.length) break;
     result.pages++;
@@ -534,8 +614,6 @@ export async function runEvidenceBootstrapMain(
   argv: readonly string[],
 ): Promise<BootstrapResult> {
   const options = evidenceBootstrapArgs(argv);
-  if (options.apply && !HOSTED_EVIDENCE_APPLY_QUALIFIED)
-    refuse("hosted_drain_unavailable");
   const pool = supabasePool(
     evidenceBootstrapDatabaseUrl(env),
     1,
@@ -550,9 +628,13 @@ export async function runEvidenceBootstrapMain(
   try {
     await db.query("SET statement_timeout='30s'");
     await db.query("SET lock_timeout='1s'");
-    await assertEvidenceBootstrapReady(db, await expectedSchema());
+    const expected = await expectedSchema();
+    await assertEvidenceBootstrapReady(db, expected);
     return await runEvidenceBootstrap(db, options, {
       log: (event) => console.error(JSON.stringify(event)),
+      markPage: (after, limit, runId) => markEvidenceBatchIfHealthy(
+        db, expected, after, limit, runId,
+      ),
     });
   } finally {
     client.release();

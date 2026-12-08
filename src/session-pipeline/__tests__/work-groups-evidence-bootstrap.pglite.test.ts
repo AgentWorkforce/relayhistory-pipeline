@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { PGlite } from "@electric-sql/pglite";
@@ -9,7 +10,10 @@ import {
   clearEvidenceBatch,
   decodeEvidenceCursor,
   evidenceBootstrapArgs,
+  assertEvidenceCatchUpHealthy,
+  HOSTED_EVIDENCE_ACTIVATION_MIGRATION,
   markEvidenceBatch,
+  markEvidenceBatchIfHealthy,
   runEvidenceBootstrap,
   runEvidenceBootstrapMain,
   WorkGroupsEvidenceBootstrapRefused,
@@ -38,6 +42,23 @@ const locator = (sessionId: string) => JSON.stringify({
   fingerprint: "s30123456789abcd",
 });
 
+async function activationExpected() {
+  const migration = read("supabase/migrations/20261208012000_work_group_evidence_bootstrap_activation.sql");
+  const sha256 = createHash("sha256").update(migration).digest("hex");
+  const expected = {
+    names: [HOSTED_EVIDENCE_ACTIVATION_MIGRATION],
+    shas: { [HOSTED_EVIDENCE_ACTIVATION_MIGRATION]: sha256 },
+  };
+  await db.exec(`CREATE TABLE IF NOT EXISTS sessions.__96bulls_migrations(
+    name text PRIMARY KEY,sha256 text NOT NULL,applied_at timestamptz NOT NULL DEFAULT now())`);
+  await db.query(
+    `INSERT INTO sessions.__96bulls_migrations(name,sha256) VALUES($1,$2)
+     ON CONFLICT(name) DO UPDATE SET sha256=EXCLUDED.sha256`,
+    [HOSTED_EVIDENCE_ACTIVATION_MIGRATION, sha256],
+  );
+  return expected;
+}
+
 async function seed(sessionId: string) {
   await db.query(
     `INSERT INTO sessions.session_index
@@ -57,8 +78,10 @@ async function seed(sessionId: string) {
 }
 
 describe("hosted work-groups evidence bootstrap", () => {
-  test("arguments, cursors and the unqualified mutating entry fail closed", async () => {
+  test("arguments and cursors default apply to one page of 100 and fail closed", async () => {
     expect(evidenceBootstrapArgs([])).toMatchObject({ apply: false, pageSize: 100 });
+    expect(evidenceBootstrapArgs(["--apply"]))
+      .toMatchObject({ apply: true, pageSize: 100, maxPages: 1 });
     expect(evidenceBootstrapArgs(["--apply", "--page", "2", "--max-pages", "1"]))
       .toMatchObject({ apply: true, pageSize: 2, maxPages: 1 });
     expect(() => evidenceBootstrapArgs(["--apply", "--plan"])).toThrow(WorkGroupsEvidenceBootstrapRefused);
@@ -69,7 +92,132 @@ describe("hosted work-groups evidence bootstrap", () => {
       pending: { through: ["org", "workspace", "codex", "session"] },
     })).toString("base64url"))).toThrow(WorkGroupsEvidenceBootstrapRefused);
     await expect(runEvidenceBootstrapMain({}, ["--apply"]))
+      .rejects.toMatchObject({ code: "database_url_missing" });
+  });
+
+  test("apply qualification refuses missing or stale runtime health and accepts a recent successful tick", async () => {
+    const expected = await activationExpected();
+    await db.exec("DELETE FROM sessions.work_group_evidence_catch_up_health");
+    await expect(assertEvidenceCatchUpHealthy(db as never, expected))
       .rejects.toMatchObject({ code: "hosted_drain_unavailable" });
+    await db.exec(`INSERT INTO sessions.work_group_evidence_catch_up_health
+      (singleton,last_success_at,visited,enqueued,skipped)
+      VALUES(true,clock_timestamp()-interval '301 seconds',0,0,0)`);
+    await expect(assertEvidenceCatchUpHealthy(db as never, expected))
+      .rejects.toMatchObject({ code: "hosted_drain_unavailable" });
+    await db.exec("UPDATE sessions.work_group_evidence_catch_up_health SET last_success_at=clock_timestamp()");
+    await expect(assertEvidenceCatchUpHealthy(db as never, expected)).resolves.toBeUndefined();
+  });
+
+  test("apply rechecks health in every page transaction and starts no page after expiry", async () => {
+    const expected = await activationExpected();
+    await db.exec(
+      "TRUNCATE sessions.work_group_evidence_bootstrap_members, sessions.session_directory CASCADE",
+    );
+    await db.exec("DELETE FROM sessions.work_group_evidence_catch_up_health");
+    await db.exec(`INSERT INTO sessions.work_group_evidence_catch_up_health
+      (singleton,last_success_at,visited,enqueued,skipped)
+      VALUES(true,clock_timestamp(),0,0,0)`);
+    await seed("health-page-a");
+    await seed("health-page-b");
+    let repaired = false;
+    await expect(runEvidenceBootstrap(db as never, {
+      apply: true, pageSize: 1, deadlineMs: 1_000, pollMs: 0,
+    }, {
+      markPage: (after, limit, runId) => markEvidenceBatchIfHealthy(
+        db as never, expected, after, limit, runId,
+      ),
+      sleep: async () => {
+        if (repaired) return;
+        repaired = true;
+        await db.query(
+          `UPDATE sessions.session_directory SET event_projection_ready=true,
+             task_title_event=$1::jsonb WHERE session_id='health-page-a'`,
+          [locator("health-page-a")],
+        );
+        await db.exec(`UPDATE sessions.work_group_evidence_catch_up_health
+          SET last_success_at=clock_timestamp()-interval '301 seconds'`);
+      },
+    })).rejects.toMatchObject({ code: "hosted_drain_unavailable" });
+    expect((await db.query(
+      `SELECT session_id,event_projection_epoch::int AS epoch,event_projection_ready AS ready
+         FROM sessions.session_directory ORDER BY session_id`,
+    )).rows).toEqual([
+      { session_id: "health-page-a", epoch: 1, ready: true },
+      { session_id: "health-page-b", epoch: 0, ready: true },
+    ]);
+  });
+
+  test("a heartbeat crossing the age limit during the fenced mark rolls the whole page back", async () => {
+    const expected = await activationExpected();
+    await db.exec(
+      "TRUNCATE sessions.work_group_evidence_bootstrap_members, sessions.session_directory CASCADE",
+    );
+    await seed("health-crossing");
+    await db.exec("DELETE FROM sessions.work_group_evidence_catch_up_health");
+    await db.exec(`INSERT INTO sessions.work_group_evidence_catch_up_health
+      (singleton,last_success_at,visited,enqueued,skipped)
+      VALUES(true,clock_timestamp()-interval '299 seconds',0,0,0)`);
+    let delayed = false;
+    const crossing = {
+      query: async <R>(text: string, params?: unknown[]) => {
+        if (!delayed && text.includes("WITH candidates AS MATERIALIZED")) {
+          delayed = true;
+          await Bun.sleep(1_500);
+        }
+        return db.query<R>(text, params);
+      },
+    };
+
+    await expect(markEvidenceBatchIfHealthy(
+      crossing as never, expected, null, 1, crypto.randomUUID(),
+    )).rejects.toMatchObject({ code: "hosted_drain_unavailable" });
+    expect(delayed).toBe(true);
+    expect((await db.query(
+      `SELECT event_projection_epoch::int AS epoch,event_projection_ready AS ready
+         FROM sessions.session_directory WHERE session_id='health-crossing'`,
+    )).rows).toEqual([{ epoch: 0, ready: true }]);
+    expect((await db.query(
+      "SELECT count(*)::int AS count FROM sessions.work_group_evidence_bootstrap_members",
+    )).rows).toEqual([{ count: 0 }]);
+  });
+
+  test("stale health permits orphan recovery but refuses the first new mark afterward", async () => {
+    const expected = await activationExpected();
+    await db.exec(
+      "TRUNCATE sessions.work_group_evidence_bootstrap_members, sessions.session_directory CASCADE",
+    );
+    await seed("health-recover-a");
+    await seed("health-recover-b");
+    const run = crypto.randomUUID();
+    expect(await markEvidenceBatch(db as never, null, 1, run)).toHaveLength(1);
+    await db.query(
+      `UPDATE sessions.session_directory SET event_projection_ready=true,
+         task_title_event=$1::jsonb WHERE session_id='health-recover-a'`,
+      [locator("health-recover-a")],
+    );
+    await db.exec("DELETE FROM sessions.work_group_evidence_catch_up_health");
+    await db.exec(`INSERT INTO sessions.work_group_evidence_catch_up_health
+      (singleton,last_success_at,visited,enqueued,skipped)
+      VALUES(true,clock_timestamp()-interval '301 seconds',0,0,0)`);
+
+    await expect(runEvidenceBootstrap(db as never, {
+      apply: true, pageSize: 1, deadlineMs: 1_000, pollMs: 0,
+    }, {
+      markPage: (after, limit, runId) => markEvidenceBatchIfHealthy(
+        db as never, expected, after, limit, runId,
+      ),
+    })).rejects.toMatchObject({ code: "hosted_drain_unavailable" });
+    expect((await db.query(
+      "SELECT count(*)::int AS count FROM sessions.work_group_evidence_bootstrap_members",
+    )).rows).toEqual([{ count: 0 }]);
+    expect((await db.query(
+      `SELECT session_id,event_projection_epoch::int AS epoch,event_projection_ready AS ready
+         FROM sessions.session_directory ORDER BY session_id`,
+    )).rows).toEqual([
+      { session_id: "health-recover-a", epoch: 1, ready: true },
+      { session_id: "health-recover-b", epoch: 0, ready: true },
+    ]);
   });
 
   test("plan is read-only and a bounded apply resumes after the last completed page", async () => {
