@@ -32,18 +32,18 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && format('backlog ops {0
 # (scripts/buffered-drain.ts --verify) over the scope's orgs, with the dry role and no key, no database and no
 # baseline (fail closed); its receipt is counts only. drain-execute with verify_after=on runs the same proof against a
 # snapshot taken right before the drain and binds its verdict into the drain's receipt (verified).
-# admission-quiet-dry is DRY ONLY (no admission-quiet-execute exists or is accepted): the read-only proof that the
-# scope (BACKLOG_OPS_ORGS, 1-64 orgs) drained after its ingest-admission stop, before the catch-up. It binds no run of
+# admission-quiet-dry is DRY ONLY (no admission-quiet-execute exists or is accepted): a read-only, point-in-time quiet
+# observation of the scope (BACKLOG_OPS_ORGS, 1-64 orgs) after its ingest-admission stop, before the catch-up. It binds no run of
 # this workflow and takes no confirmation; stop_deploy_run names the deploy-private-ingest-worker run that stopped
 # admission (a run id, never a typed time). The gate checks that run and outputs its window; this job downloads its
 # live readback; the credential step derives stop_at from the readback's createdOn, and before and after the reads
 # proves the stop covers the scope and is still in force (the live Worker read with the dry environment's read-only
 # SECRET BACKLOG_OPS_CLOUDFLARE_READ_TOKEN, and no later deploy via this job's GITHUB_TOKEN; both for this mode only,
-# never given to the tool). SQL 1, LIST 1, at least quiet_seconds (default 600, 300-1800), SQL 2, LIST 2, SQL 3: each
-# SQL read REPEATABLE READ READ ONLY on the owner login with default_transaction_read_only=on, each LIST of every
-# scoped org's admission inbox with the dry role; the tool step is capped at 50 minutes. The receipt is counts only,
-# orgs keyed org_1..org_n, states its claim_guarantee, and the run is green only on verdict pass with the stop still
-# in force.
+# never given to the tool). SQL 1, LIST 1, at least quiet_seconds (default 600, 300-1800), SQL 2, LIST 2, SQL 3, LIST 3:
+# each SQL read REPEATABLE READ READ ONLY on the owner login with default_transaction_read_only=on, each LIST of every
+# scoped org's admission inbox with the dry role; the tool step is capped at 50 minutes. It is a point-in-time quiet
+# observation (receipt gate quiet_observation), not a cutover fence: the per-org fence-authority marker is. The receipt
+# is counts only, orgs keyed org_1..org_n, and the run is green only on verdict pass with the stop still in force.
 # Push and pull_request run only the credential-free tests (no secrets, no environment).
 on:
   workflow_dispatch:

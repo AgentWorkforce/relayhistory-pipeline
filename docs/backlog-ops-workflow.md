@@ -752,11 +752,18 @@ before anything else, even while executes are dormant.
 
 ## Admission quiet (admission-quiet-dry)
 
-**Purpose.** The read-only proof that a scope of 1 to 64 orgs has drained after its ingest-admission stop, before the
-catch-up of the direct-S3 chain (step 2 of the two-phase cutover). It replaces the manual database check; the cohort
-runner dispatches it through this workflow. It writes nothing anywhere and binds no run of this workflow. The tool is
-`scripts/admission-quiet.ts` (`src/session-ingest/admission-quiet.ts`); the stop checks are
+**Purpose.** A **point-in-time quiet observation** of a scope of 1 to 64 orgs after its ingest-admission stop, before
+the catch-up of the direct-S3 chain (step 2 of the two-phase cutover). It automates the manual queue-drained check;
+the cohort runner dispatches it through this workflow. It writes nothing anywhere and binds no run of this workflow.
+The tool is `scripts/admission-quiet.ts` (`src/session-ingest/admission-quiet.ts`); the stop checks are
 `src/session-ingest/admission-stop.ts`.
+
+**What it is not.** It is not a cutover fence. No finite set of snapshots can prove that a writer on an older Worker
+version has finished, and this mode does not fence pre-stop writers. The durable producer fence is the per-org
+fence-authority marker that the chain writes next (`marker-dry` and `marker-execute`), together with
+`marker-execute`'s own attestations. A PASS means "quiet was observed over the window" and nothing more; the runner
+must treat it that way and must not read it as "drained forever". The receipt says so: `gate: "quiet_observation"`,
+and a `guarantee` naming what was observed (below).
 
 **Inputs.** The `admission-quiet-dry` mode, the exact `main` sha, no `confirmation`, and:
 
@@ -798,7 +805,7 @@ readback's `createdOn`: the creation time of the deployment whose single version
 redacts the stop list to a count, and the readback records only a hash of the whole profile, which this workflow
 cannot recompute (it holds neither the profile's protected variables nor the full stop list). A per-org digest in a
 public artifact would let anyone holding an org id test whether it is stopped. So right before the tool starts, and
-again after the tool exits (after SQL 3), the credential step:
+again after the tool exits (after LIST 3), the credential step:
 
 - reads the live ingest Worker through the readback's own read-only path (its current deployment, which must have one
   version at 100%, and that version's bindings) and refuses unless the deployment and version are still the
@@ -818,82 +825,89 @@ cohort runner deploys the next cohort's stop, the earlier cohort's quiet proof m
 list must still name the earlier orgs).
 
 **Reads.** The tool observes in this order: **SQL 1** at T0 = max(now, stop_at + 60 s), **LIST 1**, the quiet window,
-**SQL 2**, **LIST 2**, **SQL 3**. SQL 2 starts no earlier than `quiet_seconds` after SQL 1's snapshot **completed**. The
-tool records each read's start (after its connect) and end and the measured gap (`gap_ms`), and refuses a gap under
-`quiet_seconds` (`admission_quiet_gap_short`), so a slow connect or read never shortens the window. Each SQL read opens
-its own connection (30 s connect bound, `admission_quiet_connect_timeout`; none is held across the window) and runs
-one transaction with a 60 s `statement_timeout` and a 5 s `lock_timeout`: the snapshot's `now()`, then per-org
-aggregates over `sessions.ingest_batches` and `ingest_claim_attempts`, and, in SQL 1 and SQL 2, `ingest_buffer_outbox`
-and `ingest_stage_intents`, each org's rows by an org-leading index. SQL 3 reads only the batches and the attempts.
-Each LIST covers every scoped org's **admission inbox** (`96bulls/.admission-inbox/<org>/` in the transcripts bucket,
-`pendingAdmissions` in `async-admission.ts`) with the dry role. Async admission puts a request in the S3 inbox before
-any SQL claim, so SQL alone cannot see it. Every untombstoned attempt object counts, at any age: there is no clock
-comparison, so an object stamped ahead of the runner's clock still counts. This needs `s3:ListBucket` on the
-transcripts bucket for that prefix, which the read role already has (`marker-dry` lists the same prefix). A listing
-error refuses the run, never skips it (`admission_quiet_inbox_unauthorized` when the role cannot list,
-`admission_quiet_inbox_<code>` otherwise). A database error refuses with a closed code (`sqlstate_<code>`,
+**SQL 2**, **LIST 2**, **SQL 3**, **LIST 3**. SQL 2 starts no earlier than `quiet_seconds` after SQL 1's snapshot
+**completed**. The tool records each SQL read's start (after its connect) and end and the measured gap (`gap_ms`), and
+refuses a gap under `quiet_seconds` (`admission_quiet_gap_short`), so a slow connect or read never shortens the
+window. All three SQL reads are the same full read. Each opens its own connection (30 s connect bound,
+`admission_quiet_connect_timeout`; none is held across the window) and runs one transaction with a 45 s
+`statement_timeout` and a 5 s `lock_timeout`: the snapshot's `now()`, then per-org aggregates over
+`sessions.ingest_batches`, `ingest_claim_attempts`, `ingest_buffer_outbox` and `ingest_stage_intents`, each org's rows
+by an org-leading index. Each LIST covers every scoped org's **admission inbox** (`96bulls/.admission-inbox/<org>/` in
+the transcripts bucket, `pendingAdmissions` in `async-admission.ts`) with the dry role. Async admission puts a request
+in the S3 inbox before any SQL claim, so SQL alone cannot see it. Every untombstoned attempt object counts, at any age:
+there is no clock comparison, so an object stamped ahead of the runner's clock still counts. This needs
+`s3:ListBucket` on the transcripts bucket for that prefix, which the read role already has (`marker-dry` lists the same
+prefix). A listing error refuses the run, never skips it (`admission_quiet_inbox_unauthorized` when the role cannot
+list, `admission_quiet_inbox_<code>` otherwise). A database error refuses with a closed code (`sqlstate_<code>`,
 `admission_quiet_*` or `internal_error`). The run must finish within the settle wait plus `quiet_seconds` plus 15
 minutes (`admission_quiet_budget`), and the tool step has a hard 50-minute timeout for this mode.
 
-**Why SQL 2, LIST 2, SQL 3 close the admission handoff.** An async admission is an inbox object first, then a claim in
-SQL (a claim attempt row, and a batch row or its claim), and only after its outcome a tombstone. Consider an admission
-whose SQL write is not yet in SQL 2's snapshot and whose inbox object existed before LIST 2. If the object was still
-pending at LIST 2, LIST 2 counts it. If it was already tombstoned, its claim committed before the tombstone, and so
-before LIST 2, so SQL 3 (taken after LIST 2) sees it: a new batch claim, or a new attempt row, changes the sets
-against SQL 1 and SQL 2. An object created after LIST 2 is an admission after the proof ended, which the stop checks
-cover. SQL 1 needs no such guard: anything it misses appears in SQL 2 or SQL 3 as a change against it. A refused
-admission that never claimed wrote no SQL and admitted nothing.
+**What the order covers.** An async admission is an inbox object first, then a claim in SQL (a claim attempt row, and a
+batch row or its claim), and only after its outcome a tombstone. An admission whose inbox object existed before
+LIST 2 is either still pending at LIST 2 (counted), or already tombstoned. If tombstoned, its claim committed before
+LIST 2, so SQL 3 sees it as a change against SQL 1 and SQL 2. LIST 3 moves the **boundary of the observation to the
+end of the run**: anything still pending then fails. An admission whose object appeared after LIST 2 and that was
+claimed and tombstoned before LIST 3 is not observed. That is the limit of a point-in-time observation; the stop
+checks and the marker are what prevent it. A refused admission that never claimed wrote no SQL and admitted nothing.
 
 **Hold time.** A dispatch holds the `guarded-session-schema-production` concurrency group from the moment it is
 queued until the operate job ends. That covers the gate job (about 2 minutes), any wait for the environment's
 approval, the operate job's setup (about 1 minute), and the tool step. The tool step takes up to 1 minute of settle,
-SQL 1 and LIST 1, `quiet_seconds` (10 minutes by default, 30 at most), SQL 2, LIST 2, SQL 3 and the stop checks: typically `quiet_seconds`
+SQL 1 and LIST 1, `quiet_seconds` (10 minutes by default, 30 at most), SQL 2, LIST 2, SQL 3, LIST 3 and the stop checks: typically `quiet_seconds`
 plus 2 to 3 minutes, and at most 50 minutes. Every other guarded operator queues behind it for that long.
 
 **Verdict.** A **finisher** is a batch claimed before stop_at whose commit, outbox row and stage intents all date from
-before stop_at + 60 s (the settle window: the stopping version's in-flight requests). Commit visibility is judged by
-the persisted committed **set** across snapshots (each committed batch's key, state and `committed_at`), never by
-comparing `committed_at` (a transaction-start time) with a snapshot time. Per org, PASS only when all of these hold
-(the first failing one is the org's `reason`):
+before stop_at + 60 s (the settle window: the stopping version's in-flight requests). A batch is **stale** when it was
+claimed before stop_at − 24 h (a fixed cutoff, so the three reads compare), and **recent** otherwise. Commit visibility
+is judged by the persisted committed **set** across snapshots (each committed batch's key, state and `committed_at`),
+never by comparing `committed_at` (a transaction-start time) with a snapshot time. Per org, PASS only when all of
+these hold (the first failing one is the org's `reason`):
 
 | Rule | Field(s) | Fails with |
 | --- | --- | --- |
 | No batch claimed at or after stop_at (any of the three reads) | `claims_after_stop` = 0 | `claim_after_stop` |
 | Every batch committed at or after stop_at was claimed before it | `commits_after_stop` = `inflight_finishers` | `commit_after_stop` |
 | No batch claimed before stop_at committed at or after stop_at + 60 s (a resume, not an in-flight finisher) | `late_finishers` = 0 | `finisher_late` |
-| The committed set is identical in SQL 1, SQL 2 and SQL 3 (a commit visible only after SQL 1 fails, whatever its `committed_at`) | `committed_same` | `commit_after_read1` |
-| No pending admission inbox object at LIST 1 or LIST 2 | `inbox_r1` = `inbox_r2` = 0 | `inbox_pending` |
+| No stale batch shows activity after stop_at: a commit, an outbox row or stage intent created after stop_at (any read), or a change in its claim-attempt set across the reads | `stale_active` = 0, `stale_attempts_same` | `stale_batch_active` |
+| The committed set is identical in all three reads (a commit visible only after SQL 1 fails, whatever its `committed_at`) | `committed_same` | `commit_after_read1` |
+| No pending admission inbox object at LIST 1, LIST 2 or LIST 3 | `inbox_r1` = `inbox_r2` = `inbox_r3` = 0 | `inbox_pending` |
 | The batch set (key, state, `claimed_at`, `committed_at`) is identical in all three reads | `batches_same` | `batches_moved` |
-| The outbox row set (key, `created_at`) is identical in SQL 1 and SQL 2 | `outbox_same` | `outbox_moved` |
-| The stage intent set (`stage_token`, `created_at`) is identical in SQL 1 and SQL 2 | `stage_same` | `stage_moved` |
+| The outbox row set (key, `created_at`) is identical in all three reads | `outbox_same` | `outbox_moved` |
+| The stage intent set (`stage_token`, `created_at`) is identical in all three reads | `stage_same` | `stage_moved` |
 | The claim attempt set (`claim_token`) is identical in all three reads | `attempts_same` | `attempts_moved` |
-| No outbox row or stage intent created at or after stop_at, except a finisher's created before stop_at + 60 s | `activity_after_stop` = 0 | `activity_after_stop` |
-| No batch claimed in the last 24 h is still uncommitted (SQL 2) | `uncommitted_recent` = 0 | `uncommitted_recent` |
+| No outbox row or stage intent created at or after stop_at, except a finisher's created before stop_at + 60 s (any read) | `activity_after_stop` = 0 | `activity_after_stop` |
+| No recent batch is still uncommitted (SQL 3) | `uncommitted_recent` = 0 | `uncommitted_recent` |
 
 The sets are compared as a count plus a sum of 64-bit hashes of each row's identity, which catches a row deleted and
-re-inserted between the reads at an equal count. The hashes are compared in the tool and never emitted.
-`stale_uncommitted` (claimed more than 24 h ago, never committed) is reported and never fails. `commits_after_read1` is
-the growth of the committed count after SQL 1, for the reader; the rule is the set. `last_activity_ms` is the latest
+re-inserted between the reads at an equal count. The hashes are compared in the tool and never emitted. A stale
+uncommitted batch with no activity is reported (`stale_uncommitted`) and never fails. `commits_after_read1` is the
+growth of the committed count after SQL 1, for the reader; the rule is the set. `last_activity_ms` is the latest
 claim, commit, outbox or stage time seen. The run's verdict is `pass` only when every org passes.
 
-**Residual: the settle window (`claim_guarantee`).** `ingest_claim_attempts` carries no creation time, and the resume
-path adds an attempt without moving the batch's `claimed_at`. A resume after stop_at that started and finished inside
-the settle window (claim, stage, outbox and commit all before stop_at + 60 s, and all visible at SQL 1) therefore
-looks exactly like an in-flight finisher. Every receipt states this. An org with no finisher has `claim_guarantee:
-"strict"`: nothing read is consistent with any admission after stop_at. An org with finishers has `"settle_window"`:
-no admission after stop_at + 60 s, and none after stop_at beyond what finished inside the window. The summary's
-`claim_guarantee` is `strict` only when every org's is. `finishers_multi_attempt` counts finisher batches with more
-than one claim attempt, for the reader; it does not fail the org, because a retry before the stop looks the same.
+**What a PASS observed (`guarantee`).** Per org, and for the run (the weakest org's):
+
+- `observed_quiet`: no finisher and no stale uncommitted batch was seen.
+- `observed_quiet_settle`: finishers were seen, all inside the settle window. Claim attempts carry no creation time
+  (`ingest_claim_attempts` has none), and the resume path adds an attempt without moving the batch's `claimed_at`. So a
+  resume after stop_at that started and finished inside those 60 s, and was visible by SQL 1, looks exactly like an
+  in-flight finisher.
+- `observed_quiet_with_stale`: stale uncommitted batches were present, inactive while observed.
+
+`finishers_multi_attempt` counts finisher batches with more than one claim attempt, for the reader. It does not fail
+the org, because a retry before the stop looks the same.
 
 **Receipt.** The usual counts-only receipt, with `stop_deploy_run` (the bound deploy's run id) beside `run`, and
-`stop_in_force` (and `stop_refused` when false). Its summary is `{mode: "dry_run", verdict: "pass"|"fail",
-claim_guarantee: "strict"|"settle_window", stop_at, settle_ms, quiet_seconds, read1_start, read1_end, read2_start,
-read2_end, read3_start, read3_end, gap_ms, orgs, org_results: {org_1..org_n}, totals}`, with times in epoch ms. Each
-`org_<i>` is the i-th org of the sorted scope and carries `verdict`, `reason`, `claim_guarantee` and the fields above. `totals` sums them and adds `orgs_pass`, `orgs_fail` and the latest `last_activity_ms`. No org id, key,
+`stop_in_force` (and `stop_refused` when false), and `gate: "quiet_observation"` (also on a refused run). Its summary
+is `{mode: "dry_run", gate: "quiet_observation", verdict: "pass"|"fail", guarantee: "observed_quiet"|
+"observed_quiet_settle"|"observed_quiet_with_stale", stop_at, settle_ms, quiet_seconds, read1_start, read1_end,
+read2_start, read2_end, read3_start, read3_end, gap_ms, orgs, org_results: {org_1..org_n}, totals}`, with times in
+epoch ms. Each `org_<i>` is the i-th org of the sorted scope and carries `verdict`, `reason`, `guarantee` and the
+fields above. `totals` sums them and adds `orgs_pass`, `orgs_fail` and the latest `last_activity_ms`. No org id, key,
 URL, fingerprint or Cloudflare id is ever in the receipt or a log line. The verdict is lowercase because receipts
 admit only lowercase codes. The run is green (exit 0) only on `verdict: "pass"` with `stop_in_force: true`; a fail, a
-refusal or a missing verdict exits 1. Nothing binds an admission-quiet receipt yet
-(`backlog_ops_bound_admission_receipt`): the catch-up still runs on the operator's reading of it.
+refusal or a missing verdict exits 1. A runner reads a green run as "quiet observed", not "drained forever", and goes
+on to the catch-up and then the marker, which is the fence. Nothing binds an admission-quiet receipt yet
+(`backlog_ops_bound_admission_receipt`): the catch-up still runs on the operator's or runner's reading of it.
 
 ## Session presence (presence-dry)
 
