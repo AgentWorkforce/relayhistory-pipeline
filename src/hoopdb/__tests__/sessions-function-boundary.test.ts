@@ -23,6 +23,7 @@ import { ingestClaimSessionsReader } from "../../../scripts/sessions-function-bo
 import { ingestOriginClaimFence, originalBodies as originalOriginFenceBodies } from "../../../scripts/sessions-function-boundary/lanes/ingest-origin-claim-fence.ts";
 import { turnsSelectionOriginGuard } from "../../../scripts/sessions-function-boundary/lanes/turns-selection-origin-guard.ts";
 import { coordinationAdvisoriesIncarnation, originalBodies as originalAdvisoryBodies } from "../../../scripts/sessions-function-boundary/lanes/coordination-advisories-incarnation.ts";
+import { workGroupsEvidenceCatchUp } from "../../../scripts/sessions-function-boundary/lanes/work-groups-evidence-catch-up.ts";
 import type { LaneManifest } from "../../../scripts/sessions-function-boundary/types.ts";
 import { publicationGcOrigin } from "../../../scripts/sessions-function-boundary/lanes/publication-gc-origin.ts";
 import { VERIFIERS } from "../../../scripts/sessions-function-boundary/verifiers.ts";
@@ -110,6 +111,22 @@ describe("unified sessions function-boundary generator", () => {
       "supabase/rollbacks/20261205174330_publication_azure_gc.down.sql",
       "supabase/rollbacks/20261206200000_ingest_bookkeeping_cleanup_pages.down.sql",
     ]);
+  });
+
+  test("runtime-only lanes add only the configured runtime grant, never a static role grant", async () => {
+    const generated = await generate(repo, LANES, VERIFIERS);
+    const signature = "sessions.work_group_evidence_catch_up_v1(integer)";
+    expect(generated.summary.lanes[workGroupsEvidenceCatchUp.lane]).toEqual({ functions: 1, replaces: 0, grants: 0 });
+    const acl = JSON.parse(generated.outputs[ACL_PATH]!).functions as Record<string, string[]>;
+    expect(acl[signature]).toEqual(["<owner>:EXECUTE"]);
+    expect(generated.outputs[GUARDS_PATH]).toContain(`  ${JSON.stringify(signature)},`);
+
+    const invalid = {
+      ...workGroupsEvidenceCatchUp,
+      functions: { [signature]: { secdef: true, grants: [], operatorOnly: true, runtimeOnly: true } },
+    } as LaneManifest;
+    await expect(generate(repo, LANES.map((lane) => lane === workGroupsEvidenceCatchUp ? invalid : lane), VERIFIERS))
+      .rejects.toThrow(/runtimeOnly requires SECURITY DEFINER, no static grants and no operatorOnly/);
   });
 
   test("174329 origin RPCs have exact grants, private bodies stay owner-only, and down quarantines all retained generations", async () => {
