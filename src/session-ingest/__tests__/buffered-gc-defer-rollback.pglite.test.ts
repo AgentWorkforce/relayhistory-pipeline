@@ -21,6 +21,8 @@ const STEP = `upstream:${FILE}`;
 const DOWN = read("supabase/rollbacks/20261208000000_buffered_gc_defer_over_budget.down.sql");
 const HOSTED_EVIDENCE_STEP = "upstream:20261208010000_work_group_hosted_evidence.sql";
 const HOSTED_EVIDENCE_DOWN = read("supabase/rollbacks/20261208010000_work_group_hosted_evidence.down.sql");
+const UNVERIFIED_RECEIPTS_STEP = "upstream:20261208030000_operator_erase_unverified_receipts.sql";
+const UNVERIFIED_RECEIPTS_DOWN = read("supabase/rollbacks/20261208030000_operator_erase_unverified_receipts.down.sql");
 const LOCAL: MigrationProfile = { mode: "local", shim: true, bootstrap: true, verify: false, runtimeRole: "postgres" };
 const CLAIM = "sessions.ingest_buffer_gc_claim(jsonb)";
 const PREIMAGE = "897cf68a127dc331dfbf2170aae11a1405d515641349ae5ba30092bdc0fdfcfc";
@@ -64,11 +66,12 @@ test("defer migration: exact body, kept catalog identity, sentinel, checksum-pin
   expect(up.prosrc).toContain("'deferred',v_deferred");
   expect(await applied()).toBe(true);
   expect(await appliedDigest()).toBe(digest);
-  // Hosted evidence is newer and must come off before this checksum-pinned
+  // Hosted evidence and the erase receipts step are newer and must come off before this checksum-pinned
   // down. The migrator will restore both steps in timestamp order below.
   expect((await db.query<{ name: string }>(
     `SELECT name FROM ${ledger} WHERE name LIKE 'upstream:%' AND name COLLATE "C" > $1 ORDER BY name`, [STEP],
-  )).rows).toEqual([{ name: HOSTED_EVIDENCE_STEP }]);
+  )).rows).toEqual([{ name: HOSTED_EVIDENCE_STEP }, { name: UNVERIFIED_RECEIPTS_STEP }]);
+  await db.exec(UNVERIFIED_RECEIPTS_DOWN);
   await db.exec(HOSTED_EVIDENCE_DOWN);
   expect((await db.query<{ n: number }>(`SELECT count(*)::int n FROM ${ledger} WHERE name LIKE 'upstream:%' AND name COLLATE "C" > $1`, [STEP])).rows[0]!.n).toBe(0);
 
@@ -120,6 +123,8 @@ test("defer migration: exact body, kept catalog identity, sentinel, checksum-pin
   expect(await applied()).toBe(true);
   expect((await db.query<{ name: string }>(`SELECT name FROM ${ledger} WHERE name=$1`, [HOSTED_EVIDENCE_STEP])).rows)
     .toEqual([{ name: HOSTED_EVIDENCE_STEP }]);
+  expect((await db.query<{ name: string }>(`SELECT name FROM ${ledger} WHERE name=$1`, [UNVERIFIED_RECEIPTS_STEP])).rows)
+    .toEqual([{ name: UNVERIFIED_RECEIPTS_STEP }]);
 
   async function refuses_after_down() {
     const result = await failure(db.exec(DOWN));

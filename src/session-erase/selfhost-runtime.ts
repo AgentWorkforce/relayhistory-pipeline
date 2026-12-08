@@ -15,6 +15,7 @@ import { INBOX_NAMESPACE } from "../session-ingest/async-admission.ts";
 import { INBOX_UPLOAD_NAMESPACE } from "../session-ingest/upload-inbox-contract.ts";
 import { assertNoExpiryUnderRoot, assertSentinelEncryption, eraseDiscoveredSessionBytes, SessionEraseRefused, type SummarySentinelPort } from "./selfhost-eraser.ts";
 import { azureEraseConfig, sessionEraseConfig as bytesConfig, sessionEraseS3Credentials } from "./selfhost-eraser-main.ts";
+import { eraseUnverifiedOutcomeEnabled, eraseWorkerTransitionExpected } from "./flags.ts";
 import { eraserRoleCredentials, refuseAwsRoleOnAzure, sessionEraseOpenSearchAuth, sessionEraseRole, sessionEraseS3Auth } from "./aws-role.ts";
 import type { AwsCredentials } from "../../packages/object-store/src/sigv4.ts";
 import { sessionEraseWorker, sqlDecisionRecordsErase, sqlEraseLedger, sqlSessionWriteGuard, type EraseDecisionRecordsPort, type EraseSearchPort, type EraseStoreIdentity, type EraseWork } from "./runtime.ts";
@@ -264,13 +265,20 @@ export async function buildSelfhostEraseRuntime(input: {
     "ingest_operator_runtime_write_finish(text,text,uuid)", "ingest_operator_runtime_write_failed(text,text,uuid)", "ingest_operator_runtime_next(uuid)", "ingest_operator_runtime_authorize(text,text,text,text,uuid)",
     "ingest_operator_runtime_release(text,text,text,text,uuid)", "ingest_operator_erase_receipt(text,text,text,text)",
     "ingest_operator_runtime_purge(text,text,text,text,uuid)", "ingest_operator_runtime_step(text,text,text,text,uuid,text,text,bigint,text)"];
+  // Design rev 7 cut 1 (20261208030000): admission, the unverified record and the sweep, on both stores.
+  required.push("operator_erase_admission_v1(boolean)", "ingest_operator_sweep_claim(uuid,text,text)",
+    "ingest_operator_sweep_settle(text,text,text,text,integer,uuid,text,bigint,text)",
+    azure ? "ingest_operator_runtime_record_unverified_azure(text,text,text,text,uuid,text,text,boolean)"
+      : "ingest_operator_runtime_record_unverified(text,text,text,text,uuid,boolean)");
   // Enabled decision records without their erase function would leave erased sessions' evidence.
   if (env.SUMMARY_DECISION_RECORDS_ENABLED === "true") required.push(azure ? "relayfacts_evidence_erase_session_azure_v1(text,text,text,text,uuid,text,text)" : "relayfacts_evidence_erase_session_v1(text,text,text,text,uuid)");
   const ready = await run("SELECT bool_and(to_regprocedure(fn) IS NOT NULL AND has_function_privilege(current_user,to_regprocedure(fn),'EXECUTE')) ready FROM unnest($1::text[]) fn", [required.map(fn => `sessions.${fn}`)]);
   if (ready.rows[0]?.ready !== true) throw Error("96bulls: operator erase runtime migration and grants required");
   const identity = eraseStoreIdentity(env, input.keyRoot);
   const decisionRecords = decisionRecordsErasePort(env, run, identity);
-  const ledger = sqlEraseLedger(run, identity);
+  // Design rev 7 cut 1: admission policy from the deployment (both default off; parsed strictly).
+  const ledger = sqlEraseLedger(run, identity,
+    { unverifiedOutcome: eraseUnverifiedOutcomeEnabled(env), expectTransition: eraseWorkerTransitionExpected(env) });
   const guard = sqlSessionWriteGuard(run);
   if (!input.bytesEnabled) return { service: ledger, withSessionWrites: guard, start() {}, close: async () => {} };
   // Holding the consumer's search lock needs one connection while lease/purge RPCs use another.

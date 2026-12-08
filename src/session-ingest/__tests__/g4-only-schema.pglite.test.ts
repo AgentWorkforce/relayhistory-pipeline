@@ -288,6 +288,8 @@ describe("G4-only schema: the post-G4 objects are absent", () => {
       // column or grant.
       "20261208000000_buffered_gc_defer_over_budget.sql",
       "20261208010000_work_group_hosted_evidence.sql",
+      // Operator erase install mode, receipt classes and sweep: post-G4 erase receipts only.
+      "20261208030000_operator_erase_unverified_receipts.sql",
     ]);
     expect(() => migrationFiles(REPO_ROOT, "20261105043800_typo.sql")).toThrow(/names no migration/);
     expect(OBJECTS.newFunctions.length).toBeGreaterThan(30);

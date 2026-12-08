@@ -2754,6 +2754,13 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
     // and both later steps keep 213000's down fail-closed until their own turn.
     const workGroupHostedEvidence = "upstream:20261208010000_work_group_hosted_evidence.sql";
     const GC_DEFER = "upstream:20261208000000_buffered_gc_defer_over_budget.sql";
+    // 20261208030000 (operator erase receipts) is newest of all: it comes off first, and hosted
+    // evidence's down refuses (55000) while it is applied.
+    const unverifiedReceipts = "upstream:20261208030000_operator_erase_unverified_receipts.sql";
+    expect(await names()).toContain(unverifiedReceipts);
+    expect((await failure(rollback("20261208010000_work_group_hosted_evidence.down.sql")))?.code).toBe("55000");
+    await rollback("20261208030000_operator_erase_unverified_receipts.down.sql");
+    expect(await names()).not.toContain(unverifiedReceipts);
     expect(await names()).toContain(workGroupHostedEvidence);
     expect(await names()).toContain(GC_DEFER);
     expect((await failure(rollback("20261206213000_session_claim_analysis_coverage.down.sql")))?.code).toBe("55000");

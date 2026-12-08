@@ -16,6 +16,24 @@ export interface EraseLedger extends SessionEraseService {
   release(work: EraseWork, lease: string): Promise<void>;
   purge(work: EraseWork, lease: string): Promise<void>;
   step(work: EraseWork, lease: string, artifact: ArtifactKey, state: "done" | "pending" | "not_applicable" | "failed_retryable", count: number, code?: string): Promise<void>;
+  /**
+   * Design rev 7 cut 1 (20261208030000): the install mode and admission. Throws SessionEraseServiceError when
+   * admission is refused (unverified outcome disabled on a worker-transition install, worker history on a
+   * preexisting one, or the deployment expectation and the DB mode disagree). Returns the mode.
+   */
+  admission(): Promise<"preexisting" | "worker_transition">;
+  /** worker_transition only: records erased_unverified (legacy residual unverified) after every stage is done. */
+  recordUnverified(work: EraseWork, lease: string): Promise<void>;
+  /** Claims one due re-verify sweep pass for this store, or null. */
+  sweepClaim(lease: string): Promise<SweepPass | null>;
+  sweepSettle(pass: SweepPass, outcome: { lateObjects: number } | { errorCode: string }): Promise<void>;
+}
+export interface SweepPass extends EraseWork { requestId: string; passNo: number; leaseToken: string }
+export interface EraseAdmissionPolicy {
+  /** SESSION_ERASE_UNVERIFIED_OUTCOME=1: compatible Control and Web are deployed. */
+  unverifiedOutcome: boolean;
+  /** SESSION_ERASE_WORKER_TRANSITION=1: the chart expects the pilot worker transition (survives a DB restore). */
+  expectTransition: boolean;
 }
 const params = (key: EraseKey) => [key.orgId, key.workspaceId, key.source, key.sessionId];
 const fn = {
@@ -23,11 +41,14 @@ const fn = {
   authorize: "ingest_operator_runtime_authorize", release: "ingest_operator_runtime_release", purge: "ingest_operator_runtime_purge",
   step: "ingest_operator_runtime_step", writeBegin: "ingest_operator_runtime_write_begin", writeFinish: "ingest_operator_runtime_write_finish", writeFailed: "ingest_operator_runtime_write_failed",
   decisionEvidenceErase: "relayfacts_evidence_erase_session_v1",
+  admission: "operator_erase_admission_v1", recordUnverified: "ingest_operator_runtime_record_unverified",
+  sweepClaim: "ingest_operator_sweep_claim", sweepSettle: "ingest_operator_sweep_settle",
 } as const;
 const azureFn = {
   begin: "ingest_operator_runtime_begin_azure", next: "ingest_operator_runtime_next_azure",
   authorize: "ingest_operator_runtime_authorize_azure", release: "ingest_operator_runtime_release_azure", purge: "ingest_operator_runtime_purge_azure",
   step: "ingest_operator_runtime_step_azure", decisionEvidenceErase: "relayfacts_evidence_erase_session_azure_v1",
+  recordUnverified: "ingest_operator_runtime_record_unverified_azure",
 } as const;
 function namespace(identity?: EraseStoreIdentity): string | undefined {
   const value = identity?.storageNamespaceSha256;
@@ -76,13 +97,45 @@ export function sqlSessionWriteGuard(run: SqlRun): SessionWriteGuard {
   };
 }
 
-export function sqlEraseLedger(run: SqlRun, configuredIdentity: EraseStoreIdentity): EraseLedger {
+export function sqlEraseLedger(run: SqlRun, configuredIdentity: EraseStoreIdentity,
+  policy: EraseAdmissionPolicy = { unverifiedOutcome: false, expectTransition: false }): EraseLedger {
   const identity = Object.freeze({ ...configuredIdentity });
   const digest = namespace(identity);
+  const admission = async (): Promise<"preexisting" | "worker_transition"> => {
+    const value = await call(run, fn.admission, [policy.unverifiedOutcome]);
+    const mode = value && typeof value === "object" ? (value as { mode?: unknown }).mode : undefined;
+    if (mode !== "preexisting" && mode !== "worker_transition") throw new SessionEraseServiceError();
+    // The deployment expectation lives outside the DB: a restored or not-yet-cut-over DB (expected, absent) and
+    // rolled-back values (present, not expected) both refuse before any fence or completion.
+    if ((mode === "worker_transition") !== policy.expectTransition) throw new SessionEraseServiceError("unsupported_storage");
+    return mode;
+  };
   const bound = (name: "authorize" | "release" | "purge" | "step", values: unknown[]) =>
     call(run, digest === undefined ? fn[name] : azureFn[name], digest === undefined ? values : [...values, digest, identity.storeRef]);
   return {
+    admission,
+    async recordUnverified(work, lease) {
+      await call(run, digest === undefined ? fn.recordUnverified : azureFn.recordUnverified,
+        digest === undefined ? [...params(work), lease, policy.unverifiedOutcome]
+          : [...params(work), lease, digest, identity.storeRef, policy.unverifiedOutcome]);
+    },
+    async sweepClaim(lease) {
+      const value = await call(run, fn.sweepClaim, [lease, identity.storeRef, digest ?? null]);
+      if (value === null) return null;
+      const pass = value as SweepPass & { sessionIds: unknown };
+      for (const field of ["orgId", "workspaceId", "source", "sessionId", "requestId", "bucket", "keyRoot", "storeRef"] as const)
+        if (typeof pass[field] !== "string" || !pass[field]) throw new SessionEraseServiceError();
+      if (!Number.isSafeInteger(pass.passNo) || pass.leaseToken !== lease || !Array.isArray(pass.sessionIds) || !pass.sessionIds.length
+        || pass.sessionIds.length > 256 || pass.sessionIds.some(id => typeof id !== "string" || !id)) throw new SessionEraseServiceError();
+      if ((pass.storageNamespaceSha256 ?? undefined) !== digest) throw new SessionEraseServiceError("unsupported_storage");
+      return { ...pass, storageNamespaceSha256: pass.storageNamespaceSha256 ?? undefined } as SweepPass;
+    },
+    async sweepSettle(pass, outcome) {
+      await call(run, fn.sweepSettle, [...params(pass), pass.passNo, pass.leaseToken, "lateObjects" in outcome ? "done" : "failed",
+        "lateObjects" in outcome ? outcome.lateObjects : null, "errorCode" in outcome ? outcome.errorCode : null]);
+    },
     async erase(key: EraseKey, request: SessionEraseRequest) {
+      await admission();
       const values = [...params(key), request.requestId, request.actor.kind, request.actor.id, identity.bucket, identity.keyRoot, identity.storeRef];
       const r = erasureReceipt(await call(run, digest === undefined ? fn.begin : azureFn.begin,
         digest === undefined ? values : [...values, digest]), key);
@@ -156,8 +209,12 @@ export function sessionEraseWorker(options: EraseWorkerOptions) {
   const log = options.log ?? (() => {});
   let timer: ReturnType<typeof setInterval> | undefined;
   let running: Promise<boolean> | undefined;
-  const runOnce = async (): Promise<boolean> => {
+  const runOnce = async (): Promise<boolean | "refused"> => {
     const lease = crypto.randomUUID();
+    // Every scan re-checks admission (mode, deployment expectation, unverified-outcome gate) before any lease.
+    let mode: "preexisting" | "worker_transition";
+    try { mode = await ledger.admission(); }
+    catch { log({ event: "operator_session_erase_tick", outcome: "admission_refused" }); return "refused"; }
     const work = await ledger.next(lease);
     if (!work) return false;
     let artifact: ArtifactKey = "transcriptObjects";
@@ -199,6 +256,12 @@ export function sessionEraseWorker(options: EraseWorkerOptions) {
       // buffered rows or history authority; the object-store absence check also passed above.
       for (const name of ["stagedObjects", "bufferedBatches", "bufferedRows", "historyDerivedObjects"] as const)
         await ledger.step(work, lease, name, "not_applicable", 0);
+      if (mode === "worker_transition") {
+        // Legacy residual unverified (owner option 2): never completed; the bounded sweep is scheduled atomically.
+        await ledger.recordUnverified(work, lease);
+        log({ event: "operator_session_erase_pass", outcome: "erased_unverified" });
+        return true;
+      }
       log({ event: "operator_session_erase_pass", outcome: "verified" });
       return true;
     } catch (error) {
@@ -210,9 +273,44 @@ export function sessionEraseWorker(options: EraseWorkerOptions) {
       return true;
     } finally { await ledger.release(work, lease).catch(() => {}); }
   };
+  /**
+   * One re-verify sweep pass (legacy residual unverified receipts only; operational cleanup, never verification).
+   * Re-runs the byte erase (lock-first sentinels, purge of non-sentinel versions) and the search erase over the
+   * receipt's recorded scope only. The pass lease is 15 minutes; work stops before it lapses, and a stale settle
+   * is refused by SQL.
+   */
+  const sweepOnce = async (): Promise<boolean> => {
+    const lease = crypto.randomUUID();
+    const pass = await ledger.sweepClaim(lease);
+    if (!pass) return false;
+    const deadline = Date.now() + 14 * 60_000;
+    const authorize = async () => { if (Date.now() > deadline) throw new ErasePending(); };
+    try {
+      if (pass.bucket !== identity.bucket || pass.keyRoot !== identity.keyRoot || pass.storeRef !== identity.storeRef
+        || pass.storageNamespaceSha256 !== identity.storageNamespaceSha256) throw new SessionEraseServiceError("unsupported_storage");
+      let late = 0;
+      for (const sessionId of pass.sessionIds) {
+        await authorize();
+        const result = await options.bytes.erase({ orgId: pass.orgId, workspaceId: pass.workspaceId, source: pass.source, sessionId }, authorize);
+        late += result.versionsDeleted;
+        if (!result.verified) throw new ErasePending();
+      }
+      await options.searchLock(pass, async () => { await authorize(); await options.search.erase(pass, pass.sessionIds); });
+      await ledger.sweepSettle(pass, { lateObjects: late });
+      log({ event: "operator_session_erase_sweep", outcome: late > 0 ? "late_objects" : "clean", count: late });
+    } catch (error) {
+      const code = error instanceof ErasePending ? "sweep_incomplete"
+        : error instanceof SessionEraseServiceError && error.code === "unsupported_storage" ? "unsupported_storage" : "sweep_step_failed";
+      await ledger.sweepSettle(pass, { errorCode: code }).catch(() => {});
+      log({ event: "operator_session_erase_sweep", outcome: "failed", code });
+    }
+    return true;
+  };
   const scan = (): Promise<boolean> => {
     if (running) return running;
-    running = runOnce().catch(() => { log({ event: "operator_session_erase_tick", outcome: "unavailable" }); return false; })
+    // A refused admission (mode, deployment expectation or outcome gate) stops the sweep too: fail closed.
+    running = runOnce().then(async (worked) => worked === "refused" ? false : worked || await sweepOnce())
+      .catch(() => { log({ event: "operator_session_erase_tick", outcome: "unavailable" }); return false; })
       .finally(() => { running = undefined; });
     return running;
   };

@@ -139,6 +139,7 @@ describe("20261206213000 session claim analysis coverage", () => {
     const rollbackDb = await migrated();
     try {
       // Full-tree sequence: hosted evidence is newest, then buffered GC defer.
+      await rollbackDb.exec(sqlFile("supabase/rollbacks/20261208030000_operator_erase_unverified_receipts.down.sql"));
       await rollbackDb.exec(sqlFile("supabase/rollbacks/20261208010000_work_group_hosted_evidence.down.sql"));
       await rollbackDb.exec(sqlFile("supabase/rollbacks/20261208000000_buffered_gc_defer_over_budget.down.sql"));
       await rollbackDb.exec(DOWN);
