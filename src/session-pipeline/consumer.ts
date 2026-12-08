@@ -88,6 +88,15 @@ export interface ConsumerDeps {
    */
   searchDebounceSeconds?: number;
   /**
+   * Absent by default (SESSION_PIPELINE_LOW_PRIORITY_QUEUE_URL, and only for a batch from the live queue): hand a
+   * superseded scope's passes to the low-priority queue. A scope is superseded when every event of it in the batch
+   * names a manifest ETag that is no longer the one the pointer stage just read: the manifest was rewritten after
+   * the event, so the rewrite's own event follows on the live queue and runs the pass there if it is the latest.
+   * Its pointer is still written here; only the large-read route, search and replay passes move. A failed send
+   * keeps the scope on the live lane. Absent: exactly the previous behavior.
+   */
+  lowPriority?: (manifestKey: string) => Promise<void>;
+  /**
    * Absent by default (INGEST_BUFFERED_SEARCH_FEED=on only): a buffered-stage object event
    * (`…/buffered-batches/v1/…`) feeds that stage into the search index instead of reaching the
    * pointer stage, which ignores such keys anyway. Absent: exactly the previous behavior.
@@ -200,13 +209,29 @@ function requeueCovered(requeue: NonNullable<ConsumerDeps["requeue"]>, key: stri
 const scopeId = (s: SessionScope) => JSON.stringify([s.orgId, s.workspaceId, s.harness, s.sessionId]);
 /** The later of two debounce marks (fixed-width UTC, so the string order is the time order). */
 const laterMark = (a: string | undefined, b: string | undefined) => (a === undefined ? b : b === undefined || a >= b ? a : b);
+const bareEtag = (etag: string) => etag.trim().replace(/^W\//, "").replace(/^"|"$/g, "");
+
+/**
+ * The event is an S3 notification (it carries S3's sequencer) naming a manifest version that is no longer current:
+ * both ETags are known, for the same key, and differ. Never superseded: a delete (no ETag), and every pipeline
+ * reconcile body (busy requeue, scheduled reconcile, low-lane handoff), which has no sequencer even when the
+ * scheduled reconcile gives it an ETag, so the safety net always runs on the lane it was sent to.
+ */
+export function supersededEvent(event: LandedEvent, outcome: { manifestKey: string; etag?: string }): boolean {
+  if (!event.sequencer || !event.etag || !outcome.etag || outcome.manifestKey !== event.key) return false;
+  const a = bareEtag(event.etag), b = bareEtag(outcome.etag);
+  return a !== "" && b !== "" && a !== b;
+}
 
 export async function processBatch(records: readonly QueueRecord[], deps: ConsumerDeps): Promise<BatchResponse> {
   const failed = new Set<string>();
   const now = deps.now ?? Date.now;
   const messages = new Map<string, Message>();
+  // `event` is the sequencer winner (what the pointer stage sees); `events` is every event coalesced for the key,
+  // because the low-priority decision must not depend on which one won (a key-only or current reconcile body
+  // has no sequencer and loses to any sequenced S3 event, yet keeps the pass live).
   // Per key, for the search debounce: `fresh` when any event is not a debounced requeue; `debouncedAt` the latest mark.
-  const byKey = new Map<string, { event: LandedEvent; messageIds: string[]; covered: Covered; fresh: boolean; debouncedAt?: string }>();
+  const byKey = new Map<string, { event: LandedEvent; events: LandedEvent[]; messageIds: string[]; covered: Covered; fresh: boolean; debouncedAt?: string }>();
   for (const record of records) {
     // Events carry the provider of the Locker the pointer stage reads from (s3 on the
     // Lambda, LOCKER_PROVIDER on self-host), which is what the row's storage_provider records.
@@ -225,9 +250,10 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
       if (!held) {
         const covered: Covered = { unknown: false };
         cover(covered, event);
-        byKey.set(event.key, { event, messageIds: [record.messageId], covered, fresh: event.debouncedAt === undefined, ...(event.debouncedAt ? { debouncedAt: event.debouncedAt } : {}) });
+        byKey.set(event.key, { event, events: [event], messageIds: [record.messageId], covered, fresh: event.debouncedAt === undefined, ...(event.debouncedAt ? { debouncedAt: event.debouncedAt } : {}) });
       } else {
         held.messageIds.push(record.messageId);
+        held.events.push(event);
         cover(held.covered, event);
         if (sequencerAfter(event.sequencer, held.event.sequencer)) held.event = event;
         if (event.debouncedAt === undefined) held.fresh = true;
@@ -236,8 +262,9 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
     }
   }
 
-  const scopes = new Map<string, { scope: SessionScope; messageIds: string[]; manifestKey: string; covered: Covered; fresh: boolean; urgent: boolean; debouncedAt?: string }>();
-  for (const { event, messageIds, covered, fresh, debouncedAt } of byKey.values()) {
+  // `current`: some event of the scope in this batch names the manifest version the pointer stage read.
+  const scopes = new Map<string, { scope: SessionScope; messageIds: string[]; manifestKey: string; covered: Covered; fresh: boolean; urgent: boolean; current: boolean; debouncedAt?: string }>();
+  for (const { event, events, messageIds, covered, fresh, debouncedAt } of byKey.values()) {
     const started = Date.now();
     if (deps.bufferedFeed && isBufferedStageKey(event.key)) {
       // KEEP-UP. A delete event is a GC removal: index-row deletes are their own lane, so it is a no-op here.
@@ -305,16 +332,34 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
       const keyFresh = fresh || outcome.status !== "unchanged";
       // A removed or moved manifest is never debounced: its rows leave the index on the next pass, not a window later.
       const urgent = outcome.status === "deleted" || outcome.status === "moved";
+      // Superseded only when EVERY event coalesced for the key is (a key-only or current one keeps the pass live).
+      const current = !events.every((e) => supersededEvent(e, outcome));
       if (held) {
         held.messageIds.push(...messageIds);
         merge(held.covered, covered);
         if (keyFresh) held.fresh = true;
         if (urgent) held.urgent = true;
+        held.current ||= current;
         held.debouncedAt = laterMark(held.debouncedAt, debouncedAt);
-      } else scopes.set(id, { scope: outcome.scope, messageIds: [...messageIds], manifestKey: outcome.manifestKey, covered: { ...covered }, fresh: keyFresh, urgent, ...(debouncedAt ? { debouncedAt } : {}) });
+      } else scopes.set(id, { scope: outcome.scope, messageIds: [...messageIds], manifestKey: outcome.manifestKey, covered: { ...covered }, fresh: keyFresh, urgent, current, ...(debouncedAt ? { debouncedAt } : {}) });
     } catch (error) {
       log.error("pointer index failed", { stage: "session-indexed", ...errorFields(error), duration_ms: Date.now() - started });
       for (const id of messageIds) failed.add(id);
+    }
+  }
+
+  // The low-priority lane: a superseded scope's passes move there (ConsumerDeps.lowPriority); its messages are done here.
+  if (deps.lowPriority && (deps.search || deps.replay)) {
+    for (const [id, { scope, messageIds, manifestKey, current }] of scopes) {
+      if (current || messageIds.every((m) => failed.has(m))) continue;
+      try {
+        await deps.lowPriority(manifestKey);
+        scopes.delete(id);
+        log.info("search index superseded, moved to low priority", { stage: "search-index", org_id: scope.orgId, session_id: scope.sessionId, reason: "superseded" });
+      } catch (error) {
+        // Never worse than before: the pass runs here, on the live lane.
+        log.warn("low priority handoff failed", { stage: "search-index", org_id: scope.orgId, session_id: scope.sessionId, ...errorFields(error) });
+      }
     }
   }
 
