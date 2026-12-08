@@ -1,14 +1,15 @@
 /**
- * Native two-session proof for the hosted-evidence trusted-pointer lane. The
- * catch-up discovers two members, pauses while inserting the first wake, and
- * a second connection tombstones the other pointer and directory row. The
- * second member must be revalidated after the tombstone commits and must not
- * recreate its erased identifier in the durable queue.
+ * Native concurrency proofs for hosted evidence: trusted-pointer catch-up
+ * versus erasure, and bootstrap-activation rollback versus a later forward
+ * migration. The former must not recreate an erased identifier in the queue;
+ * the latter must wait on the migrator lock and preserve both generations.
  *
  * Opt in with the hold harness's owned, synthetic loopback
  * SESSION_INGEST_TEST_PG_URL. Every run creates and drops a scratch database.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import pg from "pg";
 import {
   fixturePgUrl,
@@ -18,6 +19,25 @@ import {
 } from "../../session-ingest/__tests__/hold-harness/pg.ts";
 
 const url = fixturePgUrl();
+const root = join(import.meta.dir, "../../..");
+const ACTIVATION_DOWN = readFileSync(
+  join(root, "supabase/rollbacks/20261208012000_work_group_evidence_bootstrap_activation.down.sql"),
+  "utf8",
+);
+const ACTIVATION_STEP = "upstream:20261208012000_work_group_evidence_bootstrap_activation.sql";
+const LATER_STEP = "upstream:20261208013000_concurrent_activation_fixture.sql";
+
+async function waitUntilBlocked(observer: pg.Client, waiter: number, blocker: number) {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const row = (await observer.query<{ blocked: boolean }>(
+      "SELECT $2=ANY(pg_blocking_pids($1)) AND EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1 AND wait_event_type='Lock') AS blocked",
+      [waiter, blocker],
+    )).rows[0];
+    if (row?.blocked) return;
+    await Bun.sleep(20);
+  }
+  throw new Error("activation_down_migrator_lock_wait_not_observed");
+}
 
 describe.skipIf(!url)("work-group evidence catch-up vs trusted-pointer erasure (native PostgreSQL)", () => {
   let db: ScratchDatabase;
@@ -135,5 +155,43 @@ describe.skipIf(!url)("work-group evidence catch-up vs trusted-pointer erasure (
         WHERE stage='search-index'
         ORDER BY session_id`,
     )).rows).toEqual([{ session_id: "first", scope: "first" }]);
+  }, 300_000);
+
+  test("activation down waits for a concurrent later forward step and preserves both ledger rows", async () => {
+    const rollbackPid = owner.processID;
+    const writerPid = erase.processID;
+    if (rollbackPid === undefined || writerPid === undefined)
+      throw new Error("postgres_backend_pid_missing");
+
+    await erase.query("SET statement_timeout='30s'; BEGIN");
+    await erase.query("SELECT pg_advisory_xact_lock(961996,1)");
+    // A later forward step has committed DDL inside its transaction but has
+    // not yet recorded its ledger row. The down must wait on the migrator
+    // lock before it can inspect or mutate the ledger.
+    await erase.query("CREATE TABLE sessions.activation_later_ddl_fixture(n integer)");
+    const outcome = owner.query(ACTIVATION_DOWN).then(
+      () => ({ code: "accepted" }),
+      (error: unknown) => ({ code: (error as { code?: string }).code, message: (error as Error).message }),
+    );
+    await waitUntilBlocked(observer, rollbackPid, writerPid);
+    await erase.query(
+      "INSERT INTO sessions.__96bulls_migrations(name,sha256) VALUES($1,repeat('1',64))",
+      [LATER_STEP],
+    );
+    await erase.query("COMMIT");
+
+    expect(await outcome).toMatchObject({
+      code: "55000", message: expect.stringContaining("later migration"),
+    });
+    await owner.query("ROLLBACK");
+    expect((await owner.query(
+      `SELECT to_regclass('sessions.activation_later_ddl_fixture') IS NOT NULL AS later_ddl,
+              to_regclass('sessions.work_group_evidence_catch_up_health') IS NOT NULL AS health,
+              to_regprocedure('sessions.work_group_evidence_catch_up_run_v1(integer)') IS NOT NULL AS wrapper`,
+    )).rows).toEqual([{ later_ddl: true, health: true, wrapper: true }]);
+    expect((await owner.query(
+      "SELECT name FROM sessions.__96bulls_migrations WHERE name IN ($1,$2) ORDER BY name COLLATE \"C\"",
+      [ACTIVATION_STEP, LATER_STEP],
+    )).rows).toEqual([{ name: ACTIVATION_STEP }, { name: LATER_STEP }]);
   }, 300_000);
 });
