@@ -20,7 +20,9 @@ import {
   type ObjectStore,
   type RawPointer,
   type StageHandler,
+  type StageMessage,
 } from "../shared/vendor.ts";
+import type pg from "pg";
 import type { HoopDb } from "../shared/db.ts";
 import { ctxOf } from "../shared/enrich.ts";
 import { log } from "../shared/log.ts";
@@ -75,6 +77,18 @@ export interface BobCostasDeps {
    * handler is built; null forces them off. With every flag off the handler runs today's queries only.
    */
   regen?: BobCostasRegen | null;
+  /**
+   * BOB_COSTAS_SHARED_READ (default off): a delivery that read a digest also builds and publishes the other
+   * kind from it (docs/design/summary-shared-read.md). undefined reads the environment when the handler is built.
+   */
+  sharedRead?: boolean;
+  /**
+   * BOB_COSTAS_SHARED_READ_MIN_REMAINING_MS (default 60 s): the lease budget kept for settling the delivery. All
+   * sibling work ends before less than this is left (publishSibling).
+   */
+  sharedReadMinRemainingMs?: number;
+  /** The delivery's lease budget (WORKER_LEASE_SECONDS, default 300 s), counted from the delivery's start. */
+  leaseMs?: number;
 }
 
 /** Where Bob Costas publishes the bounded, scrubbed short summary for search (G6). */
@@ -246,12 +260,23 @@ async function buildOutcome(
   orgId: string,
   attempt: number,
   deadlineAt?: number,
-): Promise<Outcome> {
+): Promise<{ outcome: Outcome; digest?: SessionDigest }> {
   const none = { tokensIn: 0, tokensOut: 0, records: 0 };
   const read = await loadDigest(m, deps, manifestKey, attempt, deadlineAt);
-  if (read.status === "quarantined" && read.failAfterPublish) return { status: "quarantined", ...none, failAfterPublish: read.failAfterPublish };
-  if (read.status !== "digest") return { status: read.status, ...none, ...(read.status === "empty" ? { turns: 0 } : {}) };
-  const digest = read.digest;
+  if (read.status === "quarantined" && read.failAfterPublish) return { outcome: { status: "quarantined", ...none, failAfterPublish: read.failAfterPublish } };
+  if (read.status !== "digest") return { outcome: { status: read.status, ...none, ...(read.status === "empty" ? { turns: 0 } : {}) } };
+  // The digest is returned with the outcome: with BOB_COSTAS_SHARED_READ on, the sibling kind is built from it.
+  return { outcome: await outcomeFromDigest(kind, read.digest, m, deps, orgId), digest: read.digest };
+}
+
+/** The ready outcome of one kind from a digest: the summarizer call (its budgets apply as for any delivery). */
+async function outcomeFromDigest(
+  kind: SummaryKind,
+  digest: SessionDigest,
+  m: ManifestV1,
+  deps: BobCostasDeps,
+  orgId: string,
+): Promise<Outcome> {
   const s = m.session;
   // Ids only: the model summariser's per-org budget and per-session cap key on these.
   // The summariser never throws for a model failure; it falls back to extractive.
@@ -373,12 +398,629 @@ export function readDeadlineMs(deps: Pick<BobCostasDeps, "readDeadlineMs">, env:
   return Math.min(240_000, Math.max(10_000, Number.isFinite(raw) ? raw : 150_000));
 }
 
+/**
+ * BOB_COSTAS_SHARED_READ: on, true or 1 (any case) turns the shared read on; anything else (unset, blank,
+ * malformed) is off, as for BOB_COSTAS_INPUT_SAMPLING. Off keeps today's handler byte for byte.
+ */
+export function sharedReadFromEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  return ["on", "true", "1"].includes((env.BOB_COSTAS_SHARED_READ ?? "").trim().toLowerCase());
+}
+
+/** BOB_COSTAS_SHARED_READ_MIN_REMAINING_MS, default 60 s; a missing, malformed or out-of-range (1 s-600 s) value keeps it. */
+export function sharedReadMinRemainingMs(
+  deps: Pick<BobCostasDeps, "sharedReadMinRemainingMs">,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  if (deps.sharedReadMinRemainingMs !== undefined) return deps.sharedReadMinRemainingMs;
+  const raw = env.BOB_COSTAS_SHARED_READ_MIN_REMAINING_MS?.trim();
+  if (!raw || !/^\d{1,10}$/.test(raw)) return 60_000;
+  const value = Number(raw);
+  return value >= 1_000 && value <= 600_000 ? value : 60_000;
+}
+
+/** The delivery's lease budget: WORKER_LEASE_SECONDS read as the worker reads it (shared/env.ts integer, default 300 s). */
+export function leaseBudgetMs(deps: Pick<BobCostasDeps, "leaseMs">, env: NodeJS.ProcessEnv = process.env): number {
+  if (deps.leaseMs !== undefined) return deps.leaseMs;
+  const seconds = Number(env.WORKER_LEASE_SECONDS);
+  return (Number.isFinite(seconds) && seconds >= 0 ? seconds : 300) * 1000;
+}
+
+const SIBLING: Record<SummaryKind, SummaryKind> = { short: "long", long: "short" };
+
+/** The pointer row the handler reads before it builds (today's query). */
+type PointerRow = {
+  content_sha256: string;
+  revision: string;
+  status: string;
+  key_id: string | null;
+  object_key: string | null;
+  object_sha256: string | null;
+};
+
+const POINTER_ROW_SQL = `SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM sessions.session_summaries
+        WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`;
+
+/**
+ * Current only if it is the same revision and content and, when ready, under the current key
+ * (after a rotation the summary is re-encrypted rather than stranded on the old key) and at
+ * the object key beside this manifest (a session moved under a prefix is rebuilt there).
+ */
+function isCurrentRow<R extends PointerRow>(
+  row: R | undefined,
+  m: ManifestV1,
+  currentKeyId: string,
+  expectedKey: string,
+): row is R {
+  return (
+    !!row &&
+    Number(row.revision) === m.revision &&
+    row.content_sha256 === m.raw.content_sha256 &&
+    (row.status !== "ready" ||
+      (row.key_id === currentKeyId && row.object_key === expectedKey))
+  );
+}
+
+/** What one publish needs beyond the kind and its outcome: the delivery, the session and its pointer row. */
+interface PublishTarget {
+  deps: BobCostasDeps;
+  message: StageMessage;
+  manifestKey: string;
+  pk: unknown[];
+  ids: { orgId: string; workspaceId: string };
+  /** The coverage flags in force for this delivery (null: today's queries only). */
+  regen: BobCostasRegen | null;
+  /** This kind's pointer row as read before the outcome was built: the content-quarantine guard's snapshot. */
+  row: PointerRow | undefined;
+  /**
+   * BOB_COSTAS_SHARED_READ only (a sibling, or a delivery with the flag on): the current key id. Under the lock a
+   * ready publish then stands down (summary_current) when this kind's row is already current at this manifest:
+   * a concurrent same-revision winner keeps its object, pointer and directory entry exactly.
+   */
+  currentKeyId?: string;
+  /** A shared-read sibling only: the time its publish must end by (publishSibling). */
+  until?: SiblingDeadline;
+}
+
+const siblingDeadlinePassed = () =>
+  new PipelineError("summary_sibling_deadline", "the shared-read sibling passed its deadline", true);
+
+/** How often a raced await looks at the delivery's clock. */
+const SIBLING_DEADLINE_POLL_MS = 100;
+
+/**
+ * A shared-read sibling's one absolute deadline: `at`, on the delivery's clock `now` (ms). It is checked before
+ * every step and every write, and raced against every await: the clock is polled, so a hung await (a held
+ * lookup, a stalled store call) rejects as soon as the deadline passes and the delivery settles regardless.
+ */
+class SiblingDeadline {
+  readonly #abort = new AbortController();
+  constructor(readonly at: number, readonly now: () => number) {}
+  /** Aborted once the deadline is seen to pass or the caller abandons: stops writeSummaryObject's store calls. */
+  get signal(): AbortSignal {
+    return this.#abort.signal;
+  }
+  abandon(): void {
+    if (!this.#abort.signal.aborted) this.#abort.abort(siblingDeadlinePassed());
+  }
+  passed(): boolean {
+    if (this.#abort.signal.aborted) return true;
+    if (this.now() < this.at) return false;
+    this.abandon();
+    return true;
+  }
+  /** What is left, in ms (at least 1, for a timeout setting). */
+  left(): number {
+    return Math.max(1, Math.ceil(this.at - this.now()));
+  }
+  check(): void {
+    if (this.passed()) throw siblingDeadlinePassed();
+  }
+  race<T>(work: Promise<T>): Promise<T> {
+    // An abandoned await's late failure is not an unhandled rejection.
+    work.catch(() => undefined);
+    return new Promise<T>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let settled = false;
+      const tick = () => {
+        if (settled) return;
+        if (this.passed()) {
+          settled = true;
+          reject(siblingDeadlinePassed());
+          return;
+        }
+        timer = setTimeout(tick, Math.min(SIBLING_DEADLINE_POLL_MS, this.left()));
+      };
+      tick();
+      work.then(
+        (value) => { settled = true; clearTimeout(timer); resolve(value); },
+        (err) => { settled = true; clearTimeout(timer); reject(err); },
+      );
+    });
+  }
+}
+
+type PooledClient = pg.PoolClient;
+
+/** A pool checkout bounded by the deadline; a client that arrives after it is released at once. */
+async function checkoutBy(db: HoopDb, until: SiblingDeadline): Promise<PooledClient> {
+  const pending = db.pool.connect();
+  try {
+    return await until.race(pending);
+  } catch (err) {
+    pending.then((late) => late.release(), () => undefined);
+    throw err;
+  }
+}
+
+/** The statements of a transaction, as publishOutcome runs them. */
+type TxQuery = { query<R = Record<string, unknown>>(text: string, params?: unknown[]): Promise<{ rows: R[] }> };
+
+/**
+ * A sibling's transaction: before every statement the deadline is checked and the transaction's lock_timeout and
+ * statement_timeout are set to what is left (local to the transaction: the pooled connection is left as it was),
+ * and every statement is raced against the deadline.
+ */
+function boundedClient(client: PooledClient, until: SiblingDeadline): TxQuery {
+  const raw = client as unknown as TxQuery;
+  return {
+    async query<R>(text: string, params?: unknown[]) {
+      until.check();
+      if (text !== "BEGIN" && text !== "ROLLBACK") {
+        await until.race(raw.query("SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $1, true)", [
+          String(until.left()),
+        ]));
+        until.check();
+      }
+      return until.race(raw.query<R>(text, params));
+    },
+  };
+}
+
+/**
+ * End a sibling's transaction without waiting on its connection (a hung statement may hold it): the rollback is
+ * sent, and the connection is closed instead of returned to the pool, so the server rolls back whatever is open.
+ */
+function abandon(client: PooledClient): void {
+  (client as unknown as TxQuery).query("ROLLBACK").catch(() => undefined);
+  client.release(true);
+}
+
+/**
+ * The store timeout per call for a sibling's object write: writeSummaryObject makes at most 4 attempts of up to
+ * 3 calls (head, the stored digest, put), so 12 calls of this length fit in what is left (5 s at most, as default).
+ */
+const siblingStoreTimeoutMs = (until: SiblingDeadline) => Math.max(100, Math.min(5_000, Math.floor(until.left() / 12)));
+
+/**
+ * Publish one kind's outcome: the encrypted record, the `session_summaries` upsert under the per-session
+ * advisory lock, then (for `short`) the directory projection, with the content-quarantine guard on both.
+ * The one publish path, for a delivery's own kind and for a shared-read sibling alike. Returns the
+ * skipped result when the publish stood down (a newer revision, or a concurrent same-revision success),
+ * null when it published.
+ */
+async function publishOutcome(
+  kind: SummaryKind,
+  outcome: Outcome,
+  m: ManifestV1,
+  t: PublishTarget,
+): Promise<{ status: "skipped"; reason: string } | null> {
+  const { deps, message, pk, ids, regen, row, until } = t;
+  const s = m.session;
+  const loc = sessionLocation(m, t.manifestKey);
+  const key = summaryObjectKey(loc, kind);
+  const current = { revision: m.revision, manifestSha256: manifestSha256(m) };
+  const record: SummaryRecord = {
+    v: 1,
+    kind,
+    revision: m.revision,
+    status: outcome.status,
+    ...(outcome.status === "ready"
+      ? {
+          summary: outcome.summary!,
+          model: outcome.model!,
+          source_content_sha256: m.raw.content_sha256,
+          ...(outcome.input ? { input_truncated: true as const } : {}),
+          ...(outcome.turnsDropped ? { turns_sampled: true as const } : {}),
+        }
+      : {}),
+    built_at: (deps.now?.() ?? new Date()).toISOString(),
+    trace_id: m.trace_id,
+  };
+  const ctx = ctxOf(message);
+
+  const client = until ? await checkoutBy(deps.db, until) : await deps.db.pool.connect();
+  // A sibling's statements are bounded by its deadline; every other publish runs them on the client as is.
+  const tx: TxQuery = until ? boundedClient(client, until) : (client as unknown as TxQuery);
+  let published: { sha256: string; keyId: string } | undefined;
+  let abandoned = false;
+  try {
+    await tx.query("BEGIN");
+    await tx.query(
+      "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+      [`96bulls:summary:${key}`],
+    );
+    // Under the lock, a newer revision may have published meanwhile: it owns the object.
+    const locked = regen
+      ? await tx.query<{ revision: string; degraded: boolean; attempts: number; config_hash: string | null }>(
+          `SELECT revision, degraded, attempts, config_hash FROM sessions.session_summaries
+              WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
+          [...pk, kind],
+        )
+      : await tx.query<{ revision: string }>(
+          `SELECT revision FROM sessions.session_summaries
+          WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
+          [...pk, kind],
+        );
+    if (locked.rows[0] && Number(locked.rows[0].revision) > m.revision) {
+      await tx.query("ROLLBACK");
+      return { status: "skipped", reason: "stale_revision" };
+    }
+    // BOB_COSTAS_SHARED_READ: a same-revision winner that published after this build's pre-read snapshot (the
+    // kind's own delivery, or a shared build from the other kind) stands. Writing here would reuse its object
+    // (writeSummaryObject) under this build's tokens and directory text: nothing is written at all.
+    if (t.currentKeyId !== undefined && outcome.status === "ready") {
+      const winner = (await tx.query<PointerRow>(POINTER_ROW_SQL, [...pk, kind])).rows[0];
+      if (isCurrentRow(winner, m, t.currentKeyId, String(key))) {
+        await tx.query("ROLLBACK");
+        return { status: "skipped", reason: "summary_current" };
+      }
+    }
+    // A sibling whose deadline passed while it waited for the lock writes nothing (checked before the object;
+    // every later statement, the upsert and COMMIT included, is checked again by boundedClient).
+    if (until) until.check();
+    // A content quarantine from a read (summary_input_incomplete / summary_input_unreadable) never undoes a
+    // concurrent success: if a ready summary of this same revision was published after this delivery's pre-read
+    // snapshot (it was not there, or it is a different object), that publication stands and nothing changes.
+    // Only these outcomes run the extra read, so every other path's queries are byte-identical to main.
+    if (outcome.failAfterPublish && locked.rows[0] && Number(locked.rows[0].revision) === m.revision) {
+      const cur = (await tx.query<{ status: string; object_sha256: string | null }>(
+        `SELECT status, object_sha256 FROM sessions.session_summaries
+            WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
+        [...pk, kind],
+      )).rows[0];
+      if (cur?.status === "ready" &&
+          (!row || row.status !== "ready" || Number(row.revision) !== m.revision || row.object_sha256 !== cur.object_sha256)) {
+        await tx.query("ROLLBACK");
+        return { status: "skipped", reason: "summary_current" };
+      }
+    }
+    if (outcome.status === "ready") {
+      const write = writeSummaryObject({
+        store: deps.store,
+        keyring: deps.keyring,
+        ids,
+        key,
+        record,
+        current,
+        ...(until ? { storeTimeoutMs: siblingStoreTimeoutMs(until) } : {}),
+        // An object of this revision holding another completion, under the publication lock (never reached by a
+        // sibling: createOnly returns before any reuse decision):
+        // - This delivery's own pre-read named those bytes: it read that summary and chose to supersede it (a
+        //   regeneration: retry_backoff, config_changed; a current row is otherwise skipped before any build).
+        //   The bytes are reused as they are, as on main, never overwritten: the committed row names them, and
+        //   an in-place overwrite followed by a failed upsert would leave that row unreadable. (A new immutable
+        //   object per completion would let the regeneration publish its text, but the read API's summary
+        //   fallback derives the stable key and the GCP write condition allows only the stable names.)
+        // - Otherwise a committed pointer naming them is a same-revision winner that published after this
+        //   delivery's pre-read: kept, and this delivery writes nothing (summary_current).
+        // - Otherwise (no pointer, or one naming other bytes) they are an orphan: replaced.
+        // The read runs only in this case, on this transaction, so every other path's queries are unchanged.
+        onMismatch: async (storedSha256) => {
+          if (row && Number(row.revision) === m.revision && row.object_sha256 === storedSha256) return "reuse";
+          const live = (await tx.query<{ status: string; object_key: string | null; object_sha256: string | null }>(
+            `SELECT status, object_key, object_sha256 FROM sessions.session_summaries
+                WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
+            [...pk, kind],
+          )).rows[0];
+          return live?.status === "ready" && live.object_key === String(key) && live.object_sha256 === storedSha256 ? "live" : "replace";
+        },
+        // The same deadline inside the write: once it passes (or the sibling is abandoned) the conditional-write
+        // loop makes no further store call, so it never replaces another job's object outside the lock.
+        ...(until ? { cancel: until } : {}),
+        // A sibling only creates: it never dispatches an If-Match replacement of an object at the stable key (a
+        // PUT that could land after its deadline, under a live pointer). The kind's own delivery replaces it.
+        ...(until ? { createOnly: true } : {}),
+      });
+      const written = until ? await until.race(write) : await write;
+      // A sibling's object write that returned after its deadline: no upsert and no commit follow.
+      if (until) until.check();
+      if (written.outcome !== "written") {
+        await tx.query("ROLLBACK");
+        return {
+          status: "skipped",
+          reason: written.outcome === "exists" ? "summary_object_exists" : written.outcome === "live" ? "summary_current" : "stale_revision",
+        };
+      }
+      published = { sha256: written.sha256, keyId: written.keyId };
+    } else {
+      // Overwrite any earlier summary with a text-free record; create nothing otherwise.
+      await clearSummaryObject({
+        store: deps.store,
+        keyring: deps.keyring,
+        ids,
+        key,
+        record,
+        current,
+      });
+    }
+    const upsertParams = [
+      ...pk,
+      kind,
+      ctx.session_uuid ?? null,
+      m.trace_id,
+      m.revision,
+      outcome.failAfterPublish ? notCurrentContent(m.raw.content_sha256) : m.raw.content_sha256,
+      outcome.status,
+      published ? String(key) : null,
+      published?.sha256 ?? null,
+      published?.keyId ?? null,
+      outcome.tokensIn,
+      outcome.tokensOut,
+    ];
+    if (regen) {
+      // Coverage: the turns this summary covers, and the retry state of a model fallback. Attempts
+      // count consecutive retryable fallbacks under one config (a config change starts again at 0);
+      // failure n of L waits backoff[n-1], failure L+1 is terminal (next_retry_at NULL).
+      const prior = (locked.rows[0] ?? null) as unknown as { degraded: boolean; attempts: number; config_hash: string | null } | null;
+      const { retry } = regen.settings;
+      // degraded marks published extractive text a later run may improve (retry or config change);
+      // the attempt counter and next_retry_at move only with the retry flag on.
+      const degraded =
+        outcome.status === "ready" && outcome.fallbackReason !== undefined && RETRYABLE_FALLBACKS.has(outcome.fallbackReason);
+      const retryable = retry.enabled && degraded;
+      const priorAttempts =
+        prior && prior.degraded && (!retry.configReset || prior.config_hash === regen.configHash) ? Number(prior.attempts) : 0;
+      const attempts = retryable ? clampAttempts(priorAttempts + 1) : 0;
+      const nextRetry = retryable ? nextRetryAt(attempts, retry.backoffSeconds, deps.now?.() ?? new Date()) : null;
+      await tx.query(
+        `INSERT INTO sessions.session_summaries
+             (org_id, workspace_id, harness, session_id, machine_id, kind, session_uuid, trace_id, revision,
+              content_sha256, status, object_key, object_sha256, key_id, tokens_in, tokens_out, generated_at,
+              covered_turns, failure_code, degraded, attempts, next_retry_at, config_hash, pipeline_version)
+           VALUES ($1,$2,$3,$4,$5,$6,$7::uuid,$8::uuid,$9,$10,$11,$12,$13,$14,$15,$16, now(),
+                   $17::integer, $18, $19::boolean, $20::smallint, $21::timestamptz, $22, $23)
+           ON CONFLICT (org_id, workspace_id, harness, session_id, machine_id, kind) DO UPDATE SET
+             session_uuid = coalesce(excluded.session_uuid, sessions.session_summaries.session_uuid),
+             trace_id = excluded.trace_id, revision = excluded.revision, content_sha256 = excluded.content_sha256,
+             status = excluded.status, object_key = excluded.object_key, object_sha256 = excluded.object_sha256,
+             key_id = excluded.key_id, tokens_in = excluded.tokens_in, tokens_out = excluded.tokens_out, generated_at = now(),
+             covered_turns = excluded.covered_turns, failure_code = excluded.failure_code, degraded = excluded.degraded,
+             attempts = excluded.attempts, next_retry_at = excluded.next_retry_at, config_hash = excluded.config_hash,
+             pipeline_version = excluded.pipeline_version`,
+        [
+          ...upsertParams,
+          outcome.turns ?? null,
+          outcome.fallbackReason ?? null,
+          degraded,
+          attempts,
+          nextRetry ? nextRetry.toISOString() : null,
+          regen.configHash,
+          BOB_COSTAS_PIPELINE_VERSION,
+        ],
+      );
+    } else await tx.query(
+      `INSERT INTO sessions.session_summaries
+           (org_id, workspace_id, harness, session_id, machine_id, kind, session_uuid, trace_id, revision,
+            content_sha256, status, object_key, object_sha256, key_id, tokens_in, tokens_out, generated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7::uuid,$8::uuid,$9,$10,$11,$12,$13,$14,$15,$16, now())
+         ON CONFLICT (org_id, workspace_id, harness, session_id, machine_id, kind) DO UPDATE SET
+           session_uuid = coalesce(excluded.session_uuid, sessions.session_summaries.session_uuid),
+           trace_id = excluded.trace_id, revision = excluded.revision, content_sha256 = excluded.content_sha256,
+           status = excluded.status, object_key = excluded.object_key, object_sha256 = excluded.object_sha256,
+           key_id = excluded.key_id, tokens_in = excluded.tokens_in, tokens_out = excluded.tokens_out, generated_at = now()`,
+      upsertParams,
+    );
+    await tx.query("COMMIT");
+  } catch (err) {
+    if (until) {
+      // The sibling is over: anything of it still running (an object write's retry loop) stops.
+      until.abandon();
+      abandoned = true;
+      abandon(client);
+    } else await client.query("ROLLBACK").catch(() => undefined);
+    throw err;
+  } finally {
+    if (!abandoned) client.release();
+  }
+  // G6: the short summary also feeds the tenant-scoped directory search. The writer
+  // re-scrubs and bounds it and records provenance; a refused summary is logged by
+  // reason only (the encrypted object above is unaffected), and any other summary
+  // status clears a stale one.
+  if (kind === "short") {
+    const directory = deps.directory ?? sqlShortSummaryDirectory(deps.db);
+    const dirKey = {
+      orgId: message.ctx.orgId,
+      workspaceId: s.workspace_id,
+      harness: s.harness,
+      sessionId: canonicalManifestIdentity(m).sessionId,
+    };
+    // A content quarantine's clear runs under the same publication lock and only if the row is still not ready:
+    // a ready summary published after this delivery committed keeps its directory projection. Every other
+    // outcome publishes or clears as on main.
+    if (outcome.failAfterPublish) {
+      const guard = await deps.db.pool.connect();
+      try {
+        await guard.query("BEGIN");
+        await guard.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`96bulls:summary:${key}`]);
+        const now = await guard.query<{ status: string; revision: string }>(
+          `SELECT status, revision FROM sessions.session_summaries
+              WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
+          [...pk, kind],
+        );
+        const r0 = now.rows[0];
+        // The clear runs on this locked transaction's own connection (a one-slot pool must not deadlock), unless a
+        // directory was injected.
+        const lockedDirectory = deps.directory ?? sqlShortSummaryDirectory(guard as unknown as HoopDb);
+        if (!r0 || r0.status !== "ready") await publishShortSummary(lockedDirectory, dirKey, null, m.trace_id);
+        await guard.query("COMMIT");
+      } catch (err) {
+        await guard.query("ROLLBACK").catch(() => undefined);
+        throw err;
+      } finally {
+        guard.release();
+      }
+    } else if (until) {
+      // A sibling's projection: skipped once its deadline has passed (the short delivery's summary_current path
+      // reconciles the directory from the published object), and otherwise bounded by it.
+      if (until.passed()) {
+        log.info("summary sibling directory deferred", { stage: "summary-short", kind, reason: "lease_budget" });
+        return null;
+      }
+      const ready = { summary: outcome.summary!, model: outcome.model!, generatedAt: new Date(record.built_at) };
+      if (deps.directory) await until.race(publishShortSummary(deps.directory, dirKey, ready, m.trace_id));
+      else {
+        const projection = await checkoutBy(deps.db, until);
+        try {
+          const ptx = boundedClient(projection, until);
+          await ptx.query("BEGIN");
+          await publishShortSummary(sqlShortSummaryDirectory(ptx as unknown as HoopDb), dirKey, ready, m.trace_id);
+          await ptx.query("COMMIT");
+        } catch (err) {
+          abandon(projection);
+          throw err;
+        }
+        projection.release();
+      }
+    } else await publishShortSummary(
+      directory,
+      dirKey,
+      outcome.status === "ready"
+        ? {
+            summary: outcome.summary!,
+            model: outcome.model!,
+            generatedAt: new Date(record.built_at),
+          }
+        : null,
+      m.trace_id,
+    );
+  }
+  return null;
+}
+
+/** The part of a sibling's deadline kept for its publish (lock wait, object write, upsert, directory). */
+export const SIBLING_PUBLISH_RESERVE_MS = 20_000;
+
+/**
+ * BOB_COSTAS_SHARED_READ: after this delivery published its own kind from a digest, build the other kind from
+ * that same digest and publish it through publishOutcome, so the sibling delivery finds its row current and
+ * skips without reading the session. Only when the sibling is due (absent or not current by the same rule as
+ * the delivery's own row; never over a newer revision). Never throws: any failure is logged by code and the
+ * sibling delivery then runs as today.
+ *
+ * Deadline. The delivery's own kind is already published; this optional work must never hold its settlement
+ * past the lease. One absolute deadline, the floor (`until`: lease end - BOB_COSTAS_SHARED_READ_MIN_REMAINING_MS,
+ * which keeps that reserve for settling the delivery), bounds every step: the pool checkouts, the lookup (its own
+ * transaction), the model call, the object write, every statement and the directory projection. Each await is
+ * raced against it (SiblingDeadline polls the delivery's clock), each statement runs with lock_timeout and
+ * statement_timeout set to what is left, and the deadline is checked again before every write step: before the
+ * object write, after it, before the upsert, before COMMIT and before the projection. Past it, the transaction is
+ * abandoned (its connection closed, never committed) and the delivery settles without waiting. The model call and
+ * the publish also start only before `writeBy` = floor - SIBLING_PUBLISH_RESERVE_MS (checked before and after the
+ * lookup, and after the model call), and a model call still running at writeBy is abandoned.
+ *
+ * What an abandoned await may still do after the delivery returns: a model call finishes into nothing; a statement
+ * on a closed connection never commits; an object PUT already sent may still land, as an orphan with no pointer.
+ * The sibling only creates (writeSummaryObject createOnly): where any object is already at the key (a published
+ * summary a live pointer references, or an orphan), it writes nothing and skips (summary_object_exists), so it never
+ * dispatches an If-Match replacement that could land after its deadline. The kind's own delivery replaces that object
+ * synchronously under its lock: an object of another completion is reused only when it is its own committed
+ * summary (a regeneration), kept when a committed winner names it, and otherwise (an orphan) replaced
+ * (writeSummaryObject onMismatch).
+ */
+async function publishSibling(
+  kind: SummaryKind,
+  digest: SessionDigest,
+  m: ManifestV1,
+  t: Omit<PublishTarget, "row" | "regen" | "until"> & { currentKeyId: string; nowMs: () => number; until: SiblingDeadline },
+): Promise<void> {
+  const sibling = SIBLING[kind];
+  const stage = `summary-${sibling}`;
+  const { until } = t;
+  const writeBy = until.at - SIBLING_PUBLISH_RESERVE_MS;
+  const late = (step: string) => {
+    if (t.nowMs() < writeBy) return false;
+    log.info("summary sibling not built", { stage, kind: sibling, reason: "lease_budget", state: step });
+    return true;
+  };
+  try {
+    if (late("before_lookup")) return;
+    // The lookup runs in its own transaction, bounded like the publish (checkout, timeouts, race).
+    const lookup = await checkoutBy(t.deps.db, until);
+    let row: PointerRow | undefined;
+    try {
+      const ltx = boundedClient(lookup, until);
+      await ltx.query("BEGIN");
+      row = (await ltx.query<PointerRow>(POINTER_ROW_SQL, [...t.pk, sibling])).rows[0];
+      await ltx.query("COMMIT");
+    } catch (err) {
+      abandon(lookup);
+      throw err;
+    }
+    lookup.release();
+    if (row && Number(row.revision) > m.revision) {
+      log.info("summary sibling not built", { stage, kind: sibling, reason: "stale_revision" });
+      return;
+    }
+    const expectedKey = summaryObjectKey(sessionLocation(m, t.manifestKey), sibling);
+    if (isCurrentRow(row, m, t.currentKeyId, expectedKey)) {
+      log.info("summary sibling not built", { stage, kind: sibling, reason: "summary_current" });
+      return;
+    }
+    // The lookup itself may have used the budget up.
+    if (late("before_model")) return;
+    const outcome = await new SiblingDeadline(writeBy, t.nowMs)
+      .race(outcomeFromDigest(sibling, digest, m, t.deps, t.message.ctx.orgId))
+      .catch((err) => {
+        if (err instanceof PipelineError && err.code === "summary_sibling_deadline") return null;
+        throw err;
+      });
+    if (!outcome) {
+      log.info("summary sibling not built", { stage, kind: sibling, reason: "lease_budget", state: "model_abandoned" });
+      return;
+    }
+    if (late("before_publish")) return;
+    // Regeneration flags are off whenever a sibling is built: today's queries only.
+    const skipped = await publishOutcome(sibling, outcome, m, {
+      ...t,
+      regen: null,
+      row,
+      until,
+    });
+    // Ids, counts and statuses only: never the summary or the model's output.
+    log.info("bob costas summary", {
+      stage,
+      kind: sibling,
+      status: skipped ? skipped.status : outcome.status,
+      reason: skipped ? skipped.reason : "shared_read",
+      model_id: outcome.model,
+      tokens_in: outcome.tokensIn,
+      tokens_out: outcome.tokensOut,
+      trace_id: m.trace_id,
+      revision: m.revision,
+      session_uuid: ctxOf(t.message).session_uuid,
+      count: outcome.records,
+    });
+  } catch (err) {
+    // A code only: the delivery's own summary is committed and its result stands.
+    log.warn("summary sibling build failed", {
+      stage,
+      kind: sibling,
+      error_code: err instanceof PipelineError ? err.code : "summary_sibling_failed",
+    });
+  }
+}
+
 export function bobCostasHandler(
   kind: SummaryKind,
   deps: BobCostasDeps,
 ): StageHandler {
   const regenConfig = deps.regen === undefined ? bobCostasRegenFromEnv() : deps.regen;
   const coverage = regenConfig && regenActive(regenConfig.settings) ? regenConfig : null;
+  // The shared read is off whenever any regeneration flag is set: coverage, retry and config decisions stay on
+  // each kind's own delivery.
+  const sharedRead = (deps.sharedRead ?? sharedReadFromEnv()) && regenConfig === null;
+  const minRemainingMs = sharedRead ? sharedReadMinRemainingMs(deps) : 0;
+  const leaseMs = sharedRead ? leaseBudgetMs(deps) : 0;
   return async (message, recorder, attempt) => {
     const pointer = message.payload as RawPointer;
     if (!pointer || typeof pointer.manifestKey !== "string")
@@ -392,7 +1034,8 @@ export function bobCostasHandler(
     // the delivery until liveness kills the pod. A timer, not deps.now: the GET's
     // stall is real time whatever clock the digest uses.
     const nowMs = deps.now ? () => deps.now!().getTime() : Date.now;
-    const deadlineAt = nowMs() + readDeadlineMs(deps);
+    const startedAt = nowMs();
+    const deadlineAt = startedAt + readDeadlineMs(deps);
     // The deadline cancels the manifest read itself (a stalled body is released, not left locked), and the
     // budget is checked again once the read resolves: a result (even null) that lands after deadlineAt is a
     // retryable timeout, never consumed as manifest_missing or a manifest.
@@ -422,14 +1065,6 @@ export function bobCostasHandler(
     // otherwise (flags off, or the migration not yet applied) the query is today's, unchanged.
     const regen =
       coverage && (await hasColumns(deps.db, "sessions.session_summaries", SUMMARY_COVERAGE_COLUMNS)) ? coverage : null;
-    type PointerRow = {
-      content_sha256: string;
-      revision: string;
-      status: string;
-      key_id: string | null;
-      object_key: string | null;
-      object_sha256: string | null;
-    };
     const existing = regen
       ? await deps.db.query<PointerRow & CoverageRow>(
           `SELECT content_sha256, revision, status, key_id, object_key, object_sha256,
@@ -438,29 +1073,17 @@ export function bobCostasHandler(
             WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
           [...pk, kind],
         )
-      : await deps.db.query<PointerRow>(
-          `SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM sessions.session_summaries
-        WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
-          [...pk, kind],
-        );
+      : await deps.db.query<PointerRow>(POINTER_ROW_SQL, [...pk, kind]);
     const row = existing.rows[0];
     if (row && Number(row.revision) > m.revision)
       return { status: "skipped", reason: "stale_revision" };
     const ids = { orgId: message.ctx.orgId, workspaceId: s.workspace_id };
-    // Current only if it is the same revision and content and, when ready, under the current key
-    // (after a rotation the summary is re-encrypted rather than stranded on the old key) and at
-    // the object key beside this manifest (a session moved under a prefix is rebuilt there).
     const currentKeyId = (await deps.keyring.currentKey(ids)).keyId;
     const expectedKey = summaryObjectKey(
       sessionLocation(m, pointer.manifestKey),
       kind,
     );
-    const isCurrent =
-      row &&
-      Number(row.revision) === m.revision &&
-      row.content_sha256 === m.raw.content_sha256 &&
-      (row.status !== "ready" ||
-        (row.key_id === currentKeyId && row.object_key === expectedKey));
+    const isCurrent = isCurrentRow(row, m, currentKeyId, expectedKey);
     // Flags (1), (2), (2b): a current row may still be due (uncovered turns, a retry, a config change).
     const due =
       isCurrent && regen
@@ -577,240 +1200,16 @@ export function bobCostasHandler(
       return { status: "skipped", reason: "summary_current" };
     }
 
-    const outcome: Outcome = forcedQuarantine
-      ? { status: "quarantined", tokensIn: 0, tokensOut: 0, records: 0, failAfterPublish: forcedQuarantine }
+    const built: { outcome: Outcome; digest?: SessionDigest } = forcedQuarantine
+      ? { outcome: { status: "quarantined", tokensIn: 0, tokensOut: 0, records: 0, failAfterPublish: forcedQuarantine } }
       : await buildOutcome(kind, m, deps, pointer.manifestKey, message.ctx.orgId, attempt ?? 1, deadlineAt);
-    const loc = sessionLocation(m, pointer.manifestKey);
-    const key = summaryObjectKey(loc, kind);
-    const current = { revision: m.revision, manifestSha256: manifestSha256(m) };
-    const record: SummaryRecord = {
-      v: 1,
-      kind,
-      revision: m.revision,
-      status: outcome.status,
-      ...(outcome.status === "ready"
-        ? {
-            summary: outcome.summary!,
-            model: outcome.model!,
-            source_content_sha256: m.raw.content_sha256,
-            ...(outcome.input ? { input_truncated: true as const } : {}),
-            ...(outcome.turnsDropped ? { turns_sampled: true as const } : {}),
-          }
-        : {}),
-      built_at: (deps.now?.() ?? new Date()).toISOString(),
-      trace_id: m.trace_id,
-    };
+    const outcome = built.outcome;
     const ctx = ctxOf(message);
-
-    const client = await deps.db.pool.connect();
-    let published: { sha256: string; keyId: string } | undefined;
-    try {
-      await client.query("BEGIN");
-      await client.query(
-        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-        [`96bulls:summary:${key}`],
-      );
-      // Under the lock, a newer revision may have published meanwhile: it owns the object.
-      const locked = regen
-        ? await client.query<{ revision: string; degraded: boolean; attempts: number; config_hash: string | null }>(
-            `SELECT revision, degraded, attempts, config_hash FROM sessions.session_summaries
-              WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
-            [...pk, kind],
-          )
-        : await client.query<{ revision: string }>(
-            `SELECT revision FROM sessions.session_summaries
-          WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
-            [...pk, kind],
-          );
-      if (locked.rows[0] && Number(locked.rows[0].revision) > m.revision) {
-        await client.query("ROLLBACK");
-        return { status: "skipped", reason: "stale_revision" };
-      }
-      // A content quarantine from a read (summary_input_incomplete / summary_input_unreadable) never undoes a
-      // concurrent success: if a ready summary of this same revision was published after this delivery's pre-read
-      // snapshot (it was not there, or it is a different object), that publication stands and nothing changes.
-      // Only these outcomes run the extra read, so every other path's queries are byte-identical to main.
-      if (outcome.failAfterPublish && locked.rows[0] && Number(locked.rows[0].revision) === m.revision) {
-        const cur = (await client.query<{ status: string; object_sha256: string | null }>(
-          `SELECT status, object_sha256 FROM sessions.session_summaries
-            WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
-          [...pk, kind],
-        )).rows[0];
-        if (cur?.status === "ready" &&
-            (!row || row.status !== "ready" || Number(row.revision) !== m.revision || row.object_sha256 !== cur.object_sha256)) {
-          await client.query("ROLLBACK");
-          return { status: "skipped", reason: "summary_current" };
-        }
-      }
-      if (outcome.status === "ready") {
-        const written = await writeSummaryObject({
-          store: deps.store,
-          keyring: deps.keyring,
-          ids,
-          key,
-          record,
-          current,
-          // An object of this revision holding another completion, under the publication lock:
-          // - This delivery's own pre-read named those bytes: it read that summary and chose to supersede it (a
-          //   regeneration: retry_backoff, config_changed; a current row is otherwise skipped before any build).
-          //   The bytes are reused as they are, as on main, never overwritten: the committed row names them, and
-          //   an in-place overwrite followed by a failed upsert would leave that row unreadable. (A new immutable
-          //   object per completion would let the regeneration publish its text, but the read API's summary
-          //   fallback derives the stable key and the GCP write condition allows only the stable names.)
-          // - Otherwise a committed pointer naming them is a same-revision winner that published after this
-          //   delivery's pre-read: kept, and this delivery writes nothing (summary_current).
-          // - Otherwise (no pointer, or one naming other bytes) they are an orphan: replaced.
-          // The read runs only in this case, so every other path's queries are unchanged.
-          onMismatch: async (storedSha256) => {
-            if (row && Number(row.revision) === m.revision && row.object_sha256 === storedSha256) return "reuse";
-            const live = (await client.query<{ status: string; object_key: string | null; object_sha256: string | null }>(
-              `SELECT status, object_key, object_sha256 FROM sessions.session_summaries
-                WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
-              [...pk, kind],
-            )).rows[0];
-            return live?.status === "ready" && live.object_key === String(key) && live.object_sha256 === storedSha256 ? "live" : "replace";
-          },
-        });
-        if (written.outcome !== "written") {
-          await client.query("ROLLBACK");
-          return { status: "skipped", reason: written.outcome === "live" ? "summary_current" : "stale_revision" };
-        }
-        published = { sha256: written.sha256, keyId: written.keyId };
-      } else {
-        // Overwrite any earlier summary with a text-free record; create nothing otherwise.
-        await clearSummaryObject({
-          store: deps.store,
-          keyring: deps.keyring,
-          ids,
-          key,
-          record,
-          current,
-        });
-      }
-      const upsertParams = [
-        ...pk,
-        kind,
-        ctx.session_uuid ?? null,
-        m.trace_id,
-        m.revision,
-        outcome.failAfterPublish ? notCurrentContent(m.raw.content_sha256) : m.raw.content_sha256,
-        outcome.status,
-        published ? String(key) : null,
-        published?.sha256 ?? null,
-        published?.keyId ?? null,
-        outcome.tokensIn,
-        outcome.tokensOut,
-      ];
-      if (regen) {
-        // Coverage: the turns this summary covers, and the retry state of a model fallback. Attempts
-        // count consecutive retryable fallbacks under one config (a config change starts again at 0);
-        // failure n of L waits backoff[n-1], failure L+1 is terminal (next_retry_at NULL).
-        const prior = (locked.rows[0] ?? null) as unknown as { degraded: boolean; attempts: number; config_hash: string | null } | null;
-        const { retry } = regen.settings;
-        // degraded marks published extractive text a later run may improve (retry or config change);
-        // the attempt counter and next_retry_at move only with the retry flag on.
-        const degraded =
-          outcome.status === "ready" && outcome.fallbackReason !== undefined && RETRYABLE_FALLBACKS.has(outcome.fallbackReason);
-        const retryable = retry.enabled && degraded;
-        const priorAttempts =
-          prior && prior.degraded && (!retry.configReset || prior.config_hash === regen.configHash) ? Number(prior.attempts) : 0;
-        const attempts = retryable ? clampAttempts(priorAttempts + 1) : 0;
-        const nextRetry = retryable ? nextRetryAt(attempts, retry.backoffSeconds, deps.now?.() ?? new Date()) : null;
-        await client.query(
-          `INSERT INTO sessions.session_summaries
-             (org_id, workspace_id, harness, session_id, machine_id, kind, session_uuid, trace_id, revision,
-              content_sha256, status, object_key, object_sha256, key_id, tokens_in, tokens_out, generated_at,
-              covered_turns, failure_code, degraded, attempts, next_retry_at, config_hash, pipeline_version)
-           VALUES ($1,$2,$3,$4,$5,$6,$7::uuid,$8::uuid,$9,$10,$11,$12,$13,$14,$15,$16, now(),
-                   $17::integer, $18, $19::boolean, $20::smallint, $21::timestamptz, $22, $23)
-           ON CONFLICT (org_id, workspace_id, harness, session_id, machine_id, kind) DO UPDATE SET
-             session_uuid = coalesce(excluded.session_uuid, sessions.session_summaries.session_uuid),
-             trace_id = excluded.trace_id, revision = excluded.revision, content_sha256 = excluded.content_sha256,
-             status = excluded.status, object_key = excluded.object_key, object_sha256 = excluded.object_sha256,
-             key_id = excluded.key_id, tokens_in = excluded.tokens_in, tokens_out = excluded.tokens_out, generated_at = now(),
-             covered_turns = excluded.covered_turns, failure_code = excluded.failure_code, degraded = excluded.degraded,
-             attempts = excluded.attempts, next_retry_at = excluded.next_retry_at, config_hash = excluded.config_hash,
-             pipeline_version = excluded.pipeline_version`,
-          [
-            ...upsertParams,
-            outcome.turns ?? null,
-            outcome.fallbackReason ?? null,
-            degraded,
-            attempts,
-            nextRetry ? nextRetry.toISOString() : null,
-            regen.configHash,
-            BOB_COSTAS_PIPELINE_VERSION,
-          ],
-        );
-      } else await client.query(
-        `INSERT INTO sessions.session_summaries
-           (org_id, workspace_id, harness, session_id, machine_id, kind, session_uuid, trace_id, revision,
-            content_sha256, status, object_key, object_sha256, key_id, tokens_in, tokens_out, generated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7::uuid,$8::uuid,$9,$10,$11,$12,$13,$14,$15,$16, now())
-         ON CONFLICT (org_id, workspace_id, harness, session_id, machine_id, kind) DO UPDATE SET
-           session_uuid = coalesce(excluded.session_uuid, sessions.session_summaries.session_uuid),
-           trace_id = excluded.trace_id, revision = excluded.revision, content_sha256 = excluded.content_sha256,
-           status = excluded.status, object_key = excluded.object_key, object_sha256 = excluded.object_sha256,
-           key_id = excluded.key_id, tokens_in = excluded.tokens_in, tokens_out = excluded.tokens_out, generated_at = now()`,
-        upsertParams,
-      );
-      await client.query("COMMIT");
-    } catch (err) {
-      await client.query("ROLLBACK").catch(() => undefined);
-      throw err;
-    } finally {
-      client.release();
-    }
-    // G6: the short summary also feeds the tenant-scoped directory search. The writer
-    // re-scrubs and bounds it and records provenance; a refused summary is logged by
-    // reason only (the encrypted object above is unaffected), and any other summary
-    // status clears a stale one.
-    if (kind === "short") {
-      const directory = deps.directory ?? sqlShortSummaryDirectory(deps.db);
-      const dirKey = {
-        orgId: message.ctx.orgId,
-        workspaceId: s.workspace_id,
-        harness: s.harness,
-        sessionId: canonicalManifestIdentity(m).sessionId,
-      };
-      // A content quarantine's clear runs under the same publication lock and only if the row is still not ready:
-      // a ready summary published after this delivery committed keeps its directory projection. Every other
-      // outcome publishes or clears as on main.
-      if (outcome.failAfterPublish) {
-        const guard = await deps.db.pool.connect();
-        try {
-          await guard.query("BEGIN");
-          await guard.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`96bulls:summary:${key}`]);
-          const now = await guard.query<{ status: string; revision: string }>(
-            `SELECT status, revision FROM sessions.session_summaries
-              WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
-            [...pk, kind],
-          );
-          const r0 = now.rows[0];
-          // The clear runs on this locked transaction's own connection (a one-slot pool must not deadlock), unless a
-          // directory was injected.
-          const lockedDirectory = deps.directory ?? sqlShortSummaryDirectory(guard as unknown as HoopDb);
-          if (!r0 || r0.status !== "ready") await publishShortSummary(lockedDirectory, dirKey, null, m.trace_id);
-          await guard.query("COMMIT");
-        } catch (err) {
-          await guard.query("ROLLBACK").catch(() => undefined);
-          throw err;
-        } finally {
-          guard.release();
-        }
-      } else await publishShortSummary(
-        directory,
-        dirKey,
-        outcome.status === "ready"
-          ? {
-              summary: outcome.summary!,
-              model: outcome.model!,
-              generatedAt: new Date(record.built_at),
-            }
-          : null,
-        m.trace_id,
-      );
-    }
+    const target = { deps, message, manifestKey: pointer.manifestKey, pk, ids };
+    // With BOB_COSTAS_SHARED_READ on, a ready publish also stands down under the lock for a same-revision
+    // winner that published after this delivery's pre-read (a shared build from the other kind's delivery).
+    const skipped = await publishOutcome(kind, outcome, m, { ...target, regen, row, ...(sharedRead ? { currentKeyId } : {}) });
+    if (skipped) return skipped;
     // Ids, counts and statuses only: never the summary or the model's output.
     recorder.log.info("summary written", {
       kind,
@@ -862,5 +1261,17 @@ export function bobCostasHandler(
     });
     if (outcome.failAfterPublish)
       throw new PipelineError(outcome.failAfterPublish, "the summary input could not be read; the summary was cleared", false);
+    // BOB_COSTAS_SHARED_READ: only a digest that published ready is shared; quarantined, empty and unsupported
+    // outcomes leave the sibling to its own delivery (every privacy path stays on that delivery).
+    if (sharedRead && built.digest && outcome.status === "ready") {
+      // The floor: all sibling work ends by it, and the delivery settles by it whatever a sibling await does
+      // (publishSibling races each of its awaits against it; this race is the outer bound).
+      const until = new SiblingDeadline(startedAt + leaseMs - minRemainingMs, nowMs);
+      await until.race(publishSibling(kind, built.digest, m, { ...target, currentKeyId, nowMs, until })).catch(() => {
+        log.info("summary sibling not built", { stage: `summary-${SIBLING[kind]}`, kind: SIBLING[kind], reason: "lease_budget", state: "settled" });
+      });
+      // The delivery no longer waits on it: whatever of the sibling is still running makes no further store call.
+      until.abandon();
+    }
   };
 }

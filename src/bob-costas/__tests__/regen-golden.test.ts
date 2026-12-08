@@ -40,6 +40,8 @@ afterEach(async () => {
   setSystemTime();
   for (const f of FLAGS) delete process.env[f];
   delete process.env.SUMMARY_SWEEP_BOUNDED;
+  delete process.env.BOB_COSTAS_SHARED_READ;
+  delete process.env.BOB_COSTAS_SHARED_READ_MIN_REMAINING_MS;
   while (open.length) await open.pop()!.close();
 });
 
@@ -133,5 +135,11 @@ describe("Bob Costas flags-off golden (summaries regeneration push A)", () => {
     if (process.env.GOLDEN_WRITE === "1") return;
     for (const v of ["", "off"])
       expectGolden(FIXTURE, await run({ SUMMARY_SWEEP_BOUNDED: v, SUMMARY_SWEEP_PAGE_ROWS: "nope", SUMMARY_SWEEP_WINDOW_SECONDS: "1" }));
+  });
+
+  test("BOB_COSTAS_SHARED_READ empty, off or malformed (its tuning ignored): identical to main", async () => {
+    if (process.env.GOLDEN_WRITE === "1") return;
+    for (const v of ["", "off", "nope"])
+      expectGolden(FIXTURE, await run({ BOB_COSTAS_SHARED_READ: v, BOB_COSTAS_SHARED_READ_MIN_REMAINING_MS: "1" }));
   });
 });
