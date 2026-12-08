@@ -281,26 +281,44 @@ describe("sessionPipeline.lowPriorityQueue: deploy plan contract", () => {
     expect(() => checkRendered(unchanged20)).toThrow(/MaximumConcurrency 20 is outside 2-10/);
     // (b) Enabling a mapping that declares no cap at all.
     const { scalingConfig: _s, ...noCap } = mapping();
-    expect(() => checkRendered(update(noCap, { ...noCap, enabled: true }))).toThrow(/must plan exactly one scalingConfig.MaximumConcurrency \(found none\)/);
+    expect(() => checkRendered(update(noCap, { ...noCap, enabled: true }))).toThrow(/must plan a scalingConfig object holding exactly MaximumConcurrency/);
     // (c) Removing the declared scalingConfig (two `-` lines).
     const removed = update(mapping({ enabled: true }), noCap);
     expect(removed.detailed).toMatch(/- {3}scalingConfig:\n {2}- {5}MaximumConcurrency: 5/);
-    expect(() => checkRendered(removed)).toThrow(/found none/);
+    expect(() => checkRendered(removed)).toThrow(/must plan a scalingConfig object/);
     // A non-numeric cap, an extra scalingConfig key, a non-boolean or missing enabled.
     expect(() => checkRendered(update(mapping(), mapping({ ...cap("5") })))).toThrow(/MaximumConcurrency "5" is outside 2-10/);
-    expect(() => checkRendered(update(mapping(), mapping({ scalingConfig: { MaximumConcurrency: 5, Other: 1 } })))).toThrow(/exactly one scalingConfig.MaximumConcurrency/);
+    expect(() => checkRendered(update(mapping(), mapping({ scalingConfig: { MaximumConcurrency: 5, Other: 1 } })))).toThrow(/scalingConfig object holding exactly MaximumConcurrency/);
     expect(() => checkRendered(update(mapping(), mapping({ enabled: "true" })))).toThrow(/boolean enabled|may change only/);
     const { enabled: _e, ...noEnabled } = mapping();
     expect(() => checkRendered(update(mapping(), noEnabled))).toThrow(/boolean enabled \(found none\)/);
     // Create: the same planned-cap rule.
     expect(() => checkRendered(createAt(mapping({ ...cap(20) })))).toThrow(/MaximumConcurrency 20 is outside 2-10/);
-    expect(() => checkRendered(createAt(noCap))).toThrow(/found none/);
+    expect(() => checkRendered(createAt(noCap))).toThrow(/must plan a scalingConfig object/);
+    // A key literally named "scalingConfig.MaximumConcurrency" is not the scalingConfig object the provider reads:
+    // (a) an enabled create carrying only the dotted key; (b) an enable update swapping the nested cap 20 for it.
+    const dotted = { ...noCap, enabled: true, "scalingConfig.MaximumConcurrency": 5 };
+    const dottedCreate = createAt(dotted);
+    expect(dottedCreate.detailed).toContain("    scalingConfig.MaximumConcurrency: 5");
+    const oddKey = /properties hold a key with "\." or "\[": "scalingConfig\.MaximumConcurrency"/;
+    expect(() => checkRendered(dottedCreate)).toThrow(oddKey);
+    const dottedUpdate = update(mapping({ ...cap(20) }), dotted);
+    expect(dottedUpdate.detailed).toMatch(/\+ {3}scalingConfig\.MaximumConcurrency: 5/);
+    expect(() => checkRendered(dottedUpdate)).toThrow(oddKey);
+    // Alongside a valid nested cap, and nested or bracketed anywhere, such a key is still refused.
+    expect(() => checkRendered(update(mapping(), mapping({ enabled: true, "scalingConfig.MaximumConcurrency": 5 })))).toThrow(oddKey);
+    expect(() => checkRendered(update(mapping(), mapping({ enabled: true, scalingConfig: { MaximumConcurrency: 5, "a.b": 1 } })))).toThrow(/key with "\." or "\[": "a\.b"/);
+    expect(() => checkRendered(update(mapping(), mapping({ enabled: true, "functionResponseTypes[0]": "x" })))).toThrow(/key with "\." or "\[": "functionResponseTypes\[0\]"/);
+    expect(() => checkRendered(createAt(mapping({ tags: { "a.b": "x" } })))).toThrow(/key with "\." or "\[": "a\.b"/);
+    // The parse is typed, not a flattened path map: without the guard on such keys the dotted create still lacks
+    // the scalingConfig object (control on the rule underneath).
+    expect(() => checkRendered(createAt({ ...noCap, enabled: true }))).toThrow(/must plan a scalingConfig object holding exactly MaximumConcurrency/);
   });
 
   it("rendered plans: an update may change only enabled and the cap, compared path by path", () => {
     for (const over of [{ eventSourceArn: `${names.queueArn}` }, { functionName: "other" }, { batchSize: 100 }, { maximumBatchingWindow: "0 seconds" },
       { functionResponseTypes: [] }, { tags: { "96bulls:component": "other" } }, { tags: { "96bulls:component": "session-pipeline", owner: "x" } }])
-      expect(() => checkRendered(update(mapping(), mapping({ enabled: true, ...over })))).toThrow(/may change only enabled and MaximumConcurrency, not properties\./);
+      expect(() => checkRendered(update(mapping(), mapping({ enabled: true, ...over })))).toThrow(/may change only enabled and scalingConfig.MaximumConcurrency, not "/);
     // Nothing changed in the declared props: Alchemy renders "no declared property changes".
     const same = update(mapping(), mapping());
     expect(same.detailed).toContain("no declared property changes");
