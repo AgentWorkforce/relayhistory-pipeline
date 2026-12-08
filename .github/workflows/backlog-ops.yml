@@ -36,9 +36,13 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && format('backlog ops {0
 # scope (BACKLOG_OPS_ORGS, 1-64 orgs) drained after its ingest-admission stop, before the catch-up. It binds no run of
 # this workflow and takes no confirmation; stop_deploy_run names the deploy-private-ingest-worker run that stopped
 # admission (a run id, never a typed time). The gate checks that run and outputs its window; this job downloads its
-# live readback; the credential step derives stop_at from the readback's createdOn. Two reads, quiet_seconds apart
-# (default 600, 300-1800), each REPEATABLE READ READ ONLY on the owner login with default_transaction_read_only=on;
-# the receipt is counts only, orgs keyed org_1..org_n, and the run is green only on verdict pass.
+# live readback; the credential step derives stop_at from the readback's createdOn, and before and after the reads
+# proves the stop covers the scope and is still in force (the live Worker read with the dry environment's read-only
+# SECRET BACKLOG_OPS_CLOUDFLARE_READ_TOKEN, and no later deploy via this job's GITHUB_TOKEN; both for this mode only,
+# never given to the tool). Two reads at least quiet_seconds apart (default 600, 300-1800), each REPEATABLE READ READ
+# ONLY on the owner login with default_transaction_read_only=on, each followed by a LIST of every scoped org's admission
+# inbox with the dry role; the tool step is capped at 50 minutes. The receipt is counts only, orgs keyed
+# org_1..org_n, and the run is green only on verdict pass with the stop still in force.
 # Push and pull_request run only the credential-free tests (no secrets, no environment).
 on:
   workflow_dispatch:
@@ -126,6 +130,7 @@ on:
       - src/session-ingest/rearm-sweeper-receipt.ts
       - scripts/admission-quiet.ts
       - src/session-ingest/admission-quiet.ts
+      - src/session-ingest/admission-stop.ts
       - src/session-ingest/__tests__/admission-quiet*
   push:
     branches: [main]
@@ -154,6 +159,7 @@ on:
       - src/session-ingest/rearm-sweeper-receipt.ts
       - scripts/admission-quiet.ts
       - src/session-ingest/admission-quiet.ts
+      - src/session-ingest/admission-stop.ts
       - src/session-ingest/__tests__/admission-quiet*
 
 permissions:
@@ -330,9 +336,16 @@ jobs:
       # URL reaches the tool only over its stdin pipe; the role session only in the tool's environment. The presence
       # session id is given to this step only, for presence-dry only, and reaches the tool on the same stdin pipe.
       - name: Run the backlog tool (the only step holding the DB secret or the role session)
+        # admission-quiet-dry: settle (<= 1 min) + quiet_seconds (<= 30 min) + its own 15-minute slack, plus the live
+        # stop checks; every other mode keeps the job's limit.
+        timeout-minutes: ${{ inputs.mode == 'admission-quiet-dry' && 50 || 355 }}
         env:
           SUPABASE_MIGRATION_OWNER_URL: ${{ (startsWith(inputs.mode, 'backfill-') || startsWith(inputs.mode, 'export-') || startsWith(inputs.mode, 'marker-') || inputs.mode == 'presence-dry' || inputs.mode == 'admission-quiet-dry') && secrets.SUPABASE_MIGRATION_OWNER_URL || '' }}
           SESSION_PRESENCE_SESSION: ${{ inputs.mode == 'presence-dry' && secrets.SESSION_PRESENCE_SESSION || '' }}
+          # admission-quiet-dry's live stop check: a read-only Cloudflare token (Workers Scripts: Read) and this job's
+          # GITHUB_TOKEN (actions: read). Never passed to the tool child (its environment is an allowlist).
+          BACKLOG_OPS_CLOUDFLARE_READ_TOKEN: ${{ inputs.mode == 'admission-quiet-dry' && secrets.BACKLOG_OPS_CLOUDFLARE_READ_TOKEN || '' }}
+          GITHUB_TOKEN: ${{ inputs.mode == 'admission-quiet-dry' && github.token || '' }}
           BACKLOG_OPS_BUCKET: ${{ vars.BACKLOG_OPS_BUCKET }}
           BACKLOG_OPS_REGION: ${{ vars.BACKLOG_OPS_REGION }}
           BACKLOG_OPS_KMS_KEY_ARN: ${{ vars.BACKLOG_OPS_KMS_KEY_ARN }}
