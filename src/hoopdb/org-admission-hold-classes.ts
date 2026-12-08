@@ -81,6 +81,7 @@ export const ORG_ADMISSION_HOLD_CLASSES: Readonly<Record<string, HoldClassificat
   "sessions.ingest_operator_runtime_record_unverified_azure(text,text,text,text,uuid,text,text,boolean)": U("erase receipt outcome and sweep schedule, after its checked begin (Azure, namespace-bound)"),
   "sessions.ingest_operator_sweep_claim(uuid,text,text)": U("erase sweep lease only, after its checked begin"),
   "sessions.ingest_operator_sweep_settle(text,text,text,text,integer,uuid,text,bigint,text)": U("erase sweep pass result only, after its checked begin"),
+  "sessions.ingest_operator_sweep_authorize(text,text,text,text,integer,uuid)": U("erase sweep pass authority (DB-clock time left) only, after its checked begin"),
   "sessions.ingest_operator_runtime_release_azure(text,text,text,text,uuid,text,text)": U("erasure run lease, after its checked begin (Azure, namespace-bound)"),
   "sessions.ingest_operator_runtime_step_azure(text,text,text,text,uuid,text,text,bigint,text,text,text)": U("erasure step, after its checked begin (Azure, namespace-bound)"),
   "sessions.ingest_operator_runtime_write_begin(jsonb)": U("writer obligation; an upload of a held org is refused at its claim"),
