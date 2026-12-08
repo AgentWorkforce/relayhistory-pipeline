@@ -282,6 +282,52 @@ erase outstanding.
 Azurite has no soft delete, and **a run against a real Azure storage account is still owed**; the plan is
 [azure-real-account-proof.md](azure-real-account-proof.md).
 
+## Summary sentinels (in-service erase only)
+
+Design: [operator-erase-summary-workers.md](design/operator-erase-summary-workers.md) (rev 6). Bob Costas writes
+`…/s={sid}/summary/{short,long}.json.enc` with conditional requests (`If-None-Match: *`, or `If-Match` on the ETag it
+read). A request already sent can still land after the erase. The in-service worker (`buildSelfhostEraseRuntime`)
+therefore passes `summarySentinels`. The standalone Job and the location-based CLI do not, and are unchanged.
+
+For every session directory in the plan (storage discovery, which counts versions and delete markers, unioned with the
+caller's `knownSessionDirs` from `session_index` manifest keys), before any other deletion, the worker does the
+following, one directory at a time:
+
+1. Takes Bob's own summary locks for both keys, EXCLUSIVE and in C order, on one dedicated transaction (`summaryLockPort`:
+   `pg_advisory_xact_lock(hashtextextended('96bulls:summary:' || key, 0))`, the full object key including the key
+   root and org). It takes no GLOBAL, org or per-session lock. A handler inside its HEAD/PUT loop holds that lock, so
+   this step waits for it.
+2. Installs a fresh sentinel at each key: a single-part conditional PutObject whose body is constant apart from a
+   per-install random nonce, with metadata `summary-erased: v1` (`summary-sentinel.ts`). It uses `If-None-Match: *`
+   when there is no current object, otherwise `If-Match` on the listed current ETag. A 409 or 412 re-lists the key and
+   decides again. Any other failure fails the run, because an ambiguous outcome is never proof.
+3. Purges every other version and delete marker in the directory by exact version id. It never deletes the pinned
+   sentinel, and it respects the successor cutoff.
+4. Re-enumerates the directory. The directory is settled only when nothing but the two pinned sentinels remains and
+   both are current. The worker runs at most `SENTINEL_ROUNDS` rounds; an unsettled directory leaves the run
+   unverified and keeps the pointers.
+5. Releases the locks.
+
+Verification then accepts exactly the pinned sentinel versions, each still current, and nothing else.
+
+A request sent earlier with a fixed condition gets 412 at the store. The sentinel ETag is the MD5 of a nonce body, so
+no writer read it before. Active legacy code is different: it re-HEADs and would If-Match the sentinel's own ETag (the
+negative-control tests). The lock drain and the separate database cutover exist because of that case.
+
+Refusals (exit 2 codes, prefixed `session_erase_`):
+
+| Code | Cause |
+| --- | --- |
+| `summary_target_evidence_missing` | A known directory has no version at all |
+| `lifecycle_expires_key_root` / `lifecycle_unreadable` | A bucket lifecycle rule (Expiration, NoncurrentVersionExpiration, ExpiredObjectDeleteMarker) can reach the key root |
+| `summary_sentinel_encryption_unsupported` | The bucket default encryption is not none or AES256, or the writer sends request-level KMS. AWS documents the ETag as the body MD5 only for SSE-S3 or unencrypted single-part PUT |
+| `store_not_versioned` / `versioning_unreadable` | Bucket versioning is not Enabled |
+
+The eraser identity additionally needs `s3:PutObject` on `<keyRoot>/*/summary/*.json.enc`, plus
+`s3:GetBucketVersioning`, `s3:GetLifecycleConfiguration` and `s3:GetEncryptionConfiguration`. It needs no
+`GetObject`, because the sentinel is identified by the version id the eraser created. On Azure the same step uses a
+conditional Put Blob (metadata `summary_erased`). Azure lifecycle management policies are not read yet.
+
 ## Limits
 
 - **Versioned S3-compatible stores only** (AWS S3, MinIO, R2). It uses the

@@ -415,7 +415,8 @@ function s3Core(cfg: S3EraserConfig, label: string) {
     return new URL(`https://${cfg.bucket}.s3.${cfg.region}.amazonaws.com/${key ? encodeKeyPath(key) : ""}`);
   };
   const sign = cfg.signer ?? signRequest;
-  const request = async (method: string, target: URL | (() => URL), passStatuses: readonly number[] = [], beforeFetch?: BeforeFetch, dispatch?: DispatchRecord) => {
+  const request = async (method: string, target: URL | (() => URL), passStatuses: readonly number[] = [], beforeFetch?: BeforeFetch, dispatch?: DispatchRecord,
+    send?: { headers?: Record<string, string>; body?: Uint8Array }) => {
     // EVERY local preparation step before dispatch (the URL, headers, expiry refusal, hashing, signing, the abort
     // timer, the completed RequestInit, then the caller's gate LAST) is inside this block: any failure here is tagged
     // notSent (fetch was never called). A short-lived credential refusal keeps its own code (the credential stop).
@@ -426,15 +427,15 @@ function s3Core(cfg: S3EraserConfig, label: string) {
     let init: RequestInit;
     try {
       u = typeof target === "function" ? target() : target;
-      const headers = new Headers();
+      const headers = new Headers(send?.headers ?? {});
       const credentials = typeof cfg.credentials === "function" ? await cfg.credentials() : cfg.credentials;
       refuseIfExpired(credentials, label, Date.now()); // a short-lived key is never used to sign past expiry
-      await sign({ method, url: u, headers, payloadSha256: await sha256Hex(new Uint8Array()), region: cfg.region, credentials });
+      await sign({ method, url: u, headers, payloadSha256: await sha256Hex(send?.body ?? new Uint8Array()), region: cfg.region, credentials });
       // Arm the abort timer at the full per-request deadline and complete the RequestInit BEFORE the final gate, so the
       // time any of this takes (signing, hashing, building the signal) is seen by the gate. The timer started before
       // the gate's clock sample, so it fires no later than that sample + deadlineMs.
       const signal = AbortSignal.timeout(deadlineMs);
-      init = { method, headers, signal };
+      init = { method, headers, signal, ...(send?.body ? { body: send.body } : {}) };
       // The caller's final gate, LAST and synchronously before fetch: full issuance conditions at a fresh instant, and
       // the already-armed timer must end inside the protected interval (refused unsent otherwise, never shortened).
       const left = beforeFetch ? beforeFetch() : Number.POSITIVE_INFINITY;
@@ -530,7 +531,36 @@ function s3Core(cfg: S3EraserConfig, label: string) {
   return { url, request, fetchPage, strictPage, versions, deadlineMs };
 }
 
-export function createS3Eraser(cfg: S3EraserConfig): Eraser & PreservedVersionEraser & PagedEraser & LiveObjectProbe & ReceiptFence {
+/**
+ * A conditional PUT of one small object by the eraser identity (the operator erase's content-free barrier, e.g. the
+ * summary sentinel): `If-None-Match: *` or `If-Match: <eTag>`. A 409/412 is `conflict` (the condition did not hold:
+ * re-list and decide again); every other failure throws (ambiguous: the request may still have landed). `written`
+ * carries the version id the store created; an unversioned store refuses (`store_not_versioned`).
+ */
+export interface ConditionalPutter {
+  putObjectConditional(key: string, body: Uint8Array, opts: ConditionalPutOptions): Promise<{ status: "written"; versionId: string } | { status: "conflict" }>;
+}
+export interface ConditionalPutOptions {
+  condition: { ifNoneMatch: true } | { ifMatch: string };
+  contentType: string;
+  /** Metadata names `[a-z][a-z0-9-]*`, values printable ASCII: ids and constants only, never content. */
+  metadata: Readonly<Record<string, string>>;
+}
+export function isConditionalPutter(e: unknown): e is ConditionalPutter {
+  return !!e && typeof (e as ConditionalPutter).putObjectConditional === "function";
+}
+export function assertConditionalPut(key: string, opts: ConditionalPutOptions): void {
+  if (!key || key.endsWith("/") || key.split("/").some((seg) => seg === "." || seg === "..") || /[\x00-\x1f\x7f]/u.test(key))
+    throw coded("erasure_key_shape", "a conditional put names one object");
+  const c = opts.condition as { ifNoneMatch?: unknown; ifMatch?: unknown };
+  if (!(c.ifNoneMatch === true) === !(typeof c.ifMatch === "string" && /^"?[^"\x00-\x1f\x7f]{1,256}"?$/u.test(c.ifMatch)))
+    throw coded("erasure_put_condition", "exactly one put condition is required");
+  for (const [k, v] of Object.entries(opts.metadata))
+    if (!/^[a-z][a-z0-9-]{0,62}$/.test(k) || !/^[\x20-\x7e]{0,256}$/.test(v)) throw coded("erasure_put_metadata", "metadata must be ids and constants");
+}
+
+export function createS3Eraser(cfg: S3EraserConfig): Eraser & PreservedVersionEraser & PagedEraser & LiveObjectProbe & ReceiptFence & ConditionalPutter
+  & { bucketEncryption(): Promise<EncryptionRead> } {
   const { url, request, fetchPage, strictPage, versions, deadlineMs } = s3Core(cfg, "eraser");
   async function remove(list: Version[]): Promise<number> {
     if (list.some((v) => v.key.split("/").some((seg) => seg === "." || seg === "..")))
@@ -608,6 +638,24 @@ export function createS3Eraser(cfg: S3EraserConfig): Eraser & PreservedVersionEr
     },
     bucketLifecycle: () => readLifecycle(url, request),
     bucketVersioning: () => readVersioning(url, request),
+    // S3: a single-part conditional PutObject. With SSE-S3 or no encryption its ETag is the MD5 of the body (the only
+    // ETag format AWS documents), and every sentinel body carries a fresh nonce, so its ETag differs from any validator
+    // a writer read before (the caller's preflight refuses KMS encryption, whose ETag is not documented).
+    putObjectConditional: async (key, body, opts) => {
+      assertConditionalPut(key, opts);
+      const headers: Record<string, string> = { "content-type": opts.contentType };
+      for (const [k, v] of Object.entries(opts.metadata)) headers[`x-amz-meta-${k}`] = v;
+      if ("ifNoneMatch" in opts.condition) headers["if-none-match"] = "*";
+      else headers["if-match"] = `"${opts.condition.ifMatch.replace(/^"|"$/g, "")}"`;
+      const res = await request("PUT", url(key), [409, 412], undefined, undefined, { headers, body });
+      await res.body?.cancel().catch(() => {});
+      if (res.status === 409 || res.status === 412) return { status: "conflict" as const };
+      const versionId = res.headers.get("x-amz-version-id");
+      // An unversioned (or suspended) bucket answers no id or "null": a barrier there could be overwritten unseen.
+      if (!versionId || versionId === "null" || /[\x00-\x1f\x7f]/u.test(versionId)) throw coded("store_not_versioned", "the conditional put created no version");
+      return { status: "written" as const, versionId };
+    },
+    bucketEncryption: () => readEncryption(url, request),
     // One strict ListObjectVersions page at the exact key (no GetObject/HeadObject grant needed). The exact key sorts
     // first under its own prefix and S3 lists its versions newest first, so its IsLatest entry is on the first page.
     objectLive: async (key) => {
@@ -740,6 +788,22 @@ async function readVersioning(url: (k?: string) => URL, request: Requester): Pro
     if (st === "Enabled" || st === "Suspended") return { status: st };
     return { status: "unreadable", code: "versioning_unknown" };
   } catch (e) { return { status: "unreadable", code: (e as { code?: string }).code ?? "versioning_unreadable" }; }
+}
+
+/** The bucket's default encryption as read: "none" only on S3's own ServerSideEncryptionConfigurationNotFoundError. */
+export type EncryptionRead = { status: "none" } | { status: "algorithms"; algorithms: string[] } | { status: "unreadable"; code: string };
+/** GetBucketEncryption, read-only (s3:GetEncryptionConfiguration). */
+async function readEncryption(url: (k?: string) => URL, request: Requester): Promise<EncryptionRead> {
+  const u = url(); u.searchParams.set("encryption", "");
+  let res: Response;
+  try { res = await request("GET", u, [404]); } catch (e) { return { status: "unreadable", code: (e as { code?: string }).code ?? "s3_error" }; }
+  try {
+    const xml = utf8Strict(await boundedBody(res, 64 * 1024, "encryption_unreadable"), "encryption_unreadable");
+    if (res.status === 404) return /<Code>ServerSideEncryptionConfigurationNotFoundError<\/Code>/.test(xml) ? { status: "none" } : { status: "unreadable", code: "s3_404" };
+    assertInventoryXml(xml, "ServerSideEncryptionConfiguration");
+    const algorithms = [...xml.matchAll(/<SSEAlgorithm>([^<]*)<\/SSEAlgorithm>/g)].map((m) => m[1]!);
+    return algorithms.length ? { status: "algorithms", algorithms } : { status: "unreadable", code: "encryption_unknown" };
+  } catch (e) { return { status: "unreadable", code: (e as { code?: string }).code ?? "encryption_unreadable" }; }
 }
 
 /**

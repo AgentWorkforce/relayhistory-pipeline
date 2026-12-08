@@ -418,7 +418,9 @@ describe("fences and feature detection", () => {
 
   test("columns missing: flags behave as off, one warning, no crash", async () => {
     const w = await world();
-    await w.pg.exec("ALTER TABLE sessions.session_summaries DROP COLUMN degraded");
+    // 96bulls 0007: the runtime view pins the table columns; rebuild it after the drop, as a schema
+    // without 0006 would have it.
+    await w.pg.exec("DROP VIEW IF EXISTS sessions.session_summaries_runtime; ALTER TABLE sessions.session_summaries DROP COLUMN degraded; CREATE VIEW sessions.session_summaries_runtime AS SELECT * FROM sessions.session_summaries");
     await w.session("m1", 2, 2, "done");
     const first = await w.handle("m1", { regen: ALL, summarizer: failing() });
     expect(first.result ?? null).toBeNull();

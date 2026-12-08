@@ -33,6 +33,7 @@ async function setup() {
   await pg.exec(`INSERT INTO sessions.session_summaries (org_id, workspace_id, harness, session_id, machine_id, kind, trace_id, revision, content_sha256, summary)
                  VALUES ('o','w','claude','old','m','short','01a188e1-ef86-7b16-938a-e91b6b78643b',1,'${"d".repeat(64)}','OLD PLAINTEXT')`);
   await pg.exec(MIG("0004_summary_pointers.sql"));
+  await pg.exec(MIG("0007_summary_erase_cutover.sql"));
   const q = async (text: string, params?: unknown[]) => ({
     rows: (await pg.query(text, params as never)).rows as never[],
   });

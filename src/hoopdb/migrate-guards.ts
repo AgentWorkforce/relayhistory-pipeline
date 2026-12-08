@@ -284,7 +284,10 @@ export const RUNTIME_APPLICATION_TABLE_PRIVILEGES = {
   "sessions.repos": ["SELECT", "INSERT", "UPDATE", "DELETE"],
   "sessions.repo_names": ["SELECT", "INSERT", "UPDATE", "DELETE"],
   "sessions.session_index_ext": ["SELECT", "INSERT", "UPDATE", "DELETE"],
-  "sessions.session_summaries": ["SELECT", "INSERT", "UPDATE", "DELETE"],
+  // 96bulls 0007 (operator erase with Bob running): no direct privilege on the base table. Every older Bob
+  // reads `revision` there before its summary PUT, so it stops before any object request; current code
+  // reads the owner view and writes through summary_publish_v1 / summary_stamp_turns_v1.
+  "sessions.session_summaries_runtime": ["SELECT"],
   "sessions.session_verdicts": ["SELECT", "INSERT", "UPDATE", "DELETE"],
   "sessions.session_directory": ["SELECT", "INSERT", "UPDATE", "DELETE"],
   "sessions.session_directory_users": ["SELECT", "INSERT", "UPDATE", "DELETE"],
@@ -314,6 +317,12 @@ export const RUNTIME_APPLICATION_TABLE_PRIVILEGES = {
   "sessions.session_analysis_ticket_invocations": ["SELECT", "INSERT", "UPDATE", "DELETE"],
   "sessions.session_analysis_ticket_reservations": ["SELECT", "INSERT"],
 } as const satisfies Record<string, readonly string[]>;
+
+/**
+ * Relations the runtime role must hold NO privilege on, revoked by every migrate run (an install that
+ * predates the catalog entry's removal still holds the old grant). 96bulls 0007: the summary base table.
+ */
+export const RUNTIME_APPLICATION_REVOKED_TABLES = ["sessions.session_summaries"] as const;
 
 export const RUNTIME_APPLICATION_SEQUENCES = [
   "sessions.pipeline_jobs_id_seq",
@@ -463,8 +472,11 @@ export const RUNTIME_APPLICATION_FUNCTIONS = [
   "sessions.set_session_state(text,text,text,text,text,text,timestamp with time zone)",
   "sessions.set_session_state_for_publication(text,text,text,text,text,text,bigint,text,timestamp with time zone,text)",
   "sessions.settle_search_job_v1(bigint,uuid,text)",
+  "sessions.summary_publish_v1(jsonb)",
   "sessions.summary_regeneration_audit_append_v1(jsonb)",
   "sessions.summary_regeneration_audit_purge_v1(integer)",
+  "sessions.summary_stamp_turns_v1(text,text,text,text,text,text,bigint,integer)",
+  "sessions.summary_write_fenced_v1(text,text,text,text[])",
   "sessions.upsert_machine(text,text,text,text,text,text,timestamp with time zone)",
   "sessions.upsert_session_index(jsonb)",
   "sessions.work_groups_publish_v1(text,text,jsonb)",
@@ -1694,7 +1706,7 @@ export const SESSIONS_FUNCTION_EVENT_TRIGGER_TAGS: readonly string[] =
  * `__RUNTIME_ROLE__`: exactly the reviewed body in the bootstrap file.
  */
 export const SESSIONS_FUNCTION_EVENT_TRIGGER_PROSRC_SHA256 =
-  "ce11ddb62a2d44e1e28d98a26ef3d71b96558b480a9c33ba52ea46b85ff81087";
+  "f9cd464e0b4854ee97cf51b7c0f7baf590ce88104076d8ec39e7d44be9693539";
 export const SESSIONS_FUNCTION_EVENT_TRIGGER_PROCONFIG: readonly string[] =
   Object.freeze(["search_path=pg_catalog, pg_temp"]);
 const RUNTIME_LITERAL = /v_runtime text := '([a-z_][a-z0-9_]{0,62})';/g;

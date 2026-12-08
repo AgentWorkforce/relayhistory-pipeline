@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import pg from "pg";
 import { createPostgresSearchIndex } from "../../packages/pipeline/src/search-index/postgres.ts";
 import { createOpenSearchSearchIndex, DEFAULT_OPENSEARCH_INDEX_PREFIX } from "../../packages/pipeline/src/search-index/opensearch.ts";
-import { createS3Eraser, type PagedEraser } from "../migration/neon-s3-erasure/eraser.ts";
+import { createS3Eraser, isConditionalPutter, type PagedEraser } from "../migration/neon-s3-erasure/eraser.ts";
 import { createAzureBlobEraser } from "../migration/azure-blob-erasure/eraser.ts";
 import { azureEraseTarget, createAzureEraseEraser, createAzurePreflightGate, eraseOnAzure, writerAzureEndpoint } from "./azure-target.ts";
 import { postgresConnectionString, postgresTlsOptions } from "../shared/postgres-tls.ts";
@@ -13,7 +13,7 @@ import type { SqlRun } from "../session-ingest/ledger-sql.ts";
 import type { SessionEraseConfig } from "../session-ingest/session-erase.ts";
 import { INBOX_NAMESPACE } from "../session-ingest/async-admission.ts";
 import { INBOX_UPLOAD_NAMESPACE } from "../session-ingest/upload-inbox-contract.ts";
-import { eraseDiscoveredSessionBytes } from "./selfhost-eraser.ts";
+import { assertNoExpiryUnderRoot, assertSentinelEncryption, eraseDiscoveredSessionBytes, SessionEraseRefused, type SummarySentinelPort } from "./selfhost-eraser.ts";
 import { azureEraseConfig, sessionEraseConfig as bytesConfig, sessionEraseS3Credentials } from "./selfhost-eraser-main.ts";
 import { eraserRoleCredentials, refuseAwsRoleOnAzure, sessionEraseOpenSearchAuth, sessionEraseRole, sessionEraseS3Auth } from "./aws-role.ts";
 import type { AwsCredentials } from "../../packages/object-store/src/sigv4.ts";
@@ -205,6 +205,45 @@ export function decisionRecordsErasePort(env: NodeJS.ProcessEnv, run: SqlRun, id
   return env.SUMMARY_DECISION_RECORDS_ENABLED === "true" ? sqlDecisionRecordsErase(run, identity) : undefined;
 }
 
+/**
+ * Bob Costas's per-key summary advisory locks (src/bob-costas/handler.ts: `pg_advisory_xact_lock(hashtextextended(
+ * '96bulls:summary:' || <summary object key>, 0))`, held from before its HEAD until its COMMIT), taken EXCLUSIVE in C
+ * order on ONE dedicated transaction and held across `work` (the sentinel install, purge and re-enumeration of one
+ * session directory). Only these locks: no GLOBAL, org or per-session erase lock, so this never orders against erase
+ * admission or writer registration. The transaction does no SQL besides the locks; idle-in-transaction is disabled
+ * for it alone, so slow store calls do not kill the connection mid-fence (that would release the locks early).
+ */
+export function summaryLockPort(pool: Pick<pg.Pool, "connect">): SummarySentinelPort["summaryLocks"] {
+  return async (keys, work) => {
+    const sorted = [...keys].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+      await client.query("SET LOCAL idle_in_transaction_session_timeout = 0");
+      for (const key of sorted) await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`96bulls:summary:${key}`]);
+      const result = await work();
+      await client.query("COMMIT");
+      return result;
+    } catch (error) { await client.query("ROLLBACK").catch(() => {}); throw error; }
+    finally { client.release(); }
+  };
+}
+
+/**
+ * The S3 store preflight for summary sentinels: versioning Enabled, and no lifecycle rule that could expire the
+ * sentinel, a noncurrent version or a delete marker under the key root (assertNoExpiryUnderRoot). Read-only; needs
+ * s3:GetBucketVersioning and s3:GetLifecycleConfiguration on the eraser identity. Anything unreadable refuses.
+ */
+export function s3SentinelPreflight(eraser: ReturnType<typeof createS3Eraser>, keyRoot: string, writerKms: boolean): () => Promise<void> {
+  return async () => {
+    const versioning = await eraser.bucketVersioning();
+    if (versioning.status !== "Enabled") throw new SessionEraseRefused(versioning.status === "unreadable" ? "versioning_unreadable" : "store_not_versioned");
+    assertNoExpiryUnderRoot(await eraser.bucketLifecycle(), keyRoot);
+    // Also needs s3:GetEncryptionConfiguration on the eraser identity.
+    assertSentinelEncryption(await eraser.bucketEncryption(), writerKms);
+  };
+}
+
 export async function buildSelfhostEraseRuntime(input: {
   env: NodeJS.ProcessEnv; keyRoot: string; api: SessionEraseConfig; enforced?: true; bytesEnabled?: true;
   run: SqlRun; pool: pg.Pool; metadata: pg.PoolConfig; log?: (fields: Record<string, unknown>) => void;
@@ -240,6 +279,7 @@ export async function buildSelfhostEraseRuntime(input: {
     fetch(url, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000) })) as typeof fetch;
   let config: ReturnType<typeof bytesConfig>;
   let eraser: PagedEraser;
+  let sentinelPreflight: (() => Promise<void>) | undefined;
   // Azure: the data-plane preflight gates the worker's byte work, never this startup (azure-target.ts).
   let gate = <T>(work: () => Promise<T>) => work();
   // The eraser role (aws-role.ts): one assumed session signs S3 (SESSION_ERASE_S3_AUTH=role) and OpenSearch
@@ -273,8 +313,20 @@ export async function buildSelfhostEraseRuntime(input: {
       || (config.endpoint ?? null) !== writerEndpoint(env)) throw Error("96bulls: operator eraser must target the writer store, without dry run");
     // STS is called in the store's region (SESSION_ERASE_S3_REGION, which must equal LOCKER_REGION).
     roleCredentials = role ? eraserRoleCredentials(env, role, { region: config.region, fetch: timed }) : undefined;
-    eraser = createS3Eraser({ bucket: config.bucket, region: config.region, endpoint: config.endpoint, credentials: sessionEraseS3Credentials(env, roleCredentials), fetch: timed });
+    const s3 = createS3Eraser({ bucket: config.bucket, region: config.region, endpoint: config.endpoint, credentials: sessionEraseS3Credentials(env, roleCredentials), fetch: timed });
+    eraser = s3;
+    // The self-host Locker writer sends no request-level SSE (src/shared/locker.ts buildLockerStore: createS3Store
+    // without serverSideEncryption / sseKmsKeyId), so the bucket default alone decides the ETag format.
+    sentinelPreflight = s3SentinelPreflight(s3, config.keyRoot, false);
   }
+  // Summary sentinels (design rev 6): every erased session dir keeps a content-free barrier at its summary keys,
+  // installed under Bob Costas's own summary locks. The Azure store's own preflight (versioning, soft delete) gates
+  // the byte work already; its lifecycle management policy is not read here (see docs).
+  if (!isConditionalPutter(eraser)) throw Error("96bulls: operator eraser cannot write the summary sentinel");
+  const summarySentinels: SummarySentinelPort = {
+    summaryLocks: summaryLockPort(input.pool), store: eraser,
+    ...(sentinelPreflight ? { preflight: sentinelPreflight } : {}),
+  };
   if (roleCredentials) {
     // Not a startup gate (an STS outage must not stop ingest): one probe whose outcome code shows a wrong trust policy
     // or a pod already running as the eraser role at rollout, not at the first erase. Codes only, never a value.
@@ -286,8 +338,10 @@ export async function buildSelfhostEraseRuntime(input: {
   const search = await searchPort(env, input.metadata, roleCredentials);
   const worker = sessionEraseWorker({ ledger, identity, search: search.port, log: input.log, ...(decisionRecords ? { decisionRecords } : {}),
     bytes: {
+      // TODO(parent, rev 6): pass `knownSessionDirs` from every session_index manifest_key of the scope (live and
+      // tombstoned) once the SQL side exposes them; until then the fenced set is storage discovery only.
       erase: (key, authorize) => gate(() => eraseDiscoveredSessionBytes(eraser, key, { keyRoot: config.keyRoot, bucket: config.bucket, concurrency: config.concurrency,
-        authorize, log: input.log, ...provider })),
+        authorize, log: input.log, summarySentinels, ...provider })),
       stagesAbsent: (key, authorize) => gate(() => stagedObjectsAbsent(eraser, config.keyRoot, key, authorize)),
     },
     async searchLock(work, action) {

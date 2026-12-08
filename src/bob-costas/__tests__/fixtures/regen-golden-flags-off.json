@@ -5,7 +5,7 @@
       "result": null,
       "queries": [
         {
-          "text": "SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM sessions.session_summaries\n        WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
+          "text": "SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM sessions.session_summaries_runtime\n        WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
           "params": [
             "o",
             "w",
@@ -26,7 +26,18 @@
           ]
         },
         {
-          "text": "SELECT revision FROM sessions.session_summaries\n          WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
+          "text": "SELECT sessions.summary_write_fenced_v1($1,$2,$3,$4::text[]) AS fenced",
+          "params": [
+            "o",
+            "w",
+            "claude",
+            [
+              "s1"
+            ]
+          ]
+        },
+        {
+          "text": "SELECT revision FROM sessions.session_summaries_runtime\n          WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
           "params": [
             "o",
             "w",
@@ -37,24 +48,20 @@
           ]
         },
         {
-          "text": "INSERT INTO sessions.session_summaries\n           (org_id, workspace_id, harness, session_id, machine_id, kind, session_uuid, trace_id, revision,\n            content_sha256, status, object_key, object_sha256, key_id, tokens_in, tokens_out, generated_at)\n         VALUES ($1,$2,$3,$4,$5,$6,$7::uuid,$8::uuid,$9,$10,$11,$12,$13,$14,$15,$16, now())\n         ON CONFLICT (org_id, workspace_id, harness, session_id, machine_id, kind) DO UPDATE SET\n           session_uuid = coalesce(excluded.session_uuid, sessions.session_summaries.session_uuid),\n           trace_id = excluded.trace_id, revision = excluded.revision, content_sha256 = excluded.content_sha256,\n           status = excluded.status, object_key = excluded.object_key, object_sha256 = excluded.object_sha256,\n           key_id = excluded.key_id, tokens_in = excluded.tokens_in, tokens_out = excluded.tokens_out, generated_at = now()",
+          "text": "SELECT sessions.summary_write_fenced_v1($1,$2,$3,$4::text[]) AS fenced",
           "params": [
             "o",
             "w",
             "claude",
-            "s1",
-            "m",
-            "long",
-            "01a188e1-ef86-7892-9389-39149894eeec",
-            "01a188e1-ef86-7b16-938a-e91b6b78643b",
-            2,
-            "2222222222222222222222222222222222222222222222222222222222222222",
-            "ready",
-            "v1/ws=w/m=m/h=claude/d=2026/10/29/s=s1/summary/long.json.enc",
-            "<volatile>",
-            "hkdf1:k1",
-            0,
-            0
+            [
+              "s1"
+            ]
+          ]
+        },
+        {
+          "text": "SELECT sessions.summary_publish_v1($1::jsonb)",
+          "params": [
+            "{\"orgId\":\"o\",\"workspaceId\":\"w\",\"harness\":\"claude\",\"sessionId\":\"s1\",\"machineId\":\"m\",\"kind\":\"long\",\"sessionUuid\":\"01a188e1-ef86-7892-9389-39149894eeec\",\"traceId\":\"01a188e1-ef86-7b16-938a-e91b6b78643b\",\"revision\":\"2\",\"contentSha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"status\":\"ready\",\"objectKey\":\"v1/ws=w/m=m/h=claude/d=2026/10/29/s=s1/summary/long.json.enc\",\"objectSha256\":\"<volatile>\",\"keyId\":\"hkdf1:k1\",\"tokensIn\":0,\"tokensOut\":0}"
           ]
         },
         {
@@ -90,7 +97,7 @@
       },
       "queries": [
         {
-          "text": "SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM sessions.session_summaries\n        WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
+          "text": "SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM sessions.session_summaries_runtime\n        WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
           "params": [
             "o",
             "w",
@@ -108,7 +115,7 @@
       "result": null,
       "queries": [
         {
-          "text": "SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM sessions.session_summaries\n        WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
+          "text": "SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM sessions.session_summaries_runtime\n        WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
           "params": [
             "o",
             "w",
@@ -129,7 +136,18 @@
           ]
         },
         {
-          "text": "SELECT revision FROM sessions.session_summaries\n          WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
+          "text": "SELECT sessions.summary_write_fenced_v1($1,$2,$3,$4::text[]) AS fenced",
+          "params": [
+            "o",
+            "w",
+            "claude",
+            [
+              "s1"
+            ]
+          ]
+        },
+        {
+          "text": "SELECT revision FROM sessions.session_summaries_runtime\n          WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
           "params": [
             "o",
             "w",
@@ -140,24 +158,20 @@
           ]
         },
         {
-          "text": "INSERT INTO sessions.session_summaries\n           (org_id, workspace_id, harness, session_id, machine_id, kind, session_uuid, trace_id, revision,\n            content_sha256, status, object_key, object_sha256, key_id, tokens_in, tokens_out, generated_at)\n         VALUES ($1,$2,$3,$4,$5,$6,$7::uuid,$8::uuid,$9,$10,$11,$12,$13,$14,$15,$16, now())\n         ON CONFLICT (org_id, workspace_id, harness, session_id, machine_id, kind) DO UPDATE SET\n           session_uuid = coalesce(excluded.session_uuid, sessions.session_summaries.session_uuid),\n           trace_id = excluded.trace_id, revision = excluded.revision, content_sha256 = excluded.content_sha256,\n           status = excluded.status, object_key = excluded.object_key, object_sha256 = excluded.object_sha256,\n           key_id = excluded.key_id, tokens_in = excluded.tokens_in, tokens_out = excluded.tokens_out, generated_at = now()",
+          "text": "SELECT sessions.summary_write_fenced_v1($1,$2,$3,$4::text[]) AS fenced",
           "params": [
             "o",
             "w",
             "claude",
-            "s1",
-            "m",
-            "short",
-            "01a188e1-ef86-7892-9389-39149894eeec",
-            "01a188e1-ef86-7b16-938a-e91b6b78643b",
-            2,
-            "2222222222222222222222222222222222222222222222222222222222222222",
-            "ready",
-            "v1/ws=w/m=m/h=claude/d=2026/10/29/s=s1/summary/short.json.enc",
-            "<volatile>",
-            "hkdf1:k1",
-            0,
-            0
+            [
+              "s1"
+            ]
+          ]
+        },
+        {
+          "text": "SELECT sessions.summary_publish_v1($1::jsonb)",
+          "params": [
+            "{\"orgId\":\"o\",\"workspaceId\":\"w\",\"harness\":\"claude\",\"sessionId\":\"s1\",\"machineId\":\"m\",\"kind\":\"short\",\"sessionUuid\":\"01a188e1-ef86-7892-9389-39149894eeec\",\"traceId\":\"01a188e1-ef86-7b16-938a-e91b6b78643b\",\"revision\":\"2\",\"contentSha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"status\":\"ready\",\"objectKey\":\"v1/ws=w/m=m/h=claude/d=2026/10/29/s=s1/summary/short.json.enc\",\"objectSha256\":\"<volatile>\",\"keyId\":\"hkdf1:k1\",\"tokensIn\":0,\"tokensOut\":0}"
           ]
         },
         {
@@ -193,7 +207,7 @@
       },
       "queries": [
         {
-          "text": "SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM sessions.session_summaries\n        WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
+          "text": "SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM sessions.session_summaries_runtime\n        WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
           "params": [
             "o",
             "w",
@@ -211,7 +225,7 @@
       "result": null,
       "queries": [
         {
-          "text": "SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM sessions.session_summaries\n        WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
+          "text": "SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM sessions.session_summaries_runtime\n        WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
           "params": [
             "o",
             "w",
@@ -232,7 +246,18 @@
           ]
         },
         {
-          "text": "SELECT revision FROM sessions.session_summaries\n          WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
+          "text": "SELECT sessions.summary_write_fenced_v1($1,$2,$3,$4::text[]) AS fenced",
+          "params": [
+            "o",
+            "w",
+            "claude",
+            [
+              "s1"
+            ]
+          ]
+        },
+        {
+          "text": "SELECT revision FROM sessions.session_summaries_runtime\n          WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
           "params": [
             "o",
             "w",
@@ -243,24 +268,20 @@
           ]
         },
         {
-          "text": "INSERT INTO sessions.session_summaries\n           (org_id, workspace_id, harness, session_id, machine_id, kind, session_uuid, trace_id, revision,\n            content_sha256, status, object_key, object_sha256, key_id, tokens_in, tokens_out, generated_at)\n         VALUES ($1,$2,$3,$4,$5,$6,$7::uuid,$8::uuid,$9,$10,$11,$12,$13,$14,$15,$16, now())\n         ON CONFLICT (org_id, workspace_id, harness, session_id, machine_id, kind) DO UPDATE SET\n           session_uuid = coalesce(excluded.session_uuid, sessions.session_summaries.session_uuid),\n           trace_id = excluded.trace_id, revision = excluded.revision, content_sha256 = excluded.content_sha256,\n           status = excluded.status, object_key = excluded.object_key, object_sha256 = excluded.object_sha256,\n           key_id = excluded.key_id, tokens_in = excluded.tokens_in, tokens_out = excluded.tokens_out, generated_at = now()",
+          "text": "SELECT sessions.summary_write_fenced_v1($1,$2,$3,$4::text[]) AS fenced",
           "params": [
             "o",
             "w",
             "claude",
-            "s1",
-            "m",
-            "long",
-            "01a188e1-ef86-7892-9389-39149894eeec",
-            "01a188e1-ef86-7b16-938a-e91b6b78643b",
-            3,
-            "3333333333333333333333333333333333333333333333333333333333333333",
-            "ready",
-            "v1/ws=w/m=m/h=claude/d=2026/10/29/s=s1/summary/long.json.enc",
-            "<volatile>",
-            "hkdf1:k1",
-            0,
-            0
+            [
+              "s1"
+            ]
+          ]
+        },
+        {
+          "text": "SELECT sessions.summary_publish_v1($1::jsonb)",
+          "params": [
+            "{\"orgId\":\"o\",\"workspaceId\":\"w\",\"harness\":\"claude\",\"sessionId\":\"s1\",\"machineId\":\"m\",\"kind\":\"long\",\"sessionUuid\":\"01a188e1-ef86-7892-9389-39149894eeec\",\"traceId\":\"01a188e1-ef86-7b16-938a-e91b6b78643b\",\"revision\":\"3\",\"contentSha256\":\"3333333333333333333333333333333333333333333333333333333333333333\",\"status\":\"ready\",\"objectKey\":\"v1/ws=w/m=m/h=claude/d=2026/10/29/s=s1/summary/long.json.enc\",\"objectSha256\":\"<volatile>\",\"keyId\":\"hkdf1:k1\",\"tokensIn\":0,\"tokensOut\":0}"
           ]
         },
         {
@@ -296,7 +317,7 @@
       },
       "queries": [
         {
-          "text": "SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM sessions.session_summaries\n        WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
+          "text": "SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM sessions.session_summaries_runtime\n        WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
           "params": [
             "o",
             "w",
@@ -314,7 +335,7 @@
       "result": null,
       "queries": [
         {
-          "text": "SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM sessions.session_summaries\n        WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
+          "text": "SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM sessions.session_summaries_runtime\n        WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
           "params": [
             "o",
             "w",
@@ -335,7 +356,18 @@
           ]
         },
         {
-          "text": "SELECT revision FROM sessions.session_summaries\n          WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
+          "text": "SELECT sessions.summary_write_fenced_v1($1,$2,$3,$4::text[]) AS fenced",
+          "params": [
+            "o",
+            "w",
+            "claude",
+            [
+              "s2"
+            ]
+          ]
+        },
+        {
+          "text": "SELECT revision FROM sessions.session_summaries_runtime\n          WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
           "params": [
             "o",
             "w",
@@ -346,24 +378,20 @@
           ]
         },
         {
-          "text": "INSERT INTO sessions.session_summaries\n           (org_id, workspace_id, harness, session_id, machine_id, kind, session_uuid, trace_id, revision,\n            content_sha256, status, object_key, object_sha256, key_id, tokens_in, tokens_out, generated_at)\n         VALUES ($1,$2,$3,$4,$5,$6,$7::uuid,$8::uuid,$9,$10,$11,$12,$13,$14,$15,$16, now())\n         ON CONFLICT (org_id, workspace_id, harness, session_id, machine_id, kind) DO UPDATE SET\n           session_uuid = coalesce(excluded.session_uuid, sessions.session_summaries.session_uuid),\n           trace_id = excluded.trace_id, revision = excluded.revision, content_sha256 = excluded.content_sha256,\n           status = excluded.status, object_key = excluded.object_key, object_sha256 = excluded.object_sha256,\n           key_id = excluded.key_id, tokens_in = excluded.tokens_in, tokens_out = excluded.tokens_out, generated_at = now()",
+          "text": "SELECT sessions.summary_write_fenced_v1($1,$2,$3,$4::text[]) AS fenced",
           "params": [
             "o",
             "w",
             "claude",
-            "s2",
-            "m",
-            "long",
-            "01a188e1-ef86-7892-9389-39149894eeec",
-            "01a188e1-ef86-7b16-938a-e91b6b78643b",
-            2,
-            "2222222222222222222222222222222222222222222222222222222222222222",
-            "ready",
-            "v1/ws=w/m=m/h=claude/d=2026/10/29/s=s2/summary/long.json.enc",
-            "<volatile>",
-            "hkdf1:k1",
-            0,
-            0
+            [
+              "s2"
+            ]
+          ]
+        },
+        {
+          "text": "SELECT sessions.summary_publish_v1($1::jsonb)",
+          "params": [
+            "{\"orgId\":\"o\",\"workspaceId\":\"w\",\"harness\":\"claude\",\"sessionId\":\"s2\",\"machineId\":\"m\",\"kind\":\"long\",\"sessionUuid\":\"01a188e1-ef86-7892-9389-39149894eeec\",\"traceId\":\"01a188e1-ef86-7b16-938a-e91b6b78643b\",\"revision\":\"2\",\"contentSha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"status\":\"ready\",\"objectKey\":\"v1/ws=w/m=m/h=claude/d=2026/10/29/s=s2/summary/long.json.enc\",\"objectSha256\":\"<volatile>\",\"keyId\":\"hkdf1:k1\",\"tokensIn\":0,\"tokensOut\":0}"
           ]
         },
         {
@@ -414,7 +442,7 @@
       "result": null,
       "queries": [
         {
-          "text": "SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM sessions.session_summaries\n        WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
+          "text": "SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM sessions.session_summaries_runtime\n        WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
           "params": [
             "o",
             "w",
@@ -435,7 +463,18 @@
           ]
         },
         {
-          "text": "SELECT revision FROM sessions.session_summaries\n          WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
+          "text": "SELECT sessions.summary_write_fenced_v1($1,$2,$3,$4::text[]) AS fenced",
+          "params": [
+            "o",
+            "w",
+            "claude",
+            [
+              "s3"
+            ]
+          ]
+        },
+        {
+          "text": "SELECT revision FROM sessions.session_summaries_runtime\n          WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
           "params": [
             "o",
             "w",
@@ -446,24 +485,20 @@
           ]
         },
         {
-          "text": "INSERT INTO sessions.session_summaries\n           (org_id, workspace_id, harness, session_id, machine_id, kind, session_uuid, trace_id, revision,\n            content_sha256, status, object_key, object_sha256, key_id, tokens_in, tokens_out, generated_at)\n         VALUES ($1,$2,$3,$4,$5,$6,$7::uuid,$8::uuid,$9,$10,$11,$12,$13,$14,$15,$16, now())\n         ON CONFLICT (org_id, workspace_id, harness, session_id, machine_id, kind) DO UPDATE SET\n           session_uuid = coalesce(excluded.session_uuid, sessions.session_summaries.session_uuid),\n           trace_id = excluded.trace_id, revision = excluded.revision, content_sha256 = excluded.content_sha256,\n           status = excluded.status, object_key = excluded.object_key, object_sha256 = excluded.object_sha256,\n           key_id = excluded.key_id, tokens_in = excluded.tokens_in, tokens_out = excluded.tokens_out, generated_at = now()",
+          "text": "SELECT sessions.summary_write_fenced_v1($1,$2,$3,$4::text[]) AS fenced",
           "params": [
             "o",
             "w",
             "claude",
-            "s3",
-            "m",
-            "long",
-            "01a188e1-ef86-7892-9389-39149894eeec",
-            "01a188e1-ef86-7b16-938a-e91b6b78643b",
-            2,
-            "2222222222222222222222222222222222222222222222222222222222222222",
-            "ready",
-            "v1/ws=w/m=m/h=claude/d=2026/10/29/s=s3/summary/long.json.enc",
-            "<volatile>",
-            "hkdf1:k1",
-            0,
-            0
+            [
+              "s3"
+            ]
+          ]
+        },
+        {
+          "text": "SELECT sessions.summary_publish_v1($1::jsonb)",
+          "params": [
+            "{\"orgId\":\"o\",\"workspaceId\":\"w\",\"harness\":\"claude\",\"sessionId\":\"s3\",\"machineId\":\"m\",\"kind\":\"long\",\"sessionUuid\":\"01a188e1-ef86-7892-9389-39149894eeec\",\"traceId\":\"01a188e1-ef86-7b16-938a-e91b6b78643b\",\"revision\":\"2\",\"contentSha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"status\":\"ready\",\"objectKey\":\"v1/ws=w/m=m/h=claude/d=2026/10/29/s=s3/summary/long.json.enc\",\"objectSha256\":\"<volatile>\",\"keyId\":\"hkdf1:k1\",\"tokensIn\":0,\"tokensOut\":0}"
           ]
         },
         {
@@ -512,7 +547,7 @@
       "result": null,
       "queries": [
         {
-          "text": "SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM sessions.session_summaries\n        WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
+          "text": "SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM sessions.session_summaries_runtime\n        WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
           "params": [
             "o",
             "w",
@@ -533,7 +568,18 @@
           ]
         },
         {
-          "text": "SELECT revision FROM sessions.session_summaries\n          WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
+          "text": "SELECT sessions.summary_write_fenced_v1($1,$2,$3,$4::text[]) AS fenced",
+          "params": [
+            "o",
+            "w",
+            "claude",
+            [
+              "s4"
+            ]
+          ]
+        },
+        {
+          "text": "SELECT revision FROM sessions.session_summaries_runtime\n          WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6",
           "params": [
             "o",
             "w",
@@ -544,24 +590,9 @@
           ]
         },
         {
-          "text": "INSERT INTO sessions.session_summaries\n           (org_id, workspace_id, harness, session_id, machine_id, kind, session_uuid, trace_id, revision,\n            content_sha256, status, object_key, object_sha256, key_id, tokens_in, tokens_out, generated_at)\n         VALUES ($1,$2,$3,$4,$5,$6,$7::uuid,$8::uuid,$9,$10,$11,$12,$13,$14,$15,$16, now())\n         ON CONFLICT (org_id, workspace_id, harness, session_id, machine_id, kind) DO UPDATE SET\n           session_uuid = coalesce(excluded.session_uuid, sessions.session_summaries.session_uuid),\n           trace_id = excluded.trace_id, revision = excluded.revision, content_sha256 = excluded.content_sha256,\n           status = excluded.status, object_key = excluded.object_key, object_sha256 = excluded.object_sha256,\n           key_id = excluded.key_id, tokens_in = excluded.tokens_in, tokens_out = excluded.tokens_out, generated_at = now()",
+          "text": "SELECT sessions.summary_publish_v1($1::jsonb)",
           "params": [
-            "o",
-            "w",
-            "claude",
-            "s4",
-            "m",
-            "long",
-            "01a188e1-ef86-7892-9389-39149894eeec",
-            "01a188e1-ef86-7b16-938a-e91b6b78643b",
-            2,
-            "2222222222222222222222222222222222222222222222222222222222222222",
-            "quarantined",
-            null,
-            null,
-            null,
-            0,
-            0
+            "{\"orgId\":\"o\",\"workspaceId\":\"w\",\"harness\":\"claude\",\"sessionId\":\"s4\",\"machineId\":\"m\",\"kind\":\"long\",\"sessionUuid\":\"01a188e1-ef86-7892-9389-39149894eeec\",\"traceId\":\"01a188e1-ef86-7b16-938a-e91b6b78643b\",\"revision\":\"2\",\"contentSha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"status\":\"quarantined\",\"objectKey\":null,\"objectSha256\":null,\"keyId\":null,\"tokensIn\":0,\"tokensOut\":0}"
           ]
         },
         {
@@ -592,7 +623,7 @@
       "name": "summary sweep",
       "queries": [
         {
-          "text": "SELECT i.org_id, i.workspace_id, i.harness, i.session_id, i.machine_id, i.manifest_key,\n            i.trace_id::text AS trace_id, i.revision::text AS revision, e.session_uuid::text AS session_uuid\n       FROM sessions.session_index i\n       LEFT JOIN sessions.session_index_ext e USING (org_id, workspace_id, harness, session_id, machine_id)\n      WHERE i.deleted_at IS NULL AND i.manifest_key IS NOT NULL\n        -- Needs work: no row, or a ready row still under an older key (rotation).\n        AND NOT EXISTS (SELECT 1 FROM sessions.session_summaries s\n                         WHERE s.org_id=i.org_id AND s.workspace_id=i.workspace_id AND s.harness=i.harness\n                           AND s.session_id=i.session_id AND s.machine_id=i.machine_id AND s.kind=$1\n                           AND (s.status <> 'ready' OR s.key_id = $4))\n        -- Not already queued.\n        AND NOT EXISTS (SELECT 1 FROM sessions.pipeline_jobs j\n                         WHERE j.stage=$2 AND NOT j.dlq AND j.org_id=i.org_id AND j.workspace_id=i.workspace_id\n                           AND j.session_id=i.session_id AND j.machine_id=i.machine_id)\n        -- Not dead-lettered: a permanent failure waits for a person (replay), not every sweep.\n        AND NOT EXISTS (SELECT 1 FROM sessions.pipeline_dead_letters d\n                         WHERE d.stage=$2 AND d.resolved_at IS NULL AND d.org_id=i.org_id AND d.workspace_id=i.workspace_id\n                           AND d.session_id=i.session_id AND d.machine_id=i.machine_id)\n      ORDER BY i.indexed_at DESC NULLS LAST\n      LIMIT $3",
+          "text": "SELECT i.org_id, i.workspace_id, i.harness, i.session_id, i.machine_id, i.manifest_key,\n            i.trace_id::text AS trace_id, i.revision::text AS revision, e.session_uuid::text AS session_uuid\n       FROM sessions.session_index i\n       LEFT JOIN sessions.session_index_ext e USING (org_id, workspace_id, harness, session_id, machine_id)\n      WHERE i.deleted_at IS NULL AND i.manifest_key IS NOT NULL\n        -- Needs work: no row, or a ready row still under an older key (rotation).\n        AND NOT EXISTS (SELECT 1 FROM sessions.session_summaries_runtime s\n                         WHERE s.org_id=i.org_id AND s.workspace_id=i.workspace_id AND s.harness=i.harness\n                           AND s.session_id=i.session_id AND s.machine_id=i.machine_id AND s.kind=$1\n                           AND (s.status <> 'ready' OR s.key_id = $4))\n        -- Not already queued.\n        AND NOT EXISTS (SELECT 1 FROM sessions.pipeline_jobs j\n                         WHERE j.stage=$2 AND NOT j.dlq AND j.org_id=i.org_id AND j.workspace_id=i.workspace_id\n                           AND j.session_id=i.session_id AND j.machine_id=i.machine_id)\n        -- Not dead-lettered: a permanent failure waits for a person (replay), not every sweep.\n        AND NOT EXISTS (SELECT 1 FROM sessions.pipeline_dead_letters d\n                         WHERE d.stage=$2 AND d.resolved_at IS NULL AND d.org_id=i.org_id AND d.workspace_id=i.workspace_id\n                           AND d.session_id=i.session_id AND d.machine_id=i.machine_id)\n      ORDER BY i.indexed_at DESC NULLS LAST\n      LIMIT $3",
           "params": [
             "short",
             "summary-short",
@@ -608,7 +639,7 @@
           ]
         },
         {
-          "text": "SELECT i.org_id, i.workspace_id, i.harness, i.session_id, i.machine_id, i.manifest_key,\n            i.trace_id::text AS trace_id, i.revision::text AS revision, e.session_uuid::text AS session_uuid\n       FROM sessions.session_index i\n       LEFT JOIN sessions.session_index_ext e USING (org_id, workspace_id, harness, session_id, machine_id)\n      WHERE i.deleted_at IS NULL AND i.manifest_key IS NOT NULL\n        -- Needs work: no row, or a ready row still under an older key (rotation).\n        AND NOT EXISTS (SELECT 1 FROM sessions.session_summaries s\n                         WHERE s.org_id=i.org_id AND s.workspace_id=i.workspace_id AND s.harness=i.harness\n                           AND s.session_id=i.session_id AND s.machine_id=i.machine_id AND s.kind=$1\n                           AND (s.status <> 'ready' OR s.key_id = $4))\n        -- Not already queued.\n        AND NOT EXISTS (SELECT 1 FROM sessions.pipeline_jobs j\n                         WHERE j.stage=$2 AND NOT j.dlq AND j.org_id=i.org_id AND j.workspace_id=i.workspace_id\n                           AND j.session_id=i.session_id AND j.machine_id=i.machine_id)\n        -- Not dead-lettered: a permanent failure waits for a person (replay), not every sweep.\n        AND NOT EXISTS (SELECT 1 FROM sessions.pipeline_dead_letters d\n                         WHERE d.stage=$2 AND d.resolved_at IS NULL AND d.org_id=i.org_id AND d.workspace_id=i.workspace_id\n                           AND d.session_id=i.session_id AND d.machine_id=i.machine_id)\n      ORDER BY i.indexed_at DESC NULLS LAST\n      LIMIT $3",
+          "text": "SELECT i.org_id, i.workspace_id, i.harness, i.session_id, i.machine_id, i.manifest_key,\n            i.trace_id::text AS trace_id, i.revision::text AS revision, e.session_uuid::text AS session_uuid\n       FROM sessions.session_index i\n       LEFT JOIN sessions.session_index_ext e USING (org_id, workspace_id, harness, session_id, machine_id)\n      WHERE i.deleted_at IS NULL AND i.manifest_key IS NOT NULL\n        -- Needs work: no row, or a ready row still under an older key (rotation).\n        AND NOT EXISTS (SELECT 1 FROM sessions.session_summaries_runtime s\n                         WHERE s.org_id=i.org_id AND s.workspace_id=i.workspace_id AND s.harness=i.harness\n                           AND s.session_id=i.session_id AND s.machine_id=i.machine_id AND s.kind=$1\n                           AND (s.status <> 'ready' OR s.key_id = $4))\n        -- Not already queued.\n        AND NOT EXISTS (SELECT 1 FROM sessions.pipeline_jobs j\n                         WHERE j.stage=$2 AND NOT j.dlq AND j.org_id=i.org_id AND j.workspace_id=i.workspace_id\n                           AND j.session_id=i.session_id AND j.machine_id=i.machine_id)\n        -- Not dead-lettered: a permanent failure waits for a person (replay), not every sweep.\n        AND NOT EXISTS (SELECT 1 FROM sessions.pipeline_dead_letters d\n                         WHERE d.stage=$2 AND d.resolved_at IS NULL AND d.org_id=i.org_id AND d.workspace_id=i.workspace_id\n                           AND d.session_id=i.session_id AND d.machine_id=i.machine_id)\n      ORDER BY i.indexed_at DESC NULLS LAST\n      LIMIT $3",
           "params": [
             "long",
             "summary-long",
