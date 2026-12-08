@@ -21,6 +21,10 @@ const STEP = `upstream:${FILE}`;
 const DOWN = read("supabase/rollbacks/20261208000000_buffered_gc_defer_over_budget.down.sql");
 const HOSTED_EVIDENCE_STEP = "upstream:20261208010000_work_group_hosted_evidence.sql";
 const HOSTED_EVIDENCE_DOWN = read("supabase/rollbacks/20261208010000_work_group_hosted_evidence.down.sql");
+const EVIDENCE_CATCH_UP_STEP = "upstream:20261208011000_work_group_evidence_catch_up.sql";
+const EVIDENCE_CATCH_UP_DOWN = read("supabase/rollbacks/20261208011000_work_group_evidence_catch_up.down.sql");
+const EVIDENCE_ACTIVATION_STEP = "upstream:20261208012000_work_group_evidence_bootstrap_activation.sql";
+const EVIDENCE_ACTIVATION_DOWN = read("supabase/rollbacks/20261208012000_work_group_evidence_bootstrap_activation.down.sql");
 const LOCAL: MigrationProfile = { mode: "local", shim: true, bootstrap: true, verify: false, runtimeRole: "postgres" };
 const CLAIM = "sessions.ingest_buffer_gc_claim(jsonb)";
 const PREIMAGE = "897cf68a127dc331dfbf2170aae11a1405d515641349ae5ba30092bdc0fdfcfc";
@@ -64,11 +68,18 @@ test("defer migration: exact body, kept catalog identity, sentinel, checksum-pin
   expect(up.prosrc).toContain("'deferred',v_deferred");
   expect(await applied()).toBe(true);
   expect(await appliedDigest()).toBe(digest);
-  // Hosted evidence is newer and must come off before this checksum-pinned
-  // down. The migrator will restore both steps in timestamp order below.
+  // The complete hosted-evidence chain is newer and must come off newest-first
+  // before this checksum-pinned down. The migrator restores all four steps in
+  // timestamp order below.
   expect((await db.query<{ name: string }>(
     `SELECT name FROM ${ledger} WHERE name LIKE 'upstream:%' AND name COLLATE "C" > $1 ORDER BY name`, [STEP],
-  )).rows).toEqual([{ name: HOSTED_EVIDENCE_STEP }]);
+  )).rows).toEqual([
+    { name: HOSTED_EVIDENCE_STEP },
+    { name: EVIDENCE_CATCH_UP_STEP },
+    { name: EVIDENCE_ACTIVATION_STEP },
+  ]);
+  await db.exec(EVIDENCE_ACTIVATION_DOWN);
+  await db.exec(EVIDENCE_CATCH_UP_DOWN);
   await db.exec(HOSTED_EVIDENCE_DOWN);
   expect((await db.query<{ n: number }>(`SELECT count(*)::int n FROM ${ledger} WHERE name LIKE 'upstream:%' AND name COLLATE "C" > $1`, [STEP])).rows[0]!.n).toBe(0);
 
@@ -118,8 +129,14 @@ test("defer migration: exact body, kept catalog identity, sentinel, checksum-pin
   expect(await definition()).toEqual(up);
   expect(await appliedDigest()).toBe(digest);
   expect(await applied()).toBe(true);
-  expect((await db.query<{ name: string }>(`SELECT name FROM ${ledger} WHERE name=$1`, [HOSTED_EVIDENCE_STEP])).rows)
-    .toEqual([{ name: HOSTED_EVIDENCE_STEP }]);
+  expect((await db.query<{ name: string }>(
+    `SELECT name FROM ${ledger} WHERE name=ANY($1::text[]) ORDER BY name`,
+    [[HOSTED_EVIDENCE_STEP, EVIDENCE_CATCH_UP_STEP, EVIDENCE_ACTIVATION_STEP]],
+  )).rows).toEqual([
+    { name: HOSTED_EVIDENCE_STEP },
+    { name: EVIDENCE_CATCH_UP_STEP },
+    { name: EVIDENCE_ACTIVATION_STEP },
+  ]);
 
   async function refuses_after_down() {
     const result = await failure(db.exec(DOWN));
