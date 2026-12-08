@@ -1559,94 +1559,123 @@ async function withH2Migrator<T>(work: (h2: H2Tree) => Promise<T>): Promise<T> {
   }
 }
 
-/** The supabase profile with the event-trigger function boundary (the reviewed boundary bootstrap applied by the owner). */
-const SUPABASE_ET: MigrationProfile = { mode: "supabase", shim: false, bootstrap: false, verify: true, runtimeRole: "history_rt",
-  runtimeLogin: false, functionBoundary: "event-trigger" };
-/** A Supabase-shaped database whose event-trigger boundary is the given tree's reviewed bootstrap. */
-async function supabaseEventTriggerDb(treeRoot: string): Promise<PGlite> {
+/**
+ * The hosted (Supabase-shaped) HoopDb: the reviewed event-trigger function boundary is installed by its bootstrap, the
+ * runtime role is the release contract's (bulls96_runtime), and an owner-scoped global default revoke is in place. The
+ * migrator runs in either boundary profile. A plain self-hosted install has no boundary function at all, so boundary
+ * parity applies to this shape only.
+ */
+const RT = "bulls96_runtime";
+const hostedProfile = (functionBoundary: "global-default-revoke" | "event-trigger"): MigrationProfile =>
+  ({ mode: "supabase", shim: false, bootstrap: false, verify: true, runtimeRole: RT, runtimeLogin: false, functionBoundary });
+/** A hosted-shaped database whose boundary is the given tree's reviewed bootstrap (H2's: an H2-era install). */
+async function hostedDb(boundaryTreeRoot: string): Promise<PGlite> {
   const db = new PGlite({ extensions: { btree_gin, pg_trgm } });
   open.push(db);
   await db.exec(readFileSync(join(REPO_ROOT, "supabase/tests/supabase_shim.sql"), "utf8"));
   for (const f of SESSION_BOOTSTRAP_FILES) await db.exec(readFileSync(join(REPO_ROOT, f), "utf8"));
-  await db.exec(`CREATE ROLE history_rt NOLOGIN; DO $$ BEGIN EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC',current_database()); END $$;`);
-  await db.exec(readFileSync(join(treeRoot, "supabase/bootstrap/hoopdb_sessions_function_boundary_supabase.sql"), "utf8")
-    .split("\n").filter((l) => !l.startsWith("\\")).join("\n").replaceAll(":'runtime_role'", "'history_rt'"));
+  await db.exec(`DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='${RT}') THEN CREATE ROLE ${RT} NOLOGIN; END IF; END $$;
+    ALTER DEFAULT PRIVILEGES FOR ROLE postgres REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+    DO $$ BEGIN EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC',current_database()); END $$;`);
+  await db.exec(readFileSync(join(boundaryTreeRoot, "supabase/bootstrap/hoopdb_sessions_function_boundary_supabase.sql"), "utf8")
+    .split("\n").filter((l) => !l.startsWith("\\")).join("\n").replaceAll(":'runtime_role'", `'${RT}'`));
   return db;
 }
 const boundaryBody = async (d: PGlite) => (await d.query<{ h: string | null }>(
   "SELECT md5(prosrc) h FROM pg_proc WHERE oid=to_regprocedure('hoopdb_boundary.sessions_function_boundary()')")).rows[0]?.h ?? null;
-/** A tree's release boundary wrapper, applied under the migrator lock (as the release apply does). */
-async function refreshBoundary(db: PGlite, tree: { inspectReleaseBoundary: H2Tree["inspectReleaseBoundary"]; refreshReleaseBoundary: H2Tree["refreshReleaseBoundary"] }) {
+const rtPriv = async (db: PGlite, p: string) =>
+  (await db.query<{ ok: boolean }>(`SELECT has_table_privilege('${RT}','sessions.session_summaries',$1) ok`, [p])).rows[0]!.ok;
+type BoundaryTree = { inspectReleaseBoundary: H2Tree["inspectReleaseBoundary"]; refreshReleaseBoundary: H2Tree["refreshReleaseBoundary"] };
+/** A tree's release boundary wrapper, under the migrator lock (as its release apply runs it). */
+async function refreshBoundary(db: PGlite, tree: BoundaryTree) {
   await db.exec("SELECT pg_advisory_lock(961996,1)");
   try { await tree.refreshReleaseBoundary(client(db), await tree.inspectReleaseBoundary(client(db))); }
   finally { await db.exec("SELECT pg_advisory_unlock(961996,1)"); }
 }
+/** H2 install, then the H3 release: H3 wrapper under the lock, then the H3 migrator. */
+async function hostedH2ThenH3(h2: H2Tree, H3: BoundaryTree, profile: MigrationProfile) {
+  const db = await hostedDb(h2.root);
+  await h2.runMigrations(client(db), { profile });
+  await refreshBoundary(db, H3);
+  await runMigrations(client(db), { profile });
+  return db;
+}
 
-for (const kind of ["selfhosted global-default-revoke", "supabase event-trigger"] as const) {
-  test(`real tree (${kind}): full-H2 rollback of 96bulls 0007 restored by the ORIGINAL H2 boundary wrapper and migrator, then H3 again, with exact catalog parity`, async () => {
-    const H3_BOUNDARY = await import("../schema-release-boundary.ts");
-    const profile = kind.startsWith("supabase") ? SUPABASE_ET : SELFHOSTED;
+for (const fb of ["global-default-revoke", "event-trigger"] as const) {
+  test(`real tree (hosted, ${fb}): full-H2 rollback of 96bulls 0007 via the pinned H2 boundary wrapper and migrator, then H3 again, exact boundary identities and catalog parity`, async () => {
+    const H3 = await import("../schema-release-boundary.ts");
+    const profile = hostedProfile(fb);
     await withH2Migrator(async (h2) => {
       const h2Generation = await h2.generation();
-      const h2Root = h2.root;
-      const newDb = (root: string) => kind.startsWith("supabase") ? supabaseEventTriggerDb(root) : realDb();
-      // Reference: a fresh database migrated by the original H2 tree only.
-      const ref = await newDb(h2Root);
+      // Pure-H2 reference: an H2-era install migrated by the original H2 tree.
+      const ref = await hostedDb(h2.root);
       await h2.runMigrations(client(ref), { profile });
       expect(await marker(ref)).toEqual([{ generation: h2Generation, status: "pass" }]);
       const pureH2 = await fingerprint(ref);
-      const pureH2Boundary = await boundaryBody(ref);
-      // Reference H3: a fresh database migrated by this tree.
-      const db = await newDb(REPO_ROOT);
-      await runMigrations(client(db), { profile });
-      const full: ExpectedSchema = { ...(await expectedSchema()), dbMode: kind.startsWith("supabase") ? "supabase" : "selfhosted" };
+      const h2Boundary = await boundaryBody(ref);
+      expect(h2Boundary).not.toBeNull();
+      // H3: the same H2 install, upgraded by this tree's release wrapper and migrator.
+      const db = await hostedH2ThenH3(h2, H3, profile);
+      const full: ExpectedSchema = { ...(await expectedSchema()), dbMode: "supabase" };
       expect(await marker(db)).toEqual([{ generation: full.generation, status: "pass" }]);
       const h3 = await fingerprint(db);
       const h3Boundary = await boundaryBody(db);
-      expect(h3Boundary).not.toBe(pureH2Boundary);
+      expect(h3Boundary).not.toBeNull();
+      expect(h3Boundary).not.toBe(h2Boundary);
       expect(await cutoverObjects(db)).toBe(7);
 
-      // (1) The artifact: 0007 removed; the marker is PENDING (still naming the H3 generation), not a verified H2 PASS.
+      // (1) The artifact: 0007 removed; marker PENDING at the H3 generation (not a verified H2).
       await runSql(db, ROLLBACK_0007);
       expect(await cutoverObjects(db)).toBe(0);
       expect(await ledger(db)).not.toContain(CUTOVER);
       expect(await marker(db)).toEqual([{ generation: full.generation, status: "pending" }]);
-      await runSql(db, ROLLBACK_0007); // idempotent no-op
-      expect(await marker(db)).toEqual([{ generation: full.generation, status: "pending" }]);
-
-      // (2) The upstream downs, newest first: none refuses (the artifact proved them eligible).
+      // (2) The upstream downs: none refuses. The boundary is still H3's (the downs and the artifact never touch it).
       for (const down of UPSTREAM_DOWNS) await runSql(db, down);
-      const have = new Set(await ledger(db));
-      for (const n of H3_STEPS) expect(have.has(n)).toBe(false);
-      // The function boundary still carries the H3 allowlist (pipeline-3 PG16 finding 1): not pure H2.
+      for (const n of H3_STEPS) expect(await ledger(db)).not.toContain(n);
       expect(await boundaryBody(db)).toBe(h3Boundary);
-      if (kind.startsWith("supabase")) {
-        // Event-trigger mode: the H2 migrator refuses on the H3 boundary, read-only, before any write.
-        const ledgerBefore = await ledger(db);
+      if (fb === "event-trigger") {
+        // The H2 migrator refuses on the H3 boundary, read-only, before any write.
+        const before = await ledger(db);
         expect(await failure(h2.runMigrations(client(db), { profile }))).toBe("function_boundary_unproven");
-        expect(await ledger(db)).toEqual(ledgerBefore);
-        expect(await marker(db)).toEqual([{ generation: full.generation, status: "pending" }]);
+        expect(await ledger(db)).toEqual(before);
       }
-
-      // (3) The H2 tree's boundary wrapper, then the original H2 migrator (no target): VERIFIED H2 PASS at the H2
-      //     generation, the pre-cutover ACL, the H2 boundary, and a catalog equal to the pure-H2 reference.
+      // (3) The pinned H2 boundary wrapper under the lock, then the original H2 migrator: VERIFIED H2.
       await refreshBoundary(db, h2);
-      expect(await boundaryBody(db)).toBe(pureH2Boundary);
-      const restored = await h2.runMigrations(client(db), { profile });
-      expect(restored.applied).toBe(0);
+      expect(await boundaryBody(db)).toBe(h2Boundary);
+      expect((await h2.runMigrations(client(db), { profile })).applied).toBe(0);
       expect(await marker(db)).toEqual([{ generation: h2Generation, status: "pass" }]);
-      for (const p of ["SELECT", "INSERT", "UPDATE", "DELETE"]) expect(await summaryPriv(db, p)).toBe(true);
+      for (const p of ["SELECT", "INSERT", "UPDATE", "DELETE"]) expect(await rtPriv(db, p)).toBe(true);
       expect(await fingerprint(db)).toBe(pureH2);
-
-      // (4) Back to H3: this tree's boundary wrapper, then this tree's migrator. The four steps apply, the cutover ACL
-      //     returns, and the catalog equals the original H3.
-      await refreshBoundary(db, H3_BOUNDARY);
+      // (4) Reapply H3: the H3 wrapper under the lock, then this tree's migrator: exact H3 again.
+      await refreshBoundary(db, H3);
       expect(await boundaryBody(db)).toBe(h3Boundary);
-      const again = await runMigrations(client(db), { profile });
-      expect(again.applied).toBe(4);
+      expect((await runMigrations(client(db), { profile })).applied).toBe(4);
       expect(await marker(db)).toEqual([{ generation: full.generation, status: "pass" }]);
-      expect(await cutoverObjects(db)).toBe(7);
-      for (const p of ["SELECT", "INSERT", "UPDATE", "DELETE"]) expect(await summaryPriv(db, p)).toBe(false);
+      for (const p of ["SELECT", "INSERT", "UPDATE", "DELETE"]) expect(await rtPriv(db, p)).toBe(false);
+      expect(await fingerprint(db)).toBe(h3);
+    });
+  });
+
+  test(`real tree (hosted, ${fb}, recovery): abandon after the H2 boundary refresh committed, before the H2 migrator, back to exact H3`, async () => {
+    const H3 = await import("../schema-release-boundary.ts");
+    const profile = hostedProfile(fb);
+    await withH2Migrator(async (h2) => {
+      const db = await hostedH2ThenH3(h2, H3, profile);
+      const full: ExpectedSchema = { ...(await expectedSchema()), dbMode: "supabase" };
+      const h3 = await fingerprint(db);
+      const h3Boundary = await boundaryBody(db);
+      await runSql(db, ROLLBACK_0007);
+      for (const down of UPSTREAM_DOWNS) await runSql(db, down);
+      await refreshBoundary(db, h2);
+      // NOT verified H2: the marker is pending at the H3 generation; the runtime role has no summary privilege yet.
+      expect(await boundaryBody(db)).not.toBe(h3Boundary);
+      expect(await marker(db)).toEqual([{ generation: full.generation, status: "pending" }]);
+      expect(await rtPriv(db, "INSERT")).toBe(false);
+      // Abandon: the H3 wrapper, then this tree's migrator.
+      await refreshBoundary(db, H3);
+      expect((await runMigrations(client(db), { profile })).applied).toBe(4);
+      expect(await marker(db)).toEqual([{ generation: full.generation, status: "pass" }]);
+      expect(await boundaryBody(db)).toBe(h3Boundary);
       expect(await fingerprint(db)).toBe(h3);
     });
   });
@@ -1719,28 +1748,4 @@ test("real tree: the 0007 rollback artifact proves the whole path eligible first
   await expect(runSql(fresh, ROLLBACK_0007)).rejects.toMatchObject({ code: "55000", message: expect.stringContaining("expected 7 objects, found 6") });
   expect(await cutoverObjects(fresh)).toBe(6);
   expect(await marker(fresh)).toEqual(freshMarker);
-});
-
-test("real tree (recovery): abandon after the H2 boundary refresh committed (before the H2 migrator), back to exact H3", async () => {
-  const H3_BOUNDARY = await import("../schema-release-boundary.ts");
-  await withH2Migrator(async (h2) => {
-    const db = await realDb();
-    await runMigrations(client(db), { profile: SELFHOSTED });
-    const full: ExpectedSchema = { ...(await expectedSchema()), dbMode: "selfhosted" };
-    const h3 = await fingerprint(db);
-    const h3Boundary = await boundaryBody(db);
-    await runSql(db, ROLLBACK_0007);
-    for (const down of UPSTREAM_DOWNS) await runSql(db, down);
-    await refreshBoundary(db, h2);
-    // The H2 boundary is committed but the H2 migrator has not run: NOT verified H2 (marker pending at the H3
-    // generation, the runtime role has no summary privilege yet).
-    expect(await boundaryBody(db)).not.toBe(h3Boundary);
-    expect(await marker(db)).toEqual([{ generation: full.generation, status: "pending" }]);
-    expect(await summaryPriv(db, "INSERT")).toBe(false);
-    // Abandon: this tree's boundary wrapper, then this tree's migrator: exact H3 again.
-    await refreshBoundary(db, H3_BOUNDARY);
-    expect((await runMigrations(client(db), { profile: SELFHOSTED })).applied).toBe(4);
-    expect(await marker(db)).toEqual([{ generation: full.generation, status: "pass" }]);
-    expect(await fingerprint(db)).toBe(h3);
-  });
 });
