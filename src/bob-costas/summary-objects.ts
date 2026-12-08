@@ -180,7 +180,7 @@ const MAX_SUMMARY_OBJECT_BYTES = 1024 * 1024;
  * re-upload, so they cannot be compared across uploads), and is overwritten.
  *
  * A stored object for the same manifest and status is reused, not rewritten,
- * when it holds this same completion (reusableDigest): every attempt at one
+ * when it holds this same completion (storedCompletion): every attempt at one
  * outcome publishes the same bytes and hash, so a retry can never leave the row
  * pointing at a hash the object no longer has. One holding another completion
  * (an earlier attempt's object whose pointer never committed, or a duplicate
@@ -189,6 +189,10 @@ const MAX_SUMMARY_OBJECT_BYTES = 1024 * 1024;
  * pointer still names it (`onMismatch`): a same-revision winner is kept, and
  * the caller's own committed object is reused as it is, never overwritten. The same manifest
  * with another status (an opt-out after a summary) is overwritten.
+ *
+ * `createOnly` (a BOB_COSTAS_SHARED_READ sibling) is decided first: any object at
+ * the key is left as it is (`exists`, no GET, no reuse decision, no PUT); only an
+ * If-None-Match create is ever issued. `cancel` bounds every store call.
  */
 export async function writeSummaryObject(args: {
   store: ObjectStore;
@@ -204,10 +208,25 @@ export async function writeSummaryObject(args: {
    * completion, with that object's SHA-256: `replace` it (an orphan no committed pointer names), `live` (a
    * committed same-revision winner names it: the write returns `live` without writing), or `reuse` those bytes
    * as they are (the caller's own committed pointer names them: overwriting them in place could strand that
-   * pointer if the caller's upsert then failed). Absent: it is replaced.
+   * pointer if the caller's upsert then failed). Absent: it is replaced. Never asked with `createOnly`.
    */
   onMismatch?: (storedSha256: string) => Promise<"replace" | "live" | "reuse">;
-}): Promise<WrittenSummary | { outcome: "stale"; storedRevision: number } | { outcome: "live" }> {
+  /**
+   * The caller's cancellation (a shared-read sibling's deadline). `check` throws once the caller has abandoned
+   * the write or its deadline has passed; it runs before every store call (head, get, put, and every retry) and
+   * after every await, and `signal` goes to the store calls that take one. So once the caller's publication lock
+   * is gone the loop makes no further store call and never captures a new object version. Absent: unchanged.
+   */
+  cancel?: { signal: AbortSignal; check(): void };
+  /**
+   * Create only (a shared-read sibling): write only where no object exists (If-None-Match), never replace one.
+   * Any object at the key, a published summary a live pointer references or an orphan, is left as it is and the
+   * write returns `exists`; its replacement is left to the kind's own delivery, synchronous under its lock.
+   */
+  createOnly?: boolean;
+}): Promise<
+  WrittenSummary | { outcome: "stale"; storedRevision: number } | { outcome: "live" } | { outcome: "exists" }
+> {
   const { store, record } = args;
   if (record.revision !== args.current.revision)
     return { outcome: "stale", storedRevision: args.current.revision };
@@ -216,13 +235,17 @@ export async function writeSummaryObject(args: {
     withDeadline(fn, args.storeTimeoutMs);
   let current: { keyId: string; key: CryptoKey } | undefined;
   let sealed: { body: Uint8Array; sha256: string } | undefined;
+  const checkpoint = () => args.cancel?.check();
   for (let attempt = 0; attempt < MAX_WRITE_ATTEMPTS; attempt++) {
+    checkpoint();
     let head;
     try {
       head = await call(() => store.head(k));
     } catch (err) {
       throw storeError(err);
     }
+    checkpoint();
+    if (args.createOnly && head) return { outcome: "exists" };
     const keyId = head?.metadata[META_SUMMARY_KEY_ID];
     // 96bulls deviation: the current key is resolved before the reuse check, and
     // an object is reused only if it is already under that key, so a key
@@ -237,6 +260,7 @@ export async function writeSummaryObject(args: {
       }
       const body = await seal(current, args.key, record);
       sealed = { body, sha256: await sha256Hex(body) };
+      checkpoint();
     }
     if (
       head &&
@@ -246,19 +270,23 @@ export async function writeSummaryObject(args: {
       head.metadata[META_SUMMARY_REVISION] === String(record.revision) &&
       head.metadata[META_SUMMARY_STATUS] === record.status
     ) {
-      const stored = await storedCompletion(call, store, k, current, args.key, record);
+      const stored = await storedCompletion(call, store, k, current, args.key, record, args.cancel?.signal);
+      checkpoint();
       if (stored?.same)
         return { outcome: "written", key: args.key, sha256: stored.sha256, keyId };
       // Another completion: replaced only as a genuine orphan, never under a committed pointer that names it.
       if (stored && args.onMismatch) {
         const decision = await args.onMismatch(stored.sha256);
+        checkpoint();
         if (decision === "live") return { outcome: "live" };
         if (decision === "reuse") return { outcome: "written", key: args.key, sha256: stored.sha256, keyId };
       }
     }
+    checkpoint();
     try {
       await call(() =>
         store.put(k, sealed!.body, {
+          ...(args.cancel ? { signal: args.cancel.signal } : {}),
           ...(head ? { ifMatch: head.version } : { ifNoneMatch: true }),
           contentSha256: sealed!.sha256,
           contentType: "application/json",
@@ -310,10 +338,11 @@ async function storedCompletion(
   current: { keyId: string; key: CryptoKey },
   key: string,
   record: SummaryRecord,
+  signal?: AbortSignal,
 ): Promise<{ sha256: string; same: boolean } | undefined> {
   let body: Uint8Array;
   try {
-    const object = await call(() => store.getObject(k));
+    const object = await call(() => (signal ? store.getObject(k, undefined, { signal }) : store.getObject(k)));
     if (object.meta.size > MAX_SUMMARY_OBJECT_BYTES) {
       await object.body.cancel().catch(() => undefined);
       return undefined;
