@@ -1758,6 +1758,37 @@ describe("latency fields (s3_event_age_ms, event_age_ms, queue_origin) on the po
     }
   });
 
+  test("a debounce_covered skip carries no lag fields (its ages would be the debounce wait); an already_current skip keeps them", async () => {
+    const key = await one();
+    const { deps } = consumer(() => [key], () => T0 + 9_000);
+    const spy = spyOn(searchIndexModule, "indexSearchScope");
+    try {
+      for (const [reason, lag] of [["debounce_covered", {}], ["already_current", { s3_event_age_ms: 9_000, event_age_ms: 5_000, queue_origin: "s3" }]] as const) {
+        spy.mockResolvedValue({ manifests: 1, rows: 0, inserted: 0, deleted: 0, complete: true, skipped: true, reasons: [reason] });
+        const lines = await captured(() => processBatch([msg("m1", put(key, "01"), T0 + 4_000)], deps));
+        const [skipped, ...more] = lines.filter((l) => l.message === "search index skipped");
+        expect(more).toEqual([]);
+        expect(skipped!.reason).toBe(reason);
+        expect(lagOf(skipped)).toEqual(lag);
+      }
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test("the low-priority handoff line carries the lag fields", async () => {
+    const key = await one();
+    const handedOff: string[] = [];
+    const { deps } = consumer(() => [key], () => T0 + 9_000);
+    // put() names the ETag "e", never the manifest's: a superseded S3 notification.
+    const lines = await captured(() => processBatch([msg("m1", put(key, "01"), T0 + 4_000)], { ...deps, lowPriority: async (k) => void handedOff.push(k) }));
+    expect(handedOff).toEqual([key]);
+    const [line, ...more] = lines.filter((l) => l.message === "search index superseded, moved to low priority");
+    expect(more).toEqual([]);
+    expect(lagOf(line)).toEqual({ s3_event_age_ms: 9_000, event_age_ms: 5_000, queue_origin: "s3" });
+    expect(reconciled(lines)).toEqual([]);
+  });
+
   test("the carried upload time never reaches the pointer stage: indexPointer gets the event without it", async () => {
     const key = await one();
     const { deps } = consumer(() => [key], () => T0 + 5_000);
@@ -1771,6 +1802,10 @@ describe("latency fields (s3_event_age_ms, event_age_ms, queue_origin) on the po
       // Nor does the no-uploads marker.
       spy.mockClear();
       await captured(() => processBatch([msg("m2", requeueBody(key, undefined, true), T0 + 1_000)], deps));
+      expect(spy.mock.calls.map((c) => c[0])).toEqual([{ provider: "s3", key }]);
+      // Nor does the search debounce mark.
+      spy.mockClear();
+      await captured(() => processBatch([msg("m3", requeueBody(key, AT, undefined, "2026-11-01T10:00:30.123456Z"), T0 + 1_000)], deps));
       expect(spy.mock.calls.map((c) => c[0])).toEqual([{ provider: "s3", key }]);
     } finally {
       spy.mockRestore();

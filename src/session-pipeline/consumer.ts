@@ -36,7 +36,7 @@
 import { errorFields, log, searchIndexErrorDetail } from "../shared/log.ts";
 import { MIN_USABLE_EVENT_TIME_MS, parseQueueBody, sequencerAfter, usableEventTimeMs, type LandedEvent, type QueueOrigin } from "./s3-events.ts";
 import { indexPointer, type PointerDeps, type SessionScope } from "./pointer.ts";
-import { indexSearchScope, searchIndexPhaseMetrics, type SearchIndexDebounce, type SearchIndexDeps } from "./search-index.ts";
+import { DEBOUNCE_COVERED, indexSearchScope, searchIndexPhaseMetrics, type SearchIndexDebounce, type SearchIndexDeps } from "./search-index.ts";
 import { LEGACY_PROVENANCE_INVALID } from "../session-read-api/legacy-provenance.ts";
 import { captureRefusal, classifyReplayFailure, produceCanonicalReplay, type ReplayProducerDeps } from "./replay-publication.ts";
 import type { LargeJobState, LargeRoute } from "./large-read-worker.ts";
@@ -92,8 +92,9 @@ export interface ConsumerDeps {
    * superseded scope's passes to the low-priority queue. A scope is superseded when every event of it in the batch
    * names a manifest ETag that is no longer the one the pointer stage just read: the manifest was rewritten after
    * the event, so the rewrite's own event follows on the live queue and runs the pass there if it is the latest.
-   * Its pointer is still written here; only the large-read route, search and replay passes move. A failed send
-   * keeps the scope on the live lane. Absent: exactly the previous behavior.
+   * Its pointer is still written here; only the large-read route, search and replay passes move. A scope whose
+   * pointer stage deleted or moved the row (urgent) is never handed off. A failed send keeps the scope on the live
+   * lane. Absent: exactly the previous behavior.
    */
   lowPriority?: (manifestKey: string) => Promise<void>;
   /**
@@ -287,8 +288,8 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
       }
       continue;
     }
-    // The carried telemetry (time, no-uploads marker) is for this consumer only: no stage sees it.
-    const { oldestEventTime: _carried, noUploads: _none, ...landed } = event;
+    // The carried fields (time, no-uploads marker, debounce mark) are for this consumer only: no stage sees them.
+    const { oldestEventTime: _carried, noUploads: _none, debouncedAt: _mark, ...landed } = event;
     try {
       const outcome = await indexPointer(landed, deps.pointer);
       if (outcome.status === "ignored") {
@@ -350,12 +351,16 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
 
   // The low-priority lane: a superseded scope's passes move there (ConsumerDeps.lowPriority); its messages are done here.
   if (deps.lowPriority && (deps.search || deps.replay)) {
-    for (const [id, { scope, messageIds, manifestKey, current }] of scopes) {
-      if (current || messageIds.every((m) => failed.has(m))) continue;
+    for (const [id, { scope, messageIds, manifestKey, covered, current, urgent }] of scopes) {
+      // An urgent scope (its pointer stage deleted or moved the row: a two_live_keys re-key can come from a
+      // stale-ETag notification) is never handed off: the key-only handoff body would lose that outcome, and the
+      // low lane, seeing an unchanged pointer, could debounce the pass. It runs here, live and undebounced.
+      if (current || urgent || messageIds.every((m) => failed.has(m))) continue;
       try {
         await deps.lowPriority(manifestKey);
         scopes.delete(id);
-        log.info("search index superseded, moved to low priority", { stage: "search-index", org_id: scope.orgId, session_id: scope.sessionId, reason: "superseded" });
+        log.info("search index superseded, moved to low priority", { stage: "search-index", org_id: scope.orgId, session_id: scope.sessionId, reason: "superseded",
+          ...lagFields(covered, messageIds, messages, now()) });
       } catch (error) {
         // Never worse than before: the pass runs here, on the live lane.
         log.warn("low priority handoff failed", { stage: "search-index", org_id: scope.orgId, session_id: scope.sessionId, ...errorFields(error) });
@@ -436,10 +441,11 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
         if (result.skipped) {
           // SEARCH_INDEX_SKIP_CURRENT_ENABLED: a complete pass already covers the live source set; done, not retried.
           // SEARCH_INDEX_DEBOUNCE_SECONDS (debounce_covered): every event was a debounced retry and the scope is proven current.
+          // Such a line carries no lag fields: its ages would be the debounce wait, not the time to searchable.
           log.info("search index skipped", {
             stage: "search-index", org_id: scope.orgId, workspace_id: scope.workspaceId, harness: scope.harness, session_id: scope.sessionId,
             reason: result.reasons.join(","), ...phaseFields(), duration_ms: Date.now() - started,
-            ...lagFields(covered, messageIds, messages, now()),
+            ...(result.reasons.includes(DEBOUNCE_COVERED) ? {} : lagFields(covered, messageIds, messages, now())),
           });
           continue;
         }

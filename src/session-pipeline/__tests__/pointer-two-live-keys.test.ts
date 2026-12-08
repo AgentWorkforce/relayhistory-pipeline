@@ -7,9 +7,12 @@
  * Real SQL (every migration in PGlite, pointer-lock-harness.ts), with SESSION_POINTER_PREREAD_ENABLED off and on.
  * Synthetic, secret-free data only.
  */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import type { ManifestV1 } from "../../shared/vendor.ts";
+import { processBatch, type ConsumerDeps } from "../consumer.ts";
 import { MOVE_SETTLE_MS, moveInFlight, movePrecedence } from "../pointer.ts";
+import * as searchIndexModule from "../search-index.ts";
+import type { SearchIndexDeps } from "../search-index.ts";
 import { AT, NOW, loc, pointerRig } from "./pointer-lock-harness.ts";
 
 const cleanup: Array<() => Promise<unknown>> = [];
@@ -57,6 +60,48 @@ const put = (r: Rig, id: string, key: string, seq: string, extra: Record<string,
 
 for (const [mode, flags] of [["pre-read off", {}], ["pre-read on", { preRead: true }]] as const) {
   describe(`two live manifest keys (${mode}, real SQL)`, () => {
+    // Lander's control (low-priority lane + search debounce): a settled two_live_keys move can come from a stale-ETag
+    // S3 notification of the winner. Its scope is urgent (moved): never handed to the low lane, whose key-only body
+    // would lose the move and could debounce the pass; it runs live, undebounced. Positive control: the same stale
+    // notification once the row names the key (an unchanged pointer) is handed off as before.
+    test("low-priority lane + debounce: a stale-ETag notification that moves the row is not handed off; its search pass runs live without debounce", async () => {
+      const r = await rig();
+      const a = await r.writeManifest(5);
+      expect((await r.run("a", r.body(a, "ObjectCreated:Put", "01"), flags)).batchItemFailures).toEqual([]);
+      const b = await r.writeManifest(1, locB, { created: FORKED });
+      const handedOff: string[] = [];
+      const deps: ConsumerDeps = {
+        ...r.deps(flags),
+        search: {} as SearchIndexDeps,
+        searchDebounceSeconds: 300,
+        lowPriority: async (k) => void handedOff.push(k),
+      };
+      const spy = spyOn(searchIndexModule, "indexSearchScope").mockResolvedValue({ manifests: 1, rows: 0, inserted: 0, deleted: 0, complete: true, reasons: [] });
+      try {
+        const move = await logged(() => processBatch([{ messageId: "b", body: r.body(b, "ObjectCreated:Put", "02", "stale") }], deps));
+        expect(move.result.batchItemFailures).toEqual([]);
+        expect(move.lines.filter((l) => l.message === "pointer indexed")).toEqual([
+          expect.objectContaining({ outcome: "moved", reason: "two_live_keys" }),
+        ]);
+        expect(await rows(r)).toEqual([{ manifest_key: b, revision: "1", live: true }]);
+        expect(handedOff).toEqual([]);
+        expect(move.lines.some((l) => l.message === "search index superseded, moved to low priority")).toBe(false);
+        expect(spy).toHaveBeenCalledTimes(1);
+        expect(spy.mock.calls[0]![1].debounce).toBeUndefined();
+        expect(move.lines.filter((l) => l.message === "search index reconciled")).toHaveLength(1);
+
+        // Positive control: the winner's stale notification again, now an unchanged pointer: handed off, no live pass.
+        spy.mockClear();
+        const again = await logged(() => processBatch([{ messageId: "b2", body: r.body(b, "ObjectCreated:Put", "03", "stale") }], deps));
+        expect(again.result.batchItemFailures).toEqual([]);
+        expect(again.lines.filter((l) => l.message === "pointer indexed")).toEqual([expect.objectContaining({ outcome: "unchanged" })]);
+        expect(handedOff).toEqual([b]);
+        expect(spy).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
+    }, 300_000);
+
     test("settled: the key written last takes the row; the other key's events are terminal no-ops; replays change nothing", async () => {
       const r = await rig();
       // The old key, written five times (its own revision count), is the row.

@@ -60,39 +60,39 @@ describe("requeueMessage (the Lambda's SQS SendMessage body)", () => {
     expect(requeueMessage("https://sqs.invalid/q", "96bulls/o/k/manifest.json")).toEqual({
       QueueUrl: "https://sqs.invalid/q", MessageBody: JSON.stringify({ reconcile: { key: "96bulls/o/k/manifest.json", requeued: true } }), DelaySeconds: BUSY_REQUEUE_DELAY_SECONDS,
     });
-    expect(requeueMessage("q", "k", {})).toEqual(requeueMessage("q", "k"));
+    expect(requeueMessage("q", "k", undefined, undefined, {})).toEqual(requeueMessage("q", "k"));
   });
 
   test("debounced: the delay (clamped to 1..900, whole seconds) and the mark in the reconcile body", () => {
-    expect(requeueMessage("q", "k", { delaySeconds: 240, debouncedAt: MARK })).toEqual({
+    expect(requeueMessage("q", "k", undefined, undefined, { delaySeconds: 240, debouncedAt: MARK })).toEqual({
       QueueUrl: "q", MessageBody: JSON.stringify({ reconcile: { key: "k", requeued: true, debounced_at: MARK } }), DelaySeconds: 240,
     });
-    expect(requeueMessage("q", "k", { delaySeconds: 0 }).DelaySeconds).toBe(1);
-    expect(requeueMessage("q", "k", { delaySeconds: 2000 }).DelaySeconds).toBe(900);
-    expect(requeueMessage("q", "k", { delaySeconds: 12.2 }).DelaySeconds).toBe(13);
-    expect(requeueMessage("q", "k", { delaySeconds: Number.NaN }).DelaySeconds).toBe(BUSY_REQUEUE_DELAY_SECONDS);
+    expect(requeueMessage("q", "k", undefined, undefined, { delaySeconds: 0 }).DelaySeconds).toBe(1);
+    expect(requeueMessage("q", "k", undefined, undefined, { delaySeconds: 2000 }).DelaySeconds).toBe(900);
+    expect(requeueMessage("q", "k", undefined, undefined, { delaySeconds: 12.2 }).DelaySeconds).toBe(13);
+    expect(requeueMessage("q", "k", undefined, undefined, { delaySeconds: Number.NaN }).DelaySeconds).toBe(BUSY_REQUEUE_DELAY_SECONDS);
     // Busy with a carried mark: the busy delay.
-    expect(requeueMessage("q", "k", { debouncedAt: MARK }).DelaySeconds).toBe(BUSY_REQUEUE_DELAY_SECONDS);
+    expect(requeueMessage("q", "k", undefined, undefined, { debouncedAt: MARK }).DelaySeconds).toBe(BUSY_REQUEUE_DELAY_SECONDS);
   });
 
   test("the body parses back to the same key and mark", () => {
-    const parsed = parseQueueBody(requeueMessage("q", "k", { delaySeconds: 5, debouncedAt: MARK }).MessageBody);
+    const parsed = parseQueueBody(requeueMessage("q", "k", undefined, undefined, { delaySeconds: 5, debouncedAt: MARK }).MessageBody);
     expect(parsed).toEqual({ kind: "events", events: [{ provider: "s3", key: "k", debouncedAt: MARK }], origin: "requeue" });
   });
 
   test("both extensions: the latency fields (oldest upload time, or the no-uploads marker) AND the debounce mark and delay", () => {
     const AT = "2026-12-08T10:00:00.000Z";
-    expect(requeueMessage("q", "k", { delaySeconds: 240, debouncedAt: MARK }, AT)).toEqual({
+    expect(requeueMessage("q", "k", AT, undefined, { delaySeconds: 240, debouncedAt: MARK })).toEqual({
       QueueUrl: "q", MessageBody: JSON.stringify({ reconcile: { key: "k", requeued: true, oldest_event_time: AT, debounced_at: MARK } }), DelaySeconds: 240,
     });
-    expect(requeueMessage("q", "k", { delaySeconds: 240, debouncedAt: MARK }, undefined, true).MessageBody)
+    expect(requeueMessage("q", "k", undefined, true, { delaySeconds: 240, debouncedAt: MARK }).MessageBody)
       .toBe(JSON.stringify({ reconcile: { key: "k", requeued: true, no_uploads: true, debounced_at: MARK } }));
-    expect(requeueMessage("q", "k", { delaySeconds: 240, debouncedAt: MARK }, AT).MessageBody).toBe(requeueBody("k", AT, undefined, MARK));
+    expect(requeueMessage("q", "k", AT, undefined, { delaySeconds: 240, debouncedAt: MARK }).MessageBody).toBe(requeueBody("k", AT, undefined, MARK));
     // Without debounce options: the latency body alone, the busy delay.
-    expect(requeueMessage("q", "k", undefined, AT)).toEqual({ QueueUrl: "q", MessageBody: requeueBody("k", AT), DelaySeconds: BUSY_REQUEUE_DELAY_SECONDS });
-    expect(parseQueueBody(requeueMessage("q", "k", { delaySeconds: 5, debouncedAt: MARK }, AT).MessageBody))
+    expect(requeueMessage("q", "k", AT)).toEqual({ QueueUrl: "q", MessageBody: requeueBody("k", AT), DelaySeconds: BUSY_REQUEUE_DELAY_SECONDS });
+    expect(parseQueueBody(requeueMessage("q", "k", AT, undefined, { delaySeconds: 5, debouncedAt: MARK }).MessageBody))
       .toEqual({ kind: "events", events: [{ provider: "s3", key: "k", oldestEventTime: AT, debouncedAt: MARK }], origin: "requeue" });
-    expect(parseQueueBody(requeueMessage("q", "k", { delaySeconds: 5, debouncedAt: MARK }, undefined, true).MessageBody))
+    expect(parseQueueBody(requeueMessage("q", "k", undefined, true, { delaySeconds: 5, debouncedAt: MARK }).MessageBody))
       .toEqual({ kind: "events", events: [{ provider: "s3", key: "k", noUploads: true, debouncedAt: MARK }], origin: "requeue" });
   });
 });

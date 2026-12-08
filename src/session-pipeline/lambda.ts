@@ -497,9 +497,9 @@ export const BUSY_REQUEUE_DELAY_SECONDS = 60;
 export function requeueMessage(
   queueUrl: string,
   manifestKey: string,
-  options?: RequeueOptions,
   oldestEventTime?: string,
   noUploads?: boolean,
+  options?: RequeueOptions,
 ): { QueueUrl: string; MessageBody: string; DelaySeconds: number } {
   const delay = options?.delaySeconds;
   return {
@@ -524,7 +524,7 @@ export function sqsRequeue(
       service: "sqs",
       target: "AmazonSQS.SendMessage",
       region: env.region,
-      body: requeueMessage(env.queueUrl, manifestKey, options, oldestEventTime, noUploads),
+      body: requeueMessage(env.queueUrl, manifestKey, oldestEventTime, noUploads, options),
       credentials: credentials(),
     });
   };
@@ -557,7 +557,7 @@ export function lowPriorityDeps(env: Pick<LambdaEnv, "region" | "lowPriorityQueu
   const low = env.lowPriorityQueueUrl;
   if (!low) return deps;
   if (lane === "low")
-    return { ...deps, requeue: (key, oldestEventTime, noUploads, options) => send(requeueMessage(low, key, options, oldestEventTime, noUploads)) };
+    return { ...deps, requeue: (key, oldestEventTime, noUploads, options) => send(requeueMessage(low, key, oldestEventTime, noUploads, options)) };
   return { ...deps, lowPriority: (key) => send({ QueueUrl: low, MessageBody: JSON.stringify({ [RECONCILE_BODY_KEY]: { key } }) }) };
 }
 
