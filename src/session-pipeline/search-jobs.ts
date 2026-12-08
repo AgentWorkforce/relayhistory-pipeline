@@ -24,7 +24,10 @@
  * Operator paths, run with owner (or, for the archive, service_role) credentials and never granted to the runtime
  * role: enqueueSearchWake, replaySearchDeadLetter, catchUpTick and parkSearchJobs (TypeScript over the guarded queue,
  * which admits search-index writes only from the schema owner) and archiveSearchStage (archive_search_stage_v1,
- * EXECUTE to service_role only). A future scheduled catch-up needs its own scoped grant.
+ * EXECUTE to service_role only). The hosted evidence bootstrap has its own narrow runtime-only boundary,
+ * work_group_evidence_catch_up_v1: it selects persisted bootstrap membership and emits the existing managed
+ * publish-clock wake or the ordinary trusted-import pointer-clock wake with a hard enqueue cap and a sealed opaque
+ * keyset cursor; it does not expose queue/cursor DML or the global catchUpTick.
  */
 import { deadLetterId, isStageMessage, type StageMessage } from "@rhc/lib/pipeline/dlq.ts";
 import { pipelineEventKey } from "@rhc/lib/pipeline/events.ts";
@@ -51,6 +54,10 @@ export const SEARCH_JOB_MAX_ATTEMPTS = STAGE_REGISTRY[SEARCH_INDEX_STAGE].maxAtt
 export const SEARCH_JOBS_DEFAULT_CLAIM = 5;
 /** §6: scopes one catch-up tick visits. */
 export const SEARCH_CATCHUP_DEFAULT_PAGE = 500;
+/** Hosted evidence catch-up: conservative default and the RPC's hard enqueue cap. */
+export const SEARCH_JOBS_EVIDENCE_CATCH_UP_DEFAULT_LIMIT = 100;
+export const SEARCH_JOBS_EVIDENCE_CATCH_UP_MAX_LIMIT = 500;
+export const SEARCH_JOBS_EVIDENCE_CATCH_UP_RETRY_HEADROOM = 16;
 /** The server's lease (claim_search_jobs_v1); a worker that dies leaves its rows to be reclaimed after it. Mirrors SQL. */
 export const SEARCH_JOB_LEASE_SECONDS = 300;
 /** `scope_busy`: retried after this short delay (coalesced into the one row). */
@@ -299,6 +306,46 @@ export interface CatchUpSummary {
   refused: number;
   wrapped: boolean;
   lap: number;
+}
+
+export interface EvidenceCatchUpSummary {
+  visited: number;
+  enqueued: number;
+  skipped: number;
+}
+
+/**
+ * Hosted runtime boundary for an explicit work-group evidence bootstrap page.
+ * The SECURITY DEFINER RPC selects only persisted bootstrap members that are
+ * still unready and performs the normal managed or trusted-import enqueue. The
+ * limit caps enqueues; the server may inspect a fixed bounded retry headroom
+ * when a candidate loses authority during revalidation. Its sealed cursor
+ * advances by opaque bootstrap ordinal only. The runtime never receives table
+ * DML or access to the owner-only catchUpTick below.
+ */
+export async function catchUpWorkGroupEvidence(
+  sql: SqlExecutor,
+  limit = SEARCH_JOBS_EVIDENCE_CATCH_UP_DEFAULT_LIMIT,
+): Promise<EvidenceCatchUpSummary> {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > SEARCH_JOBS_EVIDENCE_CATCH_UP_MAX_LIMIT)
+    throw new Error(`work group evidence catch-up: limit must be an integer from 1 to ${SEARCH_JOBS_EVIDENCE_CATCH_UP_MAX_LIMIT}`);
+  const { rows } = await sql.query<{ visited: number | string; enqueued: number | string; skipped: number | string }>(
+    "SELECT visited,enqueued,skipped FROM sessions.work_group_evidence_catch_up_v1($1::integer)",
+    [limit],
+  );
+  const row = rows[0];
+  const summary = row && {
+    visited: Number(row.visited),
+    enqueued: Number(row.enqueued),
+    skipped: Number(row.skipped),
+  };
+  const maxVisited = Math.min(SEARCH_JOBS_EVIDENCE_CATCH_UP_MAX_LIMIT,
+    limit + SEARCH_JOBS_EVIDENCE_CATCH_UP_RETRY_HEADROOM);
+  if (rows.length !== 1 || !summary || !Object.values(summary).every((n) => Number.isSafeInteger(n) && n >= 0)
+      || summary.visited > maxVisited || summary.enqueued > limit
+      || summary.enqueued + summary.skipped !== summary.visited)
+    throw new Error("work group evidence catch-up: invalid RPC response");
+  return summary;
 }
 
 /**

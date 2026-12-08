@@ -138,7 +138,8 @@ describe("20261206213000 session claim analysis coverage", () => {
   test("the matching rollback restores the old writers and removes only the coverage surface", async () => {
     const rollbackDb = await migrated();
     try {
-      // Full-tree sequence: hosted evidence is newest, then buffered GC defer.
+      // Full-tree sequence: evidence catch-up and hosted evidence are newest, then buffered GC defer.
+      await rollbackDb.exec(sqlFile("supabase/rollbacks/20261208011000_work_group_evidence_catch_up.down.sql"));
       await rollbackDb.exec(sqlFile("supabase/rollbacks/20261208010000_work_group_hosted_evidence.down.sql"));
       await rollbackDb.exec(sqlFile("supabase/rollbacks/20261208000000_buffered_gc_defer_over_budget.down.sql"));
       await rollbackDb.exec(DOWN);
