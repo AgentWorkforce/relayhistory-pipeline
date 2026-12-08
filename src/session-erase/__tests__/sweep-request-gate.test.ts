@@ -75,3 +75,54 @@ test("read-only listing pages (select false, so no authorize call) are gated too
   expect(listed.length).toBeLessThan(31);
   for (const t of listed) expect(t + REQUEST_DEADLINE).toBeLessThanOrEqual(deadline);
 });
+
+test("review R3 search: OpenSearch erase gates EVERY request (both indexes, every conflict retry); none dispatched past the window", async () => {
+  const { createOpenSearchSearchIndex } = await import("../../../packages/pipeline/src/search-index/opensearch.ts");
+  const dispatched: number[] = [];
+  let calls = 0;
+  const fetch = (async (_url: string, _init: unknown) => {
+    dispatched.push(Date.now()); calls++;
+    await Bun.sleep(20);
+    // Every delete-by-query reports a version conflict, so the adapter retries (up to 5 per index, 2 indexes).
+    return new Response(JSON.stringify({ deleted: 0, version_conflicts: 1, failures: [], timed_out: false }), { status: 200, headers: { "content-type": "application/json" } });
+  });
+  const REQUEST_TIMEOUT = 50;
+  const adapter = createOpenSearchSearchIndex({ url: "http://127.0.0.1:9200", indexPrefix: "t", eraseBothVersions: true,
+    requestTimeoutMs: REQUEST_TIMEOUT, fetch: fetch as never });
+  const deadline = Date.now() + 120;
+  const outcome = await adapter.eraseScope({ orgId: "o", workspaceId: "w", source: "claude", sessionIds: ["s"] }, { requestGate: () => deadline - Date.now() })
+    .then(() => "completed", (e: { detail?: string; code?: string }) => `${e.code}:${e.detail}`);
+  expect(outcome).toBe("unavailable:deadline");
+  expect(calls).toBeLessThan(10);
+  for (const t of dispatched) expect(t + REQUEST_TIMEOUT).toBeLessThanOrEqual(deadline);
+});
+
+test("review R3 preflight: the S3 bucket reads (versioning, lifecycle, encryption) are gated; a slow signer past the deadline sends none", async () => {
+  const s3 = new FakeS3Versions();
+  const inner = s3.fetch;
+  let sent = 0;
+  s3.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => { sent++; return inner(input, init); }) as typeof fetch;
+  // A slow signer: preparation itself crosses the deadline before the gate is read.
+  const { signRequest } = await import("../../../packages/object-store/src/sigv4.ts");
+  const eraser = s3.eraser({ requestDeadlineMs: 50, signer: (async (a: Parameters<typeof signRequest>[0]) => { await Bun.sleep(80); return signRequest(a); }) as never });
+  const deadline = Date.now() + 70; // would fit a 50 ms request, but not after an 80 ms preparation
+  const { s3SentinelPreflight } = await import("../selfhost-runtime.ts");
+  const outcome = await s3SentinelPreflight(eraser, "root", false)(() => deadline - Date.now())
+    .then(() => "passed", (e: { code?: string; notSent?: boolean }) => `${e.code}:${e.notSent}`);
+  expect(outcome).toBe("stale_prefix_deadline:true");
+  expect(sent).toBe(0);
+});
+
+test("review R3 search (Postgres): every statement but ROLLBACK is refused unsent once the window cannot fit a whole statement", async () => {
+  const { gatedSqlClient } = await import("../selfhost-runtime.ts");
+  const sent: string[] = [];
+  let left = 20_000;
+  const client = gatedSqlClient({ query: async (text: string) => { sent.push(text); return { rows: [] }; } }, () => left, 6_000);
+  await client.query("BEGIN");
+  await client.query("DELETE FROM search_index.transcript_events WHERE true");
+  left = 5_999; // less than one full statement_timeout left
+  await expect(client.query("SELECT 1")).rejects.toMatchObject({ code: "deadline", notSent: true });
+  await expect(client.query("COMMIT")).rejects.toMatchObject({ code: "deadline" }); // a late COMMIT is refused too
+  await client.query("ROLLBACK"); // always allowed: it only undoes work
+  expect(sent).toEqual(["BEGIN", "DELETE FROM search_index.transcript_events WHERE true", "ROLLBACK"]);
+});

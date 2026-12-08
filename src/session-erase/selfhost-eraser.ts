@@ -147,7 +147,7 @@ export interface SummarySentinelPort {
    * sentinel or its successors (see `assertNoExpiryUnderRoot`). Optional for stores without lifecycle (Azure has its
    * own data-plane preflight).
    */
-  preflight?: () => Promise<void>;
+  preflight?: (gate?: BeforeFetch) => Promise<void>;
 }
 
 /** Bounded rounds of install, purge and re-enumerate per directory under its locks. */
@@ -573,7 +573,7 @@ async function executeTargets(eraser: PagedEraser, key: SessionEraseKey, targets
   let unsettledDirs = 0;
   const sentinels = dryRun ? undefined : opts.summarySentinels;
   if (sentinels) {
-    await sentinels.preflight?.();
+    await sentinels.preflight?.(opts.requestGate);
     const gateCtx = opts.requestGate ? { requestGate: opts.requestGate } : {};
     const dirs = await sessionDirs(eraser, key, targets, { authorize, now, maxRuns, ...gateCtx }, opts.knownSessionDirs ?? []);
     // ONE directory at a time (review R2): each directory's fence holds a dedicated lock transaction, and the

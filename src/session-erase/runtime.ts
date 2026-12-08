@@ -183,9 +183,11 @@ export interface EraseBytesPort {
 }
 export interface EraseSearchPort {
   /** Return only after a synchronous, tenant-scoped delete and its verification. */
-  erase(key: EraseKey, sessionIds: readonly string[]): Promise<void>;
-  /** The longest one search erase call may take (its request timeout); the sweep requires this much protected time. */
-  readonly maxCallMs?: number;
+  /**
+   * `requestGate` (sweep passes only): the milliseconds left to the protected deadline, checked by the backend before
+   * EVERY request or statement it sends (retries and both indexes included). A refused request is never sent.
+   */
+  erase(key: EraseKey, sessionIds: readonly string[], opts?: { requestGate?: () => number }): Promise<void>;
 }
 /** Relayfacts (20261105062090): deletes the erased sessions' decision evidence and the records
  * it leaves empty. Wired only while SUMMARY_DECISION_RECORDS_ENABLED is "true". */
@@ -326,9 +328,8 @@ export function sessionEraseWorker(options: EraseWorkerOptions) {
       }
       await options.searchLock(pass, async () => {
         await authorize();
-        // The search call must also finish inside the protected window (its own request timeout).
-        if (requestGate() < (options.search.maxCallMs ?? 10_000)) throw new ErasePending();
-        await options.search.erase(pass, pass.sessionIds);
+        // Every search request/statement is gated by the backend itself (review R3: not one pre-call allowance).
+        await options.search.erase(pass, pass.sessionIds, { requestGate });
       });
       await ledger.sweepSettle(pass, { lateObjects: late });
       log({ event: "operator_session_erase_sweep", outcome: late > 0 ? "late_objects" : "clean", count: late });

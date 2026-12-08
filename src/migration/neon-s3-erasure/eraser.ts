@@ -568,7 +568,7 @@ export function assertConditionalPut(key: string, opts: ConditionalPutOptions): 
 }
 
 export function createS3Eraser(cfg: S3EraserConfig): Eraser & PreservedVersionEraser & PagedEraser & LiveObjectProbe & ReceiptFence & ConditionalPutter
-  & { bucketEncryption(): Promise<EncryptionRead> } {
+  & { bucketEncryption(gate?: BeforeFetch): Promise<EncryptionRead> } {
   const { url, request, fetchPage, strictPage, versions, deadlineMs } = s3Core(cfg, "eraser");
   async function remove(list: Version[], gate?: BeforeFetch): Promise<number> {
     if (list.some((v) => v.key.split("/").some((seg) => seg === "." || seg === "..")))
@@ -645,8 +645,8 @@ export function createS3Eraser(cfg: S3EraserConfig): Eraser & PreservedVersionEr
         return u;
       }, [], opts?.beforeFetch, opts?.dispatch);
     },
-    bucketLifecycle: () => readLifecycle(url, request),
-    bucketVersioning: () => readVersioning(url, request),
+    bucketLifecycle: (gate?: BeforeFetch) => readLifecycle(url, (m, u, pass, bf) => request(m, u, pass, bf), gate),
+    bucketVersioning: (gate?: BeforeFetch) => readVersioning(url, (m, u, pass, bf) => request(m, u, pass, bf), gate),
     // S3: a single-part conditional PutObject. With SSE-S3 or no encryption its ETag is the MD5 of the body (the only
     // ETag format AWS documents), and every sentinel body carries a fresh nonce, so its ETag differs from any validator
     // a writer read before (the caller's preflight refuses KMS encryption, whose ETag is not documented).
@@ -664,7 +664,7 @@ export function createS3Eraser(cfg: S3EraserConfig): Eraser & PreservedVersionEr
       if (!versionId || versionId === "null" || /[\x00-\x1f\x7f]/u.test(versionId)) throw coded("store_not_versioned", "the conditional put created no version");
       return { status: "written" as const, versionId };
     },
-    bucketEncryption: () => readEncryption(url, request),
+    bucketEncryption: (gate?: BeforeFetch) => readEncryption(url, (m, u, pass, bf) => request(m, u, pass, bf), gate),
     // One strict ListObjectVersions page at the exact key (no GetObject/HeadObject grant needed). The exact key sorts
     // first under its own prefix and S3 lists its versions newest first, so its IsLatest entry is on the first page.
     objectLive: async (key) => {
@@ -696,8 +696,8 @@ export interface VersionReader extends VersionLister {
 export type LifecycleRead = { status: "none" } | { status: "rules"; xml: string } | { status: "unreadable"; code: string };
 export type VersioningRead = { status: "Enabled" | "Suspended" | "Unversioned" } | { status: "unreadable"; code: string };
 export interface BucketProtectionReader {
-  bucketLifecycle(): Promise<LifecycleRead>;
-  bucketVersioning(): Promise<VersioningRead>;
+  bucketLifecycle(gate?: BeforeFetch): Promise<LifecycleRead>;
+  bucketVersioning(gate?: BeforeFetch): Promise<VersioningRead>;
 }
 /**
  * What the receipt-fenced stale-prefix execute needs from the store, and nothing more: the strict inventory (old-set
@@ -772,13 +772,15 @@ async function boundedBody(res: Response, max: number, code: string): Promise<Ui
 const utf8Strict = (b: Uint8Array, code: string) => {
   try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(b); } catch { throw coded(code, "response encoding"); }
 };
-type Requester = (method: string, u: URL, pass?: readonly number[]) => Promise<Response>;
+type Requester = (method: string, u: URL, pass?: readonly number[], beforeFetch?: BeforeFetch) => Promise<Response>;
+/** A protected-deadline refusal (the request was never sent) propagates; it is not "unreadable". */
+const gateRefusal = (e: unknown) => (e as { code?: string; notSent?: boolean })?.code === "stale_prefix_deadline" && (e as { notSent?: boolean }).notSent === true;
 
 /** GetBucketLifecycleConfiguration, read-only. Only S3's own NoSuchLifecycleConfiguration means "no rules". */
-async function readLifecycle(url: (k?: string) => URL, request: Requester): Promise<LifecycleRead> {
+async function readLifecycle(url: (k?: string) => URL, request: Requester, gate?: BeforeFetch): Promise<LifecycleRead> {
   const u = url(); u.searchParams.set("lifecycle", "");
   let res: Response;
-  try { res = await request("GET", u, [404]); } catch (e) { return { status: "unreadable", code: (e as { code?: string }).code ?? "s3_error" }; }
+  try { res = await request("GET", u, [404], gate); } catch (e) { if (gateRefusal(e)) throw e; return { status: "unreadable", code: (e as { code?: string }).code ?? "s3_error" }; }
   try {
     const xml = utf8Strict(await boundedBody(res, 1024 * 1024, "lifecycle_unreadable"), "lifecycle_unreadable");
     if (res.status === 404) return /<Code>NoSuchLifecycleConfiguration<\/Code>/.test(xml) ? { status: "none" } : { status: "unreadable", code: "s3_404" };
@@ -787,25 +789,25 @@ async function readLifecycle(url: (k?: string) => URL, request: Requester): Prom
 }
 
 /** GetBucketVersioning, read-only: no Status element means the bucket was never versioned. */
-async function readVersioning(url: (k?: string) => URL, request: Requester): Promise<VersioningRead> {
+async function readVersioning(url: (k?: string) => URL, request: Requester, gate?: BeforeFetch): Promise<VersioningRead> {
   const u = url(); u.searchParams.set("versioning", "");
   try {
-    const xml = utf8Strict(await boundedBody(await request("GET", u), 64 * 1024, "versioning_unreadable"), "versioning_unreadable");
+    const xml = utf8Strict(await boundedBody(await request("GET", u, [], gate), 64 * 1024, "versioning_unreadable"), "versioning_unreadable");
     assertInventoryXml(xml, "VersioningConfiguration");
     const st = xmlText(xml, "Status");
     if (st === undefined) return { status: "Unversioned" };
     if (st === "Enabled" || st === "Suspended") return { status: st };
     return { status: "unreadable", code: "versioning_unknown" };
-  } catch (e) { return { status: "unreadable", code: (e as { code?: string }).code ?? "versioning_unreadable" }; }
+  } catch (e) { if (gateRefusal(e)) throw e; return { status: "unreadable", code: (e as { code?: string }).code ?? "versioning_unreadable" }; }
 }
 
 /** The bucket's default encryption as read: "none" only on S3's own ServerSideEncryptionConfigurationNotFoundError. */
 export type EncryptionRead = { status: "none" } | { status: "algorithms"; algorithms: string[] } | { status: "unreadable"; code: string };
 /** GetBucketEncryption, read-only (s3:GetEncryptionConfiguration). */
-async function readEncryption(url: (k?: string) => URL, request: Requester): Promise<EncryptionRead> {
+async function readEncryption(url: (k?: string) => URL, request: Requester, gate?: BeforeFetch): Promise<EncryptionRead> {
   const u = url(); u.searchParams.set("encryption", "");
   let res: Response;
-  try { res = await request("GET", u, [404]); } catch (e) { return { status: "unreadable", code: (e as { code?: string }).code ?? "s3_error" }; }
+  try { res = await request("GET", u, [404], gate); } catch (e) { if (gateRefusal(e)) throw e; return { status: "unreadable", code: (e as { code?: string }).code ?? "s3_error" }; }
   try {
     const xml = utf8Strict(await boundedBody(res, 64 * 1024, "encryption_unreadable"), "encryption_unreadable");
     if (res.status === 404) return /<Code>ServerSideEncryptionConfigurationNotFoundError<\/Code>/.test(xml) ? { status: "none" } : { status: "unreadable", code: "s3_404" };
@@ -834,8 +836,8 @@ export function createS3VersionReader(cfg: S3EraserConfig): VersionReader & Buck
       if (got !== versionId) { await res.body?.cancel().catch(() => {}); throw coded("reader_version_mismatch", "the response is not the requested version"); }
       return boundedBody(res, maxBytes, "reader_object_too_large");
     },
-    bucketLifecycle: () => readLifecycle(url, request),
-    bucketVersioning: () => readVersioning(url, request),
+    bucketLifecycle: (gate?: BeforeFetch) => readLifecycle(url, (m, u, pass, bf) => request(m, u, pass, bf), gate),
+    bucketVersioning: (gate?: BeforeFetch) => readVersioning(url, (m, u, pass, bf) => request(m, u, pass, bf), gate),
   };
 }
 
