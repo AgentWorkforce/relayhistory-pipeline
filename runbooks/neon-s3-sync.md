@@ -63,7 +63,10 @@ holds only the eraser key ("sessions-prod transcript eraser").
   `started_at` and takes the older lines, instead of forking a second manifest
   at the earlier date. Before this, every such move left two live manifests
   until the erasure job removed the old prefix, and the indexer retried the
-  new key as `pointer_move_pending` in the meantime. Only a date difference is
+  new key as `pointer_move_pending` in the meantime (now for an hour at most:
+  past that the indexer keeps the key written last and acknowledges the
+  other's events, docs/local-stack.md "two live manifest keys"; the stale
+  prefix still needs its erasure). Only a date difference is
   pinned. A machine, workspace, harness or session change still moves the
   session. The pin needs exactly one prior manifest key for the stream (any
   date, from the group's `exported` keys), and that manifest must be readable,

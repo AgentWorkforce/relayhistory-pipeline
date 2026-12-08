@@ -59,7 +59,7 @@ async function writeManifest(revision: number, at: typeof loc = loc) {
 const body = (key: string, name: string, seq: string) => JSON.stringify({ Records: [{ eventSource: "aws:s3", eventName: name, eventTime: AT, s3: { bucket: { name: "bucket" }, object: { key, eTag: "e", sequencer: seq } } }] });
 
 const lock = memoryLock();
-function deps(gate?: () => Promise<void>, afterRead?: () => Promise<void>): ConsumerDeps {
+function deps(gate?: () => Promise<void>, afterRead?: () => Promise<void>, now?: Date): ConsumerDeps {
   const db = { pool: undefined, end: async () => {}, async query(text: string, params?: unknown[]) {
     if (gate && text.includes("upsert_session_index")) await gate();
     const r = await pg.query(text, params as unknown[]); return { rows: r.rows };
@@ -70,7 +70,7 @@ function deps(gate?: () => Promise<void>, afterRead?: () => Promise<void>): Cons
   const gatedReader: ManifestReader = afterRead
     ? { ...reader, read: async (k) => { const r = await reader.read(k); if (!paused) { paused = true; await afterRead(); } return r; } }
     : reader;
-  return { pointer: { db, lock, reader: gatedReader, exists: async (k) => (await store.head(objectKey(k))) !== undefined, orgs: prefixOrgResolver, allowPrefix: (p, o) => prefixAllowed(b, p, o), fanout: droppedFanout } };
+  return { pointer: { db, lock, reader: gatedReader, exists: async (k) => (await store.head(objectKey(k))) !== undefined, orgs: prefixOrgResolver, allowPrefix: (p, o) => prefixAllowed(b, p, o), fanout: droppedFanout, ...(now ? { now: () => now } : {}) } };
 }
 const row = async () => (await pg.query<{ revision: string; deleted_at: string | null; manifest_key: string }>("SELECT revision::text, deleted_at, manifest_key FROM sessions.session_index WHERE session_id='sess_1'")).rows[0];
 const failures = async (id: string, b: string, d = deps()) => (await processBatch([{ messageId: id, body: b }], d)).batchItemFailures.map((f) => f.itemIdentifier);
@@ -147,8 +147,9 @@ describe("an exporter date move (review #2 N1, real SQL)", () => {
   test("new key at rev 1 while the old one is live, then the old prefix erased: the session ends live at the new key", async () => {
     const a = await atRevision3();
     const b = await writeManifest(1, locB); // exporter: (prior at the new key ?? 0) + 1
-    // Both keys live: the move is in progress, so the put retries (and never lands on the old row).
-    expect(await failures("4", body(b, "ObjectCreated:Put", "04"))).toEqual(["4"]);
+    // Both keys live ten minutes after the new key appeared: the move is in flight (MOVE_SETTLE_MS), so the put
+    // retries (and never lands on the old row).
+    expect(await failures("4", body(b, "ObjectCreated:Put", "04"), deps(undefined, undefined, new Date(Date.parse(AT) + 10 * 60_000)))).toEqual(["4"]);
     expect((await row())!.manifest_key).toBe(a);
     await store.delete(objectKey(a));
     // The old key's delete finds the session under its new date and follows it.

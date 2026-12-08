@@ -8,7 +8,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { objectKey } from "../../shared/vendor.ts";
 import { lambdaEnv, pointerPreReadFromEnv, runtimeFromSecret } from "../lambda.ts";
-import { loc, pointerRig, type Call } from "./pointer-lock-harness.ts";
+import { IN_FLIGHT, loc, pointerRig, type Call } from "./pointer-lock-harness.ts";
 
 const cleanup: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
@@ -58,7 +58,8 @@ describe("pre-read on: same outcomes, nothing read under the lock, a short lock"
       const key = await r.writeManifest(2);
       const results: unknown[] = [await r.run("a", r.body(key, "ObjectCreated:Put", "01"), extra)];
       const keyB = await r.writeManifest(1, { ...loc, startDate: "2026-10-31" });
-      results.push(await r.run("m1", r.body(keyB, "ObjectCreated:Put", "03"), extra));
+      // Ten minutes after the new key appeared: a move in flight, retried as before (MOVE_SETTLE_MS).
+      results.push(await r.run("m1", r.body(keyB, "ObjectCreated:Put", "03"), { ...extra, now: () => IN_FLIGHT }));
       await r.store.delete(objectKey(key));
       results.push(await r.run("m2", r.body(keyB, "ObjectCreated:Put", "04"), extra));
       await r.store.delete(objectKey(keyB));

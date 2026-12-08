@@ -30,6 +30,7 @@ import {
   manifestKey,
   parseSessionKey,
   type ManifestReader,
+  type ManifestV1,
   type OrgResolver,
   type PipelineQueue,
   type StageMessage,
@@ -48,8 +49,15 @@ export interface SessionScope {
 }
 
 export type PointerOutcome =
-  | { status: "ignored"; reason: string }
-  | { status: "indexed" | "unchanged" | "deleted" | "moved"; scope: SessionScope; manifestKey: string; revision?: number };
+  | { status: "ignored"; reason: string; scope?: SessionScope }
+  | {
+      status: "indexed" | "unchanged" | "deleted" | "moved";
+      scope: SessionScope;
+      manifestKey: string;
+      revision?: number;
+      /** "two_live_keys": a move decided by movePrecedence while the other key is still live. */
+      reason?: string;
+    };
 
 /**
  * The per-session lock keys. The pointer stage and the search stage each
@@ -263,6 +271,62 @@ export async function findMovedSibling(key: string, exists: (key: string) => Pro
   return undefined;
 }
 
+/**
+ * How long two live manifest keys of one session (one machine) are treated as a move in flight: the
+ * exporter writes the new key, then the erasure job (every 10 min) removes the old prefix, and the old
+ * key's delete event moves the pointer. Inside this window a put for the key the row does not name is
+ * retried as `pointer_move_pending`, as before. Past it the pair is no longer a move in flight (the old
+ * key is not being erased: a stale prefix held for approval, a fork made before the exporter's date pin),
+ * and movePrecedence decides instead, so the event completes. One hour resolves a stuck pair well inside
+ * the hosted queue's redrive budget (8 receives, 30 min apart) and the self-host consumer's.
+ */
+export const MOVE_SETTLE_MS = 60 * 60_000;
+
+type KeyedManifest = { key: string; manifest: ManifestV1 };
+
+/**
+ * Whether two live keys of one session are still a move in flight: the later of the two manifests'
+ * `created_at` (when the second key first appeared) is within MOVE_SETTLE_MS of now, either side (a
+ * writer's clock may run ahead). A creation time that is unreadable or further ahead than that holds
+ * nothing: an implausible clock must not keep an event retrying into the dead-letter queue.
+ */
+export function moveInFlight(a: ManifestV1, b: ManifestV1, nowMs: number): boolean {
+  const created = [a.created_at, b.created_at].map((t) => Date.parse(t)).filter(Number.isFinite);
+  if (created.length === 0) return false;
+  return Math.abs(nowMs - Math.max(...created)) < MOVE_SETTLE_MS;
+}
+
+/**
+ * The winner of two live manifest keys of one session, a total order on what the keys hold (never on the
+ * event, its order or its arrival), so every event of either key, in any order and on any replay, reaches
+ * the same answer:
+ *   1. the later manifest `updated_at`: the key its writer wrote last. A writer moving a session writes the
+ *      new key and stops writing the old one, so this is the key a finished move would have kept;
+ *   2. the higher `revision` (each key counts its own, so this only breaks an `updated_at` tie);
+ *   3. the lexicographically smaller key: the keys differ only in their `d=` date, so the earlier start date.
+ */
+export function movePrecedence(a: KeyedManifest, b: KeyedManifest): string {
+  const at = (m: ManifestV1) => {
+    const t = Date.parse(m.updated_at);
+    return Number.isFinite(t) ? t : Number.NEGATIVE_INFINITY;
+  };
+  const rev = (m: ManifestV1) => (Number.isSafeInteger(m.revision) ? m.revision : Number.NEGATIVE_INFINITY);
+  if (at(a.manifest) !== at(b.manifest)) return at(a.manifest) > at(b.manifest) ? a.key : b.key;
+  if (rev(a.manifest) !== rev(b.manifest)) return rev(a.manifest) > rev(b.manifest) ? a.key : b.key;
+  return a.key < b.key ? a.key : b.key;
+}
+
+/** The stored pointer row of one machine of the session, if any. */
+async function storedPointer(db: HoopDb, pk: unknown[]): Promise<{ manifest_key: string; deleted: boolean } | undefined> {
+  return (
+    await db.query<{ manifest_key: string; deleted: boolean }>(
+      `SELECT manifest_key, deleted_at IS NOT NULL AS deleted FROM sessions.session_index
+        WHERE org_id = $1 AND workspace_id = $2 AND harness = $3 AND session_id = $4 AND machine_id = $5`,
+      pk,
+    )
+  ).rows[0];
+}
+
 async function indexLocked(landed: ObjectLanded, orgId: string, scope: SessionScope, deps: PointerDeps, followed = false): Promise<PointerOutcome> {
   // Canonical state, not the event: re-read the manifest, under the lock.
   const read = await deps.reader.read(landed.key);
@@ -307,38 +371,18 @@ async function indexLocked(landed: ObjectLanded, orgId: string, scope: SessionSc
 
   const index = hoopDbSessionIndex({ db: deps.db, reader: deps.reader, queue: deps.fanout, current: () => message,publication:deps.publication });
   const upsert = () => index.upsertRawPointer(message.payload as Parameters<typeof index.upsertRawPointer>[0], message.ctx);
-  const result = await upsert();
-  if(result?.status==="skipped"&&result.reason==="publication_retired")return{status:"ignored",reason:"managed_publication_hint"};
   const revision = message.revision;
-  if (!read) return { status: "deleted", scope, manifestKey: landed.key };
 
-  // A moved session: the row names another key of the same identity (the start
-  // date, and so `d=`, changed), and the revision fence kept this key out,
-  // because a new key restarts its revision count. The key that is live in S3
-  // wins; while both are live the move is in progress and the event retries.
-  const pk = [orgId, scope.workspaceId, scope.harness, scope.sessionId, read.manifest.session.machine_id];
-  const stored = (
-    await deps.db.query<{ manifest_key: string; deleted: boolean }>(
-      `SELECT manifest_key, deleted_at IS NOT NULL AS deleted FROM sessions.session_index
-        WHERE org_id = $1 AND workspace_id = $2 AND harness = $3 AND session_id = $4 AND machine_id = $5`,
-      pk,
-    )
-  ).rows[0];
-  if (stored && stored.manifest_key !== landed.key) {
-    const otherLive = !stored.deleted && (await deps.reader.read(stored.manifest_key)) !== null;
-    if (otherLive)
-      throw new PipelineError("pointer_move_pending", "the session's other key is still live; retry after its erasure", true);
-    // The stored key is gone (or tombstoned): re-key the row to this one. The
-    // row is derived, and the upsert rebuilds it from this manifest. The delete
-    // and the re-insert run inside the upsert's transaction (the publication
-    // transaction, or a pooled one; a test double without a pool runs them in
-    // sequence), and the new row keeps least(old, new) created_at (first-seen
-    // survives the move: the analysis cutover proof, 20261105062120). Every
-    // outcome that inserts no new row throws inside that transaction, so the
-    // delete rolls back and the old row stays.
+  // Re-key the row from `from` (another key of this identity) to this key. The row is derived, and the
+  // upsert rebuilds it from this manifest. The delete and the re-insert run inside the upsert's
+  // transaction (the publication transaction, or a pooled one; a test double without a pool runs them in
+  // sequence), and the new row keeps least(old, new) created_at (first-seen survives the move: the
+  // analysis cutover proof, 20261105062120). Every outcome that inserts no new row throws inside that
+  // transaction, so the delete rolls back and the old row stays.
+  const rekey = async (from: string, reason?: string): Promise<PointerOutcome> => {
     let moved: Awaited<ReturnType<typeof index.upsertRawPointer>>;
     try {
-      moved = await index.upsertRawPointer(message.payload as Parameters<typeof index.upsertRawPointer>[0], message.ctx, { rekeyFrom: stored.manifest_key });
+      moved = await index.upsertRawPointer(message.payload as Parameters<typeof index.upsertRawPointer>[0], message.ctx, { rekeyFrom: from });
     } catch (error) {
       // An erased (fenced) or guarded session: terminal. The old row (its tombstone) stays; retrying
       // would only repeat the refusal until the dead-letter queue.
@@ -354,7 +398,49 @@ async function indexLocked(landed: ObjectLanded, orgId: string, scope: SessionSc
       if (moved.reason === "publication_retired") return { status: "ignored", reason: "managed_publication_hint" };
       throw new PipelineError("pointer_move_skipped", `the session's move was not applied (${moved.reason}); retry`, true);
     }
-    return { status: "moved", scope, manifestKey: landed.key, ...(revision !== undefined ? { revision } : {}) };
+    return { status: "moved", scope, manifestKey: landed.key, ...(revision !== undefined ? { revision } : {}), ...(reason ? { reason } : {}) };
+  };
+
+  // Two live keys of one identity: the row names another key (the start date, and so `d=`, changed) and
+  // that key's manifest is still current. Decided BEFORE the in-place upsert, because that upsert compares
+  // revisions across the two keys (each key counts its own) and would hand the row to whichever key
+  // happens to hold the higher count, so the result would depend on event order. Inside MOVE_SETTLE_MS
+  // this is a move in flight and falls through to the historical path below, which retries the event as
+  // pointer_move_pending until the old key's erasure. Past it, movePrecedence picks the key: this one
+  // takes the row now, or this event completes as a no-op. Either way it is never retried.
+  const pk = read ? [orgId, scope.workspaceId, scope.harness, scope.sessionId, read.manifest.session.machine_id] : [];
+  /** The other key's manifest as read for this attempt, so the historical path below does not read it twice. */
+  let otherRead: { key: string; read: Awaited<ReturnType<ManifestReader["read"]>> } | undefined;
+  if (read) {
+    const prior = await storedPointer(deps.db, pk);
+    if (prior && prior.manifest_key !== landed.key && !prior.deleted) {
+      otherRead = { key: prior.manifest_key, read: await deps.reader.read(prior.manifest_key) };
+      const other = otherRead.read;
+      if (other && !moveInFlight(read.manifest, other.manifest, (deps.now?.() ?? new Date()).getTime())) {
+        const winner = movePrecedence({ key: landed.key, manifest: read.manifest }, { key: prior.manifest_key, manifest: other.manifest });
+        if (winner === landed.key) return rekey(prior.manifest_key, "two_live_keys");
+        // The row's key wins: nothing is written for this one, and a replay of this event (or any event
+        // of this key, until either manifest changes) reaches the same answer.
+        return { status: "ignored", reason: "move_superseded", scope };
+      }
+    }
+  }
+
+  const result = await upsert();
+  if(result?.status==="skipped"&&result.reason==="publication_retired")return{status:"ignored",reason:"managed_publication_hint"};
+  if (!read) return { status: "deleted", scope, manifestKey: landed.key };
+
+  // A moved session: the row names another key of the same identity, and the revision fence kept this
+  // key out, because a new key restarts its revision count. The key that is live in S3 wins; while both
+  // are live inside MOVE_SETTLE_MS the move is in progress and the event retries (past it, the check
+  // above decided before the upsert).
+  const stored = await storedPointer(deps.db, pk);
+  if (stored && stored.manifest_key !== landed.key) {
+    const otherManifest = stored.deleted ? null : otherRead?.key === stored.manifest_key ? otherRead.read : await deps.reader.read(stored.manifest_key);
+    if (otherManifest !== null)
+      throw new PipelineError("pointer_move_pending", "the session's other key is still live; retry after its erasure", true);
+    // The stored key is gone (or tombstoned): re-key the row to this one.
+    return rekey(stored.manifest_key);
   }
   return {
     status: result && result.status === "skipped" ? "unchanged" : "indexed",
