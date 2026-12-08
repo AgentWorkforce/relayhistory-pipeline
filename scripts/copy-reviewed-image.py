@@ -14,6 +14,15 @@ import sys
 # Same signed index to every repository, primary first. Must equal
 # PUBLISHED_IMAGES in scripts/image-release-provenance.mjs (both are signed).
 REPOSITORIES = ("ghcr.io/agentworkforce/sessions-pipeline", "ghcr.io/agentworkforce/96bulls-services")
+MAIN_REF = "refs/heads/main"
+# The one-off release-branch sources (ref -> exact commit). Must equal the
+# publish:true entries of RELEASE_BRANCH_SOURCES in scripts/check-image-release.mjs.
+# A release-branch copy never replaces a destination tag: both destinations are
+# inspected before any write; a tag already at the signed digest is kept (a safe
+# retry), a tag at any other digest refuses with nothing written.
+RELEASE_BRANCH_SOURCES = {
+    "refs/heads/release/schema-cut1-c96fd08f": "c96fd08f8d08eb3dd2e6680373657218c0c934e2",
+}
 
 
 @contextlib.contextmanager
@@ -36,6 +45,9 @@ def copy_image(env, run=subprocess.run, auth_context=memory_auth):
     source, digest, actor, token = (env.get(k, "") for k in
                                     ["SOURCE_SHA", "IMAGE_DIGEST", "GITHUB_ACTOR", "GH_TOKEN"])
     root = Path(env.get("RUNNER_TEMP", "."))
+    ref = env.get("SOURCE_REF", MAIN_REF)
+    if ref != MAIN_REF and RELEASE_BRANCH_SOURCES.get(ref) != source:
+        raise RuntimeError("Source ref is not main or the exact pinned release branch source")
     if not re.fullmatch(r"[a-f0-9]{40}", source) or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
         raise RuntimeError("Exact source and signed digest required")
     if actor != "khaliqgant" or not token or not root.is_absolute() or not (root / "services.oci.tar").is_file():
@@ -49,9 +61,24 @@ def copy_image(env, run=subprocess.run, auth_context=memory_auth):
     with auth_context(actor, token) as (descriptor, path):
         options = {"check": True, "pass_fds": (descriptor,), "env": child_env,
                    "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+        pending = targets
+        if ref != MAIN_REF:
+            pending = []
+            for target in targets:
+                existing = run(["skopeo", "inspect", "--raw", "--authfile", path, target],
+                               **{**options, "check": False})
+                if existing.returncode == 0:
+                    if not isinstance(existing.stdout, bytes) or \
+                            "sha256:" + hashlib.sha256(existing.stdout).hexdigest() != digest:
+                        raise RuntimeError("Destination tag holds another digest; nothing written")
+                elif isinstance(existing.stderr, bytes) and b"manifest unknown" in existing.stderr.lower():
+                    pending.append(target)
+                else:
+                    raise RuntimeError("Destination tag could not be inspected; nothing written")
         for target in targets:
-            run(["skopeo", "copy", "--all", "--preserve-digests", "--authfile", path,
-                 f"oci-archive:{root / 'services.oci.tar'}", target], **options)
+            if target in pending:
+                run(["skopeo", "copy", "--all", "--preserve-digests", "--authfile", path,
+                     f"oci-archive:{root / 'services.oci.tar'}", target], **options)
             result = run(["skopeo", "inspect", "--raw", "--authfile", path, target],
                          **options)
             if not isinstance(result.stdout, bytes) or "sha256:" + hashlib.sha256(result.stdout).hexdigest() != digest:

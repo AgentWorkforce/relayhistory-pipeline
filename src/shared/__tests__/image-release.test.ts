@@ -2,13 +2,13 @@ import { expect, test } from "bun:test";
 import { readFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assertExpectedCI, githubJSON, REPOSITORY, validateRequest, verifyAncestry, verifySourceCI } from "../../../scripts/check-image-release.mjs";
+import { assertExpectedCI, githubJSON, MAIN_REF, RELEASE_BRANCH_SOURCES, REPOSITORY, releaseSource, validateRequest, verifyAncestry, verifyReleaseBranch, verifySourceCI } from "../../../scripts/check-image-release.mjs";
 const sha = "a".repeat(40);
 const env = () => ({ GITHUB_REPOSITORY: REPOSITORY, GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: "refs/heads/main", GITHUB_ACTOR: "khaliqgant", GITHUB_TRIGGERING_ACTOR: "khaliqgant", GITHUB_WORKFLOW_REF: `${REPOSITORY}/.github/workflows/publish-image.yml@refs/heads/main`, GITHUB_SHA: "b".repeat(40), SOURCE_SHA: sha, CONFIRM: "publish 96bulls-services", APPROVAL_NOTE: "Approved in operator chat" });
 const run = () => ({ id: 123, run_attempt: 1, head_sha: sha, head_branch: "main", event: "push", repository: { full_name: REPOSITORY }, head_repository: { full_name: REPOSITORY }, status: "completed", conclusion: "success" });
 const jobs = () => ({ total_count: 1, jobs: [{ id: 1, run_id: 123, run_attempt: 1, name: "checks", head_sha: sha, status: "completed", conclusion: "success" }] });
 const api = (runs = [run()], jobData = jobs()) => async (path: string) => path.includes("/workflows/") ? { workflow_runs: runs } : path.includes("/jobs?") ? jobData : runs.reduce((a, b) => a.id > b.id ? a : b);
-test("accepts an explicit owner/main/source release with a public approval reference", () => expect(validateRequest(env())).toEqual({ sourceSha: sha, workflowSha: "b".repeat(40), note: "Approved in operator chat" }));
+test("accepts an explicit owner/main/source release with a public approval reference", () => expect(validateRequest(env())).toEqual({ sourceSha: sha, workflowSha: "b".repeat(40), note: "Approved in operator chat", sourceRef: MAIN_REF }));
 test("refuses publication from the duplicate import even under the same owner", () => {
  const duplicate = "AgentWorkforce/sessions-pipeline-oss";
  expect(() => validateRequest({ ...env(), GITHUB_REPOSITORY: duplicate, GITHUB_WORKFLOW_REF: `${duplicate}/.github/workflows/publish-image.yml@refs/heads/main` })).toThrow("dispatcher or workflow identity");
@@ -124,4 +124,197 @@ test("documented verification stops if build provenance fails", () => {
   const result=Bun.spawnSync(["bash","-c",script],{cwd:dir,env:{PATH:process.env.PATH??"",image:"ghcr.io/agentworkforce/sessions-pipeline@sha256:"+"c".repeat(64),source_sha:sha,workflow_sha:sha,ci_run_id:"123",publish_run_id:"456",publish_run_attempt:"1",receipt_dir:dir},stdout:"pipe",stderr:"pipe"});
   expect(result.exitCode).toBe(42);expect(result.stdout.toString()).not.toContain("unexpected-later-check");
  } finally {rmSync(dir,{recursive:true,force:true});}
+});
+
+// One-off release-branch source (docs/services-image-release.md, "One-off release-branch source").
+const pin = RELEASE_BRANCH_SOURCES[0]!;
+const branch = pin.ref.slice("refs/heads/".length);
+const anchor = () => releaseSource(pin.ref, pin.sha);
+const anchorEnv = () => ({ ...env(), SOURCE_SHA: pin.sha, SOURCE_REF: pin.ref });
+const anchorRun = () => ({ ...run(), head_sha: pin.sha, head_branch: branch });
+const anchorJobs = () => ({ total_count: 1, jobs: [{ ...jobs().jobs[0], head_sha: pin.sha }] });
+const exactRef = () => ({ ref: pin.ref, object: { type: "commit", sha: pin.sha } });
+const protectedBranch = () => ({ name: branch, protected: true, commit: { sha: pin.sha } });
+const branchApi = (refs: any = [exactRef(), { ref: `${pin.ref}-other`, object: { type: "commit", sha: "c".repeat(40) } }], info: any = protectedBranch()) => {
+ const paths: string[] = [];
+ const get = async (path: string) => { paths.push(path); return path.includes("/matching-refs/") ? refs : info; };
+ return { get, paths };
+};
+test("pins exactly one dedicated release branch source: exact ref, commit, tree and main base", () => {
+ expect(RELEASE_BRANCH_SOURCES).toEqual([{ ref: "refs/heads/release/schema-cut1-c96fd08f",
+  sha: "c96fd08f8d08eb3dd2e6680373657218c0c934e2", tree: "7d53f8e5f592c0626b16742e0db8e20130d44dcb",
+  base: "947387dfb5021ac8fb1f71fae1e9eae878097bcd", publish: true }]);
+ expect(Object.isFrozen(RELEASE_BRANCH_SOURCES) && Object.isFrozen(pin)).toBe(true);
+ // Under the existing ci.yml push trigger, but never a schema-release slot anchor name.
+ const ci = readFileSync(new URL("../../../.github/workflows/ci.yml", import.meta.url), "utf8");
+ expect(ci).toContain("branches: [main, 'release/schema-*']");
+ expect(branch.startsWith("release/schema-")).toBe(true);
+ expect(/^release\/schema-(?:[0-9]{6}|96bulls-[0-9]{4})$/.test(branch)).toBe(false);
+ // The copy step carries the same pin.
+ const copy = readFileSync(new URL("../../../scripts/copy-reviewed-image.py", import.meta.url), "utf8");
+ expect(copy).toContain(`"${pin.ref}": "${pin.sha}",`);
+});
+test("accepts the pinned release branch with its exact commit under the same owner/main identity", () => {
+ expect(validateRequest(anchorEnv())).toEqual({ sourceSha: pin.sha, workflowSha: "b".repeat(40), note: "Approved in operator chat", sourceRef: pin.ref });
+ expect(validateRequest({ ...env(), SOURCE_REF: MAIN_REF }).sourceRef).toBe(MAIN_REF);
+ expect(anchor()).toEqual({ ref: pin.ref, branch, anchor: pin });
+});
+for (const [field, value] of Object.entries({ GITHUB_ACTOR: "another-actor", GITHUB_TRIGGERING_ACTOR: "another-actor", GITHUB_REF: pin.ref, GITHUB_EVENT_NAME: "push", GITHUB_WORKFLOW_REF: `${REPOSITORY}/.github/workflows/publish-image.yml@${pin.ref}`, CONFIRM: "publish" }))
+ test(`a release branch source still refuses a wrong ${field}`, () => expect(() => validateRequest({ ...anchorEnv(), [field]: value })).toThrow("dispatcher or workflow identity"));
+for (const [label, patch] of [
+ ["pinned ref with another commit", { SOURCE_SHA: "a".repeat(40) }],
+ ["pinned ref with its base commit", { SOURCE_SHA: pin.base }],
+ ["pinned commit on main ref name only", { SOURCE_REF: "main" }],
+ ["schema slot anchor", { SOURCE_REF: "refs/heads/release/schema-047000" }],
+ ["review branch of the same commit", { SOURCE_REF: "refs/heads/review/selfhost-erase-worker-fence-cut1" }],
+ ["longer branch name", { SOURCE_REF: `${pin.ref}-x` }],
+ ["glob", { SOURCE_REF: "refs/heads/release/schema-*" }],
+ ["tag", { SOURCE_REF: "refs/tags/release/schema-cut1-c96fd08f" }],
+ ["unqualified branch", { SOURCE_REF: branch }],
+ ["empty", { SOURCE_REF: "" }],
+ ["trailing newline", { SOURCE_REF: `${pin.ref}\n` }],
+ ["upper case main", { SOURCE_REF: "REFS/HEADS/MAIN" }],
+] as const) test(`refuses wrong source: ${label}`, () => expect(() => validateRequest({ ...anchorEnv(), ...patch })).toThrow("exact pinned release branch source"));
+test("a retired (verify-only) release branch can no longer publish but still names its source", () => {
+ const retired = [{ ...pin, publish: false }];
+ expect(() => releaseSource(pin.ref, pin.sha, { sources: retired })).toThrow("exact pinned release branch source");
+ expect(releaseSource(pin.ref, pin.sha, { sources: retired, publishing: false }).branch).toBe(branch);
+ expect(() => releaseSource(pin.ref, pin.sha, { sources: [] })).toThrow("exact pinned release branch source");
+});
+
+const gitStub = (overrides: Record<string, () => unknown> = {}) => {
+ const calls: { args: string[]; options: any }[] = [];
+ const runGit = (_command: string, args: string[], options: any) => {
+  calls.push({ args, options });
+  const key = args[0] === "rev-parse" ? `rev-parse ${args.at(-1)}` : args[0] === "merge-base" ? `merge-base ${args.slice(2).join(" ")}` : args[0];
+  if (overrides[key]) return overrides[key]!();
+  if (key === `rev-parse refs/remotes/origin/${branch}^{commit}`) return Buffer.from(`${pin.sha}\n`);
+  if (key === `rev-parse ${pin.sha}^{tree}`) return Buffer.from(`${pin.tree}\n`);
+  return Buffer.alloc(0);
+ };
+ return { calls, runGit };
+};
+test("release branch ancestry: fetched branch tip, tree and main base must all match the pin", () => {
+ const { calls, runGit } = gitStub();
+ verifyAncestry(pin.sha, runGit, "fixture-token-only", anchor());
+ expect(calls.map(c => c.args)).toEqual([
+  ["fetch", "--no-tags", "origin", "main", `+refs/heads/${branch}:refs/remotes/origin/${branch}`],
+  ["rev-parse", "--verify", "--end-of-options", `refs/remotes/origin/${branch}^{commit}`],
+  ["rev-parse", "--verify", "--end-of-options", `${pin.sha}^{tree}`],
+  ["merge-base", "--is-ancestor", pin.base, "origin/main"],
+  ["merge-base", "--is-ancestor", pin.base, pin.sha],
+ ]);
+ expect(calls[0]!.options.env.GIT_CONFIG_VALUE_0).toBe(`AUTHORIZATION: basic ${Buffer.from("x-access-token:fixture-token-only").toString("base64")}`);
+ expect(calls.slice(1).every(c => c.options.env === undefined)).toBe(true);
+ expect(calls.every(c => !c.args.join(" ").includes("fixture-token-only"))).toBe(true);
+});
+const throws = () => { throw new Error("private diagnostic"); };
+for (const [label, overrides, message] of [
+ ["moved (appended) branch", { [`rev-parse refs/remotes/origin/${branch}^{commit}`]: () => Buffer.from(`${"c".repeat(40)}\n`) }, "release branch moved"],
+ ["moved back to its base", { [`rev-parse refs/remotes/origin/${branch}^{commit}`]: () => Buffer.from(`${pin.base}\n`) }, "release branch moved"],
+ ["deleted branch (fetch fails)", { fetch: throws }, "cannot fetch current main and the release branch"],
+ ["unresolvable branch", { [`rev-parse refs/remotes/origin/${branch}^{commit}`]: throws }, "release branch moved"],
+ ["wrong tree", { [`rev-parse ${pin.sha}^{tree}`]: () => Buffer.from(`${"d".repeat(40)}\n`) }, "source tree does not match"],
+ ["base no longer on main", { [`merge-base ${pin.base} origin/main`]: throws }, "pinned base"],
+ ["base not under source", { [`merge-base ${pin.base} ${pin.sha}`]: throws }, "pinned base"],
+] as const) test(`release branch ancestry refuses: ${label}`, () => {
+ const { runGit } = gitStub(overrides as any);
+ let message_ = "";
+ try { verifyAncestry(pin.sha, runGit, undefined, anchor()); } catch (error) { message_ = (error as Error).message; }
+ expect(message_).toContain(message);
+ expect(message_).not.toContain("private diagnostic");
+});
+test("release branch ancestry refuses another commit before any git command", () => {
+ const { calls, runGit } = gitStub();
+ expect(() => verifyAncestry("a".repeat(40), runGit, undefined, anchor())).toThrow("not the pinned release branch commit");
+ expect(calls).toHaveLength(0);
+});
+test("main ancestry is unchanged when no source is named", () => {
+ const { calls, runGit } = gitStub();
+ verifyAncestry(sha, runGit, undefined);
+ expect(calls.map(c => c.args)).toEqual([["fetch", "--no-tags", "origin", "main"], ["cat-file", "-e", `${sha}^{commit}`], ["merge-base", "--is-ancestor", sha, "origin/main"]]);
+});
+
+test("live release branch: exactly one exact protected ref at the pinned commit", async () => {
+ const { get, paths } = branchApi();
+ await verifyReleaseBranch(anchor(), get);
+ expect(paths).toEqual([`/repos/${REPOSITORY}/git/matching-refs/heads/${branch}`, `/repos/${REPOSITORY}/branches/${branch}`]);
+});
+test("a main source makes no release branch request", async () => {
+ const { get, paths } = branchApi();
+ await verifyReleaseBranch(releaseSource(undefined, sha), get);
+ await verifyReleaseBranch(releaseSource(MAIN_REF, sha), get);
+ expect(paths).toEqual([]);
+});
+for (const [label, refs, info, message] of [
+ ["moved ref", [{ ...exactRef(), object: { type: "commit", sha: "c".repeat(40) } }], protectedBranch(), "moved"],
+ ["deleted ref", [], protectedBranch(), "moved"],
+ ["prefix-only refs", [{ ...exactRef(), ref: `${pin.ref}-x` }], protectedBranch(), "moved"],
+ ["duplicate exact refs", [exactRef(), exactRef()], protectedBranch(), "moved"],
+ ["annotated tag object", [{ ...exactRef(), object: { type: "tag", sha: pin.sha } }], protectedBranch(), "moved"],
+ ["non-list response", { message: "Not Found" }, protectedBranch(), "moved"],
+ ["unprotected branch", [exactRef()], { ...protectedBranch(), protected: false }, "not protected"],
+ ["protection unknown", [exactRef()], { ...protectedBranch(), protected: undefined }, "not protected"],
+ ["other branch answered", [exactRef()], { ...protectedBranch(), name: "main" }, "not protected"],
+ ["branch head moved", [exactRef()], { ...protectedBranch(), commit: { sha: "c".repeat(40) } }, "moved"],
+] as const) test(`live release branch refuses: ${label}`, async () => {
+ const { get } = branchApi(refs, info);
+ await expect(verifyReleaseBranch(anchor(), get)).rejects.toThrow(message);
+});
+
+test("release branch CI: only the latest exact-source push run on the pinned branch, all effective jobs", async () => {
+ const paths: string[] = [];
+ const get = async (path: string) => { paths.push(path); return api([anchorRun()], anchorJobs())(path); };
+ expect(await verifySourceCI(pin.sha, get, anchor())).toBe(123);
+ expect(paths[0]).toBe(`/repos/${REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${pin.sha}&event=push&branch=${encodeURIComponent(branch)}&per_page=100`);
+ expect(paths.filter(p => p.includes("/workflows/"))).toHaveLength(2);
+});
+test("main CI request is byte-identical to the normal policy", async () => {
+ const paths: string[] = [];
+ const get = async (path: string) => { paths.push(path); return api()(path); };
+ await verifySourceCI(sha, get);
+ expect(paths[0]).toBe(`/repos/${REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${sha}&event=push&branch=main&per_page=100`);
+});
+for (const [label, runs, jobData, message] of [
+ ["CI failure", [{ ...anchorRun(), conclusion: "failure" }], anchorJobs(), "not successful"],
+ ["CI cancelled", [{ ...anchorRun(), conclusion: "cancelled" }], anchorJobs(), "not successful"],
+ ["CI pending", [{ ...anchorRun(), status: "in_progress", conclusion: null }], anchorJobs(), "not successful"],
+ ["newer failure after older green", [anchorRun(), { ...anchorRun(), id: 124, conclusion: "failure" }], anchorJobs(), "not successful"],
+ ["failed effective job", [anchorRun()], { total_count: 1, jobs: [{ ...anchorJobs().jobs[0], conclusion: "failure" }] }, "incomplete or unsuccessful"],
+ ["missing checks job", [anchorRun()], { total_count: 1, jobs: [{ ...anchorJobs().jobs[0], name: "other" }] }, "incomplete or unsuccessful"],
+ ["main-branch run only", [{ ...anchorRun(), head_branch: "main" }], anchorJobs(), "no official release branch CI run"],
+ ["review-branch run only", [{ ...anchorRun(), head_branch: "review/selfhost-erase-worker-fence-cut1" }], anchorJobs(), "no official release branch CI run"],
+ ["dispatched run", [{ ...anchorRun(), event: "workflow_dispatch" }], anchorJobs(), "no official release branch CI run"],
+ ["pull request run", [{ ...anchorRun(), event: "pull_request" }], anchorJobs(), "no official release branch CI run"],
+ ["fork run", [{ ...anchorRun(), head_repository: { full_name: "fork/relayhistory-pipeline" } }], anchorJobs(), "no official release branch CI run"],
+] as const) test(`release branch CI refuses: ${label}`, async () => {
+ await expect(verifySourceCI(pin.sha, api(runs as any, jobData as any), anchor())).rejects.toThrow(message);
+});
+test("release branch CI refuses a run that reports another branch on re-read", async () => {
+ const get = async (path: string) => path.includes("/workflows/") ? { workflow_runs: [anchorRun()] } : path.includes("/jobs?") ? anchorJobs() : { ...anchorRun(), head_branch: "main" };
+ await expect(verifySourceCI(pin.sha, get, anchor())).rejects.toThrow("changed during validation");
+});
+test("release branch CI refuses another commit before any request", async () => {
+ let calls = 0;
+ await expect(verifySourceCI("a".repeat(40), async () => { calls++; return {}; }, anchor())).rejects.toThrow("not the pinned release branch commit");
+ expect(calls).toBe(0);
+});
+
+test("the trusted main workflow, environment, owner gates and signing identity are unchanged", () => {
+ const workflow = readFileSync(new URL("../../../.github/workflows/publish-image.yml", import.meta.url), "utf8");
+ const gate = "github.ref == 'refs/heads/main' && github.actor == 'khaliqgant' && github.triggering_actor == 'khaliqgant' && inputs.confirm == 'publish 96bulls-services'";
+ expect(workflow.split(gate)).toHaveLength(3);
+ expect(workflow).toContain("    environment: image-publish\n");
+ expect(workflow).toMatch(/^  workflow_dispatch:$/m);
+ expect(workflow).not.toMatch(/^  (?:push|pull_request|workflow_run|schedule):/m);
+ expect(workflow).toContain("        default: 'refs/heads/main'\n");
+ expect(workflow).toContain("cosign-release: v3.1.4");
+ // Every source recheck carries the preflight-validated ref; the receipt names it.
+ expect(workflow.match(/SOURCE_REF: \$\{\{ needs\.preflight\.outputs\.source_ref \}\}/g)).toHaveLength(6);
+ expect(workflow).toContain("SOURCE_REF: ${{ inputs.source_ref }}");
+ expect(workflow).toContain("source_ref: e.SOURCE_REF,");
+ expect(workflow).not.toContain("source_ref: 'refs/heads/main'");
+ // Release-branch writes are serialized; main runs keep one group per run.
+ expect(workflow).toContain("cancel-in-progress: false");
+ expect(workflow).toContain("format('publish-image-run-{0}', github.run_id)");
 });

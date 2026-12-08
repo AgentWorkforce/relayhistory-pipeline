@@ -97,6 +97,100 @@ class ImageCopyTests(unittest.TestCase):
             module.copy_image(self.env,failed,self.auth)
         self.assertIn(sensitive.encode(),caught.exception.stdout)
         self.assertIn(sensitive.encode(),caught.exception.stderr)
+    # One-off release-branch source: preflight both destinations before any write.
+    PIN_REF = "refs/heads/release/schema-cut1-c96fd08f"
+    PIN_SHA = "c96fd08f8d08eb3dd2e6680373657218c0c934e2"
+
+    def branch_env(self):
+        return {**self.env, "SOURCE_SHA": self.PIN_SHA, "SOURCE_REF": self.PIN_REF}
+
+    def registry(self, existing):
+        """existing: target -> bytes (present) | None (absent) | 'error'."""
+        calls = []
+        state = dict(existing)
+        def run(args, **options):
+            calls.append((args, options.get("check")))
+            target = args[-1]
+            if args[1] == "copy":
+                state[target] = self.index
+                return SimpleNamespace(stdout=b"", stderr=b"", returncode=0)
+            current = state.get(target)
+            if current == "error":
+                return SimpleNamespace(stdout=b"", stderr=b"FATA[0000] unauthorized: authentication required", returncode=1)
+            if current is None:
+                if options.get("check"):
+                    raise subprocess.CalledProcessError(1, args)
+                return SimpleNamespace(stdout=b"", stderr=b"FATA[0000] Error reading manifest: manifest unknown", returncode=1)
+            return SimpleNamespace(stdout=current, stderr=b"", returncode=0)
+        return calls, run
+
+    def targets(self):
+        tag = "sha-" + self.PIN_SHA
+        return [f"docker://ghcr.io/agentworkforce/sessions-pipeline:{tag}", f"docker://ghcr.io/agentworkforce/96bulls-services:{tag}"]
+
+    def test_release_branch_preflights_both_destinations_before_any_write(self):
+        primary, legacy = self.targets()
+        calls, run = self.registry({})
+        self.assertEqual(module.copy_image(self.branch_env(), run, self.auth), self.env["IMAGE_DIGEST"])
+        self.assertEqual([(args[1], args[-1], check) for args, check in calls], [
+            ("inspect", primary, False), ("inspect", legacy, False),
+            ("copy", primary, True), ("inspect", primary, True),
+            ("copy", legacy, True), ("inspect", legacy, True)])
+        for args, _ in calls:
+            if args[1] == "copy":
+                self.assertIn("--all", args)
+                self.assertIn("--preserve-digests", args)
+
+    def test_release_branch_same_digest_retry_writes_nothing_and_rereads(self):
+        primary, legacy = self.targets()
+        calls, run = self.registry({primary: self.index, legacy: self.index})
+        self.assertEqual(module.copy_image(self.branch_env(), run, self.auth), self.env["IMAGE_DIGEST"])
+        self.assertEqual([args[1] for args, _ in calls], ["inspect"] * 4)
+
+    def test_release_branch_partial_retry_copies_only_the_missing_destination(self):
+        primary, legacy = self.targets()
+        calls, run = self.registry({primary: self.index})
+        module.copy_image(self.branch_env(), run, self.auth)
+        self.assertEqual([args[-1] for args, _ in calls if args[1] == "copy"], [legacy])
+
+    def test_release_branch_never_replaces_a_tag_at_another_digest(self):
+        primary, legacy = self.targets()
+        for existing in ({legacy: b"other index"}, {primary: b"other index"}, {primary: self.index, legacy: b"other index"}):
+            calls, run = self.registry(existing)
+            with self.assertRaisesRegex(RuntimeError, "another digest; nothing written"):
+                module.copy_image(self.branch_env(), run, self.auth)
+            self.assertEqual([args[1] for args, _ in calls if args[1] == "copy"], [])
+
+    def test_release_branch_uninspectable_destination_writes_nothing(self):
+        primary, legacy = self.targets()
+        calls, run = self.registry({legacy: "error"})
+        with self.assertRaisesRegex(RuntimeError, "could not be inspected; nothing written"):
+            module.copy_image(self.branch_env(), run, self.auth)
+        self.assertEqual([args[1] for args, _ in calls if args[1] == "copy"], [])
+
+    def test_release_branch_wrong_source_never_calls_registry(self):
+        def unexpected(*args, **kwargs):
+            self.fail("Registry reached before validation")
+        for patch in ({"SOURCE_SHA": "a" * 40}, {"SOURCE_REF": "refs/heads/release/schema-047000"},
+                      {"SOURCE_REF": "refs/heads/review/selfhost-erase-worker-fence-cut1"},
+                      {"SOURCE_REF": ""}, {"SOURCE_REF": "main"}, {"SOURCE_REF": self.PIN_REF + "-x"},
+                      {"GITHUB_ACTOR": "another-actor"}):
+            with self.assertRaises(RuntimeError):
+                module.copy_image({**self.branch_env(), **patch}, unexpected, self.auth)
+
+    def test_release_branch_pin_matches_the_release_checker(self):
+        checker = (Path(__file__).parents[3] / "scripts/check-image-release.mjs").read_text()
+        self.assertEqual(module.RELEASE_BRANCH_SOURCES, {self.PIN_REF: self.PIN_SHA})
+        self.assertIn(f'ref: "{self.PIN_REF}",\n  sha: "{self.PIN_SHA}",', checker)
+
+    def test_main_source_keeps_copy_then_readback_without_preflight(self):
+        calls = []
+        def run(args, **options):
+            calls.append((args[1], options.get("check")))
+            return SimpleNamespace(stdout=self.index)
+        module.copy_image({**self.env, "SOURCE_REF": "refs/heads/main"}, run, self.auth)
+        self.assertEqual(calls, [("copy", True), ("inspect", True)] * 2)
+
     @unittest.skipUnless(hasattr(os, "memfd_create"), "requires the Linux publisher kernel")
     def test_actual_memory_auth_is_sealed_rereadable_and_closed(self):
         import fcntl

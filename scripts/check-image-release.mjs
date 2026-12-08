@@ -7,6 +7,31 @@ export const REPOSITORY = "AgentWorkforce/relayhistory-pipeline";
 export const REPOSITORY_ID = 1437714333;
 const SHA = /^[0-9a-f]{40}$/;
 const refuse = (reason) => { throw new Error(`Image release refused: ${reason}`); };
+export const MAIN_REF = "refs/heads/main";
+const MAIN_SOURCE = Object.freeze({ ref: MAIN_REF, branch: "main", anchor: null });
+// One-off release-branch sources. Normal publication stays main-only; these are
+// the ONLY other sources: one exact protected branch under the CI push trigger
+// release/schema-*, one exact commit, its tree and its base on main. The branch
+// is dedicated: not a schema slot name, so releaseAnchorBranch never resolves to
+// it. publish:false keeps an already-signed release verifiable after retirement
+// (docs/services-image-release.md, "One-off release-branch source").
+export const RELEASE_BRANCH_SOURCES = Object.freeze([Object.freeze({
+  ref: "refs/heads/release/schema-cut1-c96fd08f",
+  sha: "c96fd08f8d08eb3dd2e6680373657218c0c934e2",
+  tree: "7d53f8e5f592c0626b16742e0db8e20130d44dcb",
+  base: "947387dfb5021ac8fb1f71fae1e9eae878097bcd",
+  publish: true,
+})]);
+
+// The source a release names: main (default), or exactly one pinned release
+// branch with exactly its pinned commit. Publishing also requires publish:true.
+export function releaseSource(ref, sourceSha, { publishing = true, sources = RELEASE_BRANCH_SOURCES } = {}) {
+  if (ref === undefined || ref === MAIN_REF) return MAIN_SOURCE;
+  const anchor = typeof ref === "string" ? sources.find(entry => entry.ref === ref) : undefined;
+  if (!anchor || sourceSha !== anchor.sha || (publishing && anchor.publish !== true))
+    refuse("source ref is not main or the exact pinned release branch source");
+  return Object.freeze({ ref, branch: ref.slice("refs/heads/".length), anchor });
+}
 
 export function validateRequest(env) {
   if (env.GITHUB_REPOSITORY !== REPOSITORY ||
@@ -17,13 +42,14 @@ export function validateRequest(env) {
       env.CONFIRM !== "publish 96bulls-services") refuse("dispatcher or workflow identity");
   if (typeof env.SOURCE_SHA !== "string" || !SHA.test(env.SOURCE_SHA) ||
       typeof env.GITHUB_SHA !== "string" || !SHA.test(env.GITHUB_SHA)) refuse("full lowercase source/workflow SHA required");
+  const source = releaseSource(env.SOURCE_REF, env.SOURCE_SHA);
   const note = env.APPROVAL_NOTE;
   if (typeof note !== "string" || !note.trim() || Buffer.byteLength(note) > 240 ||
       /[\u0000-\u001f\u007f\u2028\u2029]/u.test(note)) refuse("single-line non-sensitive approval reference required");
-  return { sourceSha: env.SOURCE_SHA, workflowSha: env.GITHUB_SHA, note: note.trim() };
+  return { sourceSha: env.SOURCE_SHA, workflowSha: env.GITHUB_SHA, note: note.trim(), sourceRef: source.ref };
 }
 
-export function verifyAncestry(sourceSha, run = execFileSync, token = process.env.GH_TOKEN) {
+export function verifyAncestry(sourceSha, run = execFileSync, token = process.env.GH_TOKEN, source = MAIN_SOURCE) {
   if (!SHA.test(sourceSha)) refuse("full source SHA required");
   // Checkout intentionally persists no credentials. Authenticate this one fetch
   // through process configuration, never argv, a credential file or git config.
@@ -32,12 +58,48 @@ export function verifyAncestry(sourceSha, run = execFileSync, token = process.en
     GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
     GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`,
   } } : {}) };
+  if (source.anchor) return verifyAnchorAncestry(sourceSha, run, fetchOptions, source);
   try { run("git", ["fetch", "--no-tags", "origin", "main"], fetchOptions); }
   catch { refuse("cannot fetch current main"); }
   try {
     run("git", ["cat-file", "-e", `${sourceSha}^{commit}`], { stdio: "pipe" });
     run("git", ["merge-base", "--is-ancestor", sourceSha, "origin/main"], { stdio: "pipe" });
   } catch { refuse("source is not a commit on current main"); }
+}
+
+// Pinned release branch: its fetched tip is exactly the pinned commit (a moved,
+// appended or deleted branch refuses), the commit has the pinned tree, and the
+// pinned base is on current main and under the source.
+function verifyAnchorAncestry(sourceSha, run, fetchOptions, { branch, anchor }) {
+  if (sourceSha !== anchor.sha) refuse("source is not the pinned release branch commit");
+  const remote = `refs/remotes/origin/${branch}`;
+  try { run("git", ["fetch", "--no-tags", "origin", "main", `+refs/heads/${branch}:${remote}`], fetchOptions); }
+  catch { refuse("cannot fetch current main and the release branch"); }
+  const resolve = spec => {
+    try { return String(run("git", ["rev-parse", "--verify", "--end-of-options", spec], { stdio: "pipe" })).trim(); }
+    catch { return ""; }
+  };
+  if (resolve(`${remote}^{commit}`) !== anchor.sha) refuse("release branch moved from the pinned source");
+  if (resolve(`${sourceSha}^{tree}`) !== anchor.tree) refuse("source tree does not match the pinned tree");
+  try {
+    run("git", ["merge-base", "--is-ancestor", anchor.base, "origin/main"], { stdio: "pipe" });
+    run("git", ["merge-base", "--is-ancestor", anchor.base, sourceSha], { stdio: "pipe" });
+  } catch { refuse("pinned base is not on current main under the source"); }
+}
+
+// Live GitHub view of the pinned release branch: exactly one exact ref, a
+// protected branch, both naming the pinned commit. Main sources need nothing here.
+export async function verifyReleaseBranch(source, getJSON) {
+  if (!source.anchor) return;
+  const base = `/repos/${REPOSITORY}`;
+  const matching = await getJSON(`${base}/git/matching-refs/heads/${source.branch}`);
+  const refs = Array.isArray(matching) ? matching.filter(ref => ref?.ref === source.ref) : [];
+  if (refs.length !== 1 || refs[0].object?.type !== "commit" || refs[0].object?.sha !== source.anchor.sha)
+    refuse("release branch moved from the pinned source");
+  const branch = await getJSON(`${base}/branches/${source.branch}`);
+  if (branch?.name !== source.branch || branch?.protected !== true)
+    refuse("release branch is not protected");
+  if (branch?.commit?.sha !== source.anchor.sha) refuse("release branch moved from the pinned source");
 }
 
 async function effectiveJobs(base, run, sourceSha, getJSON) {
@@ -72,17 +134,21 @@ async function effectiveJobs(base, run, sourceSha, getJSON) {
   }
 }
 
-export async function verifySourceCI(sourceSha, getJSON) {
+export async function verifySourceCI(sourceSha, getJSON, source = MAIN_SOURCE) {
   if (!SHA.test(sourceSha)) refuse("full source SHA required");
+  if (source.anchor && sourceSha !== source.anchor.sha) refuse("source is not the pinned release branch commit");
+  // The source's own branch: main, or the pinned release branch (push CI runs
+  // there through ci.yml's release/schema-* trigger). Never another branch's run.
+  const { branch } = source;
   const base = `/repos/${REPOSITORY}/actions`;
-  const runsPath = `${base}/workflows/ci.yml/runs?head_sha=${sourceSha}&event=push&branch=main&per_page=100`;
+  const runsPath = `${base}/workflows/ci.yml/runs?head_sha=${sourceSha}&event=push&branch=${encodeURIComponent(branch)}&per_page=100`;
   const response = await getJSON(runsPath);
   if (!Array.isArray(response.workflow_runs)) refuse("missing source CI metadata");
   // Never fall back to an older green run when the newest matching run is red or pending.
   const matching = response.workflow_runs.filter(run => run.head_sha === sourceSha &&
-    run.head_branch === "main" && run.event === "push" &&
+    run.head_branch === branch && run.event === "push" &&
     run.repository?.full_name === REPOSITORY && run.head_repository?.full_name === REPOSITORY);
-  if (!matching.length) refuse("source has no official main CI run");
+  if (!matching.length) refuse(`source has no official ${source.anchor ? "release branch" : "main"} CI run`);
   if (matching.some(run => !Number.isSafeInteger(run.id) || run.id <= 0)) refuse("invalid CI identity");
   const latest = matching.reduce((a, b) => a.id > b.id ? a : b);
   if (latest.status !== "completed" || latest.conclusion !== "success" ||
@@ -93,14 +159,15 @@ export async function verifySourceCI(sourceSha, getJSON) {
   const refreshed = await getJSON(runsPath);
   if (!Array.isArray(refreshed.workflow_runs)) refuse("source CI changed during validation");
   const refreshedMatching = refreshed.workflow_runs.filter(run => run.head_sha === sourceSha &&
-    run.head_branch === "main" && run.event === "push" && run.repository?.full_name === REPOSITORY &&
+    run.head_branch === branch && run.event === "push" && run.repository?.full_name === REPOSITORY &&
     run.head_repository?.full_name === REPOSITORY);
   if (!refreshedMatching.length || refreshedMatching.some(run => !Number.isSafeInteger(run.id) || run.id <= 0)) refuse("source CI changed during validation");
   const newest = refreshedMatching.reduce((a, b) => a.id > b.id ? a : b);
   if (newest.id !== latest.id || newest.run_attempt !== latest.run_attempt ||
       newest.status !== "completed" || newest.conclusion !== "success") refuse("source CI changed during validation");
   const current = await getJSON(`${base}/runs/${latest.id}`);
-  if (current.head_sha !== sourceSha || current.run_attempt !== latest.run_attempt ||
+  if (current.head_sha !== sourceSha || current.head_branch !== branch || current.event !== "push" ||
+      current.run_attempt !== latest.run_attempt ||
       current.status !== "completed" || current.conclusion !== "success") refuse("source CI changed during validation");
   return latest.id;
 }
@@ -124,12 +191,17 @@ export function assertExpectedCI(ciRun, expected) {
 
 async function main() {
   const request = validateRequest(process.env);
-  verifyAncestry(request.sourceSha);
-  const ciRun = await verifySourceCI(request.sourceSha, githubJSON(process.env.GH_TOKEN));
+  const source = releaseSource(request.sourceRef, request.sourceSha);
+  const get = githubJSON(process.env.GH_TOKEN);
+  verifyAncestry(request.sourceSha, undefined, undefined, source);
+  await verifyReleaseBranch(source, get);
+  const ciRun = await verifySourceCI(request.sourceSha, get, source);
+  // Point-in-time: the release branch must still name the source after CI is read.
+  await verifyReleaseBranch(source, get);
   assertExpectedCI(ciRun, process.env.EXPECTED_CI_RUN);
   if (!process.env.GITHUB_OUTPUT) refuse("workflow output missing");
-  appendFileSync(process.env.GITHUB_OUTPUT, `sha=${request.sourceSha}\nci_run_id=${ciRun}\napproval_note=${request.note}\n`);
-  console.log(`Approved source ${request.sourceSha}; successful main CI run ${ciRun}.`);
+  appendFileSync(process.env.GITHUB_OUTPUT, `sha=${request.sourceSha}\nsource_ref=${source.ref}\nci_run_id=${ciRun}\napproval_note=${request.note}\n`);
+  console.log(`Approved source ${request.sourceSha} at ${source.ref}; successful ${source.branch} push CI run ${ciRun}.`);
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch(error => { console.error(error.message); process.exitCode = 1; });
