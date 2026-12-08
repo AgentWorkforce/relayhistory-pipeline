@@ -556,6 +556,56 @@ describe("runtime role: required, existing, SELECT only", () => {
     expect(await snapshot(db)).toEqual(before);
   });
 
+  test("96bulls 0007 cutover: the runtime role has no effective privilege on session_summaries (re-revoked on every run); legacy Bob SQL fails before any object request; the view and definer writes work", async () => {
+    const db = await fresh();
+    await db.exec(`CREATE ROLE g6_rt NOLOGIN; ${NO_PUBLIC_TEMP}`);
+    const profile = { ...LOCAL, runtimeRole: "g6_rt", runtimeLogin: false };
+    await runMigrations(client(db), { profile });
+    const privs = async () => (await db.query<Record<string, boolean>>(
+      `SELECT has_table_privilege('g6_rt','sessions.session_summaries','SELECT') AS s,
+              has_table_privilege('g6_rt','sessions.session_summaries','INSERT') AS i,
+              has_table_privilege('g6_rt','sessions.session_summaries','UPDATE') AS u,
+              has_table_privilege('g6_rt','sessions.session_summaries','DELETE') AS d,
+              has_any_column_privilege('g6_rt','sessions.session_summaries','SELECT, INSERT, UPDATE') AS col,
+              has_table_privilege('g6_rt','sessions.session_summaries_runtime','SELECT') AS view,
+              has_function_privilege('g6_rt','sessions.summary_publish_v1(jsonb)','EXECUTE') AS publish,
+              has_function_privilege('g6_rt','sessions.summary_write_fenced_v1(text,text,text,text[])','EXECUTE') AS fenced,
+              has_function_privilege('g6_rt','sessions.summary_stamp_turns_v1(text,text,text,text,text,text,bigint,integer)','EXECUTE') AS stamp`)).rows[0];
+    const cut = { s: false, i: false, u: false, d: false, col: false, view: true, publish: true, fenced: true, stamp: true };
+    expect(await privs()).toEqual(cut);
+    // An install that predates the cutover still holds the old grant: the next migrate run revokes it.
+    await db.exec("GRANT SELECT, INSERT, UPDATE, DELETE ON sessions.session_summaries TO g6_rt");
+    await runMigrations(client(db), { profile });
+    expect(await privs()).toEqual(cut);
+    // Legacy Bob's pre-PUT reads (handler entry and under its summary lock) fail for the runtime role.
+    await db.exec("SET ROLE g6_rt");
+    try {
+      await expect(db.query("SELECT revision FROM sessions.session_summaries WHERE org_id='o'")).rejects.toMatchObject({ code: "42501" });
+      await expect(db.query("SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM sessions.session_summaries WHERE org_id='o'"))
+        .rejects.toMatchObject({ code: "42501" });
+      expect((await db.query("SELECT count(*)::int AS n FROM sessions.session_summaries_runtime")).rows).toEqual([{ n: 0 }]);
+      expect((await db.query<{ r: boolean }>("SELECT sessions.summary_write_fenced_v1('o','w','claude',ARRAY['s']) AS r")).rows[0]!.r).toBe(false);
+    } finally { await db.exec("RESET ROLE"); }
+    // A column-level grant on the revoked table is also removed by the table-level REVOKE ALL on the next run.
+    await db.exec("GRANT SELECT (revision), UPDATE (revision) ON sessions.session_summaries TO g6_rt");
+    await runMigrations(client(db), { profile });
+    expect(await privs()).toEqual(cut);
+    // The pre-check exception is ONLY for the revoke list: unrelated privilege drift still refuses, before and after.
+    await db.exec("GRANT TRUNCATE ON sessions.session_verdicts TO g6_rt");
+    expect((await failure(runMigrations(client(db), { profile })))?.message).toMatch(/not least-privilege/);
+    await db.exec("REVOKE TRUNCATE ON sessions.session_verdicts FROM g6_rt");
+    await runMigrations(client(db), { profile });
+    expect(await privs()).toEqual(cut);
+    // A runtime role that inherits service_role (Supabase-style) would regain the table through the inherited
+    // GRANT ALL: the migrator's least-privilege check refuses it instead of silently undoing the cutover.
+    await db.exec("GRANT service_role TO g6_rt");
+    expect((await failure(runMigrations(client(db), { profile })))?.message).toMatch(/not least-privilege/);
+    await db.exec("REVOKE service_role FROM g6_rt");
+    // An inherited grant through any other role is refused the same way (effective privilege, not direct ACL).
+    await db.exec("CREATE ROLE g6_extra NOLOGIN; GRANT SELECT ON sessions.session_summaries TO g6_extra; GRANT g6_extra TO g6_rt");
+    expect((await failure(runMigrations(client(db), { profile })))?.message).toMatch(/not least-privilege/);
+  });
+
   test("a dedicated runtime role gets the exact service ACL plus read-only readiness metadata, no DDL, ownership or BYPASSRLS, and the live gate passes", async () => {
     const db = await fresh();
     await db.exec(`CREATE ROLE g6_rt NOLOGIN; ${NO_PUBLIC_TEMP}`);
@@ -2756,6 +2806,13 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
     const workGroupEvidenceCatchUp = "upstream:20261208011000_work_group_evidence_catch_up.sql";
     const workGroupHostedEvidence = "upstream:20261208010000_work_group_hosted_evidence.sql";
     const GC_DEFER = "upstream:20261208000000_buffered_gc_defer_over_budget.sql";
+    // 20261208030000 (operator erase receipts) is newest of all: it comes off first, and hosted
+    // evidence's down refuses (55000) while it is applied.
+    const unverifiedReceipts = "upstream:20261208030000_operator_erase_unverified_receipts.sql";
+    expect(await names()).toContain(unverifiedReceipts);
+    expect((await failure(rollback("20261208010000_work_group_hosted_evidence.down.sql")))?.code).toBe("55000");
+    await rollback("20261208030000_operator_erase_unverified_receipts.down.sql");
+    expect(await names()).not.toContain(unverifiedReceipts);
     expect(await names()).toContain(workGroupHostedEvidence);
     expect(await names()).toContain(workGroupEvidenceCatchUp);
     expect(await names()).toContain(workGroupEvidenceBootstrapActivation);

@@ -356,10 +356,9 @@ async function regenDue(
   // holds: it is stamped with that count, never regenerated (no model call). Only a later revision, or
   // the retry/config reasons above, regenerates it. This keeps the first turns-flag-on rollout from
   // re-summarizing the whole pre-migration backlog.
+  // 96bulls 0007: the runtime role has no direct privilege on sessions.session_summaries.
   await deps.db.query(
-    `UPDATE sessions.session_summaries SET covered_turns = $8
-      WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6
-        AND revision=$7 AND covered_turns IS NULL`,
+    "SELECT sessions.summary_stamp_turns_v1($1,$2,$3,$4,$5,$6,$7::bigint,$8::integer)",
     [...pk, kind, m.revision, turnsNow],
   );
   return null;
@@ -371,6 +370,26 @@ export function readDeadlineMs(deps: Pick<BobCostasDeps, "readDeadlineMs">, env:
   const text = env.BOB_COSTAS_READ_DEADLINE_MS?.trim();
   const raw = deps.readDeadlineMs ?? (text ? Number(text) : 150_000);
   return Math.min(240_000, Math.max(10_000, Number.isFinite(raw) ? raw : 150_000));
+}
+
+/**
+ * The pointer upsert, through sessions.summary_publish_v1 (96bulls 0007: no direct table privilege).
+ * `upsertParams` is the handler's positional list (pk, kind, session_uuid, trace_id, revision,
+ * content_sha256, status, object_key, object_sha256, key_id, tokens_in, tokens_out). A row the operator
+ * erase guard suppressed returns false; the caller's later directory write is guarded the same way.
+ */
+async function publishPointer(
+  client: { query: (sql: string, params?: unknown[]) => Promise<unknown> },
+  p: readonly unknown[],
+  coverage: Record<string, unknown> | null,
+): Promise<void> {
+  const [orgId, workspaceId, harness, sessionId, machineId, kind, sessionUuid, traceId, revision, contentSha256, status,
+    objectKey, objectSha256, keyId, tokensIn, tokensOut] = p;
+  await client.query("SELECT sessions.summary_publish_v1($1::jsonb)", [JSON.stringify({
+    orgId, workspaceId, harness, sessionId, machineId, kind, sessionUuid, traceId, revision: String(revision),
+    contentSha256, status, objectKey, objectSha256, keyId, tokensIn, tokensOut,
+    ...(coverage ? { coverage } : {}),
+  })]);
 }
 
 export function bobCostasHandler(
@@ -421,7 +440,7 @@ export function bobCostasHandler(
     // With a coverage flag on and hoopdb 0006 applied, the row also carries the coverage columns;
     // otherwise (flags off, or the migration not yet applied) the query is today's, unchanged.
     const regen =
-      coverage && (await hasColumns(deps.db, "sessions.session_summaries", SUMMARY_COVERAGE_COLUMNS)) ? coverage : null;
+      coverage && (await hasColumns(deps.db, "sessions.session_summaries_runtime", SUMMARY_COVERAGE_COLUMNS)) ? coverage : null;
     type PointerRow = {
       content_sha256: string;
       revision: string;
@@ -434,12 +453,12 @@ export function bobCostasHandler(
       ? await deps.db.query<PointerRow & CoverageRow>(
           `SELECT content_sha256, revision, status, key_id, object_key, object_sha256,
                   covered_turns, failure_code, degraded, attempts, next_retry_at, config_hash, pipeline_version
-             FROM sessions.session_summaries
+             FROM sessions.session_summaries_runtime
             WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
           [...pk, kind],
         )
       : await deps.db.query<PointerRow>(
-          `SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM sessions.session_summaries
+          `SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM sessions.session_summaries_runtime
         WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
           [...pk, kind],
         );
@@ -610,15 +629,34 @@ export function bobCostasHandler(
         "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
         [`96bulls:summary:${key}`],
       );
+      // Operator erase (design rev 6): under this summary lock, before any object request, a fresh
+      // READ COMMITTED read of the erase fences. The eraser takes this same lock before it installs the
+      // summary sentinel, so a fence committed after this check still finds this write finished.
+      const fenceIds = [...new Set([s.session_id, canonicalManifestIdentity(m).sessionId])];
+      const fenced = await client.query<{ fenced: boolean }>(
+        "SELECT sessions.summary_write_fenced_v1($1,$2,$3,$4::text[]) AS fenced",
+        [message.ctx.orgId, s.workspace_id, s.harness, fenceIds],
+      );
+      if (fenced.rows[0]?.fenced !== false) {
+        await client.query("ROLLBACK");
+        return { status: "skipped", reason: "operator_session_erased" };
+      }
+      // Re-checked on the same locked connection before every put attempt: a lost connection throws, and no
+      // request is sent.
+      const stillUnfenced = async () =>
+        (await client.query<{ fenced: boolean }>(
+          "SELECT sessions.summary_write_fenced_v1($1,$2,$3,$4::text[]) AS fenced",
+          [message.ctx.orgId, s.workspace_id, s.harness, fenceIds],
+        )).rows[0]?.fenced === false;
       // Under the lock, a newer revision may have published meanwhile: it owns the object.
       const locked = regen
         ? await client.query<{ revision: string; degraded: boolean; attempts: number; config_hash: string | null }>(
-            `SELECT revision, degraded, attempts, config_hash FROM sessions.session_summaries
+            `SELECT revision, degraded, attempts, config_hash FROM sessions.session_summaries_runtime
               WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
             [...pk, kind],
           )
         : await client.query<{ revision: string }>(
-            `SELECT revision FROM sessions.session_summaries
+            `SELECT revision FROM sessions.session_summaries_runtime
           WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
             [...pk, kind],
           );
@@ -632,7 +670,7 @@ export function bobCostasHandler(
       // Only these outcomes run the extra read, so every other path's queries are byte-identical to main.
       if (outcome.failAfterPublish && locked.rows[0] && Number(locked.rows[0].revision) === m.revision) {
         const cur = (await client.query<{ status: string; object_sha256: string | null }>(
-          `SELECT status, object_sha256 FROM sessions.session_summaries
+          `SELECT status, object_sha256 FROM sessions.session_summaries_runtime
             WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
           [...pk, kind],
         )).rows[0];
@@ -650,22 +688,28 @@ export function bobCostasHandler(
           key,
           record,
           current,
+          beforePut: stillUnfenced,
         });
         if (written.outcome !== "written") {
           await client.query("ROLLBACK");
-          return { status: "skipped", reason: "stale_revision" };
+          return { status: "skipped", reason: written.outcome === "erased" ? "operator_session_erased" : "stale_revision" };
         }
         published = { sha256: written.sha256, keyId: written.keyId };
       } else {
         // Overwrite any earlier summary with a text-free record; create nothing otherwise.
-        await clearSummaryObject({
+        const cleared = await clearSummaryObject({
           store: deps.store,
           keyring: deps.keyring,
           ids,
           key,
           record,
           current,
+          beforePut: stillUnfenced,
         });
+        if (cleared === "erased") {
+          await client.query("ROLLBACK");
+          return { status: "skipped", reason: "operator_session_erased" };
+        }
       }
       const upsertParams = [
         ...pk,
@@ -696,44 +740,16 @@ export function bobCostasHandler(
           prior && prior.degraded && (!retry.configReset || prior.config_hash === regen.configHash) ? Number(prior.attempts) : 0;
         const attempts = retryable ? clampAttempts(priorAttempts + 1) : 0;
         const nextRetry = retryable ? nextRetryAt(attempts, retry.backoffSeconds, deps.now?.() ?? new Date()) : null;
-        await client.query(
-          `INSERT INTO sessions.session_summaries
-             (org_id, workspace_id, harness, session_id, machine_id, kind, session_uuid, trace_id, revision,
-              content_sha256, status, object_key, object_sha256, key_id, tokens_in, tokens_out, generated_at,
-              covered_turns, failure_code, degraded, attempts, next_retry_at, config_hash, pipeline_version)
-           VALUES ($1,$2,$3,$4,$5,$6,$7::uuid,$8::uuid,$9,$10,$11,$12,$13,$14,$15,$16, now(),
-                   $17::integer, $18, $19::boolean, $20::smallint, $21::timestamptz, $22, $23)
-           ON CONFLICT (org_id, workspace_id, harness, session_id, machine_id, kind) DO UPDATE SET
-             session_uuid = coalesce(excluded.session_uuid, sessions.session_summaries.session_uuid),
-             trace_id = excluded.trace_id, revision = excluded.revision, content_sha256 = excluded.content_sha256,
-             status = excluded.status, object_key = excluded.object_key, object_sha256 = excluded.object_sha256,
-             key_id = excluded.key_id, tokens_in = excluded.tokens_in, tokens_out = excluded.tokens_out, generated_at = now(),
-             covered_turns = excluded.covered_turns, failure_code = excluded.failure_code, degraded = excluded.degraded,
-             attempts = excluded.attempts, next_retry_at = excluded.next_retry_at, config_hash = excluded.config_hash,
-             pipeline_version = excluded.pipeline_version`,
-          [
-            ...upsertParams,
-            outcome.turns ?? null,
-            outcome.fallbackReason ?? null,
-            degraded,
-            attempts,
-            nextRetry ? nextRetry.toISOString() : null,
-            regen.configHash,
-            BOB_COSTAS_PIPELINE_VERSION,
-          ],
-        );
-      } else await client.query(
-        `INSERT INTO sessions.session_summaries
-           (org_id, workspace_id, harness, session_id, machine_id, kind, session_uuid, trace_id, revision,
-            content_sha256, status, object_key, object_sha256, key_id, tokens_in, tokens_out, generated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7::uuid,$8::uuid,$9,$10,$11,$12,$13,$14,$15,$16, now())
-         ON CONFLICT (org_id, workspace_id, harness, session_id, machine_id, kind) DO UPDATE SET
-           session_uuid = coalesce(excluded.session_uuid, sessions.session_summaries.session_uuid),
-           trace_id = excluded.trace_id, revision = excluded.revision, content_sha256 = excluded.content_sha256,
-           status = excluded.status, object_key = excluded.object_key, object_sha256 = excluded.object_sha256,
-           key_id = excluded.key_id, tokens_in = excluded.tokens_in, tokens_out = excluded.tokens_out, generated_at = now()`,
-        upsertParams,
-      );
+        await publishPointer(client, upsertParams, {
+          coveredTurns: outcome.turns ?? null,
+          failureCode: outcome.fallbackReason ?? null,
+          degraded,
+          attempts,
+          nextRetryAt: nextRetry ? nextRetry.toISOString() : null,
+          configHash: regen.configHash,
+          pipelineVersion: BOB_COSTAS_PIPELINE_VERSION,
+        });
+      } else await publishPointer(client, upsertParams, null);
       await client.query("COMMIT");
     } catch (err) {
       await client.query("ROLLBACK").catch(() => undefined);
@@ -762,7 +778,7 @@ export function bobCostasHandler(
           await guard.query("BEGIN");
           await guard.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`96bulls:summary:${key}`]);
           const now = await guard.query<{ status: string; revision: string }>(
-            `SELECT status, revision FROM sessions.session_summaries
+            `SELECT status, revision FROM sessions.session_summaries_runtime
               WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
             [...pk, kind],
           );

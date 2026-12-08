@@ -19,6 +19,7 @@ import {
   migrationChecksumMatches,
   resolveRenamedLedger,
   RUNTIME_APPLICATION_POLICY,
+  RUNTIME_APPLICATION_REVOKED_TABLES,
   runtimeApplicationAclCatalog,
   runtimeRoleViolations,
   sequencePreflight,
@@ -1073,6 +1074,15 @@ async function installRuntimeApplicationAcl(
   heldSql: readonly string[] = [],
 ): Promise<void> {
   const catalog = runtimeApplicationAclCatalog();
+  // A relation the runtime role must no longer reach (an older install still holds its grant). Revoked on
+  // every run, before any grant, only when the relation exists.
+  for (const relation of RUNTIME_APPLICATION_REVOKED_TABLES) {
+    const revoke = await client.query<{ sql: string | null }>(
+      "SELECT CASE WHEN to_regclass($1) IS NULL THEN NULL ELSE format('REVOKE ALL ON TABLE %s FROM %I', to_regclass($1), $2::text) END AS sql",
+      [relation, role],
+    );
+    if (revoke.rows[0]!.sql) await client.query(revoke.rows[0]!.sql);
+  }
   for (const [relation, privileges] of Object.entries(catalog.tables)) {
     const grant = await client.query<{ sql: string }>(
       "SELECT format('GRANT %s ON TABLE %s TO %I', $1::text, $2::regclass, $3::text) AS sql",

@@ -284,7 +284,10 @@ export const RUNTIME_APPLICATION_TABLE_PRIVILEGES = {
   "sessions.repos": ["SELECT", "INSERT", "UPDATE", "DELETE"],
   "sessions.repo_names": ["SELECT", "INSERT", "UPDATE", "DELETE"],
   "sessions.session_index_ext": ["SELECT", "INSERT", "UPDATE", "DELETE"],
-  "sessions.session_summaries": ["SELECT", "INSERT", "UPDATE", "DELETE"],
+  // 96bulls 0007 (operator erase with Bob running): no direct privilege on the base table. Every older Bob
+  // reads `revision` there before its summary PUT, so it stops before any object request; current code
+  // reads the owner view and writes through summary_publish_v1 / summary_stamp_turns_v1.
+  "sessions.session_summaries_runtime": ["SELECT"],
   "sessions.session_verdicts": ["SELECT", "INSERT", "UPDATE", "DELETE"],
   "sessions.session_directory": ["SELECT", "INSERT", "UPDATE", "DELETE"],
   "sessions.session_directory_users": ["SELECT", "INSERT", "UPDATE", "DELETE"],
@@ -314,6 +317,12 @@ export const RUNTIME_APPLICATION_TABLE_PRIVILEGES = {
   "sessions.session_analysis_ticket_invocations": ["SELECT", "INSERT", "UPDATE", "DELETE"],
   "sessions.session_analysis_ticket_reservations": ["SELECT", "INSERT"],
 } as const satisfies Record<string, readonly string[]>;
+
+/**
+ * Relations the runtime role must hold NO privilege on, revoked by every migrate run (an install that
+ * predates the catalog entry's removal still holds the old grant). 96bulls 0007: the summary base table.
+ */
+export const RUNTIME_APPLICATION_REVOKED_TABLES = ["sessions.session_summaries"] as const;
 
 export const RUNTIME_APPLICATION_SEQUENCES = [
   "sessions.pipeline_jobs_id_seq",
@@ -463,8 +472,11 @@ export const RUNTIME_APPLICATION_FUNCTIONS = [
   "sessions.set_session_state(text,text,text,text,text,text,timestamp with time zone)",
   "sessions.set_session_state_for_publication(text,text,text,text,text,text,bigint,text,timestamp with time zone,text)",
   "sessions.settle_search_job_v1(bigint,uuid,text)",
+  "sessions.summary_publish_v1(jsonb)",
   "sessions.summary_regeneration_audit_append_v1(jsonb)",
   "sessions.summary_regeneration_audit_purge_v1(integer)",
+  "sessions.summary_stamp_turns_v1(text,text,text,text,text,text,bigint,integer)",
+  "sessions.summary_write_fenced_v1(text,text,text,text[])",
   "sessions.upsert_machine(text,text,text,text,text,text,timestamp with time zone)",
   "sessions.upsert_session_index(jsonb)",
   "sessions.work_group_evidence_catch_up_run_v1(integer)",
@@ -795,6 +807,12 @@ export async function runtimeRoleViolations(
       ],
     )
   ).rows[0]!;
+  const revokedOids = (
+    await client.query<{ oids: number[] }>(
+      "SELECT ARRAY(SELECT to_regclass(x)::oid::int FROM unnest($1::text[]) x WHERE to_regclass(x) IS NOT NULL) AS oids",
+      [[...RUNTIME_APPLICATION_REVOKED_TABLES]],
+    )
+  ).rows[0]!.oids;
   // Every owner, ACL, policy and initial-privilege reference naming the role, in every
   // database of the cluster (pg_shdepend). Only the approved ACL entries may remain.
   for (const d of (
@@ -831,12 +849,15 @@ export async function runtimeRoleViolations(
           d.cls === "pg_proc" &&
           ids.functions.includes(d.objid)) ||
         (d.dbid === 0 && d.cls === "pg_database" && d.objid === ids.db));
+    // Pre phase only: any ACL entry (table or column) on a revoke-list relation; the installer revokes it in this run.
+    const pendingRevoke =
+      phase === "pre" && d.deptype === "a" && d.dbid === ids.db && d.cls === "pg_class" && revokedOids.includes(d.objid);
     const approvedPolicy =
       d.deptype === "r" &&
       d.dbid === ids.db &&
       d.cls === "pg_policy" &&
       ids.policies.includes(d.objid);
-    if (approved || approvedPolicy) continue;
+    if (approved || approvedPolicy || pendingRevoke) continue;
     const verb =
       d.deptype === "o"
         ? "owns"
@@ -989,7 +1010,11 @@ export async function runtimeRoleViolations(
     [tables.marker, ["SELECT"]],
     ...Object.entries(catalog.tables),
   ]);
+  const revoked = new Set<string>(RUNTIME_APPLICATION_REVOKED_TABLES);
   for (const t of effectiveTables) {
+    // Before the installer runs, a relation on the revoke list may still hold an older release's grant: the
+    // installer revokes it in this same run, and the post check then requires none.
+    if (phase === "pre" && revoked.has(t.rel)) continue;
     const actual = t.privs ? t.privs.split(",") : [];
     const expected = expectedTablePrivileges.get(t.rel) ?? [];
     const unexpected = actual.filter((p) => !expected.includes(p));
@@ -1696,7 +1721,7 @@ export const SESSIONS_FUNCTION_EVENT_TRIGGER_TAGS: readonly string[] =
  * `__RUNTIME_ROLE__`: exactly the reviewed body in the bootstrap file.
  */
 export const SESSIONS_FUNCTION_EVENT_TRIGGER_PROSRC_SHA256 =
-  "a2db9fe6c48f501e5b474d8405412d24ac33378fb1c6fe0936e9a02092b9bf7f";
+  "782d2cb8fac261f89e952a9e5171cfb7ef35b3c8e4243c8f6e3260ed3287709e";
 export const SESSIONS_FUNCTION_EVENT_TRIGGER_PROCONFIG: readonly string[] =
   Object.freeze(["search_path=pg_catalog, pg_temp"]);
 const RUNTIME_LITERAL = /v_runtime text := '([a-z_][a-z0-9_]{0,62})';/g;

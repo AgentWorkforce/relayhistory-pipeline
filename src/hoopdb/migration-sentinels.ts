@@ -319,6 +319,7 @@ const adoptableIndexesSentinel = (step: string) =>
 export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
   "96bulls:0005_operator_session_erase_guards.sql": { evidence: "table sessions.session_erasure_optional_guards", sql: relation("sessions.session_erasure_optional_guards") },
   "96bulls:0006_summary_regeneration.sql": { evidence: "ALTER-only: column sessions.session_summaries.degraded", sql: column("sessions.session_summaries", "degraded") },
+  "96bulls:0007_summary_erase_cutover.sql": { evidence: "view sessions.session_summaries_runtime", sql: relation("sessions.session_summaries_runtime") },
   "upstream:20261105050020_operator_session_erase_runtime.sql": { evidence: "table sessions.session_erasure_writes", sql: relation("sessions.session_erasure_writes") },
   "upstream:20261105041000_ingest_privacy_authority.sql": {
     evidence: "table sessions.ingest_privacy_authority + lazy-current adoption uses the EXACT source-table list (no prefix)",
@@ -786,6 +787,10 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
   "upstream:20261208012000_work_group_evidence_bootstrap_activation.sql": {
     evidence: "runtime catch-up heartbeat wrapper for the explicit work-group evidence bootstrap",
     sql: "SELECT to_regclass('sessions.work_group_evidence_catch_up_health') IS NOT NULL AND EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.work_group_evidence_catch_up_run_v1(integer)') AND prosecdef AND proconfig=ARRAY['search_path=pg_catalog, pg_temp','lock_timeout=250ms']) AS applied",
+  },
+  "upstream:20261208030000_operator_erase_unverified_receipts.sql": {
+    evidence: "the operator erase install-mode singleton, receipt verification classes and the sweep tables",
+    sql: "SELECT to_regclass('sessions.operator_erase_install_mode') IS NOT NULL AND to_regclass('sessions.session_erasure_sweeps') IS NOT NULL AND EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('sessions.session_erasure_receipts') AND attname='verification_class' AND NOT attisdropped) AS applied",
   },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",

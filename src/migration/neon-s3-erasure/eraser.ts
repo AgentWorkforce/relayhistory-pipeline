@@ -115,6 +115,12 @@ export interface EraseStepOptions {
   exactKey?: string;
   budget?: EraseBudget;
   now?: () => number;
+  /**
+   * The caller's per-request gate (a BeforeFetch): passed to EVERY provider request this step sends (each page and each
+   * single version DELETE), and checked synchronously immediately before that request is dispatched, after all of its
+   * preparation. A request whose armed per-request deadline does not fit the time it returns is refused unsent.
+   */
+  requestGate?: BeforeFetch;
 }
 export type EraseStepResult =
   | { status: "incomplete"; checkpoint: EraseCheckpoint; deleted: number; listed: number; reason: "versions" | "pages" | "deadline" }
@@ -128,7 +134,7 @@ export interface PagedEraser {
    * A fresh, strict, full traversal from the start: erased only when zero selected versions
    * remain. With `exactKey`, the traversal covers exactly that key's versions (see EraseStepOptions).
    */
-  verifyErased(prefix: string, opts: { select?: (v: ListedVersion) => boolean; authorize: () => Promise<void>; budget?: EraseBudget; now?: () => number; exactKey?: string }): Promise<ErasedProof>;
+  verifyErased(prefix: string, opts: { select?: (v: ListedVersion) => boolean; authorize: () => Promise<void>; budget?: EraseBudget; now?: () => number; exactKey?: string; requestGate?: BeforeFetch }): Promise<ErasedProof>;
 }
 export const ERASE_RUN_MAX_VERSIONS = 10_000;
 export const ERASE_RUN_MAX_PAGES = 100;
@@ -137,7 +143,7 @@ const MAX_CURSOR_RESTARTS = 3;
 /** One strict inventory page; when truncated, nextKey/nextVersion name its last entry. */
 export interface StrictPage { entries: ListedVersion[]; truncated: boolean; nextKey?: string; nextVersion?: string }
 /** One bounded provider listing after (keyMarker[, versionMarker]) under `prefix`. */
-export type PageFetcher = (prefix: string, keyMarker?: string, versionMarker?: string) => Promise<StrictPage>;
+export type PageFetcher = (prefix: string, keyMarker?: string, versionMarker?: string, gate?: BeforeFetch) => Promise<StrictPage>;
 const cmpC = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
 /**
@@ -207,7 +213,7 @@ function cutToKey(page: StrictPage, exact: string | null): StrictPage {
  * `bucket` is the checkpoint binding label, `fetchPage` one strict page, `removeExact` the
  * exact-identity deletes of one page's selected entries.
  */
-export function createPagedEraser(bucket: string, fetchPage: PageFetcher, removeExact: (list: ListedVersion[]) => Promise<number>): PagedEraser {
+export function createPagedEraser(bucket: string, fetchPage: PageFetcher, removeExact: (list: ListedVersion[], gate?: BeforeFetch) => Promise<number>): PagedEraser {
   return {
     async eraseStep(prefix, opts) {
       if (!prefix.endsWith("/")) throw coded("erasure_prefix_shape", "a prefix ends in /");
@@ -229,7 +235,7 @@ export function createPagedEraser(bucket: string, fetchPage: PageFetcher, remove
         const keyMarker = inKey ? inKey.key : afterKey ?? undefined, versionMarker = inKey?.versionId;
         let page: StrictPage;
         try {
-          page = await fetchPage(listPrefix, keyMarker, versionMarker);
+          page = await fetchPage(listPrefix, keyMarker, versionMarker, opts.requestGate);
         } catch (e) {
           // A provider that rejects its own in-key marker (the marker version was deleted):
           // reconcile from the last completed key, inside this bounded run; never guess a marker.
@@ -248,7 +254,7 @@ export function createPagedEraser(bucket: string, fetchPage: PageFetcher, remove
           await opts.authorize();
           assertUnderPrefix(prefix, doomed);
           if (opts.beforeDelete) await opts.beforeDelete(doomed);
-          deleted += await removeExact(doomed);
+          deleted += await removeExact(doomed, opts.requestGate);
           for (const v of doomed) gone.add(JSON.stringify([v.key, v.versionId]));
         }
         if (!page.truncated) return { status: "traversed", deleted, listed };
@@ -273,7 +279,7 @@ export function createPagedEraser(bucket: string, fetchPage: PageFetcher, remove
       const cursors = new Set<string>();
       for (;;) {
         if (now() >= budget.deadlineAt || pages >= budget.pages || listed >= budget.versions) return { status: "pending", reason: "budget", remaining, listed };
-        const listedPage = await fetchPage(listPrefix, keyMarker, versionMarker);
+        const listedPage = await fetchPage(listPrefix, keyMarker, versionMarker, opts.requestGate);
         pages++;
         checkPage(listPrefix, listedPage, keyMarker, versionMarker, exact !== null);
         const page = cutToKey(listedPage, exact);
@@ -415,7 +421,8 @@ function s3Core(cfg: S3EraserConfig, label: string) {
     return new URL(`https://${cfg.bucket}.s3.${cfg.region}.amazonaws.com/${key ? encodeKeyPath(key) : ""}`);
   };
   const sign = cfg.signer ?? signRequest;
-  const request = async (method: string, target: URL | (() => URL), passStatuses: readonly number[] = [], beforeFetch?: BeforeFetch, dispatch?: DispatchRecord) => {
+  const request = async (method: string, target: URL | (() => URL), passStatuses: readonly number[] = [], beforeFetch?: BeforeFetch, dispatch?: DispatchRecord,
+    send?: { headers?: Record<string, string>; body?: Uint8Array }) => {
     // EVERY local preparation step before dispatch (the URL, headers, expiry refusal, hashing, signing, the abort
     // timer, the completed RequestInit, then the caller's gate LAST) is inside this block: any failure here is tagged
     // notSent (fetch was never called). A short-lived credential refusal keeps its own code (the credential stop).
@@ -426,15 +433,15 @@ function s3Core(cfg: S3EraserConfig, label: string) {
     let init: RequestInit;
     try {
       u = typeof target === "function" ? target() : target;
-      const headers = new Headers();
+      const headers = new Headers(send?.headers ?? {});
       const credentials = typeof cfg.credentials === "function" ? await cfg.credentials() : cfg.credentials;
       refuseIfExpired(credentials, label, Date.now()); // a short-lived key is never used to sign past expiry
-      await sign({ method, url: u, headers, payloadSha256: await sha256Hex(new Uint8Array()), region: cfg.region, credentials });
+      await sign({ method, url: u, headers, payloadSha256: await sha256Hex(send?.body ?? new Uint8Array()), region: cfg.region, credentials });
       // Arm the abort timer at the full per-request deadline and complete the RequestInit BEFORE the final gate, so the
       // time any of this takes (signing, hashing, building the signal) is seen by the gate. The timer started before
       // the gate's clock sample, so it fires no later than that sample + deadlineMs.
       const signal = AbortSignal.timeout(deadlineMs);
-      init = { method, headers, signal };
+      init = { method, headers, signal, ...(send?.body ? { body: send.body } : {}) };
       // The caller's final gate, LAST and synchronously before fetch: full issuance conditions at a fresh instant, and
       // the already-armed timer must end inside the protected interval (refused unsent otherwise, never shortened).
       const left = beforeFetch ? beforeFetch() : Number.POSITIVE_INFINITY;
@@ -530,9 +537,40 @@ function s3Core(cfg: S3EraserConfig, label: string) {
   return { url, request, fetchPage, strictPage, versions, deadlineMs };
 }
 
-export function createS3Eraser(cfg: S3EraserConfig): Eraser & PreservedVersionEraser & PagedEraser & LiveObjectProbe & ReceiptFence {
+/**
+ * A conditional PUT of one small object by the eraser identity (the operator erase's content-free barrier, e.g. the
+ * summary sentinel): `If-None-Match: *` or `If-Match: <eTag>`. A 409/412 is `conflict` (the condition did not hold:
+ * re-list and decide again); every other failure throws (ambiguous: the request may still have landed). `written`
+ * carries the version id the store created; an unversioned store refuses (`store_not_versioned`).
+ */
+export interface ConditionalPutter {
+  putObjectConditional(key: string, body: Uint8Array, opts: ConditionalPutOptions): Promise<{ status: "written"; versionId: string } | { status: "conflict" }>;
+}
+export interface ConditionalPutOptions {
+  condition: { ifNoneMatch: true } | { ifMatch: string };
+  contentType: string;
+  /** Metadata names `[a-z][a-z0-9-]*`, values printable ASCII: ids and constants only, never content. */
+  metadata: Readonly<Record<string, string>>;
+  /** The caller's per-request gate, checked immediately before the PUT is dispatched (refused unsent otherwise). */
+  beforeFetch?: BeforeFetch;
+}
+export function isConditionalPutter(e: unknown): e is ConditionalPutter {
+  return !!e && typeof (e as ConditionalPutter).putObjectConditional === "function";
+}
+export function assertConditionalPut(key: string, opts: ConditionalPutOptions): void {
+  if (!key || key.endsWith("/") || key.split("/").some((seg) => seg === "." || seg === "..") || /[\x00-\x1f\x7f]/u.test(key))
+    throw coded("erasure_key_shape", "a conditional put names one object");
+  const c = opts.condition as { ifNoneMatch?: unknown; ifMatch?: unknown };
+  if (!(c.ifNoneMatch === true) === !(typeof c.ifMatch === "string" && /^"?[^"\x00-\x1f\x7f]{1,256}"?$/u.test(c.ifMatch)))
+    throw coded("erasure_put_condition", "exactly one put condition is required");
+  for (const [k, v] of Object.entries(opts.metadata))
+    if (!/^[a-z][a-z0-9-]{0,62}$/.test(k) || !/^[\x20-\x7e]{0,256}$/.test(v)) throw coded("erasure_put_metadata", "metadata must be ids and constants");
+}
+
+export function createS3Eraser(cfg: S3EraserConfig): Eraser & PreservedVersionEraser & PagedEraser & LiveObjectProbe & ReceiptFence & ConditionalPutter
+  & { bucketEncryption(gate?: BeforeFetch): Promise<EncryptionRead> } {
   const { url, request, fetchPage, strictPage, versions, deadlineMs } = s3Core(cfg, "eraser");
-  async function remove(list: Version[]): Promise<number> {
+  async function remove(list: Version[], gate?: BeforeFetch): Promise<number> {
     if (list.some((v) => v.key.split("/").some((seg) => seg === "." || seg === "..")))
       throw coded("erasure_key_shape", "a key with a dot segment would be normalized away");
     // Manifests first, so no reader finds a manifest whose chunks are gone.
@@ -540,13 +578,14 @@ export function createS3Eraser(cfg: S3EraserConfig): Eraser & PreservedVersionEr
     for (const v of list) {
       const u = url(v.key);
       u.searchParams.set("versionId", v.versionId);
-      await request("DELETE", u);
+      // Each DELETE is gated on its own, immediately before dispatch (never once per page).
+      await request("DELETE", u, [], gate);
     }
     return list.length;
   }
 
-  const paged = createPagedEraser(cfg.bucket, (prefix, k, v) => fetchPage(prefix, k, v), (list) =>
-    remove(list.map((v) => ({ key: v.key, versionId: v.versionId, latest: v.latest, deleteMarker: v.deleteMarker }))));
+  const paged = createPagedEraser(cfg.bucket, (prefix, k, v, gate) => fetchPage(prefix, k, v, true, gate), (list, gate) =>
+    remove(list.map((v) => ({ key: v.key, versionId: v.versionId, latest: v.latest, deleteMarker: v.deleteMarker })), gate));
   return {
     eraseStep: paged.eraseStep,
     verifyErased: paged.verifyErased,
@@ -606,8 +645,26 @@ export function createS3Eraser(cfg: S3EraserConfig): Eraser & PreservedVersionEr
         return u;
       }, [], opts?.beforeFetch, opts?.dispatch);
     },
-    bucketLifecycle: () => readLifecycle(url, request),
-    bucketVersioning: () => readVersioning(url, request),
+    bucketLifecycle: (gate?: BeforeFetch) => readLifecycle(url, (m, u, pass, bf) => request(m, u, pass, bf), gate),
+    bucketVersioning: (gate?: BeforeFetch) => readVersioning(url, (m, u, pass, bf) => request(m, u, pass, bf), gate),
+    // S3: a single-part conditional PutObject. With SSE-S3 or no encryption its ETag is the MD5 of the body (the only
+    // ETag format AWS documents), and every sentinel body carries a fresh nonce, so its ETag differs from any validator
+    // a writer read before (the caller's preflight refuses KMS encryption, whose ETag is not documented).
+    putObjectConditional: async (key, body, opts) => {
+      assertConditionalPut(key, opts);
+      const headers: Record<string, string> = { "content-type": opts.contentType };
+      for (const [k, v] of Object.entries(opts.metadata)) headers[`x-amz-meta-${k}`] = v;
+      if ("ifNoneMatch" in opts.condition) headers["if-none-match"] = "*";
+      else headers["if-match"] = `"${opts.condition.ifMatch.replace(/^"|"$/g, "")}"`;
+      const res = await request("PUT", url(key), [409, 412], opts.beforeFetch, undefined, { headers, body });
+      await res.body?.cancel().catch(() => {});
+      if (res.status === 409 || res.status === 412) return { status: "conflict" as const };
+      const versionId = res.headers.get("x-amz-version-id");
+      // An unversioned (or suspended) bucket answers no id or "null": a barrier there could be overwritten unseen.
+      if (!versionId || versionId === "null" || /[\x00-\x1f\x7f]/u.test(versionId)) throw coded("store_not_versioned", "the conditional put created no version");
+      return { status: "written" as const, versionId };
+    },
+    bucketEncryption: (gate?: BeforeFetch) => readEncryption(url, (m, u, pass, bf) => request(m, u, pass, bf), gate),
     // One strict ListObjectVersions page at the exact key (no GetObject/HeadObject grant needed). The exact key sorts
     // first under its own prefix and S3 lists its versions newest first, so its IsLatest entry is on the first page.
     objectLive: async (key) => {
@@ -639,8 +696,8 @@ export interface VersionReader extends VersionLister {
 export type LifecycleRead = { status: "none" } | { status: "rules"; xml: string } | { status: "unreadable"; code: string };
 export type VersioningRead = { status: "Enabled" | "Suspended" | "Unversioned" } | { status: "unreadable"; code: string };
 export interface BucketProtectionReader {
-  bucketLifecycle(): Promise<LifecycleRead>;
-  bucketVersioning(): Promise<VersioningRead>;
+  bucketLifecycle(gate?: BeforeFetch): Promise<LifecycleRead>;
+  bucketVersioning(gate?: BeforeFetch): Promise<VersioningRead>;
 }
 /**
  * What the receipt-fenced stale-prefix execute needs from the store, and nothing more: the strict inventory (old-set
@@ -715,13 +772,15 @@ async function boundedBody(res: Response, max: number, code: string): Promise<Ui
 const utf8Strict = (b: Uint8Array, code: string) => {
   try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(b); } catch { throw coded(code, "response encoding"); }
 };
-type Requester = (method: string, u: URL, pass?: readonly number[]) => Promise<Response>;
+type Requester = (method: string, u: URL, pass?: readonly number[], beforeFetch?: BeforeFetch) => Promise<Response>;
+/** A protected-deadline refusal (the request was never sent) propagates; it is not "unreadable". */
+const gateRefusal = (e: unknown) => (e as { code?: string; notSent?: boolean })?.code === "stale_prefix_deadline" && (e as { notSent?: boolean }).notSent === true;
 
 /** GetBucketLifecycleConfiguration, read-only. Only S3's own NoSuchLifecycleConfiguration means "no rules". */
-async function readLifecycle(url: (k?: string) => URL, request: Requester): Promise<LifecycleRead> {
+async function readLifecycle(url: (k?: string) => URL, request: Requester, gate?: BeforeFetch): Promise<LifecycleRead> {
   const u = url(); u.searchParams.set("lifecycle", "");
   let res: Response;
-  try { res = await request("GET", u, [404]); } catch (e) { return { status: "unreadable", code: (e as { code?: string }).code ?? "s3_error" }; }
+  try { res = await request("GET", u, [404], gate); } catch (e) { if (gateRefusal(e)) throw e; return { status: "unreadable", code: (e as { code?: string }).code ?? "s3_error" }; }
   try {
     const xml = utf8Strict(await boundedBody(res, 1024 * 1024, "lifecycle_unreadable"), "lifecycle_unreadable");
     if (res.status === 404) return /<Code>NoSuchLifecycleConfiguration<\/Code>/.test(xml) ? { status: "none" } : { status: "unreadable", code: "s3_404" };
@@ -730,16 +789,32 @@ async function readLifecycle(url: (k?: string) => URL, request: Requester): Prom
 }
 
 /** GetBucketVersioning, read-only: no Status element means the bucket was never versioned. */
-async function readVersioning(url: (k?: string) => URL, request: Requester): Promise<VersioningRead> {
+async function readVersioning(url: (k?: string) => URL, request: Requester, gate?: BeforeFetch): Promise<VersioningRead> {
   const u = url(); u.searchParams.set("versioning", "");
   try {
-    const xml = utf8Strict(await boundedBody(await request("GET", u), 64 * 1024, "versioning_unreadable"), "versioning_unreadable");
+    const xml = utf8Strict(await boundedBody(await request("GET", u, [], gate), 64 * 1024, "versioning_unreadable"), "versioning_unreadable");
     assertInventoryXml(xml, "VersioningConfiguration");
     const st = xmlText(xml, "Status");
     if (st === undefined) return { status: "Unversioned" };
     if (st === "Enabled" || st === "Suspended") return { status: st };
     return { status: "unreadable", code: "versioning_unknown" };
-  } catch (e) { return { status: "unreadable", code: (e as { code?: string }).code ?? "versioning_unreadable" }; }
+  } catch (e) { if (gateRefusal(e)) throw e; return { status: "unreadable", code: (e as { code?: string }).code ?? "versioning_unreadable" }; }
+}
+
+/** The bucket's default encryption as read: "none" only on S3's own ServerSideEncryptionConfigurationNotFoundError. */
+export type EncryptionRead = { status: "none" } | { status: "algorithms"; algorithms: string[] } | { status: "unreadable"; code: string };
+/** GetBucketEncryption, read-only (s3:GetEncryptionConfiguration). */
+async function readEncryption(url: (k?: string) => URL, request: Requester, gate?: BeforeFetch): Promise<EncryptionRead> {
+  const u = url(); u.searchParams.set("encryption", "");
+  let res: Response;
+  try { res = await request("GET", u, [404], gate); } catch (e) { if (gateRefusal(e)) throw e; return { status: "unreadable", code: (e as { code?: string }).code ?? "s3_error" }; }
+  try {
+    const xml = utf8Strict(await boundedBody(res, 64 * 1024, "encryption_unreadable"), "encryption_unreadable");
+    if (res.status === 404) return /<Code>ServerSideEncryptionConfigurationNotFoundError<\/Code>/.test(xml) ? { status: "none" } : { status: "unreadable", code: "s3_404" };
+    assertInventoryXml(xml, "ServerSideEncryptionConfiguration");
+    const algorithms = [...xml.matchAll(/<SSEAlgorithm>([^<]*)<\/SSEAlgorithm>/g)].map((m) => m[1]!);
+    return algorithms.length ? { status: "algorithms", algorithms } : { status: "unreadable", code: "encryption_unknown" };
+  } catch (e) { return { status: "unreadable", code: (e as { code?: string }).code ?? "encryption_unreadable" }; }
 }
 
 /**
@@ -761,8 +836,8 @@ export function createS3VersionReader(cfg: S3EraserConfig): VersionReader & Buck
       if (got !== versionId) { await res.body?.cancel().catch(() => {}); throw coded("reader_version_mismatch", "the response is not the requested version"); }
       return boundedBody(res, maxBytes, "reader_object_too_large");
     },
-    bucketLifecycle: () => readLifecycle(url, request),
-    bucketVersioning: () => readVersioning(url, request),
+    bucketLifecycle: (gate?: BeforeFetch) => readLifecycle(url, (m, u, pass, bf) => request(m, u, pass, bf), gate),
+    bucketVersioning: (gate?: BeforeFetch) => readVersioning(url, (m, u, pass, bf) => request(m, u, pass, bf), gate),
   };
 }
 

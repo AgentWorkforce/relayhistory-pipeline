@@ -46,6 +46,8 @@ DECLARE r pg_roles%ROWTYPE; m record;v record;v_mode text:=coalesce(current_sett
  'sessions.ingest_operator_runtime_next_azure(uuid,text,text,text,text)',
  'sessions.ingest_operator_runtime_purge(text,text,text,text,uuid)',
  'sessions.ingest_operator_runtime_purge_azure(text,text,text,text,uuid,text,text)',
+ 'sessions.ingest_operator_runtime_record_unverified(text,text,text,text,uuid,boolean)',
+ 'sessions.ingest_operator_runtime_record_unverified_azure(text,text,text,text,uuid,text,text,boolean)',
  'sessions.ingest_operator_runtime_release(text,text,text,text,uuid)',
  'sessions.ingest_operator_runtime_release_azure(text,text,text,text,uuid,text,text)',
  'sessions.ingest_operator_runtime_step(text,text,text,text,uuid,text,text,bigint,text)',
@@ -53,6 +55,9 @@ DECLARE r pg_roles%ROWTYPE; m record;v record;v_mode text:=coalesce(current_sett
  'sessions.ingest_operator_runtime_write_begin(jsonb)',
  'sessions.ingest_operator_runtime_write_failed(text,text,uuid)',
  'sessions.ingest_operator_runtime_write_finish(text,text,uuid)',
+ 'sessions.ingest_operator_sweep_authorize(text,text,text,text,integer,uuid)',
+ 'sessions.ingest_operator_sweep_claim(uuid,text,text)',
+ 'sessions.ingest_operator_sweep_settle(text,text,text,text,integer,uuid,text,bigint,text)',
  'sessions.ingest_origin_claim_buffered_batch(jsonb)',
  'sessions.ingest_origin_commit_buffered_batch(jsonb)',
  'sessions.ingest_origin_prepare_buffer_stage(jsonb)',
@@ -83,6 +88,9 @@ DECLARE r pg_roles%ROWTYPE; m record;v record;v_mode text:=coalesce(current_sett
  'sessions.ingest_source_control_complete(jsonb)',
  'sessions.ingest_turn_capability(jsonb)',
  'sessions.ingest_turn_register(jsonb)',
+ 'sessions.operator_erase_admission_v1(boolean)',
+ 'sessions.operator_erase_install_mode_v1()',
+ 'sessions.operator_erase_worker_history_v1()',
  'sessions.relayfacts_evidence_erase_session_azure_v1(text,text,text,text,uuid,text,text)',
  'sessions.relayfacts_evidence_erase_session_v1(text,text,text,text,uuid)',
  'sessions.session_history_capture(jsonb)',
@@ -112,6 +120,10 @@ BEGIN
  v_allowed:=array_remove(v_allowed,CASE WHEN to_regprocedure('sessions.ingest_selfhost_set_session_uploads(jsonb)') IS NULL THEN 'sessions.ingest_selfhost_set_session_uploads(jsonb)' END);
  -- Allowed, not required: the operator erase entry points (before 20261105050000 is applied).
  v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE to_regprocedure(fn) IS NOT NULL OR fn NOT LIKE 'sessions.ingest\_operator\_erase\_%');
+ -- Allowed, not required: the operator erase install mode, unverified outcome and sweep entry points (before
+ -- 20261208030000 is applied, and after its guarded rollback).
+ v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE to_regprocedure(fn) IS NOT NULL OR (fn NOT LIKE 'sessions.operator\_erase\_%'
+  AND fn NOT LIKE 'sessions.ingest\_operator\_sweep\_%' AND fn NOT LIKE 'sessions.ingest\_operator\_runtime\_record\_unverified%'));
  -- Allowed, not required: the upload consent entry points (before 20261105057010 is applied).
  v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE to_regprocedure(fn) IS NOT NULL OR fn NOT LIKE 'sessions.upload\_consent\_%');
  -- Allowed, not required: the origin-scoped buffered entry points (before 20261105062010 is applied, and after

@@ -26,6 +26,10 @@ export function normalize(value: unknown, volatile: ReadonlySet<string> = new Se
   if (typeof value === "string") {
     if (ISO.test(value)) return "<iso>";
     if (volatile.has(value)) return "<volatile>";
+    // A jsonb parameter (e.g. sessions.summary_publish_v1): normalize inside it, so its volatile values match too.
+    if (value.startsWith("{") && value.endsWith("}")) {
+      try { return JSON.stringify(normalize(JSON.parse(value), volatile)); } catch { /* not JSON: fall through */ }
+    }
     if (UUID_V4.test(value)) return "<uuid-v4>";
     // A W3C traceparent's span id is random per message.
     return value.replace(/(00-[0-9a-f]{32}-)[0-9a-f]{16}(-0[01])/g, "$1<span>$2");
