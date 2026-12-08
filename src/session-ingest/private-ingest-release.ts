@@ -222,11 +222,11 @@ const COMMON_PROFILE = {
  * the pair solely to authorize the H+H2 -> H2 transition (a dormant contract would refuse the live
  * {H, H2} accept set). The next reviewed source change sets the pair for the following window, or null,
  * only after the live Worker reads back exactly H2.
+ * Lifecycle step (3): the H2-only deploy read back exactly H2, so the pair is retired and the contract is
+ * dormant at H2. A live {H, H2} Worker is refused as an undeclared overlap and an overlap-declaring
+ * profile as unreviewed; the next window declares its own reviewed {H2, H3} pair.
  */
-export const PRIVATE_INGEST_OVERLAP: PrivateIngestOverlap | null = {
-  from: "7d7a395fc9c18f0b2b98958062981c3f2286acf047a62f013af65bcdb41ce88b",
-  to: "6d6890ecf5631132b8fcead6f555fb1c5a5c3430a5dd8de79f0f2ad5ffa7a0e4",
-};
+export const PRIVATE_INGEST_OVERLAP: PrivateIngestOverlap | null = null;
 
 export const PRIVATE_INGEST_GENERATION_CONTRACT: PrivateIngestGenerationContract = {
   generation: COMMON_PROFILE.expectedGeneration,
