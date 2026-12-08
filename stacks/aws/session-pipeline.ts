@@ -15,6 +15,8 @@
  *       (one bounded buffered-stage feed run: src/session-pipeline/buffered-search-feed.ts)
  *       EventBridge rule (every minute, ENABLED only with bufferedErasureDelete.enabled) --> Lambda {"bufferedErasureDelete":true}
  *       (one bounded later-erasure delete pass over buffered rows: src/session-pipeline/buffered-erasure-delete.ts)
+ *       EventBridge rule (every minute, ENABLED only with searchJobs.enabled) --> Lambda {"searchJobs":true}
+ *       (one bounded evidence catch-up RPC, then the existing normal search-job drain)
  *
  * The Lambda (src/session-pipeline/lambda.ts) runs the pipeline's own
  * object-landed + session-indexed handlers (Supabase `upsert_session_index`,
@@ -199,6 +201,13 @@ export interface SessionPipelineInputs {
    */
   advisorTriggers?: boolean;
   /**
+   * Existing search-index job consumer and its hosted evidence catch-up. Default off: no runtime flag is armed and
+   * a declared schedule remains DISABLED. `evidenceCatchUp: true` renders the exact-"true" RPC mode; it never gives
+   * the Lambda direct queue DML. `claim` is the normal jobs drained per invocation (1-20, default 5), and
+   * `evidenceCatchUpLimit` is the definer RPC's per-tick cap (1-500, default 100).
+   */
+  searchJobs?: { enabled: boolean; claim?: number; evidenceCatchUp?: boolean; evidenceCatchUpLimit?: number };
+  /**
    * Which optional schedule groups this stage declares at all (EventBridge rule plus its invoke permission).
    * Each key is its own reviewed deploy phase (transcript-store.ts), so a stage adds them one at a time:
    * a group that is not listed renders no resources, and its lane cannot be enabled. Absent: none declared.
@@ -209,7 +218,7 @@ export interface SessionPipelineInputs {
 }
 
 /** The optional schedule groups (sessionPipeline.schedules keys) and the resources each declares. */
-export const SESSION_PIPELINE_SCHEDULE_GROUPS = ["analysisCache", "semanticCopy", "analysisJob", "bufferedSearchFeed", "bufferedErasureDelete"] as const;
+export const SESSION_PIPELINE_SCHEDULE_GROUPS = ["analysisCache", "semanticCopy", "analysisJob", "bufferedSearchFeed", "bufferedErasureDelete", "searchJobs"] as const;
 export type SessionPipelineScheduleGroup = (typeof SESSION_PIPELINE_SCHEDULE_GROUPS)[number];
 /** Whether this stage declares a schedule group (`sessionPipeline.schedules`); absent means not declared. */
 export const declaresSchedule = (p: SessionPipelineInputs, group: SessionPipelineScheduleGroup): boolean => p.schedules?.[group] === true;
@@ -220,6 +229,7 @@ const SCHEDULE_GROUP_RESOURCES: Record<SessionPipelineScheduleGroup, readonly st
   get analysisJob() { return SESSION_ANALYSIS_JOB_RESOURCES; },
   get bufferedSearchFeed() { return SESSION_BUFFERED_SEARCH_FEED_RESOURCES; },
   get bufferedErasureDelete() { return SESSION_BUFFERED_ERASURE_DELETE_RESOURCES; },
+  get searchJobs() { return SESSION_SEARCH_JOBS_RESOURCES; },
 };
 /** The optional schedule resources this stage renders: only its declared groups, so an undeclared group plans nothing. */
 export function declaredScheduleResources(p: SessionPipelineInputs): string[] {
@@ -287,6 +297,7 @@ export const SESSION_SEMANTIC_COPY_RESOURCES=["session-semantic-copy-schedule","
 export const SESSION_ANALYSIS_JOB_RESOURCES=["session-analysis-job-schedule","session-analysis-job-permission"] as const;
 export const SESSION_BUFFERED_SEARCH_FEED_RESOURCES = ["session-buffered-search-feed-schedule", "session-buffered-search-feed-permission"] as const;
 export const SESSION_BUFFERED_ERASURE_DELETE_RESOURCES = ["session-buffered-erasure-delete-schedule", "session-buffered-erasure-delete-permission"] as const;
+export const SESSION_SEARCH_JOBS_RESOURCES = ["session-search-jobs-schedule", "session-search-jobs-permission"] as const;
 /** The read gate's contract id; a test pins it to BUFFERED_SEARCH_GATE_CONTRACT in the gate source. */
 export const BUFFERED_SEARCH_FEED_GATE_CONTRACT = "buffered-search-gate/v1";
 /** The brief tick runs this often. */
@@ -315,6 +326,7 @@ export interface SessionPipelineNames {
   analysisJobRule:string;
   bufferedSearchFeedRule: string;
   bufferedErasureDeleteRule: string;
+  searchJobsRule: string;
 }
 
 export function sessionPipelineNames(stage: string, accountId: string, region: string): SessionPipelineNames {
@@ -333,6 +345,7 @@ export function sessionPipelineNames(stage: string, accountId: string, region: s
     analysisJobRule:n("session-analysis-jobs"),
     bufferedSearchFeedRule: n("session-buffered-search-feed"),
     bufferedErasureDeleteRule: n("session-buffered-erasure-delete"),
+    searchJobsRule: n("session-search-jobs"),
   };
 }
 
@@ -341,7 +354,7 @@ export function assertSessionPipelineInputs(p: unknown, refuse: (why: string) =>
     refuse("transcriptStore.sessionPipeline must be a plain object");
   const v = p as Record<string, unknown>;
   for (const k of Object.keys(v))
-    if (k !== "searchIndex" && k !== "replayPages" && k!=="analysisCache" && k !== "legacyReadSource" && k !== "desktopCatalog" && k !== "maxConcurrency" && k !== "reconcileMinutes" && k !== "briefs" && k !== "semanticCopy" && k !== "analysisJobs" && k !== "bufferedSearchFeed" && k !== "bufferedErasureDelete" && k !== "neonExit" && k !== "relayfacts" && k !== "advisorTriggers" && k !== "schedules" && k !== "streamReconcile" && k !== "summaryRegen" && k !== "skipCurrent" && k !== "searchPreRead" && k !== "pointerPreRead" && k !== "pointerSkipOriginBucket") refuse(`transcriptStore.sessionPipeline.${k} is not a known setting`);
+    if (k !== "searchIndex" && k !== "replayPages" && k!=="analysisCache" && k !== "legacyReadSource" && k !== "desktopCatalog" && k !== "maxConcurrency" && k !== "reconcileMinutes" && k !== "briefs" && k !== "semanticCopy" && k !== "analysisJobs" && k !== "bufferedSearchFeed" && k !== "bufferedErasureDelete" && k !== "neonExit" && k !== "relayfacts" && k !== "advisorTriggers" && k !== "searchJobs" && k !== "schedules" && k !== "streamReconcile" && k !== "summaryRegen" && k !== "skipCurrent" && k !== "searchPreRead" && k !== "pointerPreRead" && k !== "pointerSkipOriginBucket") refuse(`transcriptStore.sessionPipeline.${k} is not a known setting`);
   if (v.searchIndex !== undefined && typeof v.searchIndex !== "boolean") refuse("transcriptStore.sessionPipeline.searchIndex must be a boolean");
   if (v.replayPages !== undefined && typeof v.replayPages !== "boolean") refuse("transcriptStore.sessionPipeline.replayPages must be a boolean");
   if(v.analysisCache!==undefined&&typeof v.analysisCache!=="boolean")refuse("transcriptStore.sessionPipeline.analysisCache must be a boolean");
@@ -350,6 +363,23 @@ export function assertSessionPipelineInputs(p: unknown, refuse: (why: string) =>
   // Before the analysisCache grant refusal below, so a missing source is refused by name.
   if (v.relayfacts !== undefined && typeof v.relayfacts !== "boolean") refuse("transcriptStore.sessionPipeline.relayfacts must be a boolean");
   if (v.advisorTriggers !== undefined && typeof v.advisorTriggers !== "boolean") refuse("transcriptStore.sessionPipeline.advisorTriggers must be a boolean");
+  if (v.searchJobs !== undefined) {
+    const s = v.searchJobs as Record<string, unknown> | null;
+    if (s === null || typeof s !== "object" || Array.isArray(s) || Object.getPrototypeOf(s) !== Object.prototype)
+      refuse("transcriptStore.sessionPipeline.searchJobs must be a plain object");
+    for (const k of Object.keys(s))
+      if (k !== "enabled" && k !== "claim" && k !== "evidenceCatchUp" && k !== "evidenceCatchUpLimit")
+        refuse(`transcriptStore.sessionPipeline.searchJobs.${k} is not a known setting`);
+    if (typeof s.enabled !== "boolean") refuse("transcriptStore.sessionPipeline.searchJobs.enabled must be a boolean");
+    if (s.claim !== undefined && !(Number.isInteger(s.claim) && (s.claim as number) >= 1 && (s.claim as number) <= 20))
+      refuse("transcriptStore.sessionPipeline.searchJobs.claim must be an integer from 1 to 20");
+    if (s.evidenceCatchUp !== undefined && typeof s.evidenceCatchUp !== "boolean")
+      refuse("transcriptStore.sessionPipeline.searchJobs.evidenceCatchUp must be a boolean");
+    if (s.evidenceCatchUpLimit !== undefined && !(Number.isInteger(s.evidenceCatchUpLimit) && (s.evidenceCatchUpLimit as number) >= 1 && (s.evidenceCatchUpLimit as number) <= 500))
+      refuse("transcriptStore.sessionPipeline.searchJobs.evidenceCatchUpLimit must be an integer from 1 to 500");
+    if (s.enabled === true && v.searchIndex !== true) refuse("transcriptStore.sessionPipeline.searchJobs.enabled requires searchIndex: true");
+    if (s.evidenceCatchUp === true && s.enabled !== true) refuse("transcriptStore.sessionPipeline.searchJobs.evidenceCatchUp requires searchJobs.enabled");
+  }
   if (v.neonExit !== undefined) {
     if (v.neonExit !== true) refuse("transcriptStore.sessionPipeline.neonExit must be true (omit for off)");
     if (v.analysisCache === true && v.legacyReadSource !== "frozen-supabase") refuse('transcriptStore.sessionPipeline.neonExit with analysisCache: true requires legacyReadSource: "frozen-supabase"');
@@ -473,6 +503,7 @@ export function assertSessionPipelineInputs(p: unknown, refuse: (why: string) =>
   if (enabled(v.analysisJobs) && !declared("analysisJob")) refuse("transcriptStore.sessionPipeline.analysisJobs.enabled requires schedules.analysisJob");
   if (enabled(v.bufferedSearchFeed) && !declared("bufferedSearchFeed")) refuse("transcriptStore.sessionPipeline.bufferedSearchFeed.enabled requires schedules.bufferedSearchFeed");
   if (enabled(v.bufferedErasureDelete) && !declared("bufferedErasureDelete")) refuse("transcriptStore.sessionPipeline.bufferedErasureDelete.enabled requires schedules.bufferedErasureDelete");
+  if (enabled(v.searchJobs) && !declared("searchJobs")) refuse("transcriptStore.sessionPipeline.searchJobs.enabled requires schedules.searchJobs");
 }
 
 function assertSummaryRegenInputs(value: unknown, refuse: (why: string) => never): void {
@@ -745,6 +776,10 @@ export function sessionPipelineEnv(i: { stage: string; bucket: string; names: Se
     ...(i.p.relayfacts === true ? { SUMMARY_DECISION_RECORDS_ENABLED: "true" } : {}),
     // Only when armed, so a default deploy leaves the producers on the advisor's legacy full scan (no marks).
     ...(i.p.advisorTriggers === true ? { COORDINATION_ADVISOR_TRIGGERS_ENABLED: "true" } : {}),
+    SEARCH_JOBS_ENABLED: i.p.searchJobs?.enabled === true ? "1" : "0",
+    ...(i.p.searchJobs?.claim !== undefined ? { SEARCH_JOBS_CLAIM: String(i.p.searchJobs.claim) } : {}),
+    SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED: i.p.searchJobs?.evidenceCatchUp === true ? "true" : "false",
+    ...(i.p.searchJobs?.evidenceCatchUpLimit !== undefined ? { SEARCH_JOBS_EVIDENCE_CATCH_UP_LIMIT: String(i.p.searchJobs.evidenceCatchUpLimit) } : {}),
     ...summaryRegenEnv(i.p.summaryRegen),
   };
 }
@@ -789,7 +824,7 @@ export function sessionPipelineFunctionProps(i: SessionPipelineStageInputs & { b
  * and brief rules, this account) and the function's own role (the reconcile chain),
  * all `lambda:InvokeFunction` only. Nothing public, no Function URL action.
  */
-export function sessionPipelinePermissions(i: { accountId: string; functionName: string; ruleArn: string; briefRuleArn: string; analysisRuleArn?:string; analysisReconcileRuleArn?:string; semanticRuleArn?:string; analysisJobRuleArn?:string; bufferedSearchFeedRuleArn?: string; bufferedErasureDeleteRuleArn?: string; roleArn: string }) {
+export function sessionPipelinePermissions(i: { accountId: string; functionName: string; ruleArn: string; briefRuleArn: string; analysisRuleArn?:string; analysisReconcileRuleArn?:string; semanticRuleArn?:string; analysisJobRuleArn?:string; bufferedSearchFeedRuleArn?: string; bufferedErasureDeleteRuleArn?: string; searchJobsRuleArn?: string; roleArn: string }) {
   return [
     {
       id: "session-reconcile-permission",
@@ -827,6 +862,7 @@ export function sessionPipelinePermissions(i: { accountId: string; functionName:
     ...(i.analysisJobRuleArn?[{id:"session-analysis-job-permission",props:{action:"lambda:InvokeFunction",functionName:i.functionName,principal:"events.amazonaws.com",sourceArn:i.analysisJobRuleArn,sourceAccount:i.accountId}}]:[]),
     ...(i.bufferedSearchFeedRuleArn ? [{ id: "session-buffered-search-feed-permission", props: { action: "lambda:InvokeFunction", functionName: i.functionName, principal: "events.amazonaws.com", sourceArn: i.bufferedSearchFeedRuleArn, sourceAccount: i.accountId } }] : []),
     ...(i.bufferedErasureDeleteRuleArn ? [{ id: "session-buffered-erasure-delete-permission", props: { action: "lambda:InvokeFunction", functionName: i.functionName, principal: "events.amazonaws.com", sourceArn: i.bufferedErasureDeleteRuleArn, sourceAccount: i.accountId } }] : []),
+    ...(i.searchJobsRuleArn ? [{ id: "session-search-jobs-permission", props: { action: "lambda:InvokeFunction", functionName: i.functionName, principal: "events.amazonaws.com", sourceArn: i.searchJobsRuleArn, sourceAccount: i.accountId } }] : []),
   ] as const;
 }
 
@@ -883,6 +919,18 @@ export function bufferedErasureDeleteScheduleProps(i: { names: SessionPipelineNa
     scheduleExpression: "rate(1 minute)",
     state: i.p.bufferedErasureDelete?.enabled === true ? ("ENABLED" as const) : ("DISABLED" as const),
     targets: [{ Id: "session-pipeline", Arn: i.functionArn, Input: JSON.stringify({ bufferedErasureDelete: true }) }],
+    tags: i.tags,
+  };
+}
+
+/** One bounded hosted-evidence enqueue plus the normal search-job drain; DISABLED by default. */
+export function searchJobsScheduleProps(i: { names: SessionPipelineNames; functionArn: string; p: SessionPipelineInputs; tags: Record<string, string> }) {
+  return {
+    name: i.names.searchJobsRule,
+    description: "96bulls bounded search-job evidence catch-up and drain",
+    scheduleExpression: "rate(1 minute)",
+    state: i.p.searchJobs?.enabled === true ? ("ENABLED" as const) : ("DISABLED" as const),
+    targets: [{ Id: "session-pipeline", Arn: i.functionArn, Input: JSON.stringify({ searchJobs: true }) }],
     tags: i.tags,
   };
 }
@@ -953,6 +1001,7 @@ export const sessionPipelineWiring = (
     const analysisJobRule = declaresSchedule(i.p, "analysisJob") ? yield* AWS.EventBridge.Rule("session-analysis-job-schedule", analysisJobScheduleProps(scheduleArgs) as never) : undefined;
     const bufferedSearchFeedRule = declaresSchedule(i.p, "bufferedSearchFeed") ? yield* AWS.EventBridge.Rule("session-buffered-search-feed-schedule", bufferedSearchFeedScheduleProps(scheduleArgs) as never) : undefined;
     const bufferedErasureDeleteRule = declaresSchedule(i.p, "bufferedErasureDelete") ? yield* AWS.EventBridge.Rule("session-buffered-erasure-delete-schedule", bufferedErasureDeleteScheduleProps(scheduleArgs) as never) : undefined;
+    const searchJobsRule = declaresSchedule(i.p, "searchJobs") ? yield* AWS.EventBridge.Rule("session-search-jobs-schedule", searchJobsScheduleProps(scheduleArgs) as never) : undefined;
     for (const { id, props } of sessionPipelinePermissions({
       accountId: i.accountId,
       functionName: i.fn.functionName as unknown as string,
@@ -964,6 +1013,7 @@ export const sessionPipelineWiring = (
       ...(analysisJobRule !== undefined ? { analysisJobRuleArn: ruleArn(analysisJobRule) } : {}),
       ...(bufferedSearchFeedRule !== undefined ? { bufferedSearchFeedRuleArn: ruleArn(bufferedSearchFeedRule) } : {}),
       ...(bufferedErasureDeleteRule !== undefined ? { bufferedErasureDeleteRuleArn: ruleArn(bufferedErasureDeleteRule) } : {}),
+      ...(searchJobsRule !== undefined ? { searchJobsRuleArn: ruleArn(searchJobsRule) } : {}),
       roleArn,
     }))
       yield* AWS.Lambda.Permission(id, props as never);
