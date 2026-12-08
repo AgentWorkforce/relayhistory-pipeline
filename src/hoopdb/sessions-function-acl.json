@@ -2102,6 +2102,9 @@
       "service_role:EXECUTE",
       "search_consumer_runtime:EXECUTE"
     ],
+    "sessions.work_group_evidence_catch_up_run_v1(integer)": [
+      "<owner>:EXECUTE"
+    ],
     "sessions.work_group_evidence_catch_up_v1(integer)": [
       "<owner>:EXECUTE"
     ],
