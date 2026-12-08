@@ -275,6 +275,28 @@ const projectedUnder = (
   return files;
 };
 
+/**
+ * Linear time judged by SCALING, robust to a loaded CI host: the median of 7 timed runs at size n and at 20n. A linear
+ * scan costs about 20x, a quadratic one about 400x, so the bound of 100x separates them with wide margins on both
+ * sides; scheduler and GC noise moves single runs, not the median ratio. A generous absolute ceiling still catches a
+ * hang. `check` asserts the result of each run.
+ */
+const expectLinear = (make: (n: number) => Record<string, unknown>, n: number, check: (files: string[]) => void) => {
+  const median = (size: number) => {
+    const payload = make(size);
+    const runs = Array.from({ length: 7 }, () => {
+      const started = performance.now();
+      check(projectedToolFiles(payload));
+      return performance.now() - started;
+    }).sort((a, b) => a - b);
+    return runs[3]!;
+  };
+  const small = median(n);
+  const large = median(n * 20);
+  expect(large).toBeLessThan(Math.max(small, 0.5) * 100);
+  expect(large).toBeLessThan(5_000);
+};
+
 const execApplyPatchPayload = (patch: string) => ({
   name: "exec",
   args_json: JSON.stringify({
@@ -513,37 +535,20 @@ describe("tool-call written paths", () => {
   });
 
   it("stops on an unterminated exec literal in linear time", () => {
-    const input = `"${'a\\"'.repeat(86_016)}`.slice(0, 258_048);
-    expect(input).toHaveLength(258_048);
-    expect(
-      projectedUnder(100, {
-        name: "exec",
-        args_json: JSON.stringify({ input }),
-      }),
-    ).toEqual([]);
+    // Judged by scaling (expectLinear), not an absolute 100 ms: that bound failed at 109 ms on a loaded runner.
+    const literal = (length: number) => `"${'a\\"'.repeat(Math.ceil(length / 3))}`.slice(0, length);
+    expect(literal(258_048)).toHaveLength(258_048);
+    expectLinear((length) => ({ name: "exec", args_json: JSON.stringify({ input: literal(length) }) }), 12_902,
+      (files) => expect(files).toEqual([]));
   });
 
   it("scans 20,000 nested patch starts in linear time", () => {
-    // Linear, judged by SCALING rather than a wall-clock bound: an absolute 100 ms limit failed twice on a
-    // loaded CI host (126 ms, 230 ms). 10x the input must cost far less than the ~100x a quadratic scan
-    // would; the median of a few runs damps scheduler noise. A generous absolute ceiling still catches a hang.
-    const payload = (n: number) =>
-      execApplyPatchPayload(
-        [...Array.from({ length: n }, () => "*** Begin Patch"), "*** Update File: src/last.ts", "*** End Patch"].join("\n"),
-      );
-    const median = (n: number) => {
-      const p = payload(n);
-      const runs = Array.from({ length: 5 }, () => {
-        const started = performance.now();
-        expect(projectedToolFiles(p)).toEqual(["src/last.ts"]);
-        return performance.now() - started;
-      }).sort((a, b) => a - b);
-      return runs[2]!;
-    };
-    const small = median(2_000);
-    const large = median(20_000);
-    expect(large).toBeLessThan(Math.max(small, 1) * 40);
-    expect(large).toBeLessThan(5_000);
+    // Judged by scaling over 20x the input (expectLinear): the earlier 10x-input bound of 40x still flaked at 45x
+    // under a loaded full shard, while the restored quadratic scanner measured about 70x at 10x (so about 400x at 20x).
+    const patches = (n: number) =>
+      execApplyPatchPayload([...Array.from({ length: n }, () => "*** Begin Patch"), "*** Update File: src/last.ts", "*** End Patch"].join("\n"));
+    expect(projectedToolFiles(patches(20_000))).toEqual(["src/last.ts"]);
+    expectLinear(patches, 1_000, (files) => expect(files).toEqual(["src/last.ts"]));
   });
 
   it("skips a 1 MiB plus one input under the hard time bound", () => {
