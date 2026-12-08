@@ -256,14 +256,33 @@ describe("cooperative finalization (review HOLD b61a4812e)", () => {
     const sync = new DigestBuilder("claude");
     const coop = new DigestBuilder("claude");
     for (const l of lines) { sync.addLine(l); coop.addLine(l); }
-    let last = performance.now();
-    let maxGap = 0;
-    const digest = await coop.finishCooperative(async () => {
-      const t = performance.now(); maxGap = Math.max(maxGap, t - last); await new Promise((r) => setImmediate(r)); last = performance.now();
-    }, 2_000);
-    maxGap = Math.max(maxGap, performance.now() - last);
+    // Count the settle's actual WORK per synchronous block (between consecutive pause() calls), not wall-clock gaps:
+    // a preemption, GC pause or scheduler delay on a loaded CI runner changes timings (one run measured a 340 ms
+    // gap against a 250 ms bound) but not how much one block does. Each held envelope is wrapped in a Proxy that
+    // records which envelopes, and how many of their fields, the current block reads. A settle that never yields
+    // (or sorts the whole fold in one step) touches all 200,000 envelopes in one block.
+    const every = 2_000;
+    const held = coop as unknown as { strict: Map<string, object> | null; fallback: Map<string, object> };
+    const all = new Set<object>();
+    let touched = new Set<object>(), reads = 0, maxTouched = 0, maxReads = 0;
+    const counting: ProxyHandler<object> = {
+      get(target, prop, receiver) { touched.add(target); all.add(target); reads += 1; return Reflect.get(target, prop, receiver); },
+    };
+    for (const fold of [held.strict, held.fallback]) for (const [key, record] of fold ?? []) fold!.set(key, new Proxy(record, counting));
+    const endBlock = () => {
+      maxTouched = Math.max(maxTouched, touched.size); maxReads = Math.max(maxReads, reads);
+      touched = new Set(); reads = 0;
+    };
+    const digest = await coop.finishCooperative(async () => { endBlock(); await new Promise((r) => setImmediate(r)); }, every);
+    endBlock(); // the final block, after the last pause
     expect(digest).toEqual(sync.finish());
-    expect(maxGap).toBeLessThan(250);
+    // Every envelope was read through the counter, so the per-block bounds below cover all of the settle's work.
+    expect(all.size).toBe(200_000);
+    // Distinct envelopes per block: at most `every` per phase step; 2x slack for a block spanning a phase boundary.
+    expect(maxTouched).toBeLessThanOrEqual(2 * every);
+    // Field reads per block: a run sort of `every` envelopes is O(every * log2(every)) comparisons, the largest step;
+    // the bound is independent of the session's size (the unstepped settle reads millions in one block).
+    expect(maxReads).toBeLessThanOrEqual(4 * every * Math.ceil(Math.log2(every)));
   }, 60_000);
 });
 
