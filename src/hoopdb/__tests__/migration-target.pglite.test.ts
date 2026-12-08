@@ -1541,7 +1541,12 @@ async function withH2Migrator<T>(work: (h2: H2Tree) => Promise<T>): Promise<T> {
   const present = () => { try { execFileSync("git", ["-C", REPO_ROOT, "cat-file", "-e", `${H2_COMMIT}^{commit}`], { stdio: "ignore" }); return true; } catch { return false; } };
   // A depth-1 CI checkout lacks the pinned H2 commit: fetch exactly that commit (reachable from main) from origin.
   if (!present()) {
-    try { execFileSync("git", ["-C", REPO_ROOT, "fetch", "--no-tags", "--depth=1", "origin", H2_COMMIT], { stdio: "ignore" }); } catch { /* reported below */ }
+    // Bounded and non-interactive: one fixed SHA, no FETCH_HEAD write, no tags, no credential prompt, 60 s cap.
+    try {
+      execFileSync("git", ["-c", "credential.interactive=false", "-C", REPO_ROOT, "fetch", "--no-tags", "--no-write-fetch-head",
+        "--no-recurse-submodules", "--depth=1", "origin", H2_COMMIT],
+        { stdio: "ignore", timeout: 60_000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "/bin/false", SSH_ASKPASS: "/bin/false" } });
+    } catch { /* offline or refused: reported below, the test fails loudly */ }
   }
   if (!present()) throw new Error(`pinned H2 commit ${H2_COMMIT} is neither in this clone nor fetchable from origin: the original-migrator proof cannot run`);
   const dir = mkdtempSync(join(tmpdir(), "h2-migrator-"));
@@ -1726,6 +1731,20 @@ test("real tree: the 0007 rollback artifact proves the whole path eligible first
   await db.query("SELECT sessions.operator_erase_select_worker_transition_v1(true, repeat('a',64), repeat('b',64))");
   await refuse("the worker transition or its state exists; roll forward only");
   expect(await ledger(db)).toEqual(ledgerBefore);
+  // (i) An object OUTSIDE the rollback depends on something it drops (a later DROP ... RESTRICT would fail 2BP01 after
+  //     earlier steps committed): refused before any drop, for a dependent on a 012000 table, on a 030000-dropped column,
+  //     and on the 0007 runtime view.
+  for (const [name, ddl] of [
+    ["dep_on_catch_up_health", "CREATE VIEW sessions.dep_on_catch_up_health AS SELECT * FROM sessions.work_group_evidence_catch_up_health"],
+    ["dep_on_receipt_class", "CREATE VIEW sessions.dep_on_receipt_class AS SELECT verification_class FROM sessions.session_erasure_receipts"],
+    ["dep_on_runtime_view", "CREATE VIEW sessions.dep_on_runtime_view AS SELECT * FROM sessions.session_summaries_runtime"],
+  ] as const) {
+    await db.exec(ddl);
+    await refuse(`objects outside the rollback depend on objects it drops: view sessions.${name}`);
+    expect(await ledger(db)).toEqual(ledgerBefore);
+    await db.exec(`DROP VIEW sessions.${name}`);
+  }
+  expect(await fingerprint(db)).toBe(before);
   // (h) An object a down needs is missing (catch-up health, with its 012000 ledger row present): refused up front.
   const noHealth = await realDb();
   await runMigrations(client(noHealth), { profile: SELFHOSTED });

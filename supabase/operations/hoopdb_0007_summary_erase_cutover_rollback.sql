@@ -40,6 +40,13 @@ DECLARE
   v_objects int;
   v_rows int;
   v_missing text;
+  v_rels oid[];
+  v_procs oid[];
+  v_trigs oid[];
+  v_cons oid[];
+  v_types oid[];
+  v_cols int2[];
+  v_dependents text;
 BEGIN
   IF to_regclass('sessions.__96bulls_migrations') IS NULL OR to_regclass('sessions.__96bulls_role_validation') IS NULL THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='0007 rollback: migration ledger and readiness marker required';
@@ -139,6 +146,57 @@ BEGIN
   IF v_missing IS NOT NULL THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='full-H2 rollback: an object a down needs is missing: ' || v_missing;
   END IF;
+  -- Catalog dependency safety: every DROP in the four steps is RESTRICT. Any object OUTSIDE the drop set that depends
+  -- (normal dependency) on a relation, row type, function, trigger or constraint the steps drop, or on a column the 030000
+  -- down drops, would make that later step fail (2BP01) after earlier steps committed. Refuse now instead.
+  v_rels := ARRAY[to_regclass('sessions.session_summaries_runtime'), to_regclass('sessions.work_group_evidence_catch_up_health'),
+    to_regclass('sessions.work_group_evidence_catch_up_cursor'), to_regclass('sessions.session_erasure_sweep_outcomes'),
+    to_regclass('sessions.session_erasure_sweeps'), to_regclass('sessions.operator_erase_install_mode')]::oid[];
+  IF EXISTS (SELECT 1 FROM pg_class WHERE oid = ANY(v_rels) AND NOT (relkind = 'r' OR (relkind = 'v' AND oid = to_regclass('sessions.session_summaries_runtime')))) THEN
+    RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='full-H2 rollback: an object to drop has an unsupported relation kind';
+  END IF;
+  SELECT array_agg(reltype) INTO v_types FROM pg_class WHERE oid = ANY(v_rels);
+  v_procs := ARRAY[to_regprocedure('sessions.summary_erase_statement_gate()'),
+    to_regprocedure('sessions.summary_write_fenced_v1(text,text,text,text[])'), to_regprocedure('sessions.summary_publish_v1(jsonb)'),
+    to_regprocedure('sessions.summary_stamp_turns_v1(text,text,text,text,text,text,bigint,integer)'),
+    to_regprocedure('sessions.work_group_evidence_catch_up_run_v1(integer)'), to_regprocedure('sessions.work_group_evidence_catch_up_v1(integer)'),
+    to_regprocedure('sessions.operator_erase_select_worker_transition_v1(boolean,text,text)'),
+    to_regprocedure('sessions.ingest_operator_sweep_settle(text,text,text,text,integer,uuid,text,bigint,text)'),
+    to_regprocedure('sessions.ingest_operator_sweep_authorize(text,text,text,text,integer,uuid)'),
+    to_regprocedure('sessions.ingest_operator_sweep_claim(uuid,text,text)'), to_regprocedure('sessions.ingest_operator_sweep_end(text,text,text,text,text)'),
+    to_regprocedure('sessions.ingest_operator_runtime_record_unverified_azure(text,text,text,text,uuid,text,text,boolean)'),
+    to_regprocedure('sessions.ingest_operator_runtime_record_unverified(text,text,text,text,uuid,boolean)'),
+    to_regprocedure('sessions.operator_erase_record_unverified_core(text,text,text,text,boolean,boolean)'),
+    to_regprocedure('sessions.operator_erase_admission_v1(boolean)'), to_regprocedure('sessions.operator_erase_receipt_class()'),
+    to_regprocedure('sessions.operator_erase_install_mode_v1()'), to_regprocedure('sessions.operator_erase_mode_text()'),
+    to_regprocedure('sessions.operator_erase_worker_history_v1()'), to_regprocedure('sessions.operator_erase_eligible_v1(text,text,text,text)'),
+    to_regprocedure('sessions.ingest_operator_sweep_row_guard()'), to_regprocedure('sessions.operator_erase_install_mode_guard()')]::oid[];
+  SELECT array_agg(oid) INTO v_trigs FROM pg_trigger WHERE NOT tgisinternal AND (tgrelid = ANY(v_rels) OR tgname IN (
+    'ingest_erase_fence_summary_lock', 'ingest_erase_fence_verdict_lock', 'session_erasure_receipts_class', 'session_erasure_sweeps_fixed',
+    'operator_erase_install_mode_one_way', 'operator_erase_install_mode_no_truncate'));
+  SELECT array_agg(oid) INTO v_cons FROM pg_constraint WHERE conrelid = ANY(v_rels) OR (conrelid = to_regclass('sessions.session_erasure_receipts')
+    AND conname IN ('session_erasure_receipts_unverified', 'session_erasure_receipts_legacy_bytes', 'session_erasure_receipts_completed_class', 'session_erasure_receipts_status_check'))
+    OR (conrelid = to_regclass('sessions.session_erasure_events') AND conname = 'session_erasure_events_kind_check');
+  SELECT array_agg(attnum) INTO v_cols FROM pg_attribute WHERE attrelid = to_regclass('sessions.session_erasure_receipts')
+    AND attname IN ('sweep_hard_stop_at', 'legacy_residual', 'verification_class') AND NOT attisdropped;
+  SELECT string_agg(DISTINCT pg_describe_object(d.classid, d.objid, d.objsubid), '; ') INTO v_dependents
+    FROM pg_depend d
+   WHERE d.deptype = 'n'
+     AND ((d.refclassid = 'pg_class'::regclass AND d.refobjid = ANY(v_rels))
+       OR (d.refclassid = 'pg_class'::regclass AND d.refobjid = to_regclass('sessions.session_erasure_receipts') AND d.refobjsubid = ANY(v_cols))
+       OR (d.refclassid = 'pg_type'::regclass AND d.refobjid = ANY(v_types))
+       OR (d.refclassid = 'pg_proc'::regclass AND d.refobjid = ANY(v_procs))
+       OR (d.refclassid = 'pg_trigger'::regclass AND d.refobjid = ANY(v_trigs))
+       OR (d.refclassid = 'pg_constraint'::regclass AND d.refobjid = ANY(v_cons)))
+     -- Members of the drop set itself (and the drop set's own rewrite rule, constraints and triggers) are not blockers.
+     AND NOT (d.classid = 'pg_class'::regclass AND d.objid = ANY(v_rels))
+     AND NOT (d.classid = 'pg_proc'::regclass AND d.objid = ANY(v_procs))
+     AND NOT (d.classid = 'pg_trigger'::regclass AND d.objid = ANY(v_trigs))
+     AND NOT (d.classid = 'pg_constraint'::regclass AND d.objid = ANY(v_cons))
+     AND NOT (d.classid = 'pg_rewrite'::regclass AND EXISTS (SELECT 1 FROM pg_rewrite r WHERE r.oid = d.objid AND r.ev_class = ANY(v_rels)));
+  IF v_dependents IS NOT NULL THEN
+    RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='full-H2 rollback: objects outside the rollback depend on objects it drops: ' || v_dependents;
+  END IF;
   -- The 20261208030000 down's data guard, on its own tables locked as it locks them.
   LOCK TABLE sessions.operator_erase_install_mode, sessions.session_erasure_receipts, sessions.session_erasure_events,
     sessions.session_erasure_sweeps, sessions.session_erasure_sweep_outcomes IN ACCESS EXCLUSIVE MODE;
@@ -163,7 +221,7 @@ BEGIN
   DROP FUNCTION sessions.summary_publish_v1(jsonb);
   DROP FUNCTION sessions.summary_stamp_turns_v1(text,text,text,text,text,text,bigint,integer);
   DELETE FROM sessions.__96bulls_migrations WHERE name=c_step;
-  -- Fail closed: no image may read the H3 PASS after this. The H2 migrator (step 4) writes pending, then PASS, for H2.
+  -- Fail closed: no image may read the H3 PASS after this. The H2 migrator (step 5) writes pending, then PASS, for H2.
   UPDATE sessions.__96bulls_role_validation SET status='pending', updated_at=now() WHERE name='session_directory_search_worker';
   GET DIAGNOSTICS v_rows = ROW_COUNT;
   IF v_rows <> 1 THEN

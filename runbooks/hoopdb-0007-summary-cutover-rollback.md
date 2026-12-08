@@ -1,9 +1,15 @@
 # Rolling back H3 to H2: 96bulls 0007 (summary erase cutover) and the H3 upstream steps
 
 Full-H2 rollback of the hosted H3 release (decision: layered-sessions-pipeline, receipt 256127339607453696). It removes
-`96bulls:0007_summary_erase_cutover.sql` with a guarded operator artifact, runs the upstream downs, and lets the **H2
-image's own migrator** restore the runtime ACL, the function boundary and readiness. Forward migration bytes and the
-release generation are unchanged: the artifact is not a migrator step.
+`96bulls:0007_summary_erase_cutover.sql` with a guarded operator artifact, then runs the upstream downs. The **H2
+release's boundary wrapper** restores the function boundary (`scripts/hoopdb-release-boundary.ts refresh`, run against an
+exact H2 checkout), and the **H2 image's own migrator** restores the runtime ACL and readiness. The migrator never
+rewrites the boundary. Forward migration bytes and the release generation are unchanged: the artifact is not a migrator
+step. The sequence is several transactions and is **not atomic** (see "Recovery").
+
+Pins: H2 = `b55656d16d06c3954015af6770aefb3232f249b9` (main at H2). H3 = the exact H3 release commit being rolled back.
+Check out each at its pin (`git worktree add --detach <dir> <sha>`, then `bun install --frozen-lockfile` in it). Give the
+owner URL only through `HOOPDB_OWNER_URL` in the environment.
 
 Running any of this against a real database needs Khaliq's explicit approval, a frozen release driver, and an owner
 on call. Nothing here is automatic.
@@ -20,7 +26,10 @@ on call. Nothing here is automatic.
 
 1. **Quiesce writers and freeze transition writers.** Scale Bob Costas (`summary-short`, `summary-long`) and Referee
    (`status-classify`) to zero. H3 Bob calls the 0007 functions, and H2 Bob writes `sessions.session_summaries`
-   directly, so neither can run between steps 2 and 4. **Freeze operator erase:** no erase request (Control and Web
+   directly, so neither can run between steps 2 and 5. **Stop the H3 work-group evidence catch-up** before step 3 drops
+   its wrappers: the session-pipeline Lambda's `SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED` (or the whole `searchJobs`
+   component) set off and deployed, with no catch-up invocation in flight. It calls
+   `sessions.work_group_evidence_catch_up_run_v1` and `…_catch_up_v1`, which the 012000 and 011000 downs drop. **Freeze operator erase:** no erase request (Control and Web
    erase actions off, the ingest erase worker at zero) and no worker-transition selection. Keep it frozen from now until
    **verified H2 PASS (step 6)** or H3 recovery. The artifact proves the whole path eligible under its locks, but those
    locks end at its COMMIT. A worker-transition selection or a new receipt after that would make the 030000 down refuse.
@@ -41,6 +50,9 @@ on call. Nothing here is automatic.
      - every object, constraint and column the three downs drop or alter exists (for example
        `work_group_evidence_catch_up_health`), and every existing receipt and event row satisfies the constraints the
        030000 down re-adds
+     - **no object outside the rollback depends** (normal `pg_depend`) on any relation, row type, function, trigger,
+       constraint or dropped column of the four steps. All their DROPs are RESTRICT, so a dependent view would
+       otherwise fail a later step with 2BP01 after earlier steps committed. Unsupported relation kinds refuse too.
      - the three downs' applied checksums (`32052f12…`, `fb39253b…`, `d3883656…`)
      - the `20261208030000` data guard, on its tables locked as it locks them: install mode `preexisting`, no
        classified/unverified receipt, no sweep row or outcome, no sweep/withheld event
@@ -62,13 +74,22 @@ on call. Nothing here is automatic.
    011000 and 030000 functions). In event-trigger mode the H2 migrator then refuses `function_boundary_unproven`. Apply the
    **H2 tree's** boundary wrapper under the migrator lock (961996,1): `inspectReleaseBoundary` then
    `refreshReleaseBoundary` from `src/hoopdb/schema-release-boundary.ts` of the H2 release, as its release apply
-   (`scripts/schema-release-database.ts`) does. The exact operator invocation for a standalone rollback is the release
-   owner's (layered-sessions-pipeline) to confirm. After it, the boundary body equals pure H2 (pipeline-3 PG16:
-   `ce11ddb6…`).
+   (`scripts/schema-release-database.ts`) does. After it, the boundary body equals pure H2 (pipeline-3 PG16:
+   `ce11ddb6…`). Executable form, run from the H3 checkout:
+   ```
+   bun scripts/hoopdb-release-boundary.ts inspect --tree <H3 checkout> --expect-commit <H3 sha>   # record prosrc_sha256 (H3 body)
+   bun scripts/hoopdb-release-boundary.ts refresh --tree <H2 checkout> --expect-commit b55656d16d06c3954015af6770aefb3232f249b9 \
+     --from-prosrc-sha256 <the H3 body sha recorded above>
+   ```
+   `refresh` takes the migrator lock, refuses unless the current boundary is exactly the expected source body, and then
+   applies the H2 tree's reviewed wrapper.
 5. **The H2 image's migrator** (the normal migrate job of the H2 release). With the 0007 objects gone, its role check
    passes. It re-grants the runtime role `session_summaries` SELECT/INSERT/UPDATE/DELETE and marks readiness PASS at the
    H2 generation (`6d6890ec…`).
-6. **Verify H2**, before any H2 image starts:
+6. **Verify H2**, before any H2 image starts, with the full check (never the marker or boundary body alone):
+   `bun scripts/hoopdb-release-boundary.ts verify --tree <H2 checkout> --expect-commit b55656d16d06c3954015af6770aefb3232f249b9 --expect-acl h2`.
+   It checks the H2 tree's exact reviewed boundary, the marker PASS at the H2 generation, readiness for the H2 expected
+   schema (ledger and objects) as the runtime role, and the runtime role's summary ACL. It confirms:
    - The marker is `pass` **at the H2 generation** (`6d6890ec…`). A `pending` marker, or a `pass` naming the H3
      generation, is NOT a verified H2: rerun steps 4-5.
    - `SELECT to_regclass('sessions.session_summaries_runtime')` is NULL.
@@ -113,22 +134,32 @@ it. Resume from the first incomplete step.
 | Any down refuses because the worker transition exists | The install already did pilot erases | Abort the rollback. Re-apply H3 (roll forward) with the H3 migrator. |
 
 To **abandon** a rollback midway, or to return to H3 later: if step 4 already ran, the boundary is H2's, so first apply
-the **H3 tree's** boundary wrapper (`refreshReleaseBoundary`, under the migrator lock). The standard migrator never
-rewrites the boundary, and in event-trigger mode the H3 migrator refuses `function_boundary_unproven` on the H2 boundary.
-Then run the H3 image's migrator. It re-applies whatever is missing (0007 and any rolled-back upstream steps) and marks
-PASS at the H3 generation (`96300ff9…`). Verify that the boundary body equals H3's.
+the **H3 tree's** boundary wrapper:
+`bun scripts/hoopdb-release-boundary.ts refresh --tree <H3 checkout> --expect-commit <H3 sha> --from-prosrc-sha256 <H2 body sha>`.
+The standard migrator never rewrites the boundary, and in event-trigger mode the H3 migrator refuses
+`function_boundary_unproven` on the H2 boundary. Then run the H3 image's migrator. It re-applies whatever is missing (0007
+and any rolled-back upstream steps) and marks PASS at the H3 generation (`96300ff9…`). Verify with
+`… verify --tree <H3 checkout> --expect-commit <H3 sha> --expect-acl h3` before any writer restarts. Every
+restart-to-writers path, to H2 or to H3, runs the full `verify`.
 
 ## Evidence
 
-- In-tree (synthetic PGlite, real self-hosted migrators), in `src/hoopdb/__tests__/migration-target.pglite.test.ts`:
-  - "full-H2 rollback of 96bulls 0007 restored by the ORIGINAL H2 boundary wrapper and migrator…", run in BOTH profiles
-    (selfhosted global-default-revoke, and supabase event-trigger):
-    - main `b55656d1`'s boundary wrapper and migrator, imported from a temporary worktree
-    - the catalog (hoopdb_boundary and event triggers included) equals a fresh pure-H2 reference
-    - in event-trigger mode the H2 migrator refuses before the boundary refresh
-    - the H3 return (the H3 wrapper, then the H3 migrator) equals the original H3
-  - "the 0007 rollback artifact proves the whole path eligible first…": refusals for a wrong checksum, a later 96bulls or
-    upstream step, a down checksum, a missing marker row, a selected worker transition, and a partial object set. Each
-    leaves the 7 objects, the ledger and the marker.
-- Real PG16 with main's H2 migrator, and a concurrent writer during step 2: pipeline-3's disposable fixture (see its
-  receipts).
+- In-tree (synthetic PGlite, the real migrators of both trees), in `src/hoopdb/__tests__/migration-target.pglite.test.ts`:
+  - "real tree (hosted, …): full-H2 rollback of 96bulls 0007 via the pinned H2 boundary wrapper and migrator…", run in
+    BOTH boundary profiles (global-default-revoke and event-trigger):
+    - the setup is a Supabase-shaped hosted DB: the reviewed boundary bootstrap, `bulls96_runtime`, an owner-scoped
+      default revoke
+    - the H2 install, then the H3 release (the H3 wrapper, then the H3 migrator)
+    - the artifact, then the downs, then the pinned H2 wrapper and the original H2 migrator (main `b55656d1`, from a
+      temporary worktree): catalog parity with a fresh pure-H2 reference, including `hoopdb_boundary` and event triggers
+    - non-null exact H2 and H3 boundary bodies
+    - in event-trigger mode, the H2 migrator refuses before the refresh
+    - the reapply (the H3 wrapper, then the H3 migrator) equals the original H3
+  - "… (recovery): abandon after the H2 boundary refresh committed…", in both profiles.
+  - "the 0007 rollback artifact proves the whole path eligible first…": refusals with zero state change for a wrong
+    checksum, a later 96bulls step, a later or intermediate (`20261208020000`) upstream step, a down checksum, a missing
+    marker row, a selected worker transition, dependent views (on a 012000 table, a 030000-dropped column, the 0007
+    view), a missing catch-up health table, and a partial object set.
+- Real PG16: pipeline-3's disposable gate (main's H2 release tooling, concurrent writer quiescence, both profiles).
+- `scripts/hoopdb-release-boundary.ts` needs a real Postgres connection (`pg`). It is exercised by the PG16 gate, not
+  by the PGlite tests.
