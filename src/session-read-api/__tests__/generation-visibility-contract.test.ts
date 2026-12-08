@@ -14,6 +14,7 @@ interface Generation {
   id: string;
   incarnation: number;
   publishedAt: number;
+  retiredAt: number | null;
   count: number;
   digest: string;
   draining: boolean;
@@ -46,6 +47,15 @@ interface ReadHooks {
   afterNewest?(): void;
 }
 
+type TransportState = "paused" | "cancel_requested" | "cancelled" | "flushed";
+
+interface TransportSend {
+  id: string;
+  runtime: Runtime;
+  keys: string[];
+  state: TransportState;
+}
+
 const digest = (keys: readonly string[]) =>
   createHash("sha256").update([...keys].sort().join("\u0000")).digest("hex");
 
@@ -65,22 +75,30 @@ class ProjectionLifecycleFixture {
   erased = false;
   candidateReads = 0;
   newestReads = 0;
+  deliveredKeys = 0;
   private generationSerial = 0;
   private pinSerial = 0;
   private finalizerSerial = 0;
+  private transportSerial = 0;
   private readonly generations = new Map<string, Generation>();
   private readonly replicaRows = new Map<string, string[]>();
   private readonly pins = new Map<string, ReadPin>();
   private readonly finalizers = new Map<string, { incarnation: number; generation: string }>();
+  private readonly transports = new Map<string, TransportSend>();
 
-  publish(keys: string[]): string {
+  publish(keys: string[], keepPreviousVisible = false): string {
     this.erased = false;
+    const nextPublication = this.publicationSeq + 1;
+    if (!keepPreviousVisible && this.currentGeneration) {
+      this.generations.get(this.currentGeneration)!.retiredAt = nextPublication;
+    }
     const id = `g-${this.incarnation}-${++this.generationSerial}`;
-    this.publicationSeq++;
+    this.publicationSeq = nextPublication;
     this.generations.set(id, {
       id,
       incarnation: this.incarnation,
       publishedAt: this.publicationSeq,
+      retiredAt: null,
       count: keys.length,
       digest: digest(keys),
       draining: false,
@@ -118,13 +136,19 @@ class ProjectionLifecycleFixture {
     this.publicationSeq++;
     this.currentGeneration = null;
     for (const pin of this.pins.values()) pin.active = false;
-    for (const generation of this.generations.values()) generation.draining = true;
+    for (const generation of this.generations.values()) {
+      generation.draining = true;
+      if (generation.retiredAt === null) generation.retiredAt = this.publicationSeq;
+    }
   }
 
   /** Erase has the same incarnation fence as reset and additionally wins every read. */
   erase(): void {
     this.reset();
     this.erased = true;
+    for (const send of this.transports.values()) {
+      if (send.state === "paused") send.state = "cancel_requested";
+    }
   }
 
   /** Recreation never reuses the reset/erase incarnation. */
@@ -142,12 +166,52 @@ class ProjectionLifecycleFixture {
     const held = this.generations.get(generation)!;
     if (!held.draining) return false;
     const pinned = [...this.pins.values()].some(
-      (pin) => pin.active && pin.token >= held.publishedAt,
+      (pin) =>
+        pin.active &&
+        pin.token >= held.publishedAt &&
+        (held.retiredAt === null || pin.token < held.retiredAt),
     );
     if (pinned) return false;
     held.collected = true;
     this.replicaRows.delete(generation);
     return true;
+  }
+
+  /**
+   * The modeled runtime guard owns selected bytes until it reports either a
+   * successful flush or cancellation. Merely returning a Response is not this ack.
+   */
+  pauseTransport(runtime: Runtime): string {
+    const page = this.readFirst(runtime, 100);
+    if (page.cursor) throw new Error("fixture transport page must be terminal");
+    const id = `s-${++this.transportSerial}`;
+    this.transports.set(id, { id, runtime, keys: page.keys, state: "paused" });
+    return id;
+  }
+
+  transportState(id: string): TransportState {
+    return this.transports.get(id)!.state;
+  }
+
+  /** Deadlines request cancellation but never manufacture a transport ack. */
+  expireTransport(_id: string): void {}
+
+  resumeTransport(id: string): string[] {
+    const send = this.transports.get(id)!;
+    if (send.state === "cancel_requested" || send.state === "cancelled") {
+      send.state = "cancelled";
+      throw new Error("projection_transport_cancelled");
+    }
+    if (send.state !== "paused") throw new Error("projection_transport_finished");
+    send.state = "flushed";
+    this.deliveredKeys += send.keys.length;
+    return [...send.keys];
+  }
+
+  eraseComplete(): boolean {
+    return this.erased && [...this.transports.values()].every(
+      (send) => send.state === "cancelled" || send.state === "flushed",
+    );
   }
 
   readFirst(runtime: Runtime, limit: number, hooks?: ReadHooks): Page {
@@ -156,6 +220,13 @@ class ProjectionLifecycleFixture {
     const generation = this.currentGeneration;
     if (!generation) throw new Error("projection_tombstoned");
     const token = this.publicationSeq;
+    const drainingAtToken = [...this.generations.values()].some(
+      (held) =>
+        held.draining &&
+        token >= held.publishedAt &&
+        (held.retiredAt === null || token < held.retiredAt),
+    );
+    if (drainingAtToken) throw new Error("projection_generation_draining");
     const pin = this.beginPin(token);
     try {
       this.assertReplicaComplete(generation, token);
@@ -261,20 +332,30 @@ for (const runtime of ["worker", "lambda"] as const) {
     expect(subset.readFirst(runtime, 10)).toEqual({ keys: ["a", "b", "c"], cursor: null });
   });
 
-  test(`${runtime}: a read pin drains only after candidate, newest, and pagination finish`, () => {
+  test(`${runtime}: a broad read pin drains only after candidate, newest, and pagination finish`, () => {
     const f = new ProjectionLifecycleFixture();
-    const generation = f.publish(["a", "b", "c"]);
+    const older = f.publish(["older"]);
+    f.exposeOnReplica(older, ["older"]);
+    // The broad workspace token sees both generations; the first page happens to use only the latter.
+    const generation = f.publish(["a", "b", "c"], true);
     f.exposeOnReplica(generation, ["a", "b", "c"]);
     let collectedBetweenCandidateAndNewest = true;
+    let collectedOlderGeneration = true;
     const first = f.readFirst(runtime, 2, {
       afterCandidates: () => {
         f.markDraining(generation);
+        f.markDraining(older);
         collectedBetweenCandidateAndNewest = f.collect(generation);
+        collectedOlderGeneration = f.collect(older);
       },
     });
     expect(collectedBetweenCandidateAndNewest).toBe(false);
+    expect(collectedOlderGeneration).toBe(false); // broad token still covers an older retained generation
     expect(first.keys).toEqual(["a", "b"]);
     expect(first.cursor).not.toBeNull();
+    const readsBeforeFreshAttempt = f.candidateReads;
+    expect(() => f.readFirst(runtime, 2)).toThrow("projection_generation_draining");
+    expect(f.candidateReads).toBe(readsBeforeFreshAttempt);
 
     let collectedOnContinuation = true;
     const last = f.readNext(first.cursor!, 2, {
@@ -289,6 +370,7 @@ for (const runtime of ["worker", "lambda"] as const) {
       newestReads: 2,
     });
     expect(f.collect(generation)).toBe(true);
+    expect(f.collect(older)).toBe(true);
     expect(() => f.readNext(first.cursor!, 2)).toThrow("projection_pin_expired");
   });
 
@@ -331,5 +413,23 @@ for (const runtime of ["worker", "lambda"] as const) {
     expect(beforeResponse.newestReads).toBe(1);
     expect(beforeResponse.finishFinalizer(finalizer)).toBe(false);
     expect(() => beforeResponse.readFirst(runtime, 1)).toThrow("projection_erased");
+  });
+
+  test(`${runtime}: erase stays pending when a paused transport outlives its deadline`, () => {
+    const f = new ProjectionLifecycleFixture();
+    const generation = f.publish(["buffered-private-row"]);
+    f.exposeOnReplica(generation, ["buffered-private-row"]);
+    const send = f.pauseTransport(runtime);
+    expect(f.transportState(send)).toBe("paused");
+
+    f.erase();
+    expect(f.transportState(send)).toBe("cancel_requested");
+    expect(f.eraseComplete()).toBe(false);
+    f.expireTransport(send);
+    expect(f.eraseComplete()).toBe(false); // expiry is not cancellation acknowledgment
+    expect(() => f.resumeTransport(send)).toThrow("projection_transport_cancelled");
+    expect(f.transportState(send)).toBe("cancelled");
+    expect(f.deliveredKeys).toBe(0);
+    expect(f.eraseComplete()).toBe(true);
   });
 }

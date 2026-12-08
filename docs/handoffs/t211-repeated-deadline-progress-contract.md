@@ -182,19 +182,22 @@ generation with every candidate. It does not resolve an unversioned latest head.
 
 Before replica admission, a reader creates a bounded PG read pin on the chosen workspace
 publication token and scope incarnation. A token pin protects all generations visible at that
-snapshot while candidate selection runs. The candidate result narrows the pin to the exact
-generation set before the newest query, after which the broad token protection can be released.
-The newest query uses only those pinned `(scope_incarnation, generation)` pairs.
+snapshot. Candidate results add their exact generation set to the pin before the newest query, but
+the broad publication-token protection remains through every continuation page. This is necessary
+because a later candidate page at the same token can discover a generation absent from page one.
+The newest query uses only the exact pinned `(scope_incarnation, generation)` pairs returned on its
+page.
 
 The pin lives across pagination. A canonical cursor carries an opaque pin id, publication token,
 the scope-incarnation set (or its registry-bound digest), selected generation(s), query fingerprint,
 and position. Each page renews the same bounded pin before reading; it never resolves the current
 head again. The final page releases it, while a crashed client relies on its short expiry. GC first
-marks a retained generation
-`draining`, refuses new pins that would select it, and waits for every existing pin to release or
-expire before deleting rows or seals. Candidate, newest, and all continued pages therefore see one
-generation set. Pin count, lifetime, generations per pin, and renewals are capped; exceeding a cap
-fails before candidate selection.
+marks a retained generation `draining`. From that point, a fresh first-page pin whose token could
+select the generation is refused before candidate selection. A valid preexisting pin may renew and
+continue, and its broad token also protects retained generations not encountered on its first page.
+GC waits for every such pin to release or expire before deleting rows or seals. Candidate, newest,
+and all continued pages therefore see one snapshot. Pin count, lifetime, generations per pin, and
+renewals are capped; exceeding a cap fails before candidate selection.
 
 Erase and reset are stronger than ordinary drain. Under the shared PG scope lock they increment a
 monotonic `scope_incarnation`, publish a tombstone, revoke pins for the prior incarnation, and fence
@@ -203,14 +206,28 @@ run checkpoint, finalizer, head append, or retry CAS includes `(run_id, lease_no
 scope_incarnation, source_stamp)`. Late work can only touch an unselected old generation and cannot
 publish. Readers choose the greatest incarnation/epoch, with a tombstone winning a tie.
 
-Every page rechecks the authority incarnation/tombstone after its ClickHouse row selection. It then
-CASes the pin into a bounded `sending` lease before a response body is sent. Erase/reset under the
-scope lock refuses new sending leases, revokes idle pins, and waits for existing sending leases to
-finish or hit their hard deadline before its receipt is complete. If erase wins the CAS, the page
-returns no rows; if a page already owns the lease, erase completion waits for that earlier read to
-drain. Thus the lock/CAS is the read-versus-erase linearization point rather than a best-effort
-post-read check. Reset/recreation invalidates the cursor instead of mixing old and new output.
-Retention is only a physical-lifetime promise; it never makes a stale cursor or finalizer valid.
+Every page rechecks the authority incarnation/tombstone after its ClickHouse row selection. Before
+any selected bytes enter a runtime or platform response buffer, it registers a transport operation
+under the scope lock. That operation has exactly two authoritative terminal acknowledgments:
+
+- `flushed`: the guarded transport irrevocably handed the complete response to the client before
+  erase won the scope lock; or
+- `cancelled`: the transport proves that every queued/runtime/platform copy was destroyed and that
+  the operation can never resume or write another byte.
+
+Erase/reset under the scope lock refuses new pins and transport operations, revokes idle pins,
+signals cancellation to every open transport, and remains `pending` until each operation reports
+one of those terminal acknowledgments. A deadline may request/escalate cancellation, but expiry is
+not an acknowledgment and can never complete erase. A paused sender that wakes after cancellation
+must consult the transport operation and fail before touching its former bytes. No lease timeout,
+process death, or handler return is treated as proof that platform buffers are empty.
+
+This is a capability boundary, not behavior the current Hono return path is assumed to provide.
+Worker and Lambda generation reads stay disabled independently until their binding supplies a
+reviewed transport guard with authoritative flush/cancel acknowledgment. If either platform cannot
+supply one, erase remains pending for its unacknowledged operation and that generation-read path is
+not enabled. Reset/recreation invalidates the cursor instead of mixing old and new output. Retention
+is only a physical-lifetime promise; it never makes a stale cursor or finalizer valid.
 
 An in-place column addition to today's table is not enough: `generation` is absent from its
 `ORDER BY`, so `FINAL` would collapse generations. The additive target must either be a sibling
@@ -232,8 +249,9 @@ must preserve today's fallback semantics:
    the whole page fails. Deliberate byte/limit truncation remains allowed only after a complete
    candidate result has produced its cursor.
 3. A continuation renews the cursor's pin and reuses its publication/generation set. It never
-   performs an unpinned head lookup. Generation drain waits for the pin; erase/reset invalidates it
-   and wins the post-selection fence.
+   performs an unpinned head lookup. Its broad publication token remains pinned across pages. Drain
+   refuses fresh pins but allows an already valid continuation; erase/reset invalidates the pin and
+   wins the post-selection/transport fence.
 
 Failure is fail-closed and happens before a body is sent:
 
@@ -241,18 +259,21 @@ Failure is fail-closed and happens before a body is sent:
 |---|---|---|
 | authority, replica route, certificate, seal, count, or digest unavailable/mismatched | retryable `503 projection_replica_incomplete`; no candidate query | retryable `503` with the same cursor; no advancement |
 | pin cap or registry unavailable | retryable `503 projection_pin_unavailable`; no candidate query | retryable `503`; no advancement |
+| current snapshot intersects a draining generation | retryable `503 projection_generation_draining`; no fresh pin or candidate query | the existing valid pin may continue |
 | pin expired without an epoch change | `503` on the first-page attempt | `409 cursor_projection_expired`; restart required |
 | reset/recreation changed the incarnation | use the new admitted incarnation or retry | `409 cursor_projection_stale`; old rows are never returned |
 | erase tombstone wins before the post-read fence | erased/not-found response with no event rows | erased/not-found response; privacy overrides the pin |
 | candidate/newest loses a pinned generation despite a valid pin | retryable `503 projection_generation_missing`; record a contract violation | same; never return a subset |
+| runtime lacks an authoritative flush/cancel transport guard | generation path disabled; do not acquire a pin | generation cursors are not issued on that binding |
 
 An empty `200` is permitted only after successful admission at the requested publication token.
 Neither a certificate miss nor a missing generation can degrade to an empty/subset success.
 
 - session first and continued pages resolve one scoped head by any physical/canonical alias;
 - every page treats either legacy alias marker as owing during the compatibility period;
-- a session cursor binds the committed generation. A moved head or newly owed scope returns the
-  existing retry/restart class before a body is sent, rather than switching generations mid-page;
+- a session cursor binds the committed generation. An ordinary later head does not move the cursor;
+  a newly owed, erased, or reset scope returns the retry/restart class before a body is sent rather
+  than switching generations mid-page;
 - workspace candidate queries join only committed heads and exclude/refuse every owing scope on
   every page. Strict mode refuses marker-scan overflow; it cannot claim exactness with an incomplete
   exclusion set;
@@ -264,10 +285,10 @@ Neither a certificate miss nor a missing generation can degrade to an empty/subs
 - Output/digest facts keep their separate state and do not become complete merely because the
   transcript head moved.
 
-For workspace pagination, promotions between pages can change which complete generation is
-searched, as live data changes today. That may require an ordinary restart/deduplication policy,
-but every row returned is still from a sealed generation. A strict snapshot-across-pages promise
-would require a workspace snapshot token and is intentionally not claimed here.
+Workspace pagination is bound to the cursor's publication token. Promotions after that token do
+not change its head set, and the broad pin prevents collection of any generation visible at the
+token until the cursor finishes or expires. A new first-page request observes a newer token. Erase
+and reset still preempt the old cursor through the incarnation/tombstone fence.
 
 ## 6. Required interleaving tests
 
@@ -311,14 +332,19 @@ bun test src/session-read-api/__tests__/generation-visibility-contract.test.ts
 - a correctly certified empty generation returns an empty page, proving that emptiness is an
   admitted result rather than a lag heuristic;
 - GC requested between candidate and newest and again on a continuation cannot collect the pinned
-  generation; collection succeeds only after the terminal page releases the pin, and replaying the
+  generation. A fresh pin is refused after drain begins, while the already pinned continuation
+  succeeds. The broad token also blocks collection of an older retained generation absent from the
+  first page. Collection succeeds only after the terminal page releases the pin, and replaying the
   old cursor then fails;
 - reset between pages invalidates the cursor and a finalizer from the prior incarnation. Recreation
   publishes a new incarnation, serves only its generation, and permits later collection of the old
   retained generation;
 - erase between candidate and newest preempts the pin, prevents the newest read, and fences the
   old finalizer; erase after newest but before the response fence still returns no rows. Both
-  orderings run for both runtimes.
+  orderings run for both runtimes;
+- a Worker or Lambda sender pauses after selection for longer than its nominal deadline. Erase
+  requests cancellation but remains pending after expiry; when the stale sender resumes it is
+  refused, acknowledges cancellation, delivers zero keys, and only then lets erase complete.
 
 These are lifecycle-model tests, not evidence that the current Worker, Lambda, PG registry, or
 ClickHouse schema implements the contract.
@@ -347,9 +373,13 @@ Required decisions owned outside this branch:
    fixes amplification; it does not by itself make a scope converge.
 5. **Read-pin placement.** A bounded PG token/generation pin registry shared by Worker, Lambda, and
    GC, with renewal, expiry, drain, reset/erase preemption, observability, and abuse caps. A cursor
-   pin is availability state; only the bounded sending lease participates in erase linearization.
+   pin is availability state; it is not transport acknowledgment and cannot complete erase.
    This is an additive T749 reader/GC dependency and does not revise the already reviewed T748
    writer-checkpoint decisions in item 1.
+6. **Transport-guard placement.** Worker and Lambda need an independently reviewed boundary that
+   owns all response bytes until authoritative flush or cancellation acknowledgment. An operation
+   timeout only alerts/escalates. No generation-read flag may be enabled on a binding that cannot
+   provide this guard; erase receipts stay pending rather than assuming cleanup.
 
 Safe ordering is additive schema -> dual-read readers (generation path dormant) -> resumable writer
 dormant -> synthetic/shadow qualification -> separately approved activation. The writer refuses to
