@@ -131,9 +131,14 @@
  * under BACKLOG_OPS_BINDING_MAX_AGE_MS old, exactly one unexpired live-readback artifact) and hands the credential
  * step its created_at, updated_at and head sha as step outputs; the credential step reads stop_at from the downloaded
  * readback (its createdOn, the stopping version's deployment time), checked inside that run's lifetime and against
- * its commit (backlogOpsStopAt). The tool reads twice, at T0 = max(now, stop_at + BACKLOG_OPS_QUIET_SETTLE_MS) and at
- * T0 + quiet_seconds (default 600, 300..1800), each in one REPEATABLE READ READ ONLY transaction; its receipt is counts
- * only, keyed org_1..org_n, and the run is green only on summary.verdict "pass".
+ * its commit (backlogOpsStopAt). Before the tool starts and again after its read 2 the credential step proves the stop
+ * covers the scope and is still in force (admission-stop.ts: the live Worker's deployment and version are the
+ * readback's and its INGEST_HTTP_ADMISSION_STOPPED_ORGS names every scoped org, read with the dry environment's
+ * read-only Cloudflare token BACKLOG_OPS_CLOUDFLARE_READ_TOKEN; no later deploy-private-ingest-worker deploy). The tool
+ * reads twice, at T0 = max(now, stop_at + BACKLOG_OPS_QUIET_SETTLE_MS) and quiet_seconds (default 600, 300..1800) after
+ * read 1 completed, each in one REPEATABLE READ READ ONLY transaction followed by a LIST of each org's admission inbox
+ * (admission-quiet.ts); its receipt is counts only, keyed org_1..org_n, records stop_in_force, and the run is green
+ * only on summary.verdict "pass" with the stop still in force.
  */
 import { createHash } from "node:crypto";
 
@@ -219,7 +224,8 @@ export const BACKLOG_OPS_QUIET_DEFAULT_SECONDS = 600;
 export const BACKLOG_OPS_QUIET_MIN_SECONDS = 300;
 export const BACKLOG_OPS_QUIET_MAX_SECONDS = 1800;
 export const BACKLOG_OPS_QUIET_SETTLE_MS = 60_000;
-export const BACKLOG_OPS_QUIET_TIMEOUT = ["--statement-timeout-ms", "120000"] as const;
+/** 90 s: five statements per read, two reads, inside the tool's 15-minute slack (admission-quiet.ts budget). */
+export const BACKLOG_OPS_QUIET_TIMEOUT = ["--statement-timeout-ms", "90000"] as const;
 export const BACKLOG_OPS_STOP_WORKFLOW = ".github/workflows/deploy-private-ingest-worker.yml";
 /** deploy-private-ingest-worker.yml's run-name for a deploy (`private-ingest ${mode} ${sha}`). */
 export const backlogOpsStopRunName = (sha: string) => `private-ingest deploy ${sha}`;
@@ -227,6 +233,8 @@ export const backlogOpsStopRunName = (sha: string) => `private-ingest deploy ${s
 export const BACKLOG_OPS_STOP_READBACK_ARTIFACT = "private-ingest-readback";
 export const BACKLOG_OPS_STOP_READBACK_FILE = "private-ingest-readback.json";
 export const BACKLOG_OPS_STOP_READBACK_STATUS = "PRIVATE_INGEST_LIVE_READBACK_PASS";
+/** The dry environment's secret holding a read-only Cloudflare token (Workers Scripts: Read) for the live stop check. */
+export const BACKLOG_OPS_CLOUDFLARE_TOKEN_VAR = "BACKLOG_OPS_CLOUDFLARE_READ_TOKEN";
 
 const SHA40 = /^[0-9a-f]{40}$/u;
 const RUN_ID = /^[1-9][0-9]{0,19}$/u;
@@ -649,19 +657,38 @@ const ISO_TIME = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]
  * (backlog_ops_stop_readback_commit), and its `createdOn` (the live deployment's creation, the moment the stopping
  * version took all traffic) and `at` (the readback itself) inside the run's lifetime, createdOn <= at
  * (backlog_ops_stop_readback_window; `at` may trail the run's whole-second updated_at by under a second). A deploy that created no new deployment (its createdOn before the run) is
- * refused: bind the deploy that did. Anything else unreadable or misshapen refuses backlog_ops_stop_readback.
+ * refused: bind the deploy that did. Its deploymentId and versionId (UUIDs) are what the live stop must still be
+ * (admission-stop.ts checkLiveStop). Anything else unreadable or misshapen refuses backlog_ops_stop_readback.
  */
-export function backlogOpsStopAtFromReadback(raw: string, w: BacklogOpsStopWindow, now = Date.now()): number {
+export interface BacklogOpsStop { stopAtMs: number; deploymentId: string; versionId: string }
+export function backlogOpsStopAtFromReadback(raw: string, w: BacklogOpsStopWindow, now = Date.now()): BacklogOpsStop {
   let r: Record<string, any> | null;
   try { r = obj(JSON.parse(raw)); } catch { r = null; }
   if (!r || r.status !== BACKLOG_OPS_STOP_READBACK_STATUS || typeof r.createdOn !== "string" || !ISO_TIME.test(r.createdOn) ||
-      typeof r.at !== "string" || !ISO_TIME.test(r.at))
+      typeof r.at !== "string" || !ISO_TIME.test(r.at) || typeof r.deploymentId !== "string" || !ORG_UUID.test(r.deploymentId) ||
+      typeof r.versionId !== "string" || !ORG_UUID.test(r.versionId))
     refuse("backlog_ops_stop_readback");
   if (r.sourceCommit !== w.sha) refuse("backlog_ops_stop_readback_commit");
   const stopAt = Date.parse(r.createdOn), at = Date.parse(r.at);
   if (!Number.isSafeInteger(stopAt) || !Number.isSafeInteger(at)) refuse("backlog_ops_stop_readback");
   if (stopAt < w.createdMs || stopAt > at || at >= w.updatedMs + GITHUB_TIME_GRANULARITY_MS || stopAt >= now) refuse("backlog_ops_stop_readback_window");
-  return stopAt;
+  return { stopAtMs: stopAt, deploymentId: r.deploymentId, versionId: r.versionId };
+}
+
+/**
+ * The read-only Cloudflare token for the live stop check (admission-quiet-dry only; the workflow passes the dry
+ * environment's secret BACKLOG_OPS_CLOUDFLARE_READ_TOKEN to the credential step for that mode alone, never to the
+ * tool). Missing or misshapen refuses backlog_ops_stop_live_token; any other mode must see it empty
+ * (backlog_ops_stop_live_token_unexpected). The value is never in an error.
+ */
+export function backlogOpsCloudflareToken(env: Record<string, string | undefined>, d: Pick<BacklogOpsDispatch, "mode">): string | null {
+  const raw = (env[BACKLOG_OPS_CLOUDFLARE_TOKEN_VAR] ?? "").trim();
+  if (!isAdmissionQuiet(d.mode)) {
+    if (raw !== "") refuse("backlog_ops_stop_live_token_unexpected");
+    return null;
+  }
+  if (!/^[A-Za-z0-9_-]{20,200}$/u.test(raw)) refuse("backlog_ops_stop_live_token");
+  return raw;
 }
 
 /** Fixed argv for the tool: the scope's validated orgs only, never a checkpoint, a start key or an unvalidated value. */
@@ -700,7 +727,7 @@ export function backlogOpsToolArgs(d: BacklogOpsDispatch, t: BacklogOpsTarget, s
     if (scope.orgs === null || scope.orgs.length === 0 || scope.orgs.length > BACKLOG_OPS_MAX_ORGS) refuse("backlog_ops_admission_scope");
     const q = d.quietSeconds;
     if (!Number.isSafeInteger(q) || q! < BACKLOG_OPS_QUIET_MIN_SECONDS || q! > BACKLOG_OPS_QUIET_MAX_SECONDS) refuse("backlog_ops_quiet_seconds");
-    return { script: "scripts/admission-quiet.ts", args: ["--dry-run", "--stop-at-ms", String(stopAtMs), "--quiet-seconds", String(q),
+    return { script: "scripts/admission-quiet.ts", args: ["--dry-run", "--bucket", t.bucket, "--region", t.region, "--stop-at-ms", String(stopAtMs), "--quiet-seconds", String(q),
       ...BACKLOG_OPS_QUIET_TIMEOUT, ...scope.orgs.flatMap((o) => ["--org", o])], needsDb: true };
   }
   if (tool === "verify") {
@@ -791,8 +818,21 @@ export interface BacklogOpsReceipt {
   bound_runs?: { backfill: string; full: string };
   /** admission-quiet-dry only: the deploy-private-ingest-worker run its stop_at came from (a run id, digits only). */
   stop_deploy_run?: string;
+  /**
+   * admission-quiet-dry only: whether the live stop still covered the scope after read 2 (admission-stop.ts), and the
+   * fixed refusal code when not. False makes the run fail whatever the tool's verdict.
+   */
+  stop_in_force?: boolean;
+  stop_refused?: string;
   exitCode: number;
   summary: unknown;
+}
+
+/** admission-quiet-dry: the after-read-2 stop check's outcome bound into the receipt (null: it held). */
+export function backlogOpsWithStopInForce(r: BacklogOpsReceipt, refusal: string | null): BacklogOpsReceipt {
+  if (!isAdmissionQuiet(r.mode)) refuse("backlog_ops_stop_unexpected");
+  if (refusal !== null && !/^backlog_ops_[a-z0-9_]{1,40}$/u.test(refusal)) refusal = "backlog_ops_stop_live_failed";
+  return { ...r, stop_in_force: refusal === null, ...(refusal === null ? {} : { stop_refused: refusal }), exitCode: refusal === null ? r.exitCode : (r.exitCode || 1) };
 }
 
 /** Parse the tool's last stdout line into a counts-only receipt (or a refused one). */

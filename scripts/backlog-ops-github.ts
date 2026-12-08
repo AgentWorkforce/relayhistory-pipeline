@@ -41,9 +41,11 @@
  * main, dispatched (any attempt) by a pinned dispatcher, under BACKLOG_OPS_BINDING_MAX_AGE_MS old, with exactly one
  * unexpired live-readback artifact (the workflow downloads it). The gate writes that run's created_at, updated_at and
  * head sha as the step outputs `stop_run_created_ms`, `stop_run_updated_ms` and `stop_run_sha`, the window the
- * credential step checks the readback's createdOn (stop_at) against; none of them is ever an input.
+ * credential step checks the readback's createdOn (stop_at) against; none of them is ever an input. It also refuses
+ * when a later deploy of that workflow succeeded or is still running (backlog_ops_stop_later_deploy; admission-stop.ts).
  */
 import { appendFileSync } from "node:fs";
+import { requireNoLaterStopDeploy } from "../src/session-ingest/admission-stop.ts";
 import { PRIVATE_INGEST_RELEASE } from "../src/session-ingest/private-ingest-release.ts";
 import { SCHEMA_RELEASE as S } from "../src/hoopdb/schema-release-contract.ts";
 import {
@@ -174,6 +176,8 @@ async function stopDeployWindow(get: Get, base: string, runId: string, now: numb
   const named = (artifacts.artifacts ?? []).filter((a: Obj) => a.name === BACKLOG_OPS_STOP_READBACK_ARTIFACT);
   if (artifacts.total_count !== artifacts.artifacts?.length || named.length !== 1 || named[0].expired !== false)
     refuse("backlog_ops_gate_stop_artifact");
+  // Still the latest deploy (the credential step re-checks this, and the live Worker, before and after the reads).
+  await requireNoLaterStopDeploy(get, S.repository, runId, created);
   return { createdMs: created, updatedMs: updated, sha: stop.head_sha as string };
 }
 
