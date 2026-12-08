@@ -2118,6 +2118,9 @@
     "sessions.staged_facts_whole_v1(bigint)": [
       "<owner>:EXECUTE"
     ],
+    "sessions.summary_erase_statement_gate()": [
+      "<owner>:EXECUTE"
+    ],
     "sessions.summary_publish_v1(jsonb)": [
       "<owner>:EXECUTE",
       "service_role:EXECUTE"

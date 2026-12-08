@@ -2,7 +2,7 @@
 -- docs/design/operator-erase-summary-workers.md, rev 6). Source only; applying it needs the owner's OK.
 --
 -- 1. Statement gates. session_summaries and session_verdicts get the same BEFORE STATEMENT gate as
---    session_index and session_directory (050010 ingest_erase_fence_index_lock: GLOBAL (961996,50000)
+--    session_index and session_directory (the 050010 ingest_erase_fence_index_lock rule, in its own function here: GLOBAL (961996,50000)
 --    SHARED before any row lock, 40001 outside READ COMMITTED once an erase has happened). Every writer,
 --    of any image, then serializes with erase admission (EXCLUSIVE), and the existing row guard
 --    (operator_erase_metadata_guard) refuses its row after the fence. A summary or verdict INSERT can no
@@ -16,17 +16,27 @@
 -- Nothing here takes a lock across object I/O: the fence check is a plain read, and Bob calls it under its
 -- own summary lock. The eraser takes that same summary lock before it installs the sentinel.
 
-DO $gates$ BEGIN
- IF to_regprocedure('sessions.ingest_erase_fence_index_lock()') IS NULL THEN RETURN;END IF;
- IF NOT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid='sessions.session_summaries'::regclass AND tgname='ingest_erase_fence_summary_lock') THEN
-  CREATE TRIGGER ingest_erase_fence_summary_lock BEFORE INSERT OR UPDATE OR DELETE ON sessions.session_summaries
-   FOR EACH STATEMENT EXECUTE FUNCTION sessions.ingest_erase_fence_index_lock();
+-- Its own gate function (not 050010's ingest_erase_fence_index_lock), so 050010's rollback never depends on this
+-- step: the same GLOBAL SHARED acquisition and the same 40001 rule, with the epoch looked up dynamically.
+CREATE FUNCTION sessions.summary_erase_statement_gate() RETURNS trigger
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $summary_gate$
+DECLARE v_called boolean;
+BEGIN
+ PERFORM pg_advisory_xact_lock_shared(961996,50000);
+ IF current_setting('transaction_isolation')<>'read committed'
+  AND to_regclass('sessions.session_erasure_writer_epoch') IS NOT NULL THEN
+  EXECUTE 'SELECT is_called FROM sessions.session_erasure_writer_epoch' INTO v_called;
+  IF v_called THEN
+   RAISE EXCEPTION USING ERRCODE='40001',MESSAGE='operator erase: writer requires a fresh read-committed snapshot';
+  END IF;
  END IF;
- IF NOT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid='sessions.session_verdicts'::regclass AND tgname='ingest_erase_fence_verdict_lock') THEN
-  CREATE TRIGGER ingest_erase_fence_verdict_lock BEFORE INSERT OR UPDATE OR DELETE ON sessions.session_verdicts
-   FOR EACH STATEMENT EXECUTE FUNCTION sessions.ingest_erase_fence_index_lock();
- END IF;
-END $gates$;
+ RETURN NULL;
+END $summary_gate$;
+REVOKE ALL ON FUNCTION sessions.summary_erase_statement_gate() FROM PUBLIC, anon, authenticated, service_role;
+CREATE TRIGGER ingest_erase_fence_summary_lock BEFORE INSERT OR UPDATE OR DELETE ON sessions.session_summaries
+ FOR EACH STATEMENT EXECUTE FUNCTION sessions.summary_erase_statement_gate();
+CREATE TRIGGER ingest_erase_fence_verdict_lock BEFORE INSERT OR UPDATE OR DELETE ON sessions.session_verdicts
+ FOR EACH STATEMENT EXECUTE FUNCTION sessions.summary_erase_statement_gate();
 
 -- The read path for current code. Owner rights (not security_invoker), so it reads past the cutover.
 -- RLS: the owner is not subject to the table's policies, as for every other definer read here.
