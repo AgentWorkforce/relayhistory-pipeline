@@ -122,6 +122,18 @@
  * --catchup-created-ms, and on stdin the catch-up receipt's fingerprint, the revision entries the FULL and the catch-up
  * merged, and the sweeper expectation. It is
  * a ledger tool (it reads the revision shards through the routed ledger store).
+ *
+ * admission-quiet-dry (scripts/admission-quiet.ts, src/session-ingest/admission-quiet.ts) is a DRY-ONLY mode: the
+ * read-only proof that a scope of 1–64 orgs has drained after its ingest-admission stop, before the catch-up of the
+ * direct-S3 chain (docs/backlog-ops-workflow.md "Admission quiet (admission-quiet-dry)"). It binds no backlog-ops run
+ * and no confirmation; it names the deploy-private-ingest-worker run that stopped admission (stop_deploy_run, a run
+ * id, never a typed time). The gate checks that run from the GitHub API (that workflow, main, a successful deploy,
+ * under BACKLOG_OPS_BINDING_MAX_AGE_MS old, exactly one unexpired live-readback artifact) and hands the credential
+ * step its created_at, updated_at and head sha as step outputs; the credential step reads stop_at from the downloaded
+ * readback (its createdOn, the stopping version's deployment time), checked inside that run's lifetime and against
+ * its commit (backlogOpsStopAt). The tool reads twice, at T0 = max(now, stop_at + BACKLOG_OPS_QUIET_SETTLE_MS) and at
+ * T0 + quiet_seconds (default 600, 300..1800), each in one REPEATABLE READ READ ONLY transaction; its receipt is counts
+ * only, keyed org_1..org_n, and the run is green only on summary.verdict "pass".
  */
 import { createHash } from "node:crypto";
 
@@ -140,7 +152,7 @@ export const BACKLOG_OPS_WORKFLOW = ".github/workflows/backlog-ops.yml";
 export const BACKLOG_OPS_MODES = [
   "backfill-dry", "backfill-execute", "export-dry", "export-execute", "drain-dry", "drain-execute", "presence-dry",
   "backfill-refresh-dry", "backfill-refresh-execute", "backfill-catchup-dry", "backfill-catchup-execute",
-  "marker-dry", "marker-execute", "verify-dry",
+  "marker-dry", "marker-execute", "verify-dry", "admission-quiet-dry",
 ] as const;
 export type BacklogOpsMode = (typeof BACKLOG_OPS_MODES)[number];
 /** The backfill's fences+ownership refresh (its tool is `backfill`; see the header). */
@@ -149,6 +161,8 @@ export const isRefresh = (mode: BacklogOpsMode) => mode.startsWith("backfill-ref
 export const isCatchup = (mode: BacklogOpsMode) => mode.startsWith("backfill-catchup-");
 /** The no-hold fence-authority marker (its tool is `marker`; see the header). */
 export const isMarker = (mode: BacklogOpsMode) => mode.startsWith("marker-");
+/** The admission-quiet proof (dry only; its tool is `admission`; see the header). */
+export const isAdmissionQuiet = (mode: BacklogOpsMode) => mode === "admission-quiet-dry";
 /** A marker without either backfill binding must independently prove the whole scope has an empty SQL ledger. */
 export const isEmptyLedgerMarker = (d: Pick<BacklogOpsDispatch, "mode" | "backfillRun" | "fullBackfillRun">) =>
   isMarker(d.mode) && d.backfillRun === null && d.fullBackfillRun === null;
@@ -163,12 +177,12 @@ export const BACKLOG_OPS_FINGERPRINT_FIELDS = [
   "revisions_count", "revisions_max_updated_ms", "revisions_hash", "ownership_count", "ownership_hash",
   "slots_owned_count", "slots_revision_sum", "slots_hash",
 ] as const;
-export type BacklogOpsTool = "backfill" | "export" | "drain" | "presence" | "marker" | "verify";
+export type BacklogOpsTool = "backfill" | "export" | "drain" | "presence" | "marker" | "verify" | "admission";
 /**
  * Tools with a dry mode only: no `<tool>-execute` exists, is accepted or can be enabled. `verify` is the drain's
  * read-only record-level proof (scripts/buffered-drain.ts --verify): it writes nothing, so it has no execute.
  */
-export const BACKLOG_OPS_DRY_ONLY_TOOLS: readonly BacklogOpsTool[] = ["presence", "verify"];
+export const BACKLOG_OPS_DRY_ONLY_TOOLS: readonly BacklogOpsTool[] = ["presence", "verify", "admission"];
 /** A dry-only tool's execute: `backlog_ops_<tool>_dry_only` (presence's code unchanged). */
 const dryOnlyCode = (tool: string) => `backlog_ops_${tool}_dry_only`;
 /** The receipt artifact of every run (retention 30 days) and its single file. */
@@ -196,6 +210,23 @@ export const BACKLOG_OPS_MIN_SESSION_REMAINING_MS = 5 * 60 * 60 * 1000;
 export const BACKLOG_OPS_MAX_OBJECTS_CEILING = 1_000_000;
 /** slot_pace_ms's ceiling (ms): upload-fence-backfill.ts SLOT_PACE_MAX_MS. */
 export const BACKLOG_OPS_SLOT_PACE_MAX_MS = 5_000;
+
+/**
+ * admission-quiet-dry (header): quiet_seconds bounds and default, the settle margin after the stop before read 1, the
+ * per-statement timeout of its reads, and the stop deploy's workflow, run-name and readback artifact.
+ */
+export const BACKLOG_OPS_QUIET_DEFAULT_SECONDS = 600;
+export const BACKLOG_OPS_QUIET_MIN_SECONDS = 300;
+export const BACKLOG_OPS_QUIET_MAX_SECONDS = 1800;
+export const BACKLOG_OPS_QUIET_SETTLE_MS = 60_000;
+export const BACKLOG_OPS_QUIET_TIMEOUT = ["--statement-timeout-ms", "120000"] as const;
+export const BACKLOG_OPS_STOP_WORKFLOW = ".github/workflows/deploy-private-ingest-worker.yml";
+/** deploy-private-ingest-worker.yml's run-name for a deploy (`private-ingest ${mode} ${sha}`). */
+export const backlogOpsStopRunName = (sha: string) => `private-ingest deploy ${sha}`;
+/** deploy-private-ingest-worker.yml's readback artifact and its one file (scripts/private-ingest-ci.ts readback). */
+export const BACKLOG_OPS_STOP_READBACK_ARTIFACT = "private-ingest-readback";
+export const BACKLOG_OPS_STOP_READBACK_FILE = "private-ingest-readback.json";
+export const BACKLOG_OPS_STOP_READBACK_STATUS = "PRIVATE_INGEST_LIVE_READBACK_PASS";
 
 const SHA40 = /^[0-9a-f]{40}$/u;
 const RUN_ID = /^[1-9][0-9]{0,19}$/u;
@@ -274,6 +305,13 @@ export interface BacklogOpsDispatch {
    * (`verified`). Absent or false: argv, receipt and confirmation byte-identical to before.
    */
   verifyAfter?: boolean;
+  /**
+   * admission-quiet-dry only (BACKLOG_OPS_STOP_DEPLOY_RUN, input stop_deploy_run; required): the
+   * deploy-private-ingest-worker run whose live readback dates the admission stop. Absent on every other mode.
+   */
+  stopDeployRun?: string;
+  /** admission-quiet-dry only (BACKLOG_OPS_QUIET_SECONDS, input quiet_seconds): default 600, 300..1800. */
+  quietSeconds?: number;
   confirmation: string;
 }
 
@@ -300,11 +338,13 @@ export function backlogOpsDispatch(
   const mode = env.BACKLOG_OPS_MODE ?? "", sha = env.BACKLOG_OPS_SHA ?? "";
   // A dry-only tool's execute is not a mode: refused with its own code, before the dormant switch is even read.
   for (const t of BACKLOG_OPS_DRY_ONLY_TOOLS) if (mode === `${t}-execute`) refuse(dryOnlyCode(t));
+  if (mode === "admission-quiet-execute") refuse(dryOnlyCode("admission"));
   const dryRun = env.BACKLOG_OPS_DRY_RUN ?? "", backfillRun = env.BACKLOG_OPS_BACKFILL_RUN ?? "",
     exportRun = env.BACKLOG_OPS_EXPORT_RUN ?? "", maxObjects = env.BACKLOG_OPS_MAX_OBJECTS ?? "",
     fullBackfillRun = env.BACKLOG_OPS_FULL_BACKFILL_RUN ?? "", confirmation = env.BACKLOG_OPS_CONFIRMATION ?? "",
     slotsReadRaw = env.BACKLOG_OPS_SLOTS_READ ?? "", slotPaceRaw = env.BACKLOG_OPS_SLOT_PACE_MS ?? "",
-    rematerializeRaw = env.BACKLOG_OPS_REMATERIALIZE ?? "", verifyAfterRaw = env.BACKLOG_OPS_VERIFY_AFTER ?? "";
+    rematerializeRaw = env.BACKLOG_OPS_REMATERIALIZE ?? "", verifyAfterRaw = env.BACKLOG_OPS_VERIFY_AFTER ?? "",
+    stopDeployRaw = env.BACKLOG_OPS_STOP_DEPLOY_RUN ?? "", quietRaw = env.BACKLOG_OPS_QUIET_SECONDS ?? "";
   if (!(BACKLOG_OPS_MODES as readonly string[]).includes(mode) || !SHA40.test(sha)) refuse("backlog_ops_inputs");
   const m = mode as BacklogOpsMode, tool = toolOf(m), execute = isExecute(m);
   if (execute && enabled !== true) refuse("backlog_ops_dormant");
@@ -337,6 +377,13 @@ export function backlogOpsDispatch(
   // "on" (exactly) or empty; "on" only for drain-execute, and never with a bounded drain.
   if (!(verifyAfterRaw === "" || (verifyAfterRaw === "on" && m === "drain-execute" && budget === null))) refuse("backlog_ops_verify_after");
   const verifyAfter = verifyAfterRaw === "on";
+  // admission-quiet-dry: the stop deploy's run id (required; digits only, so never a typed time) and the quiet window
+  // (digits, 300..1800; empty = 600). Every other mode must leave both empty.
+  const quiet = isAdmissionQuiet(m);
+  if (quiet ? !RUN_ID.test(stopDeployRaw) : stopDeployRaw !== "") refuse("backlog_ops_stop_deploy_run");
+  if (quietRaw !== "" && (!quiet || !/^[1-9][0-9]{2,3}$/u.test(quietRaw) || Number(quietRaw) < BACKLOG_OPS_QUIET_MIN_SECONDS ||
+      Number(quietRaw) > BACKLOG_OPS_QUIET_MAX_SECONDS))
+    refuse("backlog_ops_quiet_seconds");
   const runs = [dryRun, backfillRun, exportRun, fullBackfillRun].filter((r) => r !== "");
   if (new Set(runs).size !== runs.length) refuse("backlog_ops_bindings");
   // marker-execute: the ATTEST clause's scope id, read from the confirmation (the gate has no scope secret); the whole
@@ -349,7 +396,8 @@ export function backlogOpsDispatch(
   }
   const d: BacklogOpsDispatch = { mode: m, sha, dryRun: execute ? dryRun : null, backfillRun: wantsBackfill ? backfillRun : null,
     exportRun: wantsExport ? exportRun : null, fullBackfillRun: fullBackfillRun === "" ? null : fullBackfillRun, maxObjects: budget, slotsRead, slotPaceMs,
-    attestScope, confirmation, ...(rematerialize ? { rematerialize: true } : {}), ...(verifyAfter ? { verifyAfter: true } : {}) };
+    attestScope, confirmation, ...(rematerialize ? { rematerialize: true } : {}), ...(verifyAfter ? { verifyAfter: true } : {}),
+    ...(quiet ? { stopDeployRun: stopDeployRaw, quietSeconds: quietRaw === "" ? BACKLOG_OPS_QUIET_DEFAULT_SECONDS : Number(quietRaw) } : {}) };
   if (execute ? confirmation !== backlogOpsConfirmation(d) : confirmation !== "") refuse("backlog_ops_confirmation");
   return d;
 }
@@ -399,8 +447,9 @@ export const BACKLOG_OPS_LEDGER_TOOLS: readonly BacklogOpsTool[] = ["backfill", 
  * own). No endpoint is ever passed (AWS S3).
  */
 export function backlogOpsLedgerEnv(d: Pick<BacklogOpsDispatch, "mode">, ledger: BacklogOpsLedgerTarget | null): Record<string, string> {
-  // The presence tool reads no S3 at all: its environment stays exactly the allowlist plus the session.
-  if (toolOf(d.mode) === "presence") return {};
+  // The presence and admission-quiet tools read no S3 at all: their environment stays exactly the allowlist (plus
+  // presence's session on stdin).
+  if (toolOf(d.mode) === "presence" || toolOf(d.mode) === "admission") return {};
   return {
     INGEST_LEDGER_HOME_GUARD: "on",
     ...(ledger && BACKLOG_OPS_LEDGER_TOOLS.includes(toolOf(d.mode)) ? { INGEST_LEDGER_BUCKET: ledger.bucket, INGEST_LEDGER_REGION: ledger.region } : {}),
@@ -570,10 +619,59 @@ export function backlogOpsRearm(env: Record<string, string | undefined>, d: Pick
   return { namespace: v.BACKLOG_OPS_REARM_NAMESPACE, cronJobName: v.BACKLOG_OPS_REARM_CRONJOB, imageDigests: digests, maxAgeMs: Number(age) * 1000 };
 }
 
+/**
+ * The stop deploy's window (admission-quiet-dry only): the gate's step outputs from the GitHub API, never dispatch
+ * inputs. BACKLOG_OPS_STOP_RUN_CREATED_MS and BACKLOG_OPS_STOP_RUN_UPDATED_MS (epoch ms, created < updated <= now) and
+ * BACKLOG_OPS_STOP_RUN_SHA (its head sha). Every other mode refuses any of them set (backlog_ops_stop_unexpected).
+ */
+export interface BacklogOpsStopWindow { createdMs: number; updatedMs: number; sha: string }
+const STOP_VARS = ["BACKLOG_OPS_STOP_RUN_CREATED_MS", "BACKLOG_OPS_STOP_RUN_UPDATED_MS", "BACKLOG_OPS_STOP_RUN_SHA"] as const;
+const EPOCH_MS = /^[1-9][0-9]{0,15}$/u;
+export function backlogOpsStopWindow(env: Record<string, string | undefined>, d: Pick<BacklogOpsDispatch, "mode">, now = Date.now()): BacklogOpsStopWindow | null {
+  const v = Object.fromEntries(STOP_VARS.map((k) => [k, env[k] ?? ""])) as Record<(typeof STOP_VARS)[number], string>;
+  if (!isAdmissionQuiet(d.mode)) {
+    if (STOP_VARS.some((k) => v[k] !== "")) refuse("backlog_ops_stop_unexpected");
+    return null;
+  }
+  const created = v.BACKLOG_OPS_STOP_RUN_CREATED_MS, updated = v.BACKLOG_OPS_STOP_RUN_UPDATED_MS;
+  if (!EPOCH_MS.test(created) || !EPOCH_MS.test(updated) || !SHA40.test(v.BACKLOG_OPS_STOP_RUN_SHA) ||
+      !Number.isSafeInteger(Number(created)) || !Number.isSafeInteger(Number(updated)) || !(Number(created) < Number(updated)) || Number(updated) > now)
+    refuse("backlog_ops_stop_window");
+  return { createdMs: Number(created), updatedMs: Number(updated), sha: v.BACKLOG_OPS_STOP_RUN_SHA };
+}
+
+/** GitHub run times are whole seconds (truncated); the readback's are milliseconds. */
+const GITHUB_TIME_GRANULARITY_MS = 1000;
+const ISO_TIME = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$/u;
+/**
+ * stop_at (epoch ms) from the stop deploy's downloaded live readback (scripts/private-ingest-ci.ts readback, artifact
+ * BACKLOG_OPS_STOP_READBACK_ARTIFACT): its `status` the readback pass, its `sourceCommit` the run's head sha
+ * (backlog_ops_stop_readback_commit), and its `createdOn` (the live deployment's creation, the moment the stopping
+ * version took all traffic) and `at` (the readback itself) inside the run's lifetime, createdOn <= at
+ * (backlog_ops_stop_readback_window; `at` may trail the run's whole-second updated_at by under a second). A deploy that created no new deployment (its createdOn before the run) is
+ * refused: bind the deploy that did. Anything else unreadable or misshapen refuses backlog_ops_stop_readback.
+ */
+export function backlogOpsStopAtFromReadback(raw: string, w: BacklogOpsStopWindow, now = Date.now()): number {
+  let r: Record<string, any> | null;
+  try { r = obj(JSON.parse(raw)); } catch { r = null; }
+  if (!r || r.status !== BACKLOG_OPS_STOP_READBACK_STATUS || typeof r.createdOn !== "string" || !ISO_TIME.test(r.createdOn) ||
+      typeof r.at !== "string" || !ISO_TIME.test(r.at))
+    refuse("backlog_ops_stop_readback");
+  if (r.sourceCommit !== w.sha) refuse("backlog_ops_stop_readback_commit");
+  const stopAt = Date.parse(r.createdOn), at = Date.parse(r.at);
+  if (!Number.isSafeInteger(stopAt) || !Number.isSafeInteger(at)) refuse("backlog_ops_stop_readback");
+  if (stopAt < w.createdMs || stopAt > at || at >= w.updatedMs + GITHUB_TIME_GRANULARITY_MS || stopAt >= now) refuse("backlog_ops_stop_readback_window");
+  return stopAt;
+}
+
 /** Fixed argv for the tool: the scope's validated orgs only, never a checkpoint, a start key or an unvalidated value. */
 export function backlogOpsToolArgs(d: BacklogOpsDispatch, t: BacklogOpsTarget, scope: BacklogOpsScope = { orgs: null, id: BACKLOG_OPS_SCOPE_ALL },
-  revisionsSinceMs: number | null = null, noHeadParity: BacklogOpsNoHeadParity | null = null, catchupCreatedMs: number | null = null): { script: string; args: string[]; needsDb: boolean } {
+  revisionsSinceMs: number | null = null, noHeadParity: BacklogOpsNoHeadParity | null = null, catchupCreatedMs: number | null = null,
+  stopAtMs: number | null = null): { script: string; args: string[]; needsDb: boolean } {
   const tool = toolOf(d.mode), execute = isExecute(d.mode);
+  // stop_at reaches the admission-quiet tool only (backlogOpsStopAtFromReadback), and that tool always gets one.
+  if (!isAdmissionQuiet(d.mode) && stopAtMs !== null) refuse("backlog_ops_stop_unexpected");
+  if (isAdmissionQuiet(d.mode) && (stopAtMs === null || !Number.isSafeInteger(stopAtMs) || stopAtMs < 1)) refuse("backlog_ops_stop_readback");
   // Path B reaches the export only (its orgs on stdin, backlogOpsChildSpawn; its age here).
   if (noHeadParity !== null && tool !== "export") refuse("backlog_ops_no_head_parity_unexpected");
   // A catch-up needs its t (backlogOpsRevisionsSince); nothing else passes one.
@@ -595,6 +693,16 @@ export function backlogOpsToolArgs(d: BacklogOpsDispatch, t: BacklogOpsTarget, s
       ...scope.orgs.flatMap((o) => ["--org", o])], needsDb: true };
   }
   if (catchupCreatedMs !== null) refuse("backlog_ops_catchup_created");
+  if (tool === "admission") {
+    // Dry only, read-only, no bucket, region or key (it reads no S3): stop_at, the quiet window, the per-statement
+    // timeout and the scope's 1-64 orgs (sorted by backlogOpsScope; the receipt keys them org_1..org_n in that order).
+    if (execute || !isAdmissionQuiet(d.mode)) refuse(dryOnlyCode("admission"));
+    if (scope.orgs === null || scope.orgs.length === 0 || scope.orgs.length > BACKLOG_OPS_MAX_ORGS) refuse("backlog_ops_admission_scope");
+    const q = d.quietSeconds;
+    if (!Number.isSafeInteger(q) || q! < BACKLOG_OPS_QUIET_MIN_SECONDS || q! > BACKLOG_OPS_QUIET_MAX_SECONDS) refuse("backlog_ops_quiet_seconds");
+    return { script: "scripts/admission-quiet.ts", args: ["--dry-run", "--stop-at-ms", String(stopAtMs), "--quiet-seconds", String(q),
+      ...BACKLOG_OPS_QUIET_TIMEOUT, ...scope.orgs.flatMap((o) => ["--org", o])], needsDb: true };
+  }
   if (tool === "verify") {
     // Read-only, no key, no budget: the drain tool's own --verify mode over the scope's orgs (every org when unscoped).
     if (execute) refuse(dryOnlyCode("verify"));
@@ -681,6 +789,8 @@ export interface BacklogOpsReceipt {
   verified?: boolean;
   /** Marker modes only: the catch-up and FULL runs this run bound (a marker-execute must bind exactly its dry's pair). */
   bound_runs?: { backfill: string; full: string };
+  /** admission-quiet-dry only: the deploy-private-ingest-worker run its stop_at came from (a run id, digits only). */
+  stop_deploy_run?: string;
   exitCode: number;
   summary: unknown;
 }
@@ -702,8 +812,10 @@ export function backlogOpsReceipt(d: BacklogOpsDispatch, run: string, exitCode: 
   // A run whose job IS a proof (verify-dry, or drain-execute with verify_after) succeeds only on an affirmative
   // verify.ok === true in the tool's summary. Anything else (no summary, an unparsed one, no verify field, ok false or
   // not a boolean) is a failed run whatever the child's exit code, and the receipt records that effective exit.
-  const proofRun = toolOf(d.mode) === "verify" || (d.verifyAfter === true && d.mode === "drain-execute");
-  const proven = obj(obj(summary)?.verify)?.ok === true;
+  // admission-quiet-dry is a proof too: green only on an affirmative summary.verdict "pass".
+  const quiet = isAdmissionQuiet(d.mode);
+  const proofRun = toolOf(d.mode) === "verify" || (d.verifyAfter === true && d.mode === "drain-execute") || quiet;
+  const proven = quiet ? obj(summary)?.verdict === "pass" : obj(obj(summary)?.verify)?.ok === true;
   const effectiveExit = proofRun && !proven && exitCode === 0 ? 1 : exitCode;
   // Unset: no field at all, so the receipt is byte-identical to one from before Path B.
   return { contract: BACKLOG_OPS_RECEIPT_CONTRACT, mode: d.mode, sha: d.sha, run, scope, ledger,
@@ -713,7 +825,8 @@ export function backlogOpsReceipt(d: BacklogOpsDispatch, run: string, exitCode: 
     // The post-drain proof's verdict, bound into the drain's own receipt: true only when the summary's verify.ok is.
     ...(d.verifyAfter === true && d.mode === "drain-execute" ? { verify_after: true as const, verified: proven } : {}),
     // The marker's bound pair (run ids, digits only), so its execute can require the same pair.
-    ...(isMarker(d.mode) && d.backfillRun && d.fullBackfillRun ? { bound_runs: { backfill: d.backfillRun, full: d.fullBackfillRun } } : {}), exitCode: effectiveExit, summary };
+    ...(isMarker(d.mode) && d.backfillRun && d.fullBackfillRun ? { bound_runs: { backfill: d.backfillRun, full: d.fullBackfillRun } } : {}),
+    ...(quiet && d.stopDeployRun !== undefined && RUN_ID.test(d.stopDeployRun) ? { stop_deploy_run: d.stopDeployRun } : {}), exitCode: effectiveExit, summary };
 }
 
 const obj = (v: unknown): Record<string, any> | null => (v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, any> : null);
@@ -728,8 +841,9 @@ const obj = (v: unknown): Record<string, any> | null => (v && typeof v === "obje
 export type BacklogOpsBindingKind = "dry" | "backfill" | "full" | "export";
 export function checkBoundReceipt(raw: string, expect: { mode: BacklogOpsMode; sha: string; run: string; scope?: string; kind?: BacklogOpsBindingKind; exact?: boolean; ledger?: string;
   noHeadParity?: string; boundRuns?: { backfill: string; full: string }; rematerialize?: boolean; markerScopeSize?: number }): void {
-  // A presence receipt never feeds an execute (presence binds nothing and nothing binds it).
+  // A presence or admission-quiet receipt never feeds an execute (they bind nothing and nothing binds them).
   if (toolOf(expect.mode) === "presence") refuse("backlog_ops_bound_presence_receipt");
+  if (toolOf(expect.mode) === "admission") refuse("backlog_ops_bound_admission_receipt");
   let r: Record<string, any> | null;
   try { r = obj(JSON.parse(raw)); } catch { r = null; }
   if (!r || r.contract !== BACKLOG_OPS_RECEIPT_CONTRACT || r.mode !== expect.mode || r.sha !== expect.sha ||
@@ -830,7 +944,7 @@ export function checkBoundReceipt(raw: string, expect: { mode: BacklogOpsMode; s
 export interface BacklogOpsBinding { run: string; mode: BacklogOpsMode; kind: BacklogOpsBindingKind; altMode?: BacklogOpsMode }
 export function backlogOpsBindings(d: BacklogOpsDispatch): BacklogOpsBinding[] {
   const tool = toolOf(d.mode), out: BacklogOpsBinding[] = [];
-  if (tool === "presence") {
+  if (tool === "presence" || tool === "admission") {
     if (d.dryRun || d.backfillRun || d.exportRun || d.fullBackfillRun) refuse("backlog_ops_bindings");
     return out;
   }

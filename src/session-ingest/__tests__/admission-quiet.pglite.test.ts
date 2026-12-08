@@ -1,0 +1,261 @@
+/**
+ * admission-quiet-dry against the full migrated schema in pglite: real buffered uploads through the ingest route
+ * (batches, stage intents, outbox), then test-only owner edits of their times and test-only rows (triggers off, so
+ * no ledger side effect) for each rule; both reads run for real in REPEATABLE READ READ ONLY transactions, with a
+ * change landed between them where the rule needs one. Then the no-leak run: backlogOpsRun end to end (OIDC/STS
+ * mocked, the stop deploy's readback on disk, the tool in-process against pglite), with the receipt file and every
+ * log line checked for the org ids.
+ */
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
+import { PGlite } from "@electric-sql/pglite";
+import { btree_gin } from "@electric-sql/pglite/contrib/btree_gin";
+import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { backlogOpsRun, type ChildSpec } from "../../../scripts/backlog-ops.ts";
+import { SCHEMA_RELEASE as P } from "../../hoopdb/schema-release-contract.ts";
+import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts";
+import { sqlLedger } from "../ledger-sql.ts";
+import { BACKLOG_OPS_STOP_READBACK_STATUS, countsOnly } from "../backlog-ops.ts";
+import { admissionQuietMain, admissionQuietRead, type QuietSql } from "../admission-quiet.ts";
+import { DELIVERY_MAPPING_VERSION } from "../vendor/delivery/delivery-contracts.ts";
+import { deliveryAccount } from "../vendor/delivery/prepare.ts";
+import { TURN_KIND, TURN_ORIGIN_ID, turnRecordId } from "../turns.ts";
+import { scratchStore } from "./support.ts";
+
+setDefaultTimeout(300000);
+const root = join(import.meta.dir, "../../.."), generation = "4".repeat(64), epoch = "1".repeat(64), identity = "c".repeat(64), baseline = "a".repeat(64);
+// Test fixtures only.
+const ORG = "00000000-0000-4000-8000-0000000000a1", OTHER_ORG = "00000000-0000-4000-8000-0000000000b2";
+const TENANT = { orgId: ORG, workspaceId: "ws-a", userId: "user-1" };
+const SESSION = "5e551011-fa11-4ce5-9d00-0000000000c3";
+const open: Array<() => unknown> = [];
+afterEach(async () => { for (const close of open.splice(0).reverse()) await close(); });
+
+async function fixture() {
+  const db = new PGlite({ extensions: { btree_gin, pg_trgm } });
+  open.push(() => db.close());
+  const read = (p: string) => readFileSync(join(root, p), "utf8");
+  await db.exec(read("supabase/tests/supabase_shim.sql"));
+  for (const f of SESSION_BOOTSTRAP_FILES) await db.exec(read(f));
+  for (const f of readdirSync(join(root, "supabase/migrations")).filter((f) => f.endsWith(".sql")).sort()) await db.exec(read("supabase/migrations/" + f));
+  await db.exec(read("supabase/bootstrap/session_read_api_role.sql").split("\n").filter((l) => !l.startsWith("\\")).join("\n"));
+  await db.exec("CREATE TABLE sessions.__96bulls_role_validation(name text PRIMARY KEY,generation text,status text);INSERT INTO sessions.__96bulls_role_validation VALUES('session_directory_search_worker','" + generation + "','pass')");
+  const owner = async (name: string, p: unknown) => (await db.query("SELECT sessions." + name + "($1::jsonb) AS r", [JSON.stringify(p)])).rows[0];
+  await owner("ingest_lazy_policy_set", { baselineMode: "lazy-current", generation, sourceIdentitySha256: identity, controlEpoch: epoch, privacyBaselineSha256: baseline,
+    retentionContractSha256: "b".repeat(64), sourceProofSha256: "d".repeat(64), validUntil: new Date(Date.now() + 3600000).toISOString(), issuer: "relayhistory-cloud" });
+  await owner("ingest_receipt_seat_initialize", { protocol: "delivery-acceptance-floor-v1", controlEpoch: epoch, capturedAt: "2026-11-04T00:00:00.000000Z",
+    sourceSequences: ["sessions.delivery_catalog_acceptance_seq", "sessions.delivery_projection_acceptance_seq"].map((sequenceRegclass, i) => ({ sequenceRegclass,
+      sequenceOid: String(i + 1), allocatedHighWater: "9007199254740993", isCalled: true, incrementBy: "1", cycle: false })),
+    allocatedHighWater: "9007199254740993", generation, sourceIdentitySha256: identity, sourceProofSha256: "d".repeat(64) });
+  const run = async (s: string, p: unknown[] = []) => {
+    await db.exec("BEGIN;SET LOCAL ROLE bulls96_session_ingest");
+    try { const r = await db.query(s, p as never); await db.exec("COMMIT"); return r as never; } catch (e) { await db.exec("ROLLBACK"); throw e; }
+  };
+  const ledger = sqlLedger(run, { acceptanceMode: "buffered", expectedGeneration: generation });
+  const fs = scratchStore(); open.push(fs.done);
+  await db.query("INSERT INTO sessions.ingest_frozen_source_completeness(source_identity_sha256,control_epoch,privacy_baseline_sha256,org_count,record_rows,manifest_sha256,neon_snapshot) VALUES($1,$2,$3,0,0,$4,'{}')",
+    [identity, epoch, baseline, "e".repeat(64)]);
+  const { createIngestApp } = await import("../app.ts");
+  const app = createIngestApp({ identify: () => ({ ...TENANT, scopes: ["rth:sync"] }), deliver: { ledger, acceptanceMode: "buffered" as const, target: { store: fs.store, keyRoot: "96bulls" } },
+    log: () => {}, custodySource: "frozen-supabase" });
+  let serial = 0;
+  /** One accepted buffered turn batch through the real ingest route (ingest_batches, stage intents, outbox). */
+  async function upload(turns = 2) {
+    const batchId = "b-" + (++serial);
+    const records = Array.from({ length: turns }, (_, i) => {
+      const record_id = turnRecordId(TENANT.workspaceId, "claude", SESSION, serial * 10 + i), revision = 1_793_000_000_000_000 + serial * 100 + i;
+      return { schema_version: 1 as const, origin_id: TURN_ORIGIN_ID, record_id, revision_id: `turnrev:${record_id.slice(5)}:${revision}`, revision, kind: TURN_KIND as never,
+        source: "claude", session_id: SESSION, operation: "upsert" as const,
+        payload: { id: `${String(serial * 100 + i).padStart(8, "0")}-aaaa-4bbb-8ccc-dddddddddddd`, org_id: TENANT.orgId, workspace_id: TENANT.workspaceId, source: "claude",
+          session_id: SESSION, turn_index: serial * 10 + i, session_owner: "user-1", role: "user", content: `turn ${i}`, actor_name: "Ada", actor_role: "owner", metadata_json: "{}",
+          ts: "2026-11-05T12:00:00.123Z", tagged: true } };
+    });
+    const b = { schema_version: 1 as const, origin_id: TURN_ORIGIN_ID, batch_id: batchId, job_id: "relayhistory-turns", generation: 1, destination_id: "relayhistory",
+      instance_id: "relayhistory-api", account_id: await deliveryAccount(TENANT), mapping_version: DELIVERY_MAPPING_VERSION, records };
+    const r = await app.request("/v1/turns/batches", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ protocolVersion: 1, batch: b }) });
+    if (r.status !== 200) throw new Error("upload " + r.status);
+    return batchId;
+  }
+  /** Test-only owner SQL with triggers (and FK triggers) off, so a time edit or a synthetic row has no ledger side effect. */
+  const raw = async (sql: string, params: unknown[] = []) => {
+    await db.exec("SET session_replication_role = replica");
+    try { await db.query(sql, params as never); } finally { await db.exec("SET session_replication_role = origin"); }
+  };
+  /** A synthetic batch of `org` (test-only): claimed/committed `ago` seconds before now (committed null = pending). */
+  const batch = (org: string, id: string, claimedAgoS: number, committedAgoS: number | null) => raw(
+    `INSERT INTO sessions.ingest_batches(org_id,workspace_id,origin_id,batch_id,user_id,digest,receipt_id,state,claimed_at,committed_at)
+     VALUES($1,'ws-z','origin-z',$2,'user-z',$3,$4,$5,now() - make_interval(secs => $6::int),
+            CASE WHEN $7::int IS NULL THEN NULL ELSE now() - make_interval(secs => $7::int) END)`,
+    [org, id, "a".repeat(64), "rhr_" + "b".repeat(64), committedAgoS === null ? "pending" : "committed", claimedAgoS, committedAgoS]);
+  const outbox = (org: string, id: string) => raw(
+    `INSERT INTO sessions.ingest_buffer_outbox(org_id,workspace_id,origin_id,batch_id,user_id,digest,active_stage_token,state) VALUES($1,'ws-z','origin-z',$2,'user-z',$3,NULL,'erased')`,
+    [org, id, "a".repeat(64)]);
+  const stage = (org: string, id: string) => raw(
+    `INSERT INTO sessions.ingest_stage_intents(stage_token,claim_token,org_id,workspace_id,user_id,origin_id,batch_id,digest,stage_key,stage_sha256,stage_bytes,group_ordinals,reset_epoch,expires_at)
+     VALUES(gen_random_uuid(),gen_random_uuid(),$1,'ws-z','user-z','origin-z',$2,$3,'test/' || gen_random_uuid(),$3,1,'[]'::jsonb,0,now() + interval '1 hour')`,
+    [org, id, "a".repeat(64)]);
+  const sql: QuietSql = { query: (text, params) => db.query(text, params as never) as never };
+  return { db, upload, raw, batch, outbox, stage, sql };
+}
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+const H = 3600;
+/** Real uploads for ORG, then their times moved: claimed and committed 2 h ago, before a stop 1 h ago. */
+async function quietOrg(f: Fixture) {
+  await f.upload(2); await f.upload(1);
+  await f.raw("UPDATE sessions.ingest_batches SET claimed_at = now() - interval '2 hours', committed_at = now() - interval '2 hours' WHERE org_id = $1", [ORG]);
+  await f.raw("UPDATE sessions.ingest_buffer_outbox SET created_at = now() - interval '2 hours' WHERE org_id = $1", [ORG]);
+  await f.raw("UPDATE sessions.ingest_stage_intents SET created_at = now() - interval '2 hours' WHERE org_id = $1", [ORG]);
+}
+const stopAt = () => Date.now() - H * 1000;
+
+/** The tool body on pglite: both reads for real; `between` lands before read 2. No real sleep. */
+async function quiet(f: Fixture, orgs: string[], between: () => Promise<unknown> = async () => {}) {
+  let reads = 0;
+  const out = await admissionQuietMain(["--dry-run", "--stop-at-ms", String(stopAt()), "--quiet-seconds", "300", "--statement-timeout-ms", "120000",
+    ...orgs.flatMap((o) => ["--org", o])], JSON.stringify({ dbUrl: "postgresql://unused" }),
+  { sleep: async () => {}, connect: async () => { if (++reads === 2) await between(); return f.sql; } });
+  return { code: out.code, s: JSON.parse(out.line) };
+}
+
+test("both reads on the migrated schema: real uploads before the stop are quiet; an in-flight finisher passes; per org, keyed by position", async () => {
+  const f = await fixture();
+  await quietOrg(f);
+  // Real rows exist in all three tables for ORG.
+  const r = await admissionQuietRead(f.sql, [ORG, OTHER_ORG].sort(), stopAt(), 120000);
+  expect(r[0]!.outbox).toBeGreaterThan(0);
+  expect(r[0]!.stage).toBeGreaterThan(0);
+  expect(r[1]).toEqual({ claims_after_stop: 0, commits_after_stop: 0, inflight_finishers: 0, uncommitted_recent: 0, stale_uncommitted: 0, outbox: 0, stage: 0, last_activity_ms: null });
+  expect(r[0]!.last_activity_ms).toBeLessThan(stopAt());
+  // A batch claimed before the stop and committed after it.
+  await f.batch(ORG, "inflight", 2 * H, H / 2);
+  const ok = await quiet(f, [ORG, OTHER_ORG]);
+  expect([ok.code, ok.s.verdict, ok.s.orgs, Object.keys(ok.s.org_results)]).toEqual([0, "pass", 2, ["org_1", "org_2"]]);
+  expect(ok.s.org_results.org_1).toMatchObject({ verdict: "pass", claims_after_stop: 0, commits_after_stop: 1, inflight_finishers: 1, uncommitted_recent: 0 });
+  expect(ok.s.org_results.org_1.outbox_r1).toBe(r[0]!.outbox);
+  expect(ok.s.org_results.org_1.outbox_r2).toBe(r[0]!.outbox);
+  expect(ok.s.org_results.org_2).toMatchObject({ verdict: "pass", outbox_r1: 0, stage_r1: 0, last_activity_ms: null });
+  expect(countsOnly(ok.s)).toEqual(ok.s);
+  const line = JSON.stringify(ok.s);
+  for (const id of [ORG, OTHER_ORG, "0000000000a1", "0000000000b2", "ws-a", "user-1", "b-1"]) expect(line).not.toContain(id);
+});
+
+test("both reads on the migrated schema: a real upload after the stop fails (a claim after it, outbox and stages moved)", async () => {
+  const f = await fixture();
+  await quietOrg(f);
+  const r = await quiet(f, [ORG], () => f.upload(1));
+  expect([r.code, r.s.verdict, r.s.org_results.org_1.reason, r.s.org_results.org_1.claims_after_stop]).toEqual([1, "fail", "claim_after_stop", 1]);
+  expect(r.s.org_results.org_1.outbox_r2).toBe(r.s.org_results.org_1.outbox_r1 + 1);
+  expect(r.s.org_results.org_1.stage_r2).toBeGreaterThan(r.s.org_results.org_1.stage_r1);
+  expect(r.s.org_results.org_1.last_activity_ms).toBeGreaterThan(stopAt());
+});
+
+test("both reads on the migrated schema: outbox drift fails, stage drift fails, a recent uncommitted batch fails, a stale one is reported only", async () => {
+  const f = await fixture();
+  await quietOrg(f);
+  // Outbox rows appear between the reads with no new claim.
+  await f.batch(ORG, "old-1", 3 * H, 3 * H);
+  const outbox = await quiet(f, [ORG], () => f.outbox(ORG, "old-1"));
+  expect([outbox.code, outbox.s.org_results.org_1.reason]).toEqual([1, "outbox_moved"]);
+  // A stage intent appears between the reads.
+  const stage = await quiet(f, [ORG], () => f.stage(ORG, "old-1"));
+  expect([stage.code, stage.s.org_results.org_1.reason]).toEqual([1, "stage_moved"]);
+  // Steady again: passes.
+  expect((await quiet(f, [ORG])).code).toBe(0);
+  // Stale (claimed 30 h ago, never committed): reported, still a pass.
+  await f.batch(ORG, "stale", 30 * H, null);
+  const stale = await quiet(f, [ORG]);
+  expect([stale.code, stale.s.org_results.org_1.stale_uncommitted, stale.s.org_results.org_1.uncommitted_recent, stale.s.totals.stale_uncommitted]).toEqual([0, 1, 0, 1]);
+  // Recent (claimed 2 h ago, before the stop, never committed): fails.
+  await f.batch(ORG, "recent", 2 * H, null);
+  const recent = await quiet(f, [ORG]);
+  expect([recent.code, recent.s.org_results.org_1.reason, recent.s.org_results.org_1.uncommitted_recent]).toEqual([1, "uncommitted_recent", 1]);
+  // Another org's activity never moves this org's verdict.
+  await f.batch(OTHER_ORG, "x", 60, 30);
+  const two = await quiet(f, [OTHER_ORG, ORG]);
+  expect([two.s.org_results.org_1.reason, two.s.org_results.org_2.reason, two.s.totals.orgs_fail]).toEqual(["uncommitted_recent", "claim_after_stop", 2]);
+});
+
+test("REPEATABLE READ READ ONLY: a write inside the read's transaction is refused (25006) and nothing is written", async () => {
+  const f = await fixture();
+  await quietOrg(f);
+  let n = 0;
+  const writer: QuietSql = { query: (text, params) => (++n === 5 ? f.db.query("DELETE FROM sessions.ingest_buffer_outbox") : f.db.query(text, params as never)) as never };
+  const e = await admissionQuietRead(writer, [ORG], stopAt(), 120000).then(() => null, (e) => e as { code?: string });
+  expect(e?.code).toBe("25006");
+  expect((await f.db.query<{ n: number }>("SELECT count(*)::int n FROM sessions.ingest_buffer_outbox")).rows[0]!.n).toBeGreaterThan(0);
+});
+
+test("no leak: backlogOpsRun end to end; stop_at from the readback on disk; the receipt and every log line never contain an org id", async () => {
+  const f = await fixture();
+  await quietOrg(f);
+  const sha = "3".repeat(40), stopSha = "4".repeat(40);
+  const now = Date.now(), created = now - 2 * H * 1000, stopOn = created + 240_000;
+  // Move the real rows before this stop.
+  await f.raw("UPDATE sessions.ingest_batches SET claimed_at = to_timestamp($1::double precision / 1000), committed_at = to_timestamp($1::double precision / 1000) WHERE org_id = $2", [created - 60_000, ORG]);
+  const xml = "<AssumeRoleWithWebIdentityResponse><Credentials><AccessKeyId>ASIAAAAAAAAAAAAAAAAA</AccessKeyId><SecretAccessKey>secret</SecretAccessKey>" +
+    `<SessionToken>token</SessionToken><Expiration>${new Date(Date.now() + 6 * 3600_000).toISOString()}</Expiration></Credentials></AssumeRoleWithWebIdentityResponse>`;
+  const fetcher = (async (url: string) => url.startsWith("https://token.example/") ? new Response(JSON.stringify({ value: "a.b.c" })) : new Response(xml)) as unknown as typeof fetch;
+  const lines: string[] = [];
+  const saved = { log: console.log, error: console.error, warn: console.warn, info: console.info, write: process.stdout.write, ewrite: process.stderr.write };
+  const capture = (...a: unknown[]) => { lines.push(a.map(String).join(" ")); };
+  const temps: string[] = [];
+  const runOnce = async (extra: Record<string, string> = {}, readback: unknown = { status: BACKLOG_OPS_STOP_READBACK_STATUS, createdOn: new Date(stopOn).toISOString(),
+    at: new Date(stopOn + 30_000).toISOString(), sourceCommit: stopSha, deploymentId: "00000000-0000-4000-8000-00000000d001" }) => {
+    const temp = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "admission-quiet-")); temps.push(temp);
+    mkdirSync(join(temp, "backlog-ops-bound", "stop"), { recursive: true });
+    writeFileSync(join(temp, "backlog-ops-bound", "stop", "private-ingest-readback.json"), JSON.stringify(readback));
+    const env: Record<string, string> = {
+      BACKLOG_OPS_MODE: "admission-quiet-dry", BACKLOG_OPS_SHA: sha, BACKLOG_OPS_STOP_DEPLOY_RUN: "666", BACKLOG_OPS_QUIET_SECONDS: "300",
+      BACKLOG_OPS_ORGS: `${OTHER_ORG},${ORG}`, GITHUB_SHA: sha, GITHUB_RUN_ID: "77", RUNNER_TEMP: temp, PATH: "/usr/bin",
+      BACKLOG_OPS_STOP_RUN_CREATED_MS: String(created), BACKLOG_OPS_STOP_RUN_UPDATED_MS: String(created + 600_000), BACKLOG_OPS_STOP_RUN_SHA: stopSha,
+      BACKLOG_OPS_BUCKET: "96bulls-aws-sessions-prod-transcripts-000000000000", BACKLOG_OPS_REGION: "us-east-1",
+      BACKLOG_OPS_KMS_KEY_ARN: "arn:aws:kms:us-east-1:000000000000:key/00000000-0000-4000-8000-000000000000",
+      BACKLOG_OPS_DRY_ROLE_ARN: "arn:aws:iam::000000000000:role/96bulls-aws-sessions-prod-backlog-ops-read",
+      BACKLOG_OPS_EXECUTE_ROLE_ARN: "arn:aws:iam::000000000000:role/96bulls-aws-sessions-prod-backlog-ops-write",
+      SUPABASE_MIGRATION_OWNER_URL: `postgresql://${P.owner}.${P.project}:pw@${P.host}:${P.port}/${P.database}?sslmode=verify-full`,
+      ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.example/x", ACTIONS_ID_TOKEN_REQUEST_TOKEN: "req", ...extra,
+    };
+    let spawned: ChildSpec | null = null;
+    const inProcess = async (c: ChildSpec) => {
+      spawned = c;
+      // The real tool body on the child's own argv and stdin, against pglite (the URL is never dialled; no real wait).
+      const out = await admissionQuietMain(c.args.slice(1), c.input ?? "", { connect: async () => f.sql, sleep: async () => {} });
+      process.stdout.write(out.line + "\n");
+      return { code: out.code, stdout: out.line + "\n" };
+    };
+    const result = await backlogOpsRun(env, { fetcher, runChild: inProcess }).then((c) => ({ c }), (e) => ({ refused: (e as { code?: string }).code ?? "?" }));
+    let receipt = "";
+    try { receipt = readFileSync(join(temp, "backlog-ops-out", readdirSync(join(temp, "backlog-ops-out"))[0]!), "utf8"); } catch { /* refused before a receipt */ }
+    return { result, receipt, spawned: spawned as ChildSpec | null };
+  };
+  console.log = capture; console.error = capture; console.warn = capture; console.info = capture;
+  process.stdout.write = ((chunk: unknown) => { lines.push(String(chunk)); return true; }) as typeof process.stdout.write;
+  process.stderr.write = ((chunk: unknown) => { lines.push(String(chunk)); return true; }) as typeof process.stderr.write;
+  const results: Array<Awaited<ReturnType<typeof runOnce>>> = [];
+  try {
+    results.push(await runOnce());                                                                       // pass
+    results.push(await runOnce({}, { status: BACKLOG_OPS_STOP_READBACK_STATUS, createdOn: new Date(created - 1000).toISOString(),
+      at: new Date(stopOn).toISOString(), sourceCommit: stopSha }));                                       // a deploy that created no deployment
+    results.push(await runOnce({ BACKLOG_OPS_ORGS: "" }));                                               // unscoped
+    results.push(await runOnce({ BACKLOG_OPS_STOP_RUN_SHA: "" }));                                       // no window from the gate
+  } finally {
+    Object.assign(console, { log: saved.log, error: saved.error, warn: saved.warn, info: saved.info });
+    process.stdout.write = saved.write; process.stderr.write = saved.ewrite;
+    for (const t of temps) rmSync(t, { recursive: true, force: true });
+  }
+  expect(results.map((r) => r.result)).toEqual([{ c: 0 }, { refused: "backlog_ops_stop_readback_window" }, { refused: "backlog_ops_admission_scope" }, { refused: "backlog_ops_stop_window" }]);
+  const ok = JSON.parse(results[0]!.receipt);
+  expect([ok.mode, ok.exitCode, ok.stop_deploy_run, ok.summary.verdict, ok.summary.stop_at, ok.summary.quiet_seconds, ok.summary.orgs]).toEqual(
+    ["admission-quiet-dry", 0, "666", "pass", stopOn, 300, 2]);
+  expect(results[0]!.spawned!.args.slice(1, 5)).toEqual(["--dry-run", "--stop-at-ms", String(stopOn), "--quiet-seconds"]);
+  expect(countsOnly(ok.summary)).toEqual(ok.summary);
+  expect(lines.some((l) => l.startsWith("backlog_ops_receipt "))).toBe(true);
+  // GitHub's ::add-mask:: commands are how the step masks each org (never printed by the runner); nothing else names one.
+  for (const value of [ORG, OTHER_ORG, "0000000000a1", "0000000000b2"]) {
+    for (const r of results) expect(r.receipt).not.toContain(value);
+    for (const l of lines.filter((l) => !l.startsWith("::add-mask::"))) expect(l).not.toContain(value);
+  }
+});
