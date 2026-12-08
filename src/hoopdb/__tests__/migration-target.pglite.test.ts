@@ -1492,3 +1492,116 @@ test("real tree: with 96bulls 0007 held, an excess runtime grant on session_summ
   expect((await run()).held).toContain(CUTOVER);
   expect(await ledger(db)).toContain(H2_TIP);
 });
+
+/**
+ * Full-H2 rollback of 96bulls 0007 (layered-sessions-pipeline decision 256127339607453696): the guarded operator
+ * artifact supabase/operations/hoopdb_0007_summary_erase_cutover_rollback.sql, the upstream downs, the H2-scope
+ * migrate (0007 and the three upstream steps held: the pre-cutover ACL and the H2 generation), then the reapply to
+ * H3. A catalog fingerprint (sessions relations, functions and their bodies and ACLs, triggers, policies, the ledger)
+ * must equal the original H3's. Plus the artifact's fail-closed refusals and its idempotent re-run.
+ */
+const ROLLBACK_0007 = readFileSync(join(REPO_ROOT, "supabase/operations/hoopdb_0007_summary_erase_cutover_rollback.sql"), "utf8");
+const UPSTREAM_DOWNS = ["20261208030000_operator_erase_unverified_receipts", "20261208012000_work_group_evidence_bootstrap_activation",
+  "20261208011000_work_group_evidence_catch_up"].map((n) => readFileSync(join(REPO_ROOT, `supabase/rollbacks/${n}.down.sql`), "utf8"));
+const runSql = async (db: PGlite, sql: string) => {
+  try { await db.exec(sql); } catch (error) { await db.exec("ROLLBACK").catch(() => {}); throw error; }
+};
+const fingerprint = async (db: PGlite) => (await db.query<{ f: string }>(`SELECT md5(string_agg(x, E'\\n' ORDER BY x)) f FROM (
+  SELECT 'rel '||c.relname||' '||c.relkind||' '||coalesce(c.relacl::text,'') x FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+   WHERE n.nspname='sessions' AND c.relkind IN ('r','v','m','p','S')
+  UNION ALL SELECT 'fn '||p.oid::regprocedure::text||' '||md5(p.prosrc)||' '||p.prosecdef||' '||coalesce(p.proacl::text,'')
+   FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='sessions'
+  UNION ALL SELECT 'trg '||t.tgrelid::regclass::text||' '||t.tgname||' '||t.tgfoid::regprocedure::text FROM pg_trigger t
+   JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='sessions' AND NOT t.tgisinternal
+  UNION ALL SELECT 'pol '||p.polrelid::regclass::text||' '||p.polname FROM pg_policy p
+  UNION ALL SELECT 'ledger '||name||' '||sha256 FROM sessions.__96bulls_migrations) s`)).rows[0]!.f;
+const cutoverObjects = async (db: PGlite) => (await db.query<{ n: number }>(`SELECT
+  (to_regclass('sessions.session_summaries_runtime') IS NOT NULL)::int
+  + (to_regprocedure('sessions.summary_erase_statement_gate()') IS NOT NULL)::int
+  + (to_regprocedure('sessions.summary_write_fenced_v1(text,text,text,text[])') IS NOT NULL)::int
+  + (to_regprocedure('sessions.summary_publish_v1(jsonb)') IS NOT NULL)::int
+  + (to_regprocedure('sessions.summary_stamp_turns_v1(text,text,text,text,text,text,bigint,integer)') IS NOT NULL)::int
+  + (SELECT count(*) FROM pg_trigger WHERE tgname IN ('ingest_erase_fence_summary_lock','ingest_erase_fence_verdict_lock'))::int AS n`)).rows[0]!.n;
+const summaryPriv = async (db: PGlite, p: string) =>
+  (await db.query<{ ok: boolean }>("SELECT has_table_privilege('history_rt','sessions.session_summaries',$1) ok", [p])).rows[0]!.ok;
+
+test("real tree: full-H2 rollback of 96bulls 0007 (artifact, upstream downs, H2-scope migrate) and reapply to H3 with catalog parity", async () => {
+  const db = await realDb();
+  await runMigrations(client(db), { profile: SELFHOSTED });
+  const full: ExpectedSchema = { ...(await expectedSchema()), dbMode: "selfhosted" };
+  expect(await marker(db)).toEqual([{ generation: full.generation, status: "pass" }]);
+  const h3 = await fingerprint(db);
+  expect(await cutoverObjects(db)).toBe(7);
+
+  // (1) The artifact: every 0007 object and its ledger row removed; the readiness marker no longer claims the H3 PASS.
+  await runSql(db, ROLLBACK_0007);
+  expect(await cutoverObjects(db)).toBe(0);
+  expect(await ledger(db)).not.toContain(CUTOVER);
+  expect(await marker(db)).toEqual([{ generation: full.generation, status: "pending" }]);
+  // Idempotent: a re-run is a no-op.
+  await runSql(db, ROLLBACK_0007);
+  expect(await cutoverObjects(db)).toBe(0);
+
+  // (2) The upstream downs, newest first.
+  for (const down of UPSTREAM_DOWNS) await runSql(db, down);
+  const names = await schemaNames();
+  const have = new Set(await ledger(db));
+  for (const n of ["upstream:20261208011000_work_group_evidence_catch_up.sql", "upstream:20261208012000_work_group_evidence_bootstrap_activation.sql",
+    "upstream:20261208030000_operator_erase_unverified_receipts.sql", CUTOVER]) expect(have.has(n)).toBe(false);
+  expect(have.has(H2_TIP)).toBe(true);
+
+  // (3) The H2-scope migrate: the release target is the H2 tip, so all four steps are held, and the pre-cutover ACL and
+  //     the H2 generation apply. (The original H2 image's own migrator is proven on real PG16 by pipeline-3's fixture.)
+  const split = migrationTargetSplit(names.map((name) => ({ name, pending: !have.has(name) })), H2_TIP);
+  expect(split.expectedPending).toEqual([]);
+  expect([...split.held].sort()).toEqual(["96bulls:0007_summary_erase_cutover.sql", "upstream:20261208011000_work_group_evidence_catch_up.sql",
+    "upstream:20261208012000_work_group_evidence_bootstrap_activation.sql", "upstream:20261208030000_operator_erase_unverified_receipts.sql"].sort());
+  const { anchor } = await snapshotBinding(split.held, H2_TIP);
+  const h2 = await runMigrations(client(db), { profile: SELFHOSTED, target: H2_TIP, expectedPending: split.expectedPending,
+    targetGeneration: anchor.targetGeneration, targetBinding: bindingOf(anchor) });
+  expect(h2).toMatchObject({ applied: 0, held: split.held });
+  expect(await marker(db)).toEqual([{ generation: anchor.targetGeneration, status: "pass" }]);
+  for (const p of ["SELECT", "INSERT", "UPDATE", "DELETE"]) expect(await summaryPriv(db, p)).toBe(true);
+  expect(await cutoverObjects(db)).toBe(0);
+
+  // (4) The reapply to H3: the four steps apply, and the catalog equals the original H3's.
+  const last = split.held.at(-1)!;
+  const tail = migrationTargetSplit(names.map((name) => ({ name, pending: split.held.includes(name) })), last);
+  const h3again = await runMigrations(client(db), { profile: SELFHOSTED, target: last, expectedPending: tail.expectedPending, targetGeneration: full.generation });
+  expect(h3again).toMatchObject({ applied: 4, held: [] });
+  expect(await marker(db)).toEqual([{ generation: full.generation, status: "pass" }]);
+  expect(await cutoverObjects(db)).toBe(7);
+  for (const p of ["SELECT", "INSERT", "UPDATE", "DELETE"]) expect(await summaryPriv(db, p)).toBe(false);
+  expect(await fingerprint(db)).toBe(h3);
+});
+
+test("real tree: the 0007 rollback artifact fails closed (wrong checksum, later 96bulls step, objects without the ledger row) and changes nothing", async () => {
+  const db = await realDb();
+  await runMigrations(client(db), { profile: SELFHOSTED });
+  const before = await fingerprint(db);
+  const markerBefore = await marker(db);
+  const refuse = async (message: string) => {
+    await expect(runSql(db, ROLLBACK_0007)).rejects.toMatchObject({ code: "55000", message: expect.stringContaining(message) });
+    expect(await cutoverObjects(db)).toBe(7);
+    expect(await marker(db)).toEqual(markerBefore);
+  };
+  // A different applied checksum.
+  await db.exec(`UPDATE sessions.__96bulls_migrations SET sha256=repeat('0',64) WHERE name='${CUTOVER}'`);
+  await refuse("own applied checksum required");
+  await db.exec(`UPDATE sessions.__96bulls_migrations SET sha256='e51b7d32bd1a376c2ca8871cfa89f4ca39f87ea06faffda3ddcf06847ff01a68' WHERE name='${CUTOVER}'`);
+  expect(await fingerprint(db)).toBe(before);
+  // A later 96bulls step ledgered.
+  await db.exec("INSERT INTO sessions.__96bulls_migrations(name, sha256) VALUES ('96bulls:0008_later_step.sql', repeat('1',64))");
+  await refuse("a later 96bulls step is applied");
+  await db.exec("DELETE FROM sessions.__96bulls_migrations WHERE name='96bulls:0008_later_step.sql'");
+  expect(await fingerprint(db)).toBe(before);
+  // Objects present without the ledger row (partial or foreign state): refuse, never guess.
+  await db.exec(`DELETE FROM sessions.__96bulls_migrations WHERE name='${CUTOVER}'`);
+  await refuse("exist without the ledger row");
+  // An incomplete object set with the ledger row also refuses.
+  await db.exec(`INSERT INTO sessions.__96bulls_migrations(name, sha256) VALUES ('${CUTOVER}', 'e51b7d32bd1a376c2ca8871cfa89f4ca39f87ea06faffda3ddcf06847ff01a68')`);
+  await db.exec("DROP TRIGGER ingest_erase_fence_verdict_lock ON sessions.session_verdicts");
+  await expect(runSql(db, ROLLBACK_0007)).rejects.toMatchObject({ code: "55000", message: expect.stringContaining("expected 7 objects, found 6") });
+  expect(await cutoverObjects(db)).toBe(6);
+  expect(await marker(db)).toEqual(markerBefore);
+});
