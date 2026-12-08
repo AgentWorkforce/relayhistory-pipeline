@@ -9,6 +9,11 @@
  * the rest are generate_series clones of its rows (batch, claim, stage, outbox, native slots, ACK
  * decisions with the recomputed candidate key), so every clone is visible to the readers. The clone runs
  * in chunks and stops early once ~60 s are spent; the N actually reached is logged.
+ *
+ * What is asserted is work, not wall-clock time: each detail call's heap rows, index entries, buffers and
+ * sequential scans, counted by PostgreSQL around the call, must scale with the session, not the backlog, and
+ * the counting itself must be on and see the work (two controls prove a blind measurement fails). Timings are
+ * logged only; an absolute millisecond bound failed on a busy CI runner (p95 1,519 ms) with no regression.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import pg from "pg";
@@ -88,15 +93,84 @@ describe.skipIf(!url)("044040 buffered stages latency on actual PostgreSQL", () 
     (await db.query(`SELECT sessions.${fn}($1::jsonb) AS r`, [JSON.stringify(p)])).rows[0];
 
   let targetUrl = "";
-  async function asReader<R extends pg.QueryResultRow>(q: string, params: unknown[], conn: pg.Client = db): Promise<R[]> {
+
+  /**
+   * The work one call does, read from PostgreSQL's per-transaction statistics counters on both sides of it in
+   * the same transaction (pg_stat_get_xact_*). The counters are backend-local and count only what this backend
+   * did, so the delta is exact and the same on an idle laptop and on a saturated runner: load changes how long
+   * a row read takes, never how many rows the plan reads. The relations are every table and index of the
+   * sessions schema and their TOAST. Three measures, kept apart so nothing is counted twice (the columns
+   * are the pg_stat_*_tables / pg_stat_*_indexes ones the PostgreSQL statistics docs define):
+   *  - heapRows (per table): heap rows read: seq_tup_read and bitmap-heap fetches (on the table) plus the
+   *    idx_tup_fetch of its indexes (live heap rows a plain index scan fetched; attributed to the table).
+   *  - indexEntries (per index): idx_tup_read, the entries the index scan returned. An index-only scan
+   *    returns entries with no heap fetch once the visibility map is set, so heapRows alone would miss a
+   *    full index-only scan; this measure counts it. (A bitmap scan's entries count here and its heap
+   *    rows in heapRows: two measures of one scan, each bounded on its own, never summed.)
+   *  - seqScans (per table): sequential scans started (a table's numscans counts only those).
+   *  - blocks: buffer accesses (hits + reads) over every relation.
+   * Every count is zero when track_counts is off, which would make every upper bound pass vacuously, so
+   * series() pins track_counts on, each measured transaction records its value, and violations() requires
+   * it to be on and the observed work to be at least the rows the call returned.
+   */
+  type Work = {
+    blocks: number; heapRows: Record<string, number>; indexEntries: Record<string, number>;
+    seqScans: Record<string, number>; top: string; trackCounts: string;
+  };
+  type Counter = { relname: string; heap: string; relkind: string; blocks: string; scans: string; returned: string; fetched: string };
+  let workRels: string[] = [];
+  const counters = async (conn: pg.Client, rels: string[]) => new Map((await conn.query<Counter>(`
+      SELECT c.relname, coalesce(t.relname, c.relname) AS heap, c.relkind::text AS relkind,
+             pg_stat_get_xact_blocks_fetched(c.oid)::bigint AS blocks,
+             pg_stat_get_xact_numscans(c.oid)::bigint AS scans,
+             pg_stat_get_xact_tuples_returned(c.oid)::bigint AS returned,
+             pg_stat_get_xact_tuples_fetched(c.oid)::bigint AS fetched
+        FROM pg_class AS c
+        LEFT JOIN pg_index AS i ON i.indexrelid = c.oid
+        LEFT JOIN pg_class AS t ON t.oid = i.indrelid
+       WHERE c.oid = ANY($1::oid[])`, [rels])).rows.map((r) => [r.relname, r]));
+  const workBetween = (before: Map<string, Counter>, after: Map<string, Counter>, trackCounts: string): Work => {
+    let blocks = 0;
+    const heapRows: Record<string, number> = {};
+    const indexEntries: Record<string, number> = {};
+    const seqScans: Record<string, number> = {};
+    const perRel: [string, number][] = [];
+    const delta = (a: Counter, b: Counter, k: "blocks" | "scans" | "returned" | "fetched") => Number(a[k]) - Number(b[k]);
+    const add = (m: Record<string, number>, k: string, v: number) => { if (v > 0) m[k] = (m[k] ?? 0) + v; };
+    for (const [rel, a] of after) {
+      const b = before.get(rel)!;
+      const d = delta(a, b, "blocks");
+      blocks += d;
+      if (d > 0) perRel.push([rel, d]);
+      if (a.relkind === "i") {
+        add(heapRows, a.heap, delta(a, b, "fetched"));
+        add(indexEntries, rel, delta(a, b, "returned"));
+      } else {
+        add(heapRows, rel, delta(a, b, "returned") + delta(a, b, "fetched"));
+        add(seqScans, rel, delta(a, b, "scans"));
+      }
+    }
+    const top = perRel.sort((x, y) => y[1] - x[1]).slice(0, 4).map(([r, k]) => `${r} ${k}`).join(", ");
+    return { blocks, heapRows, indexEntries, seqScans, top, trackCounts };
+  };
+  const total = (m: Record<string, number>) => Object.values(m).reduce((a, b) => a + b, 0);
+
+  /** One reader call as bulls96_read_api, with its work counted around it (the counters read as the session user). */
+  async function asReader<R extends pg.QueryResultRow>(q: string, params: unknown[], conn: pg.Client): Promise<{ rows: R[]; work: Work; ms: number }> {
     await conn.query("BEGIN READ ONLY");
     try {
+      const before = await counters(conn, workRels);
       await conn.query("SELECT set_config('bulls96_read.org_id',$1,true),set_config('bulls96_read.workspace_id',$2,true),set_config('bulls96_read.user_id',$3,true)",
         [TENANT.orgId, TENANT.workspaceId, TENANT.userId]);
       await conn.query("SET LOCAL ROLE bulls96_read_api");
+      const t = performance.now();
       const r = await conn.query<R>(q, params);
+      const ms = performance.now() - t;
+      await conn.query("RESET ROLE");
+      const after = await counters(conn, workRels);
+      const work = workBetween(before, after, (await conn.query<{ track_counts: string }>("SHOW track_counts")).rows[0]!.track_counts);
       await conn.query("COMMIT");
-      return r.rows;
+      return { rows: r.rows, work, ms };
     } catch (error) {
       await conn.query("ROLLBACK").catch(() => undefined);
       throw error;
@@ -109,29 +183,40 @@ describe.skipIf(!url)("044040 buffered stages latency on actual PostgreSQL", () 
     return a[Math.min(a.length - 1, Math.ceil((p / 100) * a.length) - 1)]!;
   };
   /**
-   * The full function call, timed in ONE fresh session (empty PL/pgSQL plan cache): call 1 is cold; the
-   * rest are warm, and past the fifth execution PL/pgSQL's saved plans may switch to the generic plan
-   * (the cached plan a long-lived production connection keeps). `generic` forces the generic plan for
-   * the whole series. Stops early once budgetMs is spent; returns cold, the warm samples and the last rows.
+   * The full function call, run in ONE fresh session (empty PL/pgSQL plan cache): call 1 is cold; the rest
+   * are warm, and past the fifth execution PL/pgSQL's saved plans may switch to the generic plan (the cached
+   * plan a long-lived production connection keeps). `generic` forces the generic plan for the whole series.
+   * Every call's work is recorded, so a plan that switches mid-series is caught on the call that switches.
+   * Wall-clock times are logged, never asserted. Stops early once budgetMs is spent. `trackCounts` false
+   * exists only for the control that proves a disabled counter fails the check instead of passing it.
    */
-  async function series<R extends pg.QueryResultRow>(q: string, params: unknown[], calls: number, generic: boolean, budgetMs: number) {
+  async function series<R extends pg.QueryResultRow>(q: string, params: unknown[], calls: number, generic: boolean, budgetMs: number,
+    trackCounts = true) {
     const conn = new pg.Client({ connectionString: targetUrl });
     await conn.connect();
     try {
       await conn.query("SET TIME ZONE 'UTC'");
       if (generic) await conn.query("SET plan_cache_mode = force_generic_plan");
+      // No parallel plans: a parallel worker reports its counters from its own backend, so under a Gather this
+      // backend would see only its own share of the rows (about a third with two workers) and undercount.
+      await conn.query("SET max_parallel_workers_per_gather = 0");
+      // The counters must be on (superuser-settable; the session user here is the test's superuser).
+      await conn.query(`SET track_counts = ${trackCounts ? "on" : "off"}`);
       const t0 = performance.now();
       const warm: number[] = [];
+      const work: Work[] = [];
+      const returned: number[] = [];
       let cold = 0;
       let rows: R[] = [];
       for (let i = 0; i < calls && (i === 0 || performance.now() - t0 < budgetMs); i++) {
-        const t = performance.now();
-        rows = await asReader<R>(q, params, conn);
-        const ms = performance.now() - t;
-        if (i === 0) cold = ms; else warm.push(ms);
+        const r = await asReader<R>(q, params, conn);
+        rows = r.rows;
+        work.push(r.work);
+        returned.push(r.rows.length);
+        if (i === 0) cold = r.ms; else warm.push(r.ms);
       }
       return { cold: Math.round(cold), warm, p50: warm.length ? Math.round(pct(warm, 50)) : NaN,
-        p95: warm.length ? Math.round(pct(warm, 95)) : NaN, rows };
+        p95: warm.length ? Math.round(pct(warm, 95)) : NaN, rows, work, returned };
     } finally {
       await conn.end();
     }
@@ -209,6 +294,13 @@ describe.skipIf(!url)("044040 buffered stages latency on actual PostgreSQL", () 
     }
     const cloneMs = Math.round(performance.now() - t0);
     await db.query("ANALYZE");
+    workRels = (await db.query<{ oid: string }>(`
+      WITH t AS (SELECT c.oid, c.reltoastrelid FROM pg_class AS c JOIN pg_namespace AS ns ON ns.oid = c.relnamespace
+                  WHERE ns.nspname = 'sessions' AND c.relkind IN ('r', 'm'))
+      SELECT c.oid::text AS oid FROM pg_class AS c JOIN pg_namespace AS ns ON ns.oid = c.relnamespace
+       WHERE ns.nspname = 'sessions' AND c.relkind IN ('r', 'm', 'i')
+      UNION SELECT reltoastrelid::text FROM t WHERE reltoastrelid <> 0
+      UNION SELECT i.indexrelid::text FROM pg_index AS i JOIN t ON i.indrelid = t.reltoastrelid`)).rows.map((r) => r.oid);
     console.log(`[044040 latency] cloned ${n} batches (target ${TARGET_N}) over ${SESSIONS} sessions in ${cloneMs} ms` +
       (n < TARGET_N ? `; stopped at the ${CLONE_BUDGET_MS} ms clone budget` : ""));
   }, 900_000);
@@ -249,21 +341,125 @@ describe.skipIf(!url)("044040 buffered stages latency on actual PostgreSQL", () 
   const LIST_SQL = "SELECT session_id FROM sessions.buffered_sessions_for($1,NULL,NULL,NULL,NULL,$2,$3,$4,$5,$6,$7,$8)";
   const CALLS = 12; // 1 cold + 11 warm: more than 5 executions, so PL/pgSQL's plan cache considers the generic plan
 
+  /** The tables the clone fills once per batch: each grows with the backlog. */
+  const BACKLOG = ["ingest_batches", "ingest_claim_attempts", "ingest_stage_intents", "ingest_buffer_outbox",
+    "ingest_lazy_ack_decisions", "ingest_lazy_native_slots"];
+  /**
+   * The work bound, in rows read (load-proof: a row count does not depend on how busy the machine is). A
+   * session-first call reads a fixed number of rows per stage it returns: its claim, stage, outbox row and
+   * batch, and the ACK decision and native slot of each of its five records (measured on PostgreSQL 16: ~35
+   * per stage, exactly the same count on every run). The regression this guards (stg driven from the user's
+   * whole outbox, or the claims scanned instead of probed through the records GIN) reads at least one row per
+   * buffered batch of the backlog, about SESSIONS = 1,000 times as many per stage (with the GIN dropped: 34,533
+   * rows for 34 stages, a sequential scan of ingest_claim_attempts; with enable_seqscan off as well, the same
+   * rows through a full index scan). The bound sits well above the first, tight enough that a per-record
+   * subplan tripling its reads still fails it, and far below the second at any backlog the clone reaches,
+   * down to one chunk. Index entries returned (idx_tup_read, also ~34 per stage measured) get their own bound
+   * of the same shape, so a full index-only scan, which fetches no heap row, still fails. Buffer accesses get a looser bound (~136 per
+   * stage measured; the GIN-dropped plans take 379 and 1,163 per stage).
+   */
+  const ROWS_PER_STAGE = 60, ROWS_FIXED = 1_000;
+  const ENTRIES_PER_STAGE = 60, ENTRIES_FIXED = 1_000;
+  const BLOCKS_PER_STAGE = 250, BLOCKS_FIXED = 500;
+
+  /**
+   * Every way one measured call fails the proof, as readable strings ([] = pass). `returned` is the rows the
+   * call returned, `stages` what the bounds scale with. The first two make a disabled or blind measurement
+   * fail loudly instead of passing every upper bound with zeros.
+   */
+  const violations = (w: Work, returned: number, stages: number): string[] => {
+    const v: string[] = [];
+    const rows = total(w.heapRows), entries = total(w.indexEntries);
+    if (w.trackCounts !== "on") v.push(`track_counts is ${w.trackCounts}: the statistics counters are off`);
+    if (returned > 0 && rows < returned) v.push(`observed ${rows} heap rows read for ${returned} rows returned: the counters missed the work`);
+    const scanned = BACKLOG.filter((t) => w.seqScans[t]);
+    if (scanned.length) v.push(`sequential scan of backlog table ${scanned.join(", ")}`);
+    if (rows > ROWS_PER_STAGE * stages + ROWS_FIXED) v.push(`heap rows read ${rows} > bound ${ROWS_PER_STAGE * stages + ROWS_FIXED}`);
+    if (entries > ENTRIES_PER_STAGE * stages + ENTRIES_FIXED) v.push(`index entries read ${entries} > bound ${ENTRIES_PER_STAGE * stages + ENTRIES_FIXED}`);
+    if (w.blocks > BLOCKS_PER_STAGE * stages + BLOCKS_FIXED) v.push(`buffers ${w.blocks} > bound ${BLOCKS_PER_STAGE * stages + BLOCKS_FIXED}`);
+    return v;
+  };
+  const range = (xs: number[]) => `${Math.min(...xs)}..${Math.max(...xs)}`;
+
   for (const generic of [false, true])
-    test(`one session's stages: full call, cold + ${CALLS - 1} warm (${generic ? "plan_cache_mode = force_generic_plan" : "default plan cache"}); warm p50/p95 under 1,000 ms`, async () => {
+    test(`one session's stages: full call, cold + ${CALLS - 1} warm (${generic ? "plan_cache_mode = force_generic_plan" : "default plan cache"}); every call's rows, index entries and buffers bounded by the session, not the backlog`, async () => {
       for (const session of ["sess-7", "sess-0"]) {
         const want = Array.from({ length: n }, (_, i) => i + 1).filter((i) => i % SESSIONS === Number(session.slice(5))).length;
-        const r = await series<{ batch_id: string; kept_ordinals: number[] }>(STAGES_SQL, [TENANT.workspaceId, session, ...head], CALLS, generic, 240_000);
+        // No time budget: every call runs, the work bound is the assertion, and the test timeout caps the run.
+        const r = await series<{ batch_id: string; kept_ordinals: number[] }>(STAGES_SQL, [TENANT.workspaceId, session, ...head], CALLS, generic, Infinity);
         console.log(`[044040 latency] buffered_session_stages_for ${session} ${generic ? "generic" : "default"}: ${r.rows.length} stages; ` +
-          `cold ${r.cold} ms; warm n=${r.warm.length} p50 ${r.p50} ms p95 ${r.p95} ms max ${Math.round(Math.max(...r.warm))} ms (backlog ${n + 1})`);
+          `per call: heap rows ${range(r.work.map((w) => total(w.heapRows)))} (bound ${ROWS_PER_STAGE * want + ROWS_FIXED}), ` +
+          `index entries ${range(r.work.map((w) => total(w.indexEntries)))} (bound ${ENTRIES_PER_STAGE * want + ENTRIES_FIXED}), ` +
+          `buffers ${range(r.work.map((w) => w.blocks))} (bound ${BLOCKS_PER_STAGE * want + BLOCKS_FIXED}); ` +
+          `cold ${r.cold} ms; warm n=${r.warm.length} p50 ${r.p50} ms p95 ${r.p95} ms (timings logged, not asserted; backlog ${n + 1})`);
         expect(want).toBeGreaterThan(0);
         expect(r.rows.length).toBe(want);
         expect(r.rows.every((x) => x.kept_ordinals.length === 5)).toBe(true);
-        expect(r.warm.length).toBe(CALLS - 1);
-        expect(r.p50).toBeLessThan(1_000);
-        expect(r.p95).toBeLessThan(1_000);
+        expect(r.work.length).toBe(CALLS);
+        r.work.forEach((w, i) => {
+          const call = `${session} ${generic ? "generic" : "default"} call ${i + 1}`;
+          const v = violations(w, r.returned[i]!, want);
+          if (v.length) console.log(`[044040 latency] ${call}: heap rows ${JSON.stringify(w.heapRows)}; index entries ` +
+            `${JSON.stringify(w.indexEntries)}; seq scans ${JSON.stringify(w.seqScans)}; top buffers ${w.top}`);
+          expect({ call, violations: v }).toEqual({ call, violations: [] });
+        });
       }
     }, 600_000);
+
+  test("control: with track_counts off the same call reads as zero work, and the check fails instead of passing", async () => {
+    const want = Array.from({ length: n }, (_, i) => i + 1).filter((i) => i % SESSIONS === 7).length;
+    const r = await series<{ batch_id: string }>(STAGES_SQL, [TENANT.workspaceId, "sess-7", ...head], 2, false, Infinity, false);
+    expect(r.rows.length).toBe(want);
+    for (const [i, w] of r.work.entries()) {
+      const v = violations(w, r.returned[i]!, want);
+      console.log(`[044040 latency] control track_counts=off call ${i + 1}: heap rows ${total(w.heapRows)}, ` +
+        `index entries ${total(w.indexEntries)}, buffers ${w.blocks}; violations ${JSON.stringify(v)}`);
+      // Every upper bound passes on zeros: exactly the vacuous pass the two guards exist to stop.
+      expect({ rows: total(w.heapRows), entries: total(w.indexEntries), blocks: w.blocks, seqScans: w.seqScans })
+        .toEqual({ rows: 0, entries: 0, blocks: 0, seqScans: {} });
+      // Each guard fails it on its own: the recorded setting, and the positive-work floor.
+      expect(v).toContain("track_counts is off: the statistics counters are off");
+      expect(v).toContain(`observed 0 heap rows read for ${want} rows returned: the counters missed the work`);
+    }
+  }, 600_000);
+
+  test("control: a full index-only scan (no heap fetch) is caught by the index-entry bound", async () => {
+    const N = 20_000;
+    await db.query(`CREATE TABLE public.ios_control AS SELECT g AS id FROM generate_series(1, ${N}) AS g`);
+    await db.query("ALTER TABLE public.ios_control ADD PRIMARY KEY (id)");
+    await db.query("VACUUM (ANALYZE) public.ios_control"); // sets the visibility map: no heap fetches
+    const rels = (await db.query<{ oid: string }>(`SELECT 'public.ios_control'::regclass::oid::text AS oid
+      UNION ALL SELECT 'public.ios_control_pkey'::regclass::oid::text`)).rows.map((x) => x.oid);
+    const conn = new pg.Client({ connectionString: targetUrl });
+    await conn.connect();
+    try {
+      await conn.query("SET enable_seqscan = off; SET enable_bitmapscan = off; SET max_parallel_workers_per_gather = 0; SET track_counts = on");
+      const q = "SELECT count(*)::int AS c FROM public.ios_control WHERE id > 0";
+      const plan = (await conn.query("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + q)).rows.map((x) => x["QUERY PLAN"]).join("\n");
+      console.log(`[044040 latency] control index-only plan:\n${plan}`);
+      expect(plan).toContain("Index Only Scan using ios_control_pkey");
+      expect(plan).toContain("Heap Fetches: 0");
+      await conn.query("BEGIN READ ONLY");
+      const before = await counters(conn, rels);
+      const c = (await conn.query<{ c: number }>(q)).rows[0]!.c;
+      const after = await counters(conn, rels);
+      const tc = (await conn.query<{ track_counts: string }>("SHOW track_counts")).rows[0]!.track_counts;
+      await conn.query("COMMIT");
+      const w = workBetween(before, after, tc);
+      const v = violations(w, 1, 1);
+      console.log(`[044040 latency] control index-only scan of ${c} entries: heap rows ${total(w.heapRows)}, ` +
+        `index entries ${JSON.stringify(w.indexEntries)}, buffers ${w.blocks}; violations ${JSON.stringify(v)}`);
+      expect(c).toBe(N);
+      expect(total(w.heapRows)).toBe(0); // a heap-fetch measure alone sees nothing
+      // N entries from the scan, plus at most a few from the planner's probe of the index endpoint.
+      expect(Object.keys(w.indexEntries)).toEqual(["ios_control_pkey"]);
+      expect(w.indexEntries.ios_control_pkey).toBeGreaterThanOrEqual(N);
+      expect(v).toContain(`index entries read ${w.indexEntries.ios_control_pkey} > bound ${ENTRIES_PER_STAGE + ENTRIES_FIXED}`);
+    } finally {
+      await conn.end();
+      await db.query("DROP TABLE IF EXISTS public.ios_control");
+    }
+  }, 600_000);
 
   for (const generic of [false, true])
     test(`the list: full call, cold + warm (${generic ? "force_generic_plan" : "default plan cache"}); linear in the backlog, logged, not asserted`, async () => {
