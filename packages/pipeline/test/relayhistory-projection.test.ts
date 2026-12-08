@@ -524,14 +524,26 @@ describe("tool-call written paths", () => {
   });
 
   it("scans 20,000 nested patch starts in linear time", () => {
-    const input = [
-      ...Array.from({ length: 20_000 }, () => "*** Begin Patch"),
-      "*** Update File: src/last.ts",
-      "*** End Patch",
-    ].join("\n");
-    expect(projectedUnder(100, execApplyPatchPayload(input))).toEqual([
-      "src/last.ts",
-    ]);
+    // Linear, judged by SCALING rather than a wall-clock bound: an absolute 100 ms limit failed twice on a
+    // loaded CI host (126 ms, 230 ms). 10x the input must cost far less than the ~100x a quadratic scan
+    // would; the median of a few runs damps scheduler noise. A generous absolute ceiling still catches a hang.
+    const payload = (n: number) =>
+      execApplyPatchPayload(
+        [...Array.from({ length: n }, () => "*** Begin Patch"), "*** Update File: src/last.ts", "*** End Patch"].join("\n"),
+      );
+    const median = (n: number) => {
+      const p = payload(n);
+      const runs = Array.from({ length: 5 }, () => {
+        const started = performance.now();
+        expect(projectedToolFiles(p)).toEqual(["src/last.ts"]);
+        return performance.now() - started;
+      }).sort((a, b) => a - b);
+      return runs[2]!;
+    };
+    const small = median(2_000);
+    const large = median(20_000);
+    expect(large).toBeLessThan(Math.max(small, 1) * 40);
+    expect(large).toBeLessThan(5_000);
   });
 
   it("skips a 1 MiB plus one input under the hard time bound", () => {
