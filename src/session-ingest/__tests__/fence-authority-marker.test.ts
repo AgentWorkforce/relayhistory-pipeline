@@ -17,6 +17,10 @@ import {
   markerErrorClass,
   markerErrorName,
   markerLedgerCode,
+  markerReadRetryable,
+  markerRetryingReadStore,
+  withMarkerReadRetry,
+  MARKER_READ_RETRY,
   MARKER_ATTESTATIONS,
   MARKER_ATTEST_CLAUSE,
   MARKER_POPULATION_FETCH_ROWS,
@@ -1419,4 +1423,86 @@ test("unreadable diagnostics are closed and contained (review HOLD fd2c94aa): no
     expect(l).not.toContain(UUID.replaceAll("-", "_"));
     expect(l).toMatch(/^fence_authority_marker_unreadable stage=(layout_verify|controls|population) class=[a-z_]+ error=[A-Za-z.]+( code=ledger_[a-z0-9_]+)?$/u);
   }
+});
+
+
+test("read retry (Kareem marker-dry: one transient GET in ~37k refused the org): transient reads retry with bounded backoff, persistent or non-transient still refuse", async () => {
+  const fast = { attempts: 5, baseMs: 200, maxMs: 5_000, sleep: async () => {} };
+  const transient = () => new ObjectStoreError("transient", "s3", "x", { status: 503, transportCause: "econnreset" });
+  // Classification: only transient store/ledger codes and the network/timeout/throttled classes retry.
+  expect(markerReadRetryable(transient())).toBe(true);
+  expect(markerReadRetryable(Object.assign(new Error("x"), { name: "LedgerUnavailableError", code: "ledger_store_transient" }))).toBe(true);
+  expect(markerReadRetryable(Object.assign(new Error("x"), { code: "ECONNRESET" }))).toBe(true);
+  expect(markerReadRetryable(Object.assign(new Error("x"), { name: "SlowDown", $metadata: { httpStatusCode: 503 } }))).toBe(true);
+  for (const e of [new ObjectStoreError("unauthorized", "s3", "x", { status: 403 }), new ObjectStoreError("not_found", "s3", "x", { status: 404 }),
+    Object.assign(new Error("x"), { name: "KMS.NotFoundException" }), Object.assign(new Error("x"), { code: "ledger_revision_index_invalid" }),
+    Object.assign(new Error("x"), { code: "ledger_store_error" }), new SyntaxError("x"), Object.assign(new Error("x"), { status: Symbol("s") }), null])
+    expect(markerReadRetryable(e)).toBe(false);
+
+  // Backoff: full jitter under min(maxMs, baseMs * 2^(n-1)); attempts bound the tries; each retry is counted.
+  const sleeps: number[] = [];
+  const counter = { retries: 0 };
+  let calls = 0;
+  await expect(withMarkerReadRetry(async () => { calls++; throw transient(); },
+    { ...MARKER_READ_RETRY, maxMs: 1_000, sleep: async (ms) => { sleeps.push(ms); }, random: () => 0.999 }, counter)).rejects.toMatchObject({ code: "transient" });
+  expect([calls, counter.retries, sleeps]).toEqual([5, 4, [199, 399, 799, 999]]);
+  const c2 = { retries: 0 };
+  let n2 = 0;
+  await expect(withMarkerReadRetry(async () => { n2++; throw new ObjectStoreError("unauthorized", "s3", "x", { status: 403 }); }, fast, c2))
+    .rejects.toMatchObject({ code: "unauthorized" });
+  expect([n2, c2.retries]).toEqual([1, 0]);
+  // The retrying store retries reads only; a put failing transiently is NOT retried.
+  const base = fresh();
+  let puts = 0;
+  const rs = markerRetryingReadStore(wrap(base, { put: (async () => { puts++; throw transient(); }) as ObjectStore["put"] }), fast, { retries: 0 });
+  await expect(rs.put(objectKey(`${ROOT}/x`), new Uint8Array([1]))).rejects.toMatchObject({ code: "transient" });
+  expect(puts).toBe(1);
+  expect(rs.backend).toBe(base.backend);
+
+  // End to end: the FIRST GET of every fence and revision shard fails transiently; the org is proven and written.
+  const failOnce = (store: ObjectStore, match: (k: string) => boolean) => {
+    const failed = new Set<string>();
+    return wrap(store, { getObject: (async (key: any, ...rest: any[]) => {
+      const k = String(key);
+      if (match(k) && !failed.has(k)) { failed.add(k); throw transient(); }
+      return (store as any).getObject(key, ...rest);
+    }) as ObjectStore["getObject"] });
+  };
+  const rows = [slotRow("origin-1", "rec-1", 3), slotRow("origin-1", "rec-2", 3)];
+  const u = fresh();
+  await backfillWrites(u, await fence(u), rows);
+  const flaky = (k: string) => k.includes("/ledger/revisions/") || k.endsWith("upload-fences.json");
+  const ok = await popRun(failOnce(u, flaky), { slotRows: rows }, 2, { verify: cleanVerify as MarkerRunOptions["verify"], readRetry: fast });
+  expect(ok).toMatchObject({ orgs_refused: 0, orgs_written: 1, population: { expected: 2, covered: 2, missing: 0 }, controls: { unreadable: 0 } });
+  expect(ok.read_retries.controls).toBeGreaterThanOrEqual(1);
+  expect(ok.read_retries.population).toBeGreaterThanOrEqual(1);
+  // The same with the REAL layout verify: its reads go through the retrying store, and the org is still written.
+  const u2 = fresh();
+  await backfillWrites(u2, await fence(u2), rows);
+  const ok2 = await popRun(failOnce(u2, flaky), { slotRows: rows }, 2, { readRetry: fast });
+  expect(ok2).toMatchObject({ orgs_refused: 0, orgs_written: 1 });
+  expect(ok2.read_retries.layout_verify + ok2.read_retries.controls + ok2.read_retries.population).toBeGreaterThanOrEqual(2);
+
+  // A shard that is ALWAYS transient still refuses revision_layout_unreadable after the bounded attempts (4 retries), no write.
+  const u3 = fresh();
+  await backfillWrites(u3, await fence(u3), [rows[0]!]);
+  const dead = wrap(u3, { getObject: (async (key: any, ...rest: any[]) => {
+    if (String(key).includes("/ledger/revisions/")) throw transient();
+    return (u3 as any).getObject(key, ...rest);
+  }) as ObjectStore["getObject"] });
+  const orig = console.error;
+  console.error = () => {};
+  try {
+    const bad = await popRun(dead, { slotRows: [rows[0]!] }, 1, { verify: cleanVerify as MarkerRunOptions["verify"], readRetry: fast });
+    expect(bad).toMatchObject({ orgs_written: 0, refused_codes: { revision_layout_unreadable: 1 }, read_retries: { population: 4 },
+      unreadable_ledger_codes: { ledger_store_transient: 1 } });
+    expect(await get(u3, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+    // A 403 on the shard is not retried at all.
+    const denied = wrap(u3, { getObject: (async (key: any, ...rest: any[]) => {
+      if (String(key).includes("/ledger/revisions/")) throw new ObjectStoreError("unauthorized", "s3", "x", { status: 403 });
+      return (u3 as any).getObject(key, ...rest);
+    }) as ObjectStore["getObject"] });
+    const d = await popRun(denied, { slotRows: [rows[0]!] }, 1, { verify: cleanVerify as MarkerRunOptions["verify"], readRetry: fast });
+    expect(d).toMatchObject({ refused_codes: { revision_layout_unreadable: 1 }, read_retries: { population: 0 }, unreadable_causes: { population: { access_denied: 1 } } });
+  } finally { console.error = orig; }
 });
