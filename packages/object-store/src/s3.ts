@@ -9,6 +9,7 @@ import {
   type PutMode,
   type Provider,
   type Transport,
+  responseText,
 } from "./core.js";
 import { encodeKeyPath, sha256Hex } from "./crypto.js";
 import { ObjectStoreError, errorForStatus } from "./errors.js";
@@ -254,8 +255,9 @@ class S3Transport implements Transport {
     url.searchParams.set("max-keys", String(pageSize));
     if (cursor) url.searchParams.set("continuation-token", cursor);
     const res = await this.#request(prefix, "GET", url, new Headers());
-    const text = await res.text();
-    if (!res.ok) throw errorForStatus(BACKEND, prefix, res.status, text);
+    // The status first: a 403/404 whose error body resets must still be that status, not a retryable reset.
+    if (!res.ok) throw errorForStatus(BACKEND, prefix, res.status, await errorBody(res));
+    const text = await responseText(BACKEND, prefix, res);
     const items: ObjectMeta[] = xmlElements(text, "Contents").map((c) => ({
       key: (xmlText(c, "Key") ?? "") as ObjectKey,
       size: Number(xmlText(c, "Size") ?? 0),

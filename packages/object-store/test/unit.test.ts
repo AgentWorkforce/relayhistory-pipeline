@@ -288,3 +288,30 @@ describe("S3 put: abort signal and the created version id", () => {
     expect(signals).toHaveLength(1);
   });
 });
+
+
+describe("LIST status before body (a reset in the response body)", () => {
+  const reset = () => Object.assign(new TypeError("terminated"), { cause: Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }) });
+  /** A response whose body delivers a partial chunk, then resets. */
+  const truncated = (status: number, chunk: string) => new Response(new ReadableStream<Uint8Array>({
+    start(c) { c.enqueue(new TextEncoder().encode(chunk)); },
+    pull(c) { c.error(reset()); },
+  }), { status });
+  const s3 = async (res: () => Response) => (await import("../src/s3.js")).createS3Store({ bucket: "b", region: "us-east-1", endpoint: "http://localhost:1",
+    credentials: { accessKeyId: "k", secretAccessKey: "s" }, fetch: (async () => res()) as typeof fetch });
+  it("S3: a 403 or 404 whose error body resets keeps its status (not retryable)", async () => {
+    await expect((await s3(() => truncated(403, "<Error><Code>AccessDenied"))).list(objectKey("p"))).rejects.toMatchObject({ code: "unauthorized", status: 403 });
+    await expect((await s3(() => truncated(404, "<Error><Code>NoSuchBucket"))).list(objectKey("p"))).rejects.toMatchObject({ code: "not_found", status: 404 });
+  });
+  it("S3: a truncated 200 or 503 is transient (retryable), the 200 with its closed transport cause", async () => {
+    await expect((await s3(() => truncated(200, "<ListBucketResult><Contents>"))).list(objectKey("p"))).rejects.toMatchObject({ code: "transient", transportCause: "econnreset" });
+    await expect((await s3(() => truncated(503, "<Error><Code>SlowDown"))).list(objectKey("p"))).rejects.toMatchObject({ code: "transient", status: 503 });
+  });
+  it("Azure: a 403 whose error body resets keeps its status; a truncated 200 is transient", async () => {
+    const { createAzureBlobStore } = await import("../src/azure.js");
+    const az = (res: () => Response) => createAzureBlobStore({ account: "fxacct", container: "fx-container", endpoint: "http://127.0.0.1:1/fxacct",
+      auth: { kind: "sharedKey", accountKey: Buffer.from("k".repeat(32)).toString("base64") }, fetch: (async () => res()) as typeof fetch });
+    await expect(az(() => truncated(403, "<Error><Code>AuthorizationFailure")).list(objectKey("p"))).rejects.toMatchObject({ code: "unauthorized", status: 403 });
+    await expect(az(() => truncated(200, "<EnumerationResults><Blobs>")).list(objectKey("p"))).rejects.toMatchObject({ code: "transient" });
+  });
+});

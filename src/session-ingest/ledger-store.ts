@@ -117,7 +117,14 @@ export function ledgerRoutedStore(main: ObjectStore, ledger: ObjectStore, keyRoo
       const page = await store.list(prefix, at);
       return { page, items: page.items.filter((i) => own(k(i)) && (s.a === undefined || k(i) > s.a)) };
     };
-    const [pm, pl] = await Promise.all([fetch(main, s.m, (x) => !isLedger(x)), fetch(ledger, s.l, isLedger)]);
+    // Both physical LISTs SETTLE before this one answers, so a caller that retries or moves on never leaves a LIST
+    // outstanding. On failure the error is chosen from BOTH: a permanent one (not transientFailure) wins over a transient
+    // one, so a quick 503 from one bucket never masks the other's 403 from a caller that retries transients; otherwise
+    // (one failure, or both of the same kind) the first in time, as before.
+    const errors: unknown[] = [];
+    const settle = <T>(pr: Promise<T>) => pr.catch((e) => { errors.push(e); return undefined as T; });
+    const [pm, pl] = await Promise.all([settle(fetch(main, s.m, (x) => !isLedger(x))), settle(fetch(ledger, s.l, isLedger))]);
+    if (errors.length) throw errors.find((e) => !transientFailure(e)) ?? errors[0];
     // Everything up to the smallest last key of a side that has more pages is final; the rest waits for that side.
     const lastOf = (p: Page) => (p.items.length ? k(p.items[p.items.length - 1]!) : undefined);
     // A side with more pages but an EMPTY page says nothing about where it stands: emit nothing this round and advance

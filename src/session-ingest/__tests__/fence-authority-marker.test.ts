@@ -17,6 +17,11 @@ import {
   markerErrorClass,
   markerErrorName,
   markerLedgerCode,
+  markerReadRetryable,
+  markerRetryingReadStore,
+  withMarkerReadRetry,
+  markerPool,
+  MARKER_READ_RETRY,
   MARKER_ATTESTATIONS,
   MARKER_ATTEST_CLAUSE,
   MARKER_POPULATION_FETCH_ROWS,
@@ -1418,5 +1423,288 @@ test("unreadable diagnostics are closed and contained (review HOLD fd2c94aa): no
     expect(l).not.toContain(UUID);
     expect(l).not.toContain(UUID.replaceAll("-", "_"));
     expect(l).toMatch(/^fence_authority_marker_unreadable stage=(layout_verify|controls|population) class=[a-z_]+ error=[A-Za-z.]+( code=ledger_[a-z0-9_]+)?$/u);
+  }
+});
+
+
+test("read retry (Kareem marker-dry: one transient GET in ~37k refused the org): transient reads retry with bounded backoff, persistent or non-transient still refuse", async () => {
+  const fast = { attempts: 5, baseMs: 200, maxMs: 5_000, sleep: async () => {} };
+  const transient = () => new ObjectStoreError("transient", "s3", "x", { status: 503, transportCause: "econnreset" });
+  // Classification: only transient store/ledger codes and the network/timeout/throttled classes retry.
+  expect(markerReadRetryable(transient())).toBe(true);
+  expect(markerReadRetryable(Object.assign(new Error("x"), { name: "LedgerUnavailableError", code: "ledger_store_transient" }))).toBe(true);
+  expect(markerReadRetryable(Object.assign(new Error("x"), { code: "ECONNRESET" }))).toBe(true);
+  expect(markerReadRetryable(Object.assign(new Error("x"), { name: "SlowDown", $metadata: { httpStatusCode: 503 } }))).toBe(true);
+  for (const e of [new ObjectStoreError("unauthorized", "s3", "x", { status: 403 }), new ObjectStoreError("not_found", "s3", "x", { status: 404 }),
+    Object.assign(new Error("x"), { name: "KMS.NotFoundException" }), Object.assign(new Error("x"), { code: "ledger_revision_index_invalid" }),
+    Object.assign(new Error("x"), { code: "ledger_store_error" }), new SyntaxError("x"), Object.assign(new Error("x"), { status: Symbol("s") }), null])
+    expect(markerReadRetryable(e)).toBe(false);
+
+  // Backoff: full jitter under min(maxMs, baseMs * 2^(n-1)); attempts bound the tries; each retry is counted.
+  const sleeps: number[] = [];
+  const counter = { retries: 0 };
+  let calls = 0;
+  await expect(withMarkerReadRetry(async () => { calls++; throw transient(); },
+    { ...MARKER_READ_RETRY, maxMs: 1_000, sleep: async (ms) => { sleeps.push(ms); }, random: () => 0.999 }, counter)).rejects.toMatchObject({ code: "transient" });
+  expect([calls, counter.retries, sleeps]).toEqual([5, 4, [199, 399, 799, 999]]);
+  const c2 = { retries: 0 };
+  let n2 = 0;
+  await expect(withMarkerReadRetry(async () => { n2++; throw new ObjectStoreError("unauthorized", "s3", "x", { status: 403 }); }, fast, c2))
+    .rejects.toMatchObject({ code: "unauthorized" });
+  expect([n2, c2.retries]).toEqual([1, 0]);
+  // The retrying store retries reads only; a put failing transiently is NOT retried.
+  const base = fresh();
+  let puts = 0;
+  const rs = markerRetryingReadStore(wrap(base, { put: (async () => { puts++; throw transient(); }) as ObjectStore["put"] }), fast, { retries: 0 });
+  await expect(rs.put(objectKey(`${ROOT}/x`), new Uint8Array([1]))).rejects.toMatchObject({ code: "transient" });
+  expect(puts).toBe(1);
+  expect(rs.backend).toBe(base.backend);
+
+  // End to end: the FIRST GET of every fence and revision shard fails transiently; the org is proven and written.
+  const failOnce = (store: ObjectStore, match: (k: string) => boolean) => {
+    const failed = new Set<string>();
+    return wrap(store, { getObject: (async (key: any, ...rest: any[]) => {
+      const k = String(key);
+      if (match(k) && !failed.has(k)) { failed.add(k); throw transient(); }
+      return (store as any).getObject(key, ...rest);
+    }) as ObjectStore["getObject"] });
+  };
+  const rows = [slotRow("origin-1", "rec-1", 3), slotRow("origin-1", "rec-2", 3)];
+  const u = fresh();
+  await backfillWrites(u, await fence(u), rows);
+  const flaky = (k: string) => k.includes("/ledger/revisions/") || k.endsWith("upload-fences.json");
+  const ok = await popRun(failOnce(u, flaky), { slotRows: rows }, 2, { verify: cleanVerify as MarkerRunOptions["verify"], readRetry: fast });
+  expect(ok).toMatchObject({ orgs_refused: 0, orgs_written: 1, population: { expected: 2, covered: 2, missing: 0 }, controls: { unreadable: 0 } });
+  expect(ok.read_retries.controls).toBeGreaterThanOrEqual(1);
+  expect(ok.read_retries.population).toBeGreaterThanOrEqual(1);
+  // The same with the REAL layout verify: its reads go through the retrying store, and the org is still written.
+  const u2 = fresh();
+  await backfillWrites(u2, await fence(u2), rows);
+  const ok2 = await popRun(failOnce(u2, flaky), { slotRows: rows }, 2, { readRetry: fast });
+  expect(ok2).toMatchObject({ orgs_refused: 0, orgs_written: 1 });
+  expect(ok2.read_retries.layout_verify + ok2.read_retries.controls + ok2.read_retries.population).toBeGreaterThanOrEqual(2);
+
+  // A shard that is ALWAYS transient still refuses revision_layout_unreadable after the bounded attempts (4 retries), no write.
+  const u3 = fresh();
+  await backfillWrites(u3, await fence(u3), [rows[0]!]);
+  const dead = wrap(u3, { getObject: (async (key: any, ...rest: any[]) => {
+    if (String(key).includes("/ledger/revisions/")) throw transient();
+    return (u3 as any).getObject(key, ...rest);
+  }) as ObjectStore["getObject"] });
+  const orig = console.error;
+  console.error = () => {};
+  try {
+    const bad = await popRun(dead, { slotRows: [rows[0]!] }, 1, { verify: cleanVerify as MarkerRunOptions["verify"], readRetry: fast });
+    expect(bad).toMatchObject({ orgs_written: 0, refused_codes: { revision_layout_unreadable: 1 }, read_retries: { population: 4 },
+      unreadable_ledger_codes: { ledger_store_transient: 1 } });
+    expect(await get(u3, orgFenceAuthorityKey(ROOT, ORG1))).toBeNull();
+    // A 403 on the shard is not retried at all.
+    const denied = wrap(u3, { getObject: (async (key: any, ...rest: any[]) => {
+      if (String(key).includes("/ledger/revisions/")) throw new ObjectStoreError("unauthorized", "s3", "x", { status: 403 });
+      return (u3 as any).getObject(key, ...rest);
+    }) as ObjectStore["getObject"] });
+    const d = await popRun(denied, { slotRows: [rows[0]!] }, 1, { verify: cleanVerify as MarkerRunOptions["verify"], readRetry: fast });
+    expect(d).toMatchObject({ refused_codes: { revision_layout_unreadable: 1 }, read_retries: { population: 0 }, unreadable_causes: { population: { access_denied: 1 } } });
+  } finally { console.error = orig; }
+});
+
+
+test("read retry (review HOLD de7d5224): one budget per object covers the BODY, and a terminal failure stops the pool and settles it before the org returns", async () => {
+  const fast = { attempts: 5, baseMs: 200, maxMs: 5_000, sleep: async () => {} };
+  const reset = () => Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+  /** A body that delivers one chunk, then throws a raw ECONNRESET (as a reset mid-response does). */
+  const brokenBody = () => new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new TextEncoder().encode("{\"v\":")); }, pull(c) { c.error(reset()); } });
+  const rows = [slotRow("origin-1", "rec-1", 3), slotRow("origin-1", "rec-2", 3)];
+  const bodyResets = (store: ObjectStore, match: (k: string) => boolean, times: number) => {
+    const n = new Map<string, number>();
+    return wrap(store, { getObject: (async (key: any, ...rest: any[]) => {
+      const k = String(key), got = await (store as any).getObject(key, ...rest);
+      if (match(k) && (n.get(k) ?? 0) < times) { n.set(k, (n.get(k) ?? 0) + 1); return { meta: got.meta, body: brokenBody() }; }
+      return got;
+    }) as ObjectStore["getObject"] });
+  };
+  const shardOrFence = (k: string) => k.includes("/ledger/revisions/") || k.endsWith("upload-fences.json");
+  // A reset mid-body on the first read of every fence and shard: retried within the object's budget; the org is written.
+  const u = fresh();
+  await backfillWrites(u, await fence(u), rows);
+  const ok = await popRun(bodyResets(u, shardOrFence, 1), { slotRows: rows }, 2, { verify: cleanVerify as MarkerRunOptions["verify"], readRetry: fast });
+  expect(ok).toMatchObject({ orgs_refused: 0, orgs_written: 1, population: { covered: 2, missing: 0 }, controls: { unreadable: 0 } });
+  expect(ok.read_retries.population).toBeGreaterThanOrEqual(1);
+  expect(ok.read_retries.controls).toBeGreaterThanOrEqual(1);
+  // The same through the REAL layout verify (its getObject body is consumed inside the wrapper's budget too).
+  const u2 = fresh();
+  await backfillWrites(u2, await fence(u2), rows);
+  expect(await popRun(bodyResets(u2, shardOrFence, 1), { slotRows: rows }, 2, { readRetry: fast })).toMatchObject({ orgs_refused: 0, orgs_written: 1 });
+  // Body resets on every try: refused after the budget, and the closed transport cause survives (ledger_store_transient,
+  // class network), not ledger_store_error.
+  const lines: string[] = [];
+  const orig = console.error;
+  console.error = (...a: unknown[]) => { lines.push(a.map(String).join(" ")); };
+  try {
+    const u3 = fresh();
+    await backfillWrites(u3, await fence(u3), rows);
+    const bad = await popRun(bodyResets(u3, (k) => k.includes("/ledger/revisions/"), 99), { slotRows: rows }, 2,
+      { verify: cleanVerify as MarkerRunOptions["verify"], readRetry: fast, concurrency: 1 });
+    expect(bad).toMatchObject({ orgs_written: 0, refused_codes: { revision_layout_unreadable: 1 }, read_retries: { population: 4 },
+      unreadable_causes: { population: { network: 1 } }, unreadable_ledger_codes: { ledger_store_transient: 1 } });
+  } finally { console.error = orig; }
+  expect(lines).toContain("fence_authority_marker_unreadable stage=population class=network error=LedgerUnavailableError code=ledger_store_transient");
+
+  // markerPool: a terminal failure starts no new item, stops in-flight retries, and settles before it rejects.
+  const started: string[] = [];
+  let releaseB!: () => void, bSettled = false;
+  const gate: { stopped?: boolean } = {};
+  const pool = markerPool(["a", "b", "c"], 2, async (x) => {
+    started.push(x);
+    if (x === "a") throw new ObjectStoreError("unauthorized", "s3", "x", { status: 403 });
+    if (x === "b") { await new Promise<void>((r) => { releaseB = r; }); bSettled = true; }
+  }, gate);
+  let rejected = false;
+  void pool.catch(() => { rejected = true; });
+  await new Promise((r) => setTimeout(r, 5));
+  expect([gate.stopped, rejected, started]).toEqual([true, false, ["a", "b"]]);
+  releaseB();
+  await expect(pool).rejects.toMatchObject({ code: "unauthorized" });
+  expect([bSettled, started]).toEqual([true, ["a", "b"]]);
+  // A stopped stage never retries.
+  const stopped = { retries: 0, stopped: true };
+  let tries = 0;
+  await expect(withMarkerReadRetry(async () => { tries++; throw reset(); }, fast, stopped)).rejects.toMatchObject({ code: "ECONNRESET" });
+  expect([tries, stopped.retries]).toEqual([1, 0]);
+
+  // End to end at concurrency 2 over 3+ shards: the first shard GET is denied while a sibling is pending; the sibling's
+  // transient is NOT retried, no further shard is started, and nothing reads after the org returns.
+  const many = Array.from({ length: 24 }, (_, i) => slotRow("origin-1", `rec-${i}`, 3));
+  const m = fresh();
+  const shards = await backfillWrites(m, await fence(m), many);
+  expect(new Set(shards).size).toBeGreaterThanOrEqual(3);
+  let gets = 0, after = 0, done = false;
+  const racing = wrap(m, { getObject: (async (key: any, ...rest: any[]) => {
+    if (!String(key).includes("/ledger/revisions/")) return (m as any).getObject(key, ...rest);
+    if (done) after++;
+    if (++gets === 1) throw new ObjectStoreError("unauthorized", "s3", "x", { status: 403 });
+    await new Promise((r) => setTimeout(r, 20));
+    throw new ObjectStoreError("transient", "s3", "x", { status: 503 });
+  }) as ObjectStore["getObject"] });
+  console.error = () => {};
+  try {
+    const r = await popRun(racing, { slotRows: many }, many.length, { verify: cleanVerify as MarkerRunOptions["verify"], readRetry: fast, concurrency: 2 });
+    done = true;
+    expect(r).toMatchObject({ orgs_written: 0, refused_codes: { revision_layout_unreadable: 1 }, read_retries: { population: 0 },
+      unreadable_causes: { population: { access_denied: 1 } } });
+    expect(gets).toBe(2);
+    await new Promise((res) => setTimeout(res, 60));
+    expect(after).toBe(0);
+  } finally { console.error = orig; }
+});
+
+
+test("read retry (review HOLD acf7f509): a routed LIST settles both buckets before a retry or refusal; a retry is charged only when its attempt starts", async () => {
+  const fast = { attempts: 5, baseMs: 200, maxMs: 5_000, sleep: async () => {} };
+  const prefix = objectKey(`${ROOT}/.admission-inbox/${ORG1}`);
+  const tick = () => new Promise((r) => setTimeout(r, 5));
+  // The Locker bucket answers 503 at once; the ledger bucket's LIST is HELD until released.
+  const build = (mainErr: () => Error) => {
+    const main = fresh(), ledger = fresh();
+    let active = 0, maxActive = 0, ledgerLists = 0, mainLists = 0;
+    const held: (() => void)[] = [];
+    const m = wrap(main, { list: (async () => { mainLists++; throw mainErr(); }) as ObjectStore["list"] });
+    const l = wrap(ledger, { list: (async (p: any, c: any) => {
+      ledgerLists++; active++; maxActive = Math.max(maxActive, active);
+      await new Promise<void>((r) => held.push(r));
+      active--;
+      return (ledger as any).list(p, c);
+    }) as ObjectStore["list"] });
+    const counter = { retries: 0 };
+    const store = markerRetryingReadStore(ledgerRoutedStore(m, l, ROOT), fast, counter);
+    return { store, counter, held, stats: () => ({ active, maxActive, ledgerLists, mainLists }) };
+  };
+  // Transient: each attempt waits for its held ledger LIST; never more than one outstanding, and none left on refusal.
+  const t = build(() => new ObjectStoreError("transient", "s3", "x", { status: 503 }));
+  let settled = false;
+  const lp = t.store.list(prefix).then(() => { settled = true; }, (e) => { settled = true; throw e; });
+  for (let i = 0; i < 5; i++) {
+    await tick();
+    expect(settled).toBe(false);
+    expect(t.stats()).toMatchObject({ active: 1, maxActive: 1, ledgerLists: i + 1 });
+    t.held.shift()!();
+  }
+  await expect(lp).rejects.toMatchObject({ code: "transient" });
+  expect(t.stats()).toMatchObject({ active: 0, maxActive: 1, ledgerLists: 5, mainLists: 5 });
+  expect(t.counter.retries).toBe(4);
+  // Permanent (403): no retry at all; the refusal still waits for the held ledger LIST, so nothing is left outstanding.
+  const d = build(() => new ObjectStoreError("unauthorized", "s3", "x", { status: 403 }));
+  let dSettled = false;
+  const dp = d.store.list(prefix).then(() => { dSettled = true; }, (e) => { dSettled = true; throw e; });
+  await tick();
+  expect([dSettled, d.stats().active]).toEqual([false, 1]);
+  d.held.shift()!();
+  await expect(dp).rejects.toMatchObject({ code: "unauthorized" });
+  expect(d.stats()).toMatchObject({ active: 0, ledgerLists: 1, mainLists: 1 });
+  expect(d.counter.retries).toBe(0);
+
+  // Receipt accuracy: a read whose backoff ends after the stage stopped makes no second request and charges no retry.
+  const counter: { retries: number; stopped?: boolean } = { retries: 0 };
+  let release!: () => void, gets = 0;
+  const pending = withMarkerReadRetry(async () => { gets++; throw new ObjectStoreError("transient", "s3", "x", { status: 503 }); },
+    { ...fast, sleep: () => new Promise<void>((r) => { release = r; }) }, counter);
+  await tick();
+  counter.stopped = true;
+  release();
+  await expect(pending).rejects.toMatchObject({ code: "transient" });
+  expect([gets, counter.retries]).toEqual([1, 0]);
+});
+
+
+test("read retry (review HOLD d7dc700f): when both buckets of a routed LIST fail, a permanent error wins in either arrival order and is not retried", async () => {
+  const fast = { attempts: 5, baseMs: 200, maxMs: 5_000, sleep: async () => {} };
+  const prefix = objectKey(`${ROOT}/.admission-inbox/${ORG1}`);
+  const t503 = () => new ObjectStoreError("transient", "s3", "x", { status: 503 });
+  const p403 = () => new ObjectStoreError("unauthorized", "s3", "x", { status: 403 });
+  /** Each bucket fails on its FIRST list only, after `delay` ms; later lists succeed (so a wrongly retried 403 is swallowed). */
+  const bucket = (store: ObjectStore, err: () => Error, delay: number) => {
+    let n = 0;
+    return { calls: () => n, store: wrap(store, { list: (async (p: any, c: any) => {
+      if (++n === 1) { await new Promise((r) => setTimeout(r, delay)); throw err(); }
+      return (store as any).list(p, c);
+    }) as ObjectStore["list"] }) };
+  };
+  for (const [mainErr, mainDelay, ledgerErr, ledgerDelay] of [[t503, 0, p403, 15], [p403, 0, t503, 15], [p403, 15, t503, 0], [t503, 15, p403, 0]] as const) {
+    const m = bucket(fresh(), mainErr, mainDelay), l = bucket(fresh(), ledgerErr, ledgerDelay);
+    const counter = { retries: 0 };
+    const store = markerRetryingReadStore(ledgerRoutedStore(m.store, l.store, ROOT), fast, counter);
+    await expect(store.list(prefix)).rejects.toMatchObject({ code: "unauthorized" });
+    expect([m.calls(), l.calls(), counter.retries]).toEqual([1, 1, 0]);
+  }
+  // Both transient: retried, and the second attempt's page is returned (first-error choice unchanged among transients).
+  const m2 = bucket(fresh(), t503, 0), l2 = bucket(fresh(), t503, 5);
+  const c2 = { retries: 0 };
+  await expect(markerRetryingReadStore(ledgerRoutedStore(m2.store, l2.store, ROOT), fast, c2).list(prefix)).resolves.toMatchObject({ items: [] });
+  expect([m2.calls(), l2.calls(), c2.retries]).toEqual([2, 2, 1]);
+});
+
+
+test("read retry (review HOLD c967bdc9): through the REAL S3 adapter, a 403/404 LIST whose error body resets is refused at once; a truncated 200/503 is retried", async () => {
+  const { createS3Store } = await import("../../shared/vendor.ts");
+  const fast = { attempts: 5, baseMs: 200, maxMs: 5_000, sleep: async () => {} };
+  const reset = () => Object.assign(new TypeError("terminated"), { cause: Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }) });
+  const truncated = (status: number, chunk: string) => new Response(new ReadableStream<Uint8Array>({
+    start(c) { c.enqueue(new TextEncoder().encode(chunk)); }, pull(c) { c.error(reset()); } }), { status });
+  const ok = () => new Response("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>", { status: 200 });
+  const run = async (first: () => Response) => {
+    let calls = 0;
+    const s3 = createS3Store({ bucket: "b", region: "us-east-1", endpoint: "http://localhost:1", credentials: { accessKeyId: "k", secretAccessKey: "s" },
+      fetch: (async () => (++calls === 1 ? first() : ok())) as typeof fetch }) as unknown as ObjectStore;
+    const counter = { retries: 0 };
+    const out = await markerRetryingReadStore(s3, fast, counter).list(objectKey(`${ROOT}/.admission-inbox/${ORG1}`)).then((p) => p, (e) => e);
+    return { out, calls, retries: counter.retries };
+  };
+  for (const [status, code] of [[403, "unauthorized"], [404, "not_found"]] as const) {
+    const r = await run(() => truncated(status, "<Error><Code>X"));
+    expect([r.out?.code, r.out?.status, r.calls, r.retries]).toEqual([code, status, 1, 0]);
+  }
+  for (const status of [200, 503]) {
+    const r = await run(() => truncated(status, "<ListBucketResult><Contents>"));
+    expect([r.out?.items, r.calls, r.retries]).toEqual([[], 2, 1]);
   }
 });
