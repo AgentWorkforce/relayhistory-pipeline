@@ -185,7 +185,8 @@ const MAX_SUMMARY_OBJECT_BYTES = 1024 * 1024;
  * pointing at a hash the object no longer has. One holding another completion
  * (an earlier attempt's object whose pointer never committed, or a duplicate
  * delivery's) is replaced, on its version, so the object, the row and the
- * directory projection always carry the same completion. The same manifest
+ * directory projection always carry the same completion; unless a committed
+ * pointer still names it (`mayReplace`): that is a same-revision winner, kept. The same manifest
  * with another status (an opt-out after a summary) is overwritten.
  */
 export async function writeSummaryObject(args: {
@@ -197,7 +198,13 @@ export async function writeSummaryObject(args: {
   /** The index row under the caller's lock: its revision and manifest SHA-256. */
   current: { revision: number; manifestSha256: string };
   storeTimeoutMs?: number;
-}): Promise<WrittenSummary | { outcome: "stale"; storedRevision: number }> {
+  /**
+   * Asked, under the caller's lock, before an object of this same manifest, revision and status but another
+   * completion is replaced, with that object's SHA-256: false when a committed pointer still names those bytes
+   * (a same-revision winner), and the write then returns `live` without writing. Absent: it is replaced.
+   */
+  mayReplace?: (storedSha256: string) => Promise<boolean>;
+}): Promise<WrittenSummary | { outcome: "stale"; storedRevision: number } | { outcome: "live" }> {
   const { store, record } = args;
   if (record.revision !== args.current.revision)
     return { outcome: "stale", storedRevision: args.current.revision };
@@ -236,9 +243,11 @@ export async function writeSummaryObject(args: {
       head.metadata[META_SUMMARY_REVISION] === String(record.revision) &&
       head.metadata[META_SUMMARY_STATUS] === record.status
     ) {
-      const reused = await reusableDigest(call, store, k, current, args.key, record);
-      if (reused)
-        return { outcome: "written", key: args.key, sha256: reused, keyId };
+      const stored = await storedCompletion(call, store, k, current, args.key, record);
+      if (stored?.same)
+        return { outcome: "written", key: args.key, sha256: stored.sha256, keyId };
+      // Another completion: replaced only as a genuine orphan, never under a committed pointer that names it.
+      if (stored && args.mayReplace && !(await args.mayReplace(stored.sha256))) return { outcome: "live" };
     }
     try {
       await call(() =>
@@ -280,21 +289,21 @@ const COMPLETION_FIELDS = [
 ] as const satisfies readonly (keyof SummaryRecord)[];
 
 /**
- * The SHA-256 of the stored object when it holds this same completion; undefined when it is gone, unreadable
- * under the current key, or holds another completion, and the caller then replaces it on its version. A
+ * The stored object's SHA-256 and whether it holds this same completion (`same`, reused); undefined when it is
+ * gone or unreadable under the current key. Another completion is replaced on its version by the caller. A
  * same-manifest object may be an orphan of another completion: an attempt whose object landed but whose pointer
  * never committed (a crash, a failed upsert, a store call that landed after its timeout), or a duplicate
  * delivery's. Reused, its text would sit under this attempt's pointer tokens and directory text. An identical
  * replay (the deterministic extractive summary) still reuses the stored bytes.
  */
-async function reusableDigest(
+async function storedCompletion(
   call: <T>(fn: () => Promise<T>) => Promise<T>,
   store: ObjectStore,
   k: ReturnType<typeof objectKey>,
   current: { keyId: string; key: CryptoKey },
   key: string,
   record: SummaryRecord,
-): Promise<string | undefined> {
+): Promise<{ sha256: string; same: boolean } | undefined> {
   let body: Uint8Array;
   try {
     const object = await call(() => store.getObject(k));
@@ -310,8 +319,8 @@ async function reusableDigest(
   const envelope = parseEnvelope(body);
   if (!envelope || envelope.key_id !== current.keyId) return undefined;
   const stored = await open(current.key, envelope, key, record.kind, record.revision);
-  if (!stored || COMPLETION_FIELDS.some((f) => stored[f] !== record[f])) return undefined;
-  return await sha256Hex(body);
+  if (!stored) return undefined;
+  return { sha256: await sha256Hex(body), same: COMPLETION_FIELDS.every((f) => stored[f] === record[f]) };
 }
 
 async function withDeadline<T>(
