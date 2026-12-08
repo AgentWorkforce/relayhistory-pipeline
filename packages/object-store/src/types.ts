@@ -79,7 +79,7 @@ export interface ObjectStore {
    * `meta.version` from here, never from a separate `head`, which could
    * describe a newer version than the body that was read.
    */
-  getObject(key: ObjectKey, range?: ByteRange): Promise<GetObject>;
+  getObject(key: ObjectKey, range?: ByteRange, options?: { signal?: AbortSignal }): Promise<GetObject>;
   /**
    * Objects under `prefix` on a `/` boundary, in key order, at most
    * `pageSize` (default {@link DEFAULT_PAGE_SIZE}) per page.

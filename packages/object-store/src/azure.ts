@@ -201,11 +201,11 @@ class AzureTransport implements Transport {
     };
   }
 
-  async getObject(key: ObjectKey, range?: ByteRange): Promise<GetObject> {
+  async getObject(key: ObjectKey, range?: ByteRange, options?: { signal?: AbortSignal }): Promise<GetObject> {
     const headers = new Headers();
     if (range)
       headers.set("x-ms-range", `bytes=${range.start}-${range.end - 1}`);
-    const res = await this.#request(key, "GET", this.#blobUrl(key), headers);
+    const res = await this.#request(key, "GET", this.#blobUrl(key), headers, undefined, options?.signal);
     if (!res.ok || !res.body)
       throw errorForStatus(BACKEND, key, res.status, await errorBody(res));
     return {

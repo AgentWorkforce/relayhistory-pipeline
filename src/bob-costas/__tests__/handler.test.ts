@@ -226,6 +226,103 @@ describe("Bob Costas stores summaries as encrypted Locker objects, pointers in H
     expect(Number(healed.revision)).toBe(3);
   });
 
+  it("a content quarantine never undoes a concurrent same-revision success published after its pre-read snapshot (review HOLD b61a4812e)", async () => {
+    const { pg, db } = await setup();
+    const base = createFsStore({ root: mkdtempSync(join(tmpdir(), "bcq-")) });
+    const env = (uid: string, text: string) => JSON.stringify({
+      kind: "session_event", origin_id: "o1", record_id: uid, revision: "1", operation: "upsert",
+      received_at: "2026-11-16T00:00:00Z", payload: { kind: "text", role: "user", text, ts_ms: 1_763_251_200_000 },
+    });
+    await base.put(rawChunkKey(loc, 0, 0, "abcdef12", "jsonl"), zstdCompressSync(Buffer.from(env("r1", "hello") + "\n")));
+    await base.put(rawChunkKey(loc, 1, 100, "abcdef13", "jsonl"), zstdCompressSync(Buffer.from(env("r2", "z".repeat(200 * 1024)) + "\n")));
+    const keyring = await masterKeyring(parseMasterKeys(`k1:${"a".repeat(64)}`));
+    const m3 = { ...manifest(true, [{ seq: 0, start_offset: 0, sha256_8: "abcdef12" }, { seq: 1, start_offset: 100, sha256_8: "abcdef13" }]), revision: 3 };
+    // While this delivery reads (its pre-read snapshot saw no row), a concurrent delivery publishes revision 3 ready.
+    let raced = false;
+    const store = new Proxy(base, { get: (t, k) => k !== "get" ? Reflect.get(t, k) : async (key: unknown) => {
+      if (!raced) {
+        raced = true;
+        await pg.query(`INSERT INTO sessions.session_summaries (org_id, workspace_id, harness, session_id, machine_id, kind, trace_id, revision,
+          content_sha256, status, object_key, object_sha256, key_id, tokens_in, tokens_out, generated_at)
+          VALUES ($1,$2,$3,$4,$5,'long',$6::uuid,3,$7,'ready','k/concurrent','cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc','k1',0,0,now())`,
+          [message.ctx.orgId, m3.session.workspace_id, m3.session.harness, m3.session.session_id, m3.session.machine_id, m3.trace_id, m3.raw.content_sha256]);
+      }
+      return (t.get as (k: unknown) => unknown)(key);
+    } }) as typeof base;
+    const result = await bobCostasHandler("long", {
+      db, store, summarizer: extractiveSummarizer, directory: noDirectory, keyring,
+      reader: { provider: "fs", read: async () => ({ manifest: m3 }) } as never,
+      inputCaps: { sampling: true, maxChunks: 512, maxInputBytes: 1 << 20, maxChunkBytes: 64 * 1024 },
+    })(message, recorder);
+    expect(result).toEqual({ status: "skipped", reason: "summary_current" });
+    const row = (await pg.query<Record<string, unknown>>(`SELECT status, object_key, object_sha256 FROM sessions.session_summaries`)).rows[0]!;
+    expect(row).toMatchObject({ status: "ready", object_key: "k/concurrent", object_sha256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" });
+  });
+
+  it("a content quarantine's directory clear runs under the publication lock and skips when a ready summary landed after its commit (review HOLD b61a4812e)", async () => {
+    for (const race of [false, true]) {
+      const { pg, db } = await setup();
+      const store = createFsStore({ root: mkdtempSync(join(tmpdir(), "bcd2-")) });
+      const env = (uid: string, text: string) => JSON.stringify({
+        kind: "session_event", origin_id: "o1", record_id: uid, revision: "1", operation: "upsert",
+        received_at: "2026-11-16T00:00:00Z", payload: { kind: "text", role: "user", text, ts_ms: 1_763_251_200_000 },
+      });
+      await store.put(rawChunkKey(loc, 0, 0, "abcdef12", "jsonl"), zstdCompressSync(Buffer.from(env("r1", "hello") + "\n")));
+      await store.put(rawChunkKey(loc, 1, 100, "abcdef13", "jsonl"), zstdCompressSync(Buffer.from(env("r2", "z".repeat(200 * 1024)) + "\n")));
+      const keyring = await masterKeyring(parseMasterKeys(`k1:${"a".repeat(64)}`));
+      const m3 = { ...manifest(true, [{ seq: 0, start_offset: 0, sha256_8: "abcdef12" }, { seq: 1, start_offset: 100, sha256_8: "abcdef13" }]), revision: 3 };
+      const clears: unknown[] = [];
+      const directory = { write: async () => ({ written: true }), clear: async (k: unknown) => { clears.push(k); return true; } };
+      // The second pool connection is the post-commit directory guard: in the race case a concurrent delivery has
+      // published revision 3 ready between this delivery's COMMIT and its directory clear.
+      let connects = 0;
+      const pool = new Proxy(db.pool, { get: (t, k) => k !== "connect" ? Reflect.get(t, k) : async () => {
+        const c = await (t.connect as () => Promise<{ query: (q: string, p?: unknown[]) => Promise<unknown> }>).call(t);
+        if (++connects === 2 && race)
+          await pg.query(`UPDATE sessions.session_summaries SET status='ready', object_key='k/concurrent', object_sha256=$1, key_id='k1', content_sha256=$2`,
+            ["d".repeat(64), m3.raw.content_sha256]);
+        return c;
+      } });
+      const racedDb = new Proxy(db, { get: (t, k) => (k === "pool" ? pool : Reflect.get(t, k)) }) as typeof db;
+      await expect(bobCostasHandler("short", {
+        db: racedDb, store, summarizer: extractiveSummarizer, directory, keyring,
+        reader: { provider: "fs", read: async () => ({ manifest: m3 }) } as never,
+        inputCaps: { sampling: true, maxChunks: 512, maxInputBytes: 1 << 20, maxChunkBytes: 64 * 1024 },
+      })(message, recorder)).rejects.toMatchObject({ code: "summary_input_incomplete" });
+      expect(clears).toHaveLength(race ? 0 : 1);
+    }
+  }, 30_000);
+
+  it("without an injected directory, the guarded clear runs on the locked transaction's own connection (a one-slot pool cannot deadlock)", async () => {
+    const { db } = await setup();
+    const store = createFsStore({ root: mkdtempSync(join(tmpdir(), "bcd3-")) });
+    const env = (uid: string, text: string) => JSON.stringify({
+      kind: "session_event", origin_id: "o1", record_id: uid, revision: "1", operation: "upsert",
+      received_at: "2026-11-16T00:00:00Z", payload: { kind: "text", role: "user", text, ts_ms: 1_763_251_200_000 },
+    });
+    await store.put(rawChunkKey(loc, 0, 0, "abcdef12", "jsonl"), zstdCompressSync(Buffer.from(env("r1", "hello") + "\n")));
+    await store.put(rawChunkKey(loc, 1, 100, "abcdef13", "jsonl"), zstdCompressSync(Buffer.from(env("r2", "z".repeat(200 * 1024)) + "\n")));
+    const keyring = await masterKeyring(parseMasterKeys(`k1:${"a".repeat(64)}`));
+    const m3 = { ...manifest(true, [{ seq: 0, start_offset: 0, sha256_8: "abcdef12" }, { seq: 1, start_offset: 100, sha256_8: "abcdef13" }]), revision: 3 };
+    const byClient: string[][] = [];
+    let connects = 0;
+    const pool = new Proxy(db.pool, { get: (t, k) => k !== "connect" ? Reflect.get(t, k) : async () => {
+      const c = await (t.connect as () => Promise<{ query: (q: string, p?: unknown[]) => Promise<unknown> }>).call(t);
+      const texts: string[] = []; byClient[connects++] = texts;
+      return new Proxy(c, { get: (ct, ck) => ck !== "query" ? Reflect.get(ct, ck) : (q: string, p?: unknown[]) => { texts.push(q); return ct.query(q, p); } });
+    } });
+    const tracked = new Proxy(db, { get: (t, k) => (k === "pool" ? pool : Reflect.get(t, k)) }) as typeof db;
+    await expect(bobCostasHandler("short", {
+      db: tracked, store, summarizer: extractiveSummarizer, keyring,
+      reader: { provider: "fs", read: async () => ({ manifest: m3 }) } as never,
+      inputCaps: { sampling: true, maxChunks: 512, maxInputBytes: 1 << 20, maxChunkBytes: 64 * 1024 },
+    })(message, recorder)).rejects.toBeDefined(); // this fixture has no session_directory table; the clear's own error surfaces
+    // The guard connection (the second) took the publication lock AND ran the directory clear.
+    const guard = byClient[1]!.join("\n");
+    expect(guard).toContain("pg_advisory_xact_lock");
+    expect(guard).toMatch(/session_directory/);
+  }, 30_000);
+
   it("an envelope session that cannot be read whole has its summary cleared, then fails non-retryably", async () => {
     const { pg, db } = await setup();
     const store = createFsStore({ root: mkdtempSync(join(tmpdir(), "bch-")) });
@@ -604,4 +701,81 @@ describe("Bob Costas honours READER_MAX_RULESET only when it is set", () => {
     expect(await r.rows()).toEqual([{ status: "ready" }]);
     expect(r.reads).toEqual({ get: 0, getObject: 1 });
   }, 30_000);
+});
+
+describe("Bob Costas read deadline (summary-worker liveness incident 2026-11-28)", () => {
+  it("an envelope session whose whole read passes the deadline: every delivery (first or a later queue attempt) retries with the summary, object and pointer untouched", async () => {
+    const { pg, db } = await setup();
+    const store = createFsStore({ root: mkdtempSync(join(tmpdir(), "bcd-")) });
+    const env = (uid: string, text: string) => JSON.stringify({
+      kind: "session_event", origin_id: "o1", record_id: uid, revision: "1", operation: "upsert",
+      received_at: "2026-11-16T00:00:00Z", payload: { kind: "text", role: "user", text, ts_ms: 1_763_251_200_000 },
+    });
+    const chunks = Array.from({ length: 6 }, (_, i) => ({ seq: i, start_offset: i * 100, sha256_8: `abcd00${i}0` }));
+    for (const c of chunks) await store.put(rawChunkKey(loc, c.seq, c.start_offset, c.sha256_8, "jsonl"), zstdCompressSync(Buffer.from(env(`r${c.seq}`, `prompt ${c.seq}`) + "\n")));
+    const keyring = await masterKeyring(parseMasterKeys(`k1:${"a".repeat(64)}`));
+    const deps = { db, store, summarizer: extractiveSummarizer, directory: noDirectory, keyring };
+    const first = manifest(true, chunks.slice(0, 1));
+    await bobCostasHandler("long", { ...deps, reader: { provider: "fs", read: async () => ({ manifest: first }) } as never })(message, recorder);
+    expect((await pg.query<{ status: string }>(`SELECT status FROM sessions.session_summaries`)).rows[0]!.status).toBe("ready");
+    // Revision 3: six chunks of delivery envelopes (read WHOLE even with sampling on), and a clock that runs
+    // 20 s per reading, so the 10 s deadline passes after the first chunk.
+    const next = { ...manifest(true, chunks), revision: 3 };
+    const slowClock = () => { let t = Date.parse("2026-11-28T12:00:00Z"); return () => new Date((t += 20_000)); };
+    const run = (attempt: number) => (bobCostasHandler("long", {
+      ...deps, reader: { provider: "fs", read: async () => ({ manifest: next }) } as never,
+      inputCaps: { sampling: true, maxChunks: 2, maxInputBytes: 1 << 20, maxChunkBytes: 1 << 20 },
+      readDeadlineMs: 10_000, now: slowClock(),
+    }) as (m: unknown, r: unknown, a?: number) => Promise<unknown>)(message, recorder, attempt);
+    await expect(run(1)).rejects.toMatchObject({ code: "summary_read_deadline", retryable: true });
+    expect((await pg.query<{ status: string }>(`SELECT status FROM sessions.session_summaries`)).rows[0]!.status).toBe("ready");
+    const before = (await pg.query<Record<string, unknown>>(`SELECT status, object_key, object_sha256, revision FROM sessions.session_summaries`)).rows[0]!;
+    // A non-first queue attempt (an unrelated earlier retry counts too) is still a retryable timeout: nothing is cleared.
+    await expect(run(3)).rejects.toMatchObject({ code: "summary_read_deadline", retryable: true });
+    const after = (await pg.query<Record<string, unknown>>(`SELECT status, object_key, object_sha256, revision FROM sessions.session_summaries`)).rows[0]!;
+    expect(after).toEqual(before);
+    expect(after).toMatchObject({ status: "ready" });
+    expect(Number(after.revision)).toBe(2);
+  }, 30_000);
+});
+
+describe("the manifest read is cancelled at the deadline and re-checked after it resolves (review HOLD f9244b25)", () => {
+  it("a stalled manifest body is cancelled (its signal aborts), and a null that lands after the deadline is a retryable timeout, not manifest_missing", async () => {
+    const { pg, db } = await setup();
+    const store = createFsStore({ root: mkdtempSync(join(tmpdir(), "bcm2-")) });
+    const keyring = await masterKeyring(parseMasterKeys(`k1:${"a".repeat(64)}`));
+    const signals: AbortSignal[] = [];
+    const stalled = { provider: "fs", read: (_k: string, o?: { signal?: AbortSignal }) => { signals.push(o!.signal!); return new Promise(() => undefined); } } as never;
+    const clock = () => { let n = 0; const t0 = Date.parse("2026-12-07T00:00:00Z"); return () => new Date(t0 + (n++ === 0 ? 0 : 10_001)); };
+    await expect((bobCostasHandler("long", { db, store, summarizer: extractiveSummarizer, directory: noDirectory, keyring, reader: stalled,
+      readDeadlineMs: 10_000, now: clock() }) as (m: unknown, r: unknown, a?: number) => Promise<unknown>)(message, recorder, 3))
+      .rejects.toMatchObject({ code: "summary_read_deadline", retryable: true });
+    expect(signals).toHaveLength(1);
+    expect(signals[0]!.aborted).toBe(true);
+    // A read that resolves null after deadlineAt (the clock moved past it while the GET ran).
+    let t = Date.parse("2026-12-07T00:00:00Z");
+    const lateNull = { provider: "fs", read: async () => { t += 10_001; return null; } } as never;
+    await expect((bobCostasHandler("long", { db, store, summarizer: extractiveSummarizer, directory: noDirectory, keyring, reader: lateNull,
+      readDeadlineMs: 10_000, now: () => new Date(t) }) as (m: unknown, r: unknown, a?: number) => Promise<unknown>)(message, recorder, 1))
+      .rejects.toMatchObject({ code: "summary_read_deadline", retryable: true });
+    expect((await pg.query(`SELECT 1 FROM sessions.session_summaries`)).rows).toHaveLength(0);
+  });
+});
+
+describe("the manifest GET is bounded by the read deadline (review HOLD b61a4812e)", () => {
+  it("a stalled manifest read spends the one read budget: it fails as a retryable summary_read_deadline (controlled clock)", async () => {
+    const { pg, db } = await setup();
+    const store = createFsStore({ root: mkdtempSync(join(tmpdir(), "bcm-")) });
+    const keyring = await masterKeyring(parseMasterKeys(`k1:${"a".repeat(64)}`));
+    const stalled = { provider: "fs", read: () => new Promise(() => undefined) } as never;
+    // The budget starts when the delivery starts (t0 + 10 s); the clock then reads past it, so the bounded
+    // manifest GET rejects at once instead of waiting on a real timer.
+    const clock = () => { let n = 0; const t0 = Date.parse("2026-12-07T00:00:00Z"); return () => new Date(t0 + (n++ === 0 ? 0 : 10_001)); };
+    const run = (attempt: number) => (bobCostasHandler("long", {
+      db, store, summarizer: extractiveSummarizer, directory: noDirectory, keyring, reader: stalled, readDeadlineMs: 10_000, now: clock(),
+    }) as (m: unknown, r: unknown, a?: number) => Promise<unknown>)(message, recorder, attempt);
+    for (const attempt of [1, 4])
+      await expect(run(attempt)).rejects.toMatchObject({ code: "summary_read_deadline", retryable: true });
+    expect((await pg.query(`SELECT 1 FROM sessions.session_summaries`)).rows).toHaveLength(0);
+  });
 });
