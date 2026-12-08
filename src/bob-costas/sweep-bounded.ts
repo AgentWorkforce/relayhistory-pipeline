@@ -251,7 +251,7 @@ export async function findMissingPage(
   const r = await db.query<PageRow>(
     `${page.sql}, todo AS (
        SELECT p.rn FROM numbered p
-         LEFT JOIN LATERAL (SELECT 1 AS hit FROM sessions.session_summaries s
+         LEFT JOIN LATERAL (SELECT 1 AS hit FROM sessions.session_summaries_runtime s
                              WHERE ${joinOn("s", "p")} AND s.kind=$1
                                AND (s.status <> 'ready' OR s.key_id = $4) LIMIT 1) sq ON true
          ${QUEUED_JOINS}
@@ -295,7 +295,7 @@ export async function findRegenPage(
               (p.state IN ('done', 'abandoned')) AS ended,
               s.status AS prior_status, s.failure_code AS prior_failure_code, s.pipeline_version AS prior_pipeline_version
          FROM numbered p
-         JOIN LATERAL (SELECT * FROM sessions.session_summaries s WHERE ${joinOn("s", "p")} AND s.kind=$1 LIMIT 1) s ON true
+         JOIN LATERAL (SELECT * FROM sessions.session_summaries_runtime s WHERE ${joinOn("s", "p")} AND s.kind=$1 LIMIT 1) s ON true
          ${QUEUED_JOINS}
         WHERE s.status = 'ready' AND s.revision <= p.revision
           AND (   ($4::boolean AND s.degraded AND s.config_hash IS DISTINCT FROM $5)

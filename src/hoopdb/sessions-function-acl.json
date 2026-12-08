@@ -923,6 +923,14 @@
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
     ],
+    "sessions.ingest_operator_runtime_record_unverified(text,text,text,text,uuid,boolean)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.ingest_operator_runtime_record_unverified_azure(text,text,text,text,uuid,text,text,boolean)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
     "sessions.ingest_operator_runtime_release(text,text,text,text,uuid)": [
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
@@ -956,6 +964,24 @@
       "bulls96_session_ingest:EXECUTE"
     ],
     "sessions.ingest_operator_runtime_write_finish(text,text,uuid)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.ingest_operator_sweep_authorize(text,text,text,text,integer,uuid)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.ingest_operator_sweep_claim(uuid,text,text)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.ingest_operator_sweep_end(text,text,text,text,text)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.ingest_operator_sweep_row_guard()": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.ingest_operator_sweep_settle(text,text,text,text,integer,uuid,text,bigint,text)": [
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
     ],
@@ -1395,6 +1421,36 @@
     ],
     "sessions.migration_ingest_audit_append_only()": [
       "<owner>:EXECUTE"
+    ],
+    "sessions.operator_erase_admission_v1(boolean)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.operator_erase_eligible_v1(text,text,text,text)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.operator_erase_install_mode_guard()": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.operator_erase_install_mode_v1()": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
+    "sessions.operator_erase_mode_text()": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.operator_erase_receipt_class()": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.operator_erase_record_unverified_core(text,text,text,text,boolean,boolean)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.operator_erase_select_worker_transition_v1(boolean,text,text)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.operator_erase_worker_history_v1()": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
     ],
     "sessions.operator_user_erase_begin(text,text,text,text)": [
       "<owner>:EXECUTE"
@@ -2066,6 +2122,13 @@
     "sessions.staged_facts_whole_v1(bigint)": [
       "<owner>:EXECUTE"
     ],
+    "sessions.summary_erase_statement_gate()": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.summary_publish_v1(jsonb)": [
+      "<owner>:EXECUTE",
+      "service_role:EXECUTE"
+    ],
     "sessions.summary_regeneration_audit_append_only()": [
       "<owner>:EXECUTE"
     ],
@@ -2077,6 +2140,14 @@
       "<owner>:EXECUTE"
     ],
     "sessions.summary_regeneration_audit_purge_v1(integer)": [
+      "<owner>:EXECUTE",
+      "service_role:EXECUTE"
+    ],
+    "sessions.summary_stamp_turns_v1(text,text,text,text,text,text,bigint,integer)": [
+      "<owner>:EXECUTE",
+      "service_role:EXECUTE"
+    ],
+    "sessions.summary_write_fenced_v1(text,text,text,text[])": [
       "<owner>:EXECUTE",
       "service_role:EXECUTE"
     ],

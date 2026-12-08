@@ -33,9 +33,19 @@ async function setup() {
   await pg.exec(`INSERT INTO sessions.session_summaries (org_id, workspace_id, harness, session_id, machine_id, kind, trace_id, revision, content_sha256, summary)
                  VALUES ('o','w','claude','old','m','short','01a188e1-ef86-7b16-938a-e91b6b78643b',1,'${"d".repeat(64)}','OLD PLAINTEXT')`);
   await pg.exec(MIG("0004_summary_pointers.sql"));
-  const q = async (text: string, params?: unknown[]) => ({
-    rows: (await pg.query(text, params as never)).rows as never[],
-  });
+  await pg.exec(MIG("0007_summary_erase_cutover.sql"));
+  // The handler runs as a role holding exactly the 0007 cutover privileges (the runtime catalog's): the view and
+  // the three definer functions, nothing on sessions.session_summaries. Every handler path, including the
+  // liveness re-reads, is exercised natively against the cutover; test assertions keep the owner.
+  await pg.exec(`CREATE ROLE bob_rt NOLOGIN; GRANT USAGE ON SCHEMA sessions TO bob_rt;
+    GRANT SELECT ON sessions.session_summaries_runtime TO bob_rt;
+    GRANT EXECUTE ON FUNCTION sessions.summary_write_fenced_v1(text,text,text,text[]), sessions.summary_publish_v1(jsonb),
+      sessions.summary_stamp_turns_v1(text,text,text,text,text,text,bigint,integer) TO bob_rt;`);
+  const q = async (text: string, params?: unknown[]) => {
+    await pg.exec("SET ROLE bob_rt");
+    try { return { rows: (await pg.query(text, params as never)).rows as never[] }; }
+    finally { await pg.exec("RESET ROLE"); }
+  };
   const db = {
     query: q,
     pool: { connect: async () => ({ query: q, release() {} }) },
@@ -43,6 +53,16 @@ async function setup() {
   } as never;
   return { pg, db };
 }
+
+it("the handler's role has no privilege on sessions.session_summaries (legacy Bob SQL fails); the view serves it", async () => {
+  const { pg } = await setup();
+  await pg.exec("SET ROLE bob_rt");
+  try {
+    await expect(pg.query("SELECT revision FROM sessions.session_summaries")).rejects.toMatchObject({ code: "42501" });
+    await expect(pg.query("SELECT status, object_sha256 FROM sessions.session_summaries")).rejects.toMatchObject({ code: "42501" });
+    expect((await pg.query("SELECT count(*)::int AS n FROM sessions.session_summaries_runtime")).rows).toEqual([{ n: 0 }]);
+  } finally { await pg.exec("RESET ROLE"); }
+});
 
 function manifest(scrubbed: boolean, chunks: unknown[]) {
   return {

@@ -41,7 +41,8 @@ const SAMPLE = OWNED.find((k) => ingestHistory.functions[k]!.grants.length)!;
 /** A scratch checkout with exactly the files the generator reads and writes. */
 function scratch(): string {
   const dir = mkdtempSync(join(tmpdir(), "sessions-boundary-"));
-  for (const p of ["supabase/migrations", "supabase/rollbacks", "supabase/bootstrap", "src/hoopdb/sessions-function-acl.json", "src/hoopdb/migrate-guards.ts"]) {
+  // src/hoopdb/migrations: a lane may own a 96bulls migration (summary-erase-cutover, 0007), read as its grant source.
+  for (const p of ["supabase/migrations", "supabase/rollbacks", "supabase/bootstrap", "src/hoopdb/migrations", "src/hoopdb/sessions-function-acl.json", "src/hoopdb/migrate-guards.ts"]) {
     mkdirSync(dirname(join(dir, p)), { recursive: true });
     cpSync(join(root, p), join(dir, p), { recursive: true });
   }

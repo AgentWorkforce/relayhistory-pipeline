@@ -22,6 +22,7 @@
  * (or create-only), so a late writer for an older revision never replaces a
  * newer summary. Nothing read or written here is logged.
  */
+import { isSummarySentinel } from "../session-erase/summary-sentinel.ts";
 import {
   PipelineError,
   ObjectStoreError,
@@ -194,7 +195,12 @@ export async function writeSummaryObject(args: {
   /** The index row under the caller's lock: its revision and manifest SHA-256. */
   current: { revision: number; manifestSha256: string };
   storeTimeoutMs?: number;
-}): Promise<WrittenSummary | { outcome: "stale"; storedRevision: number }> {
+  /**
+   * Operator erase (design rev 6): called before EVERY put attempt, on the caller's locked transaction.
+   * false (the session is fenced) stops the loop with `erased` and nothing is sent.
+   */
+  beforePut?: () => Promise<boolean>;
+}): Promise<WrittenSummary | { outcome: "stale"; storedRevision: number } | { outcome: "erased" }> {
   const { store, record } = args;
   if (record.revision !== args.current.revision)
     return { outcome: "stale", storedRevision: args.current.revision };
@@ -210,6 +216,8 @@ export async function writeSummaryObject(args: {
     } catch (err) {
       throw storeError(err);
     }
+    // The operator erase sentinel is terminal: never replace it, whatever its validator.
+    if (head && isSummarySentinel(head.metadata)) return { outcome: "erased" };
     const keyId = head?.metadata[META_SUMMARY_KEY_ID];
     // 96bulls deviation: the current key is resolved before the reuse check, and
     // an object is reused only if it is already under that key, so a key
@@ -237,6 +245,7 @@ export async function writeSummaryObject(args: {
       if (reused)
         return { outcome: "written", key: args.key, sha256: reused, keyId };
     }
+    if (args.beforePut && !(await args.beforePut())) return { outcome: "erased" };
     try {
       await call(() =>
         store.put(k, sealed!.body, {
@@ -327,7 +336,8 @@ export async function clearSummaryObject(args: {
   record: SummaryRecord;
   current: { revision: number; manifestSha256: string };
   storeTimeoutMs?: number;
-}): Promise<"cleared" | "absent" | "stale"> {
+  beforePut?: () => Promise<boolean>;
+}): Promise<"cleared" | "absent" | "stale" | "erased"> {
   if (args.record.revision !== args.current.revision) return "stale";
   let head;
   try {
@@ -339,8 +349,9 @@ export async function clearSummaryObject(args: {
     throw storeError(err);
   }
   if (!head) return "absent";
+  if (isSummarySentinel(head.metadata)) return "erased";
   const written = await writeSummaryObject(args);
-  return written.outcome === "written" ? "cleared" : "stale";
+  return written.outcome === "written" ? "cleared" : written.outcome === "erased" ? "erased" : "stale";
 }
 
 /**

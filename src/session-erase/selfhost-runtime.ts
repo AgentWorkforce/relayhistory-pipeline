@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import pg from "pg";
 import { createPostgresSearchIndex } from "../../packages/pipeline/src/search-index/postgres.ts";
 import { createOpenSearchSearchIndex, DEFAULT_OPENSEARCH_INDEX_PREFIX } from "../../packages/pipeline/src/search-index/opensearch.ts";
-import { createS3Eraser, type PagedEraser } from "../migration/neon-s3-erasure/eraser.ts";
+import { createS3Eraser, isConditionalPutter, type PagedEraser } from "../migration/neon-s3-erasure/eraser.ts";
 import { createAzureBlobEraser } from "../migration/azure-blob-erasure/eraser.ts";
 import { azureEraseTarget, createAzureEraseEraser, createAzurePreflightGate, eraseOnAzure, writerAzureEndpoint } from "./azure-target.ts";
 import { postgresConnectionString, postgresTlsOptions } from "../shared/postgres-tls.ts";
@@ -13,8 +13,9 @@ import type { SqlRun } from "../session-ingest/ledger-sql.ts";
 import type { SessionEraseConfig } from "../session-ingest/session-erase.ts";
 import { INBOX_NAMESPACE } from "../session-ingest/async-admission.ts";
 import { INBOX_UPLOAD_NAMESPACE } from "../session-ingest/upload-inbox-contract.ts";
-import { eraseDiscoveredSessionBytes } from "./selfhost-eraser.ts";
+import { assertNoExpiryUnderRoot, assertSentinelEncryption, eraseDiscoveredSessionBytes, SessionEraseRefused, type SummarySentinelPort } from "./selfhost-eraser.ts";
 import { azureEraseConfig, sessionEraseConfig as bytesConfig, sessionEraseS3Credentials } from "./selfhost-eraser-main.ts";
+import { eraseUnverifiedOutcomeEnabled, eraseWorkerTransitionExpected } from "./flags.ts";
 import { eraserRoleCredentials, refuseAwsRoleOnAzure, sessionEraseOpenSearchAuth, sessionEraseRole, sessionEraseS3Auth } from "./aws-role.ts";
 import type { AwsCredentials } from "../../packages/object-store/src/sigv4.ts";
 import { sessionEraseWorker, sqlDecisionRecordsErase, sqlEraseLedger, sqlSessionWriteGuard, type EraseDecisionRecordsPort, type EraseSearchPort, type EraseStoreIdentity, type EraseWork } from "./runtime.ts";
@@ -131,8 +132,13 @@ async function postgresSearch(env: NodeJS.ProcessEnv, metadata: pg.PoolConfig): 
   try {
     await assertEraseSearchIdentity(pool);
     await assertEraseSearchPrivileges(pool);
+    // Review R3: a sweep pass passes its protected-deadline gate; every statement of the search erase (the adapter's
+    // and ours) is then checked before it is sent, and must leave room for the role's whole 5 s statement_timeout.
+    let activeGate: (() => number) | undefined;
+    const STATEMENT_MS = 6_000;
+    const gated = (client: any) => activeGate === undefined ? client : gatedSqlClient(client, activeGate, STATEMENT_MS);
     const tenant = async <T>(orgId: string, workspaceId: string, work: (client: any) => Promise<T>): Promise<T> => {
-      const client = await pool.connect();
+      const client = gated(await pool.connect());
       try {
         await client.query("BEGIN");
         await client.query("SELECT set_config('bulls96_read.org_id',$1,true),set_config('bulls96_read.workspace_id',$2,true)", [orgId, workspaceId]);
@@ -141,14 +147,17 @@ async function postgresSearch(env: NodeJS.ProcessEnv, metadata: pg.PoolConfig): 
       finally { client.release(); }
     };
     const adapter = createPostgresSearchIndex({ client: pool as any, tenantRunner: tenant });
-    return { port: { async erase(key, sessionIds) {
-      await adapter.eraseScope({ ...key, sessionIds });
+    return { port: { async erase(key, sessionIds, opts) {
+      activeGate = opts?.requestGate;
+      try {
+      await adapter.eraseScope({ ...key, sessionIds }, opts?.requestGate ? { requestGate: opts.requestGate } : undefined);
       await tenant(key.orgId, key.workspaceId, async client => {
         const values = [key.orgId, key.workspaceId, key.source, [...sessionIds]];
         await client.query("DELETE FROM search_index.projection_state WHERE org_id=$1 AND workspace_id=$2 AND source=$3 AND(session_id=ANY($4::text[]) OR canonical_session_id=ANY($4::text[]))", values);
         const proof = await client.query("SELECT EXISTS(SELECT 1 FROM search_index.projection_state WHERE org_id=$1 AND workspace_id=$2 AND source=$3 AND(session_id=ANY($4::text[]) OR canonical_session_id=ANY($4::text[]))) remains", values);
         if (proof.rows[0]?.remains !== false) throw new SessionEraseServiceError();
       });
+      } finally { activeGate = undefined; }
     } }, close: () => pool.end() };
   } catch { await pool.end(); throw Error("96bulls: operator erase search startup refused"); }
 }
@@ -183,8 +192,25 @@ async function searchPort(env: NodeJS.ProcessEnv, metadata: pg.PoolConfig, role?
   const adapter = createOpenSearchSearchIndex({ url, indexPrefix: env.SEARCH_INDEX_OPENSEARCH_INDEX_PREFIX,
     indexVersion: version === "2" ? 2 : 1, eraseBothVersions: eraseBoth === "true",
     auth, requestTimeoutMs: 10_000 });
-  return { port: { async erase(key: EraseWork, sessionIds: readonly string[]) { await adapter.eraseScope({ ...key, sessionIds }); } } as EraseSearchPort,
+  return { port: { async erase(key: EraseWork, sessionIds: readonly string[], opts?: { requestGate?: () => number }) {
+    await adapter.eraseScope({ ...key, sessionIds }, opts?.requestGate ? { requestGate: opts.requestGate } : undefined); } } as EraseSearchPort,
     close: async () => {} };
+}
+
+/**
+ * A SQL client whose every statement except ROLLBACK is refused unsent (a rejected promise, code "deadline") unless
+ * the protected-deadline gate still leaves `statementMs` (the role's whole statement_timeout plus margin). COMMIT is
+ * gated too: a late COMMIT would make a deletion take effect after the deadline; refusing it rolls the work back.
+ */
+export function gatedSqlClient<C extends { query: (...args: any[]) => any }>(client: C, gate: () => number, statementMs: number): C {
+  return new Proxy(client, { get(t, p) {
+    if (p !== "query") return (t as any)[p];
+    return (...args: unknown[]) => {
+      if (args[0] !== "ROLLBACK" && !(gate() >= statementMs))
+        return Promise.reject(Object.assign(new Error("operator erase: search deadline"), { code: "deadline", notSent: true }));
+      return (t as any).query(...args);
+    };
+  } });
 }
 
 /** Mixed staged payloads cannot be attributed to one session without their own drain protocol. */
@@ -203,6 +229,46 @@ export async function stagedObjectsAbsent(eraser: Pick<ReturnType<typeof createS
  * Off, the worker gets no port and the erase pass is unchanged. */
 export function decisionRecordsErasePort(env: NodeJS.ProcessEnv, run: SqlRun, identity?: EraseStoreIdentity): EraseDecisionRecordsPort | undefined {
   return env.SUMMARY_DECISION_RECORDS_ENABLED === "true" ? sqlDecisionRecordsErase(run, identity) : undefined;
+}
+
+/**
+ * Bob Costas's per-key summary advisory locks (src/bob-costas/handler.ts: `pg_advisory_xact_lock(hashtextextended(
+ * '96bulls:summary:' || <summary object key>, 0))`, held from before its HEAD until its COMMIT), taken EXCLUSIVE in C
+ * order on ONE dedicated transaction and held across `work` (the sentinel install, purge and re-enumeration of one
+ * session directory). Only these locks: no GLOBAL, org or per-session erase lock, so this never orders against erase
+ * admission or writer registration. The transaction does no SQL besides the locks; idle-in-transaction is disabled
+ * for it alone, so slow store calls do not kill the connection mid-fence (that would release the locks early).
+ */
+export function summaryLockPort(pool: Pick<pg.Pool, "connect">): SummarySentinelPort["summaryLocks"] {
+  return async (keys, work) => {
+    const sorted = [...keys].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
+      await client.query("SET LOCAL idle_in_transaction_session_timeout = 0");
+      for (const key of sorted) await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`96bulls:summary:${key}`]);
+      const result = await work();
+      await client.query("COMMIT");
+      return result;
+    } catch (error) { await client.query("ROLLBACK").catch(() => {}); throw error; }
+    finally { client.release(); }
+  };
+}
+
+/**
+ * The S3 store preflight for summary sentinels: versioning Enabled, and no lifecycle rule that could expire the
+ * sentinel, a noncurrent version or a delete marker under the key root (assertNoExpiryUnderRoot). Read-only; needs
+ * s3:GetBucketVersioning and s3:GetLifecycleConfiguration on the eraser identity. Anything unreadable refuses.
+ */
+export function s3SentinelPreflight(eraser: ReturnType<typeof createS3Eraser>, keyRoot: string, writerKms: boolean): (gate?: () => number) => Promise<void> {
+  // Each read is gated by the caller's protected deadline (review R3), like every data-plane request.
+  return async (gate) => {
+    const versioning = await eraser.bucketVersioning(gate);
+    if (versioning.status !== "Enabled") throw new SessionEraseRefused(versioning.status === "unreadable" ? "versioning_unreadable" : "store_not_versioned");
+    assertNoExpiryUnderRoot(await eraser.bucketLifecycle(gate), keyRoot);
+    // Also needs s3:GetEncryptionConfiguration on the eraser identity.
+    assertSentinelEncryption(await eraser.bucketEncryption(gate), writerKms);
+  };
 }
 
 export async function buildSelfhostEraseRuntime(input: {
@@ -225,13 +291,20 @@ export async function buildSelfhostEraseRuntime(input: {
     "ingest_operator_runtime_write_finish(text,text,uuid)", "ingest_operator_runtime_write_failed(text,text,uuid)", "ingest_operator_runtime_next(uuid)", "ingest_operator_runtime_authorize(text,text,text,text,uuid)",
     "ingest_operator_runtime_release(text,text,text,text,uuid)", "ingest_operator_erase_receipt(text,text,text,text)",
     "ingest_operator_runtime_purge(text,text,text,text,uuid)", "ingest_operator_runtime_step(text,text,text,text,uuid,text,text,bigint,text)"];
+  // Design rev 7 cut 1 (20261208030000): admission, the unverified record and the sweep, on both stores.
+  required.push("operator_erase_admission_v1(boolean)", "ingest_operator_sweep_claim(uuid,text,text)",
+    "ingest_operator_sweep_settle(text,text,text,text,integer,uuid,text,bigint,text)", "ingest_operator_sweep_authorize(text,text,text,text,integer,uuid)",
+    azure ? "ingest_operator_runtime_record_unverified_azure(text,text,text,text,uuid,text,text,boolean)"
+      : "ingest_operator_runtime_record_unverified(text,text,text,text,uuid,boolean)");
   // Enabled decision records without their erase function would leave erased sessions' evidence.
   if (env.SUMMARY_DECISION_RECORDS_ENABLED === "true") required.push(azure ? "relayfacts_evidence_erase_session_azure_v1(text,text,text,text,uuid,text,text)" : "relayfacts_evidence_erase_session_v1(text,text,text,text,uuid)");
   const ready = await run("SELECT bool_and(to_regprocedure(fn) IS NOT NULL AND has_function_privilege(current_user,to_regprocedure(fn),'EXECUTE')) ready FROM unnest($1::text[]) fn", [required.map(fn => `sessions.${fn}`)]);
   if (ready.rows[0]?.ready !== true) throw Error("96bulls: operator erase runtime migration and grants required");
   const identity = eraseStoreIdentity(env, input.keyRoot);
   const decisionRecords = decisionRecordsErasePort(env, run, identity);
-  const ledger = sqlEraseLedger(run, identity);
+  // Design rev 7 cut 1: admission policy from the deployment (both default off; parsed strictly).
+  const ledger = sqlEraseLedger(run, identity,
+    { unverifiedOutcome: eraseUnverifiedOutcomeEnabled(env), expectTransition: eraseWorkerTransitionExpected(env) });
   const guard = sqlSessionWriteGuard(run);
   if (!input.bytesEnabled) return { service: ledger, withSessionWrites: guard, start() {}, close: async () => {} };
   // Holding the consumer's search lock needs one connection while lease/purge RPCs use another.
@@ -240,8 +313,12 @@ export async function buildSelfhostEraseRuntime(input: {
     fetch(url, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000) })) as typeof fetch;
   let config: ReturnType<typeof bytesConfig>;
   let eraser: PagedEraser;
+  let sentinelPreflight: (() => Promise<void>) | undefined;
   // Azure: the data-plane preflight gates the worker's byte work, never this startup (azure-target.ts).
   let gate = <T>(work: () => Promise<T>) => work();
+  // Azure's data-plane preflight (a probe write and erase) runs at most once per process. A sweep pass never runs it
+  // inside its protected window (review R3): until an ordinary erase has passed it, the pass defers, retryable.
+  let azurePreflight: { readonly passed: boolean } | undefined;
   // The eraser role (aws-role.ts): one assumed session signs S3 (SESSION_ERASE_S3_AUTH=role) and OpenSearch
   // (SESSION_ERASE_OPENSEARCH_AUTH=sigv4). Selection is validated here, before any I/O: an unknown mode, a role mode
   // next to a static secret, a role ARN nothing uses, or a sigv4 mode on another search backend refuses startup.
@@ -266,6 +343,7 @@ export async function buildSelfhostEraseRuntime(input: {
     const target = azureEraseTarget(env, startupFail);
     eraser = createAzureEraseEraser(target, (c) => createAzureBlobEraser({ ...c, fetch: timed }));
     const preflight = createAzurePreflightGate(target, config.keyRoot, input.log, { fetch: timed });
+    azurePreflight = preflight;
     gate = (work) => preflight.gate(work);
   } else {
     config = bytesConfig(env);
@@ -273,8 +351,20 @@ export async function buildSelfhostEraseRuntime(input: {
       || (config.endpoint ?? null) !== writerEndpoint(env)) throw Error("96bulls: operator eraser must target the writer store, without dry run");
     // STS is called in the store's region (SESSION_ERASE_S3_REGION, which must equal LOCKER_REGION).
     roleCredentials = role ? eraserRoleCredentials(env, role, { region: config.region, fetch: timed }) : undefined;
-    eraser = createS3Eraser({ bucket: config.bucket, region: config.region, endpoint: config.endpoint, credentials: sessionEraseS3Credentials(env, roleCredentials), fetch: timed });
+    const s3 = createS3Eraser({ bucket: config.bucket, region: config.region, endpoint: config.endpoint, credentials: sessionEraseS3Credentials(env, roleCredentials), fetch: timed });
+    eraser = s3;
+    // The self-host Locker writer sends no request-level SSE (src/shared/locker.ts buildLockerStore: createS3Store
+    // without serverSideEncryption / sseKmsKeyId), so the bucket default alone decides the ETag format.
+    sentinelPreflight = s3SentinelPreflight(s3, config.keyRoot, false);
   }
+  // Summary sentinels (design rev 6): every erased session dir keeps a content-free barrier at its summary keys,
+  // installed under Bob Costas's own summary locks. The Azure store's own preflight (versioning, soft delete) gates
+  // the byte work already; its lifecycle management policy is not read here (see docs).
+  if (!isConditionalPutter(eraser)) throw Error("96bulls: operator eraser cannot write the summary sentinel");
+  const summarySentinels: SummarySentinelPort = {
+    summaryLocks: summaryLockPort(input.pool), store: eraser,
+    ...(sentinelPreflight ? { preflight: sentinelPreflight } : {}),
+  };
   if (roleCredentials) {
     // Not a startup gate (an STS outage must not stop ingest): one probe whose outcome code shows a wrong trust policy
     // or a pod already running as the eraser role at rollout, not at the first erase. Codes only, never a value.
@@ -286,8 +376,13 @@ export async function buildSelfhostEraseRuntime(input: {
   const search = await searchPort(env, input.metadata, roleCredentials);
   const worker = sessionEraseWorker({ ledger, identity, search: search.port, log: input.log, ...(decisionRecords ? { decisionRecords } : {}),
     bytes: {
-      erase: (key, authorize) => gate(() => eraseDiscoveredSessionBytes(eraser, key, { keyRoot: config.keyRoot, bucket: config.bucket, concurrency: config.concurrency,
-        authorize, log: input.log, ...provider })),
+      // TODO(parent, rev 6): pass `knownSessionDirs` from every session_index manifest_key of the scope (live and
+      // tombstoned) once the SQL side exposes them; until then the fenced set is storage discovery only.
+      erase: (key, authorize, opts) => (opts?.requestGate && azurePreflight && !azurePreflight.passed)
+        ? Promise.reject(Object.assign(new Error("operator erase: sweep waits for the store preflight"), { code: "sweep_preflight_pending" }))
+        : gate(() => eraseDiscoveredSessionBytes(eraser, key, { keyRoot: config.keyRoot, bucket: config.bucket, concurrency: config.concurrency,
+        authorize, log: input.log, ...(opts?.summarySentinels ? { summarySentinels } : {}),
+        ...(opts?.requestGate ? { requestGate: opts.requestGate } : {}), ...provider })),
       stagesAbsent: (key, authorize) => gate(() => stagedObjectsAbsent(eraser, config.keyRoot, key, authorize)),
     },
     async searchLock(work, action) {

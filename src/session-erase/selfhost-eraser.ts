@@ -27,8 +27,9 @@
  */
 import { createHash } from "node:crypto";
 import { parseUploadGenerationPrefix } from "../../packages/object-store/src/layout.ts";
-import type { EraseCheckpoint, ListedVersion, PagedEraser } from "../migration/neon-s3-erasure/eraser.ts";
+import type { BeforeFetch, ConditionalPutter, EraseCheckpoint, LifecycleRead, ListedVersion, PagedEraser } from "../migration/neon-s3-erasure/eraser.ts";
 import { layoutComponent } from "../shared/layout-component.ts";
+import { newSummarySentinelBody, SUMMARY_SENTINEL_CONTENT_TYPE, SUMMARY_SENTINEL_META, SUMMARY_SENTINEL_META_VALUE, summarySentinelKeys } from "./summary-sentinel.ts";
 
 /** The fan-out redrive window (neon-s3-erasure/job.ts STAGED_ERASE_AFTER_MS, pinned by a test). */
 export const STAGED_MIN_AGE_MS = 48 * 60 * 60 * 1000;
@@ -83,6 +84,13 @@ export interface SessionEraseBytesRequest {
 }
 
 export interface SessionEraseBytesOptions {
+  /**
+   * The caller's per-request gate (review R3): passed to EVERY provider request of this run (each listing page, each
+   * single version DELETE, each sentinel PUT) and checked synchronously immediately before that request is sent. It
+   * returns the milliseconds left to the caller's absolute deadline; a request whose armed deadline does not fit is
+   * refused unsent. Absent: unchanged behaviour.
+   */
+  requestGate?: BeforeFetch;
   keyRoot: string;
   /** The eraser's bucket (checked against each location's `bucket`; on Azure, the container). */
   bucket: string;
@@ -108,6 +116,157 @@ export interface SessionEraseBytesOptions {
    */
   modifiedBefore?: number;
   log?: (line: Record<string, unknown>) => void;
+  /**
+   * Summary sentinels (docs/design/operator-erase-summary-workers.md, rev 6). Absent: unchanged behaviour. Present (the
+   * in-service runtime): before any other deletion, every session directory the plan covers (every discovered machine,
+   * date and generation dir) is fenced under Bob Costas's own summary locks; see `fenceSummaryDirs`. Never on a dry run.
+   */
+  summarySentinels?: SummarySentinelPort;
+  /**
+   * With summary sentinels: the session directories (`…/d=yyyy/mm/dd/s=<sid>/`) of every `session_index` manifest_key
+   * of the scope, live and tombstoned, supplied by the caller. The fenced set is the UNION of these and storage
+   * discovery. A known dir with no version at all (so no sentinel either) refuses `summary_target_evidence_missing`:
+   * nothing proves where a writer could still target, so no sentinel is installed and nothing completes.
+   */
+  knownSessionDirs?: readonly string[];
+}
+
+/** What the summary sentinel step needs beyond the paged eraser. */
+export interface SummarySentinelPort {
+  /**
+   * Hold Bob Costas's per-key summary advisory locks, EXCLUSIVE, for `keys` (already in C order) across `work`, on one
+   * dedicated transaction: `pg_advisory_xact_lock(hashtextextended('96bulls:summary:' || key, 0))`, the exact lock Bob
+   * holds from before its HEAD until its COMMIT (src/bob-costas/handler.ts). Only these locks: no GLOBAL, org or pair
+   * lock, so it never orders against erase admission.
+   */
+  summaryLocks<T>(keys: readonly string[], work: () => Promise<T>): Promise<T>;
+  /** The conditional PUT, signed with the eraser's own credential. */
+  store: ConditionalPutter;
+  /**
+   * Read-only store preflight, before any sentinel is written: refuse a store whose lifecycle could expire the
+   * sentinel or its successors (see `assertNoExpiryUnderRoot`). Optional for stores without lifecycle (Azure has its
+   * own data-plane preflight).
+   */
+  preflight?: (gate?: BeforeFetch) => Promise<void>;
+}
+
+/** Bounded rounds of install, purge and re-enumerate per directory under its locks. */
+export const SENTINEL_ROUNDS = 5;
+/** Bounded conditional install attempts per key per round (a 409/412 re-lists the key and decides again). */
+export const SENTINEL_PUT_ATTEMPTS = 4;
+
+/**
+ * Refuse a bucket lifecycle that could remove the sentinel (current-version Expiration), a noncurrent version
+ * the eraser relies on being gone or kept (NoncurrentVersionExpiration), or a delete marker (ExpiredObjectDeleteMarker)
+ * anywhere under the key root. An unreadable configuration refuses. Rules are matched conservatively: any rule
+ * whose prefix filter is absent, empty, or overlaps `${keyRoot}/` counts; tag-only or size filters count too.
+ */
+export function assertNoExpiryUnderRoot(read: LifecycleRead, keyRoot: string): void {
+  if (read.status === "none") return;
+  if (read.status !== "rules") refuse("lifecycle_unreadable");
+  const root = `${keyRoot}/`;
+  // Review R4: the WHOLE document is parsed and consumed. One LifecycleConfiguration root; only the S3 lifecycle schema's
+  // elements, each in its documented parent; matched open/close tags; text only in leaves; no attributes except the
+  // root's xmlns; nothing after the root. Any other structure (a second root, an unknown or unclosed element) fails
+  // closed as lifecycle_unreadable, never as "no rules".
+  const doc = parseLifecycleXml((read as { xml: string }).xml);
+  for (const rule of doc.children) {
+    const status = rule.children.filter((c) => c.name === "Status");
+    if (status.length !== 1 || (status[0]!.text !== "Enabled" && status[0]!.text !== "Disabled")) refuse("lifecycle_unreadable");
+    if (status[0]!.text === "Disabled") continue;
+    const expires = rule.children.some((c) => c.name === "Expiration" || c.name === "NoncurrentVersionExpiration");
+    if (!expires) continue;
+    const prefixes: string[] = [];
+    const collect = (n: XmlNode) => { for (const c of n.children) { if (c.name === "Prefix") prefixes.push(c.text); else collect(c); } };
+    for (const c of rule.children) if (c.name === "Prefix" || c.name === "Filter") c.name === "Prefix" ? prefixes.push(c.text) : collect(c);
+    // No prefix anywhere (whole bucket, or a tag/size-only filter), or an empty one, reaches the key root.
+    const scoped = prefixes.length > 0 && prefixes.every((x) => x !== "" && !root.startsWith(x) && !x.startsWith(root));
+    if (!scoped) refuse("lifecycle_expires_key_root");
+  }
+}
+
+interface XmlNode { name: string; children: XmlNode[]; text: string }
+
+/** Element -> allowed children (an empty list: a text leaf). The documented S3 PutBucketLifecycleConfiguration schema. */
+const LIFECYCLE_SCHEMA: Record<string, readonly string[]> = {
+  LifecycleConfiguration: ["Rule"],
+  Rule: ["ID", "Prefix", "Filter", "Status", "Expiration", "Transition", "NoncurrentVersionTransition",
+    "NoncurrentVersionExpiration", "AbortIncompleteMultipartUpload"],
+  Filter: ["Prefix", "Tag", "And", "ObjectSizeGreaterThan", "ObjectSizeLessThan"],
+  And: ["Prefix", "Tag", "ObjectSizeGreaterThan", "ObjectSizeLessThan"],
+  Tag: ["Key", "Value"],
+  Expiration: ["Days", "Date", "ExpiredObjectDeleteMarker"],
+  Transition: ["Days", "Date", "StorageClass"],
+  NoncurrentVersionTransition: ["NoncurrentDays", "NewerNoncurrentVersions", "StorageClass"],
+  NoncurrentVersionExpiration: ["NoncurrentDays", "NewerNoncurrentVersions"],
+  AbortIncompleteMultipartUpload: ["DaysAfterInitiation"],
+};
+const LIFECYCLE_LEAVES = new Set(["ID", "Prefix", "Status", "Key", "Value", "ObjectSizeGreaterThan", "ObjectSizeLessThan",
+  "Days", "Date", "ExpiredObjectDeleteMarker", "StorageClass", "NoncurrentDays", "NewerNoncurrentVersions", "DaysAfterInitiation"]);
+
+function parseLifecycleXml(xml: string): XmlNode {
+  let i = 0;
+  const fail = (): never => refuse("lifecycle_unreadable");
+  const ws = () => { while (i < xml.length && /\s/.test(xml[i]!)) i++; };
+  ws();
+  if (xml.startsWith("<?xml", i)) { const e = xml.indexOf("?>", i); if (e < 0 || /[<>]/.test(xml.slice(i + 5, e))) fail(); i = e + 2; ws(); }
+  const element = (parent: string | null): XmlNode => {
+    const open = /^<([A-Za-z][A-Za-z0-9]*)(\s+xmlns="[^"<>&]*")?\s*(\/?)>/.exec(xml.slice(i));
+    if (!open) fail();
+    const name = open![1]!, selfClosing = open![3] === "/";
+    if (open![2] && parent !== null) fail(); // xmlns only on the root
+    if (parent === null ? name !== "LifecycleConfiguration" : !(LIFECYCLE_SCHEMA[parent] ?? []).includes(name)) fail();
+    i += open![0]!.length;
+    const node: XmlNode = { name, children: [], text: "" };
+    if (selfClosing) return node;
+    if (LIFECYCLE_LEAVES.has(name)) {
+      const close = xml.indexOf(`</${name}>`, i);
+      if (close < 0) fail();
+      const raw = xml.slice(i, close);
+      if (/[<>]/.test(raw)) fail();
+      node.text = decodeXmlText(raw);
+      i = close + name.length + 3;
+      return node;
+    }
+    for (;;) {
+      ws();
+      if (xml.startsWith(`</${name}>`, i)) { i += name.length + 3; return node; }
+      if (xml[i] !== "<" || xml[i + 1] === "/" || xml[i + 1] === "!" || xml[i + 1] === "?") fail();
+      node.children.push(element(name));
+    }
+  };
+  const doc = element(null);
+  ws();
+  if (i !== xml.length) fail(); // a second root, trailing markup or text
+  return doc;
+}
+
+/** XML character data: the five predefined entities and numeric references only; anything else fails closed. */
+function decodeXmlText(text: string): string {
+  return text.replace(/&(#x[0-9A-Fa-f]{1,6}|#[0-9]{1,7}|[A-Za-z]+);?/g, (whole, ref: string) => {
+    if (!whole.endsWith(";")) refuse("lifecycle_unreadable");
+    const named: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+    if (ref.startsWith("#")) {
+      const code = ref[1] === "x" ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10);
+      if (!Number.isInteger(code) || code < 1 || code > 0x10ffff) refuse("lifecycle_unreadable");
+      return String.fromCodePoint(code);
+    }
+    if (!(ref in named)) refuse("lifecycle_unreadable");
+    return named[ref]!;
+  });
+}
+
+/**
+ * The sentinel's validator must be one no writer could have read. AWS documents the ETag only for SSE-S3 / unencrypted
+ * single-part PutObject (the MD5 of the body, which carries a fresh nonce per install). Refuse
+ * `summary_sentinel_encryption_unsupported` unless the bucket default is none or AES256 (SSE-S3) and the writer sends no
+ * request-level KMS key; an unreadable configuration refuses too.
+ */
+export function assertSentinelEncryption(read: { status: "none" } | { status: "algorithms"; algorithms: readonly string[] } | { status: "unreadable"; code: string },
+  writerKms: boolean): void {
+  if (writerKms) refuse("summary_sentinel_encryption_unsupported");
+  if (read.status === "none") return;
+  if (read.status !== "algorithms" || !read.algorithms.every((a) => a === "AES256")) refuse("summary_sentinel_encryption_unsupported");
 }
 
 export interface SessionEraseBytesResult {
@@ -131,6 +290,9 @@ export interface SessionEraseBytesResult {
   deferredPointerTargets: number;
   /** True only when a fresh listing found nothing left under every target (always false on a dry run). */
   verified: boolean;
+  /** With summary sentinels: the sentinel keys pinned this run, and directories whose fence did not settle. */
+  summarySentinels?: number;
+  unsettledSentinelDirs?: number;
 }
 
 export class SessionEraseRefused extends Error {
@@ -404,6 +566,25 @@ async function executeTargets(eraser: PagedEraser, key: SessionEraseKey, targets
   // Successors (written after the caller's authority read) are never erased; they keep `verified` false.
   const settled = (v: ListedVersion) => before === undefined || (v.lastModified !== undefined && v.lastModified < before);
 
+  // Summary sentinels: key -> the version id installed this run. Those exact versions are never deleted and are the
+  // only versions verification accepts (each must still be current).
+  const pinned = new Map<string, string>();
+  const isPinned = (v: ListedVersion) => !v.deleteMarker && pinned.get(v.key) === v.versionId;
+  let unsettledDirs = 0;
+  const sentinels = dryRun ? undefined : opts.summarySentinels;
+  if (sentinels) {
+    await sentinels.preflight?.(opts.requestGate);
+    const gateCtx = opts.requestGate ? { requestGate: opts.requestGate } : {};
+    const dirs = await sessionDirs(eraser, key, targets, { authorize, now, maxRuns, ...gateCtx }, opts.knownSessionDirs ?? []);
+    // ONE directory at a time (review R2): each directory's fence holds a dedicated lock transaction, and the
+    // authorize/lease RPCs inside it need another pool connection; `width` concurrent lock transactions could take
+    // every connection and starve authorization.
+    await pool(dirs, 1, async (dir) => {
+      if (!await fenceSummaryDir(eraser, sentinels, targets, dir, pinned, { authorize, now, maxRuns, settled, ...gateCtx, scope: (suffix) => `${scopeOf(key, { kind: "transcript", prefix: dir })}:${suffix}`,
+        deleted: (n, keysDeleted) => { versions += n; for (const k of keysDeleted) keys.transcript.add(k); } })) unsettledDirs++;
+    });
+  }
+
   const run = async (t: EraseTarget, stopped: () => boolean) => {
     const keep = t.kind === "staged"
       ? (v: ListedVersion) => {
@@ -423,12 +604,12 @@ async function executeTargets(eraser: PagedEraser, key: SessionEraseKey, targets
           }
           return false;
         }
-      : (v: ListedVersion) => matchesTarget(t, v.key) && keep(v);
+      : (v: ListedVersion) => matchesTarget(t, v.key) && keep(v) && !isPinned(v);
     let checkpoint: EraseCheckpoint | null = null;
     for (let r = 0; r < maxRuns; r++) {
       if (stopped()) return; // a sibling lane failed: the pool rethrows its error
       const res = await eraser.eraseStep(t.prefix, {
-        scope: scopeOf(key, t), checkpoint, select, authorize, now,
+        scope: scopeOf(key, t), checkpoint, select, authorize, now, ...(opts.requestGate ? { requestGate: opts.requestGate } : {}),
         ...(t.exactKey !== undefined ? { exactKey: t.exactKey } : {}),
         beforeDelete: async (doomed) => {
           assertAllowed(targets, doomed.map((v) => v.key));
@@ -451,31 +632,40 @@ async function executeTargets(eraser: PagedEraser, key: SessionEraseKey, targets
   // after the session dir); otherwise it stays for the rerun.
   const pointers = targets.filter((t) => t.kind === "pointer");
   await pool(targets.filter((t) => t.kind !== "pointer"), width, run);
-  const deferPointers = !dryRun && (incomplete > 0 || stagedKept);
+  const deferPointers = !dryRun && (incomplete > 0 || stagedKept || unsettledDirs > 0);
   if (!deferPointers) await pool(pointers, width, run);
   const deferredPointers = deferPointers ? pointers.length : 0;
 
   let remaining = 0, pendingBudget = 0;
+  // Every pinned sentinel must be seen, current and not a marker, by the fresh verification listing.
+  const sentinelSeen = new Set<string>();
+  const accept = (v: ListedVersion) => {
+    if (!isPinned(v)) return false;
+    if (v.latest) sentinelSeen.add(v.key);
+    return true;
+  };
   if (!dryRun) {
     await pool(targets, width, async (t) => {
-      if (t.match) {
+      if (t.match || (pinned.size > 0 && t.kind === "transcript")) {
         // A workspace may exceed verifyErased's single-invocation budget. Compose the same strict
         // paged primitive into a fresh, read-only full pass; never infer zero from a partial listing.
         let checkpoint: EraseCheckpoint | null = null;
         let found = 0;
         for (let r = 0; r < maxRuns; r++) {
           const proof = await eraser.eraseStep(t.prefix, {
-            scope: `${scopeOf(key, t)}:verify`, checkpoint, authorize, now,
-            select: (v) => { if (matchesTarget(t, v.key)) found++; return false; },
+            scope: `${scopeOf(key, t)}:verify`, checkpoint, authorize, now, ...(opts.requestGate ? { requestGate: opts.requestGate } : {}),
+            select: (v) => { if (matchesTarget(t, v.key) && !accept(v)) found++; return false; },
           });
-          if (found > 0) { remaining += found; return; }
-          if (proof.status === "traversed") return;
+          if (found > 0 && !pinned.size) { remaining += found; return; }
+          if (proof.status === "traversed") { remaining += found; return; }
           checkpoint = proof.checkpoint;
         }
+        remaining += found;
         pendingBudget++;
         return;
       }
-      const proof = await eraser.verifyErased(t.prefix, { authorize, now, ...(t.exactKey !== undefined ? { exactKey: t.exactKey } : {}) });
+      const proof = await eraser.verifyErased(t.prefix, { authorize, now, ...(t.exactKey !== undefined ? { exactKey: t.exactKey } : {}),
+        ...(opts.requestGate ? { requestGate: opts.requestGate } : {}) });
       if (proof.status === "pending") {
         if (proof.reason === "budget") pendingBudget++;
         remaining += proof.remaining;
@@ -483,6 +673,7 @@ async function executeTargets(eraser: PagedEraser, key: SessionEraseKey, targets
       }
     });
   }
+  if (!dryRun) for (const k of pinned.keys()) if (!sentinelSeen.has(k)) remaining++;
   const result: SessionEraseBytesResult = {
     dryRun,
     transcriptObjects: keys.transcript.size,
@@ -492,7 +683,8 @@ async function executeTargets(eraser: PagedEraser, key: SessionEraseKey, targets
     stagedPendingVersions: stagedPending,
     incompleteTargets: incomplete,
     deferredPointerTargets: deferredPointers,
-    verified: !dryRun && remaining === 0 && pendingBudget === 0 && incomplete === 0 && deferredPointers === 0,
+    verified: !dryRun && remaining === 0 && pendingBudget === 0 && incomplete === 0 && deferredPointers === 0 && unsettledDirs === 0,
+    ...(sentinels ? { summarySentinels: pinned.size, unsettledSentinelDirs: unsettledDirs } : {}),
   };
   log({
     event: "session_erase_bytes", dry_run: dryRun, targets: targets.length, transcript_objects: result.transcriptObjects,
@@ -500,6 +692,149 @@ async function executeTargets(eraser: PagedEraser, key: SessionEraseKey, targets
     staged_pending_versions: stagedPending, incomplete_targets: incomplete,
     deferred_pointer_targets: deferredPointers, remaining_versions: remaining,
     verify_budget_exhausted: pendingBudget, verified: result.verified,
+    ...(sentinels ? { summary_sentinels: pinned.size, unsettled_sentinel_dirs: unsettledDirs } : {}),
   });
   return result;
+}
+
+// ------------------------------------------------------------------ summary sentinels (rev 6)
+
+interface SentinelCtx {
+  authorize: () => Promise<void>;
+  requestGate?: BeforeFetch;
+  now: () => number;
+  maxRuns: number;
+}
+
+/** A read-only, strict, complete traversal of `prefix` (optionally one exact key); null when the budget ran out. */
+async function listAll(eraser: PagedEraser, prefix: string, scope: string, ctx: SentinelCtx, exactKey?: string): Promise<ListedVersion[] | null> {
+  const out: ListedVersion[] = [];
+  let checkpoint: EraseCheckpoint | null = null;
+  for (let r = 0; r < ctx.maxRuns; r++) {
+    const res = await eraser.eraseStep(prefix, {
+      scope, checkpoint, authorize: ctx.authorize, now: ctx.now, ...(exactKey !== undefined ? { exactKey } : {}),
+      ...(ctx.requestGate ? { requestGate: ctx.requestGate } : {}),
+      select: (v) => { if (exactKey === undefined || v.key === exactKey) out.push(v); return false; },
+    });
+    if (res.status === "traversed") {
+      // A page boundary inside one key can relist it: keep each version once.
+      const seen = new Set<string>();
+      return out.filter((v) => { const id = JSON.stringify([v.key, v.versionId]); if (seen.has(id)) return false; seen.add(id); return true; });
+    }
+    checkpoint = res.checkpoint;
+  }
+  return null;
+}
+
+/**
+ * The physical session directories the plan covers (each ends `/s=<sid>/`): a planned exact dir as is; for discovery
+ * targets, the dir of every matched key (a read-only pass). A dir is discoverable as long as any version is in it,
+ * and a fenced dir keeps its sentinels, so a rerun after an interruption finds it again.
+ */
+async function sessionDirs(eraser: PagedEraser, key: SessionEraseKey, targets: readonly EraseTarget[], ctx: SentinelCtx,
+  known: readonly string[]): Promise<string[]> {
+  const s = escapePattern(layoutComponent(key.sessionId));
+  const dirOf = new RegExp(`^(.*?/v1/ws=[^/]+/m=[^/]+/h=[^/]+/d=\\d{4}/\\d{2}/\\d{2}/s=${s}/)`);
+  const isDir = (d: string) => dirOf.exec(d)?.[1] === d;
+  const dirs = new Set<string>();
+  // Dirs a listing proved non-empty in this pass.
+  const evidenced = new Set<string>();
+  for (const t of targets) {
+    if (t.kind !== "transcript") continue;
+    if (!t.match) { if (isDir(t.prefix)) dirs.add(t.prefix); continue; }
+    const listed = await listAll(eraser, t.prefix, `${scopeOf(key, t)}:sentinel-dirs`, ctx);
+    if (!listed) refuse("sentinel_discovery_incomplete");
+    for (const v of listed!) {
+      if (!matchesTarget(t, v.key)) continue;
+      const d = dirOf.exec(v.key)?.[1];
+      if (d) { dirs.add(d); evidenced.add(d); }
+    }
+  }
+  if (!Array.isArray(known) || known.length > MAX_LOCATIONS * MAX_DATES) refuse("known_dirs_invalid");
+  for (const d of known) {
+    if (typeof d !== "string" || !isDir(d) || d.split("/").some((x) => x === "." || x === "..")) refuse("known_dirs_invalid");
+    // Must lie inside this plan (same org, workspace, source and session); never a neighbour's dir.
+    assertAllowed(targets, summarySentinelKeys(d));
+    if (!evidenced.has(d)) {
+      const listed = await listAll(eraser, d, `sentinel-known:${createHash("sha256").update(d).digest("hex")}`, ctx);
+      if (!listed) refuse("sentinel_discovery_incomplete");
+      // No version at all: no sentinel, no manifest, nothing. A writer may still target it; nothing here can fence it.
+      if (!listed!.some((v) => v.key.startsWith(d))) refuse("summary_target_evidence_missing");
+    }
+    dirs.add(d);
+  }
+  return [...dirs].sort();
+}
+
+/**
+ * Fence one session directory (design rev 6, eraser ordering):
+ *  1. take Bob's summary locks for both summary keys (EXCLUSIVE, C order) on one dedicated transaction; any handler
+ *     inside its HEAD/PUT loop holds that lock, so this waits for it to finish;
+ *  2. install a fresh sentinel at each key: `If-None-Match: *` when no current object, else `If-Match` on the listed
+ *     current ETag (whatever it is: a summary, an older sentinel, a late write). A 409/412 re-lists and decides again;
+ *     any other failure throws (an ambiguous outcome is never proof);
+ *  3. purge every other version and delete marker in the dir by exact version id (never the pinned sentinel);
+ *  4. re-enumerate: done only when nothing but the two pinned sentinels remains and both are current;
+ *  5. release the locks.
+ * Returns false when the bounded rounds did not settle (the run stays unverified and is retried).
+ */
+async function fenceSummaryDir(eraser: PagedEraser, port: SummarySentinelPort, targets: readonly EraseTarget[], dir: string,
+  pinned: Map<string, string>, ctx: SentinelCtx & { scope: (suffix: string) => string; deleted: (n: number, keys: readonly string[]) => void;
+    /** The caller's successor cutoff: an unsettled version is never erased (it keeps the dir, and the run, unsettled). */
+    settled: (v: ListedVersion) => boolean }): Promise<boolean> {
+  const sentinelKeys = summarySentinelKeys(dir);
+  assertAllowed(targets, sentinelKeys);
+  return port.summaryLocks(sentinelKeys, async () => {
+    for (let round = 0; round < SENTINEL_ROUNDS; round++) {
+      await ctx.authorize();
+      for (const k of sentinelKeys) pinned.set(k, await installSentinel(eraser, port.store, dir, k, ctx));
+      const isKept = (v: ListedVersion) => !v.deleteMarker && pinned.get(v.key) === v.versionId;
+      let checkpoint: EraseCheckpoint | null = null, traversed = false;
+      for (let r = 0; r < ctx.maxRuns && !traversed; r++) {
+        const res = await eraser.eraseStep(dir, {
+          scope: ctx.scope(`sentinel-purge:${round}`), checkpoint, authorize: ctx.authorize, now: ctx.now,
+          ...(ctx.requestGate ? { requestGate: ctx.requestGate } : {}),
+          select: (v) => v.key.startsWith(dir) && !isKept(v) && ctx.settled(v),
+          beforeDelete: async (doomed) => {
+            assertAllowed(targets, doomed.map((v) => v.key));
+            if (doomed.some(isKept)) refuse("sentinel_delete_refused");
+            ctx.deleted(doomed.length, [...new Set(doomed.map((v) => v.key))]);
+          },
+        });
+        if (res.status === "traversed") traversed = true; else checkpoint = res.checkpoint;
+      }
+      if (!traversed) continue;
+      const left = await listAll(eraser, dir, ctx.scope(`sentinel-check:${round}`), ctx);
+      if (!left) continue;
+      const stray = left.filter((v) => !isKept(v));
+      const current = sentinelKeys.every((k) => left.some((v) => v.key === k && v.latest && isKept(v)));
+      if (!stray.length && current) return true;
+      // A successor the cutoff keeps cannot be purged by another round: stop, unsettled.
+      if (stray.some((v) => !ctx.settled(v))) return false;
+    }
+    return false;
+  });
+}
+
+/** Install a fresh sentinel at `key`; returns its version id. */
+async function installSentinel(eraser: PagedEraser, store: ConditionalPutter, dir: string, key: string, ctx: SentinelCtx): Promise<string> {
+  for (let attempt = 0; attempt < SENTINEL_PUT_ATTEMPTS; attempt++) {
+    const versions = await listAll(eraser, dir, `sentinel-key:${createHash("sha256").update(key).digest("hex")}`, ctx, key);
+    if (!versions) refuse("sentinel_listing_incomplete");
+    const latest = versions!.filter((v) => v.key === key && v.latest);
+    if (latest.length > 1) refuse("sentinel_listing_inconsistent");
+    const cur = latest[0];
+    let condition: { ifNoneMatch: true } | { ifMatch: string };
+    if (!cur || cur.deleteMarker) condition = { ifNoneMatch: true };
+    else if (cur.etag) condition = { ifMatch: cur.etag };
+    else refuse("sentinel_current_without_etag");
+    await ctx.authorize();
+    const put = await store.putObjectConditional(key, newSummarySentinelBody(), {
+      condition: condition!, contentType: SUMMARY_SENTINEL_CONTENT_TYPE, metadata: { [SUMMARY_SENTINEL_META]: SUMMARY_SENTINEL_META_VALUE },
+      ...(ctx.requestGate ? { beforeFetch: ctx.requestGate } : {}),
+    });
+    if (put.status === "written") return put.versionId;
+    // 409/412: the key changed between the listing and the put. Never proof of anything: list and decide again.
+  }
+  return refuse("sentinel_contended");
 }
