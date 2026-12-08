@@ -121,7 +121,8 @@ export interface ExportOptions {
   random?: () => number;
   /**
    * Per object-store read attempt (getObject with its body, head, list), milliseconds; default
-   * EXPORT_REQUEST_TIMEOUT_MS. A read that outlives it is the store's `transient`, retried like any other.
+   * EXPORT_REQUEST_TIMEOUT_MS. A read that outlives it is aborted (and awaited to its end) and is the store's
+   * `transient`, retried like any other.
    */
   requestTimeoutMs?: number;
   /** A progress line every this many verdict pages (and after the last); 0 = none. Default EXPORT_PROGRESS_EVERY. */
@@ -129,9 +130,9 @@ export interface ExportOptions {
   /** Where a progress line goes (counts only); default stderr. */
   progress?: (line: string) => void;
   /**
-   * Read the NEXT page's fences and SQL verdict while this page's sidecars are read and written (one page ahead,
-   * SQL still one statement at a time), so up to twice `concurrency` object-store calls can be in flight. Default
-   * true; false = strictly one page after another (the behaviour before).
+   * Read the NEXT page's S3 fences while this page's sidecars are read and written (one page ahead; never its SQL
+   * verdict, which is read at the page's own turn as before), so up to twice `concurrency` object-store calls can be in
+   * flight. Default true; false = strictly one page after another (the behaviour before).
    */
   prefetch?: boolean;
   /**
@@ -157,45 +158,42 @@ export const EXPORT_PROGRESS_EVERY = 10;
 const bytesStream = (bytes: Uint8Array) => new ReadableStream<Uint8Array>({ start(c) { if (bytes.byteLength) c.enqueue(bytes); c.close(); } });
 
 /**
- * `store` with every READ bounded in time: each getObject, get, head and list call races `timeoutMs`, and getObject
- * passes the store an AbortSignal.timeout(timeoutMs) (the S3 adapter aborts its HTTP request and body with it). head,
- * list and get take no signal in the ObjectStore interface: there the wait is bounded but the request itself is not
- * cancelled (it is abandoned, its result dropped). getObject and get read the body WHOLE inside the same bound, so a
- * stall or a reset mid-body is part of the call (and of the retry around it), never of the caller's later read. A
- * timed-out call, and a non-store failure of the transport (abort, timeout, socket, DNS, TLS: storeTransportCause, from
- * structured fields only), is thrown as the store's own `transient`; any other error is thrown as is. Writes
- * (put, delete) pass through untouched: an aborted write leaves unknown whether it landed.
+ * `store` with every READ bounded in time: each getObject, head and list attempt gets its own
+ * AbortSignal.timeout(timeoutMs), passed to the store, which aborts the request (and a GET's body) with it (the HTTP
+ * adapters: S3, GCS, Azure; the fs store ignores it). The attempt is always AWAITED to its settlement, never raced or
+ * abandoned: a retry, and the export's return, only ever follow a request that has ended, so the requests in flight
+ * never exceed the callers' own concurrency. (A store that ignores the signal is simply waited for, as before.)
+ * getObject reads the body WHOLE inside the attempt, so a stall or a reset mid-body is part of the call (and of the
+ * retry around it), never of the caller's later read. Errors: a store error is thrown as is (S3 already reports an
+ * aborted request as `transient`); any other error after this attempt's signal fired, or a non-store failure of the
+ * transport (abort, timeout, socket, DNS, TLS: storeTransportCause, structured fields only), is thrown as the store's
+ * own `transient`; anything else is thrown as is. `get` (unused by the export) and writes (put, delete) pass through
+ * untouched: an aborted write leaves unknown whether it landed.
  */
 export function timedReads(store: ObjectStore, timeoutMs: number): ObjectStore {
   const transient = (cause: ReturnType<typeof storeTransportCause>) =>
     new ObjectStoreError("transient", store.backend, cause === "timeout" ? "read timed out" : "read failed", { transportCause: cause });
-  const bounded = async <T>(work: (signal: AbortSignal) => Promise<T>): Promise<T> => {
-    const signal = AbortSignal.timeout(timeoutMs);
-    let onAbort: () => void = () => {};
-    const deadline = new Promise<never>((_, reject) => {
-      onAbort = () => reject(transient("timeout"));
-      signal.addEventListener("abort", onAbort, { once: true });
-    });
+  const bounded = async <T>(callerSignal: AbortSignal | undefined, work: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+    const deadline = AbortSignal.timeout(timeoutMs);
     try {
-      return await Promise.race([work(signal), deadline]);
+      return await work(callerSignal ? AbortSignal.any([callerSignal, deadline]) : deadline);
     } catch (error) {
       if (isObjectStoreError(error)) throw error;
+      if (deadline.aborted) throw transient("timeout");
       const cause = storeTransportCause(error);
       if (cause !== "other") throw transient(cause);
       throw error;
-    } finally {
-      signal.removeEventListener("abort", onAbort);
     }
   };
+  type Signal = { signal?: AbortSignal };
   const reads: Partial<Record<PropertyKey, unknown>> = {
-    getObject: (k: Parameters<ObjectStore["getObject"]>[0], r?: Parameters<ObjectStore["getObject"]>[1], op?: Parameters<ObjectStore["getObject"]>[2]) =>
-      bounded(async (signal) => {
-        const got = await store.getObject(k, r, { ...op, signal: op?.signal ? AbortSignal.any([op.signal, signal]) : signal });
+    getObject: (k: Parameters<ObjectStore["getObject"]>[0], r?: Parameters<ObjectStore["getObject"]>[1], op?: Signal) =>
+      bounded(op?.signal, async (signal) => {
+        const got = await store.getObject(k, r, { ...op, signal });
         return { meta: got.meta, body: bytesStream(await readAll(got.body)) };
       }),
-    get: (k: Parameters<ObjectStore["get"]>[0], r?: Parameters<ObjectStore["get"]>[1]) => bounded(async () => bytesStream(await readAll(await store.get(k, r)))),
-    head: (k: Parameters<ObjectStore["head"]>[0]) => bounded(() => store.head(k)),
-    list: (p: Parameters<ObjectStore["list"]>[0], c?: string) => bounded(() => store.list(p, c)),
+    head: (k: Parameters<ObjectStore["head"]>[0], op?: Signal) => bounded(op?.signal, (signal) => store.head(k, { ...op, signal })),
+    list: (p: Parameters<ObjectStore["list"]>[0], c?: string, op?: Signal) => bounded(op?.signal, (signal) => store.list(p, c, { ...op, signal })),
   };
   return new Proxy(store, {
     get(target, prop) {
@@ -580,11 +578,23 @@ SELECT st.stage_key, st.stage_sha256, st.claim_token::text AS claim_token, st.or
   LEFT JOIN kept_json AS kj ON kj.stage_token = st.stage_token
  ORDER BY st.stage_key`;
 
+/**
+ * `fn` over `items`, at most `limit` at a time. On the first throw no new item starts, and every item already started
+ * settles before that first error is rethrown: nothing of this call is still running when it returns or throws.
+ */
 async function mapLimit<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
   let next = 0;
+  let failed: { error: unknown } | undefined;
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (next < items.length) await fn(items[next++]!);
+    while (!failed && next < items.length) {
+      try {
+        await fn(items[next++]!);
+      } catch (error) {
+        failed ??= { error };
+      }
+    }
   }));
+  if (failed) throw failed.error;
 }
 
 /** The stage key must be exactly the one this row's tenant, batch, claim and bytes produce (staging.ts stagedKey). */
@@ -728,24 +738,42 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
     // refresh. Overwritten in place under the export lease (which excludes the drain and every other export).
     // P3-2: an org with a completion but no stage intent left in SQL (in --org, or, unscoped, any completion object) joins
     // the run too, so its stale sidecars are superseded and its completion is revoked and renewed like every other org's.
+    const fail = (code: string) => {
+      summary.failed++;
+      summary.failed_codes[code] = (summary.failed_codes[code] ?? 0) + 1;
+    };
+    // A completion object that could not be read (anything but a definite not_found, retries spent) is never taken as
+    // absent: the org joins the run as failed (`completion_<code>`, once per org), so it is revoked like any other and
+    // ends incomplete, never renewed and never left as it was.
+    const completionUnreadable = new Set<string>();
+    const completionStateOf = async (org: string): Promise<"complete" | "revoked" | "none" | "unreadable"> => {
+      try {
+        return await completionState(org);
+      } catch (error) {
+        if (!completionUnreadable.has(org)) {
+          completionUnreadable.add(org);
+          fail(`completion_${failureCode(error)}`);
+        }
+        return "unreadable";
+      }
+    };
     for (const org of orgScope ?? (await completionOrgs())) {
-      if (ORG.test(org) && !perOrg.has(org) && (await completionState(org)) !== "none") perOrg.set(org, { stages: 0, bad: false });
+      if (!ORG.test(org) || perOrg.has(org)) continue;
+      const state = await completionStateOf(org);
+      if (state !== "none") perOrg.set(org, { stages: 0, bad: state === "unreadable" });
     }
     const hadCompletion = new Set<string>();
     if (!opts.dryRun) {
       for (const org of [...perOrg.keys()].filter((o) => ORG.test(o)).sort()) {
         // P3-3: a revocation left by an aborted run still means an earlier export completed the org.
-        if ((await completionState(org)) !== "none") hadCompletion.add(org);
+        const state = await completionStateOf(org);
+        if (state === "unreadable") perOrg.get(org)!.bad = true;
+        else if (state !== "none") hadCompletion.add(org);
         await putCompletion(org, { v: 1, kind: "buffered-accepted-revoked", revokedAtMs: nowMs() });
       }
     }
-    const fail = (code: string) => {
-      summary.failed++;
-      summary.failed_codes[code] = (summary.failed_codes[code] ?? 0) + 1;
-    };
     const userKey = (r: Record<string, unknown>) => JSON.stringify([r.org_id, r.workspace_id, r.user_id]);
-    interface Prepared {
-      rows: Record<string, unknown>[];
+    interface PageFences {
       /** The users whose fences were read before the verdict snapshot. */
       preRead: Set<string>;
       /** The user's S3 fence, once per page per user (the backfill wrote it; absent means not backfilled). */
@@ -754,12 +782,12 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
       fenceCauseOf: (org: string, ws: string, user: string) => string;
     }
     /**
-     * Finding 6: the page's users and their S3 fences FIRST, then SQL's verdict over exactly these keys. A control
-     * landing after the fence read moves the fence past what the sidecar records, so the drain refuses
+     * Finding 6: the page's users and their S3 fences FIRST, then (in the loop below) SQL's verdict over exactly these
+     * keys. A control landing after the fence read moves the fence past what the sidecar records, so the drain refuses
      * (fence_moved_since_export); read the other way round, the sidecar could carry the post-control fence beside a
-     * pre-control verdict. Reads only (S3 and one read-only SQL transaction): nothing here writes.
+     * pre-control verdict. S3 reads only: nothing here writes, and nothing here reads SQL.
      */
-    const preparePage = async (page: Record<string, unknown>[]): Promise<Prepared> => {
+    const readPageFences = async (page: Record<string, unknown>[]): Promise<PageFences> => {
       const fences = new Map<string, Promise<FenceDoc | null | "invalid">>();
       const fenceCauses = new Map<string, string>();
       const fenceOf = (org: string, ws: string, user: string) => {
@@ -782,11 +810,10 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
         preRead.add(userKey(r));
         await fenceOf(r.org_id, r.workspace_id, r.user_id);
       });
-      const rows = (await readOnly(() => sql.query(scopedExportSql(VERDICT_PAGE, orgScope !== null), [orgScope, page.map((r) => String(r.stage_key)), nhpOrgs, nhpAge]))).rows;
-      return { rows, preRead, fenceOf, fenceCauseOf };
+      return { preRead, fenceOf, fenceCauseOf };
     };
-    /** A prepared page's sidecars (and Path B proofs): read, compare, write. Its SQL was read in preparePage. */
-    const processPage = (prepared: Prepared) => mapLimit(prepared.rows, concurrency, async (r) => {
+    /** A page's verdict rows: their sidecars (and Path B proofs) read, compared, written. */
+    const processPage = (pf: PageFences, rows: Record<string, unknown>[]) => mapLimit(rows, concurrency, async (r) => {
         summary.rows++;
         const org = typeof r.org_id === "string" ? r.org_id : "";
         const tally = perOrg.get(org) ?? { stages: 0, bad: true };
@@ -797,7 +824,7 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
           tally.bad = true;
           return;
         }
-        if (!prepared.preRead.has(userKey(r))) {
+        if (!pf.preRead.has(userKey(r))) {
           summary.fence_late++;
           tally.bad = true;
           return;
@@ -813,9 +840,9 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
         const live = gate === null && r.stage_ok === true && lines !== null && lines.some((l) => l.length > 0);
         let fenceView: AcceptedMarker["fence"] = null;
         if (live) {
-          const fence = await prepared.fenceOf(org, r.workspace_id as string, r.user_id as string);
+          const fence = await pf.fenceOf(org, r.workspace_id as string, r.user_id as string);
           if (fence === "invalid") {
-            fail(`fence_${prepared.fenceCauseOf(org, r.workspace_id as string, r.user_id as string)}`);
+            fail(`fence_${pf.fenceCauseOf(org, r.workspace_id as string, r.user_id as string)}`);
             tally.bad = true;
             return;
           }
@@ -908,29 +935,32 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
     });
     const candidates = (await readOnly(() => sql.query(scopedExportSql(CANDIDATE_KEYS, orgScope !== null), [orgScope]))).rows;
     const totalPages = Math.ceil(candidates.length / pageSize);
-    const pageAt = (p: number) => preparePage(candidates.slice(p * pageSize, (p + 1) * pageSize));
+    const pageKeys = (p: number) => candidates.slice(p * pageSize, (p + 1) * pageSize);
     const startedMs = nowMs();
-    // (D) One page ahead: page p+1's fences and verdict are read while page p's sidecars are. Its SQL runs only after
-    // page p's verdict transaction ended (one statement at a time on the connection, as before), its fence reads
-    // still precede its own verdict, and its rows are judged and written only after page p's, in page order. Page
-    // p's rows never touch SQL. The run never returns or throws with a prefetch still in flight.
-    let next: Promise<Prepared> | undefined = totalPages > 0 ? pageAt(0) : undefined;
+    // (D) One page ahead, S3 fence reads only: page p+1's fences are read while page p's sidecars are. Its SQL verdict
+    // is NOT read ahead: it is read at page p+1's turn, after page p's writes, exactly where the page-after-page run
+    // reads it, so a verdict (and the v2 gate check on it) is always as of the page boundary. A fence read earlier
+    // only widens the fence-then-verdict window finding 6 already allows (a control landing in it moves the fence past
+    // the sidecar's view: the drain refuses). The run never returns or throws with a fence prefetch in flight.
+    let nextFences: Promise<PageFences> | undefined = totalPages > 0 ? readPageFences(pageKeys(0)) : undefined;
     for (let p = 0; p < totalPages; p++) {
-      const prepared = await next!;
-      next = undefined;
+      const fences = await nextFences!;
+      nextFences = undefined;
+      const page = pageKeys(p);
+      const rows = (await readOnly(() => sql.query(scopedExportSql(VERDICT_PAGE, orgScope !== null), [orgScope, page.map((r) => String(r.stage_key)), nhpOrgs, nhpAge]))).rows;
       // The v2 gate turned off mid-export: stop before writing this page.
-      if (prepared.rows.some((r) => r.v2 !== true)) throw new ExportError("export_claim_sessions_gate_off");
+      if (rows.some((r) => r.v2 !== true)) throw new ExportError("export_claim_sessions_gate_off");
       if (prefetch && p + 1 < totalPages) {
-        next = pageAt(p + 1);
-        next.catch(() => {}); // awaited (and so thrown) at its turn, or settled below before a throw
+        nextFences = readPageFences(pageKeys(p + 1));
+        nextFences.catch(() => {}); // awaited at its turn, or settled below before a throw
       }
       try {
-        await processPage(prepared);
+        await processPage(fences, rows);
       } catch (error) {
-        await next?.catch(() => {});
+        await nextFences?.catch(() => {});
         throw error;
       }
-      if (!prefetch && p + 1 < totalPages) next = pageAt(p + 1);
+      if (!prefetch && p + 1 < totalPages) nextFences = readPageFences(pageKeys(p + 1));
       const done = p + 1;
       if (progressEvery > 0 && (done % progressEvery === 0 || done === totalPages)) {
         // Counts only: never an org, a key or a session.
@@ -987,10 +1017,18 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
   }
   return summary;
 
-  /** An org's completion object: a valid completion, a revocation (an execute run began and has not renewed it), or none. */
+  /**
+   * An org's completion object: a valid completion, a revocation (an execute run began and has not renewed it), or
+   * none. Only a definite not_found is none; any other read failure (retries spent) throws.
+   */
   async function completionState(org: string): Promise<"complete" | "revoked" | "none"> {
-    const text = await store.getObject(objectKey(acceptedCompleteKey(opts.keyRoot, org))).then(async (g) => decoder.decode(await readAll(g.body)), () => null);
-    if (text === null) return "none";
+    let text: string;
+    try {
+      text = decoder.decode(await readAll((await store.getObject(objectKey(acceptedCompleteKey(opts.keyRoot, org)))).body));
+    } catch (error) {
+      if (isObjectStoreError(error, "not_found")) return "none";
+      throw error;
+    }
     if (parseAcceptedComplete(text)) return "complete";
     try {
       const v = JSON.parse(text) as { v?: unknown; kind?: unknown };

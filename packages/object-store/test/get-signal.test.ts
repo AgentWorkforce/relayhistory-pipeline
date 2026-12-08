@@ -1,4 +1,4 @@
-/** getObject carries an abort signal into the GET itself, so a request stalled before its headers can be aborted. */
+/** getObject, head and list carry an abort signal into the request itself, so a request stalled before its headers can be aborted. */
 import { describe, expect, it } from "vitest";
 import { createAzureBlobStore } from "../src/azure.js";
 import { createGcsStore, createS3Store } from "../src/index.js";
@@ -50,5 +50,32 @@ describe("getObject abort signal", () => {
       ac.abort(new Error("summary_read_deadline"));
       await expect(make(f).getObject(objectKey("org/ws/m/manifest.json"), undefined, { signal: ac.signal })).rejects.toBeDefined();
     });
+  }
+});
+
+describe("head and list abort signal", () => {
+  const calls = {
+    head: (s: ReturnType<(typeof stores)["s3"]>, signal: AbortSignal) => s.head(objectKey("org/ws/m/manifest.json"), { signal }),
+    list: (s: ReturnType<(typeof stores)["s3"]>, signal: AbortSignal) => s.list(objectKey("org/ws"), undefined, { signal }),
+  };
+  for (const [name, make] of Object.entries(stores)) {
+    for (const [op, call] of Object.entries(calls)) {
+      it(`${name} ${op}: the signal reaches fetch, and aborting rejects a request stalled before its headers`, async () => {
+        const { f, seen, entered } = stalledFetch();
+        const ac = new AbortController();
+        const pending = call(make(f), ac.signal);
+        await entered;
+        ac.abort(new Error("export_read_deadline"));
+        await expect(pending).rejects.toMatchObject({ code: "transient" });
+        expect(seen.at(-1)).toBe(ac.signal);
+      });
+
+      it(`${name} ${op}: a signal already aborted before the request rejects it`, async () => {
+        const { f } = stalledFetch();
+        const ac = new AbortController();
+        ac.abort(new Error("export_read_deadline"));
+        await expect(call(make(f), ac.signal)).rejects.toBeDefined();
+      });
+    }
   }
 });

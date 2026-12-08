@@ -36,8 +36,8 @@
  *
  * --request-timeout-ms bounds every object-store read attempt (a timed-out read is a transient store error, retried
  * like one, then counted under its usual code). --progress-every n writes a counts-only progress line to stderr every n
- * verdict pages and after the last (0: none). --no-prefetch reads each page's fences and verdict only after the
- * previous page's sidecars (by default the next page's are read meanwhile).
+ * verdict pages and after the last (0: none). By default the next page's S3 fences are read while this page's
+ * sidecars are (its SQL verdict never: that is read at its own turn); --no-prefetch reads them only after.
  *
  * Output: one JSON line of counts only (never a key, tenant id, hash or URL).
  */

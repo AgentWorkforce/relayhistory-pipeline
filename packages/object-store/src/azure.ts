@@ -184,12 +184,14 @@ class AzureTransport implements Transport {
       throw errorForStatus(BACKEND, key, res.status, await errorBody(res));
   }
 
-  async head(key: ObjectKey): Promise<ObjectMeta | undefined> {
+  async head(key: ObjectKey, options?: { signal?: AbortSignal }): Promise<ObjectMeta | undefined> {
     const res = await this.#request(
       key,
       "HEAD",
       this.#blobUrl(key),
       new Headers(),
+      undefined,
+      options?.signal,
     );
     if (res.status === 404) return undefined;
     if (!res.ok) throw errorForStatus(BACKEND, key, res.status, "");
@@ -221,14 +223,14 @@ class AzureTransport implements Transport {
     };
   }
 
-  async list(prefix: string, cursor: string | undefined, pageSize: number) {
+  async list(prefix: string, cursor: string | undefined, pageSize: number, options?: { signal?: AbortSignal }) {
     const url = new URL(`${this.#base}/${rfc3986(this.#config.container)}`);
     url.searchParams.set("restype", "container");
     url.searchParams.set("comp", "list");
     url.searchParams.set("prefix", prefix);
     url.searchParams.set("maxresults", String(pageSize));
     if (cursor) url.searchParams.set("marker", cursor);
-    const res = await this.#request(prefix, "GET", url, new Headers());
+    const res = await this.#request(prefix, "GET", url, new Headers(), undefined, options?.signal);
     // The status first: a 403/404 whose error body resets must still be that status, not a retryable reset.
     if (!res.ok) throw errorForStatus(BACKEND, prefix, res.status, await errorBody(res));
     const text = await responseText(BACKEND, prefix, res);

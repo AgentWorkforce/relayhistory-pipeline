@@ -1257,7 +1257,22 @@ describe("export throughput: concurrent stale pass, bounded reads, progress, one
     return { store, g };
   }
   const fakeMeta = (key: unknown) => ({ key, size: 1, lastModified: new Date(0), version: { eTag: "x" }, metadata: {} });
-  const stalledBody = () => new ReadableStream<Uint8Array>({ start() {} });
+  type Gauge = { active: number; max: number };
+  const gaugeOf = (): Gauge => ({ active: 0, max: 0 });
+  /** Runs `onAbort` once `signal` aborts (as fetch does); with no signal, fails at once (it could never end). */
+  const untilAborted = (g: Gauge, signal: AbortSignal | undefined, onAbort: (reason: unknown) => void) => {
+    g.max = Math.max(g.max, ++g.active);
+    const done = (reason: unknown) => { g.active--; onAbort(reason); };
+    if (!signal) done(new Error("no_signal"));
+    else if (signal.aborted) done(signal.reason);
+    else signal.addEventListener("abort", () => done(signal.reason), { once: true });
+  };
+  /** A request held until its signal aborts (headers never arrive), counted while active. */
+  const heldRequest = (g: Gauge, signal: AbortSignal | undefined) => new Promise<never>((_, reject) => untilAborted(g, signal, reject));
+  /** A response whose body is held until the signal aborts, then errors (as a fetch body does). */
+  const heldBody = (g: Gauge, k: unknown, signal: AbortSignal | undefined) =>
+    Promise.resolve({ meta: fakeMeta(k), body: new ReadableStream<Uint8Array>({ start(c) { untilAborted(g, signal, (reason) => c.error(reason)); } }) });
+  const signalOf = (rest: unknown[], at: number) => (rest[at] as { signal?: AbortSignal } | undefined)?.signal;
   const resetBody = () => new ReadableStream<Uint8Array>({ start(c) { c.error(Object.assign(new Error("socket reset"), { code: "ECONNRESET" })); } });
   const dropOutbox = async (keys: string[]) => {
     await db.exec("SET session_replication_role = replica");
@@ -1314,57 +1329,66 @@ describe("export throughput: concurrent stale pass, bounded reads, progress, one
     }
   });
 
-  test("a stalled read times out, is retried as transient, then fails with its usual code (never read as absent)", async () => {
+  test("a stalled read is aborted at its timeout, retried as transient only after it ended, then fails with its usual code (never absent)", async () => {
     const sidecarOf = (s: Seeded) => (k: string) => k === objectKey(s.key + ACCEPTED_SUFFIX);
-    const cases: [string, (s: Seeded) => (k: string) => boolean, (k: unknown) => Promise<unknown>, string][] = [
-      ["sidecar request", sidecarOf, () => new Promise(() => {}), "store_transient"],
-      ["sidecar body", sidecarOf, (k) => Promise.resolve({ meta: fakeMeta(k), body: stalledBody() }), "store_transient"],
-      ["fence request", () => (k) => k.endsWith("upload-fences.json"), () => new Promise(() => {}), "fence_ledger_store_transient"],
+    const cases: [string, (s: Seeded) => (k: string) => boolean, (g: Gauge, k: unknown, signal: AbortSignal | undefined) => Promise<unknown>, string][] = [
+      ["sidecar request", sidecarOf, (g, _k, signal) => heldRequest(g, signal), "store_transient"],
+      ["sidecar body", sidecarOf, heldBody, "store_transient"],
+      ["fence request", () => (k) => k.endsWith("upload-fences.json"), (g, _k, signal) => heldRequest(g, signal), "fence_ledger_store_transient"],
     ];
     for (const [name, match, stall, code] of cases) {
       const inner = scratch();
       await backfillFence(inner, A);
       const s = await seed(A, one);
       let calls = 0;
+      const g = gaugeOf();
       const m = match(s);
       const store = new Proxy(inner, {
         get(target, prop) {
           if (prop !== "getObject") return passThrough(target, prop);
           return async (key: unknown, ...rest: unknown[]) => {
-            if (m(String(key))) { calls++; return stall(key); }
+            if (m(String(key))) { calls++; return stall(g, key, signalOf(rest, 1)); }
             return (target.getObject as (...a: unknown[]) => unknown).call(target, key, ...rest);
           };
         },
       });
       const summary = await run(store, { ...QUIET, requestTimeoutMs: 25, sleep: async () => {} });
-      expect([name, calls]).toEqual([name, 5]);
+      // Five attempts, one at a time, every one ended before the next (and before the export returned).
+      expect([name, calls, g.max, g.active]).toEqual([name, 5, 1, 0]);
       expect(summary).toMatchObject({ written: 0, failed: 1, failed_codes: { [code]: 1 }, orgs: { incomplete: 1 } });
       expect(await exists(inner, s.key + ACCEPTED_SUFFIX)).toBe(false);
       await db.exec("SET session_replication_role = replica; DELETE FROM sessions.ingest_buffer_outbox; SET session_replication_role = origin;");
     }
-    // A stalled LIST (the stale pass's listing; it takes no signal, its wait is bounded): supersede_store_transient.
-    const inner = scratch();
-    await backfillFence(inner, A);
-    await seed(A, one);
-    let lists = 0;
-    const store = new Proxy(inner, {
-      get(target, prop) {
-        if (prop !== "list") return passThrough(target, prop);
-        return async (prefix: unknown, cursor?: string) => {
-          if (String(prefix).includes("/buffered-batches/")) { lists++; return new Promise(() => {}); }
-          return target.list(prefix as never, cursor);
-        };
-      },
-    });
-    const summary = await run(store, { ...QUIET, requestTimeoutMs: 25, sleep: async () => {} });
-    expect(lists).toBe(5);
-    expect(summary).toMatchObject({ written: 1, failed: 1, failed_codes: { supersede_store_transient: 1 }, orgs: { incomplete: 1 } });
+  });
+
+  test("lander control: a held stale-pass LIST at concurrency 1 never has more than one request in flight, and none at return", async () => {
+    for (const prefetch of [false, true]) {
+      const inner = scratch();
+      await backfillFence(inner, A);
+      await seed(A, one);
+      let lists = 0;
+      const g = gaugeOf();
+      const store = new Proxy(inner, {
+        get(target, prop) {
+          if (prop !== "list") return passThrough(target, prop);
+          return async (prefix: unknown, cursor?: string, ...rest: unknown[]) => {
+            if (String(prefix).includes("/buffered-batches/")) { lists++; return heldRequest(g, signalOf(rest, 0)); }
+            return target.list(prefix as never, cursor);
+          };
+        },
+      });
+      const summary = await run(store, { ...QUIET, concurrency: 1, prefetch, requestTimeoutMs: 25, sleep: async () => {} });
+      expect([lists, g.max, g.active]).toEqual([5, 1, 0]);
+      expect(summary).toMatchObject({ written: 1, failed: 1, failed_codes: { supersede_store_transient: 1 }, orgs: { incomplete: 1 } });
+      await db.exec("SET session_replication_role = replica; DELETE FROM sessions.ingest_buffer_outbox; SET session_replication_role = origin;");
+    }
   });
 
   test("sidecar GETs: a transient once (a 503, a stall, a reset mid-body) is retried and counted normally; always transient fails; 403 is never retried", async () => {
-    const cases: [string, (n: number, k: unknown) => Promise<unknown> | undefined, number, Record<string, unknown>][] = [
+    const g = gaugeOf();
+    const cases: [string, (n: number, k: unknown, signal: AbortSignal | undefined) => Promise<unknown> | undefined, number, Record<string, unknown>][] = [
       ["503 once", (n) => (n === 1 ? Promise.reject(new ObjectStoreError("transient", "fs", "injected", { status: 503 })) : undefined), 2, { written: 1, failed: 0, failed_codes: {} }],
-      ["stall once", (n) => (n === 1 ? new Promise(() => {}) : undefined), 2, { written: 1, failed: 0, failed_codes: {} }],
+      ["stall once", (n, _k, signal) => (n === 1 ? heldRequest(g, signal) : undefined), 2, { written: 1, failed: 0, failed_codes: {} }],
       ["reset mid-body once", (n, k) => (n === 1 ? Promise.resolve({ meta: fakeMeta(k), body: resetBody() }) : undefined), 2, { written: 1, failed: 0, failed_codes: {} }],
       ["reset mid-body always", (_n, k) => Promise.resolve({ meta: fakeMeta(k), body: resetBody() }), 5, { written: 0, failed: 1, failed_codes: { store_transient: 1 } }],
       ["503 always", () => Promise.reject(new ObjectStoreError("transient", "fs", "injected", { status: 503 })), 5, { written: 0, failed: 1, failed_codes: { store_transient: 1 } }],
@@ -1381,7 +1405,7 @@ describe("export throughput: concurrent stale pass, bounded reads, progress, one
           if (prop !== "getObject") return passThrough(target, prop);
           return async (key: unknown, ...rest: unknown[]) => {
             if (String(key) === sidecar) {
-              const injected = fail(++n, key);
+              const injected = fail(++n, key, signalOf(rest, 1));
               if (injected) return injected;
             }
             return (target.getObject as (...a: unknown[]) => unknown).call(target, key, ...rest);
@@ -1417,7 +1441,7 @@ describe("export throughput: concurrent stale pass, bounded reads, progress, one
     expect(none).toEqual([]);
   });
 
-  test("one page ahead: the same SQL, verdicts, objects and summary as page after page, with the next verdict read during this page's writes", async () => {
+  test("one page ahead reads only the next page's fences: the same SQL order, verdicts, objects and summary as page after page", async () => {
     for (let i = 0; i < 3; i++) await seed(A, [{ source: "claude", session: `q${i}`, records: [{ id: `q${i}`, rev: 1 }] }]);
     await seed(C, [{ source: "claude", session: "q9", records: [{ id: "q9", rev: 1 }] }]);
     const results: { summary: unknown; sql: string[]; objects: Record<string, unknown>; events: string[] }[] = [];
@@ -1436,10 +1460,14 @@ describe("export throughput: concurrent stale pass, bounded reads, progress, one
       };
       const store = new Proxy(inner, {
         get(target, prop) {
+          if (prop === "getObject") return async (key: unknown, ...rest: unknown[]) => {
+            if (String(key).endsWith("upload-fences.json")) events.push("fence");
+            return (target.getObject as (...a: unknown[]) => unknown).call(target, key, ...rest);
+          };
           if (prop !== "put") return passThrough(target, prop);
           return async (key: unknown, ...rest: unknown[]) => {
             const sidecar = String(key).endsWith(ACCEPTED_SUFFIX);
-            if (sidecar) { events.push("put"); await pause(150); }
+            if (sidecar) { events.push("put"); await pause(100); }
             try { return await (target.put as (...a: unknown[]) => unknown).call(target, key, ...rest); } finally { if (sidecar) events.push("put_done"); }
           };
         },
@@ -1459,11 +1487,82 @@ describe("export throughput: concurrent stale pass, bounded reads, progress, one
     expect(ahead!.sql).toEqual(serial!.sql);
     expect(ahead!.objects).toEqual(serial!.objects);
     expect(serial!.summary).toMatchObject({ rows: 4, live: 4, written: 4, failed: 0, orgs: { complete: 2 } });
-    expect(Object.keys(serial!.objects).filter((k) => k.endsWith(ACCEPTED_SUFFIX))).toHaveLength(4);
-    // Page after page: each verdict after the previous page's write; one ahead: the next verdict during it.
-    expect(serial!.events).toEqual(["verdict", "put", "put_done", "verdict", "put", "put_done", "verdict", "put", "put_done", "verdict", "put", "put_done"]);
-    expect(ahead!.events.slice(0, 4)).toEqual(["verdict", "put", "verdict", "put_done"]);
-    expect(ahead!.events.filter((e) => e === "verdict")).toHaveLength(4);
+    // Each verdict is read after the previous page's writes in both modes (never ahead).
+    const noFence = (e: string[]) => e.filter((x) => x !== "fence");
+    expect(noFence(serial!.events)).toEqual(["verdict", "put", "put_done", "verdict", "put", "put_done", "verdict", "put", "put_done", "verdict", "put", "put_done"]);
+    expect(noFence(ahead!.events)).toEqual(noFence(serial!.events));
+    expect(serial!.events.slice(0, 6)).toEqual(["fence", "verdict", "put", "put_done", "fence", "verdict"]);
+    // One ahead: the next page's fence is read while this page's sidecar is written, still before its own verdict.
+    const nth = (e: string[], x: string, n: number) => e.reduce((at, v, i) => (at.length < n && v === x ? [...at, i] : at), [] as number[])[n - 1]!;
+    expect(nth(ahead!.events, "fence", 2)).toBeLessThan(nth(ahead!.events, "put_done", 1));
+    for (let n = 1; n <= 4; n++) expect(nth(ahead!.events, "fence", n)).toBeLessThan(nth(ahead!.events, "verdict", n));
+  });
+
+  test("lander: the v2 gate closing during page 1's sidecar write stops before page 2, with or without prefetch (as page after page)", async () => {
+    const keys = [(await seed(A, one)).key, (await seed(A, [{ source: "claude", session: "s2", records: [{ id: "b", rev: 1 }] }])).key].sort();
+    for (const prefetch of [false, true]) {
+      await db.exec("UPDATE sessions.ingest_claim_sessions_policy SET read_enabled = true");
+      const inner = scratch();
+      await backfillFence(inner, A);
+      let closed = false;
+      const store = new Proxy(inner, {
+        get(target, prop) {
+          if (prop !== "put") return passThrough(target, prop);
+          return async (key: unknown, ...rest: unknown[]) => {
+            if (!closed && String(key).endsWith(ACCEPTED_SUFFIX)) {
+              closed = true;
+              // Late in the write: a verdict read ahead for page 2 would have ended by now (the lander's scenario).
+              await pause(250);
+              await db.exec("UPDATE sessions.ingest_claim_sessions_policy SET read_enabled = false");
+            }
+            return (target.put as (...a: unknown[]) => unknown).call(target, key, ...rest);
+          };
+        },
+      });
+      await expect(run(store, { ...QUIET, pageSize: 1, prefetch })).rejects.toThrow("export_claim_sessions_gate_off");
+      expect(closed).toBe(true);
+      expect(await exists(inner, keys[0]! + ACCEPTED_SUFFIX)).toBe(true);
+      expect(await exists(inner, keys[1]! + ACCEPTED_SUFFIX)).toBe(false);
+      // The org stays revoked: no completion restored.
+      const doc = JSON.parse(await readText(inner, acceptedCompleteKey(ROOT, A.orgId)));
+      expect(doc).toMatchObject({ v: 1, kind: "buffered-accepted-revoked" });
+      expect(parseAcceptedComplete(JSON.stringify(doc))).toBeNull();
+    }
+  });
+
+  test("lander: an unreadable completion object (body resets, retries spent) fails the org, never reads as absent; a 404 is still none", async () => {
+    for (const orgs of [undefined, [A.orgId]]) {
+      const inner = scratch();
+      await backfillFence(inner, A);
+      const s = await seed(A, one);
+      expect(await run(inner, QUIET)).toMatchObject({ written: 1, orgs: { complete: 1 } });
+      // No stage intent left in SQL: the org joins only through its completion object.
+      await db.exec(`SET session_replication_role = replica; DELETE FROM sessions.ingest_buffer_outbox; DELETE FROM sessions.ingest_stage_intents;
+        SET session_replication_role = origin;`);
+      const completion = objectKey(acceptedCompleteKey(ROOT, A.orgId));
+      let resets = 0;
+      const store = new Proxy(inner, {
+        get(target, prop) {
+          if (prop !== "getObject") return passThrough(target, prop);
+          return async (key: unknown, ...rest: unknown[]) => {
+            if (String(key) === completion) { resets++; return { meta: fakeMeta(key), body: resetBody() }; }
+            return (target.getObject as (...a: unknown[]) => unknown).call(target, key, ...rest);
+          };
+        },
+      });
+      const summary = await run(store, { ...QUIET, sleep: async () => {}, ...(orgs ? { orgs } : {}) });
+      expect(resets).toBeGreaterThanOrEqual(5);
+      expect(summary).toMatchObject({ failed: 1, failed_codes: { completion_store_transient: 1 }, orgs: { complete: 0, already_complete: 0, incomplete: 1 } });
+      // Revoked (never renewed, never left as the old one-stage completion); its stale live sidecar is superseded.
+      expect(JSON.parse(await readText(inner, acceptedCompleteKey(ROOT, A.orgId)))).toMatchObject({ v: 1, kind: "buffered-accepted-revoked" });
+      expect(await exists(inner, s.key + SUPERSEDED_SUFFIX)).toBe(true);
+      // A healthy rerun completes the org at zero stages.
+      expect(await run(inner, { ...QUIET, ...(orgs ? { orgs } : {}) })).toMatchObject({ failed: 0, orgs: { already_complete: 1, incomplete: 0 } });
+      expect(parseAcceptedComplete(await readText(inner, acceptedCompleteKey(ROOT, A.orgId)))).toMatchObject({ stages: 0 });
+    }
+    // A definite 404 (no completion object) is none, as before: a scoped org with nothing in SQL or S3 is not visited.
+    const empty = scratch();
+    expect(await run(empty, { ...QUIET, orgs: [A.orgId] })).toMatchObject({ failed: 0, failed_codes: {}, orgs: { complete: 0, incomplete: 0 } });
   });
 
   test("options and CLI: request timeout, progress interval, prefetch", async () => {
