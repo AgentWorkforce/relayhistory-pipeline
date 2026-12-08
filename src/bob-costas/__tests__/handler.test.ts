@@ -955,6 +955,7 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
     // A backend that commits a PUT whatever its abort signal says (S3 may have committed the bytes already).
     let ignoreSignal = false;
     const heads: string[] = [];
+    let onHead: ((key: string, opts?: { signal?: AbortSignal }) => Promise<void> | void) | null = null;
     const store = new Proxy(fs, {
       get(target, key) {
         const value = Reflect.get(target, key);
@@ -970,9 +971,10 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
             return (value as (...a: unknown[]) => unknown).call(target, k, body, sent);
           };
         if (key === "head")
-          return (k: unknown) => {
+          return async (k: unknown, ...rest: unknown[]) => {
             heads.push(String(k));
-            return (value as (...a: unknown[]) => unknown).call(target, k);
+            await onHead?.(String(k), rest[0] as { signal?: AbortSignal } | undefined);
+            return (value as (...a: unknown[]) => unknown).call(target, k, ...rest);
           };
         return typeof value === "function" ? value.bind(target) : value;
       },
@@ -1028,6 +1030,7 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
       setOutput: (f: typeof output) => { output = f; },
       setOnQuery: (f: typeof onQuery) => { onQuery = f; },
       setIgnoreSignal: (v: boolean) => { ignoreSignal = v; },
+      setOnHead: (f: typeof onHead) => { onHead = f; },
       heads,
     };
   }
@@ -1351,6 +1354,40 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
     expect((await f.open("short"))?.summary).toContain("PLANTED-PROMPT");
     expect(await opens2()).toBeNull();
     expect(await f.handler("short", on, m3)(message, recorder)).toEqual({ status: "skipped", reason: "summary_current" });
+  }, 30_000);
+
+  it("a sibling object HEAD held until its signal aborts: the delivery settles by the floor with no HEAD left in flight and no sibling write (HOLD 41397ecd)", async () => {
+    const f = await fixture();
+    const c = clock(10_000);
+    let active = 0;
+    let held = 0;
+    let signalled = 0;
+    const puts: string[] = [];
+    f.setOnPut((key) => { puts.push(key); });
+    f.setOnHead((key, opts) => {
+      if (key !== LONG_KEY) return;
+      held++;
+      active++;
+      if (opts?.signal) signalled++;
+      setTimeout(() => c.at(41_000), 50); // the clock passes the 40 s floor while the HEAD is held
+      // An HTTP HEAD that only ends when its signal aborts (none: it stays in flight).
+      return new Promise<void>((_, reject) => {
+        const signal = opts?.signal;
+        const end = () => { active--; reject(signal?.reason ?? new Error("aborted")); };
+        if (signal?.aborted) end();
+        else signal?.addEventListener("abort", end, { once: true });
+      });
+    });
+    const settled = await Promise.race([
+      f.handler("short", { ...on, ...budget, now: c.now })(message, recorder).then(() => "settled"),
+      new Promise((r) => setTimeout(() => r("pending"), 5_000)),
+    ]);
+    expect(settled).toBe("settled");
+    expect(held).toBe(1);
+    expect(signalled).toBe(1);
+    expect(active).toBe(0);
+    expect(puts).not.toContain(LONG_KEY);
+    expect((await f.rows()).map((r) => r.kind)).toEqual(["short"]);
   }, 30_000);
 
   it("a held sibling PUT released after the dedicated job committed never replaces its object: the write loop stops at the deadline (HOLD ac951f88)", async () => {

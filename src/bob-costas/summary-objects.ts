@@ -240,7 +240,8 @@ export async function writeSummaryObject(args: {
     checkpoint();
     let head;
     try {
-      head = await call(() => store.head(k));
+      // A cancellable caller's HEAD is aborted with it: none stays in flight once the caller has gone.
+      head = await call(() => (args.cancel ? store.head(k, { signal: args.cancel.signal }) : store.head(k)));
     } catch (err) {
       throw storeError(err);
     }
