@@ -510,7 +510,10 @@ ${CANDIDATE_FROM}
    CROSS JOIN LATERAL jsonb_to_recordset(CASE WHEN jsonb_typeof(st.epochs) = 'array' THEN st.epochs ELSE '[]'::jsonb END)
          AS x(source text, session_id text, epoch bigint, reset_epoch bigint)
    GROUP BY st.stage_token, x.source, x.session_id
-), judged AS (
+), judged AS MATERIALIZED (
+  -- MATERIALIZED: \`kept\` reads \`live\` three times (its array_agg FILTER and two count FILTERs). Inlined, PostgreSQL
+  -- copies the whole expression, every subplan in it, into each use: on production each record's probes ran three
+  -- times (about 1.4 ms a record, the export's whole cost). Computed once per record here; the rows are the same.
   SELECT gr.stage_token, gr.group_index, gr.ord, rc.source, rc.session_id,
          coalesce(rc.session_id IS NOT NULL AND ev.n IS NOT NULL
           AND ev.epoch = ev.epoch_max AND ev.reset_epoch = ev.reset_max
@@ -525,10 +528,16 @@ ${CANDIDATE_FROM}
           AND NOT EXISTS (SELECT 1 FROM sessions.upload_deletions AS d2
                            WHERE d2.org_id = st.org_id AND d2.workspace_id = st.workspace_id AND d2.user_id = st.user_id
                              AND d2.source = rc.source AND d2.session_id = rc.session_id)
-          -- The reader's side-row identity, when its claim-sessions reader gate is on.
+          -- The reader's side-row identity, when its claim-sessions reader gate is on. The row is found by its primary
+          -- key (claim_token, source, session_id); its org, workspace and user are then compared as one row with IS NOT
+          -- DISTINCT FROM, which no index can serve. Written with \`=\`, the planner used the session index (org,
+          -- workspace, user, source, session_id), read every claim of the session (about 244 on production) and
+          -- filtered by claim_token afterwards. All six columns are NOT NULL (ingest_claim_sessions, ingest_stage_intents),
+          -- so the result is the same as \`=\`.
           AND (NOT st.v2 OR EXISTS (SELECT 1 FROM sessions.ingest_claim_sessions AS cs
                                      WHERE cs.claim_token = st.claim_token AND cs.source = rc.source AND cs.session_id = rc.session_id
-                                       AND cs.org_id = st.org_id AND cs.workspace_id = st.workspace_id AND cs.user_id = st.user_id))
+                                       AND ROW(cs.org_id, cs.workspace_id, cs.user_id)
+                                           IS NOT DISTINCT FROM ROW(st.org_id, st.workspace_id, st.user_id)))
           AND (NOT st.lazy OR EXISTS (
             SELECT 1 FROM sessions.ingest_lazy_ack_decisions AS ad
               JOIN sessions.ingest_lazy_native_slots AS ns ON ns.key_sha256 = ad.native_key_sha256

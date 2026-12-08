@@ -5,7 +5,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { btree_gin } from "@electric-sql/pglite/contrib/btree_gin";
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import { ObjectStoreError, objectKey, readAll, type ObjectStore } from "../../shared/vendor.ts";
-import { CANDIDATE_KEYS, NO_HEAD_PARITY_MAX_AGE_SECONDS, acceptedProofKey, exportAcceptedStages, failureCode, exportLockKey, scopedExportSql, type ExportOptions, type ExportSql } from "../accepted-stage-export.ts";
+import { CANDIDATE_KEYS, NO_HEAD_PARITY_MAX_AGE_SECONDS, VERDICT_PAGE, acceptedProofKey, exportAcceptedStages, failureCode, exportLockKey, scopedExportSql, type ExportOptions, type ExportSql } from "../accepted-stage-export.ts";
 import { ACCEPTED_SUFFIX, SUPERSEDED_SUFFIX, acceptedCompleteKey, acquireDrainLock, drainBufferedBatches, parseAcceptedComplete, parseAcceptedMarker } from "../buffered-drain.ts";
 import { applyFenceChange, fenceEpoch, orgFenceAuthorityKey, s3LedgerKeys, s3LedgerObjects, sessionKeyHash } from "../ledger-s3.ts";
 import { BUFFER_STAGE_MAX_BYTES, prepareBufferedStage, putBufferedStage, stagedKey } from "../staging.ts";
@@ -241,6 +241,48 @@ describe("accepted-stage export (0005 step 0b): SQL's own verdict per stage", ()
     const s = await seed(A, [{ source: "claude", session: "sess-1", records: [{ id: "a", rev: 1 }, { id: "b", rev: 1, accepted: false }] }, { source: "claude", session: "sess-2", records: [{ id: "c", rev: 1 }] }]);
     await run(store);
     expect(await verdict(store, s.key)).toMatchObject({ live: true, kept: [[0], [0]] });
+  });
+
+  test("the claim-sessions side row must be this claim's, for this org, workspace and user: another's or none is not live", async () => {
+    const store = scratch();
+    await backfillFence(store, A);
+    const s = await seed(A, [{ source: "claude", session: "sess-1", records: [{ id: "a", rev: 1 }] }]);
+    await run(store);
+    expect((await verdict(store, s.key))!.live).toBe(true);
+    // Each identity column alone: the row is still found by its primary key, and refused on the identity.
+    for (const [column, own] of [["org_id", A.orgId], ["workspace_id", A.workspaceId], ["user_id", A.userId]] as const) {
+      await db.exec(`SET session_replication_role = replica; UPDATE sessions.ingest_claim_sessions SET ${column} = 'other'; SET session_replication_role = origin`);
+      await run(store);
+      expect((await verdict(store, s.key))!.live).toBe(false);
+      await db.exec("SET session_replication_role = replica");
+      await db.query(`UPDATE sessions.ingest_claim_sessions SET ${column} = $1`, [own]);
+      await db.exec("SET session_replication_role = origin");
+      await run(store);
+      expect((await verdict(store, s.key))!.live).toBe(true);
+    }
+    await db.exec("SET session_replication_role = replica; DELETE FROM sessions.ingest_claim_sessions; SET session_replication_role = origin");
+    await run(store);
+    expect((await verdict(store, s.key))!.live).toBe(false);
+  });
+
+  test("the verdict's plan probes claim_sessions once per record, by its primary key (not three times, not by the session index)", async () => {
+    // Many claims of ONE session: the session index returns them all, the primary key exactly one.
+    const seeded: Seeded[] = [];
+    for (let i = 0; i < 8; i++) seeded.push(await seed(A, [{ source: "claude", session: "sess-1", records: [{ id: `r${i}`, rev: 1 }] }]));
+    await db.exec("ANALYZE sessions.ingest_claim_sessions");
+    await db.exec("BEGIN; SET LOCAL enable_seqscan = off");
+    let plan: string;
+    try {
+      plan = (await db.query<{ "QUERY PLAN": string }>(`EXPLAIN ${scopedExportSql(VERDICT_PAGE, true)}`, [[A.orgId], seeded.map((x) => x.key), null, null]))
+        .rows.map((r) => r["QUERY PLAN"]).join("\n");
+    } finally {
+      await db.exec("ROLLBACK");
+    }
+    // `judged` is computed once: inlined into `kept`, its subplans appear once per use of `live` (three).
+    expect(plan.match(/ on ingest_claim_sessions cs/gu)?.length).toBe(1);
+    expect(plan).toContain("ingest_claim_sessions_pkey");
+    expect(plan).not.toContain("ingest_claim_sessions_session_idx");
+    expect(plan.match(/ on ingest_lazy_native_slots ns/gu)?.length).toBe(1);
   });
 
   test("a reset at or after the batch's commit, or a deletion, makes the lines not live (exact, database clock)", async () => {
