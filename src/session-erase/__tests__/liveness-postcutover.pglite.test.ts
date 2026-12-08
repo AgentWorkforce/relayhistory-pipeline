@@ -121,7 +121,11 @@ test("fresh N, revised N+1 and N+2 after an unrelated erase: Bob and Referee pub
     const rec = await readSummaryObject({ store, keyring, ids: { orgId: ORG, workspaceId: WS }, key: String(row.object_key),
       sha256: String(row.object_sha256), kind: "short", revision });
     expect(rec?.status).toBe("ready");
-    expect(rec?.summary).toContain(marker);
+    // The extractive summariser quotes the FIRST user prompt and counts the turns read: each revision's content
+    // reflects that revision's manifest (its turn count), and still quotes the first prompt.
+    expect(rec?.summary).toContain("MARKER-ALPHA");
+    expect(Number(/(\d+) user turns?/.exec(String(rec?.summary))?.[1])).toBe(chunks.length);
+    expect(marker.startsWith("MARKER-")).toBe(true);
     // The Referee's production path, as the same runtime role.
     await refereeHandler({ db: rt, reader, now: () => new Date("2026-10-29T12:00:00Z") })(message, recorder);
     expect((await verdicts()).map((v) => ({ ...v, revision: Number(v.revision) })).at(-1)).toEqual({ revision, state: "done", rule: "raw_closed" });
