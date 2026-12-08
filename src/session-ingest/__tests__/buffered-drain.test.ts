@@ -21,6 +21,10 @@ import {
   type DrainOptions,
   readLiveStaged,
   parseStagedKey,
+  INTERNAL_ERROR_CAUSES_MAX,
+  countInternalErrorCause,
+  internalErrorCode,
+  type DrainSummary,
 } from "../buffered-drain.ts";
 import { snapshotCanonical, verifyDrainMaterialization } from "../drain-materialization.ts";
 import { writeGroups } from "../writer.ts";
@@ -2120,5 +2124,109 @@ describe("buffered drain materialization (FULL-seeded index)", () => {
     const summary = await run(store);
     expect(summary.objects.canonical_unreadable).toBe(1);
     expect(await exists(store, key + DRAINED_SUFFIX)).toBe(false);
+  });
+});
+
+describe("internal_error causes (closed codes per site, never a message, key or id)", () => {
+  /** A store whose getObject throws what `fail(key)` returns, when it returns something. */
+  const failingGets = (store: ObjectStore, fail: (key: string) => unknown) => new Proxy(store, {
+    get(target, prop) {
+      if (prop === "getObject") return async (...args: Parameters<ObjectStore["getObject"]>) => {
+        const error = fail(String(args[0]));
+        if (error !== undefined) throw error;
+        return target.getObject(...args);
+      };
+      const v = (target as unknown as Record<PropertyKey, unknown>)[prop];
+      return typeof v === "function" ? (v as (...x: unknown[]) => unknown).bind(target) : v;
+    },
+  });
+  /** Everything a cause must never carry: the tenant's ids, the key, its path and the message text. */
+  const assertNoLeak = (summary: unknown, key: string, message: string) => {
+    const text = JSON.stringify(summary);
+    for (const v of [TENANT.orgId, TENANT.workspaceId, TENANT.userId, ORIGIN, key, key.split("/").at(-1)!, `${ROOT}/`, message]) expect(text.includes(v)).toBe(false);
+  };
+
+  test("read: a staged object's storage failure is read:<store code>; with none, the summary has no such field", async () => {
+    const store = await scratch();
+    const key = await stage(store, [group("claude", "sess-1", [{ id: "r1", rev: 1 }])]);
+    const message = `denied ${key} for ${TENANT.orgId}`;
+    for (const dryRun of [true, false]) {
+      const summary = await run(failingGets(store, (k) => (k === key ? new ObjectStoreError("unauthorized", "fs", message) : undefined)), { dryRun });
+      expect(summary.objects.internal_error).toBe(1);
+      expect(summary.internal_error_causes).toEqual({ "read:store_unauthorized": 1 });
+      assertNoLeak(summary, key, message);
+    }
+    // No internal_error: no field at all (the receipt is byte-identical to before).
+    const clean = await run(store, { dryRun: true });
+    expect(clean.objects.internal_error).toBe(0);
+    expect(clean.objects.would_drain).toBe(1);
+    expect("internal_error_causes" in clean).toBe(false);
+  });
+
+  test("accepted_read: the sidecar's storage failure is accepted_read:<code>, with its transport cause", async () => {
+    const store = await scratch();
+    const key = await stage(store, [group("claude", "sess-1", [{ id: "r1", rev: 1 }])]);
+    const message = `reset reading ${key}`;
+    const failing = failingGets(store, (k) => (k === key + ACCEPTED_SUFFIX ? new ObjectStoreError("backend", "fs", message, { transportCause: "econnreset" }) : undefined));
+    for (const dryRun of [true, false]) {
+      const summary = await run(failing, { dryRun });
+      expect(summary.objects.internal_error).toBe(1);
+      expect(summary.internal_error_causes).toEqual({ "accepted_read:store_backend_econnreset": 1 });
+      assertNoLeak(summary, key, message);
+    }
+  });
+
+  test("drain: a throw out of the object's drain is drain:<constructor name>", async () => {
+    const store = await scratch();
+    const key = await stage(store, [group("claude", "sess-1", [{ id: "r1", rev: 1 }])]);
+    const base = s3DrainLedger(store, ROOT);
+    const message = `bad fence for ${TENANT.userId} at ${key}`;
+    // A fence read whose fence throws on access, outside every guarded read: the throw escapes drainOne.
+    const ledger: DrainLedger = { ...base, async readFence() { return { state: "present", get fence(): never { throw new RangeError(message); } } as never; } };
+    for (const dryRun of [true, false]) {
+      const summary = await run(store, { ledger, dryRun });
+      expect(summary.objects.internal_error).toBe(1);
+      expect(summary.internal_error_causes).toEqual({ "drain:RangeError": 1 });
+      assertNoLeak(summary, key, message);
+    }
+  });
+
+  test("hold_release: counted under its own site", () => {
+    // releaseHeld turns every storage failure into hold_failed (readHold and editHold both catch), so only a
+    // programming error reaches this catch: the attribution is checked on the counter it calls.
+    const summary = {} as DrainSummary;
+    countInternalErrorCause(summary, "hold_release", new TypeError(`x of ${TENANT.userId}`));
+    countInternalErrorCause(summary, "hold_release", new ObjectStoreError("transient", "s3", "throttled", { status: 503 }));
+    expect(summary.internal_error_causes).toEqual({ "hold_release:TypeError": 1, "hold_release:store_transient": 1 });
+  });
+
+  test("codes come from structured fields only, and distinct entries are capped", () => {
+    expect(internalErrorCode(Object.assign(new Error(`relation for ${TENANT.orgId} does not exist`), { code: "42P01" }))).toBe("sqlstate_42p01");
+    // A Node errno has no digit: a transport cause, never a SQLSTATE.
+    expect(internalErrorCode(Object.assign(new Error("write EPIPE"), { code: "EPIPE" }))).toBe("transport_epipe");
+    expect(internalErrorCode(Object.assign(new Error("x"), { name: "TimeoutError" }))).toBe("transport_timeout");
+    expect(internalErrorCode(new ObjectStoreError("transient", "s3", "x", { transportCause: "timeout" }))).toBe("store_transient_timeout");
+    expect(internalErrorCode(new ObjectStoreError("transient", "s3", "x", { transportCause: "other" }))).toBe("store_transient");
+    expect(internalErrorCode(new Error("object_too_large"))).toBe("object_too_large");
+    // A message shaped like a code is still never copied, nor an arbitrary error's lowercase `code` (it could be a value).
+    expect(internalErrorCode(new Error("org_a_user_1"))).toBe("Error");
+    expect(internalErrorCode(Object.assign(new Error("x"), { code: "user_1" }))).toBe("Error");
+    expect(internalErrorCode(`${TENANT.orgId}/${TENANT.userId}`)).toBe("non_error");
+    expect(internalErrorCode(null)).toBe("non_error");
+    expect(internalErrorCode(Object.create(null))).toBe("unknown");
+    const named = (name: string) => {
+      class Named extends Error {}
+      Object.defineProperty(Named, "name", { value: name });
+      return new Named();
+    };
+    expect(internalErrorCode(named("has space/and slash"))).toBe("unknown");
+    const summary = {} as DrainSummary;
+    for (let i = 0; i < INTERNAL_ERROR_CAUSES_MAX + 5; i++) countInternalErrorCause(summary, "drain", named(`E${i}`));
+    countInternalErrorCause(summary, "drain", named("E0"));
+    const causes = summary.internal_error_causes!;
+    expect(Object.keys(causes).length).toBe(INTERNAL_ERROR_CAUSES_MAX + 1);
+    expect(causes.overflow).toBe(5);
+    expect(causes["drain:E0"]).toBe(2);
+    expect(Object.values(causes).reduce((a, b) => a + b, 0)).toBe(INTERNAL_ERROR_CAUSES_MAX + 6);
   });
 });
