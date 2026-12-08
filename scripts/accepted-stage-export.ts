@@ -10,6 +10,7 @@
  *
  *   bun run scripts/accepted-stage-export.ts --dry-run  --bucket <name> [--region us-east-1] [--org <org> ...]
  *       [--page-size 1000] [--concurrency 8] [--statement-timeout-ms 30000]
+ *       [--request-timeout-ms 30000] [--progress-every 10] [--no-prefetch]
  *   bun run scripts/accepted-stage-export.ts --execute  --bucket <name> --kms-key-arn <arn> [same flags]
  *
  * Exactly one of --dry-run / --execute is required. --dry-run reads SQL and the existing sidecars and writes
@@ -33,13 +34,18 @@
  * this run's verdict), with no control receipt and no active privacy authority needed (src/session-ingest/
  * accepted-stage-export.ts "path B"). Empty: byte-identical to before.
  *
+ * --request-timeout-ms bounds every object-store read attempt (a timed-out read is a transient store error, retried
+ * like one, then counted under its usual code). --progress-every n writes a counts-only progress line to stderr every n
+ * verdict pages and after the last (0: none). --no-prefetch reads each page's fences and verdict only after the
+ * previous page's sidecars (by default the next page's are read meanwhile).
+ *
  * Output: one JSON line of counts only (never a key, tenant id, hash or URL).
  */
 import { readFileSync } from "node:fs";
 import pg from "pg";
 import { createS3Store, type ObjectStore } from "../src/shared/vendor.ts";
 import { ownerClientConfig } from "../src/shared/owner-pg-config.ts";
-import { MAX_EXPORT_CONCURRENCY, NO_HEAD_PARITY_MAX_AGE_SECONDS, exportAcceptedStages } from "../src/session-ingest/accepted-stage-export.ts";
+import { EXPORT_PROGRESS_EVERY, EXPORT_REQUEST_TIMEOUT_MS, MAX_EXPORT_CONCURRENCY, NO_HEAD_PARITY_MAX_AGE_SECONDS, exportAcceptedStages } from "../src/session-ingest/accepted-stage-export.ts";
 
 const REGION = /^[a-z]{2}(-[a-z]+)+-\d$/;
 const BUCKET = /^(?!.*\.\.)(?!\d+\.\d+\.\d+\.\d+$)[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
@@ -55,6 +61,12 @@ export interface ExportArgs {
   pageSize: number;
   concurrency: number;
   statementTimeoutMs: number;
+  /** Per object-store read attempt, milliseconds. */
+  requestTimeoutMs: number;
+  /** A progress line to stderr every this many pages; 0 = none. */
+  progressEvery: number;
+  /** Read the next page's fences and verdict while this page's sidecars are (default; --no-prefetch turns it off). */
+  prefetch: boolean;
   kmsKeyArn?: string;
   /** Path B's orgs from argv (the workflow passes them on stdin instead; see resolveNoHeadParity). */
   noHeadParityOrgs: string[];
@@ -90,8 +102,8 @@ export function resolveNoHeadParity(args: ExportArgs, stdinOrgs: unknown): { org
 }
 
 const VALUE_FLAGS = new Set(["--bucket", "--region", "--org", "--page-size", "--concurrency", "--statement-timeout-ms", "--kms-key-arn",
-  "--no-head-parity-org", "--no-head-parity-max-age"]);
-const BOOL_FLAGS = new Set(["--dry-run", "--execute"]);
+  "--no-head-parity-org", "--no-head-parity-max-age", "--request-timeout-ms", "--progress-every"]);
+const BOOL_FLAGS = new Set(["--dry-run", "--execute", "--no-prefetch"]);
 
 /** Strict parsing: the mode is never implied, and nothing unvalidated reaches a host. */
 export function parseExportArgs(argv: string[]): ExportArgs {
@@ -136,6 +148,9 @@ export function parseExportArgs(argv: string[]): ExportArgs {
     pageSize: int("--page-size", 1, 10_000) ?? 1_000,
     concurrency: int("--concurrency", 1, MAX_EXPORT_CONCURRENCY) ?? 8,
     statementTimeoutMs: int("--statement-timeout-ms", 1_000, 600_000) ?? 30_000,
+    requestTimeoutMs: int("--request-timeout-ms", 1_000, 600_000) ?? EXPORT_REQUEST_TIMEOUT_MS,
+    progressEvery: int("--progress-every", 0, 1_000_000) ?? EXPORT_PROGRESS_EVERY,
+    prefetch: !bools.has("--no-prefetch"),
     ...(kmsKeyArn !== undefined ? { kmsKeyArn } : {}),
   };
 }
@@ -154,7 +169,7 @@ if (import.meta.main) {
   try {
     args = parseExportArgs(process.argv.slice(2));
   } catch (error) {
-    console.error(`${(error as Error).message}\nusage: (--dry-run | --execute --kms-key-arn <arn>) --bucket <name> [--region r] [--org o ...] [--page-size n] [--concurrency n] [--statement-timeout-ms n] [--no-head-parity-org uuid ... --no-head-parity-max-age seconds|PT2H]; {"dbUrl": …[, "noHeadParityOrgs": [...]]} on stdin; AWS_* credentials in the environment`);
+    console.error(`${(error as Error).message}\nusage: (--dry-run | --execute --kms-key-arn <arn>) --bucket <name> [--region r] [--org o ...] [--page-size n] [--concurrency n] [--statement-timeout-ms n] [--request-timeout-ms n] [--progress-every n] [--no-prefetch] [--no-head-parity-org uuid ... --no-head-parity-max-age seconds|PT2H]; {"dbUrl": …[, "noHeadParityOrgs": [...]]} on stdin; AWS_* credentials in the environment`);
     process.exit(2);
   }
   let client: pg.Client | undefined;
@@ -188,6 +203,8 @@ if (import.meta.main) {
       store, keyRoot: "96bulls", dryRun: args.mode === "dry_run",
       ...(args.orgs.length ? { orgs: args.orgs } : {}),
       pageSize: args.pageSize, concurrency: args.concurrency, statementTimeoutMs: args.statementTimeoutMs,
+      requestTimeoutMs: args.requestTimeoutMs, progressEvery: args.progressEvery, prefetch: args.prefetch,
+      progress: (line) => { process.stderr.write(line + "\n"); },
       ...(noHeadParity ? { noHeadParity } : {}),
     });
     process.stdout.write(JSON.stringify(summary) + "\n");
