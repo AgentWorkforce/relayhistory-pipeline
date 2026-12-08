@@ -7,6 +7,9 @@
  *   transcripts bucket --(S3 event notification, manifest.json only)--> SQS session-events
  *       session-events --(event source mapping, batch 10, partial failures)--> Lambda session-pipeline
  *       session-events --(after maxReceiveCount)--> SQS session-events-dlq (14 days, alarmed)
+ *       (optional, lowPriorityQueue) consumer --(superseded event: its search pass)--> SQS session-events-low
+ *       session-events-low --(event source mapping, own small cap)--> Lambda session-pipeline
+ *       session-events-low --(after maxReceiveCount)--> SQS session-events-low-dlq (14 days, alarmed)
  *       EventBridge rule (every reconcileMinutes) --> Lambda {"reconcile":true} --> session-events
  *       (a reconcile at its deadline invokes itself asynchronously with the listing cursor)
  *       EventBridge rule (every minute, ENABLED only with briefs.enabled) --> Lambda {"brief":true}
@@ -165,6 +168,18 @@ export interface SessionPipelineInputs {
    * also serves every schedule, so a value at or above the quota lets the queue starve them.
    */
   maxConcurrency?: number;
+  /**
+   * The low-priority lane. Absent: nothing is declared and the env is byte-identical. `enabled: false` declares
+   * the queue, its DLQ and DLQ alarm and a DISABLED event source mapping, and renders no variable, so the consumer
+   * behaves exactly as before. `enabled: true` enables the mapping and renders SESSION_PIPELINE_LOW_PRIORITY_QUEUE_URL:
+   * the live lane then hands a superseded event's search and replay passes (its manifest was rewritten again before
+   * the event was processed, so a newer event of its own follows on the live queue) to this queue
+   * (src/session-pipeline/consumer.ts ConsumerDeps.lowPriority). Pointers, deletes, the scheduled reconcile and the
+   * latest event of a burst stay on the live queue. `maxConcurrency` (2-10, default 5) is this lane's own
+   * cap; the live lane's `maxConcurrency` is unchanged, and each low-lane invocation adds up to HOOPDB_POOL_MAX (4)
+   * database connections on top of the live lane's.
+   */
+  lowPriorityQueue?: { enabled: boolean; maxConcurrency?: number };
   /** Reconcile cadence in minutes (15-120). Default 30; lookback is twice this. */
   reconcileMinutes?: number;
   /** Session briefs (src/session-brief). Absent or `enabled: false`: off. */
@@ -207,6 +222,13 @@ export interface SessionPipelineInputs {
    */
   schedules?: Partial<Record<SessionPipelineScheduleGroup, true>>;
 }
+
+/** The low-priority lane's resources (sessionPipeline.lowPriorityQueue): declared together, in their own reviewed phase. */
+export const SESSION_LOW_PRIORITY_RESOURCES = ["session-events-low-dlq", "session-events-low", "session-events-low-mapping", "session-events-low-dlq-alarm"] as const;
+/** The low-priority lane's concurrency cap when lowPriorityQueue.maxConcurrency is unset. */
+export const LOW_PRIORITY_DEFAULT_CONCURRENCY = 5;
+/** Whether this stage declares the low-priority lane at all (absent: no resources, no variable). */
+export const declaresLowPriorityQueue = (p: SessionPipelineInputs): boolean => p.lowPriorityQueue !== undefined;
 
 /** The optional schedule groups (sessionPipeline.schedules keys) and the resources each declares. */
 export const SESSION_PIPELINE_SCHEDULE_GROUPS = ["analysisCache", "semanticCopy", "analysisJob", "bufferedSearchFeed", "bufferedErasureDelete"] as const;
@@ -308,6 +330,12 @@ export interface SessionPipelineNames {
   queueArn: string;
   dlqArn: string;
   queueUrl: string;
+  /** The low-priority lane (lowPriorityQueue): fed only by the pipeline itself, never by S3. */
+  lowQueue: string;
+  lowDlq: string;
+  lowQueueArn: string;
+  lowDlqArn: string;
+  lowQueueUrl: string;
   secret: string;
   rule: string;
   briefRule: string;
@@ -326,6 +354,11 @@ export function sessionPipelineNames(stage: string, accountId: string, region: s
     queueArn: `arn:aws:sqs:${region}:${accountId}:${n("session-events")}`,
     dlqArn: `arn:aws:sqs:${region}:${accountId}:${n("session-events-dlq")}`,
     queueUrl: `https://sqs.${region}.amazonaws.com/${accountId}/${n("session-events")}`,
+    lowQueue: n("session-events-low"),
+    lowDlq: n("session-events-low-dlq"),
+    lowQueueArn: `arn:aws:sqs:${region}:${accountId}:${n("session-events-low")}`,
+    lowDlqArn: `arn:aws:sqs:${region}:${accountId}:${n("session-events-low-dlq")}`,
+    lowQueueUrl: `https://sqs.${region}.amazonaws.com/${accountId}/${n("session-events-low")}`,
     secret: `96bulls/${stage}/session-pipeline`,
     rule: n("session-reconcile"),
     briefRule: n("session-brief"),
@@ -341,7 +374,7 @@ export function assertSessionPipelineInputs(p: unknown, refuse: (why: string) =>
     refuse("transcriptStore.sessionPipeline must be a plain object");
   const v = p as Record<string, unknown>;
   for (const k of Object.keys(v))
-    if (k !== "searchIndex" && k !== "replayPages" && k!=="analysisCache" && k !== "legacyReadSource" && k !== "desktopCatalog" && k !== "maxConcurrency" && k !== "reconcileMinutes" && k !== "briefs" && k !== "semanticCopy" && k !== "analysisJobs" && k !== "bufferedSearchFeed" && k !== "bufferedErasureDelete" && k !== "neonExit" && k !== "relayfacts" && k !== "advisorTriggers" && k !== "schedules" && k !== "streamReconcile" && k !== "summaryRegen" && k !== "skipCurrent" && k !== "searchPreRead" && k !== "pointerPreRead" && k !== "pointerSkipOriginBucket") refuse(`transcriptStore.sessionPipeline.${k} is not a known setting`);
+    if (k !== "searchIndex" && k !== "replayPages" && k!=="analysisCache" && k !== "legacyReadSource" && k !== "desktopCatalog" && k !== "maxConcurrency" && k !== "lowPriorityQueue" && k !== "reconcileMinutes" && k !== "briefs" && k !== "semanticCopy" && k !== "analysisJobs" && k !== "bufferedSearchFeed" && k !== "bufferedErasureDelete" && k !== "neonExit" && k !== "relayfacts" && k !== "advisorTriggers" && k !== "schedules" && k !== "streamReconcile" && k !== "summaryRegen" && k !== "skipCurrent" && k !== "searchPreRead" && k !== "pointerPreRead" && k !== "pointerSkipOriginBucket") refuse(`transcriptStore.sessionPipeline.${k} is not a known setting`);
   if (v.searchIndex !== undefined && typeof v.searchIndex !== "boolean") refuse("transcriptStore.sessionPipeline.searchIndex must be a boolean");
   if (v.replayPages !== undefined && typeof v.replayPages !== "boolean") refuse("transcriptStore.sessionPipeline.replayPages must be a boolean");
   if(v.analysisCache!==undefined&&typeof v.analysisCache!=="boolean")refuse("transcriptStore.sessionPipeline.analysisCache must be a boolean");
@@ -370,6 +403,16 @@ export function assertSessionPipelineInputs(p: unknown, refuse: (why: string) =>
   if (v.desktopCatalog === true) refuse("transcriptStore.sessionPipeline.desktopCatalog requires the forget/reproject fix (migration 20261105031000) and its review; not wired yet");
   if (v.maxConcurrency !== undefined && !(Number.isInteger(v.maxConcurrency) && (v.maxConcurrency as number) >= 2 && (v.maxConcurrency as number) <= 20))
     refuse("transcriptStore.sessionPipeline.maxConcurrency must be an integer from 2 to 20");
+  if (v.lowPriorityQueue !== undefined) {
+    const l = v.lowPriorityQueue as Record<string, unknown> | null;
+    if (l === null || typeof l !== "object" || Array.isArray(l) || Object.getPrototypeOf(l) !== Object.prototype)
+      refuse("transcriptStore.sessionPipeline.lowPriorityQueue must be a plain object");
+    for (const k of Object.keys(l)) if (k !== "enabled" && k !== "maxConcurrency") refuse(`transcriptStore.sessionPipeline.lowPriorityQueue.${k} is not a known setting`);
+    if (typeof l.enabled !== "boolean") refuse("transcriptStore.sessionPipeline.lowPriorityQueue.enabled must be a boolean");
+    // A small cap of its own (2 is the SQS mapping minimum): the lane exists to stay out of the live lane's way.
+    if (l.maxConcurrency !== undefined && !(Number.isInteger(l.maxConcurrency) && (l.maxConcurrency as number) >= 2 && (l.maxConcurrency as number) <= 10))
+      refuse("transcriptStore.sessionPipeline.lowPriorityQueue.maxConcurrency must be an integer from 2 to 10");
+  }
   if (v.reconcileMinutes !== undefined && !(Number.isInteger(v.reconcileMinutes) && (v.reconcileMinutes as number) >= 15 && (v.reconcileMinutes as number) <= 120))
     refuse("transcriptStore.sessionPipeline.reconcileMinutes must be an integer from 15 to 120");
   if(v.analysisJobs!==undefined){const c=v.analysisJobs as Record<string,unknown>|null;
@@ -606,6 +649,33 @@ export function pipelineBucketStatements(i: { bucketArn: string; roleArn: string
   ];
 }
 
+/**
+ * The low-priority queue: only the pipeline role sends to it (superseded events, its own requeues) and
+ * consumes it. S3 never targets it. TLS only.
+ */
+export function sessionLowQueuePolicy(i: { queueArn: string; roleArn: string }) {
+  return {
+    Version: "2012-10-17" as const,
+    Statement: [
+      {
+        Sid: "DenyInsecureTransport",
+        Effect: "Deny" as const,
+        Principal: "*",
+        Action: "sqs:*",
+        Resource: i.queueArn,
+        Condition: { Bool: { "aws:SecureTransport": "false" } },
+      },
+      {
+        Sid: "SessionPipelineConsumes",
+        Effect: "Allow" as const,
+        Principal: { AWS: i.roleArn },
+        Action: ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:ChangeMessageVisibility", "sqs:GetQueueAttributes", "sqs:SendMessage"],
+        Resource: i.queueArn,
+      },
+    ],
+  };
+}
+
 /** S3 may send this bucket's events; the pipeline role may consume and re-enqueue (reconcile). TLS only. */
 export function sessionQueuePolicy(i: { queueArn: string; bucketArn: string; accountId: string; roleArn: string }) {
   return {
@@ -746,6 +816,8 @@ export function sessionPipelineEnv(i: { stage: string; bucket: string; names: Se
     // Only when armed, so a default deploy leaves the producers on the advisor's legacy full scan (no marks).
     ...(i.p.advisorTriggers === true ? { COORDINATION_ADVISOR_TRIGGERS_ENABLED: "true" } : {}),
     ...summaryRegenEnv(i.p.summaryRegen),
+    // Only when enabled: a stage without lowPriorityQueue.enabled renders nothing and never leaves the live queue.
+    ...(i.p.lowPriorityQueue?.enabled === true ? { SESSION_PIPELINE_LOW_PRIORITY_QUEUE_URL: i.names.lowQueueUrl } : {}),
   };
 }
 
@@ -936,6 +1008,8 @@ export const sessionPipelineWiring = (
       enabled: true,
       tags: i.tags("session-pipeline"),
     } as never);
+    // The low-priority lane exists only when declared (sessionPipeline.lowPriorityQueue); its mapping runs only when enabled.
+    const lowPriority = declaresLowPriorityQueue(i.p) ? yield* sessionLowPriorityQueue({ ...i, names, roleArn }) : undefined;
     const rule = yield* AWS.EventBridge.Rule("session-reconcile-schedule", {
       name: names.rule,
       description: "96bulls session pipeline: reconcile recent manifests (lost notifications)",
@@ -1013,5 +1087,69 @@ export const sessionPipelineWiring = (
       secretArn: (secret as unknown as { secretArn: string }).secretArn,
       mappingUuid: (mapping as unknown as { uuid: string }).uuid,
       notification: bucketNotificationConfiguration(names.queueArn, i.uploadQueueArn),
+      ...(lowPriority ? { lowPriority } : {}),
     };
+  });
+
+/** The low-priority queue's props: the live queue's timings, a longer retention, and a policy without S3. */
+export function lowPriorityQueueProps(i: { names: SessionPipelineNames; dlqArn: string; roleArn: string; tags: Record<string, string> }) {
+  return {
+    queueName: i.names.lowQueue,
+    delay: `${DELIVERY_DELAY_SECONDS} seconds`,
+    visibilityTimeout: `${VISIBILITY_TIMEOUT_SECONDS} seconds`,
+    // Longer than the live queue's 4 days: a backed-up low lane drains late rather than dropping work.
+    messageRetentionPeriod: "14 days",
+    receiveMessageWaitTime: "20 seconds",
+    sqsManagedSseEnabled: true,
+    redrivePolicy: { deadLetterTargetArn: i.dlqArn, maxReceiveCount: MAX_RECEIVE_COUNT },
+    policy: sessionLowQueuePolicy({ queueArn: i.names.lowQueueArn, roleArn: i.roleArn }),
+    tags: i.tags,
+  };
+}
+
+/** The low-priority lane's event source mapping: its own small cap, enabled only with lowPriorityQueue.enabled. */
+export function lowPriorityMappingProps(i: { functionName: string; queueArn: string; p: SessionPipelineInputs; tags: Record<string, string> }) {
+  return {
+    functionName: i.functionName,
+    eventSourceArn: i.queueArn,
+    batchSize: 10,
+    maximumBatchingWindow: "20 seconds",
+    functionResponseTypes: ["ReportBatchItemFailures"],
+    scalingConfig: { MaximumConcurrency: i.p.lowPriorityQueue?.maxConcurrency ?? LOW_PRIORITY_DEFAULT_CONCURRENCY },
+    enabled: i.p.lowPriorityQueue?.enabled === true,
+    tags: i.tags,
+  };
+}
+
+/** The low-priority lane (SESSION_LOW_PRIORITY_RESOURCES): DLQ, queue, mapping and the DLQ alarm. */
+const sessionLowPriorityQueue = (i: SessionPipelineStageInputs & { fn: { functionName: unknown }; names: SessionPipelineNames; roleArn: string }) =>
+  Effect.gen(function* () {
+    const tags = i.tags("session-pipeline");
+    const dlq = yield* AWS.SQS.Queue("session-events-low-dlq", {
+      queueName: i.names.lowDlq,
+      messageRetentionPeriod: "14 days",
+      sqsManagedSseEnabled: true,
+      policy: sessionDlqPolicy({ dlqArn: i.names.lowDlqArn }),
+      tags,
+    } as never);
+    const queue = yield* AWS.SQS.Queue("session-events-low", lowPriorityQueueProps({ names: i.names, dlqArn: dlq.queueArn as unknown as string, roleArn: i.roleArn, tags }) as never);
+    const mapping = yield* AWS.Lambda.EventSourceMapping("session-events-low-mapping", lowPriorityMappingProps({
+      functionName: i.fn.functionName as unknown as string, queueArn: queue.queueArn as unknown as string, p: i.p, tags,
+    }) as never);
+    yield* AWS.CloudWatch.Alarm("session-events-low-dlq-alarm", {
+      ActionsEnabled: false,
+      TreatMissingData: "notBreaching",
+      name: `${i.names.lowDlq}-not-empty`,
+      AlarmDescription: "Low-priority session pipeline messages exhausted their retries (runbooks/sessions-prod-session-pipeline.md, DLQ).",
+      Namespace: "AWS/SQS",
+      MetricName: "ApproximateNumberOfMessagesVisible",
+      Dimensions: [{ Name: "QueueName", Value: i.names.lowDlq }],
+      Statistic: "Maximum",
+      Period: 300,
+      EvaluationPeriods: 1,
+      Threshold: 0,
+      ComparisonOperator: "GreaterThanThreshold",
+      tags,
+    } as never);
+    return { queueUrl: i.names.lowQueueUrl, queueArn: queue.queueArn, dlqArn: dlq.queueArn, mappingUuid: (mapping as unknown as { uuid: string }).uuid };
   });

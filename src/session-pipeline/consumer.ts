@@ -45,6 +45,15 @@ export interface ConsumerDeps {
    */
   requeue?: (manifestKey: string) => Promise<void>;
   /**
+   * Absent by default (SESSION_PIPELINE_LOW_PRIORITY_QUEUE_URL, and only for a batch from the live queue): hand a
+   * superseded scope's passes to the low-priority queue. A scope is superseded when every event of it in the batch
+   * names a manifest ETag that is no longer the one the pointer stage just read: the manifest was rewritten after
+   * the event, so the rewrite's own event follows on the live queue and runs the pass there if it is the latest.
+   * Its pointer is still written here; only the large-read route, search and replay passes move. A failed send
+   * keeps the scope on the live lane. Absent: exactly the previous behavior.
+   */
+  lowPriority?: (manifestKey: string) => Promise<void>;
+  /**
    * Absent by default (INGEST_BUFFERED_SEARCH_FEED=on only): a buffered-stage object event
    * (`…/buffered-batches/v1/…`) feeds that stage into the search index instead of reaching the
    * pointer stage, which ignores such keys anyway. Absent: exactly the previous behavior.
@@ -59,6 +68,17 @@ export interface ConsumerDeps {
 }
 
 const scopeId = (s: SessionScope) => JSON.stringify([s.orgId, s.workspaceId, s.harness, s.sessionId]);
+const bareEtag = (etag: string) => etag.trim().replace(/^W\//, "").replace(/^"|"$/g, "");
+
+/**
+ * The event names a manifest version that is no longer current: both ETags are known, for the same key, and
+ * differ. An event without an ETag (a delete, a requeue) is never superseded.
+ */
+export function supersededEvent(event: LandedEvent, outcome: { manifestKey: string; etag?: string }): boolean {
+  if (!event.etag || !outcome.etag || outcome.manifestKey !== event.key) return false;
+  const a = bareEtag(event.etag), b = bareEtag(outcome.etag);
+  return a !== "" && b !== "" && a !== b;
+}
 
 export async function processBatch(records: readonly QueueRecord[], deps: ConsumerDeps): Promise<BatchResponse> {
   const failed = new Set<string>();
@@ -84,7 +104,8 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
     }
   }
 
-  const scopes = new Map<string, { scope: SessionScope; messageIds: string[]; manifestKey: string }>();
+  // `current`: some event of the scope in this batch names the manifest version the pointer stage read.
+  const scopes = new Map<string, { scope: SessionScope; messageIds: string[]; manifestKey: string; current: boolean }>();
   for (const { event, messageIds } of byKey.values()) {
     const started = Date.now();
     if (deps.bufferedFeed && isBufferedStageKey(event.key)) {
@@ -136,11 +157,29 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
       });
       const id = scopeId(outcome.scope);
       const held = scopes.get(id);
-      if (held) held.messageIds.push(...messageIds);
-      else scopes.set(id, { scope: outcome.scope, messageIds: [...messageIds], manifestKey: outcome.manifestKey });
+      const current = !supersededEvent(event, outcome);
+      if (held) {
+        held.messageIds.push(...messageIds);
+        held.current ||= current;
+      } else scopes.set(id, { scope: outcome.scope, messageIds: [...messageIds], manifestKey: outcome.manifestKey, current });
     } catch (error) {
       log.error("pointer index failed", { stage: "session-indexed", ...errorFields(error), duration_ms: Date.now() - started });
       for (const id of messageIds) failed.add(id);
+    }
+  }
+
+  // The low-priority lane: a superseded scope's passes move there (ConsumerDeps.lowPriority); its messages are done here.
+  if (deps.lowPriority && (deps.search || deps.replay)) {
+    for (const [id, { scope, messageIds, manifestKey, current }] of scopes) {
+      if (current || messageIds.every((m) => failed.has(m))) continue;
+      try {
+        await deps.lowPriority(manifestKey);
+        scopes.delete(id);
+        log.info("search index superseded, moved to low priority", { stage: "search-index", org_id: scope.orgId, session_id: scope.sessionId, reason: "superseded" });
+      } catch (error) {
+        // Never worse than before: the pass runs here, on the live lane.
+        log.warn("low priority handoff failed", { stage: "search-index", org_id: scope.orgId, session_id: scope.sessionId, ...errorFields(error) });
+      }
     }
   }
 

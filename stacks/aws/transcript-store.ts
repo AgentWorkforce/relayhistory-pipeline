@@ -167,6 +167,7 @@ import {
   SESSION_ANALYSIS_JOB_RESOURCES,
   SESSION_BUFFERED_SEARCH_FEED_RESOURCES,
   SESSION_BUFFERED_ERASURE_DELETE_RESOURCES,
+  SESSION_LOW_PRIORITY_RESOURCES,
   SESSION_PIPELINE_RESOURCES,
   assertSessionPipelineInputs,
   pipelineBucketStatements,
@@ -503,6 +504,8 @@ export type TranscriptStorePlanPhase =
   | "session buffered search feed update"
   | "session buffered erasure delete rollout"
   | "session buffered erasure delete update"
+  | "session low priority queue rollout"
+  | "session low priority queue update"
   | "repo tag rename"
   | "upload inbox rollout"
   | "upload inbox update"
@@ -759,6 +762,37 @@ function sessionBufferedErasureDeletePhase(operations: ReadonlyMap<string, strin
   return phase;
 }
 
+/**
+ * The low-priority lane (sessionPipeline.lowPriorityQueue) is its own reviewed phase, never a mixed rollout.
+ * Rollout: its resources are created (all, or the rest after a partial apply). Update: only the event source
+ * mapping changes in place (enabled, or its cap); the queues and the alarm stay noop, so neither queue policy can
+ * widen in an update. The rest of the plan is noop, or exactly a session pipeline update (the function's env when
+ * `enabled` flips), checked as the other phases check it.
+ */
+function sessionLowPriorityQueuePhase(operations: ReadonlyMap<string, string>, detailedPlanText: string, stateSnapshotText: string | undefined, refuse: (why: string) => never): TranscriptStorePlanPhase | undefined {
+  const low = SESSION_LOW_PRIORITY_RESOURCES as readonly string[];
+  const actions = low.map((r) => operations.get(r) ?? "noop");
+  if (actions.every((a) => a === "noop")) return undefined;
+  const phase: TranscriptStorePlanPhase | undefined = actions.every((a) => a === "create" || a === "noop")
+    ? "session low priority queue rollout"
+    : low.every((r) => (operations.get(r) ?? "noop") === (r === "session-events-low-mapping" ? "update" : "noop"))
+      ? "session low priority queue update"
+      : undefined;
+  if (!phase) return refuse("low priority queue resources have an unsafe action combination");
+  const allowed = new Set<string>([...low, ...SESSION_PIPELINE_RESOURCES, ...ROLE_GRANT_RESOURCES, ...SESSION_READ_API_RESOURCES]);
+  if ([...operations].some(([r, a]) => a !== "noop" && !allowed.has(r))) return refuse("low priority queue requires a separate reviewed phase");
+  const readApi = SESSION_READ_API_RESOURCES as readonly string[];
+  if (!readApi.every((r) => !operations.has(r) || operations.get(r) === "noop")) {
+    if (!readApiCodeOnlyShape(operations)) return refuse("low priority queue: read api may not change in same plan");
+    assertReadApiCodeOnlyCascade(detailedPlanText, stateSnapshotText, (why) => refuse("low priority queue: " + why));
+  }
+  const rest = new Map([...operations].filter(([r]) => !low.includes(r) && !readApi.includes(r)));
+  if ([...rest.values()].every((a) => a === "noop")) return phase;
+  if (sessionPipelinePhase(rest) !== "session pipeline update") return refuse("low priority queue: rest must be noop or session pipeline update");
+  assertPipelineRoleCascadeDiff(rest, detailedPlanText, stateSnapshotText, refuse);
+  return phase;
+}
+
 const TRANSCRIPT_PLAN_PHASES: ReadonlyArray<{ name: TranscriptStorePlanPhase; actions: Readonly<Record<string, "create" | "update">> }> = [
   { name: "initial", actions: Object.fromEntries(TRANSCRIPT_RESOURCES.map((resource) => [resource, "create"])) },
   { name: "principal-propagation recovery", actions: { transcripts: "create", "transcripts-key": "create", "transcripts-key-alias": "create" } },
@@ -811,15 +845,17 @@ function expectedResources(names: Iterable<string>): readonly string[] {
   const withAnalysisJobs=list.some(n=>(SESSION_ANALYSIS_JOB_RESOURCES as readonly string[]).includes(n));
   const withBufferedFeed = list.some((n) => (SESSION_BUFFERED_SEARCH_FEED_RESOURCES as readonly string[]).includes(n));
   const withBufferedErasure = list.some((n) => (SESSION_BUFFERED_ERASURE_DELETE_RESOURCES as readonly string[]).includes(n));
+  const withLowPriority = list.some((n) => (SESSION_LOW_PRIORITY_RESOURCES as readonly string[]).includes(n));
   return [
     ...TRANSCRIPT_RESOURCES,
-    ...(withBrief || withAnalysis || withSemantic || withAnalysisJobs || withBufferedFeed || withBufferedErasure || list.some((n) => pipeline.has(n)) ? SESSION_PIPELINE_RESOURCES : []),
+    ...(withBrief || withAnalysis || withSemantic || withAnalysisJobs || withBufferedFeed || withBufferedErasure || withLowPriority || list.some((n) => pipeline.has(n)) ? SESSION_PIPELINE_RESOURCES : []),
     ...(withBrief ? SESSION_BRIEF_RESOURCES : []),
     ...(withAnalysis ? SESSION_ANALYSIS_CACHE_RESOURCES : []),
     ...(withSemantic?SESSION_SEMANTIC_COPY_RESOURCES:[]),
     ...(withAnalysisJobs?SESSION_ANALYSIS_JOB_RESOURCES:[]),
     ...(withBufferedFeed ? SESSION_BUFFERED_SEARCH_FEED_RESOURCES : []),
     ...(withBufferedErasure ? SESSION_BUFFERED_ERASURE_DELETE_RESOURCES : []),
+    ...(withLowPriority ? SESSION_LOW_PRIORITY_RESOURCES : []),
     ...(list.some((n) => readApi.has(n)) ? SESSION_READ_API_RESOURCES : []),
     ...(list.some((n) => (UPLOAD_INBOX_RESOURCES as readonly string[]).includes(n)) ? uploadInboxExpected(list) : []),
     // Optional on top of the upload inbox (uploadPresignIssuer): expected only once listed.
@@ -1029,6 +1065,8 @@ export function assertTranscriptStorePlanContract(planText: string, capture: Tra
   if (bufferedFeedPhase) return bufferedFeedPhase;
   const bufferedErasurePhase = sessionBufferedErasureDeletePhase(compact.operations, capture.detailedPlanText, capture.stateSnapshotText, refuse);
   if (bufferedErasurePhase) return bufferedErasurePhase;
+  const lowPriorityPhase = sessionLowPriorityQueuePhase(compact.operations, capture.detailedPlanText, capture.stateSnapshotText, refuse);
+  if (lowPriorityPhase) return lowPriorityPhase;
   const briefPhase = sessionBriefPhase(compact.operations, capture.detailedPlanText, capture.stateSnapshotText, refuse);
   const analysisPhase=sessionAnalysisCachePhase(compact.operations,capture.detailedPlanText,capture.stateSnapshotText,refuse);
   if(analysisPhase)return analysisPhase;

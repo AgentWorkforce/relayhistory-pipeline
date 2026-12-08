@@ -877,6 +877,76 @@ describe("search index: a busy session is requeued, not waited on (review #2 N2)
   });
 });
 
+describe("low-priority lane: a superseded event's passes leave the live lane (ConsumerDeps.lowPriority)", () => {
+  const put = (key: string, eTag: string, sequencer = "01") =>
+    JSON.stringify({ Records: [{ eventSource: "aws:s3", eventName: "ObjectCreated:Put", eventTime: AT, s3: { bucket: { name: "bucket" }, object: { key, eTag, sequencer } } }] });
+  async function lane(opts: { lowPriority?: boolean; failHandoff?: boolean } = {}) {
+    const key = await writeSession("srv_bb", [event("r1", "1", Date.parse("2026-11-01T10:00:01Z"), "hello")]);
+    const etag = (await reader.read(key))!.etag!;
+    const ch = fakeClickHouse();
+    const sb = fakeSupabase(() => [key]);
+    const handedOff: string[] = [];
+    const db = { ...sb.tx, pool: undefined, end: async () => {} } as unknown as HoopDb;
+    const bindings = { PIPELINE_ORG_FROM_PREFIX: "true", PIPELINE_KEY_PREFIX: "96bulls" };
+    const deps: ConsumerDeps = {
+      pointer: { db, lock: memoryLock(), reader, exists: async (k) => (await store.head(objectKey(k))) !== undefined, orgs: prefixOrgResolver, allowPrefix: (prefix, org) => prefixAllowed(bindings, prefix, org), fanout: droppedFanout },
+      search: searchDeps(ch.ch, sb.transact),
+      requeue: async () => { throw new Error("no requeue expected"); },
+      ...(opts.lowPriority === false ? {} : { lowPriority: async (k: string) => { if (opts.failHandoff) throw new Error("sqs down"); handedOff.push(k); } }),
+    };
+    const upserts = () => sb.calls.filter((c) => c.includes("upsert_session_index")).length;
+    return { key, etag, ch, deps, handedOff, upserts };
+  }
+
+  test("superseded (the manifest was rewritten since the event): pointer written here, search handed off, message done", async () => {
+    const l = await lane();
+    expect(l.etag).not.toBe("stale");
+    expect((await processBatch([{ messageId: "m", body: put(l.key, "stale") }], l.deps)).batchItemFailures).toEqual([]);
+    expect(l.handedOff).toEqual([l.key]);
+    expect(l.upserts()).toBe(1);
+    expect(l.ch.final()).toHaveLength(0);
+  });
+
+  test("the current event (its ETag is the manifest's, quoted or not) runs on the live lane and hands nothing off", async () => {
+    for (const quoted of [false, true]) {
+      const l = await lane();
+      await processBatch([{ messageId: "m", body: put(l.key, quoted ? `"${l.etag}"` : l.etag) }], l.deps);
+      expect(l.handedOff).toEqual([]);
+      expect(l.ch.final()).toHaveLength(1);
+    }
+  });
+
+  test("one current event of the scope in the batch keeps the whole scope on the live lane", async () => {
+    const l = await lane();
+    await processBatch([{ messageId: "a", body: put(l.key, "stale", "01") }, { messageId: "b", body: put(l.key, l.etag, "02") }], l.deps);
+    expect(l.handedOff).toEqual([]);
+    expect(l.ch.final()).toHaveLength(1);
+  });
+
+  test("never handed off: an event without an ETag (requeue, reconcile) or without the lane", async () => {
+    const l = await lane();
+    await processBatch([{ messageId: "m", body: JSON.stringify({ reconcile: { key: l.key } }) }], l.deps);
+    expect(l.handedOff).toEqual([]);
+    expect(l.ch.final()).toHaveLength(1);
+    const off = await lane({ lowPriority: false });
+    expect((await processBatch([{ messageId: "m", body: put(off.key, "stale") }], off.deps)).batchItemFailures).toEqual([]);
+    expect(off.ch.final()).toHaveLength(1);
+  });
+
+  test("a failed handoff runs the pass on the live lane instead (never worse than without the lane)", async () => {
+    const l = await lane({ failHandoff: true });
+    expect((await processBatch([{ messageId: "m", body: put(l.key, "stale") }], l.deps)).batchItemFailures).toEqual([]);
+    expect(l.ch.final()).toHaveLength(1);
+  });
+
+  test("a superseded event whose pointer stage failed is retried, not handed off", async () => {
+    const l = await lane();
+    const failing = { ...l.deps, pointer: { ...l.deps.pointer, orgs: { orgFor: async () => { throw new Error("db down"); } } } } as unknown as ConsumerDeps;
+    expect((await processBatch([{ messageId: "m", body: put(l.key, "stale") }], failing)).batchItemFailures).toEqual([{ itemIdentifier: "m" }]);
+    expect(l.handedOff).toEqual([]);
+  });
+});
+
 describe("streamed reconcile on the Lambda: one streamed scope per invocation, within the context's deadline (issue 610 L3 D1)", () => {
   const T0 = Date.parse("2026-11-01T10:00:01Z");
   const put = (key: string) => JSON.stringify({ Records: [{ eventSource: "aws:s3", eventName: "ObjectCreated:Put", eventTime: AT, s3: { bucket: { name: "bucket" }, object: { key, eTag: "e", sequencer: "01" } } }] });

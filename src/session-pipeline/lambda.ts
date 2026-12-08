@@ -145,6 +145,8 @@ export interface LambdaEnv {
   keyPrefix: string;
   secretArn: string;
   queueUrl: string;
+  /** SESSION_PIPELINE_LOW_PRIORITY_QUEUE_URL: the low-priority lane (lowPriorityDeps). Absent: one queue, as before. */
+  lowPriorityQueueUrl?: string;
   searchEnabled: boolean;
   replayPagesEnabled: boolean;
   largeScopeHandoffEnabled?: boolean;
@@ -265,6 +267,7 @@ export function lambdaEnv(env: NodeJS.ProcessEnv = process.env, composition?: Se
   if (searchJobs && env.SEARCH_INDEX_ENABLED !== "1")
     throw new Error("session pipeline: SEARCH_JOBS_ENABLED=1 needs SEARCH_INDEX_ENABLED=1");
   const searchWakeEnqueue = flagOne(env, "SEARCH_WAKE_ENQUEUE");
+  const lowPriorityQueueUrl = lowPriorityQueueUrlFromEnv(env);
   return {
     searchBackend: selected.search,
     adapterEnv: Object.freeze(Object.fromEntries(Object.entries(env).filter(([key]) => key.startsWith("SEARCH_INDEX_") || ["PIPELINE_RUNTIME", "AWS_REGION", "READ_API_COMPLETE_SINCE"].includes(key)))),
@@ -274,6 +277,7 @@ export function lambdaEnv(env: NodeJS.ProcessEnv = process.env, composition?: Se
     keyPrefix: need("PIPELINE_KEY_PREFIX").replace(/^\/+|\/+$/g, ""),
     secretArn: need("SESSION_PIPELINE_SECRET_ARN"),
     queueUrl: need("SESSION_PIPELINE_QUEUE_URL"),
+    ...(lowPriorityQueueUrl ? { lowPriorityQueueUrl } : {}),
     searchEnabled: env.SEARCH_INDEX_ENABLED === "1",
     bufferedSearchFeed: bufferedFeedEnv(env),
     bufferedErasureDelete: bufferedErasureEnv(env),
@@ -308,6 +312,29 @@ function flagOne(env: NodeJS.ProcessEnv, name: string): boolean {
   if (value === undefined || value === "" || value === "0") return false;
   if (value === "1") return true;
   throw new Error(`session pipeline: ${name} must be 1 or 0`);
+}
+
+/** An SQS queue URL; its last path segment is the queue name. */
+const SQS_QUEUE_URL = /^https:\/\/sqs\.[a-z0-9-]+\.amazonaws\.com\/\d{12}\/([A-Za-z0-9_-]{1,80})$/;
+
+/**
+ * SESSION_PIPELINE_LOW_PRIORITY_QUEUE_URL (stacks/aws/session-pipeline.ts lowPriorityQueue.enabled): unset or "" is
+ * off; anything but an SQS queue URL other than the live queue's fails init naming the variable.
+ */
+export function lowPriorityQueueUrlFromEnv(env: NodeJS.ProcessEnv): string | undefined {
+  const value = env.SESSION_PIPELINE_LOW_PRIORITY_QUEUE_URL;
+  if (value === undefined || value === "") return undefined;
+  if (!SQS_QUEUE_URL.test(value) || value === env.SESSION_PIPELINE_QUEUE_URL)
+    throw new Error("session pipeline: SESSION_PIPELINE_LOW_PRIORITY_QUEUE_URL must be an SQS queue URL other than SESSION_PIPELINE_QUEUE_URL");
+  return value;
+}
+
+/** Which queue an SQS batch came from: "low" only when every record's source is the configured low-priority queue. */
+export type QueueLane = "live" | "low";
+export function queueLane(records: readonly { eventSourceARN?: string }[], lowPriorityQueueUrl: string | undefined): QueueLane {
+  const name = lowPriorityQueueUrl ? SQS_QUEUE_URL.exec(lowPriorityQueueUrl)?.[1] : undefined;
+  if (!name || records.length === 0) return "live";
+  return records.every((r) => typeof r.eventSourceARN === "string" && r.eventSourceARN.split(":").at(-1) === name) ? "low" : "live";
 }
 
 /** SEARCH_JOBS_ENABLED and SEARCH_JOBS_CLAIM (1-20, default 5); undefined when off. */
@@ -454,6 +481,31 @@ export async function transaction<T>(db: HoopDb, work: (tx: SqlExecutor) => Prom
 /** A search pass that found its session busy runs again this much later. */
 export const BUSY_REQUEUE_DELAY_SECONDS = 60;
 
+/** Put a manifest key on a pipeline queue as a reconcile body (s3-events.ts), after `delaySeconds` when given. */
+async function sendManifestKey(env: Pick<LambdaEnv, "region">, queueUrl: string, manifestKey: string, delaySeconds?: number): Promise<void> {
+  await awsJsonCall({
+    service: "sqs",
+    target: "AmazonSQS.SendMessage",
+    region: env.region,
+    body: { QueueUrl: queueUrl, MessageBody: JSON.stringify({ [RECONCILE_BODY_KEY]: { key: manifestKey } }), ...(delaySeconds !== undefined ? { DelaySeconds: delaySeconds } : {}) },
+    credentials: lambdaCredentials(),
+  });
+}
+
+/**
+ * The lane's deps (SESSION_PIPELINE_LOW_PRIORITY_QUEUE_URL; unset: `deps` unchanged). A live batch may hand a
+ * superseded scope to the low-priority queue (consumer.ts ConsumerDeps.lowPriority); a low batch never hands
+ * anything on, and its requeues (busy, deferred, pointer liveness, buffered stage) go back to the low queue, so
+ * low-priority work never re-enters the live queue. `send` is the SQS call (tests replace it).
+ */
+export function lowPriorityDeps(env: Pick<LambdaEnv, "region" | "lowPriorityQueueUrl">, deps: ConsumerDeps, lane: QueueLane,
+  send: (queueUrl: string, manifestKey: string, delaySeconds?: number) => Promise<void> = (queueUrl, key, delay) => sendManifestKey(env, queueUrl, key, delay)): ConsumerDeps {
+  const low = env.lowPriorityQueueUrl;
+  if (!low) return deps;
+  if (lane === "low") return { ...deps, requeue: (key) => send(low, key, BUSY_REQUEUE_DELAY_SECONDS) };
+  return { ...deps, lowPriority: (key) => send(low, key) };
+}
+
 export interface Runtime {
   env: LambdaEnv;
   deps: ConsumerDeps;
@@ -548,15 +600,7 @@ export function runtimeFromSecret(env: LambdaEnv, secretText: string, schemaGene
       // Default off; on, a sessionless per-origin bucket key (h=_none/s=_origin) is ignored before any lookup.
       ...(env.pointerSkipOriginBucketEnabled ? { skipOriginBucket: true as const } : {}),
     },
-    requeue: async (manifestKey) => {
-      await awsJsonCall({
-        service: "sqs",
-        target: "AmazonSQS.SendMessage",
-        region: env.region,
-        body: { QueueUrl: env.queueUrl, MessageBody: JSON.stringify({ [RECONCILE_BODY_KEY]: { key: manifestKey } }), DelaySeconds: BUSY_REQUEUE_DELAY_SECONDS },
-        credentials: lambdaCredentials(),
-      });
-    },
+    requeue: (manifestKey) => sendManifestKey(env, env.queueUrl, manifestKey, BUSY_REQUEUE_DELAY_SECONDS),
   };
   if (env.searchEnabled) {
     const portable = env.searchBackend && env.searchBackend !== "clickhouse";
@@ -853,8 +897,9 @@ export interface LambdaInvocationContext {
  * and streams at most one scope of the batch (`streamSlot`): a second scope that would stream is
  * requeued, so the margin only has to cover the batch's whole reads and replay, never another stream.
  */
-export function invocationDeps(rt: Pick<Runtime, "env" | "deps">, context?: LambdaInvocationContext, now: () => number = Date.now): ConsumerDeps {
-  const deps = streamDeps(rt, context, now);
+export function invocationDeps(rt: Pick<Runtime, "env" | "deps">, context?: LambdaInvocationContext, now: () => number = Date.now, lane: QueueLane = "live"): ConsumerDeps {
+  // SESSION_PIPELINE_LOW_PRIORITY_QUEUE_URL (default unset): the batch's lane. Unset: the deps are unchanged.
+  const deps = lowPriorityDeps(rt.env, streamDeps(rt, context, now), lane);
   // SEARCH_JOBS_ENABLED (default off): the §5.1 follow-on claim after the batch. Off: the deps are unchanged.
   if (!rt.env.searchJobs || !deps.search) return deps;
   const search = deps.search;
@@ -968,7 +1013,7 @@ async function dispatchLambdaEvent(event: PipelineLambdaEvent, ready: () => Prom
       return { batchItemFailures: event.Records.map((r) => ({ itemIdentifier: r.messageId })) };
     }
     const records: QueueRecord[] = event.Records.map((r) => ({ messageId: r.messageId, body: r.body }));
-    return processBatch(records, invocationDeps(rt, context));
+    return processBatch(records, invocationDeps(rt, context, Date.now, queueLane(event.Records, rt.env.lowPriorityQueueUrl)));
   }
   if (event?.searchJobs === true) {
     // Default off before secret lookup, connection pools or any search-index SQL.
