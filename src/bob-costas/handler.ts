@@ -20,6 +20,7 @@ import {
   type ObjectStore,
   type RawPointer,
   type StageHandler,
+  type StageMessage,
 } from "../shared/vendor.ts";
 import type { HoopDb } from "../shared/db.ts";
 import { ctxOf } from "../shared/enrich.ts";
@@ -75,6 +76,15 @@ export interface BobCostasDeps {
    * handler is built; null forces them off. With every flag off the handler runs today's queries only.
    */
   regen?: BobCostasRegen | null;
+  /**
+   * BOB_COSTAS_SHARED_READ (default off): a delivery that read a digest also builds and publishes the other
+   * kind from it (docs/design/summary-shared-read.md). undefined reads the environment when the handler is built.
+   */
+  sharedRead?: boolean;
+  /** BOB_COSTAS_SHARED_READ_MIN_REMAINING_MS: the lease budget the sibling build needs left (default 60 s). */
+  sharedReadMinRemainingMs?: number;
+  /** The delivery's lease budget (WORKER_LEASE_SECONDS, default 300 s), counted from the delivery's start. */
+  leaseMs?: number;
 }
 
 /** Where Bob Costas publishes the bounded, scrubbed short summary for search (G6). */
@@ -246,12 +256,23 @@ async function buildOutcome(
   orgId: string,
   attempt: number,
   deadlineAt?: number,
-): Promise<Outcome> {
+): Promise<{ outcome: Outcome; digest?: SessionDigest }> {
   const none = { tokensIn: 0, tokensOut: 0, records: 0 };
   const read = await loadDigest(m, deps, manifestKey, attempt, deadlineAt);
-  if (read.status === "quarantined" && read.failAfterPublish) return { status: "quarantined", ...none, failAfterPublish: read.failAfterPublish };
-  if (read.status !== "digest") return { status: read.status, ...none, ...(read.status === "empty" ? { turns: 0 } : {}) };
-  const digest = read.digest;
+  if (read.status === "quarantined" && read.failAfterPublish) return { outcome: { status: "quarantined", ...none, failAfterPublish: read.failAfterPublish } };
+  if (read.status !== "digest") return { outcome: { status: read.status, ...none, ...(read.status === "empty" ? { turns: 0 } : {}) } };
+  // The digest is returned with the outcome: with BOB_COSTAS_SHARED_READ on, the sibling kind is built from it.
+  return { outcome: await outcomeFromDigest(kind, read.digest, m, deps, orgId), digest: read.digest };
+}
+
+/** The ready outcome of one kind from a digest: the summarizer call (its budgets apply as for any delivery). */
+async function outcomeFromDigest(
+  kind: SummaryKind,
+  digest: SessionDigest,
+  m: ManifestV1,
+  deps: BobCostasDeps,
+  orgId: string,
+): Promise<Outcome> {
   const s = m.session;
   // Ids only: the model summariser's per-org budget and per-session cap key on these.
   // The summariser never throws for a model failure; it falls back to extractive.
@@ -373,12 +394,378 @@ export function readDeadlineMs(deps: Pick<BobCostasDeps, "readDeadlineMs">, env:
   return Math.min(240_000, Math.max(10_000, Number.isFinite(raw) ? raw : 150_000));
 }
 
+/**
+ * BOB_COSTAS_SHARED_READ: on, true or 1 (any case) turns the shared read on; anything else (unset, blank,
+ * malformed) is off, as for BOB_COSTAS_INPUT_SAMPLING. Off keeps today's handler byte for byte.
+ */
+export function sharedReadFromEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  return ["on", "true", "1"].includes((env.BOB_COSTAS_SHARED_READ ?? "").trim().toLowerCase());
+}
+
+/** BOB_COSTAS_SHARED_READ_MIN_REMAINING_MS, default 60 s; a missing, malformed or out-of-range (1 s-600 s) value keeps it. */
+export function sharedReadMinRemainingMs(
+  deps: Pick<BobCostasDeps, "sharedReadMinRemainingMs">,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  if (deps.sharedReadMinRemainingMs !== undefined) return deps.sharedReadMinRemainingMs;
+  const raw = env.BOB_COSTAS_SHARED_READ_MIN_REMAINING_MS?.trim();
+  if (!raw || !/^\d{1,10}$/.test(raw)) return 60_000;
+  const value = Number(raw);
+  return value >= 1_000 && value <= 600_000 ? value : 60_000;
+}
+
+/** The delivery's lease budget: WORKER_LEASE_SECONDS read as the worker reads it (shared/env.ts integer, default 300 s). */
+export function leaseBudgetMs(deps: Pick<BobCostasDeps, "leaseMs">, env: NodeJS.ProcessEnv = process.env): number {
+  if (deps.leaseMs !== undefined) return deps.leaseMs;
+  const seconds = Number(env.WORKER_LEASE_SECONDS);
+  return (Number.isFinite(seconds) && seconds >= 0 ? seconds : 300) * 1000;
+}
+
+const SIBLING: Record<SummaryKind, SummaryKind> = { short: "long", long: "short" };
+
+/** The pointer row the handler reads before it builds (today's query). */
+type PointerRow = {
+  content_sha256: string;
+  revision: string;
+  status: string;
+  key_id: string | null;
+  object_key: string | null;
+  object_sha256: string | null;
+};
+
+const POINTER_ROW_SQL = `SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM sessions.session_summaries
+        WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`;
+
+/**
+ * Current only if it is the same revision and content and, when ready, under the current key
+ * (after a rotation the summary is re-encrypted rather than stranded on the old key) and at
+ * the object key beside this manifest (a session moved under a prefix is rebuilt there).
+ */
+function isCurrentRow<R extends PointerRow>(
+  row: R | undefined,
+  m: ManifestV1,
+  currentKeyId: string,
+  expectedKey: string,
+): row is R {
+  return (
+    !!row &&
+    Number(row.revision) === m.revision &&
+    row.content_sha256 === m.raw.content_sha256 &&
+    (row.status !== "ready" ||
+      (row.key_id === currentKeyId && row.object_key === expectedKey))
+  );
+}
+
+/** What one publish needs beyond the kind and its outcome: the delivery, the session and its pointer row. */
+interface PublishTarget {
+  deps: BobCostasDeps;
+  message: StageMessage;
+  manifestKey: string;
+  pk: unknown[];
+  ids: { orgId: string; workspaceId: string };
+  /** The coverage flags in force for this delivery (null: today's queries only). */
+  regen: BobCostasRegen | null;
+  /** This kind's pointer row as read before the outcome was built: the content-quarantine guard's snapshot. */
+  row: PointerRow | undefined;
+}
+
+/**
+ * Publish one kind's outcome: the encrypted record, the `session_summaries` upsert under the per-session
+ * advisory lock, then (for `short`) the directory projection, with the content-quarantine guard on both.
+ * The one publish path, for a delivery's own kind and for a shared-read sibling alike. Returns the
+ * skipped result when the publish stood down (a newer revision, or a concurrent same-revision success),
+ * null when it published.
+ */
+async function publishOutcome(
+  kind: SummaryKind,
+  outcome: Outcome,
+  m: ManifestV1,
+  t: PublishTarget,
+): Promise<{ status: "skipped"; reason: string } | null> {
+  const { deps, message, pk, ids, regen, row } = t;
+  const s = m.session;
+  const loc = sessionLocation(m, t.manifestKey);
+  const key = summaryObjectKey(loc, kind);
+  const current = { revision: m.revision, manifestSha256: manifestSha256(m) };
+  const record: SummaryRecord = {
+    v: 1,
+    kind,
+    revision: m.revision,
+    status: outcome.status,
+    ...(outcome.status === "ready"
+      ? {
+          summary: outcome.summary!,
+          model: outcome.model!,
+          source_content_sha256: m.raw.content_sha256,
+          ...(outcome.input ? { input_truncated: true as const } : {}),
+          ...(outcome.turnsDropped ? { turns_sampled: true as const } : {}),
+        }
+      : {}),
+    built_at: (deps.now?.() ?? new Date()).toISOString(),
+    trace_id: m.trace_id,
+  };
+  const ctx = ctxOf(message);
+
+  const client = await deps.db.pool.connect();
+  let published: { sha256: string; keyId: string } | undefined;
+  try {
+    await client.query("BEGIN");
+    await client.query(
+      "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+      [`96bulls:summary:${key}`],
+    );
+    // Under the lock, a newer revision may have published meanwhile: it owns the object.
+    const locked = regen
+      ? await client.query<{ revision: string; degraded: boolean; attempts: number; config_hash: string | null }>(
+          `SELECT revision, degraded, attempts, config_hash FROM sessions.session_summaries
+              WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
+          [...pk, kind],
+        )
+      : await client.query<{ revision: string }>(
+          `SELECT revision FROM sessions.session_summaries
+          WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
+          [...pk, kind],
+        );
+    if (locked.rows[0] && Number(locked.rows[0].revision) > m.revision) {
+      await client.query("ROLLBACK");
+      return { status: "skipped", reason: "stale_revision" };
+    }
+    // A content quarantine from a read (summary_input_incomplete / summary_input_unreadable) never undoes a
+    // concurrent success: if a ready summary of this same revision was published after this delivery's pre-read
+    // snapshot (it was not there, or it is a different object), that publication stands and nothing changes.
+    // Only these outcomes run the extra read, so every other path's queries are byte-identical to main.
+    if (outcome.failAfterPublish && locked.rows[0] && Number(locked.rows[0].revision) === m.revision) {
+      const cur = (await client.query<{ status: string; object_sha256: string | null }>(
+        `SELECT status, object_sha256 FROM sessions.session_summaries
+            WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
+        [...pk, kind],
+      )).rows[0];
+      if (cur?.status === "ready" &&
+          (!row || row.status !== "ready" || Number(row.revision) !== m.revision || row.object_sha256 !== cur.object_sha256)) {
+        await client.query("ROLLBACK");
+        return { status: "skipped", reason: "summary_current" };
+      }
+    }
+    if (outcome.status === "ready") {
+      const written = await writeSummaryObject({
+        store: deps.store,
+        keyring: deps.keyring,
+        ids,
+        key,
+        record,
+        current,
+      });
+      if (written.outcome !== "written") {
+        await client.query("ROLLBACK");
+        return { status: "skipped", reason: "stale_revision" };
+      }
+      published = { sha256: written.sha256, keyId: written.keyId };
+    } else {
+      // Overwrite any earlier summary with a text-free record; create nothing otherwise.
+      await clearSummaryObject({
+        store: deps.store,
+        keyring: deps.keyring,
+        ids,
+        key,
+        record,
+        current,
+      });
+    }
+    const upsertParams = [
+      ...pk,
+      kind,
+      ctx.session_uuid ?? null,
+      m.trace_id,
+      m.revision,
+      outcome.failAfterPublish ? notCurrentContent(m.raw.content_sha256) : m.raw.content_sha256,
+      outcome.status,
+      published ? String(key) : null,
+      published?.sha256 ?? null,
+      published?.keyId ?? null,
+      outcome.tokensIn,
+      outcome.tokensOut,
+    ];
+    if (regen) {
+      // Coverage: the turns this summary covers, and the retry state of a model fallback. Attempts
+      // count consecutive retryable fallbacks under one config (a config change starts again at 0);
+      // failure n of L waits backoff[n-1], failure L+1 is terminal (next_retry_at NULL).
+      const prior = (locked.rows[0] ?? null) as unknown as { degraded: boolean; attempts: number; config_hash: string | null } | null;
+      const { retry } = regen.settings;
+      // degraded marks published extractive text a later run may improve (retry or config change);
+      // the attempt counter and next_retry_at move only with the retry flag on.
+      const degraded =
+        outcome.status === "ready" && outcome.fallbackReason !== undefined && RETRYABLE_FALLBACKS.has(outcome.fallbackReason);
+      const retryable = retry.enabled && degraded;
+      const priorAttempts =
+        prior && prior.degraded && (!retry.configReset || prior.config_hash === regen.configHash) ? Number(prior.attempts) : 0;
+      const attempts = retryable ? clampAttempts(priorAttempts + 1) : 0;
+      const nextRetry = retryable ? nextRetryAt(attempts, retry.backoffSeconds, deps.now?.() ?? new Date()) : null;
+      await client.query(
+        `INSERT INTO sessions.session_summaries
+             (org_id, workspace_id, harness, session_id, machine_id, kind, session_uuid, trace_id, revision,
+              content_sha256, status, object_key, object_sha256, key_id, tokens_in, tokens_out, generated_at,
+              covered_turns, failure_code, degraded, attempts, next_retry_at, config_hash, pipeline_version)
+           VALUES ($1,$2,$3,$4,$5,$6,$7::uuid,$8::uuid,$9,$10,$11,$12,$13,$14,$15,$16, now(),
+                   $17::integer, $18, $19::boolean, $20::smallint, $21::timestamptz, $22, $23)
+           ON CONFLICT (org_id, workspace_id, harness, session_id, machine_id, kind) DO UPDATE SET
+             session_uuid = coalesce(excluded.session_uuid, sessions.session_summaries.session_uuid),
+             trace_id = excluded.trace_id, revision = excluded.revision, content_sha256 = excluded.content_sha256,
+             status = excluded.status, object_key = excluded.object_key, object_sha256 = excluded.object_sha256,
+             key_id = excluded.key_id, tokens_in = excluded.tokens_in, tokens_out = excluded.tokens_out, generated_at = now(),
+             covered_turns = excluded.covered_turns, failure_code = excluded.failure_code, degraded = excluded.degraded,
+             attempts = excluded.attempts, next_retry_at = excluded.next_retry_at, config_hash = excluded.config_hash,
+             pipeline_version = excluded.pipeline_version`,
+        [
+          ...upsertParams,
+          outcome.turns ?? null,
+          outcome.fallbackReason ?? null,
+          degraded,
+          attempts,
+          nextRetry ? nextRetry.toISOString() : null,
+          regen.configHash,
+          BOB_COSTAS_PIPELINE_VERSION,
+        ],
+      );
+    } else await client.query(
+      `INSERT INTO sessions.session_summaries
+           (org_id, workspace_id, harness, session_id, machine_id, kind, session_uuid, trace_id, revision,
+            content_sha256, status, object_key, object_sha256, key_id, tokens_in, tokens_out, generated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7::uuid,$8::uuid,$9,$10,$11,$12,$13,$14,$15,$16, now())
+         ON CONFLICT (org_id, workspace_id, harness, session_id, machine_id, kind) DO UPDATE SET
+           session_uuid = coalesce(excluded.session_uuid, sessions.session_summaries.session_uuid),
+           trace_id = excluded.trace_id, revision = excluded.revision, content_sha256 = excluded.content_sha256,
+           status = excluded.status, object_key = excluded.object_key, object_sha256 = excluded.object_sha256,
+           key_id = excluded.key_id, tokens_in = excluded.tokens_in, tokens_out = excluded.tokens_out, generated_at = now()`,
+      upsertParams,
+    );
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw err;
+  } finally {
+    client.release();
+  }
+  // G6: the short summary also feeds the tenant-scoped directory search. The writer
+  // re-scrubs and bounds it and records provenance; a refused summary is logged by
+  // reason only (the encrypted object above is unaffected), and any other summary
+  // status clears a stale one.
+  if (kind === "short") {
+    const directory = deps.directory ?? sqlShortSummaryDirectory(deps.db);
+    const dirKey = {
+      orgId: message.ctx.orgId,
+      workspaceId: s.workspace_id,
+      harness: s.harness,
+      sessionId: canonicalManifestIdentity(m).sessionId,
+    };
+    // A content quarantine's clear runs under the same publication lock and only if the row is still not ready:
+    // a ready summary published after this delivery committed keeps its directory projection. Every other
+    // outcome publishes or clears as on main.
+    if (outcome.failAfterPublish) {
+      const guard = await deps.db.pool.connect();
+      try {
+        await guard.query("BEGIN");
+        await guard.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`96bulls:summary:${key}`]);
+        const now = await guard.query<{ status: string; revision: string }>(
+          `SELECT status, revision FROM sessions.session_summaries
+              WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
+          [...pk, kind],
+        );
+        const r0 = now.rows[0];
+        // The clear runs on this locked transaction's own connection (a one-slot pool must not deadlock), unless a
+        // directory was injected.
+        const lockedDirectory = deps.directory ?? sqlShortSummaryDirectory(guard as unknown as HoopDb);
+        if (!r0 || r0.status !== "ready") await publishShortSummary(lockedDirectory, dirKey, null, m.trace_id);
+        await guard.query("COMMIT");
+      } catch (err) {
+        await guard.query("ROLLBACK").catch(() => undefined);
+        throw err;
+      } finally {
+        guard.release();
+      }
+    } else await publishShortSummary(
+      directory,
+      dirKey,
+      outcome.status === "ready"
+        ? {
+            summary: outcome.summary!,
+            model: outcome.model!,
+            generatedAt: new Date(record.built_at),
+          }
+        : null,
+      m.trace_id,
+    );
+  }
+  return null;
+}
+
+/**
+ * BOB_COSTAS_SHARED_READ: after this delivery published its own kind from a digest, build the other kind from
+ * that same digest and publish it through publishOutcome, so the sibling delivery finds its row current and
+ * skips without reading the session. Only when the sibling is due (absent or not current by the same rule as
+ * the delivery's own row; never over a newer revision) and enough of the lease budget is left. Never throws:
+ * any failure is logged by code and the sibling delivery then runs as today.
+ */
+async function publishSibling(
+  kind: SummaryKind,
+  digest: SessionDigest,
+  m: ManifestV1,
+  t: Omit<PublishTarget, "row" | "regen"> & { currentKeyId: string; nowMs: () => number; leaseEndsAt: number; minRemainingMs: number },
+): Promise<void> {
+  const sibling = SIBLING[kind];
+  const stage = `summary-${sibling}`;
+  try {
+    if (t.leaseEndsAt - t.nowMs() < t.minRemainingMs) {
+      log.info("summary sibling not built", { stage, kind: sibling, reason: "lease_budget" });
+      return;
+    }
+    const row = (await t.deps.db.query<PointerRow>(POINTER_ROW_SQL, [...t.pk, sibling])).rows[0];
+    if (row && Number(row.revision) > m.revision) {
+      log.info("summary sibling not built", { stage, kind: sibling, reason: "stale_revision" });
+      return;
+    }
+    const expectedKey = summaryObjectKey(sessionLocation(m, t.manifestKey), sibling);
+    if (isCurrentRow(row, m, t.currentKeyId, expectedKey)) {
+      log.info("summary sibling not built", { stage, kind: sibling, reason: "summary_current" });
+      return;
+    }
+    const outcome = await outcomeFromDigest(sibling, digest, m, t.deps, t.message.ctx.orgId);
+    // Regeneration flags are off whenever a sibling is built: today's queries only.
+    const skipped = await publishOutcome(sibling, outcome, m, { ...t, regen: null, row });
+    // Ids, counts and statuses only: never the summary or the model's output.
+    log.info("bob costas summary", {
+      stage,
+      kind: sibling,
+      status: skipped ? skipped.status : outcome.status,
+      reason: skipped ? skipped.reason : "shared_read",
+      model_id: outcome.model,
+      tokens_in: outcome.tokensIn,
+      tokens_out: outcome.tokensOut,
+      trace_id: m.trace_id,
+      revision: m.revision,
+      session_uuid: ctxOf(t.message).session_uuid,
+      count: outcome.records,
+    });
+  } catch (err) {
+    // A code only: the delivery's own summary is committed and its result stands.
+    log.warn("summary sibling build failed", {
+      stage,
+      kind: sibling,
+      error_code: err instanceof PipelineError ? err.code : "summary_sibling_failed",
+    });
+  }
+}
+
 export function bobCostasHandler(
   kind: SummaryKind,
   deps: BobCostasDeps,
 ): StageHandler {
   const regenConfig = deps.regen === undefined ? bobCostasRegenFromEnv() : deps.regen;
   const coverage = regenConfig && regenActive(regenConfig.settings) ? regenConfig : null;
+  // The shared read is off whenever any regeneration flag is set: coverage, retry and config decisions stay on
+  // each kind's own delivery.
+  const sharedRead = (deps.sharedRead ?? sharedReadFromEnv()) && regenConfig === null;
+  const minRemainingMs = sharedRead ? sharedReadMinRemainingMs(deps) : 0;
+  const leaseMs = sharedRead ? leaseBudgetMs(deps) : 0;
   return async (message, recorder, attempt) => {
     const pointer = message.payload as RawPointer;
     if (!pointer || typeof pointer.manifestKey !== "string")
@@ -392,7 +779,8 @@ export function bobCostasHandler(
     // the delivery until liveness kills the pod. A timer, not deps.now: the GET's
     // stall is real time whatever clock the digest uses.
     const nowMs = deps.now ? () => deps.now!().getTime() : Date.now;
-    const deadlineAt = nowMs() + readDeadlineMs(deps);
+    const startedAt = nowMs();
+    const deadlineAt = startedAt + readDeadlineMs(deps);
     // The deadline cancels the manifest read itself (a stalled body is released, not left locked), and the
     // budget is checked again once the read resolves: a result (even null) that lands after deadlineAt is a
     // retryable timeout, never consumed as manifest_missing or a manifest.
@@ -422,14 +810,6 @@ export function bobCostasHandler(
     // otherwise (flags off, or the migration not yet applied) the query is today's, unchanged.
     const regen =
       coverage && (await hasColumns(deps.db, "sessions.session_summaries", SUMMARY_COVERAGE_COLUMNS)) ? coverage : null;
-    type PointerRow = {
-      content_sha256: string;
-      revision: string;
-      status: string;
-      key_id: string | null;
-      object_key: string | null;
-      object_sha256: string | null;
-    };
     const existing = regen
       ? await deps.db.query<PointerRow & CoverageRow>(
           `SELECT content_sha256, revision, status, key_id, object_key, object_sha256,
@@ -438,29 +818,17 @@ export function bobCostasHandler(
             WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
           [...pk, kind],
         )
-      : await deps.db.query<PointerRow>(
-          `SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM sessions.session_summaries
-        WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
-          [...pk, kind],
-        );
+      : await deps.db.query<PointerRow>(POINTER_ROW_SQL, [...pk, kind]);
     const row = existing.rows[0];
     if (row && Number(row.revision) > m.revision)
       return { status: "skipped", reason: "stale_revision" };
     const ids = { orgId: message.ctx.orgId, workspaceId: s.workspace_id };
-    // Current only if it is the same revision and content and, when ready, under the current key
-    // (after a rotation the summary is re-encrypted rather than stranded on the old key) and at
-    // the object key beside this manifest (a session moved under a prefix is rebuilt there).
     const currentKeyId = (await deps.keyring.currentKey(ids)).keyId;
     const expectedKey = summaryObjectKey(
       sessionLocation(m, pointer.manifestKey),
       kind,
     );
-    const isCurrent =
-      row &&
-      Number(row.revision) === m.revision &&
-      row.content_sha256 === m.raw.content_sha256 &&
-      (row.status !== "ready" ||
-        (row.key_id === currentKeyId && row.object_key === expectedKey));
+    const isCurrent = isCurrentRow(row, m, currentKeyId, expectedKey);
     // Flags (1), (2), (2b): a current row may still be due (uncovered turns, a retry, a config change).
     const due =
       isCurrent && regen
@@ -577,220 +945,14 @@ export function bobCostasHandler(
       return { status: "skipped", reason: "summary_current" };
     }
 
-    const outcome: Outcome = forcedQuarantine
-      ? { status: "quarantined", tokensIn: 0, tokensOut: 0, records: 0, failAfterPublish: forcedQuarantine }
+    const built: { outcome: Outcome; digest?: SessionDigest } = forcedQuarantine
+      ? { outcome: { status: "quarantined", tokensIn: 0, tokensOut: 0, records: 0, failAfterPublish: forcedQuarantine } }
       : await buildOutcome(kind, m, deps, pointer.manifestKey, message.ctx.orgId, attempt ?? 1, deadlineAt);
-    const loc = sessionLocation(m, pointer.manifestKey);
-    const key = summaryObjectKey(loc, kind);
-    const current = { revision: m.revision, manifestSha256: manifestSha256(m) };
-    const record: SummaryRecord = {
-      v: 1,
-      kind,
-      revision: m.revision,
-      status: outcome.status,
-      ...(outcome.status === "ready"
-        ? {
-            summary: outcome.summary!,
-            model: outcome.model!,
-            source_content_sha256: m.raw.content_sha256,
-            ...(outcome.input ? { input_truncated: true as const } : {}),
-            ...(outcome.turnsDropped ? { turns_sampled: true as const } : {}),
-          }
-        : {}),
-      built_at: (deps.now?.() ?? new Date()).toISOString(),
-      trace_id: m.trace_id,
-    };
+    const outcome = built.outcome;
     const ctx = ctxOf(message);
-
-    const client = await deps.db.pool.connect();
-    let published: { sha256: string; keyId: string } | undefined;
-    try {
-      await client.query("BEGIN");
-      await client.query(
-        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-        [`96bulls:summary:${key}`],
-      );
-      // Under the lock, a newer revision may have published meanwhile: it owns the object.
-      const locked = regen
-        ? await client.query<{ revision: string; degraded: boolean; attempts: number; config_hash: string | null }>(
-            `SELECT revision, degraded, attempts, config_hash FROM sessions.session_summaries
-              WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
-            [...pk, kind],
-          )
-        : await client.query<{ revision: string }>(
-            `SELECT revision FROM sessions.session_summaries
-          WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
-            [...pk, kind],
-          );
-      if (locked.rows[0] && Number(locked.rows[0].revision) > m.revision) {
-        await client.query("ROLLBACK");
-        return { status: "skipped", reason: "stale_revision" };
-      }
-      // A content quarantine from a read (summary_input_incomplete / summary_input_unreadable) never undoes a
-      // concurrent success: if a ready summary of this same revision was published after this delivery's pre-read
-      // snapshot (it was not there, or it is a different object), that publication stands and nothing changes.
-      // Only these outcomes run the extra read, so every other path's queries are byte-identical to main.
-      if (outcome.failAfterPublish && locked.rows[0] && Number(locked.rows[0].revision) === m.revision) {
-        const cur = (await client.query<{ status: string; object_sha256: string | null }>(
-          `SELECT status, object_sha256 FROM sessions.session_summaries
-            WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
-          [...pk, kind],
-        )).rows[0];
-        if (cur?.status === "ready" &&
-            (!row || row.status !== "ready" || Number(row.revision) !== m.revision || row.object_sha256 !== cur.object_sha256)) {
-          await client.query("ROLLBACK");
-          return { status: "skipped", reason: "summary_current" };
-        }
-      }
-      if (outcome.status === "ready") {
-        const written = await writeSummaryObject({
-          store: deps.store,
-          keyring: deps.keyring,
-          ids,
-          key,
-          record,
-          current,
-        });
-        if (written.outcome !== "written") {
-          await client.query("ROLLBACK");
-          return { status: "skipped", reason: "stale_revision" };
-        }
-        published = { sha256: written.sha256, keyId: written.keyId };
-      } else {
-        // Overwrite any earlier summary with a text-free record; create nothing otherwise.
-        await clearSummaryObject({
-          store: deps.store,
-          keyring: deps.keyring,
-          ids,
-          key,
-          record,
-          current,
-        });
-      }
-      const upsertParams = [
-        ...pk,
-        kind,
-        ctx.session_uuid ?? null,
-        m.trace_id,
-        m.revision,
-        outcome.failAfterPublish ? notCurrentContent(m.raw.content_sha256) : m.raw.content_sha256,
-        outcome.status,
-        published ? String(key) : null,
-        published?.sha256 ?? null,
-        published?.keyId ?? null,
-        outcome.tokensIn,
-        outcome.tokensOut,
-      ];
-      if (regen) {
-        // Coverage: the turns this summary covers, and the retry state of a model fallback. Attempts
-        // count consecutive retryable fallbacks under one config (a config change starts again at 0);
-        // failure n of L waits backoff[n-1], failure L+1 is terminal (next_retry_at NULL).
-        const prior = (locked.rows[0] ?? null) as unknown as { degraded: boolean; attempts: number; config_hash: string | null } | null;
-        const { retry } = regen.settings;
-        // degraded marks published extractive text a later run may improve (retry or config change);
-        // the attempt counter and next_retry_at move only with the retry flag on.
-        const degraded =
-          outcome.status === "ready" && outcome.fallbackReason !== undefined && RETRYABLE_FALLBACKS.has(outcome.fallbackReason);
-        const retryable = retry.enabled && degraded;
-        const priorAttempts =
-          prior && prior.degraded && (!retry.configReset || prior.config_hash === regen.configHash) ? Number(prior.attempts) : 0;
-        const attempts = retryable ? clampAttempts(priorAttempts + 1) : 0;
-        const nextRetry = retryable ? nextRetryAt(attempts, retry.backoffSeconds, deps.now?.() ?? new Date()) : null;
-        await client.query(
-          `INSERT INTO sessions.session_summaries
-             (org_id, workspace_id, harness, session_id, machine_id, kind, session_uuid, trace_id, revision,
-              content_sha256, status, object_key, object_sha256, key_id, tokens_in, tokens_out, generated_at,
-              covered_turns, failure_code, degraded, attempts, next_retry_at, config_hash, pipeline_version)
-           VALUES ($1,$2,$3,$4,$5,$6,$7::uuid,$8::uuid,$9,$10,$11,$12,$13,$14,$15,$16, now(),
-                   $17::integer, $18, $19::boolean, $20::smallint, $21::timestamptz, $22, $23)
-           ON CONFLICT (org_id, workspace_id, harness, session_id, machine_id, kind) DO UPDATE SET
-             session_uuid = coalesce(excluded.session_uuid, sessions.session_summaries.session_uuid),
-             trace_id = excluded.trace_id, revision = excluded.revision, content_sha256 = excluded.content_sha256,
-             status = excluded.status, object_key = excluded.object_key, object_sha256 = excluded.object_sha256,
-             key_id = excluded.key_id, tokens_in = excluded.tokens_in, tokens_out = excluded.tokens_out, generated_at = now(),
-             covered_turns = excluded.covered_turns, failure_code = excluded.failure_code, degraded = excluded.degraded,
-             attempts = excluded.attempts, next_retry_at = excluded.next_retry_at, config_hash = excluded.config_hash,
-             pipeline_version = excluded.pipeline_version`,
-          [
-            ...upsertParams,
-            outcome.turns ?? null,
-            outcome.fallbackReason ?? null,
-            degraded,
-            attempts,
-            nextRetry ? nextRetry.toISOString() : null,
-            regen.configHash,
-            BOB_COSTAS_PIPELINE_VERSION,
-          ],
-        );
-      } else await client.query(
-        `INSERT INTO sessions.session_summaries
-           (org_id, workspace_id, harness, session_id, machine_id, kind, session_uuid, trace_id, revision,
-            content_sha256, status, object_key, object_sha256, key_id, tokens_in, tokens_out, generated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7::uuid,$8::uuid,$9,$10,$11,$12,$13,$14,$15,$16, now())
-         ON CONFLICT (org_id, workspace_id, harness, session_id, machine_id, kind) DO UPDATE SET
-           session_uuid = coalesce(excluded.session_uuid, sessions.session_summaries.session_uuid),
-           trace_id = excluded.trace_id, revision = excluded.revision, content_sha256 = excluded.content_sha256,
-           status = excluded.status, object_key = excluded.object_key, object_sha256 = excluded.object_sha256,
-           key_id = excluded.key_id, tokens_in = excluded.tokens_in, tokens_out = excluded.tokens_out, generated_at = now()`,
-        upsertParams,
-      );
-      await client.query("COMMIT");
-    } catch (err) {
-      await client.query("ROLLBACK").catch(() => undefined);
-      throw err;
-    } finally {
-      client.release();
-    }
-    // G6: the short summary also feeds the tenant-scoped directory search. The writer
-    // re-scrubs and bounds it and records provenance; a refused summary is logged by
-    // reason only (the encrypted object above is unaffected), and any other summary
-    // status clears a stale one.
-    if (kind === "short") {
-      const directory = deps.directory ?? sqlShortSummaryDirectory(deps.db);
-      const dirKey = {
-        orgId: message.ctx.orgId,
-        workspaceId: s.workspace_id,
-        harness: s.harness,
-        sessionId: canonicalManifestIdentity(m).sessionId,
-      };
-      // A content quarantine's clear runs under the same publication lock and only if the row is still not ready:
-      // a ready summary published after this delivery committed keeps its directory projection. Every other
-      // outcome publishes or clears as on main.
-      if (outcome.failAfterPublish) {
-        const guard = await deps.db.pool.connect();
-        try {
-          await guard.query("BEGIN");
-          await guard.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`96bulls:summary:${key}`]);
-          const now = await guard.query<{ status: string; revision: string }>(
-            `SELECT status, revision FROM sessions.session_summaries
-              WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
-            [...pk, kind],
-          );
-          const r0 = now.rows[0];
-          // The clear runs on this locked transaction's own connection (a one-slot pool must not deadlock), unless a
-          // directory was injected.
-          const lockedDirectory = deps.directory ?? sqlShortSummaryDirectory(guard as unknown as HoopDb);
-          if (!r0 || r0.status !== "ready") await publishShortSummary(lockedDirectory, dirKey, null, m.trace_id);
-          await guard.query("COMMIT");
-        } catch (err) {
-          await guard.query("ROLLBACK").catch(() => undefined);
-          throw err;
-        } finally {
-          guard.release();
-        }
-      } else await publishShortSummary(
-        directory,
-        dirKey,
-        outcome.status === "ready"
-          ? {
-              summary: outcome.summary!,
-              model: outcome.model!,
-              generatedAt: new Date(record.built_at),
-            }
-          : null,
-        m.trace_id,
-      );
-    }
+    const target = { deps, message, manifestKey: pointer.manifestKey, pk, ids };
+    const skipped = await publishOutcome(kind, outcome, m, { ...target, regen, row });
+    if (skipped) return skipped;
     // Ids, counts and statuses only: never the summary or the model's output.
     recorder.log.info("summary written", {
       kind,
@@ -842,5 +1004,15 @@ export function bobCostasHandler(
     });
     if (outcome.failAfterPublish)
       throw new PipelineError(outcome.failAfterPublish, "the summary input could not be read; the summary was cleared", false);
+    // BOB_COSTAS_SHARED_READ: only a digest that published ready is shared; quarantined, empty and unsupported
+    // outcomes leave the sibling to its own delivery (every privacy path stays on that delivery).
+    if (sharedRead && built.digest && outcome.status === "ready")
+      await publishSibling(kind, built.digest, m, {
+        ...target,
+        currentKeyId,
+        nowMs,
+        leaseEndsAt: startedAt + leaseMs,
+        minRemainingMs,
+      });
   };
 }

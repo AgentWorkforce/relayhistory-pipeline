@@ -779,3 +779,264 @@ describe("the manifest GET is bounded by the read deadline (review HOLD b61a4812
     expect((await pg.query(`SELECT 1 FROM sessions.session_summaries`)).rows).toHaveLength(0);
   });
 });
+
+describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (docs/design/summary-shared-read.md)", () => {
+  const LONG_KEY = "v1/ws=w/m=m/h=claude/d=2026/10/29/s=s1/summary/long.json.enc";
+  const SHORT_KEY = "v1/ws=w/m=m/h=claude/d=2026/10/29/s=s1/summary/short.json.enc";
+  type Kind = "short" | "long";
+
+  /**
+   * A session of one scrubbed chunk, a store that counts chunk GETs (summary object reads are not counted), a
+   * summarizer that records every call, and a recording directory. `handler(kind, extra)` builds a delivery.
+   */
+  async function fixture(opts: { scrubbed?: boolean; chunk?: string } = {}) {
+    const { pg, db } = await setup();
+    const fs = createFsStore({ root: mkdtempSync(join(tmpdir(), "bcs-")) });
+    const chunkKey = rawChunkKey(loc, 0, 0, "abcdef12", "jsonl");
+    const text = opts.chunk ?? JSON.stringify({ type: "user", message: { role: "user", content: "PLANTED-PROMPT fix the build" } }) + "\n";
+    await fs.put(chunkKey, zstdCompressSync(Buffer.from(text)));
+    const reads = { chunks: 0 };
+    let onPut: ((key: string) => void) | null = null;
+    const store = new Proxy(fs, {
+      get(target, key) {
+        const value = Reflect.get(target, key);
+        if (key === "get" || key === "getObject")
+          return (k: unknown, ...rest: unknown[]) => {
+            if (String(k) === String(chunkKey)) reads.chunks++;
+            return (value as (...a: unknown[]) => unknown).call(target, k, ...rest);
+          };
+        if (key === "put")
+          return (k: unknown, ...rest: unknown[]) => {
+            onPut?.(String(k));
+            return (value as (...a: unknown[]) => unknown).call(target, k, ...rest);
+          };
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as typeof fs;
+    const keyring = await masterKeyring(parseMasterKeys(`k1:${"a".repeat(64)}`));
+    const calls: { kind: Kind; ctx: SummaryContext | undefined }[] = [];
+    let beforeSummarize: ((kind: Kind) => Promise<void> | void) | null = null;
+    const summarizer = {
+      id: extractiveSummarizer.id,
+      summarize: async (kind: Kind, d: never, ctx?: SummaryContext) => {
+        calls.push({ kind, ctx });
+        await beforeSummarize?.(kind);
+        return extractiveSummarizer.summarize(kind, d, ctx);
+      },
+    };
+    const writes: unknown[] = [];
+    const clears: unknown[] = [];
+    const directory = {
+      writes,
+      clears,
+      write: async (input: unknown) => { writes.push(input); return { written: true }; },
+      clear: async (k: unknown) => { clears.push(k); return true; },
+    };
+    const m = manifest(opts.scrubbed ?? true, [{ seq: 0, start_offset: 0, sha256_8: "abcdef12" }]);
+    const handler = (kind: Kind, extra: Record<string, unknown> = {}, at: unknown = m) =>
+      bobCostasHandler(kind, {
+        db, store, summarizer, directory, keyring, regen: null,
+        reader: { provider: "fs", read: async () => ({ manifest: at }) } as never,
+        ...extra,
+      } as never);
+    const rows = async () =>
+      (await pg.query<Record<string, unknown>>(
+        `SELECT kind, status, revision, content_sha256, key_id, object_key, object_sha256 FROM sessions.session_summaries WHERE session_id = 's1' ORDER BY kind`,
+      )).rows;
+    const row = async (kind: Kind) => (await rows()).find((r) => r.kind === kind);
+    const open = async (kind: Kind) => {
+      const r = (await row(kind))!;
+      return readSummaryObject({
+        store: fs, keyring, ids: { orgId: "o", workspaceId: "w" },
+        key: String(r.object_key), sha256: String(r.object_sha256), kind, revision: Number(r.revision),
+      });
+    };
+    return {
+      pg, db, store, fs, keyring, m, reads, calls, directory, handler, rows, row, open,
+      setBeforeSummarize: (f: typeof beforeSummarize) => { beforeSummarize = f; },
+      setOnPut: (f: typeof onPut) => { onPut = f; },
+    };
+  }
+
+  const on = { sharedRead: true };
+
+  it("reads the flag like BOB_COSTAS_INPUT_SAMPLING (malformed is off) and bounds its tuning", async () => {
+    const { sharedReadFromEnv, sharedReadMinRemainingMs, leaseBudgetMs } = await import("../handler.ts");
+    for (const v of [undefined, "", "off", "no", "nope", "0", "yes"]) expect(sharedReadFromEnv({ BOB_COSTAS_SHARED_READ: v })).toBe(false);
+    for (const v of ["on", "ON", " on ", "true", "1"]) expect(sharedReadFromEnv({ BOB_COSTAS_SHARED_READ: v })).toBe(true);
+    expect(sharedReadMinRemainingMs({}, {})).toBe(60_000);
+    expect(sharedReadMinRemainingMs({}, { BOB_COSTAS_SHARED_READ_MIN_REMAINING_MS: "90000" })).toBe(90_000);
+    for (const v of ["", "abc", "-5", "999", "600001", "1e5"])
+      expect(sharedReadMinRemainingMs({}, { BOB_COSTAS_SHARED_READ_MIN_REMAINING_MS: v })).toBe(60_000);
+    expect(sharedReadMinRemainingMs({ sharedReadMinRemainingMs: 5 }, {})).toBe(5);
+    // The lease budget is WORKER_LEASE_SECONDS read as the worker reads it.
+    expect(leaseBudgetMs({}, {})).toBe(300_000);
+    expect(leaseBudgetMs({}, { WORKER_LEASE_SECONDS: "120" })).toBe(120_000);
+    expect(leaseBudgetMs({}, { WORKER_LEASE_SECONDS: "x" })).toBe(300_000);
+  });
+
+  it("flag off (explicit or from the environment): each kind reads the session itself; no sibling is built", async () => {
+    for (const extra of [{ sharedRead: false }, {}]) {
+      const prior = process.env.BOB_COSTAS_SHARED_READ;
+      process.env.BOB_COSTAS_SHARED_READ = "nope";
+      try {
+        const f = await fixture();
+        expect(await f.handler("short", extra)(message, recorder)).toBeUndefined();
+        expect(f.reads.chunks).toBe(1);
+        expect(f.calls.map((c) => c.kind)).toEqual(["short"]);
+        expect((await f.rows()).map((r) => r.kind)).toEqual(["short"]);
+        expect(await f.handler("long", extra)(message, recorder)).toBeUndefined();
+        expect(f.reads.chunks).toBe(2);
+        expect(f.calls.map((c) => c.kind)).toEqual(["short", "long"]);
+        expect((await f.rows()).map((r) => [r.kind, r.status])).toEqual([["long", "ready"], ["short", "ready"]]);
+      } finally {
+        if (prior === undefined) delete process.env.BOB_COSTAS_SHARED_READ;
+        else process.env.BOB_COSTAS_SHARED_READ = prior;
+      }
+    }
+  }, 30_000);
+
+  it("flag on: one chunk read publishes both kinds; the later sibling delivery skips summary_current with no chunk GET", async () => {
+    for (const first of ["short", "long"] as const) {
+      const second = first === "short" ? "long" : "short";
+      const f = await fixture();
+      expect(await f.handler(first, on)(message, recorder)).toBeUndefined();
+      expect(f.reads.chunks).toBe(1);
+      // The sibling goes through the same summarizer with the same ids-only context (budgets apply unchanged).
+      expect(f.calls.map((c) => c.kind)).toEqual([first, second]);
+      expect(f.calls[1]!.ctx).toEqual(f.calls[0]!.ctx);
+      expect(f.calls[0]!.ctx).toEqual({ orgId: "o", sessionKey: JSON.stringify(["w", "claude", "s1"]), traceId: f.m.trace_id });
+      const rows = await f.rows();
+      expect(rows.map((r) => [r.kind, r.status, Number(r.revision), r.content_sha256, r.key_id, r.object_key])).toEqual([
+        ["long", "ready", 2, f.m.raw.content_sha256, "hkdf1:k1", LONG_KEY],
+        ["short", "ready", 2, f.m.raw.content_sha256, "hkdf1:k1", SHORT_KEY],
+      ]);
+      for (const kind of ["short", "long"] as const) {
+        const rec = await f.open(kind);
+        expect(rec).toMatchObject({ kind, status: "ready", revision: 2, source_content_sha256: f.m.raw.content_sha256 });
+        expect(rec?.summary).toContain("PLANTED-PROMPT");
+      }
+      // The short projection is written once, by whichever delivery published short.
+      expect(f.directory.writes).toHaveLength(1);
+      const before = await f.rows();
+      expect(await f.handler(second, on)(message, recorder)).toEqual({ status: "skipped", reason: "summary_current" });
+      expect(f.reads.chunks).toBe(1);
+      expect(f.calls).toHaveLength(2);
+      expect(await f.rows()).toEqual(before);
+    }
+  }, 30_000);
+
+  it("the short directory projection of a short sibling is exactly a short delivery's", async () => {
+    const now = () => new Date("2026-12-08T08:00:00.000Z");
+    const direct = await fixture();
+    await direct.handler("short", { now })(message, recorder);
+    const shared = await fixture();
+    await shared.handler("long", { ...on, now })(message, recorder);
+    expect(shared.directory.writes).toHaveLength(1);
+    expect(shared.directory.writes).toEqual(direct.directory.writes);
+    expect(shared.directory.writes[0]).toMatchObject({
+      orgId: "o", workspaceId: "w", harness: "claude", sessionId: "s1", source: directorySource("extractive/v1"),
+    });
+    expect(String((shared.directory.writes[0] as { summary: string }).summary)).toContain("PLANTED-PROMPT");
+    expect(shared.directory.clears).toEqual(direct.directory.clears);
+    // ...and the sibling's later short delivery reconciles the projection from the published object, as for any current row.
+    expect(await shared.handler("short", { ...on, now })(message, recorder)).toEqual({ status: "skipped", reason: "summary_current" });
+    expect(shared.directory.writes).toHaveLength(2);
+    expect(shared.directory.writes[1]).toEqual(shared.directory.writes[0]);
+    expect(shared.reads.chunks).toBe(1);
+  }, 30_000);
+
+  it("sibling skipped when it is already current: no rebuild, no model call", async () => {
+    const f = await fixture();
+    await f.handler("long")(message, recorder);
+    const long = await f.row("long");
+    await f.handler("short", on)(message, recorder);
+    expect(f.calls.map((c) => c.kind)).toEqual(["long", "short"]);
+    expect(await f.row("long")).toEqual(long);
+  }, 30_000);
+
+  it("sibling skipped when its row holds a newer revision", async () => {
+    const f = await fixture();
+    const m3 = { ...f.m, revision: 3, raw: { ...f.m.raw, content_sha256: "3".repeat(64) } };
+    await f.handler("long", {}, m3)(message, recorder);
+    const long = await f.row("long");
+    expect(Number(long!.revision)).toBe(3);
+    await f.handler("short", on)(message, recorder);
+    expect(f.calls.map((c) => c.kind)).toEqual(["long", "short"]);
+    expect(await f.row("long")).toEqual(long);
+  }, 30_000);
+
+  it("sibling skipped with any regeneration flag set (bobCostasRegenFromEnv non-null), even audit alone", async () => {
+    const { regenSettings } = await import("../../summary-regen/settings.ts");
+    const f = await fixture();
+    await f.handler("short", { ...on, regen: { settings: regenSettings({ SUMMARY_REGEN_AUDIT_ENABLED: "true" }), configHash: "" } })(message, recorder);
+    expect(f.calls.map((c) => c.kind)).toEqual(["short"]);
+    expect((await f.rows()).map((r) => r.kind)).toEqual(["short"]);
+  }, 30_000);
+
+  it("sibling skipped when less than BOB_COSTAS_SHARED_READ_MIN_REMAINING_MS of the lease budget is left", async () => {
+    for (const [elapsed, built] of [[50_000, false], [30_000, true]] as const) {
+      const f = await fixture();
+      // The delivery starts at t0 (its first clock reading); every later reading is `elapsed` on.
+      let first = true;
+      const t0 = Date.parse("2026-12-08T08:00:00.000Z");
+      const now = () => { const t = first ? t0 : t0 + elapsed; first = false; return new Date(t); };
+      await f.handler("short", { ...on, now, leaseMs: 100_000, sharedReadMinRemainingMs: 60_000 })(message, recorder);
+      expect(f.calls.map((c) => c.kind)).toEqual(built ? ["short", "long"] : ["short"]);
+      expect((await f.rows()).map((r) => r.kind)).toEqual(built ? ["long", "short"] : ["short"]);
+    }
+  }, 30_000);
+
+  it("sibling skipped for a non-digest outcome (quarantined, empty): each delivery decides its own", async () => {
+    const quarantined = await fixture({ scrubbed: false });
+    await quarantined.handler("short", on)(message, recorder);
+    expect((await quarantined.rows()).map((r) => [r.kind, r.status])).toEqual([["short", "quarantined"]]);
+    expect(quarantined.calls).toEqual([]);
+    const empty = await fixture({ chunk: "\n" });
+    await empty.handler("long", on)(message, recorder);
+    expect((await empty.rows()).map((r) => [r.kind, r.status])).toEqual([["long", "empty"]]);
+    expect(empty.calls).toEqual([]);
+  }, 30_000);
+
+  it("a sibling failure (model call or publish) leaves the delivery's result unchanged; the sibling delivery then succeeds alone", async () => {
+    for (const fail of ["summarize", "publish"] as const) {
+      const f = await fixture();
+      let armed = true;
+      if (fail === "summarize")
+        f.setBeforeSummarize((kind) => { if (armed && kind === "long") throw new Error("PLANTED-ERROR-TEXT sibling model"); });
+      else
+        f.setOnPut((key) => { if (armed && key === LONG_KEY) throw new Error("PLANTED-ERROR-TEXT sibling put"); });
+      expect(await f.handler("short", on)(message, recorder)).toBeUndefined();
+      expect((await f.rows()).map((r) => [r.kind, r.status])).toEqual([["short", "ready"]]);
+      expect((await f.open("short"))?.summary).toContain("PLANTED-PROMPT");
+      expect(f.directory.writes).toHaveLength(1);
+      armed = false;
+      expect(await f.handler("long", on)(message, recorder)).toBeUndefined();
+      expect(f.reads.chunks).toBe(2);
+      expect((await f.rows()).map((r) => [r.kind, r.status])).toEqual([["long", "ready"], ["short", "ready"]]);
+      expect((await f.open("long"))?.summary).toContain("PLANTED-PROMPT");
+    }
+  }, 30_000);
+
+  it("a concurrent sibling delivery that publishes first leaves one consistent, current row", async () => {
+    const f = await fixture();
+    let raced = false;
+    // While the shared build is summarising long, a long delivery on another replica runs to completion.
+    f.setBeforeSummarize(async (kind) => {
+      if (kind !== "long" || raced) return;
+      raced = true;
+      expect(await f.handler("long")(message, recorder)).toBeUndefined();
+    });
+    expect(await f.handler("short", on)(message, recorder)).toBeUndefined();
+    expect(raced).toBe(true);
+    const rows = await f.rows();
+    expect(rows.map((r) => [r.kind, r.status, Number(r.revision), r.key_id, r.object_key])).toEqual([
+      ["long", "ready", 2, "hkdf1:k1", LONG_KEY],
+      ["short", "ready", 2, "hkdf1:k1", SHORT_KEY],
+    ]);
+    // The pointer names the object actually stored (readSummaryObject authenticates its SHA-256).
+    expect((await f.open("long"))?.summary).toContain("PLANTED-PROMPT");
+    expect(await f.handler("long", on)(message, recorder)).toEqual({ status: "skipped", reason: "summary_current" });
+    expect(f.reads.chunks).toBe(2);
+  }, 30_000);
+});
