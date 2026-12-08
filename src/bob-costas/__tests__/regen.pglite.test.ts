@@ -359,6 +359,26 @@ describe("retry backoff (SUMMARY_RETRY_BACKOFF_ENABLED)", () => {
     expect(await w.row("ok")).toMatchObject({ degraded: false, attempts: 0, next_retry_at: null, failure_code: null });
   });
 
+  test("a retry that succeeds with new text replaces the same-revision object it supersedes (its pre-read named it), so object and row agree", async () => {
+    const w = await world();
+    await w.session("ok", 2);
+    await w.handle("ok", { regen: RETRY, summarizer: failing(), now: T0 });
+    const model: Summarizer = {
+      id: "model/gpt-test-mini",
+      summarize: async () => ({ text: "MODEL-WRITTEN summary", modelId: "gpt-test-mini", tokensIn: 7, tokensOut: 7 }),
+    };
+    await w.handle("ok", { regen: RETRY, summarizer: model, now: at(300) });
+    const r = (await w.pg.query<Record<string, unknown>>(
+      `SELECT status, revision, tokens_in, tokens_out, object_key, object_sha256 FROM sessions.session_summaries WHERE session_id='ok' AND kind='long'`)).rows[0]!;
+    expect([r.status, Number(r.tokens_in), Number(r.tokens_out)]).toEqual(["ready", 7, 7]);
+    const rec = await readSummaryObject({
+      store: w.store, keyring: w.keyring, ids: { orgId: "o", workspaceId: "w" },
+      key: String(r.object_key), sha256: String(r.object_sha256), kind: "long", revision: Number(r.revision),
+    });
+    expect([rec?.summary, rec?.model]).toEqual(["MODEL-WRITTEN summary", "gpt-test-mini"]);
+    expect(await w.row("ok")).toMatchObject({ degraded: false, attempts: 0 });
+  });
+
   test("a non-retryable fallback (no_context is not in the set) is never degraded", async () => {
     const w = await world();
     await w.session("nc", 2);
