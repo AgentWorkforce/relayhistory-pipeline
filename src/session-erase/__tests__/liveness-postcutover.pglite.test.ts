@@ -151,7 +151,8 @@ test("fresh N, revised N+1 and N+2 after an unrelated erase: Bob and Referee pub
   // An UNRELATED session is erased: its fence commits and the writer epoch advances.
   await pg.query(`INSERT INTO sessions.session_index(org_id,workspace_id,harness,session_id,machine_id,user_id,created_at,last_activity_at,
     storage_provider,bucket,manifest_key,content_sha256,raw_format,trace_id) VALUES($1,$2,$3,'other',$4,'user',now(),now(),'s3','bucket',
-    'k-other',decode(repeat('cd',32),'hex'),'jsonl',$5)`, [ORG, WS, SRC, MACHINE, TRACE]);
+    $6,decode(repeat('cd',32),'hex'),'jsonl',$5)`, [ORG, WS, SRC, MACHINE, TRACE,
+    `96bulls/${ORG}/v1/ws=${WS}/m=${MACHINE}/h=${SRC}/d=2026/10/29/s=other/manifest.json`]);
   await pg.exec("SET ROLE bulls96_session_ingest");
   try {
     await pg.query("SELECT sessions.ingest_operator_runtime_begin($1,$2,$3,'other',$4,'user','operator','bucket','96bulls',$5)",
