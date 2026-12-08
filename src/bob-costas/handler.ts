@@ -698,13 +698,16 @@ async function publishOutcome(
         // The same deadline inside the write: once it passes (or the sibling is abandoned) the conditional-write
         // loop makes no further store call, so it never replaces another job's object outside the lock.
         ...(until ? { cancel: until } : {}),
+        // A sibling only creates: it never dispatches an If-Match replacement of an object at the stable key (a
+        // PUT that could land after its deadline, under a live pointer). The kind's own delivery replaces it.
+        ...(until ? { createOnly: true } : {}),
       });
       const written = until ? await until.race(write) : await write;
       // A sibling's object write that returned after its deadline: no upsert and no commit follow.
       if (until) until.check();
       if (written.outcome !== "written") {
         await tx.query("ROLLBACK");
-        return { status: "skipped", reason: "stale_revision" };
+        return { status: "skipped", reason: written.outcome === "exists" ? "summary_object_exists" : "stale_revision" };
       }
       published = { sha256: written.sha256, keyId: written.keyId };
     } else {
@@ -895,9 +898,11 @@ export const SIBLING_PUBLISH_RESERVE_MS = 20_000;
  *
  * What an abandoned await may still do after the delivery returns: a model call finishes into nothing; a statement
  * on a closed connection never commits; an object PUT already sent may still land, as an orphan with no pointer.
- * An orphan is never reused: every shared-read publish (sibling, or a delivery with the flag on) replaces the
- * object at its key with its own completion (writeSummaryObject reuse: false), so the object, the row and the
- * directory always carry the same completion.
+ * The sibling only creates (writeSummaryObject createOnly): where any object is already at the key (a published
+ * summary a live pointer references, or an orphan), it writes nothing and skips (summary_object_exists), so it never
+ * dispatches an If-Match replacement that could land after its deadline. The kind's own delivery replaces that object
+ * synchronously under its lock, never reusing one of another completion (reuse: false), so the object, the row and
+ * the directory always carry the same completion.
  */
 async function publishSibling(
   kind: SummaryKind,

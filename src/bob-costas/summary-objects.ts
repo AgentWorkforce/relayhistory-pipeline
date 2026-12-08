@@ -209,7 +209,13 @@ export async function writeSummaryObject(args: {
    * is gone the loop makes no further store call and never captures a new object version. Absent: unchanged.
    */
   cancel?: { signal: AbortSignal; check(): void };
-}): Promise<WrittenSummary | { outcome: "stale"; storedRevision: number }> {
+  /**
+   * Create only (a shared-read sibling): write only where no object exists (If-None-Match), never replace one.
+   * Any object at the key, a published summary a live pointer references or an orphan, is left as it is and the
+   * write returns `exists`; its replacement is left to the kind's own delivery, synchronous under its lock.
+   */
+  createOnly?: boolean;
+}): Promise<WrittenSummary | { outcome: "stale"; storedRevision: number } | { outcome: "exists" }> {
   const { store, record } = args;
   if (record.revision !== args.current.revision)
     return { outcome: "stale", storedRevision: args.current.revision };
@@ -228,6 +234,7 @@ export async function writeSummaryObject(args: {
       throw storeError(err);
     }
     checkpoint();
+    if (args.createOnly && head) return { outcome: "exists" };
     const keyId = head?.metadata[META_SUMMARY_KEY_ID];
     // 96bulls deviation: the current key is resolved before the reuse check, and
     // an object is reused only if it is already under that key, so a key

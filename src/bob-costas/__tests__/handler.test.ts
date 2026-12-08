@@ -805,7 +805,7 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
     const text = opts.chunk ?? JSON.stringify({ type: "user", message: { role: "user", content: "PLANTED-PROMPT fix the build" } }) + "\n";
     await fs.put(chunkKey, zstdCompressSync(Buffer.from(text)));
     const reads = { chunks: 0 };
-    let onPut: ((key: string) => Promise<void> | void) | null = null;
+    let onPut: ((key: string, opts?: Record<string, unknown>) => Promise<void> | void) | null = null;
     // A backend that commits a PUT whatever its abort signal says (S3 may have committed the bytes already).
     let ignoreSignal = false;
     const heads: string[] = [];
@@ -819,7 +819,7 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
           };
         if (key === "put")
           return async (k: unknown, body: unknown, opts?: Record<string, unknown>) => {
-            await onPut?.(String(k));
+            await onPut?.(String(k), opts);
             const sent = ignoreSignal && opts ? { ...opts, signal: undefined } : opts;
             return (value as (...a: unknown[]) => unknown).call(target, k, body, sent);
           };
@@ -1158,6 +1158,53 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
     expect(putAt).toBeGreaterThan(0);
     expect(f.queries.slice(putAt).map((q) => q.text)).toEqual(["ROLLBACK"]);
     expect((await f.rows()).map((r) => r.kind)).toEqual(["short"]);
+  }, 30_000);
+
+  it("a create-only sibling still publishes into an empty key, with If-None-Match and never If-Match (HOLD 0ec1135c)", async () => {
+    const f = await fixture();
+    const sent: Record<string, unknown>[] = [];
+    f.setOnPut((key, opts) => { if (key === LONG_KEY) sent.push(opts ?? {}); });
+    expect(await f.handler("short", on)(message, recorder)).toBeUndefined();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ ifNoneMatch: true });
+    expect(sent[0]!.ifMatch).toBeUndefined();
+    expect((await f.rows()).map((r) => [r.kind, r.status])).toEqual([["long", "ready"], ["short", "ready"]]);
+    expect((await f.open("long"))?.summary).toContain("PLANTED-PROMPT");
+  }, 30_000);
+
+  it("a sibling never replaces a published summary: with a live revision-2 pointer the revision-3 sibling issues no PUT, and the dedicated delivery replaces it (HOLD 0ec1135c)", async () => {
+    const f = await fixture();
+    const m3 = { ...f.m, revision: 3, raw: { ...f.m.raw, content_sha256: "3".repeat(64) } };
+    // Short revision 2 is published, and its object authenticates.
+    expect(await f.handler("short", on)(message, recorder)).toBeUndefined();
+    const r2 = (await f.row("short"))!;
+    const opens2 = () => readSummaryObject({
+      store: f.fs, keyring: f.keyring, ids: { orgId: "o", workspaceId: "w" },
+      key: String(r2.object_key), sha256: String(r2.object_sha256), kind: "short", revision: 2,
+    });
+    expect((await opens2())?.summary).toContain("PLANTED-PROMPT");
+    expect(f.calls.map((x) => x.kind)).toEqual(["short", "long"]);
+    // Long revision 3 with sharing on: its sibling short build finds the object at the key and issues no PUT (a held
+    // one could never be released, since none is sent).
+    const shortPuts: Record<string, unknown>[] = [];
+    f.setOnPut((key, opts) => { if (key === SHORT_KEY) shortPuts.push(opts ?? {}); });
+    expect(await f.handler("long", on, m3)(message, recorder)).toBeUndefined();
+    expect(f.calls.map((x) => x.kind)).toEqual(["short", "long", "long", "short"]);
+    expect(shortPuts).toEqual([]);
+    expect(Number((await f.row("long"))!.revision)).toBe(3);
+    expect(await f.row("short")).toEqual(r2);
+    expect((await opens2())?.summary).toContain("PLANTED-PROMPT");
+    // A revision-2 short delivery still reads its current object (no summary_object_integrity).
+    expect(await f.handler("short", on)(message, recorder)).toEqual({ status: "skipped", reason: "summary_current" });
+    // The dedicated short delivery for revision 3 replaces the object, synchronously under its own lock.
+    expect(await f.handler("short", on, m3)(message, recorder)).toBeUndefined();
+    expect(shortPuts).toHaveLength(1);
+    expect(shortPuts[0]!.ifMatch).toBeDefined();
+    const r3 = (await f.row("short"))!;
+    expect([r3.status, Number(r3.revision), r3.content_sha256]).toEqual(["ready", 3, m3.raw.content_sha256]);
+    expect((await f.open("short"))?.summary).toContain("PLANTED-PROMPT");
+    expect(await opens2()).toBeNull();
+    expect(await f.handler("short", on, m3)(message, recorder)).toEqual({ status: "skipped", reason: "summary_current" });
   }, 30_000);
 
   it("a held sibling PUT released after the dedicated job committed never replaces its object: the write loop stops at the deadline (HOLD ac951f88)", async () => {
