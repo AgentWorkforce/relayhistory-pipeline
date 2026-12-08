@@ -372,6 +372,22 @@ export async function errorBody(response: Response): Promise<string> {
   }
 }
 
+/**
+ * A SUCCESSFUL response's body as text. A body that fails mid-read (a reset after the headers) is `transient`, with its
+ * closed transport cause, like a request that fails before them. Check `res.ok` first: an error status must be mapped
+ * from the status (errorBody is best-effort), never lost to a reset in its error body.
+ */
+export async function responseText(backend: string, key: string, res: Response): Promise<string> {
+  try {
+    return await res.text();
+  } catch (cause) {
+    throw new ObjectStoreError("transient", backend, `${key}: response body failed`, {
+      cause,
+      transportCause: storeTransportCause(cause),
+    });
+  }
+}
+
 /** Wrap `fetch` so network failures are `transient`. */
 export async function send(
   backend: string,

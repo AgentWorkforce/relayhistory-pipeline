@@ -1682,3 +1682,29 @@ test("read retry (review HOLD d7dc700f): when both buckets of a routed LIST fail
   await expect(markerRetryingReadStore(ledgerRoutedStore(m2.store, l2.store, ROOT), fast, c2).list(prefix)).resolves.toMatchObject({ items: [] });
   expect([m2.calls(), l2.calls(), c2.retries]).toEqual([2, 2, 1]);
 });
+
+
+test("read retry (review HOLD c967bdc9): through the REAL S3 adapter, a 403/404 LIST whose error body resets is refused at once; a truncated 200/503 is retried", async () => {
+  const { createS3Store } = await import("../../shared/vendor.ts");
+  const fast = { attempts: 5, baseMs: 200, maxMs: 5_000, sleep: async () => {} };
+  const reset = () => Object.assign(new TypeError("terminated"), { cause: Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }) });
+  const truncated = (status: number, chunk: string) => new Response(new ReadableStream<Uint8Array>({
+    start(c) { c.enqueue(new TextEncoder().encode(chunk)); }, pull(c) { c.error(reset()); } }), { status });
+  const ok = () => new Response("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>", { status: 200 });
+  const run = async (first: () => Response) => {
+    let calls = 0;
+    const s3 = createS3Store({ bucket: "b", region: "us-east-1", endpoint: "http://localhost:1", credentials: { accessKeyId: "k", secretAccessKey: "s" },
+      fetch: (async () => (++calls === 1 ? first() : ok())) as typeof fetch }) as unknown as ObjectStore;
+    const counter = { retries: 0 };
+    const out = await markerRetryingReadStore(s3, fast, counter).list(objectKey(`${ROOT}/.admission-inbox/${ORG1}`)).then((p) => p, (e) => e);
+    return { out, calls, retries: counter.retries };
+  };
+  for (const [status, code] of [[403, "unauthorized"], [404, "not_found"]] as const) {
+    const r = await run(() => truncated(status, "<Error><Code>X"));
+    expect([r.out?.code, r.out?.status, r.calls, r.retries]).toEqual([code, status, 1, 0]);
+  }
+  for (const status of [200, 503]) {
+    const r = await run(() => truncated(status, "<ListBucketResult><Contents>"));
+    expect([r.out?.items, r.calls, r.retries]).toEqual([[], 2, 1]);
+  }
+});

@@ -14,6 +14,7 @@ import {
   type PutMode,
   type Provider,
   type Transport,
+  responseText,
 } from "./core.js";
 import {
   encodeKeyPath,
@@ -228,8 +229,9 @@ class AzureTransport implements Transport {
     url.searchParams.set("maxresults", String(pageSize));
     if (cursor) url.searchParams.set("marker", cursor);
     const res = await this.#request(prefix, "GET", url, new Headers());
-    const text = await res.text();
-    if (!res.ok) throw errorForStatus(BACKEND, prefix, res.status, text);
+    // The status first: a 403/404 whose error body resets must still be that status, not a retryable reset.
+    if (!res.ok) throw errorForStatus(BACKEND, prefix, res.status, await errorBody(res));
+    const text = await responseText(BACKEND, prefix, res);
     const items: ObjectMeta[] = xmlElements(text, "Blob").map((b) => ({
       key: (xmlText(b, "Name") ?? "") as ObjectKey,
       size: Number(xmlText(b, "Content-Length") ?? 0),
