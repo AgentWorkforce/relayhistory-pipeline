@@ -288,6 +288,9 @@ describe("G4-only schema: the post-G4 objects are absent", () => {
       // column or grant.
       "20261208000000_buffered_gc_defer_over_budget.sql",
       "20261208010000_work_group_hosted_evidence.sql",
+      // Runtime-only hosted-evidence catch-up and its activation heartbeat are post-G4 derived work only.
+      "20261208011000_work_group_evidence_catch_up.sql",
+      "20261208012000_work_group_evidence_bootstrap_activation.sql",
     ]);
     expect(() => migrationFiles(REPO_ROOT, "20261105043800_typo.sql")).toThrow(/names no migration/);
     expect(OBJECTS.newFunctions.length).toBeGreaterThan(30);
