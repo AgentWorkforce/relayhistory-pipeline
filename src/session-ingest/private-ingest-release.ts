@@ -105,7 +105,7 @@ export function privateIngestReleaseInputs(env: Record<string, string | undefine
 const COMMON_PROFILE = {
   acceptanceMode: "buffered",
   accountId: PRIVATE_INGEST_RELEASE.accountId,
-  expectedGeneration: "7d7a395fc9c18f0b2b98958062981c3f2286acf047a62f013af65bcdb41ce88b",
+  expectedGeneration: "6d6890ecf5631132b8fcead6f555fb1c5a5c3430a5dd8de79f0f2ad5ffa7a0e4",
   hyperdriveId: "0fcc0265e96f43a39976b5aa4263f4a6",
   secretsStoreId: "59e0dcc52f0a4bd7863730548299fb2f",
   maxPerUser: 4,
@@ -216,6 +216,12 @@ const COMMON_PROFILE = {
  * Re-pin before the H+H2 deploy if the release target moves again (a later migration changes H2): `to` here and overlapGeneration in config/cloudflare/private-ingest-production.json, one line each;
  * the tests derive H2 from the tracked profile. After the H+H2 deploy a re-pin needs the H+H2 -> H rollback
  * deploy first, because a {7d7a395f..., H2'} contract does not admit a live {7d7a395f..., H2} Worker.
+ * Done: the H+H2 deploy at 93f2b2df (baseline-drain-overlap, 2026-12-08 00:05Z), the guarded apply
+ * (PASS at H2 00:38:50Z) and the rebind (1325/1325 at H2, window closed) made H2 = 6d6890ec... live. This
+ * is lifecycle step (2) of the H -> H2 window: deploy H2-only at the same baseline phase while keeping
+ * the pair solely to authorize the H+H2 -> H2 transition (a dormant contract would refuse the live
+ * {H, H2} accept set). The next reviewed source change sets the pair for the following window, or null,
+ * only after the live Worker reads back exactly H2.
  */
 export const PRIVATE_INGEST_OVERLAP: PrivateIngestOverlap | null = {
   from: "7d7a395fc9c18f0b2b98958062981c3f2286acf047a62f013af65bcdb41ce88b",
