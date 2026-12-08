@@ -115,6 +115,12 @@ export interface EraseStepOptions {
   exactKey?: string;
   budget?: EraseBudget;
   now?: () => number;
+  /**
+   * The caller's per-request gate (a BeforeFetch): passed to EVERY provider request this step sends (each page and each
+   * single version DELETE), and checked synchronously immediately before that request is dispatched, after all of its
+   * preparation. A request whose armed per-request deadline does not fit the time it returns is refused unsent.
+   */
+  requestGate?: BeforeFetch;
 }
 export type EraseStepResult =
   | { status: "incomplete"; checkpoint: EraseCheckpoint; deleted: number; listed: number; reason: "versions" | "pages" | "deadline" }
@@ -128,7 +134,7 @@ export interface PagedEraser {
    * A fresh, strict, full traversal from the start: erased only when zero selected versions
    * remain. With `exactKey`, the traversal covers exactly that key's versions (see EraseStepOptions).
    */
-  verifyErased(prefix: string, opts: { select?: (v: ListedVersion) => boolean; authorize: () => Promise<void>; budget?: EraseBudget; now?: () => number; exactKey?: string }): Promise<ErasedProof>;
+  verifyErased(prefix: string, opts: { select?: (v: ListedVersion) => boolean; authorize: () => Promise<void>; budget?: EraseBudget; now?: () => number; exactKey?: string; requestGate?: BeforeFetch }): Promise<ErasedProof>;
 }
 export const ERASE_RUN_MAX_VERSIONS = 10_000;
 export const ERASE_RUN_MAX_PAGES = 100;
@@ -137,7 +143,7 @@ const MAX_CURSOR_RESTARTS = 3;
 /** One strict inventory page; when truncated, nextKey/nextVersion name its last entry. */
 export interface StrictPage { entries: ListedVersion[]; truncated: boolean; nextKey?: string; nextVersion?: string }
 /** One bounded provider listing after (keyMarker[, versionMarker]) under `prefix`. */
-export type PageFetcher = (prefix: string, keyMarker?: string, versionMarker?: string) => Promise<StrictPage>;
+export type PageFetcher = (prefix: string, keyMarker?: string, versionMarker?: string, gate?: BeforeFetch) => Promise<StrictPage>;
 const cmpC = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
 /**
@@ -207,7 +213,7 @@ function cutToKey(page: StrictPage, exact: string | null): StrictPage {
  * `bucket` is the checkpoint binding label, `fetchPage` one strict page, `removeExact` the
  * exact-identity deletes of one page's selected entries.
  */
-export function createPagedEraser(bucket: string, fetchPage: PageFetcher, removeExact: (list: ListedVersion[]) => Promise<number>): PagedEraser {
+export function createPagedEraser(bucket: string, fetchPage: PageFetcher, removeExact: (list: ListedVersion[], gate?: BeforeFetch) => Promise<number>): PagedEraser {
   return {
     async eraseStep(prefix, opts) {
       if (!prefix.endsWith("/")) throw coded("erasure_prefix_shape", "a prefix ends in /");
@@ -229,7 +235,7 @@ export function createPagedEraser(bucket: string, fetchPage: PageFetcher, remove
         const keyMarker = inKey ? inKey.key : afterKey ?? undefined, versionMarker = inKey?.versionId;
         let page: StrictPage;
         try {
-          page = await fetchPage(listPrefix, keyMarker, versionMarker);
+          page = await fetchPage(listPrefix, keyMarker, versionMarker, opts.requestGate);
         } catch (e) {
           // A provider that rejects its own in-key marker (the marker version was deleted):
           // reconcile from the last completed key, inside this bounded run; never guess a marker.
@@ -248,7 +254,7 @@ export function createPagedEraser(bucket: string, fetchPage: PageFetcher, remove
           await opts.authorize();
           assertUnderPrefix(prefix, doomed);
           if (opts.beforeDelete) await opts.beforeDelete(doomed);
-          deleted += await removeExact(doomed);
+          deleted += await removeExact(doomed, opts.requestGate);
           for (const v of doomed) gone.add(JSON.stringify([v.key, v.versionId]));
         }
         if (!page.truncated) return { status: "traversed", deleted, listed };
@@ -273,7 +279,7 @@ export function createPagedEraser(bucket: string, fetchPage: PageFetcher, remove
       const cursors = new Set<string>();
       for (;;) {
         if (now() >= budget.deadlineAt || pages >= budget.pages || listed >= budget.versions) return { status: "pending", reason: "budget", remaining, listed };
-        const listedPage = await fetchPage(listPrefix, keyMarker, versionMarker);
+        const listedPage = await fetchPage(listPrefix, keyMarker, versionMarker, opts.requestGate);
         pages++;
         checkPage(listPrefix, listedPage, keyMarker, versionMarker, exact !== null);
         const page = cutToKey(listedPage, exact);
@@ -545,6 +551,8 @@ export interface ConditionalPutOptions {
   contentType: string;
   /** Metadata names `[a-z][a-z0-9-]*`, values printable ASCII: ids and constants only, never content. */
   metadata: Readonly<Record<string, string>>;
+  /** The caller's per-request gate, checked immediately before the PUT is dispatched (refused unsent otherwise). */
+  beforeFetch?: BeforeFetch;
 }
 export function isConditionalPutter(e: unknown): e is ConditionalPutter {
   return !!e && typeof (e as ConditionalPutter).putObjectConditional === "function";
@@ -562,7 +570,7 @@ export function assertConditionalPut(key: string, opts: ConditionalPutOptions): 
 export function createS3Eraser(cfg: S3EraserConfig): Eraser & PreservedVersionEraser & PagedEraser & LiveObjectProbe & ReceiptFence & ConditionalPutter
   & { bucketEncryption(): Promise<EncryptionRead> } {
   const { url, request, fetchPage, strictPage, versions, deadlineMs } = s3Core(cfg, "eraser");
-  async function remove(list: Version[]): Promise<number> {
+  async function remove(list: Version[], gate?: BeforeFetch): Promise<number> {
     if (list.some((v) => v.key.split("/").some((seg) => seg === "." || seg === "..")))
       throw coded("erasure_key_shape", "a key with a dot segment would be normalized away");
     // Manifests first, so no reader finds a manifest whose chunks are gone.
@@ -570,13 +578,14 @@ export function createS3Eraser(cfg: S3EraserConfig): Eraser & PreservedVersionEr
     for (const v of list) {
       const u = url(v.key);
       u.searchParams.set("versionId", v.versionId);
-      await request("DELETE", u);
+      // Each DELETE is gated on its own, immediately before dispatch (never once per page).
+      await request("DELETE", u, [], gate);
     }
     return list.length;
   }
 
-  const paged = createPagedEraser(cfg.bucket, (prefix, k, v) => fetchPage(prefix, k, v), (list) =>
-    remove(list.map((v) => ({ key: v.key, versionId: v.versionId, latest: v.latest, deleteMarker: v.deleteMarker }))));
+  const paged = createPagedEraser(cfg.bucket, (prefix, k, v, gate) => fetchPage(prefix, k, v, true, gate), (list, gate) =>
+    remove(list.map((v) => ({ key: v.key, versionId: v.versionId, latest: v.latest, deleteMarker: v.deleteMarker })), gate));
   return {
     eraseStep: paged.eraseStep,
     verifyErased: paged.verifyErased,
@@ -647,7 +656,7 @@ export function createS3Eraser(cfg: S3EraserConfig): Eraser & PreservedVersionEr
       for (const [k, v] of Object.entries(opts.metadata)) headers[`x-amz-meta-${k}`] = v;
       if ("ifNoneMatch" in opts.condition) headers["if-none-match"] = "*";
       else headers["if-match"] = `"${opts.condition.ifMatch.replace(/^"|"$/g, "")}"`;
-      const res = await request("PUT", url(key), [409, 412], undefined, undefined, { headers, body });
+      const res = await request("PUT", url(key), [409, 412], opts.beforeFetch, undefined, { headers, body });
       await res.body?.cancel().catch(() => {});
       if (res.status === 409 || res.status === 412) return { status: "conflict" as const };
       const versionId = res.headers.get("x-amz-version-id");

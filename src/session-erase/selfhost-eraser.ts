@@ -27,7 +27,7 @@
  */
 import { createHash } from "node:crypto";
 import { parseUploadGenerationPrefix } from "../../packages/object-store/src/layout.ts";
-import type { ConditionalPutter, EraseCheckpoint, LifecycleRead, ListedVersion, PagedEraser } from "../migration/neon-s3-erasure/eraser.ts";
+import type { BeforeFetch, ConditionalPutter, EraseCheckpoint, LifecycleRead, ListedVersion, PagedEraser } from "../migration/neon-s3-erasure/eraser.ts";
 import { layoutComponent } from "../shared/layout-component.ts";
 import { newSummarySentinelBody, SUMMARY_SENTINEL_CONTENT_TYPE, SUMMARY_SENTINEL_META, SUMMARY_SENTINEL_META_VALUE, summarySentinelKeys } from "./summary-sentinel.ts";
 
@@ -84,6 +84,13 @@ export interface SessionEraseBytesRequest {
 }
 
 export interface SessionEraseBytesOptions {
+  /**
+   * The caller's per-request gate (review R3): passed to EVERY provider request of this run (each listing page, each
+   * single version DELETE, each sentinel PUT) and checked synchronously immediately before that request is sent. It
+   * returns the milliseconds left to the caller's absolute deadline; a request whose armed deadline does not fit is
+   * refused unsent. Absent: unchanged behaviour.
+   */
+  requestGate?: BeforeFetch;
   keyRoot: string;
   /** The eraser's bucket (checked against each location's `bucket`; on Azure, the container). */
   bucket: string;
@@ -567,12 +574,13 @@ async function executeTargets(eraser: PagedEraser, key: SessionEraseKey, targets
   const sentinels = dryRun ? undefined : opts.summarySentinels;
   if (sentinels) {
     await sentinels.preflight?.();
-    const dirs = await sessionDirs(eraser, key, targets, { authorize, now, maxRuns }, opts.knownSessionDirs ?? []);
+    const gateCtx = opts.requestGate ? { requestGate: opts.requestGate } : {};
+    const dirs = await sessionDirs(eraser, key, targets, { authorize, now, maxRuns, ...gateCtx }, opts.knownSessionDirs ?? []);
     // ONE directory at a time (review R2): each directory's fence holds a dedicated lock transaction, and the
     // authorize/lease RPCs inside it need another pool connection; `width` concurrent lock transactions could take
     // every connection and starve authorization.
     await pool(dirs, 1, async (dir) => {
-      if (!await fenceSummaryDir(eraser, sentinels, targets, dir, pinned, { authorize, now, maxRuns, settled, scope: (suffix) => `${scopeOf(key, { kind: "transcript", prefix: dir })}:${suffix}`,
+      if (!await fenceSummaryDir(eraser, sentinels, targets, dir, pinned, { authorize, now, maxRuns, settled, ...gateCtx, scope: (suffix) => `${scopeOf(key, { kind: "transcript", prefix: dir })}:${suffix}`,
         deleted: (n, keysDeleted) => { versions += n; for (const k of keysDeleted) keys.transcript.add(k); } })) unsettledDirs++;
     });
   }
@@ -601,7 +609,7 @@ async function executeTargets(eraser: PagedEraser, key: SessionEraseKey, targets
     for (let r = 0; r < maxRuns; r++) {
       if (stopped()) return; // a sibling lane failed: the pool rethrows its error
       const res = await eraser.eraseStep(t.prefix, {
-        scope: scopeOf(key, t), checkpoint, select, authorize, now,
+        scope: scopeOf(key, t), checkpoint, select, authorize, now, ...(opts.requestGate ? { requestGate: opts.requestGate } : {}),
         ...(t.exactKey !== undefined ? { exactKey: t.exactKey } : {}),
         beforeDelete: async (doomed) => {
           assertAllowed(targets, doomed.map((v) => v.key));
@@ -645,7 +653,7 @@ async function executeTargets(eraser: PagedEraser, key: SessionEraseKey, targets
         let found = 0;
         for (let r = 0; r < maxRuns; r++) {
           const proof = await eraser.eraseStep(t.prefix, {
-            scope: `${scopeOf(key, t)}:verify`, checkpoint, authorize, now,
+            scope: `${scopeOf(key, t)}:verify`, checkpoint, authorize, now, ...(opts.requestGate ? { requestGate: opts.requestGate } : {}),
             select: (v) => { if (matchesTarget(t, v.key) && !accept(v)) found++; return false; },
           });
           if (found > 0 && !pinned.size) { remaining += found; return; }
@@ -656,7 +664,8 @@ async function executeTargets(eraser: PagedEraser, key: SessionEraseKey, targets
         pendingBudget++;
         return;
       }
-      const proof = await eraser.verifyErased(t.prefix, { authorize, now, ...(t.exactKey !== undefined ? { exactKey: t.exactKey } : {}) });
+      const proof = await eraser.verifyErased(t.prefix, { authorize, now, ...(t.exactKey !== undefined ? { exactKey: t.exactKey } : {}),
+        ...(opts.requestGate ? { requestGate: opts.requestGate } : {}) });
       if (proof.status === "pending") {
         if (proof.reason === "budget") pendingBudget++;
         remaining += proof.remaining;
@@ -692,6 +701,7 @@ async function executeTargets(eraser: PagedEraser, key: SessionEraseKey, targets
 
 interface SentinelCtx {
   authorize: () => Promise<void>;
+  requestGate?: BeforeFetch;
   now: () => number;
   maxRuns: number;
 }
@@ -703,6 +713,7 @@ async function listAll(eraser: PagedEraser, prefix: string, scope: string, ctx: 
   for (let r = 0; r < ctx.maxRuns; r++) {
     const res = await eraser.eraseStep(prefix, {
       scope, checkpoint, authorize: ctx.authorize, now: ctx.now, ...(exactKey !== undefined ? { exactKey } : {}),
+      ...(ctx.requestGate ? { requestGate: ctx.requestGate } : {}),
       select: (v) => { if (exactKey === undefined || v.key === exactKey) out.push(v); return false; },
     });
     if (res.status === "traversed") {
@@ -782,6 +793,7 @@ async function fenceSummaryDir(eraser: PagedEraser, port: SummarySentinelPort, t
       for (let r = 0; r < ctx.maxRuns && !traversed; r++) {
         const res = await eraser.eraseStep(dir, {
           scope: ctx.scope(`sentinel-purge:${round}`), checkpoint, authorize: ctx.authorize, now: ctx.now,
+          ...(ctx.requestGate ? { requestGate: ctx.requestGate } : {}),
           select: (v) => v.key.startsWith(dir) && !isKept(v) && ctx.settled(v),
           beforeDelete: async (doomed) => {
             assertAllowed(targets, doomed.map((v) => v.key));
@@ -819,6 +831,7 @@ async function installSentinel(eraser: PagedEraser, store: ConditionalPutter, di
     await ctx.authorize();
     const put = await store.putObjectConditional(key, newSummarySentinelBody(), {
       condition: condition!, contentType: SUMMARY_SENTINEL_CONTENT_TYPE, metadata: { [SUMMARY_SENTINEL_META]: SUMMARY_SENTINEL_META_VALUE },
+      ...(ctx.requestGate ? { beforeFetch: ctx.requestGate } : {}),
     });
     if (put.status === "written") return put.versionId;
     // 409/412: the key changed between the listing and the put. Never proof of anything: list and decide again.

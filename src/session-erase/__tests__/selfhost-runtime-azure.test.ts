@@ -180,7 +180,7 @@ test("the erase worker over the gate: a refusing probe leaves the receipt failed
   const steps: string[] = [];
   let purged = 0, claims = 0;
   const ledger = {
-    admission: async () => "preexisting" as const, recordUnverified: async () => {}, sweepClaim: async () => null, sweepSettle: async () => {}, sweepAuthorize: async () => true, next: async () => (claims++ < 1 ? work : null), authorize: async () => true,
+    admission: async () => "preexisting" as const, recordUnverified: async () => {}, sweepClaim: async () => null, sweepSettle: async () => {}, sweepAuthorize: async () => 600_000, next: async () => (claims++ < 1 ? work : null), authorize: async () => true,
     step: async (_w: unknown, _l: unknown, artifact: string, state: string, _n: number, code?: string) => { steps.push([artifact, state, code ?? ""].join(":")); },
     purge: async () => { purged++; }, release: async () => {},
   };

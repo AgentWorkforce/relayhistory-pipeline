@@ -449,20 +449,22 @@ BEGIN
   RETURN NULL;
 END $sweep_claim$;
 
--- The sweep pass authority, on the database clock (review R3): true only while this lease still holds the pass with
--- at least one minute left, and at least one minute before the immutable hard stop. The runtime calls it before every
--- unit of byte or search work, so a delayed claim response or a slow store call can never work past the lease.
+-- The sweep pass authority, on the database clock (review R3): the milliseconds this lease may still be used,
+-- measured NOW on the database clock, less a one-minute margin, capped by the immutable hard stop; 0 when the lease is
+-- not held (foreign, settled, failed) or under that margin. The runtime calls it before every unit of work and bounds
+-- every later provider request by (its own send time + this value), so a delayed reply can only shorten the window.
 CREATE FUNCTION sessions.ingest_operator_sweep_authorize(p_org text,p_ws text,p_source text,p_session text,p_pass integer,
-  p_lease uuid) RETURNS boolean
+  p_lease uuid) RETURNS bigint
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $sweep_authorize$
-DECLARE v_now timestamptz := clock_timestamp();
+DECLARE v_now timestamptz := clock_timestamp();v_until timestamptz;
 BEGIN
   PERFORM sessions.ingest_require_role('bulls96_session_ingest');
-  IF p_lease IS NULL THEN RETURN false; END IF;
-  RETURN EXISTS(SELECT 1 FROM sessions.session_erasure_sweeps
+  IF p_lease IS NULL THEN RETURN 0; END IF;
+  SELECT least(lease_until, hard_stop_at) INTO v_until FROM sessions.session_erasure_sweeps
     WHERE org_id=p_org AND workspace_id=p_ws AND source=p_source AND session_id=p_session AND pass_no=p_pass
-      AND lease_id=p_lease AND done_at IS NULL AND failed_at IS NULL
-      AND lease_until > v_now + interval '1 minute' AND hard_stop_at > v_now + interval '1 minute');
+      AND lease_id=p_lease AND done_at IS NULL AND failed_at IS NULL;
+  IF v_until IS NULL THEN RETURN 0; END IF;
+  RETURN greatest(0, floor(extract(epoch FROM (v_until - v_now - interval '1 minute')) * 1000))::bigint;
 END $sweep_authorize$;
 
 CREATE FUNCTION sessions.ingest_operator_sweep_settle(p_org text,p_ws text,p_source text,p_session text,p_pass integer,

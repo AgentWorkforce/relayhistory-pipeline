@@ -26,7 +26,7 @@ BEGIN
     FROM sessions.__96bulls_migrations
    WHERE name = 'upstream:20261208030000_operator_erase_unverified_receipts.sql'
    FOR UPDATE;
-  IF NOT FOUND OR v_sha <> '65249da897cbb0199652afea5d85dfa80aab4ab42455149b9d4434267cb5536b' THEN
+  IF NOT FOUND OR v_sha <> '32052f122f8115c6c7a09cf09bd2c85bc6e0b4825c0a9cbf53c86a4c2f8c0964' THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='operator erase unverified receipts: own applied checksum required';
   END IF;
   LOCK TABLE sessions.operator_erase_install_mode, sessions.session_erasure_receipts, sessions.session_erasure_events,
@@ -93,5 +93,5 @@ ALTER TABLE sessions.session_erasure_receipts
 
 DELETE FROM sessions.__96bulls_migrations
  WHERE name = 'upstream:20261208030000_operator_erase_unverified_receipts.sql'
-   AND sha256 = '65249da897cbb0199652afea5d85dfa80aab4ab42455149b9d4434267cb5536b';
+   AND sha256 = '32052f122f8115c6c7a09cf09bd2c85bc6e0b4825c0a9cbf53c86a4c2f8c0964';
 COMMIT;

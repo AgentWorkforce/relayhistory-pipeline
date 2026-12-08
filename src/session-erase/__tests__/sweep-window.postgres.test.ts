@@ -63,8 +63,8 @@ describe.skipIf(!url)("sweep window on the database clock (review R3)", () => {
       // (b) The claim returns the SERVER lease expiry, capped at the hard stop.
       expect(Date.parse(pass.leaseUntil)).toBeLessThanOrEqual(Date.parse(pass.hardStopAt));
       // (b) Authority is false once under a minute is left on the lease/window (here: 4 s), whatever local clocks say.
-      expect(await rpc(w, "ingest_operator_sweep_authorize", [ORG, WS, SRC, "s-1", 1, lease])).toBe(false);
-      expect(await rpc(w, "ingest_operator_sweep_authorize", [ORG, WS, SRC, "s-1", 1, crypto.randomUUID()])).toBe(false);
+      expect(await rpc(w, "ingest_operator_sweep_authorize", [ORG, WS, SRC, "s-1", 1, lease])).toBe("0");
+      expect(await rpc(w, "ingest_operator_sweep_authorize", [ORG, WS, SRC, "s-1", 1, crypto.randomUUID()])).toBe("0");
 
       // (a) A blocker holds the sweep row; the settle starts BEFORE the hard stop and waits on it.
       const blocker = await pool.connect(); held.push(blocker);

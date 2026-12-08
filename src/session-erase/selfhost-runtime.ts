@@ -349,7 +349,8 @@ export async function buildSelfhostEraseRuntime(input: {
       // TODO(parent, rev 6): pass `knownSessionDirs` from every session_index manifest_key of the scope (live and
       // tombstoned) once the SQL side exposes them; until then the fenced set is storage discovery only.
       erase: (key, authorize, opts) => gate(() => eraseDiscoveredSessionBytes(eraser, key, { keyRoot: config.keyRoot, bucket: config.bucket, concurrency: config.concurrency,
-        authorize, log: input.log, ...(opts?.summarySentinels ? { summarySentinels } : {}), ...provider })),
+        authorize, log: input.log, ...(opts?.summarySentinels ? { summarySentinels } : {}),
+        ...(opts?.requestGate ? { requestGate: opts.requestGate } : {}), ...provider })),
       stagesAbsent: (key, authorize) => gate(() => stagedObjectsAbsent(eraser, config.keyRoot, key, authorize)),
     },
     async searchLock(work, action) {

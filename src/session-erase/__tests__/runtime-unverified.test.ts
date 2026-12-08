@@ -20,7 +20,7 @@ function worker(mode: "preexisting" | "worker_transition" | "refused", opts: { p
     step: async (_w: unknown, _l: string, artifact: string, state: string) => { calls.push(`${artifact}:${state}`); },
     recordUnverified: async () => { calls.push("recordUnverified"); },
     sweepClaim: async () => { if (claimed) return null; claimed = true; calls.push("sweepClaim"); return opts.pass ?? null; },
-    sweepAuthorize: async () => true, sweepSettle: async (_p: SweepPass, outcome: object) => { calls.push(`sweepSettle:${JSON.stringify(outcome)}`); },
+    sweepAuthorize: async () => 600_000, sweepSettle: async (_p: SweepPass, outcome: object) => { calls.push(`sweepSettle:${JSON.stringify(outcome)}`); },
   } as unknown as EraseLedger;
   const w = sessionEraseWorker({
     ledger, identity,
@@ -66,7 +66,7 @@ test("sweep pass: re-erases the recorded scope, settles with the late-object cou
   // Drive the sweep directly: the erase worker returns false when next() is empty.
   (sweepOnly as unknown as { w: { scan(): Promise<boolean> } }).w = sessionEraseWorker({
     ledger: { admission: async () => "preexisting", next: async () => null, release: async () => {},
-      sweepClaim: async () => pass, sweepAuthorize: async () => true, sweepSettle: async (_p: SweepPass, o: object) => { sweepOnly.calls.push(`sweepSettle:${JSON.stringify(o)}`); } } as unknown as EraseLedger,
+      sweepClaim: async () => pass, sweepAuthorize: async () => 600_000, sweepSettle: async (_p: SweepPass, o: object) => { sweepOnly.calls.push(`sweepSettle:${JSON.stringify(o)}`); } } as unknown as EraseLedger,
     identity,
     bytes: { stagesAbsent: async () => true, erase: async () => { sweepOnly.calls.push("bytes"); return { verified: true, versionsDeleted: 3 } as never; } },
     search: { erase: async () => { sweepOnly.calls.push("search"); } },
@@ -78,7 +78,7 @@ test("sweep pass: re-erases the recorded scope, settles with the late-object cou
   const failing: string[] = [];
   await sessionEraseWorker({
     ledger: { admission: async () => "preexisting", next: async () => null, release: async () => {},
-      sweepClaim: async () => pass, sweepAuthorize: async () => true, sweepSettle: async (_p: SweepPass, o: object) => { failing.push(`sweepSettle:${JSON.stringify(o)}`); } } as unknown as EraseLedger,
+      sweepClaim: async () => pass, sweepAuthorize: async () => 600_000, sweepSettle: async (_p: SweepPass, o: object) => { failing.push(`sweepSettle:${JSON.stringify(o)}`); } } as unknown as EraseLedger,
     identity,
     bytes: { stagesAbsent: async () => true, erase: async () => ({ verified: false, versionsDeleted: 1 }) as never },
     search: { erase: async () => { failing.push("search"); } },
@@ -92,7 +92,7 @@ test("review R3: sweep work never runs past the hard stop (deadline = min(lease,
   await sessionEraseWorker({
     ledger: { admission: async () => "worker_transition", next: async () => null, release: async () => {},
       sweepClaim: async () => ({ ...work, requestId: "r", passNo: 9, leaseToken: "t", hardStopAt: new Date(Date.now() + 30_000).toISOString(), leaseUntil: new Date(Date.now() + 30_000).toISOString() }),
-      sweepAuthorize: async () => true, sweepSettle: async (_p: SweepPass, o: object) => { calls.push(`sweepSettle:${JSON.stringify(o)}`); } } as unknown as EraseLedger,
+      sweepAuthorize: async () => 600_000, sweepSettle: async (_p: SweepPass, o: object) => { calls.push(`sweepSettle:${JSON.stringify(o)}`); } } as unknown as EraseLedger,
     identity,
     bytes: { stagesAbsent: async () => true, erase: async (_k: unknown, authorize: () => Promise<void>) => { await authorize(); calls.push("bytes"); return { verified: true, versionsDeleted: 0 } as never; } },
     search: { erase: async () => { calls.push("search"); } },
@@ -109,7 +109,7 @@ test("review R3: a delayed claim response cannot start work: the SERVER lease (l
         // The claim response arrived late: the server lease it carries is (nearly) over.
         sweepClaim: async () => ({ ...work, requestId: "r", passNo: 3, leaseToken: "t", hardStopAt: new Date(Date.now() + 86_400_000).toISOString(),
           leaseUntil: new Date(Date.now() + (variant === "lease-already-short" ? 30_000 : 15 * 60_000)).toISOString() }),
-        sweepAuthorize: async () => variant !== "db-says-expired",
+        sweepAuthorize: async () => (variant !== "db-says-expired" ? 600_000 : 0),
         sweepSettle: async (_p: SweepPass, o: object) => { calls.push(`sweepSettle:${JSON.stringify(o)}`); } } as unknown as EraseLedger,
       identity,
       bytes: { stagesAbsent: async () => true, erase: async (_k: unknown, authorize: () => Promise<void>) => { await authorize(); calls.push("bytes"); return { verified: true, versionsDeleted: 0 } as never; } },
@@ -125,7 +125,7 @@ test("a sweep pass bound to another store never touches bytes", async () => {
   await sessionEraseWorker({
     ledger: { admission: async () => "preexisting", next: async () => null, release: async () => {},
       sweepClaim: async () => ({ ...work, storeRef: "c".repeat(64), requestId: "r", passNo: 1, leaseToken: "t", hardStopAt: new Date(Date.now() + 86_400_000).toISOString(), leaseUntil: new Date(Date.now() + 15 * 60_000).toISOString() }),
-      sweepAuthorize: async () => true, sweepSettle: async (_p: SweepPass, o: object) => { calls.push(`sweepSettle:${JSON.stringify(o)}`); } } as unknown as EraseLedger,
+      sweepAuthorize: async () => 600_000, sweepSettle: async (_p: SweepPass, o: object) => { calls.push(`sweepSettle:${JSON.stringify(o)}`); } } as unknown as EraseLedger,
     identity,
     bytes: { stagesAbsent: async () => true, erase: async () => { calls.push("bytes"); return { verified: true } as never; } },
     search: { erase: async () => { calls.push("search"); } },

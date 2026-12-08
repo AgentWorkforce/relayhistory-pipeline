@@ -27,8 +27,8 @@ export interface EraseLedger extends SessionEraseService {
   /** Claims one due re-verify sweep pass for this store, or null. */
   sweepClaim(lease: string): Promise<SweepPass | null>;
   sweepSettle(pass: SweepPass, outcome: { lateObjects: number } | { errorCode: string }): Promise<void>;
-  /** The DB-clock authority for a claimed pass: true only while its lease and the window both have a minute left. */
-  sweepAuthorize(pass: SweepPass): Promise<boolean>;
+  /** The DB-clock authority for a claimed pass: milliseconds still usable (lease and window, less a minute); 0 = none. */
+  sweepAuthorize(pass: SweepPass): Promise<number>;
 }
 export interface SweepPass extends EraseWork { requestId: string; passNo: number; leaseToken: string; hardStopAt: string; leaseUntil: string }
 export interface EraseAdmissionPolicy {
@@ -133,7 +133,8 @@ export function sqlEraseLedger(run: SqlRun, configuredIdentity: EraseStoreIdenti
       return { ...pass, storageNamespaceSha256: pass.storageNamespaceSha256 ?? undefined } as SweepPass;
     },
     async sweepAuthorize(pass) {
-      return await call(run, fn.sweepAuthorize, [...params(pass), pass.passNo, pass.leaseToken]) === true;
+      const left = Number(await call(run, fn.sweepAuthorize, [...params(pass), pass.passNo, pass.leaseToken]));
+      return Number.isFinite(left) && left > 0 ? left : 0;
     },
     async sweepSettle(pass, outcome) {
       await call(run, fn.sweepSettle, [...params(pass), pass.passNo, pass.leaseToken, "lateObjects" in outcome ? "done" : "failed",
@@ -176,13 +177,15 @@ export interface EraseBytesPort {
    * `summarySentinels` only for a worker-transition install (review R1): a preexisting (qualified zero-worker) erase
    * runs exactly today's byte erase, with no sentinel preflight, Put or extra store permission.
    */
-  erase(key: EraseKey, authorize: () => Promise<void>, opts?: { summarySentinels: boolean }): Promise<SessionEraseBytesResult>;
+  erase(key: EraseKey, authorize: () => Promise<void>, opts?: { summarySentinels: boolean; requestGate?: () => number }): Promise<SessionEraseBytesResult>;
   /** Absence of mixed-session staged/buffered/inbox payloads must be proven independently. */
   stagesAbsent(key: EraseKey, authorize: () => Promise<void>): Promise<boolean>;
 }
 export interface EraseSearchPort {
   /** Return only after a synchronous, tenant-scoped delete and its verification. */
   erase(key: EraseKey, sessionIds: readonly string[]): Promise<void>;
+  /** The longest one search erase call may take (its request timeout); the sweep requires this much protected time. */
+  readonly maxCallMs?: number;
 }
 /** Relayfacts (20261105062090): deletes the erased sessions' decision evidence and the records
  * it leaves empty. Wired only while SUMMARY_DECISION_RECORDS_ENABLED is "true". */
@@ -293,14 +296,23 @@ export function sessionEraseWorker(options: EraseWorkerOptions) {
     const lease = crypto.randomUUID();
     const pass = await ledger.sweepClaim(lease);
     if (!pass) return false;
-    // Review R3: bound to the SERVER lease, never a fresh local budget (a claim response can arrive late). Locally:
-    // the server's lease expiry and hard stop, each less a minute. Authoritatively: the DB-clock check before every
-    // unit of byte or search work, so a delayed response or a slow store call never works past the lease.
+    // Review R3: an ABSOLUTE deadline that only ever shrinks. Locally from the server's leaseUntil/hardStop (less a
+    // minute); authoritatively from the DB-clock authority before every unit of work: (send time + milliseconds left).
+    // The send time is taken BEFORE the call, so a delayed reply can only shorten the window, and the deadline is
+    // checked again AFTER the await. Every provider request then passes `requestGate`, which the store adapters check
+    // synchronously immediately before dispatch (armed per-request timer included), so no request starts or can
+    // still be running at or after the deadline.
     const leaseUntil = Date.parse(pass.leaseUntil), hardStop = Date.parse(pass.hardStopAt);
-    const deadline = Math.min(Number.isFinite(leaseUntil) ? leaseUntil - 60_000 : 0, Number.isFinite(hardStop) ? hardStop - 60_000 : 0);
+    let deadline = Math.min(Number.isFinite(leaseUntil) ? leaseUntil - 60_000 : 0, Number.isFinite(hardStop) ? hardStop - 60_000 : 0);
     const authorize = async () => {
-      if (Date.now() > deadline || !await ledger.sweepAuthorize(pass)) throw new ErasePending();
+      const sentAt = Date.now();
+      if (sentAt >= deadline) throw new ErasePending();
+      const left = await ledger.sweepAuthorize(pass);
+      if (!(left > 0)) throw new ErasePending();
+      deadline = Math.min(deadline, sentAt + left);
+      if (Date.now() >= deadline) throw new ErasePending();
     };
+    const requestGate = () => deadline - Date.now();
     try {
       if (pass.bucket !== identity.bucket || pass.keyRoot !== identity.keyRoot || pass.storeRef !== identity.storeRef
         || pass.storageNamespaceSha256 !== identity.storageNamespaceSha256) throw new SessionEraseServiceError("unsupported_storage");
@@ -308,11 +320,16 @@ export function sessionEraseWorker(options: EraseWorkerOptions) {
       for (const sessionId of pass.sessionIds) {
         await authorize();
         const result = await options.bytes.erase({ orgId: pass.orgId, workspaceId: pass.workspaceId, source: pass.source, sessionId }, authorize,
-          { summarySentinels: true });
+          { summarySentinels: true, requestGate });
         late += result.versionsDeleted;
         if (!result.verified) throw new ErasePending();
       }
-      await options.searchLock(pass, async () => { await authorize(); await options.search.erase(pass, pass.sessionIds); });
+      await options.searchLock(pass, async () => {
+        await authorize();
+        // The search call must also finish inside the protected window (its own request timeout).
+        if (requestGate() < (options.search.maxCallMs ?? 10_000)) throw new ErasePending();
+        await options.search.erase(pass, pass.sessionIds);
+      });
       await ledger.sweepSettle(pass, { lateObjects: late });
       log({ event: "operator_session_erase_sweep", outcome: late > 0 ? "late_objects" : "clean", count: late });
     } catch (error) {

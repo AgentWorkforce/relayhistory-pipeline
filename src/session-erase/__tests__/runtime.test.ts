@@ -41,7 +41,7 @@ test("an ambiguous writer failure retains its durable obligation; fence denial n
 });
 function fixture(options: { authorize?: boolean; stages?: boolean; verified?: boolean; failSearch?: boolean; storeRef?: string } = {}) {
  const calls: string[] = [];
- const ledger = { admission: async () => "preexisting" as const, recordUnverified: async () => {}, sweepClaim: async () => null, sweepSettle: async () => {}, sweepAuthorize: async () => true, next: async () => ({ ...work, storeRef: options.storeRef ?? work.storeRef }), authorize: async () => options.authorize !== false,
+ const ledger = { admission: async () => "preexisting" as const, recordUnverified: async () => {}, sweepClaim: async () => null, sweepSettle: async () => {}, sweepAuthorize: async () => 600_000, next: async () => ({ ...work, storeRef: options.storeRef ?? work.storeRef }), authorize: async () => options.authorize !== false,
   release: async () => { calls.push("release"); }, purge: async () => { calls.push("purge"); },
   step: async (_w: unknown, _lease: string, artifact: string, state: string) => { calls.push(`${artifact}:${state}`); } } as unknown as EraseLedger;
  const worker = sessionEraseWorker({ ledger, identity,
@@ -60,7 +60,7 @@ test("pending writer, mixed stages, partial byte inventory and wrong store canno
 test("a mismatched physical namespace refuses before preflight, bytes, search or purge", async () => {
  const calls: string[] = [];
  const target = { ...identity, storageNamespaceSha256: "c".repeat(64) };
- const ledger = { admission: async () => "preexisting" as const, recordUnverified: async () => {}, sweepClaim: async () => null, sweepSettle: async () => {}, sweepAuthorize: async () => true, next: async () => ({ ...work, storageNamespaceSha256: "b".repeat(64) }), authorize: async () => true,
+ const ledger = { admission: async () => "preexisting" as const, recordUnverified: async () => {}, sweepClaim: async () => null, sweepSettle: async () => {}, sweepAuthorize: async () => 600_000, next: async () => ({ ...work, storageNamespaceSha256: "b".repeat(64) }), authorize: async () => true,
   release: async () => { calls.push("release"); }, purge: async () => { calls.push("purge"); },
   step: async (_w: unknown, _lease: string, artifact: string, state: string) => { calls.push(`${artifact}:${state}`); } } as unknown as EraseLedger;
  const worker = sessionEraseWorker({ ledger, identity: target,
@@ -106,7 +106,7 @@ test("failure recording cannot release an ambiguous writer or mask its original 
 // Relayfacts (20261105062090): the decision records erase step, wired only with the flag on.
 function recordsFixture(records: "off" | "ok" | "fail") {
  const calls: string[] = [], codes: (string | undefined)[] = [], logs: Record<string, unknown>[] = [];
- const ledger = { admission: async () => "preexisting" as const, recordUnverified: async () => {}, sweepClaim: async () => null, sweepSettle: async () => {}, sweepAuthorize: async () => true, next: async () => work, authorize: async () => true,
+ const ledger = { admission: async () => "preexisting" as const, recordUnverified: async () => {}, sweepClaim: async () => null, sweepSettle: async () => {}, sweepAuthorize: async () => 600_000, next: async () => work, authorize: async () => true,
   release: async () => { calls.push("release"); }, purge: async () => { calls.push("purge"); },
   step: async (_w: unknown, _lease: string, artifact: string, state: string, _count: number, code?: string) => { calls.push(`${artifact}:${state}`); codes.push(code); } } as unknown as EraseLedger;
  const worker = sessionEraseWorker({ ledger, identity, log: fields => logs.push(fields),
