@@ -940,8 +940,12 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
     // Every query (pool client or not) is recorded and can be held or can move a test clock first.
     const queries: { text: string; params: unknown[] }[] = [];
     let onQuery: ((text: string, params: unknown[]) => Promise<void> | void) | null = null;
+    // Gates on a statement being issued: a sibling's abandoned transaction sends its ROLLBACK without being
+    // awaited, and may do so after the delivery itself has returned (it settles at the floor whatever the sibling).
+    const waiters: { test: (q: { text: string }, i: number) => boolean; done: (i: number) => void }[] = [];
     const q = async (text: string, params?: unknown[]) => {
-      queries.push({ text, params: params ?? [] });
+      const index = queries.push({ text, params: params ?? [] }) - 1;
+      for (const w of [...waiters]) if (w.test(queries[index]!, index)) { waiters.splice(waiters.indexOf(w), 1); w.done(index); }
       await onQuery?.(text, params ?? []);
       return (base as { query: (t: string, p?: unknown[]) => Promise<unknown> }).query(text, params);
     };
@@ -1029,6 +1033,15 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
       setOnPut: (f: typeof onPut) => { onPut = f; },
       setOutput: (f: typeof output) => { output = f; },
       setOnQuery: (f: typeof onQuery) => { onQuery = f; },
+      /** The index of the first statement from `from` on that matches; fails (never sleeps) after `ms`. */
+      waitForQuery: (match: (q: { text: string }) => boolean, from: number, ms = 10_000) =>
+        new Promise<number>((resolve, reject) => {
+          const test = (x: { text: string }, i: number) => i >= from && match(x);
+          const found = queries.findIndex(test);
+          if (found >= 0) return resolve(found);
+          const timer = setTimeout(() => reject(new Error("statement never issued")), ms);
+          waiters.push({ test, done: (i) => { clearTimeout(timer); resolve(i); } });
+        }),
       setIgnoreSignal: (v: boolean) => { ignoreSignal = v; },
       setOnHead: (f: typeof onHead) => { onHead = f; },
       heads,
@@ -1192,6 +1205,8 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
     expect(await f.handler("short", { ...on, ...budget, now: c.now })(message, recorder)).toBeUndefined();
     expect(lookupAt).toBeGreaterThan(0);
     // Nothing after the lookup but its transaction's rollback: no model call, no other transaction, no write.
+    // The rollback is sent unawaited by the abandoned sibling, possibly after the delivery returned: wait for it.
+    await f.waitForQuery((x) => x.text === "ROLLBACK", lookupAt);
     expect(f.queries.slice(lookupAt).map((x) => x.text)).toEqual(["ROLLBACK"]);
     expect(f.calls.map((x) => x.kind)).toEqual(["short"]);
     expect((await f.rows()).map((r) => [r.kind, r.status])).toEqual([["short", "ready"]]);
@@ -1264,6 +1279,7 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
     expect(await f.handler("short", { ...on, ...budget, now: c.now })(message, recorder)).toBeUndefined();
     const lock = f.queries.findIndex(siblingLock);
     expect(lock).toBeGreaterThan(0);
+    await f.waitForQuery((q) => q.text === "ROLLBACK", lock + 1);
     expect(f.queries.slice(lock + 1).map((q) => q.text)).toEqual(["ROLLBACK"]);
     expect(puts).not.toContain(LONG_KEY);
     expect((await f.rows()).map((r) => r.kind)).toEqual(["short"]);
@@ -1305,6 +1321,9 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
     });
     expect(await f.handler("short", { ...on, ...budget, now: c.now })(message, recorder)).toBeUndefined();
     expect(putAt).toBeGreaterThan(0);
+    // The abandoned sibling's ROLLBACK (unawaited; it can come after the delivery returned), and nothing else:
+    // no upsert, no COMMIT.
+    await f.waitForQuery((q) => q.text === "ROLLBACK", putAt);
     expect(f.queries.slice(putAt).map((q) => q.text)).toEqual(["ROLLBACK"]);
     expect((await f.rows()).map((r) => r.kind)).toEqual(["short"]);
   }, 30_000);
