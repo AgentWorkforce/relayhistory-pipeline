@@ -12,6 +12,7 @@ import { extractiveSummarizer, type SummaryContext } from "../summarizer.ts";
 import { createModelSummarizer, modelSummarizerConfig } from "../model-summarizer.ts";
 import { SessionAnalysisProviderError } from "../../session-brief/engine/transport.ts";
 import { readSummaryObject } from "../summary-objects.ts";
+import { captureLogs } from "../../shared/__tests__/golden.ts";
 
 const MIG = (f: string) =>
   readFileSync(join(import.meta.dir, "../../hoopdb/migrations", f), "utf8");
@@ -1163,6 +1164,159 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
     expect(f.calls.map((c) => c.kind)).toEqual(["short"]);
     expect((await f.rows()).map((r) => r.kind)).toEqual(["short"]);
   }, 30_000);
+
+  describe("summary first ready: end-to-end summary latency from logs (code-only telemetry)", () => {
+    const READY = "2026-12-08T08:00:00.000Z";
+    const UPLOADED = "2026-12-08T07:59:18.000Z";
+    const now = () => new Date(READY);
+    const SESSION_UUID = "01a188e1-ef86-7892-9389-39149894eeec";
+    const withUuid = { payload: { manifestKey: "k" }, ctx: { orgId: "o", session_uuid: SESSION_UUID } } as never;
+    const firstReady = (lines: Record<string, unknown>[]) => lines.filter((l) => l.message === "summary first ready");
+    const FIELDS = ["level", "service", "deployment", "deployment_id", "message", "stage", "kind", "summary_path", "revision",
+      "upload_ts_source", "upload_ts_ms", "age_ms", "ready_ts_ms"];
+    /** Numbers, codes and enums only: none of the fixture's ids, keys or content, whatever field might carry them. */
+    function expectNoIds(line: Record<string, unknown>, m: { trace_id: string }) {
+      expect(FIELDS).toEqual(expect.arrayContaining(Object.keys(line)));
+      const ids = ["o", "w", "m", "claude", "s1", "k", m.trace_id, SESSION_UUID, LONG_KEY, SHORT_KEY, "hkdf1:k1"];
+      for (const value of Object.values(line)) if (typeof value === "string") expect(ids).not.toContain(value);
+      const text = JSON.stringify(line);
+      for (const id of [m.trace_id, SESSION_UUID, "claude", "s1", "ws=w", "PLANTED-PROMPT"]) expect(text).not.toContain(id);
+    }
+
+    it("a first dedicated publish logs exactly one line, age_ms from the manifest's updated_at; a summary_current skip and a same-revision re-publish log none", async () => {
+      const f = await fixture();
+      const mt = { ...f.m, updated_at: UPLOADED };
+      const first = await captureLogs(() => f.handler("long", { now }, mt)(withUuid, recorder));
+      expect(first.result).toBeUndefined();
+      const lines = firstReady(first.lines);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toEqual({
+        level: "info", service: "96bulls", deployment: "selfhost", deployment_id: "local", message: "summary first ready",
+        stage: "summary-long", kind: "long", summary_path: "dedicated", revision: 2,
+        upload_ts_source: "manifest_updated_at", upload_ts_ms: Date.parse(UPLOADED), age_ms: 42_000, ready_ts_ms: Date.parse(READY),
+      });
+      expectNoIds(lines[0]!, f.m);
+      // The same revision again: summary_current, no line.
+      const skip = await captureLogs(() => f.handler("long", { now }, mt)(withUuid, recorder));
+      expect(skip.result).toEqual({ status: "skipped", reason: "summary_current" });
+      expect(firstReady(skip.lines)).toEqual([]);
+      // A re-publish of the already-ready revision (re-encrypted after a master rotation): written, but not first.
+      const rotated = await masterKeyring(parseMasterKeys(`k2:${"b".repeat(64)},k1:${"a".repeat(64)}`));
+      const again = await captureLogs(() => f.handler("long", { now, keyring: rotated }, mt)(withUuid, recorder));
+      expect(again.result).toBeUndefined();
+      expect((await f.row("long"))!.key_id).toBe("hkdf1:k2");
+      expect(again.lines.some((l) => l.message === "bob costas summary")).toBe(true);
+      expect(firstReady(again.lines)).toEqual([]);
+      // A newer revision is first again for that revision.
+      const m3 = { ...mt, revision: 3, raw: { ...mt.raw, content_sha256: "3".repeat(64) } };
+      const newer = await captureLogs(() => f.handler("long", { now, keyring: rotated }, m3)(withUuid, recorder));
+      expect(firstReady(newer.lines)).toMatchObject([{ kind: "long", summary_path: "dedicated", revision: 3, age_ms: 42_000 }]);
+    }, 30_000);
+
+    it("no usable upload time: the source is none and upload_ts_ms and age_ms are omitted", async () => {
+      const f = await fixture();
+      const { lines } = await captureLogs(() => f.handler("short", { now })(withUuid, recorder));
+      const [line] = firstReady(lines);
+      expect(firstReady(lines)).toHaveLength(1);
+      expect(line).toMatchObject({ kind: "short", summary_path: "dedicated", upload_ts_source: "none", ready_ts_ms: Date.parse(READY) });
+      expect("upload_ts_ms" in line! || "age_ms" in line!).toBe(false);
+    }, 30_000);
+
+    it("HOLD 1: a re-upload committing new content at the SAME revision logs exactly one line; the same content again logs none", async () => {
+      const f = await fixture();
+      const mt = { ...f.m, updated_at: UPLOADED };
+      await captureLogs(() => f.handler("long", { now }, mt)(withUuid, recorder));
+      // The revision restarted: same revision and row key, a new content digest uploaded 5 s before ready.
+      const reupload = { ...mt, updated_at: "2026-12-08T07:59:55.000Z", raw: { ...mt.raw, content_sha256: "e".repeat(64) } };
+      const fresh = await captureLogs(() => f.handler("long", { now }, reupload)(withUuid, recorder));
+      expect(fresh.result).toBeUndefined();
+      expect(await f.row("long")).toMatchObject({ status: "ready", revision: 2, content_sha256: "e".repeat(64) });
+      expect(firstReady(fresh.lines)).toEqual([{
+        level: "info", service: "96bulls", deployment: "selfhost", deployment_id: "local", message: "summary first ready",
+        stage: "summary-long", kind: "long", summary_path: "dedicated", revision: 2,
+        upload_ts_source: "manifest_updated_at", upload_ts_ms: Date.parse("2026-12-08T07:59:55.000Z"), age_ms: 5_000,
+        ready_ts_ms: Date.parse(READY),
+      }]);
+      expectNoIds(firstReady(fresh.lines)[0]!, f.m);
+      // The same revision and content again: summary_current, no line.
+      const skip = await captureLogs(() => f.handler("long", { now }, reupload)(withUuid, recorder));
+      expect(skip.result).toEqual({ status: "skipped", reason: "summary_current" });
+      expect(firstReady(skip.lines)).toEqual([]);
+      // ...and a key rotation of that same revision and content re-publishes without a line.
+      const rotated = await masterKeyring(parseMasterKeys(`k2:${"b".repeat(64)},k1:${"a".repeat(64)}`));
+      const again = await captureLogs(() => f.handler("long", { now, keyring: rotated }, reupload)(withUuid, recorder));
+      expect(again.result).toBeUndefined();
+      expect((await f.row("long"))!.key_id).toBe("hkdf1:k2");
+      expect(firstReady(again.lines)).toEqual([]);
+    }, 30_000);
+
+    it("HOLD 2: an unusable updated_at (pre-epoch, epoch, before 2020, garbage, not a string) is source=none with no upload time or age", async () => {
+      const { uploadTimestamp, UPLOAD_TS_FLOOR_MS } = await import("../handler.ts");
+      expect(UPLOAD_TS_FLOOR_MS).toBe(Date.parse("2020-01-01T00:00:00.000Z"));
+      const bad: unknown[] = ["1969-12-31T23:59:59.000Z", "1970-01-01T00:00:00.000Z", "2019-12-31T23:59:59.999Z",
+        "2020-01-01T00:00:00.000Z", "-000001-01-01T00:00:00.000Z", "not a time", "", 1_796_716_800_000, null];
+      for (const updated_at of bad) expect(uploadTimestamp({ updated_at } as never)).toEqual({ source: "none" });
+      expect(uploadTimestamp({ updated_at: "2020-01-01T00:00:00.001Z" } as never)).toEqual({
+        source: "manifest_updated_at", ms: Date.parse("2020-01-01T00:00:00.001Z"),
+      });
+      // Through the handler: each a newer revision, so each publish is a first ready.
+      const f = await fixture();
+      let revision = 2;
+      for (const updated_at of bad) {
+        const at = { ...f.m, revision, updated_at, raw: { ...f.m.raw, content_sha256: String(revision % 10).repeat(64) } };
+        const { lines } = await captureLogs(() => f.handler("long", { now }, at)(withUuid, recorder));
+        const ready = firstReady(lines);
+        expect(ready).toHaveLength(1);
+        expect(ready[0]).toMatchObject({ revision, upload_ts_source: "none", ready_ts_ms: Date.parse(READY) });
+        expect("upload_ts_ms" in ready[0]! || "age_ms" in ready[0]!).toBe(false);
+        revision += 1;
+      }
+    }, 60_000);
+
+    it("a future upload clock keeps the source and both times; the negative age is dropped", async () => {
+      const f = await fixture();
+      const ahead = "2026-12-08T08:00:05.000Z";
+      const { lines } = await captureLogs(() => f.handler("long", { now }, { ...f.m, updated_at: ahead })(withUuid, recorder));
+      const ready = firstReady(lines);
+      expect(ready).toHaveLength(1);
+      expect(ready[0]).toEqual({
+        level: "info", service: "96bulls", deployment: "selfhost", deployment_id: "local", message: "summary first ready",
+        stage: "summary-long", kind: "long", summary_path: "dedicated", revision: 2,
+        upload_ts_source: "manifest_updated_at", upload_ts_ms: Date.parse(ahead), ready_ts_ms: Date.parse(READY),
+      });
+    }, 30_000);
+
+    it("a non-ready publish (scrub quarantine) logs none", async () => {
+      const f = await fixture({ scrubbed: false });
+      const { lines } = await captureLogs(() => f.handler("long", { now }, { ...f.m, updated_at: UPLOADED })(withUuid, recorder));
+      expect((await f.row("long"))!.status).toBe("quarantined");
+      expect(firstReady(lines)).toEqual([]);
+    }, 30_000);
+
+    it("BOB_COSTAS_SHARED_READ: the delivery logs path=dedicated, its sibling path=shared_sibling, once each; the sibling's later delivery logs none", async () => {
+      const f = await fixture();
+      const mt = { ...f.m, updated_at: UPLOADED };
+      const { lines } = await captureLogs(() => f.handler("short", { ...on, now }, mt)(withUuid, recorder));
+      const ready = firstReady(lines);
+      expect(ready.map((l) => [l.kind, l.summary_path, l.upload_ts_source, l.age_ms])).toEqual([
+        ["short", "dedicated", "manifest_updated_at", 42_000],
+        ["long", "shared_sibling", "manifest_updated_at", 42_000],
+      ]);
+      expect(ready[1]).toMatchObject({ stage: "summary-long", revision: 2, upload_ts_ms: Date.parse(UPLOADED), ready_ts_ms: Date.parse(READY) });
+      for (const line of ready) expectNoIds(line, f.m);
+      const later = await captureLogs(() => f.handler("long", { ...on, now }, mt)(withUuid, recorder));
+      expect(later.result).toEqual({ status: "skipped", reason: "summary_current" });
+      expect(firstReady(later.lines)).toEqual([]);
+    }, 30_000);
+
+    it("a sibling that finds its kind already ready for the revision is not built and logs none", async () => {
+      const f = await fixture();
+      const mt = { ...f.m, updated_at: UPLOADED };
+      await captureLogs(() => f.handler("long", { now }, mt)(withUuid, recorder));
+      const { lines } = await captureLogs(() => f.handler("short", { ...on, now }, mt)(withUuid, recorder));
+      expect(firstReady(lines).map((l) => [l.kind, l.summary_path])).toEqual([["short", "dedicated"]]);
+    }, 30_000);
+  });
 
   /** A clock the test moves: the delivery's first reading is t0; `at(ms)` sets every later reading to t0 + ms. */
   function clock(firstLater = 0) {
