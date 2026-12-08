@@ -39,6 +39,18 @@ describe("summary objects (upstream envelope) with the HKDF keyring", () => {
     // A retry for the same manifest, revision and status reuses the stored bytes.
     const again = await writeSummaryObject({ store, keyring, ids, key, record: record({ built_at: "2026-10-30T00:00:00.000Z" }), current: { revision: 3, manifestSha256: "f".repeat(64) } });
     expect(again.outcome === "written" && again.sha256).toBe(w.sha256);
+    // Another completion for the same manifest, revision and status (an orphan whose pointer never committed, or a
+    // duplicate delivery's) is not reused: the object is replaced, so it holds exactly the caller's completion.
+    const other = await writeSummaryObject({ store, keyring, ids, key, record: record({ summary: "OTHER-COMPLETION" }), current: { revision: 3, manifestSha256: "f".repeat(64) } });
+    if (other.outcome !== "written") throw new Error("not written");
+    expect(other.sha256).not.toBe(w.sha256);
+    expect((await readSummaryObject({ store, keyring, ids, key, sha256: other.sha256, kind: "short", revision: 3 }))?.summary).toBe("OTHER-COMPLETION");
+    expect(await readSummaryObject({ store, keyring, ids, key, sha256: w.sha256, kind: "short", revision: 3 })).toBeNull();
+    for (const over of [{ model: "gpt-test-mini" }, { input_truncated: true as const }, { turns_sampled: true as const }]) {
+      const before = (await writeSummaryObject({ store, keyring, ids, key, record: record({ summary: "OTHER-COMPLETION" }), current: { revision: 3, manifestSha256: "f".repeat(64) } }));
+      const changed = await writeSummaryObject({ store, keyring, ids, key, record: record({ summary: "OTHER-COMPLETION", ...over }), current: { revision: 3, manifestSha256: "f".repeat(64) } });
+      expect(before.outcome === "written" && changed.outcome === "written" && changed.sha256 !== before.sha256).toBe(true);
+    }
     // A record for another revision than the fence is refused.
     expect((await writeSummaryObject({ store, keyring, ids, key, record: record({ revision: 2 }), current: { revision: 3, manifestSha256: "f".repeat(64) } })).outcome).toBe("stale");
   });

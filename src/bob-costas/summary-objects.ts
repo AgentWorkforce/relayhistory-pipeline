@@ -179,11 +179,14 @@ const MAX_SUMMARY_OBJECT_BYTES = 1024 * 1024;
  * manifest is older or from an earlier upload (revisions restart on a
  * re-upload, so they cannot be compared across uploads), and is overwritten.
  *
- * A stored object for the same manifest and status is reused, not rewritten:
- * every attempt at one outcome publishes the same bytes and hash, so a retry
- * can never leave the row pointing at a hash the object no longer has. The
- * same manifest with another status (an opt-out after a summary) is
- * overwritten.
+ * A stored object for the same manifest and status is reused, not rewritten,
+ * when it holds this same completion (reusableDigest): every attempt at one
+ * outcome publishes the same bytes and hash, so a retry can never leave the row
+ * pointing at a hash the object no longer has. One holding another completion
+ * (an earlier attempt's object whose pointer never committed, or a duplicate
+ * delivery's) is replaced, on its version, so the object, the row and the
+ * directory projection always carry the same completion. The same manifest
+ * with another status (an opt-out after a summary) is overwritten.
  */
 export async function writeSummaryObject(args: {
   store: ObjectStore;
@@ -233,7 +236,7 @@ export async function writeSummaryObject(args: {
       head.metadata[META_SUMMARY_REVISION] === String(record.revision) &&
       head.metadata[META_SUMMARY_STATUS] === record.status
     ) {
-      const reused = await storedDigest(call, store, k);
+      const reused = await reusableDigest(call, store, k, current, args.key, record);
       if (reused)
         return { outcome: "written", key: args.key, sha256: reused, keyId };
     }
@@ -271,23 +274,44 @@ export async function writeSummaryObject(args: {
   throw fail("summary_contended", true);
 }
 
-/** The SHA-256 of the stored object, or undefined once it is gone. */
-async function storedDigest(
+/** The record fields that make a completion: built_at and trace_id are not compared (they differ per attempt). */
+const COMPLETION_FIELDS = [
+  "v", "kind", "revision", "status", "summary", "model", "source_content_sha256", "input_truncated", "turns_sampled",
+] as const satisfies readonly (keyof SummaryRecord)[];
+
+/**
+ * The SHA-256 of the stored object when it holds this same completion; undefined when it is gone, unreadable
+ * under the current key, or holds another completion, and the caller then replaces it on its version. A
+ * same-manifest object may be an orphan of another completion: an attempt whose object landed but whose pointer
+ * never committed (a crash, a failed upsert, a store call that landed after its timeout), or a duplicate
+ * delivery's. Reused, its text would sit under this attempt's pointer tokens and directory text. An identical
+ * replay (the deterministic extractive summary) still reuses the stored bytes.
+ */
+async function reusableDigest(
   call: <T>(fn: () => Promise<T>) => Promise<T>,
   store: ObjectStore,
   k: ReturnType<typeof objectKey>,
+  current: { keyId: string; key: CryptoKey },
+  key: string,
+  record: SummaryRecord,
 ): Promise<string | undefined> {
+  let body: Uint8Array;
   try {
     const object = await call(() => store.getObject(k));
     if (object.meta.size > MAX_SUMMARY_OBJECT_BYTES) {
       await object.body.cancel().catch(() => undefined);
       return undefined;
     }
-    return await sha256Hex(await call(() => readAll(object.body)));
+    body = await call(() => readAll(object.body));
   } catch (err) {
     if (isObjectStoreError(err, "not_found")) return undefined;
     throw storeError(err);
   }
+  const envelope = parseEnvelope(body);
+  if (!envelope || envelope.key_id !== current.keyId) return undefined;
+  const stored = await open(current.key, envelope, key, record.kind, record.revision);
+  if (!stored || COMPLETION_FIELDS.some((f) => stored[f] !== record[f])) return undefined;
+  return await sha256Hex(body);
 }
 
 async function withDeadline<T>(
