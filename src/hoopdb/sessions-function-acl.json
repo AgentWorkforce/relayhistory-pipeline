@@ -967,6 +967,10 @@
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"
     ],
+    "sessions.ingest_operator_sweep_authorize(text,text,text,text,integer,uuid)": [
+      "<owner>:EXECUTE",
+      "bulls96_session_ingest:EXECUTE"
+    ],
     "sessions.ingest_operator_sweep_claim(uuid,text,text)": [
       "<owner>:EXECUTE",
       "bulls96_session_ingest:EXECUTE"

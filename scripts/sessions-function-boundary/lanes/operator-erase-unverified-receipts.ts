@@ -17,7 +17,7 @@ export const operatorEraseUnverifiedReceipts: LaneManifest = {
     "sessions.operator_erase_receipt_class(", "sessions.operator_erase_admission_v1(",
     "sessions.operator_erase_record_unverified_core(", "sessions.ingest_operator_runtime_record_unverified(",
     "sessions.ingest_operator_runtime_record_unverified_azure(", "sessions.ingest_operator_sweep_end(",
-    "sessions.ingest_operator_sweep_claim(", "sessions.ingest_operator_sweep_settle(",
+    "sessions.ingest_operator_sweep_claim(", "sessions.ingest_operator_sweep_settle(", "sessions.ingest_operator_sweep_authorize(",
     "sessions.operator_erase_select_worker_transition_v1(",
   ],
   grantSources: [{ path: MIGRATION, roles: ["bulls96_session_ingest"] }],
@@ -36,6 +36,7 @@ export const operatorEraseUnverifiedReceipts: LaneManifest = {
     "sessions.ingest_operator_sweep_end(text,text,text,text,text)": INTERNAL,
     "sessions.ingest_operator_sweep_claim(uuid,text,text)": INGEST,
     "sessions.ingest_operator_sweep_settle(text,text,text,text,integer,uuid,text,bigint,text)": INGEST,
+    "sessions.ingest_operator_sweep_authorize(text,text,text,text,integer,uuid)": INGEST,
     // Owner only: the one-way worker-transition selection (supabase/operations/operator_erase_select_worker_transition.sql).
     "sessions.operator_erase_select_worker_transition_v1(boolean,text,text)": INTERNAL,
   },

@@ -796,6 +796,7 @@ test("real tree: the prefix-scoped ACL check excuses only absent functions a hel
     "sessions.ingest_operator_sweep_end(text,text,text,text,text)",
     "sessions.ingest_operator_sweep_claim(uuid,text,text)",
     "sessions.ingest_operator_sweep_settle(text,text,text,text,integer,uuid,text,bigint,text)",
+    "sessions.ingest_operator_sweep_authorize(text,text,text,text,integer,uuid)",
     "sessions.operator_erase_select_worker_transition_v1(boolean,text,text)",
     "sessions.summary_erase_statement_gate()",
     "sessions.summary_write_fenced_v1(text,text,text,text[])",

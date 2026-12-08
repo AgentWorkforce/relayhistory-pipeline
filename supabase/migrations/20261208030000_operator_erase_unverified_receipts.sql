@@ -440,6 +440,7 @@ BEGIN
      WHERE org_id=s.org_id AND workspace_id=s.workspace_id AND source=s.source AND session_id=s.session_id AND pass_no=s.pass_no;
     RETURN jsonb_build_object('orgId',s.org_id,'workspaceId',s.workspace_id,'source',s.source,'sessionId',s.session_id,
       'requestId',s.request_id,'passNo',s.pass_no,'attempt',s.attempts+1,'leaseToken',p_lease,'hardStopAt',s.hard_stop_at,
+      'leaseUntil',least(v_now + interval '15 minutes', s.hard_stop_at),
       'bucket',s.bucket,'keyRoot',s.key_root,'storeRef',s.store_ref,'storageNamespaceSha256',s.storage_namespace_sha256,
       -- Only the receipt's recorded scope; never a new id.
       'sessionIds',(SELECT jsonb_agg(target_session_id ORDER BY target_session_id COLLATE "C") FROM sessions.session_erasure_scopes
@@ -447,6 +448,22 @@ BEGIN
   END LOOP;
   RETURN NULL;
 END $sweep_claim$;
+
+-- The sweep pass authority, on the database clock (review R3): true only while this lease still holds the pass with
+-- at least one minute left, and at least one minute before the immutable hard stop. The runtime calls it before every
+-- unit of byte or search work, so a delayed claim response or a slow store call can never work past the lease.
+CREATE FUNCTION sessions.ingest_operator_sweep_authorize(p_org text,p_ws text,p_source text,p_session text,p_pass integer,
+  p_lease uuid) RETURNS boolean
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $sweep_authorize$
+DECLARE v_now timestamptz := clock_timestamp();
+BEGIN
+  PERFORM sessions.ingest_require_role('bulls96_session_ingest');
+  IF p_lease IS NULL THEN RETURN false; END IF;
+  RETURN EXISTS(SELECT 1 FROM sessions.session_erasure_sweeps
+    WHERE org_id=p_org AND workspace_id=p_ws AND source=p_source AND session_id=p_session AND pass_no=p_pass
+      AND lease_id=p_lease AND done_at IS NULL AND failed_at IS NULL
+      AND lease_until > v_now + interval '1 minute' AND hard_stop_at > v_now + interval '1 minute');
+END $sweep_authorize$;
 
 CREATE FUNCTION sessions.ingest_operator_sweep_settle(p_org text,p_ws text,p_source text,p_session text,p_pass integer,
   p_lease uuid, p_outcome text, p_late_objects bigint, p_error_code text) RETURNS jsonb
@@ -463,6 +480,8 @@ BEGIN
   END IF;
   SELECT * INTO s FROM sessions.session_erasure_sweeps
    WHERE org_id=p_org AND workspace_id=p_ws AND source=p_source AND session_id=p_session AND pass_no=p_pass FOR UPDATE;
+  -- The row lock may have waited: decide on the time AFTER acquiring it, never the time the call began (review R3).
+  v_now := clock_timestamp();
   -- Nothing settles at or after the immutable hard stop; the window closes with the pass unprocessed (review R3).
   IF FOUND AND v_now >= s.hard_stop_at THEN
     RAISE EXCEPTION USING ERRCODE='RH014', MESSAGE='operator erase: the sweep window has closed';
@@ -552,6 +571,7 @@ REVOKE ALL ON FUNCTION sessions.operator_erase_install_mode_guard(), sessions.in
   sessions.ingest_operator_sweep_end(text,text,text,text,text),
   sessions.ingest_operator_sweep_claim(uuid,text,text),
   sessions.ingest_operator_sweep_settle(text,text,text,text,integer,uuid,text,bigint,text),
+  sessions.ingest_operator_sweep_authorize(text,text,text,text,integer,uuid),
   sessions.operator_erase_select_worker_transition_v1(boolean,text,text)
   FROM PUBLIC, anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION sessions.operator_erase_admission_v1(boolean),
@@ -559,5 +579,6 @@ GRANT EXECUTE ON FUNCTION sessions.operator_erase_admission_v1(boolean),
   sessions.ingest_operator_runtime_record_unverified(text,text,text,text,uuid,boolean),
   sessions.ingest_operator_runtime_record_unverified_azure(text,text,text,text,uuid,text,text,boolean),
   sessions.ingest_operator_sweep_claim(uuid,text,text),
-  sessions.ingest_operator_sweep_settle(text,text,text,text,integer,uuid,text,bigint,text)
+  sessions.ingest_operator_sweep_settle(text,text,text,text,integer,uuid,text,bigint,text),
+  sessions.ingest_operator_sweep_authorize(text,text,text,text,integer,uuid)
   TO bulls96_session_ingest;

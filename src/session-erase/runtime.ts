@@ -27,8 +27,10 @@ export interface EraseLedger extends SessionEraseService {
   /** Claims one due re-verify sweep pass for this store, or null. */
   sweepClaim(lease: string): Promise<SweepPass | null>;
   sweepSettle(pass: SweepPass, outcome: { lateObjects: number } | { errorCode: string }): Promise<void>;
+  /** The DB-clock authority for a claimed pass: true only while its lease and the window both have a minute left. */
+  sweepAuthorize(pass: SweepPass): Promise<boolean>;
 }
-export interface SweepPass extends EraseWork { requestId: string; passNo: number; leaseToken: string; hardStopAt: string }
+export interface SweepPass extends EraseWork { requestId: string; passNo: number; leaseToken: string; hardStopAt: string; leaseUntil: string }
 export interface EraseAdmissionPolicy {
   /** SESSION_ERASE_UNVERIFIED_OUTCOME=1: compatible Control and Web are deployed. */
   unverifiedOutcome: boolean;
@@ -42,7 +44,7 @@ const fn = {
   step: "ingest_operator_runtime_step", writeBegin: "ingest_operator_runtime_write_begin", writeFinish: "ingest_operator_runtime_write_finish", writeFailed: "ingest_operator_runtime_write_failed",
   decisionEvidenceErase: "relayfacts_evidence_erase_session_v1",
   admission: "operator_erase_admission_v1", recordUnverified: "ingest_operator_runtime_record_unverified",
-  sweepClaim: "ingest_operator_sweep_claim", sweepSettle: "ingest_operator_sweep_settle",
+  sweepClaim: "ingest_operator_sweep_claim", sweepSettle: "ingest_operator_sweep_settle", sweepAuthorize: "ingest_operator_sweep_authorize",
 } as const;
 const azureFn = {
   begin: "ingest_operator_runtime_begin_azure", next: "ingest_operator_runtime_next_azure",
@@ -123,12 +125,15 @@ export function sqlEraseLedger(run: SqlRun, configuredIdentity: EraseStoreIdenti
       const value = await call(run, fn.sweepClaim, [lease, identity.storeRef, digest ?? null]);
       if (value === null) return null;
       const pass = value as SweepPass & { sessionIds: unknown };
-      for (const field of ["orgId", "workspaceId", "source", "sessionId", "requestId", "bucket", "keyRoot", "storeRef", "hardStopAt"] as const)
+      for (const field of ["orgId", "workspaceId", "source", "sessionId", "requestId", "bucket", "keyRoot", "storeRef", "hardStopAt", "leaseUntil"] as const)
         if (typeof pass[field] !== "string" || !pass[field]) throw new SessionEraseServiceError();
       if (!Number.isSafeInteger(pass.passNo) || pass.leaseToken !== lease || !Array.isArray(pass.sessionIds) || !pass.sessionIds.length
         || pass.sessionIds.length > 256 || pass.sessionIds.some(id => typeof id !== "string" || !id)) throw new SessionEraseServiceError();
       if ((pass.storageNamespaceSha256 ?? undefined) !== digest) throw new SessionEraseServiceError("unsupported_storage");
       return { ...pass, storageNamespaceSha256: pass.storageNamespaceSha256 ?? undefined } as SweepPass;
+    },
+    async sweepAuthorize(pass) {
+      return await call(run, fn.sweepAuthorize, [...params(pass), pass.passNo, pass.leaseToken]) === true;
     },
     async sweepSettle(pass, outcome) {
       await call(run, fn.sweepSettle, [...params(pass), pass.passNo, pass.leaseToken, "lateObjects" in outcome ? "done" : "failed",
@@ -288,10 +293,14 @@ export function sessionEraseWorker(options: EraseWorkerOptions) {
     const lease = crypto.randomUUID();
     const pass = await ledger.sweepClaim(lease);
     if (!pass) return false;
-    // Work stops before the 15-minute lease and before the immutable hard stop, whichever is first (review R3).
-    const hardStop = Date.parse(pass.hardStopAt);
-    const deadline = Math.min(Date.now() + 14 * 60_000, Number.isFinite(hardStop) ? hardStop - 60_000 : 0);
-    const authorize = async () => { if (Date.now() > deadline) throw new ErasePending(); };
+    // Review R3: bound to the SERVER lease, never a fresh local budget (a claim response can arrive late). Locally:
+    // the server's lease expiry and hard stop, each less a minute. Authoritatively: the DB-clock check before every
+    // unit of byte or search work, so a delayed response or a slow store call never works past the lease.
+    const leaseUntil = Date.parse(pass.leaseUntil), hardStop = Date.parse(pass.hardStopAt);
+    const deadline = Math.min(Number.isFinite(leaseUntil) ? leaseUntil - 60_000 : 0, Number.isFinite(hardStop) ? hardStop - 60_000 : 0);
+    const authorize = async () => {
+      if (Date.now() > deadline || !await ledger.sweepAuthorize(pass)) throw new ErasePending();
+    };
     try {
       if (pass.bucket !== identity.bucket || pass.keyRoot !== identity.keyRoot || pass.storeRef !== identity.storeRef
         || pass.storageNamespaceSha256 !== identity.storageNamespaceSha256) throw new SessionEraseServiceError("unsupported_storage");

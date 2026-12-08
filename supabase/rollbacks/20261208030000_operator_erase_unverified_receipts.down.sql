@@ -26,7 +26,7 @@ BEGIN
     FROM sessions.__96bulls_migrations
    WHERE name = 'upstream:20261208030000_operator_erase_unverified_receipts.sql'
    FOR UPDATE;
-  IF NOT FOUND OR v_sha <> '16fad493c378e2c25fbc912111694c8427e5a0c3583203e32f8a67490d4df61d' THEN
+  IF NOT FOUND OR v_sha <> '65249da897cbb0199652afea5d85dfa80aab4ab42455149b9d4434267cb5536b' THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='operator erase unverified receipts: own applied checksum required';
   END IF;
   LOCK TABLE sessions.operator_erase_install_mode, sessions.session_erasure_receipts, sessions.session_erasure_events,
@@ -61,6 +61,7 @@ DROP TRIGGER operator_erase_install_mode_one_way ON sessions.operator_erase_inst
 DROP TRIGGER operator_erase_install_mode_no_truncate ON sessions.operator_erase_install_mode;
 DROP FUNCTION sessions.operator_erase_select_worker_transition_v1(boolean,text,text),
   sessions.ingest_operator_sweep_settle(text,text,text,text,integer,uuid,text,bigint,text),
+  sessions.ingest_operator_sweep_authorize(text,text,text,text,integer,uuid),
   sessions.ingest_operator_sweep_claim(uuid,text,text),
   sessions.ingest_operator_sweep_end(text,text,text,text,text),
   sessions.ingest_operator_runtime_record_unverified_azure(text,text,text,text,uuid,text,text,boolean),
@@ -92,5 +93,5 @@ ALTER TABLE sessions.session_erasure_receipts
 
 DELETE FROM sessions.__96bulls_migrations
  WHERE name = 'upstream:20261208030000_operator_erase_unverified_receipts.sql'
-   AND sha256 = '16fad493c378e2c25fbc912111694c8427e5a0c3583203e32f8a67490d4df61d';
+   AND sha256 = '65249da897cbb0199652afea5d85dfa80aab4ab42455149b9d4434267cb5536b';
 COMMIT;

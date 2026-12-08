@@ -55,6 +55,7 @@ DECLARE r pg_roles%ROWTYPE; m record;v record;v_mode text:=coalesce(current_sett
  'sessions.ingest_operator_runtime_write_begin(jsonb)',
  'sessions.ingest_operator_runtime_write_failed(text,text,uuid)',
  'sessions.ingest_operator_runtime_write_finish(text,text,uuid)',
+ 'sessions.ingest_operator_sweep_authorize(text,text,text,text,integer,uuid)',
  'sessions.ingest_operator_sweep_claim(uuid,text,text)',
  'sessions.ingest_operator_sweep_settle(text,text,text,text,integer,uuid,text,bigint,text)',
  'sessions.ingest_origin_claim_buffered_batch(jsonb)',

@@ -267,7 +267,7 @@ export async function buildSelfhostEraseRuntime(input: {
     "ingest_operator_runtime_purge(text,text,text,text,uuid)", "ingest_operator_runtime_step(text,text,text,text,uuid,text,text,bigint,text)"];
   // Design rev 7 cut 1 (20261208030000): admission, the unverified record and the sweep, on both stores.
   required.push("operator_erase_admission_v1(boolean)", "ingest_operator_sweep_claim(uuid,text,text)",
-    "ingest_operator_sweep_settle(text,text,text,text,integer,uuid,text,bigint,text)",
+    "ingest_operator_sweep_settle(text,text,text,text,integer,uuid,text,bigint,text)", "ingest_operator_sweep_authorize(text,text,text,text,integer,uuid)",
     azure ? "ingest_operator_runtime_record_unverified_azure(text,text,text,text,uuid,text,text,boolean)"
       : "ingest_operator_runtime_record_unverified(text,text,text,text,uuid,boolean)");
   // Enabled decision records without their erase function would leave erased sessions' evidence.

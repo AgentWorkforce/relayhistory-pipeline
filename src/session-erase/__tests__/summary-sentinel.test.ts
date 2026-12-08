@@ -456,6 +456,14 @@ describe("summary sentinel: known dirs and preflight", () => {
     expect(run(`<Wrapper>${doc(rule(`<Prefix>${ROOT}/</Prefix>`))}</Wrapper>`)).toBe("lifecycle_unreadable");
     expect(run(`<!DOCTYPE x>${doc("")}`)).toBe("lifecycle_unreadable");
     expect(run("<Error><Code>AccessDenied</Code></Error>")).toBe("lifecycle_unreadable");
+    // Review R4 residual: the whole document must be consumed and every element known in its parent.
+    expect(run(`${doc("")}${doc("")}`)).toBe("lifecycle_unreadable"); // two roots
+    expect(run(doc("<Error><Code>x</Code></Error>"))).toBe("lifecycle_unreadable"); // unknown child of the root
+    expect(run(doc(`<Rule><ID>r</ID><Status>Enabled</Status>${exp}`))).toBe("lifecycle_unreadable"); // unclosed child
+    expect(run(doc(`<Rule><ID>r</ID><Filter><Bogus>x</Bogus></Filter><Status>Enabled</Status>${exp}</Rule>`))).toBe("lifecycle_unreadable");
+    expect(run(doc(`<Rule><ID>r</ID><Filter><Prefix>other/</Prefix></Filter><Status>Enabled</Status>${exp}</Rule>trailing`))).toBe("lifecycle_unreadable");
+    expect(run(doc(`<Rule><ID>r</ID><Filter><And><Prefix>other/</Prefix><Tag><Key>k</Key><Value>v</Value></Tag></And></Filter><Status>Enabled</Status>${exp}</Rule>`))).toBe("ok");
+    expect(run(doc(`<Rule><ID>r</ID><Filter><Tag><Key>k</Key><Value>v</Value></Tag></Filter><Status>Enabled</Status>${exp}</Rule>`))).toBe("lifecycle_expires_key_root");
     expect(run("")).toBe("lifecycle_unreadable");
     expect(run(doc(`<Rule id="x">${rule("<Prefix>other/</Prefix>").slice(6)}`))).toBe("lifecycle_unreadable");
     // Entity-encoded prefixes are decoded before comparison: each of these covers the key root.

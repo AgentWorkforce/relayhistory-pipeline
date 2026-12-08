@@ -157,28 +157,81 @@ export const SENTINEL_PUT_ATTEMPTS = 4;
 export function assertNoExpiryUnderRoot(read: LifecycleRead, keyRoot: string): void {
   if (read.status === "none") return;
   if (read.status !== "rules") refuse("lifecycle_unreadable");
-  const xml = (read as { xml: string }).xml;
   const root = `${keyRoot}/`;
-  // Strict shape (review R4): an optional XML declaration, then exactly one LifecycleConfiguration document element.
-  // Anything else (another root element, a trailing document, a DOCTYPE or a processing instruction) fails closed.
-  const doc = /^\s*(?:<\?xml[^?<>]*\?>\s*)?<LifecycleConfiguration(?:\s+xmlns="[^"<>&]*")?\s*>([\s\S]*)<\/LifecycleConfiguration>\s*$/.exec(xml);
-  if (!doc || /<!|<\?/.test(doc[1]!)) refuse("lifecycle_unreadable");
-  const body = doc![1]!;
-  const rules = [...body.matchAll(/<Rule>([\s\S]*?)<\/Rule>/g)];
-  // Every Rule opening tag must be one of the parsed rules (no attributes, no nesting tricks).
-  if ((body.match(/<Rule[\s>/]/g) ?? []).length !== rules.length) refuse("lifecycle_unreadable");
-  for (const m of rules) {
-    const rule = m[1]!;
-    const status = [...rule.matchAll(/<Status>([^<]*)<\/Status>/g)].map((x) => decodeXmlText(x[1]!).trim());
-    if (status.length !== 1 || (status[0] !== "Enabled" && status[0] !== "Disabled")) refuse("lifecycle_unreadable");
-    if (status[0] === "Disabled") continue;
-    if (!/<(Expiration|NoncurrentVersionExpiration)[\s>]|<ExpiredObjectDeleteMarker[\s>]/.test(rule)) continue;
-    // A self-closing or empty Prefix is the whole bucket; entity-encoded prefixes are decoded before comparison.
-    if (/<Prefix\s*\/>/.test(rule)) refuse("lifecycle_expires_key_root");
-    const prefixes = [...rule.matchAll(/<Prefix>([^<]*)<\/Prefix>/g)].map((p) => decodeXmlText(p[1]!));
-    const scoped = prefixes.length > 0 && prefixes.every((p) => p !== "" && !root.startsWith(p) && !p.startsWith(root));
+  // Review R4: the WHOLE document is parsed and consumed. One LifecycleConfiguration root; only the S3 lifecycle schema's
+  // elements, each in its documented parent; matched open/close tags; text only in leaves; no attributes except the
+  // root's xmlns; nothing after the root. Any other structure (a second root, an unknown or unclosed element) fails
+  // closed as lifecycle_unreadable, never as "no rules".
+  const doc = parseLifecycleXml((read as { xml: string }).xml);
+  for (const rule of doc.children) {
+    const status = rule.children.filter((c) => c.name === "Status");
+    if (status.length !== 1 || (status[0]!.text !== "Enabled" && status[0]!.text !== "Disabled")) refuse("lifecycle_unreadable");
+    if (status[0]!.text === "Disabled") continue;
+    const expires = rule.children.some((c) => c.name === "Expiration" || c.name === "NoncurrentVersionExpiration");
+    if (!expires) continue;
+    const prefixes: string[] = [];
+    const collect = (n: XmlNode) => { for (const c of n.children) { if (c.name === "Prefix") prefixes.push(c.text); else collect(c); } };
+    for (const c of rule.children) if (c.name === "Prefix" || c.name === "Filter") c.name === "Prefix" ? prefixes.push(c.text) : collect(c);
+    // No prefix anywhere (whole bucket, or a tag/size-only filter), or an empty one, reaches the key root.
+    const scoped = prefixes.length > 0 && prefixes.every((x) => x !== "" && !root.startsWith(x) && !x.startsWith(root));
     if (!scoped) refuse("lifecycle_expires_key_root");
   }
+}
+
+interface XmlNode { name: string; children: XmlNode[]; text: string }
+
+/** Element -> allowed children (an empty list: a text leaf). The documented S3 PutBucketLifecycleConfiguration schema. */
+const LIFECYCLE_SCHEMA: Record<string, readonly string[]> = {
+  LifecycleConfiguration: ["Rule"],
+  Rule: ["ID", "Prefix", "Filter", "Status", "Expiration", "Transition", "NoncurrentVersionTransition",
+    "NoncurrentVersionExpiration", "AbortIncompleteMultipartUpload"],
+  Filter: ["Prefix", "Tag", "And", "ObjectSizeGreaterThan", "ObjectSizeLessThan"],
+  And: ["Prefix", "Tag", "ObjectSizeGreaterThan", "ObjectSizeLessThan"],
+  Tag: ["Key", "Value"],
+  Expiration: ["Days", "Date", "ExpiredObjectDeleteMarker"],
+  Transition: ["Days", "Date", "StorageClass"],
+  NoncurrentVersionTransition: ["NoncurrentDays", "NewerNoncurrentVersions", "StorageClass"],
+  NoncurrentVersionExpiration: ["NoncurrentDays", "NewerNoncurrentVersions"],
+  AbortIncompleteMultipartUpload: ["DaysAfterInitiation"],
+};
+const LIFECYCLE_LEAVES = new Set(["ID", "Prefix", "Status", "Key", "Value", "ObjectSizeGreaterThan", "ObjectSizeLessThan",
+  "Days", "Date", "ExpiredObjectDeleteMarker", "StorageClass", "NoncurrentDays", "NewerNoncurrentVersions", "DaysAfterInitiation"]);
+
+function parseLifecycleXml(xml: string): XmlNode {
+  let i = 0;
+  const fail = (): never => refuse("lifecycle_unreadable");
+  const ws = () => { while (i < xml.length && /\s/.test(xml[i]!)) i++; };
+  ws();
+  if (xml.startsWith("<?xml", i)) { const e = xml.indexOf("?>", i); if (e < 0 || /[<>]/.test(xml.slice(i + 5, e))) fail(); i = e + 2; ws(); }
+  const element = (parent: string | null): XmlNode => {
+    const open = /^<([A-Za-z][A-Za-z0-9]*)(\s+xmlns="[^"<>&]*")?\s*(\/?)>/.exec(xml.slice(i));
+    if (!open) fail();
+    const name = open![1]!, selfClosing = open![3] === "/";
+    if (open![2] && parent !== null) fail(); // xmlns only on the root
+    if (parent === null ? name !== "LifecycleConfiguration" : !(LIFECYCLE_SCHEMA[parent] ?? []).includes(name)) fail();
+    i += open![0]!.length;
+    const node: XmlNode = { name, children: [], text: "" };
+    if (selfClosing) return node;
+    if (LIFECYCLE_LEAVES.has(name)) {
+      const close = xml.indexOf(`</${name}>`, i);
+      if (close < 0) fail();
+      const raw = xml.slice(i, close);
+      if (/[<>]/.test(raw)) fail();
+      node.text = decodeXmlText(raw);
+      i = close + name.length + 3;
+      return node;
+    }
+    for (;;) {
+      ws();
+      if (xml.startsWith(`</${name}>`, i)) { i += name.length + 3; return node; }
+      if (xml[i] !== "<" || xml[i + 1] === "/" || xml[i + 1] === "!" || xml[i + 1] === "?") fail();
+      node.children.push(element(name));
+    }
+  };
+  const doc = element(null);
+  ws();
+  if (i !== xml.length) fail(); // a second root, trailing markup or text
+  return doc;
 }
 
 /** XML character data: the five predefined entities and numeric references only; anything else fails closed. */
