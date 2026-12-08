@@ -20,6 +20,7 @@ import {
   markerReadRetryable,
   markerRetryingReadStore,
   withMarkerReadRetry,
+  markerPool,
   MARKER_READ_RETRY,
   MARKER_ATTESTATIONS,
   MARKER_ATTEST_CLAUSE,
@@ -1504,5 +1505,95 @@ test("read retry (Kareem marker-dry: one transient GET in ~37k refused the org):
     }) as ObjectStore["getObject"] });
     const d = await popRun(denied, { slotRows: [rows[0]!] }, 1, { verify: cleanVerify as MarkerRunOptions["verify"], readRetry: fast });
     expect(d).toMatchObject({ refused_codes: { revision_layout_unreadable: 1 }, read_retries: { population: 0 }, unreadable_causes: { population: { access_denied: 1 } } });
+  } finally { console.error = orig; }
+});
+
+
+test("read retry (review HOLD de7d5224): one budget per object covers the BODY, and a terminal failure stops the pool and settles it before the org returns", async () => {
+  const fast = { attempts: 5, baseMs: 200, maxMs: 5_000, sleep: async () => {} };
+  const reset = () => Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+  /** A body that delivers one chunk, then throws a raw ECONNRESET (as a reset mid-response does). */
+  const brokenBody = () => new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new TextEncoder().encode("{\"v\":")); }, pull(c) { c.error(reset()); } });
+  const rows = [slotRow("origin-1", "rec-1", 3), slotRow("origin-1", "rec-2", 3)];
+  const bodyResets = (store: ObjectStore, match: (k: string) => boolean, times: number) => {
+    const n = new Map<string, number>();
+    return wrap(store, { getObject: (async (key: any, ...rest: any[]) => {
+      const k = String(key), got = await (store as any).getObject(key, ...rest);
+      if (match(k) && (n.get(k) ?? 0) < times) { n.set(k, (n.get(k) ?? 0) + 1); return { meta: got.meta, body: brokenBody() }; }
+      return got;
+    }) as ObjectStore["getObject"] });
+  };
+  const shardOrFence = (k: string) => k.includes("/ledger/revisions/") || k.endsWith("upload-fences.json");
+  // A reset mid-body on the first read of every fence and shard: retried within the object's budget; the org is written.
+  const u = fresh();
+  await backfillWrites(u, await fence(u), rows);
+  const ok = await popRun(bodyResets(u, shardOrFence, 1), { slotRows: rows }, 2, { verify: cleanVerify as MarkerRunOptions["verify"], readRetry: fast });
+  expect(ok).toMatchObject({ orgs_refused: 0, orgs_written: 1, population: { covered: 2, missing: 0 }, controls: { unreadable: 0 } });
+  expect(ok.read_retries.population).toBeGreaterThanOrEqual(1);
+  expect(ok.read_retries.controls).toBeGreaterThanOrEqual(1);
+  // The same through the REAL layout verify (its getObject body is consumed inside the wrapper's budget too).
+  const u2 = fresh();
+  await backfillWrites(u2, await fence(u2), rows);
+  expect(await popRun(bodyResets(u2, shardOrFence, 1), { slotRows: rows }, 2, { readRetry: fast })).toMatchObject({ orgs_refused: 0, orgs_written: 1 });
+  // Body resets on every try: refused after the budget, and the closed transport cause survives (ledger_store_transient,
+  // class network), not ledger_store_error.
+  const lines: string[] = [];
+  const orig = console.error;
+  console.error = (...a: unknown[]) => { lines.push(a.map(String).join(" ")); };
+  try {
+    const u3 = fresh();
+    await backfillWrites(u3, await fence(u3), rows);
+    const bad = await popRun(bodyResets(u3, (k) => k.includes("/ledger/revisions/"), 99), { slotRows: rows }, 2,
+      { verify: cleanVerify as MarkerRunOptions["verify"], readRetry: fast, concurrency: 1 });
+    expect(bad).toMatchObject({ orgs_written: 0, refused_codes: { revision_layout_unreadable: 1 }, read_retries: { population: 4 },
+      unreadable_causes: { population: { network: 1 } }, unreadable_ledger_codes: { ledger_store_transient: 1 } });
+  } finally { console.error = orig; }
+  expect(lines).toContain("fence_authority_marker_unreadable stage=population class=network error=LedgerUnavailableError code=ledger_store_transient");
+
+  // markerPool: a terminal failure starts no new item, stops in-flight retries, and settles before it rejects.
+  const started: string[] = [];
+  let releaseB!: () => void, bSettled = false;
+  const gate: { stopped?: boolean } = {};
+  const pool = markerPool(["a", "b", "c"], 2, async (x) => {
+    started.push(x);
+    if (x === "a") throw new ObjectStoreError("unauthorized", "s3", "x", { status: 403 });
+    if (x === "b") { await new Promise<void>((r) => { releaseB = r; }); bSettled = true; }
+  }, gate);
+  let rejected = false;
+  void pool.catch(() => { rejected = true; });
+  await new Promise((r) => setTimeout(r, 5));
+  expect([gate.stopped, rejected, started]).toEqual([true, false, ["a", "b"]]);
+  releaseB();
+  await expect(pool).rejects.toMatchObject({ code: "unauthorized" });
+  expect([bSettled, started]).toEqual([true, ["a", "b"]]);
+  // A stopped stage never retries.
+  const stopped = { retries: 0, stopped: true };
+  let tries = 0;
+  await expect(withMarkerReadRetry(async () => { tries++; throw reset(); }, fast, stopped)).rejects.toMatchObject({ code: "ECONNRESET" });
+  expect([tries, stopped.retries]).toEqual([1, 0]);
+
+  // End to end at concurrency 2 over 3+ shards: the first shard GET is denied while a sibling is pending; the sibling's
+  // transient is NOT retried, no further shard is started, and nothing reads after the org returns.
+  const many = Array.from({ length: 24 }, (_, i) => slotRow("origin-1", `rec-${i}`, 3));
+  const m = fresh();
+  const shards = await backfillWrites(m, await fence(m), many);
+  expect(new Set(shards).size).toBeGreaterThanOrEqual(3);
+  let gets = 0, after = 0, done = false;
+  const racing = wrap(m, { getObject: (async (key: any, ...rest: any[]) => {
+    if (!String(key).includes("/ledger/revisions/")) return (m as any).getObject(key, ...rest);
+    if (done) after++;
+    if (++gets === 1) throw new ObjectStoreError("unauthorized", "s3", "x", { status: 403 });
+    await new Promise((r) => setTimeout(r, 20));
+    throw new ObjectStoreError("transient", "s3", "x", { status: 503 });
+  }) as ObjectStore["getObject"] });
+  console.error = () => {};
+  try {
+    const r = await popRun(racing, { slotRows: many }, many.length, { verify: cleanVerify as MarkerRunOptions["verify"], readRetry: fast, concurrency: 2 });
+    done = true;
+    expect(r).toMatchObject({ orgs_written: 0, refused_codes: { revision_layout_unreadable: 1 }, read_retries: { population: 0 },
+      unreadable_causes: { population: { access_denied: 1 } } });
+    expect(gets).toBe(2);
+    await new Promise((res) => setTimeout(res, 60));
+    expect(after).toBe(0);
   } finally { console.error = orig; }
 });

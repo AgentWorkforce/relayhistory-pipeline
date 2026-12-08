@@ -111,7 +111,7 @@
  *
  * Counts and closed codes only in the summary: no org id, key or bucket (the receipt is echoed to a public log).
  */
-import { isObjectStoreError, objectKey, type ObjectStore } from "../shared/vendor.ts";
+import { isObjectStoreError, objectKey, ObjectStoreError, readAll, type ObjectStore, type StoreTransportCause } from "../shared/vendor.ts";
 import { checkIndexEntryInput, fenceAuthorityStopKey, hasPendingReset, isDeleted, judge, orgFenceAuthorityKey, recordGeneration, revisionShard,
   s3LedgerObjects, validOrgFenceAuthority, type FenceDoc, type OrgFenceAuthorityDoc } from "./ledger-s3.ts";
 import type { LedgerRecord } from "./ledger.ts";
@@ -273,8 +273,11 @@ export interface MarkerReadRetry {
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
 }
-/** Retries spent per stage, for the receipt (MarkerSummary.read_retries). */
-export type MarkerRetryCounter = { retries: number };
+/**
+ * One stage's retry state: retries spent (for the receipt, MarkerSummary.read_retries) and `stopped`, set by markerPool
+ * on a terminal failure so in-flight reads stop retrying and no new object is started.
+ */
+export type MarkerRetryCounter = { retries: number; stopped?: boolean };
 
 /** True for a transient read error (structured fields only; never throws). */
 export function markerReadRetryable(e: unknown): boolean {
@@ -288,35 +291,81 @@ export function markerReadRetryable(e: unknown): boolean {
 
 const realSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-/** `read()`, retried per MarkerReadRetry while its error is transient; every retry is counted in `counter`. */
+/**
+ * `read()`, retried per MarkerReadRetry while its error is transient and the stage is not stopped; every retry is
+ * counted in `counter`. The last error is rethrown as is.
+ */
 export async function withMarkerReadRetry<T>(read: () => Promise<T>, retry: MarkerReadRetry, counter: MarkerRetryCounter): Promise<T> {
   const attempts = Math.max(1, Math.floor(retry.attempts));
   for (let n = 1; ; n++) {
     try { return await read(); } catch (e) {
-      if (n >= attempts || !markerReadRetryable(e)) throw e;
+      if (n >= attempts || counter.stopped || !markerReadRetryable(e)) throw e;
       counter.retries++;
       const cap = Math.min(retry.maxMs, retry.baseMs * 2 ** (n - 1));
       await (retry.sleep ?? realSleep)(Math.floor((retry.random ?? Math.random)() * cap));
+      if (counter.stopped) throw e;
     }
   }
 }
 
+/** The closed transport cause of a non-store transient error (its code or name), so the ledger can report it. */
+function transportCauseOf(e: unknown): StoreTransportCause {
+  const code = diagStr(field(e, "code")), name = diagStr(field(e, "name"));
+  if (code === "ECONNRESET") return "econnreset";
+  if (code === "ETIMEDOUT") return "etimedout";
+  if (code === "ECONNREFUSED") return "econnrefused";
+  if (code === "EPIPE") return "epipe";
+  if (code === "ENOTFOUND" || code === "EAI_AGAIN") return "dns";
+  if (name === "AbortError") return "abort";
+  if (name === "TimeoutError") return "timeout";
+  return "other";
+}
+
+/** A body as a one-chunk stream (the bytes were already read whole inside the retry). */
+const bytesStream = (bytes: Uint8Array) => new ReadableStream<Uint8Array>({ start(c) { if (bytes.byteLength) c.enqueue(bytes); c.close(); } });
+
 /**
- * The store with its READ requests (head, get, getObject, list) retried per withMarkerReadRetry; writes pass through
- * untouched. For the layout verify (revision-reshard.ts), whose reads are the store's own: a retried getObject is a new
- * request (the failed one returned no body).
+ * The store with its READS retried per withMarkerReadRetry, ONE budget per object covering the request AND its body:
+ * get and getObject read the body whole inside the retry (every marker reader reads it whole anyway: readDoc, the
+ * reshard verify), so a reset mid-body is retried like a reset before the headers. A transient error that is not a store
+ * error (a raw ECONNRESET from the body) is rethrown, once the budget is spent, as the store's `transient` with its
+ * closed transport cause, so the ledger reports ledger_store_transient, not ledger_store_error. head and list are
+ * retried as requests; put and delete pass through untouched (writes are never retried).
  */
 export function markerRetryingReadStore(store: ObjectStore, retry: MarkerReadRetry, counter: MarkerRetryCounter): ObjectStore {
+  const read = async <T>(fn: () => Promise<T>): Promise<T> => {
+    try { return await withMarkerReadRetry(fn, retry, counter); } catch (e) {
+      if (!isObjectStoreError(e) && markerReadRetryable(e))
+        throw new ObjectStoreError("transient", store.backend, "marker read failed", { transportCause: transportCauseOf(e) });
+      throw e;
+    }
+  };
   return {
     get backend() { return store.backend; },
-    head: (k) => withMarkerReadRetry(() => store.head(k), retry, counter),
-    get: (k, r) => withMarkerReadRetry(() => store.get(k, r), retry, counter),
-    getObject: (k, r, op) => withMarkerReadRetry(() => store.getObject(k, r, op), retry, counter),
-    list: (p, c) => withMarkerReadRetry(() => store.list(p, c), retry, counter),
+    head: (k) => read(() => store.head(k)),
+    get: (k, r) => read(async () => bytesStream(await readAll(await store.get(k, r)))),
+    getObject: (k, r, op) => read(async () => { const got = await store.getObject(k, r, op); return { meta: got.meta, body: bytesStream(await readAll(got.body)) }; }),
+    list: (p, c) => read(() => store.list(p, c)),
     presignGet: (k, t) => store.presignGet(k, t),
     put: (k, b, op) => store.put(k, b, op),
     delete: (k) => store.delete(k),
   };
+}
+
+/**
+ * `fn` over `items` with at most `concurrency` in flight. On the first throw it stops: no new item starts, `gate.stopped`
+ * is set (in-flight reads stop retrying), and every in-flight item SETTLES before the first error is rethrown, so the
+ * caller's counters are final and the next org never overlaps this one.
+ */
+export async function markerPool<T>(items: readonly T[], concurrency: number, fn: (item: T) => Promise<void>, gate: { stopped?: boolean }): Promise<void> {
+  let next = 0, failed = false, first: unknown;
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, concurrency), items.length) }, async () => {
+    while (!failed && next < items.length) {
+      const item = items[next++]!;
+      try { await fn(item); } catch (e) { if (!failed) { failed = true; first = e; gate.stopped = true; } }
+    }
+  }));
+  if (failed) throw first;
 }
 export interface ControlsSummary {
   /** Users from the backfill's own SQL enumeration (the fences section's users). */
@@ -338,7 +387,7 @@ const FENCE_KEY = /^[^/]+\/\.admission-inbox\/[^/]+\/v1\/ws=[^/]+\/m=srv_[0-9a-f
  * unreadable (or a key keysFor refuses) as `unreadable`. The caller refuses on any pending or unreadable.
  */
 export async function checkOrgControls(store: ObjectStore, keyRoot: string, org: string, users: Record<string, unknown>[], concurrency = 8,
-  retry: MarkerReadRetry = MARKER_READ_RETRY, counter: MarkerRetryCounter = { retries: 0 }): Promise<ControlsSummary> {
+  gate: { stopped?: boolean } = {}): Promise<ControlsSummary> {
   const io = s3LedgerObjects(store, keyRoot);
   const c: ControlsSummary = { sql_users: 0, fence_objects: 0, users: 0, absent: 0, pending: 0, unreadable: 0 };
   const keys = new Set<string>();
@@ -354,7 +403,7 @@ export async function checkOrgControls(store: ObjectStore, keyRoot: string, org:
   const prefix = `${keyRoot}/.admission-inbox/${org}/`;
   let cursor: string | undefined;
   do {
-    const page = await withMarkerReadRetry(() => store.list(objectKey(prefix.replace(/\/$/u, "")), cursor), retry, counter);
+    const page = await store.list(objectKey(prefix.replace(/\/$/u, "")), cursor);
     for (const item of page.items) {
       const key = String(item.key);
       if (!key.startsWith(prefix) || !FENCE_KEY.test(key)) continue;
@@ -365,16 +414,12 @@ export async function checkOrgControls(store: ObjectStore, keyRoot: string, org:
   } while (cursor);
   const all = [...keys];
   c.users = all.length;
-  let next = 0;
-  await Promise.all(Array.from({ length: Math.min(concurrency, all.length) }, async () => {
-    while (next < all.length) {
-      const key = all[next++]!;
-      let read;
-      try { read = await withMarkerReadRetry(() => io.readFence(key), retry, counter); } catch { c.unreadable++; continue; }
-      if (read.state !== "present") c.absent++;
-      else if (markerFenceUnresolved(read.fence)) c.pending++;
-    }
-  }));
+  await markerPool(all, concurrency, async (key) => {
+    let read;
+    try { read = await io.readFence(key); } catch { c.unreadable++; return; }
+    if (read.state !== "present") c.absent++;
+    else if (markerFenceUnresolved(read.fence)) c.pending++;
+  }, gate);
   return c;
 }
 export interface PopulationSummary {
@@ -583,7 +628,7 @@ export function markerFenceUnresolved(fence: FenceDoc): boolean {
  */
 export async function verifyRevisionPopulation(store: ObjectStore, keyRoot: string, org: string,
   rows: PopulationRows | { revisions: Record<string, unknown>[]; slots: Record<string, unknown>[] }, concurrency = 8,
-  retry: MarkerReadRetry = MARKER_READ_RETRY, counter: MarkerRetryCounter = { retries: 0 }): Promise<PopulationSummary> {
+  gate: { stopped?: boolean } = {}): Promise<PopulationSummary> {
   const pop = rows instanceof PopulationRows ? rows : PopulationRows.of(rows);
   const io = s3LedgerObjects(store, keyRoot);
   const p: PopulationSummary = { revision_rows: pop.revision_rows, slot_rows: pop.slot_rows, invalid_rows: pop.invalid_rows, deleted_rows: 0, expected: 0, covered: 0,
@@ -594,7 +639,7 @@ export async function verifyRevisionPopulation(store: ObjectStore, keyRoot: stri
     const tenant = { orgId: org, workspaceId: g.workspaceId, userId: g.userId };
     let keys: ReturnType<typeof io.keysFor>;
     try { keys = io.keysFor(tenant); } catch { p.invalid_rows += n; continue; }
-    const read = await withMarkerReadRetry(() => io.readFence(keys.fence), retry, counter);
+    const read = await io.readFence(keys.fence);
     if (read.state !== "present") {
       unfencedUsers.add(JSON.stringify([tenant.workspaceId, tenant.userId]));
       const distinct = new Set(g.recordId).size;
@@ -621,12 +666,11 @@ export async function verifyRevisionPopulation(store: ObjectStore, keyRoot: stri
       if (at) at.push(i); else byShard.set(key, [i]);
     }
     const shardKeys = [...byShard.keys()];
-    let next = 0;
-    await Promise.all(Array.from({ length: Math.min(concurrency, shardKeys.length) }, async () => {
-      while (next < shardKeys.length) {
-        const key = shardKeys[next++]!, rowsOf = byShard.get(key)!;
+    await markerPool(shardKeys, concurrency, async (key) => {
+      {
+        const rowsOf = byShard.get(key)!;
         p.shards_read++;
-        const doc = (await withMarkerReadRetry(() => io.readIndex(key), retry, counter))?.doc;
+        const doc = (await io.readIndex(key))?.doc;
         if (doc) p.shards_found++;
         // The shard's identity, checked as the ledger's writer and reader do.
         const ok = !!doc && doc.originId === origin && doc.shard === revisionShard(g.recordId[rowsOf[0]!]!);
@@ -641,7 +685,7 @@ export async function verifyRevisionPopulation(store: ObjectStore, keyRoot: stri
         records.forEach((r, ord) => perRecord.set(r.recordId, (perRecord.get(r.recordId) ?? true) && stale.has(ord)));
         for (const covered of perRecord.values()) { p.expected++; if (covered) p.covered++; else p.missing++; }
       }
-    }));
+    }, gate);
   }
   p.users_without_fence = unfencedUsers.size;
   p.users_with_pending_controls = pendingUsers.size;
@@ -809,7 +853,7 @@ async function proveOrg(o: MarkerRunOptions, org: string, now: () => number, sum
   if (v.missing !== 0 || v.invalid !== 0 || v.failed !== 0) return { verdict: "refused", code: "revision_layout_unverified" };
   // Every user of the org (SQL's and the store's), whatever rows they have: no unresolved control, every fence readable.
   let controls: ControlsSummary;
-  try { controls = await checkOrgControls(o.store, o.keyRoot, org, rows.users, o.concurrency ?? 8, retry, controlRetries); }
+  try { controls = await checkOrgControls(markerRetryingReadStore(o.store, retry, controlRetries), o.keyRoot, org, rows.users, o.concurrency ?? 8, controlRetries); }
   catch (e) { countRetries(); noteUnreadable(summary, "controls", e); return { verdict: "refused", code: "marker_controls_unreadable" }; }
   countRetries();
   for (const k of Object.keys(controls) as (keyof ControlsSummary)[]) summary.controls[k] += controls[k];
@@ -820,7 +864,7 @@ async function proveOrg(o: MarkerRunOptions, org: string, now: () => number, sum
   if (rows.population.revision_rows > rows.maxRows || rows.population.slot_rows > rows.maxRows)
     return { verdict: "refused", code: "revision_population_too_large" };
   let pop: PopulationSummary;
-  try { pop = await verifyRevisionPopulation(o.store, o.keyRoot, org, rows.population, o.concurrency ?? 8, retry, populationRetries); }
+  try { pop = await verifyRevisionPopulation(markerRetryingReadStore(o.store, retry, populationRetries), o.keyRoot, org, rows.population, o.concurrency ?? 8, populationRetries); }
   catch (e) { countRetries(); noteUnreadable(summary, "population", e); return { verdict: "refused", code: "revision_layout_unreadable" }; }
   countRetries();
   for (const k of Object.keys(pop) as (keyof PopulationSummary)[]) summary.population[k] += pop[k];
