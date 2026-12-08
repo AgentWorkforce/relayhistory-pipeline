@@ -5,7 +5,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { btree_gin } from "@electric-sql/pglite/contrib/btree_gin";
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import { ObjectStoreError, objectKey, readAll, type ObjectStore } from "../../shared/vendor.ts";
-import { CANDIDATE_KEYS, NO_HEAD_PARITY_MAX_AGE_SECONDS, acceptedProofKey, exportAcceptedStages, failureCode, exportLockKey, scopedExportSql, type ExportOptions, type ExportSql } from "../accepted-stage-export.ts";
+import { CANDIDATE_KEYS, EXPORT_PHASES, NO_HEAD_PARITY_MAX_AGE_SECONDS, acceptedProofKey, exportAcceptedStages, failureCode, exportLockKey, scopedExportSql, type ExportOptions, type ExportSql } from "../accepted-stage-export.ts";
 import { ACCEPTED_SUFFIX, SUPERSEDED_SUFFIX, acceptedCompleteKey, acquireDrainLock, drainBufferedBatches, parseAcceptedComplete, parseAcceptedMarker } from "../buffered-drain.ts";
 import { applyFenceChange, fenceEpoch, orgFenceAuthorityKey, s3LedgerKeys, s3LedgerObjects, sessionKeyHash } from "../ledger-s3.ts";
 import { BUFFER_STAGE_MAX_BYTES, prepareBufferedStage, putBufferedStage, stagedKey } from "../staging.ts";
@@ -1214,7 +1214,7 @@ describe("Path B: no-head parity, per listed org, default off", () => {
 
 describe("export throughput: concurrent stale pass, bounded reads, progress, one page ahead", () => {
   const one = [{ source: "claude", session: "s1", records: [{ id: "a", rev: 1 }] }];
-  const QUIET: Partial<ExportOptions> = { progress: () => {} };
+  const QUIET: Partial<ExportOptions> = { progress: () => {}, phaseLine: () => {} };
   const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
   const passThrough = (target: ObjectStore, prop: PropertyKey) => {
     const value = (target as unknown as Record<PropertyKey, unknown>)[prop];
@@ -1422,6 +1422,73 @@ describe("export throughput: concurrent stale pass, bounded reads, progress, one
       expect(pauses).toEqual([125, 250, 500, 1000].slice(0, calls - 1));
       await db.exec("SET session_replication_role = replica; DELETE FROM sessions.ingest_buffer_outbox; SET session_replication_role = origin;");
     }
+  });
+
+  test("phase timing: fixed-format lines after each progress line and at the end, numbers and fixed labels only, counts match the run", async () => {
+    const keys: string[] = [];
+    for (let i = 0; i < 5; i++) keys.push((await seed(A, [{ source: "claude", session: `t${i}`, records: [{ id: `t${i}`, rev: 1 }] }])).key);
+    const B = { ...A, userId: "user-2" };
+    keys.push((await seed(B, [{ source: "claude", session: "u2", records: [{ id: "u2", rev: 1 }] }])).key);
+    const store = scratch();
+    await backfillFence(store, A);
+    await backfillFence(store, B);
+    const progressLines: string[] = [], allLines: string[] = [];
+    const summary = await run(store, { pageSize: 1, progressEvery: 2, progress: (l) => progressLines.push(l), phaseLine: (l) => allLines.push(l) });
+    expect(summary).toMatchObject({ rows: 6, written: 6, failed: 0, orgs: { complete: 1 } });
+    expect(progressLines).toHaveLength(3);
+    // After each progress line (pages 2, 4, 6): the verdict-pages line, then the phase line; one more phase line at the end.
+    expect(allLines.map((l) => l.split(" ")[1])).toEqual(["verdict_pages", "phases", "verdict_pages", "phases", "verdict_pages", "phases", "phases"]);
+    const field = String.raw`=(\d+)ms/(\d+)c/(\d+\.\d)%`;
+    const shape = new RegExp(`^accepted-stage-export phases at=(page|end) elapsed_ms=(\\d+) ${EXPORT_PHASES.map((l) => `${l}${field}`).join(" ")}$`);
+    const parsed = allLines.filter((l) => l.split(" ")[1] === "phases").map((l) => {
+      const m = shape.exec(l);
+      expect(m).not.toBeNull();
+      const values = m!.slice(3).map(Number);
+      return { at: m![1], elapsed: Number(m![2]), phase: Object.fromEntries(EXPORT_PHASES.map((label, i) => [label, { ms: values[3 * i]!, calls: values[3 * i + 1]!, pct: values[3 * i + 2]! }])) };
+    });
+    expect(parsed.map((p) => p.at)).toEqual(["page", "page", "page", "end"]);
+    for (const p of parsed) for (const v of Object.values(p.phase)) expect(v.ms >= 0 && v.calls >= 0 && v.pct >= 0).toBe(true);
+    const end = parsed.at(-1)!;
+    const calls = (l: (typeof EXPORT_PHASES)[number]) => end.phase[l]!.calls;
+    // The run's own counts: 6 pages of one row; every row written; then the stale pass and the completion.
+    expect([calls("sql_gate"), calls("sql_orgs"), calls("sql_candidates"), calls("sql_verdict"), calls("sql_candidates_in")]).toEqual([1, 1, 1, 6, 1]);
+    const tx = 1 + 1 + 6 + 1; // orgs, candidates, six verdict pages, the stale pass's CANDIDATES_IN
+    expect([calls("sql_begin"), calls("sql_show"), calls("sql_set"), calls("sql_rollback")]).toEqual([tx, tx, tx, tx]);
+    expect([calls("wall_candidates"), calls("wall_fences"), calls("wall_verdict"), calls("wall_rows"), calls("wall_stale"), calls("wall_complete"), calls("wall_release")]).toEqual([1, 6, 6, 6, 1, 1, 1]);
+    expect([calls("fence_get"), calls("sidecar_get"), calls("sidecar_put"), calls("sidecar_readback")]).toEqual([6, summary.rows, summary.written, 0]);
+    expect([calls("proof_get"), calls("proof_put")]).toEqual([0, 0]);
+    expect([calls("completion_list"), calls("completion_get"), calls("completion_put")]).toEqual([1, 1, 2]); // revoke, then complete
+    expect([calls("stale_list"), calls("stale_get"), calls("stale_put")]).toEqual([1, 6, 0]);
+    expect([calls("lease"), calls("retry_sleep")]).toEqual([2, 0]); // acquire, release
+    // The sequential segments never add up to more than the elapsed time (rounding allowed).
+    const wall = EXPORT_PHASES.filter((l) => l.startsWith("wall_")).reduce((sum, l) => sum + end.phase[l]!.ms, 0);
+    expect(wall).toBeLessThanOrEqual(end.elapsed + 8);
+    expect(parsed[0]!.phase.sql_verdict!.calls).toBe(2);
+    expect(parsed[1]!.phase.sql_verdict!.calls).toBe(4);
+    // Verdict pages: (keys, users, ms) per page since the previous line, plus the run's sums.
+    const vshape = /^accepted-stage-export verdict_pages from=(\d+) keys_sum=(\d+) users_sum=(\d+) ms_sum=(\d+) distinct_users=(\d+) pages=((?:\d+:\d+:\d+)(?:,\d+:\d+:\d+)*)$/;
+    const vparsed = allLines.filter((l) => l.split(" ")[1] === "verdict_pages").map((l) => {
+      const m = vshape.exec(l);
+      expect(m).not.toBeNull();
+      return { from: Number(m![1]), keys: Number(m![2]), users: Number(m![3]), ms: Number(m![4]), distinct: Number(m![5]), pages: m![6]!.split(",").map((p) => p.split(":").map(Number)) };
+    });
+    expect(vparsed.map((v) => [v.from, v.keys, v.users, v.pages.length])).toEqual([[1, 2, 2, 2], [3, 4, 4, 2], [5, 6, 6, 2]]);
+    expect(vparsed.at(-1)!.distinct).toBe(2);
+    for (const v of vparsed) for (const [k, u, ms] of v.pages) expect([k, u, ms! >= 0]).toEqual([1, 1, true]);
+    // The summed page ms is the VERDICT_PAGE statement's own time (sql_verdict), not the transaction's.
+    expect(Math.abs(vparsed.at(-1)!.ms - end.phase.sql_verdict!.ms)).toBeLessThanOrEqual(2);
+    const text = allLines.join("\n");
+    for (const needle of ["org-a", "ws-a", "user-1", "user-2", ORIGIN, "96bulls", "claude", ...keys]) expect(text).not.toContain(needle);
+    // One page of all six keys: 6 keys, 2 users.
+    const one: string[] = [];
+    await run(scratch(), { dryRun: true, pageSize: 10, progressEvery: 1, progress: () => {}, phaseLine: (l) => one.push(l) });
+    expect(one.find((l) => l.includes(" verdict_pages "))).toMatch(/ keys_sum=6 users_sum=2 ms_sum=\d+ distinct_users=2 pages=6:2:\d+$/);
+    // None with progress off; the summary is unchanged by the timing (no new field).
+    const none: string[] = [];
+    await run(scratch(), { pageSize: 1, progressEvery: 0, progress: () => {}, phaseLine: (l) => none.push(l) });
+    expect(none).toEqual([]);
+    expect(Object.keys(summary).sort()).toEqual(["already", "failed", "failed_codes", "fence_absent", "fence_late", "gated", "invalid", "live", "mode", "not_live", "orgs",
+      "rows", "superseded", "updated", "would_supersede", "would_write", "written"]);
   });
 
   test("progress: a counts-only line every N pages and after the last; none with 0", async () => {
