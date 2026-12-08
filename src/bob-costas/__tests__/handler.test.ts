@@ -806,6 +806,9 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
     await fs.put(chunkKey, zstdCompressSync(Buffer.from(text)));
     const reads = { chunks: 0 };
     let onPut: ((key: string) => Promise<void> | void) | null = null;
+    // A backend that commits a PUT whatever its abort signal says (S3 may have committed the bytes already).
+    let ignoreSignal = false;
+    const heads: string[] = [];
     const store = new Proxy(fs, {
       get(target, key) {
         const value = Reflect.get(target, key);
@@ -815,9 +818,15 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
             return (value as (...a: unknown[]) => unknown).call(target, k, ...rest);
           };
         if (key === "put")
-          return async (k: unknown, ...rest: unknown[]) => {
+          return async (k: unknown, body: unknown, opts?: Record<string, unknown>) => {
             await onPut?.(String(k));
-            return (value as (...a: unknown[]) => unknown).call(target, k, ...rest);
+            const sent = ignoreSignal && opts ? { ...opts, signal: undefined } : opts;
+            return (value as (...a: unknown[]) => unknown).call(target, k, body, sent);
+          };
+        if (key === "head")
+          return (k: unknown) => {
+            heads.push(String(k));
+            return (value as (...a: unknown[]) => unknown).call(target, k);
           };
         return typeof value === "function" ? value.bind(target) : value;
       },
@@ -872,6 +881,8 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
       setOnPut: (f: typeof onPut) => { onPut = f; },
       setOutput: (f: typeof output) => { output = f; },
       setOnQuery: (f: typeof onQuery) => { onQuery = f; },
+      setIgnoreSignal: (v: boolean) => { ignoreSignal = v; },
+      heads,
     };
   }
 
@@ -1149,12 +1160,57 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
     expect((await f.rows()).map((r) => r.kind)).toEqual(["short"]);
   }, 30_000);
 
+  it("a held sibling PUT released after the dedicated job committed never replaces its object: the write loop stops at the deadline (HOLD ac951f88)", async () => {
+    const ALPHA = { text: "ALPHA summary of the session", tokens: 11 };
+    const BETA = { text: "BETA summary of the session", tokens: 29 };
+    const f = await fixture();
+    f.setOutput((kind) => (kind === "short" ? ALPHA : null));
+    const c = clock(10_000);
+    let release!: () => void;
+    const held = new Promise<void>((r) => { release = r; });
+    let alphaPut!: Promise<void>;
+    const puts: string[] = [];
+    f.setOnPut((key) => {
+      if (key !== SHORT_KEY) return;
+      puts.push(key);
+      if (puts.length > 1) return;
+      // The sibling's If-None-Match PUT of Alpha is held, and the clock passes the sibling's deadline meanwhile.
+      alphaPut = (async () => { setTimeout(() => c.at(101_000), 50); await held; })();
+      return alphaPut;
+    });
+    expect(await f.handler("long", { ...on, ...budget, now: c.now })(message, recorder)).toBeUndefined();
+    expect((await f.rows()).map((r) => r.kind)).toEqual(["long"]);
+    // The dedicated short job (Beta) commits its object, pointer and 29-token row first.
+    f.setOutput((kind) => (kind === "short" ? BETA : null));
+    expect(await f.handler("short", on)(message, recorder)).toBeUndefined();
+    const beta = (await f.row("short"))!;
+    expect([Number(beta.tokens_in), Number(beta.tokens_out)]).toEqual([29, 29]);
+    expect((await f.open("short"))?.summary).toBe(BETA.text);
+    const putsBefore = puts.length;
+    const headsBefore = f.heads.filter((k) => k === SHORT_KEY).length;
+    // Alpha is released: its If-None-Match fails (already_exists), and the abandoned loop must not HEAD again and
+    // replace Beta with If-Match. The store ignores the abort signal here, so only the loop's own checks stop it.
+    f.setIgnoreSignal(true);
+    release();
+    await alphaPut;
+    await new Promise((r) => setTimeout(r, 300));
+    expect(puts.length).toBe(putsBefore);
+    expect(f.heads.filter((k) => k === SHORT_KEY).length).toBe(headsBefore);
+    expect(await f.row("short")).toEqual(beta);
+    expect((await f.open("short"))?.summary).toBe(BETA.text);
+    // The next short delivery reads the current object fine: no summary_object_integrity.
+    expect(await f.handler("short", on)(message, recorder)).toEqual({ status: "skipped", reason: "summary_current" });
+    expect(f.directory.writes.map((w) => (w as { summary: string }).summary)).toEqual([BETA.text, BETA.text]);
+  }, 30_000);
+
   it("a held sibling PUT that lands after the delivery returned is never reused: the dedicated job's object, row tokens and directory text are one completion (finding 1, HOLD 439549e7)", async () => {
     const ALPHA = { text: "ALPHA summary of the session", tokens: 11 };
     const BETA = { text: "BETA summary of the session", tokens: 29 };
     const f = await fixture();
     f.setOutput((kind) => (kind === "short" ? ALPHA : null));
     const c = clock(10_000);
+    // The abandoned PUT's bytes still land (a backend that had committed them before the abort).
+    f.setIgnoreSignal(true);
     let release!: () => void;
     const held = new Promise<void>((r) => { release = r; });
     let landed!: Promise<void>;

@@ -202,6 +202,13 @@ export async function writeSummaryObject(args: {
   storeTimeoutMs?: number;
   /** false: replace an object already there instead of reusing it (default true). */
   reuse?: boolean;
+  /**
+   * The caller's cancellation (a shared-read sibling's deadline). `check` throws once the caller has abandoned
+   * the write or its deadline has passed; it runs before every store call (head, get, put, and every retry) and
+   * after every await, and `signal` goes to the store calls that take one. So once the caller's publication lock
+   * is gone the loop makes no further store call and never captures a new object version. Absent: unchanged.
+   */
+  cancel?: { signal: AbortSignal; check(): void };
 }): Promise<WrittenSummary | { outcome: "stale"; storedRevision: number }> {
   const { store, record } = args;
   if (record.revision !== args.current.revision)
@@ -211,13 +218,16 @@ export async function writeSummaryObject(args: {
     withDeadline(fn, args.storeTimeoutMs);
   let current: { keyId: string; key: CryptoKey } | undefined;
   let sealed: { body: Uint8Array; sha256: string } | undefined;
+  const checkpoint = () => args.cancel?.check();
   for (let attempt = 0; attempt < MAX_WRITE_ATTEMPTS; attempt++) {
+    checkpoint();
     let head;
     try {
       head = await call(() => store.head(k));
     } catch (err) {
       throw storeError(err);
     }
+    checkpoint();
     const keyId = head?.metadata[META_SUMMARY_KEY_ID];
     // 96bulls deviation: the current key is resolved before the reuse check, and
     // an object is reused only if it is already under that key, so a key
@@ -232,6 +242,7 @@ export async function writeSummaryObject(args: {
       }
       const body = await seal(current, args.key, record);
       sealed = { body, sha256: await sha256Hex(body) };
+      checkpoint();
     }
     if (
       args.reuse !== false &&
@@ -242,13 +253,16 @@ export async function writeSummaryObject(args: {
       head.metadata[META_SUMMARY_REVISION] === String(record.revision) &&
       head.metadata[META_SUMMARY_STATUS] === record.status
     ) {
-      const reused = await storedDigest(call, store, k);
+      const reused = await storedDigest(call, store, k, args.cancel?.signal);
+      checkpoint();
       if (reused)
         return { outcome: "written", key: args.key, sha256: reused, keyId };
     }
+    checkpoint();
     try {
       await call(() =>
         store.put(k, sealed!.body, {
+          ...(args.cancel ? { signal: args.cancel.signal } : {}),
           ...(head ? { ifMatch: head.version } : { ifNoneMatch: true }),
           contentSha256: sealed!.sha256,
           contentType: "application/json",
@@ -285,9 +299,10 @@ async function storedDigest(
   call: <T>(fn: () => Promise<T>) => Promise<T>,
   store: ObjectStore,
   k: ReturnType<typeof objectKey>,
+  signal?: AbortSignal,
 ): Promise<string | undefined> {
   try {
-    const object = await call(() => store.getObject(k));
+    const object = await call(() => (signal ? store.getObject(k, undefined, { signal }) : store.getObject(k)));
     if (object.meta.size > MAX_SUMMARY_OBJECT_BYTES) {
       await object.body.cancel().catch(() => undefined);
       return undefined;

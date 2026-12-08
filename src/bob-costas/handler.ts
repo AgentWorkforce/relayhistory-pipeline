@@ -494,9 +494,20 @@ const SIBLING_DEADLINE_POLL_MS = 100;
  * lookup, a stalled store call) rejects as soon as the deadline passes and the delivery settles regardless.
  */
 class SiblingDeadline {
+  readonly #abort = new AbortController();
   constructor(readonly at: number, readonly now: () => number) {}
+  /** Aborted once the deadline is seen to pass or the caller abandons: stops writeSummaryObject's store calls. */
+  get signal(): AbortSignal {
+    return this.#abort.signal;
+  }
+  abandon(): void {
+    if (!this.#abort.signal.aborted) this.#abort.abort(siblingDeadlinePassed());
+  }
   passed(): boolean {
-    return this.now() >= this.at;
+    if (this.#abort.signal.aborted) return true;
+    if (this.now() < this.at) return false;
+    this.abandon();
+    return true;
   }
   /** What is left, in ms (at least 1, for a timeout setting). */
   left(): number {
@@ -684,6 +695,9 @@ async function publishOutcome(
         current,
         ...(until ? { storeTimeoutMs: siblingStoreTimeoutMs(until) } : {}),
         ...(t.currentKeyId !== undefined ? { reuse: false } : {}),
+        // The same deadline inside the write: once it passes (or the sibling is abandoned) the conditional-write
+        // loop makes no further store call, so it never replaces another job's object outside the lock.
+        ...(until ? { cancel: until } : {}),
       });
       const written = until ? await until.race(write) : await write;
       // A sibling's object write that returned after its deadline: no upsert and no commit follow.
@@ -774,6 +788,8 @@ async function publishOutcome(
     await tx.query("COMMIT");
   } catch (err) {
     if (until) {
+      // The sibling is over: anything of it still running (an object write's retry loop) stops.
+      until.abandon();
       abandoned = true;
       abandon(client);
     } else await client.query("ROLLBACK").catch(() => undefined);
@@ -1226,6 +1242,8 @@ export function bobCostasHandler(
       await until.race(publishSibling(kind, built.digest, m, { ...target, currentKeyId, nowMs, until })).catch(() => {
         log.info("summary sibling not built", { stage: `summary-${SIBLING[kind]}`, kind: SIBLING[kind], reason: "lease_budget", state: "settled" });
       });
+      // The delivery no longer waits on it: whatever of the sibling is still running makes no further store call.
+      until.abandon();
     }
   };
 }
