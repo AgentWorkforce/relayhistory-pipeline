@@ -1018,7 +1018,7 @@ async function dispatchLambdaEvent(event: PipelineLambdaEvent, ready: () => Prom
       // or deadline exit, then the bounded catch-up RPC committed. An idle
       // drain is healthy; a candidate-level catch-up skip is not an
       // infrastructure failure.
-      const drainHealthy = s.failed === 0 && s.jobFailed === 0 && !s.deadlineExit;
+      const drainHealthy = s.failed === 0 && s.jobFailed === 0 && s.lost === 0 && !s.deadlineExit;
       if (rt.env.searchJobs.evidenceCatchUp && drainHealthy && !deadline?.()) {
         const catchUpLimit = rt.env.searchJobs.evidenceCatchUp.limit;
         try {

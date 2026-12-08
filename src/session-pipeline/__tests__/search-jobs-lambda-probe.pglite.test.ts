@@ -168,6 +168,46 @@ describe("the real handler: SQS invocations that never reach the probe step, and
     )).rows).toEqual([{ jobs: 1, health: 0 }]);
   }, 120_000);
 
+  test("a lost settlement preserves the leased job but does not record catch-up health", async () => {
+    process.env.SEARCH_JOBS_ENABLED = "1";
+    const BASE = {
+      AWS_REGION: "us-east-1", PIPELINE_RAW_S3_BUCKET: "bucket", PIPELINE_KEY_PREFIX: "96bulls", PIPELINE_ORG_FROM_PREFIX: "true",
+      SESSION_PIPELINE_SECRET_ARN: "arn", SESSION_PIPELINE_QUEUE_URL: "https://sqs",
+    };
+    const { pg } = await db();
+    const message = wake("lease-lost");
+    await enqueueSearchWake(pg, message);
+    await pg.exec("DELETE FROM sessions.work_group_evidence_catch_up_health");
+    const search = {
+      transact: async <T>(work: (tx: PGlite) => Promise<T>) => {
+        const result = await pg.transaction((tx) => work(tx as never));
+        // Expire the server-owned receipt after the pass but before settlement.
+        // settle_search_job_v1 must refuse it without turning that refusal into
+        // evidence that the deployed drain is healthy.
+        await pg.exec("UPDATE sessions.search_job_claims SET lease_until=clock_timestamp()-interval '1 second'");
+        return result;
+      },
+    } as unknown as SearchIndexDeps;
+    const hoop = { query: (text: string, params?: unknown[]) => pg.query(text, params), end: async () => {},
+      pool: { connect: async () => ({ query: (text: string, params?: unknown[]) => pg.query(text, params), release() {} }) } } as unknown as HoopDb;
+    const rt = {
+      env: lambdaEnv({ ...BASE, SEARCH_INDEX_ENABLED: "1", SEARCH_JOBS_ENABLED: "1", SEARCH_JOBS_CLAIM: "1",
+        SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED: "true" }),
+      deps: { pointer: { db: hoop, reader: { provider: "s3" } }, search },
+    } as unknown as Runtime;
+    const handler = createPipelineLambdaHandler({ loadRuntime: async () => rt });
+
+    expect(await handler(
+      { searchJobs: true } as never,
+      { getRemainingTimeInMillis: () => 300_000 } as never,
+    )).toEqual({ ok: true });
+    expect((await pg.query<{ jobs: number; claims: number; health: number }>(
+      `SELECT (SELECT count(*)::int FROM sessions.pipeline_jobs WHERE stage='search-index') AS jobs,
+              (SELECT count(*)::int FROM sessions.search_job_claims) AS claims,
+              (SELECT count(*)::int FROM sessions.work_group_evidence_catch_up_health) AS health`,
+    )).rows).toEqual([{ jobs: 1, claims: 1, health: 0 }]);
+  }, 120_000);
+
   test("continuous ordinary backlog and low remaining time: every SQS invocation completes K ordinary passes; the held scope recovers through the scheduled invocation", async () => {
     const { pg, search, counts } = await db();
     process.env.SEARCH_JOBS_ENABLED = "1";

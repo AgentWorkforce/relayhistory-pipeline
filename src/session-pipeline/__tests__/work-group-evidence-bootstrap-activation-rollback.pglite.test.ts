@@ -65,6 +65,8 @@ async function rollback(db: PGlite) {
 
 test("evidence bootstrap activation rollback is checksum/newest guarded and cleanly reapplies", async () => {
   expect(DOWN).toContain("BEGIN ISOLATION LEVEL READ COMMITTED;");
+  expect(DOWN.indexOf("pg_advisory_xact_lock(961996,1)"))
+    .toBeLessThan(DOWN.indexOf("LOCK TABLE sessions.__96bulls_migrations"));
   expect(DOWN).toContain(SHA);
   const db = await database();
   await db.query("UPDATE sessions.__96bulls_migrations SET sha256=repeat('0',64) WHERE name=$1", [STEP]);

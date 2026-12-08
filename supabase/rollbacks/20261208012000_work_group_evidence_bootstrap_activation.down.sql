@@ -1,4 +1,6 @@
 BEGIN ISOLATION LEVEL READ COMMITTED;
+SET LOCAL lock_timeout = '5s';
+SELECT pg_advisory_xact_lock(961996,1);
 LOCK TABLE sessions.__96bulls_migrations IN SHARE ROW EXCLUSIVE MODE;
 
 DO $guard$
