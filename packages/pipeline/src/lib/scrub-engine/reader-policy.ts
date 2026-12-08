@@ -53,14 +53,22 @@ export function assertReaderChunkMetadata(metadata: Record<string, string>, mark
   }
 }
 
-/** Bind metadata to the same GET as the body; cancel a refused body before consuming it. */
+/**
+ * Bind metadata to the same GET as the body; cancel a refused body before consuming it. The cancel is
+ * started, never awaited: the policy refusal is thrown at once, so a store whose cancel() never settles
+ * cannot hold the caller (a bounded read past its deadline, a worker past its liveness window).
+ */
 export async function readerChunkBody(object: GetObject, marker: unknown, maximum?: number): Promise<ReadableStream<Uint8Array>> {
   if (maximum === undefined) return object.body;
   try {
     assertReaderChunkMetadata(object.meta.metadata ?? {}, marker, maximum);
     return object.body;
   } catch (error) {
-    await object.body.cancel().catch(() => {});
+    try {
+      void Promise.resolve(object.body.cancel()).catch(() => {});
+    } catch {
+      // A synchronous cancel failure (for example a locked stream) cannot replace the refusal.
+    }
     throw error;
   }
 }

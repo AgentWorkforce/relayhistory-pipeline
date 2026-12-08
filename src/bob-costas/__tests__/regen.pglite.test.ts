@@ -96,16 +96,19 @@ async function world() {
   }
   type HandleOpts = {
     regen: BobCostasRegen | null; now?: Date; summarizer?: Summarizer; kind?: "short" | "long"; workKey?: string; inputCaps?: SummaryInputCaps;
+    /** Stage delivery attempt, read deadline and a clock override (the read-deadline fixtures). */
+    deliveryAttempt?: number; readDeadlineMs?: number; clock?: () => Date;
   };
   const run = (id: string, opts: HandleOpts) => {
     const handler = bobCostasHandler(opts.kind ?? "long", {
       db, reader, store, directory, keyring, summarizer: opts.summarizer ?? extractiveSummarizer,
-      regen: opts.regen, now: () => opts.now ?? T0, ...(opts.inputCaps ? { inputCaps: opts.inputCaps } : {}),
+      regen: opts.regen, now: opts.clock ?? (() => opts.now ?? T0), ...(opts.inputCaps ? { inputCaps: opts.inputCaps } : {}),
+      ...(opts.readDeadlineMs !== undefined ? { readDeadlineMs: opts.readDeadlineMs } : {}),
     });
     return handler({
       payload: { manifestKey: keyOf(id) }, workKey: opts.workKey,
       ctx: { orgId: "o", session_uuid: "01a188e1-ef86-7892-9389-39149894eeec" },
-    } as never, { log: { info: () => {} } } as never);
+    } as never, { log: { info: () => {} } } as never, opts.deliveryAttempt);
   };
   async function handle(id: string, opts: HandleOpts) {
     return captureLogs(() => run(id, opts));
@@ -540,5 +543,28 @@ describe("flags on, input caps on (BOB_COSTAS_INPUT_SAMPLING): quarantined and s
     const stamp = await w.handle("sampled-stamp", { regen: TURNS, inputCaps: SAMPLED });
     expect(stamp.result).toEqual({ status: "skipped", reason: "summary_current" });
     expect((await w.row("sampled-stamp"))!.covered_turns).toBe(n);
+  });
+});
+
+describe("read deadline on the coverage-stamp path (review HOLD f01380f8, Major 2)", () => {
+  const TURNS = regenOf({ SUMMARY_REGEN_TURNS_ENABLED: "true", SUMMARY_REGEN_TURN_THRESHOLD: "3", SUMMARY_REGEN_IDLE_SECONDS: "600" });
+  // 20 s per clock reading against a 10 s read deadline: the coverage-check read passes it.
+  const slowClock = () => { let t = T0.getTime(); return () => new Date((t += 20_000)); };
+
+  test("a current legacy row (covered_turns NULL, turns on): a timeout on ANY queue attempt retries with the row left ready and UNSTAMPED, never stamping 0 and never quarantining", async () => {
+    const w = await world();
+    await w.session("legacy", 4, 2);
+    await w.handle("legacy", { regen: null }); // written before the flag: covered_turns NULL
+    expect(await w.row("legacy")).toMatchObject({ status: "ready", covered_turns: null });
+    const first = await w.attempt("legacy", { regen: TURNS, deliveryAttempt: 1, readDeadlineMs: 10_000, clock: slowClock() });
+    expect(first.error).toMatchObject({ code: "summary_read_deadline", retryable: true });
+    expect(await w.row("legacy")).toMatchObject({ status: "ready", covered_turns: null });
+    const before = await w.row("legacy");
+    for (const deliveryAttempt of [2, 4]) {
+      const again = await w.attempt("legacy", { regen: TURNS, deliveryAttempt, readDeadlineMs: 10_000, clock: slowClock() });
+      expect(again.error).toMatchObject({ code: "summary_read_deadline", retryable: true });
+      expect(await w.row("legacy")).toEqual(before);
+    }
+    expect(await w.row("legacy")).toMatchObject({ status: "ready", covered_turns: null });
   });
 });

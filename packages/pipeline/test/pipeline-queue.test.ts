@@ -485,6 +485,56 @@ describe("postgres backend", () => {
     expect(await jobs()).toEqual([]);
   });
 
+  it("a summary read that never finishes (retryable summary_read_deadline every time) is dead-lettered at the stage's maxAttempts, then never handled again", async () => {
+    const queue = postgresPipelineQueue(db);
+    const max = STAGE_REGISTRY["summary-long"].maxAttempts;
+    let calls = 0;
+    const deps = postgresDeps({
+      "summary-long": async () => {
+        calls += 1;
+        throw new PipelineError("summary_read_deadline", "the summary input read passed its deadline", true);
+      },
+    });
+    await queue.send(message("summary-long", "poison"));
+    for (let attempt = 1; attempt <= max; attempt += 1) {
+      const result = await pollPostgresStage({ sql: db, stage: "summary-long", deps });
+      expect(result).toMatchObject(attempt < max ? { retried: 1 } : { exhausted: 1 });
+      if (attempt < max) await fastForward();
+    }
+    expect(calls).toBe(max);
+    expect(await jobs()).toEqual([{ stage: "summary-long", dlq: true, attempts: 0, work_key: "poison" }]);
+    // The DLQ delivery records the dead letter and acks; the summary is not re-enqueued and not handled again.
+    expect(await pollPostgresStage({ sql: db, stage: "summary-long", deps })).toMatchObject({ claimed: 1, acked: 1 });
+    expect(calls).toBe(max);
+    expect(await jobs()).toEqual([]);
+    const [letter] = await deps.deadLetters.list({});
+    expect(letter).toMatchObject({ state: "dead", deadCount: 1 });
+  });
+
+  it("a poison summary (retrying with backoff) never starves normal summaries: they complete while it waits", async () => {
+    const queue = postgresPipelineQueue(db);
+    const done: string[] = [];
+    let poisonCalls = 0;
+    const deps = postgresDeps({
+      "summary-long": async body => {
+        if (body.workKey === "poison") {
+          poisonCalls += 1;
+          throw new PipelineError("summary_read_deadline", "the summary input read passed its deadline", true);
+        }
+        done.push(body.workKey);
+      },
+    });
+    await queue.sendBatch(["poison", "a", "b"].map(key => message("summary-long", key)));
+    const first = await pollPostgresStage({ sql: db, stage: "summary-long", deps, batchSize: 1 });
+    expect(first).toMatchObject({ claimed: 1, retried: 1 });
+    // The poison is backed off (invisible); the next two polls each take a normal summary.
+    expect(await pollPostgresStage({ sql: db, stage: "summary-long", deps, batchSize: 1 })).toMatchObject({ claimed: 1, acked: 1 });
+    expect(await pollPostgresStage({ sql: db, stage: "summary-long", deps, batchSize: 1 })).toMatchObject({ claimed: 1, acked: 1 });
+    expect(done.sort()).toEqual(["a", "b"]);
+    expect(poisonCalls).toBe(1);
+    expect((await jobs()).map(j => j.work_key)).toEqual(["poison"]);
+  });
+
   it("carries a manifest from object-landed to the index", async () => {
     const queue = postgresPipelineQueue(db);
     const deadLetters = postgresDeadLetterStore(db);

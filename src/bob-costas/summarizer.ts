@@ -20,6 +20,7 @@ import {
   parseRelayhistoryRecord,
   relayhistoryEventTime,
   relayhistoryNewestAcrossOrigins,
+  relayhistoryNewestAcrossOriginsSteps,
   relayhistoryRecordKey,
   relayhistoryRevisionContent,
   type RelayhistoryStreamRecord,
@@ -457,20 +458,57 @@ export class DigestBuilder {
   }
 
   /**
+   * settled(), in steps: the same records in the same order. Every phase yields after at most `every` records:
+   * the across-origins fold, the survivor filter, the run sorts and each merge (both tails included), so no
+   * synchronous block grows with the session.
+   */
+  private *settledSteps(every: number): Generator<void, RelayhistoryStreamRecord[], void> {
+    const isSurvivor = (record: RelayhistoryStreamRecord) => record.operation === "upsert" && record.payload !== null;
+    if (this.strict) {
+      // The same try as settled(): a refusal anywhere in the fold, filter or sort falls through to the fallback.
+      try {
+        const newest = yield* relayhistoryNewestAcrossOriginsSteps(this.strict.values(), every);
+        const survivors = yield* filterSteps(newest, isSurvivor, every);
+        return yield* stableSortSteps(survivors, (left, right) => compareRelayhistoryOrder(
+          relayhistoryEventTime(left), left, relayhistoryEventTime(right), right), every);
+      } catch {
+        // Fall through to the fallback fold.
+      }
+    }
+    const survivors = yield* filterSteps(this.fallback.values(), isSurvivor, every);
+    return yield* stableSortSteps(survivors, (a, b) => relayhistoryEventTime(a) - relayhistoryEventTime(b), every);
+  }
+
+  /**
    * Settled delivery records into the digest, as the projection reads them
    * (`relayhistory-projection.ts`): tool_call `name` is a tool; a session_event `text` row is
    * a turn by `role`, except control rows (`control_kind`, `is_meta`) and sidechain user rows
    * (subagent prompts), which the projection skips too; `model` from any record.
    */
   private digestEnvelopes(): void {
+    const it = this.digestEnvelopeSteps(Number.POSITIVE_INFINITY);
+    while (!it.next().done);
+  }
+
+  /**
+   * The envelope digest as steps: yields after every `every` settled records, so finishCooperative can give
+   * the event loop (probes, the lease heartbeat) a turn during a large fold. The sort in settled() stays one
+   * synchronous step, bounded by the input caps.
+   */
+  private *digestEnvelopeSteps(every: number): Generator<void, void, void> {
     const d = this.d;
-    const settled = this.settled();
+    // The settle itself is stepped too: survivors are sorted in runs of `every` and merged stably, so no single
+    // synchronous block grows with the session (envelope sessions are read whole, past the per-chunk caps).
+    const settled = Number.isFinite(every) ? yield* this.settledSteps(every) : this.settled();
+    yield;
     this.strict = null;
     this.fallback.clear();
     d.records += settled.length;
     let first: number | undefined;
     let last: number | undefined;
+    let n = 0;
     for (const record of settled) {
+      if (++n % every === 0) yield;
       const p = record.payload!;
       const ms = relayhistoryEventTime(record);
       if (Number.isFinite(ms)) {
@@ -502,8 +540,18 @@ export class DigestBuilder {
   }
 
   finish(): SessionDigest {
-    const d = this.d;
     if (this.sawEnvelopes) this.digestEnvelopes();
+    return this.complete();
+  }
+
+  /** finish(), giving `pause` a turn between settle steps (every `every` records); the same digest. */
+  async finishCooperative(pause: () => Promise<void>, every = 2_000): Promise<SessionDigest> {
+    if (this.sawEnvelopes) for (const _ of this.digestEnvelopeSteps(every)) await pause();
+    return this.complete();
+  }
+
+  private complete(): SessionDigest {
+    const d = this.d;
     d.userTurns = this.turns.turns();
     d.userTurnCount = this.turns.count;
     if (d.userTurns.length < d.userTurnCount || this.textDropped > 0) d.userTurnsSampled = true;
@@ -591,3 +639,43 @@ export const extractiveSummarizer: Summarizer = {
     return { text: scrubText(text), modelId: this.id, tokensIn: 0, tokensOut: 0 };
   },
 };
+
+/** The kept items of `items`, in order, yielding after every `every` items visited. */
+export function* filterSteps<T>(items: Iterable<T>, keep: (item: T) => boolean, every: number): Generator<void, T[], void> {
+  const out: T[] = [];
+  let visited = 0;
+  for (const item of items) {
+    if (keep(item)) out.push(item);
+    if (++visited % every === 0) yield;
+  }
+  return out;
+}
+
+/**
+ * The same result as a stable `items.slice().sort(cmp)`, in steps: runs of `every` are sorted (each run is
+ * one step), then merged pairwise, yielding after every `every` items placed, the leftover tails included.
+ * Ties take the left run first, which keeps every merge stable.
+ */
+export function* stableSortSteps<T>(items: readonly T[], cmp: (a: T, b: T) => number, every: number): Generator<void, T[], void> {
+  let runs: T[][] = [];
+  for (let i = 0; i < items.length; i += every) { runs.push(items.slice(i, i + every).sort(cmp)); yield; }
+  while (runs.length > 1) {
+    const next: T[][] = [];
+    for (let r = 0; r < runs.length; r += 2) {
+      const a = runs[r]!, b = runs[r + 1];
+      if (!b) { next.push(a); continue; }
+      const out: T[] = [];
+      let i = 0, j = 0;
+      while (i < a.length && j < b.length) {
+        out.push(cmp(b[j]!, a[i]!) < 0 ? b[j++]! : a[i++]!);
+        if (out.length % every === 0) yield;
+      }
+      while (i < a.length) { out.push(a[i++]!); if (out.length % every === 0) yield; }
+      while (j < b.length) { out.push(b[j++]!); if (out.length % every === 0) yield; }
+      next.push(out);
+      yield;
+    }
+    runs = next;
+  }
+  return runs[0] ?? [];
+}
