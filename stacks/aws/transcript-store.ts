@@ -167,6 +167,7 @@ import {
   SESSION_ANALYSIS_JOB_RESOURCES,
   SESSION_BUFFERED_SEARCH_FEED_RESOURCES,
   SESSION_BUFFERED_ERASURE_DELETE_RESOURCES,
+  SESSION_LOW_PRIORITY_RESOURCES,
   SESSION_PIPELINE_RESOURCES,
   assertSessionPipelineInputs,
   pipelineBucketStatements,
@@ -503,6 +504,8 @@ export type TranscriptStorePlanPhase =
   | "session buffered search feed update"
   | "session buffered erasure delete rollout"
   | "session buffered erasure delete update"
+  | "session low priority queue rollout"
+  | "session low priority queue update"
   | "repo tag rename"
   | "upload inbox rollout"
   | "upload inbox update"
@@ -759,6 +762,104 @@ function sessionBufferedErasureDeletePhase(operations: ReadonlyMap<string, strin
   return phase;
 }
 
+/**
+ * The low-priority lane (sessionPipeline.lowPriorityQueue) is its own reviewed phase, never a mixed rollout.
+ * Rollout: its resources are created (all, or the rest after a partial apply). Update: only the event source
+ * mapping changes in place (enabled, or its cap); the queues and the alarm stay noop, so neither queue policy can
+ * widen in an update. The rest of the plan is noop, or exactly a session pipeline update (the function's env when
+ * `enabled` flips), checked as the other phases check it.
+ */
+function sessionLowPriorityQueuePhase(operations: ReadonlyMap<string, string>, detailedPlanText: string, stateSnapshotText: string | undefined, refuse: (why: string) => never): TranscriptStorePlanPhase | undefined {
+  const low = SESSION_LOW_PRIORITY_RESOURCES as readonly string[];
+  const actions = low.map((r) => operations.get(r) ?? "noop");
+  if (actions.every((a) => a === "noop")) return undefined;
+  const phase: TranscriptStorePlanPhase | undefined = actions.every((a) => a === "create" || a === "noop")
+    ? "session low priority queue rollout"
+    : low.every((r) => (operations.get(r) ?? "noop") === (r === "session-events-low-mapping" ? "update" : "noop"))
+      ? "session low priority queue update"
+      : undefined;
+  if (!phase) return refuse("low priority queue resources have an unsafe action combination");
+  const allowed = new Set<string>([...low, ...SESSION_PIPELINE_RESOURCES, ...ROLE_GRANT_RESOURCES, ...SESSION_READ_API_RESOURCES]);
+  if ([...operations].some(([r, a]) => a !== "noop" && !allowed.has(r))) return refuse("low priority queue requires a separate reviewed phase");
+  const mappingAction = operations.get("session-events-low-mapping") ?? "noop";
+  if (mappingAction !== "noop") assertLowPriorityMappingDiff(detailedPlanText, mappingAction, refuse);
+  const readApi = SESSION_READ_API_RESOURCES as readonly string[];
+  if (!readApi.every((r) => !operations.has(r) || operations.get(r) === "noop")) {
+    if (!readApiCodeOnlyShape(operations)) return refuse("low priority queue: read api may not change in same plan");
+    assertReadApiCodeOnlyCascade(detailedPlanText, stateSnapshotText, (why) => refuse("low priority queue: " + why));
+  }
+  const rest = new Map([...operations].filter(([r]) => !low.includes(r) && !readApi.includes(r)));
+  if ([...rest.values()].every((a) => a === "noop")) return phase;
+  if (sessionPipelinePhase(rest) !== "session pipeline update") return refuse("low priority queue: rest must be noop or session pipeline update");
+  assertPipelineRoleCascadeDiff(rest, detailedPlanText, stateSnapshotText, refuse);
+  return phase;
+}
+
+/** The low-priority lane's concurrency bounds (session-pipeline.ts assertSessionPipelineInputs lowPriorityQueue.maxConcurrency). */
+const LOW_PRIORITY_MIN_CONCURRENCY = 2, LOW_PRIORITY_MAX_CONCURRENCY = 10;
+
+/**
+ * The low mapping's detailed block, held to the lane's intent whatever the typed inputs said. Both sides of the
+ * rendered property document are parsed back into typed YAML (parsePlanYaml, as the srv-writer guard does): the
+ * PLANNED side (create: the document; update: its unchanged and `+` lines) and, for an update, the PRIOR side (its
+ * unchanged and `-` lines). The planned `properties` must hold a real `scalingConfig` object whose only key is
+ * `MaximumConcurrency`, an integer within 2-10, whether added, changed or left as it was (a key literally named
+ * "scalingConfig.MaximumConcurrency" is not that object: the provider reads props.scalingConfig), and a boolean
+ * `enabled`. An update must also change something, and only `enabled` and `scalingConfig`, compared property by
+ * property on the parsed values: never the queue it reads, the function, the batch shape or tags. An update with no
+ * declared change, or text the parser does not know, refuses.
+ */
+function assertLowPriorityMappingDiff(detailedPlanText: string, action: string, refuse: (why: string) => never) {
+  const label = "low priority queue: session-events-low-mapping";
+  const lines = detailedPlanText.split(/\r?\n/).map((line) => line.replace(/\x1b\[[0-9;]*m/g, ""));
+  // A header may carry a suffix after its action (a mode or a "(renamed from …)" note): match it, and end the
+  // block at the next header whatever follows its action.
+  const header = `[session-events-low-mapping] ${action}`;
+  const start = lines.findIndex((line) => line.trim() === header || line.trim().startsWith(`${header} `));
+  if (start < 0) return refuse(`${label} ${action} is missing from the detailed plan`);
+  const rest = lines.slice(start + 1);
+  const end = rest.findIndex((line) => /^\s*\[[^\]]+\]\s+\S+(?:\s.*)?$/.test(line));
+  const block = (end < 0 ? rest : rest.slice(0, end)).filter((line) => line.trim() !== "");
+  if (block.length === 1 && block[0]!.trim() === "no declared property changes")
+    return refuse(`${label} ${action} declares no property changes`);
+  // formatPlanLines indents every document line by two spaces; a change line is `- ` or `+ ` after that margin.
+  const side = (keep: "-" | "+") => block.flatMap((line) => {
+    const change = /^  ([+-]) (.*)$/.exec(line);
+    if (change) return change[1] === keep ? [change[2]!] : [];
+    if (!line.startsWith("  ")) refuse(`${label} ${action}: a line outside the rendered properties`);
+    return [line.slice(2)];
+  });
+  type Props = { [key: string]: PlanYaml };
+  const isMap = (value: unknown): value is Props => value !== null && typeof value === "object" && !Array.isArray(value);
+  const properties = (which: "planned" | "prior", source: string[]): Props => {
+    const tree = parsePlanYaml(source, (why) => refuse(`${label} ${action}: the ${which} properties cannot be read (${why})`));
+    if (!isMap(tree) || JSON.stringify(Object.keys(tree)) !== JSON.stringify(["properties"]) || !isMap(tree.properties))
+      return refuse(`${label} ${action}: the ${which} side is not one properties mapping`);
+    // A key holding "." or "[" reads like a nested path ("scalingConfig.MaximumConcurrency") without being one:
+    // none of this mapping's real props has one, so refuse it at any depth rather than reason about it.
+    const keys = (value: PlanYaml): string[] => Array.isArray(value) ? value.flatMap(keys)
+      : isMap(value) ? Object.entries(value).flatMap(([key, inner]) => [key, ...keys(inner)]) : [];
+    const odd = keys(tree.properties).filter((key) => key.includes(".") || key.includes("["));
+    if (odd.length > 0) return refuse(`${label} ${action}: the ${which} properties hold a key with "." or "[": ${odd.map((k) => JSON.stringify(k)).join(", ")}`);
+    return tree.properties;
+  };
+  const planned = properties("planned", side("+"));
+  const scaling = planned.scalingConfig;
+  if (!isMap(scaling) || JSON.stringify(Object.keys(scaling)) !== JSON.stringify(["MaximumConcurrency"]))
+    return refuse(`${label} ${action} must plan a scalingConfig object holding exactly MaximumConcurrency`);
+  const cap = scaling.MaximumConcurrency;
+  if (typeof cap !== "number" || !Number.isInteger(cap) || cap < LOW_PRIORITY_MIN_CONCURRENCY || cap > LOW_PRIORITY_MAX_CONCURRENCY)
+    return refuse(`${label}: MaximumConcurrency ${JSON.stringify(cap)} is outside ${LOW_PRIORITY_MIN_CONCURRENCY}-${LOW_PRIORITY_MAX_CONCURRENCY}`);
+  if (typeof planned.enabled !== "boolean") return refuse(`${label} ${action} must plan a boolean enabled (found ${JSON.stringify(planned.enabled) ?? "none"})`);
+  if (action === "create") return;
+  const prior = properties("prior", side("-"));
+  const changed = [...new Set([...Object.keys(prior), ...Object.keys(planned)])]
+    .filter((key) => JSON.stringify(prior[key]) !== JSON.stringify(planned[key]));
+  if (changed.length === 0) return refuse(`${label} update declares no enabled or MaximumConcurrency change`);
+  const other = changed.filter((key) => key !== "enabled" && key !== "scalingConfig");
+  if (other.length > 0) refuse(`${label} may change only enabled and scalingConfig.MaximumConcurrency, not ${other.map((k) => JSON.stringify(k)).join(", ")}`);
+}
+
 const TRANSCRIPT_PLAN_PHASES: ReadonlyArray<{ name: TranscriptStorePlanPhase; actions: Readonly<Record<string, "create" | "update">> }> = [
   { name: "initial", actions: Object.fromEntries(TRANSCRIPT_RESOURCES.map((resource) => [resource, "create"])) },
   { name: "principal-propagation recovery", actions: { transcripts: "create", "transcripts-key": "create", "transcripts-key-alias": "create" } },
@@ -811,15 +912,17 @@ function expectedResources(names: Iterable<string>): readonly string[] {
   const withAnalysisJobs=list.some(n=>(SESSION_ANALYSIS_JOB_RESOURCES as readonly string[]).includes(n));
   const withBufferedFeed = list.some((n) => (SESSION_BUFFERED_SEARCH_FEED_RESOURCES as readonly string[]).includes(n));
   const withBufferedErasure = list.some((n) => (SESSION_BUFFERED_ERASURE_DELETE_RESOURCES as readonly string[]).includes(n));
+  const withLowPriority = list.some((n) => (SESSION_LOW_PRIORITY_RESOURCES as readonly string[]).includes(n));
   return [
     ...TRANSCRIPT_RESOURCES,
-    ...(withBrief || withAnalysis || withSemantic || withAnalysisJobs || withBufferedFeed || withBufferedErasure || list.some((n) => pipeline.has(n)) ? SESSION_PIPELINE_RESOURCES : []),
+    ...(withBrief || withAnalysis || withSemantic || withAnalysisJobs || withBufferedFeed || withBufferedErasure || withLowPriority || list.some((n) => pipeline.has(n)) ? SESSION_PIPELINE_RESOURCES : []),
     ...(withBrief ? SESSION_BRIEF_RESOURCES : []),
     ...(withAnalysis ? SESSION_ANALYSIS_CACHE_RESOURCES : []),
     ...(withSemantic?SESSION_SEMANTIC_COPY_RESOURCES:[]),
     ...(withAnalysisJobs?SESSION_ANALYSIS_JOB_RESOURCES:[]),
     ...(withBufferedFeed ? SESSION_BUFFERED_SEARCH_FEED_RESOURCES : []),
     ...(withBufferedErasure ? SESSION_BUFFERED_ERASURE_DELETE_RESOURCES : []),
+    ...(withLowPriority ? SESSION_LOW_PRIORITY_RESOURCES : []),
     ...(list.some((n) => readApi.has(n)) ? SESSION_READ_API_RESOURCES : []),
     ...(list.some((n) => (UPLOAD_INBOX_RESOURCES as readonly string[]).includes(n)) ? uploadInboxExpected(list) : []),
     // Optional on top of the upload inbox (uploadPresignIssuer): expected only once listed.
@@ -1029,6 +1132,8 @@ export function assertTranscriptStorePlanContract(planText: string, capture: Tra
   if (bufferedFeedPhase) return bufferedFeedPhase;
   const bufferedErasurePhase = sessionBufferedErasureDeletePhase(compact.operations, capture.detailedPlanText, capture.stateSnapshotText, refuse);
   if (bufferedErasurePhase) return bufferedErasurePhase;
+  const lowPriorityPhase = sessionLowPriorityQueuePhase(compact.operations, capture.detailedPlanText, capture.stateSnapshotText, refuse);
+  if (lowPriorityPhase) return lowPriorityPhase;
   const briefPhase = sessionBriefPhase(compact.operations, capture.detailedPlanText, capture.stateSnapshotText, refuse);
   const analysisPhase=sessionAnalysisCachePhase(compact.operations,capture.detailedPlanText,capture.stateSnapshotText,refuse);
   if(analysisPhase)return analysisPhase;

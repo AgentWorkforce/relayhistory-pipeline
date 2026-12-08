@@ -57,6 +57,8 @@ export type PointerOutcome =
       revision?: number;
       /** "two_live_keys": a move decided by movePrecedence while the other key is still live. */
       reason?: string;
+      /** The ETag of the manifest this stage read at `manifestKey`, when the store gave one (never on a delete). */
+      etag?: string;
     };
 
 /**
@@ -404,7 +406,7 @@ async function indexLocked(landed: ObjectLanded, orgId: string, scope: SessionSc
       if (moved.reason === "publication_retired") return { status: "ignored", reason: "managed_publication_hint" };
       throw new PipelineError("pointer_move_skipped", `the session's move was not applied (${moved.reason}); retry`, true);
     }
-    return { status: "moved", scope, manifestKey: landed.key, ...(revision !== undefined ? { revision } : {}), ...(reason ? { reason } : {}) };
+    return { status: "moved", scope, manifestKey: landed.key, ...(revision !== undefined ? { revision } : {}), ...(reason ? { reason } : {}), ...(read?.etag ? { etag: read.etag } : {}) };
   };
 
   // Two live keys of one identity: the row names another key (the start date, and so `d=`, changed) and
@@ -457,5 +459,6 @@ async function indexLocked(landed: ObjectLanded, orgId: string, scope: SessionSc
     scope,
     manifestKey: landed.key,
     ...(revision !== undefined ? { revision } : {}),
+    ...(read.etag ? { etag: read.etag } : {}),
   };
 }
