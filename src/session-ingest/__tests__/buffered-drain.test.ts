@@ -21,12 +21,23 @@ import {
   type DrainOptions,
   readLiveStaged,
   parseStagedKey,
+  INTERNAL_ERROR_CAUSES_MAX,
+  INTERNAL_ERROR_OTHER,
+  DRAIN_TRANSIENT_ATTEMPTS,
+  DrainLedgerError,
+  DrainLockError,
+  countInternalErrorCause,
+  internalErrorCode,
+  type DrainSummary,
 } from "../buffered-drain.ts";
+import { ObjectTooLargeError } from "../transient-reads.ts";
+import { LedgerUnavailableError } from "../ledger.ts";
+import { backlogOpsDispatch, backlogOpsReceipt, countsOnly } from "../backlog-ops.ts";
 import { snapshotCanonical, verifyDrainMaterialization } from "../drain-materialization.ts";
 import { writeGroups } from "../writer.ts";
-import { drainRefusal, parseDrainArgs, verifyReadOnlyStore, runDrain, runDrainTool, runVerify, runVerifyTool, validResumeKey } from "../../../scripts/buffered-drain.ts";
+import { drainRefusal, drainStores, parseDrainArgs, verifyReadOnlyStore, runDrain, runDrainTool, runVerify, runVerifyTool, validResumeKey } from "../../../scripts/buffered-drain.ts";
 import { isLedgerKey, ledgerHomeKey } from "../ledger-store.ts";
-import { TOOL_HOME_RECHECK_MS } from "../ledger-tool-store.ts";
+import { TOOL_HOME_RECHECK_MS, homeGuardedToolStore } from "../ledger-tool-store.ts";
 import { mkdtempSync, readFileSync as readFileSyncFs, rmSync, writeFileSync as writeFileSyncFs } from "node:fs";
 import { join } from "node:path";
 import { scratchStore } from "./support.ts";
@@ -2120,5 +2131,324 @@ describe("buffered drain materialization (FULL-seeded index)", () => {
     const summary = await run(store);
     expect(summary.objects.canonical_unreadable).toBe(1);
     expect(await exists(store, key + DRAINED_SUFFIX)).toBe(false);
+  });
+});
+
+describe("internal_error causes (closed codes per site, never a message, key or id)", () => {
+  /** A store whose getObject throws what `fail(key)` returns, when it returns something. */
+  const failingGets = (store: ObjectStore, fail: (key: string) => unknown) => new Proxy(store, {
+    get(target, prop) {
+      if (prop === "getObject") return async (...args: Parameters<ObjectStore["getObject"]>) => {
+        const error = fail(String(args[0]));
+        if (error !== undefined) throw error;
+        return target.getObject(...args);
+      };
+      const v = (target as unknown as Record<PropertyKey, unknown>)[prop];
+      return typeof v === "function" ? (v as (...x: unknown[]) => unknown).bind(target) : v;
+    },
+  });
+  /** Everything a cause must never carry: the tenant's ids, the key, its path and the message text. */
+  const assertNoLeak = (summary: unknown, key: string, message: string) => {
+    const text = JSON.stringify(summary);
+    for (const v of [TENANT.orgId, TENANT.workspaceId, TENANT.userId, ORIGIN, key, key.split("/").at(-1)!, `${ROOT}/`, message]) expect(text.includes(v)).toBe(false);
+  };
+
+  test("read: a staged object's storage failure is read__<store code>; with none, the summary has no such field", async () => {
+    const store = await scratch();
+    const key = await stage(store, [group("claude", "sess-1", [{ id: "r1", rev: 1 }])]);
+    const message = `denied ${key} for ${TENANT.orgId}`;
+    for (const dryRun of [true, false]) {
+      const summary = await run(failingGets(store, (k) => (k === key ? new ObjectStoreError("unauthorized", "fs", message) : undefined)), { dryRun });
+      expect(summary.objects.internal_error).toBe(1);
+      expect(summary.internal_error_causes).toEqual({ read__store_unauthorized: 1 });
+      assertNoLeak(summary, key, message);
+    }
+    // No internal_error: no field at all (the receipt is byte-identical to before).
+    const clean = await run(store, { dryRun: true });
+    expect(clean.objects.internal_error).toBe(0);
+    expect(clean.objects.would_drain).toBe(1);
+    expect("internal_error_causes" in clean).toBe(false);
+  });
+
+  test("accepted_read: the sidecar's storage failure is accepted_read__<code>, with its transport cause", async () => {
+    const store = await scratch();
+    const key = await stage(store, [group("claude", "sess-1", [{ id: "r1", rev: 1 }])]);
+    const message = `reset reading ${key}`;
+    const failing = failingGets(store, (k) => (k === key + ACCEPTED_SUFFIX ? new ObjectStoreError("backend", "fs", message, { transportCause: "econnreset" }) : undefined));
+    for (const dryRun of [true, false]) {
+      const summary = await run(failing, { dryRun });
+      expect(summary.objects.internal_error).toBe(1);
+      expect(summary.internal_error_causes).toEqual({ accepted_read__store_backend_econnreset: 1 });
+      assertNoLeak(summary, key, message);
+    }
+  });
+
+  /** Errors whose metadata is synthetic, odd or hostile: each must count as other_error and never fail the run. */
+  const hostile = (message: string): [string, () => unknown][] => [
+    ["a RangeError", () => new RangeError(message)],
+    ["an identifier-shaped class name", () => { class SyntheticTenant7 extends Error {} return new SyntheticTenant7(message); }],
+    ["a plain Error's arbitrary 5-character code", () => Object.assign(new Error(message), { code: "AB123" })],
+    ["a throwing code getter", () => Object.defineProperty(new Error(message), "code", { get() { throw new Error(message); } })],
+    ["a proxy whose every read throws", () => new Proxy(new Error(message), { get() { throw new Error(message); }, getPrototypeOf() { throw new Error(message); } })],
+    ["a thrown string", () => message],
+  ];
+
+  test("drain: a throw out of the object's drain is drain__<label>; synthetic metadata is other_error and never fails the run", async () => {
+    const store = await scratch();
+    const key = await stage(store, [group("claude", "sess-1", [{ id: "r1", rev: 1 }])]);
+    const base = s3DrainLedger(store, ROOT);
+    const message = `bad fence for ${TENANT.userId} at ${key}`;
+    for (const [what, make] of hostile(message)) {
+      // A fence read whose fence throws on access, outside every guarded read: the throw escapes drainOne.
+      const ledger: DrainLedger = { ...base, async readFence() { return { state: "present", get fence(): never { throw make(); } } as never; } };
+      for (const dryRun of [true, false]) {
+        const summary = await run(store, { ledger, dryRun });
+        expect([what, summary.objects.internal_error]).toEqual([what, 1]);
+        expect([what, summary.internal_error_causes]).toEqual([what, { drain__other_error: 1 }]);
+        assertNoLeak(summary, key, message);
+        expect(JSON.stringify(summary)).not.toMatch(/Synthetic|ab123|AB123|RangeError/);
+      }
+    }
+    // A known pipeline code is reported as itself.
+    const ledger: DrainLedger = { ...base, async readFence() { return { state: "present", get fence(): never { throw new DrainLedgerError("journal_invalid"); } } as never; } };
+    expect((await run(store, { ledger, dryRun: true })).internal_error_causes).toEqual({ drain__journal_invalid: 1 });
+  });
+
+  test("hold_release: counted under its own site", () => {
+    // releaseHeld turns every storage failure into hold_failed (readHold and editHold both catch), so only a
+    // programming error reaches this catch: the attribution is checked on the counter it calls.
+    const summary = {} as DrainSummary;
+    countInternalErrorCause(summary, "hold_release", new TypeError(`x of ${TENANT.userId}`));
+    countInternalErrorCause(summary, "hold_release", new ObjectStoreError("transient", "s3", "throttled", { status: 503 }));
+    expect(summary.internal_error_causes).toEqual({ hold_release__other_error: 1, hold_release__store_transient: 1 });
+  });
+
+  test("labels are fixed sets with runtime membership checks; the classifier never throws; distinct entries are capped", () => {
+    const pg = (code: string) => Object.assign(new Error(`relation for ${TENANT.orgId} does not exist`), { code, severity: "ERROR" });
+    expect(internalErrorCode(pg("42P01"))).toBe("sqlstate_42");
+    expect(internalErrorCode(pg("57014"))).toBe("sqlstate_57");
+    expect(internalErrorCode(pg("RH042"))).toBe("sqlstate_rh");
+    // Not a real SQLSTATE class, or no Postgres severity: other_error.
+    expect(internalErrorCode(pg("AB123"))).toBe(INTERNAL_ERROR_OTHER);
+    expect(internalErrorCode(Object.assign(new Error("x"), { code: "42P01" }))).toBe(INTERNAL_ERROR_OTHER);
+    // A Node errno: a transport cause, never a SQLSTATE.
+    expect(internalErrorCode(Object.assign(new Error("write EPIPE"), { code: "EPIPE" }))).toBe("transport_epipe");
+    expect(internalErrorCode(Object.assign(new Error("x"), { name: "TimeoutError" }))).toBe("transport_timeout");
+    expect(internalErrorCode(new ObjectStoreError("transient", "s3", "x", { transportCause: "timeout" }))).toBe("store_transient_timeout");
+    expect(internalErrorCode(new ObjectStoreError("transient", "s3", "x", { transportCause: "other" }))).toBe("store_transient");
+    // An ObjectStoreError whose code or cause is outside the store's closed sets.
+    expect(internalErrorCode(new ObjectStoreError("tenant_7" as never, "s3", "x"))).toBe(INTERNAL_ERROR_OTHER);
+    expect(internalErrorCode(new ObjectStoreError("transient", "s3", "x", { transportCause: "tenant_7" as never }))).toBe(INTERNAL_ERROR_OTHER);
+    expect(internalErrorCode(new ObjectTooLargeError())).toBe("object_too_large");
+    // A message equal to the sentinel's is not the sentinel.
+    expect(internalErrorCode(new Error("object_too_large"))).toBe(INTERNAL_ERROR_OTHER);
+    expect(internalErrorCode(new LedgerUnavailableError("ledger_store_transient"))).toBe("ledger_store_transient");
+    expect(internalErrorCode(new LedgerUnavailableError("ledger_tenant_7"))).toBe("ledger_other");
+    // A message shaped like a code is never copied, nor an arbitrary error's lowercase `code` (it could be a value).
+    expect(internalErrorCode(new Error("org_a_user_1"))).toBe(INTERNAL_ERROR_OTHER);
+    expect(internalErrorCode(Object.assign(new Error("x"), { code: "user_1" }))).toBe(INTERNAL_ERROR_OTHER);
+    for (const [, make] of hostile("m")) expect(internalErrorCode(make())).toBe(INTERNAL_ERROR_OTHER);
+    expect(internalErrorCode(null)).toBe(INTERNAL_ERROR_OTHER);
+    expect(internalErrorCode(Object.create(null))).toBe(INTERNAL_ERROR_OTHER);
+    const summary = {} as DrainSummary;
+    const sites = ["read", "hold_release", "accepted_read", "drain"] as const;
+    const codes = ["not_found", "already_exists", "precondition_failed", "content_mismatch", "invalid_key"] as const;
+    for (const site of sites) for (const code of codes) countInternalErrorCause(summary, site, new ObjectStoreError(code, "s3", "x"));
+    countInternalErrorCause(summary, "read", new ObjectStoreError("not_found", "s3", "x"));
+    const causes = summary.internal_error_causes!;
+    expect(Object.keys(causes).length).toBe(INTERNAL_ERROR_CAUSES_MAX + 1);
+    expect(causes.overflow).toBe(sites.length * codes.length - INTERNAL_ERROR_CAUSES_MAX);
+    expect(causes.read__store_not_found).toBe(2);
+    expect(Object.values(causes).reduce((a, b) => a + b, 0)).toBe(sites.length * codes.length + 1);
+  });
+
+  test("an errored drain's summary passes backlog-ops' counts-only receipt unchanged (fallback and overflow entries included)", async () => {
+    const store = await scratch();
+    const key = await stage(store, [group("claude", "sess-1", [{ id: "r1", rev: 1 }])]);
+    const base = s3DrainLedger(store, ROOT);
+    const message = `bad fence for ${TENANT.userId} at ${key}`;
+    const ledger: DrainLedger = { ...base, async readFence() { return { state: "present", get fence(): never { class SyntheticTenant7 extends Error {} throw new SyntheticTenant7(message); } } as never; } };
+    const summary = await run(store, { ledger, dryRun: true });
+    expect(summary.internal_error_causes).toEqual({ drain__other_error: 1 });
+    // Every label family, then past the cap.
+    for (const e of [new ObjectStoreError("transient", "s3", "x", { transportCause: "timeout" }), new ObjectTooLargeError(), new DrainLockError("drain_lock_lost"),
+      Object.assign(new Error("x"), { code: "42P01", severity: "ERROR" }), Object.assign(new Error("x"), { code: "ECONNRESET" }), new LedgerUnavailableError("ledger_x")]) {
+      for (const site of ["read", "hold_release", "accepted_read", "drain"] as const) countInternalErrorCause(summary, site, e);
+    }
+    expect(summary.internal_error_causes!.overflow).toBeGreaterThan(0);
+    const stdout = `${JSON.stringify(summary)}\n`;
+    expect(countsOnly(JSON.parse(stdout))).toEqual(JSON.parse(stdout));
+    const d = backlogOpsDispatch({ BACKLOG_OPS_MODE: "drain-dry", BACKLOG_OPS_SHA: "1".repeat(40), BACKLOG_OPS_DRY_RUN: "", BACKLOG_OPS_BACKFILL_RUN: "", BACKLOG_OPS_EXPORT_RUN: "", BACKLOG_OPS_CONFIRMATION: "" });
+    const receipt = backlogOpsReceipt(d, "9", 0, `progress\n${stdout}`);
+    expect(receipt.summary).toEqual(JSON.parse(stdout));
+    expect(JSON.stringify(receipt)).not.toMatch(/Synthetic|refused/);
+    assertNoLeak(receipt, key, message);
+  });
+});
+
+describe("the staged-object and sidecar reads retry transients and time out (the export's policy)", () => {
+  /** getObject of `target` keys answered by `answer(n)` on its n-th call (0-based) instead of the store, when it returns. */
+  const scripted = (store: ObjectStore, target: (key: string) => boolean, answer: (n: number, signal?: AbortSignal) => Promise<never> | undefined) => {
+    const calls = new Map<string, number>();
+    const proxy = new Proxy(store, {
+      get(t, prop) {
+        if (prop === "getObject") return async (...args: Parameters<ObjectStore["getObject"]>) => {
+          const key = String(args[0]);
+          if (target(key)) {
+            const n = calls.get(key) ?? 0;
+            calls.set(key, n + 1);
+            const scriptedAnswer = answer(n, args[2]?.signal);
+            if (scriptedAnswer) return scriptedAnswer;
+          }
+          return t.getObject(...args);
+        };
+        const v = (t as unknown as Record<PropertyKey, unknown>)[prop];
+        return typeof v === "function" ? (v as (...x: unknown[]) => unknown).bind(t) : v;
+      },
+    });
+    return { proxy, calls };
+  };
+  const transient = () => Promise.reject(new ObjectStoreError("transient", "s3", "SlowDown", { status: 503 }));
+
+  test("a transient on the first attempt, then success: no internal_error (staged object and sidecar, dry run and execute)", async () => {
+    for (const dryRun of [true, false]) {
+      const store = await scratch();
+      const key = await stage(store, [group("claude", "sess-1", [{ id: "r1", rev: 1 }])]);
+      const { proxy, calls } = scripted(store, (k) => k === key || k === key + ACCEPTED_SUFFIX, (n) => (n === 0 ? transient() : undefined));
+      const pauses: number[] = [];
+      const summary = await run(proxy, { dryRun, sleep: async (ms) => { pauses.push(ms); }, random: () => 0.5 });
+      expect(summary.objects.internal_error).toBe(0);
+      expect(summary.objects[dryRun ? "would_drain" : "drained"]).toBe(1);
+      expect("internal_error_causes" in summary).toBe(false);
+      expect(calls.get(key)).toBe(2);
+      expect(calls.get(key + ACCEPTED_SUFFIX)).toBe(2);
+      // The export's backoff: full jitter (random 0.5) under a 250 ms ceiling before the first retry.
+      expect(pauses).toEqual([125, 125]);
+    }
+  });
+
+  test("a persistent transient: internal_error with its cause after exactly transientAttempts tries", async () => {
+    const store = await scratch();
+    const key = await stage(store, [group("claude", "sess-1", [{ id: "r1", rev: 1 }])]);
+    const { proxy, calls } = scripted(store, (k) => k === key, () => transient());
+    const summary = await run(proxy, { dryRun: true });
+    expect(summary.objects.internal_error).toBe(1);
+    expect(summary.internal_error_causes).toEqual({ read__store_transient: 1 });
+    expect(calls.get(key)).toBe(DRAIN_TRANSIENT_ATTEMPTS);
+    // The sidecar too (its own budget); 1 attempt = no retry.
+    const side = scripted(store, (k) => k === key + ACCEPTED_SUFFIX, () => transient());
+    const once = await run(side.proxy, { dryRun: true, transientAttempts: 1 });
+    expect(once.internal_error_causes).toEqual({ accepted_read__store_transient: 1 });
+    expect(side.calls.get(key + ACCEPTED_SUFFIX)).toBe(1);
+  });
+
+  test("a read that outlives requestTimeoutMs is aborted and retried; one that always does is read__store_transient_timeout", async () => {
+    const store = await scratch();
+    const key = await stage(store, [group("claude", "sess-1", [{ id: "r1", rev: 1 }])]);
+    // A request that only ends when its signal aborts it (as the HTTP adapters do).
+    const hang = (signal?: AbortSignal) => new Promise<never>((_, reject) => signal!.addEventListener("abort", () => reject(signal!.reason), { once: true }));
+    const flaky = scripted(store, (k) => k === key, (n, signal) => (n === 0 ? hang(signal) : undefined));
+    const ok = await run(flaky.proxy, { dryRun: true, requestTimeoutMs: 20 });
+    expect(ok.objects.would_drain).toBe(1);
+    expect(flaky.calls.get(key)).toBe(2);
+    const stuck = scripted(store, (k) => k === key, (_, signal) => hang(signal));
+    const failed = await run(stuck.proxy, { dryRun: true, requestTimeoutMs: 20, transientAttempts: 2 });
+    expect(failed.internal_error_causes).toEqual({ read__store_transient_timeout: 1 });
+    expect(stuck.calls.get(key)).toBe(2);
+  });
+
+  test("not_found is never retried (vanished); a non-transient error is not either; an oversized object stays corrupt", async () => {
+    const store = await scratch();
+    const key = await stage(store, [group("claude", "sess-1", [{ id: "r1", rev: 1 }])]);
+    const gone = scripted(store, (k) => k === key, () => Promise.reject(new ObjectStoreError("not_found", "s3", "NoSuchKey", { status: 404 })));
+    const vanished = await run(gone.proxy, { dryRun: true });
+    expect(vanished.objects.vanished).toBe(1);
+    expect(gone.calls.get(key)).toBe(1);
+    const denied = scripted(store, (k) => k === key, () => Promise.reject(new ObjectStoreError("unauthorized", "s3", "AccessDenied", { status: 403 })));
+    expect((await run(denied.proxy, { dryRun: true })).internal_error_causes).toEqual({ read__store_unauthorized: 1 });
+    expect(denied.calls.get(key)).toBe(1);
+    // Past the staged ceiling: read no further than it, never retried, and a content verdict as before.
+    const big = await stage(store, [group("claude", "sess-2", [{ id: "r2", rev: 1 }])]);
+    await putStaged(store, big, new Uint8Array(BUFFER_STAGE_MAX_BYTES + 1).fill(0x28));
+    const counted = scripted(store, (k) => k === big, () => undefined);
+    const summary = await run(counted.proxy, { dryRun: true });
+    expect(summary.objects.corrupt).toBe(1);
+    expect(counted.calls.get(big)).toBe(1);
+  });
+
+  test("the retry options are validated", async () => {
+    const store = await scratch();
+    for (const transientAttempts of [0, 11, 1.5]) await expect(run(store, { dryRun: true, transientAttempts })).rejects.toThrow("drain_transient_attempts_invalid");
+    for (const requestTimeoutMs of [0, 600_001]) await expect(run(store, { dryRun: true, requestTimeoutMs })).rejects.toThrow("drain_request_timeout_invalid");
+  });
+
+  test("the sidecar's 1 MiB cap holds per attempt while its body streams; only the typed sentinel is a content verdict", async () => {
+    const store = await scratch();
+    const key = await stage(store, [group("claude", "sess-1", [{ id: "r1", rev: 1 }])]);
+    await refreshVerdicts(store);
+    // A 4 MiB sidecar in 256 KiB chunks, served lazily: count how many chunks the drain pulls.
+    let pulled = 0;
+    const CHUNK = 256 * 1024;
+    const big = scripted(store, (k) => k === key + ACCEPTED_SUFFIX, () => undefined);
+    const streaming = new Proxy(big.proxy, {
+      get(t, prop) {
+        if (prop === "getObject") return async (...args: Parameters<ObjectStore["getObject"]>) => {
+          const got = await t.getObject(...args);
+          if (String(args[0]) !== key + ACCEPTED_SUFFIX) return got;
+          return { meta: got.meta, body: new ReadableStream<Uint8Array>({ pull(c) { if (pulled++ < 16) c.enqueue(new Uint8Array(CHUNK).fill(0x20)); else c.close(); } }, { highWaterMark: 0 }) };
+        };
+        const v = (t as unknown as Record<PropertyKey, unknown>)[prop];
+        return typeof v === "function" ? (v as (...x: unknown[]) => unknown).bind(t) : v;
+      },
+    });
+    const summary = await run(streaming, { dryRun: true }, { refresh: false });
+    expect(summary.internal_error_causes).toEqual({ accepted_read__object_too_large: 1 });
+    // Stopped at the fifth chunk (past 1 MiB), never read to EOF, and not retried.
+    expect(pulled).toBeLessThanOrEqual(6);
+    expect(big.calls.get(key + ACCEPTED_SUFFIX)).toBe(1);
+    // A GET error whose message merely reads "object_too_large" is not the sentinel: never a terminal `corrupt`.
+    const lookalike = scripted(store, (k) => k === key, () => Promise.reject(new Error("object_too_large")));
+    const s2 = await run(lookalike.proxy, { dryRun: true });
+    expect(s2.objects.corrupt).toBe(0);
+    expect(s2.internal_error_causes).toEqual({ read__other_error: 1 });
+  });
+
+  test("through the CLI's own store path (home-rechecking, ledger-routed or not), a held GET and a held body are aborted at the timeout and retried", async () => {
+    const LOCKER = "example-locker-bucket", LEDGER = "example-ledger-bucket";
+    for (const routed of [false, true]) for (const hold of ["request", "body"] as const) {
+      const locker = await scratch();
+      const l = scratchStore();
+      cleanup.push(l.done);
+      const key = await stage(locker, [group("claude", "sess-1", [{ id: "r1", rev: 1 }])]);
+      await refreshVerdicts(locker);
+      let attempts = 0, unsignalled = 0;
+      // The Locker bucket as the S3 adapter behaves: its first GET of the staged object (or that GET's body) ends only
+      // when the request's signal aborts it. A GET that arrives without a signal could never be aborted: counted.
+      const held: ObjectStore = new Proxy(locker, {
+        get(t, prop) {
+          if (prop === "getObject") return async (...args: Parameters<ObjectStore["getObject"]>) => {
+            if (String(args[0]) !== key || attempts++ > 0) return t.getObject(...args);
+            const signal = args[2]?.signal;
+            if (!signal) { unsignalled++; throw new Error("held_without_signal"); }
+            const aborted = () => new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+            if (hold === "request") return aborted();
+            const got = await t.getObject(objectKey(key));
+            return { meta: got.meta, body: new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new Uint8Array([0x28])); signal.addEventListener("abort", () => c.error(signal.reason), { once: true }); } }) };
+          };
+          const v = (t as unknown as Record<PropertyKey, unknown>)[prop];
+          return typeof v === "function" ? (v as (...x: unknown[]) => unknown).bind(t) : v;
+        },
+      });
+      const args = parseDrainArgs(["--dry-run", "--bucket", LOCKER, "--org", TENANT.orgId]);
+      const env: Record<string, string> = routed ? { INGEST_LEDGER_BUCKET: LEDGER, INGEST_LEDGER_REGION: "eu-west-1", INGEST_LEDGER_HOME_GUARD: "on" } : {};
+      const stores = drainStores(args, env, { accessKeyId: "AKIAEXAMPLE", secretAccessKey: "secret" },
+        (c) => (c.bucket === LOCKER ? held : c.bucket === LEDGER ? l.store : (() => { throw new Error("unexpected_bucket"); })()));
+      expect(stores.ledger !== undefined).toBe(routed);
+      // runDrainTool's composition: homeGuardedToolStore over drainStores.
+      const store = homeGuardedToolStore(stores, ROOT, LOCKER, env);
+      const summary = await drainBufferedBatches({ store, keyRoot: ROOT, orgs: [TENANT.orgId], dryRun: true, decompress, sleep: async () => {}, requestTimeoutMs: 20 });
+      expect([routed, hold, unsignalled, attempts]).toEqual([routed, hold, 0, 2]);
+      expect([routed, hold, summary.objects.would_drain, summary.objects.internal_error]).toEqual([routed, hold, 1, 0]);
+    }
   });
 });
