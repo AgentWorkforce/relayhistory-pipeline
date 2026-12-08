@@ -45,7 +45,7 @@ import { largeReadJobState, routeLargeRead } from "./large-read-worker.ts";
  * invocation claims (one at a time, through claim_search_jobs_v1) and runs up to SEARCH_JOBS_CLAIM (1-20, default 5)
  * open `search-index` jobs, settling each through settle_search_job_v1, then (time permitting) one extra probe of a
  * held scope (claim_search_probe_v1, fleet-bucket bounded); the {"searchJobs": true} schedule optionally calls the
- * probes and runs the ordinary passes first, then calls the runtime-only work_group_evidence_catch_up_v1 when
+ * probes and runs the ordinary passes first, then calls the runtime-only work_group_evidence_catch_up_run_v1 when
  * SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED is exactly "true" and time remains. The catch-up enqueue limit is 1-500
  * (default 100), with a fixed 16-candidate retry headroom capped by the same server maximum, and
  * the RPC can only enqueue existing managed search jobs for persisted, unready bootstrap members. Those four RPCs
@@ -953,6 +953,8 @@ function searchJobsDeadline(env: LambdaEnv, context?: LambdaInvocationContext): 
 
 export interface SearchJobsSummary {
   claimed: number; acked: number; retried: number; exhausted: number; busy: number; lost: number; failed: number;
+  /** The projection threw or remained incomplete, even when its durable retry/park settlement succeeded. */
+  jobFailed: number;
   /** Probes admitted (the probe lane); counted in claimed and settled like any job, never an ordinary pass. */
   probes: number;
   /** The invocation stopped because the remaining time reached the margin. */
@@ -969,7 +971,7 @@ export interface SearchJobsSummary {
  * stack change with its own go); this loop only defines what an invocation does.
  */
 export async function drainSearchJobs(deps: { sql: SearchSql; search: SearchIndexDeps; claim: number; deadline?: () => boolean; probeFirst?: boolean }): Promise<SearchJobsSummary> {
-  const summary: SearchJobsSummary = { claimed: 0, acked: 0, retried: 0, exhausted: 0, busy: 0, lost: 0, failed: 0, probes: 0, deadlineExit: false };
+  const summary: SearchJobsSummary = { claimed: 0, acked: 0, retried: 0, exhausted: 0, busy: 0, lost: 0, failed: 0, jobFailed: 0, probes: 0, deadlineExit: false };
   const pass = async (job: ClaimedSearchJob) => {
     summary.claimed += 1;
     const started = Date.now();
@@ -977,6 +979,7 @@ export async function drainSearchJobs(deps: { sql: SearchSql; search: SearchInde
       let result: Awaited<ReturnType<typeof runSearchJob>> | { error: unknown };
       try { result = await runSearchJob(job.claimedMessage, { search: deps.search }); }
       catch (error) { result = { error }; }
+      if ("error" in result || result.outcome === "held") summary.jobFailed += 1;
       const outcome = searchSettlementFor(result, job.attempts);
       const settled = await settleSearchJob(deps.sql, job, outcome);
       // The server decides retry vs exhaustion (settle_search_job_v1): count what it did, not what was asked.
@@ -1062,7 +1065,13 @@ async function dispatchLambdaEvent(event: PipelineLambdaEvent, ready: () => Prom
         deadline, probeFirst: true });
       let catchUp: Awaited<ReturnType<typeof catchUpWorkGroupEvidence>> | undefined;
       let catchUpError: unknown;
-      if (rt.env.searchJobs.evidenceCatchUp && !deadline?.()) {
+      // A fresh heartbeat proves both halves of the deployed path: the
+      // ordinary drain completed without a failed or incomplete projection
+      // or deadline exit, then the bounded catch-up RPC committed. An idle
+      // drain is healthy; a candidate-level catch-up skip is not an
+      // infrastructure failure.
+      const drainHealthy = s.failed === 0 && s.jobFailed === 0 && s.lost === 0 && !s.deadlineExit;
+      if (rt.env.searchJobs.evidenceCatchUp && drainHealthy && !deadline?.()) {
         const catchUpLimit = rt.env.searchJobs.evidenceCatchUp.limit;
         try {
           // Arm the timeout before the outer SELECT begins. The function's
@@ -1078,7 +1087,7 @@ async function dispatchLambdaEvent(event: PipelineLambdaEvent, ready: () => Prom
           log.error("work group evidence catch-up failed", { stage: "search-index", ...errorFields(error) });
         }
       }
-      log.info("search jobs run", { stage: "search-index", claimed: s.claimed, acked: s.acked, retried: s.retried, exhausted: s.exhausted, skipped: s.lost, failed: s.failed,
+      log.info("search jobs run", { stage: "search-index", claimed: s.claimed, acked: s.acked, retried: s.retried, exhausted: s.exhausted, skipped: s.lost, failed: s.failed, job_failed: s.jobFailed,
         count: s.probes, catch_up_visited: catchUp?.visited ?? 0, catch_up_enqueued: catchUp?.enqueued ?? 0, catch_up_skipped: catchUp?.skipped ?? 0,
         state: s.deadlineExit ? "deadline" : "complete", ok: s.failed === 0 && catchUpError === undefined, duration_ms: Date.now() - started });
       return { ok: s.failed === 0 && catchUpError === undefined };
