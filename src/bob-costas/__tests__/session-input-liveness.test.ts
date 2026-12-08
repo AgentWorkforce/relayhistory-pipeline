@@ -9,6 +9,7 @@ import { zstdCompressSync } from "node:zlib";
 import { rawChunkKey } from "../../shared/vendor.ts";
 import { handlerBeat, serveHealth } from "../../shared/worker.ts";
 import { DEFAULT_SUMMARY_INPUT_CAPS, readSessionDigest, type SummaryInputCaps } from "../session-input.ts";
+import { DigestBuilder } from "../summarizer.ts";
 import { deliveredSession } from "./fixtures/delivery-envelopes.ts";
 
 const loc = { workspaceId: "w", machineId: "m", harness: "claude", sessionId: "s1", startDate: "2026-11-16" };
@@ -33,35 +34,29 @@ function session(count: number, body: (i: number) => string) {
   return { manifest: manifest as never, store: store as never, fetched };
 }
 
-/** Longest gap between macrotask turns while `work` runs: the longest synchronous block, which starves /healthz. */
-async function longestBlock<T>(work: () => Promise<T>): Promise<{ result: T; maxGapMs: number; totalMs: number }> {
-  let last = performance.now(); let maxGap = 0; let done = false;
-  const tick = () => { if (done) return; const t = performance.now(); maxGap = Math.max(maxGap, t - last); last = t; setImmediate(tick); };
-  setImmediate(tick);
-  const t0 = performance.now();
-  const result = await work();
-  done = true;
-  const t = performance.now(); maxGap = Math.max(maxGap, t - last);
-  return { result, maxGapMs: maxGap, totalMs: t - t0 };
-}
-
 describe("event loop stays live during a large read", () => {
-  test("one 150,000-line chunk: no synchronous block longer than a quarter of the read (it yields every 2,000 lines)", async () => {
+  test("one 150,000-line chunk: at most a bounded number of lines are parsed per event-loop turn (it yields every 2,000 lines)", async () => {
     const lines = Array.from({ length: 150_000 }, (_, i) => user(`turn ${i} ` + "x".repeat(40))).join("\n") + "\n";
     const s = session(1, () => lines);
-    // Without yielding, feeding the chunk is ONE synchronous block of nearly the whole read, on EVERY run. One
-    // scheduler preemption or GC pause on a loaded CI runner can also make a single run's longest gap exceed a
-    // quarter of the read (99 ms and 146 ms seen on hosted runners) even though the reader yields as designed, but
-    // it does not repeat on every run. So the read is measured three times and the BEST run must stay under the
-    // bound: a reader that never yields still fails all three.
-    const ratios: number[] = [];
-    for (let run = 0; run < 3; run++) {
-      const { result, maxGapMs, totalMs } = await longestBlock(() => readSessionDigest({ manifest: s.manifest, location: loc, store: s.store }));
+    // Count the parser's actual WORK per event-loop turn (DigestBuilder.addLine calls between setImmediate turns),
+    // not wall-clock gaps: a preemption, GC pause or slow storage await on a loaded CI runner changes timings but not
+    // how many lines one synchronous stretch parses. A reader that never yields parses all 150,000 in one turn.
+    const proto = DigestBuilder.prototype as unknown as { addLine: (this: DigestBuilder, line: string) => unknown };
+    const addLine = proto.addLine;
+    let sinceTurn = 0, maxPerTurn = 0, done = false;
+    proto.addLine = function (this: DigestBuilder, line: string) { sinceTurn++; return addLine.call(this, line); };
+    const turn = () => { maxPerTurn = Math.max(maxPerTurn, sinceTurn); sinceTurn = 0; if (!done) setImmediate(turn); };
+    setImmediate(turn);
+    try {
+      const result = await readSessionDigest({ manifest: s.manifest, location: loc, store: s.store });
       expect(result.userTurnCount).toBe(150_000);
-      ratios.push(maxGapMs / totalMs);
-      if (maxGapMs < totalMs / 4) break;
+    } finally {
+      done = true;
+      maxPerTurn = Math.max(maxPerTurn, sinceTurn); // the final batch, after the last observed turn
+      proto.addLine = addLine;
     }
-    expect(Math.min(...ratios)).toBeLessThan(1 / 4);
+    expect(maxPerTurn).toBeGreaterThan(0);
+    expect(maxPerTurn).toBeLessThanOrEqual(4_000); // LINES_PER_YIELD is 2,000; 2x slack for batch edges
   });
 });
 
