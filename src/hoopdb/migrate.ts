@@ -1073,10 +1073,11 @@ async function installRuntimeApplicationAcl(
   role: string,
   heldSql: readonly string[] = [],
 ): Promise<void> {
-  const catalog = runtimeApplicationAclCatalog();
+  // Held-aware: while a release target holds 96bulls 0007, the prefix keeps the pre-cutover summary ACL.
+  const catalog = runtimeApplicationAclCatalog(heldSql);
   // A relation the runtime role must no longer reach (an older install still holds its grant). Revoked on
   // every run, before any grant, only when the relation exists.
-  for (const relation of RUNTIME_APPLICATION_REVOKED_TABLES) {
+  for (const relation of catalog.revoked ?? RUNTIME_APPLICATION_REVOKED_TABLES) {
     const revoke = await client.query<{ sql: string | null }>(
       "SELECT CASE WHEN to_regclass($1) IS NULL THEN NULL ELSE format('REVOKE ALL ON TABLE %s FROM %I', to_regclass($1), $2::text) END AS sql",
       [relation, role],

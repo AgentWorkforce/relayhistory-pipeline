@@ -378,18 +378,46 @@ export const RUNTIME_APPLICATION_RLS_TABLES = [
  * release's binary (which could not list a relation or function a later migration creates)
  * the way it spies sessionsFunctionAclManifest.
  */
-export function runtimeApplicationAclCatalog(): {
+export function runtimeApplicationAclCatalog(heldSql: readonly string[] = []): {
   tables: Readonly<Record<string, readonly string[]>>;
   sequences: readonly string[];
   rlsTables: readonly string[];
   functions: readonly string[];
+  revoked: readonly string[];
 } {
+  // 96bulls 0007 held by a release target (its SQL is in heldSql): the prefix keeps the pre-cutover summary ACL
+  // (the base table, as before 0007) and neither the runtime view (absent) nor the revoke applies. Due or ledgered,
+  // the view is listed, so a missing one still refuses (the GRANT's regclass cast).
+  if (summaryCutoverHeld(heldSql)) {
+    const { [SUMMARY_RUNTIME_VIEW]: _view, ...tables } = RUNTIME_APPLICATION_TABLE_PRIVILEGES;
+    return {
+      tables: { ...tables, ...PRE_SUMMARY_CUTOVER_TABLE_PRIVILEGES },
+      sequences: RUNTIME_APPLICATION_SEQUENCES,
+      rlsTables: RUNTIME_APPLICATION_RLS_TABLES,
+      functions: RUNTIME_APPLICATION_FUNCTIONS,
+      revoked: [],
+    };
+  }
   return {
     tables: RUNTIME_APPLICATION_TABLE_PRIVILEGES,
     sequences: RUNTIME_APPLICATION_SEQUENCES,
     rlsTables: RUNTIME_APPLICATION_RLS_TABLES,
     functions: RUNTIME_APPLICATION_FUNCTIONS,
+    revoked: RUNTIME_APPLICATION_REVOKED_TABLES,
   };
+}
+
+/** The runtime view 96bulls 0007 creates (src/hoopdb/migrations/0007_summary_erase_cutover.sql). */
+export const SUMMARY_RUNTIME_VIEW = "sessions.session_summaries_runtime";
+/** The runtime role's summary ACL before 0007 (every release before the cutover). */
+export const PRE_SUMMARY_CUTOVER_TABLE_PRIVILEGES: Readonly<Record<string, readonly string[]>> = {
+  "sessions.session_summaries": ["SELECT", "INSERT", "UPDATE", "DELETE"],
+};
+/** True when a held step's SQL is 96bulls 0007 (it creates the runtime view). Comments are ignored. */
+export function summaryCutoverHeld(heldSql: readonly string[]): boolean {
+  return heldSql.some((text) =>
+    /\bcreate\s+view\s+sessions\.session_summaries_runtime\b/.test(
+      text.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/--[^\n]*/g, " ").toLowerCase()));
 }
 
 export const RUNTIME_APPLICATION_FUNCTIONS = [
@@ -776,7 +804,7 @@ export async function runtimeRoleViolations(
     );
   }
 
-  const catalog = runtimeApplicationAclCatalog();
+  const catalog = runtimeApplicationAclCatalog(heldSql);
   const applicationTables = Object.keys(catalog.tables);
   const ids = (
     await client.query<{
@@ -808,7 +836,7 @@ export async function runtimeRoleViolations(
   const revokedOids = (
     await client.query<{ oids: number[] }>(
       "SELECT ARRAY(SELECT to_regclass(x)::oid::int FROM unnest($1::text[]) x WHERE to_regclass(x) IS NOT NULL) AS oids",
-      [[...RUNTIME_APPLICATION_REVOKED_TABLES]],
+      [[...(catalog.revoked ?? RUNTIME_APPLICATION_REVOKED_TABLES)]],
     )
   ).rows[0]!.oids;
   // Every owner, ACL, policy and initial-privilege reference naming the role, in every
@@ -1008,7 +1036,7 @@ export async function runtimeRoleViolations(
     [tables.marker, ["SELECT"]],
     ...Object.entries(catalog.tables),
   ]);
-  const revoked = new Set<string>(RUNTIME_APPLICATION_REVOKED_TABLES);
+  const revoked = new Set<string>(catalog.revoked ?? RUNTIME_APPLICATION_REVOKED_TABLES);
   for (const t of effectiveTables) {
     // Before the installer runs, a relation on the revoke list may still hold an older release's grant: the
     // installer revokes it in this same run, and the post check then requires none.
