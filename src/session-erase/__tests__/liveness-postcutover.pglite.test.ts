@@ -153,12 +153,22 @@ test("fresh N, revised N+1 and N+2 after an unrelated erase: Bob and Referee pub
     storage_provider,bucket,manifest_key,content_sha256,raw_format,trace_id) VALUES($1,$2,$3,'other',$4,'user',now(),now(),'s3','bucket',
     $6,decode(repeat('cd',32),'hex'),'jsonl',$5)`, [ORG, WS, SRC, MACHINE, TRACE,
     `96bulls/${ORG}/v1/ws=${WS}/m=${MACHINE}/h=${SRC}/d=2026/10/29/s=other/manifest.json`]);
-  await pg.exec("SET ROLE bulls96_session_ingest");
-  try {
-    await pg.query("SELECT sessions.ingest_operator_runtime_begin($1,$2,$3,'other',$4,'user','operator','bucket','96bulls',$5)",
-      [ORG, WS, SRC, crypto.randomUUID(), "a".repeat(64)]);
-  } finally { await pg.exec("RESET ROLE"); }
-  expect((await pg.query("SELECT session_id FROM sessions.session_erasure_fences")).rows).toEqual([{ session_id: "other" }]);
+  const beginOther = async () => {
+    await pg.exec("SET ROLE bulls96_session_ingest");
+    try {
+      return await pg.query("SELECT sessions.ingest_operator_runtime_begin($1,$2,$3,'other',$4,'user','operator','bucket','96bulls',$5)",
+        [ORG, WS, SRC, crypto.randomUUID(), "a".repeat(64)]);
+    } finally { await pg.exec("RESET ROLE"); }
+  };
+  // Design rev 7 cut 1: summary/status workers have run on this install (the rows above), so an erase is refused
+  // until the owner selects the one-way worker transition (before any receipt), exactly as the pilot runbook does.
+  await expect(beginOther()).rejects.toMatchObject({ message: expect.stringContaining("select the worker transition first") });
+  expect((await pg.query("SELECT count(*)::int n FROM sessions.session_erasure_receipts")).rows[0]).toEqual({ n: 0 });
+  await pg.query("SELECT sessions.operator_erase_select_worker_transition_v1(true, repeat('a',64), repeat('b',64))");
+  await beginOther();
+  const fenced = (await pg.query<{ session_id: string }>("SELECT DISTINCT session_id FROM sessions.session_erasure_fences")).rows.map((r) => r.session_id);
+  expect(fenced).toContain("other");
+  expect(fenced).not.toContain(SID);
   expect((await pg.query<{ c: boolean }>("SELECT is_called c FROM sessions.session_erasure_writer_epoch")).rows[0]!.c).toBe(true);
   expect(await (rt as any).query("SELECT sessions.summary_write_fenced_v1($1,$2,$3,ARRAY[$4]) r", [ORG, WS, SRC, SID])
     .then((r: any) => r.rows[0].r)).toBe(false);
