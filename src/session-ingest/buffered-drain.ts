@@ -92,6 +92,7 @@ import { fitLine } from "./oversize.ts";
 import { CanonicalReadError, canonicalHolds, readCanonicalSession, type CanonicalLine } from "./drain-materialization.ts";
 import { routedRawChunkSealerDeps } from "../../packages/pipeline/src/lib/scrub-engine/index.ts";
 import { BUFFER_STAGE_MAX_BYTES, decodeStaged, type StagedHeader } from "./staging.ts";
+import { REQUEST_TIMEOUT_MS, TRANSIENT_ATTEMPTS, boundedRead, retryTransient, timedReads } from "./transient-reads.ts";
 import {
   IngestWriteError,
   NO_SESSION_HARNESS,
@@ -268,31 +269,6 @@ async function readText(store: ObjectStore, key: string, max = 8 * 1024 * 1024):
   }
   const bytes = await boundedRead(object.body, max);
   return { text: decoder.decode(bytes), version: object.meta.version };
-}
-
-async function boundedRead(body: ReadableStream<Uint8Array>, max: number): Promise<Uint8Array> {
-  const reader = body.getReader();
-  const parts: Uint8Array[] = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const r = await reader.read();
-      if (r.done) break;
-      size += r.value.byteLength;
-      if (size > max) throw new Error("object_too_large");
-      parts.push(r.value);
-    }
-  } finally {
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
-  }
-  const out = new Uint8Array(size);
-  let at = 0;
-  for (const p of parts) {
-    out.set(p, at);
-    at += p.byteLength;
-  }
-  return out;
 }
 
 export function s3DrainLedger(store: ObjectStore, keyRoot: string, opts: { sleep?: (ms: number) => Promise<void>; random?: () => number; nowMs?: () => number } = {}): DrainLedger {
@@ -555,6 +531,8 @@ async function readStagedObject(store: ObjectStore, key: string, parts: StagedKe
     object = await store.getObject(objectKey(key));
   } catch (error) {
     if (isObjectStoreError(error, "not_found")) return { kind: "vanished" };
+    // A store that reads the body inside the call (timedReads with maxBytes) refuses an oversized one here.
+    if ((error as Error)?.message === "object_too_large") return { kind: "corrupt" };
     throw error;
   }
   let packed: Uint8Array;
@@ -929,7 +907,20 @@ export interface DrainOptions {
   now?: () => Date;
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
+  /**
+   * Attempts per staged-object and accepted-sidecar read on the store's `transient` (a throttle, 408/429, 5xx, or a
+   * read timeout), the first included; default DRAIN_TRANSIENT_ATTEMPTS. 1 = no retry. Only those two reads (the
+   * export's retryTransient policy); no write is ever retried here.
+   */
+  transientAttempts?: number;
+  /** Per attempt of those two reads, milliseconds (the export's timedReads); default DRAIN_REQUEST_TIMEOUT_MS. */
+  requestTimeoutMs?: number;
 }
+
+/** DrainOptions.transientAttempts default: the export's (EXPORT_TRANSIENT_ATTEMPTS). */
+export const DRAIN_TRANSIENT_ATTEMPTS = TRANSIENT_ATTEMPTS;
+/** DrainOptions.requestTimeoutMs default: the export's (EXPORT_REQUEST_TIMEOUT_MS). */
+export const DRAIN_REQUEST_TIMEOUT_MS = REQUEST_TIMEOUT_MS;
 
 /** S3 key order for org prefixes: compare `<org>/`, not `<org>` (`a-b/` sorts before `a/`). */
 const orgOrder = (orgs: string[]) => [...new Set(orgs)].sort((a, b) => (`${a}/` < `${b}/` ? -1 : `${a}/` > `${b}/` ? 1 : 0));
@@ -949,10 +940,23 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
   if (!Number.isSafeInteger(lockTtlMs) || lockTtlMs < 1_000) throw new Error("drain_lock_ttl_invalid");
   const resetMarginMs = opts.resetMarginMs ?? RESET_MARGIN_DEFAULT_MS;
   if (!Number.isSafeInteger(resetMarginMs) || resetMarginMs < RESET_MARGIN_MIN_MS) throw new Error("drain_reset_margin_invalid");
+  const transientAttempts = opts.transientAttempts ?? DRAIN_TRANSIENT_ATTEMPTS;
+  if (!Number.isInteger(transientAttempts) || transientAttempts < 1 || transientAttempts > 10) throw new Error("drain_transient_attempts_invalid");
+  const requestTimeoutMs = opts.requestTimeoutMs ?? DRAIN_REQUEST_TIMEOUT_MS;
+  if (!Number.isInteger(requestTimeoutMs) || requestTimeoutMs < 1 || requestTimeoutMs > 600_000) throw new Error("drain_request_timeout_invalid");
   const raw = opts.dryRun ? readOnlyStore(opts.store) : opts.store;
   // Every mutation but the lease's own goes through `store`, which refuses a put the moment the lease is not
   // fresh (DrainLockError: never retried by the writer), so a long write stops between any two objects.
   const store = opts.dryRun ? raw : leaseGuardedStore(raw, () => leaseOk());
+  /**
+   * The staged-object and accepted-sidecar reads only (drainGroup): each attempt bounded in time and in bytes (a staged
+   * object's ceiling; the sidecar's tighter one still applies after), retried on `transient` as the export does. Over
+   * a read-only view, so nothing written through it could ever be replayed.
+   */
+  const retriedReads = retryTransient(
+    timedReads(readOnlyStore(store), requestTimeoutMs, { maxBytes: BUFFER_STAGE_MAX_BYTES }),
+    transientAttempts, opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))), opts.random,
+  );
   const ledger = opts.ledger ?? s3DrainLedger(store, opts.keyRoot, { ...(opts.sleep ? { sleep: opts.sleep } : {}), ...(opts.random ? { random: opts.random } : {}) });
   const target: WriteTarget = {
     store, keyRoot: opts.keyRoot,
@@ -1269,7 +1273,7 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
     for (const key of group.staged) {
       if (!candidate(key)) continue;
       try {
-        reads.set(key, await readStagedObject(store, key, parseStagedKey(key)!, opts.decompress));
+        reads.set(key, await readStagedObject(retriedReads, key, parseStagedKey(key)!, opts.decompress));
       } catch (error) {
         // A storage failure (not a content verdict): left for a rerun.
         reads.set(key, { kind: "internal_error", error });
@@ -1339,7 +1343,7 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
       // stage is live, and keep lines that exist in this object.
       let marker: AcceptedMarker;
       try {
-        const got = await readText(store, key + ACCEPTED_SUFFIX, 1024 * 1024);
+        const got = await readText(retriedReads, key + ACCEPTED_SUFFIX, 1024 * 1024);
         const parsed = got ? parseAcceptedMarker(got.text) : null;
         const groups = read.decoded.groups;
         const refusal: ObjectOutcome | null = !parsed || parsed.stage_sha256 !== read.decoded.sha256 ? "accepted_mismatch"

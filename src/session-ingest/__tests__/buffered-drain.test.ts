@@ -22,6 +22,7 @@ import {
   readLiveStaged,
   parseStagedKey,
   INTERNAL_ERROR_CAUSES_MAX,
+  DRAIN_TRANSIENT_ATTEMPTS,
   countInternalErrorCause,
   internalErrorCode,
   type DrainSummary,
@@ -2228,5 +2229,102 @@ describe("internal_error causes (closed codes per site, never a message, key or 
     expect(causes.overflow).toBe(5);
     expect(causes["drain:E0"]).toBe(2);
     expect(Object.values(causes).reduce((a, b) => a + b, 0)).toBe(INTERNAL_ERROR_CAUSES_MAX + 6);
+  });
+});
+
+describe("the staged-object and sidecar reads retry transients and time out (the export's policy)", () => {
+  /** getObject of `target` keys answered by `answer(n)` on its n-th call (0-based) instead of the store, when it returns. */
+  const scripted = (store: ObjectStore, target: (key: string) => boolean, answer: (n: number, signal?: AbortSignal) => Promise<never> | undefined) => {
+    const calls = new Map<string, number>();
+    const proxy = new Proxy(store, {
+      get(t, prop) {
+        if (prop === "getObject") return async (...args: Parameters<ObjectStore["getObject"]>) => {
+          const key = String(args[0]);
+          if (target(key)) {
+            const n = calls.get(key) ?? 0;
+            calls.set(key, n + 1);
+            const scriptedAnswer = answer(n, args[2]?.signal);
+            if (scriptedAnswer) return scriptedAnswer;
+          }
+          return t.getObject(...args);
+        };
+        const v = (t as unknown as Record<PropertyKey, unknown>)[prop];
+        return typeof v === "function" ? (v as (...x: unknown[]) => unknown).bind(t) : v;
+      },
+    });
+    return { proxy, calls };
+  };
+  const transient = () => Promise.reject(new ObjectStoreError("transient", "s3", "SlowDown", { status: 503 }));
+
+  test("a transient on the first attempt, then success: no internal_error (staged object and sidecar, dry run and execute)", async () => {
+    for (const dryRun of [true, false]) {
+      const store = await scratch();
+      const key = await stage(store, [group("claude", "sess-1", [{ id: "r1", rev: 1 }])]);
+      const { proxy, calls } = scripted(store, (k) => k === key || k === key + ACCEPTED_SUFFIX, (n) => (n === 0 ? transient() : undefined));
+      const pauses: number[] = [];
+      const summary = await run(proxy, { dryRun, sleep: async (ms) => { pauses.push(ms); }, random: () => 0.5 });
+      expect(summary.objects.internal_error).toBe(0);
+      expect(summary.objects[dryRun ? "would_drain" : "drained"]).toBe(1);
+      expect("internal_error_causes" in summary).toBe(false);
+      expect(calls.get(key)).toBe(2);
+      expect(calls.get(key + ACCEPTED_SUFFIX)).toBe(2);
+      // The export's backoff: full jitter (random 0.5) under a 250 ms ceiling before the first retry.
+      expect(pauses).toEqual([125, 125]);
+    }
+  });
+
+  test("a persistent transient: internal_error with its cause after exactly transientAttempts tries", async () => {
+    const store = await scratch();
+    const key = await stage(store, [group("claude", "sess-1", [{ id: "r1", rev: 1 }])]);
+    const { proxy, calls } = scripted(store, (k) => k === key, () => transient());
+    const summary = await run(proxy, { dryRun: true });
+    expect(summary.objects.internal_error).toBe(1);
+    expect(summary.internal_error_causes).toEqual({ "read:store_transient": 1 });
+    expect(calls.get(key)).toBe(DRAIN_TRANSIENT_ATTEMPTS);
+    // The sidecar too (its own budget); 1 attempt = no retry.
+    const side = scripted(store, (k) => k === key + ACCEPTED_SUFFIX, () => transient());
+    const once = await run(side.proxy, { dryRun: true, transientAttempts: 1 });
+    expect(once.internal_error_causes).toEqual({ "accepted_read:store_transient": 1 });
+    expect(side.calls.get(key + ACCEPTED_SUFFIX)).toBe(1);
+  });
+
+  test("a read that outlives requestTimeoutMs is aborted and retried; one that always does is read:store_transient_timeout", async () => {
+    const store = await scratch();
+    const key = await stage(store, [group("claude", "sess-1", [{ id: "r1", rev: 1 }])]);
+    // A request that only ends when its signal aborts it (as the HTTP adapters do).
+    const hang = (signal?: AbortSignal) => new Promise<never>((_, reject) => signal!.addEventListener("abort", () => reject(signal!.reason), { once: true }));
+    const flaky = scripted(store, (k) => k === key, (n, signal) => (n === 0 ? hang(signal) : undefined));
+    const ok = await run(flaky.proxy, { dryRun: true, requestTimeoutMs: 20 });
+    expect(ok.objects.would_drain).toBe(1);
+    expect(flaky.calls.get(key)).toBe(2);
+    const stuck = scripted(store, (k) => k === key, (_, signal) => hang(signal));
+    const failed = await run(stuck.proxy, { dryRun: true, requestTimeoutMs: 20, transientAttempts: 2 });
+    expect(failed.internal_error_causes).toEqual({ "read:store_transient_timeout": 1 });
+    expect(stuck.calls.get(key)).toBe(2);
+  });
+
+  test("not_found is never retried (vanished); a non-transient error is not either; an oversized object stays corrupt", async () => {
+    const store = await scratch();
+    const key = await stage(store, [group("claude", "sess-1", [{ id: "r1", rev: 1 }])]);
+    const gone = scripted(store, (k) => k === key, () => Promise.reject(new ObjectStoreError("not_found", "s3", "NoSuchKey", { status: 404 })));
+    const vanished = await run(gone.proxy, { dryRun: true });
+    expect(vanished.objects.vanished).toBe(1);
+    expect(gone.calls.get(key)).toBe(1);
+    const denied = scripted(store, (k) => k === key, () => Promise.reject(new ObjectStoreError("unauthorized", "s3", "AccessDenied", { status: 403 })));
+    expect((await run(denied.proxy, { dryRun: true })).internal_error_causes).toEqual({ "read:store_unauthorized": 1 });
+    expect(denied.calls.get(key)).toBe(1);
+    // Past the staged ceiling: read no further than it, never retried, and a content verdict as before.
+    const big = await stage(store, [group("claude", "sess-2", [{ id: "r2", rev: 1 }])]);
+    await putStaged(store, big, new Uint8Array(BUFFER_STAGE_MAX_BYTES + 1).fill(0x28));
+    const counted = scripted(store, (k) => k === big, () => undefined);
+    const summary = await run(counted.proxy, { dryRun: true });
+    expect(summary.objects.corrupt).toBe(1);
+    expect(counted.calls.get(big)).toBe(1);
+  });
+
+  test("the retry options are validated", async () => {
+    const store = await scratch();
+    for (const transientAttempts of [0, 11, 1.5]) await expect(run(store, { dryRun: true, transientAttempts })).rejects.toThrow("drain_transient_attempts_invalid");
+    for (const requestTimeoutMs of [0, 600_001]) await expect(run(store, { dryRun: true, requestTimeoutMs })).rejects.toThrow("drain_request_timeout_invalid");
   });
 });
