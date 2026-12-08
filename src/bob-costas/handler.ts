@@ -650,10 +650,30 @@ export function bobCostasHandler(
           key,
           record,
           current,
+          // An object of this revision holding another completion, under the publication lock:
+          // - This delivery's own pre-read named those bytes: it read that summary and chose to supersede it (a
+          //   regeneration: retry_backoff, config_changed; a current row is otherwise skipped before any build).
+          //   The bytes are reused as they are, as on main, never overwritten: the committed row names them, and
+          //   an in-place overwrite followed by a failed upsert would leave that row unreadable. (A new immutable
+          //   object per completion would let the regeneration publish its text, but the read API's summary
+          //   fallback derives the stable key and the GCP write condition allows only the stable names.)
+          // - Otherwise a committed pointer naming them is a same-revision winner that published after this
+          //   delivery's pre-read: kept, and this delivery writes nothing (summary_current).
+          // - Otherwise (no pointer, or one naming other bytes) they are an orphan: replaced.
+          // The read runs only in this case, so every other path's queries are unchanged.
+          onMismatch: async (storedSha256) => {
+            if (row && Number(row.revision) === m.revision && row.object_sha256 === storedSha256) return "reuse";
+            const live = (await client.query<{ status: string; object_key: string | null; object_sha256: string | null }>(
+              `SELECT status, object_key, object_sha256 FROM sessions.session_summaries
+                WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
+              [...pk, kind],
+            )).rows[0];
+            return live?.status === "ready" && live.object_key === String(key) && live.object_sha256 === storedSha256 ? "live" : "replace";
+          },
         });
         if (written.outcome !== "written") {
           await client.query("ROLLBACK");
-          return { status: "skipped", reason: "stale_revision" };
+          return { status: "skipped", reason: written.outcome === "live" ? "summary_current" : "stale_revision" };
         }
         published = { sha256: written.sha256, keyId: written.keyId };
       } else {

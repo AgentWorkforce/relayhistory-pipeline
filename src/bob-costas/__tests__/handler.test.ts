@@ -779,3 +779,149 @@ describe("the manifest GET is bounded by the read deadline (review HOLD b61a4812
     expect((await pg.query(`SELECT 1 FROM sessions.session_summaries`)).rows).toHaveLength(0);
   });
 });
+
+describe("one completion per summary: an object of another completion is never reused (flag-off reuse fix)", () => {
+  const SHORT_KEY = "v1/ws=w/m=m/h=claude/d=2026/10/29/s=s1/summary/short.json.enc";
+  const ALPHA = { text: "ALPHA summary of the session", tokens: 11 };
+  const BETA = { text: "BETA summary of the session", tokens: 29 };
+  type Completion = typeof ALPHA;
+
+  async function fixture() {
+    const { pg, db: base } = await setup();
+    let failUpsert = false;
+    const q = async (text: string, params?: unknown[]) => {
+      if (failUpsert && text.trimStart().startsWith("INSERT INTO sessions.session_summaries")) {
+        failUpsert = false;
+        throw new Error("PLANTED upsert failure: the pointer never commits");
+      }
+      return (base as { query: (t: string, p?: unknown[]) => Promise<unknown> }).query(text, params);
+    };
+    const db = { query: q, pool: { connect: async () => ({ query: q, release() {} }) }, end: async () => {} } as never;
+    const fs = createFsStore({ root: mkdtempSync(join(tmpdir(), "bcr-")) });
+    const line = JSON.stringify({ type: "user", message: { role: "user", content: "PLANTED-PROMPT fix the build" } });
+    await fs.put(rawChunkKey(loc, 0, 0, "abcdef12", "jsonl"), zstdCompressSync(Buffer.from(line + "\n")));
+    const puts: string[] = [];
+    const store = new Proxy(fs, {
+      get(target, key) {
+        const value = Reflect.get(target, key);
+        if (key === "put")
+          return (k: unknown, ...rest: unknown[]) => {
+            puts.push(String(k));
+            return (value as (...a: unknown[]) => unknown).call(target, k, ...rest);
+          };
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as typeof fs;
+    const keyring = await masterKeyring(parseMasterKeys(`k1:${"a".repeat(64)}`));
+    const writes: { summary: string }[] = [];
+    const directory = {
+      write: async (input: { summary: string }) => { writes.push(input); return { written: true }; },
+      clear: async () => true,
+    };
+    const m = manifest(true, [{ seq: 0, start_offset: 0, sha256_8: "abcdef12" }]);
+    /** A short delivery whose summarizer returns `c` (null: the extractive summary), after `before` if given. */
+    const deliver = (c: Completion | null, before?: () => Promise<void>, revision = 2) =>
+      bobCostasHandler("short", {
+        db, store, keyring, directory: directory as never, regen: null,
+        reader: { provider: "fs", read: async () => ({
+          manifest: revision === 2 ? m : { ...m, revision, raw: { ...m.raw, content_sha256: String(revision).repeat(64) } },
+        }) } as never,
+        summarizer: {
+          id: "test",
+          summarize: async (kind: "short" | "long", d: never, ctx?: SummaryContext) => {
+            await before?.();
+            return c ? { text: c.text, modelId: "gpt-test-mini", tokensIn: c.tokens, tokensOut: c.tokens } : extractiveSummarizer.summarize(kind, d, ctx);
+          },
+        },
+      })(message, recorder);
+    /** The published state: the object's text, the row's tokens and object hash, and the last directory text. */
+    const state = async () => {
+      const row = (await pg.query<Record<string, unknown>>(`SELECT status, revision, tokens_in, tokens_out, object_key, object_sha256 FROM sessions.session_summaries WHERE session_id = 's1'`)).rows[0]!;
+      const rec = await readSummaryObject({
+        store: fs, keyring, ids: { orgId: "o", workspaceId: "w" }, key: String(row.object_key), sha256: String(row.object_sha256), kind: "short", revision: Number(row.revision),
+      });
+      return { status: row.status, revision: Number(row.revision), object: rec?.summary, tokensIn: Number(row.tokens_in), tokensOut: Number(row.tokens_out), directory: writes.at(-1)?.summary, sha: row.object_sha256 };
+    };
+    return { deliver, state, puts, writes, failNextUpsert: () => { failUpsert = true; } };
+  }
+  const one = (c: Completion) => ({ object: c.text, tokensIn: c.tokens, tokensOut: c.tokens, directory: c.text });
+
+  it("a retry after the object landed but the pointer never committed publishes the retry's completion everywhere", async () => {
+    const f = await fixture();
+    f.failNextUpsert();
+    await expect(f.deliver(ALPHA)).rejects.toThrow(/PLANTED upsert failure/);
+    expect(f.puts.filter((k) => k === SHORT_KEY)).toHaveLength(1); // the orphan: Alpha's object, no pointer
+    expect(f.writes).toHaveLength(0);
+    expect(await f.deliver(BETA)).toBeUndefined();
+    expect(await f.state()).toMatchObject({ status: "ready", ...one(BETA) });
+    expect(f.puts.filter((k) => k === SHORT_KEY)).toHaveLength(2);
+  }, 30_000);
+
+  it("two deliveries of the same kind with different completions end consistent: the committed winner is kept, the later one writes nothing", async () => {
+    const f = await fixture();
+    let raced = false;
+    // Delivery 1 (Alpha) read its pointer row; while it summarises, a duplicate delivery (Beta) publishes in full.
+    const first = f.deliver(ALPHA, async () => {
+      if (raced) return;
+      raced = true;
+      expect(await f.deliver(BETA)).toBeUndefined();
+      expect(await f.state()).toMatchObject(one(BETA));
+    });
+    expect(await first).toEqual({ status: "skipped", reason: "summary_current" });
+    expect(raced).toBe(true);
+    expect(await f.state()).toMatchObject({ status: "ready", ...one(BETA) });
+    expect(f.puts.filter((k) => k === SHORT_KEY)).toHaveLength(1);
+    expect(f.writes.map((w) => w.summary)).toEqual([BETA.text]);
+  }, 30_000);
+
+  it("a committed same-revision winner is never replaced, even when the later delivery's upsert would fail: Beta stays readable and the next delivery skips (lander HOLD 8838284a)", async () => {
+    const f = await fixture();
+    let raced = false;
+    // Alpha starts before any pointer exists; Beta then commits the same revision; Alpha's upsert is set to fail.
+    const first = f.deliver(ALPHA, async () => {
+      if (raced) return;
+      raced = true;
+      expect(await f.deliver(BETA)).toBeUndefined();
+      f.failNextUpsert();
+    });
+    expect(await first).toEqual({ status: "skipped", reason: "summary_current" });
+    expect(f.puts.filter((k) => k === SHORT_KEY)).toHaveLength(1);
+    expect(await f.state()).toMatchObject({ status: "ready", ...one(BETA) });
+    // The next short delivery reads Beta's object (no summary_object_integrity) and skips.
+    expect(await f.deliver(ALPHA)).toEqual({ status: "skipped", reason: "summary_current" });
+    expect(await f.state()).toMatchObject(one(BETA));
+  }, 30_000);
+
+  it("an orphan under a pointer for another revision is still replaced: the retry's completion everywhere", async () => {
+    const f = await fixture();
+    expect(await f.deliver(ALPHA, undefined, 1)).toBeUndefined();
+    expect(await f.state()).toMatchObject({ revision: 1, ...one(ALPHA) });
+    // Revision 2: the object lands, the pointer never commits (it still names revision 1's bytes).
+    f.failNextUpsert();
+    await expect(f.deliver(ALPHA)).rejects.toThrow(/PLANTED upsert failure/);
+    expect(await f.deliver(BETA)).toBeUndefined();
+    expect(await f.state()).toMatchObject({ status: "ready", revision: 2, ...one(BETA) });
+    expect(f.puts.filter((k) => k === SHORT_KEY)).toHaveLength(3);
+  }, 30_000);
+
+  it("a newer revision still replaces the published object, as before", async () => {
+    const f = await fixture();
+    expect(await f.deliver(ALPHA)).toBeUndefined();
+    expect(await f.deliver(BETA, undefined, 3)).toBeUndefined();
+    expect(await f.state()).toMatchObject({ status: "ready", revision: 3, ...one(BETA) });
+    expect(f.puts.filter((k) => k === SHORT_KEY)).toHaveLength(2);
+  }, 30_000);
+
+  it("an identical-completion replay (the deterministic extractive summary) still reuses the stored object: no second PUT", async () => {
+    const f = await fixture();
+    f.failNextUpsert();
+    await expect(f.deliver(null)).rejects.toThrow(/PLANTED upsert failure/);
+    expect(f.puts.filter((k) => k === SHORT_KEY)).toHaveLength(1);
+    expect(await f.deliver(null)).toBeUndefined();
+    expect(f.puts.filter((k) => k === SHORT_KEY)).toHaveLength(1);
+    const s = await f.state();
+    expect(s.status).toBe("ready");
+    expect(s.object).toContain("PLANTED-PROMPT");
+    expect(s.directory).toBe(s.object);
+  }, 30_000);
+});
