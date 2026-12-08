@@ -40,7 +40,7 @@ export function verifyAncestry(sourceSha, run = execFileSync, token = process.en
   } catch { refuse("source is not a commit on current main"); }
 }
 
-async function effectiveJobs(base, run, sourceSha, getJSON) {
+export async function effectiveJobs(base, run, sourceSha, getJSON) {
   // Failed-jobs-only reruns carry successful jobs from earlier attempts. Read
   // every execution and retain each named job's newest attempt; an old success
   // must never hide a failed retry. CI job names must be unambiguous.

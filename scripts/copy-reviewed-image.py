@@ -14,6 +14,10 @@ import sys
 # Same signed index to every repository, primary first. Must equal
 # PUBLISHED_IMAGES in scripts/image-release-provenance.mjs (both are signed).
 REPOSITORIES = ("ghcr.io/agentworkforce/sessions-pipeline", "ghcr.io/agentworkforce/96bulls-services")
+# Tag prefix per lane: publish-image.yml writes sha-<source> (the default);
+# publish-image-release-branch.yml writes selfhost-<source>. No other tag, and
+# never latest, is written by either lane.
+TAG_PREFIXES = {"sha", "selfhost"}
 
 
 @contextlib.contextmanager
@@ -36,11 +40,14 @@ def copy_image(env, run=subprocess.run, auth_context=memory_auth):
     source, digest, actor, token = (env.get(k, "") for k in
                                     ["SOURCE_SHA", "IMAGE_DIGEST", "GITHUB_ACTOR", "GH_TOKEN"])
     root = Path(env.get("RUNNER_TEMP", "."))
+    prefix = env.get("IMAGE_TAG_PREFIX", "sha")
+    if prefix not in TAG_PREFIXES:
+        raise RuntimeError("Unknown image tag lane")
     if not re.fullmatch(r"[a-f0-9]{40}", source) or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
         raise RuntimeError("Exact source and signed digest required")
     if actor != "khaliqgant" or not token or not root.is_absolute() or not (root / "services.oci.tar").is_file():
         raise RuntimeError("Approved actor, credential and OCI archive required")
-    targets = [f"docker://{repository}:sha-{source}" for repository in REPOSITORIES]
+    targets = [f"docker://{repository}:{prefix}-{source}" for repository in REPOSITORIES]
     # The copy tool needs only its inherited memory descriptor, not GitHub/OIDC
     # credentials in its environment. Preserve normal executable/TLS/proxy setup.
     allowed = {"PATH", "HOME", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTP_PROXY",

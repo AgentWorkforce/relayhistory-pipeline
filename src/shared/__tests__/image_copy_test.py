@@ -58,6 +58,24 @@ class ImageCopyTests(unittest.TestCase):
                          [f"docker://ghcr.io/agentworkforce/sessions-pipeline:{tag}"] * 2 +
                          [f"docker://ghcr.io/agentworkforce/96bulls-services:{tag}"] * 2)
 
+    def test_release_branch_lane_writes_only_selfhost_tags(self):
+        calls = []
+        def run(args, **options):
+            calls.append(args)
+            return SimpleNamespace(stdout=self.index)
+        module.copy_image({**self.env, "IMAGE_TAG_PREFIX": "selfhost"}, run, self.auth)
+        tag = "selfhost-" + self.env["SOURCE_SHA"]
+        self.assertEqual([args[-1] for args in calls],
+                         [f"docker://ghcr.io/agentworkforce/sessions-pipeline:{tag}"] * 2 +
+                         [f"docker://ghcr.io/agentworkforce/96bulls-services:{tag}"] * 2)
+
+    def test_unknown_tag_lane_never_calls_registry(self):
+        for prefix in ("latest", "", "sha-", "selfhost-x", "main"):
+            def unexpected(*args, **kwargs):
+                self.fail("Registry reached before validation")
+            with self.assertRaisesRegex(RuntimeError, "tag lane"):
+                module.copy_image({**self.env, "IMAGE_TAG_PREFIX": prefix}, unexpected, self.auth)
+
     def test_repositories_match_the_signed_dual_publish_list(self):
         source = (Path(__file__).parents[3] / "scripts/image-release-provenance.mjs").read_text()
         self.assertEqual(module.REPOSITORIES, ("ghcr.io/agentworkforce/sessions-pipeline", "ghcr.io/agentworkforce/96bulls-services"))

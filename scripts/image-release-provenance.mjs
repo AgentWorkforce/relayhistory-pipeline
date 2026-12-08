@@ -4,6 +4,7 @@ import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { REPOSITORY, validateRequest } from "./check-image-release.mjs";
+import { RELEASE_BRANCH, WORKFLOW_FILE as BRANCH_WORKFLOW_FILE, validateBranchRequest } from "./check-image-release-branch.mjs";
 
 // Primary image repository (matches the sessions-pipeline Helm chart). Every
 // new release also publishes the SAME signed index to LEGACY_IMAGE, which dev
@@ -36,11 +37,28 @@ const refuse = reason => { throw new Error(`Image provenance refused: ${reason}`
 // check of a release. New signatures and in-run verification use REPOSITORY.
 export const LEGACY_SIGNER_REPOSITORY = "AgentWorkforce/sessions-pipeline";
 export const PUBLICATION_SIGNER_REPOSITORIES = Object.freeze([REPOSITORY, LEGACY_SIGNER_REPOSITORY]);
-const signerIdentity = repository => {
+// A lane names the signing workflow and the source ref it attests. MAIN_LANE is
+// publish-image.yml (the default everywhere). A release-branch lane is
+// publish-image-release-branch.yml for one release/review selfhost branch; it
+// is signed only under the current repository name. Both workflows run from
+// main, so the certificate ref is refs/heads/main in either lane.
+export const MAIN_LANE = Object.freeze({ workflowFile: "publish-image.yml", sourceRef: "refs/heads/main" });
+export function releaseBranchLane(branch) {
+  if (typeof branch !== "string" || !RELEASE_BRANCH.test(branch)) refuse("invalid release branch");
+  return Object.freeze({ workflowFile: BRANCH_WORKFLOW_FILE, sourceRef: `refs/heads/${branch}` });
+}
+const knownLane = (lane, repository) => {
+  if (lane === MAIN_LANE) return lane;
+  if (lane?.workflowFile !== BRANCH_WORKFLOW_FILE || typeof lane.sourceRef !== "string" ||
+      !lane.sourceRef.startsWith("refs/heads/") || !RELEASE_BRANCH.test(lane.sourceRef.slice(11)) ||
+      repository !== REPOSITORY) refuse("unknown release lane");
+  return lane;
+};
+const signerIdentity = (repository, lane = MAIN_LANE) => {
   if (typeof repository !== "string" || !PUBLICATION_SIGNER_REPOSITORIES.includes(repository))
     refuse("unknown signer repository");
   const url = `https://github.com/${repository}`;
-  return { repository, url, workflow: `${url}/.github/workflows/publish-image.yml` };
+  return { repository, url, workflow: `${url}/.github/workflows/${knownLane(lane, repository).workflowFile}` };
 };
 
 export function releaseParams(env) {
@@ -57,19 +75,20 @@ export function releaseParams(env) {
   return values;
 }
 
-export function predicates(env, repository = REPOSITORY, layout = RELEASE_LAYOUTS.current) {
+export function predicates(env, repository = REPOSITORY, layout = RELEASE_LAYOUTS.current, lane = MAIN_LANE) {
   const p = releaseParams(env);
-  const { url: REPO_URL, workflow: WORKFLOW } = signerIdentity(repository);
+  const { url: REPO_URL, workflow: WORKFLOW } = signerIdentity(repository, lane);
+  const sourceRef = lane.sourceRef;
   const { image, images } = knownLayout(layout);
   const source = {
     repository: REPO_URL, source_sha: p.source, workflow_sha: p.workflow,
-    source_ref: "refs/heads/main", ci_run_id: p.ci, image: `${image}@${p.digest}`,
+    source_ref: sourceRef, ci_run_id: p.ci, image: `${image}@${p.digest}`,
     ...(images ? { images: images.map(name => `${name}@${p.digest}`) } : {}),
   };
   const build = {
     buildDefinition: {
       buildType: "https://agentrelay.com/builders/services-image/v1",
-      externalParameters: { repository: REPO_URL, source_sha: p.source, source_ref: "refs/heads/main", image,
+      externalParameters: { repository: REPO_URL, source_sha: p.source, source_ref: sourceRef, image,
         ...(images ? { images: [...images] } : {}) },
       resolvedDependencies: [{ uri: `git+${REPO_URL}`, digest: { gitCommit: p.source } }],
     },
@@ -81,7 +100,7 @@ export function predicates(env, repository = REPOSITORY, layout = RELEASE_LAYOUT
   return { source, build };
 }
 
-function artifactBytes(path) {
+export function artifactBytes(path) {
   const metadata = statSync(path);
   if (!metadata.isFile() || !metadata.size || metadata.size > 4 * 1024 * 1024) refuse("invalid attestation artifact size");
   const bytes = readFileSync(path);
@@ -89,7 +108,7 @@ function artifactBytes(path) {
   return bytes;
 }
 
-function verifyIndex(bytes, p) {
+export function verifyIndex(bytes, p) {
   if (`sha256:${createHash("sha256").update(bytes).digest("hex")}` !== p.digest)
     refuse("OCI index does not match the expected published digest");
   try {
@@ -113,13 +132,13 @@ function statement(bytes, type, p) {
   } catch { refuse("verified attestation subject or type does not match"); }
 }
 
-export function verifyRelease(env, directory, run = execFileSync, repository = REPOSITORY, layout = RELEASE_LAYOUTS.current) {
+export function verifyRelease(env, directory, run = execFileSync, repository = REPOSITORY, layout = RELEASE_LAYOUTS.current, lane = MAIN_LANE) {
   const p = releaseParams(env);
-  const { url: REPO_URL, workflow: WORKFLOW } = signerIdentity(repository);
+  const { url: REPO_URL, workflow: WORKFLOW } = signerIdentity(repository, lane);
   knownLayout(layout);
   const index = artifactBytes(join(directory, "services-index.json"));
   verifyIndex(index, p);
-  const expected = predicates(env, repository, layout);
+  const expected = predicates(env, repository, layout, lane);
   // Array claims must match exactly; a layout without them must not carry any.
   const claimMatches = (claims, key, value) => Array.isArray(value) ? sameList(claims?.[key], value) : claims?.[key] === value;
   const noExtraImages = claims => layout.images !== undefined || claims?.images === undefined;
@@ -181,7 +200,20 @@ function main() {
     if (!Object.hasOwn(RELEASE_LAYOUTS, name)) refuse("unknown image layout");
     const receipt = verifyRelease(process.env, directory, execFileSync, REPOSITORY, RELEASE_LAYOUTS[name]);
     console.log(`Verified image provenance for ${(receipt.images ?? [receipt.image]).join(", ")}`);
-  } else refuse("expected prepare or verify");
+  } else if (process.argv[2] === "prepare-release-branch") {
+    // publish-image-release-branch.yml: same predicates, release-branch lane.
+    const request = validateBranchRequest({ ...process.env, GITHUB_SHA: process.env.WORKFLOW_SHA });
+    const lane = releaseBranchLane(request.branch);
+    const p = releaseParams(process.env);
+    verifyIndex(artifactBytes(join(directory, "services-index.json")), p);
+    const values = predicates(process.env, REPOSITORY, RELEASE_LAYOUTS.current, lane);
+    writeFileSync(join(directory, "build-predicate.json"), JSON.stringify(values.build) + "\n");
+    writeFileSync(join(directory, "source-predicate.json"), JSON.stringify(values.source) + "\n");
+  } else if (process.argv[2] === "verify-release-branch") {
+    const lane = releaseBranchLane(process.env.RELEASE_BRANCH);
+    const receipt = verifyRelease(process.env, directory, execFileSync, REPOSITORY, RELEASE_LAYOUTS.current, lane);
+    console.log(`Verified release-branch image provenance for ${receipt.images.join(", ")} (${lane.sourceRef})`);
+  } else refuse("expected prepare, verify, prepare-release-branch or verify-release-branch");
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try { main(); } catch (error) { console.error(error.message); process.exitCode = 1; }

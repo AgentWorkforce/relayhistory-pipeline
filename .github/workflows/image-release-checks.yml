@@ -3,9 +3,11 @@ on:
   pull_request:
     paths:
       - ".github/workflows/publish-image.yml"
+      - ".github/workflows/publish-image-release-branch.yml"
       - ".github/workflows/copy-amp-image.yml"
       - ".github/workflows/image-release-checks.yml"
       - "scripts/check-image-release.mjs"
+      - "scripts/check-image-release-branch.mjs"
       - "scripts/image-release-provenance.mjs"
       - "scripts/copy-reviewed-image.py"
       - "scripts/prepare-amp-image-copy.mjs"
@@ -16,9 +18,11 @@ on:
     branches: [main]
     paths:
       - ".github/workflows/publish-image.yml"
+      - ".github/workflows/publish-image-release-branch.yml"
       - ".github/workflows/copy-amp-image.yml"
       - ".github/workflows/image-release-checks.yml"
       - "scripts/check-image-release.mjs"
+      - "scripts/check-image-release-branch.mjs"
       - "scripts/image-release-provenance.mjs"
       - "scripts/copy-reviewed-image.py"
       - "scripts/prepare-amp-image-copy.mjs"
@@ -47,6 +51,7 @@ jobs:
       - name: Check scripts and release trust boundaries; no signing or registry access
         run: |
           node --check scripts/check-image-release.mjs
+          node --check scripts/check-image-release-branch.mjs
           node --check scripts/image-release-provenance.mjs
           node --check scripts/prepare-amp-image-copy.mjs
-          bun test ./src/shared/__tests__/image-release.test.ts ./src/shared/__tests__/image-provenance.test.ts ./src/shared/__tests__/image-copy.test.ts ./src/shared/__tests__/image-amp-copy.test.ts ./src/shared/__tests__/image-amp-memory-copy.test.ts
+          bun test ./src/shared/__tests__/image-release.test.ts ./src/shared/__tests__/image-release-branch.test.ts ./src/shared/__tests__/image-provenance.test.ts ./src/shared/__tests__/image-copy.test.ts ./src/shared/__tests__/image-amp-copy.test.ts ./src/shared/__tests__/image-amp-memory-copy.test.ts
