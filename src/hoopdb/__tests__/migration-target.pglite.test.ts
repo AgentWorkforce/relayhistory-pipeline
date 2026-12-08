@@ -1514,7 +1514,8 @@ const fingerprint = async (db: PGlite) => (await db.query<{ f: string }>(`SELECT
   SELECT concat_ws(' ', 'rel', c.relname::text, c.relkind::text, c.relacl::text) x FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
    WHERE n.nspname='sessions' AND c.relkind IN ('r','v','m','p','S')
   UNION ALL SELECT concat_ws(' ', 'fn', p.oid::regprocedure::text, md5(p.prosrc), p.prosecdef::text, p.proacl::text)
-   FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='sessions'
+   FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname IN ('sessions','hoopdb_boundary')
+  UNION ALL SELECT concat_ws(' ', 'evt', e.evtname::text, e.evtevent::text, e.evtfoid::regprocedure::text, e.evtenabled::text) FROM pg_event_trigger e
   UNION ALL SELECT concat_ws(' ', 'trg', t.tgrelid::regclass::text, t.tgname::text, t.tgfoid::regprocedure::text) FROM pg_trigger t
    JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='sessions' AND NOT t.tgisinternal
   UNION ALL SELECT concat_ws(' ', 'pol', p.polrelid::regclass::text, p.polname::text) FROM pg_policy p
@@ -1529,7 +1530,12 @@ const cutoverObjects = async (db: PGlite) => (await db.query<{ n: number }>(`SEL
 const summaryPriv = async (db: PGlite, p: string) =>
   (await db.query<{ ok: boolean }>("SELECT has_table_privilege('history_rt','sessions.session_summaries',$1) ok", [p])).rows[0]!.ok;
 /** The original H2 migrator: main b55656d1 checked out in a temporary worktree (dependencies linked), imported as is. */
-async function withH2Migrator<T>(work: (h2: { runMigrations: typeof runMigrations; generation: () => Promise<string> }) => Promise<T>): Promise<T> {
+type H2Tree = {
+  runMigrations: typeof runMigrations; generation: () => Promise<string>;
+  inspectReleaseBoundary: (c: MigrationClient) => Promise<unknown>;
+  refreshReleaseBoundary: (c: MigrationClient, planned: unknown) => Promise<unknown>;
+};
+async function withH2Migrator<T>(work: (h2: H2Tree) => Promise<T>): Promise<T> {
   try { execFileSync("git", ["-C", REPO_ROOT, "cat-file", "-e", `${H2_COMMIT}^{commit}`]); }
   catch { throw new Error(`H2 commit ${H2_COMMIT} is not in this clone: fetch main's history to run the full-H2 rollback test`); }
   const dir = mkdtempSync(join(tmpdir(), "h2-migrator-"));
@@ -1538,8 +1544,10 @@ async function withH2Migrator<T>(work: (h2: { runMigrations: typeof runMigration
   try {
     for (const nm of ["node_modules", "packages/pipeline/node_modules", "packages/object-store/node_modules"])
       try { execFileSync("ln", ["-s", join(REPO_ROOT, nm), join(dir, nm)]); } catch { /* absent in this tree */ }
-    const h2 = await import(join(dir, "src/hoopdb/migrate.ts"));
-    return await work(h2);
+    const migrate = await import(join(dir, "src/hoopdb/migrate.ts"));
+    const boundary = await import(join(dir, "src/hoopdb/schema-release-boundary.ts"));
+    return await work({ runMigrations: migrate.runMigrations, generation: migrate.generation,
+      inspectReleaseBoundary: boundary.inspectReleaseBoundary, refreshReleaseBoundary: boundary.refreshReleaseBoundary });
   } finally {
     execFileSync("git", ["-C", REPO_ROOT, "worktree", "remove", "--force", dir], { stdio: "ignore" });
   }
@@ -1576,8 +1584,19 @@ test("real tree: full-H2 rollback of 96bulls 0007 restored by the ORIGINAL H2 mi
     for (const n of H3_STEPS) expect(have.has(n)).toBe(false);
     expect(await marker(db)).toEqual([{ generation: full.generation, status: "pending" }]);
 
-    // (3) The original H2 migrator, run normally (no target): VERIFIED H2 PASS at the H2 generation, the pre-cutover ACL,
-    //     the H2 boundary, and a catalog equal to the fresh pure-H2 reference.
+    // The function boundary still carries the H3 allowlist: the standard H2 migrator never rewrites it (pipeline-3 PG16
+    // finding 1 on 859182f5), so the catalog is NOT yet pure H2.
+    const boundaryBody = async (d: PGlite) => (await d.query<{ h: string | null }>(
+      "SELECT md5(prosrc) h FROM pg_proc WHERE oid=to_regprocedure('hoopdb_boundary.sessions_function_boundary()')")).rows[0]?.h ?? null;
+    const h3Boundary = await boundaryBody(db);
+    expect(h3Boundary).not.toBe(await boundaryBody(ref));
+    // (3a) The H2 tree's boundary refresh (its release wrapper), under the migrator lock: the boundary becomes H2's.
+    await db.exec("SELECT pg_advisory_lock(961996,1)");
+    try { await h2.refreshReleaseBoundary(client(db), await h2.inspectReleaseBoundary(client(db))); }
+    finally { await db.exec("SELECT pg_advisory_unlock(961996,1)"); }
+    expect(await boundaryBody(db)).toBe(await boundaryBody(ref));
+    // (3b) The original H2 migrator, run normally (no target): VERIFIED H2 PASS at the H2 generation, the pre-cutover ACL,
+    //      and a catalog (boundary included) equal to the fresh pure-H2 reference.
     const restored = await h2.runMigrations(client(db), { profile: SELFHOSTED });
     expect(restored.applied).toBe(0);
     expect(await marker(db)).toEqual([{ generation: h2Generation, status: "pass" }]);

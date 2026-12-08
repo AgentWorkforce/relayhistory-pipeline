@@ -22,7 +22,7 @@ on call. Nothing here is automatic.
    (`status-classify`) to zero. H3 Bob calls the 0007 functions, and H2 Bob writes `sessions.session_summaries`
    directly, so neither can run between steps 2 and 4. **Freeze operator erase:** no erase request (Control and Web
    erase actions off, the ingest erase worker at zero) and no worker-transition selection. Keep it frozen from now until
-   **verified H2 PASS (step 5)** or H3 recovery. The artifact proves the whole path eligible under its locks, but those
+   **verified H2 PASS (step 6)** or H3 recovery. The artifact proves the whole path eligible under its locks, but those
    locks end at its COMMIT. A worker-transition selection or a new receipt after that would make the 030000 down refuse.
 2. **The 0007 artifact**, as the migration owner, in one psql session:
    `psql -v ON_ERROR_STOP=1 -f supabase/operations/hoopdb_0007_summary_erase_cutover_rollback.sql`
@@ -53,17 +53,26 @@ on call. Nothing here is automatic.
    `20261208030000_operator_erase_unverified_receipts.down.sql`, then
    `20261208012000_work_group_evidence_bootstrap_activation.down.sql`, then
    `20261208011000_work_group_evidence_catch_up.down.sql` (all in `supabase/rollbacks/`).
-4. **The H2 image's migrator** (the normal migrate job of the H2 release). With the 0007 objects gone, its role check
-   passes. It re-grants the runtime role `session_summaries` SELECT/INSERT/UPDATE/DELETE, rewrites the function boundary
-   to H2, and marks readiness PASS at the H2 generation (`6d6890ec…`).
-5. **Verify H2**, before any H2 image starts:
+4. **The H2 function boundary**, before the H2 migrator. The standard migrator (profile `global-default-revoke`) never
+   rewrites `hoopdb_boundary.sessions_function_boundary()`, so after steps 2-3 it still carries the H3 allowlist (0007,
+   011000 and 030000 functions). In event-trigger mode the H2 migrator then refuses `function_boundary_unproven`. Apply the
+   **H2 tree's** boundary wrapper under the migrator lock (961996,1): `inspectReleaseBoundary` then
+   `refreshReleaseBoundary` from `src/hoopdb/schema-release-boundary.ts` of the H2 release, as its release apply
+   (`scripts/schema-release-database.ts`) does. The exact operator invocation for a standalone rollback is the release
+   owner's (layered-sessions-pipeline) to confirm. After it, the boundary body equals pure H2 (pipeline-3 PG16:
+   `ce11ddb6…`).
+5. **The H2 image's migrator** (the normal migrate job of the H2 release). With the 0007 objects gone, its role check
+   passes. It re-grants the runtime role `session_summaries` SELECT/INSERT/UPDATE/DELETE and marks readiness PASS at the
+   H2 generation (`6d6890ec…`).
+6. **Verify H2**, before any H2 image starts:
    - The marker is `pass` **at the H2 generation** (`6d6890ec…`). A `pending` marker, or a `pass` naming the H3
-     generation, is NOT a verified H2: rerun step 4.
+     generation, is NOT a verified H2: rerun steps 4-5.
    - `SELECT to_regclass('sessions.session_summaries_runtime')` is NULL.
    - `has_table_privilege('<runtime role>','sessions.session_summaries','INSERT')` is true.
    - No `ingest_erase_fence_summary_lock` / `_verdict_lock` trigger remains.
    - The ledger has no `96bulls:0007…` row and no 011000/012000/030000 rows.
-6. **H2 images back in** (Bob, Referee, then the rest), and scale writers up.
+   - `md5(prosrc)` of `hoopdb_boundary.sessions_function_boundary()` equals pure H2's, not H3's.
+7. **H2 images back in** (Bob, Referee, then the rest), and scale writers up.
 
 ## Readiness marker: pending is not verified H2
 
@@ -71,12 +80,12 @@ on call. Nothing here is automatic.
 | --- | --- |
 | `pass` at `96300ff9…` (H3), 0007 present | H3, before the rollback |
 | `pending` at `96300ff9…` | The artifact ran (step 2). H2 is **not** verified yet. |
-| `pending` at `6d6890ec…` | The H2 migrator is running or failed (step 4) |
-| `pass` at `6d6890ec…` | **Verified H2** (step 5). Only now may H2 images start. |
+| `pending` at `6d6890ec…` | The H2 migrator is running or failed (step 5) |
+| `pass` at `6d6890ec…` | **Verified H2** (step 6). Only now may H2 images start. |
 
 The upstream down files do **not** touch the readiness marker. Only the 0007 artifact sets it to pending. Never treat
 the marker alone as proof of the schema state during a rollback. Readiness checks the schema too, and fails closed (H3
-`schema_pending`, H2 `validation_pending`) until step 4 passes.
+`schema_pending`, H2 `validation_pending`) until step 5 passes.
 
 ## Recovery on partial completion
 
@@ -87,8 +96,9 @@ Every step is one transaction: it either completes or changes nothing. Resume fr
 | 0007 ledger row present, 7 objects present | Step 2 not done, timed out, or refused | Read the refusal. If 'roll forward only', abort (H3 stays). Otherwise re-check writers, then re-run step 2 |
 | No 0007 row, no objects, marker pending, 030000 row present | Step 2 done, step 3 not started | Run step 3 |
 | Some upstream rows removed | Step 3 partly done | Continue with the remaining downs, newest first |
-| All four rows gone, marker pending (at H3 or H2 generation) | Steps 2-3 done, H2 not verified | Run step 4, then verify step 5 |
-| All four rows gone, marker `pass` at `6d6890ec…` | Verified H2 | Step 6 |
+| All four rows gone, boundary still H3 | Steps 2-3 done | Run step 4 (boundary), then step 5 |
+| All four rows gone, boundary H2, marker pending | Steps 2-4 done, H2 not verified | Run step 5, then verify step 6 |
+| All four rows gone, boundary H2, marker `pass` at `6d6890ec…` | Verified H2 | Step 7 |
 | 0007 objects present without the ledger row, or a partial object set | Foreign or partial state | Stop. The artifact refuses. Manual review with the erase owner. |
 | Any down refuses because the worker transition exists | The install already did pilot erases | Abort the rollback. Re-apply H3 (roll forward) with the H3 migrator. |
 
