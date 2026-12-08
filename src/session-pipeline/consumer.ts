@@ -71,18 +71,23 @@ const scopeId = (s: SessionScope) => JSON.stringify([s.orgId, s.workspaceId, s.h
 const bareEtag = (etag: string) => etag.trim().replace(/^W\//, "").replace(/^"|"$/g, "");
 
 /**
- * The event names a manifest version that is no longer current: both ETags are known, for the same key, and
- * differ. An event without an ETag (a delete, a requeue) is never superseded.
+ * The event is an S3 notification (it carries S3's sequencer) naming a manifest version that is no longer current:
+ * both ETags are known, for the same key, and differ. Never superseded: a delete (no ETag), and every pipeline
+ * reconcile body (busy requeue, scheduled reconcile, low-lane handoff), which has no sequencer even when the
+ * scheduled reconcile gives it an ETag, so the safety net always runs on the lane it was sent to.
  */
 export function supersededEvent(event: LandedEvent, outcome: { manifestKey: string; etag?: string }): boolean {
-  if (!event.etag || !outcome.etag || outcome.manifestKey !== event.key) return false;
+  if (!event.sequencer || !event.etag || !outcome.etag || outcome.manifestKey !== event.key) return false;
   const a = bareEtag(event.etag), b = bareEtag(outcome.etag);
   return a !== "" && b !== "" && a !== b;
 }
 
 export async function processBatch(records: readonly QueueRecord[], deps: ConsumerDeps): Promise<BatchResponse> {
   const failed = new Set<string>();
-  const byKey = new Map<string, { event: LandedEvent; messageIds: string[] }>();
+  // `event` is the sequencer winner (what the pointer stage sees); `events` is every event coalesced for the key,
+  // because the low-priority decision must not depend on which one won (a key-only or current reconcile body
+  // has no sequencer and loses to any sequenced S3 event, yet keeps the pass live).
+  const byKey = new Map<string, { event: LandedEvent; events: LandedEvent[]; messageIds: string[] }>();
   for (const record of records) {
     // Events carry the provider of the Locker the pointer stage reads from (s3 on the
     // Lambda, LOCKER_PROVIDER on self-host), which is what the row's storage_provider records.
@@ -96,9 +101,10 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
     }
     for (const event of parsed.events) {
       const held = byKey.get(event.key);
-      if (!held) byKey.set(event.key, { event, messageIds: [record.messageId] });
+      if (!held) byKey.set(event.key, { event, events: [event], messageIds: [record.messageId] });
       else {
         held.messageIds.push(record.messageId);
+        held.events.push(event);
         if (sequencerAfter(event.sequencer, held.event.sequencer)) held.event = event;
       }
     }
@@ -106,7 +112,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
 
   // `current`: some event of the scope in this batch names the manifest version the pointer stage read.
   const scopes = new Map<string, { scope: SessionScope; messageIds: string[]; manifestKey: string; current: boolean }>();
-  for (const { event, messageIds } of byKey.values()) {
+  for (const { event, events, messageIds } of byKey.values()) {
     const started = Date.now();
     if (deps.bufferedFeed && isBufferedStageKey(event.key)) {
       // KEEP-UP. A delete event is a GC removal: index-row deletes are their own lane, so it is a no-op here.
@@ -157,7 +163,8 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
       });
       const id = scopeId(outcome.scope);
       const held = scopes.get(id);
-      const current = !supersededEvent(event, outcome);
+      // Superseded only when EVERY event coalesced for the key is (a key-only or current one keeps the pass live).
+      const current = !events.every((e) => supersededEvent(e, outcome));
       if (held) {
         held.messageIds.push(...messageIds);
         held.current ||= current;

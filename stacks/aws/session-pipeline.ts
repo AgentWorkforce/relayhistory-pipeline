@@ -9,7 +9,7 @@
  *       session-events --(after maxReceiveCount)--> SQS session-events-dlq (14 days, alarmed)
  *       (optional, lowPriorityQueue) consumer --(superseded event: its search pass)--> SQS session-events-low
  *       session-events-low --(event source mapping, own small cap)--> Lambda session-pipeline
- *       session-events-low --(after maxReceiveCount)--> SQS session-events-low-dlq (14 days, alarmed)
+ *       session-events-low (7 days, age alarmed) --(after maxReceiveCount)--> SQS session-events-low-dlq (14 days, alarmed)
  *       EventBridge rule (every reconcileMinutes) --> Lambda {"reconcile":true} --> session-events
  *       (a reconcile at its deadline invokes itself asynchronously with the listing cursor)
  *       EventBridge rule (every minute, ENABLED only with briefs.enabled) --> Lambda {"brief":true}
@@ -170,7 +170,7 @@ export interface SessionPipelineInputs {
   maxConcurrency?: number;
   /**
    * The low-priority lane. Absent: nothing is declared and the env is byte-identical. `enabled: false` declares
-   * the queue, its DLQ and DLQ alarm and a DISABLED event source mapping, and renders no variable, so the consumer
+   * the queue, its DLQ, the DLQ and backlog-age alarms and a DISABLED event source mapping, and renders no variable, so the consumer
    * behaves exactly as before. `enabled: true` enables the mapping and renders SESSION_PIPELINE_LOW_PRIORITY_QUEUE_URL:
    * the live lane then hands a superseded event's search and replay passes (its manifest was rewritten again before
    * the event was processed, so a newer event of its own follows on the live queue) to this queue
@@ -224,7 +224,9 @@ export interface SessionPipelineInputs {
 }
 
 /** The low-priority lane's resources (sessionPipeline.lowPriorityQueue): declared together, in their own reviewed phase. */
-export const SESSION_LOW_PRIORITY_RESOURCES = ["session-events-low-dlq", "session-events-low", "session-events-low-mapping", "session-events-low-dlq-alarm"] as const;
+export const SESSION_LOW_PRIORITY_RESOURCES = ["session-events-low-dlq", "session-events-low", "session-events-low-mapping", "session-events-low-dlq-alarm", "session-events-low-age-alarm"] as const;
+/** The low lane's backlog-age alarm threshold: it may lag in a flood (that is its job), but not for an hour. */
+export const LOW_PRIORITY_AGE_ALARM_SECONDS = 3600;
 /** The low-priority lane's concurrency cap when lowPriorityQueue.maxConcurrency is unset. */
 export const LOW_PRIORITY_DEFAULT_CONCURRENCY = 5;
 /** Whether this stage declares the low-priority lane at all (absent: no resources, no variable). */
@@ -1097,8 +1099,10 @@ export function lowPriorityQueueProps(i: { names: SessionPipelineNames; dlqArn: 
     queueName: i.names.lowQueue,
     delay: `${DELIVERY_DELAY_SECONDS} seconds`,
     visibilityTimeout: `${VISIBILITY_TIMEOUT_SECONDS} seconds`,
-    // Longer than the live queue's 4 days: a backed-up low lane drains late rather than dropping work.
-    messageRetentionPeriod: "14 days",
+    // Longer than the live queue's 4 days, so a backed-up low lane drains late rather than dropping work, and
+    // shorter than its DLQ's 14: SQS keeps a message's original enqueue time into the DLQ, so a message exhausted
+    // late in its life still has at least 7 days there.
+    messageRetentionPeriod: "7 days",
     receiveMessageWaitTime: "20 seconds",
     sqsManagedSseEnabled: true,
     redrivePolicy: { deadLetterTargetArn: i.dlqArn, maxReceiveCount: MAX_RECEIVE_COUNT },
@@ -1121,7 +1125,7 @@ export function lowPriorityMappingProps(i: { functionName: string; queueArn: str
   };
 }
 
-/** The low-priority lane (SESSION_LOW_PRIORITY_RESOURCES): DLQ, queue, mapping and the DLQ alarm. */
+/** The low-priority lane (SESSION_LOW_PRIORITY_RESOURCES): DLQ, queue, mapping, the DLQ alarm and the backlog-age alarm. */
 const sessionLowPriorityQueue = (i: SessionPipelineStageInputs & { fn: { functionName: unknown }; names: SessionPipelineNames; roleArn: string }) =>
   Effect.gen(function* () {
     const tags = i.tags("session-pipeline");
@@ -1148,6 +1152,21 @@ const sessionLowPriorityQueue = (i: SessionPipelineStageInputs & { fn: { functio
       Period: 300,
       EvaluationPeriods: 1,
       Threshold: 0,
+      ComparisonOperator: "GreaterThanThreshold",
+      tags,
+    } as never);
+    yield* AWS.CloudWatch.Alarm("session-events-low-age-alarm", {
+      ActionsEnabled: false,
+      TreatMissingData: "notBreaching",
+      name: `${i.names.lowQueue}-backlog-age`,
+      AlarmDescription: "Oldest low-priority session event is older than an hour: the low lane is behind or failing.",
+      Namespace: "AWS/SQS",
+      MetricName: "ApproximateAgeOfOldestMessage",
+      Dimensions: [{ Name: "QueueName", Value: i.names.lowQueue }],
+      Statistic: "Maximum",
+      Period: 300,
+      EvaluationPeriods: 3,
+      Threshold: LOW_PRIORITY_AGE_ALARM_SECONDS,
       ComparisonOperator: "GreaterThanThreshold",
       tags,
     } as never);

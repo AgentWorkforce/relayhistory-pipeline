@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  LOW_PRIORITY_AGE_ALARM_SECONDS,
   LOW_PRIORITY_DEFAULT_CONCURRENCY,
   MAX_RECEIVE_COUNT,
   SESSION_BRIEF_RESOURCES,
@@ -82,7 +83,8 @@ describe("sessionPipeline.lowPriorityQueue: env and props", () => {
     const q = lowPriorityQueueProps({ names, dlqArn: names.lowDlqArn, roleArn: ROLE, tags: {} });
     expect(q.queueName).toBe(`96bulls-${stage}-session-events-low`);
     expect(q.redrivePolicy).toEqual({ deadLetterTargetArn: names.lowDlqArn, maxReceiveCount: MAX_RECEIVE_COUNT });
-    expect(q.messageRetentionPeriod).toBe("14 days");
+    // Shorter than its DLQ's 14 days: SQS keeps the original enqueue time into the DLQ.
+    expect(q.messageRetentionPeriod).toBe("7 days");
     const s = q.policy.Statement;
     expect(s.map((x) => x.Sid)).toEqual(["DenyInsecureTransport", "SessionPipelineConsumes"]);
     expect(JSON.stringify(q.policy)).not.toContain("s3.amazonaws.com");
@@ -142,6 +144,16 @@ describe("sessionPipeline.lowPriorityQueue: the rendered stage", () => {
     expect(JSON.stringify({ resources: dis.resources.filter((r) => !low.has(r.name)), ret: { ...dis.ret, sessionPipeline: pipelineRet } })).toBe(renders.absent);
   });
 
+  it("disabled: the low queue keeps 7 days, its DLQ 14; both the DLQ and the backlog age are alarmed", () => {
+    const props = (n: string) => parsed("disabled").resources.find((r) => r.name === n)!.props;
+    expect(props("session-events-low").messageRetentionPeriod).toBe("7 days");
+    expect(props("session-events-low-dlq").messageRetentionPeriod).toBe("14 days");
+    expect(props("session-events-low-dlq-alarm")).toMatchObject({ MetricName: "ApproximateNumberOfMessagesVisible", Dimensions: [{ Name: "QueueName", Value: names.lowDlq }], Threshold: 0 });
+    expect(props("session-events-low-age-alarm")).toMatchObject({ name: `${names.lowQueue}-backlog-age`, MetricName: "ApproximateAgeOfOldestMessage",
+      Dimensions: [{ Name: "QueueName", Value: names.lowQueue }], Threshold: LOW_PRIORITY_AGE_ALARM_SECONDS, EvaluationPeriods: 3, ComparisonOperator: "GreaterThanThreshold" });
+    expect(LOW_PRIORITY_AGE_ALARM_SECONDS).toBe(3600);
+  });
+
   it("enabled: the mapping runs at its own cap, the env gains only the URL, and the live mapping stays at 20", () => {
     const off = parsed("absent"), on = parsed("enabled");
     const byName = (r: Rendered, n: string) => r.resources.find((x) => x.name === n)!.props;
@@ -177,8 +189,16 @@ describe("sessionPipeline.lowPriorityQueue: deploy plan contract", () => {
     const summary = counts.size ? `Plan: ${[...counts].map(([a, c]) => `${c} to ${a}`).join(", ")}` : "Plan: 0 changes";
     return `${summary}\n${resources.map((r) => `[${r}] ${actions[r] ?? "noop"}`).join("\n")}\n`;
   };
-  const check = (compact: string) => {
-    const full = compact.split("\n").map((l) => (l.startsWith("[") ? `  ${l}` : l)).join("\n");
+  /** Alchemy's rendering of the low mapping's block: a create's properties, or an update's changed lines. */
+  const createBlock = (cap: string) => ["  properties:", "    batchSize: 10", "    enabled: false", "    scalingConfig:", `      MaximumConcurrency: ${cap}`];
+  const updateBlock = (...changes: string[]) => ["  properties:", "    batchSize: 10", ...changes, "    scalingConfig:", "      MaximumConcurrency: 5"];
+  const enable = ["  -   enabled: false", "  +   enabled: true"];
+  const check = (compact: string, mapping?: string[]) => {
+    const full = compact.split("\n").flatMap((l) => {
+      if (!l.startsWith("[")) return [l];
+      const m = /^\[session-events-low-mapping\] (create|update)$/.exec(l);
+      return m ? [`  ${l}`, ...(mapping ?? (m[1] === "create" ? createBlock("5") : updateBlock(...enable)))] : [`  ${l}`];
+    }).join("\n");
     return assertTranscriptStorePlanContract(compact, {
       detailedPlanText: full,
       provenanceText: JSON.stringify({
@@ -201,11 +221,34 @@ describe("sessionPipeline.lowPriorityQueue: deploy plan contract", () => {
   it("update: only the mapping changes in place (enable, disable, cap), alone or with the env flip", () => {
     expect(check(plan({ "session-events-low-mapping": "update" }))).toBe("session low priority queue update");
     expect(check(plan({ "session-events-low-mapping": "update", "session-pipeline": "update" }))).toBe("session low priority queue update");
-    for (const r of ["session-events-low", "session-events-low-dlq", "session-events-low-dlq-alarm"]) {
+    for (const r of ["session-events-low", "session-events-low-dlq", "session-events-low-dlq-alarm", "session-events-low-age-alarm"]) {
       expect(() => check(plan({ [r]: "update" }))).toThrow(/low priority queue resources have an unsafe action combination/);
       expect(() => check(plan({ [r]: "update", "session-events-low-mapping": "update" }))).toThrow(/unsafe action combination/);
     }
     expect(() => check(plan({ ...creates, "session-events-low-mapping": "update" }))).toThrow(/unsafe action combination/);
+  });
+
+  it("the mapping's detailed diff is bound to enable/disable and a 2-10 cap, whatever the typed inputs said", () => {
+    const update = { "session-events-low-mapping": "update" };
+    // Allowed: enable, disable, a cap change within 2-10 (also with the scalingConfig object re-rendered), and both.
+    expect(check(plan(update), updateBlock("  -   enabled: true", "  +   enabled: false"))).toBe("session low priority queue update");
+    expect(check(plan(update), ["  properties:", "    enabled: true", "    scalingConfig:", "  -     MaximumConcurrency: 5", "  +     MaximumConcurrency: 10"])).toBe("session low priority queue update");
+    expect(check(plan(update), ["  properties:", "  -   scalingConfig:", "  -     MaximumConcurrency: 5", "  +   scalingConfig:", "  +     MaximumConcurrency: 2", ...enable])).toBe("session low priority queue update");
+    // The lander's control: a hash-matched 5 -> 20 cap change is refused; so is any cap outside 2-10.
+    for (const bad of ["20", "11", "1", "0", "5.5", "-3"])
+      expect(() => check(plan(update), ["  properties:", "    scalingConfig:", "  -     MaximumConcurrency: 5", `  +     MaximumConcurrency: ${bad}`])).toThrow(new RegExp(`MaximumConcurrency ${bad.replace(".", "\\.")} is outside 2-10`));
+    // Any other property refuses: the queue it reads, the function, the batch shape, tags, an inline cap.
+    for (const line of ["  +   eventSourceArn: arn:aws:sqs:us-east-1:111111111111:96bulls-aws-sessions-prod-session-events", "  +   functionName: other",
+      "  +   batchSize: 100", "  +   maximumBatchingWindow: 0 seconds", "  +     owner: x", "  +   scalingConfig: { MaximumConcurrency: 5 }", "  +   functionResponseTypes: []"])
+      expect(() => check(plan(update), ["  properties:", ...enable, line])).toThrow(/may change only enabled and MaximumConcurrency/);
+    // An update with no declared change, or a missing block, refuses.
+    expect(() => check(plan(update), ["  no declared property changes"])).toThrow(/declares no enabled or MaximumConcurrency change/);
+    expect(() => check(plan(update), [])).toThrow(/declares no enabled or MaximumConcurrency change/);
+    // Rollout: the created mapping's cap is rendered once and within 2-10.
+    expect(() => check(plan(creates), createBlock("20"))).toThrow(/MaximumConcurrency 20 is outside 2-10/);
+    expect(() => check(plan(creates), ["  properties:", "    enabled: false"])).toThrow(/must render MaximumConcurrency exactly once/);
+    expect(() => check(plan(creates), [...createBlock("5"), "      MaximumConcurrency: 20"])).toThrow(/exactly once/);
+    expect(check(plan(creates), createBlock("10"))).toBe("session low priority queue rollout");
   });
 
   it("refuses deletes and replacements, a partial resource list, and mixing with another phase or the store", () => {

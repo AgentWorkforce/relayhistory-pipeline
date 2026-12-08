@@ -923,6 +923,39 @@ describe("low-priority lane: a superseded event's passes leave the live lane (Co
     expect(l.ch.final()).toHaveLength(1);
   });
 
+  test("a busy requeue (key-only), a current or a stale-ETag reconcile coalesced with a stale sequenced PUT keeps the pass live, in either order", async () => {
+    const reconcile = (key: string, etag?: string) => JSON.stringify({ reconcile: { key, ...(etag ? { etag } : {}) } });
+    for (const etagOf of [() => undefined, (l: { etag: string }) => l.etag, () => "older"] as const)
+      for (const reconcileFirst of [false, true]) {
+        const l = await lane();
+        const stale = { messageId: "put", body: put(l.key, "stale", "05") };
+        const rec = { messageId: "rec", body: reconcile(l.key, etagOf(l)) };
+        const res = await processBatch(reconcileFirst ? [rec, stale] : [stale, rec], l.deps);
+        expect(res.batchItemFailures).toEqual([]);
+        expect(l.handedOff).toEqual([]);
+        expect(l.upserts()).toBe(1);
+        expect(l.ch.final()).toHaveLength(1);
+      }
+  });
+
+  test("a scheduled reconcile body stays live even when its listed ETag is stale (the safety net never moves)", async () => {
+    const l = await lane();
+    expect((await processBatch([{ messageId: "rec", body: JSON.stringify({ reconcile: { key: l.key, etag: "older", version: "v1" } }) }], l.deps)).batchItemFailures).toEqual([]);
+    expect(l.handedOff).toEqual([]);
+    expect(l.ch.final()).toHaveLength(1);
+  });
+
+  test("control: two stale sequenced PUTs for the key are handed off together, in either order", async () => {
+    for (const newerFirst of [false, true]) {
+      const l = await lane();
+      const a = { messageId: "a", body: put(l.key, "stale-a", "05") }, b = { messageId: "b", body: put(l.key, "stale-b", "06") };
+      expect((await processBatch(newerFirst ? [b, a] : [a, b], l.deps)).batchItemFailures).toEqual([]);
+      expect(l.handedOff).toEqual([l.key]);
+      expect(l.upserts()).toBe(1);
+      expect(l.ch.final()).toHaveLength(0);
+    }
+  });
+
   test("never handed off: an event without an ETag (requeue, reconcile) or without the lane", async () => {
     const l = await lane();
     await processBatch([{ messageId: "m", body: JSON.stringify({ reconcile: { key: l.key } }) }], l.deps);

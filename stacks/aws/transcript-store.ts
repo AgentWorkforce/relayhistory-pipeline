@@ -781,6 +781,8 @@ function sessionLowPriorityQueuePhase(operations: ReadonlyMap<string, string>, d
   if (!phase) return refuse("low priority queue resources have an unsafe action combination");
   const allowed = new Set<string>([...low, ...SESSION_PIPELINE_RESOURCES, ...ROLE_GRANT_RESOURCES, ...SESSION_READ_API_RESOURCES]);
   if ([...operations].some(([r, a]) => a !== "noop" && !allowed.has(r))) return refuse("low priority queue requires a separate reviewed phase");
+  const mappingAction = operations.get("session-events-low-mapping") ?? "noop";
+  if (mappingAction !== "noop") assertLowPriorityMappingDiff(detailedPlanText, mappingAction, refuse);
   const readApi = SESSION_READ_API_RESOURCES as readonly string[];
   if (!readApi.every((r) => !operations.has(r) || operations.get(r) === "noop")) {
     if (!readApiCodeOnlyShape(operations)) return refuse("low priority queue: read api may not change in same plan");
@@ -791,6 +793,45 @@ function sessionLowPriorityQueuePhase(operations: ReadonlyMap<string, string>, d
   if (sessionPipelinePhase(rest) !== "session pipeline update") return refuse("low priority queue: rest must be noop or session pipeline update");
   assertPipelineRoleCascadeDiff(rest, detailedPlanText, stateSnapshotText, refuse);
   return phase;
+}
+
+/** The low-priority lane's concurrency bounds (session-pipeline.ts assertSessionPipelineInputs lowPriorityQueue.maxConcurrency). */
+const LOW_PRIORITY_MIN_CONCURRENCY = 2, LOW_PRIORITY_MAX_CONCURRENCY = 10;
+
+/**
+ * The low mapping's detailed block, held to the lane's intent whatever the typed inputs said. Create: its cap is
+ * rendered exactly once, within 2-10. Update: every changed line is `enabled`, `scalingConfig` or
+ * `MaximumConcurrency`, a new cap is within 2-10, and at least one line changes; any other property (the queue it
+ * reads, the function, the batch shape, tags) refuses, and so does an update with no declared change.
+ */
+function assertLowPriorityMappingDiff(detailedPlanText: string, action: string, refuse: (why: string) => never) {
+  const label = "low priority queue: session-events-low-mapping";
+  const lines = detailedPlanText.split(/\r?\n/);
+  const start = lines.findIndex((line) => line.trim() === `[session-events-low-mapping] ${action}`);
+  if (start < 0) return refuse(`${label} ${action} is missing from the detailed plan`);
+  const rest = lines.slice(start + 1);
+  const end = rest.findIndex((line) => /^\s*\[[^\]]+\]\s+\S+\s*$/.test(line));
+  const block = end < 0 ? rest : rest.slice(0, end);
+  const cap = (value: string) => {
+    const n = Number(value);
+    if (!/^\d+$/.test(value) || n < LOW_PRIORITY_MIN_CONCURRENCY || n > LOW_PRIORITY_MAX_CONCURRENCY)
+      refuse(`${label}: MaximumConcurrency ${value} is outside ${LOW_PRIORITY_MIN_CONCURRENCY}-${LOW_PRIORITY_MAX_CONCURRENCY}`);
+  };
+  if (action === "create") {
+    const caps = block.map((line) => /^\s*MaximumConcurrency:\s*(\S+)\s*$/.exec(line)?.[1]).filter((v): v is string => v !== undefined);
+    if (caps.length !== 1) return refuse(`${label} create must render MaximumConcurrency exactly once`);
+    cap(caps[0]!);
+    return;
+  }
+  const changed = block.map((line) => /^  ([+-]) (.*)$/.exec(line)).filter((m): m is RegExpExecArray => m !== null);
+  if (changed.length === 0) return refuse(`${label} update declares no enabled or MaximumConcurrency change`);
+  for (const [, sign, payload] of changed) {
+    const text = payload!.trim();
+    const max = /^MaximumConcurrency:\s*(\S+)$/.exec(text);
+    if (max) { if (sign === "+") cap(max[1]!); continue; }
+    if (/^enabled:\s*(true|false)$/.test(text) || text === "scalingConfig:") continue;
+    refuse(`${label} may change only enabled and MaximumConcurrency, not "${text}"`);
+  }
 }
 
 const TRANSCRIPT_PLAN_PHASES: ReadonlyArray<{ name: TranscriptStorePlanPhase; actions: Readonly<Record<string, "create" | "update">> }> = [
