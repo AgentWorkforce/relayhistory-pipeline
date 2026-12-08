@@ -586,10 +586,24 @@ describe("runtime role: required, existing, SELECT only", () => {
       expect((await db.query("SELECT count(*)::int AS n FROM sessions.session_summaries_runtime")).rows).toEqual([{ n: 0 }]);
       expect((await db.query<{ r: boolean }>("SELECT sessions.summary_write_fenced_v1('o','w','claude',ARRAY['s']) AS r")).rows[0]!.r).toBe(false);
     } finally { await db.exec("RESET ROLE"); }
+    // A column-level grant on the revoked table is also removed by the table-level REVOKE ALL on the next run.
+    await db.exec("GRANT SELECT (revision), UPDATE (revision) ON sessions.session_summaries TO g6_rt");
+    await runMigrations(client(db), { profile });
+    expect(await privs()).toEqual(cut);
+    // The pre-check exception is ONLY for the revoke list: unrelated privilege drift still refuses, before and after.
+    await db.exec("GRANT TRUNCATE ON sessions.session_verdicts TO g6_rt");
+    expect((await failure(runMigrations(client(db), { profile })))?.message).toMatch(/not least-privilege/);
+    await db.exec("REVOKE TRUNCATE ON sessions.session_verdicts FROM g6_rt");
+    await runMigrations(client(db), { profile });
+    expect(await privs()).toEqual(cut);
     // A runtime role that inherits service_role (Supabase-style) would regain the table through the inherited
     // GRANT ALL: the migrator's least-privilege check refuses it instead of silently undoing the cutover.
     await db.exec("GRANT service_role TO g6_rt");
-    expect(await failure(runMigrations(client(db), { profile }))).not.toBeNull();
+    expect((await failure(runMigrations(client(db), { profile })))?.message).toMatch(/not least-privilege/);
+    await db.exec("REVOKE service_role FROM g6_rt");
+    // An inherited grant through any other role is refused the same way (effective privilege, not direct ACL).
+    await db.exec("CREATE ROLE g6_extra NOLOGIN; GRANT SELECT ON sessions.session_summaries TO g6_extra; GRANT g6_extra TO g6_rt");
+    expect((await failure(runMigrations(client(db), { profile })))?.message).toMatch(/not least-privilege/);
   });
 
   test("a dedicated runtime role gets the exact service ACL plus read-only readiness metadata, no DDL, ownership or BYPASSRLS, and the live gate passes", async () => {

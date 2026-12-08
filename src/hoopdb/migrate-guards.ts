@@ -798,15 +798,19 @@ export async function runtimeRoleViolations(
       [
         tables.ledger,
         tables.marker,
-        // Pre phase: a relation on the revoke list may still carry an older release's grant until the installer
-        // revokes it in this run; the post phase requires it gone (it is not an approved relation then).
-        [...applicationTables, ...catalog.sequences, ...(phase === "pre" ? RUNTIME_APPLICATION_REVOKED_TABLES : [])],
+        [...applicationTables, ...catalog.sequences],
         [...catalog.functions],
         RUNTIME_APPLICATION_POLICY,
         [...catalog.rlsTables],
       ],
     )
   ).rows[0]!;
+  const revokedOids = (
+    await client.query<{ oids: number[] }>(
+      "SELECT ARRAY(SELECT to_regclass(x)::oid::int FROM unnest($1::text[]) x WHERE to_regclass(x) IS NOT NULL) AS oids",
+      [[...RUNTIME_APPLICATION_REVOKED_TABLES]],
+    )
+  ).rows[0]!.oids;
   // Every owner, ACL, policy and initial-privilege reference naming the role, in every
   // database of the cluster (pg_shdepend). Only the approved ACL entries may remain.
   for (const d of (
@@ -843,12 +847,15 @@ export async function runtimeRoleViolations(
           d.cls === "pg_proc" &&
           ids.functions.includes(d.objid)) ||
         (d.dbid === 0 && d.cls === "pg_database" && d.objid === ids.db));
+    // Pre phase only: any ACL entry (table or column) on a revoke-list relation; the installer revokes it in this run.
+    const pendingRevoke =
+      phase === "pre" && d.deptype === "a" && d.dbid === ids.db && d.cls === "pg_class" && revokedOids.includes(d.objid);
     const approvedPolicy =
       d.deptype === "r" &&
       d.dbid === ids.db &&
       d.cls === "pg_policy" &&
       ids.policies.includes(d.objid);
-    if (approved || approvedPolicy) continue;
+    if (approved || approvedPolicy || pendingRevoke) continue;
     const verb =
       d.deptype === "o"
         ? "owns"
