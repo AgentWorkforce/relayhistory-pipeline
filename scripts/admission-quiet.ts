@@ -6,9 +6,10 @@
  *     {"dbUrl": "postgresql://user:password@host:port/db?sslmode=verify-full"}
  *
  *   bun scripts/admission-quiet.ts --dry-run --bucket <Locker bucket> --region <r> --stop-at-ms <epoch ms> \
- *     --quiet-seconds 600 --statement-timeout-ms 60000 --org <org uuid> ...
+ *     --quiet-seconds 600 --statement-timeout-ms 45000 --org <org uuid> ...
  *
- * Dry only: there is no --execute. SQL 1, LIST 1, the quiet window, SQL 2, LIST 2, SQL 3 (admission-quiet.ts header):
+ * Dry only: there is no --execute. A point-in-time quiet observation, not a fence. SQL 1, LIST 1, the quiet window,
+ * SQL 2, LIST 2, SQL 3, LIST 3 (admission-quiet.ts header):
  * each SQL read on its own connection (30 s connect bound) in one REPEATABLE READ READ ONLY transaction (SHOW
  * transaction_read_only checked, always rolled back) with default_transaction_read_only=on; each LIST of every scoped
  * org's admission inbox in the Locker bucket with the dry role's AWS_* session (s3:ListBucket only; it reads no object). Output: one JSON line of counts, booleans and epoch-ms times only (orgs

@@ -1911,7 +1911,7 @@ const CF_TOKEN = "cf-read-token-fixture-0000000000";
 const readback = (over: Record<string, unknown> = {}) => JSON.stringify({ status: BACKLOG_OPS_STOP_READBACK_STATUS, phase: "step-4-async-on",
   ...LIVE, createdOn: STOP_ON, bindingCount: 12,
   profileSha256: "e".repeat(64), at: "2026-12-08T10:05:10.000Z", sourceCommit: STOP_SHA, providerWrites: 0, credentialsPersisted: false, ...over });
-const quietSummary = (verdict: "pass" | "fail") => ({ mode: "dry_run", verdict, stop_at: Date.parse(STOP_ON), quiet_seconds: 600, read1_at: 1, read2_at: 2, orgs: 1,
+const quietSummary = (verdict: "pass" | "fail") => ({ mode: "dry_run", gate: "quiet_observation", verdict, guarantee: "observed_quiet", stop_at: Date.parse(STOP_ON), quiet_seconds: 600, read1_at: 1, read2_at: 2, orgs: 1,
   org_results: { org_1: { verdict, reason: verdict === "pass" ? "none" : "claim_after_stop", claims_after_stop: verdict === "pass" ? 0 : 1, commits_after_stop: 2,
     inflight_finishers: 2, outbox_r1: 5, outbox_r2: 5, stage_r1: 6, stage_r2: 6, uncommitted_recent: 0, stale_uncommitted: 1, last_activity_ms: 3 } },
   totals: { claims_after_stop: verdict === "pass" ? 0 : 1, orgs_pass: verdict === "pass" ? 1 : 0, orgs_fail: verdict === "pass" ? 0 : 1, last_activity_ms: 3 } });
@@ -1950,13 +1950,13 @@ test("admission-quiet dispatch: dry only, no confirmation or bound run; stop_dep
   expect(backlogOpsBindings(d)).toEqual([]);
 });
 
-test("admission-quiet argv: dry run, the Locker bucket and region (inbox LIST), stop_at, the quiet window, the 60 s statement timeout, then 1..64 sorted orgs; the read-only database; no ledger variable; no token reaches the tool", () => {
+test("admission-quiet argv: dry run, the Locker bucket and region (inbox LIST), stop_at, the quiet window, the 45 s statement timeout, then 1..64 sorted orgs; the read-only database; no ledger variable; no token reaches the tool", () => {
   const t = backlogOpsTarget(target);
   const d = backlogOpsDispatch(dispatchEnv("admission-quiet-dry", { BACKLOG_OPS_QUIET_SECONDS: "900" }), true);
   expect(backlogOpsToolArgs(d, t, backlogOpsScope({ BACKLOG_OPS_ORGS: `${ORG2},${ORG1}` }), null, null, null, STOP_AT)).toEqual({
     script: "scripts/admission-quiet.ts",
     args: ["--dry-run", "--bucket", target.BACKLOG_OPS_BUCKET, "--region", "us-east-1", "--stop-at-ms", String(STOP_AT), "--quiet-seconds", "900",
-      "--statement-timeout-ms", "60000", "--org", ORG1, "--org", ORG2],
+      "--statement-timeout-ms", "45000", "--org", ORG1, "--org", ORG2],
     needsDb: true,
   });
   const many = Array.from({ length: 64 }, (_, i) => `${String(i).padStart(8, "0")}-2222-4333-8444-555555555555`);
@@ -2035,7 +2035,10 @@ test("admission-quiet receipts: counts only (no org id), green only on verdict p
   const d = backlogOpsDispatch(dispatchEnv("admission-quiet-dry"), true);
   const scope = backlogOpsScope({ BACKLOG_OPS_ORGS: ORG1 }).id;
   const pass = backlogOpsReceipt(d, "9", 0, JSON.stringify(quietSummary("pass")), scope);
-  expect([pass.exitCode, pass.stop_deploy_run, pass.scope, pass.ledger]).toEqual([0, STOP, scope, "none"]);
+  expect([pass.exitCode, pass.stop_deploy_run, pass.scope, pass.ledger, pass.gate]).toEqual([0, STOP, scope, "none", "quiet_observation"]);
+  // Even a refused run says what it is: an observation, never a fence.
+  expect(backlogOpsReceipt(d, "9", 1, JSON.stringify({ refused: "sqlstate_57014" }), scope).gate).toBe("quiet_observation");
+  expect(JSON.stringify(pass)).not.toContain("strict");
   expect(pass.summary).toEqual(quietSummary("pass"));
   const raw = JSON.stringify(pass);
   // (ORG1's first group is also the test sha's prefix, so its tail is checked instead.)
@@ -2052,6 +2055,7 @@ test("admission-quiet receipts: counts only (no org id), green only on verdict p
   expect(codeSync(() => backlogOpsReceipt(d, "9", 0, JSON.stringify({ ...quietSummary("pass"), org: ORG1 }), scope))).toBe("backlog_ops_receipt_string");
   // No other mode's receipt carries the field.
   expect("stop_deploy_run" in backlogOpsReceipt(backlogOpsDispatch(dispatchEnv("drain-dry")), "9", 0, "{}")).toBe(false);
+  expect("gate" in backlogOpsReceipt(backlogOpsDispatch(dispatchEnv("drain-dry")), "9", 0, "{}")).toBe(false);
   expect(codeSync(() => checkBoundReceipt(raw, { mode: "admission-quiet-dry", sha, run: "9" }))).toBe("backlog_ops_bound_admission_receipt");
 });
 

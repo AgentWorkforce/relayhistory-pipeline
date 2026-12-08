@@ -18,7 +18,6 @@ import {
   admissionQuietSummary,
   parseAdmissionQuietArgs,
   parseAdmissionQuietInput,
-  type QuietBatchRead,
   type QuietOrgRead,
   type QuietSql,
 } from "../admission-quiet.ts";
@@ -29,73 +28,88 @@ const STOP = Date.parse("2026-12-08T10:00:00.000Z");
 const fail = (fn: () => unknown) => { try { fn(); return null; } catch (e) { return (e as Error).message; } };
 const BUCKET_ARGS = ["--bucket", "test-locker-bucket", "--region", "us-east-1"];
 
-const batch = (over: Partial<QuietBatchRead> = {}): QuietBatchRead => ({
-  claims_after_stop: 0, commits_after_stop: 0, inflight_finishers: 0, late_finishers: 0, finishers_multi_attempt: 0, uncommitted_recent: 0,
-  stale_uncommitted: 0, committed: 5, committed_fp: "55", batches_fp: "66", attempts: 9, attempts_fp: "789", last_batch_ms: STOP - 5000, ...over,
-});
 const read = (over: Partial<QuietOrgRead> = {}): QuietOrgRead => ({
-  ...batch(), outbox: 10, outbox_fp: "123", outbox_after_stop: 0, stage: 12, stage_fp: "-456", stage_after_stop: 0, inbox: 0,
-  last_activity_ms: STOP - 5000, ...over,
+  claims_after_stop: 0, commits_after_stop: 0, inflight_finishers: 0, late_finishers: 0, finishers_multi_attempt: 0, uncommitted_recent: 0,
+  stale_uncommitted: 0, stale_active: 0, stale_attempts_fp: "0", committed: 5, committed_fp: "55", batches_fp: "66", attempts: 9, attempts_fp: "789",
+  outbox: 10, outbox_fp: "123", outbox_after_stop: 0, stage: 12, stage_fp: "-456", stage_after_stop: 0, inbox: 0, last_activity_ms: STOP - 5000, ...over,
 });
+/** SQL 3 (a full read, like the others). */
+const batch = read;
 const times = { read1Start: 1, read1End: 2, read2Start: 600_002, read2End: 600_003, read3Start: 600_010, read3End: 600_011 };
 
-test("verdict: a quiet org passes with a strict claim guarantee; an in-flight finisher passes with the settle_window residual stated", () => {
-  expect(admissionQuietOrgVerdict(read(), read(), batch())).toMatchObject({ verdict: "pass", reason: "none", claim_guarantee: "strict",
-    committed_same: true, batches_same: true, outbox_same: true, stage_same: true, attempts_same: true });
+test("verdict: a quiet org passes as observed_quiet; finishers inside the settle window pass as observed_quiet_settle; a stale inactive batch as observed_quiet_with_stale", () => {
+  expect(admissionQuietOrgVerdict(read(), read(), read())).toMatchObject({ verdict: "pass", reason: "none", guarantee: "observed_quiet",
+    committed_same: true, batches_same: true, outbox_same: true, stage_same: true, attempts_same: true, stale_attempts_same: true });
   const fin = { commits_after_stop: 2, inflight_finishers: 2, finishers_multi_attempt: 1 };
-  const r = admissionQuietOrgVerdict(read(fin), read(fin), batch(fin));
-  expect(r).toEqual({ verdict: "pass", reason: "none", claim_guarantee: "settle_window", claims_after_stop: 0, commits_after_stop: 2, inflight_finishers: 2,
+  const r = admissionQuietOrgVerdict(read(fin), read(fin), read(fin));
+  expect(r).toEqual({ verdict: "pass", reason: "none", guarantee: "observed_quiet_settle", claims_after_stop: 0, commits_after_stop: 2, inflight_finishers: 2,
     late_finishers: 0, finishers_multi_attempt: 1, committed_r1: 5, committed_r2: 5, committed_r3: 5, committed_same: true, commits_after_read1: 0,
-    batches_same: true, inbox_r1: 0, inbox_r2: 0, outbox_r1: 10, outbox_r2: 10, outbox_same: true, stage_r1: 12, stage_r2: 12, stage_same: true,
-    attempts_r1: 9, attempts_r2: 9, attempts_r3: 9, attempts_same: true, activity_after_stop: 0, uncommitted_recent: 0, stale_uncommitted: 0,
-    last_activity_ms: STOP - 5000 });
+    batches_same: true, inbox_r1: 0, inbox_r2: 0, inbox_r3: 0, outbox_r1: 10, outbox_r2: 10, outbox_r3: 10, outbox_same: true, stage_r1: 12, stage_r2: 12,
+    stage_r3: 12, stage_same: true, attempts_r1: 9, attempts_r2: 9, attempts_r3: 9, attempts_same: true, activity_after_stop: 0, stale_active: 0,
+    stale_attempts_same: true, uncommitted_recent: 0, stale_uncommitted: 0, last_activity_ms: STOP - 5000 });
+  const stale = { stale_uncommitted: 1, stale_attempts_fp: "7" };
+  expect(admissionQuietOrgVerdict(read({ ...stale, ...fin }), read({ ...stale, ...fin }), read({ ...stale, ...fin })))
+    .toMatchObject({ verdict: "pass", guarantee: "observed_quiet_with_stale", stale_uncommitted: 1 });
 });
 
-test("verdict: a claim after the stop in ANY of the three reads fails; a post-stop claim's commit fails; a finisher committing after the settle window fails", () => {
-  expect(admissionQuietOrgVerdict(read(), read(), batch({ claims_after_stop: 1 }))).toMatchObject({ verdict: "fail", reason: "claim_after_stop", claims_after_stop: 1 });
-  expect(admissionQuietOrgVerdict(read({ claims_after_stop: 2 }), read(), batch())).toMatchObject({ reason: "claim_after_stop", claims_after_stop: 2 });
-  expect(admissionQuietOrgVerdict(read(), read({ commits_after_stop: 3, inflight_finishers: 2 }), batch())).toMatchObject({ reason: "commit_after_stop" });
-  expect(admissionQuietOrgVerdict(read(), read({ commits_after_stop: 1, inflight_finishers: 1, late_finishers: 1 }), batch({ commits_after_stop: 1, inflight_finishers: 1 })))
+test("verdict: a claim after the stop in ANY read fails; a post-stop claim's commit fails; a finisher committing after the settle window fails", () => {
+  expect(admissionQuietOrgVerdict(read(), read(), read({ claims_after_stop: 1 }))).toMatchObject({ verdict: "fail", reason: "claim_after_stop", claims_after_stop: 1 });
+  expect(admissionQuietOrgVerdict(read({ claims_after_stop: 2 }), read(), read())).toMatchObject({ reason: "claim_after_stop", claims_after_stop: 2 });
+  expect(admissionQuietOrgVerdict(read(), read({ commits_after_stop: 3, inflight_finishers: 2 }), read())).toMatchObject({ reason: "commit_after_stop" });
+  expect(admissionQuietOrgVerdict(read(), read({ commits_after_stop: 1, inflight_finishers: 1, late_finishers: 1 }), read({ commits_after_stop: 1, inflight_finishers: 1 })))
     .toMatchObject({ reason: "finisher_late", late_finishers: 1 });
 });
 
+test("the lander's control: a stale batch with any activity after the stop fails stale_batch_active; an inactive one is only reported", () => {
+  const stale = { stale_uncommitted: 1, stale_attempts_fp: "7" };
+  // A post-stop stage, outbox row or commit on it (in any read).
+  expect(admissionQuietOrgVerdict(read(stale), read(stale), read({ ...stale, stale_active: 1, stage: 13, stage_fp: "1" })))
+    .toMatchObject({ verdict: "fail", reason: "stale_batch_active", stale_active: 1 });
+  // A resume: its attempt set changes across the reads, with nothing else moving.
+  expect(admissionQuietOrgVerdict(read(stale), read({ ...stale, stale_attempts_fp: "8" }), read({ ...stale, stale_attempts_fp: "8" })))
+    .toMatchObject({ reason: "stale_batch_active", stale_attempts_same: false });
+  expect(admissionQuietOrgVerdict(read(stale), read(stale), read(stale))).toMatchObject({ verdict: "pass", reason: "none", stale_active: 0 });
+});
+
 test("the lander's control: a commit visible only after SQL 1, whatever its (older) committed_at, fails on the committed set", () => {
-  // SQL 1 saw the batch pending; SQL 2 sees it committed with a committed_at from before SQL 1 (a transaction-start time).
   const before = read({ committed: 5, committed_fp: "55" }), after = { committed: 6, committed_fp: "61", commits_after_stop: 1, inflight_finishers: 1 };
-  expect(admissionQuietOrgVerdict(before, read(after), batch(after))).toMatchObject({ verdict: "fail", reason: "commit_after_read1",
+  expect(admissionQuietOrgVerdict(before, read(after), read(after))).toMatchObject({ verdict: "fail", reason: "commit_after_read1",
     committed_r1: 5, committed_r2: 6, committed_same: false, commits_after_read1: 1 });
-  // Visible only in SQL 3 (after LIST 2) fails too; so does a state change at an equal count.
-  expect(admissionQuietOrgVerdict(read(), read(), batch({ committed: 6, committed_fp: "61" }))).toMatchObject({ reason: "commit_after_read1" });
-  expect(admissionQuietOrgVerdict(read(), read({ committed_fp: "56" }), batch({ committed_fp: "56" }))).toMatchObject({ reason: "commit_after_read1", commits_after_read1: 0 });
+  expect(admissionQuietOrgVerdict(read(), read(), read({ committed: 6, committed_fp: "61" }))).toMatchObject({ reason: "commit_after_read1" });
+  expect(admissionQuietOrgVerdict(read(), read({ committed_fp: "56" }), read({ committed_fp: "56" }))).toMatchObject({ reason: "commit_after_read1", commits_after_read1: 0 });
 });
 
-test("verdict: a pending inbox object at either LIST fails; any batch, outbox, stage or attempt set change fails, a replaced row at an equal count included", () => {
-  expect(admissionQuietOrgVerdict(read({ inbox: 1 }), read(), batch())).toMatchObject({ reason: "inbox_pending", inbox_r1: 1 });
-  expect(admissionQuietOrgVerdict(read(), read({ inbox: 3 }), batch())).toMatchObject({ reason: "inbox_pending", inbox_r2: 3 });
-  expect(admissionQuietOrgVerdict(read(), read(), batch({ batches_fp: "67" }))).toMatchObject({ reason: "batches_moved", batches_same: false });
-  expect(admissionQuietOrgVerdict(read(), read({ outbox_fp: "124" }), batch())).toMatchObject({ reason: "outbox_moved", outbox_r1: 10, outbox_r2: 10, outbox_same: false });
-  expect(admissionQuietOrgVerdict(read(), read({ stage_fp: "-455" }), batch())).toMatchObject({ reason: "stage_moved", stage_r1: 12, stage_r2: 12 });
-  expect(admissionQuietOrgVerdict(read(), read(), batch({ attempts: 10, attempts_fp: "790" }))).toMatchObject({ reason: "attempts_moved", attempts_r3: 10 });
-  expect(admissionQuietOrgVerdict(read(), read({ attempts_fp: "790" }), batch({ attempts_fp: "790" }))).toMatchObject({ reason: "attempts_moved" });
+test("verdict: a pending inbox object at ANY of the three LISTs fails; any batch, outbox, stage or attempt set change in any read fails, a replaced row included", () => {
+  expect(admissionQuietOrgVerdict(read({ inbox: 1 }), read(), read())).toMatchObject({ reason: "inbox_pending", inbox_r1: 1 });
+  expect(admissionQuietOrgVerdict(read(), read({ inbox: 3 }), read())).toMatchObject({ reason: "inbox_pending", inbox_r2: 3 });
+  expect(admissionQuietOrgVerdict(read(), read(), read({ inbox: 1 }))).toMatchObject({ reason: "inbox_pending", inbox_r3: 1 });
+  expect(admissionQuietOrgVerdict(read(), read(), read({ batches_fp: "67" }))).toMatchObject({ reason: "batches_moved", batches_same: false });
+  expect(admissionQuietOrgVerdict(read(), read({ outbox_fp: "124" }), read({ outbox_fp: "124" }))).toMatchObject({ reason: "outbox_moved", outbox_same: false });
+  expect(admissionQuietOrgVerdict(read(), read(), read({ outbox_fp: "124" }))).toMatchObject({ reason: "outbox_moved", outbox_r3: 10 });
+  expect(admissionQuietOrgVerdict(read(), read(), read({ stage_fp: "-455" }))).toMatchObject({ reason: "stage_moved", stage_r3: 12, stage_same: false });
+  expect(admissionQuietOrgVerdict(read(), read(), read({ attempts: 10, attempts_fp: "790" }))).toMatchObject({ reason: "attempts_moved", attempts_r3: 10 });
 });
 
-test("verdict: activity after the stop that is not a finisher's fails; a recent uncommitted batch fails; a stale one is reported only", () => {
-  expect(admissionQuietOrgVerdict(read({ stage_after_stop: 1 }), read({ stage_after_stop: 1 }), batch())).toMatchObject({ reason: "activity_after_stop", activity_after_stop: 1 });
-  expect(admissionQuietOrgVerdict(read(), read({ uncommitted_recent: 1 }), batch())).toMatchObject({ reason: "uncommitted_recent" });
-  expect(admissionQuietOrgVerdict(read({ stale_uncommitted: 4 }), read({ stale_uncommitted: 4 }), batch({ stale_uncommitted: 4 }))).toMatchObject({ verdict: "pass", stale_uncommitted: 4 });
+test("verdict: activity after the stop that is not a finisher's fails (any read); a recent uncommitted batch fails", () => {
+  expect(admissionQuietOrgVerdict(read(), read(), read({ stage_after_stop: 1 }))).toMatchObject({ reason: "activity_after_stop", activity_after_stop: 1 });
+  expect(admissionQuietOrgVerdict(read(), read(), read({ uncommitted_recent: 1 }))).toMatchObject({ reason: "uncommitted_recent" });
 });
 
-test("summary: PASS only when every org passes; claim_guarantee strict only without finishers; the three reads' times and the gap; counts only, no fingerprint", () => {
-  const s = admissionQuietSummary([read(), read()], [read(), read({ stale_uncommitted: 1 })], [batch(), batch()], { stopAtMs: STOP, quietSeconds: 600, ...times });
-  expect([s.verdict, s.claim_guarantee, s.settle_ms]).toEqual(["pass", "strict", ADMISSION_QUIET_SETTLE_MS]);
+test("receipt labels: gate quiet_observation, the weakest observed guarantee for the run, the three reads' times; counts only; no fingerprint and no 'strict' claim", () => {
+  const s = admissionQuietSummary([read(), read()], [read(), read()], [read(), read()], { stopAtMs: STOP, quietSeconds: 600, ...times });
+  expect([s.gate, s.verdict, s.guarantee, s.settle_ms]).toEqual(["quiet_observation", "pass", "observed_quiet", ADMISSION_QUIET_SETTLE_MS]);
   expect([s.read1_start, s.read1_end, s.read2_start, s.read2_end, s.read3_start, s.read3_end, s.gap_ms]).toEqual([1, 2, 600_002, 600_003, 600_010, 600_011, 600_000]);
   expect(Object.keys(s.org_results)).toEqual(["org_1", "org_2"]);
   const json = JSON.parse(JSON.stringify(s));
   expect(countsOnly(json)).toEqual(json);
   for (const fp of ["123", "-456", "789", "55", "66"]) expect(JSON.stringify(s)).not.toContain(`"${fp}"`);
   const fin = { commits_after_stop: 1, inflight_finishers: 1 };
-  const g = admissionQuietSummary([read(fin), read()], [read(fin), read()], [batch(fin), batch()], { stopAtMs: STOP, quietSeconds: 600, ...times });
-  expect([g.verdict, g.claim_guarantee, g.org_results.org_1!.claim_guarantee, g.org_results.org_2!.claim_guarantee]).toEqual(["pass", "settle_window", "settle_window", "strict"]);
+  const g = admissionQuietSummary([read(fin), read()], [read(fin), read()], [read(fin), read()], { stopAtMs: STOP, quietSeconds: 600, ...times });
+  expect([g.guarantee, g.org_results.org_1!.guarantee, g.org_results.org_2!.guarantee]).toEqual(["observed_quiet_settle", "observed_quiet_settle", "observed_quiet"]);
+  const st = { stale_uncommitted: 2 };
+  const w = admissionQuietSummary([read(fin), read(st)], [read(fin), read(st)], [read(fin), read(st)], { stopAtMs: STOP, quietSeconds: 600, ...times });
+  expect([w.verdict, w.guarantee]).toEqual(["pass", "observed_quiet_with_stale"]);
+  for (const x of [s, g, w]) expect(JSON.stringify(x)).not.toMatch(/strict/u);
   expect(fail(() => admissionQuietSummary([read()], [read()], [], { stopAtMs: STOP, quietSeconds: 600, ...times }))).toBe("admission_quiet_row_shape");
 });
 
@@ -141,20 +155,16 @@ function mockClient(answer: (text: string) => Array<Record<string, unknown>>, ro
 }
 const rowsFor = (n: number, over: (text: string, i: number) => Record<string, unknown> = () => ({})) => (text: string) =>
   Array.from({ length: n }, (_, i) => ({ ord: i + 1, claims_after_stop: "0", commits_after_stop: "0", inflight_finishers: "0", late_finishers: "0",
-    finishers_multi_attempt: "0", uncommitted_recent: "0", stale_uncommitted: "0", committed: "3", committed_fp: "33", batches_fp: "44",
+    finishers_multi_attempt: "0", uncommitted_recent: "0", stale_uncommitted: "0", stale_active: "0", stale_attempts_fp: "0", committed: "3", committed_fp: "33", batches_fp: "44",
     n: "7", fp: "-42", after_stop: "0", last_ms: String(STOP - 1000), ...over(text, i) }));
 
-test("read: one REPEATABLE READ READ ONLY transaction, checked read-only, bounded timeouts, the snapshot time, the per-org statements, always rolled back; SQL 3 reads batches and attempts only", async () => {
+test("read: one REPEATABLE READ READ ONLY transaction, checked read-only, bounded timeouts, the snapshot time, the four per-org statements, always rolled back", async () => {
   const { sql, log } = mockClient(rowsFor(2));
   const r = await admissionQuietRead(sql, [ORG_A, ORG_B], STOP, 60000);
   expect(r.nowMs).toBe(STOP + 120_000);
   expect(r.orgs.map((x) => [x.committed, x.committed_fp, x.outbox, x.stage, x.attempts, x.last_activity_ms])).toEqual([[3, "33", 7, 7, 7, STOP - 1000], [3, "33", 7, 7, 7, STOP - 1000]]);
   expect(log).toEqual(["BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", "SHOW transaction_read_only", "SET LOCAL statement_timeout = 60000", "SET LOCAL lock_timeout = 5000",
     "SELECT floor(extract(epoch FROM", "ingest_batches", "ingest_claim_attempts", "ingest_buffer_outbox", "ingest_stage_intents", "ROLLBACK"]);
-  const cheap = mockClient(rowsFor(2));
-  const r3 = await admissionQuietRead(cheap.sql, [ORG_A, ORG_B], STOP, 60000, false);
-  expect(Object.keys(r3.orgs[0]!)).not.toContain("outbox");
-  expect(cheap.log.filter((l) => l.startsWith("ingest_"))).toEqual(["ingest_batches", "ingest_claim_attempts"]);
   const off = mockClient(rowsFor(2), "off");
   expect(await admissionQuietRead(off.sql, [ORG_A, ORG_B], STOP, 60000).then(() => null, (e) => (e as Error).message)).toBe("admission_quiet_not_read_only");
   expect(off.log.at(-1)).toBe("ROLLBACK");
@@ -223,7 +233,7 @@ async function runMain(o: { stopAt: number; start: number; answer?: (t: string, 
       } };
     },
     inbox: async (_args, org) => {
-      if (org === ORG_A) events.push(`LIST${Math.floor(lists / 2) + 1}`);
+      if (org === ORG_A) events.push(`LIST${Math.floor(lists / 2) + 1}`);  // 2 orgs per LIST
       const n = await (o.inbox?.(org, Math.floor(lists / 2)) ?? 0);
       lists++;
       return n;
@@ -232,12 +242,13 @@ async function runMain(o: { stopAt: number; start: number; answer?: (t: string, 
   return { ...out, s: JSON.parse(out.line), sleeps, beginsAt, connects, events };
 }
 
-test("main: SQL 1, LIST 1, the window from SQL 1's end, SQL 2, LIST 2, SQL 3; both times recorded; exit 0 pass, 1 fail; no org id in the line", async () => {
+test("main: SQL 1, LIST 1, the window from SQL 1's end, SQL 2, LIST 2, SQL 3, LIST 3; the times recorded; exit 0 pass, 1 fail; no org id in the line", async () => {
   const early = await runMain({ stopAt: STOP, start: STOP + 10_000, readMs: 4000 });
   expect(early.code).toBe(0);
-  expect(early.events).toEqual(["SQL1", "LIST1", "SQL2", "LIST2", "SQL3"]);
+  expect(early.events).toEqual(["SQL1", "LIST1", "SQL2", "LIST2", "SQL3", "LIST3"]);
   expect(early.beginsAt.slice(0, 2)).toEqual([STOP + ADMISSION_QUIET_SETTLE_MS, STOP + ADMISSION_QUIET_SETTLE_MS + 4000 + 600_000]);
-  expect([early.s.read1_start, early.s.read1_end, early.s.read2_start, early.s.gap_ms, early.s.claim_guarantee]).toEqual([STOP + 60_000, STOP + 64_000, STOP + 664_000, 600_000, "strict"]);
+  expect([early.s.read1_start, early.s.read1_end, early.s.read2_start, early.s.gap_ms, early.s.gate, early.s.guarantee]).toEqual(
+    [STOP + 60_000, STOP + 64_000, STOP + 664_000, 600_000, "quiet_observation", "observed_quiet"]);
   expect(early.s.read3_start).toBeGreaterThanOrEqual(early.s.read2_end);
   for (const id of [ORG_A, ORG_B, "0000000000a1", "0000000000b2", "postgresql", "test-locker-bucket"]) expect(early.line).not.toContain(id);
   const late = await runMain({ stopAt: STOP, start: STOP + 3600_000, quiet: 300 });
@@ -258,7 +269,7 @@ test("the lander's control: an admission pending during SQL 2 that claims and is
     if (list === 1 && org === ORG_A) claimed = true;   // the consumer claims and tombstones right before LIST 2 reads ORG_A
     return 0;
   } });
-  expect(handoff.events).toEqual(["SQL1", "LIST1", "SQL2", "LIST2", "SQL3"]);
+  expect(handoff.events).toEqual(["SQL1", "LIST1", "SQL2", "LIST2", "SQL3", "LIST3"]);
   expect([handoff.code, handoff.s.org_results.org_1.reason, handoff.s.org_results.org_1.claims_after_stop, handoff.s.org_results.org_1.inbox_r2]).toEqual([1, "claim_after_stop", 1, 0]);
   // The same handoff as a resume of a pre-stop batch (no new batch claim): its attempt row moves the set.
   claimed = false;
@@ -268,6 +279,17 @@ test("the lander's control: an admission pending during SQL 2 that claims and is
   // Still pending at LIST 2: counted there.
   const pending = await runMain({ stopAt: STOP, start: STOP + 3600_000, inbox: (org, list) => (list === 1 && org === ORG_A ? 1 : 0) });
   expect([pending.code, pending.s.org_results.org_1.reason]).toEqual([1, "inbox_pending"]);
+});
+
+test("the lander's control: an inbox object placed after LIST 2 and before SQL 3, still pending at the end, fails at LIST 3", async () => {
+  let placed = false;
+  const r = await runMain({ stopAt: STOP, start: STOP + 3600_000, inbox: (org, list) => {
+    if (list === 1 && org === ORG_B) placed = true;     // after LIST 2 has read both orgs, before SQL 3
+    return list === 2 && placed && org === ORG_A ? 1 : 0;
+  } });
+  const o = r.s.org_results.org_1;
+  expect(r.events).toEqual(["SQL1", "LIST1", "SQL2", "LIST2", "SQL3", "LIST3"]);
+  expect([r.code, o.reason, o.inbox_r1, o.inbox_r2, o.inbox_r3, o.claims_after_stop]).toEqual([1, "inbox_pending", 0, 0, 1, 0]);
 });
 
 test("main: a delayed first connect never inflates the quiet gap; a short gap refuses; a slow connect times out; the run budget holds", async () => {

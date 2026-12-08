@@ -123,10 +123,10 @@
  * merged, and the sweeper expectation. It is
  * a ledger tool (it reads the revision shards through the routed ledger store).
  *
- * admission-quiet-dry (scripts/admission-quiet.ts, src/session-ingest/admission-quiet.ts) is a DRY-ONLY mode: the
- * read-only proof that a scope of 1–64 orgs has drained after its ingest-admission stop, before the catch-up of the
- * direct-S3 chain (docs/backlog-ops-workflow.md "Admission quiet (admission-quiet-dry)"). It binds no backlog-ops run
- * and no confirmation; it names the deploy-private-ingest-worker run that stopped admission (stop_deploy_run, a run
+ * admission-quiet-dry (scripts/admission-quiet.ts, src/session-ingest/admission-quiet.ts) is a DRY-ONLY mode: a
+ * read-only, point-in-time quiet observation of a scope of 1–64 orgs after its ingest-admission stop, before the
+ * catch-up of the direct-S3 chain (not a fence: the fence-authority marker is; docs/backlog-ops-workflow.md
+ * "Admission quiet (admission-quiet-dry)"). It binds no backlog-ops run and no confirmation; it names the deploy-private-ingest-worker run that stopped admission (stop_deploy_run, a run
  * id, never a typed time). The gate checks that run from the GitHub API (that workflow, main, a successful deploy,
  * under BACKLOG_OPS_BINDING_MAX_AGE_MS old, exactly one unexpired live-readback artifact) and hands the credential
  * step its created_at, updated_at and head sha as step outputs; the credential step reads stop_at from the downloaded
@@ -136,10 +136,11 @@
  * readback's and its INGEST_HTTP_ADMISSION_STOPPED_ORGS names every scoped org, read with the dry environment's
  * read-only Cloudflare token BACKLOG_OPS_CLOUDFLARE_READ_TOKEN; no later deploy-private-ingest-worker deploy). The tool
  * reads SQL 1 at T0 = max(now, stop_at + BACKLOG_OPS_QUIET_SETTLE_MS) then LISTs each org's admission inbox, and
- * quiet_seconds (default 600, 300..1800) after SQL 1 completed reads SQL 2, LISTs again and re-reads the batches and
- * attempts (SQL 3), each SQL read one REPEATABLE READ READ ONLY transaction (admission-quiet.ts); its receipt is counts
- * only, keyed org_1..org_n, states its claim_guarantee, records stop_in_force, and the run is green only on
- * summary.verdict "pass" with the stop still in force.
+ * quiet_seconds (default 600, 300..1800) after SQL 1 completed reads SQL 2, LIST 2, SQL 3 and LIST 3, each SQL read one
+ * REPEATABLE READ READ ONLY transaction (admission-quiet.ts). It is a POINT-IN-TIME QUIET OBSERVATION, not a cutover
+ * fence (the per-org fence-authority marker is that): the receipt carries gate "quiet_observation" and the observed
+ * guarantee, is counts only, keyed org_1..org_n, records stop_in_force, and the run is green only on summary.verdict
+ * "pass" with the stop still in force; a runner reads PASS as "quiet observed", never "drained forever".
  */
 import { createHash } from "node:crypto";
 
@@ -225,8 +226,8 @@ export const BACKLOG_OPS_QUIET_DEFAULT_SECONDS = 600;
 export const BACKLOG_OPS_QUIET_MIN_SECONDS = 300;
 export const BACKLOG_OPS_QUIET_MAX_SECONDS = 1800;
 export const BACKLOG_OPS_QUIET_SETTLE_MS = 60_000;
-/** 60 s: five statements in each full read and three in SQL 3, inside the tool's 15-minute slack (admission-quiet.ts budget). */
-export const BACKLOG_OPS_QUIET_TIMEOUT = ["--statement-timeout-ms", "60000"] as const;
+/** 45 s: five statements in each of the three reads, inside the tool's 15-minute slack (admission-quiet.ts budget). */
+export const BACKLOG_OPS_QUIET_TIMEOUT = ["--statement-timeout-ms", "45000"] as const;
 export const BACKLOG_OPS_STOP_WORKFLOW = ".github/workflows/deploy-private-ingest-worker.yml";
 /** deploy-private-ingest-worker.yml's run-name for a deploy (`private-ingest ${mode} ${sha}`). */
 export const backlogOpsStopRunName = (sha: string) => `private-ingest deploy ${sha}`;
@@ -819,6 +820,8 @@ export interface BacklogOpsReceipt {
   bound_runs?: { backfill: string; full: string };
   /** admission-quiet-dry only: the deploy-private-ingest-worker run its stop_at came from (a run id, digits only). */
   stop_deploy_run?: string;
+  /** admission-quiet-dry only: what the run is, always "quiet_observation" (a point-in-time observation, never a fence). */
+  gate?: "quiet_observation";
   /**
    * admission-quiet-dry only: whether the live stop still covered the scope after the tool's last read (admission-stop.ts), and the
    * fixed refusal code when not. False makes the run fail whatever the tool's verdict.
@@ -867,7 +870,8 @@ export function backlogOpsReceipt(d: BacklogOpsDispatch, run: string, exitCode: 
     ...(d.verifyAfter === true && d.mode === "drain-execute" ? { verify_after: true as const, verified: proven } : {}),
     // The marker's bound pair (run ids, digits only), so its execute can require the same pair.
     ...(isMarker(d.mode) && d.backfillRun && d.fullBackfillRun ? { bound_runs: { backfill: d.backfillRun, full: d.fullBackfillRun } } : {}),
-    ...(quiet && d.stopDeployRun !== undefined && RUN_ID.test(d.stopDeployRun) ? { stop_deploy_run: d.stopDeployRun } : {}), exitCode: effectiveExit, summary };
+    ...(quiet && d.stopDeployRun !== undefined && RUN_ID.test(d.stopDeployRun) ? { stop_deploy_run: d.stopDeployRun } : {}),
+    ...(quiet ? { gate: "quiet_observation" as const } : {}), exitCode: effectiveExit, summary };
 }
 
 const obj = (v: unknown): Record<string, any> | null => (v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, any> : null);
