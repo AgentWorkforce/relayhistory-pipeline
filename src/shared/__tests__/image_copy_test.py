@@ -125,7 +125,7 @@ class ImageCopyTests(unittest.TestCase):
         return calls, run
 
     def targets(self):
-        tag = "sha-" + self.PIN_SHA
+        tag = "selfhost-" + self.PIN_SHA
         return [f"docker://ghcr.io/agentworkforce/sessions-pipeline:{tag}", f"docker://ghcr.io/agentworkforce/96bulls-services:{tag}"]
 
     def test_release_branch_preflights_both_destinations_before_any_write(self):
@@ -183,13 +183,24 @@ class ImageCopyTests(unittest.TestCase):
         self.assertEqual(module.RELEASE_BRANCH_SOURCES, {self.PIN_REF: self.PIN_SHA})
         self.assertIn(f'ref: "{self.PIN_REF}",\n  sha: "{self.PIN_SHA}",', checker)
 
-    def test_main_source_keeps_copy_then_readback_without_preflight(self):
+    def test_main_source_keeps_sha_tags_and_copy_then_readback_without_preflight(self):
         calls = []
         def run(args, **options):
-            calls.append((args[1], options.get("check")))
+            calls.append((args[1], args[-1], options.get("check")))
             return SimpleNamespace(stdout=self.index)
         module.copy_image({**self.env, "SOURCE_REF": "refs/heads/main"}, run, self.auth)
-        self.assertEqual(calls, [("copy", True), ("inspect", True)] * 2)
+        tag = "sha-" + self.env["SOURCE_SHA"]
+        primary = f"docker://ghcr.io/agentworkforce/sessions-pipeline:{tag}"
+        legacy = f"docker://ghcr.io/agentworkforce/96bulls-services:{tag}"
+        self.assertEqual(calls, [("copy", primary, True), ("inspect", primary, True),
+                                 ("copy", legacy, True), ("inspect", legacy, True)])
+
+    def test_release_branch_writes_only_selfhost_tags_never_sha_tags(self):
+        calls, run = self.registry({})
+        module.copy_image(self.branch_env(), run, self.auth)
+        self.assertEqual({args[-1] for args, _ in calls}, set(self.targets()))
+        self.assertTrue(all(":selfhost-" + self.PIN_SHA in args[-1] for args, _ in calls))
+        self.assertFalse(any(":sha-" in args[-1] for args, _ in calls))
 
     @unittest.skipUnless(hasattr(os, "memfd_create"), "requires the Linux publisher kernel")
     def test_actual_memory_auth_is_sealed_rereadable_and_closed(self):

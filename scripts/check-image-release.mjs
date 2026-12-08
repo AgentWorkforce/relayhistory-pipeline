@@ -10,10 +10,11 @@ const refuse = (reason) => { throw new Error(`Image release refused: ${reason}`)
 export const MAIN_REF = "refs/heads/main";
 const MAIN_SOURCE = Object.freeze({ ref: MAIN_REF, branch: "main", anchor: null });
 // One-off release-branch sources. Normal publication stays main-only; these are
-// the ONLY other sources: one exact protected branch under the CI push trigger
+// the ONLY other sources: one exact branch under the CI push trigger
 // release/schema-*, one exact commit, its tree and its base on main. The branch
 // is dedicated: not a schema slot name, so releaseAnchorBranch never resolves to
-// it. publish:false keeps an already-signed release verifiable after retirement
+// it. Its images are tagged selfhost-<sha>, a namespace no main release writes.
+// publish:false keeps an already-signed release verifiable after retirement
 // (docs/services-image-release.md, "One-off release-branch source").
 export const RELEASE_BRANCH_SOURCES = Object.freeze([Object.freeze({
   ref: "refs/heads/release/schema-cut1-c96fd08f",
@@ -87,19 +88,16 @@ function verifyAnchorAncestry(sourceSha, run, fetchOptions, { branch, anchor }) 
   } catch { refuse("pinned base is not on current main under the source"); }
 }
 
-// Live GitHub view of the pinned release branch: exactly one exact ref, a
-// protected branch, both naming the pinned commit. Main sources need nothing here.
+// Live GitHub view of the pinned release branch: exactly one exact ref, naming
+// the pinned commit. Like main, no branch-protection setting is required: the
+// exact commit, tree and base plus every recheck bind the approved bytes, and a
+// moved or deleted branch refuses. Main sources need nothing here.
 export async function verifyReleaseBranch(source, getJSON) {
   if (!source.anchor) return;
-  const base = `/repos/${REPOSITORY}`;
-  const matching = await getJSON(`${base}/git/matching-refs/heads/${source.branch}`);
+  const matching = await getJSON(`/repos/${REPOSITORY}/git/matching-refs/heads/${source.branch}`);
   const refs = Array.isArray(matching) ? matching.filter(ref => ref?.ref === source.ref) : [];
   if (refs.length !== 1 || refs[0].object?.type !== "commit" || refs[0].object?.sha !== source.anchor.sha)
     refuse("release branch moved from the pinned source");
-  const branch = await getJSON(`${base}/branches/${source.branch}`);
-  if (branch?.name !== source.branch || branch?.protected !== true)
-    refuse("release branch is not protected");
-  if (branch?.commit?.sha !== source.anchor.sha) refuse("release branch moved from the pinned source");
 }
 
 async function effectiveJobs(base, run, sourceSha, getJSON) {

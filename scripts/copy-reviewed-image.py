@@ -17,9 +17,11 @@ REPOSITORIES = ("ghcr.io/agentworkforce/sessions-pipeline", "ghcr.io/agentworkfo
 MAIN_REF = "refs/heads/main"
 # The one-off release-branch sources (ref -> exact commit). Must equal the
 # publish:true entries of RELEASE_BRANCH_SOURCES in scripts/check-image-release.mjs.
-# A release-branch copy never replaces a destination tag: both destinations are
-# inspected before any write; a tag already at the signed digest is kept (a safe
-# retry), a tag at any other digest refuses with nothing written.
+# Main writes sha-<source>; a release-branch source writes selfhost-<source>, a
+# namespace no main release writes. A release-branch copy never replaces a
+# destination tag: both destinations are inspected before any write; a tag
+# already at the signed digest is kept (a safe retry), a tag at any other digest
+# refuses with nothing written.
 RELEASE_BRANCH_SOURCES = {
     "refs/heads/release/schema-cut1-c96fd08f": "c96fd08f8d08eb3dd2e6680373657218c0c934e2",
 }
@@ -52,7 +54,8 @@ def copy_image(env, run=subprocess.run, auth_context=memory_auth):
         raise RuntimeError("Exact source and signed digest required")
     if actor != "khaliqgant" or not token or not root.is_absolute() or not (root / "services.oci.tar").is_file():
         raise RuntimeError("Approved actor, credential and OCI archive required")
-    targets = [f"docker://{repository}:sha-{source}" for repository in REPOSITORIES]
+    prefix = "sha" if ref == MAIN_REF else "selfhost"
+    targets = [f"docker://{repository}:{prefix}-{source}" for repository in REPOSITORIES]
     # The copy tool needs only its inherited memory descriptor, not GitHub/OIDC
     # credentials in its environment. Preserve normal executable/TLS/proxy setup.
     allowed = {"PATH", "HOME", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTP_PROXY",

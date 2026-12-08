@@ -20,7 +20,8 @@ before signing, before registry copy, and after registry verification.
 The services image follows the source SHA and OCI digest. The workspace
 package versions describe the source packages.
 
-Only sha-<source_sha> is published. The same signed OCI index (one digest) is
+Only sha-<source_sha> is published (selfhost-<source_sha> for the one-off
+release-branch source at the end). The same signed OCI index (one digest) is
 copied to ghcr.io/agentworkforce/sessions-pipeline (primary; matches the Helm
 chart name) and to ghcr.io/agentworkforce/96bulls-services (kept while dev
 installs and chart defaults still pin it). Each copy is read back and must match
@@ -165,17 +166,19 @@ The ref is a dedicated anchor: it matches the existing ci.yml push trigger
 `release/schema-*`, so pushing the branch runs push CI on that exact commit. It
 is not a schema slot name (`release/schema-<6 digits>` or
 `release/schema-96bulls-NNNN`), so schema-release tooling never resolves it as
-a held-step anchor. The owner creates it at exactly the pinned commit and
-protects it with an exact-name rule before dispatch. The rule must forbid force
-pushes and deletions, require linear history and enforce for admins.
+a held-step anchor. The owner creates it at exactly the pinned commit. No
+branch-protection rule is required, as for main: the exact commit, tree and
+base plus every recheck bind the approved bytes, and a moved or deleted branch
+refuses. Protected schema anchors (scripts/schema-release-github.ts) apply only
+to schema slot names, which this is not.
 
 At preflight, after environment approval, before signing, before the registry
 copy and after registry verification, the publisher checks that:
 
 - the fetched branch tip is the pinned commit, its tree is the pinned tree, and
   the pinned base is on current main and under the source;
-- GitHub reports exactly one exact ref and a protected branch, both at the
-  pinned commit, before and after CI is read;
+- GitHub reports exactly one exact ref at the pinned commit, before and after
+  CI is read;
 - the newest ci.yml push run for that commit on that branch passed, and every
   effective job passed, including `checks`. A run from main, a pull request, a
   dispatch or a fork is not accepted. An older green run never replaces a newer
@@ -196,9 +199,11 @@ A verifier that does not set `SOURCE_REF` expects main and refuses this
 release. Under the release-branch ref, a main release refuses. The Amp copy
 path stays main-only and refuses this receipt.
 
-The registry copy writes the same digest to `sha-<source>` in both
-repositories. For this source only, both destination tags are inspected before
-any write. A missing tag is copied. A tag already at the signed digest is kept,
+The registry copy writes the same digest to `selfhost-<source>`, not
+`sha-<source>`, in both repositories. No main release writes that namespace,
+so a later main publish cannot replace these tags. The receipt names the tag
+(`tag`), and the digest remains the deployment pin. For this source only, both
+destination tags are inspected before any write. A missing tag is copied. A tag already at the signed digest is kept,
 so a retry is safe. A tag at another digest, or a tag that cannot be inspected,
 refuses with nothing written. Release-branch publish jobs are serialized per
 ref with no cancellation. Main releases keep their existing copy behaviour.
@@ -208,8 +213,8 @@ Retirement:
 1. After the receipt is verified and the digest is pinned, set `publish: false`
    on the entry and remove the pin from scripts/copy-reviewed-image.py. Dispatch
    closes, and the signed release still verifies.
-2. Keep the protected branch until no deployment pins the digest. It is the
-   audit trail for the source CI run. Then the owner removes its protection
-   rule and the branch.
+2. Keep the branch until no deployment pins the digest. It is the audit trail
+   for the source CI run. Then the owner deletes it. The `selfhost-<source>`
+   tags stay until the digest is unpinned.
 3. Remove the entry, the `source_ref` input and the release-branch paths in one
    change. This restores a main-only publisher.
