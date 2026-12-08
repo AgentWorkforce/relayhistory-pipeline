@@ -1426,7 +1426,8 @@ test("real tree: schemaVerdict reads `expected` once; a property swapped after t
  */
 const H2_TIP = "upstream:20261208010000_work_group_hosted_evidence.sql";
 const CUTOVER = "96bulls:0007_summary_erase_cutover.sql";
-test("real tree: 96bulls 0007 held by an H2-tip release target keeps the pre-cutover summary ACL; the next release applies the cutover", async () => {
+/** A self-hosted database ledgered up to (not including) the H2 tip, 96bulls through 0006: 0007 is pending. */
+async function heldCutoverPrefix() {
   const db = await realDb();
   const names = await schemaNames();
   const tail = [...names.slice(names.indexOf(H2_TIP)).filter((n) => n.startsWith("upstream:")), CUTOVER];
@@ -1441,10 +1442,15 @@ test("real tree: 96bulls 0007 held by an H2-tip release target keeps the pre-cut
   expect(split.held).toContain(CUTOVER);
   expect(split.held).toContain("upstream:20261208030000_operator_erase_unverified_receipts.sql");
   const { anchor } = await snapshotBinding(split.held, H2_TIP);
-  const result = await runMigrations(client(db), {
+  const run = () => runMigrations(client(db), {
     profile: SELFHOSTED, target: H2_TIP, expectedPending: split.expectedPending,
     targetGeneration: anchor.targetGeneration, targetBinding: bindingOf(anchor),
   });
+  return { db, names, split, anchor, run };
+}
+test("real tree: 96bulls 0007 held by an H2-tip release target keeps the pre-cutover summary ACL; the next release applies the cutover", async () => {
+  const { db, names, split, anchor, run } = await heldCutoverPrefix();
+  const result = await run();
   expect(result.held).toEqual(split.held);
   expect(await marker(db)).toEqual([{ generation: anchor.targetGeneration, status: "pass" }]);
   // The prefix's summary ACL is the pre-cutover one: the base table, no view.
@@ -1468,4 +1474,21 @@ test("real tree: 96bulls 0007 held by an H2-tip release target keeps the pre-cut
   await db.exec("DROP VIEW sessions.session_summaries_runtime");
   expect(await failure(runMigrations(client(db), { profile: SELFHOSTED }))).not.toBeNull();
   expect(await exists(db, "sessions.session_summaries_runtime")).toBe(false);
+});
+
+test("real tree: with 96bulls 0007 held, an excess runtime grant on session_summaries refuses in the read-only preflight (ledger and marker unchanged)", async () => {
+  const { db, run } = await heldCutoverPrefix();
+  // An excess direct grant on the base table. The full-tree cutover rules would tolerate it in the pre phase (the
+  // installer revokes the table there); with 0007 held nothing revokes it, so the held scope must refuse it up front.
+  await db.exec("GRANT TRUNCATE ON sessions.session_summaries TO history_rt");
+  const ledgerBefore = await ledger(db);
+  const markerBefore = await marker(db);
+  expect(await failure(run())).toBe("runtime_role_unsafe");
+  expect(await ledger(db)).toEqual(ledgerBefore);
+  expect(await ledger(db)).not.toContain(H2_TIP);
+  expect(await marker(db)).toEqual(markerBefore);
+  // Without the excess grant, the same held run passes (the control's only difference).
+  await db.exec("REVOKE TRUNCATE ON sessions.session_summaries FROM history_rt");
+  expect((await run()).held).toContain(CUTOVER);
+  expect(await ledger(db)).toContain(H2_TIP);
 });
