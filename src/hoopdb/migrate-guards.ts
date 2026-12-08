@@ -798,7 +798,9 @@ export async function runtimeRoleViolations(
       [
         tables.ledger,
         tables.marker,
-        [...applicationTables, ...catalog.sequences],
+        // Pre phase: a relation on the revoke list may still carry an older release's grant until the installer
+        // revokes it in this run; the post phase requires it gone (it is not an approved relation then).
+        [...applicationTables, ...catalog.sequences, ...(phase === "pre" ? RUNTIME_APPLICATION_REVOKED_TABLES : [])],
         [...catalog.functions],
         RUNTIME_APPLICATION_POLICY,
         [...catalog.rlsTables],
@@ -999,7 +1001,11 @@ export async function runtimeRoleViolations(
     [tables.marker, ["SELECT"]],
     ...Object.entries(catalog.tables),
   ]);
+  const revoked = new Set<string>(RUNTIME_APPLICATION_REVOKED_TABLES);
   for (const t of effectiveTables) {
+    // Before the installer runs, a relation on the revoke list may still hold an older release's grant: the
+    // installer revokes it in this same run, and the post check then requires none.
+    if (phase === "pre" && revoked.has(t.rel)) continue;
     const actual = t.privs ? t.privs.split(",") : [];
     const expected = expectedTablePrivileges.get(t.rel) ?? [];
     const unexpected = actual.filter((p) => !expected.includes(p));
