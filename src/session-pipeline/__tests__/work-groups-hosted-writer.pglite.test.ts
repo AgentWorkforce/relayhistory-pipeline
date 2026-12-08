@@ -3,6 +3,8 @@ import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { SCOPE, T0, direct, exportStreamScope } from "../../session-read-api/__tests__/stream-fixture.ts";
 import { closeReplayTemplate, warmReplayTemplate } from "./replay-fixture.ts";
 import { hostedRig } from "./search-index-hosted-harness.ts";
+import { markEvidenceBatch } from "../work-groups-evidence-bootstrap.ts";
+import { catchUpWorkGroupEvidence, claimSearchJobs, runSearchJob, settleSearchJob } from "../search-jobs.ts";
 
 const cleanup: Array<() => Promise<unknown>> = [];
 beforeAll(() => warmReplayTemplate(), 120_000);
@@ -53,4 +55,28 @@ test("a hosted trusted import writes the winning task title and declaration loca
   } finally {
     await rig.db.pg.exec("RESET ROLE");
   }
+
+  // A pre-L16 trusted import has a title but no declaration locator. The
+  // operator's fenced marker admits it, L17 emits the ordinary pointer-clock
+  // wake, and the real hosted writer restores the locator from the object.
+  await rig.db.pg.query(
+    `UPDATE sessions.session_directory SET task_title_event=NULL
+      WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4`,
+    [SCOPE.orgId, SCOPE.workspaceId, SCOPE.harness, source.canonicalId],
+  );
+  expect(await markEvidenceBatch(rig.db.pg, null, 1, crypto.randomUUID())).toHaveLength(1);
+  expect(await catchUpWorkGroupEvidence(rig.db.pg, 1))
+    .toEqual({ visited: 1, enqueued: 1, skipped: 0 });
+  const [claim] = await claimSearchJobs(rig.db.pg, 1);
+  expect(claim).toBeDefined();
+  const outcome = await runSearchJob(claim!.claimedMessage, { search: rig.search() });
+  expect(outcome.outcome).toBe("indexed");
+  expect(await settleSearchJob(rig.db.pg, claim!, "done"))
+    .toMatchObject({ applied: true, action: "deleted" });
+  expect((await rig.db.pg.query(
+    `SELECT event_projection_ready,task_title_event->>'event_id' AS event_id
+       FROM sessions.session_directory
+      WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4`,
+    [SCOPE.orgId, SCOPE.workspaceId, SCOPE.harness, source.canonicalId],
+  )).rows).toEqual([{ event_projection_ready: true, event_id: "trusted-title-event" }]);
 }, 120_000);

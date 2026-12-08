@@ -23,7 +23,7 @@ async function database() {
   open.push(db);
   await db.exec(read("supabase/tests/supabase_shim.sql"));
   for (const file of SESSION_BOOTSTRAP_FILES) await db.exec(read(file));
-  for (const file of readdirSync(join(root, "supabase/migrations")).sort())
+  for (const file of readdirSync(join(root, "supabase/migrations")).filter((name) => name !== "20261208011000_work_group_evidence_catch_up.sql").sort())
     await db.exec(read(`supabase/migrations/${file}`));
   await db.exec("CREATE TABLE sessions.__96bulls_migrations(name text PRIMARY KEY,sha256 text NOT NULL,applied_at timestamptz NOT NULL DEFAULT now())");
   await db.query("INSERT INTO sessions.__96bulls_migrations(name,sha256) VALUES($1,$2)", [STEP, SHA]);

@@ -167,6 +167,7 @@ import {
   SESSION_ANALYSIS_JOB_RESOURCES,
   SESSION_BUFFERED_SEARCH_FEED_RESOURCES,
   SESSION_BUFFERED_ERASURE_DELETE_RESOURCES,
+  SESSION_SEARCH_JOBS_RESOURCES,
   SESSION_PIPELINE_RESOURCES,
   assertSessionPipelineInputs,
   pipelineBucketStatements,
@@ -503,6 +504,8 @@ export type TranscriptStorePlanPhase =
   | "session buffered search feed update"
   | "session buffered erasure delete rollout"
   | "session buffered erasure delete update"
+  | "session search jobs rollout"
+  | "session search jobs update"
   | "repo tag rename"
   | "upload inbox rollout"
   | "upload inbox update"
@@ -759,6 +762,30 @@ function sessionBufferedErasureDeletePhase(operations: ReadonlyMap<string, strin
   return phase;
 }
 
+/** The search-jobs minute rule is its own reviewed phase, never a mixed rollout. */
+function sessionSearchJobsPhase(operations: ReadonlyMap<string, string>, detailedPlanText: string, stateSnapshotText: string | undefined, refuse: (why: string) => never): TranscriptStorePlanPhase | undefined {
+  const [schedule, permission] = SESSION_SEARCH_JOBS_RESOURCES.map((r) => operations.get(r) ?? "noop");
+  if (schedule === "noop" && permission === "noop") return undefined;
+  const phase: TranscriptStorePlanPhase | undefined = [schedule, permission].every((a) => a === "create" || a === "noop")
+    ? "session search jobs rollout"
+    : schedule === "update" && permission === "noop"
+      ? "session search jobs update"
+      : undefined;
+  if (!phase) return refuse("search jobs resources have an unsafe action combination");
+  const allowed = new Set<string>([...SESSION_SEARCH_JOBS_RESOURCES, ...SESSION_PIPELINE_RESOURCES, ...ROLE_GRANT_RESOURCES, ...SESSION_READ_API_RESOURCES]);
+  if ([...operations].some(([r, a]) => a !== "noop" && !allowed.has(r))) return refuse("search jobs require a separate reviewed phase");
+  const readApi = SESSION_READ_API_RESOURCES as readonly string[];
+  if (!readApi.every((r) => !operations.has(r) || operations.get(r) === "noop")) {
+    if (!readApiCodeOnlyShape(operations)) return refuse("search jobs: read api may not change in same plan");
+    assertReadApiCodeOnlyCascade(detailedPlanText, stateSnapshotText, (why) => refuse("search jobs: " + why));
+  }
+  const rest = new Map([...operations].filter(([r]) => !(SESSION_SEARCH_JOBS_RESOURCES as readonly string[]).includes(r) && !readApi.includes(r)));
+  if ([...rest.values()].every((a) => a === "noop")) return phase;
+  if (sessionPipelinePhase(rest) !== "session pipeline update") return refuse("search jobs: rest must be noop or session pipeline update");
+  assertPipelineRoleCascadeDiff(rest, detailedPlanText, stateSnapshotText, refuse);
+  return phase;
+}
+
 const TRANSCRIPT_PLAN_PHASES: ReadonlyArray<{ name: TranscriptStorePlanPhase; actions: Readonly<Record<string, "create" | "update">> }> = [
   { name: "initial", actions: Object.fromEntries(TRANSCRIPT_RESOURCES.map((resource) => [resource, "create"])) },
   { name: "principal-propagation recovery", actions: { transcripts: "create", "transcripts-key": "create", "transcripts-key-alias": "create" } },
@@ -811,15 +838,17 @@ function expectedResources(names: Iterable<string>): readonly string[] {
   const withAnalysisJobs=list.some(n=>(SESSION_ANALYSIS_JOB_RESOURCES as readonly string[]).includes(n));
   const withBufferedFeed = list.some((n) => (SESSION_BUFFERED_SEARCH_FEED_RESOURCES as readonly string[]).includes(n));
   const withBufferedErasure = list.some((n) => (SESSION_BUFFERED_ERASURE_DELETE_RESOURCES as readonly string[]).includes(n));
+  const withSearchJobs = list.some((n) => (SESSION_SEARCH_JOBS_RESOURCES as readonly string[]).includes(n));
   return [
     ...TRANSCRIPT_RESOURCES,
-    ...(withBrief || withAnalysis || withSemantic || withAnalysisJobs || withBufferedFeed || withBufferedErasure || list.some((n) => pipeline.has(n)) ? SESSION_PIPELINE_RESOURCES : []),
+    ...(withBrief || withAnalysis || withSemantic || withAnalysisJobs || withBufferedFeed || withBufferedErasure || withSearchJobs || list.some((n) => pipeline.has(n)) ? SESSION_PIPELINE_RESOURCES : []),
     ...(withBrief ? SESSION_BRIEF_RESOURCES : []),
     ...(withAnalysis ? SESSION_ANALYSIS_CACHE_RESOURCES : []),
     ...(withSemantic?SESSION_SEMANTIC_COPY_RESOURCES:[]),
     ...(withAnalysisJobs?SESSION_ANALYSIS_JOB_RESOURCES:[]),
     ...(withBufferedFeed ? SESSION_BUFFERED_SEARCH_FEED_RESOURCES : []),
     ...(withBufferedErasure ? SESSION_BUFFERED_ERASURE_DELETE_RESOURCES : []),
+    ...(withSearchJobs ? SESSION_SEARCH_JOBS_RESOURCES : []),
     ...(list.some((n) => readApi.has(n)) ? SESSION_READ_API_RESOURCES : []),
     ...(list.some((n) => (UPLOAD_INBOX_RESOURCES as readonly string[]).includes(n)) ? uploadInboxExpected(list) : []),
     // Optional on top of the upload inbox (uploadPresignIssuer): expected only once listed.
@@ -1029,6 +1058,8 @@ export function assertTranscriptStorePlanContract(planText: string, capture: Tra
   if (bufferedFeedPhase) return bufferedFeedPhase;
   const bufferedErasurePhase = sessionBufferedErasureDeletePhase(compact.operations, capture.detailedPlanText, capture.stateSnapshotText, refuse);
   if (bufferedErasurePhase) return bufferedErasurePhase;
+  const searchJobsPhase = sessionSearchJobsPhase(compact.operations, capture.detailedPlanText, capture.stateSnapshotText, refuse);
+  if (searchJobsPhase) return searchJobsPhase;
   const briefPhase = sessionBriefPhase(compact.operations, capture.detailedPlanText, capture.stateSnapshotText, refuse);
   const analysisPhase=sessionAnalysisCachePhase(compact.operations,capture.detailedPlanText,capture.stateSnapshotText,refuse);
   if(analysisPhase)return analysisPhase;
