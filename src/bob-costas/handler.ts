@@ -460,6 +460,52 @@ function isCurrentRow<R extends PointerRow>(
   );
 }
 
+/** Which publish made a revision's summary ready (log.ts SUMMARY_PATH_VALUES). */
+export type SummaryPath = "dedicated" | "shared_sibling";
+/** Where the "summary first ready" line's upload time comes from (log.ts UPLOAD_TS_SOURCE_VALUES). */
+export type UploadTsSource = "manifest_updated_at" | "none";
+
+/**
+ * The upload (ingest) time of this manifest revision, from what the handler already holds (no new read): the
+ * manifest's top-level `updated_at`, which the writer of each revision stamps when it commits it (the ingest
+ * writer's clock for a live upload, the client's for a courier upload, the backfill's opened_at for a backfill).
+ * It is not `raw.updated_at`, which a backfill revision leaves at the earlier live write. The stage message
+ * carries no enqueue time, so there is no other source: an unparsable value is `none` and the time is omitted.
+ */
+export function uploadTimestamp(m: ManifestV1): { source: "manifest_updated_at"; ms: number } | { source: "none" } {
+  const ms = typeof m.updated_at === "string" ? Date.parse(m.updated_at) : Number.NaN;
+  return Number.isFinite(ms) ? { source: "manifest_updated_at", ms } : { source: "none" };
+}
+
+/**
+ * Whether a ready publish is the revision's FIRST ready summary of this kind: the pointer row read before the
+ * build (the delivery's pre-read, or the sibling's lookup) was absent, not ready, or ready for another revision.
+ * A regeneration or a re-encryption of an already-ready revision is not first. No query of its own.
+ */
+function firstReadyForRevision(row: PointerRow | undefined, m: ManifestV1): boolean {
+  return !row || row.status !== "ready" || Number(row.revision) !== m.revision;
+}
+
+/**
+ * The summary latency line: one per (session revision, kind) when its summary first becomes ready, emitted once
+ * the publish has committed. Numbers, codes and enums only: never an org, workspace, session, machine or user
+ * id, a key or any content. `age_ms` is ready minus upload (log.ts clamps it to one hour and drops a negative
+ * value, e.g. a client clock ahead of the worker's); ready_ts_ms - upload_ts_ms is the unclamped figure.
+ */
+function logSummaryFirstReady(kind: SummaryKind, m: ManifestV1, path: SummaryPath, readyAt: Date): void {
+  const upload = uploadTimestamp(m);
+  const readyMs = readyAt.getTime();
+  log.info("summary first ready", {
+    stage: `summary-${kind}`,
+    kind,
+    summary_path: path,
+    revision: m.revision,
+    upload_ts_source: upload.source,
+    ...(upload.source === "none" ? {} : { upload_ts_ms: upload.ms, age_ms: readyMs - upload.ms }),
+    ready_ts_ms: readyMs,
+  });
+}
+
 /** What one publish needs beyond the kind and its outcome: the delivery, the session and its pointer row. */
 interface PublishTarget {
   deps: BobCostasDeps;
@@ -633,6 +679,7 @@ async function publishOutcome(
   const tx: TxQuery = until ? boundedClient(client, until) : (client as unknown as TxQuery);
   let published: { sha256: string; keyId: string } | undefined;
   let abandoned = false;
+  let committedReadyAt: Date | undefined;
   try {
     await tx.query("BEGIN");
     await tx.query(
@@ -811,6 +858,8 @@ async function publishOutcome(
       upsertParams,
     );
     await tx.query("COMMIT");
+    // The ready time of the summary latency line: the handler's clock at commit.
+    if (outcome.status === "ready" && firstReadyForRevision(row, m)) committedReadyAt = deps.now?.() ?? new Date();
   } catch (err) {
     if (until) {
       // The sibling is over: anything of it still running (an object write's retry loop) stops.
@@ -822,6 +871,8 @@ async function publishOutcome(
   } finally {
     if (!abandoned) client.release();
   }
+  // The revision's summary is ready from the COMMIT above, whatever the directory projection below does.
+  if (committedReadyAt) logSummaryFirstReady(kind, m, until ? "shared_sibling" : "dedicated", committedReadyAt);
   // G6: the short summary also feeds the tenant-scoped directory search. The writer
   // re-scrubs and bounds it and records provenance; a refused summary is logged by
   // reason only (the encrypted object above is unaffected), and any other summary
