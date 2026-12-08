@@ -32,7 +32,7 @@ export interface BatchResponse {
 export interface RequeueOptions {
   /** SQS DelaySeconds, 1..900. Absent: the binding's own busy delay. */
   delaySeconds?: number;
-  /** The reconcile body's `debounced_at` (DEBOUNCE_AT_PATTERN): the search debounce check instant the event waits on. */
+  /** The reconcile body's `debounced_at` (s3-events.ts validDebounceMark): the search debounce check instant of the hold. */
   debouncedAt?: string;
 }
 
@@ -57,7 +57,7 @@ export interface ConsumerDeps {
    * whose last complete search pass started less than this many seconds (1..900) ago is not passed again now: its
    * event is requeued with the rest of the window as its delay and a `debounced_at` mark, and logged
    * `search index debounced` (search-index.ts searchDebounce). The pointer stage is never debounced. A scope whose
-   * events all came back debounced, with their manifests unchanged, and that a complete pass has covered since is
+   * events all came back debounced, with their manifests unchanged, and that the skip-current proof shows current is
    * acknowledged (`search index skipped`, debounce_covered). Absent (or no requeue binding): exactly the previous
    * behavior.
    */
@@ -210,11 +210,11 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
       const started = Date.now();
       // SEARCH_INDEX_DEBOUNCE_SECONDS: only with a requeue binding, so a held scope always has a way back.
       const debounce: SearchIndexDebounce | undefined = deps.searchDebounceSeconds && deps.requeue && !urgent
-        ? { seconds: deps.searchDebounceSeconds, ...(!fresh && debouncedAt ? { coveredSince: debouncedAt } : {}) }
+        ? { seconds: deps.searchDebounceSeconds, ...(!fresh && debouncedAt ? { retry: true } : {}) }
         : undefined;
       // Busy or deferred: the event comes back with the mark it carried, if every event of the scope had one.
       const requeueAgain = (requeue: NonNullable<ConsumerDeps["requeue"]>) =>
-        debounce?.coveredSince ? requeue(manifestKey, { debouncedAt: debounce.coveredSince }) : requeue(manifestKey);
+        debounce?.retry && debouncedAt ? requeue(manifestKey, { debouncedAt }) : requeue(manifestKey);
       const phase = searchIndexPhaseMetrics();
       const phaseFields = () => ({
         source_read_ms: phase.sourceReadMs,
@@ -234,7 +234,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
         }
         if (result.debounced) {
           // SEARCH_INDEX_DEBOUNCE_SECONDS: a complete pass started less than the window ago. Come back once it is over;
-          // then a pass covering every rewrite of the window runs, or one already has (debounce_covered).
+          // then a pass covering every rewrite of the window runs, or the scope is proven current (debounce_covered).
           if (!deps.requeue) throw new Error("search debounced and no requeue");
           await deps.requeue(manifestKey, { delaySeconds: result.debounced.retryAfterSeconds, debouncedAt: result.debounced.at });
           log.info("search index debounced", {
@@ -245,7 +245,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
         }
         if (result.skipped) {
           // SEARCH_INDEX_SKIP_CURRENT_ENABLED: a complete pass already covers the live source set; done, not retried.
-          // SEARCH_INDEX_DEBOUNCE_SECONDS (debounce_covered): a complete pass started after this event's debounce mark.
+          // SEARCH_INDEX_DEBOUNCE_SECONDS (debounce_covered): every event was a debounced retry and the scope is proven current.
           log.info("search index skipped", {
             stage: "search-index", org_id: scope.orgId, workspace_id: scope.workspaceId, harness: scope.harness, session_id: scope.sessionId,
             reason: result.reasons.join(","), ...phaseFields(), duration_ms: Date.now() - started,

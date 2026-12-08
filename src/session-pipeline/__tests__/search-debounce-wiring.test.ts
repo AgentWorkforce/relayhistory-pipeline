@@ -6,7 +6,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { BUSY_REQUEUE_DELAY_SECONDS, lambdaEnv, requeueMessage, runtimeFromSecret, searchIndexDebounceFromEnv } from "../lambda.ts";
-import { parseQueueBody } from "../s3-events.ts";
+import { parseQueueBody, validDebounceMark } from "../s3-events.ts";
 import { sanitizeLogField } from "../../shared/log.ts";
 
 const base = {
@@ -83,8 +83,17 @@ describe("requeueMessage (the Lambda's SQS SendMessage body)", () => {
 
 describe("reconcile body debounced_at", () => {
   test("only the exact database shape is read; anything else leaves the event fresh", () => {
-    for (const bad of ["2026-12-08T10:11:12Z", "2026-12-08 10:11:12.123456+00", "2026-12-08T10:11:12.123456+00:00", "", 1733650000, null, {}])
+    for (const bad of ["2026-12-08T10:11:12Z", "2026-12-08 10:11:12.123456+00", "2026-12-08T10:11:12.123456+00:00", "", 1733650000, null, {},
+      // The shape, but not a UTC calendar instant (Postgres would refuse the cast with 22008).
+      "2026-02-30T00:00:00.000000Z", "2025-02-29T00:00:00.000000Z", "2026-04-31T00:00:00.000000Z", "2026-13-01T00:00:00.000000Z",
+      "2026-00-10T00:00:00.000000Z", "2026-12-00T00:00:00.000000Z", "2026-12-08T24:00:00.000000Z", "2026-12-08T10:60:00.000000Z",
+      "2026-12-08T10:00:60.000000Z", "0000-01-01T00:00:00.000000Z"])
       expect(parseQueueBody(JSON.stringify({ reconcile: { key: "k", debounced_at: bad } }))).toEqual({ kind: "events", events: [{ provider: "s3", key: "k" }] });
+    // Real instants keep their rendered microseconds.
+    for (const good of ["2024-02-29T23:59:59.999999Z", "2026-12-31T00:00:00.000000Z", "0001-01-01T00:00:00.000000Z", MARK]) {
+      expect(validDebounceMark(good)).toBe(true);
+      expect(parseQueueBody(JSON.stringify({ reconcile: { key: "k", debounced_at: good } }))).toEqual({ kind: "events", events: [{ provider: "s3", key: "k", debouncedAt: good }] });
+    }
     // S3 notification records never carry it.
     const s3 = JSON.stringify({ Records: [{ eventSource: "aws:s3", eventName: "ObjectCreated:Put", s3: { object: { key: "a", debounced_at: MARK } } }] });
     expect((parseQueueBody(s3) as { events: Array<Record<string, unknown>> }).events[0]!.debouncedAt).toBeUndefined();

@@ -827,21 +827,25 @@ window ago does not run. Under the same locks and at the same point as the skip-
 canonical mismatch and still-live alias branches, after the skip, before any object read or index query), one
 Postgres statement reads the canonical session's directory row: `event_projected_at`, which only the directory write
 of a complete pass sets (to its transaction start; a pointer change leaves it, a tombstone clears it). No new column
-or table. All times are the database's own clock.
+or table. All times are the database's own clock, and the timestamp only ever decides the delay, never whether an
+event is acknowledged. A last pass stamped after the database clock (a clock stepped back) is not trusted: no
+decision is taken on it, the pass runs.
 
 - Held: the consumer requeues the event (the scope's manifest key, as a busy requeue does) with SQS `DelaySeconds`
   set to the rest of the window, rounded up (1 to 900), and a `debounced_at` mark (the check instant) in the
   reconcile body, and logs `search index debounced` (stage `search-index`, reason `debounced`, `remaining_s`, the
   phase fields and `duration_ms`). The message is acknowledged; nothing is read, written or failed.
 - When it comes back, the window is over unless another pass completed meanwhile, so either a pass runs (covering
-  every rewrite of the window), or skip-current proves the scope current, or a complete pass has started more than
-  a second after the mark: then the event is acknowledged as `search index skipped` with the reason
-  `debounce_covered`, with no read. (The second absorbs a small step back of the database clock; a last pass stamped
-  after the database clock is never held on, the pass runs.)
-  The mark counts only when every event of the scope in the batch carries one and the pointer stage found each of
-  their manifests unchanged; a fresh event, or a pointer the requeued event changed, makes the scope fresh. A busy
-  or deferred scope requeues with the mark it carried. So the requeued events of a burst collapse into the next pass
-  instead of circling: no event waits more than about one window plus the busy delays, and none is lost.
+  every rewrite of the window), or the scope is proven current: the skip-current proof (readiness, the live
+  `manifest_key -> revision` set, and the facts state when armed). A retry proven current is acknowledged as `search
+  index skipped` with the reason `debounce_covered`, with no read, even with skip-current off; a retry that is not
+  proven current is held or passed like any other event. The mark counts only when it is a real UTC instant in the
+  database's rendered shape (an invalid one, such as `2026-02-30T00:00:00.000000Z`, is ignored), every event of the
+  scope in the batch carries one, and the pointer stage found each of their manifests unchanged; a fresh event, or a
+  pointer the requeued event changed, makes the scope fresh. A busy or deferred scope requeues with the mark it
+  carried. No event is lost and none waits for ever: each comes back after the window and then runs, or is proven
+  current. While a session is still being rewritten, its requeued events come back about once per window (each
+  costing the pointer stage and one Postgres check) until it is quiet; at most one full pass per window runs.
 - Never held: a scope with no complete pass yet (first index), no live pointer (erase), a manifest of the batch the
   pointer stage found removed or moved (its rows leave the index on this pass, not a window later), a canonical
   mismatch or a still-live alias, a scope skip-current proves current, or a consumer without a requeue binding.
@@ -851,7 +855,7 @@ or table. All times are the database's own clock.
 The cost: search lags a rewritten session by up to the window. Keep the window well under the queue's 900-second
 backlog-age alarm (a few minutes, e.g. 300): a held event can wait a window plus a busy delay. Turn it off by removing the input (the variable is
 no longer rendered); a requeued body with a mark is then an ordinary reconcile event. It works alone (the
-`debounce_covered` acknowledgement does not need skip-current), and pairs with
+`debounce_covered` acknowledgement runs the same currentness proof itself), and pairs with
 `SEARCH_INDEX_SKIP_CURRENT_ENABLED=true`, which also skips, rather than holds, a fresh duplicate event of a session
 that has not changed.
 

@@ -27,10 +27,21 @@ export const RECONCILE_BODY_KEY = "reconcile";
 
 /**
  * A search debounce check instant as the database renders it (UTC, microseconds). The consumer's debounced requeue
- * (SEARCH_INDEX_DEBOUNCE_SECONDS) carries it as the reconcile body's `debounced_at`; any other shape is ignored, so
- * the event counts as a fresh one.
+ * (SEARCH_INDEX_DEBOUNCE_SECONDS) carries it as the reconcile body's `debounced_at`; anything that is not a real UTC
+ * calendar instant in exactly this shape (validDebounceMark) is ignored, so the event counts as a fresh one.
  */
-export const DEBOUNCE_AT_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
+export const DEBOUNCE_AT_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.\d{6}Z$/;
+
+/** The shape AND a real UTC calendar date and time (no Feb 30, hour 24, second 60): an invalid one counts as absent. */
+export function validDebounceMark(value: string): boolean {
+  const m = DEBOUNCE_AT_PATTERN.exec(value);
+  if (!m) return false;
+  const [y, mo, d, h, mi, sec] = m.slice(1).map(Number) as [number, number, number, number, number, number];
+  if (y < 1 || mo < 1 || mo > 12 || d < 1 || h > 23 || mi > 59 || sec > 59) return false;
+  const t = new Date(0);
+  t.setUTCFullYear(y, mo - 1, d);
+  return t.getUTCFullYear() === y && t.getUTCMonth() === mo - 1 && t.getUTCDate() === d;
+}
 
 interface S3Record {
   eventSource?: unknown;
@@ -45,7 +56,7 @@ interface S3Record {
 export interface LandedEvent extends ObjectLanded {
   /** S3's per-key ordering token (hex, compare by length then value). */
   sequencer?: string;
-  /** A reconcile body the search debounce requeued: its check instant (DEBOUNCE_AT_PATTERN). Absent on every other event. */
+  /** A reconcile body the search debounce requeued: its check instant (validDebounceMark). Absent on every other event. */
   debouncedAt?: string;
 }
 
@@ -109,7 +120,7 @@ export function parseQueueBody(body: string, provider: StorageProvider = "s3"): 
           key: reconcile.key,
           ...(typeof reconcile.etag === "string" && reconcile.etag ? { etag: reconcile.etag } : {}),
           ...(typeof reconcile.version === "string" && reconcile.version ? { version: reconcile.version } : {}),
-          ...(typeof reconcile.debounced_at === "string" && DEBOUNCE_AT_PATTERN.test(reconcile.debounced_at) ? { debouncedAt: reconcile.debounced_at } : {}),
+          ...(typeof reconcile.debounced_at === "string" && validDebounceMark(reconcile.debounced_at) ? { debouncedAt: reconcile.debounced_at } : {}),
         },
       ],
     };

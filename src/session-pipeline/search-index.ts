@@ -73,7 +73,7 @@ import { chNow, deleteRows, windowStart, type PendingDelete } from "./vendor/sea
 import { scopeLockKey, type SessionScope } from "./pointer.ts";
 import { directoryCatalogWriter, type writeDirectoryCatalog } from "../hoopdb/session-directory-catalog.ts";
 import { writeDirectoryEvents, invalidateDirectoryEvents, completeErasedDirectoryEvents } from "../hoopdb/session-directory-events.ts";
-import { DEBOUNCE_AT_PATTERN } from "./s3-events.ts";
+import { validDebounceMark } from "./s3-events.ts";
 import { outputFactsComplete, outputFactsFromScope, passVersion, type OutputFactsScope } from "./output-facts.ts";
 import {
   clickhouseOutputFactsStore,
@@ -219,9 +219,10 @@ export interface SearchIndexDeps {
    * locks, after every branch that must run (canonical mismatch, alias still live, erase) and after the skip-current
    * proof, before any object read or index query (searchDebounce): a scope whose last COMPLETE pass (the session
    * directory's event_projected_at) started less than `seconds` ago answers `debounced` with the seconds left, and
-   * the consumer requeues its event with that delay. A scope whose events were all debounced before
-   * (`coveredSince`) and that a complete pass has covered since answers `skipped` (`debounce_covered`). Nothing is
-   * written either way. Absent: every pass exactly as before, no extra SQL.
+   * the consumer requeues its event with that delay. A scope whose events were all debounced before (`retry`) and
+   * that the skip-current proof (alreadyCurrent) shows current answers `skipped` (`debounce_covered`). The pass
+   * timestamp only ever decides the delay, never coverage. Nothing is written either way. Absent: every pass exactly
+   * as before, no extra SQL.
    */
   debounce?: SearchIndexDebounce;
   /**
@@ -238,17 +239,16 @@ export interface SearchIndexDebounce {
   /** The window, an integer from 1 to 900 (the SQS DelaySeconds maximum). */
   seconds: number;
   /**
-   * Set only when every event of the scope is a debounced requeue (its body's `debounced_at`) whose pointer stage
-   * found the manifest unchanged: the latest of those check instants (DEBOUNCE_AT_PATTERN). Each such event's
-   * pointer committed before its check instant, so a complete pass that started after it read that pointer.
+   * True only when every event of the scope is a debounced requeue (its body carries a valid `debounced_at`) whose
+   * pointer stage found the manifest unchanged. Such a scope is acknowledged (`debounce_covered`) only when the
+   * skip-current proof (alreadyCurrent: readiness, the live source set, the facts state when armed) shows it current;
+   * otherwise it is held or passed like any other.
    */
-  coveredSince?: string;
+  retry?: boolean;
 }
 
 export const SEARCH_DEBOUNCED = "debounced";
 export const DEBOUNCE_COVERED = "debounce_covered";
-/** How much later than a debounce mark a complete pass must start to cover it (searchDebounce). */
-export const DEBOUNCE_COVER_MARGIN = "1 second";
 /** SQS DelaySeconds maximum, and so the widest debounce window. */
 export const SEARCH_DEBOUNCE_MAX_SECONDS = 900;
 
@@ -636,7 +636,7 @@ async function captureSearchPreRead(scope: SessionScope, deps: SearchIndexDeps, 
     if (deps.skipCurrent && (await alreadyCurrent(tx, scope, snapshot, snapshot.keys.length)))
       return { manifests: snapshot.keys.length, rows: 0, inserted: 0, deleted: 0, complete: true, skipped: true, reasons: [ALREADY_CURRENT] };
     if (deps.debounce) {
-      const held = await debouncedResult(tx, scope, snapshot, snapshot.keys.length, deps.debounce);
+      const held = await debouncedResult(tx, scope, snapshot, snapshot.keys.length, deps.debounce, deps.skipCurrent === true);
       if (held) return held;
     }
     const { rows: siblings } = await tx.query<{ manifest_key: string }>(`SELECT manifest_key FROM sessions.session_index
@@ -790,7 +790,7 @@ async function indexSearchScopeBase(scope: SessionScope, deps: SearchIndexDeps, 
       return { manifests: keys.length, rows: 0, inserted: 0, deleted: 0, complete: true, skipped: true, reasons: [ALREADY_CURRENT] };
     // SEARCH_INDEX_DEBOUNCE_SECONDS: at the same point, after the skip (a current scope is done, not held).
     if (deps.debounce) {
-      const held = await debouncedResult(tx, scope, pointerSnapshot, keys.length, deps.debounce, deps.outputFacts ? deps.ch : undefined);
+      const held = await debouncedResult(tx, scope, pointerSnapshot, keys.length, deps.debounce, deps.skipCurrent === true, deps.outputFacts ? deps.ch : undefined);
       if (held) return held;
     }
     const fromMs = prepared?.fromMs ?? await io.fromMs(at);
@@ -1436,7 +1436,7 @@ export async function alreadyCurrent(
 function assertSearchDebounce(d: SearchIndexDebounce): void {
   if (!Number.isSafeInteger(d.seconds) || d.seconds < 1 || d.seconds > SEARCH_DEBOUNCE_MAX_SECONDS)
     throw new Error("search debounce: seconds must be an integer from 1 to 900");
-  if (d.coveredSince !== undefined && !DEBOUNCE_AT_PATTERN.test(d.coveredSince)) throw new Error("search debounce: coveredSince is malformed");
+  if (d.retry !== undefined && typeof d.retry !== "boolean") throw new Error("search debounce: retry must be a boolean");
 }
 
 export type SearchDebounceDecision =
@@ -1447,30 +1447,30 @@ export type SearchDebounceDecision =
 /**
  * The debounce of one scope, under its search and canonical locks, from the session directory row of the canonical
  * id (picked as alreadyCurrent picks it). `event_projected_at` is written (now(), the pass transaction's start) only
- * by writeDirectoryEvents of a COMPLETE pass, whose own statement requires the live pointer set to equal the pass's
- * sources; a pointer change resets readiness but leaves it; a tombstone clears it. All times are the database's own
- * clock, never the Lambda's.
- *   - covered: `coveredSince` is set and a complete pass started more than DEBOUNCE_COVER_MARGIN after it (and,
- *     with the ClickHouse output facts on, the facts state of the canonical id is complete, as alreadyCurrent
- *     requires). The margin absorbs a small step back of the database clock between the mark and the pass; only
- *     a larger one could acknowledge an event the pass did not read;
- *   - hold: a complete pass started less than `seconds` ago: retry after the rest of the window, rounded up,
- *     at least 1 and at most `seconds`;
- *   - run: anything else (no directory row, a tombstoned one, no complete pass yet, the window over, or a pass
- *     stamped after this clock, which only a clock stepped back can produce: never held on a clock it cannot trust).
- * No pass can be running while this runs (the locks are held), so a pass started before `at` has committed by then.
+ * by writeDirectoryEvents of a COMPLETE pass; a pointer change leaves it, a tombstone clears it. It is compared with
+ * the database's own clock only, and it only ever decides the delay. In this order:
+ *   - run: the last pass is stamped after the database clock (only a clock stepped back can produce that): its
+ *     timestamp cannot be trusted, so no decision is taken on it, coverage included;
+ *   - covered: `retry` (every event is a debounced requeue with its pointer unchanged) and the scope is proven
+ *     current by alreadyCurrent (readiness, the live source set, and the facts state when armed). Not re-run when
+ *     skip-current already ran it (`currentChecked`): it was false, or the pass would have been skipped already;
+ *   - hold: a complete pass started less than `seconds` ago: retry after the rest of the window, rounded up, 1 to
+ *     `seconds`;
+ *   - run: anything else (no directory row, a tombstoned one, no complete pass yet, the window over).
+ * No pass can be running while this runs (the locks are held).
  */
 export async function searchDebounce(
   tx: SqlExecutor,
   scope: SessionScope,
   snapshot: { canonicalId: string },
+  liveKeys: number,
   debounce: SearchIndexDebounce,
+  currentChecked: boolean,
   factsCh?: ClickHouseClient,
 ): Promise<SearchDebounceDecision> {
-  const { rows } = await tx.query<{ at: string; covered: boolean | null; remaining: number | string | null }>(
+  const { rows } = await tx.query<{ at: string; remaining: number | string | null }>(
     `SELECT to_char(c.now AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS at,
-            ($6::timestamptz IS NOT NULL AND d.event_projected_at > $6::timestamptz + $8::interval) AS covered,
-            ceil(extract(epoch FROM d.event_projected_at - c.now) + $7::integer)::integer AS remaining
+            ceil(extract(epoch FROM d.event_projected_at - c.now) + $6::integer)::integer AS remaining
        FROM (SELECT clock_timestamp() AS now) c
        LEFT JOIN LATERAL (
          SELECT d.event_projected_at FROM (
@@ -1479,15 +1479,15 @@ export async function searchDebounce(
             ORDER BY (d.session_id=$4) DESC LIMIT 1
          ) d WHERE d.deleted_at IS NULL
        ) d ON true`,
-    [scope.orgId, scope.workspaceId, scope.harness, snapshot.canonicalId, scope.sessionId, debounce.coveredSince ?? null, debounce.seconds, DEBOUNCE_COVER_MARGIN],
+    [scope.orgId, scope.workspaceId, scope.harness, snapshot.canonicalId, scope.sessionId, debounce.seconds],
   );
   const row = rows[0];
-  if (!row || typeof row.at !== "string" || !DEBOUNCE_AT_PATTERN.test(row.at)) throw new Error("search debounce: the database clock is unreadable");
-  if (row.covered === true && (!factsCh || (await outputFactsComplete(factsCh, { orgId: scope.orgId, workspaceId: scope.workspaceId, harness: scope.harness, sessionId: snapshot.canonicalId }))))
-    return { kind: "covered" };
+  if (!row || typeof row.at !== "string" || !validDebounceMark(row.at)) throw new Error("search debounce: the database clock is unreadable");
   const remaining = row.remaining === null ? 0 : Number(row.remaining);
-  // Over: the window has passed. Above the window: the last pass is stamped after this clock.
-  if (!Number.isFinite(remaining) || remaining <= 0 || remaining > debounce.seconds) return { kind: "run" };
+  // Above the window: the last pass is stamped after this clock. Untrusted: decide nothing on it, run.
+  if (!Number.isFinite(remaining) || remaining > debounce.seconds) return { kind: "run" };
+  if (debounce.retry === true && !currentChecked && (await alreadyCurrent(tx, scope, snapshot, liveKeys, factsCh))) return { kind: "covered" };
+  if (remaining <= 0) return { kind: "run" };
   return { kind: "hold", retryAfterSeconds: Math.max(1, Math.ceil(remaining)), at: row.at };
 }
 
@@ -1497,10 +1497,11 @@ async function debouncedResult(
   snapshot: { canonicalId: string },
   liveKeys: number,
   debounce: SearchIndexDebounce,
+  currentChecked: boolean,
   factsCh?: ClickHouseClient,
 ): Promise<SearchIndexResult | undefined> {
   if (liveKeys === 0) return undefined;
-  const decision = await searchDebounce(tx, scope, snapshot, debounce, factsCh);
+  const decision = await searchDebounce(tx, scope, snapshot, liveKeys, debounce, currentChecked, factsCh);
   if (decision.kind === "covered")
     return { manifests: liveKeys, rows: 0, inserted: 0, deleted: 0, complete: true, skipped: true, reasons: [DEBOUNCE_COVERED] };
   if (decision.kind === "hold")
