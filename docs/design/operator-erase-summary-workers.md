@@ -1,154 +1,175 @@
-# Operator erase: fencing the Bob Costas and Referee workers (self-host)
+# Operator erase with Bob Costas and Referee running (self-host)
 
-Status: **proposal**, base `main` 93f2b2df. Nothing below is implemented yet
-unless it names a commit. Source only: no migration application, no deploy,
-no flag activation, no customer data. Owner: `sessions-erase-worker-fence`.
+Status: **proposal, revision 5**, base `main` 93f2b2df. Nothing here is
+implemented yet. Source only: no migration application, deploy, flag change,
+IAM or customer data. The chart allowlist stays empty. Owner:
+`sessions-erase-worker-fence`. Lead: `layered-sessions-pipeline`. Independent
+protocol review: `hard-delete-owner`.
 
-## Problem
+Revisions 1–4 fenced the **workers** (durable obligations, claim proofs,
+activation modes). Review showed that none of them can bound a write an
+old or unregistered image already sent, so they cannot cover the existing
+customer. Revision 5 moves the guarantee to the two places every writer,
+old or new, must pass: **PostgreSQL** (statement gates) and **the object store**
+(conditional-write fence objects). Worker obligations become optional later
+hardening, not a release dependency.
 
-The self-host operator erase (`docs/operator-session-erase-runtime.md`)
-fences ingest writers with a durable obligation
-(`sessions.session_erasure_writes`) and verifies byte absence. The summary
-and verdict workers are outside that protocol:
+## 1. What can re-create erased data
 
-| Writer | Effect | Today at 93f2b2df | Gap |
-| --- | --- | --- | --- |
-| Bob Costas `writeSummaryObject` / `clearSummaryObject` | versioned PUT of `…/s={sid}/summary/{short,long}.json.enc` | no obligation; `authorize` only sees leased `pipeline_jobs` | a handler past its lease (or a lost PUT) lands **after** the eraser's verification listing: bytes re-created behind a completed receipt |
-| Bob Costas pointer upsert (`session_summaries`) | INSERT … ON CONFLICT | row guard `operator_erase_metadata_guard` only (no lock) | an INSERT whose statement predates the fence and commits after purge survives purge |
-| Bob Costas `covered_turns` stamp | UPDATE | row guard only | UPDATE cannot create a row; purge's DELETE re-checks it. Low risk, fenced anyway |
-| Bob Costas directory short summary | `session_directory` write/clear | statement gate + row guard | already safe (SQL doc) |
-| Referee `set_session_state`, directory projection | `session_index` / `session_directory` | statement gate + row guard | already safe |
-| Referee `session_verdicts` INSERT | INSERT | row guard only | same straddle as the summary pointer |
-| Bob sweep / stage retries | enqueue `pipeline_jobs` | sweep filters `deleted_at IS NULL` | between fence and purge, and on every retry, work runs into the fence |
+| Writer | Effect | Guarantee in rev 5 |
+| --- | --- | --- |
+| Bob summary object | PUT `…/s={sid}/summary/{short,long}.json.enc`, **always conditional**: `If-None-Match: *` (create) or `If-Match: <eTag>` (replace) (`src/bob-costas/summary-objects.ts` `writeSummaryObject`, via `packages/object-store/src/{s3,azure}.ts`) | §3 store fence |
+| Bob pointer `session_summaries` | INSERT … ON CONFLICT / UPDATE (`covered_turns`) | §2 statement gate + existing row guard |
+| Bob directory short summary | `session_directory` | already gated + guarded |
+| Referee `set_session_state`, projection | `session_index`, `session_directory` | already gated + guarded |
+| Referee verdict | `session_verdicts` INSERT | §2 statement gate + existing row guard |
+| Referee objects | none | n/a |
 
-`ingest_operator_runtime_write_begin/finish/failed` require
-`bulls96_session_ingest`; workers connect as `HOOPDB_RUNTIME_ROLE`, so they
-cannot use them.
+`summary-objects.ts` `withDeadline` is a `Promise.race`: a timeout does
+**not** cancel the PUT, so a request can complete at the store long after
+its caller and process have gone. Rev 5 never relies on a writer having
+stopped.
 
-## Design
+## 2. PostgreSQL: statement gates on the two tables that lack them
 
-### 1. Scoped worker capability (new migration, additive)
+New additive migration `2026120802xxxx_operator_erase_worker_tables_gate.sql`:
 
-`supabase/migrations/2026120802xxxx_operator_erase_worker_fence.sql`
-(+ `.down.sql`, `sessions-function-acl.json`, verify bootstrap):
+```sql
+CREATE TRIGGER ingest_erase_fence_index_lock BEFORE INSERT OR UPDATE OR DELETE ON sessions.session_summaries
+ FOR EACH STATEMENT EXECUTE FUNCTION sessions.ingest_erase_fence_index_lock();
+-- same for sessions.session_verdicts
+```
 
-- `session_erasure_writes.writer_kind text NULL CHECK (writer_kind IN ('bob-costas'))`.
-  Ingest rows keep NULL. The rollback refuses while any worker row exists.
-- `sessions.worker_operator_write_begin(p jsonb) RETURNS boolean`,
-  SECURITY DEFINER, `EXECUTE` to `service_role` only (the same grantee as
-  `set_session_state`, which these workers already call). Exact keys
-  `orgId, workspaceId, writerId, writerKind, sessions, physicalSessions`; at
-  most 4 pairs; `writerKind` must be `bob-costas`. Same body as the ingest
-  begin: shared GLOBAL gate `(961996,50000)`, then per-pair
-  `96bulls:operator-write` locks in C order, then fence check, then a
-  durable insert. Returns false when fenced. The obligation **commits before
-  any object I/O**.
-- `sessions.worker_operator_write_settle(p_org, p_ws, p_writer uuid, p_outcome text)`:
-  `confirmed` deletes the writer's rows, `failed` stamps `failed_at`.
-  Both are restricted to `writer_kind IS NOT NULL` rows, so the worker
-  capability can never release an ingest obligation. No age expiry.
-- `sessions.worker_operator_metadata_gate(p jsonb) RETURNS boolean`: inside
-  the caller's transaction it takes the shared GLOBAL gate, then the per-pair
-  locks in C order, and returns NOT fenced. These are transaction locks, held
-  only for the caller's final metadata transaction, which does **no network
-  I/O**.
-- Erase-side admission (see 4): a content-free
-  `sessions.session_erase_worker_attestations` row, inserted only by an
-  owner operation statement, and a BEFORE INSERT OR UPDATE trigger on
-  `session_erasure_runs` that refuses (`RH013 operator erase: summary
-  workers not attested`) when it is missing. This is a trigger, not a
-  replacement of `ingest_operator_runtime_begin/authorize`, so the guarded
-  rollback stays a drop.
+`ingest_erase_fence_index_lock` (050010) is the existing gate that
+`session_index` and `session_directory` already use. It takes GLOBAL
+`(961996,50000)` SHARED before any row lock, and raises 40001 outside READ
+COMMITTED once an erase has happened. Effects, for **any** image:
 
-Lock order everywhere: GLOBAL gate → per-session `operator-write` locks in C
-order. Bob additionally holds its existing `96bulls:summary:<key>` lock
-before taking the gate; nothing takes the summary lock while holding the gate,
-so there is no cycle.
+- A summary or verdict statement that started before the fence holds GLOBAL
+  SHARED until its transaction ends. `ingest_operator_runtime_begin` takes org
+  SHARED, then GLOBAL EXCLUSIVE, so the fence cannot commit until that
+  transaction has committed or aborted, and purge then deletes its rows. Bob's
+  transaction does its PUT **before** the upsert and has no network I/O after
+  it. The gate is therefore never held across object or model I/O, and nothing
+  mutates or locks rows before the PUT. (The stale SELECT is a plain read; the
+  summary advisory lock is Bob's own and is not an erase lock.)
+- A statement after the fence: the existing per-row
+  `operator_erase_metadata_guard` (VOLATILE, so a fresh RC snapshot per query)
+  sees the committed fence and suppresses the row. With 40001 outside RC, a
+  stale snapshot cannot hide it.
+- Lock order is unchanged: org, then GLOBAL, then per-session. These tables have
+  no org recorder, so no hidden org lock is taken after GLOBAL.
+- Down: drops the two triggers. It is refused once any erasure receipt exists.
 
-### 2. Bob Costas (`src/bob-costas/handler.ts`, new `src/bob-costas/erase-fence.ts`)
+This closes the "INSERT straddles fence+purge" hole for old Bob and old
+Referee without changing them.
 
-With `SESSION_ERASE_FENCE_ENFORCED=1`:
+## 3. Object store: content-free conditional fence objects
 
-1. **Early fence check** at handler start: one lookup through the gate
-   function (in its own short transaction). Fenced → `skipped`, reason
-   `operator_session_erased`, non-retryable, no GET, no model call. This
-   also covers sweeps and retries ("continuous fence").
-2. **Object write obligation**, only around object I/O (not the read or
-   model phase, so a liveness abort or kill there leaves nothing behind).
-   `write_begin` runs on the handler's connection in autocommit **before**
-   `BEGIN` (no second pool connection). Refused → `skipped`, no PUT.
-3. Inside the existing transaction: summary lock → stale check → PUT
-   (`writeSummaryObject`, or `clearSummaryObject` for a text-free record) →
-   **`metadata_gate`** (fresh fence under ordered locks, held to COMMIT) →
-   pointer upsert → COMMIT. Gate says fenced → ROLLBACK, object is already
-   confirmed, settle `confirmed`, skip. The eraser removes the object.
-4. **Settlement**: `confirmed` only after the PUT returned a definitive
-   answer (written, or a 412 conditional refusal) **and** COMMIT was
-   acknowledged (or the transaction rolled back before any PUT was sent).
-   Every other exit (PUT throws, timeout, abort, COMMIT throws) settles
-   `failed`, which keeps the obligation. A crash leaves it with
-   `failed_at` NULL. Both block `authorize` until the existing operator
-   recovery (`supabase/operations/operator_session_erase_recover_writer.sql`,
-   which keys on `writer_id` and works unchanged). A settlement that itself
-   fails is swallowed and leaves the obligation (fail closed).
-5. The `covered_turns` UPDATE and the directory short-summary repair or clear
-   run inside a `metadata_gate` transaction. They are SQL only, no
-   obligation.
+In `eraseDiscoveredSessionBytes` (`src/session-erase/selfhost-eraser.ts`), for
+every discovered session directory (every machine and date the strict discovery
+finds, which is where any summary for that session can be written: next to its
+manifest):
 
-Pipeline-4's liveness patch (`review/pipeline-4-summary-worker-liveness-main`,
-1952eb49) touches only the read side (deadline, abort on GET). This change
-rebases on top of it and touches the write section and the handler entry.
-An abort never cancels a PUT that has already been sent, and a PUT that
-was sent is never settled `confirmed` without its response.
+1. Delete every version and delete marker (as today).
+2. For `summary/short.json.enc` and `summary/long.json.enc` in that directory,
+   PUT the **fence object** with `If-None-Match: *`. The body is a fixed
+   12-byte constant with no metadata, the same for every session, so it holds
+   no customer content.
+   - 2xx: the key is fenced.
+   - 412 or 409: some write landed after step 1. Return to step 1 for that
+     directory. This is bounded by `maxRunsPerTarget`; past the bound the run
+     ends `verified: false` and is re-run.
+3. Verification (fresh strict listing): **zero** versions and delete markers in
+   the directory, except exactly one current version at each summary key whose
+   size and eTag equal the pinned fence object. Anything else is
+   `verified: false`.
 
-### 3. Referee (`src/referee/handler.ts`)
+Why this bounds old, unregistered and in-flight writers. Bob can only write
+a summary object with `If-None-Match: *` or `If-Match: <eTag of a summary it
+read>`. Once the fence object is current at the key:
 
-The manifest read stays outside any transaction. With enforcement on, the
-three statements (`set_session_state`, `projectSessionDirectory`, the
-`session_verdicts` INSERT) run in **one** transaction on one client that
-begins with `metadata_gate`. Fenced → ROLLBACK, `skipped
-operator_session_erased`. A Referee transaction that is open blocks erase
-admission (exclusive gate) until it commits, and purge then deletes its rows.
-Anything after the fence is refused. No obligation is needed because there is
-no object I/O.
+- a create gets 412 (the key exists);
+- a replace names an eTag that was deleted in step 1, and the fence object's
+  eTag is a constant no Bob ever read, so it gets 412.
 
-### 4. Chart-facing contract (for infra-e3)
+This holds for a request that was sent before the erase and completes later,
+after a process exit, a timeout, a crash, a downgrade or a retry. A write that
+completed between steps 1 and 2 makes step 2 fail with 412 and is deleted again.
+No pod-stop, age or empty-listing argument is used.
 
-| Item | Contract |
-| --- | --- |
-| Env | `SESSION_ERASE_FENCE_ENFORCED` on the **bob-costas** and **referee** Deployments. Parsed by `eraseRuntimeFlag` (`src/session-erase/flags.ts`): unset, `""` or `"0"` = off (today's behaviour), `"1"` = enforced, anything else refuses startup. No new variable. |
-| Startup (enforced) | `runWorker({ startup })` verifies that the three capability functions exist and `has_function_privilege(current_user, …, 'EXECUTE')`. If not, startup throws and the worker is never ready. |
-| `/readyz` and claim gate | The same capability check is added to `health.schemaReady`, so it runs live on every probe and before every claim (`gateOpen`). Losing the capability gives 503 and no claims. Generic schema readiness alone is **not** the evidence. |
-| Final write on gate loss | If any capability call errors, the handler fails retryable **before** the PUT or upsert. An error after the PUT keeps the obligation. |
-| Erase admission | Erase refuses (`RH013`, receipt failure `unsupported_storage`) until an owner inserts the worker attestation through `supabase/operations/operator_session_erase_attest_workers.sql`, binding the services image pin and a boolean attesting that every bob-costas and referee replica runs it with `=1` (or that the service is not deployed). Deleting the row re-closes admission (and leases). |
-| Unchanged | `hoopdb-indexer` stays off. No new Secret. No change to the ingest service's settings. |
+The fence object is permanent and is part of the "permanently reserved
+namespace" (`docs/operator-session-erase-sql.md`). Reruns keep it. The
+publication-generation layout stays refused as today.
 
-### 5. Unsupported (refused or out of scope; no completed erase is claimed)
+### Aliases
 
-- Bob or Referee without `=1`, or an older image: excluded by the attestation.
-  It is never inferred from config.
-- `hoopdb-indexer` and its publication/backfill jobs: they stay off and
-  are not qualified. A deployment that needs them has no qualified
-  replacement in this change.
-- Publication generations, history-managed, buffered, ordered, lazy, direct
-  desktop upload, digest narratives, brief documents: still refused by
-  `ingest_operator_runtime_begin` as today.
-- Azure: the same SQL. Bob's PUT goes through the same object-store
-  interface. Proof runs on fakes and Azurite only; a real account is still
-  owed.
-- External model calls: Bob's summariser output is written only through the
-  fenced path. Data already sent to a model provider before the erase is
-  outside the store's reach and is out of scope.
+The summary key is `sessionPrefix(loc)` of the **manifest's** physical location
+(layout-encoded session id), so canonical and physical identities that share a
+directory share the key. Discovery already erases the physical directory of
+every alias in scope, and fences are written per discovered directory. Tests
+erase in both directions (canonical first and physical first) and show that
+every version is gone and fenced in each.
 
-## Tests (deterministic, synthetic, no shared host CI)
+## 4. Prerequisites (until met, an install stays unsupported)
 
-| Test | Proves |
-| --- | --- |
-| `src/session-erase/__tests__/worker-fence.postgres.test.ts` (PG 15/16/17 lane) | writer-first: an obligation plus a parked PUT keeps erase `writes_pending`, and after release+settle the purge succeeds. erase-first: begin is refused with no PUT. A forced Referee lock race, observed with `pg_blocking_pids`. The upsert straddle closed by the gate. Ambiguous PUT keeps `failed_at`. Crash (no settle) keeps the obligation. Restart and retry stay refused. Recovery statement releases only that writer. Worker settle cannot release an ingest obligation. Adjacent session `abc`/`abcd` and another source are untouched |
-| `src/bob-costas/__tests__/erase-fence.test.ts` (fake store, parked PUT) | every mutation path (write, clear, coverage stamp, directory repair) goes through the fence. Settlement classification. Liveness abort during read leaves no obligation |
-| `src/referee/__tests__/erase-fence.test.ts` | single transaction, refusal, no verdict after fence |
-| extend `operator-flow.minio.test.ts` | several summary revisions (versions + delete marker) under the session prefix and alias are erased and verify zero. Neighbour summary objects survive |
-| worker startup/readyz unit | flag parsing, missing capability, gate loss |
+| # | Prerequisite | Owner |
+| --- | --- | --- |
+| P1 | The deployed Bob image writes summaries only through `writeSummaryObject` (conditional). It is true at 93f2b2df; verify at the customer's running image SHA | this lane, given the SHA |
+| P2 | The store is versioned and honours `If-None-Match: *` / `If-Match` on PUT. MinIO and Azurite in CI; a real store proof is owed (as for the eraser). S3 runtime preflight `GetBucketVersioning = Enabled` | this lane |
+| P3 | The eraser identity can write exactly `<keyRoot>/*/summary/*.json.enc` (S3: `s3:PutObject` scoped to that pattern, plus `s3:GetBucketVersioning`; Azure Shared Key already can). An IAM change needs owner approval | infra / owner |
+| P4 | Owner privacy decision: fence objects keep the object **key** (org, ws, machine, harness, date and session ids) indefinitely, with no content. The DB already keeps permanent fences with these ids | Khaliq |
+| P5 | `BOB_COSTAS_MODEL` unset, empty, `off` or `extractive` (initial qualification excludes external model processing) | chart |
+| P6 | `hoopdb-indexer` stays off; scope is ordinary synchronous canonical only (lead's acceptance scope) | chart |
 
-The `full` CI verdict applies (migration + shared code). Run it locally per
-lane, never on the reserved host, until placement.
+## 5. Narrower than "fence the workers"
+
+- No Bob or Referee code change and no worker flag are needed for safety. An
+  optional early skip for fenced sessions is efficiency only. Pipeline-4's
+  liveness patch is not touched.
+- Retries, sweeps and downgrades after a **completed** erase: metadata is
+  refused by the row guard (statement gate first), and every object write gets
+  412. Test: completed erase, then old Bob retries, then zero successful PUTs and
+  zero rows.
+- Erase admission stays as today. In the window before the bytes are erased, Bob
+  may still write a summary. The fence step erases and fences it, and purge
+  (after bytes) deletes the rows.
+
+## 6. Tests (deterministic, synthetic, local per lane)
+
+- `src/session-erase/__tests__/selfhost-eraser.test.ts` (fake store):
+  - the fence loop (a 412 at step 2, then re-delete)
+  - verification accepts only the pinned fence
+  - every other leftover fails verification
+  - neighbours `abc`/`abcd`, another source and another machine are untouched
+- `src/session-erase/__tests__/selfhost-eraser.minio.test.ts` and
+  `selfhost-eraser.azurite.test.ts`:
+  - a **parked conditional PUT released after the eraser finishes** (simulating
+    a writer that exited), for both `If-None-Match` and `If-Match` → 412
+  - multi-version and delete-marker purge
+  - erase in both alias directions
+  - negative control: an **unconditional** late PUT lands after verify (why P1
+    exists)
+- `src/session-erase/__tests__/worker-tables-gate.postgres.test.ts` (PG 15/16/17
+  owned loopback fixture):
+  - writer-first and erase-first for `session_summaries` and `session_verdicts`,
+    with `pg_blocking_pids`
+  - the straddle closed: an INSERT executed before the fence, with its COMMIT held
+    while erase begin waits, is then deleted by purge
+  - 40001 under RR with a stale snapshot
+  - org hold interleavings
+  - COMMIT/ROLLBACK acknowledgement loss (backend terminated) resolves before the
+    fence
+- `operator-flow.minio.test.ts` extended:
+  - extractive `BOB_COSTAS_MODEL=off` summary and Referee status traced from
+    enqueue to completion for a fresh upload and a revision
+  - list, directory and search
+  - erase, then a late Bob retry, then 412 and no rows
+  - 404 reads
+  - the zero-worker path unchanged (existing assertions unmodified)
+
+## 7. Deferred hardening (rev 1–4 material, not in this release)
+
+Durable worker obligations (`writer_kind`, sticky `failed_at`, total settlement
+table), claim proofs and modes. They add deterministic completion without 412
+loops, but they are not needed for the guarantee above.
