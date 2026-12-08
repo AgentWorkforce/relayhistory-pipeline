@@ -444,17 +444,21 @@ describe("buffered-stage search feed", () => {
   test("consumer: a buffered-stage event feeds the stage when armed and requeues while pending; unarmed it never reaches the feed", async () => {
     const store = newStore(), ch = fakeClickHouse();
     const { prepared } = await stageBatch(store);
-    const body = JSON.stringify({ Records: [{ eventSource: "aws:s3", eventName: "ObjectCreated:Put", s3: { object: { key: encodeURIComponent(prepared.spec.key) } } }] });
+    const uploaded = "2026-11-01T10:00:00.000Z";
+    const body = JSON.stringify({ Records: [{ eventSource: "aws:s3", eventName: "ObjectCreated:Put", eventTime: uploaded, s3: { object: { key: encodeURIComponent(prepared.spec.key) } } }] });
     let status: StageState["status"] = "pending";
     const t = "00000000-0000-4000-8000-000000000004";
     const mem = memorySource([{ candidate: { stageToken: t, createdAt: "x", tenant: { orgId: ORG, workspaceId: WS, userId: USER }, originId: ORIGIN, batchId: "b" }, state: () => ({ ...liveState(prepared, t, "x"), status, reason: status === "pending" ? "stage_preparing" : null }) }]);
     const requeued: string[] = [];
+    const carried: (string | undefined)[] = [];
     const pointerCalls: string[] = [];
     // processBatch reads the reader's provider to stamp parsed events; the pointer stage itself is never reached.
     const pointer = { db: { query: async () => { pointerCalls.push("q"); return { rows: [] }; } }, reader: { provider: "s3" } } as never;
-    const deps = { pointer, bufferedFeed: feedDeps(mem.source, store, ch.ch), requeue: async (k: string) => { requeued.push(k); } };
+    const deps = { pointer, bufferedFeed: feedDeps(mem.source, store, ch.ch), requeue: async (k: string, time?: string) => { requeued.push(k); carried.push(time); } };
     expect(await processBatch([{ messageId: "m1", body }], deps)).toEqual({ batchItemFailures: [] });
     expect(requeued).toEqual([prepared.spec.key]);
+    // The requeue carries the stage's upload time forward (telemetry only).
+    expect(carried).toEqual([uploaded]);
     status = "live";
     expect(await processBatch([{ messageId: "m2", body }], deps)).toEqual({ batchItemFailures: [] });
     expect(ch.final().length).toBe(6);

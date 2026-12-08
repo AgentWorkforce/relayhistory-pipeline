@@ -44,6 +44,12 @@ const SEARCH_PHASE_FIELDS = ["source_read_ms", "index_scan_ms", "locked_apply_ms
   // The committed search wake's clocks (session-pipeline/search-jobs.ts, design §0): publish and pointer series.
   "commit_to_searchable_ms", "pointer_to_searchable_ms"];
 
+/**
+ * The session pipeline consumer's queue and upload latency on its pass lines (session-pipeline/consumer.ts
+ * lagFields): ms since the oldest SQS SentTimestamp and since the oldest S3 upload event time covered.
+ */
+const QUEUE_LATENCY_FIELDS = ["event_age_ms", "s3_event_age_ms"];
+
 export const ALLOWED_LOG_FIELDS = new Set([
   // The staged run summary line: the pass was answered from a cached size refusal (search-index.ts StagedRefusals).
   "cached_refusal",
@@ -128,6 +134,9 @@ export const ALLOWED_LOG_FIELDS = new Set([
   // revision's summary ready first (SUMMARY_PATH_VALUES), where its upload time came from (UPLOAD_TS_SOURCE_VALUES),
   // and the upload and ready times in epoch ms (bounded integers); its age_ms is the field above.
   "summary_path", "upload_ts_source", "upload_ts_ms", "ready_ts_ms",
+  // The session pipeline consumer's pass lines (session-pipeline/consumer.ts): latency as bounded counts
+  // (QUEUE_LATENCY_FIELDS) and where the messages came from (QUEUE_ORIGIN_VALUES).
+  ...QUEUE_LATENCY_FIELDS, "queue_origin",
 ]);
 
 /**
@@ -161,6 +170,7 @@ export const BOUNDED_COUNT_FIELDS: ReadonlyMap<string, number> = new Map([
   ...STREAM_BUDGET_FIELDS.map((f): [string, number] => [f, Number.MAX_SAFE_INTEGER]),
   ...SEARCH_PHASE_FIELDS.map((f): [string, number] => [f, Number.MAX_SAFE_INTEGER]),
   ...SUMMARY_INPUT_FIELDS.map((f): [string, number] => [f, Number.MAX_SAFE_INTEGER]),
+  ...QUEUE_LATENCY_FIELDS.map((f): [string, number] => [f, Number.MAX_SAFE_INTEGER]),
 ]);
 
 function boundedCount(v: unknown, max: number): number | undefined {
@@ -199,12 +209,14 @@ export const REGEN_SYSTEM_VALUES: ReadonlySet<string> = new Set(["bob_costas", "
 /** `summary_path` / `upload_ts_source` on Bob Costas's "summary first ready" line (handler.ts SummaryPath, UploadTsSource). */
 export const SUMMARY_PATH_VALUES: ReadonlySet<string> = new Set(["dedicated", "shared_sibling"]);
 export const UPLOAD_TS_SOURCE_VALUES: ReadonlySet<string> = new Set(["manifest_updated_at", "none"]);
+/** `queue_origin` mirrors session-pipeline s3-events.ts QueueOrigin (pinned equal in log.test.ts). */
+export const QUEUE_ORIGIN_VALUES: ReadonlySet<string> = new Set(["s3", "requeue", "sweep"]);
 const ENUM_FIELDS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["store_cause", STORE_CAUSE_VALUES], ["streaming", STREAMING_VALUES],
   ["db_refusal", DB_REFUSAL_VALUES], ["client_kind", CLIENT_KIND_VALUES], ["client_os", CLIENT_OS_VALUES],
   ["regeneration_reason", REGEN_REASON_VALUES], ["system", REGEN_SYSTEM_VALUES],
   ["db_error_detail", DB_ERROR_DETAIL_VALUES], ["db_client_phase", DB_CLIENT_PHASE_VALUES],
-  ["lock_retry_outcome", LOCK_RETRY_OUTCOME_VALUES],
+  ["lock_retry_outcome", LOCK_RETRY_OUTCOME_VALUES], ["queue_origin", QUEUE_ORIGIN_VALUES],
   ["summary_path", SUMMARY_PATH_VALUES], ["upload_ts_source", UPLOAD_TS_SOURCE_VALUES],
 ]);
 /** Shaped fields: emitted only when the string matches its pattern AND the scrubber leaves it unchanged (else

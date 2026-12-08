@@ -65,7 +65,7 @@ import {
   type ScopeLock,
 } from "./pointer.ts";
 import { processBatch, type ConsumerDeps, type QueueRecord } from "./consumer.ts";
-import { RECONCILE_BODY_KEY } from "./s3-events.ts";
+import { RECONCILE_BODY_KEY, requeueBody } from "./s3-events.ts";
 import { assertStagedOutputFactsSchema, postgresOutputFactsStore } from "./output-facts-store.ts";
 import { searchIndexLimitsFromEnv, searchIndexStagedForIndex, searchIndexStagedStartup, searchIndexStreamStartup, type SearchIndexDeps } from "./search-index.ts";
 import { assertStagedReconcileSchema } from "./staged-reconcile.ts";
@@ -1345,8 +1345,10 @@ export async function serve(env: NodeJS.ProcessEnv = process.env): Promise<never
                 processBatch(records, {
                   pointer,
                   search,
-                  requeue: async (key) => {
-                    requeued.push(JSON.stringify({ [RECONCILE_BODY_KEY]: { key } }));
+                  // The hosted requeue body (s3-events.ts requeueBody); runConsumerTick reads only its key and
+                  // parks the consumed body when it has one, so the carried telemetry rarely survives here.
+                  requeue: async (key, time, noUploads) => {
+                    requeued.push(requeueBody(key, time, noUploads));
                   },
                 }),
               pending,

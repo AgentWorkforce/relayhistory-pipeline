@@ -168,7 +168,7 @@ async function record(s: Scenario, off: OffEnv = "false"): Promise<Entry[]> {
               // Commit 1 adds phase metrics to both flag modes. Validate them above, then remove
               // their nondeterministic durations from this pre-existing flag-off golden.
               const { ts: _ts, duration_ms: _d, source_read_ms: _sr, index_scan_ms: _is, locked_apply_ms: _la,
-                write_calls: _wc, write_batches: _wb, ...entry } = parsed;
+                write_calls: _wc, write_batches: _wb, event_age_ms: _q, s3_event_age_ms: _s3, queue_origin: _o, ...entry } = parsed;
               if (entry.stage === "search-index") lines.push(entry);
             } catch {}
         return (w as (...a: unknown[]) => boolean).call(stream, chunk, ...rest);

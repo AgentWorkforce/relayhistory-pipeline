@@ -81,7 +81,7 @@ import {
 import type { SqlExecutor } from "@rhc/lib/pipeline/queue.ts";
 import type { HoopDb } from "../shared/db.ts";
 import { errorFields, log } from "../shared/log.ts";
-import { awsJsonCall, invokeAsync, lambdaCredentials } from "./aws-json.ts";
+import { awsJsonCall, invokeAsync, lambdaCredentials, type AwsSessionCredentials } from "./aws-json.ts";
 import { createClickHouseClient } from "./vendor/search-index/clickhouse.ts";
 import { processBatch, type BatchResponse, type ConsumerDeps, type QueueRecord } from "./consumer.ts";
 import { droppedFanout, scopeLockKey, type ScopeLock } from "./pointer.ts";
@@ -89,7 +89,7 @@ import { searchIndexLimits, searchIndexStreamChFromEnv, type SearchIndexDeps, ty
 import { claimSearchJobs, claimSearchProbe, runSearchJob, searchJobLogFields, searchSettlementFor, settleSearchJob, SEARCH_JOBS_DEFAULT_CLAIM, type ClaimedSearchJob, type SearchSql } from "./search-jobs.ts";
 import { BufferedFeedError, bufferedFeedConfig, bufferedFeedGateRefusal, bufferedFeedVersionRefusal, clickhouseTieLedger, runBufferedFeed, sqlBufferedFeedSource, type BufferedFeedConfig } from "./buffered-search-feed.ts";
 import { bufferedErasureConfig, runBufferedErasureDelete, type BufferedErasureConfig, type BufferedErasureDeps } from "./buffered-erasure-delete.ts";
-import { RECONCILE_BODY_KEY } from "./s3-events.ts";
+import { RECONCILE_BODY_KEY, requeueBody } from "./s3-events.ts";
 import { BUFFERED_FEED_CA_FIELD, BUFFERED_FEED_URL_FIELD, bufferedFeedClientConfig, loginCheckedFeedExecutor } from "./buffered-feed-login.ts";
 import { postgresConnectionString, postgresTlsOptions } from "../shared/postgres-tls.ts";
 import { advisorTriggersEnabled, postgresAdvisorDirtyMarker } from "../shared/advisor-dirty-marker.ts";
@@ -454,6 +454,26 @@ export async function transaction<T>(db: HoopDb, work: (tx: SqlExecutor) => Prom
 /** A search pass that found its session busy runs again this much later. */
 export const BUSY_REQUEUE_DELAY_SECONDS = 60;
 
+/**
+ * The consumer's `requeue` dep: one SQS SendMessage of the requeue body (the key, and the oldest
+ * upload event time when known, or the no-uploads marker) with the fixed delay. `call` and `credentials` are injectable for tests.
+ */
+export function sqsRequeue(
+  env: Pick<LambdaEnv, "region" | "queueUrl">,
+  call: typeof awsJsonCall = awsJsonCall,
+  credentials: () => AwsSessionCredentials = () => lambdaCredentials(),
+): NonNullable<ConsumerDeps["requeue"]> {
+  return async (manifestKey, oldestEventTime, noUploads) => {
+    await call({
+      service: "sqs",
+      target: "AmazonSQS.SendMessage",
+      region: env.region,
+      body: { QueueUrl: env.queueUrl, MessageBody: requeueBody(manifestKey, oldestEventTime, noUploads), DelaySeconds: BUSY_REQUEUE_DELAY_SECONDS },
+      credentials: credentials(),
+    });
+  };
+}
+
 export interface Runtime {
   env: LambdaEnv;
   deps: ConsumerDeps;
@@ -548,15 +568,7 @@ export function runtimeFromSecret(env: LambdaEnv, secretText: string, schemaGene
       // Default off; on, a sessionless per-origin bucket key (h=_none/s=_origin) is ignored before any lookup.
       ...(env.pointerSkipOriginBucketEnabled ? { skipOriginBucket: true as const } : {}),
     },
-    requeue: async (manifestKey) => {
-      await awsJsonCall({
-        service: "sqs",
-        target: "AmazonSQS.SendMessage",
-        region: env.region,
-        body: { QueueUrl: env.queueUrl, MessageBody: JSON.stringify({ [RECONCILE_BODY_KEY]: { key: manifestKey } }), DelaySeconds: BUSY_REQUEUE_DELAY_SECONDS },
-        credentials: lambdaCredentials(),
-      });
-    },
+    requeue: sqsRequeue(env),
   };
   if (env.searchEnabled) {
     const portable = env.searchBackend && env.searchBackend !== "clickhouse";
@@ -949,6 +961,16 @@ export async function drainSearchJobs(deps: { sql: SearchSql; search: SearchInde
   return summary;
 }
 
+type SqsRecord = NonNullable<PipelineLambdaEvent["Records"]>[number];
+
+/**
+ * The consumer's view of the Lambda's SQS records. Of the message attributes only
+ * SentTimestamp is passed on (for the event_age_ms log field); SenderId and the rest stay here.
+ */
+export function queueRecords(records: readonly SqsRecord[]): QueueRecord[] {
+  return records.map((r) => ({ messageId: r.messageId, body: r.body, sentTimestamp: r.attributes?.SentTimestamp }));
+}
+
 async function dispatchLambdaEvent(event: PipelineLambdaEvent, ready: () => Promise<Runtime>, context?: LambdaInvocationContext): Promise<BatchResponse | { ok: boolean }> {
   if(event?.semanticCopy===true){
     // Default off before secret lookup, connection pools or source access.
@@ -967,8 +989,7 @@ async function dispatchLambdaEvent(event: PipelineLambdaEvent, ready: () => Prom
       // Nothing was processed: every message goes back to the queue.
       return { batchItemFailures: event.Records.map((r) => ({ itemIdentifier: r.messageId })) };
     }
-    const records: QueueRecord[] = event.Records.map((r) => ({ messageId: r.messageId, body: r.body }));
-    return processBatch(records, invocationDeps(rt, context));
+    return processBatch(queueRecords(event.Records), invocationDeps(rt, context));
   }
   if (event?.searchJobs === true) {
     // Default off before secret lookup, connection pools or any search-index SQL.
