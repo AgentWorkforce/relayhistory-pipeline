@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { REPOSITORY, validateRequest } from "./check-image-release.mjs";
+import { MAIN_REF, REPOSITORY, releaseSource, validateRequest } from "./check-image-release.mjs";
 
 // Primary image repository (matches the sessions-pipeline Helm chart). Every
 // new release also publishes the SAME signed index to LEGACY_IMAGE, which dev
@@ -49,11 +49,16 @@ export function releaseParams(env) {
     run: env.PUBLISH_RUN_ID ?? env.GITHUB_RUN_ID,
     attempt: env.PUBLISH_RUN_ATTEMPT ?? env.GITHUB_RUN_ATTEMPT,
     digest: env.IMAGE_DIGEST,
+    ref: env.SOURCE_REF ?? MAIN_REF,
   };
   if (![values.source, values.workflow].every(v => typeof v === "string" && /^[a-f0-9]{40}$/.test(v)) ||
       ![values.ci, values.run, values.attempt].every(v => typeof v === "string" && /^[1-9][0-9]{0,19}$/.test(v)) ||
       typeof values.digest !== "string" || !/^sha256:[a-f0-9]{64}$/.test(values.digest))
     refuse("exact source, workflow, CI, publication and image identities required");
+  // The truthful source ref: main (default), or a pinned release branch with its
+  // exact commit, still accepted after retirement (publish:false) for verification.
+  try { releaseSource(values.ref, values.source, { publishing: false }); }
+  catch { refuse("source ref is not main or the exact pinned release branch source"); }
   return values;
 }
 
@@ -63,13 +68,13 @@ export function predicates(env, repository = REPOSITORY, layout = RELEASE_LAYOUT
   const { image, images } = knownLayout(layout);
   const source = {
     repository: REPO_URL, source_sha: p.source, workflow_sha: p.workflow,
-    source_ref: "refs/heads/main", ci_run_id: p.ci, image: `${image}@${p.digest}`,
+    source_ref: p.ref, ci_run_id: p.ci, image: `${image}@${p.digest}`,
     ...(images ? { images: images.map(name => `${name}@${p.digest}`) } : {}),
   };
   const build = {
     buildDefinition: {
       buildType: "https://agentrelay.com/builders/services-image/v1",
-      externalParameters: { repository: REPO_URL, source_sha: p.source, source_ref: "refs/heads/main", image,
+      externalParameters: { repository: REPO_URL, source_sha: p.source, source_ref: p.ref, image,
         ...(images ? { images: [...images] } : {}) },
       resolvedDependencies: [{ uri: `git+${REPO_URL}`, digest: { gitCommit: p.source } }],
     },
@@ -160,7 +165,7 @@ export function verifyRelease(env, directory, run = execFileSync, repository = R
     }
   }
   return { image: `${layout.image}@${p.digest}`, ...(layout.images ? { images: layout.images.map(name => `${name}@${p.digest}`) } : {}),
-    source_sha: p.source, workflow_sha: p.workflow, ci_run_id: p.ci };
+    source_sha: p.source, source_ref: p.ref, workflow_sha: p.workflow, ci_run_id: p.ci };
 }
 
 function main() {

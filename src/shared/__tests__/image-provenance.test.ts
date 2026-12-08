@@ -3,11 +3,12 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { RELEASE_BRANCH_SOURCES } from "../../../scripts/check-image-release.mjs";
 import { BUILD_TYPE, IMAGE, LEGACY_IMAGE, PUBLISHED_IMAGES, RELEASE_LAYOUTS, SOURCE_TYPE, predicates, releaseParams, verifyRelease } from "../../../scripts/image-release-provenance.mjs";
 const NEW_IMAGE = "ghcr.io/agentworkforce/sessions-pipeline", OLD_IMAGE = "ghcr.io/agentworkforce/96bulls-services";
 const REPO = "AgentWorkforce/relayhistory-pipeline", LEGACY = "AgentWorkforce/sessions-pipeline";
 
-function fixture(signer?: string, layout?: any) {
+function fixture(signer?: string, layout?: any, extra: Record<string, string> = {}) {
   const directory = mkdtempSync(join(tmpdir(), "image-provenance-"));
   const index = JSON.stringify({ schemaVersion: 2, mediaType: "application/vnd.oci.image.index.v1+json", manifests: [
     { platform: { os: "linux", architecture: "amd64" } },
@@ -16,7 +17,7 @@ function fixture(signer?: string, layout?: any) {
   ] });
   const env = { SOURCE_SHA: "a".repeat(40), WORKFLOW_SHA: "b".repeat(40), SOURCE_CI_RUN: "123",
     PUBLISH_RUN_ID: "456", PUBLISH_RUN_ATTEMPT: "2",
-    IMAGE_DIGEST: `sha256:${createHash("sha256").update(index).digest("hex")}` };
+    IMAGE_DIGEST: `sha256:${createHash("sha256").update(index).digest("hex")}`, ...extra } as Record<string, string>;
   const values = predicates(env, signer, layout);
   writeFileSync(join(directory, "services-index.json"), index);
   for (const [file, type, predicate] of [
@@ -240,4 +241,69 @@ for (const [field, value] of [
   const f = fixture();
   try { expect(() => releaseParams({ ...f.env, [field]: value })).toThrow("exact source"); }
   finally { f.cleanup(); }
+});
+
+// One-off release-branch source: same trusted signer identity, truthful source ref.
+const pin = RELEASE_BRANCH_SOURCES[0]!;
+const anchored = () => fixture(undefined, undefined, { SOURCE_SHA: pin.sha, SOURCE_REF: pin.ref });
+test("a release branch release signs its true source ref under the unchanged main signing identity", () => {
+  const f = anchored(); const calls: string[][] = [];
+  try {
+    const { source, build } = predicates(f.env);
+    expect(source.source_ref).toBe(pin.ref);
+    expect(source.source_sha).toBe(pin.sha);
+    expect(build.buildDefinition.externalParameters.source_ref).toBe(pin.ref);
+    expect(build.buildDefinition.resolvedDependencies).toEqual([{ uri: `git+https://github.com/${REPO}`, digest: { gitCommit: pin.sha } }]);
+    expect(build.runDetails.builder.id).toBe(`https://github.com/${REPO}/.github/workflows/publish-image.yml@${f.env.WORKFLOW_SHA}`);
+    const receipt = verifyRelease(f.env, f.directory, (_command: string, args: string[]) => {
+      calls.push(args);
+      for (const [flag, value] of [
+        ["--certificate-identity", `https://github.com/${REPO}/.github/workflows/publish-image.yml@refs/heads/main`],
+        ["--certificate-oidc-issuer", "https://token.actions.githubusercontent.com"],
+        ["--certificate-github-workflow-repository", REPO],
+        ["--certificate-github-workflow-ref", "refs/heads/main"],
+        ["--certificate-github-workflow-sha", f.env.WORKFLOW_SHA],
+        ["--certificate-github-workflow-trigger", "workflow_dispatch"],
+      ]) expect(args[args.indexOf(flag) + 1]).toBe(value);
+    });
+    expect(calls).toHaveLength(2);
+    expect(receipt.source_ref).toBe(pin.ref);
+    expect(receipt.images).toEqual([`${NEW_IMAGE}@${f.env.IMAGE_DIGEST}`, `${OLD_IMAGE}@${f.env.IMAGE_DIGEST}`]);
+  } finally { f.cleanup(); }
+});
+test("a consumer expecting main refuses a release branch release (and the reverse)", () => {
+  const branchSigned = anchored();
+  const mainSigned = fixture(undefined, undefined, { SOURCE_SHA: pin.sha });
+  try {
+    const { SOURCE_REF: _, ...expectsMain } = branchSigned.env;
+    expect(() => verifyRelease(expectsMain, branchSigned.directory, () => {})).toThrow("does not match");
+    expect(() => verifyRelease({ ...expectsMain, SOURCE_REF: "refs/heads/main" }, branchSigned.directory, () => {})).toThrow("does not match");
+    expect(() => verifyRelease({ ...mainSigned.env, SOURCE_REF: pin.ref }, mainSigned.directory, () => {})).toThrow("does not match");
+    expect(verifyRelease(mainSigned.env, mainSigned.directory, () => {}).source_ref).toBe("refs/heads/main");
+  } finally { branchSigned.cleanup(); mainSigned.cleanup(); }
+});
+for (const [file, mutate] of [
+  ["reviewed-source.sigstore.json", (v: any) => { v.predicate.source_ref = "refs/heads/main"; }],
+  ["build-provenance.sigstore.json", (v: any) => { v.predicate.buildDefinition.externalParameters.source_ref = "refs/heads/main"; }],
+] as const) test(`a release branch claim rewritten to main in ${file} is refused`, () => {
+  const f = anchored();
+  try {
+    change(f.directory, file, mutate);
+    expect(() => verifyRelease(f.env, f.directory, () => {})).toThrow("does not match");
+  } finally { f.cleanup(); }
+});
+for (const [label, patch] of [
+  ["another commit on the pinned ref", { SOURCE_SHA: "a".repeat(40), SOURCE_REF: pin.ref }],
+  ["schema slot anchor", { SOURCE_SHA: pin.sha, SOURCE_REF: "refs/heads/release/schema-047000" }],
+  ["review branch", { SOURCE_SHA: pin.sha, SOURCE_REF: "refs/heads/review/selfhost-erase-worker-fence-cut1" }],
+  ["empty ref", { SOURCE_SHA: pin.sha, SOURCE_REF: "" }],
+  ["unqualified ref", { SOURCE_SHA: pin.sha, SOURCE_REF: "main" }],
+] as const) test(`a wrong source (${label}) cannot enter predicates or verification`, () => {
+  const f = anchored(); let calls = 0;
+  try {
+    expect(() => releaseParams({ ...f.env, ...patch })).toThrow("exact pinned release branch source");
+    expect(() => predicates({ ...f.env, ...patch })).toThrow("exact pinned release branch source");
+    expect(() => verifyRelease({ ...f.env, ...patch }, f.directory, () => { calls++; })).toThrow("exact pinned release branch source");
+    expect(calls).toBe(0);
+  } finally { f.cleanup(); }
 });
