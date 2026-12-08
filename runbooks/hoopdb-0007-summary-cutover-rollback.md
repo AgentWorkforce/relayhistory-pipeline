@@ -36,7 +36,11 @@ on call. Nothing here is automatic.
      - exactly one readiness marker row
      - objects without the ledger row, or a partial set, refuse ("manual review")
    - **Full-H2 eligibility of the downs that follow**, with their own guards evaluated now:
-     - no upstream step after `20261208030000`
+     - the exact upstream suffix above the ledgered H2 tip `20261208010000`: only 011000, 012000 and 030000 (an
+       intermediate `20261208020000`, or anything later, refuses)
+     - every object, constraint and column the three downs drop or alter exists (for example
+       `work_group_evidence_catch_up_health`), and every existing receipt and event row satisfies the constraints the
+       030000 down re-adds
      - the three downs' applied checksums (`32052f12…`, `fb39253b…`, `d3883656…`)
      - the `20261208030000` data guard, on its tables locked as it locks them: install mode `preexisting`, no
        classified/unverified receipt, no sweep row or outcome, no sweep/withheld event
@@ -71,7 +75,10 @@ on call. Nothing here is automatic.
    - `has_table_privilege('<runtime role>','sessions.session_summaries','INSERT')` is true.
    - No `ingest_erase_fence_summary_lock` / `_verdict_lock` trigger remains.
    - The ledger has no `96bulls:0007…` row and no 011000/012000/030000 rows.
-   - `md5(prosrc)` of `hoopdb_boundary.sessions_function_boundary()` equals pure H2's, not H3's.
+   - The body of `hoopdb_boundary.sessions_function_boundary()` is EXACTLY the H2 tree's reviewed boundary. Use the H2
+     tree's `verifyReleaseBoundary` (`src/hoopdb/schema-release-boundary.ts`), which checks the reviewed prosrc
+     sha256. Pipeline-3's PG16 measured H2 `ce11ddb6…` against H3 `782d2cb8…`. In event-trigger mode, the H2 migrator
+     itself refuses until this holds.
 7. **H2 images back in** (Bob, Referee, then the rest), and scale writers up.
 
 ## Readiness marker: pending is not verified H2
@@ -89,7 +96,10 @@ the marker alone as proof of the schema state during a rollback. Readiness check
 
 ## Recovery on partial completion
 
-Every step is one transaction: it either completes or changes nothing. Resume from the first incomplete step.
+Every step is its own transaction: it either completes or changes nothing. The **sequence as a whole is NOT atomic**.
+Between steps, the database sits in an intermediate state that no image is ready for: readiness fails closed, and
+writers stay frozen. A lock timeout or refusal inside a step changes nothing for that step: fix the cause, then re-run
+it. Resume from the first incomplete step.
 
 | Observed state | Meaning | Action |
 | --- | --- | --- |
@@ -102,14 +112,21 @@ Every step is one transaction: it either completes or changes nothing. Resume fr
 | 0007 objects present without the ledger row, or a partial object set | Foreign or partial state | Stop. The artifact refuses. Manual review with the erase owner. |
 | Any down refuses because the worker transition exists | The install already did pilot erases | Abort the rollback. Re-apply H3 (roll forward) with the H3 migrator. |
 
-To **abandon** a rollback midway and return to H3: run the H3 image's migrator. It re-applies whatever is missing
-(0007 and any rolled-back upstream steps) and marks PASS at the H3 generation (`96300ff9…`).
+To **abandon** a rollback midway, or to return to H3 later: if step 4 already ran, the boundary is H2's, so first apply
+the **H3 tree's** boundary wrapper (`refreshReleaseBoundary`, under the migrator lock). The standard migrator never
+rewrites the boundary, and in event-trigger mode the H3 migrator refuses `function_boundary_unproven` on the H2 boundary.
+Then run the H3 image's migrator. It re-applies whatever is missing (0007 and any rolled-back upstream steps) and marks
+PASS at the H3 generation (`96300ff9…`). Verify that the boundary body equals H3's.
 
 ## Evidence
 
 - In-tree (synthetic PGlite, real self-hosted migrators), in `src/hoopdb/__tests__/migration-target.pglite.test.ts`:
-  - "full-H2 rollback of 96bulls 0007 restored by the ORIGINAL H2 migrator…": main `b55656d1`'s migrator, imported from a
-    temporary worktree. The catalog equals a fresh pure-H2 reference, and the reapply equals the original H3.
+  - "full-H2 rollback of 96bulls 0007 restored by the ORIGINAL H2 boundary wrapper and migrator…", run in BOTH profiles
+    (selfhosted global-default-revoke, and supabase event-trigger):
+    - main `b55656d1`'s boundary wrapper and migrator, imported from a temporary worktree
+    - the catalog (hoopdb_boundary and event triggers included) equals a fresh pure-H2 reference
+    - in event-trigger mode the H2 migrator refuses before the boundary refresh
+    - the H3 return (the H3 wrapper, then the H3 migrator) equals the original H3
   - "the 0007 rollback artifact proves the whole path eligible first…": refusals for a wrong checksum, a later 96bulls or
     upstream step, a down checksum, a missing marker row, a selected worker transition, and a partial object set. Each
     leaves the 7 objects, the ledger and the marker.

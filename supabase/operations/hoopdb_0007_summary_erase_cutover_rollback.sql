@@ -11,11 +11,12 @@
 --   2. THIS FILE: removes every 0007 object and its ledger row, and sets the readiness marker to pending, so the database
 --      can no longer claim the H3 PASS.
 --   3. The upstream downs, newest first: 20261208030000, 20261208012000, 20261208011000.
---   4. The H2 image's own migrator: restores the runtime role's session_summaries ACL (SELECT/INSERT/UPDATE/DELETE), the
---      H2 function boundary and readiness at the H2 generation. This file does not touch the runtime role's ACL or the
---      boundary itself, since it cannot know the deployment's runtime role.
---   5. H2 images back in.
--- Between steps 2 and 4, H2-era summary writers get a retryable 42501: run 2-4 back to back with writers at zero.
+--   4. The H2 tree's boundary wrapper (refreshReleaseBoundary) under the migrator lock: the H2 function boundary.
+--   5. The H2 image's own migrator: restores the runtime role's session_summaries ACL (SELECT/INSERT/UPDATE/DELETE) and
+--      readiness at the H2 generation. This file touches neither the runtime role's ACL nor the boundary.
+--   6. Verify H2 (marker PASS at the H2 generation and the H2 boundary body), then 7. H2 images back in.
+-- Each step is its own transaction: the whole sequence is NOT atomic. See the runbook for recovery at every boundary.
+-- Between steps 2 and 5, H2-era summary writers get a retryable 42501: run 2-5 back to back with writers at zero.
 --
 -- Before any destructive statement, under its locks, it proves the WHOLE full-H2 path eligible: its own guards, and every
 -- guard of the three upstream downs that run after it (their applied checksums, no later upstream step, and the 030000
@@ -38,6 +39,7 @@ DECLARE
   v_sha text;
   v_objects int;
   v_rows int;
+  v_missing text;
 BEGIN
   IF to_regclass('sessions.__96bulls_migrations') IS NULL OR to_regclass('sessions.__96bulls_role_validation') IS NULL THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='0007 rollback: migration ledger and readiness marker required';
@@ -76,9 +78,17 @@ BEGIN
   END IF;
 
   -- Full-H2 eligibility of the three upstream downs that follow (their exact guards, checked now, before any drop).
-  IF EXISTS (SELECT 1 FROM sessions.__96bulls_migrations WHERE name LIKE 'upstream:%'
-              AND name COLLATE "C" > 'upstream:20261208030000_operator_erase_unverified_receipts.sql') THEN
-    RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='full-H2 rollback: a later upstream migration is applied; roll it back first';
+  -- The exact H2->H3 upstream suffix: above the H2 tip (ledgered) exactly 011000, 012000 and 030000 (an intermediate
+  -- 20261208020000 or any later row would make a down refuse after 0007 is gone).
+  IF NOT EXISTS (SELECT 1 FROM sessions.__96bulls_migrations WHERE name='upstream:20261208010000_work_group_hosted_evidence.sql') THEN
+    RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='full-H2 rollback: the H2 tip 20261208010000 is not ledgered';
+  END IF;
+  IF (SELECT array_agg(name::text ORDER BY name COLLATE "C") FROM sessions.__96bulls_migrations
+       WHERE name LIKE 'upstream:%' AND name COLLATE "C" > 'upstream:20261208010000_work_group_hosted_evidence.sql')
+     IS DISTINCT FROM ARRAY['upstream:20261208011000_work_group_evidence_catch_up.sql',
+       'upstream:20261208012000_work_group_evidence_bootstrap_activation.sql',
+       'upstream:20261208030000_operator_erase_unverified_receipts.sql'] THEN
+    RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='full-H2 rollback: the upstream suffix above the H2 tip is not exactly 011000, 012000, 030000';
   END IF;
   IF (SELECT sha256 FROM sessions.__96bulls_migrations WHERE name='upstream:20261208030000_operator_erase_unverified_receipts.sql')
        IS DISTINCT FROM '32052f122f8115c6c7a09cf09bd2c85bc6e0b4825c0a9cbf53c86a4c2f8c0964'
@@ -87,6 +97,47 @@ BEGIN
      OR (SELECT sha256 FROM sessions.__96bulls_migrations WHERE name='upstream:20261208011000_work_group_evidence_catch_up.sql')
        IS DISTINCT FROM 'd38836560b2e917c2574aedbcdc2d94a329cd9ee519d640898d75dd3a8bdeefd' THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='full-H2 rollback: an upstream down''s own applied checksum is missing or different';
+  END IF;
+  -- Every object, constraint and column the three downs drop or alter must exist (a missing one makes that down fail).
+  SELECT string_agg(o.what, ', ') INTO v_missing FROM (VALUES
+      ('fn work_group_evidence_catch_up_run_v1', to_regprocedure('sessions.work_group_evidence_catch_up_run_v1(integer)') IS NOT NULL),
+      ('table work_group_evidence_catch_up_health', to_regclass('sessions.work_group_evidence_catch_up_health') IS NOT NULL),
+      ('fn work_group_evidence_catch_up_v1', to_regprocedure('sessions.work_group_evidence_catch_up_v1(integer)') IS NOT NULL),
+      ('table work_group_evidence_catch_up_cursor', to_regclass('sessions.work_group_evidence_catch_up_cursor') IS NOT NULL),
+      ('table session_erasure_sweep_outcomes', to_regclass('sessions.session_erasure_sweep_outcomes') IS NOT NULL),
+      ('table session_erasure_sweeps', to_regclass('sessions.session_erasure_sweeps') IS NOT NULL),
+      ('table operator_erase_install_mode', to_regclass('sessions.operator_erase_install_mode') IS NOT NULL),
+      ('fn operator_erase_select_worker_transition_v1', to_regprocedure('sessions.operator_erase_select_worker_transition_v1(boolean,text,text)') IS NOT NULL),
+      ('fn ingest_operator_sweep_settle', to_regprocedure('sessions.ingest_operator_sweep_settle(text,text,text,text,integer,uuid,text,bigint,text)') IS NOT NULL),
+      ('fn ingest_operator_sweep_authorize', to_regprocedure('sessions.ingest_operator_sweep_authorize(text,text,text,text,integer,uuid)') IS NOT NULL),
+      ('fn ingest_operator_sweep_claim', to_regprocedure('sessions.ingest_operator_sweep_claim(uuid,text,text)') IS NOT NULL),
+      ('fn ingest_operator_sweep_end', to_regprocedure('sessions.ingest_operator_sweep_end(text,text,text,text,text)') IS NOT NULL),
+      ('fn ingest_operator_runtime_record_unverified_azure', to_regprocedure('sessions.ingest_operator_runtime_record_unverified_azure(text,text,text,text,uuid,text,text,boolean)') IS NOT NULL),
+      ('fn ingest_operator_runtime_record_unverified', to_regprocedure('sessions.ingest_operator_runtime_record_unverified(text,text,text,text,uuid,boolean)') IS NOT NULL),
+      ('fn operator_erase_record_unverified_core', to_regprocedure('sessions.operator_erase_record_unverified_core(text,text,text,text,boolean,boolean)') IS NOT NULL),
+      ('fn operator_erase_admission_v1', to_regprocedure('sessions.operator_erase_admission_v1(boolean)') IS NOT NULL),
+      ('fn operator_erase_receipt_class', to_regprocedure('sessions.operator_erase_receipt_class()') IS NOT NULL),
+      ('fn operator_erase_install_mode_v1', to_regprocedure('sessions.operator_erase_install_mode_v1()') IS NOT NULL),
+      ('fn operator_erase_mode_text', to_regprocedure('sessions.operator_erase_mode_text()') IS NOT NULL),
+      ('fn operator_erase_worker_history_v1', to_regprocedure('sessions.operator_erase_worker_history_v1()') IS NOT NULL),
+      ('fn operator_erase_eligible_v1', to_regprocedure('sessions.operator_erase_eligible_v1(text,text,text,text)') IS NOT NULL),
+      ('fn ingest_operator_sweep_row_guard', to_regprocedure('sessions.ingest_operator_sweep_row_guard()') IS NOT NULL),
+      ('fn operator_erase_install_mode_guard', to_regprocedure('sessions.operator_erase_install_mode_guard()') IS NOT NULL),
+      ('trigger session_erasure_receipts_class', EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='session_erasure_receipts_class' AND tgrelid=to_regclass('sessions.session_erasure_receipts'))),
+      ('trigger session_erasure_sweeps_fixed', EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='session_erasure_sweeps_fixed' AND tgrelid=to_regclass('sessions.session_erasure_sweeps'))),
+      ('trigger operator_erase_install_mode_one_way', EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='operator_erase_install_mode_one_way' AND tgrelid=to_regclass('sessions.operator_erase_install_mode'))),
+      ('trigger operator_erase_install_mode_no_truncate', EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='operator_erase_install_mode_no_truncate' AND tgrelid=to_regclass('sessions.operator_erase_install_mode'))),
+      ('constraint session_erasure_events_kind_check', EXISTS (SELECT 1 FROM pg_constraint WHERE conname='session_erasure_events_kind_check' AND conrelid=to_regclass('sessions.session_erasure_events'))),
+      ('constraint session_erasure_receipts_unverified', EXISTS (SELECT 1 FROM pg_constraint WHERE conname='session_erasure_receipts_unverified' AND conrelid=to_regclass('sessions.session_erasure_receipts'))),
+      ('constraint session_erasure_receipts_legacy_bytes', EXISTS (SELECT 1 FROM pg_constraint WHERE conname='session_erasure_receipts_legacy_bytes' AND conrelid=to_regclass('sessions.session_erasure_receipts'))),
+      ('constraint session_erasure_receipts_completed_class', EXISTS (SELECT 1 FROM pg_constraint WHERE conname='session_erasure_receipts_completed_class' AND conrelid=to_regclass('sessions.session_erasure_receipts'))),
+      ('constraint session_erasure_receipts_status_check', EXISTS (SELECT 1 FROM pg_constraint WHERE conname='session_erasure_receipts_status_check' AND conrelid=to_regclass('sessions.session_erasure_receipts'))),
+      ('column session_erasure_receipts.sweep_hard_stop_at', EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('sessions.session_erasure_receipts') AND attname='sweep_hard_stop_at' AND NOT attisdropped)),
+      ('column session_erasure_receipts.legacy_residual', EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('sessions.session_erasure_receipts') AND attname='legacy_residual' AND NOT attisdropped)),
+      ('column session_erasure_receipts.verification_class', EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('sessions.session_erasure_receipts') AND attname='verification_class' AND NOT attisdropped))
+    ) AS o(what, present) WHERE NOT o.present;
+  IF v_missing IS NOT NULL THEN
+    RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='full-H2 rollback: an object a down needs is missing: ' || v_missing;
   END IF;
   -- The 20261208030000 down's data guard, on its own tables locked as it locks them.
   LOCK TABLE sessions.operator_erase_install_mode, sessions.session_erasure_receipts, sessions.session_erasure_events,
@@ -97,7 +148,10 @@ BEGIN
      OR EXISTS (SELECT 1 FROM sessions.session_erasure_sweeps)
      OR EXISTS (SELECT 1 FROM sessions.session_erasure_sweep_outcomes)
      OR EXISTS (SELECT 1 FROM sessions.session_erasure_events WHERE kind IN ('completion_withheld',
-       'erased_unverified', 'sweep_pass', 'sweep_late_object', 'sweep_attempt_failed', 'sweep_pass_failed', 'sweep_ended')) THEN
+       'erased_unverified', 'sweep_pass', 'sweep_late_object', 'sweep_attempt_failed', 'sweep_pass_failed', 'sweep_ended'))
+     -- The constraints that 030000 down re-adds must hold for every existing row.
+     OR EXISTS (SELECT 1 FROM sessions.session_erasure_events WHERE kind NOT IN ('requested', 'repeated', 'retried', 'fenced', 'fence_failed', 'step', 'failed', 'completed'))
+     OR EXISTS (SELECT 1 FROM sessions.session_erasure_receipts WHERE status NOT IN ('in_progress', 'completed', 'failed')) THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='full-H2 rollback: the worker transition or its state exists; roll forward only';
   END IF;
 
