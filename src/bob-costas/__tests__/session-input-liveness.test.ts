@@ -49,10 +49,19 @@ describe("event loop stays live during a large read", () => {
   test("one 150,000-line chunk: no synchronous block longer than a quarter of the read (it yields every 2,000 lines)", async () => {
     const lines = Array.from({ length: 150_000 }, (_, i) => user(`turn ${i} ` + "x".repeat(40))).join("\n") + "\n";
     const s = session(1, () => lines);
-    const { result, maxGapMs, totalMs } = await longestBlock(() => readSessionDigest({ manifest: s.manifest, location: loc, store: s.store }));
-    expect(result.userTurnCount).toBe(150_000);
-    // Without yielding, feeding the chunk is ONE synchronous block of nearly the whole read.
-    expect(maxGapMs).toBeLessThan(totalMs / 4);
+    // Without yielding, feeding the chunk is ONE synchronous block of nearly the whole read, on EVERY run. One
+    // scheduler preemption or GC pause on a loaded CI runner can also make a single run's longest gap exceed a
+    // quarter of the read (99 ms and 146 ms seen on hosted runners) even though the reader yields as designed, but
+    // it does not repeat on every run. So the read is measured three times and the BEST run must stay under the
+    // bound: a reader that never yields still fails all three.
+    const ratios: number[] = [];
+    for (let run = 0; run < 3; run++) {
+      const { result, maxGapMs, totalMs } = await longestBlock(() => readSessionDigest({ manifest: s.manifest, location: loc, store: s.store }));
+      expect(result.userTurnCount).toBe(150_000);
+      ratios.push(maxGapMs / totalMs);
+      if (maxGapMs < totalMs / 4) break;
+    }
+    expect(Math.min(...ratios)).toBeLessThan(1 / 4);
   });
 });
 
