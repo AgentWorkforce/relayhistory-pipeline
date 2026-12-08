@@ -13,6 +13,7 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { ConsumerDeps } from "../consumer.ts";
 import type { SearchIndexDeps } from "../search-index.ts";
 import { exportStreamScope, generate } from "../../session-read-api/__tests__/stream-fixture.ts";
 import { closeReplayTemplate, warmReplayTemplate } from "./replay-fixture.ts";
@@ -41,7 +42,7 @@ const SCENARIOS: Scenario[] = [
   { name: "streamed (ClickHouse keyset pages): complete, then again", seed: 33, runs: [{ limits: TINY, stream: UNLIMITED }, { limits: TINY, stream: UNLIMITED }] },
 ];
 
-async function record(s: Scenario): Promise<Entry[]> {
+async function record(s: Scenario, consumerExtra: Partial<ConsumerDeps> = {}): Promise<Entry[]> {
   const x = await exportStreamScope(generate(s.seed), 1200);
   cleanup.push(x.dispose);
   const r = await hostedRig(x, cleanup);
@@ -75,7 +76,7 @@ async function record(s: Scenario): Promise<Entry[]> {
     process.stderr.write = tap(stderr, process.stderr);
     let result: unknown;
     try {
-      result = plain(await r.tick(extra));
+      result = plain(await r.tick(extra, consumerExtra));
     } finally {
       process.stdout.write = stdout;
       process.stderr.write = stderr;
@@ -108,3 +109,10 @@ test("search pre-read absent or false: the same SQL, reads, index calls, writes,
     expect(await record(explicitOff)).toEqual(golden[s.name]!);
   }
 }, 300_000);
+
+test("search debounce absent or 0 (SEARCH_INDEX_DEBOUNCE_SECONDS off): the same SQL, reads, index calls, results and logs match the golden", async () => {
+  const golden = JSON.parse(readFileSync(GOLDEN, "utf8")) as Record<string, Entry[]>;
+  for (const s of SCENARIOS)
+    for (const off of [{ searchDebounceSeconds: undefined }, { searchDebounceSeconds: 0 }] as Array<Partial<ConsumerDeps>>)
+      expect(await record(s, off)).toEqual(golden[s.name]!);
+}, 600_000);

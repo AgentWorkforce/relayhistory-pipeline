@@ -73,6 +73,7 @@ import { chNow, deleteRows, windowStart, type PendingDelete } from "./vendor/sea
 import { scopeLockKey, type SessionScope } from "./pointer.ts";
 import { directoryCatalogWriter, type writeDirectoryCatalog } from "../hoopdb/session-directory-catalog.ts";
 import { writeDirectoryEvents, invalidateDirectoryEvents, completeErasedDirectoryEvents } from "../hoopdb/session-directory-events.ts";
+import { validDebounceMark } from "./s3-events.ts";
 import { outputFactsComplete, outputFactsFromScope, passVersion, type OutputFactsScope } from "./output-facts.ts";
 import {
   clickhouseOutputFactsStore,
@@ -213,6 +214,18 @@ export interface SearchIndexDeps {
    */
   skipCurrent?: boolean;
   /**
+   * SEARCH_INDEX_DEBOUNCE_SECONDS (the hosted Lambda's S3-event consumer only: consumer.ts sets it per scope from
+   * ConsumerDeps.searchDebounceSeconds; the search-jobs pass and the self-host consumer never do). Checked under both
+   * locks, after every branch that must run (canonical mismatch, alias still live, erase) and after the skip-current
+   * proof, before any object read or index query (searchDebounce): a scope whose last COMPLETE pass (the session
+   * directory's event_projected_at) started less than `seconds` ago answers `debounced` with the seconds left, and
+   * the consumer requeues its event with that delay. A scope whose events were all debounced before (`retry`) and
+   * that the skip-current proof (alreadyCurrent) shows current answers `skipped` (`debounce_covered`). The pass
+   * timestamp only ever decides the delay, never coverage. Nothing is written either way. Absent: every pass exactly
+   * as before, no extra SQL.
+   */
+  debounce?: SearchIndexDebounce;
+  /**
    * SEARCH_INDEX_PREREAD_ENABLED=true: for the legacy ClickHouse whole-read path without output
    * facts, read the canonical source and scan the index before the search transaction, then apply
    * only after the source stamp is unchanged under the existing locks. Staged, streamed, adapter
@@ -220,6 +233,24 @@ export interface SearchIndexDeps {
    */
   preRead?: boolean;
 }
+
+/** The per-scope debounce of a search pass (SearchIndexDeps.debounce). */
+export interface SearchIndexDebounce {
+  /** The window, an integer from 1 to 900 (the SQS DelaySeconds maximum). */
+  seconds: number;
+  /**
+   * True only when every event of the scope is a debounced requeue (its body carries a valid `debounced_at`) whose
+   * pointer stage found the manifest unchanged. Such a scope is acknowledged (`debounce_covered`) only when the
+   * skip-current proof (alreadyCurrent: readiness, the live source set, the facts state when armed) shows it current;
+   * otherwise it is held or passed like any other.
+   */
+  retry?: boolean;
+}
+
+export const SEARCH_DEBOUNCED = "debounced";
+export const DEBOUNCE_COVERED = "debounce_covered";
+/** SQS DelaySeconds maximum, and so the widest debounce window. */
+export const SEARCH_DEBOUNCE_MAX_SECONDS = 900;
 
 /** Additive phase counters for the existing search-pass log line. Durations are wall milliseconds. */
 export interface SearchIndexPhaseMetrics {
@@ -412,6 +443,11 @@ export interface SearchIndexResult {
   skipped?: boolean;
   /** Would stream, but this invocation already streamed a scope (`streamSlot`): nothing was written, re-enqueue the event. */
   deferred?: boolean;
+  /**
+   * `debounce` only: a complete pass started less than the window ago. Nothing was read or written; re-enqueue the
+   * event after `retryAfterSeconds` (1..900), carrying `at` (the check instant) as its `debounced_at`.
+   */
+  debounced?: { retryAfterSeconds: number; at: string };
   /** Too large to index whole: no rows written, its index state marked partial. */
   partial?: boolean;
   /** Present only with `outputFacts`: fact rows inserted and deleted, and whether they are exact. */
@@ -599,6 +635,10 @@ async function captureSearchPreRead(scope: SessionScope, deps: SearchIndexDeps, 
     if (!snapshot.keys.length || layoutComponent(snapshot.canonicalId) !== scope.sessionId) return undefined;
     if (deps.skipCurrent && (await alreadyCurrent(tx, scope, snapshot, snapshot.keys.length)))
       return { manifests: snapshot.keys.length, rows: 0, inserted: 0, deleted: 0, complete: true, skipped: true, reasons: [ALREADY_CURRENT] };
+    if (deps.debounce) {
+      const held = await debouncedResult(tx, scope, snapshot, snapshot.keys.length, deps.debounce, deps.skipCurrent === true);
+      if (held) return held;
+    }
     const { rows: siblings } = await tx.query<{ manifest_key: string }>(`SELECT manifest_key FROM sessions.session_index
       WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND coalesce(canonical_session_id,session_id)=$4 AND deleted_at IS NULL ORDER BY session_id,machine_id`,
       [scope.orgId, scope.workspaceId, scope.harness, snapshot.canonicalId]);
@@ -620,6 +660,7 @@ async function captureSearchPreRead(scope: SessionScope, deps: SearchIndexDeps, 
 }
 
 export async function indexSearchScope(scope: SessionScope, deps: SearchIndexDeps): Promise<SearchIndexResult> {
+  if (deps.debounce) assertSearchDebounce(deps.debounce);
   // These paths need their existing transaction-bound service/facts/stream contracts. The flag is
   // accepted but deliberately leaves them on the byte-identical base path.
   if (!deps.preRead || !deps.ch || deps.adapter || deps.staged || deps.stream || deps.outputFacts || deps.outputFactsStore) {
@@ -655,6 +696,9 @@ async function indexSearchScopeBase(scope: SessionScope, deps: SearchIndexDeps, 
   // The skip checks the facts state only for the ClickHouse facts (outputFactsComplete); a Postgres facts
   // store would be skipped with its facts unchecked.
   if (deps.skipCurrent && deps.outputFactsStore) throw new Error("skip current: not supported with the Postgres output facts store");
+  // The covered answer checks the facts state the same way, so the same refusal; and a window SQS cannot delay.
+  if (deps.debounce && deps.outputFactsStore) throw new Error("search debounce: not supported with the Postgres output facts store");
+  if (deps.debounce) assertSearchDebounce(deps.debounce);
   const limits = { ...SEARCH_INDEX_DEFAULT_LIMITS, ...deps.limits };
   const now = deps.now ?? (() => new Date());
   // Staged (SEARCH_INDEX_STAGED_RECONCILE_ENABLED, adapter binding): a scope that would stream
@@ -744,6 +788,11 @@ async function indexSearchScopeBase(scope: SessionScope, deps: SearchIndexDeps, 
     // mismatch, alias still live, erase), before any object read or index query.
     if (deps.skipCurrent && (await alreadyCurrent(tx, scope, pointerSnapshot, keys.length, deps.outputFacts ? deps.ch : undefined)))
       return { manifests: keys.length, rows: 0, inserted: 0, deleted: 0, complete: true, skipped: true, reasons: [ALREADY_CURRENT] };
+    // SEARCH_INDEX_DEBOUNCE_SECONDS: at the same point, after the skip (a current scope is done, not held).
+    if (deps.debounce) {
+      const held = await debouncedResult(tx, scope, pointerSnapshot, keys.length, deps.debounce, deps.skipCurrent === true, deps.outputFacts ? deps.ch : undefined);
+      if (held) return held;
+    }
     const fromMs = prepared?.fromMs ?? await io.fromMs(at);
     const s3 = prepared?.s3 ?? await measurePhase(deps.metrics, "sourceReadMs", () =>
       readCanonicalScope(scope, siblingKeys, { ...deps, decompress: deps.decompress ?? defaultDecompress }, limits, version, pointerSnapshot.canonicalId));
@@ -1382,6 +1431,83 @@ export async function alreadyCurrent(
   if (rows[0]?.current !== true) return false;
   if (!factsCh) return true;
   return outputFactsComplete(factsCh, { orgId: scope.orgId, workspaceId: scope.workspaceId, harness: scope.harness, sessionId: snapshot.canonicalId });
+}
+
+function assertSearchDebounce(d: SearchIndexDebounce): void {
+  if (!Number.isSafeInteger(d.seconds) || d.seconds < 1 || d.seconds > SEARCH_DEBOUNCE_MAX_SECONDS)
+    throw new Error("search debounce: seconds must be an integer from 1 to 900");
+  if (d.retry !== undefined && typeof d.retry !== "boolean") throw new Error("search debounce: retry must be a boolean");
+}
+
+export type SearchDebounceDecision =
+  | { kind: "run" }
+  | { kind: "covered" }
+  | { kind: "hold"; retryAfterSeconds: number; at: string };
+
+/**
+ * The debounce of one scope, under its search and canonical locks, from the session directory row of the canonical
+ * id (picked as alreadyCurrent picks it). `event_projected_at` is written (now(), the pass transaction's start) only
+ * by writeDirectoryEvents of a COMPLETE pass; a pointer change leaves it, a tombstone clears it. It is compared with
+ * the database's own clock only, and it only ever decides the delay. In this order:
+ *   - run: the last pass is stamped after the database clock (only a clock stepped back can produce that): its
+ *     timestamp cannot be trusted, so no decision is taken on it, coverage included;
+ *   - covered: `retry` (every event is a debounced requeue with its pointer unchanged) and the scope is proven
+ *     current by alreadyCurrent (readiness, the live source set, and the facts state when armed). Not re-run when
+ *     skip-current already ran it (`currentChecked`): it was false, or the pass would have been skipped already;
+ *   - hold: a complete pass started less than `seconds` ago: retry after the rest of the window, rounded up, 1 to
+ *     `seconds`;
+ *   - run: anything else (no directory row, a tombstoned one, no complete pass yet, the window over).
+ * No pass can be running while this runs (the locks are held).
+ */
+export async function searchDebounce(
+  tx: SqlExecutor,
+  scope: SessionScope,
+  snapshot: { canonicalId: string },
+  liveKeys: number,
+  debounce: SearchIndexDebounce,
+  currentChecked: boolean,
+  factsCh?: ClickHouseClient,
+): Promise<SearchDebounceDecision> {
+  const { rows } = await tx.query<{ at: string; remaining: number | string | null }>(
+    `SELECT to_char(c.now AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS at,
+            ceil(extract(epoch FROM d.event_projected_at - c.now) + $6::integer)::integer AS remaining
+       FROM (SELECT clock_timestamp() AS now) c
+       LEFT JOIN LATERAL (
+         SELECT d.event_projected_at FROM (
+           SELECT d.deleted_at, d.event_projected_at FROM sessions.session_directory d
+            WHERE d.org_id=$1 AND d.workspace_id=$2 AND d.harness=$3 AND d.session_id IN ($4,$5)
+            ORDER BY (d.session_id=$4) DESC LIMIT 1
+         ) d WHERE d.deleted_at IS NULL
+       ) d ON true`,
+    [scope.orgId, scope.workspaceId, scope.harness, snapshot.canonicalId, scope.sessionId, debounce.seconds],
+  );
+  const row = rows[0];
+  if (!row || typeof row.at !== "string" || !validDebounceMark(row.at)) throw new Error("search debounce: the database clock is unreadable");
+  const remaining = row.remaining === null ? 0 : Number(row.remaining);
+  // Above the window: the last pass is stamped after this clock. Untrusted: decide nothing on it, run.
+  if (!Number.isFinite(remaining) || remaining > debounce.seconds) return { kind: "run" };
+  if (debounce.retry === true && !currentChecked && (await alreadyCurrent(tx, scope, snapshot, liveKeys, factsCh))) return { kind: "covered" };
+  if (remaining <= 0) return { kind: "run" };
+  return { kind: "hold", retryAfterSeconds: Math.max(1, Math.ceil(remaining)), at: row.at };
+}
+
+async function debouncedResult(
+  tx: SqlExecutor,
+  scope: SessionScope,
+  snapshot: { canonicalId: string },
+  liveKeys: number,
+  debounce: SearchIndexDebounce,
+  currentChecked: boolean,
+  factsCh?: ClickHouseClient,
+): Promise<SearchIndexResult | undefined> {
+  if (liveKeys === 0) return undefined;
+  const decision = await searchDebounce(tx, scope, snapshot, liveKeys, debounce, currentChecked, factsCh);
+  if (decision.kind === "covered")
+    return { manifests: liveKeys, rows: 0, inserted: 0, deleted: 0, complete: true, skipped: true, reasons: [DEBOUNCE_COVERED] };
+  if (decision.kind === "hold")
+    return { manifests: liveKeys, rows: 0, inserted: 0, deleted: 0, complete: false,
+      debounced: { retryAfterSeconds: decision.retryAfterSeconds, at: decision.at }, reasons: [SEARCH_DEBOUNCED] };
+  return undefined;
 }
 
 /** The streaming reader's keepalive interval: a third of the consumer pool's 60 s idle timeout. */

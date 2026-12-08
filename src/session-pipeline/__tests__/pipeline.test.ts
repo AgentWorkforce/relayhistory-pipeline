@@ -1621,6 +1621,40 @@ describe("latency fields (s3_event_age_ms, event_age_ms, queue_origin) on the po
     }
   });
 
+  test("search debounce: the debounced requeue carries the oldest upload time AND the mark, its line the lag fields; a marked busy retry carries both again", async () => {
+    const key = await one();
+    const MARK = "2026-11-01T10:00:30.123456Z";
+    const calls: unknown[][] = [];
+    const { deps } = consumer(() => [key], () => T0 + 9_000);
+    const debounced: ConsumerDeps = { ...deps, searchDebounceSeconds: 300, requeue: async (...args) => void calls.push(args) };
+    const spy = spyOn(searchIndexModule, "indexSearchScope").mockResolvedValue({
+      manifests: 1, rows: 0, inserted: 0, deleted: 0, complete: false, debounced: { retryAfterSeconds: 240, at: MARK }, reasons: ["debounced"],
+    });
+    try {
+      const lines = await captured(() => processBatch([msg("m1", put(key, "01"), T0 + 4_000)], debounced));
+      expect(calls).toEqual([[key, AT, undefined, { delaySeconds: 240, debouncedAt: MARK }]]);
+      const line = lines.find((l) => l.message === "search index debounced")!;
+      expect(line.remaining_s).toBe(240);
+      expect(lagOf(line)).toEqual({ s3_event_age_ms: 9_000, event_age_ms: 5_000, queue_origin: "s3" });
+      // The retry comes back marked with the time, its pointer unchanged (the fake upsert always applies, so the
+      // pointer stage's answer is pinned), and finds the scope busy: it goes back with both again.
+      const original = pointerModule.indexPointer;
+      const pointerSpy = spyOn(pointerModule, "indexPointer").mockImplementation((async (...a: Parameters<typeof original>) =>
+        ({ ...(await original(...a)), status: "unchanged" })) as never);
+      spy.mockResolvedValue({ manifests: 1, rows: 0, inserted: 0, deleted: 0, complete: false, busy: true, reasons: [] });
+      calls.length = 0;
+      try {
+        await captured(() => processBatch([msg("m2", requeueBody(key, AT, undefined, MARK), T0 + 8_000)], debounced));
+      } finally {
+        pointerSpy.mockRestore();
+      }
+      expect(spy.mock.calls.at(-1)![1].debounce).toEqual({ seconds: 300, retry: true });
+      expect(calls).toEqual([[key, AT, undefined, { debouncedAt: MARK }]]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   test("the carried upload time never reaches the pointer stage: indexPointer gets the event without it", async () => {
     const key = await one();
     const { deps } = consumer(() => [key], () => T0 + 5_000);

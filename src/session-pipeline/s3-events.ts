@@ -13,9 +13,10 @@
  *
  * The scheduled reconcile puts `{"reconcile":{"key","etag","version"}}` bodies
  * on the same queue, so its work takes the same path, retries and DLQ. A pass
- * requeued by the consumer (search busy or stream deferred, pointer liveness
+ * requeued by the consumer (search busy, debounced or stream deferred, pointer liveness
  * changed after pre-read, buffered stage pending) puts
- * `{"reconcile":{"key","requeued":true,"oldest_event_time"?|"no_uploads"?}}` (`requeueBody`).
+ * `{"reconcile":{"key","requeued":true,"oldest_event_time"?|"no_uploads"?,"debounced_at"?}}` (`requeueBody`;
+ * `debounced_at` only on a search debounce requeue, see DEBOUNCE_AT_PATTERN).
  * The extra fields are telemetry only and never part of the event a stage reads:
  * `requeued` marks the message as the consumer's own requeue (`queue_origin`), the
  * optional `oldest_event_time` carries the oldest upload event time the requeued
@@ -65,6 +66,24 @@ export function usableEventTimeMs(at: string | undefined): number | undefined {
 export const QUEUE_ORIGINS = ["s3", "requeue", "sweep"] as const;
 export type QueueOrigin = (typeof QUEUE_ORIGINS)[number];
 
+/**
+ * A search debounce check instant as the database renders it (UTC, microseconds). The consumer's debounced requeue
+ * (SEARCH_INDEX_DEBOUNCE_SECONDS) carries it as the reconcile body's `debounced_at`; anything that is not a real UTC
+ * calendar instant in exactly this shape (validDebounceMark) is ignored, so the event counts as a fresh one.
+ */
+export const DEBOUNCE_AT_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})\.\d{6}Z$/;
+
+/** The shape AND a real UTC calendar date and time (no Feb 30, hour 24, second 60): an invalid one counts as absent. */
+export function validDebounceMark(value: string): boolean {
+  const m = DEBOUNCE_AT_PATTERN.exec(value);
+  if (!m) return false;
+  const [y, mo, d, h, mi, sec] = m.slice(1).map(Number) as [number, number, number, number, number, number];
+  if (y < 1 || mo < 1 || mo > 12 || d < 1 || h > 23 || mi > 59 || sec > 59) return false;
+  const t = new Date(0);
+  t.setUTCFullYear(y, mo - 1, d);
+  return t.getUTCFullYear() === y && t.getUTCMonth() === mo - 1 && t.getUTCDate() === d;
+}
+
 interface S3Record {
   eventSource?: unknown;
   eventName?: unknown;
@@ -85,6 +104,8 @@ export interface LandedEvent extends ObjectLanded {
   oldestEventTime?: string;
   /** A requeued reconcile body's `no_uploads` marker: the pass it stands for covered no upload. Telemetry only, stripped likewise. */
   noUploads?: true;
+  /** A reconcile body the search debounce requeued: its check instant (validDebounceMark). Absent on every other event. */
+  debouncedAt?: string;
 }
 
 export type ParsedBody =
@@ -137,7 +158,7 @@ export function parseQueueBody(body: string, provider: StorageProvider = "s3"): 
   const v = value as Record<string, unknown>;
   if (v.Event === "s3:TestEvent") return { kind: "test" };
   const reconcile = v[RECONCILE_BODY_KEY] as
-    | { key?: unknown; etag?: unknown; version?: unknown; [OLDEST_EVENT_TIME_FIELD]?: unknown; [REQUEUED_FIELD]?: unknown; [NO_UPLOADS_FIELD]?: unknown }
+    | { key?: unknown; etag?: unknown; version?: unknown; [OLDEST_EVENT_TIME_FIELD]?: unknown; [REQUEUED_FIELD]?: unknown; [NO_UPLOADS_FIELD]?: unknown; debounced_at?: unknown }
     | undefined;
   if (reconcile && typeof reconcile === "object") {
     if (typeof reconcile.key !== "string" || !reconcile.key) return { kind: "invalid" };
@@ -155,6 +176,7 @@ export function parseQueueBody(body: string, provider: StorageProvider = "s3"): 
           ...(typeof reconcile.version === "string" && reconcile.version ? { version: reconcile.version } : {}),
           ...(oldestEventTime ? { oldestEventTime } : {}),
           ...(noUploads ? { noUploads: true as const } : {}),
+          ...(typeof reconcile.debounced_at === "string" && validDebounceMark(reconcile.debounced_at) ? { debouncedAt: reconcile.debounced_at } : {}),
         },
       ],
       // A requeue written before the marker existed is still a requeue when it carries a time.
@@ -172,11 +194,12 @@ export function parseQueueBody(body: string, provider: StorageProvider = "s3"): 
 
 /**
  * The body of a requeued pass: the manifest key (all a stage reads), the `requeued` marker, and
- * `oldest_event_time` when the carried time is known, else `no_uploads` when the pass covered no upload.
+ * `oldest_event_time` when the carried time is known, else `no_uploads` when the pass covered no upload;
+ * then the search debounce's `debounced_at` mark when given (validDebounceMark).
  */
-export function requeueBody(manifestKey: string, oldestEventTime?: string, noUploads?: boolean): string {
+export function requeueBody(manifestKey: string, oldestEventTime?: string, noUploads?: boolean, debouncedAt?: string): string {
   const carry = oldestEventTime ? { [OLDEST_EVENT_TIME_FIELD]: oldestEventTime } : noUploads === true ? { [NO_UPLOADS_FIELD]: true } : {};
-  return JSON.stringify({ [RECONCILE_BODY_KEY]: { key: manifestKey, [REQUEUED_FIELD]: true, ...carry } });
+  return JSON.stringify({ [RECONCILE_BODY_KEY]: { key: manifestKey, [REQUEUED_FIELD]: true, ...carry, ...(debouncedAt ? { debounced_at: debouncedAt } : {}) } });
 }
 
 /** S3 sequencers order events for one key: longer is later, then lexical. */
