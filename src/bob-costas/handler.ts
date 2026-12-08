@@ -650,10 +650,26 @@ export function bobCostasHandler(
           key,
           record,
           current,
+          // An object of this revision holding another completion. This delivery replaces it when its own pre-read
+          // named those bytes: it read that summary and chose to supersede it (a regeneration; a current row is
+          // otherwise skipped before any build). Otherwise a committed pointer naming them is a same-revision
+          // winner that published after this delivery's pre-read: it is kept, and this delivery writes nothing.
+          // Replacing it could leave the winner's pointer on bytes that no longer exist if this upsert then
+          // failed. Only an orphan (no pointer, or one naming other bytes) is replaced. The read runs only in this
+          // case, so every other path's queries are unchanged.
+          mayReplace: async (storedSha256) => {
+            if (row && Number(row.revision) === m.revision && row.object_sha256 === storedSha256) return true;
+            const live = (await client.query<{ status: string; object_key: string | null; object_sha256: string | null }>(
+              `SELECT status, object_key, object_sha256 FROM sessions.session_summaries
+                WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
+              [...pk, kind],
+            )).rows[0];
+            return !(live?.status === "ready" && live.object_key === String(key) && live.object_sha256 === storedSha256);
+          },
         });
         if (written.outcome !== "written") {
           await client.query("ROLLBACK");
-          return { status: "skipped", reason: "stale_revision" };
+          return { status: "skipped", reason: written.outcome === "live" ? "summary_current" : "stale_revision" };
         }
         published = { sha256: written.sha256, keyId: written.keyId };
       } else {
