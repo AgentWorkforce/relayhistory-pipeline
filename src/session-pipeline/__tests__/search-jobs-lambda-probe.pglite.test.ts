@@ -9,10 +9,12 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { PGlite } from "@electric-sql/pglite";
 import type { HoopDb } from "../../shared/db.ts";
+import { SCOPE as STREAM_SCOPE, T0, direct, exportStreamScope } from "../../session-read-api/__tests__/stream-fixture.ts";
 import { createPipelineLambdaHandler, drainSearchJobs, lambdaEnv, type Runtime } from "../lambda.ts";
 import type { SearchIndexDeps } from "../search-index.ts";
 import { enqueueSearchWake, searchWorkKey, type SearchWakeMessage } from "../search-jobs.ts";
 import { clonedReplayDatabase, closeReplayTemplate, warmReplayTemplate } from "./replay-fixture.ts";
+import { hostedRig } from "./search-index-hosted-harness.ts";
 
 const cleanup: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const c of cleanup.splice(0).reverse()) await c(); });
@@ -74,6 +76,138 @@ describe("drainSearchJobs: ordinary capacity is K passes; a probe is extra", () 
 });
 
 describe("the real handler: SQS invocations that never reach the probe step, and the scheduled probe-first path", () => {
+  test("a projection error may durably retry or park, but neither outcome records catch-up health", async () => {
+    process.env.SEARCH_JOBS_ENABLED = "1";
+    const BASE = {
+      AWS_REGION: "us-east-1", PIPELINE_RAW_S3_BUCKET: "bucket", PIPELINE_KEY_PREFIX: "96bulls", PIPELINE_ORG_FROM_PREFIX: "true",
+      SESSION_PIPELINE_SECRET_ARN: "arn", SESSION_PIPELINE_QUEUE_URL: "https://sqs",
+    };
+    for (const scenario of [
+      { sessionId: "projection-retry", attempts: 0, jobs: 1, letters: 0 },
+      { sessionId: "projection-park", attempts: 11, jobs: 0, letters: 1 },
+    ]) {
+      const { pg } = await db();
+      const message = wake(scenario.sessionId);
+      await enqueueSearchWake(pg, message);
+      await pg.query(
+        "UPDATE sessions.pipeline_jobs SET attempts=$2 WHERE stage='search-index' AND work_key=$1",
+        [message.workKey, scenario.attempts],
+      );
+      await pg.exec("DELETE FROM sessions.work_group_evidence_catch_up_health");
+      const search = {
+        transact: async () => { throw new Error("synthetic projection failure"); },
+      } as unknown as SearchIndexDeps;
+      const hoop = { query: (text: string, params?: unknown[]) => pg.query(text, params), end: async () => {},
+        pool: { connect: async () => ({ query: (text: string, params?: unknown[]) => pg.query(text, params), release() {} }) } } as unknown as HoopDb;
+      const rt = {
+        env: lambdaEnv({ ...BASE, SEARCH_INDEX_ENABLED: "1", SEARCH_JOBS_ENABLED: "1", SEARCH_JOBS_CLAIM: "1",
+          SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED: "true" }),
+        deps: { pointer: { db: hoop, reader: { provider: "s3" } }, search },
+      } as unknown as Runtime;
+      const handler = createPipelineLambdaHandler({ loadRuntime: async () => rt });
+
+      // Retrying or parking the failed pass is successful queue accounting, so
+      // the invocation stays successful; it is not proof of a healthy drain.
+      expect(await handler(
+        { searchJobs: true } as never,
+        { getRemainingTimeInMillis: () => 300_000 } as never,
+      )).toEqual({ ok: true });
+      expect((await pg.query<{ jobs: number; letters: number; health: number }>(
+        `SELECT (SELECT count(*)::int FROM sessions.pipeline_jobs WHERE stage='search-index') AS jobs,
+                (SELECT count(*)::int FROM sessions.pipeline_dead_letters WHERE stage='search-index') AS letters,
+                (SELECT count(*)::int FROM sessions.work_group_evidence_catch_up_health) AS health`,
+      )).rows).toEqual([{ jobs: scenario.jobs, letters: scenario.letters, health: 0 }]);
+    }
+  }, 120_000);
+
+  test("an incomplete manifest read may durably retry, but it does not record catch-up health", async () => {
+    process.env.SEARCH_JOBS_ENABLED = "1";
+    const BASE = {
+      AWS_REGION: "us-east-1", PIPELINE_RAW_S3_BUCKET: "bucket", PIPELINE_KEY_PREFIX: "96bulls", PIPELINE_ORG_FROM_PREFIX: "true",
+      SESSION_PIPELINE_SECRET_ARN: "arn", SESSION_PIPELINE_QUEUE_URL: "https://sqs",
+    };
+    const source = await exportStreamScope([direct("machine:0", "held-manifest", T0 + 1_000)]);
+    cleanup.push(source.dispose);
+    const rig = await hostedRig(source, cleanup);
+    const baseSearch = rig.search();
+    const missingReader = { ...baseSearch.reader, read: async () => null };
+
+    // The normal pointer path publishes a live scope, while its search pass
+    // remains incomplete because the manifest is unavailable.
+    expect((await rig.tick({ reader: missingReader })).batchItemFailures).toEqual([]);
+    const directory = (await rig.db.pg.query<{ epoch: string }>(
+      `SELECT event_projection_epoch::text AS epoch FROM sessions.session_directory
+        WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4`,
+      [STREAM_SCOPE.orgId, STREAM_SCOPE.workspaceId, STREAM_SCOPE.harness, source.canonicalId],
+    )).rows[0]!;
+    const heldScope = { ...STREAM_SCOPE, sessionId: source.canonicalId };
+    const message: SearchWakeMessage = {
+      v: 1, stage: "search-index", ctx: { traceId: crypto.randomUUID(), ...heldScope },
+      workKey: searchWorkKey(heldScope), revision: 1,
+      payload: { epoch: Number(directory.epoch), clock: { source: "pointer", at: new Date(T0 + 1_000).toISOString() } },
+    };
+    await enqueueSearchWake(rig.db.pg, message);
+    await rig.db.pg.exec("DELETE FROM sessions.work_group_evidence_catch_up_health");
+
+    const hoop = { query: (text: string, params?: unknown[]) => rig.db.pg.query(text, params), end: async () => {},
+      pool: { connect: async () => ({ query: (text: string, params?: unknown[]) => rig.db.pg.query(text, params), release() {} }) } } as unknown as HoopDb;
+    const rt = {
+      env: lambdaEnv({ ...BASE, SEARCH_INDEX_ENABLED: "1", SEARCH_JOBS_ENABLED: "1", SEARCH_JOBS_CLAIM: "1",
+        SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED: "true" }),
+      deps: { pointer: { db: hoop, reader: source.reader }, search: rig.search({ reader: missingReader }) },
+    } as unknown as Runtime;
+    const handler = createPipelineLambdaHandler({ loadRuntime: async () => rt });
+
+    expect(await handler(
+      { searchJobs: true } as never,
+      { getRemainingTimeInMillis: () => 300_000 } as never,
+    )).toEqual({ ok: true });
+    expect((await rig.db.pg.query<{ jobs: number; health: number }>(
+      `SELECT (SELECT count(*)::int FROM sessions.pipeline_jobs WHERE stage='search-index') AS jobs,
+              (SELECT count(*)::int FROM sessions.work_group_evidence_catch_up_health) AS health`,
+    )).rows).toEqual([{ jobs: 1, health: 0 }]);
+  }, 120_000);
+
+  test("a lost settlement preserves the leased job but does not record catch-up health", async () => {
+    process.env.SEARCH_JOBS_ENABLED = "1";
+    const BASE = {
+      AWS_REGION: "us-east-1", PIPELINE_RAW_S3_BUCKET: "bucket", PIPELINE_KEY_PREFIX: "96bulls", PIPELINE_ORG_FROM_PREFIX: "true",
+      SESSION_PIPELINE_SECRET_ARN: "arn", SESSION_PIPELINE_QUEUE_URL: "https://sqs",
+    };
+    const { pg } = await db();
+    const message = wake("lease-lost");
+    await enqueueSearchWake(pg, message);
+    await pg.exec("DELETE FROM sessions.work_group_evidence_catch_up_health");
+    const search = {
+      transact: async <T>(work: (tx: PGlite) => Promise<T>) => {
+        const result = await pg.transaction((tx) => work(tx as never));
+        // Expire the server-owned receipt after the pass but before settlement.
+        // settle_search_job_v1 must refuse it without turning that refusal into
+        // evidence that the deployed drain is healthy.
+        await pg.exec("UPDATE sessions.search_job_claims SET lease_until=clock_timestamp()-interval '1 second'");
+        return result;
+      },
+    } as unknown as SearchIndexDeps;
+    const hoop = { query: (text: string, params?: unknown[]) => pg.query(text, params), end: async () => {},
+      pool: { connect: async () => ({ query: (text: string, params?: unknown[]) => pg.query(text, params), release() {} }) } } as unknown as HoopDb;
+    const rt = {
+      env: lambdaEnv({ ...BASE, SEARCH_INDEX_ENABLED: "1", SEARCH_JOBS_ENABLED: "1", SEARCH_JOBS_CLAIM: "1",
+        SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED: "true" }),
+      deps: { pointer: { db: hoop, reader: { provider: "s3" } }, search },
+    } as unknown as Runtime;
+    const handler = createPipelineLambdaHandler({ loadRuntime: async () => rt });
+
+    expect(await handler(
+      { searchJobs: true } as never,
+      { getRemainingTimeInMillis: () => 300_000 } as never,
+    )).toEqual({ ok: true });
+    expect((await pg.query<{ jobs: number; claims: number; health: number }>(
+      `SELECT (SELECT count(*)::int FROM sessions.pipeline_jobs WHERE stage='search-index') AS jobs,
+              (SELECT count(*)::int FROM sessions.search_job_claims) AS claims,
+              (SELECT count(*)::int FROM sessions.work_group_evidence_catch_up_health) AS health`,
+    )).rows).toEqual([{ jobs: 1, claims: 1, health: 0 }]);
+  }, 120_000);
+
   test("continuous ordinary backlog and low remaining time: every SQS invocation completes K ordinary passes; the held scope recovers through the scheduled invocation", async () => {
     const { pg, search, counts } = await db();
     process.env.SEARCH_JOBS_ENABLED = "1";

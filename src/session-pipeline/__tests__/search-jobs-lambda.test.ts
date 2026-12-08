@@ -16,13 +16,20 @@ const BASE = {
 const SECRET = JSON.stringify({ hoopdb_url: "postgresql://synthetic.invalid/fixture", clickhouse: { url: "https://ch.invalid", user: "u", password: "p", database: "d" } });
 
 /** Every statement any path sends, through the pool and through transactions. */
-function recordingDb(opts: { catchUpError?: string } = {}) {
+function recordingDb(opts: {
+  catchUpError?: string;
+  probeError?: string;
+  catchUpSummary?: { visited: number; enqueued: number; skipped: number };
+} = {}) {
   const sql: string[] = [];
   const tx: SqlExecutor = { async query<R>(text: string) {
     sql.push(text);
-    if (opts.catchUpError && text.includes("work_group_evidence_catch_up_v1"))
+    if (opts.catchUpError && text.includes("work_group_evidence_catch_up_run_v1"))
       throw Object.assign(new Error("catch-up failed"), { code: opts.catchUpError });
-    return { rows: (text.includes("work_group_evidence_catch_up_v1") ? [{ visited: 2, enqueued: 2, skipped: 0 }] : []) as R[] };
+    if (opts.probeError && text.includes("claim_search_probe_v1"))
+      throw Object.assign(new Error("probe failed"), { code: opts.probeError });
+    return { rows: (text.includes("work_group_evidence_catch_up_run_v1")
+      ? [opts.catchUpSummary ?? { visited: 2, enqueued: 2, skipped: 0 }] : []) as R[] };
   } };
   const client = {
     query: async (text: string, params?: unknown[]) => tx.query(text, params),
@@ -127,7 +134,7 @@ describe("flags on: the stage-specific loop", () => {
     expect(claims()).toHaveLength(1);
     expect(await handler({ searchJobs: true } as never, context as never)).toEqual({ ok: true });
     expect(claims()).toHaveLength(2);
-    const catchUps = () => sql.filter((s) => s.includes("work_group_evidence_catch_up_v1"));
+    const catchUps = () => sql.filter((s) => s.includes("work_group_evidence_catch_up_run_v1"));
     expect(catchUps()).toHaveLength(1);
     expect(sql.findLastIndex((s) => s.includes("claim_search_jobs_v1("))).toBeLessThan(sql.indexOf(catchUps()[0]!));
     expect(sql.indexOf("SET LOCAL statement_timeout = '15s'")).toBeLessThan(sql.indexOf(catchUps()[0]!));
@@ -149,13 +156,46 @@ describe("flags on: the stage-specific loop", () => {
 
     expect(await handler({ searchJobs: true } as never, { getRemainingTimeInMillis: () => 300_000 } as never))
       .toEqual({ ok: false });
-    const catchUp = sql.findIndex((s) => s.includes("work_group_evidence_catch_up_v1"));
+    const catchUp = sql.findIndex((s) => s.includes("work_group_evidence_catch_up_run_v1"));
     const probe = sql.findIndex((s) => s.includes("claim_search_probe_v1"));
     const claim = sql.findIndex((s) => s.includes("claim_search_jobs_v1"));
     expect(catchUp).toBeGreaterThan(probe);
     expect(catchUp).toBeGreaterThan(claim);
     expect(sql).toContain("SET LOCAL statement_timeout = '15s'");
     expect(sql).toContain("ROLLBACK");
+  });
+
+  test("an idle successful drain may record all-skipped catch-up health", async () => {
+    process.env.SEARCH_JOBS_ENABLED = "1";
+    process.env.SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED = "true";
+    const { sql, db, transact } = recordingDb({
+      catchUpSummary: { visited: 2, enqueued: 0, skipped: 2 },
+    });
+    const rt = {
+      env: lambdaEnv({ ...BASE, SEARCH_INDEX_ENABLED: "1", SEARCH_JOBS_ENABLED: "1", SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED: "true" }),
+      deps: { pointer: { db, reader: { provider: "s3" } }, search: { transact } },
+    } as unknown as Runtime;
+    const handler = createPipelineLambdaHandler({ loadRuntime: async () => rt });
+
+    expect(await handler({ searchJobs: true } as never, { getRemainingTimeInMillis: () => 300_000 } as never))
+      .toEqual({ ok: true });
+    expect(sql.filter((text) => text.includes("work_group_evidence_catch_up_run_v1"))).toHaveLength(1);
+  });
+
+  test("an ordinary probe failure records no catch-up health", async () => {
+    process.env.SEARCH_JOBS_ENABLED = "1";
+    process.env.SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED = "true";
+    const { sql, db, transact } = recordingDb({ probeError: "42501" });
+    const rt = {
+      env: lambdaEnv({ ...BASE, SEARCH_INDEX_ENABLED: "1", SEARCH_JOBS_ENABLED: "1", SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED: "true" }),
+      deps: { pointer: { db, reader: { provider: "s3" } }, search: { transact } },
+    } as unknown as Runtime;
+    const handler = createPipelineLambdaHandler({ loadRuntime: async () => rt });
+
+    expect(await handler({ searchJobs: true } as never, { getRemainingTimeInMillis: () => 300_000 } as never))
+      .toEqual({ ok: false });
+    expect(sql.some((text) => text.includes("claim_search_probe_v1"))).toBe(true);
+    expect(sql.some((text) => text.includes("work_group_evidence_catch_up_run_v1"))).toBe(false);
   });
 
   test("a near-deadline invocation drains first and does not start catch-up after the reserve is crossed", async () => {
@@ -174,6 +214,6 @@ describe("flags on: the stage-specific loop", () => {
     } as never)).toEqual({ ok: true });
     expect(sql.some((s) => s.includes("claim_search_probe_v1"))).toBe(true);
     expect(sql.some((s) => s.includes("claim_search_jobs_v1"))).toBe(true);
-    expect(sql.some((s) => s.includes("work_group_evidence_catch_up_v1"))).toBe(false);
+    expect(sql.some((s) => s.includes("work_group_evidence_catch_up_run_v1"))).toBe(false);
   });
 });
