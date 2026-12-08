@@ -21,8 +21,8 @@
  * gate's step output t (FULL's created_at minus the margin; backlogOpsRevisionsSince), passes it as
  * --revisions-since-ms, and refuses unless every bound catch-up receipt recorded the same t (it bound the same FULL).
  *
- * Every S3 tool child (not presence-dry) also gets INGEST_LEDGER_HOME_GUARD=on, always (the export never reads the marker,
- * so it has no effect there); the backfill and the drain also get INGEST_LEDGER_BUCKET /
+ * Every S3 tool child (not presence-dry or admission-quiet-dry, which read no S3) also gets INGEST_LEDGER_HOME_GUARD=on,
+ * always (the export never reads the marker, so it has no effect there); the backfill and the drain also get INGEST_LEDGER_BUCKET /
  * INGEST_LEDGER_REGION from the protected variables BACKLOG_OPS_LEDGER_BUCKET / BACKLOG_OPS_LEDGER_REGION when set
  * (backlogOpsLedgerEnv; docs/ledger-relocation.md): a relocated ledger is written in its own bucket, and a run without
  * those variables refuses (ledger_home_moved) rather than writing the Locker bucket's stale copy. The receipt records
@@ -35,6 +35,12 @@
  * records their hash (`no_head_parity`, only when set). Before any credential, an export-execute refuses unless its DRY
  * recorded the same hash, and a drain-execute unless its EXPORT recorded the hash of its own environment's values
  * (refusal only: the drain tool gets neither value and is unchanged).
+ *
+ * admission-quiet-dry (dry only) also reads the stop deploy's window, the gate's step outputs
+ * BACKLOG_OPS_STOP_RUN_CREATED_MS / _UPDATED_MS / _SHA (backlogOpsStopWindow; never inputs), and the stop deploy's live
+ * readback the workflow downloaded to $RUNNER_TEMP/backlog-ops-bound/stop, and derives stop_at from the readback's
+ * createdOn inside that window (backlogOpsStopAtFromReadback), before any credential. stop_at reaches the tool as
+ * --stop-at-ms; the tool gets only {"dbUrl": ...} on stdin, no S3 variable and no ledger guard (it reads no S3).
  *
  * The child's single stdout summary line becomes a counts-only receipt (any non-code string refuses it), written to
  * $RUNNER_TEMP/backlog-ops-out and echoed to the log. The step's exit code is the tool's.
@@ -64,7 +70,10 @@ import {
   backlogOpsRole,
   backlogOpsScope,
   backlogOpsSessionName,
+  backlogOpsStopAtFromReadback,
+  backlogOpsStopWindow,
   backlogOpsTarget,
+  BACKLOG_OPS_STOP_READBACK_FILE,
   backlogOpsToolArgs,
   checkBoundReceipt,
   checkRefreshFingerprint,
@@ -89,6 +98,8 @@ export function backlogOpsPaths(env: Record<string, string | undefined>) {
   return {
     bound: (kind: string) => join(temp, "backlog-ops-bound", kind, BACKLOG_OPS_RECEIPT_FILE),
     receipt: join(temp, "backlog-ops-out", BACKLOG_OPS_RECEIPT_FILE),
+    /** admission-quiet-dry: the stop deploy's live readback, downloaded by the workflow (never a receipt of this workflow). */
+    stopReadback: join(temp, "backlog-ops-bound", "stop", BACKLOG_OPS_STOP_READBACK_FILE),
   };
 }
 
@@ -106,13 +117,14 @@ export function backlogOpsChildSpawn(
   dbUrl: string | null,
   session: string | null = null,
   marker: MarkerStdin | null = null,
+  stopAtMs: number | null = null,
 ) {
   const since = isCatchup(d.mode) ? backlogOpsRevisionsSince(env, d) : null;
   const scope = backlogOpsScope(env);
   // Path B: the export's only (the drain's binding of it is in checkBoundReceipts).
   const nhp = backlogOpsNoHeadParity(env, d, scope), exportNhp = toolOf(d.mode) === "export" ? nhp : null;
   const catchupCreated = isMarker(d.mode) ? backlogOpsCatchupCreated(env, d, backlogOpsRevisionsSince(env, d)) : null;
-  const t = backlogOpsTarget(env), spec = backlogOpsToolArgs(d, t, scope, since, exportNhp, catchupCreated);
+  const t = backlogOpsTarget(env), spec = backlogOpsToolArgs(d, t, scope, since, exportNhp, catchupCreated, stopAtMs);
   // The marker's evidence reaches the marker tool, and only it, beside the URL on stdin.
   if (isMarker(d.mode) !== (marker !== null)) refuse("backlog_ops_marker_binding");
   if (spec.needsDb !== (dbUrl !== null)) refuse("backlog_ops_db_binding");
@@ -232,6 +244,20 @@ export function backlogOpsMarkerStdin(env: Record<string, string | undefined>, d
   };
 }
 
+/**
+ * admission-quiet-dry's stop_at, before any credential: the gate's window (backlogOpsStopWindow) and the downloaded
+ * readback (backlogOpsStopAtFromReadback; missing refuses backlog_ops_stop_readback). Null for every other mode, which
+ * must see no window variable.
+ */
+export function backlogOpsStopAt(env: Record<string, string | undefined>, d: BacklogOpsDispatch, read = (p: string) => readFileSync(p, "utf8"),
+  now = Date.now()): number | null {
+  const w = backlogOpsStopWindow(env, d, now);
+  if (w === null) return null;
+  let raw: string;
+  try { raw = read(backlogOpsPaths(env).stopReadback); } catch { return refuse("backlog_ops_stop_readback"); }
+  return backlogOpsStopAtFromReadback(raw, w, now);
+}
+
 /** GitHub OIDC token (audience sts.amazonaws.com) for STS: in memory only. */
 async function oidcToken(env: Record<string, string | undefined>, fetcher: typeof fetch): Promise<string> {
   const url = env.ACTIONS_ID_TOKEN_REQUEST_URL, bearer = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
@@ -305,7 +331,10 @@ export async function backlogOpsRun(
   const catchupCreated = backlogOpsCatchupCreated(env, d, since);
   // The sweeper expectation's shape (and, for every other mode, that none was passed), before any credential.
   backlogOpsRearm(env, d);
-  const t = backlogOpsTarget(env), spec = backlogOpsToolArgs(d, t, scope, isCatchup(d.mode) ? since : null, toolOf(d.mode) === "export" ? nhp : null, catchupCreated);
+  // admission-quiet-dry's stop_at from the stop deploy's readback (and, for every other mode, no stop window), before
+  // any credential.
+  const stopAt = backlogOpsStopAt(env, d);
+  const t = backlogOpsTarget(env), spec = backlogOpsToolArgs(d, t, scope, isCatchup(d.mode) ? since : null, toolOf(d.mode) === "export" ? nhp : null, catchupCreated, stopAt);
   // The ledger target's shape, before any credential (backlog_ops_target_ledger_bucket / _region), and its receipt id.
   const ledger = backlogOpsLedgerId(d, backlogOpsLedgerTarget(env, t));
   checkBoundReceipts(env, d, undefined, since);
@@ -316,7 +345,7 @@ export async function backlogOpsRun(
   // Credentials from here on: the database URL (backfill, export, presence) and the role session.
   const dbUrl = spec.needsDb ? toolDbUrl(env.SUPABASE_MIGRATION_OWNER_URL) : null;
   const aws = await assumeRole(env, backlogOpsRole(d, t), t.region, backlogOpsSessionName(d.mode, env.GITHUB_RUN_ID!), deps.fetcher);
-  const child = backlogOpsChildSpawn(env, d, aws, dbUrl, session, marker);
+  const child = backlogOpsChildSpawn(env, d, aws, dbUrl, session, marker, stopAt);
   const { code, stdout } = await (deps.runChild ?? runChild)(child);
   let receipt;
   try { receipt = backlogOpsReceipt(d, env.GITHUB_RUN_ID!, code, stdout, scope.id, ledger, nhpId); }

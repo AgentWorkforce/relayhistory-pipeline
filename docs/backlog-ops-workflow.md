@@ -7,7 +7,9 @@ operations do not run from a laptop or a host. The tools are:
 - the accepted-stage export, `scripts/accepted-stage-export.ts`;
 - the S3 drain, `scripts/buffered-drain.ts`;
 - the per-org fence-authority marker without the W2 hold, `scripts/fence-authority-marker.ts` (the
-  [marker modes](#the-marker-without-the-hold-marker-dry-marker-execute)).
+  [marker modes](#the-marker-without-the-hold-marker-dry-marker-execute));
+- the admission-quiet proof, `scripts/admission-quiet.ts` (the
+  [admission-quiet mode](#admission-quiet-admission-quiet-dry)).
 
 See [decision 0005](decisions/0005-s3-native-upload-ledger.md), "The buffered backlog". The contract is in
 `src/session-ingest/backlog-ops.ts`, the gate in `scripts/backlog-ops-github.ts`, and the credential step in
@@ -29,6 +31,7 @@ See [decision 0005](decisions/0005-s3-native-upload-ledger.md), "The buffered ba
 | `drain-execute` | canonical layout, index, re-arm and drained markers | `DRY <drain-dry run> BACKFILL <backfill-execute run> EXPORT <export-execute run>`, or with a refresh `DRY <drain-dry run> BACKFILL <backfill-refresh-execute run> FULL <backfill-execute run> EXPORT <export-execute run>` |
 | `presence-dry` | nothing (dry only; there is no `presence-execute`) | none |
 | `verify-dry` | nothing (dry only; there is no `verify-execute`) | none |
+| `admission-quiet-dry` | nothing (dry only; there is no `admission-quiet-execute`) | `stop_deploy_run` (a deploy-private-ingest-worker run; no confirmation) |
 | `marker-dry` | nothing | `backfill_run` (the catch-up) and `full_backfill_run` (no confirmation) |
 | `marker-execute` | the per-org fence-authority markers, create-only | `DRY <marker-dry run> BACKFILL <backfill-catchup-execute run> FULL <backfill-execute run> ATTEST <scope id> worker_http_admission_off,control_mirror_on` |
 
@@ -44,6 +47,8 @@ The confirmation is exactly `<MODE uppercase> <sha> DRY <id> [BACKFILL <id>] [FU
 [Session presence (presence-dry)](#session-presence-presence-dry). So is `verify-dry`, the drain's read-only
 record-level proof, described in
 [Drain verification and recovery](#drain-verification-and-recovery-verify-dry-verify_after-rematerialize).
+`admission-quiet-dry` is the check between the admission stop and the catch-up (step 2 below), described in
+[Admission quiet (admission-quiet-dry)](#admission-quiet-admission-quiet-dry).
 
 Run them in this order, all at the same `main` commit, after the scope's Worker HTTP admission stop:
 
@@ -71,7 +76,9 @@ Per org (scope `BACKLOG_OPS_ORGS` to it), at one `main` commit:
 1. **Phase A, while the org is live:** `backfill-dry`, then `backfill-execute` (the FULL run, hours).
 2. **Stop:** stop the org's Worker HTTP admission (`INGEST_HTTP_ADMISSION_STOPPED_ORGS`), verify it took effect
    (`http_admission_stopped` log lines, no new SQL admission for the org) and wait until the Worker's admission queue
-   has drained. All within 24 hours of the FULL run's dispatch.
+   has drained. All within 24 hours of the FULL run's dispatch. Prove the drain with `admission-quiet-dry`, its
+   `stop_deploy_run` the deploy that stopped the org ([below](#admission-quiet-admission-quiet-dry)); dispatch the
+   catch-up only after it passes.
 3. **Phase B, the catch-up:** `backfill-catchup-dry` and `backfill-catchup-execute`, both with `full_backfill_run` the
    phase A run. They run all three sections: fences and ownership in full (as a refresh), the owned lazy slots in full,
    and the `ingest_record_revisions` rows updated at or after t only.
@@ -609,7 +616,8 @@ group, so a schema apply or rebind queues behind it. Use `max_objects` to keep d
 ## Credentials
 
 The **database** login is the environment secret `SUPABASE_MIGRATION_OWNER_URL`, the same one the schema release
-uses. It is passed only to the backfill, export and `presence-dry` modes; the drain needs no database. It is checked
+uses. It is passed only to the backfill, export, marker, `presence-dry` and `admission-quiet-dry` modes; the drain
+needs no database. It is checked
 against the pinned release connection and handed to the tool in one normal form (`sslmode=verify-full`). The tools
 pin TLS to the Supabase CA themselves. The URL reaches the tool only on its stdin pipe, as `{"dbUrl": …}` (for
 `presence-dry`, `{"dbUrl": …, "session": …}`). Every tool runs every page in a READ ONLY transaction.
@@ -741,6 +749,76 @@ before anything else, even while executes are dormant.
 - **Receipt.** The receipt records `"rematerialize": true` only when it is on.
 - **When to use it.** It is needed only where a drain ran on a build without materialization. Check first with
   `verify-dry` (`missing` > 0 with the stages already drained).
+
+## Admission quiet (admission-quiet-dry)
+
+**Purpose.** The read-only proof that a scope of 1 to 64 orgs has drained after its ingest-admission stop, before the
+catch-up of the direct-S3 chain (step 2 of the two-phase cutover). It replaces the manual database check; the cohort
+runner dispatches it through this workflow. It reads the owner database only, writes nothing, reads no S3 object and
+binds no run of this workflow. The tool is `scripts/admission-quiet.ts` (`src/session-ingest/admission-quiet.ts`).
+
+**Inputs.** The `admission-quiet-dry` mode, the exact `main` sha, no `confirmation`, and:
+
+- `stop_deploy_run` (required): the id of the `deploy-private-ingest-worker` run that stopped admission. It is a run
+  id, digits only; a typed time is refused (`backlog_ops_stop_deploy_run`). There is no input for the stop time.
+- `quiet_seconds` (optional): the seconds between the two reads, 300 to 1800, digits only; empty means 600
+  (`backlog_ops_quiet_seconds` otherwise).
+
+`BACKLOG_OPS_ORGS` is required and must name 1 to 64 orgs (`backlog_ops_admission_scope` when unscoped). It runs in the
+dry environment `session-schema-production` with the dry role (unused: it reads no S3), with the same database login
+and read-only setup as `presence-dry`: `default_transaction_read_only=on` on the connection and every read in a
+`REPEATABLE READ READ ONLY` transaction that checks `SHOW transaction_read_only` and always rolls back. All gates
+above apply unchanged. Both inputs are refused on every other mode.
+
+**stop_at.** The gate reads the stop deploy from the GitHub API and refuses (`backlog_ops_gate_stop_run`) unless it is
+a run of `.github/workflows/deploy-private-ingest-worker.yml` on `main`, dispatched by a pinned dispatcher, completed
+with success, under 24 hours old, and named `private-ingest deploy <its head sha>` (a deploy, never a plan). It must hold
+exactly one unexpired `private-ingest-readback` artifact (`backlog_ops_gate_stop_artifact`). A rerun attempt is
+accepted. The gate writes the run's `created_at`, `updated_at` and head sha as the recheck step's outputs
+`stop_run_created_ms`, `stop_run_updated_ms` and `stop_run_sha`; the workflow downloads the readback to
+`$RUNNER_TEMP/backlog-ops-bound/stop`. Before any credential is read, the credential step takes **stop_at** from the
+readback's `createdOn`: the creation time of the deployment whose single version took all traffic, written by
+`scripts/private-ingest-ci.ts readback` (status `PRIVATE_INGEST_LIVE_READBACK_PASS`). It refuses unless:
+
+- the readback's `sourceCommit` is the run's head sha (`backlog_ops_stop_readback_commit`);
+- `createdOn` is at or after the run's `created_at`, at or before the readback's own `at`, and `at` is within the
+  run's `updated_at` second (GitHub's run times are whole seconds; `backlog_ops_stop_readback_window`). A deploy that created no new deployment (its live
+  deployment is older than the run) is refused: bind the deploy that did;
+- the file is there and well formed (`backlog_ops_stop_readback`).
+
+The readback is public and does not list the stopped orgs, so the tool cannot prove the deploy stopped this scope;
+the data proves it instead: an org whose admission was not stopped by then shows claims after stop_at and fails.
+
+**Reads.** Read 1 runs at T0 = max(now, stop_at + 60 s); read 2 at T0 + `quiet_seconds`. Each read opens its own
+connection (none is held across the quiet window) and runs one `REPEATABLE READ READ ONLY` transaction with a 120 s
+`statement_timeout` and a 5 s `lock_timeout`, and three per-org aggregates over `sessions.ingest_batches`
+(`org_id`, `claimed_at`, `committed_at`), `sessions.ingest_buffer_outbox` and `sessions.ingest_stage_intents`
+(`org_id`, `created_at`), each org's rows by its org-leading primary key or `ingest_stage_intents_org_id_idx`. A
+timeout, a lock wait or any other database error refuses the run with a closed code (`sqlstate_<code>`,
+`admission_quiet_*` or `internal_error`). The run holds the `guarded-session-schema-production` concurrency group
+for the quiet window (up to about 31 minutes).
+
+**Verdict.** Per org, PASS only when all of these hold:
+
+| Rule | Field(s) | Fails with |
+| --- | --- | --- |
+| No batch claimed at or after stop_at (the larger count of the two reads) | `claims_after_stop` = 0 | `claim_after_stop` |
+| Every batch committed at or after stop_at was claimed before it (an in-flight finisher) | `commits_after_stop` = `inflight_finishers` | `commit_after_stop` |
+| The org's outbox rows did not change between the reads | `outbox_r1` = `outbox_r2` | `outbox_moved` |
+| The org's stage intents did not change between the reads | `stage_r1` = `stage_r2` | `stage_moved` |
+| No batch claimed in the last 24 h is still uncommitted (read 2) | `uncommitted_recent` = 0 | `uncommitted_recent` |
+
+`stale_uncommitted` (claimed more than 24 h ago, never committed) is reported and never fails. `last_activity_ms` is
+the latest claim, commit, outbox or stage time seen. The run's verdict is `pass` only when every org passes.
+
+**Receipt.** The usual counts-only receipt, with `stop_deploy_run` (the bound deploy's run id) beside `run`. Its
+summary is `{mode: "dry_run", verdict: "pass"|"fail", stop_at, quiet_seconds, read1_at, read2_at, orgs,
+org_results: {org_1..org_n}, totals}`, times in epoch ms. Each `org_<i>` is the i-th org of the sorted scope and
+carries `verdict`, `reason` (the first failing rule above, or `none`) and the fields above; `totals` sums them and
+adds `orgs_pass`, `orgs_fail` and the latest `last_activity_ms`. No org id, key or URL is ever in the receipt or a
+log line. The verdict is lowercase because receipts admit only lowercase codes. The run is green (exit 0) only on
+`verdict: "pass"`; a fail, a refusal or a missing verdict exits 1. Nothing binds an admission-quiet receipt yet
+(`backlog_ops_bound_admission_receipt`): the catch-up still runs on the operator's reading of it.
 
 ## Session presence (presence-dry)
 
