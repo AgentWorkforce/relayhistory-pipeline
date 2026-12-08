@@ -11,6 +11,12 @@
  * summary_input_incomplete, summary_input_unreadable, input_truncated, input sampling or
  * notCurrentContent; flags-off parity for those rests on handler.test.ts and
  * session-input.test.ts, which run this handler with regen off.
+ *
+ * Deliberate change (summary latency telemetry): every publish that makes a revision's summary first
+ * ready adds one "summary first ready" log line (stage, kind, summary_path, revision, upload_ts_source,
+ * ready_ts_ms; these manifests have no updated_at, so upload_ts_source is "none" and upload_ts_ms and
+ * age_ms are absent) before its "bob costas summary" line: the long and short fresh writes, the newer
+ * revision and both fallbacks. Queries, params, recorder lines, directory calls and jobs are unchanged.
  */
 import { afterEach, describe, setDefaultTimeout, setSystemTime, test } from "bun:test";
 import { join } from "node:path";

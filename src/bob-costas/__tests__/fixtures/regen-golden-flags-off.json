@@ -68,6 +68,19 @@
           "service": "96bulls",
           "deployment": "selfhost",
           "deployment_id": "local",
+          "message": "summary first ready",
+          "stage": "summary-long",
+          "kind": "long",
+          "summary_path": "dedicated",
+          "revision": 2,
+          "upload_ts_source": "none",
+          "ready_ts_ms": 1793534400000
+        },
+        {
+          "level": "info",
+          "service": "96bulls",
+          "deployment": "selfhost",
+          "deployment_id": "local",
           "message": "bob costas summary",
           "stage": "summary-long",
           "kind": "long",
@@ -171,6 +184,19 @@
           "service": "96bulls",
           "deployment": "selfhost",
           "deployment_id": "local",
+          "message": "summary first ready",
+          "stage": "summary-short",
+          "kind": "short",
+          "summary_path": "dedicated",
+          "revision": 2,
+          "upload_ts_source": "none",
+          "ready_ts_ms": 1793534400000
+        },
+        {
+          "level": "info",
+          "service": "96bulls",
+          "deployment": "selfhost",
+          "deployment_id": "local",
           "message": "bob costas summary",
           "stage": "summary-short",
           "kind": "short",
@@ -269,6 +295,19 @@
         }
       ],
       "logs": [
+        {
+          "level": "info",
+          "service": "96bulls",
+          "deployment": "selfhost",
+          "deployment_id": "local",
+          "message": "summary first ready",
+          "stage": "summary-long",
+          "kind": "long",
+          "summary_path": "dedicated",
+          "revision": 3,
+          "upload_ts_source": "none",
+          "ready_ts_ms": 1793534400000
+        },
         {
           "level": "info",
           "service": "96bulls",
@@ -395,6 +434,19 @@
           "service": "96bulls",
           "deployment": "selfhost",
           "deployment_id": "local",
+          "message": "summary first ready",
+          "stage": "summary-long",
+          "kind": "long",
+          "summary_path": "dedicated",
+          "revision": 2,
+          "upload_ts_source": "none",
+          "ready_ts_ms": 1793534400000
+        },
+        {
+          "level": "info",
+          "service": "96bulls",
+          "deployment": "selfhost",
+          "deployment_id": "local",
           "message": "bob costas summary",
           "stage": "summary-long",
           "kind": "long",
@@ -487,6 +539,19 @@
           "attempt": 0,
           "tokens_in": 0,
           "tokens_out": 0
+        },
+        {
+          "level": "info",
+          "service": "96bulls",
+          "deployment": "selfhost",
+          "deployment_id": "local",
+          "message": "summary first ready",
+          "stage": "summary-long",
+          "kind": "long",
+          "summary_path": "dedicated",
+          "revision": 2,
+          "upload_ts_source": "none",
+          "ready_ts_ms": 1793534400000
         },
         {
           "level": "info",
