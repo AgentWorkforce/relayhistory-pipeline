@@ -1654,3 +1654,31 @@ test("read retry (review HOLD acf7f509): a routed LIST settles both buckets befo
   await expect(pending).rejects.toMatchObject({ code: "transient" });
   expect([gets, counter.retries]).toEqual([1, 0]);
 });
+
+
+test("read retry (review HOLD d7dc700f): when both buckets of a routed LIST fail, a permanent error wins in either arrival order and is not retried", async () => {
+  const fast = { attempts: 5, baseMs: 200, maxMs: 5_000, sleep: async () => {} };
+  const prefix = objectKey(`${ROOT}/.admission-inbox/${ORG1}`);
+  const t503 = () => new ObjectStoreError("transient", "s3", "x", { status: 503 });
+  const p403 = () => new ObjectStoreError("unauthorized", "s3", "x", { status: 403 });
+  /** Each bucket fails on its FIRST list only, after `delay` ms; later lists succeed (so a wrongly retried 403 is swallowed). */
+  const bucket = (store: ObjectStore, err: () => Error, delay: number) => {
+    let n = 0;
+    return { calls: () => n, store: wrap(store, { list: (async (p: any, c: any) => {
+      if (++n === 1) { await new Promise((r) => setTimeout(r, delay)); throw err(); }
+      return (store as any).list(p, c);
+    }) as ObjectStore["list"] }) };
+  };
+  for (const [mainErr, mainDelay, ledgerErr, ledgerDelay] of [[t503, 0, p403, 15], [p403, 0, t503, 15], [p403, 15, t503, 0], [t503, 15, p403, 0]] as const) {
+    const m = bucket(fresh(), mainErr, mainDelay), l = bucket(fresh(), ledgerErr, ledgerDelay);
+    const counter = { retries: 0 };
+    const store = markerRetryingReadStore(ledgerRoutedStore(m.store, l.store, ROOT), fast, counter);
+    await expect(store.list(prefix)).rejects.toMatchObject({ code: "unauthorized" });
+    expect([m.calls(), l.calls(), counter.retries]).toEqual([1, 1, 0]);
+  }
+  // Both transient: retried, and the second attempt's page is returned (first-error choice unchanged among transients).
+  const m2 = bucket(fresh(), t503, 0), l2 = bucket(fresh(), t503, 5);
+  const c2 = { retries: 0 };
+  await expect(markerRetryingReadStore(ledgerRoutedStore(m2.store, l2.store, ROOT), fast, c2).list(prefix)).resolves.toMatchObject({ items: [] });
+  expect([m2.calls(), l2.calls(), c2.retries]).toEqual([2, 2, 1]);
+});
