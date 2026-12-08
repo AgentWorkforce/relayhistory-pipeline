@@ -63,7 +63,10 @@ holds only the eraser key ("sessions-prod transcript eraser").
   `started_at` and takes the older lines, instead of forking a second manifest
   at the earlier date. Before this, every such move left two live manifests
   until the erasure job removed the old prefix, and the indexer retried the
-  new key as `pointer_move_pending` in the meantime. Only a date difference is
+  new key as `pointer_move_pending` in the meantime (now for an hour at most:
+  past that the indexer keeps the key written last and acknowledges the
+  other's events, docs/local-stack.md "two live manifest keys"; the stale
+  prefix still needs its erasure). Only a date difference is
   pinned. A machine, workspace, harness or session change still moves the
   session. The pin needs exactly one prior manifest key for the stream (any
   date, from the group's `exported` keys), and that manifest must be readable,
@@ -406,6 +409,37 @@ fences.
 **Skipped entries stay queued.** A skip writes nothing: no error, no backoff
 and no done claim. Skipped entries are left for the full erasure job, which
 handles them on its normal schedule.
+
+### Indexer: redrive `pointer_move_pending` dead letters
+
+Before the two-live-keys fix (docs/local-stack.md "Pointer stage: a session
+with two live manifest keys"), a session whose old prefix was never erased
+sent every put for its other key to the session-pipeline dead-letter queue as
+`pointer_move_pending`. Those messages are safe to redrive once the fix is
+deployed, and only then: a redrive before it fails them again the same way.
+
+- **Approval first.** A redrive is a production action: it needs the owner's
+  explicit approval in his own words for that run.
+- **Confirm the deployed build carries the fix.** The session-pipeline Lambda's
+  code must include `MOVE_SETTLE_MS` in `src/session-pipeline/pointer.ts`.
+- **Redrive the DLQ to its source queue**, with placeholders filled from the
+  stack outputs (never write them here):
+  `aws sqs start-message-move-task --source-arn <session-events DLQ ARN>`
+  (no destination: each message returns to its source queue).
+- **Each event re-reads current state.** The message is only a hint: the stage
+  re-reads both manifests and the pointer row. A pair live for longer than the
+  window is decided. The key written last takes the row (`pointer indexed`,
+  outcome `moved`, reason `two_live_keys`), and the other key's events
+  complete as a warning (`object event ignored`, reason `move_superseded`,
+  with the session's ids). A pair whose old key was erased in the meantime
+  takes the ordinary move. Neither is retried.
+- **Receipt.** The DLQ's `ApproximateNumberOfMessages` reaches 0 and stays
+  there, and no new `pointer_move_pending` log line appears beyond in-flight
+  moves younger than an hour, which still retry until their old key's
+  erasure. Record the counts of `two_live_keys` and `move_superseded` lines.
+  The sessions named by `move_superseded` still hold a stale prefix, which
+  needs its erasure (the stale-prefixes-only mode above, with its own
+  approval).
 
 ## Run (linuyc, for now)
 
