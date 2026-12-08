@@ -359,24 +359,49 @@ describe("retry backoff (SUMMARY_RETRY_BACKOFF_ENABLED)", () => {
     expect(await w.row("ok")).toMatchObject({ degraded: false, attempts: 0, next_retry_at: null, failure_code: null });
   });
 
-  test("a retry that succeeds with new text replaces the same-revision object it supersedes (its pre-read named it), so object and row agree", async () => {
+  const modelText: Summarizer = {
+    id: "model/gpt-test-mini",
+    summarize: async () => ({ text: "MODEL-WRITTEN summary", modelId: "gpt-test-mini", tokensIn: 7, tokensOut: 7 }),
+  };
+  const pointerOf = async (w: Awaited<ReturnType<typeof world>>, id: string) => (await w.pg.query<Record<string, unknown>>(
+    `SELECT status, revision, content_sha256, key_id, object_key, object_sha256, tokens_in, tokens_out
+       FROM sessions.session_summaries WHERE session_id=$1 AND kind='long'`, [id])).rows[0]!;
+  const opens = (w: Awaited<ReturnType<typeof world>>, r: Record<string, unknown>) => readSummaryObject({
+    store: w.store, keyring: w.keyring, ids: { orgId: "o", workspaceId: "w" },
+    key: String(r.object_key), sha256: String(r.object_sha256), kind: "long", revision: Number(r.revision),
+  });
+
+  test("a regeneration whose pointer upsert fails leaves the committed object readable: it is never overwritten in place (lander HOLD 283e9bfc)", async () => {
     const w = await world();
     await w.session("ok", 2);
     await w.handle("ok", { regen: RETRY, summarizer: failing(), now: T0 });
-    const model: Summarizer = {
-      id: "model/gpt-test-mini",
-      summarize: async () => ({ text: "MODEL-WRITTEN summary", modelId: "gpt-test-mini", tokensIn: 7, tokensOut: 7 }),
-    };
-    await w.handle("ok", { regen: RETRY, summarizer: model, now: at(300) });
-    const r = (await w.pg.query<Record<string, unknown>>(
-      `SELECT status, revision, tokens_in, tokens_out, object_key, object_sha256 FROM sessions.session_summaries WHERE session_id='ok' AND kind='long'`)).rows[0]!;
-    expect([r.status, Number(r.tokens_in), Number(r.tokens_out)]).toEqual(["ready", 7, 7]);
-    const rec = await readSummaryObject({
-      store: w.store, keyring: w.keyring, ids: { orgId: "o", workspaceId: "w" },
-      key: String(r.object_key), sha256: String(r.object_sha256), kind: "long", revision: Number(r.revision),
-    });
-    expect([rec?.summary, rec?.model]).toEqual(["MODEL-WRITTEN summary", "gpt-test-mini"]);
-    expect(await w.row("ok")).toMatchObject({ degraded: false, attempts: 0 });
+    const before = await pointerOf(w, "ok");
+    const committed = (await opens(w, before))?.summary;
+    expect(committed).toBeTruthy();
+    // A due retry with different model text, whose pointer upsert a trigger rejects.
+    await w.pg.exec(`CREATE FUNCTION sessions.reject_summary_update() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'planted upsert rejection'; END $$;
+      CREATE TRIGGER reject_summary_update BEFORE UPDATE ON sessions.session_summaries
+        FOR EACH ROW EXECUTE FUNCTION sessions.reject_summary_update();`);
+    const { error } = await w.attempt("ok", { regen: RETRY, summarizer: modelText, now: at(300) });
+    expect(String(error)).toContain("planted upsert rejection");
+    expect(await pointerOf(w, "ok")).toEqual(before);
+    expect((await opens(w, before))?.summary).toBe(committed);
+  });
+
+  test("a successful regeneration of the same revision keeps the committed object (as on main): object and pointer stay readable; its new text is not published (the stable key blocks a new object)", async () => {
+    const w = await world();
+    await w.session("ok", 2);
+    await w.handle("ok", { regen: RETRY, summarizer: failing(), now: T0 });
+    const before = await pointerOf(w, "ok");
+    const committed = (await opens(w, before))?.summary;
+    await w.handle("ok", { regen: RETRY, summarizer: modelText, now: at(300) });
+    const after = await pointerOf(w, "ok");
+    expect(after.object_sha256).toBe(before.object_sha256);
+    expect(await w.row("ok")).toMatchObject({ status: "ready", degraded: false, attempts: 0 });
+    const rec = await opens(w, after);
+    expect(rec?.summary).toBe(committed);
+    expect(rec?.summary).not.toContain("MODEL-WRITTEN");
   });
 
   test("a non-retryable fallback (no_context is not in the set) is never degraded", async () => {
