@@ -1412,3 +1412,58 @@ test("real tree: schemaVerdict reads `expected` once; a property swapped after t
   expect(await swapped((e) => { e.held = undefined; })).toEqual(strict);
   expect(await swapped((e) => { e.held = other; })).toEqual(strict);
 });
+
+/**
+ * 96bulls 0007 genuinely held (final-tree lander review MAJOR on H3 5d744101). The release target is the H2 tip, so
+ * every later step is held, including 0007. Note that prefixDatabase() above ledgers the whole 96bulls lane and never
+ * holds 0007.
+ * - The runtime ACL install and the role validation keep the pre-cutover summary ACL for that prefix: no
+ *   session_summaries_runtime view, no revoke, and phase 2 passes for the target generation.
+ * - The next release applies the held steps, and the cutover ACL then holds: no base-table privilege, view SELECT.
+ * - With 0007 ledgered, a missing view still refuses.
+ */
+const H2_TIP = "upstream:20261208010000_work_group_hosted_evidence.sql";
+const CUTOVER = "96bulls:0007_summary_erase_cutover.sql";
+test("real tree: 96bulls 0007 held by an H2-tip release target keeps the pre-cutover summary ACL; the next release applies the cutover", async () => {
+  const db = await realDb();
+  const names = await schemaNames();
+  const tail = [...names.slice(names.indexOf(H2_TIP)).filter((n) => n.startsWith("upstream:")), CUTOVER];
+  const setup = (await plan(SELFHOSTED)).filter((s) => !tail.includes(s.name) && !s.name.startsWith("verify:"));
+  // Setup ledgers the H2 prefix (its own closing checks may refuse; every step commits in its own transaction).
+  await runMigrations(client(db), { profile: { ...SELFHOSTED, verify: false }, steps: setup }).catch(() => {});
+  const have = new Set(await ledger(db));
+  expect(have.has(H2_TIP)).toBe(false);
+  expect(have.has(CUTOVER)).toBe(false);
+  expect(have.has("96bulls:0006_summary_regeneration.sql")).toBe(true);
+  const split = migrationTargetSplit(names.map((name) => ({ name, pending: !have.has(name) })), H2_TIP);
+  expect(split.held).toContain(CUTOVER);
+  expect(split.held).toContain("upstream:20261208030000_operator_erase_unverified_receipts.sql");
+  const { anchor } = await snapshotBinding(split.held, H2_TIP);
+  const result = await runMigrations(client(db), {
+    profile: SELFHOSTED, target: H2_TIP, expectedPending: split.expectedPending,
+    targetGeneration: anchor.targetGeneration, targetBinding: bindingOf(anchor),
+  });
+  expect(result.held).toEqual(split.held);
+  expect(await marker(db)).toEqual([{ generation: anchor.targetGeneration, status: "pass" }]);
+  // The prefix's summary ACL is the pre-cutover one: the base table, no view.
+  const priv = async (rel: string, p: string) =>
+    (await db.query<{ ok: boolean }>("SELECT has_table_privilege('history_rt', $1, $2) ok", [rel, p])).rows[0]!.ok;
+  expect(await exists(db, "sessions.session_summaries_runtime")).toBe(false);
+  for (const p of ["SELECT", "INSERT", "UPDATE", "DELETE"]) expect(await priv("sessions.session_summaries", p)).toBe(true);
+
+  // The next release applies every held step; the cutover ACL holds after it.
+  const full: ExpectedSchema = { ...(await expectedSchema()), dbMode: "selfhosted" };
+  const last = split.held.at(-1)!;
+  const tailSplit = migrationTargetSplit(names.map((name) => ({ name, pending: split.held.includes(name) })), last);
+  const next = await runMigrations(client(db), { profile: SELFHOSTED, target: last, expectedPending: tailSplit.expectedPending, targetGeneration: full.generation });
+  expect(next).toMatchObject({ applied: split.held.length, held: [] });
+  expect(await marker(db)).toEqual([{ generation: full.generation, status: "pass" }]);
+  expect(await exists(db, "sessions.session_summaries_runtime")).toBe(true);
+  for (const p of ["SELECT", "INSERT", "UPDATE", "DELETE"]) expect(await priv("sessions.session_summaries", p)).toBe(false);
+  expect(await priv("sessions.session_summaries_runtime", "SELECT")).toBe(true);
+
+  // 0007 ledgered (not held) and its view missing: the role validation refuses, nothing passes.
+  await db.exec("DROP VIEW sessions.session_summaries_runtime");
+  expect(await failure(runMigrations(client(db), { profile: SELFHOSTED }))).not.toBeNull();
+  expect(await exists(db, "sessions.session_summaries_runtime")).toBe(false);
+});
