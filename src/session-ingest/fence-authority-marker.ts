@@ -300,10 +300,11 @@ export async function withMarkerReadRetry<T>(read: () => Promise<T>, retry: Mark
   for (let n = 1; ; n++) {
     try { return await read(); } catch (e) {
       if (n >= attempts || counter.stopped || !markerReadRetryable(e)) throw e;
-      counter.retries++;
       const cap = Math.min(retry.maxMs, retry.baseMs * 2 ** (n - 1));
       await (retry.sleep ?? realSleep)(Math.floor((retry.random ?? Math.random)() * cap));
       if (counter.stopped) throw e;
+      // Charged only now, just before the extra attempt is actually made.
+      counter.retries++;
     }
   }
 }

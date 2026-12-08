@@ -1597,3 +1597,60 @@ test("read retry (review HOLD de7d5224): one budget per object covers the BODY, 
     expect(after).toBe(0);
   } finally { console.error = orig; }
 });
+
+
+test("read retry (review HOLD acf7f509): a routed LIST settles both buckets before a retry or refusal; a retry is charged only when its attempt starts", async () => {
+  const fast = { attempts: 5, baseMs: 200, maxMs: 5_000, sleep: async () => {} };
+  const prefix = objectKey(`${ROOT}/.admission-inbox/${ORG1}`);
+  const tick = () => new Promise((r) => setTimeout(r, 5));
+  // The Locker bucket answers 503 at once; the ledger bucket's LIST is HELD until released.
+  const build = (mainErr: () => Error) => {
+    const main = fresh(), ledger = fresh();
+    let active = 0, maxActive = 0, ledgerLists = 0, mainLists = 0;
+    const held: (() => void)[] = [];
+    const m = wrap(main, { list: (async () => { mainLists++; throw mainErr(); }) as ObjectStore["list"] });
+    const l = wrap(ledger, { list: (async (p: any, c: any) => {
+      ledgerLists++; active++; maxActive = Math.max(maxActive, active);
+      await new Promise<void>((r) => held.push(r));
+      active--;
+      return (ledger as any).list(p, c);
+    }) as ObjectStore["list"] });
+    const counter = { retries: 0 };
+    const store = markerRetryingReadStore(ledgerRoutedStore(m, l, ROOT), fast, counter);
+    return { store, counter, held, stats: () => ({ active, maxActive, ledgerLists, mainLists }) };
+  };
+  // Transient: each attempt waits for its held ledger LIST; never more than one outstanding, and none left on refusal.
+  const t = build(() => new ObjectStoreError("transient", "s3", "x", { status: 503 }));
+  let settled = false;
+  const lp = t.store.list(prefix).then(() => { settled = true; }, (e) => { settled = true; throw e; });
+  for (let i = 0; i < 5; i++) {
+    await tick();
+    expect(settled).toBe(false);
+    expect(t.stats()).toMatchObject({ active: 1, maxActive: 1, ledgerLists: i + 1 });
+    t.held.shift()!();
+  }
+  await expect(lp).rejects.toMatchObject({ code: "transient" });
+  expect(t.stats()).toMatchObject({ active: 0, maxActive: 1, ledgerLists: 5, mainLists: 5 });
+  expect(t.counter.retries).toBe(4);
+  // Permanent (403): no retry at all; the refusal still waits for the held ledger LIST, so nothing is left outstanding.
+  const d = build(() => new ObjectStoreError("unauthorized", "s3", "x", { status: 403 }));
+  let dSettled = false;
+  const dp = d.store.list(prefix).then(() => { dSettled = true; }, (e) => { dSettled = true; throw e; });
+  await tick();
+  expect([dSettled, d.stats().active]).toEqual([false, 1]);
+  d.held.shift()!();
+  await expect(dp).rejects.toMatchObject({ code: "unauthorized" });
+  expect(d.stats()).toMatchObject({ active: 0, ledgerLists: 1, mainLists: 1 });
+  expect(d.counter.retries).toBe(0);
+
+  // Receipt accuracy: a read whose backoff ends after the stage stopped makes no second request and charges no retry.
+  const counter: { retries: number; stopped?: boolean } = { retries: 0 };
+  let release!: () => void, gets = 0;
+  const pending = withMarkerReadRetry(async () => { gets++; throw new ObjectStoreError("transient", "s3", "x", { status: 503 }); },
+    { ...fast, sleep: () => new Promise<void>((r) => { release = r; }) }, counter);
+  await tick();
+  counter.stopped = true;
+  release();
+  await expect(pending).rejects.toMatchObject({ code: "transient" });
+  expect([gets, counter.retries]).toEqual([1, 0]);
+});

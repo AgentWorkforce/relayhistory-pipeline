@@ -117,7 +117,12 @@ export function ledgerRoutedStore(main: ObjectStore, ledger: ObjectStore, keyRoo
       const page = await store.list(prefix, at);
       return { page, items: page.items.filter((i) => own(k(i)) && (s.a === undefined || k(i) > s.a)) };
     };
-    const [pm, pl] = await Promise.all([fetch(main, s.m, (x) => !isLedger(x)), fetch(ledger, s.l, isLedger)]);
+    // Both physical LISTs SETTLE before this one answers: on a failure, the first rejection (in time) is rethrown only
+    // once the other bucket's request is done, so a caller that retries or moves on never leaves a LIST outstanding.
+    let failed = false, first: unknown;
+    const settle = <T>(pr: Promise<T>) => pr.catch((e) => { if (!failed) { failed = true; first = e; } return undefined as T; });
+    const [pm, pl] = await Promise.all([settle(fetch(main, s.m, (x) => !isLedger(x))), settle(fetch(ledger, s.l, isLedger))]);
+    if (failed) throw first;
     // Everything up to the smallest last key of a side that has more pages is final; the rest waits for that side.
     const lastOf = (p: Page) => (p.items.length ? k(p.items[p.items.length - 1]!) : undefined);
     // A side with more pages but an EMPTY page says nothing about where it stands: emit nothing this round and advance
