@@ -35,8 +35,17 @@
  * backfill-execute created before it (t is computed from FULL as for a catch-up), and an execute's DRY a marker-dry
  * created after the catch-up. The gate also writes the catch-up's created_at as the step output `catchup_created_ms`
  * (the tool's deadline and its controls floor).
+ *
+ * Admission quiet (admission-quiet-dry): binds no run of this workflow, but its stop_deploy_run must be a successful
+ * deploy of .github/workflows/deploy-private-ingest-worker.yml (run-name `private-ingest deploy <its head sha>`), on
+ * main, dispatched (any attempt) by a pinned dispatcher, under BACKLOG_OPS_BINDING_MAX_AGE_MS old, with exactly one
+ * unexpired live-readback artifact (the workflow downloads it). The gate writes that run's created_at, updated_at and
+ * head sha as the step outputs `stop_run_created_ms`, `stop_run_updated_ms` and `stop_run_sha`, the window the
+ * credential step checks the readback's createdOn (stop_at) against; none of them is ever an input. It also refuses
+ * when a later deploy of that workflow succeeded or is still running (backlog_ops_stop_later_deploy; admission-stop.ts).
  */
 import { appendFileSync } from "node:fs";
+import { requireNoLaterStopDeploy } from "../src/session-ingest/admission-stop.ts";
 import { PRIVATE_INGEST_RELEASE } from "../src/session-ingest/private-ingest-release.ts";
 import { SCHEMA_RELEASE as S } from "../src/hoopdb/schema-release-contract.ts";
 import {
@@ -45,11 +54,15 @@ import {
   BACKLOG_OPS_EXECUTE_ENABLED,
   BACKLOG_OPS_FRESH_BACKFILL_MS,
   BACKLOG_OPS_RECEIPT_ARTIFACT,
+  BACKLOG_OPS_STOP_READBACK_ARTIFACT,
+  BACKLOG_OPS_STOP_WORKFLOW,
   BACKLOG_OPS_WORKFLOW,
   backlogOpsBindings,
   backlogOpsDispatch,
   backlogOpsEnvironment,
   backlogOpsRunName,
+  backlogOpsStopRunName,
+  isAdmissionQuiet,
   isCatchup,
   isMarker,
   isEmptyLedgerMarker,
@@ -140,7 +153,32 @@ export async function backlogOpsGithubGate(
     });
   // The marker's catch-up created_at (its deadline and its controls floor), from this API only.
   const catchupCreatedMs = markerBackfill ? created.backfill! : null;
-  return { ...input, environment, revisionsSinceMs, catchupCreatedMs };
+  // admission-quiet-dry: the stop deploy's window, from this API only.
+  const stop = isAdmissionQuiet(input.mode) ? await stopDeployWindow(get, base, input.stopDeployRun ?? "", now) : null;
+  return { ...input, environment, revisionsSinceMs, catchupCreatedMs, stop };
+}
+
+/**
+ * The stop deploy (header, "Admission quiet"): its lifetime (created_at, updated_at) and head sha, or
+ * backlog_ops_gate_stop_run / backlog_ops_gate_stop_artifact.
+ */
+async function stopDeployWindow(get: Get, base: string, runId: string, now: number) {
+  const stop = await get(base + "/actions/runs/" + runId);
+  const created = Date.parse(stop.created_at), updated = Date.parse(stop.updated_at);
+  if (String(stop.id) !== runId || stop.path !== BACKLOG_OPS_STOP_WORKFLOW || stop.head_branch !== "main" ||
+      stop.event !== "workflow_dispatch" || stop.status !== "completed" || stop.conclusion !== "success" ||
+      typeof stop.head_sha !== "string" || !/^[0-9a-f]{40}$/u.test(stop.head_sha) ||
+      stop.display_title !== backlogOpsStopRunName(stop.head_sha) || !isPinnedOrAutomationDispatcher(stop) ||
+      !Number.isSafeInteger(created) || !Number.isSafeInteger(updated) || !(created < updated) || updated > now ||
+      now - created >= BACKLOG_OPS_BINDING_MAX_AGE_MS)
+    refuse("backlog_ops_gate_stop_run");
+  const artifacts = await get(base + "/actions/runs/" + runId + "/artifacts?per_page=100");
+  const named = (artifacts.artifacts ?? []).filter((a: Obj) => a.name === BACKLOG_OPS_STOP_READBACK_ARTIFACT);
+  if (artifacts.total_count !== artifacts.artifacts?.length || named.length !== 1 || named[0].expired !== false)
+    refuse("backlog_ops_gate_stop_artifact");
+  // Still the latest deploy (the credential step re-checks this, and the live Worker, before and after the reads).
+  await requireNoLaterStopDeploy(get, S.repository, runId, created);
+  return { createdMs: created, updatedMs: updated, sha: stop.head_sha as string };
 }
 
 if (import.meta.main)
@@ -152,7 +190,9 @@ if (import.meta.main)
         // The catch-up's t (an epoch ms computed from FULL's created_at), for the credential step; never an input.
         (r.revisionsSinceMs !== null ? `revisions_since_ms=${r.revisionsSinceMs}\n` : "") +
         // The marker's catch-up created_at, for the credential step; never an input.
-        (r.catchupCreatedMs !== null ? `catchup_created_ms=${r.catchupCreatedMs}\n` : ""));
+        (r.catchupCreatedMs !== null ? `catchup_created_ms=${r.catchupCreatedMs}\n` : "") +
+        // The stop deploy's window and commit (admission-quiet-dry), for the credential step; never inputs.
+        (r.stop !== null ? `stop_run_created_ms=${r.stop.createdMs}\nstop_run_updated_ms=${r.stop.updatedMs}\nstop_run_sha=${r.stop.sha}\n` : ""));
     })
     .catch((error) => {
       const code = (error as { code?: unknown })?.code;
