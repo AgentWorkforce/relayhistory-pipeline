@@ -184,6 +184,12 @@ const MAX_SUMMARY_OBJECT_BYTES = 1024 * 1024;
  * can never leave the row pointing at a hash the object no longer has. The
  * same manifest with another status (an opt-out after a summary) is
  * overwritten.
+ *
+ * `reuse: false` (BOB_COSTAS_SHARED_READ publishes) never reuses: an object already
+ * there is replaced (conditionally, on its version) by this record, so the object,
+ * the pointer row and the directory projection always carry the same completion.
+ * A reused object may be an orphan of another completion (a write whose pointer
+ * never committed), whose text and tokens differ from the caller's.
  */
 export async function writeSummaryObject(args: {
   store: ObjectStore;
@@ -194,6 +200,8 @@ export async function writeSummaryObject(args: {
   /** The index row under the caller's lock: its revision and manifest SHA-256. */
   current: { revision: number; manifestSha256: string };
   storeTimeoutMs?: number;
+  /** false: replace an object already there instead of reusing it (default true). */
+  reuse?: boolean;
 }): Promise<WrittenSummary | { outcome: "stale"; storedRevision: number }> {
   const { store, record } = args;
   if (record.revision !== args.current.revision)
@@ -226,6 +234,7 @@ export async function writeSummaryObject(args: {
       sealed = { body, sha256: await sha256Hex(body) };
     }
     if (
+      args.reuse !== false &&
       head &&
       keyId &&
       keyId === current.keyId &&

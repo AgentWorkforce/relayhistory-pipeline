@@ -805,7 +805,7 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
     const text = opts.chunk ?? JSON.stringify({ type: "user", message: { role: "user", content: "PLANTED-PROMPT fix the build" } }) + "\n";
     await fs.put(chunkKey, zstdCompressSync(Buffer.from(text)));
     const reads = { chunks: 0 };
-    let onPut: ((key: string) => void) | null = null;
+    let onPut: ((key: string) => Promise<void> | void) | null = null;
     const store = new Proxy(fs, {
       get(target, key) {
         const value = Reflect.get(target, key);
@@ -815,8 +815,8 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
             return (value as (...a: unknown[]) => unknown).call(target, k, ...rest);
           };
         if (key === "put")
-          return (k: unknown, ...rest: unknown[]) => {
-            onPut?.(String(k));
+          return async (k: unknown, ...rest: unknown[]) => {
+            await onPut?.(String(k));
             return (value as (...a: unknown[]) => unknown).call(target, k, ...rest);
           };
         return typeof value === "function" ? value.bind(target) : value;
@@ -1031,8 +1031,8 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
     });
     expect(await f.handler("short", { ...on, ...budget, now: c.now })(message, recorder)).toBeUndefined();
     expect(lookupAt).toBeGreaterThan(0);
-    // Nothing after the lookup: no model call, no transaction, no write.
-    expect(f.queries.length).toBe(lookupAt);
+    // Nothing after the lookup but its transaction's rollback: no model call, no other transaction, no write.
+    expect(f.queries.slice(lookupAt).map((x) => x.text)).toEqual(["ROLLBACK"]);
     expect(f.calls.map((x) => x.kind)).toEqual(["short"]);
     expect((await f.rows()).map((r) => [r.kind, r.status])).toEqual([["short", "ready"]]);
   }, 30_000);
@@ -1049,7 +1049,11 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
       f.setBeforeSummarize(async (kind) => {
         if (kind !== "long") return;
         queriesAtModel = f.queries.length;
-        if (mode === "hangs") await new Promise(() => undefined);
+        // Time passes while the model call runs: it hangs, or it returns once the deadline has passed.
+        if (mode === "hangs") {
+          setTimeout(() => c.at(25_000), 50);
+          await new Promise(() => undefined);
+        }
         c.at(25_000);
       });
       const started = Date.now();
@@ -1067,30 +1071,118 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
     }
   }, 30_000);
 
-  it("a sibling publish is bounded by the floor: its lock wait and statements carry the timeout, and a deadline passed at the lock writes nothing (finding 2)", async () => {
+  const SET_TIMEOUTS = "SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $1, true)";
+  const siblingLock = (q: { text: string; params: unknown[] }) =>
+    q.text.includes("pg_advisory_xact_lock") && String(q.params[0]).endsWith("summary/long.json.enc");
+
+  it("every sibling statement (lookup and publish) runs with the timeouts set to what is left of the floor; the delivery's own never does (finding 2)", async () => {
+    const f = await fixture();
+    const c = clock(10_000);
+    expect(await f.handler("short", { ...on, ...budget, now: c.now })(message, recorder)).toBeUndefined();
+    expect((await f.rows()).map((r) => r.kind)).toEqual(["long", "short"]);
+    const sibling = f.queries.slice(f.queries.findIndex((q) => isLookup(q.text, q.params, "long")) - 2);
+    const own = f.queries.slice(0, f.queries.length - sibling.length);
+    expect(own.some((q) => q.text === SET_TIMEOUTS)).toBe(false);
+    // Lookup: BEGIN, then each statement after a set_config of the 30 s left (the floor at 40 s, the clock at 10 s).
+    expect(sibling[0]!.text).toBe("BEGIN");
+    for (let i = 1; i < sibling.length; i++) {
+      const q = sibling[i]!;
+      if (q.text === SET_TIMEOUTS || q.text === "BEGIN" || q.text === "ROLLBACK") continue;
+      expect(sibling[i - 1]).toEqual({ text: SET_TIMEOUTS, params: ["30000"] });
+    }
+    expect(sibling.filter((q) => q.text === "COMMIT")).toHaveLength(2);
+    expect(sibling.some(siblingLock)).toBe(true);
+    expect(sibling.some((q) => q.text.startsWith("INSERT INTO sessions.session_summaries"))).toBe(true);
+  }, 30_000);
+
+  it("a sibling whose deadline passes at the lock writes nothing (finding 2)", async () => {
     const f = await fixture();
     const c = clock(10_000);
     const puts: string[] = [];
     f.setOnPut((key) => { puts.push(key); });
-    f.setOnQuery((text, params) => {
-      if (text.includes("pg_advisory_xact_lock") && String(params[0]).endsWith("summary/long.json.enc")) c.at(41_000);
-    });
+    f.setOnQuery((text, params) => { if (siblingLock({ text, params })) c.at(41_000); });
     expect(await f.handler("short", { ...on, ...budget, now: c.now })(message, recorder)).toBeUndefined();
-    const texts = f.queries.map((x) => x.text);
-    const lock = texts.findIndex((x, i) => x.includes("pg_advisory_xact_lock") && String(f.queries[i]!.params[0]).endsWith("summary/long.json.enc"));
+    const lock = f.queries.findIndex(siblingLock);
     expect(lock).toBeGreaterThan(0);
-    // The sibling's transaction set both timeouts to what was left of the floor (40 s - 10 s) before the lock.
-    expect(f.queries[lock - 1]).toEqual({
-      text: "SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $1, true)",
-      params: ["30000"],
-    });
-    expect(texts[lock + 1]).toBe("SELECT revision FROM sessions.session_summaries\n          WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6");
-    expect(texts.slice(lock + 1)).toContain("ROLLBACK");
-    expect(texts.slice(lock + 1).some((x) => x.startsWith("INSERT"))).toBe(false);
+    expect(f.queries.slice(lock + 1).map((q) => q.text)).toEqual(["ROLLBACK"]);
     expect(puts).not.toContain(LONG_KEY);
     expect((await f.rows()).map((r) => r.kind)).toEqual(["short"]);
-    // The delivery's own transaction never carries the sibling timeouts.
-    expect(texts.filter((x) => x.includes("set_config('lock_timeout'"))).toHaveLength(1);
+  }, 30_000);
+
+  it("a sibling lookup held past the lease does not keep the delivery pending: it settles by the floor, and the late lookup writes nothing (finding 2, HOLD 439549e7)", async () => {
+    const f = await fixture();
+    const c = clock(1_000);
+    let release!: () => void;
+    const held = new Promise<void>((r) => { release = r; });
+    let lookupAt = -1;
+    f.setOnQuery(async (text, params) => {
+      if (lookupAt >= 0 || !isLookup(text, params, "long")) return;
+      lookupAt = f.queries.length;
+      setTimeout(() => c.at(101_000), 50); // the clock runs on to 101 s on a 100 s lease while the lookup is held
+      await held;
+    });
+    const settled = await Promise.race([
+      f.handler("short", { ...on, ...budget, now: c.now })(message, recorder).then(() => "settled"),
+      new Promise((r) => setTimeout(() => r("pending"), 5_000)),
+    ]);
+    expect(settled).toBe("settled");
+    expect(f.calls.map((x) => x.kind)).toEqual(["short"]);
+    release();
+    await new Promise((r) => setTimeout(r, 200));
+    expect(f.calls.map((x) => x.kind)).toEqual(["short"]);
+    expect(f.queries.slice(lookupAt).some((q) => q.text.startsWith("INSERT") || q.text === "COMMIT")).toBe(false);
+    expect((await f.rows()).map((r) => r.kind)).toEqual(["short"]);
+  }, 30_000);
+
+  it("a sibling object PUT that returns after the floor leads to no upsert and no commit (finding 2, HOLD 439549e7)", async () => {
+    const f = await fixture();
+    const c = clock(10_000);
+    let putAt = -1;
+    f.setOnPut((key) => {
+      if (key !== LONG_KEY) return;
+      putAt = f.queries.length;
+      c.at(101_000);
+    });
+    expect(await f.handler("short", { ...on, ...budget, now: c.now })(message, recorder)).toBeUndefined();
+    expect(putAt).toBeGreaterThan(0);
+    expect(f.queries.slice(putAt).map((q) => q.text)).toEqual(["ROLLBACK"]);
+    expect((await f.rows()).map((r) => r.kind)).toEqual(["short"]);
+  }, 30_000);
+
+  it("a held sibling PUT that lands after the delivery returned is never reused: the dedicated job's object, row tokens and directory text are one completion (finding 1, HOLD 439549e7)", async () => {
+    const ALPHA = { text: "ALPHA summary of the session", tokens: 11 };
+    const BETA = { text: "BETA summary of the session", tokens: 29 };
+    const f = await fixture();
+    f.setOutput((kind) => (kind === "short" ? ALPHA : null));
+    const c = clock(10_000);
+    let release!: () => void;
+    const held = new Promise<void>((r) => { release = r; });
+    let landed!: Promise<void>;
+    f.setOnPut((key) => {
+      if (key !== SHORT_KEY) return;
+      const put = (async () => { setTimeout(() => c.at(101_000), 50); await held; })();
+      landed = put;
+      return put;
+    });
+    // The long delivery's shared build of short (Alpha) is abandoned at the floor with its PUT in flight.
+    expect(await f.handler("long", { ...on, ...budget, now: c.now })(message, recorder)).toBeUndefined();
+    expect((await f.rows()).map((r) => r.kind)).toEqual(["long"]);
+    // The PUT then lands: an encrypted Alpha object with no pointer.
+    release();
+    await landed;
+    await new Promise((r) => setTimeout(r, 100));
+    expect(await f.fs.head(objectKey(SHORT_KEY))).toBeDefined();
+    expect(f.directory.writes).toHaveLength(0);
+    // The dedicated short job (Beta) replaces the orphan instead of reusing it under its own tokens and text.
+    f.setOnPut(null);
+    f.setOutput((kind) => (kind === "short" ? BETA : null));
+    expect(await f.handler("short", on)(message, recorder)).toBeUndefined();
+    const r = (await f.row("short"))!;
+    expect([r.status, Number(r.tokens_in), Number(r.tokens_out)]).toEqual(["ready", 29, 29]);
+    expect((await f.open("short"))?.summary).toBe(BETA.text);
+    expect(f.directory.writes.map((w) => (w as { summary: string }).summary)).toEqual([BETA.text]);
+    expect(await f.handler("short", on)(message, recorder)).toEqual({ status: "skipped", reason: "summary_current" });
+    expect(f.directory.writes.map((w) => (w as { summary: string }).summary)).toEqual([BETA.text, BETA.text]);
   }, 30_000);
 
   it("a same-revision race with differing completions publishes one winner: pointer, object, tokens and directory text (lander HOLD 5f017634, finding 1)", async () => {

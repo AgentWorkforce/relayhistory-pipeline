@@ -22,6 +22,7 @@ import {
   type StageHandler,
   type StageMessage,
 } from "../shared/vendor.ts";
+import type pg from "pg";
 import type { HoopDb } from "../shared/db.ts";
 import { ctxOf } from "../shared/enrich.ts";
 import { log } from "../shared/log.ts";
@@ -473,37 +474,112 @@ interface PublishTarget {
   /**
    * BOB_COSTAS_SHARED_READ only (a sibling, or a delivery with the flag on): the current key id. Under the lock a
    * ready publish then stands down (summary_current) when this kind's row is already current at this manifest:
-   * a concurrent same-revision winner keeps its object, pointer and directory entry exactly.
+   * a concurrent same-revision winner keeps its object, pointer and directory entry exactly. And an object
+   * already at the key is never reused but replaced by this completion (writeSummaryObject reuse: false).
    */
   currentKeyId?: string;
   /** A shared-read sibling only: the time its publish must end by (publishSibling). */
   until?: SiblingDeadline;
 }
 
-/** A shared-read sibling's end-to-end deadline: `at` on the delivery's clock (`now`), in ms. */
-interface SiblingDeadline {
-  at: number;
-  now: () => number;
-}
+const siblingDeadlinePassed = () =>
+  new PipelineError("summary_sibling_deadline", "the shared-read sibling passed its deadline", true);
 
-/** What is left of a sibling's deadline, in ms (at least 1, for a timeout setting). */
-const leftOf = (until: SiblingDeadline) => Math.max(1, Math.ceil(until.at - until.now()));
+/** How often a raced await looks at the delivery's clock. */
+const SIBLING_DEADLINE_POLL_MS = 100;
 
 /**
- * Bound every lock wait and statement of the open transaction by the sibling's deadline. Local to the
- * transaction, so the pooled connection is left as it was.
+ * A shared-read sibling's one absolute deadline: `at`, on the delivery's clock `now` (ms). It is checked before
+ * every step and every write, and raced against every await: the clock is polled, so a hung await (a held
+ * lookup, a stalled store call) rejects as soon as the deadline passes and the delivery settles regardless.
  */
-async function boundTransaction(client: { query(text: string, values?: unknown[]): Promise<unknown> }, until: SiblingDeadline): Promise<void> {
-  await client.query("SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $1, true)", [
-    String(leftOf(until)),
-  ]);
+class SiblingDeadline {
+  constructor(readonly at: number, readonly now: () => number) {}
+  passed(): boolean {
+    return this.now() >= this.at;
+  }
+  /** What is left, in ms (at least 1, for a timeout setting). */
+  left(): number {
+    return Math.max(1, Math.ceil(this.at - this.now()));
+  }
+  check(): void {
+    if (this.passed()) throw siblingDeadlinePassed();
+  }
+  race<T>(work: Promise<T>): Promise<T> {
+    // An abandoned await's late failure is not an unhandled rejection.
+    work.catch(() => undefined);
+    return new Promise<T>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let settled = false;
+      const tick = () => {
+        if (settled) return;
+        if (this.passed()) {
+          settled = true;
+          reject(siblingDeadlinePassed());
+          return;
+        }
+        timer = setTimeout(tick, Math.min(SIBLING_DEADLINE_POLL_MS, this.left()));
+      };
+      tick();
+      work.then(
+        (value) => { settled = true; clearTimeout(timer); resolve(value); },
+        (err) => { settled = true; clearTimeout(timer); reject(err); },
+      );
+    });
+  }
+}
+
+type PooledClient = pg.PoolClient;
+
+/** A pool checkout bounded by the deadline; a client that arrives after it is released at once. */
+async function checkoutBy(db: HoopDb, until: SiblingDeadline): Promise<PooledClient> {
+  const pending = db.pool.connect();
+  try {
+    return await until.race(pending);
+  } catch (err) {
+    pending.then((late) => late.release(), () => undefined);
+    throw err;
+  }
+}
+
+/** The statements of a transaction, as publishOutcome runs them. */
+type TxQuery = { query<R = Record<string, unknown>>(text: string, params?: unknown[]): Promise<{ rows: R[] }> };
+
+/**
+ * A sibling's transaction: before every statement the deadline is checked and the transaction's lock_timeout and
+ * statement_timeout are set to what is left (local to the transaction: the pooled connection is left as it was),
+ * and every statement is raced against the deadline.
+ */
+function boundedClient(client: PooledClient, until: SiblingDeadline): TxQuery {
+  const raw = client as unknown as TxQuery;
+  return {
+    async query<R>(text: string, params?: unknown[]) {
+      until.check();
+      if (text !== "BEGIN" && text !== "ROLLBACK") {
+        await until.race(raw.query("SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $1, true)", [
+          String(until.left()),
+        ]));
+        until.check();
+      }
+      return until.race(raw.query<R>(text, params));
+    },
+  };
+}
+
+/**
+ * End a sibling's transaction without waiting on its connection (a hung statement may hold it): the rollback is
+ * sent, and the connection is closed instead of returned to the pool, so the server rolls back whatever is open.
+ */
+function abandon(client: PooledClient): void {
+  (client as unknown as TxQuery).query("ROLLBACK").catch(() => undefined);
+  client.release(true);
 }
 
 /**
  * The store timeout per call for a sibling's object write: writeSummaryObject makes at most 4 attempts of up to
  * 3 calls (head, the stored digest, put), so 12 calls of this length fit in what is left (5 s at most, as default).
  */
-const siblingStoreTimeoutMs = (until: SiblingDeadline) => Math.max(100, Math.min(5_000, Math.floor(leftOf(until) / 12)));
+const siblingStoreTimeoutMs = (until: SiblingDeadline) => Math.max(100, Math.min(5_000, Math.floor(until.left() / 12)));
 
 /**
  * Publish one kind's outcome: the encrypted record, the `session_summaries` upsert under the per-session
@@ -542,64 +618,64 @@ async function publishOutcome(
   };
   const ctx = ctxOf(message);
 
-  const client = await deps.db.pool.connect();
+  const client = until ? await checkoutBy(deps.db, until) : await deps.db.pool.connect();
+  // A sibling's statements are bounded by its deadline; every other publish runs them on the client as is.
+  const tx: TxQuery = until ? boundedClient(client, until) : (client as unknown as TxQuery);
   let published: { sha256: string; keyId: string } | undefined;
+  let abandoned = false;
   try {
-    await client.query("BEGIN");
-    if (until) await boundTransaction(client, until);
-    await client.query(
+    await tx.query("BEGIN");
+    await tx.query(
       "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
       [`96bulls:summary:${key}`],
     );
     // Under the lock, a newer revision may have published meanwhile: it owns the object.
     const locked = regen
-      ? await client.query<{ revision: string; degraded: boolean; attempts: number; config_hash: string | null }>(
+      ? await tx.query<{ revision: string; degraded: boolean; attempts: number; config_hash: string | null }>(
           `SELECT revision, degraded, attempts, config_hash FROM sessions.session_summaries
               WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
           [...pk, kind],
         )
-      : await client.query<{ revision: string }>(
+      : await tx.query<{ revision: string }>(
           `SELECT revision FROM sessions.session_summaries
           WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
           [...pk, kind],
         );
     if (locked.rows[0] && Number(locked.rows[0].revision) > m.revision) {
-      await client.query("ROLLBACK");
+      await tx.query("ROLLBACK");
       return { status: "skipped", reason: "stale_revision" };
     }
     // BOB_COSTAS_SHARED_READ: a same-revision winner that published after this build's pre-read snapshot (the
     // kind's own delivery, or a shared build from the other kind) stands. Writing here would reuse its object
     // (writeSummaryObject) under this build's tokens and directory text: nothing is written at all.
     if (t.currentKeyId !== undefined && outcome.status === "ready") {
-      const winner = (await client.query<PointerRow>(POINTER_ROW_SQL, [...pk, kind])).rows[0];
+      const winner = (await tx.query<PointerRow>(POINTER_ROW_SQL, [...pk, kind])).rows[0];
       if (isCurrentRow(winner, m, t.currentKeyId, String(key))) {
-        await client.query("ROLLBACK");
+        await tx.query("ROLLBACK");
         return { status: "skipped", reason: "summary_current" };
       }
     }
-    // A sibling whose deadline passed while it waited for the lock writes nothing (checked before the object).
-    if (until && until.now() >= until.at) {
-      await client.query("ROLLBACK");
-      return { status: "skipped", reason: "lease_budget" };
-    }
+    // A sibling whose deadline passed while it waited for the lock writes nothing (checked before the object;
+    // every later statement, the upsert and COMMIT included, is checked again by boundedClient).
+    if (until) until.check();
     // A content quarantine from a read (summary_input_incomplete / summary_input_unreadable) never undoes a
     // concurrent success: if a ready summary of this same revision was published after this delivery's pre-read
     // snapshot (it was not there, or it is a different object), that publication stands and nothing changes.
     // Only these outcomes run the extra read, so every other path's queries are byte-identical to main.
     if (outcome.failAfterPublish && locked.rows[0] && Number(locked.rows[0].revision) === m.revision) {
-      const cur = (await client.query<{ status: string; object_sha256: string | null }>(
+      const cur = (await tx.query<{ status: string; object_sha256: string | null }>(
         `SELECT status, object_sha256 FROM sessions.session_summaries
             WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6`,
         [...pk, kind],
       )).rows[0];
       if (cur?.status === "ready" &&
           (!row || row.status !== "ready" || Number(row.revision) !== m.revision || row.object_sha256 !== cur.object_sha256)) {
-        await client.query("ROLLBACK");
+        await tx.query("ROLLBACK");
         return { status: "skipped", reason: "summary_current" };
       }
     }
     if (outcome.status === "ready") {
-      const written = await writeSummaryObject({
+      const write = writeSummaryObject({
         store: deps.store,
         keyring: deps.keyring,
         ids,
@@ -607,9 +683,13 @@ async function publishOutcome(
         record,
         current,
         ...(until ? { storeTimeoutMs: siblingStoreTimeoutMs(until) } : {}),
+        ...(t.currentKeyId !== undefined ? { reuse: false } : {}),
       });
+      const written = until ? await until.race(write) : await write;
+      // A sibling's object write that returned after its deadline: no upsert and no commit follow.
+      if (until) until.check();
       if (written.outcome !== "written") {
-        await client.query("ROLLBACK");
+        await tx.query("ROLLBACK");
         return { status: "skipped", reason: "stale_revision" };
       }
       published = { sha256: written.sha256, keyId: written.keyId };
@@ -653,7 +733,7 @@ async function publishOutcome(
         prior && prior.degraded && (!retry.configReset || prior.config_hash === regen.configHash) ? Number(prior.attempts) : 0;
       const attempts = retryable ? clampAttempts(priorAttempts + 1) : 0;
       const nextRetry = retryable ? nextRetryAt(attempts, retry.backoffSeconds, deps.now?.() ?? new Date()) : null;
-      await client.query(
+      await tx.query(
         `INSERT INTO sessions.session_summaries
              (org_id, workspace_id, harness, session_id, machine_id, kind, session_uuid, trace_id, revision,
               content_sha256, status, object_key, object_sha256, key_id, tokens_in, tokens_out, generated_at,
@@ -679,7 +759,7 @@ async function publishOutcome(
           BOB_COSTAS_PIPELINE_VERSION,
         ],
       );
-    } else await client.query(
+    } else await tx.query(
       `INSERT INTO sessions.session_summaries
            (org_id, workspace_id, harness, session_id, machine_id, kind, session_uuid, trace_id, revision,
             content_sha256, status, object_key, object_sha256, key_id, tokens_in, tokens_out, generated_at)
@@ -691,12 +771,15 @@ async function publishOutcome(
            key_id = excluded.key_id, tokens_in = excluded.tokens_in, tokens_out = excluded.tokens_out, generated_at = now()`,
       upsertParams,
     );
-    await client.query("COMMIT");
+    await tx.query("COMMIT");
   } catch (err) {
-    await client.query("ROLLBACK").catch(() => undefined);
+    if (until) {
+      abandoned = true;
+      abandon(client);
+    } else await client.query("ROLLBACK").catch(() => undefined);
     throw err;
   } finally {
-    client.release();
+    if (!abandoned) client.release();
   }
   // G6: the short summary also feeds the tenant-scoped directory search. The writer
   // re-scrubs and bounds it and records provenance; a refused summary is logged by
@@ -738,25 +821,24 @@ async function publishOutcome(
     } else if (until) {
       // A sibling's projection: skipped once its deadline has passed (the short delivery's summary_current path
       // reconciles the directory from the published object), and otherwise bounded by it.
-      if (until.now() >= until.at) {
+      if (until.passed()) {
         log.info("summary sibling directory deferred", { stage: "summary-short", kind, reason: "lease_budget" });
         return null;
       }
       const ready = { summary: outcome.summary!, model: outcome.model!, generatedAt: new Date(record.built_at) };
-      if (deps.directory) await publishShortSummary(deps.directory, dirKey, ready, m.trace_id);
+      if (deps.directory) await until.race(publishShortSummary(deps.directory, dirKey, ready, m.trace_id));
       else {
-        const bounded = await deps.db.pool.connect();
+        const projection = await checkoutBy(deps.db, until);
         try {
-          await bounded.query("BEGIN");
-          await boundTransaction(bounded, until);
-          await publishShortSummary(sqlShortSummaryDirectory(bounded as unknown as HoopDb), dirKey, ready, m.trace_id);
-          await bounded.query("COMMIT");
+          const ptx = boundedClient(projection, until);
+          await ptx.query("BEGIN");
+          await publishShortSummary(sqlShortSummaryDirectory(ptx as unknown as HoopDb), dirKey, ready, m.trace_id);
+          await ptx.query("COMMIT");
         } catch (err) {
-          await bounded.query("ROLLBACK").catch(() => undefined);
+          abandon(projection);
           throw err;
-        } finally {
-          bounded.release();
         }
+        projection.release();
       }
     } else await publishShortSummary(
       directory,
@@ -785,26 +867,32 @@ export const SIBLING_PUBLISH_RESERVE_MS = 20_000;
  * sibling delivery then runs as today.
  *
  * Deadline. The delivery's own kind is already published; this optional work must never hold its settlement
- * past the lease. All of it ends by the floor, `floorAt` = lease end - BOB_COSTAS_SHARED_READ_MIN_REMAINING_MS,
- * which keeps that reserve for settling the delivery. The model call must return by `writeBy` = floorAt -
- * SIBLING_PUBLISH_RESERVE_MS: the lookup, the model call and the publish each start only before writeBy
- * (checked before and after the lookup, and again after the model call), and a model call still running at
- * writeBy is abandoned (its result, if it ever comes, is dropped; the summarizer's own per-attempt timeout
- * ends it). The publish is bounded by floorAt inside (lock wait and statements by lock_timeout and
- * statement_timeout, the object write by per-call store timeouts, the directory projection skipped once
- * floorAt has passed). No write is detached: the publish is awaited, so the delivery returns only after it
- * ended. (A store call its timeout gave up on is raced, not cancelled, by summary-objects withDeadline, as on
- * every publish; the publish then fails and its transaction rolls back.)
+ * past the lease. One absolute deadline, the floor (`until`: lease end - BOB_COSTAS_SHARED_READ_MIN_REMAINING_MS,
+ * which keeps that reserve for settling the delivery), bounds every step: the pool checkouts, the lookup (its own
+ * transaction), the model call, the object write, every statement and the directory projection. Each await is
+ * raced against it (SiblingDeadline polls the delivery's clock), each statement runs with lock_timeout and
+ * statement_timeout set to what is left, and the deadline is checked again before every write step: before the
+ * object write, after it, before the upsert, before COMMIT and before the projection. Past it, the transaction is
+ * abandoned (its connection closed, never committed) and the delivery settles without waiting. The model call and
+ * the publish also start only before `writeBy` = floor - SIBLING_PUBLISH_RESERVE_MS (checked before and after the
+ * lookup, and after the model call), and a model call still running at writeBy is abandoned.
+ *
+ * What an abandoned await may still do after the delivery returns: a model call finishes into nothing; a statement
+ * on a closed connection never commits; an object PUT already sent may still land, as an orphan with no pointer.
+ * An orphan is never reused: every shared-read publish (sibling, or a delivery with the flag on) replaces the
+ * object at its key with its own completion (writeSummaryObject reuse: false), so the object, the row and the
+ * directory always carry the same completion.
  */
 async function publishSibling(
   kind: SummaryKind,
   digest: SessionDigest,
   m: ManifestV1,
-  t: Omit<PublishTarget, "row" | "regen" | "until"> & { currentKeyId: string; nowMs: () => number; floorAt: number },
+  t: Omit<PublishTarget, "row" | "regen" | "until"> & { currentKeyId: string; nowMs: () => number; until: SiblingDeadline },
 ): Promise<void> {
   const sibling = SIBLING[kind];
   const stage = `summary-${sibling}`;
-  const writeBy = t.floorAt - SIBLING_PUBLISH_RESERVE_MS;
+  const { until } = t;
+  const writeBy = until.at - SIBLING_PUBLISH_RESERVE_MS;
   const late = (step: string) => {
     if (t.nowMs() < writeBy) return false;
     log.info("summary sibling not built", { stage, kind: sibling, reason: "lease_budget", state: step });
@@ -812,7 +900,19 @@ async function publishSibling(
   };
   try {
     if (late("before_lookup")) return;
-    const row = (await t.deps.db.query<PointerRow>(POINTER_ROW_SQL, [...t.pk, sibling])).rows[0];
+    // The lookup runs in its own transaction, bounded like the publish (checkout, timeouts, race).
+    const lookup = await checkoutBy(t.deps.db, until);
+    let row: PointerRow | undefined;
+    try {
+      const ltx = boundedClient(lookup, until);
+      await ltx.query("BEGIN");
+      row = (await ltx.query<PointerRow>(POINTER_ROW_SQL, [...t.pk, sibling])).rows[0];
+      await ltx.query("COMMIT");
+    } catch (err) {
+      abandon(lookup);
+      throw err;
+    }
+    lookup.release();
     if (row && Number(row.revision) > m.revision) {
       log.info("summary sibling not built", { stage, kind: sibling, reason: "stale_revision" });
       return;
@@ -824,16 +924,12 @@ async function publishSibling(
     }
     // The lookup itself may have used the budget up.
     if (late("before_model")) return;
-    const building = outcomeFromDigest(sibling, digest, m, t.deps, t.message.ctx.orgId);
-    // An abandoned call's late failure is not an unhandled rejection.
-    building.catch(() => undefined);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const outcome = await Promise.race([
-      building,
-      new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), Math.max(0, writeBy - t.nowMs()));
-      }),
-    ]).finally(() => clearTimeout(timer));
+    const outcome = await new SiblingDeadline(writeBy, t.nowMs)
+      .race(outcomeFromDigest(sibling, digest, m, t.deps, t.message.ctx.orgId))
+      .catch((err) => {
+        if (err instanceof PipelineError && err.code === "summary_sibling_deadline") return null;
+        throw err;
+      });
     if (!outcome) {
       log.info("summary sibling not built", { stage, kind: sibling, reason: "lease_budget", state: "model_abandoned" });
       return;
@@ -844,7 +940,7 @@ async function publishSibling(
       ...t,
       regen: null,
       row,
-      until: { at: t.floorAt, now: t.nowMs },
+      until,
     });
     // Ids, counts and statuses only: never the summary or the model's output.
     log.info("bob costas summary", {
@@ -1123,12 +1219,13 @@ export function bobCostasHandler(
       throw new PipelineError(outcome.failAfterPublish, "the summary input could not be read; the summary was cleared", false);
     // BOB_COSTAS_SHARED_READ: only a digest that published ready is shared; quarantined, empty and unsupported
     // outcomes leave the sibling to its own delivery (every privacy path stays on that delivery).
-    if (sharedRead && built.digest && outcome.status === "ready")
-      await publishSibling(kind, built.digest, m, {
-        ...target,
-        currentKeyId,
-        nowMs,
-        floorAt: startedAt + leaseMs - minRemainingMs,
+    if (sharedRead && built.digest && outcome.status === "ready") {
+      // The floor: all sibling work ends by it, and the delivery settles by it whatever a sibling await does
+      // (publishSibling races each of its awaits against it; this race is the outer bound).
+      const until = new SiblingDeadline(startedAt + leaseMs - minRemainingMs, nowMs);
+      await until.race(publishSibling(kind, built.digest, m, { ...target, currentKeyId, nowMs, until })).catch(() => {
+        log.info("summary sibling not built", { stage: `summary-${SIBLING[kind]}`, kind: SIBLING[kind], reason: "lease_budget", state: "settled" });
       });
+    }
   };
 }
