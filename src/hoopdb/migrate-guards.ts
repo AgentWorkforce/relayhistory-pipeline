@@ -378,17 +378,18 @@ export const RUNTIME_APPLICATION_RLS_TABLES = [
  * release's binary (which could not list a relation or function a later migration creates)
  * the way it spies sessionsFunctionAclManifest.
  */
-export function runtimeApplicationAclCatalog(heldSql: readonly string[] = []): {
+export function runtimeApplicationAclCatalog(scope: RuntimeAclScope = {}): {
   tables: Readonly<Record<string, readonly string[]>>;
   sequences: readonly string[];
   rlsTables: readonly string[];
   functions: readonly string[];
   revoked: readonly string[];
 } {
-  // 96bulls 0007 held by a release target (its SQL is in heldSql): the prefix keeps the pre-cutover summary ACL
-  // (the base table, as before 0007) and neither the runtime view (absent) nor the revoke applies. Due or ledgered,
-  // the view is listed, so a missing one still refuses (the GRANT's regclass cast).
-  if (summaryCutoverHeld(heldSql)) {
+  // 96bulls 0007 held by this run's release target (scope.summaryCutoverHeld, decided once by the migrator from the
+  // exact held step name): the prefix keeps the pre-cutover summary ACL (the base table, as before 0007) and neither
+  // the runtime view (absent) nor the revoke applies, in the read-only preflight, the install and the post check
+  // alike. Due or ledgered, the view is listed, so a missing one still refuses (the GRANT's regclass cast).
+  if (scope.summaryCutoverHeld === true) {
     const { [SUMMARY_RUNTIME_VIEW]: _view, ...tables } = RUNTIME_APPLICATION_TABLE_PRIVILEGES;
     return {
       tables: { ...tables, ...PRE_SUMMARY_CUTOVER_TABLE_PRIVILEGES },
@@ -413,11 +414,13 @@ export const SUMMARY_RUNTIME_VIEW = "sessions.session_summaries_runtime";
 export const PRE_SUMMARY_CUTOVER_TABLE_PRIVILEGES: Readonly<Record<string, readonly string[]>> = {
   "sessions.session_summaries": ["SELECT", "INSERT", "UPDATE", "DELETE"],
 };
-/** True when a held step's SQL is 96bulls 0007 (it creates the runtime view). Comments are ignored. */
-export function summaryCutoverHeld(heldSql: readonly string[]): boolean {
-  return heldSql.some((text) =>
-    /\bcreate\s+view\s+sessions\.session_summaries_runtime\b/.test(
-      text.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/--[^\n]*/g, " ").toLowerCase()));
+/** The 96bulls step that performs the summary cutover (creates SUMMARY_RUNTIME_VIEW, revokes the base table). */
+export const SUMMARY_CUTOVER_STEP = "96bulls:0007_summary_erase_cutover.sql";
+/** The runtime ACL scope of one migrate run: decided once from its held steps, then used by every check. */
+export interface RuntimeAclScope { readonly summaryCutoverHeld?: boolean }
+/** The scope for a run holding exactly these steps (by name). */
+export function runtimeAclScope(held: ReadonlySet<string> | readonly string[]): RuntimeAclScope {
+  return { summaryCutoverHeld: (held instanceof Set ? held : new Set(held)).has(SUMMARY_CUTOVER_STEP) };
 }
 
 export const RUNTIME_APPLICATION_FUNCTIONS = [
@@ -692,6 +695,7 @@ export async function runtimeRoleViolations(
   tables: RuntimeTables,
   phase: "pre" | "post" = "post",
   heldSql: readonly string[] = [],
+  aclScope: RuntimeAclScope = {},
 ): Promise<string[]> {
   const out: string[] = [];
   const migrationOwner = cfg.mode === "rds"
@@ -804,7 +808,7 @@ export async function runtimeRoleViolations(
     );
   }
 
-  const catalog = runtimeApplicationAclCatalog(heldSql);
+  const catalog = runtimeApplicationAclCatalog(aclScope);
   const applicationTables = Object.keys(catalog.tables);
   const ids = (
     await client.query<{

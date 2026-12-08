@@ -21,6 +21,8 @@ import {
   RUNTIME_APPLICATION_POLICY,
   RUNTIME_APPLICATION_REVOKED_TABLES,
   runtimeApplicationAclCatalog,
+  runtimeAclScope,
+  type RuntimeAclScope,
   runtimeRoleViolations,
   sequencePreflight,
   adoptableIndexBuildPreflight,
@@ -639,7 +641,12 @@ async function migrationPreflight(
     await (profile.rdsLayout === "separate-database"
       ? rdsSeparateOwnerPreflight(client)
       : rdsOwnerPreflight(client));
-  const runtime = await runtimeRolePreflight(client, profile);
+  // Held steps of this run, decided ONCE here (unknown or refused target: nothing held, the stricter full-tree
+  // rules). The runtime ACL scope derived from them is used by this read-only preflight, the install and the
+  // post check alike (runMigrations asserts the apply-time split agrees).
+  const heldSteps = preflightHeld(schema, ledger, target);
+  const aclScope = runtimeAclScope(heldSteps);
+  const runtime = await runtimeRolePreflight(client, profile, aclScope);
   // Durable function boundary gate, every non-local mode: the selected control must be
   // proven by the catalog. Only explicit local (Docker dev) mode is ungated.
   if (profile.mode !== "local") {
@@ -663,9 +670,9 @@ async function migrationPreflight(
   // applied by this run and are not checked (preflightHeld).
   await adoptableIndexBuildPreflight(client, schema, ledger, {
     allowBlockingIndexBuild: profile.allowBlockingIndexBuild === true,
-    held: preflightHeld(schema, ledger, target),
+    held: heldSteps,
   });
-  return { ledger, ledgerSha256, renameAliases, runtime };
+  return { ledger, ledgerSha256, renameAliases, runtime, aclScope };
 }
 /** Each step's file sha256, by step name. */
 async function stepSha256s(steps: Step[]): Promise<Map<string, string>> {
@@ -770,7 +777,7 @@ export async function runMigrations(
       (st) => st.name.startsWith("upstream:") || st.name.startsWith("96bulls:"),
     );
     // Read-only preflight, all under the lock: nothing below writes until every check passes.
-    const { ledger, ledgerSha256, runtime } = await migrationPreflight(client, profile, schema, opts.target);
+    const { ledger, ledgerSha256, runtime, aclScope } = await migrationPreflight(client, profile, schema, opts.target);
     if (opts.expectedLedgerSha256 !== undefined &&
         ledgerSha256 !== opts.expectedLedgerSha256)
       throw profileError("release_ledger_changed", "database ledger changed since the approved read-only plan");
@@ -795,6 +802,9 @@ export async function runMigrations(
       )
         throw profileError("release_target_pending_changed", "pending steps up to the release target differ from the approved plan");
       held = new Set(split.held);
+      // The apply-time split must reach the preflight's decision (same ledger, under the same lock).
+      if (runtimeAclScope(held).summaryCutoverHeld !== (aclScope.summaryCutoverHeld === true))
+        throw profileError("release_target_scope_changed", "the held summary cutover differs between preflight and apply");
     }
     // The generation this run validates and marks PASS. No target binding: generation()
     // of this tree (unchanged). With a binding (required whenever steps are held): the
@@ -883,13 +893,14 @@ export async function runMigrations(
         "REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA sessions FROM PUBLIC",
       );
       if (runtime !== "dedicated") return;
-      await installRuntimeApplicationAcl(client, profile.runtimeRole, heldSql);
+      await installRuntimeApplicationAcl(client, profile.runtimeRole, heldSql, aclScope);
       const violations = await runtimeRoleViolations(
         client,
         runtimeCfg(profile),
         RUNTIME_TABLES,
         "post",
         heldSql,
+        aclScope,
       );
       if (violations.length)
         throw profileError(
@@ -1072,9 +1083,10 @@ async function installRuntimeApplicationAcl(
   client: MigrationClient,
   role: string,
   heldSql: readonly string[] = [],
+  aclScope: RuntimeAclScope = {},
 ): Promise<void> {
   // Held-aware: while a release target holds 96bulls 0007, the prefix keeps the pre-cutover summary ACL.
-  const catalog = runtimeApplicationAclCatalog(heldSql);
+  const catalog = runtimeApplicationAclCatalog(aclScope);
   // A relation the runtime role must no longer reach (an older install still holds its grant). Revoked on
   // every run, before any grant, only when the relation exists.
   for (const relation of catalog.revoked ?? RUNTIME_APPLICATION_REVOKED_TABLES) {
@@ -1167,6 +1179,7 @@ async function readLedger(
 async function runtimeRolePreflight(
   client: MigrationClient,
   profile: MigrationProfile,
+  aclScope: RuntimeAclScope = {},
 ): Promise<"owner" | "dedicated"> {
   const r = (
     await client.query<{ rolname: string; me: string }>(
@@ -1197,6 +1210,8 @@ async function runtimeRolePreflight(
     runtimeCfg(profile),
     RUNTIME_TABLES,
     "pre",
+    [],
+    aclScope,
   );
   if (violations.length)
     throw profileError(
