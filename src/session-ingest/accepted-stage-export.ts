@@ -78,7 +78,8 @@
  * verdict per page of those keys, optionally scoped to a set of orgs. Counts only: never a key, tenant id or hash.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { isObjectStoreError, objectKey, ObjectStoreError, readAll, storeTransportCause, type ObjectStore, type ObjectVersion } from "../shared/vendor.ts";
+import { isObjectStoreError, objectKey, readAll, type ObjectStore, type ObjectVersion } from "../shared/vendor.ts";
+import { REQUEST_TIMEOUT_MS, TRANSIENT_ATTEMPTS, retryTransient, timedReads, transientBackoffMs } from "./transient-reads.ts";
 import {
   ACCEPTED_SUFFIX, SUPERSEDED_SUFFIX, acceptedCompleteKey, acquireExclusiveLock, assertDrainUnlocked, assertPeerUnlocked, drainLockKey, exportLockKey, parseAcceptedComplete, parseAcceptedMarker, parseStagedKey,
   DRAIN_LOCK_TTL_MS, type AcceptedComplete, type AcceptedMarker, type DrainLease, type SupersededRecord,
@@ -154,13 +155,15 @@ export interface ExportOptions {
  * Object-store attempts on `transient` per call (first included). A 50k-stage production export saw ~0.2% transient
  * failures on single attempts (failed_codes store_transient), which leaves every org incomplete; retried, they clear.
  */
-export const EXPORT_TRANSIENT_ATTEMPTS = 5;
+export const EXPORT_TRANSIENT_ATTEMPTS = TRANSIENT_ATTEMPTS;
 /** Backoff ceiling before retry n (0-based): 250 ms doubling, capped at 4 s (the read retry draws in [0, ceiling]). */
-export const exportTransientBackoffMs = (n: number) => Math.min(4000, 250 * 2 ** n);
+export const exportTransientBackoffMs = transientBackoffMs;
 /** Per object-store read attempt (ExportOptions.requestTimeoutMs). */
-export const EXPORT_REQUEST_TIMEOUT_MS = 30_000;
+export const EXPORT_REQUEST_TIMEOUT_MS = REQUEST_TIMEOUT_MS;
 /** A progress line every this many verdict pages (ExportOptions.progressEvery). */
 export const EXPORT_PROGRESS_EVERY = 10;
+/** The export's read timeout and transient retry (transient-reads.ts, shared with the buffered drain). */
+export { retryTransient, timedReads };
 
 /**
  * The phase-timing labels, in line order (diagnostics only, never in the summary). Two kinds:
@@ -213,93 +216,6 @@ export function formatPhaseLine(at: "page" | "end", elapsedMs: number, totals: P
     return `${label}=${Math.round(ms)}ms/${calls}c/${pct.toFixed(1)}%`;
   });
   return `accepted-stage-export phases at=${at} elapsed_ms=${elapsed} ${fields.join(" ")}`;
-}
-
-/** A body already read whole, as a one-chunk stream. */
-const bytesStream = (bytes: Uint8Array) => new ReadableStream<Uint8Array>({ start(c) { if (bytes.byteLength) c.enqueue(bytes); c.close(); } });
-
-/**
- * `store` with every READ bounded in time: each getObject, head and list attempt gets its own
- * AbortSignal.timeout(timeoutMs), passed to the store, which aborts the request (and a GET's body) with it (the HTTP
- * adapters: S3, GCS, Azure; the fs store ignores it). The attempt is always AWAITED to its settlement, never raced or
- * abandoned: a retry, and the export's return, only ever follow a request that has ended, so the requests in flight
- * never exceed the callers' own concurrency. (A store that ignores the signal is simply waited for, as before.)
- * getObject reads the body WHOLE inside the attempt, so a stall or a reset mid-body is part of the call (and of the
- * retry around it), never of the caller's later read. Errors: a store error is thrown as is (S3 already reports an
- * aborted request as `transient`); any other error after this attempt's signal fired, or a non-store failure of the
- * transport (abort, timeout, socket, DNS, TLS: storeTransportCause, structured fields only), is thrown as the store's
- * own `transient`; anything else is thrown as is. `get` (unused by the export) and writes (put, delete) pass through
- * untouched: an aborted write leaves unknown whether it landed.
- */
-export function timedReads(store: ObjectStore, timeoutMs: number): ObjectStore {
-  const transient = (cause: ReturnType<typeof storeTransportCause>) =>
-    new ObjectStoreError("transient", store.backend, cause === "timeout" ? "read timed out" : "read failed", { transportCause: cause });
-  const bounded = async <T>(callerSignal: AbortSignal | undefined, work: (signal: AbortSignal) => Promise<T>): Promise<T> => {
-    const deadline = AbortSignal.timeout(timeoutMs);
-    try {
-      return await work(callerSignal ? AbortSignal.any([callerSignal, deadline]) : deadline);
-    } catch (error) {
-      if (isObjectStoreError(error)) throw error;
-      if (deadline.aborted) throw transient("timeout");
-      const cause = storeTransportCause(error);
-      if (cause !== "other") throw transient(cause);
-      throw error;
-    }
-  };
-  type Signal = { signal?: AbortSignal };
-  const reads: Partial<Record<PropertyKey, unknown>> = {
-    getObject: (k: Parameters<ObjectStore["getObject"]>[0], r?: Parameters<ObjectStore["getObject"]>[1], op?: Signal) =>
-      bounded(op?.signal, async (signal) => {
-        const got = await store.getObject(k, r, { ...op, signal });
-        return { meta: got.meta, body: bytesStream(await readAll(got.body)) };
-      }),
-    head: (k: Parameters<ObjectStore["head"]>[0], op?: Signal) => bounded(op?.signal, (signal) => store.head(k, { ...op, signal })),
-    list: (p: Parameters<ObjectStore["list"]>[0], c?: string, op?: Signal) => bounded(op?.signal, (signal) => store.list(p, c, { ...op, signal })),
-  };
-  return new Proxy(store, {
-    get(target, prop) {
-      if (Object.hasOwn(reads, prop)) return reads[prop];
-      const value = (target as unknown as Record<PropertyKey, unknown>)[prop];
-      return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(target) : value;
-    },
-  });
-}
-
-/**
- * `store` with every object read, list and write of the run (getObject, head, list, put) retried on ObjectStoreError
- * `transient`, at most `attempts` times in all, backing off between tries (full jitter: a random pause in [0,
- * exportTransientBackoffMs(n)], so calls throttled together do not retry together); any other error, and the last
- * transient one, is thrown as is. Not the lease's acquire, renew or release (its CAS must not be replayed). The export
- * wraps it around timedReads(...), which reads a response body whole inside the call: a read that times out, or whose
- * body fails in transport, is then such a `transient` and spends the same one budget (no second retry layer). How a
- * retried put whose first attempt landed settles:
- * - a create (ifNoneMatch) with identical content: the store answers created:false, an idempotent success (a proof
- *   then counts as proofs_existing; a sidecar create counts as written);
- * - a create with other content: already_exists. The proof reads back and accepts only a record naming this stage's
- *   bytes; the superseded record accepts any (it is there either way, and is then not counted in superseded);
- * - a CAS (ifMatch, the sidecar replacing an earlier verdict): precondition_failed. The sidecar reads back and
- *   accepts only exactly this verdict; anything else is the conflict it was.
- */
-export function retryTransient(store: ObjectStore, attempts: number, sleep: (ms: number) => Promise<void>, random: () => number = Math.random): ObjectStore {
-  const retried = new Set<PropertyKey>(["getObject", "head", "list", "put"]);
-  return new Proxy(store, {
-    get(target, prop) {
-      const value = (target as unknown as Record<PropertyKey, unknown>)[prop];
-      if (typeof value !== "function") return value;
-      const fn = (value as (...a: unknown[]) => unknown).bind(target);
-      if (!retried.has(prop)) return fn;
-      return async (...args: unknown[]) => {
-        for (let n = 0; ; n++) {
-          try {
-            return await fn(...args);
-          } catch (error) {
-            if (!isObjectStoreError(error, "transient") || n + 1 >= attempts) throw error;
-            await sleep(Math.floor(random() * (exportTransientBackoffMs(n) + 1)));
-          }
-        }
-      };
-    },
-  });
 }
 
 /** Path B's ceiling on a parity row's age (6 h). */

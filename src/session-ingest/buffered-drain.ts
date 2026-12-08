@@ -80,18 +80,19 @@
  * Nothing here logs, and the summary holds counts only: never a key, tenant id or content.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { isObjectStoreError, objectKey, type ObjectStore, type ObjectVersion } from "../shared/vendor.ts";
+import { isObjectStoreError, objectKey, STORE_TRANSPORT_CAUSES, storeTransportCause, type ObjectStore, type ObjectStoreError, type ObjectVersion } from "../shared/vendor.ts";
 import { layoutComponent } from "../shared/layout-component.ts";
 import { journalKey } from "./async-admission.ts";
-import type { LedgerTenant } from "./ledger.ts";
+import { LedgerUnavailableError, type LedgerTenant } from "./ledger.ts";
 import {
   entryForgotten, fenceAuthorityKey, fenceAuthorityStopKey, fenceEpoch, hasPendingReset, isDeletedForAdmission, newFence, orgFenceAuthorityKey, recordGeneration, s3LedgerObjects,
   sessionKeyHash, validFenceAuthority, validOrgFenceAuthority, type FenceDoc, type FenceRead, type IndexEntry, type IndexEntryInput,
 } from "./ledger-s3.ts";
 import { fitLine } from "./oversize.ts";
-import { canonicalHolds, readCanonicalSession, type CanonicalLine } from "./drain-materialization.ts";
+import { CanonicalReadError, canonicalHolds, readCanonicalSession, type CanonicalLine } from "./drain-materialization.ts";
 import { routedRawChunkSealerDeps } from "../../packages/pipeline/src/lib/scrub-engine/index.ts";
 import { BUFFER_STAGE_MAX_BYTES, decodeStaged, type StagedHeader } from "./staging.ts";
+import { ObjectTooLargeError, REQUEST_TIMEOUT_MS, TRANSIENT_ATTEMPTS, boundedRead, retryTransient, timedReads } from "./transient-reads.ts";
 import {
   IngestWriteError,
   NO_SESSION_HARNESS,
@@ -112,6 +113,8 @@ export const MATERIALIZATION_VERSION = 1;
  * writes ONLY stages with a sidecar naming their exact bytes, and none of an org without a completion object.
  */
 export const ACCEPTED_SUFFIX = ".accepted.json";
+/** The most the drain reads of an accepted sidecar (1 MiB). */
+const ACCEPTED_MAX_BYTES = 1024 * 1024;
 /**
  * Create-only `<stage key>.superseded.json` (accepted-stage-export.ts): the stage left SQL's candidate set after an
  * earlier export wrote its sidecar. The drain never writes a superseded stage (`stage_superseded`), whatever its sidecar.
@@ -268,31 +271,6 @@ async function readText(store: ObjectStore, key: string, max = 8 * 1024 * 1024):
   }
   const bytes = await boundedRead(object.body, max);
   return { text: decoder.decode(bytes), version: object.meta.version };
-}
-
-async function boundedRead(body: ReadableStream<Uint8Array>, max: number): Promise<Uint8Array> {
-  const reader = body.getReader();
-  const parts: Uint8Array[] = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const r = await reader.read();
-      if (r.done) break;
-      size += r.value.byteLength;
-      if (size > max) throw new Error("object_too_large");
-      parts.push(r.value);
-    }
-  } finally {
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
-  }
-  const out = new Uint8Array(size);
-  let at = 0;
-  for (const p of parts) {
-    out.set(p, at);
-    at += p.byteLength;
-  }
-  return out;
 }
 
 export function s3DrainLedger(store: ObjectStore, keyRoot: string, opts: { sleep?: (ms: number) => Promise<void>; random?: () => number; nowMs?: () => number } = {}): DrainLedger {
@@ -453,6 +431,97 @@ export interface DrainSummary {
    * verdict), so the run starts from the beginning: drained objects are skipped by their markers.
    */
   resume: "none" | "resumed" | "reset_export_changed";
+  /**
+   * Present only when some object was `internal_error`: each one counted by `<site>__<code>` (internalErrorCode), the
+   * site being where it was raised (`read` the staged object, `hold_release` before an ambiguous replacement ends,
+   * `accepted_read` the export's sidecar and its verdict, `drain` the object's drain). Every key is a lowercase
+   * identifier of at most 64 characters, as backlog-ops' counts-only receipt requires (countsOnly). At most
+   * INTERNAL_ERROR_CAUSES_MAX distinct entries; a further new one is counted under `overflow`. Closed codes only: never
+   * an error message, class name, key, path or tenant id.
+   */
+  internal_error_causes?: Record<string, number>;
+}
+
+/** Where an `internal_error` was raised (DrainSummary.internal_error_causes). */
+export type InternalErrorSite = "read" | "hold_release" | "accepted_read" | "drain";
+/** Distinct `<site>__<code>` entries kept in internal_error_causes before new ones fold into `overflow`. */
+export const INTERNAL_ERROR_CAUSES_MAX = 16;
+/** Every cause the closed rules below do not name (internalErrorCode). */
+export const INTERNAL_ERROR_OTHER = "other_error";
+/** backlog-ops' receipt key (countsOnly): the shape every internal_error_causes key keeps. */
+const RECEIPT_KEY = /^[a-z][a-z0-9_]{0,63}$/u;
+const STORE_CODES: ReadonlySet<string> = new Set(Object.keys({
+  not_found: 0, already_exists: 0, precondition_failed: 0, content_mismatch: 0, invalid_key: 0, invalid_argument: 0, unsupported: 0,
+  unauthorized: 0, transient: 0, backend: 0,
+} satisfies Record<ObjectStoreError["code"], 0>));
+const TRANSPORT_CAUSES: ReadonlySet<string> = new Set<string>(STORE_TRANSPORT_CAUSES);
+/** The closed codes of the pipeline's own errors a drain step can throw, each reported as itself. */
+const PIPELINE_CODES: ReadonlySet<string> = new Set(Object.keys({
+  drain_locked: 0, drain_peer_locked: 0, drain_lock_invalid: 0, drain_lock_lost: 0, journal_invalid: 0,
+  tenant_not_a_segment: 0, foreign_manifest: 0, manifest_identity_mismatch: 0, manifest_contended: 0, pointer_invalid: 0,
+  manifest_invalid: 0, chunk_missing: 0, chunk_digest_mismatch: 0, chunk_invalid: 0,
+} satisfies Record<DrainLockError["code"] | DrainLedgerError["code"] | IngestWriteError["code"] | CanonicalReadError["code"], 0>));
+/**
+ * PostgreSQL's SQLSTATE classes (the first two characters; appendix A), plus this repository's RH class
+ * (ORG_ADMISSION_HELD_SQLSTATE): a Postgres error is reported by its class only, so the labels stay a fixed set.
+ */
+const SQLSTATE_CLASSES: ReadonlySet<string> = new Set([
+  "00", "01", "02", "03", "08", "09", "0A", "0B", "0F", "0L", "0P", "0Z", "20", "21", "22", "23", "24", "25", "26", "27", "28", "2B",
+  "2D", "2F", "34", "38", "39", "3B", "3D", "3F", "40", "42", "44", "53", "54", "55", "57", "58", "72", "F0", "HV", "P0", "XX", "RH",
+]);
+/** One property read, contained: a throwing getter or a proxy trap reads as undefined (fence-authority-marker `field`). */
+function field(e: unknown, k: string): unknown {
+  if (typeof e !== "object" || e === null) return undefined;
+  try { return (e as Record<string, unknown>)[k]; } catch { return undefined; }
+}
+const str = (v: unknown): string => (typeof v === "string" ? v : "");
+/**
+ * The closed label of an `internal_error`'s cause, from STRUCTURED fields only and always a member of a fixed set (the
+ * marker's markerErrorClass pattern): never message text, a class name, a key or an id, and it never throws.
+ * - an ObjectStoreError: `store_<code>`, or `store_<code>_<transport cause>` when the store recorded one (both checked
+ *   against the store's closed sets);
+ * - the pipeline's own errors (drain lock and ledger, ingest write, canonical read): their closed code; a
+ *   LedgerUnavailableError: `ledger_store_<store code>` or `ledger_other`;
+ * - a Postgres error (a `severity` and a 5-character code of a known class): `sqlstate_<class>`;
+ * - a transport failure (storeTransportCause): `transport_<cause>`;
+ * - the bounded read's ObjectTooLargeError: `object_too_large`;
+ * - anything else, and any failure to classify: `other_error`.
+ */
+export function internalErrorCode(error: unknown): string {
+  try {
+    if (isObjectStoreError(error)) {
+      const code = str(field(error, "code")), t = field(error, "transportCause");
+      if (!STORE_CODES.has(code)) return INTERNAL_ERROR_OTHER;
+      if (t === undefined || t === "other") return `store_${code}`;
+      return typeof t === "string" && TRANSPORT_CAUSES.has(t) ? `store_${code}_${t}` : INTERNAL_ERROR_OTHER;
+    }
+    if (error instanceof ObjectTooLargeError) return "object_too_large";
+    const code = str(field(error, "code"));
+    if (error instanceof DrainLockError || error instanceof DrainLedgerError || error instanceof IngestWriteError || error instanceof CanonicalReadError)
+      return PIPELINE_CODES.has(code) ? code : INTERNAL_ERROR_OTHER;
+    if (error instanceof LedgerUnavailableError)
+      return code.startsWith("ledger_store_") && STORE_CODES.has(code.slice("ledger_store_".length)) ? code : "ledger_other";
+    if (/^[0-9A-Z]{5}$/u.test(code) && typeof field(error, "severity") === "string" && SQLSTATE_CLASSES.has(code.slice(0, 2)))
+      return `sqlstate_${code.slice(0, 2).toLowerCase()}`;
+    if (typeof error !== "object" || error === null) return INTERNAL_ERROR_OTHER;
+    const transport = storeTransportCause(error);
+    return transport !== "other" && TRANSPORT_CAUSES.has(transport) ? `transport_${transport}` : INTERNAL_ERROR_OTHER;
+  } catch {
+    return INTERNAL_ERROR_OTHER;
+  }
+}
+
+/**
+ * Count one `internal_error` cause into `summary` (DrainSummary.internal_error_causes). Contained: it never throws, so
+ * the diagnosis can never change the outcome the caller notes (a failure counts as `<site>__other_error`).
+ */
+export function countInternalErrorCause(summary: DrainSummary, site: InternalErrorSite, error: unknown): void {
+  const causes = (summary.internal_error_causes ??= {});
+  let entry = `${site}__${internalErrorCode(error)}`;
+  // Never reached by the fixed labels above (the longest is well under 64): a guard, so the receipt is never refused.
+  if (!RECEIPT_KEY.test(entry)) entry = `${site}__${INTERNAL_ERROR_OTHER}`;
+  if (!Object.hasOwn(causes, entry) && Object.keys(causes).length >= INTERNAL_ERROR_CAUSES_MAX) entry = "overflow";
+  causes[entry] = (causes[entry] ?? 0) + 1;
 }
 
 function emptySummary(mode: DrainSummary["mode"]): DrainSummary {
@@ -466,7 +535,7 @@ function emptySummary(mode: DrainSummary["mode"]): DrainSummary {
 }
 
 type Decoded = { header: StagedHeader; groups: Group[]; sha256: string };
-type Read = { kind: "live"; decoded: Decoded } | { kind: "redacted"; barrier: Record<string, unknown> } | { kind: "vanished" | "corrupt" | "key_mismatch" | "internal_error" };
+type Read = { kind: "live"; decoded: Decoded } | { kind: "redacted"; barrier: Record<string, unknown> } | { kind: "vanished" | "corrupt" | "key_mismatch" } | { kind: "internal_error"; error: unknown };
 
 /** Validate a decoded staged object against its key and the buffered line contract. */
 export function validateStaged(key: StagedKeyParts, packedSha256: string, header: StagedHeader, groups: Group[]): "ok" | "corrupt" | "key_mismatch" {
@@ -505,13 +574,15 @@ async function readStagedObject(store: ObjectStore, key: string, parts: StagedKe
     object = await store.getObject(objectKey(key));
   } catch (error) {
     if (isObjectStoreError(error, "not_found")) return { kind: "vanished" };
+    // A store that reads the body inside the call (timedReads with maxBytes) refuses an oversized one here.
+    if (error instanceof ObjectTooLargeError) return { kind: "corrupt" };
     throw error;
   }
   let packed: Uint8Array;
   try {
     packed = await boundedRead(object.body, BUFFER_STAGE_MAX_BYTES);
   } catch (error) {
-    if ((error as Error)?.message === "object_too_large") return { kind: "corrupt" };
+    if (error instanceof ObjectTooLargeError) return { kind: "corrupt" };
     throw error;
   }
   // buffered-gc.ts ensureBufferedBarrier: the original key overwritten by a small JSON redaction barrier.
@@ -879,7 +950,20 @@ export interface DrainOptions {
   now?: () => Date;
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
+  /**
+   * Attempts per staged-object and accepted-sidecar read on the store's `transient` (a throttle, 408/429, 5xx, or a
+   * read timeout), the first included; default DRAIN_TRANSIENT_ATTEMPTS. 1 = no retry. Only those two reads (the
+   * export's retryTransient policy); no write is ever retried here.
+   */
+  transientAttempts?: number;
+  /** Per attempt of those two reads, milliseconds (the export's timedReads); default DRAIN_REQUEST_TIMEOUT_MS. */
+  requestTimeoutMs?: number;
 }
+
+/** DrainOptions.transientAttempts default: the export's (EXPORT_TRANSIENT_ATTEMPTS). */
+export const DRAIN_TRANSIENT_ATTEMPTS = TRANSIENT_ATTEMPTS;
+/** DrainOptions.requestTimeoutMs default: the export's (EXPORT_REQUEST_TIMEOUT_MS). */
+export const DRAIN_REQUEST_TIMEOUT_MS = REQUEST_TIMEOUT_MS;
 
 /** S3 key order for org prefixes: compare `<org>/`, not `<org>` (`a-b/` sorts before `a/`). */
 const orgOrder = (orgs: string[]) => [...new Set(orgs)].sort((a, b) => (`${a}/` < `${b}/` ? -1 : `${a}/` > `${b}/` ? 1 : 0));
@@ -899,10 +983,25 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
   if (!Number.isSafeInteger(lockTtlMs) || lockTtlMs < 1_000) throw new Error("drain_lock_ttl_invalid");
   const resetMarginMs = opts.resetMarginMs ?? RESET_MARGIN_DEFAULT_MS;
   if (!Number.isSafeInteger(resetMarginMs) || resetMarginMs < RESET_MARGIN_MIN_MS) throw new Error("drain_reset_margin_invalid");
+  const transientAttempts = opts.transientAttempts ?? DRAIN_TRANSIENT_ATTEMPTS;
+  if (!Number.isInteger(transientAttempts) || transientAttempts < 1 || transientAttempts > 10) throw new Error("drain_transient_attempts_invalid");
+  const requestTimeoutMs = opts.requestTimeoutMs ?? DRAIN_REQUEST_TIMEOUT_MS;
+  if (!Number.isInteger(requestTimeoutMs) || requestTimeoutMs < 1 || requestTimeoutMs > 600_000) throw new Error("drain_request_timeout_invalid");
   const raw = opts.dryRun ? readOnlyStore(opts.store) : opts.store;
   // Every mutation but the lease's own goes through `store`, which refuses a put the moment the lease is not
   // fresh (DrainLockError: never retried by the writer), so a long write stops between any two objects.
   const store = opts.dryRun ? raw : leaseGuardedStore(raw, () => leaseOk());
+  /**
+   * The staged-object and accepted-sidecar reads only (drainGroup): each attempt bounded in time and in bytes (that
+   * read's own limit, enforced while the body streams, as before), retried on `transient` as the export does. Over a
+   * read-only view, so nothing written through it could ever be replayed.
+   */
+  const retriedReads = (maxBytes: number) => retryTransient(
+    timedReads(readOnlyStore(store), requestTimeoutMs, { maxBytes }),
+    transientAttempts, opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))), opts.random,
+  );
+  const stagedReads = retriedReads(BUFFER_STAGE_MAX_BYTES);
+  const sidecarReads = retriedReads(ACCEPTED_MAX_BYTES);
   const ledger = opts.ledger ?? s3DrainLedger(store, opts.keyRoot, { ...(opts.sleep ? { sleep: opts.sleep } : {}), ...(opts.random ? { random: opts.random } : {}) });
   const target: WriteTarget = {
     store, keyRoot: opts.keyRoot,
@@ -1219,10 +1318,10 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
     for (const key of group.staged) {
       if (!candidate(key)) continue;
       try {
-        reads.set(key, await readStagedObject(store, key, parseStagedKey(key)!, opts.decompress));
-      } catch {
+        reads.set(key, await readStagedObject(stagedReads, key, parseStagedKey(key)!, opts.decompress));
+      } catch (error) {
         // A storage failure (not a content verdict): left for a rerun.
-        reads.set(key, { kind: "internal_error" });
+        reads.set(key, { kind: "internal_error", error });
       }
     }
     for (const key of group.staged) {
@@ -1254,6 +1353,7 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
       if (read.kind !== "live") {
         // An undrainable object has no header to name its user: a hold entry naming it is pruned by the user's
         // next batch (liveHold).
+        if (read.kind === "internal_error") countInternalErrorCause(summary, "read", read.error);
         note(read.kind);
         continue;
       }
@@ -1276,7 +1376,8 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
             note("hold_failed");
             continue;
           }
-        } catch {
+        } catch (error) {
+          countInternalErrorCause(summary, "hold_release", error);
           note("internal_error");
           continue;
         }
@@ -1287,7 +1388,7 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
       // stage is live, and keep lines that exist in this object.
       let marker: AcceptedMarker;
       try {
-        const got = await readText(store, key + ACCEPTED_SUFFIX, 1024 * 1024);
+        const got = await readText(sidecarReads, key + ACCEPTED_SUFFIX, ACCEPTED_MAX_BYTES);
         const parsed = got ? parseAcceptedMarker(got.text) : null;
         const groups = read.decoded.groups;
         const refusal: ObjectOutcome | null = !parsed || parsed.stage_sha256 !== read.decoded.sha256 ? "accepted_mismatch"
@@ -1303,13 +1404,15 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
           continue;
         }
         marker = parsed!;
-      } catch {
+      } catch (error) {
+        countInternalErrorCause(summary, "accepted_read", error);
         note("internal_error");
         continue;
       }
       try {
         note(await drainOne(key, read.decoded, marker));
-      } catch {
+      } catch (error) {
+        countInternalErrorCause(summary, "drain", error);
         note("internal_error");
       }
     }

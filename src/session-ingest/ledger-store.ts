@@ -110,11 +110,11 @@ export function ledgerRoutedStore(main: ObjectStore, ledger: ObjectStore, keyRoo
   const pick = (key: unknown) => (isLedger(String(key)) ? ledger : main);
   const k = (i: Item) => String(i.key);
 
-  async function merged(prefix: Parameters<ObjectStore["list"]>[0], cursor: string | undefined): Promise<Page> {
+  async function merged(prefix: Parameters<ObjectStore["list"]>[0], cursor: string | undefined, options?: Parameters<ObjectStore["list"]>[2]): Promise<Page> {
     const s = decode(cursor);
     const fetch = async (store: ObjectStore, at: string | null | undefined, own: (key: string) => boolean) => {
       if (at === null) return null;
-      const page = await store.list(prefix, at);
+      const page = await store.list(prefix, at, options);
       return { page, items: page.items.filter((i) => own(k(i)) && (s.a === undefined || k(i) > s.a)) };
     };
     // Both physical LISTs SETTLE before this one answers, so a caller that retries or moves on never leaves a LIST
@@ -154,22 +154,23 @@ export function ledgerRoutedStore(main: ObjectStore, ledger: ObjectStore, keyRoo
     return { items, ...(next.m === null && next.l === null ? {} : { nextCursor: encode(next) }) };
   }
 
+  // A read's options (its abort signal: a caller's timeout) reach the chosen store, as they would the store itself.
   return {
     backend: main.backend,
-    head: (key) => pick(key).head(key),
+    head: (key, options) => pick(key).head(key, options),
     get: (key, range) => pick(key).get(key, range),
-    getObject: (key, range) => pick(key).getObject(key, range),
+    getObject: (key, range, options) => pick(key).getObject(key, range, options),
     presignGet: (key, ttl) => pick(key).presignGet(key, ttl),
     put: (key, body, opts) => pick(key).put(key, body, opts),
     delete: (key) => pick(key).delete(key),
-    list: async (prefix, cursor) => {
+    list: async (prefix, cursor, options) => {
       const scope = ledgerListScope(keyRoot, String(prefix));
-      if (scope === "main") return main.list(prefix, cursor);
+      if (scope === "main") return main.list(prefix, cursor, options);
       if (scope === "ledger") {
-        const page = await ledger.list(prefix, cursor);
+        const page = await ledger.list(prefix, cursor, options);
         return { ...page, items: page.items.filter((i) => isLedger(k(i))) };
       }
-      return merged(prefix, cursor);
+      return merged(prefix, cursor, options);
     },
   } as ObjectStore;
 }
