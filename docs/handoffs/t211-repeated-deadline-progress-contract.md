@@ -82,6 +82,14 @@ id. It does not resolve and check both aliases. Workspace attribution additional
 workspace from existing event rows or live pointers (`page.ts:286-348`). These markers remain
 useful fail-closed signals, but they cannot be the atomic publication mechanism.
 
+There is a second, independent visibility gap on a replicated ClickHouse deployment. Seeing a
+committed head does not prove that the serving replica has every part of its generation. A lagging
+replica can make the candidate query look legitimately empty, or can return a strict subset; the
+newest query cannot distinguish either case after the fact. Checking a seal on another replica or
+after candidate selection is too late. Worker and Lambda therefore need the same admission
+primitive, executed against the exact serving replica before **every** candidate query, including a
+query expected to return no rows.
+
 ## 4. Compared designs
 
 ### A. Resume chunks while writing the live table; use existing completion gates
@@ -137,6 +145,73 @@ projection; neither is implemented by this branch.
    rereading the current head. Missing generation rows abort the page rather than returning a
    subset.
 
+#### Publication authority and serving-replica visibility
+
+The additive registry assigns a monotonic `publication_seq` within each workspace. Every committed
+head, erase tombstone, reset tombstone, and recreation is one ordered publication. The PG row is
+the authority for the latest admitted sequence and scope incarnation; it is not itself evidence
+that a ClickHouse replica can serve that sequence. Every reserved sequence becomes either a
+committed operation or an explicit terminal no-op/abandon record, so a failed finalizer cannot
+leave an unfillable hole in the ordered prefix.
+
+Each ClickHouse replica independently certifies a contiguous workspace publication prefix. A
+certificate is `(replica_id, workspace, publication_seq, reader_ruleset)` and is written only by a
+replica-local verifier after it can read, with `FINAL`, all generation rows and chunk seals covered
+by that prefix and reproduce their sealed counts and versioned digests. It cannot be copied from a
+publisher acknowledgment. A hole, mismatched digest, unverified tombstone, or missing generation
+stops the prefix. The certificate is monotonic for one replica incarnation; replacing/restoring a
+replica creates a new `replica_id` and starts uncertified. The certificate lives in replica-local
+state and is read through the same pinned route as the events; a distributed certificate table
+would only move the visibility race.
+
+The read binding must route the admission query, candidate query, and newest query to one named
+replica for the request. If the infrastructure cannot prove that routing, generation reads remain
+disabled. Pre-candidate admission succeeds only when the local certificate covers the PG
+publication token; the certificate means its local verifier already reproduced all covered
+generation counts/digests. After candidate selection and before newest, the reader also checks each
+returned generation against its local seal. The candidate SQL is not run on admission failure.
+This check is required even when the correct result is an empty page: only a covered publication
+token can authorize an empty answer.
+
+The PG publication catalog is multi-versioned by `publication_seq`. Head rows contain
+`scope_incarnation`, `generation`, the final count/digest, and their source/erase epoch. ClickHouse
+candidate selection takes the admitted sequence as an upper bound and returns that incarnation and
+generation with every candidate. It does not resolve an unversioned latest head.
+
+#### Read pins, draining, reset, and recreation
+
+Before replica admission, a reader creates a bounded PG read pin on the chosen workspace
+publication token and scope incarnation. A token pin protects all generations visible at that
+snapshot while candidate selection runs. The candidate result narrows the pin to the exact
+generation set before the newest query, after which the broad token protection can be released.
+The newest query uses only those pinned `(scope_incarnation, generation)` pairs.
+
+The pin lives across pagination. A canonical cursor carries an opaque pin id, publication token,
+the scope-incarnation set (or its registry-bound digest), selected generation(s), query fingerprint,
+and position. Each page renews the same bounded pin before reading; it never resolves the current
+head again. The final page releases it, while a crashed client relies on its short expiry. GC first
+marks a retained generation
+`draining`, refuses new pins that would select it, and waits for every existing pin to release or
+expire before deleting rows or seals. Candidate, newest, and all continued pages therefore see one
+generation set. Pin count, lifetime, generations per pin, and renewals are capped; exceeding a cap
+fails before candidate selection.
+
+Erase and reset are stronger than ordinary drain. Under the shared PG scope lock they increment a
+monotonic `scope_incarnation`, publish a tombstone, revoke pins for the prior incarnation, and fence
+its finalizers. Recreation uses another new incarnation; it never reuses the erased/reset one. A
+run checkpoint, finalizer, head append, or retry CAS includes `(run_id, lease_nonce,
+scope_incarnation, source_stamp)`. Late work can only touch an unselected old generation and cannot
+publish. Readers choose the greatest incarnation/epoch, with a tombstone winning a tie.
+
+Every page rechecks the authority incarnation/tombstone after its ClickHouse row selection. It then
+CASes the pin into a bounded `sending` lease before a response body is sent. Erase/reset under the
+scope lock refuses new sending leases, revokes idle pins, and waits for existing sending leases to
+finish or hit their hard deadline before its receipt is complete. If erase wins the CAS, the page
+returns no rows; if a page already owns the lease, erase completion waits for that earlier read to
+drain. Thus the lock/CAS is the read-versus-erase linearization point rather than a best-effort
+post-read check. Reset/recreation invalidates the cursor instead of mixing old and new output.
+Retention is only a physical-lifetime promise; it never makes a stale cursor or finalizer valid.
+
 An in-place column addition to today's table is not enough: `generation` is absent from its
 `ORDER BY`, so `FINAL` would collapse generations. The additive target must either be a sibling
 canonical table whose `ORDER BY` includes the generation or a table replacement with an explicit
@@ -147,6 +222,32 @@ read boundary; they must not be copied into an unpublished canonical generation.
 
 Generation isolation, not a marker precheck, is what prevents partial rows. The read changes still
 must preserve today's fallback semantics:
+
+1. Both `packages/session-read-worker` and `src/session-read-api/lambda.ts` call the same
+   `createReadApi` admission seam. The first page reads the authoritative PG publication token and
+   scope incarnation, creates its read pin, selects a named ClickHouse replica, and verifies that
+   replica's certificate and generation seals **before** candidate selection.
+2. Candidate and newest run on that same replica and publication token. Candidate rows carry the
+   pinned generation; newest consumes those exact pairs. If any selected row/generation is missing,
+   the whole page fails. Deliberate byte/limit truncation remains allowed only after a complete
+   candidate result has produced its cursor.
+3. A continuation renews the cursor's pin and reuses its publication/generation set. It never
+   performs an unpinned head lookup. Generation drain waits for the pin; erase/reset invalidates it
+   and wins the post-selection fence.
+
+Failure is fail-closed and happens before a body is sent:
+
+| condition | first page | continuation |
+|---|---|---|
+| authority, replica route, certificate, seal, count, or digest unavailable/mismatched | retryable `503 projection_replica_incomplete`; no candidate query | retryable `503` with the same cursor; no advancement |
+| pin cap or registry unavailable | retryable `503 projection_pin_unavailable`; no candidate query | retryable `503`; no advancement |
+| pin expired without an epoch change | `503` on the first-page attempt | `409 cursor_projection_expired`; restart required |
+| reset/recreation changed the incarnation | use the new admitted incarnation or retry | `409 cursor_projection_stale`; old rows are never returned |
+| erase tombstone wins before the post-read fence | erased/not-found response with no event rows | erased/not-found response; privacy overrides the pin |
+| candidate/newest loses a pinned generation despite a valid pin | retryable `503 projection_generation_missing`; record a contract violation | same; never return a subset |
+
+An empty `200` is permitted only after successful admission at the requested publication token.
+Neither a certificate miss nor a missing generation can degrade to an empty/subset success.
 
 - session first and continued pages resolve one scoped head by any physical/canonical alias;
 - every page treats either legacy alias marker as owing during the compatibility period;
@@ -196,6 +297,32 @@ logical projection effects.
 - existing per-body, aggregate byte, event, keyed-record, deadline, cancellation, and privacy
   limits remain enforced independently on every fresh attempt.
 
+The source-contract fixture
+`src/session-read-api/__tests__/generation-visibility-contract.test.ts` uses only synthetic logical
+keys and runs the same model for Worker and Lambda. Before implementation it fixes these additional
+interleavings:
+
+```sh
+bun test src/session-read-api/__tests__/generation-visibility-contract.test.ts
+```
+
+- a replica with no certificate cannot authorize an empty page, and a replica claiming the current
+  sequence but holding only a subset fails its count/digest proof before the candidate query;
+- a correctly certified empty generation returns an empty page, proving that emptiness is an
+  admitted result rather than a lag heuristic;
+- GC requested between candidate and newest and again on a continuation cannot collect the pinned
+  generation; collection succeeds only after the terminal page releases the pin, and replaying the
+  old cursor then fails;
+- reset between pages invalidates the cursor and a finalizer from the prior incarnation. Recreation
+  publishes a new incarnation, serves only its generation, and permits later collection of the old
+  retained generation;
+- erase between candidate and newest preempts the pin, prevents the newest read, and fences the
+  old finalizer; erase after newest but before the response fence still returns no rows. Both
+  orderings run for both runtimes.
+
+These are lifecycle-model tests, not evidence that the current Worker, Lambda, PG registry, or
+ClickHouse schema implements the contract.
+
 The requested green success trace is therefore expected to show `attempts > 1`, `cuts > 0`, one
 stable retry id, monotonically advancing pass/chunk cursors, final queue count 0, both marker values
 0, scratch/run state sealed or collected, and exactly one committed projection effect.
@@ -210,13 +337,19 @@ Required decisions owned outside this branch:
    source stamp, per-pass/chunk checkpoints, bounded row staging, coalesced retry identity, and erase
    cleanup. The current self-host migration cannot simply be granted to the hosted service.
 2. **ClickHouse schema placement.** A generation-aware canonical events table plus committed-head
-   table, retention/GC contract, and grants. Existing `transcript_events` remains for legacy and
-   buffered rows during dual read.
+   table, ordered publication log, replica-local visibility certificates, retention/GC contract,
+   and grants. Existing `transcript_events` remains for legacy and buffered rows during dual read.
 3. **Reader placement.** Worker and Lambda query changes must land before writer activation. Both
    serving entries use `createReadApi`, so one reviewed query contract can cover them, but their
-   deployments and flags remain separate.
+   deployments and flags remain separate. The binding must expose a stable replica identity/routing
+   primitive; without it, admission cannot compose with candidate/newest and the feature stays off.
 4. **Wake/redrive placement.** One coalesced durable wake per run with stable retry identity. This
    fixes amplification; it does not by itself make a scope converge.
+5. **Read-pin placement.** A bounded PG token/generation pin registry shared by Worker, Lambda, and
+   GC, with renewal, expiry, drain, reset/erase preemption, observability, and abuse caps. A cursor
+   pin is availability state; only the bounded sending lease participates in erase linearization.
+   This is an additive T749 reader/GC dependency and does not revise the already reviewed T748
+   writer-checkpoint decisions in item 1.
 
 Safe ordering is additive schema -> dual-read readers (generation path dormant) -> resumable writer
 dormant -> synthetic/shadow qualification -> separately approved activation. The writer refuses to
@@ -226,9 +359,12 @@ Rollback first disables new run creation. Existing runs are either drained to a 
 or left invisible; they are never copied piecemeal into the legacy table. Readers remain dual-read
 while any committed generation head exists. A down migration refuses while there is an open run,
 an uncollected scratch generation, a committed generation not represented in the legacy projection,
-or a retry/dead-letter promise. Returning to legacy-only reads requires a separately verified full
+an active read pin, a draining retained generation, an uncertified publication prefix, or a
+retry/dead-letter promise. Returning to legacy-only reads requires a separately verified full
 materialization of every committed head. Scratch cleanup is generation- and lease-scoped and never
-deletes serving rows or bypasses erase retention.
+deletes serving rows or bypasses erase retention. Publication sequence and incarnation tombstones
+are durable rollback data; neither is renumbered or dropped while any old cursor, generation, erase
+receipt, or replica certificate may exist.
 
 The narrower alternative is acceptable only if the owner supplies a genuinely atomic per-scope
 promotion primitive and proves all reader paths use it. Today's live table, marker checks, and
