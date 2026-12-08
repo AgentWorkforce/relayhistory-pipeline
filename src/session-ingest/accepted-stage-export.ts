@@ -78,7 +78,7 @@
  * verdict per page of those keys, optionally scoped to a set of orgs. Counts only: never a key, tenant id or hash.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { isObjectStoreError, objectKey, readAll, type ObjectStore, type ObjectVersion } from "../shared/vendor.ts";
+import { isObjectStoreError, objectKey, ObjectStoreError, readAll, storeTransportCause, type ObjectStore, type ObjectVersion } from "../shared/vendor.ts";
 import {
   ACCEPTED_SUFFIX, SUPERSEDED_SUFFIX, acceptedCompleteKey, acquireExclusiveLock, assertDrainUnlocked, assertPeerUnlocked, drainLockKey, exportLockKey, parseAcceptedComplete, parseAcceptedMarker, parseStagedKey,
   DRAIN_LOCK_TTL_MS, type AcceptedComplete, type AcceptedMarker, type DrainLease, type SupersededRecord,
@@ -117,6 +117,24 @@ export interface ExportOptions {
   transientAttempts?: number;
   /** The pause between transient retries (tests); default setTimeout. */
   sleep?: (ms: number) => Promise<void>;
+  /** The jitter source of the transient backoff (tests); default Math.random. */
+  random?: () => number;
+  /**
+   * Per object-store read attempt (getObject with its body, head, list), milliseconds; default
+   * EXPORT_REQUEST_TIMEOUT_MS. A read that outlives it is aborted (and awaited to its end) and is the store's
+   * `transient`, retried like any other.
+   */
+  requestTimeoutMs?: number;
+  /** A progress line every this many verdict pages (and after the last); 0 = none. Default EXPORT_PROGRESS_EVERY. */
+  progressEvery?: number;
+  /** Where a progress line goes (counts only); default stderr. */
+  progress?: (line: string) => void;
+  /**
+   * Read the NEXT page's S3 fences while this page's sidecars are read and written (one page ahead; never its SQL
+   * verdict, which is read at the page's own turn as before), so up to twice `concurrency` object-store calls can be in
+   * flight. Default true; false = strictly one page after another (the behaviour before).
+   */
+  prefetch?: boolean;
   /**
    * Path B (header): orgs whose absent control heads may be proven by a fresh no_head parity row alone. Every org must
    * also be in `orgs` (a scoped run); maxAgeSeconds in [1, NO_HEAD_PARITY_MAX_AGE_SECONDS]. Unset: off.
@@ -129,14 +147,71 @@ export interface ExportOptions {
  * failures on single attempts (failed_codes store_transient), which leaves every org incomplete; retried, they clear.
  */
 export const EXPORT_TRANSIENT_ATTEMPTS = 5;
-/** Backoff before retry n (0-based): 250 ms doubling, capped at 4 s. */
+/** Backoff ceiling before retry n (0-based): 250 ms doubling, capped at 4 s (the read retry draws in [0, ceiling]). */
 export const exportTransientBackoffMs = (n: number) => Math.min(4000, 250 * 2 ** n);
+/** Per object-store read attempt (ExportOptions.requestTimeoutMs). */
+export const EXPORT_REQUEST_TIMEOUT_MS = 30_000;
+/** A progress line every this many verdict pages (ExportOptions.progressEvery). */
+export const EXPORT_PROGRESS_EVERY = 10;
+
+/** A body already read whole, as a one-chunk stream. */
+const bytesStream = (bytes: Uint8Array) => new ReadableStream<Uint8Array>({ start(c) { if (bytes.byteLength) c.enqueue(bytes); c.close(); } });
+
+/**
+ * `store` with every READ bounded in time: each getObject, head and list attempt gets its own
+ * AbortSignal.timeout(timeoutMs), passed to the store, which aborts the request (and a GET's body) with it (the HTTP
+ * adapters: S3, GCS, Azure; the fs store ignores it). The attempt is always AWAITED to its settlement, never raced or
+ * abandoned: a retry, and the export's return, only ever follow a request that has ended, so the requests in flight
+ * never exceed the callers' own concurrency. (A store that ignores the signal is simply waited for, as before.)
+ * getObject reads the body WHOLE inside the attempt, so a stall or a reset mid-body is part of the call (and of the
+ * retry around it), never of the caller's later read. Errors: a store error is thrown as is (S3 already reports an
+ * aborted request as `transient`); any other error after this attempt's signal fired, or a non-store failure of the
+ * transport (abort, timeout, socket, DNS, TLS: storeTransportCause, structured fields only), is thrown as the store's
+ * own `transient`; anything else is thrown as is. `get` (unused by the export) and writes (put, delete) pass through
+ * untouched: an aborted write leaves unknown whether it landed.
+ */
+export function timedReads(store: ObjectStore, timeoutMs: number): ObjectStore {
+  const transient = (cause: ReturnType<typeof storeTransportCause>) =>
+    new ObjectStoreError("transient", store.backend, cause === "timeout" ? "read timed out" : "read failed", { transportCause: cause });
+  const bounded = async <T>(callerSignal: AbortSignal | undefined, work: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+    const deadline = AbortSignal.timeout(timeoutMs);
+    try {
+      return await work(callerSignal ? AbortSignal.any([callerSignal, deadline]) : deadline);
+    } catch (error) {
+      if (isObjectStoreError(error)) throw error;
+      if (deadline.aborted) throw transient("timeout");
+      const cause = storeTransportCause(error);
+      if (cause !== "other") throw transient(cause);
+      throw error;
+    }
+  };
+  type Signal = { signal?: AbortSignal };
+  const reads: Partial<Record<PropertyKey, unknown>> = {
+    getObject: (k: Parameters<ObjectStore["getObject"]>[0], r?: Parameters<ObjectStore["getObject"]>[1], op?: Signal) =>
+      bounded(op?.signal, async (signal) => {
+        const got = await store.getObject(k, r, { ...op, signal });
+        return { meta: got.meta, body: bytesStream(await readAll(got.body)) };
+      }),
+    head: (k: Parameters<ObjectStore["head"]>[0], op?: Signal) => bounded(op?.signal, (signal) => store.head(k, { ...op, signal })),
+    list: (p: Parameters<ObjectStore["list"]>[0], c?: string, op?: Signal) => bounded(op?.signal, (signal) => store.list(p, c, { ...op, signal })),
+  };
+  return new Proxy(store, {
+    get(target, prop) {
+      if (Object.hasOwn(reads, prop)) return reads[prop];
+      const value = (target as unknown as Record<PropertyKey, unknown>)[prop];
+      return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+    },
+  });
+}
 
 /**
  * `store` with every object read, list and write of the run (getObject, head, list, put) retried on ObjectStoreError
- * `transient`, at most `attempts` times in all, backing off between tries; any other error, and the last transient
- * one, is thrown as is. Not the lease's acquire, renew or release (its CAS must not be replayed), and not a response
- * body that fails mid-stream (only the call is retried). How a retried put whose first attempt landed settles:
+ * `transient`, at most `attempts` times in all, backing off between tries (full jitter: a random pause in [0,
+ * exportTransientBackoffMs(n)], so calls throttled together do not retry together); any other error, and the last
+ * transient one, is thrown as is. Not the lease's acquire, renew or release (its CAS must not be replayed). The export
+ * wraps it around timedReads(...), which reads a response body whole inside the call: a read that times out, or whose
+ * body fails in transport, is then such a `transient` and spends the same one budget (no second retry layer). How a
+ * retried put whose first attempt landed settles:
  * - a create (ifNoneMatch) with identical content: the store answers created:false, an idempotent success (a proof
  *   then counts as proofs_existing; a sidecar create counts as written);
  * - a create with other content: already_exists. The proof reads back and accepts only a record naming this stage's
@@ -144,7 +219,7 @@ export const exportTransientBackoffMs = (n: number) => Math.min(4000, 250 * 2 **
  * - a CAS (ifMatch, the sidecar replacing an earlier verdict): precondition_failed. The sidecar reads back and
  *   accepts only exactly this verdict; anything else is the conflict it was.
  */
-export function retryTransient(store: ObjectStore, attempts: number, sleep: (ms: number) => Promise<void>): ObjectStore {
+export function retryTransient(store: ObjectStore, attempts: number, sleep: (ms: number) => Promise<void>, random: () => number = Math.random): ObjectStore {
   const retried = new Set<PropertyKey>(["getObject", "head", "list", "put"]);
   return new Proxy(store, {
     get(target, prop) {
@@ -158,7 +233,7 @@ export function retryTransient(store: ObjectStore, attempts: number, sleep: (ms:
             return await fn(...args);
           } catch (error) {
             if (!isObjectStoreError(error, "transient") || n + 1 >= attempts) throw error;
-            await sleep(exportTransientBackoffMs(n));
+            await sleep(Math.floor(random() * (exportTransientBackoffMs(n) + 1)));
           }
         }
       };
@@ -503,11 +578,23 @@ SELECT st.stage_key, st.stage_sha256, st.claim_token::text AS claim_token, st.or
   LEFT JOIN kept_json AS kj ON kj.stage_token = st.stage_token
  ORDER BY st.stage_key`;
 
+/**
+ * `fn` over `items`, at most `limit` at a time. On the first throw no new item starts, and every item already started
+ * settles before that first error is rethrown: nothing of this call is still running when it returns or throws.
+ */
 async function mapLimit<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
   let next = 0;
+  let failed: { error: unknown } | undefined;
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (next < items.length) await fn(items[next++]!);
+    while (!failed && next < items.length) {
+      try {
+        await fn(items[next++]!);
+      } catch (error) {
+        failed ??= { error };
+      }
+    }
   }));
+  if (failed) throw failed.error;
 }
 
 /** The stage key must be exactly the one this row's tenant, batch, claim and bytes produce (staging.ts stagedKey). */
@@ -560,18 +647,26 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
   const attempts = opts.transientAttempts ?? EXPORT_TRANSIENT_ATTEMPTS;
   if (!Number.isInteger(attempts) || attempts < 1 || attempts > 10) throw new Error("export_transient_attempts_invalid");
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const requestTimeoutMs = opts.requestTimeoutMs ?? EXPORT_REQUEST_TIMEOUT_MS;
+  if (!Number.isInteger(requestTimeoutMs) || requestTimeoutMs < 1 || requestTimeoutMs > 600_000) throw new Error("export_request_timeout_invalid");
+  const progressEvery = opts.progressEvery ?? EXPORT_PROGRESS_EVERY;
+  if (!Number.isInteger(progressEvery) || progressEvery < 0 || progressEvery > 1_000_000) throw new Error("export_progress_every_invalid");
+  const progress = opts.progress ?? ((line: string) => { process.stderr.write(line + "\n"); });
+  const prefetch = opts.prefetch ?? true;
+  // Every read of the run, the lease's included, is bounded in time (timedReads); writes are not.
+  const timedStore = timedReads(opts.store, requestTimeoutMs);
   const base: ObjectStore = opts.dryRun
-    ? new Proxy(opts.store, {
+    ? new Proxy(timedStore, {
         get(target, prop) {
           if (prop === "put" || prop === "delete") return async () => { throw new Error("export_dry_run_write_refused"); };
           const value = (target as unknown as Record<PropertyKey, unknown>)[prop];
           return typeof value === "function" ? (value as (...a: unknown[]) => unknown).bind(target) : value;
         },
       })
-    : opts.store;
+    : timedStore;
   // Every read and write of the run retries transients; the lease below uses `base` (a replayed CAS renewal could
   // find its own write and read as lost).
-  const store = retryTransient(base, attempts, sleep);
+  const store = retryTransient(base, attempts, sleep, opts.random);
   const io = s3LedgerObjects(store, opts.keyRoot);
   const summary: ExportSummary = {
     mode: opts.dryRun ? "dry_run" : "execute", rows: 0, live: 0, not_live: 0, fence_absent: 0,
@@ -600,8 +695,8 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
   // review): both modes refuse while the drain's lease is live (drain_peer_locked).
   let lease: DrainLease | undefined;
   if (opts.dryRun) {
-    await assertDrainUnlocked(opts.store, opts.keyRoot, nowMs(), exportLockKey(opts.keyRoot));
-    await assertPeerUnlocked(opts.store, drainLockKey(opts.keyRoot), nowMs());
+    await assertDrainUnlocked(timedStore, opts.keyRoot, nowMs(), exportLockKey(opts.keyRoot));
+    await assertPeerUnlocked(timedStore, drainLockKey(opts.keyRoot), nowMs());
   } else lease = await acquireExclusiveLock(base, opts.keyRoot, { holder: `export-${randomUUID()}`, ttlMs: opts.lockTtlMs ?? DRAIN_LOCK_TTL_MS, now: nowMs, key: exportLockKey(opts.keyRoot), peerKey: drainLockKey(opts.keyRoot) });
   const ttl = opts.lockTtlMs ?? DRAIN_LOCK_TTL_MS;
   // A renewal that fails transiently is tried again (bounded) before the next tick: one missed renewal is the safety
@@ -643,59 +738,82 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
     // refresh. Overwritten in place under the export lease (which excludes the drain and every other export).
     // P3-2: an org with a completion but no stage intent left in SQL (in --org, or, unscoped, any completion object) joins
     // the run too, so its stale sidecars are superseded and its completion is revoked and renewed like every other org's.
+    const fail = (code: string) => {
+      summary.failed++;
+      summary.failed_codes[code] = (summary.failed_codes[code] ?? 0) + 1;
+    };
+    // A completion object that could not be read (anything but a definite not_found, retries spent) is never taken as
+    // absent: the org joins the run as failed (`completion_<code>`, once per org), so it is revoked like any other and
+    // ends incomplete, never renewed and never left as it was.
+    const completionUnreadable = new Set<string>();
+    const completionStateOf = async (org: string): Promise<"complete" | "revoked" | "none" | "unreadable"> => {
+      try {
+        return await completionState(org);
+      } catch (error) {
+        if (!completionUnreadable.has(org)) {
+          completionUnreadable.add(org);
+          fail(`completion_${failureCode(error)}`);
+        }
+        return "unreadable";
+      }
+    };
     for (const org of orgScope ?? (await completionOrgs())) {
-      if (ORG.test(org) && !perOrg.has(org) && (await completionState(org)) !== "none") perOrg.set(org, { stages: 0, bad: false });
+      if (!ORG.test(org) || perOrg.has(org)) continue;
+      const state = await completionStateOf(org);
+      if (state !== "none") perOrg.set(org, { stages: 0, bad: state === "unreadable" });
     }
     const hadCompletion = new Set<string>();
     if (!opts.dryRun) {
       for (const org of [...perOrg.keys()].filter((o) => ORG.test(o)).sort()) {
         // P3-3: a revocation left by an aborted run still means an earlier export completed the org.
-        if ((await completionState(org)) !== "none") hadCompletion.add(org);
+        const state = await completionStateOf(org);
+        if (state === "unreadable") perOrg.get(org)!.bad = true;
+        else if (state !== "none") hadCompletion.add(org);
         await putCompletion(org, { v: 1, kind: "buffered-accepted-revoked", revokedAtMs: nowMs() });
       }
     }
-    /** The user's S3 fence, once per page per user (the backfill wrote it; absent means not backfilled). */
-    let fences = new Map<string, Promise<FenceDoc | null | "invalid">>();
-    /** Why a user's fence read as "invalid" (its failure code), for failed_codes. */
-    let fenceCauses = new Map<string, string>();
-    const fenceOf = (org: string, ws: string, user: string) => {
-      const k = JSON.stringify([org, ws, user]);
-      if (!fences.has(k)) fences.set(k, (async () => {
-        try {
-          const read = await io.readFence(io.keysFor({ orgId: org, workspaceId: ws, userId: user }).fence);
-          return read.state === "present" ? read.fence : null;
-        } catch (error) {
-          fenceCauses.set(k, failureCode(error));
-          return "invalid" as const;
-        }
-      })());
-      return fences.get(k)!;
-    };
-    const fenceCauseOf = (org: string, ws: string, user: string) => fenceCauses.get(JSON.stringify([org, ws, user])) ?? "internal";
-    const fail = (code: string) => {
-      summary.failed++;
-      summary.failed_codes[code] = (summary.failed_codes[code] ?? 0) + 1;
-    };
-    const candidates = (await readOnly(() => sql.query(scopedExportSql(CANDIDATE_KEYS, orgScope !== null), [orgScope]))).rows;
-    for (let at = 0; at < candidates.length; at += pageSize) {
-      // Finding 6: the page's users and their S3 fences FIRST, then SQL's verdict over exactly these keys. A control
-      // landing after the fence read moves the fence past what the sidecar records, so the drain refuses
-      // (fence_moved_since_export); read the other way round, the sidecar could carry the post-control fence beside a
-      // pre-control verdict.
-      const page = candidates.slice(at, at + pageSize);
-      fences = new Map();
-      fenceCauses = new Map();
-      const userKey = (r: Record<string, unknown>) => JSON.stringify([r.org_id, r.workspace_id, r.user_id]);
+    const userKey = (r: Record<string, unknown>) => JSON.stringify([r.org_id, r.workspace_id, r.user_id]);
+    interface PageFences {
+      /** The users whose fences were read before the verdict snapshot. */
+      preRead: Set<string>;
+      /** The user's S3 fence, once per page per user (the backfill wrote it; absent means not backfilled). */
+      fenceOf: (org: string, ws: string, user: string) => Promise<FenceDoc | null | "invalid">;
+      /** Why a user's fence read as "invalid" (its failure code), for failed_codes. */
+      fenceCauseOf: (org: string, ws: string, user: string) => string;
+    }
+    /**
+     * Finding 6: the page's users and their S3 fences FIRST, then (in the loop below) SQL's verdict over exactly these
+     * keys. A control landing after the fence read moves the fence past what the sidecar records, so the drain refuses
+     * (fence_moved_since_export); read the other way round, the sidecar could carry the post-control fence beside a
+     * pre-control verdict. S3 reads only: nothing here writes, and nothing here reads SQL.
+     */
+    const readPageFences = async (page: Record<string, unknown>[]): Promise<PageFences> => {
+      const fences = new Map<string, Promise<FenceDoc | null | "invalid">>();
+      const fenceCauses = new Map<string, string>();
+      const fenceOf = (org: string, ws: string, user: string) => {
+        const k = JSON.stringify([org, ws, user]);
+        if (!fences.has(k)) fences.set(k, (async () => {
+          try {
+            const read = await io.readFence(io.keysFor({ orgId: org, workspaceId: ws, userId: user }).fence);
+            return read.state === "present" ? read.fence : null;
+          } catch (error) {
+            fenceCauses.set(k, failureCode(error));
+            return "invalid" as const;
+          }
+        })());
+        return fences.get(k)!;
+      };
+      const fenceCauseOf = (org: string, ws: string, user: string) => fenceCauses.get(JSON.stringify([org, ws, user])) ?? "internal";
       const preRead = new Set<string>();
       await mapLimit([...new Map(page.map((r) => [userKey(r), r])).values()], concurrency, async (r) => {
         if (typeof r.org_id !== "string" || typeof r.workspace_id !== "string" || typeof r.user_id !== "string") return;
         preRead.add(userKey(r));
         await fenceOf(r.org_id, r.workspace_id, r.user_id);
       });
-      const rows = (await readOnly(() => sql.query(scopedExportSql(VERDICT_PAGE, orgScope !== null), [orgScope, page.map((r) => String(r.stage_key)), nhpOrgs, nhpAge]))).rows;
-      // The v2 gate turned off mid-export: stop before writing this page.
-      if (rows.some((r) => r.v2 !== true)) throw new ExportError("export_claim_sessions_gate_off");
-      await mapLimit(rows, concurrency, async (r) => {
+      return { preRead, fenceOf, fenceCauseOf };
+    };
+    /** A page's verdict rows: their sidecars (and Path B proofs) read, compared, written. */
+    const processPage = (pf: PageFences, rows: Record<string, unknown>[]) => mapLimit(rows, concurrency, async (r) => {
         summary.rows++;
         const org = typeof r.org_id === "string" ? r.org_id : "";
         const tally = perOrg.get(org) ?? { stages: 0, bad: true };
@@ -706,7 +824,7 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
           tally.bad = true;
           return;
         }
-        if (!preRead.has(userKey(r))) {
+        if (!pf.preRead.has(userKey(r))) {
           summary.fence_late++;
           tally.bad = true;
           return;
@@ -722,9 +840,9 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
         const live = gate === null && r.stage_ok === true && lines !== null && lines.some((l) => l.length > 0);
         let fenceView: AcceptedMarker["fence"] = null;
         if (live) {
-          const fence = await fenceOf(org, r.workspace_id as string, r.user_id as string);
+          const fence = await pf.fenceOf(org, r.workspace_id as string, r.user_id as string);
           if (fence === "invalid") {
-            fail(`fence_${fenceCauseOf(org, r.workspace_id as string, r.user_id as string)}`);
+            fail(`fence_${pf.fenceCauseOf(org, r.workspace_id as string, r.user_id as string)}`);
             tally.bad = true;
             return;
           }
@@ -814,7 +932,44 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
           fail(failureCode(error));
           tally.bad = true;
         }
-      });
+    });
+    const candidates = (await readOnly(() => sql.query(scopedExportSql(CANDIDATE_KEYS, orgScope !== null), [orgScope]))).rows;
+    const totalPages = Math.ceil(candidates.length / pageSize);
+    const pageKeys = (p: number) => candidates.slice(p * pageSize, (p + 1) * pageSize);
+    const startedMs = nowMs();
+    // (D) One page ahead, S3 fence reads only: page p+1's fences are read while page p's sidecars are. Its SQL verdict
+    // is NOT read ahead: it is read at page p+1's turn, after page p's writes, exactly where the page-after-page run
+    // reads it, so a verdict (and the v2 gate check on it) is always as of the page boundary. A fence read earlier
+    // only widens the fence-then-verdict window finding 6 already allows (a control landing in it moves the fence past
+    // the sidecar's view: the drain refuses). The run never returns or throws with a fence prefetch in flight.
+    let nextFences: Promise<PageFences> | undefined = totalPages > 0 ? readPageFences(pageKeys(0)) : undefined;
+    for (let p = 0; p < totalPages; p++) {
+      const fences = await nextFences!;
+      nextFences = undefined;
+      const page = pageKeys(p);
+      const rows = (await readOnly(() => sql.query(scopedExportSql(VERDICT_PAGE, orgScope !== null), [orgScope, page.map((r) => String(r.stage_key)), nhpOrgs, nhpAge]))).rows;
+      // The v2 gate turned off mid-export: stop before writing this page.
+      if (rows.some((r) => r.v2 !== true)) throw new ExportError("export_claim_sessions_gate_off");
+      if (prefetch && p + 1 < totalPages) {
+        nextFences = readPageFences(pageKeys(p + 1));
+        nextFences.catch(() => {}); // awaited at its turn, or settled below before a throw
+      }
+      try {
+        await processPage(fences, rows);
+      } catch (error) {
+        await nextFences?.catch(() => {});
+        throw error;
+      }
+      if (!prefetch && p + 1 < totalPages) nextFences = readPageFences(pageKeys(p + 1));
+      const done = p + 1;
+      if (progressEvery > 0 && (done % progressEvery === 0 || done === totalPages)) {
+        // Counts only: never an org, a key or a session.
+        const elapsedS = Math.max(0, (nowMs() - startedMs) / 1000);
+        const rate = elapsedS > 0 ? summary.rows / elapsedS : 0;
+        try {
+          progress(`accepted-stage-export progress pages=${done}/${totalPages} rows=${summary.rows} elapsed_s=${Math.round(elapsedS)} rows_per_s=${rate.toFixed(2)}`);
+        } catch { /* diagnostics only: never fails the run */ }
+      }
     }
     // Finding 7: an earlier export's LIVE sidecar whose stage is no longer a candidate (its outbox row erased or
     // replaced, its receipt or batch no longer accepted) gets a create-only superseded record, which the drain honours
@@ -862,10 +1017,18 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
   }
   return summary;
 
-  /** An org's completion object: a valid completion, a revocation (an execute run began and has not renewed it), or none. */
+  /**
+   * An org's completion object: a valid completion, a revocation (an execute run began and has not renewed it), or
+   * none. Only a definite not_found is none; any other read failure (retries spent) throws.
+   */
   async function completionState(org: string): Promise<"complete" | "revoked" | "none"> {
-    const text = await store.getObject(objectKey(acceptedCompleteKey(opts.keyRoot, org))).then(async (g) => decoder.decode(await readAll(g.body)), () => null);
-    if (text === null) return "none";
+    let text: string;
+    try {
+      text = decoder.decode(await readAll((await store.getObject(objectKey(acceptedCompleteKey(opts.keyRoot, org)))).body));
+    } catch (error) {
+      if (isObjectStoreError(error, "not_found")) return "none";
+      throw error;
+    }
     if (parseAcceptedComplete(text)) return "complete";
     try {
       const v = JSON.parse(text) as { v?: unknown; kind?: unknown };
@@ -906,11 +1069,31 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
       const keys = batch.filter((k) => !superseded.has(k));
       batch = [];
       if (!keys.length) return;
+      // The sidecars are read again here, `concurrency` at a time, not taken from the main pass: this pass also sees
+      // sidecars of stages that are not candidates of this run (the ones it exists for), which the main pass never
+      // read, and a candidate's sidecar the main pass just wrote must be judged as it is now, not as it was read.
+      // Judged in key order as the serial loop did: the first key (in order) whose read failed or is invalid throws
+      // exactly what it threw before; keys after it may have been read too (reads only), never acted on.
+      const got: ({ ok: Awaited<ReturnType<typeof readMarker>> } | { error: unknown } | undefined)[] = new Array(keys.length);
+      let failedAt = Infinity;
+      await mapLimit(keys.map((_, i) => i), concurrency, async (i) => {
+        if (i > failedAt) return; // past a key that already failed: never reached in order
+        try {
+          const read = await readMarker(store, keys[i]! + ACCEPTED_SUFFIX);
+          got[i] = { ok: read };
+          if (read === "invalid") failedAt = Math.min(failedAt, i);
+        } catch (error) {
+          got[i] = { error };
+          failedAt = Math.min(failedAt, i);
+        }
+      });
       const live: { key: string; sha: string }[] = [];
-      for (const k of keys) {
-        const got = await readMarker(store, k + ACCEPTED_SUFFIX);
-        if (got === "invalid") throw new Error("export_sidecar_invalid");
-        if (got && got.doc.live) live.push({ key: k, sha: got.doc.stage_sha256 });
+      for (let i = 0; i < keys.length; i++) {
+        const g = got[i];
+        if (g === undefined) throw new Error("export_supersede_unread"); // unreachable: only keys past a failure are skipped
+        if ("error" in g) throw g.error;
+        if (g.ok === "invalid") throw new Error("export_sidecar_invalid");
+        if (g.ok && g.ok.doc.live) live.push({ key: keys[i]!, sha: g.ok.doc.stage_sha256 });
       }
       if (!live.length) return;
       const still = new Set((await readOnly(() => sql.query(CANDIDATES_IN, [live.map((l) => l.key)]))).rows.map((r) => String(r.stage_key)));

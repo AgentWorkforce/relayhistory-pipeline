@@ -69,8 +69,11 @@ export interface PutAck {
 export interface ObjectStore {
   /** `s3`, `gcs`, `azure` or `fs`. */
   readonly backend: string;
-  /** `undefined` when the object does not exist. */
-  head(key: ObjectKey): Promise<ObjectMeta | undefined>;
+  /**
+   * `undefined` when the object does not exist. `signal` aborts the request where the backend supports it (the HTTP
+   * stores; the fs store ignores it).
+   */
+  head(key: ObjectKey, options?: { signal?: AbortSignal }): Promise<ObjectMeta | undefined>;
   /** The body, or the half-open byte range `[start, end)`. Throws `not_found`. */
   get(key: ObjectKey, range?: ByteRange): Promise<ByteStream>;
   /**
@@ -82,9 +85,10 @@ export interface ObjectStore {
   getObject(key: ObjectKey, range?: ByteRange, options?: { signal?: AbortSignal }): Promise<GetObject>;
   /**
    * Objects under `prefix` on a `/` boundary, in key order, at most
-   * `pageSize` (default {@link DEFAULT_PAGE_SIZE}) per page.
+   * `pageSize` (default {@link DEFAULT_PAGE_SIZE}) per page. `signal` aborts the request where the backend supports
+   * it (the HTTP stores; the fs store ignores it).
    */
-  list(prefix: ObjectKey, cursor?: string): Promise<Page<ObjectMeta>>;
+  list(prefix: ObjectKey, cursor?: string, options?: { signal?: AbortSignal }): Promise<Page<ObjectMeta>>;
   /** A URL granting GET on `key` for `ttlSeconds`. */
   presignGet(key: ObjectKey, ttlSeconds: number): Promise<URL>;
   /** Single-request put with create / compare-and-swap semantics. */

@@ -162,12 +162,14 @@ class GcsTransport implements Transport {
       throw errorForStatus(BACKEND, key, res.status, "");
   }
 
-  async head(key: ObjectKey): Promise<ObjectMeta | undefined> {
+  async head(key: ObjectKey, options?: { signal?: AbortSignal }): Promise<ObjectMeta | undefined> {
     const res = await this.#request(
       key,
       "HEAD",
       this.#objectUrl(key),
       new Headers(),
+      undefined,
+      options?.signal,
     );
     if (res.status === 404) return undefined;
     if (!res.ok) throw errorForStatus(BACKEND, key, res.status, "");
@@ -212,7 +214,7 @@ class GcsTransport implements Transport {
    * depend on the server honouring `maxResults` exactly (fake-gcs-server
    * does not), and a cursor stays valid across processes.
    */
-  async list(prefix: string, cursor: string | undefined, pageSize: number) {
+  async list(prefix: string, cursor: string | undefined, pageSize: number, options?: { signal?: AbortSignal }) {
     const url = new URL(
       `${this.#base}/storage/v1/b/${rfc3986(this.#config.bucket)}/o`,
     );
@@ -223,7 +225,7 @@ class GcsTransport implements Transport {
       "items(name,size,updated,etag,generation),nextPageToken",
     );
     if (cursor) url.searchParams.set("startOffset", cursor);
-    const res = await this.#request(prefix, "GET", url, new Headers());
+    const res = await this.#request(prefix, "GET", url, new Headers(), undefined, options?.signal);
     if (!res.ok)
       throw errorForStatus(BACKEND, prefix, res.status, await errorBody(res));
     const json = (await res.json()) as JsonListResponse;
