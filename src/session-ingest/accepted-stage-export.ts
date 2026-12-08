@@ -130,6 +130,12 @@ export interface ExportOptions {
   /** Where a progress line goes (counts only); default stderr. */
   progress?: (line: string) => void;
   /**
+   * Where the phase-timing lines go (fixed labels and numbers only): right after each progress line, the per-page
+   * verdict line (formatVerdictPagesLine) and the phase line (formatPhaseLine); the phase line once more when the
+   * run ends (also on a throw). None when progressEvery is 0. Default stderr.
+   */
+  phaseLine?: (line: string) => void;
+  /**
    * Read the NEXT page's S3 fences while this page's sidecars are read and written (one page ahead; never its SQL
    * verdict, which is read at the page's own turn as before), so up to twice `concurrency` object-store calls can be in
    * flight. Default true; false = strictly one page after another (the behaviour before).
@@ -153,6 +159,59 @@ export const exportTransientBackoffMs = (n: number) => Math.min(4000, 250 * 2 **
 export const EXPORT_REQUEST_TIMEOUT_MS = 30_000;
 /** A progress line every this many verdict pages (ExportOptions.progressEvery). */
 export const EXPORT_PROGRESS_EVERY = 10;
+
+/**
+ * The phase-timing labels, in line order (diagnostics only, never in the summary). Two kinds:
+ * - `wall_*`: wall time of the run's strictly sequential segments (their sum is at most the elapsed time):
+ *   wall_start (lease, gate and orgs, completion reads and revocations), wall_candidates (the CANDIDATE_KEYS
+ *   transaction), wall_fences (waiting for a page's fence reads; mostly hidden by the one-page-ahead read),
+ *   wall_verdict (a page's whole VERDICT_PAGE transaction), wall_rows (a page's sidecar wave, until its last row),
+ *   wall_stale (the stale pass), wall_complete (the completion writes), wall_release (the lease release).
+ * - every other label: per call, summed over all calls, concurrent ones included (so a 16-way phase can exceed the
+ *   elapsed time; ms / calls is the latency per call, retries and their backoff included). sql_* are SQL round trips
+ *   by statement class; fence_get, sidecar_get (the main pass's read), sidecar_put, sidecar_readback (after a write
+ *   conflict), proof_get, proof_put, completion_list, completion_get, completion_put are object-store calls;
+ *   stale_list, stale_get, stale_put are the stale pass's; lease (acquire or check, release) and lease_renew (in
+ *   the background); retry_sleep is the transient backoff slept.
+ */
+export const EXPORT_PHASES = [
+  "wall_start", "wall_candidates", "wall_fences", "wall_verdict", "wall_rows", "wall_stale", "wall_complete", "wall_release",
+  "sql_begin", "sql_show", "sql_set", "sql_rollback", "sql_gate", "sql_orgs", "sql_candidates", "sql_verdict", "sql_candidates_in",
+  "fence_get", "sidecar_get", "sidecar_put", "sidecar_readback", "proof_get", "proof_put",
+  "completion_list", "completion_get", "completion_put", "stale_list", "stale_get", "stale_put", "lease", "lease_renew", "retry_sleep",
+] as const;
+export type ExportPhase = (typeof EXPORT_PHASES)[number];
+export type PhaseTotals = Record<ExportPhase, { ms: number; calls: number }>;
+
+/**
+ * The phase line: `accepted-stage-export phases at=<page|end> elapsed_ms=<n>` then, for every label of
+ * EXPORT_PHASES in order, ` <label>=<ms>ms/<calls>c/<pct>%` (ms whole, pct of elapsed with one decimal). Fixed labels
+ * and numbers only.
+ */
+/** One verdict page: its keys, its distinct users, and its VERDICT_PAGE statement's own time (ms). */
+export interface VerdictPageRecord { keys: number; users: number; ms: number }
+
+/**
+ * The per-page verdict line, so VERDICT_PAGE's per-user gate cost can be told from its page-size work offline (a
+ * regression of ms on keys and users): `accepted-stage-export verdict_pages from=<first page, 1-based>
+ * keys_sum=<n> users_sum=<n> ms_sum=<n> distinct_users=<n> pages=<keys>:<users>:<ms>,...` with the records of the
+ * pages since the previous line, in page order, and the run's cumulative sums (users_sum adds each page's distinct
+ * users; distinct_users counts users over the whole run). Numbers only.
+ */
+export function formatVerdictPagesLine(from: number, records: VerdictPageRecord[], sums: { keys: number; users: number; ms: number }, distinctUsers: number): string {
+  const pages = records.map((r) => `${r.keys}:${r.users}:${Math.round(r.ms)}`).join(",");
+  return `accepted-stage-export verdict_pages from=${from} keys_sum=${sums.keys} users_sum=${sums.users} ms_sum=${Math.round(sums.ms)} distinct_users=${distinctUsers} pages=${pages}`;
+}
+
+export function formatPhaseLine(at: "page" | "end", elapsedMs: number, totals: PhaseTotals): string {
+  const elapsed = Math.max(0, Math.round(elapsedMs));
+  const fields = EXPORT_PHASES.map((label) => {
+    const { ms, calls } = totals[label];
+    const pct = elapsed > 0 ? (100 * ms) / elapsed : 0;
+    return `${label}=${Math.round(ms)}ms/${calls}c/${pct.toFixed(1)}%`;
+  });
+  return `accepted-stage-export phases at=${at} elapsed_ms=${elapsed} ${fields.join(" ")}`;
+}
 
 /** A body already read whole, as a one-chunk stream. */
 const bytesStream = (bytes: Uint8Array) => new ReadableStream<Uint8Array>({ start(c) { if (bytes.byteLength) c.enqueue(bytes); c.close(); } });
@@ -646,13 +705,45 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
   // The dry run's defence in depth: every mutation throws.
   const attempts = opts.transientAttempts ?? EXPORT_TRANSIENT_ATTEMPTS;
   if (!Number.isInteger(attempts) || attempts < 1 || attempts > 10) throw new Error("export_transient_attempts_invalid");
-  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const baseSleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const requestTimeoutMs = opts.requestTimeoutMs ?? EXPORT_REQUEST_TIMEOUT_MS;
   if (!Number.isInteger(requestTimeoutMs) || requestTimeoutMs < 1 || requestTimeoutMs > 600_000) throw new Error("export_request_timeout_invalid");
   const progressEvery = opts.progressEvery ?? EXPORT_PROGRESS_EVERY;
   if (!Number.isInteger(progressEvery) || progressEvery < 0 || progressEvery > 1_000_000) throw new Error("export_progress_every_invalid");
   const progress = opts.progress ?? ((line: string) => { process.stderr.write(line + "\n"); });
+  const phaseLine = opts.phaseLine ?? ((line: string) => { process.stderr.write(line + "\n"); });
+  // Phase timing (diagnostics only): a monotonic clock, never opts.nowMs (which tests fix and the lease uses).
+  const clock = () => performance.now();
+  const runStart = clock();
+  const totals = Object.fromEntries(EXPORT_PHASES.map((l) => [l, { ms: 0, calls: 0 }])) as PhaseTotals;
+  const addPhase = (label: ExportPhase, ms: number) => { totals[label].ms += ms; totals[label].calls++; };
+  /** `work()`, its time added to `label` (one call); its result or error passed through unchanged. */
+  const timed = async <T>(label: ExportPhase, work: () => Promise<T>): Promise<T> => {
+    const t0 = clock();
+    try {
+      return await work();
+    } finally {
+      addPhase(label, clock() - t0);
+    }
+  };
+  // Per verdict page: (keys, distinct users, VERDICT_PAGE ms), buffered until the next progress line.
+  let verdictRecords: VerdictPageRecord[] = [];
+  let verdictFrom = 1;
+  const verdictSums = { keys: 0, users: 0, ms: 0 };
+  const runUsers = new Set<string>();
+  const emitPhases = (at: "page" | "end") => {
+    if (progressEvery === 0) return;
+    try {
+      if (at === "page") {
+        phaseLine(formatVerdictPagesLine(verdictFrom, verdictRecords, verdictSums, runUsers.size));
+        verdictFrom += verdictRecords.length;
+        verdictRecords = [];
+      }
+      phaseLine(formatPhaseLine(at, clock() - runStart, totals));
+    } catch { /* diagnostics only: never fails the run */ }
+  };
   const prefetch = opts.prefetch ?? true;
+  const sleep = (ms: number) => timed("retry_sleep", () => baseSleep(ms));
   // Every read of the run, the lease's included, is bounded in time (timedReads); writes are not.
   const timedStore = timedReads(opts.store, requestTimeoutMs);
   const base: ObjectStore = opts.dryRun
@@ -678,16 +769,19 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
   const { sql } = opts;
 
   /** One short, verified read-only transaction (finding 8's rule here too): never one long snapshot. */
+  /** One SQL round trip, timed under its statement class. */
+  const query = (label: ExportPhase, text: string, params?: unknown[]) => timed(label, () => sql.query(text, params));
+  /** One short, verified read-only transaction (finding 8's rule here too): never one long snapshot. */
   async function readOnly<T>(work: () => Promise<T>): Promise<T> {
-    await sql.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    await query("sql_begin", "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
     try {
-      const ro = (await sql.query("SHOW transaction_read_only")).rows[0]?.transaction_read_only;
+      const ro = (await query("sql_show", "SHOW transaction_read_only")).rows[0]?.transaction_read_only;
       if (ro !== "on") throw new Error("export_not_read_only");
-      await sql.query(`SET LOCAL statement_timeout = ${statementTimeoutMs}`);
-      if (orgScope) await sql.query("SET LOCAL plan_cache_mode = force_custom_plan");
+      await query("sql_set", `SET LOCAL statement_timeout = ${statementTimeoutMs}`);
+      if (orgScope) await query("sql_set", "SET LOCAL plan_cache_mode = force_custom_plan");
       return await work();
     } finally {
-      await sql.query("ROLLBACK").catch(() => {});
+      await query("sql_rollback", "ROLLBACK").catch(() => {});
     }
   }
 
@@ -695,9 +789,9 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
   // review): both modes refuse while the drain's lease is live (drain_peer_locked).
   let lease: DrainLease | undefined;
   if (opts.dryRun) {
-    await assertDrainUnlocked(timedStore, opts.keyRoot, nowMs(), exportLockKey(opts.keyRoot));
-    await assertPeerUnlocked(timedStore, drainLockKey(opts.keyRoot), nowMs());
-  } else lease = await acquireExclusiveLock(base, opts.keyRoot, { holder: `export-${randomUUID()}`, ttlMs: opts.lockTtlMs ?? DRAIN_LOCK_TTL_MS, now: nowMs, key: exportLockKey(opts.keyRoot), peerKey: drainLockKey(opts.keyRoot) });
+    await timed("lease", () => assertDrainUnlocked(timedStore, opts.keyRoot, nowMs(), exportLockKey(opts.keyRoot)));
+    await timed("lease", () => assertPeerUnlocked(timedStore, drainLockKey(opts.keyRoot), nowMs()));
+  } else lease = await timed("lease", () => acquireExclusiveLock(base, opts.keyRoot, { holder: `export-${randomUUID()}`, ttlMs: opts.lockTtlMs ?? DRAIN_LOCK_TTL_MS, now: nowMs, key: exportLockKey(opts.keyRoot), peerKey: drainLockKey(opts.keyRoot) }));
   const ttl = opts.lockTtlMs ?? DRAIN_LOCK_TTL_MS;
   // A renewal that fails transiently is tried again (bounded) before the next tick: one missed renewal is the safety
   // margin alive() keeps, so a single 503 used to end the run (export_lock_lost). A renewal that lost the lock (its CAS
@@ -709,7 +803,7 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
   const renewBounded = async () => {
     for (let n = 0; n < attempts && !stopped; n++) {
       try {
-        await lease!.renew();
+        await timed("lease_renew", () => lease!.renew());
         return;
       } catch (error) {
         if (!isObjectStoreError(error, "transient") || n + 1 >= attempts) return;
@@ -727,8 +821,8 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
     const orgRows = await readOnly(async () => {
       // Finding 5: with the v2 claim-sessions reader gate off, the reader answers from 047010's fallback, which this
       // export does not transcribe. Refuse before any write rather than claim equivalence.
-      if ((await sql.query(CLAIM_SESSIONS_GATE)).rows[0]?.v2 !== true) throw new ExportError("export_claim_sessions_gate_off");
-      return (await sql.query(scopedExportSql(ORGS, orgScope !== null), [orgScope])).rows;
+      if ((await query("sql_gate", CLAIM_SESSIONS_GATE)).rows[0]?.v2 !== true) throw new ExportError("export_claim_sessions_gate_off");
+      return (await query("sql_orgs", scopedExportSql(ORGS, orgScope !== null), [orgScope])).rows;
     });
     for (const r of orgRows)
       if (typeof r.org_id === "string") perOrg.set(r.org_id, { stages: 0, bad: !ORG.test(r.org_id) });
@@ -794,7 +888,7 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
         const k = JSON.stringify([org, ws, user]);
         if (!fences.has(k)) fences.set(k, (async () => {
           try {
-            const read = await io.readFence(io.keysFor({ orgId: org, workspaceId: ws, userId: user }).fence);
+            const read = await timed("fence_get", () => io.readFence(io.keysFor({ orgId: org, workspaceId: ws, userId: user }).fence));
             return read.state === "present" ? read.fence : null;
           } catch (error) {
             fenceCauses.set(k, failureCode(error));
@@ -883,7 +977,7 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
             const existingProof = async (): Promise<"absent" | "match"> => {
               let text: string;
               try {
-                text = decoder.decode(await readAll((await store.getObject(proofKey)).body));
+                text = decoder.decode(await readAll((await timed("proof_get", () => store.getObject(proofKey))).body));
               } catch (error) {
                 if (isObjectStoreError(error, "not_found")) return "absent";
                 throw error;
@@ -899,7 +993,7 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
               const proof: AcceptedProof = { v: 1, kind: "buffered-accepted-proof", proof: "no_head_parity", stage_sha256: r.stage_sha256 as string, max_age_seconds: nhpAge! };
               try {
                 // An identical record already there is not an error (created false): it is an existing proof.
-                const put = await store.put(proofKey, encoder.encode(JSON.stringify(proof)), { ifNoneMatch: true, contentType: "application/json" });
+                const put = await timed("proof_put", () => store.put(proofKey, encoder.encode(JSON.stringify(proof)), { ifNoneMatch: true, contentType: "application/json" }));
                 if (put.created) summary.no_head_parity!.proofs++;
                 else summary.no_head_parity!.proofs_existing++;
               } catch (error) {
@@ -910,20 +1004,20 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
             }
             summary.no_head_parity!.live++;
           }
-          const existing = await readMarker(store, key);
+          const existing = await timed("sidecar_get", () => readMarker(store, key));
           const same = existing !== null && existing !== "invalid" && JSON.stringify(existing.doc) === JSON.stringify(marker);
           if (same) { summary.already++; return; }
           if (opts.dryRun) { summary.would_write++; return; }
           if (!leaseOk()) throw new Error("export_lock_lost");
           // A verdict that changed since an earlier export replaces it (CAS): the drain acts on the latest.
           try {
-            await store.put(objectKey(key), encoder.encode(JSON.stringify(marker)),
-              existing && existing !== "invalid" ? { ifMatch: existing.version, contentType: "application/json" } : existing === "invalid" ? { contentType: "application/json" } : { ifNoneMatch: true, contentType: "application/json" });
+            await timed("sidecar_put", () => store.put(objectKey(key), encoder.encode(JSON.stringify(marker)),
+              existing && existing !== "invalid" ? { ifMatch: existing.version, contentType: "application/json" } : existing === "invalid" ? { contentType: "application/json" } : { ifNoneMatch: true, contentType: "application/json" }));
           } catch (error) {
             // A retried create/CAS whose first attempt landed (a transient after the write): the sidecar is then exactly
             // this verdict. Anything else is the conflict it was.
             if (!isObjectStoreError(error, "already_exists") && !isObjectStoreError(error, "precondition_failed")) throw error;
-            const now = await readMarker(store, key);
+            const now = await timed("sidecar_readback", () => readMarker(store, key));
             if (now === null || now === "invalid" || JSON.stringify(now.doc) !== JSON.stringify(marker)) throw error;
           }
           if (existing) summary.updated++;
@@ -933,7 +1027,8 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
           tally.bad = true;
         }
     });
-    const candidates = (await readOnly(() => sql.query(scopedExportSql(CANDIDATE_KEYS, orgScope !== null), [orgScope]))).rows;
+    addPhase("wall_start", clock() - runStart);
+    const candidates = (await timed("wall_candidates", () => readOnly(() => query("sql_candidates", scopedExportSql(CANDIDATE_KEYS, orgScope !== null), [orgScope])))).rows;
     const totalPages = Math.ceil(candidates.length / pageSize);
     const pageKeys = (p: number) => candidates.slice(p * pageSize, (p + 1) * pageSize);
     const startedMs = nowMs();
@@ -944,10 +1039,24 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
     // the sidecar's view: the drain refuses). The run never returns or throws with a fence prefetch in flight.
     let nextFences: Promise<PageFences> | undefined = totalPages > 0 ? readPageFences(pageKeys(0)) : undefined;
     for (let p = 0; p < totalPages; p++) {
-      const fences = await nextFences!;
+      const fences = await timed("wall_fences", () => nextFences!);
       nextFences = undefined;
       const page = pageKeys(p);
-      const rows = (await readOnly(() => sql.query(scopedExportSql(VERDICT_PAGE, orgScope !== null), [orgScope, page.map((r) => String(r.stage_key)), nhpOrgs, nhpAge]))).rows;
+      let verdictMs = 0;
+      const rows = (await timed("wall_verdict", () => readOnly(async () => {
+        const t0 = clock();
+        try {
+          return await query("sql_verdict", scopedExportSql(VERDICT_PAGE, orgScope !== null), [orgScope, page.map((r) => String(r.stage_key)), nhpOrgs, nhpAge]);
+        } finally {
+          verdictMs = clock() - t0;
+        }
+      }))).rows;
+      const pageUsers = new Set(page.map(userKey));
+      for (const u of pageUsers) runUsers.add(u);
+      verdictRecords.push({ keys: page.length, users: pageUsers.size, ms: verdictMs });
+      verdictSums.keys += page.length;
+      verdictSums.users += pageUsers.size;
+      verdictSums.ms += verdictMs;
       // The v2 gate turned off mid-export: stop before writing this page.
       if (rows.some((r) => r.v2 !== true)) throw new ExportError("export_claim_sessions_gate_off");
       if (prefetch && p + 1 < totalPages) {
@@ -955,7 +1064,7 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
         nextFences.catch(() => {}); // awaited at its turn, or settled below before a throw
       }
       try {
-        await processPage(fences, rows);
+        await timed("wall_rows", () => processPage(fences, rows));
       } catch (error) {
         await nextFences?.catch(() => {});
         throw error;
@@ -969,6 +1078,7 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
         try {
           progress(`accepted-stage-export progress pages=${done}/${totalPages} rows=${summary.rows} elapsed_s=${Math.round(elapsedS)} rows_per_s=${rate.toFixed(2)}`);
         } catch { /* diagnostics only: never fails the run */ }
+        emitPhases("page");
       }
     }
     // Finding 7: an earlier export's LIVE sidecar whose stage is no longer a candidate (its outbox row erased or
@@ -979,7 +1089,7 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
     for (const org of [...new Set([...perOrg.keys(), ...(orgScope ?? [])])].sort()) {
       if (!ORG.test(org)) continue;
       try {
-        await supersedeStale(org);
+        await timed("wall_stale", () => supersedeStale(org));
       } catch (error) {
         summary.failed++;
         const code = `supersede_${failureCode(error)}`;
@@ -1001,7 +1111,7 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
       }
       const doc: AcceptedComplete = { v: 1, kind: "buffered-accepted-complete", stages: t.stages, completedAtMs: nowMs() };
       try {
-        await putCompletion(org, doc);
+        await timed("wall_complete", () => putCompletion(org, doc));
         // A renewal of an earlier export's completion counts as already_complete.
         if (hadCompletion.has(org)) summary.orgs.already_complete++;
         else summary.orgs.complete++;
@@ -1013,7 +1123,8 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
     stopped = true;
     if (renew) clearInterval(renew);
     await inFlight;
-    await lease?.release();
+    if (lease) await timed("wall_release", () => timed("lease", () => lease!.release()));
+    emitPhases("end");
   }
   return summary;
 
@@ -1024,7 +1135,7 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
   async function completionState(org: string): Promise<"complete" | "revoked" | "none"> {
     let text: string;
     try {
-      text = decoder.decode(await readAll((await store.getObject(objectKey(acceptedCompleteKey(opts.keyRoot, org)))).body));
+      text = decoder.decode(await readAll((await timed("completion_get", () => store.getObject(objectKey(acceptedCompleteKey(opts.keyRoot, org))))).body));
     } catch (error) {
       if (isObjectStoreError(error, "not_found")) return "none";
       throw error;
@@ -1043,7 +1154,7 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
     const out: string[] = [];
     let cursor: string | undefined;
     do {
-      const page = await store.list(objectKey(prefix.slice(0, -1)), cursor);
+      const page = await timed("completion_list", () => store.list(objectKey(prefix.slice(0, -1)), cursor));
       cursor = page.nextCursor;
       for (const item of page.items) {
         const m = /^(.+)\.complete\.json$/.exec(String(item.key).slice(prefix.length));
@@ -1055,7 +1166,7 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
   /** Replace an org's completion object (a completion, or a revocation the drain reads as absent), under the lease. */
   async function putCompletion(org: string, doc: AcceptedComplete | { v: 1; kind: "buffered-accepted-revoked"; revokedAtMs: number }): Promise<void> {
     if (!leaseOk()) throw new Error("export_lock_lost");
-    await store.put(objectKey(acceptedCompleteKey(opts.keyRoot, org)), encoder.encode(JSON.stringify(doc)), { contentType: "application/json" });
+    await timed("completion_put", () => store.put(objectKey(acceptedCompleteKey(opts.keyRoot, org)), encoder.encode(JSON.stringify(doc)), { contentType: "application/json" }));
   }
 
   /** The stale-sidecar pass for one org: list its sidecars, ask SQL which stages are still candidates, supersede the rest. */
@@ -1079,7 +1190,7 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
       await mapLimit(keys.map((_, i) => i), concurrency, async (i) => {
         if (i > failedAt) return; // past a key that already failed: never reached in order
         try {
-          const read = await readMarker(store, keys[i]! + ACCEPTED_SUFFIX);
+          const read = await timed("stale_get", () => readMarker(store, keys[i]! + ACCEPTED_SUFFIX));
           got[i] = { ok: read };
           if (read === "invalid") failedAt = Math.min(failedAt, i);
         } catch (error) {
@@ -1096,7 +1207,7 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
         if (g.ok && g.ok.doc.live) live.push({ key: keys[i]!, sha: g.ok.doc.stage_sha256 });
       }
       if (!live.length) return;
-      const still = new Set((await readOnly(() => sql.query(CANDIDATES_IN, [live.map((l) => l.key)]))).rows.map((r) => String(r.stage_key)));
+      const still = new Set((await readOnly(() => query("sql_candidates_in", CANDIDATES_IN, [live.map((l) => l.key)]))).rows.map((r) => String(r.stage_key)));
       for (const l of live) {
         if (still.has(l.key)) continue;
         if (opts.dryRun) {
@@ -1106,7 +1217,7 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
         if (!leaseOk()) throw new Error("export_lock_lost");
         const doc: SupersededRecord = { v: 1, kind: "buffered-superseded", stage_sha256: l.sha };
         try {
-          await store.put(objectKey(l.key + SUPERSEDED_SUFFIX), encoder.encode(JSON.stringify(doc)), { ifNoneMatch: true, contentType: "application/json" });
+          await timed("stale_put", () => store.put(objectKey(l.key + SUPERSEDED_SUFFIX), encoder.encode(JSON.stringify(doc)), { ifNoneMatch: true, contentType: "application/json" }));
           summary.superseded++;
         } catch (error) {
           // Already superseded (an earlier run, or a lost response): it is there either way.
@@ -1116,7 +1227,7 @@ export async function exportAcceptedStages(opts: ExportOptions): Promise<ExportS
     };
     let cursor: string | undefined;
     do {
-      const listed = await store.list(objectKey(prefix), cursor);
+      const listed = await timed("stale_list", () => store.list(objectKey(prefix), cursor));
       cursor = listed.nextCursor;
       for (const item of listed.items) {
         const key = String(item.key);
