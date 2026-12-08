@@ -281,7 +281,7 @@ const projectedUnder = (
  * sides; scheduler and GC noise moves single runs, not the median ratio. A generous absolute ceiling still catches a
  * hang. `check` asserts the result of each run.
  */
-const expectLinear = (make: (n: number) => Record<string, unknown>, n: number, check: (files: string[]) => void) => {
+const expectLinear = (make: (n: number) => Record<string, unknown>, n: number, check: (files: unknown) => void) => {
   const median = (size: number) => {
     const payload = make(size);
     const runs = Array.from({ length: 7 }, () => {
