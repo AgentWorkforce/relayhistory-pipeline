@@ -1950,13 +1950,13 @@ test("admission-quiet dispatch: dry only, no confirmation or bound run; stop_dep
   expect(backlogOpsBindings(d)).toEqual([]);
 });
 
-test("admission-quiet argv: dry run, the Locker bucket and region (inbox LIST), stop_at, the quiet window, the 90 s statement timeout, then 1..64 sorted orgs; the read-only database; no ledger variable; no token reaches the tool", () => {
+test("admission-quiet argv: dry run, the Locker bucket and region (inbox LIST), stop_at, the quiet window, the 60 s statement timeout, then 1..64 sorted orgs; the read-only database; no ledger variable; no token reaches the tool", () => {
   const t = backlogOpsTarget(target);
   const d = backlogOpsDispatch(dispatchEnv("admission-quiet-dry", { BACKLOG_OPS_QUIET_SECONDS: "900" }), true);
   expect(backlogOpsToolArgs(d, t, backlogOpsScope({ BACKLOG_OPS_ORGS: `${ORG2},${ORG1}` }), null, null, null, STOP_AT)).toEqual({
     script: "scripts/admission-quiet.ts",
     args: ["--dry-run", "--bucket", target.BACKLOG_OPS_BUCKET, "--region", "us-east-1", "--stop-at-ms", String(STOP_AT), "--quiet-seconds", "900",
-      "--statement-timeout-ms", "90000", "--org", ORG1, "--org", ORG2],
+      "--statement-timeout-ms", "60000", "--org", ORG1, "--org", ORG2],
     needsDb: true,
   });
   const many = Array.from({ length: 64 }, (_, i) => `${String(i).padStart(8, "0")}-2222-4333-8444-555555555555`);

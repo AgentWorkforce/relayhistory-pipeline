@@ -14,7 +14,7 @@
  * scoped org is in the binding (backlog_ops_stop_scope). INGEST_HTTP_ADMISSION_STOPPED_BY_MARKER does not count: the
  * markers come after the catch-up this proof gates.
  *
- * Still in force: before the tool starts and again after its read 2, the live deployment and version must still be
+ * Still in force: before the tool starts and again after its last read, the live deployment and version must still be
  * the readback's, and the GitHub API must show no later deploy-private-ingest-worker deploy run (created at or after
  * the stop run, by run-name a deploy) that succeeded or has not finished (backlog_ops_stop_later_deploy). A later
  * failed or cancelled run is left to the live check: if it changed the Worker, the version moved. That workflow runs in

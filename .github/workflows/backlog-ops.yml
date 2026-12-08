@@ -39,10 +39,11 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && format('backlog ops {0
 # live readback; the credential step derives stop_at from the readback's createdOn, and before and after the reads
 # proves the stop covers the scope and is still in force (the live Worker read with the dry environment's read-only
 # SECRET BACKLOG_OPS_CLOUDFLARE_READ_TOKEN, and no later deploy via this job's GITHUB_TOKEN; both for this mode only,
-# never given to the tool). Two reads at least quiet_seconds apart (default 600, 300-1800), each REPEATABLE READ READ
-# ONLY on the owner login with default_transaction_read_only=on, each followed by a LIST of every scoped org's admission
-# inbox with the dry role; the tool step is capped at 50 minutes. The receipt is counts only, orgs keyed
-# org_1..org_n, and the run is green only on verdict pass with the stop still in force.
+# never given to the tool). SQL 1, LIST 1, at least quiet_seconds (default 600, 300-1800), SQL 2, LIST 2, SQL 3: each
+# SQL read REPEATABLE READ READ ONLY on the owner login with default_transaction_read_only=on, each LIST of every
+# scoped org's admission inbox with the dry role; the tool step is capped at 50 minutes. The receipt is counts only,
+# orgs keyed org_1..org_n, states its claim_guarantee, and the run is green only on verdict pass with the stop still
+# in force.
 # Push and pull_request run only the credential-free tests (no secrets, no environment).
 on:
   workflow_dispatch:

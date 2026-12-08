@@ -20,7 +20,9 @@ import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts
 import { sqlLedger } from "../ledger-sql.ts";
 import { BACKLOG_OPS_STOP_READBACK_STATUS, countsOnly } from "../backlog-ops.ts";
 import { PRIVATE_INGEST_RELEASE } from "../private-ingest-release.ts";
-import { admissionQuietMain, admissionQuietRead, type QuietSql } from "../admission-quiet.ts";
+import { admissionQuietInbox, admissionQuietMain, admissionQuietRead, type QuietSql } from "../admission-quiet.ts";
+import { tombstoneInbox } from "../async-admission.ts";
+import { objectKey } from "../../shared/vendor.ts";
 import { DELIVERY_MAPPING_VERSION } from "../vendor/delivery/delivery-contracts.ts";
 import { deliveryAccount } from "../vendor/delivery/prepare.ts";
 import { TURN_KIND, TURN_ORIGIN_ID, turnRecordId } from "../turns.ts";
@@ -105,7 +107,7 @@ async function fixture() {
        to_jsonb(a) || jsonb_build_object('claim_token', gen_random_uuid(), 'org_id', $1::text, 'batch_id', $2::text))).*
        FROM sessions.ingest_claim_attempts AS a ORDER BY a.claim_token LIMIT 1`, [org, id]);
   const sql: QuietSql = { query: (text, params) => db.query(text, params as never) as never };
-  return { db, upload, raw, batch, outbox, stage, attempt, sql };
+  return { db, upload, raw, batch, outbox, stage, attempt, sql, store: fs.store };
 }
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
@@ -122,19 +124,29 @@ const stopAt = () => Date.now() - H * 1000;
 /** A tool clock from the real time that a sleep advances (no real wait), so the measured gap is the full window. */
 const fakeClock = () => { let t = Date.now(); return { now: () => t, sleep: async (ms: number) => { t += ms; } }; };
 
-/** The tool body on pglite: both reads for real; `between` lands before read 2. No real sleep; the inbox is empty. */
-async function quiet(f: Fixture, orgs: string[], between: () => Promise<unknown> = async () => {}) {
-  let reads = 0;
+/**
+ * The tool body on pglite: all three SQL reads for real; `between` lands before SQL 2. No real sleep. `inbox(org, list)`
+ * answers each LIST (list 0 or 1); by default the real admissionQuietInbox over the fixture's scratch store.
+ */
+async function quiet(f: Fixture, orgs: string[], between: () => Promise<unknown> = async () => {},
+  inbox?: (org: string, list: number) => Promise<number>) {
+  let reads = 0, lists = 0;
   const out = await admissionQuietMain(["--dry-run", "--bucket", "test-locker-bucket", "--region", "us-east-1", "--stop-at-ms", String(stopAt()),
-    "--quiet-seconds", "300", "--statement-timeout-ms", "90000", ...orgs.flatMap((o) => ["--org", o])], JSON.stringify({ dbUrl: "postgresql://unused" }),
-  { ...fakeClock(), inbox: async () => 0, connect: async () => { if (++reads === 2) await between(); return f.sql; } });
+    "--quiet-seconds", "300", "--statement-timeout-ms", "60000", ...orgs.flatMap((o) => ["--org", o])], JSON.stringify({ dbUrl: "postgresql://unused" }),
+  { ...fakeClock(), connect: async () => { if (++reads === 2) await between(); return f.sql; },
+    inbox: async (_args, org) => { const list = Math.floor(lists++ / orgs.length); return inbox ? inbox(org, list) : admissionQuietInbox(f.store, org); } });
   return { code: out.code, s: JSON.parse(out.line) };
 }
+/** An org's admission inbox attempt object (a pending admission: over 256 bytes at an attempt key). */
+const inboxKey = (org: string, n: number) =>
+  `96bulls/.admission-inbox/${org}/v1/ws=ws-a/m=srv_1/r=${"c".repeat(64)}/a=${String(n).padStart(15, "0")}-0123456789abcdef.ndjson.zst`;
+/** stop_at + s seconds, as seconds before now (the fixture's batch/raw helpers take ages). */
+const afterStop = (s: number) => H - s;
 
 test("both reads on the migrated schema: real uploads before the stop are quiet; an in-flight finisher passes; per org, keyed by position", async () => {
   const f = await fixture();
   await quietOrg(f);
-  const r = await admissionQuietRead(f.sql, [ORG, OTHER_ORG].sort(), stopAt(), 90000);
+  const r = await admissionQuietRead(f.sql, [ORG, OTHER_ORG].sort(), stopAt(), 60000);
   expect(r.orgs[0]!.outbox).toBeGreaterThan(0);
   expect(r.orgs[0]!.stage).toBeGreaterThan(0);
   expect(r.orgs[0]!.attempts).toBeGreaterThan(0);
@@ -142,13 +154,19 @@ test("both reads on the migrated schema: real uploads before the stop are quiet;
   expect(r.orgs[1]).toMatchObject({ claims_after_stop: 0, outbox: 0, outbox_fp: "0", stage: 0, attempts: 0, outbox_after_stop: 0, last_activity_ms: null });
   expect(r.orgs[0]!.last_activity_ms).toBeLessThan(stopAt());
   expect(Math.abs(r.nowMs - Date.now())).toBeLessThan(60_000);
-  // A finisher: claimed before the stop, committed after it (before read 1), its outbox row and stage intent created at its commit.
-  await f.batch(ORG, "inflight", 2 * H, H / 2);
+  const strict = await quiet(f, [ORG, OTHER_ORG]);
+  expect([strict.code, strict.s.claim_guarantee]).toEqual([0, "strict"]);
+  // A finisher: claimed before the stop, committed 30 s after it, its outbox row and stage intent created at its commit.
+  await f.batch(ORG, "inflight", 2 * H, afterStop(30));
   await f.outbox(ORG, "inflight"); await f.stage(ORG, "inflight"); await f.attempt(ORG, "inflight");
+  await f.raw("UPDATE sessions.ingest_buffer_outbox SET created_at = now() - make_interval(secs => $1::int) WHERE batch_id = 'inflight'", [afterStop(31)]);
+  await f.raw("UPDATE sessions.ingest_stage_intents SET created_at = now() - make_interval(secs => $1::int) WHERE batch_id = 'inflight'", [afterStop(29)]);
   const ok = await quiet(f, [ORG, OTHER_ORG]);
-  expect([ok.code, ok.s.verdict, ok.s.orgs, Object.keys(ok.s.org_results)]).toEqual([0, "pass", 2, ["org_1", "org_2"]]);
-  expect(ok.s.org_results.org_1).toMatchObject({ verdict: "pass", claims_after_stop: 0, commits_after_stop: 1, inflight_finishers: 1, commits_after_read1: 0,
+  expect([ok.code, ok.s.verdict, ok.s.claim_guarantee, ok.s.orgs, Object.keys(ok.s.org_results)]).toEqual([0, "pass", "settle_window", 2, ["org_1", "org_2"]]);
+  expect(ok.s.org_results.org_1).toMatchObject({ verdict: "pass", claim_guarantee: "settle_window", claims_after_stop: 0, commits_after_stop: 1, inflight_finishers: 1,
+    late_finishers: 0, finishers_multi_attempt: 0, commits_after_read1: 0, committed_same: true, batches_same: true,
     activity_after_stop: 0, outbox_same: true, stage_same: true, attempts_same: true, uncommitted_recent: 0 });
+  expect(ok.s.org_results.org_2.claim_guarantee).toBe("strict");
   expect(ok.s.org_results.org_1.outbox_r1).toBe(r.orgs[0]!.outbox + 1);
   expect(ok.s.org_results.org_2).toMatchObject({ verdict: "pass", outbox_r1: 0, stage_r1: 0, attempts_r1: 0, last_activity_ms: null });
   expect(ok.s.gap_ms).toBeGreaterThanOrEqual(300_000);
@@ -185,12 +203,56 @@ test("the lander's control: a resumed claim attempt after the stop fails, betwee
   await f.stage(ORG, "resumed");
   const stale = await quiet(f, [ORG]);
   expect([stale.code, stale.s.org_results.org_1.reason, stale.s.org_results.org_1.stale_uncommitted]).toEqual([1, "activity_after_stop", 1]);
-  // A resumed batch that commits between the reads (after read 1): not drained by read 1.
+  // A resumed batch that commits between the reads, stamped now: a late finisher (a resume, not in flight at the stop).
   await f.raw("DELETE FROM sessions.ingest_stage_intents WHERE batch_id = 'resumed'");
   await f.raw("DELETE FROM sessions.ingest_batches WHERE batch_id = 'resumed'");
   await f.batch(ORG, "late", 2 * H, null);
   const late = await quiet(f, [ORG], () => f.raw("UPDATE sessions.ingest_batches SET state = 'committed', committed_at = now() WHERE batch_id = 'late'"));
-  expect([late.code, late.s.org_results.org_1.reason, late.s.org_results.org_1.commits_after_read1]).toEqual([1, "commit_after_read1", 1]);
+  expect([late.code, late.s.org_results.org_1.reason, late.s.org_results.org_1.late_finishers]).toEqual([1, "finisher_late", 1]);
+  // A finisher committed after the settle window, already visible at SQL 1: late too (a resume that completed before read 1).
+  await f.raw("UPDATE sessions.ingest_batches SET committed_at = now() - make_interval(secs => $1::int) WHERE batch_id = 'late'", [afterStop(600)]);
+  const resumedBeforeRead1 = await quiet(f, [ORG]);
+  expect([resumedBeforeRead1.code, resumedBeforeRead1.s.org_results.org_1.reason]).toEqual([1, "finisher_late"]);
+});
+
+test("the lander's control: a pre-stop batch whose commit becomes visible between the snapshots with an OLDER committed_at fails", async () => {
+  const f = await fixture();
+  await quietOrg(f);
+  await f.batch(ORG, "slow", 2 * H, null);
+  await f.raw("UPDATE sessions.ingest_batches SET claimed_at = now() - interval '30 hours' WHERE batch_id = 'slow'");
+  expect((await quiet(f, [ORG])).code).toBe(0);
+  // Between SQL 1 and SQL 2 the commit lands, carrying a committed_at (its transaction start) 30 s after the stop,
+  // which is before SQL 1's snapshot: a timestamp comparison would call it a finisher done before read 1.
+  const r = await quiet(f, [ORG], () => f.raw(
+    "UPDATE sessions.ingest_batches SET state = 'committed', committed_at = now() - make_interval(secs => $1::int) WHERE batch_id = 'slow'", [afterStop(30)]));
+  const o = r.s.org_results.org_1;
+  expect([r.code, o.reason, o.inflight_finishers, o.late_finishers, o.committed_same, o.commits_after_read1, o.committed_r2 - o.committed_r1]).toEqual(
+    [1, "commit_after_read1", 1, 0, false, 1, 1]);
+});
+
+test("the lander's control: an admission pending in the inbox during SQL 2 that claims and is tombstoned before the last LIST is caught (real inbox store)", async () => {
+  const f = await fixture();
+  await quietOrg(f);
+  const key = inboxKey(ORG, 1);
+  // LIST 1 finds nothing; the object arrives after it and is still pending (unclaimed) through SQL 2; right before LIST 2
+  // reads ORG the consumer claims it (a real buffered upload after the stop) and tombstones it, so LIST 2 finds nothing.
+  const r = await quiet(f, [ORG], async () => { await f.store.put(objectKey(key), new Uint8Array(4096)); }, async (org, list) => {
+    if (list === 1) {
+      expect(await admissionQuietInbox(f.store, org)).toBe(1);     // pending through SQL 2
+      await f.upload(1);
+      await tombstoneInbox(f.store, key);
+    }
+    return admissionQuietInbox(f.store, org);
+  });
+  const o = r.s.org_results.org_1;
+  expect([r.code, o.reason, o.inbox_r1, o.inbox_r2, o.claims_after_stop, o.attempts_same]).toEqual([1, "claim_after_stop", 0, 0, 1, false]);
+  // Without SQL 3 the claim would not be seen: SQL 2 had none.
+  const fresh = await admissionQuietRead(f.sql, [ORG], stopAt(), 60000);
+  expect(fresh.orgs[0]!.claims_after_stop).toBe(1);
+  // The same object left pending at LIST 2 is counted there, at any age.
+  await f.store.put(objectKey(inboxKey(ORG, 2)), new Uint8Array(4096));
+  const pending = await quiet(f, [ORG]);
+  expect([pending.code, pending.s.org_results.org_1.inbox_r1]).toEqual([1, 1]);
 });
 
 test("the lander's control: a REPLACED outbox or stage row between the reads fails though the counts are equal", async () => {
@@ -246,7 +308,7 @@ test("REPEATABLE READ READ ONLY: a write inside the read's transaction is refuse
   await quietOrg(f);
   let n = 0;
   const writer: QuietSql = { query: (text, params) => (++n === 5 ? f.db.query("DELETE FROM sessions.ingest_buffer_outbox") : f.db.query(text, params as never)) as never };
-  const e = await admissionQuietRead(writer, [ORG], stopAt(), 90000).then(() => null, (e) => e as { code?: string });
+  const e = await admissionQuietRead(writer, [ORG], stopAt(), 60000).then(() => null, (e) => e as { code?: string });
   expect(e?.code).toBe("25006");
   expect((await f.db.query<{ n: number }>("SELECT count(*)::int n FROM sessions.ingest_buffer_outbox")).rows[0]!.n).toBeGreaterThan(0);
 });
