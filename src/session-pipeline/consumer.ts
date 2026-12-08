@@ -111,9 +111,10 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
     try {
       const outcome = await indexPointer(event, deps.pointer);
       if (outcome.status === "ignored") {
-        // A superseded key of a session with two live keys (pointer.ts movePrecedence) names its session,
-        // so the pair can be found and its stale prefix erased; other ignored events carry no scope.
-        log.info("object event ignored", {
+        // A superseded key of a session with two live keys (pointer.ts movePrecedence) is a warning and
+        // names its session, so the pair can be found (its stale prefix erased, or a wrong winner seen);
+        // other ignored events are routine and carry no scope.
+        (outcome.reason === "move_superseded" ? log.warn : log.info)("object event ignored", {
           stage: "object-landed",
           reason: outcome.reason,
           ...(outcome.scope

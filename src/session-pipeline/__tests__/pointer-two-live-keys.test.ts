@@ -81,7 +81,7 @@ for (const [mode, flags] of [["pre-read off", {}], ["pre-read on", { preRead: tr
       expect(wrote(r)).toBe(false);
       expect(await rows(r)).toEqual([{ manifest_key: b, revision: "1", live: true }]);
       expect(stale.lines.filter((l) => l.stage === "object-landed")).toEqual([
-        expect.objectContaining({ level: "info", message: "object event ignored", reason: "move_superseded", org_id: "org_1", workspace_id: "ws_1", harness: "claude", session_id: "sess_1" }),
+        expect.objectContaining({ level: "warn", message: "object event ignored", reason: "move_superseded", org_id: "org_1", workspace_id: "ws_1", harness: "claude", session_id: "sess_1" }),
       ]);
       expect(stale.lines.some((l) => l.stage === "session-indexed")).toBe(false);
 
@@ -149,6 +149,50 @@ for (const [mode, flags] of [["pre-read off", {}], ["pre-read on", { preRead: tr
       ]);
     }, 300_000);
 
+    // Inside the window no cross-key row change happens, whichever key holds the higher revision: the in-place
+    // upsert (which compares revisions across keys) never runs. Lander's control: stored rev 1, incoming rev 5.
+    for (const [label, storedRev, incomingRev] of [["a HIGHER", 1, 5], ["a lower", 5, 1], ["an equal", 3, 3]] as const)
+      test(`in flight with ${label} incoming revision: pointer_move_pending, nothing written, row untouched`, async () => {
+        const r = await rig();
+        const a = await r.writeManifest(storedRev);
+        await r.run("a", r.body(a, "ObjectCreated:Put", "01"), flags);
+        const b = await r.writeManifest(incomingRev, locB, { created: FORKED });
+        const before = await r.pg.query("SELECT * FROM sessions.session_index_ext WHERE session_id = 'sess_1'");
+        r.calls.length = 0;
+        const out = await put(r, "b", b, "02", { ...flags, now: () => after(FORKED, 10 * 60_000) });
+        expect(out.result.batchItemFailures.map((f) => f.itemIdentifier)).toEqual(["b"]);
+        expect(out.lines.filter((l) => l.message === "pointer index failed")).toEqual([
+          expect.objectContaining({ error_code: "pointer_move_pending", retryable: true }),
+        ]);
+        expect(r.calls.some((c) => c.kind === "sql" && /upsert_session_index|INSERT INTO|UPDATE |DELETE /.test(JSON.stringify(c.detail)))).toBe(false);
+        expect(await rows(r)).toEqual([{ manifest_key: a, revision: String(storedRev), live: true }]);
+        expect((await r.pg.query("SELECT * FROM sessions.session_index_ext WHERE session_id = 'sess_1'")).rows).toEqual(before.rows);
+      }, 300_000);
+
+    test("settled deliveries racing through the scope lock: one move, the rest no-ops, no retry", async () => {
+      const r = await rig();
+      const a = await r.writeManifest(5);
+      await r.run("a0", r.body(a, "ObjectCreated:Put", "01"), flags);
+      const b = await r.writeManifest(1, locB, { created: FORKED });
+      // The first delivery of the new key's put holds the scope lock; a duplicate of it and the old key's put
+      // (a redrive, a reconcile) arrive meanwhile and queue on the lock.
+      let release!: () => void;
+      const held = new Promise<void>((res) => (release = res));
+      let entered!: () => void;
+      const inLock = new Promise<void>((res) => (entered = res));
+      r.hooks.atLock = async () => { entered(); await held; };
+      const first = r.run("b1", r.body(b, "ObjectCreated:Put", "02"), flags);
+      await inLock;
+      const rest = [r.run("b2", r.body(b, "ObjectCreated:Put", "02"), flags), r.run("a1", r.body(a, "ObjectCreated:Put", "01"), flags)];
+      await Promise.race([Promise.all(rest), new Promise((res) => setTimeout(res, 500))]);
+      // Nothing slipped past the held lock.
+      expect(await rows(r)).toEqual([{ manifest_key: a, revision: "5", live: true }]);
+      release();
+      for (const out of await Promise.all([first, ...rest])) expect(out.batchItemFailures).toEqual([]);
+      expect(await rows(r)).toEqual([{ manifest_key: b, revision: "1", live: true }]);
+      expect((await directory(r)).map((d) => d.deleted_at)).toEqual([null]);
+    }, 300_000);
+
     test("the rig's clock is past the window for these manifests", () => {
       expect(NOW.getTime() - Date.parse(FORKED)).toBeGreaterThan(MOVE_SETTLE_MS);
     });
@@ -173,6 +217,11 @@ describe("movePrecedence and moveInFlight (pure)", () => {
   });
   test("a full tie goes to the smaller key (the earlier start date)", () => {
     expect(both({ key: kA, manifest: m(1, AT) }, { key: kB, manifest: m(1, AT) })).toBe(kB);
+  });
+  test("neither updated_at readable: the revision tie-break decides, and can favour the older key", () => {
+    // The older key kA, written nine times, beats the newer kB at revision 1: deterministic, not "current"
+    // (pointer.ts movePrecedence step 2). Validated manifests always carry a readable updated_at.
+    expect(both({ key: kA, manifest: m(9, "not-a-time") }, { key: kB, manifest: m(1, "also-not") })).toBe(kA);
   });
   test("an unreadable updated_at loses to a readable one", () => {
     expect(both({ key: kA, manifest: m(9, "not-a-time") }, { key: kB, manifest: m(1, AT) })).toBe(kB);

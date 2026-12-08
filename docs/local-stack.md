@@ -887,19 +887,26 @@ through its own event exactly as before.
 One pointer row (org, workspace, harness, session, machine) can be fed by two manifest keys when a session's start
 date moves: the `d=` date is in the key, not in the row's identity. The writer (the Neon exporter) writes the new key,
 then the erasure job removes the old prefix, and the old key's delete event moves the row to the new key. While both
-keys are live, a put for the key the row does not name is a move in flight and is retried as `pointer_move_pending`.
+keys are live, a put for the key the row does not name is a move in flight: it is retried as `pointer_move_pending`
+and writes nothing (no row change across the two keys, whichever holds the higher revision; before this, the
+in-place upsert could hand the row to the incoming key when its revision count was higher).
 
 That wait is bounded (`MOVE_SETTLE_MS` in `src/session-pipeline/pointer.ts`, one hour from the later of the two
 manifests' `created_at`). Past it the old key is not on its way out (a stale prefix held for approval, a fork made
 before the exporter's date pin), and the stage decides the pair instead of retrying into the dead-letter queue. The
 key whose manifest was written last (`updated_at`) wins; a tie goes to the higher revision, then to the earlier date.
-The order is on what the two keys hold, never on the event, so either key's events, in any order and on any replay,
-reach the same row:
+The tie-breaks are deterministic but arbitrary: each key counts its own revisions, so on an `updated_at` tie the
+older, more often written key can win. The order is on what the two keys hold, never on the event, so either key's
+events, in any order and on any replay, reach the same row:
 
 - the winning key's put re-keys the row to it in one transaction (log `pointer indexed`, outcome `moved`, reason
-  `two_live_keys`), keeping the earlier first-seen `created_at`, exactly like a move after the old key's erasure;
-- the losing key's put writes nothing and completes (log `object event ignored`, reason `move_superseded`, with the
-  session's ids), never retried.
+  `two_live_keys`), keeping the earlier first-seen `created_at`, exactly like a move after the old key's erasure. A
+  move the erase fence refuses is a terminal no-op, as on any move;
+- the losing key's put writes nothing and completes, logged as a **warning** (`object event ignored`, reason
+  `move_superseded`, with the session's ids) so a pair decided the wrong way is visible; never retried.
+
+Redriving dead letters left by the old behaviour: runbooks/neon-s3-sync.md, "Indexer: redrive
+`pointer_move_pending` dead letters".
 
 The check runs before the in-place upsert, because that upsert compares revisions across the two keys (each key
 counts its own) and would otherwise hand the row to whichever key holds the higher count. Its cost is one more

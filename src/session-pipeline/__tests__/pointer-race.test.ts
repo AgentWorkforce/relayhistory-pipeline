@@ -359,6 +359,39 @@ describe("an exporter date move (review #2 N1, real SQL)", () => {
         }
       }, 60_000);
 
+  // Two LIVE keys, settled: the new key wins (same updated_at, higher revision), but an erasure fence refuses its
+  // insert. The re-key rolls back: a terminal ignored outcome, the old live row unchanged, no retry.
+  for (const flag of ["off", "on"] as const)
+    test(`fence flag ${flag}: a two_live_keys move refused by the erase fence is a terminal no-op and the old row stays`, async () => {
+      const previous = process.env.SESSION_ERASE_FENCE_ENFORCED;
+      delete process.env.SESSION_ERASE_FENCE_ENFORCED;
+      try {
+        await witness();
+        const a = await atRevision3();
+        const r = (await pg.query<{ org_id: string; workspace_id: string; harness: string; session_id: string }>(
+          "SELECT org_id, workspace_id, harness, session_id FROM sessions.session_index WHERE session_id = 'sess_1'")).rows[0]!;
+        await pg.query("INSERT INTO sessions.session_erasure_fences (org_id, workspace_id, source, session_id) VALUES ($1, $2, $3, $4)",
+          [r.org_id, r.workspace_id, r.harness, r.session_id]);
+        const later = await writeManifest(4, locLater); // both live; past the settle window at the wall clock
+        if (flag === "on") {
+          process.env.SESSION_ERASE_FENCE_ENFORCED = "1";
+          await pg.exec("GRANT USAGE ON SCHEMA sessions TO search_consumer_runtime; GRANT EXECUTE ON FUNCTION sessions.ingest_operator_runtime_upsert(jsonb,text,text) TO search_consumer_runtime");
+        }
+        const live = async () => (await pg.query<{ manifest_key: string; revision: string; dead: boolean }>(
+          "SELECT manifest_key, revision::text, deleted_at IS NOT NULL AS dead FROM sessions.session_index WHERE session_id = 'sess_1'")).rows;
+        const hook = flag === "on" ? asRuntime : undefined;
+        for (let i = 0; i < 2; i++) {
+          expect(await indexPointer(landedPut(later), viaPool(hook))).toEqual({
+            status: "ignored", reason: flag === "on" ? "operator_erased" : "move_guarded",
+          });
+          expect(await live()).toEqual([{ manifest_key: a, revision: "3", dead: false }]);
+        }
+        expect((await processBatch([{ messageId: "f", body: body(later, "ObjectCreated:Put", "09") }], { pointer: viaPool(hook) })).batchItemFailures).toEqual([]);
+      } finally {
+        if (previous === undefined) delete process.env.SESSION_ERASE_FENCE_ENFORCED; else process.env.SESSION_ERASE_FENCE_ENFORCED = previous;
+      }
+    }, 60_000);
+
   test("fence flag off: through the consumer, the fenced move's message completes (no batch item failure)", async () => {
     const { a, later } = await fencedTombstone();
     const d = deps();

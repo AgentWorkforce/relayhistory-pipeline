@@ -132,6 +132,18 @@ test("pointer pre-read unset: historical trace is unchanged except the reviewed 
       expect(moved).toEqual([{ at: "lock", kind: "s3.read", detail: "96bulls/org_1/v1/ws=ws_1/m=srv_bb/h=claude/d=2026/11/01/s=sess_1/manifest.json" }]);
     steps.splice(6, 0, structuredClone(probe), ...moved);
   }
+  // Third: a move in flight is decided before any upsert. The base ran this event's in-place upsert (fenced by
+  // revision here, so no pointer row changed) and its follow-up SQL before throwing; now nothing is written and
+  // the event throws right after the probe and the other key's read. The same error, log line and rows.
+  const inFlight = expected["move in progress (both keys live)"]!.calls as Array<{ at: string; kind: string; detail: unknown }>;
+  expect(inFlight.slice(6, 8).map((c) => c.kind)).toEqual(["sql", "s3.read"]);
+  const skipped = inFlight.splice(8, inFlight.length - 9);
+  // The upsert's own read of this event's manifest, then SQL only.
+  expect(skipped[0]).toEqual({ at: "lock", kind: "s3.read", detail: inFlight[4]!.detail });
+  expect(skipped.slice(1).every((c) => c.at === "lock" && c.kind === "sql")).toBe(true);
+  expect((skipped[1]!.detail as { sql: string }).sql).toStartWith("SELECT session_uuid::text, user_id, fanout_revision::text FROM sessions.session_index_ext");
+  expect(skipped.filter((c) => (c.detail as { sql: string }).sql === "SELECT applied, revision FROM sessions.upsert_session_index($1::jsonb)")).toHaveLength(1);
+  expect(inFlight.at(-1)).toEqual({ at: "lock", kind: "lock.sql", detail: "COMMIT" });
   expect(Object.keys(got)).toEqual(Object.keys(golden));
   for (const k of Object.keys(golden)) expect(got[k]).toEqual(expected[k]!);
   // The historical trace includes object-store calls inside the lock (the reads, and the probe on delete).
