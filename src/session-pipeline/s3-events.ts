@@ -15,13 +15,18 @@
  * on the same queue, so its work takes the same path, retries and DLQ. A pass
  * requeued by the consumer (search busy or stream deferred, pointer liveness
  * changed after pre-read, buffered stage pending) puts
- * `{"reconcile":{"key","requeued":true,"oldest_event_time"?}}` (`requeueBody`).
- * Both extra fields are telemetry only and never part of the event a stage reads:
- * `requeued` marks the message as the consumer's own requeue (`queue_origin`), and
- * the optional `oldest_event_time` carries the oldest upload event time the
- * requeued pass stands for (`s3_event_age_ms`). An older build reads only `key`,
- * `etag` and `version` and ignores both. A reconcile body without either field (the
+ * `{"reconcile":{"key","requeued":true,"oldest_event_time"?|"no_uploads"?}}` (`requeueBody`).
+ * The extra fields are telemetry only and never part of the event a stage reads:
+ * `requeued` marks the message as the consumer's own requeue (`queue_origin`), the
+ * optional `oldest_event_time` carries the oldest upload event time the requeued
+ * pass stands for (`s3_event_age_ms`), and `no_uploads: true` (written only without
+ * a time) says the pass covered no upload at all (deletes only), so the retry adds
+ * nothing to the age rather than an unknown upload. An older build reads only `key`,
+ * `etag` and `version` and ignores them. A reconcile body without any of them (the
  * sweep, or a requeue written by an older build) parses as before, origin `sweep`.
+ * The self-host consumer (consumer-service.ts) writes the same body from its requeue
+ * callback but parks the consumed (old-shaped) body for the retry, so the origin and
+ * the carried fields are guaranteed only on the hosted SQS round trip.
  *
  * `provider` is the Locker the consumer reads the manifest from (its
  * ManifestReader's provider), stamped on every event and from there on the
@@ -37,6 +42,20 @@ export const RECONCILE_BODY_KEY = "reconcile";
 export const OLDEST_EVENT_TIME_FIELD = "oldest_event_time";
 /** Field of a requeued reconcile body (`true`): the message is the consumer's own requeue. */
 export const REQUEUED_FIELD = "requeued";
+/** Optional field of a requeued reconcile body (`true`, only without a time): the requeued pass covered no upload. */
+export const NO_UPLOADS_FIELD = "no_uploads";
+
+/**
+ * The earliest upload or enqueue time the latency fields accept (2006-03-14, Amazon S3's launch): an
+ * earlier time, the epoch included, is not a real upload and would report a decades-long age.
+ */
+export const MIN_USABLE_EVENT_TIME_MS = Date.UTC(2006, 2, 14);
+
+/** An event time (ISO 8601) as epoch ms when it parses to a time at or after MIN_USABLE_EVENT_TIME_MS, else undefined. */
+export function usableEventTimeMs(at: string | undefined): number | undefined {
+  const ms = at === undefined ? NaN : Date.parse(at);
+  return Number.isFinite(ms) && ms >= MIN_USABLE_EVENT_TIME_MS ? ms : undefined;
+}
 
 /**
  * Where an SQS message came from, for the `queue_origin` log field: an S3 event
@@ -64,6 +83,8 @@ export interface LandedEvent extends ObjectLanded {
    * The consumer strips it before any stage sees the event.
    */
   oldestEventTime?: string;
+  /** A requeued reconcile body's `no_uploads` marker: the pass it stands for covered no upload. Telemetry only, stripped likewise. */
+  noUploads?: true;
 }
 
 export type ParsedBody =
@@ -116,12 +137,14 @@ export function parseQueueBody(body: string, provider: StorageProvider = "s3"): 
   const v = value as Record<string, unknown>;
   if (v.Event === "s3:TestEvent") return { kind: "test" };
   const reconcile = v[RECONCILE_BODY_KEY] as
-    | { key?: unknown; etag?: unknown; version?: unknown; [OLDEST_EVENT_TIME_FIELD]?: unknown; [REQUEUED_FIELD]?: unknown }
+    | { key?: unknown; etag?: unknown; version?: unknown; [OLDEST_EVENT_TIME_FIELD]?: unknown; [REQUEUED_FIELD]?: unknown; [NO_UPLOADS_FIELD]?: unknown }
     | undefined;
   if (reconcile && typeof reconcile === "object") {
     if (typeof reconcile.key !== "string" || !reconcile.key) return { kind: "invalid" };
     const carried = reconcile[OLDEST_EVENT_TIME_FIELD];
     const oldestEventTime = typeof carried === "string" && carried ? carried : undefined;
+    // A carried time wins: the marker counts only on a body without one.
+    const noUploads = !oldestEventTime && reconcile[NO_UPLOADS_FIELD] === true;
     return {
       kind: "events",
       events: [
@@ -131,10 +154,11 @@ export function parseQueueBody(body: string, provider: StorageProvider = "s3"): 
           ...(typeof reconcile.etag === "string" && reconcile.etag ? { etag: reconcile.etag } : {}),
           ...(typeof reconcile.version === "string" && reconcile.version ? { version: reconcile.version } : {}),
           ...(oldestEventTime ? { oldestEventTime } : {}),
+          ...(noUploads ? { noUploads: true as const } : {}),
         },
       ],
       // A requeue written before the marker existed is still a requeue when it carries a time.
-      origin: reconcile[REQUEUED_FIELD] === true || oldestEventTime ? "requeue" : "sweep",
+      origin: reconcile[REQUEUED_FIELD] === true || oldestEventTime || noUploads ? "requeue" : "sweep",
     };
   }
   if (!Array.isArray(v.Records)) return { kind: "invalid" };
@@ -147,13 +171,12 @@ export function parseQueueBody(body: string, provider: StorageProvider = "s3"): 
 }
 
 /**
- * The body of a requeued search pass: the manifest key (all a stage reads), the
- * `requeued` marker, and `oldest_event_time` when the carried time is known.
+ * The body of a requeued pass: the manifest key (all a stage reads), the `requeued` marker, and
+ * `oldest_event_time` when the carried time is known, else `no_uploads` when the pass covered no upload.
  */
-export function requeueBody(manifestKey: string, oldestEventTime?: string): string {
-  return JSON.stringify({
-    [RECONCILE_BODY_KEY]: { key: manifestKey, [REQUEUED_FIELD]: true, ...(oldestEventTime ? { [OLDEST_EVENT_TIME_FIELD]: oldestEventTime } : {}) },
-  });
+export function requeueBody(manifestKey: string, oldestEventTime?: string, noUploads?: boolean): string {
+  const carry = oldestEventTime ? { [OLDEST_EVENT_TIME_FIELD]: oldestEventTime } : noUploads === true ? { [NO_UPLOADS_FIELD]: true } : {};
+  return JSON.stringify({ [RECONCILE_BODY_KEY]: { key: manifestKey, [REQUEUED_FIELD]: true, ...carry } });
 }
 
 /** S3 sequencers order events for one key: longer is later, then lexical. */

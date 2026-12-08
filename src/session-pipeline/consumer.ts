@@ -16,13 +16,17 @@
  * - `s3_event_age_ms`: floor(log time - the oldest upload event time covered),
  *   clamped at 0. The time is an S3 `ObjectCreated:*` record's `eventTime`, or the
  *   `oldest_event_time` a requeued reconcile body carries forward, so it stays end
- *   to end across requeues. Deletes carry no upload and are not counted. Omitted
- *   when any covered non-delete event has no usable time (a sweep body, a requeue
- *   written without a time, a missing or unparseable `eventTime`) rather than guessed.
+ *   to end across requeues. Deletes carry no upload and are not counted, and neither
+ *   is a requeue of a pass that covered no upload (`no_uploads`). Omitted when any
+ *   covered non-delete event has no usable time (a sweep body, a requeue written
+ *   without a time, a missing or unparseable `eventTime`, or one before
+ *   MIN_USABLE_EVENT_TIME_MS such as the epoch) rather than guessed. A time after the
+ *   log time (clock skew) is usable and clamps the age to 0.
  * - `event_age_ms`: floor(log time - the oldest SQS `SentTimestamp` of the
  *   messages behind the line), clamped at 0. A requeue is a new message, so this
  *   is the wait since the latest enqueue, not since the upload. Omitted when any
- *   covered message has no `SentTimestamp` that is a positive integer.
+ *   covered message has no `SentTimestamp` that is an integer at or after
+ *   MIN_USABLE_EVENT_TIME_MS.
  * - `queue_origin`: `s3` when every covered message is an S3 notification, else
  *   `requeue` when any is a pass this consumer requeued (search busy or stream
  *   deferred, pointer liveness changed, buffered stage pending), else `sweep` (a
@@ -30,7 +34,7 @@
  * All three are telemetry only: no stage sees them and nothing else depends on them.
  */
 import { errorFields, log, searchIndexErrorDetail } from "../shared/log.ts";
-import { parseQueueBody, sequencerAfter, type LandedEvent, type QueueOrigin } from "./s3-events.ts";
+import { MIN_USABLE_EVENT_TIME_MS, parseQueueBody, sequencerAfter, usableEventTimeMs, type LandedEvent, type QueueOrigin } from "./s3-events.ts";
 import { indexPointer, type PointerDeps, type SessionScope } from "./pointer.ts";
 import { indexSearchScope, searchIndexPhaseMetrics, type SearchIndexDeps } from "./search-index.ts";
 import { LEGACY_PROVENANCE_INVALID } from "../session-read-api/legacy-provenance.ts";
@@ -64,7 +68,7 @@ export interface ConsumerDeps {
    * Put a manifest back on the queue after a delay (SQS DelaySeconds): used when
    * another pass holds the session, so the event is neither lost nor failed.
    */
-  requeue?: (manifestKey: string, oldestEventTime?: string) => Promise<void>;
+  requeue?: (manifestKey: string, oldestEventTime?: string, noUploads?: boolean) => Promise<void>;
   /**
    * Absent by default (INGEST_BUFFERED_SEARCH_FEED=on only): a buffered-stage object event
    * (`…/buffered-batches/v1/…`) feeds that stage into the search index instead of reaching the
@@ -88,10 +92,10 @@ interface Covered {
 }
 
 function cover(into: Covered, event: LandedEvent): void {
-  if (event.deleted) return;
-  const at = event.oldestEventTime ?? event.eventTime;
-  const ms = at === undefined ? NaN : Date.parse(at);
-  if (!Number.isFinite(ms)) into.unknown = true;
+  // A delete carries no upload; nor does a requeue of a pass that covered none (no_uploads).
+  if (event.deleted || event.noUploads) return;
+  const ms = usableEventTimeMs(event.oldestEventTime ?? event.eventTime);
+  if (ms === undefined) into.unknown = true;
   else if (into.oldestMs === undefined || ms < into.oldestMs) into.oldestMs = ms;
 }
 
@@ -117,10 +121,13 @@ interface Message {
   origin: QueueOrigin;
 }
 
-/** A `SentTimestamp` attribute as epoch ms: a positive safe integer (number or decimal string), else undefined. */
+/**
+ * A `SentTimestamp` attribute as epoch ms: a safe integer (number or decimal string) at or after
+ * MIN_USABLE_EVENT_TIME_MS, else undefined (an epoch or other implausible time is not a queue wait).
+ */
 export function sentTimestampMs(value: unknown): number | undefined {
   const n = typeof value === "number" ? value : typeof value === "string" && /^[0-9]{1,16}$/.test(value) ? Number(value) : NaN;
-  return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+  return Number.isSafeInteger(n) && n >= MIN_USABLE_EVENT_TIME_MS ? n : undefined;
 }
 
 interface LagFields {
@@ -159,10 +166,16 @@ function lagFields(covered: Covered, ids: readonly string[], messages: ReadonlyM
   return out;
 }
 
-/** The carried time for a requeue body, or undefined (the body is then exactly as before). */
-function carriedTime(c: Covered): string | undefined {
+/**
+ * Put `key` back on the queue with what the pass covered (telemetry only): the oldest upload time when every
+ * covered upload's time is known, else `noUploads` when it covered no upload at all (deletes only), so the
+ * retry adds nothing to its scope's ages rather than an unknown upload; else neither (an unknown upload).
+ */
+function requeueCovered(requeue: NonNullable<ConsumerDeps["requeue"]>, key: string, c: Covered): Promise<void> {
   const oldest = knownOldest(c);
-  return oldest === undefined ? undefined : new Date(oldest).toISOString();
+  if (oldest !== undefined) return requeue(key, new Date(oldest).toISOString());
+  if (!c.unknown) return requeue(key, undefined, true);
+  return requeue(key);
 }
 
 const scopeId = (s: SessionScope) => JSON.stringify([s.orgId, s.workspaceId, s.harness, s.sessionId]);
@@ -210,7 +223,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
         if (fed.outcome === "requeue") {
           // The PUT lands before the receipt commits (or a GC lease is in flight): look again later.
           if (!deps.requeue) throw new Error("buffered stage pending and no requeue");
-          await deps.requeue(event.key, carriedTime(covered));
+          await requeueCovered(deps.requeue, event.key, covered);
         }
         // A same-second refusal is not coverage: warn (keep-up never writes the refusal ledger; the backfill does).
         if (fed.outcome === "skipped" && fed.reason === "same_second_tie")
@@ -223,8 +236,8 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
       }
       continue;
     }
-    // The carried time is telemetry only: no stage sees it.
-    const { oldestEventTime: _carried, ...landed } = event;
+    // The carried telemetry (time, no-uploads marker) is for this consumer only: no stage sees it.
+    const { oldestEventTime: _carried, noUploads: _none, ...landed } = event;
     try {
       const outcome = await indexPointer(landed, deps.pointer);
       if (outcome.status === "ignored") {
@@ -237,7 +250,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
       // normal queue path; without a requeue binding, fail this message so its source queue retries it.
       if (deps.pointer.preRead && (outcome.status === "indexed" || outcome.status === "moved") && !(await deps.pointer.exists(outcome.manifestKey))) {
         if (!deps.requeue) throw new Error("pointer changed after pre-read and no requeue");
-        await deps.requeue(outcome.manifestKey, carriedTime(covered));
+        await requeueCovered(deps.requeue, outcome.manifestKey, covered);
         log.info("pointer liveness changed, requeued", { stage: "session-indexed", outcome: outcome.status, org_id: outcome.scope.orgId,
           workspace_id: outcome.scope.workspaceId, harness: outcome.scope.harness, session_id: outcome.scope.sessionId });
       }
@@ -310,7 +323,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
         if (result.busy) {
           // The running pass may have read S3 before this event's write: run again later.
           if (!deps.requeue) throw new Error("scope busy and no requeue");
-          await deps.requeue(manifestKey, carriedTime(covered));
+          await requeueCovered(deps.requeue, manifestKey, covered);
           log.info("search index busy, requeued", { stage: "search-index", org_id: scope.orgId, session_id: scope.sessionId, reason: "scope_busy" });
           continue;
         }
@@ -326,7 +339,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
         if (result.deferred) {
           // This invocation already streamed a scope (streamSlot): stream this one in a later invocation.
           if (!deps.requeue) throw new Error("stream deferred and no requeue");
-          await deps.requeue(manifestKey, carriedTime(covered));
+          await requeueCovered(deps.requeue, manifestKey, covered);
           log.info("search index stream deferred, requeued", { stage: "search-index", org_id: scope.orgId, session_id: scope.sessionId, reason: "stream_deferred" });
           continue;
         }

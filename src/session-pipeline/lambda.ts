@@ -456,19 +456,19 @@ export const BUSY_REQUEUE_DELAY_SECONDS = 60;
 
 /**
  * The consumer's `requeue` dep: one SQS SendMessage of the requeue body (the key, and the oldest
- * upload event time when known) with the fixed delay. `call` and `credentials` are injectable for tests.
+ * upload event time when known, or the no-uploads marker) with the fixed delay. `call` and `credentials` are injectable for tests.
  */
 export function sqsRequeue(
   env: Pick<LambdaEnv, "region" | "queueUrl">,
   call: typeof awsJsonCall = awsJsonCall,
   credentials: () => AwsSessionCredentials = () => lambdaCredentials(),
 ): NonNullable<ConsumerDeps["requeue"]> {
-  return async (manifestKey, oldestEventTime) => {
+  return async (manifestKey, oldestEventTime, noUploads) => {
     await call({
       service: "sqs",
       target: "AmazonSQS.SendMessage",
       region: env.region,
-      body: { QueueUrl: env.queueUrl, MessageBody: requeueBody(manifestKey, oldestEventTime), DelaySeconds: BUSY_REQUEUE_DELAY_SECONDS },
+      body: { QueueUrl: env.queueUrl, MessageBody: requeueBody(manifestKey, oldestEventTime, noUploads), DelaySeconds: BUSY_REQUEUE_DELAY_SECONDS },
       credentials: credentials(),
     });
   };

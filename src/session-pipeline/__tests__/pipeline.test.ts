@@ -29,6 +29,7 @@ import { EVENTS_TABLE, SESSION_STATE_TABLE } from "../vendor/search-index/schema
 import { indexSearchScope, type SearchIndexDeps } from "../search-index.ts";
 import { processBatch, type ConsumerDeps } from "../consumer.ts";
 import * as pointerModule from "../pointer.ts";
+import * as searchIndexModule from "../search-index.ts";
 import { droppedFanout, type SessionScope } from "../pointer.ts";
 import { memoryLock } from "./support.ts";
 import { RECONCILE_DEADLINE_MS, createPipelineLambdaHandler, lambdaEnv, reconcileRecent, runtimeFromSecret, type Runtime } from "../lambda.ts";
@@ -1423,11 +1424,11 @@ describe("latency fields (s3_event_age_ms, event_age_ms, queue_origin) on the po
     const sb = fakeSupabase(live, busy);
     const db = { ...sb.tx, pool: undefined, end: async () => {} } as unknown as HoopDb;
     const bindings = { PIPELINE_ORG_FROM_PREFIX: "true", PIPELINE_KEY_PREFIX: "96bulls" };
-    const requeued: { key: string; time?: string }[] = [];
+    const requeued: { key: string; time?: string; noUploads?: true }[] = [];
     const deps: ConsumerDeps = {
       pointer: { db, lock: memoryLock(), reader, exists: async (k) => (await store.head(objectKey(k))) !== undefined, orgs: prefixOrgResolver, allowPrefix: (prefix, org) => prefixAllowed(bindings, prefix, org), fanout: droppedFanout },
       search: searchDeps(ch.ch, sb.transact, limits),
-      requeue: async (key, time) => void requeued.push(time === undefined ? { key } : { key, time }),
+      requeue: async (key, time, none) => void requeued.push({ key, ...(time === undefined ? {} : { time }), ...(none === true ? { noUploads: true as const } : {}) }),
       now,
     };
     return { deps, requeued, ch };
@@ -1601,6 +1602,25 @@ describe("latency fields (s3_event_age_ms, event_age_ms, queue_origin) on the po
     expect(lagOf(both)).toEqual({ s3_event_age_ms: 31_000, event_age_ms: 6_000, queue_origin: "requeue" });
   });
 
+  test("carried across a stream-deferred requeue too: the body holds the oldest upload time, and the deferral line is unchanged", async () => {
+    const key = await one();
+    const { deps, requeued } = consumer(() => [key], () => T0 + 1_000);
+    const spy = spyOn(searchIndexModule, "indexSearchScope").mockResolvedValue({
+      manifests: 1, rows: 0, inserted: 0, deleted: 0, complete: false, deferred: true, reasons: ["stream_deferred"],
+    });
+    try {
+      const lines = await captured(() => processBatch([msg("m1", put(key, "01", "2026-11-01T09:59:50.000Z"), T0 + 500), msg("m2", put(key, "02"), T0 + 600)], deps));
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(requeued).toEqual([{ key, time: "2026-11-01T09:59:50.000Z" }]);
+      expect(reconciled(lines)).toEqual([]);
+      const deferred = lines.find((l) => l.reason === "stream_deferred")!;
+      expect(deferred.message).toBe("search index stream deferred, requeued");
+      for (const k of LAG) expect(k in deferred).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   test("the carried upload time never reaches the pointer stage: indexPointer gets the event without it", async () => {
     const key = await one();
     const { deps } = consumer(() => [key], () => T0 + 5_000);
@@ -1611,9 +1631,67 @@ describe("latency fields (s3_event_age_ms, event_age_ms, queue_origin) on the po
       expect(spy).toHaveBeenCalledTimes(1);
       expect(spy.mock.calls[0]![0]).toEqual({ provider: "s3", key });
       expect("oldestEventTime" in spy.mock.calls[0]![0]).toBe(false);
+      // Nor does the no-uploads marker.
+      spy.mockClear();
+      await captured(() => processBatch([msg("m2", requeueBody(key, undefined, true), T0 + 1_000)], deps));
+      expect(spy.mock.calls.map((c) => c[0])).toEqual([{ provider: "s3", key }]);
     } finally {
       spy.mockRestore();
     }
+  });
+
+  test("a delete-only busy pass requeues with no_uploads; coalesced with a PUT on the retry, the PUT's age is reported (10000 ms)", async () => {
+    const key = await one();
+    let busy = true;
+    let clock = T0;
+    const { deps, requeued } = consumer(() => [key], () => clock, () => busy);
+    // Delete only: no upload covered, which is not the same as an unknown upload.
+    await captured(() => processBatch([msg("d", put(key, "05", "2026-11-01T09:00:00.000Z", "ObjectRemoved:Delete"), T0)], deps));
+    expect(requeued).toEqual([{ key, noUploads: true }]);
+    const body = requeueBody(key, undefined, true);
+    expect(body).toBe(JSON.stringify({ reconcile: { key, requeued: true, no_uploads: true } }));
+    busy = false;
+    clock = T0 + 10_000;
+    // The retry coalesces with a real PUT whose upload time is known: the PUT's age alone.
+    const lines = await captured(() => processBatch([msg("r", body, T0 + 5_000), msg("p", put(key, "06", AT), T0 + 6_000)], deps));
+    expect(lagOf(reconciled(lines)[0])).toEqual({ s3_event_age_ms: 10_000, event_age_ms: 5_000, queue_origin: "requeue" });
+    expect(lagOf(pointers(lines)[0])).toEqual({ s3_event_age_ms: 10_000, event_age_ms: 5_000, queue_origin: "requeue" });
+    // Alone, the retry reports no s3 age (it covers no upload), the queue wait and origin only.
+    expect(lagOf(reconciled(await captured(() => processBatch([msg("r2", body, T0 + 9_000)], deps)))[0])).toEqual({ event_age_ms: 1_000, queue_origin: "requeue" });
+    // A body without the marker (an older build's requeue) still counts as an unknown upload: omitted, never guessed.
+    const legacy = await captured(() => processBatch([msg("r3", requeueBody(key), T0 + 5_000), msg("p2", put(key, "07", AT), T0 + 6_000)], deps));
+    expect("s3_event_age_ms" in reconciled(legacy)[0]!).toBe(false);
+    // A scope with a known upload beside the delete requeues the time, not the marker.
+    busy = true;
+    requeued.length = 0;
+    await captured(() => processBatch([msg("d2", put(key, "08", AT, "ObjectRemoved:Delete"), T0), msg("p3", put(key, "09", AT), T0)], deps));
+    expect(requeued).toEqual([{ key, time: AT }]);
+  });
+
+  test("an implausible upload time (the epoch, before it, before S3 existed) is unusable, direct or carried; a future time still clamps to 0", async () => {
+    const key = await one();
+    const { deps } = consumer(() => [key], () => T0 + 5_000);
+    for (const at of ["1970-01-01T00:00:00.000Z", "1969-12-31T23:59:59.000Z", "1970-01-01T00:00:00.001Z", "2006-03-13T23:59:59.999Z"]) {
+      for (const bodies of [[put(key, "01", at)], [requeueBody(key, at)], [put(key, "02", AT), requeueBody(key, at)]]) {
+        const lines = await captured(() => processBatch(bodies.map((b, i) => msg(`m${i}`, b, T0 + 1_000)), deps));
+        for (const l of [...reconciled(lines), ...pointers(lines)]) {
+          expect([at, "s3_event_age_ms" in l]).toEqual([at, false]);
+          expect(l.event_age_ms).toBe(4_000);
+        }
+      }
+    }
+    // The floor itself is usable.
+    const [floor] = reconciled(await captured(() => processBatch([msg("f", put(key, "03", "2006-03-14T00:00:00.000Z"), T0 + 1_000)], deps)));
+    expect(floor!.s3_event_age_ms).toBe(T0 + 5_000 - Date.UTC(2006, 2, 14));
+    // A future upload time (clock skew), direct or carried: usable, clamped to 0.
+    const future = new Date(T0 + 60_000).toISOString();
+    for (const body of [put(key, "04", future), requeueBody(key, future)]) {
+      const [line] = reconciled(await captured(() => processBatch([msg("x", body, T0 + 1_000)], deps)));
+      expect(line!.s3_event_age_ms).toBe(0);
+    }
+    // An epoch SentTimestamp is no queue wait either: omitted.
+    const [sent] = reconciled(await captured(() => processBatch([msg("s", put(key, "05"), 1)], deps)));
+    expect(lagOf(sent)).toEqual({ s3_event_age_ms: 5_000, queue_origin: "s3" });
   });
 
   test("a scope with an unknown upload time requeues the key and the marker only", async () => {

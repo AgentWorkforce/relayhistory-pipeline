@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { signV4, type awsJsonCall } from "../aws-json.ts";
-import { decodeS3Key, parseQueueBody, requeueBody, sequencerAfter } from "../s3-events.ts";
+import { decodeS3Key, MIN_USABLE_EVENT_TIME_MS, parseQueueBody, requeueBody, sequencerAfter, usableEventTimeMs } from "../s3-events.ts";
 import { SUPABASE_PROD_CA_2021 } from "../supabase-ca.ts";
 import { analysisDeps, analysisSourceReadonlyUrl, BUSY_REQUEUE_DELAY_SECONDS, handler, lambdaEnv, parseSecret, queueRecords, runtimeFromSecret, semanticCopyDeps, semanticTickState, sqsRequeue } from "../lambda.ts";
 import { processBatch, sentTimestampMs } from "../consumer.ts";
@@ -175,6 +175,37 @@ describe("S3 event notifications", () => {
     for (const bad of [undefined, null, "", "0", 0, -5, "-5", "1.5", 1.5, "1e12", " 1", "9".repeat(17), Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1, "abc", true, {}]) {
       expect(sentTimestampMs(bad)).toBeUndefined();
     }
+    // An epoch-near or pre-S3 SentTimestamp is not a queue wait; the floor itself is usable.
+    for (const early of [1, "1", MIN_USABLE_EVENT_TIME_MS - 1, String(MIN_USABLE_EVENT_TIME_MS - 1)]) expect(sentTimestampMs(early)).toBeUndefined();
+    expect(sentTimestampMs(String(MIN_USABLE_EVENT_TIME_MS))).toBe(MIN_USABLE_EVENT_TIME_MS);
+  });
+
+  test("usable event times: parseable, at or after 2006-03-14 (S3's launch); never the epoch or earlier", () => {
+    expect(MIN_USABLE_EVENT_TIME_MS).toBe(Date.parse("2006-03-14T00:00:00.000Z"));
+    expect(usableEventTimeMs("2026-11-01T18:00:00.000Z")).toBe(Date.parse("2026-11-01T18:00:00.000Z"));
+    expect(usableEventTimeMs("2006-03-14T00:00:00.000Z")).toBe(MIN_USABLE_EVENT_TIME_MS);
+    // A future time is usable: the age clamps to 0 downstream.
+    expect(usableEventTimeMs("2099-01-01T00:00:00.000Z")).toBe(Date.parse("2099-01-01T00:00:00.000Z"));
+    for (const bad of [undefined, "", "not a time", "1970-01-01T00:00:00.000Z", "1969-12-31T23:59:59.000Z", "0001-01-01T00:00:00.000Z", "2006-03-13T23:59:59.999Z"]) {
+      expect(usableEventTimeMs(bad)).toBeUndefined();
+    }
+  });
+
+  test("a requeue body marks a pass that covered no upload only when it carries no time; the marker parses as requeue and never as a field a stage reads", () => {
+    expect(requeueBody(KEY, undefined, true)).toBe(JSON.stringify({ reconcile: { key: KEY, requeued: true, no_uploads: true } }));
+    // A time wins over the marker; false or absent writes neither.
+    expect(requeueBody(KEY, "2026-11-01T18:00:00.000Z", true)).toBe(JSON.stringify({ reconcile: { key: KEY, requeued: true, oldest_event_time: "2026-11-01T18:00:00.000Z" } }));
+    expect(requeueBody(KEY, undefined, false)).toBe(JSON.stringify({ reconcile: { key: KEY, requeued: true } }));
+    expect(parseQueueBody(requeueBody(KEY, undefined, true))).toEqual({ kind: "events", events: [{ provider: "s3", key: KEY, noUploads: true }], origin: "requeue" });
+    // Only a literal true counts; on a body with a time the marker is ignored.
+    for (const marker of ["true", 1, false, null, {}]) {
+      expect(parseQueueBody(JSON.stringify({ reconcile: { key: KEY, no_uploads: marker } }))).toEqual({ kind: "events", events: [{ provider: "s3", key: KEY }], origin: "sweep" });
+    }
+    expect(parseQueueBody(JSON.stringify({ reconcile: { key: KEY, oldest_event_time: "2026-11-01T18:00:00.000Z", no_uploads: true } }))).toEqual({
+      kind: "events",
+      events: [{ provider: "s3", key: KEY, oldestEventTime: "2026-11-01T18:00:00.000Z" }],
+      origin: "requeue",
+    });
   });
 
   test("the Lambda's requeue dep sends one SendMessage: the requeue body with the carried time when known, the fixed delay", async () => {
@@ -189,6 +220,7 @@ describe("S3 event notifications", () => {
     await requeue(KEY, "2026-11-01T18:00:00.000Z");
     await requeue(KEY);
     await requeue(KEY, undefined);
+    await requeue(KEY, undefined, true);
     expect(BUSY_REQUEUE_DELAY_SECONDS).toBe(60);
     const sent = (body: string) => ({
       service: "sqs",
@@ -201,6 +233,7 @@ describe("S3 event notifications", () => {
       sent(JSON.stringify({ reconcile: { key: KEY, requeued: true, oldest_event_time: "2026-11-01T18:00:00.000Z" } })),
       sent(JSON.stringify({ reconcile: { key: KEY, requeued: true } })),
       sent(JSON.stringify({ reconcile: { key: KEY, requeued: true } })),
+      sent(JSON.stringify({ reconcile: { key: KEY, requeued: true, no_uploads: true } })),
     ]);
     // The exact bytes the consumer reads back on the next pass.
     expect(parseQueueBody(calls[0]!.body.MessageBody as string)).toEqual({
