@@ -4,8 +4,10 @@
 -- are unchanged. Applying it to a real database needs Khaliq's explicit approval.
 --
 -- Sequence (runbooks/hoopdb-0007-summary-cutover-rollback.md):
---   1. Quiesce writers: scale Bob Costas (summary-short/long) and Referee (status-classify) to zero. H3 Bob needs the
---      0007 functions this file drops.
+--   1. Quiesce writers and freeze transition writers: scale Bob Costas (summary-short/long) and Referee
+--      (status-classify) to zero (H3 Bob needs the 0007 functions this file drops), and freeze operator erase (no erase
+--      request, no worker-transition selection) from here until verified H2 PASS (step 5) or H3 recovery. This file
+--      proves the whole path eligible under its locks, but those locks end at its COMMIT.
 --   2. THIS FILE: removes every 0007 object and its ledger row, and sets the readiness marker to pending, so the database
 --      can no longer claim the H3 PASS.
 --   3. The upstream downs, newest first: 20261208030000, 20261208012000, 20261208011000.
@@ -15,6 +17,10 @@
 --   5. H2 images back in.
 -- Between steps 2 and 4, H2-era summary writers get a retryable 42501: run 2-4 back to back with writers at zero.
 --
+-- Before any destructive statement, under its locks, it proves the WHOLE full-H2 path eligible: its own guards, and every
+-- guard of the three upstream downs that run after it (their applied checksums, no later upstream step, and the 030000
+-- data guard: no worker transition, no classified/unverified receipt, sweep row, outcome or sweep event). So no down can
+-- first refuse after 0007 is gone.
 -- One transaction: it either completes entirely or changes nothing (a refusal or a lock timeout rolls back).
 -- Re-running after success is a no-op with a NOTICE. Any partial or foreign state refuses (55000) for manual review.
 BEGIN ISOLATION LEVEL READ COMMITTED;
@@ -31,6 +37,7 @@ DECLARE
   c_step constant text := '96bulls:0007_summary_erase_cutover.sql';
   v_sha text;
   v_objects int;
+  v_rows int;
 BEGIN
   IF to_regclass('sessions.__96bulls_migrations') IS NULL OR to_regclass('sessions.__96bulls_role_validation') IS NULL THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='0007 rollback: migration ledger and readiness marker required';
@@ -64,6 +71,35 @@ BEGIN
   IF v_objects <> 7 THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE=format('0007 rollback: expected 7 objects, found %s; manual review', v_objects);
   END IF;
+  IF (SELECT count(*) FROM sessions.__96bulls_role_validation WHERE name='session_directory_search_worker') <> 1 THEN
+    RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='0007 rollback: exactly one readiness marker row required';
+  END IF;
+
+  -- Full-H2 eligibility of the three upstream downs that follow (their exact guards, checked now, before any drop).
+  IF EXISTS (SELECT 1 FROM sessions.__96bulls_migrations WHERE name LIKE 'upstream:%'
+              AND name COLLATE "C" > 'upstream:20261208030000_operator_erase_unverified_receipts.sql') THEN
+    RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='full-H2 rollback: a later upstream migration is applied; roll it back first';
+  END IF;
+  IF (SELECT sha256 FROM sessions.__96bulls_migrations WHERE name='upstream:20261208030000_operator_erase_unverified_receipts.sql')
+       IS DISTINCT FROM '32052f122f8115c6c7a09cf09bd2c85bc6e0b4825c0a9cbf53c86a4c2f8c0964'
+     OR (SELECT sha256 FROM sessions.__96bulls_migrations WHERE name='upstream:20261208012000_work_group_evidence_bootstrap_activation.sql')
+       IS DISTINCT FROM 'fb39253bfa757a260c7c6873b560725156a43b40b7f5c7f7246c704f14746695'
+     OR (SELECT sha256 FROM sessions.__96bulls_migrations WHERE name='upstream:20261208011000_work_group_evidence_catch_up.sql')
+       IS DISTINCT FROM 'd38836560b2e917c2574aedbcdc2d94a329cd9ee519d640898d75dd3a8bdeefd' THEN
+    RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='full-H2 rollback: an upstream down''s own applied checksum is missing or different';
+  END IF;
+  -- The 20261208030000 down's data guard, on its own tables locked as it locks them.
+  LOCK TABLE sessions.operator_erase_install_mode, sessions.session_erasure_receipts, sessions.session_erasure_events,
+    sessions.session_erasure_sweeps, sessions.session_erasure_sweep_outcomes IN ACCESS EXCLUSIVE MODE;
+  IF EXISTS (SELECT 1 FROM sessions.operator_erase_install_mode WHERE mode <> 'preexisting')
+     OR EXISTS (SELECT 1 FROM sessions.session_erasure_receipts
+                 WHERE verification_class <> 'zero_worker' OR status = 'erased_unverified' OR legacy_residual IS NOT NULL)
+     OR EXISTS (SELECT 1 FROM sessions.session_erasure_sweeps)
+     OR EXISTS (SELECT 1 FROM sessions.session_erasure_sweep_outcomes)
+     OR EXISTS (SELECT 1 FROM sessions.session_erasure_events WHERE kind IN ('completion_withheld',
+       'erased_unverified', 'sweep_pass', 'sweep_late_object', 'sweep_attempt_failed', 'sweep_pass_failed', 'sweep_ended')) THEN
+    RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='full-H2 rollback: the worker transition or its state exists; roll forward only';
+  END IF;
 
   DROP TRIGGER ingest_erase_fence_summary_lock ON sessions.session_summaries;
   DROP TRIGGER ingest_erase_fence_verdict_lock ON sessions.session_verdicts;
@@ -75,6 +111,10 @@ BEGIN
   DELETE FROM sessions.__96bulls_migrations WHERE name=c_step;
   -- Fail closed: no image may read the H3 PASS after this. The H2 migrator (step 4) writes pending, then PASS, for H2.
   UPDATE sessions.__96bulls_role_validation SET status='pending', updated_at=now() WHERE name='session_directory_search_worker';
+  GET DIAGNOSTICS v_rows = ROW_COUNT;
+  IF v_rows <> 1 THEN
+    RAISE EXCEPTION USING ERRCODE='55000', MESSAGE=format('0007 rollback: the readiness marker update touched %s rows; nothing changed', v_rows);
+  END IF;
   RAISE NOTICE '0007 rollback: removed 7 objects and the ledger row; readiness marker pending; next: upstream downs, then the H2 migrator';
 END
 $rollback_0007$;
