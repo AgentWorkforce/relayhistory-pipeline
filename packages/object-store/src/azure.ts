@@ -90,6 +90,7 @@ class AzureTransport implements Transport {
     url: URL,
     headers: Headers,
     body?: Uint8Array,
+    signal?: AbortSignal,
   ) {
     headers.set("x-ms-version", AZURE_API_VERSION);
     headers.set("x-ms-date", new Date().toUTCString());
@@ -124,6 +125,7 @@ class AzureTransport implements Transport {
         method,
         headers,
         ...(body ? { body: body as Uint8Array<ArrayBuffer> } : {}),
+        ...(signal ? { signal } : {}),
       },
       this.#fetch,
     );
@@ -239,11 +241,11 @@ class AzureTransport implements Transport {
     };
   }
 
-  async getObject(key: ObjectKey, range?: ByteRange): Promise<GetObject> {
+  async getObject(key: ObjectKey, range?: ByteRange, options?: { signal?: AbortSignal }): Promise<GetObject> {
     const headers = new Headers();
     if (range)
       headers.set("x-ms-range", `bytes=${range.start}-${range.end - 1}`);
-    const res = await this.#request(key, "GET", this.#blobUrl(key), headers);
+    const res = await this.#request(key, "GET", this.#blobUrl(key), headers, undefined, options?.signal);
     if (!res.ok || !res.body)
       throw errorForStatus(BACKEND, key, res.status, await errorBody(res));
     return {

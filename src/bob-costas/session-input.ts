@@ -31,7 +31,18 @@
  * claimed delivery in turn), so a summary's peak is one chunk inflated (≤ 32 MiB) and its
  * string, plus the digest's state. Values outside a cap's range fall back to the default.
  */
-import { zstdDecompressSync } from "node:zlib";
+import { zstdDecompress } from "node:zlib";
+import { promisify } from "node:util";
+
+/**
+ * Asynchronous zstd inflate (threadpool): a large chunk never blocks the event loop, so the
+ * worker health server and its progress beat keep answering during a long read.
+ */
+const inflate = promisify(zstdDecompress) as (buf: Uint8Array, opts: { maxOutputLength: number }) => Promise<Buffer>;
+
+/** Lines fed to the digest between event-loop yields (and deadline checks) within one chunk. */
+const LINES_PER_YIELD = 2_000;
+const yieldLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
 import {
   PipelineError,
   rawChunkKey,
@@ -150,7 +161,101 @@ interface ReadArgs {
   store: ObjectStore;
   readerMaxRuleset?: number;
   caps?: SummaryInputCaps;
+  /**
+   * Epoch ms by which the read must finish (BOB_COSTAS_READ_DEADLINE_MS from the handler's
+   * start). Checked before each chunk and between line batches; past it the read throws
+   * `summary_read_deadline` (always retryable; the stage queue backs off and dead-letters at
+   * maxAttempts), so a read that cannot finish fails in-process instead of tripping liveness.
+   */
+  deadlineAt?: number;
+  /** The stage delivery attempt (1 = first). */
+  attempt?: number;
+  now?: () => number;
 }
+
+/**
+ * Always retryable. The deadline exists so a read fails IN-PROCESS before liveness kills the pod; the
+ * stage queue then retries with backoff (30 s doubling, capped) and dead-letters the job at the stage's
+ * maxAttempts. This supersedes f01380f8's escalation (a redelivered deadline quarantined the summary and
+ * dead-lettered at once): it used the queue's TOTAL attempt count as timeout history, so one unrelated
+ * earlier retry turned a first timeout into a summary clear (review HOLD b61a4812e, MAJOR 4), and a
+ * timed-out duplicate could clear a concurrent same-revision success (MAJOR 3).
+ */
+function deadlineError(_args: ReadArgs): PipelineError {
+  return new PipelineError("summary_read_deadline", "the summary input read passed its deadline", true);
+}
+
+/**
+ * `work` (for example the manifest GET, which runs before any chunk), bounded by the same read deadline
+ * as the chunk reads: rejects with `summary_read_deadline` (retryable).
+ */
+export function boundedByReadDeadline<T>(
+  work: Promise<T>,
+  opts: { deadlineAt: number; attempt?: number; now?: () => number },
+): Promise<T> {
+  return bounded(work, { deadlineAt: opts.deadlineAt, attempt: opts.attempt, now: opts.now } as ReadArgs);
+}
+
+/** Throws `summary_read_deadline` once `args.deadlineAt` has passed. */
+function checkDeadline(args: ReadArgs): void {
+  if (args.deadlineAt === undefined) return;
+  if ((args.now ?? Date.now)() <= args.deadlineAt) return;
+  throw deadlineError(args);
+}
+
+/**
+ * `work`, bounded by the read deadline: rejects with `summary_read_deadline` when the deadline passes
+ * first (a GET or body drain that never settles cannot hold the read past it). If `work` settles
+ * later, `release` is applied to its value (for example cancelling a stream nobody will drain).
+ */
+async function bounded<T>(work: Promise<T>, args: ReadArgs, release?: (value: T) => void): Promise<T> {
+  if (args.deadlineAt === undefined) return work;
+  const left = args.deadlineAt - (args.now ?? Date.now)();
+  if (left <= 0) {
+    void work.then((v) => release?.(v), () => undefined);
+    throw deadlineError(args);
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let expired = false;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => { expired = true; reject(deadlineError(args)); }, left);
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    clearTimeout(timer);
+    if (expired) void work.then((v) => release?.(v), () => undefined);
+  }
+}
+
+/**
+ * readAll's drain (same bytes, same order), but the reader is held here so the deadline can CANCEL
+ * it: a body that never ends cannot hold the read, and its stream is released instead of left locked.
+ */
+async function drainBounded(stream: ReadableStream<Uint8Array>, args: ReadArgs): Promise<Uint8Array> {
+  const reader = stream.getReader();
+  const parts: Uint8Array[] = [];
+  let length = 0;
+  try {
+    for (;;) {
+      const { done, value } = await bounded(reader.read(), args);
+      if (done) break;
+      parts.push(value); length += value.length;
+    }
+  } catch (err) {
+    void reader.cancel().catch(() => undefined);
+    throw err;
+  }
+  const out = new Uint8Array(length);
+  let offset = 0;
+  for (const c of parts) { out.set(c, offset); offset += c.length; }
+  return out;
+}
+
+const cancelStream = (body: unknown) => {
+  const c = (body as { cancel?: () => Promise<unknown> } | null)?.cancel;
+  if (typeof c === "function") void c.call(body).catch(() => undefined);
+};
 
 interface Pass {
   builder: DigestBuilder;
@@ -175,8 +280,15 @@ export async function readSessionDigest(args: ReadArgs): Promise<SessionDigest> 
     pass = await readPass(args, caps, all, false);
   if (pass.builder.hasEnvelopes && pass.chunksSkipped > 0)
     throw new PipelineError("summary_input_incomplete", "a delivery-envelope session has a chunk over the per-chunk cap", false);
+  // A read that crossed its deadline on its last step never returns a digest.
+  checkDeadline(args);
   const { builder } = pass;
-  const digest = builder.finish();
+  // Cooperative: the envelope fold yields to the event loop so /healthz and the lease heartbeat keep
+  // answering, and the deadline is checked between steps as well as after.
+  const digest = await builder.finishCooperative(async () => { checkDeadline(args); await yieldLoop(); });
+  // finish() folds and sorts the whole input synchronously (an envelope session can be large): a read
+  // that crossed its deadline inside finalization never returns a digest either.
+  checkDeadline(args);
   // Only caps that make the counts lower bounds; turn sampling is `digest.userTurnsSampled`.
   if (pass.chunksSkipped > 0 || builder.namesDropped > 0)
     digest.input = {
@@ -217,6 +329,7 @@ async function readPass(args: ReadArgs, caps: SummaryInputCaps, selected: number
   // Set once a chunk overran what was left of the budget: nothing further is fetched.
   let spent = false;
   for (let index = 0; index < m.raw.chunks.length; index++) {
+    checkDeadline(args);
     if (!whole && builder.hasEnvelopes && pass.chunksSkipped === 0) whole = true;
     const remaining = caps.maxInputBytes - pass.bytesRead;
     const chunk = m.raw.chunks[index]!;
@@ -226,7 +339,7 @@ async function readPass(args: ReadArgs, caps: SummaryInputCaps, selected: number
     }
     const key = rawChunkKey(args.location, chunk.seq, chunk.start_offset, chunk.sha256_8, m.raw.format);
     const limit = whole ? chunkCap : Math.min(chunkCap, remaining);
-    const body = await inflateChunk(args.store, key, m, args.readerMaxRuleset, limit);
+    const body = await inflateChunk(args, key, m, limit);
     if (body === null) {
       if (!whole && limit < chunkCap) spent = true;
       pass.chunksSkipped += 1;
@@ -234,25 +347,27 @@ async function readPass(args: ReadArgs, caps: SummaryInputCaps, selected: number
     }
     pass.chunksRead += 1;
     pass.bytesRead += body.bytes;
-    feedLines(builder, body.text);
+    await feedLines(builder, body.text, args);
   }
   return pass;
 }
 
 /** One chunk, fetched and inflated; null when it would inflate past `maxBytes` (not read). */
 async function inflateChunk(
-  store: ObjectStore,
+  args: ReadArgs,
   key: ReturnType<typeof rawChunkKey>,
   m: ManifestV1,
-  readerMaxRuleset: number | undefined,
   maxBytes: number,
 ): Promise<{ text: string; bytes: number } | null> {
+  const { store, readerMaxRuleset } = args;
   let stored: Uint8Array;
   try {
     // Unset maximum: the unchanged body-only GET. Set: one GET binds the chunk's scrub metadata to its body.
-    stored = await readAll(readerMaxRuleset === undefined
-      ? await store.get(key)
-      : await readerChunkBody(await store.getObject(key), m.raw.scrub!, readerMaxRuleset));
+    // GET and drain are each bounded by the read deadline; a stream left behind is cancelled.
+    const body = readerMaxRuleset === undefined
+      ? await bounded(store.get(key) as Promise<unknown>, args, cancelStream)
+      : await readerChunkBody(await bounded(store.getObject(key), args, (o) => cancelStream((o as { body?: unknown }).body)), m.raw.scrub!, readerMaxRuleset);
+    stored = args.deadlineAt === undefined ? await readAll(body as never) : await drainBounded(body as ReadableStream<Uint8Array>, args);
   } catch (err) {
     if ((err as { code?: string }).code === "not_found")
       throw new PipelineError("chunk_missing", "a listed chunk is not in object storage", true);
@@ -260,7 +375,7 @@ async function inflateChunk(
   }
   let raw: Buffer;
   try {
-    raw = zstdDecompressSync(stored, { maxOutputLength: maxBytes });
+    raw = await bounded(inflate(stored, { maxOutputLength: maxBytes }), args);
   } catch (err) {
     if ((err as { code?: string }).code === "ERR_BUFFER_TOO_LARGE") return null;
     throw err;
@@ -268,13 +383,21 @@ async function inflateChunk(
   return { text: raw.toString("utf8"), bytes: raw.length };
 }
 
-/** Feeds each line of `body` to the builder, as the whole-session read split it. */
-function feedLines(builder: DigestBuilder, body: string): void {
+/**
+ * Feeds each line of `body` to the builder, as the whole-session read split it, yielding the
+ * event loop (and checking the deadline) every LINES_PER_YIELD lines.
+ */
+async function feedLines(builder: DigestBuilder, body: string, args: ReadArgs): Promise<void> {
   let start = 0;
+  let lines = 0;
   while (start <= body.length) {
     let end = body.indexOf("\n", start);
     if (end === -1) end = body.length;
     if (end > start) builder.addLine(body.slice(start, end));
     start = end + 1;
+    if (++lines % LINES_PER_YIELD === 0) {
+      await yieldLoop();
+      checkDeadline(args);
+    }
   }
 }
