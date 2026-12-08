@@ -538,6 +538,9 @@ describe("tool-call written paths", () => {
     // Judged by scaling (expectLinear), not an absolute 100 ms: that bound failed at 109 ms on a loaded runner.
     const literal = (length: number) => `"${'a\\"'.repeat(Math.ceil(length / 3))}`.slice(0, length);
     expect(literal(258_048)).toHaveLength(258_048);
+    // The original exact length ends on a different boundary of the escape pattern than the timed 20x size (258,040):
+    // keep its parser result pinned too.
+    expect(projectedToolFiles({ name: "exec", args_json: JSON.stringify({ input: literal(258_048) }) })).toEqual([]);
     expectLinear((length) => ({ name: "exec", args_json: JSON.stringify({ input: literal(length) }) }), 12_902,
       (files) => expect(files).toEqual([]));
   });
