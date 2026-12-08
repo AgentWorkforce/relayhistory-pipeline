@@ -80,7 +80,7 @@
  * Nothing here logs, and the summary holds counts only: never a key, tenant id or content.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { isObjectStoreError, objectKey, storeTransportCause, type ObjectStore, type ObjectVersion } from "../shared/vendor.ts";
+import { isObjectStoreError, objectKey, STORE_TRANSPORT_CAUSES, storeTransportCause, type ObjectStore, type ObjectStoreError, type ObjectVersion } from "../shared/vendor.ts";
 import { layoutComponent } from "../shared/layout-component.ts";
 import { journalKey } from "./async-admission.ts";
 import { LedgerUnavailableError, type LedgerTenant } from "./ledger.ts";
@@ -92,7 +92,7 @@ import { fitLine } from "./oversize.ts";
 import { CanonicalReadError, canonicalHolds, readCanonicalSession, type CanonicalLine } from "./drain-materialization.ts";
 import { routedRawChunkSealerDeps } from "../../packages/pipeline/src/lib/scrub-engine/index.ts";
 import { BUFFER_STAGE_MAX_BYTES, decodeStaged, type StagedHeader } from "./staging.ts";
-import { REQUEST_TIMEOUT_MS, TRANSIENT_ATTEMPTS, boundedRead, retryTransient, timedReads } from "./transient-reads.ts";
+import { ObjectTooLargeError, REQUEST_TIMEOUT_MS, TRANSIENT_ATTEMPTS, boundedRead, retryTransient, timedReads } from "./transient-reads.ts";
 import {
   IngestWriteError,
   NO_SESSION_HARNESS,
@@ -113,6 +113,8 @@ export const MATERIALIZATION_VERSION = 1;
  * writes ONLY stages with a sidecar naming their exact bytes, and none of an org without a completion object.
  */
 export const ACCEPTED_SUFFIX = ".accepted.json";
+/** The most the drain reads of an accepted sidecar (1 MiB). */
+const ACCEPTED_MAX_BYTES = 1024 * 1024;
 /**
  * Create-only `<stage key>.superseded.json` (accepted-stage-export.ts): the stage left SQL's candidate set after an
  * earlier export wrote its sidecar. The drain never writes a superseded stage (`stage_superseded`), whatever its sidecar.
@@ -430,53 +432,94 @@ export interface DrainSummary {
    */
   resume: "none" | "resumed" | "reset_export_changed";
   /**
-   * Present only when some object was `internal_error`: each one counted by `<site>:<code>` (internalErrorCode), the
+   * Present only when some object was `internal_error`: each one counted by `<site>__<code>` (internalErrorCode), the
    * site being where it was raised (`read` the staged object, `hold_release` before an ambiguous replacement ends,
-   * `accepted_read` the export's sidecar and its verdict, `drain` the object's drain). At most
+   * `accepted_read` the export's sidecar and its verdict, `drain` the object's drain). Every key is a lowercase
+   * identifier of at most 64 characters, as backlog-ops' counts-only receipt requires (countsOnly). At most
    * INTERNAL_ERROR_CAUSES_MAX distinct entries; a further new one is counted under `overflow`. Closed codes only: never
-   * an error message, key, path or tenant id.
+   * an error message, class name, key, path or tenant id.
    */
   internal_error_causes?: Record<string, number>;
 }
 
 /** Where an `internal_error` was raised (DrainSummary.internal_error_causes). */
 export type InternalErrorSite = "read" | "hold_release" | "accepted_read" | "drain";
-/** Distinct `<site>:<code>` entries kept in internal_error_causes before new ones fold into `overflow`. */
+/** Distinct `<site>__<code>` entries kept in internal_error_causes before new ones fold into `overflow`. */
 export const INTERNAL_ERROR_CAUSES_MAX = 16;
-const CLOSED_CODE = /^[a-z][a-z0-9_]{0,39}$/u;
-const CLASS_NAME = /^[A-Za-z][A-Za-z0-9_]{0,39}$/u;
+/** Every cause the closed rules below do not name (internalErrorCode). */
+export const INTERNAL_ERROR_OTHER = "other_error";
+/** backlog-ops' receipt key (countsOnly): the shape every internal_error_causes key keeps. */
+const RECEIPT_KEY = /^[a-z][a-z0-9_]{0,63}$/u;
+const STORE_CODES: ReadonlySet<string> = new Set(Object.keys({
+  not_found: 0, already_exists: 0, precondition_failed: 0, content_mismatch: 0, invalid_key: 0, invalid_argument: 0, unsupported: 0,
+  unauthorized: 0, transient: 0, backend: 0,
+} satisfies Record<ObjectStoreError["code"], 0>));
+const TRANSPORT_CAUSES: ReadonlySet<string> = new Set<string>(STORE_TRANSPORT_CAUSES);
+/** The closed codes of the pipeline's own errors a drain step can throw, each reported as itself. */
+const PIPELINE_CODES: ReadonlySet<string> = new Set(Object.keys({
+  drain_locked: 0, drain_peer_locked: 0, drain_lock_invalid: 0, drain_lock_lost: 0, journal_invalid: 0,
+  tenant_not_a_segment: 0, foreign_manifest: 0, manifest_identity_mismatch: 0, manifest_contended: 0, pointer_invalid: 0,
+  manifest_invalid: 0, chunk_missing: 0, chunk_digest_mismatch: 0, chunk_invalid: 0,
+} satisfies Record<DrainLockError["code"] | DrainLedgerError["code"] | IngestWriteError["code"] | CanonicalReadError["code"], 0>));
 /**
- * The closed code of an `internal_error`'s cause, from structured fields only (never the message, which can carry a
- * key, path or id): an ObjectStoreError's `store_<code>` (with `_<transport cause>` when the store recorded one); the
- * closed code of this pipeline's own errors (drain lock and ledger, ingest write, canonical read, ledger unavailable);
- * a Postgres `sqlstate_<5>`; a non-store transport failure's `transport_<cause>` (storeTransportCause); the bounded
- * read's `object_too_large`; else the error's constructor name (`non_error` for a thrown non-object, `unknown` for an
- * unnamed or odd one).
+ * PostgreSQL's SQLSTATE classes (the first two characters; appendix A), plus this repository's RH class
+ * (ORG_ADMISSION_HELD_SQLSTATE): a Postgres error is reported by its class only, so the labels stay a fixed set.
+ */
+const SQLSTATE_CLASSES: ReadonlySet<string> = new Set([
+  "00", "01", "02", "03", "08", "09", "0A", "0B", "0F", "0L", "0P", "0Z", "20", "21", "22", "23", "24", "25", "26", "27", "28", "2B",
+  "2D", "2F", "34", "38", "39", "3B", "3D", "3F", "40", "42", "44", "53", "54", "55", "57", "58", "72", "F0", "HV", "P0", "XX", "RH",
+]);
+/** One property read, contained: a throwing getter or a proxy trap reads as undefined (fence-authority-marker `field`). */
+function field(e: unknown, k: string): unknown {
+  if (typeof e !== "object" || e === null) return undefined;
+  try { return (e as Record<string, unknown>)[k]; } catch { return undefined; }
+}
+const str = (v: unknown): string => (typeof v === "string" ? v : "");
+/**
+ * The closed label of an `internal_error`'s cause, from STRUCTURED fields only and always a member of a fixed set (the
+ * marker's markerErrorClass pattern): never message text, a class name, a key or an id, and it never throws.
+ * - an ObjectStoreError: `store_<code>`, or `store_<code>_<transport cause>` when the store recorded one (both checked
+ *   against the store's closed sets);
+ * - the pipeline's own errors (drain lock and ledger, ingest write, canonical read): their closed code; a
+ *   LedgerUnavailableError: `ledger_store_<store code>` or `ledger_other`;
+ * - a Postgres error (a `severity` and a 5-character code of a known class): `sqlstate_<class>`;
+ * - a transport failure (storeTransportCause): `transport_<cause>`;
+ * - the bounded read's ObjectTooLargeError: `object_too_large`;
+ * - anything else, and any failure to classify: `other_error`.
  */
 export function internalErrorCode(error: unknown): string {
-  if (isObjectStoreError(error)) {
-    const t = error.transportCause;
-    return `store_${error.code}${t !== undefined && t !== "other" ? `_${t}` : ""}`;
+  try {
+    if (isObjectStoreError(error)) {
+      const code = str(field(error, "code")), t = field(error, "transportCause");
+      if (!STORE_CODES.has(code)) return INTERNAL_ERROR_OTHER;
+      if (t === undefined || t === "other") return `store_${code}`;
+      return typeof t === "string" && TRANSPORT_CAUSES.has(t) ? `store_${code}_${t}` : INTERNAL_ERROR_OTHER;
+    }
+    if (error instanceof ObjectTooLargeError) return "object_too_large";
+    const code = str(field(error, "code"));
+    if (error instanceof DrainLockError || error instanceof DrainLedgerError || error instanceof IngestWriteError || error instanceof CanonicalReadError)
+      return PIPELINE_CODES.has(code) ? code : INTERNAL_ERROR_OTHER;
+    if (error instanceof LedgerUnavailableError)
+      return code.startsWith("ledger_store_") && STORE_CODES.has(code.slice("ledger_store_".length)) ? code : "ledger_other";
+    if (/^[0-9A-Z]{5}$/u.test(code) && typeof field(error, "severity") === "string" && SQLSTATE_CLASSES.has(code.slice(0, 2)))
+      return `sqlstate_${code.slice(0, 2).toLowerCase()}`;
+    if (typeof error !== "object" || error === null) return INTERNAL_ERROR_OTHER;
+    const transport = storeTransportCause(error);
+    return transport !== "other" && TRANSPORT_CAUSES.has(transport) ? `transport_${transport}` : INTERNAL_ERROR_OTHER;
+  } catch {
+    return INTERNAL_ERROR_OTHER;
   }
-  if (error instanceof DrainLockError || error instanceof DrainLedgerError || error instanceof IngestWriteError || error instanceof CanonicalReadError || error instanceof LedgerUnavailableError) {
-    if (CLOSED_CODE.test(error.code)) return error.code;
-  }
-  if (typeof error !== "object" || error === null) return "non_error";
-  const code = (error as { code?: unknown }).code;
-  // A SQLSTATE always has a digit (a Node errno such as EPIPE has none); lowercased like every receipt code.
-  if (typeof code === "string" && /^(?=[A-Z]*[0-9])[0-9A-Z]{5}$/u.test(code)) return `sqlstate_${code.toLowerCase()}`;
-  const transport = storeTransportCause(error);
-  if (transport !== "other") return `transport_${transport}`;
-  // boundedRead's own sentinel (compared, never copied).
-  if (error instanceof Error && error.constructor === Error && error.message === "object_too_large") return "object_too_large";
-  const name = (error as { constructor?: { name?: unknown } }).constructor?.name;
-  return typeof name === "string" && CLASS_NAME.test(name) ? name : "unknown";
 }
 
-/** Count one `internal_error` cause into `summary` (DrainSummary.internal_error_causes). */
+/**
+ * Count one `internal_error` cause into `summary` (DrainSummary.internal_error_causes). Contained: it never throws, so
+ * the diagnosis can never change the outcome the caller notes (a failure counts as `<site>__other_error`).
+ */
 export function countInternalErrorCause(summary: DrainSummary, site: InternalErrorSite, error: unknown): void {
   const causes = (summary.internal_error_causes ??= {});
-  let entry = `${site}:${internalErrorCode(error)}`;
+  let entry = `${site}__${internalErrorCode(error)}`;
+  // Never reached by the fixed labels above (the longest is well under 64): a guard, so the receipt is never refused.
+  if (!RECEIPT_KEY.test(entry)) entry = `${site}__${INTERNAL_ERROR_OTHER}`;
   if (!Object.hasOwn(causes, entry) && Object.keys(causes).length >= INTERNAL_ERROR_CAUSES_MAX) entry = "overflow";
   causes[entry] = (causes[entry] ?? 0) + 1;
 }
@@ -532,14 +575,14 @@ async function readStagedObject(store: ObjectStore, key: string, parts: StagedKe
   } catch (error) {
     if (isObjectStoreError(error, "not_found")) return { kind: "vanished" };
     // A store that reads the body inside the call (timedReads with maxBytes) refuses an oversized one here.
-    if ((error as Error)?.message === "object_too_large") return { kind: "corrupt" };
+    if (error instanceof ObjectTooLargeError) return { kind: "corrupt" };
     throw error;
   }
   let packed: Uint8Array;
   try {
     packed = await boundedRead(object.body, BUFFER_STAGE_MAX_BYTES);
   } catch (error) {
-    if ((error as Error)?.message === "object_too_large") return { kind: "corrupt" };
+    if (error instanceof ObjectTooLargeError) return { kind: "corrupt" };
     throw error;
   }
   // buffered-gc.ts ensureBufferedBarrier: the original key overwritten by a small JSON redaction barrier.
@@ -949,14 +992,16 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
   // fresh (DrainLockError: never retried by the writer), so a long write stops between any two objects.
   const store = opts.dryRun ? raw : leaseGuardedStore(raw, () => leaseOk());
   /**
-   * The staged-object and accepted-sidecar reads only (drainGroup): each attempt bounded in time and in bytes (a staged
-   * object's ceiling; the sidecar's tighter one still applies after), retried on `transient` as the export does. Over
-   * a read-only view, so nothing written through it could ever be replayed.
+   * The staged-object and accepted-sidecar reads only (drainGroup): each attempt bounded in time and in bytes (that
+   * read's own limit, enforced while the body streams, as before), retried on `transient` as the export does. Over a
+   * read-only view, so nothing written through it could ever be replayed.
    */
-  const retriedReads = retryTransient(
-    timedReads(readOnlyStore(store), requestTimeoutMs, { maxBytes: BUFFER_STAGE_MAX_BYTES }),
+  const retriedReads = (maxBytes: number) => retryTransient(
+    timedReads(readOnlyStore(store), requestTimeoutMs, { maxBytes }),
     transientAttempts, opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))), opts.random,
   );
+  const stagedReads = retriedReads(BUFFER_STAGE_MAX_BYTES);
+  const sidecarReads = retriedReads(ACCEPTED_MAX_BYTES);
   const ledger = opts.ledger ?? s3DrainLedger(store, opts.keyRoot, { ...(opts.sleep ? { sleep: opts.sleep } : {}), ...(opts.random ? { random: opts.random } : {}) });
   const target: WriteTarget = {
     store, keyRoot: opts.keyRoot,
@@ -1273,7 +1318,7 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
     for (const key of group.staged) {
       if (!candidate(key)) continue;
       try {
-        reads.set(key, await readStagedObject(retriedReads, key, parseStagedKey(key)!, opts.decompress));
+        reads.set(key, await readStagedObject(stagedReads, key, parseStagedKey(key)!, opts.decompress));
       } catch (error) {
         // A storage failure (not a content verdict): left for a rerun.
         reads.set(key, { kind: "internal_error", error });
@@ -1343,7 +1388,7 @@ export async function drainBufferedBatches(opts: DrainOptions): Promise<DrainSum
       // stage is live, and keep lines that exist in this object.
       let marker: AcceptedMarker;
       try {
-        const got = await readText(retriedReads, key + ACCEPTED_SUFFIX, 1024 * 1024);
+        const got = await readText(sidecarReads, key + ACCEPTED_SUFFIX, ACCEPTED_MAX_BYTES);
         const parsed = got ? parseAcceptedMarker(got.text) : null;
         const groups = read.decoded.groups;
         const refusal: ObjectOutcome | null = !parsed || parsed.stage_sha256 !== read.decoded.sha256 ? "accepted_mismatch"

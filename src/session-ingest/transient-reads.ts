@@ -15,9 +15,18 @@ export const REQUEST_TIMEOUT_MS = 30_000;
 /** A body already read whole, as a one-chunk stream. */
 const bytesStream = (bytes: Uint8Array) => new ReadableStream<Uint8Array>({ start(c) { if (bytes.byteLength) c.enqueue(bytes); c.close(); } });
 
+/** boundedRead's refusal: the body exceeded the caller's limit (typed, so no other error is ever taken for it). */
+export class ObjectTooLargeError extends Error {
+  readonly code = "object_too_large";
+  constructor() {
+    super("object_too_large");
+    this.name = "ObjectTooLargeError";
+  }
+}
+
 /**
- * Read `body` whole, refusing past `max` bytes: throws Error("object_too_large") as soon as it is exceeded (the rest is
- * never read: the stream is cancelled).
+ * Read `body` whole, refusing past `max` bytes: throws ObjectTooLargeError as soon as it is exceeded (the rest is never
+ * read: the stream is cancelled).
  */
 export async function boundedRead(body: ReadableStream<Uint8Array>, max: number): Promise<Uint8Array> {
   const reader = body.getReader();
@@ -28,7 +37,7 @@ export async function boundedRead(body: ReadableStream<Uint8Array>, max: number)
       const r = await reader.read();
       if (r.done) break;
       size += r.value.byteLength;
-      if (size > max) throw new Error("object_too_large");
+      if (size > max) throw new ObjectTooLargeError();
       parts.push(r.value);
     }
   } finally {
@@ -52,7 +61,8 @@ export async function boundedRead(body: ReadableStream<Uint8Array>, max: number)
  * never exceed the callers' own concurrency. (A store that ignores the signal is simply waited for, as before.)
  * getObject reads the body WHOLE inside the attempt, so a stall or a reset mid-body is part of the call (and of the
  * retry around it), never of the caller's later read; with `maxBytes` it reads at most that much and throws
- * boundedRead's Error("object_too_large") past it (never retried), so an oversized object is never buffered whole.
+ * ObjectTooLargeError past it (never retried, never taken for a transport failure), so an oversized object is never
+ * buffered whole: the caller's own per-read limit, applied inside each attempt.
  * Errors: a store error is thrown as is (S3 already reports an aborted request as `transient`); any other error after
  * this attempt's signal fired, or a non-store failure of the transport (abort, timeout, socket, DNS, TLS:
  * storeTransportCause, structured fields only), is thrown as the store's own `transient`; anything else is thrown as
@@ -67,7 +77,7 @@ export function timedReads(store: ObjectStore, timeoutMs: number, opts: { maxByt
     try {
       return await work(callerSignal ? AbortSignal.any([callerSignal, deadline]) : deadline);
     } catch (error) {
-      if (isObjectStoreError(error)) throw error;
+      if (isObjectStoreError(error) || error instanceof ObjectTooLargeError) throw error;
       if (deadline.aborted) throw transient("timeout");
       const cause = storeTransportCause(error);
       if (cause !== "other") throw transient(cause);
