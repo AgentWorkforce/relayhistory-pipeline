@@ -5,40 +5,61 @@
  * stop exists, covers the scope and stays in force is the credential step's (admission-stop.ts); this tool proves
  * the drain.
  *
- * stop_at is the stop deploy's live-readback createdOn, derived by the credential step (backlog-ops.ts
- * backlogOpsStopAtFromReadback), never typed. Read 1 starts at T0 = max(now, stop_at + ADMISSION_QUIET_SETTLE_MS);
- * read 2 starts no earlier than quiet seconds after read 1's snapshot COMPLETED (a slow connect or read never eats
- * the window), and the measured gap (read 1's end to read 2's start) is recorded and refused if short. Each read is
- * its own connection (bounded connect) and one transaction: BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY, SHOW
- * transaction_read_only must be `on`, SET LOCAL statement_timeout (bounded) and lock_timeout, the snapshot's now(),
- * four per-org aggregates (sessions.ingest_batches, ingest_buffer_outbox, ingest_stage_intents,
- * ingest_claim_attempts; each by an org-leading index), ROLLBACK always. Right after each SQL read the tool lists each
- * org's S3 admission inbox (`<root>/.admission-inbox/<org>/`, async-admission.ts pendingAdmissions): a request admitted
- * into the INGEST_ADMISSION inbox is in S3 before any SQL claim, so SQL alone cannot see it. A listing error refuses
- * the run (admission_quiet_inbox_<store code>, access_denied when the role cannot list the prefix); it is never skipped.
+ * Order of observations (stop_at is the stop deploy's live-readback createdOn, never typed):
+ *   SQL 1    at T0 = max(now, stop_at + ADMISSION_QUIET_SETTLE_MS): the full read (below);
+ *   LIST 1   every scoped org's S3 admission inbox;
+ *   ...      at least quiet seconds after SQL 1 COMPLETED (measured, recorded, refused if short);
+ *   SQL 2    the full read;
+ *   LIST 2   the inbox again;
+ *   SQL 3    a cheap re-read of the batches and claim attempts only.
+ * Why the last three close the admission handoff: an async admission is an inbox object first, then a claim in SQL
+ * (a claim attempt row, and a batch row or its claim), and only after its outcome a tombstone. Take any admission that
+ * writes SQL after SQL 2's snapshot and whose inbox object existed before LIST 2. If the object was still pending at
+ * LIST 2, LIST 2 counts it. If it was already tombstoned, its claim committed before the tombstone, so before LIST 2,
+ * so SQL 3 (after LIST 2) sees it: a new attempt row or batch changes their sets against SQL 1 and SQL 2. An object
+ * created after LIST 2 is an admission after the proof ended, which is the stop's to prevent (admission-stop.ts). SQL 1
+ * needs no such guard: anything it misses shows up in SQL 2 or SQL 3 as a change against it. A refused admission that
+ * never claimed wrote no SQL and admitted nothing.
+ *
+ * Each SQL read is its own connection (bounded connect) and one transaction: BEGIN ISOLATION LEVEL REPEATABLE READ READ
+ * ONLY, SHOW transaction_read_only must be `on`, SET LOCAL statement_timeout (bounded) and lock_timeout, the snapshot's
+ * now(), per-org aggregates (sessions.ingest_batches, ingest_claim_attempts; the full reads also ingest_buffer_outbox
+ * and ingest_stage_intents; each by an org-leading index), ROLLBACK always. The inbox LIST (async-admission.ts
+ * pendingAdmissions under `<root>/.admission-inbox/<org>/`) counts every untombstoned attempt object at ANY age (no
+ * clock comparison: an object stamped ahead of this clock still counts). A listing error refuses the run
+ * (admission_quiet_inbox_<store code>, unauthorized when the role cannot list the prefix); it is never skipped.
+ *
+ * A finisher is a batch claimed before stop_at whose commit, outbox row and stage intents all date from before
+ * stop_at + ADMISSION_QUIET_SETTLE_MS (the stopping version's in-flight requests). Commit visibility is judged by the
+ * persisted committed SET across snapshots (each committed batch's key, state and committed_at), never by comparing
+ * committed_at (a transaction-start time) with a snapshot time.
  *
  * Per org, PASS iff (most serious first; the first failing rule is the org's `reason`):
- *   claim_after_stop      no batch claimed at or after stop_at (either read);
- *   commit_after_stop     every batch committed at or after stop_at was claimed before it (an in-flight finisher);
- *   commit_after_read1    no batch committed at or after read 1's snapshot (the finishers were done by read 1);
- *   inbox_pending         no pending (untombstoned) admission inbox object at either read;
- *   outbox_moved          the org's outbox row set is identical across the reads (count and a fingerprint of each
- *                         row's key and created_at: a deleted-and-reinserted row changes it);
- *   stage_moved           likewise for its stage intents (stage_token and created_at);
- *   attempts_moved        likewise for its claim attempts (claim_token);
- *   activity_after_stop   no outbox row or stage intent created at or after stop_at, except a finisher's (its batch
- *                         claimed before stop_at and committed before read 1's snapshot), at either read;
- *   uncommitted_recent    no batch claimed in the last 24 h (read 2's now()) still uncommitted.
- * stale_uncommitted (claimed more than 24 h ago, never committed) is reported and never fails. The verdict is PASS
- * only when every org passes.
+ *   claim_after_stop      no batch claimed at or after stop_at (any of the three reads);
+ *   commit_after_stop     every batch committed at or after stop_at was claimed before it;
+ *   finisher_late         no batch claimed before stop_at committed at or after stop_at + settle (a resume, not an
+ *                         in-flight finisher);
+ *   commit_after_read1    the committed set is identical in SQL 1, SQL 2 and SQL 3 (a commit that became visible after
+ *                         SQL 1 fails whatever its committed_at says);
+ *   inbox_pending         no pending admission inbox object at LIST 1 or LIST 2;
+ *   batches_moved         the batch set (key, state, claimed_at, committed_at) is identical in all three reads;
+ *   outbox_moved          the outbox row set (key, created_at) is identical in SQL 1 and SQL 2;
+ *   stage_moved           likewise for the stage intents (stage_token, created_at);
+ *   attempts_moved        the claim attempt set (claim_token) is identical in all three reads;
+ *   activity_after_stop   no outbox row or stage intent created at or after stop_at, except a finisher's created before
+ *                         stop_at + settle, in SQL 1 or SQL 2;
+ *   uncommitted_recent    no batch claimed in the last 24 h (SQL 2's now()) still uncommitted.
+ * stale_uncommitted (claimed more than 24 h ago, never committed) is reported and never fails.
  *
- * Claim attempts carry no creation time (ingest_claim_attempts has none), so an attempt made after the stop is seen
- * only through what it does: a batch claim (claim_after_stop), a stage intent or outbox row (activity_after_stop), a
- * commit (commit_after_read1, or the finisher rules), a still-open recent batch (uncommitted_recent), or a new
- * attempt row between the reads (attempts_moved). A resume that did none of these by read 2 admitted nothing.
+ * Residual, stated in every receipt (claim_guarantee): claim attempts carry no creation time and a resume keeps the
+ * batch's first claimed_at, so a resume after stop_at that both started and finished inside the settle window
+ * (before stop_at + 60 s) is indistinguishable from an in-flight finisher. An org with no finisher is `strict` (no
+ * admission after stop_at is consistent with what was read); an org with finishers is `settle_window`. Finisher batches
+ * with more than one claim attempt are counted (finishers_multi_attempt) for the reader, not failed (a pre-stop retry
+ * looks the same).
  *
- * The output is counts, booleans and epoch-ms times only: orgs are keyed org_1..org_n in the sorted scope order, never
- * by id; fingerprints are compared in-process and never emitted; no id, key or URL reaches stdout or a log. Exit 0
+ * The output is counts, booleans, codes and epoch-ms times only: orgs are keyed org_1..org_n in the sorted scope order,
+ * never by id; fingerprints are compared in-process and never emitted; no id, key or URL reaches stdout or a log. Exit 0
  * on pass, 1 on fail; any error is {"refused": <closed code>}, exit 1.
  */
 import { presenceClientOptions } from "./session-presence.ts";
@@ -56,7 +77,7 @@ const REGION = /^[a-z]{2}(-gov)?-[a-z]+-[0-9]$/u;
 export const ADMISSION_QUIET_MAX_ORGS = 64;
 export const ADMISSION_QUIET_MIN_SECONDS = 300;
 export const ADMISSION_QUIET_MAX_SECONDS = 1800;
-/** Read 1 is never before stop_at plus this: the stopping version's in-flight requests and clock skew settle. */
+/** SQL 1 is never before stop_at plus this, and a finisher's activity must predate it. */
 export const ADMISSION_QUIET_SETTLE_MS = 60_000;
 export const ADMISSION_QUIET_MIN_TIMEOUT_MS = 1000;
 export const ADMISSION_QUIET_MAX_TIMEOUT_MS = 600000;
@@ -79,58 +100,66 @@ const ms = (expr: string) => `floor(extract(epoch FROM ${expr}) * 1000)::bigint`
 /** One row per scoped org, in scope order: $1::text[] (sorted orgs), ord 1..n. */
 const perOrg = (lateral: string) =>
   `SELECT o.ord::int AS ord, c.* FROM unnest($1::text[]) WITH ORDINALITY AS o(org_id, ord) CROSS JOIN LATERAL (${lateral}) AS c ORDER BY o.ord`;
-/** Read 1's snapshot time for read 2 ($3), or this read's own now() for read 1 ($3 null). */
-const READ1 = "coalesce($3::timestamptz, now())";
 /** An order-independent fingerprint of a row set: the sum of 64-bit hashes of each row's identity text, as text. */
-const fp = (identity: string) => `coalesce(sum(hashtextextended((${identity})::text, 0)::numeric), 0)::text`;
-/** A finisher's batch: claimed before stop_at ($2), committed before read 1's snapshot ($3). */
-const finisher = (alias: string) => `EXISTS (SELECT 1 FROM sessions.ingest_batches AS f
+const fp = (identity: string, filter = "") => `coalesce(sum(hashtextextended((${identity})::text, 0)::numeric)${filter}, 0)::text`;
+/** A finisher's batch for a row created at or after stop_at ($2): claimed before stop_at, committed, the row before stop_at + settle ($3). */
+const finisherRow = (alias: string) => `${alias}.created_at < $3::timestamptz AND EXISTS (SELECT 1 FROM sessions.ingest_batches AS f
       WHERE f.org_id = ${alias}.org_id AND f.workspace_id = ${alias}.workspace_id AND f.origin_id = ${alias}.origin_id AND f.batch_id = ${alias}.batch_id
-        AND f.claimed_at < $2::timestamptz AND f.committed_at IS NOT NULL AND f.committed_at < ${READ1})`;
+        AND f.claimed_at < $2::timestamptz AND f.committed_at IS NOT NULL)`;
 
 /** The snapshot's own time (the first statement after the SET LOCALs, so it is the snapshot's transaction). */
 export const ADMISSION_QUIET_NOW_SQL = `SELECT ${ms("now()")} AS now_ms`;
 /**
  * ingest_batches of each org (PK (org_id, workspace_id, origin_id, batch_id): the org's prefix range). $2 is stop_at,
- * $3 read 1's snapshot (null in read 1). committed_at IS NULL is the `pending` state.
+ * $3 stop_at + settle. committed_at IS NULL is the `pending` state. finishers_multi_attempt reads
+ * ingest_claim_attempts_batch_idx per finisher batch only.
  */
 export const ADMISSION_QUIET_BATCHES_SQL = perOrg(`
   SELECT (count(*) FILTER (WHERE x.claimed_at >= $2::timestamptz))::bigint AS claims_after_stop,
          (count(*) FILTER (WHERE x.committed_at >= $2::timestamptz))::bigint AS commits_after_stop,
          (count(*) FILTER (WHERE x.claimed_at < $2::timestamptz AND x.committed_at >= $2::timestamptz))::bigint AS inflight_finishers,
-         (count(*) FILTER (WHERE x.committed_at >= ${READ1}))::bigint AS commits_after_read1,
+         (count(*) FILTER (WHERE x.claimed_at < $2::timestamptz AND x.committed_at >= $3::timestamptz))::bigint AS late_finishers,
+         (count(*) FILTER (WHERE x.claimed_at < $2::timestamptz AND x.committed_at >= $2::timestamptz
+            AND (SELECT count(*) FROM sessions.ingest_claim_attempts AS a WHERE a.org_id = x.org_id AND a.workspace_id = x.workspace_id
+                   AND a.origin_id = x.origin_id AND a.batch_id = x.batch_id) > 1))::bigint AS finishers_multi_attempt,
          (count(*) FILTER (WHERE x.committed_at IS NULL AND x.claimed_at >= now() - interval '${ADMISSION_QUIET_RECENT_INTERVAL}'))::bigint AS uncommitted_recent,
          (count(*) FILTER (WHERE x.committed_at IS NULL AND x.claimed_at < now() - interval '${ADMISSION_QUIET_RECENT_INTERVAL}'))::bigint AS stale_uncommitted,
+         (count(*) FILTER (WHERE x.committed_at IS NOT NULL))::bigint AS committed,
+         ${fp("x.workspace_id, x.origin_id, x.batch_id, x.state, x.committed_at", " FILTER (WHERE x.committed_at IS NOT NULL)")} AS committed_fp,
+         ${fp("x.workspace_id, x.origin_id, x.batch_id, x.state, x.claimed_at, x.committed_at")} AS batches_fp,
          ${ms("greatest(max(x.claimed_at), max(x.committed_at))")} AS last_ms
     FROM sessions.ingest_batches AS x WHERE x.org_id = o.org_id`);
 /** ingest_buffer_outbox rows of each org (PK org prefix): identity = PK and created_at. */
 export const ADMISSION_QUIET_OUTBOX_SQL = perOrg(`
   SELECT count(*)::bigint AS n, ${ms("max(x.created_at)")} AS last_ms,
          ${fp("x.workspace_id, x.origin_id, x.batch_id, x.created_at")} AS fp,
-         (count(*) FILTER (WHERE x.created_at >= $2::timestamptz AND NOT ${finisher("x")}))::bigint AS after_stop
+         (count(*) FILTER (WHERE x.created_at >= $2::timestamptz AND NOT (${finisherRow("x")})))::bigint AS after_stop
     FROM sessions.ingest_buffer_outbox AS x WHERE x.org_id = o.org_id`);
 /** ingest_stage_intents rows of each org (ingest_stage_intents_org_id_idx): identity = stage_token and created_at. */
 export const ADMISSION_QUIET_STAGES_SQL = perOrg(`
   SELECT count(*)::bigint AS n, ${ms("max(x.created_at)")} AS last_ms,
          ${fp("x.stage_token, x.created_at")} AS fp,
-         (count(*) FILTER (WHERE x.created_at >= $2::timestamptz AND NOT ${finisher("x")}))::bigint AS after_stop
+         (count(*) FILTER (WHERE x.created_at >= $2::timestamptz AND NOT (${finisherRow("x")})))::bigint AS after_stop
     FROM sessions.ingest_stage_intents AS x WHERE x.org_id = o.org_id`);
 /** ingest_claim_attempts of each org (ingest_claim_attempts_batch_idx org prefix): identity = claim_token. */
 export const ADMISSION_QUIET_ATTEMPTS_SQL = perOrg(`
   SELECT count(*)::bigint AS n, ${fp("x.claim_token")} AS fp
     FROM sessions.ingest_claim_attempts AS x WHERE x.org_id = o.org_id`);
 
-export interface QuietOrgRead {
-  claims_after_stop: number; commits_after_stop: number; inflight_finishers: number; commits_after_read1: number;
-  uncommitted_recent: number; stale_uncommitted: number;
+/** What SQL 3 (the cheap re-read) and every full read observe: the batches and the claim attempts. */
+export interface QuietBatchRead {
+  claims_after_stop: number; commits_after_stop: number; inflight_finishers: number; late_finishers: number; finishers_multi_attempt: number;
+  uncommitted_recent: number; stale_uncommitted: number; committed: number; committed_fp: string; batches_fp: string;
+  attempts: number; attempts_fp: string; last_batch_ms: number | null;
+}
+/** A full read (SQL 1, SQL 2) adds the outbox, the stage intents and the inbox (filled by the LIST after it). */
+export interface QuietOrgRead extends QuietBatchRead {
   outbox: number; outbox_fp: string; outbox_after_stop: number;
   stage: number; stage_fp: string; stage_after_stop: number;
-  attempts: number; attempts_fp: string;
-  /** Pending admission inbox objects (filled by the inbox listing after the SQL read). */
   inbox: number;
   last_activity_ms: number | null;
 }
-export interface QuietRead { nowMs: number; orgs: QuietOrgRead[] }
+export interface QuietRead<T extends QuietBatchRead = QuietOrgRead> { nowMs: number; orgs: T[] }
 
 const count = (v: unknown): number => {
   const n = typeof v === "string" && /^[0-9]{1,16}$/u.test(v) ? Number(v) : v;
@@ -144,12 +173,13 @@ const print = (v: unknown): string => {
 };
 
 /**
- * One read: one REPEATABLE READ READ ONLY transaction, always rolled back. `read1Ms` is read 1's snapshot time (null
- * for read 1 itself). Rows by org position (0-based); `inbox` is 0 until the caller lists it.
+ * One read: one REPEATABLE READ READ ONLY transaction, always rolled back. `full` false is SQL 3 (batches and attempts
+ * only). Rows by org position (0-based); `inbox` is 0 until the caller lists it.
  */
-export async function admissionQuietRead(sql: QuietSql, orgs: readonly string[], stopAtMs: number, statementTimeoutMs: number,
-  read1Ms: number | null = null): Promise<QuietRead> {
-  const orgParam = [...orgs], stopParam = new Date(stopAtMs).toISOString(), read1Param = read1Ms === null ? null : new Date(read1Ms).toISOString();
+export async function admissionQuietRead(sql: QuietSql, orgs: readonly string[], stopAtMs: number, statementTimeoutMs: number): Promise<QuietRead>;
+export async function admissionQuietRead(sql: QuietSql, orgs: readonly string[], stopAtMs: number, statementTimeoutMs: number, full: false): Promise<QuietRead<QuietBatchRead>>;
+export async function admissionQuietRead(sql: QuietSql, orgs: readonly string[], stopAtMs: number, statementTimeoutMs: number, full = true): Promise<QuietRead<QuietBatchRead>> {
+  const orgParam = [...orgs], stopParam = new Date(stopAtMs).toISOString(), settleParam = new Date(stopAtMs + ADMISSION_QUIET_SETTLE_MS).toISOString();
   await sql.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
   try {
     const ro = await sql.query("SHOW transaction_read_only");
@@ -162,23 +192,27 @@ export async function admissionQuietRead(sql: QuietSql, orgs: readonly string[],
       if (r.length !== orgs.length || r.some((row, i) => Number(row.ord) !== i + 1)) fail("admission_quiet_row_shape");
       return r;
     };
-    const timed = [orgParam, stopParam, read1Param];
+    const timed = [orgParam, stopParam, settleParam];
     const batches = await rows(ADMISSION_QUIET_BATCHES_SQL, timed);
+    const attempts = await rows(ADMISSION_QUIET_ATTEMPTS_SQL, [orgParam]);
+    const base = orgs.map((_, i): QuietBatchRead => {
+      const b = batches[i]!, a = attempts[i]!;
+      return {
+        claims_after_stop: count(b.claims_after_stop), commits_after_stop: count(b.commits_after_stop), inflight_finishers: count(b.inflight_finishers),
+        late_finishers: count(b.late_finishers), finishers_multi_attempt: count(b.finishers_multi_attempt), uncommitted_recent: count(b.uncommitted_recent),
+        stale_uncommitted: count(b.stale_uncommitted), committed: count(b.committed), committed_fp: print(b.committed_fp), batches_fp: print(b.batches_fp),
+        attempts: count(a.n), attempts_fp: print(a.fp), last_batch_ms: time(b.last_ms),
+      };
+    });
+    if (!full) return { nowMs, orgs: base };
     const outbox = await rows(ADMISSION_QUIET_OUTBOX_SQL, timed);
     const stages = await rows(ADMISSION_QUIET_STAGES_SQL, timed);
-    const attempts = await rows(ADMISSION_QUIET_ATTEMPTS_SQL, [orgParam]);
-    return { nowMs, orgs: orgs.map((_, i) => {
-      const b = batches[i]!, o = outbox[i]!, s = stages[i]!, a = attempts[i]!;
-      const times = [time(b.last_ms), time(o.last_ms), time(s.last_ms)].filter((t): t is number => t !== null);
-      return {
-        claims_after_stop: count(b.claims_after_stop), commits_after_stop: count(b.commits_after_stop),
-        inflight_finishers: count(b.inflight_finishers), commits_after_read1: count(b.commits_after_read1),
-        uncommitted_recent: count(b.uncommitted_recent), stale_uncommitted: count(b.stale_uncommitted),
-        outbox: count(o.n), outbox_fp: print(o.fp), outbox_after_stop: count(o.after_stop),
-        stage: count(s.n), stage_fp: print(s.fp), stage_after_stop: count(s.after_stop),
-        attempts: count(a.n), attempts_fp: print(a.fp), inbox: 0,
-        last_activity_ms: times.length ? Math.max(...times) : null,
-      };
+    return { nowMs, orgs: base.map((b, i): QuietOrgRead => {
+      const o = outbox[i]!, s = stages[i]!;
+      const times = [b.last_batch_ms, time(o.last_ms), time(s.last_ms)].filter((t): t is number => t !== null);
+      return { ...b, outbox: count(o.n), outbox_fp: print(o.fp), outbox_after_stop: count(o.after_stop),
+        stage: count(s.n), stage_fp: print(s.fp), stage_after_stop: count(s.after_stop), inbox: 0,
+        last_activity_ms: times.length ? Math.max(...times) : null };
     }) };
   } finally {
     await sql.query("ROLLBACK").catch(() => undefined);
@@ -186,14 +220,15 @@ export async function admissionQuietRead(sql: QuietSql, orgs: readonly string[],
 }
 
 /**
- * Pending admission inbox objects of one org (async-admission.ts pendingAdmissions, every age): untombstoned attempt
- * objects under `<root>/.admission-inbox/<org>/`. A store error refuses with its closed code.
+ * Pending admission inbox objects of one org (async-admission.ts pendingAdmissions): every untombstoned attempt object
+ * under `<root>/.admission-inbox/<org>/`, at ANY age: olderThanMs is -Infinity, so no lastModified (however far ahead of
+ * this clock) is ever skipped. A store error refuses with its closed code.
  */
-export async function admissionQuietInbox(store: ObjectStore, org: string, nowMs: number): Promise<number> {
+export async function admissionQuietInbox(store: ObjectStore, org: string): Promise<number> {
   if (!ORG_UUID.test(org)) fail("admission_quiet_args");
   let n = 0;
   try {
-    for await (const _ of pendingAdmissions(store, ADMISSION_QUIET_KEY_ROOT, { nowMs, olderThanMs: 0, orgId: org })) n++;
+    for await (const _ of pendingAdmissions(store, ADMISSION_QUIET_KEY_ROOT, { nowMs: 0, olderThanMs: Number.NEGATIVE_INFINITY, orgId: org })) n++;
   } catch (e) {
     if (isObjectStoreError(e)) fail(`admission_quiet_inbox_${String((e as { code: string }).code).replace(/[^a-z0-9_]/gu, "_").slice(0, 20)}`);
     throw e;
@@ -202,75 +237,92 @@ export async function admissionQuietInbox(store: ObjectStore, org: string, nowMs
 }
 
 /** The first failing rule of an org, most serious first; `none` when it passes. */
-export const ADMISSION_QUIET_REASONS = ["none", "claim_after_stop", "commit_after_stop", "commit_after_read1", "inbox_pending", "outbox_moved",
-  "stage_moved", "attempts_moved", "activity_after_stop", "uncommitted_recent"] as const;
+export const ADMISSION_QUIET_REASONS = ["none", "claim_after_stop", "commit_after_stop", "finisher_late", "commit_after_read1", "inbox_pending",
+  "batches_moved", "outbox_moved", "stage_moved", "attempts_moved", "activity_after_stop", "uncommitted_recent"] as const;
 export type AdmissionQuietReason = (typeof ADMISSION_QUIET_REASONS)[number];
+/** What the claim rule proves for an org (header, "Residual"). */
+export type AdmissionQuietClaimGuarantee = "strict" | "settle_window";
 
 export interface AdmissionQuietOrgResult {
-  verdict: "pass" | "fail"; reason: AdmissionQuietReason;
-  claims_after_stop: number; commits_after_stop: number; inflight_finishers: number; commits_after_read1: number;
+  verdict: "pass" | "fail"; reason: AdmissionQuietReason; claim_guarantee: AdmissionQuietClaimGuarantee;
+  claims_after_stop: number; commits_after_stop: number; inflight_finishers: number; late_finishers: number; finishers_multi_attempt: number;
+  committed_r1: number; committed_r2: number; committed_r3: number; committed_same: boolean; commits_after_read1: number; batches_same: boolean;
   inbox_r1: number; inbox_r2: number;
   outbox_r1: number; outbox_r2: number; outbox_same: boolean;
   stage_r1: number; stage_r2: number; stage_same: boolean;
-  attempts_r1: number; attempts_r2: number; attempts_same: boolean;
+  attempts_r1: number; attempts_r2: number; attempts_r3: number; attempts_same: boolean;
   activity_after_stop: number;
   uncommitted_recent: number; stale_uncommitted: number; last_activity_ms: number | null;
 }
 
-/** The verdict of one org from its two reads (pure; the rules in the header). */
-export function admissionQuietOrgVerdict(r1: QuietOrgRead, r2: QuietOrgRead): AdmissionQuietOrgResult {
-  const claims = Math.max(r1.claims_after_stop, r2.claims_after_stop);
+/** The verdict of one org from SQL 1, SQL 2 (with their LISTs) and SQL 3 (pure; the rules in the header). */
+export function admissionQuietOrgVerdict(r1: QuietOrgRead, r2: QuietOrgRead, r3: QuietBatchRead): AdmissionQuietOrgResult {
+  const claims = Math.max(r1.claims_after_stop, r2.claims_after_stop, r3.claims_after_stop);
+  const late = Math.max(r2.late_finishers, r3.late_finishers);
+  const committedSame = r1.committed === r2.committed && r2.committed === r3.committed && r1.committed_fp === r2.committed_fp && r2.committed_fp === r3.committed_fp;
+  const batchesSame = r1.batches_fp === r2.batches_fp && r2.batches_fp === r3.batches_fp;
   const outboxSame = r1.outbox === r2.outbox && r1.outbox_fp === r2.outbox_fp;
   const stageSame = r1.stage === r2.stage && r1.stage_fp === r2.stage_fp;
-  const attemptsSame = r1.attempts === r2.attempts && r1.attempts_fp === r2.attempts_fp;
+  const attemptsSame = r1.attempts === r2.attempts && r2.attempts === r3.attempts && r1.attempts_fp === r2.attempts_fp && r2.attempts_fp === r3.attempts_fp;
   const activity = Math.max(r1.outbox_after_stop + r1.stage_after_stop, r2.outbox_after_stop + r2.stage_after_stop);
   const reason: AdmissionQuietReason = claims !== 0 ? "claim_after_stop"
-    : r2.commits_after_stop !== r2.inflight_finishers ? "commit_after_stop"
-    : r2.commits_after_read1 !== 0 ? "commit_after_read1"
+    : r2.commits_after_stop !== r2.inflight_finishers || r3.commits_after_stop !== r3.inflight_finishers ? "commit_after_stop"
+    : late !== 0 ? "finisher_late"
+    : !committedSame ? "commit_after_read1"
     : r1.inbox !== 0 || r2.inbox !== 0 ? "inbox_pending"
+    : !batchesSame ? "batches_moved"
     : !outboxSame ? "outbox_moved"
     : !stageSame ? "stage_moved"
     : !attemptsSame ? "attempts_moved"
     : activity !== 0 ? "activity_after_stop"
     : r2.uncommitted_recent !== 0 ? "uncommitted_recent"
     : "none";
-  const last = [r1.last_activity_ms, r2.last_activity_ms].filter((t): t is number => t !== null);
+  const finishers = Math.max(r1.inflight_finishers, r2.inflight_finishers, r3.inflight_finishers);
+  const last = [r1.last_activity_ms, r2.last_activity_ms, r3.last_batch_ms].filter((t): t is number => t !== null);
   return {
-    verdict: reason === "none" ? "pass" : "fail", reason,
-    claims_after_stop: claims, commits_after_stop: r2.commits_after_stop, inflight_finishers: r2.inflight_finishers,
-    commits_after_read1: r2.commits_after_read1, inbox_r1: r1.inbox, inbox_r2: r2.inbox,
+    verdict: reason === "none" ? "pass" : "fail", reason, claim_guarantee: finishers === 0 ? "strict" : "settle_window",
+    claims_after_stop: claims, commits_after_stop: r2.commits_after_stop, inflight_finishers: r2.inflight_finishers, late_finishers: late,
+    finishers_multi_attempt: Math.max(r2.finishers_multi_attempt, r3.finishers_multi_attempt),
+    committed_r1: r1.committed, committed_r2: r2.committed, committed_r3: r3.committed, committed_same: committedSame,
+    commits_after_read1: Math.max(0, r3.committed - r1.committed, r2.committed - r1.committed), batches_same: batchesSame,
+    inbox_r1: r1.inbox, inbox_r2: r2.inbox,
     outbox_r1: r1.outbox, outbox_r2: r2.outbox, outbox_same: outboxSame, stage_r1: r1.stage, stage_r2: r2.stage, stage_same: stageSame,
-    attempts_r1: r1.attempts, attempts_r2: r2.attempts, attempts_same: attemptsSame, activity_after_stop: activity,
+    attempts_r1: r1.attempts, attempts_r2: r2.attempts, attempts_r3: r3.attempts, attempts_same: attemptsSame, activity_after_stop: activity,
     uncommitted_recent: r2.uncommitted_recent, stale_uncommitted: r2.stale_uncommitted,
     last_activity_ms: last.length ? Math.max(...last) : null,
   };
 }
 
-const TOTAL_FIELDS = ["claims_after_stop", "commits_after_stop", "inflight_finishers", "commits_after_read1", "inbox_r1", "inbox_r2", "outbox_r1",
-  "outbox_r2", "stage_r1", "stage_r2", "attempts_r1", "attempts_r2", "activity_after_stop", "uncommitted_recent", "stale_uncommitted"] as const;
+const TOTAL_FIELDS = ["claims_after_stop", "commits_after_stop", "inflight_finishers", "late_finishers", "finishers_multi_attempt", "commits_after_read1",
+  "inbox_r1", "inbox_r2", "outbox_r1", "outbox_r2", "stage_r1", "stage_r2", "attempts_r1", "attempts_r2", "attempts_r3", "activity_after_stop",
+  "uncommitted_recent", "stale_uncommitted"] as const;
 
-/** The measured times of the two reads (tool clock, epoch ms): each read's start (after connect) and end. */
-export interface QuietTimes { read1Start: number; read1End: number; read2Start: number; read2End: number }
+/** The measured times (tool clock, epoch ms): each SQL read's start (after its connect) and end. */
+export interface QuietTimes { read1Start: number; read1End: number; read2Start: number; read2End: number; read3Start: number; read3End: number }
 
 export interface AdmissionQuietSummary {
-  mode: "dry_run"; verdict: "pass" | "fail"; stop_at: number; quiet_seconds: number;
-  read1_start: number; read1_end: number; read2_start: number; read2_end: number; gap_ms: number;
+  mode: "dry_run"; verdict: "pass" | "fail"; claim_guarantee: AdmissionQuietClaimGuarantee; stop_at: number; settle_ms: number; quiet_seconds: number;
+  read1_start: number; read1_end: number; read2_start: number; read2_end: number; read3_start: number; read3_end: number; gap_ms: number;
   orgs: number; org_results: Record<string, AdmissionQuietOrgResult>;
   totals: Record<(typeof TOTAL_FIELDS)[number] | "orgs_pass" | "orgs_fail", number> & { last_activity_ms: number | null };
 }
 
-/** The summary from the two reads (pure). Orgs keyed org_1..org_n by position, never by id. */
-export function admissionQuietSummary(r1: readonly QuietOrgRead[], r2: readonly QuietOrgRead[], o: { stopAtMs: number; quietSeconds: number } & QuietTimes): AdmissionQuietSummary {
-  if (r1.length !== r2.length || r1.length === 0) fail("admission_quiet_row_shape");
-  const results = r1.map((a, i) => admissionQuietOrgVerdict(a, r2[i]!));
+/** The summary from the three reads (pure). Orgs keyed org_1..org_n by position, never by id. */
+export function admissionQuietSummary(r1: readonly QuietOrgRead[], r2: readonly QuietOrgRead[], r3: readonly QuietBatchRead[],
+  o: { stopAtMs: number; quietSeconds: number } & QuietTimes): AdmissionQuietSummary {
+  if (r1.length !== r2.length || r2.length !== r3.length || r1.length === 0) fail("admission_quiet_row_shape");
+  const results = r1.map((a, i) => admissionQuietOrgVerdict(a, r2[i]!, r3[i]!));
   const totals = Object.fromEntries(TOTAL_FIELDS.map((k) => [k, results.reduce((n, r) => n + r[k], 0)])) as AdmissionQuietSummary["totals"];
   totals.orgs_pass = results.filter((r) => r.verdict === "pass").length;
   totals.orgs_fail = results.length - totals.orgs_pass;
   const last = results.map((r) => r.last_activity_ms).filter((t): t is number => t !== null);
   totals.last_activity_ms = last.length ? Math.max(...last) : null;
   return {
-    mode: "dry_run", verdict: totals.orgs_fail === 0 ? "pass" : "fail", stop_at: o.stopAtMs, quiet_seconds: o.quietSeconds,
-    read1_start: o.read1Start, read1_end: o.read1End, read2_start: o.read2Start, read2_end: o.read2End, gap_ms: o.read2Start - o.read1End,
+    mode: "dry_run", verdict: totals.orgs_fail === 0 ? "pass" : "fail",
+    claim_guarantee: results.every((r) => r.claim_guarantee === "strict") ? "strict" : "settle_window",
+    stop_at: o.stopAtMs, settle_ms: ADMISSION_QUIET_SETTLE_MS, quiet_seconds: o.quietSeconds,
+    read1_start: o.read1Start, read1_end: o.read1End, read2_start: o.read2Start, read2_end: o.read2End, read3_start: o.read3Start, read3_end: o.read3End,
+    gap_ms: o.read2Start - o.read1End,
     orgs: results.length, org_results: Object.fromEntries(results.map((r, i) => [`org_${i + 1}`, r])), totals,
   };
 }
@@ -334,7 +386,7 @@ export const admissionQuietClientOptions = presenceClientOptions;
 export interface AdmissionQuietDeps {
   connect: (dbUrl: string) => Promise<QuietClient>;
   /** Pending inbox objects of one org (admissionQuietInbox on the Locker bucket); the CLI builds it from argv and AWS_*. */
-  inbox: (args: AdmissionQuietArgs, org: string, nowMs: number) => Promise<number>;
+  inbox: (args: AdmissionQuietArgs, org: string) => Promise<number>;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   /** Tests only: the connect bound (default ADMISSION_QUIET_CONNECT_TIMEOUT_MS). */
@@ -357,9 +409,9 @@ async function boundedConnect(connect: () => Promise<QuietClient>, limit: number
 }
 
 /**
- * The tool body, injectable for tests: parse argv and stdin, wait for T0, read 1 (SQL, then the inbox), wait until
- * quiet seconds after read 1's SQL snapshot completed, read 2, and return the one stdout line (the summary, or
- * {"refused": <code>}) and the exit code (0 pass, 1 fail or refused).
+ * The tool body, injectable for tests: parse argv and stdin, then SQL 1, LIST 1, the quiet window (from SQL 1's end),
+ * SQL 2, LIST 2, SQL 3 (header), and return the one stdout line (the summary, or {"refused": <code>}) and the exit
+ * code (0 pass, 1 fail or refused).
  */
 export async function admissionQuietMain(argv: readonly string[], stdin: string, deps: AdmissionQuietDeps): Promise<{ line: string; code: number }> {
   const now = deps.now ?? Date.now, sleep = deps.sleep ?? ((t: number) => new Promise<void>((r) => setTimeout(r, t)));
@@ -372,30 +424,33 @@ export async function admissionQuietMain(argv: readonly string[], stdin: string,
     const t0 = Math.max(start, args.stopAtMs + ADMISSION_QUIET_SETTLE_MS);
     const deadline = t0 + args.quietSeconds * 1000 + ADMISSION_QUIET_BUDGET_SLACK_MS;
     const budget = () => { if (now() > deadline) fail("admission_quiet_budget"); };
-    /** One read: a bounded connect, then the SQL snapshot (timed from after the connect to after the rollback). */
-    const read = async (read1Ms: number | null) => {
+    /** One SQL read: a bounded connect, then the snapshot (timed from after the connect to after the rollback). */
+    const read = async <T>(run: (c: QuietClient) => Promise<T>) => {
       const client = await boundedConnect(() => deps.connect(input.dbUrl), deps.connectTimeoutMs ?? ADMISSION_QUIET_CONNECT_TIMEOUT_MS);
       try {
         const begin = now();
-        const r = await admissionQuietRead(client, args.orgs, args.stopAtMs, args.statementTimeoutMs, read1Ms);
+        const r = await run(client);
         return { r, begin, end: now() };
       } finally { await client.end?.().catch(() => undefined); }
     };
-    const inbox = async (r: QuietRead) => {
-      for (let i = 0; i < args.orgs.length; i++) r.orgs[i]!.inbox = await deps.inbox(args, args.orgs[i]!, now());
+    const list = async (r: QuietRead) => {
+      for (let i = 0; i < args.orgs.length; i++) r.orgs[i]!.inbox = await deps.inbox(args, args.orgs[i]!);
     };
+    const full = (c: QuietClient) => admissionQuietRead(c, args.orgs, args.stopAtMs, args.statementTimeoutMs);
     await until(t0);
-    const one = await read(null);
-    await inbox(one.r);
+    const one = await read(full);
+    await list(one.r);
     budget();
-    // Quiet seconds measured from read 1's completed snapshot to read 2's start, never from T0.
+    // Quiet seconds measured from SQL 1's completed snapshot to SQL 2's start, never from T0.
     await until(one.end + args.quietSeconds * 1000);
-    const two = await read(one.r.nowMs);
+    const two = await read(full);
     if (two.begin - one.end < args.quietSeconds * 1000) fail("admission_quiet_gap_short");
-    await inbox(two.r);
+    // LIST 2 after SQL 2, then SQL 3 after LIST 2: the handoff (header).
+    await list(two.r);
+    const three = await read((c) => admissionQuietRead(c, args.orgs, args.stopAtMs, args.statementTimeoutMs, false));
     budget();
-    const summary = admissionQuietSummary(one.r.orgs, two.r.orgs, { stopAtMs: args.stopAtMs, quietSeconds: args.quietSeconds,
-      read1Start: one.begin, read1End: one.end, read2Start: two.begin, read2End: two.end });
+    const summary = admissionQuietSummary(one.r.orgs, two.r.orgs, three.r.orgs, { stopAtMs: args.stopAtMs, quietSeconds: args.quietSeconds,
+      read1Start: one.begin, read1End: one.end, read2Start: two.begin, read2End: two.end, read3Start: three.begin, read3End: three.end });
     return { line: JSON.stringify(summary), code: summary.verdict === "pass" ? 0 : 1 };
   } catch (e) {
     return { line: JSON.stringify({ refused: admissionQuietRedactedReason(e) }), code: 1 };

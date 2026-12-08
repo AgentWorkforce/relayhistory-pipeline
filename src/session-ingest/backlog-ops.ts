@@ -131,14 +131,15 @@
  * under BACKLOG_OPS_BINDING_MAX_AGE_MS old, exactly one unexpired live-readback artifact) and hands the credential
  * step its created_at, updated_at and head sha as step outputs; the credential step reads stop_at from the downloaded
  * readback (its createdOn, the stopping version's deployment time), checked inside that run's lifetime and against
- * its commit (backlogOpsStopAt). Before the tool starts and again after its read 2 the credential step proves the stop
+ * its commit (backlogOpsStopAt). Before the tool starts and again after its last read the credential step proves the stop
  * covers the scope and is still in force (admission-stop.ts: the live Worker's deployment and version are the
  * readback's and its INGEST_HTTP_ADMISSION_STOPPED_ORGS names every scoped org, read with the dry environment's
  * read-only Cloudflare token BACKLOG_OPS_CLOUDFLARE_READ_TOKEN; no later deploy-private-ingest-worker deploy). The tool
- * reads twice, at T0 = max(now, stop_at + BACKLOG_OPS_QUIET_SETTLE_MS) and quiet_seconds (default 600, 300..1800) after
- * read 1 completed, each in one REPEATABLE READ READ ONLY transaction followed by a LIST of each org's admission inbox
- * (admission-quiet.ts); its receipt is counts only, keyed org_1..org_n, records stop_in_force, and the run is green
- * only on summary.verdict "pass" with the stop still in force.
+ * reads SQL 1 at T0 = max(now, stop_at + BACKLOG_OPS_QUIET_SETTLE_MS) then LISTs each org's admission inbox, and
+ * quiet_seconds (default 600, 300..1800) after SQL 1 completed reads SQL 2, LISTs again and re-reads the batches and
+ * attempts (SQL 3), each SQL read one REPEATABLE READ READ ONLY transaction (admission-quiet.ts); its receipt is counts
+ * only, keyed org_1..org_n, states its claim_guarantee, records stop_in_force, and the run is green only on
+ * summary.verdict "pass" with the stop still in force.
  */
 import { createHash } from "node:crypto";
 
@@ -224,8 +225,8 @@ export const BACKLOG_OPS_QUIET_DEFAULT_SECONDS = 600;
 export const BACKLOG_OPS_QUIET_MIN_SECONDS = 300;
 export const BACKLOG_OPS_QUIET_MAX_SECONDS = 1800;
 export const BACKLOG_OPS_QUIET_SETTLE_MS = 60_000;
-/** 90 s: five statements per read, two reads, inside the tool's 15-minute slack (admission-quiet.ts budget). */
-export const BACKLOG_OPS_QUIET_TIMEOUT = ["--statement-timeout-ms", "90000"] as const;
+/** 60 s: five statements in each full read and three in SQL 3, inside the tool's 15-minute slack (admission-quiet.ts budget). */
+export const BACKLOG_OPS_QUIET_TIMEOUT = ["--statement-timeout-ms", "60000"] as const;
 export const BACKLOG_OPS_STOP_WORKFLOW = ".github/workflows/deploy-private-ingest-worker.yml";
 /** deploy-private-ingest-worker.yml's run-name for a deploy (`private-ingest ${mode} ${sha}`). */
 export const backlogOpsStopRunName = (sha: string) => `private-ingest deploy ${sha}`;
@@ -819,7 +820,7 @@ export interface BacklogOpsReceipt {
   /** admission-quiet-dry only: the deploy-private-ingest-worker run its stop_at came from (a run id, digits only). */
   stop_deploy_run?: string;
   /**
-   * admission-quiet-dry only: whether the live stop still covered the scope after read 2 (admission-stop.ts), and the
+   * admission-quiet-dry only: whether the live stop still covered the scope after the tool's last read (admission-stop.ts), and the
    * fixed refusal code when not. False makes the run fail whatever the tool's verdict.
    */
   stop_in_force?: boolean;

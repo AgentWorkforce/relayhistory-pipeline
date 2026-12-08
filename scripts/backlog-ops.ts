@@ -41,7 +41,7 @@
  * readback the workflow downloaded to $RUNNER_TEMP/backlog-ops-bound/stop, and derives stop_at from the readback's
  * createdOn inside that window (backlogOpsStopAtFromReadback), before any credential. stop_at reaches the tool as
  * --stop-at-ms; the tool gets only {"dbUrl": ...} on stdin and the dry role's session (it LISTs the admission inbox),
- * no ledger guard. Right before the tool starts and again after it exits (after its read 2), this step proves the stop
+ * no ledger guard. Right before the tool starts and again after it exits (after its last read), this step proves the stop
  * in force (admission-stop.ts): the live Worker read with BACKLOG_OPS_CLOUDFLARE_READ_TOKEN is still the readback's
  * deployment and version and stops every scoped org, and GITHUB_TOKEN's API shows no later deploy. A failure before
  * refuses the run; a failure after is bound into the receipt (stop_in_force false, exit 1). Neither token reaches the
@@ -381,7 +381,7 @@ export async function backlogOpsRun(
   const stopIo = stop === null ? null : { cloudflare: deps.cloudflare ?? fetch, github: deps.github ?? stopGithub(env.GITHUB_TOKEN) };
   if (stop !== null) await backlogOpsStopInForce(d, stop, scope.orgs ?? [], cfToken!, stopIo!);
   const { code, stdout } = await (deps.runChild ?? runChild)(child);
-  // ... and still after its read 2 (the child has exited): a failure is bound into the receipt.
+  // ... and still after its last read (the child has exited): a failure is bound into the receipt.
   let stopRefusal: string | null = null;
   if (stop !== null)
     stopRefusal = await backlogOpsStopInForce(d, stop, scope.orgs ?? [], cfToken!, stopIo!).then(() => null, (e) => String((e as { code?: unknown })?.code ?? "backlog_ops_stop_live_failed"));
