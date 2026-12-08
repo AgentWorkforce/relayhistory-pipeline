@@ -172,10 +172,22 @@ export async function azureErasePreflight(target: AzureEraseTarget, keyRoot: str
 export function createAzurePreflightGate(target: AzureEraseTarget, keyRoot: string,
   log: (fields: Record<string, unknown>) => void = () => {}, ports: AzureErasePreflightPorts = {}) {
   let passed = false;
-  const ensure = async () => {
+  const ensure = async (requestGate?: () => number) => {
     if (passed) return;
     try {
-      await azureErasePreflight(target, keyRoot, (code) => { throw Object.assign(new Error(`operator erase refused: ${code}`), { code }); }, ports);
+      // A sweep pass runs the preflight itself (a cold-restarted runtime with only due sweeps has no ordinary erase to
+      // warm it), inside its protected window: every preflight request passes the pass's requestGate first.
+      let deadlineRefused = false;
+      const gated = requestGate
+        ? { ...ports, fetch: gatedPreflightFetch(ports.fetch, () => { const left = requestGate(); if (!(left >= AZURE_PREFLIGHT_REQUEST_MS)) deadlineRefused = true; return left; }) }
+        : ports;
+      try {
+        await azureErasePreflight(target, keyRoot, (code) => { throw Object.assign(new Error(`operator erase refused: ${code}`), { code }); }, gated);
+      } catch (error) {
+        // The preflight folds request errors into its own codes; a deadline refusal stays what it is (never sent).
+        if (deadlineRefused) throw Object.assign(new Error("the armed request deadline does not fit the protected time left"), { code: "stale_prefix_deadline", notSent: true });
+        throw error;
+      }
       passed = true;
     } catch (error) {
       log({ event: "operator_session_erase_preflight", outcome: "refused", reason: (error as { code?: string })?.code ?? "unavailable" });
@@ -183,13 +195,30 @@ export function createAzurePreflightGate(target: AzureEraseTarget, keyRoot: stri
     }
   };
   return {
-    async gate<T>(work: () => Promise<T>): Promise<T> {
-      await ensure();
+    async gate<T>(work: () => Promise<T>, requestGate?: () => number): Promise<T> {
+      await ensure(requestGate);
       try { return await work(); }
       catch (error) { if (azureEraseRefusal(error)) passed = false; throw error; }
     },
     get passed() { return passed; },
   };
+}
+
+/** Each preflight request's own deadline: armed per request, and it must fit the protected time left. */
+export const AZURE_PREFLIGHT_REQUEST_MS = 10_000;
+/**
+ * The preflight's fetch under a sweep's protected window (review R3 rule): checked synchronously immediately before
+ * dispatch, with the request's own abort timer armed at AZURE_PREFLIGHT_REQUEST_MS, so no preflight request starts, or
+ * can still be running, at or after the deadline. A refused request is never sent (`notSent`).
+ */
+export function gatedPreflightFetch(inner: typeof fetch | undefined, requestGate: () => number): typeof fetch {
+  const doFetch = inner ?? ((...a: Parameters<typeof fetch>) => fetch(...a));
+  return (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const timer = AbortSignal.timeout(AZURE_PREFLIGHT_REQUEST_MS);
+    if (!(requestGate() >= AZURE_PREFLIGHT_REQUEST_MS))
+      throw Object.assign(new Error("the armed request deadline does not fit the protected time left"), { code: "stale_prefix_deadline", notSent: true });
+    return doFetch(input, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, timer]) : timer });
+  }) as typeof fetch;
 }
 
 /**

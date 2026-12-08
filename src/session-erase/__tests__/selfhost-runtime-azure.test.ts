@@ -14,7 +14,8 @@ import { FAKE_ENDPOINT, FakeAzureBlob, type FakeAzureOptions } from "../../migra
 import { azureEraseTarget, createAzurePreflightGate } from "../azure-target.ts";
 import { sessionEraseWorker } from "../runtime.ts";
 import { eraseDiscoveredSessionBytes } from "../selfhost-eraser.ts";
-import { buildSelfhostEraseRuntime, eraseStoreIdentity, stagedObjectsAbsent } from "../selfhost-runtime.ts";
+import { buildSelfhostEraseRuntime, eraseStoreIdentity, selfhostBytesPort, stagedObjectsAbsent } from "../selfhost-runtime.ts";
+import type { EraseLedger, SweepPass } from "../runtime.ts";
 
 const sha = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
 const SEARCH = ["postgres", "search_index"];
@@ -205,4 +206,91 @@ test("the erase worker over the gate: a refusing probe leaves the receipt failed
   expect(steps[0]).toBe("transcriptObjects:done:");
   expect(purged).toBe(1);
   expect(fake.records.filter((r) => r.key.startsWith(DIR))).toEqual([]);
+});
+
+/**
+ * Review (Finn, c96fd08f): Azure worker-transition liveness after a cold restart. A fresh runtime whose only work is a
+ * due sweep pass used to refuse the pass (sweep_preflight_pending) because only an ordinary erase could warm the
+ * process's preflight, so the sweep failed forever with zero provider requests. Now the pass runs the preflight itself,
+ * under its own protected deadline. Each case is a FRESH gate (a fresh process), wired through the runtime's own
+ * byte port (selfhostBytesPort).
+ */
+describe("cold restart: a due sweep runs the Azure preflight itself, under its protected deadline", () => {
+  const DIR = "96bulls/fx-org/v1/ws=fx-ws/m=fx-m/h=claude-code/d=2026/11/01/s=fx-s/";
+  const identity = { bucket: "fx-container", keyRoot: "96bulls", storeRef: "fx-ref" };
+  const work = { orgId: "fx-org", workspaceId: "fx-ws", source: "claude-code", sessionIds: ["fx-s"], ...identity };
+  const sessionRequests = (fake: FakeAzureBlob, method: string) =>
+    fake.requests.filter((q) => q.method === method && !decodeURIComponent(q.url.pathname).includes(".runner-probe")).length;
+  /** A fresh process: a new gate and byte port, a ledger with no erase work and exactly one due sweep pass. */
+  function freshRuntime(fake: FakeAzureBlob, pass: SweepPass) {
+    const tgt = azureEraseTarget(runtimeEnv(FAKE_ENDPOINT), (c) => { throw new Error(c); });
+    const eraser = createAzureBlobEraser({ account: "fxacct", container: "fx-container", endpoint: FAKE_ENDPOINT, accountKey: tgt.accountKey, fetch: fake.fetch });
+    const preflight = createAzurePreflightGate(tgt, "96bulls", () => {}, { fetch: fake.fetch });
+    const settled: object[] = [];
+    let claimed = false;
+    const ledger = {
+      admission: async () => "worker_transition", next: async () => null, release: async () => {},
+      sweepClaim: async () => { if (claimed) return null; claimed = true; return pass; },
+      sweepAuthorize: async () => 600_000,
+      sweepSettle: async (_p: SweepPass, o: object) => { settled.push(o); },
+    } as unknown as EraseLedger;
+    const worker = sessionEraseWorker({ ledger, identity, search: { erase: async () => {} }, searchLock: async (_w, run) => run(),
+      bytes: selfhostBytesPort({ eraser, keyRoot: "96bulls", bucket: "fx-container", provider: "azure",
+        summarySentinels: { summaryLocks: async <T>(_k: readonly string[], run: () => Promise<T>) => run(), store: eraser } as never,
+        gate: (w, requestGate) => preflight.gate(w, requestGate) }) });
+    return { worker, preflight, settled };
+  }
+  const pass = (msLeft: number): SweepPass => ({ ...work, requestId: "r", passNo: 1, leaseToken: "t",
+    hardStopAt: new Date(Date.now() + 86_400_000).toISOString(), leaseUntil: new Date(Date.now() + msLeft).toISOString() });
+
+  test("fresh runtime, versioned store: the sweep's own preflight passes, then the late object is purged", async () => {
+    const fake = new FakeAzureBlob({ account: "fxacct", container: "fx-container", accountKey: KEY });
+    fake.put(`${DIR}manifest.json`, "late");
+    const { worker, preflight, settled } = freshRuntime(fake, pass(15 * 60_000));
+    expect(preflight.passed).toBe(false);
+    await worker.scan();
+    expect(preflight.passed).toBe(true);
+    expect(fake.requests.length).toBeGreaterThan(0);
+    expect(settled).toHaveLength(1);
+    expect(settled[0]).not.toHaveProperty("errorCode");
+    expect(fake.records.filter((r) => r.key === `${DIR}manifest.json`)).toEqual([]);
+  });
+
+  test("fresh runtime, failing preflight (versioning off): the pass settles failed with zero session deletes", async () => {
+    const fake = new FakeAzureBlob({ account: "fxacct", container: "fx-container", accountKey: KEY, versioning: false });
+    fake.put(`${DIR}manifest.json`, "late");
+    const { worker, preflight, settled } = freshRuntime(fake, pass(15 * 60_000));
+    await worker.scan();
+    expect(preflight.passed).toBe(false);
+    expect(settled).toEqual([{ errorCode: "sweep_step_failed" }]);
+    expect(sessionRequests(fake, "DELETE")).toBe(0);
+    expect(fake.records.some((r) => r.key === `${DIR}manifest.json`)).toBe(true);
+  });
+
+  test("fresh runtime, protected time too short for one preflight request: nothing is sent, the pass settles failed", async () => {
+    const fake = new FakeAzureBlob({ account: "fxacct", container: "fx-container", accountKey: KEY });
+    fake.put(`${DIR}manifest.json`, "late");
+    const before = fake.requests.length;
+    // Lease 65 s left: the worker's deadline is lease - 60 s = 5 s, under the 10 s armed per-request preflight timer.
+    const { worker, preflight, settled } = freshRuntime(fake, pass(65_000));
+    await worker.scan();
+    expect(fake.requests.length).toBe(before);
+    expect(preflight.passed).toBe(false);
+    expect(settled).toEqual([{ errorCode: "sweep_step_failed" }]);
+  });
+
+  test("gate level: a requestGate below the armed request deadline refuses before dispatch (notSent), no request", async () => {
+    const fake = new FakeAzureBlob({ account: "fxacct", container: "fx-container", accountKey: KEY });
+    const tgt = azureEraseTarget(runtimeEnv(FAKE_ENDPOINT), (c) => { throw new Error(c); });
+    const gate = createAzurePreflightGate(tgt, "96bulls", () => {}, { fetch: fake.fetch });
+    let ran = 0;
+    const out = await gate.gate(async () => { ran++; }, () => 9_999).catch((e) => e);
+    expect(fake.requests.length).toBe(0);
+    expect(ran).toBe(0);
+    expect(gate.passed).toBe(false);
+    expect(out).toMatchObject({ code: "stale_prefix_deadline", notSent: true });
+    // Enough time: the same gate passes and caches.
+    expect(await gate.gate(async () => 7, () => 600_000)).toBe(7);
+    expect(gate.passed).toBe(true);
+  });
 });

@@ -18,7 +18,7 @@ import { azureEraseConfig, sessionEraseConfig as bytesConfig, sessionEraseS3Cred
 import { eraseUnverifiedOutcomeEnabled, eraseWorkerTransitionExpected } from "./flags.ts";
 import { eraserRoleCredentials, refuseAwsRoleOnAzure, sessionEraseOpenSearchAuth, sessionEraseRole, sessionEraseS3Auth } from "./aws-role.ts";
 import type { AwsCredentials } from "../../packages/object-store/src/sigv4.ts";
-import { sessionEraseWorker, sqlDecisionRecordsErase, sqlEraseLedger, sqlSessionWriteGuard, type EraseDecisionRecordsPort, type EraseSearchPort, type EraseStoreIdentity, type EraseWork } from "./runtime.ts";
+import { sessionEraseWorker, sqlDecisionRecordsErase, sqlEraseLedger, sqlSessionWriteGuard, type EraseBytesPort, type EraseDecisionRecordsPort, type EraseSearchPort, type EraseStoreIdentity, type EraseWork } from "./runtime.ts";
 import { SessionEraseServiceError } from "./receipt.ts";
 
 function writerEndpoint(env: NodeJS.ProcessEnv): string | null {
@@ -314,11 +314,11 @@ export async function buildSelfhostEraseRuntime(input: {
   let config: ReturnType<typeof bytesConfig>;
   let eraser: PagedEraser;
   let sentinelPreflight: (() => Promise<void>) | undefined;
-  // Azure: the data-plane preflight gates the worker's byte work, never this startup (azure-target.ts).
-  let gate = <T>(work: () => Promise<T>) => work();
-  // Azure's data-plane preflight (a probe write and erase) runs at most once per process. A sweep pass never runs it
-  // inside its protected window (review R3): until an ordinary erase has passed it, the pass defers, retryable.
-  let azurePreflight: { readonly passed: boolean } | undefined;
+  // Azure: the data-plane preflight gates the worker's byte work, never this startup (azure-target.ts). It runs at most
+  // once per process (cached once passed). A sweep pass may run it itself, under the pass's requestGate (every
+  // preflight request checks the protected time left), so a cold-restarted runtime with only due sweeps is not stuck
+  // waiting for an ordinary erase to warm it (review: Azure cold-restart sweep liveness).
+  let gate = <T>(work: () => Promise<T>, _requestGate?: () => number) => work();
   // The eraser role (aws-role.ts): one assumed session signs S3 (SESSION_ERASE_S3_AUTH=role) and OpenSearch
   // (SESSION_ERASE_OPENSEARCH_AUTH=sigv4). Selection is validated here, before any I/O: an unknown mode, a role mode
   // next to a static secret, a role ARN nothing uses, or a sigv4 mode on another search backend refuses startup.
@@ -343,8 +343,7 @@ export async function buildSelfhostEraseRuntime(input: {
     const target = azureEraseTarget(env, startupFail);
     eraser = createAzureEraseEraser(target, (c) => createAzureBlobEraser({ ...c, fetch: timed }));
     const preflight = createAzurePreflightGate(target, config.keyRoot, input.log, { fetch: timed });
-    azurePreflight = preflight;
-    gate = (work) => preflight.gate(work);
+    gate = (work, requestGate) => preflight.gate(work, requestGate);
   } else {
     config = bytesConfig(env);
     if (config.dryRun || config.bucket !== identity.bucket || config.keyRoot !== identity.keyRoot || config.region !== (env.LOCKER_REGION || "us-east-1")
@@ -375,16 +374,10 @@ export async function buildSelfhostEraseRuntime(input: {
   const provider = config.azure ? { provider: "azure" as const } : {};
   const search = await searchPort(env, input.metadata, roleCredentials);
   const worker = sessionEraseWorker({ ledger, identity, search: search.port, log: input.log, ...(decisionRecords ? { decisionRecords } : {}),
-    bytes: {
-      // TODO(parent, rev 6): pass `knownSessionDirs` from every session_index manifest_key of the scope (live and
-      // tombstoned) once the SQL side exposes them; until then the fenced set is storage discovery only.
-      erase: (key, authorize, opts) => (opts?.requestGate && azurePreflight && !azurePreflight.passed)
-        ? Promise.reject(Object.assign(new Error("operator erase: sweep waits for the store preflight"), { code: "sweep_preflight_pending" }))
-        : gate(() => eraseDiscoveredSessionBytes(eraser, key, { keyRoot: config.keyRoot, bucket: config.bucket, concurrency: config.concurrency,
-        authorize, log: input.log, ...(opts?.summarySentinels ? { summarySentinels } : {}),
-        ...(opts?.requestGate ? { requestGate: opts.requestGate } : {}), ...provider })),
-      stagesAbsent: (key, authorize) => gate(() => stagedObjectsAbsent(eraser, config.keyRoot, key, authorize)),
-    },
+    // TODO(parent, rev 6): pass `knownSessionDirs` from every session_index manifest_key of the scope (live and
+    // tombstoned) once the SQL side exposes them; until then the fenced set is storage discovery only.
+    bytes: selfhostBytesPort({ eraser, keyRoot: config.keyRoot, bucket: config.bucket, concurrency: config.concurrency,
+      log: input.log, summarySentinels, gate, ...provider }),
     async searchLock(work, action) {
       const client = await input.pool.connect();
       try {
@@ -399,4 +392,24 @@ export async function buildSelfhostEraseRuntime(input: {
   });
   return { service: ledger, withSessionWrites: guard, start: worker.start,
     async close() { await worker.stop(); await search.close(); } };
+}
+
+/**
+ * The worker's byte port over one store and its preflight gate. Every byte operation runs behind `gate`; a sweep
+ * pass's requestGate (opts.requestGate) is passed to the gate too, so an Azure preflight a sweep has to run itself
+ * (cold restart, only due sweeps) is bounded by the same protected deadline as the byte requests after it.
+ */
+export function selfhostBytesPort(deps: {
+  eraser: PagedEraser; keyRoot: string; bucket: string; concurrency?: number;
+  log?: (fields: Record<string, unknown>) => void; summarySentinels: SummarySentinelPort; provider?: "azure";
+  gate: <T>(work: () => Promise<T>, requestGate?: () => number) => Promise<T>;
+}): EraseBytesPort {
+  const { eraser, keyRoot, bucket, gate } = deps;
+  return {
+    erase: (key, authorize, opts) => gate(() => eraseDiscoveredSessionBytes(eraser, key, { keyRoot, bucket,
+      ...(deps.concurrency !== undefined ? { concurrency: deps.concurrency } : {}), authorize,
+      ...(deps.log ? { log: deps.log } : {}), ...(opts?.summarySentinels ? { summarySentinels: deps.summarySentinels } : {}),
+      ...(opts?.requestGate ? { requestGate: opts.requestGate } : {}), ...(deps.provider ? { provider: deps.provider } : {}) }), opts?.requestGate),
+    stagesAbsent: (key, authorize) => gate(() => stagedObjectsAbsent(eraser, keyRoot, key, authorize)),
+  };
 }
