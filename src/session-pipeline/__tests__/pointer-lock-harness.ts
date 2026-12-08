@@ -44,6 +44,8 @@ export async function pointerRig() {
 
   const calls: Call[] = [];
   const requeued: string[] = [];
+  /** The oldest upload event time each requeue carried (telemetry only), in requeue order. */
+  const carried: (string | undefined)[] = [];
   let depth = 0;
   const at = () => (depth > 0 ? "lock" : "free") as Call["at"];
   const plain = (v: unknown): unknown => JSON.parse(JSON.stringify(v ?? null));
@@ -111,7 +113,7 @@ export async function pointerRig() {
   });
   const deps = (extra: Partial<PointerDeps> = {}): ConsumerDeps => ({
     pointer: pointer(extra),
-    requeue: async (key) => { requeued.push(key); },
+    requeue: async (key, time) => { requeued.push(key); carried.push(time); },
   });
 
   async function writeManifest(revision: number, l: Loc = loc) {
@@ -139,5 +141,5 @@ export async function pointerRig() {
     await pg.close();
     await rm(root, { recursive: true, force: true });
   };
-  return { pg, store, calls, requeued, hooks, pointer, deps, run, writeManifest, body, row, close };
+  return { pg, store, calls, requeued, carried, hooks, pointer, deps, run, writeManifest, body, row, close };
 }

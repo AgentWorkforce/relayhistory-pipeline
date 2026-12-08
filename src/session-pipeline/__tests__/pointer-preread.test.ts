@@ -8,7 +8,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { objectKey } from "../../shared/vendor.ts";
 import { lambdaEnv, pointerPreReadFromEnv, runtimeFromSecret } from "../lambda.ts";
-import { loc, pointerRig, type Call } from "./pointer-lock-harness.ts";
+import { AT, loc, pointerRig, type Call } from "./pointer-lock-harness.ts";
 
 const cleanup: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
@@ -138,6 +138,8 @@ describe("pre-read on: races", () => {
     expect((await r.run("p", r.body(key, "ObjectCreated:Put", "01"), ON)).batchItemFailures).toEqual([]);
     expect((await r.row()).map((x) => x.deleted_at === null)).toEqual([true]);
     expect(r.requeued).toEqual([key]);
+    // The liveness requeue carries the put's upload time forward (telemetry only, s3_event_age_ms).
+    expect(r.carried).toEqual([AT]);
     // The delayed reconcile follows the ordinary queue path and removes the stale live pointer.
     expect((await r.run("q", JSON.stringify({ reconcile: { key } }), ON)).batchItemFailures).toEqual([]);
     expect((await r.row())[0]!.deleted_at).not.toBeNull();
