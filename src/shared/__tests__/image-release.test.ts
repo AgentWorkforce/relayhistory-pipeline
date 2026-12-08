@@ -134,10 +134,9 @@ const anchorEnv = () => ({ ...env(), SOURCE_SHA: pin.sha, SOURCE_REF: pin.ref })
 const anchorRun = () => ({ ...run(), head_sha: pin.sha, head_branch: branch });
 const anchorJobs = () => ({ total_count: 1, jobs: [{ ...jobs().jobs[0], head_sha: pin.sha }] });
 const exactRef = () => ({ ref: pin.ref, object: { type: "commit", sha: pin.sha } });
-const protectedBranch = () => ({ name: branch, protected: true, commit: { sha: pin.sha } });
-const branchApi = (refs: any = [exactRef(), { ref: `${pin.ref}-other`, object: { type: "commit", sha: "c".repeat(40) } }], info: any = protectedBranch()) => {
+const branchApi = (refs: any = [exactRef(), { ref: `${pin.ref}-other`, object: { type: "commit", sha: "c".repeat(40) } }]) => {
  const paths: string[] = [];
- const get = async (path: string) => { paths.push(path); return path.includes("/matching-refs/") ? refs : info; };
+ const get = async (path: string) => { paths.push(path); return path.includes("/matching-refs/") ? refs : { name: branch, protected: false }; };
  return { get, paths };
 };
 test("pins exactly one dedicated release branch source: exact ref, commit, tree and main base", () => {
@@ -235,10 +234,10 @@ test("main ancestry is unchanged when no source is named", () => {
  expect(calls.map(c => c.args)).toEqual([["fetch", "--no-tags", "origin", "main"], ["cat-file", "-e", `${sha}^{commit}`], ["merge-base", "--is-ancestor", sha, "origin/main"]]);
 });
 
-test("live release branch: exactly one exact protected ref at the pinned commit", async () => {
+test("live release branch: exactly one exact ref at the pinned commit; no protection setting required (as for main)", async () => {
  const { get, paths } = branchApi();
  await verifyReleaseBranch(anchor(), get);
- expect(paths).toEqual([`/repos/${REPOSITORY}/git/matching-refs/heads/${branch}`, `/repos/${REPOSITORY}/branches/${branch}`]);
+ expect(paths).toEqual([`/repos/${REPOSITORY}/git/matching-refs/heads/${branch}`]);
 });
 test("a main source makes no release branch request", async () => {
  const { get, paths } = branchApi();
@@ -246,20 +245,17 @@ test("a main source makes no release branch request", async () => {
  await verifyReleaseBranch(releaseSource(MAIN_REF, sha), get);
  expect(paths).toEqual([]);
 });
-for (const [label, refs, info, message] of [
- ["moved ref", [{ ...exactRef(), object: { type: "commit", sha: "c".repeat(40) } }], protectedBranch(), "moved"],
- ["deleted ref", [], protectedBranch(), "moved"],
- ["prefix-only refs", [{ ...exactRef(), ref: `${pin.ref}-x` }], protectedBranch(), "moved"],
- ["duplicate exact refs", [exactRef(), exactRef()], protectedBranch(), "moved"],
- ["annotated tag object", [{ ...exactRef(), object: { type: "tag", sha: pin.sha } }], protectedBranch(), "moved"],
- ["non-list response", { message: "Not Found" }, protectedBranch(), "moved"],
- ["unprotected branch", [exactRef()], { ...protectedBranch(), protected: false }, "not protected"],
- ["protection unknown", [exactRef()], { ...protectedBranch(), protected: undefined }, "not protected"],
- ["other branch answered", [exactRef()], { ...protectedBranch(), name: "main" }, "not protected"],
- ["branch head moved", [exactRef()], { ...protectedBranch(), commit: { sha: "c".repeat(40) } }, "moved"],
+for (const [label, refs] of [
+ ["moved ref", [{ ...exactRef(), object: { type: "commit", sha: "c".repeat(40) } }]],
+ ["moved back to its base", [{ ...exactRef(), object: { type: "commit", sha: pin.base } }]],
+ ["deleted ref", []],
+ ["prefix-only refs", [{ ...exactRef(), ref: `${pin.ref}-x` }]],
+ ["duplicate exact refs", [exactRef(), exactRef()]],
+ ["annotated tag object", [{ ...exactRef(), object: { type: "tag", sha: pin.sha } }]],
+ ["non-list response", { message: "Not Found" }],
 ] as const) test(`live release branch refuses: ${label}`, async () => {
- const { get } = branchApi(refs, info);
- await expect(verifyReleaseBranch(anchor(), get)).rejects.toThrow(message);
+ const { get } = branchApi(refs);
+ await expect(verifyReleaseBranch(anchor(), get)).rejects.toThrow("release branch moved from the pinned source");
 });
 
 test("release branch CI: only the latest exact-source push run on the pinned branch, all effective jobs", async () => {
@@ -314,6 +310,10 @@ test("the trusted main workflow, environment, owner gates and signing identity a
  expect(workflow).toContain("SOURCE_REF: ${{ inputs.source_ref }}");
  expect(workflow).toContain("source_ref: e.SOURCE_REF,");
  expect(workflow).not.toContain("source_ref: 'refs/heads/main'");
+ // Tags: main keeps sha-<source>; only the release-branch source writes selfhost-<source>.
+ expect(workflow).toContain("sessions-pipeline:${{ needs.preflight.outputs.source_ref == 'refs/heads/main' && 'sha' || 'selfhost' }}-${{ needs.preflight.outputs.sha }}");
+ expect(workflow).toContain("const tag = `${e.SOURCE_REF === 'refs/heads/main' ? 'sha' : 'selfhost'}-${e.SOURCE_SHA}`;");
+ expect(workflow).toContain("source_ref: e.SOURCE_REF, tag,");
  // Release-branch writes are serialized; main runs keep one group per run.
  expect(workflow).toContain("cancel-in-progress: false");
  expect(workflow).toContain("format('publish-image-run-{0}', github.run_id)");
