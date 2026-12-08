@@ -81,7 +81,10 @@ export interface BobCostasDeps {
    * kind from it (docs/design/summary-shared-read.md). undefined reads the environment when the handler is built.
    */
   sharedRead?: boolean;
-  /** BOB_COSTAS_SHARED_READ_MIN_REMAINING_MS: the lease budget the sibling build needs left (default 60 s). */
+  /**
+   * BOB_COSTAS_SHARED_READ_MIN_REMAINING_MS (default 60 s): the lease budget kept for settling the delivery. All
+   * sibling work ends before less than this is left (publishSibling).
+   */
   sharedReadMinRemainingMs?: number;
   /** The delivery's lease budget (WORKER_LEASE_SECONDS, default 300 s), counted from the delivery's start. */
   leaseMs?: number;
@@ -467,7 +470,40 @@ interface PublishTarget {
   regen: BobCostasRegen | null;
   /** This kind's pointer row as read before the outcome was built: the content-quarantine guard's snapshot. */
   row: PointerRow | undefined;
+  /**
+   * BOB_COSTAS_SHARED_READ only (a sibling, or a delivery with the flag on): the current key id. Under the lock a
+   * ready publish then stands down (summary_current) when this kind's row is already current at this manifest:
+   * a concurrent same-revision winner keeps its object, pointer and directory entry exactly.
+   */
+  currentKeyId?: string;
+  /** A shared-read sibling only: the time its publish must end by (publishSibling). */
+  until?: SiblingDeadline;
 }
+
+/** A shared-read sibling's end-to-end deadline: `at` on the delivery's clock (`now`), in ms. */
+interface SiblingDeadline {
+  at: number;
+  now: () => number;
+}
+
+/** What is left of a sibling's deadline, in ms (at least 1, for a timeout setting). */
+const leftOf = (until: SiblingDeadline) => Math.max(1, Math.ceil(until.at - until.now()));
+
+/**
+ * Bound every lock wait and statement of the open transaction by the sibling's deadline. Local to the
+ * transaction, so the pooled connection is left as it was.
+ */
+async function boundTransaction(client: { query(text: string, values?: unknown[]): Promise<unknown> }, until: SiblingDeadline): Promise<void> {
+  await client.query("SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $1, true)", [
+    String(leftOf(until)),
+  ]);
+}
+
+/**
+ * The store timeout per call for a sibling's object write: writeSummaryObject makes at most 4 attempts of up to
+ * 3 calls (head, the stored digest, put), so 12 calls of this length fit in what is left (5 s at most, as default).
+ */
+const siblingStoreTimeoutMs = (until: SiblingDeadline) => Math.max(100, Math.min(5_000, Math.floor(leftOf(until) / 12)));
 
 /**
  * Publish one kind's outcome: the encrypted record, the `session_summaries` upsert under the per-session
@@ -482,7 +518,7 @@ async function publishOutcome(
   m: ManifestV1,
   t: PublishTarget,
 ): Promise<{ status: "skipped"; reason: string } | null> {
-  const { deps, message, pk, ids, regen, row } = t;
+  const { deps, message, pk, ids, regen, row, until } = t;
   const s = m.session;
   const loc = sessionLocation(m, t.manifestKey);
   const key = summaryObjectKey(loc, kind);
@@ -510,6 +546,7 @@ async function publishOutcome(
   let published: { sha256: string; keyId: string } | undefined;
   try {
     await client.query("BEGIN");
+    if (until) await boundTransaction(client, until);
     await client.query(
       "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
       [`96bulls:summary:${key}`],
@@ -529,6 +566,21 @@ async function publishOutcome(
     if (locked.rows[0] && Number(locked.rows[0].revision) > m.revision) {
       await client.query("ROLLBACK");
       return { status: "skipped", reason: "stale_revision" };
+    }
+    // BOB_COSTAS_SHARED_READ: a same-revision winner that published after this build's pre-read snapshot (the
+    // kind's own delivery, or a shared build from the other kind) stands. Writing here would reuse its object
+    // (writeSummaryObject) under this build's tokens and directory text: nothing is written at all.
+    if (t.currentKeyId !== undefined && outcome.status === "ready") {
+      const winner = (await client.query<PointerRow>(POINTER_ROW_SQL, [...pk, kind])).rows[0];
+      if (isCurrentRow(winner, m, t.currentKeyId, String(key))) {
+        await client.query("ROLLBACK");
+        return { status: "skipped", reason: "summary_current" };
+      }
+    }
+    // A sibling whose deadline passed while it waited for the lock writes nothing (checked before the object).
+    if (until && until.now() >= until.at) {
+      await client.query("ROLLBACK");
+      return { status: "skipped", reason: "lease_budget" };
     }
     // A content quarantine from a read (summary_input_incomplete / summary_input_unreadable) never undoes a
     // concurrent success: if a ready summary of this same revision was published after this delivery's pre-read
@@ -554,6 +606,7 @@ async function publishOutcome(
         key,
         record,
         current,
+        ...(until ? { storeTimeoutMs: siblingStoreTimeoutMs(until) } : {}),
       });
       if (written.outcome !== "written") {
         await client.query("ROLLBACK");
@@ -682,6 +735,29 @@ async function publishOutcome(
       } finally {
         guard.release();
       }
+    } else if (until) {
+      // A sibling's projection: skipped once its deadline has passed (the short delivery's summary_current path
+      // reconciles the directory from the published object), and otherwise bounded by it.
+      if (until.now() >= until.at) {
+        log.info("summary sibling directory deferred", { stage: "summary-short", kind, reason: "lease_budget" });
+        return null;
+      }
+      const ready = { summary: outcome.summary!, model: outcome.model!, generatedAt: new Date(record.built_at) };
+      if (deps.directory) await publishShortSummary(deps.directory, dirKey, ready, m.trace_id);
+      else {
+        const bounded = await deps.db.pool.connect();
+        try {
+          await bounded.query("BEGIN");
+          await boundTransaction(bounded, until);
+          await publishShortSummary(sqlShortSummaryDirectory(bounded as unknown as HoopDb), dirKey, ready, m.trace_id);
+          await bounded.query("COMMIT");
+        } catch (err) {
+          await bounded.query("ROLLBACK").catch(() => undefined);
+          throw err;
+        } finally {
+          bounded.release();
+        }
+      }
     } else await publishShortSummary(
       directory,
       dirKey,
@@ -698,26 +774,44 @@ async function publishOutcome(
   return null;
 }
 
+/** The part of a sibling's deadline kept for its publish (lock wait, object write, upsert, directory). */
+export const SIBLING_PUBLISH_RESERVE_MS = 20_000;
+
 /**
  * BOB_COSTAS_SHARED_READ: after this delivery published its own kind from a digest, build the other kind from
  * that same digest and publish it through publishOutcome, so the sibling delivery finds its row current and
  * skips without reading the session. Only when the sibling is due (absent or not current by the same rule as
- * the delivery's own row; never over a newer revision) and enough of the lease budget is left. Never throws:
- * any failure is logged by code and the sibling delivery then runs as today.
+ * the delivery's own row; never over a newer revision). Never throws: any failure is logged by code and the
+ * sibling delivery then runs as today.
+ *
+ * Deadline. The delivery's own kind is already published; this optional work must never hold its settlement
+ * past the lease. All of it ends by the floor, `floorAt` = lease end - BOB_COSTAS_SHARED_READ_MIN_REMAINING_MS,
+ * which keeps that reserve for settling the delivery. The model call must return by `writeBy` = floorAt -
+ * SIBLING_PUBLISH_RESERVE_MS: the lookup, the model call and the publish each start only before writeBy
+ * (checked before and after the lookup, and again after the model call), and a model call still running at
+ * writeBy is abandoned (its result, if it ever comes, is dropped; the summarizer's own per-attempt timeout
+ * ends it). The publish is bounded by floorAt inside (lock wait and statements by lock_timeout and
+ * statement_timeout, the object write by per-call store timeouts, the directory projection skipped once
+ * floorAt has passed). No write is detached: the publish is awaited, so the delivery returns only after it
+ * ended. (A store call its timeout gave up on is raced, not cancelled, by summary-objects withDeadline, as on
+ * every publish; the publish then fails and its transaction rolls back.)
  */
 async function publishSibling(
   kind: SummaryKind,
   digest: SessionDigest,
   m: ManifestV1,
-  t: Omit<PublishTarget, "row" | "regen"> & { currentKeyId: string; nowMs: () => number; leaseEndsAt: number; minRemainingMs: number },
+  t: Omit<PublishTarget, "row" | "regen" | "until"> & { currentKeyId: string; nowMs: () => number; floorAt: number },
 ): Promise<void> {
   const sibling = SIBLING[kind];
   const stage = `summary-${sibling}`;
+  const writeBy = t.floorAt - SIBLING_PUBLISH_RESERVE_MS;
+  const late = (step: string) => {
+    if (t.nowMs() < writeBy) return false;
+    log.info("summary sibling not built", { stage, kind: sibling, reason: "lease_budget", state: step });
+    return true;
+  };
   try {
-    if (t.leaseEndsAt - t.nowMs() < t.minRemainingMs) {
-      log.info("summary sibling not built", { stage, kind: sibling, reason: "lease_budget" });
-      return;
-    }
+    if (late("before_lookup")) return;
     const row = (await t.deps.db.query<PointerRow>(POINTER_ROW_SQL, [...t.pk, sibling])).rows[0];
     if (row && Number(row.revision) > m.revision) {
       log.info("summary sibling not built", { stage, kind: sibling, reason: "stale_revision" });
@@ -728,9 +822,30 @@ async function publishSibling(
       log.info("summary sibling not built", { stage, kind: sibling, reason: "summary_current" });
       return;
     }
-    const outcome = await outcomeFromDigest(sibling, digest, m, t.deps, t.message.ctx.orgId);
+    // The lookup itself may have used the budget up.
+    if (late("before_model")) return;
+    const building = outcomeFromDigest(sibling, digest, m, t.deps, t.message.ctx.orgId);
+    // An abandoned call's late failure is not an unhandled rejection.
+    building.catch(() => undefined);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const outcome = await Promise.race([
+      building,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), Math.max(0, writeBy - t.nowMs()));
+      }),
+    ]).finally(() => clearTimeout(timer));
+    if (!outcome) {
+      log.info("summary sibling not built", { stage, kind: sibling, reason: "lease_budget", state: "model_abandoned" });
+      return;
+    }
+    if (late("before_publish")) return;
     // Regeneration flags are off whenever a sibling is built: today's queries only.
-    const skipped = await publishOutcome(sibling, outcome, m, { ...t, regen: null, row });
+    const skipped = await publishOutcome(sibling, outcome, m, {
+      ...t,
+      regen: null,
+      row,
+      until: { at: t.floorAt, now: t.nowMs },
+    });
     // Ids, counts and statuses only: never the summary or the model's output.
     log.info("bob costas summary", {
       stage,
@@ -951,7 +1066,9 @@ export function bobCostasHandler(
     const outcome = built.outcome;
     const ctx = ctxOf(message);
     const target = { deps, message, manifestKey: pointer.manifestKey, pk, ids };
-    const skipped = await publishOutcome(kind, outcome, m, { ...target, regen, row });
+    // With BOB_COSTAS_SHARED_READ on, a ready publish also stands down under the lock for a same-revision
+    // winner that published after this delivery's pre-read (a shared build from the other kind's delivery).
+    const skipped = await publishOutcome(kind, outcome, m, { ...target, regen, row, ...(sharedRead ? { currentKeyId } : {}) });
     if (skipped) return skipped;
     // Ids, counts and statuses only: never the summary or the model's output.
     recorder.log.info("summary written", {
@@ -1011,8 +1128,7 @@ export function bobCostasHandler(
         ...target,
         currentKeyId,
         nowMs,
-        leaseEndsAt: startedAt + leaseMs,
-        minRemainingMs,
+        floorAt: startedAt + leaseMs - minRemainingMs,
       });
   };
 }

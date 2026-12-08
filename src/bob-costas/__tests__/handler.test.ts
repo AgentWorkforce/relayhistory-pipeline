@@ -790,7 +790,16 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
    * summarizer that records every call, and a recording directory. `handler(kind, extra)` builds a delivery.
    */
   async function fixture(opts: { scrubbed?: boolean; chunk?: string } = {}) {
-    const { pg, db } = await setup();
+    const { pg, db: base } = await setup();
+    // Every query (pool client or not) is recorded and can be held or can move a test clock first.
+    const queries: { text: string; params: unknown[] }[] = [];
+    let onQuery: ((text: string, params: unknown[]) => Promise<void> | void) | null = null;
+    const q = async (text: string, params?: unknown[]) => {
+      queries.push({ text, params: params ?? [] });
+      await onQuery?.(text, params ?? []);
+      return (base as { query: (t: string, p?: unknown[]) => Promise<unknown> }).query(text, params);
+    };
+    const db = { query: q, pool: { connect: async () => ({ query: q, release() {} }) }, end: async () => {} } as never;
     const fs = createFsStore({ root: mkdtempSync(join(tmpdir(), "bcs-")) });
     const chunkKey = rawChunkKey(loc, 0, 0, "abcdef12", "jsonl");
     const text = opts.chunk ?? JSON.stringify({ type: "user", message: { role: "user", content: "PLANTED-PROMPT fix the build" } }) + "\n";
@@ -815,12 +824,17 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
     }) as typeof fs;
     const keyring = await masterKeyring(parseMasterKeys(`k1:${"a".repeat(64)}`));
     const calls: { kind: Kind; ctx: SummaryContext | undefined }[] = [];
-    let beforeSummarize: ((kind: Kind) => Promise<void> | void) | null = null;
+    let beforeSummarize: ((kind: Kind, n: number) => Promise<void> | void) | null = null;
+    // Scripted completions by call number (0-based), so racing builds can differ; extractive otherwise.
+    let output: ((kind: Kind, n: number) => { text: string; tokens: number } | null) | null = null;
     const summarizer = {
       id: extractiveSummarizer.id,
       summarize: async (kind: Kind, d: never, ctx?: SummaryContext) => {
-        calls.push({ kind, ctx });
-        await beforeSummarize?.(kind);
+        const n = calls.push({ kind, ctx }) - 1;
+        await beforeSummarize?.(kind, n);
+        const scripted = output?.(kind, n);
+        if (scripted)
+          return { text: scripted.text, modelId: "extractive/v1", tokensIn: scripted.tokens, tokensOut: scripted.tokens };
         return extractiveSummarizer.summarize(kind, d, ctx);
       },
     };
@@ -841,7 +855,8 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
       } as never);
     const rows = async () =>
       (await pg.query<Record<string, unknown>>(
-        `SELECT kind, status, revision, content_sha256, key_id, object_key, object_sha256 FROM sessions.session_summaries WHERE session_id = 's1' ORDER BY kind`,
+        `SELECT kind, status, revision, content_sha256, key_id, object_key, object_sha256, tokens_in, tokens_out
+           FROM sessions.session_summaries WHERE session_id = 's1' ORDER BY kind`,
       )).rows;
     const row = async (kind: Kind) => (await rows()).find((r) => r.kind === kind);
     const open = async (kind: Kind) => {
@@ -852,9 +867,11 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
       });
     };
     return {
-      pg, db, store, fs, keyring, m, reads, calls, directory, handler, rows, row, open,
+      pg, db, store, fs, keyring, m, reads, calls, directory, handler, rows, row, open, queries,
       setBeforeSummarize: (f: typeof beforeSummarize) => { beforeSummarize = f; },
       setOnPut: (f: typeof onPut) => { onPut = f; },
+      setOutput: (f: typeof output) => { output = f; },
+      setOnQuery: (f: typeof onQuery) => { onQuery = f; },
     };
   }
 
@@ -974,16 +991,170 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
     expect((await f.rows()).map((r) => r.kind)).toEqual(["short"]);
   }, 30_000);
 
-  it("sibling skipped when less than BOB_COSTAS_SHARED_READ_MIN_REMAINING_MS of the lease budget is left", async () => {
-    for (const [elapsed, built] of [[50_000, false], [30_000, true]] as const) {
+  /** A clock the test moves: the delivery's first reading is t0; `at(ms)` sets every later reading to t0 + ms. */
+  function clock(firstLater = 0) {
+    const t0 = Date.parse("2026-12-08T08:00:00.000Z");
+    let first = true;
+    let later = firstLater;
+    return {
+      now: () => { const t = first ? t0 : t0 + later; first = false; return new Date(t); },
+      at: (ms: number) => { later = ms; },
+    };
+  }
+  // A 100 s lease with the 60 s settlement reserve: the floor is at 40 s and the sibling's model call and
+  // publish must start before 40 s - SIBLING_PUBLISH_RESERVE_MS = 20 s.
+  const budget = { leaseMs: 100_000, sharedReadMinRemainingMs: 60_000 };
+  const isLookup = (text: string, params: unknown[], kind: Kind) =>
+    text.startsWith("SELECT content_sha256, revision, status, key_id, object_key, object_sha256 FROM") && params[5] === kind;
+
+  it("sibling skipped unless it can start before the floor less the publish reserve", async () => {
+    const { SIBLING_PUBLISH_RESERVE_MS } = await import("../handler.ts");
+    expect(SIBLING_PUBLISH_RESERVE_MS).toBe(20_000);
+    for (const [elapsed, built] of [[25_000, false], [20_000, false], [15_000, true]] as const) {
       const f = await fixture();
-      // The delivery starts at t0 (its first clock reading); every later reading is `elapsed` on.
-      let first = true;
-      const t0 = Date.parse("2026-12-08T08:00:00.000Z");
-      const now = () => { const t = first ? t0 : t0 + elapsed; first = false; return new Date(t); };
-      await f.handler("short", { ...on, now, leaseMs: 100_000, sharedReadMinRemainingMs: 60_000 })(message, recorder);
-      expect(f.calls.map((c) => c.kind)).toEqual(built ? ["short", "long"] : ["short"]);
+      const c = clock(elapsed);
+      await f.handler("short", { ...on, ...budget, now: c.now })(message, recorder);
+      expect(f.calls.map((x) => x.kind)).toEqual(built ? ["short", "long"] : ["short"]);
       expect((await f.rows()).map((r) => r.kind)).toEqual(built ? ["long", "short"] : ["short"]);
+    }
+  }, 30_000);
+
+  it("a sibling lookup that crosses the deadline (even past the lease) leaves no sibling and the delivery settles at once (lander HOLD 5f017634, finding 2)", async () => {
+    const f = await fixture();
+    const c = clock(1_000);
+    let lookupAt = -1;
+    f.setOnQuery((text, params) => {
+      if (lookupAt < 0 && isLookup(text, params, "long")) {
+        lookupAt = f.queries.length;
+        c.at(101_000); // the lander's control: 101 s on a 100 s lease
+      }
+    });
+    expect(await f.handler("short", { ...on, ...budget, now: c.now })(message, recorder)).toBeUndefined();
+    expect(lookupAt).toBeGreaterThan(0);
+    // Nothing after the lookup: no model call, no transaction, no write.
+    expect(f.queries.length).toBe(lookupAt);
+    expect(f.calls.map((x) => x.kind)).toEqual(["short"]);
+    expect((await f.rows()).map((r) => [r.kind, r.status])).toEqual([["short", "ready"]]);
+  }, 30_000);
+
+  it("a sibling model call that overruns the deadline is abandoned: no sibling write, the delivery is unaffected (finding 2)", async () => {
+    for (const mode of ["hangs", "returns_late"] as const) {
+      const f = await fixture();
+      // Every reading after the start is 50 ms before the model deadline (20 s), so a hung call is abandoned
+      // after 50 ms of real time.
+      const c = clock(19_950);
+      const puts: string[] = [];
+      f.setOnPut((key) => { puts.push(key); });
+      let queriesAtModel = -1;
+      f.setBeforeSummarize(async (kind) => {
+        if (kind !== "long") return;
+        queriesAtModel = f.queries.length;
+        if (mode === "hangs") await new Promise(() => undefined);
+        c.at(25_000);
+      });
+      const started = Date.now();
+      expect(await f.handler("short", { ...on, ...budget, now: c.now })(message, recorder)).toBeUndefined();
+      expect(Date.now() - started).toBeLessThan(10_000);
+      expect(queriesAtModel).toBeGreaterThan(0);
+      expect(f.queries.length).toBe(queriesAtModel);
+      expect(puts).not.toContain(LONG_KEY);
+      expect((await f.rows()).map((r) => [r.kind, r.status])).toEqual([["short", "ready"]]);
+      expect((await f.open("short"))?.summary).toContain("PLANTED-PROMPT");
+      // The long delivery then runs as today.
+      f.setBeforeSummarize(null);
+      expect(await f.handler("long", on)(message, recorder)).toBeUndefined();
+      expect((await f.rows()).map((r) => [r.kind, r.status])).toEqual([["long", "ready"], ["short", "ready"]]);
+    }
+  }, 30_000);
+
+  it("a sibling publish is bounded by the floor: its lock wait and statements carry the timeout, and a deadline passed at the lock writes nothing (finding 2)", async () => {
+    const f = await fixture();
+    const c = clock(10_000);
+    const puts: string[] = [];
+    f.setOnPut((key) => { puts.push(key); });
+    f.setOnQuery((text, params) => {
+      if (text.includes("pg_advisory_xact_lock") && String(params[0]).endsWith("summary/long.json.enc")) c.at(41_000);
+    });
+    expect(await f.handler("short", { ...on, ...budget, now: c.now })(message, recorder)).toBeUndefined();
+    const texts = f.queries.map((x) => x.text);
+    const lock = texts.findIndex((x, i) => x.includes("pg_advisory_xact_lock") && String(f.queries[i]!.params[0]).endsWith("summary/long.json.enc"));
+    expect(lock).toBeGreaterThan(0);
+    // The sibling's transaction set both timeouts to what was left of the floor (40 s - 10 s) before the lock.
+    expect(f.queries[lock - 1]).toEqual({
+      text: "SELECT set_config('lock_timeout', $1, true), set_config('statement_timeout', $1, true)",
+      params: ["30000"],
+    });
+    expect(texts[lock + 1]).toBe("SELECT revision FROM sessions.session_summaries\n          WHERE org_id=$1 AND workspace_id=$2 AND harness=$3 AND session_id=$4 AND machine_id=$5 AND kind=$6");
+    expect(texts.slice(lock + 1)).toContain("ROLLBACK");
+    expect(texts.slice(lock + 1).some((x) => x.startsWith("INSERT"))).toBe(false);
+    expect(puts).not.toContain(LONG_KEY);
+    expect((await f.rows()).map((r) => r.kind)).toEqual(["short"]);
+    // The delivery's own transaction never carries the sibling timeouts.
+    expect(texts.filter((x) => x.includes("set_config('lock_timeout'"))).toHaveLength(1);
+  }, 30_000);
+
+  it("a same-revision race with differing completions publishes one winner: pointer, object, tokens and directory text (lander HOLD 5f017634, finding 1)", async () => {
+    const ALPHA = { text: "ALPHA summary of the session", tokens: 11 };
+    const BETA = { text: "BETA summary of the session", tokens: 29 };
+    const dirTexts = (f: { directory: { writes: unknown[] } }) => f.directory.writes.map((w) => (w as { summary: string }).summary);
+    const expectShort = async (f: Awaited<ReturnType<typeof fixture>>, won: typeof ALPHA) => {
+      const r = (await f.row("short"))!;
+      expect([r.status, Number(r.tokens_in), Number(r.tokens_out), r.object_key, r.key_id]).toEqual(["ready", won.tokens, won.tokens, SHORT_KEY, "hkdf1:k1"]);
+      expect((await f.open("short"))?.summary).toBe(won.text);
+      expect(new Set(dirTexts(f))).toEqual(new Set([won.text]));
+      // A later short delivery agrees: current, and its reconcile projects the winner's text again.
+      expect(await f.handler("short", on)(message, recorder)).toEqual({ status: "skipped", reason: "summary_current" });
+      expect(new Set(dirTexts(f))).toEqual(new Set([won.text]));
+      expect((await f.row("short"))!.object_sha256).toBe(r.object_sha256);
+    };
+
+    // Order 1 (the lander's control): the dedicated short delivery publishes Alpha while the shared build from
+    // the long delivery is summarising; the shared completion (Beta) comes second and writes nothing.
+    {
+      const f = await fixture();
+      const puts: string[] = [];
+      f.setOnPut((key) => { puts.push(key); });
+      f.setOutput((kind, n) => (kind === "short" ? (n === 1 ? BETA : ALPHA) : null));
+      let dedicated: unknown = "not run";
+      f.setBeforeSummarize(async (kind, n) => {
+        if (kind === "short" && n === 1) dedicated = await f.handler("short", on)(message, recorder);
+      });
+      expect(await f.handler("long", on)(message, recorder)).toBeUndefined();
+      expect(dedicated).toBeUndefined();
+      expect(f.calls.map((x) => x.kind)).toEqual(["long", "short", "short"]);
+      expect(puts.filter((k) => k === SHORT_KEY)).toHaveLength(1);
+      expect(f.directory.writes).toHaveLength(1);
+      f.setBeforeSummarize(null);
+      await expectShort(f, ALPHA);
+    }
+    // Order 2a: the shared build wins first; the dedicated short delivery after it sees its row current and skips.
+    {
+      const f = await fixture();
+      f.setOutput((kind) => (kind === "short" ? BETA : null));
+      expect(await f.handler("long", on)(message, recorder)).toBeUndefined();
+      f.setOutput((kind) => (kind === "short" ? ALPHA : null));
+      expect(await f.handler("short", on)(message, recorder)).toEqual({ status: "skipped", reason: "summary_current" });
+      expect(f.calls.map((x) => x.kind)).toEqual(["long", "short"]);
+      await expectShort(f, BETA);
+    }
+    // Order 2b: the dedicated short delivery read the row before the shared build published Beta; its own
+    // completion (Alpha) then stands down under the lock instead of reusing Beta's object.
+    {
+      const f = await fixture();
+      const puts: string[] = [];
+      f.setOnPut((key) => { puts.push(key); });
+      f.setOutput((kind, n) => (kind === "short" ? (n === 0 ? ALPHA : BETA) : null));
+      let shared: unknown = "not run";
+      f.setBeforeSummarize(async (kind, n) => {
+        if (kind === "short" && n === 0) shared = await f.handler("long", on)(message, recorder);
+      });
+      expect(await f.handler("short", on)(message, recorder)).toEqual({ status: "skipped", reason: "summary_current" });
+      expect(shared).toBeUndefined();
+      expect(f.calls.map((x) => x.kind)).toEqual(["short", "long", "short"]);
+      expect(puts.filter((k) => k === SHORT_KEY)).toHaveLength(1);
+      expect(f.directory.writes).toHaveLength(1);
+      f.setBeforeSummarize(null);
+      await expectShort(f, BETA);
     }
   }, 30_000);
 
