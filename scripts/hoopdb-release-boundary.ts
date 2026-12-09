@@ -35,7 +35,7 @@ const RUNTIME = "bulls96_runtime";
 const args = process.argv.slice(2);
 const mode = args[0];
 const opt = (name: string) => { const i = args.indexOf(`--${name}`); return i > 0 ? args[i + 1] : undefined; };
-const fail = (msg: string): never => { console.error(`hoopdb-release-boundary: ${msg}`); process.exit(2); };
+function fail(msg: string): never { console.error(`hoopdb-release-boundary: ${msg}`); process.exit(2); }
 
 /** A canonical worktree root at exactly `sha`, with no tracked modification. */
 function pinnedTree(arg: string | undefined, sha: string | undefined, label: string): { root: string; head: string } {
