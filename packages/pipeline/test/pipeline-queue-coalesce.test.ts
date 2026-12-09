@@ -81,7 +81,7 @@ type Row = { id: string; stage: string; session_id: string; machine_id: string; 
   traceparent: string; lease_id: string | null; attempts: number; work_key: string; visible_at: Date; enqueued_at: Date };
 async function rows(): Promise<Row[]> {
   return (await db.query<Row>(
-    `SELECT id::text, stage, session_id, machine_id, (message->>'revision')::int AS revision, trace_id::text, traceparent,
+    `SELECT id::text, stage, session_id, machine_id, CASE WHEN message->>'revision' ~ '^-?[0-9]+$' THEN (message->>'revision')::int END AS revision, trace_id::text, traceparent,
             lease_id::text, attempts, work_key, visible_at, enqueued_at
        FROM sessions.pipeline_jobs ORDER BY pipeline_jobs.id`,
   )).rows;
@@ -204,6 +204,48 @@ describe("summary enqueue coalescing", () => {
     expect((await rows()).length).toBe(4);
   });
 
+  it("a stored row the incoming guard would refuse is neither coverage nor a target: it stays, and the eligible job is inserted", async () => {
+    const base = (revision: unknown) => {
+      const m = summary("summary-short", 1) as unknown as { revision?: unknown; ctx: Record<string, unknown>; payload: Record<string, unknown> };
+      if (revision === undefined) delete m.revision;
+      else m.revision = revision;
+      return m;
+    };
+    const kinds: [string, (revision: unknown) => unknown][] = [
+      ["a deleted pointer", (r) => { const m = base(r); m.payload.deleted = true; return m; }],
+      ["no manifest key", (r) => { const m = base(r); delete m.payload.manifestKey; return m; }],
+      ["an empty manifest key", (r) => { const m = base(r); m.payload.manifestKey = ""; return m; }],
+      ["a payload harness the context contradicts", (r) => { const m = base(r); m.ctx.harness = "codex"; return m; }],
+      ["a payload session the context contradicts", (r) => { const m = base(r); m.payload.sessionId = "sess-other"; return m; }],
+      ["a payload machine the context contradicts", (r) => { const m = base(r); m.payload.machineId = "machine-other"; return m; }],
+      ["a null payload harness", (r) => { const m = base(r); m.payload.harness = null; return m; }],
+      ["a string revision", () => base(String(5))],
+      ["a fractional revision", () => base(5.5)],
+      ["a negative revision", () => base(-1)],
+      ["no revision", () => base(undefined)],
+    ];
+    for (const [name, make] of kinds) {
+      // Both a "newer" (5) and an "older" (3) stored row: neither may cover nor be replaced.
+      for (const stored of [5, 3]) {
+        await db.exec("DELETE FROM sessions.pipeline_jobs");
+        const legacy = make(stored) as StageMessage;
+        expect(coalesceIdentity(legacy), name).toBeUndefined();
+        // Stored as a legacy producer would have: the plain INSERT.
+        await inTx((tx) => postgresPipelineQueue(tx).send(legacy));
+        const [original] = await rows();
+        const originalMessage = (await db.query("SELECT message FROM sessions.pipeline_jobs")).rows[0];
+        const eligible = summary("summary-short", 4);
+        await enqueue(eligible);
+        const after = await rows();
+        expect(after.length, `${name} (stored ${stored})`).toBe(2);
+        expect(after[0], name).toEqual(original);
+        expect((await db.query("SELECT message FROM sessions.pipeline_jobs ORDER BY id LIMIT 1")).rows[0], name).toEqual(originalMessage);
+        expect(after[1]!.trace_id, name).toBe(eligible.ctx.traceId);
+        expect(after[1]!.revision, name).toBe(4);
+      }
+    }
+  }, 30_000);
+
   it("is off unless asked: the same SQL as today, one INSERT per batch, for every stage", async () => {
     const record = () => {
       const calls: { text: string; params: unknown[] }[] = [];
@@ -225,7 +267,7 @@ describe("summary enqueue coalescing", () => {
     await postgresPipelineQueue(on.sql, { coalesceSummaries: true }).sendBatch([...batch, summary("status-classify", 1)]);
     expect(on.calls.map((c) => c.text.split("\n")[0]!.trim().slice(0, 40))).toEqual([
       plain.calls[0]!.text.split("\n")[0]!.trim().slice(0, 40),
-      ...batch.flatMap(() => ["SELECT pg_advisory_xact_lock(hashtextext", "WITH pending AS ("]),
+      ...batch.flatMap(() => ["SELECT pg_advisory_xact_lock(hashtextext", "WITH stored AS ("]),
     ]);
     // One lock per session and machine, shared by both stages; messages keep their order within it.
     const lock = `96bulls:summary-enqueue:${JSON.stringify([ORG, WS, "claude", "sess-1", "machine-1"])}`;

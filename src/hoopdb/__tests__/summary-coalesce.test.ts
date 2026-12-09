@@ -58,7 +58,7 @@ function fixture(privileged: boolean) {
 
 const PLAIN = "INSERT INTO sessions.pipeline_jobs (stag";
 const LOCK = "SELECT pg_advisory_xact_lock(hashtextext";
-const COALESCE = "WITH pending AS (";
+const COALESCE = "WITH stored AS (";
 
 describe("summary enqueue coalescing in the session index fan-out", () => {
   test("on with the queue privileges: summary-short and summary-long coalesce in the publication transaction", async () => {

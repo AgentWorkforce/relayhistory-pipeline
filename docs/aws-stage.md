@@ -303,14 +303,18 @@ that read it.
   skip` with `state`). Before any manifest, Locker, keyring or model call, one
   primary-key read of `sessions.session_index` and this kind's
   `sessions.session_summaries` row, for the same org, workspace, harness,
-  session and machine. The delivery is acknowledged as skipped with reason
-  `superseded_before_read` when the index row holds a revision strictly newer
-  than the job's (that revision's own job carries it) or the summary row
-  does, and with `pointer_deleted_before_read` when the index row is a
-  tombstone at or past the job's revision. An equal summary revision is never
-  skipped (the delivery may still re-encrypt, move the object, re-read after a
-  cleared failure, reconcile the directory or regenerate); a job with no
-  revision, no full identity or no index row runs as before. No schema change.
+  session and machine. It keys only by an identity the pointer and the context
+  both carry and agree on, part for part; any missing or contradictory part,
+  and any session without an index row (an orphan summary row included), falls
+  through to the normal handler, which takes its identity from the manifest.
+  With the index row present, the delivery is acknowledged as skipped with
+  reason `superseded_before_read` when the index row holds a revision strictly
+  newer than the job's (that revision's own job carries it) or this kind's
+  summary row does, and with `pointer_deleted_before_read` when the index row
+  is a tombstone at or past the job's revision. An equal summary revision is
+  never skipped (the delivery may still re-encrypt, move the object, re-read
+  after a cleared failure, reconcile the directory or regenerate); a job with
+  no revision runs as before. No schema change.
 - `SUMMARY_ENQUEUE_COALESCE=on` (the producers: consumer-service, the
   session-pipeline Lambda and the HoopDb indexer; `on` in any case is on,
   anything else is off and never stops ingest). On the publication path, which
@@ -321,20 +325,30 @@ that read it.
   an existing job with this revision of this manifest or a newer one leaves
   nothing to write; otherwise the first such job in claim order is replaced
   by the new message, keeping its `visible_at` (queue position); with none,
-  the message is inserted as today. A job under a live lease, one with an
-  attempt counted (retrying) or a dead-lettered one is never touched: a new
-  pending job is inserted beside it. The replacement carries the newest
-  message's trace id, work key, context and enqueue time, so the
-  observability trigger columns are the newest trace's and the superseded
-  traces record no summary event. `status-classify` and every other stage
-  always take the plain INSERT. No schema change and no index. It needs
-  SELECT, INSERT and DELETE on `sessions.pipeline_jobs`; a role without them
-  (`search_consumer_runtime` is INSERT-only by
-  `supabase/bootstrap/session_consumer_role.sql`) keeps the plain INSERT and
-  logs `summary enqueue coalesce off` with `reason=queue_privilege_missing`
-  once per process. Granting those to the consumer role is a role change
-  (bootstrap and its verify allowlist) that needs the owner's explicit
-  approval.
+  the message is inserted as today. Only stored jobs that pass the same
+  eligibility as an incoming message count (the message's own stage, a
+  non-empty manifest key, not a deleted pointer, a context naming this org,
+  workspace, session and machine, payload ids and harness agreeing with it, a
+  safe-integer revision): any other stored job is neither coverage nor
+  replaced, and stays as it is beside the new one. A job under a live lease,
+  one with an attempt counted (retrying) or a dead-lettered one is never
+  touched: a new pending job is inserted beside it (the delete re-checks this
+  on the row's latest version, so a claim that lands meanwhile wins). The
+  replacement carries the newest message's trace id, work key, context and
+  enqueue time, so the observability trigger columns are the newest trace's
+  and the superseded traces record no summary event. `status-classify` and
+  every other stage always take the plain INSERT. No schema change and no
+  index. The statement takes no row lock, so it needs exactly USAGE on schema
+  `sessions` and table-level SELECT, INSERT and DELETE on
+  `sessions.pipeline_jobs` (no UPDATE; column-level grants do not count);
+  each process probes for exactly these once, before the transaction. A role
+  without them (`search_consumer_runtime` is INSERT-only by
+  `supabase/bootstrap/session_consumer_role.sql`) keeps the plain INSERT, its
+  publication commits as today, and it logs `summary enqueue coalesce off`
+  with `reason=queue_privilege_missing` once per process. Granting
+  `SELECT, DELETE ON sessions.pipeline_jobs` to the consumer role is a role
+  change (the bootstrap and its verify allowlist) that needs the owner's
+  explicit approval.
 
 Walk latency trade-off: work that becomes due without `indexed_at` moving waits
 for the catch-up walk, which takes ceil(live rows / `SUMMARY_SWEEP_PAGE_ROWS`)

@@ -197,7 +197,8 @@ export interface PostgresProducerOptions extends PostgresQueueOptions {
    * `sql` MUST be ONE open transaction (one connection inside BEGIN ... COMMIT):
    * the per-session advisory lock that makes concurrent enqueuers safe is held until
    * that transaction ends. A pool that runs each query on its own connection
-   * would release it at once. Needs SELECT, INSERT and DELETE on pipeline_jobs.
+   * would release it at once. Needs exactly table-level SELECT, INSERT and
+   * DELETE on pipeline_jobs (`postgresCoalescePrivileged` checks them).
    */
   coalesceSummaries?: boolean;
 }
@@ -248,49 +249,85 @@ export function coalesceIdentity(message: StageMessage):
 }
 
 /**
- * One coalesced enqueue, run after `pg_advisory_xact_lock` on the key, in the
+ * One coalesced enqueue, run after `pg_advisory_xact_lock` on the session, in the
  * same transaction. $1 message, $2 delay seconds, $3 stage, $4 org, $5
  * workspace, $6 harness, $7 session, $8 machine, $9 revision, $10 manifest key.
  *
- * - `pending`: this key's jobs that were never delivered and are not in flight:
+ * - `stored`: this key's jobs that were never delivered and are not in flight:
  *   not dead-lettered, no attempt counted, and either unleased or under a lease
  *   that has expired (a claim that never started). A job under a live lease, or
- *   one retrying after a delivery, is never touched. Rows another transaction is
- *   claiming right now are skipped (SKIP LOCKED): the message is then inserted.
- * - `covered`: one of them already carries this revision of this manifest key,
- *   or a newer revision: nothing is written (that job reads at least as much).
- * - otherwise the job first in claim order (visible_at, id) is replaced: it is
- *   deleted and this message inserted with its visible_at (the queue position
- *   is kept; the enqueue time, id, trace id, work key and context are the new
- *   message's). Deleting also fences an expired claim: its start and settle
- *   match on the job id, which no longer exists.
- * - no pending job: the message is inserted, exactly as the plain INSERT would.
+ *   one retrying after a delivery, is never touched.
+ * - `eligible`: of those, only rows that pass exactly what `coalesceIdentity`
+ *   requires of an incoming message: the same stage in the message, a payload
+ *   object with a non-empty manifest key, not a deleted pointer, a context that
+ *   names this org, workspace, session and machine, payload ids that agree with
+ *   it wherever present, a harness on which payload and context agree, and a
+ *   safe-integer revision >= 0. Any other row (legacy, deleted, keyless,
+ *   self-contradictory) is neither coverage nor a replacement target: it stays
+ *   exactly as it is and the message is inserted beside it.
+ * - `covered`: an eligible row already carries this revision of this manifest
+ *   key, or a newer revision: nothing is written (that job reads at least as
+ *   much).
+ * - otherwise the eligible job first in claim order (visible_at, id) is
+ *   replaced: it is deleted and this message inserted with its visible_at (the
+ *   queue position is kept; the enqueue time, id, trace id, work key and
+ *   context are the new message's). The DELETE re-checks the not-in-flight
+ *   condition on the row's latest version (READ COMMITTED re-evaluation), so a
+ *   job a consumer claims or starts meanwhile is never deleted: the message is
+ *   then inserted beside it. Deleting also fences an expired claim: its start
+ *   and settle match on the job id, which no longer exists.
+ * - no eligible job: the message is inserted, exactly as the plain INSERT would.
+ *
+ * No row lock (FOR UPDATE would need UPDATE privilege): producers are serialized
+ * by the advisory lock, consumers by the DELETE's re-check. The statement needs
+ * exactly SELECT, INSERT and DELETE on the table (`COALESCE_PRIVILEGE_SQL`).
  */
 function coalesceSql(jobs: string) {
-  return `WITH pending AS (
-           SELECT id, visible_at, (message->'revision')::numeric AS revision,
-                  message#>>'{payload,manifestKey}' AS manifest_key
+  return `WITH stored AS (
+           SELECT id, visible_at, message
              FROM ${jobs}
-            WHERE stage = $3 AND org_id = $4
-              AND workspace_id = $5 AND coalesce(message#>>'{payload,workspaceId}', workspace_id) = $5
-              AND session_id = $7 AND coalesce(message#>>'{payload,sessionId}', session_id) = $7
-              AND machine_id = $8 AND coalesce(message#>>'{payload,machineId}', machine_id) = $8
-              AND coalesce(message#>>'{payload,harness}', message#>>'{ctx,harness}') = $6
+            WHERE stage = $3 AND org_id = $4 AND workspace_id = $5
+              AND session_id = $7 AND machine_id = $8
               AND NOT dlq AND attempts = 0
               AND (lease_id IS NULL OR visible_at <= now())
-              AND jsonb_typeof(message->'revision') = 'number'
-            FOR UPDATE SKIP LOCKED
+         ), keyed AS (
+           SELECT id, visible_at,
+                  CASE WHEN jsonb_typeof(message->'revision') = 'number'
+                       THEN (message->'revision')::numeric END AS revision,
+                  message#>>'{payload,manifestKey}' AS manifest_key
+             FROM stored
+            WHERE message->>'stage' = $3
+              AND jsonb_typeof(message->'payload') = 'object'
+              AND jsonb_typeof(message#>'{payload,manifestKey}') = 'string'
+              AND message#>>'{payload,manifestKey}' <> ''
+              AND message#>'{payload,deleted}' IS DISTINCT FROM 'true'::jsonb
+              AND message#>'{ctx,orgId}' = to_jsonb($4::text)
+              AND message#>'{ctx,workspaceId}' = to_jsonb($5::text)
+              AND message#>'{ctx,sessionId}' = to_jsonb($7::text)
+              AND message#>'{ctx,machineId}' = to_jsonb($8::text)
+              AND (message#>'{payload,workspaceId}' IS NULL OR message#>'{payload,workspaceId}' = to_jsonb($5::text))
+              AND (message#>'{payload,sessionId}' IS NULL OR message#>'{payload,sessionId}' = to_jsonb($7::text))
+              AND (message#>'{payload,machineId}' IS NULL OR message#>'{payload,machineId}' = to_jsonb($8::text))
+              AND (message#>'{payload,harness}' IS NULL OR message#>'{ctx,harness}' IS NULL
+                   OR message#>'{payload,harness}' = message#>'{ctx,harness}')
+              AND coalesce(message#>'{payload,harness}', message#>'{ctx,harness}') = to_jsonb($6::text)
+         ), eligible AS (
+           SELECT id, visible_at, revision, manifest_key FROM keyed
+            WHERE revision >= 0 AND revision = trunc(revision) AND revision <= 9007199254740991
          ), covered AS (
-           SELECT 1 FROM pending
+           SELECT 1 FROM eligible
             WHERE revision > $9::bigint OR (revision = $9::bigint AND manifest_key = $10)
             LIMIT 1
          ), target AS (
-           SELECT id, visible_at FROM pending
+           SELECT id, visible_at FROM eligible
             WHERE NOT EXISTS (SELECT 1 FROM covered)
             ORDER BY visible_at, id
             LIMIT 1
          ), replaced AS (
-           DELETE FROM ${jobs} AS j USING target WHERE j.id = target.id
+           DELETE FROM ${jobs} AS j USING target
+            WHERE j.id = target.id
+              AND NOT j.dlq AND j.attempts = 0
+              AND (j.lease_id IS NULL OR j.visible_at <= now())
            RETURNING target.visible_at
          ), inserted AS (
            INSERT INTO ${jobs} (stage, work_key, trace_id, org_id, workspace_id,
@@ -306,6 +343,27 @@ function coalesceSql(jobs: string) {
          )
          SELECT (SELECT count(*) FROM replaced)::integer AS replaced,
                 (SELECT count(*) FROM inserted)::integer AS inserted`;
+}
+
+/** The table privileges `coalesceSql` executes with, all required at table level: nothing more, nothing less. */
+export const COALESCE_TABLE_PRIVILEGES = ["SELECT", "INSERT", "DELETE"] as const;
+
+/**
+ * Whether the connecting role holds everything `coalesceSql` needs: USAGE on
+ * the schema ($1) and table-level SELECT, INSERT and DELETE on the queue table
+ * ($2). A column-level grant does not count (the probe then says no, and the
+ * caller keeps the plain INSERT). Constants plus two name parameters.
+ */
+export const COALESCE_PRIVILEGE_SQL = `SELECT has_schema_privilege($1::text, 'USAGE')
+          AND has_table_privilege($2::text, 'SELECT')
+          AND has_table_privilege($2::text, 'INSERT')
+          AND has_table_privilege($2::text, 'DELETE') AS ok`;
+
+/** Runs `COALESCE_PRIVILEGE_SQL` for this queue's table; true only for an explicit true. Throws what the query throws. */
+export async function postgresCoalescePrivileged(sql: SqlExecutor, options: PostgresQueueOptions = {}): Promise<boolean> {
+  const jobs = table(options);
+  const { rows } = await sql.query<{ ok: unknown }>(COALESCE_PRIVILEGE_SQL, [jobs.split(".")[0], jobs]);
+  return rows[0]?.ok === true;
 }
 
 export interface PostgresConsumerOptions extends PostgresQueueOptions {

@@ -426,10 +426,7 @@ export function earlyStaleSkipFromEnv(env: NodeJS.ProcessEnv = process.env): boo
 export const SUPERSEDED_BEFORE_READ = "superseded_before_read";
 export const POINTER_DELETED_BEFORE_READ = "pointer_deleted_before_read";
 
-/**
- * One primary-key read of the session's index row and this kind's summary row, by the identity the
- * session index keyed the row by (hoopdb/index.ts: the pointer's field, else the context's).
- */
+/** One primary-key read of the session's index row and this kind's summary row. */
 const EARLY_STALE_SQL = `SELECT i.revision::text AS index_revision, (i.deleted_at IS NOT NULL) AS index_deleted,
           s.revision::text AS summary_revision
      FROM (SELECT 1) AS one
@@ -438,16 +435,39 @@ const EARLY_STALE_SQL = `SELECT i.revision::text AS index_revision, (i.deleted_a
      LEFT JOIN sessions.session_summaries AS s
        ON s.org_id = $1 AND s.workspace_id = $2 AND s.harness = $3 AND s.session_id = $4 AND s.machine_id = $5 AND s.kind = $6`;
 
+const idPart = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value !== "unknown";
+
+/**
+ * The session identity the early check may key by, or null: every part present in BOTH the pointer and the
+ * context (as every fan-out and sweep message carries them), non-empty, not the index's "unknown" placeholder,
+ * and equal on both sides. Any missing or contradictory part means the delivery falls through to the normal
+ * handler, which takes its identity from the manifest it reads.
+ */
+function agreedIdentity(message: StageMessage, pointer: RawPointer): string[] | null {
+  const ctx = message.ctx;
+  if (!idPart(ctx.orgId)) return null;
+  const pairs: [unknown, unknown][] = [
+    [pointer.workspaceId, ctx.workspaceId],
+    [pointer.harness, ctx.harness],
+    [pointer.sessionId, ctx.sessionId],
+    [pointer.machineId, ctx.machineId],
+  ];
+  if (!pairs.every(([p, c]) => idPart(p) && idPart(c) && p === c)) return null;
+  return [ctx.orgId, ...pairs.map(([p]) => p as string)];
+}
+
 /**
  * BOB_COSTAS_EARLY_STALE_SKIP: whether this delivery is already superseded, decided before anything is read.
- * Skips only on positive evidence, for the same (org, workspace, harness, session, machine):
+ * Skips only on positive evidence, and only when the session's index row exists for the agreed identity
+ * (org, workspace, harness, session, machine):
  *  - the index row holds a revision strictly newer than the job's (that revision's own fan-out carries it), or
  *  - the index row is a tombstone at or past the job's revision (the manifest it named was deleted), or
  *  - this kind's summary row holds a revision strictly newer than the job's (the pre-read `stale_revision`).
  * An equal summary revision is never skipped here: the delivery may still have to re-encrypt after a key
  * rotation, move the object beside a moved manifest, re-read after a cleared failure (notCurrentContent),
- * reconcile the directory projection or run a regeneration. A job without a safe-integer revision or a full
- * identity, or with no index row, proceeds exactly as before.
+ * reconcile the directory projection or run a regeneration. A job without a safe-integer revision, without an
+ * agreed identity (agreedIdentity), or whose session has no index row (an orphan summary row included)
+ * proceeds exactly as before.
  */
 async function earlyStaleSkip(
   db: HoopDb,
@@ -457,24 +477,20 @@ async function earlyStaleSkip(
 ): Promise<{ status: "skipped"; reason: string } | null> {
   const revision = message.revision;
   if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1) return null;
-  const pk = [
-    message.ctx.orgId,
-    pointer.workspaceId ?? message.ctx.workspaceId,
-    pointer.harness ?? message.ctx.harness,
-    pointer.sessionId ?? message.ctx.sessionId,
-    pointer.machineId ?? message.ctx.machineId,
-  ];
-  if (!pk.every((v) => typeof v === "string" && v.length > 0 && v !== "unknown")) return null;
+  const pk = agreedIdentity(message, pointer);
+  if (!pk) return null;
   const row = (
     await db.query<{ index_revision: string | null; index_deleted: boolean | null; summary_revision: string | null }>(
       EARLY_STALE_SQL,
       [...pk, kind],
     )
   ).rows[0];
-  if (!row) return null;
-  const indexRevision = row.index_revision === null ? undefined : Number(row.index_revision);
-  if (indexRevision !== undefined && indexRevision > revision) return { status: "skipped", reason: SUPERSEDED_BEFORE_READ };
-  if (indexRevision !== undefined && row.index_deleted === true && indexRevision >= revision)
+  // No index row: no evidence about the session at all (a summary row alone is an orphan); fall through.
+  if (!row || row.index_revision === null) return null;
+  const indexRevision = Number(row.index_revision);
+  if (!Number.isSafeInteger(indexRevision)) return null;
+  if (indexRevision > revision) return { status: "skipped", reason: SUPERSEDED_BEFORE_READ };
+  if (row.index_deleted === true && indexRevision >= revision)
     return { status: "skipped", reason: POINTER_DELETED_BEFORE_READ };
   if (row.summary_revision !== null && Number(row.summary_revision) > revision)
     return { status: "skipped", reason: SUPERSEDED_BEFORE_READ };

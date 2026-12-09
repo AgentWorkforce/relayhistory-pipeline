@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { postgresPipelineQueue, uuidv7, type SqlExecutor, type StageMessage } from "../src/lib/pipeline/index.js";
+import { postgresCoalescePrivileged, postgresPipelineQueue, uuidv7, type SqlExecutor, type StageMessage } from "../src/lib/pipeline/index.js";
 
 // SUMMARY_ENQUEUE_COALESCE on a real PostgreSQL server, where producers really run concurrently
 // (PGlite has one connection). Skipped unless SUMMARY_COALESCE_PG_URL names a disposable loopback
@@ -57,12 +57,23 @@ if (!url) {
         client.release();
       }
     };
+    // Restricted roles for the privilege cases: cluster-wide, so uniquely named per database and dropped with it.
+    const roles: string[] = [];
+    const role = async (suffix: string, grants: string) => {
+      const r = `${name}_${suffix}`;
+      await pool.query(`CREATE ROLE "${r}" NOLOGIN`);
+      roles.push(r);
+      await pool.query(`GRANT USAGE ON SCHEMA sessions TO "${r}"; ${grants.replaceAll("$ROLE", `"${r}"`)}`);
+      return r;
+    };
     return {
       pool,
       transact,
+      role,
       dispose: async () => {
         await pool.end();
         await admin.query(`DROP DATABASE IF EXISTS "${name}"`);
+        for (const r of roles) await admin.query(`DROP ROLE IF EXISTS "${r}"`);
         await admin.end();
       },
     };
@@ -140,6 +151,53 @@ if (!url) {
         expect(pending.length).toBeLessThanOrEqual(1);
         // The newest revision is never lost: it is pending, or a consumer already holds it.
         expect(rows.some((r) => r.message.revision === top)).toBe(true);
+      } finally {
+        await dispose();
+      }
+    }, 60_000);
+
+    it("restricted roles: the probe admits exactly the executable grants; every other role falls back and its publication commits", async () => {
+      const { pool, transact, role, dispose } = await disposable();
+      try {
+        // The publication's own write, so a commit (or an abort) of the whole transaction is observable.
+        await pool.query("CREATE TABLE sessions.publication_marker (role text NOT NULL, revision integer NOT NULL)");
+        const marker = "GRANT INSERT ON sessions.publication_marker TO $ROLE;";
+        const cases = [
+          // [suffix, grants, coalesces]
+          ["insert_only", "GRANT INSERT ON sessions.pipeline_jobs TO $ROLE;", false],
+          ["exact", "GRANT SELECT, INSERT, DELETE ON sessions.pipeline_jobs TO $ROLE;", true],
+          ["no_delete", "GRANT SELECT, INSERT, UPDATE ON sessions.pipeline_jobs TO $ROLE;", false],
+          ["no_select", "GRANT INSERT, DELETE ON sessions.pipeline_jobs TO $ROLE;", false],
+          ["column_select", "GRANT INSERT, DELETE ON sessions.pipeline_jobs TO $ROLE; GRANT SELECT (id, stage) ON sessions.pipeline_jobs TO $ROLE;", false],
+        ] as const;
+        for (const [suffix, grants, coalesces] of cases) {
+          const r = await role(suffix, `${grants} ${marker}`);
+          const session = `sess-${suffix}`;
+          // Two publications for one session, each as the producer runs it: probe, then the fan-out queue it allows.
+          for (const revision of [1, 2])
+            await transact(async (tx) => {
+              await tx.query(`SET LOCAL ROLE "${r}"`);
+              await tx.query("INSERT INTO sessions.publication_marker VALUES ($1, $2)", [suffix, revision]);
+              const ok = await postgresCoalescePrivileged(tx);
+              expect(ok, suffix).toBe(coalesces);
+              const queue = ok ? postgresPipelineQueue(tx, { coalesceSummaries: true }) : postgresPipelineQueue(tx);
+              await queue.send(summary("summary-short", revision, session));
+            });
+          expect((await pool.query("SELECT count(*)::int AS n FROM sessions.publication_marker WHERE role = $1", [suffix])).rows, suffix)
+            .toEqual([{ n: 2 }]);
+          const { rows } = await pool.query<{ revision: number }>(
+            "SELECT (message->>'revision')::int AS revision FROM sessions.pipeline_jobs WHERE session_id = $1 ORDER BY id", [session]);
+          expect(rows.map((x) => x.revision), suffix).toEqual(coalesces ? [2] : [1, 2]);
+        }
+        // Control: forcing the statement on a role the probe refused aborts the whole publication (42501), which is
+        // exactly what the probe prevents.
+        const insertOnly = `${(await pool.query<{ n: string }>("SELECT current_database() AS n")).rows[0]!.n}_insert_only`;
+        await expect(transact(async (tx) => {
+          await tx.query(`SET LOCAL ROLE "${insertOnly}"`);
+          await tx.query("INSERT INTO sessions.publication_marker VALUES ('forced', 1)");
+          await postgresPipelineQueue(tx, { coalesceSummaries: true }).send(summary("summary-short", 1, "sess-forced"));
+        })).rejects.toMatchObject({ code: "42501" });
+        expect((await pool.query("SELECT count(*)::int AS n FROM sessions.publication_marker WHERE role = 'forced'")).rows).toEqual([{ n: 0 }]);
       } finally {
         await dispose();
       }

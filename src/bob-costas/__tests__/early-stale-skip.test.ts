@@ -66,13 +66,16 @@ const manifest = (revision: number) => ({
 });
 
 /** A fan-out message for `revision` (hoopdb/index.ts: ctx and pointer both carry the session identity). */
-const job = (revision: number | undefined) => ({
+const job = (
+  revision: number | undefined,
+  over: { ctx?: Record<string, unknown>; payload?: Record<string, unknown> } = {},
+) => ({
   v: 1,
   stage: "summary-long",
-  ctx: { traceId: TRACE, orgId: PK.org, workspaceId: PK.ws, sessionId: PK.session, machineId: PK.machine, harness: PK.harness },
+  ctx: { traceId: TRACE, orgId: PK.org, workspaceId: PK.ws, sessionId: PK.session, machineId: PK.machine, harness: PK.harness, ...over.ctx },
   workKey: `k@${revision}`,
   ...(revision === undefined ? {} : { revision }),
-  payload: { traceId: TRACE, workspaceId: PK.ws, machineId: PK.machine, harness: PK.harness, sessionId: PK.session, manifestKey: "k" },
+  payload: { traceId: TRACE, workspaceId: PK.ws, machineId: PK.machine, harness: PK.harness, sessionId: PK.session, manifestKey: "k", ...over.payload },
 }) as never;
 const recorder = { log: { info() {} } } as never;
 
@@ -128,12 +131,12 @@ describe("BOB_COSTAS_EARLY_STALE_SKIP", () => {
     expect((await pg.query("SELECT revision::int AS revision, status FROM sessions.session_summaries")).rows).toEqual([{ revision: 3, status: "ready" }]);
   });
 
-  it("a newer published summary of this kind skips before any read; an equal one still proceeds", async () => {
+  it("a newer published summary of this kind skips before any read when the index row exists; an equal one still proceeds", async () => {
     const { pg, db } = await setup();
-    await indexRow(pg, 3);
-    const first = await deps(db, 3, true);
+    // The index row exists but is not newer than the job (2); the summary row is (3).
+    await indexRow(pg, 2);
+    const first = await deps(db, 3, false);
     await bobCostasHandler("long", first.d)(job(3), recorder);
-    // The index row still says 3 (no newer revision indexed), the summary says 3: a job for 2 is superseded.
     const stale = await deps(db, 3, true);
     expect(await bobCostasHandler("long", stale.d)(job(2), recorder)).toEqual({ status: "skipped", reason: SUPERSEDED_BEFORE_READ });
     expect(stale.calls).toEqual(none);
@@ -142,6 +145,40 @@ describe("BOB_COSTAS_EARLY_STALE_SKIP", () => {
     expect(await bobCostasHandler("long", equal.d)(job(3), recorder)).toEqual({ status: "skipped", reason: "summary_current" });
     expect(equal.calls.manifest).toBe(1);
   });
+
+  it("an orphan summary (a newer summary row but no index row) never skips early: the handler reads as today", async () => {
+    const { pg, db } = await setup();
+    const first = await deps(db, 3, false);
+    await bobCostasHandler("long", first.d)(job(3), recorder);
+    expect((await pg.query("SELECT count(*)::int AS n FROM sessions.session_index")).rows).toEqual([{ n: 0 }]);
+    const orphan = await deps(db, 3, true);
+    const result = await bobCostasHandler("long", orphan.d)(job(2), recorder);
+    expect(result).not.toEqual({ status: "skipped", reason: SUPERSEDED_BEFORE_READ });
+    expect(orphan.calls.manifest).toBe(1);
+  });
+
+  it("never skips when the pointer and the context disagree on, or lack, any part of the identity", async () => {
+    const controls: [string, Parameters<typeof job>[1]][] = [
+      ["payload machine contradicts context", { payload: { machineId: "m-other" } }],
+      ["context machine contradicts payload", { ctx: { machineId: "m-other" } }],
+      ["payload session contradicts context", { payload: { sessionId: "s-other" } }],
+      ["context harness contradicts payload", { ctx: { harness: "codex" } }],
+      ["payload workspace contradicts context", { payload: { workspaceId: "w-other" } }],
+      ["context has no harness", { ctx: { harness: undefined } }],
+      ["payload has no session", { payload: { sessionId: undefined } }],
+      ["placeholder identity", { ctx: { machineId: "unknown" }, payload: { machineId: "unknown" } }],
+    ];
+    for (const [name, over] of controls) {
+      const { pg, db } = await setup();
+      // A newer index row for the canonical identity AND for the contradicting one: either would skip if keyed.
+      await indexRow(pg, 9);
+      await indexRow(pg, 9, { machine: "m-other" });
+      const { d, calls } = await deps(db, 2, true);
+      const result = await bobCostasHandler("long", d)(job(2, over), recorder);
+      expect(result, name).not.toEqual({ status: "skipped", reason: SUPERSEDED_BEFORE_READ });
+      expect(calls.manifest, name).toBe(1);
+    }
+  }, 60_000);
 
   it("a tombstoned pointer at the job's revision skips before any read", async () => {
     const { pg, db } = await setup();

@@ -7,11 +7,13 @@
  * indexer) passes `publication`.
  *
  * Read on the ingest path, so a bad value never stops ingest: `on` turns it on; unset, empty or
- * `off` leaves it off; anything else leaves it off and logs once. A role without SELECT, INSERT and
- * DELETE on sessions.pipeline_jobs (search_consumer_runtime is INSERT-only) keeps the plain INSERT
- * and logs once: the coalescing statement would otherwise fail every publication with 42501.
+ * `off` leaves it off; anything else leaves it off and logs once. A role without exactly what the
+ * coalescing statement executes with (USAGE on the schema and table-level SELECT, INSERT and DELETE on
+ * sessions.pipeline_jobs; search_consumer_runtime is INSERT-only) keeps the plain INSERT and logs once:
+ * the statement would otherwise fail every publication with 42501.
  */
 import { log } from "../shared/log.ts";
+import { COALESCE_PRIVILEGE_SQL, postgresCoalescePrivileged, type SqlExecutor } from "@rhc/lib/pipeline/queue.ts";
 
 export const SUMMARY_ENQUEUE_COALESCE_VAR = "SUMMARY_ENQUEUE_COALESCE";
 
@@ -26,12 +28,10 @@ export function summaryEnqueueCoalesceFromEnv(env: NodeJS.ProcessEnv = process.e
   return false;
 }
 
-/** The queue privileges the coalescing statement needs, for the connecting role. Constants only. */
-export const COALESCE_PRIVILEGE_SQL = `SELECT has_table_privilege('sessions.pipeline_jobs', 'SELECT')
-          AND has_table_privilege('sessions.pipeline_jobs', 'INSERT')
-          AND has_table_privilege('sessions.pipeline_jobs', 'DELETE') AS ok`;
+/** The probe of exactly what the coalescing statement executes with (queue.ts COALESCE_PRIVILEGE_SQL). */
+export { COALESCE_PRIVILEGE_SQL };
 
-type Probe = { query: (text: string) => Promise<{ rows: { ok?: unknown }[] }> };
+type Probe = Pick<SqlExecutor, "query">;
 const verdicts = new WeakMap<object, Promise<boolean>>();
 
 /**
@@ -41,9 +41,8 @@ const verdicts = new WeakMap<object, Promise<boolean>>();
 export async function coalescePrivileged(owner: object, db: Probe): Promise<boolean> {
   const known = verdicts.get(owner);
   if (known) return known;
-  const probe = db.query(COALESCE_PRIVILEGE_SQL).then(
-    ({ rows }) => {
-      const ok = rows[0]?.ok === true;
+  const probe = postgresCoalescePrivileged(db).then(
+    (ok) => {
       if (!ok) log.warn("summary enqueue coalesce off", { stage: "session-indexed", reason: "queue_privilege_missing" });
       else log.info("summary enqueue coalesce on", { stage: "session-indexed", state: "on" });
       return ok;
