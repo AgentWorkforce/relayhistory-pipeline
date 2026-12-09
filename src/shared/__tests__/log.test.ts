@@ -121,6 +121,23 @@ describe("telemetry allowlist", () => {
     expect(sanitizeLogField("store_status", "503 SlowDown on 96bulls/key")).toBeUndefined();
   });
 
+  test("the search-jobs run counters (job_failed, catch_up_*) are bounded integers only", () => {
+    for (const f of ["job_failed", "catch_up_visited", "catch_up_enqueued", "catch_up_skipped"]) {
+      expect(ALLOWED_LOG_FIELDS.has(f)).toBe(true);
+      expect(BOUNDED_COUNT_FIELDS.get(f)).toBe(1_000_000);
+      expect(sanitizeLogField(f, 0)).toBe(0);
+      expect(sanitizeLogField(f, 500)).toBe(500);
+      expect(sanitizeLogField(f, Number.MAX_SAFE_INTEGER)).toBe(1_000_000);
+      for (const bad of ["7", "org_123", "0195f3a2-0000-7000-8000-000000000001", -1, 1.5, Number.NaN, Infinity, null, true, {}, [3]]) expect(sanitizeLogField(f, bad)).toBeUndefined();
+    }
+    // A neighbouring name off the allowlist is still dropped, whatever its value.
+    for (const unknown of ["catch_up_cursor", "catch_up_session_id", "job_failed_id"]) expect(sanitizeLogField(unknown, 3)).toBeUndefined();
+    const line = JSON.parse(logLine("info", "search jobs run", { stage: "search-index", job_failed: 2, catch_up_visited: 50, catch_up_enqueued: 7, catch_up_skipped: "43", catch_up_cursor: "s-1" }));
+    expect(line).toMatchObject({ job_failed: 2, catch_up_visited: 50, catch_up_enqueued: 7 });
+    expect(Object.hasOwn(line, "catch_up_skipped")).toBe(false);
+    expect(Object.hasOwn(line, "catch_up_cursor")).toBe(false);
+  });
+
   test("age_ms (the in-flight lease line's oldest holder age) is a bounded integer only", () => {
     expect(ALLOWED_LOG_FIELDS.has("age_ms")).toBe(true);
     expect(BOUNDED_COUNT_FIELDS.get("age_ms")).toBe(3_600_000);
