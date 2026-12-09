@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { bucketNotificationConfiguration, sessionPipelineNames } from "../session-pipeline.ts";
 import {
   assertTranscriptStoreInputs, srvWriterObjects, transcriptBucketPolicy, transcriptKeyPolicy,
-  transcriptReaderPolicy, transcriptSrvWriterPolicy, transcriptWriterPolicy,
+  transcriptLifecycleRules, transcriptReaderPolicy, transcriptSrvWriterPolicy, transcriptWriterPolicy,
   TRANSCRIPT_ACCOUNT_ID, TRANSCRIPT_REGION, TRANSCRIPT_STAGE,
 } from "../transcript-store.ts";
 import {
@@ -261,6 +261,10 @@ describe("flag off renders the stack byte-identical", () => {
       expect(queue.redrivePolicy.maxReceiveCount).toBeGreaterThan(0);
       expect(queue.redrivePolicy.deadLetterTargetArn).toBe(u.dlqArn);
       expect(byName("upload-admission-dlq").messageRetentionPeriod).toBe("14 days");
+      // The inbox prefix expires (decision 0004): the bucket-wide rules as off, then the inbox rule, last.
+      expect(byName("transcripts").lifecycleRules).toEqual(transcriptLifecycleRules({ uploadInbox: true }));
+      expect(JSON.parse(renders[scenario]!.absent).resources.find((r: any) => r.name === "transcripts").props.lifecycleRules).toEqual(transcriptLifecycleRules());
+      expect(byName("transcripts").lifecycleRules.at(-1)).toMatchObject({ ID: "expire-upload-inbox", Filter: { Prefix: "96bulls/.upload-inbox/" }, Expiration: { Days: 16 } });
       const dlqAlarm = byName("upload-admission-dlq-alarm");
       expect(dlqAlarm.Dimensions).toEqual([{ Name: "QueueName", Value: u.dlq }]);
       expect(dlqAlarm.MetricName).toBe("ApproximateNumberOfMessagesVisible");

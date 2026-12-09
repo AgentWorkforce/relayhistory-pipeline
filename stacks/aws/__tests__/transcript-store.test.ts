@@ -48,6 +48,20 @@ import {
   trailLogBucketPolicy,
   userArn,
 } from "../transcript-store.ts";
+import {
+  UPLOAD_ADMISSION_DLQ_RETENTION,
+  UPLOAD_ADMISSION_MAX_RECEIVE_COUNT,
+  UPLOAD_ADMISSION_VISIBILITY_TIMEOUT_SECONDS,
+  UPLOAD_INBOX_ABORT_INCOMPLETE_UPLOAD_DAYS,
+  UPLOAD_INBOX_EXPIRATION_DAYS,
+  UPLOAD_INBOX_LIFECYCLE_RULE_ID,
+  UPLOAD_INBOX_NONCURRENT_DAYS,
+  UPLOAD_INBOX_PREFIX,
+  assertUploadInboxExpiryCoversRedrive,
+  uploadInboxLifecycleRule,
+  uploadInboxLongestReadHours,
+  uploadInboxObjects,
+} from "../upload-inbox.ts";
 
 const STAGE = "aws-sessions-prod";
 const ACCOUNT = "941433935742";
@@ -209,6 +223,65 @@ describe("transcript store: lifecycle fits the K-45 erasure SLA", () => {
     expect((a.AbortIncompleteMultipartUpload!.DaysAfterInitiation + 1) * 24).toBeLessThanOrEqual(ERASURE_SLA_HOURS);
     expect(ABORT_INCOMPLETE_UPLOAD_DAYS).toBe(1);
     expect(rules.find((x) => x.Expiration?.ExpiredObjectDeleteMarker)?.Status).toBe("Enabled");
+  });
+
+  it("the three bucket-wide rules are unchanged, and unchanged without the upload inbox", () => {
+    const base = [
+      { ID: "expire-noncurrent-versions", Status: "Enabled", Filter: { Prefix: "" }, NoncurrentVersionExpiration: { NoncurrentDays: 1 } },
+      { ID: "remove-expired-delete-markers", Status: "Enabled", Filter: { Prefix: "" }, Expiration: { ExpiredObjectDeleteMarker: true } },
+      { ID: "abort-incomplete-uploads", Status: "Enabled", Filter: { Prefix: "" }, AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 } },
+    ];
+    expect(transcriptLifecycleRules()).toEqual(base);
+    expect(transcriptLifecycleRules({})).toEqual(base);
+    expect(transcriptLifecycleRules({ uploadInbox: false })).toEqual(base);
+    expect(JSON.stringify(transcriptLifecycleRules())).not.toContain(".upload-inbox");
+    // With the upload inbox: the same three, in place, then the inbox rule last.
+    expect(transcriptLifecycleRules({ uploadInbox: true }).slice(0, 3)).toEqual(base);
+  });
+
+  it("with the upload inbox: one more rule, the inbox prefix only, current 16 d, noncurrent 1 d, multipart 1 d", () => {
+    const all = transcriptLifecycleRules({ uploadInbox: true });
+    expect(all).toHaveLength(4);
+    expect(all[3]).toEqual({
+      ID: "expire-upload-inbox",
+      Status: "Enabled",
+      Filter: { Prefix: "96bulls/.upload-inbox/" },
+      Expiration: { Days: 16 },
+      NoncurrentVersionExpiration: { NoncurrentDays: 1 },
+      AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 },
+    });
+    expect(all[3]).toEqual(uploadInboxLifecycleRule());
+    expect(UPLOAD_INBOX_LIFECYCLE_RULE_ID).toBe("expire-upload-inbox");
+    // The prefix is the desktop's write prefix exactly (the role's and the notification's), slash-terminated so it
+    // never reaches a sibling such as the admission inbox, where the per-upload status objects live.
+    expect(all[3]!.Filter.Prefix).toBe(UPLOAD_INBOX_PREFIX);
+    expect(uploadInboxObjects(n.bucketArn)).toBe(`${n.bucketArn}/${UPLOAD_INBOX_PREFIX}*`);
+    expect(UPLOAD_INBOX_PREFIX.endsWith("/")).toBe(true);
+    for (const other of ["96bulls/.admission-inbox/o/v1/ws=w/m=srv_u/u=x.json", "96bulls/.upload-inbox-x/o", "96bulls/o/v1/ws=w/manifest.json"])
+      expect(other.startsWith(all[3]!.Filter.Prefix)).toBe(false);
+    // Expired delete markers: removed by the bucket-wide rule (S3 refuses ExpiredObjectDeleteMarker beside Days).
+    expect(all[3]!.Expiration).not.toHaveProperty("ExpiredObjectDeleteMarker");
+    expect(all.find((r) => r.Expiration && "ExpiredObjectDeleteMarker" in r.Expiration)?.Filter).toEqual({ Prefix: "" });
+    // S3 minimums; an inbox version a consumer deleted is purged as fast as bucket-wide (K-45 48 h).
+    expect(UPLOAD_INBOX_NONCURRENT_DAYS).toBe(1);
+    expect(UPLOAD_INBOX_ABORT_INCOMPLETE_UPLOAD_DAYS).toBe(1);
+    expect((UPLOAD_INBOX_NONCURRENT_DAYS + 1) * 24).toBeLessThanOrEqual(ERASURE_SLA_HOURS);
+  });
+
+  it("the inbox expiry outlives the DLQ retention plus one last-moment redrive, with the shortest whole-day value", () => {
+    // Standard queue: a dead-lettered message keeps its original enqueue time, so it expires 14 d after the event.
+    expect(UPLOAD_ADMISSION_DLQ_RETENTION).toBe("14 days");
+    // One redrive: the move task (at most 36 h), then 8 receives one 30 min visibility timeout apart.
+    expect(UPLOAD_ADMISSION_MAX_RECEIVE_COUNT * UPLOAD_ADMISSION_VISIBILITY_TIMEOUT_SECONDS).toBe(4 * 3600);
+    expect(uploadInboxLongestReadHours()).toBe(14 * 24 + 36 + 4);
+    expect(UPLOAD_INBOX_EXPIRATION_DAYS * 24).toBeGreaterThan(uploadInboxLongestReadHours());
+    expect(() => assertUploadInboxExpiryCoversRedrive()).not.toThrow();
+    // 15 days would not cover it: 16 is the shortest safe whole-day value with these queue settings.
+    expect(() => assertUploadInboxExpiryCoversRedrive(UPLOAD_INBOX_EXPIRATION_DAYS - 1)).toThrow(/must outlive the DLQ retention plus one redrive/);
+    expect(() => assertUploadInboxExpiryCoversRedrive(16.5)).toThrow(/must outlive/);
+    // The privacy bound for a never-promoted object: due 16 d after its PUT, rounded up to 00:00 UTC (< 17 d), then the
+    // noncurrent copy 1 d after that, rounded up again (< 2 d): under 19 days at rest, plus S3's asynchronous lag.
+    expect((UPLOAD_INBOX_EXPIRATION_DAYS + 1) + (UPLOAD_INBOX_NONCURRENT_DAYS + 1)).toBe(19);
   });
 
   it("access logs expire and their noncurrent versions too", () => {

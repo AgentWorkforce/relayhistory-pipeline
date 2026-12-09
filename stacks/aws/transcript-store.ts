@@ -60,8 +60,11 @@
  *                              container, the upload-admission queue + DLQ + mapping + alarms, the consumer's
  *                              bucket and key grants, and the inbox wall (bucket-policy Deny `s3:*` on the
  *                              inbox for everyone but the consumer, the upload role and the eraser; identity
- *                              Deny on the writer, reader and srv-writer). The plan contract accepts it only as
- *                              its own "upload inbox rollout" / "upload inbox update" phase.
+ *                              Deny on the writer, reader and srv-writer), and the bucket's `expire-upload-inbox`
+ *                              lifecycle rule (inbox objects after 16 days, uploadInboxLifecycleRule). The plan
+ *                              contract accepts it only as its own "upload inbox rollout" / "upload inbox update"
+ *                              phase; the lifecycle rule added to a stage that already has the inbox is its own
+ *                              "upload inbox lifecycle" phase.
  *
  * Cross-account sessions worker (decision 0007; stacks/aws/cross-account-worker-policy.ts), default OFF:
  *
@@ -158,6 +161,8 @@ import {
   uploadInboxKeyStatements,
   uploadInboxNames,
   uploadInboxObjects,
+  uploadInboxLifecycleRule,
+  UPLOAD_INBOX_LIFECYCLE_RULE_ID,
   type UploadAdmissionInputs,
 } from "./upload-inbox.ts";
 import {
@@ -509,6 +514,7 @@ export type TranscriptStorePlanPhase =
   | "repo tag rename"
   | "upload inbox rollout"
   | "upload inbox update"
+  | "upload inbox lifecycle"
   | "cross-account worker grants"
   | "session analysis runner grants"
   | "rearm sweeper grants"
@@ -1120,6 +1126,9 @@ export function assertTranscriptStorePlanContract(planText: string, capture: Tra
   // The inbox bridge's wall entry and key statements (inboxBridgeUserArn) are added alone too.
   const inboxBridgePhase = inboxBridgeGrantsPhase(compact.operations, capture.detailedPlanText, refuse);
   if (inboxBridgePhase) return inboxBridgePhase;
+  // The inbox prefix's lifecycle rule: exactly as built, alone or inside the upload inbox rollout.
+  const lifecyclePhase = uploadInboxLifecyclePhase(compact.operations, capture.detailedPlanText, refuse);
+  if (lifecyclePhase) return lifecyclePhase;
   // The upload inbox (HISTORY_UPLOAD_DIRECT_INFRA=on) rolls out and updates alone.
   const uploadPhase = uploadInboxPhase(compact.operations, capture.detailedPlanText, capture.stateSnapshotText, refuse);
   if (uploadPhase) return uploadPhase;
@@ -1757,6 +1766,75 @@ const INBOX_BRIDGE_SID_PREFIX = "InboxBridge";
 const INBOX_BRIDGE_SID_LINE = /^ {2}[+-]\s+(?:- )?Sid:\s*InboxBridge/;
 /** Any stage's or account's bridge user in a list entry: the guard counts them all, the check then pins this stage's. */
 const INBOX_BRIDGE_ENTRY = /^\s*(?:[+-]\s+)?- arn:aws:iam::\d{12}:user\/96bulls-[a-z0-9-]+-inbox-bridge\s*$/;
+
+/**
+ * The upload inbox lifecycle phase (decision 0004; upload-inbox.ts uploadInboxLifecycleRule). The transcripts
+ * bucket's `lifecycleRules` gain the inbox rule (or move an earlier version of it to the current one): the planned
+ * rules must be exactly transcriptLifecycleRules({ uploadInbox: true }), and the live side exactly the three
+ * bucket-wide rules, in place, with at most an earlier inbox rule after them. Two shapes:
+ *
+ *   alone    everything else is noop and `lifecycleRules` is the only changed property of `transcripts`;
+ *   rollout  inside the upload inbox rollout (an upload resource is created): the lifecycle diff is checked here and
+ *            uploadInboxPhase judges the rest of the plan (the rollout already lets `transcripts` update).
+ *
+ * Never inside an upload inbox update, and removing the rule is never a phase (the planned side must carry it).
+ * Undefined when no changed line of the transcripts block names the inbox rule.
+ */
+function uploadInboxLifecyclePhase(operations: ReadonlyMap<string, string>, detailedPlanText: string, refuse: (why: string) => never): TranscriptStorePlanPhase | undefined {
+  if (operations.get("transcripts") !== "update") return undefined;
+  const block = planResourceBlock(detailedPlanText.split(/\r?\n/), "transcripts");
+  if (!block.some((l) => /^ {2}[+-] /.test(l) && l.includes(UPLOAD_INBOX_LIFECYCLE_RULE_ID))) return undefined;
+  const say = (why: string): never => refuse(`upload inbox lifecycle: ${why}`);
+  const live = changedProperties(block, "-", say), planned = changedProperties(block, "+", say);
+  const liveRules = live.properties.get("lifecycleRules"), plannedRules = planned.properties.get("lifecycleRules");
+  if (liveRules === undefined || plannedRules === undefined) return say("the detailed plan must show the lifecycleRules diff on both sides");
+  const render = (rules: unknown[], indent: number) => [`${" ".repeat(indent)}lifecycleRules:`, ...planYaml(rules, indent + 2)].join("\n");
+  const withInbox = transcriptLifecycleRules({ uploadInbox: true }), base = transcriptLifecycleRules();
+  if (unquoteYaml(plannedRules) !== render(withInbox, planned.indent))
+    say(`the planned lifecycle rules must be exactly the three bucket-wide rules and ${UPLOAD_INBOX_LIFECYCLE_RULE_ID} as built (removing or changing it otherwise is not a phase)`);
+  const liveText = unquoteYaml(liveRules);
+  if (liveText === render(withInbox, live.indent)) return undefined;
+  const baseText = render(base, live.indent);
+  // The live rules: the three bucket-wide ones, byte-identical and first, then nothing or one earlier inbox rule.
+  const item = `${" ".repeat(live.indent + 2)}- `;
+  const earlier = liveText.startsWith(`${baseText}\n`) ? liveText.slice(baseText.length + 1).split("\n") : undefined;
+  const earlierInbox = earlier !== undefined && earlier[0]!.startsWith(item) && earlier.slice(1).every((l) => !l.startsWith(item)) &&
+    earlier.some((l) => l.trim() === `ID: ${UPLOAD_INBOX_LIFECYCLE_RULE_ID}` || l.trim() === `- ID: ${UPLOAD_INBOX_LIFECYCLE_RULE_ID}`);
+  if (liveText !== baseText && !earlierInbox) say("the bucket-wide lifecycle rules must stay byte-identical and in place");
+  const upload = [...UPLOAD_INBOX_RESOURCES, PRESIGN_ISSUER_RESOURCE].filter((r) => (operations.get(r) ?? "noop") !== "noop");
+  const changes = () => [...operations].filter(([, a]) => a !== "noop").map(([r, a]) => `${r}:${a}`).join(", ");
+  if (upload.length > 0) {
+    if (upload.every((r) => operations.get(r) === "create")) return undefined;
+    return say(`deploys alone or inside the upload inbox rollout, never in an upload inbox update: ${changes()}`);
+  }
+  if ([...operations].some(([r, a]) => r !== "transcripts" && a !== "noop")) say(`must deploy alone (only transcripts may update): ${changes()}`);
+  if (live.properties.size !== 1 || planned.properties.size !== 1) say("lifecycleRules must be the only changed property of transcripts");
+  return "upload inbox lifecycle";
+}
+
+/** One side of a resource block's changed lines, split by top-level property (name -> its lines, header included). */
+function changedProperties(block: readonly string[], m: "+" | "-", refuse: (why: string) => never): { indent: number; properties: Map<string, string> } {
+  // Alchemy prints a property at 4 spaces unmarked, and "  - " / "  + " plus 2 spaces when it changed; a nested
+  // change under an unmarked property marks only the nested lines. Each changed line belongs to the top-level
+  // property above it, marked or not, so a change nested in another property never joins the one before it.
+  const properties = new Map<string, string[]>();
+  let current: string | undefined;
+  for (const l of block) {
+    const marked = /^ {2}[+-] /.test(l);
+    const normal = marked ? l.slice(4) : l.slice(2);
+    if (/^ {2}\S/.test(normal)) {
+      current = /^ {2}([A-Za-z][A-Za-z0-9]*):/.exec(normal)?.[1];
+      if (current === undefined) return refuse("the diff has an unparseable property");
+      if (marked && l[2] === m && properties.has(current)) return refuse(`the diff repeats ${current}`);
+    }
+    if (!marked || l[2] !== m) continue;
+    if (current === undefined) return refuse("the diff has a changed line outside any property");
+    properties.set(current, [...(properties.get(current) ?? []), l.slice(3)]);
+  }
+  if (properties.size === 0) return refuse(`the ${m === "-" ? "live" : "planned"} side of the diff is empty`);
+  // The changed lines' indent: a property header printed as changed sits at 3 once its marker is cut.
+  return { indent: 3, properties: new Map([...properties].map(([k, v]) => [k, v.join("\n")])) };
+}
 
 const BACKLOG_OPS_SID_PREFIX = "BacklogOps";
 const BACKLOG_OPS_SID_LINE = /^ {2}[+-]\s+(?:- )?Sid:\s*BacklogOps/;
@@ -2492,12 +2570,18 @@ function assertPendingSrvWriterKeyUpdate(stateSnapshotText: string, refuse: (why
  * 24 h * (days + 1) = 48 h after it became noncurrent. Lifecycle execution is
  * asynchronous, so it is the backstop: the erasure job deletes every version
  * explicitly (DeleteObjectVersion), which is immediate.
+ *
+ * With the upload inbox declared (historyUploadDirectInfra), a fourth rule, last, expires the inbox prefix's
+ * current objects too (upload-inbox.ts uploadInboxLifecycleRule, decision 0004). Without it the rules are
+ * byte-identical to before. The plan contract accepts that rule's change only as "upload inbox lifecycle"
+ * (alone) or inside the upload inbox rollout, and only exactly as built here.
  */
-export function transcriptLifecycleRules() {
+export function transcriptLifecycleRules(opts: { uploadInbox?: boolean } = {}) {
   return [
     { ID: "expire-noncurrent-versions", Status: "Enabled", Filter: { Prefix: "" }, NoncurrentVersionExpiration: { NoncurrentDays: NONCURRENT_VERSION_DAYS } },
     { ID: "remove-expired-delete-markers", Status: "Enabled", Filter: { Prefix: "" }, Expiration: { ExpiredObjectDeleteMarker: true } },
     { ID: "abort-incomplete-uploads", Status: "Enabled", Filter: { Prefix: "" }, AbortIncompleteMultipartUpload: { DaysAfterInitiation: ABORT_INCOMPLETE_UPLOAD_DAYS } },
+    ...(opts.uploadInbox === true ? [uploadInboxLifecycleRule()] : []),
   ];
 }
 
@@ -3075,7 +3159,7 @@ export const transcriptStoreStage = (i: TranscriptStageInputs) =>
         // Last, as live: the rearm sweeper's five statements (unset, the policy is byte-identical).
         ...(i.transcriptStore.rearmSweeperRoleArn !== undefined ? rearmSweeperBucketStatements({ bucketArn: n.bucketArn, roleArn: i.transcriptStore.rearmSweeperRoleArn }) : []),
       ] as never,
-      lifecycleRules: transcriptLifecycleRules() as never,
+      lifecycleRules: transcriptLifecycleRules({ uploadInbox: uploadInboxRoles !== undefined }) as never,
       logging: { targetBucket: accessLogs.bucketName as unknown as string, targetPrefix: ACCESS_LOG_PREFIX, targetObjectKeyFormat: { PartitionedPrefix: { PartitionDateSource: "EventTime" } } as never },
       tags: i.tags("transcripts"),
     });

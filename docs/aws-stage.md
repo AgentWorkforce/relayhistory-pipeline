@@ -961,7 +961,7 @@ accepts only the exact 13 transcript-store resources in the initial create,
 known three-resource recovery, one capture-bound post-merge remediation
 (`trail-key` and `trail-logs` update with every other resource `noop`), the
 srv-writer addition (`transcript-srv-writer` create and `transcripts-key`
-update, everything else `noop`), the backlog-ops key grants (below), the inbox bridge grants (below), the rearm sweeper grants (below), the adopt identities phase (below), or final all-noop phase. Both compact and detailed plans must list the same actions and
+update, everything else `noop`), the backlog-ops key grants (below), the inbox bridge grants (below), the upload inbox lifecycle (below), the rearm sweeper grants (below), the adopt identities phase (below), or final all-noop phase. Both compact and detailed plans must list the same actions and
 match the exact paths and sha256 values in the approval-bound provenance. The
 capture command refuses an invalid shape before replacing the reviewed files,
 and deploy checks it again. Any other update count or resource, replacement,
@@ -1019,6 +1019,19 @@ IAM. So with the upload inbox on, set `transcriptStore.inboxBridgeUserArn:
 
   A plan that changes the bridge's wall entry or key statements in any other phase is refused. Like every phase
   it is judged against Alchemy's state, not the live policies.
+
+**Upload inbox lifecycle.** With the upload inbox on, the transcripts bucket's lifecycle gains a fourth rule,
+last: `expire-upload-inbox` on prefix `96bulls/.upload-inbox/`, current objects after 16 days, noncurrent versions
+after 1 day, incomplete multipart uploads after 1 day (`stacks/aws/upload-inbox.ts` `uploadInboxLifecycleRule`).
+The three bucket-wide rules are unchanged; with the flag off the bucket is byte-identical. 16 days outlives the
+upload-admission DLQ's 14-day retention (counted from the original S3 event on a standard queue) plus one redrive
+pass started at its last moment (36 h move task, 8 receives 30 min apart); the reasoning and the privacy bound
+are in decision 0004's 2026-12-09 addendum. The plan contract accepts the change only as its own "upload inbox
+lifecycle" phase (only `transcripts` updates, only its `lifecycleRules`, planned exactly as built, the bucket-wide
+rules byte-identical) or inside the upload inbox rollout, checked the same way. Removing the rule is never a phase.
+Ordering: on a stage that already has the upload inbox, every plan from this change on shows the lifecycle diff on
+`transcripts` until the phase is applied, and the contract refuses it beside any other change (an upload inbox
+update, a pipeline role cascade). Apply the lone "upload inbox lifecycle" phase first.
 
 **Adopt identities.** The IAM identities created by hand outside the stack are declared in it by
 adoption, in place: Alchemy reads the live identity and keeps it (same ARN, unique id, trust, access keys), so
