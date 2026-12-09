@@ -88,6 +88,20 @@ if (!url) {
       payload: { traceId, workspaceId: "ws_synthetic", machineId: machine, harness: "claude", sessionId: session, manifestKey: "k/manifest.json" },
     };
   };
+  /**
+   * The producer's redelivery, as the pointer stage retries a failed publication: a transaction that waited past the
+   * publication's lock_timeout (1 s) behind the same session's lock rolls back whole and runs again. Only on a
+   * heavily loaded host do 8 serialized same-session transactions take that long.
+   */
+  const retrying = async (work: () => Promise<void>) => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await work();
+      } catch (error) {
+        if ((error as { code?: string }).code !== "55P03" || attempt >= 10) throw error;
+      }
+    }
+  };
   const shuffled = <T>(items: T[]) => items.map((v) => [Math.random(), v] as const).sort((a, b) => a[0] - b[0]).map(([, v]) => v);
 
   // Each case creates its own database and runs 120+ transactions: well past vitest's 5 s default on a busy host.
@@ -103,9 +117,9 @@ if (!url) {
         for (let round = 0; round < 15; round++) {
           // 8 concurrent transactions, each enqueuing one new revision for every key (in a random key order).
           const revisions = shuffled(Array.from({ length: 8 }, (_, i) => top + i + 1));
-          await Promise.all(revisions.map((revision) => transact((tx) =>
+          await Promise.all(revisions.map((revision) => retrying(() => transact((tx) =>
             postgresPipelineQueue(tx, { coalesceSummaries: true }).sendBatch(
-              shuffled([...keys]).map(([stage, session, machine]) => summary(stage, revision, session, machine))))));
+              shuffled([...keys]).map(([stage, session, machine]) => summary(stage, revision, session, machine)))))));
           top += 8;
           const { rows } = await pool.query<{ stage: string; session_id: string; machine_id: string; n: number; revision: number }>(
             `SELECT stage, session_id, machine_id, count(*)::int AS n, max((message->>'revision')::int) AS revision
@@ -137,8 +151,8 @@ if (!url) {
         let top = 0;
         for (let round = 0; round < 15; round++) {
           const revisions = shuffled(Array.from({ length: 8 }, (_, i) => top + i + 1));
-          await Promise.all(revisions.map((revision) => transact((tx) =>
-            postgresPipelineQueue(tx, { coalesceSummaries: true }).send(summary("summary-short", revision)))));
+          await Promise.all(revisions.map((revision) => retrying(() => transact((tx) =>
+            postgresPipelineQueue(tx, { coalesceSummaries: true }).send(summary("summary-short", revision))))));
           top += 8;
         }
         stop = true;
@@ -339,6 +353,96 @@ if (!url) {
         expect(taken).toBe(1);
         expect(letters.map((m) => m.ctx.traceId)).toEqual([old.ctx.traceId]);
         expect((await claim(pool)).map((m) => [m.revision, m.ctx.traceId])).toEqual([[5, fresh.ctx.traceId]]);
+      } finally {
+        await dispose();
+      }
+    }, 60_000);
+
+    /** Every job of the default session: revision, trace, and whether it is due now (a claim could take it). */
+    const jobsNow = async (pool: Pool) =>
+      (await pool.query<{ id: string; revision: number; trace: string; due: boolean; lease: string | null; visible_at: Date }>(
+        `SELECT id::text AS id, (message->>'revision')::int AS revision, message->'ctx'->>'traceId' AS trace,
+                visible_at <= now() AS due, lease_id::text AS lease, visible_at
+           FROM sessions.pipeline_jobs WHERE session_id = 'sess-1' ORDER BY pipeline_jobs.id`)).rows;
+    /** One publication's coalescing fan-out with an optional send delay (SendOptions.delaySeconds). */
+    const send = (transact: Awaited<ReturnType<typeof disposable>>["transact"], message: StageMessage, delaySeconds?: number) =>
+      transact(async (tx) => {
+        expect(await postgresCoalescePrivileged(tx)).toBe(true);
+        await postgresPipelineQueue(tx, { coalesceSummaries: true }).send(message, delaySeconds ? { delaySeconds } : undefined);
+      });
+
+    it("timing: a covering job not yet due never suppresses an immediate one; both are kept and only the immediate one is claimable", async () => {
+      const { pool, transact, dispose } = await disposable();
+      try {
+        // Equal revision, same manifest, held for 2 days by its send delay.
+        const held = summary("summary-short", 5);
+        await send(transact, held, 2 * 86_400);
+        const now = summary("summary-short", 5);
+        await send(transact, now);
+        const rows = await jobsNow(pool);
+        expect(rows.map((r) => [r.revision, r.trace, r.due])).toEqual([[5, held.ctx.traceId, false], [5, now.ctx.traceId, true]]);
+        // The worker (FIFO, and under SUMMARY_MAX_AGE_DAYS=1) claims the immediate one now; the held one stays held.
+        expect((await claim(pool)).map((m) => m.ctx.traceId)).toEqual([now.ctx.traceId]);
+        expect((await jobsNow(pool)).find((r) => r.trace === held.ctx.traceId)).toMatchObject({ due: false, lease: null });
+      } finally {
+        await dispose();
+      }
+    }, 60_000);
+
+    it("timing: a delayed incoming message is a plain insert; the due target is untouched and the delayed one is not claimable early", async () => {
+      const { pool, transact, dispose } = await disposable();
+      try {
+        const due = summary("summary-short", 4);
+        await send(transact, due);
+        const [target] = await jobsNow(pool);
+        const delayed = summary("summary-short", 5);
+        await send(transact, delayed, 3_600);
+        const rows = await jobsNow(pool);
+        expect(rows[0]).toEqual(target);
+        expect(rows.map((r) => [r.revision, r.trace, r.due])).toEqual([[4, due.ctx.traceId, true], [5, delayed.ctx.traceId, false]]);
+        // Its first-delivery hold is kept: visible no earlier than the delay asked for.
+        const { rows: [hold] } = await pool.query<{ ok: boolean }>(
+          "SELECT visible_at >= now() + interval '3590 seconds' AS ok FROM sessions.pipeline_jobs WHERE message->'ctx'->>'traceId' = $1",
+          [delayed.ctx.traceId]);
+        expect(hold).toEqual({ ok: true });
+        expect((await claim(pool)).map((m) => m.ctx.traceId)).toEqual([due.ctx.traceId]);
+      } finally {
+        await dispose();
+      }
+    }, 60_000);
+
+    it("timing: two delayed sends are two plain inserts, neither claimable now", async () => {
+      const { pool, transact, dispose } = await disposable();
+      try {
+        const first = summary("summary-short", 4);
+        const second = summary("summary-short", 5);
+        await send(transact, first, 600);
+        await send(transact, second, 600);
+        expect((await jobsNow(pool)).map((r) => [r.revision, r.due])).toEqual([[4, false], [5, false]]);
+        expect(await claim(pool)).toEqual([]);
+      } finally {
+        await dispose();
+      }
+    }, 60_000);
+
+    it("a producer whose transaction began before another producer's committed job still sees that job as due (one pending job)", async () => {
+      const { pool, transact, dispose } = await disposable();
+      try {
+        // B's transaction starts first, so its now() is earlier than A's; A then publishes and commits.
+        const b = await pool.connect();
+        try {
+          await b.query("BEGIN");
+          await b.query("SELECT now()");
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          await send(transact, summary("summary-short", 4));
+          // B's coalescing send for a newer revision must replace A's due job, not insert a second pending one.
+          const tx: SqlExecutor = { query: async (text, params) => ({ rows: (await b.query(text, params as unknown[])).rows }) };
+          await postgresPipelineQueue(tx, { coalesceSummaries: true }).send(summary("summary-short", 5));
+          await b.query("COMMIT");
+        } finally {
+          b.release();
+        }
+        expect((await jobsNow(pool)).map((r) => [r.revision, r.due])).toEqual([[5, true]]);
       } finally {
         await dispose();
       }

@@ -319,9 +319,11 @@ that read it.
   session-pipeline Lambda and the HoopDb indexer; `on` in any case is on,
   anything else is off and never stops ingest). On the publication path, which
   is the only one that enqueues inside one transaction, each `summary-short` /
-  `summary-long` message with a full identity and a numeric revision keeps at
-  most one pending, never-delivered job per (org, workspace, harness, session,
-  machine, stage): under a per-session `pg_advisory_xact_lock` (held to
+  `summary-long` message with a full identity and a numeric revision, sent
+  without a delay, keeps at most one pending, never-delivered job per (org,
+  workspace, harness, session, machine, stage); a send with `delaySeconds`
+  always takes the plain INSERT, so its first-delivery hold is never merged
+  with a job due at another time. Under a per-session `pg_advisory_xact_lock` (held to
   COMMIT), an existing job with this revision of this manifest or a newer one
   is refreshed rather than trusted: deleted and re-inserted with its own
   message and `visible_at` (queue position) and a new enqueue time, so it is
@@ -335,10 +337,13 @@ that read it.
   non-empty work key, a non-empty manifest key, not a deleted pointer, a
   context naming this org, workspace, session and machine, payload ids and
   harness agreeing with it, a safe-integer revision): any other stored job is
-  neither coverage nor replaced, and stays as it is beside the new one. A job
-  under a live lease (a consumer's claim or an age-out pass), one with an
-  attempt counted (retrying) or a dead-lettered one is never touched: a new
-  pending job is inserted beside it. The refresh and the replacement both
+  neither coverage nor replaced, and stays as it is beside the new one. Only
+  jobs claimable now count (`visible_at <= now()`): a job under a live lease
+  (a consumer's claim or an age-out pass), a delayed send not yet due, one
+  with an attempt counted (retrying) or a dead-lettered one is never touched
+  and never coverage: a new pending job is inserted beside it. A refreshed or
+  replacing job therefore keeps a `visible_at` that is already due, never
+  earlier than the new message's own due time (now). The refresh and the replacement both
   delete with a re-check of that condition on the row's latest version, so a
   claim or an age-out lease that lands meanwhile wins and the new message is
   inserted as a fresh job; suppression only ever rests on a job the same
