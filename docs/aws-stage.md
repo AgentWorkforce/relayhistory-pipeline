@@ -302,6 +302,69 @@ indexed inside one window. Follow-up: bounded sweep walk latency (a persisted
 cursor, a budgeted multi-page walk or a `next_retry_at` window) must land before
 anyone recommends turning the flag on.
 
+**Summary claim settings.** Bob Costas claims `summary-short` and `summary-long`
+jobs FIFO (`visible_at`, then id), so a newly uploaded session waits behind the
+whole summary backlog. Two settings change that, for those two stages only
+(`SUMMARY_CLAIM_STAGES` in `packages/pipeline/src/lib/pipeline/queue.ts`). With
+both unset or empty, every claim is today's FIFO statement, byte for byte. Every
+other stage keeps the FIFO claim, and a worker without a summary stage never
+reads them. Lease renewal, attempts, retry, dead-lettering and the lease-fenced
+settlement are unchanged either way.
+
+- `SUMMARY_FRESH_FIRST_HOURS`, an integer from 1 to 168: each summary claim first
+  takes jobs enqueued in the last that many hours, oldest of them first, then
+  fills the rest of the batch FIFO, in one statement under one lease.
+- `SUMMARY_MAX_AGE_DAYS`, an integer from 1 to 365: a summary claim never takes a
+  job enqueued more than that many days ago. Before each claim, one bounded pass
+  sets aside at most `AGE_OUT_BATCH` (500) such jobs, oldest first, skipping jobs
+  another transaction holds and jobs under a live delivery lease. Each is
+  quarantined in `sessions.pipeline_dead_letters` through the same dead letter
+  store the DLQ path uses, a `dead_lettered` pipeline event with error code
+  `aged_out` records why, and only then is the job removed from the queue (a
+  removal fenced by the pass's own lease). A job whose quarantine fails stays
+  leased and is set aside again once the lease expires; a failed pass never stops
+  the claim that follows. Each tick that set jobs aside logs one
+  `summary aged out` line with `aged_out` and `age_out_failed`. Nothing is
+  deleted without its dead letter, and the summary sweep does not re-queue a
+  session that has an unresolved summary dead letter.
+
+Both together: fresh jobs first, then FIFO, both only among jobs inside the
+maximum age.
+
+They reorder and shed work; they add no capacity. While jobs arrive faster than
+the workers finish them, jobs older than the fresh window wait for spare
+capacity, fresh jobs that age past the window join them, and inside the window
+the oldest fresh job goes first, so a new session can still wait up to about the
+window. The age-out pass moves at most 500 jobs per stage per claim, and a busy
+worker claims once per batch, so a large aged backlog takes many claims to move;
+until it has moved, the FIFO part of a claim reads past the remaining aged rows
+(they are never claimed), which costs a little more per claim.
+
+**Recovering aged-out jobs.** They are ordinary dead letters: the existing replay
+re-sends them (`replayDeadLetters`, the operator route
+`POST /v1/internal/pipeline/dead-letters/replay`, or
+`node scripts/pipeline-dlq-replay.mjs` with `--stage summary-short` or
+`--stage summary-long`, a dry run unless `--execute`). A replayed job is enqueued
+anew, so it is inside the maximum age and, with `SUMMARY_FRESH_FIRST_HOURS` set,
+fresh. To find the aged-out ones, read their `dead_lettered` events with error
+code `aged_out` (`sessions.pipeline_events`, by stage and time) and replay those
+traces (`--trace`). The dead letter row itself carries no reason column, so a
+replay by stage also re-sends summary letters that died for other reasons, and
+the events keep the reason only for the event retention (90 days).
+
+Build `supabase/pending/pipeline_jobs_fresh_first.sql` (a partial index on
+`sessions.pipeline_jobs (stage, enqueued_at, id)` for the two summary stages,
+CONCURRENTLY, outside a transaction) before setting either; its header has the
+validity check, the write cost and the down step. With either set, Bob Costas
+refuses to start when a value is not plain decimal digits in its range, or when
+the startup probe does not find a valid `sessions.pipeline_jobs_fresh_first_idx`
+(`index_missing`, `index_invalid`, `index_unverified`), the same probe as the
+bounded sweep's. On start it logs one `summary claim` line with
+`state=policy_on` and the settings in force (`fresh_first_hours`,
+`max_age_days`). Building the index and setting either variable each need the
+owner's explicit approval. To turn them off, unset them and restart; drop the
+index only after every worker runs without them.
+
 ## HoopDb migrator profile (external Supabase)
 
 The migrate Job's profile comes from `eks.*` inputs (`stacks/aws/eks.ts` `hoopdbModeEnv`,

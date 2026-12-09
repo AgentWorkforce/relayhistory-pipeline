@@ -21,6 +21,7 @@ import {
 } from "vitest";
 import type { Bindings } from "../src/env.js";
 import {
+  AGE_OUT_BATCH,
   cloudflarePipelineQueue,
   InMemoryDeadLetterStore,
   PipelineRecorder,
@@ -1000,6 +1001,364 @@ describe("postgres backend", () => {
       ).rejects.toThrow(/permission denied/);
     } finally {
       await db.exec("RESET ROLE; SET ROLE service_role");
+    }
+  });
+});
+
+describe("freshness-first summary claim (SUMMARY_FRESH_FIRST_HOURS)", () => {
+  // Today's FIFO claim, byte for byte: with the setting off (or on a non-summary stage) the
+  // consumer must send exactly this text with exactly these four parameters.
+  const FIFO_CLAIM = `WITH next AS (
+           SELECT id FROM sessions.pipeline_jobs
+            WHERE stage = $1 AND visible_at <= now()
+            ORDER BY visible_at, id
+            LIMIT $2
+            FOR UPDATE SKIP LOCKED
+         )
+         UPDATE sessions.pipeline_jobs AS j
+            SET visible_at = now() + make_interval(secs => $3::integer),
+                lease_id = $4::uuid
+           FROM next
+          WHERE j.id = next.id
+         RETURNING j.id::text AS id`;
+  const noDeps = (): StageQueueDeps => ({ sink: new InMemoryPipelineEventSink(), deadLetters: postgresDeadLetterStore(db), handlers: {} });
+  const recording = () => {
+    const calls: { text: string; params: unknown[] }[] = [];
+    const sql: SqlExecutor = { async query(text, params) {
+      calls.push({ text, params: params ?? [] });
+      return await db.query(text, params) as never;
+    } };
+    return { sql, calls };
+  };
+  const consumer = (stage: QueuedStage, freshFirstHours?: number, sql: SqlExecutor = db) =>
+    postgresStageConsumer({ sql, stage, deps: noDeps(), ...(freshFirstHours === undefined ? {} : { freshFirstHours }) });
+  /** One job, enqueued (and first visible) `hoursAgo` hours back; `visibleIn` seconds from now overrides visibility. */
+  const seed = async (stage: QueuedStage, key: string, hoursAgo: number, visibleIn?: number) => {
+    await postgresPipelineQueue(db).send(message(stage, key));
+    await db.query(
+      `UPDATE sessions.pipeline_jobs
+          SET enqueued_at = now() - make_interval(secs => $2::double precision * 3600),
+              visible_at = CASE WHEN $3::integer IS NULL THEN now() - make_interval(secs => $2::double precision * 3600)
+                                ELSE now() + make_interval(secs => $3::integer) END
+        WHERE work_key = $1`,
+      [key, hoursAgo, visibleIn ?? null],
+    );
+  };
+  const keysOf = async (ids: readonly { id: string }[]) => {
+    const { rows } = await db.query<{ id: string; work_key: string }>(
+      "SELECT id::text AS id, work_key FROM sessions.pipeline_jobs WHERE id = ANY($1::bigint[])", [ids.map(i => i.id)]);
+    const byId = new Map(rows.map(r => [r.id, r.work_key]));
+    return ids.map(i => byId.get(i.id));
+  };
+  // Inserted out of time order, so id order is not enqueue order.
+  const backlogAndFresh = async (stage: QueuedStage = "summary-long") => {
+    await seed(stage, "fresh-2", 1);
+    await seed(stage, "old-2", 100);
+    await seed(stage, "fresh-1", 23);
+    await seed(stage, "old-4", 25);
+    await seed(stage, "old-1", 200);
+    await seed(stage, "fresh-3", 0.1);
+    await seed(stage, "old-3", 48);
+  };
+
+  it("off: the summary claim is today's FIFO statement, byte for byte, and claims oldest first", async () => {
+    await backlogAndFresh();
+    const { sql, calls } = recording();
+    const claimed = await consumer("summary-long", undefined, sql).source.claim(5);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.text).toBe(FIFO_CLAIM);
+    expect(calls[0]!.params).toEqual(["summary-long", 5, 300, expect.any(String)]);
+    expect(await keysOf(claimed)).toEqual(expect.arrayContaining(["old-1", "old-2", "old-3", "old-4", "fresh-1"]));
+    expect(claimed).toHaveLength(5);
+  });
+
+  it("on: fresh jobs first, oldest fresh first, then the batch is filled FIFO, in one statement", async () => {
+    await backlogAndFresh();
+    const { sql, calls } = recording();
+    const claimed = await consumer("summary-long", 24, sql).source.claim(5);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.text.startsWith("WITH fresh AS MATERIALIZED")).toBe(true);
+    expect(calls[0]!.params).toEqual(["summary-long", 5, 300, expect.any(String), 24]);
+    expect(await keysOf(claimed)).toEqual(["fresh-1", "fresh-2", "fresh-3", "old-1", "old-2"]);
+    // One lease for the whole batch, as the FIFO claim.
+    const leases = (await db.query<{ lease_id: string | null; work_key: string }>(
+      "SELECT lease_id, work_key FROM sessions.pipeline_jobs ORDER BY work_key")).rows;
+    const held = leases.filter(r => r.lease_id !== null);
+    expect(held.map(r => r.work_key).sort()).toEqual(["fresh-1", "fresh-2", "fresh-3", "old-1", "old-2"]);
+    expect(new Set(held.map(r => r.lease_id)).size).toBe(1);
+  });
+
+  it("on: when fresh jobs fill the batch, no backlog job is read into the lease", async () => {
+    await backlogAndFresh();
+    const long = await consumer("summary-long", 24).source.claim(2);
+    expect(await keysOf(long)).toEqual(["fresh-1", "fresh-2"]);
+    expect((await db.query("SELECT work_key FROM sessions.pipeline_jobs WHERE lease_id IS NOT NULL ORDER BY work_key")).rows)
+      .toEqual([{ work_key: "fresh-1" }, { work_key: "fresh-2" }]);
+  });
+
+  it("on: a fresh job not yet visible (backoff or another lease) waits; a job past the window is backlog", async () => {
+    await seed("summary-long", "fresh-backoff", 0.5, 600);
+    await seed("summary-long", "fresh-ready", 2);
+    await seed("summary-long", "edge-25h", 25);
+    await seed("summary-long", "old", 30);
+    const claimed = await consumer("summary-long", 24).source.claim(10);
+    expect(await keysOf(claimed)).toEqual(["fresh-ready", "old", "edge-25h"]);
+    // A one-hour window: the 2 h job is backlog too, claimed in visible_at order.
+    await db.exec("UPDATE sessions.pipeline_jobs SET lease_id = NULL, visible_at = enqueued_at WHERE work_key <> 'fresh-backoff'");
+    expect(await keysOf(await consumer("summary-long", 1).source.claim(10))).toEqual(["old", "edge-25h", "fresh-ready"]);
+  });
+
+  it("on: the FIFO fill never re-counts a job the fresh pass already holds", async () => {
+    // Only fresh jobs are older than the retried backlog job's visible_at, so a fill that could see
+    // them would spend the batch's last slot on fresh-1 again and leave the backlog job behind.
+    await seed("summary-long", "fresh-1", 1);
+    await seed("summary-long", "old-retried", 50);
+    await db.exec("UPDATE sessions.pipeline_jobs SET visible_at = now() - interval '1 minute' WHERE work_key = 'old-retried'");
+    expect(await keysOf(await consumer("summary-long", 24).source.claim(2))).toEqual(["fresh-1", "old-retried"]);
+  });
+
+  it("every other stage keeps the FIFO claim with the setting on", async () => {
+    for (const stage of QUEUED_STAGES.filter(s => s !== "summary-short" && s !== "summary-long")) {
+      const { sql, calls } = recording();
+      await consumer(stage, 24, sql).source.claim(3);
+      expect(calls.map(c => c.text)).toEqual([FIFO_CLAIM]);
+      expect(calls[0]!.params).toHaveLength(4);
+    }
+    await seed("session-indexed", "si-new", 0.1);
+    await seed("session-indexed", "si-old", 50);
+    expect(await keysOf(await consumer("session-indexed", 24).source.claim(1))).toEqual(["si-old"]);
+  });
+
+  it("start and settlement are unchanged: the same fenced statements, and a lost lease settles nothing", async () => {
+    const texts = async (hours: number | undefined) => {
+      await db.exec("DELETE FROM sessions.pipeline_jobs");
+      await postgresPipelineQueue(db).sendBatch(["a", "b", "c"].map(key => message("summary-long", key)));
+      let n = 0;
+      const deps = { ...noDeps(), handlers: { "summary-long": async () => { if (n++ === 1) throw new PipelineError("x", "retry me", true); } } };
+      const { sql, calls } = recording();
+      const result = await pollPostgresStage({ sql, stage: "summary-long", deps, ...(hours === undefined ? {} : { freshFirstHours: hours }) });
+      expect(result).toMatchObject({ claimed: 3, acked: 2, retried: 1 });
+      return calls.slice(1).map(c => c.text);
+    };
+    expect(await texts(24)).toEqual(await texts(undefined));
+    // Lease stolen mid-delivery: the late handler's ack is fenced off, as with FIFO.
+    await db.exec("DELETE FROM sessions.pipeline_jobs");
+    await postgresPipelineQueue(db).send(message("summary-long", "late"));
+    const stolen = { ...noDeps(), handlers: { "summary-long": async () => {
+      await db.exec("UPDATE sessions.pipeline_jobs SET lease_id = gen_random_uuid()");
+    } } };
+    expect(await pollPostgresStage({ sql: db, stage: "summary-long", deps: stolen, freshFirstHours: 24 }))
+      .toMatchObject({ claimed: 1, acked: 0, retried: 0 });
+    expect((await jobs()).map(j => [j.work_key, j.attempts])).toEqual([["late", 1]]);
+  });
+
+  it("two claimers never take the same job", async () => {
+    for (let i = 0; i < 6; i++) await seed("summary-long", `fresh-${i}`, i);
+    for (let i = 0; i < 6; i++) await seed("summary-long", `old-${i}`, 30 + i);
+    const a = consumer("summary-long", 24), b = consumer("summary-long", 24);
+    const seen: string[] = [];
+    for (let round = 0; round < 3; round++) {
+      const [x, y] = await Promise.all([a.source.claim(3), b.source.claim(3)]);
+      seen.push(...[...x, ...y].map(i => i.id));
+    }
+    expect(seen).toHaveLength(12);
+    expect(new Set(seen).size).toBe(12);
+  });
+
+  it.each([0, 169, 1.5, -1, Number.NaN, Number.POSITIVE_INFINITY])("refuses freshFirstHours=%s for every stage", hours => {
+    for (const stage of ["summary-long", "summary-short", "session-indexed"] as const)
+      expect(() => consumer(stage, hours)).toThrow(/integer from 1 to 168/);
+  });
+
+  describe("maximum age (SUMMARY_MAX_AGE_DAYS)", () => {
+    const DAY = 24;
+    const ageDeps = () => ({ ...noDeps(), sink: new InMemoryPipelineEventSink() });
+    const ageConsumer = (stage: QueuedStage, settings: { freshFirstHours?: number; maxAgeDays?: number }, deps = ageDeps(), sql: SqlExecutor = db) =>
+      ({ deps, consumer: postgresStageConsumer({ sql, stage, deps, ...settings }) });
+    const letters = async () => (await db.query<{ work_key: string; state: string; dead_count: number }>(
+      "SELECT message->>'workKey' AS work_key, state, dead_count FROM sessions.pipeline_dead_letters ORDER BY 1")).rows;
+    const queued = async () => (await db.query<{ work_key: string }>("SELECT work_key FROM sessions.pipeline_jobs ORDER BY work_key")).rows.map(r => r.work_key);
+
+    it("on: aged jobs are set aside as dead letters with an aged_out event, removed from the queue, and never claimed", async () => {
+      await seed("summary-long", "old-10d", 10 * DAY);
+      await seed("summary-long", "young-3d", 3 * DAY);
+      await seed("summary-long", "old-9d", 9 * DAY);
+      await seed("summary-long", "fresh-1h", 1);
+      const { sql, calls } = recording();
+      const { deps, consumer: c } = ageConsumer("summary-long", { maxAgeDays: 7 }, ageDeps(), sql);
+      const claimed = await c.source.claim(10);
+      expect(await keysOf(claimed)).toEqual(expect.arrayContaining(["young-3d", "fresh-1h"]));
+      expect(claimed).toHaveLength(2);
+      expect(c.takeAgeOut()).toEqual({ agedOut: 2, failed: 0 });
+      expect(c.takeAgeOut()).toEqual({ agedOut: 0, failed: 0 });
+      expect(await letters()).toEqual([
+        { work_key: "old-10d", state: "dead", dead_count: 1 },
+        { work_key: "old-9d", state: "dead", dead_count: 1 },
+      ]);
+      expect(await queued()).toEqual(["fresh-1h", "young-3d"]);
+      expect(deps.sink.events.map(e => [e.stage, e.status, e.error?.code, e.attrs.work_key])).toEqual([
+        ["summary-long", "dead_lettered", "aged_out", "old-10d"],
+        ["summary-long", "dead_lettered", "aged_out", "old-9d"],
+      ]);
+      // Set-aside pass, the fenced removal, then the claim with the age condition ($5 = days).
+      expect(calls.map(q => q.text.slice(0, 20))).toEqual(["WITH aged AS (\n     ", "DELETE FROM sessions", "WITH next AS (\n     "]);
+      expect(calls[0]!.params).toEqual(["summary-long", 7, AGE_OUT_BATCH, 300, expect.any(String)]);
+      expect(calls[2]!.text).toContain("AND enqueued_at >= now() - make_interval(days => $5::integer)");
+      expect(calls[2]!.params).toEqual(["summary-long", 10, 300, expect.any(String), 7]);
+    });
+
+    it("a set-aside job is recoverable: replay re-queues it and it is claimed like a new job", async () => {
+      await seed("summary-long", "old-10d", 10 * DAY);
+      const { deps, consumer: c } = ageConsumer("summary-long", { maxAgeDays: 7 });
+      expect(await c.source.claim(10)).toEqual([]);
+      expect(await queued()).toEqual([]);
+      const [letter] = await deps.deadLetters.list({ stage: "summary-long" });
+      const replay = await replayDeadLetters(
+        { deadLetters: deps.deadLetters, send: (stage, body) => postgresPipelineQueue(db).send({ ...body, stage }), sink: deps.sink },
+        { traceId: letter!.traceId, dryRun: false },
+      );
+      expect(replay.sent).toEqual([letter!.id]);
+      expect(await queued()).toEqual(["old-10d"]);
+      expect(await keysOf(await c.source.claim(10))).toEqual(["old-10d"]);
+    });
+
+    it("bounded: at most AGE_OUT_BATCH jobs per claim, and the aged rest is still never claimed", async () => {
+      await postgresPipelineQueue(db).sendBatch(Array.from({ length: AGE_OUT_BATCH + 3 }, (_, i) => message("summary-short", `aged-${i}`)));
+      await db.exec("UPDATE sessions.pipeline_jobs SET enqueued_at = now() - interval '30 days', visible_at = now() - interval '30 days'");
+      await seed("summary-short", "young", 2 * DAY);
+      const { consumer: c } = ageConsumer("summary-short", { maxAgeDays: 7 });
+      expect(await keysOf(await c.source.claim(10))).toEqual(["young"]);
+      expect(c.takeAgeOut()).toEqual({ agedOut: AGE_OUT_BATCH, failed: 0 });
+      expect((await queued()).filter(k => k.startsWith("aged-"))).toHaveLength(3);
+      expect(await c.source.claim(10)).toEqual([]);
+      expect(c.takeAgeOut()).toEqual({ agedOut: 3, failed: 0 });
+      expect((await letters()).length).toBe(AGE_OUT_BATCH + 3);
+      expect((await letters()).every(l => l.dead_count === 1)).toBe(true);
+    }, 60_000);
+
+    it("a job under a live delivery lease is not set aside; a failed quarantine stays leased and never stalls the claim", async () => {
+      await seed("summary-long", "old-in-flight", 10 * DAY);
+      await db.exec("UPDATE sessions.pipeline_jobs SET lease_id = gen_random_uuid(), visible_at = now() + interval '5 minutes'");
+      await seed("summary-long", "old-poison", 11 * DAY);
+      await seed("summary-long", "young", 1 * DAY);
+      const deps = ageDeps();
+      const failing = { ...deps, deadLetters: { ...deps.deadLetters, quarantine: async () => { throw new Error("synthetic quarantine failure"); } } };
+      const { consumer: c } = ageConsumer("summary-long", { maxAgeDays: 7 }, failing);
+      expect(await keysOf(await c.source.claim(10))).toEqual(["young"]);
+      expect(c.takeAgeOut()).toEqual({ agedOut: 0, failed: 1 });
+      expect(await letters()).toEqual([]);
+      const rows = (await db.query<{ work_key: string; leased: boolean }>(
+        "SELECT work_key, lease_id IS NOT NULL AND visible_at > now() AS leased FROM sessions.pipeline_jobs ORDER BY work_key")).rows;
+      expect(rows).toEqual([
+        { work_key: "old-in-flight", leased: true },
+        { work_key: "old-poison", leased: true },
+        { work_key: "young", leased: true },
+      ]);
+    });
+
+    it("a failed set-aside statement never stalls the claim; a removal is fenced by the pass's own lease", async () => {
+      await seed("summary-long", "old", 10 * DAY);
+      await seed("summary-long", "young", 1 * DAY);
+      const broken: SqlExecutor = { async query(text, params) {
+        if (text.startsWith("WITH aged AS")) throw new Error("synthetic statement failure");
+        return await db.query(text, params) as never;
+      } };
+      const { consumer: c } = ageConsumer("summary-long", { maxAgeDays: 7 }, ageDeps(), broken);
+      expect(await keysOf(await c.source.claim(10))).toEqual(["young"]);
+      expect(c.takeAgeOut()).toEqual({ agedOut: 0, failed: 1 });
+      expect(await queued()).toEqual(["old", "young"]);
+      // The pass's lease is taken over while it quarantines (it expired, another pass set the job aside):
+      // the letter is written, but this pass removes nothing it no longer holds.
+      const deps = ageDeps();
+      const quarantine = deps.deadLetters.quarantine.bind(deps.deadLetters);
+      const stolen = { ...deps, deadLetters: { ...deps.deadLetters, quarantine: async (body: StageMessage, at: Date) => {
+        await db.exec("UPDATE sessions.pipeline_jobs SET lease_id = gen_random_uuid() WHERE work_key = 'old'");
+        return quarantine(body, at);
+      } } };
+      const { consumer: d } = ageConsumer("summary-long", { maxAgeDays: 7 }, stolen);
+      await d.source.claim(10);
+      expect(d.takeAgeOut()).toEqual({ agedOut: 0, failed: 0 });
+      expect(await queued()).toEqual(["old", "young"]);
+      expect(await letters()).toEqual([{ work_key: "old", state: "dead", dead_count: 1 }]);
+    });
+
+    it("both on: fresh first, then FIFO over the jobs inside the maximum age; aged jobs are set aside", async () => {
+      await seed("summary-long", "young-2d", 2 * DAY);
+      await seed("summary-long", "old-10d", 10 * DAY);
+      await seed("summary-long", "fresh-1h", 1);
+      await seed("summary-long", "young-3d", 3 * DAY);
+      await seed("summary-long", "fresh-2h", 2);
+      const { sql, calls } = recording();
+      const { consumer: c } = ageConsumer("summary-long", { freshFirstHours: 24, maxAgeDays: 7 }, ageDeps(), sql);
+      expect(await keysOf(await c.source.claim(10))).toEqual(["fresh-2h", "fresh-1h", "young-3d", "young-2d"]);
+      expect(await letters()).toEqual([{ work_key: "old-10d", state: "dead", dead_count: 1 }]);
+      const claim = calls.at(-1)!;
+      expect(claim.text.startsWith("WITH fresh AS MATERIALIZED")).toBe(true);
+      expect(claim.params).toEqual(["summary-long", 10, 300, expect.any(String), 24, 7]);
+      expect(claim.text.match(/make_interval\(days => \$6::integer\)/g)).toHaveLength(2);
+      // A fresh window wider than the maximum age still never claims an aged job.
+      await db.exec("DELETE FROM sessions.pipeline_jobs");
+      await seed("summary-long", "two-days", 2 * DAY);
+      await db.exec("UPDATE sessions.pipeline_jobs SET lease_id = gen_random_uuid(), visible_at = now() + interval '1 hour'");
+      await seed("summary-long", "two-days-ready", 2 * DAY);
+      expect(await keysOf(await ageConsumer("summary-long", { freshFirstHours: 168, maxAgeDays: 1 }).consumer.source.claim(10))).toEqual([]);
+    });
+
+    it("every other stage ignores it: today's FIFO claim, no set-aside pass", async () => {
+      for (const stage of QUEUED_STAGES.filter(s => s !== "summary-short" && s !== "summary-long")) {
+        const { sql, calls } = recording();
+        await ageConsumer(stage, { maxAgeDays: 7, freshFirstHours: 24 }, ageDeps(), sql).consumer.source.claim(3);
+        expect(calls.map(q => q.text)).toEqual([FIFO_CLAIM]);
+      }
+      await seed("session-indexed", "si-old", 30 * DAY);
+      expect(await keysOf(await ageConsumer("session-indexed", { maxAgeDays: 7 }).consumer.source.claim(1))).toEqual(["si-old"]);
+      expect(await letters()).toEqual([]);
+    });
+
+    it("start and settlement are unchanged with it on", async () => {
+      const texts = async (maxAgeDays: number | undefined) => {
+        await db.exec("DELETE FROM sessions.pipeline_jobs");
+        await postgresPipelineQueue(db).sendBatch(["a", "b"].map(key => message("summary-short", key)));
+        const deps = { ...noDeps(), handlers: { "summary-short": async () => {} } };
+        const { sql, calls } = recording();
+        expect(await pollPostgresStage({ sql, stage: "summary-short", deps, ...(maxAgeDays === undefined ? {} : { maxAgeDays }) }))
+          .toMatchObject({ claimed: 2, acked: 2 });
+        return calls.filter(q => !q.text.startsWith("WITH aged AS")).slice(1).map(q => q.text);
+      };
+      expect(await texts(7)).toEqual(await texts(undefined));
+    });
+
+    it.each([0, 366, 1.5, -1, Number.NaN])("refuses maxAgeDays=%s for every stage", days => {
+      for (const stage of ["summary-long", "summary-short", "session-indexed"] as const)
+        expect(() => postgresStageConsumer({ sql: db, stage, deps: noDeps(), maxAgeDays: days })).toThrow(/integer from 1 to 365/);
+    });
+  });
+
+  it("the operator index matches the claims' stage list, and the fresh scan and the age-out pass use it (generic plans too)", async () => {
+    const pending = readFileSync(supabaseFile("pending/pipeline_jobs_fresh_first.sql"), "utf8");
+    expect(pending).toContain("CREATE INDEX CONCURRENTLY IF NOT EXISTS pipeline_jobs_fresh_first_idx");
+    expect(pending).toContain("ON sessions.pipeline_jobs (stage, enqueued_at, id)");
+    expect(pending).toContain("WHERE stage IN ('summary-short', 'summary-long');");
+    const { sql, calls } = recording();
+    await postgresStageConsumer({ sql, stage: "summary-long", deps: noDeps(), freshFirstHours: 24, maxAgeDays: 7 }).source.claim(1);
+    const [aged, text] = [calls[0]!.text, calls.at(-1)!.text];
+    expect(aged.startsWith("WITH aged AS")).toBe(true);
+    expect(text).toContain("stage IN ('summary-short', 'summary-long')");
+    expect(aged).toContain("stage IN ('summary-short', 'summary-long')");
+    await db.exec("RESET ROLE");
+    try {
+      await db.exec(pending);
+      await db.exec("SET enable_seqscan = off; SET plan_cache_mode = force_generic_plan");
+      await db.exec(`PREPARE fresh_first_probe AS ${text}`);
+      const plan = (await db.query<{ "QUERY PLAN": string }>(
+        "EXPLAIN EXECUTE fresh_first_probe('summary-long', 10, 300, gen_random_uuid(), 24, 7)")).rows.map(r => r["QUERY PLAN"]).join("\n");
+      expect(plan).toMatch(/Index Scan using pipeline_jobs_fresh_first_idx/);
+      await db.exec(`PREPARE age_out_probe AS ${aged}`);
+      const agePlan = (await db.query<{ "QUERY PLAN": string }>(
+        "EXPLAIN EXECUTE age_out_probe('summary-long', 7, 500, 300, gen_random_uuid())")).rows.map(r => r["QUERY PLAN"]).join("\n");
+      expect(agePlan).toMatch(/Index Scan using pipeline_jobs_fresh_first_idx/);
+    } finally {
+      await db.exec("DEALLOCATE ALL; RESET enable_seqscan; RESET plan_cache_mode; DROP INDEX IF EXISTS sessions.pipeline_jobs_fresh_first_idx; SET ROLE service_role");
     }
   });
 });

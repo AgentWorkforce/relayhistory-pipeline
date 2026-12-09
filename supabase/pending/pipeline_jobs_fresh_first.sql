@@ -1,0 +1,38 @@
+-- Post-apply OPERATOR job for the summary claim settings (packages/pipeline/src/lib/pipeline/queue.ts
+-- summaryClaimSql / ageOutSql; SUMMARY_FRESH_FIRST_HOURS or SUMMARY_MAX_AGE_DAYS set on a worker that runs
+-- summary-short / summary-long). Not a migration: it is CREATE INDEX CONCURRENTLY on sessions.pipeline_jobs,
+-- which cannot run inside migrate.ts's BEGIN/COMMIT, so it has no slot (registry rule) and no parent slot (it
+-- needs only the base pipeline_jobs table, 20261025000600_pipeline_queue.sql). Run once, outside a
+-- transaction, as the table owner, before either setting is set:
+--   psql -v ON_ERROR_STOP=1 -X -d <HoopDb> -f supabase/pending/pipeline_jobs_fresh_first.sql
+-- Building it on a real database needs the owner's explicit approval, like any production change.
+--
+-- What it serves: the claim's `fresh` CTE (WHERE stage = $1 AND stage IN ('summary-short', 'summary-long')
+-- AND visible_at <= now() AND enqueued_at >= now() - <hours> ORDER BY enqueued_at, id LIMIT n) and the age-out
+-- pass (the same stage condition, enqueued_at < now() - <days> ORDER BY enqueued_at, id LIMIT n): each one
+-- index range scan, in order, instead of a scan of the stage's whole backlog per claim. The predicate is the
+-- same literal stage list both statements carry, so a generic plan matches it too. Results never depend on
+-- it: without the index they are slower, never different. The worker refuses to start with either setting
+-- set unless this index is present and valid.
+--
+-- Write cost: pipeline_jobs updates are never HOT already (every claim, start and settle changes visible_at,
+-- which pipeline_jobs_claim_idx holds), so each insert and update of a summary-stage row writes one more
+-- index entry (plus its WAL); rows of other stages are outside the predicate and pay nothing. Size is about
+-- 50 bytes per summary-stage row (measured locally: 24 MB for 500,000 rows).
+--
+-- Validity: IF NOT EXISTS skips an existing INVALID index (a failed or interrupted CONCURRENTLY build), so
+-- after running this file check it, and expect exactly one row with valid = true:
+--   SELECT (i.indisvalid AND i.indisready AND i.indislive) AS valid
+--     FROM pg_catalog.pg_index i
+--     JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+--     JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
+--     JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+--    WHERE n.nspname = 'sessions' AND t.relname = 'pipeline_jobs' AND c.relname = 'pipeline_jobs_fresh_first_idx';
+-- If valid is false: DROP INDEX CONCURRENTLY sessions.pipeline_jobs_fresh_first_idx; then rerun this file
+-- (CONCURRENTLY again) and check again. Idempotent once valid.
+--
+-- Down: unset SUMMARY_FRESH_FIRST_HOURS and SUMMARY_MAX_AGE_DAYS on every worker and restart them first (a
+-- running worker keeps its settings), then DROP INDEX CONCURRENTLY IF EXISTS sessions.pipeline_jobs_fresh_first_idx;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS pipeline_jobs_fresh_first_idx
+  ON sessions.pipeline_jobs (stage, enqueued_at, id)
+  WHERE stage IN ('summary-short', 'summary-long');

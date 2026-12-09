@@ -80,6 +80,11 @@ jobs:
         env:
           SEARCH_CONFORMANCE_PG_URL: postgres://postgres@127.0.0.1:5432/postgres
         run: bun run --filter @96bulls/pipeline test test/search-index-postgres-real.test.ts
+      # Same placement and teardown: the freshness-first summary claim under real SKIP LOCKED concurrency.
+      - name: Freshness-first summary claim (real server)
+        env:
+          FRESH_FIRST_CLAIM_PG_URL: postgres://postgres@127.0.0.1:5432/postgres
+        run: bun run --filter @96bulls/pipeline test test/pipeline-queue-fresh-first-postgres-real.test.ts
       - name: Prove auth upgrade, T0 bootstrap and switch-only membership
         env:
           PGPROOF_AUTH_UPGRADE_DISPOSABLE: "1"
