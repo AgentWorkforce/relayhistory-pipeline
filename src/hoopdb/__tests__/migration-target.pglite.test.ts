@@ -43,7 +43,7 @@ import { createdSessionsFunctions, sessionsFunctionAclDrift } from "../migrate-g
 import { CONSUMER_RUNTIME_FUNCTIONS, RUNTIME_APPLICATION_FUNCTIONS } from "../migrate-guards.ts";
 import { schemaVerdict, sessionsFunctionGateSql, type ExpectedSchema, type Transact } from "../../shared/db.ts";
 import { SESSION_BOOTSTRAP_FILES } from "../session-bootstrap-chain.ts";
-import { ALREADY_ROLLED_BACK_SQLSTATE, classifySurface, combinedRollbackSql, readRollbackState, releaseSurfaceViolations, ROLLBACK_SURFACE, SURFACE_CENSUS_SQL } from "../rollback-0007.ts";
+import { ALREADY_ROLLED_BACK_SQLSTATE, BACKEND_START_US, classifySurface, combinedRollbackSql, readRollbackState, releaseSurfaceViolations, ROLLBACK_SURFACE, SURFACE_CENSUS_SQL } from "../rollback-0007.ts";
 import { runtimeRoleViolations } from "../migrate-guards.ts";
 
 setDefaultTimeout(120_000);
@@ -1886,4 +1886,21 @@ test("real tree: the 0007 rollback census guard: a complete rollback, then no-op
   await db.exec("DROP TRIGGER ingest_erase_fence_summary_lock ON sessions.session_verdicts");
   expect((await ro()).census.state).toBe("absent");
   await expect(runSql(db, ROLLBACK_TXN)).rejects.toMatchObject({ code: ALREADY_ROLLED_BACK_SQLSTATE });
+});
+
+test("0007 rollback: the backend start identity is the same instant under any session TimeZone (its text form is not)", async () => {
+  const db = new PGlite();
+  open.push(db);
+  await db.exec("CREATE TABLE stat(backend_start timestamptz); INSERT INTO stat VALUES ('2026-12-09 02:14:14.123456+00')");
+  const read = async () => (await db.query<{ us: string; txt: string }>(`SELECT ${BACKEND_START_US}::text us, backend_start::text txt FROM stat`)).rows[0]!;
+  // The writer's session (UTC) and a readback session with another TimeZone (fixed offsets need no tz database).
+  await db.exec("SET TIME ZONE INTERVAL '+00:00' HOUR TO MINUTE");
+  const writer = await read();
+  await db.exec("SET TIME ZONE INTERVAL '+05:45' HOUR TO MINUTE");
+  const readback = await read();
+  expect(writer.us).toBe((BigInt(Date.UTC(2026, 11, 9, 2, 14, 14)) * 1000n + 123456n).toString());
+  expect(readback.us).toBe(writer.us);
+  expect(readback.txt).not.toBe(writer.txt); // the comparison the lander broke: text differs across sessions
+  // And it binds and compares as bigint (the liveness predicate's form).
+  expect((await db.query<{ n: number }>(`SELECT count(*)::int n FROM stat WHERE ${BACKEND_START_US} = $1::bigint`, [writer.us])).rows[0]!.n).toBe(1);
 });

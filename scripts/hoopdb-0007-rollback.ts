@@ -6,13 +6,14 @@
  *   HOOPDB_OWNER_URL=<migration owner URL, from the environment only>
  *   bun scripts/hoopdb-0007-rollback.ts --tree <canonical H3 worktree root> --expect-commit <full H3 sha>
  *
- * Before any rollback statement, the tool establishes and VERIFIES the rollback connection's backend identity on that
- * connection itself (SET application_name to a unique tag, then its own pg_stat_activity row: pid, backend_start, the
- * tag); without it nothing is sent (exit 2). The outcome is never inferred from the transaction's result alone: after it
- * (success, error or a lost connection) a FRESH connection waits until that exact backend (pid AND backend_start) no
- * longer exists (the transaction has settled), takes the migrator lock, and reads the complete named surface, the 4
- * ledger rows and the marker in ONE repeatable-read snapshot (settledReadback). Every unknown outcome prints the verified
- * identity. The verdict comes from that readback (reconcileRollback):
+ * The rollback transaction is opened FIRST; inside it, before any rollback statement, the tool sets a unique
+ * application_name (SET LOCAL) and VERIFIES its own backend identity (pg_stat_activity row: pid, exact start in epoch
+ * microseconds, the tag). The identity is therefore that of the very backend running the downs, even behind a
+ * transaction pooler; without it the transaction is rolled back and nothing else is sent (exit 2). The outcome is never
+ * inferred from the transaction's result alone: after it (success, error or a lost connection) a FRESH connection waits
+ * until that exact backend (pid AND start instant, TimeZone-independent) no longer exists (settled), then in ONE
+ * transaction takes the migrator lock and reads the complete named surface, the 4 ledger rows and the marker in ONE
+ * statement (settledReadback). Every unknown outcome prints the verified identity. The verdict (reconcileRollback):
  *   exit 0  rolled_back (surface absent, marker pending) or already_rolled_back (absent before and after, nothing changed)
  *   exit 3  refused_unchanged: refused or failed; the surface was COMPLETE before and nothing changed (H3 intact)
  *   exit 5  refused_not_h3: nothing changed, but the surface was already partial (or absent) before: NOT an intact H3
@@ -43,9 +44,9 @@ if (execFileSync("git", ["-C", tree, "status", "--porcelain", "--untracked-files
 const url = process.env.HOOPDB_OWNER_URL ?? fail("HOOPDB_OWNER_URL is required (environment only)");
 
 const r0007 = await import(join(tree, "src/hoopdb/rollback-0007.ts"));
-const sql: string = r0007.combinedRollbackSql(tree);
+const rest: string = r0007.rollbackTransactionRest(tree); // after ROLLBACK_BEGIN, through COMMIT
 
-/** A unique tag, SET on the rollback connection itself (a connection-string application_name cannot override it). */
+/** A unique tag, SET LOCAL inside the rollback transaction (a connection-string application_name cannot override it). */
 const TAG = `hoopdb-0007-rollback:${randomUUID()}`;
 
 /** A fresh connection: settled on `identity` (if any), under the migrator lock, one repeatable-read snapshot; closed. */
@@ -62,27 +63,19 @@ async function readback(identity?: unknown) {
 let before;
 try { before = await readback(); } catch (e) { fail(`cannot read the starting state, nothing attempted: ${(e as Error).message}`); }
 
-// The rollback connection: identity established and verified on it BEFORE the rollback SQL is sent.
+// The rollback transaction (runRollbackTransaction): opened first; its backend identity set and verified INSIDE it,
+// before the census guard and the downs are sent on the same connection, in the same transaction.
 const client = new pg.Client({ connectionString: url });
-let identity!: { pid: number; backend_start: string; application_name: string };
-try {
-  await client.connect();
-  await client.query(`SET application_name = '${TAG}'`);
-  identity = r0007.verifiedIdentity((await client.query(r0007.BACKEND_IDENTITY_SQL)).rows, TAG);
-} catch (e) {
-  await client.end().catch(() => {});
-  fail(`cannot establish the rollback connection's backend identity, nothing attempted: ${(e as Error).message}`);
-}
-
+let identity!: { pid: number; backend_start_us: string; application_name: string };
 let error: { code?: string; message?: string } | undefined;
 try {
-  await client.query(sql);
+  await client.connect();
+  ({ identity, error } = await r0007.runRollbackTransaction((text: string, params?: unknown[]) => client.query(text, params as never), rest, TAG));
 } catch (e) {
-  error = { code: (e as { code?: string }).code, message: (e as Error).message };
-  await client.query("ROLLBACK").catch(() => {});
-} finally {
   await client.end().catch(() => {});
+  fail(`cannot establish the rollback transaction's backend identity, nothing attempted: ${(e as Error).message}`);
 }
+await client.end().catch(() => {});
 
 let after;
 try { after = await readback(identity); } catch (e) {

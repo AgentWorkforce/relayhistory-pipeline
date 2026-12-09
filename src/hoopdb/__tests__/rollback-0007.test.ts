@@ -4,7 +4,9 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   ALREADY_ROLLED_BACK_SQLSTATE, classifySurface, combinedRollbackSql, reconcileRollback, rollbackBody, ROLLBACK_0007_FILES,
-  ROLLBACK_LEDGER_ROWS, ROLLBACK_SURFACE, RollbackUnsettled, settledReadback, SURFACE_CENSUS_SQL, verifiedIdentity, type RollbackReadback,
+  BACKEND_ALIVE_SQL, BACKEND_IDENTITY_SQL, IdentityNotEstablished, READBACK_SQL, ROLLBACK_BEGIN, ROLLBACK_LEDGER_ROWS, ROLLBACK_SURFACE,
+  rollbackTransactionRest, RollbackUnsettled, runRollbackTransaction, settledReadback, SURFACE_CENSUS_SQL, verifiedIdentity,
+  type RollbackReadback,
 } from "../rollback-0007.ts";
 
 const ROOT = join(import.meta.dir, "../../..");
@@ -57,7 +59,7 @@ test("the named 0007 rollback surface: 4 ledger rows and 40 objects; exact trigg
     expect(t.present).toContain("tgtype=30");
     expect(t.present).toContain("to_regprocedure('sessions.summary_erase_statement_gate()')");
   }
-  expect(SURFACE_CENSUS_SQL).toContain("AS o(what, present, trace)");
+  expect(SURFACE_CENSUS_SQL).toContain("AS o(ord, what, present, trace) ORDER BY o.ord");
   const rows = (present: (w: string) => boolean, trace: (w: string) => boolean = present) =>
     ROLLBACK_SURFACE.map((s) => ({ what: s.what, present: present(s.what), trace: trace(s.what) }));
   expect(classifySurface(rows(() => true)).state).toBe("complete");
@@ -98,54 +100,86 @@ test("0007 rollback: the tool's verdict comes from the reconciliation readback, 
   expect(reconcileRollback(partial, partial, { code: ALREADY_ROLLED_BACK_SQLSTATE })).toMatchObject({ outcome: "unknown", exit: 4 });
 });
 
-test("0007 rollback: the rollback backend identity must be verified on its own connection", () => {
+test("0007 rollback: the backend identity is verified, exact and TimeZone-independent (epoch microseconds, never text)", () => {
   const tag = "hoopdb-0007-rollback:abc";
-  expect(verifiedIdentity([{ pid: 41, backend_start: "2026-12-09 02:00:00+00", application_name: tag }], tag))
-    .toEqual({ pid: 41, backend_start: "2026-12-09 02:00:00+00", application_name: tag });
-  // A connection-string application_name that overrode the tag, no row, two rows, no start time: never verified.
-  expect(() => verifiedIdentity([{ pid: 41, backend_start: "t", application_name: "from-url" }], tag)).toThrow("not verified");
+  expect(BACKEND_IDENTITY_SQL).toContain("(extract(epoch FROM backend_start) * 1000000)::bigint");
+  expect(BACKEND_IDENTITY_SQL).not.toContain("backend_start::text");
+  expect(BACKEND_ALIVE_SQL).toContain("= $2::bigint");
+  expect(BACKEND_ALIVE_SQL).toContain("backend_start IS NULL OR"); // an invisible start cannot rule liveness out
+  expect(verifiedIdentity([{ pid: 41, backend_start_us: "1796782454123456", application_name: tag }], tag))
+    .toEqual({ pid: 41, backend_start_us: "1796782454123456", application_name: tag });
+  // An overridden tag, no row, two rows, a missing or non-integer start: never verified.
+  expect(() => verifiedIdentity([{ pid: 41, backend_start_us: "1", application_name: "from-url" }], tag)).toThrow("not verified");
   expect(() => verifiedIdentity([], tag)).toThrow("0 rows");
-  expect(() => verifiedIdentity([{ pid: 1, backend_start: "t", application_name: tag }, { pid: 2, backend_start: "t", application_name: tag }], tag)).toThrow("2 rows");
-  expect(() => verifiedIdentity([{ pid: 41, backend_start: null, application_name: tag }], tag)).toThrow("not verified");
+  expect(() => verifiedIdentity([{ pid: 1, backend_start_us: "1", application_name: tag }, { pid: 2, backend_start_us: "1", application_name: tag }], tag)).toThrow("2 rows");
+  expect(() => verifiedIdentity([{ pid: 41, backend_start_us: null, application_name: tag }], tag)).toThrow("not verified");
+  expect(() => verifiedIdentity([{ pid: 41, backend_start_us: "2026-12-09 02:14:14+00", application_name: tag }], tag)).toThrow("not verified");
 });
 
-test("0007 rollback: the settled readback waits for the rollback backend, then locks, then reads ONE snapshot", async () => {
-  const all = ROLLBACK_SURFACE.map((x) => ({ what: x.what, present: true, trace: true }));
+test("0007 rollback: the rollback transaction is opened first and its identity verified INSIDE it, before any rollback statement", async () => {
+  const rest = rollbackTransactionRest(ROOT);
+  expect(rest.split("\n")).not.toContain(ROLLBACK_BEGIN);
+  expect(rest.trimEnd().endsWith("COMMIT;")).toBe(true);
+  const tag = "hoopdb-0007-rollback:t1";
+  const fake = (idRows: unknown[], restFails?: { code: string }) => {
+    const calls: string[] = [];
+    const query = async (sql: string) => {
+      calls.push(sql === BACKEND_IDENTITY_SQL ? "identity" : sql === rest ? "rest" : sql);
+      if (sql === BACKEND_IDENTITY_SQL) return { rows: idRows };
+      if (sql === rest && restFails) throw Object.assign(new Error("refused"), restFails);
+      return { rows: [] };
+    };
+    return { calls, query };
+  };
+  const good = [{ pid: 7, backend_start_us: "123", application_name: tag }];
+  const a = fake(good);
+  expect(await runRollbackTransaction(a.query, rest, tag)).toEqual({ identity: { pid: 7, backend_start_us: "123", application_name: tag } });
+  expect(a.calls).toEqual([ROLLBACK_BEGIN, `SET LOCAL application_name = '${tag}'`, "identity", "rest"]);
+  // A refusal of the rollback itself is returned with the verified identity, after a ROLLBACK.
+  const b = fake(good, { code: "55000" });
+  expect(await runRollbackTransaction(b.query, rest, tag)).toMatchObject({ identity: { pid: 7 }, error: { code: "55000" } });
+  expect(b.calls).toEqual([ROLLBACK_BEGIN, `SET LOCAL application_name = '${tag}'`, "identity", "rest", "ROLLBACK"]);
+  // Identity not verified (e.g. a pooler or URL overrode the tag): ROLLBACK, and the rollback SQL is never sent.
+  const c = fake([{ pid: 7, backend_start_us: "123", application_name: "from-url" }]);
+  await expect(runRollbackTransaction(c.query, rest, tag)).rejects.toBeInstanceOf(IdentityNotEstablished);
+  expect(c.calls).toEqual([ROLLBACK_BEGIN, `SET LOCAL application_name = '${tag}'`, "identity", "ROLLBACK"]);
+  await expect(runRollbackTransaction(fake(good).query, rest, "bad'tag")).rejects.toBeInstanceOf(IdentityNotEstablished);
+});
+
+test("0007 rollback: the settled readback waits for the exact backend, then ONE transaction: lock, then ONE readback statement", async () => {
+  const census = ROLLBACK_SURFACE.map((x) => ({ what: x.what, present: true, trace: true }));
   const fake = (aliveFor: number) => {
     const calls: string[] = [];
     let polls = 0;
     const query = async (sql: string, params?: unknown[]) => {
-      if (sql.includes("pg_stat_activity")) {
+      if (sql === BACKEND_ALIVE_SQL) {
         calls.push(`alive?${String(params?.[0])}@${String(params?.[1])}`);
         return { rows: [{ n: polls++ < aliveFor ? 1 : 0 }] };
       }
-      calls.push(sql.startsWith("SELECT o.what") ? "census" : sql.includes("__96bulls_migrations") ? "ledger"
-        : sql.includes("__96bulls_role_validation") ? "marker" : sql);
-      if (sql.startsWith("SELECT o.what")) return { rows: all };
-      if (sql.includes("__96bulls_migrations")) return { rows: ROLLBACK_LEDGER_ROWS.map((name) => ({ name, sha256: "x" })) };
-      if (sql.includes("__96bulls_role_validation")) return { rows: [{ generation: "g3", status: "pass" }] };
+      calls.push(sql === READBACK_SQL ? "readback" : sql);
+      if (sql === READBACK_SQL) return { rows: [{ census, ledger: ROLLBACK_LEDGER_ROWS.map((name) => ({ name, sha256: "x" })),
+        marker: JSON.stringify([{ generation: "g3", status: "pass" }]) }] };
       return { rows: [] };
     };
     return { calls, query };
   };
   const slept: number[] = [];
   const sleep = async (ms: number) => { slept.push(ms); };
-  // Alive for two polls, then gone: only then the lock, the snapshot, the reads, unlock.
+  const id = { pid: 41, backend_start_us: "1796782454123456", application_name: "tag-1" };
   const a = fake(2);
-  const id = { pid: 41, backend_start: "s1", application_name: "tag-1" };
   const state = await settledReadback(a.query, id, { polls: 5, pollMs: 7, sleep });
-  expect(state.census.state).toBe("complete");
+  expect(state).toMatchObject({ census: { state: "complete" }, marker: [{ generation: "g3", status: "pass" }] });
+  expect(state.ledger).toHaveLength(4);
   expect(slept).toEqual([7, 7]);
-  // Settlement is by the verified backend (pid AND backend_start), never by application_name.
-  expect(a.calls).toEqual(["alive?41@s1", "alive?41@s1", "alive?41@s1", "SET lock_timeout = '30s'", "SELECT pg_advisory_lock(961996,1)",
-    "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", "census", "ledger", "marker", "COMMIT", "SELECT pg_advisory_unlock(961996,1)"]);
-  // Never settles: unsettled (the tool reports unknown), and nothing was read or locked.
+  // Settlement by the exact backend (pid AND start microseconds); then the lock and the read in ONE transaction.
+  expect(a.calls).toEqual(["alive?41@1796782454123456", "alive?41@1796782454123456", "alive?41@1796782454123456",
+    "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY", "SET LOCAL lock_timeout = '30s'", "SELECT pg_advisory_xact_lock(961996,1)", "readback", "COMMIT"]);
+  // Never settles: unsettled (the tool reports unknown with the identity); nothing locked or read.
   const b = fake(99);
-  await expect(settledReadback(b.query, { pid: 42, backend_start: "s2", application_name: "tag-2" }, { polls: 3, pollMs: 1, sleep }))
-    .rejects.toBeInstanceOf(RollbackUnsettled);
-  expect(b.calls).toEqual(["alive?42@s2", "alive?42@s2", "alive?42@s2"]);
-  // The starting readback (no rollback backend yet): no settlement poll, straight to the lock and the snapshot.
+  await expect(settledReadback(b.query, { ...id, pid: 42 }, { polls: 3, pollMs: 1, sleep })).rejects.toBeInstanceOf(RollbackUnsettled);
+  expect(b.calls).toEqual(["alive?42@1796782454123456", "alive?42@1796782454123456", "alive?42@1796782454123456"]);
+  // The starting readback (no rollback backend yet): no settlement poll.
   const c = fake(0);
   await settledReadback(c.query, undefined, { sleep });
-  expect(c.calls[0]).toBe("SET lock_timeout = '30s'");
+  expect(c.calls[0]).toBe("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY");
 });

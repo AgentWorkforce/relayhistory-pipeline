@@ -121,9 +121,9 @@ export const ROLLBACK_SURFACE: readonly SurfaceItem[] = [
   rel("table", "sessions.work_group_evidence_catch_up_cursor"),
 ];
 
-/** One row per surface item: (what text, present boolean, trace boolean). Read-only. */
-export const SURFACE_CENSUS_SQL = `SELECT o.what, o.present, o.trace FROM (VALUES\n${ROLLBACK_SURFACE
-  .map((s) => `  ('${s.what}', ${s.present}, ${s.trace})`).join(",\n")}\n) AS o(what, present, trace)`;
+/** One row per surface item, in ROLLBACK_SURFACE order: (ord int, what text, present boolean, trace boolean). Read-only. */
+export const SURFACE_CENSUS_SQL = `SELECT o.ord, o.what, o.present, o.trace FROM (VALUES\n${ROLLBACK_SURFACE
+  .map((s, i) => `  (${i}, '${s.what}', ${s.present}, ${s.trace})`).join(",\n")}\n) AS o(ord, what, present, trace) ORDER BY o.ord`;
 
 export type SurfaceState = "complete" | "absent" | "partial";
 /** present: exactly reviewed; missing: not exactly reviewed; traces: any remnant (present or not). */
@@ -167,10 +167,16 @@ BEGIN
 END
 $census_0007$;`;
 
-/** The single owner transaction: the census guard, then the four verified bodies in order. */
-export function combinedRollbackSql(root: string): string {
+/** The statement that opens the single owner transaction. */
+export const ROLLBACK_BEGIN = OUTER_BEGIN;
+/** The transaction's contents after ROLLBACK_BEGIN, through its COMMIT: the census guard, the four verified bodies. */
+export function rollbackTransactionRest(root: string): string {
   const bodies = ROLLBACK_0007_FILES.map((f) => `-- ${f.path}\n${rollbackBody(readFileSync(join(root, f.path), "utf8"), f.path, f.sha256)}`);
-  return `${OUTER_BEGIN}\n-- census guard (src/hoopdb/rollback-0007.ts)\n${CENSUS_GUARD}\n${bodies.join("\n")}\n${OUTER_COMMIT}\n`;
+  return `-- census guard (src/hoopdb/rollback-0007.ts)\n${CENSUS_GUARD}\n${bodies.join("\n")}\n${OUTER_COMMIT}\n`;
+}
+/** The single owner transaction as one script: ROLLBACK_BEGIN, then rollbackTransactionRest. */
+export function combinedRollbackSql(root: string): string {
+  return `${OUTER_BEGIN}\n${rollbackTransactionRest(root)}`;
 }
 
 /** What the database shows after a rollback attempt, read on a FRESH read-only connection. */
@@ -215,70 +221,117 @@ export function reconcileRollback(before: RollbackReadback, after: RollbackReadb
 
 type Query = (sql: string, params?: unknown[]) => Promise<{ rows: any[] }>;
 
-/** Reads the readback with the given query function (the caller owns the transaction; see settledReadback). */
+/**
+ * The whole readback as ONE statement (so one snapshot even under READ COMMITTED): the census, the 4 rollback ledger rows
+ * and the marker, each as JSON.
+ */
+export const READBACK_SQL = `SELECT
+  (SELECT json_agg(json_build_object('what', c.what, 'present', c.present, 'trace', c.trace) ORDER BY c.ord)
+     FROM (${SURFACE_CENSUS_SQL}) AS c) AS census,
+  (SELECT coalesce(json_agg(json_build_object('name', m.name, 'sha256', m.sha256) ORDER BY m.name COLLATE "C"), '[]'::json)
+     FROM sessions.__96bulls_migrations AS m
+    WHERE m.name IN (${ROLLBACK_LEDGER_ROWS.map((n) => `'${n}'`).join(", ")})) AS ledger,
+  (SELECT coalesce(json_agg(json_build_object('generation', v.generation, 'status', v.status) ORDER BY v.generation), '[]'::json)
+     FROM sessions.__96bulls_role_validation AS v WHERE v.name = 'session_directory_search_worker') AS marker`;
+const json = (v: unknown): any => (typeof v === "string" ? JSON.parse(v) : v);
+/** Reads the readback with ONE statement (the caller owns the transaction and the lock; see settledReadback). */
 export async function readRollbackState(query: Query): Promise<RollbackReadback> {
-  const census = classifySurface((await query(SURFACE_CENSUS_SQL)).rows);
-  const ledger = (await query(`SELECT name, sha256 FROM sessions.__96bulls_migrations
-      WHERE name IN (${ROLLBACK_LEDGER_ROWS.map((n) => `'${n}'`).join(", ")}) ORDER BY name COLLATE "C"`))
-    .rows.map((r) => ({ name: String(r.name), sha256: String(r.sha256) }));
-  const marker = (await query("SELECT generation, status FROM sessions.__96bulls_role_validation WHERE name='session_directory_search_worker' ORDER BY generation"))
-    .rows.map((r) => ({ generation: String(r.generation), status: String(r.status) }));
+  const row = (await query(READBACK_SQL)).rows[0]!;
+  const census = classifySurface((json(row.census) as any[]).map((r) => ({ what: String(r.what), present: r.present === true, trace: r.trace === true })));
+  const ledger = (json(row.ledger) as any[]).map((r) => ({ name: String(r.name), sha256: String(r.sha256) }));
+  const marker = (json(row.marker) as any[]).map((r) => ({ generation: String(r.generation), status: String(r.status) }));
   return { census, ledger, marker };
 }
 
 /** The rollback backend is still alive after the wait: its transaction may yet commit or roll back. */
 export class RollbackUnsettled extends Error {}
 
-/** The rollback connection's backend, verified on that connection before any rollback statement is sent. */
-export interface BackendIdentity { pid: number; backend_start: string; application_name: string }
-/** Run on the rollback connection itself, after `SET application_name`: exactly one row, its own backend. */
+/**
+ * The rollback transaction's backend, verified INSIDE that transaction (so on the very backend that runs the downs, even
+ * behind a transaction pooler). backend_start_us is the exact start time as integer microseconds since the epoch: an
+ * invariant independent of any session's TimeZone or DateStyle (never compared as text).
+ */
+export interface BackendIdentity { pid: number; backend_start_us: string; application_name: string }
+/** The exact, TimeZone-independent start of a backend: integer microseconds since the epoch. */
+export const BACKEND_START_US = "(extract(epoch FROM backend_start) * 1000000)::bigint";
+/** Run inside the rollback transaction, after `SET LOCAL application_name`: exactly one row, its own backend. */
 export const BACKEND_IDENTITY_SQL =
-  "SELECT pid, backend_start::text AS backend_start, application_name FROM pg_stat_activity WHERE pid = pg_backend_pid()";
-/** The verified identity, or an Error (then nothing may be sent on that connection). */
+  `SELECT pid, ${BACKEND_START_US}::text AS backend_start_us, application_name FROM pg_stat_activity WHERE pid = pg_backend_pid()`;
+/**
+ * Liveness of a verified backend: a row with that pid whose start is that exact instant, or whose start is not visible
+ * (cannot be ruled out). A reused pid (a later start) does not match.
+ */
+export const BACKEND_ALIVE_SQL =
+  `SELECT count(*)::int n FROM pg_stat_activity WHERE pid = $1::int AND (backend_start IS NULL OR ${BACKEND_START_US} = $2::bigint)`;
+/** The verified identity, or an Error (then the transaction is rolled back and nothing else is sent). */
 export function verifiedIdentity(rows: readonly any[], tag: string): BackendIdentity {
   if (rows.length !== 1) throw new Error(`backend identity: ${rows.length} rows for pg_backend_pid()`);
   const r = rows[0]!;
-  const id = { pid: Number(r.pid), backend_start: String(r.backend_start ?? ""), application_name: String(r.application_name ?? "") };
-  if (!Number.isInteger(id.pid) || id.pid <= 0 || id.backend_start === "" || id.application_name !== tag)
+  const id = { pid: Number(r.pid), backend_start_us: String(r.backend_start_us ?? ""), application_name: String(r.application_name ?? "") };
+  if (!Number.isInteger(id.pid) || id.pid <= 0 || !/^[0-9]+$/.test(id.backend_start_us) || id.application_name !== tag)
     throw new Error(`backend identity not verified: ${JSON.stringify(id)} (expected application_name ${tag})`);
   return id;
 }
 
+/** The rollback transaction's identity could not be verified: it was rolled back before any rollback statement. */
+export class IdentityNotEstablished extends Error {}
+/**
+ * The rollback transaction on ONE connection (`query`): ROLLBACK_BEGIN; SET LOCAL application_name = tag; the backend
+ * identity verified INSIDE the transaction (so it is the backend that runs the downs, even behind a transaction pooler);
+ * only then `rest` (rollbackTransactionRest: the census guard, the four bodies, COMMIT) in the same transaction. Identity
+ * not verified: ROLLBACK, IdentityNotEstablished, nothing else sent. A failure of `rest` is returned (never thrown) with
+ * the verified identity, for the settled reconciliation.
+ */
+export async function runRollbackTransaction(query: Query, rest: string, tag: string):
+  Promise<{ identity: BackendIdentity; error?: { code?: string; message?: string } }> {
+  if (!/^[A-Za-z0-9:_-]{1,63}$/.test(tag)) throw new IdentityNotEstablished(`invalid application_name tag ${JSON.stringify(tag)}`);
+  let identity: BackendIdentity;
+  try {
+    await query(ROLLBACK_BEGIN);
+    await query(`SET LOCAL application_name = '${tag}'`);
+    identity = verifiedIdentity((await query(BACKEND_IDENTITY_SQL)).rows, tag);
+  } catch (e) {
+    await query("ROLLBACK").catch(() => {});
+    throw new IdentityNotEstablished((e as Error).message);
+  }
+  try {
+    await query(rest);
+    return { identity };
+  } catch (e) {
+    await query("ROLLBACK").catch(() => {});
+    return { identity, error: { code: (e as { code?: string }).code, message: (e as Error).message } };
+  }
+}
+
 /**
  * A SETTLED, coherent readback on a fresh connection (`query`; never the rollback's own connection):
- *  1. settlement (when `identity` is given): wait until the rollback connection's VERIFIED backend (pid AND
- *     backend_start, so a reused pid never matches) no longer exists: its transaction has then ended, committed or rolled
- *     back. Still alive after `polls` checks: RollbackUnsettled (outcome unknown).
- *  2. the migrator lock (961996,1, session level; waits for any holder, bounded by lock_timeout), acquired BEFORE the
- *     snapshot;
- *  3. ONE REPEATABLE READ READ ONLY transaction for the census, the ledger rows and the marker;
- *  4. unlock.
+ *  1. settlement (when `identity` is given): wait until the rollback transaction's VERIFIED backend (pid AND exact start
+ *     instant, so a reused pid never matches; an invisible start counts as alive) no longer exists: its transaction has
+ *     then ended, committed or rolled back. Still alive after `polls` checks: RollbackUnsettled (outcome unknown).
+ *  2. ONE transaction (pooler-safe: a transaction is never split across server backends): BEGIN READ ONLY, SET LOCAL
+ *     lock_timeout, the migrator lock (pg_advisory_xact_lock(961996,1): waits for any holder), then the whole readback as
+ *     ONE statement (READBACK_SQL), whose READ COMMITTED snapshot is taken after the lock is granted; COMMIT.
  */
 export async function settledReadback(query: Query, identity: BackendIdentity | undefined,
   opts: { polls?: number; pollMs?: number; sleep?: (ms: number) => Promise<void> } = {}): Promise<RollbackReadback> {
   const { polls = 60, pollMs = 1000, sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms)) } = opts;
   for (let i = 0; identity; i++) {
-    const alive = Number((await query("SELECT count(*)::int n FROM pg_stat_activity WHERE pid = $1::int AND backend_start::text = $2::text",
-      [identity.pid, identity.backend_start])).rows[0]!.n);
+    const alive = Number((await query(BACKEND_ALIVE_SQL, [identity.pid, identity.backend_start_us])).rows[0]!.n);
     if (alive === 0) break;
     if (i + 1 >= polls)
-      throw new RollbackUnsettled(`the rollback backend (pid ${identity.pid}, started ${identity.backend_start}) is still alive; its transaction is not settled`);
+      throw new RollbackUnsettled(`the rollback backend (pid ${identity.pid}, start ${identity.backend_start_us} us) is still alive; its transaction is not settled`);
     await sleep(pollMs);
   }
-  await query("SET lock_timeout = '30s'");
-  await query("SELECT pg_advisory_lock(961996,1)");
+  await query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY");
   try {
-    await query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-    try {
-      const state = await readRollbackState(query);
-      await query("COMMIT");
-      return state;
-    } catch (e) {
-      await query("ROLLBACK").catch(() => {});
-      throw e;
-    }
-  } finally {
-    await query("SELECT pg_advisory_unlock(961996,1)");
+    await query("SET LOCAL lock_timeout = '30s'");
+    await query("SELECT pg_advisory_xact_lock(961996,1)");
+    const state = await readRollbackState(query);
+    await query("COMMIT");
+    return state;
+  } catch (e) {
+    await query("ROLLBACK").catch(() => {});
+    throw e;
   }
 }
 
