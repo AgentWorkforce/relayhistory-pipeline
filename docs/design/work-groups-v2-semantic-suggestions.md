@@ -393,6 +393,13 @@ Before implementation can merge:
 
 - the pinned v2 contract and this design agree on semantic kind, title/summary, confidence,
   freshness, evidence, ID, and cursor behavior;
+- a synthetic end-to-end fixture gives the producer at least two visible sessions in one
+  workspace with different task titles and related scrubbed short summaries; the exact
+  spawn/title rules leave them ungrouped, option 3 emits one semantic group, and that exact
+  snapshot passes the shared reader/Desktop decoder fixture with stable ID, member confidence,
+  freshness, and optional label fields;
+- the fixture's reduced-visibility view removes a hidden semantic member without leaking its
+  identity, count, confidence, or former membership, while exact groups remain byte-identical;
 - deterministic fixtures cover exact versus semantic groups, visibility loss, expiry,
   split/merge lineage, tie refusal, model refusal, and budget refusal;
 - cross-tenant mutations fail at reader, producer, cache, lineage, publish, and erase layers;
