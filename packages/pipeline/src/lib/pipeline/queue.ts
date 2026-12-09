@@ -157,6 +157,8 @@ export function postgresPipelineQueue(
   const statement = coalesceSql(jobs);
   const coalesced = async (messages: readonly StageMessage[], send?: SendOptions) => {
     if (!messages.length) return;
+    // A send with a delay promises a first-delivery hold: it is never merged with a job due at another time.
+    if (delayOf(send) > 0) return insert(messages, send);
     for (const message of messages) checked(message);
     const plain: StageMessage[] = [];
     const keyed: { message: StageMessage; key: NonNullable<ReturnType<typeof coalesceIdentity>>; lock: string }[] = [];
@@ -174,7 +176,7 @@ export function postgresPipelineQueue(
     for (const { message, key, lock } of keyed) {
       await sql.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [lock]);
       await sql.query(statement, [
-        JSON.stringify(message), delayOf(send), key.stage, key.org, key.workspace,
+        JSON.stringify(message), key.stage, key.org, key.workspace,
         key.harness, key.session, key.machine, key.revision, key.manifestKey,
       ]);
     }
@@ -192,7 +194,9 @@ export interface PostgresProducerOptions extends PostgresQueueOptions {
    * with a full session identity and a numeric revision keeps at most one
    * pending, never-delivered job per (org, workspace, harness, session,
    * machine, stage) instead of adding one per revision (`coalesceSql`). Every
-   * other message, and every message with this unset, takes today's INSERT.
+   * other message, every send with a delay (`delaySeconds` > 0: its
+   * first-delivery hold is never merged with a job due at another time), and
+   * every message with this unset, takes today's INSERT.
    *
    * `sql` MUST be ONE open transaction (one connection inside BEGIN ... COMMIT):
    * the per-session advisory lock that makes concurrent enqueuers safe is held until
@@ -249,15 +253,17 @@ export function coalesceIdentity(message: StageMessage):
 }
 
 /**
- * One coalesced enqueue, run after `pg_advisory_xact_lock` on the session, in the
- * same transaction. $1 message, $2 delay seconds, $3 stage, $4 org, $5
- * workspace, $6 harness, $7 session, $8 machine, $9 revision, $10 manifest key.
+ * One coalesced enqueue of a message due NOW (a send with a delay never gets
+ * here: it takes the plain INSERT), run after `pg_advisory_xact_lock` on the
+ * session, in the same transaction. $1 message, $2 stage, $3 org, $4
+ * workspace, $5 harness, $6 session, $7 machine, $8 revision, $9 manifest key.
  *
- * - `stored`: this key's jobs that were never delivered and are not in flight:
- *   not dead-lettered, no attempt counted, and either unleased or under a lease
- *   that has expired (a claim that never started). A job under a live lease
- *   (a consumer's claim, or an age-out pass holding it) or one retrying after a
- *   delivery is never touched.
+ * - `stored`: this key's jobs that were never delivered and are claimable now:
+ *   not dead-lettered, no attempt counted, and visible_at <= now(), i.e.
+ *   unleased and due, or under a lease that has expired (a claim that never
+ *   started). A job under a live lease (a consumer's claim, or an age-out pass
+ *   holding it), a delayed send not yet due, or one retrying after a delivery
+ *   is never touched, and never coverage: the message is inserted beside it.
  * - `eligible`: of those, only rows a consumer would accept and that pass
  *   exactly what `checked()` and `coalesceIdentity` require of an incoming
  *   message: the envelope (`v` = 1, the stage, a context object with a valid
@@ -276,7 +282,8 @@ export function coalesceIdentity(message: StageMessage):
  *   (FIFO, fresh-first, SUMMARY_MAX_AGE_DAYS). The message itself is not
  *   written.
  * - otherwise `target`, the eligible job first in claim order (visible_at, id),
- *   is replaced: deleted, and this message inserted with its visible_at and a
+ *   is replaced: deleted, and this message inserted with its visible_at (already
+ *   due, so never earlier than this message's own due time, which is now) and a
  *   new enqueue time (the id, trace id, work key and context are the new
  *   message's).
  * - either DELETE re-checks the not-in-flight condition on the row's latest
@@ -296,10 +303,10 @@ function coalesceSql(jobs: string) {
   return `WITH stored AS (
            SELECT id, visible_at, message
              FROM ${jobs}
-            WHERE stage = $3 AND org_id = $4 AND workspace_id = $5
-              AND session_id = $7 AND machine_id = $8
+            WHERE stage = $2 AND org_id = $3 AND workspace_id = $4
+              AND session_id = $6 AND machine_id = $7
               AND NOT dlq AND attempts = 0
-              AND (lease_id IS NULL OR visible_at <= now())
+              AND visible_at <= now()
          ), keyed AS (
            SELECT id, visible_at,
                   CASE WHEN jsonb_typeof(message->'revision') = 'number'
@@ -307,7 +314,7 @@ function coalesceSql(jobs: string) {
                   message#>>'{payload,manifestKey}' AS manifest_key
              FROM stored
             WHERE message->'v' = '1'::jsonb
-              AND jsonb_typeof(message->'stage') = 'string' AND message->>'stage' = $3
+              AND jsonb_typeof(message->'stage') = 'string' AND message->>'stage' = $2
               AND jsonb_typeof(message->'ctx') = 'object'
               AND jsonb_typeof(message#>'{ctx,traceId}') = 'string'
               AND message#>>'{ctx,traceId}' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
@@ -317,22 +324,22 @@ function coalesceSql(jobs: string) {
               AND jsonb_typeof(message#>'{payload,manifestKey}') = 'string'
               AND message#>>'{payload,manifestKey}' <> ''
               AND message#>'{payload,deleted}' IS DISTINCT FROM 'true'::jsonb
-              AND message#>'{ctx,orgId}' = to_jsonb($4::text)
-              AND message#>'{ctx,workspaceId}' = to_jsonb($5::text)
-              AND message#>'{ctx,sessionId}' = to_jsonb($7::text)
-              AND message#>'{ctx,machineId}' = to_jsonb($8::text)
-              AND (message#>'{payload,workspaceId}' IS NULL OR message#>'{payload,workspaceId}' = to_jsonb($5::text))
-              AND (message#>'{payload,sessionId}' IS NULL OR message#>'{payload,sessionId}' = to_jsonb($7::text))
-              AND (message#>'{payload,machineId}' IS NULL OR message#>'{payload,machineId}' = to_jsonb($8::text))
+              AND message#>'{ctx,orgId}' = to_jsonb($3::text)
+              AND message#>'{ctx,workspaceId}' = to_jsonb($4::text)
+              AND message#>'{ctx,sessionId}' = to_jsonb($6::text)
+              AND message#>'{ctx,machineId}' = to_jsonb($7::text)
+              AND (message#>'{payload,workspaceId}' IS NULL OR message#>'{payload,workspaceId}' = to_jsonb($4::text))
+              AND (message#>'{payload,sessionId}' IS NULL OR message#>'{payload,sessionId}' = to_jsonb($6::text))
+              AND (message#>'{payload,machineId}' IS NULL OR message#>'{payload,machineId}' = to_jsonb($7::text))
               AND (message#>'{payload,harness}' IS NULL OR message#>'{ctx,harness}' IS NULL
                    OR message#>'{payload,harness}' = message#>'{ctx,harness}')
-              AND coalesce(message#>'{payload,harness}', message#>'{ctx,harness}') = to_jsonb($6::text)
+              AND coalesce(message#>'{payload,harness}', message#>'{ctx,harness}') = to_jsonb($5::text)
          ), eligible AS (
            SELECT id, visible_at, revision, manifest_key FROM keyed
             WHERE revision >= 0 AND revision = trunc(revision) AND revision <= 9007199254740991
          ), covering AS (
            SELECT id, visible_at FROM eligible
-            WHERE revision > $9::bigint OR (revision = $9::bigint AND manifest_key = $10)
+            WHERE revision > $8::bigint OR (revision = $8::bigint AND manifest_key = $9)
             ORDER BY revision DESC, visible_at, id
             LIMIT 1
          ), target AS (
@@ -348,7 +355,7 @@ function coalesceSql(jobs: string) {
            DELETE FROM ${jobs} AS j USING chosen
             WHERE j.id = chosen.id
               AND NOT j.dlq AND j.attempts = 0
-              AND (j.lease_id IS NULL OR j.visible_at <= now())
+              AND j.visible_at <= now()
            RETURNING chosen.refresh, chosen.visible_at, j.message
          ), inserted AS (
            INSERT INTO ${jobs} (stage, work_key, trace_id, org_id, workspace_id,
@@ -360,8 +367,7 @@ function coalesceSql(jobs: string) {
                SELECT r.message AS m, r.visible_at AS at FROM removed AS r WHERE r.refresh
                UNION ALL
                SELECT $1::jsonb,
-                      least(coalesce((SELECT r.visible_at FROM removed AS r WHERE NOT r.refresh), 'infinity'::timestamptz),
-                            now() + make_interval(secs => $2::integer))
+                      coalesce((SELECT r.visible_at FROM removed AS r WHERE NOT r.refresh), now())
                 WHERE NOT EXISTS (SELECT 1 FROM removed AS r WHERE r.refresh)
              ) AS x (m, at)
            RETURNING id

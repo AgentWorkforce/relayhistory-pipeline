@@ -299,5 +299,12 @@ describe("summary enqueue coalescing", () => {
     expect([2, 4, 6].map((i) => { const m = JSON.parse(String(on.calls[i]!.params[0])) as StageMessage; return [m.stage, m.revision]; }))
       .toEqual([["summary-short", 1], ["summary-short", 2], ["summary-long", 1]]);
     expect(COALESCED_STAGES).toEqual(["summary-short", "summary-long"]);
+    // A delayed send never coalesces: with it on, the batch is today's one INSERT, delay included.
+    const delayedPlain = record();
+    await postgresPipelineQueue(delayedPlain.sql).sendBatch(batch, { delaySeconds: 90 });
+    const delayedOn = record();
+    await postgresPipelineQueue(delayedOn.sql, { coalesceSummaries: true }).sendBatch(batch, { delaySeconds: 90 });
+    expect(delayedOn.calls).toEqual(delayedPlain.calls);
+    expect(delayedOn.calls[0]!.params[1]).toBe(90);
   });
 });
