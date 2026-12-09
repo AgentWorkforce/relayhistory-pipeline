@@ -43,7 +43,8 @@ import { createdSessionsFunctions, sessionsFunctionAclDrift } from "../migrate-g
 import { CONSUMER_RUNTIME_FUNCTIONS, RUNTIME_APPLICATION_FUNCTIONS } from "../migrate-guards.ts";
 import { schemaVerdict, sessionsFunctionGateSql, type ExpectedSchema, type Transact } from "../../shared/db.ts";
 import { SESSION_BOOTSTRAP_FILES } from "../session-bootstrap-chain.ts";
-import { combinedRollbackSql } from "../rollback-0007.ts";
+import { ALREADY_ROLLED_BACK_SQLSTATE, classifySurface, combinedRollbackSql, readRollbackState, releaseSurfaceViolations, ROLLBACK_SURFACE, SURFACE_CENSUS_SQL } from "../rollback-0007.ts";
+import { runtimeRoleViolations } from "../migrate-guards.ts";
 
 setDefaultTimeout(120_000);
 const LOCAL: MigrationProfile = { mode: "local", shim: false, bootstrap: false, verify: true, runtimeRole: "postgres" };
@@ -1536,6 +1537,7 @@ type H2Tree = {
   runMigrations: typeof runMigrations; generation: () => Promise<string>;
   inspectReleaseBoundary: (c: MigrationClient) => Promise<unknown>;
   refreshReleaseBoundary: (c: MigrationClient, planned: unknown) => Promise<unknown>;
+  runtimeRoleViolations: typeof runtimeRoleViolations;
 };
 async function withH2Migrator<T>(work: (h2: H2Tree) => Promise<T>): Promise<T> {
   const present = () => { try { execFileSync("git", ["-C", REPO_ROOT, "cat-file", "-e", `${H2_COMMIT}^{commit}`], { stdio: "ignore" }); return true; } catch { return false; } };
@@ -1557,8 +1559,10 @@ async function withH2Migrator<T>(work: (h2: H2Tree) => Promise<T>): Promise<T> {
       try { execFileSync("ln", ["-s", join(REPO_ROOT, nm), join(dir, nm)]); } catch { /* absent in this tree */ }
     const migrate = await import(join(dir, "src/hoopdb/migrate.ts"));
     const boundary = await import(join(dir, "src/hoopdb/schema-release-boundary.ts"));
+    const guards = await import(join(dir, "src/hoopdb/migrate-guards.ts"));
     return await work({ root: dir, runMigrations: migrate.runMigrations, generation: migrate.generation,
-      inspectReleaseBoundary: boundary.inspectReleaseBoundary, refreshReleaseBoundary: boundary.refreshReleaseBoundary });
+      inspectReleaseBoundary: boundary.inspectReleaseBoundary, refreshReleaseBoundary: boundary.refreshReleaseBoundary,
+      runtimeRoleViolations: guards.runtimeRoleViolations });
   } finally {
     execFileSync("git", ["-C", REPO_ROOT, "worktree", "remove", "--force", dir], { stdio: "ignore" });
   }
@@ -1590,6 +1594,12 @@ const boundaryBody = async (d: PGlite) => (await d.query<{ h: string | null }>(
   "SELECT md5(prosrc) h FROM pg_proc WHERE oid=to_regprocedure('hoopdb_boundary.sessions_function_boundary()')")).rows[0]?.h ?? null;
 const rtPriv = async (db: PGlite, p: string) =>
   (await db.query<{ ok: boolean }>(`SELECT has_table_privilege('${RT}','sessions.session_summaries',$1) ok`, [p])).rows[0]!.ok;
+/** `hoopdb-release-boundary.ts verify`'s surface/ACL check with the given release's own role guard (hosted profile). */
+const verifyViolations = (db: PGlite, dir: "h2" | "h3", guard: typeof runtimeRoleViolations) =>
+  releaseSurfaceViolations((text, params) => db.query(text, params), dir, RT,
+    () => guard(client(db), { mode: "supabase", role: RT, login: false },
+      { ledger: "sessions.__96bulls_migrations", marker: "sessions.__96bulls_role_validation" }, "post", [], {}));
+const census = async (db: PGlite) => classifySurface((await db.query<{ what: string; present: boolean }>(SURFACE_CENSUS_SQL)).rows);
 type BoundaryTree = { inspectReleaseBoundary: H2Tree["inspectReleaseBoundary"]; refreshReleaseBoundary: H2Tree["refreshReleaseBoundary"] };
 /** A tree's release boundary wrapper, under the migrator lock (as its release apply runs it). */
 async function refreshBoundary(db: PGlite, tree: BoundaryTree) {
@@ -1636,9 +1646,10 @@ for (const fb of ["global-default-revoke", "event-trigger"] as const) {
       for (const n of H3_STEPS) expect(await ledger(db)).not.toContain(n);
       expect(await marker(db)).toEqual([{ generation: full.generation, status: "pending" }]);
       expect(await boundaryBody(db)).toBe(h3Boundary);
-      // A repeat refuses (the downs' own guards) and changes nothing; the operator tool reports it as already rolled back.
+      expect((await census(db)).state).toBe("absent");
+      // A repeat is the census guard's classified no-op (whole surface absent, under the lock): nothing changes.
       const afterOnce = await fingerprint(db);
-      await expect(runSql(db, ROLLBACK_TXN)).rejects.toMatchObject({ code: "55000" });
+      await expect(runSql(db, ROLLBACK_TXN)).rejects.toMatchObject({ code: ALREADY_ROLLED_BACK_SQLSTATE });
       expect(await fingerprint(db)).toBe(afterOnce);
       if (fb === "event-trigger") {
         // The H2 migrator refuses on the H3 boundary, read-only, before any write.
@@ -1653,6 +1664,15 @@ for (const fb of ["global-default-revoke", "event-trigger"] as const) {
       expect(await marker(db)).toEqual([{ generation: h2Generation, status: "pass" }]);
       for (const p of ["SELECT", "INSERT", "UPDATE", "DELETE"]) expect(await rtPriv(db, p)).toBe(true);
       expect(await fingerprint(db)).toBe(pureH2);
+      // verify --expect h2: surface absent, exact summary ACL, the H2 release's own role guard. An excess TRUNCATE fails.
+      expect(await verifyViolations(db, "h2", h2.runtimeRoleViolations)).toEqual([]);
+      expect((await census(db)).state).toBe("absent");
+      await db.exec(`GRANT TRUNCATE ON sessions.session_summaries TO ${RT}`);
+      expect(await verifyViolations(db, "h2", h2.runtimeRoleViolations))
+        .toContain(`${RT} has excess TRUNCATE on sessions.session_summaries`);
+      await db.exec(`REVOKE TRUNCATE ON sessions.session_summaries FROM ${RT}`);
+      expect(await verifyViolations(db, "h2", h2.runtimeRoleViolations)).toEqual([]);
+      expect(await fingerprint(db)).toBe(pureH2);
       // (4) Reapply H3: the H3 wrapper under the lock, then this tree's migrator: exact H3 again.
       await refreshBoundary(db, H3);
       expect(await boundaryBody(db)).toBe(h3Boundary);
@@ -1660,6 +1680,11 @@ for (const fb of ["global-default-revoke", "event-trigger"] as const) {
       expect(await marker(db)).toEqual([{ generation: full.generation, status: "pass" }]);
       for (const p of ["SELECT", "INSERT", "UPDATE", "DELETE"]) expect(await rtPriv(db, p)).toBe(false);
       expect(await fingerprint(db)).toBe(h3);
+      // verify --expect h3: complete surface, exact H3 ACL, this release's role guard. A missing 0007 trigger fails.
+      expect(await verifyViolations(db, "h3", runtimeRoleViolations)).toEqual([]);
+      await db.exec("DROP TRIGGER ingest_erase_fence_verdict_lock ON sessions.session_verdicts");
+      expect(await verifyViolations(db, "h3", runtimeRoleViolations))
+        .toContain("H3 surface missing (trigger ingest_erase_fence_verdict_lock on sessions.session_verdicts)");
     });
   });
 
@@ -1762,7 +1787,7 @@ test("real tree: the 0007 rollback artifact proves the whole path eligible first
   const noHealthLedger = await ledger(noHealth);
   await noHealth.exec("DROP TABLE sessions.work_group_evidence_catch_up_health");
   await expect(runSql(noHealth, ROLLBACK_TXN)).rejects.toMatchObject({ code: "55000",
-    message: expect.stringContaining("an object a down needs is missing: table work_group_evidence_catch_up_health") });
+    message: expect.stringContaining(`the named rollback surface is partial (${ROLLBACK_SURFACE.length - 1} of ${ROLLBACK_SURFACE.length} present; missing: table sessions.work_group_evidence_catch_up_health)`) });
   expect(await cutoverObjects(noHealth)).toBe(7);
   expect(await ledger(noHealth)).toEqual(noHealthLedger);
   expect(await marker(noHealth)).toEqual(noHealthMarker);
@@ -1771,10 +1796,49 @@ test("real tree: the 0007 rollback artifact proves the whole path eligible first
   await runMigrations(client(fresh), { profile: SELFHOSTED });
   const freshMarker = await marker(fresh);
   await fresh.exec(`DELETE FROM sessions.__96bulls_migrations WHERE name='${CUTOVER}'`);
-  await expect(runSql(fresh, ROLLBACK_TXN)).rejects.toMatchObject({ code: "55000", message: expect.stringContaining("exist without the ledger row") });
+  await expect(runSql(fresh, ROLLBACK_TXN)).rejects.toMatchObject({ code: "55000",
+    message: expect.stringContaining(`surface is partial (${ROLLBACK_SURFACE.length - 1} of ${ROLLBACK_SURFACE.length} present; missing: ledger ${CUTOVER})`) });
   await fresh.exec(`INSERT INTO sessions.__96bulls_migrations(name, sha256) VALUES ('${CUTOVER}', '${UP_SHA}')`);
   await fresh.exec("DROP TRIGGER ingest_erase_fence_verdict_lock ON sessions.session_verdicts");
-  await expect(runSql(fresh, ROLLBACK_TXN)).rejects.toMatchObject({ code: "55000", message: expect.stringContaining("expected 7 objects, found 6") });
-  expect(await cutoverObjects(fresh)).toBe(6);
+  const missingVerdictLock = "missing: trigger ingest_erase_fence_verdict_lock on sessions.session_verdicts)";
+  await expect(runSql(fresh, ROLLBACK_TXN)).rejects.toMatchObject({ code: "55000", message: expect.stringContaining(missingVerdictLock) });
+  // A same-named trigger on ANOTHER relation does not stand in for it (relation-qualified census).
+  await fresh.exec("CREATE TRIGGER ingest_erase_fence_verdict_lock BEFORE INSERT ON sessions.session_summaries FOR EACH STATEMENT EXECUTE FUNCTION sessions.summary_erase_statement_gate()");
+  await expect(runSql(fresh, ROLLBACK_TXN)).rejects.toMatchObject({ code: "55000", message: expect.stringContaining(missingVerdictLock) });
+  expect(await cutoverObjects(fresh)).toBe(7); // the name-only count is fooled; the census is not
   expect(await marker(fresh)).toEqual(freshMarker);
+  expect((await census(fresh)).state).toBe("partial");
+});
+
+test("real tree: the 0007 rollback census guard: a complete rollback, then no-op only for a fully absent surface; a surviving gate function refuses", async () => {
+  const db = await realDb();
+  await runMigrations(client(db), { profile: SELFHOSTED });
+  const ro = async () => readRollbackState((text, params) => db.query(text, params));
+  const h3 = await ro();
+  expect(h3.census.state).toBe("complete");
+  expect(h3.ledger).toHaveLength(4);
+  await runSql(db, ROLLBACK_TXN);
+  const rolled = await ro();
+  expect(rolled.census.state).toBe("absent");
+  expect(rolled.ledger).toEqual([]);
+  expect(rolled.marker).toEqual([{ generation: h3.marker[0]!.generation, status: "pending" }]);
+  const absent = await fingerprint(db);
+  // Fully absent: the classified no-op, nothing changes.
+  await expect(runSql(db, ROLLBACK_TXN)).rejects.toMatchObject({ code: ALREADY_ROLLED_BACK_SQLSTATE });
+  expect(await fingerprint(db)).toBe(absent);
+  // A surviving 0007 gate function (ledger row, view and triggers gone): partial, refused, never "already rolled back".
+  await db.exec("CREATE FUNCTION sessions.summary_erase_statement_gate() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NULL; END$$");
+  const withGate = await fingerprint(db);
+  await expect(runSql(db, ROLLBACK_TXN)).rejects.toMatchObject({ code: "55000",
+    message: expect.stringContaining(`surface is partial (1 of ${ROLLBACK_SURFACE.length} present;`) });
+  expect(await fingerprint(db)).toBe(withGate);
+  expect((await ro()).census).toMatchObject({ state: "partial", present: ["fn sessions.summary_erase_statement_gate()"] });
+  // A same-named 0007 trigger on ANOTHER relation (the real one is on session_summaries) is not the 0007 trigger: once
+  // the gate is gone, the surface is absent again and the guard reports the no-op.
+  await db.exec("DROP FUNCTION sessions.summary_erase_statement_gate()");
+  await db.exec("CREATE FUNCTION sessions.x_noop_trigger() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NULL; END$$");
+  await db.exec(`CREATE TRIGGER ingest_erase_fence_summary_lock BEFORE INSERT ON sessions.session_verdicts
+    FOR EACH STATEMENT EXECUTE FUNCTION sessions.x_noop_trigger()`);
+  expect((await ro()).census.state).toBe("absent");
+  await expect(runSql(db, ROLLBACK_TXN)).rejects.toMatchObject({ code: ALREADY_ROLLED_BACK_SQLSTATE });
 });

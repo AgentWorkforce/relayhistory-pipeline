@@ -5,7 +5,9 @@
  * Each file is a complete transaction on its own (outer `BEGIN ISOLATION LEVEL READ COMMITTED;` ... `COMMIT;`). This module
  * verifies every file's exact bytes (pinned sha256), strips exactly those two outer lines, and wraps the four bodies in a
  * single transaction, so any refusal, lock timeout or late failure (e.g. 2BP01 from an unexpected dependent) rolls back
- * all four, 0007 included. Nothing else in the files changes. Used by scripts/hoopdb-0007-rollback.ts and the tests.
+ * all four, 0007 included. Nothing else in the files changes. A census guard opens the transaction under the migrator
+ * lock and classifies the complete named rollback surface first (complete / absent / partial). Used by
+ * scripts/hoopdb-0007-rollback.ts, scripts/hoopdb-release-boundary.ts verify, and the tests.
  */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -34,8 +36,207 @@ export function rollbackBody(text: string, path: string, sha256: string): string
   return lines.filter((_, i) => i !== begins[0] && i !== commits[0]).join("\n");
 }
 
-/** The single owner transaction: the four verified bodies in order. */
+/**
+ * The complete NAMED rollback surface: everything H3 has and H2 does not, i.e. what the four steps remove. The 4 ledger
+ * rows; 0007's 7 objects; and every table, function, trigger, constraint and column the three upstream downs DROP (the two
+ * CHECK constraints the 030000 down replaces exist in H2 too and are not part of it). Triggers are relation-qualified
+ * (name AND tgrelid): a same-named trigger on another relation does not count. Used by the rollback transaction's census
+ * (under the migrator lock), the tool's reconciliation, and `hoopdb-release-boundary.ts verify` in both directions.
+ */
+const fn = (sig: string) => ({ what: `fn ${sig}`, present: `to_regprocedure('${sig}') IS NOT NULL` });
+const rel = (kind: "table" | "view", name: string) => ({ what: `${kind} ${name}`, present: `to_regclass('${name}') IS NOT NULL` });
+const trg = (name: string, on: string) => ({
+  what: `trigger ${name} on ${on}`,
+  present: `EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='${name}' AND tgrelid=to_regclass('${on}') AND NOT tgisinternal)`,
+});
+const con = (name: string, on: string) => ({
+  what: `constraint ${name} on ${on}`,
+  present: `EXISTS (SELECT 1 FROM pg_constraint WHERE conname='${name}' AND conrelid=to_regclass('${on}'))`,
+});
+const col = (name: string, on: string) => ({
+  what: `column ${on}.${name}`,
+  present: `EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('${on}') AND attname='${name}' AND NOT attisdropped)`,
+});
+export const ROLLBACK_LEDGER_ROWS = [
+  "96bulls:0007_summary_erase_cutover.sql",
+  "upstream:20261208030000_operator_erase_unverified_receipts.sql",
+  "upstream:20261208012000_work_group_evidence_bootstrap_activation.sql",
+  "upstream:20261208011000_work_group_evidence_catch_up.sql",
+] as const;
+export const ROLLBACK_SURFACE: readonly { what: string; present: string }[] = [
+  ...ROLLBACK_LEDGER_ROWS.map((n) => ({ what: `ledger ${n}`, present: `EXISTS (SELECT 1 FROM sessions.__96bulls_migrations WHERE name='${n}')` })),
+  // 96bulls 0007 (7)
+  trg("ingest_erase_fence_summary_lock", "sessions.session_summaries"),
+  trg("ingest_erase_fence_verdict_lock", "sessions.session_verdicts"),
+  fn("sessions.summary_erase_statement_gate()"),
+  rel("view", "sessions.session_summaries_runtime"),
+  fn("sessions.summary_write_fenced_v1(text,text,text,text[])"),
+  fn("sessions.summary_publish_v1(jsonb)"),
+  fn("sessions.summary_stamp_turns_v1(text,text,text,text,text,text,bigint,integer)"),
+  // upstream 20261208030000 down
+  trg("session_erasure_receipts_class", "sessions.session_erasure_receipts"),
+  trg("session_erasure_sweeps_fixed", "sessions.session_erasure_sweeps"),
+  trg("operator_erase_install_mode_one_way", "sessions.operator_erase_install_mode"),
+  trg("operator_erase_install_mode_no_truncate", "sessions.operator_erase_install_mode"),
+  fn("sessions.operator_erase_select_worker_transition_v1(boolean,text,text)"),
+  fn("sessions.ingest_operator_sweep_settle(text,text,text,text,integer,uuid,text,bigint,text)"),
+  fn("sessions.ingest_operator_sweep_authorize(text,text,text,text,integer,uuid)"),
+  fn("sessions.ingest_operator_sweep_claim(uuid,text,text)"),
+  fn("sessions.ingest_operator_sweep_end(text,text,text,text,text)"),
+  fn("sessions.ingest_operator_runtime_record_unverified_azure(text,text,text,text,uuid,text,text,boolean)"),
+  fn("sessions.ingest_operator_runtime_record_unverified(text,text,text,text,uuid,boolean)"),
+  fn("sessions.operator_erase_record_unverified_core(text,text,text,text,boolean,boolean)"),
+  fn("sessions.operator_erase_admission_v1(boolean)"),
+  fn("sessions.operator_erase_receipt_class()"),
+  fn("sessions.operator_erase_install_mode_v1()"),
+  fn("sessions.operator_erase_mode_text()"),
+  fn("sessions.operator_erase_worker_history_v1()"),
+  fn("sessions.operator_erase_eligible_v1(text,text,text,text)"),
+  fn("sessions.ingest_operator_sweep_row_guard()"),
+  fn("sessions.operator_erase_install_mode_guard()"),
+  rel("table", "sessions.session_erasure_sweep_outcomes"),
+  rel("table", "sessions.session_erasure_sweeps"),
+  rel("table", "sessions.operator_erase_install_mode"),
+  con("session_erasure_receipts_unverified", "sessions.session_erasure_receipts"),
+  con("session_erasure_receipts_legacy_bytes", "sessions.session_erasure_receipts"),
+  con("session_erasure_receipts_completed_class", "sessions.session_erasure_receipts"),
+  col("sweep_hard_stop_at", "sessions.session_erasure_receipts"),
+  col("legacy_residual", "sessions.session_erasure_receipts"),
+  col("verification_class", "sessions.session_erasure_receipts"),
+  // upstream 20261208012000 down
+  fn("sessions.work_group_evidence_catch_up_run_v1(integer)"),
+  rel("table", "sessions.work_group_evidence_catch_up_health"),
+  // upstream 20261208011000 down
+  fn("sessions.work_group_evidence_catch_up_v1(integer)"),
+  rel("table", "sessions.work_group_evidence_catch_up_cursor"),
+];
+
+/** One row per surface item: (what text, present boolean). Read-only. */
+export const SURFACE_CENSUS_SQL = `SELECT o.what, o.present FROM (VALUES\n${ROLLBACK_SURFACE
+  .map((s) => `  ('${s.what}', ${s.present})`).join(",\n")}\n) AS o(what, present)`;
+
+export type SurfaceState = "complete" | "absent" | "partial";
+export interface SurfaceCensus { state: SurfaceState; present: string[]; missing: string[] }
+/** complete: every item present (H3); absent: none present (H2); anything else is partial. */
+export function classifySurface(rows: readonly { what: string; present: boolean }[]): SurfaceCensus {
+  if (rows.length !== ROLLBACK_SURFACE.length) throw new Error(`0007 rollback: census returned ${rows.length} rows, expected ${ROLLBACK_SURFACE.length}`);
+  const present = rows.filter((r) => r.present === true).map((r) => r.what);
+  const missing = rows.filter((r) => r.present !== true).map((r) => r.what);
+  return { state: missing.length === 0 ? "complete" : present.length === 0 ? "absent" : "partial", present, missing };
+}
+
+/** SQLSTATE the census raises when the whole surface is already absent: a classified no-op, never a failure. */
+export const ALREADY_ROLLED_BACK_SQLSTATE = "HR000";
+
+/**
+ * The census guard that opens the single transaction, under the migrator lock: the complete surface proceeds; a fully
+ * absent one raises ALREADY_ROLLED_BACK_SQLSTATE (nothing to do, nothing changed); a partial one refuses (55000) for manual
+ * review, so a surviving gate function or a lone trigger is never reported as rolled back.
+ */
+const CENSUS_GUARD = `SET LOCAL lock_timeout = '5s';
+SELECT pg_advisory_xact_lock(961996,1);
+DO $census_0007$
+DECLARE
+  v_n int;
+  v_total int;
+  v_missing text;
+BEGIN
+  SELECT count(*) FILTER (WHERE s.present), count(*), string_agg(s.what, ', ') FILTER (WHERE NOT s.present)
+    INTO v_n, v_total, v_missing
+    FROM (${SURFACE_CENSUS_SQL}) AS s;
+  IF v_n = 0 THEN
+    RAISE EXCEPTION USING ERRCODE='${ALREADY_ROLLED_BACK_SQLSTATE}', MESSAGE='0007 rollback: already rolled back (no named rollback object or ledger row); nothing to do';
+  END IF;
+  IF v_n <> v_total THEN
+    RAISE EXCEPTION USING ERRCODE='55000', MESSAGE=format('0007 rollback: the named rollback surface is partial (%s of %s present; missing: %s); manual review', v_n, v_total, v_missing);
+  END IF;
+END
+$census_0007$;`;
+
+/** The single owner transaction: the census guard, then the four verified bodies in order. */
 export function combinedRollbackSql(root: string): string {
   const bodies = ROLLBACK_0007_FILES.map((f) => `-- ${f.path}\n${rollbackBody(readFileSync(join(root, f.path), "utf8"), f.path, f.sha256)}`);
-  return `${OUTER_BEGIN}\n${bodies.join("\n")}\n${OUTER_COMMIT}\n`;
+  return `${OUTER_BEGIN}\n-- census guard (src/hoopdb/rollback-0007.ts)\n${CENSUS_GUARD}\n${bodies.join("\n")}\n${OUTER_COMMIT}\n`;
+}
+
+/** What the database shows after a rollback attempt, read on a FRESH read-only connection. */
+export interface RollbackReadback {
+  census: SurfaceCensus;
+  ledger: readonly { name: string; sha256: string }[]; // the 4 rollback ledger rows that exist
+  marker: readonly { generation: string; status: string }[];
+}
+export type RollbackOutcome =
+  | { outcome: "rolled_back"; exit: 0; note?: string }
+  | { outcome: "already_rolled_back"; exit: 0 }
+  | { outcome: "refused_unchanged"; exit: 3 }
+  | { outcome: "unknown"; exit: 4; reason: string };
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+/**
+ * The tool's verdict, from the reconciliation readback only (never from the error alone). `before` is the readback taken
+ * before the transaction; `error` is the transaction's error (undefined when the client saw COMMIT succeed).
+ */
+export function reconcileRollback(before: RollbackReadback, after: RollbackReadback, error?: { code?: string }): RollbackOutcome {
+  const pending = after.marker.length === 1 && after.marker[0]!.status === "pending";
+  if (!error) {
+    if (after.census.state === "absent" && after.ledger.length === 0 && pending) return { outcome: "rolled_back", exit: 0 };
+    return { outcome: "unknown", exit: 4, reason: `the client saw COMMIT but the surface is ${after.census.state} with marker ${JSON.stringify(after.marker)}` };
+  }
+  if (error.code === ALREADY_ROLLED_BACK_SQLSTATE) {
+    if (after.census.state === "absent" && same(after.marker, before.marker)) return { outcome: "already_rolled_back", exit: 0 };
+    return { outcome: "unknown", exit: 4, reason: `already-rolled-back reported but the surface is ${after.census.state}` };
+  }
+  if (same(after, before)) return { outcome: "refused_unchanged", exit: 3 };
+  if (before.census.state === "complete" && after.census.state === "absent" && after.ledger.length === 0 && pending)
+    return { outcome: "rolled_back", exit: 0, note: `the client saw an error (${error.code ?? "connection"}) but the reconciliation shows the rollback committed` };
+  return { outcome: "unknown", exit: 4, reason: `after an error (${error.code ?? "connection"}) the surface is ${after.census.state} and differs from before` };
+}
+
+/** Reads the readback with the given read-only query function (BEGIN READ ONLY is the caller's). */
+export async function readRollbackState(query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }>): Promise<RollbackReadback> {
+  const census = classifySurface((await query(SURFACE_CENSUS_SQL)).rows);
+  const ledger = (await query(`SELECT name, sha256 FROM sessions.__96bulls_migrations
+      WHERE name IN (${ROLLBACK_LEDGER_ROWS.map((n) => `'${n}'`).join(", ")}) ORDER BY name COLLATE "C"`))
+    .rows.map((r) => ({ name: String(r.name), sha256: String(r.sha256) }));
+  const marker = (await query("SELECT generation, status FROM sessions.__96bulls_role_validation WHERE name='session_directory_search_worker' ORDER BY generation"))
+    .rows.map((r) => ({ generation: String(r.generation), status: String(r.status) }));
+  return { census, ledger, marker };
+}
+
+/**
+ * The named surface and the runtime role's summary ACL in one direction (h2: surface ABSENT; h3: surface COMPLETE),
+ * including excess grants. Returns violations ([] = ok). The release tree's own role guard (runtimeRoleViolations) is
+ * passed in by the caller and its findings are appended.
+ */
+export async function releaseSurfaceViolations(
+  query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }>,
+  expect: "h2" | "h3",
+  runtimeRole: string,
+  roleGuard?: () => Promise<string[]>,
+): Promise<string[]> {
+  const out: string[] = [];
+  const census = classifySurface((await query(SURFACE_CENSUS_SQL)).rows);
+  if (expect === "h2" && census.state !== "absent") out.push(`H3 surface present (${census.present.join(", ")})`);
+  if (expect === "h3" && census.state !== "complete") out.push(`H3 surface missing (${census.missing.join(", ")})`);
+  const tablePriv = async (rel: string, p: string) => (await query(
+    "SELECT CASE WHEN to_regclass($2::text) IS NULL THEN false ELSE has_table_privilege($1::name, $2::text, $3::text) END ok", [runtimeRole, rel, p])).rows[0]!.ok === true;
+  const ALL = ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"];
+  const want = (rel: string, allowed: readonly string[]) => async () => {
+    for (const p of ALL) {
+      const has = await tablePriv(rel, p);
+      if (has !== allowed.includes(p)) out.push(`${runtimeRole} ${has ? "has excess" : "lacks"} ${p} on ${rel}`);
+    }
+  };
+  if (expect === "h2") {
+    await want("sessions.session_summaries", ["SELECT", "INSERT", "UPDATE", "DELETE"])();
+  } else {
+    await want("sessions.session_summaries", [])();
+    await want("sessions.session_summaries_runtime", ["SELECT"])();
+    for (const f of ["sessions.summary_write_fenced_v1(text,text,text,text[])", "sessions.summary_publish_v1(jsonb)",
+      "sessions.summary_stamp_turns_v1(text,text,text,text,text,text,bigint,integer)"]) {
+      const ok = (await query("SELECT CASE WHEN to_regprocedure($2::text) IS NULL THEN false ELSE has_function_privilege($1::name, $2::text, 'EXECUTE') END ok", [runtimeRole, f])).rows[0]!.ok === true;
+      if (!ok) out.push(`${runtimeRole} lacks EXECUTE on ${f}`);
+    }
+  }
+  if (roleGuard) for (const v of await roleGuard()) out.push(`release role guard: ${v}`);
+  return out;
 }

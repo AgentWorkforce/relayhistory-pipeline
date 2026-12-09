@@ -1,12 +1,19 @@
 /**
- * Operator command: the 96bulls 0007 full-H2 rollback as ONE owner transaction (src/hoopdb/rollback-0007.ts): the 0007
- * artifact and the three pinned upstream downs, from an EXACT H3 checkout. Runbook: runbooks/hoopdb-0007-summary-cutover-rollback.md.
+ * Operator command: the 96bulls 0007 full-H2 rollback as ONE owner transaction (src/hoopdb/rollback-0007.ts): a census
+ * guard under the migrator lock, then the 0007 artifact and the three pinned upstream downs, from an EXACT H3 checkout.
+ * Runbook: runbooks/hoopdb-0007-summary-cutover-rollback.md.
  *
  *   HOOPDB_OWNER_URL=<migration owner URL, from the environment only>
  *   bun scripts/hoopdb-0007-rollback.ts --tree <canonical H3 worktree root> --expect-commit <full H3 sha>
  *
- * Exit 0: rolled back, or already rolled back (no 0007 row, none of the three upstream rows, no 0007 object). Exit 3: a
- * guard refused or a step failed; the single transaction rolled back, so nothing changed. Never prints a credential.
+ * The outcome is never inferred from the transaction's result alone: after it (success, error or a lost connection) a
+ * FRESH read-only connection reads the complete named surface, the 4 ledger rows and the marker, and the verdict comes
+ * from that readback (reconcileRollback):
+ *   exit 0  rolled_back (surface absent, marker pending) or already_rolled_back (surface absent, nothing changed)
+ *   exit 3  refused_unchanged: refused or failed, and the readback equals the one taken before (nothing changed)
+ *   exit 4  unknown: the readback failed or shows any other state; stop and reconcile by hand before any recovery step
+ *   exit 2  usage / checkout / connection-before-start problems (nothing attempted)
+ * Never prints a credential.
  */
 import { execFileSync } from "node:child_process";
 import { realpathSync } from "node:fs";
@@ -29,28 +36,46 @@ if (execFileSync("git", ["-C", tree, "status", "--porcelain", "--untracked-files
   fail("tree checkout has tracked modifications");
 const url = process.env.HOOPDB_OWNER_URL ?? fail("HOOPDB_OWNER_URL is required (environment only)");
 
-const { combinedRollbackSql } = await import(join(tree, "src/hoopdb/rollback-0007.ts"));
-const sql: string = combinedRollbackSql(tree);
+const r0007 = await import(join(tree, "src/hoopdb/rollback-0007.ts"));
+const sql: string = r0007.combinedRollbackSql(tree);
 
-const client = new pg.Client({ connectionString: url });
-await client.connect();
-try {
-  const rows = (await client.query(`SELECT name FROM sessions.__96bulls_migrations WHERE name = ANY($1)`, [[
-    "96bulls:0007_summary_erase_cutover.sql", "upstream:20261208030000_operator_erase_unverified_receipts.sql",
-    "upstream:20261208012000_work_group_evidence_bootstrap_activation.sql", "upstream:20261208011000_work_group_evidence_catch_up.sql"]])).rows;
-  const view = (await client.query("SELECT to_regclass('sessions.session_summaries_runtime') IS NOT NULL v")).rows[0].v as boolean;
-  if (rows.length === 0 && !view) {
-    console.log(JSON.stringify({ tree_commit: head, outcome: "already_rolled_back" }));
-  } else {
-    try {
-      await client.query(sql);
-      console.log(JSON.stringify({ tree_commit: head, outcome: "rolled_back", steps: 4, marker: "pending" }));
-    } catch (error) {
-      await client.query("ROLLBACK").catch(() => {});
-      const e = error as { code?: string; message?: string };
-      fail(`refused or failed, nothing changed (single transaction): ${e.code ?? "error"} ${e.message ?? ""}`, 3);
-    }
+/** A fresh connection, one READ ONLY transaction, the readback, closed. */
+async function readback() {
+  const c = new pg.Client({ connectionString: url });
+  await c.connect();
+  try {
+    await c.query("BEGIN READ ONLY");
+    const state = await r0007.readRollbackState((text: string, params?: unknown[]) => c.query(text, params as never));
+    await c.query("COMMIT");
+    return state;
+  } finally {
+    await c.end().catch(() => {});
   }
-} finally {
-  await client.end();
 }
+
+let before;
+try { before = await readback(); } catch (e) { fail(`cannot read the starting state, nothing attempted: ${(e as Error).message}`); }
+
+let error: { code?: string; message?: string } | undefined;
+const client = new pg.Client({ connectionString: url });
+try {
+  await client.connect();
+  await client.query(sql);
+} catch (e) {
+  error = { code: (e as { code?: string }).code, message: (e as Error).message };
+  await client.query("ROLLBACK").catch(() => {});
+} finally {
+  await client.end().catch(() => {});
+}
+
+let after;
+try { after = await readback(); } catch (e) {
+  console.log(JSON.stringify({ tree_commit: head, outcome: "unknown", error: error ?? null,
+    reason: `reconciliation readback failed: ${(e as Error).message}; reconcile by hand before any recovery step` }));
+  process.exit(4);
+}
+const verdict = r0007.reconcileRollback(before, after, error);
+console.log(JSON.stringify({ tree_commit: head, ...verdict, error: error ?? null,
+  surface_before: before!.census.state, surface_after: after.census.state, marker_after: after.marker,
+  ...(after.census.state === "partial" ? { present: after.census.present, missing: after.census.missing } : {}) }));
+process.exit(verdict.exit);
