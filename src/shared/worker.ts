@@ -553,8 +553,12 @@ export async function runWorker(opts: WorkerOptions): Promise<never> {
                 : consumer.result();
               // SUMMARY_MAX_AGE_DAYS: what this tick's set-aside pass did (zeros, and no line, when off).
               const aged = consumer.takeAgeOut?.();
-              if (aged && (aged.agedOut || aged.failed))
-                log.info("summary aged out", { stage, aged_out: aged.agedOut, age_out_failed: aged.failed });
+              if (aged && (aged.agedOut || aged.failed || aged.retained))
+                log.info("summary aged out", {
+                  stage, aged_out: aged.agedOut, age_out_failed: aged.failed, age_out_retained: aged.retained,
+                  // Kept, not deleted: their work's letter holds a different message (code only).
+                  ...(aged.retained ? { reason: "letter_collision" } : {}),
+                });
               if (p.claimed)
                 log.info("poll", {
                   stage,

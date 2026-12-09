@@ -247,16 +247,16 @@ if (!url) {
         const undo = await failAt(pool, table, event);
         const a = ageOnly(executor(pool), pool);
         await a.source.claim(5);
-        expect(a.takeAgeOut()).toEqual({ agedOut: 0, failed: 3 });
+        expect(a.takeAgeOut()).toEqual({ agedOut: 0, failed: 3, retained: 0 });
         expect(await state(pool)).toEqual({ jobs: 3, letters: 0, reasons: 0, dead: 0 });
         await undo();
         // Still leased by the failed pass until its lease expires: nobody else moves them meanwhile.
         const b = ageOnly(executor(pool), pool);
         await b.source.claim(5);
-        expect(b.takeAgeOut()).toEqual({ agedOut: 0, failed: 0 });
+        expect(b.takeAgeOut()).toEqual({ agedOut: 0, failed: 0, retained: 0 });
         await expireLeases(pool);
         await b.source.claim(5);
-        expect(b.takeAgeOut()).toEqual({ agedOut: 3, failed: 0 });
+        expect(b.takeAgeOut()).toEqual({ agedOut: 3, failed: 0, retained: 0 });
         expect(await state(pool)).toEqual({ jobs: 0, letters: 3, reasons: 3, dead: 1 });
       } finally {
         await dispose();
@@ -276,7 +276,7 @@ if (!url) {
         await expireLeases(pool);
         const b = ageOnly(executor(pool), pool);
         await b.source.claim(5);
-        expect(b.takeAgeOut()).toEqual({ agedOut: 2, failed: 0 });
+        expect(b.takeAgeOut()).toEqual({ agedOut: 2, failed: 0, retained: 0 });
         expect(await state(pool)).toEqual({ jobs: 0, letters: 2, reasons: 2, dead: 1 });
       } finally {
         await dispose();
@@ -331,8 +331,8 @@ if (!url) {
         } };
         const a = ageOnly(slow, pool);
         await a.source.claim(5);
-        expect(b.takeAgeOut()).toEqual({ agedOut: 4, failed: 0 });
-        expect(a.takeAgeOut()).toEqual({ agedOut: 0, failed: 0 });
+        expect(b.takeAgeOut()).toEqual({ agedOut: 4, failed: 0, retained: 0 });
+        expect(a.takeAgeOut()).toEqual({ agedOut: 0, failed: 0, retained: 0 });
         expect(await state(pool)).toEqual({ jobs: 0, letters: 4, reasons: 4, dead: 1 });
       } finally {
         await dispose();
@@ -371,23 +371,90 @@ if (!url) {
       }
     });
 
-    it.each(["dead", "replaying", "resolved"])("an existing %s letter for the same work stays exactly as it was (no dead_count bump, no reset)", async (letterState) => {
+    /** One aged job whose message is exactly `body`, written as the queue writes it. */
+    const agedJob = async (pool: Pool, body: object, days: number) => {
+      await postgresPipelineQueue(executor(pool)).send(body as never);
+      await pool.query(`UPDATE sessions.pipeline_jobs SET enqueued_at = now() - make_interval(days => $1), visible_at = now() - make_interval(days => $1)
+        WHERE id = (SELECT max(id) FROM sessions.pipeline_jobs)`, [days]);
+    };
+    const summary = (traceId = crypto.randomUUID()) => ({ v: 1, stage: "summary-long", workKey: "shared-work", payload: { synthetic: traceId },
+      ctx: { traceId, orgId: ORG, workspaceId: WS, sessionId: "s-shared", machineId: "m" } });
+    /**
+     * Replays the stage's letters through the real store into the real queue (force: a `replaying` letter too) and
+     * returns the messages the queue received, replay marker removed.
+     */
+    const replayed = async (pool: Pool) => {
+      const before = (await pool.query("SELECT coalesce(max(id), 0) AS id FROM sessions.pipeline_jobs")).rows[0].id;
+      await replayDeadLetters({ deadLetters: postgresDeadLetterStore(executor(pool)),
+        send: (stage, body) => postgresPipelineQueue(executor(pool)).send({ ...body, stage }), sink: new InMemoryPipelineEventSink() },
+        { stage: "summary-long", dryRun: false, force: true });
+      return (await pool.query("SELECT message - 'replay' AS message FROM sessions.pipeline_jobs WHERE id > $1 ORDER BY id", [before])).rows.map(r => r.message);
+    };
+    const letterRows = async (pool: Pool) => (await pool.query("SELECT * FROM sessions.pipeline_dead_letters ORDER BY id")).rows;
+
+    it("two queued deliveries sharing one canonical letter id with distinct messages: exactly one moves with its exact message, the other is kept intact", async () => {
       const { pool, dispose } = await disposable();
       try {
-        await seed(pool, "summary-long", 0, 1);
-        const job = (await pool.query("SELECT message FROM sessions.pipeline_jobs")).rows[0].message;
-        const store = postgresDeadLetterStore(executor(pool));
-        await store.quarantine(job, new Date());
-        await store.quarantine(job, new Date());
-        await pool.query(`UPDATE sessions.pipeline_dead_letters SET state = $1, replay_count = 1,
-          resolved_at = CASE WHEN $1 = 'resolved' THEN now() END`, [letterState]);
-        const before = (await pool.query("SELECT * FROM sessions.pipeline_dead_letters")).rows;
+        const first = summary(), second = summary();
+        await agedJob(pool, first, 10);
+        await agedJob(pool, second, 9);
+        const keptBefore = (await pool.query("SELECT id, stage, work_key, trace_id, org_id, workspace_id, session_id, machine_id, message, attempts, enqueued_at, dlq FROM sessions.pipeline_jobs WHERE message = $1::jsonb", [JSON.stringify(second)])).rows;
         const a = ageOnly(executor(pool), pool);
         await a.source.claim(5);
-        expect(a.takeAgeOut()).toEqual({ agedOut: 1, failed: 0 });
-        expect((await pool.query("SELECT * FROM sessions.pipeline_dead_letters")).rows).toEqual(before);
-        expect(await state(pool)).toEqual({ jobs: 0, letters: 1, reasons: 1, dead: 2 });
-        expect((await pool.query("SELECT attrs->>'letter' AS letter FROM sessions.pipeline_events")).rows).toEqual([{ letter: "existing" }]);
+        expect(a.takeAgeOut()).toEqual({ agedOut: 1, failed: 0, retained: 1 });
+        expect((await letterRows(pool)).map(l => [l.message, l.state, l.dead_count, l.replay_count])).toEqual([[first, "dead", 1, 0]]);
+        // The kept delivery: every column but its lease and hold exactly as queued, and never claimed while aged.
+        expect((await pool.query("SELECT id, stage, work_key, trace_id, org_id, workspace_id, session_id, machine_id, message, attempts, enqueued_at, dlq FROM sessions.pipeline_jobs")).rows).toEqual(keptBefore);
+        await expireLeases(pool);
+        expect(await a.source.claim(5)).toEqual([]);
+        expect(a.takeAgeOut()).toEqual({ agedOut: 0, failed: 0, retained: 1 });
+        expect((await pool.query("SELECT attrs->>'letter' AS letter, attrs->>'source_job_id' AS source FROM sessions.pipeline_events")).rows)
+          .toEqual([{ letter: "created", source: expect.any(String) }]);
+        expect(await replayed(pool)).toEqual([first]);
+      } finally {
+        await dispose();
+      }
+    });
+
+    it.each(["dead", "replaying", "resolved"])("a collision with an older %s letter of a different message keeps the source and leaves the letter and its replay state untouched", async (letterState) => {
+      const { pool, dispose } = await disposable();
+      try {
+        const older = summary(), newer = summary();
+        const store = postgresDeadLetterStore(executor(pool));
+        await store.quarantine(older as never, new Date());
+        await store.quarantine(older as never, new Date());
+        if (letterState !== "dead")
+          await pool.query(`UPDATE sessions.pipeline_dead_letters SET state = $1, replay_count = 1, last_replay_id = $2,
+            last_replay_at = now() - interval '2 hours', resolved_at = CASE WHEN $1 = 'resolved' THEN now() END`, [letterState, crypto.randomUUID()]);
+        const before = await letterRows(pool);
+        await agedJob(pool, newer, 10);
+        const a = ageOnly(executor(pool), pool);
+        await a.source.claim(5);
+        expect(a.takeAgeOut()).toEqual({ agedOut: 0, failed: 0, retained: 1 });
+        expect(await letterRows(pool)).toEqual(before);
+        expect((await pool.query("SELECT message FROM sessions.pipeline_jobs")).rows).toEqual([{ message: newer }]);
+        expect(await state(pool)).toEqual({ jobs: 1, letters: 1, reasons: 0, dead: 2 });
+        // Each surviving letter replays exactly its stored (older) message; a resolved letter is never replayed.
+        expect(await replayed(pool)).toEqual(letterState === "resolved" ? [] : [older]);
+      } finally {
+        await dispose();
+      }
+    });
+
+    it("a collision with a letter holding the identical message deletes the source and leaves the letter untouched", async () => {
+      const { pool, dispose } = await disposable();
+      try {
+        const body = summary();
+        await postgresDeadLetterStore(executor(pool)).quarantine(body as never, new Date());
+        const before = await letterRows(pool);
+        await agedJob(pool, body, 10);
+        const a = ageOnly(executor(pool), pool);
+        await a.source.claim(5);
+        expect(a.takeAgeOut()).toEqual({ agedOut: 1, failed: 0, retained: 0 });
+        expect(await letterRows(pool)).toEqual(before);
+        expect(await state(pool)).toEqual({ jobs: 0, letters: 1, reasons: 1, dead: 1 });
+        expect((await pool.query("SELECT attrs->>'letter' AS letter FROM sessions.pipeline_events")).rows).toEqual([{ letter: "identical" }]);
+        expect(await replayed(pool)).toEqual([body]);
       } finally {
         await dispose();
       }

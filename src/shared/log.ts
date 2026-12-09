@@ -35,7 +35,7 @@ const SUMMARY_INPUT_FIELDS = [
   // ...and the bounded summary sweep's startup settings (src/bob-costas/sweep-bounded.ts).
   "window_seconds", "page_rows", "catchup_seconds",
   // ...and the summary claim settings and the age-out pass's counts (src/shared/summary-claim.ts).
-  "fresh_first_hours", "max_age_days", "aged_out", "age_out_failed",
+  "fresh_first_hours", "max_age_days", "aged_out", "age_out_failed", "age_out_retained",
 ];
 
 /** The streaming reconcile read budgets serve() logs at startup (searchIndexStreamBudgetWarning). */

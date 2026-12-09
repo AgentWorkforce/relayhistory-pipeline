@@ -1196,8 +1196,8 @@ describe("freshness-first summary claim (SUMMARY_FRESH_FIRST_HOURS)", () => {
       const claimed = await c.source.claim(10);
       expect(await keysOf(claimed)).toEqual(expect.arrayContaining(["young-3d", "fresh-1h"]));
       expect(claimed).toHaveLength(2);
-      expect(c.takeAgeOut()).toEqual({ agedOut: 2, failed: 0 });
-      expect(c.takeAgeOut()).toEqual({ agedOut: 0, failed: 0 });
+      expect(c.takeAgeOut()).toEqual({ agedOut: 2, failed: 0, retained: 0 });
+      expect(c.takeAgeOut()).toEqual({ agedOut: 0, failed: 0, retained: 0 });
       expect(await letters()).toEqual([
         { work_key: "old-10d", state: "dead", dead_count: 1 },
         { work_key: "old-9d", state: "dead", dead_count: 1 },
@@ -1241,10 +1241,10 @@ describe("freshness-first summary claim (SUMMARY_FRESH_FIRST_HOURS)", () => {
       await seed("summary-short", "young", 2 * DAY);
       const { consumer: c } = ageConsumer("summary-short", { maxAgeDays: 7 });
       expect(await keysOf(await c.source.claim(10))).toEqual(["young"]);
-      expect(c.takeAgeOut()).toEqual({ agedOut: AGE_OUT_BATCH, failed: 0 });
+      expect(c.takeAgeOut()).toEqual({ agedOut: AGE_OUT_BATCH, failed: 0, retained: 0 });
       expect((await queued()).filter(k => k.startsWith("aged-"))).toHaveLength(3);
       expect(await c.source.claim(10)).toEqual([]);
-      expect(c.takeAgeOut()).toEqual({ agedOut: 3, failed: 0 });
+      expect(c.takeAgeOut()).toEqual({ agedOut: 3, failed: 0, retained: 0 });
       expect((await letters()).length).toBe(AGE_OUT_BATCH + 3);
       expect((await letters()).every(l => l.dead_count === 1)).toBe(true);
       expect((await reasons()).length).toBe(AGE_OUT_BATCH + 3);
@@ -1262,7 +1262,7 @@ describe("freshness-first summary claim (SUMMARY_FRESH_FIRST_HOURS)", () => {
       } };
       const { consumer: c } = ageConsumer("summary-long", { maxAgeDays: 7 }, ageDeps(), broken);
       expect(await keysOf(await c.source.claim(10))).toEqual(["young"]);
-      expect(c.takeAgeOut()).toEqual({ agedOut: 0, failed: 2 });
+      expect(c.takeAgeOut()).toEqual({ agedOut: 0, failed: 2, retained: 0 });
       expect(await letters()).toEqual([]);
       expect(await reasons()).toEqual([]);
       expect(await leasedKeys()).toEqual(["old-a", "old-b", "old-in-flight", "young"]);
@@ -1270,7 +1270,7 @@ describe("freshness-first summary claim (SUMMARY_FRESH_FIRST_HOURS)", () => {
       await db.exec("UPDATE sessions.pipeline_jobs SET visible_at = now() - interval '1 second' WHERE work_key IN ('old-a', 'old-b')");
       const { consumer: d } = ageConsumer("summary-long", { maxAgeDays: 7 });
       await d.source.claim(10);
-      expect(d.takeAgeOut()).toEqual({ agedOut: 2, failed: 0 });
+      expect(d.takeAgeOut()).toEqual({ agedOut: 2, failed: 0, retained: 0 });
       expect(await letters()).toEqual([
         { work_key: "old-a", state: "dead", dead_count: 1 },
         { work_key: "old-b", state: "dead", dead_count: 1 },
@@ -1286,7 +1286,7 @@ describe("freshness-first summary claim (SUMMARY_FRESH_FIRST_HOURS)", () => {
       } };
       const { consumer: c } = ageConsumer("summary-long", { maxAgeDays: 7 }, ageDeps(), broken);
       expect(await keysOf(await c.source.claim(10))).toEqual(["young"]);
-      expect(c.takeAgeOut()).toEqual({ agedOut: 0, failed: 1 });
+      expect(c.takeAgeOut()).toEqual({ agedOut: 0, failed: 1, retained: 0 });
       expect(await queued()).toEqual(["old", "young"]);
       // Between this pass's lease and its transfer, the lease expires and another pass takes the job.
       const stolen: SqlExecutor = { async query(text, params) {
@@ -1296,7 +1296,7 @@ describe("freshness-first summary claim (SUMMARY_FRESH_FIRST_HOURS)", () => {
       } };
       const { consumer: d } = ageConsumer("summary-long", { maxAgeDays: 7 }, ageDeps(), stolen);
       await d.source.claim(10);
-      expect(d.takeAgeOut()).toEqual({ agedOut: 0, failed: 0 });
+      expect(d.takeAgeOut()).toEqual({ agedOut: 0, failed: 0, retained: 0 });
       expect(await queued()).toEqual(["old", "young"]);
       expect(await letters()).toEqual([]);
       expect(await reasons()).toEqual([]);
@@ -1313,7 +1313,7 @@ describe("freshness-first summary claim (SUMMARY_FRESH_FIRST_HOURS)", () => {
       try {
         const { consumer: c } = ageConsumer("summary-long", { maxAgeDays: 7 });
         await c.source.claim(10);
-        expect(c.takeAgeOut()).toEqual({ agedOut: 0, failed: 1 });
+        expect(c.takeAgeOut()).toEqual({ agedOut: 0, failed: 1, retained: 0 });
         expect(await queued()).toEqual(["old"]);
         expect(await letters()).toEqual([]);
       } finally {
@@ -1322,40 +1322,90 @@ describe("freshness-first summary claim (SUMMARY_FRESH_FIRST_HOURS)", () => {
       await db.exec("UPDATE sessions.pipeline_jobs SET visible_at = now() - interval '1 second'");
       const { consumer: d } = ageConsumer("summary-long", { maxAgeDays: 7 });
       await d.source.claim(10);
-      expect(d.takeAgeOut()).toEqual({ agedOut: 1, failed: 0 });
+      expect(d.takeAgeOut()).toEqual({ agedOut: 1, failed: 0, retained: 0 });
       expect((await reasons()).map(r => r.work_key)).toEqual(["old"]);
     });
 
-    it.each(["dead", "replaying", "resolved"])("an existing %s letter for the same work is never bumped, reset or re-dead", async (state) => {
-      const store = postgresDeadLetterStore(db);
-      const body = message("summary-long", "dup");
-      await store.quarantine(body, new Date());
-      await store.quarantine(body, new Date());
+    const jobRows = async () => (await db.query<{ id: string; work_key: string; message: unknown; hidden: boolean }>(
+      "SELECT id::text AS id, work_key, message, visible_at > now() + interval '30 minutes' AS hidden FROM sessions.pipeline_jobs ORDER BY id")).rows;
+    const letterRows = async () => (await db.query<{ message: unknown; dead_count: number; state: string }>("SELECT * FROM sessions.pipeline_dead_letters ORDER BY id")).rows;
+    /** One aged job whose message is exactly `body` (as the queue writes it). */
+    const agedJob = async (body: StageMessage, days = 10) => {
+      await postgresPipelineQueue(db).send(body);
+      await db.query(`UPDATE sessions.pipeline_jobs SET enqueued_at = now() - make_interval(days => $2), visible_at = now() - make_interval(days => $2)
+        WHERE id = (SELECT max(id) FROM sessions.pipeline_jobs WHERE work_key = $1)`, [body.workKey, days]);
+    };
+    const replayAll = async (force = false) => {
+      const sent: StageMessage[] = [];
+      await replayDeadLetters(
+        { deadLetters: postgresDeadLetterStore(db), send: async (_stage, body) => { sent.push(body); }, sink: new InMemoryPipelineEventSink() },
+        { stage: "summary-long", dryRun: false, force });
+      return sent.map(({ replay: _replay, ...body }) => body);
+    };
+
+    it.each(["dead", "replaying", "resolved"])("a %s letter holding a DIFFERENT message: the source is kept (fail closed), the letter untouched", async (state) => {
+      const older = message("summary-long", "dup");
+      await postgresDeadLetterStore(db).quarantine(older, new Date());
+      await postgresDeadLetterStore(db).quarantine(older, new Date());
       if (state !== "dead") await db.exec(`UPDATE sessions.pipeline_dead_letters SET state = '${state}', replay_count = 1,
-        resolved_at = ${state === "resolved" ? "now()" : "NULL"}`);
-      const before = (await db.query("SELECT * FROM sessions.pipeline_dead_letters")).rows;
-      // Two aged copies of the same work in one batch: one transfer, no conflict error, one reason each.
-      await seed("summary-long", "dup", 10 * DAY);
-      await postgresPipelineQueue(db).send(message("summary-long", "dup"));
-      await db.exec("UPDATE sessions.pipeline_jobs SET enqueued_at = now() - interval '9 days', visible_at = now() - interval '9 days' WHERE enqueued_at > now() - interval '1 day'");
+        last_replay_at = now() - interval '2 hours', resolved_at = ${state === "resolved" ? "now()" : "NULL"}`);
+      const before = await letterRows();
+      const newer = message("summary-long", "dup");
+      await agedJob(newer);
       const { consumer: c } = ageConsumer("summary-long", { maxAgeDays: 7 });
-      await c.source.claim(10);
-      expect(c.takeAgeOut()).toEqual({ agedOut: 2, failed: 0 });
-      expect((await db.query("SELECT * FROM sessions.pipeline_dead_letters")).rows).toEqual(before);
-      expect(await queued()).toEqual([]);
-      expect((await reasons()).map(r => [r.work_key, r.letter])).toEqual([["dup", "existing"], ["dup", "existing"]]);
+      expect(await c.source.claim(10)).toEqual([]);
+      expect(c.takeAgeOut()).toEqual({ agedOut: 0, failed: 0, retained: 1 });
+      expect(await letterRows()).toEqual(before);
+      const [kept] = await jobRows();
+      expect(kept).toMatchObject({ work_key: "dup", message: newer, hidden: true });
+      expect(await reasons()).toEqual([]);
+      // Never claimed while aged, even once its hold ends.
+      await db.exec("UPDATE sessions.pipeline_jobs SET visible_at = now() - interval '1 second'");
+      expect(await c.source.claim(10)).toEqual([]);
+      expect(c.takeAgeOut()).toEqual({ agedOut: 0, failed: 0, retained: 1 });
+      // The surviving letter replays exactly its own (older) message; a resolved one is not replayed.
+      expect(await replayAll(true)).toEqual(state === "resolved" ? [] : [older]);
     });
 
-    it("two copies of one unit of work with no letter yet: one letter (dead_count 1), one reason per source job", async () => {
-      await seed("summary-long", "twin", 10 * DAY);
-      await postgresPipelineQueue(db).send(message("summary-long", "twin"));
-      await db.exec("UPDATE sessions.pipeline_jobs SET enqueued_at = now() - interval '9 days', visible_at = now() - interval '9 days'");
+    it("an existing letter holding the IDENTICAL message: the source is deleted (nothing lost), the letter untouched", async () => {
+      const body = message("summary-long", "same");
+      await postgresDeadLetterStore(db).quarantine(body, new Date());
+      const before = await letterRows();
+      await agedJob(body);
       const { consumer: c } = ageConsumer("summary-long", { maxAgeDays: 7 });
       await c.source.claim(10);
-      expect(c.takeAgeOut()).toEqual({ agedOut: 2, failed: 0 });
-      expect(await letters()).toEqual([{ work_key: "twin", state: "dead", dead_count: 1 }]);
+      expect(c.takeAgeOut()).toEqual({ agedOut: 1, failed: 0, retained: 0 });
+      expect(await letterRows()).toEqual(before);
+      expect(await jobRows()).toEqual([]);
+      expect((await reasons()).map(r => [r.work_key, r.letter])).toEqual([["same", "identical"]]);
+      expect(await replayAll()).toEqual([body]);
+    });
+
+    it("two queued deliveries of one work with DIFFERENT messages: the older becomes the letter with its exact message; the other is kept", async () => {
+      const first = message("summary-long", "twin");
+      const second = message("summary-long", "twin");
+      await agedJob(first, 10);
+      await agedJob(second, 9);
+      const { consumer: c } = ageConsumer("summary-long", { maxAgeDays: 7 });
+      await c.source.claim(10);
+      expect(c.takeAgeOut()).toEqual({ agedOut: 1, failed: 0, retained: 1 });
+      expect((await letterRows()).map(l => [l.message, l.dead_count, l.state])).toEqual([[first, 1, "dead"]]);
+      expect((await jobRows()).map(j => [j.message, j.hidden])).toEqual([[second, true]]);
+      expect((await reasons()).map(r => [r.work_key, r.letter])).toEqual([["twin", "created"]]);
+      expect(await replayAll()).toEqual([first]);
+    });
+
+    it("two queued deliveries of one work with the IDENTICAL message: one letter, both deleted, one reason each", async () => {
+      const body = message("summary-long", "twin");
+      await agedJob(body, 10);
+      await agedJob(body, 9);
+      const { consumer: c } = ageConsumer("summary-long", { maxAgeDays: 7 });
+      await c.source.claim(10);
+      expect(c.takeAgeOut()).toEqual({ agedOut: 2, failed: 0, retained: 0 });
+      expect((await letterRows()).map(l => [l.message, l.dead_count])).toEqual([[body, 1]]);
+      expect(await jobRows()).toEqual([]);
       const r = await reasons();
-      expect(r.map(x => [x.work_key, x.letter])).toEqual([["twin", "created"], ["twin", "created"]]);
+      expect(r.map(x => x.letter).sort()).toEqual(["created", "identical"]);
       expect(new Set(r.map(x => x.source)).size).toBe(2);
     });
 
