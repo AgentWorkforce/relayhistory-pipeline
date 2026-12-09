@@ -29,6 +29,11 @@ Pins: H2 = `b55656d16d06c3954015af6770aefb3232f249b9` (main at H2). H3 = the exa
 - **Connections:** the owner URL goes only in `HOOPDB_OWNER_URL`, and a `bulls96_runtime` login URL only in
   `HOOPDB_RUNTIME_URL` (for `verify`), both through the environment. `verify` also needs the release's `HOOPDB_*` profile
   environment (as its migrate job: `HOOPDB_DB_MODE`, `HOOPDB_RUNTIME_ROLE=bulls96_runtime`, ...).
+- **Session affinity:** `hoopdb-0007-rollback.ts` keeps every lock and identity check inside single transactions, so
+  it is safe behind a transaction pooler. `hoopdb-release-boundary.ts` is NOT: `refresh` holds the session-level
+  migrator lock `pg_advisory_lock(961996,1)` across its inspections and the refresh, and `verify` proves the runtime
+  connection's server with an owner-held session-level advisory lock. Run `refresh` and `verify` only over a DIRECT,
+  session-affine owner connection (no transaction pooler, e.g. not a Supabase pooler on port 6543).
 - **Run both tools from the H3 checkout** (`cd <H3 checkout>`). The named rollback surface and the ACL checks are its
   own (`src/hoopdb/rollback-0007.ts`); `--tree` selects whose boundary, migrator and role guard are used.
 
