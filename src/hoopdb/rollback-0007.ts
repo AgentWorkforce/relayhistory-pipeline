@@ -179,6 +179,20 @@ export function combinedRollbackSql(root: string): string {
   return `${OUTER_BEGIN}\n${rollbackTransactionRest(root)}`;
 }
 
+/**
+ * The authoritative cluster and database a statement ran on: the postmaster's exact start instant (integer epoch
+ * microseconds: unique per running cluster, changes on restart; a replica or another cluster differs) and the database
+ * oid. XIDs are cluster-local, so every transaction-status read and readback must prove it ran where the rollback
+ * transaction ran; a mismatch or an unobservable value is unknown, never guessed.
+ */
+export interface ClusterIdentity { postmaster_start_us: string; database_oid: string }
+export const CLUSTER_ID_COLUMNS = "(extract(epoch FROM pg_postmaster_start_time()) * 1000000)::bigint::text AS postmaster_start_us, "
+  + "(SELECT oid FROM pg_database WHERE datname = current_database())::text AS database_oid";
+const clusterOf = (r: any): ClusterIdentity => ({ postmaster_start_us: String(r?.postmaster_start_us ?? ""), database_oid: String(r?.database_oid ?? "") });
+const validCluster = (c: ClusterIdentity) => /^[0-9]+$/.test(c.postmaster_start_us) && /^[0-9]+$/.test(c.database_oid);
+export const sameCluster = (a: ClusterIdentity, b: ClusterIdentity) =>
+  validCluster(a) && validCluster(b) && a.postmaster_start_us === b.postmaster_start_us && a.database_oid === b.database_oid;
+
 /** What the database shows after a rollback attempt, read on a FRESH read-only connection. */
 export interface RollbackReadback {
   census: SurfaceCensus;
@@ -186,6 +200,8 @@ export interface RollbackReadback {
   marker: readonly { generation: string; status: string }[];
   /** The rollback transaction's settled status (txid_status), on the readback after it; absent on the starting one. */
   txn?: "committed" | "aborted";
+  /** Where this readback ran (same statement). */
+  cluster: ClusterIdentity;
 }
 export type RollbackOutcome =
   | { outcome: "rolled_back"; exit: 0; note?: string }
@@ -203,6 +219,8 @@ const same = (a: RollbackReadback, b: RollbackReadback) =>
  *   refused_not_h3 (5) when nothing changed but the surface was already partial (or absent) before: NOT an intact H3.
  */
 export function reconcileRollback(before: RollbackReadback, after: RollbackReadback, error?: { code?: string }): RollbackOutcome {
+  if (!sameCluster(before.cluster, after.cluster))
+    return { outcome: "unknown", exit: 4, reason: `the readbacks ran on different clusters/databases (${JSON.stringify(before.cluster)} vs ${JSON.stringify(after.cluster)})` };
   const verdict = reconcileState(before, after, error);
   // The settled transaction status must agree: a committed rollback transaction can only be rolled_back; an aborted one
   // can only be a refusal or the no-op. Any disagreement is unknown.
@@ -245,7 +263,8 @@ export const READBACK_SQL = `SELECT
      FROM sessions.__96bulls_migrations AS m
     WHERE m.name IN (${ROLLBACK_LEDGER_ROWS.map((n) => `'${n}'`).join(", ")})) AS ledger,
   (SELECT coalesce(json_agg(json_build_object('generation', v.generation, 'status', v.status) ORDER BY v.generation), '[]'::json)
-     FROM sessions.__96bulls_role_validation AS v WHERE v.name = 'session_directory_search_worker') AS marker`;
+     FROM sessions.__96bulls_role_validation AS v WHERE v.name = 'session_directory_search_worker') AS marker,
+  ${CLUSTER_ID_COLUMNS}`;
 const json = (v: unknown): any => (typeof v === "string" ? JSON.parse(v) : v);
 /** Reads the readback with ONE statement (the caller owns the transaction and the lock; see settledReadback). */
 export async function readRollbackState(query: Query): Promise<RollbackReadback> {
@@ -253,7 +272,7 @@ export async function readRollbackState(query: Query): Promise<RollbackReadback>
   const census = classifySurface((json(row.census) as any[]).map((r) => ({ what: String(r.what), present: r.present === true, trace: r.trace === true })));
   const ledger = (json(row.ledger) as any[]).map((r) => ({ name: String(r.name), sha256: String(r.sha256) }));
   const marker = (json(row.marker) as any[]).map((r) => ({ generation: String(r.generation), status: String(r.status) }));
-  return { census, ledger, marker };
+  return { census, ledger, marker, cluster: clusterOf(row) };
 }
 
 /** The rollback backend is still alive after the wait: its transaction may yet commit or roll back. */
@@ -266,27 +285,28 @@ export class RollbackUnsettled extends Error {}
  * whether or not the server backend persists (a pooler may keep it idle). pid, backend_start_us (exact start as integer
  * epoch microseconds, TimeZone-independent) and the tag are diagnostics, printed on every outcome.
  */
-export interface BackendIdentity { pid: number; backend_start_us: string; application_name: string; xid: string }
+export interface BackendIdentity { pid: number; backend_start_us: string; application_name: string; xid: string; cluster: ClusterIdentity }
 /** The transaction id expression, evaluated inside the rollback transaction (assigns its xid). */
 export const TXN_ID_EXPR = "txid_current()::text";
 /** The exact, TimeZone-independent start of a backend: integer microseconds since the epoch. */
 export const BACKEND_START_US = "(extract(epoch FROM backend_start) * 1000000)::bigint";
 /** Run inside the rollback transaction, after `SET LOCAL application_name`: exactly one row, its own backend. */
 export const BACKEND_IDENTITY_SQL =
-  `SELECT pid, ${BACKEND_START_US}::text AS backend_start_us, application_name, ${TXN_ID_EXPR} AS xid FROM pg_stat_activity WHERE pid = pg_backend_pid()`;
+  `SELECT pid, ${BACKEND_START_US}::text AS backend_start_us, application_name, ${TXN_ID_EXPR} AS xid, ${CLUSTER_ID_COLUMNS}
+     FROM pg_stat_activity WHERE pid = pg_backend_pid()`;
 /**
  * The settlement witness: the rollback transaction's status. "in progress" while it is open; "committed" / "aborted"
  * once it ended (backend persisting or not); NULL when no longer observable (then the outcome stays unknown).
  */
-export const TXN_STATUS_SQL = "SELECT txid_status($1::bigint) AS status";
+export const TXN_STATUS_SQL = `SELECT txid_status($1::bigint) AS status, ${CLUSTER_ID_COLUMNS}`;
 /** The verified identity, or an Error (then the transaction is rolled back and nothing else is sent). */
 export function verifiedIdentity(rows: readonly any[], tag: string): BackendIdentity {
   if (rows.length !== 1) throw new Error(`backend identity: ${rows.length} rows for pg_backend_pid()`);
   const r = rows[0]!;
   const id = { pid: Number(r.pid), backend_start_us: String(r.backend_start_us ?? ""), application_name: String(r.application_name ?? ""),
-    xid: String(r.xid ?? "") };
+    xid: String(r.xid ?? ""), cluster: clusterOf(r) };
   if (!Number.isInteger(id.pid) || id.pid <= 0 || !/^[0-9]+$/.test(id.backend_start_us) || id.application_name !== tag
-    || !/^[1-9][0-9]*$/.test(id.xid))
+    || !/^[1-9][0-9]*$/.test(id.xid) || !validCluster(id.cluster))
     throw new Error(`backend identity not verified: ${JSON.stringify(id)} (expected application_name ${tag})`);
   return id;
 }
@@ -300,7 +320,7 @@ export class IdentityNotEstablished extends Error {}
  * not verified: ROLLBACK, IdentityNotEstablished, nothing else sent. A failure of `rest` is returned (never thrown) with
  * the verified identity, for the settled reconciliation.
  */
-export async function runRollbackTransaction(query: Query, rest: string, tag: string):
+export async function runRollbackTransaction(query: Query, rest: string, tag: string, expected: ClusterIdentity):
   Promise<{ identity: BackendIdentity; error?: { code?: string; message?: string } }> {
   if (!/^[A-Za-z0-9:_-]{1,63}$/.test(tag)) throw new IdentityNotEstablished(`invalid application_name tag ${JSON.stringify(tag)}`);
   let identity: BackendIdentity;
@@ -308,6 +328,9 @@ export async function runRollbackTransaction(query: Query, rest: string, tag: st
     await query(ROLLBACK_BEGIN);
     await query(`SET LOCAL application_name = '${tag}'`);
     identity = verifiedIdentity((await query(BACKEND_IDENTITY_SQL)).rows, tag);
+    // The rollback transaction must run where the starting readback ran (the same cluster and database).
+    if (!sameCluster(identity.cluster, expected))
+      throw new Error(`the rollback transaction runs on ${JSON.stringify(identity.cluster)}, not the starting readback's ${JSON.stringify(expected)}`);
   } catch (e) {
     await query("ROLLBACK").catch(() => {});
     throw new IdentityNotEstablished((e as Error).message);
@@ -334,9 +357,16 @@ export async function runRollbackTransaction(query: Query, rest: string, tag: st
 export async function settledReadback(query: Query, identity: BackendIdentity | undefined,
   opts: { polls?: number; pollMs?: number; sleep?: (ms: number) => Promise<void> } = {}): Promise<RollbackReadback> {
   const { polls = 60, pollMs = 1000, sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms)) } = opts;
+  if (identity !== undefined && (typeof identity !== "object" || identity === null || !/^[1-9][0-9]*$/.test(String(identity.xid))
+      || !validCluster(identity.cluster ?? ({} as ClusterIdentity))))
+    throw new TypeError("settledReadback: identity must be the verified BackendIdentity from runRollbackTransaction (xid and cluster)");
   let txn: "committed" | "aborted" | undefined;
   for (let i = 0; identity; i++) {
-    const status = (await query(TXN_STATUS_SQL, [identity.xid])).rows[0]?.status ?? null;
+    const row = (await query(TXN_STATUS_SQL, [identity.xid])).rows[0];
+    // The status read must come from the rollback transaction's own cluster and database (XIDs are cluster-local).
+    if (!sameCluster(clusterOf(row), identity.cluster))
+      throw new RollbackUnsettled(`the transaction status was read on ${JSON.stringify(clusterOf(row))}, not the rollback transaction's ${JSON.stringify(identity.cluster)}`);
+    const status = row?.status ?? null;
     if (status === "committed" || status === "aborted") { txn = status; break; }
     if (status !== "in progress")
       throw new RollbackUnsettled(`the rollback transaction ${identity.xid} status is not observable (${JSON.stringify(status)}); not settled`);
@@ -350,6 +380,8 @@ export async function settledReadback(query: Query, identity: BackendIdentity | 
     await query("SELECT pg_advisory_xact_lock(961996,1)");
     const state = await readRollbackState(query);
     await query("COMMIT");
+    if (identity && !sameCluster(state.cluster, identity.cluster))
+      throw new RollbackUnsettled(`the readback ran on ${JSON.stringify(state.cluster)}, not the rollback transaction's ${JSON.stringify(identity.cluster)}`);
     return txn ? { ...state, txn } : state;
   } catch (e) {
     await query("ROLLBACK").catch(() => {});
