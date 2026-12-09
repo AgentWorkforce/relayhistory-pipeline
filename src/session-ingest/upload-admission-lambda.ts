@@ -7,7 +7,10 @@
  * Per record: a malformed SQS body or S3 notification, a key that is not this key root's upload key, and
  * every `retry` from promoteUpload are failures (the queue re-drives them; maxReceiveCount routes them to the
  * DLQ). An `ack` (admitted or refused by the inline admission, refused with a recorded §6 code, already
- * promoted, gone) is a success. A retry's log label carries the admission's own code when it has one
+ * promoted, gone, expired: older than UPLOAD_INBOX_MAX_OBJECT_AGE_MS, never promoted, left for the inbox lifecycle) is a
+ * success; `expired` and `gone` also log one `upload_inbox_unpromoted` line of counts. The deadline is the handler's
+ * own; an UPLOAD_INBOX_MAX_OBJECT_AGE_DAYS environment marker that disagrees with it fails every record
+ * (`upload_inbox_deadline_mismatch`), and each batch line carries `read_deadline_days`. A retry's log label carries the admission's own code when it has one
  * (`admission_enqueue_failed:admission_<code>`). An
  * s3:TestEvent body acks. A record without a messageId is reported with an empty itemIdentifier, which
  * Lambda treats as a failure of the whole batch (never a silent ack). Logs carry codes and counts only, never a key, body, witness or tenant id.
@@ -21,6 +24,9 @@
  * from the environment (hosted never puts the key in env or state).
  */
 import { promoteUpload, uploadDirectConfig, UPLOAD_WITNESS_KEY_VAR, type PromoteResult, type PromoteUploadDeps, type UploadDirectConfig } from "./upload-admission.ts";
+import { UPLOAD_INBOX_MAX_OBJECT_AGE_DAYS_VAR, UPLOAD_INBOX_MAX_OBJECT_AGE_MS } from "./upload-inbox-contract.ts";
+
+const READ_DEADLINE_DAYS = UPLOAD_INBOX_MAX_OBJECT_AGE_MS / (24 * 3_600_000);
 
 export interface SqsRecordLike { messageId?: unknown; body?: unknown }
 export interface UploadAdmissionBatchResponse { batchItemFailures: { itemIdentifier: string }[] }
@@ -59,6 +65,10 @@ export function createUploadAdmissionHandler(runtime: UploadAdmissionRuntimeFact
     let config: UploadDirectConfig;
     try { config = uploadDirectConfig(process.env); } catch { return failAll("history_upload_direct_invalid"); }
     if (config.mode === "off") return failAll("history_upload_direct_off");
+    // The stack's marker of the read deadline (read back by the plan contract before the inbox lifecycle applies):
+    // absent is fine (the code's deadline holds); present and different means stack and code disagree, so nothing runs.
+    const marker = process.env[UPLOAD_INBOX_MAX_OBJECT_AGE_DAYS_VAR];
+    if (marker !== undefined && marker !== String(READ_DEADLINE_DAYS)) return failAll("upload_inbox_deadline_mismatch");
     if (!runtime) return failAll("runtime_unavailable");
     let base: Awaited<ReturnType<UploadAdmissionRuntimeFactory>>;
     try {
@@ -69,7 +79,8 @@ export function createUploadAdmissionHandler(runtime: UploadAdmissionRuntimeFact
       const code = (error as { code?: unknown } | null)?.code;
       return failAll("runtime_unavailable", typeof code === "string" && /^[A-Za-z0-9_]{1,64}$/.test(code) ? code : undefined);
     }
-    const promote: PromoteUploadDeps = { ...base, config, witnessKey: base.witnessKey ?? process.env[UPLOAD_WITNESS_KEY_VAR] };
+    // The read deadline is fixed here, never taken from the factory: the inbox lifecycle rule is sized against it.
+    const promote: PromoteUploadDeps = { ...base, config, witnessKey: base.witnessKey ?? process.env[UPLOAD_WITNESS_KEY_VAR], maxObjectAgeMs: UPLOAD_INBOX_MAX_OBJECT_AGE_MS };
     const failures: { itemIdentifier: string }[] = [];
     const counts: Record<string, number> = {};
     for (let i = 0; i < records.length; i++) {
@@ -87,7 +98,11 @@ export function createUploadAdmissionHandler(runtime: UploadAdmissionRuntimeFact
       }
       if (failed) failures.push({ itemIdentifier: id });
     }
-    log({ outcome: "batch", records: records.length, failures: failures.length, ...counts });
+    log({ outcome: "batch", records: records.length, failures: failures.length, read_deadline_days: READ_DEADLINE_DAYS, ...counts });
+    // Uploads that will never be promoted: past the read deadline (`expired`), or already gone with no status
+    // (the inbox lifecycle expired them, or erasure removed them). The desktop answers upload_unknown by stopping, so
+    // each is a batch lost unless the desktop re-sends it: one line of counts to alarm on (a log metric filter).
+    if (counts.expired || counts.gone) log({ outcome: "upload_inbox_unpromoted", expired: counts.expired ?? 0, gone: counts.gone ?? 0 });
     return { batchItemFailures: failures };
   };
 }

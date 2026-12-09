@@ -20,6 +20,7 @@ import {
   SESSION_SEMANTIC_COPY_RESOURCES,
   SESSION_BUFFERED_SEARCH_FEED_RESOURCES,
   SESSION_BUFFERED_ERASURE_DELETE_RESOURCES,
+  bucketNotificationConfiguration,
 } from "../session-pipeline.ts";
 import {
   ABORT_INCOMPLETE_UPLOAD_DAYS,
@@ -48,6 +49,24 @@ import {
   trailLogBucketPolicy,
   userArn,
 } from "../transcript-store.ts";
+import {
+  UPLOAD_ADMISSION_DLQ_RETENTION,
+  UPLOAD_ADMISSION_FUNCTION_TIMEOUT_SECONDS,
+  UPLOAD_ADMISSION_QUEUE_RETENTION,
+  UPLOAD_INBOX_ABORT_INCOMPLETE_UPLOAD_DAYS,
+  UPLOAD_INBOX_CLOCK_SKEW_MS,
+  UPLOAD_INBOX_EXPIRATION_DAYS,
+  UPLOAD_INBOX_LIFECYCLE_RULE_ID,
+  UPLOAD_INBOX_NONCURRENT_DAYS,
+  UPLOAD_INBOX_PREFIX,
+  assertUploadInboxExpiryCoversRedrive,
+  uploadInboxLifecycleRule,
+  uploadInboxLongestReadHours,
+  uploadInboxObjects,
+  uploadInboxQueueConfiguration,
+  uploadInboxUnenforcedHorizonHours,
+} from "../upload-inbox.ts";
+import { UPLOAD_INBOX_MAX_OBJECT_AGE_MS } from "../../../src/session-ingest/upload-inbox-contract.ts";
 
 const STAGE = "aws-sessions-prod";
 const ACCOUNT = "941433935742";
@@ -209,6 +228,92 @@ describe("transcript store: lifecycle fits the K-45 erasure SLA", () => {
     expect((a.AbortIncompleteMultipartUpload!.DaysAfterInitiation + 1) * 24).toBeLessThanOrEqual(ERASURE_SLA_HOURS);
     expect(ABORT_INCOMPLETE_UPLOAD_DAYS).toBe(1);
     expect(rules.find((x) => x.Expiration?.ExpiredObjectDeleteMarker)?.Status).toBe("Enabled");
+  });
+
+  it("the three bucket-wide rules are unchanged, and unchanged without the upload inbox", () => {
+    const base = [
+      { ID: "expire-noncurrent-versions", Status: "Enabled", Filter: { Prefix: "" }, NoncurrentVersionExpiration: { NoncurrentDays: 1 } },
+      { ID: "remove-expired-delete-markers", Status: "Enabled", Filter: { Prefix: "" }, Expiration: { ExpiredObjectDeleteMarker: true } },
+      { ID: "abort-incomplete-uploads", Status: "Enabled", Filter: { Prefix: "" }, AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 } },
+    ];
+    expect(transcriptLifecycleRules()).toEqual(base);
+    expect(transcriptLifecycleRules({})).toEqual(base);
+    expect(transcriptLifecycleRules({ uploadInbox: false })).toEqual(base);
+    expect(JSON.stringify(transcriptLifecycleRules())).not.toContain(".upload-inbox");
+    // With the upload inbox: the same three, in place, then the inbox rule last.
+    expect(transcriptLifecycleRules({ uploadInbox: true }).slice(0, 3)).toEqual(base);
+  });
+
+  it("with the upload inbox: one more rule, the inbox prefix only, current 15 d, noncurrent 1 d, multipart 1 d", () => {
+    const all = transcriptLifecycleRules({ uploadInbox: true });
+    expect(all).toHaveLength(4);
+    expect(all[3]).toEqual({
+      ID: "expire-upload-inbox",
+      Status: "Enabled",
+      Filter: { Prefix: "96bulls/.upload-inbox/" },
+      Expiration: { Days: 15 },
+      NoncurrentVersionExpiration: { NoncurrentDays: 1 },
+      AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 },
+    });
+    expect(all[3]).toEqual(uploadInboxLifecycleRule());
+    expect(UPLOAD_INBOX_LIFECYCLE_RULE_ID).toBe("expire-upload-inbox");
+    // The prefix is the desktop's write prefix exactly (the role's and the notification's), slash-terminated so it
+    // never reaches a sibling such as the admission inbox, where the per-upload status objects live.
+    expect(all[3]!.Filter.Prefix).toBe(UPLOAD_INBOX_PREFIX);
+    expect(uploadInboxObjects(n.bucketArn)).toBe(`${n.bucketArn}/${UPLOAD_INBOX_PREFIX}*`);
+    expect(UPLOAD_INBOX_PREFIX.endsWith("/")).toBe(true);
+    for (const other of ["96bulls/.admission-inbox/o/v1/ws=w/m=srv_u/u=x.json", "96bulls/.upload-inbox-x/o", "96bulls/o/v1/ws=w/manifest.json"])
+      expect(other.startsWith(all[3]!.Filter.Prefix)).toBe(false);
+    // Expired delete markers: removed by the bucket-wide rule (S3 refuses ExpiredObjectDeleteMarker beside Days).
+    expect(all[3]!.Expiration).not.toHaveProperty("ExpiredObjectDeleteMarker");
+    expect(all.find((r) => r.Expiration && "ExpiredObjectDeleteMarker" in r.Expiration)?.Filter).toEqual({ Prefix: "" });
+    // S3 minimums, as bucket-wide (eligibility; S3 removes asynchronously after it).
+    expect(UPLOAD_INBOX_NONCURRENT_DAYS).toBe(1);
+    expect(UPLOAD_INBOX_ABORT_INCOMPLETE_UPLOAD_DAYS).toBe(1);
+  });
+
+  it("the expiry is sized against the enforced read deadline, because queue timing alone has no usable bound", () => {
+    // The hosted consumer never reads an upload older than 14 days (by LastModified); the DLQ window is the same.
+    expect(UPLOAD_INBOX_MAX_OBJECT_AGE_MS).toBe(14 * 24 * 3_600_000);
+    expect(UPLOAD_ADMISSION_DLQ_RETENTION).toBe("14 days");
+    // The last read of upload bytes: the deadline + one function timeout (the read in progress) + clock skew.
+    expect(uploadInboxLongestReadHours()).toBe(14 * 24 + (UPLOAD_ADMISSION_FUNCTION_TIMEOUT_SECONDS * 1000 + UPLOAD_INBOX_CLOCK_SKEW_MS) / 3_600_000);
+    expect(UPLOAD_INBOX_EXPIRATION_DAYS * 24).toBeGreaterThan(uploadInboxLongestReadHours());
+    expect(() => assertUploadInboxExpiryCoversRedrive()).not.toThrow();
+    // 14 days would race a read at the deadline: 15 is the shortest whole-day expiry for a 14-day deadline.
+    expect(() => assertUploadInboxExpiryCoversRedrive(UPLOAD_INBOX_EXPIRATION_DAYS - 1)).toThrow(/must outlive the enforced read deadline/);
+    expect(() => assertUploadInboxExpiryCoversRedrive(15.5)).toThrow(/must outlive/);
+    // A longer deadline needs a longer expiry, and the deadline may not outlive the DLQ window.
+    expect(() => assertUploadInboxExpiryCoversRedrive(15, 15 * 24 * 3_600_000)).toThrow(/must outlive/);
+    expect(() => assertUploadInboxExpiryCoversRedrive(30, 15 * 24 * 3_600_000)).toThrow(/no longer than the DLQ retention/);
+    expect(() => assertUploadInboxExpiryCoversRedrive(15, 0)).toThrow(/must be positive/);
+    // Without the deadline: one last-moment redrive (DLQ 14 d from the original enqueue, 36 h move task, then the
+    // redriven message unreceived for the whole 4-day source retention, then 8 receives 30 min apart) is 19 d 16 h,
+    // past 15 days, and every further redrive adds as much again. That is why the deadline is enforced in the consumer.
+    expect(UPLOAD_ADMISSION_QUEUE_RETENTION).toBe("4 days");
+    expect(uploadInboxUnenforcedHorizonHours()).toBe(14 * 24 + 36 + 4 * 24 + 4);
+    expect(UPLOAD_INBOX_EXPIRATION_DAYS * 24).toBeLessThan(uploadInboxUnenforcedHorizonHours());
+  });
+
+  it("eligibility, not removal: the bytes become eligible about N + 1-2 days after creation", () => {
+    // Current version: eligible at the first 00:00 UTC at or after creation + 15 d (< 16 d); on this versioned bucket
+    // that writes a delete marker, and the bytes, now noncurrent, are eligible 1 d later, rounded up again (< 2 d).
+    // Each step runs with S3's asynchronous lag on top, for which AWS gives no deadline.
+    expect((UPLOAD_INBOX_EXPIRATION_DAYS + 1) + (UPLOAD_INBOX_NONCURRENT_DAYS + 1)).toBe(18);
+  });
+
+  it("the inbox notification cannot fire on the lifecycle delete marker", () => {
+    // Lifecycle expiry on a versioned bucket emits s3:LifecycleExpiration:DeleteMarkerCreated, never s3:ObjectCreated:*.
+    const inbox = uploadInboxQueueConfiguration("arn:aws:sqs:us-east-1:111122223333:synthetic");
+    expect(inbox.Events).toEqual(["s3:ObjectCreated:*"]);
+    expect(inbox.Events.some((e) => e.startsWith("s3:LifecycleExpiration") || e.startsWith("s3:ObjectRemoved"))).toBe(false);
+    // The manifests rule (which does take ObjectRemoved) never matches an inbox key: its suffix is /manifest.json.
+    const both = bucketNotificationConfiguration("arn:aws:sqs:us-east-1:111122223333:a", "arn:aws:sqs:us-east-1:111122223333:b");
+    for (const q of both.QueueConfigurations) {
+      const rules = Object.fromEntries(q.Filter.Key.FilterRules.map((r: { Name: string; Value: string }) => [r.Name, r.Value]));
+      if (q.Id !== inbox.Id) expect("96bulls/.upload-inbox/o/v1/ws=w/u=u/x.json.zst".endsWith(rules.suffix)).toBe(false);
+      for (const e of q.Events) expect(e.startsWith("s3:LifecycleExpiration")).toBe(false);
+    }
   });
 
   it("access logs expire and their noncurrent versions too", () => {

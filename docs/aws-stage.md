@@ -1045,7 +1045,7 @@ accepts only the exact 13 transcript-store resources in the initial create,
 known three-resource recovery, one capture-bound post-merge remediation
 (`trail-key` and `trail-logs` update with every other resource `noop`), the
 srv-writer addition (`transcript-srv-writer` create and `transcripts-key`
-update, everything else `noop`), the backlog-ops key grants (below), the inbox bridge grants (below), the rearm sweeper grants (below), the adopt identities phase (below), or final all-noop phase. Both compact and detailed plans must list the same actions and
+update, everything else `noop`), the backlog-ops key grants (below), the inbox bridge grants (below), the upload inbox lifecycle (below), the rearm sweeper grants (below), the adopt identities phase (below), or final all-noop phase. Both compact and detailed plans must list the same actions and
 match the exact paths and sha256 values in the approval-bound provenance. The
 capture command refuses an invalid shape before replacing the reviewed files,
 and deploy checks it again. Any other update count or resource, replacement,
@@ -1103,6 +1103,45 @@ IAM. So with the upload inbox on, set `transcriptStore.inboxBridgeUserArn:
 
   A plan that changes the bridge's wall entry or key statements in any other phase is refused. Like every phase
   it is judged against Alchemy's state, not the live policies.
+
+**Upload inbox lifecycle.** With the upload inbox on and `transcriptStore.uploadInboxLifecycle: true`, the
+transcripts bucket's lifecycle gains a fourth rule, last: `expire-upload-inbox` on prefix
+`96bulls/.upload-inbox/`. Its current objects are eligible for expiry after 15 days, noncurrent versions after
+1 day, and incomplete multipart uploads after 1 day (`stacks/aws/upload-inbox.ts` `uploadInboxLifecycleRule`).
+Without the input (or with the flag off) the bucket is byte-identical, and the three bucket-wide rules never
+change.
+
+The 15 days is sized against a read deadline the consumer enforces, not against queue timing. The hosted
+upload-admission Lambda never promotes an upload older than 14 days (`UPLOAD_INBOX_MAX_OBJECT_AGE_MS`, judged by
+the object's `LastModified`). It acks such an upload `expired` with the GET's body cancelled before the
+application consumes it, and it writes and deletes nothing, so it can never hide a newer upload re-PUT at the
+same key. The lifecycle removes the object instead. Each batch that acks an upload as expired or gone logs an
+`upload_inbox_unpromoted` count. The desktop treats `upload_unknown` as final, so such an upload is lost unless
+the desktop re-sends it: that is an open relay-app item. Decision 0004's 2026-12-09 addendum covers the timing,
+eligibility versus removal, and that dependency.
+
+**Consumer first, enforced.** The stack puts `UPLOAD_INBOX_MAX_OBJECT_AGE_DAYS=14` in the consumer's environment.
+The handler refuses to run if it disagrees with its own deadline, and every batch line carries
+`read_deadline_days`. The plan contract accepts the rule only as its own "upload inbox lifecycle" phase:
+- only `transcripts` updates, and only its `lifecycleRules`;
+- the planned rules are exactly as built, and the bucket-wide rules stay byte-identical;
+- the capture's state shows the upload-admission consumer applied with that environment marker.
+
+The phase is never accepted inside the upload inbox rollout or an update, and removing the rule is never a phase.
+
+The order (the addendum's "Rollout" has the commands; deploys need Khaliq's explicit OK):
+1. Take a disposition inventory of every current inbox object by age.
+   - Matching objects to queue and DLQ messages is a poll that changes visibility and receive counts, so it needs
+     its own approval.
+   - An unmatched object is UNKNOWN, never safe to expire.
+   - Each at-risk upload needs a durable recovery receipt (an admitted outcome) or an authorized abandonment. An
+     arranged redrive or re-send alone does not count.
+   - Stop per upload if neither exists.
+2. Deploy the consumer update.
+3. Verify the deadline live. Both are required: the state marker, and `read_deadline_days` in its logs.
+4. Set `uploadInboxLifecycle` and apply the lone lifecycle phase.
+5. Repeat the age inventory periodically as deletion evidence: S3 removes eligible objects asynchronously, with no
+   hard deadline.
 
 **Adopt identities.** The IAM identities created by hand outside the stack are declared in it by
 adoption, in place: Alchemy reads the live identity and keeps it (same ARN, unique id, trust, access keys), so
