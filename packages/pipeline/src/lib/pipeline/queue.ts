@@ -17,6 +17,7 @@
  * carry ids and object keys only, never session content.
  */
 import {
+  deadLetterId,
   handleStageQueue,
   isStageMessage,
   stageQueueName,
@@ -24,6 +25,7 @@ import {
   type StageQueueDeps,
 } from "./dlq.js";
 import { PipelineError } from "./errors.js";
+import { pipelineEventKey } from "./events.js";
 import { createWorkerRuntime, type WorkSource } from "../../runtime/workers.js";
 import type { PipelineWork, WorkItemIdentity, WorkOutcome } from "../../runtime/contracts.js";
 import { isQueuedStage, STAGE_REGISTRY, type QueuedStage } from "./registry.js";
@@ -120,11 +122,28 @@ export interface PostgresQueueOptions {
 }
 
 function table(options: PostgresQueueOptions) {
+  return sibling(options, "pipeline_jobs");
+}
+
+/** A pipeline table in the queue's schema (the age-out transfer writes the dead letters and events beside the jobs). */
+function sibling(options: PostgresQueueOptions, name: "pipeline_jobs" | "pipeline_dead_letters" | "pipeline_events") {
   const schema = options.schema ?? "sessions";
   if (!/^[a-z_][a-z0-9_]*$/.test(schema))
     throw new Error(`bad pipeline queue schema ${schema}`);
-  return `${schema}.pipeline_jobs`;
+  return `${schema}.${name}`;
 }
+
+/** A job the age-out lease took (ageOutLeaseSql's RETURNING). */
+type AgedRow = {
+  id: string;
+  stage: QueuedStage;
+  org_id: string;
+  workspace_id: string;
+  work_key: string;
+  trace_id: string;
+  attempts: number;
+  harness: string | null;
+};
 
 export function postgresPipelineQueue(
   sql: SqlExecutor,
@@ -168,6 +187,255 @@ export interface PostgresConsumerOptions extends PostgresQueueOptions {
   leaseSeconds?: number;
   /** Deliveries before a job is dead-lettered. Default from `STAGE_REGISTRY`. */
   maxAttempts?: number;
+  /**
+   * Freshness-first claim (SUMMARY_FRESH_FIRST_HOURS), for the stages in
+   * `SUMMARY_CLAIM_STAGES` only: an integer number of hours, 1..168. Unset: the
+   * FIFO claim (byte for byte when `maxAgeDays` is unset too). Set: each claim
+   * first takes jobs enqueued in the last that many hours (oldest of them
+   * first), then fills the batch FIFO, in one statement under one lease.
+   * Ignored for any other stage; any other value throws. It reorders work; it
+   * adds no capacity.
+   */
+  freshFirstHours?: number;
+  /**
+   * Maximum job age (SUMMARY_MAX_AGE_DAYS), for the stages in
+   * `SUMMARY_CLAIM_STAGES` only: an integer number of days, 1..365. Unset: no
+   * age limit. Set: a claim never takes a job enqueued more than that many days
+   * ago, and before each claim at most `AGE_OUT_BATCH` such jobs are set aside:
+   * each moves, in one transaction fenced by the pass's lease, from the queue to
+   * `pipeline_dead_letters` (replayable like any dead letter) with a
+   * `dead_lettered` event in `pipeline_events` whose error code is `aged_out`,
+   * but only when that transaction inserted the job's own letter; a job whose
+   * work already has a letter stays queued (fail closed).
+   * Ignored for any other stage; any other value throws.
+   */
+  maxAgeDays?: number;
+}
+
+/** The only stages the summary claim settings apply to; every other stage claims FIFO, unchanged. */
+export const SUMMARY_CLAIM_STAGES = ["summary-short", "summary-long"] as const satisfies readonly QueuedStage[];
+export const FRESH_FIRST_HOURS_MIN = 1;
+export const FRESH_FIRST_HOURS_MAX = 168;
+export const MAX_AGE_DAYS_MIN = 1;
+export const MAX_AGE_DAYS_MAX = 365;
+/** Aged jobs set aside per claim, at most: one bounded statement, never the whole backlog. */
+export const AGE_OUT_BATCH = 500;
+/** How long a job kept on a letter collision waits before a pass looks at it again (it is never claimed meanwhile). */
+export const AGE_OUT_RETAIN_SECONDS = 3600;
+/** The `dead_lettered` event error code of a job set aside for its age. */
+export const AGED_OUT_CODE = "aged_out";
+
+export function isSummaryClaimStage(stage: QueuedStage): boolean {
+  return (SUMMARY_CLAIM_STAGES as readonly QueuedStage[]).includes(stage);
+}
+
+function boundedSetting(name: string, value: number | undefined, min: number, max: number, stage: QueuedStage) {
+  if (value === undefined) return undefined;
+  if (!Number.isInteger(value) || value < min || value > max)
+    throw new Error(`${name} must be an integer from ${min} to ${max}`);
+  return isSummaryClaimStage(stage) ? value : undefined;
+}
+
+/**
+ * The window in hours a consumer of `stage` claims fresh-first with, or
+ * undefined for none. A value outside 1..168 (or not an integer) throws, for
+ * every stage, so a bad setting never silently means FIFO.
+ */
+export function freshFirstHoursFor(stage: QueuedStage, hours: number | undefined): number | undefined {
+  return boundedSetting("fresh-first claim hours", hours, FRESH_FIRST_HOURS_MIN, FRESH_FIRST_HOURS_MAX, stage);
+}
+
+/** The maximum job age in days for `stage`, or undefined for none; outside 1..365 throws, for every stage. */
+export function maxAgeDaysFor(stage: QueuedStage, days: number | undefined): number | undefined {
+  return boundedSetting("maximum job age days", days, MAX_AGE_DAYS_MIN, MAX_AGE_DAYS_MAX, stage);
+}
+
+/** The literal stage list the partial index (supabase/pending/pipeline_jobs_fresh_first.sql) carries. */
+const SUMMARY_STAGE_LIST = SUMMARY_CLAIM_STAGES.map(s => `'${s}'`).join(", ");
+
+/**
+ * The summary claim with either setting on: $1 stage, $2 batch size, $3 lease
+ * seconds, $4 lease id, then the window hours and/or the maximum age days at the
+ * placeholders `ref` names. One statement, one lease, as the FIFO claim.
+ *
+ * Freshness-first:
+ * - `fresh`: claimable jobs enqueued in the window, oldest first, at most $2,
+ *   FOR UPDATE SKIP LOCKED. The literal stage list matches the partial index,
+ *   so the planner proves it for a generic plan too. Materialized: evaluated
+ *   (and locked) once.
+ * - `rest`: the FIFO claim (visible_at, id) for whatever room is left, never a
+ *   job `fresh` already holds. LIMIT 0 when `fresh` fills the batch, so it then
+ *   reads and locks nothing.
+ * - `next`: both, capped at $2 (a no-op bound that gives the planner the batch
+ *   size, so the UPDATE probes the primary key instead of scanning the table).
+ * The rows come back fresh first, then FIFO, in claim order.
+ *
+ * Maximum age alone: the FIFO claim with one more condition. With a maximum age
+ * every selection requires enqueued_at within it, so an aged job not yet set
+ * aside is never claimed.
+ */
+function summaryClaimSql(jobs: string, ref: { hours?: string; days?: string }) {
+  const young = ref.days ? `
+              AND enqueued_at >= now() - make_interval(days => ${ref.days}::integer)` : "";
+  if (!ref.hours)
+    return `WITH next AS (
+           SELECT id FROM ${jobs}
+            WHERE stage = $1 AND visible_at <= now()${young}
+            ORDER BY visible_at, id
+            LIMIT $2
+            FOR UPDATE SKIP LOCKED
+         )
+         UPDATE ${jobs} AS j
+            SET visible_at = now() + make_interval(secs => $3::integer),
+                lease_id = $4::uuid
+           FROM next
+          WHERE j.id = next.id
+         RETURNING j.id::text AS id`;
+  return `WITH fresh AS MATERIALIZED (
+           SELECT id, enqueued_at FROM ${jobs}
+            WHERE stage = $1 AND stage IN (${SUMMARY_STAGE_LIST})
+              AND visible_at <= now()
+              AND enqueued_at >= now() - make_interval(hours => ${ref.hours}::integer)${young}
+            ORDER BY enqueued_at, id
+            LIMIT $2::integer
+            FOR UPDATE SKIP LOCKED
+         ), rest AS (
+           SELECT id, visible_at FROM ${jobs}
+            WHERE stage = $1 AND visible_at <= now()${young}
+              AND id NOT IN (SELECT id FROM fresh)
+            ORDER BY visible_at, id
+            LIMIT greatest($2::integer - (SELECT count(*) FROM fresh), 0)
+            FOR UPDATE SKIP LOCKED
+         ), next AS (
+           SELECT id, 0 AS tier, enqueued_at AS since FROM fresh
+           UNION ALL
+           SELECT id, 1 AS tier, visible_at AS since FROM rest
+           LIMIT $2::integer
+         ), claimed AS (
+           UPDATE ${jobs} AS j
+              SET visible_at = now() + make_interval(secs => $3::integer),
+                  lease_id = $4::uuid
+             FROM next
+            WHERE j.id = next.id
+           RETURNING j.id, next.tier, next.since
+         )
+         SELECT id::text AS id FROM claimed ORDER BY tier, since, id`;
+}
+
+/**
+ * Age-out step 1, the set-aside lease: $1 stage, $2 maximum age days, $3 batch
+ * bound, $4 lease seconds, $5 lease id. Leases at most $3 jobs enqueued before
+ * the cutoff, oldest first (a range scan of the partial index from its start),
+ * skipping rows another transaction holds (SKIP LOCKED) and rows under a live
+ * delivery lease. The lease keeps them out of every claim until step 2 moves
+ * them; a crash leaves them to be set aside again once it expires. Nothing is
+ * written anywhere else.
+ */
+function ageOutLeaseSql(jobs: string) {
+  return `WITH aged AS (
+           SELECT id FROM ${jobs}
+            WHERE stage = $1 AND stage IN (${SUMMARY_STAGE_LIST})
+              AND enqueued_at < now() - make_interval(days => $2::integer)
+              AND (lease_id IS NULL OR visible_at <= now())
+            ORDER BY enqueued_at, id
+            LIMIT $3::integer
+            FOR UPDATE SKIP LOCKED
+         )
+         UPDATE ${jobs} AS j
+            SET visible_at = now() + make_interval(secs => $4::integer),
+                lease_id = $5::uuid
+           FROM aged
+          WHERE j.id = aged.id
+         RETURNING j.id::text AS id, j.stage, j.org_id, j.workspace_id, j.work_key,
+                   j.trace_id::text AS trace_id, j.attempts, j.message->'ctx'->>'harness' AS harness`;
+}
+
+/**
+ * Age-out step 2, the transfer: ONE statement, so one transaction. $1 is a JSON
+ * array of {job_id, letter_id, event_key, harness} for the leased jobs, $2 this
+ * pass's lease id, $3 how long a retained job is held before a pass looks at it
+ * again. A source job is deleted ONLY when this same statement freshly inserted
+ * its recovery letter (the INSERT's RETURNING proves it); every other case fails
+ * closed and keeps the job. No deletion ever rests on an existing letter.
+ * - `src`: the leased jobs that still carry this pass's lease, locked.
+ * - `pick` / `created`: per canonical letter id (`deadLetterId`, so a successful
+ *   replay resolves it like any letter) the oldest source inserts a NEW letter
+ *   carrying exactly its message. ON CONFLICT DO NOTHING: an existing letter
+ *   (dead, replaying or resolved, identical or not, or one a concurrent
+ *   transaction holds or just committed) is never modified, and its source is
+ *   not moved.
+ * - `moved`: deletes exactly the sources whose own letter is in `created`.
+ * - `kept`: every other source (another queued copy of the same work, or any
+ *   collision with an existing letter) stays queued, still leased, held for $3
+ *   seconds; the claims never take it while it is aged, and once the colliding
+ *   letter is gone a later pass moves it into a fresh letter.
+ * - `events`: one `dead_lettered` event per moved job, error code `aged_out`,
+ *   keyed by the source job id: the durable reason, in the same transaction, so
+ *   a failed write fails the whole transfer and nothing is deleted.
+ */
+function ageOutTransferSql(jobs: string, letters: string, events: string) {
+  return `WITH input AS (
+           SELECT * FROM jsonb_to_recordset($1::jsonb)
+             AS x(job_id bigint, letter_id text, event_key text, harness text)
+         ), src AS MATERIALIZED (
+           SELECT j.id, i.letter_id, i.event_key, i.harness, j.stage, j.trace_id, j.org_id,
+                  j.workspace_id, j.session_id, j.machine_id, j.message, j.attempts, j.work_key
+             FROM ${jobs} AS j JOIN input AS i ON i.job_id = j.id
+            WHERE j.lease_id = $2::uuid
+              FOR UPDATE OF j
+         ), pick AS (
+           SELECT DISTINCT ON (letter_id) id, letter_id FROM src ORDER BY letter_id, id
+         ), created AS (
+           INSERT INTO ${letters}
+             (id, stage, trace_id, org_id, workspace_id, session_id, machine_id, message, first_dead_at, last_dead_at)
+           SELECT s.letter_id, s.stage, s.trace_id, s.org_id, s.workspace_id, s.session_id, s.machine_id,
+                  s.message, now(), now()
+             FROM src AS s JOIN pick AS p ON p.id = s.id
+           ON CONFLICT (id) DO NOTHING
+           RETURNING id
+         ), owned AS (
+           SELECT p.id FROM pick AS p JOIN created AS c ON c.id = p.letter_id
+         ), moved AS (
+           DELETE FROM ${jobs} AS j USING src AS s
+            WHERE j.id = s.id AND j.lease_id = $2::uuid AND s.id IN (SELECT id FROM owned)
+           RETURNING s.*
+         ), kept AS (
+           UPDATE ${jobs} AS j
+              SET visible_at = now() + make_interval(secs => $3::integer)
+             FROM src AS s
+            WHERE j.id = s.id AND j.lease_id = $2::uuid AND s.id NOT IN (SELECT id FROM owned)
+           RETURNING j.id
+         ), events AS (
+           INSERT INTO ${events}
+             (trace_id, workspace_id, org_id, machine_id, harness, session_id, stage, status, attempt,
+              error, attrs, at, idempotency_key)
+           SELECT m.trace_id, m.workspace_id, m.org_id, m.machine_id, m.harness, m.session_id, m.stage,
+                  'dead_lettered', greatest(m.attempts, 1),
+                  jsonb_build_object('code', '${AGED_OUT_CODE}', 'name', 'PipelineError',
+                                     'message', 'job older than the maximum age', 'retryable', false),
+                  jsonb_build_object('work_key', m.work_key, 'dead_letter_id', m.letter_id,
+                                     'source_job_id', m.id::text),
+                  now(), m.event_key
+             FROM moved AS m
+           RETURNING 1
+         )
+         SELECT (SELECT count(*) FROM moved)::int AS moved,
+                (SELECT count(*) FROM kept)::int AS retained,
+                (SELECT count(*) FROM events)::int AS reasons`;
+}
+
+/** What the age-out passes since the last `takeAgeOut` did. */
+export interface AgeOutResult {
+  /** Jobs moved: each removed from the queue with the letter this pass inserted for it and its `aged_out` event, atomically. */
+  agedOut: number;
+  /** Jobs whose transfer failed (or 1 for a lease statement that failed); they stay leased and are set aside again once the lease expires. */
+  failed: number;
+  /**
+   * Jobs kept on a letter collision (`letter_collision`): their work already has a letter (any state, any
+   * message), or another queued copy of it took the letter this pass. They stay queued, never claimed while
+   * aged, and are looked at again after AGE_OUT_RETAIN_SECONDS; once the colliding letter is gone they move.
+   */
+  retained: number;
 }
 
 export interface PollResult {
@@ -197,6 +465,8 @@ export interface PostgresStageConsumer {
   readonly work: PipelineWork<PostgresStageWorkItem>;
   /** Statistics for the last claim batch, including claims whose lease was lost. */
   result(): PollResult;
+  /** Age-out totals since the last call (SUMMARY_MAX_AGE_DAYS), then reset; zeros when it is off. */
+  takeAgeOut(): AgeOutResult;
 }
 
 const emptyPollResult = (): PollResult => ({ claimed: 0, acked: 0, retried: 0, exhausted: 0 });
@@ -212,6 +482,54 @@ export function postgresStageConsumer(options: PostgresConsumerOptions): Postgre
   const { sql, stage } = options;
   const leaseSeconds = Math.max(1, Math.floor(options.leaseSeconds ?? 300));
   const maxAttempts = Math.max(1, options.maxAttempts ?? STAGE_REGISTRY[stage].maxAttempts);
+  const freshHours = freshFirstHoursFor(stage, options.freshFirstHours);
+  const maxAgeDays = maxAgeDaysFor(stage, options.maxAgeDays);
+  // Either summary setting on: the summary claim, its parameters after the four the FIFO claim takes.
+  const policyParams = [...(freshHours === undefined ? [] : [freshHours]), ...(maxAgeDays === undefined ? [] : [maxAgeDays])];
+  const policySql = policyParams.length === 0 ? undefined : summaryClaimSql(jobs, {
+    ...(freshHours === undefined ? {} : { hours: "$5" }),
+    ...(maxAgeDays === undefined ? {} : { days: freshHours === undefined ? "$5" : "$6" }),
+  });
+  const ageOutLease = maxAgeDays === undefined ? undefined : ageOutLeaseSql(jobs);
+  const ageOutTransfer = maxAgeDays === undefined ? undefined
+    : ageOutTransferSql(jobs, sibling(options, "pipeline_dead_letters"), sibling(options, "pipeline_events"));
+  let ageOutTotals: AgeOutResult = { agedOut: 0, failed: 0, retained: 0 };
+  /**
+   * One bounded set-aside pass before a claim: lease up to AGE_OUT_BATCH aged
+   * jobs, then move them in one transfer statement (ageOutTransferSql), fenced
+   * by that lease. It writes the dead letters and events itself, in the same
+   * transaction as the delete, so it does not go through `deps.deadLetters` or
+   * `deps.sink`. A job is deleted only when this pass inserted its letter; on any
+   * collision with an existing letter it is kept (counted as `retained`).
+   * Failures never stop the claim that follows: a job whose transfer failed
+   * stays leased, untouched, and is set aside again once the lease expires.
+   */
+  const setAsideAged = async () => {
+    if (ageOutLease === undefined || ageOutTransfer === undefined) return;
+    const leaseId = crypto.randomUUID();
+    let leased: AgedRow[];
+    try {
+      leased = (await sql.query<AgedRow>(ageOutLease, [stage, maxAgeDays, AGE_OUT_BATCH, leaseSeconds, leaseId])).rows;
+    } catch {
+      ageOutTotals.failed += 1;
+      return;
+    }
+    if (!leased.length) return;
+    const input = leased.map(row => ({
+      job_id: row.id,
+      letter_id: deadLetterId(row.stage, { orgId: row.org_id, workspaceId: row.workspace_id }, row.work_key),
+      event_key: pipelineEventKey(row.trace_id, row.stage, "dead_lettered", Math.max(1, row.attempts), `${row.work_key}:${AGED_OUT_CODE}:${row.id}`),
+      harness: row.harness,
+    }));
+    try {
+      const { rows: [done] } = await sql.query<{ moved: number; retained: number }>(
+        ageOutTransfer, [JSON.stringify(input), leaseId, AGE_OUT_RETAIN_SECONDS]);
+      ageOutTotals.agedOut += done?.moved ?? 0;
+      ageOutTotals.retained += done?.retained ?? 0;
+    } catch {
+      ageOutTotals.failed += leased.length;
+    }
+  };
   type Batch = { leaseId: string; ids: string[]; result: PollResult };
   type Claim = { batch: Batch; index: number; row?: ClaimedJob; fatal?: { error: unknown }; leaveLeased?: boolean };
   // Lease authority belongs to the claim object, never a mutable job id or body.
@@ -224,8 +542,14 @@ export function postgresStageConsumer(options: PostgresConsumerOptions): Postgre
   };
   const source: WorkSource<PostgresStageWorkItem> = {
     async claim(max) {
+      // SUMMARY_MAX_AGE_DAYS on (summary stages only): one bounded set-aside pass first.
+      await setAsideAged();
       const leaseId = crypto.randomUUID();
-      const { rows } = await sql.query<{ id: string }>(
+      // SUMMARY_FRESH_FIRST_HOURS / SUMMARY_MAX_AGE_DAYS on (summary stages only): the summary
+      // claim. Both off: the FIFO claim below, unchanged.
+      const { rows } = policySql !== undefined
+        ? await sql.query<{ id: string }>(policySql, [stage, Math.max(1, max), leaseSeconds, leaseId, ...policyParams])
+        : await sql.query<{ id: string }>(
         `WITH next AS (
            SELECT id FROM ${jobs}
             WHERE stage = $1 AND visible_at <= now()
@@ -345,7 +669,16 @@ export function postgresStageConsumer(options: PostgresConsumerOptions): Postgre
       return outcomes;
     },
   };
-  return { source, work, result: () => ({ ...lastResult }) };
+  return {
+    source,
+    work,
+    result: () => ({ ...lastResult }),
+    takeAgeOut: () => {
+      const taken = ageOutTotals;
+      ageOutTotals = { agedOut: 0, failed: 0, retained: 0 };
+      return taken;
+    },
+  };
 }
 
 /** Compatibility entry point: the portable worker runtime now drives each delivery. */
