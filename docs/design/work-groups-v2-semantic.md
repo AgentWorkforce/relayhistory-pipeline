@@ -560,3 +560,22 @@ Owners:
 - **Repository rules.** No new scrub logic and no production identifiers. Migration, deploy and spend each need
   Khaliq's separate OK.
 - **Not covered.** No code ran beyond the docs checks. All numbers in A5 are assumptions until the shadow phase.
+
+## Author passes refreshed after the interface review (5631ac5e)
+
+Adversarial: the cherry-picked review changes one file, this doc, and makes it stricter, not looser. A semantic
+group now exposes nothing to a viewer who cannot see its complete member set (whole group omitted, never
+recomputed), which removes the last way a hidden bridge member could shape visible output. The legacy `summary` key
+is absent on semantic groups, so no client can mistake model text or null for a v1 deterministic summary. Label
+spend is reserved atomically at the worst case before a request leaves the process, and an unknown provider outcome
+stays charged rather than retried, so a lost response cannot double spend or let two workers pass the last unit.
+The request-local closed model alias removes cross-workspace configuration reuse. Single atomic `publish_v2` owned by
+HoopDb/migration owners removes split-commit states between semantic rows and labels. Nothing here authorises spend,
+a migration or activation.
+
+Contextual: the boundary matches Khaliq's split exactly: option 3 (work-groups-lead) owns candidate formation,
+membership, confidence, lineage ids, visibility isolation and erasure; this design owns only optional title and
+summary on a fixed accepted set, with no membership authority. Exact groups and the v1 route are unchanged. The
+three desktop fixtures (distinct title and summary, old-server fallback, revoked member) and option 3's shared
+fixture are the phase-1 contract tests; they move into `src/shared/work-groups/fixtures/` only after this pin is
+accepted.
