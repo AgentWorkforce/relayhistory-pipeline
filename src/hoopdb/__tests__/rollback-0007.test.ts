@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   ALREADY_ROLLED_BACK_SQLSTATE, classifySurface, combinedRollbackSql, reconcileRollback, rollbackBody, ROLLBACK_0007_FILES,
-  ROLLBACK_LEDGER_ROWS, ROLLBACK_SURFACE, RollbackUnsettled, settledReadback, SURFACE_CENSUS_SQL, type RollbackReadback,
+  ROLLBACK_LEDGER_ROWS, ROLLBACK_SURFACE, RollbackUnsettled, settledReadback, SURFACE_CENSUS_SQL, verifiedIdentity, type RollbackReadback,
 } from "../rollback-0007.ts";
 
 const ROOT = join(import.meta.dir, "../../..");
@@ -47,7 +47,8 @@ test("the named 0007 rollback surface: 4 ledger rows and 40 objects; exact trigg
   expect(triggers).toHaveLength(6);
   for (const t of triggers) {
     // Exact: relation, function, ENABLED, events and level, no arguments. Trace: the name on ANY relation.
-    for (const part of ["tgrelid=to_regclass(", "tgenabled='O'", "tgfoid=to_regprocedure(", "tgtype=", "tgnargs=0"]) expect(t.present).toContain(part);
+    for (const part of ["tgrelid=to_regclass(", "tgenabled='O'", "tgfoid=to_regprocedure(", "tgtype=", "tgnargs=0", "tgqual IS NULL",
+      "cardinality(tgattr::int2[])=0", "tgconstraint=0", "tgoldtable IS NULL", "tgnewtable IS NULL"]) expect(t.present).toContain(part);
     expect(t.trace).not.toContain("tgrelid");
   }
   // Both 0007 gates: BEFORE INSERT OR UPDATE OR DELETE FOR EACH STATEMENT (2+4+8+16) on the gate function.
@@ -97,6 +98,17 @@ test("0007 rollback: the tool's verdict comes from the reconciliation readback, 
   expect(reconcileRollback(partial, partial, { code: ALREADY_ROLLED_BACK_SQLSTATE })).toMatchObject({ outcome: "unknown", exit: 4 });
 });
 
+test("0007 rollback: the rollback backend identity must be verified on its own connection", () => {
+  const tag = "hoopdb-0007-rollback:abc";
+  expect(verifiedIdentity([{ pid: 41, backend_start: "2026-12-09 02:00:00+00", application_name: tag }], tag))
+    .toEqual({ pid: 41, backend_start: "2026-12-09 02:00:00+00", application_name: tag });
+  // A connection-string application_name that overrode the tag, no row, two rows, no start time: never verified.
+  expect(() => verifiedIdentity([{ pid: 41, backend_start: "t", application_name: "from-url" }], tag)).toThrow("not verified");
+  expect(() => verifiedIdentity([], tag)).toThrow("0 rows");
+  expect(() => verifiedIdentity([{ pid: 1, backend_start: "t", application_name: tag }, { pid: 2, backend_start: "t", application_name: tag }], tag)).toThrow("2 rows");
+  expect(() => verifiedIdentity([{ pid: 41, backend_start: null, application_name: tag }], tag)).toThrow("not verified");
+});
+
 test("0007 rollback: the settled readback waits for the rollback backend, then locks, then reads ONE snapshot", async () => {
   const all = ROLLBACK_SURFACE.map((x) => ({ what: x.what, present: true, trace: true }));
   const fake = (aliveFor: number) => {
@@ -104,7 +116,7 @@ test("0007 rollback: the settled readback waits for the rollback backend, then l
     let polls = 0;
     const query = async (sql: string, params?: unknown[]) => {
       if (sql.includes("pg_stat_activity")) {
-        calls.push(`alive?${String(params?.[0])}`);
+        calls.push(`alive?${String(params?.[0])}@${String(params?.[1])}`);
         return { rows: [{ n: polls++ < aliveFor ? 1 : 0 }] };
       }
       calls.push(sql.startsWith("SELECT o.what") ? "census" : sql.includes("__96bulls_migrations") ? "ledger"
@@ -120,13 +132,20 @@ test("0007 rollback: the settled readback waits for the rollback backend, then l
   const sleep = async (ms: number) => { slept.push(ms); };
   // Alive for two polls, then gone: only then the lock, the snapshot, the reads, unlock.
   const a = fake(2);
-  const state = await settledReadback(a.query, "tag-1", { polls: 5, pollMs: 7, sleep });
+  const id = { pid: 41, backend_start: "s1", application_name: "tag-1" };
+  const state = await settledReadback(a.query, id, { polls: 5, pollMs: 7, sleep });
   expect(state.census.state).toBe("complete");
   expect(slept).toEqual([7, 7]);
-  expect(a.calls).toEqual(["alive?tag-1", "alive?tag-1", "alive?tag-1", "SET lock_timeout = '30s'", "SELECT pg_advisory_lock(961996,1)",
+  // Settlement is by the verified backend (pid AND backend_start), never by application_name.
+  expect(a.calls).toEqual(["alive?41@s1", "alive?41@s1", "alive?41@s1", "SET lock_timeout = '30s'", "SELECT pg_advisory_lock(961996,1)",
     "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", "census", "ledger", "marker", "COMMIT", "SELECT pg_advisory_unlock(961996,1)"]);
   // Never settles: unsettled (the tool reports unknown), and nothing was read or locked.
   const b = fake(99);
-  await expect(settledReadback(b.query, "tag-2", { polls: 3, pollMs: 1, sleep })).rejects.toBeInstanceOf(RollbackUnsettled);
-  expect(b.calls.every((c) => c === "alive?tag-2")).toBe(true);
+  await expect(settledReadback(b.query, { pid: 42, backend_start: "s2", application_name: "tag-2" }, { polls: 3, pollMs: 1, sleep }))
+    .rejects.toBeInstanceOf(RollbackUnsettled);
+  expect(b.calls).toEqual(["alive?42@s2", "alive?42@s2", "alive?42@s2"]);
+  // The starting readback (no rollback backend yet): no settlement poll, straight to the lock and the snapshot.
+  const c = fake(0);
+  await settledReadback(c.query, undefined, { sleep });
+  expect(c.calls[0]).toBe("SET lock_timeout = '30s'");
 });

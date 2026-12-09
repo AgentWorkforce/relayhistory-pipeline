@@ -42,9 +42,10 @@ export function rollbackBody(text: string, path: string, sha256: string): string
  * CHECK constraints the 030000 down replaces exist in H2 too and are not part of it).
  *
  * Each item has two tests. `present`: exactly the reviewed object (for H3 completeness). `trace`: any remnant of it
- * (for H2 absence). For a trigger, `present` is the exact reviewed binding: its relation, its function, ENABLED
- * (tgenabled 'O'), its events and level (tgtype), no arguments. `trace` is ANY non-internal trigger of that name on any
- * relation, enabled or not. A disabled or mis-bound gate is therefore neither complete nor absent: it is partial.
+ * (for H2 absence). For a trigger, `present` is the exact reviewed, UNQUALIFIED shape: its relation, its function,
+ * ENABLED (tgenabled 'O'), its events and level (tgtype), no arguments, no WHEN predicate (tgqual), no UPDATE OF column
+ * list (tgattr), not a constraint trigger, no transition tables. `trace` is ANY non-internal trigger of that name on any
+ * relation, enabled or not. A disabled, conditional or mis-bound gate is therefore neither complete nor absent: partial.
  * Used by the rollback transaction's census (under the migrator lock), the tool's reconciliation, and
  * `hoopdb-release-boundary.ts verify` in both directions.
  */
@@ -56,7 +57,8 @@ const rel = (kind: "table" | "view", name: string) => same1(`${kind} ${name}`, `
 const trg = (name: string, on: string, fnSig: string, tgtype: number): SurfaceItem => ({
   what: `trigger ${name} on ${on}`,
   present: `EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='${name}' AND tgrelid=to_regclass('${on}') AND NOT tgisinternal`
-    + ` AND tgenabled='O' AND tgfoid=to_regprocedure('${fnSig}') AND tgtype=${tgtype} AND tgnargs=0)`,
+    + ` AND tgenabled='O' AND tgfoid=to_regprocedure('${fnSig}') AND tgtype=${tgtype} AND tgnargs=0`
+    + ` AND tgqual IS NULL AND cardinality(tgattr::int2[])=0 AND tgconstraint=0 AND tgoldtable IS NULL AND tgnewtable IS NULL)`,
   trace: `EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='${name}' AND NOT tgisinternal)`,
 });
 const con = (name: string, on: string) =>
@@ -227,22 +229,40 @@ export async function readRollbackState(query: Query): Promise<RollbackReadback>
 /** The rollback backend is still alive after the wait: its transaction may yet commit or roll back. */
 export class RollbackUnsettled extends Error {}
 
+/** The rollback connection's backend, verified on that connection before any rollback statement is sent. */
+export interface BackendIdentity { pid: number; backend_start: string; application_name: string }
+/** Run on the rollback connection itself, after `SET application_name`: exactly one row, its own backend. */
+export const BACKEND_IDENTITY_SQL =
+  "SELECT pid, backend_start::text AS backend_start, application_name FROM pg_stat_activity WHERE pid = pg_backend_pid()";
+/** The verified identity, or an Error (then nothing may be sent on that connection). */
+export function verifiedIdentity(rows: readonly any[], tag: string): BackendIdentity {
+  if (rows.length !== 1) throw new Error(`backend identity: ${rows.length} rows for pg_backend_pid()`);
+  const r = rows[0]!;
+  const id = { pid: Number(r.pid), backend_start: String(r.backend_start ?? ""), application_name: String(r.application_name ?? "") };
+  if (!Number.isInteger(id.pid) || id.pid <= 0 || id.backend_start === "" || id.application_name !== tag)
+    throw new Error(`backend identity not verified: ${JSON.stringify(id)} (expected application_name ${tag})`);
+  return id;
+}
+
 /**
  * A SETTLED, coherent readback on a fresh connection (`query`; never the rollback's own connection):
- *  1. settlement: wait until no backend carries the rollback connection's unique application_name `tag` (its transaction
- *     has then ended: committed or rolled back). Still alive after `polls` checks: RollbackUnsettled (outcome unknown).
+ *  1. settlement (when `identity` is given): wait until the rollback connection's VERIFIED backend (pid AND
+ *     backend_start, so a reused pid never matches) no longer exists: its transaction has then ended, committed or rolled
+ *     back. Still alive after `polls` checks: RollbackUnsettled (outcome unknown).
  *  2. the migrator lock (961996,1, session level; waits for any holder, bounded by lock_timeout), acquired BEFORE the
  *     snapshot;
  *  3. ONE REPEATABLE READ READ ONLY transaction for the census, the ledger rows and the marker;
  *  4. unlock.
  */
-export async function settledReadback(query: Query, tag: string,
+export async function settledReadback(query: Query, identity: BackendIdentity | undefined,
   opts: { polls?: number; pollMs?: number; sleep?: (ms: number) => Promise<void> } = {}): Promise<RollbackReadback> {
   const { polls = 60, pollMs = 1000, sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms)) } = opts;
-  for (let i = 0; ; i++) {
-    const alive = Number((await query("SELECT count(*)::int n FROM pg_stat_activity WHERE application_name = $1::text AND pid <> pg_backend_pid()", [tag])).rows[0]!.n);
+  for (let i = 0; identity; i++) {
+    const alive = Number((await query("SELECT count(*)::int n FROM pg_stat_activity WHERE pid = $1::int AND backend_start::text = $2::text",
+      [identity.pid, identity.backend_start])).rows[0]!.n);
     if (alive === 0) break;
-    if (i + 1 >= polls) throw new RollbackUnsettled(`the rollback backend (${tag}) is still alive; its transaction is not settled`);
+    if (i + 1 >= polls)
+      throw new RollbackUnsettled(`the rollback backend (pid ${identity.pid}, started ${identity.backend_start}) is still alive; its transaction is not settled`);
     await sleep(pollMs);
   }
   await query("SET lock_timeout = '30s'");

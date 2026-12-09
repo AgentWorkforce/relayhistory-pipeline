@@ -1845,6 +1845,15 @@ test("real tree: the 0007 rollback census guard: a complete rollback, then no-op
       FOR EACH STATEMENT EXECUTE FUNCTION sessions.summary_erase_statement_gate();`);
   await expect(runSql(db, ROLLBACK_TXN)).rejects.toMatchObject({ code: "55000",
     message: expect.stringContaining("missing: trigger ingest_erase_fence_summary_lock on sessions.session_summaries)") });
+  // A CONDITIONAL gate (exact relation, function, events, level and enabled, but a WHEN predicate that is never true):
+  // not the reviewed unqualified gate. Partial, refused.
+  await db.exec(`DROP TRIGGER ingest_erase_fence_summary_lock ON sessions.session_summaries;
+    CREATE TRIGGER ingest_erase_fence_summary_lock BEFORE INSERT OR UPDATE OR DELETE ON sessions.session_summaries
+      FOR EACH STATEMENT WHEN (false) EXECUTE FUNCTION sessions.summary_erase_statement_gate();`);
+  expect((await ro()).census).toMatchObject({ state: "partial", missing: ["trigger ingest_erase_fence_summary_lock on sessions.session_summaries"] });
+  await expect(runSql(db, ROLLBACK_TXN)).rejects.toMatchObject({ code: "55000",
+    message: expect.stringContaining("missing: trigger ingest_erase_fence_summary_lock on sessions.session_summaries)") });
+  expect(await ledger(db)).toEqual(h3Ledger);
   await db.exec(`DROP TRIGGER ingest_erase_fence_summary_lock ON sessions.session_summaries;
     CREATE TRIGGER ingest_erase_fence_summary_lock BEFORE INSERT OR UPDATE OR DELETE ON sessions.session_summaries
       FOR EACH STATEMENT EXECUTE FUNCTION sessions.summary_erase_statement_gate();`);
