@@ -449,7 +449,7 @@ The phase is refused inside the upload inbox rollout and inside an upload
 inbox update, so the consumer always ships first. Removing the rule is never
 accepted.
 
-### Rollout (deploys need Khaliq's explicit OK; every inventory step is read-only)
+### Rollout (deploys and queue polling need Khaliq's explicit OK)
 
 Once the deadline ships, every existing inbox object older than 14 days can
 never be promoted by hosted. Once the rule applies, every existing object older
@@ -466,30 +466,49 @@ than 15 days becomes eligible at once. So the order is:
      `aws sqs get-queue-attributes --attribute-names ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible ApproximateNumberOfMessagesDelayed`
      for the upload-admission queue and its DLQ. The oldest message's age is
      the CloudWatch metric `ApproximateAgeOfOldestMessage` (namespace
-     `AWS/SQS`), not a queue attribute.
-   - Match objects to messages where possible. Polling the DLQ in the console
-     (or `receive-message` with a short visibility timeout) shows the S3 keys
-     of dead-lettered events. It is not strictly read-only, because it raises
-     receive counts and hides messages briefly, so do it only with the same
-     OK. An object with no queue or DLQ message is an orphan: hosted has no
-     scan, so nothing will ever promote it.
-2. **Decide each at-risk upload before anything ships.** Either recover it, or
-   abandon it with authorization:
-   - **Recover:** redrive its DLQ message now, while the object is under
-     14 days and the consumer is healthy, or arrange a desktop re-send.
-   - **Abandon:** with Khaliq's explicit OK, recorded with the counts.
+     `AWS/SQS`), not a queue attribute. The listing and these attributes are
+     read-only.
+   - **Matching objects to messages is not read-only.** Polling the queue or
+     the DLQ, in the console or with `receive-message`, shows the S3 keys of
+     the events it returns. It also hides those messages for their visibility
+     timeout and raises their receive counts. On the source queue that brings
+     a message closer to its `maxReceiveCount` and the DLQ. So the poll needs
+     its own explicit approval, covering exactly which queues and how many
+     receives, before it runs.
+   - **Unmatched means UNKNOWN, never safe to expire.** A poll can show that a
+     message exists, never that none does. A message may be in flight,
+     delayed, hidden by another receiver, or just not returned by that
+     receive. So every object not matched to a known message is classified
+     UNKNOWN: it may be an orphan (hosted has no scan, so nothing would
+     promote it), or it may still have a message.
+2. **Decide each at-risk upload before anything ships.** Every at-risk upload,
+   matched or UNKNOWN, needs one of two things:
+   - **A durable recovery receipt:** evidence that the upload landed. That is
+     an admitted outcome: the status route answers `admitted`, or there is a
+     recorded `handed_off` status whose admission outcome is recorded as
+     admitted. An arranged redrive or desktop re-send does not count until it
+     has produced that receipt.
+   - **An explicit authorized abandonment:** Khaliq's explicit OK for that
+     upload, or for a named set of them, recorded with the counts.
 
-   If the inventory cannot be completed, or the counts cannot be verified,
-   **stop**: ship neither the deadline nor the rule.
+   **Stop rule, per upload:** any upload with neither a receipt nor an
+   authorized abandonment blocks the rollout. If the inventory cannot be
+   completed, or the counts cannot be verified, **stop**: ship neither the
+   deadline nor the rule.
 3. **Deploy the consumer** ("upload inbox update": the code with the deadline,
    and the environment marker).
-4. **Verify the deadline live.** The applied state shows the marker. A
-   CloudWatch Logs query of the consumer's log group shows batch lines with
-   `"read_deadline_days":14` after the deploy time; an `s3:TestEvent` record is
-   enough to produce one. If the deadline is not live, stop.
+4. **Verify the deadline live.** Both checks are required; the state marker
+   alone is not enough.
+   - The applied state shows `UPLOAD_INBOX_MAX_OBJECT_AGE_DAYS=14`.
+   - A CloudWatch Logs query of the consumer's log group shows batch lines with
+     `"read_deadline_days":14` written after the deploy time. An
+     `s3:TestEvent` record is enough to produce one.
+
+   If either check fails, stop.
 5. **Set `uploadInboxLifecycle`, capture, and apply** the lone "upload inbox
    lifecycle" phase. The contract refuses it unless the capture's state shows
-   the consumer carrying the deadline.
+   the consumer carrying the deadline. The live log check from step 4 is still
+   required, because the contract cannot see it.
 6. **Gather deletion evidence.** Repeat the step-1 age inventory periodically,
    counts only, until the oldest version, current or noncurrent, is within the
    eligibility bound (about 17 days plus S3's lag), and keep repeating it.

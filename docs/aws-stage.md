@@ -1046,10 +1046,15 @@ The handler refuses to run if it disagrees with its own deadline, and every batc
 The phase is never accepted inside the upload inbox rollout or an update, and removing the rule is never a phase.
 
 The order (the addendum's "Rollout" has the commands; deploys need Khaliq's explicit OK):
-1. Take a disposition inventory of every current inbox object by age, matched to queue and DLQ messages where
-   possible. Recover each at-risk upload or abandon it with authorization; stop if that cannot be verified.
+1. Take a disposition inventory of every current inbox object by age.
+   - Matching objects to queue and DLQ messages is a poll that changes visibility and receive counts, so it needs
+     its own approval.
+   - An unmatched object is UNKNOWN, never safe to expire.
+   - Each at-risk upload needs a durable recovery receipt (an admitted outcome) or an authorized abandonment. An
+     arranged redrive or re-send alone does not count.
+   - Stop per upload if neither exists.
 2. Deploy the consumer update.
-3. Verify the deadline live (the state marker, and `read_deadline_days` in its logs).
+3. Verify the deadline live. Both are required: the state marker, and `read_deadline_days` in its logs.
 4. Set `uploadInboxLifecycle` and apply the lone lifecycle phase.
 5. Repeat the age inventory periodically as deletion evidence: S3 removes eligible objects asynchronously, with no
    hard deadline.
