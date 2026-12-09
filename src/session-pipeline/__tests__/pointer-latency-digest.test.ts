@@ -95,6 +95,35 @@ for (const [mode, flags] of [["pre-read off", {}], ["pre-read on", { preRead: tr
       expect("content_sha256" in again[0]!).toBe(false);
     }, 120_000);
 
+    test("a fenced write (stored row at the equal revision) that only completes a pending fan-out: indexed as today, fan-out done, NO digest", async () => {
+      const r = await rig();
+      const key = await r.writeManifest(1);
+      const digest = await digestOf(r, key);
+      // The applied write: the positive case.
+      expect(await put(r, "a", key, "01", flags)).toEqual([expect.objectContaining({ outcome: "indexed", revision: 1, content_sha256: digest })]);
+      // Fan-out recorded behind the stored revision (a crash between the row write and the fan-out record).
+      await r.pg.query("UPDATE sessions.session_index_ext SET fanout_revision = 0 WHERE session_id = 'sess_1'");
+      const fanoutRevision = async () => (await r.pg.query<{ f: string }>("SELECT fanout_revision::text AS f FROM sessions.session_index_ext WHERE session_id = 'sess_1'")).rows.map((x) => x.f);
+      expect(await fanoutRevision()).toEqual(["0"]);
+      const sent: string[] = [];
+      const fanout = { ...r.pointer().fanout, send: async (m: { stage: string }) => { sent.push(m.stage); }, sendBatch: async (ms: { stage: string }[]) => { for (const m of ms) sent.push(m.stage); } };
+      r.calls.length = 0;
+      const { result, lines: all } = await logged(() =>
+        processBatch([{ messageId: "a-recover", body: r.body(key, "ObjectCreated:Put", "01") }], { ...r.deps({ ...flags, fanout: fanout as never }), latencyDigestWorkspaces: ALLOW }));
+      expect(result.batchItemFailures).toEqual([]);
+      // The same equal-revision upsert, fenced (applied false), then the pending fan-out runs and is recorded.
+      const upserts = r.calls.filter((c) => c.kind === "sql" && JSON.stringify(c.detail).includes("upsert_session_index"));
+      expect(upserts).toHaveLength(1);
+      expect(sent.length).toBeGreaterThan(0);
+      expect(await fanoutRevision()).toEqual(["1"]);
+      expect(await rows(r)).toEqual([{ manifest_key: key, revision: "1", live: true }]);
+      expect(all.some((l) => l.message === "session indexed")).toBe(true);
+      // The outcome is today's (ordinary success, indexed), but the row was not written by this call: no digest.
+      const pointerLines = all.filter((l) => l.message === "pointer indexed");
+      expect(pointerLines).toEqual([expect.objectContaining({ outcome: "indexed", revision: 1 })]);
+      expect("content_sha256" in pointerLines[0]!).toBe(false);
+    }, 120_000);
+
     test("moved (two live keys, settled): the new key's written manifest's digest", async () => {
       const r = await rig();
       const a = await r.writeManifest(5);

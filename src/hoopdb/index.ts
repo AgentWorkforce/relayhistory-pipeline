@@ -70,7 +70,16 @@ export interface IndexDeps {
  * the same identity. The upsert deletes that row and inserts the new one in ONE transaction, keeping
  * least(old, new) created_at, so a failure in between leaves the old row and its first-seen intact.
  */
-export interface UpsertOptions { rekeyFrom?: string }
+export interface UpsertOptions {
+  rekeyFrom?: string;
+  /**
+   * Telemetry only (pointer.ts provenDigest, the latency correlation digest): told the `applied` bit
+   * upsert_session_index already returned, once that call reaches it. Not called for a delete or for an upsert
+   * that stops before it (manifest_missing, operator_erased). It changes nothing: no query, no branch, the same
+   * fan-out and the same result whatever it does.
+   */
+  onApplied?: (applied: boolean) => void;
+}
 export type HoopDbSessionPointerIndex = SessionPointerIndex & {
   upsertRawPointer(pointer: RawPointer, ctx: TraceContext, opts?: UpsertOptions): ReturnType<SessionPointerIndex["upsertRawPointer"]>;
 };
@@ -305,6 +314,8 @@ function sessionIndex(deps:IndexDeps,authorized:boolean,managedSearch?:ManagedSe
         return { status: "skipped", reason: "operator_erased" };
       }
       const applied = rows[0]?.applied ?? false;
+      // Telemetry only: a throwing observer must not change the upsert.
+      try { opts.onApplied?.(applied === true); } catch { /* ignored */ }
       if (opts.rekeyFrom && !applied) {
         // The old row is gone, so nothing could fence the insert by revision: a missing row means a
         // BEFORE INSERT guard suppressed it (20261105050010's erase-fence guard with the fence flag off,
