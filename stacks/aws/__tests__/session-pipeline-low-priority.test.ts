@@ -331,10 +331,22 @@ describe("sessionPipeline.lowPriorityQueue: deploy plan contract", () => {
   it("refuses deletes and replacements, a partial resource list, and mixing with another phase or the store", () => {
     for (const action of ["delete", "replace"]) expect(() => check(plan({ "session-events-low": action }))).toThrow(/forbidden action/);
     expect(() => check(plan(creates, [...all, "session-events-low", "session-events-low-dlq"]))).toThrow(/missing resource session-events-low-mapping/);
-    expect(() => check(plan({ ...creates, "session-events-dlq": "create" }))).toThrow(/must be noop or session pipeline update/);
     expect(() => check(plan({ ...creates, trail: "update" }))).toThrow(/separate reviewed phase/);
     expect(() => check(plan({ ...creates, "session-brief-schedule": "update" }, [...withLow, ...SESSION_BRIEF_RESOURCES]))).toThrow(/separate reviewed phase/);
-    // The live lane's own pieces may not ride along except as the role-ARN cascade.
-    expect(() => check(plan({ ...creates, "session-pipeline": "update", "session-events": "update" }))).toThrow(/session-events updates without the role-ARN cascade/);
+  });
+
+  // Pinned by scripts/aws-hardening-mutations.ts ("low priority queue phase: ..."): each mutant must turn one of these red.
+  it("low priority phase: the rest of the plan must be noop or exactly a session pipeline update", () => {
+    expect(check(plan({ ...creates, "session-pipeline": "update" }))).toBe("session low priority queue rollout");
+    for (const r of ["session-events-dlq", "session-events-mapping", "session-reconcile-schedule"])
+      expect(() => check(plan({ ...creates, [r]: "create" }))).toThrow(/low priority queue: rest must be noop or session pipeline update/);
+    expect(() => check(plan({ "session-events-low-mapping": "update", "session-events-age-alarm": "create" }))).toThrow(/low priority queue: rest must be noop or session pipeline update/);
+  });
+
+  it("low priority phase: a pipeline grant in the rest may update only by the role-ARN cascade", () => {
+    // The live lane's own queue (and the other role grants) may not ride along except as the role-ARN cascade.
+    for (const grant of ["session-events", "session-pipeline-secret", "session-reconcile-continue"])
+      expect(() => check(plan({ ...creates, "session-pipeline": "update", [grant]: "update" }))).toThrow(new RegExp(`${grant} updates without the role-ARN cascade`));
+    expect(() => check(plan({ "session-events-low-mapping": "update", "session-pipeline": "update", "session-events": "update" }))).toThrow(/session-events updates without the role-ARN cascade/);
   });
 });
