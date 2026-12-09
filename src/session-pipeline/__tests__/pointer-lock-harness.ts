@@ -26,6 +26,12 @@ const repo = join(import.meta.dir, "../../..");
 const readF = (p: string) => readFileSync(join(repo, p), "utf8");
 export const AT = "2026-11-01T10:00:00.000Z";
 export const NOW = new Date("2026-11-02T00:00:00.000Z");
+/**
+ * A clock ten minutes after the manifests' created_at (AT): two live keys of one session are still a move in
+ * flight (pointer.ts MOVE_SETTLE_MS), so the put retries as pointer_move_pending. At NOW (14 h later) the pair
+ * is settled and movePrecedence decides it.
+ */
+export const IN_FLIGHT = new Date("2026-11-01T10:10:00.000Z");
 export const loc = { prefix: "96bulls/org_1", workspaceId: "ws_1", machineId: "srv_bb", harness: "claude", sessionId: "sess_1", startDate: "2026-11-01" };
 export type Loc = typeof loc;
 
@@ -116,13 +122,14 @@ export async function pointerRig() {
     requeue: async (key, time) => { requeued.push(key); carried.push(time); },
   });
 
-  async function writeManifest(revision: number, l: Loc = loc) {
+  /** `times`: the manifest's created_at / updated_at (default AT for both, as the historical golden was captured). */
+  async function writeManifest(revision: number, l: Loc = loc, times: { created?: string; updated?: string } = {}) {
     const source = new TextEncoder().encode(JSON.stringify({ kind: "session_event", origin_id: "o", record_id: `r${revision}`, revision: "1", operation: "upsert", received_at: AT, payload: { ts_ms: 1, text: "x" } }) + "\n");
     const stored = new Uint8Array(zstdCompressSync(source));
     const sha = await sha256Hex(source);
     const chunk: ChunkEntry = { seq: 0, epoch: 0, start_offset: 0, bytes: source.byteLength, stored_bytes: stored.byteLength, sha256: sha, sha256_8: sha.slice(0, 8), stored_sha256: await sha256Hex(stored), stored_raw_bytes: source.byteLength, raw_sha256: sha, compression: "zstd", records: 1 };
     await store.put(rawChunkKey(l, chunk.seq, 0, sha, "ndjson"), stored, {});
-    const manifest = { schema_v: 1, layout: "v1", trace_id: "019a1f3c-8e2b-7c41-9d3a-5b6f0e2a7c18", revision, created_at: AT, updated_at: AT,
+    const manifest = { schema_v: 1, layout: "v1", trace_id: "019a1f3c-8e2b-7c41-9d3a-5b6f0e2a7c18", revision, created_at: times.created ?? AT, updated_at: times.updated ?? times.created ?? AT,
       session: { workspace_id: "ws_1", machine_id: "srv_bb", harness: "claude", session_id: "sess_1", started_at: `${l.startDate}T10:00:00.000Z` },
       writer: { delivery_instance_id: "srv_bb", plugin_version: "t" },
       raw: { owner: "srv_bb", state: "open", updated_at: AT, format: "ndjson", compression: "zstd", chunk_count: 1, raw_bytes: chunk.bytes, stored_bytes: chunk.stored_bytes, content_sha256: await computeContentSha256([chunk]), epoch: 0, epochs: [{ epoch: 0, opened_at: AT, reason: "initial", first_seq: chunk.seq, opened_by: "srv_bb" }], next_offset: source.byteLength, chunks: [chunk], scrub: { ruleset: "relayhistory-scrub", version: 1 } },
