@@ -11,7 +11,8 @@
  * microseconds, the tag). The identity is therefore that of the very backend running the downs, even behind a
  * transaction pooler; without it the transaction is rolled back and nothing else is sent (exit 2). The outcome is never
  * inferred from the transaction's result alone: after it (success, error or a lost connection) a FRESH connection waits
- * until that exact backend (pid AND start instant, TimeZone-independent) no longer exists (settled), then in ONE
+ * until that exact TRANSACTION (its xid, captured inside it) is no longer in progress (txid_status: committed/aborted,
+ * whether or not its backend persists behind a pooler; unobservable = unknown) (settled), then in ONE
  * transaction takes the migrator lock and reads the complete named surface, the 4 ledger rows and the marker in ONE
  * statement (settledReadback). Every unknown outcome prints the verified identity. The verdict (reconcileRollback):
  *   exit 0  rolled_back (surface absent, marker pending) or already_rolled_back (absent before and after, nothing changed)
@@ -66,7 +67,7 @@ try { before = await readback(); } catch (e) { fail(`cannot read the starting st
 // The rollback transaction (runRollbackTransaction): opened first; its backend identity set and verified INSIDE it,
 // before the census guard and the downs are sent on the same connection, in the same transaction.
 const client = new pg.Client({ connectionString: url });
-let identity!: { pid: number; backend_start_us: string; application_name: string };
+let identity!: { pid: number; backend_start_us: string; application_name: string; xid: string };
 let error: { code?: string; message?: string } | undefined;
 try {
   await client.connect();
@@ -86,6 +87,6 @@ try { after = await readback(identity); } catch (e) {
 }
 const verdict = r0007.reconcileRollback(before, after, error);
 console.log(JSON.stringify({ tree_commit: head, ...verdict, rollback_backend: identity, error: error ?? null,
-  surface_before: before!.census.state, surface_after: after.census.state, marker_after: after.marker,
+  rollback_txn_status: after.txn ?? null, surface_before: before!.census.state, surface_after: after.census.state, marker_after: after.marker,
   ...(after.census.state === "partial" ? { present: after.census.present, missing: after.census.missing, traces: after.census.traces } : {}) }));
 process.exit(verdict.exit);

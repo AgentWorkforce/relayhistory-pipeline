@@ -81,15 +81,17 @@ on call. Nothing here is automatic.
      - the 030000, 012000 and 011000 objects and ledger rows (by their own reviewed downs)
    - Sets the readiness marker to **pending** (exactly one row).
    - The rollback transaction is opened FIRST. Inside it, before any rollback statement, the tool sets a unique
-     `application_name` (`SET LOCAL`) and verifies its own backend identity: `pid`, the exact start instant as epoch
-     microseconds (TimeZone-independent; never compared as text), and the tag. That is the very backend running the
-     downs, even behind a transaction pooler. Without a verified identity the transaction is rolled back and nothing
-     else is sent (exit 2).
+     `application_name` (`SET LOCAL`) and verifies its own identity: the transaction id (`txid_current()`, the
+     settlement witness), plus `pid`, the exact backend start as epoch microseconds and the tag (diagnostics). That is
+     the very transaction running the downs, even behind a transaction pooler. Without a verified identity the
+     transaction is rolled back and nothing else is sent (exit 2).
    - The outcome comes from a **settled readback** after the transaction, never from the error alone. A fresh
-     connection waits until that exact backend (`pid` AND start instant; an invisible start counts as alive) no longer
-     exists (up to 60 s: the transaction has ended, committed or not). Then, in ONE transaction, it takes the migrator
-     lock and reads the surface, the 4 ledger rows and the marker in ONE statement. Every output carries
-     `rollback_backend` (the verified identity):
+     connection waits until that exact TRANSACTION is no longer in progress: `txid_status(xid)` is `committed` or
+     `aborted`, up to 60 s, whether or not its backend stays open behind a pooler. Not observable (NULL) or still in
+     progress means unknown. Then, in ONE transaction, it takes the migrator lock and reads the surface, the 4 ledger
+     rows and the marker in ONE statement. The settled status must agree with that readback: committed means rolled
+     back; aborted means refused or the no-op; anything else is unknown. Every output carries `rollback_backend` (the
+     verified identity, with `xid`) and `rollback_txn_status`:
      - exit 0: `rolled_back` (surface absent, marker pending), or `already_rolled_back` (absent before and after,
        nothing changed). A `note` says when the client saw an error but the readback shows the rollback committed.
      - exit 3: `refused_unchanged`: the surface was COMPLETE before and nothing changed (H3 intact). Read the error, fix
@@ -143,7 +145,7 @@ The marker alone never proves the schema state. Only step 5 does.
 
 | Observed state | Meaning | Action |
 | --- | --- | --- |
-| Step 2 exited 4 (`unknown`) | Not settled, the readback failed (connect included), or a state the tool cannot classify | Stop. First settle: no backend may still exist with the printed `rollback_backend` `pid` whose `(extract(epoch FROM backend_start) * 1000000)::bigint` equals `backend_start_us` (`pg_stat_activity`); end it only after review. Then, in one transaction under `pg_advisory_xact_lock(961996,1)`, re-read with one statement (`READBACK_SQL`): the census (`SURFACE_CENSUS_SQL` in `src/hoopdb/rollback-0007.ts`), the 4 ledger rows and the marker. Complete with the marker unchanged: as exit 3. Absent with the marker pending: as `rolled_back`. Anything else: manual review with the erase owner. |
+| Step 2 exited 4 (`unknown`) | Not settled, the readback failed (connect included), or a state the tool cannot classify | Stop. First settle: `SELECT txid_status(<rollback_backend.xid>)` must be `committed` or `aborted` (still `in progress`: find that transaction's backend in `pg_stat_activity` by the printed `pid`/`backend_start_us` and end it only after review; NULL: not observable, reconcile from the catalog alone with the erase owner). Then, in one transaction under `pg_advisory_xact_lock(961996,1)`, re-read with one statement (`READBACK_SQL`): the census (`SURFACE_CENSUS_SQL` in `src/hoopdb/rollback-0007.ts`), the 4 ledger rows and the marker. Complete with the marker unchanged: as exit 3. Absent with the marker pending: as `rolled_back`. Anything else: manual review with the erase owner. |
 | Step 2 exited 5 (`refused_not_h3`) | Nothing changed, but the surface was already partial (or absent) before this run | Stop. This is not an intact H3: do not unfreeze on it. Manual review with the erase owner. |
 | Step 2 exited 3 | Refused or failed; the readback proves nothing changed (H3 intact, marker unchanged) | Read the error. A "roll forward only" refusal means abort: H3 stays, so run `verify --expect h3` and unfreeze. A lock timeout means re-check quiescence and re-run. 2BP01 names a foreign dependent object: review it with the erase owner, never CASCADE. |
 | Step 2 committed (`rolled_back`), boundary still H3 | Steps 3-5 pending | Step 3, then 4, then 5 |

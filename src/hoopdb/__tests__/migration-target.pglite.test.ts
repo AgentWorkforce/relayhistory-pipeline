@@ -43,7 +43,7 @@ import { createdSessionsFunctions, sessionsFunctionAclDrift } from "../migrate-g
 import { CONSUMER_RUNTIME_FUNCTIONS, RUNTIME_APPLICATION_FUNCTIONS } from "../migrate-guards.ts";
 import { schemaVerdict, sessionsFunctionGateSql, type ExpectedSchema, type Transact } from "../../shared/db.ts";
 import { SESSION_BOOTSTRAP_FILES } from "../session-bootstrap-chain.ts";
-import { ALREADY_ROLLED_BACK_SQLSTATE, BACKEND_START_US, classifySurface, combinedRollbackSql, readRollbackState, releaseSurfaceViolations, ROLLBACK_SURFACE, SURFACE_CENSUS_SQL } from "../rollback-0007.ts";
+import { ALREADY_ROLLED_BACK_SQLSTATE, BACKEND_START_US, TXN_ID_EXPR, TXN_STATUS_SQL, classifySurface, combinedRollbackSql, readRollbackState, releaseSurfaceViolations, ROLLBACK_SURFACE, SURFACE_CENSUS_SQL } from "../rollback-0007.ts";
 import { runtimeRoleViolations } from "../migrate-guards.ts";
 
 setDefaultTimeout(120_000);
@@ -1903,4 +1903,22 @@ test("0007 rollback: the backend start identity is the same instant under any se
   expect(readback.txt).not.toBe(writer.txt); // the comparison the lander broke: text differs across sessions
   // And it binds and compares as bigint (the liveness predicate's form).
   expect((await db.query<{ n: number }>(`SELECT count(*)::int n FROM stat WHERE ${BACKEND_START_US} = $1::bigint`, [writer.us])).rows[0]!.n).toBe(1);
+});
+
+test("0007 rollback: the settlement witness is the transaction, not the backend: in progress, then committed or aborted on the SAME retained backend", async () => {
+  const db = new PGlite(); // one backend, retained across all of the transactions below (as a pooler would)
+  open.push(db);
+  const status = async (xid: string) => (await db.query<{ status: string | null }>(TXN_STATUS_SQL, [xid])).rows[0]!.status;
+  const xidOf = async () => (await db.query<{ xid: string }>(`SELECT ${TXN_ID_EXPR} AS xid`)).rows[0]!.xid;
+  await db.exec("BEGIN");
+  const committed = await xidOf();
+  expect(await status(committed)).toBe("in progress"); // live transaction
+  await db.exec("COMMIT");
+  expect(await status(committed)).toBe("committed"); // completed, the backend still open
+  await db.exec("BEGIN");
+  const aborted = await xidOf();
+  expect(await status(aborted)).toBe("in progress");
+  await db.exec("ROLLBACK");
+  expect(await status(aborted)).toBe("aborted");
+  expect(await status(committed)).toBe("committed");
 });

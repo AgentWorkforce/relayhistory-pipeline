@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   ALREADY_ROLLED_BACK_SQLSTATE, classifySurface, combinedRollbackSql, reconcileRollback, rollbackBody, ROLLBACK_0007_FILES,
-  BACKEND_ALIVE_SQL, BACKEND_IDENTITY_SQL, IdentityNotEstablished, READBACK_SQL, ROLLBACK_BEGIN, ROLLBACK_LEDGER_ROWS, ROLLBACK_SURFACE,
+  BACKEND_IDENTITY_SQL, TXN_STATUS_SQL, IdentityNotEstablished, READBACK_SQL, ROLLBACK_BEGIN, ROLLBACK_LEDGER_ROWS, ROLLBACK_SURFACE,
   rollbackTransactionRest, RollbackUnsettled, runRollbackTransaction, settledReadback, SURFACE_CENSUS_SQL, verifiedIdentity,
   type RollbackReadback,
 } from "../rollback-0007.ts";
@@ -98,16 +98,24 @@ test("0007 rollback: the tool's verdict comes from the reconciliation readback, 
   // The classified no-op only when the readback is absent and unchanged.
   expect(reconcileRollback(rolled, rolled, { code: ALREADY_ROLLED_BACK_SQLSTATE })).toEqual({ outcome: "already_rolled_back", exit: 0 });
   expect(reconcileRollback(partial, partial, { code: ALREADY_ROLLED_BACK_SQLSTATE })).toMatchObject({ outcome: "unknown", exit: 4 });
+  // The settled transaction status must agree with the readback.
+  expect(reconcileRollback(h3, { ...rolled, txn: "committed" }, {})).toMatchObject({ outcome: "rolled_back", exit: 0 });
+  expect(reconcileRollback(h3, { ...h3, txn: "aborted" }, { code: "55000" })).toEqual({ outcome: "refused_unchanged", exit: 3 });
+  expect(reconcileRollback(h3, { ...h3, txn: "committed" }, {})).toMatchObject({ outcome: "unknown", exit: 4, reason: expect.stringContaining("COMMITTED") });
+  expect(reconcileRollback(h3, { ...h3, txn: "committed" }, { code: "08006" })).toMatchObject({ outcome: "unknown", exit: 4 });
+  expect(reconcileRollback(h3, { ...rolled, txn: "aborted" }, {})).toMatchObject({ outcome: "unknown", exit: 4, reason: expect.stringContaining("ABORTED") });
 });
 
 test("0007 rollback: the backend identity is verified, exact and TimeZone-independent (epoch microseconds, never text)", () => {
   const tag = "hoopdb-0007-rollback:abc";
   expect(BACKEND_IDENTITY_SQL).toContain("(extract(epoch FROM backend_start) * 1000000)::bigint");
   expect(BACKEND_IDENTITY_SQL).not.toContain("backend_start::text");
-  expect(BACKEND_ALIVE_SQL).toContain("= $2::bigint");
-  expect(BACKEND_ALIVE_SQL).toContain("backend_start IS NULL OR"); // an invisible start cannot rule liveness out
-  expect(verifiedIdentity([{ pid: 41, backend_start_us: "1796782454123456", application_name: tag }], tag))
-    .toEqual({ pid: 41, backend_start_us: "1796782454123456", application_name: tag });
+  expect(BACKEND_IDENTITY_SQL).toContain("txid_current()::text AS xid"); // the transaction witness, assigned inside it
+  expect(TXN_STATUS_SQL).toBe("SELECT txid_status($1::bigint) AS status");
+  expect(verifiedIdentity([{ pid: 41, backend_start_us: "1796782454123456", application_name: tag, xid: "9001" }], tag))
+    .toEqual({ pid: 41, backend_start_us: "1796782454123456", application_name: tag, xid: "9001" });
+  expect(() => verifiedIdentity([{ pid: 41, backend_start_us: "1", application_name: tag, xid: null }], tag)).toThrow("not verified");
+  expect(() => verifiedIdentity([{ pid: 41, backend_start_us: "1", application_name: tag, xid: "0" }], tag)).toThrow("not verified");
   // An overridden tag, no row, two rows, a missing or non-integer start: never verified.
   expect(() => verifiedIdentity([{ pid: 41, backend_start_us: "1", application_name: "from-url" }], tag)).toThrow("not verified");
   expect(() => verifiedIdentity([], tag)).toThrow("0 rows");
@@ -131,30 +139,30 @@ test("0007 rollback: the rollback transaction is opened first and its identity v
     };
     return { calls, query };
   };
-  const good = [{ pid: 7, backend_start_us: "123", application_name: tag }];
+  const good = [{ pid: 7, backend_start_us: "123", application_name: tag, xid: "77" }];
   const a = fake(good);
-  expect(await runRollbackTransaction(a.query, rest, tag)).toEqual({ identity: { pid: 7, backend_start_us: "123", application_name: tag } });
+  expect(await runRollbackTransaction(a.query, rest, tag)).toEqual({ identity: { pid: 7, backend_start_us: "123", application_name: tag, xid: "77" } });
   expect(a.calls).toEqual([ROLLBACK_BEGIN, `SET LOCAL application_name = '${tag}'`, "identity", "rest"]);
   // A refusal of the rollback itself is returned with the verified identity, after a ROLLBACK.
   const b = fake(good, { code: "55000" });
   expect(await runRollbackTransaction(b.query, rest, tag)).toMatchObject({ identity: { pid: 7 }, error: { code: "55000" } });
   expect(b.calls).toEqual([ROLLBACK_BEGIN, `SET LOCAL application_name = '${tag}'`, "identity", "rest", "ROLLBACK"]);
   // Identity not verified (e.g. a pooler or URL overrode the tag): ROLLBACK, and the rollback SQL is never sent.
-  const c = fake([{ pid: 7, backend_start_us: "123", application_name: "from-url" }]);
+  const c = fake([{ pid: 7, backend_start_us: "123", application_name: "from-url", xid: "77" }]);
   await expect(runRollbackTransaction(c.query, rest, tag)).rejects.toBeInstanceOf(IdentityNotEstablished);
   expect(c.calls).toEqual([ROLLBACK_BEGIN, `SET LOCAL application_name = '${tag}'`, "identity", "ROLLBACK"]);
   await expect(runRollbackTransaction(fake(good).query, rest, "bad'tag")).rejects.toBeInstanceOf(IdentityNotEstablished);
 });
 
-test("0007 rollback: the settled readback waits for the exact backend, then ONE transaction: lock, then ONE readback statement", async () => {
+test("0007 rollback: settlement follows the rollback TRANSACTION (txid_status), not its backend; then ONE locked readback", async () => {
   const census = ROLLBACK_SURFACE.map((x) => ({ what: x.what, present: true, trace: true }));
-  const fake = (aliveFor: number) => {
+  const fake = (statuses: (string | null)[]) => {
     const calls: string[] = [];
     let polls = 0;
     const query = async (sql: string, params?: unknown[]) => {
-      if (sql === BACKEND_ALIVE_SQL) {
-        calls.push(`alive?${String(params?.[0])}@${String(params?.[1])}`);
-        return { rows: [{ n: polls++ < aliveFor ? 1 : 0 }] };
+      if (sql === TXN_STATUS_SQL) {
+        calls.push(`status?${String(params?.[0])}`);
+        return { rows: [{ status: statuses[Math.min(polls++, statuses.length - 1)] }] };
       }
       calls.push(sql === READBACK_SQL ? "readback" : sql);
       if (sql === READBACK_SQL) return { rows: [{ census, ledger: ROLLBACK_LEDGER_ROWS.map((name) => ({ name, sha256: "x" })),
@@ -165,21 +173,27 @@ test("0007 rollback: the settled readback waits for the exact backend, then ONE 
   };
   const slept: number[] = [];
   const sleep = async (ms: number) => { slept.push(ms); };
-  const id = { pid: 41, backend_start_us: "1796782454123456", application_name: "tag-1" };
-  const a = fake(2);
+  const id = { pid: 41, backend_start_us: "1796782454123456", application_name: "tag-1", xid: "9001" };
+  // In progress twice, then COMMITTED (its backend may persist idle behind a pooler: irrelevant).
+  const a = fake(["in progress", "in progress", "committed"]);
   const state = await settledReadback(a.query, id, { polls: 5, pollMs: 7, sleep });
-  expect(state).toMatchObject({ census: { state: "complete" }, marker: [{ generation: "g3", status: "pass" }] });
+  expect(state).toMatchObject({ txn: "committed", census: { state: "complete" }, marker: [{ generation: "g3", status: "pass" }] });
   expect(state.ledger).toHaveLength(4);
   expect(slept).toEqual([7, 7]);
-  // Settlement by the exact backend (pid AND start microseconds); then the lock and the read in ONE transaction.
-  expect(a.calls).toEqual(["alive?41@1796782454123456", "alive?41@1796782454123456", "alive?41@1796782454123456",
+  expect(a.calls).toEqual(["status?9001", "status?9001", "status?9001",
     "BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY", "SET LOCAL lock_timeout = '30s'", "SELECT pg_advisory_xact_lock(961996,1)", "readback", "COMMIT"]);
-  // Never settles: unsettled (the tool reports unknown with the identity); nothing locked or read.
-  const b = fake(99);
-  await expect(settledReadback(b.query, { ...id, pid: 42 }, { polls: 3, pollMs: 1, sleep })).rejects.toBeInstanceOf(RollbackUnsettled);
-  expect(b.calls).toEqual(["alive?42@1796782454123456", "alive?42@1796782454123456", "alive?42@1796782454123456"]);
-  // The starting readback (no rollback backend yet): no settlement poll.
-  const c = fake(0);
-  await settledReadback(c.query, undefined, { sleep });
+  expect((await settledReadback(fake(["aborted"]).query, id, { sleep })).txn).toBe("aborted");
+  // Still in progress after the wait: unsettled (unknown); nothing locked or read.
+  const b = fake(["in progress"]);
+  await expect(settledReadback(b.query, id, { polls: 3, pollMs: 1, sleep })).rejects.toBeInstanceOf(RollbackUnsettled);
+  expect(b.calls).toEqual(["status?9001", "status?9001", "status?9001"]);
+  // Not observable (NULL: too old / unknown xid): unsettled at once, never guessed.
+  const n = fake([null]);
+  await expect(settledReadback(n.query, id, { polls: 3, pollMs: 1, sleep })).rejects.toThrow("not observable");
+  expect(n.calls).toEqual(["status?9001"]);
+  // The starting readback (no rollback transaction yet): no settlement poll, no txn.
+  const c = fake(["committed"]);
+  const start = await settledReadback(c.query, undefined, { sleep });
   expect(c.calls[0]).toBe("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY");
+  expect(start.txn).toBeUndefined();
 });

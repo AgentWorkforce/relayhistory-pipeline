@@ -184,6 +184,8 @@ export interface RollbackReadback {
   census: SurfaceCensus;
   ledger: readonly { name: string; sha256: string }[]; // the 4 rollback ledger rows that exist
   marker: readonly { generation: string; status: string }[];
+  /** The rollback transaction's settled status (txid_status), on the readback after it; absent on the starting one. */
+  txn?: "committed" | "aborted";
 }
 export type RollbackOutcome =
   | { outcome: "rolled_back"; exit: 0; note?: string }
@@ -191,7 +193,8 @@ export type RollbackOutcome =
   | { outcome: "refused_unchanged"; exit: 3 }
   | { outcome: "unknown"; exit: 4; reason: string }
   | { outcome: "refused_not_h3"; exit: 5; reason: string };
-const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const same = (a: RollbackReadback, b: RollbackReadback) =>
+  JSON.stringify([a.census, a.ledger, a.marker]) === JSON.stringify([b.census, b.ledger, b.marker]);
 /**
  * The tool's verdict, from the SETTLED reconciliation readback only (never from the error alone; see settledReadback).
  * `before` is the settled readback taken before the transaction; `error` is the transaction's error (undefined when the
@@ -200,6 +203,16 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
  *   refused_not_h3 (5) when nothing changed but the surface was already partial (or absent) before: NOT an intact H3.
  */
 export function reconcileRollback(before: RollbackReadback, after: RollbackReadback, error?: { code?: string }): RollbackOutcome {
+  const verdict = reconcileState(before, after, error);
+  // The settled transaction status must agree: a committed rollback transaction can only be rolled_back; an aborted one
+  // can only be a refusal or the no-op. Any disagreement is unknown.
+  if (after.txn === "committed" && verdict.outcome !== "rolled_back")
+    return { outcome: "unknown", exit: 4, reason: `the rollback transaction COMMITTED but the readback classifies as ${verdict.outcome}` };
+  if (after.txn === "aborted" && verdict.outcome === "rolled_back")
+    return { outcome: "unknown", exit: 4, reason: "the rollback transaction ABORTED but the readback shows a rollback" };
+  return verdict;
+}
+function reconcileState(before: RollbackReadback, after: RollbackReadback, error?: { code?: string }): RollbackOutcome {
   const pending = after.marker.length === 1 && after.marker[0]!.status === "pending";
   if (!error) {
     if (after.census.state === "absent" && after.ledger.length === 0 && pending) return { outcome: "rolled_back", exit: 0 };
@@ -247,28 +260,33 @@ export async function readRollbackState(query: Query): Promise<RollbackReadback>
 export class RollbackUnsettled extends Error {}
 
 /**
- * The rollback transaction's backend, verified INSIDE that transaction (so on the very backend that runs the downs, even
- * behind a transaction pooler). backend_start_us is the exact start time as integer microseconds since the epoch: an
- * invariant independent of any session's TimeZone or DateStyle (never compared as text).
+ * The rollback TRANSACTION's identity, verified INSIDE that transaction (so it is the transaction that runs the downs,
+ * even behind a transaction pooler). `xid` (txid_current, assigned there) is the settlement witness: its status
+ * (txid_status) is "in progress" exactly while that transaction is open and becomes "committed" or "aborted" when it ends,
+ * whether or not the server backend persists (a pooler may keep it idle). pid, backend_start_us (exact start as integer
+ * epoch microseconds, TimeZone-independent) and the tag are diagnostics, printed on every outcome.
  */
-export interface BackendIdentity { pid: number; backend_start_us: string; application_name: string }
+export interface BackendIdentity { pid: number; backend_start_us: string; application_name: string; xid: string }
+/** The transaction id expression, evaluated inside the rollback transaction (assigns its xid). */
+export const TXN_ID_EXPR = "txid_current()::text";
 /** The exact, TimeZone-independent start of a backend: integer microseconds since the epoch. */
 export const BACKEND_START_US = "(extract(epoch FROM backend_start) * 1000000)::bigint";
 /** Run inside the rollback transaction, after `SET LOCAL application_name`: exactly one row, its own backend. */
 export const BACKEND_IDENTITY_SQL =
-  `SELECT pid, ${BACKEND_START_US}::text AS backend_start_us, application_name FROM pg_stat_activity WHERE pid = pg_backend_pid()`;
+  `SELECT pid, ${BACKEND_START_US}::text AS backend_start_us, application_name, ${TXN_ID_EXPR} AS xid FROM pg_stat_activity WHERE pid = pg_backend_pid()`;
 /**
- * Liveness of a verified backend: a row with that pid whose start is that exact instant, or whose start is not visible
- * (cannot be ruled out). A reused pid (a later start) does not match.
+ * The settlement witness: the rollback transaction's status. "in progress" while it is open; "committed" / "aborted"
+ * once it ended (backend persisting or not); NULL when no longer observable (then the outcome stays unknown).
  */
-export const BACKEND_ALIVE_SQL =
-  `SELECT count(*)::int n FROM pg_stat_activity WHERE pid = $1::int AND (backend_start IS NULL OR ${BACKEND_START_US} = $2::bigint)`;
+export const TXN_STATUS_SQL = "SELECT txid_status($1::bigint) AS status";
 /** The verified identity, or an Error (then the transaction is rolled back and nothing else is sent). */
 export function verifiedIdentity(rows: readonly any[], tag: string): BackendIdentity {
   if (rows.length !== 1) throw new Error(`backend identity: ${rows.length} rows for pg_backend_pid()`);
   const r = rows[0]!;
-  const id = { pid: Number(r.pid), backend_start_us: String(r.backend_start_us ?? ""), application_name: String(r.application_name ?? "") };
-  if (!Number.isInteger(id.pid) || id.pid <= 0 || !/^[0-9]+$/.test(id.backend_start_us) || id.application_name !== tag)
+  const id = { pid: Number(r.pid), backend_start_us: String(r.backend_start_us ?? ""), application_name: String(r.application_name ?? ""),
+    xid: String(r.xid ?? "") };
+  if (!Number.isInteger(id.pid) || id.pid <= 0 || !/^[0-9]+$/.test(id.backend_start_us) || id.application_name !== tag
+    || !/^[1-9][0-9]*$/.test(id.xid))
     throw new Error(`backend identity not verified: ${JSON.stringify(id)} (expected application_name ${tag})`);
   return id;
 }
@@ -305,9 +323,10 @@ export async function runRollbackTransaction(query: Query, rest: string, tag: st
 
 /**
  * A SETTLED, coherent readback on a fresh connection (`query`; never the rollback's own connection):
- *  1. settlement (when `identity` is given): wait until the rollback transaction's VERIFIED backend (pid AND exact start
- *     instant, so a reused pid never matches; an invisible start counts as alive) no longer exists: its transaction has
- *     then ended, committed or rolled back. Still alive after `polls` checks: RollbackUnsettled (outcome unknown).
+ *  1. settlement (when `identity` is given): wait until the rollback TRANSACTION (its verified xid) is no longer "in
+ *     progress": "committed" or "aborted", whatever happens to its backend afterwards (a pooler may keep it idle). Still
+ *     in progress after `polls` checks, or no longer observable (NULL / anything else): RollbackUnsettled (unknown).
+ *     The settled status is returned in `txn` and must agree with the readback (reconcileRollback).
  *  2. ONE transaction (pooler-safe: a transaction is never split across server backends): BEGIN READ ONLY, SET LOCAL
  *     lock_timeout, the migrator lock (pg_advisory_xact_lock(961996,1): waits for any holder), then the whole readback as
  *     ONE statement (READBACK_SQL), whose READ COMMITTED snapshot is taken after the lock is granted; COMMIT.
@@ -315,11 +334,14 @@ export async function runRollbackTransaction(query: Query, rest: string, tag: st
 export async function settledReadback(query: Query, identity: BackendIdentity | undefined,
   opts: { polls?: number; pollMs?: number; sleep?: (ms: number) => Promise<void> } = {}): Promise<RollbackReadback> {
   const { polls = 60, pollMs = 1000, sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms)) } = opts;
+  let txn: "committed" | "aborted" | undefined;
   for (let i = 0; identity; i++) {
-    const alive = Number((await query(BACKEND_ALIVE_SQL, [identity.pid, identity.backend_start_us])).rows[0]!.n);
-    if (alive === 0) break;
+    const status = (await query(TXN_STATUS_SQL, [identity.xid])).rows[0]?.status ?? null;
+    if (status === "committed" || status === "aborted") { txn = status; break; }
+    if (status !== "in progress")
+      throw new RollbackUnsettled(`the rollback transaction ${identity.xid} status is not observable (${JSON.stringify(status)}); not settled`);
     if (i + 1 >= polls)
-      throw new RollbackUnsettled(`the rollback backend (pid ${identity.pid}, start ${identity.backend_start_us} us) is still alive; its transaction is not settled`);
+      throw new RollbackUnsettled(`the rollback transaction ${identity.xid} (pid ${identity.pid}) is still in progress; not settled`);
     await sleep(pollMs);
   }
   await query("BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY");
@@ -328,7 +350,7 @@ export async function settledReadback(query: Query, identity: BackendIdentity | 
     await query("SELECT pg_advisory_xact_lock(961996,1)");
     const state = await readRollbackState(query);
     await query("COMMIT");
-    return state;
+    return txn ? { ...state, txn } : state;
   } catch (e) {
     await query("ROLLBACK").catch(() => {});
     throw e;
