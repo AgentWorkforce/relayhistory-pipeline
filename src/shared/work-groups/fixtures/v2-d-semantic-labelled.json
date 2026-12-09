@@ -100,7 +100,10 @@
         }
       ],
       "edges": [],
-      "pullRequests": []
+      "pullRequests": [],
+      "title": "Rotate CI tokens",
+      "titleSource": "task_title",
+      "labelFallback": "pending"
     },
     {
       "id": "wg_semantic_01example",

@@ -173,7 +173,8 @@ describe("work groups contract v2 (source only)", () => {
     const labelled = dLabelled.groups.find(item => item.kind === "semantic")!;
     expect(strip(clone(labelled))).toEqual(group);
     expect(labelled.id).toBe(group.id);
-    expect(JSON.stringify(dLabelled.groups[0])).toBe(JSON.stringify(d.groups[0]));
+    // Labels on: the exact group without model text for this audience carries only the deterministic fallback.
+    expect(dLabelled.groups[0]).toEqual({ ...d.groups[0], title: "Rotate CI tokens", titleSource: "task_title", labelFallback: "pending" });
   });
 
   test("(e) reduced visibility omits the whole semantic group and leaves exact groups byte-identical", () => {

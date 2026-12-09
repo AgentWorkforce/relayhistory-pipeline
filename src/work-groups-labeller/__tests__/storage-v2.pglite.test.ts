@@ -15,7 +15,7 @@ import { sqlWorkGroupsV2, workGroupsV2View } from "../../session-read-api/work-g
 import type { TenantRunner } from "../../session-read-api/liveness.ts";
 import {
   BIG, G1, G2, ORG, S1, VIEWERS, WS, asService, audienceHash, audienceOf, controls, openDb, pageV2, publishV2,
-  reserveRequest, reset, seedWorld, writeTextLabel,
+  memberState, reserveRequest, reset, seedWorld, writeTextLabel,
 } from "./support.ts";
 
 setDefaultTimeout(120_000);
@@ -70,6 +70,7 @@ describe("work groups v2 storage (20261208013000)", () => {
 
   test("labels on: the full audience gets model text; a narrower audience gets the deterministic fallback of fixture (c)", async () => {
     await controls(db, ["work_groups", "work_group_labels"]);
+    await publishV2(db, "snap-1");
     expect(await writeTextLabel(db, G1.id, ["session-helper", "session-owner", "session-reviewer"], a.groups[0]!.title!, a.groups[0]!.generatedSummary!.text)).toBe(true);
     const s1Labelled = byId(dLabelled.groups, S1.id);
     expect(await writeTextLabel(db, S1.id, ["session-a", "session-b"], s1Labelled.title, s1Labelled.generatedSummary.text)).toBe(true);
@@ -81,7 +82,7 @@ describe("work groups v2 storage (20261208013000)", () => {
     expect(withoutGeneration(byId(full.groups, G1.id))).toEqual(withoutGeneration(a.groups[0]));
     expect(withoutGeneration(byId(full.groups, S1.id))).toEqual({ ...withoutGeneration(s1Labelled), freshness: S1.freshness });
     expect(byId(full.groups, G1.id).generation).toMatchObject({ model: "example-model", inputMemberCount: 3, state: "fresh" });
-    // A group with no label rows carries no label keys at all (d-labelled's exact group).
+    // With labels on, a group without model text for this viewer's own audience gets the deterministic fallback.
     expect(byId(full.groups, G2.id)).toEqual(byId(dLabelled.groups, G2.id));
 
     const noHelper = await pageV2(db, VIEWERS.noHelper);
@@ -96,6 +97,7 @@ describe("work groups v2 storage (20261208013000)", () => {
 
   test("a summary change makes the frozen label stale; the labels control off serves no label keys", async () => {
     await controls(db, ["work_groups", "work_group_labels"]);
+    await publishV2(db, "snap-2");
     await writeTextLabel(db, G1.id, ["session-helper", "session-owner", "session-reviewer"], "Bucket and worker migration", "Moving buckets and workers to the new storage account.");
     await db.query("UPDATE sessions.session_directory SET short_summary='A newer summary of the reviewer session.', short_summary_generated_at=now() WHERE session_id='session-reviewer'");
     await publishV2(db, "snap-3");
@@ -108,6 +110,7 @@ describe("work groups v2 storage (20261208013000)", () => {
 
   test("the read API adapter and view serve a schema-valid v2 page from the real reader", async () => {
     await controls(db, ["work_groups", "work_group_labels"]);
+    await publishV2(db, "snap-api-0");
     await writeTextLabel(db, S1.id, ["session-a", "session-b"], "Account migration", "Two related sessions moving the account to a new home.");
     await publishV2(db, "snap-api");
     const run: TenantRunner = async (orgId, workspaceId, work) => {
@@ -128,18 +131,51 @@ describe("work groups v2 storage (20261208013000)", () => {
     expect(partial.groups.map((g) => g.id)).toEqual([G1.id, G2.id]);
   });
 
-  test("pagination merges exact and semantic groups by id across pages", async () => {
+  test("pagination: mixed exact/semantic pages share one revision bound to the full traversal; revoke and expiry change it", async () => {
     const snapshot = await publishV2(db, "snap-pages");
-    const seen: string[] = [];
-    let after: string | null = null;
-    for (let i = 0; i < 4; i++) {
-      const row = await pageV2(db, VIEWERS.full, after === null ? null : snapshot, after, 1);
-      if (!row) break;
-      seen.push(...row.groups.map((g: any) => g.id));
-      if (!row.has_more) break;
-      after = row.groups.at(-1).id;
-    }
-    expect(seen).toEqual([G1.id, G2.id, S1.id]);
+    const traverse = async (viewer: string) => {
+      const seen: string[] = [];
+      const revisions = new Set<string>();
+      let after: string | null = null;
+      for (let i = 0; i < 5; i++) {
+        const row = await pageV2(db, viewer, after === null ? null : snapshot, after, 1);
+        if (!row) break;
+        seen.push(...row.groups.map((g: any) => g.id));
+        revisions.add(row.authorization_revision);
+        if (!row.has_more) break;
+        after = row.groups.at(-1).id;
+      }
+      return { seen, revisions: [...revisions] };
+    };
+    const full = await traverse(VIEWERS.full);
+    expect(full.seen).toEqual([G1.id, G2.id, S1.id]);
+    expect(full.revisions).toHaveLength(1); // page 1 (exact), page 2 (exact), page 3 (semantic): one revision
+    // The semantic group sorts after the cursor on page 1, so a page-1-only hash would miss it; the revision still
+    // equals the revision of the page that serves it.
+    expect((await pageV2(db, VIEWERS.full, snapshot, G2.id, 1)).authorization_revision).toBe(full.revisions[0]);
+
+    // Revoking one semantic member's visibility changes the revision of every page, including page 1.
+    await db.query("DELETE FROM sessions.session_directory_users WHERE session_id='session-b' AND user_id=$1", [VIEWERS.full]);
+    const revoked = await pageV2(db, VIEWERS.full, snapshot, null, 1);
+    expect(revoked).toBeNull(); // the v1 erase trigger dropped the snapshot that named the session
+    const republished = await publishV2(db, "snap-pages-2");
+    const before = (await pageV2(db, VIEWERS.noHelper, republished, null, 1)).authorization_revision;
+    await db.query("UPDATE sessions.work_group_snapshot_semantic_groups SET expires_at=now() - interval '1 second'");
+    const afterExpiry = (await pageV2(db, VIEWERS.noHelper, republished, null, 1)).authorization_revision;
+    expect(afterExpiry).not.toBe(before);
+  });
+
+  test("labels: another audience's label row is not observable; the viewer's own audience alone decides", async () => {
+    await controls(db, ["work_groups", "work_group_labels"]);
+    await publishV2(db, "snap-own-0");
+    const snapshotBare = await publishV2(db, "snap-own-1");
+    const bare = await pageV2(db, VIEWERS.noHelper, snapshotBare);
+    // A label exists only for the full audience {helper, owner, reviewer}.
+    await writeTextLabel(db, G1.id, ["session-helper", "session-owner", "session-reviewer"], "Bucket and worker migration", "Moving buckets and workers to the new storage account.");
+    const snapshotLabelled = await publishV2(db, "snap-own-2");
+    const withOther = await pageV2(db, VIEWERS.noHelper, snapshotLabelled);
+    expect(byId(withOther.groups, G1.id)).toEqual(byId(bare.groups, G1.id));
+    expect(byId(withOther.groups, G1.id)).toEqual(c.groups[0]);
   });
 
   test("an expired semantic group is omitted by the server", async () => {
@@ -147,6 +183,69 @@ describe("work groups v2 storage (20261208013000)", () => {
     expect((await pageV2(db, VIEWERS.full)).groups.map((g: any) => g.id)).toContain(S1.id);
     await db.query("UPDATE sessions.work_group_snapshot_semantic_groups SET expires_at=now() - interval '1 second'");
     expect((await pageV2(db, VIEWERS.full)).groups.map((g: any) => g.id)).toEqual([G1.id, G2.id]);
+  });
+
+  test("publish_v2 (service_role) refuses every non-empty or non-array semantic input and writes nothing", async () => {
+    const page = { contract: "session-intel-work-groups/1", workspace: WS, snapshotId: "refused", asOf: new Date().toISOString(),
+      sourceCoverage: [], groups: [G1], nextCursor: null };
+    for (const semantic of [[S1], [{}], [{ ...S1, members: [] }], { not: "an array" }, null]) {
+      await expect(asService(db, () => db.query("SELECT sessions.work_groups_publish_v2($1,$2,$3::jsonb,$4::jsonb)",
+        [ORG, WS, JSON.stringify(page), JSON.stringify(semantic)]))).rejects.toMatchObject({ code: semantic === null || !Array.isArray(semantic) ? "0A000" : "0A000" });
+    }
+    await expect(asService(db, () => db.query("SELECT sessions.work_groups_publish_semantic_v1($1,$2,$3::jsonb,'[]'::jsonb)",
+      [ORG, WS, JSON.stringify(page)]))).rejects.toMatchObject({ code: "42501" });
+    expect((await db.query(`SELECT (SELECT count(*)::int FROM sessions.work_group_snapshots) AS snapshots,
+      (SELECT count(*)::int FROM sessions.work_group_snapshot_semantic_groups) AS semantic`)).rows).toEqual([{ snapshots: 0, semantic: 0 }]);
+    expect(await asService(db, async () => (await db.query<{ id: string }>("SELECT sessions.work_groups_publish_v2($1,$2,$3::jsonb,'[]'::jsonb) AS id",
+      [ORG, WS, JSON.stringify(page)])).rows[0]!.id)).toBe("refused");
+  });
+
+  test("the label writer re-verifies the captured fence at insert: erase, revoke, summary drift and snapshot loss write nothing", async () => {
+    await controls(db, ["work_groups", "work_group_labels"]);
+    await publishV2(db, "snap-w");
+    const ids = ["session-c", "session-d"];
+    const audience = audienceOf(ids);
+    const state = await memberState(db, G2.id, audience);
+    const writeFallback = (st: unknown) => asService(db, async () => (await db.query<{ r: boolean }>(
+      "SELECT sessions.work_group_labels_write_v1($1,$2,$3::jsonb) AS r", [ORG, WS, JSON.stringify({
+        groupId: G2.id, memberState: st, audienceHash: audienceHash(audience), audience, inputsFingerprint: `sha256:${"2".repeat(64)}`,
+        outcome: "budget" })])).rows[0]!.r);
+    await expect(writeFallback(state.slice(0, 1))).rejects.toMatchObject({ code: "22023" });
+    const cases: Array<[string, () => Promise<unknown>]> = [
+      ["revoke", () => db.query("DELETE FROM sessions.session_directory_users WHERE session_id='session-c' AND user_id=$1", [VIEWERS.partial])],
+      ["summary drift", () => db.query("UPDATE sessions.session_directory SET short_summary='Rotated a different token.', short_summary_generated_at=now() WHERE session_id='session-d'")],
+      ["erase", () => db.query("UPDATE sessions.session_directory SET deleted_at=now(), short_summary=NULL, short_summary_scrub_ruleset=NULL, short_summary_scrub_version=NULL, short_summary_source=NULL, short_summary_generated_at=NULL, search_text='' WHERE session_id='session-c'")],
+    ];
+    for (const [name, change] of cases) {
+      await reset(db); await seedWorld(db); await controls(db, ["work_groups", "work_group_labels"]);
+      await publishV2(db, `snap-w-${name}`);
+      const captured = await memberState(db, G2.id, audience);
+      await change();
+      if (name !== "erase") await publishV2(db, `snap-w-${name}-2`);
+      expect({ name, written: await writeFallback(captured) }).toEqual({ name, written: false });
+      expect({ name, rows: (await db.query("SELECT count(*)::int AS n FROM sessions.work_group_labels")).rows }).toEqual({ name, rows: [{ n: 0 }] });
+    }
+    // Snapshot fence: a group absent from the newest snapshot refuses even with current evidence.
+    await reset(db); await seedWorld(db); await controls(db, ["work_groups", "work_group_labels"]);
+    await publishV2(db, "snap-w-gone", [G1], []);
+    expect(await writeFallback(await memberState(db, G2.id, audience))).toBe(false);
+    await publishV2(db, "snap-w-back", [G1, G2], []);
+    expect(await writeFallback(await memberState(db, G2.id, audience))).toBe(true);
+  });
+
+  test("reconcile: an interrupted reservation becomes unknown, stays charged and counted, and blocks the down", async () => {
+    const audience = audienceOf(["session-a", "session-b"]);
+    expect(await reserve(reserveRequest("r-int", S1.id, audience))).toBe("reserved");
+    await db.query("UPDATE sessions.work_group_label_reservations SET reserved_at=now() - interval '10 minutes' WHERE request_id='r-int'");
+    expect((await asService(db, async () => (await db.query<{ n: number }>("SELECT sessions.work_group_label_reconcile_v1($1,$2,120) AS n", [ORG, WS])).rows[0]!.n))).toBe(1);
+    expect((await db.query("SELECT status, outcome, calls FROM sessions.work_group_label_reservations")).rows)
+      .toEqual([{ status: "unknown", outcome: "unknown", calls: 1 }]);
+    expect((await asService(db, async () => (await db.query("SELECT request_id FROM sessions.work_group_label_unknowns_v1($1,$2,10)", [ORG, WS])).rows)))
+      .toEqual([{ request_id: "r-int" }]);
+    expect(await settle("r-int", "released", null, "presend_stale")).toBe(false);
+    expect(await reserve(reserveRequest("r-next", S1.id, audienceOf(["session-a"]), {
+      ceilings: { workspace: { ...BIG, calls: 1 }, org: BIG, global: BIG }, variant: { minIntervalSeconds: 0, dailyMax: 12 } }))).toBe("budget");
+    await expect(settle("r-int", "unknown", { inputTokens: 1 }, "unknown")).rejects.toMatchObject({ code: "22023" });
   });
 
   test("publish_v2 refuses malformed semantic groups and is one transaction", async () => {
@@ -203,14 +302,16 @@ describe("work groups v2 storage (20261208013000)", () => {
     await expect(write({ outcome: "labelled", title: "Account migration", summary: "Two related sessions moving the account.",
       requestId: "missing", inputVersions: [], model: "m", promptVersion: "p", schemaVersion: "s", scrubRuleset: "relayhistory-scrub", scrubVersion: 1 }))
       .rejects.toMatchObject({ code: "22023" });
-    await expect(write({ outcome: "budget", audience: [...audience].reverse() })).rejects.toMatchObject({ code: "22023" });
+    await expect(write({ outcome: "budget", audience: [...audience].reverse(), memberState: [] })).rejects.toMatchObject({ code: "22023" });
+    await publishV2(db, "snap-lw");
     await writeTextLabel(db, S1.id, ids, "Account migration", "Two related sessions moving the account to a new home.");
-    expect(await write({ outcome: "budget" })).toBe(false);
+    expect(await write({ outcome: "budget", memberState: await memberState(db, S1.id, audience) })).toBe(false);
     expect((await db.query("SELECT outcome FROM sessions.work_group_labels")).rows).toEqual([{ outcome: "labelled" }]);
   });
 
   test("erasure: tombstone, membership delete and a cleared summary delete derived labels in the same transaction", async () => {
     await controls(db, ["work_groups", "work_group_labels"]);
+    await publishV2(db, "snap-erase-0");
     await writeTextLabel(db, S1.id, ["session-a", "session-b"], "Account migration", "Two related sessions moving the account to a new home.");
     await writeTextLabel(db, G1.id, ["session-helper", "session-owner", "session-reviewer"], "Bucket and worker migration", "Moving buckets and workers to the new storage account.");
     await publishV2(db, "snap-erase");
@@ -218,13 +319,13 @@ describe("work groups v2 storage (20261208013000)", () => {
       `SELECT (SELECT count(*)::int FROM sessions.work_group_labels) AS labels,
               (SELECT count(*)::int FROM sessions.work_group_snapshot_labels) AS frozen,
               (SELECT count(*)::int FROM sessions.work_group_snapshot_semantic_groups) AS semantic`)).rows[0];
-    expect(await counts()).toEqual({ labels: 2, frozen: 2, semantic: 1 });
+    expect(await counts()).toEqual({ labels: 2, frozen: 2, semantic: 2 });
 
     await db.exec("BEGIN");
     await db.query("UPDATE sessions.session_directory SET short_summary=NULL, short_summary_scrub_ruleset=NULL, short_summary_scrub_version=NULL, short_summary_source=NULL, short_summary_generated_at=NULL WHERE session_id='session-b'");
     expect((await db.query<{ labels: number }>("SELECT count(*)::int AS labels FROM sessions.work_group_labels")).rows[0]!.labels).toBe(1);
     await db.exec("ROLLBACK");
-    expect(await counts()).toEqual({ labels: 2, frozen: 2, semantic: 1 });
+    expect(await counts()).toEqual({ labels: 2, frozen: 2, semantic: 2 });
 
     await db.query("DELETE FROM sessions.session_directory_users WHERE session_id='session-reviewer' AND user_id=$1", [VIEWERS.full]);
     expect((await db.query("SELECT group_id FROM sessions.work_group_labels")).rows).toEqual([{ group_id: S1.id }]);
@@ -240,17 +341,20 @@ describe("work groups v2 storage (20261208013000)", () => {
               has_function_privilege('anon',p.oid,'EXECUTE') AS anon,
               has_function_privilege('authenticated',p.oid,'EXECUTE') AS authed
          FROM pg_proc AS p JOIN pg_namespace AS n ON n.oid=p.pronamespace
-        WHERE n.nspname='sessions' AND (p.proname LIKE 'work_group_label%' OR p.proname IN ('work_groups_publish_v2','work_groups_page_v2'))
+        WHERE n.nspname='sessions' AND (p.proname LIKE 'work_group_label%' OR p.proname IN ('work_groups_publish_v2','work_groups_page_v2','work_groups_publish_semantic_v1'))
         ORDER BY 1`)).rows;
     const expected: Record<string, [boolean, boolean]> = {
       "sessions.work_group_label_fence_v1(text,text,text,jsonb)": [true, false],
       "sessions.work_group_label_inputs_v1(text,text,integer)": [true, false],
+      "sessions.work_group_label_reconcile_v1(text,text,integer)": [true, false],
       "sessions.work_group_label_reserve_v1(text,text,jsonb)": [true, false],
       "sessions.work_group_label_settle_v1(text,text,text,text,jsonb,text)": [true, false],
+      "sessions.work_group_label_unknowns_v1(text,text,integer)": [true, false],
       "sessions.work_group_labels_erase_directory_v1()": [false, false],
       "sessions.work_group_labels_erase_session_v1(text,text,text,text)": [false, false],
       "sessions.work_group_labels_write_v1(text,text,jsonb)": [true, false],
       "sessions.work_groups_page_v2(text,text,text,text,text,integer)": [false, true],
+      "sessions.work_groups_publish_semantic_v1(text,text,jsonb,jsonb)": [false, false],
       "sessions.work_groups_publish_v2(text,text,jsonb,jsonb)": [true, false],
     };
     expect(Object.fromEntries(rows.map((r) => [r.fn, [r.service, r.reader]]))).toEqual(expected);

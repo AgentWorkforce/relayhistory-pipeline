@@ -436,6 +436,33 @@ Nothing here is applied, enabled, deployed or spent. Every new path is default o
   (20261105058010). Their owners must confirm that none of those paths disables row triggers; any path that does
   must call `work_group_labels_erase_session_v1(org, workspace, source, session)` itself.
 
+### Phase 2 review fixes (layered-sessions-pipeline and work-groups-lead holds on `c325bc6f`)
+
+- **Write-time fence.** `work_group_labels_write_v1` takes the workspace key that
+  `work_group_labels_erase_session_v1` takes, share-locks the audience's directory and membership rows without
+  waiting (an erase or revoke in flight refuses the write), and re-verifies the captured fence (`memberState`: each
+  member live, same viewers, same summary version) plus the snapshot fence (the group, with the whole audience, in
+  the newest snapshot). Any difference writes nothing; a settled call stays charged. A late valid response after an
+  erase or revoke therefore recreates no label, frozen label or semantic row.
+- **Serving rule, revised.** A label is derived from the viewer's own visible audience alone. With labels on, a group
+  without model text for that audience gets the deterministic fallback and a reason (`pending` when no row exists for
+  the audience); whether another audience has a row is not observable. Fixture `v2-d-semantic-labelled.json`'s exact
+  group now carries that fallback (`task_title`, `pending`); (a) to (e) are unchanged.
+- **Cursor revision.** `page_v2` binds the revision to every semantic group the viewer may see in the snapshot,
+  independent of the cursor and page size, so page 2 of an unchanged traversal validates and a revocation or expiry
+  invalidates it.
+- **Semantic input refused.** `work_groups_publish_v2` refuses any semantic input (`0A000`) until option 3 ships its
+  control and fences; the semantic body is the owner-only `work_groups_publish_semantic_v1`, granted to no role.
+- **Spend.** Only a provider-documented pre-acceptance refusal (400/401/403/404/422 with the provider's error object)
+  releases; 409, 429, any other status, a timeout (`WORK_GROUP_LABELS_REQUEST_TIMEOUT_SECONDS`, default 30), a lost
+  acknowledgement or an unreadable body is `unknown` and stays charged. Each send persists the provider's handle
+  (`provider_ref`). `work_group_label_reconcile_v1` turns interrupted `reserved` rows into `unknown`;
+  `work_group_label_unknowns_v1` plus a transport readback may settle an unknown only as completed. Nothing releases
+  an unknown, and the down refuses while one exists.
+- **Not yet.** Reintegration onto landed H3a (registries regenerated, 011/012 then 013, down/up, pre-013 catalog,
+  reader, ACL and readiness parity) is the next step after this round. `publish_v2` ownership still needs the
+  HoopDb/migration owners' firsthand acceptance; the SQL comment only records the agreed split.
+
 ## Rollout, gates and owners
 
 1. **Contract and fixtures** (source only, in this branch). The v2 zod and the label request boundary land in

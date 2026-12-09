@@ -7,7 +7,9 @@
 --
 -- Ownership (agreed interface, design section C):
 --   * sessions.work_groups_publish_v2: HoopDb/migration owners own the definer function, its single transaction,
---     database invariants and lifecycle. Lane-owned validation inputs: pipeline-3 (labels), work-groups-lead / option 3
+--     database invariants and lifecycle (this comment records the agreed split; it is not their acceptance, which
+--     they give firsthand in review). Until option 3 ships its control and fences, publish_v2 refuses any semantic
+--     input; the semantic body is the owner-only work_groups_publish_semantic_v1. Lane-owned validation inputs: pipeline-3 (labels), work-groups-lead / option 3
 --     (semantic membership and lineage). There is one commit point; semantic and label rows never commit separately.
 --   * sessions.work_groups_page_v2: read API owners own the projection; label serving rules are pipeline-3's.
 --   * Label tables, budget reservations and the labeller readers/writers: pipeline-3.
@@ -104,6 +106,8 @@ CREATE TABLE sessions.work_group_label_reservations (
   output_tokens integer NOT NULL CHECK (output_tokens BETWEEN 0 AND 100000),
   currency_micros bigint NOT NULL CHECK (currency_micros BETWEEN 0 AND 1000000000),
   outcome text CHECK (outcome IN ('labelled', 'model_failed', 'unsafe_output', 'presend_stale', 'unknown')),
+  -- Readback evidence for every send: the provider's request/response handle, when the provider returned one.
+  provider_ref text CHECK (char_length(provider_ref) BETWEEN 1 AND 256 AND provider_ref ~ '^[A-Za-z0-9._:-]+$'),
   settled_at timestamptz,
   CHECK ((status = 'reserved') = (settled_at IS NULL))
 );
@@ -411,7 +415,9 @@ BEGIN
   IF p_org_id IS NULL OR p_workspace_id IS NULL OR p_request_id IS NULL
      OR p_status IS NULL OR p_status NOT IN ('settled', 'released', 'unknown')
      OR (p_outcome IS NOT NULL AND p_outcome NOT IN ('labelled', 'model_failed', 'unsafe_output', 'presend_stale', 'unknown'))
-     OR (p_status = 'settled') IS DISTINCT FROM (jsonb_typeof(p_usage) IS NOT DISTINCT FROM 'object')
+     OR (p_usage IS NOT NULL AND jsonb_typeof(p_usage) IS DISTINCT FROM 'object')
+     OR (p_usage ? 'providerRef' AND (coalesce(p_usage->>'providerRef', '') !~ '^[A-Za-z0-9._:-]+$' OR char_length(p_usage->>'providerRef') > 256))
+     OR (p_status <> 'settled' AND p_usage ?| ARRAY['inputTokens', 'outputTokens', 'currencyMicros'])
      OR (p_status = 'settled' AND (coalesce(p_usage->>'inputTokens', '') !~ '^[0-9]{1,7}$'
           OR coalesce(p_usage->>'outputTokens', '') !~ '^[0-9]{1,6}$'
           OR coalesce(p_usage->>'currencyMicros', '') !~ '^[0-9]{1,10}$')) THEN
@@ -426,6 +432,7 @@ BEGIN
      SET status = p_status,
          settled_at = statement_timestamp(),
          outcome = coalesce(p_outcome, r.outcome),
+         provider_ref = coalesce(p_usage->>'providerRef', r.provider_ref),
          calls = CASE p_status WHEN 'released' THEN 0 ELSE r.calls END,
          input_tokens = CASE p_status WHEN 'released' THEN 0 WHEN 'settled' THEN (p_usage->>'inputTokens')::integer
                                       ELSE r.input_tokens END,
@@ -438,9 +445,60 @@ BEGIN
 END
 $settle$;
 
+-- Interrupted requests: a reservation still 'reserved' after the request-duration bound (process killed between the
+-- reservation and the settle) becomes 'unknown', charged at its worst case and still counted against every ceiling.
+CREATE FUNCTION sessions.work_group_label_reconcile_v1(p_org_id text, p_workspace_id text, p_older_than_seconds integer)
+RETURNS integer
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, sessions, pg_temp AS $reconcile$
+DECLARE
+  v_count integer;
+BEGIN
+  IF p_org_id IS NULL OR char_length(p_org_id) NOT BETWEEN 1 AND 512
+     OR p_workspace_id IS NULL OR char_length(p_workspace_id) NOT BETWEEN 1 AND 512
+     OR p_older_than_seconds IS NULL OR p_older_than_seconds NOT BETWEEN 1 AND 86400 THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'work group label reconcile: invalid argument';
+  END IF;
+  UPDATE sessions.work_group_label_reservations AS r
+     SET status = 'unknown', settled_at = statement_timestamp(), outcome = 'unknown'
+   WHERE r.org_id = p_org_id AND r.workspace_id = p_workspace_id AND r.status = 'reserved'
+     AND r.reserved_at < statement_timestamp() - make_interval(secs => p_older_than_seconds);
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  RETURN v_count;
+END
+$reconcile$;
+
+-- Unknown outcomes awaiting an authoritative readback (oldest first). Only a readback that proves completion may
+-- settle one (settle_v1 unknown -> settled); nothing moves an unknown back to released.
+CREATE FUNCTION sessions.work_group_label_unknowns_v1(p_org_id text, p_workspace_id text, p_limit integer)
+RETURNS TABLE (request_id text, provider_ref text, model_alias text, reserved_at timestamptz)
+LANGUAGE plpgsql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, sessions, pg_temp AS $unknowns$
+#variable_conflict use_column
+BEGIN
+  IF p_org_id IS NULL OR char_length(p_org_id) NOT BETWEEN 1 AND 512
+     OR p_workspace_id IS NULL OR char_length(p_workspace_id) NOT BETWEEN 1 AND 512
+     OR p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 1000 THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'work group label unknowns: invalid argument';
+  END IF;
+  RETURN QUERY
+    SELECT r.request_id, r.provider_ref, r.model_alias, r.reserved_at
+      FROM sessions.work_group_label_reservations AS r
+     WHERE r.org_id = p_org_id AND r.workspace_id = p_workspace_id AND r.status = 'unknown'
+     ORDER BY r.reserved_at, r.request_id COLLATE "C"
+     LIMIT p_limit;
+END
+$unknowns$;
+
 -- Write one label row. Text needs a settled reservation for the same variant and fingerprint; failure rows need the
 -- attempt's reservation, except budget and inputs_unavailable, which never sent anything. A fallback row never
 -- replaces unexpired text for the same audience.
+--
+-- Erasure race: the write takes the same workspace advisory key as work_group_labels_erase_session_v1, share-locks the
+-- audience's directory and membership rows without waiting (an erase or revoke in flight makes this write refuse
+-- instead of racing it), then re-verifies that every audience member is live with exactly the viewers and summary
+-- version the request was built from (p_label.memberState, the captured fence). Any difference returns false and
+-- writes nothing; spend already settled for the call stays charged.
 CREATE FUNCTION sessions.work_group_labels_write_v1(p_org_id text, p_workspace_id text, p_label jsonb)
 RETURNS boolean
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
@@ -451,6 +509,7 @@ DECLARE
   v_inputs jsonb := coalesce(p_label->'inputVersions', '[]'::jsonb);
   v_title text := p_label->>'title';
   v_summary text := p_label->>'summary';
+  v_state jsonb := p_label->'memberState';
   v_count integer;
 BEGIN
   IF p_org_id IS NULL OR char_length(p_org_id) NOT BETWEEN 1 AND 512
@@ -505,6 +564,75 @@ BEGIN
   ELSIF v_title IS NOT NULL OR v_summary IS NOT NULL THEN
     RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'work group label write: invalid fallback row';
   END IF;
+  IF jsonb_typeof(v_state) IS DISTINCT FROM 'array' OR jsonb_array_length(v_state) <> jsonb_array_length(v_audience)
+     OR EXISTS (SELECT 1 FROM jsonb_array_elements(v_audience) AS a(value)
+                 WHERE NOT EXISTS (SELECT 1 FROM jsonb_array_elements(v_state) AS m(value)
+                                    WHERE m.value->>'source' = a.value->>'source'
+                                      AND m.value->>'sessionId' = a.value->>'sessionId'
+                                      AND jsonb_typeof(m.value->'viewers') = 'array')) THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'work group label write: invalid member state';
+  END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtextextended('sessions.work_group_labels:' || p_org_id || chr(31) || p_workspace_id, 0));
+  BEGIN
+    PERFORM 1 FROM sessions.session_directory AS d
+      JOIN jsonb_array_elements(v_audience) AS a(value)
+        ON d.harness = a.value->>'source' AND d.session_id = a.value->>'sessionId'
+     WHERE d.org_id = p_org_id AND d.workspace_id = p_workspace_id
+       FOR SHARE OF d NOWAIT;
+    PERFORM 1 FROM sessions.session_directory_users AS u
+      JOIN jsonb_array_elements(v_audience) AS a(value)
+        ON u.harness = a.value->>'source' AND u.session_id = a.value->>'sessionId'
+     WHERE u.org_id = p_org_id AND u.workspace_id = p_workspace_id
+       FOR SHARE OF u NOWAIT;
+  EXCEPTION WHEN lock_not_available THEN
+    RETURN false;
+  END;
+  -- Any label that still names an erased or deleted session goes now (the erase triggers normally removed it first).
+  DELETE FROM sessions.work_group_labels AS l
+   WHERE l.org_id = p_org_id AND l.workspace_id = p_workspace_id
+     AND EXISTS (SELECT 1 FROM jsonb_array_elements(l.audience) AS a(value)
+                  WHERE NOT EXISTS (SELECT 1 FROM sessions.session_directory AS d
+                                     WHERE d.org_id = l.org_id AND d.workspace_id = l.workspace_id
+                                       AND d.harness = a.value->>'source' AND d.session_id = a.value->>'sessionId'
+                                       AND d.deleted_at IS NULL));
+  IF EXISTS (
+    SELECT 1 FROM jsonb_array_elements(v_state) AS m(value)
+      LEFT JOIN sessions.session_directory AS d
+        ON d.org_id = p_org_id AND d.workspace_id = p_workspace_id AND d.harness = m.value->>'source'
+       AND d.session_id = m.value->>'sessionId' AND d.deleted_at IS NULL
+     WHERE d.session_id IS NULL
+        OR coalesce((SELECT jsonb_agg(u.user_id ORDER BY u.user_id COLLATE "C")
+                       FROM sessions.session_directory_users AS u
+                      WHERE u.org_id = d.org_id AND u.workspace_id = d.workspace_id
+                        AND u.harness = d.harness AND u.session_id = d.session_id), '[]'::jsonb)
+           IS DISTINCT FROM m.value->'viewers'
+        OR (CASE WHEN d.short_summary_scrub_ruleset IS NOT NULL
+                 THEN to_char(d.short_summary_generated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END)
+           IS DISTINCT FROM m.value->>'summaryVersion'
+        OR (CASE WHEN d.short_summary_scrub_ruleset IS NOT NULL
+                 THEN encode(sha256(convert_to(d.short_summary, 'UTF8')), 'hex') END)
+           IS DISTINCT FROM m.value->>'summarySha256') THEN
+    RETURN false;
+  END IF;
+  -- Snapshot fence: the group still exists in the newest unexpired snapshot and still contains the whole audience
+  -- (an erase drops the snapshots that named the session, so a late write after erasure refuses here too).
+  IF NOT EXISTS (
+    SELECT 1 FROM (SELECT s.snapshot_id FROM sessions.work_group_snapshots AS s
+                    WHERE s.org_id = p_org_id AND s.workspace_id = p_workspace_id AND s.expires_at > statement_timestamp()
+                    ORDER BY s.as_of DESC, s.created_at DESC, s.snapshot_id DESC LIMIT 1) AS latest
+     WHERE NOT EXISTS (
+       SELECT 1 FROM jsonb_array_elements(v_audience) AS a(value)
+        WHERE NOT EXISTS (SELECT 1 FROM sessions.work_group_members AS wm
+                           WHERE wm.org_id = p_org_id AND wm.workspace_id = p_workspace_id
+                             AND wm.snapshot_id = latest.snapshot_id AND wm.group_id = p_label->>'groupId'
+                             AND wm.source = a.value->>'source' AND wm.session_id = a.value->>'sessionId')
+          AND NOT EXISTS (SELECT 1 FROM sessions.work_group_snapshot_semantic_members AS sm
+                           WHERE sm.org_id = p_org_id AND sm.workspace_id = p_workspace_id
+                             AND sm.snapshot_id = latest.snapshot_id AND sm.group_id = p_label->>'groupId'
+                             AND sm.source = a.value->>'source' AND sm.session_id = a.value->>'sessionId'))) THEN
+    RETURN false;
+  END IF;
 
   INSERT INTO sessions.work_group_labels AS l
     (org_id, workspace_id, group_id, audience_hash, audience, input_versions, inputs_fingerprint, outcome,
@@ -530,12 +658,13 @@ BEGIN
 END
 $write$;
 
--- One owner transaction: the unchanged v1 publish, then structural validation and storage of option 3's accepted
--- semantic groups, then (only while the labels control is on) the frozen label copies for this snapshot.
-CREATE FUNCTION sessions.work_groups_publish_v2(p_org_id text, p_workspace_id text, p_page jsonb, p_semantic jsonb)
+-- Owner-only body of the v2 publish: the unchanged v1 publish, then structural validation and storage of semantic
+-- groups, then (only while the labels control is on) the frozen label copies for this snapshot. No role may call it:
+-- semantic input reaches it only through a future option-3 entry point with its own control and fences.
+CREATE FUNCTION sessions.work_groups_publish_semantic_v1(p_org_id text, p_workspace_id text, p_page jsonb, p_semantic jsonb)
 RETURNS text
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
-SET search_path = pg_catalog, sessions, pg_temp AS $publish_two$
+SET search_path = pg_catalog, sessions, pg_temp AS $publish_semantic$
 DECLARE
   v_snapshot text;
   v_group jsonb;
@@ -628,6 +757,21 @@ BEGIN
   END IF;
   RETURN v_snapshot;
 END
+$publish_semantic$;
+
+-- The production v2 publisher (service_role). Until option 3 ships its control and audience/generation fences, any
+-- semantic input is refused here, so no semantic row can be written through a granted path.
+CREATE FUNCTION sessions.work_groups_publish_v2(p_org_id text, p_workspace_id text, p_page jsonb, p_semantic jsonb)
+RETURNS text
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, sessions, pg_temp AS $publish_two$
+BEGIN
+  IF jsonb_typeof(p_semantic) IS DISTINCT FROM 'array' OR jsonb_array_length(p_semantic) <> 0 THEN
+    RAISE EXCEPTION USING ERRCODE = '0A000',
+      MESSAGE = 'work groups publisher v2: semantic groups are refused until option 3 ships its control and fences';
+  END IF;
+  RETURN sessions.work_groups_publish_semantic_v1(p_org_id, p_workspace_id, p_page, '[]'::jsonb);
+END
 $publish_two$;
 
 -- v2 page: the unchanged v1 page for exact groups, merged by id with semantic groups the viewer can see in full,
@@ -648,11 +792,11 @@ DECLARE
   v record;
   v_labels boolean;
   v_semantic jsonb;
+  v_semantic_all jsonb;
   v_merged jsonb;
   v_out jsonb := '[]'::jsonb;
   v_group jsonb;
   v_visible jsonb;
-  v_any boolean;
   v_found boolean;
   v_label sessions.work_group_snapshot_labels%ROWTYPE;
   v_reason text;
@@ -665,12 +809,14 @@ BEGIN
   SELECT coalesce(bool_or(c.enabled), false) INTO v_labels
     FROM sessions.session_intel_controls_v1(p_org_id, p_workspace_id) AS c WHERE c.feature = 'work_group_labels';
 
-  SELECT coalesce(jsonb_agg(x.body ORDER BY x.group_id COLLATE "C"), '[]'::jsonb) INTO v_semantic
+  -- Every semantic group this viewer may see in this snapshot, independent of the cursor and page size: the revision
+  -- binds the whole authorized traversal, so an unchanged page 2 validates and any revocation or expiry does not.
+  SELECT coalesce(jsonb_agg(jsonb_build_object('id', x.group_id, 'body', x.body) ORDER BY x.group_id COLLATE "C"), '[]'::jsonb)
+    INTO v_semantic_all
     FROM (
       SELECT sg.group_id, sg.body FROM sessions.work_group_snapshot_semantic_groups AS sg
        WHERE sg.org_id = p_org_id AND sg.workspace_id = p_workspace_id AND sg.snapshot_id = v.snapshot_id
          AND sg.expires_at > statement_timestamp()
-         AND (p_after_group_id IS NULL OR sg.group_id COLLATE "C" > p_after_group_id COLLATE "C")
          AND NOT EXISTS (
            SELECT 1 FROM sessions.work_group_snapshot_semantic_members AS sm
             WHERE sm.org_id = sg.org_id AND sm.workspace_id = sg.workspace_id
@@ -681,9 +827,11 @@ BEGIN
                     ON u.org_id = d.org_id AND u.workspace_id = d.workspace_id AND u.harness = d.harness
                    AND u.session_id = d.session_id AND u.user_id = p_viewer
                  WHERE d.org_id = sm.org_id AND d.workspace_id = sm.workspace_id AND d.harness = sm.source
-                   AND d.session_id = sm.session_id AND d.deleted_at IS NULL))
-       ORDER BY sg.group_id COLLATE "C"
-       LIMIT p_limit + 1) AS x;
+                   AND d.session_id = sm.session_id AND d.deleted_at IS NULL))) AS x;
+  SELECT coalesce(jsonb_agg(s.value->'body' ORDER BY s.value->>'id' COLLATE "C"), '[]'::jsonb) INTO v_semantic
+    FROM (SELECT t.value FROM jsonb_array_elements(v_semantic_all) AS t(value)
+           WHERE p_after_group_id IS NULL OR t.value->>'id' COLLATE "C" > p_after_group_id COLLATE "C"
+           ORDER BY t.value->>'id' COLLATE "C" LIMIT p_limit + 1) AS s;
 
   SELECT coalesce(jsonb_agg(e.value ORDER BY e.value->>'id' COLLATE "C"), '[]'::jsonb) INTO v_merged
     FROM (SELECT value FROM jsonb_array_elements(v.groups)
@@ -700,12 +848,10 @@ BEGIN
                                     ELSE m.value END ORDER BY m.n), '[]'::jsonb)
           FROM jsonb_array_elements(v_group->'members') WITH ORDINALITY AS m(value, n)));
     END IF;
+    -- Labels are derived from the viewer's own visible audience alone: whether any other audience has a label row is
+    -- never observable. With labels on, a group without model text for this audience gets the deterministic fallback.
     IF v_labels THEN
-      SELECT EXISTS (SELECT 1 FROM sessions.work_group_snapshot_labels AS l
-                      WHERE l.org_id = p_org_id AND l.workspace_id = p_workspace_id
-                        AND l.snapshot_id = v.snapshot_id AND l.group_id = v_group->>'id')
-        INTO v_any;
-      IF v_any THEN
+      BEGIN
         SELECT coalesce(jsonb_agg(m.value->'session' ORDER BY m.value#>>'{session,source}' COLLATE "C",
                                   m.value#>>'{session,sessionId}' COLLATE "C"), '[]'::jsonb)
           INTO v_visible FROM jsonb_array_elements(v_group->'members') AS m(value);
@@ -743,7 +889,7 @@ BEGIN
           END IF;
           v_group := v_group || jsonb_build_object('labelFallback', v_reason);
         END IF;
-      END IF;
+      END;
     END IF;
     v_out := v_out || jsonb_build_array(v_group);
   END LOOP;
@@ -751,7 +897,7 @@ BEGIN
   RETURN QUERY SELECT v.snapshot_id, v.as_of,
     'wg2:' || encode(sha256(convert_to(v.authorization_revision || '|' ||
       (SELECT coalesce(jsonb_agg(s.value->>'id' ORDER BY s.value->>'id' COLLATE "C"), '[]'::jsonb)::text
-         FROM jsonb_array_elements(v_semantic) AS s(value)) || '|' ||
+         FROM jsonb_array_elements(v_semantic_all) AS s(value)) || '|' ||
       CASE WHEN v_labels THEN 'on' ELSE 'off' END, 'UTF8')), 'hex'),
     v.source_coverage, v_out,
     v.has_more OR jsonb_array_length(v_merged) > p_limit,
@@ -771,6 +917,9 @@ SET search_path = pg_catalog, sessions, pg_temp AS $erase_session$
 DECLARE
   v_member jsonb := jsonb_build_array(jsonb_build_object('source', p_source, 'sessionId', p_session_id));
 BEGIN
+  -- The same key the label writer holds while it re-verifies evidence and inserts: a write either finishes first (and
+  -- its row is deleted here) or runs after this erase and refuses.
+  PERFORM pg_advisory_xact_lock(hashtextextended('sessions.work_group_labels:' || p_org_id || chr(31) || p_workspace_id, 0));
   DELETE FROM sessions.work_group_labels AS l
    WHERE l.org_id = p_org_id AND l.workspace_id = p_workspace_id AND l.audience @> v_member;
   DELETE FROM sessions.work_group_snapshot_labels AS l
@@ -809,7 +958,10 @@ REVOKE ALL ON FUNCTION sessions.work_group_label_inputs_v1(text,text,integer),
   sessions.work_group_label_fence_v1(text,text,text,jsonb),
   sessions.work_group_label_reserve_v1(text,text,jsonb),
   sessions.work_group_label_settle_v1(text,text,text,text,jsonb,text),
+  sessions.work_group_label_reconcile_v1(text,text,integer),
+  sessions.work_group_label_unknowns_v1(text,text,integer),
   sessions.work_group_labels_write_v1(text,text,jsonb),
+  sessions.work_groups_publish_semantic_v1(text,text,jsonb,jsonb),
   sessions.work_groups_publish_v2(text,text,jsonb,jsonb),
   sessions.work_groups_page_v2(text,text,text,text,text,integer),
   sessions.work_group_labels_erase_session_v1(text,text,text,text),
@@ -820,6 +972,8 @@ GRANT EXECUTE ON FUNCTION sessions.work_group_label_inputs_v1(text,text,integer)
 GRANT EXECUTE ON FUNCTION sessions.work_group_label_fence_v1(text,text,text,jsonb) TO service_role;
 GRANT EXECUTE ON FUNCTION sessions.work_group_label_reserve_v1(text,text,jsonb) TO service_role;
 GRANT EXECUTE ON FUNCTION sessions.work_group_label_settle_v1(text,text,text,text,jsonb,text) TO service_role;
+GRANT EXECUTE ON FUNCTION sessions.work_group_label_reconcile_v1(text,text,integer) TO service_role;
+GRANT EXECUTE ON FUNCTION sessions.work_group_label_unknowns_v1(text,text,integer) TO service_role;
 GRANT EXECUTE ON FUNCTION sessions.work_group_labels_write_v1(text,text,jsonb) TO service_role;
 GRANT EXECUTE ON FUNCTION sessions.work_groups_publish_v2(text,text,jsonb,jsonb) TO service_role;
 GRANT EXECUTE ON FUNCTION sessions.work_groups_page_v2(text,text,text,text,text,integer) TO bulls96_read_api;

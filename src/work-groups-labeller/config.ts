@@ -14,6 +14,7 @@
  *   WORK_GROUP_LABELS_{WORKSPACE,ORG,GLOBAL}_DAILY_CURRENCY_MICROS  currency ceilings; default = cap x worst call.
  *   WORK_GROUP_LABELS_MIN_INTERVAL_SECONDS  1800 per (group, audience); WORK_GROUP_LABELS_VARIANT_DAILY_MAX 12.
  *   WORK_GROUP_LABELS_QUIET_SECONDS         600: inputs must be unchanged this long before a call.
+ *   WORK_GROUP_LABELS_REQUEST_TIMEOUT_SECONDS 30: request-duration bound; an abort is unknown (charged).
  *   OPENAI_BASE_URL / OPENAI_API_KEY        the existing Responses API transport bindings (main.ts only).
  */
 import { z } from "zod";
@@ -52,6 +53,8 @@ export interface LabellerConfig {
   minIntervalSeconds: number;
   variantDailyMax: number;
   quietMs: number;
+  /** Hard bound on one provider request; an abort is an unknown outcome (charged). */
+  requestTimeoutMs: number;
 }
 
 export const labellerEnabled = (env: Record<string, unknown>): boolean => exactTrueFlag(env[WORK_GROUPS_LABELLER_ENABLED]);
@@ -108,5 +111,6 @@ export function labellerConfig(env: Record<string, unknown>): LabellerConfig {
     minIntervalSeconds: int(env, "WORK_GROUP_LABELS_MIN_INTERVAL_SECONDS", 1_800, 0, 86_400),
     variantDailyMax: int(env, "WORK_GROUP_LABELS_VARIANT_DAILY_MAX", 12, 1, 1_000),
     quietMs: int(env, "WORK_GROUP_LABELS_QUIET_SECONDS", 600, 0, 86_400) * 1_000,
+    requestTimeoutMs: int(env, "WORK_GROUP_LABELS_REQUEST_TIMEOUT_SECONDS", 30, 1, 300) * 1_000,
   };
 }

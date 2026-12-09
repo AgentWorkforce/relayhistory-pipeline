@@ -23,7 +23,7 @@ import {
 } from "../shared/work-groups/label-request.ts";
 import type { ProducerWorkspace } from "../work-groups-producer/producer.ts";
 import { LABEL_MAX_INPUT_TOKENS, LABEL_MAX_VARIANTS, LABEL_WORST_OUTPUT_TOKENS, worstCurrencyMicros, type LabellerConfig } from "./config.ts";
-import type { FenceRead, LabelInputRow, LabelWrite, LabellerStore } from "./store.ts";
+import type { FenceRead, LabelInputRow, LabelWrite, LabellerStore, MemberState } from "./store.ts";
 import type { LabelTransport } from "./transport.ts";
 
 export const LABELLER_MAX_WORKSPACES = 200;
@@ -168,19 +168,25 @@ export async function labelVariant(deps: LabellerDeps, workspace: ProducerWorksp
   const fingerprint = inputsFingerprint(variant, model.providerModel, scrubber);
   const inputVersions = variant.inputs.map((m) => ({ source: m.source, sessionId: m.sessionId,
     summaryVersion: m.summaryVersion!, summarySha256: m.summarySha256! }));
-  const base = { groupId: variant.groupId, audienceHash: variant.audienceHash, audience: variant.audience, inputVersions,
-    inputsFingerprint: fingerprint };
-  if (variant.inputs.length === 0) {
-    await store.write(orgId, workspaceId, { ...base, outcome: "inputs_unavailable" });
-    return "unavailable";
-  }
+
+  // The captured fence: taken before any wait and carried, as memberState, into the write, where the database
+  // re-verifies it atomically against erasure, revocation, summary drift and the snapshot.
+  const capturedRead = await store.fence(orgId, workspaceId, variant.groupId, variant.audience);
+  if (!fenceMatchesInputs(capturedRead, variant)) return "stale";
+  const memberState: MemberState[] = capturedRead.members.map((m) => ({ source: m.source, sessionId: m.sessionId,
+    viewers: m.viewers, summaryVersion: m.summaryVersion, summarySha256: m.summarySha256 }));
+  const base = { groupId: variant.groupId, memberState, audienceHash: variant.audienceHash, audience: variant.audience,
+    inputVersions, inputsFingerprint: fingerprint };
+  // A write the database refuses (stale fence, erase or revoke in flight) publishes nothing; spend stays as settled.
+  const write = async (label: LabelWrite, ok: VariantOutcome): Promise<VariantOutcome> =>
+    (await store.write(orgId, workspaceId, label)) ? ok : "stale";
+
+  if (variant.inputs.length === 0) return write({ ...base, outcome: "inputs_unavailable" }, "unavailable");
   const newest = variant.inputs.reduce((max, m) => Math.max(max, Date.parse(m.summaryVersion!)), 0);
   if (deps.now().getTime() - newest < config.quietMs) return "throttled";
 
   const requestId = (deps.requestId ?? (() => `wgl_${crypto.randomUUID()}`))();
   const fenceCtx = { orgId, workspaceId, variant, modelAlias: model.alias, requestId, inputsFingerprint: fingerprint };
-  const capturedRead = await store.fence(orgId, workspaceId, variant.groupId, variant.audience);
-  if (!fenceMatchesInputs(capturedRead, variant)) return "stale";
   const captured = fenceFrom(capturedRead, fenceCtx);
   if (!captured.controls.workGroups || !captured.controls.workGroupLabels) return "stale";
 
@@ -188,10 +194,7 @@ export async function labelVariant(deps: LabellerDeps, workspace: ProducerWorksp
     summary: capSummary(m.shortSummary!) }));
   const request = buildLabelRequest({ fence: captured, members, providerModel: model.providerModel });
   const inputTokens = Math.min(LABEL_MAX_INPUT_TOKENS, Buffer.byteLength(JSON.stringify(request.body)));
-  if (inputTokens >= LABEL_MAX_INPUT_TOKENS) {
-    await store.write(orgId, workspaceId, { ...base, outcome: "inputs_unavailable" });
-    return "unavailable";
-  }
+  if (inputTokens >= LABEL_MAX_INPUT_TOKENS) return write({ ...base, outcome: "inputs_unavailable" }, "unavailable");
   const worst = { calls: 1, inputTokens, outputTokens: LABEL_WORST_OUTPUT_TOKENS,
     currencyMicros: worstCurrencyMicros(model, inputTokens, LABEL_WORST_OUTPUT_TOKENS) };
 
@@ -212,19 +215,19 @@ export async function labelVariant(deps: LabellerDeps, workspace: ProducerWorksp
       reserved = true;
     },
     readFence: async () => fenceFrom(await store.fence(orgId, workspaceId, variant.groupId, variant.audience), fenceCtx),
-    send: async (body) => { sent = true; return deps.transport.send(body, { idempotencyKey: requestId }); },
+    send: async (body) => {
+      sent = true;
+      return deps.transport.send(body, { idempotencyKey: requestId, timeoutMs: config.requestTimeoutMs });
+    },
   }).catch(async (error: unknown) => {
     if (error instanceof AdmissionRefused) return error;
-    if (sent) return { sent: true as const, response: { kind: "unknown" as const } };
+    if (sent) return { sent: true as const, response: { kind: "unknown" as const, providerRef: null } };
     // The fence re-read failed after the reservation: provably unsent, so the reservation is released.
     if (reserved) await store.settle(orgId, workspaceId, requestId, "released", null, "presend_stale");
     throw error;
   });
   if (result instanceof AdmissionRefused) {
-    if (result.outcome === "budget") {
-      await store.write(orgId, workspaceId, { ...base, outcome: "budget" });
-      return "budget";
-    }
+    if (result.outcome === "budget") return write({ ...base, outcome: "budget" }, "budget");
     return result.outcome === "current" ? "current" : "throttled";
   }
   if (!result.sent) {
@@ -232,31 +235,54 @@ export async function labelVariant(deps: LabellerDeps, workspace: ProducerWorksp
     return "stale";
   }
   const response = result.response;
+  const providerRef = response.providerRef ? { providerRef: response.providerRef } : {};
   if (response.kind !== "ok") {
-    if (response.kind === "not_processed") await store.settle(orgId, workspaceId, requestId, "released", null, "model_failed");
-    else await store.settle(orgId, workspaceId, requestId, "unknown", null, "unknown");
-    await store.write(orgId, workspaceId, { ...base, outcome: "model_failed", requestId });
-    return "failed";
+    // Only a provider-authoritative pre-acceptance refusal releases; every other post-send outcome stays charged.
+    if (response.kind === "not_processed") await store.settle(orgId, workspaceId, requestId, "released", response.providerRef ? providerRef : null, "model_failed");
+    else await store.settle(orgId, workspaceId, requestId, "unknown", response.providerRef ? providerRef : null, "unknown");
+    return write({ ...base, outcome: "model_failed", requestId }, "failed");
   }
   const usage = {
     inputTokens: response.usage.inputTokens,
     outputTokens: response.usage.outputTokens,
     currencyMicros: worstCurrencyMicros(model, response.usage.inputTokens, response.usage.outputTokens),
+    ...providerRef,
   };
   const validated = validateLabelOutput(response.outputText, request, fingerprint);
   const scrubbed = validated.ok ? safeScrub(scrubber, validated.title, validated.summary) : null;
   if (!validated.ok || !scrubbed) {
     await store.settle(orgId, workspaceId, requestId, "settled", usage, "unsafe_output");
-    await store.write(orgId, workspaceId, { ...base, outcome: "unsafe_output", requestId });
-    return "refused";
+    return write({ ...base, outcome: "unsafe_output", requestId }, "refused");
   }
   await store.settle(orgId, workspaceId, requestId, "settled", usage, "labelled");
-  await store.write(orgId, workspaceId, {
+  return write({
     ...base, outcome: "labelled", requestId, title: scrubbed.title, summary: scrubbed.summary,
     model: model.providerModel, promptVersion: LABEL_PROMPT_VERSION, schemaVersion: LABEL_OUTPUT_SCHEMA_VERSION,
     scrubRuleset: scrubber.ruleset, scrubVersion: scrubber.version,
-  } satisfies LabelWrite);
-  return "labelled";
+  }, "labelled");
+}
+
+/**
+ * Interrupted and unknown requests. A reservation left "reserved" past twice the request bound plus a minute (the
+ * process died between reserve and settle) becomes unknown. Unknowns stay charged and counted; only a transport's
+ * authoritative readback of a completed request settles one with its real usage. Nothing releases an unknown.
+ */
+export async function reconcileWorkspace(deps: LabellerDeps, workspace: ProducerWorkspace): Promise<{ interrupted: number; settled: number }> {
+  const { orgId, workspaceId } = workspace;
+  const interrupted = await deps.store.reconcile(orgId, workspaceId, Math.ceil((deps.config.requestTimeoutMs * 2) / 1_000) + 60);
+  let settled = 0;
+  if (!deps.transport.readback) return { interrupted, settled };
+  for (const unknown of await deps.store.unknowns(orgId, workspaceId, 100)) {
+    const readback = await deps.transport.readback({ requestId: unknown.requestId, providerRef: unknown.providerRef });
+    if (readback.kind !== "completed") continue;
+    let model: ReturnType<LabellerConfig["resolveModel"]>;
+    try { model = deps.config.resolveModel(unknown.modelAlias); } catch { continue; }
+    if (await deps.store.settle(orgId, workspaceId, unknown.requestId, "settled", {
+      inputTokens: readback.usage.inputTokens, outputTokens: readback.usage.outputTokens,
+      currencyMicros: worstCurrencyMicros(model, readback.usage.inputTokens, readback.usage.outputTokens),
+    }, "unknown")) settled++;
+  }
+  return { interrupted, settled };
 }
 
 class AdmissionRefused extends Error {
@@ -285,6 +311,7 @@ export async function labelWorkspacesPage(deps: LabellerDeps, after: ProducerWor
     try {
       const controls = await deps.store.controls(workspace.orgId, workspace.workspaceId);
       if (controls.get("work_groups") !== true || controls.get("work_group_labels") !== true) { stats.controlledOff++; continue; }
+      await reconcileWorkspace(deps, workspace);
       const rows = await deps.store.inputs(workspace.orgId, workspace.workspaceId, LABELLER_MAX_INPUT_ROWS + 1);
       if (rows.length > LABELLER_MAX_INPUT_ROWS) { stats.errors++; continue; }
       for (const row of rows)

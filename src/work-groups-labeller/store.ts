@@ -46,8 +46,12 @@ export interface ReserveRequest {
 export type SettleStatus = "settled" | "released" | "unknown";
 export type AttemptOutcome = "labelled" | "model_failed" | "unsafe_output" | "presend_stale" | "unknown";
 
+/** One audience member's state as captured by the fence; the writer re-verifies it at insert time. */
+export interface MemberState { source: string; sessionId: string; viewers: string[]; summaryVersion: string | null; summarySha256: string | null }
+
 export interface LabelWrite {
   groupId: string;
+  memberState: MemberState[];
   audienceHash: string;
   audience: { source: string; sessionId: string }[];
   inputVersions: { source: string; sessionId: string; summaryVersion: string; summarySha256: string }[];
@@ -70,7 +74,10 @@ export interface LabellerStore {
   fence(orgId: string, workspaceId: string, groupId: string, audience: unknown[]): Promise<FenceRead>;
   reserve(orgId: string, workspaceId: string, request: ReserveRequest): Promise<ReserveOutcome>;
   settle(orgId: string, workspaceId: string, requestId: string, status: SettleStatus,
-    usage: Omit<Amounts, "calls"> | null, outcome: AttemptOutcome): Promise<boolean>;
+    usage: (Partial<Omit<Amounts, "calls">> & { providerRef?: string }) | null, outcome: AttemptOutcome): Promise<boolean>;
+  /** Reserved rows older than the bound (an interrupted process) become unknown: charged, still counted. */
+  reconcile(orgId: string, workspaceId: string, olderThanSeconds: number): Promise<number>;
+  unknowns(orgId: string, workspaceId: string, limit: number): Promise<{ requestId: string; providerRef: string | null; modelAlias: string }[]>;
   write(orgId: string, workspaceId: string, label: LabelWrite): Promise<boolean>;
 }
 
@@ -79,6 +86,8 @@ const FENCE_SQL = "SELECT sessions.work_group_label_fence_v1($1,$2,$3,$4::jsonb)
 const RESERVE_SQL = "SELECT sessions.work_group_label_reserve_v1($1,$2,$3::jsonb) AS outcome";
 const SETTLE_SQL = "SELECT sessions.work_group_label_settle_v1($1,$2,$3,$4,$5::jsonb,$6) AS ok";
 const WRITE_SQL = "SELECT sessions.work_group_labels_write_v1($1,$2,$3::jsonb) AS written";
+const RECONCILE_SQL = "SELECT sessions.work_group_label_reconcile_v1($1,$2,$3) AS n";
+const UNKNOWNS_SQL = "SELECT request_id, provider_ref, model_alias FROM sessions.work_group_label_unknowns_v1($1,$2,$3)";
 
 const str = (value: unknown, max = 2_048): string => {
   if (typeof value !== "string" || value.length === 0 || value.length > max) throw new Error("work_group_labels_row_invalid");
@@ -133,6 +142,13 @@ export function sqlLabellerStore(db: SqlQuery): LabellerStore {
     async settle(orgId, workspaceId, requestId, status, usage, outcome) {
       return (await db.query<{ ok: boolean }>(SETTLE_SQL, [orgId, workspaceId, requestId, status,
         usage === null ? null : JSON.stringify(usage), outcome])).rows[0]?.ok === true;
+    },
+    async reconcile(orgId, workspaceId, olderThanSeconds) {
+      return Number((await db.query<{ n: unknown }>(RECONCILE_SQL, [orgId, workspaceId, olderThanSeconds])).rows[0]?.n ?? 0);
+    },
+    async unknowns(orgId, workspaceId, limit) {
+      return (await db.query<Record<string, unknown>>(UNKNOWNS_SQL, [orgId, workspaceId, limit])).rows
+        .map((row) => ({ requestId: str(row.request_id, 128), providerRef: optStr(row.provider_ref, 256), modelAlias: str(row.model_alias, 64) }));
     },
     async write(orgId, workspaceId, label) {
       return (await db.query<{ written: boolean }>(WRITE_SQL, [orgId, workspaceId, JSON.stringify(label)])).rows[0]?.written === true;

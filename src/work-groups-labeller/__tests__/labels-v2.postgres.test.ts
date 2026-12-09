@@ -10,6 +10,7 @@ import { join } from "node:path";
 import pg from "pg";
 import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts";
 import d from "../../shared/work-groups/fixtures/v2-d-semantic-shared.json";
+import { G2 } from "./support.ts";
 
 const url = process.env.SESSION_INGEST_TEST_PG_URL;
 if (process.env.SESSION_INGEST_TEST_PG_REQUIRED === "1" && !url)
@@ -108,9 +109,13 @@ describe.skipIf(!url)("work group labels v2 on actual PostgreSQL", () => {
       sourceCoverage: [], groups: [], nextCursor: null };
     const client = await pool.connect();
     cleanup.push(async () => client.release(true));
+    // The production boundary refuses semantic input until option 3 ships; the owner-only body stands in for it here.
     await client.query("BEGIN; SET LOCAL ROLE service_role");
-    await client.query("SELECT sessions.work_groups_publish_v2($1,$2,$3::jsonb,$4::jsonb)", [ORG, WS, JSON.stringify(page), JSON.stringify([semantic])]);
-    await client.query("COMMIT");
+    await expect(client.query("SELECT sessions.work_groups_publish_v2($1,$2,$3::jsonb,$4::jsonb)",
+      [ORG, WS, JSON.stringify(page), JSON.stringify([semantic])])).rejects.toMatchObject({ code: "0A000" });
+    await client.query("ROLLBACK");
+    await client.query("SELECT sessions.work_groups_publish_semantic_v1($1,$2,$3::jsonb,$4::jsonb)",
+      [ORG, WS, JSON.stringify(page), JSON.stringify([semantic])]);
     const read = async (viewer: string) => {
       await client.query("BEGIN; SET LOCAL ROLE bulls96_read_api");
       await client.query("SELECT set_config('bulls96_read.org_id',$1,true),set_config('bulls96_read.workspace_id',$2,true)", [ORG, WS]);
@@ -121,6 +126,61 @@ describe.skipIf(!url)("work group labels v2 on actual PostgreSQL", () => {
     expect(await read("full")).toEqual({ groups: [semantic], labels_state: "off" });
     expect(await read("partial")).toEqual({ groups: [], labels_state: "off" });
   }, 120_000);
+
+  test("label write vs erase: either order leaves no label row (shared workspace key and share locks)", async () => {
+    const pool = await database();
+    for (const session of ["session-c", "session-d"]) {
+      await pool.query(
+        `INSERT INTO sessions.session_index (org_id,workspace_id,harness,session_id,machine_id,user_id,created_at,last_activity_at,
+          storage_provider,bucket,manifest_key,raw_format,trace_id,revision,event_count)
+         VALUES($1,$2,'synthetic',$3,'machine','user',now(),now(),'s3','bucket','manifest-'||$3,'ndjson','019a1f3c-8e2b-7c41-9d3a-5b6f0e2a7c18',1,1)`,
+        [ORG, WS, session]);
+      await pool.query("INSERT INTO sessions.session_directory (org_id,workspace_id,harness,session_id,created_at,last_activity_at) VALUES($1,$2,'synthetic',$3,now(),now())", [ORG, WS, session]);
+      await pool.query("INSERT INTO sessions.session_directory_users (org_id,workspace_id,harness,session_id,user_id,last_activity_at) VALUES($1,$2,'synthetic',$3,'viewer',now())", [ORG, WS, session]);
+    }
+    const audience = [{ source: "synthetic", sessionId: "session-c" }, { source: "synthetic", sessionId: "session-d" }];
+    const publish = async (id: string) => {
+      const page = { contract: "session-intel-work-groups/1", workspace: WS, snapshotId: id, asOf: new Date().toISOString(),
+        sourceCoverage: [], groups: [G2], nextCursor: null };
+      await pool.query("SELECT sessions.work_groups_publish_semantic_v1($1,$2,$3::jsonb,'[]'::jsonb)", [ORG, WS, JSON.stringify(page)]);
+    };
+    const label = async () => {
+      const fence = (await pool.query("SELECT sessions.work_group_label_fence_v1($1,$2,$3,$4::jsonb) AS f", [ORG, WS, G2.id, JSON.stringify(audience)])).rows[0].f;
+      return JSON.stringify({ groupId: G2.id, audienceHash: `sha256:${"c".repeat(64)}`, audience, inputsFingerprint: `sha256:${"d".repeat(64)}`,
+        outcome: "budget", memberState: fence.members.map(({ live: _l, ...m }: any) => m) });
+    };
+    const erase = "UPDATE sessions.session_directory SET deleted_at=now(), search_text='' WHERE session_id='session-c'";
+    const labels = async () => (await pool.query("SELECT count(*)::int AS n FROM sessions.work_group_labels")).rows[0].n;
+    const a = await pool.connect();
+    const b = await pool.connect();
+    cleanup.push(async () => { a.release(true); b.release(true); });
+    await a.query("SET statement_timeout='30s'");
+    await b.query("SET statement_timeout='30s'");
+
+    // Erase first (uncommitted): the write waits on the shared key, then sees the tombstone and refuses.
+    await publish("race-1");
+    const first = await label();
+    await a.query("BEGIN"); await a.query(erase);
+    const write = b.query("SELECT sessions.work_group_labels_write_v1($1,$2,$3::jsonb) AS r", [ORG, WS, first]);
+    await waitUntilBlocked(pool, b.processID, a.processID);
+    await a.query("COMMIT");
+    expect((await write).rows).toEqual([{ r: false }]);
+    expect(await labels()).toBe(0);
+
+    // Write first (uncommitted): the erase waits on the share lock, then deletes the committed row in its transaction.
+    await pool.query("UPDATE sessions.session_directory SET deleted_at=NULL WHERE session_id='session-c'");
+    await publish("race-2");
+    const second = await label();
+    await b.query("BEGIN");
+    expect((await b.query("SELECT sessions.work_group_labels_write_v1($1,$2,$3::jsonb) AS r", [ORG, WS, second])).rows).toEqual([{ r: true }]);
+    await a.query("BEGIN");
+    const erasing = a.query(erase);
+    await waitUntilBlocked(pool, a.processID, b.processID);
+    await b.query("COMMIT");
+    await erasing;
+    await a.query("COMMIT");
+    expect(await labels()).toBe(0);
+  }, 180_000);
 
   test("the down refuses while spend is unknown, then restores the exact 20261206210000 controls surface; up re-applies", async () => {
     const pool = await database();

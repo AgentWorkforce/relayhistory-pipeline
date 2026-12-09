@@ -2110,11 +2110,19 @@
       "<owner>:EXECUTE",
       "service_role:EXECUTE"
     ],
+    "sessions.work_group_label_reconcile_v1(text,text,integer)": [
+      "<owner>:EXECUTE",
+      "service_role:EXECUTE"
+    ],
     "sessions.work_group_label_reserve_v1(text,text,jsonb)": [
       "<owner>:EXECUTE",
       "service_role:EXECUTE"
     ],
     "sessions.work_group_label_settle_v1(text,text,text,text,jsonb,text)": [
+      "<owner>:EXECUTE",
+      "service_role:EXECUTE"
+    ],
+    "sessions.work_group_label_unknowns_v1(text,text,integer)": [
       "<owner>:EXECUTE",
       "service_role:EXECUTE"
     ],
@@ -2138,6 +2146,9 @@
     "sessions.work_groups_page_v2(text,text,text,text,text,integer)": [
       "<owner>:EXECUTE",
       "bulls96_read_api:EXECUTE"
+    ],
+    "sessions.work_groups_publish_semantic_v1(text,text,jsonb,jsonb)": [
+      "<owner>:EXECUTE"
     ],
     "sessions.work_groups_publish_v1(text,text,jsonb)": [
       "<owner>:EXECUTE",

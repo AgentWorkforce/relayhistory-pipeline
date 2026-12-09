@@ -25,7 +25,7 @@ BEGIN
     FROM sessions.__96bulls_migrations
    WHERE name = 'upstream:20261208013000_work_group_labels_v2.sql'
    FOR UPDATE;
-  IF NOT FOUND OR v_sha <> '841d0979b8d369a6e851117d7b2a9fea63e26eed2ae932369b4a5093e9c34d47' THEN
+  IF NOT FOUND OR v_sha <> '014474d04b892f3d9c8a25c42150ef8ce91180ae51e79c6319d62b0e990909fc' THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='work group labels v2: own applied checksum required';
   END IF;
   -- Serialize with the reservation writer: no request may reserve between this check and the DROP.
@@ -42,8 +42,11 @@ DROP FUNCTION sessions.work_group_labels_erase_directory_v1();
 DROP FUNCTION sessions.work_group_labels_erase_session_v1(text,text,text,text);
 DROP FUNCTION sessions.work_groups_page_v2(text,text,text,text,text,integer);
 DROP FUNCTION sessions.work_groups_publish_v2(text,text,jsonb,jsonb);
+DROP FUNCTION sessions.work_groups_publish_semantic_v1(text,text,jsonb,jsonb);
 DROP FUNCTION sessions.work_group_labels_write_v1(text,text,jsonb);
 DROP FUNCTION sessions.work_group_label_settle_v1(text,text,text,text,jsonb,text);
+DROP FUNCTION sessions.work_group_label_reconcile_v1(text,text,integer);
+DROP FUNCTION sessions.work_group_label_unknowns_v1(text,text,integer);
 DROP FUNCTION sessions.work_group_label_reserve_v1(text,text,jsonb);
 DROP FUNCTION sessions.work_group_label_fence_v1(text,text,text,jsonb);
 DROP FUNCTION sessions.work_group_label_inputs_v1(text,text,integer);
@@ -83,5 +86,5 @@ $controls$;
 
 DELETE FROM sessions.__96bulls_migrations
  WHERE name = 'upstream:20261208013000_work_group_labels_v2.sql'
-   AND sha256 = '841d0979b8d369a6e851117d7b2a9fea63e26eed2ae932369b4a5093e9c34d47';
+   AND sha256 = '014474d04b892f3d9c8a25c42150ef8ce91180ae51e79c6319d62b0e990909fc';
 COMMIT;

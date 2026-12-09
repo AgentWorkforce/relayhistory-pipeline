@@ -9,10 +9,10 @@ import h from "../../shared/work-groups/fixtures/v2-h-presend-stale.json";
 import { workGroupsPageV2Schema } from "../../shared/work-groups/v2.ts";
 import { LABEL_ALIAS, type LabelProviderBody } from "../../shared/work-groups/label-request.ts";
 import { labellerConfig } from "../config.ts";
-import { activeScrubber, labelWorkspacesPage, type LabellerDeps, type Scrubber } from "../labeller.ts";
+import { activeScrubber, labelWorkspacesPage, reconcileWorkspace, type LabellerDeps, type Scrubber } from "../labeller.ts";
 import { sqlLabellerStore, type LabellerStore } from "../store.ts";
-import type { LabelTransport, LabelTransportResult } from "../transport.ts";
-import { G1, G2, ORG, S1, SESSIONS, VIEWERS, WS, controls, openDb, pageV2, publishV2, reset, seedWorld } from "./support.ts";
+import { responsesLabelTransport, type LabelTransport, type LabelTransportResult } from "../transport.ts";
+import { G1, G2, ORG, S1, SESSIONS, VIEWERS, WS, controls, openDb, pageV2, publishV2, read, reset, seedWorld } from "./support.ts";
 
 setDefaultTimeout(120_000);
 let db: PGlite;
@@ -41,7 +41,7 @@ function fakeTransport(respond: (body: LabelProviderBody, n: number) => LabelTra
 }
 const ok = (title: string, summary: string) => (body: LabelProviderBody): LabelTransportResult => ({
   kind: "ok", outputText: JSON.stringify({ inputsFingerprint: message(body).inputsFingerprint, title, summary }),
-  usage: { inputTokens: 900, outputTokens: 60 }, responseId: null,
+  usage: { inputTokens: 900, outputTokens: 60 }, providerRef: "resp_example_1",
 });
 
 async function run(transport: LabelTransport, opts: { store?: (s: LabellerStore) => LabellerStore; scrubber?: Scrubber; env?: Record<string, string> } = {}) {
@@ -155,7 +155,7 @@ describe("work group labeller (fake transport)", () => {
 
   test("not processed releases; an unknown outcome stays charged; budget refuses before any call", async () => {
     await publishV2(db, "snap-2", [G2], []);
-    expect(await run(fakeTransport(() => ({ kind: "not_processed" })))).toMatchObject({ failed: 1 });
+    expect(await run(fakeTransport(() => ({ kind: "not_processed", providerRef: "req_example_400" })))).toMatchObject({ failed: 1 });
     expect(await reservations()).toEqual([{ status: "released", outcome: "model_failed", calls: 0 }]);
 
     await db.exec("TRUNCATE sessions.work_group_label_reservations, sessions.work_group_labels");
@@ -170,6 +170,106 @@ describe("work group labeller (fake transport)", () => {
       .toMatchObject({ budget: 1 });
     expect(capped.bodies).toEqual([]);
     expect(await labels()).toEqual([{ group_id: G2.id, outcome: "budget", n: 2 }]);
+  });
+
+  test("paused response, then erase or revoke: the late valid response writes no label, frozen label or semantic row; spend stays charged", async () => {
+    const changes: Record<string, string> = {
+      erase: "UPDATE sessions.session_directory SET deleted_at=now(), short_summary=NULL, short_summary_scrub_ruleset=NULL, short_summary_scrub_version=NULL, short_summary_source=NULL, short_summary_generated_at=NULL, search_text='' WHERE session_id='session-b'",
+      revoke: `DELETE FROM sessions.session_directory_users WHERE session_id='session-b' AND user_id='${VIEWERS.full}'`,
+    };
+    for (const [name, sql] of Object.entries(changes)) {
+      await reset(db); await seedWorld(db); await controls(db, ["work_groups", "work_group_labels"]);
+      await publishV2(db, "snap-pause"); // S1 is the only semantic group; its single variant is {a, b}
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      let paused!: () => void;
+      const reached = new Promise<void>((resolve) => { paused = resolve; });
+      const transport = fakeTransport(async (body) => {
+        if (message(body).members.some((m: { summary: string }) => m.summary.includes("background workers"))) {
+          paused(); await gate; // the request is in flight: the response arrives only after the change below
+        }
+        return ok("Account migration", "Two related sessions moving the service and data plane to a new account.")(body);
+      });
+      const running = run(transport);
+      await reached;
+      await db.exec("RESET ROLE"); await db.exec(sql); await db.exec("SET ROLE service_role");
+      release();
+      const stats = await running;
+      expect({ name, stale: stats.stale >= 1 }).toEqual({ name, stale: true });
+      const counts = (await db.query<{ labels: number; frozen: number; semantic: number }>(
+        `SELECT (SELECT count(*)::int FROM sessions.work_group_labels WHERE group_id=$1) AS labels,
+                (SELECT count(*)::int FROM sessions.work_group_snapshot_labels WHERE group_id=$1) AS frozen,
+                (SELECT count(*)::int FROM sessions.work_group_snapshot_semantic_groups WHERE group_id=$1) AS semantic`, [S1.id])).rows[0];
+      expect({ name, counts }).toEqual({ name, counts: { labels: 0, frozen: 0, semantic: 0 } });
+      await publishV2(db, "snap-after", [G1, G2], []);
+      expect({ name, frozen: (await db.query("SELECT count(*)::int AS n FROM sessions.work_group_snapshot_labels WHERE group_id=$1", [S1.id])).rows })
+        .toEqual({ name, frozen: [{ n: 0 }] });
+      // The provider call was made and is charged with its real usage; nothing was released.
+      const spent = (await db.query<{ status: string; calls: number; provider_ref: string }>(
+        "SELECT r.status, r.calls, r.provider_ref FROM sessions.work_group_label_reservations AS r WHERE r.group_id=$1", [S1.id])).rows;
+      expect({ name, spent }).toEqual({ name, spent: [{ status: "settled", calls: 1, provider_ref: "resp_example_1" }] });
+    }
+  });
+
+  test("post-send 409, 429, 5xx, timeout and lost ACK stay unknown and charged; the down refuses; only a pre-acceptance refusal releases", async () => {
+    const env = { OPENAI_API_KEY: "test-key-not-a-secret", OPENAI_BASE_URL: "http://127.0.0.1:9/v1" };
+    const respond = (status: number, body: unknown, headers: Record<string, string> = {}) =>
+      (async () => new Response(JSON.stringify(body), { status, headers: { "x-request-id": "req_example", ...headers } })) as unknown as typeof fetch;
+    const body = { model: "m", instructions: "i", input: [{ role: "user", content: [{ type: "input_text", text: "{}" }] }],
+      text: { format: { type: "json_schema", name: "work_group_label", strict: true, schema: {} } }, max_output_tokens: 256, store: false } as never;
+    const send = (f: typeof fetch, timeoutMs = 1_000) => responsesLabelTransport(env, f)!.send(body, { idempotencyKey: "wgl_example", timeoutMs });
+    const providerError = { error: { type: "invalid_request_error", code: "invalid_value" } };
+    for (const status of [409, 429, 500, 503, 302])
+      expect({ status, result: await send(respond(status, providerError)) }).toEqual({ status, result: { kind: "unknown", providerRef: "req_example" } });
+    expect(await send(respond(400, providerError))).toEqual({ kind: "not_processed", providerRef: "req_example" });
+    expect(await send(respond(401, providerError))).toEqual({ kind: "not_processed", providerRef: "req_example" });
+    expect(await send(respond(400, { message: "not the provider's error object" }))).toEqual({ kind: "unknown", providerRef: "req_example" });
+    const hang = ((_u: unknown, init: RequestInit) => new Promise((_, reject) =>
+      init.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))))) as unknown as typeof fetch;
+    const started = Date.now();
+    expect(await send(hang, 50)).toEqual({ kind: "unknown", providerRef: null });
+    expect(Date.now() - started).toBeLessThan(5_000);
+    const lostAck = (async () => { throw new TypeError("socket hang up"); }) as unknown as typeof fetch;
+    expect(await send(lostAck)).toEqual({ kind: "unknown", providerRef: null });
+    const truncated = (async () => new Response("{\"id\":\"resp_x\",", { status: 200 })) as unknown as typeof fetch;
+    expect(await send(truncated)).toEqual({ kind: "unknown", providerRef: null });
+
+    // Through the labeller: an unknown outcome stays charged and the migration down refuses while it exists.
+    await publishV2(db, "snap-unknown", [G2], []);
+    expect(await run(fakeTransport(() => ({ kind: "unknown", providerRef: "req_example_409" })))).toMatchObject({ failed: 1 });
+    expect(await reservations()).toEqual([{ status: "unknown", outcome: "unknown", calls: 1 }]);
+    await db.exec(`CREATE TABLE IF NOT EXISTS sessions.__96bulls_migrations(name text PRIMARY KEY, sha256 text NOT NULL);
+      INSERT INTO sessions.__96bulls_migrations VALUES ('upstream:20261208013000_work_group_labels_v2.sql',
+        '${new Bun.CryptoHasher("sha256").update(read("supabase/migrations/20261208013000_work_group_labels_v2.sql")).digest("hex")}')
+      ON CONFLICT (name) DO NOTHING`);
+    try {
+      await expect(db.exec(read("supabase/rollbacks/20261208013000_work_group_labels_v2.down.sql"))).rejects.toThrow("in flight or unknown");
+    } finally {
+      await db.exec("ROLLBACK").catch(() => undefined);
+      await db.exec("DROP TABLE sessions.__96bulls_migrations");
+    }
+    expect((await db.query("SELECT to_regclass('sessions.work_group_labels') IS NOT NULL AS kept")).rows).toEqual([{ kept: true }]);
+  });
+
+  test("unknown reconciliation: interrupted reservations become unknown; only an authoritative readback settles one", async () => {
+    await publishV2(db, "snap-rb", [G2], []);
+    const transport = fakeTransport(() => ({ kind: "unknown", providerRef: "req_example_lost" }));
+    await run(transport);
+    expect(await reservations()).toEqual([{ status: "unknown", outcome: "unknown", calls: 1 }]);
+    await db.exec("SET ROLE service_role");
+    try {
+      const deps = (readback: LabelTransport["readback"]): LabellerDeps => ({
+        store: sqlLabellerStore(db as never), transport: { send: transport.send, readback }, config: config(),
+        scrubber: activeScrubber(), now: () => new Date() });
+      const seen: unknown[] = [];
+      expect(await reconcileWorkspace(deps(async (ref) => { seen.push(ref); return { kind: "unresolved" }; }), { orgId: ORG, workspaceId: WS }))
+        .toEqual({ interrupted: 0, settled: 0 });
+      expect(seen).toEqual([{ requestId: expect.stringMatching(/^wgl_/u), providerRef: "req_example_lost" }]);
+      expect(await reconcileWorkspace(deps(async () => ({ kind: "completed", usage: { inputTokens: 700, outputTokens: 40 } })), { orgId: ORG, workspaceId: WS }))
+        .toEqual({ interrupted: 0, settled: 1 });
+    } finally { await db.exec("RESET ROLE"); }
+    expect((await db.query("SELECT status, input_tokens, output_tokens FROM sessions.work_group_label_reservations")).rows)
+      .toEqual([{ status: "settled", input_tokens: 700, output_tokens: 40 }]);
   });
 
   test("a group without any readable summary writes inputs_unavailable and makes no call", async () => {

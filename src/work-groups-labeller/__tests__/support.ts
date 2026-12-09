@@ -111,16 +111,32 @@ export async function asService<T>(db: PGlite, run: () => Promise<T>): Promise<T
   try { return await run(); } finally { await db.exec("RESET ROLE"); }
 }
 
+/**
+ * Publish a snapshot. Exact-only snapshots go through the production service_role publish_v2. Until option 3 ships,
+ * publish_v2 refuses semantic input, so a snapshot with semantic groups stands in for option 3's future publisher
+ * through the owner-only body (sessions.work_groups_publish_semantic_v1), which no role may call.
+ */
 export async function publishV2(db: PGlite, snapshotId: string, exact = [G1, G2], semantic: unknown[] = [S1]) {
   const page = {
     contract: "session-intel-work-groups/1", workspace: WS, snapshotId, asOf: new Date().toISOString(),
     sourceCoverage: [{ source: "synthetic", status: "complete", through: new Date().toISOString() }],
     groups: exact, nextCursor: null,
   };
+  const args = [ORG, WS, JSON.stringify(page), JSON.stringify(semantic)];
+  if (semantic.length > 0)
+    return (await db.query<{ id: string }>("SELECT sessions.work_groups_publish_semantic_v1($1,$2,$3::jsonb,$4::jsonb) AS id", args)).rows[0]!.id;
   return asService(db, async () => (await db.query<{ id: string }>(
-    "SELECT sessions.work_groups_publish_v2($1,$2,$3::jsonb,$4::jsonb) AS id",
-    [ORG, WS, JSON.stringify(page), JSON.stringify(semantic)],
-  )).rows[0]!.id);
+    "SELECT sessions.work_groups_publish_v2($1,$2,$3::jsonb,$4::jsonb) AS id", args)).rows[0]!.id);
+}
+
+/** The captured fence's per-member state for an audience, as the labeller passes it to the writer. */
+export async function memberState(db: PGlite, groupId: string, audience: unknown) {
+  return asService(db, async () => {
+    const fence = (await db.query<{ fence: any }>("SELECT sessions.work_group_label_fence_v1($1,$2,$3,$4::jsonb) AS fence",
+      [ORG, WS, groupId, JSON.stringify(audience)])).rows[0]!.fence;
+    return fence.members.map(({ source, sessionId, viewers, summaryVersion, summarySha256 }: any) =>
+      ({ source, sessionId, viewers, summaryVersion, summarySha256 }));
+  });
 }
 
 export async function pageV2(db: PGlite, viewer: string, snapshotId: string | null = null, after: string | null = null, limit = 50) {
@@ -154,13 +170,14 @@ export const reserveRequest = (requestId: string, groupId: string, audience: unk
 export async function writeTextLabel(db: PGlite, groupId: string, ids: string[], title: string, summary: string, requestId = `req-${groupId}-${ids.join("-")}`) {
   const audience = audienceOf(ids);
   const request = reserveRequest(requestId, groupId, audience);
+  const state = await memberState(db, groupId, audience);
   return asService(db, async () => {
     expect1((await db.query<{ r: string }>("SELECT sessions.work_group_label_reserve_v1($1,$2,$3::jsonb) AS r",
       [ORG, WS, JSON.stringify(request)])).rows[0]!.r, "reserved");
     expect1((await db.query<{ r: boolean }>("SELECT sessions.work_group_label_settle_v1($1,$2,$3,'settled',$4::jsonb,'labelled') AS r",
       [ORG, WS, requestId, JSON.stringify({ inputTokens: 1_500, outputTokens: 120, currencyMicros: 700 })])).rows[0]!.r, true);
     return (await db.query<{ r: boolean }>("SELECT sessions.work_group_labels_write_v1($1,$2,$3::jsonb) AS r", [ORG, WS, JSON.stringify({
-      groupId, audienceHash: request.audienceHash, audience, inputVersions: inputVersions(ids),
+      groupId, memberState: state, audienceHash: request.audienceHash, audience, inputVersions: inputVersions(ids),
       inputsFingerprint: request.inputsFingerprint, outcome: "labelled", title, summary, model: "example-model",
       promptVersion: "wg-label/1", schemaVersion: "wg-label-out/1", scrubRuleset: "relayhistory-scrub", scrubVersion: 1, requestId,
     })])).rows[0]!.r;
