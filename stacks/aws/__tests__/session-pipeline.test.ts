@@ -568,6 +568,25 @@ describe("session pipeline: deploy plan contract", () => {
     expect(permission.id).toBe("session-search-jobs-permission");
     expect(permission.props).toEqual({action:"lambda:InvokeFunction",functionName:p.function,principal:"events.amazonaws.com",sourceArn:"exact-search-jobs-rule",sourceAccount:ACCOUNT});
   });
+  // Configuration coexistence only: the stack accepts and renders both features together. It does not run them.
+  it("search debounce and search jobs with evidence catch-up validate and render together",()=>{
+    const both={searchIndex:true,searchDebounceSeconds:300,searchJobs:{enabled:true,claim:7,evidenceCatchUp:true,evidenceCatchUpLimit:50},schedules:{searchJobs:true as const}};
+    expect(refusedBy(both)).toBe("");
+    const env=envOf(both);
+    expect(env).toMatchObject({SEARCH_INDEX_DEBOUNCE_SECONDS:"300",SEARCH_JOBS_ENABLED:"1",SEARCH_JOBS_CLAIM:"7",SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED:"true",SEARCH_JOBS_EVIDENCE_CATCH_UP_LIMIT:"50"});
+    expect(searchJobsScheduleProps({names:p,functionArn:"fn",p:both,tags:{}}).state).toBe("ENABLED");
+    // Each alone is unchanged by the other: debounce without search jobs renders no search-jobs key and leaves the rule off;
+    // a declared-off search-jobs component beside the debounce renders the strict off pair and no claim or limit.
+    const debounceOnly=envOf({searchIndex:true,searchDebounceSeconds:300});
+    expect(debounceOnly.SEARCH_INDEX_DEBOUNCE_SECONDS).toBe("300");
+    for(const k of ["SEARCH_JOBS_ENABLED","SEARCH_JOBS_CLAIM","SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED","SEARCH_JOBS_EVIDENCE_CATCH_UP_LIMIT"])
+      expect(Object.hasOwn(debounceOnly,k)).toBe(false);
+    expect(searchJobsScheduleProps({names:p,functionArn:"fn",p:{searchIndex:true,searchDebounceSeconds:300},tags:{}}).state).toBe("DISABLED");
+    const declaredOff=envOf({searchIndex:true,searchDebounceSeconds:300,searchJobs:{enabled:false}});
+    expect(declaredOff).toMatchObject({SEARCH_INDEX_DEBOUNCE_SECONDS:"300",SEARCH_JOBS_ENABLED:"0",SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED:"false"});
+    expect(Object.hasOwn(declaredOff,"SEARCH_JOBS_CLAIM")).toBe(false);
+    expect(Object.hasOwn(declaredOff,"SEARCH_JOBS_EVIDENCE_CATCH_UP_LIMIT")).toBe(false);
+  });
   it("search-jobs phase keeps permission create-only and refuses mixed schedules and unrelated changes",()=>{
     const creates=Object.fromEntries(SESSION_SEARCH_JOBS_RESOURCES.map(r=>[r,"create"]));
     expect(check(plan(creates,withSearchJobs))).toBe("session search jobs rollout");
