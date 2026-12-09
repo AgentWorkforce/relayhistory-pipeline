@@ -259,7 +259,7 @@ export function coalesceIdentity(message: StageMessage):
  * workspace, $5 harness, $6 session, $7 machine, $8 revision, $9 manifest key.
  *
  * - `stored`: this key's jobs that were never delivered and are claimable now:
- *   not dead-lettered, no attempt counted, and visible_at <= now(), i.e.
+ *   not dead-lettered, no attempt counted, and visible_at <= statement_timestamp(), i.e.
  *   unleased and due, or under a lease that has expired (a claim that never
  *   started). A job under a live lease (a consumer's claim, or an age-out pass
  *   holding it), a delayed send not yet due, or one retrying after a delivery
@@ -294,6 +294,12 @@ export function coalesceIdentity(message: StageMessage):
  *   claim: its start and settle match on the job id, which no longer exists.
  * - no eligible job: the message is inserted, exactly as the plain INSERT would.
  *
+ * "Now" is statement_timestamp(), not now(): now() is this transaction's start,
+ * which can precede the start (and so the visible_at) of a producer that
+ * committed while this one waited for the session lock; that due job would
+ * then look not yet due and a second pending job would be inserted. The
+ * statement starts after the lock is granted, so after any such commit.
+ *
  * No row lock (FOR UPDATE would need UPDATE privilege): producers are serialized
  * by the advisory lock, consumers and age-out by the DELETE's re-check. The
  * statement needs exactly SELECT, INSERT and DELETE on the table
@@ -306,7 +312,7 @@ function coalesceSql(jobs: string) {
             WHERE stage = $2 AND org_id = $3 AND workspace_id = $4
               AND session_id = $6 AND machine_id = $7
               AND NOT dlq AND attempts = 0
-              AND visible_at <= now()
+              AND visible_at <= statement_timestamp()
          ), keyed AS (
            SELECT id, visible_at,
                   CASE WHEN jsonb_typeof(message->'revision') = 'number'
@@ -355,7 +361,7 @@ function coalesceSql(jobs: string) {
            DELETE FROM ${jobs} AS j USING chosen
             WHERE j.id = chosen.id
               AND NOT j.dlq AND j.attempts = 0
-              AND j.visible_at <= now()
+              AND j.visible_at <= statement_timestamp()
            RETURNING chosen.refresh, chosen.visible_at, j.message
          ), inserted AS (
            INSERT INTO ${jobs} (stage, work_key, trace_id, org_id, workspace_id,

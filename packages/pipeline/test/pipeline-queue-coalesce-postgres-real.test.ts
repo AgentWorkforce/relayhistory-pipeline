@@ -425,6 +425,29 @@ if (!url) {
       }
     }, 60_000);
 
+    it("a producer whose transaction began before another producer's committed job still sees that job as due (one pending job)", async () => {
+      const { pool, transact, dispose } = await disposable();
+      try {
+        // B's transaction starts first, so its now() is earlier than A's; A then publishes and commits.
+        const b = await pool.connect();
+        try {
+          await b.query("BEGIN");
+          await b.query("SELECT now()");
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          await send(transact, summary("summary-short", 4));
+          // B's coalescing send for a newer revision must replace A's due job, not insert a second pending one.
+          const tx: SqlExecutor = { query: async (text, params) => ({ rows: (await b.query(text, params as unknown[])).rows }) };
+          await postgresPipelineQueue(tx, { coalesceSummaries: true }).send(summary("summary-short", 5));
+          await b.query("COMMIT");
+        } finally {
+          b.release();
+        }
+        expect((await jobsNow(pool)).map((r) => [r.revision, r.due])).toEqual([[5, true]]);
+      } finally {
+        await dispose();
+      }
+    }, 60_000);
+
     it("off: the same 8 parallel producers insert one job each, as today", async () => {
       const { pool, transact, dispose } = await disposable();
       try {
