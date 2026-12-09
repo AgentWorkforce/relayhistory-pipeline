@@ -10,7 +10,7 @@ Inputs to this design:
   optional fields in contract `session-intel-work-groups/2`. Model use is capped and off by default per workspace.
 - **Semantic membership (option 3):** owned exclusively by work-groups-lead in
   `docs/design/work-groups-v2-semantic-suggestions.md` on `review/work-groups-lead-semantic-suggestions` @
-  `7efea48392d05f98d14a4654dd5ca32d499be78d` (tree `32be93da`). That covers candidate formation, membership, confidence, stable ids
+  `a3801654b24f666eb4e1c0865a4396e25d7ebe0c` (tree `c9f8090e`). That covers candidate formation, membership, confidence, stable ids
   and lineage. Part B below defines only the shared interface; section C records how the two drafts were
   reconciled.
 
@@ -120,11 +120,20 @@ Rules:
 - **Erasure.** Generated text is derived data. Session erase and user erase must delete, in the same transaction,
   every label and snapshot label whose `audience` contains the erased session. This needs a hook in the erase
   functions, owned by the erase owners. Labels stay off until that hook lands.
-- **Model inputs (scrubbed only).** Per member: an opaque key `m1..mN`, the role enum, and `short_summary` with
-  scrub provenance present, after control-character refusal and NFC normalisation, capped at 512 code points (the
-  same cap as option 3). Nothing else is sent: no task titles, session ids, user, org or workspace ids, emails,
-  file paths or transcripts. A member without a readable summary is omitted from the inputs. If none remain, the
-  result is `inputs_unavailable`.
+- **Local fence, allowlisted provider body.** The scope/fence envelope stays local and is used only for authorization,
+  accounting, fencing, cache and readback. It holds org, workspace, audience key, candidate generation, authorization
+  revision, erase generation, controls, summary-evidence digest, approved model alias, request id and inputs
+  fingerprint, and it is never serialized into a provider request. The provider body (`buildLabelRequest`,
+  `src/shared/work-groups/label-request.ts`) carries only the following: the pinned provider model, the fixed
+  instructions, the strict output schema, `max_output_tokens`, `store: false`, and one user message
+  `{promptVersion, schemaVersion, inputsFingerprint, members: [{alias, role, summary}]}`.
+- **Fresh request-only aliases.** Each member alias is a fresh random value (`a_<16 hex>`), generated per request
+  and held only in the local request map. It is never derived from source, session id, order, tenant or another
+  request. `summary` is `short_summary` with scrub provenance present, after control-character refusal and NFC
+  normalisation, capped at 512 code points (the same cap as option 3). Nothing else is sent: no task titles,
+  session, user, org or workspace ids, emails, file paths or transcripts. A member without a readable summary is
+  omitted from the inputs. If none remain, the result is `inputs_unavailable`. Fixture (f) is the exact serialized
+  body.
 - **`inputsFingerprint`** (both lanes use this definition) is `"sha256:" + hex(sha256(JCS(F)))`, where F is:
 
   ```text
@@ -142,6 +151,11 @@ Rules:
   retrieval. A single retry is allowed only when the first request is known not to have been processed, and it
   counts against the caps. A variant is regenerated only when its fingerprint changes, after inputs have been quiet
   for 10 minutes, at least 30 minutes after its last call, and at most 12 times per day.
+- **Final pre-send recheck.** `submitLabelRequest` awaits every batch, budget-reservation and throttle wait first.
+  It then re-reads the fence: controls, candidate generation, authorization revision, erase generation, summary
+  evidence and model alias. This recheck is the last local step, with nothing awaited between it and the send. Any
+  change sends nothing (`presend_stale`), and a reservation is released only when the request is proved unsent
+  (fixture (h)).
 - **Freshness.** `generation.expiresAt = generatedAt + 24 h`. If the fingerprint changes and no newer label exists
   yet, the old text is served with `state: stale`, but only while the audience still matches and before
   `expiresAt`. After that the fallback applies (`expired`). A failed regeneration never extends `expiresAt`.
@@ -157,7 +171,8 @@ Rules:
   `{inputsFingerprint: string, title: string ≤80, summary: string ≤600}`. The echoed fingerprint must equal the
   request's. There is no membership field.
 - **Validation** (zod, before storing). It rejects any of the following: unknown keys, control characters, URLs,
-  addresses, code blocks, markdown or HTML links, `m<N>` keys or identifiers not in the request, a title shorter
+  addresses, code blocks, markdown or HTML links, any alias-shaped token or digest material, **any supplied member
+  alias echoed in the title or summary** (a valid request field is still not display content), a title shorter
   than 3 characters, a summary shorter than 20 characters, or a normalised summary that starts with the normalised
   title. The title and summary must be distinct.
 - **Output scrub.** The existing relayscrubber engine runs at the reader-max ruleset (`readerMaxRuleset`, as in
@@ -305,7 +320,7 @@ thresholds, lineage, semantic storage and semantic visibility reduction are all 
     kind: "explicit" | "semantic";
     candidateFingerprint: string | null;   // option 3's, semantic only
     audience: { source: string; sessionId: string }[];  // one visible set A(u), fixed
-    inputs: { key: `m${number}`; source: string; sessionId: string;
+    inputs: { source: string; sessionId: string;   // local only; the provider sees a fresh alias instead
               role: "owner" | "contributor" | "unknown";
               summary: { text: string; version: string; sha256: string; scrubRuleset: string; scrubVersion: number } }[]; // 1..12
     inputsFingerprint: string;             // A2 definition
@@ -315,14 +330,18 @@ thresholds, lineage, semantic storage and semantic visibility reduction are all 
         generation: { model: string; promptVersion: string; schemaVersion: string; inputsFingerprint: string;
                       inputMemberCount: number; generatedAt: string; expiresAt: string } }
     | { status: "unlabelled"; groupId: string; audienceHash: string; inputsFingerprint: string;
-        reason: "labels_off" | "budget" | "model_failed" | "unsafe_output" | "inputs_unavailable" };
+        reason: "labels_off" | "budget" | "model_failed" | "unsafe_output" | "inputs_unavailable" | "presend_stale" };
   ```
+
+  This is the boundary as written for the design. The provider-facing half is code: `buildLabelRequest`,
+  `validateLabelOutput` and `submitLabelRequest` in `src/shared/work-groups/label-request.ts`. The local fence
+  (`labelFenceSchema`) is never part of the body.
 
   **Failure modes.** Any `unlabelled` result, or a labeller that is disabled, absent or down, leaves the group
   exactly as option 3 or the v1 producer published it, with the optional label keys absent. A semantic group stays
   valid without a title. The labeller cannot cause a group to be dropped, delayed or changed.
 
-## C. Reconciliation with option 3 (`7efea483`, tree `32be93da`)
+## C. Reconciliation with option 3 (`a3801654`, tree `c9f8090e`)
 
 | Topic | Resolution |
 |---|---|
@@ -340,146 +359,50 @@ thresholds, lineage, semantic storage and semantic visibility reduction are all 
 | Atomic publisher ownership | HoopDb/migration owners own `work_groups_publish_v2`, its definer boundary, invariants and migration. Work Groups owns semantic/lineage validation inputs; this lane owns label validation inputs; reader owners own projection. There is one transaction and no separately committed semantic/label part. |
 | Partial semantic visibility | Omit the whole semantic group and every derived field. Never filter or recompute it. Exact-group visibility remains unchanged. |
 
-## Draft schema (not wired)
+## Schema (phase 1: source only, not wired)
 
-```ts
-import { z } from "zod";
-import { workGroupEvidenceSchema, workGroupMemberSchema, workGroupSchema, workGroupsPageSchema } from "./index.ts";
+The schema is code. `src/shared/work-groups/v2.ts` is authoritative; this section only summarises it. Nothing reads
+it yet: no route, reader, producer or migration.
 
-export const WORK_GROUPS_CONTRACT_V2 = "session-intel-work-groups/2";
-const id = z.string().min(1);
-const time = z.iso.datetime();
-const sha = z.string().regex(/^sha256:[0-9a-f]{64}$/u);
-const session = z.strictObject({ source: id, sessionId: id });
-const score = z.strictObject({ score: z.number().min(0).max(1), version: id });
+- `WORK_GROUPS_CONTRACT_V2 = "session-intel-work-groups/2"`. The page is the v1 page plus `labels: {state}`, with a
+  `contract` literal.
+- `exactWorkGroupV2Schema` is the v1 group with `kind: "explicit"`, plus the optional non-null label keys and an
+  optional member `membershipOrigin: spawn | task_title`, which must match that member's evidence kind. A v1 exact
+  group therefore parses unchanged.
+- `semanticWorkGroupV2Schema`:
+  - `kind: "semantic"`, id `wg_semantic_*`, and no legacy `summary` key.
+  - 2 to 12 members, each with `membershipOrigin: "semantic"`, `confidence: {score, version}` and its own
+    `recorded_summary` evidence.
+  - Group `confidence` and `freshness`. Empty owner, edges, decisions and PRs, and an unknown outcome.
+  - `titleSource` may only be `model`. `memberCount` must equal the number of members (served whole).
+- Page refinement: `title` and `titleSource` travel together; `generation` is present exactly when model text is;
+  `labelFallback` appears only without model text; and the summary must not start with the title.
+- `workGroupsClientPageSchema` discriminates on `contract` and accepts either v1 or v2.
+- `src/shared/work-groups/index.ts` (v1) is untouched.
 
-const label = {
-  title: z.string().min(1).max(80).optional(),
-  titleSource: z.enum(["model", "task_title", "spawn_root"]).optional(),
-  generatedSummary: z.strictObject({ text: z.string().min(1).max(600) }).optional(),
-  generation: z.strictObject({
-    model: id, promptVersion: id, schemaVersion: id, inputsFingerprint: sha,
-    inputMemberCount: z.int().positive(), generatedAt: time, expiresAt: time, state: z.enum(["fresh", "stale"]),
-  }).optional(),
-  labelFallback: z.enum(["labels_off", "pending", "model_failed", "unsafe_output", "budget", "expired",
-    "inputs_unavailable"]).optional(),
-};
-export const recordedSummaryEvidenceSchema = z.strictObject({
-  kind: z.literal("recorded_summary"), session, summaryVersion: time, summarySha256: sha, candidateFingerprint: sha,
-});
-const exactMember = workGroupMemberSchema.extend({ membershipOrigin: z.enum(["spawn", "task_title"]) });
-const semanticMember = workGroupMemberSchema.extend({
-  role: z.literal("unknown"),
-  membershipEvidence: z.array(recordedSummaryEvidenceSchema).min(1),
-  membershipOrigin: z.literal("semantic"), confidence: score,
-});
-export const exactGroupV2Schema = workGroupSchema.extend({
-  kind: z.literal("explicit"), ...label, members: z.array(exactMember).min(1),
-});
-export const semanticGroupV2Schema = workGroupSchema.omit({ summary: true }).extend({
-  id: z.string().regex(/^wg_semantic_[A-Za-z0-9_-]{1,200}$/u), kind: z.literal("semantic"),
-  evidence: z.array(recordedSummaryEvidenceSchema).min(1),
-  ownerSessions: z.array(session).max(0), edges: z.array(z.never()).max(0),
-  decisions: z.array(z.never()).max(0), pullRequests: z.array(z.never()).max(0),
-  outcome: z.strictObject({ state: z.literal("unknown"), reason: z.null(), evidence: z.array(workGroupEvidenceSchema).max(0) }),
-  confidence: score, freshness: z.strictObject({ through: time, generatedAt: time, expiresAt: time }),
-  ...label, titleSource: z.literal("model").optional(), members: z.array(semanticMember).min(2).max(12),
-});
-const norm = (s: string) => s.normalize("NFKC").toLowerCase().replace(/\s+/gu, " ").trim();
-export const workGroupsPageV2Schema = workGroupsPageSchema.extend({
-  contract: z.literal(WORK_GROUPS_CONTRACT_V2),
-  labels: z.strictObject({ state: z.enum(["on", "off"]) }),
-  groups: z.array(z.discriminatedUnion("kind", [exactGroupV2Schema, semanticGroupV2Schema])),
-}).superRefine((page, ctx) => page.groups.forEach((g, i) => {
-  const fail = (message: string) => ctx.addIssue({ code: "custom", path: ["groups", i], message });
-  if ((g.title === undefined) !== (g.titleSource === undefined)) fail("title and titleSource travel together");
-  const model = g.titleSource === "model" || g.generatedSummary !== undefined;
-  if (model !== (g.generation !== undefined)) fail("generation present exactly when model text is served");
-  if (model && g.labelFallback !== undefined) fail("fallback only without model text");
-  if (g.title && g.generatedSummary && norm(g.generatedSummary.text).startsWith(norm(g.title)))
-    fail("summary must be distinct from title");
-}));
-/** A v2 client accepts either contract (old-server fallback). */
-export const workGroupsClientPageSchema = z.discriminatedUnion("contract", [workGroupsPageV2Schema, workGroupsPageSchema]);
-```
+## Fixtures (phase 1, `src/shared/work-groups/fixtures/`, synthetic ids only)
 
-`.extend` must keep `strictObject` strictness, and the discriminated union must accept refined pages. Phase 1
-proves both in `contract.test.ts`.
+All of them are tested in `src/shared/work-groups/__tests__/contract-v2.test.ts`. Page fixtures are the exact
+canonical JSON a v2 reader would return: two-space indent and a trailing newline. Label keys are absent unless a
+fixture is specifically a labelled one, and fallback text never equals generated text.
 
-## Fixtures (drafts; phase 1 moves them to `src/shared/work-groups/fixtures/v2-*.json` with synthetic ids)
-
-Only the differing keys are shown. Option 3 adds an ungrouped-session case and a multi-group page.
-
-**(a) Exact group with a distinct model title and summary:**
-
-```json
-{ "id": "wg_explicit_spawn_0f…", "kind": "explicit", "summary": null, "memberCount": 3,
-  "title": "AWS migration", "titleSource": "model",
-  "generatedSummary": { "text": "Moving the pipeline buckets and workers to the new account; bucket policy done, worker cutover in progress." },
-  "generation": { "model": "example-model", "promptVersion": "wg-label/1", "schemaVersion": "wg-label-out/1",
-    "inputsFingerprint": "sha256:<64 hex>", "inputMemberCount": 3,
-    "generatedAt": "2000-01-01T00:00:00Z", "expiresAt": "2000-01-02T00:00:00Z", "state": "fresh" } }
-```
-
-**(b) Old-server fallback.** `GET …/work-groups?contract=2` returns `501 {"reason":"param_contract"}`. The client
-retries without the parameter and receives an unchanged v1 page, for example
-`src/shared/work-groups/fixtures/page-one.json`. It parses through `workGroupsClientPageSchema` and renders the
-title as `summary`, else the owner's task title, else the fixed label.
-
-**(c) Revoked membership.** The viewer lost contributor B. The stored variant's audience is {A, B} and the visible
-set is {A}, so they differ and the model text is withheld:
-
-```json
-{ "id": "wg_explicit_spawn_0f…", "kind": "explicit", "summary": null, "memberCount": 1,
-  "title": "Migrate storage buckets", "titleSource": "spawn_root", "labelFallback": "pending" }
-```
-
-The title here is owner A's own task title.
-
-**(d) Semantic group, labelled.** This matches option 3's pinned producer-to-reader/desktop fixture
-(`7efea483`, acceptance gates). Two visible synthetic sessions in one workspace have **different task titles** and
-related scrubbed short summaries. The exact spawn and title rules leave them ungrouped, and option 3 emits one
-semantic group. The membership keys (`id`, `confidence`, `freshness`, `evidence`, members) come from option 3; the
-label keys come from option 2. The labeller ran on the full audience {a, b}.
-
-```json
-{ "id": "wg_semantic_01example", "kind": "semantic", "memberCount": 2,
-  "confidence": { "score": 0.83, "version": "semantic-suggestions/1" },
-  "freshness": { "through": "2000-01-01T00:00:00Z", "generatedAt": "2000-01-01T00:05:00Z", "expiresAt": "2000-01-02T00:05:00Z" },
-  "evidence": [
-    { "kind": "recorded_summary", "session": { "source": "synthetic", "sessionId": "session-a" },
-      "summaryVersion": "1999-12-31T23:50:00Z", "summarySha256": "sha256:<64 hex>", "candidateFingerprint": "sha256:<64 hex>" },
-    { "kind": "recorded_summary", "session": { "source": "synthetic", "sessionId": "session-b" },
-      "summaryVersion": "1999-12-31T23:55:00Z", "summarySha256": "sha256:<64 hex>", "candidateFingerprint": "sha256:<64 hex>" }],
-  "members": [
-    { "session": { "source": "synthetic", "sessionId": "session-a" }, "role": "unknown",
-      "membershipOrigin": "semantic", "confidence": { "score": 0.91, "version": "semantic-suggestions/1" },
-      "membershipEvidence": [{ "kind": "recorded_summary", "…": "session-a item above" }] },
-    { "session": { "source": "synthetic", "sessionId": "session-b" }, "role": "unknown",
-      "membershipOrigin": "semantic", "confidence": { "score": 0.83, "version": "semantic-suggestions/1" },
-      "membershipEvidence": [{ "kind": "recorded_summary", "…": "session-b item above" }] }],
-  "ownerSessions": [], "edges": [], "decisions": [], "pullRequests": [], "state": "unknown",
-  "outcome": { "state": "unknown", "reason": null, "evidence": [] },
-  "title": "AWS account migration", "titleSource": "model",
-  "generatedSummary": { "text": "Related sessions moving the service and data plane to the new account." },
-  "generation": { "model": "example-model", "promptVersion": "wg-label/1", "schemaVersion": "wg-label-out/1",
-    "inputsFingerprint": "sha256:<64 hex>", "inputMemberCount": 2,
-    "generatedAt": "2000-01-01T00:06:00Z", "expiresAt": "2000-01-02T00:06:00Z", "state": "fresh" } }
-```
-
-The same group unlabelled (labeller off or failed) is byte-identical to the above except that `title`,
-`titleSource`, `generatedSummary` and `generation` are absent, and it is still valid. An **expired** semantic group
-(`freshness.expiresAt` in the past) is omitted by the server and suppressed by the client.
-
-**(e) Reduced visibility of (d).** The viewer can see session-a but not session-b. `page_v2` omits the complete
-semantic group, including membership, label, score, count, freshness and lineage-derived fields. It does not emit a
-one-member projection or `labelFallback`. Exact groups in the same page stay byte-identical. The result is also
-byte-identical to the authorized fixture in which hidden session-b never existed, so b cannot act as a graph bridge
-or be inferred from a changed visible count, confidence, cursor or fallback reason.
+| File | Case |
+|---|---|
+| `v2-a-exact-labelled.json` | (a) A spawn group with a distinct model title and summary, full audience. |
+| `v2-b-old-server-fallback.json` | (b) `?contract=2` gets `501` `param_contract` from today's route; the retry decodes v1 `page-one.json`. The test runs the real route. |
+| `v2-c-revoked-member.json` | (c) Same group id as (a). The viewer lost `session-helper`: the full-audience label is not served. The title is the deterministic `spawn_root` with `labelFallback: pending`, and no trace of the hidden session remains. |
+| `v2-d-semantic-inputs.json` | Option 3 producer inputs. `session-a` and `session-b` have different task titles; `session-c` and `session-d` share one; `session-e` stays ungrouped. |
+| `v2-d-semantic-shared.json` | (d) The canonical generated snapshot for that case: one exact task-title group and one semantic group, labeller off, **no label keys**. |
+| `v2-d-semantic-labelled.json` | The same snapshot with the labeller on. Only the semantic group gains model text, and its id and membership are byte-identical. |
+| `v2-e-semantic-reduced-visibility.json` | (e) The same snapshot for a viewer without `session-b`. The whole semantic group is omitted, and the exact group is byte-identical. |
+| `v2-f-label-provider-request.json` | (f) The local fence and inputs, plus the exact serialized provider body: allowlisted keys only, no tenant, session or fence values, fresh aliases. |
+| `v2-g-label-alias-echo.json` | (g) Outputs echoing a valid supplied alias in the title or summary are refused (`unsafe_output`). The semantic group stays unlabelled. |
+| `v2-h-presend-stale.json` | (h) Each fence change during the admission wait (revocation, erase, controls, summary, model alias, candidate generation) sends nothing. |
 
 ## Rollout, gates and owners
 
-1. **Contract and fixtures.** v2 zod lands in `src/shared/work-groups/` with fixtures (a) to (e) and contract tests.
+1. **Contract and fixtures** (source only, in this branch). The v2 zod and the label request boundary land in
+   `src/shared/work-groups/`, with fixtures (a) to (h) and contract tests.
    The route is not wired. Desktop builds "By thread" against v1 plus the v2 fixtures.
 2. **Schema and reader dark.** The migration, `page_v2` and `?contract=2` sit behind
    `READ_API_WORK_GROUPS_V2_ENABLED` (default off), with deterministic titles only.
@@ -541,7 +464,7 @@ Owners:
 - **Compatibility.** The v1 route, reader, publisher and tables are untouched. v2 data lives beside them. An old
   server rejects `contract=2` through the existing 501 path.
 - **Negative tests to require.** Revoked member; deleted member; a label past `expiresAt`; scrub-altered output; a
-  mismatched fingerprint echo; a title equal to the summary; an `m<N>` echo; a cap exhausted mid-tick; a
+  mismatched fingerprint echo; a title equal to the summary; an echoed supplied alias; a cap exhausted mid-tick; a
   tenant-mismatched input; a v2 cursor sent to v1; a labeller failure leaving the semantic membership
   byte-identical.
 
@@ -552,7 +475,7 @@ Owners:
   handoff `256322341810991104` (negotiation, text-independent ids, visibility before generation plus revocation,
   provenance in the payload, fixtures).
 - **Alignment with option 3.** Kind, membership origin, confidence, freshness, evidence, fingerprint naming,
-  legacy-summary absence, atomic publish ownership and all-or-nothing semantic visibility match `7efea483` as
+  legacy-summary absence, atomic publish ownership and all-or-nothing semantic visibility match `a3801654` as
   recorded in section C. The four interface decisions are resolved.
 - **Architecture.** The producer stays deterministic. The model lives in a separate default-off worker that copies
   the session-brief and bob-costas patterns. Semantic publication and cursors additionally bind option 3's

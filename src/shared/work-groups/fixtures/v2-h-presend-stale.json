@@ -1,0 +1,76 @@
+{
+  "description": "Each case changes one fence value during the batch/budget/throttle wait. The recheck after the wait is the final step; nothing is sent.",
+  "captured": {
+    "orgId": "example-org",
+    "workspaceId": "example-workspace",
+    "audienceKey": "sha256:ea696233e414a4c693e91b00586ed4b7d95f49e9da6f860738a343a0bd1d2198",
+    "candidateGeneration": "example-candidate-generation-7",
+    "authorizationRevision": "example-authorization-revision-3",
+    "eraseGeneration": "example-erase-generation-2",
+    "controls": {
+      "workGroups": true,
+      "workGroupLabels": true
+    },
+    "summaryEvidence": "sha256:0d84d8f05c9c44616e99bbf26d21785dfca483be6421e824aa92a8ea2be922ef",
+    "modelAlias": "example-label-alias",
+    "requestId": "example-request-1",
+    "inputsFingerprint": "sha256:ae48f2274dcc836816e41a5a603b01d24a6b45eef085bcc88193295e3c6fe9b8"
+  },
+  "staleCases": [
+    {
+      "name": "authorization revoked",
+      "change": {
+        "authorizationRevision": "example-authorization-revision-4"
+      }
+    },
+    {
+      "name": "erase generation advanced",
+      "change": {
+        "eraseGeneration": "example-erase-generation-3"
+      }
+    },
+    {
+      "name": "labels control disabled",
+      "change": {
+        "controls": {
+          "workGroups": true,
+          "workGroupLabels": false
+        }
+      }
+    },
+    {
+      "name": "work groups control disabled",
+      "change": {
+        "controls": {
+          "workGroups": false,
+          "workGroupLabels": true
+        }
+      }
+    },
+    {
+      "name": "member summary changed",
+      "change": {
+        "summaryEvidence": "sha256:e417302d44df52bc351e17e4f76f6d8f51fdfd071238b5057a5e3f46420756a5"
+      }
+    },
+    {
+      "name": "model alias changed",
+      "change": {
+        "modelAlias": "example-label-alias-2"
+      }
+    },
+    {
+      "name": "candidate generation advanced",
+      "change": {
+        "candidateGeneration": "example-candidate-generation-8"
+      }
+    }
+  ],
+  "expected": {
+    "requestsSent": 0,
+    "result": {
+      "sent": false,
+      "reason": "presend_stale"
+    }
+  }
+}

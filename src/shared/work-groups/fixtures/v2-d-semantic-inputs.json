@@ -1,0 +1,63 @@
+{
+  "description": "Synthetic producer inputs for v2-d-semantic-shared.json (option 3 cross-title case).",
+  "workspace": "example-workspace",
+  "sessions": [
+    {
+      "session": {
+        "source": "synthetic",
+        "sessionId": "session-a"
+      },
+      "taskTitle": "Move bucket policy",
+      "shortSummary": "Updated the storage bucket policy for the new account and verified read access."
+    },
+    {
+      "session": {
+        "source": "synthetic",
+        "sessionId": "session-b"
+      },
+      "taskTitle": "Cut over workers",
+      "shortSummary": "Moved the background workers to the new account and drained the old queue."
+    },
+    {
+      "session": {
+        "source": "synthetic",
+        "sessionId": "session-c"
+      },
+      "taskTitle": "Rotate CI tokens",
+      "shortSummary": "Rotated the CI deploy token and updated the pipeline secret reference."
+    },
+    {
+      "session": {
+        "source": "synthetic",
+        "sessionId": "session-d"
+      },
+      "taskTitle": "Rotate CI tokens",
+      "shortSummary": "Revoked the previous CI token after the rotation was verified."
+    },
+    {
+      "session": {
+        "source": "synthetic",
+        "sessionId": "session-e"
+      },
+      "taskTitle": "Fix flaky clock test",
+      "shortSummary": "Stabilised a timing-dependent unit test by injecting a fixed clock."
+    }
+  ],
+  "expected": {
+    "exactGroups": [
+      "wg_explicit_task_b9d6e9486e7f9b2cd5e2506074918963"
+    ],
+    "semanticGroups": [
+      {
+        "id": "wg_semantic_01example",
+        "members": [
+          "session-a",
+          "session-b"
+        ]
+      }
+    ],
+    "ungrouped": [
+      "session-e"
+    ]
+  }
+}

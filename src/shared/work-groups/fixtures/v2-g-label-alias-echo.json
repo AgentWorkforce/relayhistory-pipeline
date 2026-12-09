@@ -1,0 +1,25 @@
+{
+  "description": "Echoing a supplied alias is refused as unsafe_output even though the alias was a valid request field.",
+  "request": "v2-f-label-provider-request.json",
+  "refusedOutputs": [
+    {
+      "inputsFingerprint": "sha256:ae48f2274dcc836816e41a5a603b01d24a6b45eef085bcc88193295e3c6fe9b8",
+      "title": "Account migration a_3f9c2e71b04d8a65",
+      "summary": "Two related sessions moving the service and its data plane to a new account."
+    },
+    {
+      "inputsFingerprint": "sha256:ae48f2274dcc836816e41a5a603b01d24a6b45eef085bcc88193295e3c6fe9b8",
+      "title": "Account migration",
+      "summary": "Session a_b81d0c47e92f3a16 moved the workers while another session updated the bucket policy."
+    }
+  ],
+  "acceptedOutput": {
+    "inputsFingerprint": "sha256:ae48f2274dcc836816e41a5a603b01d24a6b45eef085bcc88193295e3c6fe9b8",
+    "title": "Account migration",
+    "summary": "Two related sessions moving the service and its data plane to a new account."
+  },
+  "expected": {
+    "reason": "unsafe_output",
+    "groupAfterRefusal": "v2-d-semantic-shared.json, unchanged and unlabelled"
+  }
+}

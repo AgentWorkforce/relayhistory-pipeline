@@ -1,0 +1,138 @@
+{
+  "contract": "session-intel-work-groups/2",
+  "workspace": "example-workspace",
+  "snapshotId": "example-v2-snapshot-c",
+  "asOf": "2000-01-01T00:20:00Z",
+  "sourceCoverage": [
+    {
+      "source": "synthetic",
+      "status": "complete",
+      "through": "2000-01-01T00:20:00Z"
+    }
+  ],
+  "labels": {
+    "state": "on"
+  },
+  "groups": [
+    {
+      "id": "wg_explicit_spawn_fb11b03e57a56dcda80923bec5da94b3",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-owner"
+          },
+          "eventId": "example-spawn-event-1",
+          "observedAt": "2000-01-01T00:01:00Z",
+          "kind": "spawn"
+        },
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-owner"
+          },
+          "eventId": "example-spawn-event-2",
+          "observedAt": "2000-01-01T00:02:00Z",
+          "kind": "spawn"
+        }
+      ],
+      "summary": null,
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [
+        {
+          "source": "synthetic",
+          "sessionId": "session-owner"
+        }
+      ],
+      "state": "unknown",
+      "memberCount": 2,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-owner"
+          },
+          "displayName": "example-owner",
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-owner"
+              },
+              "eventId": "example-spawn-event-1",
+              "observedAt": "2000-01-01T00:01:00Z",
+              "kind": "spawn"
+            }
+          ],
+          "role": "owner",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "spawn"
+        },
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-reviewer"
+          },
+          "displayName": "example-reviewer",
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-owner"
+              },
+              "eventId": "example-spawn-event-2",
+              "observedAt": "2000-01-01T00:02:00Z",
+              "kind": "spawn"
+            }
+          ],
+          "role": "contributor",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "spawn"
+        }
+      ],
+      "edges": [
+        {
+          "kind": "spawn",
+          "from": {
+            "source": "synthetic",
+            "sessionId": "session-owner"
+          },
+          "to": {
+            "source": "synthetic",
+            "sessionId": "session-reviewer"
+          },
+          "evidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-owner"
+              },
+              "eventId": "example-spawn-event-2",
+              "observedAt": "2000-01-01T00:02:00Z",
+              "kind": "spawn"
+            }
+          ]
+        }
+      ],
+      "pullRequests": [],
+      "title": "Storage migration",
+      "titleSource": "spawn_root",
+      "labelFallback": "pending"
+    }
+  ],
+  "nextCursor": null
+}
