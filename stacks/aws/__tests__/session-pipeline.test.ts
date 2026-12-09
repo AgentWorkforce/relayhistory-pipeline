@@ -20,6 +20,7 @@ import {
   bufferedSearchFeedScheduleProps,
   SESSION_BUFFERED_ERASURE_DELETE_RESOURCES,
   bufferedErasureDeleteScheduleProps,
+  SESSION_LOW_PRIORITY_RESOURCES,
   SESSION_SEARCH_JOBS_RESOURCES,
   searchJobsScheduleProps,
   assertSessionPipelineInputs,
@@ -597,6 +598,18 @@ describe("session pipeline: deploy plan contract", () => {
     expect(()=>check(plan({...creates,trail:"update"},withSearchJobs))).toThrow(/separate reviewed phase/);
     expect(()=>check(plan({...creates,"session-buffered-search-feed-schedule":"update"},[...withSearchJobs,...SESSION_BUFFERED_SEARCH_FEED_RESOURCES]))).toThrow(/separate reviewed phase/);
     expect(()=>check(plan({...creates,"session-pipeline":"update",transcripts:"update"},withSearchJobs))).toThrow(/without the role-ARN cascade/);
+  });
+  // The two lanes' phases were merged side by side (transcript-store.ts): each stays its own reviewed phase.
+  it("a plan changing both the low-priority lane and search jobs is refused, and each alone still passes with both declared",()=>{
+    const both=[...withSearchJobs,...SESSION_LOW_PRIORITY_RESOURCES];
+    const jobs=Object.fromEntries(SESSION_SEARCH_JOBS_RESOURCES.map(r=>[r,"create"]));
+    const low=Object.fromEntries(SESSION_LOW_PRIORITY_RESOURCES.map(r=>[r,"create"]));
+    expect(()=>check(plan({...low,...jobs},both))).toThrow(/low priority queue requires a separate reviewed phase/);
+    expect(()=>check(plan({...low,"session-search-jobs-schedule":"update"},both))).toThrow(/low priority queue requires a separate reviewed phase/);
+    expect(()=>check(plan({...jobs,"session-events-low-mapping":"update"},both))).toThrow(/low priority queue requires a separate reviewed phase/);
+    expect(()=>check(plan({"session-events-low-mapping":"update","session-search-jobs-schedule":"update"},both))).toThrow(/low priority queue requires a separate reviewed phase/);
+    expect(check(plan(jobs,both))).toBe("session search jobs rollout");
+    expect(check(plan({"session-search-jobs-schedule":"update"},both))).toBe("session search jobs update");
   });
   const withSemantic=[...all,...SESSION_SEMANTIC_COPY_RESOURCES];
   it("semantic copier defaults disabled with exact rule/account invoke permission",()=>{
