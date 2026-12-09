@@ -55,6 +55,11 @@ export type PointerOutcome =
       scope: SessionScope;
       manifestKey: string;
       revision?: number;
+      /**
+       * The indexed manifest's `raw.content_sha256` as read (indexed, unchanged, moved; never on a delete), for the
+       * consumer's telemetry only (shared/latency-digest.ts): no stage or write reads it.
+       */
+      contentSha256?: string;
       /** "two_live_keys": a move decided by movePrecedence while the other key is still live. */
       reason?: string;
     };
@@ -381,6 +386,8 @@ async function indexLocked(landed: ObjectLanded, orgId: string, scope: SessionSc
   const index = hoopDbSessionIndex({ db: deps.db, reader: deps.reader, queue: deps.fanout, current: () => message,publication:deps.publication });
   const upsert = () => index.upsertRawPointer(message.payload as Parameters<typeof index.upsertRawPointer>[0], message.ctx);
   const revision = message.revision;
+  // The digest of the manifest this attempt read (no read of its own): telemetry only, on the outcome.
+  const digest = read ? { contentSha256: read.manifest.raw.content_sha256 } : {};
 
   // Re-key the row from `from` (another key of this identity) to this key. The row is derived, and the
   // upsert rebuilds it from this manifest. The delete and the re-insert run inside the upsert's
@@ -407,7 +414,7 @@ async function indexLocked(landed: ObjectLanded, orgId: string, scope: SessionSc
       if (moved.reason === "publication_retired") return { status: "ignored", reason: "managed_publication_hint" };
       throw new PipelineError("pointer_move_skipped", `the session's move was not applied (${moved.reason}); retry`, true);
     }
-    return { status: "moved", scope, manifestKey: landed.key, ...(revision !== undefined ? { revision } : {}), ...(reason ? { reason } : {}) };
+    return { status: "moved", scope, manifestKey: landed.key, ...(revision !== undefined ? { revision } : {}), ...digest, ...(reason ? { reason } : {}) };
   };
 
   // Two live keys of one identity: the row names another key (the start date, and so `d=`, changed) and
@@ -464,5 +471,6 @@ async function indexLocked(landed: ObjectLanded, orgId: string, scope: SessionSc
     scope,
     manifestKey: landed.key,
     ...(revision !== undefined ? { revision } : {}),
+    ...digest,
   };
 }

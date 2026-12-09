@@ -882,6 +882,19 @@ reads again and indexes it; a move follows the two-live-keys rule below in both 
 write is not serialized by this lock in either mode, so a re-upload that lands after a delete's read converges
 through its own event exactly as before.
 
+### Same-upload latency digest (default off)
+
+`LATENCY_DIGEST_WORKSPACE_IDS` (read by the hosted session-pipeline Lambda and by Bob Costas; no stack or install
+sets it) is a comma-separated list of workspace ids, trimmed, lowercased, empties ignored, read once when the
+consumer or handler is built. Unset or blank (the default) changes nothing. For a listed workspace only, the
+pointer stage's `pointer indexed` line and Bob Costas's `summary first ready` line also carry `content_sha256`:
+the revision's `raw.content_sha256` from the manifest each already read (no extra read), as 64 lowercase hex
+(a leading `\x` is stripped; anything else omits the field, never fails). Joined on (`content_sha256`,
+`revision`), the two lines give one upload's pointer-to-summary latency (spec: sessions latency measurement v3,
+2026-12-09). The digest is a non-secret, pseudonymous per-revision content hash, never content, a key or a path;
+`summary first ready` carries it only as this deliberate, allow-listed exception to its ids-free rule. A delete
+carries none. The logger allows the field only in that shape (`src/shared/log.ts`).
+
 ### Pointer stage: a session with two live manifest keys
 
 One pointer row (org, workspace, harness, session, machine) can be fed by two manifest keys when a session's start
