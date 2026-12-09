@@ -20,7 +20,7 @@ import {
   type PromoteUploadDeps, type UploadDirectConfig,
 } from "../upload-admission.ts";
 import {
-  encodeUploadWitness, parseUploadAdmissionStatus, parseUploadKey, parseUploadWitnessKey, UPLOAD_MAX_OBJECT_BYTES, UPLOAD_REFUSAL_CODES, uploadKeyPrefix,
+  encodeUploadWitness, parseUploadAdmissionStatus, parseUploadKey, parseUploadWitnessKey, UPLOAD_INBOX_MAX_OBJECT_AGE_MS, UPLOAD_MAX_OBJECT_BYTES, UPLOAD_REFUSAL_CODES, uploadKeyPrefix,
   uploadObjectKey, uploadObjectSha256Hex, type UploadKeyParts,
 } from "../upload-inbox-contract.ts";
 import { MemoryLedger, TENANT, batch, record, scratchStore } from "./support.ts";
@@ -382,6 +382,74 @@ describe("promoteUpload: §6 refusals are recorded, the upload removed, nothing 
   });
 });
 
+describe("promoteUpload: the hosted read deadline (maxObjectAgeMs, the inbox lifecycle's sizing)", () => {
+  const DAY = 24 * 3_600_000;
+  const MAX = UPLOAD_INBOX_MAX_OBJECT_AGE_MS;
+  /** An upload created `ageMs` before the consumer's now (T0): LastModified is the object's creation. */
+  async function aged(ageMs: number) {
+    const c = counted();
+    c.putAt.ms = T0 - ageMs;
+    const up = await upload(c.store);
+    return { ...c, ...up };
+  }
+
+  test("a last-moment redrive received at once (13.9 days old) still promotes", async () => {
+    const c = await aged(13.9 * DAY);
+    const { d, sent } = deps(c.store, { maxObjectAgeMs: MAX });
+    expect(await promoteUpload(c.key, d)).toEqual({ action: "ack", outcome: "handed_off" });
+    expect(sent).toHaveLength(1);
+  });
+
+  test("late first receive: redriven at day 13.9, then unreceived for 3.1 days: deleted unread, never promoted", async () => {
+    const c = await aged((13.9 + 3.1) * DAY);
+    const { d, sent } = deps(c.store, { maxObjectAgeMs: MAX });
+    const before = c.reads.length;
+    expect(await promoteUpload(c.key, d)).toEqual({ action: "ack", outcome: "expired" });
+    expect(sent).toEqual([]);
+    expect(await exists(c.store, c.key)).toBe(false);
+    // Nothing recorded and nothing else read: only the status probe and the one GET whose LastModified decided it.
+    expect(c.reads.slice(before).filter((k) => k !== c.key && !k.includes("/u="))).toEqual([]);
+    expect(await exists(c.store, uploadStatusKey(parseUploadKey(c.key) as UploadKeyParts))).toBe(false);
+    // The desktop's poll: upload_unknown (the same answer as after the lifecycle expiry).
+    expect(await uploadAdmissionStatus({ store: c.store, keyRoot: ROOT }, ON, TENANT, c.key)).toMatchObject({ ok: false, status: 404, code: "upload_unknown" });
+  });
+
+  test("repeated redrives after the deadline: each later delivery acks `gone`, never promotes", async () => {
+    const c = await aged(MAX + 60_000);
+    expect(await promoteUpload(c.key, deps(c.store, { maxObjectAgeMs: MAX }).d)).toEqual({ action: "ack", outcome: "expired" });
+    for (const later of [T0 + DAY, T0 + 14 * DAY]) {
+      const again = deps(c.store, { maxObjectAgeMs: MAX, nowMs: () => later });
+      expect(await promoteUpload(c.key, again.d)).toEqual({ action: "ack", outcome: "gone" });
+      expect(again.sent).toEqual([]);
+    }
+  });
+
+  test("the boundary: exactly the deadline promotes, one millisecond past it does not", async () => {
+    const at = await aged(MAX);
+    expect(await promoteUpload(at.key, deps(at.store, { maxObjectAgeMs: MAX }).d)).toEqual({ action: "ack", outcome: "handed_off" });
+    const past = await aged(MAX + 1);
+    expect(await promoteUpload(past.key, deps(past.store, { maxObjectAgeMs: MAX }).d)).toEqual({ action: "ack", outcome: "expired" });
+  });
+
+  test("a failed delete at the deadline is a retry (the object stays for the next delivery or the lifecycle)", async () => {
+    const c = await aged(MAX + DAY);
+    c.faults.del = (k) => k === c.key;
+    expect(await promoteUpload(c.key, deps(c.store, { maxObjectAgeMs: MAX }).d)).toMatchObject({ action: "retry", code: "upload_delete_unavailable" });
+  });
+
+  test("no usable LastModified is still a retry, never an expiry", async () => {
+    const c = await aged(0);
+    c.putAt.ms = null;
+    expect(await promoteUpload(c.key, deps(c.store, { maxObjectAgeMs: MAX }).d)).toMatchObject({ action: "retry", code: "upload_put_time_unavailable" });
+    expect(await exists(c.store, c.key)).toBe(true);
+  });
+
+  test("self-host passes no deadline: a 20-day-old upload still promotes", async () => {
+    const c = await aged(20 * DAY);
+    expect(await promoteUpload(c.key, deps(c.store).d)).toEqual({ action: "ack", outcome: "handed_off" });
+  });
+});
+
 describe("promoteUpload: idempotent redelivery", () => {
   test("after a hand-off: the inbox is re-notified once more, never written twice; after deletion: already_promoted", async () => {
     const c = counted();
@@ -650,6 +718,31 @@ describe("upload-admission Lambda", () => {
     const handler = createUploadAdmissionHandler(async () => ({ deliver: { acceptanceMode: "buffered", target: { store, keyRoot: ROOT } }, enqueue: async () => {}, nowMs: () => T0 }), () => {});
     expect(await handler({ Records: [{ messageId: "m1", body: s3Body(good.key) }] })).toEqual({ batchItemFailures: [{ itemIdentifier: "m1" }] });
     expect(await exists(store, good.key)).toBe(true);
+  });
+
+  test("the hosted read deadline is the handler's own (a factory cannot widen it); expired and gone are counted", async () => {
+    process.env.HISTORY_UPLOAD_DIRECT = "on";
+    process.env.UPLOAD_WITNESS_KEY = WITNESS_KEY;
+    const { store, putAt } = counted();
+    putAt.ms = T0 - UPLOAD_INBOX_MAX_OBJECT_AGE_MS - 3 * 24 * 3_600_000;
+    const old = await upload(store);
+    const sent: AdmissionMessage[] = [];
+    const runtime: UploadAdmissionRuntimeFactory = async () => ({
+      deliver: { acceptanceMode: "buffered", target: { store, keyRoot: ROOT } }, enqueue: async (m) => { sent.push(m); }, nowMs: () => T0, maxObjectAgeMs: Number.POSITIVE_INFINITY,
+    });
+    const lines: Record<string, unknown>[] = [];
+    const handler = createUploadAdmissionHandler(runtime, (l) => void lines.push(l));
+    // The late delivery, then a repeated redrive of the same message.
+    expect(await handler({ Records: [{ messageId: "late", body: s3Body(old.key) }] })).toEqual({ batchItemFailures: [] });
+    expect(await handler({ Records: [{ messageId: "again", body: s3Body(old.key) }] })).toEqual({ batchItemFailures: [] });
+    expect(sent).toEqual([]);
+    expect(await exists(store, old.key)).toBe(false);
+    expect(lines.filter((l) => l.outcome === "upload_inbox_unpromoted")).toEqual([
+      { outcome: "upload_inbox_unpromoted", expired: 1, gone: 0 },
+      { outcome: "upload_inbox_unpromoted", expired: 0, gone: 1 },
+    ]);
+    expect(JSON.stringify(lines)).not.toContain(old.key);
+    expect(JSON.stringify(lines)).not.toContain("org-a");
   });
 
   test("the deployed handler has no runtime: flag on fails every record (runtime_unavailable)", async () => {

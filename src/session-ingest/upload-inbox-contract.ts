@@ -31,6 +31,14 @@ export const UPLOAD_CONTRACT = "relay-upload-inbox-v1";
 export const INBOX_UPLOAD_NAMESPACE = ".upload-inbox";
 export const UPLOAD_LAYOUT_VERSION = "v1";
 export const UPLOAD_OBJECT_SUFFIX = ".json.zst";
+/**
+ * Hosted only (the upload-admission Lambda; self-host passes no limit): the oldest an upload object may be, by the
+ * store's LastModified (its creation), when the consumer reads it to promote it. An older object is deleted and
+ * acked `expired`, never promoted, so every read of upload bytes happens before this age and the bucket's
+ * `expire-upload-inbox` lifecycle rule (stacks/aws/upload-inbox.ts) can never race one. Equal to the DLQ's
+ * retention: a message dead-lettered for a younger object can still be redriven into a promotion until then.
+ */
+export const UPLOAD_INBOX_MAX_OBJECT_AGE_MS = 14 * 24 * 3600 * 1000;
 export const UPLOAD_WITNESS_PREFIX = "v1.";
 /** The MAC input is this domain string followed by the payload's base64url text. */
 export const UPLOAD_WITNESS_DOMAIN = "relay-upload-witness-v1\n";

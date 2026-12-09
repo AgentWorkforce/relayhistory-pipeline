@@ -61,7 +61,7 @@
  *                              bucket and key grants, and the inbox wall (bucket-policy Deny `s3:*` on the
  *                              inbox for everyone but the consumer, the upload role and the eraser; identity
  *                              Deny on the writer, reader and srv-writer), and the bucket's `expire-upload-inbox`
- *                              lifecycle rule (inbox objects after 16 days, uploadInboxLifecycleRule). The plan
+ *                              lifecycle rule (inbox objects eligible after 15 days, uploadInboxLifecycleRule). The plan
  *                              contract accepts it only as its own "upload inbox rollout" / "upload inbox update"
  *                              phase; the lifecycle rule added to a stage that already has the inbox is its own
  *                              "upload inbox lifecycle" phase.

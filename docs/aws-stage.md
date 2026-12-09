@@ -1021,17 +1021,32 @@ IAM. So with the upload inbox on, set `transcriptStore.inboxBridgeUserArn:
   it is judged against Alchemy's state, not the live policies.
 
 **Upload inbox lifecycle.** With the upload inbox on, the transcripts bucket's lifecycle gains a fourth rule,
-last: `expire-upload-inbox` on prefix `96bulls/.upload-inbox/`, current objects after 16 days, noncurrent versions
-after 1 day, incomplete multipart uploads after 1 day (`stacks/aws/upload-inbox.ts` `uploadInboxLifecycleRule`).
-The three bucket-wide rules are unchanged; with the flag off the bucket is byte-identical. 16 days outlives the
-upload-admission DLQ's 14-day retention (counted from the original S3 event on a standard queue) plus one redrive
-pass started at its last moment (36 h move task, 8 receives 30 min apart); the reasoning and the privacy bound
-are in decision 0004's 2026-12-09 addendum. The plan contract accepts the change only as its own "upload inbox
-lifecycle" phase (only `transcripts` updates, only its `lifecycleRules`, planned exactly as built, the bucket-wide
-rules byte-identical) or inside the upload inbox rollout, checked the same way. Removing the rule is never a phase.
-Ordering: on a stage that already has the upload inbox, every plan from this change on shows the lifecycle diff on
-`transcripts` until the phase is applied, and the contract refuses it beside any other change (an upload inbox
-update, a pipeline role cascade). Apply the lone "upload inbox lifecycle" phase first.
+last: `expire-upload-inbox` on prefix `96bulls/.upload-inbox/`. Its current objects are eligible for expiry after
+15 days, noncurrent versions after 1 day, and incomplete multipart uploads after 1 day
+(`stacks/aws/upload-inbox.ts` `uploadInboxLifecycleRule`). The three bucket-wide rules are unchanged; with the
+flag off the bucket is byte-identical.
+
+The 15 days is sized against a read deadline the consumer enforces, not against queue timing. The hosted
+upload-admission Lambda never reads an upload older than 14 days (`UPLOAD_INBOX_MAX_OBJECT_AGE_MS`, judged by the
+object's `LastModified`); an older one is deleted unread and acked `expired`. Each batch that acks an upload as
+expired or gone logs an `upload_inbox_unpromoted` count. The desktop treats the resulting `upload_unknown` as
+final, so such an upload is lost unless the desktop re-sends it. Decision 0004's 2026-12-09 addendum covers why
+queue timing cannot bound the expiry, the difference between eligibility and removal, and that dependency.
+
+The plan contract accepts the change only as its own "upload inbox lifecycle" phase, or inside the upload inbox
+rollout, checked the same way:
+- only `transcripts` updates, and only its `lifecycleRules`;
+- the planned rules are exactly as built;
+- the bucket-wide rules stay byte-identical.
+
+Removing the rule is never a phase. On a stage that already has the upload inbox, every plan from this change on
+shows the lifecycle diff on `transcripts` until the phase is applied, and the contract refuses it beside any other
+change (an upload inbox update, a pipeline role cascade). So the order is:
+1. Run a read-only age and in-flight inventory of the prefix and the two queues (the addendum's "Before applying").
+2. Apply the lone "upload inbox lifecycle" phase.
+3. Apply the upload inbox update that carries the read deadline.
+4. Repeat the age inventory as deletion evidence: S3 removes eligible objects asynchronously, with no hard
+   deadline.
 
 **Adopt identities.** The IAM identities created by hand outside the stack are declared in it by
 adoption, in place: Alchemy reads the live identity and keeps it (same ARN, unique id, trust, access keys), so

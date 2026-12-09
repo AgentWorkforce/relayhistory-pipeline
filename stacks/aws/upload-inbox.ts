@@ -25,7 +25,8 @@
  *   bucket notification   Id `96bulls-upload-inbox`, written together with the manifests rule by
  *                         scripts/sessions-prod-bucket-notification.sh (one Put owns both Ids).
  *   lifecycle rule        `expire-upload-inbox` on the transcripts bucket (uploadInboxLifecycleRule): current
- *                         inbox objects expire after 16 days, their noncurrent versions after 1, abandoned
+ *                         inbox objects eligible for expiry after 15 days (the consumer never reads one older than
+ *                         14: UPLOAD_INBOX_MAX_OBJECT_AGE_MS), their noncurrent versions after 1 more, abandoned
  *                         multipart uploads after 1.
  *
  * The inbox is walled off in both directions: the bucket policy denies `s3:*` on it to every
@@ -37,7 +38,7 @@
  * the `x-amz-checksum-sha256` value (`upload_digest_mismatch`) and `Content-Encoding: zstd`
  * (`unsupported_encoding`). S3 itself verifies a sent checksum against the body.
  */
-import { INBOX_UPLOAD_NAMESPACE, UPLOAD_OBJECT_SUFFIX } from "../../src/session-ingest/upload-inbox-contract.ts";
+import { INBOX_UPLOAD_NAMESPACE, UPLOAD_INBOX_MAX_OBJECT_AGE_MS, UPLOAD_OBJECT_SUFFIX } from "../../src/session-ingest/upload-inbox-contract.ts";
 import { ledgerLogCommitConsumerStatements } from "./ledger-log-commit-policy.ts";
 import { TENANT_KEY_BASE } from "./tenants.ts";
 
@@ -55,36 +56,47 @@ export const UPLOAD_ADMISSION_QUEUE_RETENTION = "4 days";
 
 /**
  * Lifecycle for the inbox prefix (decision 0004 "Unscrubbed bytes at rest"). The consumer deletes an upload
- * object as soon as it hands it off or refuses it, and the bucket-wide noncurrent rule purges that version within
- * 48 h. This rule bounds the rest: objects never promoted (retried into the DLQ, the flag off or excluding the
- * tenant, a queue message that expired unreceived, a key the notification never matched).
+ * object as soon as it hands it off or refuses it, and the bucket-wide noncurrent rule makes that version eligible
+ * for removal within 48 h. This rule bounds the rest: objects never promoted (retried into the DLQ, the flag off or
+ * excluding the tenant, a queue message that expired unreceived, a key the notification never matched).
  *
- * Expiration.Days must outlive every path that can still read the object (promoteUpload GETs it; once it is gone the
- * message acks as `gone` and the desktop's status poll gets 404 upload_unknown). The longest path is an operator
- * redrive at the last moment of the DLQ's retention:
- *   - the queue is a standard queue (S3 notifications cannot target FIFO), so a dead-lettered message keeps its
- *     original enqueue timestamp and expires UPLOAD_ADMISSION_DLQ_RETENTION after the S3 event was enqueued,
- *     whatever time it spent in the source queue (UPLOAD_ADMISSION_QUEUE_RETENTION adds nothing);
- *   - a redrive (StartMessageMoveTask) runs for at most 36 h and re-enqueues each message as new, which then gets
- *     UPLOAD_ADMISSION_MAX_RECEIVE_COUNT receives, one visibility timeout apart, before it dead-letters again.
- * So 14 d + 36 h + 8 x 30 min = 15 d 16 h after the event; 16 days covers it, and S3 rounds the due time up to
- * the next 00:00 UTC, so an object always lives at least 16 days. A second redrive of the same message after that
- * finds the object gone (acked `gone`), which is the intended end of the inbox copy. assertUploadInboxExpiryCoversRedrive
- * keeps the value tied to the queue settings: a longer DLQ retention without a longer expiry refuses.
+ * The expiry is sized against an ENFORCED read deadline, not against queue timing. The hosted consumer reads an
+ * upload's bytes only while the object is younger than UPLOAD_INBOX_MAX_OBJECT_AGE_MS (14 days, by its own
+ * LastModified, which is its creation); an older object is deleted unread and acked `expired`
+ * (upload-admission.ts promoteUpload, upload-admission-lambda.ts). Queue timing has no useful bound: a redrive
+ * re-enqueues a message as new (fresh 4-day retention), it can wait unreceived for that whole retention while the
+ * consumer is not taking it (mapping disabled, the flag off or excluding the tenant, concurrency saturated), and an
+ * operator can redrive again; unenforced, the horizon after one last-moment redrive alone is 14 d (DLQ, counted from
+ * the original enqueue on a standard queue) + 36 h (move task) + 4 d (unreceived) + 8 x 30 min (receives) = 19 d 16 h
+ * (uploadInboxUnenforcedHorizonHours), and each further redrive adds as much again. With the deadline, every read of
+ * upload bytes starts before 14 d and ends within one function timeout, so Days = 15 (eligibility at the first
+ * 00:00 UTC at or after creation + 15 d, never earlier) leaves about a day of margin for the timeout and clock skew.
+ * A message that arrives later, after any number of redrives, finds the object expired (deleted, `expired`) or
+ * already gone (`gone`); either way it is never promoted, and the Lambda logs an `upload_inbox_unpromoted` count.
+ * assertUploadInboxExpiryCoversRedrive refuses an expiry that does not outlive the deadline.
+ *
+ * Eligibility is not removal. S3 lifecycle is asynchronous: Days and NoncurrentDays decide when an object becomes
+ * eligible, and AWS gives no hard deadline for the action. On this versioned bucket the current-version expiry only
+ * writes a delete marker; the bytes become a noncurrent version, eligible NoncurrentDays later. So the bytes are
+ * eligible for removal about N + 1-2 days after creation (here under 17 days), not N; physical removal follows with
+ * S3's lag. Any privacy claim needs independent evidence (a read-only inventory of the prefix's oldest version).
  *
  * NoncurrentDays and DaysAfterInitiation are 1, the minimum S3 accepts and the same as the bucket-wide rules; the
  * inbox rule carries them itself so the inbox bound never depends on those rules staying at 1. No multipart upload
  * can still be live after a day: the desktop's STS credentials last at most 1 h, and IAM refuses a presigned PUT
  * whose signature is older than 1 h (PRESIGN_MAX_SIGNATURE_AGE_MS).
  * Expired delete markers are already removed bucket-wide (`remove-expired-delete-markers`); S3 accepts that action
- * only in a rule without Days, so it is not repeated here.
+ * only in a rule without Days, so it is not repeated here. The lifecycle delete marker emits no s3:ObjectCreated
+ * event, the only event the inbox notification subscribes to (uploadInboxQueueConfiguration).
  */
 export const UPLOAD_INBOX_LIFECYCLE_RULE_ID = "expire-upload-inbox";
-export const UPLOAD_INBOX_EXPIRATION_DAYS = 16;
+export const UPLOAD_INBOX_EXPIRATION_DAYS = 15;
 export const UPLOAD_INBOX_NONCURRENT_DAYS = 1;
 export const UPLOAD_INBOX_ABORT_INCOMPLETE_UPLOAD_DAYS = 1;
 /** The longest a DLQ redrive (StartMessageMoveTask) may run (SQS limit). */
 export const SQS_REDRIVE_TASK_MAX_HOURS = 36;
+/** Allowance for the store's clock (LastModified) against the consumer's when judging the read deadline. */
+export const UPLOAD_INBOX_CLOCK_SKEW_MS = 5 * 60 * 1000;
 
 const daysOf = (retention: string) => {
   const m = /^(\d+) days?$/.exec(retention);
@@ -92,15 +104,31 @@ const daysOf = (retention: string) => {
   return Number(m[1]);
 };
 
-/** Hours from the S3 event to the end of one last-moment redrive pass (see UPLOAD_INBOX_LIFECYCLE_RULE_ID). */
+/**
+ * Hours from an object's creation to the end of the last possible read of its bytes, with the enforced deadline:
+ * the deadline itself, one function timeout (the read in progress when it passed), and the clock-skew allowance.
+ */
 export function uploadInboxLongestReadHours(): number {
-  const receives = (UPLOAD_ADMISSION_MAX_RECEIVE_COUNT * UPLOAD_ADMISSION_VISIBILITY_TIMEOUT_SECONDS) / 3600;
-  return daysOf(UPLOAD_ADMISSION_DLQ_RETENTION) * 24 + SQS_REDRIVE_TASK_MAX_HOURS + receives;
+  return (UPLOAD_INBOX_MAX_OBJECT_AGE_MS + UPLOAD_ADMISSION_FUNCTION_TIMEOUT_SECONDS * 1000 + UPLOAD_INBOX_CLOCK_SKEW_MS) / 3_600_000;
 }
 
-export function assertUploadInboxExpiryCoversRedrive(days: number = UPLOAD_INBOX_EXPIRATION_DAYS): void {
-  if (!Number.isInteger(days) || days * 24 <= uploadInboxLongestReadHours())
-    throw new Error(`96bulls: the upload inbox expiry (${days} days) must outlive the DLQ retention plus one redrive (${uploadInboxLongestReadHours()} h). Nothing was created.`);
+/**
+ * What the expiry would have to outlive WITHOUT the deadline, after a single last-moment redrive: the DLQ retention
+ * (counted from the original enqueue), the move task, a redriven message waiting unreceived for the whole source
+ * retention, then every receive. Repeated redrives have no bound at all, which is why the deadline is enforced.
+ */
+export function uploadInboxUnenforcedHorizonHours(): number {
+  const receives = (UPLOAD_ADMISSION_MAX_RECEIVE_COUNT * UPLOAD_ADMISSION_VISIBILITY_TIMEOUT_SECONDS) / 3600;
+  return daysOf(UPLOAD_ADMISSION_DLQ_RETENTION) * 24 + SQS_REDRIVE_TASK_MAX_HOURS + daysOf(UPLOAD_ADMISSION_QUEUE_RETENTION) * 24 + receives;
+}
+
+/** The expiry must outlive every read the deadline allows; the deadline must not outlive the DLQ's window. */
+export function assertUploadInboxExpiryCoversRedrive(days: number = UPLOAD_INBOX_EXPIRATION_DAYS, maxObjectAgeMs: number = UPLOAD_INBOX_MAX_OBJECT_AGE_MS): void {
+  const longest = (maxObjectAgeMs + UPLOAD_ADMISSION_FUNCTION_TIMEOUT_SECONDS * 1000 + UPLOAD_INBOX_CLOCK_SKEW_MS) / 3_600_000;
+  if (!Number.isInteger(days) || days * 24 <= longest)
+    throw new Error(`96bulls: the upload inbox expiry (${days} days) must outlive the enforced read deadline plus one function timeout and the clock skew (${longest} h). Nothing was created.`);
+  if (!(maxObjectAgeMs > 0) || maxObjectAgeMs > daysOf(UPLOAD_ADMISSION_DLQ_RETENTION) * 24 * 3_600_000)
+    throw new Error("96bulls: the upload inbox read deadline must be positive and no longer than the DLQ retention. Nothing was created.");
 }
 
 /** The inbox prefix's own lifecycle rule (transcriptLifecycleRules adds it, last, when the upload inbox is declared). */

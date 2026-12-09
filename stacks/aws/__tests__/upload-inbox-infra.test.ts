@@ -264,7 +264,7 @@ describe("flag off renders the stack byte-identical", () => {
       // The inbox prefix expires (decision 0004): the bucket-wide rules as off, then the inbox rule, last.
       expect(byName("transcripts").lifecycleRules).toEqual(transcriptLifecycleRules({ uploadInbox: true }));
       expect(JSON.parse(renders[scenario]!.absent).resources.find((r: any) => r.name === "transcripts").props.lifecycleRules).toEqual(transcriptLifecycleRules());
-      expect(byName("transcripts").lifecycleRules.at(-1)).toMatchObject({ ID: "expire-upload-inbox", Filter: { Prefix: "96bulls/.upload-inbox/" }, Expiration: { Days: 16 } });
+      expect(byName("transcripts").lifecycleRules.at(-1)).toMatchObject({ ID: "expire-upload-inbox", Filter: { Prefix: "96bulls/.upload-inbox/" }, Expiration: { Days: 15 } });
       const dlqAlarm = byName("upload-admission-dlq-alarm");
       expect(dlqAlarm.Dimensions).toEqual([{ Name: "QueueName", Value: u.dlq }]);
       expect(dlqAlarm.MetricName).toBe("ApproximateNumberOfMessagesVisible");

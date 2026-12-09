@@ -57,7 +57,7 @@ describe("upload inbox lifecycle: the plan diff", () => {
       "    - AbortIncompleteMultipartUpload:",
       "        DaysAfterInitiation: 1",
       "      Expiration:",
-      "        Days: 16",
+      "        Days: 15",
       "      Filter:",
       "        Prefix: 96bulls/.upload-inbox/",
       "      ID: expire-upload-inbox",
@@ -85,7 +85,8 @@ describe("upload inbox lifecycle plan phase", () => {
   it("refuses a planned rule that is not exactly the one built here", () => {
     const rule = uploadInboxLifecycleRule();
     for (const tampered of [
-      { ...rule, Expiration: { Days: 15 } },
+      { ...rule, Expiration: { Days: 16 } },
+      { ...rule, Expiration: { Days: 14 } },
       { ...rule, Expiration: { Days: 1 } },
       { ...rule, Filter: { Prefix: "96bulls/" } },
       { ...rule, Filter: { Prefix: "" } },

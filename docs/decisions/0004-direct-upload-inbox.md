@@ -133,9 +133,10 @@ asynchronously through the admission path it already has. RelayHistory Cloud
   - Erase must cover inbox objects and their outcomes (see Consequences).
   - A lifecycle rule expires inbox objects (implemented 2026-12-09, see
     "Addendum 2026-12-09: inbox lifecycle" below). A promoted or refused
-    object is deleted by the consumer at once, and the bucket-wide
-    noncurrent rule purges that version within 48 h. The inbox rule bounds
-    the objects nobody promotes.
+    object is deleted by the consumer at once. The bucket-wide noncurrent
+    rule makes that version eligible for removal within 48 h. The inbox
+    rule, with the consumer's 14-day read deadline, bounds the objects
+    nobody promotes.
 - **No content-length cap with STS.** A presigned POST can enforce
   `content-length-range`; STS credentials cannot cap object size. The
   consumer refuses objects over `MAX_DELIVERY_BYTES`
@@ -265,103 +266,193 @@ Both must be in place before the role-chained path is activated.
 **Gap.** The transcripts bucket's lifecycle had only the three bucket-wide
 rules: noncurrent versions after 1 day, expired delete markers, and
 incomplete multipart uploads after 1 day. Nothing expired a *current* object
-under `96bulls/.upload-inbox/`. A promoted or refused upload was fine, because
-the consumer deletes it (`src/session-ingest/upload-admission.ts:267`, `:316`,
-`:408`) and the noncurrent rule purges that version within 48 h. An object
-nobody promoted kept its unscrubbed bytes indefinitely. That covers a message
-retried into the DLQ and never redriven, the flag off or excluding the tenant
-(`:253`, `:258`), a queue message that expired before it was received, and a key
-the notification's suffix never matched. Its status poll also answered `pending`
-for ever (`:467`).
+under `96bulls/.upload-inbox/`. Promoted and refused uploads were fine: the
+consumer deletes them (`src/session-ingest/upload-admission.ts` `removeUpload`),
+and the noncurrent rule makes that version eligible for removal. An object
+nobody promoted kept its unscrubbed bytes indefinitely, and its status poll
+answered `pending` for ever. That covers four cases:
 
-**Rule.** With the upload inbox declared (`historyUploadDirectInfra`), the
-transcripts bucket gets one more rule, last, and the three bucket-wide rules are
-unchanged (`stacks/aws/upload-inbox.ts` `uploadInboxLifecycleRule`,
-`stacks/aws/transcript-store.ts` `transcriptLifecycleRules`). With the flag off,
-the bucket renders byte-identical.
+- a message retried into the DLQ and never redriven;
+- the flag off, or excluding the tenant;
+- a queue message that expired before it was received;
+- a key the notification's suffix never matched.
+
+### The rule
+
+With the upload inbox declared (`historyUploadDirectInfra`), the transcripts
+bucket gets one more rule, last (`stacks/aws/upload-inbox.ts`
+`uploadInboxLifecycleRule`, `stacks/aws/transcript-store.ts`
+`transcriptLifecycleRules`). The three bucket-wide rules are unchanged. With
+the flag off, the bucket renders byte-identical.
 
 ```json
 { "ID": "expire-upload-inbox", "Status": "Enabled",
   "Filter": { "Prefix": "96bulls/.upload-inbox/" },
-  "Expiration": { "Days": 16 },
+  "Expiration": { "Days": 15 },
   "NoncurrentVersionExpiration": { "NoncurrentDays": 1 },
   "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 1 } }
 ```
 
-**Why 16 days.** The current-object expiry must outlive every path that can
-still read the object. Once the object is gone, `promoteUpload` acks the
-message as `gone` (`upload-admission.ts:305`), and the status route answers 404
-`upload_unknown`, on which the desktop stops polling
-(`docs/contracts/relay-upload-inbox-v1.md` §5). The longest path is an operator
-redrive at the last moment of the DLQ's retention:
+### Why 15 days: an enforced read deadline
 
-- **The queue is a standard queue,** because S3 notifications cannot target
-  FIFO. A dead-lettered message keeps its original enqueue timestamp, so the
-  DLQ retention (`UPLOAD_ADMISSION_DLQ_RETENTION = "14 days"`) runs from the S3
-  event, not from the move (AWS SQS developer guide, "dead-letter queues").
-  The source queue's 4-day retention therefore adds nothing. A message that
-  stays in the source queue unreceived for 4 days expires there; it is not
-  moved to the DLQ, so it never gets a redrive.
-- **One redrive pass takes up to 40 h after the DLQ message would expire.** A
-  redrive (`StartMessageMoveTask`) runs for at most 36 h and re-enqueues each
-  message as new, with a new message id and enqueue time. Each message then
-  gets `UPLOAD_ADMISSION_MAX_RECEIVE_COUNT` = 8 receives, 1800 s visibility
-  apart, about 4 h, before it dead-letters again.
-- **So the bound is 14 d + 36 h + 4 h = 15 d 16 h after the event.** Lifecycle
-  `Days` counts from the object's creation, and S3 rounds the due time up to
-  the next 00:00 UTC. With 16 days the object therefore always exists for at
-  least 16 days. The 8 h of margin also covers the delay between the PUT and
-  the S3 event.
+The expiry must never remove an object that something will still read. Queue
+timing cannot bound that, for three reasons:
 
-**16 is the shortest safe value with the current queue settings.** 15 days
-(360 h) is under the 376 h bound. `assertUploadInboxExpiryCoversRedrive`
-refuses a value that does not outlive the queue settings, so a longer DLQ
-retention cannot ship without a longer expiry. A second redrive of the same
-message after that point finds the object gone. That is intended: the inbox
-copy ends there, and the desktop sees `upload_unknown`.
+- **A redrive starts a new message.** It assigns a new message id and
+  enqueue time, and so a fresh 4-day source retention.
+- **A redriven message can wait out that whole retention unreceived** whenever
+  the consumer is not taking it: the mapping disabled, the flag off or
+  excluding the tenant, or reserved concurrency saturated. Those are exactly
+  the cases that leave an upload unpromoted.
+- **An operator can redrive again,** and each redrive adds the same again.
 
-**Noncurrent 1 day and multipart 1 day.** Both are the minimum S3 accepts, and
-both equal the bucket-wide rules. The inbox rule carries them itself so that
-the inbox bound never depends on those rules staying at 1. No multipart upload
-can still be live after a day: the desktop's STS credentials last at most 1 h,
-and IAM refuses a presigned PUT whose signature is older than 1 h
-(`PRESIGN_MAX_SIGNATURE_AGE_MS`). The bucket-wide
-`remove-expired-delete-markers` rule already removes expired delete markers. S3
-does not accept `ExpiredObjectDeleteMarker` in a rule that has `Days`, so it is
-not repeated here.
+Measured from object creation, one last-moment redrive alone gives:
 
-**Privacy trade-off.** For an object nobody promotes, the raw, not yet
-server-scrubbed bytes stay at rest for up to about 19 days, plus S3's
-asynchronous lag:
+| Step | Time |
+| --- | --- |
+| DLQ retention, counted from the original enqueue (standard queue) | 14 d |
+| The move task | 36 h |
+| The redriven message unreceived for the whole source retention | 4 d |
+| 8 receives, 30 min visibility apart | 4 h |
+| **Total (`uploadInboxUnenforcedHorizonHours`)** | **19 d 16 h** |
 
-- The current version expires 16 days after the PUT, rounded up to 00:00 UTC,
-  so under 17 days.
-- Its noncurrent copy is removed 1 day after that, rounded up again, so under
-  2 more days.
+Repeated redrives have no bound at all.
 
-Before this change the bound was "never". Promoted and refused uploads are
-unchanged: under 48 h after the consumer's delete. Erasure still deletes inbox
-objects explicitly (K-45).
+So the deadline is **enforced in the consumer** instead. The hosted
+upload-admission Lambda reads an upload's bytes only while the object is at
+most `UPLOAD_INBOX_MAX_OBJECT_AGE_MS` = 14 days old. Age is judged by the
+object's own `LastModified`, which is its creation, so the notification delay
+is inside it. An older object is deleted unread and acked `expired`
+(`promoteUpload`, before every other check; `upload-admission-lambda.ts` fixes
+the deadline, and a runtime factory cannot widen it). A message that arrives
+later, after any number of redrives or any wait, finds the object expired, or
+already gone (`gone`). It is never promoted, and nothing races the lifecycle:
 
-**To go shorter,** shorten the DLQ retention. N follows it as
-`ceil((DLQ days x 24 + 40) / 24)`, so a 4-day DLQ gives 6 days. That needs an
-operational commitment to answer the DLQ depth alarm within the shorter window,
-and it is a queue change through its own reviewed phase. Copying the object
-elsewhere for a later redrive would keep the unscrubbed bytes longer, not
-shorter, so that is not the way to go shorter. Self-host is not affected: it has
-no SQS, its scan retries in place, and its store's lifecycle belongs to the
-infra chart.
+- Every read of upload bytes starts before 14 days and ends within one
+  function timeout (300 s).
+- The deadline is judged against the consumer's clock; 5 min is allowed for
+  skew.
+- S3 makes an object eligible for expiry no earlier than creation + 15 days.
 
-**Plan contract.** On a stage that already has the upload inbox, the change is
-one `transcripts` update whose only changed property is `lifecycleRules`. It is
-accepted only as its own "upload inbox lifecycle" phase: everything else must be
-`noop`, the planned rules must be exactly the four built here, and the live side
-must be exactly the three bucket-wide rules, in place. The live side may also
-carry an earlier version of the inbox rule. In a first rollout, the rule rides
-inside "upload inbox rollout" and is checked the same way. Removing the rule,
-or changing it inside an "upload inbox update", is never accepted. Applying it
-to production is a deploy and needs Khaliq's explicit OK.
-Until that lone phase is applied, the contract refuses every other plan that
-updates `transcripts`, because the lifecycle diff rides in each of them. That
-includes an upload-admission code update and a pipeline role cascade, so the
-lifecycle phase goes first.
+15 is therefore the shortest whole-day expiry for a 14-day deadline.
+`assertUploadInboxExpiryCoversRedrive` refuses one that does not outlive the
+deadline, and a deadline longer than the DLQ retention.
+
+The deadline equals the DLQ retention. Any dead-lettered message for a younger
+object can still be redriven into a promotion, provided the consumer receives
+it before the object turns 14 days old. A redrive received later is acked
+without promotion. Self-host passes no deadline: its store has no inbox
+lifecycle and its scan retries in place.
+
+### Correctness dependency: the desktop must re-send
+
+An upload acked `expired` or `gone` has no status, so the status route answers
+404 `upload_unknown`. The desktop today maps that answer to stop polling,
+"the stored object stays queued" (relay-app
+`desktop-core/src/history/destination/direct_s3/admission.rs`). An expired,
+unpromoted upload is therefore a **silent loss unless the desktop re-sends the
+batch**. This repository does not change that; it is a dependency on relay-app.
+
+To make the loss visible, the Lambda logs one line of codes and counts,
+`{"outcome":"upload_inbox_unpromoted","expired":n,"gone":m}`, for every batch
+that acks an upload as expired or gone. It carries no key and no tenant, and a
+log metric filter can alarm on it. Note that `gone` also counts an upload
+erasure removed.
+
+### Eligibility is not removal
+
+S3 lifecycle is asynchronous. `Days` and `NoncurrentDays` decide when an object
+becomes eligible, at the first 00:00 UTC on or after the computed time, and
+AWS gives no deadline for the action itself (S3 user guide, "Expiring
+objects"). The bucket is versioned, so removal of the bytes takes two steps:
+
+1. The current-version expiry only writes a delete marker.
+2. The bytes, now a noncurrent version, become eligible `NoncurrentDays`
+   later.
+
+For an object nobody promotes, the bytes therefore become eligible about
+N + 1-2 days after creation (under about 17 days here), plus S3's lag at each
+step, not N. Promoted and refused uploads are unchanged: their noncurrent
+version is eligible within 48 h of the consumer's delete. Erasure still
+deletes inbox objects explicitly (K-45).
+
+These are eligibility bounds, not a physical privacy deadline. Any privacy
+claim about the inbox needs independent deletion evidence: a periodic
+read-only inventory of the prefix that reports the age of its oldest version,
+current or noncurrent. See "Before applying" below.
+
+### Noncurrent 1 day, multipart 1 day, delete markers
+
+- **Noncurrent and multipart at 1 day:** both are the minimum S3 accepts, and
+  both equal the bucket-wide rules. The inbox rule carries them itself so that
+  the inbox bound never depends on those rules staying at 1.
+- **No multipart upload is live after a day:** the desktop's STS credentials
+  last at most 1 h, and IAM refuses a presigned PUT whose signature is older
+  than 1 h.
+- **Expired delete markers:** the bucket-wide `remove-expired-delete-markers`
+  rule already removes them. S3 does not accept `ExpiredObjectDeleteMarker` in
+  a rule that has `Days`.
+- **No notification fires on expiry:** the lifecycle delete marker emits
+  `s3:LifecycleExpiration:DeleteMarkerCreated`. The inbox notification
+  subscribes only to `s3:ObjectCreated:*`, and the manifests rule never
+  matches an inbox key. Both are tested.
+
+### To go shorter
+
+Shorten the deadline and the expiry together. The guard needs
+N > deadline + about 10 min, and the deadline is at most the DLQ retention.
+For example, a 4-day DLQ allows a 4-day deadline and N = 5. That needs a
+commitment to answer the DLQ depth alarm within the shorter window, and the
+queue change goes through its own reviewed phase. Copying the object elsewhere
+for a later redrive would keep the bytes longer, so it is not a way to go
+shorter.
+
+### Plan contract
+
+On a stage that already has the upload inbox, the change is one
+`transcripts` update whose only changed property is `lifecycleRules`. It is
+accepted only as its own "upload inbox lifecycle" phase:
+
+- everything else must be `noop`;
+- the planned rules must be exactly the four built here;
+- the live side must be the three bucket-wide rules, byte-identical and in
+  place, optionally followed by an earlier version of the inbox rule.
+
+In a first rollout the rule rides inside "upload inbox rollout" and is checked
+the same way. Removing the rule, or changing it inside an "upload inbox
+update", is never accepted. Until the lone phase is applied, the contract
+refuses every other plan that updates `transcripts`, because the lifecycle diff
+rides in each of them: an upload-admission code update or a pipeline role
+cascade, for example. So the lifecycle phase goes first, and the consumer
+deploy that carries the read deadline comes right after it (below).
+
+### Before applying (read-only, with Khaliq's explicit OK for the deploy)
+
+Applying the rule makes every existing inbox object older than 15 days eligible
+at once. The steps run in this order, and every step before the apply is
+read-only:
+
+1. **Mind the order.** The contract only accepts the lone lifecycle phase
+   first; the upload-admission code with the read deadline ("upload inbox
+   update") follows it straight away. That is safe even while the previous
+   consumer, which has no deadline, still runs:
+   - the lifecycle reaches only objects at least 15 days old, which the
+     deadline refuses anyway;
+   - a GET already streaming keeps reading its version, which only becomes
+     noncurrent, eligible a day later.
+2. **Take an age inventory of the prefix.** List every version under it with
+   `aws s3api list-object-versions --bucket <transcripts bucket> --prefix 96bulls/.upload-inbox/`.
+   Report counts only: the number of current and noncurrent versions, the
+   oldest `LastModified` of each, and the count older than 14 and 15 days.
+   Report no keys and no tenant ids.
+3. **Take an in-flight inventory.** Record
+   `aws sqs get-queue-attributes --attribute-names ApproximateNumberOfMessages ApproximateNumberOfMessagesNotVisible ApproximateAgeOfOldestMessage`
+   for the upload-admission queue and its DLQ.
+4. **Settle every live message on an old object.** Any message still in the
+   queue or DLQ for an object older than 14 days is acked `expired` by the
+   deployed consumer once it is received. If such uploads must be recovered,
+   that is a desktop re-send, not a redrive. Record the decision with the
+   inventory.
+5. **Apply the phase, then repeat the age inventory.** Repeat it until the
+   oldest version is within the eligibility bound (about 17 days plus S3's
+   lag). Keep repeating it periodically as the deletion evidence.
