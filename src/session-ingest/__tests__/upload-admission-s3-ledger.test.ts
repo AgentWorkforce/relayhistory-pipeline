@@ -83,7 +83,19 @@ const writeAuthority = (store: ObjectStore) => store.put(objectKey(fenceAuthorit
 function lambda(authority = true) {
   const s = scratchStore();
   cleanups.push(s.done);
-  const store = s.store;
+  // The store's LastModified on getObject, fixed just before the consumer's clock (T0) rather than the fs mtime (the
+  // wall clock): the hosted handler enforces a read deadline on the object's age, judged on these two clocks.
+  const inner = s.store;
+  const store: ObjectStore = {
+    backend: inner.backend,
+    head: (k) => inner.head(k),
+    get: (k, r) => inner.get(k, r),
+    getObject: async (k, r) => { const o = await inner.getObject(k, r); return { ...o, meta: { ...o.meta, lastModified: new Date(T0 - 1000) } }; },
+    list: (p, c) => inner.list(p, c),
+    presignGet: (k, t) => inner.presignGet(k, t),
+    put: (k, b, o) => inner.put(k, b, o),
+    delete: (k) => inner.delete(k),
+  };
   const authorityWritten = authority ? writeAuthority(store) : Promise.resolve();
   let fetched = 0;
   const lines: Record<string, unknown>[] = [];

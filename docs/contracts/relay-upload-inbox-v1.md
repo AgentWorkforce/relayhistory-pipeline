@@ -153,7 +153,7 @@ The existing `originId` + `receiptId` form of the same route stays unchanged (`a
 | 404    | `upload_unknown`         | neither the object, nor its tombstone, nor an outcome exists               |
 | 503    | `delivery_unavailable`   | store failure; sent with `Retry-After` (as `IngestUnavailable`, `src/session-ingest/deliver.ts:178-181`) |
 
-The desktop stops polling on 404 and on a terminal state. `parseUploadAdmissionStatus(value)` validates the 200 body with exact keys. The vectors `admissionStatus.pending`, `.admitted` and `.refused` pass it.
+The desktop stops polling on 404 and on a terminal state. On hosted, an upload nobody promoted ends as 404 too. The consumer never promotes an object older than 14 days (`UPLOAD_INBOX_MAX_OBJECT_AGE_MS`, by its `LastModified`). It records nothing for such an object, so the poll answers `pending` until the bucket's lifecycle removes it, and 404 after. So 404 can mean the upload was never admitted: unless the desktop re-sends the batch, it is lost (decision 0004, addendum 2026-12-09). `parseUploadAdmissionStatus(value)` validates the 200 body with exact keys. The vectors `admissionStatus.pending`, `.admitted` and `.refused` pass it.
 
 ## 6. Refusal codes (`UPLOAD_REFUSAL_CODES`, closed)
 
