@@ -89,6 +89,12 @@ export interface BobCostasDeps {
   sharedReadMinRemainingMs?: number;
   /** The delivery's lease budget (WORKER_LEASE_SECONDS, default 300 s), counted from the delivery's start. */
   leaseMs?: number;
+  /**
+   * BOB_COSTAS_EARLY_STALE_SKIP (default off): before any manifest, chunk, keyring or model call, one indexed
+   * read skips a delivery a newer revision has already superseded (`earlyStaleSkip`). undefined reads the
+   * environment when the handler is built.
+   */
+  earlyStaleSkip?: boolean;
 }
 
 /** Where Bob Costas publishes the bounded, scrubbed short summary for search (G6). */
@@ -404,6 +410,75 @@ export function readDeadlineMs(deps: Pick<BobCostasDeps, "readDeadlineMs">, env:
  */
 export function sharedReadFromEnv(env: NodeJS.ProcessEnv = process.env): boolean {
   return ["on", "true", "1"].includes((env.BOB_COSTAS_SHARED_READ ?? "").trim().toLowerCase());
+}
+
+export const EARLY_STALE_SKIP_VAR = "BOB_COSTAS_EARLY_STALE_SKIP";
+
+/** BOB_COSTAS_EARLY_STALE_SKIP: `on` or off (unset, empty, `off`); any other value refuses startup. */
+export function earlyStaleSkipFromEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env[EARLY_STALE_SKIP_VAR];
+  if (raw === undefined || raw === "" || raw === "off") return false;
+  if (raw !== "on") throw new Error(`96bulls: ${EARLY_STALE_SKIP_VAR} must be on or off`);
+  return true;
+}
+
+/** The skip reasons of `earlyStaleSkip`, distinct from the post-read `stale_revision`. */
+export const SUPERSEDED_BEFORE_READ = "superseded_before_read";
+export const POINTER_DELETED_BEFORE_READ = "pointer_deleted_before_read";
+
+/**
+ * One primary-key read of the session's index row and this kind's summary row, by the identity the
+ * session index keyed the row by (hoopdb/index.ts: the pointer's field, else the context's).
+ */
+const EARLY_STALE_SQL = `SELECT i.revision::text AS index_revision, (i.deleted_at IS NOT NULL) AS index_deleted,
+          s.revision::text AS summary_revision
+     FROM (SELECT 1) AS one
+     LEFT JOIN sessions.session_index AS i
+       ON i.org_id = $1 AND i.workspace_id = $2 AND i.harness = $3 AND i.session_id = $4 AND i.machine_id = $5
+     LEFT JOIN sessions.session_summaries AS s
+       ON s.org_id = $1 AND s.workspace_id = $2 AND s.harness = $3 AND s.session_id = $4 AND s.machine_id = $5 AND s.kind = $6`;
+
+/**
+ * BOB_COSTAS_EARLY_STALE_SKIP: whether this delivery is already superseded, decided before anything is read.
+ * Skips only on positive evidence, for the same (org, workspace, harness, session, machine):
+ *  - the index row holds a revision strictly newer than the job's (that revision's own fan-out carries it), or
+ *  - the index row is a tombstone at or past the job's revision (the manifest it named was deleted), or
+ *  - this kind's summary row holds a revision strictly newer than the job's (the pre-read `stale_revision`).
+ * An equal summary revision is never skipped here: the delivery may still have to re-encrypt after a key
+ * rotation, move the object beside a moved manifest, re-read after a cleared failure (notCurrentContent),
+ * reconcile the directory projection or run a regeneration. A job without a safe-integer revision or a full
+ * identity, or with no index row, proceeds exactly as before.
+ */
+async function earlyStaleSkip(
+  db: HoopDb,
+  kind: SummaryKind,
+  message: StageMessage,
+  pointer: RawPointer,
+): Promise<{ status: "skipped"; reason: string } | null> {
+  const revision = message.revision;
+  if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1) return null;
+  const pk = [
+    message.ctx.orgId,
+    pointer.workspaceId ?? message.ctx.workspaceId,
+    pointer.harness ?? message.ctx.harness,
+    pointer.sessionId ?? message.ctx.sessionId,
+    pointer.machineId ?? message.ctx.machineId,
+  ];
+  if (!pk.every((v) => typeof v === "string" && v.length > 0 && v !== "unknown")) return null;
+  const row = (
+    await db.query<{ index_revision: string | null; index_deleted: boolean | null; summary_revision: string | null }>(
+      EARLY_STALE_SQL,
+      [...pk, kind],
+    )
+  ).rows[0];
+  if (!row) return null;
+  const indexRevision = row.index_revision === null ? undefined : Number(row.index_revision);
+  if (indexRevision !== undefined && indexRevision > revision) return { status: "skipped", reason: SUPERSEDED_BEFORE_READ };
+  if (indexRevision !== undefined && row.index_deleted === true && indexRevision >= revision)
+    return { status: "skipped", reason: POINTER_DELETED_BEFORE_READ };
+  if (row.summary_revision !== null && Number(row.summary_revision) > revision)
+    return { status: "skipped", reason: SUPERSEDED_BEFORE_READ };
+  return null;
 }
 
 /** BOB_COSTAS_SHARED_READ_MIN_REMAINING_MS, default 60 s; a missing, malformed or out-of-range (1 s-600 s) value keeps it. */
@@ -1090,6 +1165,8 @@ export function bobCostasHandler(
   const sharedRead = (deps.sharedRead ?? sharedReadFromEnv()) && regenConfig === null;
   const minRemainingMs = sharedRead ? sharedReadMinRemainingMs(deps) : 0;
   const leaseMs = sharedRead ? leaseBudgetMs(deps) : 0;
+  // BOB_COSTAS_EARLY_STALE_SKIP (default off: no extra query); a malformed value refuses startup.
+  const early = deps.earlyStaleSkip ?? earlyStaleSkipFromEnv();
   return async (message, recorder, attempt) => {
     const pointer = message.payload as RawPointer;
     if (!pointer || typeof pointer.manifestKey !== "string")
@@ -1098,6 +1175,12 @@ export function bobCostasHandler(
         `summary-${kind} payload is not a raw pointer`,
         false,
       );
+    // Before any manifest, chunk, keyring or model call: a delivery a newer revision already superseded is
+    // acknowledged as skipped, in one indexed read instead of a whole session read.
+    if (early) {
+      const superseded = await earlyStaleSkip(deps.db, kind, message, pointer);
+      if (superseded) return superseded;
+    }
     // The manifest GET runs before any chunk read: bound it by BOB_COSTAS_READ_DEADLINE_MS of elapsed
     // wall time, so a stalled manifest read fails as summary_read_deadline (retryable) instead of holding
     // the delivery until liveness kills the pod. A timer, not deps.now: the GET's

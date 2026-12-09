@@ -291,6 +291,51 @@ With the flag on, Bob Costas refuses to start when:
 On start it logs one `bob costas summary sweep` line with `state=bounded_on`,
 `window_seconds`, `page_rows` and `catchup_seconds`.
 
+**Superseded summary jobs.** Every indexed upload revision fans out one
+`summary-short` and one `summary-long` job, so a session that uploads many times
+queues many jobs per kind, and all but the newest end as `stale_revision` only
+after a whole session read. Two flags, each default off (off is today's code and
+SQL, byte for byte); rollback for either is to unset it and restart the pods
+that read it.
+
+- `BOB_COSTAS_EARLY_STALE_SKIP=on` (Bob Costas; unset, empty or `off` is off,
+  anything else refuses startup; logged at start as `bob costas early stale
+  skip` with `state`). Before any manifest, Locker, keyring or model call, one
+  primary-key read of `sessions.session_index` and this kind's
+  `sessions.session_summaries` row, for the same org, workspace, harness,
+  session and machine. The delivery is acknowledged as skipped with reason
+  `superseded_before_read` when the index row holds a revision strictly newer
+  than the job's (that revision's own job carries it) or the summary row
+  does, and with `pointer_deleted_before_read` when the index row is a
+  tombstone at or past the job's revision. An equal summary revision is never
+  skipped (the delivery may still re-encrypt, move the object, re-read after a
+  cleared failure, reconcile the directory or regenerate); a job with no
+  revision, no full identity or no index row runs as before. No schema change.
+- `SUMMARY_ENQUEUE_COALESCE=on` (the producers: consumer-service, the
+  session-pipeline Lambda and the HoopDb indexer; `on` in any case is on,
+  anything else is off and never stops ingest). On the publication path, which
+  is the only one that enqueues inside one transaction, each `summary-short` /
+  `summary-long` message with a full identity and a numeric revision keeps at
+  most one pending, never-delivered job per (org, workspace, harness, session,
+  machine, stage): under a per-key `pg_advisory_xact_lock` (held to COMMIT),
+  an existing job with this revision of this manifest or a newer one leaves
+  nothing to write; otherwise the first such job in claim order is replaced
+  by the new message, keeping its `visible_at` (queue position); with none,
+  the message is inserted as today. A job under a live lease, one with an
+  attempt counted (retrying) or a dead-lettered one is never touched: a new
+  pending job is inserted beside it. The replacement carries the newest
+  message's trace id, work key, context and enqueue time, so the
+  observability trigger columns are the newest trace's and the superseded
+  traces record no summary event. `status-classify` and every other stage
+  always take the plain INSERT. No schema change and no index. It needs
+  SELECT, INSERT and DELETE on `sessions.pipeline_jobs`; a role without them
+  (`search_consumer_runtime` is INSERT-only by
+  `supabase/bootstrap/session_consumer_role.sql`) keeps the plain INSERT and
+  logs `summary enqueue coalesce off` with `reason=queue_privilege_missing`
+  once per process. Granting those to the consumer role is a role change
+  (bootstrap and its verify allowlist) that needs the owner's explicit
+  approval.
+
 Walk latency trade-off: work that becomes due without `indexed_at` moving waits
 for the catch-up walk, which takes ceil(live rows / `SUMMARY_SWEEP_PAGE_ROWS`)
 ticks and restarts from the top whenever the worker restarts (its cursor is in
