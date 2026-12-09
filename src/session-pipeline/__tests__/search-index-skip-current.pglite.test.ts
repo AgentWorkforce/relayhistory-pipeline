@@ -77,6 +77,9 @@ describe("skip-current on (hosted ClickHouse binding)", () => {
     const skipped = lines.flatMap((l) => l.split("\n")).filter((l) => l.includes("search index skipped")).map((l) => JSON.parse(l) as Record<string, unknown>);
     expect(skipped.length).toBe(1);
     expect(skipped[0]).toMatchObject({ stage: "search-index", org_id: SCOPE.orgId, session_id: SCOPE.sessionId, reason: "already_current" });
+    // The latency fields: reconcile bodies with no SentTimestamp and no upload time give the origin only.
+    expect(skipped[0]!.queue_origin).toBe("sweep");
+    expect(["event_age_ms" in skipped[0]!, "s3_event_age_ms" in skipped[0]!]).toEqual([false, false]);
     expect(lines.some((l) => l.includes("search index reconciled"))).toBe(false);
     // The pointer stage still read the manifest; the search stage read no chunk.
     expect(r.reads.count - reads).toBeLessThanOrEqual(x.keys.length);

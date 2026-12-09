@@ -63,9 +63,10 @@ async function record(s: Scenario): Promise<Entry[]> {
                 for (const field of ["source_read_ms", "index_scan_ms", "locked_apply_ms", "write_calls", "write_batches"])
                   if (typeof parsed[field] !== "number" || (parsed[field] as number) < 0) phaseMetricError = `missing search phase metric ${field}`;
               // Additive timing fields are validated above, then removed from the pre-existing
-              // flag-off behavior golden because wall time is intentionally nondeterministic.
+              // flag-off behavior golden because wall time is intentionally nondeterministic. The additive
+              // latency fields (event_age_ms, s3_event_age_ms, queue_origin) are pinned in pipeline.test.ts.
               const { ts: _ts, duration_ms: _d, source_read_ms: _sr, index_scan_ms: _is, locked_apply_ms: _la,
-                write_calls: _wc, write_batches: _wb, ...entry } = parsed;
+                write_calls: _wc, write_batches: _wb, event_age_ms: _q, s3_event_age_ms: _s3, queue_origin: _o, ...entry } = parsed;
               if (entry.stage === "search-index") lines.push(entry);
             } catch {}
         return (w as (...a: unknown[]) => boolean).call(stream, chunk, ...rest);
