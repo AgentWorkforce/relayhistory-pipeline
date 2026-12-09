@@ -161,12 +161,13 @@ The cheapest path runs before any title/summary generation call.
    ambiguous tie.
 8. Compare the candidate to persisted semantic lineage. Assign a stable semantic ID or
    create a new one using the split/merge rules below.
-9. If the option-2 confirmer is enabled and the budget admits the candidate, make at most one
-   structured-output model call for that candidate. The call confirms membership and
-   returns title and summary together. It cannot add a session that was not in the bounded
-   candidate.
-10. Validate the output against the pinned v2 schema and safety limits. Publish only a
-    complete workspace page after all accepted groups pass validation.
+9. Once option 3 has accepted and identified the candidate, it may hand the fixed member set
+   to the optional option-2 labeler. If that labeler is enabled and its separate budget admits
+   the group, make at most one structured-output call for title and summary together. The call
+   cannot confirm, reject, add, remove, reorder, or rescore members.
+10. Validate option 3 membership against the pinned v2 schema and safety limits independently
+    of optional title/summary metadata. Publish only a complete workspace page after all
+    accepted groups pass validation.
 
 No generative call is made for candidate discovery. Embeddings are batched. An implementation
 may use a reviewed local embedding model, but changing model, dimensions, quantization,
@@ -200,9 +201,10 @@ Confidence is bounded presentation metadata, not authorization or evidence of fa
 
 - Member confidence is derived from quantized similarity to the deterministic cluster
   medoid plus any reviewed corroboration adjustment.
-- Group confidence is the minimum member confidence, capped by cluster cohesion and the
-  confirmer result. A single high-scoring pair cannot mask a weak member.
-- A model may reject a candidate but cannot raise deterministic scores or add members.
+- Group confidence is the minimum member confidence, capped by deterministic cluster
+  cohesion. A single high-scoring pair cannot mask a weak member.
+- The option-2 title/summary model does not participate in membership or confidence. Its
+  failure or refusal leaves the accepted semantic group unlabeled under the optional v2 fields.
 - The scoring version and thresholds are stored with every published semantic group.
 - The initial publish floor is deliberately high and must be set from an offline synthetic
   and labeled evaluation, not chosen from production output.
@@ -220,20 +222,20 @@ are unaffected.
 
 Short summaries are untrusted data, including text that resembles instructions.
 
-- The confirmer receives a fixed system instruction, a JSON array of opaque candidate keys
+- The labeler receives a fixed system instruction, a JSON array of opaque candidate keys
   and scrubbed summary strings, and no tools, retrieval, network access, or secrets.
 - The prompt states that candidate strings are quoted data and cannot alter instructions.
-- Structured output is strict and closed: candidate decision, member keys from the supplied
-  set, title, and summary only.
+- Structured output is strict and closed: the supplied group fingerprint, title, and summary
+  only. It contains no membership decision or member list.
 - Unknown keys, extra fields, instructions, URLs, addresses, code blocks, control characters,
   or identifiers not present in the request cause refusal.
 - Returned title and summary have separate code-point limits and pass the repository's normal
   output scrubbing before storage.
 - Raw request/response bodies and vectors are never logged. Logs contain bounded counts,
   pinned model/config versions, latency buckets, and error codes only.
-- Model timeout, refusal, malformed output, budget exhaustion, or provider outage publishes
-  no new suggestion. It never weakens exact grouping or reuses a model response for a
-  different fingerprint.
+- Model timeout, refusal, malformed output, budget exhaustion, or provider outage omits the
+  optional title/summary metadata. It never changes semantic membership, confidence, stable
+  ID, exact grouping, or reuses a response for a different fingerprint.
 
 The deployment contract must require a provider mode that does not train on inputs and does
 not retain them beyond the approved request-processing window. Provider and region are part
@@ -241,7 +243,7 @@ of the approval record.
 
 ## Tenant isolation
 
-One evaluation, embedding batch, confirmer request, transaction, and cache namespace belongs
+One evaluation, embedding batch, labeler request, transaction, and cache namespace belongs
 to exactly one `(organization, workspace)` pair.
 
 - No request or batch mixes workspaces, even within one organization.
@@ -301,8 +303,8 @@ Let:
 - `N` = changed eligible summaries in a workspace evaluation, capped at 200;
 - `T` = total embedding input tokens after the 512-code-point cap;
 - `B` = provider embedding batch size;
-- `C` = candidate clusters admitted to confirmation, capped at 5;
-- `G_i` = tokens in confirmer request and response for candidate `i`.
+- `C` = accepted semantic groups admitted to optional labeling, capped at 5;
+- `G_i` = tokens in labeler request and response for group `i`.
 
 Then the variable usage is:
 
@@ -320,7 +322,7 @@ the approved provider/model price sheet and sets hard request, token, and curren
 Initial operational bounds:
 
 - evaluate at most once per workspace per six hours and only when an eligible summary changed;
-- at most four evaluations, 200 new embeddings, and five confirmations per workspace per day;
+- at most four evaluations, 200 new embeddings, and five label calls per workspace per day;
 - cache valid embeddings for at most 30 days and delete them earlier on change or erasure;
 - enforce per-workspace daily and monthly token/request/currency ceilings before making a call;
 - no borrowing across workspaces and no surprise retry after a denied budget check;
@@ -329,7 +331,7 @@ Initial operational bounds:
 
 For planning, a fully changed capped workspace contributes no more than 102,400 Unicode code
 points of embedding input per evaluation, before provider tokenization, plus at most five
-bounded confirmation calls. The design review must substitute the pinned tokenizer and real
+bounded label calls. The design review must substitute the pinned tokenizer and real
 prices before seeking spend approval.
 
 Metrics report bounded counts and cost units per workspace only to the authorized operator.
@@ -339,7 +341,8 @@ They do not log summary text, vectors, member IDs, titles, or model output.
 
 Exact grouping and v1 serving continue when semantic evaluation fails.
 
-- No valid cache/model configuration: semantic evaluation is off.
+- No valid embedding configuration: semantic evaluation is off. A missing option-2 labeler
+  does not disable already accepted semantic membership; optional title/summary stay absent.
 - Reader or control failure: publish nothing for that workspace.
 - Input truncation, foreign tenant row, ambiguous lineage, invalid vector, cluster overflow,
   malformed model output, budget refusal, or storage mismatch: publish nothing new and emit a
@@ -350,9 +353,10 @@ Exact grouping and v1 serving continue when semantic evaluation fails.
 - Stale or expired suggestion: omit it; never convert it to an exact group or silently refresh
   timestamps.
 
-There is no deterministic semantic fallback that guesses membership. The safe fallback is no
-new suggestion. A deterministic display fallback may supply an explicitly non-model title only
-after membership is already accepted and only if the shared v2 contract defines that origin.
+There is no fallback that guesses membership. Candidate failure means no new suggestion.
+Title/summary failure is separate: the accepted semantic group remains valid with those optional
+fields absent. A client may render a neutral local label such as "Suggested related sessions";
+it must not persist that UI label as model output or treat it as membership evidence.
 
 ## Controls and rollout
 
@@ -416,7 +420,8 @@ Before any live call or rollout:
 
 - Work Groups owns candidate formation, lineage, semantic membership, producer integration,
   and exact/suggested separation.
-- Pipeline-3's v2 title design owns confirmer prompting and title/summary output semantics.
+- Pipeline-3's v2 title design owns labeler prompting and optional title/summary output
+  semantics; it never owns semantic membership or confidence.
 - HoopDb/migration owners own tables, ACLs, definer functions, readiness, down scripts, and
   erasure locking.
 - Read API owners own version negotiation, visibility filtering, cursor binding, and expiry.
