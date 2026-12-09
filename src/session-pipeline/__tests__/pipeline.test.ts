@@ -880,6 +880,109 @@ describe("search index: a busy session is requeued, not waited on (review #2 N2)
   });
 });
 
+describe("low-priority lane: a superseded event's passes leave the live lane (ConsumerDeps.lowPriority)", () => {
+  const put = (key: string, eTag: string, sequencer = "01") =>
+    JSON.stringify({ Records: [{ eventSource: "aws:s3", eventName: "ObjectCreated:Put", eventTime: AT, s3: { bucket: { name: "bucket" }, object: { key, eTag, sequencer } } }] });
+  async function lane(opts: { lowPriority?: boolean; failHandoff?: boolean } = {}) {
+    const key = await writeSession("srv_bb", [event("r1", "1", Date.parse("2026-11-01T10:00:01Z"), "hello")]);
+    const etag = (await reader.read(key))!.etag!;
+    const ch = fakeClickHouse();
+    const sb = fakeSupabase(() => [key]);
+    const handedOff: string[] = [];
+    const db = { ...sb.tx, pool: undefined, end: async () => {} } as unknown as HoopDb;
+    const bindings = { PIPELINE_ORG_FROM_PREFIX: "true", PIPELINE_KEY_PREFIX: "96bulls" };
+    const deps: ConsumerDeps = {
+      pointer: { db, lock: memoryLock(), reader, exists: async (k) => (await store.head(objectKey(k))) !== undefined, orgs: prefixOrgResolver, allowPrefix: (prefix, org) => prefixAllowed(bindings, prefix, org), fanout: droppedFanout },
+      search: searchDeps(ch.ch, sb.transact),
+      requeue: async () => { throw new Error("no requeue expected"); },
+      ...(opts.lowPriority === false ? {} : { lowPriority: async (k: string) => { if (opts.failHandoff) throw new Error("sqs down"); handedOff.push(k); } }),
+    };
+    const upserts = () => sb.calls.filter((c) => c.includes("upsert_session_index")).length;
+    return { key, etag, ch, deps, handedOff, upserts };
+  }
+
+  test("superseded (the manifest was rewritten since the event): pointer written here, search handed off, message done", async () => {
+    const l = await lane();
+    expect(l.etag).not.toBe("stale");
+    expect((await processBatch([{ messageId: "m", body: put(l.key, "stale") }], l.deps)).batchItemFailures).toEqual([]);
+    expect(l.handedOff).toEqual([l.key]);
+    expect(l.upserts()).toBe(1);
+    expect(l.ch.final()).toHaveLength(0);
+  });
+
+  test("the current event (its ETag is the manifest's, quoted or not) runs on the live lane and hands nothing off", async () => {
+    for (const quoted of [false, true]) {
+      const l = await lane();
+      await processBatch([{ messageId: "m", body: put(l.key, quoted ? `"${l.etag}"` : l.etag) }], l.deps);
+      expect(l.handedOff).toEqual([]);
+      expect(l.ch.final()).toHaveLength(1);
+    }
+  });
+
+  test("one current event of the scope in the batch keeps the whole scope on the live lane", async () => {
+    const l = await lane();
+    await processBatch([{ messageId: "a", body: put(l.key, "stale", "01") }, { messageId: "b", body: put(l.key, l.etag, "02") }], l.deps);
+    expect(l.handedOff).toEqual([]);
+    expect(l.ch.final()).toHaveLength(1);
+  });
+
+  test("a busy requeue (key-only), a current or a stale-ETag reconcile coalesced with a stale sequenced PUT keeps the pass live, in either order", async () => {
+    const reconcile = (key: string, etag?: string) => JSON.stringify({ reconcile: { key, ...(etag ? { etag } : {}) } });
+    for (const etagOf of [() => undefined, (l: { etag: string }) => l.etag, () => "older"] as const)
+      for (const reconcileFirst of [false, true]) {
+        const l = await lane();
+        const stale = { messageId: "put", body: put(l.key, "stale", "05") };
+        const rec = { messageId: "rec", body: reconcile(l.key, etagOf(l)) };
+        const res = await processBatch(reconcileFirst ? [rec, stale] : [stale, rec], l.deps);
+        expect(res.batchItemFailures).toEqual([]);
+        expect(l.handedOff).toEqual([]);
+        expect(l.upserts()).toBe(1);
+        expect(l.ch.final()).toHaveLength(1);
+      }
+  });
+
+  test("a scheduled reconcile body stays live even when its listed ETag is stale (the safety net never moves)", async () => {
+    const l = await lane();
+    expect((await processBatch([{ messageId: "rec", body: JSON.stringify({ reconcile: { key: l.key, etag: "older", version: "v1" } }) }], l.deps)).batchItemFailures).toEqual([]);
+    expect(l.handedOff).toEqual([]);
+    expect(l.ch.final()).toHaveLength(1);
+  });
+
+  test("control: two stale sequenced PUTs for the key are handed off together, in either order", async () => {
+    for (const newerFirst of [false, true]) {
+      const l = await lane();
+      const a = { messageId: "a", body: put(l.key, "stale-a", "05") }, b = { messageId: "b", body: put(l.key, "stale-b", "06") };
+      expect((await processBatch(newerFirst ? [b, a] : [a, b], l.deps)).batchItemFailures).toEqual([]);
+      expect(l.handedOff).toEqual([l.key]);
+      expect(l.upserts()).toBe(1);
+      expect(l.ch.final()).toHaveLength(0);
+    }
+  });
+
+  test("never handed off: an event without an ETag (requeue, reconcile) or without the lane", async () => {
+    const l = await lane();
+    await processBatch([{ messageId: "m", body: JSON.stringify({ reconcile: { key: l.key } }) }], l.deps);
+    expect(l.handedOff).toEqual([]);
+    expect(l.ch.final()).toHaveLength(1);
+    const off = await lane({ lowPriority: false });
+    expect((await processBatch([{ messageId: "m", body: put(off.key, "stale") }], off.deps)).batchItemFailures).toEqual([]);
+    expect(off.ch.final()).toHaveLength(1);
+  });
+
+  test("a failed handoff runs the pass on the live lane instead (never worse than without the lane)", async () => {
+    const l = await lane({ failHandoff: true });
+    expect((await processBatch([{ messageId: "m", body: put(l.key, "stale") }], l.deps)).batchItemFailures).toEqual([]);
+    expect(l.ch.final()).toHaveLength(1);
+  });
+
+  test("a superseded event whose pointer stage failed is retried, not handed off", async () => {
+    const l = await lane();
+    const failing = { ...l.deps, pointer: { ...l.deps.pointer, orgs: { orgFor: async () => { throw new Error("db down"); } } } } as unknown as ConsumerDeps;
+    expect((await processBatch([{ messageId: "m", body: put(l.key, "stale") }], failing)).batchItemFailures).toEqual([{ itemIdentifier: "m" }]);
+    expect(l.handedOff).toEqual([]);
+  });
+});
+
 describe("streamed reconcile on the Lambda: one streamed scope per invocation, within the context's deadline (issue 610 L3 D1)", () => {
   const T0 = Date.parse("2026-11-01T10:00:01Z");
   const put = (key: string) => JSON.stringify({ Records: [{ eventSource: "aws:s3", eventName: "ObjectCreated:Put", eventTime: AT, s3: { bucket: { name: "bucket" }, object: { key, eTag: "e", sequencer: "01" } } }] });
@@ -1655,6 +1758,37 @@ describe("latency fields (s3_event_age_ms, event_age_ms, queue_origin) on the po
     }
   });
 
+  test("a debounce_covered skip carries no lag fields (its ages would be the debounce wait); an already_current skip keeps them", async () => {
+    const key = await one();
+    const { deps } = consumer(() => [key], () => T0 + 9_000);
+    const spy = spyOn(searchIndexModule, "indexSearchScope");
+    try {
+      for (const [reason, lag] of [["debounce_covered", {}], ["already_current", { s3_event_age_ms: 9_000, event_age_ms: 5_000, queue_origin: "s3" }]] as const) {
+        spy.mockResolvedValue({ manifests: 1, rows: 0, inserted: 0, deleted: 0, complete: true, skipped: true, reasons: [reason] });
+        const lines = await captured(() => processBatch([msg("m1", put(key, "01"), T0 + 4_000)], deps));
+        const [skipped, ...more] = lines.filter((l) => l.message === "search index skipped");
+        expect(more).toEqual([]);
+        expect(skipped!.reason).toBe(reason);
+        expect(lagOf(skipped)).toEqual(lag);
+      }
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  test("the low-priority handoff line carries the lag fields", async () => {
+    const key = await one();
+    const handedOff: string[] = [];
+    const { deps } = consumer(() => [key], () => T0 + 9_000);
+    // put() names the ETag "e", never the manifest's: a superseded S3 notification.
+    const lines = await captured(() => processBatch([msg("m1", put(key, "01"), T0 + 4_000)], { ...deps, lowPriority: async (k) => void handedOff.push(k) }));
+    expect(handedOff).toEqual([key]);
+    const [line, ...more] = lines.filter((l) => l.message === "search index superseded, moved to low priority");
+    expect(more).toEqual([]);
+    expect(lagOf(line)).toEqual({ s3_event_age_ms: 9_000, event_age_ms: 5_000, queue_origin: "s3" });
+    expect(reconciled(lines)).toEqual([]);
+  });
+
   test("the carried upload time never reaches the pointer stage: indexPointer gets the event without it", async () => {
     const key = await one();
     const { deps } = consumer(() => [key], () => T0 + 5_000);
@@ -1668,6 +1802,10 @@ describe("latency fields (s3_event_age_ms, event_age_ms, queue_origin) on the po
       // Nor does the no-uploads marker.
       spy.mockClear();
       await captured(() => processBatch([msg("m2", requeueBody(key, undefined, true), T0 + 1_000)], deps));
+      expect(spy.mock.calls.map((c) => c[0])).toEqual([{ provider: "s3", key }]);
+      // Nor does the search debounce mark.
+      spy.mockClear();
+      await captured(() => processBatch([msg("m3", requeueBody(key, AT, undefined, "2026-11-01T10:00:30.123456Z"), T0 + 1_000)], deps));
       expect(spy.mock.calls.map((c) => c[0])).toEqual([{ provider: "s3", key }]);
     } finally {
       spy.mockRestore();
