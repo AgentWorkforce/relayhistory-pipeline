@@ -1602,7 +1602,16 @@ test("read retry (review HOLD de7d5224): one budget per object covers the BODY, 
 test("read retry (review HOLD acf7f509): a routed LIST settles both buckets before a retry or refusal; a retry is charged only when its attempt starts", async () => {
   const fast = { attempts: 5, baseMs: 200, maxMs: 5_000, sleep: async () => {} };
   const prefix = objectKey(`${ROOT}/.admission-inbox/${ORG1}`);
-  const tick = () => new Promise((r) => setTimeout(r, 5));
+  // No fixed sleeps: each step waits for the state it is about to judge (bounded, so a hang still fails), then gives
+  // the event loop a few turns in which a wrongly early retry would show. A loaded host changes how long a step takes,
+  // never which state it reaches (a 5 ms tick used to be read before the next attempt's LIST had started).
+  const until = async (what: string, reached: () => boolean) => {
+    for (const end = Date.now() + 10_000; !reached(); ) {
+      if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+      await new Promise((r) => setTimeout(r, 1));
+    }
+  };
+  const turns = async () => { for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r)); };
   // The Locker bucket answers 503 at once; the ledger bucket's LIST is HELD until released.
   const build = (mainErr: () => Error) => {
     const main = fresh(), ledger = fresh();
@@ -1624,9 +1633,14 @@ test("read retry (review HOLD acf7f509): a routed LIST settles both buckets befo
   let settled = false;
   const lp = t.store.list(prefix).then(() => { settled = true; }, (e) => { settled = true; throw e; });
   for (let i = 0; i < 5; i++) {
-    await tick();
+    // Attempt i+1 has both LISTs out: the Locker one failed at once, the ledger one is held.
+    await until(`attempt ${i + 1}'s held ledger LIST`, () => t.held.length === 1 && t.stats().mainLists === i + 1);
+    await turns();
+    // While it is held: not answered, and no further attempt on either bucket (a retry before both settle would be a
+    // second Locker LIST and a second outstanding ledger LIST).
     expect(settled).toBe(false);
-    expect(t.stats()).toMatchObject({ active: 1, maxActive: 1, ledgerLists: i + 1 });
+    expect(t.stats()).toEqual({ active: 1, maxActive: 1, ledgerLists: i + 1, mainLists: i + 1 });
+    expect(t.counter.retries).toBe(i);
     t.held.shift()!();
   }
   await expect(lp).rejects.toMatchObject({ code: "transient" });
@@ -1636,8 +1650,9 @@ test("read retry (review HOLD acf7f509): a routed LIST settles both buckets befo
   const d = build(() => new ObjectStoreError("unauthorized", "s3", "x", { status: 403 }));
   let dSettled = false;
   const dp = d.store.list(prefix).then(() => { dSettled = true; }, (e) => { dSettled = true; throw e; });
-  await tick();
-  expect([dSettled, d.stats().active]).toEqual([false, 1]);
+  await until("the permanent case's held ledger LIST", () => d.held.length === 1 && d.stats().mainLists === 1);
+  await turns();
+  expect([dSettled, d.stats()]).toEqual([false, { active: 1, maxActive: 1, ledgerLists: 1, mainLists: 1 }]);
   d.held.shift()!();
   await expect(dp).rejects.toMatchObject({ code: "unauthorized" });
   expect(d.stats()).toMatchObject({ active: 0, ledgerLists: 1, mainLists: 1 });
@@ -1645,12 +1660,13 @@ test("read retry (review HOLD acf7f509): a routed LIST settles both buckets befo
 
   // Receipt accuracy: a read whose backoff ends after the stage stopped makes no second request and charges no retry.
   const counter: { retries: number; stopped?: boolean } = { retries: 0 };
-  let release!: () => void, gets = 0;
+  let release: (() => void) | undefined, gets = 0;
   const pending = withMarkerReadRetry(async () => { gets++; throw new ObjectStoreError("transient", "s3", "x", { status: 503 }); },
     { ...fast, sleep: () => new Promise<void>((r) => { release = r; }) }, counter);
-  await tick();
+  await until("the first attempt's backoff", () => release !== undefined);
+  expect([gets, counter.retries]).toEqual([1, 0]);
   counter.stopped = true;
-  release();
+  release!();
   await expect(pending).rejects.toMatchObject({ code: "transient" });
   expect([gets, counter.retries]).toEqual([1, 0]);
 });
