@@ -10,7 +10,7 @@ Inputs to this design:
   optional fields in contract `session-intel-work-groups/2`. Model use is capped and off by default per workspace.
 - **Semantic membership (option 3):** owned exclusively by work-groups-lead in
   `docs/design/work-groups-v2-semantic-suggestions.md` on `review/work-groups-lead-semantic-suggestions` @
-  `d40c4c44fbf79e99c9dc58d1e08f2d1d55f7f6b8` (tree `739e3147`). That covers candidate formation, membership, confidence, stable ids
+  `7efea48392d05f98d14a4654dd5ca32d499be78d` (tree `32be93da`). That covers candidate formation, membership, confidence, stable ids
   and lineage. Part B below defines only the shared interface; section C records how the two drafts were
   reconciled.
 
@@ -54,9 +54,11 @@ and summary and nothing else. It never confirms, rejects, adds, removes, reorder
 
 ### A1. Contract v2 (additive)
 
-v2 is the v1 payload plus optional keys, and it works on every group kind. Every v1 key keeps its v1 meaning and
-value. In particular `summary` stays the deterministic v1 value: the task title for task-title groups, null for
-spawn groups, null for semantic groups. Ids, evidence, members, edges and the v1 route are **unchanged**.
+For exact groups, v2 is the v1 payload plus optional keys and every v1 key keeps its v1 meaning and value. In
+particular `summary` stays the deterministic v1 value: the task title for task-title groups and null for spawn
+groups. A semantic group is a v2-only discriminated variant and omits the legacy v1 `summary` key; it never writes
+null or puts generated text into that field. Exact-group ids, evidence, members, edges and the v1 route are
+**unchanged**.
 
 The new group keys are **optional and non-null**: a key that does not apply is absent, never null.
 
@@ -101,17 +103,20 @@ Rules:
 - **Unit of work:** one *(group, audience)* variant, for any group kind. The labeller reads the group `id`, `kind`
   (as a hint) and its **fixed** member list. It never modifies them.
 - **Audience and visibility before generation.** Visibility is per user and per session, so one title for the whole
-  group can encode a session that some viewer cannot see. For each group, the labeller lists the distinct sets
-  *A(u) = members visible to user u*, taken over the users who can see at least one member. It generates at most 4
-  variants per group, largest audience first. A variant's inputs are drawn only from A(u): up to 12 members, the
-  owner first and then the most recent.
+  group can encode a session that some viewer cannot see. For each exact group, the labeller lists the distinct
+  sets *A(u) = members visible to user u*, taken over the users who can see at least one member. It generates at
+  most 4 variants per group, largest audience first. A variant's inputs are drawn only from A(u): up to 12 members,
+  the owner first and then the most recent. For a semantic group, option 3 supplies exactly one authorized-audience
+  member set and the labeller may label only that complete set. It never generates a partial semantic variant.
 - **Serving rule (read time, current grants).** `page_v2` serves a variant only if its stored `audience` set
   **equals** the viewer's currently visible member set for that group, computed in the same `visible_sessions` CTE
   that v1 uses. Because inputs are a subset of the audience, generated text never encodes a hidden session. Equality
   also means revocation and deletion take effect immediately: the sets stop matching and the viewer gets the
   fallback, with `labelFallback: pending` (fixture C). There is deliberately no `visibility` reason: it would tell the viewer that a label exists for a wider audience, and so that hidden members exist. `pending` is indistinguishable from "not generated yet for this audience".
-  - Option 3 governs how a semantic group itself is reduced or omitted for a partial viewer. A recomputed group no
-    longer matches any variant, so its labels are absent.
+  - A semantic group is served only when the viewer can see its complete fixed member set and all summary-evidence
+    references under the current authorization revision. Partial visibility or revocation omits the whole group and
+    every derived field; it is never filtered or recomputed. This prevents a hidden bridge member from changing a
+    visible result. Labels are necessarily absent with the omitted group.
 - **Erasure.** Generated text is derived data. Session erase and user erase must delete, in the same transaction,
   every label and snapshot label whose `audience` contains the erased session. This needs a hook in the erase
   functions, owned by the erase owners. Labels stay off until that hook lands.
@@ -161,6 +166,10 @@ Rules:
 - **Logging and provider.** Request and response bodies are never logged; only bounded counts, versions, latency
   buckets and reason codes are. The provider mode must neither train on nor retain inputs, matching option 3, and
   that requirement is part of the spend approval.
+- **Request-local model alias.** The worker accepts only a reviewed alias from a closed deployment map. For each
+  request the alias resolves to the pinned provider, model/version, region, tokenizer, price sheet and retention
+  mode included in the fingerprint and budget reservation. Unknown or free-text provider/model values are refused,
+  and no process-global mutable alias or previous workspace's resolved configuration may be reused.
 - **UI.** Text is labelled AI-generated whenever `titleSource = model`.
 
 ### A4. Where it runs and storage
@@ -185,7 +194,10 @@ Rules:
       unscrubbed summaries), `work_group_labels_write_v1` and `work_group_labels_for_v1`.
     - Labels are attached inside one owner transaction, `work_groups_publish_v2`, which writes the exact groups
       through the v1 tables, option 3's semantic snapshot rows (option 3's tables) and the snapshot labels. Either
-      the whole workspace page is published or none of it is.
+      the whole authorized-audience workspace page is published or none of it is. HoopDb/migration owners own the
+      definer function, transaction boundary, database invariants and migration lifecycle. Work Groups owns the
+      semantic/lineage validation contract; this lane owns the label validation contract; reader owners own the
+      projection. Semantic rows and label rows are not independently committed.
     - `work_groups_page_v2` is callable by `bulls96_read_api` only.
   - Controls: the controls CHECK and the `session_intel_controls_v1` feature list gain `work_group_labels`.
   - Untouched: `work_groups_page_v1`, `work_groups_publish_v1` and the v1 tables. Because v2 data lives beside the
@@ -240,6 +252,15 @@ per-token prices, a parameter of this design.
 The global cap covers today's high estimate with headroom. At 9x it binds on purpose: raising it is a spend
 decision. The hard ceiling is 3,000 × (4,000 + 256), about 12.8M tokens per day.
 
+Before a label request leaves the process, the worker atomically reserves its worst-case call count, input tokens,
+output tokens and currency against the workspace, organization and global daily ceilings using the request-local
+approved model alias and price sheet. Two workers racing for the last unit cannot both submit. A timeout, lost
+acknowledgement or otherwise unknown provider outcome remains reserved and charged at the worst case until an
+authoritative provider/idempotency readback settles it; it is not retried merely because the response was lost.
+This label reservation is separate from option 3's embedding reservation, although both count toward the same
+approved workspace currency ceiling. A refused label reservation leaves fixed membership publishable with label
+keys absent.
+
 ## Part B: semantic grouping interface (membership owned by option 3)
 
 This part defines only the interface. The candidate algorithm, confidence scoring and calibration, display
@@ -263,11 +284,18 @@ thresholds, lineage, semantic storage and semantic visibility reduction are all 
   `summaryVersion` is `short_summary_generated_at` and `candidateFingerprint` is option 3's digest of its ordered,
   versioned, scrubbed inputs and configuration. The visibility filter applies to `session` exactly as it does for
   v1 evidence. Exact groups keep v1 event evidence. Generated text carries no evidence.
-- **Exact-only fields** on a semantic group are present and empty or unknown: `summary: null`, `ownerSessions: []`,
-  `edges: []`, `decisions: []`, `pullRequests: []`, outcome `unknown`, `state: "unknown"`, member role `unknown`.
+- **Exact-only fields** on a semantic group are present and empty or unknown where the v2 semantic variant requires
+  them: `ownerSessions: []`, `edges: []`, `decisions: []`, `pullRequests: []`, outcome `unknown`, state `unknown`,
+  and member role `unknown`. The legacy v1 `summary` key is absent, never null; model text appears only in the
+  optional v2 `generatedSummary` key.
+- **Visibility is all-or-nothing for semantic groups.** If any member or summary-evidence reference is not visible
+  under the current authorization revision, `page_v2` omits the complete semantic group and all title, summary,
+  score, count, freshness and lineage-derived fields. It never filters a member or recomputes a smaller semantic
+  projection. Exact groups retain their existing v1 visibility behavior.
 - **Handoff into one snapshot.** Option 3 publishes accepted semantic groups into its own snapshot-scoped rows
   inside the same `work_groups_publish_v2` transaction. `page_v2` merges them with the exact groups in one id-ordered
-  page and cursor. `page_v1` never reads them.
+  page and cursor. HoopDb/migration owners own this one atomic definer transaction; Work Groups and the labeller own
+  their respective validation inputs, not separate commit points. `page_v1` never reads semantic or label rows.
 - **Option 3 to labeller.** The labeller consumes any published group through this contract:
 
   ```ts
@@ -294,28 +322,23 @@ thresholds, lineage, semantic storage and semantic visibility reduction are all 
   exactly as option 3 or the v1 producer published it, with the optional label keys absent. A semantic group stays
   valid without a title. The labeller cannot cause a group to be dropped, delayed or changed.
 
-## C. Reconciliation with option 3 (`d40c4c44`, tree `739e3147`)
+## C. Reconciliation with option 3 (`7efea483`, tree `32be93da`)
 
 | Topic | Resolution |
 |---|---|
 | Kind | Shared value `"semantic"`. `"suggested"` stays reserved and unemitted. |
 | Evidence | `recorded_summary` items with no event id for semantic groups. Generated text has no evidence. |
-| Title and summary shape | Flat optional non-null keys (`title`, `titleSource`, `generatedSummary`, `generation`), replacing option 3's illustrative nested `title`/`summary` objects. The reason: v1 `summary` is a string, and changing its type would break additivity. Origins are `model \| task_title \| spawn_root`, and no `title` means none. |
+| Title and summary shape | Flat optional non-null keys (`title`, `titleSource`, `generatedSummary`, `generation`), replacing option 3's illustrative nested `title`/`summary` objects. The reason: v1 `summary` is a string, and changing its type would break additivity. A semantic group omits the legacy `summary` key rather than setting it null. Origins are `model \| task_title \| spawn_root`, and no `title` means none. |
 | Confidence | `{score, version}` on semantic groups and members, with option 3's semantics. |
 | Freshness | Option 3's `{through, generatedAt, expiresAt}` on semantic groups; `generation.{generatedAt, expiresAt, state}` for labels. Same field names, separate lifecycles. |
 | Fingerprints | `candidateFingerprint` (option 3) is nested inside label `inputsFingerprint` (A2). The model echoes it. |
 | Boundary | Option 3 owns candidates, membership, confidence, ids and lineage. The labeller takes a fixed set and returns title and summary only. Its failure means the keys are absent. |
+| Membership origin | Closed member enum `semantic \| spawn \| task_title`. Semantic members must be `semantic`; exact members use the origin their evidence proves. |
 | Summary cap | 512 code points on both sides. |
-| Shared fixture | (d) and (e) follow option 3's pinned end-to-end fixture: different task titles, one semantic group, then a reduced-visibility view. Label keys are optional in both. |
-| Hidden-member leak through labels | Removed the `visibility` fallback reason, because it would reveal that a wider audience exists. A mismatched audience reads as `pending`. |
-
-Open for work-groups-lead's decision:
-
-1. Is `membershipOrigin` on members acceptable?
-2. Should the semantic group's `summary` be `null` or absent?
-3. Does `work_groups_publish_v2` ownership sit with HoopDb or migration owners, with labels and semantic rows as
-   separately owned parts?
-4. Should a semantic group with partial viewer visibility be recomputed or omitted? Labels are absent either way.
+| Shared fixture | (d) and (e) follow option 3's pinned end-to-end fixture: different task titles produce one semantic group consumed unchanged by the shared reader, then a reduced-visibility/revoked view omits the whole group. Label keys are optional on the full view and absent with the omitted group. |
+| Hidden-member leak through labels | Removed the `visibility` fallback reason, because it would reveal that a wider audience exists. An exact-group mismatched audience reads as `pending`; a partial semantic group is omitted entirely. |
+| Atomic publisher ownership | HoopDb/migration owners own `work_groups_publish_v2`, its definer boundary, invariants and migration. Work Groups owns semantic/lineage validation inputs; this lane owns label validation inputs; reader owners own projection. There is one transaction and no separately committed semantic/label part. |
+| Partial semantic visibility | Omit the whole semantic group and every derived field. Never filter or recompute it. Exact-group visibility remains unchanged. |
 
 ## Draft schema (not wired)
 
@@ -353,14 +376,14 @@ const semanticMember = workGroupMemberSchema.extend({
 export const exactGroupV2Schema = workGroupSchema.extend({
   kind: z.literal("explicit"), ...label, members: z.array(exactMember).min(1),
 });
-export const semanticGroupV2Schema = workGroupSchema.extend({
+export const semanticGroupV2Schema = workGroupSchema.omit({ summary: true }).extend({
   id: z.string().regex(/^wg_semantic_[A-Za-z0-9_-]{1,200}$/u), kind: z.literal("semantic"),
-  evidence: z.array(recordedSummaryEvidenceSchema).min(1), summary: z.null(),
+  evidence: z.array(recordedSummaryEvidenceSchema).min(1),
   ownerSessions: z.array(session).max(0), edges: z.array(z.never()).max(0),
   decisions: z.array(z.never()).max(0), pullRequests: z.array(z.never()).max(0),
   outcome: z.strictObject({ state: z.literal("unknown"), reason: z.null(), evidence: z.array(workGroupEvidenceSchema).max(0) }),
   confidence: score, freshness: z.strictObject({ through: time, generatedAt: time, expiresAt: time }),
-  ...label, titleSource: z.literal("model").optional(), members: z.array(semanticMember).min(1),
+  ...label, titleSource: z.literal("model").optional(), members: z.array(semanticMember).min(2).max(12),
 });
 const norm = (s: string) => s.normalize("NFKC").toLowerCase().replace(/\s+/gu, " ").trim();
 export const workGroupsPageV2Schema = workGroupsPageSchema.extend({
@@ -414,13 +437,13 @@ set is {A}, so they differ and the model text is withheld:
 The title here is owner A's own task title.
 
 **(d) Semantic group, labelled.** This matches option 3's pinned producer-to-reader/desktop fixture
-(`d40c4c44`, acceptance gates). Two visible synthetic sessions in one workspace have **different task titles** and
+(`7efea483`, acceptance gates). Two visible synthetic sessions in one workspace have **different task titles** and
 related scrubbed short summaries. The exact spawn and title rules leave them ungrouped, and option 3 emits one
 semantic group. The membership keys (`id`, `confidence`, `freshness`, `evidence`, members) come from option 3; the
 label keys come from option 2. The labeller ran on the full audience {a, b}.
 
 ```json
-{ "id": "wg_semantic_01example", "kind": "semantic", "summary": null, "memberCount": 2,
+{ "id": "wg_semantic_01example", "kind": "semantic", "memberCount": 2,
   "confidence": { "score": 0.83, "version": "semantic-suggestions/1" },
   "freshness": { "through": "2000-01-01T00:00:00Z", "generatedAt": "2000-01-01T00:05:00Z", "expiresAt": "2000-01-02T00:05:00Z" },
   "evidence": [
@@ -448,14 +471,11 @@ The same group unlabelled (labeller off or failed) is byte-identical to the abov
 `titleSource`, `generatedSummary` and `generation` are absent, and it is still valid. An **expired** semantic group
 (`freshness.expiresAt` in the past) is omitted by the server and suppressed by the client.
 
-**(e) Reduced visibility of (d).** The viewer can see session-a but not session-b. Option 3 owns the membership
-outcome: it either omits the group or recomputes it without leaking b's identity, count, confidence or former
-membership. Exact groups in the same page stay byte-identical. On the label side, whichever option 3 chooses, the
-stored variant's audience {a, b} does not equal the visible set {a}. The (d) title and summary are therefore never
-served to this viewer. If a group is served, it carries no `title` and no `generation`, and at most
-`"labelFallback": "pending"`, which does not reveal that a wider audience exists. If option 3 recomputes a one-member
-view and the labeller later generates an {a}-only variant, that variant has its own fingerprint and
-`inputMemberCount: 1`.
+**(e) Reduced visibility of (d).** The viewer can see session-a but not session-b. `page_v2` omits the complete
+semantic group, including membership, label, score, count, freshness and lineage-derived fields. It does not emit a
+one-member projection or `labelFallback`. Exact groups in the same page stay byte-identical. The result is also
+byte-identical to the authorized fixture in which hidden session-b never existed, so b cannot act as a graph bridge
+or be inferred from a changed visible count, confidence, cursor or fallback reason.
 
 ## Rollout, gates and owners
 
@@ -502,9 +522,10 @@ Owners:
 ## Author adversarial pass
 
 - **Tenant and visibility.** Inputs come from tenant-asserted definer readers (the pattern at `producer.ts:149`).
-  A variant's inputs are a subset of one user-visible audience, and a variant is served only when its audience
-  equals the viewer's current visible set. Revocation, deletion and partial visibility therefore never surface
-  text derived from a hidden session.
+  An exact-group variant's inputs are a subset of one user-visible audience, and a variant is served only when its
+  audience equals the viewer's current visible set. A semantic group and its one complete-audience label are omitted
+  on any member/evidence visibility mismatch. Revocation, deletion and partial visibility therefore never surface
+  text or membership derived from a hidden session.
   - Fixed in this pass: no fallback reason reveals that hidden members exist (the `visibility` reason was removed).
   - Residual risk: the erase hook is a hard prerequisite.
   - Residual risk: newer summaries of still-visible sessions may be served stale for up to 24 h. This is acceptable
@@ -530,10 +551,12 @@ Owners:
   no confirmer, fixed member set, title and summary only. It covers the work-groups-owner requirements and desktop
   handoff `256322341810991104` (negotiation, text-independent ids, visibility before generation plus revocation,
   provenance in the payload, fixtures).
-- **Alignment with option 3.** Kind, confidence, freshness, evidence and fingerprint naming match `d40c4c44` as
-  recorded in section C. Section C lists four items for work-groups-lead.
+- **Alignment with option 3.** Kind, membership origin, confidence, freshness, evidence, fingerprint naming,
+  legacy-summary absence, atomic publish ownership and all-or-nothing semantic visibility match `7efea483` as
+  recorded in section C. The four interface decisions are resolved.
 - **Architecture.** The producer stays deterministic. The model lives in a separate default-off worker that copies
-  the session-brief and bob-costas patterns. There is one snapshot and one reader per workspace.
+  the session-brief and bob-costas patterns. Semantic publication and cursors additionally bind option 3's
+  authorized-audience and authorization generation.
 - **Repository rules.** No new scrub logic and no production identifiers. Migration, deploy and spend each need
   Khaliq's separate OK.
 - **Not covered.** No code ran beyond the docs checks. All numbers in A5 are assumptions until the shadow phase.
