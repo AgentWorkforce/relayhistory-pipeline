@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   InMemoryPipelineEventSink,
+  pollPostgresStage,
   postgresDeadLetterStore,
   postgresPipelineQueue,
   postgresStageConsumer,
@@ -391,71 +392,158 @@ if (!url) {
       return (await pool.query("SELECT message - 'replay' AS message FROM sessions.pipeline_jobs WHERE id > $1 ORDER BY id", [before])).rows.map(r => r.message);
     };
     const letterRows = async (pool: Pool) => (await pool.query("SELECT * FROM sessions.pipeline_dead_letters ORDER BY id")).rows;
+    const JOB_COLUMNS = "id, stage, work_key, trace_id, org_id, workspace_id, session_id, machine_id, message, attempts, enqueued_at, dlq";
+    const jobsNow = async (pool: Pool) => (await pool.query(`SELECT ${JOB_COLUMNS} FROM sessions.pipeline_jobs ORDER BY id`)).rows;
+    /** An existing letter for `body`'s work in `letterState`, its replay state set as a replay would leave it. */
+    const existingLetter = async (pool: Pool, body: object, letterState: string, resolvedDaysAgo = 0) => {
+      const store = postgresDeadLetterStore(executor(pool));
+      await store.quarantine(body as never, new Date());
+      await store.quarantine(body as never, new Date());
+      if (letterState !== "dead")
+        await pool.query(`UPDATE sessions.pipeline_dead_letters SET state = $1, replay_count = 1, last_replay_id = $2,
+          last_replay_at = now() - interval '10 minutes',
+          resolved_at = CASE WHEN $1 = 'resolved' THEN now() - make_interval(days => $3) END`, [letterState, crypto.randomUUID(), resolvedDaysAgo]);
+    };
 
-    it("two queued deliveries sharing one canonical letter id with distinct messages: exactly one moves with its exact message, the other is kept intact", async () => {
+    it("two queued deliveries sharing one canonical letter id (distinct or identical messages): exactly the older moves into a fresh letter with its exact message, the other is kept intact", async () => {
+      for (const same of [false, true]) {
+        const { pool, dispose } = await disposable();
+        try {
+          const first = summary(), second = same ? first : summary();
+          await agedJob(pool, first, 10);
+          await agedJob(pool, second, 9);
+          const keptBefore = (await jobsNow(pool)).slice(1);
+          const a = ageOnly(executor(pool), pool);
+          await a.source.claim(5);
+          expect(a.takeAgeOut()).toEqual({ agedOut: 1, failed: 0, retained: 1 });
+          expect((await letterRows(pool)).map(l => [l.message, l.state, l.dead_count, l.replay_count])).toEqual([[first, "dead", 1, 0]]);
+          expect(await jobsNow(pool)).toEqual(keptBefore);
+          await expireLeases(pool);
+          expect(await a.source.claim(5)).toEqual([]);
+          expect(a.takeAgeOut()).toEqual({ agedOut: 0, failed: 0, retained: 1 });
+          expect(await state(pool)).toEqual({ jobs: 1, letters: 1, reasons: 1, dead: 1 });
+          expect(await replayed(pool)).toEqual([first]);
+        } finally {
+          await dispose();
+        }
+      }
+    });
+
+    it.each([
+      ["dead", "a different"], ["replaying", "a different"], ["resolved", "a different"],
+      ["dead", "the identical"], ["replaying", "the identical (in-flight replay)"], ["resolved", "the identical (prunable)"],
+    ] as const)("a collision with an existing %s letter holding %s message keeps the source intact and leaves the letter and its replay state untouched", async (letterState, which) => {
       const { pool, dispose } = await disposable();
       try {
-        const first = summary(), second = summary();
-        await agedJob(pool, first, 10);
-        await agedJob(pool, second, 9);
-        const keptBefore = (await pool.query("SELECT id, stage, work_key, trace_id, org_id, workspace_id, session_id, machine_id, message, attempts, enqueued_at, dlq FROM sessions.pipeline_jobs WHERE message = $1::jsonb", [JSON.stringify(second)])).rows;
+        const older = summary();
+        const source = which.startsWith("the identical") ? older : summary();
+        await existingLetter(pool, older, letterState, which.includes("prunable") ? 31 : 0);
+        const before = await letterRows(pool);
+        await agedJob(pool, source, 10);
+        const jobBefore = await jobsNow(pool);
         const a = ageOnly(executor(pool), pool);
-        await a.source.claim(5);
-        expect(a.takeAgeOut()).toEqual({ agedOut: 1, failed: 0, retained: 1 });
-        expect((await letterRows(pool)).map(l => [l.message, l.state, l.dead_count, l.replay_count])).toEqual([[first, "dead", 1, 0]]);
-        // The kept delivery: every column but its lease and hold exactly as queued, and never claimed while aged.
-        expect((await pool.query("SELECT id, stage, work_key, trace_id, org_id, workspace_id, session_id, machine_id, message, attempts, enqueued_at, dlq FROM sessions.pipeline_jobs")).rows).toEqual(keptBefore);
-        await expireLeases(pool);
         expect(await a.source.claim(5)).toEqual([]);
         expect(a.takeAgeOut()).toEqual({ agedOut: 0, failed: 0, retained: 1 });
-        expect((await pool.query("SELECT attrs->>'letter' AS letter, attrs->>'source_job_id' AS source FROM sessions.pipeline_events")).rows)
-          .toEqual([{ letter: "created", source: expect.any(String) }]);
-        expect(await replayed(pool)).toEqual([first]);
-      } finally {
-        await dispose();
-      }
-    });
-
-    it.each(["dead", "replaying", "resolved"])("a collision with an older %s letter of a different message keeps the source and leaves the letter and its replay state untouched", async (letterState) => {
-      const { pool, dispose } = await disposable();
-      try {
-        const older = summary(), newer = summary();
-        const store = postgresDeadLetterStore(executor(pool));
-        await store.quarantine(older as never, new Date());
-        await store.quarantine(older as never, new Date());
-        if (letterState !== "dead")
-          await pool.query(`UPDATE sessions.pipeline_dead_letters SET state = $1, replay_count = 1, last_replay_id = $2,
-            last_replay_at = now() - interval '2 hours', resolved_at = CASE WHEN $1 = 'resolved' THEN now() END`, [letterState, crypto.randomUUID()]);
-        const before = await letterRows(pool);
-        await agedJob(pool, newer, 10);
-        const a = ageOnly(executor(pool), pool);
-        await a.source.claim(5);
-        expect(a.takeAgeOut()).toEqual({ agedOut: 0, failed: 0, retained: 1 });
         expect(await letterRows(pool)).toEqual(before);
-        expect((await pool.query("SELECT message FROM sessions.pipeline_jobs")).rows).toEqual([{ message: newer }]);
+        expect(await jobsNow(pool)).toEqual(jobBefore);
         expect(await state(pool)).toEqual({ jobs: 1, letters: 1, reasons: 0, dead: 2 });
-        // Each surviving letter replays exactly its stored (older) message; a resolved letter is never replayed.
-        expect(await replayed(pool)).toEqual(letterState === "resolved" ? [] : [older]);
+        // The in-flight replay finishing resolves its letter; the kept job is still there.
+        if (letterState === "replaying") {
+          await postgresDeadLetterStore(executor(pool)).resolve(before[0].id, new Date());
+          expect(await jobsNow(pool)).toEqual(jobBefore);
+        } else {
+          // Each surviving letter replays exactly its stored message; a resolved letter is never replayed.
+          expect(await replayed(pool)).toEqual(letterState === "resolved" ? [] : [older]);
+        }
       } finally {
         await dispose();
       }
     });
 
-    it("a collision with a letter holding the identical message deletes the source and leaves the letter untouched", async () => {
+    it("a kept job recovers once the colliding letter is pruned and its hold ends: it moves into a fresh letter with its original payload", async () => {
       const { pool, dispose } = await disposable();
       try {
         const body = summary();
-        await postgresDeadLetterStore(executor(pool)).quarantine(body as never, new Date());
-        const before = await letterRows(pool);
+        await existingLetter(pool, body, "resolved", 31);
+        await agedJob(pool, body, 10);
+        const jobBefore = await jobsNow(pool);
+        const a = ageOnly(executor(pool), pool);
+        await a.source.claim(5);
+        expect(a.takeAgeOut()).toEqual({ agedOut: 0, failed: 0, retained: 1 });
+        // pipeline_events_maintain's rule: resolved letters older than 30 days go.
+        await pool.query("DELETE FROM sessions.pipeline_dead_letters WHERE state = 'resolved' AND resolved_at < now() - interval '30 days'");
+        await a.source.claim(5);
+        expect(a.takeAgeOut()).toEqual({ agedOut: 0, failed: 0, retained: 0 });
+        await expireLeases(pool);
+        await a.source.claim(5);
+        expect(a.takeAgeOut()).toEqual({ agedOut: 1, failed: 0, retained: 0 });
+        const [letter] = await letterRows(pool);
+        expect([letter.message, letter.state, letter.dead_count, letter.replay_count, letter.trace_id])
+          .toEqual([body, "dead", 1, 0, jobBefore[0].trace_id]);
+        expect(await replayed(pool)).toEqual([body]);
+      } finally {
+        await dispose();
+      }
+    });
+
+    it("a kept job is delivered normally, original payload intact, once the maximum age is unset and its hold ends", async () => {
+      const { pool, dispose } = await disposable();
+      try {
+        const body = summary();
+        await existingLetter(pool, body, "resolved", 1);
         await agedJob(pool, body, 10);
         const a = ageOnly(executor(pool), pool);
         await a.source.claim(5);
-        expect(a.takeAgeOut()).toEqual({ agedOut: 1, failed: 0, retained: 0 });
-        expect(await letterRows(pool)).toEqual(before);
-        expect(await state(pool)).toEqual({ jobs: 0, letters: 1, reasons: 1, dead: 1 });
-        expect((await pool.query("SELECT attrs->>'letter' AS letter FROM sessions.pipeline_events")).rows).toEqual([{ letter: "identical" }]);
-        expect(await replayed(pool)).toEqual([body]);
+        expect(a.takeAgeOut()).toEqual({ agedOut: 0, failed: 0, retained: 1 });
+        await expireLeases(pool);
+        const handled: unknown[] = [];
+        const result = await pollPostgresStage({ sql: executor(pool), stage: "summary-long",
+          deps: { ...deps(pool), handlers: { "summary-long": async (message) => { handled.push(message); } } } });
+        expect(result).toMatchObject({ claimed: 1, acked: 1 });
+        expect(handled).toEqual([body]);
+        expect(await state(pool)).toEqual({ jobs: 0, letters: 1, reasons: 0, dead: 2 });
       } finally {
+        await dispose();
+      }
+    });
+
+    it.each([
+      ["a concurrent prune of the existing letter (commits)", "DELETE FROM sessions.pipeline_dead_letters", "COMMIT", "moved"],
+      ["a concurrent prune of the existing letter (rolls back)", "DELETE FROM sessions.pipeline_dead_letters", "ROLLBACK", "kept"],
+      ["a concurrent change of the existing letter", "UPDATE sessions.pipeline_dead_letters SET state = 'dead', resolved_at = NULL, dead_count = dead_count + 1", "COMMIT", "kept"],
+    ] as const)("%s while the transfer runs loses nothing", async (_name, change, end, outcome) => {
+      const { pool, dispose } = await disposable();
+      const other = await pool.connect();
+      try {
+        const body = summary();
+        await existingLetter(pool, body, "resolved", 31);
+        await agedJob(pool, body, 10);
+        const jobBefore = await jobsNow(pool);
+        await other.query("BEGIN");
+        await other.query(change);
+        const a = ageOnly(executor(pool), pool);
+        const running = a.source.claim(5);
+        // The transfer's insert waits on the letter row the other transaction holds.
+        let waited = false;
+        for (let i = 0; i < 100 && !waited; i++) {
+          waited = (await pool.query("SELECT 1 FROM pg_stat_activity WHERE query LIKE 'WITH input AS%' AND wait_event_type = 'Lock'")).rows.length > 0;
+          if (!waited) await new Promise(r => setTimeout(r, 50));
+        }
+        expect(waited).toBe(true);
+        await other.query(end);
+        await running;
+        const after = await letterRows(pool);
+        if (outcome === "moved") {
+          expect(a.takeAgeOut()).toEqual({ agedOut: 1, failed: 0, retained: 0 });
+          expect(after.map(l => [l.message, l.state, l.dead_count])).toEqual([[body, "dead", 1]]);
+          expect(await jobsNow(pool)).toEqual([]);
+        } else {
+          expect(a.takeAgeOut()).toEqual({ agedOut: 0, failed: 0, retained: 1 });
+          expect(after).toHaveLength(1);
+          expect(await jobsNow(pool)).toEqual(jobBefore);
+        }
+      } finally {
+        other.release();
         await dispose();
       }
     });

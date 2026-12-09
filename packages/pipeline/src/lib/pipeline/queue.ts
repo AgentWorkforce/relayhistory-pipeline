@@ -205,8 +205,8 @@ export interface PostgresConsumerOptions extends PostgresQueueOptions {
    * each moves, in one transaction fenced by the pass's lease, from the queue to
    * `pipeline_dead_letters` (replayable like any dead letter) with a
    * `dead_lettered` event in `pipeline_events` whose error code is `aged_out`,
-   * but only when a letter then holds exactly its message; a job whose work
-   * already has a letter with a different message stays queued (fail closed).
+   * but only when that transaction inserted the job's own letter; a job whose
+   * work already has a letter stays queued (fail closed).
    * Ignored for any other stage; any other value throws.
    */
   maxAgeDays?: number;
@@ -354,22 +354,21 @@ function ageOutLeaseSql(jobs: string) {
  * Age-out step 2, the transfer: ONE statement, so one transaction. $1 is a JSON
  * array of {job_id, letter_id, event_key, harness} for the leased jobs, $2 this
  * pass's lease id, $3 how long a retained job is held before a pass looks at it
- * again. A source job is deleted ONLY when its own message is durably
- * recoverable after the statement; every other case fails closed and keeps it.
+ * again. A source job is deleted ONLY when this same statement freshly inserted
+ * its recovery letter (the INSERT's RETURNING proves it); every other case fails
+ * closed and keeps the job. No deletion ever rests on an existing letter.
  * - `src`: the leased jobs that still carry this pass's lease, locked.
  * - `pick` / `created`: per canonical letter id (`deadLetterId`, so a successful
  *   replay resolves it like any letter) the oldest source inserts a NEW letter
- *   carrying exactly its message; ON CONFLICT DO NOTHING, so an existing letter
- *   (dead, replaying or resolved, or one a concurrent transaction just wrote) is
- *   never modified: dead_count, state, message and replay state stay as they are.
- * - `held`: the message the letter for each source's work holds after the
- *   statement: the one this statement created, else the existing one (the
- *   statement's snapshot; a letter committed concurrently is unknown, so null).
- * - `moved`: deletes a source only when that message equals its own (it created
- *   the letter, or a letter already holds identical content).
- * - `kept`: every other source (a different message under the same letter id:
- *   a sibling delivery in this batch, or an older letter) stays queued, still
- *   leased, held for $3 seconds; the claims never take it while it is aged.
+ *   carrying exactly its message. ON CONFLICT DO NOTHING: an existing letter
+ *   (dead, replaying or resolved, identical or not, or one a concurrent
+ *   transaction holds or just committed) is never modified, and its source is
+ *   not moved.
+ * - `moved`: deletes exactly the sources whose own letter is in `created`.
+ * - `kept`: every other source (another queued copy of the same work, or any
+ *   collision with an existing letter) stays queued, still leased, held for $3
+ *   seconds; the claims never take it while it is aged, and once the colliding
+ *   letter is gone a later pass moves it into a fresh letter.
  * - `events`: one `dead_lettered` event per moved job, error code `aged_out`,
  *   keyed by the source job id: the durable reason, in the same transaction, so
  *   a failed write fails the whole transfer and nothing is deleted.
@@ -393,23 +392,18 @@ function ageOutTransferSql(jobs: string, letters: string, events: string) {
                   s.message, now(), now()
              FROM src AS s JOIN pick AS p ON p.id = s.id
            ON CONFLICT (id) DO NOTHING
-           RETURNING id, message
-         ), held AS (
-           SELECT s.*, coalesce(c.message, d.message) AS letter_message,
-                  (c.id IS NOT NULL AND p.id = s.id) AS created
-             FROM src AS s
-             JOIN pick AS p ON p.letter_id = s.letter_id
-             LEFT JOIN created AS c ON c.id = s.letter_id
-             LEFT JOIN ${letters} AS d ON d.id = s.letter_id
+           RETURNING id
+         ), owned AS (
+           SELECT p.id FROM pick AS p JOIN created AS c ON c.id = p.letter_id
          ), moved AS (
-           DELETE FROM ${jobs} AS j USING held AS h
-            WHERE j.id = h.id AND j.lease_id = $2::uuid AND h.letter_message = h.message
-           RETURNING h.*
+           DELETE FROM ${jobs} AS j USING src AS s
+            WHERE j.id = s.id AND j.lease_id = $2::uuid AND s.id IN (SELECT id FROM owned)
+           RETURNING s.*
          ), kept AS (
            UPDATE ${jobs} AS j
               SET visible_at = now() + make_interval(secs => $3::integer)
-             FROM held AS h
-            WHERE j.id = h.id AND j.lease_id = $2::uuid AND h.letter_message IS DISTINCT FROM h.message
+             FROM src AS s
+            WHERE j.id = s.id AND j.lease_id = $2::uuid AND s.id NOT IN (SELECT id FROM owned)
            RETURNING j.id
          ), events AS (
            INSERT INTO ${events}
@@ -420,8 +414,7 @@ function ageOutTransferSql(jobs: string, letters: string, events: string) {
                   jsonb_build_object('code', '${AGED_OUT_CODE}', 'name', 'PipelineError',
                                      'message', 'job older than the maximum age', 'retryable', false),
                   jsonb_build_object('work_key', m.work_key, 'dead_letter_id', m.letter_id,
-                                     'source_job_id', m.id::text,
-                                     'letter', CASE WHEN m.created THEN 'created' ELSE 'identical' END),
+                                     'source_job_id', m.id::text),
                   now(), m.event_key
              FROM moved AS m
            RETURNING 1
@@ -433,14 +426,14 @@ function ageOutTransferSql(jobs: string, letters: string, events: string) {
 
 /** What the age-out passes since the last `takeAgeOut` did. */
 export interface AgeOutResult {
-  /** Jobs moved: each removed from the queue with its recoverable letter and its `aged_out` event, atomically. */
+  /** Jobs moved: each removed from the queue with the letter this pass inserted for it and its `aged_out` event, atomically. */
   agedOut: number;
   /** Jobs whose transfer failed (or 1 for a lease statement that failed); they stay leased and are set aside again once the lease expires. */
   failed: number;
   /**
-   * Jobs kept on a letter collision (`letter_collision`): their work's letter holds a different message, so
-   * deleting them would lose theirs. They stay queued, never claimed while aged, and are looked at again after
-   * AGE_OUT_RETAIN_SECONDS.
+   * Jobs kept on a letter collision (`letter_collision`): their work already has a letter (any state, any
+   * message), or another queued copy of it took the letter this pass. They stay queued, never claimed while
+   * aged, and are looked at again after AGE_OUT_RETAIN_SECONDS; once the colliding letter is gone they move.
    */
   retained: number;
 }
@@ -506,8 +499,8 @@ export function postgresStageConsumer(options: PostgresConsumerOptions): Postgre
    * jobs, then move them in one transfer statement (ageOutTransferSql), fenced
    * by that lease. It writes the dead letters and events itself, in the same
    * transaction as the delete, so it does not go through `deps.deadLetters` or
-   * `deps.sink`. A job is deleted only when its own message is recoverable from
-   * a letter afterwards; on a collision it is kept (counted as `retained`).
+   * `deps.sink`. A job is deleted only when this pass inserted its letter; on any
+   * collision with an existing letter it is kept (counted as `retained`).
    * Failures never stop the claim that follows: a job whose transfer failed
    * stays leased, untouched, and is set aside again once the lease expires.
    */

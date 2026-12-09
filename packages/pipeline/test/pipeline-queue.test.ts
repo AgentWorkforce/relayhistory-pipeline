@@ -1179,8 +1179,8 @@ describe("freshness-first summary claim (SUMMARY_FRESH_FIRST_HOURS)", () => {
       "SELECT message->>'workKey' AS work_key, state, dead_count FROM sessions.pipeline_dead_letters ORDER BY 1")).rows;
     const queued = async () => (await db.query<{ work_key: string }>("SELECT work_key FROM sessions.pipeline_jobs ORDER BY work_key")).rows.map(r => r.work_key);
 
-    const reasons = async () => (await db.query<{ stage: string; status: string; code: string; work_key: string; letter: string; source: string }>(
-      `SELECT stage, status, error->>'code' AS code, attrs->>'work_key' AS work_key, attrs->>'letter' AS letter,
+    const reasons = async () => (await db.query<{ stage: string; status: string; code: string; work_key: string; source: string }>(
+      `SELECT stage, status, error->>'code' AS code, attrs->>'work_key' AS work_key,
               attrs->>'source_job_id' AS source
          FROM sessions.pipeline_events WHERE error->>'code' = 'aged_out' ORDER BY attrs->>'work_key', attrs->>'source_job_id'`)).rows;
     const leasedKeys = async () => (await db.query<{ work_key: string }>(
@@ -1203,9 +1203,9 @@ describe("freshness-first summary claim (SUMMARY_FRESH_FIRST_HOURS)", () => {
         { work_key: "old-9d", state: "dead", dead_count: 1 },
       ]);
       expect(await queued()).toEqual(["fresh-1h", "young-3d"]);
-      expect((await reasons()).map(r => [r.stage, r.status, r.code, r.work_key, r.letter])).toEqual([
-        ["summary-long", "dead_lettered", "aged_out", "old-10d", "created"],
-        ["summary-long", "dead_lettered", "aged_out", "old-9d", "created"],
+      expect((await reasons()).map(r => [r.stage, r.status, r.code, r.work_key])).toEqual([
+        ["summary-long", "dead_lettered", "aged_out", "old-10d"],
+        ["summary-long", "dead_lettered", "aged_out", "old-9d"],
       ]);
       // The letter id is the canonical one, so a successful replay resolves it like any other letter.
       const ids = (await db.query<{ id: string }>("SELECT id FROM sessions.pipeline_dead_letters ORDER BY id")).rows.map(r => r.id);
@@ -1343,70 +1343,68 @@ describe("freshness-first summary claim (SUMMARY_FRESH_FIRST_HOURS)", () => {
       return sent.map(({ replay: _replay, ...body }) => body);
     };
 
-    it.each(["dead", "replaying", "resolved"])("a %s letter holding a DIFFERENT message: the source is kept (fail closed), the letter untouched", async (state) => {
+    it.each([
+      ["dead", "a different"], ["replaying", "a different"], ["resolved", "a different"],
+      ["dead", "the identical"], ["replaying", "the identical"], ["resolved", "the identical"],
+    ] as const)("a %s letter holding %s message: the source is kept (fail closed), the letter untouched", async (state, which) => {
       const older = message("summary-long", "dup");
       await postgresDeadLetterStore(db).quarantine(older, new Date());
       await postgresDeadLetterStore(db).quarantine(older, new Date());
       if (state !== "dead") await db.exec(`UPDATE sessions.pipeline_dead_letters SET state = '${state}', replay_count = 1,
         last_replay_at = now() - interval '2 hours', resolved_at = ${state === "resolved" ? "now()" : "NULL"}`);
       const before = await letterRows();
-      const newer = message("summary-long", "dup");
-      await agedJob(newer);
+      const source = which === "the identical" ? older : message("summary-long", "dup");
+      await agedJob(source);
       const { consumer: c } = ageConsumer("summary-long", { maxAgeDays: 7 });
       expect(await c.source.claim(10)).toEqual([]);
       expect(c.takeAgeOut()).toEqual({ agedOut: 0, failed: 0, retained: 1 });
       expect(await letterRows()).toEqual(before);
       const [kept] = await jobRows();
-      expect(kept).toMatchObject({ work_key: "dup", message: newer, hidden: true });
+      expect(kept).toMatchObject({ work_key: "dup", message: source, hidden: true });
       expect(await reasons()).toEqual([]);
       // Never claimed while aged, even once its hold ends.
       await db.exec("UPDATE sessions.pipeline_jobs SET visible_at = now() - interval '1 second'");
       expect(await c.source.claim(10)).toEqual([]);
       expect(c.takeAgeOut()).toEqual({ agedOut: 0, failed: 0, retained: 1 });
-      // The surviving letter replays exactly its own (older) message; a resolved one is not replayed.
+      // The letter replays exactly its own stored message; a resolved one is not replayed.
       expect(await replayAll(true)).toEqual(state === "resolved" ? [] : [older]);
     });
 
-    it("an existing letter holding the IDENTICAL message: the source is deleted (nothing lost), the letter untouched", async () => {
-      const body = message("summary-long", "same");
+    it("a kept job moves into a fresh letter once the colliding letter is gone and its hold ends, payload intact", async () => {
+      const body = message("summary-long", "dup");
       await postgresDeadLetterStore(db).quarantine(body, new Date());
-      const before = await letterRows();
+      await db.exec("UPDATE sessions.pipeline_dead_letters SET state = 'resolved', resolved_at = now() - interval '31 days'");
       await agedJob(body);
       const { consumer: c } = ageConsumer("summary-long", { maxAgeDays: 7 });
       await c.source.claim(10);
+      expect(c.takeAgeOut()).toEqual({ agedOut: 0, failed: 0, retained: 1 });
+      // Maintenance prunes the resolved letter; the hold ends.
+      await db.exec("DELETE FROM sessions.pipeline_dead_letters WHERE state = 'resolved' AND resolved_at < now() - interval '30 days'");
+      await c.source.claim(10);
+      expect(c.takeAgeOut()).toEqual({ agedOut: 0, failed: 0, retained: 0 });
+      await db.exec("UPDATE sessions.pipeline_jobs SET visible_at = now() - interval '1 second'");
+      await c.source.claim(10);
       expect(c.takeAgeOut()).toEqual({ agedOut: 1, failed: 0, retained: 0 });
-      expect(await letterRows()).toEqual(before);
+      expect((await letterRows()).map(l => [l.message, l.state, l.dead_count])).toEqual([[body, "dead", 1]]);
       expect(await jobRows()).toEqual([]);
-      expect((await reasons()).map(r => [r.work_key, r.letter])).toEqual([["same", "identical"]]);
       expect(await replayAll()).toEqual([body]);
     });
 
-    it("two queued deliveries of one work with DIFFERENT messages: the older becomes the letter with its exact message; the other is kept", async () => {
-      const first = message("summary-long", "twin");
-      const second = message("summary-long", "twin");
-      await agedJob(first, 10);
-      await agedJob(second, 9);
-      const { consumer: c } = ageConsumer("summary-long", { maxAgeDays: 7 });
-      await c.source.claim(10);
-      expect(c.takeAgeOut()).toEqual({ agedOut: 1, failed: 0, retained: 1 });
-      expect((await letterRows()).map(l => [l.message, l.dead_count, l.state])).toEqual([[first, 1, "dead"]]);
-      expect((await jobRows()).map(j => [j.message, j.hidden])).toEqual([[second, true]]);
-      expect((await reasons()).map(r => [r.work_key, r.letter])).toEqual([["twin", "created"]]);
-      expect(await replayAll()).toEqual([first]);
-    });
-
-    it("two queued deliveries of one work with the IDENTICAL message: one letter, both deleted, one reason each", async () => {
-      const body = message("summary-long", "twin");
-      await agedJob(body, 10);
-      await agedJob(body, 9);
-      const { consumer: c } = ageConsumer("summary-long", { maxAgeDays: 7 });
-      await c.source.claim(10);
-      expect(c.takeAgeOut()).toEqual({ agedOut: 2, failed: 0, retained: 0 });
-      expect((await letterRows()).map(l => [l.message, l.dead_count])).toEqual([[body, 1]]);
-      expect(await jobRows()).toEqual([]);
-      const r = await reasons();
-      expect(r.map(x => x.letter).sort()).toEqual(["created", "identical"]);
-      expect(new Set(r.map(x => x.source)).size).toBe(2);
+    it("two queued deliveries of one work: the older becomes the fresh letter with its exact message; the other is kept, identical or not", async () => {
+      for (const same of [false, true]) {
+        await db.exec("DELETE FROM sessions.pipeline_jobs; TRUNCATE sessions.pipeline_dead_letters; TRUNCATE sessions.pipeline_events");
+        const first = message("summary-long", "twin");
+        const second = same ? first : message("summary-long", "twin");
+        await agedJob(first, 10);
+        await agedJob(second, 9);
+        const { consumer: c } = ageConsumer("summary-long", { maxAgeDays: 7 });
+        await c.source.claim(10);
+        expect(c.takeAgeOut()).toEqual({ agedOut: 1, failed: 0, retained: 1 });
+        expect((await letterRows()).map(l => [l.message, l.dead_count, l.state])).toEqual([[first, 1, "dead"]]);
+        expect((await jobRows()).map(j => [j.message, j.hidden])).toEqual([[second, true]]);
+        expect((await reasons()).map(r => r.work_key)).toEqual(["twin"]);
+        expect(await replayAll()).toEqual([first]);
+      }
     });
 
     it("both on: fresh first, then FIFO over the jobs inside the maximum age; aged jobs are set aside", async () => {

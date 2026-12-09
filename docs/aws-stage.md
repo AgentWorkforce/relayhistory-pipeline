@@ -326,19 +326,20 @@ settlement are unchanged either way.
   failure or crash at any step leaves the job in the queue, still leased, with no
   letter and no event, and it is set aside again once the lease expires; a pass
   whose lease expired and was taken by another moves nothing; a replay never sees
-  the letter while the job is still queued. A job is deleted only when a letter
-  holds exactly its message afterwards: it created the letter (the oldest queued
-  copy of that work does), or an existing letter already holds the identical
-  message (the event then says `letter: identical`). An existing letter is never
-  modified (state, `dead_count`, message and replay state stay as they are).
-  Every other job fails closed and stays queued: another queued copy of the same
-  work with a different message, or a collision with a dead, replaying or
-  resolved letter holding a different message. Such a job is never claimed while
-  aged, is looked at again after `AGE_OUT_RETAIN_SECONDS` (3600), and is counted
-  as `age_out_retained` with `reason=letter_collision`. It moves on a later pass
-  once the colliding letter is gone (the daily maintenance removes a letter 30
-  days after it resolves); unsetting or raising `SUMMARY_MAX_AGE_DAYS` lets the
-  normal claim deliver it instead. A failed pass never
+  the letter while the job is still queued. A job is deleted only when that
+  same statement freshly inserted its letter (the oldest queued copy of a unit
+  of work inserts it, carrying exactly its message). An existing letter is
+  never modified (state, `dead_count`, message and replay state stay as they
+  are) and never stands in for a job: every collision fails closed and the job
+  stays queued, whether the existing letter is dead, in an in-flight replay or
+  resolved, and whether its message differs or is identical; so does every
+  other queued copy of the same work. Such a job is never claimed while aged, is
+  looked at again after `AGE_OUT_RETAIN_SECONDS` (3600), and is counted
+  as `age_out_retained` with `reason=letter_collision`. It moves, with its
+  original payload, into a fresh letter on a later pass once the colliding
+  letter is gone (the daily maintenance removes a letter 30 days after it
+  resolves); unsetting or raising `SUMMARY_MAX_AGE_DAYS` lets the normal claim
+  deliver it instead. A failed pass never
   stops the claim that follows. Each tick that set jobs aside or kept some logs
   one `summary aged out` line with `aged_out`, `age_out_failed` and
   `age_out_retained`. The summary sweep does not re-queue a session that has an
