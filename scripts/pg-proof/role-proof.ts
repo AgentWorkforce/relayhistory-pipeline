@@ -1631,52 +1631,154 @@ await check(
 // The crash case migrates a database of its own: the Worker's and runtime role's grants in
 // g6_rt_db would otherwise be references from another database, which phase 2 refuses.
 await attempt("postgres", "DROP DATABASE IF EXISTS g6_rt_db");
+// The SIGKILL proves a crash mid-migration only once the migrator is PROVED blocked on the
+// locker's pg_extension lock: its backend in g6_crash (as hoop) waits on an ungranted lock on
+// that relation and pg_blocking_pids names the locker. A migrator that exits first, or is not
+// seen blocked within the budget, fails the case with its own reason and its output tail; it
+// is never killed blind and passed.
+const CRASH_BLOCK_WAIT_MS = 120_000;
+const CRASH_BLOCK_POLL_MS = 200;
+const CRASH_CLOSE_WAIT_MS = 30_000;
+const CRASH_OUTPUT_TAIL = 2048;
 await check(
   "crash (SIGKILL) mid-migration: not ready; a restart passes",
   async () => {
-    await fresh("g6_crash", ["g6_rt2"]);
+    const pause = (ms: number) =>
+      new Promise<void>((r) => setTimeout(r, ms));
+    let output = "";
+    // The migrator's last CRASH_OUTPUT_TAIL characters, one JSON string, URL userinfo redacted.
+    const tail = () =>
+      fmt(
+        output
+          .slice(-CRASH_OUTPUT_TAIL)
+          .replace(/(postgres(?:ql)?:\/\/)[^@\s/]*@/g, "$1<redacted>@"),
+      );
+    const st: {
+      child?: ReturnType<typeof spawn>;
+      exit?: { code: number | null; signal: string | null };
+    } = {};
+    let closed: Promise<unknown> = Promise.resolve();
     const locker = new pg.Client({ connectionString: url(SUPER, "g6_crash") });
-    await locker.connect();
-    await locker.query(
-      "BEGIN; LOCK TABLE pg_catalog.pg_extension IN ACCESS EXCLUSIVE MODE",
-    );
-    const clean = Object.fromEntries(
-      Object.entries(process.env).filter(([k]) => !k.startsWith("HOOPDB_")),
-    );
-    const child = spawn("bun", ["src/hoopdb/migrate.ts"], {
-      cwd: ROOT,
-      env: { ...clean, HOOPDB_URL: url("hoop", "g6_crash"), ...SEQ },
-      stdio: "ignore",
-    });
-    const exited = new Promise((r) =>
-      child.exitCode !== null ? r(null) : child.once("exit", r),
-    );
-    let waiting = 0;
-    for (let i = 0; i < 200 && waiting === 0; i++) {
-      await new Promise((r) => setTimeout(r, 50));
-      waiting = (
-        await sql(
+    const monitor = new pg.Client({ connectionString: url(SUPER, "postgres") });
+    let lockerUp = false;
+    let monitorUp = false;
+    let reason = "setup_failed";
+    let blocked = 0;
+    let lockerPid = 0;
+    let matched = false;
+    let seen = "[]";
+    let waitedMs = 0;
+    let proceed = false;
+    try {
+      await fresh("g6_crash", ["g6_rt2"]);
+      await locker.connect();
+      lockerUp = true;
+      lockerPid = (await locker.query("SELECT pg_backend_pid() AS pid")).rows[0]
+        .pid;
+      await locker.query(
+        "BEGIN; LOCK TABLE pg_catalog.pg_extension IN ACCESS EXCLUSIVE MODE",
+      );
+      await monitor.connect();
+      monitorUp = true;
+      const clean = Object.fromEntries(
+        Object.entries(process.env).filter(([k]) => !k.startsWith("HOOPDB_")),
+      );
+      const child = spawn("bun", ["src/hoopdb/migrate.ts"], {
+        cwd: ROOT,
+        env: { ...clean, HOOPDB_URL: url("hoop", "g6_crash"), ...SEQ },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      st.child = child;
+      const keep = (b: Buffer) => {
+        output = (output + b.toString("utf8")).slice(-4 * CRASH_OUTPUT_TAIL);
+      };
+      child.stdout!.on("data", keep);
+      child.stderr!.on("data", keep);
+      closed = new Promise<void>((r) => {
+        child.once("error", (e) => {
+          output += `\nspawn error: ${e.message}`;
+          st.exit ??= { code: null, signal: null };
+          r();
+        });
+        child.once("close", (code, signal) => {
+          st.exit = { code, signal };
+          r();
+        });
+      });
+      reason = "";
+      const t0 = Date.now();
+      while (!reason) {
+        const rows = (
+          await monitor.query(
+            `SELECT a.pid, pg_catalog.pg_blocking_pids(a.pid) AS blockers
+               FROM pg_catalog.pg_locks l
+               JOIN pg_catalog.pg_stat_activity a ON a.pid = l.pid
+              WHERE NOT l.granted
+                AND l.locktype = 'relation'
+                AND l.relation = 'pg_catalog.pg_extension'::regclass
+                AND l.database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = 'g6_crash')
+                AND a.datname = 'g6_crash' AND a.usename = 'hoop'`,
+          )
+        ).rows as { pid: number; blockers: number[] }[];
+        waitedMs = Date.now() - t0;
+        blocked = rows.length;
+        seen = fmt(rows);
+        matched = rows.some((r) => r.blockers.includes(lockerPid));
+        if (matched) reason = "blocked_on_locker";
+        else if (st.exit) reason = "migrator_exited_before_blocking";
+        else if (waitedMs >= CRASH_BLOCK_WAIT_MS)
+          reason = "migrator_never_blocked_inconclusive";
+        else await pause(CRASH_BLOCK_POLL_MS);
+      }
+      if (matched) {
+        child.kill("SIGKILL");
+        await Promise.race([closed, pause(CRASH_CLOSE_WAIT_MS)]);
+      }
+      proceed = matched;
+    } finally {
+      // Every outcome: no live migrator, no open lock, no session left in g6_crash.
+      if (st.child && !st.exit) {
+        st.child.kill("SIGKILL");
+        await Promise.race([closed, pause(CRASH_CLOSE_WAIT_MS)]);
+      }
+      if (lockerUp) {
+        await locker.query("ROLLBACK").catch(() => undefined);
+        await locker.end().catch(() => undefined);
+      }
+      if (monitorUp) await monitor.end().catch(() => undefined);
+      await attempt(
+        "postgres",
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'g6_crash' AND pid <> pg_backend_pid()",
+      );
+      if (!proceed)
+        await attempt(
           "postgres",
-          "SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = 'g6_crash' AND usename = 'hoop' AND wait_event_type = 'Lock'",
-        )
-      ).rows[0].n;
+          "DROP DATABASE IF EXISTS g6_crash WITH (FORCE)",
+        );
     }
-    child.kill("SIGKILL");
-    await exited;
-    await locker.query("ROLLBACK");
-    await locker.end();
-    await sql(
-      "postgres",
-      "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'g6_crash' AND pid <> pg_backend_pid()",
-    );
-    const killed = await verdict("g6_crash");
-    const restart = migrate("g6_crash", SEQ);
-    const ready = await verdict("g6_crash");
-    await attempt("postgres", "DROP DATABASE IF EXISTS g6_crash");
-    return [
-      waiting > 0 && !killed.ok && restart.exit === 0 && ready.ok,
-      `blocked=${waiting} killed=${fmt(killed)} restart=${fmt(restart)} ready=${fmt(ready)}`,
-    ];
+    const pre = `blocked=${blocked} waited_ms=${waitedMs} blocker_pid=${lockerPid} blocker_pid_matched=${matched} reason=${reason}`;
+    if (reason !== "blocked_on_locker")
+      return [
+        false,
+        `${pre} waiting=${seen} child_exit=${fmt(st.exit ?? null)} output_tail=${tail()}`,
+      ];
+    try {
+      const killed = await verdict("g6_crash");
+      const restart = migrate("g6_crash", SEQ);
+      const ready = await verdict("g6_crash");
+      return [
+        st.exit?.signal === "SIGKILL" &&
+          !killed.ok &&
+          restart.exit === 0 &&
+          ready.ok,
+        `${pre} child_exit=${fmt(st.exit ?? null)} killed=${fmt(killed)} restart=${fmt(restart)} ready=${fmt(ready)}`,
+      ];
+    } finally {
+      await attempt(
+        "postgres",
+        "DROP DATABASE IF EXISTS g6_crash WITH (FORCE)",
+      );
+    }
   },
 );
 
