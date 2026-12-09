@@ -29,8 +29,11 @@ Pins: H2 = `b55656d16d06c3954015af6770aefb3232f249b9` (main at H2). H3 = the exa
 - **Connections:** the owner URL goes only in `HOOPDB_OWNER_URL`, and a `bulls96_runtime` login URL only in
   `HOOPDB_RUNTIME_URL` (for `verify`), both through the environment. `verify` also needs the release's `HOOPDB_*` profile
   environment (as its migrate job: `HOOPDB_DB_MODE`, `HOOPDB_RUNTIME_ROLE=bulls96_runtime`, ...).
-- **Session affinity:** `hoopdb-0007-rollback.ts` keeps every lock and identity check inside single transactions, so
-  it is safe behind a transaction pooler. `hoopdb-release-boundary.ts` is NOT: `refresh` holds the session-level
+- **Session affinity (REQUIRED):** `HOOPDB_OWNER_URL` must reach the authoritative primary over a DIRECT,
+  session-affine connection: no transaction or session pooler, e.g. not a Supabase pooler on port 6543. A pooled
+  connection can return its backend to the pool still holding a session lock. `hoopdb-0007-rollback.ts` holds its
+  authority witness (below) as a session lock on a dedicated connection. If that connection is lost or recycled, the
+  tool reports unknown rather than guessing. `hoopdb-release-boundary.ts` also needs it: `refresh` holds the session-level
   migrator lock `pg_advisory_lock(961996,1)` across its inspections and the refresh, and `verify` proves the runtime
   connection's server with an owner-held session-level advisory lock. Run `refresh` and `verify` only over a DIRECT,
   session-affine owner connection (no transaction pooler, e.g. not a Supabase pooler on port 6543).
@@ -85,21 +88,30 @@ on call. Nothing here is automatic.
      - 0007's triggers, gate function, runtime view, 3 definer functions and ledger row
      - the 030000, 012000 and 011000 objects and ledger rows (by their own reviewed downs)
    - Sets the readiness marker to **pending** (exactly one row).
+   - **Authority witness first.** Before anything else the tool opens a dedicated witness connection W. In one
+     statement W takes a session advisory lock on a fresh random key and reports its own backend (pid, exact start,
+     unique tag) and cluster. W holds the lock until the final readback. Every later statement (the starting readback,
+     the identity check inside the rollback transaction, every transaction-status read, the final readback) proves IN
+     THE SAME STATEMENT that this exact lock is granted to exactly W's backend on the server answering it. Locks live in
+     server memory, so a physically copied or promoted server, a standby or another cluster never holds it, even with an
+     identical system identifier, start time and oids. If W is lost or recycled the lock is gone. Either way the outcome
+     is unknown. No witness at the start: nothing attempted (exit 2).
    - The rollback transaction is opened FIRST. Inside it, before any rollback statement, the tool sets a unique
      `application_name` (`SET LOCAL`) and verifies its own identity: the transaction id (`txid_current()`, the
      settlement witness), its XID namespace and authority (`pg_control_system().system_identifier`, a PRIMARY:
      `pg_is_in_recovery()` false, the postmaster's exact start instant as restart evidence, the database oid), plus
      `pid`, the exact backend start as epoch microseconds and the tag (diagnostics). The cluster and database must equal
      those of the starting readback. That is the very transaction running the downs, even behind a transaction pooler.
-     Without a verified identity, or on another cluster/database, the transaction is rolled back and nothing else is
+     Without a verified identity, without the witness lock on that server, or on another cluster/database, the
+     transaction is rolled back and nothing else is
      sent (exit 2). The owner must be able to read `pg_control_system()`; if it cannot, the tool stops at the starting
      readback with nothing attempted (exit 2).
    - The outcome comes from a **settled readback** after the transaction, never from the error alone. A fresh
      connection waits until that exact TRANSACTION is no longer in progress: `txid_status(xid)` is `committed` or
      `aborted`, up to 60 s, whether or not its backend stays open behind a pooler. Not observable (NULL) or still in
      progress means unknown. XIDs are cluster-local, so every status read and the readback prove, in the same
-     statement, that they ran on the rollback transaction's primary (same system identifier, not in recovery, same
-     postmaster start, same database). Any mismatch (another cluster behind the same URL, even one with an identical
+     statement, that they ran on the witnessed authority (W's lock held by W's backend) and on the rollback
+     transaction's primary (same system identifier, not in recovery, same postmaster start, same database). Any mismatch (another cluster behind the same URL, even one with an identical
      start time and database oid; a standby; a restart or failover) or an unavailable value means unknown. Then, in ONE transaction, it takes the migrator lock and reads
      the surface, the 4 ledger rows and the marker in ONE statement. The settled status must agree with that readback: committed means rolled
      back; aborted means refused or the no-op; anything else is unknown. Every output carries `rollback_backend` (the
@@ -157,7 +169,7 @@ The marker alone never proves the schema state. Only step 5 does.
 
 | Observed state | Meaning | Action |
 | --- | --- | --- |
-| Step 2 exited 4 (`unknown`) | Not settled, the readback failed (connect included), or a state the tool cannot classify | Stop. First settle, ON the printed `rollback_backend.cluster` (check `pg_control_system().system_identifier`, `pg_is_in_recovery()` = false, `pg_postmaster_start_time()` and the database oid in the same statement): `SELECT txid_status(<rollback_backend.xid>)` must be `committed` or `aborted` (still `in progress`: find that transaction's backend in `pg_stat_activity` by the printed `pid`/`backend_start_us` and end it only after review; NULL: not observable, reconcile from the catalog alone with the erase owner). Then, in one transaction under `pg_advisory_xact_lock(961996,1)`, re-read with one statement (`READBACK_SQL`): the census (`SURFACE_CENSUS_SQL` in `src/hoopdb/rollback-0007.ts`), the 4 ledger rows and the marker. Complete with the marker unchanged: as exit 3. Absent with the marker pending: as `rolled_back`. Anything else: manual review with the erase owner. |
+| Step 2 exited 4 (`unknown`) | Not settled, the readback failed (connect included), or a state the tool cannot classify | Stop. If the output's `authority_witness` lock is gone (the tool exited, or W was lost), there is no live witness: settle only on a server you have verified out of band is the authoritative primary, never through a route that could reach a copy. First settle, ON the printed `rollback_backend.cluster` (check `pg_control_system().system_identifier`, `pg_is_in_recovery()` = false, `pg_postmaster_start_time()` and the database oid in the same statement): `SELECT txid_status(<rollback_backend.xid>)` must be `committed` or `aborted` (still `in progress`: find that transaction's backend in `pg_stat_activity` by the printed `pid`/`backend_start_us` and end it only after review; NULL: not observable, reconcile from the catalog alone with the erase owner). Then, in one transaction under `pg_advisory_xact_lock(961996,1)`, re-read with one statement (`READBACK_SQL`): the census (`SURFACE_CENSUS_SQL` in `src/hoopdb/rollback-0007.ts`), the 4 ledger rows and the marker. Complete with the marker unchanged: as exit 3. Absent with the marker pending: as `rolled_back`. Anything else: manual review with the erase owner. |
 | Step 2 exited 5 (`refused_not_h3`) | Nothing changed, but the surface was already partial (or absent) before this run | Stop. This is not an intact H3: do not unfreeze on it. Manual review with the erase owner. |
 | Step 2 exited 3 | Refused or failed; the readback proves nothing changed (H3 intact, marker unchanged) | Read the error. A "roll forward only" refusal means abort: H3 stays, so run `verify --expect h3` and unfreeze. A lock timeout means re-check quiescence and re-run. 2BP01 names a foreign dependent object: review it with the erase owner, never CASCADE. |
 | Step 2 committed (`rolled_back`), boundary still H3 | Steps 3-5 pending | Step 3, then 4, then 5 |

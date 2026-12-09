@@ -43,7 +43,7 @@ import { createdSessionsFunctions, sessionsFunctionAclDrift } from "../migrate-g
 import { CONSUMER_RUNTIME_FUNCTIONS, RUNTIME_APPLICATION_FUNCTIONS } from "../migrate-guards.ts";
 import { schemaVerdict, sessionsFunctionGateSql, type ExpectedSchema, type Transact } from "../../shared/db.ts";
 import { SESSION_BOOTSTRAP_FILES } from "../session-bootstrap-chain.ts";
-import { ALREADY_ROLLED_BACK_SQLSTATE, BACKEND_START_US, TXN_ID_EXPR, TXN_STATUS_SQL, classifySurface, combinedRollbackSql, readRollbackState, releaseSurfaceViolations, ROLLBACK_SURFACE, SURFACE_CENSUS_SQL } from "../rollback-0007.ts";
+import { ALREADY_ROLLED_BACK_SQLSTATE, BACKEND_START_US, TXN_ID_EXPR, TXN_STATUS_SQL, witnessLockExpr, classifySurface, combinedRollbackSql, readRollbackState, releaseSurfaceViolations, ROLLBACK_SURFACE, SURFACE_CENSUS_SQL } from "../rollback-0007.ts";
 import { runtimeRoleViolations } from "../migrate-guards.ts";
 
 setDefaultTimeout(120_000);
@@ -1908,7 +1908,8 @@ test("0007 rollback: the backend start identity is the same instant under any se
 test("0007 rollback: the settlement witness is the transaction, not the backend: in progress, then committed or aborted on the SAME retained backend", async () => {
   const db = new PGlite(); // one backend, retained across all of the transactions below (as a pooler would)
   open.push(db);
-  const status = async (xid: string) => (await db.query<{ status: string | null }>(TXN_STATUS_SQL, [xid])).rows[0]!.status;
+  // (No authority witness here: witness_held is false, and this test reads only the status column.)
+  const status = async (xid: string) => (await db.query<{ status: string | null }>(TXN_STATUS_SQL, [xid, null, null, null, null, null])).rows[0]!.status;
   const xidOf = async () => (await db.query<{ xid: string }>(`SELECT ${TXN_ID_EXPR} AS xid`)).rows[0]!.xid;
   await db.exec("BEGIN");
   const committed = await xidOf();
@@ -1921,4 +1922,22 @@ test("0007 rollback: the settlement witness is the transaction, not the backend:
   await db.exec("ROLLBACK");
   expect(await status(aborted)).toBe("aborted");
   expect(await status(committed)).toBe("committed");
+});
+
+test("0007 rollback: the authority witness predicate sees exactly the granted (key1, key2) session lock of exactly that backend", async () => {
+  const db = new PGlite();
+  open.push(db);
+  const pid = (await db.query<{ pid: number }>("SELECT pg_catalog.pg_backend_pid() AS pid")).rows[0]!.pid;
+  const held = async (k1: number, k2: number, p = pid) =>
+    (await db.query<{ held: boolean }>(`SELECT ${witnessLockExpr(1)} AS held`, [k1, k2, p])).rows[0]!.held;
+  expect(await held(1234567, 7654321)).toBe(false);
+  expect((await db.query<{ l: boolean }>("SELECT pg_catalog.pg_try_advisory_lock($1::int, $2::int) AS l", [1234567, 7654321])).rows[0]!.l).toBe(true);
+  expect(await held(1234567, 7654321)).toBe(true);
+  // Another key, the keys swapped (classid / objid order), another backend pid: not the witness.
+  expect(await held(1234567, 7654322)).toBe(false);
+  expect(await held(7654321, 1234567)).toBe(false);
+  expect(await held(1234567, 7654321, pid + 1)).toBe(false);
+  // Released (W lost): gone.
+  await db.query("SELECT pg_catalog.pg_advisory_unlock($1::int, $2::int)", [1234567, 7654321]);
+  expect(await held(1234567, 7654321)).toBe(false);
 });

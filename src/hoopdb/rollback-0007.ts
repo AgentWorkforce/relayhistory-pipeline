@@ -217,6 +217,8 @@ export interface RollbackReadback {
   txn?: "committed" | "aborted";
   /** Where this readback ran (same statement). */
   cluster: ClusterIdentity;
+  /** Whether the authority witness lock was held by W on the server that answered (same statement). */
+  witness_held?: boolean;
 }
 export type RollbackOutcome =
   | { outcome: "rolled_back"; exit: 0; note?: string }
@@ -268,8 +270,58 @@ function reconcileState(before: RollbackReadback, after: RollbackReadback, error
 type Query = (sql: string, params?: unknown[]) => Promise<{ rows: any[] }>;
 
 /**
+ * The AUTHORITY WITNESS: the actual writer, not merely a server with the right lineage. Before anything else the tool
+ * opens a dedicated, DIRECT (session-affine, never pooled) witness connection W. In ONE statement W takes a session
+ * advisory lock on a fresh random (int4,int4) key and reports its own backend (pid, exact start, a unique
+ * application_name) and cluster identity. W holds that lock until the final readback is done. Every later check (the
+ * starting readback, the rollback transaction's identity check, every txid_status poll, the final readback) must prove,
+ * IN THE SAME STATEMENT, that this exact lock is granted (key, ExclusiveLock, this database) to exactly that W backend
+ * (pid, start instant, tag). Locks live in the server's memory: a physically copied or promoted server, a standby or
+ * another cluster never holds it, whatever its system identifier, start time or oids. If W is lost (the lock is released)
+ * or its backend recycled, the check fails and the outcome is unknown, never guessed.
+ */
+export interface AuthorityWitness {
+  k1: number; k2: number; pid: number; backend_start_us: string; application_name: string; cluster: ClusterIdentity;
+}
+/** The five witness parameters, in order: key1, key2, W pid, W start (epoch us), W application_name. */
+export const witnessParams = (w: AuthorityWitness | undefined): unknown[] =>
+  w ? [w.k1, w.k2, w.pid, w.backend_start_us, w.application_name] : [null, null, null, null, null];
+/** The granted lock itself (parameters $n..$n+2: key1, key2, W pid). */
+export const witnessLockExpr = (n: number) => `EXISTS (SELECT 1 FROM pg_catalog.pg_locks AS wl
+    WHERE wl.locktype = 'advisory' AND wl.mode = 'ExclusiveLock' AND wl.granted
+      AND wl.classid = $${n}::int::oid AND wl.objid = $${n + 1}::int::oid AND wl.objsubid = 2 AND wl.pid = $${n + 2}::int
+      AND wl.database = (SELECT d.oid FROM pg_catalog.pg_database AS d WHERE d.datname = pg_catalog.current_database()))`;
+/** The holder is exactly W's backend (parameters $n+2..$n+4: W pid, W start epoch us, W application_name). */
+export const witnessBackendExpr = (n: number) => `EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity AS wa
+    WHERE wa.pid = $${n + 2}::int AND (extract(epoch FROM wa.backend_start) * 1000000)::bigint = $${n + 3}::bigint
+      AND wa.application_name = $${n + 4}::text)`;
+/** The full witness predicate, as one boolean column `witness_held` (parameters $n..$n+4). */
+export const witnessHeldColumn = (n: number) => `(${witnessLockExpr(n)} AND ${witnessBackendExpr(n)}) AS witness_held`;
+/** Run on W after `SET application_name = <W tag>`: takes the lock and reports W, in ONE statement ($1, $2: the key). */
+export const WITNESS_ACQUIRE_SQL = `SELECT pg_catalog.pg_try_advisory_lock($1::int, $2::int) AS locked, a.pid,
+    (extract(epoch FROM a.backend_start) * 1000000)::bigint::text AS backend_start_us, a.application_name, ${CLUSTER_ID_COLUMNS}
+  FROM pg_catalog.pg_stat_activity AS a WHERE a.pid = pg_catalog.pg_backend_pid()`;
+/** W's verified identity, or an Error (nothing attempted). */
+export function verifiedWitness(rows: readonly any[], k1: number, k2: number, tag: string): AuthorityWitness {
+  if (rows.length !== 1) throw new Error(`authority witness: ${rows.length} rows`);
+  const r = rows[0]!;
+  const w = { k1, k2, pid: Number(r.pid), backend_start_us: String(r.backend_start_us ?? ""), application_name: String(r.application_name ?? ""),
+    cluster: clusterOf(r) };
+  if (r.locked !== true || !Number.isInteger(w.pid) || w.pid <= 0 || !/^[0-9]+$/.test(w.backend_start_us) || w.application_name !== tag
+    || !validCluster(w.cluster) || !Number.isInteger(k1) || !Number.isInteger(k2) || k1 <= 0 || k2 <= 0)
+    throw new Error(`authority witness not established: ${JSON.stringify({ locked: r.locked, ...w })}`);
+  return w;
+}
+const validWitness = (w: unknown): w is AuthorityWitness => {
+  const x = w as AuthorityWitness | null;
+  return typeof x === "object" && x !== null && Number.isInteger(x.k1) && Number.isInteger(x.k2) && Number.isInteger(x.pid)
+    && /^[0-9]+$/.test(String(x.backend_start_us)) && typeof x.application_name === "string" && x.application_name !== ""
+    && validCluster(x.cluster ?? ({} as ClusterIdentity));
+};
+
+/**
  * The whole readback as ONE statement (so one snapshot even under READ COMMITTED): the census, the 4 rollback ledger rows
- * and the marker, each as JSON.
+ * and the marker, each as JSON, the cluster identity and witness_held (parameters $1..$5: witnessParams).
  */
 export const READBACK_SQL = `SELECT
   (SELECT json_agg(json_build_object('what', c.what, 'present', c.present, 'trace', c.trace) ORDER BY c.ord)
@@ -279,15 +331,16 @@ export const READBACK_SQL = `SELECT
     WHERE m.name IN (${ROLLBACK_LEDGER_ROWS.map((n) => `'${n}'`).join(", ")})) AS ledger,
   (SELECT coalesce(json_agg(json_build_object('generation', v.generation, 'status', v.status) ORDER BY v.generation), '[]'::json)
      FROM sessions.__96bulls_role_validation AS v WHERE v.name = 'session_directory_search_worker') AS marker,
-  ${CLUSTER_ID_COLUMNS}`;
+  ${CLUSTER_ID_COLUMNS},
+  ${witnessHeldColumn(1)}`;
 const json = (v: unknown): any => (typeof v === "string" ? JSON.parse(v) : v);
 /** Reads the readback with ONE statement (the caller owns the transaction and the lock; see settledReadback). */
-export async function readRollbackState(query: Query): Promise<RollbackReadback> {
-  const row = (await query(READBACK_SQL)).rows[0]!;
+export async function readRollbackState(query: Query, witness?: AuthorityWitness): Promise<RollbackReadback> {
+  const row = (await query(READBACK_SQL, witnessParams(witness))).rows[0]!;
   const census = classifySurface((json(row.census) as any[]).map((r) => ({ what: String(r.what), present: r.present === true, trace: r.trace === true })));
   const ledger = (json(row.ledger) as any[]).map((r) => ({ name: String(r.name), sha256: String(r.sha256) }));
   const marker = (json(row.marker) as any[]).map((r) => ({ generation: String(r.generation), status: String(r.status) }));
-  return { census, ledger, marker, cluster: clusterOf(row) };
+  return { census, ledger, marker, cluster: clusterOf(row), witness_held: row.witness_held === true };
 }
 
 /** The rollback backend is still alive after the wait: its transaction may yet commit or roll back. */
@@ -307,13 +360,14 @@ export const TXN_ID_EXPR = "pg_catalog.txid_current()::text";
 export const BACKEND_START_US = "(extract(epoch FROM backend_start) * 1000000)::bigint"; // a pg_stat_activity column
 /** Run inside the rollback transaction, after `SET LOCAL application_name`: exactly one row, its own backend. */
 export const BACKEND_IDENTITY_SQL =
-  `SELECT pid, ${BACKEND_START_US}::text AS backend_start_us, application_name, ${TXN_ID_EXPR} AS xid, ${CLUSTER_ID_COLUMNS}
+  `SELECT pid, ${BACKEND_START_US}::text AS backend_start_us, application_name, ${TXN_ID_EXPR} AS xid, ${CLUSTER_ID_COLUMNS},
+     ${witnessHeldColumn(1)}
      FROM pg_catalog.pg_stat_activity WHERE pid = pg_catalog.pg_backend_pid()`;
 /**
  * The settlement witness: the rollback transaction's status. "in progress" while it is open; "committed" / "aborted"
  * once it ended (backend persisting or not); NULL when no longer observable (then the outcome stays unknown).
  */
-export const TXN_STATUS_SQL = `SELECT pg_catalog.txid_status($1::bigint) AS status, ${CLUSTER_ID_COLUMNS}`;
+export const TXN_STATUS_SQL = `SELECT pg_catalog.txid_status($1::bigint) AS status, ${CLUSTER_ID_COLUMNS}, ${witnessHeldColumn(2)}`;
 /** The verified identity, or an Error (then the transaction is rolled back and nothing else is sent). */
 export function verifiedIdentity(rows: readonly any[], tag: string): BackendIdentity {
   if (rows.length !== 1) throw new Error(`backend identity: ${rows.length} rows for pg_backend_pid()`);
@@ -335,17 +389,21 @@ export class IdentityNotEstablished extends Error {}
  * not verified: ROLLBACK, IdentityNotEstablished, nothing else sent. A failure of `rest` is returned (never thrown) with
  * the verified identity, for the settled reconciliation.
  */
-export async function runRollbackTransaction(query: Query, rest: string, tag: string, expected: ClusterIdentity):
+export async function runRollbackTransaction(query: Query, rest: string, tag: string, witness: AuthorityWitness):
   Promise<{ identity: BackendIdentity; error?: { code?: string; message?: string } }> {
   if (!/^[A-Za-z0-9:_-]{1,63}$/.test(tag)) throw new IdentityNotEstablished(`invalid application_name tag ${JSON.stringify(tag)}`);
+  if (!validWitness(witness)) throw new IdentityNotEstablished("runRollbackTransaction: a verified authority witness is required");
   let identity: BackendIdentity;
   try {
     await query(ROLLBACK_BEGIN);
     await query(`SET LOCAL application_name = '${tag}'`);
-    identity = verifiedIdentity((await query(BACKEND_IDENTITY_SQL)).rows, tag);
-    // The rollback transaction must run where the starting readback ran (the same cluster and database).
-    if (!sameCluster(identity.cluster, expected))
-      throw new Error(`the rollback transaction runs on ${JSON.stringify(identity.cluster)}, not the starting readback's ${JSON.stringify(expected)}`);
+    const rows = (await query(BACKEND_IDENTITY_SQL, witnessParams(witness))).rows;
+    identity = verifiedIdentity(rows, tag);
+    // The rollback transaction must run on the authority: W's lock held there (same statement), same cluster.
+    if (rows[0]?.witness_held !== true)
+      throw new Error("the authority witness lock is not held on the server running the rollback transaction");
+    if (!sameCluster(identity.cluster, witness.cluster))
+      throw new Error(`the rollback transaction runs on ${JSON.stringify(identity.cluster)}, not the witness's ${JSON.stringify(witness.cluster)}`);
   } catch (e) {
     await query("ROLLBACK").catch(() => {});
     throw new IdentityNotEstablished((e as Error).message);
@@ -361,6 +419,8 @@ export async function runRollbackTransaction(query: Query, rest: string, tag: st
 
 /**
  * A SETTLED, coherent readback on a fresh connection (`query`; never the rollback's own connection):
+ *  0. every statement below proves the AUTHORITY WITNESS (W's lock, granted to W's backend) on the server answering it;
+ *     otherwise RollbackUnsettled (unknown).
  *  1. settlement (when `identity` is given): wait until the rollback TRANSACTION (its verified xid) is no longer "in
  *     progress": "committed" or "aborted", whatever happens to its backend afterwards (a pooler may keep it idle). Still
  *     in progress after `polls` checks, or no longer observable (NULL / anything else): RollbackUnsettled (unknown).
@@ -369,16 +429,19 @@ export async function runRollbackTransaction(query: Query, rest: string, tag: st
  *     lock_timeout, the migrator lock (pg_advisory_xact_lock(961996,1): waits for any holder), then the whole readback as
  *     ONE statement (READBACK_SQL), whose READ COMMITTED snapshot is taken after the lock is granted; COMMIT.
  */
-export async function settledReadback(query: Query, identity: BackendIdentity | undefined,
+export async function settledReadback(query: Query, identity: BackendIdentity | undefined, witness: AuthorityWitness,
   opts: { polls?: number; pollMs?: number; sleep?: (ms: number) => Promise<void> } = {}): Promise<RollbackReadback> {
   const { polls = 60, pollMs = 1000, sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms)) } = opts;
+  if (!validWitness(witness)) throw new TypeError("settledReadback: the verified authority witness (verifiedWitness) is required");
   if (identity !== undefined && (typeof identity !== "object" || identity === null || !/^[1-9][0-9]*$/.test(String(identity.xid))
       || !validCluster(identity.cluster ?? ({} as ClusterIdentity))))
     throw new TypeError("settledReadback: identity must be the verified BackendIdentity from runRollbackTransaction (xid and cluster)");
   let txn: "committed" | "aborted" | undefined;
   for (let i = 0; identity; i++) {
-    const row = (await query(TXN_STATUS_SQL, [identity.xid])).rows[0];
-    // The status read must come from the rollback transaction's own cluster and database (XIDs are cluster-local).
+    const row = (await query(TXN_STATUS_SQL, [identity.xid, ...witnessParams(witness)])).rows[0];
+    // The status read must come from the authority (W's lock, same statement) and the rollback's own cluster.
+    if (row?.witness_held !== true)
+      throw new RollbackUnsettled("the authority witness lock is not held on the server answering the status read (lost, recycled, or another server)");
     if (!sameCluster(clusterOf(row), identity.cluster))
       throw new RollbackUnsettled(`the transaction status was read on ${JSON.stringify(clusterOf(row))}, not the rollback transaction's ${JSON.stringify(identity.cluster)}`);
     const status = row?.status ?? null;
@@ -393,8 +456,12 @@ export async function settledReadback(query: Query, identity: BackendIdentity | 
   try {
     await query("SET LOCAL lock_timeout = '30s'");
     await query("SELECT pg_advisory_xact_lock(961996,1)");
-    const state = await readRollbackState(query);
+    const state = await readRollbackState(query, witness);
     await query("COMMIT");
+    if (state.witness_held !== true)
+      throw new RollbackUnsettled("the authority witness lock is not held on the server answering the readback (lost, recycled, or another server)");
+    if (!sameCluster(state.cluster, witness.cluster))
+      throw new RollbackUnsettled(`the readback ran on ${JSON.stringify(state.cluster)}, not the witness's ${JSON.stringify(witness.cluster)}`);
     if (identity && !sameCluster(state.cluster, identity.cluster))
       throw new RollbackUnsettled(`the readback ran on ${JSON.stringify(state.cluster)}, not the rollback transaction's ${JSON.stringify(identity.cluster)}`);
     return txn ? { ...state, txn } : state;
