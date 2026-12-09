@@ -1,5 +1,5 @@
 -- Post-apply OPERATOR job for the summary claim settings (packages/pipeline/src/lib/pipeline/queue.ts
--- summaryClaimSql / ageOutSql; SUMMARY_FRESH_FIRST_HOURS or SUMMARY_MAX_AGE_DAYS set on a worker that runs
+-- summaryClaimSql / ageOutLeaseSql; SUMMARY_FRESH_FIRST_HOURS or SUMMARY_MAX_AGE_DAYS set on a worker that runs
 -- summary-short / summary-long). Not a migration: it is CREATE INDEX CONCURRENTLY on sessions.pipeline_jobs,
 -- which cannot run inside migrate.ts's BEGIN/COMMIT, so it has no slot (registry rule) and no parent slot (it
 -- needs only the base pipeline_jobs table, 20261025000600_pipeline_queue.sql). Run once, outside a
@@ -13,23 +13,51 @@
 -- index range scan, in order, instead of a scan of the stage's whole backlog per claim. The predicate is the
 -- same literal stage list both statements carry, so a generic plan matches it too. Results never depend on
 -- it: without the index they are slower, never different. The worker refuses to start with either setting
--- set unless this index is present and valid.
+-- set unless this index is present, valid and exactly as defined below.
 --
 -- Write cost: pipeline_jobs updates are never HOT already (every claim, start and settle changes visible_at,
 -- which pipeline_jobs_claim_idx holds), so each insert and update of a summary-stage row writes one more
 -- index entry (plus its WAL); rows of other stages are outside the predicate and pay nothing. Size is about
 -- 50 bytes per summary-stage row (measured locally: 24 MB for 500,000 rows).
 --
--- Validity: IF NOT EXISTS skips an existing INVALID index (a failed or interrupted CONCURRENTLY build), so
--- after running this file check it, and expect exactly one row with valid = true:
---   SELECT (i.indisvalid AND i.indisready AND i.indislive) AS valid
+-- Check: IF NOT EXISTS skips ANY existing relation of that name in sessions (a failed or interrupted
+-- CONCURRENTLY build, an index with other keys or another predicate, or one on another table), so after
+-- running this file run this check, the same query the worker's startup probe runs
+-- (src/shared/summary-claim.ts SUMMARY_CLAIM_INDEX_SQL), and expect exactly one row with valid = true and
+-- matches = true:
+-- check-begin
+--   SELECT (i.indisvalid AND i.indisready AND i.indislive) AS valid,
+--          (am.amname = 'btree'
+--           AND NOT i.indisunique
+--           AND i.indnatts = 3 AND i.indnkeyatts = 3
+--           AND i.indexprs IS NULL
+--           AND i.indoption::text = '0 0 0'
+--           AND ARRAY(SELECT a.attname::text
+--                       FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+--                       JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+--                      ORDER BY k.ord) = ARRAY['stage', 'enqueued_at', 'id']
+--           AND NOT EXISTS (SELECT 1 FROM unnest(i.indclass::oid[]) AS k(opc)
+--                             JOIN pg_catalog.pg_opclass o ON o.oid = k.opc
+--                            WHERE NOT o.opcdefault)
+--           AND NOT EXISTS (SELECT 1 FROM unnest(i.indkey::int2[], i.indcollation::oid[]) AS k(attnum, coll)
+--                             JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+--                            WHERE a.attcollation <> k.coll)
+--           AND pg_catalog.pg_get_expr(i.indpred, i.indrelid)
+--               = '(stage = ANY (ARRAY[''summary-short''::text, ''summary-long''::text]))') AS matches
 --     FROM pg_catalog.pg_index i
 --     JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+--     JOIN pg_catalog.pg_am am ON am.oid = c.relam
 --     JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
 --     JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
---    WHERE n.nspname = 'sessions' AND t.relname = 'pipeline_jobs' AND c.relname = 'pipeline_jobs_fresh_first_idx';
--- If valid is false: DROP INDEX CONCURRENTLY sessions.pipeline_jobs_fresh_first_idx; then rerun this file
--- (CONCURRENTLY again) and check again. Idempotent once valid.
+--    WHERE n.nspname = 'sessions' AND t.relname = 'pipeline_jobs'
+--      AND c.relname = 'pipeline_jobs_fresh_first_idx';
+-- check-end
+-- valid = false (index_invalid): DROP INDEX CONCURRENTLY sessions.pipeline_jobs_fresh_first_idx; then rerun
+-- this file (CONCURRENTLY again) and check again. matches = false (index_mismatch): the same drop and rebuild,
+-- once you know nothing else uses that index. No row (index_missing) although the build ran: the name is taken
+-- by a relation that is not an index on sessions.pipeline_jobs; find it
+-- (SELECT 'sessions.pipeline_jobs_fresh_first_idx'::regclass) and resolve that before rerunning. Idempotent
+-- once the check passes.
 --
 -- Down: unset SUMMARY_FRESH_FIRST_HOURS and SUMMARY_MAX_AGE_DAYS on every worker and restart them first (a
 -- running worker keeps its settings), then DROP INDEX CONCURRENTLY IF EXISTS sessions.pipeline_jobs_fresh_first_idx;

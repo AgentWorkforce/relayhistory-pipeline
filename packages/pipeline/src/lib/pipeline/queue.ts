@@ -17,6 +17,7 @@
  * carry ids and object keys only, never session content.
  */
 import {
+  deadLetterId,
   handleStageQueue,
   isStageMessage,
   stageQueueName,
@@ -24,7 +25,7 @@ import {
   type StageQueueDeps,
 } from "./dlq.js";
 import { PipelineError } from "./errors.js";
-import { pipelineEventKey, type PipelineEvent } from "./events.js";
+import { pipelineEventKey } from "./events.js";
 import { createWorkerRuntime, type WorkSource } from "../../runtime/workers.js";
 import type { PipelineWork, WorkItemIdentity, WorkOutcome } from "../../runtime/contracts.js";
 import { isQueuedStage, STAGE_REGISTRY, type QueuedStage } from "./registry.js";
@@ -121,11 +122,28 @@ export interface PostgresQueueOptions {
 }
 
 function table(options: PostgresQueueOptions) {
+  return sibling(options, "pipeline_jobs");
+}
+
+/** A pipeline table in the queue's schema (the age-out transfer writes the dead letters and events beside the jobs). */
+function sibling(options: PostgresQueueOptions, name: "pipeline_jobs" | "pipeline_dead_letters" | "pipeline_events") {
   const schema = options.schema ?? "sessions";
   if (!/^[a-z_][a-z0-9_]*$/.test(schema))
     throw new Error(`bad pipeline queue schema ${schema}`);
-  return `${schema}.pipeline_jobs`;
+  return `${schema}.${name}`;
 }
+
+/** A job the age-out lease took (ageOutLeaseSql's RETURNING). */
+type AgedRow = {
+  id: string;
+  stage: QueuedStage;
+  org_id: string;
+  workspace_id: string;
+  work_key: string;
+  trace_id: string;
+  attempts: number;
+  harness: string | null;
+};
 
 export function postgresPipelineQueue(
   sql: SqlExecutor,
@@ -184,10 +202,10 @@ export interface PostgresConsumerOptions extends PostgresQueueOptions {
    * `SUMMARY_CLAIM_STAGES` only: an integer number of days, 1..365. Unset: no
    * age limit. Set: a claim never takes a job enqueued more than that many days
    * ago, and before each claim at most `AGE_OUT_BATCH` such jobs are set aside:
-   * each is quarantined in the dead letter store (replayable like any dead
-   * letter) with a `dead_lettered` event whose error code is `aged_out`, and
-   * only then removed from the queue. Ignored for any other stage; any other
-   * value throws.
+   * each moves, in one transaction fenced by the pass's lease, from the queue to
+   * `pipeline_dead_letters` (replayable like any dead letter) with a
+   * `dead_lettered` event in `pipeline_events` whose error code is `aged_out`.
+   * Ignored for any other stage; any other value throws.
    */
   maxAgeDays?: number;
 }
@@ -301,14 +319,15 @@ function summaryClaimSql(jobs: string, ref: { hours?: string; days?: string }) {
 }
 
 /**
- * The age-out set-aside: $1 stage, $2 maximum age days, $3 batch bound, $4 lease
- * seconds, $5 lease id. Leases at most $3 jobs enqueued before the cutoff,
- * oldest first (a range scan of the partial index from its start), skipping
- * rows another transaction holds (SKIP LOCKED) and rows under a live delivery
- * lease. The lease keeps them out of every claim while they are quarantined; a
- * crash leaves them to be set aside again once it expires.
+ * Age-out step 1, the set-aside lease: $1 stage, $2 maximum age days, $3 batch
+ * bound, $4 lease seconds, $5 lease id. Leases at most $3 jobs enqueued before
+ * the cutoff, oldest first (a range scan of the partial index from its start),
+ * skipping rows another transaction holds (SKIP LOCKED) and rows under a live
+ * delivery lease. The lease keeps them out of every claim until step 2 moves
+ * them; a crash leaves them to be set aside again once it expires. Nothing is
+ * written anywhere else.
  */
-function ageOutSql(jobs: string) {
+function ageOutLeaseSql(jobs: string) {
   return `WITH aged AS (
            SELECT id FROM ${jobs}
             WHERE stage = $1 AND stage IN (${SUMMARY_STAGE_LIST})
@@ -323,35 +342,70 @@ function ageOutSql(jobs: string) {
                 lease_id = $5::uuid
            FROM aged
           WHERE j.id = aged.id
-         RETURNING j.id::text AS id, j.attempts, j.message`;
+         RETURNING j.id::text AS id, j.stage, j.org_id, j.workspace_id, j.work_key,
+                   j.trace_id::text AS trace_id, j.attempts, j.message->'ctx'->>'harness' AS harness`;
 }
 
-/** The event for one job set aside for its age: what every quarantine records, with its own code. */
-function agedOutEvent(body: StageMessage, attempts: number, letter: { id: string; deadCount: number }, at: Date): PipelineEvent {
-  const { ctx } = body;
-  const attempt = Math.max(1, attempts);
-  return {
-    traceId: ctx.traceId,
-    workspaceId: ctx.workspaceId,
-    orgId: ctx.orgId,
-    ...(ctx.machineId ? { machineId: ctx.machineId } : {}),
-    ...(ctx.harness ? { harness: ctx.harness } : {}),
-    ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}),
-    stage: body.stage,
-    status: "dead_lettered",
-    attempt,
-    error: { code: AGED_OUT_CODE, name: "PipelineError", message: "job older than the stage's maximum age", retryable: false },
-    attrs: { work_key: body.workKey, dead_letter_id: letter.id, dead_count: letter.deadCount },
-    at: at.toISOString(),
-    idempotencyKey: pipelineEventKey(ctx.traceId, body.stage, "dead_lettered", attempt, `${body.workKey}:${AGED_OUT_CODE}:${letter.deadCount}`),
-  };
+/**
+ * Age-out step 2, the transfer: ONE statement, so one transaction. $1 is a JSON
+ * array of {job_id, letter_id, event_key, harness} for the leased jobs, $2 this
+ * pass's lease id.
+ * - `moved`: deletes each source job only while it still carries this pass's
+ *   lease (an expired lease another pass took moves nothing here).
+ * - `letters`: one dead letter per moved unit of work, under the canonical id
+ *   (`deadLetterId`, so a successful replay resolves it as any other letter).
+ *   ON CONFLICT DO NOTHING: an existing letter for that work (dead, replaying
+ *   or resolved) is never bumped, reset or re-dead; it already holds the work.
+ * - `events`: one `dead_lettered` event per moved job, error code `aged_out`,
+ *   keyed by the source job id: the durable reason, written in the same
+ *   transaction, so a failed write fails the whole transfer.
+ * Either all of it commits or none does: no letter is visible to a replay while
+ * its source row exists, and no row leaves without its letter and its reason.
+ */
+function ageOutTransferSql(jobs: string, letters: string, events: string) {
+  return `WITH input AS (
+           SELECT * FROM jsonb_to_recordset($1::jsonb)
+             AS x(job_id bigint, letter_id text, event_key text, harness text)
+         ), moved AS (
+           DELETE FROM ${jobs} AS j USING input
+            WHERE j.id = input.job_id AND j.lease_id = $2::uuid
+           RETURNING j.id, input.letter_id, input.event_key, input.harness, j.stage, j.trace_id,
+                     j.org_id, j.workspace_id, j.session_id, j.machine_id, j.message, j.attempts, j.work_key
+         ), letters AS (
+           INSERT INTO ${letters}
+             (id, stage, trace_id, org_id, workspace_id, session_id, machine_id, message, first_dead_at, last_dead_at)
+           SELECT DISTINCT ON (letter_id) letter_id, stage, trace_id, org_id, workspace_id, session_id,
+                  machine_id, message, now(), now()
+             FROM moved
+            ORDER BY letter_id, id
+           ON CONFLICT (id) DO NOTHING
+           RETURNING id
+         ), events AS (
+           INSERT INTO ${events}
+             (trace_id, workspace_id, org_id, machine_id, harness, session_id, stage, status, attempt,
+              error, attrs, at, idempotency_key)
+           SELECT m.trace_id, m.workspace_id, m.org_id, m.machine_id, m.harness, m.session_id, m.stage,
+                  'dead_lettered', greatest(m.attempts, 1),
+                  jsonb_build_object('code', '${AGED_OUT_CODE}', 'name', 'PipelineError',
+                                     'message', 'job older than the maximum age', 'retryable', false),
+                  jsonb_build_object('work_key', m.work_key, 'dead_letter_id', m.letter_id,
+                                     'source_job_id', m.id::text,
+                                     'letter', CASE WHEN EXISTS (SELECT 1 FROM letters l WHERE l.id = m.letter_id)
+                                                    THEN 'created' ELSE 'existing' END),
+                  now(), m.event_key
+             FROM moved m
+           RETURNING 1
+         )
+         SELECT (SELECT count(*) FROM moved)::int AS moved,
+                (SELECT count(*) FROM letters)::int AS created,
+                (SELECT count(*) FROM events)::int AS reasons`;
 }
 
 /** What the age-out passes since the last `takeAgeOut` did. */
 export interface AgeOutResult {
-  /** Jobs quarantined as dead letters and removed from the queue. */
+  /** Jobs moved: each removed from the queue with its dead letter and its `aged_out` event, atomically. */
   agedOut: number;
-  /** Jobs (or a whole pass) that failed; they stay leased and are set aside again once the lease expires. */
+  /** Jobs whose transfer failed (or 1 for a lease statement that failed); they stay leased and are set aside again once the lease expires. */
   failed: number;
 }
 
@@ -407,47 +461,41 @@ export function postgresStageConsumer(options: PostgresConsumerOptions): Postgre
     ...(freshHours === undefined ? {} : { hours: "$5" }),
     ...(maxAgeDays === undefined ? {} : { days: freshHours === undefined ? "$5" : "$6" }),
   });
-  const ageOut = maxAgeDays === undefined ? undefined : ageOutSql(jobs);
+  const ageOutLease = maxAgeDays === undefined ? undefined : ageOutLeaseSql(jobs);
+  const ageOutTransfer = maxAgeDays === undefined ? undefined
+    : ageOutTransferSql(jobs, sibling(options, "pipeline_dead_letters"), sibling(options, "pipeline_events"));
   let ageOutTotals: AgeOutResult = { agedOut: 0, failed: 0 };
   /**
-   * One bounded set-aside pass before a claim. Each aged job is quarantined
-   * through the consumer's own dead letter store (the DLQ path's upsert) and
-   * recorded with its `aged_out` event before its row is removed, fenced by the
-   * pass's lease. Failures never stop the claim that follows: a job whose
-   * quarantine fails stays leased and is set aside again once the lease expires.
+   * One bounded set-aside pass before a claim: lease up to AGE_OUT_BATCH aged
+   * jobs, then move them in one transfer statement (ageOutTransferSql), fenced
+   * by that lease. It writes the dead letters and events itself, in the same
+   * transaction as the delete, so it does not go through `deps.deadLetters` or
+   * `deps.sink`. Failures never stop the claim that follows: a job whose
+   * transfer failed stays leased, untouched, and is set aside again once the
+   * lease expires.
    */
   const setAsideAged = async () => {
-    if (ageOut === undefined) return;
+    if (ageOutLease === undefined || ageOutTransfer === undefined) return;
     const leaseId = crypto.randomUUID();
+    let leased: AgedRow[];
     try {
-      const { rows } = await sql.query<{ id: string; attempts: number; message: unknown }>(
-        ageOut, [stage, maxAgeDays, AGE_OUT_BATCH, leaseSeconds, leaseId]);
-      if (!rows.length) return;
-      const at = options.deps.now?.() ?? new Date();
-      const quarantined: string[] = [];
-      const events: PipelineEvent[] = [];
-      for (const row of rows) {
-        const body = row.message;
-        if (!isStageMessage(body)) { ageOutTotals.failed += 1; continue; }
-        try {
-          const letter = await options.deps.deadLetters.quarantine(body, at);
-          events.push(agedOutEvent(body, row.attempts, letter, at));
-          quarantined.push(row.id);
-        } catch {
-          ageOutTotals.failed += 1;
-        }
-      }
-      // The reason is best effort, as every recorder write: the letter already holds the job.
-      if (events.length) await options.deps.sink.record(events).catch(() => {});
-      if (quarantined.length) {
-        const { rows: removed } = await sql.query(
-          `DELETE FROM ${jobs} WHERE id = ANY($1::bigint[]) AND lease_id = $2::uuid RETURNING id`,
-          [quarantined, leaseId],
-        );
-        ageOutTotals.agedOut += removed.length;
-      }
+      leased = (await sql.query<AgedRow>(ageOutLease, [stage, maxAgeDays, AGE_OUT_BATCH, leaseSeconds, leaseId])).rows;
     } catch {
       ageOutTotals.failed += 1;
+      return;
+    }
+    if (!leased.length) return;
+    const input = leased.map(row => ({
+      job_id: row.id,
+      letter_id: deadLetterId(row.stage, { orgId: row.org_id, workspaceId: row.workspace_id }, row.work_key),
+      event_key: pipelineEventKey(row.trace_id, row.stage, "dead_lettered", Math.max(1, row.attempts), `${row.work_key}:${AGED_OUT_CODE}:${row.id}`),
+      harness: row.harness,
+    }));
+    try {
+      const { rows: [moved] } = await sql.query<{ moved: number }>(ageOutTransfer, [JSON.stringify(input), leaseId]);
+      ageOutTotals.agedOut += moved?.moved ?? 0;
+    } catch {
+      ageOutTotals.failed += leased.length;
     }
   };
   type Batch = { leaseId: string; ids: string[]; result: PollResult };

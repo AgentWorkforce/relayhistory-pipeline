@@ -14,7 +14,7 @@
  *
  * Anything else refuses startup. Index: supabase/pending/pipeline_jobs_fresh_first.sql (CREATE INDEX
  * CONCURRENTLY, an operator job). With either setting on, a worker running a summary stage refuses to start
- * unless that index is present and valid, so neither the fresh selection nor the age-out pass scans the
+ * unless that index is present, valid and exactly as defined, so neither the fresh selection nor the age-out pass scans the
  * whole backlog.
  */
 import {
@@ -80,27 +80,68 @@ export const SUMMARY_CLAIM_INDEX_TABLE = "pipeline_jobs";
 export const SUMMARY_CLAIM_INDEX_NAME = "pipeline_jobs_fresh_first_idx";
 
 /**
- * The catalog probe: one row per index of that name on that table, `valid` true only when the index is
- * usable (indisvalid, indisready, indislive). Constants only, no parameter.
+ * The catalog probe: one row per index of that name on sessions.pipeline_jobs, with
+ * - `valid`: usable (indisvalid, indisready, indislive), false after a failed or unfinished CONCURRENTLY build;
+ * - `matches`: exactly the definition the claims need: btree, not unique, no expressions and no INCLUDE
+ *   columns, key columns (stage, enqueued_at, id) in that order, ascending with default NULLS order, each
+ *   with its type's default operator class and its column's collation, and the predicate
+ *   stage IN ('summary-short', 'summary-long') (as PostgreSQL prints it, the same on 15, 16, 17 and 18).
+ * Constants only, no parameter. supabase/pending/pipeline_jobs_fresh_first.sql carries the same query as its
+ * check (a test holds the two equal).
  */
-export const SUMMARY_CLAIM_INDEX_SQL =
-  "SELECT (i.indisvalid AND i.indisready AND i.indislive) AS valid " +
-  "FROM pg_catalog.pg_index i " +
-  "JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid " +
-  "JOIN pg_catalog.pg_class t ON t.oid = i.indrelid " +
-  "JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace " +
-  `WHERE n.nspname = '${SUMMARY_CLAIM_INDEX_SCHEMA}' AND t.relname = '${SUMMARY_CLAIM_INDEX_TABLE}' AND c.relname = '${SUMMARY_CLAIM_INDEX_NAME}'`;
+export const SUMMARY_CLAIM_INDEX_SQL = `SELECT (i.indisvalid AND i.indisready AND i.indislive) AS valid,
+       (am.amname = 'btree'
+        AND NOT i.indisunique
+        AND i.indnatts = 3 AND i.indnkeyatts = 3
+        AND i.indexprs IS NULL
+        AND i.indoption::text = '0 0 0'
+        AND ARRAY(SELECT a.attname::text
+                    FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+                    JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+                   ORDER BY k.ord) = ARRAY['stage', 'enqueued_at', 'id']
+        AND NOT EXISTS (SELECT 1 FROM unnest(i.indclass::oid[]) AS k(opc)
+                          JOIN pg_catalog.pg_opclass o ON o.oid = k.opc
+                         WHERE NOT o.opcdefault)
+        AND NOT EXISTS (SELECT 1 FROM unnest(i.indkey::int2[], i.indcollation::oid[]) AS k(attnum, coll)
+                          JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+                         WHERE a.attcollation <> k.coll)
+        AND pg_catalog.pg_get_expr(i.indpred, i.indrelid)
+            = '(stage = ANY (ARRAY[''summary-short''::text, ''summary-long''::text]))') AS matches
+  FROM pg_catalog.pg_index i
+  JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
+  JOIN pg_catalog.pg_am am ON am.oid = c.relam
+  JOIN pg_catalog.pg_class t ON t.oid = i.indrelid
+  JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+ WHERE n.nspname = '${SUMMARY_CLAIM_INDEX_SCHEMA}' AND t.relname = '${SUMMARY_CLAIM_INDEX_TABLE}'
+   AND c.relname = '${SUMMARY_CLAIM_INDEX_NAME}'`;
 
 export const SUMMARY_CLAIM_INDEX_REASONS = Object.freeze({
   missing: "index_missing",
   invalid: "index_invalid",
+  mismatch: "index_mismatch",
   unverified: "index_unverified",
 } as const);
 
+export type SummaryClaimIndexState = "valid" | keyof typeof SUMMARY_CLAIM_INDEX_REASONS;
+
+/** The probe's verdict: missing (no such index on that table), invalid (not usable), mismatch (wrong definition), or valid. */
+export async function probeSummaryClaimIndex(db: Pick<HoopDb, "query">): Promise<SummaryClaimIndexState> {
+  let rows: { valid?: unknown; matches?: unknown }[];
+  try {
+    rows = (await db.query<{ valid?: unknown; matches?: unknown }>(SUMMARY_CLAIM_INDEX_SQL)).rows;
+  } catch {
+    return "unverified";
+  }
+  if (rows.length === 0) return "missing";
+  if (!rows.every((r) => r.valid === true)) return "invalid";
+  if (!rows.every((r) => r.matches === true)) return "mismatch";
+  return "valid";
+}
+
 /**
- * The startup check with either setting on: resolves only when the index is present and valid, then logs
- * one line; otherwise throws (fail closed), so the worker refuses to start. A probe error refuses too.
- * Nothing to check (both off) resolves without a query.
+ * The startup check with either setting on: resolves only when the index is present, valid and exactly as
+ * defined, then logs one line; otherwise throws (fail closed), so the worker refuses to start. A probe error
+ * refuses too. Nothing to check (both off) resolves without a query.
  */
 export async function summaryClaimStartup(db: Pick<HoopDb, "query">, settings: SummaryClaimSettings): Promise<void> {
   const names = [
@@ -108,13 +149,7 @@ export async function summaryClaimStartup(db: Pick<HoopDb, "query">, settings: S
     ...(settings.maxAgeDays === undefined ? [] : [SUMMARY_MAX_AGE_DAYS_VAR]),
   ];
   if (!names.length) return;
-  let state: "valid" | "invalid" | "missing" | "unverified";
-  try {
-    const rows = (await db.query<{ valid?: unknown }>(SUMMARY_CLAIM_INDEX_SQL)).rows;
-    state = rows.length === 0 ? "missing" : rows.some((r) => r.valid === true) ? "valid" : "invalid";
-  } catch {
-    state = "unverified";
-  }
+  const state = await probeSummaryClaimIndex(db);
   if (state !== "valid")
     throw new Error(
       `96bulls: ${names.join(" and ")} need${names.length === 1 ? "s" : ""} a valid ${SUMMARY_CLAIM_INDEX_SCHEMA}.${SUMMARY_CLAIM_INDEX_NAME} ` +

@@ -5,6 +5,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   SUMMARY_CLAIM_INDEX_NAME,
+  SUMMARY_CLAIM_INDEX_SQL,
+  probeSummaryClaimIndex,
   summaryClaimOptions,
   summaryClaimSettingsFromEnv,
   summaryClaimStartup,
@@ -104,6 +106,54 @@ describe("summary claim startup index probe (pglite)", () => {
     await expect(summaryClaimStartup(db, { freshFirstHours: 24 })).rejects.toThrow("index_invalid");
     await pg.query(`UPDATE pg_catalog.pg_index SET indisvalid=true, indisready=false WHERE indexrelid='sessions.${SUMMARY_CLAIM_INDEX_NAME}'::regclass`);
     await expect(summaryClaimStartup(db, { maxAgeDays: 7 })).rejects.toThrow("index_invalid");
+  });
+
+  // Negative controls: each builds a same-name index that IF NOT EXISTS would keep, and each must refuse.
+  const IDX = `sessions.${SUMMARY_CLAIM_INDEX_NAME}`;
+  const PRED = "WHERE stage IN ('summary-short', 'summary-long')";
+  const wrong: [string, string, string][] = [
+    ["wrong key order", `CREATE INDEX ${SUMMARY_CLAIM_INDEX_NAME} ON sessions.pipeline_jobs (enqueued_at, stage, id) ${PRED}`, "index_mismatch"],
+    ["missing key column", `CREATE INDEX ${SUMMARY_CLAIM_INDEX_NAME} ON sessions.pipeline_jobs (stage, enqueued_at) ${PRED}`, "index_mismatch"],
+    ["an extra key column", `CREATE INDEX ${SUMMARY_CLAIM_INDEX_NAME} ON sessions.pipeline_jobs (stage, enqueued_at, id, visible_at) ${PRED}`, "index_mismatch"],
+    ["an INCLUDE column", `CREATE INDEX ${SUMMARY_CLAIM_INDEX_NAME} ON sessions.pipeline_jobs (stage, enqueued_at, id) INCLUDE (visible_at) ${PRED}`, "index_mismatch"],
+    ["no predicate", `CREATE INDEX ${SUMMARY_CLAIM_INDEX_NAME} ON sessions.pipeline_jobs (stage, enqueued_at, id)`, "index_mismatch"],
+    ["a different predicate", `CREATE INDEX ${SUMMARY_CLAIM_INDEX_NAME} ON sessions.pipeline_jobs (stage, enqueued_at, id) WHERE stage IN ('summary-long')`, "index_mismatch"],
+    ["a wider predicate", `CREATE INDEX ${SUMMARY_CLAIM_INDEX_NAME} ON sessions.pipeline_jobs (stage, enqueued_at, id) WHERE stage IN ('summary-short', 'summary-long', 'status-classify')`, "index_mismatch"],
+    ["a descending key", `CREATE INDEX ${SUMMARY_CLAIM_INDEX_NAME} ON sessions.pipeline_jobs (stage, enqueued_at DESC, id) ${PRED}`, "index_mismatch"],
+    ["unique", `CREATE UNIQUE INDEX ${SUMMARY_CLAIM_INDEX_NAME} ON sessions.pipeline_jobs (stage, enqueued_at, id) ${PRED}`, "index_mismatch"],
+    ["an expression key", `CREATE INDEX ${SUMMARY_CLAIM_INDEX_NAME} ON sessions.pipeline_jobs (lower(stage), enqueued_at, id) ${PRED}`, "index_mismatch"],
+    ["a non-default operator class", `CREATE INDEX ${SUMMARY_CLAIM_INDEX_NAME} ON sessions.pipeline_jobs (stage text_pattern_ops, enqueued_at, id) ${PRED}`, "index_mismatch"],
+    ["another collation", `CREATE INDEX ${SUMMARY_CLAIM_INDEX_NAME} ON sessions.pipeline_jobs (stage COLLATE "C", enqueued_at, id) ${PRED}`, "index_mismatch"],
+    ["hash, not btree", `CREATE INDEX ${SUMMARY_CLAIM_INDEX_NAME} ON sessions.pipeline_jobs USING hash (stage) ${PRED}`, "index_mismatch"],
+    ["the same name on another table", `CREATE TABLE sessions.other_jobs (id bigint, stage text, enqueued_at timestamptz);
+      CREATE INDEX ${SUMMARY_CLAIM_INDEX_NAME} ON sessions.other_jobs (stage, enqueued_at, id) ${PRED}`, "index_missing"],
+  ];
+  test.each(wrong)("refuses a same-name index with %s (and the pending file's IF NOT EXISTS keeps it)", async (_name, ddl, reason) => {
+    await pg.exec(`DROP INDEX IF EXISTS ${IDX}; DROP TABLE IF EXISTS sessions.other_jobs`);
+    await pg.exec(ddl);
+    // The operator file would skip it: the name is taken.
+    await pg.exec(pending());
+    expect(await probeSummaryClaimIndex(db)).toBe(reason.replace("index_", ""));
+    await expect(summaryClaimStartup(db, { freshFirstHours: 24 })).rejects.toThrow(reason);
+    await expect(summaryClaimStartup(db, { maxAgeDays: 7 })).rejects.toThrow(reason);
+  });
+
+  test("a failed CONCURRENTLY build of the right definition is index_invalid; dropped and rebuilt from the file, it passes", async () => {
+    await pg.exec(`DROP INDEX IF EXISTS ${IDX}; DROP TABLE IF EXISTS sessions.other_jobs`);
+    await pg.exec(pending());
+    await pg.query(`UPDATE pg_catalog.pg_index SET indisvalid=false WHERE indexrelid='${IDX}'::regclass`);
+    expect(await probeSummaryClaimIndex(db)).toBe("invalid");
+    await pg.exec(`DROP INDEX ${IDX}`);
+    await pg.exec(pending());
+    expect(await probeSummaryClaimIndex(db)).toBe("valid");
+  });
+
+  test("the pending file's check is the startup probe, word for word", () => {
+    const text = pending();
+    const block = text.slice(text.indexOf("-- check-begin\n") + "-- check-begin\n".length, text.indexOf("-- check-end"));
+    const fromFile = block.split("\n").map((l) => l.replace(/^--/, "")).join("\n").replace(/;\s*$/, "");
+    const squash = (s: string) => s.replace(/\s+/g, " ").trim();
+    expect(squash(fromFile)).toBe(squash(SUMMARY_CLAIM_INDEX_SQL));
   });
 
   test("a probe error refuses startup (index_unverified)", async () => {

@@ -317,16 +317,21 @@ settlement are unchanged either way.
 - `SUMMARY_MAX_AGE_DAYS`, an integer from 1 to 365: a summary claim never takes a
   job enqueued more than that many days ago. Before each claim, one bounded pass
   sets aside at most `AGE_OUT_BATCH` (500) such jobs, oldest first, skipping jobs
-  another transaction holds and jobs under a live delivery lease. Each is
-  quarantined in `sessions.pipeline_dead_letters` through the same dead letter
-  store the DLQ path uses, a `dead_lettered` pipeline event with error code
-  `aged_out` records why, and only then is the job removed from the queue (a
-  removal fenced by the pass's own lease). A job whose quarantine fails stays
-  leased and is set aside again once the lease expires; a failed pass never stops
+  another transaction holds and jobs under a live delivery lease, by leasing them;
+  then one statement (one transaction) moves them: it deletes each job only while
+  it still carries that pass's lease, writes its dead letter to
+  `sessions.pipeline_dead_letters` under the same id the DLQ path uses, and writes
+  a `dead_lettered` event to `sessions.pipeline_events` with error code `aged_out`
+  (the reason, keyed by the source job). All of it commits or none of it does: a
+  failure or crash at any step leaves the job in the queue, still leased, with no
+  letter and no event, and it is set aside again once the lease expires; a pass
+  whose lease expired and was taken by another moves nothing; a replay never sees
+  the letter while the job is still queued. An existing letter for the same work
+  (dead, replaying or resolved) is left exactly as it is (no `dead_count` bump,
+  no reset); the event then says `letter: existing`. A failed pass never stops
   the claim that follows. Each tick that set jobs aside logs one
-  `summary aged out` line with `aged_out` and `age_out_failed`. Nothing is
-  deleted without its dead letter, and the summary sweep does not re-queue a
-  session that has an unresolved summary dead letter.
+  `summary aged out` line with `aged_out` and `age_out_failed`. The summary sweep
+  does not re-queue a session that has an unresolved summary dead letter.
 
 Both together: fresh jobs first, then FIFO, both only among jobs inside the
 maximum age.
@@ -350,16 +355,20 @@ fresh. To find the aged-out ones, read their `dead_lettered` events with error
 code `aged_out` (`sessions.pipeline_events`, by stage and time) and replay those
 traces (`--trace`). The dead letter row itself carries no reason column, so a
 replay by stage also re-sends summary letters that died for other reasons, and
-the events keep the reason only for the event retention (90 days).
+the events keep the reason only for the event retention (90 days). A successful
+replay resolves the letter as for any other dead letter.
 
 Build `supabase/pending/pipeline_jobs_fresh_first.sql` (a partial index on
 `sessions.pipeline_jobs (stage, enqueued_at, id)` for the two summary stages,
 CONCURRENTLY, outside a transaction) before setting either; its header has the
 validity check, the write cost and the down step. With either set, Bob Costas
 refuses to start when a value is not plain decimal digits in its range, or when
-the startup probe does not find a valid `sessions.pipeline_jobs_fresh_first_idx`
-(`index_missing`, `index_invalid`, `index_unverified`), the same probe as the
-bounded sweep's. On start it logs one `summary claim` line with
+the startup probe does not find `sessions.pipeline_jobs_fresh_first_idx` valid and
+exactly as defined: btree, keys `(stage, enqueued_at, id)` in that order with
+default order, operator classes and collations, no INCLUDE or expressions, not
+unique, and the predicate `stage IN ('summary-short', 'summary-long')`
+(`index_missing`, `index_invalid`, `index_mismatch`, `index_unverified`). The
+pending file's header carries the same check for the operator. On start it logs one `summary claim` line with
 `state=policy_on` and the settings in force (`fresh_first_hours`,
 `max_age_days`). Building the index and setting either variable each need the
 owner's explicit approval. To turn them off, unset them and restart; drop the
