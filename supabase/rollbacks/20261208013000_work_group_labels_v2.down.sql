@@ -25,7 +25,7 @@ BEGIN
     FROM sessions.__96bulls_migrations
    WHERE name = 'upstream:20261208013000_work_group_labels_v2.sql'
    FOR UPDATE;
-  IF NOT FOUND OR v_sha <> '014474d04b892f3d9c8a25c42150ef8ce91180ae51e79c6319d62b0e990909fc' THEN
+  IF NOT FOUND OR v_sha <> '55e7ba388f53448229e96fa540eea005ef3e1ef890fe39c65738ad5daeaa8759' THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='work group labels v2: own applied checksum required';
   END IF;
   -- Serialize with the reservation writer: no request may reserve between this check and the DROP.
@@ -50,12 +50,14 @@ DROP FUNCTION sessions.work_group_label_unknowns_v1(text,text,integer);
 DROP FUNCTION sessions.work_group_label_reserve_v1(text,text,jsonb);
 DROP FUNCTION sessions.work_group_label_fence_v1(text,text,text,jsonb);
 DROP FUNCTION sessions.work_group_label_inputs_v1(text,text,integer);
+DROP FUNCTION sessions.work_group_label_control_generation_v1(text,text);
 
 DROP TABLE sessions.work_group_snapshot_semantic_members;
 DROP TABLE sessions.work_group_snapshot_semantic_groups;
 DROP TABLE sessions.work_group_snapshot_labels;
 DROP TABLE sessions.work_group_label_reservations;
 DROP TABLE sessions.work_group_labels;
+DROP TABLE sessions.work_group_label_generations;
 
 DELETE FROM sessions.session_intel_controls WHERE feature = 'work_group_labels';
 ALTER TABLE sessions.session_intel_controls
@@ -86,5 +88,5 @@ $controls$;
 
 DELETE FROM sessions.__96bulls_migrations
  WHERE name = 'upstream:20261208013000_work_group_labels_v2.sql'
-   AND sha256 = '014474d04b892f3d9c8a25c42150ef8ce91180ae51e79c6319d62b0e990909fc';
+   AND sha256 = '55e7ba388f53448229e96fa540eea005ef3e1ef890fe39c65738ad5daeaa8759';
 COMMIT;

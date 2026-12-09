@@ -138,6 +138,10 @@ describe.skipIf(!url)("work group labels v2 on actual PostgreSQL", () => {
       await pool.query("INSERT INTO sessions.session_directory (org_id,workspace_id,harness,session_id,created_at,last_activity_at) VALUES($1,$2,'synthetic',$3,now(),now())", [ORG, WS, session]);
       await pool.query("INSERT INTO sessions.session_directory_users (org_id,workspace_id,harness,session_id,user_id,last_activity_at) VALUES($1,$2,'synthetic',$3,'viewer',now())", [ORG, WS, session]);
     }
+    for (const feature of ["work_groups", "work_group_labels"]) {
+      await pool.query("INSERT INTO sessions.session_intel_controls(scope,feature,enabled,updated_by) VALUES('global',$1,true,'test')", [feature]);
+      await pool.query("INSERT INTO sessions.session_intel_controls(scope,org_id,workspace_id,feature,enabled,updated_by) VALUES('workspace',$1,$2,$3,true,'test')", [ORG, WS, feature]);
+    }
     const audience = [{ source: "synthetic", sessionId: "session-c" }, { source: "synthetic", sessionId: "session-d" }];
     const publish = async (id: string) => {
       const page = { contract: "session-intel-work-groups/1", workspace: WS, snapshotId: id, asOf: new Date().toISOString(),
@@ -147,7 +151,7 @@ describe.skipIf(!url)("work group labels v2 on actual PostgreSQL", () => {
     const label = async () => {
       const fence = (await pool.query("SELECT sessions.work_group_label_fence_v1($1,$2,$3,$4::jsonb) AS f", [ORG, WS, G2.id, JSON.stringify(audience)])).rows[0].f;
       return JSON.stringify({ groupId: G2.id, audienceHash: `sha256:${"c".repeat(64)}`, audience, inputsFingerprint: `sha256:${"d".repeat(64)}`,
-        outcome: "budget", memberState: fence.members.map(({ live: _l, ...m }: any) => m) });
+        outcome: "budget", controlGeneration: fence.controlGeneration, memberState: fence.members.map(({ live: _l, ...m }: any) => m) });
     };
     const erase = "UPDATE sessions.session_directory SET deleted_at=now(), search_text='' WHERE session_id='session-c'";
     const labels = async () => (await pool.query("SELECT count(*)::int AS n FROM sessions.work_group_labels")).rows[0].n;
@@ -180,6 +184,90 @@ describe.skipIf(!url)("work group labels v2 on actual PostgreSQL", () => {
     await erasing;
     await a.query("COMMIT");
     expect(await labels()).toBe(0);
+  }, 180_000);
+
+  test("a REPEATABLE READ eraser whose snapshot predates committed derived rows aborts (40001); its fresh retry leaves none", async () => {
+    const pool = await database();
+    for (const session of ["session-c", "session-d"]) {
+      await pool.query(
+        `INSERT INTO sessions.session_index (org_id,workspace_id,harness,session_id,machine_id,user_id,created_at,last_activity_at,
+          storage_provider,bucket,manifest_key,raw_format,trace_id,revision,event_count)
+         VALUES($1,$2,'synthetic',$3,'machine','user',now(),now(),'s3','bucket','manifest-'||$3,'ndjson','019a1f3c-8e2b-7c41-9d3a-5b6f0e2a7c18',1,1)`,
+        [ORG, WS, session]);
+      await pool.query("INSERT INTO sessions.session_directory (org_id,workspace_id,harness,session_id,created_at,last_activity_at) VALUES($1,$2,'synthetic',$3,now(),now())", [ORG, WS, session]);
+      await pool.query("INSERT INTO sessions.session_directory_users (org_id,workspace_id,harness,session_id,user_id,last_activity_at) VALUES($1,$2,'synthetic',$3,'viewer',now())", [ORG, WS, session]);
+    }
+    for (const feature of ["work_groups", "work_group_labels"]) {
+      await pool.query("INSERT INTO sessions.session_intel_controls(scope,feature,enabled,updated_by) VALUES('global',$1,true,'test')", [feature]);
+      await pool.query("INSERT INTO sessions.session_intel_controls(scope,org_id,workspace_id,feature,enabled,updated_by) VALUES('workspace',$1,$2,$3,true,'test')", [ORG, WS, feature]);
+    }
+    const audience = [{ source: "synthetic", sessionId: "session-c" }, { source: "synthetic", sessionId: "session-d" }];
+    const evidence = (sessionId: string) => ({ kind: "recorded_summary", session: { source: "synthetic", sessionId },
+      summaryVersion: "2000-01-01T00:00:00Z", summarySha256: `sha256:${"e".repeat(64)}`, candidateFingerprint: `sha256:${"f".repeat(64)}` });
+    const semantic = { id: "wg_semantic_race", kind: "semantic", evidence: [evidence("session-c"), evidence("session-d")],
+      outcome: { state: "unknown", reason: null, evidence: [] }, decisions: [], ownerSessions: [], state: "unknown", memberCount: 2,
+      members: ["session-c", "session-d"].map((sessionId) => ({ session: { source: "synthetic", sessionId }, displayName: null,
+        registrationRef: null, membershipEvidence: [evidence(sessionId)], role: "unknown", presence: null, lifecycle: "ended",
+        outcome: "unknown", humanDecision: "unknown", membershipOrigin: "semantic", confidence: { score: 0.9, version: "v1" } })),
+      edges: [], pullRequests: [], confidence: { score: 0.9, version: "v1" },
+      freshness: { through: new Date().toISOString(), generatedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 3_600_000).toISOString() } };
+    const publish = (id: string) => pool.query("SELECT sessions.work_groups_publish_semantic_v1($1,$2,$3::jsonb,$4::jsonb)", [ORG, WS,
+      JSON.stringify({ contract: "session-intel-work-groups/1", workspace: WS, snapshotId: id, asOf: new Date().toISOString(),
+        sourceCoverage: [], groups: [G2], nextCursor: null }), JSON.stringify([semantic])]);
+    const writeLabel = async () => {
+      const fence = (await pool.query("SELECT sessions.work_group_label_fence_v1($1,$2,$3,$4::jsonb) AS f", [ORG, WS, G2.id, JSON.stringify(audience)])).rows[0].f;
+      return (await pool.query("SELECT sessions.work_group_labels_write_v1($1,$2,$3::jsonb) AS r", [ORG, WS, JSON.stringify({
+        groupId: G2.id, audienceHash: `sha256:${"c".repeat(64)}`, audience, inputsFingerprint: `sha256:${"d".repeat(64)}`,
+        outcome: "budget", controlGeneration: fence.controlGeneration, memberState: fence.members.map(({ live: _l, ...m }: any) => m) })])).rows[0].r;
+    };
+    const erase = "UPDATE sessions.session_directory SET deleted_at=now(), search_text='' WHERE session_id='session-c'";
+    const derivedFromFreshConnection = async () => {
+      const fresh = new pg.Client({ connectionString: (pool as any).options.connectionString });
+      await fresh.connect();
+      try {
+        return (await fresh.query(`SELECT
+          (SELECT count(*)::int FROM sessions.work_group_labels WHERE audience @> '[{"source":"synthetic","sessionId":"session-c"}]') AS labels,
+          (SELECT count(*)::int FROM sessions.work_group_snapshot_labels WHERE audience @> '[{"source":"synthetic","sessionId":"session-c"}]') AS frozen,
+          (SELECT count(*)::int FROM sessions.work_group_snapshot_semantic_members WHERE session_id='session-c') AS semantic,
+          (SELECT count(*)::int FROM sessions.work_group_members WHERE session_id='session-c') AS v1_members`)).rows[0];
+      } finally { await fresh.end(); }
+    };
+
+    await publish("rr-0");
+    const eraser = await pool.connect();
+    cleanup.push(async () => eraser.release(true));
+    await eraser.query("SET statement_timeout='30s'");
+    // The eraser's REPEATABLE READ snapshot is established before the label and its publication commit.
+    await eraser.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+    await eraser.query("SELECT count(*) FROM sessions.work_group_labels");
+    expect(await writeLabel()).toBe(true);
+    await publish("rr-1");
+    const before = await derivedFromFreshConnection();
+    expect(before.labels).toBe(1);
+    expect(before.frozen).toBeGreaterThanOrEqual(1);
+    expect(before.semantic).toBeGreaterThanOrEqual(1);
+    await expect(eraser.query(erase)).rejects.toMatchObject({ code: "40001" });
+    await eraser.query("ROLLBACK");
+    expect((await derivedFromFreshConnection()).labels).toBe(1); // the refused erase changed nothing
+
+    // The retry runs in a fresh REPEATABLE READ transaction, as a serialization failure requires.
+    let attempts = 0;
+    for (;;) {
+      attempts++;
+      try {
+        await eraser.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+        await eraser.query(erase);
+        await eraser.query("COMMIT");
+        break;
+      } catch (error) {
+        await eraser.query("ROLLBACK");
+        if ((error as { code?: string }).code !== "40001" || attempts >= 3) throw error;
+      }
+    }
+    expect(attempts).toBe(1);
+    // A committed erase implies every derived row naming the session is gone, seen from a fresh connection with no
+    // later write of any kind.
+    expect(await derivedFromFreshConnection()).toEqual({ labels: 0, frozen: 0, semantic: 0, v1_members: 0 });
   }, 180_000);
 
   test("the down refuses while spend is unknown, then restores the exact 20261206210000 controls surface; up re-applies", async () => {

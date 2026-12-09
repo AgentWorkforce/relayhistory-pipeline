@@ -135,7 +135,8 @@ export function fenceFrom(read: FenceRead, ctx: { orgId: string; workspaceId: st
     orgId: ctx.orgId,
     workspaceId: ctx.workspaceId,
     audienceKey: ctx.variant.audienceHash,
-    candidateGeneration: sha(canonicalJson({ membership: read.membership, candidate: read.candidateFingerprint })),
+    candidateGeneration: sha(canonicalJson({ membership: read.membership, candidate: read.candidateFingerprint,
+      controlGeneration: read.controlGeneration })),
     authorizationRevision: sha(canonicalJson(read.members.map((m) => [m.source, m.sessionId, m.viewers]))),
     eraseGeneration: sha(canonicalJson(read.members.map((m) => [m.source, m.sessionId, m.live]))),
     controls: { workGroups: read.controls.workGroups === true, workGroupLabels: read.controls.workGroupLabels === true },
@@ -175,7 +176,8 @@ export async function labelVariant(deps: LabellerDeps, workspace: ProducerWorksp
   if (!fenceMatchesInputs(capturedRead, variant)) return "stale";
   const memberState: MemberState[] = capturedRead.members.map((m) => ({ source: m.source, sessionId: m.sessionId,
     viewers: m.viewers, summaryVersion: m.summaryVersion, summarySha256: m.summarySha256 }));
-  const base = { groupId: variant.groupId, memberState, audienceHash: variant.audienceHash, audience: variant.audience,
+  const base = { groupId: variant.groupId, memberState, controlGeneration: capturedRead.controlGeneration,
+    audienceHash: variant.audienceHash, audience: variant.audience,
     inputVersions, inputsFingerprint: fingerprint };
   // A write the database refuses (stale fence, erase or revoke in flight) publishes nothing; spend stays as settled.
   const write = async (label: LabelWrite, ok: VariantOutcome): Promise<VariantOutcome> =>

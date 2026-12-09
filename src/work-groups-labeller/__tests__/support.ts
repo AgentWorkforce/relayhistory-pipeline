@@ -129,14 +129,16 @@ export async function publishV2(db: PGlite, snapshotId: string, exact = [G1, G2]
     "SELECT sessions.work_groups_publish_v2($1,$2,$3::jsonb,$4::jsonb) AS id", args)).rows[0]!.id);
 }
 
+/** The raw captured fence for an audience. */
+export async function fenceOf(db: PGlite, groupId: string, audience: unknown): Promise<any> {
+  return asService(db, async () => (await db.query<{ fence: any }>("SELECT sessions.work_group_label_fence_v1($1,$2,$3,$4::jsonb) AS fence",
+    [ORG, WS, groupId, JSON.stringify(audience)])).rows[0]!.fence);
+}
+
 /** The captured fence's per-member state for an audience, as the labeller passes it to the writer. */
 export async function memberState(db: PGlite, groupId: string, audience: unknown) {
-  return asService(db, async () => {
-    const fence = (await db.query<{ fence: any }>("SELECT sessions.work_group_label_fence_v1($1,$2,$3,$4::jsonb) AS fence",
-      [ORG, WS, groupId, JSON.stringify(audience)])).rows[0]!.fence;
-    return fence.members.map(({ source, sessionId, viewers, summaryVersion, summarySha256 }: any) =>
-      ({ source, sessionId, viewers, summaryVersion, summarySha256 }));
-  });
+  return (await fenceOf(db, groupId, audience)).members.map(({ source, sessionId, viewers, summaryVersion, summarySha256 }: any) =>
+    ({ source, sessionId, viewers, summaryVersion, summarySha256 }));
 }
 
 export async function pageV2(db: PGlite, viewer: string, snapshotId: string | null = null, after: string | null = null, limit = 50) {
@@ -171,13 +173,14 @@ export async function writeTextLabel(db: PGlite, groupId: string, ids: string[],
   const audience = audienceOf(ids);
   const request = reserveRequest(requestId, groupId, audience);
   const state = await memberState(db, groupId, audience);
+  const { controlGeneration } = await fenceOf(db, groupId, audience);
   return asService(db, async () => {
     expect1((await db.query<{ r: string }>("SELECT sessions.work_group_label_reserve_v1($1,$2,$3::jsonb) AS r",
       [ORG, WS, JSON.stringify(request)])).rows[0]!.r, "reserved");
     expect1((await db.query<{ r: boolean }>("SELECT sessions.work_group_label_settle_v1($1,$2,$3,'settled',$4::jsonb,'labelled') AS r",
       [ORG, WS, requestId, JSON.stringify({ inputTokens: 1_500, outputTokens: 120, currencyMicros: 700 })])).rows[0]!.r, true);
     return (await db.query<{ r: boolean }>("SELECT sessions.work_group_labels_write_v1($1,$2,$3::jsonb) AS r", [ORG, WS, JSON.stringify({
-      groupId, memberState: state, audienceHash: request.audienceHash, audience, inputVersions: inputVersions(ids),
+      groupId, memberState: state, controlGeneration, audienceHash: request.audienceHash, audience, inputVersions: inputVersions(ids),
       inputsFingerprint: request.inputsFingerprint, outcome: "labelled", title, summary, model: "example-model",
       promptVersion: "wg-label/1", schemaVersion: "wg-label-out/1", scrubRuleset: "relayhistory-scrub", scrubVersion: 1, requestId,
     })])).rows[0]!.r;

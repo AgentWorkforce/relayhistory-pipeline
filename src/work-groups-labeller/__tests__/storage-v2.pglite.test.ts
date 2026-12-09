@@ -15,7 +15,7 @@ import { sqlWorkGroupsV2, workGroupsV2View } from "../../session-read-api/work-g
 import type { TenantRunner } from "../../session-read-api/liveness.ts";
 import {
   BIG, G1, G2, ORG, S1, VIEWERS, WS, asService, audienceHash, audienceOf, controls, openDb, pageV2, publishV2,
-  memberState, reserveRequest, reset, seedWorld, writeTextLabel,
+  fenceOf, memberState, reserveRequest, reset, seedWorld, writeTextLabel,
 } from "./support.ts";
 
 setDefaultTimeout(120_000);
@@ -206,10 +206,13 @@ describe("work groups v2 storage (20261208013000)", () => {
     const ids = ["session-c", "session-d"];
     const audience = audienceOf(ids);
     const state = await memberState(db, G2.id, audience);
-    const writeFallback = (st: unknown) => asService(db, async () => (await db.query<{ r: boolean }>(
-      "SELECT sessions.work_group_labels_write_v1($1,$2,$3::jsonb) AS r", [ORG, WS, JSON.stringify({
-        groupId: G2.id, memberState: st, audienceHash: audienceHash(audience), audience, inputsFingerprint: `sha256:${"2".repeat(64)}`,
-        outcome: "budget" })])).rows[0]!.r);
+    const writeFallback = async (st: unknown, controlGeneration?: string) => {
+      const generation = controlGeneration ?? (await fenceOf(db, G2.id, audience)).controlGeneration;
+      return asService(db, async () => (await db.query<{ r: boolean }>(
+        "SELECT sessions.work_group_labels_write_v1($1,$2,$3::jsonb) AS r", [ORG, WS, JSON.stringify({
+          groupId: G2.id, memberState: st, controlGeneration: generation, audienceHash: audienceHash(audience), audience,
+          inputsFingerprint: `sha256:${"2".repeat(64)}`, outcome: "budget" })])).rows[0]!.r);
+    };
     await expect(writeFallback(state.slice(0, 1))).rejects.toMatchObject({ code: "22023" });
     const cases: Array<[string, () => Promise<unknown>]> = [
       ["revoke", () => db.query("DELETE FROM sessions.session_directory_users WHERE session_id='session-c' AND user_id=$1", [VIEWERS.partial])],
@@ -295,10 +298,15 @@ describe("work groups v2 storage (20261208013000)", () => {
   test("label writes: text needs a settled reservation; a fallback never replaces unexpired text", async () => {
     const ids = ["session-a", "session-b"];
     const audience = audienceOf(ids);
-    const write = (label: Record<string, unknown>) => asService(db, async () => (await db.query<{ r: boolean }>(
-      "SELECT sessions.work_group_labels_write_v1($1,$2,$3::jsonb) AS r", [ORG, WS, JSON.stringify({
-        groupId: S1.id, audienceHash: audienceHash(audience), audience, inputsFingerprint: `sha256:${"1".repeat(64)}`, ...label,
-      })])).rows[0]!.r);
+    await controls(db, ["work_groups", "work_group_labels"]);
+    const write = async (label: Record<string, unknown>) => {
+      const { controlGeneration } = await fenceOf(db, S1.id, audience);
+      return asService(db, async () => (await db.query<{ r: boolean }>(
+        "SELECT sessions.work_group_labels_write_v1($1,$2,$3::jsonb) AS r", [ORG, WS, JSON.stringify({
+          groupId: S1.id, controlGeneration, audienceHash: audienceHash(audience), audience,
+          inputsFingerprint: `sha256:${"1".repeat(64)}`, ...label,
+        })])).rows[0]!.r);
+    };
     await expect(write({ outcome: "labelled", title: "Account migration", summary: "Two related sessions moving the account.",
       requestId: "missing", inputVersions: [], model: "m", promptVersion: "p", schemaVersion: "s", scrubRuleset: "relayhistory-scrub", scrubVersion: 1 }))
       .rejects.toMatchObject({ code: "22023" });
@@ -333,6 +341,40 @@ describe("work groups v2 storage (20261208013000)", () => {
     expect(await counts()).toEqual({ labels: 0, frozen: 0, semantic: 0 });
   });
 
+  test("control fence: disable during the call, late response, re-enable and republish never derive a row", async () => {
+    await controls(db, ["work_groups", "work_group_labels"]);
+    await publishV2(db, "snap-ctl", [G1, G2], []);
+    const ids = ["session-c", "session-d"];
+    const audience = audienceOf(ids);
+    const captured = await fenceOf(db, G2.id, audience);
+    const write = (controlGeneration: string) => asService(db, async () => (await db.query<{ r: boolean }>(
+      "SELECT sessions.work_group_labels_write_v1($1,$2,$3::jsonb) AS r", [ORG, WS, JSON.stringify({
+        groupId: G2.id, memberState: await memberState(db, G2.id, audience), controlGeneration, audienceHash: audienceHash(audience),
+        audience, inputsFingerprint: `sha256:${"3".repeat(64)}`, outcome: "budget" })])).rows[0]!.r);
+    const derived = async () => (await db.query(`SELECT (SELECT count(*)::int FROM sessions.work_group_labels) AS labels,
+      (SELECT count(*)::int FROM sessions.work_group_snapshot_labels) AS frozen`)).rows[0];
+    // Disabled while the call is in flight: the late response is refused.
+    await db.exec("UPDATE sessions.session_intel_controls SET enabled=false WHERE feature='work_group_labels' AND scope='workspace'");
+    expect(await write(captured.controlGeneration)).toBe(false);
+    // Re-enabled before the response arrives: same booleans, new generation, still refused.
+    await db.exec("UPDATE sessions.session_intel_controls SET enabled=true WHERE feature='work_group_labels' AND scope='workspace'");
+    expect((await fenceOf(db, G2.id, audience)).controlGeneration).not.toBe(captured.controlGeneration);
+    expect(await write(captured.controlGeneration)).toBe(false);
+    await publishV2(db, "snap-ctl-2", [G1, G2], []);
+    expect(await derived()).toEqual({ labels: 0, frozen: 0 });
+    // A label written under the current generation is attached; a later disable/re-enable makes it unattachable and
+    // unservable, so a republish after re-enable derives nothing from it.
+    expect(await write((await fenceOf(db, G2.id, audience)).controlGeneration)).toBe(true);
+    await publishV2(db, "snap-ctl-3", [G1, G2], []);
+    expect(await derived()).toEqual({ labels: 1, frozen: 1 });
+    await db.exec("UPDATE sessions.session_intel_controls SET enabled=false WHERE feature='work_group_labels' AND scope='workspace'");
+    await db.exec("UPDATE sessions.session_intel_controls SET enabled=true WHERE feature='work_group_labels' AND scope='workspace'");
+    expect(byId((await pageV2(db, VIEWERS.full)).groups, G2.id).labelFallback).toBe("pending"); // the stale copy is not served
+    await publishV2(db, "snap-ctl-4", [G1, G2], []);
+    expect((await db.query("SELECT count(*)::int AS n FROM sessions.work_group_snapshot_labels AS l JOIN sessions.work_group_snapshots AS s USING (org_id, workspace_id, snapshot_id) WHERE s.snapshot_id='snap-ctl-4'")).rows)
+      .toEqual([{ n: 0 }]);
+  });
+
   test("grants: writers are service_role only, page_v2 is bulls96_read_api only, tables have no grantee", async () => {
     const rows = (await db.query<{ fn: string; service: boolean; reader: boolean; anon: boolean; authed: boolean }>(
       `SELECT p.oid::regprocedure::text AS fn,
@@ -344,6 +386,7 @@ describe("work groups v2 storage (20261208013000)", () => {
         WHERE n.nspname='sessions' AND (p.proname LIKE 'work_group_label%' OR p.proname IN ('work_groups_publish_v2','work_groups_page_v2','work_groups_publish_semantic_v1'))
         ORDER BY 1`)).rows;
     const expected: Record<string, [boolean, boolean]> = {
+      "sessions.work_group_label_control_generation_v1(text,text)": [false, false],
       "sessions.work_group_label_fence_v1(text,text,text,jsonb)": [true, false],
       "sessions.work_group_label_inputs_v1(text,text,integer)": [true, false],
       "sessions.work_group_label_reconcile_v1(text,text,integer)": [true, false],
@@ -365,8 +408,9 @@ describe("work groups v2 storage (20261208013000)", () => {
          FROM pg_class AS c JOIN pg_namespace AS n ON n.oid=c.relnamespace
         WHERE n.nspname='sessions' AND c.relkind='r'
           AND c.relname IN ('work_group_labels','work_group_label_reservations','work_group_snapshot_labels',
-                            'work_group_snapshot_semantic_groups','work_group_snapshot_semantic_members')`)).rows;
-    expect(tables.length).toBe(5);
+                            'work_group_snapshot_semantic_groups','work_group_snapshot_semantic_members',
+                            'work_group_label_generations')`)).rows;
+    expect(tables.length).toBe(6);
     expect(tables.every((t) => !t.any)).toBe(true);
   });
 });

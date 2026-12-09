@@ -78,6 +78,8 @@ CREATE TABLE sessions.work_group_labels (
   scrub_ruleset text CHECK (char_length(scrub_ruleset) BETWEEN 1 AND 64),
   scrub_version smallint CHECK (scrub_version >= 1),
   request_id text CHECK (char_length(request_id) BETWEEN 1 AND 128),
+  -- The labels-control generation the row was written under; any later control change makes it unservable.
+  control_generation text NOT NULL CHECK (control_generation ~ '^sha256:[0-9a-f]{64}$'),
   generated_at timestamptz NOT NULL,
   expires_at timestamptz NOT NULL,
   PRIMARY KEY (org_id, workspace_id, group_id, audience_hash),
@@ -132,6 +134,7 @@ CREATE TABLE sessions.work_group_snapshot_labels (
   schema_version text,
   inputs_fingerprint text NOT NULL,
   input_member_count integer NOT NULL CHECK (input_member_count BETWEEN 0 AND 12),
+  control_generation text NOT NULL,
   generated_at timestamptz NOT NULL,
   expires_at timestamptz NOT NULL,
   state text NOT NULL CHECK (state IN ('fresh', 'stale')),
@@ -165,15 +168,46 @@ CREATE TABLE sessions.work_group_snapshot_semantic_members (
 CREATE INDEX work_group_snapshot_semantic_members_session_idx
   ON sessions.work_group_snapshot_semantic_members (org_id, workspace_id, source, session_id);
 
+-- Erasure generation per workspace. Every writer of derived label/semantic rows and every label erasure upserts this
+-- row under the workspace advisory key. An erasing transaction whose REPEATABLE READ or SERIALIZABLE snapshot predates a
+-- committed derived write therefore cannot update it: PostgreSQL raises serialization_failure (40001), the erase rolls
+-- back whole, and its retry in a fresh transaction sees and deletes the row. Under READ COMMITTED each statement after
+-- the lock sees every committed write. Either way a committed erase implies no derived row naming the session remains.
+CREATE TABLE sessions.work_group_label_generations (
+  org_id text NOT NULL,
+  workspace_id text NOT NULL,
+  label_generation bigint NOT NULL DEFAULT 0 CHECK (label_generation >= 0),
+  erase_generation bigint NOT NULL DEFAULT 0 CHECK (erase_generation >= 0),
+  PRIMARY KEY (org_id, workspace_id)
+);
+
 ALTER TABLE sessions.work_group_labels ENABLE ROW LEVEL SECURITY;
 ALTER TABLE sessions.work_group_label_reservations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE sessions.work_group_snapshot_labels ENABLE ROW LEVEL SECURITY;
 ALTER TABLE sessions.work_group_snapshot_semantic_groups ENABLE ROW LEVEL SECURITY;
 ALTER TABLE sessions.work_group_snapshot_semantic_members ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sessions.work_group_label_generations ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON sessions.work_group_labels, sessions.work_group_label_reservations, sessions.work_group_snapshot_labels,
-  sessions.work_group_snapshot_semantic_groups, sessions.work_group_snapshot_semantic_members
+  sessions.work_group_snapshot_semantic_groups, sessions.work_group_snapshot_semantic_members,
+  sessions.work_group_label_generations
   FROM PUBLIC, anon, authenticated, service_role, bulls96_read_api,
     search_consumer_runtime, bulls96_session_ingest, bulls96_session_ingest_seeder;
+
+-- The labels-control generation: a digest of the global and workspace rows of both governing features, including each
+-- row version (xmin). Any disable, re-enable, insert or delete changes it, so a label written or frozen under one
+-- generation is never written, attached or served under another. Owner-only.
+CREATE FUNCTION sessions.work_group_label_control_generation_v1(p_org_id text, p_workspace_id text)
+RETURNS text
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, sessions, pg_temp AS $control_generation$
+  SELECT 'sha256:' || encode(sha256(convert_to(coalesce(jsonb_agg(
+           jsonb_build_array(c.scope, c.feature, c.enabled, c.xmin::text)
+           ORDER BY c.scope COLLATE "C", c.feature COLLATE "C"), '[]'::jsonb)::text, 'UTF8')), 'hex')
+    FROM sessions.session_intel_controls AS c
+   WHERE c.feature IN ('work_groups', 'work_group_labels')
+     AND ((c.scope = 'global' AND c.org_id IS NULL AND c.workspace_id IS NULL)
+          OR (c.scope = 'workspace' AND c.org_id = p_org_id AND c.workspace_id = p_workspace_id))
+$control_generation$;
 
 -- Labeller input rows from the newest unexpired snapshot: one row per live member of every exact and semantic group,
 -- with the users who can see that session and its scrubbed short summary (only when scrub provenance is present).
@@ -300,7 +334,8 @@ BEGIN
       ON d.org_id = p_org_id AND d.workspace_id = p_workspace_id AND d.harness = a.value->>'source'
      AND d.session_id = a.value->>'sessionId' AND d.deleted_at IS NULL;
   RETURN jsonb_build_object('controls', v_controls, 'membership', coalesce(v_membership, '[]'::jsonb),
-                            'candidateFingerprint', v_candidate, 'members', v_members);
+                            'candidateFingerprint', v_candidate, 'members', v_members,
+                            'controlGeneration', sessions.work_group_label_control_generation_v1(p_org_id, p_workspace_id));
 END
 $fence$;
 
@@ -633,11 +668,22 @@ BEGIN
                              AND sm.source = a.value->>'source' AND sm.session_id = a.value->>'sessionId'))) THEN
     RETURN false;
   END IF;
+  -- Control fence: both controls still on, and no control change since the capture (a disable during the call,
+  -- even if re-enabled before the response, changes the generation).
+  IF coalesce(p_label->>'controlGeneration', '') IS DISTINCT FROM
+       sessions.work_group_label_control_generation_v1(p_org_id, p_workspace_id)
+     OR (SELECT count(*) FROM sessions.session_intel_controls_v1(p_org_id, p_workspace_id) AS c
+          WHERE c.feature IN ('work_groups', 'work_group_labels') AND c.enabled) <> 2 THEN
+    RETURN false;
+  END IF;
+  INSERT INTO sessions.work_group_label_generations AS g (org_id, workspace_id, label_generation)
+  VALUES (p_org_id, p_workspace_id, 1)
+  ON CONFLICT (org_id, workspace_id) DO UPDATE SET label_generation = g.label_generation + 1;
 
   INSERT INTO sessions.work_group_labels AS l
     (org_id, workspace_id, group_id, audience_hash, audience, input_versions, inputs_fingerprint, outcome,
      title, summary, model, prompt_version, schema_version, scrub_ruleset, scrub_version, request_id,
-     generated_at, expires_at)
+     control_generation, generated_at, expires_at)
   VALUES (p_org_id, p_workspace_id, p_label->>'groupId', p_label->>'audienceHash', v_audience, v_inputs,
           p_label->>'inputsFingerprint', v_outcome, v_title, v_summary,
           CASE WHEN v_outcome = 'labelled' THEN p_label->>'model' END,
@@ -645,14 +691,16 @@ BEGIN
           CASE WHEN v_outcome = 'labelled' THEN p_label->>'schemaVersion' END,
           CASE WHEN v_outcome = 'labelled' THEN p_label->>'scrubRuleset' END,
           CASE WHEN v_outcome = 'labelled' THEN (p_label->>'scrubVersion')::smallint END,
-          p_label->>'requestId', statement_timestamp(), statement_timestamp() + interval '24 hours')
+          p_label->>'requestId', p_label->>'controlGeneration',
+          statement_timestamp(), statement_timestamp() + interval '24 hours')
   ON CONFLICT (org_id, workspace_id, group_id, audience_hash) DO UPDATE
      SET audience = EXCLUDED.audience, input_versions = EXCLUDED.input_versions,
          inputs_fingerprint = EXCLUDED.inputs_fingerprint, outcome = EXCLUDED.outcome,
          title = EXCLUDED.title, summary = EXCLUDED.summary, model = EXCLUDED.model,
          prompt_version = EXCLUDED.prompt_version, schema_version = EXCLUDED.schema_version,
          scrub_ruleset = EXCLUDED.scrub_ruleset, scrub_version = EXCLUDED.scrub_version,
-         request_id = EXCLUDED.request_id, generated_at = EXCLUDED.generated_at, expires_at = EXCLUDED.expires_at
+         request_id = EXCLUDED.request_id, control_generation = EXCLUDED.control_generation,
+         generated_at = EXCLUDED.generated_at, expires_at = EXCLUDED.expires_at
    WHERE NOT (l.outcome = 'labelled' AND l.expires_at > statement_timestamp() AND EXCLUDED.outcome <> 'labelled');
   RETURN FOUND;
 END
@@ -675,6 +723,12 @@ BEGIN
   IF jsonb_typeof(p_semantic) IS DISTINCT FROM 'array' OR jsonb_array_length(p_semantic) > 100 THEN
     RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'work groups publisher v2: invalid semantic groups';
   END IF;
+  -- Derived rows (semantic snapshot rows, frozen label copies) are written under the erase key and bump the
+  -- generation, so an older erasing snapshot cannot commit past them (see work_group_label_generations).
+  PERFORM pg_advisory_xact_lock(hashtextextended('sessions.work_group_labels:' || p_org_id || chr(31) || p_workspace_id, 0));
+  INSERT INTO sessions.work_group_label_generations AS g (org_id, workspace_id, label_generation)
+  VALUES (p_org_id, p_workspace_id, 1)
+  ON CONFLICT (org_id, workspace_id) DO UPDATE SET label_generation = g.label_generation + 1;
   v_snapshot := sessions.work_groups_publish_v1(p_org_id, p_workspace_id, p_page);
 
   FOR v_group IN SELECT value FROM jsonb_array_elements(p_semantic) LOOP
@@ -723,10 +777,11 @@ BEGIN
   IF v_labels THEN
     INSERT INTO sessions.work_group_snapshot_labels
       (org_id, workspace_id, snapshot_id, group_id, audience_hash, audience, outcome, title, summary, model,
-       prompt_version, schema_version, inputs_fingerprint, input_member_count, generated_at, expires_at, state)
+       prompt_version, schema_version, inputs_fingerprint, input_member_count, control_generation,
+       generated_at, expires_at, state)
     SELECT l.org_id, l.workspace_id, v_snapshot, l.group_id, l.audience_hash, l.audience, l.outcome, l.title, l.summary,
            l.model, l.prompt_version, l.schema_version, l.inputs_fingerprint, jsonb_array_length(l.input_versions),
-           l.generated_at, l.expires_at,
+           l.control_generation, l.generated_at, l.expires_at,
            CASE WHEN EXISTS (
              SELECT 1 FROM jsonb_array_elements(l.input_versions) AS i(value)
               WHERE NOT EXISTS (
@@ -753,6 +808,7 @@ BEGIN
         HAVING count(*) > 0
       ) AS g ON true
      WHERE l.org_id = p_org_id AND l.workspace_id = p_workspace_id AND l.expires_at > statement_timestamp()
+       AND l.control_generation = sessions.work_group_label_control_generation_v1(p_org_id, p_workspace_id)
        AND CASE WHEN g.semantic THEN l.audience = g.members ELSE g.members @> l.audience END;
   END IF;
   RETURN v_snapshot;
@@ -802,12 +858,14 @@ DECLARE
   v_reason text;
   v_owner_title text;
   v_ts constant text := 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"';
+  v_control text;
 BEGIN
   SELECT * INTO v FROM sessions.work_groups_page_v1(p_org_id, p_workspace_id, p_viewer, p_snapshot_id, p_after_group_id, p_limit);
   IF NOT FOUND OR v.snapshot_id IS NULL THEN RETURN; END IF;
 
   SELECT coalesce(bool_or(c.enabled), false) INTO v_labels
     FROM sessions.session_intel_controls_v1(p_org_id, p_workspace_id) AS c WHERE c.feature = 'work_group_labels';
+  v_control := sessions.work_group_label_control_generation_v1(p_org_id, p_workspace_id);
 
   -- Every semantic group this viewer may see in this snapshot, independent of the cursor and page size: the revision
   -- binds the whole authorized traversal, so an unchanged page 2 validates and any revocation or expiry does not.
@@ -857,7 +915,7 @@ BEGIN
           INTO v_visible FROM jsonb_array_elements(v_group->'members') AS m(value);
         SELECT * INTO v_label FROM sessions.work_group_snapshot_labels AS l
          WHERE l.org_id = p_org_id AND l.workspace_id = p_workspace_id AND l.snapshot_id = v.snapshot_id
-           AND l.group_id = v_group->>'id' AND l.audience = v_visible;
+           AND l.group_id = v_group->>'id' AND l.audience = v_visible AND l.control_generation = v_control;
         v_found := FOUND;
         IF v_found AND v_label.outcome = 'labelled' AND v_label.expires_at > statement_timestamp() THEN
           v_group := v_group || jsonb_build_object(
@@ -917,9 +975,14 @@ SET search_path = pg_catalog, sessions, pg_temp AS $erase_session$
 DECLARE
   v_member jsonb := jsonb_build_array(jsonb_build_object('source', p_source, 'sessionId', p_session_id));
 BEGIN
-  -- The same key the label writer holds while it re-verifies evidence and inserts: a write either finishes first (and
-  -- its row is deleted here) or runs after this erase and refuses.
+  -- The same key the label writer and the publisher hold: a write either commits first (and its row is deleted here)
+  -- or runs after this erase and refuses. The generation upsert detects a write committed after this transaction's
+  -- snapshot: under REPEATABLE READ or SERIALIZABLE it raises 40001 and the whole erase retries in a fresh transaction,
+  -- so the DELETEs below never run against a snapshot that misses committed derived rows.
   PERFORM pg_advisory_xact_lock(hashtextextended('sessions.work_group_labels:' || p_org_id || chr(31) || p_workspace_id, 0));
+  INSERT INTO sessions.work_group_label_generations AS g (org_id, workspace_id, erase_generation)
+  VALUES (p_org_id, p_workspace_id, 1)
+  ON CONFLICT (org_id, workspace_id) DO UPDATE SET erase_generation = g.erase_generation + 1;
   DELETE FROM sessions.work_group_labels AS l
    WHERE l.org_id = p_org_id AND l.workspace_id = p_workspace_id AND l.audience @> v_member;
   DELETE FROM sessions.work_group_snapshot_labels AS l
@@ -960,6 +1023,7 @@ REVOKE ALL ON FUNCTION sessions.work_group_label_inputs_v1(text,text,integer),
   sessions.work_group_label_settle_v1(text,text,text,text,jsonb,text),
   sessions.work_group_label_reconcile_v1(text,text,integer),
   sessions.work_group_label_unknowns_v1(text,text,integer),
+  sessions.work_group_label_control_generation_v1(text,text),
   sessions.work_group_labels_write_v1(text,text,jsonb),
   sessions.work_groups_publish_semantic_v1(text,text,jsonb,jsonb),
   sessions.work_groups_publish_v2(text,text,jsonb,jsonb),

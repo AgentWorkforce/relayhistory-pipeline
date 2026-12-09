@@ -459,6 +459,23 @@ Nothing here is applied, enabled, deployed or spent. Every new path is default o
   (`provider_ref`). `work_group_label_reconcile_v1` turns interrupted `reserved` rows into `unknown`;
   `work_group_label_unknowns_v1` plus a transport readback may settle an unknown only as completed. Nothing releases
   an unknown, and the down refuses while one exists.
+- **Second round (holds on `fa4fdf7e`).**
+  - *Erase invariant.* Every writer of derived rows (the label writer and the publisher) and every label erasure
+    upsert a per-workspace generation row (`work_group_label_generations`) under the shared key. An erasing
+    transaction whose REPEATABLE READ or SERIALIZABLE snapshot predates a committed derived write cannot update that
+    row: PostgreSQL raises 40001, the whole erase rolls back, and its retry in a fresh transaction deletes the rows.
+    Under READ COMMITTED every statement after the key sees all committed writes. So a committed erase implies that no
+    label, frozen label or semantic snapshot row naming the session remains; PG 15/16/17 tests prove it from a fresh
+    connection with no later write. Erase paths that run REPEATABLE READ must retry on 40001.
+  - *Control fence.* Label rows and frozen copies carry the labels-control generation (a digest of both governing
+    control rows including their row versions). The writer refuses a changed or off generation; publish attaches and
+    `page_v2` serves only rows of the current generation, so a disable during the call, a late response, a re-enable
+    and a republish never derive a row.
+  - *Transport.* Redirects are never followed (`redirect: "manual"`); any 3xx is unknown and charged, and no request
+    reaches a second origin. Only an entry in the closed, reviewed `PROVIDER_PRE_ACCEPTANCE` table may release a 4xx;
+    the table is empty, so every post-send non-success is unknown and charged.
+  - *Gates.* Activation, and the rollback of a database holding unknown reservations, stay gated until a real
+    authoritative reconciliation path (provider readback or a tested operator procedure) exists and is tested.
 - **Not yet.** Reintegration onto landed H3a (registries regenerated, 011/012 then 013, down/up, pre-013 catalog,
   reader, ACL and readiness parity) is the next step after this round. `publish_v2` ownership still needs the
   HoopDb/migration owners' firsthand acceptance; the SQL comment only records the agreed split.

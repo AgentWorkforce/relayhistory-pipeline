@@ -2102,6 +2102,9 @@
       "service_role:EXECUTE",
       "search_consumer_runtime:EXECUTE"
     ],
+    "sessions.work_group_label_control_generation_v1(text,text)": [
+      "<owner>:EXECUTE"
+    ],
     "sessions.work_group_label_fence_v1(text,text,text,jsonb)": [
       "<owner>:EXECUTE",
       "service_role:EXECUTE"

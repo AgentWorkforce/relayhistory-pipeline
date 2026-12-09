@@ -221,9 +221,17 @@ describe("work group labeller (fake transport)", () => {
     const providerError = { error: { type: "invalid_request_error", code: "invalid_value" } };
     for (const status of [409, 429, 500, 503, 302])
       expect({ status, result: await send(respond(status, providerError)) }).toEqual({ status, result: { kind: "unknown", providerRef: "req_example" } });
-    expect(await send(respond(400, providerError))).toEqual({ kind: "not_processed", providerRef: "req_example" });
-    expect(await send(respond(401, providerError))).toEqual({ kind: "not_processed", providerRef: "req_example" });
-    expect(await send(respond(400, { message: "not the provider's error object" }))).toEqual({ kind: "unknown", providerRef: "req_example" });
+    // A status plus a provider-looking error code/type never proves pre-acceptance; the reviewed table is empty.
+    for (const status of [400, 401, 403, 404, 422])
+      expect({ status, result: await send(respond(status, providerError)) }).toEqual({ status, result: { kind: "unknown", providerRef: "req_example" } });
+    expect(await send(respond(307, providerError, { location: "http://127.0.0.1:9/elsewhere" }))).toEqual({ kind: "unknown", providerRef: "req_example" });
+    // Only an entry in the closed per-provider table (here injected for the test) can release, and only for its provider.
+    const proof = { provider: "example-provider", documentation: "test-only", matches: ({ status, headers }: { status: number; headers: Headers }) =>
+      status === 401 && headers.get("x-example-pre-acceptance") === "rejected-before-acceptance" };
+    const withProof = (provider: string) => responsesLabelTransport(env, respond(401, providerError, { "x-example-pre-acceptance": "rejected-before-acceptance" }),
+      { provider, proofs: [proof] })!.send(body, { idempotencyKey: "wgl_example", timeoutMs: 1_000 });
+    expect(await withProof("example-provider")).toEqual({ kind: "not_processed", providerRef: "req_example" });
+    expect(await withProof("other-provider")).toEqual({ kind: "unknown", providerRef: "req_example" });
     const hang = ((_u: unknown, init: RequestInit) => new Promise((_, reject) =>
       init.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))))) as unknown as typeof fetch;
     const started = Date.now();
@@ -249,6 +257,32 @@ describe("work group labeller (fake transport)", () => {
       await db.exec("DROP TABLE sessions.__96bulls_migrations");
     }
     expect((await db.query("SELECT to_regclass('sessions.work_group_labels') IS NOT NULL AS kept")).rows).toEqual([{ kept: true }]);
+  });
+
+  test("a 307/308 from the provider origin is never followed: zero requests reach the second origin; the call stays charged", async () => {
+    const second = { hits: 0 };
+    const other = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => { second.hits++; return new Response("{}", { status: 200 }); } });
+    let firstHits = 0;
+    let status = 307;
+    const origin = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => {
+      firstHits++;
+      return new Response(null, { status, headers: { location: `http://127.0.0.1:${other.port}/v1/responses`, "x-request-id": "req_redirect" } });
+    } });
+    try {
+      for (const code of [307, 308]) {
+        status = code;
+        await db.exec("TRUNCATE sessions.work_group_label_reservations, sessions.work_group_labels");
+        await publishV2(db, `snap-redirect-${code}`, [G2], []);
+        const transport = responsesLabelTransport({ OPENAI_API_KEY: "test-key-not-a-secret", OPENAI_BASE_URL: `http://127.0.0.1:${origin.port}/v1` })!;
+        expect({ code, stats: await run(transport) }).toMatchObject({ code, stats: { failed: 1 } });
+        expect({ code, reservations: await reservations() }).toEqual({ code, reservations: [{ status: "unknown", outcome: "unknown", calls: 1 }] });
+      }
+      expect(firstHits).toBe(2);
+      expect(second.hits).toBe(0);
+    } finally {
+      origin.stop(true);
+      other.stop(true);
+    }
   });
 
   test("unknown reconciliation: interrupted reservations become unknown; only an authoritative readback settles one", async () => {

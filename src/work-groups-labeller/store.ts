@@ -28,6 +28,8 @@ export interface FenceRead {
   controls: { workGroups: boolean; workGroupLabels: boolean };
   membership: { source: string; sessionId: string }[];
   candidateFingerprint: string | null;
+  /** Digest of both governing control rows, including row versions; any control change alters it. */
+  controlGeneration: string;
   members: { source: string; sessionId: string; live: boolean; viewers: string[]; summaryVersion: string | null; summarySha256: string | null }[];
 }
 
@@ -52,6 +54,7 @@ export interface MemberState { source: string; sessionId: string; viewers: strin
 export interface LabelWrite {
   groupId: string;
   memberState: MemberState[];
+  controlGeneration: string;
   audienceHash: string;
   audience: { source: string; sessionId: string }[];
   inputVersions: { source: string; sessionId: string; summaryVersion: string; summarySha256: string }[];
@@ -130,7 +133,8 @@ export function sqlLabellerStore(db: SqlQuery): LabellerStore {
     async fence(orgId, workspaceId, groupId, audience) {
       const row = (await db.query<{ fence: unknown }>(FENCE_SQL, [orgId, workspaceId, groupId, JSON.stringify(audience)])).rows[0];
       const fence = json(row?.fence) as FenceRead | null;
-      if (!fence || typeof fence !== "object" || !fence.controls || !Array.isArray(fence.members) || !Array.isArray(fence.membership))
+      if (!fence || typeof fence !== "object" || !fence.controls || !Array.isArray(fence.members) || !Array.isArray(fence.membership) ||
+          typeof fence.controlGeneration !== "string")
         throw new Error("work_group_labels_fence_invalid");
       return fence;
     },
