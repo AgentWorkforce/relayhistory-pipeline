@@ -399,6 +399,43 @@ fixture is specifically a labelled one, and fallback text never equals generated
 | `v2-g-label-alias-echo.json` | (g) Outputs echoing a valid supplied alias in the title or summary are refused (`unsafe_output`). The semantic group stays unlabelled. |
 | `v2-h-presend-stale.json` | (h) Each fence change during the admission wait (revocation, erase, controls, summary, model alias, candidate generation) sends nothing. |
 
+## Phase 2 implementation (source only, review branch `review/pipeline-3-work-groups-v2-impl`)
+
+Nothing here is applied, enabled, deployed or spent. Every new path is default off.
+
+- **Migration** `supabase/migrations/20261208013000_work_group_labels_v2.sql`, rollback
+  `supabase/rollbacks/20261208013000_work_group_labels_v2.down.sql`. The slot sorts after the H3a pair
+  (20261208011000/012000, still on `review/overlap-driver-h3a-work-groups-backfill-r3`); it does not depend on them.
+  It adds control feature `work_group_labels`; tables `work_group_labels`, `work_group_label_reservations`,
+  `work_group_snapshot_labels`, `work_group_snapshot_semantic_groups` and `_members` (RLS on, no grantee); service_role
+  functions `work_group_label_inputs_v1`, `_fence_v1`, `_reserve_v1`, `_settle_v1`, `work_group_labels_write_v1` and
+  `work_groups_publish_v2`; the bulls96_read_api reader `work_groups_page_v2`; and owner-only erase functions with
+  triggers. `publish_v1`, `page_v1` and the v1 tables are untouched; publish_v2 and page_v2 wrap them. The down refuses
+  while any reservation is `reserved` or `unknown`, then restores the exact 20261206210000 controls reader.
+- **Ownership in code.** The migration header records the agreed split: HoopDb/migration owners own `publish_v2` and
+  its single transaction; option 3 owns semantic validation inputs; this lane owns label validation and serving. The
+  semantic tables here hold only the published, snapshot-scoped projection; option 3's lineage, cache and their
+  erasure are not in this migration.
+- **Serving rule as built.** A group with no label row in its snapshot carries no label keys (fixture d). A group with
+  label rows but none matching the viewer's exact visible audience gets the deterministic fallback and
+  `labelFallback: pending` (fixture c). A matched failure row serves its reason (`unsafe_output`, `model_failed`,
+  `budget`, `inputs_unavailable`). A semantic group is served only when every member is visible, never filtered.
+  `page_v2` also names each exact member's `membershipOrigin` from its evidence, matching the fixtures byte for byte.
+- **Route.** `READ_API_WORK_GROUPS_V2_ENABLED` (default off) on the existing route. Off, `contract` stays the old 501
+  `param_contract`. On, only a single exact `contract=2` is served, with `wg2.` cursors that never cross contracts.
+- **Labeller.** `SERVICE=work-groups-labeller`, `WORK_GROUPS_LABELLER_ENABLED` (default off), a reviewed closed alias
+  map (`WORK_GROUP_LABELS_MODEL_ALIASES`) with no model id in code, an injectable transport (tests use a fake only), an
+  atomic worst-case reservation held and charged until settled, the final fence re-read immediately before the send,
+  strict output validation with alias-echo refusal, and the existing scrubber (discard on any change). The producer
+  attaches labels only with `WORK_GROUPS_PRODUCER_PUBLISH_V2` (default off).
+- **Erase hook.** No other lane's function is edited. Triggers `work_group_labels_erase_session` (session_directory:
+  delete, tombstone, cleared short summary) and `work_group_labels_erase_user` (session_directory_users: delete) call
+  `sessions.work_group_labels_erase_session_v1` inside the erasing transaction, the same events the existing
+  `work_groups_erase_directory_v1` triggers use. The owned erase paths that fire them are the self-host session erase
+  (20261105043910 through 20261105057030), the operator session erase (20261105050000) and the operator user erase
+  (20261105058010). Their owners must confirm that none of those paths disables row triggers; any path that does
+  must call `work_group_labels_erase_session_v1(org, workspace, source, session)` itself.
+
 ## Rollout, gates and owners
 
 1. **Contract and fixtures** (source only, in this branch). The v2 zod and the label request boundary land in
