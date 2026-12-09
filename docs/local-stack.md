@@ -905,6 +905,10 @@ events, in any order and on any replay, reach the same row:
 - the losing key's put writes nothing and completes, logged as a **warning** (`object event ignored`, reason
   `move_superseded`, with the session's ids) so a pair decided the wrong way is visible; never retried.
 
+A pair where either key is a managed upload publication key (`/upload-generations/`) is not a date move and is
+not decided here: the upload publication owns that row, and the publication path answers it as before (a retired
+publication is the ignored `managed_publication_hint`).
+
 Redriving dead letters left by the old behaviour: runbooks/neon-s3-sync.md, "Indexer: redrive
 `pointer_move_pending` dead letters".
 

@@ -322,6 +322,9 @@ export function movePrecedence(a: KeyedManifest, b: KeyedManifest): string {
   return a.key < b.key ? a.key : b.key;
 }
 
+/** An upload generation's managed publication manifest key (the same test indexPointer applies to an event key). */
+const managedPublicationKey = (key: string) => key.includes("/upload-generations/");
+
 /** The stored pointer row of one machine of the session, if any. */
 async function storedPointer(db: HoopDb, pk: unknown[]): Promise<{ manifest_key: string; deleted: boolean } | undefined> {
   return (
@@ -415,13 +418,17 @@ async function indexLocked(landed: ObjectLanded, orgId: string, scope: SessionSc
   // nothing is written (no cross-key row change inside the window, whichever key holds the higher
   // revision). Past it, movePrecedence picks the key: this one takes the row now, or this event completes
   // as a no-op. Either way it is never retried.
+  // A pair where either key is a managed publication key (an upload generation's publication manifest) is not
+  // a date move: the upload publication owns that row, and the historical path below, through the publication
+  // authority, decides it (publication_retired: the ignored managed_publication_hint). It never reaches this
+  // check. Such an event key was already ignored in indexPointer; here it is the row's key that is managed.
   /** The row identity this manifest feeds: one machine of the session. */
   const rowOf = (manifest: ManifestV1) => [orgId, scope.workspaceId, scope.harness, scope.sessionId, manifest.session.machine_id];
   /** The other key's manifest as read for this attempt, so the historical path below does not read it twice. */
   let otherRead: { key: string; read: Awaited<ReturnType<ManifestReader["read"]>> } | undefined;
   if (read) {
     const prior = await storedPointer(deps.db, rowOf(read.manifest));
-    if (prior && prior.manifest_key !== landed.key && !prior.deleted) {
+    if (prior && prior.manifest_key !== landed.key && !prior.deleted && !managedPublicationKey(prior.manifest_key) && !managedPublicationKey(landed.key)) {
       otherRead = { key: prior.manifest_key, read: await deps.reader.read(prior.manifest_key) };
       const other = otherRead.read;
       if (other && moveInFlight(read.manifest, other.manifest, (deps.now?.() ?? new Date()).getTime()))
