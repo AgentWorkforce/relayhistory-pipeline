@@ -137,6 +137,9 @@ export const ALLOWED_LOG_FIELDS = new Set([
   // The session pipeline consumer's pass lines (session-pipeline/consumer.ts): latency as bounded counts
   // (QUEUE_LATENCY_FIELDS) and where the messages came from (QUEUE_ORIGIN_VALUES).
   ...QUEUE_LATENCY_FIELDS, "queue_origin",
+  // The consumer's search debounce line (session-pipeline/consumer.ts, SEARCH_INDEX_DEBOUNCE_SECONDS): the requeue
+  // delay in seconds; a bounded integer.
+  "remaining_s",
 ]);
 
 /**
@@ -164,6 +167,7 @@ export const BOUNDED_COUNT_FIELDS: ReadonlyMap<string, number> = new Map([
   ["lock_retry_attempts", 100],
   ["upload_ts_ms", Number.MAX_SAFE_INTEGER],
   ["ready_ts_ms", Number.MAX_SAFE_INTEGER],
+  ["remaining_s", 900],
   ...ADMISSION_PHASE_FIELDS_LIST.map((f): [string, number] => [f, 3_600_000]),
   ...ANALYTICS_COUNTER_FIELDS.map((f): [string, number] => [f, Number.MAX_SAFE_INTEGER]),
   ...SEAL_POOL_LOG_FIELDS.map((f): [string, number] => [f, Number.MAX_SAFE_INTEGER]),
