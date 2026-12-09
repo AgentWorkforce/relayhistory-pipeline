@@ -55,6 +55,19 @@ async function database() {
   return pool;
 }
 
+/**
+ * TEST DATA ONLY: synthetic semantic snapshot rows written by the test superuser into an already published snapshot.
+ * Every phase-2 callable body refuses semantic input until option 3 ships its own publisher; these rows stand in for
+ * what that publisher would freeze. No production function writes them.
+ */
+async function seedSyntheticSemanticRowsForTest(pool: pg.Pool, snapshotId: string, group: any) {
+  await pool.query(`INSERT INTO sessions.work_group_snapshot_semantic_groups (org_id, workspace_id, snapshot_id, group_id, expires_at, body)
+    VALUES ($1,$2,$3,$4,$5::timestamptz,$6::jsonb)`, [ORG, WS, snapshotId, group.id, group.freshness.expiresAt, JSON.stringify(group)]);
+  for (const member of group.members)
+    await pool.query(`INSERT INTO sessions.work_group_snapshot_semantic_members (org_id, workspace_id, snapshot_id, group_id, source, session_id)
+      VALUES ($1,$2,$3,$4,$5,$6)`, [ORG, WS, snapshotId, group.id, member.session.source, member.session.sessionId]);
+}
+
 const big = { calls: 1_000, inputTokens: 10_000_000, outputTokens: 1_000_000, currencyMicros: 1_000_000_000 };
 const request = (id: string, workspaceCalls: number) => JSON.stringify({
   requestId: id, groupId: `group-${id}`, audienceHash: `sha256:${"a".repeat(64)}`, inputsFingerprint: `sha256:${"b".repeat(64)}`,
@@ -109,13 +122,23 @@ describe.skipIf(!url)("work group labels v2 on actual PostgreSQL", () => {
       sourceCoverage: [], groups: [], nextCursor: null };
     const client = await pool.connect();
     cleanup.push(async () => client.release(true));
-    // The production boundary refuses semantic input until option 3 ships; the owner-only body stands in for it here.
+    // Every caller, the owner included, is refused semantic input before any write; then the empty path publishes and the
+    // semantic group is added as synthetic test rows.
+    for (const role of ["service_role", null]) {
+      await client.query(role ? "BEGIN; SET LOCAL ROLE service_role" : "BEGIN");
+      for (const semanticInput of [JSON.stringify([semantic]), null, JSON.stringify({})]) {
+        await client.query("SAVEPOINT s");
+        await expect(client.query("SELECT sessions.work_groups_publish_v2($1,$2,$3::jsonb,$4::jsonb)",
+          [ORG, WS, JSON.stringify(page), semanticInput])).rejects.toMatchObject({ code: "0A000" });
+        await client.query("ROLLBACK TO SAVEPOINT s");
+      }
+      await client.query("ROLLBACK");
+    }
+    expect((await pool.query("SELECT count(*)::int AS n FROM sessions.work_group_snapshots")).rows).toEqual([{ n: 0 }]);
     await client.query("BEGIN; SET LOCAL ROLE service_role");
-    await expect(client.query("SELECT sessions.work_groups_publish_v2($1,$2,$3::jsonb,$4::jsonb)",
-      [ORG, WS, JSON.stringify(page), JSON.stringify([semantic])])).rejects.toMatchObject({ code: "0A000" });
-    await client.query("ROLLBACK");
-    await client.query("SELECT sessions.work_groups_publish_semantic_v1($1,$2,$3::jsonb,$4::jsonb)",
-      [ORG, WS, JSON.stringify(page), JSON.stringify([semantic])]);
+    await client.query("SELECT sessions.work_groups_publish_v2($1,$2,$3::jsonb,'[]'::jsonb)", [ORG, WS, JSON.stringify(page)]);
+    await client.query("COMMIT");
+    await seedSyntheticSemanticRowsForTest(pool, "snap-pg", semantic);
     const read = async (viewer: string) => {
       await client.query("BEGIN; SET LOCAL ROLE bulls96_read_api");
       await client.query("SELECT set_config('bulls96_read.org_id',$1,true),set_config('bulls96_read.workspace_id',$2,true)", [ORG, WS]);
@@ -146,7 +169,7 @@ describe.skipIf(!url)("work group labels v2 on actual PostgreSQL", () => {
     const publish = async (id: string) => {
       const page = { contract: "session-intel-work-groups/1", workspace: WS, snapshotId: id, asOf: new Date().toISOString(),
         sourceCoverage: [], groups: [G2], nextCursor: null };
-      await pool.query("SELECT sessions.work_groups_publish_semantic_v1($1,$2,$3::jsonb,'[]'::jsonb)", [ORG, WS, JSON.stringify(page)]);
+      await pool.query("SELECT sessions.work_groups_publish_v2($1,$2,$3::jsonb,'[]'::jsonb)", [ORG, WS, JSON.stringify(page)]);
     };
     const label = async () => {
       const fence = (await pool.query("SELECT sessions.work_group_label_fence_v1($1,$2,$3,$4::jsonb) AS f", [ORG, WS, G2.id, JSON.stringify(audience)])).rows[0].f;
@@ -211,9 +234,14 @@ describe.skipIf(!url)("work group labels v2 on actual PostgreSQL", () => {
         outcome: "unknown", humanDecision: "unknown", membershipOrigin: "semantic", confidence: { score: 0.9, version: "v1" } })),
       edges: [], pullRequests: [], confidence: { score: 0.9, version: "v1" },
       freshness: { through: new Date().toISOString(), generatedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 3_600_000).toISOString() } };
-    const publish = (id: string) => pool.query("SELECT sessions.work_groups_publish_semantic_v1($1,$2,$3::jsonb,$4::jsonb)", [ORG, WS,
-      JSON.stringify({ contract: "session-intel-work-groups/1", workspace: WS, snapshotId: id, asOf: new Date().toISOString(),
-        sourceCoverage: [], groups: [G2], nextCursor: null }), JSON.stringify([semantic])]);
+    // The production publisher (exact group plus eligible frozen labels, with the generation bump), then the semantic
+    // group as synthetic test rows in the same committed snapshot.
+    const publish = async (id: string) => {
+      await pool.query("SELECT sessions.work_groups_publish_v2($1,$2,$3::jsonb,'[]'::jsonb)", [ORG, WS,
+        JSON.stringify({ contract: "session-intel-work-groups/1", workspace: WS, snapshotId: id, asOf: new Date().toISOString(),
+          sourceCoverage: [], groups: [G2], nextCursor: null })]);
+      await seedSyntheticSemanticRowsForTest(pool, id, semantic);
+    };
     const writeLabel = async () => {
       const fence = (await pool.query("SELECT sessions.work_group_label_fence_v1($1,$2,$3,$4::jsonb) AS f", [ORG, WS, G2.id, JSON.stringify(audience)])).rows[0].f;
       return (await pool.query("SELECT sessions.work_group_labels_write_v1($1,$2,$3::jsonb) AS r", [ORG, WS, JSON.stringify({
@@ -268,6 +296,98 @@ describe.skipIf(!url)("work group labels v2 on actual PostgreSQL", () => {
     // A committed erase implies every derived row naming the session is gone, seen from a fresh connection with no
     // later write of any kind.
     expect(await derivedFromFreshConnection()).toEqual({ labels: 0, frozen: 0, semantic: 0, v1_members: 0 });
+  }, 180_000);
+
+  test("control change vs label write: in-flight disable, disable/re-enable, write-first and an older RR writer snapshot", async () => {
+    const pool = await database();
+    for (const session of ["session-c", "session-d"]) {
+      await pool.query(
+        `INSERT INTO sessions.session_index (org_id,workspace_id,harness,session_id,machine_id,user_id,created_at,last_activity_at,
+          storage_provider,bucket,manifest_key,raw_format,trace_id,revision,event_count)
+         VALUES($1,$2,'synthetic',$3,'machine','user',now(),now(),'s3','bucket','manifest-'||$3,'ndjson','019a1f3c-8e2b-7c41-9d3a-5b6f0e2a7c18',1,1)`,
+        [ORG, WS, session]);
+      await pool.query("INSERT INTO sessions.session_directory (org_id,workspace_id,harness,session_id,created_at,last_activity_at) VALUES($1,$2,'synthetic',$3,now(),now())", [ORG, WS, session]);
+      await pool.query("INSERT INTO sessions.session_directory_users (org_id,workspace_id,harness,session_id,user_id,last_activity_at) VALUES($1,$2,'synthetic',$3,'viewer',now())", [ORG, WS, session]);
+    }
+    for (const feature of ["work_groups", "work_group_labels"]) {
+      await pool.query("INSERT INTO sessions.session_intel_controls(scope,feature,enabled,updated_by) VALUES('global',$1,true,'test')", [feature]);
+      await pool.query("INSERT INTO sessions.session_intel_controls(scope,org_id,workspace_id,feature,enabled,updated_by) VALUES('workspace',$1,$2,$3,true,'test')", [ORG, WS, feature]);
+    }
+    const audience = [{ source: "synthetic", sessionId: "session-c" }, { source: "synthetic", sessionId: "session-d" }];
+    let n = 0;
+    const publish = () => pool.query("SELECT sessions.work_groups_publish_v2($1,$2,$3::jsonb,'[]'::jsonb)", [ORG, WS,
+      JSON.stringify({ contract: "session-intel-work-groups/1", workspace: WS, snapshotId: `ctl-${++n}`, asOf: new Date().toISOString(),
+        sourceCoverage: [], groups: [G2], nextCursor: null })]);
+    const capture = async () => {
+      const fence = (await pool.query("SELECT sessions.work_group_label_fence_v1($1,$2,$3,$4::jsonb) AS f", [ORG, WS, G2.id, JSON.stringify(audience)])).rows[0].f;
+      return JSON.stringify({ groupId: G2.id, audienceHash: `sha256:${"c".repeat(64)}`, audience, inputsFingerprint: `sha256:${"d".repeat(64)}`,
+        outcome: "budget", controlGeneration: fence.controlGeneration, memberState: fence.members.map(({ live: _l, ...m }: any) => m) });
+    };
+    const WRITE = "SELECT sessions.work_group_labels_write_v1($1,$2,$3::jsonb) AS r";
+    const DISABLE = "UPDATE sessions.session_intel_controls SET enabled=false WHERE feature='work_group_labels' AND scope='workspace'";
+    const ENABLE = "UPDATE sessions.session_intel_controls SET enabled=true WHERE feature='work_group_labels' AND scope='workspace'";
+    const durable = async () => {
+      const fresh = new pg.Client({ connectionString: (pool as any).options.connectionString });
+      await fresh.connect();
+      try {
+        return (await fresh.query(`SELECT (SELECT count(*)::int FROM sessions.work_group_labels) AS labels,
+          (SELECT count(*)::int FROM sessions.work_group_snapshot_labels) AS frozen`)).rows[0];
+      } finally { await fresh.end(); }
+    };
+    const reset = async () => {
+      await pool.query("TRUNCATE sessions.work_group_labels, sessions.work_group_snapshot_labels");
+      await pool.query(ENABLE);
+      await publish();
+    };
+    const a = await pool.connect();
+    const b = await pool.connect();
+    cleanup.push(async () => { a.release(true); b.release(true); });
+    await a.query("SET statement_timeout='30s'");
+    await b.query("SET statement_timeout='30s'");
+
+    // 1. Disable in flight (uncommitted) when the response lands: the write waits on the control row, then refuses.
+    await reset();
+    let label = await capture();
+    await a.query("BEGIN"); await a.query(DISABLE);
+    const waiting = b.query(WRITE, [ORG, WS, label]);
+    await waitUntilBlocked(pool, b.processID, a.processID);
+    await a.query("COMMIT");
+    expect((await waiting).rows).toEqual([{ r: false }]);
+    expect(await durable()).toEqual({ labels: 0, frozen: 0 });
+
+    // 2. Disable and re-enable during the call: same booleans, new generation, refused; a republish derives nothing.
+    await reset();
+    label = await capture();
+    await pool.query(DISABLE); await pool.query(ENABLE);
+    expect((await b.query(WRITE, [ORG, WS, label])).rows).toEqual([{ r: false }]);
+    await publish();
+    expect(await durable()).toEqual({ labels: 0, frozen: 0 });
+
+    // 3. Write first (uncommitted): the disable waits for the write to commit; the committed row belongs to the old
+    //    generation, so a republish under the new generation attaches nothing and nothing is served.
+    await reset();
+    label = await capture();
+    await b.query("BEGIN");
+    expect((await b.query(WRITE, [ORG, WS, label])).rows).toEqual([{ r: true }]);
+    await a.query("BEGIN");
+    const disabling = a.query(DISABLE);
+    await waitUntilBlocked(pool, a.processID, b.processID);
+    await b.query("COMMIT");
+    await disabling; await a.query("COMMIT");
+    await pool.query(ENABLE);
+    await publish();
+    expect(await durable()).toEqual({ labels: 1, frozen: 0 });
+
+    // 4. A REPEATABLE READ writer whose snapshot predates a committed disable: the locking read fails (40001 inside the
+    //    writer), the write refuses and commits nothing; verified from a fresh connection.
+    await reset();
+    label = await capture();
+    await b.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+    await b.query("SELECT count(*) FROM sessions.work_group_labels");
+    await pool.query(DISABLE);
+    expect((await b.query(WRITE, [ORG, WS, label])).rows).toEqual([{ r: false }]);
+    await b.query("COMMIT");
+    expect(await durable()).toEqual({ labels: 0, frozen: 0 });
   }, 180_000);
 
   test("the down refuses while spend is unknown, then restores the exact 20261206210000 controls surface; up re-applies", async () => {

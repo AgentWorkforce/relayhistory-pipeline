@@ -8,9 +8,10 @@
 -- Ownership (agreed interface, design section C):
 --   * sessions.work_groups_publish_v2: HoopDb/migration owners own the definer function, its single transaction,
 --     database invariants and lifecycle (this comment records the agreed split; it is not their acceptance, which
---     they give firsthand in review). Until option 3 ships its control and fences, publish_v2 refuses any semantic
---     input; the semantic body is the owner-only work_groups_publish_semantic_v1. Lane-owned validation inputs: pipeline-3 (labels), work-groups-lead / option 3
---     (semantic membership and lineage). There is one commit point; semantic and label rows never commit separately.
+--     they give firsthand in review; HoopDb ownership review 256369910376235008 accepted the empty-semantic path and
+--     the one-transaction composition). publish_v2 refuses NULL, non-array and non-empty semantic input for every
+--     caller; a later option-3 migration adds the non-empty publisher. Lane-owned validation inputs: pipeline-3
+--     (labels), work-groups-lead / option 3 (semantic membership and lineage). There is one commit point; semantic and label rows never commit separately.
 --   * sessions.work_groups_page_v2: read API owners own the projection; label serving rules are pipeline-3's.
 --   * Label tables, budget reservations and the labeller readers/writers: pipeline-3.
 --   * Semantic snapshot rows here are only the published, snapshot-scoped projection. Candidate formation, lineage,
@@ -620,7 +621,7 @@ BEGIN
         ON u.harness = a.value->>'source' AND u.session_id = a.value->>'sessionId'
      WHERE u.org_id = p_org_id AND u.workspace_id = p_workspace_id
        FOR SHARE OF u NOWAIT;
-  EXCEPTION WHEN lock_not_available THEN
+  EXCEPTION WHEN lock_not_available OR serialization_failure THEN
     RETURN false;
   END;
   -- Any label that still names an erased or deleted session goes now (the erase triggers normally removed it first).
@@ -669,7 +670,20 @@ BEGIN
     RETURN false;
   END IF;
   -- Control fence: both controls still on, and no control change since the capture (a disable during the call,
-  -- even if re-enabled before the response, changes the generation).
+  -- even if re-enabled before the response, changes the generation). The four governing control rows are share-locked
+  -- first and stay locked to commit: a control change in flight makes this write wait and then re-read it; a change
+  -- committed after a REPEATABLE READ snapshot fails the locking read (40001), which refuses the write; a change
+  -- attempted after this point waits for the label to commit, and that row then belongs to the old generation, which
+  -- publish and page_v2 never attach or serve.
+  BEGIN
+    PERFORM 1 FROM sessions.session_intel_controls AS c
+     WHERE c.feature IN ('work_groups', 'work_group_labels')
+       AND ((c.scope = 'global' AND c.org_id IS NULL AND c.workspace_id IS NULL)
+            OR (c.scope = 'workspace' AND c.org_id = p_org_id AND c.workspace_id = p_workspace_id))
+       FOR SHARE OF c;
+  EXCEPTION WHEN serialization_failure THEN
+    RETURN false;
+  END;
   IF coalesce(p_label->>'controlGeneration', '') IS DISTINCT FROM
        sessions.work_group_label_control_generation_v1(p_org_id, p_workspace_id)
      OR (SELECT count(*) FROM sessions.session_intel_controls_v1(p_org_id, p_workspace_id) AS c
@@ -706,71 +720,29 @@ BEGIN
 END
 $write$;
 
--- Owner-only body of the v2 publish: the unchanged v1 publish, then structural validation and storage of semantic
--- groups, then (only while the labels control is on) the frozen label copies for this snapshot. No role may call it:
--- semantic input reaches it only through a future option-3 entry point with its own control and fences.
-CREATE FUNCTION sessions.work_groups_publish_semantic_v1(p_org_id text, p_workspace_id text, p_page jsonb, p_semantic jsonb)
+-- The v2 publisher (service_role): one transaction composing the unchanged v1 publish with the frozen label copies of
+-- this snapshot. It refuses NULL, non-array and non-empty semantic input before the v1 publication or any derived
+-- write, for every caller including the owner. A later option-3 migration adds the non-empty semantic publisher with
+-- its own control, same-key live-membership/evidence/erase-generation validation and erase-before-publish tests.
+CREATE FUNCTION sessions.work_groups_publish_v2(p_org_id text, p_workspace_id text, p_page jsonb, p_semantic jsonb)
 RETURNS text
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
-SET search_path = pg_catalog, sessions, pg_temp AS $publish_semantic$
+SET search_path = pg_catalog, sessions, pg_temp AS $publish_two$
 DECLARE
   v_snapshot text;
-  v_group jsonb;
-  v_members jsonb;
-  v_expires timestamptz;
   v_labels boolean;
 BEGIN
-  IF jsonb_typeof(p_semantic) IS DISTINCT FROM 'array' OR jsonb_array_length(p_semantic) > 100 THEN
-    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'work groups publisher v2: invalid semantic groups';
+  IF jsonb_typeof(p_semantic) IS DISTINCT FROM 'array' OR jsonb_array_length(p_semantic) <> 0 THEN
+    RAISE EXCEPTION USING ERRCODE = '0A000',
+      MESSAGE = 'work groups publisher v2: semantic groups are refused until option 3 ships its control and fences';
   END IF;
-  -- Derived rows (semantic snapshot rows, frozen label copies) are written under the erase key and bump the
-  -- generation, so an older erasing snapshot cannot commit past them (see work_group_label_generations).
+  -- Frozen label copies are derived rows: written under the erase key, with the generation bump, so an older erasing
+  -- snapshot cannot commit past them (see work_group_label_generations).
   PERFORM pg_advisory_xact_lock(hashtextextended('sessions.work_group_labels:' || p_org_id || chr(31) || p_workspace_id, 0));
   INSERT INTO sessions.work_group_label_generations AS g (org_id, workspace_id, label_generation)
   VALUES (p_org_id, p_workspace_id, 1)
   ON CONFLICT (org_id, workspace_id) DO UPDATE SET label_generation = g.label_generation + 1;
   v_snapshot := sessions.work_groups_publish_v1(p_org_id, p_workspace_id, p_page);
-
-  FOR v_group IN SELECT value FROM jsonb_array_elements(p_semantic) LOOP
-    v_members := v_group->'members';
-    IF jsonb_typeof(v_group) IS DISTINCT FROM 'object'
-       OR v_group->>'kind' IS DISTINCT FROM 'semantic'
-       OR coalesce(v_group->>'id', '') !~ '^wg_semantic_[A-Za-z0-9_-]{1,200}$'
-       OR v_group ? 'summary' OR v_group ?| ARRAY['title', 'titleSource', 'generatedSummary', 'generation', 'labelFallback']
-       OR jsonb_typeof(v_members) IS DISTINCT FROM 'array'
-       OR jsonb_array_length(v_members) NOT BETWEEN 2 AND 12
-       OR (v_group->>'memberCount') IS DISTINCT FROM jsonb_array_length(v_members)::text
-       OR jsonb_typeof(v_group->'evidence') IS DISTINCT FROM 'array' OR jsonb_array_length(v_group->'evidence') < 1
-       OR jsonb_typeof(v_group->'freshness') IS DISTINCT FROM 'object'
-       OR EXISTS (SELECT 1 FROM jsonb_array_elements(v_members) AS m(value)
-                   WHERE m.value->>'membershipOrigin' IS DISTINCT FROM 'semantic'
-                      OR char_length(coalesce(m.value#>>'{session,source}', '')) NOT BETWEEN 1 AND 255
-                      OR char_length(coalesce(m.value#>>'{session,sessionId}', '')) NOT BETWEEN 1 AND 255)
-       OR (SELECT count(DISTINCT m.value->'session') FROM jsonb_array_elements(v_members) AS m(value))
-            <> jsonb_array_length(v_members)
-       OR EXISTS (SELECT 1 FROM jsonb_array_elements(v_group->'evidence') AS e(value)
-                   WHERE e.value->>'kind' IS DISTINCT FROM 'recorded_summary'
-                      OR NOT EXISTS (SELECT 1 FROM jsonb_array_elements(v_members) AS m(value)
-                                      WHERE m.value->'session' = e.value->'session'))
-       OR EXISTS (SELECT 1 FROM sessions.work_groups AS g
-                   WHERE g.org_id = p_org_id AND g.workspace_id = p_workspace_id
-                     AND g.snapshot_id = v_snapshot AND g.group_id = v_group->>'id') THEN
-      RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'work groups publisher v2: invalid semantic group';
-    END IF;
-    BEGIN
-      v_expires := (v_group#>>'{freshness,expiresAt}')::timestamptz;
-    EXCEPTION WHEN invalid_datetime_format OR datetime_field_overflow THEN
-      RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'work groups publisher v2: invalid semantic freshness';
-    END;
-    IF v_expires IS NULL THEN
-      RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'work groups publisher v2: invalid semantic freshness';
-    END IF;
-    INSERT INTO sessions.work_group_snapshot_semantic_groups (org_id, workspace_id, snapshot_id, group_id, expires_at, body)
-    VALUES (p_org_id, p_workspace_id, v_snapshot, v_group->>'id', v_expires, v_group);
-    INSERT INTO sessions.work_group_snapshot_semantic_members (org_id, workspace_id, snapshot_id, group_id, source, session_id)
-    SELECT p_org_id, p_workspace_id, v_snapshot, v_group->>'id', m.value#>>'{session,source}', m.value#>>'{session,sessionId}'
-      FROM jsonb_array_elements(v_members) AS m(value);
-  END LOOP;
 
   SELECT coalesce(bool_or(c.enabled), false) INTO v_labels
     FROM sessions.session_intel_controls_v1(p_org_id, p_workspace_id) AS c WHERE c.feature = 'work_group_labels';
@@ -794,39 +766,17 @@ BEGIN
              THEN 'stale' ELSE 'fresh' END
       FROM sessions.work_group_labels AS l
       JOIN LATERAL (
-        SELECT coalesce(jsonb_agg(m.body->'session'), '[]'::jsonb) AS members, false AS semantic
+        SELECT jsonb_agg(m.body->'session') AS members
           FROM sessions.work_group_members AS m
          WHERE m.org_id = l.org_id AND m.workspace_id = l.workspace_id AND m.snapshot_id = v_snapshot
            AND m.group_id = l.group_id
         HAVING count(*) > 0
-        UNION ALL
-        SELECT jsonb_agg(jsonb_build_object('source', sm.source, 'sessionId', sm.session_id)
-                         ORDER BY sm.source COLLATE "C", sm.session_id COLLATE "C"), true
-          FROM sessions.work_group_snapshot_semantic_members AS sm
-         WHERE sm.org_id = l.org_id AND sm.workspace_id = l.workspace_id AND sm.snapshot_id = v_snapshot
-           AND sm.group_id = l.group_id
-        HAVING count(*) > 0
       ) AS g ON true
      WHERE l.org_id = p_org_id AND l.workspace_id = p_workspace_id AND l.expires_at > statement_timestamp()
        AND l.control_generation = sessions.work_group_label_control_generation_v1(p_org_id, p_workspace_id)
-       AND CASE WHEN g.semantic THEN l.audience = g.members ELSE g.members @> l.audience END;
+       AND g.members @> l.audience;
   END IF;
   RETURN v_snapshot;
-END
-$publish_semantic$;
-
--- The production v2 publisher (service_role). Until option 3 ships its control and audience/generation fences, any
--- semantic input is refused here, so no semantic row can be written through a granted path.
-CREATE FUNCTION sessions.work_groups_publish_v2(p_org_id text, p_workspace_id text, p_page jsonb, p_semantic jsonb)
-RETURNS text
-LANGUAGE plpgsql VOLATILE SECURITY DEFINER
-SET search_path = pg_catalog, sessions, pg_temp AS $publish_two$
-BEGIN
-  IF jsonb_typeof(p_semantic) IS DISTINCT FROM 'array' OR jsonb_array_length(p_semantic) <> 0 THEN
-    RAISE EXCEPTION USING ERRCODE = '0A000',
-      MESSAGE = 'work groups publisher v2: semantic groups are refused until option 3 ships its control and fences';
-  END IF;
-  RETURN sessions.work_groups_publish_semantic_v1(p_org_id, p_workspace_id, p_page, '[]'::jsonb);
 END
 $publish_two$;
 
@@ -1025,7 +975,6 @@ REVOKE ALL ON FUNCTION sessions.work_group_label_inputs_v1(text,text,integer),
   sessions.work_group_label_unknowns_v1(text,text,integer),
   sessions.work_group_label_control_generation_v1(text,text),
   sessions.work_group_labels_write_v1(text,text,jsonb),
-  sessions.work_groups_publish_semantic_v1(text,text,jsonb,jsonb),
   sessions.work_groups_publish_v2(text,text,jsonb,jsonb),
   sessions.work_groups_page_v2(text,text,text,text,text,integer),
   sessions.work_group_labels_erase_session_v1(text,text,text,text),

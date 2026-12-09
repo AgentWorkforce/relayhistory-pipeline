@@ -451,8 +451,13 @@ Nothing here is applied, enabled, deployed or spent. Every new path is default o
 - **Cursor revision.** `page_v2` binds the revision to every semantic group the viewer may see in the snapshot,
   independent of the cursor and page size, so page 2 of an unchanged traversal validates and a revocation or expiry
   invalidates it.
-- **Semantic input refused.** `work_groups_publish_v2` refuses any semantic input (`0A000`) until option 3 ships its
-  control and fences; the semantic body is the owner-only `work_groups_publish_semantic_v1`, granted to no role.
+- **Semantic input refused.** `work_groups_publish_v2` refuses NULL, non-array and non-empty semantic input (`0A000`)
+  for every caller, the owner included, before the v1 publication or any derived write; the empty path publishes v1
+  plus eligible frozen labels. There is no non-empty semantic publisher in this migration (the earlier owner-only
+  helper was removed after the HoopDb ownership review, 256369910376235008, which accepted the empty-semantic path
+  and the one-transaction composition). A later option-3 migration adds the non-empty publisher with its own control,
+  same-key live-membership, evidence and erase-generation validation, and erase/revoke-before-publish refusal tests.
+  Until then, tests seed semantic snapshot rows as explicit synthetic test data (`seedSyntheticSemanticRowsForTest`).
 - **Spend.** Only a provider-documented pre-acceptance refusal (400/401/403/404/422 with the provider's error object)
   releases; 409, 429, any other status, a timeout (`WORK_GROUP_LABELS_REQUEST_TIMEOUT_SECONDS`, default 30), a lost
   acknowledgement or an unreadable body is `unknown` and stays charged. Each send persists the provider's handle
@@ -471,6 +476,11 @@ Nothing here is applied, enabled, deployed or spent. Every new path is default o
     control rows including their row versions). The writer refuses a changed or off generation; publish attaches and
     `page_v2` serves only rows of the current generation, so a disable during the call, a late response, a re-enable
     and a republish never derive a row.
+  - *Control lock (hold on `55699c49`).* The writer share-locks the four governing control rows (global and workspace,
+    both features) before comparing the control generation and holds them to commit. A control change in flight makes
+    the write wait and then refuse; a change committed after a REPEATABLE READ writer's snapshot fails the locking read
+    (caught as a refusal); a change attempted after the check waits for the label to commit, and that row belongs to
+    the old generation, which is never attached or served.
   - *Transport.* Redirects are never followed (`redirect: "manual"`); any 3xx is unknown and charged, and no request
     reaches a second origin. Only an entry in the closed, reviewed `PROVIDER_PRE_ACCEPTANCE` table may release a 4xx;
     the table is empty, so every post-send non-success is unknown and charged.

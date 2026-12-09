@@ -185,19 +185,39 @@ describe("work groups v2 storage (20261208013000)", () => {
     expect((await pageV2(db, VIEWERS.full)).groups.map((g: any) => g.id)).toEqual([G1.id, G2.id]);
   });
 
-  test("publish_v2 (service_role) refuses every non-empty or non-array semantic input and writes nothing", async () => {
+  test("publish_v2 refuses NULL, non-array and non-empty semantic input for service_role AND the owner, before any write", async () => {
+    await controls(db, ["work_groups", "work_group_labels"]);
+    const before = await publishV2(db, "snap-before", [G1, G2], [S1]);
+    await writeTextLabel(db, G2.id, ["session-c", "session-d"], "Rotating CI deploy tokens", "Two sessions rotating and revoking the CI deploy token.");
+    await publishV2(db, "snap-before-2", [G1, G2], []);
+    const state = async () => (await db.query(`SELECT
+        (SELECT jsonb_agg(snapshot_id ORDER BY snapshot_id) FROM sessions.work_group_snapshots) AS snapshots,
+        (SELECT count(*)::int FROM sessions.work_group_snapshot_semantic_groups) AS semantic,
+        (SELECT count(*)::int FROM sessions.work_group_snapshot_semantic_members) AS semantic_members,
+        (SELECT count(*)::int FROM sessions.work_group_snapshot_labels) AS frozen,
+        (SELECT count(*)::int FROM sessions.work_group_labels) AS labels,
+        (SELECT jsonb_agg(jsonb_build_array(label_generation, erase_generation)) FROM sessions.work_group_label_generations) AS generations`)).rows[0];
+    const baseline = await state();
+    expect(baseline.semantic).toBe(1);
+    expect(baseline.frozen).toBe(1);
+    expect(before).toBe("snap-before");
     const page = { contract: "session-intel-work-groups/1", workspace: WS, snapshotId: "refused", asOf: new Date().toISOString(),
       sourceCoverage: [], groups: [G1], nextCursor: null };
-    for (const semantic of [[S1], [{}], [{ ...S1, members: [] }], { not: "an array" }, null]) {
-      await expect(asService(db, () => db.query("SELECT sessions.work_groups_publish_v2($1,$2,$3::jsonb,$4::jsonb)",
-        [ORG, WS, JSON.stringify(page), JSON.stringify(semantic)]))).rejects.toMatchObject({ code: semantic === null || !Array.isArray(semantic) ? "0A000" : "0A000" });
+    const inputs: Array<[string, string | null]> = [["NULL", null], ["non-array", JSON.stringify({ not: "an array" })],
+      ["scalar", JSON.stringify("x")], ["non-empty", JSON.stringify([S1])], ["non-empty garbage", JSON.stringify([{}])]];
+    for (const asRole of ["service_role", "owner"]) {
+      for (const [name, semantic] of inputs) {
+        const call = () => db.query("SELECT sessions.work_groups_publish_v2($1,$2,$3::jsonb,$4::jsonb)", [ORG, WS, JSON.stringify(page), semantic]);
+        await expect(asRole === "owner" ? call() : asService(db, call)).rejects.toMatchObject({ code: "0A000" });
+        expect({ asRole, name, state: await state() }).toEqual({ asRole, name, state: baseline });
+      }
     }
-    await expect(asService(db, () => db.query("SELECT sessions.work_groups_publish_semantic_v1($1,$2,$3::jsonb,'[]'::jsonb)",
-      [ORG, WS, JSON.stringify(page)]))).rejects.toMatchObject({ code: "42501" });
-    expect((await db.query(`SELECT (SELECT count(*)::int FROM sessions.work_group_snapshots) AS snapshots,
-      (SELECT count(*)::int FROM sessions.work_group_snapshot_semantic_groups) AS semantic`)).rows).toEqual([{ snapshots: 0, semantic: 0 }]);
+    expect((await db.query("SELECT to_regprocedure('sessions.work_groups_publish_semantic_v1(text,text,jsonb,jsonb)') AS fn")).rows)
+      .toEqual([{ fn: null }]);
+    // The empty path still publishes v1 plus eligible frozen labels.
     expect(await asService(db, async () => (await db.query<{ id: string }>("SELECT sessions.work_groups_publish_v2($1,$2,$3::jsonb,'[]'::jsonb) AS id",
-      [ORG, WS, JSON.stringify(page)])).rows[0]!.id)).toBe("refused");
+      [ORG, WS, JSON.stringify({ ...page, groups: [G1, G2] })])).rows[0]!.id)).toBe("refused");
+    expect((await db.query("SELECT count(*)::int AS n FROM sessions.work_group_snapshot_labels WHERE snapshot_id='refused'")).rows).toEqual([{ n: 1 }]);
   });
 
   test("the label writer re-verifies the captured fence at insert: erase, revoke, summary drift and snapshot loss write nothing", async () => {
@@ -249,21 +269,6 @@ describe("work groups v2 storage (20261208013000)", () => {
     expect(await reserve(reserveRequest("r-next", S1.id, audienceOf(["session-a"]), {
       ceilings: { workspace: { ...BIG, calls: 1 }, org: BIG, global: BIG }, variant: { minIntervalSeconds: 0, dailyMax: 12 } }))).toBe("budget");
     await expect(settle("r-int", "unknown", { inputTokens: 1 }, "unknown")).rejects.toMatchObject({ code: "22023" });
-  });
-
-  test("publish_v2 refuses malformed semantic groups and is one transaction", async () => {
-    const bad = [
-      { ...S1, summary: null },
-      { ...S1, title: "Injected" },
-      { ...S1, members: S1.members.slice(0, 1), memberCount: 1 },
-      { ...S1, id: "wg_explicit_spawn_x" },
-      { ...S1, evidence: [{ ...S1.evidence[0], session: { source: "synthetic", sessionId: "session-c" } }] },
-      { ...S1, members: [S1.members[0], { ...S1.members[1], membershipOrigin: "spawn" }] },
-    ];
-    for (const group of bad) {
-      await expect(publishV2(db, `bad-${crypto.randomUUID()}`, [G1, G2], [group])).rejects.toMatchObject({ code: "22023" });
-    }
-    expect((await db.query("SELECT count(*)::int AS n FROM sessions.work_group_snapshots")).rows).toEqual([{ n: 0 }]);
   });
 
   test("reservations: duplicate, throttle and every ceiling refuse; unknown stays charged; released frees the unit", async () => {
@@ -383,7 +388,7 @@ describe("work groups v2 storage (20261208013000)", () => {
               has_function_privilege('anon',p.oid,'EXECUTE') AS anon,
               has_function_privilege('authenticated',p.oid,'EXECUTE') AS authed
          FROM pg_proc AS p JOIN pg_namespace AS n ON n.oid=p.pronamespace
-        WHERE n.nspname='sessions' AND (p.proname LIKE 'work_group_label%' OR p.proname IN ('work_groups_publish_v2','work_groups_page_v2','work_groups_publish_semantic_v1'))
+        WHERE n.nspname='sessions' AND (p.proname LIKE 'work_group_label%' OR p.proname IN ('work_groups_publish_v2','work_groups_page_v2'))
         ORDER BY 1`)).rows;
     const expected: Record<string, [boolean, boolean]> = {
       "sessions.work_group_label_control_generation_v1(text,text)": [false, false],
@@ -397,7 +402,6 @@ describe("work groups v2 storage (20261208013000)", () => {
       "sessions.work_group_labels_erase_session_v1(text,text,text,text)": [false, false],
       "sessions.work_group_labels_write_v1(text,text,jsonb)": [true, false],
       "sessions.work_groups_page_v2(text,text,text,text,text,integer)": [false, true],
-      "sessions.work_groups_publish_semantic_v1(text,text,jsonb,jsonb)": [false, false],
       "sessions.work_groups_publish_v2(text,text,jsonb,jsonb)": [true, false],
     };
     expect(Object.fromEntries(rows.map((r) => [r.fn, [r.service, r.reader]]))).toEqual(expected);

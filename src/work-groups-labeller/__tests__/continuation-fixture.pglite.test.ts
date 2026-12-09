@@ -22,7 +22,7 @@ import {
 } from "../../session-read-api/work-groups.ts";
 import { workGroupsPageSchema } from "../../shared/work-groups/index.ts";
 import { workGroupsPageV2Schema } from "../../shared/work-groups/v2.ts";
-import { FIXTURE_S1, ORG, WS, openDb, root } from "./support.ts";
+import { FIXTURE_S1, ORG, WS, openDb, root, seedSyntheticSemanticRowsForTest } from "./support.ts";
 
 setDefaultTimeout(120_000);
 const DIR = join(root, "src/shared/work-groups/fixtures");
@@ -74,8 +74,13 @@ beforeAll(async () => {
   const page = { contract: "session-intel-work-groups/1", workspace: WS, snapshotId: "example-v2-continuation-snapshot", asOf: AS_OF,
     sourceCoverage: [{ source: "synthetic", status: "complete", through: AS_OF }],
     groups: Array.from({ length: 51 }, (_, n) => exact(n)), nextCursor: null };
-  // Option 3's future publisher: the production service_role publish_v2 refuses semantic input until it ships.
-  await db.query("SELECT sessions.work_groups_publish_semantic_v1($1,$2,$3::jsonb,$4::jsonb)", [ORG, WS, JSON.stringify(page), JSON.stringify([SEMANTIC])]);
+  // The production publisher (exact groups only), then the semantic group as synthetic test rows: every phase-2
+  // callable body refuses semantic input until option 3 ships its own publisher.
+  await db.exec("SET ROLE service_role");
+  try {
+    await db.query("SELECT sessions.work_groups_publish_v2($1,$2,$3::jsonb,'[]'::jsonb)", [ORG, WS, JSON.stringify(page)]);
+  } finally { await db.exec("RESET ROLE"); }
+  await seedSyntheticSemanticRowsForTest(db, page.snapshotId, [SEMANTIC]);
   runner = async (orgId, workspaceId, work) => {
     await db.exec("BEGIN; SET LOCAL ROLE bulls96_read_api");
     try {

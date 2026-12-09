@@ -112,9 +112,42 @@ export async function asService<T>(db: PGlite, run: () => Promise<T>): Promise<T
 }
 
 /**
- * Publish a snapshot. Exact-only snapshots go through the production service_role publish_v2. Until option 3 ships,
- * publish_v2 refuses semantic input, so a snapshot with semantic groups stands in for option 3's future publisher
- * through the owner-only body (sessions.work_groups_publish_semantic_v1), which no role may call.
+ * TEST DATA ONLY. Synthetic semantic snapshot rows, written directly by the test superuser (the migration owner) into
+ * an already published snapshot. Provenance: option 3 has not shipped, and every phase-2 callable body refuses
+ * semantic input; these rows stand in for what option 3's future publisher would freeze, so the reader, labeller and
+ * erase paths can be exercised. Frozen label copies for these groups follow the publisher's rule (labels control on,
+ * current control generation, audience equal to the complete member set). No production function is used to write them.
+ */
+export async function seedSyntheticSemanticRowsForTest(db: PGlite, snapshotId: string, groups: readonly any[]) {
+  for (const group of groups) {
+    await db.query(
+      `INSERT INTO sessions.work_group_snapshot_semantic_groups (org_id, workspace_id, snapshot_id, group_id, expires_at, body)
+       VALUES ($1,$2,$3,$4,$5::timestamptz,$6::jsonb)`,
+      [ORG, WS, snapshotId, group.id, group.freshness.expiresAt, JSON.stringify(group)]);
+    for (const member of group.members)
+      await db.query(
+        `INSERT INTO sessions.work_group_snapshot_semantic_members (org_id, workspace_id, snapshot_id, group_id, source, session_id)
+         VALUES ($1,$2,$3,$4,$5,$6)`, [ORG, WS, snapshotId, group.id, member.session.source, member.session.sessionId]);
+    await db.query(
+      `INSERT INTO sessions.work_group_snapshot_labels
+         (org_id, workspace_id, snapshot_id, group_id, audience_hash, audience, outcome, title, summary, model, prompt_version,
+          schema_version, inputs_fingerprint, input_member_count, control_generation, generated_at, expires_at, state)
+       SELECT l.org_id, l.workspace_id, $3, l.group_id, l.audience_hash, l.audience, l.outcome, l.title, l.summary, l.model,
+              l.prompt_version, l.schema_version, l.inputs_fingerprint, jsonb_array_length(l.input_versions),
+              l.control_generation, l.generated_at, l.expires_at, 'fresh'
+         FROM sessions.work_group_labels AS l
+        WHERE l.org_id = $1 AND l.workspace_id = $2 AND l.group_id = $4 AND l.expires_at > now()
+          AND l.audience = $5::jsonb
+          AND l.control_generation = sessions.work_group_label_control_generation_v1($1, $2)
+          AND EXISTS (SELECT 1 FROM sessions.session_intel_controls_v1($1, $2) AS c WHERE c.feature = 'work_group_labels' AND c.enabled)`,
+      [ORG, WS, snapshotId, group.id, JSON.stringify(group.members.map((m: any) => m.session)
+        .sort((x: any, y: any) => Buffer.compare(Buffer.from(x.sessionId), Buffer.from(y.sessionId))))]);
+  }
+}
+
+/**
+ * Publish a snapshot through the production service_role publish_v2 (exact groups and eligible frozen labels only),
+ * then, when semantic groups are given, add them as synthetic test rows (seedSyntheticSemanticRowsForTest).
  */
 export async function publishV2(db: PGlite, snapshotId: string, exact = [G1, G2], semantic: unknown[] = [S1]) {
   const page = {
@@ -122,11 +155,10 @@ export async function publishV2(db: PGlite, snapshotId: string, exact = [G1, G2]
     sourceCoverage: [{ source: "synthetic", status: "complete", through: new Date().toISOString() }],
     groups: exact, nextCursor: null,
   };
-  const args = [ORG, WS, JSON.stringify(page), JSON.stringify(semantic)];
-  if (semantic.length > 0)
-    return (await db.query<{ id: string }>("SELECT sessions.work_groups_publish_semantic_v1($1,$2,$3::jsonb,$4::jsonb) AS id", args)).rows[0]!.id;
-  return asService(db, async () => (await db.query<{ id: string }>(
-    "SELECT sessions.work_groups_publish_v2($1,$2,$3::jsonb,$4::jsonb) AS id", args)).rows[0]!.id);
+  const id = await asService(db, async () => (await db.query<{ id: string }>(
+    "SELECT sessions.work_groups_publish_v2($1,$2,$3::jsonb,'[]'::jsonb) AS id", [ORG, WS, JSON.stringify(page)])).rows[0]!.id);
+  if (semantic.length > 0) await seedSyntheticSemanticRowsForTest(db, id, semantic);
+  return id;
 }
 
 /** The raw captured fence for an audience. */
