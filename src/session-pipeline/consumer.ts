@@ -32,6 +32,13 @@
  *   deferred, pointer liveness changed, buffered stage pending), else `sweep` (a
  *   reconcile body that marks neither).
  * All three are telemetry only: no stage sees them and nothing else depends on them.
+ *
+ * "pointer indexed" also carries `content_sha256`, the raw content digest of the manifest the pointer upsert
+ * actually wrote (pointer.ts provenDigest; no read of its own), ONLY for a workspace in LATENCY_DIGEST_WORKSPACE_IDS
+ * (`latencyDigestWorkspaces`; shared/latency-digest.ts): a latency correlation aid with "summary first ready", NOT
+ * a unique upload identifier (identical bytes in two sessions share it, and a redelivery repeats the line). Absent
+ * for every other workspace, with the variable unset (the default), on `unchanged` and `deleted`, when the manifest
+ * changed under the upsert, and for a digest that is not 64 hex. Telemetry only, like the fields above.
  */
 import { errorFields, log, searchIndexErrorDetail } from "../shared/log.ts";
 import { MIN_USABLE_EVENT_TIME_MS, parseQueueBody, sequencerAfter, usableEventTimeMs, type LandedEvent, type QueueOrigin } from "./s3-events.ts";
@@ -41,6 +48,7 @@ import { LEGACY_PROVENANCE_INVALID } from "../session-read-api/legacy-provenance
 import { captureRefusal, classifyReplayFailure, produceCanonicalReplay, type ReplayProducerDeps } from "./replay-publication.ts";
 import type { LargeJobState, LargeRoute } from "./large-read-worker.ts";
 import { feedBufferedStageByKey, isBufferedStageKey, type BufferedFeedDeps } from "./buffered-search-feed.ts";
+import { latencyDigestField, type LatencyDigestAllowList } from "../shared/latency-digest.ts";
 
 export interface QueueRecord {
   messageId: string;
@@ -111,6 +119,11 @@ export interface ConsumerDeps {
   searchJobs?: { drain(): Promise<unknown> };
   /** Clock for `event_age_ms` and `s3_event_age_ms` only (default Date.now). */
   now?: () => number;
+  /**
+   * LATENCY_DIGEST_WORKSPACE_IDS (lambda.ts; latencyDigestWorkspacesFromEnv): "pointer indexed" carries
+   * `content_sha256` for these workspaces only. Absent or empty (the default): never.
+   */
+  latencyDigestWorkspaces?: LatencyDigestAllowList;
 }
 
 /** The upload event times a key or scope covers: the oldest known, and whether any was unknown. */
@@ -326,6 +339,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
         ...(outcome.reason ? { reason: outcome.reason } : {}),
         duration_ms: Date.now() - started,
         ...lagFields(covered, messageIds, messages, now()),
+        ...latencyDigestField(deps.latencyDigestWorkspaces, outcome.scope.workspaceId, outcome.contentSha256),
       });
       const id = scopeId(outcome.scope);
       const held = scopes.get(id);

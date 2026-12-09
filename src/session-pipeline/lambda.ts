@@ -113,6 +113,7 @@ import { validateAdapterEnv } from "@rhc/adapters/registry.ts";
 import {runSemanticCopyTick,semanticFailureReason} from "../search-features/semantic-copy-job.ts";
 import {semanticReadonlyPool,semanticFeatureReader,semanticMetadataPool} from "../search-features/semantic-copy-source-pool.ts";
 import {assertNoNeonEdge,neonExitProfile} from "../shared/neon-exit.ts";
+import { latencyDigestWorkspacesFromEnv, type LatencyDigestAllowList } from "../shared/latency-digest.ts";
 import { MESSAGE_ORIGIN_LABELS_VAR, messageOriginLabelsEnabled } from "../../packages/pipeline/src/lib/pipeline/message-origin.ts";
 
 interface PipelineSecret {
@@ -193,6 +194,11 @@ export interface LambdaEnv {
   searchJobs?: { claim: number };
   /** SEARCH_WAKE_ENQUEUE=1: the authority transaction writes the managed search-index wake. Absent (default): off. */
   searchWakeEnqueue?: true;
+  /**
+   * LATENCY_DIGEST_WORKSPACE_IDS (shared/latency-digest.ts): "pointer indexed" carries `content_sha256` for these
+   * workspaces only. Absent (default: unset, blank or no ids): never.
+   */
+  latencyDigestWorkspaces?: LatencyDigestAllowList;
 }
 
 /**
@@ -274,6 +280,8 @@ export function lambdaEnv(env: NodeJS.ProcessEnv = process.env, composition?: Se
     throw new Error("session pipeline: SEARCH_JOBS_ENABLED=1 needs SEARCH_INDEX_ENABLED=1");
   const searchWakeEnqueue = flagOne(env, "SEARCH_WAKE_ENQUEUE");
   const lowPriorityQueueUrl = lowPriorityQueueUrlFromEnv(env);
+  // LATENCY_DIGEST_WORKSPACE_IDS: telemetry only, never fails init; unset or blank is off.
+  const latencyDigestWorkspaces = latencyDigestWorkspacesFromEnv(env);
   return {
     searchBackend: selected.search,
     adapterEnv: Object.freeze(Object.fromEntries(Object.entries(env).filter(([key]) => key.startsWith("SEARCH_INDEX_") || ["PIPELINE_RUNTIME", "AWS_REGION", "READ_API_COMPLETE_SINCE"].includes(key)))),
@@ -310,6 +318,7 @@ export function lambdaEnv(env: NodeJS.ProcessEnv = process.env, composition?: Se
     ...(maximum === undefined ? {} : { readerMaxRuleset: maximum }),
     ...(searchJobs ? { searchJobs } : {}),
     ...(searchWakeEnqueue ? { searchWakeEnqueue: true as const } : {}),
+    ...(latencyDigestWorkspaces.size > 0 ? { latencyDigestWorkspaces } : {}),
   };
 }
 
@@ -656,6 +665,8 @@ export function runtimeFromSecret(env: LambdaEnv, secretText: string, schemaGene
       ...(env.pointerSkipOriginBucketEnabled ? { skipOriginBucket: true as const } : {}),
     },
     requeue: sqsRequeue(env),
+    // Default absent; set, "pointer indexed" carries content_sha256 for those workspaces only (telemetry).
+    ...(env.latencyDigestWorkspaces ? { latencyDigestWorkspaces: env.latencyDigestWorkspaces } : {}),
   };
   // Default off (SEARCH_INDEX_DEBOUNCE_SECONDS); only with the search stage, whose passes it holds.
   if (env.searchEnabled && env.searchDebounceSeconds !== undefined) deps.searchDebounceSeconds = env.searchDebounceSeconds;

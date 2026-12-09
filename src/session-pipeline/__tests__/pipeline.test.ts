@@ -44,6 +44,7 @@ import type { SearchProjectionState } from "../search-adapter.ts";
 import { postgresOutputFactsStore, type OutputFactsStore } from "../output-facts-store.ts";
 import { lockerProvider } from "../../shared/locker-selection.ts";
 import { requeueBody } from "../s3-events.ts";
+import { latencyDigestWorkspacesFromEnv } from "../../shared/latency-digest.ts";
 
 const TRACE = "019a1f3c-8e2b-7c41-9d3a-5b6f0e2a7c18";
 const NOW = new Date("2026-11-01T12:00:00.000Z");
@@ -1899,5 +1900,112 @@ describe("latency fields (s3_event_age_ms, event_age_ms, queue_origin) on the po
     }
     const text = JSON.stringify(lines);
     for (const secret of [messageId, key, AT, String(T0 + 1_000), "oldest_event_time", "requeued"]) expect(text).not.toContain(secret);
+  });
+
+  describe("content_sha256 on pointer indexed (LATENCY_DIGEST_WORKSPACE_IDS, latency correlation digest v3)", () => {
+    // Obviously fake workspace ids; the fixture's own workspace is scope.workspaceId ("ws_1").
+    const OTHER = "00000000-0000-4000-8000-00000000000a";
+    const allow = (value: string | undefined) => latencyDigestWorkspacesFromEnv(value === undefined ? {} : { LATENCY_DIGEST_WORKSPACE_IDS: value });
+    async function pointerLine(deps: ConsumerDeps, key: string, seq: string): Promise<Line> {
+      const [line, ...rest] = pointers(await captured(() => processBatch([msg("m1", put(key, seq), T0 + 2_000)], deps)));
+      expect(rest).toEqual([]);
+      return line!;
+    }
+
+    test("allow-listed workspace: the read manifest's digest, lowercase 64 hex; every other field as before", async () => {
+      const key = await one();
+      const digest = (await reader.read(key))!.manifest.raw.content_sha256;
+      expect(digest).toMatch(/^[0-9a-f]{64}$/);
+      const { deps } = consumer(() => [key], () => T0 + 5_000);
+      // Trimmed, lowercased, empties ignored; the scope's id is compared lowercased.
+      const listed = { ...deps, latencyDigestWorkspaces: allow(` ${OTHER} , ${scope.workspaceId.toUpperCase()} ,, `) };
+      const line = await pointerLine(listed, key, "01");
+      expect(line.content_sha256).toBe(digest);
+      expect(keysOf(line)).toEqual([...POINTER_KEYS, ...LAG, "content_sha256"].sort());
+      expect(lagOf(line)).toEqual({ s3_event_age_ms: 5_000, event_age_ms: 3_000, queue_origin: "s3" });
+      expect(line).toMatchObject({ outcome: "indexed", revision: 1, workspace_id: scope.workspaceId });
+      // The same revision again: still the digest of what was read.
+      expect((await pointerLine(listed, key, "02")).content_sha256).toBe(digest);
+    });
+
+    test("a workspace not in the list, the variable unset or blank, or no set at all: absent, the line exactly as before", async () => {
+      const key = await one();
+      const { deps } = consumer(() => [key], () => T0 + 5_000);
+      // A plain Set naming the workspace is not an allow-list (latency-digest.ts): it fails closed too.
+      const cases: unknown[] = [allow(OTHER), allow(undefined), allow(""), allow(" , ,"), new Set([scope.workspaceId]), undefined];
+      for (const [i, set] of cases.entries()) {
+        const line = await pointerLine(set === undefined ? deps : { ...deps, latencyDigestWorkspaces: set as never }, key, `1${i}`);
+        expect("content_sha256" in line).toBe(false);
+        expect(keysOf(line)).toEqual([...POINTER_KEYS, ...LAG].sort());
+      }
+    });
+
+    test("a malformed digest is omitted (never thrown, the line otherwise unchanged); a \\x-prefixed or uppercase one is normalized", async () => {
+      const key = await one();
+      const { deps } = consumer(() => [key], () => T0 + 5_000);
+      const listed = { ...deps, latencyDigestWorkspaces: allow(scope.workspaceId) };
+      const spy = spyOn(pointerModule, "indexPointer");
+      try {
+        const outcome = (contentSha256: unknown) => ({ status: "indexed" as const, scope, manifestKey: key, revision: 1, contentSha256: contentSha256 as string });
+        const bad: unknown[] = ["z".repeat(64), "a".repeat(63), "a".repeat(65), "", "\\x", `0x${"a".repeat(64)}`, ` ${"a".repeat(64)}`, 42, null, undefined];
+        for (const [i, digest] of bad.entries()) {
+          spy.mockResolvedValueOnce(outcome(digest));
+          const line = await pointerLine(listed, key, `2${i}`);
+          expect([digest, "content_sha256" in line]).toEqual([digest, false]);
+          expect(keysOf(line)).toEqual([...POINTER_KEYS, ...LAG].sort());
+        }
+        spy.mockResolvedValueOnce(outcome(`\\x${"AB".repeat(32)}`));
+        expect((await pointerLine(listed, key, "30")).content_sha256).toBe("ab".repeat(32));
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    test("a delete carries no digest even for an allow-listed workspace", async () => {
+      const key = await one();
+      let live = [key];
+      const { deps } = consumer(() => live, () => T0 + 5_000);
+      const listed = { ...deps, latencyDigestWorkspaces: allow(scope.workspaceId) };
+      expect((await pointerLine(listed, key, "40")).content_sha256).toMatch(/^[0-9a-f]{64}$/);
+      await store.delete(objectKey(key));
+      live = [];
+      const [line, ...rest] = pointers(await captured(() => processBatch([msg("m2", put(key, "41", AT, "ObjectRemoved:Delete"), T0 + 2_000)], listed)));
+      expect(rest).toEqual([]);
+      expect(line!.outcome).toBe("deleted");
+      expect("content_sha256" in line!).toBe(false);
+    });
+
+    test("a correlation aid, not a unique upload id: two sessions uploading identical bytes at revision 1 share (content_sha256, revision)", async () => {
+      // The ambiguity the measurement contract must reject (docs/local-stack.md "Latency correlation digest").
+      const records = [event("r1", "1", Date.parse("2026-11-01T10:00:01Z"), "identical bytes")];
+      const a = await writeSession("srv_bb", records, 1, { physicalSessionId: "sess_dup_a" });
+      const b = await writeSession("srv_bb", records, 1, { physicalSessionId: "sess_dup_b" });
+      expect(a).not.toBe(b);
+      const { deps } = consumer(() => [a, b], () => T0 + 5_000);
+      const listed = { ...deps, latencyDigestWorkspaces: allow(scope.workspaceId) };
+      const lines = pointers(await captured(() => processBatch([msg("m1", put(a, "50"), T0 + 2_000), msg("m2", put(b, "51"), T0 + 2_000)], listed)));
+      expect(lines.map((l) => l.session_id).sort()).toEqual(["sess_dup_a", "sess_dup_b"]);
+      expect(lines.map((l) => l.revision)).toEqual([1, 1]);
+      expect(lines[0]!.content_sha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(lines[1]!.content_sha256).toBe(lines[0]!.content_sha256);
+    });
+
+    test("the Lambda reads LATENCY_DIGEST_WORKSPACE_IDS once into the consumer deps; unset or blank: no field", async () => {
+      const base = {
+        AWS_REGION: "us-east-1", PIPELINE_RAW_S3_BUCKET: "b", PIPELINE_KEY_PREFIX: "96bulls", PIPELINE_ORG_FROM_PREFIX: "true",
+        SESSION_PIPELINE_SECRET_ARN: "synthetic", SESSION_PIPELINE_QUEUE_URL: "https://sqs.invalid/q",
+      };
+      const secret = JSON.stringify({ hoopdb_url: "postgresql://synthetic.invalid/fixture", clickhouse: { url: "http://127.0.0.1:1", user: "u", password: "p", database: "d" } });
+      for (const [value, expected] of [[undefined, undefined], ["", undefined], [" , ", undefined], [` ${OTHER.toUpperCase()} ,`, [OTHER]]] as const) {
+        const env = lambdaEnv({ ...base, ...(value === undefined ? {} : { LATENCY_DIGEST_WORKSPACE_IDS: value }) });
+        expect(env.latencyDigestWorkspaces?.ids()).toEqual(expected === undefined ? undefined : [...expected]);
+        const rt = runtimeFromSecret(env, secret, "synthetic-generation");
+        try {
+          expect(rt.deps.latencyDigestWorkspaces?.ids()).toEqual(expected === undefined ? undefined : [...expected]);
+        } finally {
+          await (rt.deps.pointer.db as unknown as { end(): Promise<void> }).end();
+        }
+      }
+    });
   });
 });

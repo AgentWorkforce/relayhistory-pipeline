@@ -26,6 +26,7 @@ import type pg from "pg";
 import type { HoopDb } from "../shared/db.ts";
 import { ctxOf } from "../shared/enrich.ts";
 import { log } from "../shared/log.ts";
+import { latencyDigestField, latencyDigestWorkspacesFromEnv, type LatencyDigestAllowList } from "../shared/latency-digest.ts";
 import { assertReaderScrubMarker } from "../../packages/pipeline/src/lib/scrub-engine/reader-policy.ts";
 import { canonicalManifestIdentity } from "../shared/manifest-identity.ts";
 import type { DigestInputTruncation, SessionDigest, Summarizer } from "./summarizer.ts";
@@ -89,6 +90,12 @@ export interface BobCostasDeps {
   sharedReadMinRemainingMs?: number;
   /** The delivery's lease budget (WORKER_LEASE_SECONDS, default 300 s), counted from the delivery's start. */
   leaseMs?: number;
+  /**
+   * LATENCY_DIGEST_WORKSPACE_IDS (shared/latency-digest.ts latencyDigestWorkspacesFromEnv): "summary first ready"
+   * carries `content_sha256` for these workspaces only. undefined reads the environment when the handler is built;
+   * empty (the default): never.
+   */
+  latencyDigestWorkspaces?: LatencyDigestAllowList;
 }
 
 /** Where Bob Costas publishes the bounded, scrubbed short summary for search (G6). */
@@ -509,8 +516,25 @@ function firstReadyForRevision(row: PointerRow | undefined, m: ManifestV1): bool
  * the worker's) the age is negative and log.ts drops it: the line keeps upload_ts_source=manifest_updated_at,
  * upload_ts_ms and ready_ts_ms, with no age_ms. With no usable upload time (uploadTimestamp `none`) the line
  * has upload_ts_source=none and ready_ts_ms only.
+ *
+ * One deliberate exception to "numbers, codes and enums only" (spec: sessions latency measurement v3,
+ * 2026-12-09): for a workspace in LATENCY_DIGEST_WORKSPACE_IDS (`digestWorkspaces`) only, the line also carries
+ * `content_sha256`, the revision's `raw.content_sha256` (64 lowercase hex; omitted when malformed), as a latency
+ * correlation aid with the pointer stage's "pointer indexed" line. It is NOT a unique upload identifier: two
+ * sessions with identical bytes share it at the same revision, and this line carries no session identity, so a
+ * measurement must match on an independently unique cohort and reject ambiguous or repeated matches. It is a
+ * non-secret, pseudonymous per-revision content digest, never content, a key or an id; log.ts emits it only from
+ * the latency-digest token on this event. With the variable unset (the default) or for any other workspace, the
+ * line is exactly as above. Exported for tests.
  */
-function logSummaryFirstReady(kind: SummaryKind, m: ManifestV1, path: SummaryPath, readyAt: Date): void {
+export function logSummaryFirstReady(
+  kind: SummaryKind,
+  m: ManifestV1,
+  path: SummaryPath,
+  readyAt: Date,
+  workspaceId: string,
+  digestWorkspaces: LatencyDigestAllowList | undefined,
+): void {
   const upload = uploadTimestamp(m);
   const readyMs = readyAt.getTime();
   log.info("summary first ready", {
@@ -521,6 +545,7 @@ function logSummaryFirstReady(kind: SummaryKind, m: ManifestV1, path: SummaryPat
     upload_ts_source: upload.source,
     ...(upload.source === "none" ? {} : { upload_ts_ms: upload.ms, age_ms: readyMs - upload.ms }),
     ready_ts_ms: readyMs,
+    ...latencyDigestField(digestWorkspaces, workspaceId, m.raw?.content_sha256),
   });
 }
 
@@ -543,6 +568,8 @@ interface PublishTarget {
   currentKeyId?: string;
   /** A shared-read sibling only: the time its publish must end by (publishSibling). */
   until?: SiblingDeadline;
+  /** LATENCY_DIGEST_WORKSPACE_IDS as read when the handler was built (logSummaryFirstReady). */
+  digestWorkspaces?: LatencyDigestAllowList;
 }
 
 const siblingDeadlinePassed = () =>
@@ -890,7 +917,7 @@ async function publishOutcome(
     if (!abandoned) client.release();
   }
   // The revision's summary is ready from the COMMIT above, whatever the directory projection below does.
-  if (committedReadyAt) logSummaryFirstReady(kind, m, until ? "shared_sibling" : "dedicated", committedReadyAt);
+  if (committedReadyAt) logSummaryFirstReady(kind, m, until ? "shared_sibling" : "dedicated", committedReadyAt, ids.workspaceId, t.digestWorkspaces);
   // G6: the short summary also feeds the tenant-scoped directory search. The writer
   // re-scrubs and bounds it and records provenance; a refused summary is logged by
   // reason only (the encrypted object above is unaffected), and any other summary
@@ -1090,6 +1117,8 @@ export function bobCostasHandler(
   const sharedRead = (deps.sharedRead ?? sharedReadFromEnv()) && regenConfig === null;
   const minRemainingMs = sharedRead ? sharedReadMinRemainingMs(deps) : 0;
   const leaseMs = sharedRead ? leaseBudgetMs(deps) : 0;
+  // LATENCY_DIGEST_WORKSPACE_IDS, read once: telemetry only (logSummaryFirstReady), never a failure.
+  const digestWorkspaces = deps.latencyDigestWorkspaces ?? latencyDigestWorkspacesFromEnv();
   return async (message, recorder, attempt) => {
     const pointer = message.payload as RawPointer;
     if (!pointer || typeof pointer.manifestKey !== "string")
@@ -1274,7 +1303,7 @@ export function bobCostasHandler(
       : await buildOutcome(kind, m, deps, pointer.manifestKey, message.ctx.orgId, attempt ?? 1, deadlineAt);
     const outcome = built.outcome;
     const ctx = ctxOf(message);
-    const target = { deps, message, manifestKey: pointer.manifestKey, pk, ids };
+    const target = { deps, message, manifestKey: pointer.manifestKey, pk, ids, digestWorkspaces };
     // With BOB_COSTAS_SHARED_READ on, a ready publish also stands down under the lock for a same-revision
     // winner that published after this delivery's pre-read (a shared build from the other kind's delivery).
     const skipped = await publishOutcome(kind, outcome, m, { ...target, regen, row, ...(sharedRead ? { currentKeyId } : {}) });

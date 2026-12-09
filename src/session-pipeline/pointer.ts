@@ -55,6 +55,14 @@ export type PointerOutcome =
       scope: SessionScope;
       manifestKey: string;
       revision?: number;
+      /**
+       * Telemetry only (consumer.ts "pointer indexed" content_sha256; shared/latency-digest.ts): no stage or write
+       * reads it. Present only on `indexed` and `moved`, and only when the upsert that established the state wrote the
+       * row (upsert_session_index applied) and proved which manifest it wrote (indexLocked provenDigest): never on
+       * `unchanged` (a skipped upsert), `deleted`, a fenced write that only completed a pending fan-out, or a manifest
+       * that changed between the outcome's read and the upsert's own hydration.
+       */
+      contentSha256?: string;
       /** "two_live_keys": a move decided by movePrecedence while the other key is still live. */
       reason?: string;
       /** The ETag of the manifest this stage read at `manifestKey`, when the store gave one (never on a delete). */
@@ -380,9 +388,44 @@ async function indexLocked(landed: ObjectLanded, orgId: string, scope: SessionSc
   if (!indexed) return { status: "ignored", reason: "no_pointer" };
   const message = await enrichMessage(indexed, deps.reader);
 
-  const index = hoopDbSessionIndex({ db: deps.db, reader: deps.reader, queue: deps.fanout, current: () => message,publication:deps.publication });
-  const upsert = () => index.upsertRawPointer(message.payload as Parameters<typeof index.upsertRawPointer>[0], message.ctx);
+  // Telemetry only (the outcome's contentSha256): every manifest the upsert itself hydrates for this key, observed
+  // through a pass-through reader. The same calls on the same reader, in the same order and with the same arguments,
+  // and no read of its own: the index behaves exactly as with deps.reader. Reset before each upsert call, so it
+  // holds only the call whose result the outcome reports.
+  let hydrated: (Awaited<ReturnType<ManifestReader["read"]>>)[] = [];
+  // ...and the `applied` bit upsert_session_index already returned to that call (UpsertOptions.onApplied: no query
+  // of its own). False is a fenced write: the row was not written by this call, even when the index goes on to
+  // finish a pending fan-out and returns ordinary success.
+  let appliedWrite: boolean | undefined;
+  const onApplied = (applied: boolean) => { appliedWrite = applied; };
+  const observed: ManifestReader = Object.assign(Object.create(deps.reader) as ManifestReader, {
+    read: async (key: string, options?: { signal?: AbortSignal }) => {
+      const got = options === undefined ? await deps.reader.read(key) : await deps.reader.read(key, options);
+      if (key === landed.key) hydrated.push(got);
+      return got;
+    },
+  });
+  const index = hoopDbSessionIndex({ db: deps.db, reader: observed, queue: deps.fanout, current: () => message,publication:deps.publication });
+  const upsert = () => {
+    hydrated = [];
+    appliedWrite = undefined;
+    return index.upsertRawPointer(message.payload as Parameters<typeof index.upsertRawPointer>[0], message.ctx, { onApplied });
+  };
   const revision = message.revision;
+  /**
+   * The digest of the manifest the last upsert call wrote, or nothing when that is not proven: upsert_session_index
+   * reported the row applied (a fenced write that only completes a pending fan-out is not a pointer write, so it is
+   * not timestamped as indexing), it hydrated this key at least once, and every hydration returned a manifest at the
+   * outcome's revision with the same digest as the manifest the outcome's message was built from. A newer revision
+   * (or new content) landing between this attempt's read and the upsert's own read, a vanished manifest, or no
+   * hydration at all: no digest. Called only for an upsert that was not skipped.
+   */
+  const provenDigest = (): { contentSha256?: string } => {
+    const digest = read?.manifest.raw.content_sha256;
+    if (appliedWrite !== true || digest === undefined || read!.manifest.revision !== revision || hydrated.length === 0) return {};
+    const same = hydrated.every((h) => h !== null && h.manifest.revision === revision && h.manifest.raw.content_sha256 === digest);
+    return same ? { contentSha256: digest } : {};
+  };
 
   // Re-key the row from `from` (another key of this identity) to this key. The row is derived, and the
   // upsert rebuilds it from this manifest. The delete and the re-insert run inside the upsert's
@@ -393,7 +436,9 @@ async function indexLocked(landed: ObjectLanded, orgId: string, scope: SessionSc
   const rekey = async (from: string, reason?: string): Promise<PointerOutcome> => {
     let moved: Awaited<ReturnType<typeof index.upsertRawPointer>>;
     try {
-      moved = await index.upsertRawPointer(message.payload as Parameters<typeof index.upsertRawPointer>[0], message.ctx, { rekeyFrom: from });
+      hydrated = [];
+      appliedWrite = undefined;
+      moved = await index.upsertRawPointer(message.payload as Parameters<typeof index.upsertRawPointer>[0], message.ctx, { rekeyFrom: from, onApplied });
     } catch (error) {
       // An erased (fenced) or guarded session: terminal. The old row (its tombstone) stays; retrying
       // would only repeat the refusal until the dead-letter queue.
@@ -409,7 +454,7 @@ async function indexLocked(landed: ObjectLanded, orgId: string, scope: SessionSc
       if (moved.reason === "publication_retired") return { status: "ignored", reason: "managed_publication_hint" };
       throw new PipelineError("pointer_move_skipped", `the session's move was not applied (${moved.reason}); retry`, true);
     }
-    return { status: "moved", scope, manifestKey: landed.key, ...(revision !== undefined ? { revision } : {}), ...(reason ? { reason } : {}), ...(read?.etag ? { etag: read.etag } : {}) };
+    return { status: "moved", scope, manifestKey: landed.key, ...(revision !== undefined ? { revision } : {}), ...provenDigest(), ...(reason ? { reason } : {}), ...(read?.etag ? { etag: read.etag } : {}) };
   };
 
   // Two live keys of one identity: the row names another key (the start date, and so `d=`, changed) and
@@ -461,11 +506,14 @@ async function indexLocked(landed: ObjectLanded, orgId: string, scope: SessionSc
     // The stored key is gone (or tombstoned): re-key the row to this one.
     return rekey(stored.manifest_key);
   }
+  const skipped = result !== undefined && result !== null && result.status === "skipped";
   return {
-    status: result && result.status === "skipped" ? "unchanged" : "indexed",
+    status: skipped ? "unchanged" : "indexed",
     scope,
     manifestKey: landed.key,
     ...(revision !== undefined ? { revision } : {}),
     ...(read.etag ? { etag: read.etag } : {}),
+    // A skipped upsert (stale or equal revision, manifest gone, erased) established nothing: no digest.
+    ...(skipped ? {} : provenDigest()),
   };
 }
