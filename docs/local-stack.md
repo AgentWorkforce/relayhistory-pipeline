@@ -882,18 +882,31 @@ reads again and indexes it; a move follows the two-live-keys rule below in both 
 write is not serialized by this lock in either mode, so a re-upload that lands after a delete's read converges
 through its own event exactly as before.
 
-### Same-upload latency digest (default off)
+### Latency correlation digest (default off)
 
 `LATENCY_DIGEST_WORKSPACE_IDS` (read by the hosted session-pipeline Lambda and by Bob Costas; no stack or install
 sets it) is a comma-separated list of workspace ids, trimmed, lowercased, empties ignored, read once when the
 consumer or handler is built. Unset or blank (the default) changes nothing. For a listed workspace only, the
-pointer stage's `pointer indexed` line and Bob Costas's `summary first ready` line also carry `content_sha256`:
-the revision's `raw.content_sha256` from the manifest each already read (no extra read), as 64 lowercase hex
-(a leading `\x` is stripped; anything else omits the field, never fails). Joined on (`content_sha256`,
-`revision`), the two lines give one upload's pointer-to-summary latency (spec: sessions latency measurement v3,
-2026-12-09). The digest is a non-secret, pseudonymous per-revision content hash, never content, a key or a path;
-`summary first ready` carries it only as this deliberate, allow-listed exception to its ids-free rule. A delete
-carries none. The logger allows the field only in that shape (`src/shared/log.ts`).
+pointer stage's `pointer indexed` line and Bob Costas's `summary first ready` line also carry `content_sha256`, the
+revision's `raw.content_sha256` as 64 lowercase hex (a leading `\x` is stripped; anything else omits the field,
+never fails). Neither service reads anything extra for it. On `pointer indexed` it is the digest of the manifest
+the pointer upsert itself wrote, and it is omitted when that is not proven: an `unchanged` outcome (a skipped
+upsert), a delete, or a manifest that changed between the stage's read and the upsert's own read.
+
+The field is a **correlation aid, not a unique upload identifier**. (`content_sha256`, `revision`) does not
+identify one upload. Two sessions that upload identical bytes reach the same digest at the same revision, even in
+one allow-listed workspace. A redelivered or reconciled event can repeat a `pointer indexed` line. The
+`summary first ready` line carries no session identity at all. A latency measurement built on it must therefore
+match on an independently unique cohort (for example, synthetic sessions whose content is unique by
+construction, with that uniqueness checked across the cohort before matching). It must reject any digest that
+matches more than one pointer or summary line, rather than pick one (spec: sessions latency measurement v3,
+2026-12-09).
+
+The digest is a non-secret, pseudonymous per-revision content hash, never content, a key or a path.
+`summary first ready` carries it only as this deliberate, allow-listed exception to its ids-free rule. The logger
+does not treat it as a generic field. `src/shared/log.ts` emits `content_sha256` only from a token that
+`src/shared/latency-digest.ts` mints for an allow-listed workspace, and only on those two events. A plain value
+passed to any log call, the token on any other event, and span attributes are all dropped.
 
 ### Pointer stage: a session with two live manifest keys
 

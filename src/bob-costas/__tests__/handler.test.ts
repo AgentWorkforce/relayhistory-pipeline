@@ -13,6 +13,7 @@ import { createModelSummarizer, modelSummarizerConfig } from "../model-summarize
 import { SessionAnalysisProviderError } from "../../session-brief/engine/transport.ts";
 import { readSummaryObject } from "../summary-objects.ts";
 import { captureLogs } from "../../shared/__tests__/golden.ts";
+import { latencyDigestWorkspacesFromEnv } from "../../shared/latency-digest.ts";
 
 const MIG = (f: string) =>
   readFileSync(join(import.meta.dir, "../../hoopdb/migrations", f), "utf8");
@@ -1317,7 +1318,7 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
       expect(firstReady(lines).map((l) => [l.kind, l.summary_path])).toEqual([["short", "dedicated"]]);
     }, 30_000);
 
-    describe("content_sha256: the deliberate exception, only for LATENCY_DIGEST_WORKSPACE_IDS (same-upload latency v3)", () => {
+    describe("content_sha256: the deliberate exception, only for LATENCY_DIGEST_WORKSPACE_IDS (latency correlation digest v3)", () => {
       // Obviously fake ids; the fixture's workspace is "w".
       const OTHER = "00000000-0000-4000-8000-00000000000b";
       const DIGEST = "c".repeat(64);
@@ -1354,15 +1355,17 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
       it("BOB_COSTAS_SHARED_READ: the dedicated line and its shared sibling's line both carry it (deps override)", async () => {
         const f = await fixture();
         const mt = { ...f.m, updated_at: UPLOADED };
-        const { lines } = await captureLogs(() => f.handler("short", { ...on, now, latencyDigestWorkspaces: new Set(["w"]) }, mt)(withUuid, recorder));
+        const { lines } = await captureLogs(() => f.handler("short", { ...on, now, latencyDigestWorkspaces: latencyDigestWorkspacesFromEnv({ [VAR]: "w" }) }, mt)(withUuid, recorder));
         expect(firstReady(lines).map((l) => [l.kind, l.summary_path, l.content_sha256])).toEqual([
           ["short", "dedicated", DIGEST],
           ["long", "shared_sibling", DIGEST],
         ]);
       }, 30_000);
 
-      it("another workspace, the variable unset or blank, or an empty override: absent, the line exactly as before", async () => {
-        for (const [value, extra] of [[OTHER, {}], [undefined, {}], ["", {}], [" , ,", {}], [`${OTHER}`, { latencyDigestWorkspaces: new Set<string>() }]] as const) {
+      it("another workspace, the variable unset or blank, an empty override, or a forged plain Set: absent, the line exactly as before", async () => {
+        const cases: [string | undefined, Record<string, unknown>][] = [[OTHER, {}], [undefined, {}], ["", {}], [" , ,", {}],
+          [OTHER, { latencyDigestWorkspaces: latencyDigestWorkspacesFromEnv({}) }], [undefined, { latencyDigestWorkspaces: new Set(["w"]) }]];
+        for (const [value, extra] of cases) {
           const f = await fixture();
           const mt = { ...f.m, updated_at: UPLOADED };
           const { lines } = await withVar(value, () => captureLogs(() => f.handler("long", { now, ...extra }, mt)(withUuid, recorder)));
@@ -1372,7 +1375,7 @@ describe("BOB_COSTAS_SHARED_READ: one session read builds both summary kinds (do
 
       it("a malformed digest is omitted, never thrown, the line otherwise unchanged; a \\x-prefixed or uppercase one is normalized", async () => {
         const { logSummaryFirstReady } = await import("../handler.ts");
-        const allow = new Set(["w"]);
+        const allow = latencyDigestWorkspacesFromEnv({ [VAR]: "w" });
         const at = (content_sha256: unknown) => ({ revision: 2, updated_at: UPLOADED, raw: { content_sha256 } }) as never;
         const bad: unknown[] = ["z".repeat(64), "c".repeat(63), "c".repeat(65), "", "\\x", `0x${"c".repeat(64)}`, ` ${"c".repeat(64)}`, 42, null, undefined];
         for (const digest of bad) {

@@ -26,7 +26,7 @@ import type pg from "pg";
 import type { HoopDb } from "../shared/db.ts";
 import { ctxOf } from "../shared/enrich.ts";
 import { log } from "../shared/log.ts";
-import { latencyDigestField, latencyDigestWorkspacesFromEnv } from "../shared/latency-digest.ts";
+import { latencyDigestField, latencyDigestWorkspacesFromEnv, type LatencyDigestAllowList } from "../shared/latency-digest.ts";
 import { assertReaderScrubMarker } from "../../packages/pipeline/src/lib/scrub-engine/reader-policy.ts";
 import { canonicalManifestIdentity } from "../shared/manifest-identity.ts";
 import type { DigestInputTruncation, SessionDigest, Summarizer } from "./summarizer.ts";
@@ -91,11 +91,11 @@ export interface BobCostasDeps {
   /** The delivery's lease budget (WORKER_LEASE_SECONDS, default 300 s), counted from the delivery's start. */
   leaseMs?: number;
   /**
-   * LATENCY_DIGEST_WORKSPACE_IDS (shared/latency-digest.ts; lowercase workspace ids): "summary first ready" carries
-   * `content_sha256` for these workspaces only. undefined reads the environment when the handler is built; empty
-   * (the default): never.
+   * LATENCY_DIGEST_WORKSPACE_IDS (shared/latency-digest.ts latencyDigestWorkspacesFromEnv): "summary first ready"
+   * carries `content_sha256` for these workspaces only. undefined reads the environment when the handler is built;
+   * empty (the default): never.
    */
-  latencyDigestWorkspaces?: ReadonlySet<string>;
+  latencyDigestWorkspaces?: LatencyDigestAllowList;
 }
 
 /** Where Bob Costas publishes the bounded, scrubbed short summary for search (G6). */
@@ -519,10 +519,13 @@ function firstReadyForRevision(row: PointerRow | undefined, m: ManifestV1): bool
  *
  * One deliberate exception to "numbers, codes and enums only" (spec: sessions latency measurement v3,
  * 2026-12-09): for a workspace in LATENCY_DIGEST_WORKSPACE_IDS (`digestWorkspaces`) only, the line also carries
- * `content_sha256`, the revision's `raw.content_sha256` (64 lowercase hex; omitted when malformed), so it joins
- * the pointer stage's "pointer indexed" line on (content_sha256, revision) for a same-upload latency. It is a
- * non-secret, pseudonymous per-revision content digest, never content, a key or an id. With the variable unset
- * (the default) or for any other workspace, the line is exactly as above. Exported for tests.
+ * `content_sha256`, the revision's `raw.content_sha256` (64 lowercase hex; omitted when malformed), as a latency
+ * correlation aid with the pointer stage's "pointer indexed" line. It is NOT a unique upload identifier: two
+ * sessions with identical bytes share it at the same revision, and this line carries no session identity, so a
+ * measurement must match on an independently unique cohort and reject ambiguous or repeated matches. It is a
+ * non-secret, pseudonymous per-revision content digest, never content, a key or an id; log.ts emits it only from
+ * the latency-digest token on this event. With the variable unset (the default) or for any other workspace, the
+ * line is exactly as above. Exported for tests.
  */
 export function logSummaryFirstReady(
   kind: SummaryKind,
@@ -530,7 +533,7 @@ export function logSummaryFirstReady(
   path: SummaryPath,
   readyAt: Date,
   workspaceId: string,
-  digestWorkspaces: ReadonlySet<string> | undefined,
+  digestWorkspaces: LatencyDigestAllowList | undefined,
 ): void {
   const upload = uploadTimestamp(m);
   const readyMs = readyAt.getTime();
@@ -566,7 +569,7 @@ interface PublishTarget {
   /** A shared-read sibling only: the time its publish must end by (publishSibling). */
   until?: SiblingDeadline;
   /** LATENCY_DIGEST_WORKSPACE_IDS as read when the handler was built (logSummaryFirstReady). */
-  digestWorkspaces?: ReadonlySet<string>;
+  digestWorkspaces?: LatencyDigestAllowList;
 }
 
 const siblingDeadlinePassed = () =>

@@ -1730,7 +1730,7 @@ describe("latency fields (s3_event_age_ms, event_age_ms, queue_origin) on the po
     for (const secret of [messageId, key, AT, String(T0 + 1_000), "oldest_event_time", "requeued"]) expect(text).not.toContain(secret);
   });
 
-  describe("content_sha256 on pointer indexed (LATENCY_DIGEST_WORKSPACE_IDS, same-upload latency v3)", () => {
+  describe("content_sha256 on pointer indexed (LATENCY_DIGEST_WORKSPACE_IDS, latency correlation digest v3)", () => {
     // Obviously fake workspace ids; the fixture's own workspace is scope.workspaceId ("ws_1").
     const OTHER = "00000000-0000-4000-8000-00000000000a";
     const allow = (value: string | undefined) => latencyDigestWorkspacesFromEnv(value === undefined ? {} : { LATENCY_DIGEST_WORKSPACE_IDS: value });
@@ -1759,9 +1759,10 @@ describe("latency fields (s3_event_age_ms, event_age_ms, queue_origin) on the po
     test("a workspace not in the list, the variable unset or blank, or no set at all: absent, the line exactly as before", async () => {
       const key = await one();
       const { deps } = consumer(() => [key], () => T0 + 5_000);
-      const cases: (ReadonlySet<string> | undefined)[] = [allow(OTHER), allow(undefined), allow(""), allow(" , ,"), undefined];
+      // A plain Set naming the workspace is not an allow-list (latency-digest.ts): it fails closed too.
+      const cases: unknown[] = [allow(OTHER), allow(undefined), allow(""), allow(" , ,"), new Set([scope.workspaceId]), undefined];
       for (const [i, set] of cases.entries()) {
-        const line = await pointerLine(set === undefined ? deps : { ...deps, latencyDigestWorkspaces: set }, key, `1${i}`);
+        const line = await pointerLine(set === undefined ? deps : { ...deps, latencyDigestWorkspaces: set as never }, key, `1${i}`);
         expect("content_sha256" in line).toBe(false);
         expect(keysOf(line)).toEqual([...POINTER_KEYS, ...LAG].sort());
       }
@@ -1802,6 +1803,21 @@ describe("latency fields (s3_event_age_ms, event_age_ms, queue_origin) on the po
       expect("content_sha256" in line!).toBe(false);
     });
 
+    test("a correlation aid, not a unique upload id: two sessions uploading identical bytes at revision 1 share (content_sha256, revision)", async () => {
+      // The ambiguity the measurement contract must reject (docs/local-stack.md "Latency correlation digest").
+      const records = [event("r1", "1", Date.parse("2026-11-01T10:00:01Z"), "identical bytes")];
+      const a = await writeSession("srv_bb", records, 1, { physicalSessionId: "sess_dup_a" });
+      const b = await writeSession("srv_bb", records, 1, { physicalSessionId: "sess_dup_b" });
+      expect(a).not.toBe(b);
+      const { deps } = consumer(() => [a, b], () => T0 + 5_000);
+      const listed = { ...deps, latencyDigestWorkspaces: allow(scope.workspaceId) };
+      const lines = pointers(await captured(() => processBatch([msg("m1", put(a, "50"), T0 + 2_000), msg("m2", put(b, "51"), T0 + 2_000)], listed)));
+      expect(lines.map((l) => l.session_id).sort()).toEqual(["sess_dup_a", "sess_dup_b"]);
+      expect(lines.map((l) => l.revision)).toEqual([1, 1]);
+      expect(lines[0]!.content_sha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(lines[1]!.content_sha256).toBe(lines[0]!.content_sha256);
+    });
+
     test("the Lambda reads LATENCY_DIGEST_WORKSPACE_IDS once into the consumer deps; unset or blank: no field", async () => {
       const base = {
         AWS_REGION: "us-east-1", PIPELINE_RAW_S3_BUCKET: "b", PIPELINE_KEY_PREFIX: "96bulls", PIPELINE_ORG_FROM_PREFIX: "true",
@@ -1810,10 +1826,10 @@ describe("latency fields (s3_event_age_ms, event_age_ms, queue_origin) on the po
       const secret = JSON.stringify({ hoopdb_url: "postgresql://synthetic.invalid/fixture", clickhouse: { url: "http://127.0.0.1:1", user: "u", password: "p", database: "d" } });
       for (const [value, expected] of [[undefined, undefined], ["", undefined], [" , ", undefined], [` ${OTHER.toUpperCase()} ,`, [OTHER]]] as const) {
         const env = lambdaEnv({ ...base, ...(value === undefined ? {} : { LATENCY_DIGEST_WORKSPACE_IDS: value }) });
-        expect(env.latencyDigestWorkspaces === undefined ? undefined : [...env.latencyDigestWorkspaces]).toEqual(expected === undefined ? undefined : [...expected]);
+        expect(env.latencyDigestWorkspaces?.ids()).toEqual(expected === undefined ? undefined : [...expected]);
         const rt = runtimeFromSecret(env, secret, "synthetic-generation");
         try {
-          expect(rt.deps.latencyDigestWorkspaces === undefined ? undefined : [...rt.deps.latencyDigestWorkspaces]).toEqual(expected === undefined ? undefined : [...expected]);
+          expect(rt.deps.latencyDigestWorkspaces?.ids()).toEqual(expected === undefined ? undefined : [...expected]);
         } finally {
           await (rt.deps.pointer.db as unknown as { end(): Promise<void> }).end();
         }

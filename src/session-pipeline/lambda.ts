@@ -113,7 +113,7 @@ import { validateAdapterEnv } from "@rhc/adapters/registry.ts";
 import {runSemanticCopyTick,semanticFailureReason} from "../search-features/semantic-copy-job.ts";
 import {semanticReadonlyPool,semanticFeatureReader,semanticMetadataPool} from "../search-features/semantic-copy-source-pool.ts";
 import {assertNoNeonEdge,neonExitProfile} from "../shared/neon-exit.ts";
-import { latencyDigestWorkspacesFromEnv } from "../shared/latency-digest.ts";
+import { latencyDigestWorkspacesFromEnv, type LatencyDigestAllowList } from "../shared/latency-digest.ts";
 import { MESSAGE_ORIGIN_LABELS_VAR, messageOriginLabelsEnabled } from "../../packages/pipeline/src/lib/pipeline/message-origin.ts";
 
 interface PipelineSecret {
@@ -194,7 +194,7 @@ export interface LambdaEnv {
    * LATENCY_DIGEST_WORKSPACE_IDS (shared/latency-digest.ts): "pointer indexed" carries `content_sha256` for these
    * workspaces only. Absent (default: unset, blank or no ids): never.
    */
-  latencyDigestWorkspaces?: ReadonlySet<string>;
+  latencyDigestWorkspaces?: LatencyDigestAllowList;
 }
 
 /**

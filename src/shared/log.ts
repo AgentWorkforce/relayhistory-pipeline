@@ -5,6 +5,7 @@
  * at the only place a service writes a log line.
  */
 import { scrubTextForLog as scrubText } from "@rhc/lib/scrub-engine/index.ts";
+import { LATENCY_DIGEST_EVENTS, LatencyDigestToken } from "./latency-digest.ts";
 
 /** The analytics sink's operator counters (never analytics events themselves). */
 const ANALYTICS_COUNTER_FIELDS = [
@@ -137,10 +138,8 @@ export const ALLOWED_LOG_FIELDS = new Set([
   // The session pipeline consumer's pass lines (session-pipeline/consumer.ts): latency as bounded counts
   // (QUEUE_LATENCY_FIELDS) and where the messages came from (QUEUE_ORIGIN_VALUES).
   ...QUEUE_LATENCY_FIELDS, "queue_origin",
-  // The same-upload latency join key on "pointer indexed" and "summary first ready" (shared/latency-digest.ts): the
-  // revision's raw content digest, only for LATENCY_DIGEST_WORKSPACE_IDS workspaces (the callers gate it); 64
-  // lowercase hex only (CONTENT_SHA256_SHAPE), anything else dropped.
-  "content_sha256",
+  // NOT here: `content_sha256` (the latency correlation digest). It is not a generic field: logLine emits it only
+  // from a LatencyDigestToken on LATENCY_DIGEST_EVENTS (latencyDigestFieldFor below), and spans never carry it.
 ]);
 
 /**
@@ -230,11 +229,13 @@ export const CLIENT_VERSION_SHAPE = /^[0-9]{1,5}(?:\.[0-9]{1,5}){1,3}(?:-[0-9A-Z
 export const LOG_TAG_SHAPE = /^[0-9a-f]{8}$/;
 /** `content_sha256`: a raw content digest, 64 lowercase hex (shared/latency-digest.ts normalizeContentSha256). */
 export const CONTENT_SHA256_SHAPE = /^[0-9a-f]{64}$/;
+/** The gated latency correlation field (shared/latency-digest.ts): never in ALLOWED_LOG_FIELDS. */
+export const LATENCY_DIGEST_FIELD = "content_sha256";
 /** `error_frame`: a function name only (db-error-class.ts FRAME_NAME, pinned equal); never a path, line or text. */
 export const FRAME_NAME_SHAPE = /^(?=.{1,64}$)[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*){0,3}$/;
 /** Boolean fields: emitted only when the value is `true` or `false` (else dropped), so they can never carry text or an id. */
 export const BOOLEAN_FIELDS: ReadonlySet<string> = new Set(["same_origin"]);
-const SHAPED_FIELDS: ReadonlyMap<string, RegExp> = new Map([["client_version", CLIENT_VERSION_SHAPE], ["receipt_tag", LOG_TAG_SHAPE], ["attempt_tag", LOG_TAG_SHAPE], ["error_frame", FRAME_NAME_SHAPE], ["content_sha256", CONTENT_SHA256_SHAPE]]);
+const SHAPED_FIELDS: ReadonlyMap<string, RegExp> = new Map([["client_version", CLIENT_VERSION_SHAPE], ["receipt_tag", LOG_TAG_SHAPE], ["attempt_tag", LOG_TAG_SHAPE], ["error_frame", FRAME_NAME_SHAPE]]);
 
 /**
  * The one field rule shared by log lines (logLine/emit) and span attributes (telemetry.ts
@@ -261,10 +262,21 @@ const service = process.env.OTEL_SERVICE_NAME ?? "96bulls";
 const deployment = process.env.DEPLOYMENT ?? "selfhost";
 const deploymentId = process.env.DEPLOYMENT_ID ?? "local";
 
-function filter(fields: Record<string, unknown>): Record<string, unknown> {
+/**
+ * `content_sha256` for one log line, or undefined to drop it: only a genuine LatencyDigestToken (minted by
+ * latency-digest.ts latencyDigestField for an allow-listed workspace) on one of LATENCY_DIGEST_EVENTS, and only as
+ * 64 lowercase hex the scrubber leaves unchanged. A plain string, a forged object or any other event fails closed.
+ */
+export function latencyDigestFieldFor(message: string, value: unknown): string | undefined {
+  if (!LATENCY_DIGEST_EVENTS.has(message)) return undefined;
+  const hex = LatencyDigestToken.hexOf(value);
+  return hex !== undefined && CONTENT_SHA256_SHAPE.test(hex) && scrubText(hex) === hex ? hex : undefined;
+}
+
+function filter(message: string, fields: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(fields)) {
-    const safe = sanitizeLogField(k, v);
+    const safe = k === LATENCY_DIGEST_FIELD ? latencyDigestFieldFor(message, v) : sanitizeLogField(k, v);
     if (safe !== undefined) out[k] = safe;
   }
   return out;
@@ -279,7 +291,7 @@ export function logLine(level: Level, message: string, fields: Record<string, un
     deployment,
     deployment_id: deploymentId,
     message: scrubText(message).slice(0, 200),
-    ...filter(fields),
+    ...filter(message, fields),
   });
 }
 
