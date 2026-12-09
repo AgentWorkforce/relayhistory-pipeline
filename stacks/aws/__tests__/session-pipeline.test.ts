@@ -545,9 +545,12 @@ describe("session pipeline: deploy plan contract", () => {
   const withSearchJobs=[...all,...SESSION_SEARCH_JOBS_RESOURCES];
   it("search jobs and evidence catch-up are default-off, bounded, and use a dormant one-minute rule",()=>{
     const off=envOf({});
-    expect(off).toMatchObject({SEARCH_JOBS_ENABLED:"0",SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED:"false"});
-    expect(Object.hasOwn(off,"SEARCH_JOBS_CLAIM")).toBe(false);
-    expect(Object.hasOwn(off,"SEARCH_JOBS_EVIDENCE_CATCH_UP_LIMIT")).toBe(false);
+    for(const k of ["SEARCH_JOBS_ENABLED","SEARCH_JOBS_CLAIM","SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED","SEARCH_JOBS_EVIDENCE_CATCH_UP_LIMIT"])
+      expect(Object.hasOwn(off,k)).toBe(false);
+    const declaredOff=envOf({searchJobs:{enabled:false}});
+    expect(declaredOff).toMatchObject({SEARCH_JOBS_ENABLED:"0",SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED:"false"});
+    expect(Object.hasOwn(declaredOff,"SEARCH_JOBS_CLAIM")).toBe(false);
+    expect(Object.hasOwn(declaredOff,"SEARCH_JOBS_EVIDENCE_CATCH_UP_LIMIT")).toBe(false);
     expect(searchJobsScheduleProps({names:p,functionArn:"fn",p:{},tags:{}})).toEqual({name:p.searchJobsRule,description:"96bulls bounded search-job evidence catch-up and drain",scheduleExpression:"rate(1 minute)",state:"DISABLED",targets:[{Id:"session-pipeline",Arn:"fn",Input:JSON.stringify({searchJobs:true})}],tags:{}});
     const on={searchIndex:true,searchJobs:{enabled:true,claim:7,evidenceCatchUp:true,evidenceCatchUpLimit:50},schedules:{searchJobs:true as const}};
     expect(refusedBy(on)).toBe("");
