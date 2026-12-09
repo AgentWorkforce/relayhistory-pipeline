@@ -127,10 +127,11 @@ export function homeRecheckingStore(store: ObjectStore, recheck: () => Promise<v
   };
   return {
     backend: store.backend,
-    head: (key) => store.head(key),
+    // Reads pass through with their options (an abort signal: the caller's timeout), unchecked.
+    head: (key, options) => store.head(key, options),
     get: (key, range) => store.get(key, range),
-    getObject: (key, range) => store.getObject(key, range),
-    list: (prefix, cursor) => store.list(prefix, cursor),
+    getObject: (key, range, options) => store.getObject(key, range, options),
+    list: (prefix, cursor, options) => store.list(prefix, cursor, options),
     presignGet: (key, ttl) => store.presignGet(key, ttl),
     put: async (key, body, putOpts) => { await gate(key); return store.put(key, body, putOpts); },
     delete: async (key) => { await gate(key); return store.delete(key); },
