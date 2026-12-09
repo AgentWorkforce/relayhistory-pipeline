@@ -146,3 +146,23 @@ export type ExactWorkGroupV2 = z.infer<typeof exactWorkGroupV2Schema>;
 export type SemanticWorkGroupV2 = z.infer<typeof semanticWorkGroupV2Schema>;
 export type RecordedSummaryEvidence = z.infer<typeof recordedSummaryEvidenceSchema>;
 export type WorkGroupsClientPage = z.infer<typeof workGroupsClientPageSchema>;
+
+// Server-internal cursor binding for contract 2: the same fields as v1 with the v2 contract literal, so a v1 cursor
+// never continues a v2 traversal (or the reverse).
+const cursorBindingV2Schema = z.strictObject({
+  contract: z.literal(WORK_GROUPS_CONTRACT_V2),
+  organization: id,
+  workspace: id,
+  viewer: id,
+  scope: id,
+  authorizationRevision: id,
+  query: id,
+  snapshotId: id,
+  asOf: time,
+});
+export type WorkGroupCursorBindingV2 = z.infer<typeof cursorBindingV2Schema>;
+
+export function matchesWorkGroupCursorBindingV2(saved: WorkGroupCursorBindingV2, current: WorkGroupCursorBindingV2): boolean {
+  return cursorBindingV2Schema.safeParse(saved).success && cursorBindingV2Schema.safeParse(current).success &&
+    cursorBindingV2Schema.keyof().options.every(key => saved[key] === current[key]);
+}

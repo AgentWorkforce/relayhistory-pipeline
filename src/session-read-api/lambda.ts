@@ -106,12 +106,12 @@ import {
   coordinationOverlapsEnabled, exactTrueFlag, parseCompleteSince, parseFactsBackend, parseSummarySearchBackend, readApiRouteEnabled,
   type SummarySearchBackendKind,
   READ_API_BRIEF_SUMMARY_ENABLED, READ_API_COORDINATION_ADVISORIES_ENABLED, READ_API_COORDINATION_OVERLAPS_BACKEND, READ_API_COORDINATION_OVERLAPS_ENABLED,
-  READ_API_LIST_READINESS_ENABLED, READ_API_LIST_SHORT_SUMMARY_ENABLED, READ_API_RELAYFACTS_ENABLED, READ_API_SESSION_INTEL_ENABLED, READ_API_SESSION_SOURCES_ENABLED, READ_API_SUMMARY_SEARCH_ENABLED, READ_API_WORK_GROUPS_ENABLED,
+  READ_API_LIST_READINESS_ENABLED, READ_API_LIST_SHORT_SUMMARY_ENABLED, READ_API_RELAYFACTS_ENABLED, READ_API_SESSION_INTEL_ENABLED, READ_API_SESSION_SOURCES_ENABLED, READ_API_SUMMARY_SEARCH_ENABLED, READ_API_WORK_GROUPS_ENABLED, READ_API_WORK_GROUPS_V2_ENABLED,
   READ_API_DIGEST_BACKEND, READ_API_OUTPUT_BACKEND, READ_API_ADVISORY_PRIORITY_ENABLED, READ_API_ADVISORY_INSTANCE_ENABLED,
   READ_API_SESSION_PARTIAL_RETRYABLE, sessionPartialRetryableFlag,
 } from "./config.ts";
 import { sqlSessionIntel } from "./session-intel-workspace.ts";
-import { sqlWorkGroups } from "./work-groups.ts";
+import { sqlWorkGroups, sqlWorkGroupsV2 } from "./work-groups.ts";
 import { parseAdvisoryNotifyRows, READ_API_ADVISORY_NOTIFY_ROWS } from "./advisory-priority.ts";
 import { poolTenantRunner, sqlLiveness, sqlOperatorErased, type SqlQuery } from "./liveness.ts";
 import { ERASE_FENCE_FLAG, eraseRuntimeFlag } from "../session-erase/flags.ts";
@@ -821,6 +821,8 @@ export async function readApiDepsFromSecret(secretText: string, env: NodeJS.Proc
       enabled: true as const,
       source: sqlWorkGroups(poolTenantRunner(pool as never)),
       cursorKey: secret.work_groups_cursor_key,
+      ...(exactTrueFlag(env[READ_API_WORK_GROUPS_V2_ENABLED])
+        ? { v2: { enabled: true as const, source: sqlWorkGroupsV2(poolTenantRunner(pool as never)) } } : {}),
     } } : {}),
     ...(authConfig.selfIssued ? { selfIssued: { ...authConfig.selfIssued, store: sqlTokenStore(pool as never) } } : {}),
     ...(corsAllowedOrigins?.size ? { corsAllowedOrigins } : {}),

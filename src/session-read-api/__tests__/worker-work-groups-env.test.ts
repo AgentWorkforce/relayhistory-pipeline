@@ -15,4 +15,15 @@ describe("read Worker work-groups env", () => {
     expect(typeof deps.workGroups?.source.page).toBe("function");
     expect(workerWorkGroupsDeps({ READ_API_WORK_GROUPS_ENABLED: "true" }, run).workGroups?.cursorKey).toBeUndefined();
   });
+
+  test("contract 2 wires only with an exact true v2 flag on an enabled route", () => {
+    expect(workerWorkGroupsDeps({ READ_API_WORK_GROUPS_ENABLED: "true" }, run).workGroups).not.toHaveProperty("v2");
+    for (const value of [undefined, "", "1", "TRUE", " true"])
+      expect(workerWorkGroupsDeps({ READ_API_WORK_GROUPS_ENABLED: "true", READ_API_WORK_GROUPS_V2_ENABLED: value }, run).workGroups)
+        .not.toHaveProperty("v2");
+    expect(workerWorkGroupsDeps({ READ_API_WORK_GROUPS_V2_ENABLED: "true" }, run)).toEqual({});
+    const v2 = workerWorkGroupsDeps({ READ_API_WORK_GROUPS_ENABLED: "true", READ_API_WORK_GROUPS_V2_ENABLED: "true" }, run).workGroups?.v2;
+    expect(v2?.enabled).toBe(true);
+    expect(typeof v2?.source.page).toBe("function");
+  });
 });

@@ -10,12 +10,21 @@ import {
   workGroupsPageSchema,
   type WorkGroupCursorBinding,
 } from "../shared/work-groups/index.ts";
+import {
+  WORK_GROUPS_CONTRACT_V2,
+  matchesWorkGroupCursorBindingV2,
+  workGroupsPageV2Schema,
+  type WorkGroupCursorBindingV2,
+  type WorkGroupV2,
+  type WorkGroupsPageV2,
+} from "../shared/work-groups/v2.ts";
 import type { SqlQuery, TenantRunner } from "./liveness.ts";
 
 export const WORK_GROUPS_PAGE_SIZE = 50;
 export const WORK_GROUPS_CURSOR_TTL_MS = 15 * 60 * 1000;
 export const WORK_GROUPS_CURSOR_MAX_CHARS = 2_048;
 export const WORK_GROUPS_READER_SIGNATURE = "sessions.work_groups_page_v1(text,text,text,text,text,integer)";
+export const WORK_GROUPS_V2_READER_SIGNATURE = "sessions.work_groups_page_v2(text,text,text,text,text,integer)";
 
 export interface StoredWorkGroupsPage {
   snapshotId: string;
@@ -85,6 +94,14 @@ export interface WorkGroupsCursor {
   expiresAt: number;
 }
 
+/** Contract 2 continuation: its own version, prefix and binding contract, so it never decodes as a v1 cursor. */
+export interface WorkGroupsCursorV2 {
+  v: 2;
+  binding: WorkGroupCursorBindingV2;
+  position: string;
+  expiresAt: number;
+}
+
 export class WorkGroupsCursorError extends Error {
   constructor(readonly reason: "invalid" | "expired" | "stale") {
     super(`work groups cursor: ${reason}`);
@@ -101,6 +118,7 @@ export class WorkGroupsNotConfigured extends Error {
 
 const encoder = new TextEncoder();
 const PREFIX = "wg1.";
+const PREFIX_V2 = "wg2.";
 const b64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString("base64url");
 const unb64 = (text: string): Uint8Array => {
   const bytes = new Uint8Array(Buffer.from(text, "base64url"));
@@ -131,32 +149,48 @@ function equal(left: Uint8Array, right: Uint8Array): boolean {
   return difference === 0;
 }
 
-function cursorShape(value: unknown): value is WorkGroupsCursor {
+function cursorShape(value: unknown, version: 1 | 2 = 1): value is WorkGroupsCursor {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const c = value as Partial<WorkGroupsCursor>;
-  return c.v === 1 && typeof c.position === "string" && c.position.length > 0 && c.position.length <= 512 &&
+  const c = value as Partial<WorkGroupsCursor | WorkGroupsCursorV2>;
+  return c.v === version && typeof c.position === "string" && c.position.length > 0 && c.position.length <= 512 &&
     typeof c.expiresAt === "number" && Number.isSafeInteger(c.expiresAt) && c.expiresAt > 0 &&
     !!c.binding && typeof c.binding === "object";
 }
 
 export async function encodeWorkGroupsCursor(cursor: WorkGroupsCursor, key: string): Promise<string> {
+  return encodeCursor(cursor, key, PREFIX);
+}
+
+export async function encodeWorkGroupsCursorV2(cursor: WorkGroupsCursorV2, key: string): Promise<string> {
+  return encodeCursor(cursor, key, PREFIX_V2);
+}
+
+async function encodeCursor(cursor: WorkGroupsCursor | WorkGroupsCursorV2, key: string, prefix: string): Promise<string> {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const encrypted = new Uint8Array(await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv, additionalData: encoder.encode(PREFIX) },
+    { name: "AES-GCM", iv, additionalData: encoder.encode(prefix) },
     await encryptionKey(key),
     encoder.encode(JSON.stringify(cursor)),
   ));
   const body = `${b64(iv)}.${b64(encrypted)}`;
-  const value = `${PREFIX}${body}.${b64(await signature(body, key))}`;
+  const value = `${prefix}${body}.${b64(await signature(body, key))}`;
   if (value.length > WORK_GROUPS_CURSOR_MAX_CHARS) throw new WorkGroupsCursorError("invalid");
   return value;
 }
 
 export async function decodeWorkGroupsCursor(raw: string, key: string, now: number): Promise<WorkGroupsCursor> {
-  if (raw.length < PREFIX.length + 3 || raw.length > WORK_GROUPS_CURSOR_MAX_CHARS || !/^[\x21-\x7e]+$/u.test(raw))
+  return decodeCursor(raw, key, now, PREFIX, 1);
+}
+
+export async function decodeWorkGroupsCursorV2(raw: string, key: string, now: number): Promise<WorkGroupsCursorV2> {
+  return (await decodeCursor(raw, key, now, PREFIX_V2, 2)) as unknown as WorkGroupsCursorV2;
+}
+
+async function decodeCursor(raw: string, key: string, now: number, prefix: string, version: 1 | 2): Promise<WorkGroupsCursor> {
+  if (raw.length < prefix.length + 3 || raw.length > WORK_GROUPS_CURSOR_MAX_CHARS || !/^[\x21-\x7e]+$/u.test(raw))
     throw new WorkGroupsCursorError("invalid");
-  const parts = raw.slice(PREFIX.length).split(".");
-  if (!raw.startsWith(PREFIX) || parts.length !== 3) throw new WorkGroupsCursorError("invalid");
+  const parts = raw.slice(prefix.length).split(".");
+  if (!raw.startsWith(prefix) || parts.length !== 3) throw new WorkGroupsCursorError("invalid");
   const [ivText, encryptedText, signed] = parts as [string, string, string];
   const body = `${ivText}.${encryptedText}`;
   let parsed: unknown;
@@ -167,7 +201,7 @@ export async function decodeWorkGroupsCursor(raw: string, key: string, now: numb
     const iv = unb64(ivText);
     if (iv.length !== 12) throw new WorkGroupsCursorError("invalid");
     const plaintext = await crypto.subtle.decrypt(
-      { name: "AES-GCM", iv, additionalData: encoder.encode(PREFIX) },
+      { name: "AES-GCM", iv, additionalData: encoder.encode(prefix) },
       await encryptionKey(key),
       unb64(encryptedText),
     );
@@ -175,7 +209,7 @@ export async function decodeWorkGroupsCursor(raw: string, key: string, now: numb
   } catch {
     throw new WorkGroupsCursorError("invalid");
   }
-  if (!cursorShape(parsed)) throw new WorkGroupsCursorError("invalid");
+  if (!cursorShape(parsed, version)) throw new WorkGroupsCursorError("invalid");
   if (parsed.expiresAt <= now) throw new WorkGroupsCursorError("expired");
   return parsed;
 }
@@ -235,6 +269,112 @@ export async function workGroupsView(args: WorkGroupsViewArgs): Promise<WorkGrou
     snapshotId: stored.snapshotId,
     asOf: stored.asOf,
     sourceCoverage: stored.sourceCoverage,
+    groups: stored.groups,
+    nextCursor,
+  });
+}
+
+export interface StoredWorkGroupsPageV2 {
+  snapshotId: string;
+  asOf: string;
+  authorizationRevision: string;
+  sourceCoverage: WorkGroupsPageV2["sourceCoverage"];
+  groups: WorkGroupV2[];
+  hasMore: boolean;
+  labelsState: "on" | "off";
+}
+
+export interface WorkGroupsV2Source {
+  /** Null means the v2 reader is not installed or no frozen snapshot exists. */
+  page(args: Parameters<WorkGroupsSource["page"]>[0]): Promise<StoredWorkGroupsPageV2 | null>;
+}
+
+const PAGE_V2_SQL = `SELECT snapshot_id,as_of,authorization_revision,source_coverage,groups,has_more,labels_state
+  FROM sessions.work_groups_page_v2($1,$2,$3,$4,$5,$6)`;
+
+/**
+ * Read-only SQL adapter for contract 2 (20261208013000). The definer reader filters by the current viewer before
+ * counts, omits any semantic group the viewer cannot see whole, and attaches a label only for the viewer's exact
+ * visible audience.
+ */
+export function sqlWorkGroupsV2(read: TenantRunner): WorkGroupsV2Source {
+  return {
+    page: (args) => read(args.orgId, args.workspaceId, async (q: SqlQuery) => {
+      const installed = await q.query<{ installed: boolean }>(INSTALLED_SQL, [WORK_GROUPS_V2_READER_SIGNATURE]);
+      if (!installed.rows[0]?.installed) return null;
+      const { rows } = await q.query<Record<string, unknown>>(PAGE_V2_SQL, [
+        args.orgId,
+        args.workspaceId,
+        args.viewer,
+        args.snapshotId ?? null,
+        args.afterGroupId ?? null,
+        args.limit,
+      ]);
+      const row = rows[0];
+      if (!row?.snapshot_id) return null;
+      const sourceCoverage = json(row.source_coverage);
+      const groups = json(row.groups);
+      const authorizationRevision = String(row.authorization_revision ?? "");
+      if (!Array.isArray(sourceCoverage) || !Array.isArray(groups) || authorizationRevision.length === 0 ||
+          authorizationRevision.length > 2_048 || (row.labels_state !== "on" && row.labels_state !== "off"))
+        throw new Error("work_groups_reader_invalid");
+      return {
+        snapshotId: String(row.snapshot_id),
+        asOf: iso(row.as_of),
+        authorizationRevision,
+        sourceCoverage: sourceCoverage as WorkGroupsPageV2["sourceCoverage"],
+        groups: groups as WorkGroupV2[],
+        hasMore: row.has_more === true,
+        labelsState: row.labels_state,
+      };
+    }),
+  };
+}
+
+/** Builds a schema-checked contract-2 page: the v1 traversal rules with a v2-bound cursor. */
+export async function workGroupsV2View(args: Omit<WorkGroupsViewArgs, "source"> & { source: WorkGroupsV2Source }): Promise<WorkGroupsPageV2> {
+  if (!args.cursorKey || encoder.encode(args.cursorKey).length < 32) throw new WorkGroupsNotConfigured();
+  const saved = args.cursor ? await decodeWorkGroupsCursorV2(args.cursor, args.cursorKey, args.now) : undefined;
+  const stored = await args.source.page({
+    orgId: args.orgId,
+    workspaceId: args.workspaceId,
+    viewer: args.viewer,
+    ...(saved ? { snapshotId: saved.binding.snapshotId, afterGroupId: saved.position } : {}),
+    limit: WORK_GROUPS_PAGE_SIZE,
+  });
+  if (!stored) {
+    if (saved) throw new WorkGroupsCursorError("stale");
+    throw new WorkGroupsNotConfigured();
+  }
+  const binding: WorkGroupCursorBindingV2 = {
+    contract: WORK_GROUPS_CONTRACT_V2,
+    organization: args.orgId,
+    workspace: args.workspaceId,
+    viewer: args.viewer,
+    scope: args.scope,
+    authorizationRevision: stored.authorizationRevision,
+    query: `limit=${WORK_GROUPS_PAGE_SIZE}`,
+    snapshotId: stored.snapshotId,
+    asOf: stored.asOf,
+  };
+  if (saved && !matchesWorkGroupCursorBindingV2(saved.binding, binding)) throw new WorkGroupsCursorError("stale");
+  const last = stored.groups.at(-1)?.id;
+  if (stored.hasMore && !last) throw new Error("work_groups_reader_invalid");
+  const nextCursor = stored.hasMore
+    ? await encodeWorkGroupsCursorV2({
+        v: 2,
+        binding,
+        position: last!,
+        expiresAt: args.now + (args.cursorTtlMs ?? WORK_GROUPS_CURSOR_TTL_MS),
+      }, args.cursorKey)
+    : null;
+  return workGroupsPageV2Schema.parse({
+    contract: WORK_GROUPS_CONTRACT_V2,
+    workspace: args.workspaceId,
+    snapshotId: stored.snapshotId,
+    asOf: stored.asOf,
+    sourceCoverage: stored.sourceCoverage,
+    labels: { state: stored.labelsState },
     groups: stored.groups,
     nextCursor,
   });

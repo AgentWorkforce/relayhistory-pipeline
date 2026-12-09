@@ -45,6 +45,12 @@ export const READ_API_ADVISORY_INSTANCE_ENABLED = "READ_API_ADVISORY_INSTANCE_EN
 export const READ_API_SESSION_INTEL_ENABLED = "READ_API_SESSION_INTEL_ENABLED";
 /** Exactly "true": GET /v1/session-intel/work-groups; anything else = 501 `work_groups_disabled`. */
 export const READ_API_WORK_GROUPS_ENABLED = "READ_API_WORK_GROUPS_ENABLED";
+/**
+ * Exactly "true" (with READ_API_WORK_GROUPS_ENABLED): the work-groups route also serves `?contract=2` from
+ * sessions.work_groups_page_v2 (20261208013000). Anything else: `contract` stays an unknown parameter (501
+ * `param_contract`), exactly as before, and clients fall back to v1.
+ */
+export const READ_API_WORK_GROUPS_V2_ENABLED = "READ_API_WORK_GROUPS_V2_ENABLED";
 
 /**
  * READ_API_OUTPUT_BACKEND / READ_API_DIGEST_BACKEND: unset or "" = "clickhouse" (the default,

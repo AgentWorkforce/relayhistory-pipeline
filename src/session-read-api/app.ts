@@ -112,8 +112,10 @@ import { SessionIntelUnsupported, workspaceView, type SessionIntelSource } from 
 import {
   WorkGroupsCursorError,
   WorkGroupsNotConfigured,
+  workGroupsV2View,
   workGroupsView,
   type WorkGroupsSource,
+  type WorkGroupsV2Source,
 } from "./work-groups.ts";
 import { MESSAGE_ORIGINS, isMessageOrigin, type MessageOrigin } from "../../packages/pipeline/src/lib/pipeline/message-origin.ts";
 import { READ_SETTINGS } from "./queries.ts";
@@ -350,7 +352,15 @@ export interface ReadApiDeps {
    * current person-level visibility before forming counts; cursorKey authenticates the frozen traversal.
    * Absent or not enabled = 501 `work_groups_disabled`; missing source/key = 404 not configured.
    */
-  workGroups?: { enabled: boolean; source: WorkGroupsSource; cursorKey?: string; now?: () => number; cursorTtlMs?: number };
+  workGroups?: {
+    enabled: boolean; source: WorkGroupsSource; cursorKey?: string; now?: () => number; cursorTtlMs?: number;
+    /**
+     * READ_API_WORK_GROUPS_V2_ENABLED=true: the same route also serves `?contract=2` (contract
+     * session-intel-work-groups/2, docs/design/work-groups-v2-semantic.md A1). Absent or off, `contract` is rejected
+     * exactly as an old server rejects it (501 `param_contract`) and the client retries v1.
+     */
+    v2?: { enabled: boolean; source: WorkGroupsV2Source };
+  };
   /**
    * READ_API_ADVISORY_NOTIFY_ROWS, parsed (advisory-priority.ts parseAdvisoryNotifyRows): the (kind, urgency) rows
    * whose advisories carry `notifyEligible: true` on both advisory routes. Absent = empty: none.
@@ -2492,10 +2502,25 @@ export function createReadApi(deps: ReadApiDeps) {
       attestWorkspace(c, identity);
       requireCanary(identity, "coordination");
       rejectUnsupported(c, ["cursor"]);
-      for (const name of Object.keys(c.req.query())) if (name !== "workspace" && name !== "cursor") throw unsupported(`param_${name}`);
+      // Explicit negotiation: `contract` is served only when v2 is on and asks for exactly "2"; otherwise it is the
+      // unknown parameter it always was. No content sniffing and no silent downgrade.
+      const v2 = groups.v2?.enabled === true && c.req.queries("contract")?.length === 1 && c.req.query("contract") === "2"
+        ? groups.v2 : undefined;
+      for (const name of Object.keys(c.req.query()))
+        if (name !== "workspace" && name !== "cursor" && !(v2 && name === "contract")) throw unsupported(`param_${name}`);
       const cursor = single(c, "cursor");
       if (cursor === "") throw bad("cursor must not be empty");
-      const view = await workGroupsView({
+      const view = v2 ? await workGroupsV2View({
+        orgId: identity.orgId,
+        workspaceId: identity.workspaceId,
+        viewer: identity.userId,
+        scope: [...new Set(identity.scopes)].sort().join(" "),
+        ...(cursor ? { cursor } : {}),
+        source: v2.source,
+        cursorKey: groups.cursorKey,
+        now: (groups.now ?? Date.now)(),
+        ...(groups.cursorTtlMs === undefined ? {} : { cursorTtlMs: groups.cursorTtlMs }),
+      }) : await workGroupsView({
         orgId: identity.orgId,
         workspaceId: identity.workspaceId,
         viewer: identity.userId,
@@ -2509,6 +2534,7 @@ export function createReadApi(deps: ReadApiDeps) {
       log({
         route: c.req.routePath,
         reason: "work_groups_served",
+        ...(v2 ? { contract: 2 } : {}),
         groups: view.groups.length,
         continued: cursor !== undefined,
         has_more: view.nextCursor !== null,

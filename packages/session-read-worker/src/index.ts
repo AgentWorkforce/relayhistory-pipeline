@@ -139,7 +139,7 @@ import { masterKeyring, parseMasterKeys } from "../../../src/shared/keyring.ts";
 import type { WorkspaceKeyring } from "../../../src/bob-costas/summary-objects.ts";
 import { sqlRelayfacts } from "../../../src/session-read-api/relayfacts.ts";
 import { sqlSessionIntel } from "../../../src/session-read-api/session-intel-workspace.ts";
-import { sqlWorkGroups } from "../../../src/session-read-api/work-groups.ts";
+import { sqlWorkGroups, sqlWorkGroupsV2 } from "../../../src/session-read-api/work-groups.ts";
 import { parseAdvisoryNotifyRows } from "../../../src/session-read-api/advisory-priority.ts";
 import { perRequestAdmitPool, sqlAnalysisSource, type AdmitPool } from "../../../src/session-read-api/analysis-source.ts";
 import type { AnalysisDeps } from "../../../src/session-read-api/app.ts";
@@ -206,6 +206,8 @@ export interface Env extends CanonicalEnv {
   READ_API_SESSION_INTEL_ENABLED?: string;
   /** Exactly "true": serve GET /v1/session-intel/work-groups. */
   READ_API_WORK_GROUPS_ENABLED?: string;
+  /** Exactly "true" (with READ_API_WORK_GROUPS_ENABLED): also serve `?contract=2`. */
+  READ_API_WORK_GROUPS_V2_ENABLED?: string;
   /** Secret binding: at least 32 UTF-8 bytes; never committed to Worker configuration. */
   READ_API_WORK_GROUPS_CURSOR_KEY?: string;
   /**
@@ -561,13 +563,14 @@ export function workerAdvisoryDeps(
 
 /** Work-groups route wiring. The cursor key is a Worker secret binding; absent/short fails closed at the route. */
 export function workerWorkGroupsDeps(
-  env: Pick<Env, "READ_API_WORK_GROUPS_ENABLED" | "READ_API_WORK_GROUPS_CURSOR_KEY">,
+  env: Pick<Env, "READ_API_WORK_GROUPS_ENABLED" | "READ_API_WORK_GROUPS_CURSOR_KEY"> & Partial<Pick<Env, "READ_API_WORK_GROUPS_V2_ENABLED">>,
   run: TenantRunner,
 ) {
   return exactTrueFlag(env.READ_API_WORK_GROUPS_ENABLED) ? { workGroups: {
     enabled: true as const,
     source: sqlWorkGroups(run),
     cursorKey: env.READ_API_WORK_GROUPS_CURSOR_KEY,
+    ...(exactTrueFlag(env.READ_API_WORK_GROUPS_V2_ENABLED) ? { v2: { enabled: true as const, source: sqlWorkGroupsV2(run) } } : {}),
   } } : {};
 }
 
