@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   ALREADY_ROLLED_BACK_SQLSTATE, classifySurface, combinedRollbackSql, reconcileRollback, rollbackBody, ROLLBACK_0007_FILES,
-  ROLLBACK_LEDGER_ROWS, ROLLBACK_SURFACE, type RollbackReadback,
+  ROLLBACK_LEDGER_ROWS, ROLLBACK_SURFACE, RollbackUnsettled, settledReadback, SURFACE_CENSUS_SQL, type RollbackReadback,
 } from "../rollback-0007.ts";
 
 const ROOT = join(import.meta.dir, "../../..");
@@ -39,25 +39,44 @@ test("0007 rollback: every file must be its exact reviewed bytes, with exactly o
   expect(() => rollbackBody(twice, "y.sql", new Bun.CryptoHasher("sha256").update(twice).digest("hex"))).toThrow("exactly one outer transaction");
 });
 
-test("the named rollback surface: 4 ledger rows and 40 relation-qualified objects; complete / absent / partial", () => {
+test("the named 0007 rollback surface: 4 ledger rows and 40 objects; exact trigger binding; complete / absent / partial", () => {
   expect(ROLLBACK_SURFACE).toHaveLength(44);
   expect(new Set(ROLLBACK_SURFACE.map((s) => s.what)).size).toBe(44);
   for (const n of ROLLBACK_LEDGER_ROWS) expect(ROLLBACK_SURFACE.map((s) => s.what)).toContain(`ledger ${n}`);
-  for (const t of ROLLBACK_SURFACE.filter((s) => s.what.startsWith("trigger "))) expect(t.present).toContain("tgrelid=to_regclass(");
-  const rows = (present: (w: string) => boolean) => ROLLBACK_SURFACE.map((s) => ({ what: s.what, present: present(s.what) }));
+  const triggers = ROLLBACK_SURFACE.filter((s) => s.what.startsWith("trigger "));
+  expect(triggers).toHaveLength(6);
+  for (const t of triggers) {
+    // Exact: relation, function, ENABLED, events and level, no arguments. Trace: the name on ANY relation.
+    for (const part of ["tgrelid=to_regclass(", "tgenabled='O'", "tgfoid=to_regprocedure(", "tgtype=", "tgnargs=0"]) expect(t.present).toContain(part);
+    expect(t.trace).not.toContain("tgrelid");
+  }
+  // Both 0007 gates: BEFORE INSERT OR UPDATE OR DELETE FOR EACH STATEMENT (2+4+8+16) on the gate function.
+  for (const g of ["ingest_erase_fence_summary_lock on sessions.session_summaries", "ingest_erase_fence_verdict_lock on sessions.session_verdicts"]) {
+    const t = triggers.find((x) => x.what === `trigger ${g}`)!;
+    expect(t.present).toContain("tgtype=30");
+    expect(t.present).toContain("to_regprocedure('sessions.summary_erase_statement_gate()')");
+  }
+  expect(SURFACE_CENSUS_SQL).toContain("AS o(what, present, trace)");
+  const rows = (present: (w: string) => boolean, trace: (w: string) => boolean = present) =>
+    ROLLBACK_SURFACE.map((s) => ({ what: s.what, present: present(s.what), trace: trace(s.what) }));
   expect(classifySurface(rows(() => true)).state).toBe("complete");
   expect(classifySurface(rows(() => false)).state).toBe("absent");
   const gateOnly = classifySurface(rows((w) => w === "fn sessions.summary_erase_statement_gate()"));
-  expect(gateOnly).toEqual({ state: "partial", present: ["fn sessions.summary_erase_statement_gate()"], missing: expect.any(Array) });
+  expect(gateOnly).toEqual({ state: "partial", present: ["fn sessions.summary_erase_statement_gate()"], missing: expect.any(Array),
+    traces: ["fn sessions.summary_erase_statement_gate()"] });
+  // A trace alone (a disabled or mis-bound gate, or a same-named trigger elsewhere) is never absent and never complete.
+  const g = "trigger ingest_erase_fence_verdict_lock on sessions.session_verdicts";
+  expect(classifySurface(rows(() => false, (w) => w === g))).toMatchObject({ state: "partial", present: [], traces: [g] });
+  expect(classifySurface(rows((w) => w !== g, () => true))).toMatchObject({ state: "partial", missing: [g] });
   expect(() => classifySurface(rows(() => true).slice(1))).toThrow("expected 44");
 });
 
 test("0007 rollback: the tool's verdict comes from the reconciliation readback, never from the error alone", () => {
-  const all = (present: boolean) => classifySurface(ROLLBACK_SURFACE.map((s) => ({ what: s.what, present })));
+  const all = (present: boolean) => classifySurface(ROLLBACK_SURFACE.map((s) => ({ what: s.what, present, trace: present })));
   const h3: RollbackReadback = { census: all(true), ledger: ROLLBACK_LEDGER_ROWS.map((name) => ({ name, sha256: "x" })),
     marker: [{ generation: "g3", status: "pass" }] };
   const rolled: RollbackReadback = { census: all(false), ledger: [], marker: [{ generation: "g3", status: "pending" }] };
-  const partial: RollbackReadback = { ...h3, census: classifySurface(ROLLBACK_SURFACE.map((s, i) => ({ what: s.what, present: i > 0 }))) };
+  const partial: RollbackReadback = { ...h3, census: classifySurface(ROLLBACK_SURFACE.map((s, i) => ({ what: s.what, present: i > 0, trace: i > 0 }))) };
   // COMMIT seen and the readback agrees.
   expect(reconcileRollback(h3, rolled)).toEqual({ outcome: "rolled_back", exit: 0 });
   // COMMIT seen but the readback disagrees: unknown, never success.
@@ -65,6 +84,9 @@ test("0007 rollback: the tool's verdict comes from the reconciliation readback, 
   // A refusal, and the readback equals the one before: nothing changed.
   expect(reconcileRollback(h3, h3, { code: "55000" })).toEqual({ outcome: "refused_unchanged", exit: 3 });
   expect(reconcileRollback(h3, h3, { code: "2BP01" })).toEqual({ outcome: "refused_unchanged", exit: 3 });
+  // Nothing changed, but the surface was ALREADY partial (or absent) before: a distinct stop, never "H3 intact".
+  expect(reconcileRollback(partial, partial, { code: "55000" })).toMatchObject({ outcome: "refused_not_h3", exit: 5, reason: expect.stringContaining("already partial") });
+  expect(reconcileRollback(rolled, rolled, { code: "55P03" })).toMatchObject({ outcome: "refused_not_h3", exit: 5 });
   // A lost connection after COMMIT: the readback shows the committed rollback.
   expect(reconcileRollback(h3, rolled, {})).toMatchObject({ outcome: "rolled_back", exit: 0, note: expect.stringContaining("committed") });
   // A lost connection with any other state, or a changed marker: unknown.
@@ -73,4 +95,38 @@ test("0007 rollback: the tool's verdict comes from the reconciliation readback, 
   // The classified no-op only when the readback is absent and unchanged.
   expect(reconcileRollback(rolled, rolled, { code: ALREADY_ROLLED_BACK_SQLSTATE })).toEqual({ outcome: "already_rolled_back", exit: 0 });
   expect(reconcileRollback(partial, partial, { code: ALREADY_ROLLED_BACK_SQLSTATE })).toMatchObject({ outcome: "unknown", exit: 4 });
+});
+
+test("0007 rollback: the settled readback waits for the rollback backend, then locks, then reads ONE snapshot", async () => {
+  const all = ROLLBACK_SURFACE.map((x) => ({ what: x.what, present: true, trace: true }));
+  const fake = (aliveFor: number) => {
+    const calls: string[] = [];
+    let polls = 0;
+    const query = async (sql: string, params?: unknown[]) => {
+      if (sql.includes("pg_stat_activity")) {
+        calls.push(`alive?${String(params?.[0])}`);
+        return { rows: [{ n: polls++ < aliveFor ? 1 : 0 }] };
+      }
+      calls.push(sql.startsWith("SELECT o.what") ? "census" : sql.includes("__96bulls_migrations") ? "ledger"
+        : sql.includes("__96bulls_role_validation") ? "marker" : sql);
+      if (sql.startsWith("SELECT o.what")) return { rows: all };
+      if (sql.includes("__96bulls_migrations")) return { rows: ROLLBACK_LEDGER_ROWS.map((name) => ({ name, sha256: "x" })) };
+      if (sql.includes("__96bulls_role_validation")) return { rows: [{ generation: "g3", status: "pass" }] };
+      return { rows: [] };
+    };
+    return { calls, query };
+  };
+  const slept: number[] = [];
+  const sleep = async (ms: number) => { slept.push(ms); };
+  // Alive for two polls, then gone: only then the lock, the snapshot, the reads, unlock.
+  const a = fake(2);
+  const state = await settledReadback(a.query, "tag-1", { polls: 5, pollMs: 7, sleep });
+  expect(state.census.state).toBe("complete");
+  expect(slept).toEqual([7, 7]);
+  expect(a.calls).toEqual(["alive?tag-1", "alive?tag-1", "alive?tag-1", "SET lock_timeout = '30s'", "SELECT pg_advisory_lock(961996,1)",
+    "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", "census", "ledger", "marker", "COMMIT", "SELECT pg_advisory_unlock(961996,1)"]);
+  // Never settles: unsettled (the tool reports unknown), and nothing was read or locked.
+  const b = fake(99);
+  await expect(settledReadback(b.query, "tag-2", { polls: 3, pollMs: 1, sleep })).rejects.toBeInstanceOf(RollbackUnsettled);
+  expect(b.calls.every((c) => c === "alive?tag-2")).toBe(true);
 });

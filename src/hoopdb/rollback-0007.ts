@@ -39,45 +39,53 @@ export function rollbackBody(text: string, path: string, sha256: string): string
 /**
  * The complete NAMED rollback surface: everything H3 has and H2 does not, i.e. what the four steps remove. The 4 ledger
  * rows; 0007's 7 objects; and every table, function, trigger, constraint and column the three upstream downs DROP (the two
- * CHECK constraints the 030000 down replaces exist in H2 too and are not part of it). Triggers are relation-qualified
- * (name AND tgrelid): a same-named trigger on another relation does not count. Used by the rollback transaction's census
- * (under the migrator lock), the tool's reconciliation, and `hoopdb-release-boundary.ts verify` in both directions.
+ * CHECK constraints the 030000 down replaces exist in H2 too and are not part of it).
+ *
+ * Each item has two tests. `present`: exactly the reviewed object (for H3 completeness). `trace`: any remnant of it
+ * (for H2 absence). For a trigger, `present` is the exact reviewed binding: its relation, its function, ENABLED
+ * (tgenabled 'O'), its events and level (tgtype), no arguments. `trace` is ANY non-internal trigger of that name on any
+ * relation, enabled or not. A disabled or mis-bound gate is therefore neither complete nor absent: it is partial.
+ * Used by the rollback transaction's census (under the migrator lock), the tool's reconciliation, and
+ * `hoopdb-release-boundary.ts verify` in both directions.
  */
-const fn = (sig: string) => ({ what: `fn ${sig}`, present: `to_regprocedure('${sig}') IS NOT NULL` });
-const rel = (kind: "table" | "view", name: string) => ({ what: `${kind} ${name}`, present: `to_regclass('${name}') IS NOT NULL` });
-const trg = (name: string, on: string) => ({
+type SurfaceItem = { what: string; present: string; trace: string };
+const same1 = (what: string, present: string): SurfaceItem => ({ what, present, trace: present });
+const fn = (sig: string) => same1(`fn ${sig}`, `to_regprocedure('${sig}') IS NOT NULL`);
+const rel = (kind: "table" | "view", name: string) => same1(`${kind} ${name}`, `to_regclass('${name}') IS NOT NULL`);
+// pg_trigger.tgtype bits: ROW 1, BEFORE 2, INSERT 4, DELETE 8, UPDATE 16, TRUNCATE 32.
+const trg = (name: string, on: string, fnSig: string, tgtype: number): SurfaceItem => ({
   what: `trigger ${name} on ${on}`,
-  present: `EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='${name}' AND tgrelid=to_regclass('${on}') AND NOT tgisinternal)`,
+  present: `EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='${name}' AND tgrelid=to_regclass('${on}') AND NOT tgisinternal`
+    + ` AND tgenabled='O' AND tgfoid=to_regprocedure('${fnSig}') AND tgtype=${tgtype} AND tgnargs=0)`,
+  trace: `EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='${name}' AND NOT tgisinternal)`,
 });
-const con = (name: string, on: string) => ({
-  what: `constraint ${name} on ${on}`,
-  present: `EXISTS (SELECT 1 FROM pg_constraint WHERE conname='${name}' AND conrelid=to_regclass('${on}'))`,
-});
-const col = (name: string, on: string) => ({
-  what: `column ${on}.${name}`,
-  present: `EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('${on}') AND attname='${name}' AND NOT attisdropped)`,
-});
+const con = (name: string, on: string) =>
+  same1(`constraint ${name} on ${on}`, `EXISTS (SELECT 1 FROM pg_constraint WHERE conname='${name}' AND conrelid=to_regclass('${on}'))`);
+const col = (name: string, on: string) =>
+  same1(`column ${on}.${name}`, `EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('${on}') AND attname='${name}' AND NOT attisdropped)`);
+const GATE = "sessions.summary_erase_statement_gate()";
+const BEFORE_IUD_STATEMENT = 2 + 4 + 8 + 16;
 export const ROLLBACK_LEDGER_ROWS = [
   "96bulls:0007_summary_erase_cutover.sql",
   "upstream:20261208030000_operator_erase_unverified_receipts.sql",
   "upstream:20261208012000_work_group_evidence_bootstrap_activation.sql",
   "upstream:20261208011000_work_group_evidence_catch_up.sql",
 ] as const;
-export const ROLLBACK_SURFACE: readonly { what: string; present: string }[] = [
-  ...ROLLBACK_LEDGER_ROWS.map((n) => ({ what: `ledger ${n}`, present: `EXISTS (SELECT 1 FROM sessions.__96bulls_migrations WHERE name='${n}')` })),
-  // 96bulls 0007 (7)
-  trg("ingest_erase_fence_summary_lock", "sessions.session_summaries"),
-  trg("ingest_erase_fence_verdict_lock", "sessions.session_verdicts"),
+export const ROLLBACK_SURFACE: readonly SurfaceItem[] = [
+  ...ROLLBACK_LEDGER_ROWS.map((n) => same1(`ledger ${n}`, `EXISTS (SELECT 1 FROM sessions.__96bulls_migrations WHERE name='${n}')`)),
+  // 96bulls 0007 (7): both statement gates BEFORE INSERT OR UPDATE OR DELETE FOR EACH STATEMENT on the gate function.
+  trg("ingest_erase_fence_summary_lock", "sessions.session_summaries", GATE, BEFORE_IUD_STATEMENT),
+  trg("ingest_erase_fence_verdict_lock", "sessions.session_verdicts", GATE, BEFORE_IUD_STATEMENT),
   fn("sessions.summary_erase_statement_gate()"),
   rel("view", "sessions.session_summaries_runtime"),
   fn("sessions.summary_write_fenced_v1(text,text,text,text[])"),
   fn("sessions.summary_publish_v1(jsonb)"),
   fn("sessions.summary_stamp_turns_v1(text,text,text,text,text,text,bigint,integer)"),
   // upstream 20261208030000 down
-  trg("session_erasure_receipts_class", "sessions.session_erasure_receipts"),
-  trg("session_erasure_sweeps_fixed", "sessions.session_erasure_sweeps"),
-  trg("operator_erase_install_mode_one_way", "sessions.operator_erase_install_mode"),
-  trg("operator_erase_install_mode_no_truncate", "sessions.operator_erase_install_mode"),
+  trg("session_erasure_receipts_class", "sessions.session_erasure_receipts", "sessions.operator_erase_receipt_class()", 1 + 2 + 4 + 16),
+  trg("session_erasure_sweeps_fixed", "sessions.session_erasure_sweeps", "sessions.ingest_operator_sweep_row_guard()", 1 + 2 + 16),
+  trg("operator_erase_install_mode_one_way", "sessions.operator_erase_install_mode", "sessions.operator_erase_install_mode_guard()", 1 + 2 + 8 + 16),
+  trg("operator_erase_install_mode_no_truncate", "sessions.operator_erase_install_mode", "sessions.ingest_operator_erase_append_only()", 2 + 32),
   fn("sessions.operator_erase_select_worker_transition_v1(boolean,text,text)"),
   fn("sessions.ingest_operator_sweep_settle(text,text,text,text,integer,uuid,text,bigint,text)"),
   fn("sessions.ingest_operator_sweep_authorize(text,text,text,text,integer,uuid)"),
@@ -111,18 +119,20 @@ export const ROLLBACK_SURFACE: readonly { what: string; present: string }[] = [
   rel("table", "sessions.work_group_evidence_catch_up_cursor"),
 ];
 
-/** One row per surface item: (what text, present boolean). Read-only. */
-export const SURFACE_CENSUS_SQL = `SELECT o.what, o.present FROM (VALUES\n${ROLLBACK_SURFACE
-  .map((s) => `  ('${s.what}', ${s.present})`).join(",\n")}\n) AS o(what, present)`;
+/** One row per surface item: (what text, present boolean, trace boolean). Read-only. */
+export const SURFACE_CENSUS_SQL = `SELECT o.what, o.present, o.trace FROM (VALUES\n${ROLLBACK_SURFACE
+  .map((s) => `  ('${s.what}', ${s.present}, ${s.trace})`).join(",\n")}\n) AS o(what, present, trace)`;
 
 export type SurfaceState = "complete" | "absent" | "partial";
-export interface SurfaceCensus { state: SurfaceState; present: string[]; missing: string[] }
-/** complete: every item present (H3); absent: none present (H2); anything else is partial. */
-export function classifySurface(rows: readonly { what: string; present: boolean }[]): SurfaceCensus {
+/** present: exactly reviewed; missing: not exactly reviewed; traces: any remnant (present or not). */
+export interface SurfaceCensus { state: SurfaceState; present: string[]; missing: string[]; traces: string[] }
+/** complete: every item exactly present (H3); absent: no trace of any item (H2); anything else is partial. */
+export function classifySurface(rows: readonly { what: string; present: boolean; trace: boolean }[]): SurfaceCensus {
   if (rows.length !== ROLLBACK_SURFACE.length) throw new Error(`0007 rollback: census returned ${rows.length} rows, expected ${ROLLBACK_SURFACE.length}`);
   const present = rows.filter((r) => r.present === true).map((r) => r.what);
   const missing = rows.filter((r) => r.present !== true).map((r) => r.what);
-  return { state: missing.length === 0 ? "complete" : present.length === 0 ? "absent" : "partial", present, missing };
+  const traces = rows.filter((r) => r.trace === true || r.present === true).map((r) => r.what);
+  return { state: missing.length === 0 ? "complete" : traces.length === 0 ? "absent" : "partial", present, missing, traces };
 }
 
 /** SQLSTATE the census raises when the whole surface is already absent: a classified no-op, never a failure. */
@@ -138,17 +148,19 @@ SELECT pg_advisory_xact_lock(961996,1);
 DO $census_0007$
 DECLARE
   v_n int;
+  v_traces int;
   v_total int;
   v_missing text;
 BEGIN
-  SELECT count(*) FILTER (WHERE s.present), count(*), string_agg(s.what, ', ') FILTER (WHERE NOT s.present)
-    INTO v_n, v_total, v_missing
+  SELECT count(*) FILTER (WHERE s.present), count(*) FILTER (WHERE s.trace OR s.present), count(*),
+         string_agg(s.what, ', ') FILTER (WHERE NOT s.present)
+    INTO v_n, v_traces, v_total, v_missing
     FROM (${SURFACE_CENSUS_SQL}) AS s;
-  IF v_n = 0 THEN
+  IF v_traces = 0 THEN
     RAISE EXCEPTION USING ERRCODE='${ALREADY_ROLLED_BACK_SQLSTATE}', MESSAGE='0007 rollback: already rolled back (no named rollback object or ledger row); nothing to do';
   END IF;
   IF v_n <> v_total THEN
-    RAISE EXCEPTION USING ERRCODE='55000', MESSAGE=format('0007 rollback: the named rollback surface is partial (%s of %s present; missing: %s); manual review', v_n, v_total, v_missing);
+    RAISE EXCEPTION USING ERRCODE='55000', MESSAGE=format('0007 rollback: the named rollback surface is partial (%s of %s exactly present, %s with a trace; missing: %s); manual review', v_n, v_total, v_traces, v_missing);
   END IF;
 END
 $census_0007$;`;
@@ -169,11 +181,15 @@ export type RollbackOutcome =
   | { outcome: "rolled_back"; exit: 0; note?: string }
   | { outcome: "already_rolled_back"; exit: 0 }
   | { outcome: "refused_unchanged"; exit: 3 }
-  | { outcome: "unknown"; exit: 4; reason: string };
+  | { outcome: "unknown"; exit: 4; reason: string }
+  | { outcome: "refused_not_h3"; exit: 5; reason: string };
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 /**
- * The tool's verdict, from the reconciliation readback only (never from the error alone). `before` is the readback taken
- * before the transaction; `error` is the transaction's error (undefined when the client saw COMMIT succeed).
+ * The tool's verdict, from the SETTLED reconciliation readback only (never from the error alone; see settledReadback).
+ * `before` is the settled readback taken before the transaction; `error` is the transaction's error (undefined when the
+ * client saw COMMIT succeed).
+ *   refused_unchanged (3) only when the surface was COMPLETE before and nothing changed: H3 is intact.
+ *   refused_not_h3 (5) when nothing changed but the surface was already partial (or absent) before: NOT an intact H3.
  */
 export function reconcileRollback(before: RollbackReadback, after: RollbackReadback, error?: { code?: string }): RollbackOutcome {
   const pending = after.marker.length === 1 && after.marker[0]!.status === "pending";
@@ -182,17 +198,23 @@ export function reconcileRollback(before: RollbackReadback, after: RollbackReadb
     return { outcome: "unknown", exit: 4, reason: `the client saw COMMIT but the surface is ${after.census.state} with marker ${JSON.stringify(after.marker)}` };
   }
   if (error.code === ALREADY_ROLLED_BACK_SQLSTATE) {
-    if (after.census.state === "absent" && same(after.marker, before.marker)) return { outcome: "already_rolled_back", exit: 0 };
-    return { outcome: "unknown", exit: 4, reason: `already-rolled-back reported but the surface is ${after.census.state}` };
+    if (before.census.state === "absent" && same(after, before)) return { outcome: "already_rolled_back", exit: 0 };
+    return { outcome: "unknown", exit: 4, reason: `already-rolled-back reported but the surface is ${after.census.state} (before: ${before.census.state})` };
   }
-  if (same(after, before)) return { outcome: "refused_unchanged", exit: 3 };
+  if (same(after, before)) {
+    if (before.census.state === "complete") return { outcome: "refused_unchanged", exit: 3 };
+    return { outcome: "refused_not_h3", exit: 5,
+      reason: `nothing changed, but the surface was already ${before.census.state} before this run (not an intact H3); manual review` };
+  }
   if (before.census.state === "complete" && after.census.state === "absent" && after.ledger.length === 0 && pending)
-    return { outcome: "rolled_back", exit: 0, note: `the client saw an error (${error.code ?? "connection"}) but the reconciliation shows the rollback committed` };
+    return { outcome: "rolled_back", exit: 0, note: `the client saw an error (${error.code ?? "connection"}) but the settled readback shows the rollback committed` };
   return { outcome: "unknown", exit: 4, reason: `after an error (${error.code ?? "connection"}) the surface is ${after.census.state} and differs from before` };
 }
 
-/** Reads the readback with the given read-only query function (BEGIN READ ONLY is the caller's). */
-export async function readRollbackState(query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }>): Promise<RollbackReadback> {
+type Query = (sql: string, params?: unknown[]) => Promise<{ rows: any[] }>;
+
+/** Reads the readback with the given query function (the caller owns the transaction; see settledReadback). */
+export async function readRollbackState(query: Query): Promise<RollbackReadback> {
   const census = classifySurface((await query(SURFACE_CENSUS_SQL)).rows);
   const ledger = (await query(`SELECT name, sha256 FROM sessions.__96bulls_migrations
       WHERE name IN (${ROLLBACK_LEDGER_ROWS.map((n) => `'${n}'`).join(", ")}) ORDER BY name COLLATE "C"`))
@@ -202,20 +224,58 @@ export async function readRollbackState(query: (sql: string, params?: unknown[])
   return { census, ledger, marker };
 }
 
+/** The rollback backend is still alive after the wait: its transaction may yet commit or roll back. */
+export class RollbackUnsettled extends Error {}
+
+/**
+ * A SETTLED, coherent readback on a fresh connection (`query`; never the rollback's own connection):
+ *  1. settlement: wait until no backend carries the rollback connection's unique application_name `tag` (its transaction
+ *     has then ended: committed or rolled back). Still alive after `polls` checks: RollbackUnsettled (outcome unknown).
+ *  2. the migrator lock (961996,1, session level; waits for any holder, bounded by lock_timeout), acquired BEFORE the
+ *     snapshot;
+ *  3. ONE REPEATABLE READ READ ONLY transaction for the census, the ledger rows and the marker;
+ *  4. unlock.
+ */
+export async function settledReadback(query: Query, tag: string,
+  opts: { polls?: number; pollMs?: number; sleep?: (ms: number) => Promise<void> } = {}): Promise<RollbackReadback> {
+  const { polls = 60, pollMs = 1000, sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms)) } = opts;
+  for (let i = 0; ; i++) {
+    const alive = Number((await query("SELECT count(*)::int n FROM pg_stat_activity WHERE application_name = $1::text AND pid <> pg_backend_pid()", [tag])).rows[0]!.n);
+    if (alive === 0) break;
+    if (i + 1 >= polls) throw new RollbackUnsettled(`the rollback backend (${tag}) is still alive; its transaction is not settled`);
+    await sleep(pollMs);
+  }
+  await query("SET lock_timeout = '30s'");
+  await query("SELECT pg_advisory_lock(961996,1)");
+  try {
+    await query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    try {
+      const state = await readRollbackState(query);
+      await query("COMMIT");
+      return state;
+    } catch (e) {
+      await query("ROLLBACK").catch(() => {});
+      throw e;
+    }
+  } finally {
+    await query("SELECT pg_advisory_unlock(961996,1)");
+  }
+}
+
 /**
  * The named surface and the runtime role's summary ACL in one direction (h2: surface ABSENT; h3: surface COMPLETE),
  * including excess grants. Returns violations ([] = ok). The release tree's own role guard (runtimeRoleViolations) is
  * passed in by the caller and its findings are appended.
  */
 export async function releaseSurfaceViolations(
-  query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }>,
+  query: Query,
   expect: "h2" | "h3",
   runtimeRole: string,
   roleGuard?: () => Promise<string[]>,
 ): Promise<string[]> {
   const out: string[] = [];
   const census = classifySurface((await query(SURFACE_CENSUS_SQL)).rows);
-  if (expect === "h2" && census.state !== "absent") out.push(`H3 surface present (${census.present.join(", ")})`);
+  if (expect === "h2" && census.state !== "absent") out.push(`H3 surface present (${census.traces.join(", ")})`);
   if (expect === "h3" && census.state !== "complete") out.push(`H3 surface missing (${census.missing.join(", ")})`);
   const tablePriv = async (rel: string, p: string) => (await query(
     "SELECT CASE WHEN to_regclass($2::text) IS NULL THEN false ELSE has_table_privilege($1::name, $2::text, $3::text) END ok", [runtimeRole, rel, p])).rows[0]!.ok === true;

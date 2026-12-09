@@ -1599,7 +1599,7 @@ const verifyViolations = (db: PGlite, dir: "h2" | "h3", guard: typeof runtimeRol
   releaseSurfaceViolations((text, params) => db.query(text, params), dir, RT,
     () => guard(client(db), { mode: "supabase", role: RT, login: false },
       { ledger: "sessions.__96bulls_migrations", marker: "sessions.__96bulls_role_validation" }, "post", [], {}));
-const census = async (db: PGlite) => classifySurface((await db.query<{ what: string; present: boolean }>(SURFACE_CENSUS_SQL)).rows);
+const census = async (db: PGlite) => classifySurface((await db.query<{ what: string; present: boolean; trace: boolean }>(SURFACE_CENSUS_SQL)).rows);
 type BoundaryTree = { inspectReleaseBoundary: H2Tree["inspectReleaseBoundary"]; refreshReleaseBoundary: H2Tree["refreshReleaseBoundary"] };
 /** A tree's release boundary wrapper, under the migrator lock (as its release apply runs it). */
 async function refreshBoundary(db: PGlite, tree: BoundaryTree) {
@@ -1672,6 +1672,15 @@ for (const fb of ["global-default-revoke", "event-trigger"] as const) {
         .toContain(`${RT} has excess TRUNCATE on sessions.session_summaries`);
       await db.exec(`REVOKE TRUNCATE ON sessions.session_summaries FROM ${RT}`);
       expect(await verifyViolations(db, "h2", h2.runtimeRoleViolations)).toEqual([]);
+      // Any surviving named 0007 trigger, on any relation, counts against H2 absence.
+      // (The helper lives in public: the hosted boundary governs CREATE FUNCTION in sessions.)
+      await db.exec(`CREATE FUNCTION public.x_noop_trigger() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NULL; END$$;
+        CREATE TRIGGER ingest_erase_fence_verdict_lock BEFORE INSERT ON sessions.session_index
+          FOR EACH STATEMENT EXECUTE FUNCTION public.x_noop_trigger();`);
+      expect(await verifyViolations(db, "h2", h2.runtimeRoleViolations))
+        .toContain("H3 surface present (trigger ingest_erase_fence_verdict_lock on sessions.session_verdicts)");
+      await db.exec("DROP TRIGGER ingest_erase_fence_verdict_lock ON sessions.session_index; DROP FUNCTION public.x_noop_trigger();");
+      expect(await verifyViolations(db, "h2", h2.runtimeRoleViolations)).toEqual([]);
       expect(await fingerprint(db)).toBe(pureH2);
       // (4) Reapply H3: the H3 wrapper under the lock, then this tree's migrator: exact H3 again.
       await refreshBoundary(db, H3);
@@ -1682,6 +1691,10 @@ for (const fb of ["global-default-revoke", "event-trigger"] as const) {
       expect(await fingerprint(db)).toBe(h3);
       // verify --expect h3: complete surface, exact H3 ACL, this release's role guard. A missing 0007 trigger fails.
       expect(await verifyViolations(db, "h3", runtimeRoleViolations)).toEqual([]);
+      // A DISABLED gate fails h3 exactly like a dropped one.
+      await db.exec("ALTER TABLE sessions.session_verdicts DISABLE TRIGGER ingest_erase_fence_verdict_lock");
+      expect(await verifyViolations(db, "h3", runtimeRoleViolations))
+        .toContain("H3 surface missing (trigger ingest_erase_fence_verdict_lock on sessions.session_verdicts)");
       await db.exec("DROP TRIGGER ingest_erase_fence_verdict_lock ON sessions.session_verdicts");
       expect(await verifyViolations(db, "h3", runtimeRoleViolations))
         .toContain("H3 surface missing (trigger ingest_erase_fence_verdict_lock on sessions.session_verdicts)");
@@ -1787,7 +1800,7 @@ test("real tree: the 0007 rollback artifact proves the whole path eligible first
   const noHealthLedger = await ledger(noHealth);
   await noHealth.exec("DROP TABLE sessions.work_group_evidence_catch_up_health");
   await expect(runSql(noHealth, ROLLBACK_TXN)).rejects.toMatchObject({ code: "55000",
-    message: expect.stringContaining(`the named rollback surface is partial (${ROLLBACK_SURFACE.length - 1} of ${ROLLBACK_SURFACE.length} present; missing: table sessions.work_group_evidence_catch_up_health)`) });
+    message: expect.stringContaining(`the named rollback surface is partial (${ROLLBACK_SURFACE.length - 1} of ${ROLLBACK_SURFACE.length} exactly present, ${ROLLBACK_SURFACE.length - 1} with a trace; missing: table sessions.work_group_evidence_catch_up_health)`) });
   expect(await cutoverObjects(noHealth)).toBe(7);
   expect(await ledger(noHealth)).toEqual(noHealthLedger);
   expect(await marker(noHealth)).toEqual(noHealthMarker);
@@ -1797,7 +1810,7 @@ test("real tree: the 0007 rollback artifact proves the whole path eligible first
   const freshMarker = await marker(fresh);
   await fresh.exec(`DELETE FROM sessions.__96bulls_migrations WHERE name='${CUTOVER}'`);
   await expect(runSql(fresh, ROLLBACK_TXN)).rejects.toMatchObject({ code: "55000",
-    message: expect.stringContaining(`surface is partial (${ROLLBACK_SURFACE.length - 1} of ${ROLLBACK_SURFACE.length} present; missing: ledger ${CUTOVER})`) });
+    message: expect.stringContaining(`surface is partial (${ROLLBACK_SURFACE.length - 1} of ${ROLLBACK_SURFACE.length} exactly present, ${ROLLBACK_SURFACE.length - 1} with a trace; missing: ledger ${CUTOVER})`) });
   await fresh.exec(`INSERT INTO sessions.__96bulls_migrations(name, sha256) VALUES ('${CUTOVER}', '${UP_SHA}')`);
   await fresh.exec("DROP TRIGGER ingest_erase_fence_verdict_lock ON sessions.session_verdicts");
   const missingVerdictLock = "missing: trigger ingest_erase_fence_verdict_lock on sessions.session_verdicts)";
@@ -1817,6 +1830,25 @@ test("real tree: the 0007 rollback census guard: a complete rollback, then no-op
   const h3 = await ro();
   expect(h3.census.state).toBe("complete");
   expect(h3.ledger).toHaveLength(4);
+  const h3Ledger = await ledger(db);
+  // A DISABLED 0007 gate is not the reviewed gate: partial, refused, nothing changes.
+  await db.exec("ALTER TABLE sessions.session_verdicts DISABLE TRIGGER ingest_erase_fence_verdict_lock");
+  await expect(runSql(db, ROLLBACK_TXN)).rejects.toMatchObject({ code: "55000",
+    message: expect.stringContaining("missing: trigger ingest_erase_fence_verdict_lock on sessions.session_verdicts)") });
+  expect((await ro()).census).toMatchObject({ state: "partial", missing: ["trigger ingest_erase_fence_verdict_lock on sessions.session_verdicts"] });
+  expect(await ledger(db)).toEqual(h3Ledger);
+  expect(await marker(db)).toEqual(h3.marker);
+  await db.exec("ALTER TABLE sessions.session_verdicts ENABLE TRIGGER ingest_erase_fence_verdict_lock");
+  // A mis-bound gate (right name and relation, wrong events): partial, refused.
+  await db.exec(`DROP TRIGGER ingest_erase_fence_summary_lock ON sessions.session_summaries;
+    CREATE TRIGGER ingest_erase_fence_summary_lock BEFORE INSERT ON sessions.session_summaries
+      FOR EACH STATEMENT EXECUTE FUNCTION sessions.summary_erase_statement_gate();`);
+  await expect(runSql(db, ROLLBACK_TXN)).rejects.toMatchObject({ code: "55000",
+    message: expect.stringContaining("missing: trigger ingest_erase_fence_summary_lock on sessions.session_summaries)") });
+  await db.exec(`DROP TRIGGER ingest_erase_fence_summary_lock ON sessions.session_summaries;
+    CREATE TRIGGER ingest_erase_fence_summary_lock BEFORE INSERT OR UPDATE OR DELETE ON sessions.session_summaries
+      FOR EACH STATEMENT EXECUTE FUNCTION sessions.summary_erase_statement_gate();`);
+  expect((await ro()).census.state).toBe("complete");
   await runSql(db, ROLLBACK_TXN);
   const rolled = await ro();
   expect(rolled.census.state).toBe("absent");
@@ -1830,15 +1862,19 @@ test("real tree: the 0007 rollback census guard: a complete rollback, then no-op
   await db.exec("CREATE FUNCTION sessions.summary_erase_statement_gate() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NULL; END$$");
   const withGate = await fingerprint(db);
   await expect(runSql(db, ROLLBACK_TXN)).rejects.toMatchObject({ code: "55000",
-    message: expect.stringContaining(`surface is partial (1 of ${ROLLBACK_SURFACE.length} present;`) });
+    message: expect.stringContaining(`surface is partial (1 of ${ROLLBACK_SURFACE.length} exactly present, 1 with a trace;`) });
   expect(await fingerprint(db)).toBe(withGate);
   expect((await ro()).census).toMatchObject({ state: "partial", present: ["fn sessions.summary_erase_statement_gate()"] });
-  // A same-named 0007 trigger on ANOTHER relation (the real one is on session_summaries) is not the 0007 trigger: once
-  // the gate is gone, the surface is absent again and the guard reports the no-op.
+  // A surviving same-named 0007 trigger on ANOTHER relation (the real one is on session_summaries) is a trace: never the
+  // no-op. Partial and refused; only once it is gone is the surface absent again.
   await db.exec("DROP FUNCTION sessions.summary_erase_statement_gate()");
   await db.exec("CREATE FUNCTION sessions.x_noop_trigger() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NULL; END$$");
   await db.exec(`CREATE TRIGGER ingest_erase_fence_summary_lock BEFORE INSERT ON sessions.session_verdicts
     FOR EACH STATEMENT EXECUTE FUNCTION sessions.x_noop_trigger()`);
+  expect((await ro()).census).toMatchObject({ state: "partial", present: [], traces: ["trigger ingest_erase_fence_summary_lock on sessions.session_summaries"] });
+  await expect(runSql(db, ROLLBACK_TXN)).rejects.toMatchObject({ code: "55000",
+    message: expect.stringContaining(`surface is partial (0 of ${ROLLBACK_SURFACE.length} exactly present, 1 with a trace;`) });
+  await db.exec("DROP TRIGGER ingest_erase_fence_summary_lock ON sessions.session_verdicts");
   expect((await ro()).census.state).toBe("absent");
   await expect(runSql(db, ROLLBACK_TXN)).rejects.toMatchObject({ code: ALREADY_ROLLED_BACK_SQLSTATE });
 });

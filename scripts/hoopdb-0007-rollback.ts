@@ -6,16 +6,19 @@
  *   HOOPDB_OWNER_URL=<migration owner URL, from the environment only>
  *   bun scripts/hoopdb-0007-rollback.ts --tree <canonical H3 worktree root> --expect-commit <full H3 sha>
  *
- * The outcome is never inferred from the transaction's result alone: after it (success, error or a lost connection) a
- * FRESH read-only connection reads the complete named surface, the 4 ledger rows and the marker, and the verdict comes
- * from that readback (reconcileRollback):
- *   exit 0  rolled_back (surface absent, marker pending) or already_rolled_back (surface absent, nothing changed)
- *   exit 3  refused_unchanged: refused or failed, and the readback equals the one taken before (nothing changed)
- *   exit 4  unknown: the readback failed or shows any other state; stop and reconcile by hand before any recovery step
+ * The outcome is never inferred from the transaction's result alone. The rollback connection carries a unique
+ * application_name; after it (success, error or a lost connection) a FRESH connection waits until no backend carries that
+ * name (the transaction has settled), takes the migrator lock, and reads the complete named surface, the 4 ledger rows and
+ * the marker in ONE repeatable-read snapshot (settledReadback). The verdict comes from that readback (reconcileRollback):
+ *   exit 0  rolled_back (surface absent, marker pending) or already_rolled_back (absent before and after, nothing changed)
+ *   exit 3  refused_unchanged: refused or failed; the surface was COMPLETE before and nothing changed (H3 intact)
+ *   exit 5  refused_not_h3: nothing changed, but the surface was already partial (or absent) before: NOT an intact H3
+ *   exit 4  unknown: not settled, the readback failed, or any other state; stop and reconcile by hand before recovery
  *   exit 2  usage / checkout / connection-before-start problems (nothing attempted)
  * Never prints a credential.
  */
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import pg from "pg";
@@ -39,15 +42,15 @@ const url = process.env.HOOPDB_OWNER_URL ?? fail("HOOPDB_OWNER_URL is required (
 const r0007 = await import(join(tree, "src/hoopdb/rollback-0007.ts"));
 const sql: string = r0007.combinedRollbackSql(tree);
 
-/** A fresh connection, one READ ONLY transaction, the readback, closed. */
+/** The rollback connection's unique application_name: settlement means no backend carries it any more. */
+const TAG = `hoopdb-0007-rollback:${randomUUID()}`;
+
+/** A fresh connection: settled, under the migrator lock, one repeatable-read snapshot (settledReadback); closed. */
 async function readback() {
-  const c = new pg.Client({ connectionString: url });
+  const c = new pg.Client({ connectionString: url, application_name: "hoopdb-0007-rollback-readback" });
   await c.connect();
   try {
-    await c.query("BEGIN READ ONLY");
-    const state = await r0007.readRollbackState((text: string, params?: unknown[]) => c.query(text, params as never));
-    await c.query("COMMIT");
-    return state;
+    return await r0007.settledReadback((text: string, params?: unknown[]) => c.query(text, params as never), TAG);
   } finally {
     await c.end().catch(() => {});
   }
@@ -57,7 +60,7 @@ let before;
 try { before = await readback(); } catch (e) { fail(`cannot read the starting state, nothing attempted: ${(e as Error).message}`); }
 
 let error: { code?: string; message?: string } | undefined;
-const client = new pg.Client({ connectionString: url });
+const client = new pg.Client({ connectionString: url, application_name: TAG });
 try {
   await client.connect();
   await client.query(sql);
@@ -71,11 +74,11 @@ try {
 let after;
 try { after = await readback(); } catch (e) {
   console.log(JSON.stringify({ tree_commit: head, outcome: "unknown", error: error ?? null,
-    reason: `reconciliation readback failed: ${(e as Error).message}; reconcile by hand before any recovery step` }));
+    reason: `settled reconciliation readback failed: ${(e as Error).message}; reconcile by hand before any recovery step` }));
   process.exit(4);
 }
 const verdict = r0007.reconcileRollback(before, after, error);
 console.log(JSON.stringify({ tree_commit: head, ...verdict, error: error ?? null,
   surface_before: before!.census.state, surface_after: after.census.state, marker_after: after.marker,
-  ...(after.census.state === "partial" ? { present: after.census.present, missing: after.census.missing } : {}) }));
+  ...(after.census.state === "partial" ? { present: after.census.present, missing: after.census.missing, traces: after.census.traces } : {}) }));
 process.exit(verdict.exit);

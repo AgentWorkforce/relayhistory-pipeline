@@ -57,9 +57,11 @@ on call. Nothing here is automatic.
    `HOOPDB_OWNER_URL=… bun scripts/hoopdb-0007-rollback.ts --tree <H3 checkout> --expect-commit <H3 sha>`
    - The pinned bytes of all four files are verified, and only their outer BEGIN/COMMIT lines are removed.
    - **Census guard first**, under the migrator lock: the complete named rollback surface (4 ledger rows and 40
-     relation-qualified objects: triggers by name AND relation) is classified. Complete (H3) proceeds. Fully absent is
-     the no-op (`already_rolled_back`). Anything else refuses (55000, "surface is partial", listing what is missing):
-     for example a surviving gate function, or a same-named trigger on the wrong relation.
+     objects) is classified. Each trigger counts as present only with its exact reviewed binding: relation, function,
+     ENABLED, events and level. Any trigger of that name anywhere, enabled or not, is a trace. Complete (every item
+     exactly present) proceeds. Absent (no trace at all) is the no-op (`already_rolled_back`). Anything else refuses
+     (55000, "surface is partial", listing what is missing): for example a surviving gate function, a disabled or
+     mis-bound gate, or a same-named trigger on another relation.
    - Locks: the migrator lock (961996,1), GLOBAL (961996,50000) EXCLUSIVE, ACCESS EXCLUSIVE on `session_summaries` and
      `session_verdicts`, and each down's own locks, all with `lock_timeout 5s`. An open writer times it out and nothing
      changes.
@@ -77,14 +79,18 @@ on call. Nothing here is automatic.
      - 0007's triggers, gate function, runtime view, 3 definer functions and ledger row
      - the 030000, 012000 and 011000 objects and ledger rows (by their own reviewed downs)
    - Sets the readiness marker to **pending** (exactly one row).
-   - The outcome comes from a **fresh read-only readback** after the transaction (surface, the 4 ledger rows, marker),
-     never from the error alone:
-     - exit 0: `rolled_back` (surface absent, marker pending), or `already_rolled_back` (absent, nothing changed). A
-       `note` says when the client saw an error but the readback shows the rollback committed.
-     - exit 3: `refused_unchanged`: the readback equals the one before. Read the error, fix the cause (or abort, see
-       "Recovery"), then re-run.
-     - exit 4: `unknown`: the readback failed or shows any other state. **Stop**; do not start steps 3-6 or a return to
-       H3 until it is reconciled by hand (see "Recovery").
+   - The outcome comes from a **settled readback** after the transaction, never from the error alone. The rollback
+     connection carries a unique `application_name`. A fresh connection waits until no backend carries it (up to 60 s:
+     the transaction has ended, committed or not). It then takes the migrator lock and reads the surface, the 4 ledger
+     rows and the marker in ONE repeatable-read snapshot:
+     - exit 0: `rolled_back` (surface absent, marker pending), or `already_rolled_back` (absent before and after,
+       nothing changed). A `note` says when the client saw an error but the readback shows the rollback committed.
+     - exit 3: `refused_unchanged`: the surface was COMPLETE before and nothing changed (H3 intact). Read the error, fix
+       the cause (or abort, see "Recovery"), then re-run.
+     - exit 5: `refused_not_h3`: nothing changed, but the surface was ALREADY partial (or absent) before this run. This
+       is NOT an intact H3. Stop: manual review with the erase owner.
+     - exit 4: `unknown`: not settled (the rollback backend is still alive), the readback failed, or any other state.
+       **Stop**; do not start steps 3-6 or a return to H3 until it is reconciled by hand (see "Recovery").
 3. **The H2 function boundary**, before the H2 migrator. The standard migrator never rewrites
    `hoopdb_boundary.sessions_function_boundary()`, so after step 2 it still carries the H3 allowlist, and in event-trigger
    mode the H2 migrator refuses `function_boundary_unproven`. Apply the H2 release's reviewed wrapper:
@@ -109,7 +115,8 @@ on call. Nothing here is automatic.
    - readiness for the H2 expected schema through a **genuine runtime login**: `session_user` = `current_user` =
      `bulls96_runtime`, proven to reach the same server and database as the owner connection (an owner-held random
      advisory lock the runtime connection must see)
-   - the complete named rollback surface ABSENT (all 44 items)
+   - the complete named rollback surface ABSENT: no trace of any of the 44 items (any trigger of a listed name,
+     anywhere, counts)
    - the runtime summary ACL exactly, excess included: S/I/U/D on `session_summaries` and no TRUNCATE/REFERENCES/TRIGGER
    - the H2 release's own runtime role guard (`runtimeRoleViolations`: exact approved grants on the full schema)
 6. **H2 images back in** (Bob, Referee, then the rest), and unfreeze.
@@ -129,7 +136,8 @@ The marker alone never proves the schema state. Only step 5 does.
 
 | Observed state | Meaning | Action |
 | --- | --- | --- |
-| Step 2 exited 4 (`unknown`) | The readback failed or shows a state the tool cannot classify | Stop. Re-read with a fresh read-only connection: the census (`SURFACE_CENSUS_SQL` in `src/hoopdb/rollback-0007.ts`), the 4 ledger rows and the marker. Complete with the marker unchanged: as exit 3. Absent with the marker pending: as `rolled_back`. Anything else: manual review with the erase owner. |
+| Step 2 exited 4 (`unknown`) | Not settled, the readback failed, or a state the tool cannot classify | Stop. First settle: no backend may still carry the printed rollback `application_name` (`pg_stat_activity`); end it only after review. Then, under `pg_advisory_lock(961996,1)`, re-read in one repeatable-read snapshot: the census (`SURFACE_CENSUS_SQL` in `src/hoopdb/rollback-0007.ts`), the 4 ledger rows and the marker. Complete with the marker unchanged: as exit 3. Absent with the marker pending: as `rolled_back`. Anything else: manual review with the erase owner. |
+| Step 2 exited 5 (`refused_not_h3`) | Nothing changed, but the surface was already partial (or absent) before this run | Stop. This is not an intact H3: do not unfreeze on it. Manual review with the erase owner. |
 | Step 2 exited 3 | Refused or failed; the readback proves nothing changed (H3 intact, marker unchanged) | Read the error. A "roll forward only" refusal means abort: H3 stays, so run `verify --expect h3` and unfreeze. A lock timeout means re-check quiescence and re-run. 2BP01 names a foreign dependent object: review it with the erase owner, never CASCADE. |
 | Step 2 committed (`rolled_back`), boundary still H3 | Steps 3-5 pending | Step 3, then 4, then 5 |
 | Boundary H2, marker pending | Step 4 pending or failed | Step 4, then 5 |
