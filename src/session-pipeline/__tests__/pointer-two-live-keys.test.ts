@@ -8,7 +8,7 @@
  * Synthetic, secret-free data only.
  */
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import type { ManifestV1 } from "../../shared/vendor.ts";
+import { objectKey, type ManifestV1 } from "../../shared/vendor.ts";
 import { processBatch, type ConsumerDeps } from "../consumer.ts";
 import { MOVE_SETTLE_MS, moveInFlight, movePrecedence } from "../pointer.ts";
 import * as searchIndexModule from "../search-index.ts";
@@ -100,6 +100,62 @@ for (const [mode, flags] of [["pre-read off", {}], ["pre-read on", { preRead: tr
       } finally {
         spy.mockRestore();
       }
+    }, 300_000);
+
+    // A managed upload publication key (`/upload-generations/`) is not one of two date keys: the upload publication owns
+    // that row. Either side of such a pair skips the two-live-keys decision (pointer.ts managedPublicationKey), and the
+    // in-place upsert, which goes through the publication authority, answers it as before. The authority's own answer
+    // (publication_retired: the ignored managed_publication_hint) needs a published generation and is proven on real
+    // PostgreSQL (publication.postgres.test.ts); this pins, fast, that the decision above it is not taken.
+    for (const [clock, extra] of [["settled", {}], ["in flight", { now: () => after(FORKED, 10 * 60_000) }]] as const)
+      test(`the row names a managed publication key (${clock}): the in-place upsert runs, never the two-live-keys decision`, async () => {
+        const r = await rig();
+        const a = await r.writeManifest(5);
+        expect((await r.run("a", r.body(a, "ObjectCreated:Put", "01"), flags)).batchItemFailures).toEqual([]);
+        // The row now names a live managed publication manifest of the same identity. The publication guard trigger
+        // (rightly) refuses such a key from anything but the publication, so the fixture sets it with triggers off.
+        const managed = a.replace("96bulls/org_1/", "96bulls/org_1/upload-generations/g=gen_1/");
+        expect(managed).toContain("/upload-generations/");
+        const bytes = new Uint8Array(await new Response(await r.store.get(objectKey(a))).arrayBuffer());
+        await r.store.put(objectKey(managed), bytes, { contentType: "application/json" });
+        await r.pg.exec("SET session_replication_role = replica");
+        try {
+          expect((await r.pg.query("UPDATE sessions.session_index SET manifest_key = $1 WHERE session_id = 'sess_1' RETURNING 1", [managed])).rows).toHaveLength(1);
+        } finally {
+          await r.pg.exec("SET session_replication_role = origin");
+        }
+        // A plain key of the same session and machine, written last: between two date keys this would take the row
+        // once settled (two_live_keys), or wait with NOTHING written while in flight.
+        const b = await r.writeManifest(1, locB, { created: FORKED });
+        r.calls.length = 0;
+        const out = await put(r, "b", b, "02", { ...flags, ...extra });
+        // The in-place upsert ran (the publication path), and it is the first thing that touched the row.
+        expect(wrote(r)).toBe(true);
+        expect(out.lines.filter((l) => l.message === "session index unchanged")).toEqual([expect.objectContaining({ reason: "stale_or_equal_revision" })]);
+        // No two-live-keys outcome of either kind, and no re-key attempt.
+        expect(out.lines.some((l) => l.reason === "two_live_keys" || l.reason === "move_superseded")).toBe(false);
+        expect(out.lines.some((l) => l.error_code === "pointer_move_not_applied")).toBe(false);
+        expect(r.calls.some((c) => c.kind === "sql" && /DELETE FROM sessions\.session_index/.test(JSON.stringify(c.detail)))).toBe(false);
+        // The row still names the managed key. With no published generation in this rig the authority does not retire
+        // it, so the event ends as the historical moved-session wait, in both clocks alike.
+        expect(await rows(r)).toEqual([{ manifest_key: managed, revision: "5", live: true }]);
+        expect(out.result.batchItemFailures.map((x) => x.itemIdentifier)).toEqual(["b"]);
+        expect(out.lines.filter((l) => l.message === "pointer index failed")).toEqual([expect.objectContaining({ error_code: "pointer_move_pending", retryable: true })]);
+      }, 300_000);
+
+    test("an event for a managed publication key is ignored before any read or write (managed_publication_hint)", async () => {
+      const r = await rig();
+      const a = await r.writeManifest(5);
+      expect((await r.run("a", r.body(a, "ObjectCreated:Put", "01"), flags)).batchItemFailures).toEqual([]);
+      const managed = a.replace("96bulls/org_1/", "96bulls/org_1/upload-generations/g=gen_1/");
+      const bytes = new Uint8Array(await new Response(await r.store.get(objectKey(a))).arrayBuffer());
+      await r.store.put(objectKey(managed), bytes, { contentType: "application/json" });
+      r.calls.length = 0;
+      const out = await put(r, "m", managed, "02", flags);
+      expect(out.result.batchItemFailures).toEqual([]);
+      expect(out.lines.filter((l) => l.message === "object event ignored")).toEqual([expect.objectContaining({ reason: "managed_publication_hint" })]);
+      expect(r.calls).toEqual([]);
+      expect(await rows(r)).toEqual([{ manifest_key: a, revision: "5", live: true }]);
     }, 300_000);
 
     test("settled: the key written last takes the row; the other key's events are terminal no-ops; replays change nothing", async () => {

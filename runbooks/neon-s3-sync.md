@@ -420,8 +420,23 @@ deployed, and only then: a redrive before it fails them again the same way.
 
 - **Approval first.** A redrive is a production action: it needs the owner's
   explicit approval in his own words for that run.
-- **Confirm the deployed build carries the fix.** The session-pipeline Lambda's
-  code must include `MOVE_SETTLE_MS` in `src/session-pipeline/pointer.ts`.
+- **Read back the deployed build; do not assume it.** A landing on `main` is
+  not a deploy. At the time of the redrive, read the revision the
+  session-pipeline function is actually running (its deployed code or image
+  and the commit that was built from) and confirm that commit contains the fix:
+  `MOVE_SETTLE_MS` and `managedPublicationKey` in
+  `src/session-pipeline/pointer.ts` (main
+  `383cb8021481b4fa767911cc4bbaf9d843b0e662` or later). Record the commit you
+  read back in the receipt. If it cannot be read back, do not redrive.
+- **Inventory the whole DLQ first.** The move task returns EVERY message in the
+  DLQ to its source queue, not only the `pointer_move_pending` ones. Before
+  starting it, record the queue's message count (visible and in flight) and the
+  age of its oldest message, and account for every message by the failure that
+  sent it there (the stage's `pointer index failed` lines and their
+  `error_code` for those events). Redrive only when every message is one this
+  fix decides, or one that is safe to deliver again; a message that failed for
+  another reason is handled first, or the redrive waits. Keep the inventory
+  (counts per `error_code`, total, oldest age) for the receipt.
 - **Redrive the DLQ to its source queue**, with placeholders filled from the
   stack outputs (never write them here):
   `aws sqs start-message-move-task --source-arn <session-events DLQ ARN>`
@@ -436,10 +451,12 @@ deployed, and only then: a redrive before it fails them again the same way.
 - **Receipt.** The DLQ's `ApproximateNumberOfMessages` reaches 0 and stays
   there, and no new `pointer_move_pending` log line appears beyond in-flight
   moves younger than an hour, which still retry until their old key's
-  erasure. Record the counts of `two_live_keys` and `move_superseded` lines.
-  The sessions named by `move_superseded` still hold a stale prefix, which
-  needs its erasure (the stale-prefixes-only mode above, with its own
-  approval).
+  erasure. Record the counts of `two_live_keys` and `move_superseded` lines
+  beside the inventory taken before the redrive, and account for any
+  difference between the two (a message that was retried again, or one that
+  ended another way). The sessions named by `move_superseded` still hold a
+  stale prefix, which needs its erasure (the stale-prefixes-only mode above,
+  with its own approval).
 
 ## Run (linuyc, for now)
 
