@@ -255,32 +255,42 @@ export function coalesceIdentity(message: StageMessage):
  *
  * - `stored`: this key's jobs that were never delivered and are not in flight:
  *   not dead-lettered, no attempt counted, and either unleased or under a lease
- *   that has expired (a claim that never started). A job under a live lease, or
- *   one retrying after a delivery, is never touched.
- * - `eligible`: of those, only rows that pass exactly what `coalesceIdentity`
- *   requires of an incoming message: the same stage in the message, a payload
- *   object with a non-empty manifest key, not a deleted pointer, a context that
- *   names this org, workspace, session and machine, payload ids that agree with
- *   it wherever present, a harness on which payload and context agree, and a
- *   safe-integer revision >= 0. Any other row (legacy, deleted, keyless,
- *   self-contradictory) is neither coverage nor a replacement target: it stays
- *   exactly as it is and the message is inserted beside it.
- * - `covered`: an eligible row already carries this revision of this manifest
- *   key, or a newer revision: nothing is written (that job reads at least as
- *   much).
- * - otherwise the eligible job first in claim order (visible_at, id) is
- *   replaced: it is deleted and this message inserted with its visible_at (the
- *   queue position is kept; the enqueue time, id, trace id, work key and
- *   context are the new message's). The DELETE re-checks the not-in-flight
- *   condition on the row's latest version (READ COMMITTED re-evaluation), so a
- *   job a consumer claims or starts meanwhile is never deleted: the message is
- *   then inserted beside it. Deleting also fences an expired claim: its start
- *   and settle match on the job id, which no longer exists.
+ *   that has expired (a claim that never started). A job under a live lease
+ *   (a consumer's claim, or an age-out pass holding it) or one retrying after a
+ *   delivery is never touched.
+ * - `eligible`: of those, only rows a consumer would accept and that pass
+ *   exactly what `checked()` and `coalesceIdentity` require of an incoming
+ *   message: the envelope (`v` = 1, the stage, a context object with a valid
+ *   non-nil uuid trace id, a non-empty string work key), a payload object with a
+ *   non-empty manifest key, not a deleted pointer, a context that names this
+ *   org, workspace, session and machine, payload ids that agree with it
+ *   wherever present, a harness on which payload and context agree, and a
+ *   safe-integer revision >= 0. Any other row (legacy, invalid, deleted,
+ *   keyless, self-contradictory) is neither coverage nor a replacement target:
+ *   it stays exactly as it is and the message is inserted beside it.
+ * - `covering`: the eligible job with the newest revision that already carries
+ *   this revision of this manifest key or a newer one. It is REFRESHED, never
+ *   merely trusted: deleted and re-inserted with its own message and
+ *   visible_at (queue position kept) and a new enqueue time, so it is exactly
+ *   as deliverable as the message would have been under every claim policy
+ *   (FIFO, fresh-first, SUMMARY_MAX_AGE_DAYS). The message itself is not
+ *   written.
+ * - otherwise `target`, the eligible job first in claim order (visible_at, id),
+ *   is replaced: deleted, and this message inserted with its visible_at and a
+ *   new enqueue time (the id, trace id, work key and context are the new
+ *   message's).
+ * - either DELETE re-checks the not-in-flight condition on the row's latest
+ *   version (READ COMMITTED re-evaluation). If a consumer claim or an age-out
+ *   lease took the row meanwhile, nothing is deleted and the message is
+ *   inserted as a fresh job: suppression only ever rests on a job this
+ *   statement itself just made deliverable. Deleting also fences an expired
+ *   claim: its start and settle match on the job id, which no longer exists.
  * - no eligible job: the message is inserted, exactly as the plain INSERT would.
  *
  * No row lock (FOR UPDATE would need UPDATE privilege): producers are serialized
- * by the advisory lock, consumers by the DELETE's re-check. The statement needs
- * exactly SELECT, INSERT and DELETE on the table (`COALESCE_PRIVILEGE_SQL`).
+ * by the advisory lock, consumers and age-out by the DELETE's re-check. The
+ * statement needs exactly SELECT, INSERT and DELETE on the table
+ * (`COALESCE_PRIVILEGE_SQL`).
  */
 function coalesceSql(jobs: string) {
   return `WITH stored AS (
@@ -296,7 +306,13 @@ function coalesceSql(jobs: string) {
                        THEN (message->'revision')::numeric END AS revision,
                   message#>>'{payload,manifestKey}' AS manifest_key
              FROM stored
-            WHERE message->>'stage' = $3
+            WHERE message->'v' = '1'::jsonb
+              AND jsonb_typeof(message->'stage') = 'string' AND message->>'stage' = $3
+              AND jsonb_typeof(message->'ctx') = 'object'
+              AND jsonb_typeof(message#>'{ctx,traceId}') = 'string'
+              AND message#>>'{ctx,traceId}' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+              AND message#>>'{ctx,traceId}' <> '00000000-0000-0000-0000-000000000000'
+              AND jsonb_typeof(message->'workKey') = 'string' AND message->>'workKey' <> ''
               AND jsonb_typeof(message->'payload') = 'object'
               AND jsonb_typeof(message#>'{payload,manifestKey}') = 'string'
               AND message#>>'{payload,manifestKey}' <> ''
@@ -314,34 +330,44 @@ function coalesceSql(jobs: string) {
          ), eligible AS (
            SELECT id, visible_at, revision, manifest_key FROM keyed
             WHERE revision >= 0 AND revision = trunc(revision) AND revision <= 9007199254740991
-         ), covered AS (
-           SELECT 1 FROM eligible
+         ), covering AS (
+           SELECT id, visible_at FROM eligible
             WHERE revision > $9::bigint OR (revision = $9::bigint AND manifest_key = $10)
+            ORDER BY revision DESC, visible_at, id
             LIMIT 1
          ), target AS (
            SELECT id, visible_at FROM eligible
-            WHERE NOT EXISTS (SELECT 1 FROM covered)
+            WHERE NOT EXISTS (SELECT 1 FROM covering)
             ORDER BY visible_at, id
             LIMIT 1
-         ), replaced AS (
-           DELETE FROM ${jobs} AS j USING target
-            WHERE j.id = target.id
+         ), chosen AS (
+           SELECT id, visible_at, true AS refresh FROM covering
+           UNION ALL
+           SELECT id, visible_at, false AS refresh FROM target
+         ), removed AS (
+           DELETE FROM ${jobs} AS j USING chosen
+            WHERE j.id = chosen.id
               AND NOT j.dlq AND j.attempts = 0
               AND (j.lease_id IS NULL OR j.visible_at <= now())
-           RETURNING target.visible_at
+           RETURNING chosen.refresh, chosen.visible_at, j.message
          ), inserted AS (
            INSERT INTO ${jobs} (stage, work_key, trace_id, org_id, workspace_id,
                                 session_id, machine_id, message, visible_at)
-           SELECT m->>'stage', m->>'workKey', (m->'ctx'->>'traceId')::uuid,
-                  m->'ctx'->>'orgId', m->'ctx'->>'workspaceId',
-                  m->'ctx'->>'sessionId', m->'ctx'->>'machineId', m,
-                  least(coalesce((SELECT visible_at FROM replaced), 'infinity'::timestamptz),
-                        now() + make_interval(secs => $2::integer))
-             FROM (SELECT $1::jsonb AS m) AS incoming
-            WHERE NOT EXISTS (SELECT 1 FROM covered)
+           SELECT x.m->>'stage', x.m->>'workKey', (x.m->'ctx'->>'traceId')::uuid,
+                  x.m->'ctx'->>'orgId', x.m->'ctx'->>'workspaceId',
+                  x.m->'ctx'->>'sessionId', x.m->'ctx'->>'machineId', x.m, x.at
+             FROM (
+               SELECT r.message AS m, r.visible_at AS at FROM removed AS r WHERE r.refresh
+               UNION ALL
+               SELECT $1::jsonb,
+                      least(coalesce((SELECT r.visible_at FROM removed AS r WHERE NOT r.refresh), 'infinity'::timestamptz),
+                            now() + make_interval(secs => $2::integer))
+                WHERE NOT EXISTS (SELECT 1 FROM removed AS r WHERE r.refresh)
+             ) AS x (m, at)
            RETURNING id
          )
-         SELECT (SELECT count(*) FROM replaced)::integer AS replaced,
+         SELECT (SELECT count(*) FROM removed WHERE refresh)::integer AS refreshed,
+                (SELECT count(*) FROM removed WHERE NOT refresh)::integer AS replaced,
                 (SELECT count(*) FROM inserted)::integer AS inserted`;
 }
 

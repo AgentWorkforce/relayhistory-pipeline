@@ -113,12 +113,21 @@ describe("summary enqueue coalescing", () => {
     expect(after.enqueued_at.getTime()).toBeGreaterThan(before.enqueued_at.getTime());
   });
 
-  it("an older or equal revision of the same manifest writes nothing; an equal revision of a moved manifest replaces", async () => {
+  it("an older or equal revision of the same manifest only refreshes the covering job; an equal revision of a moved manifest replaces", async () => {
     await enqueue(summary("summary-short", 4));
+    await db.exec("UPDATE sessions.pipeline_jobs SET visible_at = now() - interval '3 days', enqueued_at = now() - interval '3 days'");
     const first = (await rows())[0]!;
-    await enqueue(summary("summary-short", 3));
-    await enqueue(summary("summary-short", 4));
-    expect(await rows()).toEqual([first]);
+    const same = ({ id, enqueued_at, ...rest }: Row) => rest;
+    for (const late of [summary("summary-short", 3), summary("summary-short", 4)]) {
+      await enqueue(late);
+      const [only, ...rest] = await rows();
+      expect(rest).toEqual([]);
+      // The covering job's own message, trace and queue position, with a new enqueue time (deliverable under any
+      // maximum job age): the late message itself is not written.
+      expect(same(only!)).toEqual(same(first));
+      expect(only!.enqueued_at.getTime()).toBeGreaterThan(first.enqueued_at.getTime());
+      expect(only!.trace_id).not.toBe(late.ctx.traceId);
+    }
     await enqueue(summary("summary-short", 4, { key: "moved/manifest.json" }));
     const [moved, ...rest] = await rows();
     expect(rest).toEqual([]);
@@ -223,15 +232,30 @@ describe("summary enqueue coalescing", () => {
       ["a fractional revision", () => base(5.5)],
       ["a negative revision", () => base(-1)],
       ["no revision", () => base(undefined)],
+      // The envelope a consumer would refuse (isStageMessage), whatever its identity says.
+      ["envelope version 2", (r) => { const m = base(r) as Record<string, unknown>; m.v = 2; return m; }],
+      ["no envelope version", (r) => { const m = base(r) as Record<string, unknown>; delete m.v; return m; }],
+      ["a trace id that is not a uuid", (r) => { const m = base(r); m.ctx.traceId = "not-a-uuid"; return m; }],
+      ["the nil trace id", (r) => { const m = base(r); m.ctx.traceId = "00000000-0000-0000-0000-000000000000"; return m; }],
+      ["an empty work key", (r) => { const m = base(r) as Record<string, unknown>; m.workKey = ""; return m; }],
+      ["no work key", (r) => { const m = base(r) as Record<string, unknown>; delete m.workKey; return m; }],
+      ["a numeric work key", (r) => { const m = base(r) as Record<string, unknown>; m.workKey = 7; return m; }],
     ];
     for (const [name, make] of kinds) {
       // Both a "newer" (5) and an "older" (3) stored row: neither may cover nor be replaced.
       for (const stored of [5, 3]) {
         await db.exec("DELETE FROM sessions.pipeline_jobs");
         const legacy = make(stored) as StageMessage;
-        expect(coalesceIdentity(legacy), name).toBeUndefined();
-        // Stored as a legacy producer would have: the plain INSERT.
-        await inTx((tx) => postgresPipelineQueue(tx).send(legacy));
+        // The identity guard refuses the identity kinds; the envelope kinds fail checked() before it ever runs.
+        if (!name.includes("envelope") && !name.includes("trace id") && !name.includes("work key"))
+          expect(coalesceIdentity(legacy), name).toBeUndefined();
+        // Stored as a legacy or foreign writer could have, straight into the table (checked() refuses some of
+        // these envelopes, so the queue itself could not have written them).
+        await db.query(
+          `INSERT INTO sessions.pipeline_jobs (stage, work_key, trace_id, org_id, workspace_id, session_id, machine_id, message)
+           VALUES ('summary-short', 'legacy', $1, $2, $3, 'sess-1', 'machine-1', $4::jsonb)`,
+          [uuidv7(), ORG, WS, JSON.stringify(legacy)],
+        );
         const [original] = await rows();
         const originalMessage = (await db.query("SELECT message FROM sessions.pipeline_jobs")).rows[0];
         const eligible = summary("summary-short", 4);

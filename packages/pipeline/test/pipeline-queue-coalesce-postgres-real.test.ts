@@ -203,6 +203,147 @@ if (!url) {
       }
     }, 60_000);
 
+    // SUMMARY_MAX_AGE_DAYS (review/pipeline-3-summary-fresh-first): its age-out lease statement, copied verbatim
+    // (queue.ts ageOutLeaseSql), its maximum-age claim (summaryClaimSql without a fresh-first window), and its
+    // transfer reduced to what matters here: the leased job leaves the queue for a dead letter, fenced by the lease.
+    const AGE_OUT_LEASE = `WITH aged AS (
+           SELECT id FROM sessions.pipeline_jobs
+            WHERE stage = $1 AND stage IN ('summary-short', 'summary-long')
+              AND enqueued_at < now() - make_interval(days => $2::integer)
+              AND (lease_id IS NULL OR visible_at <= now())
+            ORDER BY enqueued_at, id
+            LIMIT $3::integer
+            FOR UPDATE SKIP LOCKED
+         )
+         UPDATE sessions.pipeline_jobs AS j
+            SET visible_at = now() + make_interval(secs => $4::integer),
+                lease_id = $5::uuid
+           FROM aged
+          WHERE j.id = aged.id
+         RETURNING j.id::text AS id, j.stage, j.org_id, j.workspace_id, j.work_key,
+                   j.trace_id::text AS trace_id, j.attempts, j.message->'ctx'->>'harness' AS harness`;
+    const MAX_AGE_CLAIM = `WITH next AS (
+           SELECT id FROM sessions.pipeline_jobs
+            WHERE stage = $1 AND visible_at <= now()
+              AND enqueued_at >= now() - make_interval(days => $5::integer)
+            ORDER BY visible_at, id
+            LIMIT $2
+            FOR UPDATE SKIP LOCKED
+         )
+         UPDATE sessions.pipeline_jobs AS j
+            SET visible_at = now() + make_interval(secs => $3::integer),
+                lease_id = $4::uuid
+           FROM next
+          WHERE j.id = next.id
+         RETURNING j.id::text AS id, j.message`;
+    type Pool = Awaited<ReturnType<typeof disposable>>["pool"];
+    /** One age-out pass (max age 1 day): lease, then transfer every leased job to the letters. */
+    const ageOut = async (pool: Pool, letters: StageMessage[], hold?: (release: () => Promise<void>) => Promise<void>) => {
+      const client = await pool.connect();
+      try {
+        const lease = crypto.randomUUID();
+        await client.query("BEGIN");
+        const { rows } = await client.query<{ id: string }>(AGE_OUT_LEASE, ["summary-short", 1, 500, 300, lease]);
+        // `hold`: the lease transaction is still open (its row locks held) while something else runs.
+        if (hold) await hold(async () => {});
+        await client.query("COMMIT");
+        for (const row of rows) {
+          const { rows: gone } = await client.query<{ message: StageMessage }>(
+            "DELETE FROM sessions.pipeline_jobs WHERE id = $1::bigint AND lease_id = $2::uuid RETURNING message", [row.id, lease]);
+          letters.push(...gone.map((g) => g.message));
+        }
+        return rows.length;
+      } finally {
+        client.release();
+      }
+    };
+    /** The worker's claim under SUMMARY_MAX_AGE_DAYS=1: what it can deliver now. */
+    const claim = async (pool: Pool) =>
+      (await pool.query<{ id: string; message: StageMessage }>(MAX_AGE_CLAIM, ["summary-short", 10, 300, crypto.randomUUID(), 1])).rows
+        .map((r) => r.message);
+    /** One publication, as the producer runs it: its own write, the probe, then the coalescing fan-out. */
+    const publish = (transact: Awaited<ReturnType<typeof disposable>>["transact"], message: StageMessage) =>
+      transact(async (tx) => {
+        await tx.query("INSERT INTO sessions.publication_marker VALUES ('publish', $1)", [message.revision]);
+        expect(await postgresCoalescePrivileged(tx)).toBe(true);
+        await postgresPipelineQueue(tx, { coalesceSummaries: true }).send(message);
+      });
+    /** A stored job enqueued `days` ago by an earlier publication (the backlog the worker has not reached). */
+    const aged = async (pool: Pool, transact: Awaited<ReturnType<typeof disposable>>["transact"], message: StageMessage, days: number) => {
+      await publish(transact, message);
+      await pool.query(
+        `UPDATE sessions.pipeline_jobs SET enqueued_at = now() - make_interval(days => $1::integer),
+                visible_at = now() - make_interval(days => $1::integer) WHERE message->'ctx'->>'traceId' = $2`,
+        [days, message.ctx.traceId]);
+    };
+
+    it("max age: an old covering job is refreshed, not trusted, so the newest revision survives an age-out pass and is claimed", async () => {
+      const { pool, transact, dispose } = await disposable();
+      try {
+        await pool.query("CREATE TABLE sessions.publication_marker (role text NOT NULL, revision integer NOT NULL)");
+        for (const [stored, incoming] of [[5, 5], [6, 5]] as const) {
+          await pool.query("DELETE FROM sessions.pipeline_jobs");
+          const old = summary("summary-short", stored);
+          await aged(pool, transact, old, 3);
+          // A real publication of an equal (same manifest) or older revision, BEFORE any age-out lease.
+          await publish(transact, summary("summary-short", incoming));
+          const letters: StageMessage[] = [];
+          expect(await ageOut(pool, letters), `${stored}/${incoming}`).toBe(0);
+          const delivered = await claim(pool);
+          expect(delivered.map((m) => [m.revision, m.ctx.traceId]), `${stored}/${incoming}`).toEqual([[stored, old.ctx.traceId]]);
+          expect(letters).toEqual([]);
+        }
+      } finally {
+        await dispose();
+      }
+    }, 60_000);
+
+    it("max age: under a live age-out lease the old job is not coverage; the publication's job is inserted and claimed", async () => {
+      const { pool, transact, dispose } = await disposable();
+      try {
+        await pool.query("CREATE TABLE sessions.publication_marker (role text NOT NULL, revision integer NOT NULL)");
+        const old = summary("summary-short", 5);
+        await aged(pool, transact, old, 3);
+        const letters: StageMessage[] = [];
+        // The age-out pass leases the old job and, while it holds the lease (committed), the publication runs.
+        const lease = crypto.randomUUID();
+        expect((await pool.query(AGE_OUT_LEASE, ["summary-short", 1, 500, 300, lease])).rows.length).toBe(1);
+        const fresh = summary("summary-short", 5);
+        await publish(transact, fresh);
+        const { rows: gone } = await pool.query<{ message: StageMessage }>(
+          "DELETE FROM sessions.pipeline_jobs WHERE lease_id = $1::uuid RETURNING message", [lease]);
+        letters.push(...gone.map((g) => g.message));
+        expect(letters.map((m) => m.ctx.traceId)).toEqual([old.ctx.traceId]);
+        expect((await claim(pool)).map((m) => [m.revision, m.ctx.traceId])).toEqual([[5, fresh.ctx.traceId]]);
+      } finally {
+        await dispose();
+      }
+    }, 60_000);
+
+    it("max age: an age-out lease taken between the publication's read and its delete wins; the publication's job is inserted and claimed", async () => {
+      const { pool, transact, dispose } = await disposable();
+      try {
+        await pool.query("CREATE TABLE sessions.publication_marker (role text NOT NULL, revision integer NOT NULL)");
+        const old = summary("summary-short", 5);
+        await aged(pool, transact, old, 3);
+        const letters: StageMessage[] = [];
+        const fresh = summary("summary-short", 5);
+        let published: Promise<void> | undefined;
+        // The age-out lease statement has run but not committed (it holds the row lock): the publication reads the
+        // old job as unleased coverage, its delete waits on the lock, and after the lease commits it re-checks.
+        const taken = await ageOut(pool, letters, async () => {
+          published = publish(transact, fresh);
+          await new Promise((resolve) => setTimeout(resolve, 300));
+        });
+        await published;
+        expect(taken).toBe(1);
+        expect(letters.map((m) => m.ctx.traceId)).toEqual([old.ctx.traceId]);
+        expect((await claim(pool)).map((m) => [m.revision, m.ctx.traceId])).toEqual([[5, fresh.ctx.traceId]]);
+      } finally {
+        await dispose();
+      }
+    }, 60_000);
+
     it("off: the same 8 parallel producers insert one job each, as today", async () => {
       const { pool, transact, dispose } = await disposable();
       try {

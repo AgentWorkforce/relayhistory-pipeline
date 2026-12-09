@@ -321,20 +321,29 @@ that read it.
   is the only one that enqueues inside one transaction, each `summary-short` /
   `summary-long` message with a full identity and a numeric revision keeps at
   most one pending, never-delivered job per (org, workspace, harness, session,
-  machine, stage): under a per-key `pg_advisory_xact_lock` (held to COMMIT),
-  an existing job with this revision of this manifest or a newer one leaves
-  nothing to write; otherwise the first such job in claim order is replaced
-  by the new message, keeping its `visible_at` (queue position); with none,
-  the message is inserted as today. Only stored jobs that pass the same
-  eligibility as an incoming message count (the message's own stage, a
-  non-empty manifest key, not a deleted pointer, a context naming this org,
-  workspace, session and machine, payload ids and harness agreeing with it, a
-  safe-integer revision): any other stored job is neither coverage nor
-  replaced, and stays as it is beside the new one. A job under a live lease,
-  one with an attempt counted (retrying) or a dead-lettered one is never
-  touched: a new pending job is inserted beside it (the delete re-checks this
-  on the row's latest version, so a claim that lands meanwhile wins). The
-  replacement carries the newest message's trace id, work key, context and
+  machine, stage): under a per-session `pg_advisory_xact_lock` (held to
+  COMMIT), an existing job with this revision of this manifest or a newer one
+  is refreshed rather than trusted: deleted and re-inserted with its own
+  message and `visible_at` (queue position) and a new enqueue time, so it is
+  as deliverable as the new message would have been under any claim policy
+  (FIFO, `SUMMARY_FRESH_FIRST_HOURS`, `SUMMARY_MAX_AGE_DAYS`), and the new
+  message is not written; otherwise the first such job in claim order is
+  replaced by the new message, keeping its `visible_at`; with none, the
+  message is inserted as today. Only stored jobs a consumer would accept and
+  that pass the same eligibility as an incoming message count (envelope
+  version 1, the message's own stage, a valid non-nil uuid trace id, a
+  non-empty work key, a non-empty manifest key, not a deleted pointer, a
+  context naming this org, workspace, session and machine, payload ids and
+  harness agreeing with it, a safe-integer revision): any other stored job is
+  neither coverage nor replaced, and stays as it is beside the new one. A job
+  under a live lease (a consumer's claim or an age-out pass), one with an
+  attempt counted (retrying) or a dead-lettered one is never touched: a new
+  pending job is inserted beside it. The refresh and the replacement both
+  delete with a re-check of that condition on the row's latest version, so a
+  claim or an age-out lease that lands meanwhile wins and the new message is
+  inserted as a fresh job; suppression only ever rests on a job the same
+  statement just made deliverable. The replacement carries the newest
+  message's trace id, work key, context and
   enqueue time, so the observability trigger columns are the newest trace's
   and the superseded traces record no summary event. `status-classify` and
   every other stage always take the plain INSERT. No schema change and no
