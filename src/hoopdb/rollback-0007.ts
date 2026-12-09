@@ -180,18 +180,33 @@ export function combinedRollbackSql(root: string): string {
 }
 
 /**
- * The authoritative cluster and database a statement ran on: the postmaster's exact start instant (integer epoch
- * microseconds: unique per running cluster, changes on restart; a replica or another cluster differs) and the database
- * oid. XIDs are cluster-local, so every transaction-status read and readback must prove it ran where the rollback
- * transaction ran; a mismatch or an unobservable value is unknown, never guessed.
+ * The authoritative XID namespace and database a statement ran on, read in the SAME statement as the check it guards:
+ *  - system_identifier (pg_control_system()): the cluster's identity, fixed at initdb; XIDs are only meaningful within
+ *    it (two clusters never share it, whatever their start times or database oids);
+ *  - in_recovery (pg_is_in_recovery()): must be false: the writer's authority is the PRIMARY (a standby shares the
+ *    system identifier but not the primary's live transaction state);
+ *  - postmaster_start_us: the postmaster's exact start instant (integer epoch microseconds): restart / failover evidence
+ *    (a restarted or promoted server differs, so the result stays unknown);
+ *  - database_oid.
+ * Every transaction-status read and readback must prove it ran where the rollback transaction ran; any mismatch, a
+ * standby, or an unavailable value (e.g. pg_control_system() not readable) is unknown, never guessed. All catalog
+ * references are schema-qualified (pg_catalog), so no search_path object can stand in for them.
  */
-export interface ClusterIdentity { postmaster_start_us: string; database_oid: string }
-export const CLUSTER_ID_COLUMNS = "(extract(epoch FROM pg_postmaster_start_time()) * 1000000)::bigint::text AS postmaster_start_us, "
-  + "(SELECT oid FROM pg_database WHERE datname = current_database())::text AS database_oid";
-const clusterOf = (r: any): ClusterIdentity => ({ postmaster_start_us: String(r?.postmaster_start_us ?? ""), database_oid: String(r?.database_oid ?? "") });
-const validCluster = (c: ClusterIdentity) => /^[0-9]+$/.test(c.postmaster_start_us) && /^[0-9]+$/.test(c.database_oid);
-export const sameCluster = (a: ClusterIdentity, b: ClusterIdentity) =>
-  validCluster(a) && validCluster(b) && a.postmaster_start_us === b.postmaster_start_us && a.database_oid === b.database_oid;
+export interface ClusterIdentity { system_identifier: string; in_recovery: boolean | null; postmaster_start_us: string; database_oid: string }
+export const CLUSTER_ID_COLUMNS = "(SELECT c.system_identifier FROM pg_catalog.pg_control_system() AS c)::text AS system_identifier, "
+  + "pg_catalog.pg_is_in_recovery() AS in_recovery, "
+  + "(extract(epoch FROM pg_catalog.pg_postmaster_start_time()) * 1000000)::bigint::text AS postmaster_start_us, "
+  + "(SELECT d.oid FROM pg_catalog.pg_database AS d WHERE d.datname = pg_catalog.current_database())::text AS database_oid";
+const clusterOf = (r: any): ClusterIdentity => ({
+  system_identifier: String(r?.system_identifier ?? ""),
+  in_recovery: r?.in_recovery === true ? true : r?.in_recovery === false ? false : null,
+  postmaster_start_us: String(r?.postmaster_start_us ?? ""),
+  database_oid: String(r?.database_oid ?? ""),
+});
+const validCluster = (c: ClusterIdentity) => /^[0-9]+$/.test(c.system_identifier) && c.in_recovery === false
+  && /^[0-9]+$/.test(c.postmaster_start_us) && /^[0-9]+$/.test(c.database_oid);
+export const sameCluster = (a: ClusterIdentity, b: ClusterIdentity) => validCluster(a) && validCluster(b)
+  && a.system_identifier === b.system_identifier && a.postmaster_start_us === b.postmaster_start_us && a.database_oid === b.database_oid;
 
 /** What the database shows after a rollback attempt, read on a FRESH read-only connection. */
 export interface RollbackReadback {
@@ -287,18 +302,18 @@ export class RollbackUnsettled extends Error {}
  */
 export interface BackendIdentity { pid: number; backend_start_us: string; application_name: string; xid: string; cluster: ClusterIdentity }
 /** The transaction id expression, evaluated inside the rollback transaction (assigns its xid). */
-export const TXN_ID_EXPR = "txid_current()::text";
+export const TXN_ID_EXPR = "pg_catalog.txid_current()::text";
 /** The exact, TimeZone-independent start of a backend: integer microseconds since the epoch. */
-export const BACKEND_START_US = "(extract(epoch FROM backend_start) * 1000000)::bigint";
+export const BACKEND_START_US = "(extract(epoch FROM backend_start) * 1000000)::bigint"; // a pg_stat_activity column
 /** Run inside the rollback transaction, after `SET LOCAL application_name`: exactly one row, its own backend. */
 export const BACKEND_IDENTITY_SQL =
   `SELECT pid, ${BACKEND_START_US}::text AS backend_start_us, application_name, ${TXN_ID_EXPR} AS xid, ${CLUSTER_ID_COLUMNS}
-     FROM pg_stat_activity WHERE pid = pg_backend_pid()`;
+     FROM pg_catalog.pg_stat_activity WHERE pid = pg_catalog.pg_backend_pid()`;
 /**
  * The settlement witness: the rollback transaction's status. "in progress" while it is open; "committed" / "aborted"
  * once it ended (backend persisting or not); NULL when no longer observable (then the outcome stays unknown).
  */
-export const TXN_STATUS_SQL = `SELECT txid_status($1::bigint) AS status, ${CLUSTER_ID_COLUMNS}`;
+export const TXN_STATUS_SQL = `SELECT pg_catalog.txid_status($1::bigint) AS status, ${CLUSTER_ID_COLUMNS}`;
 /** The verified identity, or an Error (then the transaction is rolled back and nothing else is sent). */
 export function verifiedIdentity(rows: readonly any[], tag: string): BackendIdentity {
   if (rows.length !== 1) throw new Error(`backend identity: ${rows.length} rows for pg_backend_pid()`);

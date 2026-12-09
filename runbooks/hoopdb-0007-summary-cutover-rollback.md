@@ -87,17 +87,20 @@ on call. Nothing here is automatic.
    - Sets the readiness marker to **pending** (exactly one row).
    - The rollback transaction is opened FIRST. Inside it, before any rollback statement, the tool sets a unique
      `application_name` (`SET LOCAL`) and verifies its own identity: the transaction id (`txid_current()`, the
-     settlement witness), its cluster and database (the postmaster's exact start instant and the database oid), plus
+     settlement witness), its XID namespace and authority (`pg_control_system().system_identifier`, a PRIMARY:
+     `pg_is_in_recovery()` false, the postmaster's exact start instant as restart evidence, the database oid), plus
      `pid`, the exact backend start as epoch microseconds and the tag (diagnostics). The cluster and database must equal
      those of the starting readback. That is the very transaction running the downs, even behind a transaction pooler.
      Without a verified identity, or on another cluster/database, the transaction is rolled back and nothing else is
-     sent (exit 2).
+     sent (exit 2). The owner must be able to read `pg_control_system()`; if it cannot, the tool stops at the starting
+     readback with nothing attempted (exit 2).
    - The outcome comes from a **settled readback** after the transaction, never from the error alone. A fresh
      connection waits until that exact TRANSACTION is no longer in progress: `txid_status(xid)` is `committed` or
      `aborted`, up to 60 s, whether or not its backend stays open behind a pooler. Not observable (NULL) or still in
      progress means unknown. XIDs are cluster-local, so every status read and the readback prove, in the same
-     statement, that they ran on the rollback transaction's cluster and database; any mismatch (another cluster behind
-     the same URL, a replica, a restart) means unknown. Then, in ONE transaction, it takes the migrator lock and reads
+     statement, that they ran on the rollback transaction's primary (same system identifier, not in recovery, same
+     postmaster start, same database). Any mismatch (another cluster behind the same URL, even one with an identical
+     start time and database oid; a standby; a restart or failover) or an unavailable value means unknown. Then, in ONE transaction, it takes the migrator lock and reads
      the surface, the 4 ledger rows and the marker in ONE statement. The settled status must agree with that readback: committed means rolled
      back; aborted means refused or the no-op; anything else is unknown. Every output carries `rollback_backend` (the
      verified identity, with `xid`) and `rollback_txn_status`:
@@ -154,7 +157,7 @@ The marker alone never proves the schema state. Only step 5 does.
 
 | Observed state | Meaning | Action |
 | --- | --- | --- |
-| Step 2 exited 4 (`unknown`) | Not settled, the readback failed (connect included), or a state the tool cannot classify | Stop. First settle, ON the printed `rollback_backend.cluster` (check `pg_postmaster_start_time()` and the database oid in the same statement): `SELECT txid_status(<rollback_backend.xid>)` must be `committed` or `aborted` (still `in progress`: find that transaction's backend in `pg_stat_activity` by the printed `pid`/`backend_start_us` and end it only after review; NULL: not observable, reconcile from the catalog alone with the erase owner). Then, in one transaction under `pg_advisory_xact_lock(961996,1)`, re-read with one statement (`READBACK_SQL`): the census (`SURFACE_CENSUS_SQL` in `src/hoopdb/rollback-0007.ts`), the 4 ledger rows and the marker. Complete with the marker unchanged: as exit 3. Absent with the marker pending: as `rolled_back`. Anything else: manual review with the erase owner. |
+| Step 2 exited 4 (`unknown`) | Not settled, the readback failed (connect included), or a state the tool cannot classify | Stop. First settle, ON the printed `rollback_backend.cluster` (check `pg_control_system().system_identifier`, `pg_is_in_recovery()` = false, `pg_postmaster_start_time()` and the database oid in the same statement): `SELECT txid_status(<rollback_backend.xid>)` must be `committed` or `aborted` (still `in progress`: find that transaction's backend in `pg_stat_activity` by the printed `pid`/`backend_start_us` and end it only after review; NULL: not observable, reconcile from the catalog alone with the erase owner). Then, in one transaction under `pg_advisory_xact_lock(961996,1)`, re-read with one statement (`READBACK_SQL`): the census (`SURFACE_CENSUS_SQL` in `src/hoopdb/rollback-0007.ts`), the 4 ledger rows and the marker. Complete with the marker unchanged: as exit 3. Absent with the marker pending: as `rolled_back`. Anything else: manual review with the erase owner. |
 | Step 2 exited 5 (`refused_not_h3`) | Nothing changed, but the surface was already partial (or absent) before this run | Stop. This is not an intact H3: do not unfreeze on it. Manual review with the erase owner. |
 | Step 2 exited 3 | Refused or failed; the readback proves nothing changed (H3 intact, marker unchanged) | Read the error. A "roll forward only" refusal means abort: H3 stays, so run `verify --expect h3` and unfreeze. A lock timeout means re-check quiescence and re-run. 2BP01 names a foreign dependent object: review it with the erase owner, never CASCADE. |
 | Step 2 committed (`rolled_back`), boundary still H3 | Steps 3-5 pending | Step 3, then 4, then 5 |

@@ -10,9 +10,13 @@ import {
 } from "../rollback-0007.ts";
 
 const ROOT = join(import.meta.dir, "../../..");
-/** Two clusters (A: the rollback's; B: another cluster/database behind the same URL). */
-const A = { postmaster_start_us: "1796700000000001", database_oid: "16384" };
-const B = { postmaster_start_us: "1796700000000002", database_oid: "16384" };
+/** A: the rollback's primary. B: another cluster behind the same URL. */
+const A = { system_identifier: "7445566778899001122", in_recovery: false, postmaster_start_us: "1796700000000001", database_oid: "16384" };
+const B = { system_identifier: "7445566778899009999", in_recovery: false, postmaster_start_us: "1796700000000002", database_oid: "16384" };
+/** The lander's fault injection: another cluster with the SAME postmaster start and database oid as A. */
+const SAME_TUPLE = { ...A, system_identifier: "7445566778899005555" };
+/** A's standby: same system identifier, in recovery (not the writer's authority). */
+const STANDBY = { ...A, in_recovery: true };
 
 test("the combined rollback is one transaction around the four pinned bodies, in order", () => {
   const sql = combinedRollbackSql(ROOT);
@@ -109,7 +113,9 @@ test("0007 rollback: the tool's verdict comes from the reconciliation readback, 
   expect(reconcileRollback(h3, { ...rolled, txn: "aborted" }, {})).toMatchObject({ outcome: "unknown", exit: 4, reason: expect.stringContaining("ABORTED") });
   // Readbacks from different clusters/databases (or an unobservable one): unknown, whatever they show.
   expect(reconcileRollback(h3, { ...h3, cluster: B }, { code: "55000" })).toMatchObject({ outcome: "unknown", exit: 4, reason: expect.stringContaining("different clusters") });
-  expect(reconcileRollback(h3, { ...h3, cluster: { postmaster_start_us: "", database_oid: "16384" } }, { code: "55000" })).toMatchObject({ outcome: "unknown", exit: 4 });
+  expect(reconcileRollback(h3, { ...h3, cluster: { ...A, system_identifier: "" } }, { code: "55000" })).toMatchObject({ outcome: "unknown", exit: 4 });
+  expect(reconcileRollback(h3, { ...h3, cluster: SAME_TUPLE }, { code: "55000" })).toMatchObject({ outcome: "unknown", exit: 4 });
+  expect(reconcileRollback(h3, { ...h3, cluster: STANDBY }, { code: "55000" })).toMatchObject({ outcome: "unknown", exit: 4 });
 });
 
 test("0007 rollback: the backend identity is verified, exact and TimeZone-independent (epoch microseconds, never text)", () => {
@@ -117,7 +123,11 @@ test("0007 rollback: the backend identity is verified, exact and TimeZone-indepe
   expect(BACKEND_IDENTITY_SQL).toContain("(extract(epoch FROM backend_start) * 1000000)::bigint");
   expect(BACKEND_IDENTITY_SQL).not.toContain("backend_start::text");
   expect(BACKEND_IDENTITY_SQL).toContain("txid_current()::text AS xid"); // the transaction witness, assigned inside it
-  expect(TXN_STATUS_SQL).toContain("SELECT txid_status($1::bigint) AS status, ");
+  expect(TXN_STATUS_SQL).toContain("SELECT pg_catalog.txid_status($1::bigint) AS status, ");
+  for (const sql of [BACKEND_IDENTITY_SQL, TXN_STATUS_SQL, READBACK_SQL]) {
+    expect(sql).toContain("pg_catalog.pg_control_system()"); // the XID namespace (system identifier)
+    expect(sql).toContain("pg_catalog.pg_is_in_recovery()"); // primary authority
+  }
   expect(BACKEND_IDENTITY_SQL).toContain("pg_postmaster_start_time()"); // the cluster, in the same statement
   expect(TXN_STATUS_SQL).toContain("pg_postmaster_start_time()");
   expect(READBACK_SQL).toContain("pg_postmaster_start_time()");
@@ -126,6 +136,9 @@ test("0007 rollback: the backend identity is verified, exact and TimeZone-indepe
   expect(() => verifiedIdentity([{ pid: 41, backend_start_us: "1", application_name: tag, xid: null, ...A }], tag)).toThrow("not verified");
   expect(() => verifiedIdentity([{ pid: 41, backend_start_us: "1", application_name: tag, xid: "0", ...A }], tag)).toThrow("not verified");
   expect(() => verifiedIdentity([{ pid: 41, backend_start_us: "1", application_name: tag, xid: "9", postmaster_start_us: null, database_oid: "1" }], tag)).toThrow("not verified");
+  // The system identifier unavailable, or a standby: never verified.
+  expect(() => verifiedIdentity([{ pid: 41, backend_start_us: "1", application_name: tag, xid: "9", ...A, system_identifier: null }], tag)).toThrow("not verified");
+  expect(() => verifiedIdentity([{ pid: 41, backend_start_us: "1", application_name: tag, xid: "9", ...STANDBY }], tag)).toThrow("not verified");
   // An overridden tag, no row, two rows, a missing or non-integer start: never verified.
   expect(() => verifiedIdentity([{ pid: 41, backend_start_us: "1", application_name: "from-url" }], tag)).toThrow("not verified");
   expect(() => verifiedIdentity([], tag)).toThrow("0 rows");
@@ -211,6 +224,14 @@ test("0007 rollback: settlement follows the rollback TRANSACTION (txid_status), 
   const w = fake(["aborted"], B);
   await expect(settledReadback(w.query, id, { sleep })).rejects.toThrow("not the rollback transaction's");
   expect(w.calls).toEqual(["status?9001"]);
+  // The lander's two-cluster fault injection: identical postmaster start and database oid, a DIFFERENT system
+  // identifier, the same numeric XID aborted there: never taken as the rollback's status.
+  const t = fake(["aborted"], SAME_TUPLE);
+  await expect(settledReadback(t.query, id, { sleep })).rejects.toThrow("not the rollback transaction's");
+  expect(t.calls).toEqual(["status?9001"]);
+  // A's standby (same system identifier, in recovery): not the writer's authority: unknown.
+  await expect(settledReadback(fake(["aborted"], STANDBY).query, id, { sleep })).rejects.toBeInstanceOf(RollbackUnsettled);
+  await expect(settledReadback(fake(["committed"], A, SAME_TUPLE).query, id, { sleep })).rejects.toThrow("the readback ran on");
   // The status is A's, but the readback lands on B: unknown.
   await expect(settledReadback(fake(["committed"], A, B).query, id, { sleep })).rejects.toThrow("the readback ran on");
   // A stale caller passing a tag string (or anything but the verified identity) fails loudly, never polls NULL.
