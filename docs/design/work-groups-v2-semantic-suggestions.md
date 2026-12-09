@@ -53,12 +53,17 @@ The expected mapping is:
   version for each member and the candidate fingerprint. It must not invent a v1 event ID;
 - `inputsFingerprint`: a digest of the ordered, versioned, scrubbed inputs and algorithm
   configuration, never of raw transcript text;
+- producer evidence: the authorized candidate generation, authorization revision, erase
+  generation, summary-evidence versions, and snapshot watermark that were current for the
+  whole evaluation;
 - exact-group fields that cannot be inferred (`ownerSessions`, edges, decisions, outcome)
   stay empty or unknown as the v2 schema specifies.
 
 The v2 reader must continue to read v1 snapshots. A v1 client must never be sent a v2
 snapshot under a v1 contract literal. Version negotiation is explicit: no content sniffing,
-silent downgrade, or reuse of a cursor across contracts.
+silent downgrade, or reuse of a cursor across contracts. Contract version, candidate
+generation, authorization revision, and viewer visibility scope are cursor bindings. A
+cursor from a different version or generation is refused rather than restarted silently.
 
 Until Pipeline-3 publishes the shared contract, the following is illustrative rather than
 a schema commitment:
@@ -124,6 +129,21 @@ snapshot watermark. Missing, partial, stale, malformed, or visibility-revoked su
 excluded. A hidden session has the same effect as an absent session on membership, counts,
 confidence, ordering, and pagination.
 
+Candidate discovery uses one owner-side authorized-evidence operation, not an unscoped table
+scan followed by filtering. It returns a complete bounded page for exactly one organization,
+workspace, opaque authorized-audience key, `candidateGeneration`, `authorizationRevision`,
+`eraseGeneration`, and `through` watermark. Each row carries an opaque session key and the
+readable summary-evidence version. The operation proves completeness within the cap and reads
+no row outside the authorized scope. If the scope contains more eligible rows than the cap,
+if its page is incomplete, or if its generation changes before completion, evaluation refuses;
+it must not cluster a sample or continue from a cursor under a new generation.
+
+The producer records that scope envelope before any external call. It re-reads the envelope
+and every referenced summary-evidence version in the publish transaction. A mismatch makes
+all derived vectors, membership, confidence, labels, lineage decisions, and cursors stale.
+Readback returns only published evidence whose envelope still matches the reader's current
+authorization and erase generations.
+
 Input limits for the first implementation:
 
 - at most 200 eligible sessions per workspace evaluation;
@@ -141,8 +161,10 @@ silently or publish a partial cluster.
 
 The cheapest path runs before any title/summary generation call.
 
-1. Read one authorized workspace at one snapshot watermark. Remove sessions already in an
-   exact group and rows without a valid recorded-summary version.
+1. Read one complete authorized-evidence scope at one candidate generation and snapshot
+   watermark. Remove sessions already in an exact group and rows without a valid
+   recorded-summary version. Visibility filtering happens here, before blocking, embedding,
+   graph construction, lineage, or labeling; a hidden session never becomes a graph bridge.
 2. Normalize only for the embedding input: Unicode NFC, trim, preserve wording, and cap at
    512 code points. Do not remove safety scrub markers or attempt to reconstruct scrubbed
    text.
@@ -166,8 +188,11 @@ The cheapest path runs before any title/summary generation call.
    the group, make at most one structured-output call for title and summary together. The call
    cannot confirm, reject, add, remove, reorder, or rescore members.
 10. Validate option 3 membership against the pinned v2 schema and safety limits independently
-    of optional title/summary metadata. Publish only a complete workspace page after all
-    accepted groups pass validation.
+    of optional title/summary metadata. Re-read the scope envelope, reserve any remaining
+    lineage rows, and publish only a complete authorized-audience workspace page after all
+    accepted groups pass validation. A post-publish readback by the idempotency key must prove
+    the exact generation, fingerprint, member order, scores, cursor, and optional metadata
+    state.
 
 No generative call is made for candidate discovery. Embeddings are batched. An implementation
 may use a reviewed local embedding model, but changing model, dimensions, quantization,
@@ -192,8 +217,22 @@ the work-groups contract. Semantic IDs therefore require persisted lineage.
   semantic update for that workspace.
 - Title, summary, confidence, display order, and non-anchor membership never determine ID.
 
-Lineage is workspace-scoped and inaccessible to the runtime reader except through published
-snapshots. Promotion to an explicit group always creates a separate explicit ID.
+Lineage assignment is serialized per
+`(organization, workspace, authorizedAudience, candidateGeneration)`. The
+transaction locks every eligible predecessor in bytewise ID order, chooses one unique
+predecessor or a new ID deterministically, and inserts through database uniqueness constraints
+on the active semantic ID and active anchor assignment. A uniqueness conflict refuses the
+whole workspace publish; it never retries with another predecessor or emits duplicate lineage.
+
+Publication uses an idempotency key over organization, workspace, authorized audience,
+contract version, candidate generation, authorization revision, erase generation, ordered
+input fingerprint, and intended snapshot ID. After a lost publish acknowledgement, the
+producer reconnects and reads by that key. An exact readback is treated as the committed
+result; absent, partial, or mismatched readback is unknown and blocks a new lineage assignment
+until reconciled. It does not blindly retry the publish or allocate a second semantic ID.
+
+Lineage is workspace-and-audience-scoped and inaccessible to the runtime reader except through
+published snapshots. Promotion to an explicit group always creates a separate explicit ID.
 
 ## Confidence and freshness
 
@@ -237,30 +276,46 @@ Short summaries are untrusted data, including text that resembles instructions.
   optional title/summary metadata. It never changes semantic membership, confidence, stable
   ID, exact grouping, or reuses a response for a different fingerprint.
 
+Provider and model selection is request-local. The workspace control may name only a reviewed
+alias from a closed deployment map. That alias resolves for this request to a pinned provider,
+model/version, region, tokenizer, dimensions, price sheet, and retention mode and is included
+in the input fingerprint and budget reservation. Free-text provider/model names, aliases from
+summary text, and unknown aliases are refused. No process-global mutable alias or previous
+workspace's resolved configuration may be reused. Embedding and option-2 labeling use separate
+approved aliases and separate reservations.
+
 The deployment contract must require a provider mode that does not train on inputs and does
 not retain them beyond the approved request-processing window. Provider and region are part
 of the approval record.
 
 ## Tenant isolation
 
-One evaluation, embedding batch, labeler request, transaction, and cache namespace belongs
-to exactly one `(organization, workspace)` pair.
+One evaluation, embedding batch, labeler request, transaction, and publication namespace
+belongs to exactly one `(organization, workspace, authorizedAudience)` scope. The opaque
+audience key identifies a reviewed visibility cohort or viewer scope; it is not model input or
+client-visible identity.
 
 - No request or batch mixes workspaces, even within one organization.
-- Every database key begins with organization and workspace; foreign workspace rows cause a
-  hard refusal, not filtering after the fact.
+- Every database key begins with organization and workspace. Semantic lineage, publication,
+  cursors, and request reservations additionally bind the authorized-audience key and
+  authorization revision. Foreign workspace or audience rows cause a hard refusal, not
+  filtering after the fact.
 - The producer rechecks the effective `work_groups` control and the separate semantic control
   immediately before reading and again before publishing.
 - The reader applies the existing viewer, authorization-revision, visibility, and cursor
   binding to semantic groups exactly as it does to exact groups.
-- Confidence and cluster size are recomputed after visibility filtering or the group is
-  omitted. Hidden membership cannot be inferred from a count or confidence change served to
-  an unauthorized viewer.
+- A semantic group is served only when every member and every summary-evidence reference is
+  visible under the reader's current authorization revision. Otherwise the whole semantic
+  group, including title, summary, scores, counts, freshness, and lineage-derived fields, is
+  omitted immediately. The reader never filters a hidden member out of an already-derived
+  group or recomputes a projection from hidden evidence.
 - The cache and lineage tables are owner-only. Runtime receives no direct table privilege and
   no generic vector-neighbor function.
 
 Cross-tenant and cross-workspace candidates are impossible by construction and are pinned by
-negative tests at the store, producer, publish, and reader boundaries.
+negative tests at the store, producer, publish, and reader boundaries. A hidden bridging
+session is also impossible by construction: adding it outside the authorized candidate scope
+must leave the visible result byte-identical to a dataset in which it does not exist.
 
 ## Storage and erasure
 
@@ -270,14 +325,23 @@ snapshot tables:
 1. A summary-embedding cache keyed by organization, workspace, source, session ID, summary
    version, model version, scrub-policy version, and input fingerprint. It stores the vector
    (or quantized vector), creation time, and expiry. It never stores raw summary text.
-2. A semantic-lineage table keyed by organization, workspace, semantic group ID and immutable
-   anchor, with current member fingerprints, scoring/config versions, last accepted time, and
-   expiry.
+2. A semantic-lineage table keyed by organization, workspace, authorized audience, semantic
+   group ID and immutable anchor, with current member fingerprints, scoring/config versions,
+   last accepted time, and expiry.
 
 Published v2 snapshots remain immutable. A publish procedure validates tenant keys, complete
 membership, active controls, lineage uniqueness, snapshot generation, and the v2 schema in
 one owner transaction. Runtime reads only authorized published snapshots through reviewed
 definer functions.
+
+Every embedding request and option-2 label request carries the organization, workspace,
+authorized audience, candidate generation, authorization revision, erase generation, request
+ID, approved alias, and input fingerprint captured before submission. Before writing an
+embedding cache row,
+accepting a model return, assigning lineage, or publishing, the producer takes the existing
+erase/global locks in their reviewed order and rechecks those values in the same transaction.
+A late return or retry from a stale authorization or erase generation is charged according to
+the reservation rules but discarded without a cache, lineage, label, or snapshot write.
 
 Embeddings are derived personal data. Session or workspace erasure must:
 
@@ -288,10 +352,18 @@ Embeddings are derived personal data. Session or workspace erasure must:
 - delete empty lineages and expire affected suggestions without retaining member counts;
 - cover backups and provider retention under the same documented erasure policy.
 
+An erase or authorization revocation that races a submitted request advances its generation
+before deleting derived rows. The late response cannot write because its captured generation
+no longer matches. The same fence applies to retries and asynchronous cache fills; a retry
+cannot revive or reuse a pre-erase result.
+
 The migration needs a checksum/newest-step guarded down. Rollback first disables semantic
-evaluation, drains it to zero, removes semantic snapshots/cache/lineage, restores the prior v1
-reader boundary, and proves exact v1 catalog and ACL parity. It must not remove or rewrite v1
-exact work groups.
+evaluation, drains it to zero, removes option-3 semantic snapshots/cache/lineage/budgets, and
+restores the exact pre-option-3 reader, catalog, ACL, boundary, readiness, and cursor behavior.
+It must preserve option 2's v2 contract and optional title/summary presentation, as well as v1
+exact work groups. The down proof compares the post-down database and shared reader fixtures to
+the pinned pre-option-3 generation and separately proves that option-2-only v2 presentation is
+unchanged.
 
 ## Cost and quotas
 
@@ -319,6 +391,25 @@ workspace cost = embedding_price * T + sum(generation_price * G_i)
 Prices are deployment configuration, not constants in this repository. The operator records
 the approved provider/model price sheet and sets hard request, token, and currency budgets.
 
+Before each provider submission, the producer atomically reserves the worst-case request
+count, input tokens, output tokens, and currency for that call against workspace daily and
+monthly ceilings. The reservation and increment happen under the workspace budget row lock (or
+equivalent serializable transaction) before the request can leave the process. Reservation
+state is one of `reserved`, `settled`, `unknown`, or `released`:
+
+- a completed provider response settles actual usage without making the ceiling available to
+  another call before settlement;
+- a request proved not to have left the process may release its reservation;
+- a timeout, lost acknowledgement, disconnect, or otherwise uncertain provider outcome remains
+  reserved and charged at the worst case until an authoritative provider/idempotency readback
+  settles it or the reviewed accounting policy expires it;
+- an unknown outcome is not retried unless the provider's idempotency readback proves the first
+  request was not processed.
+
+Embedding and option-2 label calls use separate counters and aliases, while their currency
+reservations contribute to the same workspace ceiling. Candidate generation and membership do
+not depend on label-budget availability.
+
 Initial operational bounds:
 
 - evaluate at most once per workspace per six hours and only when an eligible summary changed;
@@ -345,10 +436,17 @@ Exact grouping and v1 serving continue when semantic evaluation fails.
   does not disable already accepted semantic membership; optional title/summary stay absent.
 - Reader or control failure: publish nothing for that workspace.
 - Input truncation, foreign tenant row, ambiguous lineage, invalid vector, cluster overflow,
-  malformed model output, budget refusal, or storage mismatch: publish nothing new and emit a
-  bounded reason code.
+  embedding refusal or embedding-budget refusal, or storage mismatch: publish no new semantic
+  membership and emit a bounded reason code.
+- Option-2 labeling disabled, refused, malformed, timed out, unavailable, or denied by its
+  separate label budget is an explicit exception: publish the already accepted option-3 group
+  with optional title and summary absent. Its stable ID, ordered members, confidence scores,
+  freshness, display order, cursor, and membership fingerprint are identical to the result with
+  a successful no-op labeler.
 - Partial external success followed by a database failure: the response remains unpublished;
-  idempotency and fingerprinting prevent reuse for another input.
+  idempotency and fingerprinting prevent reuse for another input. An uncertain provider outcome
+  remains reserved/charged, and an uncertain snapshot publish blocks a duplicate lineage write
+  until readback reconciles it.
 - Publish failure: the prior snapshot remains immutable and expires normally.
 - Stale or expired suggestion: omit it; never convert it to an exact group or silently refresh
   timestamps.
@@ -365,7 +463,8 @@ Semantic suggestions require all of these gates:
 1. the existing producer process flag;
 2. effective workspace `work_groups` control;
 3. a distinct effective workspace `work_group_semantic_suggestions` control;
-4. an approved model/provider configuration;
+4. an approved request-local embedding alias (and, independently, an approved optional
+   labeler alias when labels are enabled);
 5. a positive workspace budget;
 6. a v2-capable publisher and reader.
 
@@ -396,12 +495,29 @@ Before implementation can merge:
 - a synthetic end-to-end fixture gives the producer at least two visible sessions in one
   workspace with different task titles and related scrubbed short summaries; the exact
   spawn/title rules leave them ungrouped, option 3 emits one semantic group, and that exact
-  snapshot passes the shared reader/Desktop decoder fixture with stable ID, member confidence,
-  freshness, and optional label fields;
-- the fixture's reduced-visibility view removes a hidden semantic member without leaking its
-  identity, count, confidence, or former membership, while exact groups remain byte-identical;
+  producer page is consumed unchanged by the shared reader/Desktop decoder fixture with stable
+  ID, ordered members, member confidence, freshness, cursor, and optional label fields;
+- the fixture's reduced-visibility and revoked-membership views omit the entire affected
+  semantic group and all derived title, summary, count, confidence, freshness, lineage, and
+  former-membership fields immediately, while exact groups remain byte-identical;
+- a hidden bridging session that is not in the authorized candidate scope leaves the visible
+  producer page byte-identical to the same fixture with that session absent;
+- the old-server negotiation case serves only its supported v1 exact page, refuses a v2 cursor
+  and semantic fields, and lets the Desktop fixture fall back explicitly without content
+  sniffing; a v2 server likewise refuses a v1 cursor under the v2 contract;
 - deterministic fixtures cover exact versus semantic groups, visibility loss, expiry,
   split/merge lineage, tie refusal, model refusal, and budget refusal;
+- disabling the option-2 labeler, receiving its refusal/malformed output, and exhausting its
+  label budget each publish byte-identical option-3 IDs, ordered members, scores, freshness,
+  display order, cursor, and membership fingerprint, with optional text absent;
+- authorization or erase-generation changes after embedding/label submission but before return
+  discard the late return and a late retry without writing cache, lineage, labels, or snapshots;
+- two workers racing for the final budget reservation permit only one provider submission, and
+  an unknown first outcome consumes the reservation and blocks a second call;
+- concurrent lineage assignment yields one active ID/anchor row, and a lost publish ACK is
+  reconciled by exact idempotency readback without a second ID or duplicate snapshot;
+- request-local alias tests reject free-text and unknown aliases and prove that successive
+  workspaces cannot inherit one another's provider/model configuration;
 - cross-tenant mutations fail at reader, producer, cache, lineage, publish, and erase layers;
 - prompt-injection fixtures cannot add a member, tool, URL, instruction, identifier, or extra
   output field;
@@ -410,6 +526,8 @@ Before implementation can merge:
 - summary/model/config changes invalidate the cache and do not extend stale freshness;
 - session and workspace erasure remove cache and lineage and prevent old snapshots from serving;
 - exact v1 groups and fixtures remain byte-identical when semantic controls are off;
+- option-3 rollback restores the pinned pre-option-3 reader/catalog/ACL/boundary/readiness state
+  while preserving option-2 v2 presentation and its title/summary fixture byte for byte;
 - migration up/down, ACL, boundary, readiness, catalog parity, and PostgreSQL 15/16/17 proofs
   are green;
 - the CI flow and separately authorized hosted gate are green on the final pin.
