@@ -52,7 +52,15 @@ const SEARCH_PHASE_FIELDS = ["source_read_ms", "index_scan_ms", "locked_apply_ms
  */
 const QUEUE_LATENCY_FIELDS = ["event_age_ms", "s3_event_age_ms"];
 
+/**
+ * The scheduled search-jobs run line's counters (session-pipeline/lambda.ts "search jobs run"): jobs whose run
+ * failed, and the hosted work-group evidence catch-up's visited, enqueued and skipped sessions for that invocation.
+ * Counts only (BOUNDED_COUNT_FIELDS), never an id. The catch-up's heartbeat row stays the readiness source.
+ */
+const SEARCH_JOBS_RUN_FIELDS = ["job_failed", "catch_up_visited", "catch_up_enqueued", "catch_up_skipped"];
+
 export const ALLOWED_LOG_FIELDS = new Set([
+  ...SEARCH_JOBS_RUN_FIELDS,
   // The staged run summary line: the pass was answered from a cached size refusal (search-index.ts StagedRefusals).
   "cached_refusal",
   "service", "deployment", "deployment_id", "stage", "status", "outcome", "attempt",
@@ -177,6 +185,7 @@ export const BOUNDED_COUNT_FIELDS: ReadonlyMap<string, number> = new Map([
   ...SEARCH_PHASE_FIELDS.map((f): [string, number] => [f, Number.MAX_SAFE_INTEGER]),
   ...SUMMARY_INPUT_FIELDS.map((f): [string, number] => [f, Number.MAX_SAFE_INTEGER]),
   ...QUEUE_LATENCY_FIELDS.map((f): [string, number] => [f, Number.MAX_SAFE_INTEGER]),
+  ...SEARCH_JOBS_RUN_FIELDS.map((f): [string, number] => [f, 1_000_000]),
 ]);
 
 function boundedCount(v: unknown, max: number): number | undefined {
