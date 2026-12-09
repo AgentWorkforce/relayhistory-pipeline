@@ -10,7 +10,7 @@
  * seq, writes, and records the outcome. A refusal before the hand-off is recorded here.
  *
  *   key -> keyRoot -> flag scope -> witness key (config) -> status (idempotency) -> object GET
- *   -> age (hosted: older than maxObjectAgeMs is deleted unread, `expired`) -> SSE (HISTORY_UPLOAD_INBOX_SSE, default off) -> witness (MAC, exp) -> binding (tenant, seq) -> journal (seq not ahead) -> bytes (size, d=)
+ *   -> age (hosted: older than maxObjectAgeMs acks `expired`, body cancelled, nothing written or deleted) -> SSE (HISTORY_UPLOAD_INBOX_SSE, default off) -> witness (MAC, exp) -> binding (tenant, seq) -> journal (seq not ahead) -> bytes (size, d=)
  *   -> zstd -> JSON + parseDeliveryRequest -> account -> origin (+ b=) -> prepareForAdmission
  *   -> status "handed_off" -> enqueueAdmission -> delete the upload object
  *
@@ -176,8 +176,8 @@ export interface PromoteUploadDeps {
   /** The admission queue send (hosted) or the self-host consumer's notify. */
   enqueue: AsyncAdmissionTarget["enqueue"];
   /**
-   * The oldest an upload object may be (now - LastModified) when it is read for promotion; older is deleted and
-   * acked `expired`. Hosted sets UPLOAD_INBOX_MAX_OBJECT_AGE_MS (upload-admission-lambda.ts); absent (self-host,
+   * The oldest an upload object may be (now - LastModified) when it is promoted; older acks `expired` with the body
+   * cancelled and nothing written or deleted (the inbox lifecycle removes it). Hosted sets UPLOAD_INBOX_MAX_OBJECT_AGE_MS (upload-admission-lambda.ts); absent (self-host,
    * whose store has no inbox lifecycle and whose scan retries in place): no limit.
    */
   maxObjectAgeMs?: number;
@@ -187,7 +187,11 @@ export interface PromoteUploadDeps {
 
 export type PromoteResult =
   /** handed_off: an admission-inbox object now holds the batch; refused: a terminal §6 refusal is recorded. */
-  /** expired: the object was older than maxObjectAgeMs, so it was deleted unread (no status: the poll answers upload_unknown). */
+  /**
+   * expired: the object was older than maxObjectAgeMs. Its body was cancelled before this code consumed it, and nothing
+   * was recorded or deleted: the inbox lifecycle removes it (the status poll answers pending until then, then
+   * upload_unknown).
+   */
   | { action: "ack"; outcome: "handed_off" | "refused" | "already_promoted" | "gone" | "expired"; code?: UploadRefusalCode }
   /** Transient or configuration: leave the object, re-drive later. `code` is an operational code, never a refusal. */
   | { action: "retry"; code: string; error?: unknown }
@@ -314,13 +318,16 @@ export async function promoteUpload(key: string, deps: PromoteUploadDeps): Promi
   }
   const cancel = () => object.body.cancel().catch(() => {});
   const putAtMs = object.meta.lastModified instanceof Date ? object.meta.lastModified.getTime() : Number.NaN;
-  // The enforced read deadline (hosted): an object older than maxObjectAgeMs is never read, only removed, so the
-  // inbox lifecycle expiry (sized past this age) can never race a promotion, however late the message arrives (a
-  // late first receive, a last-moment DLQ redrive, a repeated redrive). Judged on the store's own clock (LastModified
-  // is the object's creation) against this consumer's; before every other check, so nothing is recorded for it.
+  // The enforced read deadline (hosted): an object older than maxObjectAgeMs is never promoted, so the inbox
+  // lifecycle expiry (sized past this age) can never race a promotion, however late the message arrives (a late
+  // first receive, a last-moment DLQ redrive, a repeated redrive). Judged on the store's own clock (LastModified is the
+  // object's creation) against this consumer's, before every other check. The GET already requested the body: it is
+  // cancelled before this code consumes any of it. Nothing is recorded and nothing is deleted: a delete by bare key
+  // here could hide a newer upload re-PUT at the same key after another worker's delete, while this one was paused.
+  // The lifecycle rule removes the object instead, per version and by that version's own age.
   if (deps.maxObjectAgeMs !== undefined && Number.isFinite(putAtMs) && putAtMs > 0 && now - putAtMs > deps.maxObjectAgeMs) {
     await cancel();
-    return removeUpload({ action: "ack", outcome: "expired" });
+    return { action: "ack", outcome: "expired" };
   }
   const refuse = async (code: UploadRefusalCode, receiptId?: string): Promise<PromoteResult> => {
     await cancel();

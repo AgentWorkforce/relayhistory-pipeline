@@ -60,11 +60,12 @@
  *                              container, the upload-admission queue + DLQ + mapping + alarms, the consumer's
  *                              bucket and key grants, and the inbox wall (bucket-policy Deny `s3:*` on the
  *                              inbox for everyone but the consumer, the upload role and the eraser; identity
- *                              Deny on the writer, reader and srv-writer), and the bucket's `expire-upload-inbox`
- *                              lifecycle rule (inbox objects eligible after 15 days, uploadInboxLifecycleRule). The plan
- *                              contract accepts it only as its own "upload inbox rollout" / "upload inbox update"
- *                              phase; the lifecycle rule added to a stage that already has the inbox is its own
- *                              "upload inbox lifecycle" phase.
+ *                              Deny on the writer, reader and srv-writer). The plan contract accepts it only as
+ *                              its own "upload inbox rollout" / "upload inbox update" phase. With
+ *                              `transcriptStore.uploadInboxLifecycle` also set (consumer first), the bucket's
+ *                              `expire-upload-inbox` lifecycle rule (inbox objects eligible after 15 days,
+ *                              uploadInboxLifecycleRule): its own "upload inbox lifecycle" phase, accepted only
+ *                              once the capture's state shows the consumer carrying the read deadline.
  *
  * Cross-account sessions worker (decision 0007; stacks/aws/cross-account-worker-policy.ts), default OFF:
  *
@@ -163,6 +164,8 @@ import {
   uploadInboxObjects,
   uploadInboxLifecycleRule,
   UPLOAD_INBOX_LIFECYCLE_RULE_ID,
+  UPLOAD_INBOX_MAX_OBJECT_AGE_DAYS_VAR,
+  UPLOAD_INBOX_READ_DEADLINE_DAYS,
   type UploadAdmissionInputs,
 } from "./upload-inbox.ts";
 import {
@@ -281,6 +284,14 @@ export interface TranscriptStoreInputs {
    * (upload-inbox.ts uploadPresignIssuerPolicy). Inert while the flag is off.
    */
   uploadPresignIssuer?: true;
+  /**
+   * Default off. `true` (with `historyUploadDirectInfra` on) adds the inbox prefix's lifecycle rule
+   * (upload-inbox.ts uploadInboxLifecycleRule) to the transcripts bucket. Consumer first: set it only once the
+   * deployed upload-admission consumer carries the read deadline; the plan contract's "upload inbox lifecycle"
+   * phase refuses it otherwise (the capture's state must show the deadline in the consumer's environment), and
+   * never inside the upload inbox rollout. Needs the upload inbox; inert while the flag is off.
+   */
+  uploadInboxLifecycle?: true;
   /**
    * The session pipeline (session-pipeline.ts): S3 manifest events -> SQS -> Lambda -> Supabase
    * pointer + ClickHouse index. Omit for the store alone.
@@ -438,12 +449,16 @@ export function assertTranscriptStoreInputs(
   if (inputs.region !== TRANSCRIPT_REGION) refuse(`transcript content must stay in ${TRANSCRIPT_REGION} (migration plan, regional boundaries), got ${inputs.region}`);
   if (inputs.partition !== TRANSCRIPT_PARTITION) refuse(`partition must be exactly ${TRANSCRIPT_PARTITION}, got ${JSON.stringify(inputs.partition)}`);
   for (const k of Object.keys(store))
-    if (k !== "managementEvents" && k !== "auditPrincipalArn" && k !== "inboxAuthorityKeyRoot" && k !== "uploadControlRoleArn" && k !== "uploadInboxSse" && k !== "uploadAdmission" && k !== "uploadPresignIssuer" && k !== "sessionPipeline" && k !== "sessionReadApi" && k !== "bufferedGcRoleArn" && k !== "crossAccountWorkerRoleArn" && k !== "rearmSweeperRoleArn" && k !== "sessionAnalysisRunnerRoleArn" && k !== "backlogOpsRoles" && k !== "inboxBridgeUserArn" && k !== "adoptIdentities") refuse(`transcriptStore.${k} is not a known setting`);
+    if (k !== "managementEvents" && k !== "auditPrincipalArn" && k !== "inboxAuthorityKeyRoot" && k !== "uploadControlRoleArn" && k !== "uploadInboxSse" && k !== "uploadAdmission" && k !== "uploadPresignIssuer" && k !== "sessionPipeline" && k !== "sessionReadApi" && k !== "bufferedGcRoleArn" && k !== "crossAccountWorkerRoleArn" && k !== "rearmSweeperRoleArn" && k !== "sessionAnalysisRunnerRoleArn" && k !== "backlogOpsRoles" && k !== "inboxBridgeUserArn" && k !== "uploadInboxLifecycle" && k !== "adoptIdentities") refuse(`transcriptStore.${k} is not a known setting`);
   assertBufferedGcRoleArn(store.bufferedGcRoleArn, inputs.accountId);
   if (store.crossAccountWorkerRoleArn !== undefined) assertCrossAccountWorkerRoleArn(store.crossAccountWorkerRoleArn, inputs.accountId);
   if (store.rearmSweeperRoleArn !== undefined) assertRearmSweeperRoleArn(store.rearmSweeperRoleArn);
   if (store.sessionAnalysisRunnerRoleArn !== undefined) assertSessionAnalysisRunnerRoleArn(store.sessionAnalysisRunnerRoleArn);
   if (store.backlogOpsRoles !== undefined) assertBacklogOpsRoles(store.backlogOpsRoles, inputs.accountId, stage);
+  if (store.uploadInboxLifecycle !== undefined) {
+    if (store.uploadInboxLifecycle !== true) refuse("transcriptStore.uploadInboxLifecycle must be true (omit for off)");
+    if (store.uploadAdmission === undefined) refuse("transcriptStore.uploadInboxLifecycle needs the upload inbox (transcriptStore.uploadAdmission)");
+  }
   if (store.inboxBridgeUserArn !== undefined) {
     assertInboxBridgeUserArn(store.inboxBridgeUserArn, inputs.accountId, stage);
     // The wall and its key grants exist only with the upload inbox: a bridge principal without it would be inert.
@@ -1126,8 +1141,8 @@ export function assertTranscriptStorePlanContract(planText: string, capture: Tra
   // The inbox bridge's wall entry and key statements (inboxBridgeUserArn) are added alone too.
   const inboxBridgePhase = inboxBridgeGrantsPhase(compact.operations, capture.detailedPlanText, refuse);
   if (inboxBridgePhase) return inboxBridgePhase;
-  // The inbox prefix's lifecycle rule: exactly as built, alone or inside the upload inbox rollout.
-  const lifecyclePhase = uploadInboxLifecyclePhase(compact.operations, capture.detailedPlanText, refuse);
+  // The inbox prefix's lifecycle rule: exactly as built, alone, after the consumer with the read deadline.
+  const lifecyclePhase = uploadInboxLifecyclePhase(compact.operations, capture.detailedPlanText, capture.stateSnapshotText, refuse);
   if (lifecyclePhase) return lifecyclePhase;
   // The upload inbox (HISTORY_UPLOAD_DIRECT_INFRA=on) rolls out and updates alone.
   const uploadPhase = uploadInboxPhase(compact.operations, capture.detailedPlanText, capture.stateSnapshotText, refuse);
@@ -1768,19 +1783,22 @@ const INBOX_BRIDGE_SID_LINE = /^ {2}[+-]\s+(?:- )?Sid:\s*InboxBridge/;
 const INBOX_BRIDGE_ENTRY = /^\s*(?:[+-]\s+)?- arn:aws:iam::\d{12}:user\/96bulls-[a-z0-9-]+-inbox-bridge\s*$/;
 
 /**
- * The upload inbox lifecycle phase (decision 0004; upload-inbox.ts uploadInboxLifecycleRule). The transcripts
- * bucket's `lifecycleRules` gain the inbox rule (or move an earlier version of it to the current one): the planned
- * rules must be exactly transcriptLifecycleRules({ uploadInbox: true }), and the live side exactly the three
- * bucket-wide rules, in place, with at most an earlier inbox rule after them. Two shapes:
+ * The upload inbox lifecycle phase (decision 0004; upload-inbox.ts uploadInboxLifecycleRule; transcriptStore
+ * .uploadInboxLifecycle). The transcripts bucket's `lifecycleRules` gain the inbox rule (or move an earlier version
+ * of it to the current one): the planned rules must be exactly transcriptLifecycleRules({ uploadInbox: true }), and
+ * the live side exactly the three bucket-wide rules, in place, with at most an earlier inbox rule after them.
  *
- *   alone    everything else is noop and `lifecycleRules` is the only changed property of `transcripts`;
- *   rollout  inside the upload inbox rollout (an upload resource is created): the lifecycle diff is checked here and
- *            uploadInboxPhase judges the rest of the plan (the rollout already lets `transcripts` update).
+ * Consumer first, enforced: the phase deploys alone (everything else noop, `lifecycleRules` the only changed property
+ * of `transcripts`), never inside the upload inbox rollout or an update, and the capture's state snapshot must show
+ * the upload-admission consumer applied with the read deadline in its environment
+ * (UPLOAD_INBOX_MAX_OBJECT_AGE_DAYS_VAR = the deadline in days, which the handler refuses to run against if it
+ * disagrees with its own). So the lifecycle can never reach an object a deployed consumer would still promote. The
+ * deploy has no snapshot; it is bound to the capture's state by the capture's version digest (capture-verify.ts).
  *
- * Never inside an upload inbox update, and removing the rule is never a phase (the planned side must carry it).
- * Undefined when no changed line of the transcripts block names the inbox rule.
+ * Removing the rule is never a phase (the planned side must carry it). Undefined when no changed line of the
+ * transcripts block names the inbox rule.
  */
-function uploadInboxLifecyclePhase(operations: ReadonlyMap<string, string>, detailedPlanText: string, refuse: (why: string) => never): TranscriptStorePlanPhase | undefined {
+function uploadInboxLifecyclePhase(operations: ReadonlyMap<string, string>, detailedPlanText: string, stateSnapshotText: string | undefined, refuse: (why: string) => never): TranscriptStorePlanPhase | undefined {
   if (operations.get("transcripts") !== "update") return undefined;
   const block = planResourceBlock(detailedPlanText.split(/\r?\n/), "transcripts");
   if (!block.some((l) => /^ {2}[+-] /.test(l) && l.includes(UPLOAD_INBOX_LIFECYCLE_RULE_ID))) return undefined;
@@ -1801,15 +1819,34 @@ function uploadInboxLifecyclePhase(operations: ReadonlyMap<string, string>, deta
   const earlierInbox = earlier !== undefined && earlier[0]!.startsWith(item) && earlier.slice(1).every((l) => !l.startsWith(item)) &&
     earlier.some((l) => l.trim() === `ID: ${UPLOAD_INBOX_LIFECYCLE_RULE_ID}` || l.trim() === `- ID: ${UPLOAD_INBOX_LIFECYCLE_RULE_ID}`);
   if (liveText !== baseText && !earlierInbox) say("the bucket-wide lifecycle rules must stay byte-identical and in place");
-  const upload = [...UPLOAD_INBOX_RESOURCES, PRESIGN_ISSUER_RESOURCE].filter((r) => (operations.get(r) ?? "noop") !== "noop");
   const changes = () => [...operations].filter(([, a]) => a !== "noop").map(([r, a]) => `${r}:${a}`).join(", ");
-  if (upload.length > 0) {
-    if (upload.every((r) => operations.get(r) === "create")) return undefined;
-    return say(`deploys alone or inside the upload inbox rollout, never in an upload inbox update: ${changes()}`);
-  }
+  if ([...UPLOAD_INBOX_RESOURCES, PRESIGN_ISSUER_RESOURCE].some((r) => (operations.get(r) ?? "noop") !== "noop"))
+    say(`the lifecycle rule follows a deployed consumer: never inside the upload inbox rollout or an update (deploy those first): ${changes()}`);
   if ([...operations].some(([r, a]) => r !== "transcripts" && a !== "noop")) say(`must deploy alone (only transcripts may update): ${changes()}`);
   if (live.properties.size !== 1 || planned.properties.size !== 1) say("lifecycleRules must be the only changed property of transcripts");
+  if (stateSnapshotText !== undefined) assertConsumerCarriesReadDeadline(stateSnapshotText, say);
   return "upload inbox lifecycle";
+}
+
+/** The capture's state has the upload-admission consumer applied (created/updated) with the read deadline in its env. */
+function assertConsumerCarriesReadDeadline(stateSnapshotText: string, refuse: (why: string) => never): void {
+  let objects: Array<{ key: string; text: string }>;
+  try {
+    objects = (JSON.parse(stateSnapshotText) as { objects: Array<{ key: string; text: string }> }).objects ?? [];
+  } catch {
+    return refuse("the state snapshot is not valid JSON");
+  }
+  const hits = objects.filter((o) => o.key === `${alchemyStatePrefix(TRANSCRIPT_STAGE)}/upload-admission.json`);
+  if (hits.length !== 1) return refuse(`consumer first: the state snapshot has ${hits.length} upload-admission records (deploy the consumer with the read deadline first)`);
+  let fn: { status?: unknown; props?: { env?: Record<string, unknown> } };
+  try {
+    fn = JSON.parse(hits[0]!.text) as typeof fn;
+  } catch {
+    return refuse("the upload-admission state record is not valid JSON");
+  }
+  if (fn.status !== "created" && fn.status !== "updated") refuse("consumer first: upload-admission is not applied in state (created or updated)");
+  if (fn.props?.env?.[UPLOAD_INBOX_MAX_OBJECT_AGE_DAYS_VAR] !== UPLOAD_INBOX_READ_DEADLINE_DAYS)
+    refuse(`consumer first: the applied upload-admission consumer does not carry the read deadline (${UPLOAD_INBOX_MAX_OBJECT_AGE_DAYS_VAR}=${UPLOAD_INBOX_READ_DEADLINE_DAYS}); deploy it (upload inbox update) and verify it live first`);
 }
 
 /** One side of a resource block's changed lines, split by top-level property (name -> its lines, header included). */
@@ -2571,10 +2608,10 @@ function assertPendingSrvWriterKeyUpdate(stateSnapshotText: string, refuse: (why
  * asynchronous, so it is the backstop: the erasure job deletes every version
  * explicitly (DeleteObjectVersion), which is immediate.
  *
- * With the upload inbox declared (historyUploadDirectInfra), a fourth rule, last, expires the inbox prefix's
- * current objects too (upload-inbox.ts uploadInboxLifecycleRule, decision 0004). Without it the rules are
- * byte-identical to before. The plan contract accepts that rule's change only as "upload inbox lifecycle"
- * (alone) or inside the upload inbox rollout, and only exactly as built here.
+ * With the upload inbox declared (historyUploadDirectInfra) and transcriptStore.uploadInboxLifecycle set, a fourth
+ * rule, last, expires the inbox prefix's current objects too (upload-inbox.ts uploadInboxLifecycleRule, decision
+ * 0004). Without it the rules are byte-identical to before. The plan contract accepts that rule's change only as
+ * "upload inbox lifecycle", alone, consumer first, and only exactly as built here.
  */
 export function transcriptLifecycleRules(opts: { uploadInbox?: boolean } = {}) {
   return [
@@ -3159,7 +3196,7 @@ export const transcriptStoreStage = (i: TranscriptStageInputs) =>
         // Last, as live: the rearm sweeper's five statements (unset, the policy is byte-identical).
         ...(i.transcriptStore.rearmSweeperRoleArn !== undefined ? rearmSweeperBucketStatements({ bucketArn: n.bucketArn, roleArn: i.transcriptStore.rearmSweeperRoleArn }) : []),
       ] as never,
-      lifecycleRules: transcriptLifecycleRules({ uploadInbox: uploadInboxRoles !== undefined }) as never,
+      lifecycleRules: transcriptLifecycleRules({ uploadInbox: uploadInboxRoles !== undefined && i.transcriptStore.uploadInboxLifecycle === true }) as never,
       logging: { targetBucket: accessLogs.bucketName as unknown as string, targetPrefix: ACCESS_LOG_PREFIX, targetObjectKeyFormat: { PartitionedPrefix: { PartitionDateSource: "EventTime" } } as never },
       tags: i.tags("transcripts"),
     });

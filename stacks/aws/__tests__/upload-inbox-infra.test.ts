@@ -174,6 +174,8 @@ describe("flag off renders the stack byte-identical", () => {
         admissionOnly:await render({...base,transcriptStore:{...store,uploadControlRoleArn:'${controlRoleArn}',uploadInboxSse:'aws:kms',uploadAdmission:ua}}),
       };
       res[k].issuerOnly=await render({...base,transcriptStore:{...store,uploadControlRoleArn:'${controlRoleArn}',uploadInboxSse:'aws:kms',uploadAdmission:ua,uploadPresignIssuer:true}});
+      res[k].lifecycleOnly=await render({...base,transcriptStore:{...store,uploadControlRoleArn:'${controlRoleArn}',uploadInboxSse:'aws:kms',uploadAdmission:ua,uploadInboxLifecycle:true}});
+      if(store.sessionPipeline) res[k].onLifecycle=await render({...base,historyUploadDirectInfra:true,transcriptStore:{...store,uploadControlRoleArn:'${controlRoleArn}',uploadInboxSse:'aws:kms',uploadAdmission:ua,uploadInboxLifecycle:true}});
       if(store.sessionPipeline) res[k].on=await render({...base,historyUploadDirectInfra:true,transcriptStore:{...store,uploadControlRoleArn:'${controlRoleArn}',uploadInboxSse:'aws:kms',uploadAdmission:ua}});
       if(store.sessionPipeline) res[k].onIssuer=await render({...base,historyUploadDirectInfra:true,transcriptStore:{...store,uploadControlRoleArn:'${controlRoleArn}',uploadInboxSse:'aws:kms',uploadAdmission:ua,uploadPresignIssuer:true}});
       if(store.sessionPipeline) res[k].onIssuerOnly=await render({...base,historyUploadDirectInfra:true,transcriptStore:{...store,uploadInboxSse:'aws:kms',uploadAdmission:ua,uploadPresignIssuer:true}});
@@ -183,7 +185,7 @@ describe("flag off renders the stack byte-identical", () => {
   const parsed = readRenderMatrix(script);
   const maxConcurrency20 = parsed.maxConcurrency20 as string;
   delete parsed.maxConcurrency20;
-  const renders = parsed as Record<string, { absent: string; explicitFalse: string; controlOnly: string; sseOnly: string; admissionOnly: string; issuerOnly: string; on?: string; onIssuer?: string; onIssuerOnly?: string }>;
+  const renders = parsed as Record<string, { absent: string; explicitFalse: string; controlOnly: string; sseOnly: string; admissionOnly: string; issuerOnly: string; lifecycleOnly: string; on?: string; onLifecycle?: string; onIssuer?: string; onIssuerOnly?: string }>;
   const uploadSids = ["DenyUploadInbox", "UploadInboxOnlyItsRoles", "UploadInboxOnlyEraserOrConsumerDeletes", "DesktopUploadEncryptsInboxViaS3", "UploadAdmissionEncryptsAndReadsViaS3",
     "UploadAdmissionReadsTombstonesDeletesUploads", "UploadAdmissionPromotes", "UploadAdmissionListsForMissingKeys", "UploadAdmissionNoHistoryNoAdmin", "UploadAdmissionReads"];
 
@@ -195,6 +197,7 @@ describe("flag off renders the stack byte-identical", () => {
       expect(r.sseOnly).toBe(r.absent);
       expect(r.admissionOnly).toBe(r.absent);
       expect(r.issuerOnly).toBe(r.absent);
+      expect(r.lifecycleOnly).toBe(r.absent);
     });
     it(`${scenario}: off declares no upload resource, Sid, queue rule or output`, () => {
       const off = renders[scenario]!.absent;
@@ -243,6 +246,8 @@ describe("flag off renders the stack byte-identical", () => {
         UPLOAD_ADMISSION_BUCKET: bucketName, UPLOAD_ADMISSION_SECRET_ID: u.secret,
         // Decision 0005: the consumer admits itself with the S3 ledger, and refuses to start with anything else.
         INGEST_KEY_ROOT: "96bulls", INGEST_LEDGER: "s3", NODE_OPTIONS: "--enable-source-maps",
+        // The read-deadline marker the plan contract reads back before the inbox lifecycle (consumer first).
+        UPLOAD_INBOX_MAX_OBJECT_AGE_DAYS: "14",
       });
       // No secret value anywhere in the rendered stack: only the container's name.
       expect(JSON.stringify(on)).not.toMatch(/upload_witness_key|cloudflare_queue_token|UPLOAD_WITNESS_KEY/);
@@ -261,10 +266,16 @@ describe("flag off renders the stack byte-identical", () => {
       expect(queue.redrivePolicy.maxReceiveCount).toBeGreaterThan(0);
       expect(queue.redrivePolicy.deadLetterTargetArn).toBe(u.dlqArn);
       expect(byName("upload-admission-dlq").messageRetentionPeriod).toBe("14 days");
-      // The inbox prefix expires (decision 0004): the bucket-wide rules as off, then the inbox rule, last.
-      expect(byName("transcripts").lifecycleRules).toEqual(transcriptLifecycleRules({ uploadInbox: true }));
-      expect(JSON.parse(renders[scenario]!.absent).resources.find((r: any) => r.name === "transcripts").props.lifecycleRules).toEqual(transcriptLifecycleRules());
-      expect(byName("transcripts").lifecycleRules.at(-1)).toMatchObject({ ID: "expire-upload-inbox", Filter: { Prefix: "96bulls/.upload-inbox/" }, Expiration: { Days: 15 } });
+      // Consumer first: the inbox on alone leaves the lifecycle as off; uploadInboxLifecycle then adds the inbox rule,
+      // last, and changes nothing else.
+      const lifecycleOf = (render: string) => JSON.parse(render).resources.find((r: any) => r.name === "transcripts").props.lifecycleRules;
+      expect(byName("transcripts").lifecycleRules).toEqual(transcriptLifecycleRules());
+      expect(lifecycleOf(renders[scenario]!.absent)).toEqual(transcriptLifecycleRules());
+      const withLifecycle = JSON.parse(renders[scenario]!.onLifecycle!);
+      expect(lifecycleOf(renders[scenario]!.onLifecycle!)).toEqual(transcriptLifecycleRules({ uploadInbox: true }));
+      expect(lifecycleOf(renders[scenario]!.onLifecycle!).at(-1)).toMatchObject({ ID: "expire-upload-inbox", Filter: { Prefix: "96bulls/.upload-inbox/" }, Expiration: { Days: 15 } });
+      const strip = (r: any) => JSON.stringify(r.resources.map((x: any) => (x.name === "transcripts" ? { ...x, props: { ...x.props, lifecycleRules: null } } : x)));
+      expect(strip(withLifecycle)).toBe(strip(on));
       const dlqAlarm = byName("upload-admission-dlq-alarm");
       expect(dlqAlarm.Dimensions).toEqual([{ Name: "QueueName", Value: u.dlq }]);
       expect(dlqAlarm.MetricName).toBe("ApproximateNumberOfMessagesVisible");
