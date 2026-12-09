@@ -3,27 +3,18 @@
 -- it lives outside src/hoopdb/migrations and supabase/rollbacks, so forward migration bytes and the release generation
 -- are unchanged. Applying it to a real database needs Khaliq's explicit approval.
 --
--- Sequence (runbooks/hoopdb-0007-summary-cutover-rollback.md):
---   1. Quiesce writers and freeze transition writers: scale Bob Costas (summary-short/long) and Referee
---      (status-classify) to zero (H3 Bob needs the 0007 functions this file drops), and freeze operator erase (no erase
---      request, no worker-transition selection) from here until verified H2 PASS (step 5) or H3 recovery. This file
---      proves the whole path eligible under its locks, but those locks end at its COMMIT.
---   2. THIS FILE: removes every 0007 object and its ledger row, and sets the readiness marker to pending, so the database
---      can no longer claim the H3 PASS.
---   3. The upstream downs, newest first: 20261208030000, 20261208012000, 20261208011000.
---   4. The H2 tree's boundary wrapper (refreshReleaseBoundary) under the migrator lock: the H2 function boundary.
---   5. The H2 image's own migrator: restores the runtime role's session_summaries ACL (SELECT/INSERT/UPDATE/DELETE) and
---      readiness at the H2 generation. This file touches neither the runtime role's ACL nor the boundary.
---   6. Verify H2 (marker PASS at the H2 generation and the H2 boundary body), then 7. H2 images back in.
--- Each step is its own transaction: the whole sequence is NOT atomic. See the runbook for recovery at every boundary.
--- Between steps 2 and 5, H2-era summary writers get a retryable 42501: run 2-5 back to back with writers at zero.
+-- RUN IT ONLY THROUGH scripts/hoopdb-0007-rollback.ts (src/hoopdb/rollback-0007.ts): that tool executes this body and the
+-- three pinned upstream downs (20261208030000, 20261208012000, 20261208011000) inside ONE owner transaction, each with its
+-- own guards and RESTRICT drops. Any refusal or late failure (a guard, a lock timeout, 2BP01 from an unexpected dependent
+-- object) rolls back all four steps, 0007 included. The outer BEGIN/COMMIT below exist only so this file stays a complete,
+-- reviewable unit; the tool strips exactly those two lines.
 --
--- Before any destructive statement, under its locks, it proves the WHOLE full-H2 path eligible: its own guards, and every
--- guard of the three upstream downs that run after it (their applied checksums, no later upstream step, and the 030000
--- data guard: no worker transition, no classified/unverified receipt, sweep row, outcome or sweep event). So no down can
--- first refuse after 0007 is gone.
--- One transaction: it either completes entirely or changes nothing (a refusal or a lock timeout rolls back).
--- Re-running after success is a no-op with a NOTICE. Any partial or foreign state refuses (55000) for manual review.
+-- Runbook: runbooks/hoopdb-0007-summary-cutover-rollback.md (writer and catch-up quiescence first; afterwards the H2 boundary
+-- wrapper, the H2 migrator and the full verify). This body touches neither the runtime role's ACL nor the boundary.
+--
+-- Before any destructive statement, under its locks, it checks the whole suffix for clear refusals: its own guards, the
+-- exact upstream suffix above the H2 tip, the downs' applied checksums, the objects they drop, and the 030000 data guard.
+-- These are not load-bearing for safety: the single transaction is.
 BEGIN ISOLATION LEVEL READ COMMITTED;
 SET LOCAL lock_timeout = '5s';
 -- The migrator's lock: no migrate run can interleave.
@@ -40,13 +31,6 @@ DECLARE
   v_objects int;
   v_rows int;
   v_missing text;
-  v_rels oid[];
-  v_procs oid[];
-  v_trigs oid[];
-  v_cons oid[];
-  v_types oid[];
-  v_cols int2[];
-  v_dependents text;
 BEGIN
   IF to_regclass('sessions.__96bulls_migrations') IS NULL OR to_regclass('sessions.__96bulls_role_validation') IS NULL THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='0007 rollback: migration ledger and readiness marker required';
@@ -145,57 +129,6 @@ BEGIN
     ) AS o(what, present) WHERE NOT o.present;
   IF v_missing IS NOT NULL THEN
     RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='full-H2 rollback: an object a down needs is missing: ' || v_missing;
-  END IF;
-  -- Catalog dependency safety: every DROP in the four steps is RESTRICT. Any object OUTSIDE the drop set that depends
-  -- (normal dependency) on a relation, row type, function, trigger or constraint the steps drop, or on a column the 030000
-  -- down drops, would make that later step fail (2BP01) after earlier steps committed. Refuse now instead.
-  v_rels := ARRAY[to_regclass('sessions.session_summaries_runtime'), to_regclass('sessions.work_group_evidence_catch_up_health'),
-    to_regclass('sessions.work_group_evidence_catch_up_cursor'), to_regclass('sessions.session_erasure_sweep_outcomes'),
-    to_regclass('sessions.session_erasure_sweeps'), to_regclass('sessions.operator_erase_install_mode')]::oid[];
-  IF EXISTS (SELECT 1 FROM pg_class WHERE oid = ANY(v_rels) AND NOT (relkind = 'r' OR (relkind = 'v' AND oid = to_regclass('sessions.session_summaries_runtime')))) THEN
-    RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='full-H2 rollback: an object to drop has an unsupported relation kind';
-  END IF;
-  SELECT array_agg(reltype) INTO v_types FROM pg_class WHERE oid = ANY(v_rels);
-  v_procs := ARRAY[to_regprocedure('sessions.summary_erase_statement_gate()'),
-    to_regprocedure('sessions.summary_write_fenced_v1(text,text,text,text[])'), to_regprocedure('sessions.summary_publish_v1(jsonb)'),
-    to_regprocedure('sessions.summary_stamp_turns_v1(text,text,text,text,text,text,bigint,integer)'),
-    to_regprocedure('sessions.work_group_evidence_catch_up_run_v1(integer)'), to_regprocedure('sessions.work_group_evidence_catch_up_v1(integer)'),
-    to_regprocedure('sessions.operator_erase_select_worker_transition_v1(boolean,text,text)'),
-    to_regprocedure('sessions.ingest_operator_sweep_settle(text,text,text,text,integer,uuid,text,bigint,text)'),
-    to_regprocedure('sessions.ingest_operator_sweep_authorize(text,text,text,text,integer,uuid)'),
-    to_regprocedure('sessions.ingest_operator_sweep_claim(uuid,text,text)'), to_regprocedure('sessions.ingest_operator_sweep_end(text,text,text,text,text)'),
-    to_regprocedure('sessions.ingest_operator_runtime_record_unverified_azure(text,text,text,text,uuid,text,text,boolean)'),
-    to_regprocedure('sessions.ingest_operator_runtime_record_unverified(text,text,text,text,uuid,boolean)'),
-    to_regprocedure('sessions.operator_erase_record_unverified_core(text,text,text,text,boolean,boolean)'),
-    to_regprocedure('sessions.operator_erase_admission_v1(boolean)'), to_regprocedure('sessions.operator_erase_receipt_class()'),
-    to_regprocedure('sessions.operator_erase_install_mode_v1()'), to_regprocedure('sessions.operator_erase_mode_text()'),
-    to_regprocedure('sessions.operator_erase_worker_history_v1()'), to_regprocedure('sessions.operator_erase_eligible_v1(text,text,text,text)'),
-    to_regprocedure('sessions.ingest_operator_sweep_row_guard()'), to_regprocedure('sessions.operator_erase_install_mode_guard()')]::oid[];
-  SELECT array_agg(oid) INTO v_trigs FROM pg_trigger WHERE NOT tgisinternal AND (tgrelid = ANY(v_rels) OR tgname IN (
-    'ingest_erase_fence_summary_lock', 'ingest_erase_fence_verdict_lock', 'session_erasure_receipts_class', 'session_erasure_sweeps_fixed',
-    'operator_erase_install_mode_one_way', 'operator_erase_install_mode_no_truncate'));
-  SELECT array_agg(oid) INTO v_cons FROM pg_constraint WHERE conrelid = ANY(v_rels) OR (conrelid = to_regclass('sessions.session_erasure_receipts')
-    AND conname IN ('session_erasure_receipts_unverified', 'session_erasure_receipts_legacy_bytes', 'session_erasure_receipts_completed_class', 'session_erasure_receipts_status_check'))
-    OR (conrelid = to_regclass('sessions.session_erasure_events') AND conname = 'session_erasure_events_kind_check');
-  SELECT array_agg(attnum) INTO v_cols FROM pg_attribute WHERE attrelid = to_regclass('sessions.session_erasure_receipts')
-    AND attname IN ('sweep_hard_stop_at', 'legacy_residual', 'verification_class') AND NOT attisdropped;
-  SELECT string_agg(DISTINCT pg_describe_object(d.classid, d.objid, d.objsubid), '; ') INTO v_dependents
-    FROM pg_depend d
-   WHERE d.deptype = 'n'
-     AND ((d.refclassid = 'pg_class'::regclass AND d.refobjid = ANY(v_rels))
-       OR (d.refclassid = 'pg_class'::regclass AND d.refobjid = to_regclass('sessions.session_erasure_receipts') AND d.refobjsubid = ANY(v_cols))
-       OR (d.refclassid = 'pg_type'::regclass AND d.refobjid = ANY(v_types))
-       OR (d.refclassid = 'pg_proc'::regclass AND d.refobjid = ANY(v_procs))
-       OR (d.refclassid = 'pg_trigger'::regclass AND d.refobjid = ANY(v_trigs))
-       OR (d.refclassid = 'pg_constraint'::regclass AND d.refobjid = ANY(v_cons)))
-     -- Members of the drop set itself (and the drop set's own rewrite rule, constraints and triggers) are not blockers.
-     AND NOT (d.classid = 'pg_class'::regclass AND d.objid = ANY(v_rels))
-     AND NOT (d.classid = 'pg_proc'::regclass AND d.objid = ANY(v_procs))
-     AND NOT (d.classid = 'pg_trigger'::regclass AND d.objid = ANY(v_trigs))
-     AND NOT (d.classid = 'pg_constraint'::regclass AND d.objid = ANY(v_cons))
-     AND NOT (d.classid = 'pg_rewrite'::regclass AND EXISTS (SELECT 1 FROM pg_rewrite r WHERE r.oid = d.objid AND r.ev_class = ANY(v_rels)));
-  IF v_dependents IS NOT NULL THEN
-    RAISE EXCEPTION USING ERRCODE='55000', MESSAGE='full-H2 rollback: objects outside the rollback depend on objects it drops: ' || v_dependents;
   END IF;
   -- The 20261208030000 down's data guard, on its own tables locked as it locks them.
   LOCK TABLE sessions.operator_erase_install_mode, sessions.session_erasure_receipts, sessions.session_erasure_events,

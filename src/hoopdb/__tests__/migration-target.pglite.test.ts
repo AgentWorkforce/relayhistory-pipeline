@@ -43,6 +43,7 @@ import { createdSessionsFunctions, sessionsFunctionAclDrift } from "../migrate-g
 import { CONSUMER_RUNTIME_FUNCTIONS, RUNTIME_APPLICATION_FUNCTIONS } from "../migrate-guards.ts";
 import { schemaVerdict, sessionsFunctionGateSql, type ExpectedSchema, type Transact } from "../../shared/db.ts";
 import { SESSION_BOOTSTRAP_FILES } from "../session-bootstrap-chain.ts";
+import { combinedRollbackSql } from "../rollback-0007.ts";
 
 setDefaultTimeout(120_000);
 const LOCAL: MigrationProfile = { mode: "local", shim: false, bootstrap: false, verify: true, runtimeRole: "postgres" };
@@ -1503,9 +1504,8 @@ test("real tree: with 96bulls 0007 held, an excess runtime grant on session_summ
  * proves the whole path eligible before any drop, so every refusal leaves the 7 objects, the ledger and the marker.
  */
 const H2_COMMIT = "b55656d16d06c3954015af6770aefb3232f249b9";
-const ROLLBACK_0007 = readFileSync(join(REPO_ROOT, "supabase/operations/hoopdb_0007_summary_erase_cutover_rollback.sql"), "utf8");
-const UPSTREAM_DOWNS = ["20261208030000_operator_erase_unverified_receipts", "20261208012000_work_group_evidence_bootstrap_activation",
-  "20261208011000_work_group_evidence_catch_up"].map((n) => readFileSync(join(REPO_ROOT, `supabase/rollbacks/${n}.down.sql`), "utf8"));
+/** The single owner transaction: the 0007 artifact and the three pinned upstream downs (src/hoopdb/rollback-0007.ts). */
+const ROLLBACK_TXN = combinedRollbackSql(REPO_ROOT);
 const H3_STEPS = ["upstream:20261208011000_work_group_evidence_catch_up.sql", "upstream:20261208012000_work_group_evidence_bootstrap_activation.sql",
   "upstream:20261208030000_operator_erase_unverified_receipts.sql", "96bulls:0007_summary_erase_cutover.sql"];
 const runSql = async (db: PGlite, sql: string) => {
@@ -1629,15 +1629,17 @@ for (const fb of ["global-default-revoke", "event-trigger"] as const) {
       expect(h3Boundary).not.toBe(h2Boundary);
       expect(await cutoverObjects(db)).toBe(7);
 
-      // (1) The artifact: 0007 removed; marker PENDING at the H3 generation (not a verified H2).
-      await runSql(db, ROLLBACK_0007);
+      // (1)+(2) ONE owner transaction: the 0007 artifact and the three upstream downs. 0007 and the H3 suffix are gone,
+      //     the marker is PENDING at the H3 generation (not a verified H2), and the boundary is still H3's.
+      await runSql(db, ROLLBACK_TXN);
       expect(await cutoverObjects(db)).toBe(0);
-      expect(await ledger(db)).not.toContain(CUTOVER);
-      expect(await marker(db)).toEqual([{ generation: full.generation, status: "pending" }]);
-      // (2) The upstream downs: none refuses. The boundary is still H3's (the downs and the artifact never touch it).
-      for (const down of UPSTREAM_DOWNS) await runSql(db, down);
       for (const n of H3_STEPS) expect(await ledger(db)).not.toContain(n);
+      expect(await marker(db)).toEqual([{ generation: full.generation, status: "pending" }]);
       expect(await boundaryBody(db)).toBe(h3Boundary);
+      // A repeat refuses (the downs' own guards) and changes nothing; the operator tool reports it as already rolled back.
+      const afterOnce = await fingerprint(db);
+      await expect(runSql(db, ROLLBACK_TXN)).rejects.toMatchObject({ code: "55000" });
+      expect(await fingerprint(db)).toBe(afterOnce);
       if (fb === "event-trigger") {
         // The H2 migrator refuses on the H3 boundary, read-only, before any write.
         const before = await ledger(db);
@@ -1669,8 +1671,7 @@ for (const fb of ["global-default-revoke", "event-trigger"] as const) {
       const full: ExpectedSchema = { ...(await expectedSchema()), dbMode: "supabase" };
       const h3 = await fingerprint(db);
       const h3Boundary = await boundaryBody(db);
-      await runSql(db, ROLLBACK_0007);
-      for (const down of UPSTREAM_DOWNS) await runSql(db, down);
+      await runSql(db, ROLLBACK_TXN);
       await refreshBoundary(db, h2);
       // NOT verified H2: the marker is pending at the H3 generation; the runtime role has no summary privilege yet.
       expect(await boundaryBody(db)).not.toBe(h3Boundary);
@@ -1693,7 +1694,7 @@ test("real tree: the 0007 rollback artifact proves the whole path eligible first
   const markerBefore = await marker(db);
   const ledgerBefore = await ledger(db);
   const refuse = async (message: string) => {
-    await expect(runSql(db, ROLLBACK_0007)).rejects.toMatchObject({ code: "55000", message: expect.stringContaining(message) });
+    await expect(runSql(db, ROLLBACK_TXN)).rejects.toMatchObject({ code: "55000", message: expect.stringContaining(message) });
     expect(await cutoverObjects(db)).toBe(7);
     expect(await marker(db)).toEqual(markerBefore);
   };
@@ -1723,7 +1724,7 @@ test("real tree: the 0007 rollback artifact proves the whole path eligible first
   // (e) The readiness marker row is missing: refused (never a silent zero-row update).
   const m = (await db.query<{ generation: string; status: string }>("SELECT generation, status FROM sessions.__96bulls_role_validation WHERE name='session_directory_search_worker'")).rows[0]!;
   await db.exec("DELETE FROM sessions.__96bulls_role_validation WHERE name='session_directory_search_worker'");
-  await expect(runSql(db, ROLLBACK_0007)).rejects.toMatchObject({ code: "55000", message: expect.stringContaining("exactly one readiness marker row required") });
+  await expect(runSql(db, ROLLBACK_TXN)).rejects.toMatchObject({ code: "55000", message: expect.stringContaining("exactly one readiness marker row required") });
   expect(await cutoverObjects(db)).toBe(7);
   await db.query("INSERT INTO sessions.__96bulls_role_validation(name, generation, status) VALUES ('session_directory_search_worker', $1, $2)", [m.generation, m.status]);
   expect(await marker(db)).toEqual(markerBefore);
@@ -1731,27 +1732,36 @@ test("real tree: the 0007 rollback artifact proves the whole path eligible first
   await db.query("SELECT sessions.operator_erase_select_worker_transition_v1(true, repeat('a',64), repeat('b',64))");
   await refuse("the worker transition or its state exists; roll forward only");
   expect(await ledger(db)).toEqual(ledgerBefore);
-  // (i) An object OUTSIDE the rollback depends on something it drops (a later DROP ... RESTRICT would fail 2BP01 after
-  //     earlier steps committed): refused before any drop, for a dependent on a 012000 table, on a 030000-dropped column,
-  //     and on the 0007 runtime view.
+  // (i) An object OUTSIDE the rollback depends on something one of the four steps drops: the RESTRICT drop fails (2BP01)
+  //     inside the single transaction, so ALL four steps roll back, 0007 included. Zero change; the dependent is intact.
+  //     Cases: a dependent on a 012000 table (fails in the third step), on a 030000-dropped column (second step), and on
+  //     the 0007 runtime view (first step). A fresh H3 database (no worker transition), so the drops are actually reached.
+  const depDb = await realDb();
+  await runMigrations(client(depDb), { profile: SELFHOSTED });
+  const depBefore = await fingerprint(depDb);
+  const depLedger = await ledger(depDb);
+  const depMarker = await marker(depDb);
   for (const [name, ddl] of [
     ["dep_on_catch_up_health", "CREATE VIEW sessions.dep_on_catch_up_health AS SELECT * FROM sessions.work_group_evidence_catch_up_health"],
     ["dep_on_receipt_class", "CREATE VIEW sessions.dep_on_receipt_class AS SELECT verification_class FROM sessions.session_erasure_receipts"],
     ["dep_on_runtime_view", "CREATE VIEW sessions.dep_on_runtime_view AS SELECT * FROM sessions.session_summaries_runtime"],
   ] as const) {
-    await db.exec(ddl);
-    await refuse(`objects outside the rollback depend on objects it drops: view sessions.${name}`);
-    expect(await ledger(db)).toEqual(ledgerBefore);
-    await db.exec(`DROP VIEW sessions.${name}`);
+    await depDb.exec(ddl);
+    await expect(runSql(depDb, ROLLBACK_TXN)).rejects.toMatchObject({ code: "2BP01" });
+    expect(await cutoverObjects(depDb)).toBe(7);
+    expect(await ledger(depDb)).toEqual(depLedger);
+    expect(await marker(depDb)).toEqual(depMarker);
+    expect((await depDb.query<{ n: number }>("SELECT count(*)::int n FROM pg_class WHERE oid = to_regclass($1)", [`sessions.${name}`])).rows[0]!.n).toBe(1);
+    await depDb.exec(`DROP VIEW sessions.${name}`);
+    expect(await fingerprint(depDb)).toBe(depBefore);
   }
-  expect(await fingerprint(db)).toBe(before);
   // (h) An object a down needs is missing (catch-up health, with its 012000 ledger row present): refused up front.
   const noHealth = await realDb();
   await runMigrations(client(noHealth), { profile: SELFHOSTED });
   const noHealthMarker = await marker(noHealth);
   const noHealthLedger = await ledger(noHealth);
   await noHealth.exec("DROP TABLE sessions.work_group_evidence_catch_up_health");
-  await expect(runSql(noHealth, ROLLBACK_0007)).rejects.toMatchObject({ code: "55000",
+  await expect(runSql(noHealth, ROLLBACK_TXN)).rejects.toMatchObject({ code: "55000",
     message: expect.stringContaining("an object a down needs is missing: table work_group_evidence_catch_up_health") });
   expect(await cutoverObjects(noHealth)).toBe(7);
   expect(await ledger(noHealth)).toEqual(noHealthLedger);
@@ -1761,10 +1771,10 @@ test("real tree: the 0007 rollback artifact proves the whole path eligible first
   await runMigrations(client(fresh), { profile: SELFHOSTED });
   const freshMarker = await marker(fresh);
   await fresh.exec(`DELETE FROM sessions.__96bulls_migrations WHERE name='${CUTOVER}'`);
-  await expect(runSql(fresh, ROLLBACK_0007)).rejects.toMatchObject({ code: "55000", message: expect.stringContaining("exist without the ledger row") });
+  await expect(runSql(fresh, ROLLBACK_TXN)).rejects.toMatchObject({ code: "55000", message: expect.stringContaining("exist without the ledger row") });
   await fresh.exec(`INSERT INTO sessions.__96bulls_migrations(name, sha256) VALUES ('${CUTOVER}', '${UP_SHA}')`);
   await fresh.exec("DROP TRIGGER ingest_erase_fence_verdict_lock ON sessions.session_verdicts");
-  await expect(runSql(fresh, ROLLBACK_0007)).rejects.toMatchObject({ code: "55000", message: expect.stringContaining("expected 7 objects, found 6") });
+  await expect(runSql(fresh, ROLLBACK_TXN)).rejects.toMatchObject({ code: "55000", message: expect.stringContaining("expected 7 objects, found 6") });
   expect(await cutoverObjects(fresh)).toBe(6);
   expect(await marker(fresh)).toEqual(freshMarker);
 });

@@ -35,6 +35,8 @@
     "src/types/*.d.ts",
     "scripts/proof-buffer-gc.ts",
     "scripts/selfhost-local-ca.ts",
+    "scripts/hoopdb-0007-rollback.ts",
+    "scripts/hoopdb-release-boundary.ts",
     "scripts/sync-ingest-buffer-gc-boundary.ts",
     "scripts/session-ingest-seed.ts",
     "scripts/proof-ingest-s3-seed.ts",
