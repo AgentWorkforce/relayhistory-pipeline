@@ -291,6 +291,79 @@ With the flag on, Bob Costas refuses to start when:
 On start it logs one `bob costas summary sweep` line with `state=bounded_on`,
 `window_seconds`, `page_rows` and `catchup_seconds`.
 
+**Superseded summary jobs.** Every indexed upload revision fans out one
+`summary-short` and one `summary-long` job, so a session that uploads many times
+queues many jobs per kind, and all but the newest end as `stale_revision` only
+after a whole session read. Two flags, each default off (off is today's code and
+SQL, byte for byte); rollback for either is to unset it and restart the pods
+that read it.
+
+- `BOB_COSTAS_EARLY_STALE_SKIP=on` (Bob Costas; unset, empty or `off` is off,
+  anything else refuses startup; logged at start as `bob costas early stale
+  skip` with `state`). Before any manifest, Locker, keyring or model call, one
+  primary-key read of `sessions.session_index` and this kind's
+  `sessions.session_summaries` row, for the same org, workspace, harness,
+  session and machine. It keys only by an identity the pointer and the context
+  both carry and agree on, part for part; any missing or contradictory part,
+  and any session without an index row (an orphan summary row included), falls
+  through to the normal handler, which takes its identity from the manifest.
+  With the index row present, the delivery is acknowledged as skipped with
+  reason `superseded_before_read` when the index row holds a revision strictly
+  newer than the job's (that revision's own job carries it) or this kind's
+  summary row does, and with `pointer_deleted_before_read` when the index row
+  is a tombstone at or past the job's revision. An equal summary revision is
+  never skipped (the delivery may still re-encrypt, move the object, re-read
+  after a cleared failure, reconcile the directory or regenerate); a job with
+  no revision runs as before. No schema change.
+- `SUMMARY_ENQUEUE_COALESCE=on` (the producers: consumer-service, the
+  session-pipeline Lambda and the HoopDb indexer; `on` in any case is on,
+  anything else is off and never stops ingest). On the publication path, which
+  is the only one that enqueues inside one transaction, each `summary-short` /
+  `summary-long` message with a full identity and a numeric revision, sent
+  without a delay, keeps at most one pending, never-delivered job per (org,
+  workspace, harness, session, machine, stage); a send with `delaySeconds`
+  always takes the plain INSERT, so its first-delivery hold is never merged
+  with a job due at another time. Under a per-session `pg_advisory_xact_lock` (held to
+  COMMIT), an existing job with this revision of this manifest or a newer one
+  is refreshed rather than trusted: deleted and re-inserted with its own
+  message and `visible_at` (queue position) and a new enqueue time, so it is
+  as deliverable as the new message would have been under any claim policy
+  (FIFO, `SUMMARY_FRESH_FIRST_HOURS`, `SUMMARY_MAX_AGE_DAYS`), and the new
+  message is not written; otherwise the first such job in claim order is
+  replaced by the new message, keeping its `visible_at`; with none, the
+  message is inserted as today. Only stored jobs a consumer would accept and
+  that pass the same eligibility as an incoming message count (envelope
+  version 1, the message's own stage, a valid non-nil uuid trace id, a
+  non-empty work key, a non-empty manifest key, not a deleted pointer, a
+  context naming this org, workspace, session and machine, payload ids and
+  harness agreeing with it, a safe-integer revision): any other stored job is
+  neither coverage nor replaced, and stays as it is beside the new one. Only
+  jobs claimable now count (`visible_at <= now()`): a job under a live lease
+  (a consumer's claim or an age-out pass), a delayed send not yet due, one
+  with an attempt counted (retrying) or a dead-lettered one is never touched
+  and never coverage: a new pending job is inserted beside it. A refreshed or
+  replacing job therefore keeps a `visible_at` that is already due, never
+  earlier than the new message's own due time (now). The refresh and the replacement both
+  delete with a re-check of that condition on the row's latest version, so a
+  claim or an age-out lease that lands meanwhile wins and the new message is
+  inserted as a fresh job; suppression only ever rests on a job the same
+  statement just made deliverable. The replacement carries the newest
+  message's trace id, work key, context and
+  enqueue time, so the observability trigger columns are the newest trace's
+  and the superseded traces record no summary event. `status-classify` and
+  every other stage always take the plain INSERT. No schema change and no
+  index. The statement takes no row lock, so it needs exactly USAGE on schema
+  `sessions` and table-level SELECT, INSERT and DELETE on
+  `sessions.pipeline_jobs` (no UPDATE; column-level grants do not count);
+  each process probes for exactly these once, before the transaction. A role
+  without them (`search_consumer_runtime` is INSERT-only by
+  `supabase/bootstrap/session_consumer_role.sql`) keeps the plain INSERT, its
+  publication commits as today, and it logs `summary enqueue coalesce off`
+  with `reason=queue_privilege_missing` once per process. Granting
+  `SELECT, DELETE ON sessions.pipeline_jobs` to the consumer role is a role
+  change (the bootstrap and its verify allowlist) that needs the owner's
+  explicit approval.
+
 Walk latency trade-off: work that becomes due without `indexed_at` moving waits
 for the catch-up walk, which takes ceil(live rows / `SUMMARY_SWEEP_PAGE_ROWS`)
 ticks and restarts from the top whenever the worker restarts (its cursor is in

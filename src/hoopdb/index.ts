@@ -26,6 +26,7 @@ import { projectSessionDirectory } from "./session-directory-projector.ts";
 import { briefConfig } from "../session-brief/config.ts";
 import { armWakeup } from "../session-brief/store.ts";
 import { ERASE_FENCE_FLAG, eraseRuntimeFlag } from "../session-erase/flags.ts";
+import { coalescePrivileged, summaryEnqueueCoalesceFromEnv } from "./summary-coalesce.ts";
 import type { AzureStorageNamespace } from "../shared/storage-namespace.ts";
 import {
   canonicalManifestIdentity,
@@ -63,6 +64,12 @@ export interface IndexDeps {
    * Defaults to SESSION_BRIEF_ENABLED and its timings from env.
    */
   brief?: { idleSeconds: number; maxWaitSeconds: number } | null;
+  /**
+   * SUMMARY_ENQUEUE_COALESCE (summary-coalesce.ts): undefined reads the environment. On, the publication
+   * path's fan-out keeps one pending summary job per session and kind (queue.ts coalesceSql); the
+   * non-publication path and status-classify always take the plain INSERT.
+   */
+  summaryEnqueueCoalesce?: boolean;
 }
 
 /**
@@ -185,9 +192,14 @@ function sessionIndex(deps:IndexDeps,authorized:boolean,managedSearch?:ManagedSe
           ...(deps.reader.storageNamespace?{storageNamespace:deps.reader.storageNamespace}:{}),async read(key){
           if(key!==pointer.manifestKey)throw new Error("publication_cached_manifest_key");return read;
         }};
+        // SUMMARY_ENQUEUE_COALESCE: decided (and the role's queue privileges probed, once per handle) before the
+        // transaction opens. Off: the fan-out queue is today's, unchanged.
+        const coalesce=(deps.summaryEnqueueCoalesce??summaryEnqueueCoalesceFromEnv())
+          && await coalescePrivileged(deps.db.pool??deps.db,deps.db);
         const final=await withPublicationAuthority(config.transact,evidence,async (tx,authority)=>{
           const db={...deps.db,query:tx.query.bind(tx)}as HoopDb;
-          return sessionIndex({...deps,db,reader:cached,queue:postgresPipelineQueue(tx)},true,authority.managed && config.enqueueSearchWake === true ? {evidence} : undefined).upsertRawPointer(pointer,ctx,opts);
+          const queue=coalesce?postgresPipelineQueue(tx,{coalesceSummaries:true}):postgresPipelineQueue(tx);
+          return sessionIndex({...deps,db,reader:cached,queue},true,authority.managed && config.enqueueSearchWake === true ? {evidence} : undefined).upsertRawPointer(pointer,ctx,opts);
         });
         return final.current?final.value:{status:"skipped",reason:"publication_retired"};
       }

@@ -74,6 +74,12 @@ jobs:
             grep -Eq 'ERROR:[[:space:]]+0A000:' rds-version-refusal.log
             echo "$file refused PostgreSQL 15 with SQLSTATE 0A000" | tee -a "$GITHUB_STEP_SUMMARY"
           done
+      # Summary enqueue coalescing under real producer concurrency (8 parallel
+      # transactions). Creates and drops its own database, before the role proofs.
+      - name: Summary enqueue coalescing (real server)
+        env:
+          SUMMARY_COALESCE_PG_URL: postgres://postgres@127.0.0.1:5432/postgres
+        run: bun run --filter @96bulls/pipeline test test/pipeline-queue-coalesce-postgres-real.test.ts
       # Before the role proofs, which lock the superuser down. The suite creates
       # and drops its own database, so it leaves nothing behind for them.
       - name: SearchIndexAdapter conformance (postgres adapter, real server)
