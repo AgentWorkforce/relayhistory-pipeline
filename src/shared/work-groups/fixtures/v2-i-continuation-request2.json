@@ -1,0 +1,12 @@
+{
+  "description": "The next-page request for v2-i-continuation-page1.json: the same route and contract, plus that page's nextCursor unchanged.",
+  "method": "GET",
+  "path": "/v1/session-intel/work-groups",
+  "query": {
+    "workspace": "example-workspace",
+    "contract": "2",
+    "cursor": "wg2.lTMIW7AcE62KoZt2.Bqr0wwulpkFWe5a1axdadl978VwXUicqNliCXdPACOjJqYALDfXUiOsF3j9WcRGjYkt59yTgbc0f7mvYTjQX-RQu4w-UV_0vlW8xIzlasPitNWgp31vy811w9jwl_bE-xoz3NbSrcqDX_et_HOGQU27O2uv8CZQ9LmduJMV8hfbZHsUpEPrR7BMosvGo1a8fkpbVFb2l7NFO21lDujhgBmg9i8g06QtmpIpOFuH62p741hj2k86aEacAf_LryMD0vq7wtE7vNkEV6qXiYSdRVw_34mCT_dMdhGxcXJ8iwKnVAf8IeYwhex_0QM6pBF9MNQYDIMdKGMLP8eB7jOQFzAeaU4s59UXtM-yq4I2tzvBdLAbDyar89wKBVDD-Pc3cGGWgAuQMgCXGj1CCyVzkWA6bo0QGZsssYvXsbIP4t13Vc8JEm5xKCeB7Xc2hr-6yfAFAJQlWh_C6lVxsAe0WLqcUW2kvvTpu9LT41Bs-g3I_YZAwZ2AigHXjagLATDXLex2zgR-JNrJOs_Z2hERGirofKoXAeMRapyFvBNgC3vHh2p22FIEAqSWpCyO6RtyZuORqxqu-Eg9HhW61xQ-zga8z6KpQm72ULXh1NXmIlo8JGw.AnmxYjMDnetECok8u3EaHPIXgRjG5KP1_gAygWbCO8k"
+  },
+  "url": "/v1/session-intel/work-groups?workspace=example-workspace&contract=2&cursor=wg2.lTMIW7AcE62KoZt2.Bqr0wwulpkFWe5a1axdadl978VwXUicqNliCXdPACOjJqYALDfXUiOsF3j9WcRGjYkt59yTgbc0f7mvYTjQX-RQu4w-UV_0vlW8xIzlasPitNWgp31vy811w9jwl_bE-xoz3NbSrcqDX_et_HOGQU27O2uv8CZQ9LmduJMV8hfbZHsUpEPrR7BMosvGo1a8fkpbVFb2l7NFO21lDujhgBmg9i8g06QtmpIpOFuH62p741hj2k86aEacAf_LryMD0vq7wtE7vNkEV6qXiYSdRVw_34mCT_dMdhGxcXJ8iwKnVAf8IeYwhex_0QM6pBF9MNQYDIMdKGMLP8eB7jOQFzAeaU4s59UXtM-yq4I2tzvBdLAbDyar89wKBVDD-Pc3cGGWgAuQMgCXGj1CCyVzkWA6bo0QGZsssYvXsbIP4t13Vc8JEm5xKCeB7Xc2hr-6yfAFAJQlWh_C6lVxsAe0WLqcUW2kvvTpu9LT41Bs-g3I_YZAwZ2AigHXjagLATDXLex2zgR-JNrJOs_Z2hERGirofKoXAeMRapyFvBNgC3vHh2p22FIEAqSWpCyO6RtyZuORqxqu-Eg9HhW61xQ-zga8z6KpQm72ULXh1NXmIlo8JGw.AnmxYjMDnetECok8u3EaHPIXgRjG5KP1_gAygWbCO8k",
+  "response": "v2-i-continuation-page2.json"
+}

@@ -1,0 +1,2719 @@
+{
+  "contract": "session-intel-work-groups/2",
+  "workspace": "example-workspace",
+  "snapshotId": "example-v2-continuation-snapshot",
+  "asOf": "2026-12-08T23:55:00.000Z",
+  "sourceCoverage": [
+    {
+      "source": "synthetic",
+      "status": "complete",
+      "through": "2026-12-08T23:55:00.000Z"
+    }
+  ],
+  "groups": [
+    {
+      "id": "wg_explicit_task_0123bcbfad3c279d098717c6e9b98764",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e43"
+          },
+          "eventId": "example-declaration-e43",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 43",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e43"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e43"
+              },
+              "eventId": "example-declaration-e43",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_0235ef339f61f4272b6a389dfd52668d",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e33"
+          },
+          "eventId": "example-declaration-e33",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 33",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e33"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e33"
+              },
+              "eventId": "example-declaration-e33",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_095043fd45a5e9b41211c8c4a10416c6",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e06"
+          },
+          "eventId": "example-declaration-e6",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 06",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e06"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e06"
+              },
+              "eventId": "example-declaration-e6",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_0e69e28c4bd4d105f53aac039c89a35e",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e21"
+          },
+          "eventId": "example-declaration-e21",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 21",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e21"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e21"
+              },
+              "eventId": "example-declaration-e21",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_10944bcd9f545d3f3112498881a1bf2e",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e19"
+          },
+          "eventId": "example-declaration-e19",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 19",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e19"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e19"
+              },
+              "eventId": "example-declaration-e19",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_1303574e771f485649446507f033c105",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e04"
+          },
+          "eventId": "example-declaration-e4",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 04",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e04"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e04"
+              },
+              "eventId": "example-declaration-e4",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_1517d9b593fb10ba0e9c51243978ee58",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e34"
+          },
+          "eventId": "example-declaration-e34",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 34",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e34"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e34"
+              },
+              "eventId": "example-declaration-e34",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_16517a93e1a008cef04630c0487810e7",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e29"
+          },
+          "eventId": "example-declaration-e29",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 29",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e29"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e29"
+              },
+              "eventId": "example-declaration-e29",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_1903742337f61c82de9423fc89bb7228",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e09"
+          },
+          "eventId": "example-declaration-e9",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 09",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e09"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e09"
+              },
+              "eventId": "example-declaration-e9",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_223a1d812bcdb662f3d3819a55f6d965",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e26"
+          },
+          "eventId": "example-declaration-e26",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 26",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e26"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e26"
+              },
+              "eventId": "example-declaration-e26",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_2894dbf31fd58caa1ebc522fc0bb9cc4",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e15"
+          },
+          "eventId": "example-declaration-e15",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 15",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e15"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e15"
+              },
+              "eventId": "example-declaration-e15",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_291dfb445bb120b18b6883263d470e57",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e25"
+          },
+          "eventId": "example-declaration-e25",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 25",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e25"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e25"
+              },
+              "eventId": "example-declaration-e25",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_3236ffae1e74f24f4ce972a6fdfa5aea",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e03"
+          },
+          "eventId": "example-declaration-e3",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 03",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e03"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e03"
+              },
+              "eventId": "example-declaration-e3",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_331ed3ddbd253ec7f974d824d1c70343",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e36"
+          },
+          "eventId": "example-declaration-e36",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 36",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e36"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e36"
+              },
+              "eventId": "example-declaration-e36",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_34aef35a95686b859f1bb383360afff7",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e11"
+          },
+          "eventId": "example-declaration-e11",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 11",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e11"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e11"
+              },
+              "eventId": "example-declaration-e11",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_3920a10e348e606a3bc298176c77dad6",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e14"
+          },
+          "eventId": "example-declaration-e14",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 14",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e14"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e14"
+              },
+              "eventId": "example-declaration-e14",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_3943c2be5e49c4c8f72f72ebf26f64d9",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e46"
+          },
+          "eventId": "example-declaration-e46",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 46",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e46"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e46"
+              },
+              "eventId": "example-declaration-e46",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_3b329a6c9e127338c209b54f9236a01b",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e07"
+          },
+          "eventId": "example-declaration-e7",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 07",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e07"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e07"
+              },
+              "eventId": "example-declaration-e7",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_3faf5d269bb70887042d7cf4f7718acc",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e45"
+          },
+          "eventId": "example-declaration-e45",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 45",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e45"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e45"
+              },
+              "eventId": "example-declaration-e45",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_4ba2e4e2e52b9fb70a82ae95331a2cd0",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e27"
+          },
+          "eventId": "example-declaration-e27",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 27",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e27"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e27"
+              },
+              "eventId": "example-declaration-e27",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_4ba4d524e422d888024e14de26b0d7d6",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e23"
+          },
+          "eventId": "example-declaration-e23",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 23",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e23"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e23"
+              },
+              "eventId": "example-declaration-e23",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_4fcd36a1e274163a342db5ecdf8f9ce3",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e41"
+          },
+          "eventId": "example-declaration-e41",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 41",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e41"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e41"
+              },
+              "eventId": "example-declaration-e41",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_5028dd8d71b471ab8eb621dee82525e6",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e10"
+          },
+          "eventId": "example-declaration-e10",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 10",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e10"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e10"
+              },
+              "eventId": "example-declaration-e10",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_53f075db510a1dbd4d13970765a729ab",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e28"
+          },
+          "eventId": "example-declaration-e28",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 28",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e28"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e28"
+              },
+              "eventId": "example-declaration-e28",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_588d12e56598855df533552605cbef66",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e13"
+          },
+          "eventId": "example-declaration-e13",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 13",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e13"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e13"
+              },
+              "eventId": "example-declaration-e13",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_5ef92acb36e20949f27c7bf40184ced2",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e18"
+          },
+          "eventId": "example-declaration-e18",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 18",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e18"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e18"
+              },
+              "eventId": "example-declaration-e18",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_658ed70515f1250e47b7ff4bdddab06c",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e01"
+          },
+          "eventId": "example-declaration-e1",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 01",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e01"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e01"
+              },
+              "eventId": "example-declaration-e1",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_6a657ee2ec198e81e053801790414fb8",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e48"
+          },
+          "eventId": "example-declaration-e48",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 48",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e48"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e48"
+              },
+              "eventId": "example-declaration-e48",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_6b42527913b93fa287c70effcc46592e",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e44"
+          },
+          "eventId": "example-declaration-e44",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 44",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e44"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e44"
+              },
+              "eventId": "example-declaration-e44",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_702d571facb88ec7d2ecd4375ea3776b",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e05"
+          },
+          "eventId": "example-declaration-e5",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 05",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e05"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e05"
+              },
+              "eventId": "example-declaration-e5",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_715833cc808eeb464a672ec6526cf537",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e31"
+          },
+          "eventId": "example-declaration-e31",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 31",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e31"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e31"
+              },
+              "eventId": "example-declaration-e31",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_92f4e466623c8d50bba329190c982af3",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e24"
+          },
+          "eventId": "example-declaration-e24",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 24",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e24"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e24"
+              },
+              "eventId": "example-declaration-e24",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_93d139271045c180db8e32246da0ebba",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e20"
+          },
+          "eventId": "example-declaration-e20",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 20",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e20"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e20"
+              },
+              "eventId": "example-declaration-e20",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_95f0c4cec1e7ee20491b31d063a7bb96",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e35"
+          },
+          "eventId": "example-declaration-e35",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 35",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e35"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e35"
+              },
+              "eventId": "example-declaration-e35",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_a51169fda46df2db3750613610a03f60",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e12"
+          },
+          "eventId": "example-declaration-e12",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 12",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e12"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e12"
+              },
+              "eventId": "example-declaration-e12",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_b499d069fc9605cd6ef5714d6831bd5a",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e37"
+          },
+          "eventId": "example-declaration-e37",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 37",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e37"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e37"
+              },
+              "eventId": "example-declaration-e37",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_b74f13d9227523cee3cfd7333523add3",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e49"
+          },
+          "eventId": "example-declaration-e49",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 49",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e49"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e49"
+              },
+              "eventId": "example-declaration-e49",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_b7d581d43fabf74ea6021d50901e1c4c",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e02"
+          },
+          "eventId": "example-declaration-e2",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 02",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e02"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e02"
+              },
+              "eventId": "example-declaration-e2",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_bafad9cabb26aa833c0055ccb120aefc",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e40"
+          },
+          "eventId": "example-declaration-e40",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 40",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e40"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e40"
+              },
+              "eventId": "example-declaration-e40",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_caa8ae77eb8f618c7dba078b3bb1f43d",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e47"
+          },
+          "eventId": "example-declaration-e47",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 47",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e47"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e47"
+              },
+              "eventId": "example-declaration-e47",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_d01afd46c310bf47f673c5fdea080640",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e08"
+          },
+          "eventId": "example-declaration-e8",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 08",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e08"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e08"
+              },
+              "eventId": "example-declaration-e8",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_d0a9d9146b2dac103a6b67bca3018bb3",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e30"
+          },
+          "eventId": "example-declaration-e30",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 30",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e30"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e30"
+              },
+              "eventId": "example-declaration-e30",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_db83efa030e0e461448efe9f60e34d34",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e00"
+          },
+          "eventId": "example-declaration-e0",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 00",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e00"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e00"
+              },
+              "eventId": "example-declaration-e0",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_e25e4649c181219e2edee8d7be9ca6f3",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e16"
+          },
+          "eventId": "example-declaration-e16",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 16",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e16"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e16"
+              },
+              "eventId": "example-declaration-e16",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_e688250f1b4daaf55be00cb7e46d825a",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e38"
+          },
+          "eventId": "example-declaration-e38",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 38",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e38"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e38"
+              },
+              "eventId": "example-declaration-e38",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_e70e3de04478752c83b009ebf2d489e8",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e22"
+          },
+          "eventId": "example-declaration-e22",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 22",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e22"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e22"
+              },
+              "eventId": "example-declaration-e22",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_ead2dcfcfdf9f1da03ac0e0c402ebbaa",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e17"
+          },
+          "eventId": "example-declaration-e17",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 17",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e17"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e17"
+              },
+              "eventId": "example-declaration-e17",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_f15c85a28b74e81be17ca86ad4200b21",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e50"
+          },
+          "eventId": "example-declaration-e50",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 50",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e50"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e50"
+              },
+              "eventId": "example-declaration-e50",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_f15e685179b4a8fd44c464031ef9fd78",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e32"
+          },
+          "eventId": "example-declaration-e32",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 32",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e32"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e32"
+              },
+              "eventId": "example-declaration-e32",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    },
+    {
+      "id": "wg_explicit_task_f17535de277148798384c1827ad8cf9c",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e39"
+          },
+          "eventId": "example-declaration-e39",
+          "observedAt": "2026-12-08T12:00:00.000Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Synthetic task 39",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 1,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-e39"
+          },
+          "displayName": null,
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-e39"
+              },
+              "eventId": "example-declaration-e39",
+              "observedAt": "2026-12-08T12:00:00.000Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    }
+  ],
+  "nextCursor": "wg2.lTMIW7AcE62KoZt2.Bqr0wwulpkFWe5a1axdadl978VwXUicqNliCXdPACOjJqYALDfXUiOsF3j9WcRGjYkt59yTgbc0f7mvYTjQX-RQu4w-UV_0vlW8xIzlasPitNWgp31vy811w9jwl_bE-xoz3NbSrcqDX_et_HOGQU27O2uv8CZQ9LmduJMV8hfbZHsUpEPrR7BMosvGo1a8fkpbVFb2l7NFO21lDujhgBmg9i8g06QtmpIpOFuH62p741hj2k86aEacAf_LryMD0vq7wtE7vNkEV6qXiYSdRVw_34mCT_dMdhGxcXJ8iwKnVAf8IeYwhex_0QM6pBF9MNQYDIMdKGMLP8eB7jOQFzAeaU4s59UXtM-yq4I2tzvBdLAbDyar89wKBVDD-Pc3cGGWgAuQMgCXGj1CCyVzkWA6bo0QGZsssYvXsbIP4t13Vc8JEm5xKCeB7Xc2hr-6yfAFAJQlWh_C6lVxsAe0WLqcUW2kvvTpu9LT41Bs-g3I_YZAwZ2AigHXjagLATDXLex2zgR-JNrJOs_Z2hERGirofKoXAeMRapyFvBNgC3vHh2p22FIEAqSWpCyO6RtyZuORqxqu-Eg9HhW61xQ-zga8z6KpQm72ULXh1NXmIlo8JGw.AnmxYjMDnetECok8u3EaHPIXgRjG5KP1_gAygWbCO8k",
+  "labels": {
+    "state": "off"
+  }
+}
