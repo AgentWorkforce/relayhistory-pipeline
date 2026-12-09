@@ -241,7 +241,16 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
     try {
       const outcome = await indexPointer(landed, deps.pointer);
       if (outcome.status === "ignored") {
-        log.info("object event ignored", { stage: "object-landed", reason: outcome.reason });
+        // A superseded key of a session with two live keys (pointer.ts movePrecedence) is a warning and
+        // names its session, so the pair can be found (its stale prefix erased, or a wrong winner seen);
+        // other ignored events are routine and carry no scope.
+        (outcome.reason === "move_superseded" ? log.warn : log.info)("object event ignored", {
+          stage: "object-landed",
+          reason: outcome.reason,
+          ...(outcome.scope
+            ? { org_id: outcome.scope.orgId, workspace_id: outcome.scope.workspaceId, harness: outcome.scope.harness, session_id: outcome.scope.sessionId }
+            : {}),
+        });
         continue;
       }
       // With pre-read enabled a delete can complete without changing a pointer row (no row, or the row
@@ -262,6 +271,7 @@ export async function processBatch(records: readonly QueueRecord[], deps: Consum
         harness: outcome.scope.harness,
         session_id: outcome.scope.sessionId,
         revision: outcome.revision,
+        ...(outcome.reason ? { reason: outcome.reason } : {}),
         duration_ms: Date.now() - started,
         ...lagFields(covered, messageIds, messages, now()),
       });
