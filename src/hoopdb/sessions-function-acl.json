@@ -2102,6 +2102,32 @@
       "service_role:EXECUTE",
       "search_consumer_runtime:EXECUTE"
     ],
+    "sessions.work_group_label_fence_v1(text,text,text,jsonb)": [
+      "<owner>:EXECUTE",
+      "service_role:EXECUTE"
+    ],
+    "sessions.work_group_label_inputs_v1(text,text,integer)": [
+      "<owner>:EXECUTE",
+      "service_role:EXECUTE"
+    ],
+    "sessions.work_group_label_reserve_v1(text,text,jsonb)": [
+      "<owner>:EXECUTE",
+      "service_role:EXECUTE"
+    ],
+    "sessions.work_group_label_settle_v1(text,text,text,text,jsonb,text)": [
+      "<owner>:EXECUTE",
+      "service_role:EXECUTE"
+    ],
+    "sessions.work_group_labels_erase_directory_v1()": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.work_group_labels_erase_session_v1(text,text,text,text)": [
+      "<owner>:EXECUTE"
+    ],
+    "sessions.work_group_labels_write_v1(text,text,jsonb)": [
+      "<owner>:EXECUTE",
+      "service_role:EXECUTE"
+    ],
     "sessions.work_groups_erase_directory_v1()": [
       "<owner>:EXECUTE"
     ],
@@ -2109,7 +2135,15 @@
       "<owner>:EXECUTE",
       "bulls96_read_api:EXECUTE"
     ],
+    "sessions.work_groups_page_v2(text,text,text,text,text,integer)": [
+      "<owner>:EXECUTE",
+      "bulls96_read_api:EXECUTE"
+    ],
     "sessions.work_groups_publish_v1(text,text,jsonb)": [
+      "<owner>:EXECUTE",
+      "service_role:EXECUTE"
+    ],
+    "sessions.work_groups_publish_v2(text,text,jsonb,jsonb)": [
       "<owner>:EXECUTE",
       "service_role:EXECUTE"
     ],

@@ -31,6 +31,9 @@ const HOSTED_EVIDENCE_FILE = "20261208010000_work_group_hosted_evidence.sql";
 const HOSTED_EVIDENCE_STEP = `upstream:${HOSTED_EVIDENCE_FILE}`;
 const HOSTED_EVIDENCE_UP = read(`supabase/migrations/${HOSTED_EVIDENCE_FILE}`);
 const HOSTED_EVIDENCE_DOWN = read("supabase/rollbacks/20261208010000_work_group_hosted_evidence.down.sql");
+const LABELS_V2_FILE = "20261208013000_work_group_labels_v2.sql";
+const LABELS_V2_UP = read(`supabase/migrations/${LABELS_V2_FILE}`);
+const LABELS_V2_DOWN = read("supabase/rollbacks/20261208013000_work_group_labels_v2.down.sql");
 const TOKEN_ISSUER = "https://issuer.test/session-directory";
 
 const open: PGlite[] = [];
@@ -962,6 +965,11 @@ describe("migration up/down/up", () => {
       "INSERT INTO sessions.__96bulls_migrations(name,sha256) VALUES($1,$2)",
       [HOSTED_EVIDENCE_STEP, createHash("sha256").update(HOSTED_EVIDENCE_UP).digest("hex")],
     );
+    await db.query(
+      "INSERT INTO sessions.__96bulls_migrations(name,sha256) VALUES($1,$2)",
+      [`upstream:${LABELS_V2_FILE}`, createHash("sha256").update(LABELS_V2_UP).digest("hex")],
+    );
+    await db.exec(LABELS_V2_DOWN);
     await db.exec(HOSTED_EVIDENCE_DOWN);
     await db.exec("DROP TABLE sessions.__96bulls_migrations");
     await db.exec(read("supabase/rollbacks/20261105031000_desktop_catalog_forget_reproject.down.sql"));
@@ -983,6 +991,7 @@ describe("migration up/down/up", () => {
     await db.exec(read("supabase/migrations/20261105023000_session_analysis_publications.sql"));
     await db.exec(read("supabase/migrations/20261105031000_desktop_catalog_forget_reproject.sql"));
     await db.exec(HOSTED_EVIDENCE_UP);
+    await db.exec(LABELS_V2_UP);
     expect(ids(await list(db, {}))).toEqual(["s1", "s2", "s3", "s4"]);
   });
 });

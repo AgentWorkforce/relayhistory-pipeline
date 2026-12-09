@@ -28,7 +28,7 @@ async function database() {
   for (const file of readdirSync(join(root, "supabase/migrations")).sort().filter((name) =>
     !["20261206211000_work_group_agent_identity.sql", "20261206212000_work_group_task_titles.sql",
       "20261206213000_session_claim_analysis_coverage.sql",
-      "20261208010000_work_group_hosted_evidence.sql"].includes(name)))
+      "20261208010000_work_group_hosted_evidence.sql", "20261208013000_work_group_labels_v2.sql"].includes(name)))
     await db.exec(read(`supabase/migrations/${file}`));
   await db.exec("CREATE TABLE sessions.__96bulls_migrations(name text PRIMARY KEY,sha256 text NOT NULL,applied_at timestamptz NOT NULL DEFAULT now())");
   await db.query("INSERT INTO sessions.__96bulls_migrations(name,sha256) VALUES($1,$2)", [STEP, SHA]);

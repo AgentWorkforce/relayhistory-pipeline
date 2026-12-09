@@ -2750,12 +2750,21 @@ describe("function boundary: ACL manifest, residual, activation gate", () => {
     const workGroups = "upstream:20261206210000_work_groups.sql";
     const workGroupIdentity = "upstream:20261206211000_work_group_agent_identity.sql";
     const workGroupTaskTitles = "upstream:20261206212000_work_group_task_titles.sql";
-    // 20261208010000 (hosted evidence) is newest. It must come off before the GC defer step,
+    // 20261208010000 (hosted evidence) is next. It must come off before the GC defer step,
     // and both later steps keep 213000's down fail-closed until their own turn.
     const workGroupHostedEvidence = "upstream:20261208010000_work_group_hosted_evidence.sql";
     const GC_DEFER = "upstream:20261208000000_buffered_gc_defer_over_budget.sql";
     expect(await names()).toContain(workGroupHostedEvidence);
     expect(await names()).toContain(GC_DEFER);
+    // 20261208013000 (work-group labels v2) is newest of all: hosted evidence refuses until it comes off, and its
+    // down restores the exact 20261206210000 controls reader.
+    const workGroupLabelsV2 = "upstream:20261208013000_work_group_labels_v2.sql";
+    expect(await names()).toContain(workGroupLabelsV2);
+    expect((await failure(rollback("20261208010000_work_group_hosted_evidence.down.sql")))?.code).toBe("55000");
+    await rollback("20261208013000_work_group_labels_v2.down.sql");
+    expect(await names()).not.toContain(workGroupLabelsV2);
+    expect((await procSrc("sessions.session_intel_controls_v1(text,text)")).s)
+      .toBe(bodyOf("20261206210000_work_groups.sql", "session_intel_controls_v1", "$controls$"));
     expect((await failure(rollback("20261206213000_session_claim_analysis_coverage.down.sql")))?.code).toBe("55000");
     expect((await failure(rollback("20261208000000_buffered_gc_defer_over_budget.down.sql")))?.code).toBe("55000");
     await rollback("20261208010000_work_group_hosted_evidence.down.sql");

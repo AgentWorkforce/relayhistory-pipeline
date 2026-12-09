@@ -766,7 +766,7 @@ test("real tree: the prefix-scoped ACL check excuses only absent functions a hel
   ];
   const isMissingCleanup = (diagnostic: string) =>
     heldCleanupFunctions.some((fn) => diagnostic.startsWith(`${fn}: missing (expected `));
-  // 20261206210000-20261208010000 (work groups through hosted evidence) create these exact signatures in held
+  // 20261206210000-20261208013000 (work groups through labels v2) create these exact signatures in held
   // steps. Closed inventory, like the two above: a different name suffix or arity is not excused.
   const heldWorkGroupsFunctions = [
     "sessions.work_groups_erase_directory_v1()",
@@ -776,6 +776,16 @@ test("real tree: the prefix-scoped ACL check excuses only absent functions a hel
     "sessions.work_groups_task_rows_v1(text,text,integer)",
     "sessions.work_groups_workspaces_v1(text[],text,text,integer)",
     "sessions.session_directory_work_group_evidence_guard()",
+    // 20261208013000 (work-group labels v2).
+    "sessions.work_group_label_fence_v1(text,text,text,jsonb)",
+    "sessions.work_group_label_inputs_v1(text,text,integer)",
+    "sessions.work_group_label_reserve_v1(text,text,jsonb)",
+    "sessions.work_group_label_settle_v1(text,text,text,text,jsonb,text)",
+    "sessions.work_group_labels_write_v1(text,text,jsonb)",
+    "sessions.work_groups_publish_v2(text,text,jsonb,jsonb)",
+    "sessions.work_groups_page_v2(text,text,text,text,text,integer)",
+    "sessions.work_group_labels_erase_session_v1(text,text,text,text)",
+    "sessions.work_group_labels_erase_directory_v1()",
   ];
   const isMissingWorkGroups = (diagnostic: string) =>
     heldWorkGroupsFunctions.some((fn) => diagnostic.startsWith(`${fn}: missing (expected `));

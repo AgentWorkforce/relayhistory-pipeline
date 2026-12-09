@@ -288,6 +288,9 @@ describe("G4-only schema: the post-G4 objects are absent", () => {
       // column or grant.
       "20261208000000_buffered_gc_defer_over_budget.sql",
       "20261208010000_work_group_hosted_evidence.sql",
+      // Work-group labels v2 are post-G4 derived label, budget and snapshot-copy state; the controls reader re-emit
+      // adds one feature row. No G4 table, column or grant changes.
+      "20261208013000_work_group_labels_v2.sql",
     ]);
     expect(() => migrationFiles(REPO_ROOT, "20261105043800_typo.sql")).toThrow(/names no migration/);
     expect(OBJECTS.newFunctions.length).toBeGreaterThan(30);

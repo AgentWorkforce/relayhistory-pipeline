@@ -779,6 +779,10 @@ export const MIGRATION_SENTINELS: Record<string, Sentinel> = {
     evidence: "session-directory task declaration locators, completed spawn-evidence marker, exact bootstrap membership, and hosted task reader",
     sql: "SELECT EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('sessions.session_directory') AND attname='task_title_event' AND NOT attisdropped) AND EXISTS(SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('sessions.session_directory') AND attname='work_group_spawn_evidence_version' AND NOT attisdropped) AND to_regclass('sessions.work_group_evidence_bootstrap_members') IS NOT NULL AND EXISTS(SELECT 1 FROM pg_proc WHERE oid=to_regprocedure('sessions.work_groups_task_rows_v1(text,text,integer)') AND prosrc LIKE '%task_title_event%') AS applied",
   },
+  "upstream:20261208013000_work_group_labels_v2.sql": {
+    evidence: "table sessions.work_group_labels and functions sessions.work_groups_publish_v2 and sessions.work_groups_page_v2",
+    sql: "SELECT to_regclass('sessions.work_group_labels') IS NOT NULL AND to_regprocedure('sessions.work_groups_publish_v2(text,text,jsonb,jsonb)') IS NOT NULL AND to_regprocedure('sessions.work_groups_page_v2(text,text,text,text,text,integer)') IS NOT NULL AS applied",
+  },
   "upstream:20261105062070_coordination_advisor_readers.sql": {
     evidence: "functions sessions.coordination_advisor_write_facts_v1 and sessions.coordination_advisories_recent_v1",
     sql: "SELECT to_regprocedure('sessions.coordination_advisor_write_facts_v1(text,text,timestamptz,timestamptz,text,integer)') IS NOT NULL AND to_regprocedure('sessions.coordination_advisories_recent_v1(text,text,timestamptz)') IS NOT NULL AS applied",

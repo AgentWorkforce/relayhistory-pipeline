@@ -1,0 +1,148 @@
+/**
+ * 20261208013000 on a real, disposable loopback PostgreSQL (run on 15, 16 and 17): the full chain applies, two
+ * workers racing for the last budget unit cannot both reserve, publish_v2/page_v2 serve a semantic group whole or not
+ * at all, and the guarded down refuses while spend is in flight, then restores the exact prior controls surface.
+ */
+import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import pg from "pg";
+import { SESSION_BOOTSTRAP_FILES } from "../../hoopdb/session-bootstrap-chain.ts";
+import d from "../../shared/work-groups/fixtures/v2-d-semantic-shared.json";
+
+const url = process.env.SESSION_INGEST_TEST_PG_URL;
+if (process.env.SESSION_INGEST_TEST_PG_REQUIRED === "1" && !url)
+  throw Error("SESSION_INGEST_TEST_PG_URL required (SESSION_INGEST_TEST_PG_REQUIRED=1)");
+if (url) {
+  const parsed = new URL(url);
+  if (!["127.0.0.1", "localhost", "[::1]"].includes(parsed.hostname) || parsed.username !== "postgres" ||
+      parsed.password || parsed.pathname !== "/postgres" || parsed.search || parsed.hash)
+    throw Error("owned_loopback_fixture_required");
+}
+
+const root = join(import.meta.dir, "../../..");
+const read = (path: string) => readFileSync(join(root, path), "utf8");
+const FILE = "20261208013000_work_group_labels_v2.sql";
+const UP = read(`supabase/migrations/${FILE}`);
+const DOWN = read("supabase/rollbacks/20261208013000_work_group_labels_v2.down.sql");
+const STEP = `upstream:${FILE}`;
+const ORG = "org-a";
+const WS = "example-workspace";
+const cleanup: Array<() => Promise<void>> = [];
+afterEach(async () => { for (const dispose of cleanup.splice(0).reverse()) await dispose(); }, 120_000);
+
+async function database() {
+  const admin = new pg.Client({ connectionString: url });
+  await admin.connect();
+  const name = `work_group_labels_v2_${crypto.randomUUID().replaceAll("-", "")}`;
+  await admin.query(`CREATE DATABASE ${name}`);
+  const target = new URL(url!);
+  target.pathname = `/${name}`;
+  const pool = new pg.Pool({ connectionString: target.toString(), max: 4 });
+  pool.on("error", () => {});
+  cleanup.push(async () => { await pool.end(); await admin.query(`DROP DATABASE ${name} WITH (FORCE)`); await admin.end(); });
+  await pool.query(read("supabase/tests/supabase_shim.sql"));
+  for (const file of SESSION_BOOTSTRAP_FILES) await pool.query(read(file));
+  for (const file of readdirSync(join(root, "supabase/migrations")).sort()) await pool.query(read(`supabase/migrations/${file}`));
+  await pool.query(read("supabase/bootstrap/session_read_api_role.sql").split("\n").filter((line) => !line.startsWith("\\")).join("\n"));
+  // The raw apply has no runner ledger; the down only needs this step's own row.
+  await pool.query(`CREATE TABLE sessions.__96bulls_migrations(
+    name text PRIMARY KEY, sha256 text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())`);
+  await pool.query("INSERT INTO sessions.__96bulls_migrations(name,sha256) VALUES($1,$2)",
+    [STEP, createHash("sha256").update(UP).digest("hex")]);
+  return pool;
+}
+
+const big = { calls: 1_000, inputTokens: 10_000_000, outputTokens: 1_000_000, currencyMicros: 1_000_000_000 };
+const request = (id: string, workspaceCalls: number) => JSON.stringify({
+  requestId: id, groupId: `group-${id}`, audienceHash: `sha256:${"a".repeat(64)}`, inputsFingerprint: `sha256:${"b".repeat(64)}`,
+  modelAlias: "example-label", worst: { calls: 1, inputTokens: 4_000, outputTokens: 256, currencyMicros: 1_000 },
+  ceilings: { workspace: { ...big, calls: workspaceCalls }, org: big, global: big }, variant: { minIntervalSeconds: 0, dailyMax: 12 },
+});
+
+async function waitUntilBlocked(observer: pg.Pool, waiter: number, blocker: number) {
+  for (let attempt = 0; attempt < 250; attempt++) {
+    const row = (await observer.query<{ blocked: boolean }>(
+      "SELECT $2=ANY(pg_blocking_pids($1)) AS blocked", [waiter, blocker])).rows[0];
+    if (row?.blocked) return;
+    await Bun.sleep(20);
+  }
+  throw new Error("work_group_labels_lock_wait_not_observed");
+}
+
+describe.skipIf(!url)("work group labels v2 on actual PostgreSQL", () => {
+  test("two workers racing for the last unit: exactly one reserves, the other is refused after the lock", async () => {
+    const pool = await database();
+    const a = await pool.connect();
+    const b = await pool.connect();
+    cleanup.push(async () => { a.release(true); b.release(true); });
+    await a.query("SET statement_timeout='30s'; BEGIN; SET LOCAL ROLE service_role");
+    await b.query("SET statement_timeout='30s'; BEGIN; SET LOCAL ROLE service_role");
+    expect((await a.query("SELECT sessions.work_group_label_reserve_v1($1,$2,$3::jsonb) AS r", [ORG, WS, request("ra", 1)])).rows)
+      .toEqual([{ r: "reserved" }]);
+    const second = b.query("SELECT sessions.work_group_label_reserve_v1($1,$2,$3::jsonb) AS r", [ORG, WS, request("rb", 1)]);
+    await waitUntilBlocked(pool, b.processID, a.processID);
+    await a.query("COMMIT");
+    expect((await second).rows).toEqual([{ r: "budget" }]);
+    await b.query("COMMIT");
+    expect((await pool.query("SELECT request_id, status FROM sessions.work_group_label_reservations")).rows)
+      .toEqual([{ request_id: "ra", status: "reserved" }]);
+  }, 120_000);
+
+  test("publish_v2/page_v2: the semantic group is served whole to a full viewer and omitted for a partial one", async () => {
+    const pool = await database();
+    for (const session of ["session-a", "session-b"]) {
+      await pool.query(
+        `INSERT INTO sessions.session_index (org_id,workspace_id,harness,session_id,machine_id,user_id,created_at,last_activity_at,
+          storage_provider,bucket,manifest_key,raw_format,trace_id,revision,event_count)
+         VALUES($1,$2,'synthetic',$3,'machine','user',now(),now(),'s3','bucket','manifest-'||$3,'ndjson','019a1f3c-8e2b-7c41-9d3a-5b6f0e2a7c18',1,1)`,
+        [ORG, WS, session]);
+      await pool.query("INSERT INTO sessions.session_directory (org_id,workspace_id,harness,session_id,created_at,last_activity_at) VALUES($1,$2,'synthetic',$3,now(),now())", [ORG, WS, session]);
+      for (const user of session === "session-b" ? ["full"] : ["full", "partial"])
+        await pool.query("INSERT INTO sessions.session_directory_users (org_id,workspace_id,harness,session_id,user_id,last_activity_at) VALUES($1,$2,'synthetic',$3,$4,now())", [ORG, WS, session, user]);
+    }
+    const semantic = { ...d.groups.find((g) => g.kind === "semantic")!, freshness: {
+      through: new Date().toISOString(), generatedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 3_600_000).toISOString() } };
+    const page = { contract: "session-intel-work-groups/1", workspace: WS, snapshotId: "snap-pg", asOf: new Date().toISOString(),
+      sourceCoverage: [], groups: [], nextCursor: null };
+    const client = await pool.connect();
+    cleanup.push(async () => client.release(true));
+    await client.query("BEGIN; SET LOCAL ROLE service_role");
+    await client.query("SELECT sessions.work_groups_publish_v2($1,$2,$3::jsonb,$4::jsonb)", [ORG, WS, JSON.stringify(page), JSON.stringify([semantic])]);
+    await client.query("COMMIT");
+    const read = async (viewer: string) => {
+      await client.query("BEGIN; SET LOCAL ROLE bulls96_read_api");
+      await client.query("SELECT set_config('bulls96_read.org_id',$1,true),set_config('bulls96_read.workspace_id',$2,true)", [ORG, WS]);
+      const row = (await client.query("SELECT groups, labels_state FROM sessions.work_groups_page_v2($1,$2,$3,NULL,NULL,50)", [ORG, WS, viewer])).rows[0];
+      await client.query("ROLLBACK");
+      return row;
+    };
+    expect(await read("full")).toEqual({ groups: [semantic], labels_state: "off" });
+    expect(await read("partial")).toEqual({ groups: [], labels_state: "off" });
+  }, 120_000);
+
+  test("the down refuses while spend is unknown, then restores the exact 20261206210000 controls surface; up re-applies", async () => {
+    const pool = await database();
+    const controlsBefore = (await pool.query("SELECT prosrc FROM pg_proc WHERE oid='sessions.session_intel_controls_v1(text,text)'::regprocedure")).rows[0];
+    const c = await pool.connect();
+    cleanup.push(async () => c.release(true));
+    await c.query("BEGIN; SET LOCAL ROLE service_role");
+    await c.query("SELECT sessions.work_group_label_reserve_v1($1,$2,$3::jsonb)", [ORG, WS, request("ra", 5)]);
+    await c.query("SELECT sessions.work_group_label_settle_v1($1,$2,'ra','unknown',NULL,'unknown')", [ORG, WS]);
+    await c.query("COMMIT");
+    await expect(c.query(DOWN)).rejects.toMatchObject({ code: "55000", message: expect.stringContaining("in flight or unknown") });
+    await c.query("ROLLBACK");
+    await c.query("UPDATE sessions.work_group_label_reservations SET status='settled', settled_at=now()");
+    await c.query(DOWN);
+    expect((await pool.query("SELECT to_regclass('sessions.work_group_labels') IS NULL AS gone, to_regprocedure('sessions.work_groups_page_v2(text,text,text,text,text,integer)') IS NULL AS reader_gone")).rows)
+      .toEqual([{ gone: true, reader_gone: true }]);
+    const after = (await pool.query("SELECT prosrc FROM pg_proc WHERE oid='sessions.session_intel_controls_v1(text,text)'::regprocedure")).rows[0];
+    expect(after.prosrc).not.toContain("work_group_labels");
+    expect(after.prosrc).toBe(read("supabase/migrations/20261206210000_work_groups.sql").match(/AS \$controls\$([\s\S]*?)\$controls\$/)![1]);
+    expect(controlsBefore.prosrc).toContain("work_group_labels");
+    expect((await pool.query("SELECT count(*)::int AS n FROM sessions.__96bulls_migrations WHERE name=$1", [STEP])).rows).toEqual([{ n: 0 }]);
+    await pool.query(UP);
+    expect((await pool.query("SELECT to_regclass('sessions.work_group_labels') IS NOT NULL AS back")).rows).toEqual([{ back: true }]);
+  }, 180_000);
+});
