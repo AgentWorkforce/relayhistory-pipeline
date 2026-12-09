@@ -128,7 +128,7 @@ function table(options: PostgresQueueOptions) {
 
 export function postgresPipelineQueue(
   sql: SqlExecutor,
-  options: PostgresQueueOptions = {},
+  options: PostgresProducerOptions = {},
 ): PipelineQueue {
   const jobs = table(options);
   const insert = async (
@@ -148,11 +148,248 @@ export function postgresPipelineQueue(
       [JSON.stringify(messages), delayOf(send)],
     );
   };
+  if (options.coalesceSummaries !== true)
+    return {
+      backend: "postgres",
+      send: (message, send) => insert([message], send),
+      sendBatch: insert,
+    };
+  const statement = coalesceSql(jobs);
+  const coalesced = async (messages: readonly StageMessage[], send?: SendOptions) => {
+    if (!messages.length) return;
+    for (const message of messages) checked(message);
+    const plain: StageMessage[] = [];
+    const keyed: { message: StageMessage; key: NonNullable<ReturnType<typeof coalesceIdentity>>; lock: string }[] = [];
+    for (const message of messages) {
+      const key = coalesceIdentity(message);
+      // One lock per session and machine, shared by both summary stages: a transaction that enqueues both kinds
+      // takes it once (advisory locks are re-entrant), in whichever stage order it sends them.
+      if (key) keyed.push({ message, key, lock: COALESCE_LOCK_PREFIX + JSON.stringify([key.org, key.workspace, key.harness, key.session, key.machine]) });
+      else plain.push(message);
+    }
+    await insert(plain, send);
+    // One lock order for every batch, so two transactions enqueuing several sessions never wait on each other in
+    // a cycle (a stable sort: messages for one session keep their order).
+    keyed.sort((a, b) => (a.lock < b.lock ? -1 : a.lock > b.lock ? 1 : 0));
+    for (const { message, key, lock } of keyed) {
+      await sql.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [lock]);
+      await sql.query(statement, [
+        JSON.stringify(message), delayOf(send), key.stage, key.org, key.workspace,
+        key.harness, key.session, key.machine, key.revision, key.manifestKey,
+      ]);
+    }
+  };
   return {
     backend: "postgres",
-    send: (message, send) => insert([message], send),
-    sendBatch: insert,
+    send: (message, send) => coalesced([message], send),
+    sendBatch: coalesced,
   };
+}
+
+export interface PostgresProducerOptions extends PostgresQueueOptions {
+  /**
+   * SUMMARY_ENQUEUE_COALESCE (default off). True: a `COALESCED_STAGES` message
+   * with a full session identity and a numeric revision keeps at most one
+   * pending, never-delivered job per (org, workspace, harness, session,
+   * machine, stage) instead of adding one per revision (`coalesceSql`). Every
+   * other message, and every message with this unset, takes today's INSERT.
+   *
+   * `sql` MUST be ONE open transaction (one connection inside BEGIN ... COMMIT):
+   * the per-session advisory lock that makes concurrent enqueuers safe is held until
+   * that transaction ends. A pool that runs each query on its own connection
+   * would release it at once. Needs exactly table-level SELECT, INSERT and
+   * DELETE on pipeline_jobs (`postgresCoalescePrivileged` checks them).
+   */
+  coalesceSummaries?: boolean;
+}
+
+/** The stages `coalesceSummaries` applies to. Every other stage always takes the plain INSERT. */
+export const COALESCED_STAGES = ["summary-short", "summary-long"] as const satisfies readonly QueuedStage[];
+
+/** The advisory lock namespace of one session and machine (hashed with hashtextextended, seed 0). */
+export const COALESCE_LOCK_PREFIX = "96bulls:summary-enqueue:";
+
+const nonEmpty = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+
+/**
+ * The key and revision a message coalesces under, or undefined when it must be
+ * inserted as is: not a coalesced stage, no safe-integer revision, no manifest
+ * key, a deleted pointer, or an incomplete or self-contradictory identity. The
+ * identity is the one the session index keys its row by (hoopdb/index.ts: the
+ * pointer's field, else the context's), and the context must agree with the
+ * pointer wherever both carry one, because the job row's session and machine
+ * columns come from the context.
+ */
+export function coalesceIdentity(message: StageMessage):
+  | { stage: QueuedStage; org: string; workspace: string; harness: string; session: string; machine: string; revision: number; manifestKey: string }
+  | undefined {
+  if (!(COALESCED_STAGES as readonly string[]).includes(message.stage)) return undefined;
+  const revision = message.revision;
+  if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) return undefined;
+  const payload = message.payload as Record<string, unknown> | null;
+  if (!payload || typeof payload !== "object" || !nonEmpty(payload.manifestKey) || payload.deleted === true) return undefined;
+  const { ctx } = message;
+  const same = (field: unknown, value: string | undefined) => field === undefined || field === value;
+  if (!nonEmpty(ctx.sessionId) || !nonEmpty(ctx.machineId)) return undefined;
+  if (!same(payload.workspaceId, ctx.workspaceId) || !same(payload.sessionId, ctx.sessionId) || !same(payload.machineId, ctx.machineId))
+    return undefined;
+  if (payload.harness !== undefined && ctx.harness !== undefined && payload.harness !== ctx.harness) return undefined;
+  const harness = payload.harness ?? ctx.harness;
+  if (!nonEmpty(harness)) return undefined;
+  return {
+    stage: message.stage as QueuedStage,
+    org: ctx.orgId,
+    workspace: ctx.workspaceId,
+    harness,
+    session: ctx.sessionId,
+    machine: ctx.machineId,
+    revision,
+    manifestKey: payload.manifestKey,
+  };
+}
+
+/**
+ * One coalesced enqueue, run after `pg_advisory_xact_lock` on the session, in the
+ * same transaction. $1 message, $2 delay seconds, $3 stage, $4 org, $5
+ * workspace, $6 harness, $7 session, $8 machine, $9 revision, $10 manifest key.
+ *
+ * - `stored`: this key's jobs that were never delivered and are not in flight:
+ *   not dead-lettered, no attempt counted, and either unleased or under a lease
+ *   that has expired (a claim that never started). A job under a live lease
+ *   (a consumer's claim, or an age-out pass holding it) or one retrying after a
+ *   delivery is never touched.
+ * - `eligible`: of those, only rows a consumer would accept and that pass
+ *   exactly what `checked()` and `coalesceIdentity` require of an incoming
+ *   message: the envelope (`v` = 1, the stage, a context object with a valid
+ *   non-nil uuid trace id, a non-empty string work key), a payload object with a
+ *   non-empty manifest key, not a deleted pointer, a context that names this
+ *   org, workspace, session and machine, payload ids that agree with it
+ *   wherever present, a harness on which payload and context agree, and a
+ *   safe-integer revision >= 0. Any other row (legacy, invalid, deleted,
+ *   keyless, self-contradictory) is neither coverage nor a replacement target:
+ *   it stays exactly as it is and the message is inserted beside it.
+ * - `covering`: the eligible job with the newest revision that already carries
+ *   this revision of this manifest key or a newer one. It is REFRESHED, never
+ *   merely trusted: deleted and re-inserted with its own message and
+ *   visible_at (queue position kept) and a new enqueue time, so it is exactly
+ *   as deliverable as the message would have been under every claim policy
+ *   (FIFO, fresh-first, SUMMARY_MAX_AGE_DAYS). The message itself is not
+ *   written.
+ * - otherwise `target`, the eligible job first in claim order (visible_at, id),
+ *   is replaced: deleted, and this message inserted with its visible_at and a
+ *   new enqueue time (the id, trace id, work key and context are the new
+ *   message's).
+ * - either DELETE re-checks the not-in-flight condition on the row's latest
+ *   version (READ COMMITTED re-evaluation). If a consumer claim or an age-out
+ *   lease took the row meanwhile, nothing is deleted and the message is
+ *   inserted as a fresh job: suppression only ever rests on a job this
+ *   statement itself just made deliverable. Deleting also fences an expired
+ *   claim: its start and settle match on the job id, which no longer exists.
+ * - no eligible job: the message is inserted, exactly as the plain INSERT would.
+ *
+ * No row lock (FOR UPDATE would need UPDATE privilege): producers are serialized
+ * by the advisory lock, consumers and age-out by the DELETE's re-check. The
+ * statement needs exactly SELECT, INSERT and DELETE on the table
+ * (`COALESCE_PRIVILEGE_SQL`).
+ */
+function coalesceSql(jobs: string) {
+  return `WITH stored AS (
+           SELECT id, visible_at, message
+             FROM ${jobs}
+            WHERE stage = $3 AND org_id = $4 AND workspace_id = $5
+              AND session_id = $7 AND machine_id = $8
+              AND NOT dlq AND attempts = 0
+              AND (lease_id IS NULL OR visible_at <= now())
+         ), keyed AS (
+           SELECT id, visible_at,
+                  CASE WHEN jsonb_typeof(message->'revision') = 'number'
+                       THEN (message->'revision')::numeric END AS revision,
+                  message#>>'{payload,manifestKey}' AS manifest_key
+             FROM stored
+            WHERE message->'v' = '1'::jsonb
+              AND jsonb_typeof(message->'stage') = 'string' AND message->>'stage' = $3
+              AND jsonb_typeof(message->'ctx') = 'object'
+              AND jsonb_typeof(message#>'{ctx,traceId}') = 'string'
+              AND message#>>'{ctx,traceId}' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+              AND message#>>'{ctx,traceId}' <> '00000000-0000-0000-0000-000000000000'
+              AND jsonb_typeof(message->'workKey') = 'string' AND message->>'workKey' <> ''
+              AND jsonb_typeof(message->'payload') = 'object'
+              AND jsonb_typeof(message#>'{payload,manifestKey}') = 'string'
+              AND message#>>'{payload,manifestKey}' <> ''
+              AND message#>'{payload,deleted}' IS DISTINCT FROM 'true'::jsonb
+              AND message#>'{ctx,orgId}' = to_jsonb($4::text)
+              AND message#>'{ctx,workspaceId}' = to_jsonb($5::text)
+              AND message#>'{ctx,sessionId}' = to_jsonb($7::text)
+              AND message#>'{ctx,machineId}' = to_jsonb($8::text)
+              AND (message#>'{payload,workspaceId}' IS NULL OR message#>'{payload,workspaceId}' = to_jsonb($5::text))
+              AND (message#>'{payload,sessionId}' IS NULL OR message#>'{payload,sessionId}' = to_jsonb($7::text))
+              AND (message#>'{payload,machineId}' IS NULL OR message#>'{payload,machineId}' = to_jsonb($8::text))
+              AND (message#>'{payload,harness}' IS NULL OR message#>'{ctx,harness}' IS NULL
+                   OR message#>'{payload,harness}' = message#>'{ctx,harness}')
+              AND coalesce(message#>'{payload,harness}', message#>'{ctx,harness}') = to_jsonb($6::text)
+         ), eligible AS (
+           SELECT id, visible_at, revision, manifest_key FROM keyed
+            WHERE revision >= 0 AND revision = trunc(revision) AND revision <= 9007199254740991
+         ), covering AS (
+           SELECT id, visible_at FROM eligible
+            WHERE revision > $9::bigint OR (revision = $9::bigint AND manifest_key = $10)
+            ORDER BY revision DESC, visible_at, id
+            LIMIT 1
+         ), target AS (
+           SELECT id, visible_at FROM eligible
+            WHERE NOT EXISTS (SELECT 1 FROM covering)
+            ORDER BY visible_at, id
+            LIMIT 1
+         ), chosen AS (
+           SELECT id, visible_at, true AS refresh FROM covering
+           UNION ALL
+           SELECT id, visible_at, false AS refresh FROM target
+         ), removed AS (
+           DELETE FROM ${jobs} AS j USING chosen
+            WHERE j.id = chosen.id
+              AND NOT j.dlq AND j.attempts = 0
+              AND (j.lease_id IS NULL OR j.visible_at <= now())
+           RETURNING chosen.refresh, chosen.visible_at, j.message
+         ), inserted AS (
+           INSERT INTO ${jobs} (stage, work_key, trace_id, org_id, workspace_id,
+                                session_id, machine_id, message, visible_at)
+           SELECT x.m->>'stage', x.m->>'workKey', (x.m->'ctx'->>'traceId')::uuid,
+                  x.m->'ctx'->>'orgId', x.m->'ctx'->>'workspaceId',
+                  x.m->'ctx'->>'sessionId', x.m->'ctx'->>'machineId', x.m, x.at
+             FROM (
+               SELECT r.message AS m, r.visible_at AS at FROM removed AS r WHERE r.refresh
+               UNION ALL
+               SELECT $1::jsonb,
+                      least(coalesce((SELECT r.visible_at FROM removed AS r WHERE NOT r.refresh), 'infinity'::timestamptz),
+                            now() + make_interval(secs => $2::integer))
+                WHERE NOT EXISTS (SELECT 1 FROM removed AS r WHERE r.refresh)
+             ) AS x (m, at)
+           RETURNING id
+         )
+         SELECT (SELECT count(*) FROM removed WHERE refresh)::integer AS refreshed,
+                (SELECT count(*) FROM removed WHERE NOT refresh)::integer AS replaced,
+                (SELECT count(*) FROM inserted)::integer AS inserted`;
+}
+
+/** The table privileges `coalesceSql` executes with, all required at table level: nothing more, nothing less. */
+export const COALESCE_TABLE_PRIVILEGES = ["SELECT", "INSERT", "DELETE"] as const;
+
+/**
+ * Whether the connecting role holds everything `coalesceSql` needs: USAGE on
+ * the schema ($1) and table-level SELECT, INSERT and DELETE on the queue table
+ * ($2). A column-level grant does not count (the probe then says no, and the
+ * caller keeps the plain INSERT). Constants plus two name parameters.
+ */
+export const COALESCE_PRIVILEGE_SQL = `SELECT has_schema_privilege($1::text, 'USAGE')
+          AND has_table_privilege($2::text, 'SELECT')
+          AND has_table_privilege($2::text, 'INSERT')
+          AND has_table_privilege($2::text, 'DELETE') AS ok`;
+
+/** Runs `COALESCE_PRIVILEGE_SQL` for this queue's table; true only for an explicit true. Throws what the query throws. */
+export async function postgresCoalescePrivileged(sql: SqlExecutor, options: PostgresQueueOptions = {}): Promise<boolean> {
+  const jobs = table(options);
+  const { rows } = await sql.query<{ ok: unknown }>(COALESCE_PRIVILEGE_SQL, [jobs.split(".")[0], jobs]);
+  return rows[0]?.ok === true;
 }
 
 export interface PostgresConsumerOptions extends PostgresQueueOptions {
