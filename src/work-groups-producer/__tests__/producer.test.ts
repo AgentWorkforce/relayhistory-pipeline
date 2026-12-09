@@ -4,6 +4,7 @@ import {
   explicitSpawnGroups,
   explicitTaskTitleGroups,
   produceWorkGroupsOnce,
+  produceWorkGroupsPage,
   sqlWorkGroupsProducerStore,
   spawnSnapshot,
   WORK_GROUPS_MAX_WORKSPACES,
@@ -327,6 +328,23 @@ describe("producer gating and isolation", () => {
     expect(published).toEqual([{ org: "org", ws: "on", groups: 1 }]);
   });
 
+  test("v2 publish is opt-in: the same v1 page goes through publish_v2 with no semantic groups only when asked", async () => {
+    const calls: string[] = [];
+    const store: WorkGroupsProducerStore = {
+      controls: { read: async () => new Map([["work_groups", true]]) },
+      workspaces: async () => [{ orgId: "org", workspaceId: "ws" }],
+      spawnRows: async () => [row("a", "b", { orgId: "org", workspaceId: "ws" })],
+      taskRows: async () => [],
+      publish: async (_o, _w, page) => { calls.push(`v1:${page.contract}`); },
+      publishV2: async (_o, _w, page, semantic) => { calls.push(`v2:${page.contract}:${semantic.length}`); },
+    };
+    await produceWorkGroupsPage(store, "*", new Date(at), null);
+    await produceWorkGroupsPage(store, "*", new Date(at), null, { publishV2: false });
+    await produceWorkGroupsPage(store, "*", new Date(at), null, { publishV2: true });
+    expect(calls).toEqual(["v1:session-intel-work-groups/1", "v1:session-intel-work-groups/1", "v2:session-intel-work-groups/1:0"]);
+    expect(sqlWorkGroupsProducerStore({ query: async () => ({ rows: [] }) }).publishV2).toBeFunction();
+  });
+
   test("one workspace failure does not block another workspace's frozen snapshot", async () => {
     const published: string[] = [];
     const store: WorkGroupsProducerStore = {
@@ -381,9 +399,11 @@ describe("producer entry and configuration", () => {
     for (const value of [undefined, "", "1", "TRUE", " true", false])
       expect(workGroupsProducerEnabled({ WORK_GROUPS_PRODUCER_ENABLED: value })).toBe(false);
     expect(workGroupsProducerEnabled({ WORK_GROUPS_PRODUCER_ENABLED: "true" })).toBe(true);
-    expect(workGroupsProducerConfig({})).toEqual({ intervalMs: WORK_GROUPS_PRODUCER_DEFAULT_INTERVAL_SECONDS * 1_000, workspaces: new Set() });
+    expect(workGroupsProducerConfig({})).toEqual({ intervalMs: WORK_GROUPS_PRODUCER_DEFAULT_INTERVAL_SECONDS * 1_000, workspaces: new Set(), publishV2: false });
     expect(workGroupsProducerConfig({ WORK_GROUPS_PRODUCER_INTERVAL_SECONDS: "5", READ_API_DIRECTORY_WORKSPACES: "a,b" }))
-      .toEqual({ intervalMs: 5_000, workspaces: new Set(["a", "b"]) });
+      .toEqual({ intervalMs: 5_000, workspaces: new Set(["a", "b"]), publishV2: false });
+    expect(workGroupsProducerConfig({ WORK_GROUPS_PRODUCER_PUBLISH_V2: "true" }).publishV2).toBe(true);
+    expect(workGroupsProducerConfig({ WORK_GROUPS_PRODUCER_PUBLISH_V2: "TRUE" }).publishV2).toBe(false);
     expect(() => workGroupsProducerConfig({ WORK_GROUPS_PRODUCER_INTERVAL_SECONDS: "0" })).toThrow("integer >= 1");
   });
 

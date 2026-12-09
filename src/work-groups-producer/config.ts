@@ -4,10 +4,13 @@ export const WORK_GROUPS_PRODUCER_ENABLED = "WORK_GROUPS_PRODUCER_ENABLED";
 export const WORK_GROUPS_PRODUCER_INTERVAL_SECONDS = "WORK_GROUPS_PRODUCER_INTERVAL_SECONDS";
 export const READ_API_DIRECTORY_WORKSPACES = "READ_API_DIRECTORY_WORKSPACES";
 export const WORK_GROUPS_PRODUCER_DEFAULT_INTERVAL_SECONDS = 120;
+/** Exactly "true": publish through sessions.work_groups_publish_v2 (20261208013000) so labels attach. Default v1. */
+export const WORK_GROUPS_PRODUCER_PUBLISH_V2 = "WORK_GROUPS_PRODUCER_PUBLISH_V2";
 
 export interface WorkGroupsProducerConfig {
   intervalMs: number;
   workspaces: ReadonlySet<string> | "*";
+  publishV2: boolean;
 }
 
 export const workGroupsProducerEnabled = (env: Record<string, unknown>): boolean =>
@@ -24,5 +27,6 @@ export function workGroupsProducerConfig(env: Record<string, unknown>): WorkGrou
   return {
     intervalMs: seconds * 1_000,
     workspaces: parseDirectoryWorkspaces(typeof allowed === "string" ? allowed : undefined),
+    publishV2: exactTrueFlag(env[WORK_GROUPS_PRODUCER_PUBLISH_V2]),
   };
 }

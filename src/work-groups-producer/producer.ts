@@ -61,6 +61,11 @@ export interface WorkGroupsProducerStore {
   spawnRows(orgId: string, workspaceId: string, limit: number): Promise<SpawnRow[]>;
   taskRows(orgId: string, workspaceId: string, limit: number): Promise<TaskRow[]>;
   publish(orgId: string, workspaceId: string, page: WorkGroupsPage): Promise<void>;
+  /**
+   * The v2 publish (20261208013000): the same v1 page plus option 3's accepted semantic groups, with the labels of
+   * this snapshot attached by the database in one transaction. Used only with WORK_GROUPS_PRODUCER_PUBLISH_V2.
+   */
+  publishV2?(orgId: string, workspaceId: string, page: WorkGroupsPage, semantic: readonly unknown[]): Promise<void>;
 }
 
 export const WORKSPACES_SQL = "SELECT * FROM sessions.work_groups_workspaces_v1($1,$2,$3,$4)";
@@ -70,6 +75,8 @@ export const SPAWN_ROWS_SQL = "SELECT * FROM sessions.work_groups_spawn_rows_v1(
 export const TASK_ROWS_SQL = "SELECT * FROM sessions.work_groups_task_rows_v1($1,$2,$3)";
 
 export const PUBLISH_SQL = "SELECT sessions.work_groups_publish_v1($1,$2,$3::jsonb) AS snapshot_id";
+
+export const PUBLISH_V2_SQL = "SELECT sessions.work_groups_publish_v2($1,$2,$3::jsonb,$4::jsonb) AS snapshot_id";
 
 const nonEmptyCodePointsAtMost = (value: string, max: number): boolean => {
   let count = 0;
@@ -188,6 +195,11 @@ export function sqlWorkGroupsProducerStore(db: SqlQuery): WorkGroupsProducerStor
     },
     async publish(orgId, workspaceId, page) {
       const { rows } = await db.query<{ snapshot_id: string }>(PUBLISH_SQL, [orgId, workspaceId, JSON.stringify(page)]);
+      if (rows.length !== 1 || rows[0]?.snapshot_id !== page.snapshotId) throw new Error("work_groups_publish_refused");
+    },
+    async publishV2(orgId, workspaceId, page, semantic) {
+      const { rows } = await db.query<{ snapshot_id: string }>(PUBLISH_V2_SQL,
+        [orgId, workspaceId, JSON.stringify(page), JSON.stringify(semantic)]);
       if (rows.length !== 1 || rows[0]?.snapshot_id !== page.snapshotId) throw new Error("work_groups_publish_refused");
     },
   };
@@ -429,6 +441,7 @@ export async function produceWorkGroupsPage(
   allowed: ReadonlySet<string> | "*",
   now: Date,
   after: ProducerWorkspace | null,
+  opts: { publishV2?: boolean } = {},
 ): Promise<ProducerPage> {
   const stats: ProducerStats = { workspaces: 0, controlledOff: 0, published: 0, groups: 0, truncated: 0, failed: 0 };
   const candidates = await store.workspaces(allowed, after, WORK_GROUPS_MAX_WORKSPACES + 1);
@@ -445,7 +458,9 @@ export async function produceWorkGroupsPage(
       const taskRows = await store.taskRows(workspace.orgId, workspace.workspaceId, WORK_GROUPS_MAX_TASK_ROWS + 1);
       if (taskRows.length > WORK_GROUPS_MAX_TASK_ROWS) { stats.truncated++; continue; }
       const page = workGroupsSnapshot(workspace.workspaceId, rows, taskRows, now);
-      await store.publish(workspace.orgId, workspace.workspaceId, page);
+      // v2 publish is opt-in; option 3 supplies no semantic groups yet, so the semantic list is empty.
+      if (opts.publishV2 === true && store.publishV2) await store.publishV2(workspace.orgId, workspace.workspaceId, page, []);
+      else await store.publish(workspace.orgId, workspace.workspaceId, page);
       stats.published++; stats.groups += page.groups.length;
     } catch (error) {
       stats.failed++;
@@ -460,7 +475,7 @@ export async function produceWorkGroupsOnce(store: WorkGroupsProducerStore, allo
 }
 
 /** A runWorker side tick, with interval state local to one worker process. */
-export function workGroupsProducerTick(make: (db: SqlQuery) => WorkGroupsProducerStore, opts: { intervalMs: number; workspaces: ReadonlySet<string> | "*" }) {
+export function workGroupsProducerTick(make: (db: SqlQuery) => WorkGroupsProducerStore, opts: { intervalMs: number; workspaces: ReadonlySet<string> | "*"; publishV2?: boolean }) {
   let last = Number.NEGATIVE_INFINITY;
   let store: WorkGroupsProducerStore | undefined;
   let after: ProducerWorkspace | null = null;
@@ -468,7 +483,7 @@ export function workGroupsProducerTick(make: (db: SqlQuery) => WorkGroupsProduce
     if (now.getTime() - last < opts.intervalMs) return;
     last = now.getTime();
     store ??= make(db);
-    const page = await produceWorkGroupsPage(store, opts.workspaces, now, after);
+    const page = await produceWorkGroupsPage(store, opts.workspaces, now, after, { publishV2: opts.publishV2 === true });
     after = page.next;
     log.info(`work groups producer: ${Object.entries(page.stats).map(([key, value]) => `${key}=${value}`).join(" ")}`, {
       count: page.stats.published,
