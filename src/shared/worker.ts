@@ -32,6 +32,7 @@ import {
 } from "./db.ts";
 import { ctxOf, enrichMessage } from "./enrich.ts";
 import { vendorBindings, integer } from "./env.ts";
+import { summaryClaimOptions, summaryClaimSettingsFromEnv, summaryClaimStartup } from "./summary-claim.ts";
 import { azureNeedsNodeLocker } from "./locker-selection.ts";
 import { assertLockerAzureReady } from "./locker.ts";
 import { liveDataPathVerdict, workloadReadyLive } from "./data-path.ts";
@@ -421,6 +422,9 @@ export async function runWorker(opts: WorkerOptions): Promise<never> {
   // Fail closed on a mis-set adapter selection (docs/search-and-runtime-adapters.md).
   // Unset (every current install) resolves to postgres + workers: no change.
   validateAdapterEnv(process.env, workerAdapterEntry(opts));
+  // SUMMARY_FRESH_FIRST_HOURS / SUMMARY_MAX_AGE_DAYS (summary-claim.ts): read only by a worker that runs a
+  // summary stage; unset or empty keeps the FIFO claim, a malformed value refuses startup here.
+  const summaryClaim = summaryClaimSettingsFromEnv(opts.stages);
   // SCRUB_ENGINE (docs/scrub-engine.md): select, and for wasm verify the pinned engine, before
   // the health server starts; a failure exits the worker, so it never reports ready.
   await initScrubEngine();
@@ -445,6 +449,8 @@ export async function runWorker(opts: WorkerOptions): Promise<never> {
   // refusal, e.g. Shared Key disabled or a missing Storage Blob Data Contributor role). No-op on other providers.
   await assertLockerAzureReady(opts.service, "read-write");
   await opts.startup?.(db);
+  // With either set, refuse to start unless their index is present and valid (no query when both are off).
+  await summaryClaimStartup(db, summaryClaim);
   // Live on every /readyz probe and before every claim: ledger, marker AND phase 2 now.
   health.schemaReady = async () =>
     (await schemaVerdict(expected, (work) => inTransaction(db, work))).ok;
@@ -496,7 +502,10 @@ export async function runWorker(opts: WorkerOptions): Promise<never> {
   const batchSize = integer("WORKER_BATCH_SIZE", 10);
   log.info("worker started", { count: opts.stages.length });
   const stageBindings = new Map(opts.stages.map(stage => {
-    const consumer = postgresStageConsumer({ sql: db, stage, deps, batchSize, leaseSeconds });
+    const consumer = postgresStageConsumer({
+      sql: db, stage, deps, batchSize, leaseSeconds,
+      ...summaryClaimOptions(stage, summaryClaim),
+    });
     const binding = createWorkerRuntime({ source: consumer.source, batchSize }).bind(consumer.work);
     return [stage, { consumer, binding }] as const;
   }));
@@ -542,6 +551,14 @@ export async function runWorker(opts: WorkerOptions): Promise<never> {
               const p = count === 0
                 ? { claimed: 0, acked: 0, retried: 0, exhausted: 0 }
                 : consumer.result();
+              // SUMMARY_MAX_AGE_DAYS: what this tick's set-aside pass did (zeros, and no line, when off).
+              const aged = consumer.takeAgeOut?.();
+              if (aged && (aged.agedOut || aged.failed || aged.retained))
+                log.info("summary aged out", {
+                  stage, aged_out: aged.agedOut, age_out_failed: aged.failed, age_out_retained: aged.retained,
+                  // Kept, not deleted: their work's letter holds a different message (code only).
+                  ...(aged.retained ? { reason: "letter_collision" } : {}),
+                });
               if (p.claimed)
                 log.info("poll", {
                   stage,
