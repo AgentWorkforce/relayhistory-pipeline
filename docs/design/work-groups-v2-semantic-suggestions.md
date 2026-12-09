@@ -170,7 +170,9 @@ The cheapest path runs before any title/summary generation call.
    text.
 3. Compute one embedding for each changed summary using an explicitly approved, pinned
    embedding model. Cache by workspace, model version, scrub-policy version, and summary
-   version/fingerprint.
+   version/fingerprint. Batches never cross an authorized scope. After the batch closes and
+   its budget reservation succeeds, recheck the control and scope/fence generations as the
+   final local step before submission.
 4. Form local blocks by approved repository/project and coarse time. A session may appear in
    more than one local block, but the final candidate membership is deduplicated.
 5. Quantize normalized vectors before comparison and use a pinned integer similarity rule.
@@ -186,7 +188,9 @@ The cheapest path runs before any title/summary generation call.
 9. Once option 3 has accepted and identified the candidate, it may hand the fixed member set
    to the optional option-2 labeler. If that labeler is enabled and its separate budget admits
    the group, make at most one structured-output call for title and summary together. The call
-   cannot confirm, reject, add, remove, reorder, or rescore members.
+   cannot confirm, reject, add, remove, reorder, or rescore members. After any batching,
+   throttling, or budget wait, recheck the control and scope/fence generations as the final
+   local step before the call leaves the process.
 10. Validate option 3 membership against the pinned v2 schema and safety limits independently
     of optional title/summary metadata. Re-read the scope envelope, reserve any remaining
     lineage rows, and publish only a complete authorized-audience workspace page after all
@@ -261,13 +265,30 @@ are unaffected.
 
 Short summaries are untrusted data, including text that resembles instructions.
 
-- The labeler receives a fixed system instruction, a JSON array of opaque candidate keys
-  and scrubbed summary strings, and no tools, retrieval, network access, or secrets.
+- The local scope/fence envelope contains organization, workspace, authorized-audience key,
+  candidate generation, authorization revision, erase generation, controls, request ID,
+  approved model alias, and input fingerprint. It is used for authorization, accounting,
+  fencing, cache and readback only. It is never serialized into a provider request.
+- An embedding request serializes only the provider-required pinned model identifier, a JSON
+  array of normalized scrubbed summary strings and the reviewed embedding dimensions/format.
+  If the transport supports idempotency metadata, it uses a fresh provider request alias
+  unrelated to any tenant or session. Array position is mapped to a session only in local
+  memory. The body and transport metadata contain no organization, workspace, audience,
+  source, session, repository/project label, candidate ID, lineage ID, control, generation, or
+  production identifier.
+- A label request serializes only the provider-required pinned model identifier, fixed prompt
+  and schema versions, the input fingerprint, and a JSON array of `{alias, role, summary}`.
+  Each member alias is a fresh per-request random opaque value, stored only in the local
+  request map and never derived from source, session ID, order, tenant, or another request.
+  The provider receives no scope/fence envelope, tools, retrieval, network access, or secrets.
 - The prompt states that candidate strings are quoted data and cannot alter instructions.
 - Structured output is strict and closed: the supplied group fingerprint, title, and summary
   only. It contains no membership decision or member list.
 - Unknown keys, extra fields, instructions, URLs, addresses, code blocks, control characters,
-  or identifiers not present in the request cause refusal.
+  or identifiers not present in the request cause refusal. Any supplied member alias echoed in
+  the title or summary also causes refusal; aliases are never display content merely because
+  they were valid request fields. The exact fingerprint echo is the only request identifier
+  accepted outside the two display strings.
 - Returned title and summary have separate code-point limits and pass the repository's normal
   output scrubbing before storage.
 - Raw request/response bodies and vectors are never logged. Logs contain bounded counts,
@@ -334,14 +355,18 @@ membership, active controls, lineage uniqueness, snapshot generation, and the v2
 one owner transaction. Runtime reads only authorized published snapshots through reviewed
 definer functions.
 
-Every embedding request and option-2 label request carries the organization, workspace,
-authorized audience, candidate generation, authorization revision, erase generation, request
-ID, approved alias, and input fingerprint captured before submission. Before writing an
-embedding cache row,
-accepting a model return, assigning lineage, or publishing, the producer takes the existing
-erase/global locks in their reviewed order and rechecks those values in the same transaction.
-A late return or retry from a stale authorization or erase generation is charged according to
-the reservation rules but discarded without a cache, lineage, label, or snapshot write.
+Every embedding and option-2 label operation carries the local scope/fence envelope captured
+before submission, but the serialized provider bodies are exactly the allowlists in Model
+safety and exclude that envelope. After batching and after a budget reservation or throttle
+wait, the producer rechecks the effective controls, candidate generation, authorization
+revision, erase generation, summary evidence and approved model alias. That recheck is the
+last local instruction before the external send: there is no awaited work between it and the
+socket submission. A mismatch releases a reservation only when the request is proved unsent
+and emits no provider request. Before writing an embedding cache row, accepting a model return,
+assigning lineage, or publishing, the producer takes the existing erase/global locks in their
+reviewed order and rechecks those values in the same transaction. A late return or retry from
+a stale authorization or erase generation is charged according to the reservation rules but
+discarded without a cache, lineage, label, or snapshot write.
 
 Embeddings are derived personal data. Session or workspace erasure must:
 
@@ -518,6 +543,17 @@ Before implementation can merge:
   reconciled by exact idempotency readback without a second ID or duplicate snapshot;
 - request-local alias tests reject free-text and unknown aliases and prove that successive
   workspaces cannot inherit one another's provider/model configuration;
+- exact serialized-body fixtures prove that an embedding body contains only the pinned provider
+  model, scrubbed summary array and embedding format, and that a label body contains only the
+  pinned provider model, fixed prompt/schema, fingerprint and fresh `{alias, role, summary}`
+  entries; organization, workspace, audience, source/session keys, repository/project labels,
+  controls and generations are absent. A separate transport fixture permits only a fresh
+  non-identifying provider idempotency alias when supported;
+- label output that echoes a valid supplied member alias in either title or summary is refused,
+  while the fixed option-3 group remains byte-identical and unlabeled;
+- authorization revocation, erase-generation advance, control disable or summary change while
+  a batch waits for capacity or a budget reservation prevents the external submission at the
+  final pre-send recheck; a spy transport observes zero requests;
 - cross-tenant mutations fail at reader, producer, cache, lineage, publish, and erase layers;
 - prompt-injection fixtures cannot add a member, tool, URL, instruction, identifier, or extra
   output field;
