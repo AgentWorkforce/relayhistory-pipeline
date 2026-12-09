@@ -25,7 +25,7 @@ test("the combined rollback is one transaction around the four pinned bodies, in
   expect([...order].sort((a, b) => a - b)).toEqual(order);
 });
 
-test("every file must be its exact reviewed bytes, with exactly one outer transaction to unwrap", () => {
+test("0007 rollback: every file must be its exact reviewed bytes, with exactly one outer transaction to unwrap", () => {
   for (const f of ROLLBACK_0007_FILES) {
     const text = readFileSync(join(ROOT, f.path), "utf8");
     expect(rollbackBody(text, f.path, f.sha256)).not.toContain("BEGIN ISOLATION LEVEL READ COMMITTED;");
@@ -52,7 +52,7 @@ test("the named rollback surface: 4 ledger rows and 40 relation-qualified object
   expect(() => classifySurface(rows(() => true).slice(1))).toThrow("expected 44");
 });
 
-test("the tool's verdict comes from the reconciliation readback, never from the error alone", () => {
+test("0007 rollback: the tool's verdict comes from the reconciliation readback, never from the error alone", () => {
   const all = (present: boolean) => classifySurface(ROLLBACK_SURFACE.map((s) => ({ what: s.what, present })));
   const h3: RollbackReadback = { census: all(true), ledger: ROLLBACK_LEDGER_ROWS.map((name) => ({ name, sha256: "x" })),
     marker: [{ generation: "g3", status: "pass" }] };
