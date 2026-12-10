@@ -1,16 +1,19 @@
 # Work groups v2: semantic suggestions
 
-Status: design draft. Source only. No model calls, database migration, feature activation,
+Status: design-source accepted at parent `a3801654`; implementation and qualification plan
+added for review. Source only. No model calls, database migration, feature activation,
 deployment, or production data access is authorized by this document.
 
-This is the option-3 companion to the `session-intel-work-groups/2` contract being
-designed on `review/pipeline-3-work-groups-v2-design`. That design owns model-generated
-titles and summaries. This document owns suggested membership: finding sessions that
-appear to describe the same work even when the exact spawn-tree and identical-task-title
-rules do not group them.
+This is the option-3 companion to the `session-intel-work-groups/2` contract pinned in
+phase 1 at `839cd327` and implemented, but not landed, in phase 2 at `16e0465d`. That work
+owns model-generated titles and summaries. This document owns suggested membership:
+finding sessions that appear to describe the same work even when the exact spawn-tree and
+identical-task-title rules do not group them.
 
-The final field names must be reconciled to the pinned v2 contract before implementation.
-The semantic boundary below is normative even if those names change.
+The phase-1 contract reconciled the field names and fixtures below. Phase 2 deliberately
+refuses every non-empty semantic publish and contains no production semantic publisher.
+Option 3 must add that authority in its own migration and review after the pure source slice
+described here; it must not weaken the phase-2 refusal in place.
 
 ## Decision
 
@@ -47,8 +50,9 @@ The expected mapping is:
   version, not a claim of probability or correctness;
 - freshness: the input watermark, `generatedAt`, and `expiresAt` (or the equivalent v2
   freshness object);
-- title and summary: the v2 `title` and `summary` objects owned by option 2, including
-  origin, model, generation time, and input fingerprint;
+- optional presentation: flat `title`, `titleSource: "model"`, `generatedSummary`, and
+  `generation` fields owned by option 2; a semantic group has no legacy v1 `summary` and no
+  deterministic title when those fields are absent;
 - inference evidence: a v2 semantic evidence record naming the readable recorded-summary
   version for each member and the candidate fingerprint. It must not invent a v1 event ID;
 - `inputsFingerprint`: a digest of the ordered, versioned, scrubbed inputs and algorithm
@@ -65,26 +69,28 @@ silent downgrade, or reuse of a cursor across contracts. Contract version, candi
 generation, authorization revision, and viewer visibility scope are cursor bindings. A
 cursor from a different version or generation is refused rather than restarted silently.
 
-Until Pipeline-3 publishes the shared contract, the following is illustrative rather than
-a schema commitment:
+The canonical fixture is
+`src/shared/work-groups/fixtures/v2-d-semantic-labelled.json` at `839cd327`. The reduced
+example below shows its semantic-group shape; the checked-in fixture remains authoritative:
 
 ```json
 {
   "id": "wg_semantic_01JEXAMPLE",
   "kind": "semantic",
-  "title": {
-    "text": "AWS account migration",
-    "origin": "model",
-    "model": "approved-model-version",
-    "generatedAt": "2026-12-09T07:00:00.000Z",
-    "inputsFingerprint": "sha256:..."
+  "title": "AWS account migration",
+  "titleSource": "model",
+  "generatedSummary": {
+    "text": "Related sessions moving the service and data plane to the new AWS account."
   },
-  "summary": {
-    "text": "Related sessions moving the service and data plane to the new AWS account.",
-    "origin": "model",
+  "generation": {
     "model": "approved-model-version",
+    "promptVersion": "wg-label/1",
+    "schemaVersion": "wg-label-out/1",
     "generatedAt": "2026-12-09T07:00:00.000Z",
-    "inputsFingerprint": "sha256:..."
+    "expiresAt": "2026-12-10T07:00:00.000Z",
+    "inputsFingerprint": "sha256:...",
+    "inputMemberCount": 2,
+    "state": "fresh"
   },
   "confidence": { "score": 0.86, "version": "semantic-suggestions/1" },
   "freshness": {
@@ -511,6 +517,166 @@ Every phase has a kill switch that stops new model calls before it changes read 
 the semantic control off removes semantic groups from the next snapshot while preserving exact
 groups.
 
+## Source-ready implementation plan
+
+This section records the implementation order as of 2026-12-10. It is a source plan, not a
+readiness or rollout claim. H3a is still being qualified, phase 2 at `16e0465d` still needs
+reintegration after H3a, and the phase-2 publisher intentionally refuses every non-empty
+semantic input.
+
+### Truthful product boundary
+
+The requested default experience can show model-assisted semantic groups with generated names
+and summaries, but the two model responsibilities remain separate:
+
+- option 3 computes embeddings and applies a pinned deterministic clustering and lineage rule
+  to decide membership, score, and stable ID;
+- option 2 may generate a name and summary only after option 3 has fixed that member set;
+- a generative model never adds, removes, confirms, rejects, reorders, or rescales members;
+- label failure leaves the same semantic group without generated presentation fields;
+- until the semantic control is explicitly enabled for a workspace, Desktop must show only the
+  exact groups it already has. A placeholder or local fallback is not a model-produced group.
+
+Calling this “LLM grouping” in product copy must not blur that boundary. If product instead
+wants a generative model to decide membership, that is a new trust and privacy design rather
+than an implementation detail of this plan.
+
+### Slice 1: pure semantic engine and fake evidence
+
+This slice can be reviewed independently of H3a and phase 2 because it has no database schema,
+entrypoint, provider SDK, network transport, deployment profile, process flag, or control write.
+Its planned source surface is one contained `src/work-groups-semantic/` package:
+
+1. Define the authorized candidate-scope input, quantized embedding input, accepted cluster,
+   lineage state, and canonical output types. The pure engine accepts an already authorized and
+   complete scope; it cannot query sessions itself.
+2. Implement normalization, integer-vector validation, deterministic mutual-neighbor graph,
+   cohesion/member floors, component splitting, tie refusal, score calculation, display order,
+   fingerprinting, and the lineage transition rules in this document.
+3. Inject embeddings through an interface with a fake implementation only. Fixed fixture
+   vectors, not hash-derived pseudo-semantics, produce the expected cross-title cluster. No
+   production transport or provider alias exists in this slice.
+4. Make the engine return an immutable candidate artifact. It does not allocate a database ID
+   or publish a page. Tests supply a synthetic prior-lineage state and deterministic synthetic
+   IDs so split, merge, anchor loss, ties, and lost-ack reconciliation can be evaluated without
+   a database.
+5. Consume `v2-d-semantic-inputs.json` from `839cd327` and reproduce the membership, ordering,
+   scores, evidence, and candidate fingerprint in the canonical shared and reduced-visibility
+   fixtures. Generated label fields are excluded from this proof.
+
+Slice-1 qualification is deterministic unit/property coverage plus the repository typecheck,
+identifier guard, fixture contract tests, adversarial review, contextual review, and the CI
+classification required by the final diff. Its negative matrix includes hidden bridges,
+foreign workspace/audience rows, missing or changed summary evidence, oversize scopes, invalid
+vectors, ambiguous ties, exact-group exclusion, expiry, and repeated byte-identical evaluation.
+
+### Slice 2: fenced evaluator boundary, still fake-only
+
+This slice composes authorized discovery, budget/fence decisions, and the pure engine while
+keeping provider I/O impossible in a production build:
+
+1. Add a fake embedding transport and a spy transport. The serialized request fixture proves
+   the body allowlist and the spy proves zero submissions after authorization, erase, control,
+   summary, model-alias, or budget state changes.
+2. Carry the local scope/fence envelope through batching and reservation, then recheck it as the
+   final synchronous local operation before the fake send. A late fake return is charged as
+   configured but cannot become an engine input after its generation changes.
+3. Exercise request-local alias isolation, concurrent last-unit reservation, timeout/unknown
+   accounting, known-unsent release, and no retry after an unknown outcome. This is test state,
+   not a production spend table or provider admission.
+4. Emit the exact producer artifact consumed by the shared v2 fixture test. Option 2 may be
+   represented only by a no-op or the existing fake labeler; disabling it must leave membership,
+   IDs, scores, order, freshness, cursor inputs, and fingerprints byte-identical.
+
+The source must contain no usable endpoint or configuration that can turn the fake transport
+into an external request. Adding a real embedding adapter is a later provider/privacy/spend
+change with a separate review and approval.
+
+### Slice 3: option-3 storage and atomic publisher
+
+This slice waits for H3a and phase 2 to land and is rebased onto their exact main generation.
+It is one separately reviewed migration family with checksum/newest-step guarded down scripts,
+generated boundary/ACL/readiness artifacts, and no deployment or migration application.
+
+The migration adds the semantic control, cache, lineage, budget, generation, and snapshot state
+described above. It extends the phase-2 atomic `work_groups_publish_v2` design rather than adding
+a competing page publisher. Before any v1 or v2 snapshot write, the non-empty semantic path must
+take the existing workspace/erase lock order and prove in the same transaction:
+
+- the exact effective `work_groups` and `work_group_semantic_suggestions` control generations;
+- organization, workspace, authorized audience, authorization revision, erase generation, and
+  candidate generation match the captured artifact;
+- every member is currently live and visible to the complete audience, is not already covered
+  by an exact group, and has the captured recorded-summary version and hash;
+- candidate fingerprint, algorithm/scoring version, stable ID/anchor assignment, ordered
+  members, scores, freshness, and evidence all match the validated artifact;
+- lineage assignment is unique and the publish idempotency readback is absent or byte-identical.
+
+Any refusal occurs before writing a v1 snapshot, semantic row, frozen label, lineage row, or
+generation row. Tests cover erase/revoke/control/summary changes before publication, both lock
+orders, and an older repeatable-read snapshot. The first source candidate keeps the semantic
+writer owner-only with no application-role grant; the runtime grant and producer call path are
+reviewed in slice 4 after this invariant is independently accepted.
+
+Down removes option-3 state and restores the exact post-phase-2 catalog, functions, controls,
+ACL, boundary, readiness, reader, fixtures, and optional labels. It must not roll back H3a,
+exact work groups, contract 2, or the phase-2 labeler.
+
+### Slice 4: dark producer integration
+
+The producer calls the accepted semantic writer only when all of these are true:
+
+- the dedicated process flag is exactly enabled;
+- `work_groups`, `work_group_semantic_suggestions`, and the required v2 publication control are
+  effectively on for the same workspace and generation;
+- the authorized candidate scope is complete and within every bound;
+- an approved request-local embedding alias and positive reservation exist;
+- the read API and publisher advertise the pinned contract-2 generation.
+
+Defaults, stack profiles, deploy workflows, and workspace controls stay off. The change first
+runs with fake transport and synthetic fixtures only. Adding an application-role grant, real
+transport, deployment wiring, migration application, shadow workspace, or activation remains a
+separate action and gate even if its source is reviewed at the same pin.
+
+### Integrated qualification
+
+After H3a and phase 2 are present on main, the exact integrated pin requires:
+
+- unit and property tests for the pure engine and fake evaluator;
+- PGlite up/down/reapply, catalog, ACL, boundary, readiness, control, reader, publisher,
+  erasure, revocation, budget, lineage, and idempotency tests;
+- PostgreSQL 15, 16, and 17 races for publish versus erase/revoke/control change, two workers at
+  the final budget unit, concurrent lineage assignment, lost publish acknowledgement, and
+  repeatable-read stale snapshots;
+- a native PostgreSQL 16 lifecycle proof applying H3a, phase 2, then option 3; option-3 down must
+  equal the pinned phase-2 state before reapply;
+- canonical cross-title, hidden-bridge, reduced-visibility, expiry, label-off, old-server, and
+  continuation fixtures consumed unchanged by the reader and Desktop decoder;
+- adversarial and contextual author passes, independent source review, trusted full CI, and the
+  separately authorized hosted gate on the exact final pin.
+
+Real-provider qualification is deliberately outside that list. It begins only after the exact
+provider/model, region, tokenizer, dimensions, no-training/retention terms, prices, ceilings,
+workspace, migration target, deployment, and activation each have the required approval.
+
+### Remaining work and next decision
+
+The remaining engineering scope is concrete but not yet time-bound: one pure engine package;
+one fake evaluator/transport harness; one migration/down family with generated database
+artifacts; one dark producer integration; the shared fixture additions; three native
+PostgreSQL race suites; one lifecycle/down-reapply proof; and exact-pin CI/review. Cross-repo
+proxy and Desktop work is limited to replaying the canonical pages unless the contract changes.
+An elapsed-time estimate would be invented while H3a and phase 2 are not landed and the
+publisher seam is not accepted.
+
+The immediate bounded owner decision is **WG-SEM-01**: Pipeline-3 and the HoopDb/migration
+owner must accept that option 3 extends the single phase-2 `work_groups_publish_v2` transaction
+with the validation above, while its first migration keeps the semantic writer owner-only and
+phase 2 continues to refuse non-empty semantic input until that migration lands. This decision
+authorizes source architecture only: no migration application, runtime grant, model call,
+spend, deploy, or activation. Slice 1 does not wait on WG-SEM-01 and is already within the
+source-only assignment.
+
 ## Acceptance gates
 
 Before implementation can merge:
@@ -592,15 +758,21 @@ Before any live call or rollout:
   retention, and erasure evidence.
 - Khaliq retains approval for model spend, migrations, merge, deployment, and activation.
 
-## Open items for the shared v2 review
+## Resolved contract decisions and remaining admissions
 
-1. Confirm whether the v2 literal uses `kind: "semantic"` or retains `kind: "suggested"`
-   with a semantic method field. Only one canonical representation should ship.
-2. Pin the v2 evidence shape for a recorded summary without fabricating a v1 event ID.
-3. Pin title/summary nullability and the deterministic display fallback, if any.
-4. Pin confidence and freshness field names and client behavior for stale-but-not-expired data.
-5. Choose the embedding model, vector dimensions, quantization and thresholds only after the
-   labeled offline evaluation.
-6. Decide whether initial implementation stores embeddings or recomputes them; either path
-   treats vectors as derived personal data and obeys erasure.
-7. Define the explicit promotion/correction API. This draft does not add one.
+The phase-1 contract resolved the shared wire decisions: `kind: "semantic"`;
+`recorded_summary` evidence with summary version, hash, and candidate fingerprint; flat optional
+label fields; legacy semantic `summary` absent; `membershipOrigin: "semantic"`; bounded score
+plus scoring version; freshness; whole-group omission on partial visibility; and contract-bound
+cursors. The canonical fixtures, not the older illustrative prose, decide any ambiguity.
+
+The remaining decisions do not block the pure source slice:
+
+1. Choose the real embedding provider/model, dimensions, tokenizer, quantization, thresholds,
+   region, and retention/training terms only after the labeled offline evaluation and privacy,
+   security, and spend review.
+2. Decide whether the admitted implementation stores embeddings or recomputes them. Either path
+   treats vectors as derived personal data and obeys erasure; fake fixture vectors are not that
+   decision.
+3. Accept or revise WG-SEM-01 before the migration/publisher slice.
+4. Define the explicit promotion/correction API separately. This plan does not add one.
