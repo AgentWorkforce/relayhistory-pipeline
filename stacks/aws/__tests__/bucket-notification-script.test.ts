@@ -6,6 +6,8 @@ import { join } from "node:path";
 // targets the script does not own (put replaces the whole configuration). Run the script's own jq
 // expression, extracted from the file, against the shapes `live()` produces.
 const script = readFileSync(join(import.meta.dir, "../../../scripts/sessions-prod-bucket-notification.sh"), "utf8");
+/** Bound for the --print case below: generous for four sequential script runs, still finite so a hung child fails the test. */
+const PRINT_TIMEOUT_MS = 30_000;
 const foreignExpr = (() => {
   const m = script.match(/foreign="\$\(live \| jq '([^']+)'\)"/);
   if (!m) throw new Error("foreign-target jq expression not found in the script");
@@ -79,5 +81,6 @@ describe("sessions-prod-bucket-notification.sh upload-inbox flag", () => {
     const bad = run("yes");
     expect(bad.exitCode).toBe(2);
     expect(bad.stderr.toString()).toContain("HISTORY_UPLOAD_DIRECT_INFRA must be on or off");
-  });
+    // Four script runs, three of which cold-start `bun -e` (1-2 s each): the 5 s default is too tight on a slow disk or a loaded runner.
+  }, PRINT_TIMEOUT_MS);
 });

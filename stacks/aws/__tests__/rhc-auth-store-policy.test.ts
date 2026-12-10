@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { buildRhcAuthStorePlan, canonicalPolicyJson, E_CANDIDATE_ROOT, RhcAuthStorePolicyError } from "../rhc-auth-store-policy.ts";
 import { runRhcAuthStorePlan } from "../../../scripts/ops/rhc-auth-store-plan.ts";
 const account = "000000000000", region = "us-east-1";
@@ -157,13 +158,14 @@ describe("C auth offline policy proposal", () => {
     } finally { globalThis.fetch = oldFetch; }
   });
   test("actual CLI pipe emits only public JSON and never invokes a provider or leaks refused input", () => {
-    const script = new URL("../../../scripts/ops/rhc-auth-store-plan.ts", import.meta.url).pathname;
+    // fileURLToPath, not the URL pathname: that one percent-encodes a checkout path (a space becomes %20) and the file is not found.
+    const script = fileURLToPath(new URL("../../../scripts/ops/rhc-auth-store-plan.ts", import.meta.url));
     const result = Bun.spawnSync([process.execPath, script], { stdin: Buffer.from(JSON.stringify(input())), stdout: "pipe", stderr: "pipe", env: {} });
     expect(result.exitCode).toBe(0); expect(result.stderr.toString()).toBe(""); expect(JSON.parse(result.stdout.toString()).deployable).toBe(false);
     const marker = "ASIA" + "B".repeat(16);
     const rejected = Bun.spawnSync([process.execPath, script], { stdin: Buffer.from(JSON.stringify({ ...input(), keyRoot: marker })), stdout: "pipe", stderr: "pipe", env: {} });
     expect(rejected.exitCode).toBe(1); expect(rejected.stdout.toString()).not.toContain(marker); expect(rejected.stderr.toString()).toBe("");
-    for (const file of [script, new URL("../rhc-auth-store-policy.ts", import.meta.url).pathname]) {
+    for (const file of [script, fileURLToPath(new URL("../rhc-auth-store-policy.ts", import.meta.url))]) {
       const code = readFileSync(file, "utf8"); expect(code).not.toMatch(/process\.env|writeFile|@alchemy|aws-sdk|execSync|spawn\(/);
     }
   });
