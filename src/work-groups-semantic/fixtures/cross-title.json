@@ -1,0 +1,85 @@
+{
+  "description": "Fixed fake-vector evidence for the canonical cross-title semantic group. No provider or model call produced these values.",
+  "request": {
+    "scope": {
+      "organization": "example-organization",
+      "workspace": "example-workspace",
+      "authorizedAudience": "example-audience",
+      "candidateGeneration": "example-candidate-generation",
+      "authorizationRevision": "example-authorization-revision",
+      "eraseGeneration": "example-erase-generation",
+      "through": "2000-01-01T00:00:00Z",
+      "complete": true,
+      "eligibleCount": 5,
+      "sessions": [
+        {
+          "session": { "source": "synthetic", "sessionId": "session-a" },
+          "authorized": true,
+          "shortSummary": "Updated the storage bucket policy for the new account and verified read access.",
+          "summaryVersion": "1999-12-31T23:50:00Z",
+          "summarySha256": "sha256:e6fa85979346ba14fa9d9797f1ca4ea2a6600af4b08c9c900439b2b8c16768d7",
+          "lifecycle": "ended"
+        },
+        {
+          "session": { "source": "synthetic", "sessionId": "session-b" },
+          "authorized": true,
+          "shortSummary": "Moved the background workers to the new account and drained the old queue.",
+          "summaryVersion": "1999-12-31T23:55:00Z",
+          "summarySha256": "sha256:031d9c3016d2dd18ae207e9dc5bc728bd31d09f72166411b098e930ece284358",
+          "lifecycle": "ended"
+        },
+        {
+          "session": { "source": "synthetic", "sessionId": "session-c" },
+          "authorized": true,
+          "shortSummary": "Rotated the CI deploy token and updated the pipeline secret reference.",
+          "summaryVersion": "1999-12-31T23:56:00Z",
+          "summarySha256": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+          "lifecycle": "ended",
+          "exactGroupId": "wg_explicit_task_b9d6e9486e7f9b2cd5e2506074918963"
+        },
+        {
+          "session": { "source": "synthetic", "sessionId": "session-d" },
+          "authorized": true,
+          "shortSummary": "Revoked the previous CI token after the rotation was verified.",
+          "summaryVersion": "1999-12-31T23:57:00Z",
+          "summarySha256": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+          "lifecycle": "ended",
+          "exactGroupId": "wg_explicit_task_b9d6e9486e7f9b2cd5e2506074918963"
+        },
+        {
+          "session": { "source": "synthetic", "sessionId": "session-e" },
+          "authorized": true,
+          "shortSummary": "Stabilised a timing-dependent unit test by injecting a fixed clock.",
+          "summaryVersion": "1999-12-31T23:58:00Z",
+          "summarySha256": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          "lifecycle": "ended"
+        }
+      ]
+    },
+    "embeddings": [
+      { "session": { "source": "synthetic", "sessionId": "session-a" }, "values": [1000, 0, 0] },
+      { "session": { "source": "synthetic", "sessionId": "session-b" }, "values": [750, 504, 0] },
+      { "session": { "source": "synthetic", "sessionId": "session-e" }, "values": [0, 1000, 0] }
+    ],
+    "priorLineages": [],
+    "config": {
+      "version": "semantic-suggestions/1",
+      "dimensions": 3,
+      "neighborCount": 1,
+      "similarityFloorBps": 8000,
+      "diameterFloorBps": 8000,
+      "cohesionFloorBps": 8000,
+      "memberScoreCapBps": 9100,
+      "lineageOverlapFloorBps": 6000,
+      "maxEligibleSessions": 200,
+      "maxCandidateGroups": 20,
+      "maxPublishedGroups": 5,
+      "maxGroupMembers": 12,
+      "maxSummaryCodePoints": 512
+    },
+    "generatedAt": "2000-01-01T00:05:00Z",
+    "expiresAt": "2000-01-02T00:05:00Z"
+  },
+  "fakeDigest": "sha256:9e621f45338a0c34cc14b7b59c7b41a433f036f448a59abaaa89378e5a4f7da3",
+  "allocatedId": "wg_semantic_01example"
+}
