@@ -20,6 +20,9 @@ import {
   bufferedSearchFeedScheduleProps,
   SESSION_BUFFERED_ERASURE_DELETE_RESOURCES,
   bufferedErasureDeleteScheduleProps,
+  SESSION_LOW_PRIORITY_RESOURCES,
+  SESSION_SEARCH_JOBS_RESOURCES,
+  searchJobsScheduleProps,
   assertSessionPipelineInputs,
   SESSION_PIPELINE_RESOURCES,
   VISIBILITY_TIMEOUT_SECONDS,
@@ -539,6 +542,74 @@ describe("session pipeline: deploy plan contract", () => {
     expect(()=>check(plan({...creates,"session-pipeline":"update",transcripts:"update"},withBufferedErasure))).toThrow(/without the role-ARN cascade/);
     const withApi=[...withBufferedErasure,"session-read-api","session-read-api-secret","session-read-api-errors-alarm","session-read-api-throttles-alarm"];
     expect(()=>check(plan({...creates,"session-read-api":"update"},withApi))).toThrow(/only with no declared property changes/);
+  });
+  const withSearchJobs=[...all,...SESSION_SEARCH_JOBS_RESOURCES];
+  it("search jobs and evidence catch-up are default-off, bounded, and use a dormant one-minute rule",()=>{
+    const off=envOf({});
+    for(const k of ["SEARCH_JOBS_ENABLED","SEARCH_JOBS_CLAIM","SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED","SEARCH_JOBS_EVIDENCE_CATCH_UP_LIMIT"])
+      expect(Object.hasOwn(off,k)).toBe(false);
+    const declaredOff=envOf({searchJobs:{enabled:false}});
+    expect(declaredOff).toMatchObject({SEARCH_JOBS_ENABLED:"0",SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED:"false"});
+    expect(Object.hasOwn(declaredOff,"SEARCH_JOBS_CLAIM")).toBe(false);
+    expect(Object.hasOwn(declaredOff,"SEARCH_JOBS_EVIDENCE_CATCH_UP_LIMIT")).toBe(false);
+    expect(searchJobsScheduleProps({names:p,functionArn:"fn",p:{},tags:{}})).toEqual({name:p.searchJobsRule,description:"96bulls bounded search-job evidence catch-up and drain",scheduleExpression:"rate(1 minute)",state:"DISABLED",targets:[{Id:"session-pipeline",Arn:"fn",Input:JSON.stringify({searchJobs:true})}],tags:{}});
+    const on={searchIndex:true,searchJobs:{enabled:true,claim:7,evidenceCatchUp:true,evidenceCatchUpLimit:50},schedules:{searchJobs:true as const}};
+    expect(refusedBy(on)).toBe("");
+    expect(envOf(on)).toMatchObject({SEARCH_JOBS_ENABLED:"1",SEARCH_JOBS_CLAIM:"7",SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED:"true",SEARCH_JOBS_EVIDENCE_CATCH_UP_LIMIT:"50"});
+    expect(searchJobsScheduleProps({names:p,functionArn:"fn",p:on,tags:{}}).state).toBe("ENABLED");
+    for(const n of [1,500])expect(refusedBy({searchIndex:true,searchJobs:{enabled:false,evidenceCatchUpLimit:n}})).toBe("");
+    for(const n of [0,501,1.5,"50"])expect(refusedBy({searchIndex:true,searchJobs:{enabled:false,evidenceCatchUpLimit:n}})).toMatch(/evidenceCatchUpLimit must be an integer from 1 to 500/);
+    for(const n of [1,20])expect(refusedBy({searchIndex:true,searchJobs:{enabled:false,claim:n}})).toBe("");
+    for(const n of [0,21,1.5,"7"])expect(refusedBy({searchIndex:true,searchJobs:{enabled:false,claim:n}})).toMatch(/claim must be an integer from 1 to 20/);
+    expect(refusedBy({searchJobs:{enabled:true},schedules:{searchJobs:true}})).toMatch(/requires searchIndex: true/);
+    expect(refusedBy({searchIndex:true,searchJobs:{enabled:true}})).toMatch(/requires schedules.searchJobs/);
+    expect(refusedBy({searchIndex:true,searchJobs:{enabled:false,evidenceCatchUp:true}})).toMatch(/evidenceCatchUp requires searchJobs.enabled/);
+    expect(refusedBy({searchIndex:true,searchJobs:{enabled:false,extra:true}})).toMatch(/not a known setting/);
+    const permission=sessionPipelinePermissions({accountId:ACCOUNT,functionName:p.function,ruleArn:"old",briefRuleArn:"brief",searchJobsRuleArn:"exact-search-jobs-rule",roleArn:ROLE}).at(-1)!;
+    expect(permission.id).toBe("session-search-jobs-permission");
+    expect(permission.props).toEqual({action:"lambda:InvokeFunction",functionName:p.function,principal:"events.amazonaws.com",sourceArn:"exact-search-jobs-rule",sourceAccount:ACCOUNT});
+  });
+  // Configuration coexistence only: the stack accepts and renders both features together. It does not run them.
+  it("search debounce and search jobs with evidence catch-up validate and render together",()=>{
+    const both={searchIndex:true,searchDebounceSeconds:300,searchJobs:{enabled:true,claim:7,evidenceCatchUp:true,evidenceCatchUpLimit:50},schedules:{searchJobs:true as const}};
+    expect(refusedBy(both)).toBe("");
+    const env=envOf(both);
+    expect(env).toMatchObject({SEARCH_INDEX_DEBOUNCE_SECONDS:"300",SEARCH_JOBS_ENABLED:"1",SEARCH_JOBS_CLAIM:"7",SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED:"true",SEARCH_JOBS_EVIDENCE_CATCH_UP_LIMIT:"50"});
+    expect(searchJobsScheduleProps({names:p,functionArn:"fn",p:both,tags:{}}).state).toBe("ENABLED");
+    // Each alone is unchanged by the other: debounce without search jobs renders no search-jobs key and leaves the rule off;
+    // a declared-off search-jobs component beside the debounce renders the strict off pair and no claim or limit.
+    const debounceOnly=envOf({searchIndex:true,searchDebounceSeconds:300});
+    expect(debounceOnly.SEARCH_INDEX_DEBOUNCE_SECONDS).toBe("300");
+    for(const k of ["SEARCH_JOBS_ENABLED","SEARCH_JOBS_CLAIM","SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED","SEARCH_JOBS_EVIDENCE_CATCH_UP_LIMIT"])
+      expect(Object.hasOwn(debounceOnly,k)).toBe(false);
+    expect(searchJobsScheduleProps({names:p,functionArn:"fn",p:{searchIndex:true,searchDebounceSeconds:300},tags:{}}).state).toBe("DISABLED");
+    const declaredOff=envOf({searchIndex:true,searchDebounceSeconds:300,searchJobs:{enabled:false}});
+    expect(declaredOff).toMatchObject({SEARCH_INDEX_DEBOUNCE_SECONDS:"300",SEARCH_JOBS_ENABLED:"0",SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED:"false"});
+    expect(Object.hasOwn(declaredOff,"SEARCH_JOBS_CLAIM")).toBe(false);
+    expect(Object.hasOwn(declaredOff,"SEARCH_JOBS_EVIDENCE_CATCH_UP_LIMIT")).toBe(false);
+  });
+  it("search-jobs phase keeps permission create-only and refuses mixed schedules and unrelated changes",()=>{
+    const creates=Object.fromEntries(SESSION_SEARCH_JOBS_RESOURCES.map(r=>[r,"create"]));
+    expect(check(plan(creates,withSearchJobs))).toBe("session search jobs rollout");
+    expect(check(plan({"session-search-jobs-schedule":"update"},withSearchJobs))).toBe("session search jobs update");
+    expect(()=>check(plan({"session-search-jobs-permission":"update"},withSearchJobs))).toThrow(/unsafe action combination/);
+    expect(()=>check(plan(creates,[...all,"session-search-jobs-schedule"]))).toThrow(/missing resource session-search-jobs-permission/);
+    for(const action of ["delete","replace"])expect(()=>check(plan({"session-search-jobs-schedule":action},withSearchJobs))).toThrow(/forbidden action/);
+    expect(()=>check(plan({...creates,trail:"update"},withSearchJobs))).toThrow(/separate reviewed phase/);
+    expect(()=>check(plan({...creates,"session-buffered-search-feed-schedule":"update"},[...withSearchJobs,...SESSION_BUFFERED_SEARCH_FEED_RESOURCES]))).toThrow(/separate reviewed phase/);
+    expect(()=>check(plan({...creates,"session-pipeline":"update",transcripts:"update"},withSearchJobs))).toThrow(/without the role-ARN cascade/);
+  });
+  // The two lanes' phases were merged side by side (transcript-store.ts): each stays its own reviewed phase.
+  it("a plan changing both the low-priority lane and search jobs is refused, and each alone still passes with both declared",()=>{
+    const both=[...withSearchJobs,...SESSION_LOW_PRIORITY_RESOURCES];
+    const jobs=Object.fromEntries(SESSION_SEARCH_JOBS_RESOURCES.map(r=>[r,"create"]));
+    const low=Object.fromEntries(SESSION_LOW_PRIORITY_RESOURCES.map(r=>[r,"create"]));
+    expect(()=>check(plan({...low,...jobs},both))).toThrow(/low priority queue requires a separate reviewed phase/);
+    expect(()=>check(plan({...low,"session-search-jobs-schedule":"update"},both))).toThrow(/low priority queue requires a separate reviewed phase/);
+    expect(()=>check(plan({...jobs,"session-events-low-mapping":"update"},both))).toThrow(/low priority queue requires a separate reviewed phase/);
+    expect(()=>check(plan({"session-events-low-mapping":"update","session-search-jobs-schedule":"update"},both))).toThrow(/low priority queue requires a separate reviewed phase/);
+    expect(check(plan(jobs,both))).toBe("session search jobs rollout");
+    expect(check(plan({"session-search-jobs-schedule":"update"},both))).toBe("session search jobs update");
   });
   const withSemantic=[...all,...SESSION_SEMANTIC_COPY_RESOURCES];
   it("semantic copier defaults disabled with exact rule/account invoke permission",()=>{

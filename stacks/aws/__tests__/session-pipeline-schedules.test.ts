@@ -6,6 +6,7 @@ import {
   SESSION_BUFFERED_ERASURE_DELETE_RESOURCES,
   SESSION_BUFFERED_SEARCH_FEED_RESOURCES,
   SESSION_PIPELINE_SCHEDULE_GROUPS,
+  SESSION_SEARCH_JOBS_RESOURCES,
   SESSION_SEMANTIC_COPY_RESOURCES,
   assertSessionPipelineInputs,
   declaredScheduleResources,
@@ -30,6 +31,7 @@ describe("session pipeline: optional schedule groups are declared one at a time 
       analysisJob: SESSION_ANALYSIS_JOB_RESOURCES,
       bufferedSearchFeed: SESSION_BUFFERED_SEARCH_FEED_RESOURCES,
       bufferedErasureDelete: SESSION_BUFFERED_ERASURE_DELETE_RESOURCES,
+      searchJobs: SESSION_SEARCH_JOBS_RESOURCES,
     };
     for (const g of SESSION_PIPELINE_SCHEDULE_GROUPS) expect(declaredScheduleResources({ schedules: { [g]: true } })).toEqual([...expected[g]]);
     const all = Object.fromEntries(SESSION_PIPELINE_SCHEDULE_GROUPS.map((g) => [g, true as const]));
@@ -51,10 +53,12 @@ describe("session pipeline: optional schedule groups are declared one at a time 
     expect(refusedBy({ semanticCopy: { enabled: true, sourceId: "s" } })).toMatch(/semanticCopy.enabled requires schedules.semanticCopy/);
     expect(refusedBy({ searchIndex: true, bufferedSearchFeed: { ...gate, enabled: true } })).toMatch(/bufferedSearchFeed.enabled requires schedules.bufferedSearchFeed/);
     expect(refusedBy({ searchIndex: true, bufferedSearchFeed: gate, bufferedErasureDelete: { enabled: true } })).toMatch(/bufferedErasureDelete.enabled requires schedules.bufferedErasureDelete/);
+    expect(refusedBy({ searchIndex: true, searchJobs: { enabled: true } })).toMatch(/searchJobs.enabled requires schedules.searchJobs/);
     // Another group's declaration does not count.
     expect(refusedBy({ analysisJobs: { enabled: true }, schedules: { semanticCopy: true } })).toMatch(/requires schedules.analysisJob/);
     // Declared but disabled is fine: the rule exists, DISABLED.
     expect(refusedBy({ analysisJobs: { enabled: false }, schedules: { analysisJob: true } })).toBe("");
+    expect(refusedBy({ searchJobs: { enabled: false }, schedules: { searchJobs: true } })).toBe("");
   });
 
   test("the stack renders every optional rule only behind its declaration", () => {

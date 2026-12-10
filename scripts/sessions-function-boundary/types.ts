@@ -19,6 +19,12 @@ export interface OwnedFunction {
    * mirrors it onto the runtime role; true keeps it off both lists (no runtime-role EXECUTE).
    */
   readonly operatorOnly?: boolean;
+  /**
+   * The migration grants no fixed role: the migrator grants EXECUTE only to
+   * the stage's configured runtime role. This is mutually exclusive with
+   * operatorOnly and with static grants.
+   */
+  readonly runtimeOnly?: boolean;
 }
 
 /** A function another migration owns that this lane CREATE OR REPLACEs (its ACL is kept). */

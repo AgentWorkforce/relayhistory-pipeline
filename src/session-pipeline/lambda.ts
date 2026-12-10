@@ -11,7 +11,7 @@ import { largeReadJobState, routeLargeRead } from "./large-read-worker.ts";
  *   schedule {"bufferedSearchFeed": true}         -> one bounded buffered-stage feed run (default off)
  *   schedule {"bufferedErasureDelete": true}      -> one bounded later-erasure delete pass over buffered rows (default off)
  *   invoke {"briefDocuments": true}               -> one bounded session_brief_documents publication run (default off)
- *   schedule {"searchJobs": true}                 -> claim and run up to SEARCH_JOBS_CLAIM search-index jobs (default off)
+ *   schedule {"searchJobs": true}                 -> optional bounded evidence enqueue, then search-index jobs (default off)
  *
  * Configuration: plain env for ids and switches; credentials only from one
  * Secrets Manager secret (`SESSION_PIPELINE_SECRET_ARN`), read once per
@@ -44,8 +44,12 @@ import { largeReadJobState, routeLargeRead } from "./large-read-worker.ts";
  * wake's consumer (docs/handoffs/incremental-search-indexing.md §5.1, search-jobs.ts): after every SQS batch the
  * invocation claims (one at a time, through claim_search_jobs_v1) and runs up to SEARCH_JOBS_CLAIM (1-20, default 5)
  * open `search-index` jobs, settling each through settle_search_job_v1, then (time permitting) one extra probe of a
- * held scope (claim_search_probe_v1, fleet-bucket bounded); the {"searchJobs": true} schedule probes first, then
- * runs the same ordinary passes, without SQS traffic. Those three RPCs are its only search SQL. Hosted
+ * held scope (claim_search_probe_v1, fleet-bucket bounded); the {"searchJobs": true} schedule optionally calls the
+ * probes and runs the ordinary passes first, then calls the runtime-only work_group_evidence_catch_up_run_v1 when
+ * SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED is exactly "true" and time remains. The catch-up enqueue limit is 1-500
+ * (default 100), with a fixed 16-candidate retry headroom capped by the same server maximum, and
+ * the RPC can only enqueue existing managed search jobs for persisted, unready bootstrap members. Those four RPCs
+ * are its only search SQL. Hosted
  * once-a-minute recovery of held scopes depends on that schedule rule being provisioned and enabled (its own go). SEARCH_WAKE_ENQUEUE=1 (only "1"; default off)
  * writes the managed wake in the publication-authority transaction (migration 20261105062300 and the owner's
  * EXECUTE grant first). Off, neither touches the stage.
@@ -86,7 +90,7 @@ import { createClickHouseClient } from "./vendor/search-index/clickhouse.ts";
 import { processBatch, type BatchResponse, type ConsumerDeps, type QueueRecord, type RequeueOptions } from "./consumer.ts";
 import { droppedFanout, scopeLockKey, type ScopeLock } from "./pointer.ts";
 import { SEARCH_DEBOUNCE_MAX_SECONDS, searchIndexLimits, searchIndexStreamChFromEnv, type SearchIndexDeps, type SearchIndexStreamCh } from "./search-index.ts";
-import { claimSearchJobs, claimSearchProbe, runSearchJob, searchJobLogFields, searchSettlementFor, settleSearchJob, SEARCH_JOBS_DEFAULT_CLAIM, type ClaimedSearchJob, type SearchSql } from "./search-jobs.ts";
+import { catchUpWorkGroupEvidence, claimSearchJobs, claimSearchProbe, runSearchJob, searchJobLogFields, searchSettlementFor, settleSearchJob, SEARCH_JOBS_DEFAULT_CLAIM, SEARCH_JOBS_EVIDENCE_CATCH_UP_DEFAULT_LIMIT, SEARCH_JOBS_EVIDENCE_CATCH_UP_MAX_LIMIT, type ClaimedSearchJob, type SearchSql } from "./search-jobs.ts";
 import { BufferedFeedError, bufferedFeedConfig, bufferedFeedGateRefusal, bufferedFeedVersionRefusal, clickhouseTieLedger, runBufferedFeed, sqlBufferedFeedSource, type BufferedFeedConfig } from "./buffered-search-feed.ts";
 import { bufferedErasureConfig, runBufferedErasureDelete, type BufferedErasureConfig, type BufferedErasureDeps } from "./buffered-erasure-delete.ts";
 import { RECONCILE_BODY_KEY, requeueBody } from "./s3-events.ts";
@@ -190,7 +194,7 @@ export interface LambdaEnv {
   /** READER_MAX_RULESET: absent (default) keeps legacy sealed reads; set, every raw reader built here enforces it. */
   readerMaxRuleset?: number;
   /** SEARCH_JOBS_ENABLED=1: the search-index consumer (follow-on claim and schedule), `claim` jobs per run. Absent (default): off. */
-  searchJobs?: { claim: number };
+  searchJobs?: { claim: number; evidenceCatchUp?: { limit: number } };
   /** SEARCH_WAKE_ENQUEUE=1: the authority transaction writes the managed search-index wake. Absent (default): off. */
   searchWakeEnqueue?: true;
 }
@@ -344,13 +348,34 @@ export function queueLane(records: readonly { eventSourceARN?: string }[], lowPr
   return records.every((r) => typeof r.eventSourceARN === "string" && r.eventSourceARN.split(":").at(-1) === name) ? "low" : "live";
 }
 
-/** SEARCH_JOBS_ENABLED and SEARCH_JOBS_CLAIM (1-20, default 5); undefined when off. */
-export function searchJobsFromEnv(env: NodeJS.ProcessEnv): { claim: number } | undefined {
-  if (!flagOne(env, "SEARCH_JOBS_ENABLED")) return undefined;
+/**
+ * SEARCH_JOBS_ENABLED / CLAIM plus the separately armed hosted-evidence RPC.
+ * The evidence mode is exactly "true" (default false) and cannot run without
+ * the ordinary search-job consumer.
+ */
+export function searchJobsFromEnv(env: NodeJS.ProcessEnv): LambdaEnv["searchJobs"] {
+  const enabled = flagOne(env, "SEARCH_JOBS_ENABLED");
+  const evidenceCatchUp = flagTrue(env, "SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED");
+  const rawLimit = env.SEARCH_JOBS_EVIDENCE_CATCH_UP_LIMIT;
+  const limit = rawLimit === undefined || rawLimit === "" ? SEARCH_JOBS_EVIDENCE_CATCH_UP_DEFAULT_LIMIT : Number(rawLimit);
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > SEARCH_JOBS_EVIDENCE_CATCH_UP_MAX_LIMIT)
+    throw new Error(`session pipeline: SEARCH_JOBS_EVIDENCE_CATCH_UP_LIMIT must be an integer from 1 to ${SEARCH_JOBS_EVIDENCE_CATCH_UP_MAX_LIMIT}`);
+  if (!enabled) {
+    if (evidenceCatchUp) throw new Error("session pipeline: SEARCH_JOBS_EVIDENCE_CATCH_UP_ENABLED=true needs SEARCH_JOBS_ENABLED=1");
+    return undefined;
+  }
   const raw = env.SEARCH_JOBS_CLAIM;
   const claim = raw === undefined || raw === "" ? SEARCH_JOBS_DEFAULT_CLAIM : Number(raw);
   if (!Number.isSafeInteger(claim) || claim < 1 || claim > 20) throw new Error("session pipeline: SEARCH_JOBS_CLAIM must be an integer from 1 to 20");
-  return { claim };
+  return { claim, ...(evidenceCatchUp ? { evidenceCatchUp: { limit } } : {}) };
+}
+
+/** Unset, empty and "false" are off; only exact "true" is on. */
+function flagTrue(env: NodeJS.ProcessEnv, name: string): boolean {
+  const value = env[name];
+  if (value === undefined || value === "" || value === "false") return false;
+  if (value === "true") return true;
+  throw new Error(`session pipeline: ${name} must be true or false`);
 }
 
 export function legacyReadSourceFromEnv(env: NodeJS.ProcessEnv): "legacy" | "frozen-supabase" {
@@ -987,6 +1012,8 @@ function searchJobsDeadline(env: LambdaEnv, context?: LambdaInvocationContext): 
 
 export interface SearchJobsSummary {
   claimed: number; acked: number; retried: number; exhausted: number; busy: number; lost: number; failed: number;
+  /** The projection threw or remained incomplete, even when its durable retry/park settlement succeeded. */
+  jobFailed: number;
   /** Probes admitted (the probe lane); counted in claimed and settled like any job, never an ordinary pass. */
   probes: number;
   /** The invocation stopped because the remaining time reached the margin. */
@@ -1003,7 +1030,7 @@ export interface SearchJobsSummary {
  * stack change with its own go); this loop only defines what an invocation does.
  */
 export async function drainSearchJobs(deps: { sql: SearchSql; search: SearchIndexDeps; claim: number; deadline?: () => boolean; probeFirst?: boolean }): Promise<SearchJobsSummary> {
-  const summary: SearchJobsSummary = { claimed: 0, acked: 0, retried: 0, exhausted: 0, busy: 0, lost: 0, failed: 0, probes: 0, deadlineExit: false };
+  const summary: SearchJobsSummary = { claimed: 0, acked: 0, retried: 0, exhausted: 0, busy: 0, lost: 0, failed: 0, jobFailed: 0, probes: 0, deadlineExit: false };
   const pass = async (job: ClaimedSearchJob) => {
     summary.claimed += 1;
     const started = Date.now();
@@ -1011,6 +1038,7 @@ export async function drainSearchJobs(deps: { sql: SearchSql; search: SearchInde
       let result: Awaited<ReturnType<typeof runSearchJob>> | { error: unknown };
       try { result = await runSearchJob(job.claimedMessage, { search: deps.search }); }
       catch (error) { result = { error }; }
+      if ("error" in result || result.outcome === "held") summary.jobFailed += 1;
       const outcome = searchSettlementFor(result, job.attempts);
       const settled = await settleSearchJob(deps.sql, job, outcome);
       // The server decides retry vs exhaustion (settle_search_job_v1): count what it did, not what was asked.
@@ -1088,12 +1116,40 @@ async function dispatchLambdaEvent(event: PipelineLambdaEvent, ready: () => Prom
     try {
       const rt = await ready();
       if (!rt.env.searchJobs || !rt.deps.search) throw new Error("search jobs unavailable");
-      // The scheduled invocation probes FIRST (independently budgeted probe opportunity), then its ordinary passes.
+      const deadline = searchJobsDeadline(rt.env, context);
+      // Drain already-admitted work before catch-up obtains a pool client or
+      // starts its independently timed RPC. A slow pool or timed-out catch-up
+      // therefore cannot consume the ordinary lane's deadline reserve.
       const s = await drainSearchJobs({ sql: searchJobsSql(rt.deps.pointer.db), search: rt.deps.search, claim: rt.env.searchJobs.claim,
-        deadline: searchJobsDeadline(rt.env, context), probeFirst: true });
-      log.info("search jobs run", { stage: "search-index", claimed: s.claimed, acked: s.acked, retried: s.retried, exhausted: s.exhausted, skipped: s.lost, failed: s.failed,
-        count: s.probes, state: s.deadlineExit ? "deadline" : "complete", ok: s.failed === 0, duration_ms: Date.now() - started });
-      return { ok: s.failed === 0 };
+        deadline, probeFirst: true });
+      let catchUp: Awaited<ReturnType<typeof catchUpWorkGroupEvidence>> | undefined;
+      let catchUpError: unknown;
+      // A fresh heartbeat proves both halves of the deployed path: the
+      // ordinary drain completed without a failed or incomplete projection
+      // or deadline exit, then the bounded catch-up RPC committed. An idle
+      // drain is healthy; a candidate-level catch-up skip is not an
+      // infrastructure failure.
+      const drainHealthy = s.failed === 0 && s.jobFailed === 0 && s.lost === 0 && !s.deadlineExit;
+      if (rt.env.searchJobs.evidenceCatchUp && drainHealthy && !deadline?.()) {
+        const catchUpLimit = rt.env.searchJobs.evidenceCatchUp.limit;
+        try {
+          // Arm the timeout before the outer SELECT begins. The function's
+          // own SET cannot time the already-running caller statement.
+          catchUp = await transaction(rt.deps.pointer.db, async (tx) => {
+            await tx.query("SET LOCAL statement_timeout = '15s'");
+            return catchUpWorkGroupEvidence(tx, catchUpLimit);
+          });
+        } catch (error) {
+          catchUpError = error;
+          // Catch-up has its own bounded statement budget and runs after the
+          // ordinary drain, so a refusal cannot starve admitted work.
+          log.error("work group evidence catch-up failed", { stage: "search-index", ...errorFields(error) });
+        }
+      }
+      log.info("search jobs run", { stage: "search-index", claimed: s.claimed, acked: s.acked, retried: s.retried, exhausted: s.exhausted, skipped: s.lost, failed: s.failed, job_failed: s.jobFailed,
+        count: s.probes, catch_up_visited: catchUp?.visited ?? 0, catch_up_enqueued: catchUp?.enqueued ?? 0, catch_up_skipped: catchUp?.skipped ?? 0,
+        state: s.deadlineExit ? "deadline" : "complete", ok: s.failed === 0 && catchUpError === undefined, duration_ms: Date.now() - started });
+      return { ok: s.failed === 0 && catchUpError === undefined };
     } catch (error) {
       log.error("search jobs run failed", { stage: "search-index", ...errorFields(error), duration_ms: Date.now() - started });
       return { ok: false };
