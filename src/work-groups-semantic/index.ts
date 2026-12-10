@@ -1,4 +1,5 @@
 export {
+  compareSemanticSessions,
   evaluateSemanticScope,
   normalizeSemanticSummary,
   quantizedCosineBps,

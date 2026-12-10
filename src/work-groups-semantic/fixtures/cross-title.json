@@ -81,5 +81,6 @@
     "expiresAt": "2000-01-02T00:05:00Z"
   },
   "fakeDigest": "sha256:9e621f45338a0c34cc14b7b59c7b41a433f036f448a59abaaa89378e5a4f7da3",
+  "expectedEngineFingerprint": "sha256:6ea86ea17367f6dcac7c1a542049ad900737d5be9b60e77efbfdf075c877dac9",
   "allocatedId": "wg_semantic_01example"
 }

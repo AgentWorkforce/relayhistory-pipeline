@@ -144,6 +144,10 @@ const copySession = (session: SessionRef): SessionRef => ({ source: session.sour
 export const semanticSessionKey = (session: SessionRef): string =>
   JSON.stringify([session.source, session.sessionId]);
 
+/** Contract ordering is component-wise UTF-8, never the encoding of the tuple. */
+export const compareSemanticSessions = (left: SessionRef, right: SessionRef): number =>
+  byteCompare(left.source, right.source) || byteCompare(left.sessionId, right.sessionId);
+
 const validId = (value: string): boolean => value.length > 0 && value.length <= 300;
 const validTime = (value: string): boolean => ISO_INSTANT.test(value) && Number.isFinite(Date.parse(value));
 const inBps = (value: number): boolean => Number.isInteger(value) && value >= 0 && value <= 10_000;
@@ -155,17 +159,6 @@ export function normalizeSemanticSummary(summary: string, maxCodePoints = 512): 
   if (!normalized || [...normalized].length > maxCodePoints) return null;
   return normalized;
 }
-
-const integerSqrt = (value: bigint): bigint => {
-  if (value < 0n) throw new RangeError("semantic_negative_sqrt");
-  if (value < 2n) return value;
-  let current = 1n << BigInt(Math.ceil(value.toString(2).length / 2));
-  for (;;) {
-    const next = (current + value / current) >> 1n;
-    if (next >= current) return current;
-    current = next;
-  }
-};
 
 /** Integer cosine in basis points; no floating-point comparison decides an edge. */
 export function quantizedCosineBps(left: readonly number[], right: readonly number[]): number | null {
@@ -185,9 +178,19 @@ export function quantizedCosineBps(left: readonly number[], right: readonly numb
     rightNorm += rb * rb;
   }
   if (leftNorm === 0n || rightNorm === 0n) return null;
-  const denominator = integerSqrt(leftNorm * rightNorm);
-  const magnitude = (BigInt(dot < 0n ? -1 : 1) * dot * 10_000n + denominator / 2n) / denominator;
-  const signed = dot < 0n ? -magnitude : magnitude;
+  const normProduct = leftNorm * rightNorm;
+  const numerator = (dot < 0n ? -dot : dot) * 10_000n;
+  const numeratorSquared = numerator * numerator;
+  let low = 0n;
+  let high = 10_000n;
+  while (low < high) {
+    const middle = (low + high + 1n) >> 1n;
+    if (middle * middle * normProduct <= numeratorSquared) low = middle;
+    else high = middle - 1n;
+  }
+  const halfway = 2n * low + 1n;
+  const rounded = 4n * numeratorSquared >= halfway * halfway * normProduct ? low + 1n : low;
+  const signed = dot < 0n ? -rounded : rounded;
   return Math.max(-10_000, Math.min(10_000, Number(signed)));
 }
 
@@ -253,8 +256,33 @@ const prepare = (
     sessions.push({ ...row, key, normalizedSummary, vector });
   }
   if ([...vectors.keys()].some(key => !candidateKeys.has(key))) return { ok: false, reason: "embedding_invalid" };
-  sessions.sort((left, right) => byteCompare(left.key, right.key));
+  sessions.sort((left, right) => compareSemanticSessions(left.session, right.session));
   return { ok: true, sessions };
+};
+
+const compareSessionIndexes = (
+  left: readonly number[],
+  right: readonly number[],
+  sessions: readonly PreparedSession[],
+): number => {
+  const sharedLength = Math.min(left.length, right.length);
+  for (let index = 0; index < sharedLength; index += 1) {
+    const comparison = compareSemanticSessions(sessions[left[index]!]!.session, sessions[right[index]!]!.session);
+    if (comparison !== 0) return comparison;
+  }
+  return left.length - right.length;
+};
+
+const comparePreparedSessions = (
+  left: readonly PreparedSession[],
+  right: readonly PreparedSession[],
+): number => {
+  const sharedLength = Math.min(left.length, right.length);
+  for (let index = 0; index < sharedLength; index += 1) {
+    const comparison = compareSemanticSessions(left[index]!.session, right[index]!.session);
+    if (comparison !== 0) return comparison;
+  }
+  return left.length - right.length;
 };
 
 const similarityMatrix = (sessions: readonly PreparedSession[]): number[][] | null => {
@@ -277,8 +305,8 @@ const mutualGraph = (
 ): { ok: true; edges: boolean[][] } | { ok: false; reason: SemanticRefusal } => {
   const nearest: Array<Set<number>> = [];
   for (let left = 0; left < sessions.length; left += 1) {
-    const ranked = sessions.flatMap((session, right) => right === left ? [] : [{ right, key: session.key, score: similarities[left]![right]! }])
-      .sort((a, b) => b.score - a.score || byteCompare(a.key, b.key));
+    const ranked = sessions.flatMap((session, right) => right === left ? [] : [{ right, session: session.session, score: similarities[left]![right]! }])
+      .sort((a, b) => b.score - a.score || compareSemanticSessions(a.session, b.session));
     const boundary = ranked[config.neighborCount - 1];
     const after = ranked[config.neighborCount];
     if (boundary !== undefined && after !== undefined && boundary.score >= config.similarityFloorBps &&
@@ -327,7 +355,7 @@ const refineComponent = (
 ): number[][] => {
   let clusters = component.map(member => [member]);
   for (;;) {
-    let best: { left: number; right: number; floor: number; key: string } | undefined;
+    let best: { left: number; right: number; floor: number; members: number[] } | undefined;
     for (let left = 0; left < clusters.length; left += 1) {
       for (let right = left + 1; right < clusters.length; right += 1) {
         const combined = [...clusters[left]!, ...clusters[right]!].sort((a, b) => a - b);
@@ -339,19 +367,16 @@ const refineComponent = (
           floor = Math.min(floor, similarities[a]![b]!);
         }
         if (!linked || floor < config.diameterFloorBps) continue;
-        const key = combined.map(index => sessions[index]!.key).join("\u0000");
-        if (best === undefined || floor > best.floor || (floor === best.floor && byteCompare(key, best.key) < 0))
-          best = { left, right, floor, key };
+        if (best === undefined || floor > best.floor ||
+            (floor === best.floor && compareSessionIndexes(combined, best.members, sessions) < 0))
+          best = { left, right, floor, members: combined };
       }
     }
     if (best === undefined) return clusters.map(cluster => [...cluster].sort((a, b) => a - b));
     const merged = [...clusters[best.left]!, ...clusters[best.right]!].sort((a, b) => a - b);
     clusters = clusters.filter((_, index) => index !== best.left && index !== best.right);
     clusters.push(merged);
-    clusters.sort((left, right) => byteCompare(
-      left.map(index => sessions[index]!.key).join("\u0000"),
-      right.map(index => sessions[index]!.key).join("\u0000"),
-    ));
+    clusters.sort((left, right) => compareSessionIndexes(left, right, sessions));
   }
 };
 
@@ -413,13 +438,13 @@ const scoreClusters = (
     const medoid = [...indexes].sort((left, right) => {
       const leftTotal = indexes.reduce((total, other) => total + similarities[left]![other]!, 0);
       const rightTotal = indexes.reduce((total, other) => total + similarities[right]![other]!, 0);
-      return rightTotal - leftTotal || byteCompare(sessions[left]!.key, sessions[right]!.key);
+      return rightTotal - leftTotal || compareSemanticSessions(sessions[left]!.session, sessions[right]!.session);
     })[0]!;
     const memberScoresBps = new Map<string, number>();
     for (const index of indexes)
       memberScoresBps.set(sessions[index]!.key, Math.min(request.config.memberScoreCapBps, similarities[medoid]![index]!));
     const groupScoreBps = Math.min(cohesion, ...memberScoresBps.values());
-    const members = indexes.map(index => sessions[index]!).sort((a, b) => byteCompare(a.key, b.key));
+    const members = indexes.map(index => sessions[index]!).sort((a, b) => compareSemanticSessions(a.session, b.session));
     const candidateFingerprint = digest(candidateCanonical(request, members));
     if (!SHA256.test(candidateFingerprint) || fingerprints.has(candidateFingerprint))
       return { ok: false, reason: "scope_invalid" };
@@ -427,7 +452,7 @@ const scoreClusters = (
     clusters.push({ members, memberScoresBps, groupScoreBps, candidateFingerprint });
   }
   clusters.sort((left, right) => right.groupScoreBps - left.groupScoreBps ||
-    byteCompare(left.members.map(member => member.key).join("\u0000"), right.members.map(member => member.key).join("\u0000")));
+    comparePreparedSessions(left.members, right.members));
   return { ok: true, clusters };
 };
 

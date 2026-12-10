@@ -4,10 +4,12 @@ import canonicalInputs from "../../shared/work-groups/fixtures/v2-d-semantic-inp
 import { semanticWorkGroupV2Schema } from "../../shared/work-groups/v2.ts";
 import crossTitle from "../fixtures/cross-title.json";
 import {
+  compareSemanticSessions,
   evaluateSemanticScope,
   normalizeSemanticSummary,
   quantizedCosineBps,
   semanticCandidateToV2Group,
+  semanticSha256,
 } from "../engine.ts";
 import type {
   SemanticAlgorithmConfig,
@@ -110,7 +112,36 @@ describe("pure semantic membership engine", () => {
     const first = success(evaluateSemanticScope(firstRequest, deps));
     const second = success(evaluateSemanticScope(secondRequest, deps));
     expect(second).toEqual(first);
-    expect(first.candidates[0]!.candidateFingerprint).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(first.candidates[0]!.candidateFingerprint).toBe(crossTitle.expectedEngineFingerprint);
+
+    const expectedFingerprintPreimage = JSON.stringify([
+      "semantic-candidate/1",
+      crossTitle.request.scope.organization,
+      crossTitle.request.scope.workspace,
+      crossTitle.request.scope.authorizedAudience,
+      crossTitle.request.scope.candidateGeneration,
+      crossTitle.request.scope.authorizationRevision,
+      crossTitle.request.scope.eraseGeneration,
+      crossTitle.request.scope.through,
+      {
+        version: crossTitle.request.config.version,
+        dimensions: crossTitle.request.config.dimensions,
+        neighborCount: crossTitle.request.config.neighborCount,
+        similarityFloorBps: crossTitle.request.config.similarityFloorBps,
+        diameterFloorBps: crossTitle.request.config.diameterFloorBps,
+        cohesionFloorBps: crossTitle.request.config.cohesionFloorBps,
+        memberScoreCapBps: crossTitle.request.config.memberScoreCapBps,
+        lineageOverlapFloorBps: crossTitle.request.config.lineageOverlapFloorBps,
+      },
+      crossTitle.request.scope.sessions.slice(0, 2).map(member => [
+        member.session.source,
+        member.session.sessionId,
+        member.summaryVersion,
+        member.summarySha256,
+        member.shortSummary,
+      ]),
+    ]);
+    expect(semanticSha256(expectedFingerprintPreimage)).toBe(crossTitle.expectedEngineFingerprint);
 
     firstRequest.scope.sessions[0]!.session.sessionId = "mutated-after-evaluation";
     expect(first.candidates[0]!.members[0]!.session.sessionId).toBe("session-a");
@@ -186,6 +217,42 @@ describe("pure semantic membership engine", () => {
       { neighborCount: 1, similarityFloorBps: 8000, diameterFloorBps: 8000, cohesionFloorBps: 8000 },
     );
     refused(evaluateSemanticScope(value, fake()), "ambiguous_neighbor_tie");
+  });
+
+  test("small vectors cannot cross the edge threshold because of norm flooring", () => {
+    const below = smallRequest(
+      [row("a", "First threshold task.", "a"), row("b", "Second threshold task.", "b")],
+      [[1, 0], [1, 1]],
+      { neighborCount: 1, similarityFloorBps: 8000, diameterFloorBps: 8000, cohesionFloorBps: 8000 },
+    );
+    const belowResult = success(evaluateSemanticScope(below, { allocateId: () => "wg_semantic_not_used" }));
+    expect(belowResult.candidates).toEqual([]);
+    expect(belowResult.ungrouped).toEqual([
+      { source: "synthetic", sessionId: "a" },
+      { source: "synthetic", sessionId: "b" },
+    ]);
+
+    const atEdge = smallRequest(
+      [row("a", "First edge task.", "a"), row("b", "Second edge task.", "b")],
+      [[1, 0], [4, 3]],
+      { neighborCount: 1, similarityFloorBps: 8000, diameterFloorBps: 8000, cohesionFloorBps: 8000 },
+    );
+    expect(success(evaluateSemanticScope(atEdge, { allocateId: () => "wg_semantic_edge" })).candidates)
+      .toHaveLength(1);
+  });
+
+  test("component-wise UTF-8 ordering selects the anchor even when tuple JSON sorts differently", () => {
+    const quote = row("\"", "Quote identifier task.", "a");
+    const letter = row("A", "Letter identifier task.", "b");
+    expect(compareSemanticSessions(quote.session, letter.session)).toBeLessThan(0);
+    const value = smallRequest(
+      [letter, quote],
+      [[1, 0], [1, 0]],
+      { neighborCount: 1, similarityFloorBps: 10_000, diameterFloorBps: 10_000, cohesionFloorBps: 10_000 },
+    );
+    const result = success(evaluateSemanticScope(value, { allocateId: () => "wg_semantic_escaped_order" }));
+    expect(result.candidates[0]!.members.map(member => member.session.sessionId)).toEqual(["\"", "A"]);
+    expect(result.candidates[0]!.anchor).toEqual({ source: "synthetic", sessionId: "\"" });
   });
 
   test("complete-link refinement splits a weak chain deterministically", () => {
@@ -304,6 +371,9 @@ describe("semantic lineage", () => {
 describe("quantized input helpers", () => {
   test("cosine comparison is integer, bounded, and deterministic", () => {
     expect(quantizedCosineBps([1000, 0, 0], [750, 504, 0])).toBe(8300);
+    expect(quantizedCosineBps([1, 0], [1, 1])).toBe(7071);
+    expect(quantizedCosineBps([100, 0], [100, 100])).toBe(7071);
+    expect(quantizedCosineBps([1, 0], [4, 3])).toBe(8000);
     expect(quantizedCosineBps([1, 0], [-1, 0])).toBe(-10_000);
     expect(quantizedCosineBps([0, 0], [1, 0])).toBeNull();
     expect(quantizedCosineBps([1], [1, 0])).toBeNull();
