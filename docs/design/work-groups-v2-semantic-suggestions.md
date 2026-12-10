@@ -603,7 +603,11 @@ described above. It extends the phase-2 atomic `work_groups_publish_v2` design r
 a competing page publisher. Before any v1 or v2 snapshot write, the non-empty semantic path must
 take the existing workspace/erase lock order and prove in the same transaction:
 
-- the exact effective `work_groups` and `work_group_semantic_suggestions` control generations;
+- lock `FOR SHARE` every existing governing global and workspace control row for `work_groups`,
+  `work_group_semantic_suggestions`, and, when a label may attach, `work_group_labels`; compare
+  the effective enables and generation digest only after those locks and hold them through
+  commit. The workspace advisory lock does not fence control DML and cannot substitute for
+  these row locks;
 - organization, workspace, authorized audience, authorization revision, erase generation, and
   candidate generation match the captured artifact;
 - every member is currently live and visible to the complete audience, is not already covered
@@ -613,14 +617,30 @@ take the existing workspace/erase lock order and prove in the same transaction:
 - lineage assignment is unique and the publish idempotency readback is absent or byte-identical.
 
 Any refusal occurs before writing a v1 snapshot, semantic row, frozen label, lineage row, or
-generation row. Tests cover erase/revoke/control/summary changes before publication, both lock
-orders, and an older repeatable-read snapshot. The first source candidate keeps the semantic
-writer owner-only with no application-role grant; the runtime grant and producer call path are
-reviewed in slice 4 after this invariant is independently accepted.
+generation row. Before writing any derived row, semantic write and publish update the same
+per-workspace `work_group_label_generations` row under the same workspace advisory key used by
+phase 2. This makes an eraser running from an older repeatable-read or serializable snapshot
+fail with `40001` and retry instead of missing a committed semantic write. Option 3 reuses the
+phase-2 erase-function path rather than adding a second erase-trigger family; tests prove
+write-before-erase and erase-before-write ordering, including the older-snapshot case.
+
+Labels on semantic groups obey phase 2's own-audience rule and current
+`work_group_labels` generation. A label is neither attached nor served unless the viewer sees
+the complete semantic group, and a label from another audience is indistinguishable from no
+label row.
+
+The phase-2 non-empty-input refusal is removed only inside this migration after the semantic
+validator exists. The first source candidate keeps the semantic writer owner-only with no
+application-role grant; the runtime grant and producer call path are reviewed in slice 4 after
+this invariant is independently accepted. The migration timestamp is chosen only after phase 2
+lands, because phase 2 will be re-slotted after H3a. Option 3 targets the shared contract and
+fixtures, not phase 2's provisional `013` filename or generated artifacts.
 
 Down removes option-3 state and restores the exact post-phase-2 catalog, functions, controls,
 ACL, boundary, readiness, reader, fixtures, and optional labels. It must not roll back H3a,
-exact work groups, contract 2, or the phase-2 labeler.
+exact work groups, contract 2, or the phase-2 labeler. In particular, down restores the
+phase-2 `work_groups_publish_v2` function body byte for byte, including its `0A000` refusal for
+every non-empty semantic input, and restores the corresponding boundary and ACL artifacts.
 
 ### Slice 4: dark producer integration
 
@@ -669,13 +689,13 @@ proxy and Desktop work is limited to replaying the canonical pages unless the co
 An elapsed-time estimate would be invented while H3a and phase 2 are not landed and the
 publisher seam is not accepted.
 
-The immediate bounded owner decision is **WG-SEM-01**: Pipeline-3 and the HoopDb/migration
-owner must accept that option 3 extends the single phase-2 `work_groups_publish_v2` transaction
-with the validation above, while its first migration keeps the semantic writer owner-only and
-phase 2 continues to refuse non-empty semantic input until that migration lands. This decision
-authorizes source architecture only: no migration application, runtime grant, model call,
-spend, deploy, or activation. Slice 1 does not wait on WG-SEM-01 and is already within the
-source-only assignment.
+The immediate bounded owner decision is **WG-SEM-01**: option 3 extends the single phase-2
+`work_groups_publish_v2` transaction with the validation above, while its first migration keeps
+the semantic writer owner-only and phase 2 continues to refuse non-empty semantic input until
+that migration lands. Pipeline-3 accepted this source architecture at `ec5cb0a9`; independent
+HoopDb/migration-owner acceptance remains open. This decision authorizes source architecture
+only: no migration application, runtime grant, model call, spend, deploy, or activation. Slice
+1 does not wait on WG-SEM-01 and is already within the source-only assignment.
 
 ## Acceptance gates
 
