@@ -160,7 +160,7 @@ END $decide$;
 --   1. the decision is first read WITHOUT the gate. A refusal returns at once (failing closed on a possibly stale
 --      read is safe). No lock, no write;
 --   2. a bound owner's retry of an erase that is not `failed` returns its receipt, also without the gate (the same
---      read the owner GET makes; the Azure runtime's retry-destination checks are repeated here);
+--      read the owner GET makes; each variant's own refusals of a repeat are repeated here);
 --   3. only a request whose unlocked decision is `owner`, or a bound owner retrying a `failed` erase, takes the gate
 --      exclusively. The decision is then made AGAIN under it, and that one is the authority: a stale `owner` is
 --      refused there, still before any write.
@@ -187,7 +187,15 @@ BEGIN
  IF v_decision='bound' THEN
   v_receipt:=sessions.ingest_operator_erase_render(v_org,v_ws,v_source,v_session);
   IF v_receipt IS NOT NULL AND v_receipt->>'status'<>'failed' THEN
-   -- The Azure begin's own answer to a retry (174327), unchanged: the run and its scope must be this destination's.
+   -- This path does not call the operator begin, whose repeat path only returns the receipt (it resumes, re-enqueues
+   -- and records nothing), so what each variant's begin refuses on a repeat is refused here in the same words
+   -- (174327). The S3/R2 begin: an erase that runs under the Azure lifecycle is not this runtime's.
+   IF p_namespace IS NULL AND EXISTS(SELECT 1 FROM sessions.session_erasure_runs AS q LEFT JOIN sessions.session_erasure_scopes AS sc
+     USING(org_id,workspace_id,source,session_id) WHERE q.org_id=v_org AND q.workspace_id=v_ws AND q.source=v_source
+     AND(q.session_id=v_session OR sc.target_session_id=v_session) AND q.storage_namespace_sha256 IS NOT NULL) THEN
+    RAISE EXCEPTION USING ERRCODE='RH013',MESSAGE='owner erase: Azure lifecycle required';
+   END IF;
+   -- The Azure begin: the run and its scope must be this destination's.
    IF p_namespace IS NOT NULL AND (
      NOT EXISTS(SELECT 1 FROM sessions.session_erasure_runs AS q WHERE q.org_id=v_org AND q.workspace_id=v_ws AND q.source=v_source AND q.session_id=v_session
        AND q.storage_namespace_sha256=p_namespace AND q.bucket=p_bucket AND q.key_root=p_key_root AND q.store_ref=p_store_ref)

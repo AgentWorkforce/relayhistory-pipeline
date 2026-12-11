@@ -489,6 +489,22 @@ describe("owner erase SQL: the gate, the operator's own refusals, the variants, 
     expect(await azure(OWNER)).toMatchObject({ authorized: true, receipt: { status: "in_progress" } });
     expect(await code(azure(OWNER, "c".repeat(64)))).toBe("RH013");
     expect(await code(d.rpc("ingest_owner_erase_begin_azure", [...KEY, OWNER, "req-other", "other-bucket", STORE[1], STORE[2], NAMESPACE]))).toBe("RH013");
+    // And the S3 entry refuses a retry of an erase that runs under the Azure lifecycle, exactly as the S3 operator
+    // begin refuses it; the operator's answer and the owner's are the same code.
+    expect(await code(d.operatorBegin())).toBe("RH013");
+    expect(await code(d.ownerBegin())).toBe("RH013");
+    expect(await d.ownerBegin(OTHER)).toEqual(REFUSED("foreign")); // a stranger still learns nothing of it
+  });
+
+  test("the S3 runtime: a bound retry through the Azure entry is refused, as the Azure operator begin refuses a run that is not its own", async () => {
+    const d = await database();
+    await d.pointer();
+    await d.ownerBegin(OWNER, { request: "req-1" });
+    const azureOperator = d.rpc("ingest_operator_runtime_begin_azure", [...KEY, "req-2", "user", "operator", ...STORE, NAMESPACE]);
+    expect(await code(azureOperator)).toBe("RH013");
+    expect(await code(d.rpc("ingest_owner_erase_begin_azure", [...KEY, OWNER, "req-2", ...STORE, NAMESPACE]))).toBe("RH013");
+    // The S3 entry still answers the bound owner.
+    expect(await d.ownerBegin(OWNER, { request: "req-3" })).toMatchObject({ authorized: true, receipt: { requestId: "req-1" } });
   });
 
   test("privileges: only the ingest role calls the four entries; the proof and the shared body are not callable by it", async () => {

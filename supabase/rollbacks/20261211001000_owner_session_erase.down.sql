@@ -8,7 +8,7 @@ DO $guard$ DECLARE v_sha text;BEGIN
  LOCK TABLE sessions.__96bulls_migrations IN SHARE ROW EXCLUSIVE MODE;
  IF EXISTS(SELECT 1 FROM sessions.__96bulls_migrations WHERE name LIKE 'upstream:%' AND name COLLATE "C">'upstream:20261211001000_owner_session_erase.sql') THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='owner erase: later migration applied';END IF;
  SELECT sha256 INTO v_sha FROM sessions.__96bulls_migrations WHERE name='upstream:20261211001000_owner_session_erase.sql' FOR UPDATE;
- IF v_sha IS DISTINCT FROM '8de7121406e05d7bf1c8cfe7c27b2757b26f0c3c8181131b5ab14d5505badb4e' THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='owner erase: own applied checksum required';END IF;
+ IF v_sha IS DISTINCT FROM '49b31113a376d8b2b0695eb78d41bb1466a9d97d0809ff1f749b4279723a195c' THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='owner erase: own applied checksum required';END IF;
  -- The erase gate, as every owner erase takes it: none is in flight while the table is checked and dropped.
  PERFORM pg_advisory_xact_lock(961996,50000);
  IF EXISTS(SELECT 1 FROM sessions.session_erasure_owner_bindings) THEN RAISE EXCEPTION USING ERRCODE='55000',MESSAGE='owner erase: recorded owner authorizations exist';END IF;
