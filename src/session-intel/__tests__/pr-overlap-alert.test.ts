@@ -127,6 +127,53 @@ describe("checkOpened", () => {
     expect(await checkOpened(opened, "ours", d, c.signal)).toEqual({ status: "out-of-time" });
     expect(sent).toHaveLength(0); expect(judged).toHaveLength(0);
   });
+  test("a judge that loses the verdict create defers to the durable answer: a local HIGH over a stored LOW sends nothing", async () => {
+    const verdictKey = `${alertKey("o/r", 41)}/verdict/40`;
+    let notifies = 0;
+    const { d, records } = deps({
+      // While this holder judges (say its lease lapsed), another holder stores LOW first.
+      judge: async () => { await records.create(verdictKey, { earlier: 40, p: 0.2, why: "planned follow-up" }); return { p: 0.99, why: "dup" }; },
+      notify: async () => { notifies++; return { outcome: "sent" }; },
+    });
+    expect(await checkOpened(opened, "ours", d, live())).toEqual({ status: "judged-no", p: 0.2 });
+    expect(notifies).toBe(0);
+    expect(records.keys.has(`${alertKey("o/r", 41)}/delivered`)).toBe(false);
+    expect(records.keys.get(verdictKey)).toMatchObject({ p: 0.2 });
+    // and every later trigger keeps the durable LOW
+    expect(await checkOpened({ ...opened, via: "github" }, "ours", d, live())).toEqual({ status: "judged-no", p: 0.2 });
+    expect(notifies).toBe(0);
+  });
+  test("a lost verdict create whose winner is unreadable warns no one", async () => {
+    const verdictKey = `${alertKey("o/r", 41)}/verdict/40`;
+    let notifies = 0;
+    const { d, records } = deps({
+      judge: async () => { await records.create(verdictKey, { earlier: 40, p: "garbled" }); return { p: 0.99, why: "dup" }; },
+      notify: async () => { notifies++; return { outcome: "sent" }; },
+    });
+    expect(await checkOpened(opened, "ours", d, live())).toEqual({ status: "judge-failed" });
+    expect(notifies).toBe(0);
+    expect(records.keys.has(`${alertKey("o/r", 41)}/delivered`)).toBe(false);
+  });
+  test("a judge answer that arrives after the deadline is never stored, so a later trigger cannot see it", async () => {
+    let now = T0 + 101 * 60_000;
+    const verdictKey = `${alertKey("o/r", 41)}/verdict/40`;
+    const answers = [{ p: 0.99, why: "dup" }, { p: 0.2, why: "planned follow-up" }];
+    const ctl = new AbortController();
+    let notifies = 0;
+    const { d, records } = deps({
+      now: () => new Date(now),
+      judge: async () => { const v = answers.shift()!; if (v.p > WARN_AT) ctl.abort(); return v; },
+      notify: async () => { notifies++; return { outcome: "sent" }; },
+    });
+    expect(await checkOpened(opened, "ours", d, ctl.signal)).toEqual({ status: "out-of-time" });
+    expect(records.keys.has(verdictKey)).toBe(false);
+    expect(notifies).toBe(0);
+    now += LEASE_MS + 1; // the aborted holder's judge lease lapses; a later trigger judges afresh
+    expect(await checkOpened({ ...opened, via: "github" }, "ours", d, live())).toEqual({ status: "judged-no", p: 0.2 });
+    expect(records.keys.get(verdictKey)).toMatchObject({ p: 0.2 });
+    expect(notifies).toBe(0);
+    expect(records.keys.has(`${alertKey("o/r", 41)}/delivered`)).toBe(false);
+  });
   test("an unrelated pair is never judged", async () => {
     const { d, judged } = deps({}, [...history, fpr(40, 50, "Dark theme toggle", ["src/theme.ts"]), later]);
     expect(await checkOpened(opened, "ours", d, live())).toEqual({ status: "below-cutoff" });
