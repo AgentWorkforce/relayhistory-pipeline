@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { applyOverride, cleanStateDir, jobs, STATE_MARKER } from "../ci.flow.ts";
+import { applyOverride, cleanStateDir, describeClassification, e2eSkip, jobs, STATE_MARKER } from "../ci.flow.ts";
 import { classifyPaths, lanesFor } from "./classify.mjs";
 import { LIB } from "./shell.ts";
 
@@ -44,6 +44,19 @@ test("targeted runs the unit lanes and only the e2e steps the paths reach", () =
   assert.match(js.find((j) => j.name === "e2e").steps[0].command, /--target sandbox --steps 'upload\.courier,index\.hoop,summary\.extractive'$/);
   const scriptsOnly = jobs(classification(["scripts/x.ts"]), ".relayflow/ci", undefined, "local", "ci.yml");
   assert.ok(!names(scriptsOnly).includes("e2e"), "no e2e step reaches scripts/");
+});
+
+test("e2eTarget skip leaves the e2e job out, keeps every other lane, and the report says why", () => {
+  const full = classification(["src/session-ingest/app.ts"]);
+  const sha = "a".repeat(40);
+  const js = jobs(full, ".relayflow/ci", sha, "skip", "ci.yml,pg-proof.yml");
+  assert.deepEqual(names(js), ["checks", "shards 1+3", "shards 2+4", "pg-proof", "github"]);
+  assert.equal(e2eSkip(full, "skip", "Blaxel not configured"), "Blaxel not configured");
+  assert.equal(e2eSkip(full, "skip"), "skipped by the input");
+  assert.equal(e2eSkip(full, "sandbox", "Blaxel not configured"), undefined, "only skip skips");
+  assert.equal(e2eSkip(classification(["docs/x.md"]), "skip", "x"), undefined, "nothing to skip when no e2e is selected");
+  assert.ok(describeClassification(full, "Blaxel not configured").includes("**e2e skipped: Blaxel not configured**"));
+  assert.ok(!describeClassification(full).some((l) => l.includes("skipped")));
 });
 
 test("the GitHub gate is a job only when a merge base is given", () => {

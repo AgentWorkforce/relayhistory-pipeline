@@ -18,7 +18,10 @@
 //    pg-proof's real-postgres job on PostgreSQL 15, 16 and 17 for full; the
 //    flows' own check when flows/ changed; and the pipeline e2e
 //    (e2e/pipeline/run.ts) on a fresh, isolated stack, `"e2eTarget":
-//    "sandbox"` running it in a throwaway Blaxel microVM instead of this machine.
+//    "sandbox"` running it in a throwaway Blaxel microVM instead of this machine,
+//    `"e2eTarget": "skip"` leaving it out: the report then says "e2e skipped:
+//    <e2eSkipReason>" and report.json carries `e2e.skipped` (the trusted
+//    workflow passes "skip" when Blaxel is not configured).
 // 3. With `github: true`, once, before the squash push: also run GitHub
 //    Actions (ci.yml and pg-proof.yml, where the hardening mutations, the AMP
 //    image, the read Worker and the other pg-proof jobs run) on a snapshot
@@ -47,8 +50,10 @@ interface CiInput {
   jev?: boolean;
   /** Force a verdict at or above the classifier's: "targeted" or "full". It never lowers one. */
   verdict?: "targeted" | "full";
-  /** Where the pipeline e2e runs: a fresh compose project here ("local", default) or a Blaxel sandbox. */
-  e2eTarget?: "local" | "sandbox";
+  /** Where the pipeline e2e runs: a fresh compose project here ("local", default), a Blaxel sandbox, or nowhere ("skip"). */
+  e2eTarget?: E2eTarget;
+  /** With e2eTarget "skip": why, for the report. */
+  e2eSkipReason?: string;
 }
 
 export interface Classification {
@@ -61,6 +66,8 @@ export interface Classification {
   lanes: { unit: boolean; pgProof: boolean; flows: boolean; e2e: "none" | "targeted" | "full" };
   paths: number;
 }
+
+export type E2eTarget = "local" | "sandbox" | "skip";
 
 const VERDICT_RANK = { none: 0, targeted: 1, full: 2 } as const;
 
@@ -86,7 +93,7 @@ export const cleanStateDir = (dir: string): string => {
     `rm -rf ${d} && mkdir -p ${d} && : > ${d}/${STATE_MARKER}`;
 };
 
-export function jobs(c: Classification, dir: string, remote: string | undefined, e2eTarget: "local" | "sandbox", workflows: string): FleetJob[] {
+export function jobs(c: Classification, dir: string, remote: string | undefined, e2eTarget: E2eTarget, workflows: string): FleetJob[] {
   const lane = (name: string, ...args: string[]) => ({ name, command: `bash ${lib("lane.sh")} ${args.map(shellWord).join(" ")}` });
   // Concurrency is capped by grouping: every job runs at once, its steps in order. Measured on an 8-core
   // machine, eleven heavy jobs at once (four shards, aux, three PostgreSQL proofs, the e2e) drove the load
@@ -103,7 +110,7 @@ export function jobs(c: Classification, dir: string, remote: string | undefined,
   if (c.lanes.pgProof) all.push({ name: "pg-proof", steps: ["15", "16", "17"].map((major) => lane(`real PostgreSQL ${major}`, "pg-proof", major)) });
   if (c.lanes.flows) checks.steps.push(lane("typecheck, flows check and helper tests", "flows"));
   const steps = c.verdict === "full" ? [] : c.steps;
-  if (c.verdict === "full" || steps.length) {
+  if (e2eTarget !== "skip" && (c.verdict === "full" || steps.length)) {
     // The e2e writes its own report under the CI state dir; ci.flow.ts inlines it.
     const select = steps.length ? ` --steps ${shellWord(steps.join(","))}` : "";
     all.push({
@@ -122,7 +129,16 @@ export function jobs(c: Classification, dir: string, remote: string | undefined,
   return all;
 }
 
-export function describeClassification(c: Classification): string[] {
+/** Whether the verdict selects the pipeline e2e at all (before any skip). */
+export const e2eSelected = (c: Classification): boolean => c.verdict === "full" || c.steps.length > 0;
+
+/** The skip reason when the verdict selects the e2e but the input skips it, else undefined. */
+export function e2eSkip(c: Classification, e2eTarget: E2eTarget, reason?: string): string | undefined {
+  if (e2eTarget !== "skip" || !e2eSelected(c)) return undefined;
+  return reason?.trim() || "skipped by the input";
+}
+
+export function describeClassification(c: Classification, skipped?: string): string[] {
   const jev = c.jev.asked
     ? c.jev.choice ? `Jev answered ${c.jev.choice} at ${c.jev.confidence?.toFixed(2)}${c.escalatedBy?.startsWith("Jev") ? " and escalated" : " (it can only escalate, at >= 0.80)"}` : `Jev: ${c.jev.reason}`
     : `Jev: ${c.jev.reason}`;
@@ -130,6 +146,7 @@ export function describeClassification(c: Classification): string[] {
     `Classifier: **${c.verdict}** (path rules: ${c.rulesVerdict}${c.escalatedBy ? `; raised by ${c.escalatedBy}` : ""}) over ${c.paths} changed path(s). ${jev}.`,
     ...c.reasons.map((r) => `  - ${r}`),
     `E2E: ${c.verdict === "full" ? "the whole pipeline" : c.steps.length ? `targeted steps ${c.steps.join(", ")}` : "none selected"}.`,
+    ...(skipped ? [`**e2e skipped: ${skipped}**`] : []),
   ];
 }
 
@@ -164,7 +181,8 @@ export default flow<CiInput>(
     // The GitHub gate runs for every verdict, docs-only included: it is the run main's own push gets.
     const wantGithub = input?.github === true;
     const remote = wantGithub && !untracked.length && dispatchable ? mergeBase : undefined;
-    const e2eTarget = input?.e2eTarget === "sandbox" ? "sandbox" : "local";
+    const e2eTarget: E2eTarget = input?.e2eTarget === "sandbox" || input?.e2eTarget === "skip" ? input.e2eTarget : "local";
+    const skipped = e2eSkip(classification, e2eTarget, input?.e2eSkipReason);
 
     const results = await runFleet(f, `${dir}/fleet`, jobs(classification, dir, remote, e2eTarget, "ci.yml,pg-proof.yml"), POLLS, POLL_MINUTES);
     const red = results.filter((r) => !r.ok);
@@ -177,7 +195,7 @@ export default flow<CiInput>(
       `# CI: ${red.length ? `${red.length} red` : untracked.length ? "NOT CI-green: untracked files were not tested" : localOnly ? "local checks green; GitHub gate still to come" : "green"}`,
       "",
       `Commit under test: ${head} (merge base ${mergeBase}). Gate code: ${LIB} at ${gateSource}.`,
-      ...describeClassification(classification),
+      ...describeClassification(classification, skipped),
       `Wall clock: ${minutes} min for a ${classification.verdict} verdict.`,
       localOnly
         ? `GitHub Actions: not run; before the squash push, rerun with --input '{"github":true}'`
@@ -190,7 +208,7 @@ export default flow<CiInput>(
       ...(e2eReport ? ["", e2eReport.replace(/^# /, "## ")] : []),
       ...red.flatMap((r) => ["", `## ${r.job}: ${r.step}`, "", ...(r.log ? [`Full log: ${r.log} (stderr: ${r.errLog})`, ""] : []), "```", r.output, "```"]),
     ].filter((line, i, all) => line !== "" || all[i - 1] !== "").join("\n");
-    await f.run(`${writeFile(`${dir}/report.md`, report)} && ${writeFile(`${dir}/report.json`, JSON.stringify({ head, mergeBase, gate: { lib: LIB, commit: gateSource }, classification, results, minutes }, null, 2))}`);
+    await f.run(`${writeFile(`${dir}/report.md`, report)} && ${writeFile(`${dir}/report.json`, JSON.stringify({ head, mergeBase, gate: { lib: LIB, commit: gateSource }, classification, e2e: { target: e2eTarget, skipped: skipped ?? null }, results, minutes }, null, 2))}`);
 
     if (red.length) {
       return f.done("step_failed", { detail: `${red.map((r) => `${r.job}: ${r.step}`).join("; ")}; see ${dir}/report.md` });
@@ -204,8 +222,8 @@ export default flow<CiInput>(
     }
     if (localOnly) {
       // Green for a fix round; the squash push still waits on the GitHub gate.
-      return f.done("success", { detail: `${classification.verdict}: local checks green in ${minutes} min; GitHub gate still to come: rerun with {"github":true} before pushing` });
+      return f.done("success", { detail: `${classification.verdict}: local checks green in ${minutes} min${skipped ? `; e2e skipped: ${skipped}` : ""}; GitHub gate still to come: rerun with {"github":true} before pushing` });
     }
-    f.done("success", { detail: `${classification.verdict}: ${results.length} check(s) green in ${minutes} min` });
+    f.done("success", { detail: `${classification.verdict}: ${results.length} check(s) green in ${minutes} min${skipped ? `; e2e skipped: ${skipped}` : ""}` });
   },
 );

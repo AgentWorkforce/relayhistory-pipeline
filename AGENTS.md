@@ -36,7 +36,19 @@ in short:
    branch and round and do not hold a landing.
 4. The lander squashes the change onto `main` when the round
    has reported, no blocker or major finding is open, and the CI flow and the
-   GitHub gate are green on the commit being landed.
+   GitHub gate are green on the commit being landed (or an owner waiver below
+   covers that commit).
+
+**Owner waiver, one commit at a time.** A code owner may waive the trusted
+flow (the CI flow with the GitHub gate, `trusted-pipeline-flow.yml`) for one
+exact commit, when hosted `ci.yml` and `pg-proof.yml` are green on that exact
+SHA. The waiver is a Relay owner approval whose release land target is
+`AgentWorkforce/relayhistory-pipeline:land:<branch>:<full sha>` and whose note
+says the trusted flow is waived; verify it at its source ("Owner authority").
+It covers that commit only: any other SHA, a rebase included, needs the
+trusted flow or its own waiver. It waives no review: the review round and the
+always-required rules below still apply. Source: Khaliq's decision of
+2026-12-10, recorded in #owner-decisions.
 
 Before asking for a review, the author reviews the exact final diff in two
 passes: an **adversarial** pass (security and trust boundaries, destructive
@@ -58,7 +70,11 @@ contracts, the consumer, the read API, the stacks, shared code or `flows/` is
 `full`), then runs the lanes the verdict needs side by side: the guards,
 typecheck, the four unit shards and the aux job, pg-proof on PostgreSQL 15, 16
 and 17, and the full-pipeline e2e (`e2e/pipeline/`, synthetic sessions driven
-through every piece, each asserted). `--input '{"github":true}'` adds the
+through every piece, each asserted). In the trusted workflow the e2e runs in a
+Blaxel sandbox only when `BL_API_KEY` and `BL_WORKSPACE` are configured;
+otherwise it is skipped, the report and job summary say "e2e skipped: Blaxel
+not configured", and the skip does not fail the gate. An e2e that runs and
+fails still does. `--input '{"github":true}'` adds the
 GitHub Actions gate on a pushed `ci/<sha>` snapshot, for every verdict. See
 [docs/pipeline-e2e.md](docs/pipeline-e2e.md).
 

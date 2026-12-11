@@ -61,6 +61,13 @@ the candidate as its working directory.
 Before enabling the workflow, restrict the `trusted-pipeline-ci` environment
 to main and require a reviewer to verify the named candidate is trusted for
 credentialed CI. Candidate tests have Docker access on this disposable runner.
-Supply the snapshot push/dispatch token and Blaxel key as environment secrets
-`TRUSTED_FLOW_GITHUB_TOKEN` and `BL_API_KEY`, and set `BL_WORKSPACE` in the
-environment. Keep the token subject to the repository's main branch protection.
+Supply the snapshot push/dispatch token as the environment secret
+`TRUSTED_FLOW_GITHUB_TOKEN`; the run fails without it. It needs, on this
+repository only: Contents read and write (push and delete `ci/<sha>`
+branches), Actions read and write (dispatch, list, read logs of and cancel the
+`ci.yml` and `pg-proof.yml` runs) and Workflows write (a snapshot whose change
+touches `.github/workflows/` cannot be pushed without it). Keep it subject to
+the repository's main branch protection. The Blaxel e2e is optional: with the
+`BL_API_KEY` secret and the `BL_WORKSPACE` variable set it runs in a sandbox;
+without either it is skipped, the report and job summary say "e2e skipped:
+Blaxel not configured", and the gate passes on the other lanes.

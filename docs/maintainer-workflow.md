@@ -62,7 +62,9 @@ reviews of the same change are not the process.
      the owner, never skipped;
    - no blocker or major finding is open, and the fix for each has been
      re-reviewed;
-   - the CI flow, with the GitHub gate, is green on the commit being landed.
+   - the CI flow, with the GitHub gate, is green on the commit being landed,
+     or an owner waiver covers that exact commit (AGENTS.md, "Changes to
+     `main`": hosted `ci.yml` and `pg-proof.yml` green on that SHA).
 
    The author can say "I land this myself" or "hold this" when asking for the
    review or at any point before the landing. A request or quote relayed by
@@ -193,7 +195,9 @@ commit: a tree with tracked edits is refused, untracked files make the run
    - `e2e`: the full-pipeline e2e, [docs/pipeline-e2e.md](pipeline-e2e.md), on
      a fresh compose project with its own image tag, or with
      `"e2eTarget":"sandbox"` in a throwaway Blaxel microVM (`BL_API_KEY` and
-     `BL_WORKSPACE` from the environment).
+     `BL_WORKSPACE` from the environment), or left out with
+     `"e2eTarget":"skip"` (the report says "e2e skipped: <e2eSkipReason>" and
+     `report.json` records `e2e.skipped`).
 3. **The GitHub gate** (`"github": true`, for every verdict): `flows/lib/remote-ci.mjs`
    snapshots the commit, refuses to publish (see Trust), pushes the snapshot to
    a throwaway `ci/<sha>` branch, dispatches `ci.yml` and `pg-proof.yml` there
