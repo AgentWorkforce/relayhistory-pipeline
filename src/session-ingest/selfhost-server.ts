@@ -274,6 +274,10 @@ export function selfhostIngestRuntime(settings: Pick<SelfhostIngestSettings, "ke
   const withSessionWrites = eraseFence ? composeSessionWriteGuards(s3EraseFenceGuard(parts.store, settings.keyRoot), parts.withSessionWrites) : parts.withSessionWrites;
   const sessionEraseService = eraseFence && parts.sessionEraseService
     ? withS3EraseTombstones(parts.sessionEraseService, parts.store, settings.keyRoot, options.nowMs) : parts.sessionEraseService;
+  // The owner route needs an ownership proof over SQL; on the S3 ledger ownership is not in SQL, so the wrapper above
+  // carries no owner method and the route answers 501 / capability false. Said once, so the flag is not a silent no-op.
+  if (s3 && settings.sessionErase?.enabled === true && settings.sessionErase.owner === true)
+    (options.log ?? log).warn("owner session erase refused on the S3 ledger: SESSION_ERASE_OWNER_API_ENABLED has no effect", { ledger: "s3", owner_session_erase: "refused" });
   // INGEST_S3_TENANT_LIMIT=on (selfhost-config.ts): needs the S3 ledger; refused again here for direct callers.
   const tenantLimit = settings.s3TenantLimit;
   if (tenantLimit && !s3) throw new Error("96bulls: INGEST_S3_TENANT_LIMIT=on needs INGEST_LEDGER=s3");

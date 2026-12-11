@@ -65,6 +65,9 @@ describe.skipIf(!url)("owner erase and concurrent writers on actual PostgreSQL",
     for (const file of SESSION_BOOTSTRAP_FILES) await db.query(sql(file));
     for (const file of readdirSync(join(root, "supabase/migrations")).filter((f) => f.endsWith(".sql")).sort())
       await db.query(sql(`supabase/migrations/${file}`));
+    // The migrator's ledger, as far as the org lifecycle helper reads it (it refuses unless its slot is recorded).
+    await db.query(`CREATE TABLE IF NOT EXISTS sessions.__96bulls_migrations(name text PRIMARY KEY, sha256 text);
+      INSERT INTO sessions.__96bulls_migrations(name, sha256) VALUES('upstream:20261105062320_ingest_org_admission_fences.sql', repeat('0', 64)) ON CONFLICT DO NOTHING`);
   }, 600_000);
 
   afterAll(async () => {
@@ -79,9 +82,9 @@ describe.skipIf(!url)("owner erase and concurrent writers on actual PostgreSQL",
     [ORG, WS, SOURCE, session, user, `96bulls/${ORG}/v1/ws=${WS}/m=m-1/h=${SOURCE}/d=2026/11/11/s=${session}/manifest.json`]);
   const ownerBegin = (db: pg.Client, session: string) =>
     db.query<{ r: any }>("SELECT sessions.ingest_owner_erase_begin($1,$2,$3,$4,$5,$6,$7,$8,$9) r", [ORG, WS, SOURCE, session, OWNER, `req-${session}`, ...STORE]).then((x) => x.rows[0]!.r);
-  const writeBegin = (db: pg.Client, session: string, writer: string) =>
+  const writeBegin = (db: pg.Client, session: string, writer: string, org: string = ORG) =>
     db.query<{ r: boolean }>("SELECT sessions.ingest_operator_runtime_write_begin($1) r",
-      [JSON.stringify({ orgId: ORG, workspaceId: WS, writerId: writer, sessions: [[SOURCE, session]], physicalSessions: [[SOURCE, session]] })]).then((x) => x.rows[0]!.r);
+      [JSON.stringify({ orgId: org, workspaceId: WS, writerId: writer, sessions: [[SOURCE, session]], physicalSessions: [[SOURCE, session]] })]).then((x) => x.rows[0]!.r);
   /** Until `pid` is waiting for the erase gate in `mode` (it must be: the other side holds it). */
   async function waitsForGate(db: pg.Client, pid: number, mode: "ExclusiveLock" | "ShareLock") {
     for (let i = 0; i < 200; i++) {
@@ -193,6 +196,81 @@ describe.skipIf(!url)("owner erase and concurrent writers on actual PostgreSQL",
       await pointer(observer, "s-gate-owner", OWNER);
       await expect(ownerBegin(owner, "s-gate-owner")).rejects.toMatchObject({ code: "57014" });
       await writer.query("COMMIT");
+    });
+  }, 60_000);
+
+  test("lock order: the org admission hold key is taken before the gate, so a pending hold release cannot form a cycle with ingest", async () => {
+    await scene(async ({ observer, writer, owner }) => {
+      const session = "s-lock-order";
+      await pointer(observer, session);
+      // A hold release in progress: the org key held EXCLUSIVELY (062320), its transaction open.
+      const release = await connect();
+      try {
+        await release.query("BEGIN");
+        await release.query("SELECT pg_advisory_xact_lock(sessions.ingest_org_admission_hold_key($1))", [ORG]);
+        await owner.query("SET ROLE bulls96_session_ingest");
+        const pending = ownerBegin(owner, session); // would be authorized: it must queue on the ORG key, not on the gate
+        let waiting = false;
+        for (let i = 0; i < 200 && !waiting; i++) {
+          waiting = (await observer.query("SELECT 1 FROM pg_locks WHERE locktype='advisory' AND pid=$1 AND NOT granted", [owner.pid])).rows.length > 0;
+          if (!waiting) await new Promise((r) => setTimeout(r, 25));
+        }
+        expect(waiting).toBe(true);
+        // It waits WITHOUT the gate: no lock of it on the gate, granted or not.
+        expect((await observer.query(`SELECT 1 FROM pg_locks WHERE ${GATE} AND pid=$1`, [owner.pid])).rows).toHaveLength(0);
+        // So the rest of ingest is not stalled behind it: a writer of ANOTHER org (this org's own writers wait for
+        // the release, as they always do) takes the gate shared and finishes at once.
+        await writer.query("SET ROLE bulls96_session_ingest; SET statement_timeout = '1500ms'");
+        const w = crypto.randomUUID();
+        expect(await writeBegin(writer, "s-lock-order-unrelated", w, "org-elsewhere")).toBe(true);
+        await writer.query("SELECT sessions.ingest_operator_runtime_write_finish($1,$2,$3)", ["org-elsewhere", WS, w]);
+        // The release ends: the erase takes the org key, then the gate, and completes.
+        await release.query("COMMIT");
+        expect(await pending).toMatchObject({ authorized: true, receipt: { status: "in_progress" } });
+      } finally { await release.query("ROLLBACK").catch(() => {}); await release.end().catch(() => {}); }
+    });
+  }, 60_000);
+
+  test("the three-party interleaving (a writer holding the org key, an org lifecycle queued for it, an owner erase): no cycle, and the writer is never blocked by the erase", async () => {
+    await scene(async ({ observer, writer, owner }) => {
+      const session = "s-three-party";
+      await pointer(observer, session);
+      const lifecycle = await connect();
+      const blockers = async (pid: number) => (await observer.query<{ b: number[] }>("SELECT pg_blocking_pids($1) b", [pid])).rows[0]!.b;
+      const until = async (probe: () => Promise<boolean>) => {
+        for (let i = 0; i < 200; i++) { if (await probe()) return true; await new Promise((r) => setTimeout(r, 25)); }
+        return false;
+      };
+      try {
+        // W: an ingest writer inside its transaction: the REAL admission hold check, which takes the org key SHARED
+        // (the first lock of every ingest entry). Both helpers are owner-only, so W runs them as the owner, as the
+        // ingest entry points (SECURITY DEFINER) do.
+        await writer.query("BEGIN");
+        await writer.query("SELECT sessions.ingest_org_admission_hold_check($1,'admission')", [ORG]);
+        // L: an org lifecycle step, through the REAL lifecycle helper, queues for the org key EXCLUSIVELY, behind W.
+        await lifecycle.query("BEGIN");
+        const lifecycleWait = lifecycle.query("SELECT sessions.ingest_org_admission_hold_lifecycle($1)", [ORG]);
+        expect(await until(async () => (await blockers(lifecycle.pid)).includes(writer.pid))).toBe(true);
+        // E: the owner erase (it would be authorized) arrives. It must queue for the ORG key behind L, holding no gate.
+        await owner.query("SET ROLE bulls96_session_ingest");
+        const erase = ownerBegin(owner, session);
+        expect(await until(async () => (await blockers(owner.pid)).includes(lifecycle.pid))).toBe(true);
+        expect((await observer.query(`SELECT 1 FROM pg_locks WHERE ${GATE} AND pid=$1`, [owner.pid])).rows).toHaveLength(0);
+        // W goes on to its user fence lock (the REAL ingest_lock_fences), which takes the gate SHARED: granted at once,
+        // while L and E are still queued. Nothing here relies on PostgreSQL resolving a deadlock.
+        await writer.query("SET LOCAL statement_timeout = '1500ms'");
+        await writer.query("SELECT sessions.ingest_lock_fences($1,$2,'user-writer')", [ORG, WS]);
+        expect((await observer.query<{ mode: string; granted: boolean }>(`SELECT mode,granted FROM pg_locks WHERE ${GATE} AND pid=$1`, [writer.pid])).rows).toEqual([{ mode: "ShareLock", granted: true }]);
+        expect(await blockers(writer.pid)).toEqual([]);
+        // The graph is a chain, not a cycle: E waits for L, L waits for W, W waits for nothing.
+        expect(await blockers(lifecycle.pid)).toEqual([writer.pid]);
+        expect(await blockers(owner.pid)).toEqual([lifecycle.pid]);
+        // It unwinds in order: W commits, L gets the key and commits, E takes the org key then the gate and erases.
+        await writer.query("COMMIT");
+        await lifecycleWait;
+        await lifecycle.query("COMMIT");
+        expect(await erase).toMatchObject({ authorized: true, receipt: { status: "in_progress", uploadsFenced: true } });
+      } finally { await lifecycle.query("ROLLBACK").catch(() => {}); await lifecycle.end().catch(() => {}); }
     });
   }, 60_000);
 });

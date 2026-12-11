@@ -304,7 +304,7 @@ Open, with lead-desktop:
 Status: **implemented in source, default off, not applied anywhere.** Migration
 `20261211001000_owner_session_erase.sql` and every flag below still need Khaliq's separate explicit OK
 (AGENTS.md). Code: `src/session-ingest/session-erase.ts` (route), `src/session-erase/runtime.ts` (service),
-`src/session-ingest/s3-erase-fence.ts` (the S3 tombstones for an authorized owner).
+`src/session-ingest/s3-erase-fence.ts` (the S3 ledger refuses the owner route, section 11.7).
 
 The operator route (sections 1 to 10) erases a session on Control's decision that the caller may. The owner
 route lets a member erase a session **only when ingest itself proves the whole session is theirs**. It is the
@@ -356,7 +356,9 @@ A member can reach this route through Control, so a request that will be refused
 | a bound owner's retried POST after a `failed` erase | exclusive, once | the retry |
 
 The unlocked read only decides whether to try. Refusing on it is safe (it fails closed); authorizing always
-needs the proof made again under the gate. So the gate is reachable only by a member who really is the sole
+needs the proof made again under the gate. On that gated path the locks are taken in the order of every
+ingest entry: the org admission hold key first (shared), then the gate; a refused request and a gateless retry
+take neither. So the gate is reachable only by a member who really is the sole
 owner of the target, once per session, plus retries of a failed erase. **Control must still rate-limit owner
 POSTs per caller:** a member with many sessions of their own can take the gate once for each.
 
@@ -455,8 +457,18 @@ Each ingest process reuses its answer for 60 s (`OWNER_CAPABILITY_CACHE_MS`): th
 `sessions.ingest_batches` without a supporting index, and Control polls from every instance. Only a boolean
 answer is reused, never an error. A stale `true` only leads to an owner request the database still decides.
 
-### 11.7 Storage fence
+### 11.7 S3 ledger: refused
 
-With `INGEST_S3_ERASE_FENCE=on`, an authorized owner erase writes the same session-erase tombstones as the
-operator's, before its receipt is returned; a refused one writes none. A tombstone write failure fails the
-authorized erase closed (503 `unavailable`), and the retry (authorized by the binding) completes it.
+With `INGEST_LEDGER=s3` the owner route is **refused**, whatever `SESSION_ERASE_OWNER_API_ENABLED` says: the
+owner paths answer the authenticated 501 and the capability `false`, before anything is read, and a warning is
+logged once at startup. The ownership proof reads SQL; on the S3 ledger claims and ownership never touch SQL, so
+the proof cannot see another user's accepted, pending S3 claim. It would authorize the SQL pointer's owner, and
+the erase tombstone (`INGEST_S3_ERASE_FENCE=on`) would then refuse that other user's upload. The S3-ledger
+erase service is therefore built from the operator methods only (`withS3EraseTombstones`); a direct caller cannot
+reach an owner method through it. The operator route on the S3 ledger is unchanged. The refusal stays until the S3
+ledger has an authoritative, coordinated ownership proof of its own.
+
+The guard is the route and service layer, not SQL. Once the migration is applied the SQL owner functions exist
+and stay executable by `bulls96_session_ingest` on every deployment; they cannot know the ledger mode. On an
+S3-ledger deployment they are reachable only by something holding that role's own credentials and bypassing the
+route, which this guard does not cover.

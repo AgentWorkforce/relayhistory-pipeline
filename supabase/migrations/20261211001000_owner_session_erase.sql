@@ -161,8 +161,8 @@ END $decide$;
 --      read is safe). No lock, no write;
 --   2. a bound owner's retry of an erase that is not `failed` returns its receipt, also without the gate (the same
 --      read the owner GET makes; each variant's own refusals of a repeat are repeated here);
---   3. only a request whose unlocked decision is `owner`, or a bound owner retrying a `failed` erase, takes the gate
---      exclusively. The decision is then made AGAIN under it, and that one is the authority: a stale `owner` is
+--   3. only a request whose unlocked decision is `owner`, or a bound owner retrying a `failed` erase, takes the org
+--      admission hold key (shared, first: the lock order of every ingest entry) and then the gate exclusively. The decision is then made AGAIN under it, and that one is the authority: a stale `owner` is
 --      refused there, still before any write.
 CREATE FUNCTION sessions.ingest_owner_erase_begin_any(p_org text,p_ws text,p_source text,p_session text,p_owner text,
   p_request text,p_bucket text,p_key_root text,p_store_ref text,p_namespace text) RETURNS jsonb
@@ -207,7 +207,14 @@ BEGIN
   END IF;
  END IF;
 
- -- 3. The gate, exclusively, held to the end of the transaction: the decision below and the operator begin see one
+ -- 3. Lock order. The org admission hold key is the FIRST lock of every ingest entry (062320, design rev 4), and the
+ -- operator begin called below takes it before the gate. Taking the gate first here and the org key inside that
+ -- call would invert the order: a writer holding the org key shared and waiting for the gate, a hold release
+ -- waiting for the org key exclusively behind it, and this transaction waiting behind that release, is a cycle.
+ -- So the org key is taken here, shared (class 'erasure' is never refused: it only orders this erase against a
+ -- release), BEFORE the gate. Only a request that got this far takes either.
+ PERFORM sessions.ingest_org_admission_hold_check(v_org,'erasure');
+ -- The gate, exclusively, held to the end of the transaction: the decision below and the operator begin see one
  -- state, and no claim, commit, index write, write obligation or turn registration (all shared holders) lands
  -- between them.
  PERFORM pg_advisory_xact_lock(961996,50000);
