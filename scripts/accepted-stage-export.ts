@@ -10,6 +10,8 @@
  *
  *   bun run scripts/accepted-stage-export.ts --dry-run  --bucket <name> [--region us-east-1] [--org <org> ...]
  *       [--page-size 1000] [--concurrency 8] [--statement-timeout-ms 30000]
+ *       [--slot-read probe|set] [--io-concurrency n]   (set: the page's native slots in one set read, same verdict;
+ *                                                       default probe, the behaviour before)
  *       [--request-timeout-ms 30000] [--progress-every 10] [--no-prefetch]
  *   bun run scripts/accepted-stage-export.ts --execute  --bucket <name> --kms-key-arn <arn> [same flags]
  *
@@ -63,6 +65,8 @@ export interface ExportArgs {
   pageSize: number;
   concurrency: number;
   statementTimeoutMs: number;
+  slotRead: "probe" | "set";
+  ioConcurrency?: number;
   /** Per object-store read attempt, milliseconds. */
   requestTimeoutMs: number;
   /** A progress line to stderr every this many pages; 0 = none. */
@@ -104,7 +108,7 @@ export function resolveNoHeadParity(args: ExportArgs, stdinOrgs: unknown): { org
 }
 
 const VALUE_FLAGS = new Set(["--bucket", "--region", "--org", "--page-size", "--concurrency", "--statement-timeout-ms", "--kms-key-arn",
-  "--no-head-parity-org", "--no-head-parity-max-age", "--request-timeout-ms", "--progress-every"]);
+  "--no-head-parity-org", "--no-head-parity-max-age", "--request-timeout-ms", "--progress-every", "--slot-read", "--io-concurrency"]);
 const BOOL_FLAGS = new Set(["--dry-run", "--execute", "--no-prefetch"]);
 
 /** Strict parsing: the mode is never implied, and nothing unvalidated reaches a host. */
@@ -145,8 +149,13 @@ export function parseExportArgs(argv: string[]): ExportArgs {
   const age = ageRaw === undefined ? null : parseMaxAge(ageRaw);
   if (ageRaw !== undefined && (age === null || age < 1 || age > NO_HEAD_PARITY_MAX_AGE_SECONDS))
     throw new Error(`--no-head-parity-max-age must be seconds or an ISO duration (PT2H), 1 s to ${NO_HEAD_PARITY_MAX_AGE_SECONDS} s`);
+  const slotRead = one.get("--slot-read") ?? "probe";
+  if (slotRead !== "probe" && slotRead !== "set") throw new Error("--slot-read must be probe or set");
+  const ioConcurrency = int("--io-concurrency", 1, 1000);
+  if (ioConcurrency !== undefined && slotRead !== "set") throw new Error("--io-concurrency is only for --slot-read set");
   return {
     mode, bucket, region, orgs, noHeadParityOrgs: nhp, noHeadParityMaxAgeSeconds: age,
+    slotRead, ...(ioConcurrency !== undefined ? { ioConcurrency } : {}),
     pageSize: int("--page-size", 1, 10_000) ?? 1_000,
     concurrency: int("--concurrency", 1, MAX_EXPORT_CONCURRENCY) ?? 8,
     statementTimeoutMs: int("--statement-timeout-ms", 1_000, 600_000) ?? 30_000,
@@ -206,6 +215,7 @@ if (import.meta.main) {
       ...(args.orgs.length ? { orgs: args.orgs } : {}),
       pageSize: args.pageSize, concurrency: args.concurrency, statementTimeoutMs: args.statementTimeoutMs,
       requestTimeoutMs: args.requestTimeoutMs, progressEvery: args.progressEvery, prefetch: args.prefetch,
+      slotRead: args.slotRead, ...(args.ioConcurrency !== undefined ? { ioConcurrency: args.ioConcurrency } : {}),
       progress: (line) => { process.stderr.write(line + "\n"); },
       ...(noHeadParity ? { noHeadParity } : {}),
     });
