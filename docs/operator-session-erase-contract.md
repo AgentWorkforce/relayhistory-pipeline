@@ -298,3 +298,140 @@ Open, with lead-desktop:
 2. Ordering with the held per-user reset (#349) and the buffered-erasure sweeper (#383).
 3. The owner cap value.
 4. Whether keeping the acquisition-owner fence row counts as residue.
+
+## 11. Owner route ("delete your own session")
+
+Status: **implemented in source, default off, not applied anywhere.** Migration
+`20261211001000_owner_session_erase.sql` and every flag below still need Khaliq's separate explicit OK
+(AGENTS.md). Code: `src/session-ingest/session-erase.ts` (route), `src/session-erase/runtime.ts` (service),
+`src/session-ingest/s3-erase-fence.ts` (the S3 tombstones for an authorized owner).
+
+The operator route (sections 1 to 10) erases a session on Control's decision that the caller may. The owner
+route lets a member erase a session **only when ingest itself proves the whole session is theirs**. It is the
+same erase, through the same unchanged operator functions, with the same receipt; it adds a proof before it
+and a durable record of who was authorized.
+
+### 11.1 Routes
+
+```
+POST <operator path>/owners/{callerUserId}
+GET  <operator path>/owners/{callerUserId}
+GET  /internal/v1/session-erase/capabilities
+```
+
+- `<operator path>` is exactly the path of section 1. `callerUserId` is percent-encoded like the other
+  segments; decoded it must be 1-128 UTF-8 bytes, well-formed, with no control characters (400
+  `invalid_request` otherwise).
+- Authentication is section 2's, unchanged: the same bearer secret.
+- The POST body is section 4's, unchanged, with one more rule: `actor.kind` must be `"user"` and `actor.id`
+  must equal `callerUserId`. Anything else is 400 `invalid_request`, before anything is read.
+- An older ingest answers its unknown-path 404 on all three paths.
+- **There is no fallback to the operator route.** An owner request reaches the owner functions or nothing.
+
+### 11.2 Flag
+
+`SESSION_ERASE_OWNER_API_ENABLED` must be exactly `"1"`; unset, `""` or `"0"` is off; anything else refuses
+startup. It is read only while `SESSION_ERASE_API_ENABLED` is on. Off (the default), the owner paths answer
+the authenticated 501 stub of section 5 and the capability answers `false`. The hosted Worker has no bound
+erase service: its owner paths keep the 501 stub and its capability is `false`.
+
+### 11.3 The ownership proof
+
+One proof, in the erase's own transaction, **before any receipt is read or resumed and before any fence or
+other write**. The transaction takes the global erase gate (advisory lock `961996,50000`) exclusively first
+and holds it to its end, across the operator begin it then calls. Every claim, commit, index write and write
+obligation takes that gate shared, so none can land between the proof and the fence.
+
+The proof covers the session's whole alias closure (`sessions.ingest_operator_erase_ids`, the closure the
+operator erase fences). The S3/R2 runtime and the Azure namespace use the same closure and the same sources:
+
+| What | Table |
+|---|---|
+| pointers (live and tombstoned) | `sessions.session_index` (`session_id` or `canonical_session_id`) |
+| directory membership | `sessions.session_directory_users` |
+| authenticated ownership | `sessions.ingest_session_ownership` |
+| stored revisions | `sessions.ingest_record_revisions` |
+| claims | `sessions.ingest_claim_sessions` and `sessions.ingest_claim_attempts.records` (the side table alone is incomplete) |
+| stages and buffers of those claims | `sessions.ingest_stage_intents`, `sessions.ingest_buffer_outbox`, `sessions.ingest_batches` |
+| turns | `sessions.turn_writers` |
+| pending writers | `sessions.session_erasure_writes` (an open or failed write obligation; it records no user) |
+
+Verdicts:
+
+| Verdict | Meaning |
+|---|---|
+| `owner` | at least one row, every row the caller's, nothing unknown |
+| `absent` | no row at all |
+| `foreign` | rows, none the caller's; or a binding (11.4) for another caller |
+| `mixed` | the caller's rows and another user's, anywhere in the closure |
+| `unknown` | an unattributable row (a pending write obligation); a session already receipted or fenced with no binding for this caller (an operator erase, or an erase through another alias); an alias closure the operator erase would refuse as oversized or ambiguous |
+
+Only `owner` erases. Every other verdict writes **nothing**: no receipt, event, fence, scope, run or binding
+row, and no S3 tombstone. The owner route never erases "just the caller's copy".
+
+Not ownership evidence, deliberately: `sessions.upload_deletions` and `sessions.ingest_fence_versions` (they
+record that a user once deselected or fenced a session, and survive the removal of that user's data).
+
+### 11.4 Durable authorization
+
+The fence removes the ownership rows and the purge the pointer and directory rows, so the proof cannot be
+repeated once the erase has run. `sessions.session_erasure_owner_bindings` records, in the proof's
+transaction and after the operator begin created the receipt, the exact target and its one owner. It is
+append-only, and the rollback refuses while a row exists.
+
+- A retried POST by the bound owner is authorized by the binding and returns the existing receipt (section
+  7's idempotency, unchanged).
+- The owner GET returns the receipt **only** to the bound owner. It never runs a live proof.
+- A request id never authorizes. Control may send an operator's request id on the owner route; it is
+  correlation only. The receipt's original actor is never changed.
+- **Operator first:** a session the operator route already erased (or began to) has no binding, and its
+  ownership rows are gone. The owner route answers 403. It does not need to succeed.
+- **Owner first:** the operator route is unchanged and returns the existing receipt, with a fresh or the same
+  request id.
+- A retry through another alias id of the same session is not the bound target: 403.
+- A request id already used on **another** target is refused by the operator begin as before (503
+  `unavailable`); nothing is kept.
+
+### 11.5 Responses
+
+| Status | Body | When |
+|---|---|---|
+| 200 / 202 | the receipt (section 6, unchanged) | POST by the proven or bound owner (202 while `in_progress`); GET by the bound owner (always 200) |
+| 400 | `{"error":"invalid_request","feature":"session_erase"}` | malformed path or body; actor not this caller as a user |
+| 401 | `invalid_token` | section 2 |
+| 403 | `{"error":"not_session_owner","feature":"session_erase"}` | **every** ownership refusal, on POST and on GET: absent, foreign, mixed, unknown, or no binding. Never `erasure_not_found`. One byte-identical body |
+| 405 / 413 | as section 5 | |
+| 501 | `{"error":"not_implemented","feature":"session_erase"}` | the owner flag is off, or the runtime has no owner functions |
+| 503 | `{"error":"unsupported_storage",...}` | to the **proven** owner only: the operator erase refuses this session or org (lazy, buffered or ordered ingest; an unsupported object location; an independent artifact writer). Not retryable |
+| 503 | `{"error":"too_many_owners",...}` / `{"error":"unavailable",...}` | as section 5 |
+
+Ownership is decided before any of the operator erase's own refusals, so a non-owner learns nothing from
+them: it gets the 403.
+
+A refusal is logged once: `route: "owner.session_erase"`, the method, `status: 403`,
+`outcome: "not_session_owner"`, the `reason` (one of the verdicts, or `unbound` on GET), and
+`target_sha256` (SHA-256 of the JSON array `[orgId, workspaceId, source, sessionId]`). No id, request id or
+user is logged, and no refusal row is stored.
+
+### 11.6 Capabilities
+
+`GET /internal/v1/session-erase/capabilities` is authenticated, read-only and answers
+`200 {"features":{"session_delete_own":<boolean>}}`. It is `true` only when all hold:
+
+- `SESSION_ERASE_OWNER_API_ENABLED` is on and the runtime's erase service has the owner functions;
+- the owner entries for the runtime's storage variant, and the operator begin they call, exist in the
+  database, and `bulls96_session_ingest` may execute the entries;
+- the 050010 admission checks are installed;
+- **no org** is in a storage mode the operator erase refuses (lazy policy present, any buffered admission, any
+  buffered batch), so a `true` is never contradicted by an org that would answer 503.
+
+Otherwise `false`. A database that cannot be asked is 503 `unavailable`, never a guessed `true`. A 403 on an
+owner path proves nothing about readiness, and the capability never authorizes a session.
+
+The request carries no org (it is authenticated by the shared secret only), so the answer is deployment-wide.
+
+### 11.7 Storage fence
+
+With `INGEST_S3_ERASE_FENCE=on`, an authorized owner erase writes the same session-erase tombstones as the
+operator's, before its receipt is returned; a refused one writes none. A tombstone write failure fails the
+authorized erase closed (503 `unavailable`), and the retry (authorized by the binding) completes it.

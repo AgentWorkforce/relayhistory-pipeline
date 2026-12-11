@@ -79,7 +79,10 @@ export async function writeSessionEraseTombstones(store: ObjectStore, keyRoot: s
   }
 }
 
-/** The SQL erase service, plus the tombstones before the receipt (or the too_many_owners error) is returned. `receipt` is unchanged. */
+/**
+ * The SQL erase service, plus the tombstones before the receipt (or the too_many_owners error) is returned, for the
+ * operator's erase and for an authorized owner's. `receipt` is unchanged.
+ */
 export function withS3EraseTombstones(service: SessionEraseService, store: ObjectStore, keyRoot: string, nowMs: () => number = Date.now): SessionEraseService {
   return {
     ...service,
@@ -95,6 +98,24 @@ export function withS3EraseTombstones(service: SessionEraseService, store: Objec
       await writeSessionEraseTombstones(store, keyRoot, key, nowMs());
       return receipt;
     },
+    // The owner route's erase is the same erase once it is authorized, so it leaves the same tombstones. Without this
+    // the spread above would pass the inner eraseOwn through and an owner's erase would have no S3 fence. A REFUSED
+    // owner writes nothing here either: only an authorized answer, or the owner-cap error (which the SQL side raises
+    // only after the proof passed, with its fence kept), reaches the tombstones. `ownReceipt` and `ownerCapability`
+    // read only and pass through.
+    ...(service.eraseOwn ? {
+      async eraseOwn(key, ownerUserId, request) {
+        let result;
+        try { result = await service.eraseOwn!(key, ownerUserId, request); }
+        catch (error) {
+          if (error instanceof SessionEraseServiceError && error.code === "too_many_owners")
+            await writeSessionEraseTombstones(store, keyRoot, key, nowMs());
+          throw error;
+        }
+        if (result.authorized === true) await writeSessionEraseTombstones(store, keyRoot, key, nowMs());
+        return result;
+      },
+    } satisfies Partial<SessionEraseService> : {}),
   };
 }
 

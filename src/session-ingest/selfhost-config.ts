@@ -30,6 +30,10 @@
  *                                    unset, "" or "0" is off; anything else is a startup error. With it,
  *                                    SESSION_ERASE_API_SECRET (+ _PREVIOUS during a rotation; Secret-injected, min
  *                                    32 chars). Flag off or secret unset: /internal/v1/session-erase/* answers 501.
+ *   SESSION_ERASE_OWNER_API_ENABLED  the owner route on top of it ("delete your own session", contract section 11):
+ *                                    exactly "1" enables; unset, "" or "0" is off; anything else is a startup error.
+ *                                    Read only while SESSION_ERASE_API_ENABLED is on. Off: the owner paths answer
+ *                                    501 and the capability false.
  *
  * Enabled only (each missing or malformed value refuses startup, naming the variable, never the value):
  *   RELAYHISTORY_INGEST_ORIGIN       this edge's public origin, sent to relaycontrol as `aud` (must be the

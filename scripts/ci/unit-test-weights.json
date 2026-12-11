@@ -271,6 +271,7 @@
     "src/session-ingest/__tests__/ordered-controls.pglite.test.ts": 16,
     "src/session-ingest/__tests__/oversize.test.ts": 1,
     "src/session-ingest/__tests__/owner-buffered-read.pglite.test.ts": 121,
+    "src/session-ingest/__tests__/owner-session-erase.pglite.test.ts": 60,
     "src/session-ingest/__tests__/privacy-authority.pglite.test.ts": 200,
     "src/session-ingest/__tests__/privacy-authority.postgres.test.ts": 1,
     "src/session-ingest/__tests__/publication-authority.test.ts": 1,

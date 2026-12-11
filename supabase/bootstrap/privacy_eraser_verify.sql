@@ -55,6 +55,11 @@ BEGIN
  IF to_regclass('sessions.session_erasure_writes') IS NULL THEN
   v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE fn NOT LIKE 'sessions.ingest\_operator\_runtime\_%');
  END IF;
+ -- The owner erase entries arrive with their binding table (20261211001000) and leave with its guarded rollback:
+ -- required exactly while that table is installed, never before it or after it.
+ IF to_regclass('sessions.session_erasure_owner_bindings') IS NULL THEN
+  v_allowed:=array(SELECT fn FROM unnest(v_allowed) fn WHERE fn NOT LIKE 'sessions.ingest\_owner\_erase\_%');
+ END IF;
  -- Allowed, not required before 20261105062030 installs the durable legacy-owner mapping.
  -- Once the table exists both RPCs remain mandatory, so a partial or edited migration fails closed.
  IF to_regclass('sessions.legacy_export_scope_authority') IS NULL THEN
