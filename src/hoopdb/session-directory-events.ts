@@ -25,6 +25,13 @@ export interface DirectoryEvents {
   machineIds: string[];
   models: string[];
   projectId: string | null;
+  /**
+   * The owner/repo of a remote project key (`host.tld/owner/repo`, method exactly `remote`) recorded on an
+   * event's own delivery payload, the greatest one in byte order; set only when one exists. Never
+   * derived from project_id, project or cwd, so it cannot be a local or relative path. The catalog
+   * falls back to it for a session that has no `session` record (catalogWithEventProject).
+   */
+  remoteProjectId?: string;
   openingEvent: EventLocator | null;
   projectEvent: EventLocator | null;
   firstTs: string | null;
@@ -237,6 +244,7 @@ export class DirectoryEventsBuilder {
     at: Position;
     row: LocatorFields;
   } | null = null;
+  #remoteProject: string | null = null;
   #work: { at: Position; status: NonNullable<DirectoryEvents["workStatus"]> } | null = null;
   #title: { at: Position; value: unknown; row: LocatorFields } | null = null;
   /** Earliest row whose split check is false, and earliest whose check fails. */
@@ -310,6 +318,10 @@ export class DirectoryEventsBuilder {
       values.add(value);
       if (values.size > 1000) invalid();
     }
+
+    const remote = remoteProjectOf(row);
+    if (remote !== null && (this.#remoteProject === null || Buffer.compare(Buffer.from(remote), Buffer.from(this.#remoteProject)) > 0))
+      this.#remoteProject = remote;
 
     if (typeof row.project_id === "string") {
       const bytes = Buffer.from(row.project_id);
@@ -443,6 +455,7 @@ export class DirectoryEventsBuilder {
       machineIds: sorted(this.#texts.machine_id),
       models: sorted(this.#texts.model),
       projectId: isPath ? null : projectId,
+      ...(this.#remoteProject === null ? {} : { remoteProjectId: this.#remoteProject }),
       projectEvent,
       firstTs: this.#first?.ts ?? null,
       lastTs: this.#last?.ts ?? null,
@@ -469,6 +482,30 @@ export class DirectoryEventsBuilder {
 }
 
 /** Takes the complete surviving convergence rows, never catalog/content text. */
+/**
+ * owner/repo from an event's delivery payload `project_key` when it is a remote key: a
+ * `host.tld/owner/repo` value whose project_key_method is exactly `remote`, with no whitespace,
+ * backslash or colon. project_id, project and cwd are never read, so a relative working directory
+ * ("infra", "src/app") is never returned.
+ */
+export function remoteProjectOf(row: Event): string | null {
+  const record = (row as Record<string, unknown>).record;
+  if (!record || typeof record !== "object" || Array.isArray(record)) return null;
+  const payload = (record as Record<string, unknown>).payload;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const p = payload as Record<string, unknown>;
+  const key = typeof p.project_key === "string" ? p.project_key.trim() : "";
+  const method = typeof p.project_key_method === "string" ? p.project_key_method : "";
+  // Only the method Agent Relay Desktop records for a key read from the git remote. An absent,
+  // unknown or other method ("inherited", "path", ...) is not proof of a remote, and a dotted
+  // relative path ("my.app/src/x") has the same shape as host/owner/repo.
+  if (!key || key.length > 512 || method !== "remote") return null;
+  const m = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\/([^/\\:\s]+\/[^\\:\s]+)$/u.exec(key);
+  if (!m || /[\u0000-\u001f\u007f]/u.test(key)) return null;
+  const ownerRepo = m[1]!.replace(/\.git$/u, "");
+  return ownerRepo.includes("/") && !ownerRepo.endsWith("/") ? ownerRepo : null;
+}
+
 export function directoryEventsFromProjection(
   input: readonly Event[],
 ): DirectoryEvents {

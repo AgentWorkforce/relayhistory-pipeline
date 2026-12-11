@@ -624,3 +624,27 @@ test("staged on: the whole-read page walk keeps the transaction busy and stops a
   expect(await b.scan()).toEqual(before);
   expect(b.recorded.at(-1)).toEqual({ complete: false, rows: 0 });
 }, 60_000);
+
+test("a scope with no session record (a Desktop Claude subagent) gets its remote project from its events, whole and streamed, never a local or relative path", async () => {
+  const path = "/Users/someone/src/widgets";
+  const turn = (id: string, ms: number, extra: Record<string, unknown>): Line =>
+    activity("machine:0", "capacity:machine:0", "session_event", id, ms, { role: "assistant", text: `turn ${id}`, message_id: id, is_sidechain: 1, cwd: path, project: path, ...extra });
+  const remote = { project_key: "github.com/acme/widgets", project_key_method: "remote" };
+  for (const [lines, want] of [
+    [[turn("e1", T0, remote), turn("e2", T0 + 1000, remote)], "acme/widgets"],
+    [[turn("e1", T0, {}), turn("e2", T0 + 1000, {})], null],
+    // A bare relative working directory (no remote key) is never promoted, whatever field carries it.
+    [[turn("e1", T0, { cwd: "infra", project: "infra" }), turn("e2", T0 + 1000, { cwd: "src/app", project: "src/app", project_id: "src/app" })], null],
+    [[turn("e1", T0, { cwd: "src/app", project: "src/app", project_key: "src/app", project_key_method: "remote" })], null],
+    // Dotted relative keys with the method absent or unknown are never promoted.
+    [[turn("e1", T0, { project_key: "my.app/src/x" }), turn("e2", T0 + 1000, { project_key: "foo.bar/baz/qux", project_key_method: "unknown" })], null],
+  ] as const) {
+    const x = await scope([...lines]);
+    for (const extra of [{}, { limits: TINY, stream: UNLIMITED }]) {
+      const b = await backend(x, extra);
+      expect(await indexSearchScope(SCOPE, b.deps)).toMatchObject({ complete: true });
+      expect(b.catalog).toHaveLength(1);
+      expect(b.catalog[0]).toMatchObject({ projectId: want, projectKey: null, recordedTitle: null });
+    }
+  }
+}, 30_000);

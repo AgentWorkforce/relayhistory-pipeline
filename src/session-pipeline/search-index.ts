@@ -71,7 +71,7 @@ import { tsMillis } from "./vendor/search-index/rows.ts";
 import { EVENTS_TABLE, SESSION_STATE_TABLE } from "./vendor/search-index/schema.ts";
 import { chNow, deleteRows, windowStart, type PendingDelete } from "./vendor/search-index/reconcile.ts";
 import { scopeLockKey, type SessionScope } from "./pointer.ts";
-import { directoryCatalogWriter, type writeDirectoryCatalog } from "../hoopdb/session-directory-catalog.ts";
+import { catalogWithEventProject, directoryCatalogWriter, type writeDirectoryCatalog } from "../hoopdb/session-directory-catalog.ts";
 import { writeDirectoryEvents, invalidateDirectoryEvents, completeErasedDirectoryEvents } from "../hoopdb/session-directory-events.ts";
 import { validDebounceMark } from "./s3-events.ts";
 import { outputFactsComplete, outputFactsFromScope, passVersion, type OutputFactsScope } from "./output-facts.ts";
@@ -904,7 +904,7 @@ async function indexSearchScopeBase(scope: SessionScope, deps: SearchIndexDeps, 
     if(complete){
       const directoryKey={orgId:scope.orgId,workspaceId:scope.workspaceId,harness:scope.harness,sessionId:pointerSnapshot.canonicalId};
       const written=await (deps.writeEvents??writeDirectoryEvents)(tx,directoryKey,{sourceSessionId:scope.sessionId,expectedEpoch:pointerSnapshot.epoch,sources:s3.sources,events:s3.events});
-      if(written.written)await (deps.writeCatalog??directoryCatalogWriter(deps.desktopCatalog===true))(tx,directoryKey,s3.catalog,{expectedEpoch:pointerSnapshot.epoch,sourceSessionId:scope.sessionId});
+      if(written.written)await (deps.writeCatalog??directoryCatalogWriter(deps.desktopCatalog===true))(tx,directoryKey,catalogWithEventProject(s3.catalog,s3.events),{expectedEpoch:pointerSnapshot.epoch,sourceSessionId:scope.sessionId});
       else {complete=false;s3.reasons.push("directory_event_sources_changed");await invalidateDirectoryEvents(tx,scope);}
     }
     let outputFacts: SearchIndexResult["outputFacts"];
@@ -1103,7 +1103,7 @@ async function stagedSearchScopeRun(
       else {
         const directoryKey = { orgId: scope.orgId, workspaceId: scope.workspaceId, harness: scope.harness, sessionId: canonicalId };
         const written = await (deps.writeEvents ?? writeDirectoryEvents)(tx, directoryKey, { sourceSessionId: scope.sessionId, expectedEpoch: h.epoch, sources: r.sources, events: r.events! });
-        if (written.written) await (deps.writeCatalog ?? directoryCatalogWriter(deps.desktopCatalog === true))(tx, directoryKey, r.catalog, { expectedEpoch: h.epoch, sourceSessionId: scope.sessionId });
+        if (written.written) await (deps.writeCatalog ?? directoryCatalogWriter(deps.desktopCatalog === true))(tx, directoryKey, catalogWithEventProject(r.catalog, r.events), { expectedEpoch: h.epoch, sourceSessionId: scope.sessionId });
         else {
           complete = false;
           reasons.push("directory_event_sources_changed");
@@ -1654,7 +1654,7 @@ async function streamedReconcile(
     }
     const directoryKey = { orgId: scope.orgId, workspaceId: scope.workspaceId, harness: scope.harness, sessionId: pointerSnapshot.canonicalId };
     const written = await (deps.writeEvents ?? writeDirectoryEvents)(tx, directoryKey, { sourceSessionId: scope.sessionId, expectedEpoch: pointerSnapshot.epoch, sources: read.sources, events: read.events });
-    if (written.written) await (deps.writeCatalog ?? directoryCatalogWriter(deps.desktopCatalog === true))(tx, directoryKey, read.catalog, { expectedEpoch: pointerSnapshot.epoch, sourceSessionId: scope.sessionId });
+    if (written.written) await (deps.writeCatalog ?? directoryCatalogWriter(deps.desktopCatalog === true))(tx, directoryKey, catalogWithEventProject(read.catalog, read.events), { expectedEpoch: pointerSnapshot.epoch, sourceSessionId: scope.sessionId });
     else {
       complete = false;
       reasons.push("directory_event_sources_changed");

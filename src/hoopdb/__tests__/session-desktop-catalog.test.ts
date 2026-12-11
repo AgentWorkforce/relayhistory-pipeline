@@ -6,11 +6,13 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { SESSION_BOOTSTRAP_FILES } from "../session-bootstrap-chain.ts";
 import {
+  catalogWithEventProject,
   directoryCatalogFromProjection,
   directoryCatalogWriter,
   writeDirectoryCatalog,
   writeLegacyDirectoryCatalog,
 } from "../session-directory-catalog.ts";
+import { remoteProjectOf } from "../session-directory-events.ts";
 const root = join(import.meta.dir, "../../.."),
   read = (p: string) => readFileSync(join(root, p), "utf8"),
   opened: PGlite[] = [];
@@ -372,4 +374,52 @@ test("pre-#182 writer on the full schema leaves every 20261105022000 column unto
     "SELECT catalog_projected_at IS NOT NULL AS projected,catalog_read_projected_at,catalog_read_epoch FROM sessions.session_directory WHERE session_id='legacy'",
   )).rows[0]).toEqual({ projected: true, catalog_read_projected_at: null, catalog_read_epoch: null });
   expect((await db.query("SELECT child_model,child_agent_name,child_agent_type FROM sessions.session_directory_relationships")).rows).toEqual([{ child_model: null, child_agent_name: null, child_agent_type: null }]);
+});
+
+test("catalogWithEventProject promotes only the events' remote project, never a path or the provenance-free projectId", () => {
+  const empty = directoryCatalogFromProjection([]);
+  expect(catalogWithEventProject(empty, { remoteProjectId: "acme/widgets" }).projectId).toBe("acme/widgets");
+  expect(catalogWithEventProject(empty, {}).projectId).toBeNull();
+  expect(catalogWithEventProject(empty, null).projectId).toBeNull();
+  // A projectId derived from project_id/project/cwd (e.g. a relative working directory) is never promoted.
+  expect(catalogWithEventProject(empty, { projectId: "src/app" } as never).projectId).toBeNull();
+  for (const path of ["/Users/someone/src", "~/src", "C:\\src", "file:///src", "\\\\host\\share"])
+    expect(catalogWithEventProject(empty, { remoteProjectId: path }).projectId).toBeNull();
+  const recorded = directoryCatalogFromProjection([
+    { table: "session_catalog", row: { project_key: "github.com/acme/recorded", project_key_method: "remote" } },
+  ]);
+  expect(catalogWithEventProject(recorded, { remoteProjectId: "acme/other" }).projectId).toBe("acme/recorded");
+});
+
+test("remoteProjectOf reads only a host.tld/owner/repo project_key with method remote, never project_id, project or cwd", () => {
+  const row = (payload: Record<string, unknown>) => ({ record: { payload } }) as never;
+  // The real Agent Relay Desktop Claude event shape (self-host replica upload, 2026-12-10).
+  const desktopClaudeEvent = {
+    source: "claude", session_id: "synthetic-claude-subagent", role: "assistant", kind: "text", is_sidechain: 1,
+    cwd: "/Users/someone/Projects/acme/widgets", project: "/Users/someone/Projects/acme/widgets",
+    project_key: "github.com/acme/widgets", project_key_method: "remote", git_branch: "main",
+  };
+  expect(remoteProjectOf(row(desktopClaudeEvent))).toBe("acme/widgets");
+  expect(remoteProjectOf(row({ project_key: "gitlab.example.com/group/sub/repo.git", project_key_method: "remote" }))).toBe("group/sub/repo");
+  for (const bad of [
+    { project_key: "src/app", project_key_method: "remote" },
+    { project_key: "infra", project_key_method: "remote" },
+    // Dotted relative paths share the host/owner/repo shape: only the method proves a remote.
+    { project_key: "my.app/src/x" },
+    { project_key: "foo.bar/baz/qux" },
+    { project_key: "my.app/src/x", project_key_method: "custom" },
+    { project_key: "foo.bar/baz/qux", project_key_method: "unknown" },
+    { project_key: "foo.bar/baz", project_key_method: "remote" },
+    // Desktop also sends "inherited"; it is not itself proof of a remote.
+    { ...desktopClaudeEvent, project_key_method: "inherited" },
+    { project_key: "github.com/acme/widgets" },
+    { project_key: "github.com/acme/widgets", project_key_method: "git_remote" },
+    { project_key: "github.com/acme/widgets", project_key_method: "path" },
+    { project_key: "github.com/acme/widgets", project_key_method: "path_fallback" },
+    { project_key: "/Users/someone/acme/widgets", project_key_method: "remote" },
+    { project_key: "github.com/acme", project_key_method: "remote" },
+    { cwd: "src/app", project: "infra", project_id: "src/app" },
+  ])
+    expect(remoteProjectOf(row(bad))).toBeNull();
+  expect(remoteProjectOf({} as never)).toBeNull();
 });

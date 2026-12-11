@@ -816,6 +816,23 @@ export async function writeLegacyDirectoryCatalog(
  * with SESSION_DESKTOP_CATALOG_ENABLED=1, otherwise the pre-#182 writer.
  * SEARCH_INDEX_ENABLED alone never selects the desktop writer.
  */
+/**
+ * The catalog with the events' remote project when the catalog has none. Agent Relay Desktop
+ * sends no `session` catalog record for a Claude subagent transcript (it uploads it as a delegated
+ * member of its parent session), so the catalog carries no project, yet its events carry the
+ * remote project key. Only DirectoryEvents.remoteProjectId is promoted: an owner/repo taken from a
+ * `host.tld/owner/repo` project_key, never the provenance-free projectId (which may come from
+ * project_id, project or cwd, including a relative working directory).
+ */
+export function catalogWithEventProject(
+  catalog: DirectoryCatalog,
+  events: { remoteProjectId?: string } | null | undefined,
+): DirectoryCatalog {
+  const projectId = events?.remoteProjectId ?? null;
+  if (catalog.projectId !== null || projectId === null || looksLikeLocalPath(projectId)) return catalog;
+  return { ...catalog, projectId };
+}
+
 export function directoryCatalogWriter(desktopCatalog: boolean): typeof writeDirectoryCatalog {
   return desktopCatalog === true ? writeDirectoryCatalog : writeLegacyDirectoryCatalog;
 }

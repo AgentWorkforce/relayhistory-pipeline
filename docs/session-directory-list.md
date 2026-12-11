@@ -14,7 +14,7 @@ ClickHouse; this list never reads transcript content.
 | dimension | where it lives | written by |
 | --- | --- | --- |
 | source (harness), latest model, counts, tokens, cost, first/last activity, users, machines | `session_directory` (20261030010000) | projector, from `session_index` |
-| project id, repository, branch | `session_directory` | `writeDirectoryCatalog` from the complete raw-record projection; pointer values are a fallback |
+| project id, repository, branch | `session_directory` | `writeDirectoryCatalog` from the complete raw-record projection; a session with no `session` record (a Desktop Claude subagent) takes its project id from a remote `host.tld/owner/repo` project_key on its events (`DirectoryEvents.remoteProjectId` via `catalogWithEventProject`; never project_id, project or cwd, so never a local or relative path); pointer values are a fallback |
 | title | `session_directory.title` | native model title, latest pointer title, then current complete recorded catalog title (`recorded_catalog_title`) |
 | short summary | `session_directory.short_summary` (20261030020000) | `writeShortSummary` |
 | **agent names (several per session)** | **`session_directory.agent_names` + `session_directory_agents`** (new) | **`writeDirectoryCatalog`** |
