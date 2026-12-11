@@ -138,6 +138,7 @@ export {
   MANIFEST_EPOCHS_CAPABILITY,
   writerUnderstandsBackfill,
   validateManifest,
+  isCanonicalRemote,
   parseManifest,
   pointerFields,
   objectKey,

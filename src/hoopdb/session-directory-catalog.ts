@@ -16,6 +16,7 @@
  * Values are metadata only; no transcript text reaches these columns.
  */
 import type { SqlExecutor } from "@rhc/lib/pipeline/queue.ts";
+import { isCanonicalRemote } from "../shared/vendor.ts";
 import type { SessionDirectoryKey } from "./session-directory-summary.ts";
 
 export const MAX_DIRECTORY_AGENTS = 64;
@@ -112,6 +113,45 @@ function looksLikeLocalPath(value: string): boolean {
     value.startsWith("\\\\") ||
     value.startsWith("file:")
   );
+}
+
+/**
+ * The catalog's repository URL as the directory may store it: credentials never pass. The catalog row
+ * copies the remote as the client recorded it (relayhistory catalog; relayhistory#602 sanitizes it at
+ * capture, but rows from older clients remain), so it may hold a token. A canonical `host/path` remote
+ * (the manifest's own form, `isCanonicalRemote`) is kept as is. A URL with userinfo keeps its scheme,
+ * host and path and loses the userinfo (`https://token@github.com/a/b` -> `https://github.com/a/b`);
+ * the SSH forms keep only the conventional `git` user and lose any other user or password. A
+ * scrubbed, local, parameterised or unparseable value gives null rather than a guess. This drops a
+ * field the directory cannot trust; it is not transcript scrubbing (that stays in relayscrubber).
+ */
+export function safeRepoUrl(value: string | null): string | null {
+  if (value === null || /REDACTED|\s/u.test(value)) return null;
+  if (isCanonicalRemote(value)) return value;
+  const scp = /^([A-Za-z0-9._-]+)@([A-Za-z0-9.-]+):([A-Za-z0-9._~/-]+)$/u.exec(value);
+  // Only the conventional `git` user survives: any other user may be a token (`ghp_x@github.com:a/b`).
+  if (scp) return scp[1] === "git" ? `git@${scp[2]}:${scp[3]}` : `${scp[2]}:${scp[3]}`;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (!["https:", "http:", "ssh:", "git:"].includes(url.protocol) || !url.hostname || url.search || url.hash) return null;
+  const user = url.protocol === "ssh:" && url.username === "git" && !url.password ? "git@" : "";
+  return `${url.protocol}//${user}${url.host}${url.pathname.replace(/\/+$/u, "")}`;
+}
+
+/**
+ * A remote-derived project key as the repository, when the catalog has no usable URL. The key is
+ * kept in its canonical `host/path` form, the same value the manifest writer (`index.ts`, from
+ * `session.repo.remote_url`) stores for the session, so the two writers never flip one row between
+ * two spellings of the same repository.
+ */
+export function repoUrlFromProjectKey(key: string | null, method: string | null): string | null {
+  if (key === null || !["remote", "git_remote"].includes(method ?? "")) return null;
+  // A dotted or bracketed host only: an `owner/repo` key also passes isCanonicalRemote, but has no host.
+  return isCanonicalRemote(key) && /^(?:\[[^\]]+\]|[^/]+\.[^/]+)\//u.test(key) ? key : null;
 }
 
 function catalogProjectId(row: Record<string, unknown>): string | null {
@@ -357,6 +397,9 @@ export function directoryCatalogFromProjection(
       edges.set(uid, edge);
     }
   }
+  catalog.gitRepo =
+    safeRepoUrl(catalog.gitRepo) ??
+    repoUrlFromProjectKey(catalog.projectKey, catalog.projectKeyMethod);
   if (
     catalog.projectKey !== null &&
     (catalog.projectKeyMethod === "path" ||
