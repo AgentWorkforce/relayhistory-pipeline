@@ -9,6 +9,8 @@
  * Records (create-only, claim.ts), all under the later pull request's key:
  * - `verdict/<earlier>`: the judge's answer for that exact pair, reused so a pair is judged once. A changed best
  *   candidate is a different pair with its own verdict.
+ *   The stored verdict is the only authority: losing its create defers to the stored one, and an answer that
+ *   arrives after the deadline is dropped, never stored.
  * - `judge/<earlier>/lease/<n>` and `deliver/lease/<n>`: recoverable leases. Whoever creates the next numbered lease
  *   holds it until its `until`; anyone else finding a live lease stops (`judge-in-flight`, `delivery-in-flight`).
  *   A holder that fails leaves no result, so after LEASE_MS the next poll takes lease n+1 and tries again. So
@@ -133,9 +135,15 @@ export async function checkOpened(opened: OpenedPr, workspaceId: string, deps: A
     verdict = storedVerdict(await deps.records.read(verdictKey));
     if (!verdict) {
       const fresh = await deps.judge(prompt(a, b, top.shared), signal);
+      // A result that arrives after the deadline is dropped, never stored: the lease may have lapsed and another
+      // holder may already be judging, so only an answer given inside the deadline can become the pair's verdict.
+      if (signal.aborted) return { status: "out-of-time" };
       if (!fresh) return { status: "judge-failed" };
-      await deps.records.create(verdictKey, { version: ALERT_VERSION, earlier: a.number, p: fresh.p, why: fresh.why, score: top.score, via: opened.via, at: deps.now().toISOString() });
-      verdict = fresh;
+      const won = await deps.records.create(verdictKey, { version: ALERT_VERSION, earlier: a.number, p: fresh.p, why: fresh.why, score: top.score, via: opened.via, at: deps.now().toISOString() });
+      // The stored verdict is the only authority: losing the create means another holder's answer is durable, and
+      // that one decides, never this call's local answer. An unreadable winner warns no one.
+      verdict = won ? fresh : storedVerdict(await deps.records.read(verdictKey));
+      if (!verdict) return { status: "judge-failed" };
     }
   }
   if (verdict.p < WARN_AT) return { status: "judged-no", p: verdict.p };
