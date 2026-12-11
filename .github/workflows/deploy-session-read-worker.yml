@@ -306,7 +306,7 @@ jobs:
   deploy:
     needs: checks
     if: github.ref == 'refs/heads/main'
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: session-read-worker
     env:

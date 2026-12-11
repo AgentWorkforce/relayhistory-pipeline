@@ -23,7 +23,7 @@ jobs:
     # needs.unit-tests-shard.result is success only when every matrix shard succeeded.
     needs: [unit-tests-shard, unit-tests-aux, aws-hardening-mutations, selfhost-e2e]
     if: ${{ always() }}
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Require unit and mutation checks
@@ -41,7 +41,7 @@ jobs:
   selfhost-e2e:
     # The self-contained end-to-end acceptance test (docs/local-stack.md): no
     # Control, RelayAuth or other AgentWorkforce service; synthetic data only.
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -61,7 +61,7 @@ jobs:
     # and unit-tests-aux succeeded.
     needs: [unit-tests-shard, unit-tests-aux]
     if: ${{ always() }}
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Require every unit-test shard and the aux job
@@ -73,7 +73,7 @@ jobs:
           test "$SHARD_RESULT" = "success"
           test "$AUX_RESULT" = "success"
   unit-tests-shard:
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-24.04
     # The serial root suite (src/, many PGlite migration suites) outgrew 40 minutes on
     # GitHub-hosted runners and 90 minutes under concurrent runs on 2026-11-12, so it is
     # split into four shards by scripts/ci/unit-test-shards.ts: a deterministic greedy
@@ -141,7 +141,7 @@ jobs:
     # tests, the stack typecheck, the shard-plan check, the G4-only ingest re-runs,
     # the stacks/ tests, the guards and the scrub bindgen receipt. None of them uses
     # the ClickHouse service, which only the session read API suites under src/ need.
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       # Check out the literal PR head commit, not GitHub's synthetic merge ref, so a green
@@ -215,7 +215,7 @@ jobs:
   # Keep every mutation, but give the long unit suite and mutation suite their
   # own budgets. Running both serially exceeded the old 40-minute limit.
   aws-hardening-mutations:
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     # Several mutations exercise the real ClickHouse read API tests.
     services:
@@ -262,7 +262,7 @@ jobs:
         run: git diff --exit-code
   # Build only: no registry login, publish, deploy, or provider credentials.
   amp-transport-image:
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4

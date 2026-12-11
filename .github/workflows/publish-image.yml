@@ -24,7 +24,7 @@ permissions:
 jobs:
   preflight:
     if: ${{ github.ref == 'refs/heads/main' && github.actor == 'khaliqgant' && github.triggering_actor == 'khaliqgant' && inputs.confirm == 'publish 96bulls-services' }}
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -61,7 +61,7 @@ jobs:
     concurrency:
       group: ${{ inputs.source_ref != 'refs/heads/main' && format('publish-image-{0}', inputs.source_ref) || format('publish-image-run-{0}', github.run_id) }}
       cancel-in-progress: false
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     permissions:
       contents: read

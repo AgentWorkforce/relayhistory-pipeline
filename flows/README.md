@@ -52,7 +52,7 @@ kept close to it so fixes can move both ways:
 
 ## Hosted full run
 
-The manual Trusted pipeline flow uses the repository's Blacksmith Linux runner
+The manual Trusted pipeline flow uses a GitHub-hosted Ubuntu 24.04 runner
 for the coordinator and Docker lanes, Blaxel for E2E, and the existing snapshot
 gate for CI and PG proof. Select main and supply the reviewed commit's full SHA.
 The workflow loads gate code from the main commit at dispatch and runs it with

@@ -25,7 +25,7 @@ concurrency:
 jobs:
   copy:
     if: ${{ github.ref == 'refs/heads/main' && github.actor == 'khaliqgant' && github.triggering_actor == 'khaliqgant' && inputs.confirm == 'copy reviewed Amp image' }}
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     environment: image-publish
     permissions:

@@ -1,5 +1,5 @@
-# Fast path: run the ci.yml checks and publish the services image on Blacksmith
-# runners, outside the shared GitHub-hosted queue. Only Khaliq may dispatch it
+# Fast path: run the ci.yml checks and publish the services image on
+# GitHub-hosted runners. Only Khaliq may dispatch this workflow
 # (publish-image.yml's dispatcher restriction), and nothing runs until he
 # approves the fast-path environment.
 #
@@ -25,7 +25,7 @@
 # copy, and credentials only in sealed memory. Not kept: the typed
 # confirmation (the fast-path approval replaces it), the "successful main CI
 # run" check (the fast path runs those lanes itself instead of waiting on the
-# hosted queue), and the reviewed-source attestation (a fast build is not a
+# regular CI run), and the reviewed-source attestation (a fast build is not a
 # reviewed release). It never pushes or moves sha-<sha>, :latest or a release
 # tag, and refuses an existing fast-<sha> unless it already names the signed
 # digest (so a partial copy can be retried). A dispatch from a non-main ref
@@ -57,7 +57,7 @@ jobs:
   approve:
     if: ${{ github.actor == 'khaliqgant' && github.triggering_actor == 'khaliqgant' }}
     environment: fast-path
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       sha: ${{ steps.sha.outputs.sha }}
@@ -85,7 +85,7 @@ jobs:
 
   unit-tests-shard:
     needs: approve
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -135,7 +135,7 @@ jobs:
 
   unit-tests-aux:
     needs: approve
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -187,7 +187,7 @@ jobs:
 
   aws-hardening-mutations:
     needs: approve
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     services:
       clickhouse:
@@ -228,7 +228,7 @@ jobs:
 
   selfhost-e2e:
     needs: approve
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -246,7 +246,7 @@ jobs:
 
   amp-transport-image:
     needs: approve
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -260,7 +260,7 @@ jobs:
 
   session-read-worker:
     needs: approve
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
       clickhouse:
@@ -320,7 +320,7 @@ jobs:
     # Not image-publish: cloud publisher roles trust that environment's OIDC
     # subject. id-token is only for keyless Sigstore signing.
     environment: fast-path-publish
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     # One publish per SHA at a time, so the existing-tag probe cannot race.
     concurrency:
@@ -498,7 +498,7 @@ jobs:
   checks-only:
     needs: approve
     if: ${{ needs.approve.outputs.on_main != 'true' }}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Summary
